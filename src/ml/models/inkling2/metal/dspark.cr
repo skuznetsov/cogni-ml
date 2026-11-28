@@ -20,6 +20,8 @@ module ML::GGUF
       end
     end
 
+    record PrefixState, pending : Capture, context_start : Int32, context_end : Int32
+
     @tap_buffer : ML::MetalBuffer? = nil
     @context_buffer : ML::MetalBuffer? = nil
     @ids_buffer : ML::MetalBuffer? = nil
@@ -48,6 +50,30 @@ module ML::GGUF
       @pending = nil
       @context_start = 0
       @context_end = 0
+    end
+
+    def prefix_state(buffers : Array(ML::MetalBuffer)) : PrefixState?
+      return unless @active
+
+      pending = @pending.not_nil!
+      buffers << @tap_buffer.not_nil!
+      # Pending rows are absorbed before any draft. A full pending window
+      # replaces the projected ring and its Markov input entirely.
+      if pending.rows < WINDOW && @context_end > 0
+        @transformer.append_context_buffers(buffers)
+        PrefixState.new(pending, @context_start, @context_end)
+      else
+        PrefixState.new(pending, 0, 0)
+      end
+    end
+
+    def restore_prefix(state : PrefixState?) : Nil
+      reset(!state.nil?)
+      if state
+        @pending = state.pending
+        @context_start = state.context_start
+        @context_end = state.context_end
+      end
     end
 
     def close : Nil

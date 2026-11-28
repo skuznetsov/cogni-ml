@@ -7,6 +7,8 @@ host = "127.0.0.1"
 port = 8080
 context = 16_384
 profile = "fast"
+prefix_cache_step = nil.as(Int32?)
+prefill_tile = nil.as(Int32?)
 ngram = nil.as(Bool?)
 dspark_path = nil.as(String?)
 use_metal = false
@@ -22,6 +24,8 @@ parser = OptionParser.new do |options|
   options.on("--port PORT", "Listen port (default: 8080)") { |value| port = value.to_i }
   options.on("--context N", "Allocated model context (default: 16384)") { |value| context = value.to_i }
   options.on("--profile PROFILE", "Prefill profile: fast or ordered (default: fast)") { |value| profile = value }
+  options.on("--prefix-cache-step N", "Opt in to prefix snapshots every 512, 1024, or 2048 tokens") { |value| prefix_cache_step = value.to_i }
+  options.on("--prefill-tile N", "Set an explicit prefill tile (for cache-off comparisons)") { |value| prefill_tile = value.to_i }
   options.on("--dspark PATH", "Use native DSpark greedy drafting (mtp.safetensors)") { |value| dspark_path = value }
   options.on("--no-ngram", "Disable n-gram-assisted greedy verification") { ngram = false }
   options.on("--cpu", "Run inference on the CPU") { use_metal = false }
@@ -41,10 +45,14 @@ begin
   raise ArgumentError.new("--port must be between 1 and 65535") unless port.in?(1..65_535)
   raise ArgumentError.new("--profile must be fast or ordered") unless profile.in?({"fast", "ordered"})
   raise ArgumentError.new("--context must be positive") unless context > 0
+  if step = prefix_cache_step
+    raise ArgumentError.new("--prefix-cache-step must be 512, 1024, or 2048") unless step.in?({512, 1024, 2048})
+  end
 
   ENV["INKLING2_PREFILL_ATTENTION"] = "ordered" if profile == "ordered"
   engine = ML::GGUF::Inkling2Engine.new(path, context, metal: use_metal,
-    fast_prefill: profile == "fast", greedy_verifier: ngram, dspark_path: dspark_path)
+    fast_prefill: profile == "fast", greedy_verifier: ngram, dspark_path: dspark_path,
+    prefix_cache_step: prefix_cache_step, prefill_tile: prefill_tile)
   backend = ML::Serve::Inkling2Backend.new(engine)
   api_key = ENV["COGNI_INKLING2_API_KEY"]?.presence
   handler = ML::Serve::OpenAI::Handler.new(backend, model_id, api_key)

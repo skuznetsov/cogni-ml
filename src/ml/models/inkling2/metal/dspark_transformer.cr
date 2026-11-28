@@ -47,6 +47,11 @@ module ML::GGUF
         end
       end
 
+      def append_context_buffers(buffers : Array(ML::MetalBuffer)) : Nil
+        buffers.concat(@context_keys)
+        buffers.concat(@context_values)
+      end
+
       # Append confirmed target taps at their absolute positions. Taps are
       # row-major F32 `[rows, 2304]`. The caller tracks the committed cursor
       # and may begin with a bounded suffix of a long prefill. The context ring

@@ -141,8 +141,15 @@ module ML::GGUF
                    @trace : LoopTrace? = nil, @stop_delta : Float32? = nil,
                    prefill_tile : Int32? = nil, auto_prefill_tile : Bool = false, greedy_verifier : Bool? = false,
                    @depth_speculation : Bool = false, fast_prefill : Bool = false, loopcd : Inkling2LoopCD? = nil,
-                   dspark_path : String? = nil, kv_cache : Inkling2KVCache = Inkling2KVCache.from_env)
+                   dspark_path : String? = nil, kv_cache : Inkling2KVCache = Inkling2KVCache.from_env,
+                   @prefix_cache_step : Int32? = nil)
       @loopcd = loopcd if loopcd && loopcd.strength > 0_f32
+      if step = @prefix_cache_step
+        raise ArgumentError.new("Inkling 2 prefix cache step must be 512, 1024, or 2048 tokens") unless step.in?({512, 1024, 2048})
+        unless metal && resident && fast_prefill && !prefill_tile && !auto_prefill_tile && !@loopcd && !@depth_speculation && !@trace && !@stop_delta
+          raise ArgumentError.new("Inkling 2 prefix caching requires fixed-depth resident Metal fast prefill with its own tile step")
+        end
+      end
       if @loopcd
         raise ArgumentError.new("Inkling 2 LoopCD requires resident Metal") unless metal && resident
         if greedy_verifier == true || @depth_speculation || @stop_delta || @trace
@@ -413,11 +420,7 @@ module ML::GGUF
     # Extend this sequence and return only its last prompt row's logits.
     def prefill(tokens : Indexable(Int32)) : Array(Float32)
       validate_active!
-      raise ArgumentError.new("Inkling 2 prompt is empty") if tokens.empty?
-      if tokens.size > @max_seq - @position
-        raise ArgumentError.new("Inkling 2 prefill exceeds the context of #{@max_seq} tokens")
-      end
-      tokens.each { |token| validate_token!(token) }
+      validate_prefill!(tokens, @position)
 
       begin
         {% if flag?(:darwin) && !flag?(:cpu_only) %}
@@ -437,6 +440,27 @@ module ML::GGUF
         @failed = true
         raise ex
       end
+    end
+
+    # Start an independent request and report the number of restored prompt tokens.
+    def prefill_request(tokens : Array(Int32), dspark : Bool = true) : {Array(Float32), Int32?}
+      {% if flag?(:darwin) && !flag?(:cpu_only) %}
+        if step = @prefix_cache_step
+          raise "Inkling 2 engine is closed" if @closed
+          validate_prefill!(tokens, 0)
+          begin
+            logits, reused = @resident.not_nil!.prefill_request(tokens, step, dspark)
+            @position = tokens.size
+            @failed = false
+            return {logits, reused}
+          rescue ex
+            @failed = true
+            raise ex
+          end
+        end
+      {% end %}
+      reset(dspark)
+      {prefill(tokens), nil}
     end
 
     def dspark? : Bool
@@ -553,6 +577,14 @@ module ML::GGUF
       raise ArgumentError.new("Token #{token} is outside the Inkling 2 vocabulary") unless token.in?(0...config.vocab_size)
     end
 
+    private def validate_prefill!(tokens : Indexable(Int32), position : Int32) : Nil
+      raise ArgumentError.new("Inkling 2 prompt is empty") if tokens.empty?
+      if tokens.size > @max_seq - position
+        raise ArgumentError.new("Inkling 2 prefill exceeds the context of #{@max_seq} tokens")
+      end
+      tokens.each { |token| validate_token!(token) }
+    end
+
     private def validate_visit!(visit : Int32) : Nil
       validate_active!
       raise IndexError.new("Inkling 2 layer visit out of bounds") unless 0 <= visit < layer_visits
@@ -594,10 +626,13 @@ module ML::GGUF
             @greedy_verifier = loops == 3 && !@depth_speculation && @loopcd.nil?
           end
           @fast_prefill = fast_prefill && !@depth_speculation && Inkling2Resident.fast_prefill_supported?(@weights, loops)
+          if @prefix_cache_step && !@fast_prefill
+            raise ArgumentError.new("Inkling 2 prefix caching requires the supported three-pass fast profile")
+          end
           rows = if auto_prefill_tile
                    MAX_AUTO_PREFILL_TILE
-                 elsif prefill_tile
-                   prefill_tile
+                 elsif tile = @prefix_cache_step || prefill_tile
+                   tile
                  elsif @fast_prefill
                    FAST_PREFILL_TILE
                  else
@@ -613,6 +648,7 @@ module ML::GGUF
           return {loops, [] of Inkling2AttentionState, [] of Inkling2Convolution, nil}
         end
       {% end %}
+      raise ArgumentError.new("Inkling 2 prefix caching requires the supported three-pass resident Metal fast profile") if @prefix_cache_step
       raise ArgumentError.new("Inkling 2 FP16 KV requires the supported three-pass resident Metal fast profile") unless kv_cache.f32?
       raise ArgumentError.new("Inkling 2 DSpark requires fixed-depth resident Metal") if dspark
       raise ArgumentError.new("Inkling 2 greedy verification requires fixed-depth resident Metal") if @greedy_verifier

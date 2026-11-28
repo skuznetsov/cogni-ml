@@ -333,6 +333,60 @@ with `fp16-all`. These figures cover KV buffers with the speculative
 rollback reserve disabled. Prefill scratch was 482 MiB in all three runs.
 See `fp16-kv-20261126.Tn68Hoc3/REPORT.md` in the local benchmark workspace.
 
+### Experimental prompt-prefix snapshots
+
+Prefix snapshots are opt-in with `--prefix-cache-step N`. Supported steps are
+512, 1,024, and 2,048 tokens. The cache uses fixed three-pass fast resident
+Metal with the configured KV layout. The pilot uses `INKLING2_KV_CACHE=fp16-all`.
+The engine rejects custom prefill tiles, LoopCD, and depth speculation while
+prefix caching is enabled.
+Use `--prefill-tile N` only with caching off to run a cold control at a chosen
+tile size.
+
+Each model instance may keep two GPU snapshots for its current token lineage.
+Snapshots share one linear global-KV allocation. A snapshot is reusable only
+for the matching token prefix; a divergent lineage invalidates affected
+snapshots before any write, and a cache miss clears the lineage before cold
+evaluation. Restoring a snapshot also copies sliding KV, convolution state,
+and any saved DSpark state and restores the logits at the snapshot endpoint.
+With FP16-all KV and the four-row verifier reserve, two snapshots require
+about 340 MiB for target state and endpoint logits. DSpark adds its staged taps
+and may also need a copy of its projected context ring. Use the pilot on a
+dedicated local endpoint for a single trusted client.
+
+```sh
+INKLING2_KV_CACHE=fp16-all ./build/inkling2_serve \
+  --model /path/to/Inkling-2-Mini-IQ4_NL.gguf --prefix-cache-step 1024
+
+# Cold same-tile control for parity, with prefix caching off:
+INKLING2_KV_CACHE=fp16-all ./build/inkling2_serve \
+  --model /path/to/Inkling-2-Mini-IQ4_NL.gguf --prefill-tile 1024
+```
+
+Cache-enabled requests expose `usage.prompt_tokens_details.cached_tokens`,
+including zero on a miss. For streaming requests, send
+`"stream_options": {"include_usage": true}` to receive usage before `[DONE]`.
+
+The FP16-all Metal spec compares all logit bits and the next verified/scalar
+step with a cold request using the same tile size. It covers divergent suffixes
+after a ring wrap and exact full-prompt hits. The 1,024-token step passed with
+n-gram verification and with DSpark under Metal API and Shader Validation.
+The 512-token step also passed with DSpark, exercising partial draft captures.
+The 2,048-token step passed with n-gram verification.
+
+On the Apple M2 Max with the release IQ4_NL checkpoint and FP16-all KV, six
+paired Crystal Ball HTTP replays restored 1,024 tokens and reached the first
+visible SSE content 1.42–1.90 s earlier than a miss. Relative to cache-off
+2,048-row prefill, the three scenario medians improved by 1.32–1.59 s.
+Visible response hashes, completion counts, and finish reasons matched in
+all three configurations. See
+`external-http-prefix-ttft-20261128/REPORT.md` in the local benchmark archive.
+
+A live Crystal Ball edit completed through the same endpoint with cached-token
+counts of 0, 1,024, 1,024, and 2,048. Replaying its second request with SSE
+reduced time to first visible text from 3.26 s to 1.75 s, with the same
+215 completion tokens and visible response hash.
+
 ### Comparison with llama.cpp
 
 The November 23, 2026 comparison used cogni-ml `872baf18` and llama.cpp

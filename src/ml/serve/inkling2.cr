@@ -69,10 +69,9 @@ module ML::Serve
 
     def run(&emit : String -> Nil) : OpenAI::Result
       dspark = @engine.dspark? && @options.temperature.zero? && @limit >= GGUF::Inkling2GreedyDecode::MIN_DSPARK_COMPLETION
-      @engine.reset(dspark: dspark)
       @visible = true
       output = TextOutput.new(@options.stop, &emit)
-      logits = @engine.prefill(@ids)
+      logits, cached_tokens = @engine.prefill_request(@ids, dspark)
       eos = @tokenizer.eos_id
       if @options.temperature.zero?
         first_id = GGUF::Inkling2Engine.greedy_token_id(logits)
@@ -84,7 +83,7 @@ module ML::Serve
         count, ended = run_sampling(logits, output)
       end
       output.finish
-      OpenAI::Result.new(@ids.size, count, (ended || output.stopped?) ? "stop" : "length")
+      OpenAI::Result.new(@ids.size, count, (ended || output.stopped?) ? "stop" : "length", cached_tokens: cached_tokens)
     end
 
     private def piece(id : Int32) : String

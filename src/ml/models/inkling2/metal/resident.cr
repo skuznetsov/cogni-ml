@@ -2,6 +2,7 @@ require "./attention"
 require "./linear"
 require "./math"
 require "./dspark"
+require "./prefix_cache"
 require "../kv_cache"
 require "../loopcd"
 
@@ -33,10 +34,16 @@ module ML::GGUF
         ffn_conv.rewind(end_position)
       end
 
-      def reset : Nil
-        attention.reset
-        post_conv.reset
-        ffn_conv.reset
+      def append_prefix_buffers(buffers : Array(ML::MetalBuffer)) : Nil
+        attention.append_prefix_buffers(buffers)
+        post_conv.append_prefix_buffers(buffers)
+        ffn_conv.append_prefix_buffers(buffers)
+      end
+
+      def reset(end_position : Int32? = nil) : Nil
+        attention.reset(end_position)
+        post_conv.reset(end_position)
+        ffn_conv.reset(end_position)
       end
 
       def finish : Nil
@@ -385,6 +392,7 @@ module ML::GGUF
     end
 
     def reset(dspark : Bool = true) : Nil
+      clear_prefix_cache
       @dspark.try(&.reset(dspark))
       @visits.each(&.reset)
       @reference_epilogue_visits.each(&.reset)
@@ -394,6 +402,7 @@ module ML::GGUF
     end
 
     def close : Nil
+      clear_prefix_cache
       @dspark.try(&.close)
       @dspark = nil
       @visits.each(&.close)

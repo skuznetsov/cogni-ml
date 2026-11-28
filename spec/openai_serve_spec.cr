@@ -96,6 +96,7 @@ describe ML::Serve::OpenAI::Handler do
       body["choices"][0]["finish_reason"].as_s.should eq("stop")
       body["usage"]["prompt_tokens"].as_i.should eq(3)
       body["usage"]["completion_tokens"].as_i.should eq(2)
+      body["usage"]["prompt_tokens_details"]?.should be_nil
 
       captured = backend.last_input.as(Array(ML::Serve::OpenAI::Message))
       captured.size.should eq(3)
@@ -147,7 +148,7 @@ describe ML::Serve::OpenAI::Handler do
   end
 
   it "streams OpenAI chat chunk shapes, one request id, optional usage, and DONE" do
-    backend = OpenAISpecBackend.new(["Hel", "lo"], ML::Serve::OpenAI::Result.new(3, 2, "stop"))
+    backend = OpenAISpecBackend.new(["Hel", "lo"], ML::Serve::OpenAI::Result.new(3, 2, "stop", cached_tokens: 2))
     with_openai_server(backend) do |uri|
       body = {"model" => "inkling-local", "messages" => [{"role" => "user", "content" => "Hi"}], "stream" => true, "stream_options" => {"include_usage" => true}}.to_json
       response = openai_request(uri, "POST", "/v1/chat/completions", body, json_headers)
@@ -181,6 +182,7 @@ describe ML::Serve::OpenAI::Handler do
       usage = JSON.parse(events[4])
       usage["choices"].as_a.should be_empty
       usage["usage"]["total_tokens"].as_i.should eq(5)
+      usage["usage"]["prompt_tokens_details"]["cached_tokens"].as_i.should eq(2)
       usage["id"].as_s.should eq(role_chunk["id"].as_s)
       events[5].should eq("[DONE]")
     end

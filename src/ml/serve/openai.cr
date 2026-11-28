@@ -16,7 +16,7 @@ module ML::Serve::OpenAI
     seed : Int64? = nil,
     stop : Array(String) = [] of String,
     reasoning_effort : String? = nil
-  record Result, prompt_tokens : Int32, completion_tokens : Int32, finish_reason : String
+  record Result, prompt_tokens : Int32, completion_tokens : Int32, finish_reason : String, cached_tokens : Int32? = nil
 
   class RequestError < Exception
     getter param : String?
@@ -269,6 +269,11 @@ module ML::Serve::OpenAI
         builder.field("prompt_tokens", result.prompt_tokens)
         builder.field("completion_tokens", result.completion_tokens)
         builder.field("total_tokens", result.prompt_tokens.to_i64 + result.completion_tokens.to_i64)
+        if cached_tokens = result.cached_tokens
+          builder.field("prompt_tokens_details") do
+            builder.object { builder.field("cached_tokens", cached_tokens) }
+          end
+        end
       end
     end
 

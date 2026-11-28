@@ -254,10 +254,16 @@ module ML::GGUF
         @last_encoded_end_position = start + rows
       end
 
-      # `start == 0` begins a fresh visit. Physical ring contents stay
-      # untouched; negative history indices are masked in the convolution.
-      def reset : Nil
-        @last_end_position = nil
+      def append_prefix_buffers(buffers : Array(ML::MetalBuffer)) : Nil
+        if history = @history
+          buffers << history
+        end
+      end
+
+      # Physical ring contents stay untouched. For a fresh visit, negative
+      # history indices are masked in the convolution.
+      def reset(end_position : Int32? = nil) : Nil
+        @last_end_position = end_position
         @last_encoded_start_position = nil
         @last_encoded_end_position = nil
         @speculation_start_position = nil
@@ -714,14 +720,22 @@ module ML::GGUF
         @retired_caches.clear
       end
 
-      def reset : Nil
+      def append_prefix_buffers(buffers : Array(ML::MetalBuffer)) : Nil
+        if @sliding
+          buffers << @k_cache.not_nil! << @v_cache.not_nil!
+        end
+        @key_convolution.append_prefix_buffers(buffers)
+        @value_convolution.append_prefix_buffers(buffers)
+      end
+
+      def reset(end_position : Int32? = nil) : Nil
         ensure_open!
-        @last_end_position = nil
+        @last_end_position = end_position
         @last_encoded_start_position = nil
         @last_encoded_end_position = nil
         @speculation_start_position = nil
-        @key_convolution.reset
-        @value_convolution.reset
+        @key_convolution.reset(end_position)
+        @value_convolution.reset(end_position)
       end
 
       def close : Nil
