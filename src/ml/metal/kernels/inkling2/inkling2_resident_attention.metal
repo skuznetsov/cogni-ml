@@ -903,20 +903,51 @@ struct Inkling2SplitKVSpan {
     uint end;
     uint row;
     bool from_tile;
+    bool packed;
 };
 
 static inline Inkling2SplitKVSpan inkling2_split_kv_span(
     uint i, uint count, uint cache_end, uint first_end, uint first_slot, uint first_tile_row)
 {
-    if (i >= cache_end) return {count, first_tile_row + i - cache_end, true};
-    if (i >= first_end) return {cache_end, i - first_end, false};
-    return {first_end, first_slot + i, false};
+    if (i >= cache_end) return {count, first_tile_row + i - cache_end, true, false};
+    if (i >= first_end) return {cache_end, i - first_end, false, false};
+    return {first_end, first_slot + i, false, false};
+}
+
+static inline Inkling2SplitKVSpan inkling2_split_cold_p4_span(
+    uint i, uint count, uint cache_end, uint cold_end, uint key_begin, uint first_tile_row, uint cold_rows)
+{
+    if (i >= cache_end) return {count, first_tile_row + i - cache_end, true, false};
+    if (i >= cold_end) return {cache_end, key_begin + i - cold_rows, false, false};
+    return {cold_end, key_begin + i, false, true};
+}
+
+// Mean and sigma occupy two words, followed by sixteen low-nibble-first words.
+constant uint inkling2_cold_p4_words = 18;
+constant uint inkling2_cold_p4_centroids[8] = {
+    0x3da18fb8u, 0x3e747262u, 0x3ecf6ceau, 0x3f158a3au,
+    0x3f491a06u, 0x3f8408fbu, 0x3fb45dcfu, 0x4007469au,
+};
+
+static inline float inkling2_cold_p4_component(
+    device const uint* row, uint channel, float mean, float sigma)
+{
+    #pragma clang fp contract(off)
+    const uint code = (row[2 + channel / 8] >> (4 * (channel % 8))) & 15u;
+    const uint magnitude = inkling2_cold_p4_centroids[code < 8 ? code : 15 - code];
+    const float centroid = as_type<float>(magnitude | (code >= 8 ? 0x80000000u : 0u));
+    const uint bits = as_type<uint>(mean + sigma * centroid);
+    const uint exponent = (bits >> 23) & 255u;
+    // Match Float16Bits.truncate_f32 followed by an exact half-to-float load.
+    if (exponent <= 112) return as_type<float>(bits & 0x80000000u);
+    if (exponent >= 143) return as_type<float>((bits & 0x80000000u) | 0x7f800000u);
+    return as_type<float>(bits & 0xffffe000u);
 }
 
 // Split-K specialization for 128 value channels and 16 relative channels.
 // The host guarantees all scores fit in threadgroup memory. The partition
 // boundaries and FP32 reductions match the single-SIMD split path.
-template <typename KV, uint ScoreGroups>
+template <typename KV, uint ScoreGroups, bool ColdP4 = false>
 kernel void inkling2_resident_attention_split_parallel(
     device const float* q               [[buffer(0)]],
     device const KV* k_tile             [[buffer(1)]],
@@ -981,23 +1012,46 @@ kernel void inkling2_resident_attention_split_parallel(
     const uint first_slot = sliding != 0 && key_begin >= capacity ? key_begin % capacity : key_begin;
     const uint first_end = sliding != 0 ? min(cache_end, capacity - first_slot) : cache_end;
     const uint first_tile_row = max(start, key_begin) - start;
+    // The packed variant binds the cold row count in the capacity slot.
+    const uint cold_end = ColdP4 ? min(cache_end, capacity - min(capacity, key_begin)) : 0;
+    const size_t packed_stride = (size_t)n_head_kv * inkling2_cold_p4_words;
+    const size_t hot_offset = ColdP4 ? capacity * packed_stride * (sizeof(uint) / sizeof(KV)) : 0;
 
     threadgroup float group_maxima[groups];
     float local_max = -INFINITY;
     // Keep the group's original stride across span boundaries.
     for (uint i = group; i < count;) {
-        const auto span = inkling2_split_kv_span(i, count, cache_end, first_end, first_slot, first_tile_row);
-        device const KV* keys = span.from_tile ? k_tile : k_cache;
-        size_t offset = (size_t)span.row * kv_width + head_offset;
+        const auto span = ColdP4
+            ? inkling2_split_cold_p4_span(i, count, cache_end, cold_end, key_begin, first_tile_row, capacity)
+            : inkling2_split_kv_span(i, count, cache_end, first_end, first_slot, first_tile_row);
+        const bool packed = ColdP4 && span.packed;
+        device const KV* keys = span.from_tile ? k_tile : k_cache + hot_offset;
+        size_t offset = packed ? span.row * packed_stride + kv_head * inkling2_cold_p4_words
+                               : (size_t)span.row * kv_width + head_offset;
+        const size_t stride = packed ? packed_stride * groups : key_stride;
         #pragma clang loop unroll_count(2)
-        for (; i < span.end; i += groups, offset += key_stride) {
-            const device KV* key = keys + offset + lane;
+        for (; i < span.end; i += groups, offset += stride) {
+            float4 key_lane;
+            if (packed) {
+                device const uint* key = reinterpret_cast<device const uint*>(k_cache) + offset;
+                const float mean = as_type<float>(key[0]);
+                const float sigma = as_type<float>(key[1]);
+                key_lane = {
+                    inkling2_cold_p4_component(key, lane, mean, sigma),
+                    inkling2_cold_p4_component(key, lane + 32, mean, sigma),
+                    inkling2_cold_p4_component(key, lane + 64, mean, sigma),
+                    inkling2_cold_p4_component(key, lane + 96, mean, sigma),
+                };
+            } else {
+                device const KV* key = keys + offset + lane;
+                key_lane = {float(key[0]), float(key[32]), float(key[64]), float(key[96])};
+            }
             // The four additions retain inkling2_resident_score's lane order.
             float qk_partial = 0.f;
-            qk_partial += query_lane[0] * float(key[0]);
-            qk_partial += query_lane[1] * float(key[32]);
-            qk_partial += query_lane[2] * float(key[64]);
-            qk_partial += query_lane[3] * float(key[96]);
+            qk_partial += query_lane[0] * key_lane[0];
+            qk_partial += query_lane[1] * key_lane[1];
+            qk_partial += query_lane[2] * key_lane[2];
+            qk_partial += query_lane[3] * key_lane[3];
             float score = simd_sum(qk_partial) * rsqrt((float)channels);
             const uint distance = position - (key_begin + i);
             if (distance < relative_extent) {
@@ -1038,14 +1092,27 @@ kernel void inkling2_resident_attention_split_parallel(
     float context = 0.0f;
     float denominator = 0.0f;
     for (uint i = 0; i < count;) {
-        const auto span = inkling2_split_kv_span(i, count, cache_end, first_end, first_slot, first_tile_row);
-        device const KV* values = span.from_tile ? v_tile : v_cache;
-        size_t offset = (size_t)span.row * kv_width + head_offset + channel;
+        const auto span = ColdP4
+            ? inkling2_split_cold_p4_span(i, count, cache_end, cold_end, key_begin, first_tile_row, capacity)
+            : inkling2_split_kv_span(i, count, cache_end, first_end, first_slot, first_tile_row);
+        const bool packed = ColdP4 && span.packed;
+        device const KV* values = span.from_tile ? v_tile : v_cache + hot_offset;
+        size_t offset = packed ? span.row * packed_stride + kv_head * inkling2_cold_p4_words
+                               : (size_t)span.row * kv_width + head_offset + channel;
+        const size_t stride = packed ? packed_stride : kv_width;
         #pragma clang loop unroll_count(8)
-        for (; i < span.end; ++i, offset += kv_width) {
+        for (; i < span.end; ++i, offset += stride) {
             const float weight = cached_scores[i];
             if (group == 0) denominator += weight;
-            context += weight * float(values[offset]);
+            float value;
+            if (packed) {
+                device const uint* packed_value = reinterpret_cast<device const uint*>(v_cache) + offset;
+                value = inkling2_cold_p4_component(packed_value, channel,
+                    as_type<float>(packed_value[0]), as_type<float>(packed_value[1]));
+            } else {
+                value = float(values[offset]);
+            }
+            context += weight * value;
         }
     }
     const size_t partial_base = (query_head * partitions + partition) * (channels + 2);
@@ -1064,6 +1131,10 @@ typedef decltype(inkling2_resident_attention_split_parallel<half, 4>) inkling2_a
 template [[host_name("inkling2_resident_attention_split_parallel_f16")]] kernel inkling2_attention_split_parallel_f16_qk4_t inkling2_resident_attention_split_parallel<half, 4>;
 typedef decltype(inkling2_resident_attention_split_parallel<half, 8>) inkling2_attention_split_parallel_f16_qk8_t;
 template [[host_name("inkling2_resident_attention_split_qk8_f16")]] kernel inkling2_attention_split_parallel_f16_qk8_t inkling2_resident_attention_split_parallel<half, 8>;
+typedef decltype(inkling2_resident_attention_split_parallel<half, 4, true>) inkling2_attention_split_parallel_cold_p4_qk4_t;
+template [[host_name("inkling2_resident_attention_split_parallel_cold_p4")]] kernel inkling2_attention_split_parallel_cold_p4_qk4_t inkling2_resident_attention_split_parallel<half, 4, true>;
+typedef decltype(inkling2_resident_attention_split_parallel<half, 8, true>) inkling2_attention_split_parallel_cold_p4_qk8_t;
+template [[host_name("inkling2_resident_attention_split_qk8_cold_p4")]] kernel inkling2_attention_split_parallel_cold_p4_qk8_t inkling2_resident_attention_split_parallel<half, 8, true>;
 
 // Merge local softmax tuples. The sink contributes one zero logit globally,
 // then the resulting context is gated exactly as in the regular kernel.

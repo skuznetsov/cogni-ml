@@ -1133,6 +1133,73 @@ require "../src/ml/gguf/inkling2_resident_math"
         end
       end
 
+      it "matches an FP16 reconstruction across packed, hot, and newly appended KV" do
+        prefix = 1_541_i32
+        reserve = 2_i32
+        config = resident_test_config(sliding: false, n_head: 9_i32, n_head_kv: 3_i32,
+          head_dim: 128_i32, rel_dim: 16_i32, window: 1_024_i32, max_seq: prefix + reserve + 1)
+        weights = resident_attention_weights(config)
+        matmul = ML::GGUF::Inkling2CPUMatmul.new
+        pattern = resident_projected_rows(weights, matmul, resident_inputs(config, 19_i32))
+        projected = Array(ResidentProjectedRow).new(config.context_length) { |row| pattern[row % pattern.size] }
+        mode = ML::GGUF::Inkling2ResidentAttention::PrefillMode::Fast
+        storage = ML::GGUF::Inkling2ResidentAttention::KVStorage::F16
+        packed = ML::GGUF::Inkling2ResidentAttention.new(config, false, config.context_length,
+          rollback_rows: 4_i32, prefill_mode: mode, kv_storage: storage)
+        reference = ML::GGUF::Inkling2ResidentAttention.new(config, false, config.context_length,
+          rollback_rows: 4_i32, prefill_mode: mode, kv_storage: storage)
+        begin
+          (0...prefix).step(by: 512) do |start|
+            rows = projected[start, Math.min(512, prefix - start)]
+            resident_run_tile(packed, start, rows, weights, config)
+            resident_run_tile(reference, start, rows, weights, config)
+          end
+
+          before = packed.cache_bytes
+          packed_candidate = packed.prepare_cold_p4(prefix, reserve)
+          reference_candidate = reference.prepare_cold_p4(prefix, reserve)
+          reference.reconstruct_cold_p4(reference_candidate)
+          packed.install_cold_p4(packed_candidate)
+          cold = packed_candidate.cold_rows
+          packed.cache_bytes.should eq(2_i64 * config.n_head_kv * (cold * 72 + (prefix + reserve - cold) * 256))
+          packed.cache_bytes.should be < before
+          expect_raises(ArgumentError, /sealed prefix/) { packed.rewind(prefix - 1) }
+          expect_raises(ArgumentError, /sealed prefix/) { packed.reset(prefix - 1) }
+          expect_raises(ArgumentError, /speculative/) { packed.begin_speculation(prefix) }
+          expect_raises(ArgumentError, /scalar appends/) do
+            resident_run_tile(packed, prefix, projected[prefix, 2], weights, config, decode_block: true)
+          end
+
+          ML::Metal::PipelineCache.clear
+          reserve.times do |row|
+            start = prefix + row
+            actual = resident_run_tile(packed, start, [projected[start]], weights, config)
+            expected = resident_run_tile(reference, start, [projected[start]], weights, config)
+            resident_bits(actual).should eq(resident_bits(expected))
+          end
+          {% if flag?(:aarch64) %}
+            ML::Metal::PipelineCache.resident_spec_contains?("inkling2_resident_attention_split_qk8_cold_p4").should be_true
+          {% else %}
+            ML::Metal::PipelineCache.resident_spec_contains?("inkling2_resident_attention_split_parallel_cold_p4").should be_true
+          {% end %}
+          {0_i32, cold - 1, cold, prefix - 1, prefix, prefix + 1}.each do |position|
+            key, value, _ = packed.key_value_at(position, prefix + reserve)
+            expected_key, expected_value, _ = reference.key_value_at(position, prefix + reserve)
+            resident_bits(key).should eq(resident_bits(expected_key))
+            resident_bits(value).should eq(resident_bits(expected_value))
+          end
+          expect_raises(ArgumentError, /reserved continuation/) do
+            resident_run_tile(packed, prefix + reserve, [projected[prefix + reserve]], weights, config)
+          end
+          packed.reset
+          packed.cache_bytes.should eq(0_i64)
+          resident_run_tile(packed, 0, [projected[0]], weights, config).all?(&.finite?).should be_true
+        ensure
+          packed.close
+          reference.close
+        end
+      end
+
       it "selects dynamic split-K partitions only for fast long global attention" do
         config = resident_test_config(sliding: false, n_head: 1_i32, n_head_kv: 1_i32,
           head_dim: 128_i32, rel_dim: 16_i32, window: 1_024_i32, max_seq: 20_481_i32)
