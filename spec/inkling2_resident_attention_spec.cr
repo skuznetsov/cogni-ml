@@ -1200,6 +1200,66 @@ require "../src/ml/gguf/inkling2_resident_math"
         end
       end
 
+      it "matches affine P4 attention to materialized FP32 cold rows across mixed partition spans" do
+        prefix = 1_541_i32
+        reserve = 2_i32
+        config = resident_test_config(sliding: false, n_head: 9_i32, n_head_kv: 3_i32,
+          head_dim: 128_i32, rel_dim: 16_i32, window: 1_024_i32, max_seq: prefix + reserve)
+        weights = resident_attention_weights(config)
+        matmul = ML::GGUF::Inkling2CPUMatmul.new
+        pattern = resident_projected_rows(weights, matmul, resident_inputs(config, 19_i32))
+        projected = Array(ResidentProjectedRow).new(config.context_length) { |row| pattern[row % pattern.size] }
+        attention = ML::GGUF::Inkling2ResidentAttention.new(config, false, config.context_length,
+          rollback_rows: reserve, prefill_mode: ML::GGUF::Inkling2ResidentAttention::PrefillMode::Fast,
+          kv_storage: ML::GGUF::Inkling2ResidentAttention::KVStorage::F16)
+
+        begin
+          (0...prefix).step(by: 512) do |start|
+            rows = projected[start, Math.min(512, prefix - start)]
+            resident_run_tile(attention, start, rows, weights, config)
+          end
+          packed = attention.prepare_cold_p4(prefix, reserve)
+          attention.install_cold_p4(packed)
+          attention.set_probe_split_attention(affine_cold_p4: true, global_partition_limit: 256)
+          attention.resident_spec_fast_global_split_partition_count(prefix + 1).should eq(7)
+          positions = {0_i32, packed.cold_rows - 1, packed.cold_rows, prefix - 1}
+          before = positions.map { |position| attention.key_value_at(position, prefix) }
+          continuation = [projected[prefix]]
+
+          ML::Metal::PipelineCache.clear
+          actual = resident_run_tile(attention, prefix, continuation, weights, config)
+          new_kv = attention.key_value_at(prefix, prefix + 1)
+          expect_raises(ArgumentError, /sealed prefix/) { attention.reconstruct_installed_cold_p4_f32 }
+          attention.rewind(prefix)
+          attention.reconstruct_installed_cold_p4_f32
+          packed.reconstructed_f32?.should be_true
+          attention.cache_bytes.should eq(2_i64 * config.n_head_kv *
+            (packed.cold_rows * 512 + (prefix + reserve - packed.cold_rows) * 256))
+          positions.each_with_index do |position, offset|
+            key, value, _ = attention.key_value_at(position, prefix)
+            resident_bits(key).should eq(resident_bits(before[offset][0]))
+            resident_bits(value).should eq(resident_bits(before[offset][1]))
+          end
+
+          expected = resident_run_tile(attention, prefix, continuation, weights, config)
+          actual.all?(&.finite?).should be_true
+          expected.all?(&.finite?).should be_true
+          actual.zip(expected).max_of { |left, right| (left - right).abs }.should be < 2e-5_f32
+          replay_k, replay_v, _ = attention.key_value_at(prefix, prefix + 1)
+          resident_bits(replay_k).should eq(resident_bits(new_kv[0]))
+          resident_bits(replay_v).should eq(resident_bits(new_kv[1]))
+          {% if flag?(:aarch64) %}
+            ML::Metal::PipelineCache.resident_spec_contains?("inkling2_resident_attention_split_qk8_cold_p4_affine").should be_true
+            ML::Metal::PipelineCache.resident_spec_contains?("inkling2_resident_attention_split_qk8_cold_f32").should be_true
+          {% else %}
+            ML::Metal::PipelineCache.resident_spec_contains?("inkling2_resident_attention_split_parallel_cold_p4_affine").should be_true
+            ML::Metal::PipelineCache.resident_spec_contains?("inkling2_resident_attention_split_parallel_cold_f32").should be_true
+          {% end %}
+        ensure
+          attention.close
+        end
+      end
+
       it "selects dynamic split-K partitions only for fast long global attention" do
         config = resident_test_config(sliding: false, n_head: 1_i32, n_head_kv: 1_i32,
           head_dim: 128_i32, rel_dim: 16_i32, window: 1_024_i32, max_seq: 20_481_i32)

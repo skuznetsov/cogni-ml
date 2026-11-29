@@ -944,10 +944,63 @@ static inline float inkling2_cold_p4_component(
     return as_type<float>(bits & 0xffffe000u);
 }
 
+enum class Inkling2ColdKV {
+    None,
+    PackedHalf,
+    PackedAffine,
+    ReconstructedF32,
+};
+
+constant uint inkling2_cold_p4_signed_centroids[16] = {
+    0x3da18fb8u, 0x3e747262u, 0x3ecf6ceau, 0x3f158a3au,
+    0x3f491a06u, 0x3f8408fbu, 0x3fb45dcfu, 0x4007469au,
+    0xc007469au, 0xbfb45dcfu, 0xbf8408fbu, 0xbf491a06u,
+    0xbf158a3au, 0xbecf6ceau, 0xbe747262u, 0xbda18fb8u,
+};
+
+static inline float inkling2_cold_p4_centroid(device const uint* row, uint channel)
+{
+    const uint code = (row[2 + channel / 8] >> (4 * (channel % 8))) & 15u;
+    return as_type<float>(inkling2_cold_p4_signed_centroids[code]);
+}
+
+static inline float inkling2_split_qk_partial(float4 query, float4 key)
+{
+    // Keep inkling2_resident_score's lane order.
+    float qk_partial = 0.f;
+    qk_partial += query[0] * key[0];
+    qk_partial += query[1] * key[1];
+    qk_partial += query[2] * key[2];
+    qk_partial += query[3] * key[3];
+    return qk_partial;
+}
+
+static inline void inkling2_store_split_score(
+    float qk, float relative_query, device const float* relative_bias, uint distance,
+    uint relative_extent, float sink, uint index, ushort lane,
+    threadgroup float* cached_scores, thread float& local_max)
+{
+    const uint relative_channels = 16;
+    float score = qk * rsqrt(128.f);
+    if (distance < relative_extent) {
+        float relative_partial = 0.f;
+        if (lane < relative_channels) {
+            relative_partial += relative_query * relative_bias[(size_t)distance * relative_channels + lane];
+        }
+        score += simd_sum(relative_partial);
+    }
+    if (lane == 0) {
+        const float stored_score = score - sink;
+        cached_scores[index] = stored_score;
+        local_max = max(local_max, stored_score);
+    }
+}
+
 // Split-K specialization for 128 value channels and 16 relative channels.
 // The host guarantees all scores fit in threadgroup memory. The partition
-// boundaries and FP32 reductions match the single-SIMD split path.
-template <typename KV, uint ScoreGroups, bool ColdP4 = false>
+// boundaries and FP32 reductions of the ordinary layouts match the
+// single-SIMD split path.
+template <typename KV, uint ScoreGroups, Inkling2ColdKV Cold = Inkling2ColdKV::None>
 kernel void inkling2_resident_attention_split_parallel(
     device const float* q               [[buffer(0)]],
     device const KV* k_tile             [[buffer(1)]],
@@ -985,6 +1038,7 @@ kernel void inkling2_resident_attention_split_parallel(
     const uint groups = ScoreGroups;
     const uint channels = 128;
     const uint rel_channels = 16;
+    const bool has_cold = Cold != Inkling2ColdKV::None;
     const uint position = start + query_row_offset + row;
     const uint kv_head = head / (n_head / n_head_kv);
     const size_t query_head = (size_t)row * n_head + head;
@@ -1002,6 +1056,8 @@ kernel void inkling2_resident_attention_split_parallel(
     const float head_sink = sink[query_head];
     // Reuse the query components across this SIMD group's keys.
     const float4 query_lane = {query[lane], query[lane + 32], query[lane + 64], query[lane + 96]};
+    const float query_sum = Cold == Inkling2ColdKV::PackedAffine
+        ? simd_sum((query_lane[0] + query_lane[1]) + (query_lane[2] + query_lane[3])) : 0.f;
     const float relative_lane = lane < rel_channels ? query_relative[lane] : 0.f;
     const size_t head_offset = (size_t)kv_head * channels;
     const size_t key_stride = (size_t)kv_width * groups;
@@ -1012,19 +1068,52 @@ kernel void inkling2_resident_attention_split_parallel(
     const uint first_slot = sliding != 0 && key_begin >= capacity ? key_begin % capacity : key_begin;
     const uint first_end = sliding != 0 ? min(cache_end, capacity - first_slot) : cache_end;
     const uint first_tile_row = max(start, key_begin) - start;
-    // The packed variant binds the cold row count in the capacity slot.
-    const uint cold_end = ColdP4 ? min(cache_end, capacity - min(capacity, key_begin)) : 0;
+    // Cold variants bind the cold row count in the capacity slot.
+    const uint cold_end = has_cold ? min(cache_end, capacity - min(capacity, key_begin)) : 0;
     const size_t packed_stride = (size_t)n_head_kv * inkling2_cold_p4_words;
-    const size_t hot_offset = ColdP4 ? capacity * packed_stride * (sizeof(uint) / sizeof(KV)) : 0;
+    const size_t cold_row_bytes = Cold == Inkling2ColdKV::ReconstructedF32
+        ? (size_t)kv_width * sizeof(float) : packed_stride * sizeof(uint);
+    const size_t hot_offset = has_cold ? capacity * cold_row_bytes / sizeof(KV) : 0;
 
     threadgroup float group_maxima[groups];
     float local_max = -INFINITY;
     // Keep the group's original stride across span boundaries.
     for (uint i = group; i < count;) {
-        const auto span = ColdP4
+        const auto span = has_cold
             ? inkling2_split_cold_p4_span(i, count, cache_end, cold_end, key_begin, first_tile_row, capacity)
             : inkling2_split_kv_span(i, count, cache_end, first_end, first_slot, first_tile_row);
-        const bool packed = ColdP4 && span.packed;
+        if (Cold == Inkling2ColdKV::PackedAffine && span.packed) {
+            const size_t packed_head_offset = (size_t)kv_head * inkling2_cold_p4_words;
+            device const uint* key = reinterpret_cast<device const uint*>(k_cache) +
+                span.row * packed_stride + packed_head_offset;
+            #pragma clang loop unroll_count(2)
+            for (; i < span.end; i += groups, key += packed_stride * groups) {
+                const float4 centroids = {
+                    inkling2_cold_p4_centroid(key, lane),
+                    inkling2_cold_p4_centroid(key, lane + 32),
+                    inkling2_cold_p4_centroid(key, lane + 64),
+                    inkling2_cold_p4_centroid(key, lane + 96),
+                };
+                const float dot = simd_sum(inkling2_split_qk_partial(query_lane, centroids));
+                const float qk = fma(as_type<float>(key[1]), dot, as_type<float>(key[0]) * query_sum);
+                inkling2_store_split_score(qk, relative_lane, relative_bias,
+                    position - (key_begin + i), relative_extent, head_sink, i, lane, cached_scores, local_max);
+            }
+            continue;
+        }
+        if (Cold == Inkling2ColdKV::ReconstructedF32 && span.packed) {
+            device const float* key = reinterpret_cast<device const float*>(k_cache) +
+                (size_t)span.row * kv_width + head_offset + lane;
+            #pragma clang loop unroll_count(2)
+            for (; i < span.end; i += groups, key += key_stride) {
+                const float4 key_lane = {key[0], key[32], key[64], key[96]};
+                const float qk = simd_sum(inkling2_split_qk_partial(query_lane, key_lane));
+                inkling2_store_split_score(qk, relative_lane, relative_bias,
+                    position - (key_begin + i), relative_extent, head_sink, i, lane, cached_scores, local_max);
+            }
+            continue;
+        }
+        const bool packed = Cold == Inkling2ColdKV::PackedHalf && span.packed;
         device const KV* keys = span.from_tile ? k_tile : k_cache + hot_offset;
         size_t offset = packed ? span.row * packed_stride + kv_head * inkling2_cold_p4_words
                                : (size_t)span.row * kv_width + head_offset;
@@ -1046,26 +1135,9 @@ kernel void inkling2_resident_attention_split_parallel(
                 device const KV* key = keys + offset + lane;
                 key_lane = {float(key[0]), float(key[32]), float(key[64]), float(key[96])};
             }
-            // The four additions retain inkling2_resident_score's lane order.
-            float qk_partial = 0.f;
-            qk_partial += query_lane[0] * key_lane[0];
-            qk_partial += query_lane[1] * key_lane[1];
-            qk_partial += query_lane[2] * key_lane[2];
-            qk_partial += query_lane[3] * key_lane[3];
-            float score = simd_sum(qk_partial) * rsqrt((float)channels);
-            const uint distance = position - (key_begin + i);
-            if (distance < relative_extent) {
-                float relative_partial = 0.f;
-                if (lane < rel_channels) {
-                    relative_partial += relative_lane * relative_bias[(size_t)distance * rel_channels + lane];
-                }
-                score += simd_sum(relative_partial);
-            }
-            if (lane == 0) {
-                const float stored_score = score - head_sink;
-                cached_scores[i] = stored_score;
-                local_max = max(local_max, stored_score);
-            }
+            const float qk = simd_sum(inkling2_split_qk_partial(query_lane, key_lane));
+            inkling2_store_split_score(qk, relative_lane, relative_bias,
+                position - (key_begin + i), relative_extent, head_sink, i, lane, cached_scores, local_max);
         }
     }
 
@@ -1091,11 +1163,36 @@ kernel void inkling2_resident_attention_split_parallel(
     // One lane per output channel, still accumulating in ascending key order.
     float context = 0.0f;
     float denominator = 0.0f;
+    float mean_context = 0.0f;
     for (uint i = 0; i < count;) {
-        const auto span = ColdP4
+        const auto span = has_cold
             ? inkling2_split_cold_p4_span(i, count, cache_end, cold_end, key_begin, first_tile_row, capacity)
             : inkling2_split_kv_span(i, count, cache_end, first_end, first_slot, first_tile_row);
-        const bool packed = ColdP4 && span.packed;
+        if (Cold == Inkling2ColdKV::PackedAffine && span.packed) {
+            device const uint* value = reinterpret_cast<device const uint*>(v_cache) +
+                span.row * packed_stride + (size_t)kv_head * inkling2_cold_p4_words;
+            #pragma clang loop unroll_count(4)
+            for (; i < span.end; ++i, value += packed_stride) {
+                const float weight = cached_scores[i];
+                if (group == 0) denominator += weight;
+                mean_context = fma(weight, as_type<float>(value[0]), mean_context);
+                const float weighted_sigma = weight * as_type<float>(value[1]);
+                context = fma(weighted_sigma, inkling2_cold_p4_centroid(value, channel), context);
+            }
+            continue;
+        }
+        if (Cold == Inkling2ColdKV::ReconstructedF32 && span.packed) {
+            device const float* value = reinterpret_cast<device const float*>(v_cache) +
+                (size_t)span.row * kv_width + head_offset + channel;
+            #pragma clang loop unroll_count(8)
+            for (; i < span.end; ++i, value += kv_width) {
+                const float weight = cached_scores[i];
+                if (group == 0) denominator += weight;
+                context += weight * *value;
+            }
+            continue;
+        }
+        const bool packed = Cold == Inkling2ColdKV::PackedHalf && span.packed;
         device const KV* values = span.from_tile ? v_tile : v_cache + hot_offset;
         size_t offset = packed ? span.row * packed_stride + kv_head * inkling2_cold_p4_words
                                : (size_t)span.row * kv_width + head_offset + channel;
@@ -1120,6 +1217,7 @@ kernel void inkling2_resident_attention_split_parallel(
         partials[partial_base] = max_score;
         partials[partial_base + 1] = denominator;
     }
+    if (Cold == Inkling2ColdKV::PackedAffine) context += mean_context;
     partials[partial_base + 2 + channel] = context;
 }
 
@@ -1131,10 +1229,18 @@ typedef decltype(inkling2_resident_attention_split_parallel<half, 4>) inkling2_a
 template [[host_name("inkling2_resident_attention_split_parallel_f16")]] kernel inkling2_attention_split_parallel_f16_qk4_t inkling2_resident_attention_split_parallel<half, 4>;
 typedef decltype(inkling2_resident_attention_split_parallel<half, 8>) inkling2_attention_split_parallel_f16_qk8_t;
 template [[host_name("inkling2_resident_attention_split_qk8_f16")]] kernel inkling2_attention_split_parallel_f16_qk8_t inkling2_resident_attention_split_parallel<half, 8>;
-typedef decltype(inkling2_resident_attention_split_parallel<half, 4, true>) inkling2_attention_split_parallel_cold_p4_qk4_t;
-template [[host_name("inkling2_resident_attention_split_parallel_cold_p4")]] kernel inkling2_attention_split_parallel_cold_p4_qk4_t inkling2_resident_attention_split_parallel<half, 4, true>;
-typedef decltype(inkling2_resident_attention_split_parallel<half, 8, true>) inkling2_attention_split_parallel_cold_p4_qk8_t;
-template [[host_name("inkling2_resident_attention_split_qk8_cold_p4")]] kernel inkling2_attention_split_parallel_cold_p4_qk8_t inkling2_resident_attention_split_parallel<half, 8, true>;
+typedef decltype(inkling2_resident_attention_split_parallel<half, 4, Inkling2ColdKV::PackedHalf>) inkling2_attention_split_parallel_cold_p4_qk4_t;
+template [[host_name("inkling2_resident_attention_split_parallel_cold_p4")]] kernel inkling2_attention_split_parallel_cold_p4_qk4_t inkling2_resident_attention_split_parallel<half, 4, Inkling2ColdKV::PackedHalf>;
+typedef decltype(inkling2_resident_attention_split_parallel<half, 8, Inkling2ColdKV::PackedHalf>) inkling2_attention_split_parallel_cold_p4_qk8_t;
+template [[host_name("inkling2_resident_attention_split_qk8_cold_p4")]] kernel inkling2_attention_split_parallel_cold_p4_qk8_t inkling2_resident_attention_split_parallel<half, 8, Inkling2ColdKV::PackedHalf>;
+typedef decltype(inkling2_resident_attention_split_parallel<half, 4, Inkling2ColdKV::PackedAffine>) inkling2_attention_split_parallel_cold_p4_affine_qk4_t;
+template [[host_name("inkling2_resident_attention_split_parallel_cold_p4_affine")]] kernel inkling2_attention_split_parallel_cold_p4_affine_qk4_t inkling2_resident_attention_split_parallel<half, 4, Inkling2ColdKV::PackedAffine>;
+typedef decltype(inkling2_resident_attention_split_parallel<half, 8, Inkling2ColdKV::PackedAffine>) inkling2_attention_split_parallel_cold_p4_affine_qk8_t;
+template [[host_name("inkling2_resident_attention_split_qk8_cold_p4_affine")]] kernel inkling2_attention_split_parallel_cold_p4_affine_qk8_t inkling2_resident_attention_split_parallel<half, 8, Inkling2ColdKV::PackedAffine>;
+typedef decltype(inkling2_resident_attention_split_parallel<half, 4, Inkling2ColdKV::ReconstructedF32>) inkling2_attention_split_parallel_cold_f32_qk4_t;
+template [[host_name("inkling2_resident_attention_split_parallel_cold_f32")]] kernel inkling2_attention_split_parallel_cold_f32_qk4_t inkling2_resident_attention_split_parallel<half, 4, Inkling2ColdKV::ReconstructedF32>;
+typedef decltype(inkling2_resident_attention_split_parallel<half, 8, Inkling2ColdKV::ReconstructedF32>) inkling2_attention_split_parallel_cold_f32_qk8_t;
+template [[host_name("inkling2_resident_attention_split_qk8_cold_f32")]] kernel inkling2_attention_split_parallel_cold_f32_qk8_t inkling2_resident_attention_split_parallel<half, 8, Inkling2ColdKV::ReconstructedF32>;
 
 // Merge local softmax tuples. The sink contributes one zero logit globally,
 // then the resulting context is gated exactly as in the regular kernel.

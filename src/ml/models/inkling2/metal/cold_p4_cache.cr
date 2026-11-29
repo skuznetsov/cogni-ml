@@ -13,12 +13,17 @@ module ML::GGUF
     getter cold_bytes : Int64
     getter limit : Int32
 
+    @cold_heads : Int32
+    @kv_width : Int32
+    @reconstructed_f32 = false
     @attached = false
 
     def initialize(source_keys : ML::MetalBuffer, source_values : ML::MetalBuffer,
                    @prefix_end : Int32, @limit : Int32, heads : Int32, kv_width : Int32)
       @cold_rows = @prefix_end - HOT_ROWS
       cold_heads = (@cold_rows.to_i64 * heads).to_i32
+      @cold_heads = cold_heads
+      @kv_width = kv_width
       @cold_bytes = cold_heads.to_i64 * Inkling2ColdP4Codec::ROW_BYTES
       row_bytes = kv_width.to_i64 * sizeof(UInt16)
       size = @cold_bytes + (@limit - @cold_rows) * row_bytes
@@ -43,6 +48,58 @@ module ML::GGUF
 
     def attach : Nil
       @attached = true
+    end
+
+    def attached? : Bool
+      @attached
+    end
+
+    def reconstructed_f32? : Bool
+      @reconstructed_f32
+    end
+
+    # Replace both packed buffers only after both FP32 buffers have been
+    # allocated and populated. The committed FP16 suffix remains byte-identical
+    # at its new offset, while the continuation reserve keeps the same capacity.
+    def reconstruct_f32! : Nil
+      return if @reconstructed_f32
+      raise ArgumentError.new("Cold P4 buffers are invalid") unless @keys.valid? && @values.valid?
+
+      packed_keys = @keys
+      packed_values = @values
+      packed_cold_bytes = @cold_bytes
+      float_cold_bytes = @cold_heads.to_i64 * Inkling2ColdP4Codec::VALUES * sizeof(Float32)
+      row_bytes = @kv_width.to_i64 * sizeof(UInt16)
+      suffix_rows = @limit - @cold_rows
+      size = float_cold_bytes + suffix_rows.to_i64 * row_bytes
+      committed_suffix_bytes = (@prefix_end - @cold_rows).to_i64 * row_bytes
+      new_keys = nil.as(ML::MetalBuffer?)
+      new_values = nil.as(ML::MetalBuffer?)
+
+      begin
+        new_keys = ML::MetalBuffer.new(size, packed_keys.storage_mode)
+        new_values = ML::MetalBuffer.new(size, packed_values.storage_mode)
+        Inkling2ColdP4Codec.decode_f32(packed_keys.contents.as(UInt32*),
+          new_keys.not_nil!.contents.as(Float32*), @cold_heads)
+        Inkling2ColdP4Codec.decode_f32(packed_values.contents.as(UInt32*),
+          new_values.not_nil!.contents.as(Float32*), @cold_heads)
+
+        key_suffix = new_keys.not_nil!.contents.as(UInt8*) + float_cold_bytes
+        value_suffix = new_values.not_nil!.contents.as(UInt8*) + float_cold_bytes
+        key_suffix.copy_from(packed_keys.contents.as(UInt8*) + packed_cold_bytes, committed_suffix_bytes)
+        value_suffix.copy_from(packed_values.contents.as(UInt8*) + packed_cold_bytes, committed_suffix_bytes)
+      rescue ex
+        new_keys.try(&.release)
+        new_values.try(&.release)
+        raise ex
+      end
+
+      @keys = new_keys.not_nil!
+      @values = new_values.not_nil!
+      @cold_bytes = float_cold_bytes
+      @reconstructed_f32 = true
+      packed_keys.release
+      packed_values.release
     end
 
     def close : Nil
@@ -94,6 +151,24 @@ module ML::GGUF
       cache.attach
     end
 
+    # Rebuild an installed packed prefix as contiguous FP32 cold rows while
+    # preserving the committed FP16 suffix and its reserved continuation.
+    # The caller must invoke this between completed commands.
+    def reconstruct_installed_cold_p4_f32 : Nil
+      ensure_open!
+      cache = @cold_p4 || raise ArgumentError.new("Cold P4 is not installed")
+      unless cache.attached? && @pending_cold_p4.nil? && @last_end_position == cache.prefix_end &&
+             @retired_caches.empty? && @speculation_start_position.nil? &&
+             @k_cache.try(&.same?(cache.keys)) && @v_cache.try(&.same?(cache.values)) &&
+             cache.keys.valid? && cache.values.valid?
+        raise ArgumentError.new("Cold P4 reconstruction requires an idle attached cache at its sealed prefix")
+      end
+
+      cache.reconstruct_f32!
+      @k_cache = cache.keys
+      @v_cache = cache.values
+    end
+
     private def validate_pending_cold_p4!(cache : Inkling2ColdP4Cache) : Nil
       ensure_open!
       unless @pending_cold_p4.try(&.same?(cache)) && @last_end_position == cache.prefix_end &&
@@ -123,12 +198,26 @@ module ML::GGUF
       discard_pending_cold_p4 if @pending_cold_p4.try(&.prefix_end) != end_position
     end
 
-    private def read_cold_p4_row(buffer : ML::MetalBuffer, row : Int32) : Array(Float32)
+    private def read_cold_p4_row(buffer : ML::MetalBuffer, row : Int32, *, affine : Bool = false) : Array(Float32)
+      if cache = @cold_p4
+        if cache.reconstructed_f32?
+          values = buffer.contents.as(Float32*)
+          return Array(Float32).new(@kv_width) do |index|
+            head = row.to_i64 * @config.n_head_kv + index // Inkling2ColdP4Codec::VALUES
+            values[head * Inkling2ColdP4Codec::VALUES + index % Inkling2ColdP4Codec::VALUES]
+          end
+        end
+      end
+
       values = buffer.contents.as(UInt32*)
       Array(Float32).new(@kv_width) do |index|
-        head = row.to_i64 * @config.n_head_kv + index // 128
+        head = row.to_i64 * @config.n_head_kv + index // Inkling2ColdP4Codec::VALUES
         ptr = values + head * Inkling2ColdP4Codec::ROW_WORDS
-        Dequant.fp16_to_f32(Inkling2ColdP4Codec.decode_f16_bits(ptr, index % 128))
+        if affine
+          Inkling2ColdP4Codec.decode_channel(ptr, index % Inkling2ColdP4Codec::VALUES)
+        else
+          Dequant.fp16_to_f32(Inkling2ColdP4Codec.decode_f16_bits(ptr, index % Inkling2ColdP4Codec::VALUES))
+        end
       end
     end
   end

@@ -500,6 +500,8 @@ module ML::GGUF
       @last_encoded_end_position : Int32? = nil
       @speculation_start_position : Int32? = nil
       @closed = false
+      @probe_affine_cold_p4 = false
+      @probe_global_partition_limit : Int32? = nil
 
       def initialize(@config : Inkling2Config, @sliding : Bool, @max_seq : Int32, *,
                      @rollback_rows : Int32 = 0, @prefill_mode : PrefillMode = PrefillMode::Regular,
@@ -711,7 +713,8 @@ module ML::GGUF
         value_cache = @v_cache || raise IndexError.new("Inkling 2 resident cache has no values")
         if cache = @cold_p4
           if index < cache.cold_rows
-            return {read_cold_p4_row(key_cache, index), read_cold_p4_row(value_cache, index), index}
+            return {read_cold_p4_row(key_cache, index, affine: @probe_affine_cold_p4),
+                    read_cold_p4_row(value_cache, index, affine: @probe_affine_cold_p4), index}
           end
           slot = index - cache.cold_rows
           return {read_cache_row(key_cache, slot, cache.cold_bytes), read_cache_row(value_cache, slot, cache.cold_bytes), index}
@@ -722,6 +725,15 @@ module ML::GGUF
 
       def cache_bytes : Int64
         (@k_cache.try(&.size) || 0_i64) + (@v_cache.try(&.size) || 0_i64)
+      end
+
+      # Benchmark both readers and geometries over a single sealed prefix.
+      def set_probe_split_attention(affine_cold_p4 : Bool = false, global_partition_limit : Int32? = nil) : Nil
+        if global_partition_limit && !global_partition_limit.in?(128..FAST_SPLIT_PARALLEL_SCORE_LIMIT)
+          raise ArgumentError.new("Split attention probe limit must be between 128 and 4096 scores")
+        end
+        @probe_affine_cold_p4 = affine_cold_p4
+        @probe_global_partition_limit = global_partition_limit
       end
 
       private def read_cache_row(cache : ML::MetalBuffer, slot : Int32, byte_offset = 0_i64) : Array(Float32)
@@ -1203,15 +1215,14 @@ module ML::GGUF
           relative_extent, partitions, decode_block: decode_block)
       end
 
-      # Fast global split-K keeps each partition at or below the 4096-score
-      # parallel limit. All other paths retain the historical four partitions.
+      # Fast global split-K keeps each partition within the parallel limit.
+      # The benchmark override leaves the sliding and regular paths alone.
       private def fast_global_split_partition_count(keys : Int32) : Int32
         return SPLIT_KEY_PARTITIONS unless @prefill_mode.fast? && !@sliding &&
-                                           @config.head_dim == 128 && @config.rel_dim == 16 &&
-                                           keys > SPLIT_KEY_PARTITIONS * FAST_SPLIT_PARALLEL_SCORE_LIMIT
+                                           @config.head_dim == 128 && @config.rel_dim == 16
 
-        partitions = keys // FAST_SPLIT_PARALLEL_SCORE_LIMIT
-        partitions += 1 if keys % FAST_SPLIT_PARALLEL_SCORE_LIMIT != 0
+        limit = @probe_global_partition_limit || FAST_SPLIT_PARALLEL_SCORE_LIMIT
+        partitions = (keys - 1) // limit + 1
         Math.max(SPLIT_KEY_PARTITIONS, partitions)
       end
 
@@ -1312,7 +1323,17 @@ module ML::GGUF
           threads = 32
           shared_floats = Math.min(partition_size, SPLIT_SCORE_CACHE_LIMIT)
         end
-        pipeline_name = @cold_p4 ? "#{split_pipeline}_cold_p4" : kv_pipeline_name(split_pipeline)
+        pipeline_name = if cache = @cold_p4
+                          if cache.reconstructed_f32?
+                            "#{split_pipeline}_cold_f32"
+                          elsif @probe_affine_cold_p4
+                            "#{split_pipeline}_cold_p4_affine"
+                          else
+                            "#{split_pipeline}_cold_p4"
+                          end
+                        else
+                          kv_pipeline_name(split_pipeline)
+                        end
         encoder.set_pipeline(pipeline(pipeline_name))
         bind_attention_inputs(encoder, q, k, v, q_rel, gate, sink, relative_bias,
           start, rows, relative_extent, query_row_offset)

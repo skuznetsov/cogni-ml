@@ -27,9 +27,11 @@ describe ML::GGUF::Inkling2ColdP4Codec do
     end
     destination = Array(UInt32).new(head_rows * (row_bytes // sizeof(UInt32)), 0_u32)
     roundtrip = Array(UInt16).new(head_rows * values_per_head, 0_u16)
+    f32_roundtrip = Array(Float32).new(head_rows * values_per_head, 0.0_f32)
 
     codec.encode(source.to_unsafe, destination.to_unsafe, head_rows)
     codec.decode(destination.to_unsafe, roundtrip.to_unsafe, head_rows)
+    codec.decode_f32(destination.to_unsafe, f32_roundtrip.to_unsafe, head_rows)
 
     head_rows.times do |row|
       source_offset = row * values_per_head
@@ -62,6 +64,7 @@ describe ML::GGUF::Inkling2ColdP4Codec do
         expected_half = ML::Float16Bits.truncate_f32(decoded[channel])
         codec.decode_f16_bits(record, channel).should eq(expected_half)
         roundtrip[row * values_per_head + channel].should eq(expected_half)
+        f32_roundtrip[row * values_per_head + channel].unsafe_as(UInt32).should eq(decoded[channel].unsafe_as(UInt32))
       end
     end
   end
@@ -77,19 +80,48 @@ describe ML::GGUF::Inkling2ColdP4Codec do
     end
   end
 
+  it "reconstructs packed P4 directly to Float32 without half rounding" do
+    source = Array(UInt16).new(values_per_head) do |channel|
+      value = (((channel * 37) % 257) - 128).to_f32 / 19.0_f32
+      ML::Float16Bits.truncate_f32(value)
+    end
+    packed = Array(UInt32).new(row_bytes // sizeof(UInt32), 0_u32)
+    legacy = Array(UInt16).new(values_per_head, 0_u16)
+    reconstructed = Array(Float32).new(values_per_head, 0.0_f32)
+
+    codec.encode(source.to_unsafe, packed.to_unsafe, 1)
+    codec.decode(packed.to_unsafe, legacy.to_unsafe, 1)
+    codec.decode_f32(packed.to_unsafe, reconstructed.to_unsafe, 1)
+
+    differs_from_half = false
+    values_per_head.times do |channel|
+      scalar = codec.decode_channel(packed.to_unsafe, channel)
+      reconstructed[channel].unsafe_as(UInt32).should eq(scalar.unsafe_as(UInt32))
+      legacy_f32 = codec.fp16_to_f32(legacy[channel])
+      differs_from_half ||= legacy_f32.unsafe_as(UInt32) != scalar.unsafe_as(UInt32)
+    end
+    differs_from_half.should be_true
+  end
+
   it "leaves an empty output untouched and rejects a negative head count" do
     source = Pointer(UInt16).null
     packed = Array(UInt32).new(ML::GGUF::Inkling2ColdP4Codec::ROW_WORDS, 0xdeadbeef_u32)
     restored = Pointer(UInt16).null
+    restored_f32 = Array(Float32).new(values_per_head, 0x12345678_u32.unsafe_as(Float32))
 
     codec.encode(source, packed.to_unsafe, 0)
     codec.decode(packed.to_unsafe, restored, 0)
+    codec.decode_f32(packed.to_unsafe, restored_f32.to_unsafe, 0)
     packed.each { |word| word.should eq(0xdeadbeef_u32) }
+    restored_f32.each { |value| value.unsafe_as(UInt32).should eq(0x12345678_u32) }
     expect_raises(ArgumentError, /head row count/) do
       codec.encode(source, packed.to_unsafe, -1)
     end
     expect_raises(ArgumentError, /head row count/) do
       codec.decode(packed.to_unsafe, restored, -1)
+    end
+    expect_raises(ArgumentError, /head row count/) do
+      codec.decode_f32(packed.to_unsafe, restored_f32.to_unsafe, -1)
     end
   end
 

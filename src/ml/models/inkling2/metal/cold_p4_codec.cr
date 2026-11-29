@@ -90,6 +90,24 @@ module ML::GGUF
       end
     end
 
+    # Decode contiguous packed heads to FP32 without passing through the
+    # attention cache's FP16 store convention.
+    def decode_f32(source : Pointer(UInt32), destination : Pointer(Float32), head_rows : Int32) : Nil
+      validate_head_rows!(head_rows)
+      return if head_rows == 0
+
+      source_bytes = source.as(UInt8*)
+      head_rows.times do |head|
+        row = source_bytes + head.to_i64 * ROW_BYTES
+        destination_offset = head.to_i64 * VALUES
+        mean = read_u32_le(row, 0).unsafe_as(Float32)
+        sigma = read_u32_le(row, 4).unsafe_as(Float32)
+        VALUES.times do |channel|
+          destination[destination_offset + channel] = decode_channel(row, channel, mean, sigma)
+        end
+      end
+    end
+
     # Scalar Float32 decode for CPU oracles and per-channel probes.
     def decode_channel(source : Pointer(UInt32), channel : Int32) : Float32
       unless channel >= 0 && channel < VALUES
@@ -130,6 +148,11 @@ module ML::GGUF
     private def decode_channel(source : Pointer(UInt8), channel : Int32) : Float32
       mean = read_u32_le(source, 0).unsafe_as(Float32)
       sigma = read_u32_le(source, 4).unsafe_as(Float32)
+      decode_channel(source, channel, mean, sigma)
+    end
+
+    private def decode_channel(source : Pointer(UInt8), channel : Int32,
+                               mean : Float32, sigma : Float32) : Float32
       packed = source[2 * sizeof(Float32) + channel // 2]
       code = ((packed >> ((channel % 2) * 4)) & 0x0f_u8).to_i32
       prefix = if code < 8
