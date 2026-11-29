@@ -449,9 +449,10 @@ module ML::GGUF
           raise "Inkling 2 engine is closed" if @closed
           validate_prefill!(tokens, 0)
           begin
+            # A failed command may interrupt growth of the shared global KV.
+            reset(dspark) if @failed
             logits, reused = @resident.not_nil!.prefill_request(tokens, step, dspark)
             @position = tokens.size
-            @failed = false
             return {logits, reused}
           rescue ex
             @failed = true

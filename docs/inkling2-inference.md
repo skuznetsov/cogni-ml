@@ -347,7 +347,8 @@ Each model instance may keep two GPU snapshots for its current token lineage.
 Snapshots share one linear global-KV allocation. A snapshot is reusable only
 for the matching token prefix; a divergent lineage invalidates affected
 snapshots before any write, and a cache miss clears the lineage before cold
-evaluation. Restoring a snapshot also copies sliding KV, convolution state,
+evaluation. The next request rebuilds the prompt from position zero after a
+failed forward pass. Restoring a snapshot copies sliding KV, convolution state,
 and any saved DSpark state and restores the logits at the snapshot endpoint.
 With FP16-all KV and the four-row verifier reserve, two snapshots require
 about 340 MiB for target state and endpoint logits. DSpark adds its staged taps

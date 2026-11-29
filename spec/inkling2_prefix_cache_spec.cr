@@ -2,8 +2,43 @@ require "spec"
 require "../src/ml/models/inkling2/engine"
 
 {% if flag?(:darwin) && !flag?(:cpu_only) %}
+  private class Inkling2PrefixRecoveryEngine < ML::GGUF::Inkling2Engine
+    def fail_decode_after_write(token : Int32) : Nil
+      evaluate_token(token) do
+        @resident.not_nil!.forward(token, @position, false)
+        raise "Injected decode failure"
+      end
+    end
+  end
+
   if model = ENV["INKLING2_PREFIX_CACHE_TEST_MODEL"]?
     describe "Inkling 2 resident request prefix cache" do
+      it "rebuilds the prompt after a decode failure" do
+        step = 512
+        draft = ENV["INKLING2_PREFIX_CACHE_TEST_DSPARK"]?
+        engine = Inkling2PrefixRecoveryEngine.new(model, 2 * step, metal: true, fast_prefill: true,
+          kv_cache: ML::GGUF::Inkling2KVCache::F16All, dspark_path: draft, prefix_cache_step: step)
+        begin
+          prompt = Array(Int32).new(step) { |i| 256 + (i * 79) % 8192 }
+          expected, hit = engine.prefill_request(prompt)
+          hit.should eq(0)
+          token = ML::GGUF::Inkling2Engine.greedy_token_id(expected)
+          expected_next = engine.forward(token).not_nil!
+          _, hit = engine.prefill_request(prompt)
+          hit.should eq(prompt.size)
+          expect_raises(Exception, "Injected decode failure") { engine.fail_decode_after_write(token) }
+          expect_raises(Exception, /must be reset/) { engine.forward(token) }
+
+          recovered, hit = engine.prefill_request(prompt)
+          hit.should eq(0)
+          engine.position.should eq(prompt.size)
+          recovered.map(&.unsafe_as(UInt32)).should eq(expected.map(&.unsafe_as(UInt32)))
+          engine.forward(token).not_nil!.map(&.unsafe_as(UInt32)).should eq(expected_next.map(&.unsafe_as(UInt32)))
+        ensure
+          engine.close
+        end
+      end
+
       it "restores across a ring wrap and discards a divergent snapshot before writing" do
         step = ENV["INKLING2_PREFIX_CACHE_TEST_STEP"]?.try(&.to_i) || 1024
         draft = ENV["INKLING2_PREFIX_CACHE_TEST_DSPARK"]?
