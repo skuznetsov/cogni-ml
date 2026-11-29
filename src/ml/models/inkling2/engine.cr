@@ -139,7 +139,12 @@ module ML::GGUF
       @resident : Inkling2Resident? = nil
     {% end %}
     {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+      private OFFLINE_PREFIX_MIN_RESERVE = 512
+
+      private record OfflinePrefixContinuation, capacity : Int32, ids : Array(Int32)
+
       @offline_prefix : Inkling2OfflinePrefix? = nil
+      @offline_prefix_continuation : OfflinePrefixContinuation? = nil
     {% end %}
     @core_prefix = [] of Int32
     @pending_core = {} of Int32 => PendingCore
@@ -264,6 +269,9 @@ module ML::GGUF
       begin
         result = yield
         @position += 1
+        {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+          @offline_prefix_continuation.try(&.ids.push(token))
+        {% end %}
         result
       rescue ex
         @failed = true
@@ -480,10 +488,12 @@ module ML::GGUF
     end
 
     # Pin the operator-provided archive index before accepting requests.
-    def load_prefix_snapshot(path : String) : Nil
+    def load_prefix_snapshot(path : String, *, retain : Bool = false) : Nil
       {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
         backend = offline_prefix_backend!
-        @offline_prefix = Inkling2OfflinePrefix.new(path, @weights.gguf, @max_seq, backend.offline_prefix_tile, config.vocab_size)
+        @offline_prefix = Inkling2OfflinePrefix.new(path, @weights.gguf, @max_seq, backend.offline_prefix_tile,
+          config.vocab_size, retain: retain)
+        @offline_prefix_continuation = nil
       {% else %}
         raise ArgumentError.new("Inkling 2 offline snapshots require Apple Silicon Metal and QBit P4")
       {% end %}
@@ -499,17 +509,41 @@ module ML::GGUF
       end
 
       private def prefill_offline_prefix(snapshot : Inkling2OfflinePrefix, backend : Inkling2Resident,
-                                         tokens : Array(Int32), limit : Int32) : Array(Float32)
+                                         tokens : Array(Int32), limit : Int32, dspark : Bool) : {Array(Float32), Int32}
         end_position = tokens.size + limit
-        logits = snapshot.restore(backend, end_position)
-        @position = snapshot.rows
-        @cold_p4_limit = end_position
-        return logits if tokens.size == snapshot.rows
+        start = snapshot.rows
+        if !@failed && (continuation = @offline_prefix_continuation) && end_position <= continuation.capacity
+          # Only successful forwards enter this tape. The most recently emitted
+          # token may still be pending at a stop, at EOS, or at the limit.
+          if tokens.size > @position && @position == start + continuation.ids.size &&
+             continuation.ids.each_with_index.all? { |id, i| id == tokens[start + i] }
+            start = @position
+          else
+            logits = backend.restore_retained_offline_prefix
+            continuation.ids.clear
+          end
+        else
+          reset(dspark)
+          capacity = end_position
+          if snapshot.retain?
+            reserve = Math.min(OFFLINE_PREFIX_MIN_RESERVE, @max_seq - start)
+            capacity = Math.max(capacity, start + reserve)
+          end
+          logits = snapshot.restore(backend, capacity)
+          if snapshot.retain?
+            backend.retain_offline_prefix(start, logits)
+            @offline_prefix_continuation = OfflinePrefixContinuation.new(capacity, [] of Int32)
+          end
+        end
 
-        (snapshot.rows...tokens.size - 1).each do |index|
+        @position = start
+        @cold_p4_limit = end_position
+        return {logits.not_nil!, start} if tokens.size == start
+
+        (start...tokens.size - 1).each do |index|
           forward(tokens[index], logits: false)
         end
-        forward(tokens.last).not_nil!
+        {forward(tokens.last).not_nil!, start}
       end
     {% end %}
 
@@ -522,15 +556,16 @@ module ML::GGUF
             raise ArgumentError.new("Inkling 2 QBit P4 requires a completion budget within the context")
           end
           validate_prefill!(tokens, 0)
-          reset(dspark)
+          raise "Inkling 2 engine is closed" if @closed
           backend = @resident.not_nil!
           pack = tokens.size > Inkling2ColdP4Cache::HOT_ROWS && limit > 1
           begin
             {% if flag?(:aarch64) %}
               if (snapshot = @offline_prefix) && snapshot.matches?(tokens)
-                return {prefill_offline_prefix(snapshot, backend, tokens, limit), snapshot.rows}
+                return prefill_offline_prefix(snapshot, backend, tokens, limit, dspark)
               end
             {% end %}
+            reset(dspark)
             backend.reserve_cold_global_kv(0, tokens.size) if pack
             logits = prefill(tokens)
             if pack
@@ -648,6 +683,9 @@ module ML::GGUF
       @backfilled_passes = 0_i64
       @position = 0
       @cold_p4_limit = nil
+      {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+        @offline_prefix_continuation = nil
+      {% end %}
       @failed = false
     end
 
@@ -663,6 +701,9 @@ module ML::GGUF
       @attention.clear
       @ffn_conv.clear
       @pending_core.clear
+      {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+        @offline_prefix_continuation = nil
+      {% end %}
     end
 
     private def config : Inkling2Config

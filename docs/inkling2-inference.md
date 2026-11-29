@@ -380,11 +380,24 @@ convolution history. Use a trusted local directory on a dedicated endpoint.
 The writer requires a new directory. The versioned manifest records the
 model digest, layout and a checksum for each component. Startup with a snapshot
 reads the full GGUF to verify its digest. Keep the server running across harness
-requests to amortize startup. Each hit validates the payload before continuing.
+requests to amortize startup. By default, each hit validates the payload before
+continuing.
 A failed hit aborts the request. A streamed request can close before its
 terminal SSE event. Snapshot files are managed explicitly by the operator.
 Rebuild the snapshot when its format or serving profile changes. Removing
 `--prefix-snapshot` returns the server to ordinary QBit P4 requests.
+
+Add `--retain-prefix-snapshot` for repeated requests against the same seal.
+The first hit validates the archive and keeps its global KV and a copy of the
+mutable state in memory. Subsequent matching requests can rewind to the seal
+or extend the exact committed token prefix in place. The reported cached count
+includes the committed continuation when reused. Emitted tokens that have
+yet to be forwarded must still be supplied as part of the new prompt.
+The worker reserves at least 512 continuation rows when context allows and
+enforces the requested output budget on each request. A miss or failed execution
+causes the next matching request to reload from disk. A request exceeding the
+reserve reloads during that request. The worker keeps the verified in-memory
+image through file changes until eviction. Restart it when replacing an archive.
 
 ### Experimental prompt-prefix snapshots
 

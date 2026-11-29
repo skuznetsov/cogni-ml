@@ -138,6 +138,22 @@ module ML::GGUF
       @prefill_rows
     end
 
+    # Both portions of the sealed global cache stay at fixed offsets. Only
+    # sliding KV and convolution histories must be restored after appends.
+    def retain_offline_prefix(position : Int32, logits : Array(Float32)) : Nil
+      validate_offline_prefix_profile!(position)
+      buffers = [] of ML::MetalBuffer
+      @visits.each(&.append_prefix_buffers(buffers))
+      @retained_offline_prefix = copy_prefix_snapshot(position, logits, buffers)
+    end
+
+    def restore_retained_offline_prefix : Array(Float32)
+      snapshot = @retained_offline_prefix.not_nil!
+      snapshot.copy(restore: true)
+      @visits.each(&.reset(snapshot.position))
+      snapshot.logits.dup
+    end
+
     # Save exposes the live committed state. Restore writes into staged packed
     # pairs and any missing mutable rings, then installs them after the block
     # has validated and filled every component.

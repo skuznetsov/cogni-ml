@@ -13,6 +13,13 @@ require "../src/ml/models/inkling2/engine"
     logits.map { |value| value.unsafe_as(UInt32) }
   end
 
+  private def inkling2_offline_prefix_write_last_byte(path : String, byte : UInt8) : Nil
+    File.open(path, "r+b") do |file|
+      file.seek(-1, IO::Seek::End)
+      file.write_byte(byte)
+    end
+  end
+
   private def inkling2_offline_prefix_reference(
     engine : Inkling2OfflinePrefixEngine,
     prefix : Array(Int32),
@@ -75,10 +82,12 @@ require "../src/ml/models/inkling2/engine"
           inkling2_offline_prefix_bits(actual_a).should eq(inkling2_offline_prefix_bits(expected_a))
           (prefix.size + suffix_a.size).should eq(reader.position)
           continuation = inkling2_offline_prefix_tokens(requested, 23)
-          continuation.first(4).each do |token|
+          expected_continuation = continuation.first(4).map do |token|
             reference = writer.forward(token).not_nil!
             restored = reader.forward(token).not_nil!
-            inkling2_offline_prefix_bits(restored).should eq(inkling2_offline_prefix_bits(reference))
+            expected_bits = inkling2_offline_prefix_bits(reference)
+            inkling2_offline_prefix_bits(restored).should eq(expected_bits)
+            expected_bits
           end
           continuation[4..].each { |token| reader.forward(token, logits: false) }
           (prefix.size + suffix_a.size + requested).should eq(reader.position)
@@ -107,10 +116,7 @@ require "../src/ml/models/inkling2/engine"
             file.seek(-1, IO::Seek::End)
             file.read_byte.not_nil!
           end
-          File.open(state_path, "r+b") do |file|
-            file.seek(-1, IO::Seek::End)
-            file.write_byte(original_byte ^ 1_u8)
-          end
+          inkling2_offline_prefix_write_last_byte(state_path, original_byte ^ 1_u8)
           expect_raises(ArgumentError, /checksum mismatch/) do
             reader.prefill_request(prefix, completion_tokens: requested)
           end
@@ -118,13 +124,55 @@ require "../src/ml/models/inkling2/engine"
 
           # Restore the artifact bytes; the next request must reset the failed
           # engine and reuse the clean startup index successfully.
-          File.open(state_path, "r+b") do |file|
-            file.seek(-1, IO::Seek::End)
-            file.write_byte(original_byte)
-          end
+          inkling2_offline_prefix_write_last_byte(state_path, original_byte)
           recovered, cached = reader.prefill_request(prefix, completion_tokens: requested)
           cached.should eq(prefix.size)
           inkling2_offline_prefix_bits(recovered).should eq(inkling2_offline_prefix_bits(expected_prefix))
+
+          # Keep the verified image and prove that both warm paths can run
+          # when the disk payload is no longer valid.
+          reader.load_prefix_snapshot(archive, retain: true)
+          actual_a, cached = reader.prefill_request(prefix + suffix_a, completion_tokens: requested)
+          cached.should eq(prefix.size)
+          inkling2_offline_prefix_bits(actual_a).should eq(inkling2_offline_prefix_bits(expected_a))
+          inkling2_offline_prefix_write_last_byte(state_path, original_byte ^ 1_u8)
+
+          reader.forward(continuation[0], logits: false)
+          committed = reader.position
+          actual, cached = reader.prefill_request(prefix + suffix_a + continuation.first(2), completion_tokens: requested)
+          cached.should eq(committed)
+          reader.position.should eq(committed + 1)
+          inkling2_offline_prefix_bits(actual).should eq(expected_continuation[1])
+
+          actual_b, cached = reader.prefill_request(prefix + suffix_b, completion_tokens: requested)
+          cached.should eq(prefix.size)
+          inkling2_offline_prefix_bits(actual_b).should eq(inkling2_offline_prefix_bits(expected_b))
+
+          actual_prefix, cached = reader.prefill_request(prefix, completion_tokens: 1)
+          cached.should eq(prefix.size)
+          inkling2_offline_prefix_bits(actual_prefix).should eq(inkling2_offline_prefix_bits(expected_prefix))
+          actual_prefix[0] = 1234_f32
+          reader.forward(continuation[0], logits: false)
+          expect_raises(ArgumentError, /completion reserve is full/) { reader.forward(continuation[1], logits: false) }
+          actual_prefix, _ = reader.prefill_request(prefix, completion_tokens: 1)
+          inkling2_offline_prefix_bits(actual_prefix).should eq(inkling2_offline_prefix_bits(expected_prefix))
+
+          # A capacity miss must use the checked disk path. After recovery,
+          # an ordinary unrelated request must evict the retained lineage.
+          expect_raises(ArgumentError, /checksum mismatch/) do
+            reader.prefill_request(prefix, completion_tokens: 513)
+          end
+          expect_raises(Exception, /must be reset/) { reader.forward(0, logits: false) }
+          inkling2_offline_prefix_write_last_byte(state_path, original_byte)
+          recovered, _ = reader.prefill_request(prefix, completion_tokens: requested)
+          inkling2_offline_prefix_bits(recovered).should eq(inkling2_offline_prefix_bits(expected_prefix))
+
+          inkling2_offline_prefix_write_last_byte(state_path, original_byte ^ 1_u8)
+          _, short_hit = reader.prefill_request(inkling2_offline_prefix_tokens(32, 17), completion_tokens: 2)
+          short_hit.should be_nil
+          expect_raises(ArgumentError, /checksum mismatch/) do
+            reader.prefill_request(prefix, completion_tokens: requested)
+          end
         ensure
           writer.close
           reader.close

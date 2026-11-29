@@ -22,6 +22,7 @@ module ML::GGUF
 
     @prefix_tokens = [] of Int32
     @prefix_snapshots = [] of PrefixSnapshot
+    @retained_offline_prefix : PrefixSnapshot? = nil
 
     # Global KV is an append-only shared prefix. A branch must drop any
     # snapshots beyond its restore point before touching the shared suffix.
@@ -80,12 +81,17 @@ module ML::GGUF
       buffers = [] of ML::MetalBuffer
       @visits.each(&.append_prefix_buffers(buffers))
       draft_state = @dspark.try(&.prefix_state(buffers))
+      @prefix_snapshots << copy_prefix_snapshot(position, logits, buffers, draft_state)
+    end
+
+    private def copy_prefix_snapshot(position : Int32, logits : Array(Float32), buffers : Array(ML::MetalBuffer),
+                                     draft_state : Inkling2DSpark::PrefixState? = nil) : PrefixSnapshot
       bytes = buffers.sum(0_i64, &.size)
       raise "Inkling 2 prefix snapshot exceeds the Metal blit size limit" if bytes > Int32::MAX
       storage = allocate_private(bytes)
       snapshot = PrefixSnapshot.new(position, logits.dup, storage, buffers, draft_state)
       snapshot.copy(restore: false)
-      @prefix_snapshots << snapshot
+      snapshot
     rescue ex
       storage.try(&.release)
       raise ex
@@ -95,6 +101,8 @@ module ML::GGUF
       @prefix_snapshots.each(&.storage.release)
       @prefix_snapshots.clear
       @prefix_tokens.clear
+      @retained_offline_prefix.try(&.storage.release)
+      @retained_offline_prefix = nil
     end
   end
 end

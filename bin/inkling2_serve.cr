@@ -10,6 +10,7 @@ profile = "fast"
 kv_cache = nil.as(ML::GGUF::Inkling2KVCache?)
 prefix_cache_step = nil.as(Int32?)
 prefix_snapshot = nil.as(String?)
+retain_prefix_snapshot = false
 prefill_tile = nil.as(Int32?)
 ngram = nil.as(Bool?)
 dspark_path = nil.as(String?)
@@ -31,6 +32,7 @@ parser = OptionParser.new do |options|
   end
   options.on("--prefix-cache-step N", "Opt in to prefix snapshots every 512, 1024, or 2048 tokens") { |value| prefix_cache_step = value.to_i }
   options.on("--prefix-snapshot DIR", "Restore matching requests from a local QBit P4 prefix archive") { |value| prefix_snapshot = value }
+  options.on("--retain-prefix-snapshot", "Keep the verified prefix archive in memory across matching requests") { retain_prefix_snapshot = true }
   options.on("--prefill-tile N", "Set an explicit prefill tile (for cache-off comparisons)") { |value| prefill_tile = value.to_i }
   options.on("--dspark PATH", "Use native DSpark greedy drafting (mtp.safetensors)") { |value| dspark_path = value }
   options.on("--no-ngram", "Disable n-gram-assisted greedy verification") { ngram = false }
@@ -61,11 +63,14 @@ begin
   if prefix_snapshot && !cache_layout.qbit_p4?
     raise ArgumentError.new("--prefix-snapshot requires --kv-cache qbit-p4")
   end
+  if retain_prefix_snapshot && !prefix_snapshot
+    raise ArgumentError.new("--retain-prefix-snapshot requires --prefix-snapshot")
+  end
   engine = ML::GGUF::Inkling2Engine.new(path, context, metal: use_metal,
     fast_prefill: profile == "fast", greedy_verifier: ngram, dspark_path: dspark_path,
     prefix_cache_step: prefix_cache_step, prefill_tile: prefill_tile,
     kv_cache: cache_layout)
-  engine.load_prefix_snapshot(prefix_snapshot.not_nil!) if prefix_snapshot
+  engine.load_prefix_snapshot(prefix_snapshot.not_nil!, retain: retain_prefix_snapshot) if prefix_snapshot
   backend = ML::Serve::Inkling2Backend.new(engine)
   api_key = ENV["COGNI_INKLING2_API_KEY"]?.presence
   handler = ML::Serve::OpenAI::Handler.new(backend, model_id, api_key)

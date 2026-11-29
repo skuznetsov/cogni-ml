@@ -21,13 +21,15 @@ module ML::GGUF
     end
 
     getter rows : Int32
+    getter? retain : Bool
 
     @manifest : Manifest
     @prefix : Array(Int32)
     @payload_path : String
     @vocab_size : Int32
 
-    def initialize(path : String, gguf : GGUFFile, context : Int32, tile : Int32, @vocab_size : Int32)
+    def initialize(path : String, gguf : GGUFFile, context : Int32, tile : Int32, @vocab_size : Int32,
+                   *, @retain : Bool = false)
       @payload_path = File.join(path, "state.bin")
       @manifest = File.open(File.join(path, "manifest.json"), "rb") do |file|
         size = file.size
