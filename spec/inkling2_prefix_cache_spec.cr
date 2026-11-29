@@ -42,14 +42,17 @@ require "../src/ml/models/inkling2/engine"
       it "restores across a ring wrap and discards a divergent snapshot before writing" do
         step = ENV["INKLING2_PREFIX_CACHE_TEST_STEP"]?.try(&.to_i) || 1024
         draft = ENV["INKLING2_PREFIX_CACHE_TEST_DSPARK"]?
-        engine = ML::GGUF::Inkling2Engine.new(model, step * 3, metal: true, fast_prefill: true,
+        # Include a full span older than the first retained DSpark window.
+        oldest = step == 512 ? 3 * step : 2 * step
+        latest = oldest + step
+        engine = ML::GGUF::Inkling2Engine.new(model, latest + 128, metal: true, fast_prefill: true,
           kv_cache: ML::GGUF::Inkling2KVCache::F16All, dspark_path: draft, greedy_verifier: draft.nil?,
           prefix_cache_step: step)
         begin
-          original = Array(Int32).new(2 * step + 64) { |i| 256 + (i * 79) % 8192 }
+          original = Array(Int32).new(latest + 64) { |i| 256 + (i * 79) % 8192 }
           divergent = original.dup
-          (step + 17...divergent.size).each { |i| divergent[i] += 8192 }
-          exact = original.first(2 * step)
+          (oldest + 17...divergent.size).each { |i| divergent[i] += 8192 }
+          exact = original.first(oldest)
           bits = ->(logits : Array(Float32)) { logits.map(&.unsafe_as(UInt32)) }
           verify = ->(logits : Array(Float32)) do
             first = ML::GGUF::Inkling2Engine.greedy_token_id(logits)
@@ -62,8 +65,7 @@ require "../src/ml/models/inkling2/engine"
             end
           end
 
-          cold_divergent, hit = engine.prefill_request(divergent)
-          hit.should eq(0)
+          cold_divergent = engine.prefill(divergent)
           cold_divergent_decode = verify.call(cold_divergent)
           engine.reset
 
@@ -72,12 +74,12 @@ require "../src/ml/models/inkling2/engine"
           cold_original_decode = verify.call(cold_original)
 
           warm_divergent, hit = engine.prefill_request(divergent)
-          hit.should eq(step)
+          hit.should eq(oldest)
           bits.call(warm_divergent).should eq(bits.call(cold_divergent))
           verify.call(warm_divergent).should eq(cold_divergent_decode)
 
           warm_original, hit = engine.prefill_request(original)
-          hit.should eq(step)
+          hit.should eq(oldest)
           bits.call(warm_original).should eq(bits.call(cold_original))
           verify.call(warm_original).should eq(cold_original_decode)
 
@@ -92,8 +94,7 @@ require "../src/ml/models/inkling2/engine"
           exact_decode = verify.call(again)
 
           engine.reset
-          cold_exact, hit = engine.prefill_request(exact)
-          hit.should eq(0)
+          cold_exact = engine.prefill(exact)
           bits.call(cold_exact).should eq(exact_bits)
           verify.call(cold_exact).should eq(exact_decode)
         ensure

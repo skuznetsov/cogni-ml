@@ -274,6 +274,11 @@ module ML::GGUF
     end
 
     def prefill(tokens : Indexable(Int32), position : Int32) : Array(Float32)
+      prefill_tiles(tokens, position, with_logits: true).not_nil!
+    end
+
+    private def prefill_tiles(tokens : Indexable(Int32), position : Int32, *,
+                              with_logits : Bool, capture_from : Int32 = 0) : Array(Float32)?
       ensure_ordinary_mode! if @depth_speculation
       tile_rows = @prefill_rows
       if (append_rows = @append_prefill_rows) && position > 0 && tokens.size >= append_rows
@@ -289,15 +294,15 @@ module ML::GGUF
       ids = @ids.contents.as(Int32*)
       offset = 0
       result = nil
-      capture_from = Math.max(position + tokens.size - Inkling2DSpark::WINDOW, 0)
+      visible_from = Math.max(position + tokens.size - Inkling2DSpark::WINDOW, capture_from)
       while offset < tokens.size
         end_offset = offset < batched_end ? batched_end : tokens.size
         rows = Math.min(tile_rows, end_offset - offset)
         rows.times { |row| ids[row] = tokens[offset + row] }
-        result = evaluate(position + offset, rows, offset + rows == tokens.size, capture_from: capture_from)
+        result = evaluate(position + offset, rows, with_logits && offset + rows == tokens.size, capture_from: visible_from)
         offset += rows
       end
-      result.not_nil!
+      result
     end
 
     def key_value_at(visit : Int32, index : Int32, end_position : Int32)

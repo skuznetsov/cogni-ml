@@ -51,13 +51,20 @@ module ML::GGUF
 
       position = start
       last_boundary = tokens.size - tokens.size % step
+      snapshot_from = last_boundary - step
+      first_span_end = start + Math.min(step, tokens.size - start)
+      # Keep the draft window of the earliest new endpoint. Later spans also
+      # bound capture by their own end to fit the staging buffer.
+      first_endpoint = Math.max(first_span_end, snapshot_from)
+      capture_from = Math.max(first_endpoint - Inkling2DSpark::WINDOW, 0)
       while position < tokens.size
         rows = Math.min(step, tokens.size - position)
-        logits = prefill(tokens[position, rows], position)
-        position += rows
-        if rows == step && position >= last_boundary - step
-          save_prefix(position, logits)
-        end
+        end_position = position + rows
+        save = rows == step && end_position >= snapshot_from
+        logits = prefill_tiles(tokens[position, rows], position,
+          with_logits: save || end_position == tokens.size, capture_from: capture_from)
+        save_prefix(end_position, logits.not_nil!) if save
+        position = end_position
       end
       @prefix_tokens = tokens.first(@prefix_snapshots.last?.try(&.position) || 0)
       {logits.not_nil!, start}
