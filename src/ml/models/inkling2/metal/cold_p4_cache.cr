@@ -1,4 +1,5 @@
 require "./cold_p4_codec"
+require "./cold_p4_pack"
 
 module ML::GGUF
   # Each side stores packed cold heads followed by contiguous FP16 rows.
@@ -19,7 +20,8 @@ module ML::GGUF
     @attached = false
 
     def initialize(source_keys : ML::MetalBuffer, source_values : ML::MetalBuffer,
-                   @prefix_end : Int32, @limit : Int32, heads : Int32, kv_width : Int32)
+                   @prefix_end : Int32, @limit : Int32, heads : Int32, kv_width : Int32,
+                   *, gpu_packer : Inkling2ColdP4Pack? = nil)
       @cold_rows = @prefix_end - HOT_ROWS
       cold_heads = (@cold_rows.to_i64 * heads).to_i32
       @cold_heads = cold_heads
@@ -34,7 +36,11 @@ module ML::GGUF
         {source_keys, source_values}.zip({keys, values}).each do |source, destination|
           source_half = source.contents.as(UInt16*)
           destination_bytes = destination.contents.as(UInt8*)
-          Inkling2ColdP4Codec.encode(source_half, destination_bytes.as(UInt32*), cold_heads)
+          if gpu_packer
+            gpu_packer.pack(source, destination, cold_heads)
+          else
+            Inkling2ColdP4Codec.encode(source_half, destination_bytes.as(UInt32*), cold_heads)
+          end
           (destination_bytes + @cold_bytes).copy_from(source_half.as(UInt8*) + @cold_rows * row_bytes, HOT_ROWS * row_bytes)
         end
       rescue ex
@@ -115,7 +121,8 @@ module ML::GGUF
 
     # These experiment hooks require a completed command and exclusive engine
     # ownership. The frozen prefix remains shared across scalar continuations.
-    def prepare_cold_p4(prefix_end : Int32, append_rows : Int32) : Inkling2ColdP4Cache
+    def prepare_cold_p4(prefix_end : Int32, append_rows : Int32, *,
+                        gpu_packer : Inkling2ColdP4Pack? = nil) : Inkling2ColdP4Cache
       ensure_open!
       unless !@sliding && @kv_storage.f16? && @prefill_mode.fast? && @config.head_dim == 128 && @config.rel_dim == 16
         raise ArgumentError.new("Cold P4 requires fast global FP16 attention with 128/16 channels")
@@ -127,7 +134,7 @@ module ML::GGUF
         raise ArgumentError.new("Cold P4 requires an idle committed prefix and space for its continuation")
       end
       @pending_cold_p4 = Inkling2ColdP4Cache.new(@k_cache.not_nil!, @v_cache.not_nil!, prefix_end,
-        limit.to_i32, @config.n_head_kv, @kv_width)
+        limit.to_i32, @config.n_head_kv, @kv_width, gpu_packer: gpu_packer)
     end
 
     # Materialize exactly the packed representation in the original FP16

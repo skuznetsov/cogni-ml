@@ -3,6 +3,9 @@ require "../src/ml/formats/gguf/dequant"
 require "../src/ml/models/qwen35/qbit/gaussian_codec"
 require "../src/ml/core/float16_bits"
 require "../src/ml/models/inkling2/metal/cold_p4_codec"
+{% if flag?(:darwin) && !flag?(:cpu_only) %}
+  require "../src/ml/models/inkling2/metal/cold_p4_pack"
+{% end %}
 
 describe ML::GGUF::Inkling2ColdP4Codec do
   codec = ML::GGUF::Inkling2ColdP4Codec
@@ -135,3 +138,77 @@ describe ML::GGUF::Inkling2ColdP4Codec do
     end
   end
 end
+
+{% if flag?(:darwin) && !flag?(:cpu_only) %}
+  describe ML::GGUF::Inkling2ColdP4Pack do
+    it "matches canonical bytes for mixed-scale halves, cancellation, and rounding boundaries" do
+      next unless ML::Metal::Device.available?
+
+      codec = ML::GGUF::Inkling2ColdP4Codec
+      heads = 16_393
+      values = ML::GGUF::Inkling2ColdP4Codec::VALUES
+      words = ML::GGUF::Inkling2ColdP4Codec::ROW_WORDS
+      rng = Random.new(0x49533250_u64)
+      input = Array(UInt16).new(heads * values) do |index|
+        channel = index % values
+        case index // values
+        when 0 then 0x8000_u16 # All negative zeros, which the CPU sums from positive zero.
+        when 1 then (channel.even? ? 0x7bff_u16 : 0xfbff_u16)
+        when 2 then (channel.even? ? 0x63ff_u16 : 0x6400_u16)
+        when 3 then (channel.even? ? 0x0001_u16 : 0x8001_u16)
+        when 4
+          # Cancellation down to one minimum FP16 subnormal.
+          if channel < 126
+            channel.even? ? 0x7bff_u16 : 0xfbff_u16
+          else
+            (channel - 126).to_u16
+          end
+        when 5 then 0x7bff_u16
+        when 6, 7
+          # Put sigma just below and just above the binary32 midpoint at 512.
+          magnitude = case channel
+                      when 0, 1 then 0x6c00_u16
+                      when 2..5 then 0x3c00_u16
+                      when 6, 7 then index // values == 7 ? 0x1000_u16 : 0_u16
+                      else           0_u16
+                      end
+          channel.even? ? magnitude : magnitude | 0x8000_u16
+        else
+          bits = rng.rand(65_536).to_u16
+          (bits & 0x7c00_u16) == 0x7c00_u16 ? bits - 0x0400_u16 : bits
+        end
+      end
+      expected = Array(UInt32).new(heads * words, 0_u32)
+      codec.encode(input.to_unsafe, expected.to_unsafe, heads)
+      expected[6 * words + 1].should eq(512.0_f32.unsafe_as(UInt32))
+      expected[7 * words + 1].should eq(expected[6 * words + 1] + 1)
+      source = ML::MetalBuffer.new(input.size.to_i64 * sizeof(UInt16))
+      destination = ML::MetalBuffer.new((heads.to_i64 + 4) * ML::GGUF::Inkling2ColdP4Codec::ROW_BYTES)
+      packer = nil.as(ML::GGUF::Inkling2ColdP4Pack?)
+      begin
+        packer = ML::GGUF::Inkling2ColdP4Pack.new
+        source.write_bytes(input.to_unsafe.as(UInt8*), source.size)
+        output = Slice.new(destination.contents.as(UInt32*), (heads + 4) * words)
+        output.fill(0x12345678_u32)
+        packer.pack(source, destination, heads)
+        first_mismatch = expected.each_index.find { |word| output[word] != expected[word] }
+        first_mismatch.should be_nil
+        output[expected.size, 4 * words].all? { |word| word == 0x12345678_u32 }.should be_true
+
+        # A failure on the last live lane must not poison the next pack.
+        halves = source.contents.as(UInt16*)
+        halves[5 * values - 1] = 0x7e00_u16
+        expect_raises(ArgumentError, /must be finite/) { packer.pack(source, destination, 5) }
+        halves[5 * values - 1] = input[5 * values - 1]
+        output.fill(0x12345678_u32)
+        packer.pack(source, destination, 5)
+        output[0, 5 * words].should eq(Slice.new(expected.to_unsafe, 5 * words))
+        output[5 * words, 3 * words].all? { |word| word == 0x12345678_u32 }.should be_true
+      ensure
+        packer.try(&.close)
+        source.release
+        destination.release
+      end
+    end
+  end
+{% end %}

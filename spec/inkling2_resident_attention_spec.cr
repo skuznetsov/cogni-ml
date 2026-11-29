@@ -1133,7 +1133,7 @@ require "../src/ml/gguf/inkling2_resident_math"
         end
       end
 
-      it "matches an FP16 reconstruction across packed, hot, and newly appended KV" do
+      it "matches an FP16 reconstruction across GPU-packed, hot, and newly appended KV" do
         prefix = 1_541_i32
         reserve = 2_i32
         config = resident_test_config(sliding: false, n_head: 9_i32, n_head_kv: 3_i32,
@@ -1148,6 +1148,7 @@ require "../src/ml/gguf/inkling2_resident_math"
           rollback_rows: 4_i32, prefill_mode: mode, kv_storage: storage)
         reference = ML::GGUF::Inkling2ResidentAttention.new(config, false, config.context_length,
           rollback_rows: 4_i32, prefill_mode: mode, kv_storage: storage)
+        packer = nil.as(ML::GGUF::Inkling2ColdP4Pack?)
         begin
           (0...prefix).step(by: 512) do |start|
             rows = projected[start, Math.min(512, prefix - start)]
@@ -1156,7 +1157,8 @@ require "../src/ml/gguf/inkling2_resident_math"
           end
 
           before = packed.cache_bytes
-          packed_candidate = packed.prepare_cold_p4(prefix, reserve)
+          packer = ML::GGUF::Inkling2ColdP4Pack.new(verify_cpu: true)
+          packed_candidate = packed.prepare_cold_p4(prefix, reserve, gpu_packer: packer)
           reference_candidate = reference.prepare_cold_p4(prefix, reserve)
           reference.reconstruct_cold_p4(reference_candidate)
           packed.install_cold_p4(packed_candidate)
@@ -1195,6 +1197,7 @@ require "../src/ml/gguf/inkling2_resident_math"
           packed.cache_bytes.should eq(0_i64)
           resident_run_tile(packed, 0, [projected[0]], weights, config).all?(&.finite?).should be_true
         ensure
+          packer.try(&.close)
           packed.close
           reference.close
         end
