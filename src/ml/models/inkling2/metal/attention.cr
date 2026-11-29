@@ -901,19 +901,20 @@ module ML::GGUF
         if split_rows > 0
           first_keys = start + split_begin + 1
           last_keys = start + rows
-          first_partitions = fast_global_split_partition_count(first_keys)
-          last_partitions = fast_global_split_partition_count(last_keys)
+          verification_rows = decode_block ? rows : 0_i32
+          first_partitions = fast_global_split_partition_count(first_keys, verification_rows)
+          last_partitions = fast_global_split_partition_count(last_keys, verification_rows)
 
           if split_rows > 1 && first_partitions != last_partitions
-            # A verify4 tile crossing a 4096-score partition boundary must
-            # keep each row's scalar partition count. Query views are sliced,
+            # A verifier tile crossing a partition boundary must keep each
+            # row's partition count. Query views are sliced,
             # while K/V retain the original tile base and row offset.
             row_offset = split_begin
             while row_offset < rows
-              partitions = fast_global_split_partition_count(start + row_offset + 1)
+              partitions = fast_global_split_partition_count(start + row_offset + 1, verification_rows)
               partition_rows = 1_i32
               while row_offset + partition_rows < rows &&
-                    fast_global_split_partition_count(start + row_offset + partition_rows + 1) == partitions
+                    fast_global_split_partition_count(start + row_offset + partition_rows + 1, verification_rows) == partitions
                 partition_rows += 1
               end
 
@@ -1181,13 +1182,16 @@ module ML::GGUF
 
       # Fast global split-K keeps each partition at or below the 4096-score
       # parallel limit. All other paths retain the historical four partitions.
-      private def fast_global_split_partition_count(keys : Int32) : Int32
+      private def fast_global_split_partition_count(keys : Int32, verification_rows : Int32) : Int32
         return SPLIT_KEY_PARTITIONS unless @prefill_mode.fast? && !@sliding &&
                                            @config.head_dim == 128 && @config.rel_dim == 16 &&
                                            keys > SPLIT_KEY_PARTITIONS * FAST_SPLIT_PARALLEL_SCORE_LIMIT
 
         partitions = keys // FAST_SPLIT_PARALLEL_SCORE_LIMIT
         partitions += 1 if keys % FAST_SPLIT_PARALLEL_SCORE_LIMIT != 0
+        # Keep more threadgroups in flight and shorten the per-group value
+        # reduction in the measured five-partition FP16 verifier range.
+        return 16_i32 if partitions == 5 && verification_rows == 4 && @kv_storage.f16?
         Math.max(SPLIT_KEY_PARTITIONS, partitions)
       end
 

@@ -17,8 +17,8 @@ require "../src/ml/gguf/inkling2_resident_math"
   end
 
   class ML::GGUF::Inkling2ResidentAttention
-    def resident_spec_fast_global_split_partition_count(keys : Int32) : Int32
-      fast_global_split_partition_count(keys)
+    def resident_spec_fast_global_split_partition_count(keys : Int32, verification_rows = 0_i32) : Int32
+      fast_global_split_partition_count(keys, verification_rows)
     end
   end
 
@@ -1171,24 +1171,34 @@ require "../src/ml/gguf/inkling2_resident_math"
           head_dim: 128_i32, rel_dim: 16_i32, window: 1_024_i32, max_seq: 20_481_i32)
         fast = ML::GGUF::Inkling2ResidentAttention.new(config, false, 20_481_i32,
           prefill_mode: ML::GGUF::Inkling2ResidentAttention::PrefillMode::Fast)
-        regular = ML::GGUF::Inkling2ResidentAttention.new(config, false, 20_481_i32)
+        f16 = ML::GGUF::Inkling2ResidentAttention::KVStorage::F16
+        fast_f16 = ML::GGUF::Inkling2ResidentAttention.new(config, false, 20_481_i32,
+          prefill_mode: ML::GGUF::Inkling2ResidentAttention::PrefillMode::Fast, kv_storage: f16)
+        regular = ML::GGUF::Inkling2ResidentAttention.new(config, false, 20_481_i32, kv_storage: f16)
         sliding_fast = ML::GGUF::Inkling2ResidentAttention.new(sliding_config, true, 20_481_i32,
-          prefill_mode: ML::GGUF::Inkling2ResidentAttention::PrefillMode::Fast)
+          prefill_mode: ML::GGUF::Inkling2ResidentAttention::PrefillMode::Fast, kv_storage: f16)
         begin
           fast.resident_spec_fast_global_split_partition_count(16_384_i32).should eq(4_i32)
-          fast.resident_spec_fast_global_split_partition_count(16_385_i32).should eq(5_i32)
+          fast.resident_spec_fast_global_split_partition_count(16_385_i32, 4_i32).should eq(5_i32)
           fast.resident_spec_fast_global_split_partition_count(20_480_i32).should eq(5_i32)
           fast.resident_spec_fast_global_split_partition_count(20_481_i32).should eq(6_i32)
-          regular.resident_spec_fast_global_split_partition_count(20_481_i32).should eq(4_i32)
-          sliding_fast.resident_spec_fast_global_split_partition_count(20_481_i32).should eq(4_i32)
+          fast_f16.resident_spec_fast_global_split_partition_count(16_384_i32, 4_i32).should eq(4_i32)
+          fast_f16.resident_spec_fast_global_split_partition_count(16_385_i32, 4_i32).should eq(16_i32)
+          fast_f16.resident_spec_fast_global_split_partition_count(20_480_i32, 4_i32).should eq(16_i32)
+          fast_f16.resident_spec_fast_global_split_partition_count(20_481_i32, 4_i32).should eq(6_i32)
+          fast_f16.resident_spec_fast_global_split_partition_count(16_385_i32, 3_i32).should eq(5_i32)
+          fast_f16.resident_spec_fast_global_split_partition_count(16_385_i32).should eq(5_i32)
+          regular.resident_spec_fast_global_split_partition_count(16_385_i32, 4_i32).should eq(4_i32)
+          sliding_fast.resident_spec_fast_global_split_partition_count(16_385_i32, 4_i32).should eq(4_i32)
         ensure
           fast.close
+          fast_f16.close
           regular.close
           sliding_fast.close
         end
       end
 
-      it "keeps fast scalar and verify4 split-K aligned at the 16,384-key global boundary for F32 and F16 KV" do
+      it "keeps verify4 causal across the 16,384-key global boundary and after rewind" do
         start = 16_381_i32
         max_seq = start + 4
         {ML::GGUF::Inkling2ResidentAttention::KVStorage::F32,
@@ -1233,7 +1243,13 @@ require "../src/ml/gguf/inkling2_resident_math"
             4.times do |row|
               expected.concat(resident_run_tile(scalar, start + row, [block_rows[row]], weights, config))
             end
-            resident_bits(actual).should eq(resident_bits(expected))
+            width = config.n_head * config.head_dim
+            exact_width = kv_storage.f16? ? 3 * width : 4 * width
+            resident_bits(actual[0, exact_width]).should eq(resident_bits(expected[0, exact_width]))
+            # P16 changes the reduction order only for the fourth FP16 row.
+            (exact_width...actual.size).each do |index|
+              (actual[index] - expected[index]).abs.should be < 2e-5_f32
+            end
 
             {start, start + 1, start + 2, start + 3}.each do |position|
               block_key, block_value, block_position = blocked.key_value_at(position, max_seq)
@@ -1248,8 +1264,7 @@ require "../src/ml/gguf/inkling2_resident_math"
             # the two rows that span 16,384/16,385 visible keys.
             blocked.rewind(start + 2)
             replay = resident_run_tile(blocked, start + 2, block_rows[2, 2], weights, config, decode_block: true)
-            width = config.n_head * config.head_dim
-            resident_bits(replay).should eq(resident_bits(actual[2 * width, 2 * width]))
+            resident_bits(replay).should eq(resident_bits(expected[2 * width, 2 * width]))
             {start + 2, start + 3}.each do |position|
               block_key, block_value, _ = blocked.key_value_at(position, max_seq)
               scalar_key, scalar_value, _ = scalar.key_value_at(position, max_seq)
