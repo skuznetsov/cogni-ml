@@ -31,6 +31,7 @@ print_ids = false
 ngram = nil.as(Bool?)
 dspark_path = nil.as(String?)
 profile = "fast"
+kv_cache = nil.as(ML::GGUF::Inkling2KVCache?)
 depth_speculation = false
 loopcd_mode = nil.as(ML::GGUF::Inkling2LoopCD::Mode?)
 loopcd_strength = nil.as(Float32?)
@@ -53,6 +54,9 @@ parser.on("--staged-metal", "Use the staged Metal backend with token-by-token pr
 parser.on("--raw", "Use --prompt as a raw completion, without the chat template") { raw_prompt = true }
 parser.on("--passes N", "Pass override for variable-loop checkpoints; defaults to checkpoint depth") { |value| passes = parse_cli_integer(value, "--passes") }
 parser.on("--profile PROFILE", "Prefill profile: fast or ordered (default: fast)") { |value| profile = value }
+parser.on("--kv-cache FORMAT", "KV layout: fp32, fp16-global, fp16-all, or qbit-p4 (scalar fast profile)") do |value|
+  kv_cache = ML::GGUF::Inkling2KVCache.parse_name(value)
+end
 parser.on("--prefill-tile SIZE", "Override the prefill profile and tile size: auto, 1–#{ML::GGUF::Inkling2Engine::MAX_AUTO_PREFILL_TILE}, 256, 512, or #{ML::GGUF::Inkling2Engine::MAX_PREFILL_TILE}") do |value|
   auto_prefill_tile = value == "auto"
   prefill_tile = auto_prefill_tile ? nil : parse_cli_integer(value, "--prefill-tile")
@@ -130,13 +134,15 @@ begin
               nil
             end
 
-    fast_prefill = profile == "fast" && !prefill_tile && !auto_prefill_tile
+    parsed_cache = kv_cache
+    cache_layout = parsed_cache || ML::GGUF::Inkling2KVCache.from_env
+    fast_prefill = profile == "fast" && (cache_layout.qbit_p4? || (!prefill_tile && !auto_prefill_tile))
     verify_ngram = depth_speculation ? (ngram || false) : ngram
     ENV["INKLING2_PREFILL_ATTENTION"] = "ordered" if profile == "ordered"
     engine = ML::GGUF::Inkling2Engine.new(model, context, metal: use_metal, resident: !staged_metal,
       passes: passes, trace: trace, stop_delta: stop_delta, prefill_tile: prefill_tile,
       auto_prefill_tile: auto_prefill_tile, fast_prefill: fast_prefill, greedy_verifier: verify_ngram,
-      depth_speculation: depth_speculation, loopcd: loopcd, dspark_path: dspark_path)
+      depth_speculation: depth_speculation, loopcd: loopcd, dspark_path: dspark_path, kv_cache: cache_layout)
     tokenizer = ML::GGUF::Inkling2Tokenizer.from_gguf(engine.weights.gguf)
     prompt_ids = if ids = forced_ids
                    ids
@@ -156,8 +162,13 @@ begin
     generated_ids = [] of Int32
     if max_new_tokens > 0
       dspark = engine.dspark? && max_new_tokens >= ML::GGUF::Inkling2GreedyDecode::MIN_DSPARK_COMPLETION
-      engine.disable_dspark unless dspark
-      first_id = ML::GGUF::Inkling2Engine.greedy_token_id(engine.prefill(prompt_ids))
+      logits = if cache_layout.qbit_p4?
+                 engine.prefill_request(prompt_ids, completion_tokens: max_new_tokens)[0]
+               else
+                 engine.disable_dspark unless dspark
+                 engine.prefill(prompt_ids)
+               end
+      first_id = ML::GGUF::Inkling2Engine.greedy_token_id(logits)
       generated_ids = ML::GGUF::Inkling2GreedyDecode.generate(engine, prompt_ids, first_id,
         max_new_tokens, tokenizer.eos_id, ngram: engine.greedy_verifier?,
         depth_speculation: depth_speculation, dspark: dspark).ids

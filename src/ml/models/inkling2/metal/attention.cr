@@ -7,6 +7,7 @@ require "./scratch"
   require "../../../metal/device"
   require "../../../metal/dispatch"
   require "../../../core/buffer"
+  require "./cold_p4_cache"
 {% end %}
 
 module ML::GGUF
@@ -499,6 +500,8 @@ module ML::GGUF
       @last_encoded_end_position : Int32? = nil
       @speculation_start_position : Int32? = nil
       @closed = false
+      @probe_affine_cold_p4 = false
+      @probe_global_partition_limit : Int32? = nil
 
       def initialize(@config : Inkling2Config, @sliding : Bool, @max_seq : Int32, *,
                      @rollback_rows : Int32 = 0, @prefill_mode : PrefillMode = PrefillMode::Regular,
@@ -545,6 +548,11 @@ module ML::GGUF
         decode_block : Bool = false,
       ) : Inkling2View
         ensure_open!
+        if cache = @cold_p4
+          unless rows == 1 && !decode_block && cache.prefix_end <= start < cache.limit
+            raise ArgumentError.new("Cold P4 supports scalar appends within its reserved continuation")
+          end
+        end
         validate_speculation_tile!(start, rows)
         validate_tile!(start, rows)
 
@@ -574,6 +582,7 @@ module ML::GGUF
         dynamic_v.try { |view| validate_view!(view, checked_elements(checked_elements(rows, n_head_kv, "dynamic V rows"), @config.conv_size, "dynamic V taps"), "dynamic V") }
 
         required_capacity = @sliding ? @capacity : start + rows
+        discard_pending_cold_p4 if start == 0
         ensure_cache_capacity(encoder, required_capacity, start)
 
         key, value = if rows == 1 && !decode_block && @config.conv_size > 1 && scalar_kv_convolution_pair?
@@ -628,6 +637,9 @@ module ML::GGUF
       def rewind(end_position : Int32) : Nil
         ensure_open!
         raise ArgumentError.new("Inkling 2 resident attention cannot rewind during active speculation") if @speculation_start_position
+        if cache = @cold_p4
+          raise ArgumentError.new("Cold P4 cannot rewind below its sealed prefix") if end_position < cache.prefix_end
+        end
         last_end = @last_end_position || raise IndexError.new("Inkling 2 resident cache is empty")
         encoded_start = @last_encoded_start_position || raise IndexError.new("Inkling 2 resident attention has no encoded tile")
         unless encoded_start <= end_position <= last_end
@@ -639,6 +651,9 @@ module ML::GGUF
         end
         @key_convolution.rewind(end_position)
         @value_convolution.rewind(end_position)
+        if cache = @pending_cold_p4
+          discard_pending_cold_p4 if end_position < cache.prefix_end
+        end
         @last_end_position = end_position
       end
 
@@ -646,6 +661,7 @@ module ML::GGUF
       # scalar encodes; finish_speculation chooses the retained exclusive end.
       def begin_speculation(start : Int32) : Nil
         ensure_open!
+        raise ArgumentError.new("Cold P4 does not support speculative appends") if @cold_p4
         raise ArgumentError.new("Inkling 2 resident attention speculation requires a positive rollback reserve") unless @rollback_rows > 0
         raise ArgumentError.new("Inkling 2 resident attention speculation is already active") if @speculation_start_position
         frontier = @last_end_position || 0_i32
@@ -670,6 +686,9 @@ module ML::GGUF
         end
         @key_convolution.finish_speculation(end_position)
         @value_convolution.finish_speculation(end_position)
+        if cache = @pending_cold_p4
+          discard_pending_cold_p4 if end_position < cache.prefix_end
+        end
         @last_end_position = end_position
         @speculation_start_position = nil
       end
@@ -692,6 +711,15 @@ module ML::GGUF
         raise IndexError.new("Inkling 2 resident cache position has been evicted") if index < earliest
         key_cache = @k_cache || raise IndexError.new("Inkling 2 resident cache has no keys")
         value_cache = @v_cache || raise IndexError.new("Inkling 2 resident cache has no values")
+        if cache = @cold_p4
+          if index < cache.cold_rows
+            affine = cache.gqa3? || @probe_affine_cold_p4
+            return {read_cold_p4_row(key_cache, index, affine: affine),
+                    read_cold_p4_row(value_cache, index, affine: affine), index}
+          end
+          slot = index - cache.cold_rows
+          return {read_cache_row(key_cache, slot, cache.cold_bytes), read_cache_row(value_cache, slot, cache.cold_bytes), index}
+        end
         slot = @sliding ? index % @cache_capacity : index
         {read_cache_row(key_cache, slot), read_cache_row(value_cache, slot), index}
       end
@@ -700,11 +728,38 @@ module ML::GGUF
         (@k_cache.try(&.size) || 0_i64) + (@v_cache.try(&.size) || 0_i64)
       end
 
-      private def read_cache_row(cache : ML::MetalBuffer, slot : Int32) : Array(Float32)
+      # The resident engine stages all global cache pairs before installing
+      # any of them, so a failed reserve leaves every visit unchanged.
+      def prepare_cold_global_kv(rows : Int32) : {ML::MetalBuffer, ML::MetalBuffer}?
+        ensure_open!
+        return if rows <= INITIAL_CACHE_ROWS || rows <= @cache_capacity || @sliding || !@kv_storage.f16?
+        return unless @last_end_position.nil? && @retired_caches.empty? && @speculation_start_position.nil?
+        raise ArgumentError.new("Inkling 2 cold KV reservation exceeds the context of #{@max_seq} tokens") if rows > @max_seq
+
+        allocate_empty_cache_pair(rows)
+      end
+
+      def install_prepared_cold_global_kv(rows : Int32, pair : {ML::MetalBuffer, ML::MetalBuffer}) : Nil
+        @k_cache.try(&.release)
+        @v_cache.try(&.release)
+        @k_cache, @v_cache = pair
+        @cache_capacity = rows
+      end
+
+      # Benchmark both readers and geometries over a single sealed prefix.
+      def set_probe_split_attention(affine_cold_p4 : Bool = false, global_partition_limit : Int32? = nil) : Nil
+        if global_partition_limit && !global_partition_limit.in?(128..FAST_SPLIT_PARALLEL_SCORE_LIMIT)
+          raise ArgumentError.new("Split attention probe limit must be between 128 and 4096 scores")
+        end
+        @probe_affine_cold_p4 = affine_cold_p4
+        @probe_global_partition_limit = global_partition_limit
+      end
+
+      private def read_cache_row(cache : ML::MetalBuffer, slot : Int32, byte_offset = 0_i64) : Array(Float32)
         cache.sync
         offset = slot.to_i64 * @kv_width
         if @kv_storage.f16?
-          ptr = cache.contents.as(Pointer(UInt16)) + offset
+          ptr = (cache.contents.as(UInt8*) + byte_offset).as(UInt16*) + offset
           Array(Float32).new(@kv_width) { |channel| Dequant.fp16_to_f32(ptr[channel]) }
         else
           ptr = cache.contents.as(Pointer(Float32)) + offset
@@ -730,6 +785,7 @@ module ML::GGUF
 
       def reset(end_position : Int32? = nil) : Nil
         ensure_open!
+        reset_cold_p4(end_position)
         @last_end_position = end_position
         @last_encoded_start_position = nil
         @last_encoded_end_position = nil
@@ -742,11 +798,13 @@ module ML::GGUF
         return if @closed
         @closed = true
         finish
+        discard_pending_cold_p4
         @k_cache.try(&.release)
         @v_cache.try(&.release)
         @k_cache = nil
         @v_cache = nil
         @cache_capacity = 0
+        @cold_p4 = nil
         @key_convolution.close
         @value_convolution.close
       end
@@ -769,17 +827,14 @@ module ML::GGUF
       end
 
       private def allocate_caches(encoder : ML::Metal::ComputeEncoder, target : Int32, copy_count : Int32) : Nil
-        bytes = checked_bytes(target, @kv_width, "attention cache")
-        new_keys = ML::MetalBuffer.new(bytes, ML::StorageMode::Shared)
-        new_values = nil.as(ML::MetalBuffer?)
+        new_keys, new_values = allocate_empty_cache_pair(target)
         begin
-          new_values = ML::MetalBuffer.new(bytes, ML::StorageMode::Shared)
           old_keys = @k_cache
           old_values = @v_cache
           if copy_count > 0
             if previous_keys = old_keys
               if previous_values = old_values
-                encode_cache_copy(encoder, previous_keys, previous_values, new_keys, new_values.not_nil!, copy_count)
+                encode_cache_copy(encoder, previous_keys, previous_values, new_keys, new_values, copy_count)
               end
             end
           end
@@ -790,7 +845,19 @@ module ML::GGUF
           @retired_caches << old_values if old_values
         rescue ex
           new_keys.release
-          new_values.try(&.release)
+          new_values.release
+          raise ex
+        end
+      end
+
+      private def allocate_empty_cache_pair(rows : Int32) : {ML::MetalBuffer, ML::MetalBuffer}
+        bytes = checked_bytes(rows, @kv_width, "attention cache")
+        keys = ML::MetalBuffer.new(bytes, ML::StorageMode::Shared)
+        begin
+          values = ML::MetalBuffer.new(bytes, ML::StorageMode::Shared)
+          {keys, values}
+        rescue ex
+          keys.release
           raise ex
         end
       end
@@ -1184,14 +1251,17 @@ module ML::GGUF
       # parallel limit. All other paths retain the historical four partitions.
       private def fast_global_split_partition_count(keys : Int32, verification_rows : Int32) : Int32
         return SPLIT_KEY_PARTITIONS unless @prefill_mode.fast? && !@sliding &&
-                                           @config.head_dim == 128 && @config.rel_dim == 16 &&
-                                           keys > SPLIT_KEY_PARTITIONS * FAST_SPLIT_PARALLEL_SCORE_LIMIT
+                                           @config.head_dim == 128 && @config.rel_dim == 16
 
-        partitions = keys // FAST_SPLIT_PARALLEL_SCORE_LIMIT
-        partitions += 1 if keys % FAST_SPLIT_PARALLEL_SCORE_LIMIT != 0
+        limit = @probe_global_partition_limit
+        if @cold_p4.try(&.gqa3?)
+          # Keep the 512-key geometry through the 32K decode continuation.
+          limit = Math.min(limit || (keys <= 65_536 ? 512 : 1024), 1024)
+        end
+        partitions = (keys - 1) // (limit || FAST_SPLIT_PARALLEL_SCORE_LIMIT) + 1
         # Keep more threadgroups in flight and shorten the per-group value
         # reduction in the measured five-partition FP16 verifier range.
-        return 16_i32 if partitions == 5 && verification_rows == 4 && @kv_storage.f16?
+        return 16_i32 if !limit && partitions == 5 && verification_rows == 4 && @kv_storage.f16?
         Math.max(SPLIT_KEY_PARTITIONS, partitions)
       end
 
@@ -1276,6 +1346,9 @@ module ML::GGUF
         # instead of recomputing QK in the value pass.
         parallel_limit = @prefill_mode.fast? ? FAST_SPLIT_PARALLEL_SCORE_LIMIT : SPLIT_PARALLEL_SCORE_LIMIT
         parallel = @config.head_dim == 128 && @config.rel_dim == 16 && partition_size <= parallel_limit
+        if @cold_p4 && !parallel
+          raise ArgumentError.new("Cold P4 requires cached split attention")
+        end
         if parallel
           scalar = !decode_block && rows == 1
           long_global_block = decode_block && @prefill_mode.fast? && !@sliding &&
@@ -1289,7 +1362,24 @@ module ML::GGUF
           threads = 32
           shared_floats = Math.min(partition_size, SPLIT_SCORE_CACHE_LIMIT)
         end
-        encoder.set_pipeline(pipeline(kv_pipeline_name(split_pipeline)))
+        cache = @cold_p4
+        gqa3 = cache && cache.gqa3? && !cache.reconstructed_f32?
+        pipeline_name = if gqa3
+                          threads = 2 * SPLIT_PARALLEL_THREADS
+                          shared_floats = 3 * partition_size
+                          "inkling2_resident_attention_split_qk8_cold_p4_affine_gqa3_unsplit"
+                        elsif cache
+                          if cache.reconstructed_f32?
+                            "#{split_pipeline}_cold_f32"
+                          elsif @probe_affine_cold_p4
+                            "#{split_pipeline}_cold_p4_affine"
+                          else
+                            "#{split_pipeline}_cold_p4"
+                          end
+                        else
+                          kv_pipeline_name(split_pipeline)
+                        end
+        encoder.set_pipeline(pipeline(pipeline_name))
         bind_attention_inputs(encoder, q, k, v, q_rel, gate, sink, relative_bias,
           start, rows, relative_extent, query_row_offset)
         encoder.set_buffer(partials.buffer, 9, ML::Metal::BufferAccess::Write, offset: partials.offset)
@@ -1297,7 +1387,8 @@ module ML::GGUF
         encoder.set_value(query_row_offset.to_u32, 22)
         encoder.set_value(shared_floats.to_u32, 23) unless parallel
         encoder.set_threadgroup_memory(((shared_floats + 3) // 4) * 16, 0)
-        encoder.dispatch({threads * partitions, rows, @config.n_head}, {threads, 1, 1})
+        head_groups = gqa3 ? @config.n_head_kv : @config.n_head
+        encoder.dispatch({threads * partitions, rows, head_groups}, {threads, 1, 1})
 
         encoder.set_pipeline(pipeline("inkling2_resident_attention_combine"))
         encoder.set_buffer(partials.buffer, 0, offset: partials.offset)
@@ -1346,7 +1437,7 @@ module ML::GGUF
         encoder.set_buffer(value_cache, 8)
         encoder.set_value(start.to_u32, 10)
         encoder.set_value(rows.to_u32, 11)
-        encoder.set_value(@cache_capacity.to_u32, 12)
+        encoder.set_value((@cold_p4.try(&.cold_rows) || @cache_capacity).to_u32, 12)
         encoder.set_value(@kv_width.to_u32, 13)
         encoder.set_value(@config.n_head.to_u32, 14)
         encoder.set_value(@config.n_head_kv.to_u32, 15)
@@ -1367,15 +1458,21 @@ module ML::GGUF
       ) : Nil
         key_cache = @k_cache.not_nil!
         value_cache = @v_cache.not_nil!
+        cold_rows = 0_i32
+        byte_offset = 0_i64
+        if cache = @cold_p4
+          cold_rows = cache.cold_rows
+          byte_offset = cache.cold_bytes
+        end
         total = checked_elements(@sliding ? Math.min(rows, @cache_capacity) : rows, @kv_width, "KV cache commit")
         encoder.set_pipeline(pipeline(kv_pipeline_name("inkling2_resident_cache_commit")))
         encoder.set_buffer(keys.buffer, 0, offset: keys.offset)
         encoder.set_buffer(values.buffer, 1, offset: values.offset)
-        encoder.set_buffer(key_cache, 2, ML::Metal::BufferAccess::ReadWrite)
-        encoder.set_buffer(value_cache, 3, ML::Metal::BufferAccess::ReadWrite)
-        encoder.set_value(start.to_u32, 4)
+        encoder.set_buffer(key_cache, 2, ML::Metal::BufferAccess::ReadWrite, offset: byte_offset)
+        encoder.set_buffer(value_cache, 3, ML::Metal::BufferAccess::ReadWrite, offset: byte_offset)
+        encoder.set_value((start - cold_rows).to_u32, 4)
         encoder.set_value(rows.to_u32, 5)
-        encoder.set_value(@cache_capacity.to_u32, 6)
+        encoder.set_value((@cache_capacity - cold_rows).to_u32, 6)
         encoder.set_value(@kv_width.to_u32, 7)
         encoder.set_value(@sliding ? 1_u32 : 0_u32, 8)
         encoder.dispatch_1d(total)

@@ -3,14 +3,20 @@ module ML::GGUF
     F32
     F16Global
     F16All
+    QbitP4
 
     def self.from_env : self
-      case ENV["INKLING2_KV_CACHE"]?
-      when nil, "fp32"   then F32
+      parse_name(ENV["INKLING2_KV_CACHE"]? || "fp32")
+    end
+
+    def self.parse_name(name : String) : self
+      case name
+      when "fp32"        then F32
       when "fp16-global" then F16Global
       when "fp16-all"    then F16All
+      when "qbit-p4"     then QbitP4
       else
-        raise ArgumentError.new("INKLING2_KV_CACHE must be fp32, fp16-global, or fp16-all")
+        raise ArgumentError.new("Inkling 2 KV cache must be fp32, fp16-global, fp16-all, or qbit-p4")
       end
     end
   end

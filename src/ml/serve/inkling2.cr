@@ -71,7 +71,7 @@ module ML::Serve
       dspark = @engine.dspark? && @options.temperature.zero? && @limit >= GGUF::Inkling2GreedyDecode::MIN_DSPARK_COMPLETION
       @visible = true
       output = TextOutput.new(@options.stop, &emit)
-      logits, cached_tokens = @engine.prefill_request(@ids, dspark)
+      logits, cached_tokens = @engine.prefill_request(@ids, dspark, completion_tokens: @limit)
       eos = @tokenizer.eos_id
       if @options.temperature.zero?
         first_id = GGUF::Inkling2Engine.greedy_token_id(logits)

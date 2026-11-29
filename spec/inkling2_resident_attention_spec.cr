@@ -20,6 +20,20 @@ require "../src/ml/gguf/inkling2_resident_math"
     def resident_spec_fast_global_split_partition_count(keys : Int32, verification_rows = 0_i32) : Int32
       fast_global_split_partition_count(keys, verification_rows)
     end
+
+    def resident_spec_cache_capacity : Int32
+      @cache_capacity
+    end
+
+    def resident_spec_pending_retirement_bytes : Int64
+      @retired_caches.sum(0_i64, &.size)
+    end
+
+    def resident_spec_reserve_cold_global_kv(rows : Int32) : Nil
+      if pair = prepare_cold_global_kv(rows)
+        install_prepared_cold_global_kv(rows, pair)
+      end
+    end
   end
 
   private record ResidentProjectedRow,
@@ -272,6 +286,7 @@ require "../src/ml/gguf/inkling2_resident_math"
     config : ML::GGUF::Inkling2Config,
     *,
     decode_block : Bool = false,
+    finish_attention : Bool = true,
   ) : Array(Float32)
     rows = projected.size.to_i32
     q_width = config.n_head * config.head_dim
@@ -310,7 +325,7 @@ require "../src/ml/gguf/inkling2_resident_math"
         encoder.end_encoding
       end
       command.commit_and_wait
-      attention.finish
+      attention.finish if finish_attention
       output.read(output_count)
     ensure
       scratch.close
@@ -563,13 +578,18 @@ require "../src/ml/gguf/inkling2_resident_math"
         differs_from_f32.should be_true
       end
 
-      it "matches rounded FP16 global KV through cache growth and scalar/block split attention above 512 keys" do
+      it "reserves exact cold FP16 global KV without grower overlap and preserves prefix state above 512 keys" do
         config = resident_test_config(sliding: false, n_head: 1_i32, n_head_kv: 1_i32,
           head_dim: 128_i32, rel_dim: 16_i32, window: 4_i32, max_seq: 520_i32)
         weights = resident_attention_weights(config)
         matmul = ML::GGUF::Inkling2CPUMatmul.new
-        projected = resident_projected_rows(weights, matmul, resident_inputs(config, 518_i32))
+        request_rows = 518_i32
+        projected = resident_projected_rows(weights, matmul, resident_inputs(config, request_rows + 1))
         packed = resident_new_attention(config, false, 520_i32,
+          kv_storage: ML::GGUF::Inkling2ResidentAttention::KVStorage::F16)
+        reserved = resident_new_attention(config, false, 520_i32,
+          kv_storage: ML::GGUF::Inkling2ResidentAttention::KVStorage::F16)
+        small = resident_new_attention(config, false, 520_i32,
           kv_storage: ML::GGUF::Inkling2ResidentAttention::KVStorage::F16)
         rounded = resident_new_attention(config, false, 520_i32,
           kv_storage: ML::GGUF::Inkling2ResidentAttention::KVStorage::RoundedF32)
@@ -578,32 +598,68 @@ require "../src/ml/gguf/inkling2_resident_math"
         begin
           prefix_end = 255_i32
           prefix = projected[0, prefix_end]
+          reserved.resident_spec_reserve_cold_global_kv(request_rows)
+          reserved.resident_spec_cache_capacity.should eq(request_rows)
+          reserved.cache_bytes.should eq(request_rows.to_i64 * config.n_head_kv * config.head_dim * sizeof(UInt16) * 2)
+          reserved.resident_spec_pending_retirement_bytes.should eq(0_i64)
+          rounded.resident_spec_reserve_cold_global_kv(request_rows)
+          rounded.resident_spec_cache_capacity.should eq(0_i32)
+          rounded.cache_bytes.should eq(0_i64)
+          small.resident_spec_reserve_cold_global_kv(200_i32)
+          small.resident_spec_cache_capacity.should eq(0_i32)
+          small.cache_bytes.should eq(0_i64)
+
           packed_prefix = resident_run_tile(packed, 0_i32, prefix, weights, config)
+          reserved_prefix = resident_run_tile(reserved, 0_i32, prefix, weights, config)
           rounded_prefix = resident_run_tile(rounded, 0_i32, prefix, weights, config)
+          resident_run_tile(small, 0_i32, projected[0, 1], weights, config)
           scalar_prefix = resident_run_tile(scalar, 0_i32, prefix, weights, config)
           resident_bits(packed_prefix).should eq(resident_bits(rounded_prefix))
+          resident_bits(reserved_prefix).should eq(resident_bits(rounded_prefix))
           resident_bits(packed_prefix).should eq(resident_bits(scalar_prefix))
           packed.cache_bytes.should eq(256_i64 * config.n_head_kv * config.head_dim * sizeof(UInt16) * 2)
           rounded.cache_bytes.should eq(256_i64 * config.n_head_kv * config.head_dim * sizeof(Float32) * 2)
+          small.resident_spec_cache_capacity.should eq(256_i32)
+          small.cache_bytes.should eq(256_i64 * config.n_head_kv * config.head_dim * sizeof(UInt16) * 2)
+          reserved_key, reserved_value, _ = reserved.key_value_at(prefix_end - 1, prefix_end)
+          reserved.resident_spec_reserve_cold_global_kv(100_i32)
+          reserved.resident_spec_cache_capacity.should eq(request_rows)
+          reserved.cache_bytes.should eq(request_rows.to_i64 * config.n_head_kv * config.head_dim * sizeof(UInt16) * 2)
+          reserved_key_after, reserved_value_after, _ = reserved.key_value_at(prefix_end - 1, prefix_end)
+          resident_bits(reserved_key_after).should eq(resident_bits(reserved_key))
+          resident_bits(reserved_value_after).should eq(resident_bits(reserved_value))
 
           # This append copies the accepted 255-row prefix while growing the
           # global cache from its initial 256-row allocation beyond 512 rows.
           growth_rows = projected[prefix_end, 258]
-          packed_growth = resident_run_tile(packed, prefix_end, growth_rows, weights, config)
+          packed_growth = resident_run_tile(packed, prefix_end, growth_rows, weights, config,
+            finish_attention: false)
+          packed.resident_spec_pending_retirement_bytes.should eq(256_i64 * config.n_head_kv * config.head_dim * sizeof(UInt16) * 2)
+          packed.finish
+          packed.resident_spec_pending_retirement_bytes.should eq(0_i64)
+          reserved.reset(prefix_end) # Prefix-cache restore resets logical state; global K/V stays append-only.
+          reserved.resident_spec_reserve_cold_global_kv(520_i32)
+          reserved.resident_spec_cache_capacity.should eq(request_rows)
+          reserved_growth = resident_run_tile(reserved, prefix_end, growth_rows, weights, config)
           rounded_growth = resident_run_tile(rounded, prefix_end, growth_rows, weights, config)
           scalar_growth = resident_run_tile(scalar, prefix_end, growth_rows, weights, config)
           resident_bits(packed_growth).should eq(resident_bits(rounded_growth))
+          resident_bits(reserved_growth).should eq(resident_bits(rounded_growth))
           resident_bits(packed_growth).should eq(resident_bits(scalar_growth))
           packed.cache_bytes.should eq(520_i64 * config.n_head_kv * config.head_dim * sizeof(UInt16) * 2)
           rounded.cache_bytes.should eq(520_i64 * config.n_head_kv * config.head_dim * sizeof(Float32) * 2)
+          reserved.resident_spec_pending_retirement_bytes.should eq(0_i64)
+          reserved.cache_bytes.should eq(request_rows.to_i64 * config.n_head_kv * config.head_dim * sizeof(UInt16) * 2)
 
           split_start = 513_i32
           block_rows = projected[split_start, 4]
           ML::Metal::PipelineCache.clear
           packed_block = resident_run_tile(packed, split_start, block_rows, weights, config, decode_block: true)
+          reserved_block = resident_run_tile(reserved, split_start, block_rows, weights, config, decode_block: true)
           ML::Metal::PipelineCache.resident_spec_contains?("inkling2_resident_attention_split_parallel_f16").should be_true
           rounded_block = resident_run_tile(rounded, split_start, block_rows, weights, config, decode_block: true)
           resident_bits(packed_block).should eq(resident_bits(rounded_block))
+          resident_bits(reserved_block).should eq(resident_bits(rounded_block))
 
           scalar_block = [] of Float32
           ML::Metal::PipelineCache.clear
@@ -621,21 +677,47 @@ require "../src/ml/gguf/inkling2_resident_math"
 
           tail = [projected[517]]
           packed_tail = resident_run_tile(packed, 517_i32, tail, weights, config)
+          reserved_tail = resident_run_tile(reserved, 517_i32, tail, weights, config)
           rounded_tail = resident_run_tile(rounded, 517_i32, tail, weights, config)
           scalar_tail = resident_run_tile(scalar, 517_i32, tail, weights, config)
           resident_bits(packed_tail).should eq(resident_bits(rounded_tail))
+          resident_bits(reserved_tail).should eq(resident_bits(rounded_tail))
           resident_bits(packed_tail).should eq(resident_bits(scalar_tail))
 
           {0_i32, 254_i32, 255_i32, 512_i32, 513_i32, 516_i32, 517_i32}.each do |position|
             packed_key, packed_value, packed_position = packed.key_value_at(position, 518_i32)
+            reserved_key, reserved_value, reserved_position = reserved.key_value_at(position, 518_i32)
             rounded_key, rounded_value, rounded_position = rounded.key_value_at(position, 518_i32)
             packed_position.should eq(rounded_position)
             packed_position.should eq(position)
+            reserved_position.should eq(position)
             resident_bits(packed_key).should eq(resident_bits(rounded_key))
             resident_bits(packed_value).should eq(resident_bits(rounded_value))
+            resident_bits(reserved_key).should eq(resident_bits(rounded_key))
+            resident_bits(reserved_value).should eq(resident_bits(rounded_value))
           end
+
+          # An exact prompt-sized reserve needs one geometric growth when the
+          # first scalar append arrives; the opt-in path is intended for the
+          # immediately following pack/replace phase, not open-ended decode.
+          append_row = [projected[request_rows]]
+          packed_append = resident_run_tile(packed, request_rows, append_row, weights, config)
+          reserved_append = resident_run_tile(reserved, request_rows, append_row, weights, config,
+            finish_attention: false)
+          reserved.resident_spec_pending_retirement_bytes.should eq(request_rows.to_i64 * config.n_head_kv * config.head_dim * sizeof(UInt16) * 2)
+          reserved.finish
+          rounded_append = resident_run_tile(rounded, request_rows, append_row, weights, config)
+          scalar_append = resident_run_tile(scalar, request_rows, append_row, weights, config)
+          resident_bits(packed_append).should eq(resident_bits(rounded_append))
+          resident_bits(reserved_append).should eq(resident_bits(rounded_append))
+          resident_bits(packed_append).should eq(resident_bits(scalar_append))
+          reserved.resident_spec_pending_retirement_bytes.should eq(0_i64)
+          reserved.resident_spec_cache_capacity.should eq(520_i32)
+          reserved.cache_bytes.should eq(520_i64 * config.n_head_kv * config.head_dim * sizeof(UInt16) * 2)
         ensure
           packed.close
+          reserved.close
+          small.close
           rounded.close
           scalar.close
         end
@@ -1161,6 +1243,153 @@ require "../src/ml/gguf/inkling2_resident_math"
         ensure
           reference.close
           fast.close
+        end
+      end
+
+      it "matches an FP16 reconstruction across GPU-packed, hot, and newly appended KV" do
+        prefix = 1_541_i32
+        reserve = 2_i32
+        config = resident_test_config(sliding: false, n_head: 9_i32, n_head_kv: 3_i32,
+          head_dim: 128_i32, rel_dim: 16_i32, window: 1_024_i32, max_seq: prefix + reserve + 1)
+        weights = resident_attention_weights(config)
+        matmul = ML::GGUF::Inkling2CPUMatmul.new
+        pattern = resident_projected_rows(weights, matmul, resident_inputs(config, 19_i32))
+        projected = Array(ResidentProjectedRow).new(config.context_length) { |row| pattern[row % pattern.size] }
+        mode = ML::GGUF::Inkling2ResidentAttention::PrefillMode::Fast
+        storage = ML::GGUF::Inkling2ResidentAttention::KVStorage::F16
+        packed = ML::GGUF::Inkling2ResidentAttention.new(config, false, config.context_length,
+          rollback_rows: 4_i32, prefill_mode: mode, kv_storage: storage)
+        reference = ML::GGUF::Inkling2ResidentAttention.new(config, false, config.context_length,
+          rollback_rows: 4_i32, prefill_mode: mode, kv_storage: storage)
+        packer = nil.as(ML::GGUF::Inkling2ColdP4Pack?)
+        begin
+          (0...prefix).step(by: 512) do |start|
+            rows = projected[start, Math.min(512, prefix - start)]
+            resident_run_tile(packed, start, rows, weights, config)
+            resident_run_tile(reference, start, rows, weights, config)
+          end
+
+          before = packed.cache_bytes
+          packer = ML::GGUF::Inkling2ColdP4Pack.new(verify_cpu: true)
+          packed_candidate = packed.prepare_cold_p4(prefix, reserve, gpu_packer: packer)
+          reference_candidate = reference.prepare_cold_p4(prefix, reserve)
+          reference.reconstruct_cold_p4(reference_candidate)
+          packed.install_cold_p4(packed_candidate)
+          cold = packed_candidate.cold_rows
+          packed.cache_bytes.should eq(2_i64 * config.n_head_kv * (cold * 72 + (prefix + reserve - cold) * 256))
+          packed.cache_bytes.should be < before
+          expect_raises(ArgumentError, /sealed prefix/) { packed.rewind(prefix - 1) }
+          expect_raises(ArgumentError, /sealed prefix/) { packed.reset(prefix - 1) }
+          expect_raises(ArgumentError, /speculative/) { packed.begin_speculation(prefix) }
+          expect_raises(ArgumentError, /scalar appends/) do
+            resident_run_tile(packed, prefix, projected[prefix, 2], weights, config, decode_block: true)
+          end
+
+          ML::Metal::PipelineCache.clear
+          reserve.times do |row|
+            start = prefix + row
+            actual = resident_run_tile(packed, start, [projected[start]], weights, config)
+            expected = resident_run_tile(reference, start, [projected[start]], weights, config)
+            resident_bits(actual).should eq(resident_bits(expected))
+          end
+          {% if flag?(:aarch64) %}
+            ML::Metal::PipelineCache.resident_spec_contains?("inkling2_resident_attention_split_qk8_cold_p4").should be_true
+          {% else %}
+            ML::Metal::PipelineCache.resident_spec_contains?("inkling2_resident_attention_split_parallel_cold_p4").should be_true
+          {% end %}
+          {0_i32, cold - 1, cold, prefix - 1, prefix, prefix + 1}.each do |position|
+            key, value, _ = packed.key_value_at(position, prefix + reserve)
+            expected_key, expected_value, _ = reference.key_value_at(position, prefix + reserve)
+            resident_bits(key).should eq(resident_bits(expected_key))
+            resident_bits(value).should eq(resident_bits(expected_value))
+          end
+          expect_raises(ArgumentError, /reserved continuation/) do
+            resident_run_tile(packed, prefix + reserve, [projected[prefix + reserve]], weights, config)
+          end
+          packed.reset
+          packed.cache_bytes.should eq(0_i64)
+          resident_run_tile(packed, 0, [projected[0]], weights, config).all?(&.finite?).should be_true
+        ensure
+          packer.try(&.close)
+          packed.close
+          reference.close
+        end
+      end
+
+      it "matches affine P4 attention to materialized FP32 cold rows across mixed partition spans" do
+        prefix = 4_101_i32
+        reserve = 2_i32
+        config = resident_test_config(sliding: false, n_head: 9_i32, n_head_kv: 3_i32,
+          head_dim: 128_i32, rel_dim: 16_i32, window: 1_024_i32, max_seq: prefix + reserve)
+        weights = resident_attention_weights(config)
+        matmul = ML::GGUF::Inkling2CPUMatmul.new
+        pattern = resident_projected_rows(weights, matmul, resident_inputs(config, 19_i32))
+        projected = Array(ResidentProjectedRow).new(config.context_length) { |row| pattern[row % pattern.size] }
+        attention = ML::GGUF::Inkling2ResidentAttention.new(config, false, config.context_length,
+          rollback_rows: reserve, prefill_mode: ML::GGUF::Inkling2ResidentAttention::PrefillMode::Fast,
+          kv_storage: ML::GGUF::Inkling2ResidentAttention::KVStorage::F16)
+        grouped = ML::GGUF::Inkling2ResidentAttention.new(config, false, config.context_length,
+          rollback_rows: reserve, prefill_mode: ML::GGUF::Inkling2ResidentAttention::PrefillMode::Fast,
+          kv_storage: ML::GGUF::Inkling2ResidentAttention::KVStorage::F16)
+
+        begin
+          (0...prefix).step(by: 512) do |start|
+            rows = projected[start, Math.min(512, prefix - start)]
+            resident_run_tile(attention, start, rows, weights, config)
+            resident_run_tile(grouped, start, rows, weights, config)
+          end
+          packed = attention.prepare_cold_p4(prefix, reserve)
+          attention.install_cold_p4(packed)
+          grouped.install_cold_p4(grouped.prepare_cold_p4(prefix, reserve), gqa3: true)
+          grouped.resident_spec_fast_global_split_partition_count(prefix + 1).should eq(9)
+          grouped.resident_spec_fast_global_split_partition_count(32_769_i32).should eq(65)
+          grouped.resident_spec_fast_global_split_partition_count(65_537_i32).should eq(65)
+          continuation = [projected[prefix]]
+
+          ML::Metal::PipelineCache.clear
+          {512, 1024}.each do |limit|
+            attention.set_probe_split_attention(affine_cold_p4: true, global_partition_limit: limit)
+            grouped.set_probe_split_attention(global_partition_limit: limit)
+            plain = resident_run_tile(attention, prefix, continuation, weights, config)
+            shared = resident_run_tile(grouped, prefix, continuation, weights, config)
+            resident_bits(shared).should eq(resident_bits(plain))
+            grouped.rewind(prefix)
+            attention.rewind(prefix)
+          end
+          positions = {0_i32, packed.cold_rows - 1, packed.cold_rows, prefix - 1}
+          before = positions.map { |position| attention.key_value_at(position, prefix) }
+          actual = resident_run_tile(attention, prefix, continuation, weights, config)
+          new_kv = attention.key_value_at(prefix, prefix + 1)
+          expect_raises(ArgumentError, /sealed prefix/) { attention.reconstruct_installed_cold_p4_f32 }
+          attention.rewind(prefix)
+          attention.reconstruct_installed_cold_p4_f32
+          packed.reconstructed_f32?.should be_true
+          attention.cache_bytes.should eq(2_i64 * config.n_head_kv *
+            (packed.cold_rows * 512 + (prefix + reserve - packed.cold_rows) * 256))
+          positions.each_with_index do |position, offset|
+            key, value, _ = attention.key_value_at(position, prefix)
+            resident_bits(key).should eq(resident_bits(before[offset][0]))
+            resident_bits(value).should eq(resident_bits(before[offset][1]))
+          end
+
+          expected = resident_run_tile(attention, prefix, continuation, weights, config)
+          actual.all?(&.finite?).should be_true
+          expected.all?(&.finite?).should be_true
+          actual.zip(expected).max_of { |left, right| (left - right).abs }.should be < 2e-5_f32
+          replay_k, replay_v, _ = attention.key_value_at(prefix, prefix + 1)
+          resident_bits(replay_k).should eq(resident_bits(new_kv[0]))
+          resident_bits(replay_v).should eq(resident_bits(new_kv[1]))
+          ML::Metal::PipelineCache.resident_spec_contains?("inkling2_resident_attention_split_qk8_cold_p4_affine_gqa3_unsplit").should be_true
+          {% if flag?(:aarch64) %}
+            ML::Metal::PipelineCache.resident_spec_contains?("inkling2_resident_attention_split_qk8_cold_p4_affine").should be_true
+            ML::Metal::PipelineCache.resident_spec_contains?("inkling2_resident_attention_split_qk8_cold_f32").should be_true
+          {% else %}
+            ML::Metal::PipelineCache.resident_spec_contains?("inkling2_resident_attention_split_parallel_cold_p4_affine").should be_true
+            ML::Metal::PipelineCache.resident_spec_contains?("inkling2_resident_attention_split_parallel_cold_f32").should be_true
+          {% end %}
+        ensure
+          grouped.close
+          attention.close
         end
       end
 

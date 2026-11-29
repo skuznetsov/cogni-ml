@@ -7,6 +7,7 @@ host = "127.0.0.1"
 port = 8080
 context = 16_384
 profile = "fast"
+kv_cache = nil.as(ML::GGUF::Inkling2KVCache?)
 prefix_cache_step = nil.as(Int32?)
 prefill_tile = nil.as(Int32?)
 ngram = nil.as(Bool?)
@@ -24,6 +25,9 @@ parser = OptionParser.new do |options|
   options.on("--port PORT", "Listen port (default: 8080)") { |value| port = value.to_i }
   options.on("--context N", "Allocated model context (default: 16384)") { |value| context = value.to_i }
   options.on("--profile PROFILE", "Prefill profile: fast or ordered (default: fast)") { |value| profile = value }
+  options.on("--kv-cache FORMAT", "KV layout: fp32, fp16-global, fp16-all, or qbit-p4 (scalar fast profile)") do |value|
+    kv_cache = ML::GGUF::Inkling2KVCache.parse_name(value)
+  end
   options.on("--prefix-cache-step N", "Opt in to prefix snapshots every 512, 1024, or 2048 tokens") { |value| prefix_cache_step = value.to_i }
   options.on("--prefill-tile N", "Set an explicit prefill tile (for cache-off comparisons)") { |value| prefill_tile = value.to_i }
   options.on("--dspark PATH", "Use native DSpark greedy drafting (mtp.safetensors)") { |value| dspark_path = value }
@@ -50,9 +54,12 @@ begin
   end
 
   ENV["INKLING2_PREFILL_ATTENTION"] = "ordered" if profile == "ordered"
+  parsed_cache = kv_cache
+  cache_layout = parsed_cache || ML::GGUF::Inkling2KVCache.from_env
   engine = ML::GGUF::Inkling2Engine.new(path, context, metal: use_metal,
     fast_prefill: profile == "fast", greedy_verifier: ngram, dspark_path: dspark_path,
-    prefix_cache_step: prefix_cache_step, prefill_tile: prefill_tile)
+    prefix_cache_step: prefix_cache_step, prefill_tile: prefill_tile,
+    kv_cache: cache_layout)
   backend = ML::Serve::Inkling2Backend.new(engine)
   api_key = ENV["COGNI_INKLING2_API_KEY"]?.presence
   handler = ML::Serve::OpenAI::Handler.new(backend, model_id, api_key)

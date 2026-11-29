@@ -128,6 +128,7 @@ module ML::GGUF
     @fast_prefill = false
     @greedy_verifier = false
     @greedy_verifier_auto = false
+    @cold_p4_limit : Int32? = nil
     @attention : Array(Inkling2AttentionState)
     @ffn_conv : Array(Inkling2Convolution)
     @matmul : Inkling2Matmul?
@@ -141,9 +142,17 @@ module ML::GGUF
                    @trace : LoopTrace? = nil, @stop_delta : Float32? = nil,
                    prefill_tile : Int32? = nil, auto_prefill_tile : Bool = false, greedy_verifier : Bool? = false,
                    @depth_speculation : Bool = false, fast_prefill : Bool = false, loopcd : Inkling2LoopCD? = nil,
-                   dspark_path : String? = nil, kv_cache : Inkling2KVCache = Inkling2KVCache.from_env,
+                   dspark_path : String? = nil, @kv_cache : Inkling2KVCache = Inkling2KVCache.from_env,
                    @prefix_cache_step : Int32? = nil)
       @loopcd = loopcd if loopcd && loopcd.strength > 0_f32
+      if @kv_cache.qbit_p4?
+        unless metal && resident && fast_prefill && !@stop_delta && !@trace && !@loopcd && !@depth_speculation
+          raise ArgumentError.new("Inkling 2 QBit P4 requires fixed three-pass resident Metal fast prefill")
+        end
+        if @prefix_cache_step || dspark_path || greedy_verifier == true
+          raise ArgumentError.new("Inkling 2 QBit P4 requires scalar decode with prefix snapshots and DSpark disabled")
+        end
+      end
       if step = @prefix_cache_step
         raise ArgumentError.new("Inkling 2 prefix cache step must be 512, 1024, or 2048 tokens") unless step.in?({512, 1024, 2048})
         unless metal && resident && fast_prefill && !prefill_tile && !auto_prefill_tile && !@loopcd && !@depth_speculation && !@trace && !@stop_delta
@@ -166,7 +175,7 @@ module ML::GGUF
         raise ArgumentError.new("Inkling 2 cannot combine DSpark and n-gram verification") if greedy_verifier == true
       end
       @greedy_verifier = greedy_verifier == true
-      @greedy_verifier_auto = greedy_verifier.nil? && dspark_path.nil?
+      @greedy_verifier_auto = greedy_verifier.nil? && dspark_path.nil? && !@kv_cache.qbit_p4?
       if prefill_tile && auto_prefill_tile
         raise ArgumentError.new("Inkling 2 cannot combine automatic and explicit prefill tile sizes")
       end
@@ -177,7 +186,7 @@ module ML::GGUF
       end
       @weights = Inkling2Weights.new(path)
       @passes, @attention, @ffn_conv, @matmul = prepare(metal, resident, passes, prefill_tile,
-        auto_prefill_tile, fast_prefill, kv_cache, dspark: !dspark_path.nil?)
+        auto_prefill_tile, fast_prefill, @kv_cache, dspark: !dspark_path.nil?)
       @core_prefix = Array(Int32).new(@passes, 0) if @stop_delta
       {% if flag?(:darwin) && !flag?(:cpu_only) %}
         if dspark_path
@@ -242,6 +251,9 @@ module ML::GGUF
       validate_active!
       validate_token!(token)
       raise ArgumentError.new("Inkling 2 context of #{@max_seq} tokens is full") if @position >= @max_seq
+      if (limit = @cold_p4_limit) && @position >= limit
+        raise ArgumentError.new("Inkling 2 QBit P4 completion reserve is full")
+      end
 
       begin
         result = yield
@@ -336,6 +348,7 @@ module ML::GGUF
       validate_active!
       raise ArgumentError.new("Inkling 2 verifier width must be 2–4") unless tokens.size.in?(2..4)
       raise ArgumentError.new("Inkling 2 LoopCD supports only scalar decode") if @loopcd
+      raise ArgumentError.new("Inkling 2 QBit P4 supports only scalar decode") if @kv_cache.qbit_p4?
       raise ArgumentError.new("Inkling 2 decode block exceeds the context of #{@max_seq} tokens") if tokens.size > @max_seq - @position
       tokens.each { |token| validate_token!(token) }
 
@@ -420,6 +433,7 @@ module ML::GGUF
     # Extend this sequence and return only its last prompt row's logits.
     def prefill(tokens : Indexable(Int32)) : Array(Float32)
       validate_active!
+      raise ArgumentError.new("Inkling 2 QBit P4 has sealed this prompt for scalar decode") if @cold_p4_limit
       validate_prefill!(tokens, @position)
 
       begin
@@ -443,8 +457,31 @@ module ML::GGUF
     end
 
     # Start an independent request and report the number of restored prompt tokens.
-    def prefill_request(tokens : Array(Int32), dspark : Bool = true) : {Array(Float32), Int32?}
+    def prefill_request(tokens : Array(Int32), dspark : Bool = true, *, completion_tokens : Int32? = nil) : {Array(Float32), Int32?}
       {% if flag?(:darwin) && !flag?(:cpu_only) %}
+        if @kv_cache.qbit_p4?
+          limit = completion_tokens
+          unless limit && limit > 0 && limit <= @max_seq - tokens.size
+            raise ArgumentError.new("Inkling 2 QBit P4 requires a completion budget within the context")
+          end
+          validate_prefill!(tokens, 0)
+          reset(dspark)
+          backend = @resident.not_nil!
+          pack = tokens.size > Inkling2ColdP4Cache::HOT_ROWS && limit > 1
+          begin
+            backend.reserve_cold_global_kv(0, tokens.size) if pack
+            logits = prefill(tokens)
+            if pack
+              backend.pack_cold_p4(tokens.size, limit)
+              @cold_p4_limit = tokens.size + limit
+            end
+            return {logits, nil}
+          rescue ex
+            # Some visits may already have adopted packed buffers.
+            @failed = true
+            raise ex
+          end
+        end
         if step = @prefix_cache_step
           raise "Inkling 2 engine is closed" if @closed
           validate_prefill!(tokens, 0)
@@ -548,6 +585,7 @@ module ML::GGUF
       @pending_core.clear
       @backfilled_passes = 0_i64
       @position = 0
+      @cold_p4_limit = nil
       @failed = false
     end
 
@@ -630,6 +668,9 @@ module ML::GGUF
           if @prefix_cache_step && !@fast_prefill
             raise ArgumentError.new("Inkling 2 prefix caching requires the supported three-pass fast profile")
           end
+          if kv_cache.qbit_p4? && !@fast_prefill
+            raise ArgumentError.new("Inkling 2 QBit P4 requires the supported three-pass fast profile")
+          end
           rows = if auto_prefill_tile
                    MAX_AUTO_PREFILL_TILE
                  elsif tile = @prefix_cache_step || prefill_tile
@@ -650,6 +691,7 @@ module ML::GGUF
         end
       {% end %}
       raise ArgumentError.new("Inkling 2 prefix caching requires the supported three-pass resident Metal fast profile") if @prefix_cache_step
+      raise ArgumentError.new("Inkling 2 QBit P4 requires the supported three-pass resident Metal fast profile") if kv_cache.qbit_p4?
       raise ArgumentError.new("Inkling 2 FP16 KV requires the supported three-pass resident Metal fast profile") unless kv_cache.f32?
       raise ArgumentError.new("Inkling 2 DSpark requires fixed-depth resident Metal") if dspark
       raise ArgumentError.new("Inkling 2 greedy verification requires fixed-depth resident Metal") if @greedy_verifier

@@ -273,8 +273,49 @@ module ML::GGUF
       @depth_frontier = end_position if @depth_speculation
     end
 
+    # Reserve exact global FP16 capacity before tiling a cold prompt that
+    # will be packed. Ordinary prefill keeps the grower's spare capacity.
+    def reserve_cold_global_kv(position : Int32, rows : Int32) : Nil
+      return unless position == 0
+
+      prepared = [] of {Inkling2ResidentAttention, {ML::MetalBuffer, ML::MetalBuffer}}
+      begin
+        @visits.each do |visit|
+          if pair = visit.attention.prepare_cold_global_kv(rows)
+            prepared << {visit.attention, pair}
+          end
+        end
+        @reference_epilogue_visits.each do |visit|
+          if pair = visit.attention.prepare_cold_global_kv(rows)
+            prepared << {visit.attention, pair}
+          end
+        end
+      rescue ex
+        prepared.each do |_, pair|
+          pair[0].release
+          pair[1].release
+        end
+        raise ex
+      end
+      prepared.each do |attention, pair|
+        attention.install_prepared_cold_global_kv(rows, pair)
+      end
+    end
+
     def prefill(tokens : Indexable(Int32), position : Int32) : Array(Float32)
       prefill_tiles(tokens, position, with_logits: true).not_nil!
+    end
+
+    def pack_cold_p4(prefix_end : Int32, append_rows : Int32) : Nil
+      packer = Inkling2ColdP4Pack.new
+      @visits.each do |visit|
+        attention = visit.attention
+        next if attention.sliding
+        cache = attention.prepare_cold_p4(prefix_end, append_rows, gpu_packer: packer)
+        attention.install_cold_p4(cache, gqa3: true)
+      end
+    ensure
+      packer.try(&.close)
     end
 
     private def prefill_tiles(tokens : Indexable(Int32), position : Int32, *,
@@ -453,7 +494,7 @@ module ML::GGUF
     end
 
     private def kv_storage_for(kv_cache : Inkling2KVCache, sliding : Bool) : Inkling2ResidentAttention::KVStorage
-      if kv_cache.f16_all? || (kv_cache.f16_global? && !sliding)
+      if kv_cache.f16_all? || kv_cache.qbit_p4? || (kv_cache.f16_global? && !sliding)
         Inkling2ResidentAttention::KVStorage::F16
       else
         Inkling2ResidentAttention::KVStorage::F32

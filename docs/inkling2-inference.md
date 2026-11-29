@@ -333,6 +333,22 @@ with `fp16-all`. These figures cover KV buffers with the speculative
 rollback reserve disabled. Prefill scratch was 482 MiB in all three runs.
 See `fp16-kv-20261126.Tn68Hoc3/REPORT.md` in the local benchmark workspace.
 
+### Experimental QBit P4 KV storage
+
+Use `--kv-cache qbit-p4` on the local server or generator to select packed
+four-bit K and V for the cold portion of each global visit. The mode requires
+the fixed three-pass Metal fast profile and scalar decode. It disables
+automatic n-gram verification and rejects explicit n-gram, DSpark, and
+prefix snapshots.
+
+Each request prefills in FP16. When packing is needed and the existing global
+KV capacity is insufficient, the engine reserves the exact prompt size. The
+GPU packs the global prefix older than 1,024 tokens one visit at a time
+before the first output. The packed prefix stays fixed for the request.
+Sliding visits, the last 1,024 global prompt rows, and generated rows stay
+in FP16. Very long prompts can use `--prefill-tile 512` to shorten individual
+Metal commands.
+
 ### Experimental prompt-prefix snapshots
 
 Prefix snapshots are opt-in with `--prefix-cache-step N`. Supported steps are

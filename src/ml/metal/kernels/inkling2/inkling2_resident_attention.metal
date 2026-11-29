@@ -903,20 +903,104 @@ struct Inkling2SplitKVSpan {
     uint end;
     uint row;
     bool from_tile;
+    bool packed;
 };
 
 static inline Inkling2SplitKVSpan inkling2_split_kv_span(
     uint i, uint count, uint cache_end, uint first_end, uint first_slot, uint first_tile_row)
 {
-    if (i >= cache_end) return {count, first_tile_row + i - cache_end, true};
-    if (i >= first_end) return {cache_end, i - first_end, false};
-    return {first_end, first_slot + i, false};
+    if (i >= cache_end) return {count, first_tile_row + i - cache_end, true, false};
+    if (i >= first_end) return {cache_end, i - first_end, false, false};
+    return {first_end, first_slot + i, false, false};
+}
+
+static inline Inkling2SplitKVSpan inkling2_split_cold_p4_span(
+    uint i, uint count, uint cache_end, uint cold_end, uint key_begin, uint first_tile_row, uint cold_rows)
+{
+    if (i >= cache_end) return {count, first_tile_row + i - cache_end, true, false};
+    if (i >= cold_end) return {cache_end, key_begin + i - cold_rows, false, false};
+    return {cold_end, key_begin + i, false, true};
+}
+
+// Mean and sigma occupy two words, followed by sixteen low-nibble-first words.
+constant uint inkling2_cold_p4_words = 18;
+constant uint inkling2_cold_p4_centroids[8] = {
+    0x3da18fb8u, 0x3e747262u, 0x3ecf6ceau, 0x3f158a3au,
+    0x3f491a06u, 0x3f8408fbu, 0x3fb45dcfu, 0x4007469au,
+};
+
+static inline float inkling2_cold_p4_component(
+    device const uint* row, uint channel, float mean, float sigma)
+{
+    #pragma clang fp contract(off)
+    const uint code = (row[2 + channel / 8] >> (4 * (channel % 8))) & 15u;
+    const uint magnitude = inkling2_cold_p4_centroids[code < 8 ? code : 15 - code];
+    const float centroid = as_type<float>(magnitude | (code >= 8 ? 0x80000000u : 0u));
+    const uint bits = as_type<uint>(mean + sigma * centroid);
+    const uint exponent = (bits >> 23) & 255u;
+    // Match Float16Bits.truncate_f32 followed by an exact half-to-float load.
+    if (exponent <= 112) return as_type<float>(bits & 0x80000000u);
+    if (exponent >= 143) return as_type<float>((bits & 0x80000000u) | 0x7f800000u);
+    return as_type<float>(bits & 0xffffe000u);
+}
+
+enum class Inkling2ColdKV {
+    None,
+    PackedHalf,
+    PackedAffine,
+    ReconstructedF32,
+};
+
+constant uint inkling2_cold_p4_signed_centroids[16] = {
+    0x3da18fb8u, 0x3e747262u, 0x3ecf6ceau, 0x3f158a3au,
+    0x3f491a06u, 0x3f8408fbu, 0x3fb45dcfu, 0x4007469au,
+    0xc007469au, 0xbfb45dcfu, 0xbf8408fbu, 0xbf491a06u,
+    0xbf158a3au, 0xbecf6ceau, 0xbe747262u, 0xbda18fb8u,
+};
+
+static inline float inkling2_cold_p4_centroid(device const uint* row, uint channel)
+{
+    const uint code = (row[2 + channel / 8] >> (4 * (channel % 8))) & 15u;
+    return as_type<float>(inkling2_cold_p4_signed_centroids[code]);
+}
+
+static inline float inkling2_split_qk_partial(float4 query, float4 key)
+{
+    // Keep inkling2_resident_score's lane order.
+    float qk_partial = 0.f;
+    qk_partial += query[0] * key[0];
+    qk_partial += query[1] * key[1];
+    qk_partial += query[2] * key[2];
+    qk_partial += query[3] * key[3];
+    return qk_partial;
+}
+
+static inline void inkling2_store_split_score(
+    float qk, float relative_query, device const float* relative_bias, uint distance,
+    uint relative_extent, float sink, uint index, ushort lane,
+    threadgroup float* cached_scores, thread float& local_max)
+{
+    const uint relative_channels = 16;
+    float score = qk * rsqrt(128.f);
+    if (distance < relative_extent) {
+        float relative_partial = 0.f;
+        if (lane < relative_channels) {
+            relative_partial += relative_query * relative_bias[(size_t)distance * relative_channels + lane];
+        }
+        score += simd_sum(relative_partial);
+    }
+    if (lane == 0) {
+        const float stored_score = score - sink;
+        cached_scores[index] = stored_score;
+        local_max = max(local_max, stored_score);
+    }
 }
 
 // Split-K specialization for 128 value channels and 16 relative channels.
 // The host guarantees all scores fit in threadgroup memory. The partition
-// boundaries and FP32 reductions match the single-SIMD split path.
-template <typename KV, uint ScoreGroups>
+// boundaries and FP32 reductions of the ordinary layouts match the
+// single-SIMD split path.
+template <typename KV, uint ScoreGroups, Inkling2ColdKV Cold = Inkling2ColdKV::None>
 kernel void inkling2_resident_attention_split_parallel(
     device const float* q               [[buffer(0)]],
     device const KV* k_tile             [[buffer(1)]],
@@ -954,6 +1038,7 @@ kernel void inkling2_resident_attention_split_parallel(
     const uint groups = ScoreGroups;
     const uint channels = 128;
     const uint rel_channels = 16;
+    const bool has_cold = Cold != Inkling2ColdKV::None;
     const uint position = start + query_row_offset + row;
     const uint kv_head = head / (n_head / n_head_kv);
     const size_t query_head = (size_t)row * n_head + head;
@@ -971,6 +1056,8 @@ kernel void inkling2_resident_attention_split_parallel(
     const float head_sink = sink[query_head];
     // Reuse the query components across this SIMD group's keys.
     const float4 query_lane = {query[lane], query[lane + 32], query[lane + 64], query[lane + 96]};
+    const float query_sum = Cold == Inkling2ColdKV::PackedAffine
+        ? simd_sum((query_lane[0] + query_lane[1]) + (query_lane[2] + query_lane[3])) : 0.f;
     const float relative_lane = lane < rel_channels ? query_relative[lane] : 0.f;
     const size_t head_offset = (size_t)kv_head * channels;
     const size_t key_stride = (size_t)kv_width * groups;
@@ -981,37 +1068,76 @@ kernel void inkling2_resident_attention_split_parallel(
     const uint first_slot = sliding != 0 && key_begin >= capacity ? key_begin % capacity : key_begin;
     const uint first_end = sliding != 0 ? min(cache_end, capacity - first_slot) : cache_end;
     const uint first_tile_row = max(start, key_begin) - start;
+    // Cold variants bind the cold row count in the capacity slot.
+    const uint cold_end = has_cold ? min(cache_end, capacity - min(capacity, key_begin)) : 0;
+    const size_t packed_stride = (size_t)n_head_kv * inkling2_cold_p4_words;
+    const size_t cold_row_bytes = Cold == Inkling2ColdKV::ReconstructedF32
+        ? (size_t)kv_width * sizeof(float) : packed_stride * sizeof(uint);
+    const size_t hot_offset = has_cold ? capacity * cold_row_bytes / sizeof(KV) : 0;
 
     threadgroup float group_maxima[groups];
     float local_max = -INFINITY;
     // Keep the group's original stride across span boundaries.
     for (uint i = group; i < count;) {
-        const auto span = inkling2_split_kv_span(i, count, cache_end, first_end, first_slot, first_tile_row);
-        device const KV* keys = span.from_tile ? k_tile : k_cache;
-        size_t offset = (size_t)span.row * kv_width + head_offset;
+        const auto span = has_cold
+            ? inkling2_split_cold_p4_span(i, count, cache_end, cold_end, key_begin, first_tile_row, capacity)
+            : inkling2_split_kv_span(i, count, cache_end, first_end, first_slot, first_tile_row);
+        if (Cold == Inkling2ColdKV::PackedAffine && span.packed) {
+            const size_t packed_head_offset = (size_t)kv_head * inkling2_cold_p4_words;
+            device const uint* key = reinterpret_cast<device const uint*>(k_cache) +
+                span.row * packed_stride + packed_head_offset;
+            #pragma clang loop unroll_count(2)
+            for (; i < span.end; i += groups, key += packed_stride * groups) {
+                const float4 centroids = {
+                    inkling2_cold_p4_centroid(key, lane),
+                    inkling2_cold_p4_centroid(key, lane + 32),
+                    inkling2_cold_p4_centroid(key, lane + 64),
+                    inkling2_cold_p4_centroid(key, lane + 96),
+                };
+                const float dot = simd_sum(inkling2_split_qk_partial(query_lane, centroids));
+                const float qk = fma(as_type<float>(key[1]), dot, as_type<float>(key[0]) * query_sum);
+                inkling2_store_split_score(qk, relative_lane, relative_bias,
+                    position - (key_begin + i), relative_extent, head_sink, i, lane, cached_scores, local_max);
+            }
+            continue;
+        }
+        if (Cold == Inkling2ColdKV::ReconstructedF32 && span.packed) {
+            device const float* key = reinterpret_cast<device const float*>(k_cache) +
+                (size_t)span.row * kv_width + head_offset + lane;
+            #pragma clang loop unroll_count(2)
+            for (; i < span.end; i += groups, key += key_stride) {
+                const float4 key_lane = {key[0], key[32], key[64], key[96]};
+                const float qk = simd_sum(inkling2_split_qk_partial(query_lane, key_lane));
+                inkling2_store_split_score(qk, relative_lane, relative_bias,
+                    position - (key_begin + i), relative_extent, head_sink, i, lane, cached_scores, local_max);
+            }
+            continue;
+        }
+        const bool packed = Cold == Inkling2ColdKV::PackedHalf && span.packed;
+        device const KV* keys = span.from_tile ? k_tile : k_cache + hot_offset;
+        size_t offset = packed ? span.row * packed_stride + kv_head * inkling2_cold_p4_words
+                               : (size_t)span.row * kv_width + head_offset;
+        const size_t stride = packed ? packed_stride * groups : key_stride;
         #pragma clang loop unroll_count(2)
-        for (; i < span.end; i += groups, offset += key_stride) {
-            const device KV* key = keys + offset + lane;
-            // The four additions retain inkling2_resident_score's lane order.
-            float qk_partial = 0.f;
-            qk_partial += query_lane[0] * float(key[0]);
-            qk_partial += query_lane[1] * float(key[32]);
-            qk_partial += query_lane[2] * float(key[64]);
-            qk_partial += query_lane[3] * float(key[96]);
-            float score = simd_sum(qk_partial) * rsqrt((float)channels);
-            const uint distance = position - (key_begin + i);
-            if (distance < relative_extent) {
-                float relative_partial = 0.f;
-                if (lane < rel_channels) {
-                    relative_partial += relative_lane * relative_bias[(size_t)distance * rel_channels + lane];
-                }
-                score += simd_sum(relative_partial);
+        for (; i < span.end; i += groups, offset += stride) {
+            float4 key_lane;
+            if (packed) {
+                device const uint* key = reinterpret_cast<device const uint*>(k_cache) + offset;
+                const float mean = as_type<float>(key[0]);
+                const float sigma = as_type<float>(key[1]);
+                key_lane = {
+                    inkling2_cold_p4_component(key, lane, mean, sigma),
+                    inkling2_cold_p4_component(key, lane + 32, mean, sigma),
+                    inkling2_cold_p4_component(key, lane + 64, mean, sigma),
+                    inkling2_cold_p4_component(key, lane + 96, mean, sigma),
+                };
+            } else {
+                device const KV* key = keys + offset + lane;
+                key_lane = {float(key[0]), float(key[32]), float(key[64]), float(key[96])};
             }
-            if (lane == 0) {
-                const float stored_score = score - head_sink;
-                cached_scores[i] = stored_score;
-                local_max = max(local_max, stored_score);
-            }
+            const float qk = simd_sum(inkling2_split_qk_partial(query_lane, key_lane));
+            inkling2_store_split_score(qk, relative_lane, relative_bias,
+                position - (key_begin + i), relative_extent, head_sink, i, lane, cached_scores, local_max);
         }
     }
 
@@ -1037,15 +1163,53 @@ kernel void inkling2_resident_attention_split_parallel(
     // One lane per output channel, still accumulating in ascending key order.
     float context = 0.0f;
     float denominator = 0.0f;
+    float mean_context = 0.0f;
     for (uint i = 0; i < count;) {
-        const auto span = inkling2_split_kv_span(i, count, cache_end, first_end, first_slot, first_tile_row);
-        device const KV* values = span.from_tile ? v_tile : v_cache;
-        size_t offset = (size_t)span.row * kv_width + head_offset + channel;
+        const auto span = has_cold
+            ? inkling2_split_cold_p4_span(i, count, cache_end, cold_end, key_begin, first_tile_row, capacity)
+            : inkling2_split_kv_span(i, count, cache_end, first_end, first_slot, first_tile_row);
+        if (Cold == Inkling2ColdKV::PackedAffine && span.packed) {
+            device const uint* value = reinterpret_cast<device const uint*>(v_cache) +
+                span.row * packed_stride + (size_t)kv_head * inkling2_cold_p4_words;
+            #pragma clang loop unroll_count(4)
+            for (; i < span.end; ++i, value += packed_stride) {
+                const float weight = cached_scores[i];
+                if (group == 0) denominator += weight;
+                mean_context = fma(weight, as_type<float>(value[0]), mean_context);
+                const float weighted_sigma = weight * as_type<float>(value[1]);
+                context = fma(weighted_sigma, inkling2_cold_p4_centroid(value, channel), context);
+            }
+            continue;
+        }
+        if (Cold == Inkling2ColdKV::ReconstructedF32 && span.packed) {
+            device const float* value = reinterpret_cast<device const float*>(v_cache) +
+                (size_t)span.row * kv_width + head_offset + channel;
+            #pragma clang loop unroll_count(8)
+            for (; i < span.end; ++i, value += kv_width) {
+                const float weight = cached_scores[i];
+                if (group == 0) denominator += weight;
+                context += weight * *value;
+            }
+            continue;
+        }
+        const bool packed = Cold == Inkling2ColdKV::PackedHalf && span.packed;
+        device const KV* values = span.from_tile ? v_tile : v_cache + hot_offset;
+        size_t offset = packed ? span.row * packed_stride + kv_head * inkling2_cold_p4_words
+                               : (size_t)span.row * kv_width + head_offset + channel;
+        const size_t stride = packed ? packed_stride : kv_width;
         #pragma clang loop unroll_count(8)
-        for (; i < span.end; ++i, offset += kv_width) {
+        for (; i < span.end; ++i, offset += stride) {
             const float weight = cached_scores[i];
             if (group == 0) denominator += weight;
-            context += weight * float(values[offset]);
+            float value;
+            if (packed) {
+                device const uint* packed_value = reinterpret_cast<device const uint*>(v_cache) + offset;
+                value = inkling2_cold_p4_component(packed_value, channel,
+                    as_type<float>(packed_value[0]), as_type<float>(packed_value[1]));
+            } else {
+                value = float(values[offset]);
+            }
+            context += weight * value;
         }
     }
     const size_t partial_base = (query_head * partitions + partition) * (channels + 2);
@@ -1053,6 +1217,7 @@ kernel void inkling2_resident_attention_split_parallel(
         partials[partial_base] = max_score;
         partials[partial_base + 1] = denominator;
     }
+    if (Cold == Inkling2ColdKV::PackedAffine) context += mean_context;
     partials[partial_base + 2 + channel] = context;
 }
 
@@ -1064,6 +1229,18 @@ typedef decltype(inkling2_resident_attention_split_parallel<half, 4>) inkling2_a
 template [[host_name("inkling2_resident_attention_split_parallel_f16")]] kernel inkling2_attention_split_parallel_f16_qk4_t inkling2_resident_attention_split_parallel<half, 4>;
 typedef decltype(inkling2_resident_attention_split_parallel<half, 8>) inkling2_attention_split_parallel_f16_qk8_t;
 template [[host_name("inkling2_resident_attention_split_qk8_f16")]] kernel inkling2_attention_split_parallel_f16_qk8_t inkling2_resident_attention_split_parallel<half, 8>;
+typedef decltype(inkling2_resident_attention_split_parallel<half, 4, Inkling2ColdKV::PackedHalf>) inkling2_attention_split_parallel_cold_p4_qk4_t;
+template [[host_name("inkling2_resident_attention_split_parallel_cold_p4")]] kernel inkling2_attention_split_parallel_cold_p4_qk4_t inkling2_resident_attention_split_parallel<half, 4, Inkling2ColdKV::PackedHalf>;
+typedef decltype(inkling2_resident_attention_split_parallel<half, 8, Inkling2ColdKV::PackedHalf>) inkling2_attention_split_parallel_cold_p4_qk8_t;
+template [[host_name("inkling2_resident_attention_split_qk8_cold_p4")]] kernel inkling2_attention_split_parallel_cold_p4_qk8_t inkling2_resident_attention_split_parallel<half, 8, Inkling2ColdKV::PackedHalf>;
+typedef decltype(inkling2_resident_attention_split_parallel<half, 4, Inkling2ColdKV::PackedAffine>) inkling2_attention_split_parallel_cold_p4_affine_qk4_t;
+template [[host_name("inkling2_resident_attention_split_parallel_cold_p4_affine")]] kernel inkling2_attention_split_parallel_cold_p4_affine_qk4_t inkling2_resident_attention_split_parallel<half, 4, Inkling2ColdKV::PackedAffine>;
+typedef decltype(inkling2_resident_attention_split_parallel<half, 8, Inkling2ColdKV::PackedAffine>) inkling2_attention_split_parallel_cold_p4_affine_qk8_t;
+template [[host_name("inkling2_resident_attention_split_qk8_cold_p4_affine")]] kernel inkling2_attention_split_parallel_cold_p4_affine_qk8_t inkling2_resident_attention_split_parallel<half, 8, Inkling2ColdKV::PackedAffine>;
+typedef decltype(inkling2_resident_attention_split_parallel<half, 4, Inkling2ColdKV::ReconstructedF32>) inkling2_attention_split_parallel_cold_f32_qk4_t;
+template [[host_name("inkling2_resident_attention_split_parallel_cold_f32")]] kernel inkling2_attention_split_parallel_cold_f32_qk4_t inkling2_resident_attention_split_parallel<half, 4, Inkling2ColdKV::ReconstructedF32>;
+typedef decltype(inkling2_resident_attention_split_parallel<half, 8, Inkling2ColdKV::ReconstructedF32>) inkling2_attention_split_parallel_cold_f32_qk8_t;
+template [[host_name("inkling2_resident_attention_split_qk8_cold_f32")]] kernel inkling2_attention_split_parallel_cold_f32_qk8_t inkling2_resident_attention_split_parallel<half, 8, Inkling2ColdKV::ReconstructedF32>;
 
 // Merge local softmax tuples. The sink contributes one zero logit globally,
 // then the resulting context is gated exactly as in the regular kernel.
@@ -1165,3 +1342,190 @@ typedef decltype(inkling2_resident_cache_copy<float>) inkling2_resident_cache_co
 template [[host_name("inkling2_resident_cache_copy")]] kernel inkling2_resident_cache_copy_f32_t inkling2_resident_cache_copy<float>;
 typedef decltype(inkling2_resident_cache_copy<half>) inkling2_resident_cache_copy_f16_t;
 template [[host_name("inkling2_resident_cache_copy_f16")]] kernel inkling2_resident_cache_copy_f16_t inkling2_resident_cache_copy<half>;
+static inline void inkling2_store_gqa3_split_score(
+    float3 qk, float3 relative_query, device const float* relative_bias, uint distance,
+    uint relative_extent, float3 sink, uint index, uint count, ushort lane,
+    threadgroup float* cached_scores, thread float3& local_max)
+{
+    float3 score = qk * rsqrt(128.f);
+    if (distance < relative_extent) {
+        const float bias = lane < 16 ? relative_bias[(size_t)distance * 16 + lane] : 0.f;
+        const float3 relative_partial = relative_query * bias;
+        score += float3(simd_sum(relative_partial[0]), simd_sum(relative_partial[1]),
+                        simd_sum(relative_partial[2]));
+    }
+    if (lane == 0) {
+        score -= sink;
+        cached_scores[index] = score[0];
+        cached_scores[count + index] = score[1];
+        cached_scores[2 * count + index] = score[2];
+        local_max = max(local_max, score);
+    }
+}
+
+// One threadgroup shares a KV head across three query heads. Each output
+// channel consumes its entire PV span in ascending key order.
+kernel void inkling2_resident_attention_split_qk8_cold_p4_affine_gqa3_unsplit(
+    device const float* q               [[buffer(0)]],
+    device const half* k_tile            [[buffer(1)]],
+    device const half* v_tile            [[buffer(2)]],
+    device const float* q_relative      [[buffer(3)]],
+    device const float* gate            [[buffer(4)]],
+    device const float* sink            [[buffer(5)]],
+    device const float* relative_bias   [[buffer(6)]],
+    device const half* k_cache           [[buffer(7)]],
+    device const half* v_cache           [[buffer(8)]],
+    device       float* partials        [[buffer(9)]],
+    constant uint& start                [[buffer(10)]],
+    constant uint& rows                 [[buffer(11)]],
+    constant uint& capacity             [[buffer(12)]],
+    constant uint& kv_width             [[buffer(13)]],
+    constant uint& n_head               [[buffer(14)]],
+    constant uint& n_head_kv            [[buffer(15)]],
+    constant uint& head_dim             [[buffer(16)]],
+    constant uint& relative_dim         [[buffer(17)]],
+    constant uint& relative_extent      [[buffer(18)]],
+    constant uint& sliding_window       [[buffer(19)]],
+    constant uint& sliding              [[buffer(20)]],
+    constant uint& partitions           [[buffer(21)]],
+    constant uint& query_row_offset     [[buffer(22)]],
+    threadgroup float* cached_scores    [[threadgroup(0)]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort group [[simdgroup_index_in_threadgroup]],
+    uint3 tgpig [[threadgroup_position_in_grid]])
+{
+    const uint partition = tgpig.x;
+    const uint row = tgpig.y;
+    const uint kv_head = tgpig.z;
+    if (partition >= partitions || row >= rows || kv_head >= n_head_kv || n_head != 3 * n_head_kv ||
+        sliding != 0 || head_dim != 128 || relative_dim != 16) return;
+
+    const uint groups = 8;
+    const uint channels = 128;
+    const uint position = start + query_row_offset + row;
+    const uint key_count = position + 1;
+    const uint partition_base = key_count / partitions;
+    const uint partition_extra = key_count % partitions;
+    const uint key_begin = partition_base * partition + min(partition, partition_extra);
+    const uint count = partition_base + (partition < partition_extra ? 1 : 0);
+    const size_t query_head = (size_t)row * n_head + 3 * kv_head;
+    device const float* query = q + query_head * channels + lane;
+    const float4 q0 = {query[0], query[32], query[64], query[96]};
+    query += channels;
+    const float4 q1 = {query[0], query[32], query[64], query[96]};
+    query += channels;
+    const float4 q2 = {query[0], query[32], query[64], query[96]};
+    const float3 q_sum = {
+        simd_sum((q0[0] + q0[1]) + (q0[2] + q0[3])),
+        simd_sum((q1[0] + q1[1]) + (q1[2] + q1[3])),
+        simd_sum((q2[0] + q2[1]) + (q2[2] + q2[3])),
+    };
+    device const float* relative = q_relative + query_head * 16;
+    const float3 relative_lane = lane < 16 ? float3(relative[lane], relative[16 + lane], relative[32 + lane]) : float3(0.f);
+    const float3 head_sink = {sink[query_head], sink[query_head + 1], sink[query_head + 2]};
+    const uint cache_end = min(count, start - min(start, key_begin));
+    const uint cold_end = min(cache_end, capacity - min(capacity, key_begin));
+    const uint first_tile_row = max(start, key_begin) - start;
+    const size_t packed_stride = (size_t)n_head_kv * inkling2_cold_p4_words;
+    const size_t packed_head = (size_t)kv_head * inkling2_cold_p4_words;
+    const size_t hot_offset = (size_t)capacity * packed_stride * sizeof(uint) / sizeof(half);
+    const size_t head_offset = (size_t)kv_head * channels;
+    const size_t key_stride = (size_t)kv_width * groups;
+
+    threadgroup float3 group_maxima[groups];
+    float3 local_max = float3(-INFINITY);
+    for (uint i = group; i < count;) {
+        const auto span = inkling2_split_cold_p4_span(i, count, cache_end, cold_end, key_begin, first_tile_row, capacity);
+        if (span.packed) {
+            device const uint* key = reinterpret_cast<device const uint*>(k_cache) +
+                (size_t)span.row * packed_stride + packed_head;
+            #pragma clang loop unroll_count(2)
+            for (; i < span.end; i += groups, key += packed_stride * groups) {
+                const float4 centroids = {
+                    inkling2_cold_p4_centroid(key, lane),
+                    inkling2_cold_p4_centroid(key, lane + 32),
+                    inkling2_cold_p4_centroid(key, lane + 64),
+                    inkling2_cold_p4_centroid(key, lane + 96),
+                };
+                const float3 dot = {
+                    simd_sum(inkling2_split_qk_partial(q0, centroids)),
+                    simd_sum(inkling2_split_qk_partial(q1, centroids)),
+                    simd_sum(inkling2_split_qk_partial(q2, centroids)),
+                };
+                const float3 qk = fma(as_type<float>(key[1]), dot, as_type<float>(key[0]) * q_sum);
+                inkling2_store_gqa3_split_score(qk, relative_lane, relative_bias,
+                    position - (key_begin + i), relative_extent, head_sink, i, count,
+                    lane, cached_scores, local_max);
+            }
+            continue;
+        }
+        device const half* key = (span.from_tile ? k_tile : k_cache + hot_offset) +
+            (size_t)span.row * kv_width + head_offset + lane;
+        #pragma clang loop unroll_count(2)
+        for (; i < span.end; i += groups, key += key_stride) {
+            const float4 key_lane = {float(key[0]), float(key[32]), float(key[64]), float(key[96])};
+            const float3 qk = {
+                simd_sum(inkling2_split_qk_partial(q0, key_lane)),
+                simd_sum(inkling2_split_qk_partial(q1, key_lane)),
+                simd_sum(inkling2_split_qk_partial(q2, key_lane)),
+            };
+            inkling2_store_gqa3_split_score(qk, relative_lane, relative_bias,
+                position - (key_begin + i), relative_extent, head_sink, i, count,
+                lane, cached_scores, local_max);
+        }
+    }
+    if (lane == 0) group_maxima[group] = local_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float3 low_max = max(max(group_maxima[0], group_maxima[1]),
+                               max(group_maxima[2], group_maxima[3]));
+    const float3 high_max = max(max(group_maxima[4], group_maxima[5]),
+                                max(group_maxima[6], group_maxima[7]));
+    const float3 score_max = max(low_max, high_max);
+    const uint channel = group * 32 + lane;
+    for (uint i = channel; i < count; i += groups * 32) {
+        cached_scores[i] = exp(cached_scores[i] - score_max[0]);
+        cached_scores[count + i] = exp(cached_scores[count + i] - score_max[1]);
+        cached_scores[2 * count + i] = exp(cached_scores[2 * count + i] - score_max[2]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (channel >= channels) return;
+
+    float3 context = float3(0.f);
+    float3 denominator = float3(0.f);
+    float3 mean_context = float3(0.f);
+    for (uint i = 0; i < count;) {
+        const auto span = inkling2_split_cold_p4_span(i, count, cache_end, cold_end, key_begin, first_tile_row, capacity);
+        if (span.packed) {
+            device const uint* value = reinterpret_cast<device const uint*>(v_cache) +
+                (size_t)span.row * packed_stride + packed_head;
+            #pragma clang loop unroll_count(4)
+            for (; i < span.end; ++i, value += packed_stride) {
+                const float3 weight = {cached_scores[i], cached_scores[count + i], cached_scores[2 * count + i]};
+                if (group == 0) denominator += weight;
+                mean_context = fma(weight, as_type<float>(value[0]), mean_context);
+                const float3 weighted_sigma = weight * as_type<float>(value[1]);
+                const float centroid = inkling2_cold_p4_centroid(value, channel);
+                context = fma(weighted_sigma, centroid, context);
+            }
+            continue;
+        }
+        device const half* value = (span.from_tile ? v_tile : v_cache + hot_offset) +
+            (size_t)span.row * kv_width + head_offset + channel;
+        #pragma clang loop unroll_count(8)
+        for (; i < span.end; ++i, value += kv_width) {
+            const float3 weight = {cached_scores[i], cached_scores[count + i], cached_scores[2 * count + i]};
+            if (group == 0) denominator += weight;
+            context += weight * float(*value);
+        }
+    }
+    context += mean_context;
+    for (uint head = 0; head < 3; ++head) {
+        const size_t partial_base = ((query_head + head) * partitions + partition) * (channels + 2);
+        if (channel == 0) {
+            partials[partial_base] = score_max[head];
+            partials[partial_base + 1] = denominator[head];
+        }
+        partials[partial_base + 2 + channel] = context[head];
+    }
+}
