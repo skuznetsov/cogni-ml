@@ -494,6 +494,37 @@ require "../src/ml/gguf/inkling2_resident_math"
 
   if ML::Metal::Device.init!
     describe ML::GGUF::Inkling2ResidentAttention do
+      it "uses causal Flash attention for short fast-prefill tails beyond the score cache" do
+        start = 1_024_i32
+        max_seq = start + 64
+        config = resident_test_config(sliding: false, n_head: 3_i32, n_head_kv: 1_i32,
+          head_dim: 128_i32, rel_dim: 16_i32, window: 1_024_i32, max_seq: max_seq)
+        weights = resident_attention_weights(config)
+        matmul = ML::GGUF::Inkling2CPUMatmul.new
+        pattern = resident_projected_rows(weights, matmul, resident_inputs(config, 23_i32))
+        projected = Array(ResidentProjectedRow).new(max_seq) { |row| pattern[row % pattern.size] }
+        attention = ML::GGUF::Inkling2ResidentAttention.new(config, false, max_seq,
+          rollback_rows: 64_i32, prefill_mode: ML::GGUF::Inkling2ResidentAttention::PrefillMode::Fast,
+          kv_storage: ML::GGUF::Inkling2ResidentAttention::KVStorage::F16)
+        begin
+          4.times do |tile|
+            offset = tile * 256_i32
+            resident_run_tile(attention, offset, projected[offset, 256], weights, config)
+          end
+          expected = resident_run_tile(attention, start, projected[start, 64], weights, config)
+          {2, 36, 63}.each do |rows|
+            attention.rewind(start)
+            ML::Metal::PipelineCache.clear
+            actual = resident_run_tile(attention, start, projected[start, rows], weights, config)
+            ML::Metal::PipelineCache.resident_spec_contains?("inkling2_flash_f16_vec_f16").should be_true
+            ML::Metal::PipelineCache.resident_spec_contains?("inkling2_resident_attention_f16").should be_false
+            resident_bits(actual).should eq(resident_bits(expected[0, rows * config.n_head * config.head_dim]))
+          end
+        ensure
+          attention.close
+        end
+      end
+
       it "matches packed FP16 and rounded-FP32 KV at the 63/64 fast-prefill boundary and tail" do
         config = resident_test_config(sliding: false, n_head: 3_i32, n_head_kv: 1_i32,
           head_dim: 128_i32, rel_dim: 16_i32, window: 4_i32, max_seq: 128_i32)

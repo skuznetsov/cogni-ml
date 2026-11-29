@@ -855,7 +855,10 @@ module ML::GGUF
         relative_extent : Int32,
         decode_block : Bool,
       ) : Nil
-        if @prefill_mode.fast? && !decode_block && rows.in?(64..MAX_PREFILL_ATTENTION_ROWS) &&
+        # A short continuation of a long global prefix cannot use the shared
+        # score cache. Use Flash's masked partial query tiles in that case.
+        short_global_tail = !@sliding && rows.in?(2..63) && start + rows > PREFILL_SCORE_LIMIT
+        if @prefill_mode.fast? && !decode_block && (rows.in?(64..MAX_PREFILL_ATTENTION_ROWS) || short_global_tail) &&
            @config.head_dim == 128 && @config.rel_dim == 16 && @config.n_head == 3 * @config.n_head_kv
           encode_prefill_flash(encoder, q, k, v, q_rel, gate, sink, relative_bias, output,
             start, rows, relative_extent)
