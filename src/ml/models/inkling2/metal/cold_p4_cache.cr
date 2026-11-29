@@ -20,6 +20,36 @@ module ML::GGUF
     @reconstructed_f32 = false
     @attached = false
 
+    # Allocate an empty packed prefix pair for an offline restore. The archive
+    # fills the committed packed prefix; the suffix reserve remains available
+    # for appends through @limit.
+    def initialize(@prefix_end : Int32, @limit : Int32, heads : Int32, @kv_width : Int32)
+      unless @prefix_end > HOT_ROWS && @limit > @prefix_end && heads > 0 && @kv_width > 0
+        raise ArgumentError.new("Invalid offline Cold P4 allocation shape")
+      end
+      @cold_rows = @prefix_end - HOT_ROWS
+      cold_heads = @cold_rows.to_i64 * heads
+      raise ArgumentError.new("Offline Cold P4 head count exceeds Int32") if cold_heads > Int32::MAX
+      @cold_heads = cold_heads.to_i32
+      @cold_bytes = cold_heads * Inkling2ColdP4Codec::ROW_BYTES
+      suffix_rows = @limit.to_i64 - @cold_rows
+      row_bytes = @kv_width.to_i64 * sizeof(UInt16)
+      raise ArgumentError.new("Offline Cold P4 allocation exceeds Int64") if suffix_rows > Int64::MAX // row_bytes
+      suffix_bytes = suffix_rows * row_bytes
+      raise ArgumentError.new("Offline Cold P4 allocation exceeds Int64") if @cold_bytes > Int64::MAX - suffix_bytes
+      size = @cold_bytes + suffix_bytes
+
+      keys = ML::MetalBuffer.new(size, ML::StorageMode::Shared)
+      values = begin
+        ML::MetalBuffer.new(size, ML::StorageMode::Shared)
+      rescue ex
+        keys.release
+        raise ex
+      end
+      @keys = keys
+      @values = values
+    end
+
     def initialize(source_keys : ML::MetalBuffer, source_values : ML::MetalBuffer,
                    @prefix_end : Int32, @limit : Int32, heads : Int32, kv_width : Int32,
                    *, gpu_packer : Inkling2ColdP4Pack? = nil)

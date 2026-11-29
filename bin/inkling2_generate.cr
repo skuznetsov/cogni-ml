@@ -1,4 +1,5 @@
 require "option_parser"
+require "json"
 require "../src/ml/gguf/inkling2_greedy_decode"
 require "../src/ml/gguf/inkling2_tokenizer"
 
@@ -22,6 +23,8 @@ end
 model_path = nil.as(String?)
 prompt_text = nil.as(String?)
 forced_ids = nil.as(Array(Int32)?)
+token_ids_file = nil.as(String?)
+save_prefix_snapshot = nil.as(String?)
 max_new_tokens = 32
 context = 2048
 force_cpu = false
@@ -45,8 +48,10 @@ help = false
 parser = OptionParser.new
 parser.banner = "Usage: ./build/inkling2_generate --model PATH --prompt TEXT [options]"
 parser.on("--model PATH", "Inkling 2 Mini or TML-d24-varloop-research GGUF path (required)") { |value| model_path = value }
-parser.on("--prompt TEXT", "One user text message (omit when --token-ids is supplied)") { |value| prompt_text = value }
+parser.on("--prompt TEXT", "One user text message") { |value| prompt_text = value }
 parser.on("--token-ids CSV", "Force prompt token IDs instead of tokenizing --prompt") { |value| forced_ids = parse_token_id_csv(value) }
+parser.on("--token-ids-file PATH", "Read exact prompt token IDs from a JSON array") { |value| token_ids_file = value }
+parser.on("--save-prefix-snapshot DIR", "Save a QBit P4 prefix to a new directory and exit") { |value| save_prefix_snapshot = value }
 parser.on("--tokens N", "Maximum new tokens (default: 32)") { |value| max_new_tokens = parse_cli_integer(value, "--tokens") }
 parser.on("--context N", "Model context size (default: 2048)") { |value| context = parse_cli_integer(value, "--context") }
 parser.on("--cpu", "Force CPU inference; Metal is the default on Darwin unless built with -Dcpu_only") { force_cpu = true }
@@ -101,9 +106,13 @@ begin
   raise ArgumentError.new("--model is required") unless model_path
   model = model_path.not_nil!
   raise ArgumentError.new("model not found: #{model}") unless File.exists?(model)
-  raise ArgumentError.new("--prompt is required unless --token-ids is supplied") if prompt_text.nil? && forced_ids.nil?
-  raise ArgumentError.new("--prompt and --token-ids cannot be used together") if prompt_text && forced_ids
-  raise ArgumentError.new("--raw cannot be combined with --token-ids") if raw_prompt && forced_ids
+  unless {prompt_text, forced_ids, token_ids_file}.count { |input| !input.nil? } == 1
+    raise ArgumentError.new("Specify exactly one of --prompt, --token-ids, or --token-ids-file")
+  end
+  if ids_path = token_ids_file
+    forced_ids = File.open(ids_path, "r") { |file| Array(Int32).from_json(file) }
+  end
+  raise ArgumentError.new("--raw requires --prompt") if raw_prompt && forced_ids
   raise ArgumentError.new("--tokens must be zero or greater") if max_new_tokens < 0
   raise ArgumentError.new("--context must be greater than zero") if context <= 0
   raise ArgumentError.new("--profile must be fast or ordered") unless profile.in?({"fast", "ordered"})
@@ -136,6 +145,9 @@ begin
 
     parsed_cache = kv_cache
     cache_layout = parsed_cache || ML::GGUF::Inkling2KVCache.from_env
+    if save_prefix_snapshot && !cache_layout.qbit_p4?
+      raise ArgumentError.new("--save-prefix-snapshot requires --kv-cache qbit-p4")
+    end
     fast_prefill = profile == "fast" && (cache_layout.qbit_p4? || (!prefill_tile && !auto_prefill_tile))
     verify_ngram = depth_speculation ? (ngram || false) : ngram
     ENV["INKLING2_PREFILL_ATTENTION"] = "ordered" if profile == "ordered"
@@ -155,28 +167,33 @@ begin
     prompt_ids.each do |id|
       raise ArgumentError.new("prompt token id #{id} is outside 0...#{tokenizer.vocab.size}") if id < 0 || id >= tokenizer.vocab.size
     end
-    if prompt_ids.size.to_i64 + max_new_tokens > context
-      raise ArgumentError.new("prompt (#{prompt_ids.size}) plus requested output (#{max_new_tokens}) exceeds context (#{context})")
-    end
+    if snapshot_path = save_prefix_snapshot
+      engine.save_prefix_snapshot(snapshot_path, prompt_ids)
+      STDERR.puts("Saved Inkling 2 snapshot for #{prompt_ids.size} tokens")
+    else
+      if prompt_ids.size.to_i64 + max_new_tokens > context
+        raise ArgumentError.new("prompt (#{prompt_ids.size}) plus requested output (#{max_new_tokens}) exceeds context (#{context})")
+      end
 
-    generated_ids = [] of Int32
-    if max_new_tokens > 0
-      dspark = engine.dspark? && max_new_tokens >= ML::GGUF::Inkling2GreedyDecode::MIN_DSPARK_COMPLETION
-      logits = if cache_layout.qbit_p4?
-                 engine.prefill_request(prompt_ids, completion_tokens: max_new_tokens)[0]
-               else
-                 engine.disable_dspark unless dspark
-                 engine.prefill(prompt_ids)
-               end
-      first_id = ML::GGUF::Inkling2Engine.greedy_token_id(logits)
-      generated_ids = ML::GGUF::Inkling2GreedyDecode.generate(engine, prompt_ids, first_id,
-        max_new_tokens, tokenizer.eos_id, ngram: engine.greedy_verifier?,
-        depth_speculation: depth_speculation, dspark: dspark).ids
-    end
+      generated_ids = [] of Int32
+      if max_new_tokens > 0
+        dspark = engine.dspark? && max_new_tokens >= ML::GGUF::Inkling2GreedyDecode::MIN_DSPARK_COMPLETION
+        logits = if cache_layout.qbit_p4?
+                   engine.prefill_request(prompt_ids, completion_tokens: max_new_tokens)[0]
+                 else
+                   engine.disable_dspark unless dspark
+                   engine.prefill(prompt_ids)
+                 end
+        first_id = ML::GGUF::Inkling2Engine.greedy_token_id(logits)
+        generated_ids = ML::GGUF::Inkling2GreedyDecode.generate(engine, prompt_ids, first_id,
+          max_new_tokens, tokenizer.eos_id, ngram: engine.greedy_verifier?,
+          depth_speculation: depth_speculation, dspark: dspark).ids
+      end
 
-    STDERR.puts("backfilled_core_passes=#{engine.backfilled_passes}") if trace_loops && stop_delta
-    STDERR.puts("generated_token_ids=#{generated_ids.join(',')}") if print_ids
-    puts tokenizer.decode(generated_ids)
+      STDERR.puts("backfilled_core_passes=#{engine.backfilled_passes}") if trace_loops && stop_delta
+      STDERR.puts("generated_token_ids=#{generated_ids.join(',')}") if print_ids
+      puts tokenizer.decode(generated_ids)
+    end
   ensure
     engine.try(&.close)
   end

@@ -7,6 +7,9 @@ require "./cpu/attention"
 {% if flag?(:darwin) && !flag?(:cpu_only) %}
   require "./metal/resident"
 {% end %}
+{% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+  require "./offline_prefix"
+{% end %}
 
 module ML::GGUF
   module Inkling2Math
@@ -135,6 +138,9 @@ module ML::GGUF
     {% if flag?(:darwin) && !flag?(:cpu_only) %}
       @resident : Inkling2Resident? = nil
     {% end %}
+    {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+      @offline_prefix : Inkling2OfflinePrefix? = nil
+    {% end %}
     @core_prefix = [] of Int32
     @pending_core = {} of Int32 => PendingCore
 
@@ -150,7 +156,7 @@ module ML::GGUF
           raise ArgumentError.new("Inkling 2 QBit P4 requires fixed three-pass resident Metal fast prefill")
         end
         if @prefix_cache_step || dspark_path || greedy_verifier == true
-          raise ArgumentError.new("Inkling 2 QBit P4 requires scalar decode with prefix snapshots and DSpark disabled")
+          raise ArgumentError.new("Inkling 2 QBit P4 requires scalar decode with the in-memory prefix cache and DSpark disabled")
         end
       end
       if step = @prefix_cache_step
@@ -456,6 +462,57 @@ module ML::GGUF
       end
     end
 
+    # Export the committed state of an ordinary QBit P4 prefill.
+    def save_prefix_snapshot(path : String, tokens : Array(Int32)) : Nil
+      {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+        backend = offline_prefix_backend!
+        raise ArgumentError.new("Cannot export with an Inkling 2 snapshot loaded") if @offline_prefix
+        if tokens.size <= Inkling2ColdP4Cache::HOT_ROWS || tokens.size > @max_seq - 2
+          raise ArgumentError.new("An Inkling 2 snapshot needs more than 1024 prefix tokens and room for two more rows")
+        end
+        raise ArgumentError.new("Inkling 2 snapshot directory already exists") if File.exists?(path)
+
+        logits, _ = prefill_request(tokens, dspark: false, completion_tokens: 2)
+        Inkling2OfflinePrefix.save(path, @weights.gguf, @max_seq, backend, tokens, logits)
+      {% else %}
+        raise ArgumentError.new("Inkling 2 offline snapshots require Apple Silicon Metal and QBit P4")
+      {% end %}
+    end
+
+    # Pin the operator-provided archive index before accepting requests.
+    def load_prefix_snapshot(path : String) : Nil
+      {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+        backend = offline_prefix_backend!
+        @offline_prefix = Inkling2OfflinePrefix.new(path, @weights.gguf, @max_seq, backend.offline_prefix_tile, config.vocab_size)
+      {% else %}
+        raise ArgumentError.new("Inkling 2 offline snapshots require Apple Silicon Metal and QBit P4")
+      {% end %}
+    end
+
+    {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+      private def offline_prefix_backend! : Inkling2Resident
+        validate_active!
+        if @kv_cache.qbit_p4? && (backend = @resident)
+          return backend
+        end
+        raise ArgumentError.new("Inkling 2 offline snapshots require Apple Silicon Metal and QBit P4")
+      end
+
+      private def prefill_offline_prefix(snapshot : Inkling2OfflinePrefix, backend : Inkling2Resident,
+                                         tokens : Array(Int32), limit : Int32) : Array(Float32)
+        end_position = tokens.size + limit
+        logits = snapshot.restore(backend, end_position)
+        @position = snapshot.rows
+        @cold_p4_limit = end_position
+        return logits if tokens.size == snapshot.rows
+
+        (snapshot.rows...tokens.size - 1).each do |index|
+          forward(tokens[index], logits: false)
+        end
+        forward(tokens.last).not_nil!
+      end
+    {% end %}
+
     # Start an independent request and report the number of restored prompt tokens.
     def prefill_request(tokens : Array(Int32), dspark : Bool = true, *, completion_tokens : Int32? = nil) : {Array(Float32), Int32?}
       {% if flag?(:darwin) && !flag?(:cpu_only) %}
@@ -469,6 +526,11 @@ module ML::GGUF
           backend = @resident.not_nil!
           pack = tokens.size > Inkling2ColdP4Cache::HOT_ROWS && limit > 1
           begin
+            {% if flag?(:aarch64) %}
+              if (snapshot = @offline_prefix) && snapshot.matches?(tokens)
+                return {prefill_offline_prefix(snapshot, backend, tokens, limit), snapshot.rows}
+              end
+            {% end %}
             backend.reserve_cold_global_kv(0, tokens.size) if pack
             logits = prefill(tokens)
             if pack

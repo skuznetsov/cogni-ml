@@ -339,7 +339,7 @@ Use `--kv-cache qbit-p4` on the local server or generator to select packed
 four-bit K and V for the cold portion of each global visit. The mode requires
 the fixed three-pass Metal fast profile and scalar decode. It disables
 automatic n-gram verification and rejects explicit n-gram, DSpark, and
-prefix snapshots.
+the in-memory `--prefix-cache-step` cache.
 
 Each request prefills in FP16. When packing is needed and the existing global
 KV capacity is insufficient, the engine reserves the exact prompt size. The
@@ -348,6 +348,43 @@ before the first output. The packed prefix stays fixed for the request.
 Sliding visits, the last 1,024 global prompt rows, and generated rows stay
 in FP16. Very long prompts can use `--prefill-tile 512` to shorten individual
 Metal commands.
+
+### Offline QBit P4 prefix snapshots
+
+A dedicated Apple Silicon server can start with one local snapshot of a
+known prompt prefix. Export the exact token IDs as a JSON integer array,
+including the chat template tokens when applicable. Saving performs a regular
+QBit P4 prefill of more than 1,024 tokens with room for at least two more rows.
+Serve with the same GGUF bytes, context and effective prefill tile.
+
+```sh
+./build/inkling2_generate --model /path/to/Inkling-2-Mini-IQ4_NL.gguf \
+  --kv-cache qbit-p4 --context 131072 --prefill-tile 128 \
+  --token-ids-file prefix.json --save-prefix-snapshot /path/to/session.snapshot
+./build/inkling2_serve --model /path/to/Inkling-2-Mini-IQ4_NL.gguf \
+  --kv-cache qbit-p4 --context 131072 --prefill-tile 128 \
+  --prefix-snapshot /path/to/session.snapshot
+```
+
+Requests that start with the exact saved IDs report those IDs as
+`usage.prompt_tokens_details.cached_tokens`. The remaining prompt tokens
+are evaluated one at a time against the packed cache, with space allocated
+for the complete suffix and requested output. An exact-length hit restores
+the saved logits. A miss follows the ordinary QBit P4 request path. Replay
+from the saved position targets parity with a continuation from the same
+sealed state. Cold prefill of the combined prefix and suffix may differ
+because it batches the suffix before packing and chooses a later boundary.
+
+The archive includes prompt IDs, logits, packed global KV, sliding KV and
+convolution history. Use a trusted local directory on a dedicated endpoint.
+The writer requires a new directory. The versioned manifest records the
+model digest, layout and a checksum for each component. Startup with a snapshot
+reads the full GGUF to verify its digest. Keep the server running across harness
+requests to amortize startup. Each hit validates the payload before continuing.
+A failed hit aborts the request. A streamed request can close before its
+terminal SSE event. Snapshot files are managed explicitly by the operator.
+Rebuild the snapshot when its format or serving profile changes. Removing
+`--prefix-snapshot` returns the server to ordinary QBit P4 requests.
 
 ### Experimental prompt-prefix snapshots
 

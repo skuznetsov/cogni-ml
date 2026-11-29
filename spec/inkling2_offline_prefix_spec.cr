@@ -1,0 +1,136 @@
+require "spec"
+require "file_utils"
+require "../src/ml/models/inkling2/engine"
+
+{% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+  private alias Inkling2OfflinePrefixEngine = ML::GGUF::Inkling2Engine
+
+  private def inkling2_offline_prefix_tokens(size : Int32, salt : Int32 = 0) : Array(Int32)
+    Array(Int32).new(size) { |i| 256 + ((i * 79 + salt * 113) % 8192) }
+  end
+
+  private def inkling2_offline_prefix_bits(logits : Array(Float32)) : Array(UInt32)
+    logits.map { |value| value.unsafe_as(UInt32) }
+  end
+
+  private def inkling2_offline_prefix_reference(
+    engine : Inkling2OfflinePrefixEngine,
+    prefix : Array(Int32),
+    suffix : Array(Int32),
+    reserve : Int32,
+  ) : Array(Float32)
+    logits, cached = engine.prefill_request(prefix, completion_tokens: suffix.size + reserve + 1)
+    cached.should be_nil
+    return logits if suffix.empty?
+
+    suffix[0, suffix.size - 1].each { |token| engine.forward(token, logits: false) }
+    engine.forward(suffix.last).not_nil!
+  end
+
+  describe "Inkling 2 offline QBit P4 prefix snapshots" do
+    if model = ENV["INKLING2_QBIT_P4_TEST_MODEL"]?
+      it "restores bitwise scalar trajectories across window wrap, misses, and corruption recovery" do
+        max_seq = 4_096
+        requested = 129
+        archive = File.tempname("inkling2-offline-prefix")
+        writer = Inkling2OfflinePrefixEngine.new(model, max_seq, metal: true, fast_prefill: true,
+          kv_cache: ML::GGUF::Inkling2KVCache::QbitP4, greedy_verifier: nil, prefill_tile: 128)
+        reader = Inkling2OfflinePrefixEngine.new(model, max_seq, metal: true, fast_prefill: true,
+          kv_cache: ML::GGUF::Inkling2KVCache::QbitP4, greedy_verifier: nil, prefill_tile: 128)
+
+        begin
+          window = writer.weights.config.sliding_window
+          wrap_margin = 45
+          prefix_size = ((1_024 + wrap_margin) // window + 1) * window - wrap_margin
+          prefix = inkling2_offline_prefix_tokens(prefix_size)
+          suffix_a = inkling2_offline_prefix_tokens(60, 3)
+          suffix_b = inkling2_offline_prefix_tokens(60, 11)
+          (prefix.size + suffix_a.size + requested + 1).should be <= max_seq
+          (prefix.size % window).should eq(window - wrap_margin)
+
+          writer.save_prefix_snapshot(archive, prefix)
+          File.exists?(File.join(archive, "manifest.json")).should be_true
+          File.exists?(File.join(archive, "state.bin")).should be_true
+          reader.load_prefix_snapshot(archive)
+
+          # Exercise an earlier short QBit request that leaves ordinary FP16
+          # allocations behind before the larger packed snapshot is restored.
+          short, short_hit = reader.prefill_request(inkling2_offline_prefix_tokens(32, 17), completion_tokens: 2)
+          short.empty?.should be_false
+          short_hit.should be_nil
+
+          # A request ending exactly at the sealed prefix is a hit too.
+          expected_prefix = inkling2_offline_prefix_reference(writer, prefix, [] of Int32, requested)
+          actual_prefix, cached = reader.prefill_request(prefix, completion_tokens: requested)
+          cached.should eq(prefix.size)
+          inkling2_offline_prefix_bits(actual_prefix).should eq(inkling2_offline_prefix_bits(expected_prefix))
+          reader.position.should eq(prefix.size)
+
+          # The prefix reserve stored on disk is only two rows. A restore must
+          # grow it for this known suffix and another 129 decode rows; the
+          # combined continuation is larger than the old 128-row reserve.
+          expected_a = inkling2_offline_prefix_reference(writer, prefix, suffix_a, requested)
+          actual_a, cached = reader.prefill_request(prefix + suffix_a, completion_tokens: requested)
+          cached.should eq(prefix.size)
+          inkling2_offline_prefix_bits(actual_a).should eq(inkling2_offline_prefix_bits(expected_a))
+          (prefix.size + suffix_a.size).should eq(reader.position)
+          continuation = inkling2_offline_prefix_tokens(requested, 23)
+          continuation.first(4).each do |token|
+            reference = writer.forward(token).not_nil!
+            restored = reader.forward(token).not_nil!
+            inkling2_offline_prefix_bits(restored).should eq(inkling2_offline_prefix_bits(reference))
+          end
+          continuation[4..].each { |token| reader.forward(token, logits: false) }
+          (prefix.size + suffix_a.size + requested).should eq(reader.position)
+          expect_raises(ArgumentError, /completion reserve is full/) { reader.forward(0, logits: false) }
+
+          # A same-length request with one changed prefix token takes the
+          # existing cold miss path and does not poison the saved exact prefix.
+          miss = prefix.dup
+          miss[-1] += 1
+          _, miss_hit = reader.prefill_request(miss, completion_tokens: 2)
+          miss_hit.should be_nil
+
+          expected_b = inkling2_offline_prefix_reference(writer, prefix, suffix_b, requested)
+          actual_b, cached = reader.prefill_request(prefix + suffix_b, completion_tokens: requested)
+          cached.should eq(prefix.size)
+          inkling2_offline_prefix_bits(actual_b).should eq(inkling2_offline_prefix_bits(expected_b))
+
+          # The same sealed state can branch repeatedly, including after a
+          # different suffix has been decoded.
+          actual_a, cached = reader.prefill_request(prefix + suffix_a, completion_tokens: requested)
+          cached.should eq(prefix.size)
+          inkling2_offline_prefix_bits(actual_a).should eq(inkling2_offline_prefix_bits(expected_a))
+
+          state_path = File.join(archive, "state.bin")
+          original_byte = File.open(state_path, "rb") do |file|
+            file.seek(-1, IO::Seek::End)
+            file.read_byte.not_nil!
+          end
+          File.open(state_path, "r+b") do |file|
+            file.seek(-1, IO::Seek::End)
+            file.write_byte(original_byte ^ 1_u8)
+          end
+          expect_raises(ArgumentError, /checksum mismatch/) do
+            reader.prefill_request(prefix, completion_tokens: requested)
+          end
+          expect_raises(Exception, /must be reset/) { reader.forward(0, logits: false) }
+
+          # Restore the artifact bytes; the next request must reset the failed
+          # engine and reuse the clean startup index successfully.
+          File.open(state_path, "r+b") do |file|
+            file.seek(-1, IO::Seek::End)
+            file.write_byte(original_byte)
+          end
+          recovered, cached = reader.prefill_request(prefix, completion_tokens: requested)
+          cached.should eq(prefix.size)
+          inkling2_offline_prefix_bits(recovered).should eq(inkling2_offline_prefix_bits(expected_prefix))
+        ensure
+          writer.close
+          reader.close
+          FileUtils.rm_rf(archive) if Dir.exists?(archive)
+        end
+      end
+    end
+  end
+{% end %}
