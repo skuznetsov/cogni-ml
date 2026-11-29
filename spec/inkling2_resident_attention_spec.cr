@@ -20,6 +20,20 @@ require "../src/ml/gguf/inkling2_resident_math"
     def resident_spec_fast_global_split_partition_count(keys : Int32, verification_rows = 0_i32) : Int32
       fast_global_split_partition_count(keys, verification_rows)
     end
+
+    def resident_spec_cache_capacity : Int32
+      @cache_capacity
+    end
+
+    def resident_spec_pending_retirement_bytes : Int64
+      @retired_caches.sum(0_i64, &.size)
+    end
+
+    def resident_spec_reserve_cold_global_kv(rows : Int32) : Nil
+      if pair = prepare_cold_global_kv(rows)
+        install_prepared_cold_global_kv(rows, pair)
+      end
+    end
   end
 
   private record ResidentProjectedRow,
@@ -272,6 +286,7 @@ require "../src/ml/gguf/inkling2_resident_math"
     config : ML::GGUF::Inkling2Config,
     *,
     decode_block : Bool = false,
+    finish_attention : Bool = true,
   ) : Array(Float32)
     rows = projected.size.to_i32
     q_width = config.n_head * config.head_dim
@@ -310,7 +325,7 @@ require "../src/ml/gguf/inkling2_resident_math"
         encoder.end_encoding
       end
       command.commit_and_wait
-      attention.finish
+      attention.finish if finish_attention
       output.read(output_count)
     ensure
       scratch.close
@@ -563,13 +578,18 @@ require "../src/ml/gguf/inkling2_resident_math"
         differs_from_f32.should be_true
       end
 
-      it "matches rounded FP16 global KV through cache growth and scalar/block split attention above 512 keys" do
+      it "reserves exact cold FP16 global KV without grower overlap and preserves prefix state above 512 keys" do
         config = resident_test_config(sliding: false, n_head: 1_i32, n_head_kv: 1_i32,
           head_dim: 128_i32, rel_dim: 16_i32, window: 4_i32, max_seq: 520_i32)
         weights = resident_attention_weights(config)
         matmul = ML::GGUF::Inkling2CPUMatmul.new
-        projected = resident_projected_rows(weights, matmul, resident_inputs(config, 518_i32))
+        request_rows = 518_i32
+        projected = resident_projected_rows(weights, matmul, resident_inputs(config, request_rows + 1))
         packed = resident_new_attention(config, false, 520_i32,
+          kv_storage: ML::GGUF::Inkling2ResidentAttention::KVStorage::F16)
+        reserved = resident_new_attention(config, false, 520_i32,
+          kv_storage: ML::GGUF::Inkling2ResidentAttention::KVStorage::F16)
+        small = resident_new_attention(config, false, 520_i32,
           kv_storage: ML::GGUF::Inkling2ResidentAttention::KVStorage::F16)
         rounded = resident_new_attention(config, false, 520_i32,
           kv_storage: ML::GGUF::Inkling2ResidentAttention::KVStorage::RoundedF32)
@@ -578,32 +598,75 @@ require "../src/ml/gguf/inkling2_resident_math"
         begin
           prefix_end = 255_i32
           prefix = projected[0, prefix_end]
+          reserved.resident_spec_reserve_cold_global_kv(request_rows)
+          reserved.resident_spec_cache_capacity.should eq(request_rows)
+          reserved.cache_bytes.should eq(request_rows.to_i64 * config.n_head_kv * config.head_dim * sizeof(UInt16) * 2)
+          reserved.resident_spec_pending_retirement_bytes.should eq(0_i64)
+          rounded.resident_spec_reserve_cold_global_kv(request_rows)
+          rounded.resident_spec_cache_capacity.should eq(0_i32)
+          rounded.cache_bytes.should eq(0_i64)
+          small.resident_spec_reserve_cold_global_kv(200_i32)
+          small.resident_spec_cache_capacity.should eq(0_i32)
+          small.cache_bytes.should eq(0_i64)
+
           packed_prefix = resident_run_tile(packed, 0_i32, prefix, weights, config)
+          reserved_prefix = resident_run_tile(reserved, 0_i32, prefix, weights, config)
           rounded_prefix = resident_run_tile(rounded, 0_i32, prefix, weights, config)
+          resident_run_tile(small, 0_i32, projected[0, 1], weights, config)
           scalar_prefix = resident_run_tile(scalar, 0_i32, prefix, weights, config)
           resident_bits(packed_prefix).should eq(resident_bits(rounded_prefix))
+          resident_bits(reserved_prefix).should eq(resident_bits(rounded_prefix))
           resident_bits(packed_prefix).should eq(resident_bits(scalar_prefix))
           packed.cache_bytes.should eq(256_i64 * config.n_head_kv * config.head_dim * sizeof(UInt16) * 2)
           rounded.cache_bytes.should eq(256_i64 * config.n_head_kv * config.head_dim * sizeof(Float32) * 2)
+          small.resident_spec_cache_capacity.should eq(256_i32)
+          small.cache_bytes.should eq(256_i64 * config.n_head_kv * config.head_dim * sizeof(UInt16) * 2)
+          small.reset
+          small.resident_spec_reserve_cold_global_kv(300_i32)
+          small.resident_spec_cache_capacity.should eq(300_i32)
+          small.cache_bytes.should eq(300_i64 * config.n_head_kv * config.head_dim * sizeof(UInt16) * 2)
+          small.resident_spec_reserve_cold_global_kv(100_i32)
+          small.resident_spec_cache_capacity.should eq(300_i32)
+          small.cache_bytes.should eq(300_i64 * config.n_head_kv * config.head_dim * sizeof(UInt16) * 2)
+          reserved_key, reserved_value, _ = reserved.key_value_at(prefix_end - 1, prefix_end)
+          reserved.resident_spec_reserve_cold_global_kv(100_i32)
+          reserved.resident_spec_cache_capacity.should eq(request_rows)
+          reserved.cache_bytes.should eq(request_rows.to_i64 * config.n_head_kv * config.head_dim * sizeof(UInt16) * 2)
+          reserved_key_after, reserved_value_after, _ = reserved.key_value_at(prefix_end - 1, prefix_end)
+          resident_bits(reserved_key_after).should eq(resident_bits(reserved_key))
+          resident_bits(reserved_value_after).should eq(resident_bits(reserved_value))
 
           # This append copies the accepted 255-row prefix while growing the
           # global cache from its initial 256-row allocation beyond 512 rows.
           growth_rows = projected[prefix_end, 258]
-          packed_growth = resident_run_tile(packed, prefix_end, growth_rows, weights, config)
+          packed_growth = resident_run_tile(packed, prefix_end, growth_rows, weights, config,
+            finish_attention: false)
+          packed.resident_spec_pending_retirement_bytes.should eq(256_i64 * config.n_head_kv * config.head_dim * sizeof(UInt16) * 2)
+          packed.finish
+          packed.resident_spec_pending_retirement_bytes.should eq(0_i64)
+          reserved.reset(prefix_end) # Prefix-cache restore resets logical state; global K/V stays append-only.
+          reserved.resident_spec_reserve_cold_global_kv(520_i32)
+          reserved.resident_spec_cache_capacity.should eq(request_rows)
+          reserved_growth = resident_run_tile(reserved, prefix_end, growth_rows, weights, config)
           rounded_growth = resident_run_tile(rounded, prefix_end, growth_rows, weights, config)
           scalar_growth = resident_run_tile(scalar, prefix_end, growth_rows, weights, config)
           resident_bits(packed_growth).should eq(resident_bits(rounded_growth))
+          resident_bits(reserved_growth).should eq(resident_bits(rounded_growth))
           resident_bits(packed_growth).should eq(resident_bits(scalar_growth))
           packed.cache_bytes.should eq(520_i64 * config.n_head_kv * config.head_dim * sizeof(UInt16) * 2)
           rounded.cache_bytes.should eq(520_i64 * config.n_head_kv * config.head_dim * sizeof(Float32) * 2)
+          reserved.resident_spec_pending_retirement_bytes.should eq(0_i64)
+          reserved.cache_bytes.should eq(request_rows.to_i64 * config.n_head_kv * config.head_dim * sizeof(UInt16) * 2)
 
           split_start = 513_i32
           block_rows = projected[split_start, 4]
           ML::Metal::PipelineCache.clear
           packed_block = resident_run_tile(packed, split_start, block_rows, weights, config, decode_block: true)
+          reserved_block = resident_run_tile(reserved, split_start, block_rows, weights, config, decode_block: true)
           ML::Metal::PipelineCache.resident_spec_contains?("inkling2_resident_attention_split_parallel_f16").should be_true
           rounded_block = resident_run_tile(rounded, split_start, block_rows, weights, config, decode_block: true)
           resident_bits(packed_block).should eq(resident_bits(rounded_block))
+          resident_bits(reserved_block).should eq(resident_bits(rounded_block))
 
           scalar_block = [] of Float32
           ML::Metal::PipelineCache.clear
@@ -621,21 +684,47 @@ require "../src/ml/gguf/inkling2_resident_math"
 
           tail = [projected[517]]
           packed_tail = resident_run_tile(packed, 517_i32, tail, weights, config)
+          reserved_tail = resident_run_tile(reserved, 517_i32, tail, weights, config)
           rounded_tail = resident_run_tile(rounded, 517_i32, tail, weights, config)
           scalar_tail = resident_run_tile(scalar, 517_i32, tail, weights, config)
           resident_bits(packed_tail).should eq(resident_bits(rounded_tail))
+          resident_bits(reserved_tail).should eq(resident_bits(rounded_tail))
           resident_bits(packed_tail).should eq(resident_bits(scalar_tail))
 
           {0_i32, 254_i32, 255_i32, 512_i32, 513_i32, 516_i32, 517_i32}.each do |position|
             packed_key, packed_value, packed_position = packed.key_value_at(position, 518_i32)
+            reserved_key, reserved_value, reserved_position = reserved.key_value_at(position, 518_i32)
             rounded_key, rounded_value, rounded_position = rounded.key_value_at(position, 518_i32)
             packed_position.should eq(rounded_position)
             packed_position.should eq(position)
+            reserved_position.should eq(position)
             resident_bits(packed_key).should eq(resident_bits(rounded_key))
             resident_bits(packed_value).should eq(resident_bits(rounded_value))
+            resident_bits(reserved_key).should eq(resident_bits(rounded_key))
+            resident_bits(reserved_value).should eq(resident_bits(rounded_value))
           end
+
+          # An exact prompt-sized reserve needs one geometric growth when the
+          # first scalar append arrives; the opt-in path is intended for the
+          # immediately following pack/replace phase, not open-ended decode.
+          append_row = [projected[request_rows]]
+          packed_append = resident_run_tile(packed, request_rows, append_row, weights, config)
+          reserved_append = resident_run_tile(reserved, request_rows, append_row, weights, config,
+            finish_attention: false)
+          reserved.resident_spec_pending_retirement_bytes.should eq(request_rows.to_i64 * config.n_head_kv * config.head_dim * sizeof(UInt16) * 2)
+          reserved.finish
+          rounded_append = resident_run_tile(rounded, request_rows, append_row, weights, config)
+          scalar_append = resident_run_tile(scalar, request_rows, append_row, weights, config)
+          resident_bits(packed_append).should eq(resident_bits(rounded_append))
+          resident_bits(reserved_append).should eq(resident_bits(rounded_append))
+          resident_bits(packed_append).should eq(resident_bits(scalar_append))
+          reserved.resident_spec_pending_retirement_bytes.should eq(0_i64)
+          reserved.resident_spec_cache_capacity.should eq(520_i32)
+          reserved.cache_bytes.should eq(520_i64 * config.n_head_kv * config.head_dim * sizeof(UInt16) * 2)
         ensure
           packed.close
+          reserved.close
+          small.close
           rounded.close
           scalar.close
         end

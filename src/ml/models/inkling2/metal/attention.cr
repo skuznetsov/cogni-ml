@@ -700,6 +700,39 @@ module ML::GGUF
         (@k_cache.try(&.size) || 0_i64) + (@v_cache.try(&.size) || 0_i64)
       end
 
+      # Allocate a cold, global FP16 cache at the known request length. The
+      # resident owner stages these pairs for every visit before installing
+      # any of them, so an allocation failure cannot leave a partial reserve.
+      # A cleared undersized cache may be replaced; a live cache is retained.
+      def prepare_cold_global_kv(rows : Int32) : {ML::MetalBuffer, ML::MetalBuffer}?
+        ensure_open!
+        raise ArgumentError.new("Inkling 2 cold KV reservation rows must be non-negative") if rows < 0
+        return if rows <= INITIAL_CACHE_ROWS || @sliding || !@kv_storage.f16?
+        raise ArgumentError.new("Inkling 2 cold KV reservation exceeds the context of #{@max_seq} tokens") if rows > @max_seq
+        return if rows <= @cache_capacity
+        return unless cold_cache_empty? && @retired_caches.empty?
+
+        allocate_empty_cache_pair(rows)
+      end
+
+      # Install a pair prepared for this still-empty attention. No copy or
+      # command encoding is needed because the request starts at position 0.
+      def install_prepared_cold_global_kv(rows : Int32, pair : {ML::MetalBuffer, ML::MetalBuffer}) : Nil
+        ensure_open!
+        raise ArgumentError.new("Inkling 2 cold KV reservation cannot replace a live cache") unless cold_cache_empty?
+        raise ArgumentError.new("Inkling 2 cold KV reservation cannot replace retained GPU buffers") unless @retired_caches.empty?
+        old_keys = @k_cache
+        old_values = @v_cache
+        @k_cache, @v_cache = pair
+        @cache_capacity = rows
+        old_keys.try(&.release)
+        old_values.try(&.release)
+      end
+
+      private def cold_cache_empty? : Bool
+        @last_end_position.nil? || @last_end_position == 0
+      end
+
       private def read_cache_row(cache : ML::MetalBuffer, slot : Int32) : Array(Float32)
         cache.sync
         offset = slot.to_i64 * @kv_width
@@ -769,17 +802,14 @@ module ML::GGUF
       end
 
       private def allocate_caches(encoder : ML::Metal::ComputeEncoder, target : Int32, copy_count : Int32) : Nil
-        bytes = checked_bytes(target, @kv_width, "attention cache")
-        new_keys = ML::MetalBuffer.new(bytes, ML::StorageMode::Shared)
-        new_values = nil.as(ML::MetalBuffer?)
+        new_keys, new_values = allocate_empty_cache_pair(target)
         begin
-          new_values = ML::MetalBuffer.new(bytes, ML::StorageMode::Shared)
           old_keys = @k_cache
           old_values = @v_cache
           if copy_count > 0
             if previous_keys = old_keys
               if previous_values = old_values
-                encode_cache_copy(encoder, previous_keys, previous_values, new_keys, new_values.not_nil!, copy_count)
+                encode_cache_copy(encoder, previous_keys, previous_values, new_keys, new_values, copy_count)
               end
             end
           end
@@ -790,7 +820,21 @@ module ML::GGUF
           @retired_caches << old_values if old_values
         rescue ex
           new_keys.release
-          new_values.try(&.release)
+          new_values.release
+          raise ex
+        end
+      end
+
+      private def allocate_empty_cache_pair(target : Int32) : {ML::MetalBuffer, ML::MetalBuffer}
+        bytes = checked_bytes(target, @kv_width, "attention cache")
+        keys = ML::MetalBuffer.new(bytes, ML::StorageMode::Shared)
+        values = nil.as(ML::MetalBuffer?)
+        begin
+          values = ML::MetalBuffer.new(bytes, ML::StorageMode::Shared)
+          {keys, values.not_nil!}
+        rescue ex
+          keys.release
+          values.try(&.release)
           raise ex
         end
       end

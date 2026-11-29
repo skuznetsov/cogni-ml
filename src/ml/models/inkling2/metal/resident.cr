@@ -273,8 +273,43 @@ module ML::GGUF
       @depth_frontier = end_position if @depth_speculation
     end
 
+    # Opt in before a cold prompt prefill when a later phase will replace or
+    # pack this FP16 cache. Ordinary prefill keeps the grower's spare capacity.
+    def reserve_cold_global_kv(position : Int32, rows : Int32) : Nil
+      return unless position == 0
+      reserve_cold_global_kv_rows(rows)
+    end
+
     def prefill(tokens : Indexable(Int32), position : Int32) : Array(Float32)
       prefill_tiles(tokens, position, with_logits: true).not_nil!
+    end
+
+    # Reserve exact global FP16 KV capacity before a cold prompt is split into
+    # prefill tiles. Warm visits retain their existing buffers; the attention
+    # allocator leaves small requests and all FP32/sliding caches unchanged.
+    private def reserve_cold_global_kv_rows(rows : Int32) : Nil
+      prepared = [] of {Inkling2ResidentAttention, {ML::MetalBuffer, ML::MetalBuffer}}
+      begin
+        @visits.each do |visit|
+          if pair = visit.attention.prepare_cold_global_kv(rows)
+            prepared << {visit.attention, pair}
+          end
+        end
+        @reference_epilogue_visits.each do |visit|
+          if pair = visit.attention.prepare_cold_global_kv(rows)
+            prepared << {visit.attention, pair}
+          end
+        end
+      rescue ex
+        prepared.each do |_, pair|
+          pair[0].release
+          pair[1].release
+        end
+        raise ex
+      end
+      prepared.each do |attention, pair|
+        attention.install_prepared_cold_global_kv(rows, pair)
+      end
     end
 
     private def prefill_tiles(tokens : Indexable(Int32), position : Int32, *,
