@@ -1,11 +1,13 @@
 require "option_parser"
 require "../src/ml/serve/inkling2"
 
+DEFAULT_CONTEXT = 32_768
+
 model_path = nil.as(String?)
 model_id = "inkling-2-mini"
 host = "127.0.0.1"
 port = 8080
-context = 16_384
+context = DEFAULT_CONTEXT
 profile = "fast"
 kv_cache = nil.as(ML::GGUF::Inkling2KVCache?)
 prefix_cache_step = nil.as(Int32?)
@@ -25,7 +27,7 @@ parser = OptionParser.new do |options|
   options.on("--model-id ID", "Model ID exposed over HTTP (default: inkling-2-mini)") { |value| model_id = value }
   options.on("--host HOST", "Listen address (default: 127.0.0.1)") { |value| host = value }
   options.on("--port PORT", "Listen port (default: 8080)") { |value| port = value.to_i }
-  options.on("--context N", "Allocated model context (default: 16384)") { |value| context = value.to_i }
+  options.on("--context N", "Allocated model context (default: #{DEFAULT_CONTEXT})") { |value| context = value.to_i }
   options.on("--profile PROFILE", "Prefill profile: fast or ordered (default: fast)") { |value| profile = value }
   options.on("--kv-cache FORMAT", "KV layout: fp32, fp16-global, fp16-all, or qbit-p4 (scalar fast profile)") do |value|
     kv_cache = ML::GGUF::Inkling2KVCache.parse_name(value)

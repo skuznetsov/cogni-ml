@@ -12,7 +12,7 @@ Set the client's base URL to `http://127.0.0.1:8080/v1` and its model to
 `COGNI_INKLING2_API_KEY` is unset. Set that variable on the server and use the
 same bearer key in the client to enable authentication. Set the listen address,
 port, context, or advertised model ID with `--host`, `--port`, `--context`,
-and `--model-id`. The default context is 16,384 tokens, shared by prompt and
+and `--model-id`. The default context is 32,768 tokens, shared by prompt and
 output.
 
 ```python
@@ -44,12 +44,21 @@ On the three-pass Metal fast profile, set `INKLING2_KV_CACHE=fp16-global` or
 `INKLING2_KV_CACHE=fp16-all` when starting the server to try packed KV storage.
 See [experimental FP16 KV storage](inkling2-inference.md#experimental-fp16-kv-storage).
 
+Use `--kv-cache qbit-p4` on the three-pass Metal fast profile. For prompts
+longer than 1,024 tokens with a completion budget of at least two tokens,
+the server packs the older global KV rows and keeps the last 1,024 in
+FP16. QBit P4 uses scalar decode and supports sealed offline prefix
+snapshots. Select FP32 or FP16 KV when using DSpark or the in-memory prefix
+cache. Pass the snapshot's saved `--context` explicitly when it differs
+from the server default.
+
 Requests that omit `temperature` use the same greedy path as `temperature=0`.
-On three-pass Metal, this path uses GPU top-1 and verifies exact n-gram drafts
-when it finds a repeated continuation. The verifier commits the prefix
-accepted by the target and falls back to scalar decode after a low-acceptance
-block. Use `--no-ngram` to force scalar greedy decode. A positive temperature
-uses full target logits with the requested `top_p` and optional seed.
+On three-pass Metal, this path uses GPU top-1. With FP32 or FP16 KV, it
+verifies exact n-gram drafts when it finds a repeated continuation.
+The verifier commits the accepted prefix and falls back to scalar decode
+after a low-acceptance block. Use `--no-ngram` to force scalar greedy decode.
+A positive temperature uses full target logits with the requested `top_p`
+and optional seed.
 
 ### Native DSpark
 
@@ -93,8 +102,8 @@ The server maps one GGUF and reuses Metal scratch buffers and KV storage
 across requests. Reset restores the sequence to position zero while
 retaining the allocated capacity. The fast profile retained 482 MiB of
 scratch at the 2,048-row limit on M2 Max. Global KV capacity grows in
-powers of two up to `--context`. For example, the default context can
-reserve 16,384 rows once the total sequence exceeds 8,192 tokens.
+powers of two up to `--context`. For example, FP32 can reserve 32,768 rows
+once the total sequence exceeds 16,384 tokens.
 
 In a single-server run on M2 Max, an 8,192-token prompt warmed the KV cache.
 The physical footprint then settled around 2,018 MiB during 256 identical
