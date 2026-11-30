@@ -9,14 +9,18 @@ module ML::Serve::OpenAI
   MAX_STOP_BYTES = 256
 
   record Message, role : String, content : String | Array(String)
+  record ToolCall, name : String, arguments : String
   alias Input = String | Array(Int32) | Array(Message)
   record Options, max_tokens : Int32? = nil,
     temperature : Float64 = 0.0,
     top_p : Float64 = 1.0,
     seed : Int64? = nil,
     stop : Array(String) = [] of String,
-    reasoning_effort : String? = nil
-  record Result, prompt_tokens : Int32, completion_tokens : Int32, finish_reason : String, cached_tokens : Int32? = nil
+    reasoning_effort : String? = nil,
+    allow_tool_calls : Bool = true
+  record Result, prompt_tokens : Int32, completion_tokens : Int32, finish_reason : String,
+    cached_tokens : Int32? = nil,
+    tool_calls : Array(ToolCall)? = nil
 
   class RequestError < Exception
     getter param : String?
@@ -202,6 +206,9 @@ module ML::Serve::OpenAI
       end
 
       if parsed.kind == CompletionKind::Chat
+        if (calls = result.tool_calls) && !calls.empty?
+          write_chat_chunk(context, request_id, created, @model, {} of String => String, nil, parsed.include_usage, tool_calls: calls)
+        end
         write_chat_chunk(context, request_id, created, @model, {} of String => String, result.finish_reason, parsed.include_usage)
       else
         write_text_chunk(context, request_id, created, @model, "", result.finish_reason, parsed.include_usage)
@@ -227,7 +234,12 @@ module ML::Serve::OpenAI
                 builder.field("message") do
                   builder.object do
                     builder.field("role", "assistant")
-                    builder.field("content", content)
+                    if (calls = result.tool_calls) && !calls.empty?
+                      builder.field("content", content.presence)
+                      write_tool_calls(builder, calls, id, streaming: false)
+                    else
+                      builder.field("content", content)
+                    end
                   end
                 end
                 builder.field("logprobs", nil)
@@ -277,7 +289,7 @@ module ML::Serve::OpenAI
       end
     end
 
-    private def write_chat_chunk(context : HTTP::Server::Context, id : String, created : Int64, model : String, delta : Hash(String, String), finish_reason : String?, include_usage : Bool) : Nil
+    private def write_chat_chunk(context : HTTP::Server::Context, id : String, created : Int64, model : String, delta : Hash(String, String), finish_reason : String?, include_usage : Bool, *, tool_calls : Array(ToolCall)? = nil) : Nil
       json = JSON.build do |builder|
         builder.object do
           builder.field("id", id)
@@ -291,6 +303,7 @@ module ML::Serve::OpenAI
                 builder.field("delta") do
                   builder.object do
                     delta.each { |key, value| builder.field(key, value) }
+                    write_tool_calls(builder, tool_calls, id, streaming: true) if tool_calls
                   end
                 end
                 builder.field("logprobs", nil)
@@ -302,6 +315,26 @@ module ML::Serve::OpenAI
         end
       end
       write_sse_event(context, json)
+    end
+
+    private def write_tool_calls(builder : JSON::Builder, calls : Array(ToolCall), request_id : String, *, streaming : Bool) : Nil
+      builder.field("tool_calls") do
+        builder.array do
+          calls.each_with_index do |call, index|
+            builder.object do
+              builder.field("index", index) if streaming
+              builder.field("id", "call_#{request_id}_#{index}")
+              builder.field("type", "function")
+              builder.field("function") do
+                builder.object do
+                  builder.field("name", call.name)
+                  builder.field("arguments", call.arguments)
+                end
+              end
+            end
+          end
+        end
+      end
     end
 
     private def write_text_chunk(context : HTTP::Server::Context, id : String, created : Int64, model : String, text : String, finish_reason : String?, include_usage : Bool) : Nil
@@ -432,8 +465,11 @@ module ML::Serve::OpenAI
       seed = optional_int64(object, "seed")
       stop = parse_stop(object["stop"]?)
       reasoning_effort = optional_string(object, "reasoning_effort")
+      allow_tool_calls = kind == CompletionKind::Chat &&
+                         object["tool_choice"]?.try(&.as_s?) != "none" &&
+                         object["function_call"]?.try(&.as_s?) != "none"
 
-      options = Options.new(max_tokens, temperature, top_p, seed, stop, reasoning_effort)
+      options = Options.new(max_tokens, temperature, top_p, seed, stop, reasoning_effort, allow_tool_calls: allow_tool_calls)
       ParsedRequest.new(kind, input, options, stream, include_usage)
     end
 
@@ -589,7 +625,7 @@ module ML::Serve::OpenAI
       if value = object["tools"]?
         unless value.raw.nil?
           tools = value.as_a? || invalid("Tools must be an array.", "tools", "invalid_type")
-          invalid("Tool calls are not supported by this model endpoint.", "tools", "unsupported_value") unless tools.empty?
+          invalid("Tool definitions are not supported by this model endpoint.", "tools", "unsupported_value") unless tools.empty?
         end
       end
 
@@ -602,7 +638,7 @@ module ML::Serve::OpenAI
       if value = object["functions"]?
         unless value.raw.nil?
           functions = value.as_a? || invalid("functions must be an array.", "functions", "invalid_type")
-          invalid("Function calls are not supported by this model endpoint.", "functions", "unsupported_value") unless functions.empty?
+          invalid("Function definitions are not supported by this model endpoint.", "functions", "unsupported_value") unless functions.empty?
         end
       end
 

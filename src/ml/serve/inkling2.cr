@@ -1,3 +1,4 @@
+require "./inkling2_chat_output"
 require "./inkling2_sampling"
 require "./openai"
 require "./text_output"
@@ -53,53 +54,41 @@ module ML::Serve
   end
 
   private class Inkling2Generation < OpenAI::Generation
-    private CHAT_BARRIERS = {
-      "<|message_model|>", "<|message_system|>", "<|message_user|>", "<|message_tool|>",
-      "<|content_thinking|>", "<|content_invoke_tool_json|>", "<|end_message|>",
-    }
-
-    @text_token : Int32?
-    @barriers : Array(Int32)
-    @visible = true
-
     def initialize(@engine : GGUF::Inkling2Engine, @tokenizer : GGUF::Inkling2Tokenizer,
                    @ids : Array(Int32), @limit : Int32, @options : OpenAI::Options, @chat : Bool)
-      @text_token = @tokenizer.control_token_id("<|content_text|>")
-      @barriers = CHAT_BARRIERS.to_a.compact_map { |piece| @tokenizer.control_token_id(piece) }
     end
 
     def run(&emit : String -> Nil) : OpenAI::Result
       dspark = @engine.dspark? && @options.temperature.zero? && @limit >= GGUF::Inkling2GreedyDecode::MIN_DSPARK_COMPLETION
-      @visible = true
+      chat_output = Inkling2ChatOutput.new(@tokenizer, allow_tool_calls: @options.allow_tool_calls) if @chat
       output = TextOutput.new(@options.stop, &emit)
+      consume = ->(id : Int32) do
+        output.append(chat_output ? chat_output.piece(id) : @tokenizer.decode_single(id))
+      end
       logits, cached_tokens = @engine.prefill_request(@ids, dspark, completion_tokens: @limit)
       eos = @tokenizer.eos_id
       if @options.temperature.zero?
         first_id = GGUF::Inkling2Engine.greedy_token_id(logits)
         result = GGUF::Inkling2GreedyDecode.generate(@engine, @ids, first_id, @limit, eos,
-          ngram: @engine.greedy_verifier?, dspark: dspark) { |id| output.append(piece(id)) }
+          ngram: @engine.greedy_verifier?, dspark: dspark, &consume)
         count = result.ids.size
         ended = result.ids.last == eos
       else
-        count, ended = run_sampling(logits, output)
+        count, ended = run_sampling(logits, &consume)
       end
       output.finish
-      OpenAI::Result.new(@ids.size, count, (ended || output.stopped?) ? "stop" : "length", cached_tokens: cached_tokens)
+      calls = chat_output.try(&.tool_calls)
+      finish_reason = if calls && !calls.empty?
+                        "tool_calls"
+                      elsif ended || output.stopped?
+                        "stop"
+                      else
+                        "length"
+                      end
+      OpenAI::Result.new(@ids.size, count, finish_reason, cached_tokens: cached_tokens, tool_calls: calls)
     end
 
-    private def piece(id : Int32) : String
-      if @chat
-        if id == @text_token
-          @visible = true
-        elsif @barriers.includes?(id)
-          @visible = false
-        end
-        return "" unless @visible
-      end
-      @tokenizer.decode_single(id)
-    end
-
-    private def run_sampling(logits : Array(Float32), output : TextOutput) : {Int32, Bool}
+    private def run_sampling(logits : Array(Float32), & : Int32 -> Bool) : {Int32, Bool}
       seed = @options.seed
       random = seed ? Random::PCG32.new(seed.to_u64!) : Random::PCG32.new
       count = 0
@@ -108,7 +97,7 @@ module ML::Serve
         id = Inkling2Sampling.sample(logits, random, @options.temperature, @options.top_p)
         count += 1
         ended = id == @tokenizer.eos_id
-        break if ended || !output.append(piece(id)) || count == @limit
+        break if ended || !yield(id) || count == @limit
 
         logits = @engine.forward(id).not_nil!
       end

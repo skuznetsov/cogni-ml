@@ -127,6 +127,7 @@ describe ML::Serve::OpenAI::Handler do
       backend.last_options.not_nil!.temperature.should eq(0.0)
       backend.last_options.not_nil!.top_p.should eq(1.0)
       backend.last_options.not_nil!.reasoning_effort.should be_nil
+      backend.last_options.not_nil!.allow_tool_calls.should be_false
 
       streamed = openai_request(uri, "POST", "/v1/completions", {"model" => "inkling-local", "prompt" => "Hi", "stream" => true, "stream_options" => {"include_usage" => true}}.to_json, json_headers)
       streamed.status_code.should eq(200)
@@ -188,6 +189,52 @@ describe ML::Serve::OpenAI::Handler do
     end
   end
 
+  it "serializes prompt-declared tool calls in JSON and SSE before the tool_calls finish reason" do
+    calls = [
+      ML::Serve::OpenAI::ToolCall.new("read_file", %({"path":"notes.txt"})),
+      ML::Serve::OpenAI::ToolCall.new("finish", "{}"),
+    ]
+    backend = OpenAISpecBackend.new([] of String, ML::Serve::OpenAI::Result.new(3, 7, "tool_calls", cached_tokens: 2, tool_calls: calls))
+    with_openai_server(backend) do |uri|
+      body = {"model" => "inkling-local", "messages" => [{"role" => "user", "content" => "Read notes."}]}
+      response = openai_request(uri, "POST", "/v1/chat/completions", body.to_json, json_headers)
+      response.status_code.should eq(200)
+      backend.last_options.not_nil!.allow_tool_calls.should be_true
+      choice = JSON.parse(response.body)["choices"][0]
+      choice["finish_reason"].as_s.should eq("tool_calls")
+      choice["message"]["role"].as_s.should eq("assistant")
+      choice["message"]["content"].raw.should be_nil
+      json_calls = choice["message"]["tool_calls"].as_a
+      json_calls.size.should eq(calls.size)
+      json_calls.map { |call| call["id"].as_s }.uniq.size.should eq(calls.size)
+      json_calls.each_with_index do |call, index|
+        call["index"]?.should be_nil
+        call["type"].as_s.should eq("function")
+        call["function"]["name"].as_s.should eq(calls[index].name)
+        call["function"]["arguments"].as_s.should eq(calls[index].arguments)
+      end
+
+      streamed = body.merge({"stream" => true, "stream_options" => {"include_usage" => true}})
+      response = openai_request(uri, "POST", "/v1/chat/completions", streamed.to_json, json_headers)
+      response.status_code.should eq(200)
+      events = response.body.lines.select(&.starts_with?("data: ")).map { |line| line[6..] }
+      events.size.should eq(5)
+      role, tool, finish, usage = events[0..3].map { |line| JSON.parse(line) }
+      role["choices"][0]["delta"]["role"].as_s.should eq("assistant")
+      tool["choices"][0]["finish_reason"].raw.should be_nil
+      deltas = tool["choices"][0]["delta"]["tool_calls"].as_a
+      deltas.map { |call| call["index"].as_i }.should eq([0, 1])
+      deltas.map { |call| call["id"].as_s }.uniq.size.should eq(calls.size)
+      deltas.map { |call| call["function"] }.should eq(json_calls.map { |call| call["function"] })
+      finish["choices"][0]["delta"].as_h.should be_empty
+      finish["choices"][0]["finish_reason"].as_s.should eq("tool_calls")
+      usage["choices"].as_a.should be_empty
+      usage["usage"]["completion_tokens"].as_i.should eq(7)
+      usage["usage"]["prompt_tokens_details"]["cached_tokens"].as_i.should eq(2)
+      events.last.should eq("[DONE]")
+    end
+  end
+
   it "returns structured preflight and request errors before starting a stream" do
     backend = OpenAISpecBackend.new(fail_preflight: true)
     with_openai_server(backend) do |uri|
@@ -221,6 +268,19 @@ describe ML::Serve::OpenAI::Handler do
       long_stop.status_code.should eq(400)
       JSON.parse(long_stop.body)["error"]["param"].as_s.should eq("stop")
       backend.prepare_count.should eq(0)
+    end
+  end
+
+  it "passes both ways of disabling native tool output to the backend" do
+    backend = OpenAISpecBackend.new
+    with_openai_server(backend) do |uri|
+      body = {"model" => "inkling-local", "messages" => [{"role" => "user", "content" => "Hi"}]}
+      ["tool_choice", "function_call"].each do |option|
+        response = openai_request(uri, "POST", "/v1/chat/completions", body.merge({option => "none"}).to_json, json_headers)
+        response.status_code.should eq(200)
+        backend.last_options.not_nil!.allow_tool_calls.should be_false
+        JSON.parse(response.body)["choices"][0]["message"]["content"].as_s.should eq("Hello")
+      end
     end
   end
 

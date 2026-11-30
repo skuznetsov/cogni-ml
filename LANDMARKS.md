@@ -40131,3 +40131,18 @@ Refresh after source/toolchain/device/model/workload changes.
   `layer-depth/` artifact and the owned gputer deployment's `reports/`.
   Refresh after source, model/backend, GPU/driver, workload, clock, meter/USB,
   voltage/calibration, concurrent-load changes or raw-evidence loss.
+
+## Inkling 2 native tool output
+
+- Chat Completions transports a closed native assistant tool frame as
+  `message.tool_calls` or indexed SSE `delta.tool_calls`. Incomplete frames and
+  explicit `tool_choice: "none"` produce no structured call.
+- On the release IQ4_NL model with 25,756 restored QBit tokens, the same
+  archived Crystal Ball edit produced 218 completion tokens on both builds.
+  Stock emitted no call. The candidate returned the exact operation and
+  passed the archive's edit AST grader. A cap of 216 suppressed the frame.
+  A cap of 217 included its terminator and returned the complete call.
+- The evidence and replay are archived at
+  `/opt/mldata_ssd/cogni-ml/inkling-2-mini/inkling2-native-tool-http-20261130.6dVr68ut/REPORT.md`.
+  Refresh on changes to model framing, serving serialization or client tool
+  parsing. See `docs/inkling2-serving.md` for the request and response scope.

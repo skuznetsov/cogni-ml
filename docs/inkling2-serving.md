@@ -116,7 +116,7 @@ System swap counters stayed flat during the run.
 | --- | --- |
 | `GET /v1/models` | The loaded model |
 | `GET /v1/models/{id}` | The model description |
-| `POST /v1/chat/completions` | Assistant text from a message history |
+| `POST /v1/chat/completions` | Assistant text or native tool calls from a message history |
 | `POST /v1/completions` | Completion of a string or one array of token IDs |
 
 Both completion endpoints return JSON by default and Server-Sent Events
@@ -132,10 +132,18 @@ is `high`, and it can emit reasoning tokens even with `reasoning_effort="none"`.
 The server loads one GGUF and runs one sequence at a time. Each request starts
 with a fresh sequence.
 
-The API scope is text and one choice. Requests for tool calls, multimodal
-output, or JSON-schema output are rejected. Configure harnesses to use
-Chat Completions or legacy text Completions. See the official request and
-response shapes in the
+A tool described in the prompt can be returned as a structured call. The
+server collects complete native assistant tool frames with valid JSON.
+Chat Completions returns the calls in `message.tool_calls` or in an indexed
+SSE `delta.tool_calls` event before the `tool_calls` finish reason. Each
+function's arguments are returned as a JSON object string. The client
+validates the arguments and dispatches the call. Set `tool_choice: "none"`
+or `function_call: "none"` to suppress structured calls.
+
+The request API accepts text messages and one choice. Tool definitions in
+`tools` or `functions`, tool-role history, multimodal output, and JSON-schema
+output are outside this endpoint's request contract. See the official request
+and response shapes in the
 [Chat Completions reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create).
 
 ## Loopback measurements
