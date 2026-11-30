@@ -1,3 +1,4 @@
+require "./inkling2_sampling"
 require "./openai"
 require "./text_output"
 require "../models/inkling2/greedy_decode"
@@ -104,7 +105,7 @@ module ML::Serve
       count = 0
       ended = false
       while count < @limit
-        id = sample(logits, random)
+        id = Inkling2Sampling.sample(logits, random, @options.temperature, @options.top_p)
         count += 1
         ended = id == @tokenizer.eos_id
         break if ended || !output.append(piece(id)) || count == @limit
@@ -112,42 +113,6 @@ module ML::Serve
         logits = @engine.forward(id).not_nil!
       end
       {count, ended}
-    end
-
-    private def sample(logits : Array(Float32), random : Random) : Int32
-      best = GGUF::Inkling2Engine.greedy_token_id(logits)
-      pivot = logits[best].to_f64
-      weights = logits.map do |logit|
-        logit.finite? ? Math.exp((logit.to_f64 - pivot) / @options.temperature) : 0.0
-      end
-      mass = weights.sum
-      if @options.top_p < 1.0
-        order = (0...weights.size).to_a
-        order.sort! do |a, b|
-          by_weight = (weights[b] <=> weights[a]).not_nil!
-          by_weight.zero? ? a <=> b : by_weight
-        end
-        cutoff = mass * @options.top_p
-        mass = 0.0
-        count = 0
-        while count < order.size && mass < cutoff
-          mass += weights[order[count]]
-          count += 1
-        end
-        cursor = random.rand * mass
-        count.times do |i|
-          id = order[i]
-          cursor -= weights[id]
-          return id if cursor < 0
-        end
-      else
-        cursor = random.rand * mass
-        weights.each_with_index do |weight, id|
-          cursor -= weight
-          return id if cursor < 0
-        end
-      end
-      best
     end
   end
 end
