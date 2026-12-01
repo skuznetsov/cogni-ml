@@ -488,11 +488,12 @@ module ML::GGUF
     end
 
     # Pin the operator-provided archive index before accepting requests.
-    def load_prefix_snapshot(path : String, *, retain : Bool = false, suffix_lookback : Int32? = nil) : Nil
+    def load_prefix_snapshot(path : String, *, retain : Bool = false, suffix_lookback : Int32? = nil,
+                             batch_suffix : Bool = false) : Nil
       {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
         backend = offline_prefix_backend!
         @offline_prefix = Inkling2OfflinePrefix.new(path, @weights.gguf, @max_seq, backend.offline_prefix_tile,
-          config.vocab_size, retain: retain, suffix_lookback: suffix_lookback)
+          config.vocab_size, retain: retain, suffix_lookback: suffix_lookback, batch_suffix: batch_suffix)
         @offline_prefix_continuation = nil
       {% else %}
         raise ArgumentError.new("Inkling 2 offline snapshots require Apple Silicon Metal and QBit P4")
@@ -551,8 +552,21 @@ module ML::GGUF
         @cold_p4_limit = end_position
         return {logits.not_nil!, start} if tokens.size == start
 
+        if snapshot.batch_suffix?
+          tile_rows = Math.min(Inkling2ResidentAttention::MAX_COLD_SUFFIX_ROWS, backend.offline_prefix_tile)
+          while (rows = Math.min(tile_rows, tokens.size - @position)) >= Inkling2ResidentAttention::MIN_COLD_SUFFIX_ROWS
+            tile = tokens[@position, rows]
+            with_logits = @position + rows == tokens.size
+            logits = backend.prefill_cold_suffix_tile(tile, @position, with_logits: with_logits)
+            # Publish the cursor and tape only after the command completes.
+            @position += rows
+            @offline_prefix_continuation.try(&.ids.concat(tile))
+            return {logits.not_nil!, start} if with_logits
+          end
+        end
+
         checkpoint = snapshot.suffix_lookback.try { |lookback| tokens.size - lookback }
-        (start...tokens.size - 1).each do |index|
+        (@position...tokens.size - 1).each do |index|
           forward(tokens[index], logits: false)
           backend.checkpoint_offline_suffix(@position) if @position == checkpoint
         end

@@ -367,13 +367,14 @@ Serve with the same GGUF bytes, context and effective prefill tile.
 ```
 
 Requests that start with the exact saved IDs report those IDs as
-`usage.prompt_tokens_details.cached_tokens`. The remaining prompt tokens
-are evaluated one at a time against the packed cache, with space allocated
-for the complete suffix and requested output. An exact-length hit restores
-the saved logits. A miss follows the ordinary QBit P4 request path. Replay
-from the saved position targets parity with a continuation from the same
-sealed state. Cold prefill of the combined prefix and suffix may differ
-because it batches the suffix before packing and chooses a later boundary.
+`usage.prompt_tokens_details.cached_tokens`. By default, the remaining
+prompt tokens are evaluated one at a time against the packed cache. The
+worker allocates space for the complete suffix and requested output. An
+exact-length hit restores the saved logits. A miss follows the ordinary
+QBit P4 request path. Scalar replay from the saved position targets parity
+with a continuation from the same sealed state. Cold prefill of the combined
+prefix and suffix may differ because it batches the suffix before packing and
+chooses a later boundary.
 
 The archive includes prompt IDs, logits, packed global KV, sliding KV and
 convolution history. Use a trusted local directory on a dedicated endpoint.

@@ -455,6 +455,8 @@ module ML::GGUF
       private GLOBAL_ORDERED_KEY_LIMIT  = PREFILL_SCORE_LIMIT * MAX_PREFILL_ATTENTION_ROWS // GLOBAL_ORDERED_PANEL_ROWS
       private PREFILL_THREADS = 128_i32
       MAX_HEAD_DIM = 256_i32
+      MIN_COLD_SUFFIX_ROWS = 5_i32
+      MAX_COLD_SUFFIX_ROWS = 64_i32
 
       enum PrefillMode
         Regular
@@ -546,11 +548,13 @@ module ML::GGUF
         dynamic_v : Inkling2View? = nil,
         *,
         decode_block : Bool = false,
+        cold_suffix : Bool = false,
       ) : Inkling2View
         ensure_open!
         if cache = @cold_p4
-          unless rows == 1 && !decode_block && cache.prefix_end <= start < cache.limit
-            raise ArgumentError.new("Cold P4 supports scalar appends within its reserved continuation")
+          supported_rows = rows == 1 || (cold_suffix && rows.in?(MIN_COLD_SUFFIX_ROWS..MAX_COLD_SUFFIX_ROWS))
+          unless supported_rows && !decode_block && cache.prefix_end <= start && start.to_i64 + rows <= cache.limit
+            raise ArgumentError.new("Cold P4 supports appends within its reserved continuation")
           end
         end
         validate_speculation_tile!(start, rows)
@@ -617,7 +621,8 @@ module ML::GGUF
           span_value = values.slice_bytes(kv_offset)
           encode_attention(encoder, scratch, q.slice(row_offset * q_width), span_key, span_value,
             q_rel.slice(row_offset * rel_width), gate.slice(row_offset * q_width), sink.slice(row_offset * n_head),
-            relative_bias, attended.slice(row_offset * q_width), span_start, span_rows, relative_extent, decode_block)
+            relative_bias, attended.slice(row_offset * q_width), span_start, span_rows, relative_extent, decode_block,
+            cold_suffix: cold_suffix)
           encode_cache_commit(encoder, span_key, span_value, span_start, span_rows)
           row_offset += span_rows
         end
@@ -921,21 +926,25 @@ module ML::GGUF
         rows : Int32,
         relative_extent : Int32,
         decode_block : Bool,
+        *,
+        cold_suffix : Bool = false,
       ) : Nil
         # A short continuation of a long global prefix cannot use the shared
         # score cache. Use Flash's masked partial query tiles in that case.
         short_global_tail = !@sliding && rows.in?(2..63) && start + rows > PREFILL_SCORE_LIMIT
-        if @prefill_mode.fast? && !decode_block && (rows.in?(64..MAX_PREFILL_ATTENTION_ROWS) || short_global_tail) &&
+        fp32_sliding_flash = cold_suffix && @sliding && @kv_storage.f16? && rows >= 16
+        if !@cold_p4 && @prefill_mode.fast? && !decode_block &&
+           (rows.in?(64..MAX_PREFILL_ATTENTION_ROWS) || short_global_tail || fp32_sliding_flash) &&
            @config.head_dim == 128 && @config.rel_dim == 16 && @config.n_head == 3 * @config.n_head_kv
           encode_prefill_flash(encoder, q, k, v, q_rel, gate, sink, relative_bias, output,
-            start, rows, relative_extent)
+            start, rows, relative_extent, fp32_operands: fp32_sliding_flash)
           return
         end
 
         visible_keys = @sliding ? Math.min(start + rows, @config.sliding_window) : start + rows
         # The packed path bounds scores by the visible window; the global
         # path bounds them by the query panel size.
-        if @prefill_mode.ordered? && !decode_block &&
+        if !@cold_p4 && @prefill_mode.ordered? && !decode_block &&
            @config.head_dim == 128 && @config.rel_dim == 16 && @config.n_head <= 24 && @config.n_head_kv <= 8 &&
            gate.offset % (4 * sizeof(Float32)) == 0
           if rows >= 64 && visible_keys <= PREFILL_SCORE_LIMIT
@@ -951,7 +960,9 @@ module ML::GGUF
         end
 
         key_count = @sliding ? Math.min(start + 1, @config.sliding_window) : start + 1
-        split_begin = if decode_block
+        split_begin = if @cold_p4
+                        0
+                      elsif decode_block
                         first_split_row(start, rows)
                       elsif rows == 1 && key_count > SPLIT_KEY_THRESHOLD
                         0
@@ -1013,6 +1024,8 @@ module ML::GGUF
         start : Int32,
         rows : Int32,
         relative_extent : Int32,
+        *,
+        fp32_operands : Bool = false,
       ) : Nil
         if k.offset % 16 != 0 || v.offset % 16 != 0
           raise "vector Flash requires aligned K and V"
@@ -1028,7 +1041,8 @@ module ML::GGUF
           cache_capacity: @cache_capacity.to_u32,
           relative_stride: 0_u32,
         )
-        pipeline = ML::Metal::PipelineCache.get_or_compile(kv_pipeline_name("inkling2_flash_f16_vec"), FLASH_PREFILL_SOURCE)
+        name = fp32_operands ? "inkling2_flash_f32_vec_f16" : kv_pipeline_name("inkling2_flash_f16_vec")
+        pipeline = ML::Metal::PipelineCache.get_or_compile(name, FLASH_PREFILL_SOURCE)
         raise "incompatible Flash SIMD width" unless pipeline.thread_execution_width == 32
         encoder.set_pipeline(pipeline)
         {q, k, v, q_rel, relative_bias, gate, sink}.each_with_index do |view, index|

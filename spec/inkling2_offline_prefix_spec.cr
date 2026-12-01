@@ -101,6 +101,56 @@ require "../src/ml/models/inkling2/engine"
         end
       end
 
+      it "batches a retained suffix across ring wrap and reuses only its committed tokens" do
+        archive = File.tempname("inkling2-offline-batched-suffix")
+        engine = Inkling2OfflinePrefixEngine.new(model, 4_096, metal: true, fast_prefill: true,
+          kv_cache: ML::GGUF::Inkling2KVCache::QbitP4, prefill_tile: 128)
+
+        begin
+          expect_raises(ArgumentError, /batched suffix prefill requires retention/) do
+            engine.load_prefix_snapshot(archive, batch_suffix: true)
+          end
+          expect_raises(ArgumentError, /lookback disabled/) do
+            engine.load_prefix_snapshot(archive, retain: true, suffix_lookback: 64, batch_suffix: true)
+          end
+          prefix = inkling2_offline_prefix_tokens(2 * engine.weights.config.sliding_window - 6)
+          engine.save_prefix_snapshot(archive, prefix)
+          short = inkling2_offline_prefix_tokens(4, 3)
+          expected_short = inkling2_offline_prefix_reference(engine, prefix, short, 1)
+          engine.load_prefix_snapshot(archive, retain: true, batch_suffix: true)
+
+          actual, cached = engine.prefill_request(prefix + short, completion_tokens: 1)
+          cached.should eq(prefix.size)
+          inkling2_offline_prefix_bits(actual).should eq(inkling2_offline_prefix_bits(expected_short))
+
+          # A full tile straddles ring wrap and the split-K partition boundary.
+          # The remaining 35 queries exercise a masked partial Flash tile.
+          prompt = prefix + inkling2_offline_prefix_tokens(99, 5)
+          first, cached = engine.prefill_request(prompt, completion_tokens: 2)
+          cached.should eq(prefix.size)
+          engine.position.should eq(prompt.size)
+          first.all?(&.finite?).should be_true
+          engine.forward(701, logits: false)
+
+          extended, cached = engine.prefill_request(prompt + [701, 702], completion_tokens: 1)
+          cached.should eq(prompt.size + 1)
+          engine.position.should eq(prompt.size + 2)
+          engine.forward(703, logits: false)
+          expect_raises(ArgumentError, /completion reserve is full/) { engine.forward(704, logits: false) }
+
+          # Rewind across that tape and replay exactly the same tile schedule.
+          replay, cached = engine.prefill_request(prompt, completion_tokens: 2)
+          cached.should eq(prefix.size)
+          inkling2_offline_prefix_bits(replay).should eq(inkling2_offline_prefix_bits(first))
+          engine.forward(701, logits: false)
+          replay_extended = engine.forward(702).not_nil!
+          inkling2_offline_prefix_bits(replay_extended).should eq(inkling2_offline_prefix_bits(extended))
+        ensure
+          engine.close
+          FileUtils.rm_rf(archive) if Dir.exists?(archive)
+        end
+      end
+
       it "restores bitwise scalar trajectories across window wrap, misses, and corruption recovery" do
         max_seq = 4_096
         requested = 129

@@ -59,6 +59,13 @@ reserves up to 512 extra continuation rows (16 MiB) within the context to
 accommodate growing prompts. The server reports the restored position in
 `usage.prompt_tokens_details.cached_tokens`.
 
+Use `--prefix-snapshot-batch-suffix` with `--retain-prefix-snapshot` to
+prefill the uncached prompt suffix in tiles of up to 64 tokens. Suffix tiles
+shorter than five tokens use the default scalar path. Batched prefill can
+change the logits and generated token sequence. Decode remains scalar with
+either setting. Run with only one of `--prefix-snapshot-batch-suffix` and
+`--prefix-snapshot-lookback`.
+
 Requests that omit `temperature` use the same greedy path as `temperature=0`.
 On three-pass Metal, this path uses GPU top-1. With FP32 or FP16 KV, it
 verifies exact n-gram drafts when it finds a repeated continuation.

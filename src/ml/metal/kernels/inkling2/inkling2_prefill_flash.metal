@@ -126,7 +126,7 @@ struct Inkling2FlashVector4<half> {
     using type = half4;
 };
 
-template <typename Operand, typename KV, bool FastMath = false, bool VectorLoader = false>
+template <typename Operand, typename KV, bool FastMath = false, bool VectorLoader = false, bool PaddedStage = true>
 static inline void inkling2_flash_core(
     device const float* q,
     device const KV* local_k,
@@ -148,6 +148,9 @@ static inline void inkling2_flash_core(
     using SourceVector4 = typename Inkling2FlashVector4<KV>::type;
     using OperandMatrix = simdgroup_matrix<Operand, 8, 8>;
     using AccumulatorMatrix = simdgroup_matrix<float, 8, 8>;
+
+    constexpr uint key_stride = PaddedStage ? inkling2_flash_ldk : inkling2_flash_bk;
+    constexpr uint value_stride = PaddedStage ? inkling2_flash_ldv : inkling2_flash_head_dim;
 
     const uint simd = tid / 32;
     const uint lane = tid % 32;
@@ -213,12 +216,12 @@ static inline void inkling2_flash_core(
                         vval = inkling2_flash_load_vector4(cache_v + source_base);
                     }
                 }
-                const size_t stage_k = (size_t)channel * inkling2_flash_ldk + key_offset;
-                const size_t stage_v = (size_t)key_offset * inkling2_flash_ldv + channel;
+                const size_t stage_k = (size_t)channel * key_stride + key_offset;
+                const size_t stage_v = (size_t)key_offset * value_stride + channel;
                 key_stage[stage_k] = Operand(kval.x);
-                key_stage[stage_k + inkling2_flash_ldk] = Operand(kval.y);
-                key_stage[stage_k + 2u * inkling2_flash_ldk] = Operand(kval.z);
-                key_stage[stage_k + 3u * inkling2_flash_ldk] = Operand(kval.w);
+                key_stage[stage_k + key_stride] = Operand(kval.y);
+                key_stage[stage_k + 2u * key_stride] = Operand(kval.z);
+                key_stage[stage_k + 3u * key_stride] = Operand(kval.w);
                 value_stage[stage_v] = Operand(vval.x);
                 value_stage[stage_v + 1u] = Operand(vval.y);
                 value_stage[stage_v + 2u] = Operand(vval.z);
@@ -229,8 +232,8 @@ static inline void inkling2_flash_core(
                 const uint key_offset = item / inkling2_flash_head_dim;
                 const uint channel = item % inkling2_flash_head_dim;
                 const uint key = key0 + key_offset;
-                const size_t stage_k = (size_t)channel * inkling2_flash_ldk + key_offset;
-                const size_t stage_v = (size_t)key_offset * inkling2_flash_ldv + channel;
+                const size_t stage_k = (size_t)channel * key_stride + key_offset;
+                const size_t stage_v = (size_t)key_offset * value_stride + channel;
                 const bool in_sequence = key < p.start + p.rows;
                 const float kval = in_sequence
                     ? inkling2_flash_load_key(local_k, cache_k, key, kv_head, channel, p) : 0.0f;
@@ -249,7 +252,7 @@ static inline void inkling2_flash_core(
             #pragma clang loop unroll(full)
             for (uint db = 0; db < inkling2_flash_head_dim / 8; ++db) {
                 OperandMatrix key_matrix;
-                simdgroup_load(key_matrix, key_stage + db * 8u * inkling2_flash_ldk + kb * 8u, inkling2_flash_ldk);
+                simdgroup_load(key_matrix, key_stage + db * 8u * key_stride + kb * 8u, key_stride);
                 simdgroup_multiply_accumulate(score_matrix[kb], query_matrix[db], key_matrix, score_matrix[kb]);
             }
         }
@@ -300,7 +303,7 @@ static inline void inkling2_flash_core(
             #pragma clang loop unroll(full)
             for (uint kb = 0; kb < inkling2_flash_bk / 8; ++kb) {
                 OperandMatrix value_matrix;
-                simdgroup_load(value_matrix, value_stage + kb * 8u * inkling2_flash_ldv + db * 8u, inkling2_flash_ldv);
+                simdgroup_load(value_matrix, value_stage + kb * 8u * value_stride + db * 8u, value_stride);
                 simdgroup_multiply_accumulate(output_matrix[db], probability_matrix[kb], value_matrix, output_matrix[db]);
             }
         }
@@ -366,5 +369,29 @@ kernel void inkling2_flash_f16_vec_f16(
     threadgroup half key_stage[inkling2_flash_head_dim * inkling2_flash_ldk];
     threadgroup half value_stage[inkling2_flash_bk * inkling2_flash_ldv];
     inkling2_flash_core<half, half, false, true>(q, local_k, local_v, q_rel, relative_bias, gate, sink,
+        cache_k, cache_v, output, relative_table, p, group, tid, key_stage, value_stage);
+}
+
+// FP32 matrix operands for the same FP16 K/V input and output ABI.
+kernel void inkling2_flash_f32_vec_f16(
+    device const float* q                  [[buffer(0)]],
+    device const half* local_k             [[buffer(1)]],
+    device const half* local_v             [[buffer(2)]],
+    device const float* q_rel              [[buffer(3)]],
+    device const float* relative_bias      [[buffer(4)]],
+    device const float* gate                [[buffer(5)]],
+    device const float* sink                [[buffer(6)]],
+    device const half* cache_k             [[buffer(7)]],
+    device const half* cache_v             [[buffer(8)]],
+    device float* output                    [[buffer(9)]],
+    constant Inkling2FlashParams& p         [[buffer(10)]],
+    device const float* relative_table      [[buffer(11)]],
+    uint3 group                             [[threadgroup_position_in_grid]],
+    uint tid                                [[thread_index_in_threadgroup]])
+{
+    // Keep the same key tiles and drop padding to fit both FP32 stages in 32 KiB.
+    threadgroup float key_stage[inkling2_flash_head_dim * inkling2_flash_bk];
+    threadgroup float value_stage[inkling2_flash_bk * inkling2_flash_head_dim];
+    inkling2_flash_core<float, half, false, true, false>(q, local_k, local_v, q_rel, relative_bias, gate, sink,
         cache_k, cache_v, output, relative_table, p, group, tid, key_stage, value_stage);
 }

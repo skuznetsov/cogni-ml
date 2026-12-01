@@ -64,6 +64,7 @@ module ML::GGUF
       getter width : Int32
       getter elements : Int32
       getter? decode_block : Bool
+      getter? cold_suffix : Bool
       getter current : Inkling2View
       getter next_state : Inkling2View
       getter blocks : Inkling2View
@@ -71,7 +72,7 @@ module ML::GGUF
       property block_count : Int32 = 0
 
       def initialize(@encoder, @scratch : Inkling2ResidentScratch, @start, @rows, @width, block_slots : Int32,
-                     @decode_block : Bool, @capture : Inkling2DSpark::Capture? = nil)
+                     @decode_block : Bool, @capture : Inkling2DSpark::Capture? = nil, *, @cold_suffix : Bool = false)
         @elements = @rows * @width
         @current = hidden
         @next_state = hidden
@@ -304,6 +305,16 @@ module ML::GGUF
 
     def prefill(tokens : Indexable(Int32), position : Int32) : Array(Float32)
       prefill_tiles(tokens, position, with_logits: true).not_nil!
+    end
+
+    def prefill_cold_suffix_tile(tokens : Array(Int32), position : Int32, *, with_logits : Bool) : Array(Float32)?
+      max_rows = Math.min(@prefill_rows, Inkling2ResidentAttention::MAX_COLD_SUFFIX_ROWS)
+      unless tokens.size.in?(Inkling2ResidentAttention::MIN_COLD_SUFFIX_ROWS..max_rows)
+        raise ArgumentError.new("Inkling 2 packed suffix tile is out of range")
+      end
+      ids = @ids.contents.as(Int32*)
+      tokens.each_with_index { |token, row| ids[row] = token }
+      evaluate(position, tokens.size, with_logits, cold_suffix: true)
     end
 
     def pack_cold_p4(prefix_end : Int32, append_rows : Int32) : Nil
@@ -561,8 +572,9 @@ module ML::GGUF
     end
 
     private def evaluate(position : Int32, rows : Int32, with_logits : Bool, *, decode_step : Bool = false,
-                         capture_from : Int32 = 0) : Array(Float32)?
-      submit_tile(position, rows, with_logits ? @logits : nil, guide_hidden: with_logits || decode_step, capture_from: capture_from)
+                         capture_from : Int32 = 0, cold_suffix : Bool = false) : Array(Float32)?
+      submit_tile(position, rows, with_logits ? @logits : nil, guide_hidden: with_logits || decode_step,
+        capture_from: capture_from, cold_suffix: cold_suffix)
       @logits.read(@config.vocab_size) if with_logits
     end
 
@@ -668,7 +680,7 @@ module ML::GGUF
 
     private def submit_tile(position : Int32, rows : Int32, logits : ML::MetalBuffer?, *,
                             decode_block : Bool = false, greedy : Bool = false, guide_hidden : Bool = false,
-                            capture_from : Int32 = 0) : Nil
+                            capture_from : Int32 = 0, cold_suffix : Bool = false) : Nil
       raise ArgumentError.new("Inkling 2 LoopCD supports only scalar decode") if decode_block && @loopcd
       if @depth_speculation
         ensure_ordinary_mode!
@@ -676,7 +688,7 @@ module ML::GGUF
       end
       submit_command(rows) do |encoder|
         capture = @dspark.try(&.capture(encoder, position, rows, capture_from))
-        encode_tile(encoder, position, rows, logits, decode_block, greedy, guide_hidden, capture)
+        encode_tile(encoder, position, rows, logits, decode_block, greedy, guide_hidden, capture, cold_suffix: cold_suffix)
       end
       @depth_frontier = position + rows if @depth_speculation
     end
@@ -704,8 +716,9 @@ module ML::GGUF
 
     private def encode_tile(encoder : ML::Metal::ComputeEncoder, position : Int32, rows : Int32,
                             logits : ML::MetalBuffer?, decode_block : Bool, greedy : Bool, guide_hidden : Bool,
-                            capture : Inkling2DSpark::Capture?) : Nil
-      tile = Tile.new(encoder, @scratch, position, rows, @config.n_embd, @block_slots, decode_block, capture)
+                            capture : Inkling2DSpark::Capture?, *, cold_suffix : Bool) : Nil
+      tile = Tile.new(encoder, @scratch, position, rows, @config.n_embd, @block_slots, decode_block, capture,
+        cold_suffix: cold_suffix)
       prelude = tile.hidden if @passes > 1
       banks = if @passes > 1
                 first = @scratch.take(@core_blocks * tile.elements)
@@ -1082,7 +1095,8 @@ module ML::GGUF
       context = visit.attention.encode(tile.encoder, @scratch, tile.start, tile.rows,
         q.not_nil!, k.not_nil!, v.not_nil!, q_rel.not_nil!, gate.not_nil!, sink.not_nil!,
         constant(weight.q_clip), constant(weight.rel_clip), constant(weight.rel_bias),
-        constant(weight.k_conv), constant(weight.v_conv), dynamic_k, dynamic_v, decode_block: tile.decode_block?)
+        constant(weight.k_conv), constant(weight.v_conv), dynamic_k, dynamic_v,
+        decode_block: tile.decode_block?, cold_suffix: tile.cold_suffix?)
       taps = constant(weight.post_conv)
       if tile.decode_block?
         if convolved = visit.post_conv.encode_q8_block(tile.encoder, @scratch, tile.start, tile.rows,
