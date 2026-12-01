@@ -488,11 +488,11 @@ module ML::GGUF
     end
 
     # Pin the operator-provided archive index before accepting requests.
-    def load_prefix_snapshot(path : String, *, retain : Bool = false) : Nil
+    def load_prefix_snapshot(path : String, *, retain : Bool = false, suffix_lookback : Int32? = nil) : Nil
       {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
         backend = offline_prefix_backend!
         @offline_prefix = Inkling2OfflinePrefix.new(path, @weights.gguf, @max_seq, backend.offline_prefix_tile,
-          config.vocab_size, retain: retain)
+          config.vocab_size, retain: retain, suffix_lookback: suffix_lookback)
         @offline_prefix_continuation = nil
       {% else %}
         raise ArgumentError.new("Inkling 2 offline snapshots require Apple Silicon Metal and QBit P4")
@@ -512,12 +512,21 @@ module ML::GGUF
                                          tokens : Array(Int32), limit : Int32, dspark : Bool) : {Array(Float32), Int32}
         end_position = tokens.size + limit
         start = snapshot.rows
-        if !@failed && (continuation = @offline_prefix_continuation) && end_position <= continuation.capacity
+        if !@failed && (continuation = @offline_prefix_continuation) && end_position <= continuation.capacity &&
+           @position == start + continuation.ids.size
           # Only successful forwards enter this tape. The most recently emitted
           # token may still be pending at a stop, at EOS, or at the limit.
-          if tokens.size > @position && @position == start + continuation.ids.size &&
-             continuation.ids.each_with_index.all? { |id, i| id == tokens[start + i] }
+          # Leave the last prompt row for the LM head when reusing a suffix.
+          common = start
+          through = Math.min(@position, tokens.size - 1)
+          while common < through && continuation.ids[common - start] == tokens[common]
+            common += 1
+          end
+          if tokens.size > @position && common == @position
             start = @position
+          elsif reused = backend.restore_offline_suffix(common)
+            continuation.ids.truncate(0, reused - start)
+            start = reused
           else
             logits = backend.restore_retained_offline_prefix
             continuation.ids.clear
@@ -527,6 +536,8 @@ module ML::GGUF
           capacity = end_position
           if snapshot.retain?
             reserve = Math.min(OFFLINE_PREFIX_MIN_RESERVE, @max_seq - start)
+            # Leave room for the next request to grow with the same completion budget.
+            capacity += Math.min(reserve, @max_seq - capacity) if snapshot.suffix_lookback
             capacity = Math.max(capacity, start + reserve)
           end
           logits = snapshot.restore(backend, capacity)
@@ -540,8 +551,10 @@ module ML::GGUF
         @cold_p4_limit = end_position
         return {logits.not_nil!, start} if tokens.size == start
 
+        checkpoint = snapshot.suffix_lookback.try { |lookback| tokens.size - lookback }
         (start...tokens.size - 1).each do |index|
           forward(tokens[index], logits: false)
+          backend.checkpoint_offline_suffix(@position) if @position == checkpoint
         end
         {forward(tokens.last).not_nil!, start}
       end

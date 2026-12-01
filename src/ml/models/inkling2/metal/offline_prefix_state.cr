@@ -149,9 +149,30 @@ module ML::GGUF
 
     def restore_retained_offline_prefix : Array(Float32)
       snapshot = @retained_offline_prefix.not_nil!
+      restore_offline_image(snapshot)
+      snapshot.logits.not_nil!.dup
+    end
+
+    def checkpoint_offline_suffix(position : Int32) : Nil
+      clear_offline_suffix
+      @offline_suffix = copy_prefix_snapshot(position, nil, @retained_offline_prefix.not_nil!.buffers)
+    end
+
+    def restore_offline_suffix(through : Int32) : Int32?
+      return unless snapshot = @offline_suffix
+      if snapshot.position <= through
+        restore_offline_image(snapshot)
+        snapshot.position
+      else
+        # A divergent write can overwrite the global KV backing this image.
+        clear_offline_suffix
+        nil
+      end
+    end
+
+    private def restore_offline_image(snapshot : PrefixSnapshot) : Nil
       snapshot.copy(restore: true)
       @visits.each(&.reset(snapshot.position))
-      snapshot.logits.dup
     end
 
     # Save exposes the live committed state. Restore writes into staged packed

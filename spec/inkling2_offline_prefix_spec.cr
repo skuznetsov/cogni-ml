@@ -36,6 +36,71 @@ require "../src/ml/models/inkling2/engine"
 
   describe "Inkling 2 offline QBit P4 prefix snapshots" do
     if model = ENV["INKLING2_QBIT_P4_TEST_MODEL"]?
+      it "reuses a matching suffix checkpoint and discards it before a divergent write" do
+        max_seq = 4_096
+        archive = File.tempname("inkling2-offline-suffix")
+        engine = Inkling2OfflinePrefixEngine.new(model, max_seq, metal: true, fast_prefill: true,
+          kv_cache: ML::GGUF::Inkling2KVCache::QbitP4, prefill_tile: 128)
+
+        begin
+          window = engine.weights.config.sliding_window
+          prefix = inkling2_offline_prefix_tokens(2 * window - 6)
+          shared = inkling2_offline_prefix_tokens(8, 3)
+          suffix_a = shared + inkling2_offline_prefix_tokens(5, 5)
+          suffix_b = shared + inkling2_offline_prefix_tokens(5, 11)
+          suffix_c = inkling2_offline_prefix_tokens(10, 17)
+          checkpoint = prefix.size + shared.size
+          checkpoint.should be > 2 * window
+          engine.save_prefix_snapshot(archive, prefix)
+          expected_b = inkling2_offline_prefix_bits(inkling2_offline_prefix_reference(engine, prefix, suffix_b, 4))
+          expected_decode = Array.new(3) do |i|
+            inkling2_offline_prefix_bits(engine.forward(900 + i).not_nil!)
+          end
+          expected_c = inkling2_offline_prefix_bits(inkling2_offline_prefix_reference(engine, prefix, suffix_c, 4))
+          expected_shared = inkling2_offline_prefix_bits(inkling2_offline_prefix_reference(engine, prefix, shared, 4))
+          expect_raises(ArgumentError, /suffix lookback requires retention/) do
+            engine.load_prefix_snapshot(archive, suffix_lookback: 5)
+          end
+          expect_raises(ArgumentError, /positive token count/) do
+            engine.load_prefix_snapshot(archive, retain: true, suffix_lookback: 0)
+          end
+          engine.load_prefix_snapshot(archive, retain: true, suffix_lookback: 5)
+
+          _, cached = engine.prefill_request(prefix + suffix_a, completion_tokens: 512)
+          cached.should eq(prefix.size)
+          engine.forward(777, logits: false)
+
+          actual, cached = engine.prefill_request(prefix + suffix_b, completion_tokens: 513)
+          cached.should eq(checkpoint)
+          inkling2_offline_prefix_bits(actual).should eq(expected_b)
+          expected_decode.each_with_index do |expected, i|
+            actual = engine.forward(900 + i).not_nil!
+            inkling2_offline_prefix_bits(actual).should eq(expected)
+          end
+
+          # This short branch overwrites the shared global rows under the old
+          # checkpoint. Its subsequent decode makes the tape long enough for
+          # a stale checkpoint to look like a hit on a repeated request.
+          _, cached = engine.prefill_request(prefix + suffix_c.first(4), completion_tokens: 6)
+          cached.should eq(prefix.size)
+          suffix_c[4..].each { |token| engine.forward(token, logits: false) }
+          actual, cached = engine.prefill_request(prefix + suffix_c, completion_tokens: 4)
+          cached.should eq(prefix.size)
+          inkling2_offline_prefix_bits(actual).should eq(expected_c)
+
+          # An interior checkpoint has no LM-head result. Reconstruct logits
+          # from a prior position for a prompt that ends at the checkpoint.
+          _, cached = engine.prefill_request(prefix + suffix_a, completion_tokens: 4)
+          cached.should eq(prefix.size)
+          actual, cached = engine.prefill_request(prefix + shared, completion_tokens: 4)
+          cached.should eq(prefix.size)
+          inkling2_offline_prefix_bits(actual).should eq(expected_shared)
+        ensure
+          engine.close
+          FileUtils.rm_rf(archive) if Dir.exists?(archive)
+        end
+      end
+
       it "restores bitwise scalar trajectories across window wrap, misses, and corruption recovery" do
         max_seq = 4_096
         requested = 129

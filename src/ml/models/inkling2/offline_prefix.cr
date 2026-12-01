@@ -22,6 +22,7 @@ module ML::GGUF
 
     getter rows : Int32
     getter? retain : Bool
+    getter suffix_lookback : Int32?
 
     @manifest : Manifest
     @prefix : Array(Int32)
@@ -29,7 +30,10 @@ module ML::GGUF
     @vocab_size : Int32
 
     def initialize(path : String, gguf : GGUFFile, context : Int32, tile : Int32, @vocab_size : Int32,
-                   *, @retain : Bool = false)
+                   *, @retain : Bool = false, @suffix_lookback : Int32? = nil)
+      if (lookback = @suffix_lookback) && (!@retain || lookback <= 0)
+        raise ArgumentError.new("Inkling 2 suffix lookback requires retention and a positive token count")
+      end
       @payload_path = File.join(path, "state.bin")
       @manifest = File.open(File.join(path, "manifest.json"), "rb") do |file|
         size = file.size

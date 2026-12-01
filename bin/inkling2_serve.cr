@@ -13,6 +13,7 @@ kv_cache = nil.as(ML::GGUF::Inkling2KVCache?)
 prefix_cache_step = nil.as(Int32?)
 prefix_snapshot = nil.as(String?)
 retain_prefix_snapshot = false
+prefix_snapshot_lookback = nil.as(Int32?)
 prefill_tile = nil.as(Int32?)
 ngram = nil.as(Bool?)
 dspark_path = nil.as(String?)
@@ -35,6 +36,7 @@ parser = OptionParser.new do |options|
   options.on("--prefix-cache-step N", "Opt in to prefix snapshots every 512, 1024, or 2048 tokens") { |value| prefix_cache_step = value.to_i }
   options.on("--prefix-snapshot DIR", "Restore matching requests from a local QBit P4 prefix archive") { |value| prefix_snapshot = value }
   options.on("--retain-prefix-snapshot", "Keep the verified prefix archive in memory across matching requests") { retain_prefix_snapshot = true }
+  options.on("--prefix-snapshot-lookback N", "Checkpoint a retained QBit suffix N tokens before the prompt end") { |value| prefix_snapshot_lookback = value.to_i }
   options.on("--prefill-tile N", "Set an explicit prefill tile (for cache-off comparisons)") { |value| prefill_tile = value.to_i }
   options.on("--dspark PATH", "Use native DSpark greedy drafting (mtp.safetensors)") { |value| dspark_path = value }
   options.on("--no-ngram", "Disable n-gram-assisted greedy verification") { ngram = false }
@@ -68,11 +70,18 @@ begin
   if retain_prefix_snapshot && !prefix_snapshot
     raise ArgumentError.new("--retain-prefix-snapshot requires --prefix-snapshot")
   end
+  if lookback = prefix_snapshot_lookback
+    unless retain_prefix_snapshot && lookback > 0
+      raise ArgumentError.new("--prefix-snapshot-lookback requires --retain-prefix-snapshot and a positive token count")
+    end
+  end
   engine = ML::GGUF::Inkling2Engine.new(path, context, metal: use_metal,
     fast_prefill: profile == "fast", greedy_verifier: ngram, dspark_path: dspark_path,
     prefix_cache_step: prefix_cache_step, prefill_tile: prefill_tile,
     kv_cache: cache_layout)
-  engine.load_prefix_snapshot(prefix_snapshot.not_nil!, retain: retain_prefix_snapshot) if prefix_snapshot
+  if snapshot_path = prefix_snapshot
+    engine.load_prefix_snapshot(snapshot_path, retain: retain_prefix_snapshot, suffix_lookback: prefix_snapshot_lookback)
+  end
   backend = ML::Serve::Inkling2Backend.new(engine)
   api_key = ENV["COGNI_INKLING2_API_KEY"]?.presence
   handler = ML::Serve::OpenAI::Handler.new(backend, model_id, api_key)

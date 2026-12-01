@@ -234,7 +234,12 @@ module ML::GGUF
           @cache_capacity = 0
           @cold_p4 = nil
         elsif end_position != cache.prefix_end
-          raise ArgumentError.new("Cold P4 can restore only its sealed prefix")
+          # A retained suffix checkpoint restores the rings separately.
+          # The global rows already exist up to the current committed end.
+          committed = @last_end_position
+          unless committed && cache.prefix_end < end_position <= committed
+            raise ArgumentError.new("Cold P4 can restore only within its committed prefix")
+          end
         end
       end
       discard_pending_cold_p4 if @pending_cold_p4.try(&.prefix_end) != end_position

@@ -2,7 +2,7 @@ module ML::GGUF
   class Inkling2Resident
     private PREFIX_SNAPSHOT_LIMIT = 2
 
-    private record PrefixSnapshot, position : Int32, logits : Array(Float32),
+    private record PrefixSnapshot, position : Int32, logits : Array(Float32)?,
       storage : ML::MetalBuffer, buffers : Array(ML::MetalBuffer), dspark : Inkling2DSpark::PrefixState? do
       def copy(restore : Bool) : Nil
         ML::Metal::Dispatch.execute_blit do |encoder|
@@ -23,6 +23,7 @@ module ML::GGUF
     @prefix_tokens = [] of Int32
     @prefix_snapshots = [] of PrefixSnapshot
     @retained_offline_prefix : PrefixSnapshot? = nil
+    @offline_suffix : PrefixSnapshot? = nil
 
     # Global KV is an append-only shared prefix. A branch must drop any
     # snapshots beyond its restore point before touching the shared suffix.
@@ -44,7 +45,7 @@ module ML::GGUF
         @visits.each(&.reset(snapshot.position))
         @dspark.try(&.restore_prefix(snapshot.dspark))
         start = snapshot.position
-        logits = snapshot.logits.dup if start == tokens.size
+        logits = snapshot.logits.not_nil!.dup if start == tokens.size
       else
         reset(dspark)
         start = 0
@@ -84,12 +85,12 @@ module ML::GGUF
       @prefix_snapshots << copy_prefix_snapshot(position, logits, buffers, draft_state)
     end
 
-    private def copy_prefix_snapshot(position : Int32, logits : Array(Float32), buffers : Array(ML::MetalBuffer),
+    private def copy_prefix_snapshot(position : Int32, logits : Array(Float32)?, buffers : Array(ML::MetalBuffer),
                                      draft_state : Inkling2DSpark::PrefixState? = nil) : PrefixSnapshot
       bytes = buffers.sum(0_i64, &.size)
       raise "Inkling 2 prefix snapshot exceeds the Metal blit size limit" if bytes > Int32::MAX
       storage = allocate_private(bytes)
-      snapshot = PrefixSnapshot.new(position, logits.dup, storage, buffers, draft_state)
+      snapshot = PrefixSnapshot.new(position, logits.try(&.dup), storage, buffers, draft_state)
       snapshot.copy(restore: false)
       snapshot
     rescue ex
@@ -103,6 +104,12 @@ module ML::GGUF
       @prefix_tokens.clear
       @retained_offline_prefix.try(&.storage.release)
       @retained_offline_prefix = nil
+      clear_offline_suffix
+    end
+
+    private def clear_offline_suffix : Nil
+      @offline_suffix.try(&.storage.release)
+      @offline_suffix = nil
     end
   end
 end

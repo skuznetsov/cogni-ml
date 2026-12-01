@@ -48,9 +48,16 @@ Use `--kv-cache qbit-p4` on the three-pass Metal fast profile. For prompts
 longer than 1,024 tokens with a completion budget of at least two tokens,
 the server packs the older global KV rows and keeps the last 1,024 in
 FP16. QBit P4 uses scalar decode and supports sealed offline prefix
-snapshots. Select FP32 or FP16 KV when using DSpark or the in-memory prefix
-cache. Pass the snapshot's saved `--context` explicitly when it differs
-from the server default.
+snapshots. Select FP32 or FP16 KV when using DSpark or `--prefix-cache-step`.
+Pass the snapshot's saved `--context` explicitly when it differs
+from the server default. With `--retain-prefix-snapshot`, optionally add
+`--prefix-snapshot-lookback N` (for example, `64`) to keep one extra in-memory
+checkpoint `N` tokens before the prompt end. Later requests can restore it
+when the committed token IDs match up to that point. On Inkling 2 Mini, the
+checkpoint uses about 164 MiB of additional GPU memory. The server also
+reserves up to 512 extra continuation rows (16 MiB) within the context to
+accommodate growing prompts. The server reports the restored position in
+`usage.prompt_tokens_details.cached_tokens`.
 
 Requests that omit `temperature` use the same greedy path as `temperature=0`.
 On three-pass Metal, this path uses GPU top-1. With FP32 or FP16 KV, it
