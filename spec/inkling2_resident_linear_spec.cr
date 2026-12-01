@@ -413,24 +413,41 @@ require "../src/ml/gguf/inkling2_engine"
         end
         # Distinct inputs and nonzero buffer offsets catch cross-talk and writes
         # outside a projection. Thirty-seven columns span two lane iterations.
-        values = Array(Float32).new(3 * in_dim) { |index| ((index * 7) % 31 - 15).to_f32 * 0.019_f32 }
-        input = Inkling2LinearSpecSupport.float_view([123_f32] + values, buffers).slice(1)
-        reference = Inkling2LinearSpecSupport.float_view(Array(Float32).new(3 * out_dim, 0_f32), buffers)
-        guarded = Inkling2LinearSpecSupport.float_view(Array(Float32).new(3 * out_dim + 2, 123_f32), buffers)
-        command = ML::Metal::CommandBuffer.new
-        encoder = ML::Metal::ComputeEncoder.new(command)
-        weights.each_with_index do |weight, index|
-          linear.project(encoder, weight, input.slice(index * in_dim), reference.slice(index * out_dim), 1)
-        end
-        linear.project_f32_triplet(encoder, weights, input, guarded.slice(1))
-        encoder.end_encoding
-        command.commit_and_wait
+        {1, 4}.each do |rows|
+          in_elements = rows * in_dim
+          out_elements = rows * out_dim
+          values = Array(Float32).new(3 * in_elements) { |index| ((index * 7) % 31 - 15).to_f32 * 0.019_f32 }
+          input = Inkling2LinearSpecSupport.float_view([123_f32] + values, buffers).slice(1)
+          reference = Inkling2LinearSpecSupport.float_view(Array(Float32).new(3 * out_elements, 0_f32), buffers)
+          guarded = Inkling2LinearSpecSupport.float_view(Array(Float32).new(3 * out_elements + 2, 123_f32), buffers)
+          singles = Inkling2LinearSpecSupport.float_view(Array(Float32).new(3 * out_elements + 2, 123_f32), buffers) if rows == 4
+          command = ML::Metal::CommandBuffer.new
+          encoder = ML::Metal::ComputeEncoder.new(command)
+          weights.each_with_index do |weight, index|
+            part = input.slice(index * in_elements)
+            linear.project(encoder, weight, part, reference.slice(index * out_elements), rows)
+            if singles
+              linear.project_controller_down_rows4(encoder, weight, part,
+                singles.slice(1 + index * out_elements)).should be_true
+            end
+          end
+          if rows == 4
+            linear.project_controller_down_triplet_rows4(encoder, weights, input, guarded.slice(1))
+          else
+            linear.project_f32_triplet(encoder, weights, input, guarded.slice(1))
+          end
+          encoder.end_encoding
+          command.commit_and_wait
 
-        data = Inkling2LinearSpecSupport.read(guarded, 3 * out_dim + 2)
-        data.first.should eq(123_f32)
-        data.last.should eq(123_f32)
-        bits = Inkling2LinearSpecSupport.float_bits(Inkling2LinearSpecSupport.read(reference, 3 * out_dim))
-        Inkling2LinearSpecSupport.float_bits(data[1, 3 * out_dim]).should eq(bits)
+          bits = Inkling2LinearSpecSupport.float_bits(Inkling2LinearSpecSupport.read(reference, 3 * out_elements))
+          {guarded, singles}.each do |output|
+            next unless output
+            data = Inkling2LinearSpecSupport.read(output, 3 * out_elements + 2)
+            data.first.should eq(123_f32)
+            data.last.should eq(123_f32)
+            Inkling2LinearSpecSupport.float_bits(data[1, 3 * out_elements]).should eq(bits)
+          end
+        end
       ensure
         buffers.each(&.release)
         linear.close

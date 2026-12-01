@@ -314,6 +314,45 @@ kernel void inkling2_resident_gemm_f32(
     }
 }
 
+// One simdgroup computes one output for four fixed rows. Single controller
+// projections use part zero; Q/K/V triplets occupy the grid's y dimension.
+kernel void inkling2_resident_f32_controller_down_rows4(
+    device const uchar* model          [[buffer(0)]],
+    device const float* input          [[buffer(1)]],
+    device       float* output         [[buffer(2)]],
+    constant ulong* weight_offsets    [[buffer(3)]],
+    constant uint&  in_dim             [[buffer(4)]],
+    constant uint&  out_dim            [[buffer(5)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    const uint row = group.x;
+    const uint part = group.y;
+    device const float* weights = (device const float*)(model + weight_offsets[part]);
+    device const float* part_input = input + (size_t)part * 4 * (size_t)in_dim;
+    device float* part_output = output + (size_t)part * 4 * (size_t)out_dim;
+    const size_t weight_base = (size_t)row * (size_t)in_dim;
+    float4 sums = float4(0.0f);
+    for (uint col = (uint)lane; col < in_dim; col += 32) {
+        const float weight = weights[weight_base + col];
+        const float4 values = float4(
+            part_input[col],
+            part_input[(size_t)in_dim + col],
+            part_input[2 * (size_t)in_dim + col],
+            part_input[3 * (size_t)in_dim + col]);
+        sums += values * weight;
+    }
+
+    const float4 totals = float4(simd_sum(sums.x), simd_sum(sums.y),
+                                 simd_sum(sums.z), simd_sum(sums.w));
+    if (lane == 0) {
+        part_output[row] = totals.x;
+        part_output[(size_t)out_dim + row] = totals.y;
+        part_output[2 * (size_t)out_dim + row] = totals.z;
+        part_output[3 * (size_t)out_dim + row] = totals.w;
+    }
+}
+
 // Specialize the row count before the K loop so each row's accumulator stays
 // directly addressable. The scalar products and SIMD reduction are unchanged.
 template <uint Rows>

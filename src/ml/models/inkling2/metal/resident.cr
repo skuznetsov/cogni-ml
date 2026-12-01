@@ -1222,6 +1222,19 @@ module ML::GGUF
       {% end %}
     end
 
+    # Same-binary comparison with the general F32 GEMM in the verifier.
+    private def decode_controller_down_rows4? : Bool
+      {{ flag?(:aarch64) }}
+    end
+
+    private def decode_controller_down_triplet_rows4? : Bool
+      true
+    end
+
+    private def controller_down_rows4?(tile : Tile) : Bool
+      @fast_prefill && tile.decode_block? && tile.rows == 4 && decode_controller_down_rows4?
+    end
+
     # Override this predicate in a same-binary probe to compare batched
     # prefill controller evaluation with the reference projection path.
     private def prefill_fused_control? : Bool
@@ -1233,6 +1246,10 @@ module ML::GGUF
                                   messages : Inkling2View, prepared_features : Inkling2View? = nil) : {Inkling2View, Inkling2View, Inkling2View}
       downs = {controller.down[0], controller.down[1], controller.down[2]}
       feature_dim = 2 * tile.elements
+      if controller_down_rows4?(tile) && decode_controller_down_triplet_rows4? &&
+         Inkling2ResidentLinear.f32_triplet_supported?(downs)
+        return control_attention_rows4(tile, controller, downs, inputs, messages, prepared_features)
+      end
       unless tile.rows == 1 && Inkling2ResidentLinear.f32_triplet_supported?(downs)
         return {0, 1, 2}.map do |part|
           control(tile, controller, part, inputs[part], messages.slice(part * tile.elements),
@@ -1287,6 +1304,34 @@ module ML::GGUF
       results
     end
 
+    private def control_attention_rows4(tile : Tile, controller : Inkling2LoopWeights,
+                                        downs : {QuantWeight, QuantWeight, QuantWeight},
+                                        inputs : {Inkling2View, Inkling2View, Inkling2View},
+                                        messages : Inkling2View, prepared_features : Inkling2View?) : {Inkling2View, Inkling2View, Inkling2View}
+      results = {tile.hidden, tile.hidden, tile.hidden}
+      mark = @scratch.mark
+      feature_elements = 2 * tile.elements
+      rank_elements = downs[0].out_dim * tile.rows
+      features = prepared_features || @scratch.take(3 * feature_elements)
+      ranks = @scratch.take(3 * rank_elements)
+      unless prepared_features
+        inputs.each_with_index do |input, index|
+          MathOps.rms_concat(tile.encoder, input, messages.slice(index * tile.elements),
+            features.slice(index * feature_elements), tile.width, tile.rows, DEPTH_EPS)
+        end
+      end
+      @linear.project_controller_down_triplet_rows4(tile.encoder, downs, features, ranks)
+
+      apply_mark = @scratch.mark
+      inputs.each_with_index do |input, index|
+        apply_control(tile, controller, index, input, messages.slice(index * tile.elements),
+          ranks.slice(index * rank_elements), results[index])
+        @scratch.rewind(apply_mark)
+      end
+      @scratch.rewind(mark)
+      results
+    end
+
     private def control(tile : Tile, controller : Inkling2LoopWeights, index : Int32,
                         input : Inkling2View, message : Inkling2View,
                         prepared_features : Inkling2View? = nil) : Inkling2View
@@ -1296,12 +1341,11 @@ module ML::GGUF
       unless prepared_features
         MathOps.rms_concat(tile.encoder, input, message, features, tile.width, tile.rows, DEPTH_EPS)
       end
-      rank = @scratch.take(controller.down[index].out_dim * tile.rows)
-      unless @linear.project_controller_down_mma(
-               tile.encoder, controller.down[index], features, rank, tile.rows,
-             )
-        @linear.project(tile.encoder, controller.down[index], features, rank, tile.rows,
-          decode_block: tile.decode_block?)
+      down = controller.down[index]
+      rank = @scratch.take(down.out_dim * tile.rows)
+      unless (controller_down_rows4?(tile) && @linear.project_controller_down_rows4(tile.encoder, down, features, rank)) ||
+             @linear.project_controller_down_mma(tile.encoder, down, features, rank, tile.rows)
+        @linear.project(tile.encoder, down, features, rank, tile.rows, decode_block: tile.decode_block?)
       end
       apply_control(tile, controller, index, input, message, rank, result)
       @scratch.rewind(mark)
