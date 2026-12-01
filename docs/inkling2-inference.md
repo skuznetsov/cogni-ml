@@ -685,10 +685,12 @@ The fixed-depth resident Metal engine also exposes
 `decode_block4(StaticArray[id0, id1, id2, id3])` for forced continuations.
 It evaluates all four input IDs in one command, returns the unpadded
 next-token logits after each input, and advances the sequence by four.
-Each row uses the decode reduction order. Tokens routed to the same
-expert share packed weight loads. Eligible Q8_0 projections reuse
-activation reads across rows, and the attention output projection can
-apply its static convolution and commit raw history in the same kernel.
+Each row uses the decode reduction order. Grouped routes share packed
+weight loads for tokens routed to the same expert. Four-row Mini fast
+blocks use direct matvec for IQ4_NL and Q8_0 expert weights. Eligible Q8_0
+projections reuse activation reads across rows. The attention output
+projection can apply its static convolution and commit raw history in the
+same kernel.
 Compare the returned logits and retained F32 KV with four `forward` calls
 from the same prefix to test the block path independently of prefill
 arithmetic.
