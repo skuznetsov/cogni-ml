@@ -6,7 +6,11 @@ module ML::GGUF
     QbitP4
 
     def self.from_env : self
-      parse_name(ENV["INKLING2_KV_CACHE"]? || "fp32")
+      from_env? || F32
+    end
+
+    def self.from_env? : self?
+      ENV["INKLING2_KV_CACHE"]?.try { |name| parse_name(name) }
     end
 
     def self.parse_name(name : String) : self

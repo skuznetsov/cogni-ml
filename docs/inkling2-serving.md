@@ -36,36 +36,42 @@ with client.chat.completions.create(
 The generator and server select the fast prefill profile on the supported
 three-pass Metal layout. It uses 2,048-row outer tiles, vector Flash attention,
 FP32 MMA loop controllers, and grouped MoE with FP16 staging. Matrix
-accumulation stays FP32, and persistent KV defaults to FP32. The profile uses
-a different reduction order and staging precision from the ordered reference.
-Select `--profile ordered` for the ordered FP32 prefill path.
+accumulation stays FP32. The server uses `fp16-all` KV on the supported fast
+profile, which halves KV buffer size relative to FP32. CPU and ordered
+profiles use FP32 by default. For an explicit layout, pass `--kv-cache` or
+set `INKLING2_KV_CACHE`. The CLI option takes precedence. Half storage rounds
+K/V before attention and can change the output sequence. Use
+`--kv-cache fp32` to reproduce the previous fast-profile layout.
+See [FP16 KV storage](inkling2-inference.md#fp16-kv-storage).
 
-On the three-pass Metal fast profile, set `INKLING2_KV_CACHE=fp16-global` or
-`INKLING2_KV_CACHE=fp16-all` when starting the server to try packed KV storage.
-See [experimental FP16 KV storage](inkling2-inference.md#experimental-fp16-kv-storage).
+For a long request without an archive, select `--kv-cache qbit-p4` to pack
+older global KV rows on the three-pass Metal fast profile. Packing applies
+above 1,024 prompt tokens when the completion budget is at least two tokens.
+The last 1,024 prompt rows stay in FP16. QBit P4 uses scalar decode. Use
+FP32 or FP16 KV with DSpark or `--prefix-cache-step`.
 
-Use `--kv-cache qbit-p4` on the three-pass Metal fast profile. For prompts
-longer than 1,024 tokens with a completion budget of at least two tokens,
-the server packs the older global KV rows and keeps the last 1,024 in
-FP16. QBit P4 uses scalar decode and supports sealed offline prefix
-snapshots. Select FP32 or FP16 KV when using DSpark or `--prefix-cache-step`.
-Pass the snapshot's saved `--context` explicitly when it differs
-from the server default. With `--retain-prefix-snapshot`, optionally add
-`--prefix-snapshot-lookback N` (for example, `64`) to keep one extra in-memory
-checkpoint `N` tokens before the prompt end. Later requests can restore it
-when the committed token IDs match up to that point. On Inkling 2 Mini, the
-checkpoint uses about 164 MiB of additional GPU memory. With lookback enabled,
-the server initially reserves up to 512 extra continuation rows (16 MiB).
-Larger matching requests grow the resident allocation within the context and
-keep their matching checkpoint. The server reports the restored position in
+### Offline prefix snapshots
+
+`--prefix-snapshot DIR` selects QBit P4, retains the verified archive in
+memory, and checkpoints the suffix 64 tokens before the prompt end by
+default. Pass the snapshot's saved `--context` and `--prefill-tile` when
+they differ from the defaults. Requests reuse the checkpoint when committed
+token IDs match through it. The checkpoint uses about 164 MiB of extra GPU
+memory on Inkling 2 Mini. With lookback enabled, the worker initially reserves
+up to 512 extra continuation rows (16 MiB). Larger matching requests can
+grow that allocation within the context and keep the matching checkpoint.
+The server reports the restored position in
 `usage.prompt_tokens_details.cached_tokens`.
 
-Use `--prefix-snapshot-batch-suffix` with `--retain-prefix-snapshot` to
-prefill the uncached prompt suffix in tiles of up to 64 tokens. Suffix tiles
-shorter than five tokens use the default scalar path. Batched prefill can
-change the logits and generated token sequence. Decode remains scalar with
-either setting. Combine it with `--prefix-snapshot-lookback 64` to split the
-suffix at the checkpoint and apply the same tile rule on both sides.
+With retention, the server batches the remaining prompt on both sides of
+the checkpoint in tiles of up to 64 tokens. A tile shorter than five tokens
+uses scalar replay. Batched prefill can change the logits and generated
+token sequence. Use `--no-prefix-snapshot-batch-suffix` for scalar replay,
+`--prefix-snapshot-lookback 0` to skip the checkpoint, or
+`--no-retain-prefix-snapshot` to reload from disk on each hit.
+See [offline snapshot export and restore](inkling2-inference.md#offline-qbit-p4-prefix-snapshots).
+
+### Decode
 
 Requests that omit `temperature` use the same greedy path as `temperature=0`.
 On three-pass Metal, this path uses GPU top-1. With FP32 or FP16 KV, it
@@ -164,7 +170,7 @@ and response shapes in the
 ## Loopback measurements
 
 On an M2 Max, one warm server completed fixed token-ID prompts with the
-Mini IQ4_NL GGUF, default settings, and 49 generated tokens.
+Mini IQ4_NL GGUF, FP32 KV, and 49 generated tokens.
 
 | Prompt tokens | Time to first token | Decode after first token | Requests |
 | ---: | ---: | ---: | ---: |

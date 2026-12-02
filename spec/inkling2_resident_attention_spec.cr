@@ -1318,9 +1318,9 @@ require "../src/ml/gguf/inkling2_resident_math"
           packed.cache_bytes.should eq(2_i64 * config.n_head_kv * (cold * 72 + (prefix + reserve - cold) * 256))
           packed.cache_bytes.should be < before
           expect_raises(ArgumentError, /sealed prefix/) { packed.rewind(prefix - 1) }
-          expect_raises(ArgumentError, /sealed prefix/) { packed.reset(prefix - 1) }
+          expect_raises(ArgumentError, /committed prefix/) { packed.reset(prefix - 1) }
           expect_raises(ArgumentError, /speculative/) { packed.begin_speculation(prefix) }
-          expect_raises(ArgumentError, /scalar appends/) do
+          expect_raises(ArgumentError, /reserved continuation/) do
             resident_run_tile(packed, prefix, projected[prefix, 2], weights, config, decode_block: true)
           end
 

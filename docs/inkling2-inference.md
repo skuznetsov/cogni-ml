@@ -274,9 +274,9 @@ global reference exceeded its 450 s time limit.
 Isolated benchmark snapshots on the M2 Max used the research IQ4_NL GGUF,
 three passes, and fixed Python token IDs. The fast stack uses FP32 MMA for
 the loop controllers, the standard SIMT router, vector half Flash with
-inline relative bias, and half staging for grouped MoE. Accumulation stays
-FP32, and the persistent KV cache defaults to FP32. The timer includes the
-final full logit readback.
+inline relative bias, and half staging for grouped MoE. These runs used
+FP32 accumulation and FP32 KV. The timer includes the final full logit
+readback.
 
 | Prompt tokens | Benchmark configuration | Prefill (tok/s) | Quiet pairs |
 | ---: | --- | ---: | ---: |
@@ -311,11 +311,12 @@ under `fast-prefill-stack-20261125.vYu44dHy`,
 `scratch-rewind-grow-20261125.4rGLaYCt`, and
 `flash-gqa3-global-20261125.StGHpUZT`.
 
-### Experimental FP16 KV storage
+### FP16 KV storage
 
-The supported three-pass Metal fast profile accepts `INKLING2_KV_CACHE=fp32`
-(the default), `fp16-global` for global visits, or `fp16-all` for both
-global and sliding visits. Restart the process to switch modes. Attention
+The supported three-pass Metal fast profile accepts `INKLING2_KV_CACHE=fp32`,
+`fp16-global` for global visits, or `fp16-all` for both global and sliding
+visits. The server defaults to `fp16-all` on this profile. The standalone
+generator defaults to FP32. Restart the process to switch modes. Attention
 accumulation and convolution histories stay FP32. Each packed visit rounds
 its prepared K/V before any local attention read or cache write, including
 rows in a speculative block.
@@ -366,46 +367,47 @@ to the server.
   --kv-cache qbit-p4 --context 131072 \
   --token-ids-file prefix.json --save-prefix-snapshot /path/to/session.snapshot
 ./build/inkling2_serve --model /path/to/Inkling-2-Mini-IQ4_NL.gguf \
-  --kv-cache qbit-p4 --context 131072 \
+  --context 131072 \
   --prefix-snapshot /path/to/session.snapshot
 ```
 
-Requests that start with the exact saved IDs report those IDs as
-`usage.prompt_tokens_details.cached_tokens`. By default, the remaining
-prompt tokens are evaluated one at a time against the packed cache. The
-worker allocates space for the complete suffix and requested output. An
+The snapshot selects QBit P4. Requests that start with the exact saved IDs
+report the reused prefix length in `usage.prompt_tokens_details.cached_tokens`.
+The worker allocates space for the complete suffix and requested output. An
 exact-length hit restores the saved logits. A miss follows the ordinary
-QBit P4 request path. Scalar replay from the saved position targets parity
-with a continuation from the same sealed state. Cold prefill of the combined
-prefix and suffix may differ because it batches the suffix before packing and
-chooses a later boundary.
+QBit P4 request path. Use `--no-prefix-snapshot-batch-suffix` for scalar
+replay from the saved position, which targets parity with a continuation
+from the same state. Cold prefill of the combined prefix and suffix may
+differ because it batches the suffix before packing and chooses a later
+boundary.
 
 The archive includes prompt IDs, logits, packed global KV, sliding KV and
 convolution history. Use a trusted local directory on a dedicated endpoint.
 The writer requires a new directory. The versioned manifest records the
 model digest, layout and a checksum for each component. Startup with a snapshot
 reads the full GGUF to verify its digest. Keep the server running across harness
-requests to amortize startup. By default, each hit validates the payload before
-continuing.
+requests to amortize startup.
 A failed hit aborts the request. A streamed request can close before its
 terminal SSE event. Snapshot files are managed explicitly by the operator.
 Rebuild the snapshot when its format or serving profile changes. Removing
-`--prefix-snapshot` returns the server to ordinary QBit P4 requests.
+`--prefix-snapshot` returns the server to normal KV layout selection.
 
-Add `--retain-prefix-snapshot` for repeated requests against the same seal.
 The first hit validates the archive and keeps its global KV and a copy of the
 mutable state in memory. Subsequent matching requests can rewind to the seal
 or extend the exact committed token prefix in place. The reported cached count
 includes the committed continuation when reused. Emitted tokens that have
 yet to be forwarded must still be supplied as part of the new prompt.
-The worker reserves at least 512 continuation rows when context allows and
-enforces the requested output budget on each request. If a matching request
-exceeds the reserve, the worker grows it geometrically within the context,
+By default, the worker checkpoints 64 tokens before the prompt end and
+prefills the missing suffix in tiles of 5 to 64 tokens on either side of that
+checkpoint. Shorter tails use scalar replay. With lookback enabled, the worker
+initially reserves up to 512 extra continuation rows within the context. If
+a matching request exceeds the reserve, the worker grows it geometrically,
 copying committed global KV one visit at a time. Retained checkpoints at or
 before the reused position remain available. An unrelated request or failed
 execution causes the next matching request to reload from disk. The worker
 keeps the verified in-memory image through file changes until eviction.
-Restart it when replacing an archive.
+Restart it when replacing an archive, or run with
+`--no-retain-prefix-snapshot` to validate and reload on every hit.
 
 ### Experimental prompt-prefix snapshots
 
