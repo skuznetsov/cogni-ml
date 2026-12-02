@@ -346,8 +346,10 @@ KV capacity is insufficient, the engine reserves the exact prompt size. The
 GPU packs the global prefix older than 1,024 tokens one visit at a time
 before the first output. The packed prefix stays fixed for the request.
 Sliding visits, the last 1,024 global prompt rows, and generated rows stay
-in FP16. Very long prompts can use `--prefill-tile 512` to shorten individual
-Metal commands.
+in FP16. By default, a cold QBit prompt longer than 32,768 tokens uses
+512-row prefill tiles. Global Flash processes each tile in spans of up to
+256 rows and stages K/V once for each group of three query heads. An
+explicit `--prefill-tile` selects the ordinary Flash path with that tile size.
 
 ### Offline QBit P4 prefix snapshots
 
@@ -355,14 +357,16 @@ A dedicated Apple Silicon server can start with one local snapshot of a
 known prompt prefix. Export the exact token IDs as a JSON integer array,
 including the chat template tokens when applicable. Saving performs a regular
 QBit P4 prefill of more than 1,024 tokens with room for at least two more rows.
-Serve with the same GGUF bytes, context and effective prefill tile.
+Use the same GGUF bytes, context, and prefill tile setting to save and serve.
+When opening an archive saved with `--prefill-tile 128`, pass the same option
+to the server.
 
 ```sh
 ./build/inkling2_generate --model /path/to/Inkling-2-Mini-IQ4_NL.gguf \
-  --kv-cache qbit-p4 --context 131072 --prefill-tile 128 \
+  --kv-cache qbit-p4 --context 131072 \
   --token-ids-file prefix.json --save-prefix-snapshot /path/to/session.snapshot
 ./build/inkling2_serve --model /path/to/Inkling-2-Mini-IQ4_NL.gguf \
-  --kv-cache qbit-p4 --context 131072 --prefill-tile 128 \
+  --kv-cache qbit-p4 --context 131072 \
   --prefix-snapshot /path/to/session.snapshot
 ```
 

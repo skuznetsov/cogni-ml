@@ -451,6 +451,7 @@ module ML::GGUF
       private SPLIT_WIDE_QK_MIN_PARTITION = 128_i32
       private PREFILL_SCORE_LIMIT = 1024_i32
       private MAX_PREFILL_ATTENTION_ROWS = 512_i32
+      private MAX_GLOBAL_BULK_ROWS = 256_i32
       private GLOBAL_ORDERED_PANEL_ROWS = 32_i32
       private GLOBAL_ORDERED_KEY_LIMIT  = PREFILL_SCORE_LIMIT * MAX_PREFILL_ATTENTION_ROWS // GLOBAL_ORDERED_PANEL_ROWS
       private PREFILL_THREADS = 128_i32
@@ -549,6 +550,7 @@ module ML::GGUF
         *,
         decode_block : Bool = false,
         cold_suffix : Bool = false,
+        long_qbit_prefill : Bool = false,
       ) : Inkling2View
         ensure_open!
         if cache = @cold_p4
@@ -611,7 +613,14 @@ module ML::GGUF
         # Each span reads its local K/V directly. Commit it before the next
         # span reads that prefix from the cache. The row cap bounds ordered
         # attention scratch while the projections and convolutions stay wide.
-        row_limit = decode_block ? rows : MAX_PREFILL_ATTENTION_ROWS
+        global_bulk = long_qbit_prefill && !@sliding && @kv_storage.f16? && !@cold_p4 && !decode_block && @prefill_mode.fast?
+        row_limit = if decode_block
+                      rows
+                    elsif global_bulk
+                      MAX_GLOBAL_BULK_ROWS
+                    else
+                      MAX_PREFILL_ATTENTION_ROWS
+                    end
         row_offset = 0
         while row_offset < rows
           span_start = start + row_offset
@@ -622,7 +631,7 @@ module ML::GGUF
           encode_attention(encoder, scratch, q.slice(row_offset * q_width), span_key, span_value,
             q_rel.slice(row_offset * rel_width), gate.slice(row_offset * q_width), sink.slice(row_offset * n_head),
             relative_bias, attended.slice(row_offset * q_width), span_start, span_rows, relative_extent, decode_block,
-            cold_suffix: cold_suffix)
+            cold_suffix: cold_suffix, global_bulk: global_bulk)
           encode_cache_commit(encoder, span_key, span_value, span_start, span_rows)
           row_offset += span_rows
         end
@@ -928,6 +937,7 @@ module ML::GGUF
         decode_block : Bool,
         *,
         cold_suffix : Bool = false,
+        global_bulk : Bool = false,
       ) : Nil
         # A short continuation of a long global prefix cannot use the shared
         # score cache. Use Flash's masked partial query tiles in that case.
@@ -937,7 +947,7 @@ module ML::GGUF
            (rows.in?(64..MAX_PREFILL_ATTENTION_ROWS) || short_global_tail || fp32_sliding_flash) &&
            @config.head_dim == 128 && @config.rel_dim == 16 && @config.n_head == 3 * @config.n_head_kv
           encode_prefill_flash(encoder, q, k, v, q_rel, gate, sink, relative_bias, output,
-            start, rows, relative_extent, fp32_operands: fp32_sliding_flash)
+            start, rows, relative_extent, fp32_operands: fp32_sliding_flash, global_bulk: global_bulk)
           return
         end
 
@@ -1026,6 +1036,7 @@ module ML::GGUF
         relative_extent : Int32,
         *,
         fp32_operands : Bool = false,
+        global_bulk : Bool = false,
       ) : Nil
         if k.offset % 16 != 0 || v.offset % 16 != 0
           raise "vector Flash requires aligned K and V"
@@ -1041,7 +1052,13 @@ module ML::GGUF
           cache_capacity: @cache_capacity.to_u32,
           relative_stride: 0_u32,
         )
-        name = fp32_operands ? "inkling2_flash_f32_vec_f16" : kv_pipeline_name("inkling2_flash_f16_vec")
+        name, groups, threads = if global_bulk
+                                  {"inkling2_flash_f16_vec_gqa3_f16", @config.n_head_kv, 384}
+                                elsif fp32_operands
+                                  {"inkling2_flash_f32_vec_f16", @config.n_head, 128}
+                                else
+                                  {kv_pipeline_name("inkling2_flash_f16_vec"), @config.n_head, 128}
+                                end
         pipeline = ML::Metal::PipelineCache.get_or_compile(name, FLASH_PREFILL_SOURCE)
         raise "incompatible Flash SIMD width" unless pipeline.thread_execution_width == 32
         encoder.set_pipeline(pipeline)
@@ -1053,7 +1070,7 @@ module ML::GGUF
         encoder.set_buffer(output.buffer, 9, ML::Metal::BufferAccess::Write, offset: output.offset)
         encoder.set_bytes(pointerof(params).as(Void*), sizeof(LibInkling2Attention::FlashParams), 10)
         encoder.set_buffer(relative_bias.buffer, 11, offset: relative_bias.offset)
-        encoder.dispatch_threadgroups({(rows + 31) // 32, @config.n_head, 1}, {128, 1, 1})
+        encoder.dispatch_threadgroups({(rows + 31) // 32, groups, 1}, {threads, 1, 1})
       end
 
       private def encode_prefill_ordered(

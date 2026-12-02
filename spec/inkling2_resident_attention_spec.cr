@@ -287,6 +287,7 @@ require "../src/ml/gguf/inkling2_resident_math"
     *,
     decode_block : Bool = false,
     finish_attention : Bool = true,
+    long_qbit_prefill : Bool = false,
   ) : Array(Float32)
     rows = projected.size.to_i32
     q_width = config.n_head * config.head_dim
@@ -319,7 +320,7 @@ require "../src/ml/gguf/inkling2_resident_math"
       begin
         attended = attention.encode(encoder, scratch, start, rows, q, k, v, q_rel, gate, sink,
           q_clip, rel_clip, relative_bias, k_taps, v_taps, dynamic_k, dynamic_v,
-          decode_block: decode_block)
+          decode_block: decode_block, long_qbit_prefill: long_qbit_prefill)
         ML::GGUF::Inkling2ResidentMath.copy(encoder, attended.not_nil!, ML::GGUF::Inkling2View.new(output), output_count)
       ensure
         encoder.end_encoding
@@ -509,6 +510,44 @@ require "../src/ml/gguf/inkling2_resident_math"
 
   if ML::Metal::Device.init!
     describe ML::GGUF::Inkling2ResidentAttention do
+      it "matches stock FP16 Flash across a shared GQA prefix, partial span, and scalar continuation" do
+        start = 1_024_i32
+        rows = 289_i32
+        max_seq = start + rows + 1
+        config = resident_test_config(sliding: false, n_head: 6_i32, n_head_kv: 2_i32,
+          head_dim: 128_i32, rel_dim: 16_i32, window: 1_024_i32, max_seq: max_seq)
+        weights = resident_attention_weights(config)
+        matmul = ML::GGUF::Inkling2CPUMatmul.new
+        pattern = resident_projected_rows(weights, matmul, resident_inputs(config, 23_i32))
+        projected = Array(ResidentProjectedRow).new(max_seq) { |row| pattern[row % pattern.size] }
+        flash = ML::GGUF::Inkling2ResidentAttention::PrefillMode::Fast
+        fp16 = ML::GGUF::Inkling2ResidentAttention::KVStorage::F16
+        stock = resident_new_attention(config, false, max_seq, prefill_mode: flash, kv_storage: fp16)
+        bulk = resident_new_attention(config, false, max_seq, prefill_mode: flash, kv_storage: fp16)
+        begin
+          ML::Metal::PipelineCache.clear
+          {stock, bulk}.each do |attention|
+            4.times do |tile|
+              offset = tile * 256_i32
+              resident_run_tile(attention, offset, projected[offset, 256], weights, config)
+            end
+          end
+          expected = resident_run_tile(stock, start, projected[start, rows], weights, config)
+          pipeline = "inkling2_flash_f16_vec_gqa3_f16"
+          ML::Metal::PipelineCache.resident_spec_contains?(pipeline).should be_false
+          actual = resident_run_tile(bulk, start, projected[start, rows], weights, config, long_qbit_prefill: true)
+          ML::Metal::PipelineCache.resident_spec_contains?(pipeline).should be_true
+          resident_bits(actual).should eq(resident_bits(expected))
+
+          expected_next = resident_run_tile(stock, start + rows, projected[start + rows, 1], weights, config)
+          actual_next = resident_run_tile(bulk, start + rows, projected[start + rows, 1], weights, config)
+          resident_bits(actual_next).should eq(resident_bits(expected_next))
+        ensure
+          stock.close
+          bulk.close
+        end
+      end
+
       it "uses causal Flash attention for short fast-prefill tails beyond the score cache" do
         start = 1_024_i32
         max_seq = start + 64

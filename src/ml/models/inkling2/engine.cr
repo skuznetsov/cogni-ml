@@ -816,7 +816,8 @@ module ML::GGUF
           append_rows = MAX_AUTO_APPEND_PREFILL_TILE if auto_prefill_tile
           @resident = Inkling2Resident.new(@weights, loops, visits, @max_seq, rows,
             append_prefill_rows: append_rows, rollback_rows: (@greedy_verifier || @depth_speculation || dspark) ? DEPTH_BLOCK_ROWS : 0,
-            depth_speculation: @depth_speculation, fast_prefill: @fast_prefill, loopcd: @loopcd, kv_cache: kv_cache)
+            depth_speculation: @depth_speculation, fast_prefill: @fast_prefill, loopcd: @loopcd, kv_cache: kv_cache,
+            bounded_qbit_prefill: kv_cache.qbit_p4? && prefill_tile.nil? && !auto_prefill_tile)
           return {loops, [] of Inkling2AttentionState, [] of Inkling2Convolution, nil}
         end
       {% end %}

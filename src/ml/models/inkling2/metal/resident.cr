@@ -12,6 +12,9 @@ module ML::GGUF
   class Inkling2Resident
     private DEPTH_EPS          = 1e-6_f32
     private DEPTH_DRAFT_PASSES =    3_i32
+
+    private LONG_QBIT_PREFILL_THRESHOLD = 32_768_i32
+    private LONG_QBIT_PREFILL_ROWS      =    512_i32
     private alias MathOps = Inkling2ResidentMath
 
     private record Visit, attention : Inkling2ResidentAttention,
@@ -65,6 +68,7 @@ module ML::GGUF
       getter elements : Int32
       getter? decode_block : Bool
       getter? cold_suffix : Bool
+      getter? long_qbit_prefill : Bool
       getter current : Inkling2View
       getter next_state : Inkling2View
       getter blocks : Inkling2View
@@ -72,7 +76,8 @@ module ML::GGUF
       property block_count : Int32 = 0
 
       def initialize(@encoder, @scratch : Inkling2ResidentScratch, @start, @rows, @width, block_slots : Int32,
-                     @decode_block : Bool, @capture : Inkling2DSpark::Capture? = nil, *, @cold_suffix : Bool = false)
+                     @decode_block : Bool, @capture : Inkling2DSpark::Capture? = nil, *,
+                     @cold_suffix : Bool = false, @long_qbit_prefill : Bool = false)
         @elements = @rows * @width
         @current = hidden
         @next_state = hidden
@@ -158,7 +163,8 @@ module ML::GGUF
     def initialize(@weights : Inkling2Weights, @passes : Int32, physical_visits : Array(Int32),
                    max_seq : Int32, @prefill_rows : Int32, *, @append_prefill_rows : Int32? = nil,
                    rollback_rows : Int32 = 0, @depth_speculation : Bool = false, @fast_prefill : Bool = false,
-                   @loopcd : Inkling2LoopCD? = nil, kv_cache : Inkling2KVCache = Inkling2KVCache::F32)
+                   @loopcd : Inkling2LoopCD? = nil, kv_cache : Inkling2KVCache = Inkling2KVCache::F32,
+                   @bounded_qbit_prefill : Bool = false)
       unless kv_cache.f32? || @fast_prefill
         raise ArgumentError.new("Inkling 2 FP16 KV requires the supported three-pass resident Metal fast profile")
       end
@@ -333,6 +339,10 @@ module ML::GGUF
                               with_logits : Bool, capture_from : Int32 = 0) : Array(Float32)?
       ensure_ordinary_mode! if @depth_speculation
       tile_rows = @prefill_rows
+      long_qbit_prefill = @bounded_qbit_prefill && position == 0 && tokens.size > LONG_QBIT_PREFILL_THRESHOLD
+      if long_qbit_prefill
+        tile_rows = LONG_QBIT_PREFILL_ROWS
+      end
       if (append_rows = @append_prefill_rows) && position > 0 && tokens.size >= append_rows
         tile_rows = append_rows
       end
@@ -351,7 +361,8 @@ module ML::GGUF
         end_offset = offset < batched_end ? batched_end : tokens.size
         rows = Math.min(tile_rows, end_offset - offset)
         rows.times { |row| ids[row] = tokens[offset + row] }
-        result = evaluate(position + offset, rows, with_logits && offset + rows == tokens.size, capture_from: visible_from)
+        result = evaluate(position + offset, rows, with_logits && offset + rows == tokens.size,
+          capture_from: visible_from, long_qbit_prefill: long_qbit_prefill)
         offset += rows
       end
       result
@@ -572,9 +583,9 @@ module ML::GGUF
     end
 
     private def evaluate(position : Int32, rows : Int32, with_logits : Bool, *, decode_step : Bool = false,
-                         capture_from : Int32 = 0, cold_suffix : Bool = false) : Array(Float32)?
+                         capture_from : Int32 = 0, cold_suffix : Bool = false, long_qbit_prefill : Bool = false) : Array(Float32)?
       submit_tile(position, rows, with_logits ? @logits : nil, guide_hidden: with_logits || decode_step,
-        capture_from: capture_from, cold_suffix: cold_suffix)
+        capture_from: capture_from, cold_suffix: cold_suffix, long_qbit_prefill: long_qbit_prefill)
       @logits.read(@config.vocab_size) if with_logits
     end
 
@@ -680,7 +691,7 @@ module ML::GGUF
 
     private def submit_tile(position : Int32, rows : Int32, logits : ML::MetalBuffer?, *,
                             decode_block : Bool = false, greedy : Bool = false, guide_hidden : Bool = false,
-                            capture_from : Int32 = 0, cold_suffix : Bool = false) : Nil
+                            capture_from : Int32 = 0, cold_suffix : Bool = false, long_qbit_prefill : Bool = false) : Nil
       raise ArgumentError.new("Inkling 2 LoopCD supports only scalar decode") if decode_block && @loopcd
       if @depth_speculation
         ensure_ordinary_mode!
@@ -688,7 +699,8 @@ module ML::GGUF
       end
       submit_command(rows) do |encoder|
         capture = @dspark.try(&.capture(encoder, position, rows, capture_from))
-        encode_tile(encoder, position, rows, logits, decode_block, greedy, guide_hidden, capture, cold_suffix: cold_suffix)
+        encode_tile(encoder, position, rows, logits, decode_block, greedy, guide_hidden, capture,
+          cold_suffix: cold_suffix, long_qbit_prefill: long_qbit_prefill)
       end
       @depth_frontier = position + rows if @depth_speculation
     end
@@ -716,9 +728,9 @@ module ML::GGUF
 
     private def encode_tile(encoder : ML::Metal::ComputeEncoder, position : Int32, rows : Int32,
                             logits : ML::MetalBuffer?, decode_block : Bool, greedy : Bool, guide_hidden : Bool,
-                            capture : Inkling2DSpark::Capture?, *, cold_suffix : Bool) : Nil
+                            capture : Inkling2DSpark::Capture?, *, cold_suffix : Bool, long_qbit_prefill : Bool) : Nil
       tile = Tile.new(encoder, @scratch, position, rows, @config.n_embd, @block_slots, decode_block, capture,
-        cold_suffix: cold_suffix)
+        cold_suffix: cold_suffix, long_qbit_prefill: long_qbit_prefill)
       prelude = tile.hidden if @passes > 1
       banks = if @passes > 1
                 first = @scratch.take(@core_blocks * tile.elements)
@@ -1096,7 +1108,7 @@ module ML::GGUF
         q.not_nil!, k.not_nil!, v.not_nil!, q_rel.not_nil!, gate.not_nil!, sink.not_nil!,
         constant(weight.q_clip), constant(weight.rel_clip), constant(weight.rel_bias),
         constant(weight.k_conv), constant(weight.v_conv), dynamic_k, dynamic_v,
-        decode_block: tile.decode_block?, cold_suffix: tile.cold_suffix?)
+        decode_block: tile.decode_block?, cold_suffix: tile.cold_suffix?, long_qbit_prefill: tile.long_qbit_prefill?)
       taps = constant(weight.post_conv)
       if tile.decode_block?
         if convolved = visit.post_conv.encode_q8_block(tile.encoder, @scratch, tile.start, tile.rows,
