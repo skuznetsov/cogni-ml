@@ -54,9 +54,10 @@ from the server default. With `--retain-prefix-snapshot`, optionally add
 `--prefix-snapshot-lookback N` (for example, `64`) to keep one extra in-memory
 checkpoint `N` tokens before the prompt end. Later requests can restore it
 when the committed token IDs match up to that point. On Inkling 2 Mini, the
-checkpoint uses about 164 MiB of additional GPU memory. The server also
-reserves up to 512 extra continuation rows (16 MiB) within the context to
-accommodate growing prompts. The server reports the restored position in
+checkpoint uses about 164 MiB of additional GPU memory. With lookback enabled,
+the server initially reserves up to 512 extra continuation rows (16 MiB).
+Larger matching requests grow the resident allocation within the context and
+keep their matching checkpoint. The server reports the restored position in
 `usage.prompt_tokens_details.cached_tokens`.
 
 Use `--prefix-snapshot-batch-suffix` with `--retain-prefix-snapshot` to

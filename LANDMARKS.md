@@ -40146,3 +40146,20 @@ Refresh after source/toolchain/device/model/workload changes.
   `/opt/mldata_ssd/cogni-ml/inkling-2-mini/inkling2-native-tool-http-20261130.6dVr68ut/REPORT.md`.
   Refresh on changes to model framing, serving serialization or client tool
   parsing. See `docs/inkling2-serving.md` for the request and response scope.
+
+## Inkling 2 retained QBit continuation growth
+
+- Select the reuse cursor with the committed token prefix before resizing
+  the global cache. The seal and matching lookback image survive growth
+  because their saved buffers are sliding rings and convolution histories.
+  Partial migration requires a request reset and archive reload.
+- On the release IQ4_NL model, the eight-request session fixture exposed
+  a capacity crossing on request 7 at 3,412 required rows. The cache cursor
+  advanced from 1,244 to 2,187 on the same serialized prompt. The 2,112 extra
+  reserved FP16 rows added 66 MiB of logical KV capacity on Mini.
+- The one-row crossing, branch replay and injected failure were checked
+  with Metal API and Shader Validation. The short-copy control failed the
+  bitwise oracle. The archive contains commands, logs and HTTP evidence at
+  `/opt/mldata_ssd/cogni-ml/inkling-2-mini/qbit-retained-growth-20261202.DpjjMD/REPORT.md`.
+  Refresh on changes to the packed layout, checkpoint backing, or commit
+  cursor rules.

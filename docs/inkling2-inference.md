@@ -399,10 +399,13 @@ or extend the exact committed token prefix in place. The reported cached count
 includes the committed continuation when reused. Emitted tokens that have
 yet to be forwarded must still be supplied as part of the new prompt.
 The worker reserves at least 512 continuation rows when context allows and
-enforces the requested output budget on each request. A miss or failed execution
-causes the next matching request to reload from disk. A request exceeding the
-reserve reloads during that request. The worker keeps the verified in-memory
-image through file changes until eviction. Restart it when replacing an archive.
+enforces the requested output budget on each request. If a matching request
+exceeds the reserve, the worker grows it geometrically within the context,
+copying committed global KV one visit at a time. Retained checkpoints at or
+before the reused position remain available. An unrelated request or failed
+execution causes the next matching request to reload from disk. The worker
+keeps the verified in-memory image through file changes until eviction.
+Restart it when replacing an archive.
 
 ### Experimental prompt-prefix snapshots
 

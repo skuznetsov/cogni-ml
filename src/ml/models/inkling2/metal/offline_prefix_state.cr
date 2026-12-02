@@ -48,7 +48,7 @@ module ML::GGUF
       validate_offline_prefix_attention!(position, restore: false)
       raise ArgumentError.new("Inkling 2 sliding visit cannot own a packed global cache") if @sliding
       cache = @cold_p4 || raise ArgumentError.new("Inkling 2 global visit has no sealed packed cache")
-      committed_bytes = offline_prefix_committed_bytes(cache)
+      committed_bytes = cache.committed_bytes
       expected_cold_bytes = (position - Inkling2ColdP4Cache::HOT_ROWS).to_i64 *
                             @config.n_head_kv * Inkling2ColdP4Codec::ROW_BYTES
       unless cache.attached? && cache.gqa3? && !cache.reconstructed_f32? && cache.prefix_end == position &&
@@ -82,6 +82,31 @@ module ML::GGUF
       cache.attach(true)
     end
 
+    def grow_offline_prefix_cache(position : Int32, limit : Int32) : Nil
+      validate_offline_prefix_attention!(position, restore: false)
+      cache = @cold_p4 || raise ArgumentError.new("Inkling 2 global visit has no retained packed cache")
+      unless !@sliding && cache.attached? && cache.gqa3? && !cache.reconstructed_f32? &&
+             cache.prefix_end <= position <= cache.limit && cache.limit < limit &&
+             @k_cache.try(&.same?(cache.keys)) && @v_cache.try(&.same?(cache.values)) &&
+             cache.keys.valid? && cache.values.valid?
+        raise ArgumentError.new("Inkling 2 global visit has no growable retained packed cache")
+      end
+
+      committed = cache.committed_bytes(position)
+      unless committed.in?(1_i64..Math.min(cache.keys.size, cache.values.size)) && committed <= Int32::MAX
+        raise ArgumentError.new("Inkling 2 packed cache growth exceeds the Metal blit size limit")
+      end
+      replacement = prepare_offline_prefix_cache(cache.prefix_end, limit)
+      bytes = committed.to_i32
+      ML::Metal::Dispatch.execute_blit do |encoder|
+        encoder.copy_buffer(cache.keys, 0, replacement.keys, 0, bytes)
+        encoder.copy_buffer(cache.values, 0, replacement.values, 0, bytes)
+      end
+      install_offline_prefix_cache(replacement, cache.prefix_end, limit)
+    ensure
+      replacement.try(&.close)
+    end
+
     # Sliding rings are mutable snapshot state. Reuse a correctly sized ring
     # when possible; otherwise return a fresh pair owned by the restore stage.
     def offline_prefix_sliding_pair(position : Int32, *, restore : Bool) : { {ML::MetalBuffer, ML::MetalBuffer}, Bool }
@@ -110,10 +135,6 @@ module ML::GGUF
         raise ArgumentError.new("Inkling 2 staged sliding ring has the wrong shape")
       end
       install_prepared_cold_global_kv(@physical_cache_capacity, pair)
-    end
-
-    private def offline_prefix_committed_bytes(cache : Inkling2ColdP4Cache) : Int64
-      cache.cold_bytes + Inkling2ColdP4Cache::HOT_ROWS.to_i64 * @kv_width * sizeof(UInt16)
     end
 
     private def validate_offline_prefix_attention!(position : Int32, *, restore : Bool) : Nil
@@ -168,6 +189,17 @@ module ML::GGUF
         # A divergent write can overwrite the global KV backing this image.
         clear_offline_suffix
         nil
+      end
+    end
+
+    def grow_offline_prefix(position : Int32, limit : Int32) : Nil
+      validate_offline_prefix_profile!(position)
+      # The saved images refer only to the sliding rings and convolution state.
+      # Replacing one global visit at a time bounds peak allocation. A failed
+      # request resets all visits before the engine can use them again.
+      @visits.each do |visit|
+        attention = visit.attention
+        attention.grow_offline_prefix_cache(position, limit) unless attention.sliding
       end
     end
 
@@ -271,7 +303,7 @@ module ML::GGUF
                 else
                   attention.offline_prefix_cache_for_snapshot(position)
                 end
-        committed = cache.cold_bytes + Inkling2ColdP4Cache::HOT_ROWS.to_i64 * attention.kv_width * sizeof(UInt16)
+        committed = cache.committed_bytes
         parts << {"visit_#{index}.packed_k", offline_prefix_byte_view(cache.keys, committed)}
         parts << {"visit_#{index}.packed_v", offline_prefix_byte_view(cache.values, committed)}
       end

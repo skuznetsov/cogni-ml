@@ -92,6 +92,10 @@ module ML::GGUF
       @attached
     end
 
+    def committed_bytes(position : Int32 = @prefix_end) : Int64
+      @cold_bytes + (position - @cold_rows).to_i64 * @kv_width * sizeof(UInt16)
+    end
+
     def reconstructed_f32? : Bool
       @reconstructed_f32
     end

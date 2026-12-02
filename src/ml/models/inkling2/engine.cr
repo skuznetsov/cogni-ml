@@ -513,7 +513,7 @@ module ML::GGUF
                                          tokens : Array(Int32), limit : Int32, dspark : Bool) : {Array(Float32), Int32}
         end_position = tokens.size + limit
         start = snapshot.rows
-        if !@failed && (continuation = @offline_prefix_continuation) && end_position <= continuation.capacity &&
+        if !@failed && (continuation = @offline_prefix_continuation) &&
            @position == start + continuation.ids.size
           # Only successful forwards enter this tape. The most recently emitted
           # token may still be pending at a stop, at EOS, or at the limit.
@@ -531,6 +531,12 @@ module ML::GGUF
           else
             logits = backend.restore_retained_offline_prefix
             continuation.ids.clear
+          end
+          if end_position > continuation.capacity
+            extra = Math.min(continuation.capacity - snapshot.rows, @max_seq - continuation.capacity)
+            capacity = Math.max(end_position, continuation.capacity + extra)
+            backend.grow_offline_prefix(start, capacity)
+            @offline_prefix_continuation = OfflinePrefixContinuation.new(capacity, continuation.ids)
           end
         else
           reset(dspark)

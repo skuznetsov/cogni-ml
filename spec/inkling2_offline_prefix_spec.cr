@@ -176,9 +176,10 @@ require "../src/ml/models/inkling2/engine"
           cached.should eq(checkpoint)
           live_decode = engine.forward(907).not_nil!
 
-          # B diverges after the checkpoint and asks for a shorter lookback
-          # position. The existing checkpoint must also serve the return to A.
-          branch_b, cached = engine.prefill_request(prompt_b, completion_tokens: 8)
+          # B exceeds the warm reserve by one row and diverges after the
+          # checkpoint. The checkpoint must serve both B and the return to A.
+          budget_b = shared.size + 8 + 512 + 1 - prompt_b.size
+          branch_b, cached = engine.prefill_request(prompt_b, completion_tokens: budget_b)
           cached.should eq(checkpoint)
           engine.position.should eq(prompt_b.size)
           restored_a, cached = engine.prefill_request(prompt_a, completion_tokens: 8)
@@ -308,8 +309,8 @@ require "../src/ml/models/inkling2/engine"
           cached.should eq(prefix.size)
           inkling2_offline_prefix_bits(recovered).should eq(inkling2_offline_prefix_bits(expected_prefix))
 
-          # Keep the verified image and prove that both warm paths can run
-          # when the disk payload is no longer valid.
+          # Keep the verified image. Growing an append must still work when
+          # the disk payload is no longer valid.
           reader.load_prefix_snapshot(archive, retain: true)
           actual_a, cached = reader.prefill_request(prefix + suffix_a, completion_tokens: requested)
           cached.should eq(prefix.size)
@@ -318,7 +319,9 @@ require "../src/ml/models/inkling2/engine"
 
           reader.forward(continuation[0], logits: false)
           committed = reader.position
-          actual, cached = reader.prefill_request(prefix + suffix_a + continuation.first(2), completion_tokens: requested)
+          extended = prefix + suffix_a + continuation.first(2)
+          budget = prefix.size + 512 + 1 - extended.size
+          actual, cached = reader.prefill_request(extended, completion_tokens: budget)
           cached.should eq(committed)
           reader.position.should eq(committed + 1)
           inkling2_offline_prefix_bits(actual).should eq(expected_continuation[1])
@@ -336,17 +339,12 @@ require "../src/ml/models/inkling2/engine"
           actual_prefix, _ = reader.prefill_request(prefix, completion_tokens: 1)
           inkling2_offline_prefix_bits(actual_prefix).should eq(inkling2_offline_prefix_bits(expected_prefix))
 
-          # A capacity miss must use the checked disk path. After recovery,
-          # an ordinary unrelated request must evict the retained lineage.
-          expect_raises(ArgumentError, /checksum mismatch/) do
-            reader.prefill_request(prefix, completion_tokens: 513)
-          end
-          expect_raises(Exception, /must be reset/) { reader.forward(0, logits: false) }
-          inkling2_offline_prefix_write_last_byte(state_path, original_byte)
-          recovered, _ = reader.prefill_request(prefix, completion_tokens: requested)
-          inkling2_offline_prefix_bits(recovered).should eq(inkling2_offline_prefix_bits(expected_prefix))
+          # A request ending at the seal can also grow the retained cache.
+          actual_prefix, cached = reader.prefill_request(prefix, completion_tokens: 1_025)
+          cached.should eq(prefix.size)
+          inkling2_offline_prefix_bits(actual_prefix).should eq(inkling2_offline_prefix_bits(expected_prefix))
 
-          inkling2_offline_prefix_write_last_byte(state_path, original_byte ^ 1_u8)
+          # Eviction forces the next matching request to validate the archive.
           _, short_hit = reader.prefill_request(inkling2_offline_prefix_tokens(32, 17), completion_tokens: 2)
           short_hit.should be_nil
           expect_raises(ArgumentError, /checksum mismatch/) do
