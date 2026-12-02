@@ -142,13 +142,17 @@ module ML::GGUF
     end
 
     protected def self.model_digest(gguf : GGUFFile) : String
-      data, size = gguf.mmap_region || raise ArgumentError.new("Inkling 2 snapshots require a mapped GGUF")
-      Digest::SHA256.hexdigest do |digest|
-        offset = 0_u64
-        while offset < size
-          count = Math.min(DIGEST_CHUNK_BYTES.to_u64, size - offset).to_i32
-          digest.update(Bytes.new(data + offset, count, read_only: true))
-          offset += count.to_u64
+      gguf.with_mapped_file_reader do |reader, size|
+        buffer = Bytes.new(DIGEST_CHUNK_BYTES)
+        Digest::SHA256.hexdigest do |digest|
+          remaining = size
+          while remaining > 0
+            count = Math.min(buffer.size, remaining).to_i32
+            chunk = buffer[0, count]
+            reader.read_fully(chunk)
+            digest.update(chunk)
+            remaining -= count
+          end
         end
       end
     end

@@ -189,6 +189,19 @@ module ML::GGUF
       end
     end
 
+    # Read the mapped file through its open descriptor without faulting in the mapping.
+    def with_mapped_file_reader(&block : IO, Int64 -> T) : T forall T
+      raise ArgumentError.new("GGUF file is not mapped") unless @mmap
+
+      size = @mmap_size.to_i64
+      raise IO::Error.new("GGUF file size changed after mapping") unless @io.size == size
+      @io.read_at(0_i64, size) do |reader|
+        result = block.call(reader, size)
+        raise IO::Error.new("GGUF file size changed during read") unless @io.size == size
+        result
+      end
+    end
+
     private def tensor_bytes(info : TensorInfo) : Bytes
       offset = data_offset + info.offset.to_i64
       size = info.data_bytes.to_i32
@@ -203,7 +216,7 @@ module ML::GGUF
     end
 
     private def setup_mmap
-      @mmap_size = File.size(@path).to_u64
+      @mmap_size = @io.size.to_u64
       ptr = LibC.mmap(
         Pointer(Void).null,
         @mmap_size,

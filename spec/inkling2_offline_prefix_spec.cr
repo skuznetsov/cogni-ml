@@ -5,6 +5,12 @@ require "../src/ml/models/inkling2/engine"
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   private alias Inkling2OfflinePrefixEngine = ML::GGUF::Inkling2Engine
 
+  class ML::GGUF::Inkling2OfflinePrefix
+    def self.spec_model_digest(gguf : GGUFFile) : String
+      model_digest(gguf)
+    end
+  end
+
   private def inkling2_offline_prefix_tokens(size : Int32, salt : Int32 = 0) : Array(Int32)
     Array(Int32).new(size) { |i| 256 + ((i * 79 + salt * 113) % 8192) }
   end
@@ -35,6 +41,46 @@ require "../src/ml/models/inkling2/engine"
   end
 
   describe "Inkling 2 offline QBit P4 prefix snapshots" do
+    it "fingerprints every byte of the opened GGUF after a path replacement" do
+      contents = Bytes.new(8 * 1024 * 1024 + 19)
+      "GGUF\x03".to_slice.copy_to(contents)
+      contents[-1] = 42_u8
+      expected = Digest::SHA256.hexdigest(contents)
+      original = File.tempfile("inkling2-gguf", ".gguf") { |file| file.write(contents) }
+
+      gguf = ML::GGUF::GGUFFile.new(original.path)
+      ML::GGUF::Inkling2OfflinePrefix.spec_model_digest(gguf).should eq(expected)
+
+      contents[-1] = 43_u8
+      replacement_hash = Digest::SHA256.hexdigest(contents)
+      replacement = File.tempfile("inkling2-replacement", ".gguf") { |file| file.write(contents) }
+      File.rename(replacement.path, original.path)
+      ML::GGUF::Inkling2OfflinePrefix.spec_model_digest(gguf).should eq(expected)
+
+      fresh = ML::GGUF::GGUFFile.new(original.path)
+      ML::GGUF::Inkling2OfflinePrefix.spec_model_digest(fresh).should eq(replacement_hash)
+    ensure
+      fresh.try &.close
+      gguf.try &.close
+      File.delete?(replacement.path) if replacement
+      File.delete?(original.path) if original
+    end
+
+    it "rejects a GGUF that changed size since mapping" do
+      file = File.tempfile("inkling2-resized", ".gguf") do |fixture|
+        fixture.write("GGUF\x03\x00\x00\x00".to_slice)
+        fixture.write(Bytes.new(16))
+      end
+      gguf = ML::GGUF::GGUFFile.new(file.path)
+      File.open(file.path, "ab") { |append| append.write_byte(1_u8) }
+      expect_raises(IO::Error, /GGUF file size changed/) do
+        ML::GGUF::Inkling2OfflinePrefix.spec_model_digest(gguf)
+      end
+    ensure
+      gguf.try &.close
+      File.delete?(file.path) if file
+    end
+
     if model = ENV["INKLING2_QBIT_P4_TEST_MODEL"]?
       it "reuses a matching suffix checkpoint and discards it before a divergent write" do
         max_seq = 4_096
