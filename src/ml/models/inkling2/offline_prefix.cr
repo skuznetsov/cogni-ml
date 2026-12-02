@@ -35,8 +35,8 @@ module ML::GGUF
       if (lookback = @suffix_lookback) && (!@retain || lookback <= 0)
         raise ArgumentError.new("Inkling 2 suffix lookback requires retention and a positive token count")
       end
-      if @batch_suffix && (!@retain || @suffix_lookback)
-        raise ArgumentError.new("Inkling 2 batched suffix prefill requires retention with lookback disabled")
+      if @batch_suffix && !@retain
+        raise ArgumentError.new("Inkling 2 batched suffix prefill requires retention")
       end
       @payload_path = File.join(path, "state.bin")
       @manifest = File.open(File.join(path, "manifest.json"), "rb") do |file|

@@ -552,25 +552,33 @@ module ML::GGUF
         @cold_p4_limit = end_position
         return {logits.not_nil!, start} if tokens.size == start
 
-        if snapshot.batch_suffix?
+        checkpoint = snapshot.suffix_lookback.try { |lookback| tokens.size - lookback }
+        if checkpoint && checkpoint > snapshot.rows && @position <= checkpoint
+          advance_offline_suffix(backend, tokens, checkpoint, batch: snapshot.batch_suffix?, with_logits: false)
+          backend.checkpoint_offline_suffix(@position)
+        end
+        logits = advance_offline_suffix(backend, tokens, tokens.size, batch: snapshot.batch_suffix?, with_logits: true)
+        {logits.not_nil!, start}
+      end
+
+      private def advance_offline_suffix(backend : Inkling2Resident, tokens : Array(Int32), target : Int32,
+                                         *, batch : Bool, with_logits : Bool) : Array(Float32)?
+        logits = nil
+        if batch
           tile_rows = Math.min(Inkling2ResidentAttention::MAX_COLD_SUFFIX_ROWS, backend.offline_prefix_tile)
-          while (rows = Math.min(tile_rows, tokens.size - @position)) >= Inkling2ResidentAttention::MIN_COLD_SUFFIX_ROWS
+          while (rows = Math.min(tile_rows, target - @position)) >= Inkling2ResidentAttention::MIN_COLD_SUFFIX_ROWS
             tile = tokens[@position, rows]
-            with_logits = @position + rows == tokens.size
-            logits = backend.prefill_cold_suffix_tile(tile, @position, with_logits: with_logits)
+            logits = backend.prefill_cold_suffix_tile(tile, @position, with_logits: with_logits && @position + rows == target)
             # Publish the cursor and tape only after the command completes.
             @position += rows
             @offline_prefix_continuation.try(&.ids.concat(tile))
-            return {logits.not_nil!, start} if with_logits
           end
         end
 
-        checkpoint = snapshot.suffix_lookback.try { |lookback| tokens.size - lookback }
-        (@position...tokens.size - 1).each do |index|
-          forward(tokens[index], logits: false)
-          backend.checkpoint_offline_suffix(@position) if @position == checkpoint
+        while @position < target
+          logits = forward(tokens[@position], logits: with_logits && @position + 1 == target)
         end
-        {forward(tokens.last).not_nil!, start}
+        logits
       end
     {% end %}
 

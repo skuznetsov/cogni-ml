@@ -154,6 +154,7 @@ module ML::GGUF
     end
 
     def checkpoint_offline_suffix(position : Int32) : Nil
+      return if @offline_suffix.try(&.position) == position
       clear_offline_suffix
       @offline_suffix = copy_prefix_snapshot(position, nil, @retained_offline_prefix.not_nil!.buffers)
     end

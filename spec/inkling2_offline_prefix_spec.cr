@@ -110,9 +110,6 @@ require "../src/ml/models/inkling2/engine"
           expect_raises(ArgumentError, /batched suffix prefill requires retention/) do
             engine.load_prefix_snapshot(archive, batch_suffix: true)
           end
-          expect_raises(ArgumentError, /lookback disabled/) do
-            engine.load_prefix_snapshot(archive, retain: true, suffix_lookback: 64, batch_suffix: true)
-          end
           prefix = inkling2_offline_prefix_tokens(2 * engine.weights.config.sliding_window - 6)
           engine.save_prefix_snapshot(archive, prefix)
           short = inkling2_offline_prefix_tokens(4, 3)
@@ -145,6 +142,73 @@ require "../src/ml/models/inkling2/engine"
           engine.forward(701, logits: false)
           replay_extended = engine.forward(702).not_nil!
           inkling2_offline_prefix_bits(replay_extended).should eq(inkling2_offline_prefix_bits(extended))
+        ensure
+          engine.close
+          FileUtils.rm_rf(archive) if Dir.exists?(archive)
+        end
+      end
+
+      it "batches across a lookback checkpoint and restores only matching branches" do
+        archive = File.tempname("inkling2-offline-batched-lookback")
+        engine = Inkling2OfflinePrefixEngine.new(model, 4_096, metal: true, fast_prefill: true,
+          kv_cache: ML::GGUF::Inkling2KVCache::QbitP4, prefill_tile: 128)
+
+        begin
+          prefix = inkling2_offline_prefix_tokens(2 * engine.weights.config.sliding_window - 6)
+          shared = prefix + inkling2_offline_prefix_tokens(69, 3)
+          prompt_a = shared + inkling2_offline_prefix_tokens(64, 5)
+          prompt_b = shared + inkling2_offline_prefix_tokens(19, 11)
+          earlier = inkling2_offline_prefix_tokens(70, 17)
+          checkpoint = shared.size
+          engine.save_prefix_snapshot(archive, prefix)
+          engine.load_prefix_snapshot(archive, retain: true, suffix_lookback: 64, batch_suffix: true)
+
+          cold_a, cached = engine.prefill_request(prompt_a, completion_tokens: 8)
+          cached.should eq(prefix.size)
+          engine.position.should eq(prompt_a.size)
+
+          # The live cursor already equals the new checkpoint when A extends
+          # this request. The old checkpoint is 64 rows further back.
+          engine.reset
+          _, cached = engine.prefill_request(shared, completion_tokens: 8)
+          cached.should eq(prefix.size)
+          live_a, cached = engine.prefill_request(prompt_a, completion_tokens: 8)
+          cached.should eq(checkpoint)
+          live_decode = engine.forward(907).not_nil!
+
+          # B diverges after the checkpoint and asks for a shorter lookback
+          # position. The existing checkpoint must also serve the return to A.
+          branch_b, cached = engine.prefill_request(prompt_b, completion_tokens: 8)
+          cached.should eq(checkpoint)
+          engine.position.should eq(prompt_b.size)
+          restored_a, cached = engine.prefill_request(prompt_a, completion_tokens: 8)
+          cached.should eq(checkpoint)
+          inkling2_offline_prefix_bits(restored_a).should eq(inkling2_offline_prefix_bits(live_a))
+          inkling2_offline_prefix_bits(engine.forward(907).not_nil!).should eq(inkling2_offline_prefix_bits(live_decode))
+          restored_b, cached = engine.prefill_request(prompt_b, completion_tokens: 8)
+          cached.should eq(checkpoint)
+          inkling2_offline_prefix_bits(restored_b).should eq(inkling2_offline_prefix_bits(branch_b))
+
+          # Restore the sealed prefix and overwrite the global rows before
+          # the checkpoint. A long enough matching tape on the new branch
+          # would admit a stale checkpoint if the divergent write kept it.
+          _, cached = engine.prefill_request(prefix + earlier.first(64), completion_tokens: 8)
+          cached.should eq(prefix.size)
+          earlier[64..].each { |token| engine.forward(token, logits: false) }
+          _, cached = engine.prefill_request(prefix + earlier, completion_tokens: 8)
+          cached.should eq(prefix.size)
+          rebuilt_a, cached = engine.prefill_request(prompt_a, completion_tokens: 8)
+          cached.should eq(prefix.size)
+          engine.position.should eq(prompt_a.size)
+          inkling2_offline_prefix_bits(rebuilt_a).should eq(inkling2_offline_prefix_bits(cold_a))
+
+          # Match the two batch segments without using the lookback path.
+          engine.reset
+          engine.load_prefix_snapshot(archive, retain: true, batch_suffix: true)
+          engine.prefill_request(shared, completion_tokens: 8)
+          split_a, cached = engine.prefill_request(prompt_a, completion_tokens: 8)
+          cached.should eq(checkpoint)
+          inkling2_offline_prefix_bits(split_a).should eq(inkling2_offline_prefix_bits(cold_a))
         ensure
           engine.close
           FileUtils.rm_rf(archive) if Dir.exists?(archive)

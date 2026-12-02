@@ -77,13 +77,8 @@ begin
       raise ArgumentError.new("--prefix-snapshot-lookback requires --retain-prefix-snapshot and a positive token count")
     end
   end
-  if batch_prefix_suffix
-    unless retain_prefix_snapshot
-      raise ArgumentError.new("--prefix-snapshot-batch-suffix requires --retain-prefix-snapshot")
-    end
-    if prefix_snapshot_lookback
-      raise ArgumentError.new("--prefix-snapshot-batch-suffix cannot be combined with --prefix-snapshot-lookback")
-    end
+  if batch_prefix_suffix && !retain_prefix_snapshot
+    raise ArgumentError.new("--prefix-snapshot-batch-suffix requires --retain-prefix-snapshot")
   end
   engine = ML::GGUF::Inkling2Engine.new(path, context, metal: use_metal,
     fast_prefill: profile == "fast", greedy_verifier: ngram, dspark_path: dspark_path,

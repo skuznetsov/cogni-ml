@@ -63,8 +63,8 @@ Use `--prefix-snapshot-batch-suffix` with `--retain-prefix-snapshot` to
 prefill the uncached prompt suffix in tiles of up to 64 tokens. Suffix tiles
 shorter than five tokens use the default scalar path. Batched prefill can
 change the logits and generated token sequence. Decode remains scalar with
-either setting. Run with only one of `--prefix-snapshot-batch-suffix` and
-`--prefix-snapshot-lookback`.
+either setting. Combine it with `--prefix-snapshot-lookback 64` to split the
+suffix at the checkpoint and apply the same tile rule on both sides.
 
 Requests that omit `temperature` use the same greedy path as `temperature=0`.
 On three-pass Metal, this path uses GPU top-1. With FP32 or FP16 KV, it
