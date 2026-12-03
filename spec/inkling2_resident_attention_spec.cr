@@ -548,6 +548,44 @@ require "../src/ml/gguf/inkling2_resident_math"
         end
       end
 
+      it "uses shared GQA Flash for full mid-context spans and keeps short tails on causal Flash" do
+        span = 512_i32
+        start = 16_384_i32 - span
+        tail = 36_i32
+        max_seq = start + span + tail
+        config = resident_test_config(sliding: false, n_head: 3_i32, n_head_kv: 1_i32,
+          head_dim: 128_i32, rel_dim: 16_i32, window: 1_024_i32, max_seq: max_seq)
+        weights = resident_attention_weights(config)
+        matmul = ML::GGUF::Inkling2CPUMatmul.new
+        pattern = resident_projected_rows(weights, matmul, resident_inputs(config, 23_i32))
+        projected = Array(ResidentProjectedRow).new(max_seq) { |row| pattern[row % pattern.size] }
+        attention = resident_new_attention(config, false, max_seq, rollback_rows: tail,
+          prefill_mode: ML::GGUF::Inkling2ResidentAttention::PrefillMode::Fast,
+          kv_storage: ML::GGUF::Inkling2ResidentAttention::KVStorage::F16)
+        bulk = "inkling2_flash_f16_vec_gqa3_f16"
+        stock = "inkling2_flash_f16_vec_f16"
+        begin
+          ML::Metal::PipelineCache.clear
+          (0...start).step(span) do |offset|
+            resident_run_tile(attention, offset, projected[offset, span], weights, config)
+          end
+          ML::Metal::PipelineCache.resident_spec_contains?(bulk).should be_false
+          expected = resident_run_tile(attention, start, projected[start, tail], weights, config)
+          attention.rewind(start)
+          actual = resident_run_tile(attention, start, projected[start, span], weights, config)
+          ML::Metal::PipelineCache.resident_spec_contains?(bulk).should be_true
+          resident_bits(actual.first(tail * config.n_head * config.head_dim)).should eq(resident_bits(expected))
+
+          ML::Metal::PipelineCache.clear
+          ending = start + span
+          resident_run_tile(attention, ending, projected[ending, tail], weights, config)
+          ML::Metal::PipelineCache.resident_spec_contains?(stock).should be_true
+          ML::Metal::PipelineCache.resident_spec_contains?(bulk).should be_false
+        ensure
+          attention.close
+        end
+      end
+
       it "uses causal Flash attention for short fast-prefill tails beyond the score cache" do
         start = 1_024_i32
         max_seq = start + 64

@@ -321,6 +321,11 @@ accumulation and convolution histories stay FP32. Each packed visit rounds
 its prepared K/V before any local attention read or cache write, including
 rows in a speculative block.
 
+Fast global Flash stages FP16 K/V once per group of three query heads
+on full 512-row spans whose last query sees 16,384 to 32,768 keys,
+inclusive. Prefill tails of 2 to 63 rows at these positions use causal
+Flash with a partial query tile.
+
 The storage check compares packed visits with FP32 visits rounded through
 half at the same point. It covers the 63/64-row Flash threshold, the commit
 between attention spans, cache growth, ring wrap, and block rewind followed
@@ -350,7 +355,7 @@ Sliding visits, the last 1,024 global prompt rows, and generated rows stay
 in FP16. By default, a cold QBit prompt longer than 32,768 tokens uses
 512-row prefill tiles. Global Flash processes each tile in spans of up to
 256 rows and stages K/V once for each group of three query heads. An
-explicit `--prefill-tile` selects the ordinary Flash path with that tile size.
+explicit `--prefill-tile` overrides this automatic long-prompt schedule.
 
 ### Offline QBit P4 prefix snapshots
 

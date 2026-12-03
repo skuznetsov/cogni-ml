@@ -452,6 +452,7 @@ module ML::GGUF
       private PREFILL_SCORE_LIMIT = 1024_i32
       private MAX_PREFILL_ATTENTION_ROWS = 512_i32
       private MAX_GLOBAL_BULK_ROWS = 256_i32
+      private MID_CONTEXT_GLOBAL_BULK_KEYS = 16_384..32_768
       private GLOBAL_ORDERED_PANEL_ROWS = 32_i32
       private GLOBAL_ORDERED_KEY_LIMIT  = PREFILL_SCORE_LIMIT * MAX_PREFILL_ATTENTION_ROWS // GLOBAL_ORDERED_PANEL_ROWS
       private PREFILL_THREADS = 128_i32
@@ -613,10 +614,11 @@ module ML::GGUF
         # Each span reads its local K/V directly. Commit it before the next
         # span reads that prefix from the cache. The row cap bounds ordered
         # attention scratch while the projections and convolutions stay wide.
-        global_bulk = long_qbit_prefill && !@sliding && @kv_storage.f16? && !@cold_p4 && !decode_block && @prefill_mode.fast?
+        bulk_compatible = !@sliding && @kv_storage.f16? && !@cold_p4 && !decode_block && @prefill_mode.fast?
+        bounded_bulk = long_qbit_prefill && bulk_compatible
         row_limit = if decode_block
                       rows
-                    elsif global_bulk
+                    elsif bounded_bulk
                       MAX_GLOBAL_BULK_ROWS
                     else
                       MAX_PREFILL_ATTENTION_ROWS
@@ -625,6 +627,8 @@ module ML::GGUF
         while row_offset < rows
           span_start = start + row_offset
           span_rows = Math.min(rows - row_offset, row_limit)
+          global_bulk = bounded_bulk || (bulk_compatible && span_rows == MAX_PREFILL_ATTENTION_ROWS &&
+                                        (span_start + span_rows).in?(MID_CONTEXT_GLOBAL_BULK_KEYS))
           kv_offset = row_offset.to_i64 * @kv_width * @kv_element_bytes
           span_key = keys.slice_bytes(kv_offset)
           span_value = values.slice_bytes(kv_offset)
