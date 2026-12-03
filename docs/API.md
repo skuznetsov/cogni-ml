@@ -279,23 +279,26 @@ the [DRAMA native frontier](drama3-native-frontier.md) and
 
 ## Model and media class map
 
-Model modules use explicit imports and do not share one universal load/generate
-interface. The class names below identify the useful family entrypoints;
-experimental helpers and private Metal kernels are intentionally left to the
-linked guides.
+Choose an entry point and import for your model family. Checkpoint names,
+weight formats, and first-run commands are in the v0.41.0 model inventory.
+[Models added since v0.40.0](releases/v0.41.0.md#models-added-since-v0400)
 
 | Family | Public entrypoint or classes | Scope and documentation |
 | --- | --- | --- |
-| Inkling2 | Import `ml/gguf/inkling2_engine` + `ml/gguf/inkling2_tokenizer`; `ML::GGUF::Inkling2Engine`, `Inkling2Tokenizer`, `Inkling2Weights` | Native Crystal causal inference path. See [inference](inkling2-inference.md) and [HTTP serving](inkling2-serving.md). |
-| Qwen3.5 | Import `ml/gguf/qwen35_engine_contract` + `ml/gguf/qwen35_native_runtime`; `ML::GGUF::Qwen35Engine`, `Qwen35NativeRuntime`; lower-level `Qwen35Weights`, `Qwen35CPU` module, `Qwen35Chat` module, `Qwen35Tokenizer` | Contract and runtime API are present; support and runtime constraints are model/checkpoint-specific. See [engine frontier](qwen35-engine-frontier.md) and [prompt/KV cache](qwen35-prompt-kv-cache.md). |
-| Gemma 4 | Imports `ml/gguf/gemma4_cpu`, `ml/gguf/gemma4_weights`, `ml/gguf/gemma4_chat`, `ml/gguf/gemma4_metal`; `ML::GGUF::Gemma4Weights` and the `Gemma4CPU`, `Gemma4Chat`, `Gemma4Metal` modules | CPU primitives and native Metal research routes. The energy-profile controller uses a separate llama.cpp server. [Layer-depth experiment](gemma4-layer-depth-experiment.md) · [Energy profiles](gemma4-energy-profiles.md) |
+| Inkling 2 | Imports `ml/gguf/inkling2_engine` and `ml/gguf/inkling2_tokenizer`. `ML::GGUF::Inkling2Engine`, `Inkling2Tokenizer`, and `Inkling2Weights`. | Native Crystal generation. Set `dspark_path:` on the engine to load the optional greedy draft checkpoint on compatible Metal profiles. [Inference](inkling2-inference.md) · [HTTP serving](inkling2-serving.md) · [DSpark requirements](inkling2-serving.md#greedy-decode-and-dspark) |
+| Qwen3.5 and Qwen3.8 | Imports `ml/gguf/qwen35_engine_contract` and `ml/gguf/qwen35_native_runtime`. `ML::GGUF::Qwen35Engine`, `Qwen35NativeRuntime`, `Qwen35Weights`, `Qwen35CPU`, `Qwen35Chat`, and `Qwen35Tokenizer`. | Native generation and prompt-state reuse for documented checkpoints. [Crystal example](#qwen35engine-contract) · [Engine and checkpoints](qwen35-engine-frontier.md) · [Prompt cache](qwen35-prompt-kv-cache.md) |
+| Qwen3.6 MTP | Import `ml/gguf/qwen35_mtp`. `ML::GGUF::Qwen35MTPWeights`, `Qwen35GGUFMTPWeights`, and `Qwen35MTP`. | Experimental MTP weight loaders and draft primitives. [Checkpoint and benchmark matrix](../README.md#benchmark-against-llamacpp) |
+| Gemma 4 12B IT | Imports `ml/gguf/gemma4_cpu`, `ml/gguf/gemma4_weights`, `ml/gguf/gemma4_chat`, and `ml/gguf/gemma4_metal`. `ML::GGUF::Gemma4Weights`, `Gemma4CPU`, `Gemma4Chat`, and `Gemma4Metal`. | CPU primitives and native Metal research routes. The energy-profile controller uses a separate llama.cpp server. [Layer-depth experiment](gemma4-layer-depth-experiment.md) · [Energy profiles](gemma4-energy-profiles.md) |
 | DRAMA 3 audio | Import `ml/audio/drama3/generator`; `ML::Audio::Drama3::Generator`. Resident route: `ml/audio/drama3/generator_resident`; `ML::Audio::Drama3::ResidentGenerator` | Standard and resident generation require family-specific weights and setup. Resident API is compile-time gated to macOS Metal with `-Ddrama3_metal`; it requires a prepared resident context and is an experimental route. See [native frontier](drama3-native-frontier.md), [Studio](drama3-studio.md), and `make drama3_studio`. |
 | Nomic embeddings | Import `ml/gguf/nomic_bert`; `ML::GGUF::NomicBertMoE` with F32 CPU or explicit Metal backend | GGUF embedding API; the native Metal route is documented in the [README](../README.md#native-metal-embeddings). |
 | llama.cpp | Import `ml/llm/llama`; `ML::LLM::Model`, `Context`, `Generator` | FFI inference through ABI-matched llama.cpp and ggml libraries; see [build and inference guide](LLM.md). |
-| Qwen3-VL | Imports `ml/gguf/qwen3vl_text_reference`, `ml/gguf/qwen3vl_text_weights`; `Qwen3VLTextReference`, `Qwen3VLTextWeights` | Text/reference building blocks only; this is not a complete native multimodal Qwen3-VL generator. See [reference source](../src/ml/models/qwen3vl/reference.cr). |
-| Qwen2.5-VL | Imports `ml/gguf/qwen25_vl_weights`, `ml/gguf/qwen25_vl_embedding`, `ml/gguf/qwen25_hy_nomas`; `Qwen25VLWeights`, `Qwen25VLEmbeddingPlan` | Weights, conditioning, and Metal prefix/embedding building blocks. [Hy-Nomas frontier](qwen25-hy-nomas-frontier.md) |
-| Qwen-Image 2.1 | Imports `ml/gguf/qwen_image21_gguf`, `ml/gguf/qwen_image21_weights`, `ml/gguf/qwen_image21_flow_match`, `ml/gguf/qwen_image21_transformer`; `QwenImage21GGUFInventory`, `QwenImage21Weights`, `QwenImage21FlowMatchSchedule` | The hybrid prototype combines a native GGUF denoiser with a Python text encoder and VAE. [Workflow](qwen-image21-gguf-frontier.md#text-to-image-prototype-2026-09-22) |
-| Video / Hy-Nomas / DCAE-V / PixelUMM / Wan | Import per component: `ml/video/hy_nomas_block`, `hy_nomas_euler`, `dcae_v_decoder`, `dcae_v_encoder`, `pixelumm_generation`, `wan_t5`, `metal_attention_mps`; examples: `HyNomasDualStreamBlock`, `HyNomasEulerPlan`, `DCAEVDecoderPlan`, `DCAEVEncoderMPSPlanSet`, `ML::Video::PixelUMMGeneration`, `WanT5MPSPlans`, `WanAttentionMPSPlan` | Composable building blocks and probes, not one supported end-to-end video API. See [Hy-Nomas generation](hy-nomas-generation-frontier.md), [DCAE-V decoder](dcae-v-decoder-frontier.md), [video timeline](video-director-timeline.md), [attention](video-attention-mps.md), and [T5](video-t5.md). |
+| Qwen3-VL-8B | Imports `ml/gguf/qwen3vl_text_reference` and `ml/gguf/qwen3vl_text_weights`. `ML::GGUF::Qwen3VLTextReference` and `Qwen3VLTextWeights`. | Text encoder reference and conditioning probes. [Reference source](../src/ml/models/qwen3vl/reference.cr) |
+| Qwen2.5-VL-7B-Instruct | Imports `ml/gguf/qwen25_vl_weights`, `ml/gguf/qwen25_vl_embedding`, and `ml/gguf/qwen25_hy_nomas`. `ML::GGUF::Qwen25VLWeights` and `Qwen25VLEmbeddingPlan`. | Weights and Metal text-prefix and embedding components for video conditioning. [Hy-Nomas conditioning](qwen25-hy-nomas-frontier.md) |
+| Qwen-Image 2.1 | Imports `ml/gguf/qwen_image21_weights`, `ml/gguf/qwen_image21_flow_match`, and `ml/gguf/qwen_image21_metal`. `ML::GGUF::QwenImage21Weights`, `QwenImage21LatentDenoiser`, and `QwenImage21MetalLayerStackBackend`. | The native DiT reads a prepared conditioning bundle and produces latents for the VAE. [Denoiser API and example](#qwen-image-21-denoiser) |
+| Hy-Nomas | Imports `ml/video/hy_nomas_block` and `ml/video/hy_nomas_euler`. `ML::Video::HyNomasDualStreamBlock` and `HyNomasEulerPlan`. | Distilled DiT blocks and solver for the bounded native video preview. [First preview and timeline](releases/v0.41.0.md#hy-nomas) · [Native generator source](../examples/hy_nomas_generate.cr) |
+| PixelUMM | Import `ml/video/pixelumm_generation`. `ML::Video::PixelUMMGeneration::Config` and `AssemblyPlan`. | Create decoder plans for Hy-Nomas latents using the prepared BF16 cache. [Prepared cache and decoder](hy-nomas-generation-frontier.md#first-completed-preview-2026-10-28) |
+| DCAE-V | Imports `ml/video/dcae_v_decoder` and `ml/video/dcae_v_encoder`. `ML::Video::DCAEVDecoderPlan` and `DCAEVEncoderMPSPlanSet`. | Encode and decode video latents in experimental Metal workflows. [Decoder and encoder probes](dcae-v-decoder-frontier.md) |
+| Wan2.2-S2V and UMT5 | Imports `ml/video/wan_t5` and `ml/video/metal_attention_mps`. `ML::Video::WanT5MPSPlans` and `WanAttentionMPSPlan`. | Text conditioning, attention, and reduced-geometry video probes. [T5 encoder](video-t5.md) · [Attention](video-attention-mps.md) · [Probe results](video-numerical-drift.md) |
 
 Use `require "ml/gguf/<family entrypoint>"` for the compatibility imports shown
 in source, or the model's direct `ml/models/...` source import when its guide
@@ -303,6 +306,16 @@ requires one. Native model paths can require a specific GGUF variant, external
 assets, macOS frameworks, bridge objects, or compile-time flags. The model
 guides and Makefile targets are authoritative for those requirements and for
 which routes have been exercised.
+
+### Qwen-Image 2.1 denoiser
+
+Load the DiT with `ML::GGUF::QwenImage21Weights.from_gguf`. Read the Python
+encoder's conditioning bundle with `QwenImage21ConditioningBundle` from
+`ml/gguf/qwen_image21_conditioning_bundle`. The native example constructs a
+`QwenImage21MetalLayerStackBackend`, calls `QwenImage21LatentDenoiser.run`,
+and writes a latent bundle for the Python VAE. When embedding this path, close
+the Metal backend before closing the model weights. [Crystal example](../scripts/qwen_image21_generate_latents.cr) ·
+[Package quickstart](releases/v0.41.0.md#qwen-image-21)
 
 ## Resource ownership
 

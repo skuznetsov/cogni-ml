@@ -5,7 +5,7 @@ Cogni-ML is a Crystal machine learning library with native Apple Silicon GPU acc
 - Start with the [Crystal usage guide](docs/USAGE.md) and [class and import reference](docs/API.md).
 - Run Inkling 2 Mini with the [OpenAI-compatible HTTP and SSE server](docs/inkling2-serving.md) or [native Crystal API](docs/inkling2-inference.md).
 - Load additional GGUF models with the [llama.cpp bindings](docs/LLM.md).
-- See the [v0.41.0 release notes](docs/releases/v0.41.0.md) for changes and migration examples.
+- Find release changes, migration examples, and the full model inventory in the [v0.41.0 release notes](docs/releases/v0.41.0.md).
 
 ## Highlights
 
@@ -84,26 +84,24 @@ NVIDIA board watts/joules and separate Fluke circuit measurements.
 
 ## Qwen-Image 2.1
 
-The local text-to-image package combines the official Qwen3-VL text encoder
-and VAE (currently through Python) with the native Metal GGUF denoiser. It is
-a hybrid prototype, not a fully native or standalone image engine. Setup,
-generation, pinned model revision, and verification boundaries are documented
-in [the Qwen-Image 2.1 frontier](docs/qwen-image21-gguf-frontier.md).
+The local text-to-image package runs the official Qwen3-VL text encoder and
+VAE through Python on CPU and the GGUF denoiser on native Metal. The first-run
+example shows how to prepare the pinned assets, build the denoiser, and
+generate a PNG from a text prompt. [First image](docs/releases/v0.41.0.md#qwen-image-21) ·
+[Package guide](docs/qwen-image21-gguf-frontier.md#local-package-frontier-2026-09-23)
 
-Qwen-Image 2.1 weights are governed by the
-[upstream Qwen Research License](https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE);
-consult it before redistribution or commercial use.
+The official Qwen-Image 2.1 components use the Qwen Research License.
+[License](https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE)
 
 ## DRAMA-3 Native Audio
 
-The initial native CPU path generates a mono 44.1 kHz WAV from a short text
-prompt using the pinned MLX-converted Q4 checkpoint. Build/run instructions,
-upstream intermediate comparisons, measured CPU limits, and licensing are in
-[the DRAMA-3 frontier](docs/drama3-native-frontier.md).
+The native CPU path generates a mono 44.1 kHz WAV from a short text prompt
+using the pinned MLX-converted Q4 checkpoint. [First WAV](docs/releases/v0.41.0.md#drama-3) ·
+[Native checkpoint and CLI](docs/drama3-native-frontier.md#native-use)
 
-[Local DRAMA Studio](docs/drama3-studio.md) adds a browser interface for native
-Metal generation, voice references, editable sessions, take history and
-WAV/MP3/Opus export (`make drama3_studio`).
+DRAMA Studio adds a browser interface for native Metal generation, voice
+references, editable sessions, take history, and WAV/MP3/Opus export.
+[Build and open Studio](docs/drama3-studio.md#build-and-run)
 
 ## Qwen 3.5 Native Metal
 
@@ -122,7 +120,9 @@ The native Qwen path targets `Qwen3.5-9B-Q4_K_M.gguf` on Apple Silicon. The code
   - n-gram/cache draft for repeated/generated-template text,
   - target-verifier chunks with row-batched top1 for larger accepted chunks.
 
-The 9B Q4_K_M path is the primary verified target. Experimental 27B paths include the Qwen 3.6 scale-up target and a guarded Qwen 3.8 Q4_K_M smoke on a specific GGUF. [Runtime and checkpoint coverage](docs/qwen35-engine-frontier.md)
+The 9B Q4_K_M path is the primary verified target. Qwen3.6-27B is used
+for experimental MTP and quantization probes. A specific Qwen3.8-27B Q4_K_M
+GGUF has a guarded native Metal generation path. [Runtime and checkpoint coverage](docs/qwen35-engine-frontier.md)
 
 ### Model Layout
 
@@ -1416,14 +1416,21 @@ minimum cosine 0.999978.
 | Model | Format | Status |
 |---|---|---|
 | `Inkling 2 Mini` | GGUF IQ4_NL | Native fixed three-pass inference with Metal or CPU and OpenAI-compatible serving. |
-| `TML-d24-varloop-research` | GGUF | Native variable-pass research and loop diagnostics. |
-| `Qwen3.5-9B` | GGUF Q4_K_M | Native Metal text generation path, active optimization target. |
+| `TML-d24-varloop-research` | GGUF IQ4_NL | Native variable-pass research and loop diagnostics. |
+| `Qwen3.5-9B` | GGUF Q4_K_M | Native Metal text generation with reusable prompt state. |
 | `Qwen3.5-0.8B` | GGUF Q8_0 | Native draft model path for speculative decode harnesses. |
-| `Qwen3.6-27B` | GGUF Q4_K_M target | Planned/experimental scale-up target. |
+| `Qwen3.6-27B` | GGUF Q4_K_M and MTP sidecars | Experimental multi-token prediction and quantization probes. |
 | `Qwen3.8-27B` | GGUF Q4_K_M | Experimental path for the specific checkpoint covered in the Qwen engine guide. |
+| `Gemma 4 12B IT` | GGUF Q4_K_M | Native CPU/Metal research probes and llama.cpp-based energy profiles. |
+| `Qwen-Image 2.1` | DiT GGUF and official model components | Text-to-image package with a native Metal denoiser. |
+| `DRAMA-3` | MLX-converted Q4 Safetensors | Native speech generation and local Metal Studio. |
+| `Hy-Nomas` | Distilled DiT and PixelUMM cache | Bounded native Metal video previews with prepared conditioning. |
 | `nomic-embed-text-v2-moe` | GGUF Q5_K_M | Native Metal embedding pipeline. |
 | BERT-like encoders | GGUF | Via `NomicBertMoE` when the architecture matches. |
 | Other Llama/Qwen/Mistral-style models | GGUF | Via llama.cpp bindings. |
+
+The release inventory covers draft weights, visual conditioning encoders, and
+video model components with their associated examples. [Model additions since v0.40.0](docs/releases/v0.41.0.md#models-added-since-v0400)
 
 ## Installation
 
@@ -1526,15 +1533,14 @@ vecs = model.embed_batch(["Hello", "World", "Crystal"])
 
 ## Hy-Nomas Video
 
-Hy-Nomas is an opt-in Apple Silicon Metal experiment. The native generator
-includes the Qwen2.5-VL prompt path, a distilled DiT, continuation state, and
-PixelUMM and DCAE-V probes. Build the generation entry points with
-`make hy_nomas_generate hy_nomas_sequence_generate`. Model weights are supplied
-separately. For a relocated or recovered PixelUMM cache, pass its absolute
-manifest path with `--decoder-cache` and its trusted SHA-256 with
-`--decoder-cache-sha`. See the [generation guide](docs/hy-nomas-generation-frontier.md),
-[block qualification](docs/hy-nomas-native-frontier.md), and
-[source notices](third_party/VIDEO_NOTICES.md).
+Hy-Nomas is an experimental text-conditioned video workflow for Apple Silicon.
+Compile a director timeline with the bundled project, then use the native Metal
+generator with prepared conditioning and the distilled DiT and PixelUMM
+weights to render a preview. The sequence generator uses segment continuation
+state and the draft workflow includes a Qwen2.5-VL reference stage for custom
+prompts. [First timeline and MP4](docs/releases/v0.41.0.md#hy-nomas) ·
+[Generation guide](docs/hy-nomas-generation-frontier.md) ·
+[Source notices](third_party/VIDEO_NOTICES.md)
 
 ## Metal Kernels
 
