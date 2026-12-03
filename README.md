@@ -1,15 +1,16 @@
 # Cogni-ML
 
-Crystal machine learning library with native Apple Silicon GPU acceleration.
+Cogni-ML is a Crystal machine learning library with native Apple Silicon GPU acceleration. It provides tensors, autograd, neural network layers, optimizers, model readers, and inference engines you can embed or run locally.
 
-Cogni-ML is currently two things:
-
-- A general Crystal ML toolkit: tensors, autograd, NN layers, optimizers, GGUF readers, and llama.cpp bindings.
-- A native Metal inference lab for GGUF models, with production-oriented work on `nomic-embed-text-v2-moe` embeddings and Qwen 3.5 text generation.
+- Start with the [Crystal usage guide](docs/USAGE.md) and [class and import reference](docs/API.md).
+- Run Inkling 2 Mini with the [OpenAI-compatible HTTP and SSE server](docs/inkling2-serving.md) or [native Crystal API](docs/inkling2-inference.md).
+- Load additional GGUF models with the [llama.cpp bindings](docs/LLM.md).
+- See the [v0.41.0 release notes](docs/releases/v0.41.0.md) for changes and migration examples.
 
 ## Highlights
 
 - Native Metal embedding pipeline for `nomic-embed-text-v2-moe`.
+- Native Inkling 2 Mini generation, with a 32K HTTP default and optional QBit P4 KV and persistent prefix snapshots.
 - Native Qwen 3.5 9B GGUF inference path for Apple Silicon Metal.
 - Q4_K/Q5_K/Q6_K/Q8_0 quantized matmul kernels.
 - Chunked Qwen 3.5 prefill, decode wave scheduling, prompt-state cache restore, and exact speculative decode harnesses.
@@ -40,18 +41,34 @@ src/ml/
   video/                   Native video model families
   serve/                   Model serving APIs and routes
 
-bin/                       Stable CLIs and compatibility forwarders
+bin/                       User-facing CLIs, probes, and compatibility forwarders
 benchmarks/<family>/       Standalone performance programs
 experiments/<family>/      Research probes and diagnostics
 ```
 
 ## Inkling 2
 
-Run the [native Inkling 2 text engine](docs/inkling2-inference.md) with the
-Mini or variable-loop research GGUF. Projections use Metal on Apple Silicon
-or the quantized CPU backend.
-Use the [OpenAI-compatible server](docs/inkling2-serving.md) to connect local
-clients to the three-pass Metal profile.
+On Apple Silicon, build the server and point it at an Inkling 2 Mini GGUF.
+It listens on `127.0.0.1:8080` with a 32,768-token context and selects FP16-all KV
+for the supported fast Metal profile by default.
+
+```sh
+make build/inkling2_serve
+./build/inkling2_serve --model ./Inkling-2-Mini-IQ4_NL.gguf
+```
+
+In another terminal, send a chat request to the local API.
+
+```sh
+curl --fail-with-body http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"inkling-2-mini","messages":[{"role":"user","content":"Reply with just the word READY."}],"reasoning_effort":"low","max_tokens":384}'
+```
+
+The serving guide covers the OpenAI Python client, SSE, native tool calls,
+authentication, and reusing a QBit P4 snapshot. The native engine guide covers
+the generation CLI, the CPU fallback, and the variable-loop research checkpoint.
+[Serving guide](docs/inkling2-serving.md) · [Inference guide](docs/inkling2-inference.md)
 
 ## Gemma 4 energy profiles
 
@@ -105,7 +122,7 @@ The native Qwen path targets `Qwen3.5-9B-Q4_K_M.gguf` on Apple Silicon. The code
   - n-gram/cache draft for repeated/generated-template text,
   - target-verifier chunks with row-batched top1 for larger accepted chunks.
 
-The 9B Q4_K_M path is the primary verified target. Qwen 3.6 27B is a scale-up target, but it should be treated as experimental until local correctness and performance runs are completed.
+The 9B Q4_K_M path is the primary verified target. Experimental 27B paths include the Qwen 3.6 scale-up target and a guarded Qwen 3.8 Q4_K_M smoke on a specific GGUF. [Runtime and checkpoint coverage](docs/qwen35-engine-frontier.md)
 
 ### Model Layout
 
@@ -118,7 +135,7 @@ The developer CLIs default to local LM Studio / llama.cpp-style paths:
 ~/SrcArchives/AI/llama.cpp/build/bin/llama-bench
 ```
 
-Most benchmark/probe CLIs also accept `--model`, `--target`, `--draft`, `--tokenizer-bin`, or environment overrides. `bin/qwen35_generate.cr` is intentionally a small demo and currently uses its constants at the top of the file.
+Most benchmark and probe CLIs accept `--model`, `--target`, `--draft`, or `--tokenizer-bin`. To run `bin/qwen35_generate.cr` with weights outside the default location, set `QWEN35_MODEL_PATH`. Set `LLAMA_TOKENIZE_BIN` when the reference tokenizer is outside its default location.
 
 ### Build Qwen CLIs
 
@@ -1398,9 +1415,12 @@ minimum cosine 0.999978.
 
 | Model | Format | Status |
 |---|---|---|
+| `Inkling 2 Mini` | GGUF IQ4_NL | Native fixed three-pass inference with Metal or CPU and OpenAI-compatible serving. |
+| `TML-d24-varloop-research` | GGUF | Native variable-pass research and loop diagnostics. |
 | `Qwen3.5-9B` | GGUF Q4_K_M | Native Metal text generation path, active optimization target. |
 | `Qwen3.5-0.8B` | GGUF Q8_0 | Native draft model path for speculative decode harnesses. |
 | `Qwen3.6-27B` | GGUF Q4_K_M target | Planned/experimental scale-up target. |
+| `Qwen3.8-27B` | GGUF Q4_K_M | Experimental path for the specific checkpoint covered in the Qwen engine guide. |
 | `nomic-embed-text-v2-moe` | GGUF Q5_K_M | Native Metal embedding pipeline. |
 | BERT-like encoders | GGUF | Via `NomicBertMoE` when the architecture matches. |
 | Other Llama/Qwen/Mistral-style models | GGUF | Via llama.cpp bindings. |
@@ -1412,7 +1432,7 @@ minimum cosine 0.999978.
 dependencies:
   cogni-ml:
     github: skuznetsov/cogni-ml
-    version: ~> 0.40.0
+    version: ~> 0.41.0
 ```
 
 ## Build And Test
@@ -1456,14 +1476,8 @@ a model by running `bash scripts/spec_watchdog_check.sh`.
 `COGNI_METAL_COMMAND_TIMEOUT_MS` controls the Metal watchdog for synchronous
 submissions through `commit_and_wait`, including submission and completion.
 
-llama.cpp helper targets:
-
-```sh
-make llama
-make llama_env
-```
-
-The Makefile searches common local, Homebrew, and system library locations for `libllama`. Override with `LLAMA_DIR`, `LLAMA_BUILD`, or `LLAMA_LIB_DIR` if needed.
+For llama.cpp, build shared libraries that match the Crystal FFI ABI and set
+`LLAMA_LIB_DIR` to their directory. [Build and link instructions](docs/LLM.md)
 
 ## Quick Start
 
@@ -1486,15 +1500,9 @@ opt.zero_grad
 
 ### LLM Inference Through llama.cpp
 
-```crystal
-require "ml/llm/llama"
-
-ML::LLM.init
-model = ML::LLM::Model.new("path/to/model.gguf")
-gen = ML::LLM::Generator.new(model)
-puts gen.ask("What is Crystal?", max_tokens: 100)
-ML::LLM.cleanup
-```
+Load a GGUF with `ML::LLM::Model` and generate text with `ML::LLM::Generator`.
+The guide shows how to select the llama.cpp ABI, set up a bounded context,
+stream output, and free native handles. [llama.cpp guide](docs/LLM.md)
 
 ### GGUF Embeddings
 

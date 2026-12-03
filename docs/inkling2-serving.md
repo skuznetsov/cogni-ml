@@ -1,112 +1,386 @@
 # Inkling 2 Mini serving
 
-## Run on Apple Silicon
+## Quick start
+
+Build the server with the path to a local Inkling 2 Mini IQ4_NL GGUF.
 
 ```sh
+MODEL=/path/to/Inkling-2-Mini-IQ4_NL.gguf
 make build/inkling2_serve
-./build/inkling2_serve --model /path/to/Inkling-2-Mini-IQ4_NL.gguf
+# Optional: set before launch to require a bearer token.
+# export COGNI_INKLING2_API_KEY=local-dev-key
+./build/inkling2_serve --model "$MODEL"
 ```
 
-Set the client's base URL to `http://127.0.0.1:8080/v1` and its model to
-`inkling-2-mini`. The server accepts any client key when
-`COGNI_INKLING2_API_KEY` is unset. Set that variable on the server and use the
-same bearer key in the client to enable authentication. Set the listen address,
-port, context, or advertised model ID with `--host`, `--port`, `--context`,
-and `--model-id`. The default context is 32,768 tokens, shared by prompt and
-output.
+The server listens on `127.0.0.1:8080` and advertises the model ID
+`inkling-2-mini`. The default context is 32,768 tokens, subject to
+the context supported by the GGUF. The server selects Metal on Apple Silicon
+unless it was built with `-Dcpu_only` or started with
+`--cpu`. Use `--host`, `--port`,
+`--context`, and `--model-id` to change the listener,
+context, or ID.
+
+Check model discovery from a second terminal.
+
+```sh
+curl -sS http://127.0.0.1:8080/v1/models
+```
+
+Use curl to stream a chat request.
+
+```sh
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "inkling-2-mini",
+    "messages": [{"role": "user", "content": "Reply with just the word READY."}],
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "seed": 17,
+    "reasoning_effort": "low",
+    "max_completion_tokens": 384,
+    "stream": true,
+    "stream_options": {"include_usage": true}
+  }'
+```
+
+The key is read when the server starts. If
+`COGNI_INKLING2_API_KEY` is unset, the server does not require
+authentication and accepts any client key. To enable authentication, uncomment
+the export in the launch example before starting the server, then add
+`-H "Authorization: Bearer $COGNI_INKLING2_API_KEY"` to curl
+requests.
+
+## OpenAI Python client
+
+The server implements an OpenAI-compatible subset of Chat Completions and
+Completions. Run `python3 -m pip install openai` in the client environment
+before trying this streaming example.
 
 ```python
+import os
+
 from openai import OpenAI
 
-client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="local")
+client = OpenAI(
+    base_url="http://127.0.0.1:8080/v1",
+    api_key=os.environ.get("COGNI_INKLING2_API_KEY", "local"),
+)
+
 with client.chat.completions.create(
     model="inkling-2-mini",
-    messages=[{"role": "user", "content": "What is the capital of France?"}],
-    reasoning_effort="none",
-    max_completion_tokens=256,
+    messages=[{"role": "user", "content": "Reply with just the word READY."}],
+    max_tokens=384,
+    temperature=0.6,
+    top_p=0.95,
+    seed=17,
+    extra_body={"reasoning_effort": "low"},
     stream=True,
+    stream_options={"include_usage": True},
 ) as stream:
     for chunk in stream:
         if chunk.choices:
             print(chunk.choices[0].delta.content or "", end="", flush=True)
+        elif chunk.usage:
+            print(f"\nCompletion tokens: {chunk.usage.completion_tokens}")
 ```
 
-## Defaults
+Use `client.chat.completions.create(..., stream=False)` for a
+non-streaming response and read
+`response.choices[0].message.content`. The example uses sampling;
+omitting temperature selects greedy generation.
 
-The generator and server select the fast prefill profile on the supported
-three-pass Metal layout. It uses 2,048-row outer tiles, vector Flash attention,
-FP32 MMA loop controllers, and grouped MoE with FP16 staging. Matrix
-accumulation stays FP32. The server uses `fp16-all` KV on the supported fast
-profile, which halves KV buffer size relative to FP32. CPU and ordered
-profiles use FP32 by default. For an explicit layout, pass `--kv-cache` or
-set `INKLING2_KV_CACHE`. The CLI option takes precedence. Half storage rounds
-K/V before attention and can change the output sequence. Use
-`--kv-cache fp32` to reproduce the previous fast-profile layout.
-See [FP16 KV storage](inkling2-inference.md#fp16-kv-storage).
+## HTTP surface
 
-For a long request without an archive, select `--kv-cache qbit-p4` to pack
-older global KV rows on the three-pass Metal fast profile. Packing applies
-above 1,024 prompt tokens when the completion budget is at least two tokens.
-The last 1,024 prompt rows stay in FP16. QBit P4 uses scalar decode. Use
-FP32 or FP16 KV with DSpark or `--prefix-cache-step`.
+| Method and path | Behavior |
+| --- | --- |
+| `GET /v1/models` | List the one loaded model. |
+| `GET /v1/models/{id}` | Return that model when the ID matches. |
+| `POST /v1/chat/completions` | Generate one assistant choice from chat messages. |
+| `POST /v1/completions` | Complete a string prompt or one array of token IDs. |
 
-### Offline prefix snapshots
+JSON is the default response. With `"stream": true`, the server
+returns Server-Sent Events, flushes each delta, sends a final finish-reason
+chunk, optionally sends a usage chunk, and terminates with
+`data: [DONE]`. For streamed usage, set
+`"stream_options": {"include_usage": true}`. The final usage event
+has an empty `choices` array. Non-streaming responses always
+include usage.
 
-`--prefix-snapshot DIR` selects QBit P4, retains the verified archive in
-memory, and checkpoints the suffix 64 tokens before the prompt end by
-default. Pass the snapshot's saved `--context` and `--prefill-tile` when
-they differ from the defaults. Requests reuse the checkpoint when committed
-token IDs match through it. The checkpoint uses about 164 MiB of extra GPU
-memory on Inkling 2 Mini. With lookback enabled, the worker initially reserves
-up to 512 extra continuation rows (16 MiB). Larger matching requests can
-grow that allocation within the context and keep the matching checkpoint.
-The server reports the restored position in
-`usage.prompt_tokens_details.cached_tokens`.
+Chat messages accept the roles `system`, `developer`,
+`user`, and `assistant`. Content may be a string or a
+non-empty array of text parts shaped as
+`{"type":"text","text":"..."}`. System and developer content use
+the model template system-message path. Tool-role messages and other roles are
+not accepted. Image, audio, and other multimodal message parts are not
+supported. The server emits one choice and handles one generation at a time;
+concurrent HTTP requests wait for the active generation.
 
-With retention, the server batches the remaining prompt on both sides of
-the checkpoint in tiles of up to 64 tokens. A tile shorter than five tokens
-uses scalar replay. Batched prefill can change the logits and generated
-token sequence. Use `--no-prefix-snapshot-batch-suffix` for scalar replay,
-`--prefix-snapshot-lookback 0` to skip the checkpoint, or
-`--no-retain-prefix-snapshot` to reload from disk on each hit.
-See [offline snapshot export and restore](inkling2-inference.md#offline-qbit-p4-prefix-snapshots).
+For chat requests, the tokenizer accepts
+`reasoning_effort` values `none`,
+`minimal`, `low`, `medium`,
+`high`, `xhigh`, and `max`. The default is
+`high`. Thinking-frame text is hidden from chat content, but its
+tokens count toward completion usage and the output limit. The model can emit
+thinking tokens even when effort is `none`.
 
-### Decode
+## Sampling, context, and finish reasons
 
-Requests that omit `temperature` use the same greedy path as `temperature=0`.
-On three-pass Metal, this path uses GPU top-1. With FP32 or FP16 KV, it
-verifies exact n-gram drafts when it finds a repeated continuation.
-The verifier commits the accepted prefix and falls back to scalar decode
-after a low-acceptance block. Use `--no-ngram` to force scalar greedy decode.
-A positive temperature uses full target logits with the requested `top_p`
-and optional seed.
+Each completion applies these defaults.
 
-### Native DSpark
+| Setting | Default | Notes |
+| --- | --- | --- |
+| `temperature` | `0` | Greedy target decode. Positive values sample from the full target logits. |
+| `top_p` | `1` | Nucleus sampling limit for positive temperature. |
+| `seed` | unset | Seeds the sampler when supplied. |
+| Chat output limit | up to 2,048 tokens | Capped by the remaining context. |
+| Text output limit | up to 256 tokens | Capped by the remaining context. |
 
-Pass `--dspark` to the server or the standalone generator to use the Inkling
-2 Mini DSpark checkpoint on fixed three-pass resident Metal.
+Temperature must be in `[0, 2]`; top-p must be in
+`[0, 1]`. Set both for sampled generation, for example
+`temperature=0.6` and `top_p=0.95`. The server accepts
+either `max_completion_tokens` or `max_tokens`, not both.
+An explicit limit must be positive and fit with the prompt in the allocated
+context. A request that exceeds the remaining context returns
+`context_length_exceeded`. Chat defaults to at most 2,048 output
+tokens; text completions default to at most 256.
+
+The supported finish reasons are `stop` for EOS or a stop string,
+`length` when the output limit is reached, and
+`tool_calls` when a complete native function call is returned.
+Up to four non-empty stop strings are accepted, each no longer than 256 UTF-8
+bytes. `logprobs=true` is unsupported. Non-zero presence or
+frequency penalties and JSON-schema response formats are unsupported;
+`response_format` only accepts `{"type":"text"}`.
+
+## Native function calls
+
+Inkling 2 can produce a native assistant function-call frame. The caller may
+describe its available functions and argument schema in a system or developer
+message, but the request API does not accept OpenAI `tools` or
+`functions` definitions and does not enforce a supplied schema. For
+example, pass a function contract as ordinary developer-message text:
+
+```json
+{
+  "role": "developer",
+  "content": "Available function: read_file. Arguments follow this JSON Schema: {\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"path\"],\"additionalProperties\":false}. When needed, emit one native function call named read_file with an args object that follows this schema."
+}
+```
+
+Send that message with the user request in `messages`. The model
+must still choose to emit a valid native call; the endpoint does not validate
+the schema. The accepted call frame is a closed assistant frame whose body is
+an `invoke_tool_json` object with a function `name` and
+object-valued `args`. The server exposes a valid frame using the
+usual Chat Completions response shape:
+
+```json
+{
+  "choices": [{
+    "index": 0,
+    "message": {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [{
+        "id": "call_chatcmpl-example_0",
+        "type": "function",
+        "function": {
+          "name": "read_file",
+          "arguments": "{\"path\":\"README.md\",\"limit\":20}"
+        }
+      }]
+    },
+    "finish_reason": "tool_calls"
+  }]
+}
+```
+
+Function names must contain 1–64 ASCII letters, digits, underscores, or
+hyphens. Arguments are returned as a JSON object encoded in the
+`function.arguments` string. The server does not execute functions:
+the client must validate arguments against its own schema and dispatch the
+call. With streaming, the server sends the complete indexed
+`delta.tool_calls` array in one event, then a finish-reason event
+with `tool_calls`. The argument string arrives in full.
+`tool_choice` and `function_call` only accept
+`"none"`, which suppresses structured calls. Standard tool-call
+history and the `tool` message role are outside the request
+contract. After dispatching a validated call, send a new request with the
+result as ordinary text in an accepted
+role such as `user` or `developer`.
+
+[`Handler#parse_messages`](../src/ml/serve/openai.cr#L476)
+admits the four documented roles, and
+[`Handler#parse_unsupported_options`](../src/ml/serve/openai.cr#L624) rejects
+non-empty API tool definitions.
+[`Inkling2ChatOutput#piece`](../src/ml/serve/inkling2_chat_output.cr#L32)
+and [`#record_tool_call`](../src/ml/serve/inkling2_chat_output.cr#L63)
+recognize a completed native frame.
+[`Inkling2Generation#run`](../src/ml/serve/inkling2.cr#L61) returns the call
+with the `tool_calls` finish reason. The handler serializes it in
+[`write_tool_calls`](../src/ml/serve/openai.cr#L320).
+
+## KV layouts and defaults
+
+The server prefill profile defaults to `fast`. On a supported
+three-pass resident Metal configuration, its automatic KV layout is
+`fp16-all`. Otherwise, automatic selection uses FP32 KV. QBit P4
+is not the server default. The standalone generator has a different default:
+FP32 KV. `--kv-cache` overrides
+`INKLING2_KV_CACHE`; accepted values are
+`fp32`, `fp16-global`, `fp16-all`, and
+`qbit-p4`. The documented FP16 layouts require the supported
+three-pass fast Metal profile. FP32 is the reference and broadest fallback.
+Unsupported explicit layouts fail during startup; the server does not silently
+replace QBit P4 with FP16. See
+[FP16 and QBit P4 storage](inkling2-inference.md#fp16-kv-storage).
+
+For QBit P4, pass `--kv-cache qbit-p4` or set
+`INKLING2_KV_CACHE=qbit-p4`. The layout packs global KV rows older
+than the most recent 1,024 prompt rows into four-bit storage. Sliding visits,
+the recent 1,024 global prompt rows, and generated rows stay in FP16. Packing
+is used when the prompt is longer than 1,024 tokens and the completion budget
+is at least two tokens. QBit P4 uses scalar decode; it disables automatic
+n-gram verification and cannot be combined with explicit n-gram verification,
+DSpark, or `--prefix-cache-step`. K/V rounding changes numerical
+results. To return to an uncompressed layout, use
+`--kv-cache fp16-all` on the supported fast profile or
+`--kv-cache fp32`.
+
+## Offline QBit P4 prefix snapshots
+
+An offline snapshot stores the model state at an exact prompt token prefix.
+Export requires Apple Silicon Metal, QBit P4, the fixed three-pass fast
+profile, more than 1,024 prompt tokens, room for two more rows, and a new
+destination directory. It is tied to the exact GGUF bytes, context, and
+prefill tile. Save and serve with the same model, context, and tile settings.
+For example, use the default 32,768-token server context and let both tools
+select their default fast tile:
+
+```sh
+MODEL=/path/to/Inkling-2-Mini-IQ4_NL.gguf
+python3 - <<'PY' > prefix-prompt.txt
+import random
+
+rng = random.Random(7)
+print(" ".join(f"{rng.getrandbits(32):08x}" for _ in range(2048)), end="")
+PY
+PREFIX=/path/to/new-prefix-archive
+
+make build/inkling2_generate
+make build/inkling2_serve
+./build/inkling2_generate --model "$MODEL" --context 32768 \
+  --kv-cache qbit-p4 --prompt "$(cat prefix-prompt.txt)" --tokens 0 \
+  --save-prefix-snapshot "$PREFIX"
+./build/inkling2_serve --model "$MODEL" --context 32768 \
+  --kv-cache qbit-p4 --prefix-snapshot "$PREFIX"
+```
+
+The deterministic prompt exceeds the 1,024-token export minimum. The
+generator encodes it as one user message with the default chat template.
+From a second terminal in the checkout, send the saved message and inspect
+the final usage event for the cache hit.
+
+```sh
+python3 - <<'PY' | curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" --data-binary @-
+import json
+from pathlib import Path
+
+print(json.dumps({
+    "model": "inkling-2-mini",
+    "messages": [{"role": "user", "content": Path("prefix-prompt.txt").read_text()}],
+    "max_completion_tokens": 8,
+    "stream": True,
+    "stream_options": {"include_usage": True},
+}))
+PY
+```
+
+For a multi-message conversation or custom reasoning effort, export the exact
+token IDs, including the template tokens, with
+`--token-ids-file`. Use the native tokenizer to compute those IDs before
+export. The snapshot writer refuses
+an existing destination. The manifest fingerprints the full GGUF, context,
+and prefill tile, and checksums every component; server startup reads the GGUF
+to verify its fingerprint.
+
+When `--prefix-snapshot` is set, the default is to retain the
+verified restored baseline state on the GPU, look back 64 tokens from the
+prompt end for a suffix checkpoint, and batch retained suffix prefill. Set
+`--prefix-snapshot-lookback 0` to disable that checkpoint while
+keeping retention. Set `--no-prefix-snapshot-batch-suffix` for
+scalar suffix replay. Batched suffix prefill uses tiles of 5–64 rows and
+falls back to scalar for shorter tails; decode remains scalar. Batched and
+scalar prefill can produce different logits. Lookback and batching require
+retention and are not available with `--no-retain-prefix-snapshot`.
+
+With retention and lookback, the server initially reserves up to 512
+continuation rows within the configured context. It grows the continuation
+capacity as a matching request needs more prompt-plus-output space, up to the
+context limit. The retained baseline and mutable working state use GPU memory;
+growth can increase that footprint. Replacing files on disk does not replace
+the loaded archive. Restart the server to load a changed archive.
+
+Check `usage.prompt_tokens_details.cached_tokens` in the JSON
+response. For streams, enable usage as shown above. A nonzero value means
+the request restored the archive or a retained continuation at that prompt
+position. It is normally the archived prefix length on the first hit and can
+be the longer retained continuation position later. An offline snapshot miss
+uses ordinary QBit P4 prefill and omits this field.
+
+## Greedy decode and DSpark
+
+On supported three-pass Metal with FP32 or FP16 KV, the server automatically
+enables exact n-gram verification for greedy generation. Set
+`--no-ngram` to force scalar greedy decode. QBit P4 uses scalar
+decode and disables this path.
+
+To load the native DSpark drafter, pass its checkpoint and keep the checkpoint
+`config.json` beside the weight file:
 
 ```sh
 ./build/inkling2_serve --model /path/to/Inkling-2-Mini-IQ4_NL.gguf \
   --dspark /path/to/mtp.safetensors
 ```
 
-Place the draft checkpoint's `config.json` alongside `mtp.safetensors`.
-DSpark uses the same HTTP endpoints and replaces n-gram drafting in this
-mode. Requests with positive temperature or a generation limit below
-eight tokens use the scalar path. Other requests start with two scalar
-steps, then verify blocks of up to four rows. The controller tracks draft
-and verification time against the cost of the confirmed rows in scalar
-decode. It retains savings worth up to two scalar steps and returns to
-scalar for the rest of the request when the accumulated loss exceeds the
-cost of two scalar steps. Only target-confirmed tokens are emitted.
-Prefill and accepted decode tokens supply up to 1,023 recent context
-positions to the draft model.
+DSpark requires fixed three-pass resident Metal and is incompatible with
+QBit P4, n-gram verification, LoopCD, loop tracing, and adaptive or depth
+speculation. The server uses it only for greedy requests whose output limit
+is at least eight tokens. Positive-temperature requests use target sampling,
+not DSpark drafting. Greedy DSpark starts with two scalar steps, then verifies
+blocks of up to four draft rows against the target. Only target-confirmed
+tokens are returned; low-acceptance work returns to scalar decode. The draft
+context is limited to the most recent 1,023 positions.
 
-Quiet-host M2 Max measurements used three passes, the research IQ4_NL
-target, and 49 greedy output tokens per run. All DSpark runs produced the
-same token IDs as scalar decode. Decode timing excludes prefill and
-includes rejected work and fallback.
+## Measured M2 Max observations
+
+These are measurements from specific local runs, not a throughput guarantee.
+Prefill (PP) and generation (TG) depend on prompt, continuation, model, and
+host state. For broader engine notes, see
+[Inkling 2 text inference](inkling2-inference.md#metal-throughput-on-apple-m2-max).
+
+A warm server using the Mini IQ4_NL GGUF and FP32 KV completed fixed token-ID
+prompts as follows:
+
+| Prompt tokens | Time to first token | Decode after first token | Requests |
+| ---: | ---: | ---: | ---: |
+| 1,024 | 1.75 s | 29.6 tok/s | 1 |
+| 8,192 | 13.25 s | 25.8 tok/s | 3, median |
+
+Time to first token includes the HTTP request and prompt evaluation.
+
+On the same host, OpenAI SDK greedy streams with and without n-gram drafting
+returned identical output and finish reasons in these fixtures:
+
+| Continuation | Prompt tokens | Generated tokens | Scalar greedy | Default n-gram |
+| --- | ---: | ---: | ---: | ---: |
+| Prose | 81 | 49 | 33.91 tok/s | 33.79 tok/s |
+| Repeated text | 104 | 97 | 33.86 tok/s | 53.65 tok/s |
+| Repeated text across the 1,024-token window | 1,022 | 97 | 29.99 tok/s | 50.68 tok/s |
+
+A separate quiet-host DSpark check used 49 greedy output tokens per run:
 
 | Prompt | Tokens | Scalar (tok/s) | DSpark (tok/s) |
 | --- | ---: | ---: | ---: |
@@ -114,95 +388,49 @@ includes rejected work and fallback.
 | Python | 1,022 | 30.38 | 32.22 |
 | Prose | 81 | 34.66 | 32.48 |
 
-The short prompts report medians from two quiet pairs each. The long
-Python result comes from one quiet pair.
+The DSpark short-prompt values are medians of two quiet pairs each; the long
+Python value is one quiet pair. These small, prompt-specific samples do not
+establish a general speedup.
 
-## Memory
+## Serving classes
 
-The server maps one GGUF and reuses Metal scratch buffers and KV storage
-across requests. Reset restores the sequence to position zero while
-retaining the allocated capacity. The fast profile retained 482 MiB of
-scratch at the 2,048-row limit on M2 Max. Global KV capacity grows in
-powers of two up to `--context`. For example, FP32 can reserve 32,768 rows
-once the total sequence exceeds 16,384 tokens.
+The server composes these types.
 
-In a single-server run on M2 Max, an 8,192-token prompt warmed the KV cache.
-The physical footprint then settled around 2,018 MiB during 256 identical
-48-token prompts with four generated tokens each, alternating JSON and SSE.
-System swap counters stayed flat during the run.
-
-## HTTP contract
-
-| Method and path | Response |
+| Type | Responsibility |
 | --- | --- |
-| `GET /v1/models` | The loaded model |
-| `GET /v1/models/{id}` | The model description |
-| `POST /v1/chat/completions` | Assistant text or native tool calls from a message history |
-| `POST /v1/completions` | Completion of a string or one array of token IDs |
+| [OpenAI::Handler](../src/ml/serve/openai.cr#L54) | HTTP routes, bearer authentication, request validation, and JSON/SSE serialization. |
+| [Inkling2Backend](../src/ml/serve/inkling2.cr#L9) | Tokenizes accepted requests, applies context limits, and prepares a generation. |
+| [Inkling2ChatOutput](../src/ml/serve/inkling2_chat_output.cr#L5) | Hides non-text control frames and extracts complete native function calls. |
+| [Inkling2Sampling](../src/ml/serve/inkling2_sampling.cr#L3) | Temperature and top-p sampler used for positive-temperature generation. |
+| [OpenAI::Options and Result](../src/ml/serve/openai.cr#L14) | Generation settings and response accounting passed between the handler and backend. |
 
-Both completion endpoints return JSON by default and Server-Sent Events
-for `stream: true`. Streams end with `[DONE]` and can include final token
-usage with `stream_options.include_usage`. The chat path renders text parts,
-accepts system, developer, user, and assistant messages, and counts sampled
-reasoning tokens in completion usage and limits. When the request omits the
-limit, chat completions use up to 2,048 tokens and raw text completions use up
-to 256, subject to the remaining context. Requests with an explicit
-`max_completion_tokens` or `max_tokens` that exceeds the remaining context
-return `context_length_exceeded`. The checkpoint's default reasoning effort
-is `high`, and it can emit reasoning tokens even with `reasoning_effort="none"`.
-The server loads one GGUF and runs one sequence at a time. Each request starts
-with a fresh sequence.
+To embed the HTTP handler in a Crystal application, construct an engine and
+pass it to the backend. This minimal server uses CPU inference and a
+2,048-token context. Save it as `local_server.cr`.
 
-A tool described in the prompt can be returned as a structured call. The
-server collects complete native assistant tool frames with valid JSON.
-Chat Completions returns the calls in `message.tool_calls` or in an indexed
-SSE `delta.tool_calls` event before the `tool_calls` finish reason. Each
-function's arguments are returned as a JSON object string. The client
-validates the arguments and dispatches the call. Set `tool_choice: "none"`
-or `function_call: "none"` to suppress structured calls.
+```crystal
+require "ml/serve/inkling2"
 
-The request API accepts text messages and one choice. Tool definitions in
-`tools` or `functions`, tool-role history, multimodal output, and JSON-schema
-output are outside this endpoint's request contract. See the official request
-and response shapes in the
-[Chat Completions reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create).
+engine = ML::GGUF::Inkling2Engine.new(ARGV[0], 2048, metal: false, resident: false)
+begin
+  backend = ML::Serve::Inkling2Backend.new(engine)
+  api_key = ENV["COGNI_INKLING2_API_KEY"]?.presence
+  handler = ML::Serve::OpenAI::Handler.new(backend, "inkling-2-mini", api_key)
+  server = HTTP::Server.new(handler)
+  server.bind_tcp("127.0.0.1", 8080)
+  server.listen
+ensure
+  engine.close
+end
+```
 
-## Loopback measurements
+Run from the checkout with the model path after `--`.
 
-On an M2 Max, one warm server completed fixed token-ID prompts with the
-Mini IQ4_NL GGUF, FP32 KV, and 49 generated tokens.
+```sh
+CRYSTAL_PATH="$PWD/src:$(crystal env CRYSTAL_PATH)" \
+  crystal run -Dcpu_only local_server.cr -- ./Inkling-2-Mini-IQ4_NL.gguf
+```
 
-| Prompt tokens | Time to first token | Decode after first token | Requests |
-| ---: | ---: | ---: | ---: |
-| 1,024 | 1.75 s | 29.6 tok/s | 1 |
-| 8,192 | 13.25 s | 25.8 tok/s | 3, median |
-
-Time to first token includes the HTTP request and prompt evaluation. These
-are loopback observations under normal host load. Engine prefill benchmarks
-are in [Inkling 2 inference](inkling2-inference.md#fast-prefill-profile).
-
-### Greedy decode with n-gram drafts
-
-On the same M2 Max, the Mini IQ4_NL GGUF ran at three passes with fast
-prefill. The OpenAI SDK streamed completions at `temperature=0` with and
-without `--no-ngram`. These are medians of four requests per setting with
-one warm server at a time. Decode timing starts at the first visible token
-and runs through the finish event, including any verification and fallback.
-
-| Continuation | Prompt tokens | Generated tokens | `--no-ngram` | Default n-gram |
-| --- | ---: | ---: | ---: | ---: |
-| Prose | 81 | 49 | 33.91 tok/s | 33.79 tok/s |
-| Repeated text | 104 | 97 | 33.86 tok/s | 53.65 tok/s |
-| Repeated text across the 1,024-token window | 1,022 | 97 | 29.99 tok/s | 50.68 tok/s |
-
-For each prompt, both settings returned identical text, completion token
-counts, and finish reasons. The repeated-text pairs ran under normal host
-load. The two prose pairs that passed the quiet-host check also ran at
-about 34 tok/s in both settings.
-
-## Verification gates
-
-- Compare the fast profile with the measured snapshot on the same weight file, prompt IDs and depth. Check final logits, active KV and convolution histories. Exercise the 1,024-token ring boundary and the 2,048-row outer tile, including successive requests with different lengths.
-- Check that the ordered override retains the previous resident path. Keep the fast profile separable at construction so a regression has a runtime rollback.
-- Exercise model discovery, streaming and nonstreaming chat, raw prompts, stop sequences, request errors and sequence reset. Use the unmodified OpenAI SDK with a loopback base URL on the real model.
-- Attribute measured speed to prompt length, backend, and accepted draft count. A stream counts only committed tokens. The greedy reference verifies the same tokens even when the draft is rejected.
+See the [server CLI source](../bin/inkling2_serve.cr) for Metal and snapshot
+initialization and [Inkling 2 text inference](inkling2-inference.md) for using
+the tokenizer, engine, and decode module without HTTP.

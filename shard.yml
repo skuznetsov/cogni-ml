@@ -1,13 +1,13 @@
 name: cogni-ml
-version: 0.40.0
+version: 0.41.0
 
 authors:
   - Sergey Kuznetsov <oss@rigelstar.com>
 
 description: |
   Crystal ML library with native Metal GPU acceleration.
-  GGUF model inference, BERT embeddings (43ms on M2 Max),
-  autograd, NN layers, optimizers, llama.cpp bindings.
+  Native GGUF inference and embeddings, OpenAI-compatible Inkling 2 serving,
+  autograd, neural network layers, optimizers, and llama.cpp bindings.
 
 crystal: ">= 1.10.0"
 

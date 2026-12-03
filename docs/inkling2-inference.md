@@ -4,27 +4,57 @@ The native Crystal engine supports the [Inkling 2 Mini IQ4_NL GGUF](https://hugg
 and the [TML-d24-varloop-research IQ4_NL GGUF](https://huggingface.co/ggml-org/TML-d24-varloop-research-GGUF).
 It runs one text sequence at a time. The fixed-depth Metal path reads
 quantized weights from the mapped GGUF and keeps intermediate activations,
-attention, convolutions, loop controllers, and MoE on the device. The same engine
-reuses its GPU workspace across tiles, generated tokens, and core passes.
-The generator and [OpenAI-compatible server](inkling2-serving.md) select the
-fast profile on supported three-pass Metal configurations.
+attention, convolutions, loop controllers, and MoE on the device. It reuses
+its GPU workspace across tiles, generated tokens, and core passes.
+
+## Quick start
+
+Build the generator and run a short raw completion. Replace the
+path with a local Mini GGUF:
 
 ```sh
+MODEL=/path/to/Inkling-2-Mini-IQ4_NL.gguf
 make build/inkling2_generate
-./build/inkling2_generate --model /path/to/Inkling-2-Mini-IQ4_NL.gguf \
-  --raw --prompt 'The capital of France is' --tokens 8
-./build/inkling2_generate --model /path/to/TML-d24-varloop-research-IQ4_NL.gguf \
-  --raw --prompt 'The capital of France is' --tokens 8 --passes 10
-./build/inkling2_generate --model /path/to/TML-d24-varloop-research-IQ4_NL.gguf \
-  --raw --prompt 'The capital of France is' --tokens 2 \
-  --passes 10 --stop-delta 0.15 --trace-loops
+./build/inkling2_generate --model "$MODEL" --raw \
+  --prompt 'The capital of France is' --tokens 8
 ```
 
-Pass `--staged-metal` to select token-by-token prefill on the staged Metal
-backend or `--cpu` to select the CPU backend. For a CPU-only build,
-run `crystal build -Dcpu_only --release bin/inkling2_generate -o inkling2_generate`.
-Use the raw mode for literal completions or omit `--raw` for the supported
-single-user chat template.
+The generator defaults to a 2,048-token context, at most 32 new tokens, the
+fast profile, and FP32 KV. Without `--raw`, `--prompt` is encoded as one user
+message using the checkpoint's supported chat template. Add `--raw` for a
+literal completion. The server has its own context and automatic KV defaults;
+see the [serving guide](inkling2-serving.md).
+
+For the research checkpoint, `--passes` selects a fixed depth from one to ten
+(default three):
+
+```sh
+MODEL=/path/to/TML-d24-varloop-research-IQ4_NL.gguf
+./build/inkling2_generate --model "$MODEL" --raw \
+  --prompt 'The capital of France is' --tokens 8 --passes 10
+```
+
+Use `--cpu` to force the CPU backend in a regular build, or build with
+`mkdir -p build && crystal build -Dcpu_only --release bin/inkling2_generate -o build/inkling2_generate`.
+`--staged-metal` selects token-by-token prefill on the staged Metal backend.
+The fixed-depth resident Metal path and the [OpenAI-compatible server](inkling2-serving.md)
+use the fast profile on supported three-pass Mini configurations.
+
+## Engine classes
+
+These are the main types behind the generator and server:
+
+| Type | Responsibility |
+| --- | --- |
+| [`Inkling2Weights`](../src/ml/models/inkling2/weights.cr#L312) | Opens and validates GGUF metadata and tensor inventory, using a mapped GGUF for zero-copy quantized weights. |
+| [`Inkling2Tokenizer`](../src/ml/models/inkling2/tokenizer.cr#L11) | Encodes and decodes the native tokenizer, including the checkpoint's supported chat template. |
+| [`Inkling2KVCache`](../src/ml/models/inkling2/kv_cache.cr#L2) | Names the FP32, FP16-global, FP16-all, and QBit P4 cache layouts. |
+| [`Inkling2Engine`](../src/ml/models/inkling2/engine.cr#L106) | Owns one causal sequence, its per-visit KV and convolution state, prefill, and decode. |
+| [`Inkling2GreedyDecode`](../src/ml/models/inkling2/greedy_decode.cr#L5) | Runs target greedy decode and optional n-gram, DSpark, or depth verification where supported. |
+
+The engine's `prefill` and `forward` methods advance a sequence. Call `reset`
+before starting an independent sequence. Cache-layout and Metal support constraints
+are described in [KV storage and offline snapshots](#fp16-kv-storage).
 
 The Mini checkpoint uses three passes. The research checkpoint defaults to
 three and accepts a fixed depth from one to ten. In each case the
@@ -313,13 +343,18 @@ under `fast-prefill-stack-20261125.vYu44dHy`,
 
 ### FP16 KV storage
 
-The supported three-pass Metal fast profile accepts `INKLING2_KV_CACHE=fp32`,
-`fp16-global` for global visits, or `fp16-all` for both global and sliding
-visits. The server defaults to `fp16-all` on this profile. The standalone
-generator defaults to FP32. Restart the process to switch modes. Attention
-accumulation and convolution histories stay FP32. Each packed visit rounds
-its prepared K/V before any local attention read or cache write, including
-rows in a speculative block.
+The server's automatic KV layout is `fp16-all` only on the supported
+three-pass resident Metal fast profile. On other profiles it uses FP32 KV.
+The standalone generator defaults to FP32. Set `--kv-cache` or
+`INKLING2_KV_CACHE` to select `fp32`, `fp16-global` (global visits only), or
+`fp16-all` (global and sliding visits). The CLI flag takes precedence over
+the environment variable. Restart the process to switch modes. Explicit FP16
+layouts require the supported fast Metal profile and fail if it is
+unavailable; use `fp32` for the broadest fallback. Attention accumulation and
+convolution histories stay FP32. Each packed visit rounds its prepared K/V
+before any local attention read or cache write, including rows in a speculative
+block. QBit P4 is an explicit opt-in and does not silently fall back to FP16;
+see [QBit P4 KV storage](#experimental-qbit-p4-kv-storage).
 
 Fast global Flash stages FP16 K/V once per group of three query heads
 on full 512-row spans whose last query sees 16,384 to 32,768 keys,
@@ -341,50 +376,62 @@ See `fp16-kv-20261126.Tn68Hoc3/REPORT.md` in the local benchmark workspace.
 
 ### Experimental QBit P4 KV storage
 
-Use `--kv-cache qbit-p4` on the local server or generator to select packed
-four-bit K and V for the cold portion of each global visit. The mode requires
-the fixed three-pass Metal fast profile and scalar decode. It disables
-automatic n-gram verification and rejects explicit n-gram, DSpark, and
-the in-memory `--prefix-cache-step` cache.
+QBit P4 is not the default for either executable. Opt in with
+`--kv-cache qbit-p4` or `INKLING2_KV_CACHE=qbit-p4`. It requires Apple Silicon
+Metal, the fixed three-pass resident fast profile, and scalar decode. It
+disables automatic n-gram verification and rejects explicit n-gram, DSpark,
+LoopCD, loop tracing, adaptive-depth options, and the in-memory
+`--prefix-cache-step` cache. Unsupported combinations fail rather than
+silently selecting FP16. For a manual FP16 alternative, use
+`--kv-cache fp16-all` on the supported profile, or `--kv-cache fp32` for the
+broadest fallback.
 
-Each request prefills in FP16. When packing is needed and the existing global
-KV capacity is insufficient, the engine reserves the exact prompt size. The
-GPU packs the global prefix older than 1,024 tokens one visit at a time
-before the first output. The packed prefix stays fixed for the request.
-Sliding visits, the last 1,024 global prompt rows, and generated rows stay
-in FP16. By default, a cold QBit prompt longer than 32,768 tokens uses
-512-row prefill tiles. Global Flash processes each tile in spans of up to
-256 rows and stages K/V once for each group of three query heads. An
-explicit `--prefill-tile` overrides this automatic long-prompt schedule.
+Each request prefills in FP16. Packing is used when the prompt is longer than
+1,024 tokens and the requested completion has at least two tokens. The GPU
+packs global KV rows older than the most recent 1,024 prompt rows into four-bit
+storage before output. Sliding visits, the recent global rows, and generated
+rows stay in FP16. QBit P4 changes K/V rounding and can change model output.
+For a cold prompt longer than 32,768 tokens, the default schedule uses
+512-row prefill tiles; an explicit `--prefill-tile` overrides that schedule.
+Global Flash processes each tile in spans of up to 256 rows and stages K/V
+once for each group of three query heads.
 
 ### Offline QBit P4 prefix snapshots
 
-A dedicated Apple Silicon server can start with one local snapshot of a
-known prompt prefix. Export the exact token IDs as a JSON integer array,
-including the chat template tokens when applicable. Saving performs a regular
-QBit P4 prefill of more than 1,024 tokens with room for at least two more rows.
-Use the same GGUF bytes, context, and prefill tile setting to save and serve.
-When opening an archive saved with `--prefill-tile 128`, pass the same option
-to the server.
+An offline snapshot is an operator-created local archive for one exact token
+prefix. Export requires Apple Silicon Metal, QBit P4, the fixed three-pass
+fast profile, more than 1,024 prompt tokens, room for two more rows, and a new
+destination directory. The archive is bound to the exact GGUF bytes, context,
+and prefill tile. Save and serve with the same model, context, and tile. The
+server selects QBit P4 when `--prefix-snapshot` is used without another KV
+selection; explicitly selected non-QBit layouts are rejected. A generator
+`--prompt` uses the default one-user chat template unless `--raw` is supplied.
+For multi-message chats, export the exact formatted token IDs with
+`--token-ids-file`; there is no HTTP route for submitting token IDs to the
+chat endpoint.
 
 ```sh
-./build/inkling2_generate --model /path/to/Inkling-2-Mini-IQ4_NL.gguf \
-  --kv-cache qbit-p4 --context 131072 \
-  --token-ids-file prefix.json --save-prefix-snapshot /path/to/session.snapshot
-./build/inkling2_serve --model /path/to/Inkling-2-Mini-IQ4_NL.gguf \
-  --context 131072 \
-  --prefix-snapshot /path/to/session.snapshot
+MODEL=/path/to/Inkling-2-Mini-IQ4_NL.gguf
+PROMPT_TEXT="$(python3 -c 'import random; r=random.Random(7); print(" ".join(f"{r.getrandbits(32):08x}" for _ in range(2048)))')"
+PREFIX=/path/to/new-session.snapshot
+make build/inkling2_generate
+make build/inkling2_serve
+./build/inkling2_generate --model "$MODEL" \
+  --kv-cache qbit-p4 --context 32768 \
+  --prompt "$PROMPT_TEXT" --tokens 0 --save-prefix-snapshot "$PREFIX"
+./build/inkling2_serve --model "$MODEL" \
+  --context 32768 \
+  --prefix-snapshot "$PREFIX"
 ```
 
-The snapshot selects QBit P4. Requests that start with the exact saved IDs
-report the reused prefix length in `usage.prompt_tokens_details.cached_tokens`.
-The worker allocates space for the complete suffix and requested output. An
-exact-length hit restores the saved logits. A miss follows the ordinary
-QBit P4 request path. Use `--no-prefix-snapshot-batch-suffix` for scalar
-replay from the saved position, which targets parity with a continuation
-from the same state. Cold prefill of the combined prefix and suffix may
-differ because it batches the suffix before packing and chooses a later
-boundary.
+The snapshot selects QBit P4. Requests whose token sequence starts with the
+exact saved IDs restore the saved state and report the restored prompt
+position in `usage.prompt_tokens_details.cached_tokens`. An exact-length hit
+restores the saved logits; a miss follows ordinary QBit P4 prefill and omits
+the `cached_tokens` field. Use `--no-prefix-snapshot-batch-suffix` for scalar
+replay from the saved position. Batched and scalar suffix prefill can produce
+different logits, and cold prefill of the combined prefix and suffix may
+differ because batching changes the suffix prefill and packing boundary.
 
 The archive includes prompt IDs, logits, packed global KV, sliding KV and
 convolution history. Use a trusted local directory on a dedicated endpoint.
@@ -397,22 +444,26 @@ terminal SSE event. Snapshot files are managed explicitly by the operator.
 Rebuild the snapshot when its format or serving profile changes. Removing
 `--prefix-snapshot` returns the server to normal KV layout selection.
 
-The first hit validates the archive and keeps its global KV and a copy of the
-mutable state in memory. Subsequent matching requests can rewind to the seal
-or extend the exact committed token prefix in place. The reported cached count
-includes the committed continuation when reused. Emitted tokens that have
-yet to be forwarded must still be supplied as part of the new prompt.
-By default, the worker checkpoints 64 tokens before the prompt end and
-prefills the missing suffix in tiles of 5 to 64 tokens on either side of that
-checkpoint. Shorter tails use scalar replay. With lookback enabled, the worker
-initially reserves up to 512 extra continuation rows within the context. If
-a matching request exceeds the reserve, the worker grows it geometrically,
-copying committed global KV one visit at a time. Retained checkpoints at or
-before the reused position remain available. An unrelated request or failed
-execution causes the next matching request to reload from disk. The worker
-keeps the verified in-memory image through file changes until eviction.
-Restart it when replacing an archive, or run with
-`--no-retain-prefix-snapshot` to validate and reload on every hit.
+By default, the server retains the verified restored baseline state on the
+GPU, looks back 64 tokens from the prompt end for a suffix checkpoint, and
+batches retained suffix prefill. Set `--prefix-snapshot-lookback 0` to disable lookback while
+keeping retention. Set `--no-prefix-snapshot-batch-suffix` for scalar suffix
+replay. Retention is required for lookback and batch suffix; both options are
+unavailable with `--no-retain-prefix-snapshot`. Batching uses 5–64 row tiles
+and falls back to scalar for shorter tails; decode remains scalar. The two
+suffix modes can produce different logits.
+
+The worker initially reserves up to 512 continuation rows within the context
+when retention is enabled. With lookback enabled, it grows capacity as
+matching requests need more prompt-plus-output space, up to the context limit.
+The retained baseline and mutable state consume GPU memory. Reused cached-token
+counts can include a
+committed continuation longer than the archived prefix. Emitted tokens that
+have not yet been forwarded must still be supplied in the next prompt. A
+non-matching request or failed execution makes the next matching request
+reload the archive. Replacing files on disk does not replace the in-memory
+image; restart to load a changed archive. Set `--no-retain-prefix-snapshot`
+to validate and reload from disk on each hit.
 
 ### Experimental prompt-prefix snapshots
 
@@ -751,7 +802,7 @@ can commit per block.
 ## Greedy n-gram verification
 
 The Metal generator and server use n-gram verification for greedy generation by
-default. See the [native DSpark option](inkling2-serving.md#native-dspark) for
+default. See the [native DSpark option](inkling2-serving.md#greedy-decode-and-dspark) for
 checkpoint-based drafting on three-pass Metal.
 Use `--no-ngram` to select scalar decode. The decoder looks for a matching
 suffix of six to eight token IDs in its history. When the match supplies

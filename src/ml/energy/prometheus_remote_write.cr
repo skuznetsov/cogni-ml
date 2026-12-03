@@ -4,7 +4,7 @@ module ML::Energy
   # Minimal Prometheus Remote Write v1 sender. It intentionally supports only
   # loopback HTTP and the protobuf/Snappy subset needed by bounded experiments.
   class PrometheusRemoteWrite
-    USER_AGENT = "cogni-ml/0.40.0"
+    USER_AGENT = "cogni-ml/0.41.0"
     MAX_ATTEMPTS = 3
     ENDPOINT = "/api/v1/write"
 

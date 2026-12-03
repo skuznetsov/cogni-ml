@@ -54,9 +54,9 @@ resident services such as Cogniformerus `cfmodeld`
   greedy loop. That loop is still probe-local, raw-token oriented, and partly
   `--perf-only`; it is not yet the same product-facing contract as
   `qwen35_generate`.
-- A future `Qwen35Engine` means the stable request/result and lifecycle
-  boundary. It must not imply backend feature parity that has not been
-  falsifier-tested.
+- [`Qwen35Engine`](API.md#qwen35engine-contract) defines the request, result,
+  and lifecycle boundary. Supported operations depend on the runtime and
+  checkpoint.
 - OpenAI `reasoning.effort` and Qwen 3.8 template `reasoning_effort` are
   different bounded contexts. The embedded engine admits only the intersection
   it can render and verify exactly: `none`, `low`, `medium`, and `xhigh`.

@@ -28,7 +28,7 @@ require "./ml/nn/vit"
 require "./ml/optim/adam"
 
 module ML
-  VERSION = "0.1.0"
+  VERSION = "0.41.0"
 
   # Classes are defined in submodules, access via:
   # ML::Tensor, ML::Autograd::Variable, ML::NN::Linear, etc.
