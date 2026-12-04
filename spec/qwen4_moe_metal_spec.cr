@@ -288,7 +288,7 @@ require "../src/ml/metal/process_lease"
         shared = 32
         experts = 35
         top_k = 2
-        max_tokens = 64
+        max_tokens = 128
         moe = Qwen4Moe.new(hidden, intermediate, shared, experts, top_k)
         router = Array(Float32).new(hidden * experts) do |i|
           i % hidden == 0 ? (i // hidden - 17).to_f32 : 0.0_f32
@@ -364,7 +364,7 @@ require "../src/ml/metal/process_lease"
         compact_expert_ids.each_with_index { |id, slot| lookup[id] = slot.to_u32 }
 
         group_lengths = Set(Int32).new
-        {2, 4, 16, 64}.each do |tokens|
+        {2, 4, 16, max_tokens}.each do |tokens|
           qwen4_moe_encode do |encoder|
             moe.encode(encoder, weights, input_view, full_view, scratch, tokens)
           end
@@ -439,6 +439,7 @@ require "../src/ml/metal/process_lease"
                 compact_groups: group_view, compact_group_count: groups)
             end
             compact_output.read(tokens * hidden).map { |value| value.unsafe_as(UInt32) }.should eq(direct)
+            full_output.read(tokens * hidden).map { |value| value.unsafe_as(UInt32) }.should eq(direct)
           end
 
           # Independent one-token commands exercise the scalar route and shared expert.

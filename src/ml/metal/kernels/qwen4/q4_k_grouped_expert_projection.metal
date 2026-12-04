@@ -128,3 +128,44 @@ kernel void qwen4_q4_k_grouped_expert_projection(
         default: break;
     }
 }
+
+// Each lane scans the routes for one expert, then emits groups of up to four.
+kernel void qwen4_group_expert_routes(
+    device const uint* ids [[buffer(0)]],
+    device uint* groups [[buffer(1)]],
+    device uint* grid [[buffer(2)]],
+    constant uint& route_count [[buffer(3)]],
+    constant uint& output_groups [[buffer(4)]],
+    uint expert [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_uint group_count;
+    if (expert == 0u) atomic_store_explicit(&group_count, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint4 rows = uint4(0u);
+    uint count = 0u;
+    for (uint route = 0u; route < route_count; ++route) {
+        if (ids[route] != expert) continue;
+        rows[count++] = route;
+        if (count == 4u) {
+            const uint group = atomic_fetch_add_explicit(&group_count, 1u, memory_order_relaxed);
+            device uint* descriptor = groups + group * 6u;
+            descriptor[0] = expert;
+            descriptor[1] = count;
+            for (uint row = 0u; row < count; ++row) descriptor[row + 2u] = rows[row];
+            count = 0u;
+        }
+    }
+    if (count != 0u) {
+        const uint group = atomic_fetch_add_explicit(&group_count, 1u, memory_order_relaxed);
+        device uint* descriptor = groups + group * 6u;
+        descriptor[0] = expert;
+        descriptor[1] = count;
+        for (uint row = 0u; row < count; ++row) descriptor[row + 2u] = rows[row];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (expert == 0u) {
+        grid[0] = output_groups;
+        grid[1] = atomic_load_explicit(&group_count, memory_order_relaxed);
+        grid[2] = 1u;
+    }
+}

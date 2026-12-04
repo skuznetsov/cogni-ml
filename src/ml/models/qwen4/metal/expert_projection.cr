@@ -32,6 +32,8 @@ require "../../../formats/gguf/reader"
       MAX_EXPERTS = 256
       MAX_ROUTES_PER_TOKEN = 8
       MAX_TOKENS = 128
+      GROUPED_MIN_TOKENS = 16
+      INDIRECT_GRID_BYTES = 3_i64 * sizeof(UInt32)
 
       @blocks_per_row : Int32
       @bytes_per_expert : Int64
@@ -125,7 +127,7 @@ require "../../../formats/gguf/reader"
                          tokens : Int32, routes_per_token : Int32, group_count : Int32,
                          *, compact_experts : Int32) : Nil
         unless @kernel == "qwen4_q4_k_expert_projection" &&
-               tokens.in?(16..MAX_TOKENS) && routes_per_token.in?(1..MAX_ROUTES_PER_TOKEN) &&
+               tokens.in?(GROUPED_MIN_TOKENS..MAX_TOKENS) && routes_per_token.in?(1..MAX_ROUTES_PER_TOKEN) &&
                compact_experts.in?(1..@expert_count)
           raise ArgumentError.new("Invalid Qwen4 grouped expert projection")
         end
@@ -180,21 +182,76 @@ require "../../../formats/gguf/reader"
           raise ArgumentError.new("Qwen4 grouped descriptors must cover every route")
         end
 
+        encode_grouped_kernel(encoder, weights, input, groups, output, routes, compact_experts,
+          group_count, groups_bytes, input_bytes, output_bytes)
+      end
+
+      # The resident router provides in-range expert IDs. Both scratch views
+      # are overwritten before the indirect projection in the serial encoder.
+      def encode_resident_grouped(encoder : ML::Metal::ComputeEncoder, weights : View, input : View,
+                                  ids : View, groups : View, indirect : View, output : View,
+                                  tokens : Int32, routes_per_token : Int32) : Nil
+        unless @kernel == "qwen4_q4_k_expert_projection" &&
+               tokens.in?(GROUPED_MIN_TOKENS..MAX_TOKENS) && routes_per_token.in?(1..MAX_ROUTES_PER_TOKEN)
+          raise ArgumentError.new("Invalid Qwen4 resident grouped expert projection")
+        end
+
+        routes = tokens * routes_per_token
+        ids_bytes = routes.to_i64 * sizeof(UInt32)
+        groups_bytes = routes.to_i64 * EXPERT_GROUP_DESCRIPTOR_WORDS * sizeof(UInt32)
+        input_bytes = routes.to_i64 * @in_dim * sizeof(Float32)
+        output_bytes = routes.to_i64 * @out_dim * sizeof(Float32)
+        reads = { {weights, @weight_bytes}, {input, input_bytes}, {ids, ids_bytes} }
+        writes = { {groups, groups_bytes}, {indirect, INDIRECT_GRID_BYTES}, {output, output_bytes} }
+        reads.each { |view, length| view.validate!(length, "resident grouped expert input") }
+        writes.each_with_index do |(view, length), index|
+          view.validate!(length, "resident grouped expert output")
+          if reads.any? { |other, bytes| view.overlaps?(length, other, bytes) } ||
+             writes.each_with_index.any? { |(other, bytes), i| i < index && view.overlaps?(length, other, bytes) }
+            raise ArgumentError.new("Qwen4 resident grouped expert outputs must be disjoint")
+          end
+        end
+
+        output_groups = (@out_dim - 1) // OUTPUTS_PER_GROUP + 1
+        pipeline = ML::Metal::PipelineCache.get_or_compile("qwen4_group_expert_routes", Q4_GROUPED_SOURCE)
+        unless pipeline.max_total_threads_per_threadgroup >= MAX_EXPERTS
+          raise "Unsupported Metal threadgroup size for Qwen4 expert grouping"
+        end
+        encoder.set_pipeline(pipeline)
+        encoder.set_buffer(ids.buffer, 0, offset: ids.offset, length: ids_bytes)
+        encoder.set_buffer(groups.buffer, 1, ML::Metal::BufferAccess::Write, offset: groups.offset, length: groups_bytes)
+        encoder.set_buffer(indirect.buffer, 2, ML::Metal::BufferAccess::Write, offset: indirect.offset,
+          length: INDIRECT_GRID_BYTES)
+        encoder.set_value(routes.to_u32, 3)
+        encoder.set_value(output_groups.to_u32, 4)
+        encoder.dispatch_threadgroups({1, 1, 1}, {MAX_EXPERTS, 1, 1})
+        encode_grouped_kernel(encoder, weights, input, groups, output, routes, @expert_count,
+          0, groups_bytes, input_bytes, output_bytes, indirect)
+      end
+
+      private def encode_grouped_kernel(encoder : ML::Metal::ComputeEncoder, weights : View,
+                                        input : View, groups : View, output : View, routes : Int32,
+                                        experts : Int32, group_count : Int32, groups_bytes : Int64,
+                                        input_bytes : Int64, output_bytes : Int64, indirect : View? = nil) : Nil
         pipeline = ML::Metal::PipelineCache.get_or_compile("qwen4_q4_k_grouped_expert_projection", Q4_GROUPED_SOURCE)
         threads = SIMD_WIDTH * OUTPUTS_PER_GROUP
         unless pipeline.thread_execution_width == SIMD_WIDTH && pipeline.max_total_threads_per_threadgroup >= threads
           raise "Unsupported Metal SIMD layout for Qwen4 grouped expert projection"
         end
         params = StaticArray[@blocks_per_row.to_u32, @out_dim.to_u32,
-          compact_experts.to_u32, routes.to_u32]
+          experts.to_u32, routes.to_u32]
         encoder.set_pipeline(pipeline)
-        encoder.set_buffer(weights.buffer, 0, offset: weights.offset, length: active_weight_bytes)
+        encoder.set_buffer(weights.buffer, 0, offset: weights.offset, length: weight_bytes(experts))
         encoder.set_buffer(input.buffer, 1, offset: input.offset, length: input_bytes)
         encoder.set_buffer(groups.buffer, 2, offset: groups.offset, length: groups_bytes)
         encoder.set_buffer(output.buffer, 3, ML::Metal::BufferAccess::Write, offset: output.offset, length: output_bytes)
         encoder.set_bytes(params.to_unsafe.as(Void*), sizeof(StaticArray(UInt32, 4)), 4)
         output_groups = (@out_dim - 1) // OUTPUTS_PER_GROUP + 1
-        encoder.dispatch_threadgroups({output_groups, group_count, 1}, {threads, 1, 1})
+        if indirect
+          encoder.dispatch_threadgroups_indirect(indirect.buffer, indirect.offset, {threads, 1, 1})
+        else
+          encoder.dispatch_threadgroups({output_groups, group_count, 1}, {threads, 1, 1})
+        end
       end
 
     end

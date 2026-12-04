@@ -773,3 +773,30 @@ and its initialization excluded, throughput was 118.7 and 128.3 tok/s.
 All four generated IDs and their full FP32 logit digests agreed in both
 modes. Width 128 added 12.3 MiB of peak tracked Metal allocations. Swap
 usage stayed at its pre-run level.
+
+### GPU route grouping for resident MoE down
+
+At widths of at least 16, the resident router's selected IDs stay on the
+GPU. The grouping kernel emits one descriptor per one to four routes
+for an expert, then writes the grid for an indirect Q4_K dispatch. The
+projection decodes a weight once per descriptor and writes back to the
+original route rows. The scalar dot-product accumulation order is
+preserved. Windowed staging continues to use its compact descriptors.
+
+The full 2,052-token run at width 128 kept all four greedy IDs and
+FP32 logit digests exact. In a same-process control on the 64 GiB M2 Max,
+the 384-token suffix of a 512-token prompt took 2.93 s with direct down
+and 2.45 s with GPU grouping (arm medians, excluding the first 128).
+The FP32 logit digest matched in six interleaved runs. In the initial
+2,052-token A/B/B/A prototype, the grouped arm processed the 1,924-token
+suffix at 150–152 tok/s, compared with 108–129 tok/s on the direct arm.
+The full tracked path independently replayed that prompt with the same
+IDs and logit digests. The Metal-validated MoE spec covers one- through
+four-route groups and compares resident and compact paths bit for bit.
+
+An experimental four-route IQ4_XS gate/up projection preserved the
+logits but took 19.15–19.39 s for the same suffix. The grouped Q4_K
+down path alone took 13.31–16.19 s in that comparison. An isolated
+FP32 MMA Q4_K probe using actual width-32 route IDs and synthetic
+weights ranged from neutral to faster than grouped4, with its largest
+gain on the most concentrated expert distribution.

@@ -185,7 +185,7 @@ require "./batch_projection"
         end
 
         offset = workspace.offset
-        logits, ids, probabilities, gate, up, down, shared_logit, shared_gate, shared_up, shared_down = sizes.map do |bytes|
+        logits, ids, probabilities, gate, up, down, shared_logit, shared_gate, shared_up, shared_down, groups_view, grid_view = sizes.map do |bytes|
           view = View.new(workspace.buffer, offset)
           offset += bytes
           view
@@ -203,6 +203,9 @@ require "./batch_projection"
         if groups = compact_groups
           @down_projection.encode_grouped(encoder, weights.down, gate, ids, groups, down, tokens, @top_k,
             compact_group_count, compact_experts: active_experts.not_nil!)
+        elsif compact_route.nil? && @down_type.q4_k? && tokens >= ExpertProjection::GROUPED_MIN_TOKENS
+          @down_projection.encode_resident_grouped(encoder, weights.down, gate, ids,
+            groups_view, grid_view, down, tokens, @top_k)
         else
           @down_projection.encode(encoder, weights.down, gate, ids, down, tokens, @top_k,
             input_per_route: true, compact_experts: active_experts)
@@ -240,7 +243,8 @@ require "./batch_projection"
         end
         routes = tokens * @top_k
         {tokens * @experts, routes, routes, routes * @intermediate, routes * @intermediate,
-         routes * @hidden, tokens, tokens * @shared, tokens * @shared, tokens * @hidden}.map do |elements|
+         routes * @hidden, tokens, tokens * @shared, tokens * @shared, tokens * @hidden,
+         routes * EXPERT_GROUP_DESCRIPTOR_WORDS, 3}.map do |elements|
           elements.to_i64 * sizeof(Float32)
         end
       end
