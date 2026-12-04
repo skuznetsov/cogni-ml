@@ -550,3 +550,100 @@ independently matched the reference prompt IDs, generated IDs and text
 at length 2,052 with mmap and at length 127 with positional reads.
 All 45 Qwen4 specs passed with Metal validation enabled. Swap usage
 was unchanged in the five sampled runs on this host.
+
+### Width-2 verification follow-up
+
+The resident probe on 24 forced tokens after the 127-position prefix
+attributed the width-2 host increase primarily to PLE positional reads.
+Sample medians were 2.02 ms at width 1 and 3.76 ms at width 2 for PLE,
+0.80 and 0.87 ms for command encoding, and 0.06 and 0.10 ms for a
+probe-only logit copy. With warm file pages in the same A/B/B/A sequence,
+the positional reads fell to 0.03 and 0.08 ms and the corresponding
+combined wall times were 29.96 and 42.09 ms. A CPU-only PLE mmap trial
+gave similar warm wall times. Concurrent reads shortened the isolated
+PLE stage on this trace without a repeatable full-pass improvement.
+
+The experimental paired Q6_K output head preserved the 24 greedy IDs
+and their FP32 top-1 scores. Its sampled width-2 head stage fell from
+1.89 to 1.70 ms, within the measured run-to-run variation for the full
+verification pass. The checked-in output path is used for the rest of
+the tests here.
+
+Across 480 observed width-2 route pairs, 1,779 of 7,680 expert visits
+shared an expert with the other row. A paired IQ4_XS/Q4_K matvec kept
+bitwise parity in 11 synthetic route fixtures, with additional checks
+against dense dequantized references. At the checkpoint's matrix
+shapes and all 256 experts, gate, up and down took 266.35 ms for the
+candidate and 136.55 ms for the existing kernels over those 480 pairs.
+The current kernels remain in the model path.
+
+An experimental width-2 mHC up projection combined the Q6_K matvec,
+sigmoid and stream mix. The 24-position real-checkpoint probe preserved
+the greedy IDs and FP32 top-1 scores. Two additional CLI snapshots of
+248,320 logits each matched bit-for-bit. The sampled mHC stage changed
+from 10.31 to 10.08 ms at width 2, with no repeatable full-command
+benefit in these tests. The isolated width-1 fusion regressed.
+
+#### K=2 state and draft measurements
+
+A resident target prototype keeps the GDN convolution and recurrent
+state after the first row in the live bank and writes the second row
+to an alternate bank. Acceptance swaps the bank pointers. Rejection
+keeps the first-row bank, rewinds the QSA cursor and restores the
+two PLE predecessors. The rejected PLE ring slot is overwritten on
+the next append. This requires 62.81 MiB of additional GDN storage
+across the 30 recurrent layers of this checkpoint.
+
+The real-checkpoint probe alternated acceptance with deliberate rejection
+after a 127-position prefix and separately after a 2,050-position
+prefix. The first rejected row of the second run reached the QSA
+cutoff at position 2,052 in one-based counting. All 7,449,600
+committed FP32 logits matched the scalar run bit-for-bit. A control
+that skipped PLE predecessor restoration failed the greedy-ID check.
+The short all-accepted A/B/B/A timing showed overlapping width-2 wall
+medians of 46.37–46.38 ms with the original state and 46.38–46.77 ms
+with two banks under the measured PLE I/O conditions.
+
+The pinned llama.cpp reference used a persistent draft KV cache. After
+acceptance, it caught up the accepted token and generated the next
+proposal in one two-row command. After rejection it used one row.
+The target stream and hidden rows in this probe came from a prior greedy
+run. The short panel used six continuations of 16 tokens each. Every draft
+ID at a visited position matched an independently recreated context.
+The longer panel used six other continuations of 64 tokens each.
+Repeated runs agreed on the draft decisions.
+
+| Reference panel | Draft rounds | Accepted proposals | Committed tokens per round |
+| --- | ---: | ---: | ---: |
+| Six 16-token continuations | 60 | 36 | 1.600 |
+| Six 64-token continuations | 206 | 178 | 1.864 |
+
+In the short panel, pooled draft medians after the first proposal
+were 2.37 ms for one row and 2.63 ms for two rows, including the CPU
+argmax. Combining the observed short-panel schedule and mean draft
+cost with the warm forced-target timings gives an estimated 6% gain.
+The same calculation with the long panel gives 25%. These estimates
+exclude live coupling to the Crystal verifier.
+
+The Crystal replay timed target verification, GPU argmax and state
+commit on the longer panel. The draft IDs were recorded by llama.cpp in
+advance and the draft costs were added from those measurements. The two
+runs reversed width order. Both Crystal paths produced the same IDs on
+each matching prefix and the same first differing ID when the llama.cpp
+reference diverged. The three code prefixes that reached at least 32
+positions comprised 161 tokens and gave an estimated aggregate throughput
+gain of 26–29% in the two run orders.
+
+| Continuation | Matching prefix | Estimated throughput gain |
+| --- | ---: | ---: |
+| Crystal | 64/64 | 24–42% |
+| TypeScript | 62/64 | 15–26% |
+| Python | 35/64 | 30–35% |
+| English dialogue | 7/64 | 14–17% |
+| Rust | 2/64 | Insufficient coverage |
+| Russian explanation | 0/64 | Insufficient coverage |
+
+The draft and the Crystal target were measured separately on the 64 GiB
+M2 Max. This replay supports testing a live resident MTP path on code.
+General-purpose throughput and memory usage on a physical 32 GiB Mac
+remain unmeasured.
