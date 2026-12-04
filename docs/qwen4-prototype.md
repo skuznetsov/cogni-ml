@@ -760,3 +760,16 @@ finished in 25.60 s on the 64 GiB M2 Max. All 12 descriptor samples reported
 17 open descriptors, including four POSIX semaphores. The four generated
 IDs and all four logit digests matched the original Q6_K matrix run.
 Peak tracked Metal allocation was 982 MiB and system swap stayed flat.
+
+### Resident width 128
+
+Resident greedy prefill accepts chunks of up to 128 tokens, matching the
+PLE gather limit. Windowed prefill and MTP keep their 64-token maximum.
+
+On the 64 GiB M2 Max, resident width 64 and width 128 processed the same
+2,052-token sparse-boundary prompt in 21.31 s and 20.15 s respectively
+(A/B/B/A arm medians, including the first chunk). With the first chunk
+and its initialization excluded, throughput was 118.7 and 128.3 tok/s.
+All four generated IDs and their full FP32 logit digests agreed in both
+modes. Width 128 added 12.3 MiB of peak tracked Metal allocations. Swap
+usage stayed at its pre-run level.

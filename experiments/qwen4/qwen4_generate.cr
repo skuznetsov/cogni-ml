@@ -4,6 +4,8 @@ require "../../src/ml/models/qwen35/tokenizer"
 require "../../src/ml/metal/process_lease"
 
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+  private alias Qwen4Decoder = ML::GGUF::Qwen4::Metal::Decoder
+
   private def qwen4_generate : Nil
     backbone_path = nil
     ple_path = nil
@@ -31,10 +33,10 @@ require "../../src/ml/metal/process_lease"
       end
       options.on("--metal-graph", "Keep layer state and activations on Metal") { metal_graph = true }
       options.on("--staging-pread", "Read selected experts with pread in the windowed Metal graph") { staging_pread = true }
-      options.on("--prefill-batch N", "Metal prefill chunk width (1..#{ML::GGUF::Qwen4::Metal::Decoder::MAX_PREFILL_BATCH})") do |value|
+      options.on("--prefill-batch N", "Metal prefill chunk width (1..#{Qwen4Decoder::MAX_PREFILL_BATCH} resident, 1..#{Qwen4Decoder::MAX_WINDOWED_PREFILL_BATCH} windowed)") do |value|
         prefill_batch = value.to_i
       end
-      options.on("--mtp", "Use native greedy MTP with --metal-graph --resident-weights and prefill batch >= 2") { mtp = true }
+      options.on("--mtp", "Use native greedy MTP with --metal-graph --resident-weights and prefill batch 2..#{Qwen4Decoder::MAX_MTP_PREFILL_BATCH}") { mtp = true }
       options.on("-h", "--help", "Show this help") { puts options; exit 0 }
       options.unknown_args do |args|
         raise ArgumentError.new("Unexpected arguments: #{args.join(' ')}") unless args.empty?
@@ -50,8 +52,9 @@ require "../../src/ml/metal/process_lease"
       raise ArgumentError.new("Expected 1 <= tokens <= context <= #{ML::GGUF::Qwen4::Metal::Decoder::MAX_CONTEXT}")
     end
 
-    if mtp && !(metal_graph && resident_weights && prefill_batch >= 2 && !staging_pread)
-      raise ArgumentError.new("--mtp requires --metal-graph --resident-weights and --prefill-batch of at least two")
+    mtp_batch = 2..Qwen4Decoder::MAX_MTP_PREFILL_BATCH
+    if mtp && !(metal_graph && resident_weights && prefill_batch.in?(mtp_batch) && !staging_pread)
+      raise ArgumentError.new("--mtp requires --metal-graph --resident-weights and --prefill-batch #{mtp_batch}")
     end
 
     ML::GGUF::Qwen4::Checkpoint.open(backbone, ple) do |checkpoint|

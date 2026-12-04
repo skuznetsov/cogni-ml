@@ -9,9 +9,11 @@ require "./mtp/draft"
   module ML::GGUF::Qwen4::Metal
     # One raw-text sequence with ordered prefill and autoregressive steps.
     class Decoder
-      DEFAULT_CONTEXT   =   128
-      MAX_CONTEXT       = 2_056
-      MAX_PREFILL_BATCH = Graph::MAX_PREFILL_BATCH
+      DEFAULT_CONTEXT            =   128
+      MAX_CONTEXT                = 2_056
+      MAX_PREFILL_BATCH          = Graph::MAX_PREFILL_BATCH
+      MAX_WINDOWED_PREFILL_BATCH = Graph::MAX_WINDOWED_PREFILL_BATCH
+      MAX_MTP_PREFILL_BATCH      = Graph::MAX_MTP_PREFILL_BATCH
 
       private struct LayerWeights
         def initialize(@weights : MappedWeights, layer : Int32)
@@ -63,8 +65,9 @@ require "./mtp/draft"
           raise ArgumentError.new("Qwen4 pread staging requires the windowed Metal graph")
         end
 
-        unless @prefill_batch.in?(1..MAX_PREFILL_BATCH) && (@prefill_batch == 1 || metal_graph)
-          raise ArgumentError.new("Qwen4 prefill batch must be 1..#{MAX_PREFILL_BATCH}; batching requires the Metal graph")
+        max_prefill_batch = metal_graph ? Graph.max_prefill_batch(resident_weights, mtp) : 1
+        unless @prefill_batch.in?(1..max_prefill_batch)
+          raise ArgumentError.new("Qwen4 prefill batch must be 1..#{max_prefill_batch} for this mode")
         end
 
         if mtp && !(metal_graph && resident_weights && @prefill_batch >= 2)

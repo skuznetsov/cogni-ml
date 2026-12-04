@@ -16,7 +16,14 @@ require "./greedy_head"
       alias Config = Recurrent::Config | AttentionConfig
       alias Layer = RecurrentBlock | AttentionBlock
 
-      MAX_PREFILL_BATCH = 64
+      MAX_PREFILL_BATCH          = 128
+      MAX_WINDOWED_PREFILL_BATCH =  64
+      MAX_MTP_PREFILL_BATCH      =  64
+
+      def self.max_prefill_batch(resident : Bool, mtp : Bool) : Int32
+        return MAX_MTP_PREFILL_BATCH if mtp
+        resident ? MAX_PREFILL_BATCH : MAX_WINDOWED_PREFILL_BATCH
+      end
 
       private record Activation, primary : View, secondary : View, mixed : View, inject : View, ple : View
 
@@ -247,8 +254,9 @@ require "./greedy_head"
                      @streams : Int32, rank : Int32, eps : Float32, @vocab : Int32,
                      @ple_layer : Int32, @ple_elements : Int32, ple_taps : Int32, ple_ngram : Int32,
                      *, resident : Bool, staging_pread : Bool, @prefill_batch : Int32, mtp : Bool = false)
-        unless @prefill_batch.in?(1..MAX_PREFILL_BATCH)
-          raise ArgumentError.new("Qwen4 Metal prefill batch must be 1..#{MAX_PREFILL_BATCH}")
+        max_prefill_batch = Graph.max_prefill_batch(resident, mtp)
+        unless @prefill_batch.in?(1..max_prefill_batch)
+          raise ArgumentError.new("Qwen4 Metal prefill batch must be 1..#{max_prefill_batch} for this mode")
         end
         if mtp && !(resident && @prefill_batch >= 2 && @weights.tensor("output.weight").type == TensorType::Q6_K)
           raise ArgumentError.new("Qwen4 MTP requires resident weights, batch width of at least two, and a Q6_K output head")
