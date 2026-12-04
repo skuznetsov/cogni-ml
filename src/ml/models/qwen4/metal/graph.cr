@@ -77,10 +77,27 @@ require "./ple"
           ids = compact_ids(slots)
           up_offset = @bytes[0].to_i64 * ids.size
           down_offset = up_offset + @bytes[1].to_i64 * ids.size
-          gate = pack_tensor(infos[2], ids, @bytes[0], 0_i64)
-          up = pack_tensor(infos[3], ids, @bytes[1], up_offset)
-          down = pack_tensor(infos[4], ids, @bytes[2], down_offset)
-          {Moe::Weights.new(router, shared_router, gate, up, down, shared_gate, shared_up, shared_down), ids.size}
+          # Large mmap batches copy into three disjoint arena ranges. The
+          # positional reader requires a Crystal execution context.
+          if slots >= 16 && !@pread
+            gate = up = nil
+            gate_thread = Thread.new { gate = pack_tensor(infos[2], ids, @bytes[0], 0_i64) }
+            begin
+              up_thread = Thread.new { up = pack_tensor(infos[3], ids, @bytes[1], up_offset) }
+              begin
+                down = pack_tensor(infos[4], ids, @bytes[2], down_offset)
+              ensure
+                up_thread.join
+              end
+            ensure
+              gate_thread.join
+            end
+          else
+            gate = pack_tensor(infos[2], ids, @bytes[0], 0_i64)
+            up = pack_tensor(infos[3], ids, @bytes[1], up_offset)
+            down = pack_tensor(infos[4], ids, @bytes[2], down_offset)
+          end
+          {Moe::Weights.new(router, shared_router, gate.not_nil!, up.not_nil!, down, shared_gate, shared_up, shared_down), ids.size}
         end
 
         private def compact_ids(slots : Int32) : Array(UInt32)

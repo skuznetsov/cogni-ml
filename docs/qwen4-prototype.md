@@ -519,3 +519,34 @@ At length 128 the savings were under 1 µs per dispatch. All 45 Qwen4 specs
 passed with Metal API and shader validation enabled. On UD-IQ4_XS, the 24
 forced positions after a 127-token prefix also matched the original greedy
 IDs and their FP32 top-1 score digests at widths 1 and 2.
+
+### Parallel expert staging
+
+Windowed mmap batches of at least 16 positions copy the gate, up, and
+down expert matrices concurrently. The three copies read the same
+validated expert list and write disjoint ranges of the existing Metal
+arena. Both workers join before the next Metal command can read that
+arena. Narrow batches and the positional-read backend keep the serial
+copy path.
+
+An A/B/B/A test on the 64 GiB M2 Max used the UD-IQ4_XS checkpoint, a
+2,052-position prompt crossing the QSA cutoff, and width 32. The copy
+medians use the same seven sampled chunks in each run, at positions
+128 through 2,016. GPU timings and file-cache warmth varied between
+runs, so the CPU stage is the direct measure of this change.
+
+| Run | CPU staging per sampled chunk | Prefill |
+| --- | ---: | ---: |
+| Serial A1 | 93.69 ms | 39.88 s |
+| Parallel B1 | 62.27 ms | 30.90 s |
+| Parallel B2 | 60.40 ms | 31.30 s |
+| Serial A2 | 113.73 ms | 38.75 s |
+
+An additional run through the checked-in staging path measured
+61.36 ms for the same sampled stage and 30.39 s of prefill. The four
+generated IDs and the SHA-256 digests of all FP32 logits at each
+generation step matched across all five runs. The release CLI
+independently matched the reference prompt IDs, generated IDs and text
+at length 2,052 with mmap and at length 127 with positional reads.
+All 45 Qwen4 specs passed with Metal validation enabled. Swap usage
+was unchanged in the five sampled runs on this host.
