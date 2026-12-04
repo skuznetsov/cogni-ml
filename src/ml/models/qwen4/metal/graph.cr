@@ -13,7 +13,7 @@ require "./ple"
       alias Config = Recurrent::Config | AttentionConfig
       alias Layer = RecurrentBlock | AttentionBlock
 
-      MAX_PREFILL_BATCH = 4
+      MAX_PREFILL_BATCH = 64
 
       private record Activation, primary : View, secondary : View, mixed : View, inject : View, ple : View
 
@@ -21,8 +21,9 @@ require "./ple"
         def initialize(@weights : MappedWeights, @encoder : ML::Metal::ComputeEncoder, @prefix : String)
         end
 
-        def project(suffix : String, input : View, output : View, in_dim : Int32, out_dim : Int32) : Nil
-          @weights.encode_project(@encoder, @prefix + suffix, input, output, in_dim, out_dim)
+        def project(suffix : String, input : View, output : View, in_dim : Int32, out_dim : Int32,
+                    tokens : Int32 = 1) : Nil
+          @weights.encode_project(@encoder, @prefix + suffix, input, output, in_dim, out_dim, tokens)
         end
 
         def vector(suffix : String) : View
@@ -38,7 +39,6 @@ require "./ple"
         @arena : ML::MetalBuffer
         @control : ML::MetalBuffer
         @bytes : StaticArray(Int32, 3)
-        @slot_bytes : Int64
         @stride : Int64
 
         def initialize(@weights : MappedWeights, @pread : Bool, slots : Int32)
@@ -46,26 +46,19 @@ require "./ple"
           @experts = @weights.moe.experts
           first = @weights.moe.weight_infos(@weights.gguf, 0)
           @bytes = StaticArray[first[2], first[3], first[4]].map { |info| (info.data_bytes // @experts).to_i32 }
-          @slot_bytes = @bytes.sum.to_i64 * @top_k
-          @stride = @top_k.to_i64 * sizeof(UInt32)
-          @arena = ML::MetalBuffer.new(@slot_bytes * slots)
+          @stride = @top_k.to_i64 * sizeof(UInt32) * slots
+          @arena = ML::MetalBuffer.new(@bytes.sum.to_i64 * Math.min(@experts, @top_k * slots))
           @control = begin
-            ML::MetalBuffer.new(3 * @stride * slots)
+            ML::MetalBuffer.new(@stride * 3)
           rescue ex
             @arena.release
             raise ex
           end
-          slots.times do |slot|
-            offset = (3 * slot + 2) * @stride
-            compact_ids = (@control.contents.as(UInt8*) + offset).as(UInt32*)
-            @top_k.times { |rank| compact_ids[rank] = rank.to_u32 }
-          end
         end
 
-        def route(slot : Int32, *, compact : Bool = false) : Moe::Route
-          offset = slot * 3 * @stride
-          ids = View.new(@control, compact ? offset + 2 * @stride : offset)
-          Moe::Route.new(ids, View.new(@control, offset + @stride))
+        def route(*, compact : Bool = false) : Moe::Route
+          Moe::Route.new(View.new(@control, compact ? @stride * 2 : 0_i64, @stride),
+            View.new(@control, @stride, @stride))
         end
 
         def close : Nil
@@ -73,7 +66,7 @@ require "./ple"
           @arena.release
         end
 
-        def pack(layer : Int32, slots : Int32) : Array(Moe::Weights)
+        def pack(layer : Int32, slots : Int32) : {Moe::Weights, Int32}
           infos = @weights.moe.weight_infos(@weights.gguf, layer)
           router = @weights.tensor_view(infos[0])
           shared_router = @weights.tensor_view(infos[1])
@@ -81,33 +74,45 @@ require "./ple"
           shared_up = @weights.tensor_view(infos[6])
           shared_down = @weights.tensor_view(infos[7])
 
-          Array(Moe::Weights).new(slots) do |slot|
-            gate, up, down = pack_slot(slot, infos[2], infos[3], infos[4])
-            Moe::Weights.new(router, shared_router, gate, up, down, shared_gate, shared_up, shared_down)
-          end
+          ids = compact_ids(slots)
+          up_offset = @bytes[0].to_i64 * ids.size
+          down_offset = up_offset + @bytes[1].to_i64 * ids.size
+          gate = pack_tensor(infos[2], ids, @bytes[0], 0_i64)
+          up = pack_tensor(infos[3], ids, @bytes[1], up_offset)
+          down = pack_tensor(infos[4], ids, @bytes[2], down_offset)
+          {Moe::Weights.new(router, shared_router, gate, up, down, shared_gate, shared_up, shared_down), ids.size}
         end
 
-        private def pack_slot(slot : Int32, gate : TensorInfo, up : TensorInfo, down : TensorInfo)
-          ids = Slice.new((@control.contents.as(UInt8*) + 3 * slot * @stride).as(UInt32*), @top_k)
-          ids.each_with_index do |id, rank|
-            if id >= @experts || ids[0, rank].includes?(id)
-              raise IO::Error.new("Invalid Qwen4 expert IDs from the Metal router")
+        private def compact_ids(slots : Int32) : Array(UInt32)
+          original = @control.contents.as(UInt32*)
+          remapped = (@control.contents.as(UInt8*) + @stride * 2).as(UInt32*)
+          index = Slice(Int32).new(@experts, -1)
+          unique = Array(UInt32).new(Math.min(@experts, @top_k * slots))
+          slots.times do |slot|
+            base = slot * @top_k
+            ids = Slice.new(original + base, @top_k)
+            ids.each_with_index do |id, rank|
+              if id >= @experts || ids[0, rank].includes?(id)
+                raise IO::Error.new("Invalid Qwen4 expert IDs from the Metal router")
+              end
+              packed = index[id]
+              if packed == -1
+                packed = unique.size
+                index[id] = packed
+                unique << id
+              end
+              remapped[base + rank] = packed.to_u32
             end
           end
-
-          base = slot * @slot_bytes
-          up_offset = base + @bytes[0].to_i64 * @top_k
-          down_offset = up_offset + @bytes[1].to_i64 * @top_k
-          {pack_tensor(gate, ids, @bytes[0], base), pack_tensor(up, ids, @bytes[1], up_offset),
-           pack_tensor(down, ids, @bytes[2], down_offset)}
+          unique
         end
 
-        private def pack_tensor(info : TensorInfo, ids : Slice(UInt32), bytes : Int32, offset : Int64) : View
+        private def pack_tensor(info : TensorInfo, ids : Array(UInt32), bytes : Int32, offset : Int64) : View
           ids.each_with_index do |id, rank|
             destination = Bytes.new(@arena.contents.as(UInt8*) + offset + rank.to_i64 * bytes, bytes)
             @weights.copy_expert(info, id, destination, pread: @pread)
           end
-          View.new(@arena, offset, bytes.to_i64 * @top_k)
+          View.new(@arena, offset, bytes.to_i64 * ids.size)
         end
       end
 
@@ -117,7 +122,7 @@ require "./ple"
       @ple : Ple? = nil
       @closed = false
 
-      @activations : Array(Activation)
+      @activation : Activation
       @mixing : Mhc
       @block : View
       @scratch : View
@@ -131,7 +136,7 @@ require "./ple"
           raise ArgumentError.new("Qwen4 Metal prefill batch must be 1..#{MAX_PREFILL_BATCH}")
         end
         @mixing = Mhc.new(@width, @streams, rank, eps)
-        @activations, @block, @logits, @scratch = begin
+        @activation, @block, @logits, @scratch = begin
           configs.each do |config|
             @layers << case config
             when Recurrent::Config then RecurrentBlock.new(config)
@@ -145,20 +150,19 @@ require "./ple"
           @staging = ExpertStaging.new(@weights, staging_pread, @prefill_batch) unless resident
 
           hidden_bytes = @width.to_i64 * sizeof(Float32)
-          scratch_bytes = Math.max(@layers.max_of(&.workspace_bytes), @weights.moe.workspace_bytes(1))
-          scratch_bytes = Math.max(scratch_bytes, Math.max(@mixing.workspace_bytes, ple.workspace_bytes))
-          activations = Array(Activation).new(@prefill_batch) do
-            Activation.new(
-              allocate(hidden_bytes * @streams, ML::StorageMode::Shared),
-              allocate(hidden_bytes * @streams, ML::StorageMode::Private),
-              allocate(hidden_bytes, ML::StorageMode::Private),
-              allocate(@streams.to_i64 * sizeof(Float32), ML::StorageMode::Private),
-              allocate(@ple_elements.to_i64 * sizeof(Float32), ML::StorageMode::Shared),
-            )
-          end
+          scratch_bytes = Math.max(@layers.max_of { |layer| layer.workspace_bytes(@prefill_batch) },
+            @weights.moe.workspace_bytes(@prefill_batch))
+          scratch_bytes = Math.max(scratch_bytes, Math.max(@mixing.workspace_bytes(@prefill_batch), ple.workspace_bytes))
+          activation = Activation.new(
+            allocate(hidden_bytes * @streams * @prefill_batch, ML::StorageMode::Shared),
+            allocate(hidden_bytes * @streams * @prefill_batch, ML::StorageMode::Private),
+            allocate(hidden_bytes * @prefill_batch, ML::StorageMode::Private),
+            allocate(@streams.to_i64 * sizeof(Float32) * @prefill_batch, ML::StorageMode::Private),
+            allocate(@ple_elements.to_i64 * sizeof(Float32) * @prefill_batch, ML::StorageMode::Shared),
+          )
           {
-            activations,
-            allocate(hidden_bytes, ML::StorageMode::Private),
+            activation,
+            allocate(hidden_bytes * @prefill_batch, ML::StorageMode::Private),
             allocate(@vocab.to_i64 * sizeof(Float32), ML::StorageMode::Shared),
             allocate(scratch_bytes, ML::StorageMode::Private),
           }
@@ -188,25 +192,22 @@ require "./ple"
         end
 
         slots.times do |slot|
-          activation = @activations[slot]
           embedding = embeddings[slot]
-          destination = activation.primary.buffer.contents.as(Float32*)
+          destination = @activation.primary.buffer.contents.as(Float32*) + slot * @streams * @width
           @streams.times { |stream| (destination + stream * @width).copy_from(embedding.to_unsafe, @width) }
-          activation.ple.buffer.write(ple_embeddings[slot])
+          ple_destination = @activation.ple.buffer.contents.as(Float32*) + slot * @ple_elements
+          ple_destination.copy_from(ple_embeddings[slot].to_unsafe, @ple_elements)
         end
 
         if staging = @staging
           @layers.each_with_index do |layer, index|
             @weights.encode { |encoder| encode_layer(encoder, layer, index, position, slots, staging) }
-            bound = staging.pack(index, slots)
+            bound, experts = staging.pack(index, slots)
             @weights.encode do |encoder|
-              slots.times do |slot|
-                activation = @activations[slot]
-                streams, temporary = layer_views(activation, index)
-                @weights.moe.encode(encoder, bound[slot], activation.mixed, @block, @scratch, 1,
-                  compact_route: staging.route(slot, compact: true))
-                @mixing.encode_combine(encoder, temporary, @block, activation.inject, streams)
-              end
+              @weights.moe.encode(encoder, bound, @activation.mixed, @block, @scratch, slots,
+                compact_route: staging.route(compact: true), compact_experts: experts)
+              streams, temporary = layer_views(index)
+              combine(encoder, temporary, streams, slots)
             end
           end
           @weights.encode { |encoder| encode_head(encoder, slots - 1) } if logits
@@ -225,45 +226,54 @@ require "./ple"
                                index : Int32, position : Int32, slots : Int32,
                                staging : ExpertStaging?) : Nil
         weights = LayerWeights.new(@weights, encoder, "blk.#{index}.")
-        bound = @weights.moe.bind_weights(@weights.gguf, index) { |info| @weights.tensor_view(info) } unless staging
-        slots.times do |slot|
-          activation = @activations[slot]
-          streams, temporary = layer_views(activation, index)
-          if index == @ple_layer
-            @ple.not_nil!.encode(encoder, weights, activation.ple, temporary, streams, @scratch, position + slot)
+        streams, temporary = layer_views(index)
+        if index == @ple_layer
+          slots.times do |slot|
+            @ple.not_nil!.encode(encoder, weights, row(@activation.ple, slot, @ple_elements),
+              row(temporary, slot, @width * @streams), row(streams, slot, @width * @streams), @scratch, position + slot)
           end
-          mixed, inject = activation.mixed, activation.inject
-          @mixing.encode_pre(encoder, weights, "hc_attn", streams, mixed, inject, @scratch)
-          case layer
-          when RecurrentBlock
-            layer.encode(encoder, weights, mixed, @block, @scratch, @width)
-          when AttentionBlock
-            layer.encode(encoder, weights, mixed, @block, @scratch, position + slot)
-          end
-          @mixing.encode_combine(encoder, streams, @block, inject, temporary)
-          @mixing.encode_pre(encoder, weights, "hc_ffn", temporary, mixed, inject, @scratch)
-          if staging
-            router = weights.tensor("ffn_gate_inp.weight")
-            @weights.moe.encode_router(encoder, router, mixed, @scratch, staging.route(slot))
-          else
-            @weights.moe.encode(encoder, bound.not_nil!, mixed, @block, @scratch, 1)
-            @mixing.encode_combine(encoder, temporary, @block, inject, streams)
-          end
+        end
+
+        mixed, inject = @activation.mixed, @activation.inject
+        @mixing.encode_pre_batch(encoder, weights, "hc_attn", streams, mixed, inject, @scratch, slots)
+        case layer
+        when RecurrentBlock
+          layer.encode_batch(encoder, weights, mixed, @block, @scratch, @width, slots)
+        when AttentionBlock
+          layer.encode_batch(encoder, weights, mixed, @block, @scratch, position, slots)
+        end
+        combine(encoder, streams, temporary, slots)
+        @mixing.encode_pre_batch(encoder, weights, "hc_ffn", temporary, mixed, inject, @scratch, slots)
+        if staging
+          @weights.moe.encode_router(encoder, weights.tensor("ffn_gate_inp.weight"), mixed, @scratch, staging.route, slots)
+        else
+          bound = @weights.moe.bind_weights(@weights.gguf, index) { |info| @weights.tensor_view(info) }
+          @weights.moe.encode(encoder, bound, mixed, @block, @scratch, slots)
+          combine(encoder, temporary, streams, slots)
         end
       end
 
+      private def combine(encoder : ML::Metal::ComputeEncoder, streams : View, output : View, slots : Int32) : Nil
+        @mixing.encode_combine(encoder, streams, @block, @activation.inject, output, slots)
+      end
+
       private def encode_head(encoder : ML::Metal::ComputeEncoder, slot : Int32) : Nil
-        activation = @activations[slot]
         head = LayerWeights.new(@weights, encoder, "")
-        @mixing.encode_pre(encoder, head, "output_hc", activation.secondary, activation.mixed, activation.inject,
-          @scratch, merged: false)
-        head.project("output.weight", activation.mixed, @logits, @width, @vocab)
+        mixed = row(@activation.mixed, slot, @width)
+        @mixing.encode_pre(encoder, head, "output_hc", row(@activation.secondary, slot, @width * @streams),
+          mixed, row(@activation.inject, slot, @streams), @scratch, merged: false)
+        head.project("output.weight", mixed, @logits, @width, @vocab)
       end
 
       # Before PLE the residual occupies primary. At the PLE layer, write
       # the transformed residual to secondary and keep it there thereafter.
-      private def layer_views(activation : Activation, layer : Int32) : {View, View}
-        layer < @ple_layer ? {activation.primary, activation.secondary} : {activation.secondary, activation.primary}
+      private def layer_views(layer : Int32) : {View, View}
+        layer < @ple_layer ? {@activation.primary, @activation.secondary} : {@activation.secondary, @activation.primary}
+      end
+
+      private def row(view : View, index : Int32, elements : Int32) : View
+        bytes = elements.to_i64 * sizeof(Float32)
+        View.new(view.buffer, view.offset + bytes * index, bytes)
       end
 
       private def allocate(bytes : Int64, mode : ML::StorageMode) : View

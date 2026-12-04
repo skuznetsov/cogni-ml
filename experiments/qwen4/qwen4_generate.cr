@@ -30,7 +30,7 @@ require "../../src/ml/metal/process_lease"
       end
       options.on("--metal-graph", "Keep layer state and activations on Metal") { metal_graph = true }
       options.on("--staging-pread", "Read selected experts with pread in the windowed Metal graph") { staging_pread = true }
-      options.on("--prefill-batch N", "Metal prefill tokens per layer command (1..#{ML::GGUF::Qwen4::Metal::Decoder::MAX_PREFILL_BATCH})") do |value|
+      options.on("--prefill-batch N", "Metal prefill chunk width (1..#{ML::GGUF::Qwen4::Metal::Decoder::MAX_PREFILL_BATCH})") do |value|
         prefill_batch = value.to_i
       end
       options.on("-h", "--help", "Show this help") { puts options; exit 0 }

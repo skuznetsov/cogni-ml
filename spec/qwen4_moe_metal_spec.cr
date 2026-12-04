@@ -273,5 +273,149 @@ require "../src/ml/metal/process_lease"
         lease.close
       end
     end
+
+    it "matches full routing with compact unique experts for batches up to 64 tokens" do
+      lease = ML::Metal::ProcessLease.acquire
+      buffers = [] of ML::MetalBuffer
+      begin
+        unless ML::Metal::Device.init!
+          pending!("Metal device is unavailable")
+          next
+        end
+
+        hidden = 256
+        intermediate = 256
+        shared = 32
+        experts = 35
+        top_k = 2
+        max_tokens = 64
+        moe = Qwen4Moe.new(hidden, intermediate, shared, experts, top_k)
+        router = Array(Float32).new(hidden * experts) do |i|
+          i % hidden == 0 ? (i // hidden - 17).to_f32 : 0.0_f32
+        end
+        shared_router = Array(Float32).new(hidden, 0.0_f32)
+        quantized = {
+          "gate_exps"  => {:iq4_xs, hidden * intermediate, experts},
+          "up_exps"    => {:iq4_xs, hidden * intermediate, experts},
+          "down_exps"  => {:q4_k, intermediate * hidden, experts},
+          "gate_shexp" => {:q8_0, hidden * shared, 1},
+          "up_shexp"   => {:q8_0, hidden * shared, 1},
+          "down_shexp" => {:q8_0, shared * hidden, 1},
+        }
+        packed = {} of String => Bytes
+        quantized.each_with_index do |(name, (kind, elements, matrices)), index|
+          type = ML::GGUF::TensorType.parse(kind.to_s)
+          packed[name] = qwen4_moe_packed(type, elements * matrices, index.to_u64 + 71_u64)
+        end
+        dense = {"gate_inp" => router, "gate_inp_shexp" => shared_router}
+        views = {"gate_inp", "gate_inp_shexp", "gate_exps", "up_exps", "down_exps",
+                 "gate_shexp", "up_shexp", "down_shexp"}.map do |name|
+          bytes = if values = dense[name]?
+                    Slice.new(values.to_unsafe.as(UInt8*), values.size * sizeof(Float32))
+                  else
+                    packed[name]
+                  end
+          buffer = ML::MetalBuffer.new(bytes.size.to_i64)
+          buffers << buffer
+          buffer.contents.as(UInt8*).copy_from(bytes.to_unsafe, bytes.size)
+          Qwen4Moe::View.new(buffer)
+        end
+        weights = Qwen4Moe::Weights.new(*views)
+
+        compact_expert_ids = [34_u32, 33_u32, 0_u32, 1_u32]
+        compact_views = {"gate_exps", "up_exps", "down_exps"}.map do |name|
+          bytes = packed[name].size // experts
+          buffer = ML::MetalBuffer.new(bytes.to_i64 * compact_expert_ids.size)
+          buffers << buffer
+          compact_expert_ids.each_with_index do |id, slot|
+            source = packed[name][id.to_i * bytes, bytes]
+            (buffer.contents.as(UInt8*) + slot * bytes).copy_from(source.to_unsafe, bytes)
+          end
+          Qwen4Moe::View.new(buffer, 0_i64, bytes.to_i64 * compact_expert_ids.size)
+        end
+        compact_weights = Qwen4Moe::Weights.new(weights.router, weights.shared_router, *compact_views,
+          weights.shared_gate, weights.shared_up, weights.shared_down)
+
+        input_values = Array(Float32).new(max_tokens * hidden) do |i|
+          i % hidden == 0 ? ((i // hidden).even? ? 1.0_f32 : -1.0_f32) : 0.0_f32
+        end
+        input = ML::MetalBuffer.from_array(input_values)
+        full_output = ML::MetalBuffer.from_array(Array(Float32).new(max_tokens * hidden, -12345.0_f32))
+        compact_output = ML::MetalBuffer.from_array(Array(Float32).new(max_tokens * hidden, -12345.0_f32))
+        scalar_output = ML::MetalBuffer.from_array(Array(Float32).new(max_tokens * hidden, -12345.0_f32))
+        workspace = ML::MetalBuffer.new(moe.workspace_bytes(max_tokens))
+        scalar_workspace = ML::MetalBuffer.new(moe.workspace_bytes(1))
+        control = ML::MetalBuffer.new(2_i64 * max_tokens * top_k * sizeof(UInt32))
+        buffers.concat({input, full_output, compact_output, scalar_output, workspace, scalar_workspace, control})
+
+        input_view = Qwen4Moe::View.new(input)
+        full_view = Qwen4Moe::View.new(full_output)
+        compact_view = Qwen4Moe::View.new(compact_output)
+        scratch = Qwen4Moe::View.new(workspace)
+        max_routes = max_tokens * top_k
+        route = Qwen4Moe::Route.new(Qwen4Moe::View.new(control),
+          Qwen4Moe::View.new(control, max_routes.to_i64 * sizeof(Float32)))
+        route_ids = control.contents.as(UInt32*)
+        route_probabilities = (control.contents.as(Float32*) + max_routes)
+        lookup = {} of UInt32 => UInt32
+        compact_expert_ids.each_with_index { |id, slot| lookup[id] = slot.to_u32 }
+
+        {2, 4, 16, 64}.each do |tokens|
+          qwen4_moe_encode do |encoder|
+            moe.encode(encoder, weights, input_view, full_view, scratch, tokens)
+          end
+
+          active_routes = tokens * top_k
+          workspace_floats = workspace.contents.as(Float32*)
+          full_ids = (workspace_floats + tokens * experts).as(UInt32*)
+          full_probabilities = workspace_floats + tokens * experts + active_routes
+          routed_ids = Slice.new(full_ids, active_routes).to_a
+          routed_probabilities = Slice.new(full_probabilities, active_routes).to_a
+          standalone_route = Qwen4Moe::Route.new(
+            Qwen4Moe::View.new(workspace, tokens.to_i64 * experts * sizeof(Float32)),
+            Qwen4Moe::View.new(workspace, (tokens.to_i64 * experts + active_routes) * sizeof(Float32)))
+          qwen4_moe_encode do |encoder|
+            moe.encode_router(encoder, weights.router, input_view, Qwen4Moe::View.new(workspace),
+              standalone_route, tokens)
+          end
+          Slice.new(full_ids, active_routes).to_a.should eq(routed_ids)
+          Slice.new(full_probabilities, active_routes).to_a.should eq(routed_probabilities)
+
+          selected = routed_ids
+          selected.uniq.should eq(compact_expert_ids.uniq)
+          active_routes.times do |entry|
+            route_ids[entry] = lookup[selected[entry]]
+            route_probabilities[entry] = routed_probabilities[entry]
+          end
+
+          qwen4_moe_encode do |encoder|
+            moe.encode(encoder, compact_weights, input_view, compact_view, scratch, tokens,
+              compact_route: route, compact_experts: compact_expert_ids.size)
+          end
+
+          # Independent one-token commands exercise the scalar route and shared expert.
+          tokens.times do |token|
+            token_input = Qwen4Moe::View.new(input, token.to_i64 * hidden * sizeof(Float32))
+            token_output = Qwen4Moe::View.new(scalar_output, token.to_i64 * hidden * sizeof(Float32))
+            qwen4_moe_encode do |encoder|
+              moe.encode(encoder, weights, token_input, token_output,
+                Qwen4Moe::View.new(scalar_workspace), 1)
+            end
+          end
+
+          full_values = full_output.read(tokens * hidden)
+          compact_values = compact_output.read(tokens * hidden)
+          scalar_values = scalar_output.read(tokens * hidden)
+          compact_values.each_with_index do |value, index|
+            value.to_f64.should be_close(full_values[index].to_f64, 1.0e-6 + full_values[index].abs * 1.0e-6)
+            value.to_f64.should be_close(scalar_values[index].to_f64,
+              5.0e-5 + scalar_values[index].abs * 2.0e-5)
+          end
+        end
+      ensure
+        buffers.reverse_each &.release
+        lease.close
+      end
+    end
   end
 {% end %}

@@ -6,7 +6,7 @@ require "../../../core/buffer"
 
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   module ML::GGUF::Qwen4::Metal
-    # Decode-only Qwen4 QSA. It keeps the complete float cache on the GPU,
+    # Causal Qwen4 QSA. It keeps the complete float cache on the GPU,
     # ranks completed compression pools with the CPU reference's scorer, and
     # sends only the top pools plus the unfinished tail into dense GQA.
     class AttentionBlock
@@ -100,8 +100,8 @@ require "../../../core/buffer"
         @cache = ML::MetalBuffer.new(@cache_bytes, ML::StorageMode::Private)
       end
 
-      def workspace_bytes : Int64
-        @workspace.bytes
+      def workspace_bytes(tokens : Int32 = 1) : Int64
+        tokens == 1 ? @workspace.bytes : workspace_layout(tokens).bytes
       end
 
       def close : Nil
@@ -120,15 +120,33 @@ require "../../../core/buffer"
         workspace : View,
         position : Int32,
       ) : Nil
+        encode_rows(encoder, weights, input, output, workspace, position, 1) do |suffix, from, to, in_dim, out_dim|
+          weights.project(suffix, from, to, in_dim, out_dim)
+        end
+      end
+
+      def encode_batch(encoder : ML::Metal::ComputeEncoder, weights, input : View, output : View,
+                       workspace : View, position : Int32, tokens : Int32) : Nil
+        encode_rows(encoder, weights, input, output, workspace, position, tokens) do |suffix, from, to, in_dim, out_dim|
+          weights.project(suffix, from, to, in_dim, out_dim, tokens)
+        end
+      end
+
+      private def encode_rows(encoder : ML::Metal::ComputeEncoder, weights, input : View, output : View,
+                              workspace : View, position : Int32, tokens : Int32, &) : Nil
         ensure_open!
         validate_position!(position)
-        input_bytes = checked_bytes(1, @config.n_embd, "Qwen4 attention input")
-        output_bytes = checked_bytes(1, @config.n_embd, "Qwen4 attention output")
+        unless tokens.in?(1..(@capacity - @count)) && tokens - 1 <= Int32::MAX - position
+          raise ArgumentError.new("Qwen4 Metal attention batch exceeds the available positions")
+        end
+        input_bytes = checked_bytes(tokens, @config.n_embd, "Qwen4 attention input")
+        output_bytes = input_bytes
         input.validate!(input_bytes, "attention input")
         output.validate!(output_bytes, "attention output")
-        workspace.validate!(@workspace.bytes, "attention workspace")
-        validate_io_views!(input, output, workspace, input_bytes, output_bytes)
-        layout_views = workspace_views(workspace)
+        layout = tokens == 1 ? @workspace : workspace_layout(tokens)
+        workspace.validate!(layout.bytes, "attention workspace")
+        validate_io_views!(input, output, workspace, input_bytes, output_bytes, layout.bytes)
+        layout_views = workspace_views(workspace, layout)
 
         q_norm = weights.vector("attn_q_norm.weight")
         k_norm = weights.vector("attn_k_norm.weight")
@@ -140,15 +158,31 @@ require "../../../core/buffer"
           {index_q_norm, @config.index_head_dim, "index Q norm"},
           {index_k_norm, @config.index_head_dim, "index K norm"},
         }.each do |view, width, label|
-          validate_vector!(view, width, label, workspace, output, output_bytes)
+          validate_vector!(view, width, label, workspace, output, output_bytes, layout.bytes)
         end
 
-        weights.project("attn_q.weight", input, layout_views[:q_and_gate], @config.n_embd, @q_gate_width)
-        weights.project("attn_k.weight", input, layout_views[:raw_key], @config.n_embd, @kv_width)
-        weights.project("attn_v.weight", input, layout_views[:raw_value], @config.n_embd, @kv_width)
-        weights.project("indexer.q_proj.weight", input, layout_views[:raw_index_query], @config.n_embd, @index_width)
-        weights.project("indexer.k_proj.weight", input, layout_views[:raw_index_key], @config.n_embd, @config.index_head_dim)
+        yield "attn_q.weight", input, layout_views[:q_and_gate], @config.n_embd, @q_gate_width
+        yield "attn_k.weight", input, layout_views[:raw_key], @config.n_embd, @kv_width
+        yield "attn_v.weight", input, layout_views[:raw_value], @config.n_embd, @kv_width
+        yield "indexer.q_proj.weight", input, layout_views[:raw_index_query], @config.n_embd, @index_width
+        yield "indexer.k_proj.weight", input, layout_views[:raw_index_key], @config.n_embd, @config.index_head_dim
 
+        tokens.times do |row|
+          views = layout_views.merge({
+            q_and_gate:      row_view(layout_views[:q_and_gate], row, @q_gate_width),
+            raw_key:         row_view(layout_views[:raw_key], row, @kv_width),
+            raw_value:       row_view(layout_views[:raw_value], row, @kv_width),
+            raw_index_query: row_view(layout_views[:raw_index_query], row, @index_width),
+            raw_index_key:   row_view(layout_views[:raw_index_key], row, @config.index_head_dim),
+            context:         row_view(layout_views[:context], row, @q_width),
+          })
+          encode_token(encoder, views, q_norm, k_norm, index_q_norm, index_k_norm, position + row)
+        end
+        yield "attn_output.weight", layout_views[:context], output, @q_width, @config.n_embd
+      end
+
+      private def encode_token(encoder : ML::Metal::ComputeEncoder, layout_views, q_norm : View,
+                               k_norm : View, index_q_norm : View, index_k_norm : View, position : Int32) : Nil
         encode_prepare(encoder, layout_views, q_norm, k_norm, index_q_norm, position)
         @positions[@count] = position
         new_count = @count + 1
@@ -168,7 +202,6 @@ require "../../../core/buffer"
           encode_sparse_selection(encoder, layout_views, pool_count, new_count)
         end
         encode_context(encoder, layout_views, selected_count, sparse)
-        weights.project("attn_output.weight", layout_views[:context], output, @q_width, @config.n_embd)
 
         @count = new_count
         @last_position = position
@@ -194,17 +227,17 @@ require "../../../core/buffer"
         raise ArgumentError.new("Qwen4 Metal attention cache exceeded capacity #{@capacity}") if @count >= @capacity
       end
 
-      private def workspace_layout : WorkspaceLayout
+      private def workspace_layout(tokens : Int32 = 1) : WorkspaceLayout
         offset = 0_i64
-        q_and_gate, offset = workspace_slot(offset, @q_gate_width, "Q and gate projection")
-        raw_key, offset = workspace_slot(offset, @kv_width, "K projection")
-        raw_value, offset = workspace_slot(offset, @kv_width, "V projection")
-        raw_index_query, offset = workspace_slot(offset, @index_width, "index Q projection")
-        raw_index_key, offset = workspace_slot(offset, @config.index_head_dim, "index K projection")
+        q_and_gate, offset = workspace_slot(offset, @q_gate_width, "Q and gate projection", tokens)
+        raw_key, offset = workspace_slot(offset, @kv_width, "K projection", tokens)
+        raw_value, offset = workspace_slot(offset, @kv_width, "V projection", tokens)
+        raw_index_query, offset = workspace_slot(offset, @index_width, "index Q projection", tokens)
+        raw_index_key, offset = workspace_slot(offset, @config.index_head_dim, "index K projection", tokens)
         query, offset = workspace_slot(offset, @q_width, "query")
         gate, offset = workspace_slot(offset, @q_width, "gate")
         index_query, offset = workspace_slot(offset, @index_width, "index query")
-        context, offset = workspace_slot(offset, @q_width, "attention context")
+        context, offset = workspace_slot(offset, @q_width, "attention context", tokens)
         pool_mean, offset = workspace_slot(offset, @config.index_head_dim, "pooled index mean")
         scores, offset = workspace_slot(offset, @pool_capacity, "pool scores")
         ranked_pools, offset = workspace_slot(offset, @pool_capacity, "pool ranks")
@@ -213,53 +246,58 @@ require "../../../core/buffer"
           query, gate, index_query, context, pool_mean, scores, ranked_pools, selected_tokens, offset)
       end
 
-      private def workspace_slot(offset : Int64, elements : Int32, label : String) : {Int64, Int64}
-        bytes = checked_bytes(1, elements, "Qwen4 #{label}")
+      private def workspace_slot(offset : Int64, elements : Int32, label : String, tokens : Int32 = 1) : {Int64, Int64}
+        bytes = checked_bytes(tokens, elements, "Qwen4 #{label}")
         {offset, checked_add(offset, bytes, "Qwen4 attention workspace")}
       end
 
-      private def workspace_views(workspace : View) : NamedTuple(
+      private def workspace_views(workspace : View, layout : WorkspaceLayout) : NamedTuple(
         q_and_gate: View, raw_key: View, raw_value: View, raw_index_query: View, raw_index_key: View,
         query: View, gate: View, index_query: View, context: View, pool_mean: View, scores: View,
         ranked_pools: View, selected_tokens: View,
       )
         {
-          q_and_gate: View.new(workspace.buffer, workspace.offset + @workspace.q_and_gate),
-          raw_key: View.new(workspace.buffer, workspace.offset + @workspace.raw_key),
-          raw_value: View.new(workspace.buffer, workspace.offset + @workspace.raw_value),
-          raw_index_query: View.new(workspace.buffer, workspace.offset + @workspace.raw_index_query),
-          raw_index_key: View.new(workspace.buffer, workspace.offset + @workspace.raw_index_key),
-          query: View.new(workspace.buffer, workspace.offset + @workspace.query),
-          gate: View.new(workspace.buffer, workspace.offset + @workspace.gate),
-          index_query: View.new(workspace.buffer, workspace.offset + @workspace.index_query),
-          context: View.new(workspace.buffer, workspace.offset + @workspace.context),
-          pool_mean: View.new(workspace.buffer, workspace.offset + @workspace.pool_mean),
-          scores: View.new(workspace.buffer, workspace.offset + @workspace.scores),
-          ranked_pools: View.new(workspace.buffer, workspace.offset + @workspace.ranked_pools),
-          selected_tokens: View.new(workspace.buffer, workspace.offset + @workspace.selected_tokens),
+          q_and_gate: View.new(workspace.buffer, workspace.offset + layout.q_and_gate),
+          raw_key: View.new(workspace.buffer, workspace.offset + layout.raw_key),
+          raw_value: View.new(workspace.buffer, workspace.offset + layout.raw_value),
+          raw_index_query: View.new(workspace.buffer, workspace.offset + layout.raw_index_query),
+          raw_index_key: View.new(workspace.buffer, workspace.offset + layout.raw_index_key),
+          query: View.new(workspace.buffer, workspace.offset + layout.query),
+          gate: View.new(workspace.buffer, workspace.offset + layout.gate),
+          index_query: View.new(workspace.buffer, workspace.offset + layout.index_query),
+          context: View.new(workspace.buffer, workspace.offset + layout.context),
+          pool_mean: View.new(workspace.buffer, workspace.offset + layout.pool_mean),
+          scores: View.new(workspace.buffer, workspace.offset + layout.scores),
+          ranked_pools: View.new(workspace.buffer, workspace.offset + layout.ranked_pools),
+          selected_tokens: View.new(workspace.buffer, workspace.offset + layout.selected_tokens),
         }
       end
 
       private def validate_io_views!(input : View, output : View, workspace : View,
-                                     input_bytes : Int64, output_bytes : Int64) : Nil
+                                     input_bytes : Int64, output_bytes : Int64, workspace_bytes : Int64) : Nil
         unless input.buffer != @cache && output.buffer != @cache && workspace.buffer != @cache
           raise ArgumentError.new("Qwen4 Metal attention cache must be disjoint from caller views")
         end
         if input.overlaps?(input_bytes, output, output_bytes) ||
-           input.overlaps?(input_bytes, workspace, @workspace.bytes) ||
-           output.overlaps?(output_bytes, workspace, @workspace.bytes)
+           input.overlaps?(input_bytes, workspace, workspace_bytes) ||
+           output.overlaps?(output_bytes, workspace, workspace_bytes)
           raise ArgumentError.new("Qwen4 Metal attention input, output and workspace must be disjoint")
         end
       end
 
       private def validate_vector!(view : View, width : Int32, label : String,
-                                   workspace : View, output : View, output_bytes : Int64) : Nil
+                                   workspace : View, output : View, output_bytes : Int64, workspace_bytes : Int64) : Nil
         bytes = checked_bytes(1, width, "Qwen4 #{label}")
         view.validate!(bytes, label)
-        if view.buffer == @cache || view.overlaps?(bytes, workspace, @workspace.bytes) ||
+        if view.buffer == @cache || view.overlaps?(bytes, workspace, workspace_bytes) ||
            view.overlaps?(bytes, output, output_bytes)
           raise ArgumentError.new("Qwen4 Metal attention writable views overlap #{label}")
         end
+      end
+
+      private def row_view(view : View, row : Int32, width : Int32) : View
+        stride = width.to_i64 * sizeof(Float32)
+        View.new(view.buffer, view.offset + stride * row, stride)
       end
 
       private def encode_prepare(

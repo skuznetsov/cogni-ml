@@ -1,4 +1,5 @@
 require "./moe"
+require "./batch_projection"
 
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   module ML::GGUF::Qwen4::Metal
@@ -114,21 +115,24 @@ require "./moe"
       end
 
       def encode_project(encoder : ML::Metal::ComputeEncoder, name : String, input : View,
-                         output : View, in_dim : Int32, out_dim : Int32) : Nil
+                         output : View, in_dim : Int32, out_dim : Int32, tokens : Int32 = 1) : Nil
         ensure_open!
         info = tensor(name)
-        unless in_dim > 0 && out_dim > 0 && info.dims.size == 2 &&
+        unless tokens.in?(1..ExpertProjection::MAX_TOKENS) && in_dim > 0 && out_dim > 0 && info.dims.size == 2 &&
                info.dims[0] == in_dim && info.dims[1] == out_dim && in_dim % info.type.block_elements == 0
           raise ArgumentError.new("Invalid Qwen4 projection shape for #{name}")
         end
         input_bytes = in_dim.to_i64 * sizeof(Float32)
         output_bytes = out_dim.to_i64 * sizeof(Float32)
-        input.validate!(input_bytes, "projection input")
-        output.validate!(output_bytes, "projection output")
+        input.validate!(input_bytes * tokens, "projection input")
+        output.validate!(output_bytes * tokens, "projection output")
         weights = tensor_view(info)
-        if output.overlaps?(output_bytes, input, input_bytes) || output.overlaps?(output_bytes, weights, info.data_bytes)
+        if output.overlaps?(output_bytes * tokens, input, input_bytes * tokens) ||
+           output.overlaps?(output_bytes * tokens, weights, info.data_bytes)
           raise ArgumentError.new("Qwen4 projection output overlaps an input")
         end
+
+        return if BatchProjection.encode(encoder, info.type, weights, input, output, in_dim, out_dim, tokens)
 
         kernel, width, source = case info.type
                                 when .f32?  then {"simd_mv_f32_f32", 4, DENSE_SOURCE}
@@ -145,8 +149,8 @@ require "./moe"
         encoder.set_buffer(output.buffer, 2, ML::Metal::BufferAccess::Write, offset: output.offset)
         encoder.set_value(in_dim.to_u32, 3)
         encoder.set_value(out_dim.to_u32, 4)
-        encoder.set_value(1_u32, 5) unless info.type.bf16?
-        encoder.dispatch_threadgroups({(out_dim - 1) // width + 1, 1, 1}, {width * 32, 1, 1})
+        encoder.set_value(tokens.to_u32, 5) unless info.type.bf16?
+        encoder.dispatch_threadgroups({(out_dim - 1) // width + 1, tokens, 1}, {width * 32, 1, 1})
       end
 
       def vector_view(name : String) : View

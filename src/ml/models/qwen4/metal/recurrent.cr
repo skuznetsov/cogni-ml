@@ -3,7 +3,7 @@ require "./moe"
 
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   module ML::GGUF::Qwen4::Metal
-    # Encode-only, single-token Qwen4 Gated Delta Net. Each block owns its
+    # Encode-only Qwen4 Gated Delta Net. Each block owns its
     # persistent convolution and recurrent state on Metal; callers provide one
     # reusable scratch arena shared by the layer stack.
     class RecurrentBlock
@@ -25,8 +25,9 @@ require "./moe"
 
       # Bytes of temporary FP32 storage required by one encode. The persistent
       # per-layer convolution and recurrent state is allocated by this block.
-      def workspace_bytes : Int64
-        @workspace_bytes
+      def workspace_bytes(tokens : Int32 = 1) : Int64
+        qkv_bytes = @config.qkv_dim.to_i64 * sizeof(Float32)
+        (@workspace_bytes - qkv_bytes) * tokens + qkv_bytes
       end
 
       def close : Nil
@@ -45,19 +46,34 @@ require "./moe"
       def encode(encoder : ML::Metal::ComputeEncoder, weights,
                  input : View, output : View, workspace : View,
                  hidden : Int32) : Nil
+        encode_rows(encoder, weights, input, output, workspace, hidden, 1) do |suffix, from, to, in_dim, out_dim|
+          weights.project(suffix, from, to, in_dim, out_dim)
+        end
+      end
+
+      def encode_batch(encoder : ML::Metal::ComputeEncoder, weights, input : View, output : View,
+                       workspace : View, hidden : Int32, tokens : Int32) : Nil
+        encode_rows(encoder, weights, input, output, workspace, hidden, tokens) do |suffix, from, to, in_dim, out_dim|
+          weights.project(suffix, from, to, in_dim, out_dim, tokens)
+        end
+      end
+
+      private def encode_rows(encoder : ML::Metal::ComputeEncoder, weights, input : View, output : View,
+                              workspace : View, hidden : Int32, tokens : Int32, &) : Nil
         state = ensure_open!
-        unless hidden > 0
-          raise ArgumentError.new("Qwen4 recurrent hidden size must be positive")
+        unless hidden > 0 && tokens > 0
+          raise ArgumentError.new("Qwen4 recurrent hidden size and token count must be positive")
         end
 
-        input_bytes = hidden.to_i64 * sizeof(Float32)
+        input_bytes = tokens.to_i64 * hidden * sizeof(Float32)
+        required_workspace = workspace_bytes(tokens)
         output_bytes = input_bytes
         input.validate!(input_bytes, "recurrent input")
         output.validate!(output_bytes, "recurrent output")
-        workspace.validate!(@workspace_bytes, "recurrent workspace")
+        workspace.validate!(required_workspace, "recurrent workspace")
         if input.overlaps?(input_bytes, output, output_bytes) ||
-           workspace.overlaps?(@workspace_bytes, input, input_bytes) ||
-           workspace.overlaps?(@workspace_bytes, output, output_bytes)
+           workspace.overlaps?(required_workspace, input, input_bytes) ||
+           workspace.overlaps?(required_workspace, output, output_bytes)
           raise ArgumentError.new("Qwen4 recurrent input, output and workspace must be disjoint")
         end
 
@@ -70,10 +86,10 @@ require "./moe"
         qkv_bytes = qkv_dim.to_i64 * sizeof(Float32)
         value_bytes = value_dim.to_i64 * sizeof(Float32)
 
-        qkvz = workspace_part(workspace, 0_i64, qkvz_bytes)
-        beta_alpha = workspace_part(workspace, qkvz_bytes, beta_alpha_bytes)
-        qkv = workspace_part(workspace, qkvz_bytes + beta_alpha_bytes, qkv_bytes)
-        core = workspace_part(workspace, qkvz_bytes + beta_alpha_bytes + qkv_bytes, value_bytes)
+        qkvz = workspace_part(workspace, 0_i64, qkvz_bytes * tokens)
+        beta_alpha = workspace_part(workspace, qkvz_bytes * tokens, beta_alpha_bytes * tokens)
+        qkv = workspace_part(workspace, (qkvz_bytes + beta_alpha_bytes) * tokens, qkv_bytes)
+        core = workspace_part(workspace, (qkvz_bytes + beta_alpha_bytes) * tokens + qkv_bytes, value_bytes * tokens)
 
         conv_weights = weights.vector("ssm_conv1d.weight")
         dt_bias = weights.vector("ssm_dt.bias")
@@ -88,7 +104,7 @@ require "./moe"
           {dt_bias, @config.time_step_rank.to_i64 * sizeof(Float32)},
           {ssm_a, @config.time_step_rank.to_i64 * sizeof(Float32)},
           {norm, @config.state_size.to_i64 * sizeof(Float32)} }.each do |weight, bytes|
-          if output.overlaps?(output_bytes, weight, bytes) || workspace.overlaps?(@workspace_bytes, weight, bytes)
+          if output.overlaps?(output_bytes, weight, bytes) || workspace.overlaps?(required_workspace, weight, bytes)
             raise ArgumentError.new("Qwen4 recurrent writable views must not overlap weights")
           end
         end
@@ -101,8 +117,8 @@ require "./moe"
         recurrent_pipeline("qwen4_recurrent_delta_step")
         recurrent_pipeline("qwen4_recurrent_post_norm_gate")
 
-        weights.project("attn_qkv_gate.weight", input, qkvz, hidden, qkv_gate_dim)
-        weights.project("ssm_beta_alpha.weight", input, beta_alpha, hidden, beta_alpha_dim)
+        yield "attn_qkv_gate.weight", input, qkvz, hidden, qkv_gate_dim
+        yield "ssm_beta_alpha.weight", input, beta_alpha, hidden, beta_alpha_dim
 
         unless @initialized
           encoder.set_pipeline(zero_pipeline.not_nil!)
@@ -112,11 +128,16 @@ require "./moe"
           @initialized = true
         end
 
-        recurrent_conv(encoder, state, qkvz, conv_weights, qkv)
-        recurrent_norm_qk(encoder, qkv)
-        recurrent_delta_step(encoder, state, qkv, beta_alpha, dt_bias, ssm_a, core)
-        recurrent_post_norm_gate(encoder, qkvz, core, norm)
-        weights.project("ssm_out.weight", core, output, value_dim, hidden)
+        tokens.times do |row|
+          token_qkvz = workspace_part(qkvz, qkvz_bytes * row, qkvz_bytes)
+          token_beta_alpha = workspace_part(beta_alpha, beta_alpha_bytes * row, beta_alpha_bytes)
+          token_core = workspace_part(core, value_bytes * row, value_bytes)
+          recurrent_conv(encoder, state, token_qkvz, conv_weights, qkv)
+          recurrent_norm_qk(encoder, qkv)
+          recurrent_delta_step(encoder, state, qkv, token_beta_alpha, dt_bias, ssm_a, token_core)
+          recurrent_post_norm_gate(encoder, token_qkvz, token_core, norm)
+        end
+        yield "ssm_out.weight", core, output, value_dim, hidden
       end
 
       private def compute_workspace_bytes : Int64
@@ -136,7 +157,7 @@ require "./moe"
       end
 
       private def workspace_part(workspace : View, byte_offset : Int64, bytes : Int64) : View
-        view = View.new(workspace.buffer, workspace.offset + byte_offset)
+        view = View.new(workspace.buffer, workspace.offset + byte_offset, bytes)
         view.validate!(bytes, "recurrent workspace region")
         view
       end

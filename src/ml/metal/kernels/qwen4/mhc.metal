@@ -16,7 +16,8 @@ kernel void qwen4_mhc_normalize(
     const uint stream = tgpig.y;
     if (stream >= count) return;
     threadgroup float partial[QWEN4_MHC_THREADS];
-    const uint base = stream * width;
+    const uint gamma_base = stream * width;
+    const uint base = tgpig.z * width * count + gamma_base;
     float local_max = 0.0f;
     for (uint channel = lane; channel < width; channel += QWEN4_MHC_THREADS) {
         local_max = max(local_max, abs(streams[base + channel]));
@@ -56,7 +57,7 @@ kernel void qwen4_mhc_normalize(
     for (uint channel = lane; channel < width; channel += QWEN4_MHC_THREADS) {
         const float value = streams[base + channel];
         const float unit = scale > 1.0f ? value / scale : value;
-        normalized[base + channel] = unit * inverse * gamma[base + channel];
+        normalized[base + channel] = unit * inverse * gamma[gamma_base + channel];
     }
 }
 
@@ -77,22 +78,44 @@ kernel void qwen4_mhc_prepare_down(
     }
 }
 
+kernel void qwen4_mhc_prepare_batch(
+    device const float* projected [[buffer(0)]],
+    device float* inject [[buffer(1)]],
+    device float* prepared [[buffer(2)]],
+    constant uint& rank [[buffer(3)]],
+    constant uint& count [[buffer(4)]],
+    uint2 position [[thread_position_in_grid]])
+{
+    const uint index = position.x;
+    const uint row = position.y;
+    const uint base = row * (rank + count);
+    if (index < rank) {
+        const float scaled = projected[base + index] / float(count);
+        prepared[row * rank + index] = scaled / (1.0f + exp(-scaled));
+    }
+    if (index < count) {
+        inject[row * count + index] = projected[base + rank + index] / float(count);
+    }
+}
+
 kernel void qwen4_mhc_mix(
     device const float* normalized [[buffer(0)]],
     device const float* gates [[buffer(1)]],
     device float* mixed [[buffer(2)]],
     constant uint& width [[buffer(3)]],
     constant uint& count [[buffer(4)]],
-    uint channel [[thread_position_in_grid]])
+    uint2 position [[thread_position_in_grid]])
 {
+    const uint channel = position.x;
     if (channel >= width) return;
+    const uint base = position.y * width * count;
     float sum = 0.0f;
     for (uint stream = 0; stream < count; ++stream) {
-        const uint index = stream * width + channel;
+        const uint index = base + stream * width + channel;
         const float gate = 1.0f / (1.0f + exp(-gates[index]));
         sum += normalized[index] * gate;
     }
-    mixed[channel] = sum / float(count);
+    mixed[position.y * width + channel] = sum / float(count);
 }
 
 kernel void qwen4_mhc_combine(
@@ -102,11 +125,13 @@ kernel void qwen4_mhc_combine(
     device float* output [[buffer(3)]],
     constant uint& width [[buffer(4)]],
     constant uint& count [[buffer(5)]],
-    uint index [[thread_position_in_grid]])
+    uint2 position [[thread_position_in_grid]])
 {
+    const uint index = position.x;
     if (index >= width * count) return;
     const uint stream = index / width;
     const uint channel = index - stream * width;
-    const float scatter = 2.0f / (1.0f + exp(-inject[stream]));
-    output[index] = streams[index] + block[channel] * scatter;
+    const uint residual = position.y * width * count + index;
+    const float scatter = 2.0f / (1.0f + exp(-inject[position.y * count + stream]));
+    output[residual] = streams[residual] + block[position.y * width + channel] * scatter;
 }

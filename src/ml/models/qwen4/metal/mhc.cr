@@ -29,8 +29,10 @@ require "./expert_projection"
       # FP32 normalized streams, merged down/injection projection, and up gates.
       # The extra injection rows are reserved even when merged=false so callers
       # can size one stable workspace for both supported variants.
-      def workspace_bytes : Int64
-        stream_bytes + projection_bytes(true) + stream_bytes
+      def workspace_bytes(tokens : Int32 = 1) : Int64
+        raise ArgumentError.new("Invalid Qwen4 mHC token count") if tokens < 1
+        total = (stream_bytes + projection_bytes(true) + stream_bytes) * tokens
+        tokens == 1 ? total : total + projection_bytes(false) * tokens
       end
 
       # Encode RMS normalization, down projection, SiLU, up projection, gated
@@ -47,48 +49,76 @@ require "./expert_projection"
         *,
         merged : Bool = true,
       ) : Nil
-        streams_bytes = stream_bytes
-        mixed_bytes = vector_bytes(@width)
-        inject_bytes = vector_bytes(@count)
-        normalized_bytes = streams_bytes
-        projected_bytes = projection_bytes(merged)
-        gates_bytes = streams_bytes
-        required_workspace = workspace_bytes
+        encode_pre_rows(encoder, weights, name, streams, mixed, inject, workspace, 1, merged) do |suffix, input, output, in_dim, out_dim|
+          weights.project(suffix, input, output, in_dim, out_dim)
+        end
+      end
+
+      def encode_pre_batch(encoder : ML::Metal::ComputeEncoder, weights, name : String,
+                           streams : View, mixed : View, inject : View, workspace : View,
+                           tokens : Int32) : Nil
+        encode_pre_rows(encoder, weights, name, streams, mixed, inject, workspace, tokens, true) do |suffix, input, output, in_dim, out_dim|
+          weights.project(suffix, input, output, in_dim, out_dim, tokens)
+        end
+      end
+
+      private def encode_pre_rows(encoder : ML::Metal::ComputeEncoder, weights, name : String,
+                                  streams : View, mixed : View, inject : View, workspace : View,
+                                  tokens : Int32, merged : Bool, &) : Nil
+        streams_bytes = stream_bytes * tokens
+        mixed_bytes = vector_bytes(@width) * tokens
+        inject_bytes = vector_bytes(@count) * tokens
+        projected_bytes = projection_bytes(merged) * tokens
+        required_workspace = workspace_bytes(tokens)
 
         streams.validate!(streams_bytes, "mHC streams")
         mixed.validate!(mixed_bytes, "mHC mixed output")
         inject.validate!(inject_bytes, "mHC injection output")
         workspace.validate!(required_workspace, "mHC workspace")
         gamma = weights.vector("#{name}_norm.weight")
-        gamma.validate!(streams_bytes, "mHC norm weights")
+        gamma.validate!(stream_bytes, "mHC norm weights")
 
         reject_overlap!(workspace, required_workspace, streams, streams_bytes, "mHC workspace and streams must be disjoint")
         reject_overlap!(workspace, required_workspace, mixed, mixed_bytes, "mHC workspace and mixed output must be disjoint")
         reject_overlap!(workspace, required_workspace, inject, inject_bytes, "mHC workspace and injection output must be disjoint")
-        reject_overlap!(workspace, required_workspace, gamma, streams_bytes, "mHC workspace and norm weights must be disjoint")
+        reject_overlap!(workspace, required_workspace, gamma, stream_bytes, "mHC workspace and norm weights must be disjoint")
         reject_overlap!(mixed, mixed_bytes, streams, streams_bytes, "mHC mixed output and streams must be disjoint")
-        reject_overlap!(mixed, mixed_bytes, gamma, streams_bytes, "mHC mixed output and norm weights must be disjoint")
+        reject_overlap!(mixed, mixed_bytes, gamma, stream_bytes, "mHC mixed output and norm weights must be disjoint")
         reject_overlap!(inject, inject_bytes, streams, streams_bytes, "mHC injection output and streams must be disjoint")
-        reject_overlap!(inject, inject_bytes, gamma, streams_bytes, "mHC injection output and norm weights must be disjoint")
+        reject_overlap!(inject, inject_bytes, gamma, stream_bytes, "mHC injection output and norm weights must be disjoint")
         reject_overlap!(mixed, mixed_bytes, inject, inject_bytes, "mHC mixed and injection outputs must be disjoint")
 
-        normalized = View.new(workspace.buffer, workspace.offset)
-        projected = View.new(workspace.buffer, workspace.offset + normalized_bytes)
-        gates = View.new(workspace.buffer, workspace.offset + normalized_bytes + projection_bytes(true))
-        normalized.validate!(normalized_bytes, "mHC normalized workspace")
-        projected.validate!(projected_bytes, "mHC projection workspace")
-        gates.validate!(gates_bytes, "mHC gate workspace")
+        normalized = View.new(workspace.buffer, workspace.offset, streams_bytes)
+        projected = View.new(workspace.buffer, workspace.offset + streams_bytes, projected_bytes)
+        gates = View.new(workspace.buffer, workspace.offset + streams_bytes + projection_bytes(true) * tokens, streams_bytes)
 
-        encode_normalize(encoder, streams, gamma, normalized)
+        encode_normalize(encoder, streams, gamma, normalized, tokens)
         down_suffix = merged ? "#{name}_down_inject.weight" : "#{name}_down.weight"
         down_outputs = merged ? @rank + @count : @rank
-        weights.project(down_suffix, normalized, projected, @count * @width, down_outputs)
-        encode_prepare_down(encoder, projected, inject, merged)
-        weights.project("#{name}_up.weight", projected, gates, @rank, @count * @width)
-        encode_mix(encoder, normalized, gates, mixed)
+        yield down_suffix, normalized, projected, @count * @width, down_outputs
+        prepared = if tokens == 1
+                     encode_prepare_down(encoder, projected, inject, merged)
+                     projected
+                   else
+                     compact = View.new(workspace.buffer, gates.offset + streams_bytes, projection_bytes(false) * tokens)
+                     encode_prepare_batch(encoder, projected, inject, compact, tokens)
+                     compact
+                   end
+        yield "#{name}_up.weight", prepared, gates, @rank, @count * @width
+        encode_mix(encoder, normalized, gates, mixed, tokens)
       end
 
-      # Scatter the block result into every residual stream. Exact in-place
+      private def encode_prepare_batch(encoder, projected, inject, prepared, tokens) : Nil
+        encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen4_mhc_prepare_batch", KERNELS))
+        encoder.set_buffer(projected.buffer, 0, offset: projected.offset)
+        encoder.set_buffer(inject.buffer, 1, ML::Metal::BufferAccess::Write, offset: inject.offset)
+        encoder.set_buffer(prepared.buffer, 2, ML::Metal::BufferAccess::Write, offset: prepared.offset)
+        encoder.set_value(@rank.to_u32, 3)
+        encoder.set_value(@count.to_u32, 4)
+        encoder.dispatch_threadgroups({(Math.max(@rank, @count) + 127) // 128, tokens, 1}, {128, 1, 1})
+      end
+
+      # Scatter each token's block result into its residual streams. Exact in-place
       # streams/output aliasing is safe; partial overlap and read aliasing are not.
       def encode_combine(
         encoder : ML::Metal::ComputeEncoder,
@@ -96,10 +126,12 @@ require "./expert_projection"
         block : View,
         inject : View,
         output : View,
+        tokens : Int32 = 1,
       ) : Nil
-        streams_bytes = stream_bytes
-        block_bytes = vector_bytes(@width)
-        inject_bytes = vector_bytes(@count)
+        raise ArgumentError.new("Invalid Qwen4 mHC token count") if tokens < 1
+        streams_bytes = stream_bytes * tokens
+        block_bytes = vector_bytes(@width) * tokens
+        inject_bytes = vector_bytes(@count) * tokens
         streams.validate!(streams_bytes, "mHC residual streams")
         block.validate!(block_bytes, "mHC block output")
         inject.validate!(inject_bytes, "mHC injection")
@@ -119,10 +151,10 @@ require "./expert_projection"
         encoder.set_buffer(output.buffer, 3, ML::Metal::BufferAccess::Write, offset: output.offset)
         encoder.set_value(@width.to_u32, 4)
         encoder.set_value(@count.to_u32, 5)
-        encoder.dispatch_1d(@width * @count)
+        encoder.dispatch_2d(@width * @count, tokens, {THREADS, 1})
       end
 
-      private def encode_normalize(encoder, streams, gamma, output) : Nil
+      private def encode_normalize(encoder, streams, gamma, output, tokens) : Nil
         pipeline = ML::Metal::PipelineCache.get_or_compile("qwen4_mhc_normalize", KERNELS)
         unless pipeline.max_total_threads_per_threadgroup >= THREADS
           raise "Unsupported Metal threadgroup size for Qwen4 mHC RMSNorm"
@@ -134,7 +166,7 @@ require "./expert_projection"
         encoder.set_value(@width.to_u32, 3)
         encoder.set_value(@count.to_u32, 4)
         encoder.set_value(@epsilon, 5)
-        encoder.dispatch_threadgroups({1, @count, 1}, {THREADS, 1, 1})
+        encoder.dispatch_threadgroups({1, @count, tokens}, {THREADS, 1, 1})
       end
 
       private def encode_prepare_down(encoder, projected, inject, merged) : Nil
@@ -147,14 +179,14 @@ require "./expert_projection"
         encoder.dispatch_1d(Math.max(@rank, @count))
       end
 
-      private def encode_mix(encoder, normalized, gates, mixed) : Nil
+      private def encode_mix(encoder, normalized, gates, mixed, tokens) : Nil
         encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen4_mhc_mix", KERNELS))
         encoder.set_buffer(normalized.buffer, 0, offset: normalized.offset)
         encoder.set_buffer(gates.buffer, 1, offset: gates.offset)
         encoder.set_buffer(mixed.buffer, 2, ML::Metal::BufferAccess::Write, offset: mixed.offset)
         encoder.set_value(@width.to_u32, 3)
         encoder.set_value(@count.to_u32, 4)
-        encoder.dispatch_1d(@width)
+        encoder.dispatch_2d(@width, tokens, {THREADS, 1})
       end
 
       private def reject_overlap!(target, target_bytes, other, other_bytes, message) : Nil

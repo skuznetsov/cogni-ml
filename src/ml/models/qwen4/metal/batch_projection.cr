@@ -1,0 +1,101 @@
+require "../../../formats/gguf/reader"
+require "./expert_projection"
+
+{% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+  require "../../../metal/dispatch"
+
+  module ML::GGUF::Qwen4::Metal
+    # Dense token-major projections with weight reuse. Wide batches share a
+    # matrix tile, while short batches use SIMD kernels for supported shapes.
+    module BatchProjection
+      MAX_TOKENS = 64
+      SIMD_WIDTH = 32
+      OUTPUTS_PER_GROUP = 4
+      TOKENS_PER_GROUP = 4
+      THREADS_PER_GROUP = SIMD_WIDTH * OUTPUTS_PER_GROUP
+
+      private SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/batch_projection.metal") }} +
+                       {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/batch_q8.metal") }} +
+                       {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/batch_matrix.metal") }}
+      private MATRIX_TILE = 32
+
+      def self.encode(encoder : ML::Metal::ComputeEncoder, type : TensorType,
+                     weights : ExpertProjection::View, input : ExpertProjection::View,
+                     output : ExpertProjection::View, in_dim : Int32, out_dim : Int32,
+                     tokens : Int32) : Bool
+        return false unless tokens.in?(2..MAX_TOKENS) && in_dim > 0 && out_dim > 0
+        return false unless in_dim % type.block_elements == 0
+        tile_rows = OUTPUTS_PER_GROUP
+        tile_tokens = TOKENS_PER_GROUP
+        kernel_name = if tokens >= 16 && out_dim > 1 && in_dim % MATRIX_TILE == 0 && matrix_type?(type)
+                        tile_rows = tile_tokens = MATRIX_TILE
+                        "qwen4_dense_matrix_projection"
+                      elsif type.q8_0?
+                        "qwen4_dense_batch_projection_q8"
+                      elsif type.q6_k? && in_dim == 256 && tokens <= 4
+                        "qwen4_dense_batch_projection_q6k"
+                      elsif type.bf16?
+                        "qwen4_dense_batch_projection_bf16"
+                      else
+                        return false
+                      end
+
+        weight_bytes = dense_weight_bytes(type, in_dim, out_dim)
+        input_bytes = tokens.to_i64 * in_dim * sizeof(Float32)
+        output_bytes = tokens.to_i64 * out_dim * sizeof(Float32)
+        weights.validate!(weight_bytes, "batch projection weights")
+        input.validate!(input_bytes, "batch projection input")
+        output.validate!(output_bytes, "batch projection output")
+
+        if output.overlaps?(output_bytes, weights, weight_bytes) ||
+           output.overlaps?(output_bytes, input, input_bytes)
+          raise ArgumentError.new("Qwen4 batch projection output must not overlap a read view")
+        end
+
+        pipeline = ML::Metal::PipelineCache.get_or_compile(kernel_name, SOURCE)
+        unless pipeline.thread_execution_width == SIMD_WIDTH &&
+               pipeline.max_total_threads_per_threadgroup >= THREADS_PER_GROUP
+          raise "Unsupported Metal SIMD layout for Qwen4 batch projection"
+        end
+
+        encoder.set_pipeline(pipeline)
+        encoder.set_buffer(weights.buffer, 0, offset: weights.offset, length: weight_bytes)
+        encoder.set_buffer(input.buffer, 1, offset: input.offset, length: input_bytes)
+        encoder.set_buffer(output.buffer, 2, ML::Metal::BufferAccess::Write,
+          offset: output.offset, length: output_bytes)
+        encoder.set_value(in_dim.to_u32, 3)
+        encoder.set_value(out_dim.to_u32, 4)
+        encoder.set_value(tokens.to_u32, 5)
+        encoder.set_value(matrix_format(type), 6) if tile_rows == MATRIX_TILE
+        encoder.dispatch_threadgroups(
+          {(out_dim - 1) // tile_rows + 1,
+           (tokens - 1) // tile_tokens + 1, 1},
+          {THREADS_PER_GROUP, 1, 1}
+        )
+        true
+      end
+
+      private def self.matrix_type?(type : TensorType) : Bool
+        type.f32? || type.bf16? || type.q8_0? || type.q5_k?
+      end
+
+      private def self.matrix_format(type : TensorType) : UInt32
+        case type
+        when .f32?  then 0_u32
+        when .bf16? then 1_u32
+        when .q8_0? then 2_u32
+        when .q5_k? then 3_u32
+        else             raise ArgumentError.new("Unsupported Qwen4 batch projection format #{type}")
+        end
+      end
+
+      private def self.dense_weight_bytes(type : TensorType, in_dim : Int32, out_dim : Int32) : Int64
+        row_bytes = (in_dim.to_i64 // type.block_elements) * type.block_bytes
+        if row_bytes <= 0 || out_dim.to_i64 > Int64::MAX // row_bytes
+          raise ArgumentError.new("Qwen4 batch projection weight size exceeds Int64")
+        end
+        row_bytes * out_dim
+      end
+    end
+  end
+{% end %}

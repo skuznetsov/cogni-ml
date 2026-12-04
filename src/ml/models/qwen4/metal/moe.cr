@@ -1,4 +1,4 @@
-require "./expert_projection"
+require "./batch_projection"
 
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   module ML::GGUF::Qwen4::Metal
@@ -23,8 +23,6 @@ require "./expert_projection"
 
       @up_projection : ExpertProjection
       @down_projection : ExpertProjection
-      @compact_up : ExpertProjection
-      @compact_down : ExpertProjection
 
       def initialize(@hidden : Int32, @intermediate : Int32, @shared : Int32,
                      @experts : Int32, @top_k : Int32)
@@ -35,8 +33,6 @@ require "./expert_projection"
         end
         @up_projection = ExpertProjection.new(@hidden, @intermediate, @experts)
         @down_projection = ExpertProjection.new(@intermediate, @hidden, @experts, type: :q4_k)
-        @compact_up = ExpertProjection.new(@hidden, @intermediate, @top_k)
-        @compact_down = ExpertProjection.new(@intermediate, @hidden, @top_k, type: :q4_k)
       end
 
       def self.from_gguf(gguf : GGUFFile) : self
@@ -97,13 +93,28 @@ require "./expert_projection"
       # using the same four-byte alignment. Keep the views alive through GPU
       # completion. The active ranges must be disjoint, including any aliases
       # created by wrapping the same storage in distinct Metal buffers.
+      # A compact route is token-major; its IDs address compact expert slots,
+      # and gate/up/down each contain one contiguous slice per slot. Batched
+      # callers supply the number of unique slots in compact_experts.
       def encode(encoder : ML::Metal::ComputeEncoder, weights : Weights, input : View,
-                 output : View, workspace : View, tokens : Int32, *, compact_route : Route? = nil) : Nil
-        if compact_route && tokens != 1
-          raise ArgumentError.new("Packed Qwen4 experts require one token")
+                 output : View, workspace : View, tokens : Int32, *, compact_route : Route? = nil,
+                 compact_experts : Int32 = 0) : Nil
+        compact_count = 0
+        if compact_route
+          if compact_experts == 0 && tokens == 1
+            # Preserve the original scalar compact-route call shape.
+            compact_count = @top_k
+          else
+            compact_count = compact_experts
+          end
+          unless compact_count.in?(1..Math.min(@experts, tokens * @top_k))
+            raise ArgumentError.new("Invalid compact Qwen4 expert count for the token batch")
+          end
+        elsif compact_experts != 0
+          raise ArgumentError.new("Qwen4 compact expert count requires a compact route")
         end
-        up_projection = compact_route ? @compact_up : @up_projection
-        down_projection = compact_route ? @compact_down : @down_projection
+        gate_bytes = compact_route ? @up_projection.weight_bytes(compact_count) : @up_projection.weight_bytes
+        down_bytes = compact_route ? @down_projection.weight_bytes(compact_count) : @down_projection.weight_bytes
         sizes = workspace_sizes(tokens)
         io_bytes = tokens.to_i64 * @hidden * sizeof(Float32)
         total = sizes.sum
@@ -115,20 +126,23 @@ require "./expert_projection"
           raise ArgumentError.new("Qwen4 MoE input, output and workspace must be disjoint")
         end
         if compact_route
-          route_bytes = @top_k.to_i64 * sizeof(UInt32)
+          route_bytes = tokens.to_i64 * @top_k * sizeof(UInt32)
           {compact_route.ids, compact_route.probabilities}.each do |view|
             view.validate!(route_bytes, "packed MoE route")
             if workspace.overlaps?(total, view, route_bytes) || output.overlaps?(io_bytes, view, route_bytes)
               raise ArgumentError.new("Qwen4 MoE writable views must not overlap the route")
             end
           end
+          if compact_route.ids.overlaps?(route_bytes, compact_route.probabilities, route_bytes)
+            raise ArgumentError.new("Qwen4 packed route IDs and probabilities must be disjoint")
+          end
         end
         {
           {weights.router, @hidden.to_i64 * @experts * sizeof(Float32)},
           {weights.shared_router, @hidden.to_i64 * sizeof(Float32)},
-          {weights.gate, up_projection.weight_bytes},
-          {weights.up, up_projection.weight_bytes},
-          {weights.down, down_projection.weight_bytes},
+          {weights.gate, gate_bytes},
+          {weights.up, gate_bytes},
+          {weights.down, down_bytes},
           {weights.shared_gate, q8_bytes(@hidden, @shared)},
           {weights.shared_up, q8_bytes(@hidden, @shared)},
           {weights.shared_down, q8_bytes(@shared, @hidden)},
@@ -151,10 +165,12 @@ require "./expert_projection"
         else
           encode_router(encoder, weights.router, input, logits, Route.new(ids, probabilities), tokens)
         end
-        up_projection.encode(encoder, weights.gate, input, ids, gate, tokens, @top_k)
-        up_projection.encode(encoder, weights.up, input, ids, up, tokens, @top_k)
+        active_experts = compact_route ? compact_count : nil
+        @up_projection.encode(encoder, weights.gate, input, ids, gate, tokens, @top_k, compact_experts: active_experts)
+        @up_projection.encode(encoder, weights.up, input, ids, up, tokens, @top_k, compact_experts: active_experts)
         encode_swiglu(encoder, gate, up, tokens * @top_k * @intermediate)
-        down_projection.encode(encoder, weights.down, gate, ids, down, tokens, @top_k, input_per_route: true)
+        @down_projection.encode(encoder, weights.down, gate, ids, down, tokens, @top_k,
+          input_per_route: true, compact_experts: active_experts)
 
         encode_dense(encoder, "simd_mv_f32_f32", weights.shared_router, input, shared_logit, @hidden, 1, tokens)
         encode_dense(encoder, "simd_mv_q8_0_f32", weights.shared_gate, input, shared_gate, @hidden, @shared, tokens)
@@ -209,6 +225,9 @@ require "./expert_projection"
       end
 
       private def encode_dense(encoder, name, weights, input, output, in_dim, out_dim, tokens) : Nil
+        type = name == "simd_mv_q8_0_f32" ? TensorType::Q8_0 : TensorType::F32
+        return if BatchProjection.encode(encoder, type, weights, input, output, in_dim, out_dim, tokens)
+
         pipeline = ML::Metal::PipelineCache.get_or_compile(name, DENSE_KERNELS)
         encoder.set_pipeline(pipeline)
         encoder.set_buffer(weights.buffer, 0, offset: weights.offset)
