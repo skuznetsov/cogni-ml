@@ -16,7 +16,7 @@ require "./greedy_head"
       alias Config = Recurrent::Config | AttentionConfig
       alias Layer = RecurrentBlock | AttentionBlock
 
-      MAX_PREFILL_BATCH          = 128
+      MAX_PREFILL_BATCH          = 512
       MAX_WINDOWED_PREFILL_BATCH = 128
       MAX_MTP_PREFILL_BATCH      =  64
 

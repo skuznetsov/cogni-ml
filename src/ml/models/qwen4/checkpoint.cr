@@ -4,8 +4,9 @@ require "./ple_index"
 module ML::GGUF::Qwen4
   # The two-shard Unsloth checkpoint with a standalone IQ4_NL PLE table.
   class Checkpoint
-    PLE_TENSOR         = "per_layer_token_embd.weight"
-    MAX_PREFILL_TOKENS = 128
+    PLE_TENSOR          = "per_layer_token_embd.weight"
+    MAX_PREFILL_TOKENS  = 512
+    MAX_PLE_READ_TOKENS = 128
 
     getter backbone : GGUFFile
     getter ple_index : PleIndex
@@ -79,21 +80,31 @@ module ML::GGUF::Qwen4
       if tokens.size > MAX_PREFILL_TOKENS
         raise ArgumentError.new("Qwen4 PLE token batch exceeds #{MAX_PREFILL_TOKENS}")
       end
-      rows = Array(Int64).new(tokens.size * @ple_index.heads)
-      tokens.each do |token|
-        rows.concat(@ple_index.row_ids(token, previous, previous_previous))
-        previous_previous = previous
-        previous = token
+      token_bytes = @ple_row_bytes * @ple_index.heads
+      unless destination.size == tokens.size * token_bytes
+        raise ArgumentError.new("Qwen4 PLE output buffer has the wrong size")
       end
-      read_ple_rows(rows, destination)
+      offset = 0
+      while offset < tokens.size
+        count = Math.min(MAX_PLE_READ_TOKENS, tokens.size - offset)
+        rows = Array(Int64).new(count * @ple_index.heads)
+        count.times do |index|
+          token = tokens[offset + index]
+          rows.concat(@ple_index.row_ids(token, previous, previous_previous))
+          previous_previous = previous
+          previous = token
+        end
+        read_ple_rows(rows, destination[offset * token_bytes, count * token_bytes])
+        offset += count
+      end
       {previous, previous_previous}
     end
 
     # Combine rows that start on the same page and preserve the caller's row order.
     # A row that crosses a page boundary can extend the read into the next page.
     def read_ple_rows(rows : Indexable(Int64), destination : Bytes) : Nil
-      if rows.size > MAX_PREFILL_TOKENS * @ple_index.heads
-        raise ArgumentError.new("Qwen4 PLE row batch exceeds the prefill limit")
+      if rows.size > MAX_PLE_READ_TOKENS * @ple_index.heads
+        raise ArgumentError.new("Qwen4 PLE row batch exceeds the read limit")
       end
       unless destination.size == rows.size * @ple_row_bytes
         raise ArgumentError.new("Qwen4 PLE output buffer has the wrong size")

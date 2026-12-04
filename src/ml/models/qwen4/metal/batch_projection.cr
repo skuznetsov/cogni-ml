@@ -8,7 +8,7 @@ require "./expert_projection"
     # Dense token-major projections with weight reuse. Wide batches share a
     # matrix tile, while short batches use SIMD kernels for supported shapes.
     module BatchProjection
-      MAX_TOKENS = 128
+      MAX_TOKENS = 512
       SIMD_WIDTH = 32
       OUTPUTS_PER_GROUP = 4
       TOKENS_PER_GROUP = 4

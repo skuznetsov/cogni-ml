@@ -763,8 +763,9 @@ Peak tracked Metal allocation was 982 MiB and system swap stayed flat.
 
 ### Resident width 128
 
-Greedy prefill accepts chunks of up to 128 tokens, matching the PLE
-gather limit. MTP supports up to 64 tokens per chunk.
+The first wide greedy prefill path accepted up to 128 tokens per chunk,
+matching the original PLE gather limit. MTP supports up to 64 tokens
+per chunk.
 
 On the 64 GiB M2 Max, resident width 64 and width 128 processed the same
 2,052-token sparse-boundary prompt in 21.31 s and 20.15 s respectively
@@ -808,6 +809,51 @@ and 21.295 s with MMA. The 1,924-token suffix took 12.86 s and 12.80 s.
 All four continuation IDs matched and the FP32 logit digests changed.
 This pair leaves the throughput gain unresolved. Larger expert tiles
 and fused gate/up remain separate experiments.
+
+### Resident width-128 stage profile
+
+On the 64 GiB M2 Max, the median of the 15 warm full-width chunks in
+the 2,052-token sparse-boundary prompt was 830.66 ms wall and 820.15 ms
+GPU with one serial compute encoder per chunk. A diagnostic run used
+Metal timestamp counters around the real batched graph stages. Its
+median command GPU time was 820.40 ms. The ordinary, sampled and
+route-capture runs all matched the four reference continuation IDs
+and all four FP32 logit digests.
+
+| Stage | Position 128 (ms) | Position 1,024 (ms) | Position 1,920 (ms) |
+| --- | ---: | ---: | ---: |
+| Routed gate/up and SwiGLU | 342.60 | 343.06 | 342.45 |
+| Routed down, including grouping | 177.62 | 177.29 | 178.12 |
+| GDN, including projections | 135.47 | 135.40 | 135.31 |
+| QSA, including projections | 38.19 | 61.91 | 88.09 |
+| mHC | 50.53 | 50.39 | 50.40 |
+| PLE | 31.22 | 30.53 | 32.10 |
+| Shared experts and combine | 14.28 | 14.35 | 14.20 |
+| Router | 6.08 | 6.04 | 6.14 |
+
+Routed gate/up and down accounted for 63% of GPU time at position
+1,024. On this repeated-text prompt, width 128 averaged 16.59 routes
+per active expert across 640 chunk/layer pairs. Including tail padding,
+M16/M32 would fill 62.9%/42.7% of their tile rows. Four actual width-512
+chunks with the same kernels filled 84.5%/71.7%. All 655,360 selected
+route IDs in those chunks matched the concatenated width-128 captures.
+
+### Resident width 512
+
+Resident greedy decoding accepts an opt-in `--prefill-batch 512`.
+The checkpoint gathers PLE in reads covering at most 128 tokens
+each and carries both predecessor IDs across read boundaries. The
+windowed and MTP caps remain 128 and 64 respectively.
+
+In a same-process width 128/512/512/128 trial on the 64 GiB M2 Max,
+the common 1,540-token suffix starting at position 512 took
+11.38/10.05/10.31/10.68 s (arm medians 139.6 and 151.3 tok/s).
+Full prefill, including the first chunk, took
+19.63/20.50/18.55/21.04 s. The wider arm used 74.0 MiB more
+tracked Metal allocations (19,822.5 versus 19,748.5 MiB).
+All four reference continuation IDs and full FP32 logit digests
+matched. The public generate CLI also matched the reference prompt
+IDs and continuation bytes at width 512.
 
 ### Batched native MTP draft
 
