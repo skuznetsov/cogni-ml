@@ -46,7 +46,7 @@ require "../src/ml/metal/process_lease"
     private def matrix(rows : Int32, cols : Int32, salt : Int32, scale : Float32) : Array(Array(Float32))
       Array(Array(Float32)).new(rows) do |row|
         Array(Float32).new(cols) do |col|
-          (((row * 7 + col * 3 + salt) % 11).to_f32 - 5.0_f32) * scale
+          (((row * 17 + col * 31 + salt * 13) % 257).to_f32 - 128.0_f32) * (scale / 128.0_f32)
         end
       end
     end
@@ -85,20 +85,20 @@ require "../src/ml/metal/process_lease"
     end
 
     def project(name : String, input : Qwen4RecurrentView, output : Qwen4RecurrentView,
-                in_dim : Int32, out_dim : Int32) : Nil
+                in_dim : Int32, out_dim : Int32, tokens : Int32 = 1) : Nil
       encoder = @encoder || raise ArgumentError.new("test recurrent weights are not bound to an encoder")
       weight = @projections[name]? || raise ArgumentError.new("unknown recurrent projection #{name}")
       weight.validate!(in_dim.to_i64 * out_dim * sizeof(Float32), "test projection weights")
-      input.validate!(in_dim.to_i64 * sizeof(Float32), "test projection input")
-      output.validate!(out_dim.to_i64 * sizeof(Float32), "test projection output")
+      input.validate!(tokens.to_i64 * in_dim * sizeof(Float32), "test projection input")
+      output.validate!(tokens.to_i64 * out_dim * sizeof(Float32), "test projection output")
       encoder.set_pipeline(projection_pipeline)
       encoder.set_buffer(weight.buffer, 0, offset: weight.offset)
       encoder.set_buffer(input.buffer, 1, offset: input.offset)
       encoder.set_buffer(output.buffer, 2, ML::Metal::BufferAccess::Write, offset: output.offset)
       encoder.set_value(in_dim.to_u32, 3)
       encoder.set_value(out_dim.to_u32, 4)
-      encoder.set_value(1_u32, 5)
-      encoder.dispatch_threadgroups({(out_dim + 3) // 4, 1, 1}, {128, 1, 1})
+      encoder.set_value(tokens.to_u32, 5)
+      encoder.dispatch_threadgroups({(out_dim + 3) // 4, tokens, 1}, {128, 1, 1})
     end
 
     def close : Nil
@@ -227,6 +227,33 @@ require "../src/ml/metal/process_lease"
     command.commit_and_wait
   end
 
+  module ML::GGUF::Qwen4::Recurrent
+    class Block
+      def spec_state_snapshot : Array(Float32)
+        @conv_state + @recurrent_state
+      end
+    end
+  end
+
+  module ML::GGUF::Qwen4::Metal
+    class RecurrentBlock
+      # The production state is private GPU storage; this test-only accessor
+      # copies it through a Metal blit before reading the shared destination.
+      def spec_state_snapshot : Array(Float32)
+        state = @state || raise ArgumentError.new("Qwen4 recurrent block is closed")
+        host_copy = ML::MetalBuffer.new(state.size)
+        begin
+          ML::Metal::Dispatch.execute_blit do |blit|
+            blit.copy_buffer(state, 0, host_copy, 0, state.size.to_i32)
+          end
+          host_copy.read((state.size // sizeof(Float32)).to_i32)
+        ensure
+          host_copy.release
+        end
+      end
+    end
+  end
+
   describe Qwen4RecurrentMetalBlock do
     it "matches the CPU recurrent verifier across tokens and rejects grouped Q/K mapping" do
       lease = ML::Metal::ProcessLease.acquire
@@ -318,6 +345,115 @@ require "../src/ml/metal/process_lease"
         block.close
       ensure
         recurrent.try &.close
+        workspace.try &.release
+        metal_weights.try &.close
+        lease.close
+      end
+    end
+
+    it "preserves tiled 128-wide GDN output and persistent state across mixed chunks" do
+      lease = ML::Metal::ProcessLease.acquire
+      metal_weights = nil.as(Qwen4RecurrentMetalWeights?)
+      recurrent = nil.as(Qwen4RecurrentMetalBlock?)
+      scalar_recurrent = nil.as(Qwen4RecurrentMetalBlock?)
+      workspace = nil.as(ML::MetalBuffer?)
+      begin
+        unless ML::Metal::Device.init!
+          pending!("Metal device is unavailable")
+          next
+        end
+
+        config = Qwen4RecurrentConfig.new(
+          state_size: 128, group_count: 16, time_step_rank: 32, inner_size: 4096,
+          conv_kernel: 4, rms_eps: 1.0e-6_f32,
+        )
+        hidden = 5
+        cpu_weights = Qwen4RecurrentMetalCPUWeights.new(config, hidden)
+        tiled_rows = cpu_weights.projections["attn_qkv_gate.weight"]
+        tiled_rows[0].should_not eq(tiled_rows[config.state_size])
+        tiled_rows[config.key_dim].should_not eq(tiled_rows[config.key_dim + config.state_size])
+        tiled_rows[2 * config.key_dim].should_not eq(tiled_rows[2 * config.key_dim + config.state_size])
+
+        inputs = Array(Array(Float32)).new(36) do |token|
+          Array(Float32).new(hidden) do |column|
+            (((token * 11 + column * 5 + token // 3) % 23).to_f32 - 11.0_f32) * 0.12_f32
+          end
+        end
+        cpu = Qwen4RecurrentBlock.new(config)
+        expected = inputs.map { |input| cpu.forward(input, cpu_weights) }
+
+        recurrent = Qwen4RecurrentMetalBlock.new(config)
+        scalar_recurrent = Qwen4RecurrentMetalBlock.new(config)
+        required_workspace = recurrent.not_nil!.workspace_bytes(32)
+        guard_bytes = 64_i64
+        canary = -1234.5_f32
+        workspace = ML::MetalBuffer.new(required_workspace + 2 * guard_bytes)
+        workspace.not_nil!.write(Array(Float32).new((workspace.not_nil!.size // sizeof(Float32)).to_i32, canary))
+        workspace_view = Qwen4RecurrentView.new(workspace.not_nil!, guard_bytes, required_workspace)
+        metal_weights = Qwen4RecurrentMetalWeights.new(cpu_weights)
+
+        batched_outputs = [] of Float32
+        scalar_outputs = [] of Float32
+        offset = 0
+        [1, 2, 32, 1].each do |tokens|
+          chunk_inputs = inputs[offset, tokens].flatten
+          input = ML::MetalBuffer.from_array(chunk_inputs)
+          output = ML::MetalBuffer.new(tokens.to_i64 * hidden * sizeof(Float32))
+          begin
+            qwen4_recurrent_metal_encode do |encoder|
+              metal_weights.not_nil!.bind(encoder)
+              recurrent.not_nil!.encode_batch(encoder, metal_weights.not_nil!, Qwen4RecurrentView.new(input),
+                Qwen4RecurrentView.new(output), workspace_view, hidden, tokens)
+            end
+            actual = output.read(tokens * hidden)
+            batched_outputs.concat(actual)
+          ensure
+            output.release
+            input.release
+          end
+
+          tokens.times do |row|
+            scalar_input = ML::MetalBuffer.from_array(inputs[offset + row])
+            scalar_output = ML::MetalBuffer.new(hidden.to_i64 * sizeof(Float32))
+            begin
+              qwen4_recurrent_metal_encode do |encoder|
+                metal_weights.not_nil!.bind(encoder)
+                scalar_recurrent.not_nil!.encode(encoder, metal_weights.not_nil!, Qwen4RecurrentView.new(scalar_input),
+                  Qwen4RecurrentView.new(scalar_output), workspace_view, hidden)
+              end
+              scalar_outputs.concat(scalar_output.read(hidden))
+            ensure
+              scalar_output.release
+              scalar_input.release
+            end
+          end
+          offset += tokens
+        end
+        offset.should eq(inputs.size)
+
+        max_output_delta = qwen4_recurrent_max_delta(batched_outputs, expected.flatten)
+        max_output_delta.should be < 3.0e-4_f32
+        gpu_scalar_delta = qwen4_recurrent_max_delta(batched_outputs, scalar_outputs)
+        gpu_scalar_delta.should eq(0.0_f32)
+
+        actual_state = recurrent.not_nil!.spec_state_snapshot
+        scalar_state = scalar_recurrent.not_nil!.spec_state_snapshot
+        expected_state = cpu.spec_state_snapshot
+        actual_state.size.should eq(expected_state.size)
+        state_delta = qwen4_recurrent_max_delta(actual_state, expected_state)
+        state_delta.should be < 3.0e-4_f32
+        qwen4_recurrent_max_delta(actual_state, scalar_state).should eq(0.0_f32)
+
+        guarded = workspace.not_nil!.read((workspace.not_nil!.size // sizeof(Float32)).to_i32)
+        guard_elements = (guard_bytes // sizeof(Float32)).to_i32
+        guarded[0, guard_elements].each { |value| value.should eq(canary) }
+        suffix_start = guard_elements + (required_workspace // sizeof(Float32)).to_i32
+        guarded[suffix_start, guard_elements].each { |value| value.should eq(canary) }
+
+        puts "Qwen4 recurrent chunk parity: max GPU/CPU output delta=#{max_output_delta}, GPU/scalar delta=#{gpu_scalar_delta}, final persistent-state delta=#{state_delta}; chunk widths=1,2,32,1, nonzero workspace offset guarded"
+      ensure
+        recurrent.try &.close
+        scalar_recurrent.try &.close
         workspace.try &.release
         metal_weights.try &.close
         lease.close

@@ -1,5 +1,6 @@
 require "../cpu/recurrent"
 require "./moe"
+require "./batch_projection"
 
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   module ML::GGUF::Qwen4::Metal
@@ -14,11 +15,9 @@ require "./moe"
       getter config : ML::GGUF::Qwen4::Recurrent::Config
 
       @state : ML::MetalBuffer?
-      @workspace_bytes : Int64
       @initialized = false
 
       def initialize(@config : ML::GGUF::Qwen4::Recurrent::Config)
-        @workspace_bytes = compute_workspace_bytes
         ML::Metal::Device.init!
         @state = ML::MetalBuffer.new(state_bytes, ML::StorageMode::Private)
       end
@@ -26,8 +25,8 @@ require "./moe"
       # Bytes of temporary FP32 storage required by one encode. The persistent
       # per-layer convolution and recurrent state is allocated by this block.
       def workspace_bytes(tokens : Int32 = 1) : Int64
-        qkv_bytes = @config.qkv_dim.to_i64 * sizeof(Float32)
-        (@workspace_bytes - qkv_bytes) * tokens + qkv_bytes
+        projected_elements = @config.qkv_gate_dim.to_i64 + 2_i64 * @config.time_step_rank + @config.value_dim
+        projected_elements * tokens * sizeof(Float32) + qkv_workspace_bytes(tokens)
       end
 
       def close : Nil
@@ -83,13 +82,15 @@ require "./moe"
         value_dim = @config.value_dim
         qkvz_bytes = qkv_gate_dim.to_i64 * sizeof(Float32)
         beta_alpha_bytes = beta_alpha_dim.to_i64 * sizeof(Float32)
-        qkv_bytes = qkv_dim.to_i64 * sizeof(Float32)
         value_bytes = value_dim.to_i64 * sizeof(Float32)
 
         qkvz = workspace_part(workspace, 0_i64, qkvz_bytes * tokens)
         beta_alpha = workspace_part(workspace, qkvz_bytes * tokens, beta_alpha_bytes * tokens)
-        qkv = workspace_part(workspace, (qkvz_bytes + beta_alpha_bytes) * tokens, qkv_bytes)
-        core = workspace_part(workspace, (qkvz_bytes + beta_alpha_bytes) * tokens + qkv_bytes, value_bytes * tokens)
+        chunk = register_chunk?(tokens)
+        qkv_storage = qkv_workspace_bytes(tokens)
+        qkv_offset = (qkvz_bytes + beta_alpha_bytes) * tokens
+        qkv = workspace_part(workspace, qkv_offset, qkv_storage)
+        core = workspace_part(workspace, qkv_offset + qkv_storage, value_bytes * tokens)
 
         conv_weights = weights.vector("ssm_conv1d.weight")
         dt_bias = weights.vector("ssm_dt.bias")
@@ -112,9 +113,9 @@ require "./moe"
         # Compile our kernels before appending work, so a Metal compiler failure
         # cannot leave a partially advanced recurrent state.
         zero_pipeline = @initialized ? nil : recurrent_pipeline("qwen4_recurrent_zero")
-        recurrent_pipeline("qwen4_recurrent_conv")
+        recurrent_pipeline(chunk ? "qwen4_recurrent_conv_chunk4" : "qwen4_recurrent_conv")
         recurrent_pipeline("qwen4_recurrent_norm_qk")
-        recurrent_pipeline("qwen4_recurrent_delta_step")
+        recurrent_pipeline(chunk ? "qwen4_recurrent_delta_chunk128" : "qwen4_recurrent_delta_step")
         recurrent_pipeline("qwen4_recurrent_post_norm_gate")
 
         yield "attn_qkv_gate.weight", input, qkvz, hidden, qkv_gate_dim
@@ -128,24 +129,36 @@ require "./moe"
           @initialized = true
         end
 
-        tokens.times do |row|
-          token_qkvz = workspace_part(qkvz, qkvz_bytes * row, qkvz_bytes)
-          token_beta_alpha = workspace_part(beta_alpha, beta_alpha_bytes * row, beta_alpha_bytes)
-          token_core = workspace_part(core, value_bytes * row, value_bytes)
-          recurrent_conv(encoder, state, token_qkvz, conv_weights, qkv)
-          recurrent_norm_qk(encoder, qkv)
-          recurrent_delta_step(encoder, state, qkv, token_beta_alpha, dt_bias, ssm_a, token_core)
-          recurrent_post_norm_gate(encoder, token_qkvz, token_core, norm)
+        if chunk
+          recurrent_conv_chunk(encoder, state, qkvz, conv_weights, qkv, tokens)
+          recurrent_norm_qk(encoder, qkv, tokens)
+          recurrent_delta_chunk(encoder, state, qkv, beta_alpha, dt_bias, ssm_a, core, tokens)
+          recurrent_post_norm_gate(encoder, qkvz, core, norm, tokens)
+        else
+          tokens.times do |row|
+            token_qkvz = workspace_part(qkvz, qkvz_bytes * row, qkvz_bytes)
+            token_beta_alpha = workspace_part(beta_alpha, beta_alpha_bytes * row, beta_alpha_bytes)
+            token_core = workspace_part(core, value_bytes * row, value_bytes)
+            recurrent_conv(encoder, state, token_qkvz, conv_weights, qkv)
+            recurrent_norm_qk(encoder, qkv, 1)
+            recurrent_delta_step(encoder, state, qkv, token_beta_alpha, dt_bias, ssm_a, token_core)
+            recurrent_post_norm_gate(encoder, token_qkvz, token_core, norm, 1)
+          end
         end
         yield "ssm_out.weight", core, output, value_dim, hidden
       end
 
-      private def compute_workspace_bytes : Int64
-        qkvz = @config.qkv_gate_dim.to_i64
-        beta_alpha = 2_i64 * @config.time_step_rank
-        qkv = @config.qkv_dim.to_i64
-        value = @config.value_dim.to_i64
-        (qkvz + beta_alpha + qkv + value) * sizeof(Float32)
+      private def register_chunk?(tokens : Int32) : Bool
+        register_shape? && tokens.in?(1..BatchProjection::MAX_TOKENS)
+      end
+
+      private def register_shape? : Bool
+        @config.state_size == 128 && @config.conv_kernel == 4
+      end
+
+      private def qkv_workspace_bytes(tokens : Int32) : Int64
+        rows = register_shape? ? tokens.clamp(1, BatchProjection::MAX_TOKENS) : 1
+        @config.qkv_dim.to_i64 * rows * sizeof(Float32)
       end
 
       private def state_bytes : Int64
@@ -175,20 +188,51 @@ require "./moe"
         encoder.dispatch_1d(@config.qkv_dim, 256)
       end
 
-      private def recurrent_norm_qk(encoder : ML::Metal::ComputeEncoder, qkv : View) : Nil
+      private def recurrent_conv_chunk(encoder : ML::Metal::ComputeEncoder, state : ML::MetalBuffer,
+                                       qkvz : View, weights : View, qkv : View, tokens : Int32) : Nil
+        encoder.set_pipeline(recurrent_pipeline("qwen4_recurrent_conv_chunk4"))
+        encoder.set_buffer(state, 0, ML::Metal::BufferAccess::ReadWrite)
+        encoder.set_buffer(qkvz.buffer, 1, offset: qkvz.offset)
+        encoder.set_buffer(weights.buffer, 2, offset: weights.offset)
+        encoder.set_buffer(qkv.buffer, 3, ML::Metal::BufferAccess::Write, offset: qkv.offset)
+        encoder.set_value(@config.qkv_dim.to_u32, 4)
+        encoder.set_value(@config.qkv_gate_dim.to_u32, 5)
+        encoder.set_value(tokens.to_u32, 6)
+        encoder.dispatch_1d(@config.qkv_dim, 256)
+      end
+
+      private def recurrent_norm_qk(encoder : ML::Metal::ComputeEncoder, qkv : View, tokens : Int32) : Nil
         encoder.set_pipeline(recurrent_pipeline("qwen4_recurrent_norm_qk"))
         encoder.set_buffer(qkv.buffer, 0, ML::Metal::BufferAccess::ReadWrite, offset: qkv.offset)
-        encoder.set_value(@config.group_count.to_u32, 1)
-        encoder.set_value(@config.state_size.to_u32, 2)
-        encoder.set_value(@config.rms_eps, 3)
-        encoder.dispatch_threadgroups({2 * @config.group_count, 1, 1}, {32, 1, 1})
+        encoder.set_value(@config.state_size.to_u32, 1)
+        encoder.set_value(@config.rms_eps, 2)
+        encoder.set_value(@config.qkv_dim.to_u32, 3)
+        encoder.dispatch_threadgroups({2 * @config.group_count, tokens, 1}, {32, 1, 1})
       end
 
       private def recurrent_delta_step(encoder : ML::Metal::ComputeEncoder, state : ML::MetalBuffer,
                                       qkv : View, beta_alpha : View, dt_bias : View, ssm_a : View,
                                       core : View) : Nil
-        conv_elements = (@config.conv_kernel - 1).to_i64 * @config.qkv_dim
         encoder.set_pipeline(recurrent_pipeline("qwen4_recurrent_delta_step"))
+        bind_delta(encoder, state, qkv, beta_alpha, dt_bias, ssm_a, core)
+        encoder.set_value(@config.state_size.to_u32, 9)
+        encoder.dispatch_1d(@config.value_dim, 256)
+      end
+
+      private def recurrent_delta_chunk(encoder : ML::Metal::ComputeEncoder, state : ML::MetalBuffer,
+                                       qkv : View, beta_alpha : View, dt_bias : View, ssm_a : View,
+                                       core : View, tokens : Int32) : Nil
+        encoder.set_pipeline(recurrent_pipeline("qwen4_recurrent_delta_chunk128"))
+        bind_delta(encoder, state, qkv, beta_alpha, dt_bias, ssm_a, core)
+        encoder.set_value(@config.qkv_dim.to_u32, 9)
+        encoder.set_value(tokens.to_u32, 11)
+        encoder.dispatch_threadgroups({32, @config.time_step_rank, 1}, {128, 1, 1})
+      end
+
+      private def bind_delta(encoder : ML::Metal::ComputeEncoder, state : ML::MetalBuffer,
+                             qkv : View, beta_alpha : View, dt_bias : View, ssm_a : View,
+                             core : View) : Nil
+        conv_elements = (@config.conv_kernel - 1).to_i64 * @config.qkv_dim
         encoder.set_buffer(state, 0, ML::Metal::BufferAccess::ReadWrite)
         encoder.set_buffer(qkv.buffer, 1, offset: qkv.offset)
         encoder.set_buffer(beta_alpha.buffer, 2, offset: beta_alpha.offset)
@@ -198,13 +242,11 @@ require "./moe"
         encoder.set_value(conv_elements.to_u32, 6)
         encoder.set_value(@config.group_count.to_u32, 7)
         encoder.set_value(@config.time_step_rank.to_u32, 8)
-        encoder.set_value(@config.state_size.to_u32, 9)
         encoder.set_value((1.0 / Math.sqrt(@config.state_size.to_f64)).to_f32, 10)
-        encoder.dispatch_1d(@config.value_dim, 256)
       end
 
       private def recurrent_post_norm_gate(encoder : ML::Metal::ComputeEncoder,
-                                           qkvz : View, core : View, norm : View) : Nil
+                                           qkvz : View, core : View, norm : View, tokens : Int32) : Nil
         z_offset = @config.qkv_dim.to_i64 * sizeof(Float32)
         encoder.set_pipeline(recurrent_pipeline("qwen4_recurrent_post_norm_gate"))
         encoder.set_buffer(core.buffer, 0, ML::Metal::BufferAccess::ReadWrite, offset: core.offset)
@@ -213,7 +255,8 @@ require "./moe"
         encoder.set_value(@config.state_size.to_u32, 3)
         encoder.set_value(@config.time_step_rank.to_u32, 4)
         encoder.set_value(@config.rms_eps, 5)
-        encoder.dispatch_threadgroups({@config.time_step_rank, 1, 1}, {32, 1, 1})
+        encoder.set_value(@config.qkv_gate_dim.to_u32, 6)
+        encoder.dispatch_threadgroups({@config.time_step_rank, tokens, 1}, {32, 1, 1})
       end
 
       private def recurrent_pipeline(name : String) : ML::Metal::ComputePipeline

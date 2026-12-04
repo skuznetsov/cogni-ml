@@ -384,3 +384,61 @@ prefill runs and check end-to-end continuation parity through that
 boundary. For width-2 verification, test a fused two-row GDN core that
 preserves both intermediate states, then measure width-2 causal QSA
 and MoE savings against the updated scalar baseline.
+
+### Register-resident GDN
+
+For 128-column state and a four-tap convolution, a Metal SIMD group now
+holds one FP32 state row in registers for the duration of a chunk. Lanes
+load adjacent columns, the group reduces the two dot products, and each
+row is written back once after the causal scan. Time steps within a row
+still run in order. The convolution carries its three history samples
+across the chunk, and Q/K normalization and RMS/sigmoid gating each
+dispatch across all positions. The Q/K head mapping remains tiled.
+The chunk path supports widths 1–64, with four causal dispatches per
+layer regardless of width. The previous kernels cover other shapes and
+wider calls. At width 32, the block uses about 0.97 MiB more transient
+QKV workspace, shared across layers. Persistent state has the same size.
+
+On the 64 GiB M2 Max with UD-IQ4_XS, an A/B/B/A resident run compared
+the graph at `505f351b` with the new GDN path after the same 127-token
+prefix. It forced the same 24 positions at both widths, reversed the
+width order for the second half, and omitted the first command of each
+width in each run. Each command includes all layers and the output
+head.
+
+| Scored positions per command | Previous wall | Register GDN wall | Previous GPU | Register GDN GPU |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 41.19 ms | 34.84 ms | 37.48 ms | 31.32 ms |
+| 2 | 66.29 ms | 55.55 ms | 59.38 ms | 48.66 ms |
+
+The 24 greedy IDs matched across variants and widths. SIMD summation
+changes FP32 rounding and the winning-score digest. With the new kernel,
+the score digest matched across the two widths.
+
+The recurrent Metal spec checks widths 1, 2, 32, then 1 on a synthetic
+block with the checkpoint's head geometry. The outputs and both parts
+of persistent state matched one-token GPU calls exactly. Against the
+CPU reference, maximum absolute differences were 5.25e-6 for output
+and 1.49e-8 for state. Guards around a nonzero-offset workspace view
+were unchanged. The spec also passed with Metal GPU validation enabled.
+The windowed CLI with `--prefill-batch 64` matched all 127 input IDs and
+both generated IDs of the short English reference.
+
+A separate A/B/B/A windowed prefill profile used mmap staging and
+32-position chunks. At positions 32 and 64, GDN (including projections)
+went from 217–218 ms to about 46 ms per chunk. The summed command-buffer
+GPU time fell from 574–590 ms to 399–417 ms per chunk. A separate pair
+of unprofiled runs across the 2,052-position QSA reference measured
+82.28 s before and 70.96 s after the change. File-cache warmth can
+affect these single wall-time samples. Both runs preserved the four
+reference IDs through the sparse transition. Across all four FP32
+logit vectors, the largest absolute difference was 0.00288 and the
+smallest top-1 margin was 1.055. Swap usage did not change in either
+run. These timings and memory observations are for the 64 GiB host.
+
+Using the earlier draft cost of 2.61 ms and 1.625 committed tokens per
+width-2 verification, the new timings imply 35.79 ms per committed
+token before catch-up and rollback. The scalar baseline is 34.84 ms.
+For a 15% gain at that acceptance, width-2 verification must be at most
+46.62 ms even with zero additional overhead. The GDN kernel does not
+save intermediate recurrent states for speculative rollback.
