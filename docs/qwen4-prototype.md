@@ -1,9 +1,9 @@
 # Qwen4-35B-A3B text prototype
 
 The native Crystal and Metal CLI runs the 40 base text blocks on Apple Silicon.
-It accepts one raw prompt and emits a greedy continuation. The decoder accepts
-up to 128 input tokens per session, including generated tokens fed back to
-produce the next token. The supported checkpoint is
+It accepts one raw prompt and emits a greedy continuation. The default context
+is 128 positions. Set `--context` to opt into up to 2,056 positions, including
+generated tokens fed back to produce the next token. The supported checkpoint is
 [Unsloth UD-IQ4_XS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c/UD-IQ4_XS)
 at revision `85a51187d937d87d799be9a10fa30732ee31432c`.
 
@@ -38,7 +38,7 @@ only the selected compressed rows from its separate shard. One token uses
 16 rows, or 1,152 compressed bytes before read coalescing. macOS can retain file
 pages between requests.
 
-This CLI is a single-session, short-context text prototype. Multimodal input,
+This CLI is a single-session text prototype. Multimodal input,
 MTP, batching, and chat templates are outside this scope. The reference for
 the layer order and tensor layout is
 [llama.cpp qwen4exp](https://github.com/ggml-org/llama.cpp/blob/74e7f44650e264c311e777cd894e24f9847dc050/src/models/qwen4exp.cpp).
@@ -63,6 +63,39 @@ and resident runs. Process RSS from `/usr/bin/time -l` covers only part of
 system-wide file-cache and Metal memory usage. The 32 GiB target still needs a
 run on a machine with that capacity.
 
-The pinned checkpoint keeps up to 2,048 positions in QSA with four positions
-per pooled group. The first complete group that causes pruning arrives at
-2,052 input tokens, beyond this prototype's context limit.
+### Sparse QSA
+
+The pinned checkpoint keeps up to 512 complete QSA groups of four positions
+each plus the incomplete tail. The first pruning occurs at 2,052 positions
+when 513 complete groups compete. On the M2 Max, the instrumented native run
+with resident weights matched all 2,052 input IDs, the four generated IDs
+`11751 13 561 6511`, and the continuation bytes. It took 639.49 seconds.
+
+At the first pruning position, the Crystal selector reproduced all ten QSA
+layer selections when fed the queries and pooled keys captured from llama.cpp
+with both one-token and 128-token prefill chunks. Layer 3 discarded zero-based
+group 458 in every run. With independently computed inputs, the native run's
+masks matched four of ten layers against the one-token reference and six of ten
+against the 128-token reference. The two reference runs themselves selected
+different masks in six layers. Setting the reference KV cache to F32 with
+128-token chunks still matched six of ten native masks.
+
+In a separate end-to-end control with a test-only budget of eight positions,
+the decoders dropped the same group in each of the ten QSA layers at position
+12 and matched all four output IDs and continuation bytes. The release CLI
+also matched the reference IDs and output bytes in windowed mode with 129
+prompt tokens and one generated token fed back into a 130-position context.
+
+Use the following input and weight mode to reproduce the long run with the CLI.
+
+```sh
+prompt="$(python3 - <<'PY'
+words = 'one and two in red with blue from Paris through London over water near land before time after night under light'.split()
+prefix = ' '.join(words[i % len(words)] for i in range(2047))
+print(' ' + prefix + ' The capital of France is', end='')
+PY
+)"
+build/qwen4-generate \
+  --backbone "$shard-00001-of-00002.gguf" --ple "$shard-00002-of-00002.gguf" \
+  --prompt "$prompt" --context 2056 --tokens 4 --trace --resident-weights
+```

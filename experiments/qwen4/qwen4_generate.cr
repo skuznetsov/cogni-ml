@@ -9,16 +9,18 @@ require "../../src/ml/metal/process_lease"
     ple_path = nil
     prompt = nil
     tokens = 8
-    context = ML::GGUF::Qwen4::Metal::Decoder::MAX_CONTEXT
+    context = ML::GGUF::Qwen4::Metal::Decoder::DEFAULT_CONTEXT
     trace = false
     resident_weights = false
     OptionParser.parse do |options|
-      options.banner = "Usage: qwen4-generate --backbone FILE --ple FILE --prompt TEXT [--tokens N] [--context N] [--trace]"
+      options.banner = "Usage: qwen4-generate --backbone FILE --ple FILE --prompt TEXT [--tokens N] [--context N] [--resident-weights] [--trace]"
       options.on("--backbone FILE", "First UD-IQ4_XS shard") { |path| backbone_path = path }
       options.on("--ple FILE", "Second UD-IQ4_XS shard") { |path| ple_path = path }
       options.on("--prompt TEXT", "Raw text prompt") { |text| prompt = text }
       options.on("--tokens N", "Maximum number of tokens to generate (default 8)") { |value| tokens = value.to_i }
-      options.on("--context N", "Context limit (default #{context})") { |value| context = value.to_i }
+      options.on("--context N", "Context limit (default #{context}, maximum #{ML::GGUF::Qwen4::Metal::Decoder::MAX_CONTEXT})") do |value|
+        context = value.to_i
+      end
       options.on("--trace", "Report input and generated token IDs to stderr") { trace = true }
       options.on("--resident-weights", "Keep the backbone Metal view for this session if it fits the device budget") do
         resident_weights = true

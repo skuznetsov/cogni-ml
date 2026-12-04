@@ -8,7 +8,8 @@ require "./mapped_weights"
   module ML::GGUF::Qwen4::Metal
     # One raw-text sequence, advanced strictly one token at a time.
     class Decoder
-      MAX_CONTEXT = Checkpoint::MAX_PREFILL_TOKENS
+      DEFAULT_CONTEXT =   128
+      MAX_CONTEXT     = 2_056
 
       private struct LayerWeights
         def initialize(@weights : MappedWeights, layer : Int32)
@@ -192,9 +193,8 @@ require "./mapped_weights"
         freq = (gguf.get_float("qwen4exp.rope.freq_base") || 0.0).to_f32
         head_dim = positive(gguf, "attention.key_length")
         top_k = positive(gguf, "attention.indexer.top_k")
-        unless freq.finite? && freq > 0_f32 && head_dim == positive(gguf, "attention.value_length") &&
-               ratio == 4 && @context <= top_k
-          raise ArgumentError.new("Unsupported Qwen4 short-context attention metadata")
+        unless freq.finite? && freq > 0_f32 && head_dim == positive(gguf, "attention.value_length") && ratio == 4
+          raise ArgumentError.new("Unsupported Qwen4 attention metadata")
         end
         AttentionConfig.new(n_embd: @hidden, n_head: positive(gguf, "attention.head_count"),
           n_head_kv: positive(gguf, "attention.head_count_kv"), head_dim: head_dim,
