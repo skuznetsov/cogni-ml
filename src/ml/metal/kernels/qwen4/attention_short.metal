@@ -46,9 +46,11 @@ kernel void qwen4_qsa_dense_short_gqa8_d256(
 
     float running_max = -INFINITY;
     float running_sum = 0.0f;
+    float query_values[head_dim / simd_width];
     float output_acc[head_dim / simd_width];
     #pragma clang loop unroll(full)
     for (uint i = 0; i < head_dim / simd_width; ++i) {
+        query_values[i] = query[query_base + lane + i * simd_width];
         output_acc[i] = 0.0f;
     }
 
@@ -60,7 +62,7 @@ kernel void qwen4_qsa_dense_short_gqa8_d256(
         #pragma clang loop unroll(full)
         for (uint i = 0; i < head_dim / simd_width; ++i) {
             const uint dim = lane + i * simd_width;
-            dot_partial += query[query_base + dim] * key_cache[key_base + dim];
+            dot_partial += query_values[i] * key_cache[key_base + dim];
         }
         const float score = simd_sum(dot_partial) * score_scale;
         const float next_max = max(running_max, score);

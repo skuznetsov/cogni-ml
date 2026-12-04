@@ -507,3 +507,15 @@ token before catch-up and rollback, about 7% faster than the 32.96 ms
 scalar baseline. At that acceptance, a 15% gain requires width-2
 verification of at most 43.97 ms with zero additional overhead.
 These timings are for the 64 GiB host.
+
+#### Query reuse in short dense attention
+
+The short shader holds each lane's eight query values in registers across the
+key scan. A synthetic M2 Max A/B/B/A test at the checkpoint's 8:1 GQA geometry
+compared every output bit at widths 1, 2, and 3 and prefix lengths 1, 7, 128,
+512, and 2,048. At a prefix length of 2,048, per-dispatch medians went from
+163 to 148 µs at width 1 and from 178 to 162 µs at width 2. All outputs matched.
+At length 128 the savings were under 1 µs per dispatch. All 45 Qwen4 specs
+passed with Metal API and shader validation enabled. On UD-IQ4_XS, the 24
+forced positions after a 127-token prefix also matched the original greedy
+IDs and their FP32 top-1 score digests at widths 1 and 2.
