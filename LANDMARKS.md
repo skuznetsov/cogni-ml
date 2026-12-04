@@ -40163,3 +40163,19 @@ Refresh after source/toolchain/device/model/workload changes.
   `/opt/mldata_ssd/cogni-ml/inkling-2-mini/qbit-retained-growth-20261202.DpjjMD/REPORT.md`.
   Refresh on changes to the packed layout, checkpoint backing, or commit
   cursor rules.
+
+## Inkling 2 single-copy Progressive P4
+
+- `--progressive-p4` restores the same v1 archive as dense QBit P4. Starting
+  at 496 complete cold pages, it transposes eligible cold K in its existing
+  allocation and selects 64 cold pages per KV group and visit. Short prefixes
+  keep the nibble layout. Prefill, batched suffix, and out-of-range decode
+  use the exact dense reader for the corresponding layout.
+- On the 130,560-token release IQ4_NL snapshot, both modes hold 1,330.5 MiB
+  of committed KV. The change removes the 574.5 MiB duplicate K allocation
+  from the sparse prototype. The v1 archive and dense suffix logits matched
+  under Metal API and Shader Validation, including retained-cache growth.
+- The method, paired timing, and quality replay are archived in
+  `/opt/mldata_ssd/cogni-ml/inkling-2-mini/p4-single-copy-20261203.ycjZhyA7/REPORT.md`.
+  Refresh after changes to the model, selector, packed layout, suffix reader,
+  or Metal backend. Sparse quality evidence applies to the replayed tasks.

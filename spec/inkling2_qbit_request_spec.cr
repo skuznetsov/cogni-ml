@@ -2,6 +2,13 @@ require "spec"
 require "../src/ml/models/inkling2/engine"
 
 describe "Inkling 2 QBit P4 request configuration" do
+  it "requires QBit P4 for progressive decode before opening a model" do
+    expect_raises(ArgumentError, /Progressive P4 requires the qbit-p4 KV cache/) do
+      ML::GGUF::Inkling2Engine.new("", 2048, metal: true, fast_prefill: true,
+        kv_cache: ML::GGUF::Inkling2KVCache::F32, progressive_p4: true)
+    end
+  end
+
   it "rejects unsupported backends and shared or speculative state" do
     cache = ML::GGUF::Inkling2KVCache.parse_name("qbit-p4")
     expect_raises(ArgumentError, /requires fixed three-pass resident Metal/) do

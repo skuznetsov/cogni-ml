@@ -155,6 +155,10 @@ module ML::GGUF
                                mean : Float32, sigma : Float32) : Float32
       packed = source[2 * sizeof(Float32) + channel // 2]
       code = ((packed >> ((channel % 2) * 4)) & 0x0f_u8).to_i32
+      decode_code(code, mean, sigma)
+    end
+
+    def decode_code(code : Int32, mean : Float32, sigma : Float32) : Float32
       prefix = if code < 8
                  code
                else

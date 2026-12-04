@@ -330,6 +330,34 @@ position. It is normally the archived prefix length on the first hit and can
 be the longer retained continuation position later. An offline snapshot miss
 uses ordinary QBit P4 prefill and omits this field.
 
+## Progressive P4 decode
+
+Pass `--progressive-p4` to `inkling2_serve` or `inkling2_generate` to
+opt in to reading a subset of cold pages during decode. The flag selects
+QBit P4 if no KV layout is specified. It requires the Apple Silicon Metal
+fast profile. Set `CONTEXT` and `PREFILL_TILE` to the `context` and
+`prefill_tile` values in the snapshot manifest. The context limit must
+leave room for the suffix and generation.
+
+```sh
+./build/inkling2_serve --model "$MODEL" --context "$CONTEXT" \
+  --prefill-tile "$PREFILL_TILE" --prefix-snapshot "$PREFIX" --progressive-p4
+```
+
+In Crystal, construct `ML::GGUF::Inkling2Engine` with `metal: true`,
+`fast_prefill: true`, `kv_cache: ML::GGUF::Inkling2KVCache::QbitP4`, and
+`progressive_p4: true`. `load_prefix_snapshot` accepts the same v1 archive
+in both modes. Progressive P4 transposes eligible cold K in place. V and
+the FP16 tail keep their existing layouts. Below 496 complete cold pages,
+the cache keeps the ordinary QBit P4 layout and reader. At or above that
+threshold, each global visit scans the sign plane, reranks 128 candidates with
+the second bit, and reads the exact P4 rows of the best 64 pages along with
+the FP16 tail and any partial cold page. The prompt and its batched suffix
+use dense attention. Decode also uses dense attention outside the
+selector's limits.
+Sparse decode can change generated tokens. Omit `--progressive-p4` to use
+dense attention with the same QBit P4 snapshot.
+
 ## Greedy decode and DSpark
 
 On supported three-pass Metal with FP32 or FP16 KV, the server automatically

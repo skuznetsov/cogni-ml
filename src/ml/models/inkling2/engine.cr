@@ -156,8 +156,14 @@ module ML::GGUF
                    prefill_tile : Int32? = nil, auto_prefill_tile : Bool = false, greedy_verifier : Bool? = false,
                    @depth_speculation : Bool = false, fast_prefill : Bool = false, loopcd : Inkling2LoopCD? = nil,
                    dspark_path : String? = nil, kv_cache : Inkling2KVCache? = Inkling2KVCache.from_env,
-                   @prefix_cache_step : Int32? = nil)
+                   @prefix_cache_step : Int32? = nil, @progressive_p4 : Bool = false)
       @kv_cache = kv_cache || Inkling2KVCache::F32
+      if @progressive_p4
+        raise ArgumentError.new("Inkling 2 Progressive P4 requires the qbit-p4 KV cache") unless @kv_cache.qbit_p4?
+        {% unless flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+          raise ArgumentError.new("Inkling 2 Progressive P4 requires Apple Silicon Metal")
+        {% end %}
+      end
       @loopcd = loopcd if loopcd && loopcd.strength > 0_f32
       if @kv_cache.qbit_p4?
         unless metal && resident && fast_prefill && !@stop_delta && !@trace && !@loopcd && !@depth_speculation
@@ -483,7 +489,7 @@ module ML::GGUF
         end
         raise ArgumentError.new("Inkling 2 snapshot directory already exists") if File.exists?(path)
 
-        logits, _ = prefill_request(tokens, dspark: false, completion_tokens: 2)
+        logits, _ = prefill_request_impl(tokens, dspark: false, completion_tokens: 2, progressive_p4: false)
         Inkling2OfflinePrefix.save(path, @weights.gguf, @max_seq, backend, tokens, logits)
       {% else %}
         raise ArgumentError.new("Inkling 2 offline snapshots require Apple Silicon Metal and QBit P4")
@@ -513,7 +519,8 @@ module ML::GGUF
       end
 
       private def prefill_offline_prefix(snapshot : Inkling2OfflinePrefix, backend : Inkling2Resident,
-                                         tokens : Array(Int32), limit : Int32, dspark : Bool) : {Array(Float32), Int32}
+                                         tokens : Array(Int32), limit : Int32, dspark : Bool,
+                                         *, progressive_p4 : Bool) : {Array(Float32), Int32}
         end_position = tokens.size + limit
         start = snapshot.rows
         if !@failed && (continuation = @offline_prefix_continuation) &&
@@ -550,7 +557,7 @@ module ML::GGUF
             capacity += Math.min(reserve, @max_seq - capacity) if snapshot.suffix_lookback
             capacity = Math.max(capacity, start + reserve)
           end
-          logits = snapshot.restore(backend, capacity)
+          logits = snapshot.restore(backend, capacity, progressive_p4: progressive_p4)
           if snapshot.retain?
             backend.retain_offline_prefix(start, logits)
             @offline_prefix_continuation = OfflinePrefixContinuation.new(capacity, [] of Int32)
@@ -559,6 +566,7 @@ module ML::GGUF
 
         @position = start
         @cold_p4_limit = end_position
+        backend.begin_progressive_p4_decode_at(tokens.size) if progressive_p4
         return {logits.not_nil!, start} if tokens.size == start
 
         checkpoint = snapshot.suffix_lookback.try { |lookback| tokens.size - lookback }
@@ -593,6 +601,11 @@ module ML::GGUF
 
     # Start an independent request and report the number of restored prompt tokens.
     def prefill_request(tokens : Array(Int32), dspark : Bool = true, *, completion_tokens : Int32? = nil) : {Array(Float32), Int32?}
+      prefill_request_impl(tokens, dspark, completion_tokens: completion_tokens, progressive_p4: @progressive_p4)
+    end
+
+    private def prefill_request_impl(tokens : Array(Int32), dspark : Bool, *,
+                                     completion_tokens : Int32?, progressive_p4 : Bool) : {Array(Float32), Int32?}
       {% if flag?(:darwin) && !flag?(:cpu_only) %}
         if @kv_cache.qbit_p4?
           limit = completion_tokens
@@ -606,14 +619,14 @@ module ML::GGUF
           begin
             {% if flag?(:aarch64) %}
               if (snapshot = @offline_prefix) && snapshot.matches?(tokens)
-                return prefill_offline_prefix(snapshot, backend, tokens, limit, dspark)
+                return prefill_offline_prefix(snapshot, backend, tokens, limit, dspark, progressive_p4: progressive_p4)
               end
             {% end %}
             reset(dspark)
             backend.reserve_cold_global_kv(0, tokens.size) if pack
             logits = prefill(tokens)
             if pack
-              backend.pack_cold_p4(tokens.size, limit)
+              backend.pack_cold_p4(tokens.size, limit, progressive_p4: progressive_p4)
               @cold_p4_limit = tokens.size + limit
             end
             return {logits, nil}
@@ -640,6 +653,16 @@ module ML::GGUF
       {% end %}
       reset(dspark)
       {prefill(tokens), nil}
+    end
+
+    # Bytes in the active bit-plane K allocation and the sparse dispatch count.
+    def progressive_p4_stats : NamedTuple(bitplane_bytes: Int64, calibration_bytes: Int64, selected_visits: Int32, calls: Int64)
+      {% if flag?(:darwin) && !flag?(:cpu_only) %}
+        if backend = @resident
+          return backend.progressive_p4_stats
+        end
+      {% end %}
+      {bitplane_bytes: 0_i64, calibration_bytes: 0_i64, selected_visits: 0_i32, calls: 0_i64}
     end
 
     def dspark? : Bool

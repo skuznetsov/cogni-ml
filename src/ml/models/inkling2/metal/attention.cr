@@ -943,6 +943,16 @@ module ML::GGUF
         cold_suffix : Bool = false,
         global_bulk : Bool = false,
       ) : Nil
+        if (cache = @cold_p4) && rows == 1 && !decode_block && !cold_suffix && !global_bulk &&
+           start >= (cache.progressive_p4_decode_start || cache.prefix_end) &&
+           3 * (start + 1 - cache.cold_rows) <= MAX_PROGRESSIVE_HOT_SCORES &&
+           (affine = cache.progressive_p4_affine)
+          encode_progressive_p4(encoder, scratch, q, k, v, q_rel, gate, sink, relative_bias, output,
+            start, relative_extent, cache, affine)
+          cache.progressive_p4_calls += 1
+          return
+        end
+
         # A short continuation of a long global prefix cannot use the shared
         # score cache. Use Flash's masked partial query tiles in that case.
         short_global_tail = !@sliding && rows.in?(2..63) && start + rows > PREFILL_SCORE_LIMIT
@@ -1402,7 +1412,11 @@ module ML::GGUF
         pipeline_name = if gqa3
                           threads = 2 * SPLIT_PARALLEL_THREADS
                           shared_floats = 3 * partition_size
-                          "inkling2_resident_attention_split_qk8_cold_p4_affine_gqa3_unsplit"
+                          if cache.not_nil!.bitplane_keys?
+                            "inkling2_resident_attention_split_qk8_cold_p4_bitplane"
+                          else
+                            "inkling2_resident_attention_split_qk8_cold_p4_affine_gqa3_unsplit"
+                          end
                         elsif cache
                           if cache.reconstructed_f32?
                             "#{split_pipeline}_cold_f32"
@@ -1425,6 +1439,12 @@ module ML::GGUF
         head_groups = gqa3 ? @config.n_head_kv : @config.n_head
         encoder.dispatch({threads * partitions, rows, head_groups}, {threads, 1, 1})
 
+        encode_attention_combine(encoder, partials, gate, output, rows, partitions)
+      end
+
+      private def encode_attention_combine(encoder : ML::Metal::ComputeEncoder, partials : Inkling2View,
+                                           gate : Inkling2View, output : Inkling2View, rows : Int32,
+                                           partitions : Int32) : Nil
         encoder.set_pipeline(pipeline("inkling2_resident_attention_combine"))
         encoder.set_buffer(partials.buffer, 0, offset: partials.offset)
         encoder.set_buffer(gate.buffer, 1, offset: gate.offset)

@@ -77,12 +77,12 @@ module ML::GGUF
       true
     end
 
-    def restore(resident : Inkling2Resident, limit : Int32) : Array(Float32)
+    def restore(resident : Inkling2Resident, limit : Int32, *, progressive_p4 : Bool = false) : Array(Float32)
       logits = Array(Float32).new(@vocab_size, 0_f32)
       File.open(@payload_path, "rb") do |file|
         read_part(file, 0, "tokens.i32le", Bytes.new(@rows * sizeof(Int32)))
         read_part(file, 1, "logits.f32le", self.class.byte_view(logits))
-        resident.with_offline_prefix_buffers(@rows, restore_limit: limit) do |buffers|
+        resident.with_offline_prefix_buffers(@rows, restore_limit: limit, progressive_p4: progressive_p4) do |buffers|
           unless buffers.size + 2 == PART_COUNT
             raise ArgumentError.new("Inkling 2 snapshot resident layout mismatch")
           end

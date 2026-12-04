@@ -964,6 +964,65 @@ static inline float inkling2_cold_p4_centroid(device const uint* row, uint chann
     return as_type<float>(inkling2_cold_p4_signed_centroids[code]);
 }
 
+// A converted tile occupies the same 2304 words as sixteen v1 rows. The
+// uint4 components are the four 32-channel groups for one plane.
+static inline uint4 inkling2_p4_plane(
+    device const uint* keys, uint row, uint kv_head, uint plane)
+{
+    const uint tile_base = (row / 16u) * 2304u;
+    const uint row_in_tile = row % 16u;
+    const uint offset = tile_base + plane * 512u + kv_head * 64u + row_in_tile * 4u;
+    return *reinterpret_cast<device const uint4*>(keys + offset);
+}
+
+// Return the signed QBit centroid lanes for a key row. Complete 16-row tiles
+// use the in-place bitplanes; the final 0..15 rows keep the original v1 nibble
+// encoding. `affine` is always {mean, sigma}, in the same raw Float32 bits.
+static inline float4 inkling2_p4_bitplane_key(
+    device const uint* keys,
+    uint row,
+    uint kv_head,
+    uint cold_rows,
+    uint lane,
+    thread float2& affine)
+{
+    if (row >= cold_rows) {
+        affine = float2(0.0f);
+        return float4(0.0f);
+    }
+
+    const uint complete_rows = (cold_rows / 16u) * 16u;
+    if (row >= complete_rows) {
+        const device uint* packed = keys + (size_t)row * 8u * inkling2_cold_p4_words +
+                                    (size_t)kv_head * inkling2_cold_p4_words;
+        affine = float2(as_type<float>(packed[0]), as_type<float>(packed[1]));
+        return float4(
+            inkling2_cold_p4_centroid(packed, lane),
+            inkling2_cold_p4_centroid(packed, lane + 32u),
+            inkling2_cold_p4_centroid(packed, lane + 64u),
+            inkling2_cold_p4_centroid(packed, lane + 96u));
+    }
+
+    const uint tile_base = (row / 16u) * 2304u;
+    const uint row_in_tile = row % 16u;
+    const uint affine_offset = tile_base + 2048u + (kv_head * 16u + row_in_tile) * 2u;
+    affine = float2(as_type<float>(keys[affine_offset]), as_type<float>(keys[affine_offset + 1u]));
+
+    const uint4 plane0 = inkling2_p4_plane(keys, row, kv_head, 0u);
+    const uint4 plane1 = inkling2_p4_plane(keys, row, kv_head, 1u);
+    const uint4 plane2 = inkling2_p4_plane(keys, row, kv_head, 2u);
+    const uint4 plane3 = inkling2_p4_plane(keys, row, kv_head, 3u);
+    const uint4 codes = ((plane0 >> lane) & 1u) |
+                        (((plane1 >> lane) & 1u) << 1u) |
+                        (((plane2 >> lane) & 1u) << 2u) |
+                        (((plane3 >> lane) & 1u) << 3u);
+    return float4(
+        as_type<float>(inkling2_cold_p4_signed_centroids[codes.x]),
+        as_type<float>(inkling2_cold_p4_signed_centroids[codes.y]),
+        as_type<float>(inkling2_cold_p4_signed_centroids[codes.z]),
+        as_type<float>(inkling2_cold_p4_signed_centroids[codes.w]));
+}
+
 static inline float inkling2_split_qk_partial(float4 query, float4 key)
 {
     // Keep inkling2_resident_score's lane order.
@@ -1365,6 +1424,7 @@ static inline void inkling2_store_gqa3_split_score(
 
 // One threadgroup shares a KV head across three query heads. Each output
 // channel consumes its entire PV span in ascending key order.
+template <bool Bitplane>
 kernel void inkling2_resident_attention_split_qk8_cold_p4_affine_gqa3_unsplit(
     device const float* q               [[buffer(0)]],
     device const half* k_tile            [[buffer(1)]],
@@ -1437,22 +1497,32 @@ kernel void inkling2_resident_attention_split_qk8_cold_p4_affine_gqa3_unsplit(
     for (uint i = group; i < count;) {
         const auto span = inkling2_split_cold_p4_span(i, count, cache_end, cold_end, key_begin, first_tile_row, capacity);
         if (span.packed) {
+            const uint span_begin = i;
             device const uint* key = reinterpret_cast<device const uint*>(k_cache) +
                 (size_t)span.row * packed_stride + packed_head;
             #pragma clang loop unroll_count(2)
             for (; i < span.end; i += groups, key += packed_stride * groups) {
-                const float4 centroids = {
-                    inkling2_cold_p4_centroid(key, lane),
-                    inkling2_cold_p4_centroid(key, lane + 32),
-                    inkling2_cold_p4_centroid(key, lane + 64),
-                    inkling2_cold_p4_centroid(key, lane + 96),
-                };
+                float2 affine = float2(0.0f);
+                float4 centroids;
+                if (Bitplane) {
+                    centroids = inkling2_p4_bitplane_key(
+                        reinterpret_cast<device const uint*>(k_cache), span.row + (i - span_begin), kv_head,
+                        capacity, lane, affine);
+                } else {
+                    affine = float2(as_type<float>(key[0]), as_type<float>(key[1]));
+                    centroids = {
+                        inkling2_cold_p4_centroid(key, lane),
+                        inkling2_cold_p4_centroid(key, lane + 32),
+                        inkling2_cold_p4_centroid(key, lane + 64),
+                        inkling2_cold_p4_centroid(key, lane + 96),
+                    };
+                }
                 const float3 dot = {
                     simd_sum(inkling2_split_qk_partial(q0, centroids)),
                     simd_sum(inkling2_split_qk_partial(q1, centroids)),
                     simd_sum(inkling2_split_qk_partial(q2, centroids)),
                 };
-                const float3 qk = fma(as_type<float>(key[1]), dot, as_type<float>(key[0]) * q_sum);
+                const float3 qk = fma(affine.y, dot, affine.x * q_sum);
                 inkling2_store_gqa3_split_score(qk, relative_lane, relative_bias,
                     position - (key_begin + i), relative_extent, head_sink, i, count,
                     lane, cached_scores, local_max);
@@ -1529,3 +1599,15 @@ kernel void inkling2_resident_attention_split_qk8_cold_p4_affine_gqa3_unsplit(
         partials[partial_base + 2 + channel] = context[head];
     }
 }
+
+typedef decltype(inkling2_resident_attention_split_qk8_cold_p4_affine_gqa3_unsplit<false>)
+    inkling2_resident_attention_split_qk8_cold_p4_affine_gqa3_unsplit_t;
+template [[host_name("inkling2_resident_attention_split_qk8_cold_p4_affine_gqa3_unsplit")]]
+    kernel inkling2_resident_attention_split_qk8_cold_p4_affine_gqa3_unsplit_t
+    inkling2_resident_attention_split_qk8_cold_p4_affine_gqa3_unsplit<false>;
+
+typedef decltype(inkling2_resident_attention_split_qk8_cold_p4_affine_gqa3_unsplit<true>)
+    inkling2_resident_attention_split_qk8_cold_p4_affine_gqa3_unsplit_bitplane_t;
+template [[host_name("inkling2_resident_attention_split_qk8_cold_p4_bitplane")]]
+    kernel inkling2_resident_attention_split_qk8_cold_p4_affine_gqa3_unsplit_bitplane_t
+    inkling2_resident_attention_split_qk8_cold_p4_affine_gqa3_unsplit<true>;

@@ -11,6 +11,7 @@ port = 8080
 context = DEFAULT_CONTEXT
 profile = "fast"
 kv_cache = nil.as(ML::GGUF::Inkling2KVCache?)
+progressive_p4 = false
 prefix_cache_step = nil.as(Int32?)
 prefix_snapshot = nil.as(String?)
 retain_prefix_snapshot = nil.as(Bool?)
@@ -35,6 +36,7 @@ parser = OptionParser.new do |options|
   options.on("--kv-cache FORMAT", "KV layout: fp32, fp16-global, fp16-all, or qbit-p4 (default: automatic)") do |value|
     kv_cache = ML::GGUF::Inkling2KVCache.parse_name(value)
   end
+  options.on("--progressive-p4", "Opt in to sparse QBit P4 decode on long cold prefixes") { progressive_p4 = true }
   options.on("--prefix-cache-step N", "Opt in to prefix snapshots every 512, 1024, or 2048 tokens") { |value| prefix_cache_step = value.to_i }
   options.on("--prefix-snapshot DIR", "Restore matching requests from a local QBit P4 prefix archive") { |value| prefix_snapshot = value }
   options.on("--retain-prefix-snapshot", "Keep the verified archive in memory (default with --prefix-snapshot)") { retain_prefix_snapshot = true }
@@ -68,9 +70,9 @@ begin
 
   ENV["INKLING2_PREFILL_ATTENTION"] = "ordered" if profile == "ordered"
   cache_layout = kv_cache || ML::GGUF::Inkling2KVCache.from_env?
+  cache_layout ||= ML::GGUF::Inkling2KVCache::QbitP4 if progressive_p4 || prefix_snapshot
   if prefix_snapshot
-    cache_layout ||= ML::GGUF::Inkling2KVCache::QbitP4
-    raise ArgumentError.new("--prefix-snapshot requires the qbit-p4 KV cache layout") unless cache_layout.qbit_p4?
+    raise ArgumentError.new("--prefix-snapshot requires the qbit-p4 KV cache layout") unless cache_layout.try(&.qbit_p4?)
   end
   retain_override = retain_prefix_snapshot
   retain = retain_override.nil? ? !prefix_snapshot.nil? : retain_override
@@ -91,7 +93,7 @@ begin
   engine = ML::GGUF::Inkling2Engine.new(path, context, metal: use_metal,
     fast_prefill: profile == "fast", greedy_verifier: ngram, dspark_path: dspark_path,
     prefix_cache_step: prefix_cache_step, prefill_tile: prefill_tile,
-    kv_cache: cache_layout)
+    kv_cache: cache_layout, progressive_p4: progressive_p4)
   if snapshot_path = prefix_snapshot
     engine.load_prefix_snapshot(snapshot_path, retain: retain,
       suffix_lookback: lookback > 0 ? lookback : nil, batch_suffix: batch_suffix)
@@ -104,7 +106,7 @@ begin
   active_profile = engine.fast_prefill? ? "fast" : (engine.resident? ? "ordered" : "scalar")
   STDERR.puts("inkling2_serve listening on http://#{address}/v1 model=#{model_id} " +
               "context=#{engine.max_seq} passes=#{engine.passes} prefill=#{active_profile} kv=#{engine.kv_cache} " +
-              "ngram=#{engine.greedy_verifier?} dspark=#{engine.dspark?}")
+              "ngram=#{engine.greedy_verifier?} dspark=#{engine.dspark?} progressive_p4=#{progressive_p4}")
   if prefix_snapshot
     STDERR.puts("inkling2_serve offline prefix retain=#{retain} lookback=#{lookback} batch_suffix=#{batch_suffix}")
   end

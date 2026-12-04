@@ -1,5 +1,6 @@
 require "./cold_p4_codec"
 require "./cold_p4_pack"
+require "./cold_p4_bitplanes"
 
 module ML::GGUF
   # Each side stores packed cold heads followed by contiguous FP16 rows.
@@ -14,6 +15,10 @@ module ML::GGUF
     getter cold_bytes : Int64
     getter limit : Int32
     getter? gqa3 : Bool = false
+    getter? bitplane_keys : Bool = false
+    getter progressive_p4_affine : Inkling2P4Bitplanes::Affine? = nil
+    property progressive_p4_decode_start : Int32? = nil
+    property progressive_p4_calls : Int64 = 0_i64
 
     @cold_heads : Int32
     @kv_width : Int32
@@ -92,6 +97,28 @@ module ML::GGUF
       @attached
     end
 
+    def prepare_bitplane_keys!(workspace : Slice(Float32)) : Nil
+      unless !@attached && !@bitplane_keys && !@reconstructed_f32 &&
+             @cold_heads == @cold_rows * Inkling2P4Bitplanes::HEADS &&
+             @kv_width == Inkling2P4Bitplanes::HEADS * Inkling2ColdP4Codec::VALUES
+        raise ArgumentError.new("Progressive P4 requires an uninstalled nibble cache with eight KV heads")
+      end
+
+      affine = Inkling2P4Bitplanes.calibrate(@keys, workspace)
+      Inkling2P4Bitplanes.transpose(@keys, @cold_rows)
+      @progressive_p4_affine = affine
+      @bitplane_keys = true
+    end
+
+    # A blit of the committed prefix preserves the cold layout and all
+    # selector state owned by that prefix.
+    def copy_key_layout_from(cache : self) : Nil
+      @bitplane_keys = cache.bitplane_keys?
+      @progressive_p4_affine = cache.progressive_p4_affine
+      @progressive_p4_decode_start = cache.progressive_p4_decode_start
+      @progressive_p4_calls = cache.progressive_p4_calls
+    end
+
     def committed_bytes(position : Int32 = @prefix_end) : Int64
       @cold_bytes + (position - @cold_rows).to_i64 * @kv_width * sizeof(UInt16)
     end
@@ -105,6 +132,7 @@ module ML::GGUF
     # at its new offset, while the continuation reserve keeps the same capacity.
     def reconstruct_f32! : Nil
       return if @reconstructed_f32
+      raise ArgumentError.new("Cold P4 reconstruction requires nibble-ordered keys") if @bitplane_keys
       raise ArgumentError.new("Cold P4 buffers are invalid") unless @keys.valid? && @values.valid?
 
       packed_keys = @keys
@@ -251,6 +279,10 @@ module ML::GGUF
 
     private def read_cold_p4_row(buffer : ML::MetalBuffer, row : Int32, *, affine : Bool = false) : Array(Float32)
       if cache = @cold_p4
+        if cache.bitplane_keys? && buffer.same?(cache.keys) &&
+           row // Inkling2P4Bitplanes::TILE_ROWS < cache.cold_rows // Inkling2P4Bitplanes::TILE_ROWS
+          return Inkling2P4Bitplanes.decode_row(buffer, row)
+        end
         if cache.reconstructed_f32?
           values = buffer.contents.as(Float32*)
           return Array(Float32).new(@kv_width) do |index|

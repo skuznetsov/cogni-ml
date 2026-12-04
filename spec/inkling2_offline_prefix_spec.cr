@@ -11,6 +11,13 @@ require "../src/ml/models/inkling2/engine"
     end
   end
 
+  class ML::GGUF::Inkling2Engine
+    def spec_progressive_p4=(enabled : Bool) : Nil
+      reset
+      @progressive_p4 = enabled
+    end
+  end
+
   private def inkling2_offline_prefix_tokens(size : Int32, salt : Int32 = 0) : Array(Int32)
     Array(Int32).new(size) { |i| 256 + ((i * 79 + salt * 113) % 8192) }
   end
@@ -82,6 +89,65 @@ require "../src/ml/models/inkling2/engine"
     end
 
     if model = ENV["INKLING2_QBIT_P4_TEST_MODEL"]?
+      it "keeps short caches in the v1 layout with Progressive P4 enabled" do
+        archive = File.tempname("inkling2-offline-nibble")
+        exported = File.tempname("inkling2-offline-bitplane-export")
+        engine = Inkling2OfflinePrefixEngine.new(model, 4_096, metal: true, fast_prefill: true,
+          kv_cache: ML::GGUF::Inkling2KVCache::QbitP4, prefill_tile: 128)
+
+        begin
+          prefix = inkling2_offline_prefix_tokens(2 * engine.weights.config.sliding_window - 6)
+          cold_rows = prefix.size - ML::GGUF::Inkling2ColdP4Cache::HOT_ROWS
+          (cold_rows % 16).should_not eq(0)
+          shared = prefix + inkling2_offline_prefix_tokens(69, 3)
+          prompt_a = shared + inkling2_offline_prefix_tokens(64, 5)
+          prompt_b = shared + inkling2_offline_prefix_tokens(19, 11)
+
+          ordinary = [false, true].map do |progressive|
+            engine.spec_progressive_p4 = progressive
+            engine.prefill_request(prefix, completion_tokens: 2)
+            engine.progressive_p4_stats[:bitplane_bytes].should eq(0_i64)
+            inkling2_offline_prefix_bits(engine.forward(901).not_nil!)
+          end
+          ordinary[1].should eq(ordinary[0])
+
+          [archive, exported].each_with_index do |path, i|
+            engine.spec_progressive_p4 = i == 1
+            engine.save_prefix_snapshot(path, prefix)
+          end
+          File.read(File.join(exported, "manifest.json")).should eq(File.read(File.join(archive, "manifest.json")))
+
+          results = [false, true].map do |progressive|
+            engine.spec_progressive_p4 = progressive
+            path = progressive ? exported : archive
+            engine.load_prefix_snapshot(path, retain: true, suffix_lookback: 64, batch_suffix: true)
+            first, cached = engine.prefill_request(prompt_a, completion_tokens: 8)
+            cached.should eq(prefix.size)
+
+            # B diverges after the checkpoint and requests a larger FP16 tail.
+            second, cached = engine.prefill_request(prompt_b, completion_tokens: 700)
+            cached.should eq(shared.size)
+            next_logits = engine.forward(907).not_nil!
+            engine.position.should eq(prompt_b.size + 1)
+            engine.progressive_p4_stats.should eq({bitplane_bytes: 0_i64, calibration_bytes: 0_i64, selected_visits: 0, calls: 0_i64})
+
+            global_visits = (0...engine.layer_visits).select { |visit| engine.kv_count(visit) == engine.position }
+            global_visits.size.should eq(8)
+            kv = global_visits.map do |visit|
+              [0, 15, 16, cold_rows - 1, cold_rows, prefix.size, prompt_b.size].map do |row|
+                k, v, position = engine.key_value_at(visit, row)
+                {inkling2_offline_prefix_bits(k), inkling2_offline_prefix_bits(v), position}
+              end
+            end
+            {[first, second, next_logits].map { |row| inkling2_offline_prefix_bits(row) }, kv}
+          end
+          results[1].should eq(results[0])
+        ensure
+          engine.close
+          [archive, exported].each { |path| FileUtils.rm_rf(path) if Dir.exists?(path) }
+        end
+      end
+
       it "reuses a matching suffix checkpoint and discards it before a divergent write" do
         max_seq = 4_096
         archive = File.tempname("inkling2-offline-suffix")

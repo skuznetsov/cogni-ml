@@ -51,7 +51,7 @@ module ML::GGUF
       committed_bytes = cache.committed_bytes
       expected_cold_bytes = (position - Inkling2ColdP4Cache::HOT_ROWS).to_i64 *
                             @config.n_head_kv * Inkling2ColdP4Codec::ROW_BYTES
-      unless cache.attached? && cache.gqa3? && !cache.reconstructed_f32? && cache.prefix_end == position &&
+      unless cache.attached? && cache.gqa3? && !cache.reconstructed_f32? && !cache.bitplane_keys? && cache.prefix_end == position &&
              cache.cold_rows == position - Inkling2ColdP4Cache::HOT_ROWS && cache.cold_bytes == expected_cold_bytes &&
              cache.limit > position && @last_end_position == position && @pending_cold_p4.nil? &&
              @k_cache.try(&.same?(cache.keys)) && @v_cache.try(&.same?(cache.values)) &&
@@ -102,6 +102,7 @@ module ML::GGUF
         encoder.copy_buffer(cache.keys, 0, replacement.keys, 0, bytes)
         encoder.copy_buffer(cache.values, 0, replacement.values, 0, bytes)
       end
+      replacement.copy_key_layout_from(cache)
       install_offline_prefix_cache(replacement, cache.prefix_end, limit)
     ensure
       replacement.try(&.close)
@@ -211,7 +212,7 @@ module ML::GGUF
     # Save exposes the live committed state. Restore writes into staged packed
     # pairs and any missing mutable rings, then installs them after the block
     # has validated and filled every component.
-    def with_offline_prefix_buffers(position : Int32, *, restore_limit : Int32? = nil,
+    def with_offline_prefix_buffers(position : Int32, *, restore_limit : Int32? = nil, progressive_p4 : Bool = false,
                                     &block : Array({String, Bytes}) -> T) : T forall T
       validate_offline_prefix_profile!(position)
       empty_caches = [] of {Inkling2ResidentAttention, Inkling2ColdP4Cache}
@@ -237,6 +238,9 @@ module ML::GGUF
           staged_histories, staged_buffers)
         result = yield parts
 
+        if progressive_p4 && (workspace = Inkling2P4Bitplanes.calibration_workspace(position - Inkling2ColdP4Cache::HOT_ROWS))
+          staged_caches.each { |_, cache| cache.prepare_bitplane_keys!(workspace) }
+        end
         staged_caches.each do |attention, cache|
           attention.install_offline_prefix_cache(cache, position, limit)
         end

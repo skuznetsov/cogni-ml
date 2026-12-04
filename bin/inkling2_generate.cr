@@ -35,6 +35,7 @@ ngram = nil.as(Bool?)
 dspark_path = nil.as(String?)
 profile = "fast"
 kv_cache = nil.as(ML::GGUF::Inkling2KVCache?)
+progressive_p4 = false
 depth_speculation = false
 loopcd_mode = nil.as(ML::GGUF::Inkling2LoopCD::Mode?)
 loopcd_strength = nil.as(Float32?)
@@ -62,6 +63,7 @@ parser.on("--profile PROFILE", "Prefill profile: fast or ordered (default: fast)
 parser.on("--kv-cache FORMAT", "KV layout: fp32, fp16-global, fp16-all, or qbit-p4 (scalar fast profile)") do |value|
   kv_cache = ML::GGUF::Inkling2KVCache.parse_name(value)
 end
+parser.on("--progressive-p4", "Opt in to sparse QBit P4 decode on long cold prefixes") { progressive_p4 = true }
 parser.on("--prefill-tile SIZE", "Override the prefill profile and tile size: auto, 1–#{ML::GGUF::Inkling2Engine::MAX_AUTO_PREFILL_TILE}, 256, 512, or #{ML::GGUF::Inkling2Engine::MAX_PREFILL_TILE}") do |value|
   auto_prefill_tile = value == "auto"
   prefill_tile = auto_prefill_tile ? nil : parse_cli_integer(value, "--prefill-tile")
@@ -144,7 +146,8 @@ begin
             end
 
     parsed_cache = kv_cache
-    cache_layout = parsed_cache || ML::GGUF::Inkling2KVCache.from_env
+    cache_layout = parsed_cache || ML::GGUF::Inkling2KVCache.from_env? ||
+                   (progressive_p4 ? ML::GGUF::Inkling2KVCache::QbitP4 : ML::GGUF::Inkling2KVCache::F32)
     if save_prefix_snapshot && !cache_layout.qbit_p4?
       raise ArgumentError.new("--save-prefix-snapshot requires --kv-cache qbit-p4")
     end
@@ -154,7 +157,8 @@ begin
     engine = ML::GGUF::Inkling2Engine.new(model, context, metal: use_metal, resident: !staged_metal,
       passes: passes, trace: trace, stop_delta: stop_delta, prefill_tile: prefill_tile,
       auto_prefill_tile: auto_prefill_tile, fast_prefill: fast_prefill, greedy_verifier: verify_ngram,
-      depth_speculation: depth_speculation, loopcd: loopcd, dspark_path: dspark_path, kv_cache: cache_layout)
+      depth_speculation: depth_speculation, loopcd: loopcd, dspark_path: dspark_path, kv_cache: cache_layout,
+      progressive_p4: progressive_p4)
     tokenizer = ML::GGUF::Inkling2Tokenizer.from_gguf(engine.weights.gguf)
     prompt_ids = if ids = forced_ids
                    ids

@@ -1,4 +1,5 @@
 require "./attention"
+require "./progressive_p4"
 require "./linear"
 require "./math"
 require "./dspark"
@@ -323,12 +324,14 @@ module ML::GGUF
       evaluate(position, tokens.size, with_logits, cold_suffix: true)
     end
 
-    def pack_cold_p4(prefix_end : Int32, append_rows : Int32) : Nil
+    def pack_cold_p4(prefix_end : Int32, append_rows : Int32, *, progressive_p4 : Bool = false) : Nil
       packer = Inkling2ColdP4Pack.new
+      workspace = Inkling2P4Bitplanes.calibration_workspace(prefix_end - Inkling2ColdP4Cache::HOT_ROWS) if progressive_p4
       @visits.each do |visit|
         attention = visit.attention
         next if attention.sliding
         cache = attention.prepare_cold_p4(prefix_end, append_rows, gpu_packer: packer)
+        cache.prepare_bitplane_keys!(workspace) if workspace
         attention.install_cold_p4(cache, gqa3: true)
       end
     ensure
