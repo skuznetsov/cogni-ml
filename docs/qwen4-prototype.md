@@ -166,3 +166,30 @@ The allocation-instrumented windowed run took 182.43 seconds on the
 64 GiB M2 Max. Sampled Metal allocations peaked at 613 MiB and maximum
 process RSS was 8.62 GiB, including file-backed pages. System swap usage
 was unchanged across the run.
+
+### Throughput and MTP verification
+
+The next throughput slice keeps the existing 2,056-position bound. A
+resident step or prompt chunk encodes all text layers and the requested
+head in one command. Windowed mode retains the two-command layer boundary.
+The comparison oracle is the same checkpoint and graph at `24b250db`.
+Count completed submissions and compare logits and continuation bytes
+before comparing warmed feedback time.
+
+The first resident comparison dropped from 488 to 12 completed commands
+over five prompt positions and seven feedback steps. Generated IDs and
+bytes matched the reference. At 127 prompt positions and one feedback
+step (chunk width 4), 33 commands completed and both full FP32 logit
+digests matched the old graph. The equivalent windowed short run still
+completed 968 commands and matched the continuation byte for byte.
+
+Multi-token projection paths must preserve causal GDN, QSA, and PLE state,
+including across a partial chunk and the first QSA pruning position.
+Compare complete logits at multiple chunk widths and keep the existing
+scalar path as the decode reference. A context or buffer limit remains
+enforced when a weight mode cannot admit a requested width.
+
+MTP draft discovery and measurement precede speculative state mutation.
+The evidence for integration is strict greedy parity and elapsed time per
+committed output token against the fast scalar baseline. It includes draft,
+verification, and the measured cost of handling rejected candidates.

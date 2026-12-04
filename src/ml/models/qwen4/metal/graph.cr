@@ -6,8 +6,8 @@ require "./ple"
 
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   module ML::GGUF::Qwen4::Metal
-    # Commands are synchronous at layer boundaries so windowed weights can be
-    # released before the next layer binds its tensors.
+    # Resident advances use one command. Windowed commands finish within a
+    # layer so its weights can be released before binding the next layer.
     class Graph
       alias View = ExpertProjection::View
       alias Config = Recurrent::Config | AttentionConfig
@@ -195,39 +195,9 @@ require "./ple"
           activation.ple.buffer.write(ple_embeddings[slot])
         end
 
-        @layers.each_with_index do |layer, index|
-          prefix = "blk.#{index}."
-          staging = @staging
-          @weights.encode do |encoder|
-            weights = LayerWeights.new(@weights, encoder, prefix)
-            bound = @weights.moe.bind_weights(@weights.gguf, index) { |info| @weights.tensor_view(info) } unless staging
-            slots.times do |slot|
-              activation = @activations[slot]
-              streams, temporary = layer_views(activation, index)
-              if index == @ple_layer
-                @ple.not_nil!.encode(encoder, weights, activation.ple, temporary, streams, @scratch, position + slot)
-              end
-              mixed, inject = activation.mixed, activation.inject
-              @mixing.encode_pre(encoder, weights, "hc_attn", streams, mixed, inject, @scratch)
-              case layer
-              when RecurrentBlock
-                layer.encode(encoder, weights, mixed, @block, @scratch, @width)
-              when AttentionBlock
-                layer.encode(encoder, weights, mixed, @block, @scratch, position + slot)
-              end
-              @mixing.encode_combine(encoder, streams, @block, inject, temporary)
-              @mixing.encode_pre(encoder, weights, "hc_ffn", temporary, mixed, inject, @scratch)
-              if staging
-                router = weights.tensor("ffn_gate_inp.weight")
-                @weights.moe.encode_router(encoder, router, mixed, @scratch, staging.route(slot))
-              else
-                @weights.moe.encode(encoder, bound.not_nil!, mixed, @block, @scratch, 1)
-                @mixing.encode_combine(encoder, temporary, @block, inject, streams)
-              end
-            end
-          end
-
-          if staging
+        if staging = @staging
+          @layers.each_with_index do |layer, index|
+            @weights.encode { |encoder| encode_layer(encoder, layer, index, position, slots, staging) }
             bound = staging.pack(index, slots)
             @weights.encode do |encoder|
               slots.times do |slot|
@@ -239,17 +209,55 @@ require "./ple"
               end
             end
           end
+          @weights.encode { |encoder| encode_head(encoder, slots - 1) } if logits
+        else
+          @weights.encode do |encoder|
+            @layers.each_with_index do |layer, index|
+              encode_layer(encoder, layer, index, position, slots, nil)
+            end
+            encode_head(encoder, slots - 1) if logits
+          end
         end
-        return unless logits
+        @logits.buffer.read(@vocab) if logits
+      end
 
-        @weights.encode do |encoder|
-          activation = @activations[slots - 1]
-          head = LayerWeights.new(@weights, encoder, "")
-          @mixing.encode_pre(encoder, head, "output_hc", activation.secondary, activation.mixed, activation.inject,
-            @scratch, merged: false)
-          head.project("output.weight", activation.mixed, @logits, @width, @vocab)
+      private def encode_layer(encoder : ML::Metal::ComputeEncoder, layer : Layer,
+                               index : Int32, position : Int32, slots : Int32,
+                               staging : ExpertStaging?) : Nil
+        weights = LayerWeights.new(@weights, encoder, "blk.#{index}.")
+        bound = @weights.moe.bind_weights(@weights.gguf, index) { |info| @weights.tensor_view(info) } unless staging
+        slots.times do |slot|
+          activation = @activations[slot]
+          streams, temporary = layer_views(activation, index)
+          if index == @ple_layer
+            @ple.not_nil!.encode(encoder, weights, activation.ple, temporary, streams, @scratch, position + slot)
+          end
+          mixed, inject = activation.mixed, activation.inject
+          @mixing.encode_pre(encoder, weights, "hc_attn", streams, mixed, inject, @scratch)
+          case layer
+          when RecurrentBlock
+            layer.encode(encoder, weights, mixed, @block, @scratch, @width)
+          when AttentionBlock
+            layer.encode(encoder, weights, mixed, @block, @scratch, position + slot)
+          end
+          @mixing.encode_combine(encoder, streams, @block, inject, temporary)
+          @mixing.encode_pre(encoder, weights, "hc_ffn", temporary, mixed, inject, @scratch)
+          if staging
+            router = weights.tensor("ffn_gate_inp.weight")
+            @weights.moe.encode_router(encoder, router, mixed, @scratch, staging.route(slot))
+          else
+            @weights.moe.encode(encoder, bound.not_nil!, mixed, @block, @scratch, 1)
+            @mixing.encode_combine(encoder, temporary, @block, inject, streams)
+          end
         end
-        @logits.buffer.read(@vocab)
+      end
+
+      private def encode_head(encoder : ML::Metal::ComputeEncoder, slot : Int32) : Nil
+        activation = @activations[slot]
+        head = LayerWeights.new(@weights, encoder, "")
+        @mixing.encode_pre(encoder, head, "output_hc", activation.secondary, activation.mixed, activation.inject,
+          @scratch, merged: false)
+        head.project("output.weight", activation.mixed, @logits, @width, @vocab)
       end
 
       # Before PLE the residual occupies primary. At the PLE layer, write
