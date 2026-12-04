@@ -7,12 +7,14 @@ require "../../../core/buffer"
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   module ML::GGUF::Qwen4::Metal
     # Causal Qwen4 QSA. It keeps the complete float cache on the GPU,
-    # ranks completed compression pools with the CPU reference's scorer, and
+    # ranks completed compression pools with the reference scorer, and
     # sends only the top pools plus the unfinished tail into dense GQA.
     class AttentionBlock
       alias View = ExpertProjection::View
 
       private SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/attention.metal") }}
+      private FLASH_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/attention_flash.metal") }}
+      private SHORT_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/attention_short.metal") }}
 
       private MAX_EMBEDDING_WIDTH = 16_384
       private MAX_HEADS = 256
@@ -27,6 +29,8 @@ require "../../../core/buffer"
       private MAX_WORKSPACE_BYTES = 512_i64 * 1024 * 1024
       private CONTEXT_THREADS = 512
       private SCALAR_THREADS = 128
+      private FLASH_ROWS = 4
+      private FLASH_THREADS = 256
 
       private record WorkspaceLayout,
         q_and_gate : Int64,
@@ -167,7 +171,22 @@ require "../../../core/buffer"
         yield "indexer.q_proj.weight", input, layout_views[:raw_index_query], @config.n_embd, @index_width
         yield "indexer.k_proj.weight", input, layout_views[:raw_index_key], @config.n_embd, @config.index_head_dim
 
-        tokens.times do |row|
+        # The last dense row has at most top_pool_count completed groups.
+        # The first row after that limit must see the native sparse selector.
+        dense_rows = flash_shape? ? Math.min(tokens, Math.max(0, @config.indexer_top_k + @config.compress_ratio - 1 - @count)) : 0
+        if dense_rows > 0
+          encode_prepare(encoder, layout_views, q_norm, k_norm, index_q_norm, position, dense_rows, false)
+          dense_rows.times do |row|
+            slot = @count + row
+            @positions[slot] = position + row
+            encode_completed_pool(encoder, layout_views, index_k_norm, slot + 1)
+          end
+          encode_dense_context(encoder, layout_views, dense_rows)
+          @count += dense_rows
+          @last_position = position + (dense_rows - 1)
+        end
+
+        (dense_rows...tokens).each do |row|
           views = layout_views.merge({
             q_and_gate:      row_view(layout_views[:q_and_gate], row, @q_gate_width),
             raw_key:         row_view(layout_views[:raw_key], row, @kv_width),
@@ -183,16 +202,13 @@ require "../../../core/buffer"
 
       private def encode_token(encoder : ML::Metal::ComputeEncoder, layout_views, q_norm : View,
                                k_norm : View, index_q_norm : View, index_k_norm : View, position : Int32) : Nil
-        encode_prepare(encoder, layout_views, q_norm, k_norm, index_q_norm, position)
-        @positions[@count] = position
         new_count = @count + 1
         pool_count = new_count // @config.compress_ratio
-        if new_count % @config.compress_ratio == 0
-          first = new_count - @config.compress_ratio
-          encode_pool(encoder, layout_views, index_k_norm, pool_count - 1, first, @positions[first])
-        end
-
         sparse = pool_count > @top_pool_count
+        encode_prepare(encoder, layout_views, q_norm, k_norm, index_q_norm, position, 1, sparse)
+        @positions[@count] = position
+        encode_completed_pool(encoder, layout_views, index_k_norm, new_count)
+
         selected_count = if sparse
                            @config.indexer_top_k + new_count - pool_count * @config.compress_ratio
                          else
@@ -205,6 +221,19 @@ require "../../../core/buffer"
 
         @count = new_count
         @last_position = position
+      end
+
+      private def encode_completed_pool(encoder : ML::Metal::ComputeEncoder, views, index_k_norm : View,
+                                        count : Int32) : Nil
+        if count % @config.compress_ratio == 0
+          first = count - @config.compress_ratio
+          pool = count // @config.compress_ratio - 1
+          encode_pool(encoder, views, index_k_norm, pool, first, @positions[first])
+        end
+      end
+
+      private def flash_shape? : Bool
+        @config.head_dim == 256 && @config.n_head == 8 * @config.n_head_kv
       end
 
       private def validate_config! : Nil
@@ -234,8 +263,9 @@ require "../../../core/buffer"
         raw_value, offset = workspace_slot(offset, @kv_width, "V projection", tokens)
         raw_index_query, offset = workspace_slot(offset, @index_width, "index Q projection", tokens)
         raw_index_key, offset = workspace_slot(offset, @config.index_head_dim, "index K projection", tokens)
-        query, offset = workspace_slot(offset, @q_width, "query")
-        gate, offset = workspace_slot(offset, @q_width, "gate")
+        query_rows = flash_shape? ? tokens : 1
+        query, offset = workspace_slot(offset, @q_width, "query", query_rows)
+        gate, offset = workspace_slot(offset, @q_width, "gate", query_rows)
         index_query, offset = workspace_slot(offset, @index_width, "index query")
         context, offset = workspace_slot(offset, @q_width, "attention context", tokens)
         pool_mean, offset = workspace_slot(offset, @config.index_head_dim, "pooled index mean")
@@ -307,6 +337,8 @@ require "../../../core/buffer"
         k_norm : View,
         index_q_norm : View,
         position : Int32,
+        tokens : Int32,
+        prepare_index_query : Bool,
       ) : Nil
         encoder.set_pipeline(pipeline("qwen4_qsa_prepare"))
         encoder.set_buffer(views[:q_and_gate].buffer, 0, offset: views[:q_and_gate].offset)
@@ -325,7 +357,8 @@ require "../../../core/buffer"
         encoder.set_buffer(@cache, 13, ML::Metal::BufferAccess::Write, offset: @index_key_offset + @count.to_i64 * @config.index_head_dim * sizeof(Float32))
         encoder.set_value(@config.n_head.to_u32, 14)
         encoder.set_value(@config.n_head_kv.to_u32, 15)
-        encoder.set_value(@config.index_n_head.to_u32, 16)
+        index_heads = prepare_index_query ? @config.index_n_head : 0
+        encoder.set_value(index_heads.to_u32, 16)
         encoder.set_value(@config.head_dim.to_u32, 17)
         encoder.set_value(@config.index_head_dim.to_u32, 18)
         encoder.set_value(@config.rope_dim.to_u32, 19)
@@ -333,8 +366,8 @@ require "../../../core/buffer"
         encoder.set_value(@config.rope_freq_base, 21)
         encoder.set_value(@config.rms_eps, 22)
         encoder.set_value(@kv_width.to_u32, 23)
-        count = @config.n_head + @config.n_head_kv + @config.index_n_head + @kv_width + @config.index_head_dim
-        encoder.dispatch_1d(count, SCALAR_THREADS)
+        count = @config.n_head + @config.n_head_kv + index_heads + @kv_width + @config.index_head_dim
+        encoder.dispatch_threadgroups({(count - 1) // SCALAR_THREADS + 1, tokens, 1}, {SCALAR_THREADS, 1, 1})
       end
 
       private def encode_pool(
@@ -413,6 +446,28 @@ require "../../../core/buffer"
         encoder.set_value(@config.head_dim.to_u32, 10)
         encoder.set_value((@config.n_head // @config.n_head_kv).to_u32, 11)
         encoder.dispatch_threadgroups({1, @config.n_head, 1}, {CONTEXT_THREADS, 1, 1})
+      end
+
+      private def encode_dense_context(encoder : ML::Metal::ComputeEncoder, views, rows : Int32) : Nil
+        name, source, groups = if rows < FLASH_ROWS
+                                 {"qwen4_qsa_dense_short_gqa8_d256", SHORT_SOURCE, {rows, @config.n_head, 1}}
+                               else
+                                 {"qwen4_qsa_dense_flash_gqa8_d256", FLASH_SOURCE, {(rows - 1) // FLASH_ROWS + 1, @config.n_head_kv, 1}}
+                               end
+        context = ML::Metal::PipelineCache.get_or_compile(name, source)
+        unless context.thread_execution_width == 32 && context.max_total_threads_per_threadgroup >= FLASH_THREADS
+          raise "Unsupported Metal SIMD layout for Qwen4 QSA flash"
+        end
+        encoder.set_pipeline(context)
+        encoder.set_buffer(views[:query].buffer, 0, offset: views[:query].offset)
+        encoder.set_buffer(views[:gate].buffer, 1, offset: views[:gate].offset)
+        encoder.set_buffer(@cache, 2, offset: @key_offset)
+        encoder.set_buffer(@cache, 3, offset: @value_offset)
+        encoder.set_buffer(views[:context].buffer, 4, ML::Metal::BufferAccess::Write, offset: views[:context].offset)
+        encoder.set_value(@count.to_u32, 5)
+        encoder.set_value(rows.to_u32, 6)
+        encoder.set_value(@config.n_head_kv.to_u32, 7)
+        encoder.dispatch_threadgroups(groups, {FLASH_THREADS, 1, 1})
       end
 
       private def pipeline(name : String) : ML::Metal::ComputePipeline

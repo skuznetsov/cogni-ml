@@ -36,11 +36,27 @@ kernel void qwen4_qsa_prepare(
     constant uint &head_dim [[buffer(17)]],
     constant uint &index_head_dim [[buffer(18)]],
     constant uint &rope_dim [[buffer(19)]],
-    constant uint &position [[buffer(20)]],
+    constant uint &first_position [[buffer(20)]],
     constant float &rope_base [[buffer(21)]],
     constant float &rms_epsilon [[buffer(22)]],
     constant uint &kv_width [[buffer(23)]],
-    uint id [[thread_position_in_grid]]) {
+    uint2 grid [[thread_position_in_grid]]) {
+  uint id = grid.x;
+  uint row = grid.y;
+  uint q_width = n_head * head_dim;
+  uint position = first_position + row;
+  q_and_gate += row * 2 * q_width;
+  raw_key += row * kv_width;
+  raw_value += row * kv_width;
+  raw_index_query += row * index_n_head * index_head_dim;
+  raw_index_key += row * index_head_dim;
+  query += row * q_width;
+  gate += row * q_width;
+  index_query += row * index_n_head * index_head_dim;
+  key_cache += row * kv_width;
+  value_cache += row * kv_width;
+  index_key_cache += row * index_head_dim;
+
   uint head_vectors = n_head + n_head_kv + index_n_head;
   uint copy_vectors = kv_width + index_head_dim;
   if (id < n_head) {

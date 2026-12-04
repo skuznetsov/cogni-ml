@@ -185,8 +185,8 @@ steps per build). First-use weight registration was excluded.
 ### Multi-token prefill
 
 With `--metal-graph`, `--prefill-batch` accepts 1 to 64 positions and
-defaults to 1. GDN recurrence, QSA cache writes and selections, and PLE
-history still advance in causal order. The output head reads the last
+defaults to 1. GDN recurrence, QSA masking and selections, and PLE
+history follow causal order. The output head reads the last
 prompt position. Generated tokens still advance one position at a time.
 In windowed mode the router runs first. Each layer then copies every
 selected expert at most once, remaps the routes into the compact arena,
@@ -442,3 +442,68 @@ token before catch-up and rollback. The scalar baseline is 34.84 ms.
 For a 15% gain at that acceptance, width-2 verification must be at most
 46.62 ms even with zero additional overhead. The GDN kernel does not
 save intermediate recurrent states for speculative rollback.
+
+### Tiled dense QSA
+
+For 256-wide heads with 8:1 GQA, the graph prepares all dense rows in
+one dispatch. Each Flash attention threadgroup shares FP32 K/V tiles
+across four query rows and eight query heads. It uses 16 KiB of static
+threadgroup memory and computes the dot products and online softmax in
+FP32. At widths one to three, a separate kernel splits the key slots
+across eight SIMD groups and merges their partial softmax results.
+At width 32 the batched Q/gate buffers add about 0.97 MiB of transient
+workspace shared across layers. Persistent KV and index cache sizes
+are unchanged.
+
+Causality uses cache slots. RoPE continues to use absolute positions,
+which can have gaps between calls. A batch can contain both dense
+and sparse rows. Every completed pool is written before the existing
+selector runs on the first sparse row, at cache length 2,052 for this
+checkpoint. Other head shapes use the generic context kernel.
+
+With Metal GPU validation enabled, a direct comparison against a Float64
+causal-softmax reference covered every output channel at widths 1, 2, 3,
+4, 5, and 32. The largest absolute error was 1.43e-6. A negative control
+that admitted one future key in the tiled kernel failed at width 4 on the
+first query row. The checked-in Metal spec covers gapped RoPE positions,
+a partially filled query tile, and the dense-to-sparse crossing for both
+kernels. It passed with Metal validation and failed with that same causal
+mask mutation. All 45 Qwen4 specs passed on the production shaders.
+
+On the 64 GiB M2 Max with UD-IQ4_XS, a resident A/B/B/A run compared
+`fb85f908` and tiled QSA on the same 24 forced positions after a
+127-token prefix. It reversed the width order for the second half and
+omitted the first command for each width in each run. Each command
+includes all layers and the output head. All 24 greedy IDs matched
+between variants and widths.
+
+| Scored positions per command | Previous wall median | Tiled QSA wall median | Previous GPU median | Tiled QSA GPU median |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 35.16 ms | 32.96 ms | 31.46 ms | 29.17 ms |
+| 2 | 54.02 ms | 47.44 ms | 48.18 ms | 41.58 ms |
+
+A windowed mmap run at width 32 on the 2,052-position reference prompt
+measured 33.58 s of prefill, compared with 77.39 s in a separate sampled
+control. That wall time can vary with file-cache warmth. At position
+2,016, the QSA stage including projections fell from 1,241.82 to
+43.89 ms, and the whole chunk fell from 1,545.26 to 347.79 ms of GPU
+time. At position 2,048, the final chunk includes three dense rows and
+the first sparse row. Its QSA stage fell from 176.27 to 54.85 ms.
+Both variants produced the four reference greedy IDs. The 248,320
+logits per step were finite, with a maximum absolute difference of
+0.635 across the four steps and a minimum top-1 margin of 1.018 for the
+tiled path. A separate run stopped before the first sparse row, at length
+2,051. It matched the greedy ID with a maximum logit difference of 0.377.
+At chunk position 1,920, the sampled staged-expert count already differed
+(2,050 versus 2,043, summed across layers). Independently, the release
+CLI matched all 2,052 prompt IDs, four generated IDs and continuation
+bytes at width 32, as well as the 127-token reference and its two-token
+continuation at width 64. Swap usage was unchanged in both sampled
+long runs and both CLI runs.
+
+Using the earlier draft cost of 2.61 ms and 1.625 committed tokens per
+width-2 verification, the current timings imply 30.80 ms per committed
+token before catch-up and rollback, about 7% faster than the 32.96 ms
+scalar baseline. At that acceptance, a 15% gain requires width-2
+verification of at most 43.97 ms with zero additional overhead.
+These timings are for the 64 GiB host.

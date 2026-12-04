@@ -127,6 +127,123 @@ private def qwen4_gqa_attention_config : ML::GGUF::Qwen4::AttentionConfig
   )
 end
 
+private def qwen4_qsa_attention_config : ML::GGUF::Qwen4::AttentionConfig
+  ML::GGUF::Qwen4::AttentionConfig.new(
+    n_embd: 8,
+    n_head: 16,
+    n_head_kv: 2,
+    head_dim: 256,
+    index_n_head: 4,
+    index_head_dim: 128,
+    indexer_top_k: 12,
+    compress_ratio: 4,
+    rope_dim: 64,
+    rope_freq_base: 10_000_000_f32,
+    rms_eps: 1.0e-6_f32,
+  )
+end
+
+private def qwen4_qsa_key_coefficient(kv_head : Int32, dim : Int32, column : Int32) : Float32
+  (((kv_head * 11 + dim * 7 + column * 13) % 29) - 14).to_f32 * 0.018_f32
+end
+
+private def qwen4_qsa_fixture_data : Qwen4AttentionFixtureData
+  n_embd = 8
+  head_dim = 256
+  n_head = 16
+  n_kv = 2
+  index_heads = 4
+  index_dim = 128
+  q_width = n_head * head_dim
+  kv_width = n_kv * head_dim
+  q_gate = Array(Float32).new(q_width * 2 * n_embd, 0_f32)
+  key = Array(Float32).new(kv_width * n_embd, 0_f32)
+  value = Array(Float32).new(kv_width * n_embd, 0_f32)
+  index_query = Array(Float32).new(index_heads * index_dim * n_embd, 0_f32)
+  index_key = Array(Float32).new(index_dim * n_embd, 0_f32)
+  output = Array(Float32).new(n_embd * q_width, 0_f32)
+
+  n_kv.times do |kv_head|
+    head_dim.times do |dim|
+      n_embd.times do |column|
+        key[(kv_head * head_dim + dim) * n_embd + column] =
+          qwen4_qsa_key_coefficient(kv_head.to_i32, dim.to_i32, column.to_i32)
+        value[(kv_head * head_dim + dim) * n_embd + column] =
+          (((kv_head * 19 + dim * 5 + column * 11) % 31) - 15).to_f32 * 0.025_f32
+      end
+    end
+  end
+
+  n_head.times do |head|
+    kv_head = head // 8
+    local_head = head % 8
+    head_dim.times do |dim|
+      q_row = head * 2 * head_dim + dim
+      gate_row = q_row + head_dim
+      n_embd.times do |column|
+        coefficient = qwen4_qsa_key_coefficient(kv_head.to_i32, dim.to_i32, column.to_i32)
+        if local_head > 0
+          perturbation = ((local_head * (dim % 7 + 1) + column * 3) % 11) - 5
+          coefficient += perturbation.to_f32 * 0.0003_f32
+        end
+        q_gate[q_row * n_embd + column] = coefficient
+        q_gate[gate_row * n_embd + column] = if column == 0
+                                               (1 + dim % 5).to_f32 * 0.012_f32
+                                             else
+                                               0_f32
+                                             end
+      end
+    end
+  end
+
+  (index_heads * index_dim).times do |row|
+    n_embd.times do |column|
+      index_query[row * n_embd + column] =
+        ((((row * 7 + column * 13) % 37) - 18).to_f32 * 0.013_f32)
+    end
+  end
+  index_dim.times do |row|
+    n_embd.times do |column|
+      index_key[row * n_embd + column] =
+        ((((row * 11 + column * 5) % 31) - 15).to_f32 * 0.017_f32)
+    end
+  end
+
+  # Each output observes a different query head across both KV groups.
+  n_embd.times do |row|
+    head = row * 2
+    dim = (row * 29 + 7) % head_dim
+    output[row * q_width + head * head_dim + dim] = 0.65_f32
+    output[row * q_width + head * head_dim + (dim + 1) % head_dim] = -0.2_f32
+  end
+
+  projections = {
+    "attn_q.weight"         => q_gate,
+    "attn_k.weight"         => key,
+    "attn_v.weight"         => value,
+    "attn_output.weight"    => output,
+    "indexer.q_proj.weight" => index_query,
+    "indexer.k_proj.weight" => index_key,
+  } of String => Array(Float32)
+  vectors = {
+    "attn_q_norm.weight"    => Array(Float32).new(head_dim, 1_f32),
+    "attn_k_norm.weight"    => Array(Float32).new(head_dim, 1_f32),
+    "indexer.q_norm.weight" => Array(Float32).new(index_dim, 1_f32),
+    "indexer.k_norm.weight" => Array(Float32).new(index_dim, 1_f32),
+  } of String => Array(Float32)
+  Qwen4AttentionFixtureData.new(projections, vectors)
+end
+
+private def qwen4_qsa_input(row : Int32) : Array(Float32)
+  Array(Float32).new(8) do |column|
+    (((row * 11 + column * 7) % 17) - 8).to_f32 * 0.04_f32
+  end
+end
+
+private def qwen4_qsa_positions : Array(Int32)
+  [3, 5, 8, 12, 17, 23, 30, 33, 37, 40, 43, 47] of Int32
+end
+
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   private alias Qwen4MetalAttention = ML::GGUF::Qwen4::Metal::AttentionBlock
   private alias Qwen4AttentionView = ML::GGUF::Qwen4::Metal::ExpertProjection::View
@@ -141,13 +258,16 @@ end
           device float *output [[buffer(2)]],
           constant uint &input_dim [[buffer(3)]],
           constant uint &output_dim [[buffer(4)]],
-          uint row [[thread_position_in_grid]]) {
-        if (row >= output_dim) return;
+          constant uint &tokens [[buffer(5)]],
+          uint3 grid [[thread_position_in_grid]]) {
+        const uint row = grid.x;
+        const uint token = grid.y;
+        if (row >= output_dim || token >= tokens) return;
         float sum = 0.0f;
         for (uint column = 0; column < input_dim; ++column) {
-          sum += weights[row * input_dim + column] * input[column];
+          sum += weights[row * input_dim + column] * input[token * input_dim + column];
         }
-        output[row] = sum;
+        output[token * output_dim + row] = sum;
       }
       METAL
 
@@ -178,18 +298,19 @@ end
     end
 
     def project(name : String, input : Qwen4AttentionView, output : Qwen4AttentionView,
-                in_dim : Int32, out_dim : Int32) : Nil
+                in_dim : Int32, out_dim : Int32, tokens : Int32 = 1) : Nil
       encoder = @encoder.not_nil!
       @projection_views[name].validate!(in_dim.to_i64 * out_dim * sizeof(Float32), "fixture weights")
-      input.validate!(in_dim.to_i64 * sizeof(Float32), "fixture input")
-      output.validate!(out_dim.to_i64 * sizeof(Float32), "fixture output")
+      input.validate!(in_dim.to_i64 * tokens * sizeof(Float32), "fixture input")
+      output.validate!(out_dim.to_i64 * tokens * sizeof(Float32), "fixture output")
       encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen4_attention_fixture_projection", SOURCE))
       encoder.set_buffer(@projection_views[name].buffer, 0, offset: @projection_views[name].offset)
       encoder.set_buffer(input.buffer, 1, offset: input.offset)
       encoder.set_buffer(output.buffer, 2, ML::Metal::BufferAccess::Write, offset: output.offset)
       encoder.set_value(in_dim.to_u32, 3)
       encoder.set_value(out_dim.to_u32, 4)
-      encoder.dispatch_1d(out_dim)
+      encoder.set_value(tokens.to_u32, 5)
+      encoder.dispatch({((out_dim - 1) // 128 + 1) * 128, tokens, 1}, {128, 1, 1})
     end
 
     def close : Nil
@@ -216,6 +337,143 @@ end
       encoder.end_encoding
     end
     command.commit_and_wait
+  end
+
+  private def qwen4_attention_metal_batch_step(
+    block : Qwen4MetalAttention,
+    weights : Qwen4MetalAttentionFixtureWeights,
+    input : ML::MetalBuffer,
+    output : ML::MetalBuffer,
+    workspace : ML::MetalBuffer,
+    position : Int32,
+    tokens : Int32,
+  ) : Nil
+    command = ML::Metal::CommandBuffer.new
+    encoder = ML::Metal::ComputeEncoder.new(command)
+    begin
+      weights.bind_encoder(encoder)
+      block.encode_batch(encoder, weights, Qwen4AttentionView.new(input), Qwen4AttentionView.new(output),
+        Qwen4AttentionView.new(workspace), position, tokens)
+    ensure
+      encoder.end_encoding
+    end
+    command.commit_and_wait
+  end
+
+  private def qwen4_attention_assert_batch_parity(
+    expected : Array(Array(Float32)),
+    actual : Array(Array(Float32)),
+  ) : Nil
+    actual.each_with_index do |row, row_index|
+      row.each_with_index do |value, column|
+        tolerance = 5.0e-4 + expected[row_index][column].abs.to_f64 * 2.0e-4
+        value.to_f64.should be_close(expected[row_index][column].to_f64, tolerance)
+      end
+    end
+  end
+
+  private def qwen4_attention_run_qsa_batch(
+    config : ML::GGUF::Qwen4::AttentionConfig,
+    cpu_weights : Qwen4AttentionFixtureWeights,
+    metal_weights : Qwen4MetalAttentionFixtureWeights,
+    prefix_inputs : Array(Array(Float32)),
+    prefix_positions : Array(Int32),
+    batch_inputs : Array(Array(Float32)),
+    batch_position : Int32,
+  ) : Tuple(Array(Array(Float32)), Array(Array(Float32)))
+    block = Qwen4MetalAttention.new(config, 20)
+    buffers = [] of ML::MetalBuffer
+    begin
+      state = ML::GGUF::Qwen4::AttentionState.new(config, 20)
+      scalar_input = ML::MetalBuffer.new(config.n_embd.to_i64 * sizeof(Float32))
+      scalar_output = ML::MetalBuffer.new(config.n_embd.to_i64 * sizeof(Float32))
+      scalar_workspace = ML::MetalBuffer.new(block.workspace_bytes, ML::StorageMode::Private)
+      buffers.concat({scalar_input, scalar_output, scalar_workspace})
+
+      # Establish the cache by the public per-token production path. The same
+      # prefix is fed through the CPU reference to construct its state.
+      prefix_inputs.each_with_index do |input, index|
+        ML::GGUF::Qwen4::Attention.forward(cpu_weights, config, state, input, prefix_positions[index])
+        scalar_input.write(input)
+        qwen4_attention_metal_step(block, metal_weights, scalar_input, scalar_output,
+          scalar_workspace, prefix_positions[index])
+      end
+
+      expected = batch_inputs.each_with_index.map do |input, row|
+        ML::GGUF::Qwen4::Attention.forward(cpu_weights, config, state, input, batch_position + row.to_i32)
+      end.to_a
+
+      flat_input = batch_inputs.flatten
+      batch_input = ML::MetalBuffer.from_array(flat_input)
+      batch_output = ML::MetalBuffer.new(config.n_embd.to_i64 * batch_inputs.size * sizeof(Float32))
+      batch_workspace = ML::MetalBuffer.new(block.workspace_bytes(batch_inputs.size.to_i32), ML::StorageMode::Private)
+      buffers.concat({batch_input, batch_output, batch_workspace})
+      qwen4_attention_metal_batch_step(block, metal_weights, batch_input, batch_output, batch_workspace,
+        batch_position, batch_inputs.size.to_i32)
+
+      values = batch_output.read(config.n_embd * batch_inputs.size.to_i32)
+      actual = Array(Array(Float32)).new(batch_inputs.size) do |row|
+        values[row * config.n_embd, config.n_embd]
+      end
+      {expected, actual}
+    ensure
+      block.close
+      buffers.reverse_each &.release
+    end
+  end
+
+  private def qwen4_attention_check_qsa_batch_regression : Bool
+    lease = ML::Metal::ProcessLease.acquire
+    metal_weights : Qwen4MetalAttentionFixtureWeights? = nil
+    begin
+      return false unless ML::Metal::Device.init!
+
+      config = qwen4_qsa_attention_config
+      data = qwen4_qsa_fixture_data
+      cpu_weights = Qwen4AttentionFixtureWeights.new(data)
+      metal_weights = Qwen4MetalAttentionFixtureWeights.new(data)
+      positions = qwen4_qsa_positions
+      prefix_inputs = Array(Array(Float32)).new(12) { |row| qwen4_qsa_input(row.to_i32) }
+      batch = Array(Array(Float32)).new(6) { |row| qwen4_qsa_input(20 + row.to_i32) }
+
+      # With count=10, this six-token encode_batch has five dense rows. The
+      # fifth row makes a partial four-row flash tile; the sixth is the first
+      # sparse row after the completed-pool count exceeds top-k.
+      expected, actual = qwen4_attention_run_qsa_batch(config, cpu_weights, metal_weights.not_nil!,
+        prefix_inputs[0, 10], positions[0, 10], batch, 50)
+      qwen4_attention_assert_batch_parity(expected, actual)
+
+      # Keep both endpoint queries fixed while changing only intervening future
+      # K/V rows. Their aligned, high-magnitude projections make a missing
+      # causal slot mask observable in row zero; the last row should still
+      # respond to the changed history.
+      adversarial = batch.map(&.dup)
+      1.upto(4) do |row|
+        adversarial[row] = batch[0].map { |value| value * 32_f32 }
+      end
+      _, changed = qwen4_attention_run_qsa_batch(config, cpu_weights, metal_weights.not_nil!,
+        prefix_inputs[0, 10], positions[0, 10], adversarial, 50)
+      actual[0].each_with_index do |value, column|
+        value.to_f64.should be_close(changed[0][column].to_f64, 1.0e-6)
+      end
+      max_history_delta = 0_f64
+      actual.last.each_with_index do |value, column|
+        delta = (value - changed.last[column]).abs.to_f64
+        max_history_delta = delta if delta > max_history_delta
+      end
+      max_history_delta.should be > 1.0e-3_f64
+
+      # At count=12 the batch has three short-kernel dense rows followed by
+      # its first sparse row.
+      short_batch = batch[0, 4]
+      short_expected, short_actual = qwen4_attention_run_qsa_batch(config, cpu_weights,
+        metal_weights.not_nil!, prefix_inputs, positions, short_batch, 50)
+      qwen4_attention_assert_batch_parity(short_expected, short_actual)
+      true
+    ensure
+      metal_weights.try &.close
+      lease.close
+    end
   end
 
   private def qwen4_attention_check_metal_parity(
@@ -296,6 +554,13 @@ end
         [1_f32, 55_f32],
       ]
       unless qwen4_attention_check_metal_parity(qwen4_gqa_attention_config, qwen4_gqa_attention_fixture_data, inputs)
+        pending!("Metal device is unavailable")
+        next
+      end
+    end
+
+    it "keeps mixed dense and sparse batches causal at checkpoint QSA geometry" do
+      unless qwen4_attention_check_qsa_batch_regression
         pending!("Metal device is unavailable")
         next
       end
