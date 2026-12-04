@@ -745,3 +745,18 @@ runs and on one windowed candidate run. The logits differ in FP32 due to
 the changed reduction path. Peak resident Metal allocation was 19.27 GiB
 in both arms. The Q6_K GEMV parity spec covers widths 16, 33, and 64 with
 partial output tiles and a multi-block input.
+
+### Windowed staging worker lifetime
+
+Wide mmap batches reuse two Crystal execution contexts for the gate and up
+copies. The caller copies the down weights into a separate arena range, then
+collects both worker results before the GPU consumes the packed weights.
+Small batches and positional reads still use the inline copy path.
+
+The earlier per-layer native thread creation accumulated Darwin POSIX
+semaphore descriptors. A width-32, 2,052-token control reached the runner's
+1,000-entry limit and was stopped. With reusable workers, the same prompt
+finished in 25.60 s on the 64 GiB M2 Max. All 12 descriptor samples reported
+17 open descriptors, including four POSIX semaphores. The four generated
+IDs and all four logit digests matched the original Q6_K matrix run.
+Peak tracked Metal allocation was 982 MiB and system swap stayed flat.

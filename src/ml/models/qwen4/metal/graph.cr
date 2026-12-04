@@ -6,6 +6,8 @@ require "./ple"
 require "./greedy_head"
 
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+  require "fiber/execution_context/isolated"
+
   module ML::GGUF::Qwen4::Metal
     # Resident advances use one command. Windowed commands finish within a
     # layer so its weights can be released before binding the next layer.
@@ -37,6 +39,39 @@ require "./greedy_head"
       end
 
       private class ExpertStaging
+        private class CopyWorker
+          @jobs = Channel(Proc(View)).new
+          @results = Channel(View | Exception).new(1)
+
+          def initialize(name : String)
+            @worker = Fiber::ExecutionContext::Isolated.new(name) do
+              while job = @jobs.receive?
+                result = begin
+                  job.call
+                rescue ex
+                  ex
+                end
+                @results.send(result)
+              end
+            end
+          end
+
+          def start(&job : -> View) : Nil
+            @jobs.send(job)
+          end
+
+          def finish : View
+            result = @results.receive
+            raise result if result.is_a?(Exception)
+            result
+          end
+
+          def close : Nil
+            @jobs.close
+            @worker.join
+          end
+        end
+
         @arena : ML::MetalBuffer
         @control : ML::MetalBuffer
         @bytes : StaticArray(Int32, 3)
@@ -44,6 +79,8 @@ require "./greedy_head"
         @group_offset : Int64
         @group_capacity : Int64
         @group_count = 0
+        @gate_worker : CopyWorker? = nil
+        @up_worker : CopyWorker? = nil
 
         def initialize(@weights : MappedWeights, @pread : Bool, slots : Int32)
           @top_k = @weights.moe.top_k
@@ -60,6 +97,15 @@ require "./greedy_head"
             @arena.release
             raise ex
           end
+          if @group_capacity > 0
+            begin
+              @gate_worker = CopyWorker.new("qwen4-stage-gate")
+              @up_worker = CopyWorker.new("qwen4-stage-up")
+            rescue ex
+              close
+              raise ex
+            end
+          end
         end
 
         def route(*, compact : Bool = false) : Moe::Route
@@ -74,6 +120,8 @@ require "./greedy_head"
         end
 
         def close : Nil
+          @gate_worker.try &.close
+          @up_worker.try &.close
           @control.release
           @arena.release
         end
@@ -94,20 +142,20 @@ require "./greedy_head"
           end
           up_offset = @bytes[0].to_i64 * ids.size
           down_offset = up_offset + @bytes[1].to_i64 * ids.size
-          # Large mmap batches copy into three disjoint arena ranges. The
-          # positional reader requires a Crystal execution context.
-          if slots >= 16 && !@pread
-            gate = up = nil
-            gate_thread = Thread.new { gate = pack_tensor(infos[2], ids, @bytes[0], 0_i64) }
+          # Wide mmap batches copy into disjoint ranges using the same two
+          # workers for every layer to bound Darwin's thread semaphore use.
+          if slots >= 16 && (gate_worker = @gate_worker)
+            up_worker = @up_worker.not_nil!
+            gate_worker.start { pack_tensor(infos[2], ids, @bytes[0], 0_i64) }
             begin
-              up_thread = Thread.new { up = pack_tensor(infos[3], ids, @bytes[1], up_offset) }
+              up_worker.start { pack_tensor(infos[3], ids, @bytes[1], up_offset) }
               begin
                 down = pack_tensor(infos[4], ids, @bytes[2], down_offset)
               ensure
-                up_thread.join
+                up = up_worker.finish
               end
             ensure
-              gate_thread.join
+              gate = gate_worker.finish
             end
           else
             gate = pack_tensor(infos[2], ids, @bytes[0], 0_i64)
