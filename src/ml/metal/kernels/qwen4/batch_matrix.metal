@@ -1,5 +1,12 @@
 #include <metal_simdgroup_matrix>
 
+static inline float4 qwen4_batch_q6k_values(uchar4 low, uchar4 high, uint low_shift,
+                                          uint high_shift, float scale) {
+    const uint4 low_bits = (uint4(low) >> low_shift) & 15u;
+    const uint4 high_bits = ((uint4(high) >> high_shift) & 3u) << 4u;
+    return scale * float4(int4(low_bits | high_bits) - 32);
+}
+
 // Four SIMD groups cover the 16x16 quadrants of a 32x32 FP32 output tile.
 kernel void qwen4_dense_matrix_projection(
     device const uchar* weights [[buffer(0)]],
@@ -54,6 +61,25 @@ kernel void qwen4_dense_matrix_projection(
                 const device packed_char4* codes = (const device packed_char4*)(weights + block_offset + 2ul + column);
                 w0 = scale * float4((char4)codes[0]);
                 w1 = scale * float4((char4)codes[1]);
+            } else if (format == 4u) {
+                const uint first = k + column;
+                const uint within = first & 255u;
+                const uint half_index = within / 128u;
+                const uint quarter = (within / 32u) & 3u;
+                const uint lane = within & 31u;
+                const ulong block_offset = (ulong(out_row) * (in_dim / 256u) + first / 256u) * 210ul;
+                const device uchar* block = weights + block_offset;
+                // Eight adjacent values are entirely within one signed scale group.
+                const device char* scales = (const device char*)(block + 192ul);
+                const float scale = qwen4_batch_load_f16_le(block, 208ul) * float(scales[within / 16u]);
+                const device packed_uchar4* low = (const device packed_uchar4*)(
+                    block + half_index * 64u + (quarter & 1u) * 32u + lane);
+                const device packed_uchar4* high = (const device packed_uchar4*)(
+                    block + 128u + half_index * 32u + lane);
+                const uint low_shift = (quarter / 2u) * 4u;
+                const uint high_shift = quarter * 2u;
+                w0 = qwen4_batch_q6k_values(uchar4(low[0]), uchar4(high[0]), low_shift, high_shift, scale);
+                w1 = qwen4_batch_q6k_values(uchar4(low[1]), uchar4(high[1]), low_shift, high_shift, scale);
             } else {
                 #pragma unroll
                 for (uint element = 0; element < 4; ++element) {

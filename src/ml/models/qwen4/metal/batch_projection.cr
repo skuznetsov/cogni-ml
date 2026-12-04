@@ -76,7 +76,7 @@ require "./expert_projection"
       end
 
       private def self.matrix_type?(type : TensorType) : Bool
-        type.f32? || type.bf16? || type.q8_0? || type.q5_k?
+        type.f32? || type.bf16? || type.q8_0? || type.q5_k? || type.q6_k?
       end
 
       private def self.matrix_format(type : TensorType) : UInt32
@@ -85,6 +85,7 @@ require "./expert_projection"
         when .bf16? then 1_u32
         when .q8_0? then 2_u32
         when .q5_k? then 3_u32
+        when .q6_k? then 4_u32
         else             raise ArgumentError.new("Unsupported Qwen4 batch projection format #{type}")
         end
       end

@@ -727,3 +727,21 @@ run with Metal API and shader validation.
 The release CLI independently matched the five prompt IDs, twelve output
 IDs, and 56 output bytes in resident greedy, resident MTP, and windowed
 greedy modes. It rejected MTP flags in windowed mode before loading weights.
+
+### Matrix tiles for Q6_K mHC up projections
+
+The UD-IQ4_XS backbone has 80 Q6_K mHC up matrices with 256 inputs
+and 8,192 outputs. At batch widths of at least 16, the dense projection
+decodes the packed weights into the existing FP32 SIMD-group matrix tile.
+Scalar decode and two- through four-row verification keep their established
+Q6_K kernels.
+
+On a 64 GiB M2 Max, a resident A/B/B/A with width 32 processed the same
+2,052-token prompt in 25.70 s before and 24.48 s after (arm medians).
+The first 32 positions were timed separately so that the remaining 2,020
+excluded initial weight registration. This interval fell from 21.45 s
+to 20.05 s (94.2 to 100.7 tok/s). The four greedy IDs agreed in all four
+runs and on one windowed candidate run. The logits differ in FP32 due to
+the changed reduction path. Peak resident Metal allocation was 19.27 GiB
+in both arms. The Q6_K GEMV parity spec covers widths 16, 33, and 64 with
+partial output tiles and a multi-block input.
