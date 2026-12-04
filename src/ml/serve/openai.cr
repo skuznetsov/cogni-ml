@@ -162,9 +162,8 @@ module ML::Serve::OpenAI
         rescue ex : RequestError
           write_error(context, 400, ex.message || "Invalid request.", "invalid_request_error", ex.param, ex.code)
           return
-        rescue ex : IO::Error
-          return
         rescue Exception
+          # Backend preparation can fail on model or snapshot I/O before response headers are sent.
           write_error(context, 500, "The request could not be completed.", "server_error", code: "internal_error")
           return
         end

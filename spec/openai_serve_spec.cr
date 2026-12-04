@@ -17,8 +17,9 @@ private class OpenAISpecBackend < ML::Serve::OpenAI::Backend
   getter last_input : ML::Serve::OpenAI::Input?
   getter last_options : ML::Serve::OpenAI::Options?
   getter prepare_count : Int32
+  property preflight_error : Exception?
 
-  def initialize(@fragments : Array(String) = ["Hel", "lo"], @result : ML::Serve::OpenAI::Result = ML::Serve::OpenAI::Result.new(3, 2, "stop"), @fail_preflight : Bool = false)
+  def initialize(@fragments : Array(String) = ["Hel", "lo"], @result : ML::Serve::OpenAI::Result = ML::Serve::OpenAI::Result.new(3, 2, "stop"), @preflight_error : Exception? = nil)
     @last_input = nil
     @last_options = nil
     @prepare_count = 0
@@ -28,8 +29,8 @@ private class OpenAISpecBackend < ML::Serve::OpenAI::Backend
     @prepare_count += 1
     @last_input = input
     @last_options = options
-    if @fail_preflight
-      raise ML::Serve::OpenAI::RequestError.new("Prompt exceeds model context.", param: "messages", code: "context_length_exceeded")
+    if error = @preflight_error
+      raise error
     end
     OpenAISpecGeneration.new(@fragments, @result)
   end
@@ -367,7 +368,8 @@ describe ML::Serve::OpenAI::Handler do
   end
 
   it "returns structured preflight and request errors before starting a stream" do
-    backend = OpenAISpecBackend.new(fail_preflight: true)
+    error = ML::Serve::OpenAI::RequestError.new("Prompt exceeds model context.", param: "messages", code: "context_length_exceeded")
+    backend = OpenAISpecBackend.new(preflight_error: error)
     with_openai_server(backend) do |uri|
       body = {"model" => "inkling-local", "messages" => [{"role" => "user", "content" => "large prompt"}], "stream" => true}.to_json
       response = openai_request(uri, "POST", "/v1/chat/completions", body, json_headers)
@@ -399,6 +401,32 @@ describe ML::Serve::OpenAI::Handler do
       long_stop.status_code.should eq(400)
       JSON.parse(long_stop.body)["error"]["param"].as_s.should eq("stop")
       backend.prepare_count.should eq(0)
+    end
+  end
+
+  it "returns a JSON 500 for snapshot I/O failures before streaming and accepts the retry" do
+    snapshot_path = "private/prefix/state.bin"
+    failure = File::NotFoundError.new("Could not open snapshot", file: snapshot_path)
+    backend = OpenAISpecBackend.new(preflight_error: failure)
+    path = "/v1/chat/completions"
+    body = {"model" => "inkling-local", "messages" => [{"role" => "user", "content" => "Hi"}]}
+
+    with_openai_server(backend) do |uri|
+      [false, true].each do |stream|
+        response = openai_request(uri, "POST", path, body.merge({"stream" => stream}).to_json, json_headers)
+        response.status_code.should eq(500)
+        response.headers["Content-Type"].should start_with("application/json")
+        error = JSON.parse(response.body)["error"]
+        error["type"].as_s.should eq("server_error")
+        error["code"].as_s.should eq("internal_error")
+        response.body.should_not contain(snapshot_path)
+      end
+
+      backend.preflight_error = nil
+      response = openai_request(uri, "POST", path, body.merge({"stream" => true}).to_json, json_headers)
+      response.status_code.should eq(200)
+      response.headers["Content-Type"].should start_with("text/event-stream")
+      response.body.should contain("data: [DONE]")
     end
   end
 
