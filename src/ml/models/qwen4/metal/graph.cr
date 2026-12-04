@@ -17,7 +17,7 @@ require "./greedy_head"
       alias Layer = RecurrentBlock | AttentionBlock
 
       MAX_PREFILL_BATCH          = 128
-      MAX_WINDOWED_PREFILL_BATCH =  64
+      MAX_WINDOWED_PREFILL_BATCH = 128
       MAX_MTP_PREFILL_BATCH      =  64
 
       def self.max_prefill_batch(resident : Bool, mtp : Bool) : Int32

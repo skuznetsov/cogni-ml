@@ -33,7 +33,7 @@ require "../../src/ml/metal/process_lease"
       end
       options.on("--metal-graph", "Keep layer state and activations on Metal") { metal_graph = true }
       options.on("--staging-pread", "Read selected experts with pread in the windowed Metal graph") { staging_pread = true }
-      options.on("--prefill-batch N", "Metal prefill chunk width (1..#{Qwen4Decoder::MAX_PREFILL_BATCH} resident, 1..#{Qwen4Decoder::MAX_WINDOWED_PREFILL_BATCH} windowed)") do |value|
+      options.on("--prefill-batch N", "Metal prefill chunk width (1..#{Qwen4Decoder::MAX_PREFILL_BATCH} for greedy)") do |value|
         prefill_batch = value.to_i
       end
       options.on("--mtp", "Use native greedy MTP with --metal-graph --resident-weights and prefill batch 2..#{Qwen4Decoder::MAX_MTP_PREFILL_BATCH}") { mtp = true }
