@@ -33,7 +33,7 @@ require "../src/ml/metal/process_lease"
   end
 
   describe ML::GGUF::Qwen4::Metal::Ple do
-    it "preserves channel-major filters and dilated causal history after ring wrap" do
+    it "preserves channel-major filters and causal ring history across prefill commands" do
       lease = ML::Metal::ProcessLease.acquire
       unless ML::Metal::Device.init!
         pending! "Metal device unavailable"
@@ -67,9 +67,10 @@ require "../src/ml/metal/process_lease"
 
       info = ML::GGUF::TensorInfo.new("ple_conv1d.weight", [taps.to_i64, channels.to_i64], :f32, 0_u64)
       gpu = ML::GGUF::Qwen4::Metal::Ple.new(width, streams, width, taps, dilation, epsilon, info)
-      embedding = buffers["embedding"] = ML::MetalBuffer.new(width.to_i64 * sizeof(Float32))
-      input = buffers["input"] = ML::MetalBuffer.new(channels.to_i64 * sizeof(Float32))
-      output = buffers["output"] = ML::MetalBuffer.new(channels.to_i64 * sizeof(Float32))
+      slots = 4
+      embedding = buffers["embedding"] = ML::MetalBuffer.new(slots.to_i64 * width * sizeof(Float32))
+      input = buffers["input"] = ML::MetalBuffer.new(slots.to_i64 * channels * sizeof(Float32))
+      output = buffers["output"] = ML::MetalBuffer.new(slots.to_i64 * channels * sizeof(Float32))
       workspace = buffers["workspace"] = ML::MetalBuffer.new(gpu.workspace_bytes)
       project = ->(matrix : Array(Float32), x : Array(Float32)) do
         Array(Float32).new(matrix.size // width) do |row|
@@ -81,24 +82,32 @@ require "../src/ml/metal/process_lease"
         key_gamma.each_slice(width).to_a, query_gamma.each_slice(width).to_a, conv_gamma.each_slice(width).to_a,
         Array.new(taps) { |tap| Array.new(channels) { |channel| filter[channel * taps + tap] } }, dilation, epsilon)
 
-      12.times do |position|
-        x = values.call(width)
-        residual = values.call(channels)
-        expected = oracle.apply(x, residual.each_slice(width).to_a).flatten
-        embedding.write(x)
-        input.write(residual)
+      view = ML::GGUF::Qwen4::Metal::Ple::View
+      3.times do |chunk|
+        expected = Array(Array(Float32)).new(slots) do |slot|
+          x = values.call(width)
+          residual = values.call(channels)
+          (embedding.contents.as(Float32*) + slot * width).copy_from(x.to_unsafe, width)
+          (input.contents.as(Float32*) + slot * channels).copy_from(residual.to_unsafe, channels)
+          oracle.apply(x, residual.each_slice(width).to_a).flatten
+        end
+
         command = ML::Metal::CommandBuffer.new
         encoder = ML::Metal::ComputeEncoder.new(command)
         begin
           weights = PleFixtureWeights.new(encoder, buffers)
-          view = ML::GGUF::Qwen4::Metal::Ple::View
-          gpu.encode(encoder, weights, view.new(embedding), view.new(input), view.new(output), view.new(workspace), position)
+          slots.times do |slot|
+            embedding_offset = (slot * width * sizeof(Float32)).to_i64
+            residual_offset = (slot * channels * sizeof(Float32)).to_i64
+            gpu.encode(encoder, weights, view.new(embedding, embedding_offset), view.new(input, residual_offset),
+              view.new(output, residual_offset), view.new(workspace), chunk * slots + slot)
+          end
         ensure
           encoder.end_encoding
         end
         command.commit_and_wait
-        output.read(channels).each_with_index do |actual, i|
-          actual.should be_close(expected[i], 3.0e-6_f32)
+        output.read(slots * channels).each_with_index do |actual, i|
+          actual.should be_close(expected[i // channels][i % channels], 3.0e-6_f32)
         end
       end
     ensure

@@ -6,10 +6,11 @@ require "./graph"
 
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   module ML::GGUF::Qwen4::Metal
-    # One raw-text sequence, advanced strictly one token at a time.
+    # One raw-text sequence with ordered prefill and autoregressive steps.
     class Decoder
-      DEFAULT_CONTEXT =   128
-      MAX_CONTEXT     = 2_056
+      DEFAULT_CONTEXT   =   128
+      MAX_CONTEXT       = 2_056
+      MAX_PREFILL_BATCH = Graph::MAX_PREFILL_BATCH
 
       private struct LayerWeights
         def initialize(@weights : MappedWeights, layer : Int32)
@@ -44,6 +45,7 @@ require "./graph"
       @ple_layer : Int32
       @ple_elements : Int32
       @ple_bytes : Bytes
+      @ple_token_bytes : Int32
       @weights : MappedWeights
       @layers : Array(Recurrent::Block | AttentionLayer)
       @ple : Mixing::PleTransform? = nil
@@ -51,11 +53,15 @@ require "./graph"
       @norms = {} of String => Mixing::Streams
 
       def initialize(@checkpoint : Checkpoint, @context : Int32, *, resident_weights : Bool = false,
-                     metal_graph : Bool = false, staging_pread : Bool = false)
+                     metal_graph : Bool = false, staging_pread : Bool = false, @prefill_batch : Int32 = 1)
         raise ArgumentError.new("Qwen4 context must be 1..#{MAX_CONTEXT}") unless @context.in?(1..MAX_CONTEXT)
 
         if staging_pread && (!metal_graph || resident_weights)
           raise ArgumentError.new("Qwen4 pread staging requires the windowed Metal graph")
+        end
+
+        unless @prefill_batch.in?(1..MAX_PREFILL_BATCH) && (@prefill_batch == 1 || metal_graph)
+          raise ArgumentError.new("Qwen4 prefill batch must be 1..#{MAX_PREFILL_BATCH}; batching requires the Metal graph")
         end
 
         gguf = @checkpoint.backbone
@@ -79,7 +85,8 @@ require "./graph"
         end
         @ple_layer = ple_layers.first.to_i32
         @ple_elements = @checkpoint.ple_index.head_dim * @checkpoint.ple_index.heads
-        @ple_bytes = Bytes.new(@checkpoint.ple_row_bytes * @checkpoint.ple_index.heads)
+        @ple_token_bytes = @checkpoint.ple_row_bytes * @checkpoint.ple_index.heads
+        @ple_bytes = Bytes.new(@ple_token_bytes * @prefill_batch)
 
         output = gguf.tensor("output.weight")
         unless output && output.dims.size == 2 && output.dims[0] == @hidden && output.dims[1].in?(1..Int32::MAX)
@@ -105,7 +112,7 @@ require "./graph"
           if metal_graph
             @graph = Graph.new(weights, configs, @context, @hidden, @streams, @rank, @eps, @vocab_size,
               @ple_layer, @ple_elements, positive(gguf, "ple.conv_kernel"), positive(gguf, "ple.ngram_size"),
-              resident: resident_weights, staging_pread: staging_pread)
+              resident: resident_weights, staging_pread: staging_pread, prefill_batch: @prefill_batch)
           else
             configs.each do |config|
               @layers << case config
@@ -134,7 +141,11 @@ require "./graph"
         raise ArgumentError.new("Qwen4 token ID is outside the vocabulary") unless token.in?(0...@vocab_size)
 
         begin
-          result = evaluate(token, logits)
+          result = if graph = @graph
+                     advance_graph(graph, [token], logits)
+                   else
+                     evaluate(token, logits)
+                   end
           @position += 1
           result
         rescue ex
@@ -143,14 +154,46 @@ require "./graph"
         end
       end
 
+      def prefill(tokens : Indexable(Int32)) : Array(Float32)
+        raise IO::Error.new("Qwen4 session failed during an earlier token") if @failed
+        unless tokens.size.in?(1..(@context - @position)) && tokens.all? { |id| id.in?(0...@vocab_size) }
+          raise ArgumentError.new("Qwen4 prompt is empty, exceeds context, or contains an invalid token")
+        end
+        unless graph = @graph
+          (tokens.size - 1).times { |index| advance(tokens[index], logits: false) }
+          return advance(tokens.last).not_nil!
+        end
+
+        end_position = @position + tokens.size
+        result = nil
+        begin
+          tokens.each_slice(@prefill_batch) do |chunk|
+            logits = @position + chunk.size == end_position
+            result = advance_graph(graph, chunk, logits)
+            @position += chunk.size
+          end
+          result.not_nil!
+        rescue ex
+          @failed = true
+          raise ex
+        end
+      end
+
+      private def advance_graph(graph : Graph, tokens : Indexable(Int32), logits : Bool) : Array(Float32)?
+        data = @ple_bytes[0, tokens.size * @ple_token_bytes]
+        @previous, @previous_previous = @checkpoint.gather_ple(tokens, data, @previous, @previous_previous)
+        embeddings = tokens.map { |token| @weights.row("token_embd.weight", token) }
+        ple_embeddings = Array(Array(Float32)).new(tokens.size) do |index|
+          packed = data[index * @ple_token_bytes, @ple_token_bytes]
+          Dequant.dequantize(packed, TensorType::IQ4_NL, @ple_elements)
+        end
+        graph.advance(embeddings, ple_embeddings, @position, logits)
+      end
+
       private def evaluate(token : Int32, logits : Bool) : Array(Float32)?
         embedding = @weights.row("token_embd.weight", token)
         @previous, @previous_previous = @checkpoint.gather_ple([token], @ple_bytes, @previous, @previous_previous)
         ple_embedding = Dequant.dequantize(@ple_bytes, TensorType::IQ4_NL, @ple_elements)
-        if graph = @graph
-          return graph.advance(embedding, ple_embedding, @position, logits)
-        end
-
         streams = Array.new(@streams) { embedding.dup }
         @layers.each_with_index do |layer, index|
           weights = LayerWeights.new(@weights, index)

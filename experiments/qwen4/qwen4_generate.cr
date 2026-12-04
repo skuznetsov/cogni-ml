@@ -14,8 +14,9 @@ require "../../src/ml/metal/process_lease"
     resident_weights = false
     metal_graph = false
     staging_pread = false
+    prefill_batch = 1
     OptionParser.parse do |options|
-      options.banner = "Usage: qwen4-generate --backbone FILE --ple FILE --prompt TEXT [--tokens N] [--context N] [--resident-weights] [--metal-graph] [--staging-pread] [--trace]"
+      options.banner = "Usage: qwen4-generate --backbone FILE --ple FILE --prompt TEXT [--tokens N] [--context N] [--resident-weights] [--metal-graph] [--staging-pread] [--prefill-batch N] [--trace]"
       options.on("--backbone FILE", "First UD-IQ4_XS shard") { |path| backbone_path = path }
       options.on("--ple FILE", "Second UD-IQ4_XS shard") { |path| ple_path = path }
       options.on("--prompt TEXT", "Raw text prompt") { |text| prompt = text }
@@ -29,6 +30,9 @@ require "../../src/ml/metal/process_lease"
       end
       options.on("--metal-graph", "Keep layer state and activations on Metal") { metal_graph = true }
       options.on("--staging-pread", "Read selected experts with pread in the windowed Metal graph") { staging_pread = true }
+      options.on("--prefill-batch N", "Metal prefill tokens per layer command (1..#{ML::GGUF::Qwen4::Metal::Decoder::MAX_PREFILL_BATCH})") do |value|
+        prefill_batch = value.to_i
+      end
       options.on("-h", "--help", "Show this help") { puts options; exit 0 }
       options.unknown_args do |args|
         raise ArgumentError.new("Unexpected arguments: #{args.join(' ')}") unless args.empty?
@@ -60,13 +64,12 @@ require "../../src/ml/metal/process_lease"
       begin
         raise IO::Error.new("No Metal device available") unless ML::Metal::Device.init!
         decoder = ML::GGUF::Qwen4::Metal::Decoder.new(checkpoint, context, resident_weights: resident_weights,
-          metal_graph: metal_graph, staging_pread: staging_pread)
+          metal_graph: metal_graph, staging_pread: staging_pread, prefill_batch: prefill_batch)
         begin
           unless decoder.vocab_size == tokenizer.vocab.size
             raise ArgumentError.new("Qwen4 output head and tokenizer vocabulary disagree")
           end
-          input.first(input.size - 1).each { |id| decoder.advance(id, logits: false) }
-          logits = decoder.advance(input.last).not_nil!
+          logits = decoder.prefill(input)
           generated = [] of Int32
           tokens.times do |step|
             best = qwen4_greedy(logits)

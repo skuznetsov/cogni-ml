@@ -38,8 +38,8 @@ only the selected compressed rows from its separate shard. One token uses
 16 rows, or 1,152 compressed bytes before read coalescing. macOS can retain file
 pages between requests.
 
-This CLI is a single-session text prototype. Multimodal input,
-MTP, batching, and chat templates are outside this scope. The reference for
+This CLI is a single-session text prototype. Multimodal input, MTP,
+concurrent sequences, and chat templates are outside this scope. The reference for
 the layer order and tensor layout is
 [llama.cpp qwen4exp](https://github.com/ggml-org/llama.cpp/blob/74e7f44650e264c311e777cd894e24f9847dc050/src/models/qwen4exp.cpp).
 
@@ -103,7 +103,7 @@ build/qwen4-generate \
 ### Experimental Metal layer graph
 
 The opt-in layer graph keeps mHC, recurrent and attention state, PLE
-transforms, and MoE activations on Metal. It retains the token-at-a-time
+transforms, and MoE activations on Metal. It retains the same 2,056-position
 context limit and the CPU-orchestrated path for rollback. The resident graph
 submits one command buffer per text layer. The windowed graph submits the
 router with the first half of the layer, then copies its selected experts into
@@ -127,3 +127,42 @@ The profiled resident decode had a median of 46.8 ms across seven feedback
 steps. This interval excludes the first registration of the resident buffer.
 The shared staging buffer bounds Metal expert memory. System memory
 pressure on a physical 32 GiB Mac is unmeasured.
+
+### Metal prefill chunks
+
+`--prefill-batch N` groups up to four prompt positions into each layer's
+command sequence. Each layer processes those positions in causal order.
+The windowed graph retains one packed expert slot per active position
+between its router and expert commands. The output head reads the final
+prompt position, and generated tokens advance one position at a time.
+
+For windowed prefill, add `--metal-graph --prefill-batch 4` to the CLI
+invocation.
+
+On the M2 Max, chunk sizes one and four produced bitwise-identical logits
+at the last prompt position and the first feedback position on the
+128-position case in resident, windowed mmap, and windowed pread modes.
+A separate five-token English prompt exercised a one-position final chunk
+in windowed mmap mode and matched all eight reference output IDs and bytes.
+
+| Weight mode, 128 positions | Metal submissions, chunk 1 → 4 | Profiled interval, chunk 1 → 4 |
+| --- | ---: | ---: |
+| Resident | 5,122 → 1,322 | 9.93 s → 9.05 s |
+| Windowed mmap | 10,242 → 2,642 | 18.62 s → 12.18 s |
+
+The interval spans the first Metal submission through the final wait,
+including the host time between them. The runs are single samples.
+Sampled Metal allocations with windowed weights peaked at 487 MiB
+with chunk size one and 526 MiB with chunk size four. These allocation
+samples include the output projection and exclude the OS file cache.
+
+The 2,052-token sparse prompt above also matched all input IDs, four output
+IDs, and continuation bytes with resident chunk size four. It crossed the
+first real QSA pruning threshold and used 20,644 Metal submissions.
+The full profiled run took 126.50 seconds.
+
+The same prompt matched in windowed mmap mode with chunk size four.
+The allocation-instrumented windowed run took 182.43 seconds on the
+64 GiB M2 Max. Sampled Metal allocations peaked at 613 MiB and maximum
+process RSS was 8.62 GiB, including file-backed pages. System swap usage
+was unchanged across the run.
