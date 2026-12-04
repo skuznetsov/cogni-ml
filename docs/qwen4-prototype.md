@@ -99,3 +99,31 @@ build/qwen4-generate \
   --backbone "$shard-00001-of-00002.gguf" --ple "$shard-00002-of-00002.gguf" \
   --prompt "$prompt" --context 2056 --tokens 4 --trace --resident-weights
 ```
+
+### Experimental Metal layer graph
+
+The opt-in layer graph keeps mHC, recurrent and attention state, PLE
+transforms, and MoE activations on Metal. It retains the token-at-a-time
+context limit and the CPU-orchestrated path for rollback. The resident graph
+submits one command buffer per text layer. The windowed graph submits the
+router with the first half of the layer, then copies its selected experts into
+a reusable packed arena and submits the second half. The output head submits
+separately when logits are requested. PLE reads the same indexed compressed
+rows as the existing decoder.
+
+Enable the graph with `--metal-graph`. It uses read-only mmap expert
+staging in windowed mode by default. Add `--staging-pread` to copy selected
+experts into the same Metal arena with positioned reads. For this checkpoint,
+one arena holds approximately 13 MiB. Process RSS in mmap mode includes the
+expert pages read into that arena.
+
+On the M2 Max, the graph matched all prompt IDs, generated IDs, and output
+bytes from the reference cases above for the 8-token English continuation
+in both weight modes and with pread staging, for the 8-token Russian
+continuation in windowed mode, and for the 128-position resident case.
+The English run submitted 488 Metal commands with resident weights and 968
+with windowed weights across 12 evaluated positions and 8 output heads.
+The profiled resident decode had a median of 46.8 ms across seven feedback
+steps. This interval excludes the first registration of the resident buffer.
+The shared staging buffer bounds Metal expert memory. System memory
+pressure on a physical 32 GiB Mac is unmeasured.

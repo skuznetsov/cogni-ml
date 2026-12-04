@@ -7,10 +7,10 @@ require "../../../formats/gguf/reader"
     # A quantized expert tensor in GGUF order [in_dim, out_dim, expert_count].
     # Encodes one FP32 projection per selected route into caller-owned buffers.
     struct ExpertProjection
-      record View, buffer : ML::MetalBuffer, offset : Int64 = 0_i64 do
+      record View, buffer : ML::MetalBuffer, offset : Int64 = 0_i64, length : Int64? = nil do
         def validate!(bytes : Int64, label : String) : Nil
-          unless buffer.valid? && offset >= 0 && offset % 4 == 0 &&
-                 offset <= buffer.size && bytes >= 0 && bytes <= buffer.size - offset
+          unless buffer.valid? && 0 <= offset <= buffer.size && offset % 4 == 0 &&
+                 0 <= bytes <= buffer.size - offset && (!length || bytes <= length.not_nil! <= buffer.size - offset)
             raise ArgumentError.new("Invalid Qwen4 #{label} view")
           end
         end

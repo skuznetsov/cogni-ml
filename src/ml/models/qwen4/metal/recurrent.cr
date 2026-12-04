@@ -1,0 +1,203 @@
+require "../cpu/recurrent"
+require "./moe"
+
+{% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+  module ML::GGUF::Qwen4::Metal
+    # Encode-only, single-token Qwen4 Gated Delta Net. Each block owns its
+    # persistent convolution and recurrent state on Metal; callers provide one
+    # reusable scratch arena shared by the layer stack.
+    class RecurrentBlock
+      alias View = ExpertProjection::View
+
+      private SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/recurrent.metal") }}
+
+      getter config : ML::GGUF::Qwen4::Recurrent::Config
+
+      @state : ML::MetalBuffer?
+      @workspace_bytes : Int64
+      @initialized = false
+
+      def initialize(@config : ML::GGUF::Qwen4::Recurrent::Config)
+        @workspace_bytes = compute_workspace_bytes
+        ML::Metal::Device.init!
+        @state = ML::MetalBuffer.new(state_bytes, ML::StorageMode::Private)
+      end
+
+      # Bytes of temporary FP32 storage required by one encode. The persistent
+      # per-layer convolution and recurrent state is allocated by this block.
+      def workspace_bytes : Int64
+        @workspace_bytes
+      end
+
+      def close : Nil
+        if state = @state
+          state.release
+          @state = nil
+        end
+      end
+
+      # Appends one token's Qwen4 recurrent-attention work to the caller's
+      # encoder. The caller must serialize calls per block, retain all views
+      # through GPU completion, and complete pending work before close. The
+      # first call clears this block's private GPU state on the same encoder.
+      # Discard and close the block after an encode error or an abandoned
+      # command chain because this API cannot observe command submission.
+      def encode(encoder : ML::Metal::ComputeEncoder, weights,
+                 input : View, output : View, workspace : View,
+                 hidden : Int32) : Nil
+        state = ensure_open!
+        unless hidden > 0
+          raise ArgumentError.new("Qwen4 recurrent hidden size must be positive")
+        end
+
+        input_bytes = hidden.to_i64 * sizeof(Float32)
+        output_bytes = input_bytes
+        input.validate!(input_bytes, "recurrent input")
+        output.validate!(output_bytes, "recurrent output")
+        workspace.validate!(@workspace_bytes, "recurrent workspace")
+        if input.overlaps?(input_bytes, output, output_bytes) ||
+           workspace.overlaps?(@workspace_bytes, input, input_bytes) ||
+           workspace.overlaps?(@workspace_bytes, output, output_bytes)
+          raise ArgumentError.new("Qwen4 recurrent input, output and workspace must be disjoint")
+        end
+
+        qkv_dim = @config.qkv_dim
+        qkv_gate_dim = @config.qkv_gate_dim
+        beta_alpha_dim = 2 * @config.time_step_rank
+        value_dim = @config.value_dim
+        qkvz_bytes = qkv_gate_dim.to_i64 * sizeof(Float32)
+        beta_alpha_bytes = beta_alpha_dim.to_i64 * sizeof(Float32)
+        qkv_bytes = qkv_dim.to_i64 * sizeof(Float32)
+        value_bytes = value_dim.to_i64 * sizeof(Float32)
+
+        qkvz = workspace_part(workspace, 0_i64, qkvz_bytes)
+        beta_alpha = workspace_part(workspace, qkvz_bytes, beta_alpha_bytes)
+        qkv = workspace_part(workspace, qkvz_bytes + beta_alpha_bytes, qkv_bytes)
+        core = workspace_part(workspace, qkvz_bytes + beta_alpha_bytes + qkv_bytes, value_bytes)
+
+        conv_weights = weights.vector("ssm_conv1d.weight")
+        dt_bias = weights.vector("ssm_dt.bias")
+        ssm_a = weights.vector("ssm_a")
+        norm = weights.vector("ssm_norm.weight")
+        conv_weights.validate!(qkv_dim.to_i64 * @config.conv_kernel * sizeof(Float32), "recurrent convolution weights")
+        dt_bias.validate!(@config.time_step_rank.to_i64 * sizeof(Float32), "recurrent time-step bias")
+        ssm_a.validate!(@config.time_step_rank.to_i64 * sizeof(Float32), "recurrent A vector")
+        norm.validate!(@config.state_size.to_i64 * sizeof(Float32), "recurrent norm weights")
+
+        { {conv_weights, qkv_dim.to_i64 * @config.conv_kernel * sizeof(Float32)},
+          {dt_bias, @config.time_step_rank.to_i64 * sizeof(Float32)},
+          {ssm_a, @config.time_step_rank.to_i64 * sizeof(Float32)},
+          {norm, @config.state_size.to_i64 * sizeof(Float32)} }.each do |weight, bytes|
+          if output.overlaps?(output_bytes, weight, bytes) || workspace.overlaps?(@workspace_bytes, weight, bytes)
+            raise ArgumentError.new("Qwen4 recurrent writable views must not overlap weights")
+          end
+        end
+
+        # Compile our kernels before appending work, so a Metal compiler failure
+        # cannot leave a partially advanced recurrent state.
+        zero_pipeline = @initialized ? nil : recurrent_pipeline("qwen4_recurrent_zero")
+        recurrent_pipeline("qwen4_recurrent_conv")
+        recurrent_pipeline("qwen4_recurrent_norm_qk")
+        recurrent_pipeline("qwen4_recurrent_delta_step")
+        recurrent_pipeline("qwen4_recurrent_post_norm_gate")
+
+        weights.project("attn_qkv_gate.weight", input, qkvz, hidden, qkv_gate_dim)
+        weights.project("ssm_beta_alpha.weight", input, beta_alpha, hidden, beta_alpha_dim)
+
+        unless @initialized
+          encoder.set_pipeline(zero_pipeline.not_nil!)
+          encoder.set_buffer(state, 0, ML::Metal::BufferAccess::Write)
+          encoder.set_value(@config.state_elements.to_u32, 1)
+          encoder.dispatch_1d(@config.state_elements, 256)
+          @initialized = true
+        end
+
+        recurrent_conv(encoder, state, qkvz, conv_weights, qkv)
+        recurrent_norm_qk(encoder, qkv)
+        recurrent_delta_step(encoder, state, qkv, beta_alpha, dt_bias, ssm_a, core)
+        recurrent_post_norm_gate(encoder, qkvz, core, norm)
+        weights.project("ssm_out.weight", core, output, value_dim, hidden)
+      end
+
+      private def compute_workspace_bytes : Int64
+        qkvz = @config.qkv_gate_dim.to_i64
+        beta_alpha = 2_i64 * @config.time_step_rank
+        qkv = @config.qkv_dim.to_i64
+        value = @config.value_dim.to_i64
+        (qkvz + beta_alpha + qkv + value) * sizeof(Float32)
+      end
+
+      private def state_bytes : Int64
+        @config.state_elements.to_i64 * sizeof(Float32)
+      end
+
+      private def ensure_open! : ML::MetalBuffer
+        @state || raise ArgumentError.new("Qwen4 recurrent block is closed")
+      end
+
+      private def workspace_part(workspace : View, byte_offset : Int64, bytes : Int64) : View
+        view = View.new(workspace.buffer, workspace.offset + byte_offset)
+        view.validate!(bytes, "recurrent workspace region")
+        view
+      end
+
+      private def recurrent_conv(encoder : ML::Metal::ComputeEncoder, state : ML::MetalBuffer,
+                                 qkvz : View, weights : View, qkv : View) : Nil
+        pipeline = recurrent_pipeline("qwen4_recurrent_conv")
+        encoder.set_pipeline(pipeline)
+        encoder.set_buffer(state, 0, ML::Metal::BufferAccess::ReadWrite)
+        encoder.set_buffer(qkvz.buffer, 1, offset: qkvz.offset)
+        encoder.set_buffer(weights.buffer, 2, offset: weights.offset)
+        encoder.set_buffer(qkv.buffer, 3, ML::Metal::BufferAccess::Write, offset: qkv.offset)
+        encoder.set_value(@config.qkv_dim.to_u32, 4)
+        encoder.set_value(@config.conv_kernel.to_u32, 5)
+        encoder.dispatch_1d(@config.qkv_dim, 256)
+      end
+
+      private def recurrent_norm_qk(encoder : ML::Metal::ComputeEncoder, qkv : View) : Nil
+        encoder.set_pipeline(recurrent_pipeline("qwen4_recurrent_norm_qk"))
+        encoder.set_buffer(qkv.buffer, 0, ML::Metal::BufferAccess::ReadWrite, offset: qkv.offset)
+        encoder.set_value(@config.group_count.to_u32, 1)
+        encoder.set_value(@config.state_size.to_u32, 2)
+        encoder.set_value(@config.rms_eps, 3)
+        encoder.dispatch_threadgroups({2 * @config.group_count, 1, 1}, {32, 1, 1})
+      end
+
+      private def recurrent_delta_step(encoder : ML::Metal::ComputeEncoder, state : ML::MetalBuffer,
+                                      qkv : View, beta_alpha : View, dt_bias : View, ssm_a : View,
+                                      core : View) : Nil
+        conv_elements = (@config.conv_kernel - 1).to_i64 * @config.qkv_dim
+        encoder.set_pipeline(recurrent_pipeline("qwen4_recurrent_delta_step"))
+        encoder.set_buffer(state, 0, ML::Metal::BufferAccess::ReadWrite)
+        encoder.set_buffer(qkv.buffer, 1, offset: qkv.offset)
+        encoder.set_buffer(beta_alpha.buffer, 2, offset: beta_alpha.offset)
+        encoder.set_buffer(dt_bias.buffer, 3, offset: dt_bias.offset)
+        encoder.set_buffer(ssm_a.buffer, 4, offset: ssm_a.offset)
+        encoder.set_buffer(core.buffer, 5, ML::Metal::BufferAccess::Write, offset: core.offset)
+        encoder.set_value(conv_elements.to_u32, 6)
+        encoder.set_value(@config.group_count.to_u32, 7)
+        encoder.set_value(@config.time_step_rank.to_u32, 8)
+        encoder.set_value(@config.state_size.to_u32, 9)
+        encoder.set_value((1.0 / Math.sqrt(@config.state_size.to_f64)).to_f32, 10)
+        encoder.dispatch_1d(@config.value_dim, 256)
+      end
+
+      private def recurrent_post_norm_gate(encoder : ML::Metal::ComputeEncoder,
+                                           qkvz : View, core : View, norm : View) : Nil
+        z_offset = @config.qkv_dim.to_i64 * sizeof(Float32)
+        encoder.set_pipeline(recurrent_pipeline("qwen4_recurrent_post_norm_gate"))
+        encoder.set_buffer(core.buffer, 0, ML::Metal::BufferAccess::ReadWrite, offset: core.offset)
+        encoder.set_buffer(qkvz.buffer, 1, offset: qkvz.offset + z_offset)
+        encoder.set_buffer(norm.buffer, 2, offset: norm.offset)
+        encoder.set_value(@config.state_size.to_u32, 3)
+        encoder.set_value(@config.time_step_rank.to_u32, 4)
+        encoder.set_value(@config.rms_eps, 5)
+        encoder.dispatch_threadgroups({@config.time_step_rank, 1, 1}, {32, 1, 1})
+      end
+
+      private def recurrent_pipeline(name : String) : ML::Metal::ComputePipeline
+        ML::Metal::PipelineCache.get_or_compile(name, SOURCE)
+      end
+    end
+  end
+{% end %}

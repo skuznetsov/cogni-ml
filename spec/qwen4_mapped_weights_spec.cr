@@ -66,6 +66,13 @@ require "../src/ml/metal/process_lease"
               ML::MetalBuffer.stats[:live_buffers].should eq(baseline + 1)
               weights.project("blk.1.probe.weight", input).should eq([90_f32, 60_f32, 6_f32])
               ML::MetalBuffer.stats[:live_buffers].should eq(baseline + 1)
+              expect_raises(ArgumentError, /one weight owner/) do
+                weights.encode do |_encoder|
+                  weights.vector_view("blk.0.probe.weight")
+                  weights.vector_view("blk.1.probe.weight")
+                end
+              end
+              weights.project("blk.1.probe.weight", input).should eq([90_f32, 60_f32, 6_f32])
               expect_raises(ArgumentError) { weights.row("blk.0.probe.weight", 3) }
               expect_raises(ArgumentError) { weights.project("blk.0.probe.weight", [1_f32]) }
               weights.close

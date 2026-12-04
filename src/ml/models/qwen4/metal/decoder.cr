@@ -2,7 +2,7 @@ require "../checkpoint"
 require "../cpu/attention"
 require "../mixing"
 require "../cpu/recurrent"
-require "./mapped_weights"
+require "./graph"
 
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   module ML::GGUF::Qwen4::Metal
@@ -46,11 +46,17 @@ require "./mapped_weights"
       @ple_bytes : Bytes
       @weights : MappedWeights
       @layers : Array(Recurrent::Block | AttentionLayer)
-      @ple : Mixing::PleTransform
+      @ple : Mixing::PleTransform? = nil
+      @graph : Graph? = nil
       @norms = {} of String => Mixing::Streams
 
-      def initialize(@checkpoint : Checkpoint, @context : Int32, *, resident_weights : Bool = false)
+      def initialize(@checkpoint : Checkpoint, @context : Int32, *, resident_weights : Bool = false,
+                     metal_graph : Bool = false, staging_pread : Bool = false)
         raise ArgumentError.new("Qwen4 context must be 1..#{MAX_CONTEXT}") unless @context.in?(1..MAX_CONTEXT)
+
+        if staging_pread && (!metal_graph || resident_weights)
+          raise ArgumentError.new("Qwen4 pread staging requires the windowed Metal graph")
+        end
 
         gguf = @checkpoint.backbone
         @hidden = positive(gguf, "embedding_length")
@@ -89,27 +95,36 @@ require "./mapped_weights"
           conv_kernel: positive(gguf, "ssm.conv_kernel"),
           rms_eps: @eps,
         )
-        @layers = Array(Recurrent::Block | AttentionLayer).new(layer_count) do |index|
-          if recurrent[index]
-            Recurrent::Block.new(recurrent_config)
-          else
-            config = attention_config(gguf, ratios[index].to_i32)
-            AttentionLayer.new(config, AttentionState.new(config, @context))
-          end
+        configs = Array(Graph::Config).new(layer_count) do |index|
+          recurrent[index] ? recurrent_config : attention_config(gguf, ratios[index].to_i32)
         end
-
-        weights = MappedWeights.new(gguf, @hidden * @streams, @vocab_size, resident: resident_weights)
-        ple = begin
-          build_ple(weights, gguf)
+        @layers = [] of Recurrent::Block | AttentionLayer
+        weights = MappedWeights.new(gguf, @hidden * @streams, @vocab_size,
+          resident: resident_weights, staged: metal_graph && !resident_weights)
+        begin
+          if metal_graph
+            @graph = Graph.new(weights, configs, @context, @hidden, @streams, @rank, @eps, @vocab_size,
+              @ple_layer, @ple_elements, positive(gguf, "ple.conv_kernel"), positive(gguf, "ple.ngram_size"),
+              resident: resident_weights, staging_pread: staging_pread)
+          else
+            configs.each do |config|
+              @layers << case config
+              when Recurrent::Config then Recurrent::Block.new(config)
+              when AttentionConfig   then AttentionLayer.new(config, AttentionState.new(config, @context))
+              else                        raise ArgumentError.new("Invalid Qwen4 CPU layer")
+              end
+            end
+            @ple = build_ple(weights, gguf)
+          end
         rescue ex
           weights.close
           raise ex
         end
-        @ple = ple
         @weights = weights
       end
 
       def close : Nil
+        @graph.try &.close
         @weights.close
       end
 
@@ -130,13 +145,16 @@ require "./mapped_weights"
 
       private def evaluate(token : Int32, logits : Bool) : Array(Float32)?
         embedding = @weights.row("token_embd.weight", token)
-        streams = Array.new(@streams) { embedding.dup }
         @previous, @previous_previous = @checkpoint.gather_ple([token], @ple_bytes, @previous, @previous_previous)
         ple_embedding = Dequant.dequantize(@ple_bytes, TensorType::IQ4_NL, @ple_elements)
+        if graph = @graph
+          return graph.advance(embedding, ple_embedding, @position, logits)
+        end
 
+        streams = Array.new(@streams) { embedding.dup }
         @layers.each_with_index do |layer, index|
           weights = LayerWeights.new(@weights, index)
-          streams = @ple.apply(ple_embedding, streams) if index == @ple_layer
+          streams = @ple.not_nil!.apply(ple_embedding, streams) if index == @ple_layer
           attn = mix(weights, streams, "hc_attn")
           attended = case layer
                      when Recurrent::Block

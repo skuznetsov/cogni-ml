@@ -229,6 +229,38 @@ require "../src/ml/metal/process_lease"
           end
         end
 
+        # Compact in router rank order and retain the probabilities from the
+        # first command. The batch fixture above supplies a distinct route order
+        # and a direct full-weight result on the same device.
+        control = ML::MetalBuffer.new(3_i64 * top_k * sizeof(UInt32))
+        buffers << control
+        local_ids = control.contents.as(UInt32*) + 2 * top_k
+        top_k.times { |rank| local_ids[rank] = rank.to_u32 }
+        stride = top_k.to_i64 * sizeof(UInt32)
+        ids = Qwen4Moe::View.new(control)
+        probabilities = Qwen4Moe::View.new(control, stride)
+        compact = Qwen4Moe::Route.new(Qwen4Moe::View.new(control, 2 * stride), probabilities)
+        qwen4_moe_encode do |encoder|
+          moe.encode_router(encoder, weights.router, x, scratch, Qwen4Moe::Route.new(ids, probabilities))
+        end
+        selected = Slice.new(control.contents.as(UInt32*), top_k)
+        packed_views = {"gate_exps", "up_exps", "down_exps"}.map do |name|
+          bytes = packed[name].size // experts
+          buffer = ML::MetalBuffer.new(bytes.to_i64 * top_k)
+          buffers << buffer
+          selected.each_with_index do |id, rank|
+            origin = packed[name][id.to_i * bytes, bytes]
+            (buffer.contents.as(UInt8*) + rank * bytes).copy_from(origin.to_unsafe, bytes)
+          end
+          Qwen4Moe::View.new(buffer)
+        end
+        compact_weights = Qwen4Moe::Weights.new(weights.router, weights.shared_router, *packed_views,
+          weights.shared_gate, weights.shared_up, weights.shared_down)
+        qwen4_moe_encode do |encoder|
+          moe.encode(encoder, compact_weights, x, y, scratch, 1, compact_route: compact)
+        end
+        output.read(hidden + 1).should eq(actual.first(hidden + 1))
+
         input.contents.as(Float32*)[hidden] = Float32::INFINITY
         qwen4_moe_encode { |encoder| moe.encode(encoder, weights, x, y, scratch, tokens) }
         top_k.times { |rank| route_ids[top_k + rank].should eq(UInt32::MAX) }

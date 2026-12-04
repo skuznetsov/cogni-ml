@@ -18,12 +18,14 @@ require "./moe"
       private record Window, start : Int64, length : Int64
       private record Location, owner : String, window : Window, offset : Int64
 
+      getter gguf : GGUFFile
+
       @tensors : Hash(String, TensorInfo)
       @locations : Hash(String, Location)
       @input : ML::MetalBuffer
       @output : ML::MetalBuffer
       @workspace : ML::MetalBuffer
-      @moe : Moe
+      getter moe : Moe
       @page : Int64
       @base : UInt8*
       @mapping_bytes : Int64
@@ -31,9 +33,11 @@ require "./moe"
       @views = {} of Window => ML::MetalBuffer
       @resident_view : ML::MetalBuffer? = nil
       @closed = false
+      @encoding = false
+      @encoding_owner : String? = nil
 
       # The caller owns the GGUF reader and keeps the checkpoint immutable.
-      def initialize(@gguf : GGUFFile, max_width : Int32, max_outputs : Int32, *, @resident : Bool = false)
+      def initialize(@gguf : GGUFFile, max_width : Int32, max_outputs : Int32, *, @resident : Bool = false, @staged : Bool = false)
         unless max_width > 0 && max_outputs > 0
           raise ArgumentError.new("Invalid Qwen4 projection limits")
         end
@@ -55,6 +59,7 @@ require "./moe"
 
       def close : Nil
         return if @closed
+        raise IO::Error.new("Cannot close Qwen4 weights during a Metal command") if @encoding
         @closed = true
         @resident_view.try &.release
         release_views
@@ -103,6 +108,28 @@ require "./moe"
           raise ArgumentError.new("Invalid Qwen4 projection shape for #{name}")
         end
         out_dim = dims[1].to_i32
+        write_input(x)
+        encode { |encoder| encode_project(encoder, name, View.new(@input), View.new(@output), x.size, out_dim) }
+        @output.read(out_dim)
+      end
+
+      def encode_project(encoder : ML::Metal::ComputeEncoder, name : String, input : View,
+                         output : View, in_dim : Int32, out_dim : Int32) : Nil
+        ensure_open!
+        info = tensor(name)
+        unless in_dim > 0 && out_dim > 0 && info.dims.size == 2 &&
+               info.dims[0] == in_dim && info.dims[1] == out_dim && in_dim % info.type.block_elements == 0
+          raise ArgumentError.new("Invalid Qwen4 projection shape for #{name}")
+        end
+        input_bytes = in_dim.to_i64 * sizeof(Float32)
+        output_bytes = out_dim.to_i64 * sizeof(Float32)
+        input.validate!(input_bytes, "projection input")
+        output.validate!(output_bytes, "projection output")
+        weights = tensor_view(info)
+        if output.overlaps?(output_bytes, input, input_bytes) || output.overlaps?(output_bytes, weights, info.data_bytes)
+          raise ArgumentError.new("Qwen4 projection output overlaps an input")
+        end
+
         kernel, width, source = case info.type
                                 when .f32?  then {"simd_mv_f32_f32", 4, DENSE_SOURCE}
                                 when .q8_0? then {"simd_mv_q8_0_f32", 4, DENSE_SOURCE}
@@ -112,19 +139,36 @@ require "./moe"
                                 else
                                   raise ArgumentError.new("Unsupported Qwen4 projection format #{info.type} for #{name}")
                                 end
-        write_input(x)
-        weights = view(info)
-        encode do |encoder|
-          encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile(kernel, source))
-          encoder.set_buffer(weights.buffer, 0, offset: weights.offset)
-          encoder.set_buffer(@input, 1)
-          encoder.set_buffer(@output, 2, ML::Metal::BufferAccess::Write)
-          encoder.set_value(x.size.to_u32, 3)
-          encoder.set_value(out_dim.to_u32, 4)
-          encoder.set_value(1_u32, 5) unless info.type.bf16?
-          encoder.dispatch_threadgroups({(out_dim - 1) // width + 1, 1, 1}, {width * 32, 1, 1})
+        encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile(kernel, source))
+        encoder.set_buffer(weights.buffer, 0, offset: weights.offset)
+        encoder.set_buffer(input.buffer, 1, offset: input.offset)
+        encoder.set_buffer(output.buffer, 2, ML::Metal::BufferAccess::Write, offset: output.offset)
+        encoder.set_value(in_dim.to_u32, 3)
+        encoder.set_value(out_dim.to_u32, 4)
+        encoder.set_value(1_u32, 5) unless info.type.bf16?
+        encoder.dispatch_threadgroups({(out_dim - 1) // width + 1, 1, 1}, {width * 32, 1, 1})
+      end
+
+      def vector_view(name : String) : View
+        info = tensor(name)
+        unless info.type.f32?
+          raise ArgumentError.new("Expected an FP32 Qwen4 vector for #{name}")
         end
-        @output.read(out_dim)
+        tensor_view(info)
+      end
+
+      def copy_expert(info : TensorInfo, id : UInt32, bytes : Bytes, *, pread : Bool) : Nil
+        ensure_open!
+        unless @staged && !@locations.has_key?(info.name) && @tensors[info.name]? == info &&
+               info.dims.size == 3 && id < info.dims[2] && info.data_bytes == bytes.size.to_i64 * info.dims[2]
+          raise ArgumentError.new("Invalid Qwen4 expert copy")
+        end
+        offset = id.to_i64 * bytes.size
+        if pread
+          @gguf.read_tensor_range(info, offset, bytes)
+        else
+          bytes.copy_from(@base + @gguf.data_offset + info.offset.to_i64 + offset, bytes.size)
+        end
       end
 
       def moe(layer : Int32, x : Array(Float32)) : Array(Float32)
@@ -132,7 +176,7 @@ require "./moe"
         dim = @gguf.get_int("qwen4exp.embedding_length")
         raise ArgumentError.new("Invalid Qwen4 MoE input width") unless dim == x.size
         write_input(x)
-        bound = @moe.bind_weights(@gguf, layer) { |info| view(info) }
+        bound = @moe.bind_weights(@gguf, layer) { |info| tensor_view(info) }
         encode do |encoder|
           @moe.encode(encoder, bound, View.new(@input), View.new(@output), View.new(@workspace), 1)
         end
@@ -152,8 +196,9 @@ require "./moe"
 
       private def map_file(path : String) : {UInt8*, Int64}
         File.open(path) do |file|
-          mapped_bytes = align_end(file.size)
-          if @locations.values.any? { |location| location.window.start + location.window.length > mapped_bytes }
+          file_size = file.size
+          mapped_bytes = align_end(file_size)
+          if @tensors.values.any? { |info| @gguf.data_offset + info.offset.to_i64 + info.data_bytes > file_size }
             raise IO::Error.new("Qwen4 backbone changed before mapping")
           end
           address = LibC.mmap(Pointer(Void).null, mapped_bytes.to_u64,
@@ -170,14 +215,19 @@ require "./moe"
       # the same layer; each layer may have several independent windows.
       private def make_locations : Hash(String, Location)
         runs = [] of {String, Array(TensorInfo)}
+        previous = nil
         @tensors.values.sort_by(&.offset).each do |info|
           @gguf.validate_tensor_storage!(info)
+          if @staged && staged_expert?(info)
+            previous = nil
+            next
+          end
           owner = tensor_owner(info.name)
-          previous = runs.last?
           if previous && previous[0] == owner
             previous[1] << info
           else
-            runs << {owner, [info]}
+            previous = {owner, [info]}
+            runs << previous
           end
         end
         locations = {} of String => Location
@@ -197,6 +247,10 @@ require "./moe"
           end
         end
         locations
+      end
+
+      private def staged_expert?(info : TensorInfo) : Bool
+        /\Ablk\.\d+\.ffn_(gate|up|down)_exps\.weight\z/.matches?(info.name)
       end
 
       private def tensor_owner(name : String) : String
@@ -221,11 +275,21 @@ require "./moe"
         end
       end
 
-      private def view(info : TensorInfo) : View
+      def tensor_view(info : TensorInfo) : View
+        ensure_open!
         location = @locations[info.name]
         if @resident
-          buffer = @resident_view ||= ML::MetalBuffer.wrap_no_copy(@base.as(Void*), @mapping_bytes)
-          return View.new(buffer, location.window.start + location.offset)
+          buffer = @resident_view ||= begin
+            validate_resident_budget!
+            ML::MetalBuffer.wrap_no_copy(@base.as(Void*), @mapping_bytes)
+          end
+          return View.new(buffer, location.window.start + location.offset, info.data_bytes)
+        end
+        if @encoding
+          owner = @encoding_owner ||= location.owner
+          unless owner == location.owner
+            raise ArgumentError.new("One Qwen4 windowed command may bind only one weight owner")
+          end
         end
         if @active_owner != location.owner
           release_views
@@ -233,7 +297,7 @@ require "./moe"
         end
         window = location.window
         buffer = @views[window] ||= ML::MetalBuffer.wrap_no_copy((@base + window.start).as(Void*), window.length)
-        View.new(buffer, location.offset)
+        View.new(buffer, location.offset, info.data_bytes)
       end
 
       # Commands complete synchronously before the next layer can evict views.
@@ -251,20 +315,28 @@ require "./moe"
         @input.write(x)
       end
 
-      private def encode(&) : Nil
+      def encode(&) : Nil
+        ensure_open!
+        raise IO::Error.new("Nested Qwen4 Metal commands are unsupported") if @encoding
         command = ML::Metal::CommandBuffer.new
-        encoder = ML::Metal::ComputeEncoder.new(command)
+        @encoding = true
         begin
           begin
-            yield encoder
-          ensure
-            encoder.end_encoding
+            encoder = ML::Metal::ComputeEncoder.new(command)
+            begin
+              yield encoder
+            ensure
+              encoder.end_encoding
+            end
+          rescue ex
+            command.discard
+            raise ex
           end
-        rescue ex
-          command.discard
-          raise ex
+          command.commit_and_wait
+        ensure
+          @encoding = false
+          @encoding_owner = nil
         end
-        command.commit_and_wait
       end
     end
   end

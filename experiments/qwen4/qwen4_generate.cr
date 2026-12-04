@@ -12,8 +12,10 @@ require "../../src/ml/metal/process_lease"
     context = ML::GGUF::Qwen4::Metal::Decoder::DEFAULT_CONTEXT
     trace = false
     resident_weights = false
+    metal_graph = false
+    staging_pread = false
     OptionParser.parse do |options|
-      options.banner = "Usage: qwen4-generate --backbone FILE --ple FILE --prompt TEXT [--tokens N] [--context N] [--resident-weights] [--trace]"
+      options.banner = "Usage: qwen4-generate --backbone FILE --ple FILE --prompt TEXT [--tokens N] [--context N] [--resident-weights] [--metal-graph] [--staging-pread] [--trace]"
       options.on("--backbone FILE", "First UD-IQ4_XS shard") { |path| backbone_path = path }
       options.on("--ple FILE", "Second UD-IQ4_XS shard") { |path| ple_path = path }
       options.on("--prompt TEXT", "Raw text prompt") { |text| prompt = text }
@@ -25,6 +27,8 @@ require "../../src/ml/metal/process_lease"
       options.on("--resident-weights", "Keep the backbone Metal view for this session if it fits the device budget") do
         resident_weights = true
       end
+      options.on("--metal-graph", "Keep layer state and activations on Metal") { metal_graph = true }
+      options.on("--staging-pread", "Read selected experts with pread in the windowed Metal graph") { staging_pread = true }
       options.on("-h", "--help", "Show this help") { puts options; exit 0 }
       options.unknown_args do |args|
         raise ArgumentError.new("Unexpected arguments: #{args.join(' ')}") unless args.empty?
@@ -55,7 +59,8 @@ require "../../src/ml/metal/process_lease"
       lease = ML::Metal::ProcessLease.acquire
       begin
         raise IO::Error.new("No Metal device available") unless ML::Metal::Device.init!
-        decoder = ML::GGUF::Qwen4::Metal::Decoder.new(checkpoint, context, resident_weights: resident_weights)
+        decoder = ML::GGUF::Qwen4::Metal::Decoder.new(checkpoint, context, resident_weights: resident_weights,
+          metal_graph: metal_graph, staging_pread: staging_pread)
         begin
           unless decoder.vocab_size == tokenizer.vocab.size
             raise ArgumentError.new("Qwen4 output head and tokenizer vocabulary disagree")
