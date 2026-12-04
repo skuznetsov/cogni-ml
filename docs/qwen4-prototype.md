@@ -276,3 +276,111 @@ the observed acceptance, a 15% TG gain requires a width-2 verification time
 of at most 54.4 ms even with zero additional overhead. These estimates
 leave native MTP outside the generation path. A live greedy run with state
 restoration would be needed to establish end-to-end MTP speed.
+
+### Metal stage profile
+
+The UD-IQ4_XS graph at `9c459244` was measured on the 64 GiB M2 Max.
+Metal compute-pass boundary counters timed mHC, GDN, QSA, MoE, PLE and the
+output head. The windowed router and the host-side expert pack were
+measured separately. The pack interval includes remapping and binding
+the compact staging views. The sampled path adds compute encoders
+within the existing command buffers and resolves counters after the
+existing wait. The control keeps one compute encoder per command.
+
+#### Resident verification
+
+The width-1 and width-2 probes score every position of the same 24 forced
+tokens after the 127-position prefix with the same GPU top-1 reduction.
+An A/B/B/A run reverses the width order in the second half. The table
+uses pooled medians in milliseconds per command, omitting the first
+command of each width in each run (46 width-1 and 22 width-2 commands
+per mode). Each command covers all 40 layers and the head. Greedy IDs
+and the digest of the winning FP32 scores match exactly across runs and
+widths. Router work is included in resident MoE.
+
+| Metric | Width 1 | Width 2 | Width-2 increment |
+| --- | ---: | ---: | ---: |
+| Control wall | 40.32 | 64.33 | 24.01 |
+| Control GPU | 36.55 | 58.49 | 21.94 |
+| Sampled GPU | 37.88 | 59.87 | 22.00 |
+| mHC | 8.16 | 10.38 | 2.21 |
+| GDN | 9.35 | 17.10 | 7.75 |
+| QSA | 7.15 | 12.50 | 5.35 |
+| MoE | 10.83 | 16.52 | 5.69 |
+| Output head | 1.21 | 1.89 | 0.68 |
+| PLE | 0.26 | 0.51 | 0.25 |
+
+Sampling increased the median wall time by 4.4% and 4.2% for widths 1 and 2.
+Median unassigned sampled GPU time was about 0.9 ms at both widths. Stage
+medians are computed independently and their rounded values need not sum
+exactly to the command median. GDN, MoE and QSA account for about 86% of the
+increase in GPU time. The control width-2 wall median was 64.33 ms in this
+probe. It would take about 10 ms of savings to reach the prior 54.4 ms MTP
+gate on the observed acceptance sample. Recompute the gate against the
+contemporaneous scalar baseline after any optimization.
+
+A finer repeat splits the GDN and QSA intervals into input/output
+projections and the remaining causal work. It preserves the 24 IDs and
+score digest. The incremental GDN cost includes 5.45 ms of causal work
+and 2.30 ms of projections. The QSA increase includes 4.29 ms of causal
+work and 0.97 ms of projections. These are paired-width medians from
+one sampled run, in milliseconds per command.
+
+| Work | Width 1 | Width 2 |
+| --- | ---: | ---: |
+| GDN projections | 3.88 | 6.19 |
+| GDN causal | 5.64 | 11.10 |
+| QSA projections | 2.06 | 3.03 |
+| QSA causal | 5.27 | 9.56 |
+
+#### Windowed prefill
+
+The 2,052-position reference uses windowed mmap staging and chunks of 32.
+Positions below are zero-based chunk starts. Absolute times are in
+milliseconds per chunk. GPU stages use hardware counters and the host
+expert pack uses a CPU clock. PLE is about 8 ms per full chunk. The head
+runs on the four-position tail. The tail crosses the QSA pruning threshold.
+
+| Position / width | Control GPU | Sampled GPU | mHC | GDN | QSA | Router | MoE | Head | Host expert pack |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 / 32 | 564.87 | 567.59 | 61.23 | 215.54 | 95.51 | 5.64 | 181.83 | 0 | 148.09 |
+| 512 / 32 | 837.30 | 838.44 | 61.76 | 217.30 | 363.34 | 5.65 | 182.27 | 0 | 68.73 |
+| 1,024 / 32 | 1,121.66 | 1,119.91 | 61.71 | 215.11 | 646.97 | 5.78 | 182.44 | 0 | 76.20 |
+| 2,016 / 32 | 1,704.23 | 1,713.96 | 61.20 | 214.83 | 1,242.46 | 5.77 | 181.80 | 0 | 90.19 |
+| 2,048 / 4 | 251.82 | 315.95 | 12.08 | 32.03 | 177.03 | 2.09 | 25.78 | 1.25 | 51.49 |
+
+All eight measured full chunks used 80 commands and the tail used 81 in
+both runs. Sampled and control GPU times were within 1.1% for each paired
+full chunk. The sampled tail had a 64.7 ms gap between the stage sum and
+the command total, so its phase timings are useful only for attribution.
+Prefill wall time was 84.44 s in the control and 84.29 s with sampling.
+The sequential runs had different mmap cache warmth, as evident in the
+first measured host pack interval. The four full FP32 logit digests
+matched bitwise between runs and the greedy output IDs were the same four
+as in llama.cpp. System swap usage was unchanged during both runs.
+
+The finer run reproduced the four full FP32 digests and all command counts.
+The projection/causal split below gives milliseconds per chunk. Its late
+full-chunk GPU times were up to 6.7% higher than in the coarse sample,
+which limits the precision of the split. At position 2,016, the coarse
+profile assigns 72% of total GPU time to QSA. The separate run attributes
+1,281 ms to causal QSA work and about 10 ms to the corresponding
+projections. GDN causal work stays near 174 ms per full chunk.
+
+| Position / width | GDN projections | GDN causal | QSA projections | QSA causal |
+| --- | ---: | ---: | ---: | ---: |
+| 32 / 32 | 42.46 | 173.47 | 9.77 | 86.07 |
+| 512 / 32 | 42.37 | 173.07 | 9.89 | 352.17 |
+| 1,024 / 32 | 42.85 | 174.86 | 10.06 | 648.48 |
+| 2,016 / 32 | 43.26 | 174.28 | 10.19 | 1,280.69 |
+| 2,048 / 4 | 10.27 | 22.07 | 4.21 | 171.79 |
+
+These profiles prioritize a causal tiled attention kernel for long
+prefill. The existing context kernel reduces each query/key dot across
+a 512-thread group and repeats the reduction for every selected key.
+For the first test, use a shared K/V tile on dense-prefix rows and retain
+the sparse row path at the pruning boundary. Compare matched windowed
+prefill runs and check end-to-end continuation parity through that
+boundary. For width-2 verification, test a fused two-row GDN core that
+preserves both intermediate states, then measure width-2 causal QSA
+and MoE savings against the updated scalar baseline.
