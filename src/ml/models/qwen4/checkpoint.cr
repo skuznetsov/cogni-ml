@@ -1,0 +1,129 @@
+require "../../formats/gguf/reader"
+require "./ple_index"
+
+module ML::GGUF::Qwen4
+  # The two-shard Unsloth checkpoint with a standalone IQ4_NL PLE table.
+  class Checkpoint
+    PLE_TENSOR         = "per_layer_token_embd.weight"
+    MAX_PREFILL_TOKENS = 128
+
+    getter backbone : GGUFFile
+    getter ple_index : PleIndex
+    getter ple_row_bytes : Int32
+
+    @ple : GGUFFile
+    @ple_tensor : TensorInfo
+    @ple_file_offset : Int64
+    @page_size : Int64
+
+    def self.load(backbone_path : String, ple_path : String) : self
+      backbone = GGUFFile.new(backbone_path, mmap_tensors: false)
+      ple = GGUFFile.new(ple_path, mmap_tensors: false)
+      new(backbone, ple)
+    rescue ex
+      ple.try &.close
+      backbone.try &.close
+      raise ex
+    end
+
+    def self.open(backbone_path : String, ple_path : String, &)
+      checkpoint = load(backbone_path, ple_path)
+      begin
+        yield checkpoint
+      ensure
+        checkpoint.close
+      end
+    end
+
+    private def initialize(@backbone, @ple)
+      if @backbone.get_int("split.no") != 0 || @ple.get_int("split.no") != 1 ||
+         @backbone.get_int("split.count") != 2 || @ple.get_int("split.count") != 2
+        raise ArgumentError.new("Expected Qwen4 split shards 0 and 1 of 2")
+      end
+      total = @backbone.tensors.size.to_i64 + @ple.tensors.size
+      unless @backbone.get_int("split.tensors.count") == total && @ple.get_int("split.tensors.count") == total
+        raise ArgumentError.new("Qwen4 split tensor counts disagree")
+      end
+      unless @backbone.get_string("general.architecture") == "qwen4exp"
+        raise ArgumentError.new("Expected a qwen4exp backbone")
+      end
+      if @backbone.tensor(PLE_TENSOR) || @ple.tensors.size != 1
+        raise ArgumentError.new("Expected a dedicated Qwen4 PLE tensor shard")
+      end
+      @ple_index = PleIndex.from_gguf(@backbone)
+      @ple_tensor = @ple.tensor(PLE_TENSOR) || raise ArgumentError.new("Missing Qwen4 PLE tensor")
+      type = @ple_tensor.type
+      dims = @ple_tensor.dims
+      unless type.iq4_nl? && @ple_index.head_dim == 128 && @ple_index.heads == 16 &&
+             dims.size == 2 && dims[0] == @ple_index.head_dim && dims[1] >= @ple_index.minimum_rows
+        raise ArgumentError.new("Unexpected Qwen4 PLE tensor type or shape")
+      end
+      @ple.validate_tensor_storage!(@ple_tensor)
+      @backbone.tensors.each { |tensor| @backbone.validate_tensor_storage!(tensor) }
+      @ple_file_offset = @ple.data_offset + @ple_tensor.offset.to_i64
+      @ple_row_bytes = (@ple_index.head_dim // type.block_elements) * type.block_bytes
+      @page_size = LibC.sysconf(LibC::SC_PAGESIZE).to_i64
+      raise IO::Error.new("Unable to determine the system page size") unless @page_size > 0
+    end
+
+    def close : Nil
+      @ple.close
+    ensure
+      @backbone.close
+    end
+
+    # Output consists of one compressed row per token and head, in token-major order.
+    # The returned predecessors can be passed to the next block after a successful read.
+    def gather_ple(tokens : Indexable(Int32), destination : Bytes, previous : Int32? = nil,
+                   previous_previous : Int32? = nil) : {Int32?, Int32?}
+      if tokens.size > MAX_PREFILL_TOKENS
+        raise ArgumentError.new("Qwen4 PLE token batch exceeds #{MAX_PREFILL_TOKENS}")
+      end
+      rows = Array(Int64).new(tokens.size * @ple_index.heads)
+      tokens.each do |token|
+        rows.concat(@ple_index.row_ids(token, previous, previous_previous))
+        previous_previous = previous
+        previous = token
+      end
+      read_ple_rows(rows, destination)
+      {previous, previous_previous}
+    end
+
+    # Combine rows that start on the same page and preserve the caller's row order.
+    # A row that crosses a page boundary can extend the read into the next page.
+    def read_ple_rows(rows : Indexable(Int64), destination : Bytes) : Nil
+      if rows.size > MAX_PREFILL_TOKENS * @ple_index.heads
+        raise ArgumentError.new("Qwen4 PLE row batch exceeds the prefill limit")
+      end
+      unless destination.size == rows.size * @ple_row_bytes
+        raise ArgumentError.new("Qwen4 PLE output buffer has the wrong size")
+      end
+      unless rows.all? { |row| 0 <= row < @ple_tensor.dims[1] }
+        raise ArgumentError.new("Qwen4 PLE row is outside the tensor")
+      end
+      return if rows.empty?
+
+      order = (0...rows.size).to_a.sort_by! { |i| rows[i] }
+      scratch = Bytes.new((@page_size + @ple_row_bytes - 1).to_i32)
+      group_start = 0
+      while group_start < order.size
+        first_byte = rows[order[group_start]] * @ple_row_bytes
+        page = (@ple_file_offset + first_byte) // @page_size
+        group_end = group_start + 1
+        while group_end < order.size && (@ple_file_offset + rows[order[group_end]] * @ple_row_bytes) // @page_size == page
+          group_end += 1
+        end
+        last_byte = rows[order[group_end - 1]] * @ple_row_bytes
+        window = scratch[0, (last_byte - first_byte).to_i32 + @ple_row_bytes]
+        @ple.read_tensor_range(@ple_tensor, first_byte, window)
+
+        (group_start...group_end).each do |i|
+          output_index = order[i]
+          offset = (rows[output_index] * @ple_row_bytes - first_byte).to_i32
+          destination[output_index * @ple_row_bytes, @ple_row_bytes].copy_from(window[offset, @ple_row_bytes])
+        end
+        group_start = group_end
+      end
+    end
+  end
+end

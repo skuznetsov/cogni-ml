@@ -26,6 +26,7 @@ module ML::GGUF::Dequant
     when .q6_k? then dequantize_q6_k(data, n_elements)
     when .q8_0? then dequantize_q8_0(data, n_elements)
     when .iq4_nl? then dequantize_iq4_nl(data, n_elements)
+    when .iq4_xs? then dequantize_iq4_xs(data, n_elements)
     else
       raise "Unsupported dequantization type: #{type.name}"
     end
@@ -105,6 +106,50 @@ module ML::GGUF::Dequant
       second_count.times do |j|
         q = qs_ptr[j] >> 4
         result[second_base + j] = d * IQ4_NL_VALUES[q].to_f32
+      end
+    end
+
+    result
+  end
+
+  # IQ4_XS: 4.25 bits per weight, QK_K=256 block, 136 bytes/block.
+  # Layout: [d:f16][scales_h:u16][scales_l:u8[4]][qs:u8[128]]. Each
+  # 32-value group has a signed 6-bit scale and 16 packed nibble pairs.
+  # Ported from llama.cpp dequantize_row_iq4_xs at the pinned GGML revision.
+  def self.dequantize_iq4_xs(data : Bytes, n : Int32) : Array(Float32)
+    unless n >= 0 && n % QK_K == 0
+      raise ArgumentError.new("IQ4_XS element count must be non-negative and a multiple of 256")
+    end
+
+    block_size = 136
+    nb = n // QK_K
+    required_bytes = nb * block_size
+    if data.size < required_bytes
+      raise ArgumentError.new("IQ4_XS data requires #{required_bytes} bytes, got #{data.size}")
+    end
+
+    result = Array(Float32).new(n, 0.0_f32)
+    nb.times do |block|
+      off = block * block_size
+      d = fp16_to_f32(data[off, 2])
+      scales_h = IO::ByteFormat::LittleEndian.decode(UInt16, data[off + 2, 2]).to_u32
+      scales_l = data.to_unsafe + off + 4
+      qs = data.to_unsafe + off + 8
+      block_base = block * QK_K
+
+      8.times do |group|
+        scale_low = (scales_l[group // 2] >> ((group % 2) * 4)) & 0x0f
+        scale_high = (scales_h >> (group * 2)) & 0x03
+        scale = (scale_low.to_i32 | (scale_high.to_i32 << 4)) - 32
+        group_scale = d * scale.to_f32
+        group_qs = qs + group * 16
+        group_base = block_base + group * 32
+
+        16.times do |j|
+          packed = group_qs[j]
+          result[group_base + j] = group_scale * IQ4_NL_VALUES[(packed & 0x0f).to_i]
+          result[group_base + 16 + j] = group_scale * IQ4_NL_VALUES[(packed >> 4).to_i]
+        end
       end
     end
 
