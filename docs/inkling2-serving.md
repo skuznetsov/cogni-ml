@@ -202,7 +202,11 @@ print(reply.message.content)
 
 `tool_choice` accepts `auto` and `none`. The default is `auto` when you
 send `tools`. With `none`, prior tool results remain part of the history
-and the server suppresses new calls. Function names use 1–64 ASCII letters,
+and the server suppresses new calls. If the request supplies a catalog, the
+server keeps it in the prompt and appends the text-only instruction after the
+history. Send the same ordered `tools` catalog across `auto` and `none`
+requests to keep the shared prompt prefix eligible for KV reuse.
+Function names use 1–64 ASCII letters,
 digits, underscores, or hyphens. A tool call contains an object serialized
 as a string in `function.arguments`. The server checks the call frame and
 the advertised function name. The client validates argument schemas and

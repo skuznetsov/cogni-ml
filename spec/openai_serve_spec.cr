@@ -403,13 +403,19 @@ describe ML::Serve::OpenAI::Handler do
   end
 
   it "passes both ways of disabling native tool output to the backend" do
-    backend = OpenAISpecBackend.new
+    backend = OpenAISpecNativeBackend.new
     with_openai_server(backend) do |uri|
-      body = {"model" => "inkling-local", "messages" => [{"role" => "user", "content" => "Hi"}]}
+      body = {
+        "model"    => "inkling-local",
+        "messages" => [{"role" => "user", "content" => "Hi"}],
+        "tools"    => [{"type" => "function", "function" => {"name" => "read_file"}}],
+      }
       ["tool_choice", "function_call"].each do |option|
         response = openai_request(uri, "POST", "/v1/chat/completions", body.merge({option => "none"}).to_json, json_headers)
         response.status_code.should eq(200)
-        backend.last_options.not_nil!.allow_tool_calls.should be_false
+        options = backend.last_options.not_nil!
+        options.allow_tool_calls.should be_false
+        options.tool_definitions.not_nil!.map(&.name).should eq(["read_file"])
         JSON.parse(response.body)["choices"][0]["message"]["content"].as_s.should eq("Hello")
       end
     end

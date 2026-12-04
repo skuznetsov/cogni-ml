@@ -55,10 +55,13 @@ module ML::Serve
         calls = message.tool_calls.try &.map { |call| GGUF::Inkling2Tokenizer::ChatToolCall.new(call.name, JSON.parse(call.arguments)) }
         GGUF::Inkling2Tokenizer::ChatMessage.new(message.role, message.content, calls, message.tool_name)
       end
-      if options.allow_tool_calls
-        tools = options.tool_definitions.try &.map do |tool|
-          GGUF::Inkling2Tokenizer::ChatTool.new(tool.name, tool.description, tool.parameters)
-        end
+      tools = options.tool_definitions.try &.map do |tool|
+        GGUF::Inkling2Tokenizer::ChatTool.new(tool.name, tool.description, tool.parameters)
+      end
+      if tools && !tools.empty? && !options.allow_tool_calls
+        # Keep request-local tool policy after the reusable catalog and history.
+        history << GGUF::Inkling2Tokenizer::ChatMessage.new("system",
+          "Tools are unavailable for this response. Answer the user's request in text without calling tools.")
       end
       @tokenizer.encode_chat(history, reasoning_effort: options.reasoning_effort, tools: tools)
     rescue ex : ArgumentError
