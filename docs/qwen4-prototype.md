@@ -801,6 +801,14 @@ FP32 MMA Q4_K probe using actual width-32 route IDs and synthetic
 weights ranged from neutral to faster than grouped4, with its largest
 gain on the most concentrated expert distribution.
 
+An isolated IQ4_XS gate/up MMA prototype reused the existing groups
+of up to four routes. On one resident width-128 pair with the real GGUF
+and the same 2,052-token prompt, prefill took 21.422 s with direct gate/up
+and 21.295 s with MMA. The 1,924-token suffix took 12.86 s and 12.80 s.
+All four continuation IDs matched and the FP32 logit digests changed.
+This pair leaves the throughput gain unresolved. Larger expert tiles
+and fused gate/up remain separate experiments.
+
 ### Batched native MTP draft
 
 The single MTP block encodes one command buffer per prefill chunk. Each
