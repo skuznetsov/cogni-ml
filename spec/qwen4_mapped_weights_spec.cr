@@ -18,7 +18,7 @@ require "../src/ml/metal/process_lease"
     }
     file << "GGUF"
     file.write_bytes(3_u32, format)
-    file.write_bytes(1_u64, format)
+    file.write_bytes(3_u64, format)
     file.write_bytes((integers.size + 1).to_u64, format)
     string.call("general.architecture")
     file.write_bytes(8_u32, format)
@@ -28,21 +28,26 @@ require "../src/ml/metal/process_lease"
       file.write_bytes(4_u32, format)
       file.write_bytes(value, format)
     end
-    string.call("probe.weight")
-    file.write_bytes(2_u32, format)
-    file.write_bytes(4_u64, format)
-    file.write_bytes(3_u64, format)
-    file.write_bytes(0_u32, format)
-    file.write_bytes(0_u64, format)
+    ["blk.0.probe.weight", "blk.0.other.weight", "blk.1.probe.weight"].each_with_index do |name, index|
+      string.call(name)
+      file.write_bytes(2_u32, format)
+      file.write_bytes(4_u64, format)
+      file.write_bytes(3_u64, format)
+      file.write_bytes(0_u32, format)
+      file.write_bytes((64 * index).to_u64, format)
+    end
     file.write(Bytes.new(((-file.pos) % 32).to_i32))
-    [1_f32, 2_f32, 3_f32, 4_f32, 4_f32, 3_f32, 2_f32, 1_f32, -1_f32, 1_f32, -1_f32, 1_f32].each do |value|
-      file.write_bytes(value, format)
+    3.times do |index|
+      [1_f32, 2_f32, 3_f32, 4_f32, 4_f32, 3_f32, 2_f32, 1_f32, -1_f32, 1_f32, -1_f32, 1_f32].each do |value|
+        file.write_bytes(value * (index + 1), format)
+      end
+      file.write(Bytes.new(16))
     end
     file.flush
   end
 
   describe ML::GGUF::Qwen4::Metal::MappedWeights do
-    it "projects and gathers a tensor at a non-page-aligned GGUF offset" do
+    it "reuses an unaligned layer view and releases it before switching layers" do
       lease = ML::Metal::ProcessLease.acquire
       if ML::Metal::Device.init!
         file = File.tempfile("qwen4-mapped", ".gguf")
@@ -52,10 +57,21 @@ require "../src/ml/metal/process_lease"
           begin
             weights = ML::GGUF::Qwen4::Metal::MappedWeights.new(gguf, 4, 3)
             begin
-              weights.row("probe.weight", 1).should eq([4_f32, 3_f32, 2_f32, 1_f32])
-              weights.project("probe.weight", [1_f32, 2_f32, 3_f32, 4_f32]).should eq([30_f32, 20_f32, 2_f32])
-              expect_raises(ArgumentError) { weights.row("probe.weight", 3) }
-              expect_raises(ArgumentError) { weights.project("probe.weight", [1_f32]) }
+              baseline = ML::MetalBuffer.stats[:live_buffers]
+              input = [1_f32, 2_f32, 3_f32, 4_f32]
+              weights.row("blk.0.probe.weight", 1).should eq([4_f32, 3_f32, 2_f32, 1_f32])
+              weights.project("blk.0.probe.weight", input).should eq([30_f32, 20_f32, 2_f32])
+              ML::MetalBuffer.stats[:live_buffers].should eq(baseline + 1)
+              weights.project("blk.0.other.weight", input).should eq([60_f32, 40_f32, 4_f32])
+              ML::MetalBuffer.stats[:live_buffers].should eq(baseline + 1)
+              weights.project("blk.1.probe.weight", input).should eq([90_f32, 60_f32, 6_f32])
+              ML::MetalBuffer.stats[:live_buffers].should eq(baseline + 1)
+              expect_raises(ArgumentError) { weights.row("blk.0.probe.weight", 3) }
+              expect_raises(ArgumentError) { weights.project("blk.0.probe.weight", [1_f32]) }
+              weights.close
+              weights.close
+              ML::MetalBuffer.stats[:live_buffers].should eq(baseline - 3)
+              expect_raises(IO::Error, /closed/) { weights.project("blk.0.probe.weight", input) }
             ensure
               weights.close
             end

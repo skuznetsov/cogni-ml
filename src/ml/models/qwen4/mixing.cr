@@ -266,9 +266,11 @@ module ML::GGUF::Qwen4::Mixing
     validate_streams!(streams, gamma, epsilon, "RMSNorm")
     Array(Array(Float32)).new(streams.size) do |stream|
       row = streams[stream]
-      mean_square = row.sum(0.0_f32) { |value| value * value } / row.size.to_f32
-      inverse_rms = 1.0_f32 / Math.sqrt((mean_square + epsilon).to_f64).to_f32
-      Array(Float32).new(row.size) { |channel| row[channel] * inverse_rms * gamma[stream][channel] }
+      mean_square = row.sum(0.0_f64) { |value| value.to_f64 * value.to_f64 } / row.size
+      inverse_rms = 1.0 / Math.sqrt(mean_square + epsilon)
+      Array(Float32).new(row.size) do |channel|
+        (row[channel].to_f64 * inverse_rms * gamma[stream][channel]).to_f32
+      end
     end
   end
 

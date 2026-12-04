@@ -2,6 +2,14 @@ require "spec"
 require "../src/ml/models/qwen4/mixing"
 
 describe ML::GGUF::Qwen4::Mixing do
+  it "normalizes finite activations whose squares overflow Float32" do
+    result = ML::GGUF::Qwen4::Mixing.normalize_streams(
+      [[1.0e20_f32, -1.0e20_f32]], [[1_f32, 1_f32]], 1.0e-6_f32
+    )
+    result[0][0].should be_close(1_f32, 1.0e-6)
+    result[0][1].should be_close(-1_f32, 1.0e-6)
+  end
+
   it "saturates extreme injection logits without overflowing" do
     ML::GGUF::Qwen4::Mixing.mhc_combine([[1_f32], [1_f32]], [2_f32], [-160_f32, 160_f32])
       .should eq([[1_f32], [5_f32]])

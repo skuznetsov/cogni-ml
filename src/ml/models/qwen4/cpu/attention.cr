@@ -62,9 +62,11 @@ module ML::GGUF::Qwen4
     @keys : Array(Array(Float32)?)
     @values : Array(Array(Float32)?)
     @index_keys : Array(Array(Float32)?)
+    @pooled_index_keys = [] of Array(Float32)
     @positions : Array(Int32)
     @kv_width : Int32
     @index_width : Int32
+    @compress_ratio : Int32
     @count = 0
     @last_position : Int32? = nil
 
@@ -73,6 +75,7 @@ module ML::GGUF::Qwen4
       @capacity = max_seq
       @kv_width = config.n_head_kv * config.head_dim
       @index_width = config.index_head_dim
+      @compress_ratio = config.compress_ratio
       @keys = Array(Array(Float32)?).new(@capacity, nil)
       @values = Array(Array(Float32)?).new(@capacity, nil)
       @index_keys = Array(Array(Float32)?).new(@capacity, nil)
@@ -114,6 +117,27 @@ module ML::GGUF::Qwen4
       @index_keys[index].not_nil!
     end
 
+    def pooled_index_key_count : Int32
+      @pooled_index_keys.size.to_i32
+    end
+
+    def pooled_index_key_at(index : Int32) : Array(Float32)
+      unless 0 <= index < @pooled_index_keys.size
+        raise IndexError.new("Qwen4 pooled index cache index out of bounds")
+      end
+      @pooled_index_keys[index]
+    end
+
+    def append_pooled_index_key(key : Array(Float32)) : Nil
+      unless key.size == @index_width
+        raise ArgumentError.new("Qwen4 pooled index key has an unexpected width")
+      end
+      unless @count % @compress_ratio == 0 && @pooled_index_keys.size + 1 == @count // @compress_ratio
+        raise ArgumentError.new("Qwen4 pooled index cache is out of sync with completed groups")
+      end
+      @pooled_index_keys << key.dup
+    end
+
     def position_at(index : Int32) : Int32
       check_index!(index)
       @positions[index]
@@ -123,6 +147,7 @@ module ML::GGUF::Qwen4
       @keys.fill(nil)
       @values.fill(nil)
       @index_keys.fill(nil)
+      @pooled_index_keys.clear
       @positions.fill(-1)
       @count = 0
       @last_position = nil
@@ -204,8 +229,13 @@ module ML::GGUF::Qwen4
 
       state.append(raw_key, value, raw_index_key, position)
 
-      pooled_keys = pooled_index_keys(state, config, index_k_norm)
-      selected_indices = selected_key_indices(index_query, pooled_keys, state, config)
+      if state.count % config.compress_ratio == 0
+        pool_index = state.pooled_index_key_count
+        pooled_key = pooled_index_key(state, config, index_k_norm, pool_index)
+        state.append_pooled_index_key(pooled_key)
+      end
+
+      selected_indices = selected_key_indices(index_query, state, config)
       context = dense_gqa_context(query, selected_indices, state, config)
       q_width.times do |i|
         context[i] *= sigmoid(gate[i])
@@ -216,47 +246,48 @@ module ML::GGUF::Qwen4
       output
     end
 
-    private def pooled_index_keys(
+    private def pooled_index_key(
       state : AttentionState,
       config : AttentionConfig,
       norm : Array(Float32),
-    ) : Array(Array(Float32))
-      pool_count = state.count // config.compress_ratio
-      pools = Array(Array(Float32)).new(pool_count) do |pool_index|
-        first = pool_index * config.compress_ratio
-        pooled = Array(Float32).new(config.index_head_dim, 0_f32)
-        config.compress_ratio.times do |member|
-          key = state.index_key_at(first + member)
-          config.index_head_dim.times do |dim|
-            pooled[dim] += key[dim]
-          end
+      pool_index : Int32,
+    ) : Array(Float32)
+      first = pool_index * config.compress_ratio
+      pooled = Array(Float32).new(config.index_head_dim, 0_f32)
+      config.compress_ratio.times do |member|
+        key = state.index_key_at(first + member)
+        config.index_head_dim.times do |dim|
+          pooled[dim] += key[dim]
         end
-        config.index_head_dim.times { |dim| pooled[dim] /= config.compress_ratio.to_f32 }
-        rms_norm_slice!(pooled, 0, config.index_head_dim, norm, config.rms_eps)
-        rope_slice!(pooled, 0, config.index_head_dim, config.rope_dim, state.position_at(first), config.rope_freq_base)
-        pooled
       end
-      pools
+      config.index_head_dim.times { |dim| pooled[dim] /= config.compress_ratio.to_f32 }
+      rms_norm_slice!(pooled, 0, config.index_head_dim, norm, config.rms_eps)
+      rope_slice!(pooled, 0, config.index_head_dim, config.rope_dim, state.position_at(first), config.rope_freq_base)
+      pooled
     end
 
     private def selected_key_indices(
       query : Array(Float32),
-      pooled_keys : Array(Array(Float32)),
       state : AttentionState,
       config : AttentionConfig,
     ) : Array(Int32)
-      pool_count = pooled_keys.size.to_i32
-      n_top_pools = Math.min(pool_count, config.indexer_top_k // config.compress_ratio)
+      pool_count = state.pooled_index_key_count
+      n_top_pools = config.indexer_top_k // config.compress_ratio
+      # All completed groups and the tail fit, so the score cannot change
+      # the selected set. Dense attention still sees keys in sequence order.
+      return (0...state.count).to_a if pool_count <= n_top_pools
+
       scores = Array(Float32).new(pool_count, 0_f32)
       score_scale = 1.0_f32 / Math.sqrt(config.index_head_dim.to_f64).to_f32
 
       pool_count.times do |pool|
         score = 0_f64
+        pooled_key = state.pooled_index_key_at(pool)
         config.index_n_head.times do |head|
           query_offset = head * config.index_head_dim
           dot = 0_f64
           config.index_head_dim.times do |dim|
-            dot += query[query_offset + dim].to_f64 * pooled_keys[pool][dim].to_f64
+            dot += query[query_offset + dim].to_f64 * pooled_key[dim].to_f64
           end
           score += Math.max(0.0, dot)
         end
@@ -310,17 +341,21 @@ module ML::GGUF::Qwen4
         max_logit = logits[0]
         logits.each { |logit| max_logit = logit if logit > max_logit }
         denominator = 0_f64
-        logits.each { |logit| denominator += Math.exp(logit - max_logit) }
-
-        config.head_dim.times do |dim|
-          weighted = 0_f64
-          selected_indices.each_with_index do |index, selected_offset|
-            _, value = state.key_value_at(index)
-            probability = Math.exp(logits[selected_offset] - max_logit) / denominator
-            weighted += probability * value[kv_offset + dim].to_f64
-          end
-          context[query_offset + dim] = weighted.to_f32
+        logits.map! do |logit|
+          exp = Math.exp(logit - max_logit)
+          denominator += exp
+          exp
         end
+
+        weighted = Array(Float64).new(config.head_dim, 0_f64)
+        selected_indices.each_with_index do |index, selected_offset|
+          _, value = state.key_value_at(index)
+          probability = logits[selected_offset] / denominator
+          config.head_dim.times do |dim|
+            weighted[dim] += probability * value[kv_offset + dim].to_f64
+          end
+        end
+        config.head_dim.times { |dim| context[query_offset + dim] = weighted[dim].to_f32 }
       end
       context
     end

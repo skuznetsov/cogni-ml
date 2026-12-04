@@ -11,6 +11,7 @@ require "../../src/ml/metal/process_lease"
     tokens = 8
     context = ML::GGUF::Qwen4::Metal::Decoder::MAX_CONTEXT
     trace = false
+    resident_weights = false
     OptionParser.parse do |options|
       options.banner = "Usage: qwen4-generate --backbone FILE --ple FILE --prompt TEXT [--tokens N] [--context N] [--trace]"
       options.on("--backbone FILE", "First UD-IQ4_XS shard") { |path| backbone_path = path }
@@ -19,6 +20,9 @@ require "../../src/ml/metal/process_lease"
       options.on("--tokens N", "Maximum number of tokens to generate (default 8)") { |value| tokens = value.to_i }
       options.on("--context N", "Context limit (default #{context})") { |value| context = value.to_i }
       options.on("--trace", "Report input and generated token IDs to stderr") { trace = true }
+      options.on("--resident-weights", "Keep the backbone Metal view for this session if it fits the device budget") do
+        resident_weights = true
+      end
       options.on("-h", "--help", "Show this help") { puts options; exit 0 }
       options.unknown_args do |args|
         raise ArgumentError.new("Unexpected arguments: #{args.join(' ')}") unless args.empty?
@@ -49,7 +53,7 @@ require "../../src/ml/metal/process_lease"
       lease = ML::Metal::ProcessLease.acquire
       begin
         raise IO::Error.new("No Metal device available") unless ML::Metal::Device.init!
-        decoder = ML::GGUF::Qwen4::Metal::Decoder.new(checkpoint, context)
+        decoder = ML::GGUF::Qwen4::Metal::Decoder.new(checkpoint, context, resident_weights: resident_weights)
         begin
           unless decoder.vocab_size == tokenizer.vocab.size
             raise ArgumentError.new("Qwen4 output head and tokenizer vocabulary disagree")

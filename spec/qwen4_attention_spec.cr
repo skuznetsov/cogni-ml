@@ -144,6 +144,31 @@ private def qwen4_rope_config : ML::GGUF::Qwen4::AttentionConfig
 end
 
 describe ML::GGUF::Qwen4::Attention do
+  it "caches only completed pooled keys and clears them when the sequence resets" do
+    config = qwen4_attention_config
+    state = ML::GGUF::Qwen4::AttentionState.new(config, 7)
+    weights = Qwen4AttentionFixtureWeights.new
+
+    ML::GGUF::Qwen4::Attention.forward(weights, config, state, [1_f32, 10_f32], 0)
+    state.pooled_index_key_count.should eq(0)
+
+    ML::GGUF::Qwen4::Attention.forward(weights, config, state, [1_f32, 20_f32], 1)
+    state.pooled_index_key_count.should eq(1)
+    state.pooled_index_key_at(0)[0].should be_close(1_f32 / Math.sqrt(1.0 + 1.0e-6).to_f32, 1.0e-6_f32)
+
+    ML::GGUF::Qwen4::Attention.forward(weights, config, state, [-1_f32, 30_f32], 2)
+    state.pooled_index_key_count.should eq(1)
+    state.pooled_index_key_at(0)[0].should be_close(1_f32 / Math.sqrt(1.0 + 1.0e-6).to_f32, 1.0e-6_f32)
+
+    ML::GGUF::Qwen4::Attention.forward(weights, config, state, [-1_f32, 40_f32], 3)
+    state.pooled_index_key_count.should eq(2)
+    state.pooled_index_key_at(1)[0].should be_close(-1_f32 / Math.sqrt(1.0 + 1.0e-6).to_f32, 1.0e-6_f32)
+
+    state.reset
+    state.count.should eq(0)
+    state.pooled_index_key_count.should eq(0)
+  end
+
   it "attends to every causal key while the history fits the indexer budget" do
     config = qwen4_attention_config(4)
     state = ML::GGUF::Qwen4::AttentionState.new(config, 3)

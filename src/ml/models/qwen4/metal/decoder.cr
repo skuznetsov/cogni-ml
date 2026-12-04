@@ -48,7 +48,7 @@ require "./mapped_weights"
       @ple : Mixing::PleTransform
       @norms = {} of String => Mixing::Streams
 
-      def initialize(@checkpoint : Checkpoint, @context : Int32)
+      def initialize(@checkpoint : Checkpoint, @context : Int32, *, resident_weights : Bool = false)
         raise ArgumentError.new("Qwen4 context must be 1..#{MAX_CONTEXT}") unless @context.in?(1..MAX_CONTEXT)
 
         gguf = @checkpoint.backbone
@@ -97,7 +97,7 @@ require "./mapped_weights"
           end
         end
 
-        weights = MappedWeights.new(gguf, @hidden * @streams, @vocab_size)
+        weights = MappedWeights.new(gguf, @hidden * @streams, @vocab_size, resident: resident_weights)
         ple = begin
           build_ple(weights, gguf)
         rescue ex
