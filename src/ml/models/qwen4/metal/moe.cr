@@ -98,7 +98,8 @@ require "./batch_projection"
       # callers supply the number of unique slots in compact_experts.
       def encode(encoder : ML::Metal::ComputeEncoder, weights : Weights, input : View,
                  output : View, workspace : View, tokens : Int32, *, compact_route : Route? = nil,
-                 compact_experts : Int32 = 0) : Nil
+                 compact_experts : Int32 = 0, compact_groups : View? = nil,
+                 compact_group_count : Int32 = 0) : Nil
         compact_count = 0
         if compact_route
           if compact_experts == 0 && tokens == 1
@@ -112,6 +113,13 @@ require "./batch_projection"
           end
         elsif compact_experts != 0
           raise ArgumentError.new("Qwen4 compact expert count requires a compact route")
+        end
+        if compact_groups
+          unless compact_route && compact_group_count > 0
+            raise ArgumentError.new("Qwen4 compact groups require a compact route and descriptor count")
+          end
+        elsif compact_group_count != 0
+          raise ArgumentError.new("Qwen4 compact group count requires descriptors")
         end
         gate_bytes = compact_route ? @up_projection.weight_bytes(compact_count) : @up_projection.weight_bytes
         down_bytes = compact_route ? @down_projection.weight_bytes(compact_count) : @down_projection.weight_bytes
@@ -135,6 +143,20 @@ require "./batch_projection"
           end
           if compact_route.ids.overlaps?(route_bytes, compact_route.probabilities, route_bytes)
             raise ArgumentError.new("Qwen4 packed route IDs and probabilities must be disjoint")
+          end
+        end
+        if groups = compact_groups
+          group_bytes = compact_group_count.to_i64 * EXPERT_GROUP_DESCRIPTOR_WORDS * sizeof(UInt32)
+          groups.validate!(group_bytes, "compact expert descriptors")
+          if workspace.overlaps?(total, groups, group_bytes) || output.overlaps?(io_bytes, groups, group_bytes)
+            raise ArgumentError.new("Qwen4 compact expert descriptors must not overlap writable views")
+          end
+          if compact_route
+            route_bytes = tokens.to_i64 * @top_k * sizeof(UInt32)
+            if groups.overlaps?(group_bytes, compact_route.ids, route_bytes) ||
+               groups.overlaps?(group_bytes, compact_route.probabilities, route_bytes)
+              raise ArgumentError.new("Qwen4 compact expert descriptors must not overlap the route")
+            end
           end
         end
         {
@@ -169,8 +191,13 @@ require "./batch_projection"
         @up_projection.encode(encoder, weights.gate, input, ids, gate, tokens, @top_k, compact_experts: active_experts)
         @up_projection.encode(encoder, weights.up, input, ids, up, tokens, @top_k, compact_experts: active_experts)
         encode_swiglu(encoder, gate, up, tokens * @top_k * @intermediate)
-        @down_projection.encode(encoder, weights.down, gate, ids, down, tokens, @top_k,
-          input_per_route: true, compact_experts: active_experts)
+        if groups = compact_groups
+          @down_projection.encode_grouped(encoder, weights.down, gate, ids, groups, down, tokens, @top_k,
+            compact_group_count, compact_experts: active_experts.not_nil!)
+        else
+          @down_projection.encode(encoder, weights.down, gate, ids, down, tokens, @top_k,
+            input_per_route: true, compact_experts: active_experts)
+        end
 
         encode_dense(encoder, "simd_mv_f32_f32", weights.shared_router, input, shared_logit, @hidden, 1, tokens)
         encode_dense(encoder, "simd_mv_q8_0_f32", weights.shared_gate, input, shared_gate, @hidden, @shared, tokens)

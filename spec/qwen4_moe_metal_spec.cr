@@ -336,8 +336,9 @@ require "../src/ml/metal/process_lease"
         compact_weights = Qwen4Moe::Weights.new(weights.router, weights.shared_router, *compact_views,
           weights.shared_gate, weights.shared_up, weights.shared_down)
 
+        negative_tokens = {1, 7, 12, 20, 30, 40}
         input_values = Array(Float32).new(max_tokens * hidden) do |i|
-          i % hidden == 0 ? ((i // hidden).even? ? 1.0_f32 : -1.0_f32) : 0.0_f32
+          i % hidden == 0 ? (negative_tokens.includes?(i // hidden) ? -1.0_f32 : 1.0_f32) : 0.0_f32
         end
         input = ML::MetalBuffer.from_array(input_values)
         full_output = ML::MetalBuffer.from_array(Array(Float32).new(max_tokens * hidden, -12345.0_f32))
@@ -346,7 +347,9 @@ require "../src/ml/metal/process_lease"
         workspace = ML::MetalBuffer.new(moe.workspace_bytes(max_tokens))
         scalar_workspace = ML::MetalBuffer.new(moe.workspace_bytes(1))
         control = ML::MetalBuffer.new(2_i64 * max_tokens * top_k * sizeof(UInt32))
-        buffers.concat({input, full_output, compact_output, scalar_output, workspace, scalar_workspace, control})
+        descriptor_offset = 12_i64
+        descriptors = ML::MetalBuffer.new(descriptor_offset + 6_i64 * max_tokens * top_k * sizeof(UInt32))
+        buffers.concat({input, full_output, compact_output, scalar_output, workspace, scalar_workspace, control, descriptors})
 
         input_view = Qwen4Moe::View.new(input)
         full_view = Qwen4Moe::View.new(full_output)
@@ -360,6 +363,7 @@ require "../src/ml/metal/process_lease"
         lookup = {} of UInt32 => UInt32
         compact_expert_ids.each_with_index { |id, slot| lookup[id] = slot.to_u32 }
 
+        group_lengths = Set(Int32).new
         {2, 4, 16, 64}.each do |tokens|
           qwen4_moe_encode do |encoder|
             moe.encode(encoder, weights, input_view, full_view, scratch, tokens)
@@ -393,6 +397,50 @@ require "../src/ml/metal/process_lease"
               compact_route: route, compact_experts: compact_expert_ids.size)
           end
 
+          if tokens >= 16
+            direct = compact_output.read(tokens * hidden).map { |value| value.unsafe_as(UInt32) }
+            group_words = (descriptors.contents.as(UInt8*) + descriptor_offset).as(UInt32*)
+            groups = 0
+            compact_expert_ids.size.times do |expert|
+              indices = (0...active_routes).select { |index| route_ids[index] == expert }
+              indices.each_slice(4) do |indices_slice|
+                group_lengths << indices_slice.size
+                record = group_words + groups * 6
+                record[0] = expert.to_u32
+                record[1] = indices_slice.size.to_u32
+                4.times { |i| record[2 + i] = (indices_slice[i]? || 0).to_u32 }
+                groups += 1
+              end
+            end
+            group_view = Qwen4Moe::View.new(descriptors, descriptor_offset, groups.to_i64 * 6 * sizeof(UInt32))
+            compact_output.contents.as(Float32*).to_slice(tokens * hidden).fill(-12345.0_f32)
+            qwen4_moe_encode do |encoder|
+              if tokens == 16
+                # The first group contains four routes. Duplicating one must
+                # fail rather than allow parallel writes to the same row.
+                saved = group_words[3]
+                group_words[3] = group_words[2]
+                expect_raises(ArgumentError, /grouped route/) do
+                  moe.encode(encoder, compact_weights, input_view, compact_view, scratch, tokens,
+                    compact_route: route, compact_experts: compact_expert_ids.size,
+                    compact_groups: group_view, compact_group_count: groups)
+                end
+                group_words[3] = saved
+                private_groups = ML::MetalBuffer.new(group_view.length.not_nil!, ML::StorageMode::Private)
+                buffers << private_groups
+                expect_raises(ArgumentError, /shared/) do
+                  moe.encode(encoder, compact_weights, input_view, compact_view, scratch, tokens,
+                    compact_route: route, compact_experts: compact_expert_ids.size,
+                    compact_groups: Qwen4Moe::View.new(private_groups), compact_group_count: groups)
+                end
+              end
+              moe.encode(encoder, compact_weights, input_view, compact_view, scratch, tokens,
+                compact_route: route, compact_experts: compact_expert_ids.size,
+                compact_groups: group_view, compact_group_count: groups)
+            end
+            compact_output.read(tokens * hidden).map { |value| value.unsafe_as(UInt32) }.should eq(direct)
+          end
+
           # Independent one-token commands exercise the scalar route and shared expert.
           tokens.times do |token|
             token_input = Qwen4Moe::View.new(input, token.to_i64 * hidden * sizeof(Float32))
@@ -412,6 +460,7 @@ require "../src/ml/metal/process_lease"
               5.0e-5 + scalar_values[index].abs * 2.0e-5)
           end
         end
+        group_lengths.should eq(Set{1, 2, 3, 4})
       ensure
         buffers.reverse_each &.release
         lease.close

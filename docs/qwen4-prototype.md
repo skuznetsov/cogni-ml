@@ -551,6 +551,37 @@ at length 2,052 with mmap and at length 127 with positional reads.
 All 45 Qwen4 specs passed with Metal validation enabled. Swap usage
 was unchanged in the five sampled runs on this host.
 
+### Grouped routed down projection
+
+Windowed mmap batches of 16 positions or more group the staged down projection
+by compact expert ID. Each dispatch group processes up to four source routes
+and writes to their original route indexes. The gate and up projections still
+use direct matvecs. The routing probabilities and combine order stay fixed.
+The descriptors fit into the staging control buffer with at most 24 bytes per
+route. Resident weights, narrow batches, and positional reads use direct down
+projection.
+
+A/B/B/A runs on the same 64 GiB M2 Max and the 2,052-position width-32 reference
+prompt measured the grouped-down optimization on top of parallel staging.
+
+| Run | Prefill | Sum of GPU command intervals |
+| --- | ---: | ---: |
+| Direct A1 | 30.20 s | 21.66 s |
+| Grouped B1 | 27.90 s | 19.41 s |
+| Grouped B2 | 28.01 s | 19.40 s |
+| Direct A2 | 30.75 s | 21.67 s |
+
+The median prefill time fell by 8.3%. All four runs produced identical
+greedy IDs and matching SHA-256 digests for the full FP32 logit vector
+at each of the four generation steps. Grouping gate and up as well in a
+separate replay of actual routes increased their combined GPU time. The
+integrated path measured 27.81 s of prefill and reproduced all four full
+logit digests of the direct control. The release CLI matched all 2,052
+prompt IDs, four generated IDs and decoded bytes against the pinned
+reference, with no swap growth on this host. All 45 Qwen4 specs passed
+with Metal API and shader validation enabled, including bitwise parity
+for groups of one through four routes.
+
 ### Width-2 verification follow-up
 
 The resident probe on 24 forced tokens after the 127-position prefix

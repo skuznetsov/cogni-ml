@@ -4,6 +4,9 @@ require "../../../formats/gguf/reader"
   require "../../../metal/dispatch"
 
   module ML::GGUF::Qwen4::Metal
+    EXPERT_GROUP_MAX_ROUTES = 4
+    EXPERT_GROUP_DESCRIPTOR_WORDS = 2 + EXPERT_GROUP_MAX_ROUTES
+
     # A quantized expert tensor in GGUF order [in_dim, out_dim, expert_count].
     # Encodes one FP32 projection per selected route into caller-owned buffers.
     struct ExpertProjection
@@ -22,6 +25,7 @@ require "../../../formats/gguf/reader"
       end
       private IQ4_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/iq4_xs_expert_projection.metal") }}
       private Q4_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/q4_k_expert_projection.metal") }}
+      private Q4_GROUPED_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/q4_k_grouped_expert_projection.metal") }}
       private SIMD_WIDTH = 32
       private OUTPUTS_PER_GROUP = 4
       MAX_EXPERTS = 256
@@ -109,6 +113,86 @@ require "../../../formats/gguf/reader"
         encoder.set_bytes(params.to_unsafe.as(Void*), sizeof(StaticArray(UInt32, 4)), 4)
         output_groups = (@out_dim - 1) // OUTPUTS_PER_GROUP + 1
         encoder.dispatch_threadgroups({output_groups, routes, 1}, {threads, 1, 1})
+      end
+
+      # Compact down projections may group up to four routes for one expert.
+      # Descriptors use [expert, count, route0, route1, route2, route3] and
+      # write each result back to its original flattened [token, rank] row.
+      def encode_grouped(encoder : ML::Metal::ComputeEncoder, weights : View, input : View,
+                         expert_ids : View, groups : View, output : View,
+                         tokens : Int32, routes_per_token : Int32, group_count : Int32,
+                         *, compact_experts : Int32) : Nil
+        unless @kernel == "qwen4_q4_k_expert_projection" &&
+               tokens.in?(16..MAX_TOKENS) && routes_per_token.in?(1..MAX_ROUTES_PER_TOKEN) &&
+               compact_experts.in?(1..@expert_count)
+          raise ArgumentError.new("Invalid Qwen4 grouped expert projection")
+        end
+        routes = tokens * routes_per_token
+        unless group_count.in?(1..routes)
+          raise ArgumentError.new("Invalid Qwen4 grouped expert descriptor count")
+        end
+
+        active_weight_bytes = weight_bytes(compact_experts)
+        input_bytes = routes.to_i64 * @in_dim * sizeof(Float32)
+        ids_bytes = routes.to_i64 * sizeof(UInt32)
+        groups_bytes = group_count.to_i64 * EXPERT_GROUP_DESCRIPTOR_WORDS * sizeof(UInt32)
+        output_bytes = routes.to_i64 * @out_dim * sizeof(Float32)
+        weights.validate!(active_weight_bytes, "grouped expert weights")
+        input.validate!(input_bytes, "grouped expert input")
+        expert_ids.validate!(ids_bytes, "grouped expert IDs")
+        groups.validate!(groups_bytes, "grouped expert descriptors")
+        output.validate!(output_bytes, "grouped expert output")
+
+        { {weights, active_weight_bytes}, {input, input_bytes}, {expert_ids, ids_bytes}, {groups, groups_bytes} }.each do |read_view, read_bytes|
+          if output.overlaps?(output_bytes, read_view, read_bytes)
+            raise ArgumentError.new("Qwen4 grouped expert output must not overlap a read view")
+          end
+        end
+
+        unless expert_ids.buffer.storage_mode == ML::StorageMode::Shared && groups.buffer.storage_mode == ML::StorageMode::Shared
+          raise ArgumentError.new("Qwen4 grouped expert IDs and descriptors must use shared Metal buffers")
+        end
+        route_ids = Slice.new(expert_ids.buffer.contents.as(UInt32*) + expert_ids.offset // sizeof(UInt32), routes)
+        unless route_ids.all? { |id| id < compact_experts }
+          raise ArgumentError.new("Invalid compact Qwen4 expert ID")
+        end
+        descriptors = Slice.new(groups.buffer.contents.as(UInt32*) + groups.offset // sizeof(UInt32),
+          group_count * EXPERT_GROUP_DESCRIPTOR_WORDS)
+        seen = Array(UInt8).new(routes, 0_u8)
+        group_count.times do |group|
+          base = group * EXPERT_GROUP_DESCRIPTOR_WORDS
+          expert = descriptors[base]
+          count = descriptors[base + 1]
+          unless expert < compact_experts.to_u32 && count.in?(1_u32..EXPERT_GROUP_MAX_ROUTES.to_u32)
+            raise ArgumentError.new("Invalid Qwen4 compact expert group")
+          end
+          count.to_i.times do |index|
+            route = descriptors[base + 2 + index]
+            unless route < routes.to_u32 && route_ids[route.to_i32] == expert && seen[route.to_i32] == 0
+              raise ArgumentError.new("Invalid or duplicate Qwen4 grouped route")
+            end
+            seen[route.to_i32] = 1_u8
+          end
+        end
+        unless seen.all?(&.==(1_u8))
+          raise ArgumentError.new("Qwen4 grouped descriptors must cover every route")
+        end
+
+        pipeline = ML::Metal::PipelineCache.get_or_compile("qwen4_q4_k_grouped_expert_projection", Q4_GROUPED_SOURCE)
+        threads = SIMD_WIDTH * OUTPUTS_PER_GROUP
+        unless pipeline.thread_execution_width == SIMD_WIDTH && pipeline.max_total_threads_per_threadgroup >= threads
+          raise "Unsupported Metal SIMD layout for Qwen4 grouped expert projection"
+        end
+        params = StaticArray[@blocks_per_row.to_u32, @out_dim.to_u32,
+          compact_experts.to_u32, routes.to_u32]
+        encoder.set_pipeline(pipeline)
+        encoder.set_buffer(weights.buffer, 0, offset: weights.offset, length: active_weight_bytes)
+        encoder.set_buffer(input.buffer, 1, offset: input.offset, length: input_bytes)
+        encoder.set_buffer(groups.buffer, 2, offset: groups.offset, length: groups_bytes)
+        encoder.set_buffer(output.buffer, 3, ML::Metal::BufferAccess::Write, offset: output.offset, length: output_bytes)
+        encoder.set_bytes(params.to_unsafe.as(Void*), sizeof(StaticArray(UInt32, 4)), 4)
+        output_groups = (@out_dim - 1) // OUTPUTS_PER_GROUP + 1
+        encoder.dispatch_threadgroups({output_groups, group_count, 1}, {threads, 1, 1})
       end
 
     end

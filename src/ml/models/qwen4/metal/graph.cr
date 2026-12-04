@@ -40,6 +40,9 @@ require "./ple"
         @control : ML::MetalBuffer
         @bytes : StaticArray(Int32, 3)
         @stride : Int64
+        @group_offset : Int64
+        @group_capacity : Int64
+        @group_count = 0
 
         def initialize(@weights : MappedWeights, @pread : Bool, slots : Int32)
           @top_k = @weights.moe.top_k
@@ -47,9 +50,11 @@ require "./ple"
           first = @weights.moe.weight_infos(@weights.gguf, 0)
           @bytes = StaticArray[first[2], first[3], first[4]].map { |info| (info.data_bytes // @experts).to_i32 }
           @stride = @top_k.to_i64 * sizeof(UInt32) * slots
+          @group_offset = @stride * 3
+          @group_capacity = slots >= 16 && !@pread ? @stride * EXPERT_GROUP_DESCRIPTOR_WORDS : 0_i64
           @arena = ML::MetalBuffer.new(@bytes.sum.to_i64 * Math.min(@experts, @top_k * slots))
           @control = begin
-            ML::MetalBuffer.new(@stride * 3)
+            ML::MetalBuffer.new(@group_offset + @group_capacity)
           rescue ex
             @arena.release
             raise ex
@@ -59,6 +64,12 @@ require "./ple"
         def route(*, compact : Bool = false) : Moe::Route
           Moe::Route.new(View.new(@control, compact ? @stride * 2 : 0_i64, @stride),
             View.new(@control, @stride, @stride))
+        end
+
+        def grouped_descriptors : {View, Int32}?
+          return if @group_count == 0
+          {View.new(@control, @group_offset,
+            @group_count.to_i64 * EXPERT_GROUP_DESCRIPTOR_WORDS * sizeof(UInt32)), @group_count}
         end
 
         def close : Nil
@@ -75,6 +86,11 @@ require "./ple"
           shared_down = @weights.tensor_view(infos[7])
 
           ids = compact_ids(slots)
+          if slots >= 16 && !@pread
+            build_grouped_descriptors(slots, ids.size)
+          else
+            @group_count = 0
+          end
           up_offset = @bytes[0].to_i64 * ids.size
           down_offset = up_offset + @bytes[1].to_i64 * ids.size
           # Large mmap batches copy into three disjoint arena ranges. The
@@ -98,6 +114,37 @@ require "./ple"
             down = pack_tensor(infos[4], ids, @bytes[2], down_offset)
           end
           {Moe::Weights.new(router, shared_router, gate.not_nil!, up.not_nil!, down, shared_gate, shared_up, shared_down), ids.size}
+        end
+
+        private def build_grouped_descriptors(slots : Int32, experts : Int32) : Nil
+          routes = slots * @top_k
+          ids = Slice.new((@control.contents.as(UInt8*) + @stride * 2).as(UInt32*), routes)
+          descriptors = [] of UInt32
+          buckets = Array(Array(UInt32)).new(experts) { [] of UInt32 }
+          ids.each_with_index do |id, route|
+            raise IO::Error.new("Invalid compact Qwen4 expert ID") if id >= experts
+            buckets[id] << route.to_u32
+          end
+          buckets.each_with_index do |matching, expert|
+            first = 0
+            while first < matching.size
+              count = Math.min(EXPERT_GROUP_MAX_ROUTES, matching.size - first)
+              descriptors << expert.to_u32
+              descriptors << count.to_u32
+              count.times do |index|
+                descriptors << matching[first + index]
+              end
+              (EXPERT_GROUP_MAX_ROUTES - count).times { descriptors << 0_u32 }
+              first += count
+            end
+          end
+          unless descriptors.size % EXPERT_GROUP_DESCRIPTOR_WORDS == 0 &&
+                 descriptors.size.to_i64 * sizeof(UInt32) <= @group_capacity
+            raise IO::Error.new("Grouped Qwen4 descriptors do not partition the routes")
+          end
+          destination = @control.contents.as(UInt32*) + @group_offset // sizeof(UInt32)
+          descriptors.each_with_index { |word, index| destination[index] = word }
+          @group_count = descriptors.size // EXPERT_GROUP_DESCRIPTOR_WORDS
         end
 
         private def compact_ids(slots : Int32) : Array(UInt32)
@@ -221,8 +268,15 @@ require "./ple"
             @weights.encode { |encoder| encode_layer(encoder, layer, index, position, slots, staging) }
             bound, experts = staging.pack(index, slots)
             @weights.encode do |encoder|
-              @weights.moe.encode(encoder, bound, @activation.mixed, @block, @scratch, slots,
-                compact_route: staging.route(compact: true), compact_experts: experts)
+              route = staging.route(compact: true)
+              if groups = staging.grouped_descriptors
+                @weights.moe.encode(encoder, bound, @activation.mixed, @block, @scratch, slots,
+                  compact_route: route, compact_experts: experts,
+                  compact_groups: groups[0], compact_group_count: groups[1])
+              else
+                @weights.moe.encode(encoder, bound, @activation.mixed, @block, @scratch, slots,
+                  compact_route: route, compact_experts: experts)
+              end
               streams, temporary = layer_views(index)
               combine(encoder, temporary, streams, slots)
             end
