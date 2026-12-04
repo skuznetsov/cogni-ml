@@ -18,6 +18,8 @@ require "../greedy_head"
       private LAYER = 40
       private MAX_CONTEXT = 2_056
       private MAX_PREFILL_BATCH = 64
+      # Keep Q5_K EH matrix projection batches within the currently qualified width.
+      private MAX_EH_PROJECTION_ROWS = 64
 
       private INPUT_SOURCE = {{ read_file("#{__DIR__}/../../../../metal/kernels/qwen4/mtp_input.metal") }}
 
@@ -122,14 +124,50 @@ require "../greedy_head"
 
         result = nil
         begin
+          token_count = tokens.size.to_i32
+          target_rows = Array(Float32).new(tokens.size * STREAM_WIDTH)
+          embedding_rows = Array(Float32).new(tokens.size * HIDDEN)
           tokens.each_with_index do |token, index|
             unless token.in?(0...@vocab) && previous_target_rows[index].size == STREAM_WIDTH
               raise ArgumentError.new("Qwen4 MTP token or target residual has an invalid shape")
             end
-            scored = score_last && index == tokens.size - 1
-            result = advance_row(token, previous_target_rows[index], scored)
-            @position += 1
+            target_rows.concat(previous_target_rows[index])
+            embedding = @weights.row("token_embd.weight", token)
+            unless embedding.size == HIDDEN
+              raise ArgumentError.new("Qwen4 MTP token embedding has an invalid shape")
+            end
+            embedding_rows.concat(embedding)
           end
+
+          @target_input.write(target_rows)
+          @embedding_input.write(embedding_rows)
+
+          @weights.encode do |encoder|
+            layer = LayerWeights.new(@weights, encoder)
+            encode_rms(encoder, View.new(@embedding_input), layer.vector("nextn.enorm.weight"),
+              View.new(@embedding_norm), HIDDEN, token_count)
+            encode_rms(encoder, View.new(@target_input), layer.vector("nextn.hnorm.weight"),
+              View.new(@hidden_norm), STREAM_WIDTH, token_count)
+            encode_prepare_eh_input(encoder, token_count)
+            encode_eh_projection(encoder, layer, token_count)
+
+            @mixing.encode_pre_batch(encoder, layer, "hc_attn", View.new(@streams), View.new(@mixed),
+              View.new(@inject), View.new(@mhc_workspace), token_count)
+            if score_last
+              @attention.encode_batch(encoder, layer, View.new(@mixed), View.new(@block),
+                View.new(@attention_workspace), @position, token_count)
+              @mixing.encode_combine(encoder, View.new(@streams), View.new(@block), View.new(@inject),
+                View.new(@streams), token_count)
+              encode_ffn_and_head(encoder, layer, token_count - 1)
+            else
+              # This one-block draft consumes the target residual on every row.
+              # Unscored rows contribute only through their attention cache.
+              @attention.encode_cache_batch(encoder, layer, View.new(@mixed),
+                View.new(@attention_workspace), @position, token_count)
+            end
+          end
+          result = @greedy_head.read(0) if score_last
+          @position += token_count
         rescue ex
           @failed = true
           raise ex
@@ -145,52 +183,40 @@ require "../greedy_head"
         release_buffers
       end
 
-      private def advance_row(token : Int32, target_row : Array(Float32), score : Bool) : Int32?
-        embedding = @weights.row("token_embd.weight", token)
-        @target_input.write(target_row)
-        @embedding_input.write(embedding)
-
-        @weights.encode do |encoder|
-          layer = LayerWeights.new(@weights, encoder)
-          encode_rms(encoder, View.new(@embedding_input), layer.vector("nextn.enorm.weight"),
-            View.new(@embedding_norm), HIDDEN)
-          encode_rms(encoder, View.new(@target_input), layer.vector("nextn.hnorm.weight"),
-            View.new(@hidden_norm), STREAM_WIDTH)
-          encode_prepare_eh_input(encoder)
-          layer.project("nextn.eh_proj.weight", View.new(@eh_input), View.new(@streams),
-            HIDDEN * 2, HIDDEN, STREAMS)
-
-          @mixing.encode_pre(encoder, layer, "hc_attn", View.new(@streams), View.new(@mixed),
-            View.new(@inject), View.new(@mhc_workspace))
-          @attention.encode(encoder, layer, View.new(@mixed), View.new(@block),
-            View.new(@attention_workspace), @position)
-          @mixing.encode_combine(encoder, View.new(@streams), View.new(@block), View.new(@inject), View.new(@streams))
-
-          if score
-            encode_ffn_and_head(encoder, layer)
-          end
+      private def encode_eh_projection(encoder : ML::Metal::ComputeEncoder, layer : LayerWeights,
+                                       tokens : Int32) : Nil
+        total_rows = tokens * STREAMS
+        offset = 0
+        while offset < total_rows
+          rows = Math.min(MAX_EH_PROJECTION_ROWS, total_rows - offset)
+          layer.project("nextn.eh_proj.weight", row_view(View.new(@eh_input), offset, HIDDEN * 2, rows),
+            row_view(View.new(@streams), offset, HIDDEN, rows), HIDDEN * 2, HIDDEN, rows)
+          offset += rows
         end
-
-        @greedy_head.read(0) if score
       end
 
-      private def encode_ffn_and_head(encoder : ML::Metal::ComputeEncoder, layer : LayerWeights) : Nil
-        @mixing.encode_pre(encoder, layer, "hc_ffn", View.new(@streams), View.new(@mixed),
-          View.new(@inject), View.new(@mhc_workspace))
+      private def encode_ffn_and_head(encoder : ML::Metal::ComputeEncoder, layer : LayerWeights,
+                                      row : Int32) : Nil
+        streams = row_view(View.new(@streams), row, STREAM_WIDTH)
+        mixed = row_view(View.new(@mixed), row, HIDDEN)
+        inject = row_view(View.new(@inject), row, STREAMS)
+        block = row_view(View.new(@block), row, HIDDEN)
 
-        @moe.encode(encoder, @expert_weights, View.new(@mixed), View.new(@block), View.new(@moe_workspace), 1)
+        @mixing.encode_pre(encoder, layer, "hc_ffn", streams, mixed, inject, View.new(@mhc_workspace))
 
-        @mixing.encode_combine(encoder, View.new(@streams), View.new(@block), View.new(@inject), View.new(@streams))
-        @mixing.encode_pre(encoder, layer, "nextn.hc_head", View.new(@streams), View.new(@head_mixed),
+        @moe.encode(encoder, @expert_weights, mixed, block, View.new(@moe_workspace), 1)
+
+        @mixing.encode_combine(encoder, streams, block, inject, streams)
+        @mixing.encode_pre(encoder, layer, "nextn.hc_head", streams, View.new(@head_mixed),
           View.new(@head_inject), View.new(@mhc_workspace), merged: false)
         @greedy_head.encode(encoder, @output_weights, View.new(@head_mixed), 1)
       end
 
       private def encode_rms(encoder : ML::Metal::ComputeEncoder, input : View, gamma : View,
-                             output : View, width : Int32) : Nil
-        bytes = width.to_i64 * sizeof(Float32)
+                             output : View, width : Int32, tokens : Int32) : Nil
+        bytes = width.to_i64 * tokens * sizeof(Float32)
         input.validate!(bytes, "MTP RMSNorm input")
-        gamma.validate!(bytes, "MTP RMSNorm gamma")
+        gamma.validate!(width.to_i64 * sizeof(Float32), "MTP RMSNorm gamma")
         output.validate!(bytes, "MTP RMSNorm output")
         encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen4_mtp_rms_norm", INPUT_SOURCE))
         encoder.set_buffer(input.buffer, 0, offset: input.offset)
@@ -198,15 +224,20 @@ require "../greedy_head"
         encoder.set_buffer(output.buffer, 2, ML::Metal::BufferAccess::Write, offset: output.offset)
         encoder.set_value(width.to_u32, 3)
         encoder.set_value(@epsilon, 4)
-        encoder.dispatch_threadgroups({1, 1, 1}, {256, 1, 1})
+        encoder.dispatch_threadgroups({1, tokens, 1}, {256, 1, 1})
       end
 
-      private def encode_prepare_eh_input(encoder : ML::Metal::ComputeEncoder) : Nil
+      private def encode_prepare_eh_input(encoder : ML::Metal::ComputeEncoder, tokens : Int32) : Nil
         encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen4_mtp_prepare_eh_input", INPUT_SOURCE))
         encoder.set_buffer(@embedding_norm, 0)
         encoder.set_buffer(@hidden_norm, 1)
         encoder.set_buffer(@eh_input, 2, ML::Metal::BufferAccess::Write)
-        encoder.dispatch_1d(STREAMS * HIDDEN * 2)
+        encoder.dispatch_1d(tokens * STREAMS * HIDDEN * 2)
+      end
+
+      private def row_view(view : View, row : Int32, width : Int32, rows : Int32 = 1) : View
+        stride = width.to_i64 * sizeof(Float32)
+        View.new(view.buffer, view.offset + stride * row, stride * rows)
       end
 
       private def attention_config(gguf : ML::GGUF::GGUFFile) : ML::GGUF::Qwen4::AttentionConfig
@@ -270,17 +301,17 @@ require "../greedy_head"
 
       private def allocate_buffers
         {
-          allocate(STREAM_WIDTH * sizeof(Float32), false),
-          allocate(HIDDEN * sizeof(Float32), false),
-          allocate(STREAM_WIDTH * sizeof(Float32), true),
-          allocate(HIDDEN * sizeof(Float32), true),
-          allocate(STREAMS * HIDDEN * 2 * sizeof(Float32), true),
-          allocate(STREAM_WIDTH * sizeof(Float32), true),
-          allocate(HIDDEN * sizeof(Float32), true),
-          allocate(STREAMS * sizeof(Float32), true),
-          allocate(HIDDEN * sizeof(Float32), true),
-          allocate(@mixing.workspace_bytes, true),
-          allocate(@attention.workspace_bytes, true),
+          allocate(STREAM_WIDTH.to_i64 * @prefill_batch * sizeof(Float32), false),
+          allocate(HIDDEN.to_i64 * @prefill_batch * sizeof(Float32), false),
+          allocate(STREAM_WIDTH.to_i64 * @prefill_batch * sizeof(Float32), true),
+          allocate(HIDDEN.to_i64 * @prefill_batch * sizeof(Float32), true),
+          allocate(STREAMS.to_i64 * HIDDEN * 2 * @prefill_batch * sizeof(Float32), true),
+          allocate(STREAM_WIDTH.to_i64 * @prefill_batch * sizeof(Float32), true),
+          allocate(HIDDEN.to_i64 * @prefill_batch * sizeof(Float32), true),
+          allocate(STREAMS.to_i64 * @prefill_batch * sizeof(Float32), true),
+          allocate(HIDDEN.to_i64 * @prefill_batch * sizeof(Float32), true),
+          allocate(@mixing.workspace_bytes(@prefill_batch), true),
+          allocate(@attention.workspace_bytes(@prefill_batch), true),
           allocate(@moe.workspace_bytes(1), true),
           allocate(HIDDEN * sizeof(Float32), true),
           allocate(STREAMS * sizeof(Float32), true),

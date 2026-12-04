@@ -136,6 +136,14 @@ require "../../../core/buffer"
         end
       end
 
+      # Seed K/V and index pools for rows whose attention output is unused.
+      def encode_cache_batch(encoder : ML::Metal::ComputeEncoder, weights, input : View,
+                             workspace : View, position : Int32, tokens : Int32) : Nil
+        encode_rows(encoder, weights, input, nil, workspace, position, tokens) do |suffix, from, to, in_dim, out_dim|
+          weights.project(suffix, from, to, in_dim, out_dim, tokens)
+        end
+      end
+
       def discard_last(position : Int32) : Nil
         unless @count >= 2 && @last_position == position
           raise IO::Error.new("Invalid Qwen4 attention verification position")
@@ -147,7 +155,7 @@ require "../../../core/buffer"
         # The next write completing that pool rebuilds it from the live rows.
       end
 
-      private def encode_rows(encoder : ML::Metal::ComputeEncoder, weights, input : View, output : View,
+      private def encode_rows(encoder : ML::Metal::ComputeEncoder, weights, input : View, output : View?,
                               workspace : View, position : Int32, tokens : Int32, &) : Nil
         ensure_open!
         validate_position!(position)
@@ -155,12 +163,11 @@ require "../../../core/buffer"
           raise ArgumentError.new("Qwen4 Metal attention batch exceeds the available positions")
         end
         input_bytes = checked_bytes(tokens, @config.n_embd, "Qwen4 attention input")
-        output_bytes = input_bytes
         input.validate!(input_bytes, "attention input")
-        output.validate!(output_bytes, "attention output")
+        output.try &.validate!(input_bytes, "attention output")
         layout = tokens == 1 ? @workspace : workspace_layout(tokens)
         workspace.validate!(layout.bytes, "attention workspace")
-        validate_io_views!(input, output, workspace, input_bytes, output_bytes, layout.bytes)
+        validate_io_views!(input, output, workspace, input_bytes, layout.bytes)
         layout_views = workspace_views(workspace, layout)
 
         q_norm = weights.vector("attn_q_norm.weight")
@@ -173,31 +180,40 @@ require "../../../core/buffer"
           {index_q_norm, @config.index_head_dim, "index Q norm"},
           {index_k_norm, @config.index_head_dim, "index K norm"},
         }.each do |view, width, label|
-          validate_vector!(view, width, label, workspace, output, output_bytes, layout.bytes)
+          validate_vector!(view, width, label, workspace, output, input_bytes, layout.bytes)
         end
 
-        yield "attn_q.weight", input, layout_views[:q_and_gate], @config.n_embd, @q_gate_width
+        yield "attn_q.weight", input, layout_views[:q_and_gate], @config.n_embd, @q_gate_width if output
         yield "attn_k.weight", input, layout_views[:raw_key], @config.n_embd, @kv_width
         yield "attn_v.weight", input, layout_views[:raw_value], @config.n_embd, @kv_width
-        yield "indexer.q_proj.weight", input, layout_views[:raw_index_query], @config.n_embd, @index_width
+        yield "indexer.q_proj.weight", input, layout_views[:raw_index_query], @config.n_embd, @index_width if output
         yield "indexer.k_proj.weight", input, layout_views[:raw_index_key], @config.n_embd, @config.index_head_dim
 
         # The last dense row has at most top_pool_count completed groups.
         # The first row after that limit must see the native sparse selector.
-        dense_rows = flash_shape? ? Math.min(tokens, Math.max(0, @config.indexer_top_k + @config.compress_ratio - 1 - @count)) : 0
-        if dense_rows > 0
-          encode_prepare(encoder, layout_views, q_norm, k_norm, index_q_norm, position, dense_rows, false)
-          dense_rows.times do |row|
+        dense_limit = @config.indexer_top_k + @config.compress_ratio - 1
+        prepared_rows = if output.nil?
+                          tokens
+                        elsif flash_shape?
+                          Math.min(tokens, Math.max(0, dense_limit - @count))
+                        else
+                          0
+                        end
+        if prepared_rows > 0
+          encode_prepare(encoder, layout_views, q_norm, k_norm, index_q_norm, position, prepared_rows, false,
+            prepare_query: !output.nil?)
+          prepared_rows.times do |row|
             slot = @count + row
             @positions[slot] = position + row
             encode_completed_pool(encoder, layout_views, index_k_norm, slot + 1)
           end
-          encode_dense_context(encoder, layout_views, dense_rows)
-          @count += dense_rows
-          @last_position = position + (dense_rows - 1)
+          encode_dense_context(encoder, layout_views, prepared_rows) if output
+          @count += prepared_rows
+          @last_position = position + (prepared_rows - 1)
         end
+        return unless output
 
-        (dense_rows...tokens).each do |row|
+        (prepared_rows...tokens).each do |row|
           views = layout_views.merge({
             q_and_gate:      row_view(layout_views[:q_and_gate], row, @q_gate_width),
             raw_key:         row_view(layout_views[:raw_key], row, @kv_width),
@@ -314,24 +330,24 @@ require "../../../core/buffer"
         }
       end
 
-      private def validate_io_views!(input : View, output : View, workspace : View,
-                                     input_bytes : Int64, output_bytes : Int64, workspace_bytes : Int64) : Nil
-        unless input.buffer != @cache && output.buffer != @cache && workspace.buffer != @cache
+      private def validate_io_views!(input : View, output : View?, workspace : View,
+                                     row_bytes : Int64, workspace_bytes : Int64) : Nil
+        if input.buffer == @cache || output.try(&.buffer) == @cache || workspace.buffer == @cache
           raise ArgumentError.new("Qwen4 Metal attention cache must be disjoint from caller views")
         end
-        if input.overlaps?(input_bytes, output, output_bytes) ||
-           input.overlaps?(input_bytes, workspace, workspace_bytes) ||
-           output.overlaps?(output_bytes, workspace, workspace_bytes)
+        if input.overlaps?(row_bytes, workspace, workspace_bytes) ||
+           (output && (input.overlaps?(row_bytes, output, row_bytes) ||
+                       output.overlaps?(row_bytes, workspace, workspace_bytes)))
           raise ArgumentError.new("Qwen4 Metal attention input, output and workspace must be disjoint")
         end
       end
 
       private def validate_vector!(view : View, width : Int32, label : String,
-                                   workspace : View, output : View, output_bytes : Int64, workspace_bytes : Int64) : Nil
+                                   workspace : View, output : View?, output_bytes : Int64, workspace_bytes : Int64) : Nil
         bytes = checked_bytes(1, width, "Qwen4 #{label}")
         view.validate!(bytes, label)
         if view.buffer == @cache || view.overlaps?(bytes, workspace, workspace_bytes) ||
-           view.overlaps?(bytes, output, output_bytes)
+           (output && view.overlaps?(bytes, output, output_bytes))
           raise ArgumentError.new("Qwen4 Metal attention writable views overlap #{label}")
         end
       end
@@ -350,6 +366,8 @@ require "../../../core/buffer"
         position : Int32,
         tokens : Int32,
         prepare_index_query : Bool,
+        *,
+        prepare_query : Bool = true,
       ) : Nil
         encoder.set_pipeline(pipeline("qwen4_qsa_prepare"))
         encoder.set_buffer(views[:q_and_gate].buffer, 0, offset: views[:q_and_gate].offset)
@@ -366,7 +384,8 @@ require "../../../core/buffer"
         encoder.set_buffer(@cache, 11, ML::Metal::BufferAccess::Write, offset: @key_offset + @count.to_i64 * @kv_width * sizeof(Float32))
         encoder.set_buffer(@cache, 12, ML::Metal::BufferAccess::Write, offset: @value_offset + @count.to_i64 * @kv_width * sizeof(Float32))
         encoder.set_buffer(@cache, 13, ML::Metal::BufferAccess::Write, offset: @index_key_offset + @count.to_i64 * @config.index_head_dim * sizeof(Float32))
-        encoder.set_value(@config.n_head.to_u32, 14)
+        query_heads = prepare_query ? @config.n_head : 0
+        encoder.set_value(query_heads.to_u32, 14)
         encoder.set_value(@config.n_head_kv.to_u32, 15)
         index_heads = prepare_index_query ? @config.index_n_head : 0
         encoder.set_value(index_heads.to_u32, 16)
@@ -377,7 +396,7 @@ require "../../../core/buffer"
         encoder.set_value(@config.rope_freq_base, 21)
         encoder.set_value(@config.rms_eps, 22)
         encoder.set_value(@kv_width.to_u32, 23)
-        count = @config.n_head + @config.n_head_kv + index_heads + @kv_width + @config.index_head_dim
+        count = query_heads + @config.n_head_kv + index_heads + @kv_width + @config.index_head_dim
         encoder.dispatch_threadgroups({(count - 1) // SCALAR_THREADS + 1, tokens, 1}, {SCALAR_THREADS, 1, 1})
       end
 

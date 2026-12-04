@@ -800,3 +800,33 @@ down path alone took 13.31–16.19 s in that comparison. An isolated
 FP32 MMA Q4_K probe using actual width-32 route IDs and synthetic
 weights ranged from neutral to faster than grouped4, with its largest
 gain on the most concentrated expert distribution.
+
+### Batched native MTP draft
+
+The single MTP block encodes one command buffer per prefill chunk. Each
+draft row consumes the corresponding target residual, so unscored rows
+populate only the attention K/V and index-key caches. Completed pools are
+built at their original positions. During decode, a two-row catch-up
+shares one command buffer and evaluates the draft FFN and greedy head for
+the final row.
+
+On a 2,050-token prompt at width 32, batching reduces the draft prefill
+from 2,050 command buffers to 65. The attention regression fixture
+exercises cache-only seeding on both sides of the sparse cutoff and
+verifies exact sparse continuation after replacing a rejected proposal's
+pooled index key.
+
+On the 64 GiB M2 Max, batching alone reduced first-output time from
+26.48–26.55 s to 25.79–25.87 s in the 2,050-token case. In an interleaved
+1,024-token A/B/B/A trial, cache-only seeding then reduced the time
+inside the draft prefill calls from 217 to 146 ms (arm medians). The
+full first-output times overlapped. The final graph reproduced all six
+ordinary greedy IDs after the 2,050-token prompt and finished at target
+position 2,055. Its peak tracked allocation was 19.35 GiB, 10.4 MiB
+above the original scalar-draft MTP arm.
+
+In a single paired Crystal code run, generation of the 63 tokens after
+the first output took 2.09 s with ordinary greedy and 1.57 s with MTP
+(30.2 and 40.1 tok/s). All 64 IDs agreed. Single-token generation,
+stopping after two outputs, and resuming the greedy decoder also matched
+the ordinary greedy output.

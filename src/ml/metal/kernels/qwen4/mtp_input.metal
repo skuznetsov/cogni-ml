@@ -11,11 +11,15 @@ kernel void qwen4_mtp_rms_norm(
     device float* output [[buffer(2)]],
     constant uint& width [[buffer(3)]],
     constant float& epsilon [[buffer(4)]],
-    uint lane [[thread_index_in_threadgroup]]) {
+    uint lane [[thread_index_in_threadgroup]],
+    uint3 group_position [[threadgroup_position_in_grid]]) {
+    const uint row = group_position.y;
+    device const float* row_input = input + row * width;
+    device float* row_output = output + row * width;
     threadgroup float partial[QWEN4_MTP_NORM_THREADS];
     float sum = 0.0f;
     for (uint i = lane; i < width; i += QWEN4_MTP_NORM_THREADS) {
-        const float value = input[i];
+        const float value = row_input[i];
         sum += value * value;
     }
     partial[lane] = sum;
@@ -26,7 +30,7 @@ kernel void qwen4_mtp_rms_norm(
     }
     const float inverse = rsqrt(partial[0] / float(width) + epsilon);
     for (uint i = lane; i < width; i += QWEN4_MTP_NORM_THREADS) {
-        output[i] = input[i] * inverse * gamma[i];
+        row_output[i] = row_input[i] * inverse * gamma[i];
     }
 }
 
@@ -37,10 +41,13 @@ kernel void qwen4_mtp_prepare_eh_input(
     uint index [[thread_position_in_grid]]) {
     const uint width = 2048u;
     const uint row_width = width * 2u;
-    const uint stream = index / row_width;
-    const uint column = index - stream * row_width;
+    const uint token_width = 4u * row_width;
+    const uint token = index / token_width;
+    const uint within_token = index - token * token_width;
+    const uint stream = within_token / row_width;
+    const uint column = within_token - stream * row_width;
     if (stream >= 4u) return;
     output[index] = column < width
-        ? embedding_norm[column]
-        : hidden_norm[stream * width + column - width];
+        ? embedding_norm[token * width + column]
+        : hidden_norm[token * 4u * width + stream * width + column - width];
 }

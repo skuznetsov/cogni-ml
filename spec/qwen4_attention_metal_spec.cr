@@ -347,13 +347,20 @@ end
     workspace : ML::MetalBuffer,
     position : Int32,
     tokens : Int32,
+    *,
+    cache_only : Bool = false,
   ) : Nil
     command = ML::Metal::CommandBuffer.new
     encoder = ML::Metal::ComputeEncoder.new(command)
     begin
       weights.bind_encoder(encoder)
-      block.encode_batch(encoder, weights, Qwen4AttentionView.new(input), Qwen4AttentionView.new(output),
-        Qwen4AttentionView.new(workspace), position, tokens)
+      if cache_only
+        block.encode_cache_batch(encoder, weights, Qwen4AttentionView.new(input),
+          Qwen4AttentionView.new(workspace), position, tokens)
+      else
+        block.encode_batch(encoder, weights, Qwen4AttentionView.new(input), Qwen4AttentionView.new(output),
+          Qwen4AttentionView.new(workspace), position, tokens)
+      end
     ensure
       encoder.end_encoding
     end
@@ -380,7 +387,7 @@ end
     prefix_positions : Array(Int32),
     batch_inputs : Array(Array(Float32)),
     batch_position : Int32,
-    *, rejected_row : Array(Float32)? = nil,
+    *, rejected_row : Array(Float32)? = nil, cache_only_prefix : Bool = false,
   ) : Tuple(Array(Array(Float32)), Array(Array(Float32)))
     block = Qwen4MetalAttention.new(config, 20)
     buffers = [] of ML::MetalBuffer
@@ -391,13 +398,32 @@ end
       scalar_workspace = ML::MetalBuffer.new(block.workspace_bytes, ML::StorageMode::Private)
       buffers.concat({scalar_input, scalar_output, scalar_workspace})
 
-      # Establish the cache by the public per-token production path. The same
-      # prefix is fed through the CPU reference to construct its state.
+      # The CPU reference always consumes the entire prefix.
       prefix_inputs.each_with_index do |input, index|
         ML::GGUF::Qwen4::Attention.forward(cpu_weights, config, state, input, prefix_positions[index])
-        scalar_input.write(input)
-        qwen4_attention_metal_step(block, metal_weights, scalar_input, scalar_output,
-          scalar_workspace, prefix_positions[index])
+        unless cache_only_prefix
+          scalar_input.write(input)
+          qwen4_attention_metal_step(block, metal_weights, scalar_input, scalar_output,
+            scalar_workspace, prefix_positions[index])
+        end
+      end
+
+      if cache_only_prefix
+        # Start the batched seed inside an unfinished pool and complete it
+        # across dispatches. The prefix's other RoPE positions have gaps.
+        scalar_prefix_size = prefix_inputs.size - 2
+        prefix_inputs.each_with_index do |input, index|
+          break if index >= scalar_prefix_size
+          scalar_input.write(input)
+          qwen4_attention_metal_batch_step(block, metal_weights, scalar_input, scalar_output,
+            scalar_workspace, prefix_positions[index], 1, cache_only: true)
+        end
+        tail = prefix_inputs[scalar_prefix_size..]
+        tail_input = ML::MetalBuffer.from_array(tail.flatten)
+        tail_workspace = ML::MetalBuffer.new(block.workspace_bytes(tail.size), ML::StorageMode::Private)
+        buffers.concat({tail_input, tail_workspace})
+        qwen4_attention_metal_batch_step(block, metal_weights, tail_input, scalar_output,
+          tail_workspace, prefix_positions[scalar_prefix_size], tail.size, cache_only: true)
       end
 
       if rejected_row
@@ -488,6 +514,16 @@ end
       _, restored = qwen4_attention_run_qsa_batch(config, cpu_weights, metal_weights.not_nil!,
         sparse_prefix, sparse_positions, short_batch, 51, rejected_row: rejected_row)
       restored.should eq(clean)
+
+      # Cache-only seeding must produce an identical sparse continuation,
+      # including the replacement of a pool completed by a rejected proposal.
+      _, seeded = qwen4_attention_run_qsa_batch(config, cpu_weights, metal_weights.not_nil!,
+        sparse_prefix, sparse_positions, short_batch, 51, rejected_row: rejected_row, cache_only_prefix: true)
+      seeded.should eq(clean)
+
+      _, seeded_past_cutoff = qwen4_attention_run_qsa_batch(config, cpu_weights, metal_weights.not_nil!,
+        sparse_prefix + [short_batch.first], sparse_positions + [51], short_batch[1..], 52, cache_only_prefix: true)
+      seeded_past_cutoff.should eq(clean[1..])
       true
     ensure
       metal_weights.try &.close
