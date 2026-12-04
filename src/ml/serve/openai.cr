@@ -8,8 +8,13 @@ module ML::Serve::OpenAI
   MAX_BODY_BYTES = 8 * 1024 * 1024
   MAX_STOP_BYTES = 256
 
-  record Message, role : String, content : String | Array(String)
   record ToolCall, name : String, arguments : String
+  record ToolDefinition, name : String, description : String, parameters : JSON::Any
+  record Message,
+    role : String,
+    content : String | Array(String),
+    tool_calls : Array(ToolCall)? = nil,
+    tool_name : String? = nil
   alias Input = String | Array(Int32) | Array(Message)
   record Options, max_tokens : Int32? = nil,
     temperature : Float64 = 0.0,
@@ -17,7 +22,8 @@ module ML::Serve::OpenAI
     seed : Int64? = nil,
     stop : Array(String) = [] of String,
     reasoning_effort : String? = nil,
-    allow_tool_calls : Bool = true
+    allow_tool_calls : Bool = true,
+    tool_definitions : Array(ToolDefinition)? = nil
   record Result, prompt_tokens : Int32, completion_tokens : Int32, finish_reason : String,
     cached_tokens : Int32? = nil,
     tool_calls : Array(ToolCall)? = nil
@@ -37,6 +43,10 @@ module ML::Serve::OpenAI
 
   abstract class Backend
     abstract def prepare(input : Input, options : Options) : Generation
+
+    def native_tools? : Bool
+      false
+    end
   end
 
   private enum CompletionKind
@@ -456,6 +466,8 @@ module ML::Serve::OpenAI
                 parse_prompt(object["prompt"]?)
               end
 
+      tool_definitions = parse_tool_definitions(object["tools"]?, kind)
+      tool_choice = parse_tool_choice(object["tool_choice"]?, kind)
       parse_unsupported_options(object, kind)
       stream = optional_bool(object, "stream", false)
       include_usage = parse_stream_options(object, stream)
@@ -466,10 +478,21 @@ module ML::Serve::OpenAI
       stop = parse_stop(object["stop"]?)
       reasoning_effort = optional_string(object, "reasoning_effort")
       allow_tool_calls = kind == CompletionKind::Chat &&
-                         object["tool_choice"]?.try(&.as_s?) != "none" &&
+                         tool_choice != "none" &&
                          object["function_call"]?.try(&.as_s?) != "none"
 
-      options = Options.new(max_tokens, temperature, top_p, seed, stop, reasoning_effort, allow_tool_calls: allow_tool_calls)
+      if kind == CompletionKind::Chat && @backend.native_tools?
+        has_structured_history = input.as?(Array(Message)).try do |messages|
+          messages.any? { |message| message.tool_calls.try(&.any?) || message.role == "tool" }
+        end || false
+        if tool_definitions.nil? && (tool_choice == "auto" || has_structured_history)
+          tool_definitions = [] of ToolDefinition
+        end
+      end
+
+      options = Options.new(max_tokens, temperature, top_p, seed, stop, reasoning_effort,
+        allow_tool_calls: allow_tool_calls,
+        tool_definitions: tool_definitions)
       ParsedRequest.new(kind, input, options, stream, include_usage)
     end
 
@@ -478,18 +501,190 @@ module ML::Serve::OpenAI
       messages = messages_value.as_a? || invalid("Messages must be an array.", "messages", "invalid_type")
       invalid("At least one message is required.", "messages", "empty_array") if messages.empty?
 
-      parsed = messages.map_with_index do |message, index|
+      parsed = [] of Message
+      pending_calls = {} of String => String
+      seen_call_ids = {} of String => Bool
+      completed_calls = {} of String => Bool
+
+      messages.each_with_index do |message, index|
         object = message.as_h? || invalid("Each message must be an object.", "messages[#{index}]", "invalid_type")
         role_value = object["role"]? || invalid("Each message must have a role.", "messages[#{index}].role", "missing_required_parameter")
         role = role_value.as_s? || invalid("Message role must be a string.", "messages[#{index}].role", "invalid_type")
-        unless {"system", "developer", "user", "assistant"}.includes?(role)
+        supported_roles = @backend.native_tools? ? {"system", "developer", "user", "assistant", "tool"} : {"system", "developer", "user", "assistant"}
+        unless supported_roles.includes?(role)
           invalid("Message role is not supported.", "messages[#{index}].role", "unsupported_value")
         end
-        content_value = object["content"]? || invalid("Message content is required.", "messages[#{index}].content", "missing_required_parameter")
-        content = parse_message_content(content_value, index)
-        Message.new(role, content)
+        if !pending_calls.empty? && role != "tool"
+          invalid("Assistant tool calls must be followed immediately by their tool results.", "messages[#{index}].role", "invalid_value")
+        end
+
+        if role == "tool"
+          reject_unknown_fields(object, ["role", "content", "tool_call_id", "name"], "messages[#{index}]")
+          id_value = object["tool_call_id"]? || invalid("Tool results require tool_call_id.", "messages[#{index}].tool_call_id", "missing_required_parameter")
+          id = id_value.as_s? || invalid("tool_call_id must be a string.", "messages[#{index}].tool_call_id", "invalid_type")
+          invalid("tool_call_id cannot be empty.", "messages[#{index}].tool_call_id", "invalid_value") if id.empty?
+          unless pending_calls.has_key?(id)
+            code = completed_calls.has_key?(id) ? "duplicate_parameter" : "invalid_value"
+            invalid("Tool result does not match an earlier unresolved tool call.", "messages[#{index}].tool_call_id", code)
+          end
+          expected_name = pending_calls[id]
+          if explicit_name = object["name"]?
+            name = explicit_name.as_s? || invalid("Tool result name must be a string.", "messages[#{index}].name", "invalid_type")
+            invalid("Tool result name does not match the referenced call.", "messages[#{index}].name", "invalid_value") unless name == expected_name
+          end
+          content_value = object["content"]? || invalid("Tool results require text content.", "messages[#{index}].content", "missing_required_parameter")
+          content = content_value.as_s? || invalid("Tool result content must be text.", "messages[#{index}].content", "invalid_type")
+          pending_calls.delete(id)
+          completed_calls[id] = true
+          parsed << Message.new(role, content, tool_name: expected_name)
+          next
+        end
+
+        tool_calls = nil.as(Array(ToolCall)?)
+        if value = object["tool_calls"]?
+          unless value.raw.nil?
+            invalid("Structured tool history is not supported by this model endpoint.", "messages[#{index}].tool_calls", "unsupported_value") unless @backend.native_tools?
+            invalid("Only assistant messages may contain tool_calls.", "messages[#{index}].tool_calls", "unsupported_value") unless role == "assistant"
+            reject_unknown_fields(object, ["role", "content", "tool_calls"], "messages[#{index}]")
+            tool_calls = parse_assistant_tool_calls(value, index, pending_calls, seen_call_ids)
+          end
+        end
+
+        content_value = object["content"]?
+        has_calls = tool_calls.try(&.any?) || false
+        content = if content_value.nil? || content_value.raw.nil?
+                    invalid("Message content is required unless the assistant has tool calls.", "messages[#{index}].content", "missing_required_parameter") unless role == "assistant" && has_calls
+                    ""
+                  else
+                    parse_message_content(content_value, index)
+                  end
+        parsed << Message.new(role, content, tool_calls)
+      end
+
+      unless pending_calls.empty?
+        invalid("Every assistant tool call must have a matching tool result.", "messages", "invalid_value")
       end
       parsed
+    end
+
+    private def parse_assistant_tool_calls(value : JSON::Any, index : Int32, pending_calls : Hash(String, String), seen_call_ids : Hash(String, Bool)) : Array(ToolCall)
+      calls = value.as_a? || invalid("tool_calls must be an array.", "messages[#{index}].tool_calls", "invalid_type")
+      parsed = [] of ToolCall
+      calls.each_with_index do |call_value, call_index|
+        prefix = "messages[#{index}].tool_calls[#{call_index}]"
+        call = call_value.as_h? || invalid("Each tool call must be an object.", prefix, "invalid_type")
+        reject_unknown_fields(call, ["id", "type", "function"], prefix)
+        id_value = call["id"]? || invalid("Tool calls require an id.", "#{prefix}.id", "missing_required_parameter")
+        id = id_value.as_s? || invalid("Tool call id must be a string.", "#{prefix}.id", "invalid_type")
+        invalid("Tool call id cannot be empty.", "#{prefix}.id", "invalid_value") if id.empty?
+        invalid("Tool call ids must be unique in the request.", "#{prefix}.id", "duplicate_parameter") if seen_call_ids.has_key?(id)
+        seen_call_ids[id] = true
+
+        type_value = call["type"]? || invalid("Tool calls require type=function.", "#{prefix}.type", "missing_required_parameter")
+        type = type_value.as_s? || invalid("Tool call type must be a string.", "#{prefix}.type", "invalid_type")
+        invalid("Only function tool calls are supported.", "#{prefix}.type", "unsupported_value") unless type == "function"
+
+        function_value = call["function"]? || invalid("Tool calls require a function object.", "#{prefix}.function", "missing_required_parameter")
+        function = function_value.as_h? || invalid("Tool call function must be an object.", "#{prefix}.function", "invalid_type")
+        reject_unknown_fields(function, ["name", "arguments"], "#{prefix}.function")
+        name_value = function["name"]? || invalid("Tool calls require a function name.", "#{prefix}.function.name", "missing_required_parameter")
+        name = name_value.as_s? || invalid("Function name must be a string.", "#{prefix}.function.name", "invalid_type")
+        invalid("Function name must use 1-64 letters, digits, underscores, or hyphens.", "#{prefix}.function.name", "invalid_value") unless valid_tool_name?(name)
+        arguments_value = function["arguments"]? || invalid("Tool calls require function arguments.", "#{prefix}.function.arguments", "missing_required_parameter")
+        arguments = arguments_value.as_s? || invalid("Function arguments must be a JSON string.", "#{prefix}.function.arguments", "invalid_type")
+        parsed_arguments = begin
+          JSON.parse(arguments)
+        rescue ex : JSON::ParseException
+          invalid("Function arguments must contain valid JSON.", "#{prefix}.function.arguments", "invalid_value")
+        end
+        invalid("Function arguments must be a JSON object.", "#{prefix}.function.arguments", "invalid_value") unless parsed_arguments.as_h?
+
+        pending_calls[id] = name
+        parsed << ToolCall.new(name, arguments)
+      end
+      parsed
+    end
+
+    private def parse_tool_definitions(value : JSON::Any?, kind : CompletionKind) : Array(ToolDefinition)?
+      return nil unless value && !value.raw.nil?
+
+      tools = value.as_a? || invalid("Tools must be an array.", "tools", "invalid_type")
+      if tools.empty?
+        return [] of ToolDefinition if kind == CompletionKind::Chat && @backend.native_tools?
+        return nil
+      end
+      invalid("Tool definitions are not supported by this model endpoint.", "tools", "unsupported_value") unless kind == CompletionKind::Chat && @backend.native_tools?
+
+      parsed = [] of ToolDefinition
+      names = {} of String => Bool
+      tools.each_with_index do |tool_value, index|
+        prefix = "tools[#{index}]"
+        tool = tool_value.as_h? || invalid("Each tool definition must be an object.", prefix, "invalid_type")
+        reject_unknown_fields(tool, ["type", "function"], prefix)
+        type_value = tool["type"]? || invalid("Tool definitions require type=function.", "#{prefix}.type", "missing_required_parameter")
+        type = type_value.as_s? || invalid("Tool definition type must be a string.", "#{prefix}.type", "invalid_type")
+        invalid("Only function tools are supported.", "#{prefix}.type", "unsupported_value") unless type == "function"
+
+        function_value = tool["function"]? || invalid("Function tools require a function object.", "#{prefix}.function", "missing_required_parameter")
+        function = function_value.as_h? || invalid("Function definition must be an object.", "#{prefix}.function", "invalid_type")
+        reject_unknown_fields(function, ["name", "description", "parameters", "strict"], "#{prefix}.function")
+        name_value = function["name"]? || invalid("Function definitions require a name.", "#{prefix}.function.name", "missing_required_parameter")
+        name = name_value.as_s? || invalid("Function name must be a string.", "#{prefix}.function.name", "invalid_type")
+        invalid("Function name must use 1-64 letters, digits, underscores, or hyphens.", "#{prefix}.function.name", "invalid_value") unless valid_tool_name?(name)
+        invalid("Function names must be unique.", "#{prefix}.function.name", "duplicate_parameter") if names.has_key?(name)
+        names[name] = true
+
+        description = if description_value = function["description"]?
+                        description_value.as_s? || invalid("Function description must be a string.", "#{prefix}.function.description", "invalid_type")
+                      else
+                        ""
+                      end
+        parameters = if parameters_value = function["parameters"]?
+                       parameters_value
+                     else
+                       JSON::Any.new({} of String => JSON::Any)
+                     end
+        invalid("Function parameters must be a JSON Schema object.", "#{prefix}.function.parameters", "invalid_type") unless parameters.as_h?
+        if function.has_key?("strict") && optional_bool(function, "strict", false)
+          invalid("Strict schema-constrained generation is not supported.", "#{prefix}.function.strict", "unsupported_value")
+        end
+
+        parsed << ToolDefinition.new(name, description, parameters)
+      end
+      parsed
+    end
+
+    private def parse_tool_choice(value : JSON::Any?, kind : CompletionKind) : String?
+      return nil unless value && !value.raw.nil?
+
+      if kind == CompletionKind::Chat && @backend.native_tools?
+        choice = value.as_s? || invalid("tool_choice must be a string.", "tool_choice", "invalid_type")
+        invalid("Only tool_choice=auto or tool_choice=none is supported.", "tool_choice", "unsupported_value") unless {"auto", "none"}.includes?(choice)
+        return choice
+      end
+
+      unless value.as_s? == "none"
+        invalid("Only tool_choice=none is supported.", "tool_choice", "unsupported_value")
+      end
+      "none"
+    end
+
+    private def reject_unknown_fields(object : Hash(String, JSON::Any), allowed : Array(String), prefix : String) : Nil
+      object.each_key do |key|
+        unless allowed.includes?(key)
+          invalid("Unsupported field.", "#{prefix}.#{key}", "unsupported_value")
+        end
+      end
+    end
+
+    private def valid_tool_name?(name : String) : Bool
+      return false unless name.bytesize.in?(1..64)
+      name.each_byte.all? do |byte|
+        (byte >= 'a'.ord && byte <= 'z'.ord) ||
+          (byte >= 'A'.ord && byte <= 'Z'.ord) ||
+          (byte >= '0'.ord && byte <= '9'.ord) ||
+          byte == '_'.ord || byte == '-'.ord
+      end
     end
 
     private def parse_message_content(value : JSON::Any, index : Int32) : String | Array(String)
@@ -622,17 +817,9 @@ module ML::Serve::OpenAI
     end
 
     private def parse_unsupported_options(object : Hash(String, JSON::Any), kind : CompletionKind) : Nil
-      if value = object["tools"]?
-        unless value.raw.nil?
-          tools = value.as_a? || invalid("Tools must be an array.", "tools", "invalid_type")
-          invalid("Tool definitions are not supported by this model endpoint.", "tools", "unsupported_value") unless tools.empty?
-        end
-      end
-
-      if value = object["tool_choice"]?
-        unless value.raw.nil? || value.as_s? == "none"
-          invalid("Only tool_choice=none is supported.", "tool_choice", "unsupported_value")
-        end
+      if kind == CompletionKind::Chat && @backend.native_tools?
+        value = object["parallel_tool_calls"]?
+        invalid("parallel_tool_calls is not supported.", "parallel_tool_calls", "unsupported_value") if value && !value.raw.nil?
       end
 
       if value = object["functions"]?

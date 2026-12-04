@@ -16,12 +16,13 @@ module ML::Serve
     @text_token : Int32?
     @invoke_token : Int32?
     @end_token : Int32?
-    @tool_json : IO::Memory?
+    @tool_frame : NamedTuple(recipient: String, json: IO::Memory)?
     @visible = true
     @frame_start = true
-    @assistant_header = false
+    @recipient : String?
 
-    def initialize(@tokenizer : GGUF::Inkling2Tokenizer, *, @allow_tool_calls : Bool)
+    def initialize(@tokenizer : GGUF::Inkling2Tokenizer, *, @allow_tool_calls : Bool,
+                   @allowed_tool_names : Array(String)? = nil)
       @barriers = CHAT_BARRIERS.to_a.compact_map { |piece| @tokenizer.control_token_id(piece) }
       @model_token = @tokenizer.control_token_id("<|message_model|>")
       @text_token = @tokenizer.control_token_id("<|content_text|>")
@@ -30,37 +31,41 @@ module ML::Serve
     end
 
     def piece(id : Int32) : String
-      after_assistant_header = @assistant_header
-      @assistant_header = @frame_start && id == @model_token
+      recipient = @recipient
+      @recipient = @frame_start && id == @model_token && @allow_tool_calls ? "" : nil
       @frame_start = id == @end_token
       barrier = @barriers.includes?(id)
-      if tool_json = @tool_json
+      if frame = @tool_frame
         if id == @end_token
-          record_tool_call(tool_json.to_s)
+          record_tool_call(frame[:json].to_s, frame[:recipient])
         elsif !barrier && id != @text_token
           fragment = @tokenizer.decode_single(id)
           if fragment.empty?
-            @tool_json = nil
+            @tool_frame = nil
           else
-            tool_json << fragment
+            frame[:json] << fragment
           end
           return ""
         end
-        @tool_json = nil
+        @tool_frame = nil
       end
 
       if id == @text_token
         @visible = true
       elsif barrier
         @visible = false
-        if @allow_tool_calls && after_assistant_header && id == @invoke_token
-          @tool_json = IO::Memory.new
+        if recipient && id == @invoke_token
+          @tool_frame = {recipient: recipient, json: IO::Memory.new}
         end
+      elsif recipient
+        fragment = @tokenizer.decode_single(id)
+        candidate = recipient + fragment
+        @recipient = candidate if !fragment.empty? && TOOL_NAME.matches?(candidate)
       end
       @visible ? @tokenizer.decode_single(id) : ""
     end
 
-    private def record_tool_call(frame : String) : Nil
+    private def record_tool_call(frame : String, recipient : String) : Nil
       return unless frame.valid_encoding?
 
       name = nil
@@ -78,9 +83,11 @@ module ML::Serve
           return
         end
       end
-      if name && arguments && TOOL_NAME.matches?(name) && parser.kind.eof?
-        @tool_calls << OpenAI::ToolCall.new(name, arguments)
-      end
+      return unless name && arguments && TOOL_NAME.matches?(name) && parser.kind.eof?
+      return unless recipient.empty? || recipient == name
+      return if (allowed = @allowed_tool_names) && !allowed.includes?(name)
+
+      @tool_calls << OpenAI::ToolCall.new(name, arguments)
     rescue JSON::ParseException
       nil
     end

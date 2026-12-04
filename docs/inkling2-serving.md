@@ -107,14 +107,13 @@ chunk, optionally sends a usage chunk, and terminates with
 has an empty `choices` array. Non-streaming responses always
 include usage.
 
-Chat messages accept the roles `system`, `developer`,
-`user`, and `assistant`. Content may be a string or a
-non-empty array of text parts shaped as
-`{"type":"text","text":"..."}`. System and developer content use
-the model template system-message path. Tool-role messages and other roles are
-not accepted. Image, audio, and other multimodal message parts are not
-supported. The server emits one choice and handles one generation at a time;
-concurrent HTTP requests wait for the active generation.
+Chat messages accept `system`, `developer`, `user`, and `assistant`, plus
+`tool` for [native function results](#native-function-calls). Regular message
+content may be a string or a non-empty array of text parts shaped as
+`{"type":"text","text":"..."}`. System and developer content use the
+model template system-message path. Native tool results use string content.
+The server emits one choice and handles one generation at a time. Concurrent
+HTTP requests wait for the active generation.
 
 For chat requests, the tokenizer accepts
 `reasoning_effort` values `none`,
@@ -155,71 +154,71 @@ frequency penalties and JSON-schema response formats are unsupported;
 
 ## Native function calls
 
-Inkling 2 can produce a native assistant function-call frame. The caller may
-describe its available functions and argument schema in a system or developer
-message, but the request API does not accept OpenAI `tools` or
-`functions` definitions and does not enforce a supplied schema. For
-example, pass a function contract as ordinary developer-message text:
+Send OpenAI function definitions in `tools` on `/v1/chat/completions`.
+The server uses the function catalog and tool-result frames in the pinned
+Inkling 2 Mini chat template. When the model emits a call, keep the assistant
+message and append one `role: "tool"` result per call, with its original
+`tool_call_id`. The server resolves the function name from that ID when
+rendering each result.
 
-```json
-{
-  "role": "developer",
-  "content": "Available function: read_file. Arguments follow this JSON Schema: {\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"path\"],\"additionalProperties\":false}. When needed, emit one native function call named read_file with an args object that follows this schema."
-}
-```
+```python
+import json
+from openai import OpenAI
 
-Send that message with the user request in `messages`. The model
-must still choose to emit a valid native call; the endpoint does not validate
-the schema. The accepted call frame is a closed assistant frame whose body is
-an `invoke_tool_json` object with a function `name` and
-object-valued `args`. The server exposes a valid frame using the
-usual Chat Completions response shape:
-
-```json
-{
-  "choices": [{
-    "index": 0,
-    "message": {
-      "role": "assistant",
-      "content": null,
-      "tool_calls": [{
-        "id": "call_chatcmpl-example_0",
-        "type": "function",
-        "function": {
-          "name": "read_file",
-          "arguments": "{\"path\":\"README.md\",\"limit\":20}"
-        }
-      }]
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="local")
+tools = [{
+    "type": "function",
+    "function": {
+        "name": "read_note",
+        "description": "Return the text of a named release note.",
+        "parameters": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+            "additionalProperties": False,
+        },
     },
-    "finish_reason": "tool_calls"
-  }]
-}
+}]
+history = [{"role": "user", "content": "Read the 'current' release note and report its code."}]
+options = dict(model="inkling-2-mini", tools=tools, tool_choice="auto",
+               reasoning_effort="low", temperature=0.6, top_p=0.95, seed=17,
+               max_completion_tokens=384)
+
+reply = client.chat.completions.create(messages=history, **options).choices[0]
+if reply.finish_reason == "tool_calls":
+    history.append(reply.message.model_dump(
+        include={"role", "content", "tool_calls"}, exclude_none=True
+    ))
+    for call in reply.message.tool_calls:
+        args = json.loads(call.function.arguments)
+        if call.function.name != "read_note" or args != {"name": "current"}:
+            raise ValueError("Unexpected tool or arguments")
+        history.append({
+            "role": "tool", "tool_call_id": call.id, "content": "Release code: TERN-4826",
+        })
+    reply = client.chat.completions.create(messages=history, **options).choices[0]
+print(reply.message.content)
 ```
 
-Function names must contain 1–64 ASCII letters, digits, underscores, or
-hyphens. Arguments are returned as a JSON object encoded in the
-`function.arguments` string. The server does not execute functions:
-the client must validate arguments against its own schema and dispatch the
-call. With streaming, the server sends the complete indexed
-`delta.tool_calls` array in one event, then a finish-reason event
-with `tool_calls`. The argument string arrives in full.
-`tool_choice` and `function_call` only accept
-`"none"`, which suppresses structured calls. Standard tool-call
-history and the `tool` message role are outside the request
-contract. After dispatching a validated call, send a new request with the
-result as ordinary text in an accepted
-role such as `user` or `developer`.
+`tool_choice` accepts `auto` and `none`. The default is `auto` when you
+send `tools`. With `none`, prior tool results remain part of the history
+and the server suppresses new calls. Function names use 1–64 ASCII letters,
+digits, underscores, or hyphens. A tool call contains an object serialized
+as a string in `function.arguments`. The server checks the call frame and
+the advertised function name. The client validates argument schemas and
+permissions and executes the tool. Required or named selection,
+`parallel_tool_calls`, and grammar-constrained `strict: true` are unsupported.
 
-[`Handler#parse_messages`](../src/ml/serve/openai.cr#L476)
-admits the four documented roles, and
-[`Handler#parse_unsupported_options`](../src/ml/serve/openai.cr#L624) rejects
-non-empty API tool definitions.
-[`Inkling2ChatOutput#piece`](../src/ml/serve/inkling2_chat_output.cr#L32)
-and [`#record_tool_call`](../src/ml/serve/inkling2_chat_output.cr#L63)
-recognize a completed native frame.
-[`Inkling2Generation#run`](../src/ml/serve/inkling2.cr#L61) returns the call
-with the `tool_calls` finish reason. The handler serializes it in
-[`write_tool_calls`](../src/ml/serve/openai.cr#L320).
+With streaming, text arrives in `delta.content`. The complete indexed
+`delta.tool_calls` array arrives in one event before the `tool_calls` finish
+reason. Reuse the ID from that event when submitting the result.
+Prompt-described calls remain supported for older requests that omit `tools`
+and `tool_choice`.
+
+The function catalog is at the start of the rendered prompt. Stable
+definitions, tool order, and initial messages preserve the matching prefix
+between requests. When moving a harness to structured tools, build its sealed
+prefix snapshot from the new rendered token IDs.
 
 ## KV layouts and defaults
 

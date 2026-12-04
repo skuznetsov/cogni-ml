@@ -16,6 +16,10 @@ module ML::Serve
       @tokenizer = GGUF::Inkling2Tokenizer.from_gguf(@engine.weights.gguf)
     end
 
+    def native_tools? : Bool
+      true
+    end
+
     def prepare(input : OpenAI::Input, options : OpenAI::Options) : OpenAI::Generation
       chat = input.is_a?(Array(OpenAI::Message))
       ids = case input
@@ -24,7 +28,7 @@ module ML::Serve
             when Array(Int32)
               input
             else
-              chat_ids(input, options.reasoning_effort)
+              chat_ids(input, options)
             end
       param = chat ? "messages" : "prompt"
       raise OpenAI::RequestError.new("The prompt must contain at least one token", param: param) if ids.empty?
@@ -43,11 +47,20 @@ module ML::Serve
       Inkling2Generation.new(@engine, @tokenizer, ids, limit, options, chat)
     end
 
-    private def chat_ids(messages : Array(OpenAI::Message), effort : String?) : Array(Int32)
+    private def chat_ids(messages : Array(OpenAI::Message), options : OpenAI::Options) : Array(Int32)
       unless @tokenizer.chat_template_supported?
         raise OpenAI::RequestError.new("This checkpoint has no supported Inkling 2 chat template", param: "messages")
       end
-      @tokenizer.encode_chat(messages.map { |message| {message.role, message.content} }, reasoning_effort: effort)
+      history = messages.map do |message|
+        calls = message.tool_calls.try &.map { |call| GGUF::Inkling2Tokenizer::ChatToolCall.new(call.name, JSON.parse(call.arguments)) }
+        GGUF::Inkling2Tokenizer::ChatMessage.new(message.role, message.content, calls, message.tool_name)
+      end
+      if options.allow_tool_calls
+        tools = options.tool_definitions.try &.map do |tool|
+          GGUF::Inkling2Tokenizer::ChatTool.new(tool.name, tool.description, tool.parameters)
+        end
+      end
+      @tokenizer.encode_chat(history, reasoning_effort: options.reasoning_effort, tools: tools)
     rescue ex : ArgumentError
       raise OpenAI::RequestError.new(ex.message || "Invalid reasoning effort", param: "reasoning_effort")
     end
@@ -60,7 +73,10 @@ module ML::Serve
 
     def run(&emit : String -> Nil) : OpenAI::Result
       dspark = @engine.dspark? && @options.temperature.zero? && @limit >= GGUF::Inkling2GreedyDecode::MIN_DSPARK_COMPLETION
-      chat_output = Inkling2ChatOutput.new(@tokenizer, allow_tool_calls: @options.allow_tool_calls) if @chat
+      if @chat
+        chat_output = Inkling2ChatOutput.new(@tokenizer, allow_tool_calls: @options.allow_tool_calls,
+          allowed_tool_names: @options.tool_definitions.try(&.map(&.name)))
+      end
       output = TextOutput.new(@options.stop, &emit)
       consume = ->(id : Int32) do
         output.append(chat_output ? chat_output.piece(id) : @tokenizer.decode_single(id))

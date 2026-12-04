@@ -35,6 +35,12 @@ private class OpenAISpecBackend < ML::Serve::OpenAI::Backend
   end
 end
 
+private class OpenAISpecNativeBackend < OpenAISpecBackend
+  def native_tools? : Bool
+    true
+  end
+end
+
 private def with_openai_server(backend : ML::Serve::OpenAI::Backend, api_key : String? = nil, model : String = "inkling-local", &block : URI ->)
   server = HTTP::Server.new([ML::Serve::OpenAI::Handler.new(backend, model, api_key)])
   address = server.bind_unused_port
@@ -232,6 +238,131 @@ describe ML::Serve::OpenAI::Handler do
       usage["usage"]["completion_tokens"].as_i.should eq(7)
       usage["usage"]["prompt_tokens_details"]["cached_tokens"].as_i.should eq(2)
       events.last.should eq("[DONE]")
+    end
+  end
+
+  it "accepts structured native tool catalogs and matched historical call results" do
+    backend = OpenAISpecNativeBackend.new
+    with_openai_server(backend) do |uri|
+      body = {
+        "model"      => "inkling-local",
+        "tool_choice" => "auto",
+        "tools"      => [
+          {
+            "type"     => "function",
+            "function" => {
+              "name"        => "read_current",
+              "description" => "Read a text file.",
+              "parameters"  => {"type" => "object", "properties" => {"path" => {"type" => "string"}}},
+            },
+          },
+        ],
+        "messages"   => [
+          {"role" => "user", "content" => "Read notes."},
+          {
+            "role"       => "assistant",
+            "tool_calls" => [
+              {
+                "id"       => "call-old",
+                "type"     => "function",
+                "function" => {"name" => "read_old", "arguments" => %({"path":"notes.txt"})},
+              },
+              {
+                "id"       => "call-new",
+                "type"     => "function",
+                "function" => {"name" => "lookup", "arguments" => %({"z":1,"a":2})},
+              },
+            ],
+          },
+          {"role" => "tool", "tool_call_id" => "call-new", "content" => "New result."},
+          {"role" => "tool", "tool_call_id" => "call-old", "name" => "read_old", "content" => "Prior file text."},
+        ],
+      }.to_json
+      response = openai_request(uri, "POST", "/v1/chat/completions", body, json_headers)
+      response.status_code.should eq(200)
+      JSON.parse(response.body)["choices"][0]["message"]["content"].as_s.should eq("Hello")
+
+      captured = backend.last_input.as(Array(ML::Serve::OpenAI::Message))
+      captured.size.should eq(4)
+      captured[1].role.should eq("assistant")
+      captured[1].content.should eq("")
+      calls = captured[1].tool_calls.not_nil!
+      calls.map(&.name).should eq(["read_old", "lookup"])
+      calls.map(&.arguments).should eq([%({"path":"notes.txt"}), %({"z":1,"a":2})])
+      captured[2].role.should eq("tool")
+      captured[2].tool_name.should eq("lookup")
+      captured[2].content.should eq("New result.")
+      captured[3].tool_name.should eq("read_old")
+      captured[3].content.should eq("Prior file text.")
+
+      options = backend.last_options.not_nil!
+      options.allow_tool_calls.should be_true
+      definitions = options.tool_definitions.not_nil!
+      definitions.size.should eq(1)
+      definitions[0].name.should eq("read_current")
+      definitions[0].description.should eq("Read a text file.")
+      definitions[0].parameters["type"].as_s.should eq("object")
+      backend.prepare_count.should eq(1)
+    end
+  end
+
+  it "rejects invalid structured tool history and unsupported native selection semantics before prepare" do
+    backend = OpenAISpecNativeBackend.new
+    with_openai_server(backend) do |uri|
+      prefix = %({"model":"inkling-local","tools":[],"tool_choice":"auto","messages":)
+      invalid_messages = [
+        %([{"role":"user","content":"Hi"},{"role":"tool","tool_call_id":"missing","content":"orphan"}]),
+        %([{"role":"user","content":"Hi"},{"role":"assistant","tool_calls":[{"id":"same","type":"function","function":{"name":"read_file","arguments":"{}"}},{"id":"same","type":"function","function":{"name":"read_file","arguments":"{}"}}]},{"role":"tool","tool_call_id":"same","content":"duplicate"}]),
+        %([{"role":"user","content":"Hi"},{"role":"assistant","tool_calls":[{"id":"unfinished","type":"function","function":{"name":"read_file","arguments":"{}"}}]}]),
+        %([{"role":"user","content":"Hi"},{"role":"assistant","tool_calls":[{"id":"mismatch","type":"function","function":{"name":"read_file","arguments":"{}"}}]},{"role":"tool","tool_call_id":"mismatch","name":"other","content":"result"}]),
+        %([{"role":"user","content":"Hi"},{"role":"assistant","tool_calls":[{"id":"bad-args","type":"function","function":{"name":"read_file","arguments":"[]"}}]},{"role":"tool","tool_call_id":"bad-args","content":"result"}]),
+        %([{"role":"user","content":"Hi"},{"role":"assistant","tool_calls":[{"id":"interleaved","type":"function","function":{"name":"read_file","arguments":"{}"}}]},{"role":"user","content":"another turn"},{"role":"tool","tool_call_id":"interleaved","content":"result"}]),
+        %([{"role":"user","content":"Hi"},{"role":"assistant","tool_calls":[{"id":"duplicate-result","type":"function","function":{"name":"read_file","arguments":"{}"}}]},{"role":"tool","tool_call_id":"duplicate-result","content":"first"},{"role":"tool","tool_call_id":"duplicate-result","content":"second"}]),
+        %([{"role":"user","content":"Hi"},{"role":"assistant","tool_calls":[{"id":"bad-name","type":"function","function":{"name":"read file","arguments":"{}"}}]},{"role":"tool","tool_call_id":"bad-name","content":"result"}]),
+      ]
+      invalid_messages.each do |messages|
+        response = openai_request(uri, "POST", "/v1/chat/completions", prefix + messages + "}", json_headers)
+        response.status_code.should eq(400)
+      end
+
+      unsupported = [
+        %({"model":"inkling-local","tools":[],"tool_choice":"required","messages":[{"role":"user","content":"Hi"}]}),
+        %({"model":"inkling-local","tools":[{"type":"function","function":{"name":"read_file","strict":true,"parameters":{"type":"object"}}}],"messages":[{"role":"user","content":"Hi"}]}),
+        %({"model":"inkling-local","tools":[{"type":"function","function":{"name":"read file","parameters":{"type":"object"}}}],"messages":[{"role":"user","content":"Hi"}]}),
+        %({"model":"inkling-local","tools":[],"parallel_tool_calls":false,"messages":[{"role":"user","content":"Hi"}]}),
+      ]
+      unsupported.each do |request_body|
+        response = openai_request(uri, "POST", "/v1/chat/completions", request_body, json_headers)
+        response.status_code.should eq(400)
+      end
+      backend.prepare_count.should eq(0)
+    end
+  end
+
+  it "keeps omitted and explicitly empty native catalogs distinct while preserving legacy function_call none" do
+    native_backend = OpenAISpecNativeBackend.new
+    with_openai_server(native_backend) do |uri|
+      base = {"model" => "inkling-local", "messages" => [{"role" => "user", "content" => "Hi"}]}
+      omitted = openai_request(uri, "POST", "/v1/chat/completions", base.to_json, json_headers)
+      omitted.status_code.should eq(200)
+      native_backend.last_options.not_nil!.allow_tool_calls.should be_true
+      native_backend.last_options.not_nil!.tool_definitions.should be_nil
+
+      empty = openai_request(uri, "POST", "/v1/chat/completions", base.merge({"tools" => [] of String}).to_json, json_headers)
+      empty.status_code.should eq(200)
+      native_backend.last_options.not_nil!.tool_definitions.should eq([] of ML::Serve::OpenAI::ToolDefinition)
+
+      auto_empty = openai_request(uri, "POST", "/v1/chat/completions", base.merge({"tool_choice" => "auto"}).to_json, json_headers)
+      auto_empty.status_code.should eq(200)
+      native_backend.last_options.not_nil!.tool_definitions.should eq([] of ML::Serve::OpenAI::ToolDefinition)
+    end
+
+    generic_backend = OpenAISpecBackend.new
+    with_openai_server(generic_backend) do |uri|
+      body = {"model" => "inkling-local", "messages" => [{"role" => "user", "content" => "Hi"}], "function_call" => "none"}.to_json
+      response = openai_request(uri, "POST", "/v1/chat/completions", body, json_headers)
+      response.status_code.should eq(200)
+      generic_backend.last_options.not_nil!.allow_tool_calls.should be_false
     end
   end
 

@@ -1,4 +1,5 @@
 require "digest/sha256"
+require "json"
 require "../../formats/gguf/reader"
 require "../../gguf/gpt2_bpe"
 
@@ -14,8 +15,13 @@ module ML::GGUF
     PAD_TOKEN_ID      = 199999
 
     # A changed template must be reviewed before it can use the native
-    # text-message renderer.
+    # chat renderer.
     SUPPORTED_CHAT_TEMPLATE_SHA256 = "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc"
+
+    record ChatTool, name : String, description : String, parameters : JSON::Any
+    record ChatToolCall, name : String, arguments : JSON::Any
+    record ChatMessage, role : String, content : String | Array(String),
+      tool_calls : Array(ChatToolCall)? = nil, tool_name : String? = nil
 
     private THINKING_EFFORT = {
       "none" => "0", "minimal" => "0.1", "low" => "0.2", "medium" => "0.7",
@@ -169,9 +175,14 @@ module ML::GGUF
         "<|message_user|><|content_text|>#{text}<|end_message|>"
     end
 
-    # Encode the pinned text-only chat template. Keep the control IDs
-    # separate from literal message text, even if the text names a delimiter.
     def encode_chat(messages : Enumerable(Tuple(String, T)), *, reasoning_effort : String? = nil) : Array(Int32) forall T
+      encode_chat(messages.map { |role, content| ChatMessage.new(role, content) }, reasoning_effort: reasoning_effort)
+    end
+
+    # Keep control IDs separate from literal text, including tool output and
+    # function metadata that might contain a delimiter spelling.
+    def encode_chat(messages : Array(ChatMessage), *, reasoning_effort : String? = nil,
+                    tools : Array(ChatTool)? = nil) : Array(Int32)
       unless chat_template_supported?
         raise ArgumentError.new("unsupported Inkling 2 chat template")
       end
@@ -184,23 +195,44 @@ module ML::GGUF
       text = @token_to_id["<|content_text|>"]
       ending = @token_to_id["<|end_message|>"]
       effort_emitted = false
+      if tools && !tools.empty?
+        ids << system
+        encode_text_fragment("tool_declare", ids)
+        ids << @token_to_id["<|content_xml|>"]
+        encode_text_fragment(render_tools(tools), ids)
+        ids << ending
+      end
 
-      messages.each do |role, content|
-        header = case role
+      messages.each do |message|
+        header = case message.role
                  when "system", "developer" then system
                  when "user"                then user
                  when "assistant"           then model
+                 when "tool"                then @token_to_id["<|message_tool|>"]
                  else
-                   raise ArgumentError.new("unsupported Inkling 2 chat role #{role.inspect}")
+                   raise ArgumentError.new("unsupported Inkling 2 chat role #{message.role.inspect}")
                  end
         if !effort_emitted && header != system
           encode_text_message(system, text, ending, "Thinking effort level: #{level}", ids)
           effort_emitted = true
         end
+        content = message.content
+        calls = message.tool_calls
         if content.is_a?(String)
-          encode_text_message(header, text, ending, content, ids)
+          unless content.empty? && calls && !calls.empty?
+            encode_text_message(header, text, ending, content, ids, name: message.tool_name)
+          end
         else
-          content.each { |part| encode_text_message(header, text, ending, part, ids) }
+          content.each { |part| encode_text_message(header, text, ending, part, ids, name: message.tool_name) }
+        end
+        if calls
+          calls.each do |call|
+            ids << model
+            encode_text_fragment(call.name, ids)
+            ids << @token_to_id["<|content_invoke_tool_json|>"]
+            encode_text_fragment(render_call(call), ids)
+            ids << ending
+          end
         end
         ids << @eos_id if header == model
       end
@@ -208,8 +240,49 @@ module ML::GGUF
       ids
     end
 
-    private def encode_text_message(header : Int32, text : Int32, ending : Int32, content : String, ids : Array(Int32)) : Nil
-      ids << header << text
+    private def render_tools(tools : Array(ChatTool)) : String
+      JSON.build do |json|
+        json.array do
+          tools.each do |tool|
+            json.object do
+              json.field "description", tool.description
+              json.field "name", tool.name
+              json.field("parameters") { write_sorted_json(tool.parameters, json) }
+              json.field "type", "function"
+            end
+          end
+        end
+      end
+    end
+
+    private def render_call(call : ChatToolCall) : String
+      JSON.build do |json|
+        json.object do
+          json.field "name", call.name
+          json.field "args" do
+            args = call.arguments.as_h
+            json.object { args.keys.sort.each { |name| json.field name, args[name] } }
+          end
+        end
+      end
+    end
+
+    private def write_sorted_json(value : JSON::Any, json : JSON::Builder) : Nil
+      case raw = value.raw
+      when Hash
+        json.object { raw.keys.sort.each { |key| json.field(key) { write_sorted_json(raw[key], json) } } }
+      when Array
+        json.array { raw.each { |item| write_sorted_json(item, json) } }
+      else
+        value.to_json(json)
+      end
+    end
+
+    private def encode_text_message(header : Int32, text : Int32, ending : Int32, content : String,
+                                    ids : Array(Int32), *, name : String? = nil) : Nil
+      ids << header
+      encode_text_fragment(name, ids) if name
+      ids << text
       encode_text_fragment(content, ids)
       ids << ending
     end

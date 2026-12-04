@@ -40146,6 +40146,14 @@ Refresh after source/toolchain/device/model/workload changes.
   `/opt/mldata_ssd/cogni-ml/inkling-2-mini/inkling2-native-tool-http-20261130.6dVr68ut/REPORT.md`.
   Refresh on changes to model framing, serving serialization or client tool
   parsing. See `docs/inkling2-serving.md` for the request and response scope.
+- Structured `tools` and ID-bound `role: "tool"` results use the release chat
+  template. The renderer matched all 276 IDs in the author's template witness.
+  The archived named `read_file` frame is accepted. A real SDK continuation
+  rejected a mismatched ID and resumed with the bound result. An opt-in
+  Crystal Ball edit and reread reused 1,024 prompt tokens on each of three
+  continuations. Evidence and commands are in
+  `/opt/mldata_ssd/cogni-ml/inkling-2-mini/inkling2-native-tool-history-20261203.SSZchL/REPORT.md`.
+  Refresh after changes to template, transcript, or tool validation.
 
 ## Inkling 2 retained QBit continuation growth
 

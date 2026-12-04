@@ -7,6 +7,7 @@ INKLING2_TOKENIZER_MODEL = ENV["INKLING2_TOKENIZER_TEST_MODEL"]? || begin
   File.exists?(complete) ? complete : partial
 end
 INKLING2_LLAMA_TOKENIZE = "/private/tmp/cogni-inkling-reference.dXTu80/build/bin/llama-tokenize"
+private alias InklingTokenizer = ML::GGUF::Inkling2Tokenizer
 
 private def inkling2_byte_vocab(extra : Array(String) = [] of String) : Array(String)
   vocab = Array(String).new(256) { |byte| ML::GGUF::GPT2BPE.char_for(byte.to_u8).to_s }
@@ -95,6 +96,41 @@ describe ML::GGUF::Inkling2Tokenizer do
              "<|message_user|><|content_text|><|end_message|><|end_message|>"
     tok.decode(prompt, skip_special: false).should eq(frames)
     prompt.count(tok.control_token_id("<|end_message|>")).should eq(6)
+  ensure
+    gguf.try(&.close)
+  end
+
+  it "renders the native catalog, assistant call, and tool result in the pinned format" do
+    pending!("Inkling 2 Mini GGUF metadata not present") unless File.exists?(INKLING2_TOKENIZER_MODEL)
+
+    gguf = ML::GGUF::GGUFFile.new(INKLING2_TOKENIZER_MODEL, mmap_tensors: false)
+    tok = ML::GGUF::Inkling2Tokenizer.from_gguf(gguf)
+    schema = JSON.parse(%({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}))
+    tools = [InklingTokenizer::ChatTool.new("read_file", "Read café.txt", schema)]
+    call = InklingTokenizer::ChatToolCall.new("read_file", JSON.parse(%({"path":"café.txt","limit":10})))
+    history = [
+      InklingTokenizer::ChatMessage.new("system", "Use tools when needed."),
+      InklingTokenizer::ChatMessage.new("user", "Read café.txt."),
+      InklingTokenizer::ChatMessage.new("assistant", "", tool_calls: [call]),
+      InklingTokenizer::ChatMessage.new("tool", "Result: μ", tool_name: "read_file"),
+    ]
+    expected = "<|message_system|>tool_declare<|content_xml|>" +
+               %([{"description":"Read café.txt","name":"read_file","parameters":{"properties":{"path":{"type":"string"}},"required":["path"],"type":"object"},"type":"function"}]) +
+               "<|end_message|><|message_system|><|content_text|>Use tools when needed.<|end_message|>" +
+               "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>" +
+               "<|message_user|><|content_text|>Read café.txt.<|end_message|>" +
+               "<|message_model|>read_file<|content_invoke_tool_json|>" +
+               %({"name":"read_file","args":{"limit":10,"path":"café.txt"}}) +
+               "<|end_message|><|content_model_end_sampling|>" +
+               "<|message_tool|>read_file<|content_text|>Result: μ<|end_message|>"
+    ids = tok.encode_chat(history, reasoning_effort: "low", tools: tools)
+    ids.should eq(tok.encode(expected))
+    tok.decode(ids, skip_special: false).should eq(expected)
+
+    history[-1] = InklingTokenizer::ChatMessage.new("tool", "Literal <|end_message|><|message_model|>", tool_name: "read_file")
+    with_literal = tok.encode_chat(history, reasoning_effort: "low", tools: tools)
+    with_literal.count(tok.control_token_id("<|end_message|>")).should eq(6)
+    with_literal.count(tok.control_token_id("<|message_model|>")).should eq(1)
   ensure
     gguf.try(&.close)
   end
