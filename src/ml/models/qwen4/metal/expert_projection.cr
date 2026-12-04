@@ -4,33 +4,51 @@ require "../../../formats/gguf/reader"
   require "../../../metal/dispatch"
 
   module ML::GGUF::Qwen4::Metal
-    # An IQ4_XS expert tensor in GGUF order [in_dim, out_dim, expert_count].
+    # A quantized expert tensor in GGUF order [in_dim, out_dim, expert_count].
     # Encodes one FP32 projection per selected route into caller-owned buffers.
     struct ExpertProjection
-      record View, buffer : ML::MetalBuffer, offset : Int64 = 0_i64
+      record View, buffer : ML::MetalBuffer, offset : Int64 = 0_i64 do
+        def validate!(bytes : Int64, label : String) : Nil
+          unless buffer.valid? && offset >= 0 && offset % 4 == 0 &&
+                 offset <= buffer.size && bytes >= 0 && bytes <= buffer.size - offset
+            raise ArgumentError.new("Invalid Qwen4 #{label} view")
+          end
+        end
 
-      private WEIGHT_TYPE = TensorType::IQ4_XS
-      private KERNEL = "qwen4_iq4_xs_expert_projection"
-      private SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/iq4_xs_expert_projection.metal") }}
+        # Both ranges must have passed validate! before checking aliasing.
+        def overlaps?(bytes : Int64, other : View, other_bytes : Int64) : Bool
+          buffer == other.buffer && offset < other.offset + other_bytes && other.offset < offset + bytes
+        end
+      end
+      private IQ4_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/iq4_xs_expert_projection.metal") }}
+      private Q4_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/q4_k_expert_projection.metal") }}
       private SIMD_WIDTH = 32
       private OUTPUTS_PER_GROUP = 4
-      private MAX_EXPERTS = 256
-      private MAX_ROUTES_PER_TOKEN = 8
-      private MAX_TOKENS = 128
+      MAX_EXPERTS = 256
+      MAX_ROUTES_PER_TOKEN = 8
+      MAX_TOKENS = 128
 
       @blocks_per_row : Int32
-      @weight_bytes : Int64
+      getter weight_bytes : Int64
+      @kernel : String
+      @source : String
 
-      def initialize(@in_dim : Int32, @out_dim : Int32, @expert_count : Int32)
-        block_elements = WEIGHT_TYPE.block_elements
+      def initialize(@in_dim : Int32, @out_dim : Int32, @expert_count : Int32, *, type : TensorType = :iq4_xs)
+        @kernel, @source = case type
+                  when .iq4_xs? then {"qwen4_iq4_xs_expert_projection", IQ4_SOURCE}
+                  when .q4_k?   then {"qwen4_q4_k_expert_projection", Q4_SOURCE}
+                  else
+                    raise ArgumentError.new("Unsupported Qwen4 expert quantization #{type}")
+                  end
+        block_elements = type.block_elements
         unless @in_dim > 0 && @in_dim % block_elements == 0 && @out_dim > 0 && @expert_count.in?(1..MAX_EXPERTS)
-          raise ArgumentError.new("Invalid Qwen4 IQ4_XS expert tensor dimensions")
+          raise ArgumentError.new("Invalid Qwen4 expert tensor dimensions")
         end
 
         @blocks_per_row = @in_dim // block_elements
-        expert_bytes = @blocks_per_row.to_i64 * WEIGHT_TYPE.block_bytes * @out_dim
+        expert_bytes = @blocks_per_row.to_i64 * type.block_bytes * @out_dim
         if expert_bytes > Int64::MAX // @expert_count
-          raise ArgumentError.new("Qwen4 IQ4_XS expert weights exceed Int64")
+          raise ArgumentError.new("Qwen4 expert weights exceed Int64")
         end
         @weight_bytes = expert_bytes * @expert_count
       end
@@ -44,7 +62,7 @@ require "../../../formats/gguf/reader"
                  expert_ids : View, output : View, tokens : Int32, routes_per_token : Int32,
                  *, input_per_route : Bool = false) : Nil
         unless tokens.in?(1..MAX_TOKENS) && routes_per_token.in?(1..MAX_ROUTES_PER_TOKEN)
-          raise ArgumentError.new("Qwen4 IQ4_XS route count exceeds the dispatch bounds")
+          raise ArgumentError.new("Qwen4 expert route count exceeds the dispatch bounds")
         end
 
         routes = tokens * routes_per_token
@@ -52,22 +70,21 @@ require "../../../formats/gguf/reader"
         input_bytes = input_rows.to_i64 * @in_dim * sizeof(Float32)
         ids_bytes = routes.to_i64 * sizeof(UInt32)
         output_bytes = routes.to_i64 * @out_dim * sizeof(Float32)
-        validate_view!(weights, @weight_bytes, "weights")
-        validate_view!(input, input_bytes, "input")
-        validate_view!(expert_ids, ids_bytes, "expert IDs")
-        validate_view!(output, output_bytes, "output")
+        weights.validate!(@weight_bytes, "expert weights")
+        input.validate!(input_bytes, "expert input")
+        expert_ids.validate!(ids_bytes, "expert IDs")
+        output.validate!(output_bytes, "expert output")
 
         { {weights, @weight_bytes}, {input, input_bytes}, {expert_ids, ids_bytes} }.each do |read_view, read_bytes|
-          if output.buffer == read_view.buffer && output.offset < read_view.offset + read_bytes &&
-             read_view.offset < output.offset + output_bytes
-            raise ArgumentError.new("Qwen4 IQ4_XS output must not overlap a read view")
+          if output.overlaps?(output_bytes, read_view, read_bytes)
+            raise ArgumentError.new("Qwen4 expert output must not overlap a read view")
           end
         end
 
-        pipeline = ML::Metal::PipelineCache.get_or_compile(KERNEL, SOURCE)
+        pipeline = ML::Metal::PipelineCache.get_or_compile(@kernel, @source)
         threads = SIMD_WIDTH * OUTPUTS_PER_GROUP
         unless pipeline.thread_execution_width == SIMD_WIDTH && pipeline.max_total_threads_per_threadgroup >= threads
-          raise "Unsupported Metal SIMD layout for Qwen4 IQ4_XS expert projection"
+          raise "Unsupported Metal SIMD layout for Qwen4 expert projection"
         end
 
         routes_per_input = input_per_route ? 1 : routes_per_token
@@ -82,12 +99,6 @@ require "../../../formats/gguf/reader"
         encoder.dispatch_threadgroups({output_groups, routes, 1}, {threads, 1, 1})
       end
 
-      private def validate_view!(view : View, bytes : Int64, label : String) : Nil
-        unless view.buffer.valid? && view.offset >= 0 && view.offset % 4 == 0 &&
-               view.offset <= view.buffer.size && bytes <= view.buffer.size - view.offset
-          raise ArgumentError.new("Invalid Qwen4 IQ4_XS #{label} view")
-        end
-      end
     end
   end
 {% end %}

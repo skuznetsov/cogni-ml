@@ -5,21 +5,28 @@ require "../src/ml/metal/process_lease"
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   private alias Qwen4Projection = ML::GGUF::Qwen4::Metal::ExpertProjection
 
-  private def qwen4_iq4_xs_experts(in_dim : Int32, out_dim : Int32, experts : Int32) : Bytes
+  private def qwen4_expert_fixture(in_dim : Int32, out_dim : Int32, experts : Int32, type : ML::GGUF::TensorType) : Bytes
     block_count = (in_dim // 256) * out_dim * experts
     random = Random.new(317_u64)
-    packed = Bytes.new(136 * block_count) { random.rand(256).to_u8 }
+    block_bytes = type.block_bytes
+    packed = Bytes.new(block_bytes * block_count) { random.rand(256).to_u8 }
     scales = StaticArray[0x1c00_u16, 0xa000_u16, 0x2480_u16, 0x0000_u16]
     block_count.times do |index|
       scale = scales[index % scales.size]
-      packed[index * 136] = (scale & 0xff).to_u8
-      packed[index * 136 + 1] = (scale >> 8).to_u8
+      offset = index * block_bytes
+      packed[offset] = (scale & 0xff).to_u8
+      packed[offset + 1] = (scale >> 8).to_u8
+      if type.q4_k?
+        minimum = scales[(index + 2) % scales.size]
+        packed[offset + 2] = (minimum & 0xff).to_u8
+        packed[offset + 3] = (minimum >> 8).to_u8
+      end
     end
     packed
   end
 
   private def qwen4_projection_resources(in_dim : Int32, out_dim : Int32, experts : Int32, input_rows : Int32,
-                                         route_ids : Array(UInt32), &)
+                                         route_ids : Array(UInt32), type : ML::GGUF::TensorType = :iq4_xs, &)
     lease = ML::Metal::ProcessLease.acquire
     begin
       unless ML::Metal::Device.init!
@@ -27,7 +34,7 @@ require "../src/ml/metal/process_lease"
         return
       end
 
-      packed = qwen4_iq4_xs_experts(in_dim, out_dim, experts)
+      packed = qwen4_expert_fixture(in_dim, out_dim, experts, type)
       input_values = Array(Float32).new(input_rows * in_dim) { |i| (((31 * i + i // in_dim) % 79) - 39).to_f32 / 41 }
       output_values = Array(Float32).new(route_ids.size * out_dim + 2, -12345.0_f32)
       weights = ML::MetalBuffer.new(packed.size.to_i64 + 8)
@@ -91,6 +98,21 @@ require "../src/ml/metal/process_lease"
       end
     end
 
+    it "matches routed Q4_K down projection including packed minima" do
+      in_dim = 512
+      out_dim = 7
+      experts = 9
+      route_ids = [8_u32, 0_u32, 1_u32, 8_u32, 3_u32, 9_u32]
+      qwen4_projection_resources(in_dim, out_dim, experts, 6, route_ids, :q4_k) do |weights, input, ids, output, packed, input_values|
+        layout = Qwen4Projection.new(in_dim, out_dim, experts, type: :q4_k)
+        qwen4_encode do |encoder|
+          layout.encode(encoder, Qwen4Projection::View.new(weights, 8_i64), Qwen4Projection::View.new(input, 4_i64),
+            Qwen4Projection::View.new(ids, 4_i64), Qwen4Projection::View.new(output, 4_i64), 2, 3, input_per_route: true)
+        end
+        qwen4_assert_projection(output, packed, input_values, route_ids, in_dim, out_dim, experts, 1, :q4_k)
+      end
+    end
+
     it "rejects truncated views, misalignment, and overlapping output before dispatch" do
       qwen4_projection_resources(256, 5, 1, 1, [0_u32]) do |weights, input, ids, output, _, _|
         layout = Qwen4Projection.new(256, 5, 1)
@@ -112,8 +134,9 @@ require "../src/ml/metal/process_lease"
   end
 
   private def qwen4_assert_projection(output : ML::MetalBuffer, packed : Bytes, input : Array(Float32), ids : Array(UInt32),
-                                      in_dim : Int32, out_dim : Int32, experts : Int32, routes_per_input : Int32)
-    weights = ML::GGUF::Dequant.dequantize_iq4_xs(packed, in_dim * out_dim * experts)
+                                      in_dim : Int32, out_dim : Int32, experts : Int32, routes_per_input : Int32,
+                                      type : ML::GGUF::TensorType = :iq4_xs)
+    weights = ML::GGUF::Dequant.dequantize(packed, type, in_dim * out_dim * experts)
     actual = output.read(ids.size * out_dim + 2)
     actual.first.should eq(-12345.0_f32)
     actual.last.should eq(-12345.0_f32)

@@ -1,0 +1,245 @@
+require "./spec_helper"
+require "../src/ml/models/qwen4/metal/moe"
+require "../src/ml/metal/process_lease"
+
+{% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+  private alias Qwen4Moe = ML::GGUF::Qwen4::Metal::Moe
+
+  private def qwen4_moe_rows(weights, input, rows : Int32) : Array(Float64)
+    width = input.size
+    Array(Float64).new(rows) do |row|
+      width.times.sum(0.0) { |channel| weights[row * width + channel].to_f64 * input[channel].to_f64 }
+    end
+  end
+
+  private def qwen4_moe_cpu(input, hidden : Int32, intermediate : Int32, shared : Int32,
+                            experts : Int32, top_k : Int32, &weights : String, Int32? -> Array(Float32))
+    logits = qwen4_moe_rows(weights.call("gate_inp", nil), input, experts)
+    exponentials = logits.map { |logit| Math.exp(logit - logits.max) }
+    probabilities = exponentials.map { |exp| exp / exponentials.sum }
+    ids = (0...experts).to_a.sort_by { |id| {-probabilities[id], id} }.first(top_k)
+    mass = ids.sum { |id| probabilities[id] }
+    routed = Array(Float64).new(hidden, 0.0)
+    ids.each do |id|
+      gate = qwen4_moe_rows(weights.call("gate_exps", id), input, intermediate)
+      up = qwen4_moe_rows(weights.call("up_exps", id), input, intermediate)
+      features = gate.map_with_index { |g, i| up[i] * g / (1.0 + Math.exp(-g)) }
+      down = qwen4_moe_rows(weights.call("down_exps", id), features, hidden)
+      routed.map_with_index! { |acc, i| acc + probabilities[id] * down[i] / mass }
+    end
+    shared_gate = qwen4_moe_rows(weights.call("gate_shexp", nil), input, shared)
+    shared_up = qwen4_moe_rows(weights.call("up_shexp", nil), input, shared)
+    shared_features = shared_gate.map_with_index { |g, i| shared_up[i] * g / (1.0 + Math.exp(-g)) }
+    shared_down = qwen4_moe_rows(weights.call("down_shexp", nil), shared_features, hidden)
+    shared_logit = qwen4_moe_rows(weights.call("gate_inp_shexp", nil), input, 1).first
+    {routed.map_with_index { |acc, i| acc + shared_down[i] / (1.0 + Math.exp(-shared_logit)) }, ids}
+  end
+
+  private def qwen4_moe_packed(type : ML::GGUF::TensorType, elements : Int32, seed : UInt64) : Bytes
+    random = Random.new(seed)
+    blocks = elements // type.block_elements
+    packed = Bytes.new(blocks * type.block_bytes) { random.rand(256).to_u8 }
+    blocks.times do |i|
+      offset = i * type.block_bytes
+      packed[offset] = 0_u8
+      packed[offset + 1] = type.q8_0? ? 0x18_u8 : 0x10_u8
+      if type.q4_k?
+        packed[offset + 2] = 0_u8
+        packed[offset + 3] = 0x0c_u8
+      end
+    end
+    packed
+  end
+
+  private def qwen4_moe_encode(&)
+    command = ML::Metal::CommandBuffer.new
+    encoder = ML::Metal::ComputeEncoder.new(command)
+    begin
+      yield encoder
+    ensure
+      encoder.end_encoding
+    end
+    command.commit_and_wait
+  end
+
+  private def qwen4_moe_gguf(file : File) : Nil
+    format = IO::ByteFormat::LittleEndian
+    write_string = ->(value : String) do
+      file.write_bytes(value.bytesize.to_u64, format)
+      file << value
+    end
+    shapes = {
+      "gate_inp"       => {ML::GGUF::TensorType::F32, [256_u64, 3_u64]},
+      "gate_inp_shexp" => {ML::GGUF::TensorType::F32, [256_u64]},
+      "gate_exps"      => {ML::GGUF::TensorType::IQ4_XS, [256_u64, 512_u64, 3_u64]},
+      "up_exps"        => {ML::GGUF::TensorType::IQ4_XS, [256_u64, 512_u64, 3_u64]},
+      "down_exps"      => {ML::GGUF::TensorType::Q4_K, [512_u64, 256_u64, 3_u64]},
+      "gate_shexp"     => {ML::GGUF::TensorType::Q8_0, [256_u64, 32_u64]},
+      "up_shexp"       => {ML::GGUF::TensorType::Q8_0, [256_u64, 32_u64]},
+      "down_shexp"     => {ML::GGUF::TensorType::Q8_0, [32_u64, 256_u64]},
+    }
+    dimensions = {
+      "embedding_length"                  => 256_u32,
+      "expert_feed_forward_length"        => 512_u32,
+      "expert_shared_feed_forward_length" => 32_u32,
+      "expert_count"                      => 3_u32,
+      "expert_used_count"                 => 2_u32,
+      "block_count"                       => 2_u32,
+      "nextn_predict_layers"              => 1_u32,
+    }
+    file << "GGUF"
+    file.write_bytes(3_u32, format)
+    file.write_bytes(shapes.size.to_u64, format)
+    file.write_bytes(dimensions.size.to_u64 + 1, format)
+    write_string.call("general.architecture")
+    file.write_bytes(8_u32, format)
+    write_string.call("qwen4exp")
+    dimensions.each do |key, value|
+      write_string.call("qwen4exp.#{key}")
+      file.write_bytes(4_u32, format)
+      file.write_bytes(value, format)
+    end
+    offset = 0_u64
+    shapes.each do |name, (type, shape)|
+      write_string.call("blk.0.ffn_#{name}.weight")
+      file.write_bytes(shape.size.to_u32, format)
+      shape.each { |dim| file.write_bytes(dim, format) }
+      file.write_bytes(type.value, format)
+      file.write_bytes(offset, format)
+      bytes = shape.product // type.block_elements.to_u64 * type.block_bytes.to_u64
+      offset += (bytes + 31) // 32 * 32
+    end
+    file.write(Bytes.new((-file.pos % 32).to_i32))
+    file.truncate(file.pos + offset.to_i64)
+    file.flush
+  end
+
+  describe Qwen4Moe do
+    it "validates base layer GGUF metadata, GGML axes and storage before invoking the binder" do
+      file = File.tempfile("qwen4-moe", ".gguf")
+      qwen4_moe_gguf(file)
+      gguf = ML::GGUF::GGUFFile.new(file.path, mmap_tensors: false)
+      moe = Qwen4Moe.from_gguf(gguf)
+      expect_raises(ArgumentError, /base text blocks/) { moe.bind_weights(gguf, 1) { raise "unexpected bind" } }
+      gguf.metadata["qwen4exp.nextn_predict_layers"] = "1"
+      expect_raises(ArgumentError, /nextn_predict_layers/) { moe.bind_weights(gguf, 0) { raise "unexpected bind" } }
+      gguf.metadata["qwen4exp.nextn_predict_layers"] = 1_u32
+      expect_raises(ArgumentError, /token count/) { moe.workspace_bytes(129) }
+      expect_raises(Exception, "valid tensors") { moe.bind_weights(gguf, 0) { raise "valid tensors" } }
+      down_index = gguf.tensors.index! { |info| info.name == "blk.0.ffn_down_exps.weight" }
+      down = gguf.tensors[down_index]
+      gguf.tensors[down_index] = ML::GGUF::TensorInfo.new(down.name, [256_i64, 512_i64, 3_i64], down.type, down.offset)
+      expect_raises(ArgumentError, /ffn_down_exps/) { moe.bind_weights(gguf, 0) { raise "unexpected bind" } }
+      gguf.tensors[down_index] = ML::GGUF::TensorInfo.new(down.name, down.dims, :iq4_xs, down.offset)
+      expect_raises(ArgumentError, /ffn_down_exps/) { moe.bind_weights(gguf, 0) { raise "unexpected bind" } }
+      gguf.tensors[down_index] = down
+      file.truncate(file.size - 32)
+      expect_raises(IO::EOFError, /ffn_down_shexp/) { moe.bind_weights(gguf, 0) { raise "unexpected bind" } }
+    ensure
+      gguf.try &.close
+      file.try &.delete
+    end
+
+    it "matches the full CPU MoE for independent tokens, including a top-k tie" do
+      lease = ML::Metal::ProcessLease.acquire
+      buffers = [] of ML::MetalBuffer
+      begin
+        unless ML::Metal::Device.init!
+          pending!("Metal device is unavailable")
+          next
+        end
+        hidden = 256
+        intermediate = 256
+        shared = 32
+        experts = 35
+        top_k = 8
+        tokens = 3
+        moe = Qwen4Moe.new(hidden, intermediate, shared, experts, top_k)
+        router = Array(Float32).new(hidden * experts) do |i|
+          i % hidden == 0 ? (i // hidden - 16).to_f32 / 16 : 0.0_f32
+        end
+        shared_router = Array(Float32).new(hidden) { |i| i == 0 ? 1.75_f32 : 0.0_f32 }
+        quantized = {
+          "gate_exps"  => {:iq4_xs, hidden * intermediate, experts},
+          "up_exps"    => {:iq4_xs, hidden * intermediate, experts},
+          "down_exps"  => {:q4_k, intermediate * hidden, experts},
+          "gate_shexp" => {:q8_0, hidden * shared, 1},
+          "up_shexp"   => {:q8_0, hidden * shared, 1},
+          "down_shexp" => {:q8_0, shared * hidden, 1},
+        }
+        packed = {} of String => Bytes
+        quantized.each_with_index do |(name, (kind, elements, matrices)), index|
+          type = ML::GGUF::TensorType.parse(kind.to_s)
+          packed[name] = qwen4_moe_packed(type, elements * matrices, index.to_u64 + 23_u64)
+        end
+        dense = {"gate_inp" => router, "gate_inp_shexp" => shared_router}
+        views = {"gate_inp", "gate_inp_shexp", "gate_exps", "up_exps", "down_exps",
+                 "gate_shexp", "up_shexp", "down_shexp"}.map do |name|
+          bytes = if values = dense[name]?
+                    Slice.new(values.to_unsafe.as(UInt8*), values.size * sizeof(Float32))
+                  else
+                    packed[name]
+                  end
+          buffer = ML::MetalBuffer.new(bytes.size.to_i64 + 8)
+          buffers << buffer
+          (buffer.contents.as(UInt8*) + 8).copy_from(bytes.to_unsafe, bytes.size)
+          Qwen4Moe::View.new(buffer, 8_i64)
+        end
+        weights = Qwen4Moe::Weights.new(*views)
+        input_values = Array(Float32).new(tokens * hidden) do |i|
+          i % hidden == 0 ? [1.0_f32, -1.0_f32, 0.0_f32][i // hidden] : (((i * 29) % 101) - 50).to_f32 / 64
+        end
+        input = ML::MetalBuffer.from_array(input_values)
+        output = ML::MetalBuffer.from_array(Array(Float32).new(tokens * hidden + 2, -12345.0_f32))
+        workspace = ML::MetalBuffer.new(moe.workspace_bytes(tokens) + 8)
+        buffers.concat({input, output, workspace})
+        x = Qwen4Moe::View.new(input)
+        y = Qwen4Moe::View.new(output, 4_i64)
+        scratch = Qwen4Moe::View.new(workspace, 8_i64)
+
+        qwen4_moe_encode do |encoder|
+          expect_raises(ArgumentError, /disjoint/) { moe.encode(encoder, weights, x, x, scratch, tokens) }
+          expect_raises(ArgumentError, /workspace/) do
+            moe.encode(encoder, weights, x, y, Qwen4Moe::View.new(workspace, 12_i64), tokens)
+          end
+          expect_raises(ArgumentError, /overlap weights/) do
+            moe.encode(encoder, weights, x, Qwen4Moe::View.new(views[0].buffer, 8_i64), scratch, tokens)
+          end
+          moe.encode(encoder, weights, x, y, scratch, tokens)
+        end
+        actual = output.read(tokens * hidden + 2)
+        actual.first.should eq(-12345.0_f32)
+        actual.last.should eq(-12345.0_f32)
+        route_ids = (workspace.contents.as(UInt32*) + scratch.offset // 4 + tokens * experts)
+        tokens.times do |token|
+          expected, ids = qwen4_moe_cpu(input_values[token * hidden, hidden], hidden, intermediate, shared, experts, top_k) do |name, expert|
+            if values = dense[name]?
+              values
+            else
+              kind, elements, _ = quantized[name]
+              type = ML::GGUF::TensorType.parse(kind.to_s)
+              bytes = (elements // type.block_elements) * type.block_bytes
+              ML::GGUF::Dequant.dequantize(packed[name][(expert || 0) * bytes, bytes], type, elements)
+            end
+          end
+          expected.max_of(&.abs).should be > 0.001
+          ids.each_with_index { |id, rank| route_ids[token * top_k + rank].should eq(id.to_u32) }
+          expected.each_with_index do |value, channel|
+            actual[1 + token * hidden + channel].to_f64.should be_close(value, 2.0e-4 + value.abs * 5.0e-5)
+          end
+        end
+
+        input.contents.as(Float32*)[hidden] = Float32::INFINITY
+        qwen4_moe_encode { |encoder| moe.encode(encoder, weights, x, y, scratch, tokens) }
+        top_k.times { |rank| route_ids[top_k + rank].should eq(UInt32::MAX) }
+        with_invalid = output.read(tokens * hidden + 2)
+        with_invalid[1 + hidden, hidden].all?(&.nan?).should be_true
+        with_invalid[0, hidden + 1].should eq(actual[0, hidden + 1])
+        with_invalid[1 + 2 * hidden, hidden + 1].should eq(actual[1 + 2 * hidden, hidden + 1])
+      ensure
+        buffers.reverse_each &.release
+        lease.close
+      end
+    end
+  end
+{% end %}

@@ -1,0 +1,210 @@
+require "./expert_projection"
+
+{% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+  module ML::GGUF::Qwen4::Metal
+    # Qwen4's base text FFN from normalized hidden states through routed and
+    # shared experts. All activations stay on the caller's serial encoder.
+    class Moe
+      alias View = ExpertProjection::View
+      record Weights, router : View, shared_router : View, gate : View, up : View,
+        down : View, shared_gate : View, shared_up : View, shared_down : View
+
+      private KERNELS = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/moe.metal") }}
+      private DENSE_KERNELS = {{ read_file("#{__DIR__}/../../../metal/kernels/shared/gemm_q56k.metal") }}
+      # Both shared GEMV kernels map four output rows per threadgroup.
+      private DENSE_ROWS_PER_GROUP = 4
+      private MAX_HIDDEN = 2048
+      private MAX_INTERMEDIATE = 512
+
+      @up_projection : ExpertProjection
+      @down_projection : ExpertProjection
+
+      def initialize(@hidden : Int32, @intermediate : Int32, @shared : Int32,
+                     @experts : Int32, @top_k : Int32)
+        unless @hidden.in?(1..MAX_HIDDEN) && @intermediate.in?(1..MAX_INTERMEDIATE) &&
+               @shared.in?(1..MAX_INTERMEDIATE) && @shared % 32 == 0 &&
+               @top_k.in?(1..Math.min(@experts, ExpertProjection::MAX_ROUTES_PER_TOKEN))
+          raise ArgumentError.new("Invalid Qwen4 MoE dimensions")
+        end
+        @up_projection = ExpertProjection.new(@hidden, @intermediate, @experts)
+        @down_projection = ExpertProjection.new(@intermediate, @hidden, @experts, type: :q4_k)
+      end
+
+      def self.from_gguf(gguf : GGUFFile) : self
+        unless gguf.get_string("general.architecture") == "qwen4exp"
+          raise ArgumentError.new("Expected a qwen4exp MoE backbone")
+        end
+        # A scale of zero in llama.cpp represents the absent/default value.
+        scale_key = "qwen4exp.expert_weights_scale"
+        if gguf.metadata.has_key?(scale_key) && !gguf.get_float(scale_key).in?({0.0, 1.0})
+          raise ArgumentError.new("Unsupported Qwen4 MoE metadata #{scale_key}")
+        end
+        dimensions = {"embedding_length", "expert_feed_forward_length", "expert_shared_feed_forward_length",
+                      "expert_count", "expert_used_count"}.map do |suffix|
+          value = gguf.get_int("qwen4exp.#{suffix}")
+          unless value && value.in?(1..Int32::MAX)
+            raise ArgumentError.new("Invalid Qwen4 MoE metadata #{suffix}")
+          end
+          value.to_i32
+        end
+        new(*dimensions)
+      end
+
+      # Validate the base layer's tensor headers and file extents before
+      # invoking the caller's Metal binder. The binder owns mmap and buffer
+      # lifetimes and may use a different resident view for every tensor.
+      def bind_weights(gguf : GGUFFile, layer : Int32, &bind : TensorInfo -> View) : Weights
+        blocks = gguf.get_int("qwen4exp.block_count")
+        nextn_key = "qwen4exp.nextn_predict_layers"
+        nextn = gguf.get_int(nextn_key)
+        if nextn.nil? && gguf.metadata.has_key?(nextn_key)
+          raise ArgumentError.new("Invalid Qwen4 MoE metadata #{nextn_key}")
+        end
+        nextn ||= 0_i64
+        unless blocks && nextn.in?(0_i64..blocks) && 0 <= layer < blocks - nextn
+          raise ArgumentError.new("Qwen4 MoE layer is outside the base text blocks")
+        end
+        infos = {
+          tensor!(gguf, layer, "gate_inp", :f32, {@hidden, @experts}),
+          tensor!(gguf, layer, "gate_inp_shexp", :f32, {@hidden}),
+          tensor!(gguf, layer, "gate_exps", :iq4_xs, {@hidden, @intermediate, @experts}),
+          tensor!(gguf, layer, "up_exps", :iq4_xs, {@hidden, @intermediate, @experts}),
+          tensor!(gguf, layer, "down_exps", :q4_k, {@intermediate, @hidden, @experts}),
+          tensor!(gguf, layer, "gate_shexp", :q8_0, {@hidden, @shared}),
+          tensor!(gguf, layer, "up_shexp", :q8_0, {@hidden, @shared}),
+          tensor!(gguf, layer, "down_shexp", :q8_0, {@shared, @hidden}),
+        }
+        Weights.new(*infos.map { |info| bind.call(info) })
+      end
+
+      def workspace_bytes(tokens : Int32) : Int64
+        workspace_sizes(tokens).sum
+      end
+
+      # input, output and workspace are FP32 arenas, with UInt32 route IDs
+      # using the same four-byte alignment. Keep the views alive through GPU
+      # completion. The active ranges must be disjoint, including any aliases
+      # created by wrapping the same storage in distinct Metal buffers.
+      def encode(encoder : ML::Metal::ComputeEncoder, weights : Weights, input : View,
+                 output : View, workspace : View, tokens : Int32) : Nil
+        sizes = workspace_sizes(tokens)
+        io_bytes = tokens.to_i64 * @hidden * sizeof(Float32)
+        total = sizes.sum
+        input.validate!(io_bytes, "MoE input")
+        output.validate!(io_bytes, "MoE output")
+        workspace.validate!(total, "MoE workspace")
+        if workspace.overlaps?(total, input, io_bytes) || workspace.overlaps?(total, output, io_bytes) ||
+           output.overlaps?(io_bytes, input, io_bytes)
+          raise ArgumentError.new("Qwen4 MoE input, output and workspace must be disjoint")
+        end
+        {
+          {weights.router, @hidden.to_i64 * @experts * sizeof(Float32)},
+          {weights.shared_router, @hidden.to_i64 * sizeof(Float32)},
+          {weights.gate, @up_projection.weight_bytes},
+          {weights.up, @up_projection.weight_bytes},
+          {weights.down, @down_projection.weight_bytes},
+          {weights.shared_gate, q8_bytes(@hidden, @shared)},
+          {weights.shared_up, q8_bytes(@hidden, @shared)},
+          {weights.shared_down, q8_bytes(@shared, @hidden)},
+        }.each do |weight, bytes|
+          weight.validate!(bytes, "MoE weights")
+          if workspace.overlaps?(total, weight, bytes) || output.overlaps?(io_bytes, weight, bytes)
+            raise ArgumentError.new("Qwen4 MoE writable views must not overlap weights")
+          end
+        end
+
+        offset = workspace.offset
+        logits, ids, probabilities, gate, up, down, shared_logit, shared_gate, shared_up, shared_down = sizes.map do |bytes|
+          view = View.new(workspace.buffer, offset)
+          offset += bytes
+          view
+        end
+
+        encode_dense(encoder, "simd_mv_f32_f32", weights.router, input, logits, @hidden, @experts, tokens)
+        encode_route(encoder, logits, ids, probabilities, tokens)
+        @up_projection.encode(encoder, weights.gate, input, ids, gate, tokens, @top_k)
+        @up_projection.encode(encoder, weights.up, input, ids, up, tokens, @top_k)
+        encode_swiglu(encoder, gate, up, tokens * @top_k * @intermediate)
+        @down_projection.encode(encoder, weights.down, gate, ids, down, tokens, @top_k, input_per_route: true)
+
+        encode_dense(encoder, "simd_mv_f32_f32", weights.shared_router, input, shared_logit, @hidden, 1, tokens)
+        encode_dense(encoder, "simd_mv_q8_0_f32", weights.shared_gate, input, shared_gate, @hidden, @shared, tokens)
+        encode_dense(encoder, "simd_mv_q8_0_f32", weights.shared_up, input, shared_up, @hidden, @shared, tokens)
+        encode_swiglu(encoder, shared_gate, shared_up, tokens * @shared)
+        encode_dense(encoder, "simd_mv_q8_0_f32", weights.shared_down, shared_gate, shared_down, @shared, @hidden, tokens)
+
+        encode_combine(encoder, down, probabilities, shared_down, shared_logit, output, tokens)
+      end
+
+      private def workspace_sizes(tokens : Int32)
+        unless tokens.in?(1..ExpertProjection::MAX_TOKENS)
+          raise ArgumentError.new("Qwen4 MoE token count is outside the workspace bounds")
+        end
+        routes = tokens * @top_k
+        {tokens * @experts, routes, routes, routes * @intermediate, routes * @intermediate,
+         routes * @hidden, tokens, tokens * @shared, tokens * @shared, tokens * @hidden}.map do |elements|
+          elements.to_i64 * sizeof(Float32)
+        end
+      end
+
+      private def tensor!(gguf : GGUFFile, layer : Int32, name : String, type : TensorType, shape : Tuple) : TensorInfo
+        full_name = "blk.#{layer}.ffn_#{name}.weight"
+        info = gguf.tensor(full_name)
+        unless info && info.type == type && info.dims == shape.map(&.to_i64).to_a
+          raise ArgumentError.new("Unexpected Qwen4 MoE tensor #{full_name}")
+        end
+        gguf.validate_tensor_storage!(info)
+        info
+      end
+
+      private def q8_bytes(input : Int32, output : Int32) : Int64
+        type = TensorType::Q8_0
+        (input // type.block_elements).to_i64 * type.block_bytes * output
+      end
+
+      private def encode_dense(encoder, name, weights, input, output, in_dim, out_dim, tokens) : Nil
+        pipeline = ML::Metal::PipelineCache.get_or_compile(name, DENSE_KERNELS)
+        encoder.set_pipeline(pipeline)
+        encoder.set_buffer(weights.buffer, 0, offset: weights.offset)
+        encoder.set_buffer(input.buffer, 1, offset: input.offset)
+        encoder.set_buffer(output.buffer, 2, ML::Metal::BufferAccess::Write, offset: output.offset)
+        encoder.set_value(in_dim.to_u32, 3)
+        encoder.set_value(out_dim.to_u32, 4)
+        encoder.set_value(tokens.to_u32, 5)
+        encoder.dispatch_threadgroups({(out_dim + DENSE_ROWS_PER_GROUP - 1) // DENSE_ROWS_PER_GROUP, tokens, 1},
+          {DENSE_ROWS_PER_GROUP * 32, 1, 1})
+      end
+
+      private def encode_route(encoder, logits, ids, probabilities, tokens) : Nil
+        pipeline = ML::Metal::PipelineCache.get_or_compile("qwen4_moe_route", KERNELS)
+        encoder.set_pipeline(pipeline)
+        encoder.set_buffer(logits.buffer, 0, offset: logits.offset)
+        encoder.set_buffer(ids.buffer, 1, ML::Metal::BufferAccess::Write, offset: ids.offset)
+        encoder.set_buffer(probabilities.buffer, 2, ML::Metal::BufferAccess::Write, offset: probabilities.offset)
+        encoder.set_value(@experts.to_u32, 3)
+        encoder.set_value(@top_k.to_u32, 4)
+        encoder.dispatch_threadgroups({tokens, 1, 1}, {32, 1, 1})
+      end
+
+      private def encode_swiglu(encoder, gate, up, count) : Nil
+        encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen4_moe_swiglu_inplace", KERNELS))
+        encoder.set_buffer(gate.buffer, 0, ML::Metal::BufferAccess::ReadWrite, offset: gate.offset)
+        encoder.set_buffer(up.buffer, 1, offset: up.offset)
+        encoder.set_value(count.to_u32, 2)
+        encoder.dispatch_1d(count)
+      end
+
+      private def encode_combine(encoder, down, probabilities, shared_down, shared_logit, output, tokens) : Nil
+        encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen4_moe_combine", KERNELS))
+        {down, probabilities, shared_down, shared_logit}.each_with_index do |view, index|
+          encoder.set_buffer(view.buffer, index, offset: view.offset)
+        end
+        encoder.set_buffer(output.buffer, 4, ML::Metal::BufferAccess::Write, offset: output.offset)
+        encoder.set_value(@hidden.to_u32, 5)
+        encoder.set_value(@top_k.to_u32, 6)
+        encoder.set_value(tokens.to_u32, 7)
+        encoder.dispatch_1d(tokens * @hidden)
+      end
+    end
+  end
+{% end %}
