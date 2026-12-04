@@ -16,7 +16,7 @@ require "../src/ml/metal/process_lease"
       offset = index * block_bytes
       packed[offset] = (scale & 0xff).to_u8
       packed[offset + 1] = (scale >> 8).to_u8
-      if type.q4_k?
+      if type.q4_k? || type.q5_k?
         minimum = scales[(index + 2) % scales.size]
         packed[offset + 2] = (minimum & 0xff).to_u8
         packed[offset + 3] = (minimum >> 8).to_u8
@@ -98,18 +98,20 @@ require "../src/ml/metal/process_lease"
       end
     end
 
-    it "matches routed Q4_K down projection including packed minima" do
-      in_dim = 512
-      out_dim = 7
-      experts = 9
-      route_ids = [8_u32, 0_u32, 1_u32, 8_u32, 3_u32, 9_u32]
-      qwen4_projection_resources(in_dim, out_dim, experts, 6, route_ids, :q4_k) do |weights, input, ids, output, packed, input_values|
-        layout = Qwen4Projection.new(in_dim, out_dim, experts, type: :q4_k)
-        qwen4_encode do |encoder|
-          layout.encode(encoder, Qwen4Projection::View.new(weights, 8_i64), Qwen4Projection::View.new(input, 4_i64),
-            Qwen4Projection::View.new(ids, 4_i64), Qwen4Projection::View.new(output, 4_i64), 2, 3, input_per_route: true)
+    {ML::GGUF::TensorType::Q4_K, ML::GGUF::TensorType::Q5_K}.each do |type|
+      it "matches routed #{type} down projection including packed minima" do
+        in_dim = 512
+        out_dim = 7
+        experts = 9
+        route_ids = [8_u32, 0_u32, 1_u32, 8_u32, 3_u32, 9_u32]
+        qwen4_projection_resources(in_dim, out_dim, experts, 6, route_ids, type) do |weights, input, ids, output, packed, input_values|
+          layout = Qwen4Projection.new(in_dim, out_dim, experts, type: type)
+          qwen4_encode do |encoder|
+            layout.encode(encoder, Qwen4Projection::View.new(weights, 8_i64), Qwen4Projection::View.new(input, 4_i64),
+              Qwen4Projection::View.new(ids, 4_i64), Qwen4Projection::View.new(output, 4_i64), 2, 3, input_per_route: true)
+          end
+          qwen4_assert_projection(output, packed, input_values, route_ids, in_dim, out_dim, experts, 1, type)
         end
-        qwen4_assert_projection(output, packed, input_values, route_ids, in_dim, out_dim, experts, 1, :q4_k)
       end
     end
 

@@ -351,7 +351,7 @@ require "../src/ml/metal/process_lease"
       end
     end
 
-    it "preserves tiled 128-wide GDN output and persistent state across mixed chunks" do
+    it "preserves tiled 128-wide GDN output and state across mixed chunks and proposal decisions" do
       lease = ML::Metal::ProcessLease.acquire
       metal_weights = nil.as(Qwen4RecurrentMetalWeights?)
       recurrent = nil.as(Qwen4RecurrentMetalBlock?)
@@ -395,16 +395,21 @@ require "../src/ml/metal/process_lease"
         batched_outputs = [] of Float32
         scalar_outputs = [] of Float32
         offset = 0
-        [1, 2, 32, 1].each do |tokens|
-          chunk_inputs = inputs[offset, tokens].flatten
-          input = ML::MetalBuffer.from_array(chunk_inputs)
-          output = ML::MetalBuffer.new(tokens.to_i64 * hidden * sizeof(Float32))
+        wrong_proposal = Array(Float32).new(hidden, 1.7_f32)
+        [{1, false}, {2, true}, {32, nil}, {1, false}].each do |tokens, decision|
+          rows = inputs[offset, tokens]
+          rows << wrong_proposal if decision == false
+          dispatch_tokens = rows.size
+          input = ML::MetalBuffer.from_array(rows.flatten)
+          output = ML::MetalBuffer.new(dispatch_tokens.to_i64 * hidden * sizeof(Float32))
           begin
             qwen4_recurrent_metal_encode do |encoder|
               metal_weights.not_nil!.bind(encoder)
               recurrent.not_nil!.encode_batch(encoder, metal_weights.not_nil!, Qwen4RecurrentView.new(input),
-                Qwen4RecurrentView.new(output), workspace_view, hidden, tokens)
+                Qwen4RecurrentView.new(output), workspace_view, hidden, dispatch_tokens, verify: !decision.nil?)
             end
+            block = recurrent.not_nil!
+            block.resolve_verification(decision) unless decision.nil?
             actual = output.read(tokens * hidden)
             batched_outputs.concat(actual)
           ensure
@@ -450,7 +455,7 @@ require "../src/ml/metal/process_lease"
         suffix_start = guard_elements + (required_workspace // sizeof(Float32)).to_i32
         guarded[suffix_start, guard_elements].each { |value| value.should eq(canary) }
 
-        puts "Qwen4 recurrent chunk parity: max GPU/CPU output delta=#{max_output_delta}, GPU/scalar delta=#{gpu_scalar_delta}, final persistent-state delta=#{state_delta}; chunk widths=1,2,32,1, nonzero workspace offset guarded"
+        puts "Qwen4 recurrent chunk parity: max GPU/CPU output delta=#{max_output_delta}, GPU/scalar delta=#{gpu_scalar_delta}, final persistent-state delta=#{state_delta}; chunk widths=2,2,32,2 with reject, accept, normal, reject; nonzero workspace offset guarded"
       ensure
         recurrent.try &.close
         scalar_recurrent.try &.close

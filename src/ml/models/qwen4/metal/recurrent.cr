@@ -15,6 +15,8 @@ require "./batch_projection"
       getter config : ML::GGUF::Qwen4::Recurrent::Config
 
       @state : ML::MetalBuffer?
+      @verification_state : ML::MetalBuffer? = nil
+      @verification_pending = false
       @initialized = false
 
       def initialize(@config : ML::GGUF::Qwen4::Recurrent::Config)
@@ -34,6 +36,14 @@ require "./batch_projection"
           state.release
           @state = nil
         end
+        @verification_state.try &.release
+        @verification_state = nil
+      end
+
+      def resolve_verification(accepted : Bool) : Nil
+        raise IO::Error.new("No pending Qwen4 recurrent verification") unless @verification_pending
+        @state, @verification_state = @verification_state, @state if accepted
+        @verification_pending = false
       end
 
       # Appends one token's Qwen4 recurrent-attention work to the caller's
@@ -45,21 +55,22 @@ require "./batch_projection"
       def encode(encoder : ML::Metal::ComputeEncoder, weights,
                  input : View, output : View, workspace : View,
                  hidden : Int32) : Nil
-        encode_rows(encoder, weights, input, output, workspace, hidden, 1) do |suffix, from, to, in_dim, out_dim|
+        encode_rows(encoder, weights, input, output, workspace, hidden, 1, false) do |suffix, from, to, in_dim, out_dim|
           weights.project(suffix, from, to, in_dim, out_dim)
         end
       end
 
       def encode_batch(encoder : ML::Metal::ComputeEncoder, weights, input : View, output : View,
-                       workspace : View, hidden : Int32, tokens : Int32) : Nil
-        encode_rows(encoder, weights, input, output, workspace, hidden, tokens) do |suffix, from, to, in_dim, out_dim|
+                       workspace : View, hidden : Int32, tokens : Int32, *, verify : Bool = false) : Nil
+        encode_rows(encoder, weights, input, output, workspace, hidden, tokens, verify) do |suffix, from, to, in_dim, out_dim|
           weights.project(suffix, from, to, in_dim, out_dim, tokens)
         end
       end
 
       private def encode_rows(encoder : ML::Metal::ComputeEncoder, weights, input : View, output : View,
-                              workspace : View, hidden : Int32, tokens : Int32, &) : Nil
+                              workspace : View, hidden : Int32, tokens : Int32, verify : Bool, &) : Nil
         state = ensure_open!
+        raise IO::Error.new("Resolve Qwen4 recurrent verification before encoding again") if @verification_pending
         unless hidden > 0 && tokens > 0
           raise ArgumentError.new("Qwen4 recurrent hidden size and token count must be positive")
         end
@@ -87,6 +98,12 @@ require "./batch_projection"
         qkvz = workspace_part(workspace, 0_i64, qkvz_bytes * tokens)
         beta_alpha = workspace_part(workspace, qkvz_bytes * tokens, beta_alpha_bytes * tokens)
         chunk = register_chunk?(tokens)
+        if verify && !(tokens == 2 && chunk)
+          raise ArgumentError.new("Qwen4 recurrent verification requires two register-chunk rows")
+        end
+        alternate = if verify
+                      @verification_state ||= ML::MetalBuffer.new(state_bytes, ML::StorageMode::Private)
+                    end
         qkv_storage = qkv_workspace_bytes(tokens)
         qkv_offset = (qkvz_bytes + beta_alpha_bytes) * tokens
         qkv = workspace_part(workspace, qkv_offset, qkv_storage)
@@ -113,9 +130,9 @@ require "./batch_projection"
         # Compile our kernels before appending work, so a Metal compiler failure
         # cannot leave a partially advanced recurrent state.
         zero_pipeline = @initialized ? nil : recurrent_pipeline("qwen4_recurrent_zero")
-        recurrent_pipeline(chunk ? "qwen4_recurrent_conv_chunk4" : "qwen4_recurrent_conv")
+        conv_pipeline = recurrent_pipeline(chunk ? conv_chunk_kernel(verify) : "qwen4_recurrent_conv")
         recurrent_pipeline("qwen4_recurrent_norm_qk")
-        recurrent_pipeline(chunk ? "qwen4_recurrent_delta_chunk128" : "qwen4_recurrent_delta_step")
+        delta_pipeline = recurrent_pipeline(chunk ? delta_chunk_kernel(verify) : "qwen4_recurrent_delta_step")
         recurrent_pipeline("qwen4_recurrent_post_norm_gate")
 
         yield "attn_qkv_gate.weight", input, qkvz, hidden, qkv_gate_dim
@@ -130,9 +147,9 @@ require "./batch_projection"
         end
 
         if chunk
-          recurrent_conv_chunk(encoder, state, qkvz, conv_weights, qkv, tokens)
+          recurrent_conv_chunk(encoder, conv_pipeline, state, qkvz, conv_weights, qkv, tokens, alternate)
           recurrent_norm_qk(encoder, qkv, tokens)
-          recurrent_delta_chunk(encoder, state, qkv, beta_alpha, dt_bias, ssm_a, core, tokens)
+          recurrent_delta_chunk(encoder, delta_pipeline, state, qkv, beta_alpha, dt_bias, ssm_a, core, tokens, alternate)
           recurrent_post_norm_gate(encoder, qkvz, core, norm, tokens)
         else
           tokens.times do |row|
@@ -146,6 +163,15 @@ require "./batch_projection"
           end
         end
         yield "ssm_out.weight", core, output, value_dim, hidden
+        @verification_pending = verify
+      end
+
+      private def conv_chunk_kernel(verify : Bool) : String
+        verify ? "qwen4_recurrent_conv_chunk4_verify" : "qwen4_recurrent_conv_chunk4"
+      end
+
+      private def delta_chunk_kernel(verify : Bool) : String
+        verify ? "qwen4_recurrent_delta_chunk128_verify" : "qwen4_recurrent_delta_chunk128"
       end
 
       private def register_chunk?(tokens : Int32) : Bool
@@ -188,9 +214,10 @@ require "./batch_projection"
         encoder.dispatch_1d(@config.qkv_dim, 256)
       end
 
-      private def recurrent_conv_chunk(encoder : ML::Metal::ComputeEncoder, state : ML::MetalBuffer,
-                                       qkvz : View, weights : View, qkv : View, tokens : Int32) : Nil
-        encoder.set_pipeline(recurrent_pipeline("qwen4_recurrent_conv_chunk4"))
+      private def recurrent_conv_chunk(encoder : ML::Metal::ComputeEncoder, pipeline : ML::Metal::ComputePipeline,
+                                       state : ML::MetalBuffer, qkvz : View, weights : View, qkv : View,
+                                       tokens : Int32, alternate : ML::MetalBuffer?) : Nil
+        encoder.set_pipeline(pipeline)
         encoder.set_buffer(state, 0, ML::Metal::BufferAccess::ReadWrite)
         encoder.set_buffer(qkvz.buffer, 1, offset: qkvz.offset)
         encoder.set_buffer(weights.buffer, 2, offset: weights.offset)
@@ -198,6 +225,7 @@ require "./batch_projection"
         encoder.set_value(@config.qkv_dim.to_u32, 4)
         encoder.set_value(@config.qkv_gate_dim.to_u32, 5)
         encoder.set_value(tokens.to_u32, 6)
+        encoder.set_buffer(alternate, 7, ML::Metal::BufferAccess::Write) if alternate
         encoder.dispatch_1d(@config.qkv_dim, 256)
       end
 
@@ -219,13 +247,14 @@ require "./batch_projection"
         encoder.dispatch_1d(@config.value_dim, 256)
       end
 
-      private def recurrent_delta_chunk(encoder : ML::Metal::ComputeEncoder, state : ML::MetalBuffer,
-                                       qkv : View, beta_alpha : View, dt_bias : View, ssm_a : View,
-                                       core : View, tokens : Int32) : Nil
-        encoder.set_pipeline(recurrent_pipeline("qwen4_recurrent_delta_chunk128"))
+      private def recurrent_delta_chunk(encoder : ML::Metal::ComputeEncoder, pipeline : ML::Metal::ComputePipeline,
+                                       state : ML::MetalBuffer, qkv : View, beta_alpha : View, dt_bias : View,
+                                       ssm_a : View, core : View, tokens : Int32, alternate : ML::MetalBuffer?) : Nil
+        encoder.set_pipeline(pipeline)
         bind_delta(encoder, state, qkv, beta_alpha, dt_bias, ssm_a, core)
         encoder.set_value(@config.qkv_dim.to_u32, 9)
         encoder.set_value(tokens.to_u32, 11)
+        encoder.set_buffer(alternate, 12, ML::Metal::BufferAccess::Write) if alternate
         encoder.dispatch_threadgroups({32, @config.time_step_rank, 1}, {128, 1, 1})
       end
 

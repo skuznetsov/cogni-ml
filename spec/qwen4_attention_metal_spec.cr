@@ -380,6 +380,7 @@ end
     prefix_positions : Array(Int32),
     batch_inputs : Array(Array(Float32)),
     batch_position : Int32,
+    *, rejected_row : Array(Float32)? = nil,
   ) : Tuple(Array(Array(Float32)), Array(Array(Float32)))
     block = Qwen4MetalAttention.new(config, 20)
     buffers = [] of ML::MetalBuffer
@@ -397,6 +398,13 @@ end
         scalar_input.write(input)
         qwen4_attention_metal_step(block, metal_weights, scalar_input, scalar_output,
           scalar_workspace, prefix_positions[index])
+      end
+
+      if rejected_row
+        scalar_input.write(rejected_row)
+        qwen4_attention_metal_step(block, metal_weights, scalar_input, scalar_output,
+          scalar_workspace, batch_position)
+        block.discard_last(batch_position)
       end
 
       expected = batch_inputs.each_with_index.map do |input, row|
@@ -469,6 +477,17 @@ end
       short_expected, short_actual = qwen4_attention_run_qsa_batch(config, cpu_weights,
         metal_weights.not_nil!, prefix_inputs, positions, short_batch, 50)
       qwen4_attention_assert_batch_parity(short_expected, short_actual)
+
+      # A rejected proposal filled the first sparse pool. Reusing its slot
+      # must replace the pooled index key as well as the cached K/V.
+      sparse_prefix = prefix_inputs + batch[0, 3]
+      sparse_positions = positions + [48, 49, 50]
+      _, clean = qwen4_attention_run_qsa_batch(config, cpu_weights, metal_weights.not_nil!,
+        sparse_prefix, sparse_positions, short_batch, 51)
+      rejected_row = batch.last.map { |value| value * 32_f32 }
+      _, restored = qwen4_attention_run_qsa_batch(config, cpu_weights, metal_weights.not_nil!,
+        sparse_prefix, sparse_positions, short_batch, 51, rejected_row: rejected_row)
+      restored.should eq(clean)
       true
     ensure
       metal_weights.try &.close

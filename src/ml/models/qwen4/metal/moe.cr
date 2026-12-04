@@ -2,7 +2,7 @@ require "./batch_projection"
 
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   module ML::GGUF::Qwen4::Metal
-    # Qwen4's base text FFN from normalized hidden states through routed and
+    # Qwen4's text FFN from normalized hidden states through routed and
     # shared experts. All activations stay on the caller's serial encoder.
     class Moe
       alias View = ExpertProjection::View
@@ -16,26 +16,30 @@ require "./batch_projection"
 
       private KERNELS = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/moe.metal") }}
       private DENSE_KERNELS = {{ read_file("#{__DIR__}/../../../metal/kernels/shared/gemm_q56k.metal") }}
-      # Both shared GEMV kernels map four output rows per threadgroup.
-      private DENSE_ROWS_PER_GROUP = 4
       private MAX_HIDDEN = 2048
       private MAX_INTERMEDIATE = 512
 
+      @up_type : TensorType
+      @down_type : TensorType
+      @shared_type : TensorType
       @up_projection : ExpertProjection
       @down_projection : ExpertProjection
 
       def initialize(@hidden : Int32, @intermediate : Int32, @shared : Int32,
-                     @experts : Int32, @top_k : Int32)
+                     @experts : Int32, @top_k : Int32, *, @draft : Bool = false)
+        @up_type = @draft ? TensorType::Q5_K : TensorType::IQ4_XS
+        @down_type = @draft ? TensorType::Q5_K : TensorType::Q4_K
+        @shared_type = @draft ? TensorType::Q5_K : TensorType::Q8_0
         unless @hidden.in?(1..MAX_HIDDEN) && @intermediate.in?(1..MAX_INTERMEDIATE) &&
-               @shared.in?(1..MAX_INTERMEDIATE) && @shared % 32 == 0 &&
+               @shared.in?(1..MAX_INTERMEDIATE) && @shared % @shared_type.block_elements == 0 &&
                @top_k.in?(1..Math.min(@experts, ExpertProjection::MAX_ROUTES_PER_TOKEN))
           raise ArgumentError.new("Invalid Qwen4 MoE dimensions")
         end
-        @up_projection = ExpertProjection.new(@hidden, @intermediate, @experts)
-        @down_projection = ExpertProjection.new(@intermediate, @hidden, @experts, type: :q4_k)
+        @up_projection = ExpertProjection.new(@hidden, @intermediate, @experts, type: @up_type)
+        @down_projection = ExpertProjection.new(@intermediate, @hidden, @experts, type: @down_type)
       end
 
-      def self.from_gguf(gguf : GGUFFile) : self
+      def self.from_gguf(gguf : GGUFFile, *, draft : Bool = false) : self
         unless gguf.get_string("general.architecture") == "qwen4exp"
           raise ArgumentError.new("Expected a qwen4exp MoE backbone")
         end
@@ -52,10 +56,10 @@ require "./batch_projection"
           end
           value.to_i32
         end
-        new(*dimensions)
+        new(*dimensions, draft: draft)
       end
 
-      # Validate the base layer's tensor headers and file extents before
+      # Validate the layer's tensor headers and file extents before
       # invoking the caller's Metal binder. The binder owns mmap and buffer
       # lifetimes and may use a different resident view for every tensor.
       def bind_weights(gguf : GGUFFile, layer : Int32, &bind : TensorInfo -> View) : Weights
@@ -70,18 +74,23 @@ require "./batch_projection"
           raise ArgumentError.new("Invalid Qwen4 MoE metadata #{nextn_key}")
         end
         nextn ||= 0_i64
-        unless blocks && nextn.in?(0_i64..blocks) && 0 <= layer < blocks - nextn
+        valid_counts = blocks && nextn.in?(0_i64..blocks)
+        if @draft
+          unless valid_counts && nextn == 1 && layer == blocks.not_nil! - nextn
+            raise ArgumentError.new("Qwen4 MoE layer is outside the draft block")
+          end
+        elsif !(valid_counts && 0 <= layer < blocks.not_nil! - nextn)
           raise ArgumentError.new("Qwen4 MoE layer is outside the base text blocks")
         end
         {
           tensor!(gguf, layer, "gate_inp", :f32, {@hidden, @experts}),
           tensor!(gguf, layer, "gate_inp_shexp", :f32, {@hidden}),
-          tensor!(gguf, layer, "gate_exps", :iq4_xs, {@hidden, @intermediate, @experts}),
-          tensor!(gguf, layer, "up_exps", :iq4_xs, {@hidden, @intermediate, @experts}),
-          tensor!(gguf, layer, "down_exps", :q4_k, {@intermediate, @hidden, @experts}),
-          tensor!(gguf, layer, "gate_shexp", :q8_0, {@hidden, @shared}),
-          tensor!(gguf, layer, "up_shexp", :q8_0, {@hidden, @shared}),
-          tensor!(gguf, layer, "down_shexp", :q8_0, {@shared, @hidden}),
+          tensor!(gguf, layer, "gate_exps", @up_type, {@hidden, @intermediate, @experts}),
+          tensor!(gguf, layer, "up_exps", @up_type, {@hidden, @intermediate, @experts}),
+          tensor!(gguf, layer, "down_exps", @down_type, {@intermediate, @hidden, @experts}),
+          tensor!(gguf, layer, "gate_shexp", @shared_type, {@hidden, @shared}),
+          tensor!(gguf, layer, "up_shexp", @shared_type, {@hidden, @shared}),
+          tensor!(gguf, layer, "down_shexp", @shared_type, {@shared, @hidden}),
         }
       end
 
@@ -165,9 +174,9 @@ require "./batch_projection"
           {weights.gate, gate_bytes},
           {weights.up, gate_bytes},
           {weights.down, down_bytes},
-          {weights.shared_gate, q8_bytes(@hidden, @shared)},
-          {weights.shared_up, q8_bytes(@hidden, @shared)},
-          {weights.shared_down, q8_bytes(@shared, @hidden)},
+          {weights.shared_gate, shared_weight_bytes(@hidden, @shared)},
+          {weights.shared_up, shared_weight_bytes(@hidden, @shared)},
+          {weights.shared_down, shared_weight_bytes(@shared, @hidden)},
         }.each do |weight, bytes|
           weight.validate!(bytes, "MoE weights")
           if workspace.overlaps?(total, weight, bytes) || output.overlaps?(io_bytes, weight, bytes)
@@ -199,11 +208,11 @@ require "./batch_projection"
             input_per_route: true, compact_experts: active_experts)
         end
 
-        encode_dense(encoder, "simd_mv_f32_f32", weights.shared_router, input, shared_logit, @hidden, 1, tokens)
-        encode_dense(encoder, "simd_mv_q8_0_f32", weights.shared_gate, input, shared_gate, @hidden, @shared, tokens)
-        encode_dense(encoder, "simd_mv_q8_0_f32", weights.shared_up, input, shared_up, @hidden, @shared, tokens)
+        encode_dense(encoder, TensorType::F32, weights.shared_router, input, shared_logit, @hidden, 1, tokens)
+        encode_dense(encoder, @shared_type, weights.shared_gate, input, shared_gate, @hidden, @shared, tokens)
+        encode_dense(encoder, @shared_type, weights.shared_up, input, shared_up, @hidden, @shared, tokens)
         encode_swiglu(encoder, shared_gate, shared_up, tokens * @shared)
-        encode_dense(encoder, "simd_mv_q8_0_f32", weights.shared_down, shared_gate, shared_down, @shared, @hidden, tokens)
+        encode_dense(encoder, @shared_type, weights.shared_down, shared_gate, shared_down, @shared, @hidden, tokens)
 
         encode_combine(encoder, down, probabilities, shared_down, shared_logit, output, tokens)
       end
@@ -221,7 +230,7 @@ require "./batch_projection"
             raise ArgumentError.new("Qwen4 MoE router outputs must be disjoint")
           end
         end
-        encode_dense(encoder, "simd_mv_f32_f32", router, input, logits, @hidden, @experts, tokens)
+        encode_dense(encoder, TensorType::F32, router, input, logits, @hidden, @experts, tokens)
         encode_route(encoder, logits, route.ids, route.probabilities, tokens)
       end
 
@@ -246,15 +255,19 @@ require "./batch_projection"
         info
       end
 
-      private def q8_bytes(input : Int32, output : Int32) : Int64
-        type = TensorType::Q8_0
-        (input // type.block_elements).to_i64 * type.block_bytes * output
+      private def shared_weight_bytes(input : Int32, output : Int32) : Int64
+        (input // @shared_type.block_elements).to_i64 * @shared_type.block_bytes * output
       end
 
-      private def encode_dense(encoder, name, weights, input, output, in_dim, out_dim, tokens) : Nil
-        type = name == "simd_mv_q8_0_f32" ? TensorType::Q8_0 : TensorType::F32
+      private def encode_dense(encoder, type : TensorType, weights, input, output, in_dim, out_dim, tokens) : Nil
         return if BatchProjection.encode(encoder, type, weights, input, output, in_dim, out_dim, tokens)
 
+        name, rows_per_group = case type
+                               when .f32?  then {"simd_mv_f32_f32", 4}
+                               when .q8_0? then {"simd_mv_q8_0_f32", 4}
+                               when .q5_k? then {"simd_mv_q5k_f32", 2}
+                               else             raise ArgumentError.new("Invalid Qwen4 dense MoE format")
+                               end
         pipeline = ML::Metal::PipelineCache.get_or_compile(name, DENSE_KERNELS)
         encoder.set_pipeline(pipeline)
         encoder.set_buffer(weights.buffer, 0, offset: weights.offset)
@@ -263,8 +276,8 @@ require "./batch_projection"
         encoder.set_value(in_dim.to_u32, 3)
         encoder.set_value(out_dim.to_u32, 4)
         encoder.set_value(tokens.to_u32, 5)
-        encoder.dispatch_threadgroups({(out_dim + DENSE_ROWS_PER_GROUP - 1) // DENSE_ROWS_PER_GROUP, tokens, 1},
-          {DENSE_ROWS_PER_GROUP * 32, 1, 1})
+        encoder.dispatch_threadgroups({(out_dim + rows_per_group - 1) // rows_per_group, tokens, 1},
+          {rows_per_group * 32, 1, 1})
       end
 
       private def encode_route(encoder, logits, ids, probabilities, tokens) : Nil

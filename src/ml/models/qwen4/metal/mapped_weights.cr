@@ -319,7 +319,11 @@ require "./batch_projection"
         @input.write(x)
       end
 
-      def encode(&) : Nil
+      def resident? : Bool
+        @resident
+      end
+
+      def encode(*, after : Proc(ML::Metal::CommandBuffer, Nil)? = nil, &) : Nil
         ensure_open!
         raise IO::Error.new("Nested Qwen4 Metal commands are unsupported") if @encoding
         command = ML::Metal::CommandBuffer.new
@@ -332,6 +336,7 @@ require "./batch_projection"
             ensure
               encoder.end_encoding
             end
+            after.try &.call(command)
           rescue ex
             command.discard
             raise ex

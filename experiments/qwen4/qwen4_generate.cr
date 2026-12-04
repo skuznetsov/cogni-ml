@@ -15,8 +15,9 @@ require "../../src/ml/metal/process_lease"
     metal_graph = false
     staging_pread = false
     prefill_batch = 1
+    mtp = false
     OptionParser.parse do |options|
-      options.banner = "Usage: qwen4-generate --backbone FILE --ple FILE --prompt TEXT [--tokens N] [--context N] [--resident-weights] [--metal-graph] [--staging-pread] [--prefill-batch N] [--trace]"
+      options.banner = "Usage: qwen4-generate --backbone FILE --ple FILE --prompt TEXT [--tokens N] [--context N] [--resident-weights] [--metal-graph] [--staging-pread] [--prefill-batch N] [--mtp] [--trace]"
       options.on("--backbone FILE", "First UD-IQ4_XS shard") { |path| backbone_path = path }
       options.on("--ple FILE", "Second UD-IQ4_XS shard") { |path| ple_path = path }
       options.on("--prompt TEXT", "Raw text prompt") { |text| prompt = text }
@@ -33,6 +34,7 @@ require "../../src/ml/metal/process_lease"
       options.on("--prefill-batch N", "Metal prefill chunk width (1..#{ML::GGUF::Qwen4::Metal::Decoder::MAX_PREFILL_BATCH})") do |value|
         prefill_batch = value.to_i
       end
+      options.on("--mtp", "Use native greedy MTP with --metal-graph --resident-weights and prefill batch >= 2") { mtp = true }
       options.on("-h", "--help", "Show this help") { puts options; exit 0 }
       options.unknown_args do |args|
         raise ArgumentError.new("Unexpected arguments: #{args.join(' ')}") unless args.empty?
@@ -46,6 +48,10 @@ require "../../src/ml/metal/process_lease"
     text = prompt.not_nil!
     unless context.in?(1..ML::GGUF::Qwen4::Metal::Decoder::MAX_CONTEXT) && tokens.in?(1..context)
       raise ArgumentError.new("Expected 1 <= tokens <= context <= #{ML::GGUF::Qwen4::Metal::Decoder::MAX_CONTEXT}")
+    end
+
+    if mtp && !(metal_graph && resident_weights && prefill_batch >= 2 && !staging_pread)
+      raise ArgumentError.new("--mtp requires --metal-graph --resident-weights and --prefill-batch of at least two")
     end
 
     ML::GGUF::Qwen4::Checkpoint.open(backbone, ple) do |checkpoint|
@@ -64,22 +70,31 @@ require "../../src/ml/metal/process_lease"
       begin
         raise IO::Error.new("No Metal device available") unless ML::Metal::Device.init!
         decoder = ML::GGUF::Qwen4::Metal::Decoder.new(checkpoint, context, resident_weights: resident_weights,
-          metal_graph: metal_graph, staging_pread: staging_pread, prefill_batch: prefill_batch)
+          metal_graph: metal_graph, staging_pread: staging_pread, prefill_batch: prefill_batch, mtp: mtp)
         begin
           unless decoder.vocab_size == tokenizer.vocab.size
             raise ArgumentError.new("Qwen4 output head and tokenizer vocabulary disagree")
           end
-          logits = decoder.prefill(input)
           generated = [] of Int32
-          tokens.times do |step|
-            best = qwen4_greedy(logits)
+          emit = ->(best : Int32) do
             generated << best
-            break if best == tokenizer.eos_id || best == tokenizer.pad_id ||
-                     best == checkpoint.ple_index.eos_token_id
-            STDOUT.write(tokenizer.decode_single(best).to_slice)
-            STDOUT.flush
-            break if step + 1 == tokens
-            logits = decoder.advance(best).not_nil!
+            stop = best == tokenizer.eos_id || best == tokenizer.pad_id || best == checkpoint.ple_index.eos_token_id
+            unless stop
+              STDOUT.write(tokenizer.decode_single(best).to_slice)
+              STDOUT.flush
+            end
+            !stop
+          end
+          if mtp
+            decoder.generate_mtp(input, tokens) { |best| emit.call(best) }
+          else
+            logits = decoder.prefill(input)
+            tokens.times do |step|
+              best = ML::GGUF::Qwen4::Metal::Decoder.greedy(logits)
+              break unless emit.call(best)
+              break if step + 1 == tokens
+              logits = decoder.advance(best).not_nil!
+            end
           end
           STDOUT.puts
           STDERR.puts "generated_ids=#{generated}" if trace
@@ -90,18 +105,6 @@ require "../../src/ml/metal/process_lease"
         lease.close
       end
     end
-  end
-
-  private def qwen4_greedy(logits : Array(Float32)) : Int32
-    best_score = -Float32::INFINITY
-    best = 0
-    logits.each_with_index do |score, index|
-      raise IO::Error.new("Qwen4 produced a non-finite logit") unless score.finite?
-      if score > best_score
-        best, best_score = index, score
-      end
-    end
-    best
   end
 
   begin

@@ -3,6 +3,7 @@ require "./mhc"
 require "./recurrent"
 require "./attention"
 require "./ple"
+require "./greedy_head"
 
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   module ML::GGUF::Qwen4::Metal
@@ -185,6 +186,8 @@ require "./ple"
       @staging : ExpertStaging? = nil
       @ple : Ple? = nil
       @closed = false
+      @greedy_head : GreedyHead? = nil
+      @captured_streams : View? = nil
 
       @activation : Activation
       @mixing : Mhc
@@ -195,12 +198,19 @@ require "./ple"
       def initialize(@weights : MappedWeights, configs : Array(Config), capacity : Int32, @width : Int32,
                      @streams : Int32, rank : Int32, eps : Float32, @vocab : Int32,
                      @ple_layer : Int32, @ple_elements : Int32, ple_taps : Int32, ple_ngram : Int32,
-                     *, resident : Bool, staging_pread : Bool, @prefill_batch : Int32)
+                     *, resident : Bool, staging_pread : Bool, @prefill_batch : Int32, mtp : Bool = false)
         unless @prefill_batch.in?(1..MAX_PREFILL_BATCH)
           raise ArgumentError.new("Qwen4 Metal prefill batch must be 1..#{MAX_PREFILL_BATCH}")
         end
+        if mtp && !(resident && @prefill_batch >= 2 && @weights.tensor("output.weight").type == TensorType::Q6_K)
+          raise ArgumentError.new("Qwen4 MTP requires resident weights, batch width of at least two, and a Q6_K output head")
+        end
         @mixing = Mhc.new(@width, @streams, rank, eps)
         @activation, @block, @logits, @scratch = begin
+          if mtp
+            @greedy_head = GreedyHead.new(@width, @vocab, 2)
+            @captured_streams = allocate(@width.to_i64 * @streams * @prefill_batch * sizeof(Float32), ML::StorageMode::Shared)
+          end
           configs.each do |config|
             @layers << case config
             when Recurrent::Config then RecurrentBlock.new(config)
@@ -242,17 +252,23 @@ require "./ple"
         @layers.each(&.close)
         @staging.try &.close
         @ple.try &.close
+        @greedy_head.try &.close
         @buffers.each(&.release)
       end
 
       def advance(embeddings : Indexable(Array(Float32)), ple_embeddings : Indexable(Array(Float32)),
-                  position : Int32, logits : Bool) : Array(Float32)?
+                  position : Int32, logits : Bool, *, capture : Bool = false, greedy : Bool = false,
+                  verify : Bool = false) : Array(Float32)?
         raise IO::Error.new("Qwen4 Metal graph is closed") if @closed
         slots = embeddings.size
         unless slots.in?(1..@prefill_batch) && slots == ple_embeddings.size &&
                embeddings.all? { |embedding| embedding.size == @width } &&
                ple_embeddings.all? { |embedding| embedding.size == @ple_elements }
           raise ArgumentError.new("Invalid Qwen4 Metal graph embedding dimensions")
+        end
+        if ((capture || greedy) && !@greedy_head) ||
+           (greedy && (logits || slots > 2)) || (verify && !(greedy && slots == 2))
+          raise ArgumentError.new("Invalid Qwen4 MTP graph advance")
         end
 
         slots.times do |slot|
@@ -283,19 +299,56 @@ require "./ple"
           end
           @weights.encode { |encoder| encode_head(encoder, slots - 1) } if logits
         else
-          @weights.encode do |encoder|
+          after = ->(command : ML::Metal::CommandBuffer) { capture_streams(command, slots) } if capture
+          @weights.encode(after: after) do |encoder|
             @layers.each_with_index do |layer, index|
-              encode_layer(encoder, layer, index, position, slots, nil)
+              encode_layer(encoder, layer, index, position, slots, nil, verify: verify)
             end
-            encode_head(encoder, slots - 1) if logits
+            if greedy
+              encode_greedy_head(encoder, slots)
+            elsif logits
+              encode_head(encoder, slots - 1)
+            end
           end
         end
         @logits.buffer.read(@vocab) if logits
       end
 
+      def greedy_id(slot : Int32) : Int32
+        @greedy_head.not_nil!.read(slot)
+      end
+
+      def captured_stream(slot : Int32) : Array(Float32)
+        elements = @width * @streams
+        view = row(@captured_streams.not_nil!, slot, elements)
+        data = (view.buffer.contents.as(UInt8*) + view.offset).as(Float32*)
+        Array(Float32).new(elements) { |index| data[index] }
+      end
+
+      def resolve_verification(position : Int32, accepted : Bool) : Nil
+        @layers.each do |layer|
+          case layer
+          when RecurrentBlock then layer.resolve_verification(accepted)
+          when AttentionBlock then layer.discard_last(position + 1) unless accepted
+          end
+        end
+      end
+
+      private def capture_streams(command : ML::Metal::CommandBuffer, slots : Int32) : Nil
+        source = @activation.secondary
+        destination = @captured_streams.not_nil!
+        blit = ML::Metal::BlitEncoder.new(command)
+        begin
+          blit.copy_buffer(source.buffer, source.offset.to_i32, destination.buffer, destination.offset.to_i32,
+            slots * @width * @streams * sizeof(Float32))
+        ensure
+          blit.end_encoding
+        end
+      end
+
       private def encode_layer(encoder : ML::Metal::ComputeEncoder, layer : Layer,
                                index : Int32, position : Int32, slots : Int32,
-                               staging : ExpertStaging?) : Nil
+                               staging : ExpertStaging?, *, verify : Bool = false) : Nil
         weights = LayerWeights.new(@weights, encoder, "blk.#{index}.")
         streams, temporary = layer_views(index)
         if index == @ple_layer
@@ -309,7 +362,7 @@ require "./ple"
         @mixing.encode_pre_batch(encoder, weights, "hc_attn", streams, mixed, inject, @scratch, slots)
         case layer
         when RecurrentBlock
-          layer.encode_batch(encoder, weights, mixed, @block, @scratch, @width, slots)
+          layer.encode_batch(encoder, weights, mixed, @block, @scratch, @width, slots, verify: verify)
         when AttentionBlock
           layer.encode_batch(encoder, weights, mixed, @block, @scratch, position, slots)
         end
@@ -330,10 +383,21 @@ require "./ple"
 
       private def encode_head(encoder : ML::Metal::ComputeEncoder, slot : Int32) : Nil
         head = LayerWeights.new(@weights, encoder, "")
+        mixed = mix_head(encoder, head, slot)
+        head.project("output.weight", mixed, @logits, @width, @vocab)
+      end
+
+      private def encode_greedy_head(encoder : ML::Metal::ComputeEncoder, slots : Int32) : Nil
+        head = LayerWeights.new(@weights, encoder, "")
+        slots.times { |slot| mix_head(encoder, head, slot) }
+        @greedy_head.not_nil!.encode(encoder, head.tensor("output.weight"), @activation.mixed, slots)
+      end
+
+      private def mix_head(encoder : ML::Metal::ComputeEncoder, head : LayerWeights, slot : Int32) : View
         mixed = row(@activation.mixed, slot, @width)
         @mixing.encode_pre(encoder, head, "output_hc", row(@activation.secondary, slot, @width * @streams),
           mixed, row(@activation.inject, slot, @streams), @scratch, merged: false)
-        head.project("output.weight", mixed, @logits, @width, @vocab)
+        mixed
       end
 
       # Before PLE the residual occupies primary. At the PLE layer, write

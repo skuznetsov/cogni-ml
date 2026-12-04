@@ -136,6 +136,17 @@ require "../../../core/buffer"
         end
       end
 
+      def discard_last(position : Int32) : Nil
+        unless @count >= 2 && @last_position == position
+          raise IO::Error.new("Invalid Qwen4 attention verification position")
+        end
+        @count -= 1
+        @positions[@count] = -1
+        @last_position = @positions[@count - 1]
+        # A rejected row's completed pool is outside the new count.
+        # The next write completing that pool rebuilds it from the live rows.
+      end
+
       private def encode_rows(encoder : ML::Metal::ComputeEncoder, weights, input : View, output : View,
                               workspace : View, position : Int32, tokens : Int32, &) : Nil
         ensure_open!

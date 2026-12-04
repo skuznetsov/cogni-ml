@@ -3,6 +3,7 @@ require "../cpu/attention"
 require "../mixing"
 require "../cpu/recurrent"
 require "./graph"
+require "./mtp/draft"
 
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   module ML::GGUF::Qwen4::Metal
@@ -50,10 +51,12 @@ require "./graph"
       @layers : Array(Recurrent::Block | AttentionLayer)
       @ple : Mixing::PleTransform? = nil
       @graph : Graph? = nil
+      @draft : Mtp::DraftGraph? = nil
       @norms = {} of String => Mixing::Streams
 
       def initialize(@checkpoint : Checkpoint, @context : Int32, *, resident_weights : Bool = false,
-                     metal_graph : Bool = false, staging_pread : Bool = false, @prefill_batch : Int32 = 1)
+                     metal_graph : Bool = false, staging_pread : Bool = false, @prefill_batch : Int32 = 1,
+                     mtp : Bool = false)
         raise ArgumentError.new("Qwen4 context must be 1..#{MAX_CONTEXT}") unless @context.in?(1..MAX_CONTEXT)
 
         if staging_pread && (!metal_graph || resident_weights)
@@ -62,6 +65,10 @@ require "./graph"
 
         unless @prefill_batch.in?(1..MAX_PREFILL_BATCH) && (@prefill_batch == 1 || metal_graph)
           raise ArgumentError.new("Qwen4 prefill batch must be 1..#{MAX_PREFILL_BATCH}; batching requires the Metal graph")
+        end
+
+        if mtp && !(metal_graph && resident_weights && @prefill_batch >= 2)
+          raise ArgumentError.new("Qwen4 MTP requires the resident Metal graph and a prefill batch of at least two")
         end
 
         gguf = @checkpoint.backbone
@@ -112,7 +119,10 @@ require "./graph"
           if metal_graph
             @graph = Graph.new(weights, configs, @context, @hidden, @streams, @rank, @eps, @vocab_size,
               @ple_layer, @ple_elements, positive(gguf, "ple.conv_kernel"), positive(gguf, "ple.ngram_size"),
-              resident: resident_weights, staging_pread: staging_pread, prefill_batch: @prefill_batch)
+              resident: resident_weights, staging_pread: staging_pread, prefill_batch: @prefill_batch, mtp: mtp)
+            if mtp
+              @draft = Mtp::DraftGraph.new(weights, @context, prefill_batch: @prefill_batch)
+            end
           else
             configs.each do |config|
               @layers << case config
@@ -124,6 +134,7 @@ require "./graph"
             @ple = build_ple(weights, gguf)
           end
         rescue ex
+          @graph.try &.close
           weights.close
           raise ex
         end
@@ -131,6 +142,7 @@ require "./graph"
       end
 
       def close : Nil
+        @draft.try &.close
         @graph.try &.close
         @weights.close
       end
@@ -179,7 +191,106 @@ require "./graph"
         end
       end
 
-      private def advance_graph(graph : Graph, tokens : Indexable(Int32), logits : Bool) : Array(Float32)?
+      # Streams one greedy sequence. Returning false from the callback ends
+      # generation, including when a proposal verifies to a stop token.
+      def generate_mtp(prompt : Indexable(Int32), max_tokens : Int32, &emit : Int32 -> Bool) : Nil
+        raise IO::Error.new("Qwen4 session failed during an earlier token") if @failed
+        draft = @draft || raise ArgumentError.new("Qwen4 MTP is disabled")
+        graph = @graph.not_nil!
+        unless @position == 0 && prompt.size.in?(1..@context) &&
+               max_tokens.in?(1..(@context - prompt.size + 1)) &&
+               prompt.all? { |id| id.in?(0...@vocab_size) }
+          raise ArgumentError.new("Qwen4 MTP requires a fresh session and a valid prompt and generation length")
+        end
+
+        begin
+          if max_tokens <= 2
+            token = self.class.greedy(prefill(prompt))
+            if yield(token) && max_tokens == 2
+              yield self.class.greedy(advance(token).not_nil!)
+            end
+            return
+          end
+          input, prior = seed_mtp(graph, draft, prompt)
+          return unless yield input
+
+          remaining = max_tokens - 1
+          pending : {Int32, Array(Float32)}? = nil
+          while remaining > 0
+            candidate = if remaining > 1
+                          # The draft cache is one row behind after acceptance.
+                          if catch_up = pending
+                            draft.advance([catch_up[0], input], [catch_up[1], prior], score_last: true).not_nil!
+                          else
+                            draft.advance([input], [prior], score_last: true).not_nil!
+                          end
+                        end
+            before_verify = @position
+            previous = @previous
+            inputs = candidate ? [input, candidate] : [input]
+            advance_graph(graph, inputs, false, capture: remaining > 2, greedy: true, verify: !candidate.nil?)
+            best = graph.greedy_id(0)
+            continues = yield best
+            accepted = continues && candidate == best
+            if candidate
+              graph.resolve_verification(before_verify, accepted)
+              unless accepted
+                @previous = input
+                @previous_previous = previous
+              end
+            end
+            @position += accepted ? 2 : 1
+
+            return unless continues
+            remaining -= 1
+            if accepted
+              best = graph.greedy_id(1)
+              return unless yield best
+              remaining -= 1
+            end
+            break if remaining == 0
+
+            input = best
+            if remaining > 1
+              first_stream = graph.captured_stream(0)
+              prior = accepted ? graph.captured_stream(1) : first_stream
+              pending = accepted ? {candidate.not_nil!, first_stream} : nil
+            end
+          end
+        rescue ex
+          @failed = true
+          raise ex
+        end
+      end
+
+      def self.greedy(logits : Indexable(Float32)) : Int32
+        best_score = -Float32::INFINITY
+        best = 0
+        logits.each_with_index do |score, index|
+          raise IO::Error.new("Qwen4 produced a non-finite logit") unless score.finite?
+          if score > best_score
+            best, best_score = index, score
+          end
+        end
+        best
+      end
+
+      private def seed_mtp(graph : Graph, draft : Mtp::DraftGraph, prompt : Indexable(Int32)) : {Int32, Array(Float32)}
+        prior = Array(Float32).new(@streams * @hidden, 0_f32)
+        logits = nil
+        prompt.each_slice(@prefill_batch) do |chunk|
+          logits = advance_graph(graph, chunk, @position + chunk.size == prompt.size, capture: true)
+          @position += chunk.size
+          draft_inputs = [prior]
+          (chunk.size - 1).times { |slot| draft_inputs << graph.captured_stream(slot) }
+          draft.advance(chunk, draft_inputs)
+          prior = graph.captured_stream(chunk.size - 1)
+        end
+        {self.class.greedy(logits.not_nil!), prior}
+      end
+
+      private def advance_graph(graph : Graph, tokens : Indexable(Int32), logits : Bool, *,
+                                capture : Bool = false, greedy : Bool = false, verify : Bool = false) : Array(Float32)?
         data = @ple_bytes[0, tokens.size * @ple_token_bytes]
         @previous, @previous_previous = @checkpoint.gather_ple(tokens, data, @previous, @previous_previous)
         embeddings = tokens.map { |token| @weights.row("token_embd.weight", token) }
@@ -187,7 +298,7 @@ require "./graph"
           packed = data[index * @ple_token_bytes, @ple_token_bytes]
           Dequant.dequantize(packed, TensorType::IQ4_NL, @ple_elements)
         end
-        graph.advance(embeddings, ple_embeddings, @position, logits)
+        graph.advance(embeddings, ple_embeddings, @position, logits, capture: capture, greedy: greedy, verify: verify)
       end
 
       private def evaluate(token : Int32, logits : Bool) : Array(Float32)?

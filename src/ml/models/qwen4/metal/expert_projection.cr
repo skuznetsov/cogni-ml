@@ -25,6 +25,7 @@ require "../../../formats/gguf/reader"
       end
       private IQ4_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/iq4_xs_expert_projection.metal") }}
       private Q4_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/q4_k_expert_projection.metal") }}
+      private Q5_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/q5_k_expert_projection.metal") }}
       private Q4_GROUPED_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/q4_k_grouped_expert_projection.metal") }}
       private SIMD_WIDTH = 32
       private OUTPUTS_PER_GROUP = 4
@@ -42,6 +43,7 @@ require "../../../formats/gguf/reader"
         @kernel, @source = case type
                   when .iq4_xs? then {"qwen4_iq4_xs_expert_projection", IQ4_SOURCE}
                   when .q4_k?   then {"qwen4_q4_k_expert_projection", Q4_SOURCE}
+                  when .q5_k?   then {"qwen4_q5k_expert_projection", Q5_SOURCE}
                   else
                     raise ArgumentError.new("Unsupported Qwen4 expert quantization #{type}")
                   end

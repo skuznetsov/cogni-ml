@@ -39,15 +39,17 @@ kernel void qwen4_recurrent_conv(
 
 // One channel per thread keeps the three history values in registers across
 // the batch. No two threads read or update the same history slots.
-kernel void qwen4_recurrent_conv_chunk4(
-    device float* state [[buffer(0)]],
-    device const float* qkvz [[buffer(1)]],
-    device const float* conv1d [[buffer(2)]],
-    device float* qkv [[buffer(3)]],
-    constant uint& qkv_dim [[buffer(4)]],
-    constant uint& projected_dim [[buffer(5)]],
-    constant uint& tokens [[buffer(6)]],
-    uint channel [[thread_position_in_grid]])
+template<bool verify>
+static inline void qwen4_recurrent_conv_chunk4_impl(
+    device float* state,
+    device const float* qkvz,
+    device const float* conv1d,
+    device float* qkv,
+    constant uint& qkv_dim,
+    constant uint& projected_dim,
+    constant uint& tokens,
+    device float* alternate,
+    uint channel)
 {
     if (channel >= qkv_dim) return;
 
@@ -69,11 +71,44 @@ kernel void qwen4_recurrent_conv_chunk4(
         oldest = middle;
         middle = newest;
         newest = current;
+        if (verify && token == 0) {
+            state[channel] = oldest;
+            state[qkv_dim + channel] = middle;
+            state[2 * qkv_dim + channel] = newest;
+        }
     }
 
-    state[channel] = oldest;
-    state[qkv_dim + channel] = middle;
-    state[2 * qkv_dim + channel] = newest;
+    device float* destination = verify ? alternate : state;
+    destination[channel] = oldest;
+    destination[qkv_dim + channel] = middle;
+    destination[2 * qkv_dim + channel] = newest;
+}
+
+kernel void qwen4_recurrent_conv_chunk4(
+    device float* state [[buffer(0)]],
+    device const float* qkvz [[buffer(1)]],
+    device const float* conv1d [[buffer(2)]],
+    device float* qkv [[buffer(3)]],
+    constant uint& qkv_dim [[buffer(4)]],
+    constant uint& projected_dim [[buffer(5)]],
+    constant uint& tokens [[buffer(6)]],
+    uint channel [[thread_position_in_grid]])
+{
+    qwen4_recurrent_conv_chunk4_impl<false>(state, qkvz, conv1d, qkv, qkv_dim, projected_dim, tokens, state, channel);
+}
+
+kernel void qwen4_recurrent_conv_chunk4_verify(
+    device float* state [[buffer(0)]],
+    device const float* qkvz [[buffer(1)]],
+    device const float* conv1d [[buffer(2)]],
+    device float* qkv [[buffer(3)]],
+    constant uint& qkv_dim [[buffer(4)]],
+    constant uint& projected_dim [[buffer(5)]],
+    constant uint& tokens [[buffer(6)]],
+    device float* alternate [[buffer(7)]],
+    uint channel [[thread_position_in_grid]])
+{
+    qwen4_recurrent_conv_chunk4_impl<true>(state, qkvz, conv1d, qkv, qkv_dim, projected_dim, tokens, alternate, channel);
 }
 
 // Normalize each Q and K head independently. The dispatch uses one SIMD group
@@ -164,22 +199,24 @@ kernel void qwen4_recurrent_delta_step(
 
 // One SIMD group owns one full 128-element state row for the entire causal
 // scan. Adjacent lanes access adjacent columns and keep four columns each.
-kernel void qwen4_recurrent_delta_chunk128(
-    device float* state [[buffer(0)]],
-    device const float* qkv [[buffer(1)]],
-    device const float* beta_alpha [[buffer(2)]],
-    device const float* dt_bias [[buffer(3)]],
-    device const float* ssm_a [[buffer(4)]],
-    device float* output [[buffer(5)]],
-    constant uint& recurrent_offset [[buffer(6)]],
-    constant uint& group_count [[buffer(7)]],
-    constant uint& value_heads [[buffer(8)]],
-    constant uint& qkv_dim [[buffer(9)]],
-    constant float& scale [[buffer(10)]],
-    constant uint& tokens [[buffer(11)]],
-    uint2 group [[threadgroup_position_in_grid]],
-    ushort lane [[thread_index_in_simdgroup]],
-    ushort simd_group [[simdgroup_index_in_threadgroup]])
+template<bool verify>
+static inline void qwen4_recurrent_delta_chunk128_impl(
+    device float* state,
+    device const float* qkv,
+    device const float* beta_alpha,
+    device const float* dt_bias,
+    device const float* ssm_a,
+    device float* output,
+    constant uint& recurrent_offset,
+    constant uint& group_count,
+    constant uint& value_heads,
+    constant uint& qkv_dim,
+    constant float& scale,
+    constant uint& tokens,
+    device float* alternate,
+    uint2 group,
+    ushort lane,
+    ushort simd_group)
 {
     const uint head = group.y;
     const uint row_index = group.x * 4 + simd_group;
@@ -207,12 +244,62 @@ kernel void qwen4_recurrent_delta_chunk128(
 
         const float result = simd_sum(dot(values, queries));
         if (lane == 0) output[token * value_heads * 128 + value_index] = result * scale;
+        if (verify && token == 0) {
+            row[0] = values.x;
+            row[32] = values.y;
+            row[64] = values.z;
+            row[96] = values.w;
+        }
     }
 
-    row[0] = values.x;
-    row[32] = values.y;
-    row[64] = values.z;
-    row[96] = values.w;
+    device float* destination = verify ? alternate + recurrent_offset + value_index * 128 + lane : row;
+    destination[0] = values.x;
+    destination[32] = values.y;
+    destination[64] = values.z;
+    destination[96] = values.w;
+}
+
+kernel void qwen4_recurrent_delta_chunk128(
+    device float* state [[buffer(0)]],
+    device const float* qkv [[buffer(1)]],
+    device const float* beta_alpha [[buffer(2)]],
+    device const float* dt_bias [[buffer(3)]],
+    device const float* ssm_a [[buffer(4)]],
+    device float* output [[buffer(5)]],
+    constant uint& recurrent_offset [[buffer(6)]],
+    constant uint& group_count [[buffer(7)]],
+    constant uint& value_heads [[buffer(8)]],
+    constant uint& qkv_dim [[buffer(9)]],
+    constant float& scale [[buffer(10)]],
+    constant uint& tokens [[buffer(11)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort simd_group [[simdgroup_index_in_threadgroup]])
+{
+    qwen4_recurrent_delta_chunk128_impl<false>(state, qkv, beta_alpha, dt_bias, ssm_a, output, recurrent_offset, group_count, value_heads,
+        qkv_dim, scale, tokens, state, group, lane, simd_group);
+}
+
+kernel void qwen4_recurrent_delta_chunk128_verify(
+    device float* state [[buffer(0)]],
+    device const float* qkv [[buffer(1)]],
+    device const float* beta_alpha [[buffer(2)]],
+    device const float* dt_bias [[buffer(3)]],
+    device const float* ssm_a [[buffer(4)]],
+    device float* output [[buffer(5)]],
+    constant uint& recurrent_offset [[buffer(6)]],
+    constant uint& group_count [[buffer(7)]],
+    constant uint& value_heads [[buffer(8)]],
+    constant uint& qkv_dim [[buffer(9)]],
+    constant float& scale [[buffer(10)]],
+    constant uint& tokens [[buffer(11)]],
+    device float* alternate [[buffer(12)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort simd_group [[simdgroup_index_in_threadgroup]])
+{
+    qwen4_recurrent_delta_chunk128_impl<true>(state, qkv, beta_alpha, dt_bias, ssm_a, output, recurrent_offset, group_count, value_heads,
+        qkv_dim, scale, tokens, alternate, group, lane, simd_group);
 }
 
 // One SIMD group handles one value head's RMS normalization and sigmoid gate.

@@ -23,7 +23,10 @@ build/qwen4-generate \
 The CLI emits continuation bytes on stdout and reports token IDs on stderr with
 `--trace`. The files use about 29.8 GiB of disk space together. Keep the shards
 in place while the CLI is running. On a device with sufficient Metal memory,
-`--resident-weights` uses one no-copy Metal buffer for the backbone.
+`--resident-weights` uses one no-copy Metal buffer for the backbone. Add
+`--metal-graph --resident-weights --prefill-batch 32 --mtp` to the example
+to use native greedy speculative decoding with one proposal per round.
+The windowed prefill configuration is `--metal-graph --prefill-batch 32`.
 
 ## Memory and scope
 
@@ -38,7 +41,7 @@ only the selected compressed rows from its separate shard. One token uses
 16 rows, or 1,152 compressed bytes before read coalescing. macOS can retain file
 pages between requests.
 
-This CLI is a single-session text prototype. Multimodal input, MTP,
+This CLI is a single-session text prototype. Multimodal input,
 concurrent sequences, and chat templates are outside this scope. The reference for
 the layer order and tensor layout is
 [llama.cpp qwen4exp](https://github.com/ggml-org/llama.cpp/blob/74e7f44650e264c311e777cd894e24f9847dc050/src/models/qwen4exp.cpp).
@@ -678,3 +681,49 @@ The draft and the Crystal target were measured separately on the 64 GiB
 M2 Max. This replay supports testing a live resident MTP path on code.
 General-purpose throughput and memory usage on a physical 32 GiB Mac
 remain unmeasured.
+
+
+### Native greedy MTP
+
+The resident Metal CLI verifies one native `blk.40` proposal with two
+target rows. The draft receives the previous target residual and maintains
+its own QSA cache. After acceptance the next draft call catches up the
+accepted token and scores the next proposal. Prompt seeding fills the draft
+cache without evaluating its experts or vocabulary head. The target writes
+GDN state for both candidate outcomes during verification. On rejection it
+retains the first-row state, discards the last QSA position, and restores
+the PLE token history. The two GDN state buffers remain on Metal.
+
+This is an opt-in greedy mode for the resident UD-IQ4_XS checkpoint. It
+uses the same context limit as the base CLI. With generation limited to
+one or two outputs, the decoder uses the ordinary greedy path because a
+speculative round is unnecessary.
+
+On the 64 GiB M2 Max, an A/B/B/A run used fresh resident sessions, width-32
+prefill, and 64 generated tokens per prompt. Both MTP runs matched all 192
+greedy IDs from the ordinary decoder. The generation interval measures the
+63 tokens after the first output and includes draft, verification, and
+state commit. The first-output interval includes initial Metal registration
+and draft-cache seeding.
+
+| Prompt | Greedy generation | Greedy MTP generation | Gain | Total greedy → MTP |
+| --- | ---: | ---: | ---: | ---: |
+| Crystal code | 30.70 tok/s | 39.09 tok/s | 27.3% | 7.13 → 7.03 s |
+| English dialogue | 30.63 tok/s | 35.51 tok/s | 16.0% | 7.06 → 7.23 s |
+| Russian explanation | 30.18 tok/s | 34.43 tok/s | 14.1% | 7.25 → 7.48 s |
+
+The same run checked single-token generation and early stop after two
+emissions, then resumed the ordinary decoder and matched the third output.
+Peak Metal allocations were 19.25 GiB including the resident backbone.
+Swap usage stayed at its pre-run level.
+
+At the first sparse QSA cutoff, both decoders matched all six output IDs
+from a 2,050-token prompt and used 2,055 target positions. In that pair the
+first-output interval was 25.90 s for ordinary greedy and 29.52 s with MTP.
+Peak Metal allocations with MTP were 19.34 GiB and swap usage stayed flat.
+QSA pool replacement, recurrent state after mixed accept/reject sequences,
+and the Q5_K routed projection were also covered by the 46 Qwen4 specs
+run with Metal API and shader validation.
+The release CLI independently matched the five prompt IDs, twelve output
+IDs, and 56 output bytes in resident greedy, resident MTP, and windowed
+greedy modes. It rejected MTP flags in windowed mode before loading weights.
