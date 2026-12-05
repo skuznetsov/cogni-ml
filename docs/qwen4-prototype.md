@@ -3106,3 +3106,38 @@ predicted proposal coverage but did not predict wall-clock gain.
 Keep native W2 in the decoder. Revisit W3 after measuring a lower
 width-three verifier cost. The prototype patch and logs are in
 `build/qwen4-mtp-ngram/`.
+
+### Shared Q8_0 gate/up and SwiGLU in narrow decode
+
+For the 2,048 × 512 Q8_0 shared expert at W1 and W2, one operator
+reuses each activation load across gate and up, applies SwiGLU, and
+writes the input for the existing down projection. Its 128-threadgroup
+grid replaces two 32-threadgroup projection grids and the activation
+dispatch. Each dot product keeps the original lane assignment and
+reduction order. Wider batches and the Q5_K draft expert keep their
+existing dispatch paths.
+
+The isolated release comparison used the checked-in SwiGLU and real
+operator dimensions with synthetic Q8_0 weights. Both widths matched
+every output bit. Median GPU time for gate/up and SwiGLU was 77.4 to
+31.5 µs at W1 and 89.4 to 39.0 µs at W2. These timings are for a single
+host dispatch sequence per sample, with 16 samples per arm.
+
+The resident W1536 fast-prefill ABBA/BAAB model panel matched all
+96 continuation IDs on both fixtures, and the greedy panel matched
+the logit digest across the entire continuation.
+
+| Fixture | Greedy tok/s, base → fused | MTP tok/s, base → fused |
+|---|---:|---:|
+| 1,536-token Crystal | 45.31 → 46.83 | 62.97 → 64.54 |
+| 88-token prose | 46.81 → 47.90 | 57.94 → 58.44 |
+
+Crystal improved in both modes in all four matched pairs. Prose
+improved in three of four greedy pairs and four of four MTP pairs.
+See `build/qwen4-shared-fusion-next/{operator-release,comparison}.log`.
+
+With Metal API and shader validation, the 2,050-token fixture passed
+all seven reference output IDs in resident W2048 greedy and MTP.
+The windowed W128 comparison matched all 16 prose IDs and the
+continuation logit digest. All 54 focused specs passed. See
+`build/qwen4-shared-fusion-next/{final-specs,final-validation}.log`.

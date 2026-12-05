@@ -15,6 +15,7 @@ require "./batch_projection"
       getter experts : Int32
 
       private KERNELS = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/moe.metal") }}
+      private SHARED_GATE_UP_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/shared_gateup_q8.metal") }}
       private DENSE_KERNELS = {{ read_file("#{__DIR__}/../../../metal/kernels/shared/gemm_q56k.metal") }}
       # The direct IQ4_XS NR4 path wins through its 128-token limit.
       private MMA_MIN_PREFILL_TOKENS = 129
@@ -266,9 +267,13 @@ require "./batch_projection"
         end
 
         encode_dense(encoder, TensorType::F32, weights.shared_router, input, shared_logit, @hidden, 1, tokens) unless paired_router
-        encode_dense(encoder, @shared_type, weights.shared_gate, input, shared_gate, @hidden, @shared, tokens)
-        encode_dense(encoder, @shared_type, weights.shared_up, input, shared_up, @hidden, @shared, tokens)
-        encode_swiglu(encoder, shared_gate, shared_up, tokens * @shared)
+        if fused_shared_gate_up?(tokens)
+          encode_shared_gate_up(encoder, weights, input, shared_gate, tokens)
+        else
+          encode_dense(encoder, @shared_type, weights.shared_gate, input, shared_gate, @hidden, @shared, tokens)
+          encode_dense(encoder, @shared_type, weights.shared_up, input, shared_up, @hidden, @shared, tokens)
+          encode_swiglu(encoder, shared_gate, shared_up, tokens * @shared)
+        end
         encode_dense(encoder, @shared_type, weights.shared_down, shared_gate, shared_down, @shared, @hidden, tokens)
 
         encode_combine(encoder, down, probabilities, shared_down, shared_logit, output, tokens)
@@ -499,6 +504,24 @@ require "./batch_projection"
         encoder.set_value(@experts.to_u32, 3)
         encoder.set_value(@top_k.to_u32, 4)
         encoder.dispatch_threadgroups({tokens, 1, 1}, {32, 1, 1})
+      end
+
+      private def fused_shared_gate_up?(tokens : Int32) : Bool
+        @shared_type.q8_0? && @hidden == 2048 && @shared == 512 && tokens.in?(1..2)
+      end
+
+      private def encode_shared_gate_up(encoder : ML::Metal::ComputeEncoder, weights : Weights,
+                                        input : View, output : View, tokens : Int32) : Nil
+        pipeline = ML::Metal::PipelineCache.get_or_compile("qwen4_shared_gateup_q8_swiglu_fused", SHARED_GATE_UP_SOURCE)
+        encoder.set_pipeline(pipeline)
+        encoder.set_buffer(weights.shared_gate.buffer, 0, offset: weights.shared_gate.offset)
+        encoder.set_buffer(weights.shared_up.buffer, 1, offset: weights.shared_up.offset)
+        encoder.set_buffer(input.buffer, 2, offset: input.offset)
+        encoder.set_buffer(output.buffer, 3, ML::Metal::BufferAccess::Write, offset: output.offset)
+        encoder.set_value(@hidden.to_u32, 4)
+        encoder.set_value(@shared.to_u32, 5)
+        encoder.set_value(tokens.to_u32, 6)
+        encoder.dispatch_threadgroups({@shared // 4, 1, 1}, {128, 1, 1})
       end
 
       private def encode_swiglu(encoder, gate, up, count) : Nil
