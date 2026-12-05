@@ -2536,3 +2536,42 @@ and W1536 MTP matched the pre-change input IDs, output IDs and
 continuation bytes for the 1,536-token Crystal prompt and the
 2,050-token prompt that crosses the sparse QSA cutoff during
 generation. See `build/qwen4-gdn-decay/cli-validation.log`.
+
+A separate NumPy oracle evaluated the block form of the gated delta
+recurrence using direct products of the intervening decay coefficients.
+This avoids dividing cumulative decays when they underflow or contain
+a zero. Across widths 1, 2, 32 and 64, sequence lengths 1 to 141, and
+tests with a zero decay, underflow or aligned keys, the FP64 block and
+sequential forms agreed within 1.4e-15 for both outputs and carried
+state. The FP32 block outputs differed from the sequential FP64
+reference by at most 7.9e-7 on the same synthetic inputs. The probe
+tested the arithmetic on CPU. It gives no Metal timing or model-quality
+result. See `build/qwen4-wy-oracle/compare.py`.
+
+### F32 router weight sharing at widths two and three
+
+A Release probe shared each F32 weight load between two or three input
+rows of the resident routed and shared gate projection. W1 kept the
+existing kernel. At W3 the candidate also replaced the separate routed
+and shared projections with one dispatch.
+
+An isolated run under Metal API and GPU Validation matched the routed
+and shared logits bitwise and preserved both output guards for ten
+cases, including widths two and three, input dimensions 1, 71 and
+2,048, expert counts 1 through 256, and four-byte buffer offsets.
+The matched full-model ABBA/BAAB runs used a 1,408-token prefix of
+the canonical Crystal fixture and 16 timed starts in each process.
+Every target ID at widths 1, 2 and 3 matched the scalar tape. W2 used
+the target transaction. W3 excluded the draft and transaction.
+
+| Target width | Stock pooled median | Probe pooled median | Paired probe minus stock |
+| --- | ---: | ---: | --- |
+| 1 | 21.43 ms | 21.81 ms | -0.14, -0.81, +2.00, +0.08 ms |
+| 2 | 27.89 ms | 27.63 ms | +0.74, +1.33, -1.19, -0.92 ms |
+| 3 | 38.95 ms | 38.60 ms | +0.65, -1.57, -1.02, -0.85 ms |
+
+W2 had two slower and two faster pairs. The W3 pooled change was
+0.36 ms and the control W1 varied by 2.00 ms in one pair. The probe
+stays out of the decoder. The target-only runs did not measure complete
+MTP throughput. See `build/qwen4-router-share/operator-validation.log`
+and `build/qwen4-router-share/results/paired-20261205-132711/`.
