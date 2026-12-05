@@ -23,7 +23,7 @@ require "./expert_projection"
       private BLOCKED_MATRIX_CHANNELS = 64
       private WIDE_MATRIX_TILE_TOKENS = 64
       private WIDE_MATRIX_BATCH_TOKENS = {1536, 2048}
-      private BLOCKED_PARTIAL_MIN_TOKENS = 384
+      private BLOCKED_PARTIAL_MIN_TOKENS = 352
       private Q8_VECTOR_MAX_TOKENS = 15
       private Q8_VECTOR_OUTPUTS_PER_GROUP = 16
 

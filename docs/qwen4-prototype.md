@@ -2977,3 +2977,24 @@ The same validation passed for the canonical W1536 fixture and for a
 W1536 + W514 prompt crossing the sparse QSA cutoff during generation.
 Greedy and MTP matched the baseline input IDs, output IDs and continuation
 bytes on both fixtures. See `build/qwen4-neon-router-split/validation.log`.
+
+### Blocked dense projection crossover on partial batches
+
+The partial-batch threshold for blocked dense projections is 352 rows.
+Between the previous threshold of 384 and the new one, 352 rows
+already took the full-tile path. The changed dispatch covers 353–383
+rows. Full tiles, including W2048, keep the same dispatch.
+
+In a warm Release ABBA/BAAB sweep on the M2 Max, the blocked prefix
+saved 23.5–35.2 ms per prompt in all 32 pairs across 353, 367, 369 and
+383 input IDs on Crystal and prose fixtures. Median PP on the
+383-ID Crystal prompt went from 589.0 to 557.9 ms. Prompt-final
+logits matched bitwise in all 64 samples. The same projection
+choice at 79 and 88 IDs was slower in the short-batch sweep.
+
+The final dispatcher reproduced the 64 sweep digests in eight
+full-graph Release replays with Metal API and GPU Validation enabled.
+The projection spec additionally covers 351 and 353 rows against
+its CPU reference. All 54 focused specs passed. See
+`build/qwen4-neon-router-split/pp-band.log` and
+`build/qwen4-neon-router-split/pp-band-parity.log`.
