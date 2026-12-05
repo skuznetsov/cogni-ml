@@ -2440,3 +2440,36 @@ and transaction costs. The 75 tok/s estimate still requires about 4.8 ms
 less target time even before those costs. The production MTP path retains
 its two-position target. Raw runs are under
 `build/qwen4-w3-narrow/results/w3-mhc3-20261205-124134`.
+
+### Parallel MoE route tiles for resident prefill
+
+The resident MMA path counts route matches in four contiguous segments
+per expert, then emits the 32-route descriptors in expert order using
+exclusive tile and route offsets. Each descriptor retains the original
+token-major route order. Both projections still scatter by original
+route index, and the weighted combine still sums in router rank order.
+The two dispatches reuse the graph workspace and indirect grids, with
+4 KiB for the segment counts. The direct and compact-window paths use
+their existing entry points.
+
+On the 64 GiB M2 Max, a Release panel reused one W1536 resident graph
+and the canonical 1,536-token Crystal prompt. Each arm warmed up before
+measurement. ABBA and BAAB switched only the route-tile builder. The
+median warm prefill wall time went from 1,884.66 to 1,831.80 ms
+(815.0 to 838.5 tok/s). All four adjacent pairs saved 49–58 ms. Median
+GPU command time fell from 1,861.23 to 1,808.31 ms. The complete final
+logits matched bitwise in all four pairs. These wall times cover prompt
+prefill on an open decoder. See `build/qwen4-route-tiles/paired.log`.
+
+A separate timestamp trace measured 96.38 to 4.73 ms for the 40 route
+builds. Timestamp instrumentation changes the total command time, so the
+wall claim uses the uninstrumented panel. The standalone descriptor check
+compared all routes, tail padding, and both indirect grids against a CPU
+reference for empty input, a single expert, sparse experts, tile edges,
+and synthetic widths 129, 512 and 1536. The guarded Metal workspace spec
+also covers widths 128, 129, 512, 1024 and 1536 at a four-byte offset.
+
+All 54 Qwen4 specs passed in Release with Metal API and GPU validation.
+With both validators enabled, W1024 greedy, W1536 greedy, and W1536 MTP
+reproduced the previous generated IDs and bytes on both Crystal and the
+sparse QSA cutoff prompt. Evidence is under `build/qwen4-route-tiles/`.

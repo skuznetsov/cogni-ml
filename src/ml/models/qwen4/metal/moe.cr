@@ -21,6 +21,8 @@ require "./batch_projection"
       private MMA_TILE_WORDS = 34
       private MMA_TILE_BYTES = MMA_TILE_WORDS * sizeof(UInt32)
       private MMA_GRID_BYTES = 3 * sizeof(UInt32)
+      private MMA_ROUTE_THREADS = 128
+      private MMA_ROUTE_COUNT_BYTES = ExpertProjection::MAX_EXPERTS * (MMA_ROUTE_THREADS // 32) * sizeof(UInt32)
       private MMA_ROUTE_TILES = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/moe_mma_route_tiles.metal") }}
       private MMA_GATE_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/moe_mma_gate_up.metal") }}
       private MMA_GATE_WIDE_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/moe_mma_gate_up_wide.metal") }}
@@ -269,7 +271,7 @@ require "./batch_projection"
         end
         routes = tokens * @top_k
         group_words = mma_prefill?(tokens) ? MMA_TILE_WORDS : EXPERT_GROUP_DESCRIPTOR_WORDS
-        grid_words = mma_prefill?(tokens) ? 6 : 3
+        grid_words = mma_prefill?(tokens) ? 6 + MMA_ROUTE_COUNT_BYTES // sizeof(UInt32) : 3
         {tokens * @experts, routes, routes, routes * @intermediate, routes * @intermediate,
          routes * @hidden, tokens, tokens * @shared, tokens * @shared, tokens * @hidden,
          routes * group_words, grid_words}.map do |elements|
@@ -282,15 +284,29 @@ require "./batch_projection"
       end
 
       private def encode_mma_route_tiles(encoder, ids, groups, grid, routes, gate_columns : Int32, down_columns : Int32)
-        ids.validate!(routes.to_i64 * sizeof(UInt32), "wide route IDs")
+        id_bytes = routes.to_i64 * sizeof(UInt32)
+        counts_offset = grid.offset + 2 * MMA_GRID_BYTES
+        ids.validate!(id_bytes, "wide route IDs")
         groups.validate!(routes.to_i64 * MMA_TILE_BYTES, "wide expert tiles")
-        grid.validate!(2 * MMA_GRID_BYTES, "wide route indirect grids")
-        pipeline = ML::Metal::PipelineCache.get_or_compile("qwen4_moe_mma_route_tiles", MMA_ROUTE_TILES)
-        unless pipeline.max_total_threads_per_threadgroup >= ExpertProjection::MAX_EXPERTS
-          raise "Unsupported Metal expert tile group size"
+        grid.validate!(2 * MMA_GRID_BYTES + MMA_ROUTE_COUNT_BYTES, "wide route indirect grids and counts")
+        count = ML::Metal::PipelineCache.get_or_compile("qwen4_moe_mma_count_routes", MMA_ROUTE_TILES)
+        emit = ML::Metal::PipelineCache.get_or_compile("qwen4_moe_mma_emit_route_tiles", MMA_ROUTE_TILES)
+        {count, emit}.each do |pipeline|
+          unless pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= MMA_ROUTE_THREADS
+            raise "Unsupported Metal expert tile group size"
+          end
         end
-        encoder.set_pipeline(pipeline)
-        encoder.set_buffer(ids.buffer, 0, offset: ids.offset, length: routes.to_i64 * sizeof(UInt32))
+        shape = {ExpertProjection::MAX_EXPERTS, 1, 1}
+        threads = {MMA_ROUTE_THREADS, 1, 1}
+        encoder.set_pipeline(count)
+        encoder.set_buffer(ids.buffer, 0, offset: ids.offset, length: id_bytes)
+        encoder.set_buffer(grid.buffer, 1, ML::Metal::BufferAccess::Write,
+          offset: counts_offset, length: MMA_ROUTE_COUNT_BYTES)
+        encoder.set_value(routes.to_u32, 2)
+        encoder.dispatch_threadgroups(shape, threads)
+
+        encoder.set_pipeline(emit)
+        encoder.set_buffer(ids.buffer, 0, offset: ids.offset, length: id_bytes)
         encoder.set_buffer(groups.buffer, 1, ML::Metal::BufferAccess::Write,
           offset: groups.offset, length: routes.to_i64 * MMA_TILE_BYTES)
         encoder.set_buffer(grid.buffer, 2, ML::Metal::BufferAccess::Write,
@@ -298,7 +314,8 @@ require "./batch_projection"
         params = StaticArray[routes.to_u32, ((@intermediate - 1) // gate_columns + 1).to_u32,
                              ((@hidden - 1) // down_columns + 1).to_u32, 0_u32]
         encoder.set_bytes(params.to_unsafe.as(Void*), sizeof(StaticArray(UInt32, 4)), 3)
-        encoder.dispatch_threadgroups({1, 1, 1}, {ExpertProjection::MAX_EXPERTS, 1, 1})
+        encoder.set_buffer(grid.buffer, 4, offset: counts_offset, length: MMA_ROUTE_COUNT_BYTES)
+        encoder.dispatch_threadgroups(shape, threads)
       end
 
       private def mma_gate_layout

@@ -274,12 +274,19 @@ require "../src/ml/metal/process_lease"
         {128, 129, 512, 1024, 1536}.each do |wide_tokens|
           wide_input = ML::MetalBuffer.from_array(Array(Float32).new(wide_tokens * hidden) { |i| input_values[i % input_values.size] })
           wide_output = ML::MetalBuffer.from_array(Array(Float32).new(wide_tokens * hidden + 2, -12345.0_f32))
-          wide_workspace = ML::MetalBuffer.new(fast_moe.workspace_bytes(wide_tokens))
+          workspace_bytes = fast_moe.workspace_bytes(wide_tokens)
+          wide_workspace = ML::MetalBuffer.new(workspace_bytes + 2 * sizeof(UInt32))
+          workspace_words = wide_workspace.contents.as(UInt32*)
+          last_word = workspace_bytes // sizeof(UInt32) + 1
+          workspace_words[0] = 0xdeadbeef_u32
+          workspace_words[last_word] = 0xdeadbeef_u32
           buffers.concat({wide_input, wide_output, wide_workspace})
           qwen4_moe_encode do |encoder|
             fast_moe.encode(encoder, weights, Qwen4Moe::View.new(wide_input), Qwen4Moe::View.new(wide_output, 4_i64),
-              Qwen4Moe::View.new(wide_workspace), wide_tokens)
+              Qwen4Moe::View.new(wide_workspace, 4_i64), wide_tokens)
           end
+          workspace_words[0].should eq(0xdeadbeef_u32)
+          workspace_words[last_word].should eq(0xdeadbeef_u32)
           wide_actual = wide_output.read(wide_tokens * hidden + 2)
           wide_actual.first.should eq(-12345.0_f32)
           wide_actual.last.should eq(-12345.0_f32)
