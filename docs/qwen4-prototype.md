@@ -3412,3 +3412,36 @@ scan on its full chunk and matched the old scan's logits and all seven
 continuation IDs across the QSA sparse cutoff. See
 `build/qwen4-wy-gpu/production-holdout.log` and
 `build/qwen4-wy-gpu/production-sparse.log`.
+
+### W2048 FP32 WY prototype
+
+The isolated Release probe used 32-token chunks, 16 query/key heads,
+and 32 value/state heads of width 128. It prepared the triangular
+factors and formed W and U in parallel across chunks and heads. A
+persistent FP32 MMA kernel applied the chunks in order, retained the
+state in SIMD matrices, and wrote the final state once. Decay
+transport used products over each interval and required no prefix
+division. At W2048, the factor and W/U buffers used 88.5 MiB combined.
+
+| Variant | Scan reference | Full WY | Factor preparation | W/U | State and output |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Initial factors and persistent state | 4.45 ms | 17.14 ms | 5.90 ms | 0.59 ms | 10.55 ms |
+| SIMD matrix factors and persistent state | 3.45 ms | 13.02 ms | 1.94 ms | 0.58 ms | 10.45 ms |
+| SIMD matrix factors and shared W/Q tiles, eight SIMD groups | 3.45 ms | 12.99 ms | 1.93 ms | 0.58 ms | 10.22 ms |
+
+Times are M2 Max GPU medians for one synthetic W2048 layer with a
+nonzero initial state and normal decay. Full-pass ABBA and isolated
+stage timestamps come from separate commands. The first row used the
+original scan, and the other rows used the four-state-row scan. Shared
+W/Q tiles with one, two, and four SIMD groups took 35.13, 16.19,
+and 14.31 ms end to end, respectively. The 18-case correctness sweep
+covered W32, W64, and W2048, zero and nonzero initial state, and normal,
+zero, and near-unit decay. The largest absolute differences against the
+scan were 1.05e-7 for output and 1.73e-6 for final state. Both paths were
+bitwise repeatable in the A/A test.
+
+The runtime uses the four-state-row scan. The measured 32-token WY
+geometry spends more time applying the state and output matrices alone
+than the complete scan takes. See `build/qwen4-wy-gpu/wy-v1.log`,
+`wy-fast.log`, `wy-tiled-1.log`, `wy-tiled-2.log`, `wy-tiled-4.log`, and
+`wy-tiled-8-full.log` in the same directory.
