@@ -16,7 +16,8 @@ require "./batch_projection"
 
       private KERNELS = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/moe.metal") }}
       private DENSE_KERNELS = {{ read_file("#{__DIR__}/../../../metal/kernels/shared/gemm_q56k.metal") }}
-      private MMA_MIN_PREFILL_TOKENS = 80
+      # The direct IQ4_XS NR4 path wins through its 128-token limit.
+      private MMA_MIN_PREFILL_TOKENS = 129
       private MMA_TILE_WORDS = 34
       private MMA_TILE_BYTES = MMA_TILE_WORDS * sizeof(UInt32)
       private MMA_GRID_BYTES = 3 * sizeof(UInt32)

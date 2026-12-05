@@ -233,7 +233,9 @@ require "../src/ml/metal/process_lease"
         # Repeat the independently checked rows to exercise full and tail
         # expert tiles with distinct routes, as well as the output bounds.
         fast_moe = Qwen4Moe.new(hidden, intermediate, shared, experts, top_k, fast_prefill: true)
-        {81, 512}.each do |wide_tokens|
+        fast_moe.workspace_bytes(128).should eq(moe.workspace_bytes(128))
+        fast_moe.workspace_bytes(129).should be > moe.workspace_bytes(129)
+        {128, 129, 512}.each do |wide_tokens|
           wide_input = ML::MetalBuffer.from_array(Array(Float32).new(wide_tokens * hidden) { |i| input_values[i % input_values.size] })
           wide_output = ML::MetalBuffer.from_array(Array(Float32).new(wide_tokens * hidden + 2, -12345.0_f32))
           wide_workspace = ML::MetalBuffer.new(fast_moe.workspace_bytes(wide_tokens))

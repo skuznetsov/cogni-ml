@@ -1060,8 +1060,9 @@ under the same validation.
 
 ### Fast prefill for partial chunks
 
-Matrix QSA and batched PLE start at 32 tokens. The routed MoE matrix
-path starts at 80 tokens. In a warmed comparison on the 64 GiB M2 Max,
+Matrix QSA and batched PLE start at 32 tokens. The initial routed MoE
+matrix threshold was 80 tokens, before vectorizing direct IQ4_XS.
+In a warmed comparison on the 64 GiB M2 Max,
 enabling MoE MMA at width 32 increased chunk time from 241 to 270 ms
 on Crystal source and from 246 to 306 ms on prose with matrix QSA
 and batched PLE active in both arms.
@@ -1227,6 +1228,34 @@ and pread staging. Neither run added swapouts on the 64 GiB machine.
 The physical 32 GiB memory probe remains open. The 51 Qwen4 specs
 passed with Metal API and GPU Validation enabled, including CPU
 projection comparisons on both sides of the new dispatch cutoffs.
+
+### Routed MoE crossover after IQ4_XS vectorization
+
+Fast prefill selects routed MoE MMA from 129 tokens. A same-process
+Release comparison on the 64 GiB M2 Max switched only the routed MoE
+path, leaving matrix QSA and batched PLE enabled in both arms. Each
+fixture used two warm samples per arm in ABBA or BAAB order.
+
+| Input chunk | Direct (ms) | MMA (ms) |
+| --- | ---: | ---: |
+| Prose, 88 tokens | 375 | 482 |
+| Crystal, 88 tokens | 373 | 550 |
+| Crystal, 128 tokens | 573 | 622 |
+| Crystal, 129 tokens | 756 | 639 |
+| Crystal, 512 tokens | 2,914 | 1,533 |
+| Crystal tail, 88 tokens after 512 | 386 | 629 |
+| Crystal tail, 128 tokens after 512 | 527 | 620 |
+
+The direct path lost its IQ4_XS NR4 kernel at width 129, and MMA won at
+all tested widths from 129 through 512. All 14 fixtures agreed on the
+next-token ID. Switching from MMA to direct changed teacher-forced
+mean NLL from 2.37504 to 2.38423 on eight prose targets and from
+0.85483 to 0.84853 on 128 Crystal targets. Top-1 counts on those targets
+were unchanged. All 51 Qwen4 specs passed with Metal API and GPU
+Validation. Under the same validation, greedy and MTP emitted the
+same six IDs on both the 88-token prose prompt and the 600-token
+Crystal prompt with a partial final chunk. Both early-stop runs ended
+after two tokens.
 
 ### Batched native MTP draft
 
