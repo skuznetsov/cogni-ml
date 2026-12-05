@@ -1760,6 +1760,24 @@ The 52 Qwen4 specs passed in Release with Metal API and GPU Validation.
 In a validation run on the 2,050-token fixture, greedy and native MTP
 matched all seven reference continuation IDs across the QSA cutoff.
 
+A second same-process panel reversed warm-up order and measured the
+three PLE gathers separately. All six paired GPU comparisons favored
+the blocked kernel, with arm medians of 2.514 and 2.378 s. Wall medians
+were 2.662 and 2.754 s, with three pairs faster and three slower. The
+synchronous gather for the first 512 rows varied from 27 to 557 ms.
+Subtracting measured GPU time and this first gather from elapsed time
+left 71–98 ms across the 12 measured runs. The two later gathers use
+the existing read-ahead worker. The panel indicates that the first
+gather dominates run-to-run wall variation in this workload.
+
+The same FP32 layout also produced identical outputs in exploratory
+operator trials at width 512 for Q8_0 `blk.0.ssm_out.weight`, Q6_K
+`blk.0.hc_attn_up.weight`, and the first 512 output channels of BF16
+`blk.11.indexer.q_proj.weight`. Interleaved arm medians were 1.954 to
+1.462 ms, 0.681 to 0.452 ms, and 0.683 to 0.539 ms, respectively.
+These operators were evaluated in isolation. The production dispatcher
+in this branch only changes Q5_K.
+
 ### Batched native MTP draft
 
 The single MTP block encodes one command buffer per prefill chunk. Each
@@ -1824,6 +1842,38 @@ live first proposal disagreed with the stored llama.cpp top-1 on four
 of 27 available anchors (two English and two Russian). One disagreement
 changed the acceptance result. These figures describe the fixed replay,
 not live independent generation or cross-engine parity.
+
+### QSA width-four switch and fresh decode profile
+
+A Release profile at `4f7917ef` used ABBA and BAAB at position 1,536 of
+the resident UD-IQ4_XS Crystal fixture. W1 scored with the GPU greedy
+head. W2 used the real blk.40 candidate and the transactional verifier.
+The command-buffer GPU medians over four samples per arm were 23.48
+and 30.28 ms. The paired median difference was 6.73 ms. The largest
+stage increments were GDN (1.79 ms), routed-expert down (1.32 ms),
+QSA (1.21 ms), and routed gate and up combined (0.95 ms). The scored
+draft added 2.60 ms wall on a separately measured interval. W1 selected
+ID 7320 and W2 verified the pair [7320, 14116] throughout.
+
+A separate Release replay changed only the width-four QSA kernel, from
+the production shared-KV tile to the short per-head kernel with a
+four-row limit. The replay used 16 matched starts after a 1,408-token
+Crystal prefix, two measured cycles per arm after warm-up, and
+scored only the last row with the normal full-logit head.
+
+| Target path | GPU median (ms) | Wall median (ms) |
+| --- | ---: | ---: |
+| W3 stock | 36.22 | 39.52 |
+| W4 stock | 61.00 | 66.54 |
+| W4 short QSA | 43.48 | 48.38 |
+
+For the two width-four arms, the median paired GPU reduction was
+17.54 ms. The remaining paired difference versus W3 was 7.07 ms.
+The two width-four arms agreed at all 16 scored positions and with W3
+followed by a single target step at those positions. This replay
+excludes draft, scoring of intermediate rows, and partial verification
+rollback. The result isolates the production QSA switch as a major
+cost at width four and leaves the native verifier at width two.
 
 ### Windowed width 128
 
