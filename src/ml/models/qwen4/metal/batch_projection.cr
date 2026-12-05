@@ -17,8 +17,10 @@ require "./expert_projection"
 
       private SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/batch_projection.metal") }} +
                        {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/batch_q8.metal") }} +
-                       {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/batch_matrix.metal") }}
+                       {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/batch_matrix.metal") }} +
+                       {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/batch_matrix_q5k.metal") }}
       private MATRIX_TILE = 32
+      private Q5K_MATRIX_CHANNELS = 64
       private Q8_VECTOR_MAX_TOKENS = 15
       private Q8_VECTOR_OUTPUTS_PER_GROUP = 16
 
@@ -31,7 +33,11 @@ require "./expert_projection"
         return false unless in_dim % type.block_elements == 0
         tile_rows = OUTPUTS_PER_GROUP
         tile_tokens = TOKENS_PER_GROUP
-        kernel_name = if tokens >= 16 && out_dim > 1 && in_dim % MATRIX_TILE == 0 && matrix_type?(type)
+        kernel_name = if type.q5_k? && tokens == MAX_TOKENS && out_dim % Q5K_MATRIX_CHANNELS == 0
+                        tile_rows = Q5K_MATRIX_CHANNELS
+                        tile_tokens = MATRIX_TILE
+                        "qwen4_q5k_blocked_w64_fp32"
+                      elsif tokens >= 16 && out_dim > 1 && in_dim % MATRIX_TILE == 0 && matrix_type?(type)
                         tile_rows = tile_tokens = MATRIX_TILE
                         "qwen4_dense_matrix_projection"
                       elsif type.q8_0? && tokens <= 2 && in_dim == 8192 && out_dim == 260
@@ -76,8 +82,10 @@ require "./expert_projection"
           offset: output.offset, length: output_bytes)
         encoder.set_value(in_dim.to_u32, 3)
         encoder.set_value(out_dim.to_u32, 4)
-        encoder.set_value(tokens.to_u32, 5)
-        encoder.set_value(matrix_format(type), 6) if tile_rows == MATRIX_TILE
+        unless tile_rows == Q5K_MATRIX_CHANNELS
+          encoder.set_value(tokens.to_u32, 5)
+          encoder.set_value(matrix_format(type), 6) if tile_rows == MATRIX_TILE
+        end
         encoder.dispatch_threadgroups(
           {(out_dim - 1) // tile_rows + 1,
            (tokens - 1) // tile_tokens + 1, 1},

@@ -1729,6 +1729,37 @@ generated the same 64 IDs. Two captured route maps with 515 output
 channels matched the previous Q4_K kernel bitwise and preserved both
 output guards under Metal API and GPU Validation.
 
+### Blocked dense Q5_K matrix projection
+
+A 128-thread group computes 64 output channels for 32 tokens, loading
+contiguous 8×8 fragments from a 12 KiB FP32 operand tile. It decodes 16
+adjacent Q5_K weights per lane into registers before the staging barrier
+and writes complete result tiles directly to the output. The dispatcher
+uses this kernel for 512 tokens and an output width divisible by 64;
+other shapes use the existing kernels.
+
+Release operator trials used the real Q5_K `blk.0.attn_qkv_gate.weight`
+matrix (2,048 inputs, 12,288 outputs) at width 512 on the 64 GiB M2 Max.
+Each arm had 12 interleaved samples. The FP32 blocked layout reduced
+median GPU time from 5.131 to 3.682 ms with identical output. In a
+separate trial the same layout with half operands reached 3.337 ms
+against 5.065 ms for its W32 FP32 control. Its relative RMS error was
+0.000283 against the control, and the 1,536-token Crystal fixture
+changed its greedy continuation under MTP. The branch uses FP32.
+
+In a same-process A/B of the full 1,536-token Crystal prompt with
+`--fast-prefill --mtp`, each optimized run used 90 blocked projections.
+After one warm-up per arm, command-buffer GPU time through the first
+output fell from 2.598 to 2.401 s by arm median and improved in all four
+adjacent pairs. Wall time through first output was mixed (two pairs each
+way), so the panel does not establish an end-to-end speedup. All runs
+generated the same 64 IDs. The ordinary greedy path produced the same
+FP32 prefill logit digest in both arms.
+
+The 52 Qwen4 specs passed in Release with Metal API and GPU Validation.
+In a validation run on the 2,050-token fixture, greedy and native MTP
+matched all seven reference continuation IDs across the QSA cutoff.
+
 ### Batched native MTP draft
 
 The single MTP block encodes one command buffer per prefill chunk. Each
