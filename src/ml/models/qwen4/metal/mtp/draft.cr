@@ -55,7 +55,7 @@ require "../greedy_head"
       @output_weights : View
       @buffers = [] of ML::MetalBuffer
 
-      @target_input : ML::MetalBuffer
+      @seed_residual : ML::MetalBuffer
       @embedding_input : ML::MetalBuffer
       @hidden_norm : ML::MetalBuffer
       @embedding_norm : ML::MetalBuffer
@@ -106,32 +106,34 @@ require "../greedy_head"
           raise ex
         end
 
-        @target_input, @embedding_input, @hidden_norm, @embedding_norm, @eh_input, @streams,
+        @seed_residual, @embedding_input, @hidden_norm, @embedding_norm, @eh_input, @streams,
           @mixed, @inject, @block, @mhc_workspace, @attention_workspace, @moe_workspace,
           @head_mixed, @head_inject = allocate_buffers
       end
 
-      # `previous_target_rows[i]` is the target residual state consumed by the
-      # MTP block for `tokens[i]`, both flattened in stream-major order.
-      def advance(tokens : Indexable(Int32), previous_target_rows : Indexable(Array(Float32)),
-                  score_last : Bool = false) : Int32?
+      # Row zero is the initial all-zero target residual. Row one carries the
+      # last residual across the next target prefill chunk.
+      def seed_residual(*, saved : Bool = false) : View
+        row_view(View.new(@seed_residual), saved ? 1 : 0, STREAM_WIDTH)
+      end
+
+      # The draft consumes the target residual from the previous position.
+      # During prefill `leading_row` supplies position zero of this batch,
+      # followed by the first tokens.size - 1 rows in `target_rows`.
+      def advance(tokens : Indexable(Int32), target_rows : View, *,
+                  leading_row : View? = nil, save_tail : View? = nil, score_last : Bool = false) : Int32?
         ensure_open!
         raise IO::Error.new("Qwen4 draft failed during an earlier row") if @failed
-        unless tokens.size.in?(1..@prefill_batch) && tokens.size == previous_target_rows.size &&
-               @position + tokens.size <= @capacity
+        unless tokens.size.in?(1..@prefill_batch) && @position + tokens.size <= @capacity
           raise ArgumentError.new("Invalid Qwen4 MTP advance batch")
         end
 
         result = nil
         begin
           token_count = tokens.size.to_i32
-          target_rows = Array(Float32).new(tokens.size * STREAM_WIDTH)
           embedding_rows = Array(Float32).new(tokens.size * HIDDEN)
-          tokens.each_with_index do |token, index|
-            unless token.in?(0...@vocab) && previous_target_rows[index].size == STREAM_WIDTH
-              raise ArgumentError.new("Qwen4 MTP token or target residual has an invalid shape")
-            end
-            target_rows.concat(previous_target_rows[index])
+          tokens.each do |token|
+            raise ArgumentError.new("Qwen4 MTP token is out of range") unless token.in?(0...@vocab)
             embedding = @weights.row("token_embd.weight", token)
             unless embedding.size == HIDDEN
               raise ArgumentError.new("Qwen4 MTP token embedding has an invalid shape")
@@ -139,15 +141,20 @@ require "../greedy_head"
             embedding_rows.concat(embedding)
           end
 
-          @target_input.write(target_rows)
           @embedding_input.write(embedding_rows)
 
-          @weights.encode do |encoder|
+          after = if tail = save_tail
+                    ->(command : ML::Metal::CommandBuffer) do
+                      save_seed_residual(command, tail)
+                      nil
+                    end
+                  end
+          @weights.encode(after: after) do |encoder|
             layer = LayerWeights.new(@weights, encoder)
             encode_rms(encoder, View.new(@embedding_input), layer.vector("nextn.enorm.weight"),
               View.new(@embedding_norm), HIDDEN, token_count)
-            encode_rms(encoder, View.new(@target_input), layer.vector("nextn.hnorm.weight"),
-              View.new(@hidden_norm), STREAM_WIDTH, token_count)
+            encode_rms(encoder, target_rows, layer.vector("nextn.hnorm.weight"),
+              View.new(@hidden_norm), STREAM_WIDTH, token_count, leading_row: leading_row)
             encode_prepare_eh_input(encoder, token_count)
             encode_eh_projection(encoder, layer, token_count)
 
@@ -173,6 +180,17 @@ require "../greedy_head"
           raise ex
         end
         result
+      end
+
+      private def save_seed_residual(command : ML::Metal::CommandBuffer, tail : View) : Nil
+        bytes = STREAM_WIDTH * sizeof(Float32)
+        tail.validate!(bytes.to_i64, "MTP seed carry source")
+        blit = ML::Metal::BlitEncoder.new(command)
+        begin
+          blit.copy_buffer(tail.buffer, tail.offset.to_i32, @seed_residual, bytes, bytes)
+        ensure
+          blit.end_encoding
+        end
       end
 
       def close : Nil
@@ -213,17 +231,21 @@ require "../greedy_head"
       end
 
       private def encode_rms(encoder : ML::Metal::ComputeEncoder, input : View, gamma : View,
-                             output : View, width : Int32, tokens : Int32) : Nil
-        bytes = width.to_i64 * tokens * sizeof(Float32)
-        input.validate!(bytes, "MTP RMSNorm input")
-        gamma.validate!(width.to_i64 * sizeof(Float32), "MTP RMSNorm gamma")
-        output.validate!(bytes, "MTP RMSNorm output")
+                             output : View, width : Int32, tokens : Int32, *, leading_row : View? = nil) : Nil
+        stride = width.to_i64 * sizeof(Float32)
+        input.validate!(stride * (leading_row ? Math.max(1, tokens - 1) : tokens), "MTP RMSNorm input")
+        leading_row.try &.validate!(stride, "MTP RMSNorm leading row")
+        gamma.validate!(stride, "MTP RMSNorm gamma")
+        output.validate!(stride * tokens, "MTP RMSNorm output")
+        first = leading_row || input
         encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen4_mtp_rms_norm", INPUT_SOURCE))
         encoder.set_buffer(input.buffer, 0, offset: input.offset)
         encoder.set_buffer(gamma.buffer, 1, offset: gamma.offset)
         encoder.set_buffer(output.buffer, 2, ML::Metal::BufferAccess::Write, offset: output.offset)
         encoder.set_value(width.to_u32, 3)
         encoder.set_value(@epsilon, 4)
+        encoder.set_buffer(first.buffer, 5, offset: first.offset)
+        encoder.set_value(leading_row ? 1_u32 : 0_u32, 6)
         encoder.dispatch_threadgroups({1, tokens, 1}, {256, 1, 1})
       end
 
@@ -300,8 +322,10 @@ require "../greedy_head"
       end
 
       private def allocate_buffers
+        seed = allocate(2_i64 * STREAM_WIDTH * sizeof(Float32), false)
+        Bytes.new(seed.contents.as(UInt8*), STREAM_WIDTH * sizeof(Float32)).fill(0_u8)
         {
-          allocate(STREAM_WIDTH.to_i64 * @prefill_batch * sizeof(Float32), false),
+          seed,
           allocate(HIDDEN.to_i64 * @prefill_batch * sizeof(Float32), false),
           allocate(STREAM_WIDTH.to_i64 * @prefill_batch * sizeof(Float32), true),
           allocate(HIDDEN.to_i64 * @prefill_batch * sizeof(Float32), true),

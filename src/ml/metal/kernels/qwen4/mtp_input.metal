@@ -11,10 +11,14 @@ kernel void qwen4_mtp_rms_norm(
     device float* output [[buffer(2)]],
     constant uint& width [[buffer(3)]],
     constant float& epsilon [[buffer(4)]],
+    device const float* leading_row [[buffer(5)]],
+    constant uint& has_leading_row [[buffer(6)]],
     uint lane [[thread_index_in_threadgroup]],
     uint3 group_position [[threadgroup_position_in_grid]]) {
     const uint row = group_position.y;
-    device const float* row_input = input + row * width;
+    device const float* row_input = has_leading_row && row == 0
+        ? leading_row
+        : input + (row - has_leading_row) * width;
     device float* row_output = output + row * width;
     threadgroup float partial[QWEN4_MTP_NORM_THREADS];
     float sum = 0.0f;

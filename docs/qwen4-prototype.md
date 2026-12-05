@@ -3052,3 +3052,25 @@ was slower in all eight pairs. Median decode rate fell from 61.93
 to 51.53 tok/s on Crystal and from 58.93 to 49.05 tok/s on prose.
 The candidate stays out of the decoder. See
 `build/qwen4-neon-router-split/q5-mtp.log`.
+
+### GPU-resident target residuals for native MTP
+
+The draft consumes the target graph's final residual directly in Metal.
+Only the final residual at a target chunk boundary is copied, within
+the draft command buffer. This removes the full shared capture arena
+(64 MiB at W2048), host Float32 arrays, and their upload for the draft.
+Embedding lookup and the full-vocabulary Q6_K draft head are unchanged.
+
+A release ABBA/BAAB panel ran 96 output tokens per fixture, after one
+warmup, on M2 Max with UD-IQ4_XS and W1536 fast prefill. All 96 IDs
+matched on both fixtures in all eight runs. Median draft seed time
+went from 92.31 to 75.72 ms on 1,536-token Crystal and from 8.94 to
+4.52 ms on 88-token prose. One Crystal pair went in the other direction.
+Median decode rates were 64.41 vs 64.18 and 57.63 vs 57.86 tok/s,
+respectively. This panel did not establish a steady-state TG gain.
+See `build/qwen4-resident-residual/comparison.log`.
+
+Metal API and shader validation also matched the previous native MTP
+outputs byte for byte on the 1,536-token Crystal fixture, the
+2,050-token QSA cutoff fixture, and a 10-token prompt split into five
+two-row chunks to exercise repeated carry-buffer reuse.

@@ -244,7 +244,7 @@ require "./greedy_head"
       @ple : Ple? = nil
       @closed = false
       @greedy_head : GreedyHead? = nil
-      @captured_streams : View? = nil
+      @captured_rows = 0
 
       @activation : Activation
       @mixing : Mhc
@@ -267,7 +267,6 @@ require "./greedy_head"
         @activation, @block, @logits, @scratch = begin
           if mtp
             @greedy_head = GreedyHead.new(@width, @vocab, 2)
-            @captured_streams = allocate(@width.to_i64 * @streams * @prefill_batch * sizeof(Float32), ML::StorageMode::Shared)
           end
           configs.each do |config|
             @layers << case config
@@ -329,6 +328,7 @@ require "./greedy_head"
            (greedy && (logits || slots > 2)) || (verify && !(greedy && slots == 2))
           raise ArgumentError.new("Invalid Qwen4 MTP graph advance")
         end
+        @captured_rows = 0
 
         slots.times do |slot|
           embedding = embeddings[slot]
@@ -358,8 +358,7 @@ require "./greedy_head"
           end
           @weights.encode { |encoder| encode_head(encoder, slots - 1) } if logits
         else
-          after = ->(command : ML::Metal::CommandBuffer) { capture_streams(command, slots) } if capture
-          @weights.encode(after: after) do |encoder|
+          @weights.encode do |encoder|
             @layers.each_with_index do |layer, index|
               encode_layer(encoder, layer, index, position, slots, nil, verify: verify)
             end
@@ -370,6 +369,7 @@ require "./greedy_head"
             end
           end
         end
+        @captured_rows = slots if capture
         @logits.buffer.read(@vocab) if logits
       end
 
@@ -377,11 +377,15 @@ require "./greedy_head"
         @greedy_head.not_nil!.read(slot)
       end
 
-      def captured_stream(slot : Int32) : Array(Float32)
-        elements = @width * @streams
-        view = row(@captured_streams.not_nil!, slot, elements)
-        data = (view.buffer.contents.as(UInt8*) + view.offset).as(Float32*)
-        Array(Float32).new(elements) { |index| data[index] }
+      # The target and draft execute synchronously. The view expires at the
+      # next target advance or close.
+      def captured_streams(slot : Int32, rows : Int32 = 1) : View
+        unless !@closed && slot >= 0 && rows.in?(1..(@captured_rows - slot))
+          raise ArgumentError.new("Qwen4 captured residual rows are out of bounds")
+        end
+        stride = @width.to_i64 * @streams * sizeof(Float32)
+        source = @activation.secondary
+        View.new(source.buffer, source.offset + slot * stride, rows * stride)
       end
 
       def resolve_verification(position : Int32, accepted : Bool) : Nil
@@ -390,18 +394,6 @@ require "./greedy_head"
           when RecurrentBlock then layer.resolve_verification(accepted)
           when AttentionBlock then layer.discard_last(position + 1) unless accepted
           end
-        end
-      end
-
-      private def capture_streams(command : ML::Metal::CommandBuffer, slots : Int32) : Nil
-        source = @activation.secondary
-        destination = @captured_streams.not_nil!
-        blit = ML::Metal::BlitEncoder.new(command)
-        begin
-          blit.copy_buffer(source.buffer, source.offset.to_i32, destination.buffer, destination.offset.to_i32,
-            slots * @width * @streams * sizeof(Float32))
-        ensure
-          blit.end_encoding
         end
       end
 

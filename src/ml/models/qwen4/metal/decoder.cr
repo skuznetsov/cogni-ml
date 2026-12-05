@@ -229,14 +229,14 @@ require "./mtp/draft"
           return unless yield input
 
           remaining = max_tokens - 1
-          pending : {Int32, Array(Float32)}? = nil
+          pending : Int32? = nil
           while remaining > 0
             candidate = if remaining > 1
                           # The draft cache is one row behind after acceptance.
                           if catch_up = pending
-                            draft.advance([catch_up[0], input], [catch_up[1], prior], score_last: true).not_nil!
+                            draft.advance([catch_up, input], prior, score_last: true).not_nil!
                           else
-                            draft.advance([input], [prior], score_last: true).not_nil!
+                            draft.advance([input], prior, score_last: true).not_nil!
                           end
                         end
             before_verify = @position
@@ -266,9 +266,8 @@ require "./mtp/draft"
 
             input = best
             if remaining > 1
-              first_stream = graph.captured_stream(0)
-              prior = accepted ? graph.captured_stream(1) : first_stream
-              pending = accepted ? {candidate.not_nil!, first_stream} : nil
+              prior = graph.captured_streams(0, accepted ? 2 : 1)
+              pending = accepted ? candidate : nil
             end
           end
         rescue ex
@@ -289,19 +288,21 @@ require "./mtp/draft"
         best
       end
 
-      private def seed_mtp(graph : Graph, draft : Mtp::DraftGraph, prompt : Indexable(Int32)) : {Int32, Array(Float32)}
-        prior = Array(Float32).new(@streams * @hidden, 0_f32)
+      private def seed_mtp(graph : Graph, draft : Mtp::DraftGraph, prompt : Indexable(Int32)) : {Int32, ExpertProjection::View}
+        prior = draft.seed_residual
         logits = nil
         each_prefill_chunk(prompt) do |chunk, packed_ple|
-          logits = advance_graph(graph, chunk, @position + chunk.size == prompt.size, capture: true, packed_ple: packed_ple)
+          final_chunk = @position + chunk.size == prompt.size
+          logits = advance_graph(graph, chunk, final_chunk, capture: true, packed_ple: packed_ple)
           @position += chunk.size
           offset = 0
           chunk.each_slice(draft.prefill_batch) do |draft_chunk|
-            draft_inputs = [prior]
-            (draft_chunk.size - 1).times { |slot| draft_inputs << graph.captured_stream(offset + slot) }
-            draft.advance(draft_chunk, draft_inputs)
+            rows = graph.captured_streams(offset, draft_chunk.size)
             offset += draft_chunk.size
-            prior = graph.captured_stream(offset - 1)
+            tail = graph.captured_streams(offset - 1)
+            carry = offset == chunk.size && !final_chunk
+            draft.advance(draft_chunk, rows, leading_row: prior, save_tail: carry ? tail : nil)
+            prior = carry ? draft.seed_residual(saved: true) : tail
           end
         end
         {self.class.greedy(logits.not_nil!), prior}
