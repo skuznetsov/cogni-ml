@@ -37,11 +37,11 @@ require "../src/ml/metal/process_lease"
       packed = qwen4_expert_fixture(in_dim, out_dim, experts, type)
       input_values = Array(Float32).new(input_rows * in_dim) { |i| (((31 * i + i // in_dim) % 79) - 39).to_f32 / 41 }
       output_values = Array(Float32).new(route_ids.size * out_dim + 2, -12345.0_f32)
-      weights = ML::MetalBuffer.new(packed.size.to_i64 + 8)
+      weights = ML::MetalBuffer.new(packed.size.to_i64 + 4)
       input = ML::MetalBuffer.new(input_values.size.to_i64 * 4 + 4)
       ids = ML::MetalBuffer.new(route_ids.size.to_i64 * 4 + 4)
       output = ML::MetalBuffer.from_array(output_values)
-      weights.contents.as(UInt8*).+(8).copy_from(packed.to_unsafe, packed.size)
+      weights.contents.as(UInt8*).+(4).copy_from(packed.to_unsafe, packed.size)
       input.contents.as(Float32*).+(1).copy_from(input_values.to_unsafe, input_values.size)
       ids.contents.as(UInt32*).+(1).copy_from(route_ids.to_unsafe, route_ids.size)
       yield weights, input, ids, output, packed, input_values
@@ -68,13 +68,13 @@ require "../src/ml/metal/process_lease"
   describe Qwen4Projection do
     it "matches CPU projection at Qwen4 width for one token and eight selected experts" do
       in_dim = 2048
-      out_dim = 9
+      out_dim = 19
       experts = 256
       route_ids = [255_u32, 1_u32, 7_u32, 128_u32, 42_u32, 0_u32, 13_u32, 254_u32]
       qwen4_projection_resources(in_dim, out_dim, experts, 1, route_ids) do |weights, input, ids, output, packed, input_values|
         layout = Qwen4Projection.new(in_dim, out_dim, experts)
         qwen4_encode do |encoder|
-          layout.encode(encoder, Qwen4Projection::View.new(weights, 8_i64), Qwen4Projection::View.new(input, 4_i64),
+          layout.encode(encoder, Qwen4Projection::View.new(weights, 4_i64), Qwen4Projection::View.new(input, 4_i64),
             Qwen4Projection::View.new(ids, 4_i64), Qwen4Projection::View.new(output, 4_i64), 1, 8)
         end
         qwen4_assert_projection(output, packed, input_values, route_ids, in_dim, out_dim, experts, 8)
@@ -82,18 +82,22 @@ require "../src/ml/metal/process_lease"
     end
 
     it "preserves route order for token and routed inputs, including repeated and invalid expert IDs" do
-      in_dim = 512
+      in_dim = 768
       out_dim = 5
       experts = 3
       route_ids = [2_u32, 0_u32, 0_u32, 1_u32, 1_u32, UInt32::MAX]
-      {false, true}.each do |per_route|
-        qwen4_projection_resources(in_dim, out_dim, experts, per_route ? 6 : 3, route_ids) do |weights, input, ids, output, packed, input_values|
-          layout = Qwen4Projection.new(in_dim, out_dim, experts)
-          qwen4_encode do |encoder|
-            layout.encode(encoder, Qwen4Projection::View.new(weights, 8_i64), Qwen4Projection::View.new(input, 4_i64),
-              Qwen4Projection::View.new(ids, 4_i64), Qwen4Projection::View.new(output, 4_i64), 3, 2, input_per_route: per_route)
+      {2, 3}.each do |tokens|
+        routes_per_token = route_ids.size // tokens
+        {false, true}.each do |per_route|
+          input_rows = per_route ? route_ids.size : tokens
+          qwen4_projection_resources(in_dim, out_dim, experts, input_rows, route_ids) do |weights, input, ids, output, packed, input_values|
+            layout = Qwen4Projection.new(in_dim, out_dim, experts)
+            qwen4_encode do |encoder|
+              layout.encode(encoder, Qwen4Projection::View.new(weights, 4_i64), Qwen4Projection::View.new(input, 4_i64),
+                Qwen4Projection::View.new(ids, 4_i64), Qwen4Projection::View.new(output, 4_i64), tokens, routes_per_token, input_per_route: per_route)
+            end
+            qwen4_assert_projection(output, packed, input_values, route_ids, in_dim, out_dim, experts, per_route ? 1 : routes_per_token)
           end
-          qwen4_assert_projection(output, packed, input_values, route_ids, in_dim, out_dim, experts, per_route ? 1 : 2)
         end
       end
     end
@@ -101,13 +105,13 @@ require "../src/ml/metal/process_lease"
     {ML::GGUF::TensorType::Q4_K, ML::GGUF::TensorType::Q5_K}.each do |type|
       it "matches routed #{type} down projection including packed minima" do
         in_dim = 512
-        out_dim = 7
+        out_dim = type.q4_k? ? 19 : 7
         experts = 9
         route_ids = [8_u32, 0_u32, 1_u32, 8_u32, 3_u32, 9_u32]
         qwen4_projection_resources(in_dim, out_dim, experts, 6, route_ids, type) do |weights, input, ids, output, packed, input_values|
           layout = Qwen4Projection.new(in_dim, out_dim, experts, type: type)
           qwen4_encode do |encoder|
-            layout.encode(encoder, Qwen4Projection::View.new(weights, 8_i64), Qwen4Projection::View.new(input, 4_i64),
+            layout.encode(encoder, Qwen4Projection::View.new(weights, 4_i64), Qwen4Projection::View.new(input, 4_i64),
               Qwen4Projection::View.new(ids, 4_i64), Qwen4Projection::View.new(output, 4_i64), 2, 3, input_per_route: true)
           end
           qwen4_assert_projection(output, packed, input_values, route_ids, in_dim, out_dim, experts, 1, type)
@@ -118,7 +122,7 @@ require "../src/ml/metal/process_lease"
     it "rejects truncated views, misalignment, and overlapping output before dispatch" do
       qwen4_projection_resources(256, 5, 1, 1, [0_u32]) do |weights, input, ids, output, _, _|
         layout = Qwen4Projection.new(256, 5, 1)
-        w = Qwen4Projection::View.new(weights, 8_i64)
+        w = Qwen4Projection::View.new(weights, 4_i64)
         x = Qwen4Projection::View.new(input, 4_i64)
         i = Qwen4Projection::View.new(ids, 4_i64)
         y = Qwen4Projection::View.new(output, 4_i64)

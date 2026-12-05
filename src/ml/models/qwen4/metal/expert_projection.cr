@@ -29,6 +29,8 @@ require "../../../formats/gguf/reader"
       private Q4_GROUPED_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/q4_k_grouped_expert_projection.metal") }}
       private SIMD_WIDTH = 32
       private OUTPUTS_PER_GROUP = 4
+      private VECTOR_OUTPUTS_PER_GROUP = 16
+      private VECTOR_MAX_TOKENS = 2
       MAX_EXPERTS = 256
       MAX_ROUTES_PER_TOKEN = 8
       MAX_TOKENS = 512
@@ -40,12 +42,13 @@ require "../../../formats/gguf/reader"
       getter weight_bytes : Int64
       @kernel : String
       @source : String
+      @vector_kernel : String?
 
       def initialize(@in_dim : Int32, @out_dim : Int32, @expert_count : Int32, *, type : TensorType = :iq4_xs)
-        @kernel, @source = case type
-                  when .iq4_xs? then {"qwen4_iq4_xs_expert_projection", IQ4_SOURCE}
-                  when .q4_k?   then {"qwen4_q4_k_expert_projection", Q4_SOURCE}
-                  when .q5_k?   then {"qwen4_q5k_expert_projection", Q5_SOURCE}
+        @kernel, @source, @vector_kernel = case type
+                  when .iq4_xs? then {"qwen4_iq4_xs_expert_projection", IQ4_SOURCE, "qwen4_iq4_xs_expert_projection_nr4"}
+                  when .q4_k?   then {"qwen4_q4_k_expert_projection", Q4_SOURCE, "qwen4_q4_k_expert_projection_nr4"}
+                  when .q5_k?   then {"qwen4_q5k_expert_projection", Q5_SOURCE, nil}
                   else
                     raise ArgumentError.new("Unsupported Qwen4 expert quantization #{type}")
                   end
@@ -101,7 +104,9 @@ require "../../../formats/gguf/reader"
           end
         end
 
-        pipeline = ML::Metal::PipelineCache.get_or_compile(@kernel, @source)
+        kernel = tokens <= VECTOR_MAX_TOKENS ? @vector_kernel : nil
+        outputs_per_group = kernel ? VECTOR_OUTPUTS_PER_GROUP : OUTPUTS_PER_GROUP
+        pipeline = ML::Metal::PipelineCache.get_or_compile(kernel || @kernel, @source)
         threads = SIMD_WIDTH * OUTPUTS_PER_GROUP
         unless pipeline.thread_execution_width == SIMD_WIDTH && pipeline.max_total_threads_per_threadgroup >= threads
           raise "Unsupported Metal SIMD layout for Qwen4 expert projection"
@@ -115,7 +120,7 @@ require "../../../formats/gguf/reader"
         encoder.set_buffer(expert_ids.buffer, 2, offset: expert_ids.offset, length: ids_bytes)
         encoder.set_buffer(output.buffer, 3, ML::Metal::BufferAccess::Write, offset: output.offset, length: output_bytes)
         encoder.set_bytes(params.to_unsafe.as(Void*), sizeof(StaticArray(UInt32, 4)), 4)
-        output_groups = (@out_dim - 1) // OUTPUTS_PER_GROUP + 1
+        output_groups = (@out_dim - 1) // outputs_per_group + 1
         encoder.dispatch_threadgroups({output_groups, routes, 1}, {threads, 1, 1})
       end
 

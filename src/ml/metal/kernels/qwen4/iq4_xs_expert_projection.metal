@@ -90,3 +90,83 @@ kernel void qwen4_iq4_xs_expert_projection(
     const float total = simd_sum(partial);
     if (lane == 0) output[output_index] = total;
 }
+
+static inline float4 qwen4_iq4_xs_nr4_lookup(uint packed, threadgroup const float* values) {
+    const uchar4 indices = as_type<uchar4>(packed & 0x0f0f0f0fu);
+    return float4(values[indices.x], values[indices.y], values[indices.z], values[indices.w]);
+}
+
+// Each SIMD group projects up to four rows. Sixteen lanes cover one block,
+// each taking eight consecutive packed bytes and both corresponding halves
+// of the input. The same input fragment is reused for all four rows.
+kernel void qwen4_iq4_xs_expert_projection_nr4(
+    device const uint* weights [[buffer(0)]],
+    device const packed_float4* input [[buffer(1)]],
+    device const uint* expert_ids [[buffer(2)]],
+    device float* output [[buffer(3)]],
+    constant uint* params [[buffer(4)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort thread_index [[thread_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort simdgroup [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float values[16];
+    if (thread_index < 16u) values[thread_index] = float(qwen4_iq4_xs_values[thread_index]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint blocks = params[0];
+    const uint out_dim = params[1];
+    const uint first_row = group.x * 16u + uint(simdgroup) * 4u;
+    if (first_row >= out_dim) return;
+    const uint rows = min(4u, out_dim - first_row);
+    device float* destination = output + ulong(group.y) * out_dim + first_row;
+    const uint expert = expert_ids[group.y];
+    if (expert >= params[2]) {
+        if (lane == 0) {
+            for (uint row = 0; row < rows; ++row) destination[row] = as_type<float>(0x7fc00000u);
+        }
+        return;
+    }
+
+    const uint lane_block = uint(lane) / 16u;
+    const uint scale_group = (uint(lane) % 16u) / 2u;
+    const uint half_group = uint(lane) % 2u;
+    const uint scale_shift = 4u * scale_group;
+    const uint high_shift = 16u + 2u * scale_group;
+    const ulong row_words = ulong(blocks) * 34ul;
+    device const uint* first_weight = weights + (ulong(expert) * out_dim + first_row) * row_words;
+    device const packed_float4* first_input = input + ulong(group.y / params[3]) * blocks * 64ul;
+    float accumulators[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (uint block = lane_block; block < blocks; block += 2u) {
+        device const packed_float4* x = first_input + ulong(block) * 64ul + scale_group * 8u + half_group * 2u;
+        const float4 xlo0 = float4(x[0]);
+        const float4 xlo1 = float4(x[1]);
+        const float4 xhi0 = float4(x[4]);
+        const float4 xhi1 = float4(x[5]);
+        device const uint* w = first_weight + ulong(block) * 34ul;
+
+        #pragma unroll
+        for (uint row = 0; row < 4u; ++row) {
+            if (row >= rows) break;
+            device const uint* weight = w + ulong(row) * row_words;
+            const uint header = weight[0];
+            const uint scale_lo = (weight[1] >> scale_shift) & 15u;
+            const uint scale_hi = (header >> high_shift) & 3u;
+            const float scale = float(as_type<half>(ushort(header))) * float(int(scale_lo | (scale_hi << 4u)) - 32);
+            const uint packed0 = weight[2u + scale_group * 4u + half_group * 2u];
+            const uint packed1 = weight[3u + scale_group * 4u + half_group * 2u];
+            float4 products = xlo0 * qwen4_iq4_xs_nr4_lookup(packed0, values);
+            products += xhi0 * qwen4_iq4_xs_nr4_lookup(packed0 >> 4u, values);
+            products += xlo1 * qwen4_iq4_xs_nr4_lookup(packed1, values);
+            products += xhi1 * qwen4_iq4_xs_nr4_lookup(packed1 >> 4u, values);
+            accumulators[row] += scale * ((products.x + products.y) + (products.z + products.w));
+        }
+    }
+
+    #pragma unroll
+    for (uint row = 0; row < 4u; ++row) {
+        if (row >= rows) break;
+        const float total = simd_sum(accumulators[row]);
+        if (lane == 0) destination[row] = total;
+    }
+}

@@ -287,10 +287,17 @@ require "../src/ml/metal/process_lease"
         end
         compact_weights = Qwen4Moe::Weights.new(weights.router, weights.shared_router, *packed_views,
           weights.shared_gate, weights.shared_up, weights.shared_down)
+        qwen4_moe_encode { |encoder| moe.encode(encoder, weights, x, y, scratch, 1) }
+        full_token = output.read(hidden + 1)
+        full_token.first.should eq(-12345.0_f32)
+        hidden.times do |channel|
+          reference = actual[1 + channel].to_f64
+          full_token[1 + channel].to_f64.should be_close(reference, 1.0e-5 + reference.abs * 1.0e-6)
+        end
         qwen4_moe_encode do |encoder|
           moe.encode(encoder, compact_weights, x, y, scratch, 1, compact_route: compact)
         end
-        output.read(hidden + 1).should eq(actual.first(hidden + 1))
+        output.read(hidden + 1).should eq(full_token)
 
         input.contents.as(Float32*)[hidden] = Float32::INFINITY
         qwen4_moe_encode { |encoder| moe.encode(encoder, weights, x, y, scratch, tokens) }

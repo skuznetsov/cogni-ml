@@ -98,3 +98,104 @@ kernel void qwen4_q4_k_expert_projection(
     const float total = simd_sum(partial);
     if (lane == 0) output[output_index] = total;
 }
+
+static inline uchar qwen4_q4_nr4_scale_byte(uint i, uint s0, uint s1, uint s2) {
+    const uint word = i < 4u ? s0 : (i < 8u ? s1 : s2);
+    return uchar((word >> ((i & 3u) * 8u)) & 0xffu);
+}
+
+static inline uchar2 qwen4_q4_nr4_scale_min(uint j, uint s0, uint s1, uint s2) {
+    if (j < 4u) {
+        return uchar2{uchar(qwen4_q4_nr4_scale_byte(j, s0, s1, s2) & 0x3fu),
+                     uchar(qwen4_q4_nr4_scale_byte(j + 4u, s0, s1, s2) & 0x3fu)};
+    }
+    return uchar2{
+        uchar((qwen4_q4_nr4_scale_byte(j + 4u, s0, s1, s2) & 0x0fu) |
+              ((qwen4_q4_nr4_scale_byte(j - 4u, s0, s1, s2) >> 6u) << 4u)),
+        uchar((qwen4_q4_nr4_scale_byte(j + 4u, s0, s1, s2) >> 4u) |
+              ((qwen4_q4_nr4_scale_byte(j, s0, s1, s2) >> 6u) << 4u))
+    };
+}
+
+// Each SIMD group handles four adjacent output rows, with one packed
+// payload word per lane in each Q4_K block. The low and high nibbles
+// share that single load across adjacent 32-value sub-blocks.
+kernel void qwen4_q4_k_expert_projection_nr4(
+    device const uchar* weights [[buffer(0)]],
+    device const packed_float4* input [[buffer(1)]],
+    device const uint* expert_ids [[buffer(2)]],
+    device float* output [[buffer(3)]],
+    constant uint* params [[buffer(4)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort simdgroup [[simdgroup_index_in_threadgroup]]) {
+    const uint blocks = params[0];
+    const uint out_dim = params[1];
+    const uint expert_count = params[2];
+    const uint routes_per_input = params[3];
+    const uint route = group.y;
+    const uint first_row = group.x * 16u + uint(simdgroup) * 4u;
+    if (first_row >= out_dim) return;
+    const uint rows = min(4u, out_dim - first_row);
+    device float* destination = output + ulong(route) * out_dim + first_row;
+    const uint expert = expert_ids[ulong(route)];
+    if (expert >= expert_count) {
+        if (lane == 0u) {
+            for (uint row = 0u; row < rows; ++row) {
+                destination[row] = as_type<float>(0x7fc00000u);
+            }
+        }
+        return;
+    }
+
+    const ulong row_words = ulong(blocks) * 36ul;
+    device const uint* first_weight = reinterpret_cast<device const uint*>(
+        weights + (ulong(expert) * out_dim + first_row) * row_words * 4ul);
+    device const packed_float4* first_input = input +
+        ulong(route / routes_per_input) * ulong(blocks) * 64ul;
+    const uint pair = uint(lane) >> 3u;
+    const uint word_in_pair = uint(lane) & 7u;
+    float accumulators[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (uint block = 0u; block < blocks; ++block) {
+        device const packed_float4* x = first_input + ulong(block) * 64ul +
+                                       ulong(pair) * 16ul + ulong(word_in_pair);
+        const float4 input_even = float4(x[0]);
+        const float4 input_odd = float4(x[8]);
+        const float input_sum_even = (input_even.x + input_even.y) +
+                                     (input_even.z + input_even.w);
+        const float input_sum_odd = (input_odd.x + input_odd.y) +
+                                    (input_odd.z + input_odd.w);
+        device const uint* w = first_weight + ulong(block) * 36ul;
+
+        #pragma unroll
+        for (uint row = 0u; row < 4u; ++row) {
+            if (row >= rows) break;
+            device const uint* weight = w + ulong(row) * row_words;
+            const half2 d_dmin_half = as_type<half2>(weight[0]);
+            const float d = float(d_dmin_half.x);
+            const float dmin = float(d_dmin_half.y);
+            const uint s0 = weight[1];
+            const uint s1 = weight[2];
+            const uint s2 = weight[3];
+            const uint packed = weight[4u + pair * 8u + word_in_pair];
+            const uint even_sub_block = pair * 2u;
+            const uchar2 even = qwen4_q4_nr4_scale_min(even_sub_block, s0, s1, s2);
+            const uchar2 odd = qwen4_q4_nr4_scale_min(even_sub_block + 1u, s0, s1, s2);
+            const float4 codes_even = float4(as_type<uchar4>(packed & 0x0f0f0f0fu));
+            const float4 codes_odd = float4(as_type<uchar4>((packed >> 4u) & 0x0f0f0f0fu));
+            const float even_dot = dot(input_even, codes_even);
+            const float odd_dot = dot(input_odd, codes_odd);
+            accumulators[row] +=
+                even_dot * (d * float(even.x)) - input_sum_even * (dmin * float(even.y)) +
+                odd_dot * (d * float(odd.x)) - input_sum_odd * (dmin * float(odd.y));
+        }
+    }
+
+    #pragma unroll
+    for (uint row = 0u; row < 4u; ++row) {
+        if (row >= rows) break;
+        const float total = simd_sum(accumulators[row]);
+        if (lane == 0u) destination[row] = total;
+    }
+}

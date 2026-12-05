@@ -1126,6 +1126,47 @@ first generated token.
 The measured improvement is in memory. Native FP16 storage had no
 material effect on TTFT or TG in these runs.
 
+### Vectorized expert projections for decode
+
+IQ4_XS gate/up and Q4_K down use packed loads and four output rows per
+SIMD group for one- and two-token calls. They reuse input fragments
+across rows. The Q4_K path reads each packed payload word once for
+both adjacent sub-blocks. Both decode kernels accumulate in FP32
+with a different reduction order from the original one-row kernels.
+
+On an M2 Max with 64 GiB, a Release run used resident UD-IQ4_XS,
+width-512 fast prefill, and FP32 K/V. Each mode alternated the original
+and vectorized kernels in ABBA and BAAB order using the same checkpoint.
+TG is the median of four measurements per arm and excludes the first
+output token. Each continuation contained 64 tokens.
+
+| Prompt | Greedy original / vector (tok/s) | MTP original / vector (tok/s) |
+| --- | ---: | ---: |
+| Crystal, 1,536 tokens | 30.06 / 32.17 | 37.27 / 42.18 |
+| Prose, 88 tokens | 31.39 / 34.32 | 35.96 / 40.92 |
+
+All 64 continuation IDs per prompt agreed across both arms and both
+decode modes. Teacher-forced NLL changed by less than 0.000001 nats
+per token across 128 Crystal source targets and 32 prose targets.
+The 50 Qwen4 specs passed with Metal API and GPU shader
+validation. Projection tests use four-byte-aligned views, partial
+output groups, and out-of-range expert IDs. The MoE test still compares
+full and compact routing bitwise at the same token width and checks
+the cross-width result within FP32 tolerance.
+
+An isolated Metal timing replayed 480 captured two-token route records
+against synthetic tensors with the checkpoint dimensions. In A/B/B/A
+order, the mean GPU time for the two IQ4_XS projections dropped from
+78.71 to 32.40 ms, and the Q4_K projection from 65.43 to 34.79 ms. The
+two IQ4_XS projections reused the same synthetic weight buffer.
+
+The seven continuation IDs at the sparse QSA cutoff matched the original
+greedy trace in both resident modes, and stopping MTP after two tokens
+then resuming greedy reproduced the next ID. On the 64 GiB machine,
+windowed mmap at width 128 matched the 2,052 prompt IDs, all four
+continuation IDs, and output bytes against the reference with zero
+additional swapouts.
+
 ### Batched native MTP draft
 
 The single MTP block encodes one command buffer per prefill chunk. Each
