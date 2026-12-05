@@ -127,7 +127,7 @@ private def qwen4_gqa_attention_config : ML::GGUF::Qwen4::AttentionConfig
   )
 end
 
-private def qwen4_qsa_attention_config(top_k : Int32 = 12) : ML::GGUF::Qwen4::AttentionConfig
+private def qwen4_qsa_attention_config(top_k : Int32 = 12, compress_ratio : Int32 = 4) : ML::GGUF::Qwen4::AttentionConfig
   ML::GGUF::Qwen4::AttentionConfig.new(
     n_embd: 8,
     n_head: 16,
@@ -136,7 +136,7 @@ private def qwen4_qsa_attention_config(top_k : Int32 = 12) : ML::GGUF::Qwen4::At
     index_n_head: 4,
     index_head_dim: 128,
     indexer_top_k: top_k,
-    compress_ratio: 4,
+    compress_ratio: compress_ratio,
     rope_dim: 64,
     rope_freq_base: 10_000_000_f32,
     rms_eps: 1.0e-6_f32,
@@ -531,6 +531,48 @@ end
     end
   end
 
+  private def qwen4_attention_check_split_qsa(kv_f16 : Bool) : Bool
+    lease = ML::Metal::ProcessLease.acquire
+    buffers = [] of ML::MetalBuffer
+    weights : Qwen4MetalAttentionFixtureWeights? = nil
+    begin
+      return false unless ML::Metal::Device.init!
+
+      prefix = 1281
+      config = qwen4_qsa_attention_config(1536, compress_ratio: 256)
+      weights = Qwen4MetalAttentionFixtureWeights.new(qwen4_qsa_fixture_data)
+      prefix_input = ML::MetalBuffer.from_array(Array.new(prefix) { |i| qwen4_qsa_input(i) }.flatten)
+      rows = Array.new(4) { |i| qwen4_qsa_input(prefix + i) }
+      rows[3] = rows[3].map { |value| value * 32_f32 }
+      query_input = ML::MetalBuffer.from_array(rows.flatten)
+      output = ML::MetalBuffer.new(4_i64 * config.n_embd * sizeof(Float32))
+      buffers.concat({prefix_input, query_input, output})
+
+      # Both inputs see the same nonuniform partition lengths. The fourth
+      # row switches to the existing flash kernel and tests future masking.
+      results = {3, 4}.map do |width|
+        block = Qwen4MetalAttention.new(config, prefix + 4, kv_f16: kv_f16)
+        begin
+          workspace = ML::MetalBuffer.new(block.workspace_bytes(prefix), ML::StorageMode::Private)
+          buffers << workspace
+          qwen4_attention_metal_batch_step(block, weights, prefix_input, output, workspace, 0, prefix, cache_only: true)
+          qwen4_attention_metal_batch_step(block, weights, query_input, output, workspace, prefix, width)
+          output.read(3 * config.n_embd)
+        ensure
+          block.close
+        end
+      end
+      results[0].zip(results[1]).each do |actual, expected|
+        actual.should be_close(expected, 2.0e-6_f32)
+      end
+      true
+    ensure
+      weights.try &.close
+      buffers.reverse_each &.release
+      lease.close
+    end
+  end
+
   private def qwen4_attention_check_metal_parity(
     config : ML::GGUF::Qwen4::AttentionConfig,
     data : Qwen4AttentionFixtureData,
@@ -668,6 +710,13 @@ end
     {false, true}.each do |kv_f16|
       it "keeps mixed dense and sparse batches causal with #{kv_f16 ? "FP16" : "FP32"} KV" do
         unless qwen4_attention_check_qsa_batch_regression(kv_f16)
+          pending!("Metal device is unavailable")
+          next
+        end
+      end
+
+      it "matches flash attention across nonuniform decode partitions with #{kv_f16 ? "FP16" : "FP32"} KV" do
+        unless qwen4_attention_check_split_qsa(kv_f16)
           pending!("Metal device is unavailable")
           next
         end

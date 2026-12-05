@@ -17,11 +17,13 @@ require "../../../core/buffer"
       private PACK_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/attention_pack_half.metal") }}
       private MMA_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen35/qwen35_attn_flash_d256.metal") }}
       private SHORT_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/attention_short.metal") }}
+      private SHORT_SPLIT_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/attention_short_split.metal") }}
 
       private HALF_KV_DEFINE = "#define QWEN4_KV_F16 1\n"
       private SOURCE_F16 = HALF_KV_DEFINE + SOURCE
       private FLASH_SOURCE_F16 = HALF_KV_DEFINE + FLASH_SOURCE
       private SHORT_SOURCE_F16 = HALF_KV_DEFINE + SHORT_SOURCE
+      private SHORT_SPLIT_SOURCE_F16 = HALF_KV_DEFINE + SHORT_SPLIT_SOURCE
 
       private MAX_EMBEDDING_WIDTH = 16_384
       private MAX_HEADS = 256
@@ -38,6 +40,9 @@ require "../../../core/buffer"
       private SCALAR_THREADS = 128
       private FLASH_ROWS = 4
       private FLASH_THREADS = 256
+      private SHORT_SPLIT_MIN_PREFIX = 1280
+      private SHORT_SPLIT_PARTS = 24
+      private SHORT_SPLIT_PART_WIDTH = 256 + 2
       private MMA_ROWS = 8
       private MMA_THREADS = 128
       private MMA_THREADGROUP_BYTES = 16_384
@@ -56,7 +61,7 @@ require "../../../core/buffer"
         scores : Int64,
         ranked_pools : Int64,
         selected_tokens : Int64,
-        packed_kv : Int64,
+        dense_scratch : Int64,
         bytes : Int64
 
       @config : ML::GGUF::Qwen4::AttentionConfig
@@ -221,9 +226,11 @@ require "../../../core/buffer"
             encode_completed_pool(encoder, layout_views, index_k_norm, slot + 1)
           end
           if output
+            scratch = View.new(workspace.buffer, workspace.offset + layout.dense_scratch)
             if mma_prefill?(tokens)
-              encode_mma_context(encoder, layout_views, View.new(workspace.buffer, workspace.offset + layout.packed_kv),
-                prepared_rows)
+              encode_mma_context(encoder, layout_views, scratch, prepared_rows)
+            elsif short_split_context?(prepared_rows)
+              encode_short_split_context(encoder, layout_views, scratch, prepared_rows)
             else
               encode_dense_context(encoder, layout_views, prepared_rows)
             end
@@ -288,6 +295,19 @@ require "../../../core/buffer"
         @config.head_dim == 256 && @config.n_head == 8 * @config.n_head_kv
       end
 
+      private def short_split_shape? : Bool
+        flash_shape? && @config.n_head_kv == 2 && @capacity > SHORT_SPLIT_MIN_PREFIX
+      end
+
+      private def short_split_context?(rows : Int32) : Bool
+        rows < FLASH_ROWS && @count >= SHORT_SPLIT_MIN_PREFIX && short_split_shape?
+      end
+
+      private def short_split_bytes(rows : Int32) : Int64
+        checked_bytes(rows * @config.n_head, SHORT_SPLIT_PARTS * SHORT_SPLIT_PART_WIDTH,
+          "Qwen4 split attention scratch")
+      end
+
       private def validate_config! : Nil
         unless @config.n_embd.in?(1..MAX_EMBEDDING_WIDTH) &&
                @config.n_head.in?(1..MAX_HEADS) && @config.n_head_kv.in?(1..MAX_KV_HEADS) &&
@@ -324,14 +344,14 @@ require "../../../core/buffer"
         scores, offset = workspace_slot(offset, @pool_capacity, "pool scores")
         ranked_pools, offset = workspace_slot(offset, @pool_capacity, "pool ranks")
         selected_tokens, offset = workspace_slot(offset, @max_selected_tokens, "selected tokens")
-        packed_kv = offset
-        if mma_prefill?(tokens) && !@kv_f16
-          # Two F16 arrays use the same byte count as one F32 array.
-          offset = checked_add(offset, checked_bytes(@capacity, @kv_width, "Qwen4 half K/V scratch"),
-            "Qwen4 attention workspace")
-        end
+        dense_scratch = offset
+        split_bytes = short_split_shape? ? short_split_bytes(Math.min(tokens, FLASH_ROWS - 1)) : 0_i64
+        # Two F16 arrays use the same byte count as one F32 array.
+        packed_bytes = mma_prefill?(tokens) && !@kv_f16 ?
+          checked_bytes(@capacity, @kv_width, "Qwen4 half K/V scratch") : 0_i64
+        offset = checked_add(offset, Math.max(split_bytes, packed_bytes), "Qwen4 attention workspace")
         WorkspaceLayout.new(q_and_gate, raw_key, raw_value, raw_index_query, raw_index_key,
-          query, gate, index_query, context, pool_mean, scores, ranked_pools, selected_tokens, packed_kv, offset)
+          query, gate, index_query, context, pool_mean, scores, ranked_pools, selected_tokens, dense_scratch, offset)
       end
 
       private def workspace_slot(offset : Int64, elements : Int32, label : String, tokens : Int32 = 1) : {Int64, Int64}
@@ -508,6 +528,37 @@ require "../../../core/buffer"
         encoder.set_value(@config.head_dim.to_u32, 10)
         encoder.set_value((@config.n_head // @config.n_head_kv).to_u32, 11)
         encoder.dispatch_threadgroups({1, @config.n_head, 1}, {CONTEXT_THREADS, 1, 1})
+      end
+
+      private def encode_short_split_context(encoder : ML::Metal::ComputeEncoder, views,
+                                             scratch : View, rows : Int32) : Nil
+        name, source = @kv_f16 ? {"qwen4_qsa_dense_split_gqa8_d256_f16", SHORT_SPLIT_SOURCE_F16} :
+                                 {"qwen4_qsa_dense_split_gqa8_d256", SHORT_SPLIT_SOURCE}
+        context = ML::Metal::PipelineCache.get_or_compile(name, source)
+        merge = ML::Metal::PipelineCache.get_or_compile("qwen4_qsa_dense_split_merge", SHORT_SPLIT_SOURCE)
+        unless {context, merge}.all? { |pipeline| pipeline.thread_execution_width == 32 &&
+                                                  pipeline.max_total_threads_per_threadgroup >= FLASH_THREADS }
+          raise "Unsupported Metal SIMD layout for Qwen4 split attention"
+        end
+
+        bytes = short_split_bytes(rows)
+        encoder.set_pipeline(context)
+        encoder.set_buffer(views[:query].buffer, 0, offset: views[:query].offset)
+        encoder.set_buffer(@cache, 1, offset: @key_offset)
+        encoder.set_buffer(@cache, 2, offset: @value_offset)
+        encoder.set_buffer(scratch.buffer, 3, ML::Metal::BufferAccess::Write, offset: scratch.offset, length: bytes)
+        encoder.set_value(@count.to_u32, 4)
+        encoder.set_value(@config.n_head_kv.to_u32, 5)
+        encoder.set_value(SHORT_SPLIT_PARTS.to_u32, 6)
+        encoder.dispatch_threadgroups({rows, @config.n_head_kv, SHORT_SPLIT_PARTS}, {FLASH_THREADS, 1, 1})
+
+        encoder.set_pipeline(merge)
+        encoder.set_buffer(scratch.buffer, 0, offset: scratch.offset, length: bytes)
+        encoder.set_buffer(views[:gate].buffer, 1, offset: views[:gate].offset)
+        encoder.set_buffer(views[:context].buffer, 2, ML::Metal::BufferAccess::Write, offset: views[:context].offset)
+        encoder.set_value(@config.n_head.to_u32, 3)
+        encoder.set_value(SHORT_SPLIT_PARTS.to_u32, 4)
+        encoder.dispatch_threadgroups({rows, @config.n_head, 1}, {FLASH_THREADS, 1, 1})
       end
 
       private def encode_dense_context(encoder : ML::Metal::ComputeEncoder, views, rows : Int32) : Nil

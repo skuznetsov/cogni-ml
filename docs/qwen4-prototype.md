@@ -1905,6 +1905,37 @@ excludes draft, scoring of intermediate rows, and partial verification
 rollback. The result isolates the production QSA switch as a major
 cost at width four and leaves the native verifier at width two.
 
+### Split KV tiles for short QSA decode
+
+For the 16-query-head, two-KV-head, d256 shape, dense batches of one
+to three prepared rows switch kernels at a cached prefix of 1,280.
+Each of the two KV heads is split into 24 partitions per query row.
+The eight query heads share the K/V tile within each partition, and a
+second dispatch merges the FP32 softmax partials and applies the gate.
+The existing sparse selection and context path handles sparse rows.
+The partials need at most 1.14 MiB of attention workspace, shared with
+the scratch for packing half K/V during matrix prefill.
+
+Release resident UD-IQ4_XS replays on the M2 Max measured 56 matched
+starts per width after warm-up. Each arm used the same prefill kernel.
+The table reports the median paired wall reduction for one target
+step. The scored target IDs agreed at all sampled starts.
+
+| K/V cache | Crystal prefix | W1 reduction (ms) | W2 reduction (ms) |
+| --- | ---: | ---: | ---: |
+| FP32 | 1,280 | 1.03 | 1.63 |
+| FP16 | 1,408 | 1.02 | 1.44 |
+
+A separate live fast-prefill MTP panel on the 1,536-token Crystal
+prompt gave 57.1 and 61.8 tok/s after the first output. Each median
+uses three measured runs after warming both arms. All 64 output IDs
+agreed with the fixture. The split changes the reduction order. On a
+fixed-token FP32 replay after a 1,408-token prefix, the largest logit
+delta was 5.54e-5 and the mean NLL shifted by less than 4e-8 nat per
+scored token across 127 W1 and 63 W2 outputs. All scored top IDs
+agreed. The 54 Release Qwen4 specs and the seven-ID greedy and MTP
+sparse-boundary fixture passed under Metal API and GPU Validation.
+
 ### Windowed width 128
 
 An opt-in `--prefill-batch 128` uses the existing windowed arena, whose
