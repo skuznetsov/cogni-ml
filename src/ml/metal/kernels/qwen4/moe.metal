@@ -11,33 +11,59 @@ static inline float qwen4_moe_sigmoid(float value) {
     return 1.0f / (1.0f + exp(-value));
 }
 
-// The final active SIMD group computes the shared expert's gate logit.
-kernel void qwen4_moe_router_f32_pair(
-    device const float* routed_weights [[buffer(0)]],
-    device const float* shared_weights [[buffer(1)]],
-    device const float* input [[buffer(2)]],
-    device float* routed [[buffer(3)]],
-    device float* shared [[buffer(4)]],
-    constant uint& hidden [[buffer(5)]],
-    constant uint& experts [[buffer(6)]],
-    uint2 group [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint simd [[simdgroup_index_in_threadgroup]]) {
-    const uint row = group.x * 4 + simd;
-    if (row > experts) return;
+// One group owns an expert row. Its four SIMD groups split the dot product
+// and reuse each weight vector across the verification rows.
+template <uint Rows>
+static inline void qwen4_moe_router_f32_split(
+    device const packed_float4* routed_weights,
+    device const packed_float4* shared_weights,
+    device const packed_float4* input,
+    device float* routed,
+    device float* shared,
+    uint hidden, uint experts, uint row, uint lane, uint simd,
+    threadgroup float* partial) {
+    const uint vectors = hidden / 4;
     const bool shared_row = row == experts;
-    device const float* weights = shared_row ? shared_weights : routed_weights + row * hidden;
-    device const float* x = input + group.y * hidden;
-    float sum = 0.0f;
-    for (uint col = lane; col < hidden; col += 32) {
-        sum += weights[col] * x[col];
+    device const packed_float4* weights = shared_row ? shared_weights : routed_weights + row * vectors;
+    float4 acc[Rows] = {};
+    for (uint col = simd * 32 + lane; col < vectors; col += 128) {
+        const float4 w = float4(weights[col]);
+        for (uint token = 0; token < Rows; ++token) {
+            acc[token] += w * float4(input[token * vectors + col]);
+        }
     }
-    const float total = simd_sum(sum);
-    if (lane == 0) {
-        if (shared_row) shared[group.y] = total;
-        else routed[group.y * experts + row] = total;
+    for (uint token = 0; token < Rows; ++token) {
+        const float4 a = acc[token];
+        const float sum = simd_sum((a.x + a.y) + (a.z + a.w));
+        if (lane == 0) partial[token * 4 + simd] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd == 0 && lane < Rows) {
+        const uint base = lane * 4;
+        const float sum = (partial[base] + partial[base + 1]) + (partial[base + 2] + partial[base + 3]);
+        if (shared_row) shared[lane] = sum;
+        else routed[lane * experts + row] = sum;
     }
 }
+
+#define QWEN4_ROUTER_SPLIT(rows) \
+kernel void qwen4_moe_router_f32_split_w##rows( \
+    device const packed_float4* routed_weights [[buffer(0)]], \
+    device const packed_float4* shared_weights [[buffer(1)]], \
+    device const packed_float4* input [[buffer(2)]], \
+    device float* routed [[buffer(3)]], \
+    device float* shared [[buffer(4)]], \
+    constant uint& hidden [[buffer(5)]], \
+    constant uint& experts [[buffer(6)]], \
+    uint row [[threadgroup_position_in_grid]], \
+    uint lane [[thread_index_in_simdgroup]], \
+    uint simd [[simdgroup_index_in_threadgroup]]) { \
+    threadgroup float partial[rows * 4]; \
+    qwen4_moe_router_f32_split<rows>(routed_weights, shared_weights, input, routed, shared, hidden, experts, row, lane, simd, partial); \
+}
+QWEN4_ROUTER_SPLIT(1)
+QWEN4_ROUTER_SPLIT(2)
+#undef QWEN4_ROUTER_SPLIT
 
 kernel void qwen4_moe_route(
     device const float* logits [[buffer(0)]],

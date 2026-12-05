@@ -474,7 +474,7 @@ require "./batch_projection"
       end
 
       private def encode_router_pair(encoder, weights, input, logits, shared_logit, tokens) : Nil
-        pipeline = ML::Metal::PipelineCache.get_or_compile("qwen4_moe_router_f32_pair", KERNELS)
+        pipeline = ML::Metal::PipelineCache.get_or_compile("qwen4_moe_router_f32_split_w#{tokens}", KERNELS)
         unless pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= 128
           raise "Unsupported Metal SIMD layout for the Qwen4 router"
         end
@@ -487,7 +487,7 @@ require "./batch_projection"
         end
         encoder.set_value(@hidden.to_u32, 5)
         encoder.set_value(@experts.to_u32, 6)
-        encoder.dispatch_threadgroups({@experts // 4 + 1, tokens, 1}, {128, 1, 1})
+        encoder.dispatch_threadgroups({@experts + 1, 1, 1}, {128, 1, 1})
       end
 
       private def encode_route(encoder, logits, ids, probabilities, tokens) : Nil

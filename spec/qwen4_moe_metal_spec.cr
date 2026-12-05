@@ -185,7 +185,7 @@ require "../src/ml/metal/process_lease"
           pending!("Metal device is unavailable")
           next
         end
-        hidden = 256
+        hidden = 512
         intermediate = 256
         shared = 32
         experts = 35
@@ -193,9 +193,12 @@ require "../src/ml/metal/process_lease"
         tokens = 3
         moe = Qwen4Moe.new(hidden, intermediate, shared, experts, top_k)
         router = Array(Float32).new(hidden * experts) do |i|
-          i % hidden == 0 ? (i // hidden - 16).to_f32 / 16 : 0.0_f32
+          channel = i % hidden
+          channel == 0 ? (i // hidden - 16).to_f32 / 16 : (channel % 17 - 8).to_f32 / 256
         end
-        shared_router = Array(Float32).new(hidden) { |i| i == 0 ? 1.75_f32 : 0.0_f32 }
+        shared_router = Array(Float32).new(hidden) do |i|
+          i == 0 ? 1.75_f32 : (i % 19 - 9).to_f32 / 256
+        end
         quantized = {
           "gate_exps"  => {:iq4_xs, hidden * intermediate, experts},
           "up_exps"    => {:iq4_xs, hidden * intermediate, experts},
@@ -264,6 +267,20 @@ require "../src/ml/metal/process_lease"
           expected.each_with_index do |value, channel|
             actual[1 + token * hidden + channel].to_f64.should be_close(value, 2.0e-4 + value.abs * 5.0e-5)
           end
+        end
+
+        qwen4_moe_encode { |encoder| moe.encode(encoder, weights, x, y, scratch, 2) }
+        pair_ids = workspace.contents.as(UInt32*) + scratch.offset // 4 + 2 * experts
+        pair_output = output.read(2 * hidden + 2)
+        pair_output.first.should eq(-12345.0_f32)
+        2.times do |token|
+          logits = qwen4_moe_rows(router, input_values[token * hidden, hidden], experts)
+          ids = (0...experts).to_a.sort_by { |id| {-logits[id], id} }.first(top_k)
+          ids.each_with_index { |id, rank| pair_ids[token * top_k + rank].should eq(id.to_u32) }
+        end
+        (2 * hidden).times do |channel|
+          reference = actual[1 + channel].to_f64
+          pair_output[1 + channel].to_f64.should be_close(reference, 1.0e-5 + reference.abs * 1.0e-6)
         end
 
         # Repeat the independently checked rows to exercise full and tail

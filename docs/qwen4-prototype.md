@@ -2946,3 +2946,34 @@ warm workloads the installed cogni-ml MTP path cut total wall time
 by roughly 15% relative to cogni-ml greedy on both prompts.
 See `build/qwen4-audit-followup/current-{greedy,mtp}-1536.log`
 and `llama-exact-1536-*.jsonl` in the same directory.
+
+### Split-K router for resident greedy and native MTP
+
+For one- and two-row batches the fused routed and shared logit projection
+uses one 128-thread group per expert row. The four SIMD groups split the
+input channels and use packed four-float loads. The two-row variant reuses
+each loaded weight vector for both input rows. The projection feeds the
+existing top-k selector. The FP32 summation order changes.
+
+A Release ABBA/BAAB panel on the 64 GiB M2 Max used resident UD-IQ4_XS,
+fast prefill with batch 1536, one warmup per arm and 64 generated IDs per
+case. TG excludes the first generated ID. The panel was run separately
+for greedy and native MTP.
+
+| Fixture | Mode | Previous TG (tok/s) | Split-K TG (tok/s) | Pairs faster |
+| --- | --- | ---: | ---: | ---: |
+| Crystal, 1536 prompt IDs | Greedy | 45.63 | 46.74 | 3/4 |
+| English prose, 88 prompt IDs | Greedy | 46.53 | 48.08 | 4/4 |
+| Crystal, 1536 prompt IDs | MTP | 61.79 | 62.74 | 4/4 |
+| English prose, 88 prompt IDs | MTP | 58.36 | 59.46 | 4/4 |
+
+The 64-ID continuations matched for every arm. The CPU-reference MoE
+spec covers separate token rows and a partial expert count using
+nonzero offset views. The narrow router has separate W1 and W2
+entry points. See `build/qwen4-neon-router-split/router-{greedy,mtp}.log`.
+
+All 54 focused Release specs passed with Metal API and GPU Validation.
+The same validation passed for the canonical W1536 fixture and for a
+W1536 + W514 prompt crossing the sparse QSA cutoff during generation.
+Greedy and MTP matched the baseline input IDs, output IDs and continuation
+bytes on both fixtures. See `build/qwen4-neon-router-split/validation.log`.
