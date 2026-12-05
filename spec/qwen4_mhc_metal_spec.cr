@@ -36,7 +36,7 @@ require "../src/ml/metal/process_lease"
   end
 
   describe ML::GGUF::Qwen4::Metal::Mhc do
-    it "matches the CPU merged projection and combine for signed, zero, and large finite values" do
+    it "matches the CPU merged projection and combine at model width for signed, zero, and large finite values" do
       lease = ML::Metal::ProcessLease.acquire
       unless ML::Metal::Device.init!
         pending! "Metal unavailable"
@@ -44,7 +44,7 @@ require "../src/ml/metal/process_lease"
       end
 
       count = 4
-      width = 264
+      width = 2048
       rank = 3
       epsilon = 1.0e-6_f32
       signed = [
@@ -150,7 +150,7 @@ require "../src/ml/metal/process_lease"
         next
       end
 
-      width = 8
+      width = 264
       count = 4
       rank = 3
       mhc = ML::GGUF::Qwen4::Metal::Mhc.new(width, count, rank, 1.0e-6_f32)

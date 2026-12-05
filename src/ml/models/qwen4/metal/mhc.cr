@@ -10,6 +10,7 @@ require "./expert_projection"
       private KERNELS = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/mhc.metal") }}
       private THREADS = 256
       private MAX_STREAMS = 4
+      private REGISTER_NORM_WIDTH = 2048
 
       @width : Int32
       @count : Int32
@@ -155,7 +156,12 @@ require "./expert_projection"
       end
 
       private def encode_normalize(encoder, streams, gamma, output, tokens) : Nil
-        pipeline = ML::Metal::PipelineCache.get_or_compile("qwen4_mhc_normalize", KERNELS)
+        if @width == REGISTER_NORM_WIDTH
+          specialized = ML::Metal::PipelineCache.get_or_compile("qwen4_mhc_normalize_2048", KERNELS)
+          pipeline = specialized if specialized.thread_execution_width == 32 &&
+                                    specialized.max_total_threads_per_threadgroup >= THREADS
+        end
+        pipeline ||= ML::Metal::PipelineCache.get_or_compile("qwen4_mhc_normalize", KERNELS)
         unless pipeline.max_total_threads_per_threadgroup >= THREADS
           raise "Unsupported Metal threadgroup size for Qwen4 mHC RMSNorm"
         end

@@ -61,6 +61,65 @@ kernel void qwen4_mhc_normalize(
     }
 }
 
+// Specialization for the 2,048-channel model. Cache each activation for
+// both reductions and the output pass.
+kernel void qwen4_mhc_normalize_2048(
+    device const float* streams [[buffer(0)]],
+    device const float* gamma [[buffer(1)]],
+    device float* normalized [[buffer(2)]],
+    constant uint& width [[buffer(3)]],
+    constant uint& count [[buffer(4)]],
+    constant float& eps [[buffer(5)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]],
+    ushort simd_lane [[thread_index_in_simdgroup]],
+    ushort simd_group [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float maxima[8];
+    threadgroup float squares[256];
+    const size_t gamma_base = size_t(group.y) * width;
+    const size_t base = size_t(group.z) * width * count + gamma_base;
+    float values[8];
+    float local_max = 0.0f;
+    #pragma unroll
+    for (uint item = 0; item < 8; ++item) {
+        const float value = streams[base + lane + item * 256];
+        values[item] = value;
+        local_max = max(local_max, abs(value));
+    }
+    const float group_max = simd_max(local_max);
+    if (simd_lane == 0) maxima[simd_group] = group_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float scale = simd_max(simd_lane < 8 ? maxima[simd_lane] : 0.0f);
+
+    float local_squares = 0.0f;
+    #pragma unroll
+    for (uint item = 0; item < 8; ++item) {
+        if (scale > 1.0f) values[item] /= scale;
+        local_squares += values[item] * values[item];
+    }
+    squares[lane] = local_squares;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Match the generic reduction order: strides 128, 64 and 32 across
+    // SIMD groups, followed by strides 16 through 1 within each group.
+    const uint i = simd_lane;
+    const float a = (squares[i] + squares[i + 128]) + (squares[i + 64] + squares[i + 192]);
+    const float b = (squares[i + 32] + squares[i + 160]) + (squares[i + 96] + squares[i + 224]);
+    float total = a + b;
+    #pragma unroll
+    for (ushort stride = 16; stride != 0; stride >>= 1) {
+        total += simd_shuffle_xor(total, stride);
+    }
+    const float mean = total / float(width);
+    const float inverse = scale > 1.0f ? rsqrt(mean + ((eps / scale) / scale)) : rsqrt(mean + eps);
+    #pragma unroll
+    for (uint item = 0; item < 8; ++item) {
+        const uint channel = lane + item * 256;
+        normalized[base + channel] = values[item] * inverse * gamma[gamma_base + channel];
+    }
+}
+
 kernel void qwen4_mhc_prepare_down(
     device float* projected [[buffer(0)]],
     device float* inject [[buffer(1)]],

@@ -1257,6 +1257,33 @@ same six IDs on both the 88-token prose prompt and the 600-token
 Crystal prompt with a partial final chunk. Both early-stop runs ended
 after two tokens.
 
+### Register-resident mHC normalization
+
+The 2,048-channel Metal path keeps eight activation values per thread
+in registers across the max and squared-sum reductions. It uses two
+threadgroup barriers and preserves the generic reduction order. Other
+widths and unsupported SIMD layouts use the generic kernel.
+
+On the 64 GiB M2 Max, Release A/B replay used identical forced Crystal
+tokens after a 1,408-token prefix. The arms alternated in ABBA and BAAB
+order and swapped positions on replay. After eight warmup steps, 56
+matched steps per width gave the following wall times.
+
+| Target step | Generic median (ms) | Register median (ms) | Median paired savings (ms) |
+| --- | ---: | ---: | ---: |
+| Greedy, one token | 27.72 | 27.26 | 0.58 |
+| MTP target verify, two tokens | 38.02 | 37.18 | 0.88 |
+
+Verify timing includes target state capture, greedy readback and
+committing the two forced positions. The full-model runs matched all
+48 continuation IDs per prompt in greedy and MTP, with no reproducible
+prefill gain. Teacher-forced logits matched bitwise on 32 prose targets
+and 128 Crystal targets. The kernel matched the generic FP32 output
+bitwise across 24,576 values, including signed, zero and large finite
+inputs at nonzero offsets, and agreed with a Float64 oracle within
+2.80e-7 absolute error. The 51 Qwen4 specs passed with Metal API and GPU
+Validation.
+
 ### Batched native MTP draft
 
 The single MTP block encodes one command buffer per prefill chunk. Each
