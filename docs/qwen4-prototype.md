@@ -2473,3 +2473,25 @@ All 54 Qwen4 specs passed in Release with Metal API and GPU validation.
 With both validators enabled, W1024 greedy, W1536 greedy, and W1536 MTP
 reproduced the previous generated IDs and bytes on both Crystal and the
 sparse QSA cutoff prompt. Evidence is under `build/qwen4-route-tiles/`.
+
+### Fixed three-token Q6_K mHC up probe
+
+Both Release arms held the measured W3 mHC-down split fixed. The candidate
+specialized only the 256-to-8192 Q6_K mHC up projection for three token
+rows and one weight block per output. The generic W3 kernel already shares
+weight decoding across those rows. The specialization removes the block
+loop and token predicates while keeping the same SIMD reduction.
+
+An isolated comparison under Metal API and GPU validation matched every
+output bit at 8,191 and 8,192 channels with four-byte offsets and preserved
+both output guards. On the Crystal fixture, the ABBA and BAAB panels used
+16 recorded starts in each process. All predicted IDs at widths 1, 2 and 3
+matched the scalar tape. The W2 target was transactional. The W3 probe
+was target-only and omitted draft, capture and rollback.
+
+The pooled W3 median was 35.66 ms for the control and 35.55 ms for the
+specialization. The four paired changes were +0.56, -0.40, -1.07 and
+-0.29 ms. The 0.11 ms pooled difference leaves roughly 4.9 ms to the
+30.6 ms target-only budget. The specialization stays out of the decoder.
+See `build/qwen4-w3-q6k/results/matched-q6k3-20261205-130958/` and
+`build/qwen4-w3-q6k/projection-validation.log`.
