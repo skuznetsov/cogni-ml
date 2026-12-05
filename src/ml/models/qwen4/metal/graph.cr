@@ -253,7 +253,7 @@ require "./greedy_head"
       def initialize(@weights : MappedWeights, configs : Array(Config), capacity : Int32, @width : Int32,
                      @streams : Int32, rank : Int32, eps : Float32, @vocab : Int32,
                      @ple_layer : Int32, @ple_elements : Int32, ple_taps : Int32, ple_ngram : Int32,
-                     *, resident : Bool, staging_pread : Bool, @prefill_batch : Int32, mtp : Bool = false)
+                     *, resident : Bool, staging_pread : Bool, @prefill_batch : Int32, mtp : Bool = false, fast_prefill : Bool = false)
         max_prefill_batch = Graph.max_prefill_batch(resident, mtp)
         unless @prefill_batch.in?(1..max_prefill_batch)
           raise ArgumentError.new("Qwen4 Metal prefill batch must be 1..#{max_prefill_batch} for this mode")
@@ -270,7 +270,7 @@ require "./greedy_head"
           configs.each do |config|
             @layers << case config
             when Recurrent::Config then RecurrentBlock.new(config)
-            when AttentionConfig   then AttentionBlock.new(config, capacity)
+            when AttentionConfig   then AttentionBlock.new(config, capacity, fast_prefill: fast_prefill)
             else                        raise ArgumentError.new("Invalid Qwen4 Metal layer")
             end
           end

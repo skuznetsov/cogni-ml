@@ -29,9 +29,10 @@ to use native greedy speculative decoding with one proposal per round.
 The windowed prefill configuration is `--metal-graph --prefill-batch 32`.
 For resident greedy prefill, add
 `--metal-graph --resident-weights --prefill-batch 512 --fast-prefill`
-to use mixed-half routed MoE on full 512-token chunks. Partial chunks
-and scalar decode use the existing projections. Mixed-half prefill can
-change continuation IDs. Use of the flag requires ordinary greedy mode.
+to use mixed-half routed MoE and matrix QSA on full 512-token chunks.
+Partial chunks and scalar decode use the existing projections. Mixed-half
+prefill can change continuation IDs. Use of the flag requires ordinary greedy
+mode.
 
 ## Memory and scope
 
@@ -954,6 +955,36 @@ CPU-checked scalar routes and checks write bounds.
 With Metal API and shader validation enabled, the public CLI with
 `--fast-prefill` reproduced the sparse-boundary fixture's 2,052 prompt
 IDs, four continuation IDs, and continuation bytes.
+
+### Matrix QSA for wide resident prefill
+
+The resident fast path uses the existing d256 Flash kernel with eight
+query rows per tile and eight query heads per KV head. It packs the dense
+prefix's K/V as FP16 in a shared layer workspace, with FP32 accumulation.
+The sparse selector and subsequent decode keep using the original FP32
+cache. At the current context cap, the temporary K/V requires at most
+4.02 MiB in the reusable workspace.
+
+With mixed-half MoE active in all four A/B/B/A arms, matrix QSA reduced
+wall time for the 1,536 positions after the first 512-token chunk from
+5.168 to 4.843 s (297 to 317 tokens/s) on the 64 GiB M2 Max. The four
+continuation IDs matched in every arm at 2,052 prompt positions. Logits
+were deterministic within each path and differed across paths. The
+observed peak Metal allocation was 19.36 GiB in each arm.
+
+The attention regression under Metal API and shader validation checks
+511 dense rows and one sparse row in the same batch. It compares the
+dense outputs with a numerical tolerance and the sparse output bitwise.
+The real checkpoint also reproduced the four continuation IDs under
+shader validation with the first sparse row inside a full-width batch.
+The shared Qwen3.5 kernel produced bitwise identical outputs to its
+previous source in 40 comparisons covering GQA4 and GQA6.
+
+On the same 128 teacher-forced Crystal source targets used for the MoE
+check, with mixed-half MoE active in both arms, mean NLL was 0.377954
+with the FP32 QSA path and 0.370951 with matrix QSA. Both argmax changes
+were top-two swaps, and the largest individual source NLL change was
+0.411 nats. The comparison covers a single source continuation.
 
 ### Batched native MTP draft
 

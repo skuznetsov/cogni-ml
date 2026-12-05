@@ -14,6 +14,8 @@ require "../../../core/buffer"
 
       private SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/attention.metal") }}
       private FLASH_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/attention_flash.metal") }}
+      private PACK_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/attention_pack_half.metal") }}
+      private MMA_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen35/qwen35_attn_flash_d256.metal") }}
       private SHORT_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/attention_short.metal") }}
 
       private MAX_EMBEDDING_WIDTH = 16_384
@@ -31,6 +33,9 @@ require "../../../core/buffer"
       private SCALAR_THREADS = 128
       private FLASH_ROWS = 4
       private FLASH_THREADS = 256
+      private MMA_ROWS = 8
+      private MMA_THREADS = 128
+      private MMA_THREADGROUP_BYTES = 16_384
 
       private record WorkspaceLayout,
         q_and_gate : Int64,
@@ -46,6 +51,7 @@ require "../../../core/buffer"
         scores : Int64,
         ranked_pools : Int64,
         selected_tokens : Int64,
+        packed_kv : Int64,
         bytes : Int64
 
       @config : ML::GGUF::Qwen4::AttentionConfig
@@ -69,7 +75,7 @@ require "../../../core/buffer"
       @last_position : Int32? = nil
       @closed = false
 
-      def initialize(@config : ML::GGUF::Qwen4::AttentionConfig, @capacity : Int32)
+      def initialize(@config : ML::GGUF::Qwen4::AttentionConfig, @capacity : Int32, *, @fast_prefill : Bool = false)
         validate_config!
         unless @capacity.in?(1..MAX_CAPACITY)
           raise ArgumentError.new("Qwen4 Metal attention capacity must be in 1..#{MAX_CAPACITY}")
@@ -207,7 +213,16 @@ require "../../../core/buffer"
             @positions[slot] = position + row
             encode_completed_pool(encoder, layout_views, index_k_norm, slot + 1)
           end
-          encode_dense_context(encoder, layout_views, prepared_rows) if output
+          if output
+            # Pack only the dense prefix. Sparse selection and later decode
+            # continue to read the original FP32 cache.
+            if mma_prefill?(tokens)
+              encode_mma_context(encoder, layout_views, View.new(workspace.buffer, workspace.offset + layout.packed_kv),
+                prepared_rows)
+            else
+              encode_dense_context(encoder, layout_views, prepared_rows)
+            end
+          end
           @count += prepared_rows
           @last_position = position + (prepared_rows - 1)
         end
@@ -259,6 +274,11 @@ require "../../../core/buffer"
         end
       end
 
+      private def mma_prefill?(tokens : Int32) : Bool
+        @fast_prefill && tokens == ExpertProjection::MAX_TOKENS && @config.n_head_kv == 2 &&
+          flash_shape? && @capacity <= 8192
+      end
+
       private def flash_shape? : Bool
         @config.head_dim == 256 && @config.n_head == 8 * @config.n_head_kv
       end
@@ -299,8 +319,14 @@ require "../../../core/buffer"
         scores, offset = workspace_slot(offset, @pool_capacity, "pool scores")
         ranked_pools, offset = workspace_slot(offset, @pool_capacity, "pool ranks")
         selected_tokens, offset = workspace_slot(offset, @max_selected_tokens, "selected tokens")
+        packed_kv = offset
+        if mma_prefill?(tokens)
+          # Two F16 arrays use the same byte count as one F32 array.
+          offset = checked_add(offset, checked_bytes(@capacity, @kv_width, "Qwen4 half K/V scratch"),
+            "Qwen4 attention workspace")
+        end
         WorkspaceLayout.new(q_and_gate, raw_key, raw_value, raw_index_query, raw_index_key,
-          query, gate, index_query, context, pool_mean, scores, ranked_pools, selected_tokens, offset)
+          query, gate, index_query, context, pool_mean, scores, ranked_pools, selected_tokens, packed_kv, offset)
       end
 
       private def workspace_slot(offset : Int64, elements : Int32, label : String, tokens : Int32 = 1) : {Int64, Int64}
@@ -498,6 +524,42 @@ require "../../../core/buffer"
         encoder.set_value(rows.to_u32, 6)
         encoder.set_value(@config.n_head_kv.to_u32, 7)
         encoder.dispatch_threadgroups(groups, {FLASH_THREADS, 1, 1})
+      end
+
+      private def encode_mma_context(encoder : ML::Metal::ComputeEncoder, views, packed_kv : View,
+                                     rows : Int32) : Nil
+        cache_elements = (@count + rows) * @kv_width
+        float_bytes = cache_elements.to_i64 * sizeof(Float32)
+        half_bytes = cache_elements.to_i64 * sizeof(UInt16)
+        half_key = packed_kv.offset
+        half_value = packed_kv.offset + half_bytes
+        encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen4_qsa_pack_half_kv", PACK_SOURCE))
+        encoder.set_buffer(@cache, 0, offset: @key_offset, length: float_bytes)
+        encoder.set_buffer(@cache, 1, offset: @value_offset, length: float_bytes)
+        encoder.set_buffer(packed_kv.buffer, 2, ML::Metal::BufferAccess::Write, offset: half_key, length: half_bytes)
+        encoder.set_buffer(packed_kv.buffer, 3, ML::Metal::BufferAccess::Write, offset: half_value, length: half_bytes)
+        encoder.set_value(cache_elements.to_u32, 4)
+        encoder.dispatch_1d(cache_elements, 256)
+
+        context = ML::Metal::PipelineCache.get_or_compile("qwen35_attn_flash_d256", MMA_SOURCE)
+        unless context.thread_execution_width == 32 && context.max_total_threads_per_threadgroup >= MMA_THREADS
+          raise "Unsupported Metal SIMD layout for Qwen4 QSA matrix attention"
+        end
+        encoder.set_pipeline(context)
+        encoder.set_buffer(views[:query].buffer, 0, offset: views[:query].offset)
+        encoder.set_buffer(views[:gate].buffer, 1, offset: views[:gate].offset)
+        encoder.set_buffer(packed_kv.buffer, 2, offset: half_key, length: half_bytes)
+        encoder.set_buffer(packed_kv.buffer, 3, offset: half_value, length: half_bytes)
+        encoder.set_buffer(views[:context].buffer, 4, ML::Metal::BufferAccess::Write, offset: views[:context].offset)
+        encoder.set_value(@count.to_u32, 5)
+        encoder.set_value(rows.to_u32, 6)
+        encoder.set_value(@config.n_head.to_u32, 7)
+        encoder.set_value(@config.n_head_kv.to_u32, 8)
+        encoder.set_value(@config.head_dim.to_u32, 9)
+        encoder.set_value((@config.n_head // @config.n_head_kv).to_u32, 10)
+        encoder.set_value(0.0625_f32, 11)
+        encoder.set_threadgroup_memory(MMA_THREADGROUP_BYTES, 0)
+        encoder.dispatch_threadgroups({(rows + MMA_ROWS - 1) // MMA_ROWS, @config.n_head, 1}, {MMA_THREADS, 1, 1})
       end
 
       private def pipeline(name : String) : ML::Metal::ComputePipeline

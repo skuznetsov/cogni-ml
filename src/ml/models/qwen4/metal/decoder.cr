@@ -126,7 +126,7 @@ require "./mtp/draft"
           if metal_graph
             @graph = Graph.new(weights, configs, @context, @hidden, @streams, @rank, @eps, @vocab_size,
               @ple_layer, @ple_elements, positive(gguf, "ple.conv_kernel"), positive(gguf, "ple.ngram_size"),
-              resident: resident_weights, staging_pread: staging_pread, prefill_batch: @prefill_batch, mtp: mtp)
+              resident: resident_weights, staging_pread: staging_pread, prefill_batch: @prefill_batch, mtp: mtp, fast_prefill: fast_prefill)
             if mtp
               @draft = Mtp::DraftGraph.new(weights, @context, prefill_batch: @prefill_batch)
             end

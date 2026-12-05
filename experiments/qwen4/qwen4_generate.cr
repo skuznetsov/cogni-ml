@@ -37,7 +37,7 @@ require "../../src/ml/metal/process_lease"
       options.on("--prefill-batch N", "Metal prefill chunk width (greedy resident up to #{Qwen4Decoder::MAX_PREFILL_BATCH}, windowed up to #{Qwen4Decoder::MAX_WINDOWED_PREFILL_BATCH})") do |value|
         prefill_batch = value.to_i
       end
-      options.on("--fast-prefill", "Use mixed-half MoE for full resident prefill chunks of #{Qwen4Decoder::MAX_PREFILL_BATCH} tokens") { fast_prefill = true }
+      options.on("--fast-prefill", "Use mixed-half MoE and matrix attention for full resident prefill chunks of #{Qwen4Decoder::MAX_PREFILL_BATCH} tokens") { fast_prefill = true }
       options.on("--mtp", "Use native greedy MTP with --metal-graph --resident-weights and prefill batch 2..#{Qwen4Decoder::MAX_MTP_PREFILL_BATCH}") { mtp = true }
       options.on("-h", "--help", "Show this help") { puts options; exit 0 }
       options.unknown_args do |args|
