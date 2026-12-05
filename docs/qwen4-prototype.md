@@ -1996,6 +1996,36 @@ passed with Metal API and GPU Validation, and the 2,050-token boundary
 fixture matched all seven continuation IDs in greedy and MTP under
 the same validation layers.
 
+### Decode fusion and draft-head probes
+
+On the M2 Max 64 GiB resident Crystal fixture, a scored MTP draft
+spent median 13–19 µs on host input preparation and 2.31–2.53 ms
+encoding and waiting for the draft command. These intervals start
+inside the draft graph and exclude the target residual capture.
+A separate GPU timestamp panel put the head stage, including its
+mHC preparation, at 1.25 ms of the 2.08–2.25 ms draft command.
+
+A Release operator probe used the actual Q6_K vocabulary weights
+and fixed synthetic inputs. The current greedy head took 1.20 ms for
+one row and 1.87 ms for two. Changing packed loads, row tiles and
+SIMD group counts produced best medians of 1.18 and 1.84 ms across
+nine measured samples per arm. All tested layouts agreed on the
+winning ID and FP32 score. The output projection remains unchanged.
+
+A two-arm Release panel also fused routed IQ4_XS gate, up and SwiGLU
+at widths 1 and 2. After one warm-up per arm, each arm had four
+observations ordered in ABBA and BAAB blocks. All 64 continuation IDs
+matched for each prompt and decode mode. The table reports median
+generation rate after the first output.
+
+| Prompt | Greedy (tok/s) | MTP (tok/s) |
+| --- | ---: | ---: |
+| Crystal, 1,536 tokens | 48.21 → 48.69 | 62.70 → 62.56 |
+| Prose, 88 tokens | 49.31 → 50.01 | 59.66 → 59.06 |
+
+The greedy gain was small and the MTP pair directions were mixed.
+The prototype retains its existing routed projections for decode.
+
 ### Windowed width 128
 
 An opt-in `--prefill-batch 128` uses the existing windowed arena, whose
