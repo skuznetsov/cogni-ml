@@ -3313,3 +3313,14 @@ With the cache installed, Metal API and GPU validation passed all 54
 Qwen4 specs. Resident greedy and MTP matched the seven expected IDs
 across the QSA sparse boundary. The windowed width-128 smoke matched the
 previous logit digest and all 16 output IDs.
+
+### Host time after resident MoE binding reuse
+
+Two warm Release runs of the 1,536-token Crystal prompt with 128
+generated IDs attributed 68.1–69.5 ms of generation to the host portion
+of `MappedWeights#encode` across draft and target. The 132 command
+buffers added 61.6–64.7 ms inside submission and wait outside their GPU
+timestamps. The measured PLE gather, PLE dequantization and target token
+embedding together took 2.3–2.4 ms. The profiling toggle preserved all
+output IDs. These runs characterize warm decode on this checkpoint,
+without measuring cold PLE reads. See `build/qwen4-tg-prebind/host-1.log`.
