@@ -1,7 +1,8 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Shared-expert Q8_0 gate/up and SwiGLU for narrow Qwen4 decode.
+// Paired Q8_0 projections for narrow Qwen4 decode. The shared-expert
+// entry point applies SwiGLU, and the QSA entry point writes separate K/V.
 //
 // Arithmetic within each output projection intentionally matches
 // qwen4_dense_batch_projection_q8_nr4: each lane owns one of four blocks,
@@ -18,12 +19,13 @@ constant uint QWEN4_SHARED_FUSION_Q8_BLOCK = 32u;
 constant uint QWEN4_SHARED_FUSION_ROWS_PER_THREADGROUP = 4u;
 constant uint QWEN4_SHARED_FUSION_ROWS_PER_SIMDGROUP = 1u;
 
-template <uint Slots>
+template <uint Slots, bool ApplySwiGLU = true>
 inline void qwen4_shared_fusion_q8_row(
     device const uint8_t* gate_raw,
     device const uint8_t* up_raw,
     device const float* input,
     device float* output,
+    device float* paired_output,
     uint in_dim,
     uint out_dim,
     uint blocks,
@@ -86,8 +88,14 @@ inline void qwen4_shared_fusion_q8_row(
         const float gate = simd_sum(gate_sums[slot]);
         const float up = simd_sum(up_sums[slot]);
         if (lane == 0u) {
-            const float swish = gate / (1.0f + exp(-gate));
-            output[size_t(first_token + slot) * size_t(out_dim) + first_output] = swish * up;
+            const size_t index = size_t(first_token + slot) * size_t(out_dim) + first_output;
+            if (ApplySwiGLU) {
+                const float swish = gate / (1.0f + exp(-gate));
+                output[index] = swish * up;
+            } else {
+                output[index] = gate;
+                paired_output[index] = up;
+            }
         }
     }
 }
@@ -112,20 +120,46 @@ kernel void qwen4_shared_gateup_q8_swiglu_fused(
     const uint blocks = in_dim / QWEN4_SHARED_FUSION_Q8_BLOCK;
     switch (min(tokens - first_token, 4u)) {
         case 1u:
-            qwen4_shared_fusion_q8_row<1>(gate_raw, up_raw, input, output, in_dim, out_dim,
+            qwen4_shared_fusion_q8_row<1>(gate_raw, up_raw, input, output, output, in_dim, out_dim,
                 blocks, first_output, first_token, lane);
             break;
         case 2u:
-            qwen4_shared_fusion_q8_row<2>(gate_raw, up_raw, input, output, in_dim, out_dim,
+            qwen4_shared_fusion_q8_row<2>(gate_raw, up_raw, input, output, output, in_dim, out_dim,
                 blocks, first_output, first_token, lane);
             break;
         case 3u:
-            qwen4_shared_fusion_q8_row<3>(gate_raw, up_raw, input, output, in_dim, out_dim,
+            qwen4_shared_fusion_q8_row<3>(gate_raw, up_raw, input, output, output, in_dim, out_dim,
                 blocks, first_output, first_token, lane);
             break;
         case 4u:
-            qwen4_shared_fusion_q8_row<4>(gate_raw, up_raw, input, output, in_dim, out_dim,
+            qwen4_shared_fusion_q8_row<4>(gate_raw, up_raw, input, output, output, in_dim, out_dim,
                 blocks, first_output, first_token, lane);
             break;
+    }
+}
+
+// Narrow QSA K/V projections share input loads, with the same per-row
+// accumulation as the separate Q8_0 projections.
+kernel void qwen4_qsa_kv_q8_pair(
+    device const uint8_t* key_weights [[buffer(0)]],
+    device const uint8_t* value_weights [[buffer(1)]],
+    device const float* input [[buffer(2)]],
+    device float* keys [[buffer(3)]],
+    device float* values [[buffer(4)]],
+    constant uint& tokens [[buffer(5)]],
+    uint group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort simdgroup [[simdgroup_index_in_threadgroup]])
+{
+    constexpr uint inputs = 2048u;
+    constexpr uint outputs = 512u;
+    constexpr uint blocks = inputs / 32u;
+    const uint row = group * 4u + uint(simdgroup);
+    if (tokens == 1u) {
+        qwen4_shared_fusion_q8_row<1, false>(key_weights, value_weights, input, keys, values,
+            inputs, outputs, blocks, row, 0u, lane);
+    } else if (tokens == 2u) {
+        qwen4_shared_fusion_q8_row<2, false>(key_weights, value_weights, input, keys, values,
+            inputs, outputs, blocks, row, 0u, lane);
     }
 }

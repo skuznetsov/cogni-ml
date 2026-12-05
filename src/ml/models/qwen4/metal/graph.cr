@@ -38,6 +38,13 @@ require "./greedy_head"
           @weights.encode_project(@encoder, @prefix + suffix, input, output, in_dim, out_dim, tokens)
         end
 
+        def q8_projection_view?(suffix : String, in_dim : Int32, out_dim : Int32) : View?
+          info = @weights.tensor(@prefix + suffix)
+          if info.type.q8_0? && info.dims.size == 2 && info.dims[0] == in_dim && info.dims[1] == out_dim
+            @weights.tensor_view(info)
+          end
+        end
+
         def vector(suffix : String) : View
           @weights.vector_view(@prefix + suffix)
         end

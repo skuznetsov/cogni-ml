@@ -19,6 +19,8 @@ require "../../../core/buffer"
       private SHORT_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/attention_short.metal") }}
       private SHORT_SPLIT_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/attention_short_split.metal") }}
 
+      private KV_PAIR_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/shared_gateup_q8.metal") }}
+
       private HALF_KV_DEFINE = "#define QWEN4_KV_F16 1\n"
       private SOURCE_F16 = HALF_KV_DEFINE + SOURCE
       private FLASH_SOURCE_F16 = HALF_KV_DEFINE + FLASH_SOURCE
@@ -205,8 +207,10 @@ require "../../../core/buffer"
         # The first row after that limit must see the native sparse selector.
         dense_limit = @config.indexer_top_k + @config.compress_ratio - 1
         yield "attn_q.weight", input, layout_views[:q_and_gate], @config.n_embd, @q_gate_width if output
-        yield "attn_k.weight", input, layout_views[:raw_key], @config.n_embd, @kv_width
-        yield "attn_v.weight", input, layout_views[:raw_value], @config.n_embd, @kv_width
+        unless encode_kv_pair(encoder, weights, input, layout_views[:raw_key], layout_views[:raw_value], tokens)
+          yield "attn_k.weight", input, layout_views[:raw_key], @config.n_embd, @kv_width
+          yield "attn_v.weight", input, layout_views[:raw_value], @config.n_embd, @kv_width
+        end
         if output && @count + tokens > dense_limit
           yield "indexer.q_proj.weight", input, layout_views[:raw_index_query], @config.n_embd, @index_width
         end
@@ -260,6 +264,31 @@ require "../../../core/buffer"
           encode_token(encoder, views, q_norm, k_norm, index_q_norm, index_k_norm, position + row)
         end
         yield "attn_output.weight", layout_views[:context], output, @q_width, @config.n_embd
+      end
+
+      private def encode_kv_pair(encoder, weights, input : View, keys : View, values : View, tokens : Int32) : Bool
+        return false unless tokens.in?(1..2) && @config.n_embd == 2048 && @kv_width == 512
+        return false unless weights.responds_to?(:q8_projection_view?)
+        key_weights = weights.q8_projection_view?("attn_k.weight", 2048, 512)
+        value_weights = weights.q8_projection_view?("attn_v.weight", 2048, 512)
+        return false unless key_weights && value_weights
+
+        pipeline = ML::Metal::PipelineCache.get_or_compile("qwen4_qsa_kv_q8_pair", KV_PAIR_SOURCE)
+        return false unless pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= 128
+
+        weight_bytes = 512_i64 * (2048 // 32) * 34
+        output_bytes = tokens.to_i64 * 512 * sizeof(Float32)
+        key_weights.validate!(weight_bytes, "QSA key projection weights")
+        value_weights.validate!(weight_bytes, "QSA value projection weights")
+        encoder.set_pipeline(pipeline)
+        encoder.set_buffer(key_weights.buffer, 0, offset: key_weights.offset, length: weight_bytes)
+        encoder.set_buffer(value_weights.buffer, 1, offset: value_weights.offset, length: weight_bytes)
+        encoder.set_buffer(input.buffer, 2, offset: input.offset, length: tokens.to_i64 * 2048 * sizeof(Float32))
+        encoder.set_buffer(keys.buffer, 3, ML::Metal::BufferAccess::Write, offset: keys.offset, length: output_bytes)
+        encoder.set_buffer(values.buffer, 4, ML::Metal::BufferAccess::Write, offset: values.offset, length: output_bytes)
+        encoder.set_value(tokens.to_u32, 5)
+        encoder.dispatch_threadgroups({128, 1, 1}, {128, 1, 1})
+        true
       end
 
       private def encode_token(encoder : ML::Metal::ComputeEncoder, layout_views, q_norm : View,
