@@ -2127,6 +2127,28 @@ including the offset-view Float64 oracle for the 260-channel projection.
 Both resident greedy and native MTP matched the existing seven-token
 reference across the sparse QSA boundary with validation enabled.
 
+### Blocked prefix for partial dense projection batches
+
+For a batch of at least 384 rows whose output width is divisible by 64,
+the dense projection keeps the blocked FP32 kernel on the full 32-row
+tiles and uses the general matrix kernel for the last 16–47 rows. The
+caller validates both complete buffer ranges before either dispatch.
+
+An M2 Max Release panel using resident fast prefill matched full FP32
+logit digests for all eight continuation steps. Across four measured
+pairs per prompt, median time to first output fell from 786.8 to 736.1 ms
+for 503 Crystal tokens and from 1,486.8 to 1,439.9 ms for 1,000 tokens.
+Two more pairs at each of widths 385, 411, and 511 saved 34–48 ms by
+arm median and matched all four continuation logit digests. The 88-token
+prose prompt was 15 ms slower with the split in the probe and stays on
+the original short-batch path.
+
+All 54 Release Qwen4 specs passed under Metal API and GPU Validation,
+including output guards and the 385- and 511-row comparisons against
+repeated GEMV for each supported dense format. The production dispatch
+under both Metal validation layers also matched the baseline continuation
+IDs and logit digests on the 503-, 1,000-, and 88-token prompts.
+
 ### Windowed width 128
 
 An opt-in `--prefill-batch 128` uses the existing windowed arena, whose

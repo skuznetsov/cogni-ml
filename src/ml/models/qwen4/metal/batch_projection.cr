@@ -21,6 +21,7 @@ require "./expert_projection"
                        {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/batch_matrix_blocked.metal") }}
       private MATRIX_TILE = 32
       private BLOCKED_MATRIX_CHANNELS = 64
+      private BLOCKED_PARTIAL_MIN_TOKENS = 384
       private Q8_VECTOR_MAX_TOKENS = 15
       private Q8_VECTOR_OUTPUTS_PER_GROUP = 16
 
@@ -33,10 +34,11 @@ require "./expert_projection"
         return false unless in_dim % type.block_elements == 0
         tile_rows = OUTPUTS_PER_GROUP
         tile_tokens = TOKENS_PER_GROUP
-        blocked_kernel = if tokens % MATRIX_TILE == 0 && in_dim % MATRIX_TILE == 0
+        full_tiles = tokens % MATRIX_TILE == 0
+        blocked_kernel = if (full_tiles || tokens >= BLOCKED_PARTIAL_MIN_TOKENS) && in_dim % MATRIX_TILE == 0
                            if out_dim % BLOCKED_MATRIX_CHANNELS == 0
                              blocked_matrix_kernel(type)
-                           elsif type.q8_0? && in_dim == 8192 && out_dim == 260
+                           elsif full_tiles && type.q8_0? && in_dim == 8192 && out_dim == 260
                              "qwen4_q8_blocked_w64_mhc_down_fp32"
                            end
                          end
@@ -65,8 +67,10 @@ require "./expert_projection"
                       end
 
         weight_bytes = dense_weight_bytes(type, in_dim, out_dim)
-        input_bytes = tokens.to_i64 * in_dim * sizeof(Float32)
-        output_bytes = tokens.to_i64 * out_dim * sizeof(Float32)
+        input_stride = in_dim.to_i64 * sizeof(Float32)
+        output_stride = out_dim.to_i64 * sizeof(Float32)
+        input_bytes = input_stride * tokens
+        output_bytes = output_stride * tokens
         weights.validate!(weight_bytes, "batch projection weights")
         input.validate!(input_bytes, "batch projection input")
         output.validate!(output_bytes, "batch projection output")
@@ -76,6 +80,28 @@ require "./expert_projection"
           raise ArgumentError.new("Qwen4 batch projection output must not overlap a read view")
         end
 
+        if blocked_kernel && !full_tiles
+          # The general matrix kernel needs at least 16 rows. Keep one
+          # extra full tile with a short remainder so the tail uses MMA.
+          prefix = (tokens - 16) // MATRIX_TILE * MATRIX_TILE
+          tail = tokens - prefix
+          dispatch(encoder, type, blocked_kernel, weights, input, output, in_dim, out_dim, prefix,
+            tile_rows, tile_tokens, weight_bytes, blocked: true)
+          tail_input = ExpertProjection::View.new(input.buffer, input.offset + input_stride * prefix, input_stride * tail)
+          tail_output = ExpertProjection::View.new(output.buffer, output.offset + output_stride * prefix, output_stride * tail)
+          dispatch(encoder, type, "qwen4_dense_matrix_projection", weights, tail_input, tail_output,
+            in_dim, out_dim, tail, MATRIX_TILE, MATRIX_TILE, weight_bytes, blocked: false)
+        else
+          dispatch(encoder, type, kernel_name, weights, input, output, in_dim, out_dim, tokens,
+            tile_rows, tile_tokens, weight_bytes, blocked: !blocked_kernel.nil?)
+        end
+        true
+      end
+
+      private def self.dispatch(encoder : ML::Metal::ComputeEncoder, type : TensorType, kernel_name : String,
+                                weights : ExpertProjection::View, input : ExpertProjection::View,
+                                output : ExpertProjection::View, in_dim : Int32, out_dim : Int32, tokens : Int32,
+                                tile_rows : Int32, tile_tokens : Int32, weight_bytes : Int64, *, blocked : Bool) : Nil
         pipeline = ML::Metal::PipelineCache.get_or_compile(kernel_name, SOURCE)
         unless pipeline.thread_execution_width == SIMD_WIDTH &&
                pipeline.max_total_threads_per_threadgroup >= THREADS_PER_GROUP
@@ -84,12 +110,12 @@ require "./expert_projection"
 
         encoder.set_pipeline(pipeline)
         encoder.set_buffer(weights.buffer, 0, offset: weights.offset, length: weight_bytes)
-        encoder.set_buffer(input.buffer, 1, offset: input.offset, length: input_bytes)
+        encoder.set_buffer(input.buffer, 1, offset: input.offset, length: tokens.to_i64 * in_dim * sizeof(Float32))
         encoder.set_buffer(output.buffer, 2, ML::Metal::BufferAccess::Write,
-          offset: output.offset, length: output_bytes)
+          offset: output.offset, length: tokens.to_i64 * out_dim * sizeof(Float32))
         encoder.set_value(in_dim.to_u32, 3)
         encoder.set_value(out_dim.to_u32, 4)
-        unless blocked_kernel
+        unless blocked
           encoder.set_value(tokens.to_u32, 5)
           encoder.set_value(matrix_format(type), 6) if tile_rows == MATRIX_TILE
         end
@@ -98,7 +124,6 @@ require "./expert_projection"
            (tokens - 1) // tile_tokens + 1, 1},
           {THREADS_PER_GROUP, 1, 1}
         )
-        true
       end
 
       private def self.blocked_matrix_kernel(type : TensorType) : String?

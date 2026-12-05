@@ -181,7 +181,7 @@ require "../src/ml/metal/process_lease"
       [ML::GGUF::TensorType::F32, ML::GGUF::TensorType::BF16,
        ML::GGUF::TensorType::Q8_0, ML::GGUF::TensorType::Q5_K,
        ML::GGUF::TensorType::Q6_K].each do |type|
-        shapes = [{16, 35}, {32, 64}, {33, 35}, {64, 35}, {96, 128}, {128, 64}, {512, 128}]
+        shapes = [{16, 35}, {32, 64}, {33, 35}, {64, 35}, {96, 128}, {128, 64}, {385, 64}, {511, 128}, {512, 128}]
         shapes.concat([{2, 35}, {3, 35}, {4, 35}]) unless type.f32? || type.q5_k?
         shapes.each do |rows, out_dim|
           in_dim = type.q6_k? && rows == 33 ? 512 : 256
@@ -191,12 +191,12 @@ require "../src/ml/metal/process_lease"
           output_count = rows * out_dim
           weight_buffer = ML::MetalBuffer.new(packed.size.to_i64)
           input_buffer = ML::MetalBuffer.from_array(values)
-          batch_output = ML::MetalBuffer.new(output_count.to_i64 * sizeof(Float32))
+          batch_output = ML::MetalBuffer.from_array(Array(Float32).new(output_count + 2, -12345.0_f32))
           reference_output = ML::MetalBuffer.new(output_count.to_i64 * sizeof(Float32))
           begin
             weight_buffer.write_bytes(packed.to_unsafe, packed.size)
             batch_view = ML::GGUF::Qwen4::Metal::ExpertProjection::View
-              .new(batch_output, 0_i64, output_count.to_i64 * sizeof(Float32))
+              .new(batch_output, sizeof(Float32).to_i64, output_count.to_i64 * sizeof(Float32))
             ref_view = ML::GGUF::Qwen4::Metal::ExpertProjection::View
               .new(reference_output, 0_i64, output_count.to_i64 * sizeof(Float32))
             weight_view = ML::GGUF::Qwen4::Metal::ExpertProjection::View
@@ -216,7 +216,10 @@ require "../src/ml/metal/process_lease"
             end
             command.commit_and_wait
 
-            actual = batch_output.read(output_count)
+            guarded = batch_output.read(output_count + 2)
+            guarded.first.should eq(-12345.0_f32)
+            guarded.last.should eq(-12345.0_f32)
+            actual = guarded[1, output_count]
             expected = reference_output.read(output_count)
             actual.zip(expected).each do |got, want|
               # The batch path and reference GEMV use different reduction trees;
