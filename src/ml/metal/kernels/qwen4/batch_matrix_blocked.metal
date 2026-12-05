@@ -56,9 +56,9 @@ static inline void qwen4_blocked_decode(
     }
 }
 
-// Full 64-channel by 32-token tiles. Each SIMD group accumulates 32 channels
+// 64-channel by 32-token tiles. Each SIMD group accumulates 32 channels
 // over 16 tokens, using K32 stages laid out as contiguous 8x8 fragments.
-template<Qwen4BlockedMatrixFormat Format>
+template<Qwen4BlockedMatrixFormat Format, bool Tail = false>
 kernel void qwen4_dense_blocked_w64_fp32(
     device const uchar* weights [[buffer(0)]],
     device const float* input [[buffer(1)]],
@@ -93,7 +93,9 @@ kernel void qwen4_dense_blocked_w64_fp32(
         Format == Qwen4BlockedQ6K ? ulong(in_dim / 256u) * 210ul :
         Format == Qwen4BlockedQ8 ? ulong(in_dim / 32u) * 34ul :
         ulong(in_dim) * (Format == Qwen4BlockedBF16 ? 2ul : 4ul);
-    const device uchar* weight_data = weights + ulong(first_channel + weight_row) * row_bytes;
+    const uint weight_channel = first_channel + weight_row;
+    const bool valid_channel = !Tail || weight_channel < out_dim;
+    const device uchar* weight_data = weights + ulong(valid_channel ? weight_channel : 0u) * row_bytes;
     const device float* input_data = input + ulong(first_row + input_row) * in_dim + input_k;
     threadgroup float* weight_stage = weight_tiles
         + (weight_k / matrix_dim * 8u + weight_row / matrix_dim) * fragment_elements
@@ -111,7 +113,12 @@ kernel void qwen4_dense_blocked_w64_fp32(
     for (uint k = 0; k < in_dim; k += step) {
         // Decode 16 adjacent weights before reusing the operand scratch.
         float4 decoded[4];
-        qwen4_blocked_decode<Format>(weight_data, k, weight_k, decoded);
+        if (valid_channel) {
+            qwen4_blocked_decode<Format>(weight_data, k, weight_k, decoded);
+        } else {
+            #pragma unroll
+            for (uint i = 0; i < 4u; ++i) decoded[i] = float4(0.0f);
+        }
         const device packed_float4* activations = reinterpret_cast<device const packed_float4*>(input_data + k);
         const float4 left = float4(activations[0]);
         const float4 right = float4(activations[1]);
@@ -154,6 +161,26 @@ kernel void qwen4_dense_blocked_w64_fp32(
         }
     }
 
+    if (Tail && first_channel + channels > out_dim) {
+        // Reuse the weight tile for the masked write after every SIMD group
+        // has finished consuming the last K fragment.
+        static_assert(rows <= step, "Qwen4 blocked matrix tail scratch");
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint i = 0; i < 8u; ++i) {
+            simdgroup_store(acc[i], weight_tiles + (row_base + i / 4u * matrix_dim) * channels
+                + channel_base + i % 4u * matrix_dim, channels);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint valid_width = out_dim - first_channel;
+        for (uint i = tid; i < rows * valid_width; i += 128u) {
+            const uint row = i / valid_width;
+            const uint channel = i % valid_width;
+            output[ulong(first_row + row) * out_dim + first_channel + channel] =
+                weight_tiles[row * channels + channel];
+        }
+        return;
+    }
     device float* dest = output + ulong(first_row + row_base) * out_dim + first_channel + channel_base;
     #pragma unroll
     for (uint i = 0; i < 8u; ++i) {
@@ -174,3 +201,6 @@ template [[host_name("qwen4_bf16_blocked_w64_fp32")]] kernel Qwen4BlockedMatrixK
 qwen4_dense_blocked_w64_fp32<Qwen4BlockedBF16>;
 template [[host_name("qwen4_f32_blocked_w64_fp32")]] kernel Qwen4BlockedMatrixKernel
 qwen4_dense_blocked_w64_fp32<Qwen4BlockedF32>;
+
+template [[host_name("qwen4_q8_blocked_w64_mhc_down_fp32")]] kernel Qwen4BlockedMatrixKernel
+qwen4_dense_blocked_w64_fp32<Qwen4BlockedQ8, true>;

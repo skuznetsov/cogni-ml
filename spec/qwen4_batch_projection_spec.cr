@@ -164,7 +164,7 @@ require "../src/ml/metal/process_lease"
           qwen4_check_q8_vector_shape(tokens, in_dim, 19)
         end
       end
-      {1, 2, 3}.each do |tokens|
+      {1, 2, 3, 32}.each do |tokens|
         qwen4_check_q8_vector_shape(tokens, 8192, 260)
       end
     ensure

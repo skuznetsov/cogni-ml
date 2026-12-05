@@ -2097,6 +2097,36 @@ arm median, with all four pairs slower for the candidate. Prose decode
 took 1,086.0 vs 1,063.4 ms, with two pairs each way. These panels keep
 the existing separate residual and normalization kernels.
 
+### Blocked Q8_0 projection for mHC down/inject
+
+The Q8_0 mHC projection from 8,192 inputs to 260 outputs shares the
+64-channel FP32 matrix layout for batches divisible by 32. Four
+complete tiles write directly to the output. The last tile reuses
+threadgroup operand scratch and writes just the four remaining
+channels. The decoder still uses its narrow kernels for generation.
+
+On the 64 GiB M2 Max, an operator probe with the layer 0 mHC weights
+matched all 133,120 FP32 outputs at width 512. At width 32 it matched all
+8,320 outputs with four-byte view offsets under Metal API and GPU
+Validation. Both probes preserved the output guards. The measured
+static threadgroup allocation is 12 KiB without shader instrumentation.
+
+A same-process Release panel on a 1,536-token Crystal prompt used
+resident fast prefill, one warm-up per arm, and four measured pairs.
+Median GPU time fell from 2,116.0 to 2,101.3 ms, and median time to first
+output fell from 2,145.8 to 2,130.1 ms. All four pairs improved on both
+measures. All 16 continuation IDs and their FP32 logit digest agreed.
+
+The same prompt in the windowed mmap graph at width 128 had two
+measured pairs after warm-up. Arm medians went from 5,980.1 to 5,913.4 ms
+on GPU and from 8,116.0 to 8,034.6 ms to first output. Both pairs improved,
+and all four continuation IDs and their FP32 logit digest agreed.
+
+All 54 Release Qwen4 specs passed with Metal API and GPU Validation,
+including the offset-view Float64 oracle for the 260-channel projection.
+Both resident greedy and native MTP matched the existing seven-token
+reference across the sparse QSA boundary with validation enabled.
+
 ### Windowed width 128
 
 An opt-in `--prefill-batch 128` uses the existing windowed arena, whose

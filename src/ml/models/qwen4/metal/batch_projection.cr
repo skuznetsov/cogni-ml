@@ -33,8 +33,12 @@ require "./expert_projection"
         return false unless in_dim % type.block_elements == 0
         tile_rows = OUTPUTS_PER_GROUP
         tile_tokens = TOKENS_PER_GROUP
-        blocked_kernel = if tokens % MATRIX_TILE == 0 && in_dim % MATRIX_TILE == 0 && out_dim % BLOCKED_MATRIX_CHANNELS == 0
-                           blocked_matrix_kernel(type)
+        blocked_kernel = if tokens % MATRIX_TILE == 0 && in_dim % MATRIX_TILE == 0
+                           if out_dim % BLOCKED_MATRIX_CHANNELS == 0
+                             blocked_matrix_kernel(type)
+                           elsif type.q8_0? && in_dim == 8192 && out_dim == 260
+                             "qwen4_q8_blocked_w64_mhc_down_fp32"
+                           end
                          end
         kernel_name = if blocked_kernel
                         tile_rows = BLOCKED_MATRIX_CHANNELS
