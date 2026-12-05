@@ -1,12 +1,18 @@
 require "../../formats/gguf/reader"
 require "./ple_index"
 
+{% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+  require "fiber/execution_context/isolated"
+{% end %}
+
 module ML::GGUF::Qwen4
   # The two-shard Unsloth checkpoint with a standalone IQ4_NL PLE table.
   class Checkpoint
     PLE_TENSOR          = "per_layer_token_embd.weight"
     MAX_PREFILL_TOKENS  = 512
     MAX_PLE_READ_TOKENS = 128
+
+    private PLE_READERS = 4
 
     getter backbone : GGUFFile
     getter ple_index : PleIndex
@@ -17,9 +23,9 @@ module ML::GGUF::Qwen4
     @ple_file_offset : Int64
     @page_size : Int64
 
-    def self.load(backbone_path : String, ple_path : String) : self
+    def self.load(backbone_path : String, ple_path : String, *, ple_mmap : Bool = true) : self
       backbone = GGUFFile.new(backbone_path, mmap_tensors: false)
-      ple = GGUFFile.new(ple_path, mmap_tensors: false)
+      ple = GGUFFile.new(ple_path, mmap_tensors: ple_mmap)
       new(backbone, ple)
     rescue ex
       ple.try &.close
@@ -27,8 +33,8 @@ module ML::GGUF::Qwen4
       raise ex
     end
 
-    def self.open(backbone_path : String, ple_path : String, &)
-      checkpoint = load(backbone_path, ple_path)
+    def self.open(backbone_path : String, ple_path : String, *, ple_mmap : Bool = true, &)
+      checkpoint = load(backbone_path, ple_path, ple_mmap: ple_mmap)
       begin
         yield checkpoint
       ensure
@@ -84,24 +90,24 @@ module ML::GGUF::Qwen4
       unless destination.size == tokens.size * token_bytes
         raise ArgumentError.new("Qwen4 PLE output buffer has the wrong size")
       end
+      {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+        if tokens.size == MAX_PREFILL_TOKENS && (region = @ple.mmap_region)
+          rows, previous, previous_previous = ple_rows(tokens, 0, tokens.size, previous, previous_previous)
+          read_mapped_ple_batch(region[0] + @ple_file_offset, rows, destination)
+          return {previous, previous_previous}
+        end
+      {% end %}
       offset = 0
       while offset < tokens.size
         count = Math.min(MAX_PLE_READ_TOKENS, tokens.size - offset)
-        rows = Array(Int64).new(count * @ple_index.heads)
-        count.times do |index|
-          token = tokens[offset + index]
-          rows.concat(@ple_index.row_ids(token, previous, previous_previous))
-          previous_previous = previous
-          previous = token
-        end
+        rows, previous, previous_previous = ple_rows(tokens, offset, count, previous, previous_previous)
         read_ple_rows(rows, destination[offset * token_bytes, count * token_bytes])
         offset += count
       end
       {previous, previous_previous}
     end
 
-    # Combine rows that start on the same page and preserve the caller's row order.
-    # A row that crosses a page boundary can extend the read into the next page.
+    # Preserve the caller's row order for both mapped and positional reads.
     def read_ple_rows(rows : Indexable(Int64), destination : Bytes) : Nil
       if rows.size > MAX_PLE_READ_TOKENS * @ple_index.heads
         raise ArgumentError.new("Qwen4 PLE row batch exceeds the read limit")
@@ -114,6 +120,16 @@ module ML::GGUF::Qwen4
       end
       return if rows.empty?
 
+      if region = @ple.mmap_region
+        base = region[0] + @ple_file_offset
+        rows.each_with_index do |row, index|
+          copy_mapped_ple_row(base, row, destination, index)
+        end
+        return
+      end
+
+      # Positional reads coalesce rows by starting page. A row can straddle
+      # the page boundary, so the window can extend by up to one row.
       order = (0...rows.size).to_a.sort_by! { |i| rows[i] }
       scratch = Bytes.new((@page_size + @ple_row_bytes - 1).to_i32)
       group_start = 0
@@ -136,5 +152,51 @@ module ML::GGUF::Qwen4
         group_start = group_end
       end
     end
+
+    private def ple_rows(tokens : Indexable(Int32), offset : Int32, count : Int32,
+                         previous : Int32?, previous_previous : Int32?) : {Array(Int64), Int32?, Int32?}
+      rows = Array(Int64).new(count * @ple_index.heads)
+      count.times do |index|
+        token = tokens[offset + index]
+        rows.concat(@ple_index.row_ids(token, previous, previous_previous))
+        previous_previous = previous
+        previous = token
+      end
+      {rows, previous, previous_previous}
+    end
+
+    private def copy_mapped_ple_row(base : Pointer(UInt8), row : Int64, destination : Bytes, index : Int32)
+      source = Bytes.new(base + row * @ple_row_bytes, @ple_row_bytes, read_only: true)
+      destination[index * @ple_row_bytes, @ple_row_bytes].copy_from(source)
+    end
+
+    {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+      # All rows here come from the validated PLE index. Sorting assigns each
+      # reader a disjoint set of output rows while keeping source pages local.
+      private def read_mapped_ple_batch(base : Pointer(UInt8), rows : Array(Int64), destination : Bytes) : Nil
+        order = (0...rows.size).to_a.sort_by! { |index| rows[index] }
+        groups = order.each_slice((order.size + PLE_READERS - 1) // PLE_READERS)
+        workers = Array(Fiber::ExecutionContext::Isolated).new(PLE_READERS - 1)
+        wait_error = nil.as(Exception?)
+        begin
+          first = groups.next.as(Array(Int32))
+          groups.each do |group|
+            workers << Fiber::ExecutionContext::Isolated.new("qwen4-ple-gather") do
+              group.each { |index| copy_mapped_ple_row(base, rows[index], destination, index) }
+            end
+          end
+          first.each { |index| copy_mapped_ple_row(base, rows[index], destination, index) }
+        ensure
+          workers.each do |worker|
+            begin
+              worker.wait
+            rescue ex : Exception
+              wait_error ||= ex
+            end
+          end
+        end
+        raise wait_error if wait_error
+      end
+    {% end %}
   end
 end

@@ -169,8 +169,8 @@ end
 describe ML::GGUF::Qwen4::Checkpoint do
   it "gathers a 512-row PLE batch as bounded 128-row reads" do
     Qwen4CheckpointFixture.open do |backbone, ple|
-      ML::GGUF::Qwen4::Checkpoint.open(backbone.path, ple.path) do |model|
-        tokens = Array(Int32).new(512) { |index| [123, 456, 248_044, 789, 1_011][index % 5] }
+      tokens = Array(Int32).new(512) { |index| [123, 456, 248_044, 789, 1_011][index % 5] }
+      ML::GGUF::Qwen4::Checkpoint.open(backbone.path, ple.path, ple_mmap: false) do |model|
         row_bytes = model.ple_row_bytes * model.ple_index.heads
         expected = Bytes.new(tokens.size * row_bytes)
         previous = nil
@@ -189,6 +189,12 @@ describe ML::GGUF::Qwen4::Checkpoint do
         expect_raises(ArgumentError, /wrong size/) { model.gather_ple(tokens, too_short) }
         model.gather_ple(tokens, actual).should eq({previous, previous_previous})
         actual.should eq(expected)
+
+        ML::GGUF::Qwen4::Checkpoint.open(backbone.path, ple.path) do |mapped|
+          mapped_output = Bytes.new(actual.size, 0xAB_u8)
+          mapped.gather_ple(tokens, mapped_output).should eq({previous, previous_previous})
+          mapped_output.should eq(expected)
+        end
       end
     end
   end

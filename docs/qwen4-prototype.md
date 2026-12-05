@@ -48,10 +48,10 @@ token selection. Quantized backbone matrices share one read-only file mapping
 per session. By default Metal wraps only the active layer's file ranges, with a
 640 MiB layer limit on the total window sizes. The resident option wraps the
 whole 19.1 GiB backbone and requires it to fit the device's maximum buffer size
-and half of its recommended working set after current allocations. PLE reads
-only the selected compressed rows from its separate shard. One token uses
-16 rows, or 1,152 compressed bytes before read coalescing. macOS can retain file
-pages between requests.
+and half of its recommended working set after current allocations. PLE copies
+only the selected compressed rows from a read-only mapping of its separate
+shard. One token uses 16 rows, or 1,152 compressed bytes. macOS can retain
+the accessed file pages between requests.
 
 This CLI is a single-session text prototype. Multimodal input,
 concurrent sequences, and chat templates are outside this scope. The reference for
@@ -127,10 +127,10 @@ separately when logits are requested. PLE reads the same indexed compressed
 rows as the existing decoder.
 
 Enable the graph with `--metal-graph`. It uses read-only mmap expert
-staging in windowed mode by default. Add `--staging-pread` to copy selected
-experts into the same Metal arena with positioned reads. For this checkpoint,
-one arena holds approximately 13 MiB. Process RSS in mmap mode includes the
-expert pages read into that arena.
+staging in windowed mode by default. Add `--staging-pread` to read selected
+experts into the same Metal arena and to read PLE rows with positioned I/O.
+For this checkpoint, one arena holds approximately 13 MiB. Process RSS in mmap
+mode includes the expert and PLE file pages accessed by the process.
 
 On the M2 Max, the graph matched all prompt IDs, generated IDs, and output
 bytes from the reference cases above for the 8-token English continuation
@@ -1935,6 +1935,44 @@ delta was 5.54e-5 and the mean NLL shifted by less than 4e-8 nat per
 scored token across 127 W1 and 63 W2 outputs. All scored top IDs
 agreed. The 54 Release Qwen4 specs and the seven-ID greedy and MTP
 sparse-boundary fixture passed under Metal API and GPU Validation.
+
+### Mapped PLE gathers
+
+The dedicated PLE shard uses the GGUF reader's read-only private mapping
+with `MADV_RANDOM`. When the mapping is unavailable, the gather uses the
+existing page-coalesced positional reads. In the windowed Metal CLI,
+`--staging-pread` explicitly uses positioned reads for the PLE shard and
+the expert arena. On Apple Silicon, a full 512-token mapped gather sorts
+the row indices by file offset and splits them across the caller and
+three isolated workers. The workers write to disjoint destination rows
+and all finish before the gather returns. Smaller gathers copy rows
+serially from the mapping, including single-token decode and verify-2.
+
+A Release probe on the 64 GiB M2 Max sampled two 512-token chunks of
+Crystal code, with two independent first-touch trials per backend for
+each chunk. Each trial used a fresh APFS clone of the PLE shard.
+`mincore` reported zero resident pages of the 5,210–5,541 addressed
+16 KiB pages before each run. The probe timed a second gather against
+the same clone immediately afterwards. All compressed row bytes and both
+predecessor IDs agreed between backends.
+
+| Gather backend | First touch (ms) | Repeat (ms) |
+| --- | ---: | ---: |
+| Page-coalesced pread | 558–599 | 19.1–28.6 |
+| Serial mmap | 524–572 | 0.27–0.31 |
+| Four-reader mmap | 152–166 | 0.63–0.68 |
+
+These are host gather timings. The probe measured file page residency.
+It did not flush the storage device's internal caches.
+
+All 54 Release Qwen4 specs passed with Metal API and GPU Validation,
+and resident fast prefill with MTP matched the 1,536 prompt IDs and all
+64 continuation IDs on the Crystal fixture. The windowed W128 probe
+matched 2,052 prompt IDs, four generated IDs, and output bytes for both
+CLI backends. On this 64 GiB host the mmap-first run observed peak
+process RSS of 8.78 GiB with mmap and 322 MiB with pread. Neither run
+increased system swapouts. The CLI switch changes both PLE and expert
+reads in this probe.
 
 ### Windowed width 128
 

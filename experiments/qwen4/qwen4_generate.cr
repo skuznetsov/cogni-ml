@@ -34,7 +34,7 @@ require "../../src/ml/metal/process_lease"
         resident_weights = true
       end
       options.on("--metal-graph", "Keep layer state and activations on Metal") { metal_graph = true }
-      options.on("--staging-pread", "Read selected experts with pread in the windowed Metal graph") { staging_pread = true }
+      options.on("--staging-pread", "Read selected experts and PLE rows with pread in the windowed Metal graph") { staging_pread = true }
       options.on("--prefill-batch N", "Metal prefill chunk width (greedy resident up to #{Qwen4Decoder::MAX_PREFILL_BATCH}, windowed up to #{Qwen4Decoder::MAX_WINDOWED_PREFILL_BATCH})") do |value|
         prefill_batch = value.to_i
       end
@@ -67,7 +67,7 @@ require "../../src/ml/metal/process_lease"
       raise ArgumentError.new("--mtp requires --metal-graph --resident-weights and --prefill-batch #{mtp_batch}, or --fast-prefill")
     end
 
-    ML::GGUF::Qwen4::Checkpoint.open(backbone, ple) do |checkpoint|
+    ML::GGUF::Qwen4::Checkpoint.open(backbone, ple, ple_mmap: !staging_pread) do |checkpoint|
       unless checkpoint.backbone.get_string("tokenizer.ggml.pre") == "qwen4"
         raise ArgumentError.new("Expected a Qwen4 GGUF tokenizer")
       end
