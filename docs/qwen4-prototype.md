@@ -3141,3 +3141,27 @@ all seven reference output IDs in resident W2048 greedy and MTP.
 The windowed W128 comparison matched all 16 prose IDs and the
 continuation logit digest. All 54 focused specs passed. See
 `build/qwen4-shared-fusion-next/{final-specs,final-validation}.log`.
+
+### GPU Q5_K token lookup for the MTP draft
+
+The resident draft reads rows from the existing 2,048-wide Q5_K
+token embedding and applies embedding RMSNorm in one Metal threadgroup
+per token. Each dispatch carries up to 64 validated IDs inline.
+Other embedding formats keep the host lookup. With Metal API and
+shader validation, the new operator matched the previous host
+dequantization plus GPU normalization bit for bit at W1, W2, W3, and
+W64, including nontrivial scales, minima, and row offsets.
+
+A separate resident W1536 release ABBA/BAAB panel matched all 96
+continuation IDs per fixture on Crystal, prose, Rust, and Russian.
+Crystal median draft seed time fell from 91.57 to 63.03 ms, with a
+15.80–30.30 ms saving in every matched pair. The prose median fell
+from 5.87 to 4.91 ms. Generation and prefill rates varied across
+the panel in both arms, so it does not establish a steady TG gain
+or an isolated end-to-end TTFT gain. See
+`build/qwen4-mtp-embedding/{operator,comparison}.log`.
+
+The integrated Metal validation run also passed the 54 focused specs
+and matched all seven reference IDs for native MTP on the 2,050-token
+QSA fixture with W2048 prefill. See
+`build/qwen4-shared-fusion-next/{final-specs,final-validation}.log`.

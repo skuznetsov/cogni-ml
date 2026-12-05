@@ -53,6 +53,7 @@ require "../greedy_head"
       @moe : ML::GGUF::Qwen4::Metal::Moe
       @expert_weights : ML::GGUF::Qwen4::Metal::Moe::Weights
       @output_weights : View
+      @embedding_weights : View?
       @buffers = [] of ML::MetalBuffer
 
       @seed_residual : ML::MetalBuffer
@@ -95,6 +96,12 @@ require "../greedy_head"
         @vocab = expect_output_head
         validate_mtp_tensors!
         @output_weights = @weights.tensor_view(@weights.tensor("output.weight"))
+        embedding = @weights.tensor("token_embd.weight")
+        if embedding.type.q5_k? && embedding.dims == [HIDDEN.to_i64, @vocab.to_i64]
+          view = @weights.tensor_view(embedding)
+          view.validate!(embedding.data_bytes, "MTP token embedding")
+          @embedding_weights = view
+        end
         @moe = ML::GGUF::Qwen4::Metal::Moe.from_gguf(gguf, draft: true)
         @expert_weights = @moe.bind_weights(gguf, LAYER) { |info| @weights.tensor_view(info) }
         @mixing = ML::GGUF::Qwen4::Metal::Mhc.new(HIDDEN, STREAMS, RANK, @epsilon)
@@ -131,17 +138,13 @@ require "../greedy_head"
         result = nil
         begin
           token_count = tokens.size.to_i32
-          embedding_rows = Array(Float32).new(tokens.size * HIDDEN)
-          tokens.each do |token|
+          token_ids = uninitialized StaticArray(Int32, MAX_PREFILL_BATCH)
+          tokens.each_with_index do |token, i|
             raise ArgumentError.new("Qwen4 MTP token is out of range") unless token.in?(0...@vocab)
-            embedding = @weights.row("token_embd.weight", token)
-            unless embedding.size == HIDDEN
-              raise ArgumentError.new("Qwen4 MTP token embedding has an invalid shape")
-            end
-            embedding_rows.concat(embedding)
+            token_ids[i] = token
           end
-
-          @embedding_input.write(embedding_rows)
+          embedding_weights = @embedding_weights
+          load_host_embeddings(tokens) unless embedding_weights
 
           after = if tail = save_tail
                     ->(command : ML::Metal::CommandBuffer) do
@@ -151,8 +154,12 @@ require "../greedy_head"
                   end
           @weights.encode(after: after) do |encoder|
             layer = LayerWeights.new(@weights, encoder)
-            encode_rms(encoder, View.new(@embedding_input), layer.vector("nextn.enorm.weight"),
-              View.new(@embedding_norm), HIDDEN, token_count)
+            enorm = layer.vector("nextn.enorm.weight")
+            if embedding_weights
+              encode_embedding_norm(encoder, embedding_weights, enorm, token_ids.to_unsafe, token_count)
+            else
+              encode_rms(encoder, View.new(@embedding_input), enorm, View.new(@embedding_norm), HIDDEN, token_count)
+            end
             encode_rms(encoder, target_rows, layer.vector("nextn.hnorm.weight"),
               View.new(@hidden_norm), STREAM_WIDTH, token_count, leading_row: leading_row)
             encode_prepare_eh_input(encoder, token_count)
@@ -180,6 +187,30 @@ require "../greedy_head"
           raise ex
         end
         result
+      end
+
+      private def load_host_embeddings(tokens : Indexable(Int32)) : Nil
+        rows = Array(Float32).new(tokens.size * HIDDEN)
+        tokens.each do |token|
+          embedding = @weights.row("token_embd.weight", token)
+          unless embedding.size == HIDDEN
+            raise ArgumentError.new("Qwen4 MTP token embedding has an invalid shape")
+          end
+          rows.concat(embedding)
+        end
+        @embedding_input.write(rows)
+      end
+
+      private def encode_embedding_norm(encoder : ML::Metal::ComputeEncoder, weights : View, gamma : View,
+                                        tokens : Pointer(Int32), count : Int32) : Nil
+        gamma.validate!(HIDDEN.to_i64 * sizeof(Float32), "MTP embedding gamma")
+        encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen4_mtp_q5k_embedding_norm", INPUT_SOURCE))
+        encoder.set_buffer(weights.buffer, 0, offset: weights.offset)
+        encoder.set_buffer(gamma.buffer, 1, offset: gamma.offset)
+        encoder.set_buffer(@embedding_norm, 2, ML::Metal::BufferAccess::Write)
+        encoder.set_bytes(tokens.as(Pointer(Void)), count * sizeof(Int32), 3)
+        encoder.set_value(@epsilon, 4)
+        encoder.dispatch_threadgroups({1, count, 1}, {256, 1, 1})
       end
 
       private def save_seed_residual(command : ML::Metal::CommandBuffer, tail : View) : Nil
