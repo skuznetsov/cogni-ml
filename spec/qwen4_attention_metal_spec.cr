@@ -275,6 +275,7 @@ end
     @projection_views : Hash(String, Qwen4AttentionView) = {} of String => Qwen4AttentionView
     @vector_views : Hash(String, Qwen4AttentionView) = {} of String => Qwen4AttentionView
     @encoder : ML::Metal::ComputeEncoder?
+    getter index_query_projections = 0
 
     def initialize(data : Qwen4AttentionFixtureData)
       data.projections.each do |name, values|
@@ -299,6 +300,7 @@ end
 
     def project(name : String, input : Qwen4AttentionView, output : Qwen4AttentionView,
                 in_dim : Int32, out_dim : Int32, tokens : Int32 = 1) : Nil
+      @index_query_projections += 1 if name == "indexer.q_proj.weight"
       encoder = @encoder.not_nil!
       @projection_views[name].validate!(in_dim.to_i64 * out_dim * sizeof(Float32), "fixture weights")
       input.validate!(in_dim.to_i64 * tokens * sizeof(Float32), "fixture input")
@@ -632,9 +634,12 @@ end
         workspace = nil
         begin
           workspace = ML::MetalBuffer.new(block.workspace_bytes(tokens), ML::StorageMode::Private)
+          projections = weights.not_nil!.index_query_projections
           qwen4_attention_metal_batch_step(block, weights.not_nil!, prefix, output, workspace, 0, prefix_rows)
+          weights.not_nil!.index_query_projections.should eq(projections)
           # The last row exceeds the pool limit and uses sparse attention.
           qwen4_attention_metal_batch_step(block, weights.not_nil!, input, output, workspace, prefix_rows, tokens)
+          weights.not_nil!.index_query_projections.should eq(projections + 1)
           output.read(config.n_embd * tokens).each_slice(config.n_embd).to_a
         ensure
           workspace.try &.release

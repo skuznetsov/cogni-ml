@@ -201,15 +201,17 @@ require "../../../core/buffer"
           validate_vector!(view, width, label, workspace, output, input_bytes, layout.bytes)
         end
 
-        yield "attn_q.weight", input, layout_views[:q_and_gate], @config.n_embd, @q_gate_width if output
-        yield "attn_k.weight", input, layout_views[:raw_key], @config.n_embd, @kv_width
-        yield "attn_v.weight", input, layout_views[:raw_value], @config.n_embd, @kv_width
-        yield "indexer.q_proj.weight", input, layout_views[:raw_index_query], @config.n_embd, @index_width if output
-        yield "indexer.k_proj.weight", input, layout_views[:raw_index_key], @config.n_embd, @config.index_head_dim
-
         # The last dense row has at most top_pool_count completed groups.
         # The first row after that limit must see the native sparse selector.
         dense_limit = @config.indexer_top_k + @config.compress_ratio - 1
+        yield "attn_q.weight", input, layout_views[:q_and_gate], @config.n_embd, @q_gate_width if output
+        yield "attn_k.weight", input, layout_views[:raw_key], @config.n_embd, @kv_width
+        yield "attn_v.weight", input, layout_views[:raw_value], @config.n_embd, @kv_width
+        if output && @count + tokens > dense_limit
+          yield "indexer.q_proj.weight", input, layout_views[:raw_index_query], @config.n_embd, @index_width
+        end
+        yield "indexer.k_proj.weight", input, layout_views[:raw_index_key], @config.n_embd, @config.index_head_dim
+
         prepared_rows = if output.nil?
                           tokens
                         elsif flash_shape?

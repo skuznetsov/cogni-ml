@@ -1974,6 +1974,28 @@ process RSS of 8.78 GiB with mmap and 322 MiB with pread. Neither run
 increased system swapouts. The CLI switch changes both PLE and expert
 reads in this probe.
 
+### Skip index queries in dense QSA
+
+QSA omits the index-query projection when every row is within the
+completed-pool limit. Index keys are still projected and cached. A
+batch containing a sparse row retains the full index-query projection
+and its original kernel selection.
+
+A warmed, same-process ABBA panel on the M2 Max compared Release
+resident fast prefill on 1,536 Crystal source tokens and 88 prose
+tokens. The two measured runs per arm gave median greedy TTFT of
+2,194 to 2,180 ms on Crystal and 359 to 356 ms on prose. With MTP,
+Crystal TTFT moved from 2,310 to 2,301 ms and decode was flat at
+57.4 tok/s. All 32 continuation IDs matched in each fixture and mode.
+A separate A/B replay matched the full FP32 greedy logit digest on
+all 32 outputs of both fixtures.
+
+The regression spec checks that W32 and W512 dense prefixes omit the
+projection and that mixed batches request it. All 54 Release specs
+passed with Metal API and GPU Validation, and the 2,050-token boundary
+fixture matched all seven continuation IDs in greedy and MTP under
+the same validation layers.
+
 ### Windowed width 128
 
 An opt-in `--prefill-batch 128` uses the existing windowed arena, whose
