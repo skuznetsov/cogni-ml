@@ -15,6 +15,7 @@ require "./batch_projection"
       private DENSE_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/shared/gemm_q56k.metal") }}
       private BF16_SOURCE  = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen35/mtp_qwen35.metal") }}
       private MAX_LAYER_VIEW_BYTES = 640_i64 * 1024 * 1024
+      private MAX_CACHED_DENSE_VIEW_BYTES = 2304_i64 * 1024 * 1024
 
       private record Window, start : Int64, length : Int64
       private record Location, owner : String, window : Window, offset : Int64
@@ -32,6 +33,8 @@ require "./batch_projection"
       @mapping_bytes : Int64
       @active_owner : String? = nil
       @views = {} of Window => ML::MetalBuffer
+      @dense_views = {} of Window => ML::MetalBuffer
+      @dense_view_bytes = 0_i64
       @resident_view : ML::MetalBuffer? = nil
       @closed = false
       @encoding = false
@@ -39,9 +42,12 @@ require "./batch_projection"
 
       # The caller owns the GGUF reader and keeps the checkpoint immutable.
       def initialize(@gguf : GGUFFile, max_width : Int32, max_outputs : Int32, *, @resident : Bool = false, @staged : Bool = false,
-                     fast_prefill : Bool = false)
+                     fast_prefill : Bool = false, @cache_dense_weights : Bool = false)
         unless max_width > 0 && max_outputs > 0
           raise ArgumentError.new("Invalid Qwen4 projection limits")
+        end
+        if @cache_dense_weights && (@resident || !@staged)
+          raise ArgumentError.new("Qwen4 dense weight caching requires staged windowed weights")
         end
         @page = LibC.sysconf(LibC::SC_PAGESIZE).to_i64
         raise IO::Error.new("Unable to determine the system page size") unless @page > 0
@@ -65,6 +71,8 @@ require "./batch_projection"
         @closed = true
         @resident_view.try &.release
         release_views
+        @dense_views.each_value(&.release)
+        @dense_views.clear
         @workspace.release
         @output.release
         @input.release
@@ -300,8 +308,25 @@ require "./batch_projection"
           @active_owner = location.owner
         end
         window = location.window
-        buffer = @views[window] ||= ML::MetalBuffer.wrap_no_copy((@base + window.start).as(Void*), window.length)
+        buffer = cached_dense_view(window) if @cache_dense_weights
+        buffer ||= @views[window] ||= ML::MetalBuffer.wrap_no_copy((@base + window.start).as(Void*), window.length)
         View.new(buffer, location.offset, info.data_bytes)
+      end
+
+      private def cached_dense_view(window : Window) : ML::MetalBuffer?
+        if buffer = @dense_views[window]?
+          return buffer
+        end
+        return if window.length > MAX_CACHED_DENSE_VIEW_BYTES - @dense_view_bytes
+
+        device = ML::Metal::Device.instance
+        budget = device.recommended_working_set_size // 2 - device.current_allocated_size
+        return if window.length > budget
+
+        buffer = ML::MetalBuffer.wrap_no_copy((@base + window.start).as(Void*), window.length)
+        @dense_views[window] = buffer
+        @dense_view_bytes += window.length
+        buffer
       end
 
       # Commands complete synchronously before the next layer can evict views.

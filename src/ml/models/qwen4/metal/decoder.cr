@@ -58,11 +58,15 @@ require "./mtp/draft"
 
       def initialize(@checkpoint : Checkpoint, @context : Int32, *, resident_weights : Bool = false,
                      metal_graph : Bool = false, staging_pread : Bool = false, @prefill_batch : Int32 = 1,
-                     mtp : Bool = false, @fast_prefill : Bool = false, kv_f16 : Bool = false)
+                     mtp : Bool = false, @fast_prefill : Bool = false, kv_f16 : Bool = false,
+                     cache_dense_weights : Bool = false)
         raise ArgumentError.new("Qwen4 context must be 1..#{MAX_CONTEXT}") unless @context.in?(1..MAX_CONTEXT)
 
         if staging_pread && (!metal_graph || resident_weights)
           raise ArgumentError.new("Qwen4 pread staging requires the windowed Metal graph")
+        end
+        if cache_dense_weights && (!metal_graph || resident_weights)
+          raise ArgumentError.new("Qwen4 dense weight caching requires the windowed Metal graph")
         end
 
         raise ArgumentError.new("Qwen4 FP16 KV requires the Metal graph") if kv_f16 && !metal_graph
@@ -122,7 +126,8 @@ require "./mtp/draft"
         end
         @layers = [] of Recurrent::Block | AttentionLayer
         weights = MappedWeights.new(gguf, @hidden * @streams, @vocab_size,
-          resident: resident_weights, staged: metal_graph && !resident_weights, fast_prefill: @fast_prefill)
+          resident: resident_weights, staged: metal_graph && !resident_weights, fast_prefill: @fast_prefill,
+          cache_dense_weights: cache_dense_weights)
         begin
           if metal_graph
             @graph = Graph.new(weights, configs, @context, @hidden, @streams, @rank, @eps, @vocab_size,

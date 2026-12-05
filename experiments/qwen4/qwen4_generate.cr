@@ -14,6 +14,7 @@ require "../../src/ml/metal/process_lease"
     context = ML::GGUF::Qwen4::Metal::Decoder::DEFAULT_CONTEXT
     trace = false
     resident_weights = false
+    cache_dense_weights = false
     metal_graph = false
     staging_pread = false
     prefill_batch = 1
@@ -21,7 +22,7 @@ require "../../src/ml/metal/process_lease"
     fast_prefill = false
     kv_f16 = false
     OptionParser.parse do |options|
-      options.banner = "Usage: qwen4-generate --backbone FILE --ple FILE --prompt TEXT [--tokens N] [--context N] [--resident-weights] [--metal-graph] [--staging-pread] [--prefill-batch N] [--mtp] [--fast-prefill] [--kv-f16] [--trace]"
+      options.banner = "Usage: qwen4-generate --backbone FILE --ple FILE --prompt TEXT [--tokens N] [--context N] [--resident-weights] [--metal-graph] [--cache-dense-weights] [--staging-pread] [--prefill-batch N] [--mtp] [--fast-prefill] [--kv-f16] [--trace]"
       options.on("--backbone FILE", "First UD-IQ4_XS shard") { |path| backbone_path = path }
       options.on("--ple FILE", "Second UD-IQ4_XS shard") { |path| ple_path = path }
       options.on("--prompt TEXT", "Raw text prompt") { |text| prompt = text }
@@ -34,6 +35,9 @@ require "../../src/ml/metal/process_lease"
         resident_weights = true
       end
       options.on("--metal-graph", "Keep layer state and activations on Metal") { metal_graph = true }
+      options.on("--cache-dense-weights", "Hold up to 2.25 GiB of non-expert weights in the windowed Metal graph") do
+        cache_dense_weights = true
+      end
       options.on("--staging-pread", "Read selected experts and PLE rows with pread in the windowed Metal graph") { staging_pread = true }
       options.on("--prefill-batch N", "Metal prefill chunk width (greedy resident up to #{Qwen4Decoder::MAX_PREFILL_BATCH}, windowed up to #{Qwen4Decoder::MAX_WINDOWED_PREFILL_BATCH})") do |value|
         prefill_batch = value.to_i
@@ -58,6 +62,9 @@ require "../../src/ml/metal/process_lease"
     end
 
     raise ArgumentError.new("--kv-f16 requires --metal-graph") if kv_f16 && !metal_graph
+    if cache_dense_weights && (!metal_graph || resident_weights)
+      raise ArgumentError.new("--cache-dense-weights requires --metal-graph with windowed weights")
+    end
     if fast_prefill && !(metal_graph && resident_weights && prefill_batch == Qwen4Decoder::MAX_PREFILL_BATCH && !staging_pread)
       raise ArgumentError.new("--fast-prefill requires --metal-graph --resident-weights and --prefill-batch #{Qwen4Decoder::MAX_PREFILL_BATCH}")
     end
@@ -83,7 +90,8 @@ require "../../src/ml/metal/process_lease"
       begin
         raise IO::Error.new("No Metal device available") unless ML::Metal::Device.init!
         decoder = ML::GGUF::Qwen4::Metal::Decoder.new(checkpoint, context, resident_weights: resident_weights,
-          metal_graph: metal_graph, staging_pread: staging_pread, prefill_batch: prefill_batch, mtp: mtp, fast_prefill: fast_prefill, kv_f16: kv_f16)
+          metal_graph: metal_graph, staging_pread: staging_pread, prefill_batch: prefill_batch, mtp: mtp,
+          fast_prefill: fast_prefill, kv_f16: kv_f16, cache_dense_weights: cache_dense_weights)
         begin
           unless decoder.vocab_size == tokenizer.vocab.size
             raise ArgumentError.new("Qwen4 output head and tokenizer vocabulary disagree")

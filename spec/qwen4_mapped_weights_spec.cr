@@ -28,16 +28,19 @@ require "../src/ml/metal/process_lease"
       file.write_bytes(4_u32, format)
       file.write_bytes(value, format)
     end
+    offsets = {0_i64, 64_i64, 65_536_i64}
     ["blk.0.probe.weight", "blk.0.other.weight", "blk.1.probe.weight"].each_with_index do |name, index|
       string.call(name)
       file.write_bytes(2_u32, format)
       file.write_bytes(4_u64, format)
       file.write_bytes(3_u64, format)
       file.write_bytes(0_u32, format)
-      file.write_bytes((64 * index).to_u64, format)
+      file.write_bytes(offsets[index].to_u64, format)
     end
     file.write(Bytes.new(((-file.pos) % 32).to_i32))
-    3.times do |index|
+    data_start = file.pos
+    offsets.each_with_index do |offset, index|
+      file.seek(data_start + offset)
       [1_f32, 2_f32, 3_f32, 4_f32, 4_f32, 3_f32, 2_f32, 1_f32, -1_f32, 1_f32, -1_f32, 1_f32].each do |value|
         file.write_bytes(value * (index + 1), format)
       end
@@ -47,7 +50,7 @@ require "../src/ml/metal/process_lease"
   end
 
   describe ML::GGUF::Qwen4::Metal::MappedWeights do
-    it "reuses an unaligned layer view and releases it before switching layers" do
+    it "keeps staged dense views until close and releases uncached views at layer switches" do
       lease = ML::Metal::ProcessLease.acquire
       if ML::Metal::Device.init!
         file = File.tempfile("qwen4-mapped", ".gguf")
@@ -55,32 +58,37 @@ require "../src/ml/metal/process_lease"
           write_qwen4_mapped_fixture(file)
           gguf = ML::GGUF::GGUFFile.new(file.path, mmap_tensors: false)
           begin
-            weights = ML::GGUF::Qwen4::Metal::MappedWeights.new(gguf, 4, 3)
-            begin
-              baseline = ML::MetalBuffer.stats[:live_buffers]
-              input = [1_f32, 2_f32, 3_f32, 4_f32]
-              weights.row("blk.0.probe.weight", 1).should eq([4_f32, 3_f32, 2_f32, 1_f32])
-              weights.project("blk.0.probe.weight", input).should eq([30_f32, 20_f32, 2_f32])
-              ML::MetalBuffer.stats[:live_buffers].should eq(baseline + 1)
-              weights.project("blk.0.other.weight", input).should eq([60_f32, 40_f32, 4_f32])
-              ML::MetalBuffer.stats[:live_buffers].should eq(baseline + 1)
-              weights.project("blk.1.probe.weight", input).should eq([90_f32, 60_f32, 6_f32])
-              ML::MetalBuffer.stats[:live_buffers].should eq(baseline + 1)
-              expect_raises(ArgumentError, /one weight owner/) do
-                weights.encode do |_encoder|
-                  weights.vector_view("blk.0.probe.weight")
-                  weights.vector_view("blk.1.probe.weight")
+            {false, true}.each do |cache|
+              weights = ML::GGUF::Qwen4::Metal::MappedWeights.new(gguf, 4, 3, staged: cache, cache_dense_weights: cache)
+              begin
+                baseline = ML::MetalBuffer.stats[:live_buffers]
+                input = [1_f32, 2_f32, 3_f32, 4_f32]
+                weights.row("blk.0.probe.weight", 1).should eq([4_f32, 3_f32, 2_f32, 1_f32])
+                weights.project("blk.0.probe.weight", input).should eq([30_f32, 20_f32, 2_f32])
+                first = weights.vector_view("blk.0.probe.weight").buffer
+                ML::MetalBuffer.stats[:live_buffers].should eq(baseline + 1)
+                weights.project("blk.0.other.weight", input).should eq([60_f32, 40_f32, 4_f32])
+                ML::MetalBuffer.stats[:live_buffers].should eq(baseline + 1)
+                weights.project("blk.1.probe.weight", input).should eq([90_f32, 60_f32, 6_f32])
+                first.valid?.should eq(cache)
+                ML::MetalBuffer.stats[:live_buffers].should eq(baseline + (cache ? 2 : 1))
+                expect_raises(ArgumentError, /one weight owner/) do
+                  weights.encode do |_encoder|
+                    weights.vector_view("blk.0.probe.weight")
+                    weights.vector_view("blk.1.probe.weight")
+                  end
                 end
+                weights.project("blk.1.probe.weight", input).should eq([90_f32, 60_f32, 6_f32])
+                expect_raises(ArgumentError) { weights.row("blk.0.probe.weight", 3) }
+                expect_raises(ArgumentError) { weights.project("blk.0.probe.weight", [1_f32]) }
+                weights.close
+                weights.close
+                first.valid?.should be_false
+                ML::MetalBuffer.stats[:live_buffers].should eq(baseline - 3)
+                expect_raises(IO::Error, /closed/) { weights.project("blk.0.probe.weight", input) }
+              ensure
+                weights.close
               end
-              weights.project("blk.1.probe.weight", input).should eq([90_f32, 60_f32, 6_f32])
-              expect_raises(ArgumentError) { weights.row("blk.0.probe.weight", 3) }
-              expect_raises(ArgumentError) { weights.project("blk.0.probe.weight", [1_f32]) }
-              weights.close
-              weights.close
-              ML::MetalBuffer.stats[:live_buffers].should eq(baseline - 3)
-              expect_raises(IO::Error, /closed/) { weights.project("blk.0.probe.weight", input) }
-            ensure
-              weights.close
             end
           ensure
             gguf.close

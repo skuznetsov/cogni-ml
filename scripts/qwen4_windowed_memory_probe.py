@@ -105,6 +105,7 @@ def main():
     parser.add_argument("shard_prefix", help="GGUF path prefix before -00001-of-00002.gguf")
     parser.add_argument("output", type=Path, help="new directory for trace and memory logs")
     parser.add_argument("--first", choices=("mmap", "pread"), default="mmap")
+    parser.add_argument("--cache-dense-weights", action="store_true", help="retain dense Metal views in both runs")
     args = parser.parse_args()
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         parser.error("the probe requires an Apple Silicon Mac")
@@ -121,11 +122,14 @@ def main():
         "chip": command_text([SYSCTL, "-n", "machdep.cpu.brand_string"]).strip(),
         "macos": platform.mac_ver()[0],
         "prefill_batch": 128,
+        "cache_dense_weights": args.cache_dense_weights,
     }
     prompt = " " + " ".join(PROMPT_WORDS[i % len(PROMPT_WORDS)] for i in range(2047)) + " The capital of France is"
     arguments = [str(args.binary.resolve()), "--backbone", str(backbone), "--ple", str(ple),
                  "--prompt", prompt, "--context", "2056", "--tokens", "4", "--trace",
                  "--metal-graph", "--prefill-batch", "128"]
+    if args.cache_dense_weights:
+        arguments.append("--cache-dense-weights")
     runner = Path(__file__).resolve().with_name("run_safe.sh")
     modes = (args.first, "pread" if args.first == "mmap" else "mmap")
     report = {"host": host, "runs": []}

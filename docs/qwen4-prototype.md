@@ -2185,3 +2185,33 @@ Each fresh output directory contains `summary.json`, per-mode pressure
 and swap samples, and the CLI traces. The probe uses the `run_safe.sh`
 system pressure guard. It measures RSS without using it as a stop
 condition because the mmap mode can fault in clean file-backed pages.
+
+### Cached dense weights in the windowed graph
+
+Add `--cache-dense-weights` to the windowed Metal graph to retain dense
+Metal views across layers and tokens. The cache is demand-filled, holds
+at most 2.25 GiB of views, and checks each addition against half of Metal's
+recommended working-set size. Views that exceed either budget continue
+to use the normal layer lifetime. Expert reads still use the bounded
+staging arena. The option works with both mmap and `--staging-pread`.
+
+A same-process Release comparison on the 64 GiB M2 Max at width 128 used
+three measured runs per arm, with 32 generated tokens per run. Decode
+rates exclude the first token. The four measured columns below are arm
+medians.
+
+| Prompt | Windowed TTFT | Cached TTFT | Windowed TG | Cached TG |
+| --- | ---: | ---: | ---: | ---: |
+| 512 Crystal tokens | 2.585 s | 2.459 s | 10.39 tok/s | 18.40 tok/s |
+| 88 prose tokens | 544 ms | 527 ms | 10.69 tok/s | 18.76 tok/s |
+
+All continuation IDs and logit digests matched within each prompt.
+The cache held 2,019 MiB of views. Metal reported about 1,002 MiB
+allocated at the end of the default runs and 2,618 MiB in the cached
+runs. The cache test also checks reuse, bounds, and release at close
+under Metal API and GPU Validation.
+Both staging modes also reproduced the 2,052 prompt IDs, four
+continuation IDs, and expected bytes under both Metal validation layers.
+On the 64 GiB host each run stayed at normal pressure, with at least 69%
+reported free and zero additional swapouts. Peak process RSS was 8.86 GiB
+with mmap and 413 MiB with pread.
