@@ -3324,3 +3324,56 @@ timestamps. The measured PLE gather, PLE dequantization and target token
 embedding together took 2.3–2.4 ms. The profiling toggle preserved all
 output IDs. These runs characterize warm decode on this checkpoint,
 without measuring cold PLE reads. See `build/qwen4-tg-prebind/host-1.log`.
+
+### Encode the resident target while the MTP draft runs
+
+The W2 round submits the scored draft command, then encodes the target
+while the GPU runs the draft. The candidate ID determines the target's
+embedding and PLE inputs. The host waits for the draft and fills those
+inputs before submitting the target. This order also protects the
+target residual rows that the draft borrows. The round still submits two
+commands and uses the same Metal buffers. If target preparation fails,
+the target command is discarded, the submitted draft is drained, and
+the decoder rejects further generation on that session.
+The result applies to serialized decoder calls, including close.
+
+On the 64 GiB M2 Max with AC power, a single Release binary compared
+serial and overlapping scheduling on the same resident UD-IQ4_XS
+checkpoint. Each arm generated 64 IDs after fast W1536 prefill. The
+wall-time series disabled both Metal validators and timeline capture.
+All continuations matched across the A/A, ABBA, and BAAB blocks.
+
+| Fixture | Serial TG | Overlapped TG | Paired TG wall savings, median [range] |
+| --- | ---: | ---: | ---: |
+| 1,536-token Crystal source | 68.73 tok/s | 69.95 tok/s | 16.91 ms [11.75–23.59] |
+| 88-token prose | 65.52 tok/s | 66.51 tok/s | 9.56 ms [9.00–19.46] |
+
+Overlap won all eight pairs. The largest absolute A/A wall difference
+was 8.23 ms on Crystal and 1.24 ms on prose. The boundary of the TG
+interval is the first and last emitted tokens, so the rate counts 63
+tokens. See `build/qwen4-mtp-overlap/wall-aa.log`, `wall-abba.log`, and
+`wall-baab.log` in the same directory.
+
+A separate Release ABBA trace measured the cumulative host interval
+from completion of the draft wait to the start of target submission.
+The median dropped from 25.92 to 1.66 ms on Crystal over 34 pairs of
+commands, and from 18.69 to 4.07 ms on prose over 36 pairs. The
+instrumented GPU intervals varied between runs. See
+`build/qwen4-mtp-overlap/timeline-abba.log` for the trace.
+
+Under Metal API and GPU validation, the 54 Qwen4 specs passed and the
+serial and overlapping paths emitted the same 24 IDs per fixture. A
+stop after the second emitted token matched the serial path. An
+injected failure before reading the GPU candidate completed exactly the
+submitted draft command and rejected subsequent use of the decoder.
+See `build/qwen4-mtp-overlap/specs.log`, `timeline-validation.log`,
+`early-stop.log`, and `fault.log`.
+
+The 2,050-token sparse-boundary fixture matched the seven expected
+continuation IDs in greedy, serial MTP, and overlapped MTP. Release
+used W2048 prefill. The full validation run used W512 because the
+instrumented W2048 MTP baseline hit Metal's interactivity watchdog
+before it emitted a result. See `boundary-wide-summary.log` and
+`boundary-w512-summary.log` in the same directory.
+Windowed W128 also matched its previous logit digest and all 16
+continuation IDs under both validators. See `windowed-greedy.log`.

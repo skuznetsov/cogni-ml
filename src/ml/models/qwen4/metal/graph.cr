@@ -331,24 +331,12 @@ require "./greedy_head"
                   verify : Bool = false) : Array(Float32)?
         raise IO::Error.new("Qwen4 Metal graph is closed") if @closed
         slots = embeddings.size
-        unless slots.in?(1..@prefill_batch) && slots == ple_embeddings.size &&
-               embeddings.all? { |embedding| embedding.size == @width } &&
-               ple_embeddings.all? { |embedding| embedding.size == @ple_elements }
-          raise ArgumentError.new("Invalid Qwen4 Metal graph embedding dimensions")
-        end
         if ((capture || greedy) && !@greedy_head) ||
            (greedy && (logits || slots > 2)) || (verify && !(greedy && slots == 2))
           raise ArgumentError.new("Invalid Qwen4 MTP graph advance")
         end
         @captured_rows = 0
-
-        slots.times do |slot|
-          embedding = embeddings[slot]
-          destination = @activation.primary.buffer.contents.as(Float32*) + slot * @streams * @width
-          @streams.times { |stream| (destination + stream * @width).copy_from(embedding.to_unsafe, @width) }
-          ple_destination = @activation.ple.buffer.contents.as(Float32*) + slot * @ple_elements
-          ple_destination.copy_from(ple_embeddings[slot].to_unsafe, @ple_elements)
-        end
+        write_inputs(embeddings, ple_embeddings, slots)
 
         if staging = @staging
           @layers.each_with_index do |layer, index|
@@ -371,26 +359,64 @@ require "./greedy_head"
           @weights.encode { |encoder| encode_head(encoder, slots - 1) } if logits
         else
           @weights.encode do |encoder|
-            @layers.each_with_index do |layer, index|
-              encode_layer(encoder, layer, index, position, slots, nil, verify: verify)
-            end
-            if greedy
-              encode_greedy_head(encoder, slots)
-            elsif logits
-              encode_head(encoder, slots - 1)
-            end
+            encode_resident(encoder, position, slots, logits, greedy: greedy, verify: verify)
           end
         end
         @captured_rows = slots if capture
         @logits.buffer.read(@vocab) if logits
       end
 
+      # Deferred inputs are written after CPU encoding but before target submission.
+      def verify_draft(position : Int32, *, capture : Bool,
+                       &inputs : -> {Array(Array(Float32)), Array(Array(Float32))}) : Nil
+        raise IO::Error.new("Qwen4 Metal graph is closed") if @closed
+        if @staging || !@greedy_head || @prefill_batch < 2
+          raise ArgumentError.new("Qwen4 draft verification requires a resident MTP graph")
+        end
+        @captured_rows = 0
+        fill = ->(_command : ML::Metal::CommandBuffer) do
+          embeddings, ple_embeddings = inputs.call
+          write_inputs(embeddings, ple_embeddings, 2)
+        end
+        @weights.encode(after: fill) do |encoder|
+          encode_resident(encoder, position, 2, false, greedy: true, verify: true)
+        end
+        @captured_rows = 2 if capture
+      end
+
+      private def write_inputs(embeddings : Indexable(Array(Float32)), ple_embeddings : Indexable(Array(Float32)),
+                               slots : Int32) : Nil
+        unless slots.in?(1..@prefill_batch) && slots == embeddings.size && slots == ple_embeddings.size &&
+               embeddings.all? { |embedding| embedding.size == @width } &&
+               ple_embeddings.all? { |embedding| embedding.size == @ple_elements }
+          raise ArgumentError.new("Invalid Qwen4 Metal graph embedding dimensions")
+        end
+        slots.times do |slot|
+          embedding = embeddings[slot]
+          destination = @activation.primary.buffer.contents.as(Float32*) + slot * @streams * @width
+          @streams.times { |stream| (destination + stream * @width).copy_from(embedding.to_unsafe, @width) }
+          ple_destination = @activation.ple.buffer.contents.as(Float32*) + slot * @ple_elements
+          ple_destination.copy_from(ple_embeddings[slot].to_unsafe, @ple_elements)
+        end
+      end
+
+      private def encode_resident(encoder : ML::Metal::ComputeEncoder, position : Int32, slots : Int32,
+                                  logits : Bool, *, greedy : Bool, verify : Bool) : Nil
+        @layers.each_with_index do |layer, index|
+          encode_layer(encoder, layer, index, position, slots, nil, verify: verify)
+        end
+        if greedy
+          encode_greedy_head(encoder, slots)
+        elsif logits
+          encode_head(encoder, slots - 1)
+        end
+      end
+
       def greedy_id(slot : Int32) : Int32
         @greedy_head.not_nil!.read(slot)
       end
 
-      # The target and draft execute synchronously. The view expires at the
-      # next target advance or close.
+      # The draft must finish reading this view before the next target submission.
       def captured_streams(slot : Int32, rows : Int32 = 1) : View
         unless !@closed && slot >= 0 && rows.in?(1..(@captured_rows - slot))
           raise ArgumentError.new("Qwen4 captured residual rows are out of bounds")

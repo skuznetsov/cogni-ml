@@ -38,6 +38,7 @@ require "./batch_projection"
       @resident_view : ML::MetalBuffer? = nil
       @closed = false
       @encoding = false
+      @resident_command_pending = false
       @encoding_owner : String? = nil
 
       # The caller owns the GGUF reader and keeps the checkpoint immutable.
@@ -67,7 +68,9 @@ require "./batch_projection"
 
       def close : Nil
         return if @closed
-        raise IO::Error.new("Cannot close Qwen4 weights during a Metal command") if @encoding
+        if @encoding || @resident_command_pending
+          raise IO::Error.new("Cannot close Qwen4 weights during a Metal command")
+        end
         @closed = true
         @resident_view.try &.release
         release_views
@@ -348,9 +351,13 @@ require "./batch_projection"
         @resident
       end
 
-      def encode(*, after : Proc(ML::Metal::CommandBuffer, Nil)? = nil, &) : Nil
+      def encode(*, after : Proc(ML::Metal::CommandBuffer, Nil)? = nil,
+                 while_pending : Proc(ML::Metal::CommandBuffer, Nil)? = nil, &) : Nil
         ensure_open!
         raise IO::Error.new("Nested Qwen4 Metal commands are unsupported") if @encoding
+        if while_pending && (!@resident || @resident_command_pending)
+          raise IO::Error.new("Overlapping Qwen4 commands require idle resident weights")
+        end
         command = ML::Metal::CommandBuffer.new
         @encoding = true
         begin
@@ -366,10 +373,38 @@ require "./batch_projection"
             command.discard
             raise ex
           end
-          command.commit_and_wait
+          if while_pending
+            # The resident view stays valid while the callback encodes its command.
+            @encoding = false
+            @encoding_owner = nil
+            overlap_resident_command(command, while_pending)
+          else
+            command.commit_and_wait
+          end
         ensure
           @encoding = false
           @encoding_owner = nil
+        end
+      end
+
+      private def overlap_resident_command(command : ML::Metal::CommandBuffer,
+                                           work : Proc(ML::Metal::CommandBuffer, Nil)) : Nil
+        @resident_command_pending = true
+        begin
+          command.commit
+          begin
+            work.call(command)
+          rescue ex
+            # Preserve the callback error after draining the in-flight GPU work.
+            begin
+              command.wait unless command.completed?
+            rescue
+            end
+            raise ex
+          end
+          command.wait unless command.completed_successfully?
+        ensure
+          @resident_command_pending = false
         end
       end
     end

@@ -128,12 +128,14 @@ require "../greedy_head"
       # During prefill `leading_row` supplies position zero of this batch,
       # followed by the first tokens.size - 1 rows in `target_rows`.
       def advance(tokens : Indexable(Int32), target_rows : View, *,
-                  leading_row : View? = nil, save_tail : View? = nil, score_last : Bool = false) : Int32?
+                  leading_row : View? = nil, save_tail : View? = nil, score_last : Bool = false,
+                  while_scoring : Proc(Proc(Int32), Nil)? = nil) : Int32?
         ensure_open!
         raise IO::Error.new("Qwen4 draft failed during an earlier row") if @failed
         unless tokens.size.in?(1..@prefill_batch) && @position + tokens.size <= @capacity
           raise ArgumentError.new("Invalid Qwen4 MTP advance batch")
         end
+        raise ArgumentError.new("Qwen4 advance must score a draft to overlap verification") if while_scoring && !score_last
 
         result = nil
         begin
@@ -152,7 +154,19 @@ require "../greedy_head"
                       nil
                     end
                   end
-          @weights.encode(after: after) do |encoder|
+          overlap = if prepare = while_scoring
+                      ->(command : ML::Metal::CommandBuffer) do
+                        proposal = -> do
+                          command.wait
+                          id = @greedy_head.read(0)
+                          result = id
+                          id
+                        end
+                        prepare.call(proposal)
+                        nil
+                      end
+                    end
+          @weights.encode(after: after, while_pending: overlap) do |encoder|
             layer = LayerWeights.new(@weights, encoder)
             enorm = layer.vector("nextn.enorm.weight")
             if embedding_weights
@@ -180,7 +194,7 @@ require "../greedy_head"
                 View.new(@attention_workspace), @position, token_count)
             end
           end
-          result = @greedy_head.read(0) if score_last
+          result ||= @greedy_head.read(0) if score_last
           @position += token_count
         rescue ex
           @failed = true

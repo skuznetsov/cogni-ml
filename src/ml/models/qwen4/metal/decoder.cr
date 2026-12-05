@@ -231,18 +231,14 @@ require "./mtp/draft"
           remaining = max_tokens - 1
           pending : Int32? = nil
           while remaining > 0
-            candidate = if remaining > 1
-                          # The draft cache is one row behind after acceptance.
-                          if catch_up = pending
-                            draft.advance([catch_up, input], prior, score_last: true).not_nil!
-                          else
-                            draft.advance([input], prior, score_last: true).not_nil!
-                          end
-                        end
             before_verify = @position
             previous = @previous
-            inputs = candidate ? [input, candidate] : [input]
-            advance_graph(graph, inputs, false, capture: remaining > 2, greedy: true, verify: !candidate.nil?)
+            candidate = if remaining > 1
+                          verify_mtp_candidate(graph, draft, input, pending, prior, capture: remaining > 2)
+                        else
+                          advance_graph(graph, [input], false, greedy: true)
+                          nil
+                        end
             best = graph.greedy_id(0)
             continues = yield best
             accepted = continues && candidate == best
@@ -274,6 +270,18 @@ require "./mtp/draft"
           @failed = true
           raise ex
         end
+      end
+
+      private def verify_mtp_candidate(graph : Graph, draft : Mtp::DraftGraph, input : Int32,
+                                       pending : Int32?, prior : ExpertProjection::View, *, capture : Bool) : Int32
+        # The draft cache is one row behind after acceptance.
+        draft_tokens = pending ? [pending, input] : [input]
+        verify = ->(candidate : Proc(Int32)) do
+          graph.verify_draft(@position, capture: capture) do
+            graph_inputs([input, candidate.call], nil)
+          end
+        end
+        draft.advance(draft_tokens, prior, score_last: true, while_scoring: verify).not_nil!
       end
 
       def self.greedy(logits : Indexable(Float32)) : Int32
@@ -356,6 +364,11 @@ require "./mtp/draft"
       private def advance_graph(graph : Graph, tokens : Indexable(Int32), logits : Bool, *,
                                 capture : Bool = false, greedy : Bool = false, verify : Bool = false,
                                 packed_ple : Bytes? = nil) : Array(Float32)?
+        embeddings, ple_embeddings = graph_inputs(tokens, packed_ple)
+        graph.advance(embeddings, ple_embeddings, @position, logits, capture: capture, greedy: greedy, verify: verify)
+      end
+
+      private def graph_inputs(tokens : Indexable(Int32), packed_ple : Bytes?)
         data = packed_ple || @ple_bytes[0, tokens.size * @ple_token_bytes]
         unless packed_ple
           @previous, @previous_previous = @checkpoint.gather_ple(tokens, data, @previous, @previous_previous)
@@ -365,7 +378,7 @@ require "./mtp/draft"
           packed = data[index * @ple_token_bytes, @ple_token_bytes]
           Dequant.dequantize(packed, TensorType::IQ4_NL, @ple_elements)
         end
-        graph.advance(embeddings, ple_embeddings, @position, logits, capture: capture, greedy: greedy, verify: verify)
+        {embeddings, ple_embeddings}
       end
 
       private def evaluate(token : Int32, logits : Bool) : Array(Float32)?
