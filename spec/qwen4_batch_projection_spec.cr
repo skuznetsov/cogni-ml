@@ -181,14 +181,9 @@ require "../src/ml/metal/process_lease"
       [ML::GGUF::TensorType::F32, ML::GGUF::TensorType::BF16,
        ML::GGUF::TensorType::Q8_0, ML::GGUF::TensorType::Q5_K,
        ML::GGUF::TensorType::Q6_K].each do |type|
-        rows_to_test = case type
-                       when .q6_k?           then [2, 3, 4, 16, 33, 64, 128]
-                       when .q5_k?           then [16, 33, 64, 128, 512]
-                       when .f32?            then [16, 33, 64, 128]
-                       else                      [2, 3, 4, 16, 33, 64, 128]
-                       end
-        rows_to_test.each do |rows|
-          out_dim = rows == 512 ? 128 : 35
+        shapes = [{16, 35}, {32, 64}, {33, 35}, {64, 35}, {96, 128}, {128, 64}, {512, 128}]
+        shapes.concat([{2, 35}, {3, 35}, {4, 35}]) unless type.f32? || type.q5_k?
+        shapes.each do |rows, out_dim|
           in_dim = type.q6_k? && rows == 33 ? 512 : 256
           packed = qwen4_batch_weights(type, in_dim, out_dim)
           values = qwen4_batch_input(rows, in_dim)

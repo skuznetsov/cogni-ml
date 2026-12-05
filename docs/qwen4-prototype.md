@@ -1775,8 +1775,38 @@ operator trials at width 512 for Q8_0 `blk.0.ssm_out.weight`, Q6_K
 `blk.0.hc_attn_up.weight`, and the first 512 output channels of BF16
 `blk.11.indexer.q_proj.weight`. Interleaved arm medians were 1.954 to
 1.462 ms, 0.681 to 0.452 ms, and 0.683 to 0.539 ms, respectively.
-These operators were evaluated in isolation. The production dispatcher
-in this branch only changes Q5_K.
+These operators were evaluated in isolation with the original Q5_K-only
+dispatcher.
+
+### Blocked FP32 projection for aligned batches
+
+The 64-channel by 32-token layout now serves Q5_K, Q8_0, Q6_K, BF16 and
+F32. The compiler specializes weight decoding per format. It uses the
+blocked kernel when the input width and token count are multiples of
+32 and the output width is a multiple of 64. The general matrix kernel
+handles partial tiles. The short-batch kernels keep their previous
+dispatch.
+
+Paired Release measurements on the 64 GiB M2 Max used the same
+UD-IQ4_XS weights and a 1,536-token Crystal prompt. Each control run
+kept the original Q5_K-only W512 selection. The first run of each arm
+was a warm-up.
+
+| Mode | Pairs | GPU median through first output | Wall median through first output |
+| --- | ---: | ---: | ---: |
+| Resident W512, fast prefill + MTP | 4 | 2.379 → 2.230 s | 2.516 → 2.609 s |
+| Windowed W128, mmap staging | 2 | 6.360 → 6.054 s | 8.540 → 8.291 s |
+
+Every pair reduced GPU time. Resident wall time improved in two pairs
+and regressed in two. Windowed wall time improved in both measured
+pairs. All resident MTP arms generated the same 64 IDs. Separate
+resident greedy arms and the windowed arms matched their respective
+controls bitwise on the first-output logits. The windowed arms also
+matched all four continuation IDs.
+
+The 52 Release Qwen4 specs passed under Metal API and GPU Validation.
+On the 2,050-token sparse-boundary fixture, greedy and native MTP
+matched all seven reference IDs under the same validation.
 
 ### Batched native MTP draft
 

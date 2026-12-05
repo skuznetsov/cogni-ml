@@ -18,9 +18,9 @@ require "./expert_projection"
       private SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/batch_projection.metal") }} +
                        {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/batch_q8.metal") }} +
                        {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/batch_matrix.metal") }} +
-                       {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/batch_matrix_q5k.metal") }}
+                       {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/batch_matrix_blocked.metal") }}
       private MATRIX_TILE = 32
-      private Q5K_MATRIX_CHANNELS = 64
+      private BLOCKED_MATRIX_CHANNELS = 64
       private Q8_VECTOR_MAX_TOKENS = 15
       private Q8_VECTOR_OUTPUTS_PER_GROUP = 16
 
@@ -33,10 +33,13 @@ require "./expert_projection"
         return false unless in_dim % type.block_elements == 0
         tile_rows = OUTPUTS_PER_GROUP
         tile_tokens = TOKENS_PER_GROUP
-        kernel_name = if type.q5_k? && tokens == MAX_TOKENS && out_dim % Q5K_MATRIX_CHANNELS == 0
-                        tile_rows = Q5K_MATRIX_CHANNELS
+        blocked_kernel = if tokens % MATRIX_TILE == 0 && in_dim % MATRIX_TILE == 0 && out_dim % BLOCKED_MATRIX_CHANNELS == 0
+                           blocked_matrix_kernel(type)
+                         end
+        kernel_name = if blocked_kernel
+                        tile_rows = BLOCKED_MATRIX_CHANNELS
                         tile_tokens = MATRIX_TILE
-                        "qwen4_q5k_blocked_w64_fp32"
+                        blocked_kernel
                       elsif tokens >= 16 && out_dim > 1 && in_dim % MATRIX_TILE == 0 && matrix_type?(type)
                         tile_rows = tile_tokens = MATRIX_TILE
                         "qwen4_dense_matrix_projection"
@@ -82,7 +85,7 @@ require "./expert_projection"
           offset: output.offset, length: output_bytes)
         encoder.set_value(in_dim.to_u32, 3)
         encoder.set_value(out_dim.to_u32, 4)
-        unless tile_rows == Q5K_MATRIX_CHANNELS
+        unless blocked_kernel
           encoder.set_value(tokens.to_u32, 5)
           encoder.set_value(matrix_format(type), 6) if tile_rows == MATRIX_TILE
         end
@@ -92,6 +95,16 @@ require "./expert_projection"
           {THREADS_PER_GROUP, 1, 1}
         )
         true
+      end
+
+      private def self.blocked_matrix_kernel(type : TensorType) : String?
+        case type
+        when .f32?  then "qwen4_f32_blocked_w64_fp32"
+        when .bf16? then "qwen4_bf16_blocked_w64_fp32"
+        when .q8_0? then "qwen4_q8_blocked_w64_fp32"
+        when .q5_k? then "qwen4_q5k_blocked_w64_fp32"
+        when .q6_k? then "qwen4_q6k_blocked_w64_fp32"
+        end
       end
 
       private def self.matrix_type?(type : TensorType) : Bool
