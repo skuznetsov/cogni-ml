@@ -124,7 +124,8 @@ require "../src/ml/metal/process_lease"
       gguf.metadata["qwen4exp.nextn_predict_layers"] = "1"
       expect_raises(ArgumentError, /nextn_predict_layers/) { moe.bind_weights(gguf, 0) { raise "unexpected bind" } }
       gguf.metadata["qwen4exp.nextn_predict_layers"] = 1_u32
-      expect_raises(ArgumentError, /token count/) { moe.workspace_bytes(129) }
+      moe.workspace_bytes(512).should be > 0
+      expect_raises(ArgumentError, /token count/) { moe.workspace_bytes(513) }
       expect_raises(Exception, "valid tensors") { moe.bind_weights(gguf, 0) { raise "valid tensors" } }
       down_index = gguf.tensors.index! { |info| info.name == "blk.0.ffn_down_exps.weight" }
       down = gguf.tensors[down_index]
