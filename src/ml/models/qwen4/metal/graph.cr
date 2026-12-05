@@ -253,7 +253,7 @@ require "./greedy_head"
       def initialize(@weights : MappedWeights, configs : Array(Config), capacity : Int32, @width : Int32,
                      @streams : Int32, rank : Int32, eps : Float32, @vocab : Int32,
                      @ple_layer : Int32, @ple_elements : Int32, ple_taps : Int32, ple_ngram : Int32,
-                     *, resident : Bool, staging_pread : Bool, @prefill_batch : Int32, mtp : Bool = false, fast_prefill : Bool = false)
+                     *, resident : Bool, staging_pread : Bool, @prefill_batch : Int32, mtp : Bool = false, @fast_prefill : Bool = false)
         max_prefill_batch = Graph.max_prefill_batch(resident, mtp)
         unless @prefill_batch.in?(1..max_prefill_batch)
           raise ArgumentError.new("Qwen4 Metal prefill batch must be 1..#{max_prefill_batch} for this mode")
@@ -270,7 +270,7 @@ require "./greedy_head"
           configs.each do |config|
             @layers << case config
             when Recurrent::Config then RecurrentBlock.new(config)
-            when AttentionConfig   then AttentionBlock.new(config, capacity, fast_prefill: fast_prefill)
+            when AttentionConfig   then AttentionBlock.new(config, capacity, fast_prefill: @fast_prefill)
             else                        raise ArgumentError.new("Invalid Qwen4 Metal layer")
             end
           end
@@ -282,7 +282,8 @@ require "./greedy_head"
           hidden_bytes = @width.to_i64 * sizeof(Float32)
           scratch_bytes = Math.max(@layers.max_of { |layer| layer.workspace_bytes(@prefill_batch) },
             @weights.moe.workspace_bytes(@prefill_batch))
-          scratch_bytes = Math.max(scratch_bytes, Math.max(@mixing.workspace_bytes(@prefill_batch), ple.workspace_bytes))
+          ple_workspace_bytes = ple.workspace_bytes(@fast_prefill ? @prefill_batch : 1)
+          scratch_bytes = Math.max(scratch_bytes, Math.max(@mixing.workspace_bytes(@prefill_batch), ple_workspace_bytes))
           activation = Activation.new(
             allocate(hidden_bytes * @streams * @prefill_batch, ML::StorageMode::Shared),
             allocate(hidden_bytes * @streams * @prefill_batch, ML::StorageMode::Private),
@@ -408,9 +409,16 @@ require "./greedy_head"
         weights = LayerWeights.new(@weights, encoder, "blk.#{index}.")
         streams, temporary = layer_views(index)
         if index == @ple_layer
-          slots.times do |slot|
-            @ple.not_nil!.encode(encoder, weights, row(@activation.ple, slot, @ple_elements),
-              row(temporary, slot, @width * @streams), row(streams, slot, @width * @streams), @scratch, position + slot)
+          ple = @ple.not_nil!
+          channels = @width * @streams
+          if @fast_prefill && slots == ExpertProjection::MAX_TOKENS
+            ple.encode_batch(encoder, weights, row(@activation.ple, 0, @ple_elements * slots),
+              row(temporary, 0, channels * slots), row(streams, 0, channels * slots), @scratch, position, slots)
+          else
+            slots.times do |slot|
+              ple.encode(encoder, weights, row(@activation.ple, slot, @ple_elements), row(temporary, slot, channels),
+                row(streams, slot, channels), @scratch, position + slot)
+            end
           end
         end
 

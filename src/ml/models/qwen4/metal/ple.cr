@@ -2,11 +2,13 @@ require "./expert_projection"
 
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   module ML::GGUF::Qwen4::Metal
-    # PLE transforms one disk-gathered embedding and maintains its causal history.
+    # PLE batches its dense key/value projections while advancing causal history
+    # in token order.
     class Ple
       alias View = ExpertProjection::View
 
       private SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/ple.metal") }}
+      private PROJECTION_BATCH = 32
 
       @history : ML::MetalBuffer
       @channels : Int32
@@ -28,19 +30,27 @@ require "./expert_projection"
         @history.release
       end
 
-      def workspace_bytes : Int64
-        (2_i64 * @channels + @width) * sizeof(Float32)
+      def workspace_bytes(tokens : Int32 = 1) : Int64
+        unless tokens.in?(1..ExpertProjection::MAX_TOKENS)
+          raise ArgumentError.new("Invalid Qwen4 PLE token batch")
+        end
+        projection_tokens = Math.min(tokens, PROJECTION_BATCH)
+        (projection_tokens.to_i64 * (@channels + @width).to_i64 + @channels) * sizeof(Float32)
       end
 
       def encode(encoder : ML::Metal::ComputeEncoder, weights, embedding : View,
                  streams : View, output : View, workspace : View, position : Int32) : Nil
-        keys = workspace
-        values = View.new(workspace.buffer, workspace.offset + @channels.to_i64 * sizeof(Float32))
-        gated = View.new(workspace.buffer, values.offset + @width.to_i64 * sizeof(Float32))
-        weights.project("ple_key.weight", embedding, keys, @embedding_size, @channels)
-        weights.project("ple_value.weight", embedding, values, @embedding_size, @width)
-        params = StaticArray[@width.to_u32, @channels.to_u32, @taps.to_u32, @dilation.to_u32,
-          position.to_u32, @eps.unsafe_as(UInt32)]
+        encode_batch(encoder, weights, embedding, streams, output, workspace, position, 1)
+      end
+
+      def encode_batch(encoder : ML::Metal::ComputeEncoder, weights, embedding : View,
+                       streams : View, output : View, workspace : View,
+                       position : Int32, tokens : Int32) : Nil
+        workspace.validate!(workspace_bytes(tokens), "PLE workspace")
+        embedding.validate!(tokens.to_i64 * @embedding_size * sizeof(Float32), "PLE embedding")
+        streams.validate!(tokens.to_i64 * @channels * sizeof(Float32), "PLE residual")
+        output.validate!(tokens.to_i64 * @channels * sizeof(Float32), "PLE output")
+
         key_gamma = weights.vector("ple_norm_key.weight")
         query_gamma = weights.vector("ple_norm_query.weight")
         conv_gamma = weights.vector("ple_norm_conv.weight")
@@ -50,6 +60,39 @@ require "./expert_projection"
           gamma.validate!(@channels.to_i64 * sizeof(Float32), "PLE norm")
         end
 
+        offset = 0
+        while offset < tokens
+          projection_tokens = Math.min(PROJECTION_BATCH, tokens - offset)
+          key_bytes = projection_tokens.to_i64 * @channels * sizeof(Float32)
+          value_bytes = projection_tokens.to_i64 * @width * sizeof(Float32)
+          keys = View.new(workspace.buffer, workspace.offset, key_bytes)
+          values = View.new(workspace.buffer, workspace.offset + key_bytes, value_bytes)
+          gated = View.new(workspace.buffer, workspace.offset + key_bytes + value_bytes,
+            @channels.to_i64 * sizeof(Float32))
+          embedding_batch = View.new(embedding.buffer,
+            embedding.offset + offset.to_i64 * @embedding_size * sizeof(Float32),
+            projection_tokens.to_i64 * @embedding_size * sizeof(Float32))
+
+          weights.project("ple_key.weight", embedding_batch, keys,
+            @embedding_size, @channels, projection_tokens)
+          weights.project("ple_value.weight", embedding_batch, values,
+            @embedding_size, @width, projection_tokens)
+
+          projection_tokens.times do |slot|
+            encode_token(encoder, row(streams, offset + slot, @channels), row(keys, slot, @channels),
+              row(values, slot, @width), key_gamma, query_gamma, conv_gamma, filter, gated,
+              row(output, offset + slot, @channels), position + offset + slot)
+          end
+          offset += projection_tokens
+        end
+      end
+
+      private def encode_token(encoder : ML::Metal::ComputeEncoder, streams : View, keys : View,
+                               values : View, key_gamma : View, query_gamma : View, conv_gamma : View,
+                               filter : View, gated : View, output : View, position : Int32) : Nil
+        history = View.new(@history)
+        params = StaticArray[@width.to_u32, @channels.to_u32, @taps.to_u32, @dilation.to_u32,
+          position.to_u32, @eps.unsafe_as(UInt32)]
         encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen4_ple_gate", SOURCE))
         {streams, keys, values, key_gamma, query_gamma}.each_with_index do |view, index|
           encoder.set_buffer(view.buffer, index, offset: view.offset)
@@ -73,6 +116,11 @@ require "./expert_projection"
         encoder.set_bytes(params.to_unsafe.as(Void*), sizeof(StaticArray(UInt32, 6)), 5)
         encoder.set_value(@filter_f16, 6)
         encoder.dispatch_1d(@channels)
+      end
+
+      private def row(view : View, index : Int32, elements : Int32) : View
+        bytes = elements.to_i64 * sizeof(Float32)
+        View.new(view.buffer, view.offset + bytes * index, bytes)
       end
     end
   end

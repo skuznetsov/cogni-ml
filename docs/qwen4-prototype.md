@@ -29,7 +29,8 @@ to use native greedy speculative decoding with one proposal per round.
 The windowed prefill configuration is `--metal-graph --prefill-batch 32`.
 For resident greedy prefill, add
 `--metal-graph --resident-weights --prefill-batch 512 --fast-prefill`
-to use mixed-half routed MoE and matrix QSA on full 512-token chunks.
+to use mixed-half routed MoE, matrix QSA, and batched PLE projections
+on full 512-token chunks.
 Partial chunks and scalar decode use the existing projections. Mixed-half
 prefill can change continuation IDs. Use of the flag requires ordinary greedy
 mode.
@@ -985,6 +986,28 @@ check, with mixed-half MoE active in both arms, mean NLL was 0.377954
 with the FP32 QSA path and 0.370951 with matrix QSA. Both argmax changes
 were top-two swaps, and the largest individual source NLL change was
 0.411 nats. The comparison covers a single source continuation.
+
+### Batched PLE projections for wide resident prefill
+
+On full fast-prefill chunks, PLE projects keys and values in FP32
+matrix tiles of up to 32 tokens. The gate, normalization, and dilated
+convolution advance the history in token order. Projection scratch is
+reused across tiles.
+
+A stage comparison at width 512 measured 123–125 ms with scalar
+projections and 37–40 ms with batched projections. A separate FP64
+reference with actual BF16 weights and 32 synthetic input rows found
+maximum absolute errors of 1.42e-7 for keys and 1.13e-6 for values over
+the first 128 output channels. The Metal spec spans a 32+17 row split
+and three consecutive causal calls.
+
+With mixed-half MoE and matrix QSA in both arms, mean NLL over the same
+128 source targets was 0.370951 with scalar PLE and 0.368093 with
+batched PLE. Both arms predicted 112 targets correctly. All four next
+token changes were top-two swaps for the fixed prefixes used in the test.
+With Metal API and shader validation, the public fast-prefill CLI
+matched all 2,052 prompt IDs, four output IDs, and continuation bytes
+in the sparse-boundary fixture.
 
 ### Batched native MTP draft
 
