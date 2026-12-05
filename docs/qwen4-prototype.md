@@ -2388,3 +2388,55 @@ tokens with 16 continuation tokens and 2,050 prompt tokens with seven
 continuation tokens across the sparse QSA cutoff. All 54 Qwen4 specs
 passed under both validators, including W1536 PLE byte and history
 parity, routed MoE output checks, and W1537 dispatch rejection.
+
+A later W1536 panel compared the same graph with and without 482
+timestamped compute passes. All four final logit digests matched the
+public prefill. GPU command time was 2,220–2,259 ms with a single
+encoder and 2,313–2,323 ms with timestamps. The single-encoder times
+were also higher than in the original performance panel, so the stage
+profile is used to rank the remaining work.
+
+| W1536 stage | Share of timestamped GPU command time |
+| --- | ---: |
+| Routed MoE gate/up and down | 32.6% |
+| GDN input and output projections | 23.0% |
+| QSA including projections | 15.3% |
+| mHC | 12.6% |
+| GDN recurrent update | 6.8% |
+
+An earlier trace-only W1024/W1536 panel reached the same stage order
+despite higher command times. See `build/qwen4-resident-1536/stages.log`
+and `build/qwen4-resident-1536/trace-control.log`.
+
+A later repeat of the original Release timing panel without timestamps
+recorded 742.4 tok/s at W1024 and 755.7 tok/s at W1536 (+1.8%). W1536
+won all four pairs by 8–285 ms wall, with the same bitwise logit match.
+Both the size of the gain and the absolute rate varied across panels.
+See `build/qwen4-resident-1536/paired-late.log`.
+
+### Partitioned Q8_0 mHC down at width 3
+
+A Release scratch probe enabled the existing split-K mHC down/inject
+layout for three rows of the 8,192×260 Q8_0 projection. Four SIMD groups
+shared each three-row tile, and a threadgroup reduction merged their K
+partitions. The probe changed dispatch only for W3.
+
+Each variant ran in four fresh processes in ABBA/BAAB order with the
+same UD-IQ4_XS checkpoint and the engine Crystal fixture. Each process
+measured 16 starts at each width after a 1,408-token prefix. All measured
+IDs agreed with the 48-position scalar tape produced by the first
+control run. The probe compared IDs and did not read full logits.
+
+| Target width | Stock median | W3 split median |
+| --- | ---: | ---: |
+| 1 | 20.28 ms | 20.42 ms |
+| 2, transactional | 26.53 ms | 26.57 ms |
+| 3, no transaction | 38.34 ms | 35.40 ms |
+
+All four matched process pairs saved 2.04–3.76 ms at W3. Using the
+separate Crystal estimate of 2.6875 outputs per round and two 2.6 ms draft
+steps, 35.40 ms of target time implies about 66 tok/s before capture
+and transaction costs. The 75 tok/s estimate still requires about 4.8 ms
+less target time even before those costs. The production MTP path retains
+its two-position target. Raw runs are under
+`build/qwen4-w3-narrow/results/w3-mhc3-20261205-124134`.
