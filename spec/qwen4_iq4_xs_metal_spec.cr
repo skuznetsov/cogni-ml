@@ -85,9 +85,10 @@ require "../src/ml/metal/process_lease"
       in_dim = 768
       out_dim = 5
       experts = 3
-      route_ids = [2_u32, 0_u32, 0_u32, 1_u32, 1_u32, UInt32::MAX]
-      {2, 3}.each do |tokens|
-        routes_per_token = route_ids.size // tokens
+      ids_pattern = [2_u32, 0_u32, 0_u32, 1_u32, 1_u32, UInt32::MAX]
+      {2, 3, 128, 129}.each do |tokens|
+        routes_per_token = tokens == 2 ? 3 : 2
+        route_ids = Array(UInt32).new(tokens * routes_per_token) { |index| ids_pattern[index % ids_pattern.size] }
         {false, true}.each do |per_route|
           input_rows = per_route ? route_ids.size : tokens
           qwen4_projection_resources(in_dim, out_dim, experts, input_rows, route_ids) do |weights, input, ids, output, packed, input_values|
@@ -107,14 +108,19 @@ require "../src/ml/metal/process_lease"
         in_dim = 512
         out_dim = type.q4_k? ? 19 : 7
         experts = 9
-        route_ids = [8_u32, 0_u32, 1_u32, 8_u32, 3_u32, 9_u32]
-        qwen4_projection_resources(in_dim, out_dim, experts, 6, route_ids, type) do |weights, input, ids, output, packed, input_values|
-          layout = Qwen4Projection.new(in_dim, out_dim, experts, type: type)
-          qwen4_encode do |encoder|
-            layout.encode(encoder, Qwen4Projection::View.new(weights, 4_i64), Qwen4Projection::View.new(input, 4_i64),
-              Qwen4Projection::View.new(ids, 4_i64), Qwen4Projection::View.new(output, 4_i64), 2, 3, input_per_route: true)
+        ids_pattern = [8_u32, 0_u32, 1_u32, 8_u32, 3_u32, 9_u32]
+        routes_per_token = 3
+        widths = type.q4_k? ? {2, 15, 16} : {2}
+        widths.each do |tokens|
+          route_ids = Array(UInt32).new(tokens * routes_per_token) { |index| ids_pattern[index % ids_pattern.size] }
+          qwen4_projection_resources(in_dim, out_dim, experts, route_ids.size, route_ids, type) do |weights, input, ids, output, packed, input_values|
+            layout = Qwen4Projection.new(in_dim, out_dim, experts, type: type)
+            qwen4_encode do |encoder|
+              layout.encode(encoder, Qwen4Projection::View.new(weights, 4_i64), Qwen4Projection::View.new(input, 4_i64),
+                Qwen4Projection::View.new(ids, 4_i64), Qwen4Projection::View.new(output, 4_i64), tokens, routes_per_token, input_per_route: true)
+            end
+            qwen4_assert_projection(output, packed, input_values, route_ids, in_dim, out_dim, experts, 1, type)
           end
-          qwen4_assert_projection(output, packed, input_values, route_ids, in_dim, out_dim, experts, 1, type)
         end
       end
     end

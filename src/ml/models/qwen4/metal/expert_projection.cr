@@ -30,11 +30,12 @@ require "../../../formats/gguf/reader"
       private SIMD_WIDTH = 32
       private OUTPUTS_PER_GROUP = 4
       private VECTOR_OUTPUTS_PER_GROUP = 16
-      private VECTOR_MAX_TOKENS = 2
+      private IQ4_VECTOR_MAX_TOKENS = 128
       MAX_EXPERTS = 256
       MAX_ROUTES_PER_TOKEN = 8
       MAX_TOKENS = 512
       GROUPED_MIN_TOKENS = 16
+      private Q4_VECTOR_MAX_TOKENS = GROUPED_MIN_TOKENS - 1
       INDIRECT_GRID_BYTES = 3_i64 * sizeof(UInt32)
 
       @blocks_per_row : Int32
@@ -43,12 +44,13 @@ require "../../../formats/gguf/reader"
       @kernel : String
       @source : String
       @vector_kernel : String?
+      @vector_max_tokens : Int32
 
       def initialize(@in_dim : Int32, @out_dim : Int32, @expert_count : Int32, *, type : TensorType = :iq4_xs)
-        @kernel, @source, @vector_kernel = case type
-                  when .iq4_xs? then {"qwen4_iq4_xs_expert_projection", IQ4_SOURCE, "qwen4_iq4_xs_expert_projection_nr4"}
-                  when .q4_k?   then {"qwen4_q4_k_expert_projection", Q4_SOURCE, "qwen4_q4_k_expert_projection_nr4"}
-                  when .q5_k?   then {"qwen4_q5k_expert_projection", Q5_SOURCE, nil}
+        @kernel, @source, @vector_kernel, @vector_max_tokens = case type
+                  when .iq4_xs? then {"qwen4_iq4_xs_expert_projection", IQ4_SOURCE, "qwen4_iq4_xs_expert_projection_nr4", IQ4_VECTOR_MAX_TOKENS}
+                  when .q4_k?   then {"qwen4_q4_k_expert_projection", Q4_SOURCE, "qwen4_q4_k_expert_projection_nr4", Q4_VECTOR_MAX_TOKENS}
+                  when .q5_k?   then {"qwen4_q5k_expert_projection", Q5_SOURCE, nil, 0}
                   else
                     raise ArgumentError.new("Unsupported Qwen4 expert quantization #{type}")
                   end
@@ -104,7 +106,7 @@ require "../../../formats/gguf/reader"
           end
         end
 
-        kernel = tokens <= VECTOR_MAX_TOKENS ? @vector_kernel : nil
+        kernel = tokens <= @vector_max_tokens ? @vector_kernel : nil
         outputs_per_group = kernel ? VECTOR_OUTPUTS_PER_GROUP : OUTPUTS_PER_GROUP
         pipeline = ML::Metal::PipelineCache.get_or_compile(kernel || @kernel, @source)
         threads = SIMD_WIDTH * OUTPUTS_PER_GROUP

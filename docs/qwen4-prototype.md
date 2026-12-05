@@ -1204,6 +1204,30 @@ initial cold sample, median time to the first token was 1.079 s across
 three baseline samples and 0.984 s across four candidate samples. All
 two-token continuations agreed.
 
+### Vectorized expert projections during prefill
+
+Direct IQ4_XS gate and up projections use the four-output-row kernel
+through width 128, including the compact windows in staged prefill.
+Direct Q4_K uses it through width 15. Grouped Q4_K down at width 16
+and above and the fused matrix expert path keep their existing dispatch.
+
+Matched Release runs on the 64 GiB M2 Max changed only the expert
+dispatch thresholds and used warm medians. On the 2,052-token windowed
+fixture (width 128, mmap staging, ABBA), IQ4_XS prefill fell from
+14.25 s to 10.61 s, or 144 to 193 tok/s. Short resident prefill with
+the regular graph (ABBA and BAAB) fell from 537 to 386 ms on 79
+Crystal tokens and from 586 to 408 ms on 88 prose tokens. An isolated
+Q4_K comparison on 15 prose tokens fell from 148 to 123 ms with the
+same IQ4_XS path in both arms. All four generated IDs agreed in every
+run for each fixture.
+
+The Release CLI with both vectorized changes matched all 2,052 prompt
+IDs, four continuation IDs, and the continuation bytes with both mmap
+and pread staging. Neither run added swapouts on the 64 GiB machine.
+The physical 32 GiB memory probe remains open. The 51 Qwen4 specs
+passed with Metal API and GPU Validation enabled, including CPU
+projection comparisons on both sides of the new dispatch cutoffs.
+
 ### Batched native MTP draft
 
 The single MTP block encodes one command buffer per prefill chunk. Each
