@@ -2060,6 +2060,23 @@ The installed kernel repeated the 515-channel tail and W512 operator
 parity checks under both layers. The 2,050-token sparse-boundary fixture
 agreed on all seven greedy and MTP continuation IDs.
 
+### Blocked routed Q4_K down probe
+
+The 8×8 operand layout and register-first dequantization were also
+tested on the W64 Q4_K down projection. On real layer 12 expert
+weights and 4,096 captured routes from a 512-token chunk, median
+GPU time across two ABBA blocks grew from 1.949 to 2.069 ms. The
+isolated result matched bitwise, including a 2,051-channel tail
+with route counts 32 and 1 and preserved output sentinels.
+
+A resident Release run on the same 1,536-token Crystal fixture
+held the new gate/up layout fixed and changed only down. After
+warming both arms, the candidate was slower in all four pairs.
+Median prefill GPU time grew from 2,117 to 2,147 ms, and median
+wall time to first output grew from 2,151 to 2,178 ms. All 16
+continuation IDs and complete FP32 logits agreed. The resident
+path keeps the prior Q4_K down layout.
+
 ### Windowed width 128
 
 An opt-in `--prefill-batch 128` uses the existing windowed arena, whose
