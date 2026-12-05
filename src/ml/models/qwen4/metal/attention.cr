@@ -1,5 +1,5 @@
 require "../cpu/attention"
-require "./expert_projection"
+require "./batch_projection"
 require "../../../metal/device"
 require "../../../metal/dispatch"
 require "../../../core/buffer"
@@ -275,7 +275,7 @@ require "../../../core/buffer"
       end
 
       private def mma_prefill?(tokens : Int32) : Bool
-        @fast_prefill && tokens == ExpertProjection::MAX_TOKENS && @config.n_head_kv == 2 &&
+        @fast_prefill && tokens >= BatchProjection::FAST_PREFILL_MIN_TOKENS && @config.n_head_kv == 2 &&
           flash_shape? && @capacity <= 8192
       end
 

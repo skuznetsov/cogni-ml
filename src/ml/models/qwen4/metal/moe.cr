@@ -16,6 +16,7 @@ require "./batch_projection"
 
       private KERNELS = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/moe.metal") }}
       private DENSE_KERNELS = {{ read_file("#{__DIR__}/../../../metal/kernels/shared/gemm_q56k.metal") }}
+      private MMA_MIN_PREFILL_TOKENS = 80
       private MMA_TILE_WORDS = 34
       private MMA_TILE_BYTES = MMA_TILE_WORDS * sizeof(UInt32)
       private MMA_GRID_BYTES = 3 * sizeof(UInt32)
@@ -264,7 +265,7 @@ require "./batch_projection"
       end
 
       private def mma_prefill?(tokens : Int32) : Bool
-        @fast_prefill && !@draft && tokens == BatchProjection::MAX_TOKENS
+        @fast_prefill && !@draft && tokens >= MMA_MIN_PREFILL_TOKENS
       end
 
       private def encode_mma_route_tiles(encoder, ids, groups, grid, routes)

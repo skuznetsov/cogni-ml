@@ -571,36 +571,36 @@ end
     end
   end
 
-  private def qwen4_attention_check_mma_sparse_boundary : Bool
+  private def qwen4_attention_check_mma_sparse_boundary(tokens : Int32) : Bool
     lease = ML::Metal::ProcessLease.acquire
     buffers = [] of ML::MetalBuffer
     weights : Qwen4MetalAttentionFixtureWeights? = nil
     begin
       return false unless ML::Metal::Device.init!
 
-      config = qwen4_qsa_attention_config(512)
+      config = qwen4_qsa_attention_config(tokens)
       weights = Qwen4MetalAttentionFixtureWeights.new(qwen4_qsa_fixture_data)
-      prefix = ML::MetalBuffer.from_array(Array.new(4) { |row| qwen4_qsa_input(row) }.flatten)
-      input = ML::MetalBuffer.from_array(Array.new(512) { |row| qwen4_qsa_input(row + 4) }.flatten)
-      output = ML::MetalBuffer.new(config.n_embd.to_i64 * 512 * sizeof(Float32))
+      prefix_rows = 4
+      prefix = ML::MetalBuffer.from_array(Array.new(prefix_rows) { |row| qwen4_qsa_input(row) }.flatten)
+      input = ML::MetalBuffer.from_array(Array.new(tokens) { |row| qwen4_qsa_input(row + prefix_rows) }.flatten)
+      output = ML::MetalBuffer.new(config.n_embd.to_i64 * tokens * sizeof(Float32))
       buffers.concat({prefix, input, output})
       results = [false, true].map do |fast|
-        block = Qwen4MetalAttention.new(config, 516, fast_prefill: fast)
+        block = Qwen4MetalAttention.new(config, tokens + prefix_rows, fast_prefill: fast)
         workspace = nil
         begin
-          workspace = ML::MetalBuffer.new(block.workspace_bytes(512), ML::StorageMode::Private)
-          qwen4_attention_metal_batch_step(block, weights.not_nil!, prefix, output, workspace, 0, 4)
-          # The first 511 rows are dense. The last row completes group 129
-          # and must use the original FP32 sparse cache and selector.
-          qwen4_attention_metal_batch_step(block, weights.not_nil!, input, output, workspace, 4, 512)
-          output.read(config.n_embd * 512).each_slice(config.n_embd).to_a
+          workspace = ML::MetalBuffer.new(block.workspace_bytes(tokens), ML::StorageMode::Private)
+          qwen4_attention_metal_batch_step(block, weights.not_nil!, prefix, output, workspace, 0, prefix_rows)
+          # The last row exceeds the pool limit and uses the FP32 sparse cache.
+          qwen4_attention_metal_batch_step(block, weights.not_nil!, input, output, workspace, prefix_rows, tokens)
+          output.read(config.n_embd * tokens).each_slice(config.n_embd).to_a
         ensure
           workspace.try &.release
           block.close
         end
       end
       qwen4_attention_assert_batch_parity(results[0], results[1])
-      results[1][511].map(&.unsafe_as(UInt32)).should eq(results[0][511].map(&.unsafe_as(UInt32)))
+      results[1].last.map(&.unsafe_as(UInt32)).should eq(results[0].last.map(&.unsafe_as(UInt32)))
       # Distinguish actual half dispatch from taking the FP32 fallback.
       results[1][0].should_not eq(results[0][0])
       true
@@ -612,10 +612,12 @@ end
   end
 
   describe Qwen4MetalAttention do
-    it "uses matrix attention for a partial dense tile and preserves the final sparse row" do
-      unless qwen4_attention_check_mma_sparse_boundary
-        pending!("Metal device is unavailable")
-        next
+    {32, 512}.each do |tokens|
+      it "uses matrix attention for a partial dense tile and preserves the final sparse row at width #{tokens}" do
+        unless qwen4_attention_check_mma_sparse_boundary(tokens)
+          pending!("Metal device is unavailable")
+          next
+        end
       end
     end
 

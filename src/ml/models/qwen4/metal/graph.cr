@@ -411,7 +411,7 @@ require "./greedy_head"
         if index == @ple_layer
           ple = @ple.not_nil!
           channels = @width * @streams
-          if @fast_prefill && slots == ExpertProjection::MAX_TOKENS
+          if @fast_prefill && slots >= BatchProjection::FAST_PREFILL_MIN_TOKENS
             ple.encode_batch(encoder, weights, row(@activation.ple, 0, @ple_elements * slots),
               row(temporary, 0, channels * slots), row(streams, 0, channels * slots), @scratch, position, slots)
           else

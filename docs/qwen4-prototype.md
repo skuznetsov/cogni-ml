@@ -27,13 +27,12 @@ in place while the CLI is running. On a device with sufficient Metal memory,
 `--metal-graph --resident-weights --prefill-batch 32 --mtp` to the example
 to use native greedy speculative decoding with one proposal per round.
 The windowed prefill configuration is `--metal-graph --prefill-batch 32`.
-For resident greedy prefill, add
+For faster resident prefill, add
 `--metal-graph --resident-weights --prefill-batch 512 --fast-prefill`
-to use mixed-half routed MoE, matrix QSA, and batched PLE projections
-on full 512-token chunks.
-Partial chunks and scalar decode use the existing projections. Mixed-half
-prefill can change continuation IDs. Use of the flag requires ordinary greedy
-mode.
+to use matrix QSA and batched PLE projections on chunks of at least
+32 tokens, plus mixed-half routed MoE from 80 tokens. Scalar decode
+uses the existing projections. Mixed-half prefill can change continuation
+IDs. The fast prefill flag also supports native greedy MTP.
 
 ## Memory and scope
 
@@ -1053,6 +1052,40 @@ Metal API validation. Windowed Release at width 128 matched all
 1,536 prompt IDs and the first eight windowed reference output IDs
 under the same validation.
 
+### Fast prefill for partial chunks
+
+Matrix QSA and batched PLE start at 32 tokens. The routed MoE matrix
+path starts at 80 tokens. In a warmed comparison on the 64 GiB M2 Max,
+enabling MoE MMA at width 32 increased chunk time from 241 to 270 ms
+on Crystal source and from 246 to 306 ms on prose with matrix QSA
+and batched PLE active in both arms.
+
+The final thresholds gave these resident chunk medians in a separate
+A/B/B/A and B/A/A/B run. The first trial per arm warmed the same
+decoder and was excluded.
+
+| Input | Tokens | Existing (ms) | Fast prefill (ms) |
+| --- | ---: | ---: | ---: |
+| Crystal source | 32 | 247.3 | 241.3 |
+| Prose | 32 | 252.3 | 255.4 |
+| Crystal source | 79 | 495.4 | 527.2 |
+| Prose | 79 | 498.0 | 500.5 |
+| Crystal source | 80 | 501.9 | 451.5 |
+| Prose | 80 | 505.9 | 458.1 |
+| Crystal source | 88 | 545.8 | 497.5 |
+| Prose | 88 | 552.4 | 483.9 |
+
+The mean source-token NLL changed by less than 0.0001 nats per token
+on each of the two 32-target teacher-forced continuations from
+56-token prose and 64-token Crystal source prefixes. The QSA spec
+exercises both width 32 and width 512 across the dense-to-sparse
+boundary and checks that the final sparse row matches bitwise.
+The MoE spec checks output error and write bounds at widths 81 and 512.
+With Metal API and shader validation, Release greedy and native MTP
+matched all continuation IDs on 88-token prose, 600-token Crystal
+source with an 88-token final chunk, and the 2,050-token prompt whose
+continuation crosses the sparse cutoff.
+
 ### Batched native MTP draft
 
 The single MTP block encodes one command buffer per prefill chunk. Each
@@ -1063,7 +1096,7 @@ shares one command buffer and evaluates the draft FFN and greedy head for
 the final row.
 
 The resident CLI accepts `--fast-prefill --mtp --prefill-batch 512`. The
-target uses the same full-width kernels as fast-prefill greedy. Draft
+target uses the same prefill kernels as fast-prefill greedy. Draft
 cache seeding partitions each captured target chunk into batches of at
 most 64, carrying the last target residual across both draft and target
 chunk boundaries. Compare generated IDs against greedy with the same

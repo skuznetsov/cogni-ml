@@ -232,31 +232,32 @@ require "../src/ml/metal/process_lease"
 
         # Repeat the independently checked rows to exercise full and tail
         # expert tiles with distinct routes, as well as the output bounds.
-        wide_tokens = 512
         fast_moe = Qwen4Moe.new(hidden, intermediate, shared, experts, top_k, fast_prefill: true)
-        wide_input = ML::MetalBuffer.from_array(Array(Float32).new(wide_tokens * hidden) { |i| input_values[i % input_values.size] })
-        wide_output = ML::MetalBuffer.from_array(Array(Float32).new(wide_tokens * hidden + 2, -12345.0_f32))
-        wide_workspace = ML::MetalBuffer.new(fast_moe.workspace_bytes(wide_tokens))
-        buffers.concat({wide_input, wide_output, wide_workspace})
-        qwen4_moe_encode do |encoder|
-          fast_moe.encode(encoder, weights, Qwen4Moe::View.new(wide_input), Qwen4Moe::View.new(wide_output, 4_i64),
-            Qwen4Moe::View.new(wide_workspace), wide_tokens)
-        end
-        wide_actual = wide_output.read(wide_tokens * hidden + 2)
-        wide_actual.first.should eq(-12345.0_f32)
-        wide_actual.last.should eq(-12345.0_f32)
-        wide_tokens.times do |token|
-          actual_offset = 1 + token * hidden
-          ref_offset = 1 + (token % tokens) * hidden
-          error = hidden.times.sum(0.0) do |channel|
-            delta = wide_actual[actual_offset + channel].to_f64 - actual[ref_offset + channel].to_f64
-            delta * delta
+        {81, 512}.each do |wide_tokens|
+          wide_input = ML::MetalBuffer.from_array(Array(Float32).new(wide_tokens * hidden) { |i| input_values[i % input_values.size] })
+          wide_output = ML::MetalBuffer.from_array(Array(Float32).new(wide_tokens * hidden + 2, -12345.0_f32))
+          wide_workspace = ML::MetalBuffer.new(fast_moe.workspace_bytes(wide_tokens))
+          buffers.concat({wide_input, wide_output, wide_workspace})
+          qwen4_moe_encode do |encoder|
+            fast_moe.encode(encoder, weights, Qwen4Moe::View.new(wide_input), Qwen4Moe::View.new(wide_output, 4_i64),
+              Qwen4Moe::View.new(wide_workspace), wide_tokens)
           end
-          reference = hidden.times.sum(0.0) do |channel|
-            value = actual[ref_offset + channel].to_f64
-            value * value
+          wide_actual = wide_output.read(wide_tokens * hidden + 2)
+          wide_actual.first.should eq(-12345.0_f32)
+          wide_actual.last.should eq(-12345.0_f32)
+          wide_tokens.times do |token|
+            actual_offset = 1 + token * hidden
+            ref_offset = 1 + (token % tokens) * hidden
+            error = hidden.times.sum(0.0) do |channel|
+              delta = wide_actual[actual_offset + channel].to_f64 - actual[ref_offset + channel].to_f64
+              delta * delta
+            end
+            reference = hidden.times.sum(0.0) do |channel|
+              value = actual[ref_offset + channel].to_f64
+              value * value
+            end
+            Math.sqrt(error / reference).should be < 0.003
           end
-          Math.sqrt(error / reference).should be < 0.003
         end
 
         # Compact in router rank order and retain the probabilities from the

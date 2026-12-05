@@ -9,6 +9,7 @@ require "./expert_projection"
     # matrix tile, while short batches use SIMD kernels for supported shapes.
     module BatchProjection
       MAX_TOKENS = 512
+      FAST_PREFILL_MIN_TOKENS = 32
       SIMD_WIDTH = 32
       OUTPUTS_PER_GROUP = 4
       TOKENS_PER_GROUP = 4
