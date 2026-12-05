@@ -326,6 +326,65 @@ kernel void qwen4_recurrent_delta_chunk128_prepared(
         qkv_dim, scale, tokens, state, group, lane, simd_group);
 }
 
+// Each SIMD group shares Q/K and the prepared decay across four state rows.
+// The recurrence and SIMD reduction order within each row are unchanged.
+kernel void qwen4_recurrent_delta_chunk128_prepared_wide(
+    device float* state [[buffer(0)]],
+    device const float* qkv [[buffer(1)]],
+    device const float* beta_alpha [[buffer(2)]],
+    device float* output [[buffer(5)]],
+    constant uint& recurrent_offset [[buffer(6)]],
+    constant uint& group_count [[buffer(7)]],
+    constant uint& value_heads [[buffer(8)]],
+    constant uint& qkv_dim [[buffer(9)]],
+    constant float& scale [[buffer(10)]],
+    constant uint& tokens [[buffer(11)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort simd_group [[simdgroup_index_in_threadgroup]])
+{
+    constexpr uint rows_per_simd = 4;
+    const uint head = group.y;
+    const uint first_row = head * 128 + (group.x * 2 + simd_group) * rows_per_simd;
+    const uint key_dim = group_count * 128;
+    const uint q_offset = (head % group_count) * 128 + lane;
+    device float* state_rows = state + recurrent_offset + first_row * 128 + lane;
+    float4 values[rows_per_simd];
+    #pragma unroll
+    for (uint r = 0; r < rows_per_simd; ++r) {
+        device const float* row = state_rows + r * 128;
+        values[r] = float4(row[0], row[32], row[64], row[96]);
+    }
+
+    for (uint t = 0; t < tokens; ++t) {
+        const float beta = beta_alpha[t * value_heads * 2 + head];
+        const float decay = beta_alpha[t * value_heads * 2 + value_heads + head];
+        device const float* q = qkv + t * qkv_dim + q_offset;
+        device const float* k = q + key_dim;
+        const float4 keys = float4(k[0], k[32], k[64], k[96]);
+        const float4 queries = float4(q[0], q[32], q[64], q[96]);
+        const uint vi = t * qkv_dim + 2 * key_dim + first_row;
+        const uint oi = t * value_heads * 128 + first_row;
+
+        #pragma unroll
+        for (uint r = 0; r < rows_per_simd; ++r) {
+            values[r] *= decay;
+            const float predicted = simd_sum(dot(values[r], keys));
+            values[r] += keys * (beta * (qkv[vi + r] - predicted));
+            const float result = simd_sum(dot(values[r], queries));
+            if (lane == 0) output[oi + r] = result * scale;
+        }
+    }
+    #pragma unroll
+    for (uint r = 0; r < rows_per_simd; ++r) {
+        device float* row = state_rows + r * 128;
+        row[0] = values[r].x;
+        row[32] = values[r].y;
+        row[64] = values[r].z;
+        row[96] = values[r].w;
+    }
+}
+
 kernel void qwen4_recurrent_delta_chunk128_verify(
     device float* state [[buffer(0)]],
     device const float* qkv [[buffer(1)]],

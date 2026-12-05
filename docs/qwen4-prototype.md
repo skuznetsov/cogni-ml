@@ -3377,3 +3377,38 @@ before it emitted a result. See `boundary-wide-summary.log` and
 `boundary-w512-summary.log` in the same directory.
 Windowed W128 also matched its previous logit digest and all 16
 continuation IDs under both validators. See `windowed-greedy.log`.
+
+### Four-state-row scan at W2048
+
+The prepared GDN delta scan now assigns four adjacent value-state rows
+to each SIMD group on full 2,048-token chunks. The four rows share the
+query, key, beta, and decay loads. Each row keeps its own FP32 state
+and its original reduction order. The 64-thread dispatch uses two
+32-lane SIMD groups per threadgroup. The existing dispatch handles
+other widths, speculative verification, and devices without the
+required SIMD geometry. The optimization reuses the same buffers.
+
+On the M2 Max connected to AC power, synthetic W2048 geometry sweeps
+put the original scan near 4.5 ms per layer and the selected geometry
+near 3.46 ms. In the warmed full-model UD-IQ4_XS comparison on the
+2,048-token fixture, the medians of the four paired runs were 2,142.32
+and 2,114.38 ms wall (956.0 and 968.6 tokens/s), and 2,112.42 and
+2,085.48 ms GPU. All four pairs improved in both measures. The
+largest A/A difference was 3.55 ms wall and 0.92 ms GPU. All runs
+matched the full logit digest and emitted ID 198. See
+`build/qwen4-wy-gpu/exact-geometry.log` and
+`build/qwen4-wy-gpu/production-canonical.log`.
+
+Both Metal validators passed the 54 Qwen4 specs and an isolated
+comparison of the production W2048 kernel against the one-row scan.
+The isolated test compared all output values and all state values
+bitwise, using a nonzero initial state and the real convolution
+offset. See `build/qwen4-wy-gpu/specs.log` and
+`build/qwen4-wy-gpu/exact-production-validation.log`.
+
+A second 2,048-token fixture improved in all four wall/GPU pairs and
+matched its full logit digest. The 2,050-token fixture used the new
+scan on its full chunk and matched the old scan's logits and all seven
+continuation IDs across the QSA sparse cutoff. See
+`build/qwen4-wy-gpu/production-holdout.log` and
+`build/qwen4-wy-gpu/production-sparse.log`.

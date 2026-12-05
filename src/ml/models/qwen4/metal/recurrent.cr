@@ -11,6 +11,7 @@ require "./batch_projection"
       alias View = ExpertProjection::View
 
       private PREPARED_DECAY_MIN_TOKENS = 512
+      private WIDE_DELTA_TOKENS = 2048
 
       private SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/recurrent.metal") }}
 
@@ -135,7 +136,8 @@ require "./batch_projection"
         conv_pipeline = recurrent_pipeline(chunk ? conv_chunk_kernel(verify) : "qwen4_recurrent_conv")
         recurrent_pipeline("qwen4_recurrent_norm_qk")
         decay_pipeline = recurrent_pipeline("qwen4_recurrent_prepare_decay") if chunk && !verify && tokens >= PREPARED_DECAY_MIN_TOKENS
-        delta_pipeline = recurrent_pipeline(chunk ? delta_chunk_kernel(verify, !decay_pipeline.nil?) : "qwen4_recurrent_delta_step")
+        wide_delta = recurrent_wide_delta_pipeline if decay_pipeline && tokens == WIDE_DELTA_TOKENS
+        delta_pipeline = wide_delta || recurrent_pipeline(chunk ? delta_chunk_kernel(verify, !decay_pipeline.nil?) : "qwen4_recurrent_delta_step")
         recurrent_pipeline("qwen4_recurrent_post_norm_gate")
 
         yield "attn_qkv_gate.weight", input, qkvz, hidden, qkv_gate_dim
@@ -155,7 +157,7 @@ require "./batch_projection"
           if decay_pipeline
             recurrent_prepare_decay(encoder, decay_pipeline, beta_alpha, dt_bias, ssm_a, tokens)
           end
-          recurrent_delta_chunk(encoder, delta_pipeline, state, qkv, beta_alpha, dt_bias, ssm_a, core, tokens, alternate)
+          recurrent_delta_chunk(encoder, delta_pipeline, state, qkv, beta_alpha, dt_bias, ssm_a, core, tokens, alternate, wide: !wide_delta.nil?)
           recurrent_post_norm_gate(encoder, qkvz, core, norm, tokens)
         else
           tokens.times do |row|
@@ -174,6 +176,12 @@ require "./batch_projection"
 
       private def conv_chunk_kernel(verify : Bool) : String
         verify ? "qwen4_recurrent_conv_chunk4_verify" : "qwen4_recurrent_conv_chunk4"
+      end
+
+      private def recurrent_wide_delta_pipeline : ML::Metal::ComputePipeline?
+        pipeline = recurrent_pipeline("qwen4_recurrent_delta_chunk128_prepared_wide")
+        return pipeline if pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= 64
+        nil
       end
 
       private def delta_chunk_kernel(verify : Bool, prepared : Bool) : String
@@ -269,13 +277,18 @@ require "./batch_projection"
 
       private def recurrent_delta_chunk(encoder : ML::Metal::ComputeEncoder, pipeline : ML::Metal::ComputePipeline,
                                        state : ML::MetalBuffer, qkv : View, beta_alpha : View, dt_bias : View,
-                                       ssm_a : View, core : View, tokens : Int32, alternate : ML::MetalBuffer?) : Nil
+                                       ssm_a : View, core : View, tokens : Int32, alternate : ML::MetalBuffer?,
+                                       *, wide : Bool) : Nil
         encoder.set_pipeline(pipeline)
         bind_delta(encoder, state, qkv, beta_alpha, dt_bias, ssm_a, core)
         encoder.set_value(@config.qkv_dim.to_u32, 9)
         encoder.set_value(tokens.to_u32, 11)
         encoder.set_buffer(alternate, 12, ML::Metal::BufferAccess::Write) if alternate
-        encoder.dispatch_threadgroups({32, @config.time_step_rank, 1}, {128, 1, 1})
+        if wide
+          encoder.dispatch_threadgroups({16, @config.time_step_rank, 1}, {64, 1, 1})
+        else
+          encoder.dispatch_threadgroups({32, @config.time_step_rank, 1}, {128, 1, 1})
+        end
       end
 
       private def bind_delta(encoder : ML::Metal::ComputeEncoder, state : ML::MetalBuffer,
