@@ -1446,6 +1446,69 @@ fixture. W1 and W2 agreed on the first target output at both positions.
 The ordinary full-logits W1 path plus CPU argmax reproduced that ID
 in a separate calibration at each position.
 
+### Separate mHC decode stage timings
+
+A Release counter probe at `99cda1a4` split the attention and FFN mHC
+passes on the 64 GiB M2 Max with resident UD-IQ4_XS. Both widths use the
+GPU top-1 head at position 127. Each arm has four samples from ABBA
+and BAAB blocks, with a real MTP proposal for W2. Each named mHC stage
+is visited 80 times in one target command buffer. The mHC inside the
+final head stays in the head timing.
+
+| Building block | W1 GPU (ms) | W2 GPU (ms) | Median paired W2 − W1 (ms) |
+| --- | ---: | ---: | ---: |
+| Normalize | 0.74 | 0.77 | 0.03 |
+| Down/inject projection | 3.48 | 3.99 | 0.50 |
+| Prepare down output | 0.37 | 0.41 | 0.04 |
+| Up projection | 1.13 | 3.04 | 1.91 |
+| Mix streams | 0.37 | 0.43 | 0.06 |
+| Combine sublayer output | 0.36 | 0.40 | 0.04 |
+
+The down/inject projection was the largest mHC stage at both widths.
+The up projection accounted for 1.91 ms of the 2.56 ms paired increase
+inside split mHC. The grouped counter control measured 6.05 ms for W1,
+8.28 ms for W2, and a 2.36 ms median paired increase. The split and
+grouped probes reproduced the same W1 output ID (13) and W2 outputs
+(13, 561). The additional encoders perturb absolute timings, so use
+unprofiled Release replay to evaluate a replacement kernel.
+
+### Two-token Q6_K projection for MTP verification
+
+The Metal dense projection now uses a fixed two-token kernel when the
+input is one Q6_K block per output channel. The mHC up projections use
+this shape during target verification. The kernel decodes each weight
+once and accumulates into two token rows. It preserves the former even
+SIMD lanes and reduction order while removing the multi-block loop and
+the four-slot token masks. The single-token GEMV and other batch
+widths keep their existing dispatch.
+
+An uninstrumented Release replay used 56 matched two-token positions
+after a 1,408-token Crystal prefix on the same M2 Max. The arms switched
+in ABBA and BAAB order, then replayed the same positions with the arms
+reversed. The W1 negative controls had paired deltas of −0.04 ms and
++0.16 ms in the corresponding runs.
+
+| W2 candidate | Control median (ms) | Candidate median (ms) | Median paired savings (ms) |
+| --- | ---: | ---: | ---: |
+| Existing GEMV with separate token rows | 38.28 | 37.53 | 0.93 |
+| Fixed two-token projection | 37.45 | 36.28 | 1.72 |
+
+The two comparisons have separate controls. All verified top IDs
+matched, and the fixed two-token kernel was faster in each of the seven
+paired block medians. A second 56-position replay using the production
+dispatch reproduced the result (38.15 to 36.44 ms, 1.75 ms median paired
+savings). Across 63 Crystal and 15 prose verify steps,
+the complete output logit vectors for the second position matched
+bitwise. In the native MTP Release panel (four samples per arm),
+generation rose from 45.95 to 47.21 tok/s on 1,536 Crystal prompt
+tokens and from 44.58 to 47.20 tok/s on 88 prose prompt tokens.
+Crystal improved in all four adjacent pairs. Prose improved in three
+of four, with a wider spread. All 48 continuation IDs matched on both
+prompts in every run. These generation samples are timed after the
+first output, with resident weights and fast prefill. All 51 Qwen4
+spec examples passed with Metal API and GPU Validation, including a
+35-output projection that exercises a partial output group.
+
 ### Batched native MTP draft
 
 The single MTP block encodes one command buffer per prefill chunk. Each

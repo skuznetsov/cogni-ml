@@ -39,6 +39,8 @@ require "./expert_projection"
                         "qwen4_dense_batch_projection_q8_nr4"
                       elsif type.q8_0?
                         "qwen4_dense_batch_projection_q8"
+                      elsif type.q6_k? && in_dim == 256 && tokens == 2
+                        "qwen4_dense_batch_projection_q6k_pair"
                       elsif type.q6_k? && in_dim == 256 && tokens <= 4
                         "qwen4_dense_batch_projection_q6k"
                       elsif type.bf16?

@@ -171,3 +171,73 @@ kernel void qwen4_dense_batch_projection_q6k(
         if (lane == 0u) output[ulong(token3) * ulong(out_dim) + ulong(output_row)] = total;
     }
 }
+
+// mHC up projections during target verification use one Q6_K block per
+// output row and two token rows. Keep the generic kernel's even-lane
+// accumulation and SIMD reduction order while sharing the weights across
+// exactly two accumulators.
+kernel void qwen4_dense_batch_projection_q6k_pair(
+    device const uchar* weights [[buffer(0)]],
+    device const float* input [[buffer(1)]],
+    device float* output [[buffer(2)]],
+    constant uint& in_dim [[buffer(3)]],
+    constant uint& out_dim [[buffer(4)]],
+    constant uint& tokens [[buffer(5)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort simdgroup [[simdgroup_index_in_threadgroup]]) {
+    const uint output_row = group.x * QWEN4_BATCH_OUTPUTS_PER_GROUP + uint(simdgroup);
+    if (output_row >= out_dim || tokens != 2u || in_dim != 256u) return;
+
+    const ushort tid = lane / 2u;
+    const ushort block_lane = lane % 2u;
+    const ushort input_half = tid / 8u;
+    const ushort input_lane = tid % 8u;
+    const ushort input_base = 4u * input_lane;
+    const ushort scale_base = 8u * input_half + input_base / 16u;
+    const ushort input_offset = 128u * input_half + input_base;
+    const ushort ql_offset = 64u * input_half + input_base;
+    const ushort qh_offset = 32u * input_half + input_base;
+
+    float partial0 = 0.0f;
+    float partial1 = 0.0f;
+    if (block_lane == 0u) {
+        device const uchar* block = weights + ulong(output_row) * 210ul;
+        device const uchar* ql = block + ql_offset;
+        device const uchar* qh = block + 128ul + qh_offset;
+        device const char* scales = (device const char*)(block + 192ul) + scale_base;
+        const float d = qwen4_batch_load_f16_le(block, 208ul);
+        const float scale0 = float(scales[0]);
+        const float scale1 = float(scales[2]);
+        const float scale2 = float(scales[4]);
+        const float scale3 = float(scales[6]);
+
+        float4 sums0 = float4{0.0f};
+        float4 sums1 = float4{0.0f};
+        for (ushort element = 0u; element < 4u; ++element) {
+            const uchar low0 = ql[element];
+            const uchar low1 = ql[32u + element];
+            const uchar high = qh[element];
+            const float4 quant = float4{
+                float(int(uint(low0 & 0x0fu) | (uint(high & 0x03u) << 4u)) - 32),
+                float(int(uint(low1 & 0x0fu) | (uint(high & 0x0cu) << 2u)) - 32),
+                float(int(uint(low0 >> 4u) | uint(high & 0x30u)) - 32),
+                float(int(uint(low1 >> 4u) | (uint(high & 0xc0u) >> 2u)) - 32)
+            };
+
+            const ulong column = ulong(input_offset) + ulong(element);
+            device const float* x0 = input + column;
+            device const float* x1 = x0 + 256ul;
+            sums0 += float4{x0[0], x0[32], x0[64], x0[96]} * quant;
+            sums1 += float4{x1[0], x1[32], x1[64], x1[96]} * quant;
+        }
+        partial0 += d * (sums0.x * scale0 + sums0.y * scale1 + sums0.z * scale2 + sums0.w * scale3);
+        partial1 += d * (sums1.x * scale0 + sums1.y * scale1 + sums1.z * scale2 + sums1.w * scale3);
+    }
+    const float total0 = simd_sum(partial0);
+    const float total1 = simd_sum(partial1);
+    if (lane == 0u) {
+        output[output_row] = total0;
+        output[ulong(out_dim) + output_row] = total1;
+    }
+}
