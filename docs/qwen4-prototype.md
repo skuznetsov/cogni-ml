@@ -1587,6 +1587,37 @@ ring wrap within a tile, a three-position call after an earlier batch,
 and a 33-position call that ends in the scalar path. All 51 Qwen4
 specifications passed with Metal API and GPU Validation.
 
+### Paired F32 expert routers for narrow decode
+
+For one or two token rows with resident expert weights, one dispatch
+projects both the routed scores and the scalar shared-expert gate. The
+shared gate occupies the final SIMD group. Each row retains the existing
+FP32 dot product order. Compact staging and wider batches keep the
+previous dispatch.
+
+| Resident target step | Separate median (ms) | Paired median (ms) | Median paired savings (ms) |
+| --- | ---: | ---: | ---: |
+| Greedy, one token | 26.49 | 25.22 | 1.16 |
+| Verify, two tokens | 32.85 | 31.74 | 1.07 |
+
+The M2 Max Release replay compared 56 matched post-warm-up positions
+per width after a 1,408-token Crystal prefix. Both arm orders and all
+seven block medians per width favored the paired kernel. Across the
+same two widths, all 236 full teacher-forced FP32 logit rows matched
+bitwise on Crystal code and prose. All 51 Qwen4 specifications passed
+with Metal API and GPU Validation.
+
+In a separate resident fast-prefill panel, greedy generation rose from
+38.21 to 39.81 tok/s on 1,536 Crystal tokens and from 39.18 to 41.19 tok/s
+on 88 prose tokens. Every adjacent greedy pair improved. The MTP medians
+were 51.14 versus 51.37 tok/s on code and 50.99 versus 49.40 tok/s on
+prose, with mixed adjacent pairs. The forced verify-2 savings did not
+translate into a consistent whole-generation MTP gain in this panel.
+Every run produced the same 48 output IDs for its prompt. The rates time
+the 47 tokens after the first output, with four runs per arm. Greedy and
+MTP also matched the existing seven-token digest at the sparse QSA
+boundary with Metal API and GPU Validation.
+
 ### Batched native MTP draft
 
 The single MTP block encodes one command buffer per prefill chunk. Each

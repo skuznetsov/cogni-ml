@@ -205,8 +205,12 @@ require "./batch_projection"
           view
         end
 
+        paired_router = compact_route.nil? && tokens <= 2
         if compact_route
           ids, probabilities = compact_route.ids, compact_route.probabilities
+        elsif paired_router
+          encode_router_pair(encoder, weights, input, logits, shared_logit, tokens)
+          encode_route(encoder, logits, ids, probabilities, tokens)
         else
           encode_router(encoder, weights.router, input, logits, Route.new(ids, probabilities), tokens)
         end
@@ -233,7 +237,7 @@ require "./batch_projection"
           end
         end
 
-        encode_dense(encoder, TensorType::F32, weights.shared_router, input, shared_logit, @hidden, 1, tokens)
+        encode_dense(encoder, TensorType::F32, weights.shared_router, input, shared_logit, @hidden, 1, tokens) unless paired_router
         encode_dense(encoder, @shared_type, weights.shared_gate, input, shared_gate, @hidden, @shared, tokens)
         encode_dense(encoder, @shared_type, weights.shared_up, input, shared_up, @hidden, @shared, tokens)
         encode_swiglu(encoder, shared_gate, shared_up, tokens * @shared)
@@ -386,6 +390,23 @@ require "./batch_projection"
         encoder.set_value(tokens.to_u32, 5)
         encoder.dispatch_threadgroups({(out_dim + rows_per_group - 1) // rows_per_group, tokens, 1},
           {rows_per_group * 32, 1, 1})
+      end
+
+      private def encode_router_pair(encoder, weights, input, logits, shared_logit, tokens) : Nil
+        pipeline = ML::Metal::PipelineCache.get_or_compile("qwen4_moe_router_f32_pair", KERNELS)
+        unless pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= 128
+          raise "Unsupported Metal SIMD layout for the Qwen4 router"
+        end
+        encoder.set_pipeline(pipeline)
+        {weights.router, weights.shared_router, input}.each_with_index do |view, index|
+          encoder.set_buffer(view.buffer, index, offset: view.offset)
+        end
+        {logits, shared_logit}.each_with_index do |view, index|
+          encoder.set_buffer(view.buffer, index + 3, ML::Metal::BufferAccess::Write, offset: view.offset)
+        end
+        encoder.set_value(@hidden.to_u32, 5)
+        encoder.set_value(@experts.to_u32, 6)
+        encoder.dispatch_threadgroups({@experts // 4 + 1, tokens, 1}, {128, 1, 1})
       end
 
       private def encode_route(encoder, logits, ids, probabilities, tokens) : Nil

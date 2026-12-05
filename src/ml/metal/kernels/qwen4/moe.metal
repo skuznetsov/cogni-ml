@@ -11,6 +11,34 @@ static inline float qwen4_moe_sigmoid(float value) {
     return 1.0f / (1.0f + exp(-value));
 }
 
+// The final active SIMD group computes the shared expert's gate logit.
+kernel void qwen4_moe_router_f32_pair(
+    device const float* routed_weights [[buffer(0)]],
+    device const float* shared_weights [[buffer(1)]],
+    device const float* input [[buffer(2)]],
+    device float* routed [[buffer(3)]],
+    device float* shared [[buffer(4)]],
+    constant uint& hidden [[buffer(5)]],
+    constant uint& experts [[buffer(6)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]]) {
+    const uint row = group.x * 4 + simd;
+    if (row > experts) return;
+    const bool shared_row = row == experts;
+    device const float* weights = shared_row ? shared_weights : routed_weights + row * hidden;
+    device const float* x = input + group.y * hidden;
+    float sum = 0.0f;
+    for (uint col = lane; col < hidden; col += 32) {
+        sum += weights[col] * x[col];
+    }
+    const float total = simd_sum(sum);
+    if (lane == 0) {
+        if (shared_row) shared[group.y] = total;
+        else routed[group.y * experts + row] = total;
+    }
+}
+
 kernel void qwen4_moe_route(
     device const float* logits [[buffer(0)]],
     device uint* expert_ids [[buffer(1)]],
