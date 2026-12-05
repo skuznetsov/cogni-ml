@@ -1284,6 +1284,35 @@ inputs at nonzero offsets, and agreed with a Float64 oracle within
 2.80e-7 absolute error. The 51 Qwen4 specs passed with Metal API and GPU
 Validation.
 
+### Narrow Q5_K projection experiments
+
+The existing narrow Q5_K GEMV interleaves four quant blocks within a
+SIMD group and accumulates raw codes before applying their scales.
+Three candidate kernels reused loaded weights across token positions
+while calculating two or four output rows per SIMD group. The last
+candidate also interleaved four quant blocks, as the existing GEMV does.
+
+The table gives median Release MTP generation throughput from two warm
+samples per arm in the same 64 GiB M2 Max process. The prompts were
+199 Crystal tokens and 88 prose tokens. The candidates produced the
+same 32 continuation IDs as their respective control arms.
+
+| Candidate | Crystal control / candidate (tok/s) | Prose control / candidate (tok/s) |
+| --- | ---: | ---: |
+| Packed, two rows | 45.86 / 43.04 | 50.05 / 46.91 |
+| Paired sub-blocks, four rows | 47.22 / 45.87 | 53.12 / 49.47 |
+| Interleaved blocks, four rows | 48.02 / 46.64 | 52.88 / 50.91 |
+
+The control is specific to each trial. Both row counts were exercised
+in each trial. Neither row count improved end-to-end MTP on these prompts,
+so the existing Q5_K dispatch remains in use.
+
+The first two candidates passed a GPU comparison against a Float64 oracle
+with Metal API and GPU Validation at widths 1, 2, 3, 4, 5 and 15. Maximum
+absolute error was 2.90e-5. The interleaved candidate passed the same
+fixture with validation disabled, and produced a NaN at width 2 on the
+same three-block input with GPU Validation enabled.
+
 ### Batched native MTP draft
 
 The single MTP block encodes one command buffer per prefill chunk. Each
