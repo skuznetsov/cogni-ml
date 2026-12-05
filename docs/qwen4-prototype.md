@@ -2852,3 +2852,97 @@ IDs, continuation IDs, and bytes for both greedy and MTP. The checks
 covered the canonical prompt with 64 outputs and the 2,050-token prompt
 with seven outputs across the sparse QSA cutoff.
 See `build/qwen4-audit-followup/specs.log` and `validate-w1536.log`.
+
+### Register SwiGLU replay after the W2048 down repack
+
+A separate ABBA/BAAB replay at `0b0d6cb4` compared the earlier
+register SwiGLU prototype against the resident gate/up kernel, with
+64-route down repacking active in both arms. Final logits matched
+bitwise. Crystal saved 9.8–12.9 ms GPU time across four matched pairs
+(951.7 to 958.8 tok/s wall). The repeated-prose pairs ranged from
+86.4 ms slower to 33.6 ms faster on GPU, with both arms slowing over
+the panel. The runtime retains its installed gate/up epilogue.
+See `build/qwen4-audit-followup/gate-crystal.log` and
+`gate-prose.log` in the same directory.
+
+### W1 and W2 target profiles on the canonical Crystal fixture
+
+This Release replay starts at position 1,536 of the 64 GiB M2 Max
+resident UD-IQ4_XS fixture. Both target paths use the GPU greedy head.
+W2 runs the transactional verifier on a real blk.40 candidate.
+All samples selected 7320 for W1 and verified [7320, 14116] for W2.
+The prefix logit digest also matched the W1536 panel.
+
+| Scope | W1 (ms) | W2 (ms) |
+| --- | ---: | ---: |
+| Target wall, four uninstrumented samples per width | 21.46 | 29.47 |
+| Target command GPU, same samples | 19.86 | 26.26 |
+| Target command GPU with stage counters, two samples per width | 23.52 | 28.97 |
+| Scored draft wall, four uninstrumented W2 samples | | 2.62 |
+
+The stage counters split each recorded MoE and GDN substage into an
+encoder. Their absolute times include the instrumentation overhead.
+The largest traced W2 increments were GDN input projections
+(+1.49 ms), routed MoE down (+1.29 ms), routed gate and up
+(+0.96 ms combined), and the two-row greedy head (+0.71 ms).
+The recurrent GDN update added 0.08 ms and QSA added 0.27 ms.
+A traced W1 calibration with the ordinary full-logit head selected
+the same ID and used 23.40 ms of command GPU time.
+
+The target replays omit residual capture, verifier disposition and
+draft catch-up. The separate draft interval times one scored row
+after the native seed path. These are fixed-start measurements.
+See `build/qwen4-audit-followup/decode-stages-final.log`.
+
+### Matched W2048 Crystal prefill against llama.cpp
+
+Release builds of cogni-ml at `0275d923` and llama.cpp b13000
+(`8b8de44c2`) used the same split UD-IQ4_XS GGUF and the exact
+2,048 Crystal token IDs from `build/qwen4-w2048/fixture.json` on
+the 64 GiB M2 Max. Each run generated one greedy token. Each arm
+excluded loading and one warm-up, then measured three full prompts
+with no prefix reuse. The llama.cpp request used raw token IDs and
+reported `prompt_n=2048` in each run.
+
+| Release configuration | Prompt IDs / TTFT (tok/s), median [range] | Median TTFT (s) | Engine PP (tok/s) |
+| --- | ---: | ---: | ---: |
+| cogni-ml resident fast W2048, FP32 KV | 948.87 [947.09–952.34] | 2.158 | 948.87 |
+| llama.cpp batch/ubatch 2048, FP16 KV | 895.10 [881.97–910.77] | 2.288 | 895.58 |
+| llama.cpp batch/ubatch 2048, FP32 KV | 889.83 [879.65–902.43] | 2.302 | 890.19 |
+| llama.cpp batch/ubatch 512, FP32 KV | 829.76 [804.26–842.70] | 2.468 | 830.07 |
+
+Cogni-ml timed the in-process decoder. Llama.cpp TTFT included
+localhost HTTP streaming, with separately recorded engine prompt time
+in the last column. Every arm returned first ID 198. The run order
+was serial by engine and configuration. This panel measures warm
+prefill on one prompt. It gives no steady generation rate at W2048.
+See `build/qwen4-audit-followup/current-greedy-2048.log` and
+`llama-exact-2048-*.jsonl` in the same directory.
+
+### Matched Crystal and prose generation
+
+The same builds used the original 1,536-ID Crystal and 88-ID English
+prose fixtures from `build/qwen4-engine-bench/fixtures.json`. The
+cogni-ml run used resident fast prefill with batch 1536. Each arm ran
+a warm-up per prompt and three timed repetitions with fresh inference
+state. TG divides the 127 generated IDs after the first by the
+elapsed time from first to last ID. PP uses prompt IDs / TTFT, and
+total wall time ends at the 128th ID.
+
+| Configuration | Crystal PP (tok/s) | Crystal TG (tok/s) | Crystal total (s) | Prose PP (tok/s) | Prose TG (tok/s) | Prose total (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| cogni-ml greedy | 927.17 | 45.25 | 4.463 | 250.02 | 47.02 | 3.053 |
+| cogni-ml native MTP | 865.98 | 63.19 | 3.773 | 247.12 | 57.13 | 2.583 |
+| llama.cpp greedy, batch/ubatch 512, FP16 KV | 870.03 | 55.27 | 4.065 | 438.65 | 56.53 | 2.446 |
+| llama.cpp greedy, batch/ubatch 512, FP32 KV | 865.52 | 46.38 | 4.516 | 436.27 | 56.48 | 2.450 |
+
+Greedy and MTP matched all 128 continuation IDs within cogni-ml on
+both prompts. Both llama.cpp arms first diverged from cogni-ml at
+continuation token 19 on Crystal and token 44 on prose (one-based).
+The TG runs therefore share prompt IDs, output length and sampling
+mode, with later decode positions conditioned on each engine's own
+continuation. Llama.cpp ran without speculation. For the same
+warm workloads the installed cogni-ml MTP path cut total wall time
+by roughly 15% relative to cogni-ml greedy on both prompts.
+See `build/qwen4-audit-followup/current-{greedy,mtp}-1536.log`
+and `llama-exact-1536-*.jsonl` in the same directory.
