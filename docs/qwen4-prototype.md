@@ -3165,3 +3165,91 @@ The integrated Metal validation run also passed the 54 focused specs
 and matched all seven reference IDs for native MTP on the 2,050-token
 QSA fixture with W2048 prefill. See
 `build/qwen4-shared-fusion-next/{final-specs,final-validation}.log`.
+
+### Paired QSA projections and a narrow mHC epilogue
+
+For one or two token rows, the Q8_0 QSA key and value projections
+share the input loads and keep separate FP32 accumulators and outputs.
+One 128-thread group covers four output channels of both projections.
+The paired kernel preserves the per-lane dot and reduction order. Its
+dispatch checks the tensor type, shape, and SIMD geometry.
+
+For the Q8_0 8,192-by-260 mHC down-plus-injection projection, the four
+split-K partitions retain the existing FP32 reduction. The final writer
+divides all channels by four, applies SiLU to the 256 rank channels, and
+writes the four scaled injection channels to their own view. The
+projection and the epilogue use one dispatch. Wider batches and other
+tensor formats use the general projection path.
+
+The isolated Release operators matched every output bit at W1 and W2.
+Metal API and GPU Validation also passed the operator comparison.
+Median paired K/V time was 69.3 → 26.9 µs at W1 and 81.4 → 33.5 µs
+at W2. Split-K plus mHC preparation took 14.5 → 11.6 µs at W1
+and 15.6 → 13.4 µs at W2 in the same run. See
+`build/qwen4-narrow-epilogues/operators-{release,validation}.log`.
+
+The individual-arm Release ABBA/BAAB panel used one warmup per arm,
+resident UD-IQ4_XS, W1536 fast prefill, and 96 generated IDs on the
+64 GiB M2 Max. All continuation IDs and greedy logit digests matched.
+Each row describes four matched pairs for a single change.
+
+| Fixture | Mode | Paired K/V (tok/s) | mHC epilogue (tok/s) |
+| --- | --- | ---: | ---: |
+| Crystal, 1536 prompt IDs | Greedy | 47.52 → 48.15 | 48.16 → 49.05 |
+| English prose, 88 prompt IDs | Greedy | 48.79 → 49.22 | 49.05 → 49.33 |
+| Crystal, 1536 prompt IDs | Native MTP | 59.40 → 60.35 | 62.05 → 62.96 |
+| English prose, 88 prompt IDs | Native MTP | 55.76 → 55.81 | 57.17 → 57.59 |
+
+See `build/qwen4-narrow-epilogues/initial-{summary,greedy,mtp}.log`.
+The baseline varies across blocks. Compare each candidate to its
+adjacent control.
+
+With K/V and mHC enabled together, the Crystal fixture used 1,536
+prompt IDs and 128 generated IDs per run. Release wall timing covers
+the 127 IDs after the first, with GPU timestamps and logit hashing
+disabled during the timing panel.
+
+| Mode | Baseline tok/s | Paired K/V and mHC tok/s | Pairs won |
+| --- | ---: | ---: | ---: |
+| Greedy | 46.78 | 47.67 | 4/4 |
+| Native MTP | 63.78 | 65.36 | 2/4 |
+
+All 128 IDs matched across both arms and both decode modes. The MTP
+median moved up, with substantial variation between pairs. The
+historical Ollama median on this prompt was 66.61 tok/s from the
+same GGUF and output length, measured through its streaming server
+in a separate session. See
+`build/qwen4-narrow-epilogues/final-{summary,greedy,mtp}.log` and
+`build/qwen4-engine-bench/ollama-1-w512-f16.jsonl`.
+
+A separate FP32/FP16/FP16/FP32 KV panel on the same Crystal fixture
+matched all 128 IDs in each of eight runs. Native MTP medians were
+63.06 tok/s with FP32 and 60.48 tok/s with FP16. FP32 samples also
+varied from 60.91 to 66.26 tok/s across the two blocks. This run
+offers no TG reason to change the KV default. See
+`build/qwen4-narrow-epilogues/kv-format-summary.log`.
+
+With both Metal validators enabled, resident W2048 prefill on the
+2,050-ID sparse cutoff fixture matched all seven reference IDs in
+greedy and MTP. Windowed W128 on the 88-ID prose fixture matched all
+16 continuation IDs and the greedy logit digest. The Release CLI
+built successfully and all 54 focused specs passed under validation.
+See `build/qwen4-narrow-epilogues/final-{validation,specs}.log`.
+
+### Shared MoE down-plus-combine experiment
+
+The NR4 shared down projection fused the routed sum, shared sigmoid
+and final output. A first epilogue assigned every row of a SIMD group
+to lane zero. It increased isolated W2 time from 42.1 to 59.2 µs.
+Distributing the rows across the first four lanes per token cut
+isolated W2 time from 38.3 to 31.7 µs in a separate matched run.
+Both forms gave bitwise-identical outputs.
+
+The 128-ID full-model panel matched continuation IDs and greedy
+logit digests. On Crystal the distributed epilogue fell from 45.23
+to 44.24 tok/s in greedy and won one of four greedy pairs.
+Native MTP was 55.12 → 55.51 tok/s and won two of four pairs.
+The experiment stays in
+`build/qwen4-narrow-epilogues/rejected-moe.patch`, with the runs in
+`operators-lanes.log` and `combined-{summary,greedy,mtp}.log`
+in the same directory.

@@ -210,11 +210,12 @@ constant uint QWEN4_MHC_DOWN_OUTPUTS = 260u;
 constant uint QWEN4_MHC_DOWN_ROWS_PER_GROUP = 4u;
 constant uint QWEN4_MHC_DOWN_PARTITIONS = 4u;
 
-template <uint Tokens>
+template <uint Tokens, bool Prepare = false>
 inline void qwen4_mhc_down_partitions(
     device const Qwen4Q8Block* weights,
     device const float* input,
     device float* output,
+    device float* injection,
     threadgroup float* partial,
     uint first_row,
     uint lane,
@@ -262,7 +263,20 @@ inline void qwen4_mhc_down_partitions(
         for (uint p = 0u; p < parts; ++p) {
             sum += partial[lane * parts + p];
         }
-        output[(lane % Tokens) * n + first_row + lane / Tokens] = sum;
+        const uint token = lane % Tokens;
+        const uint row = first_row + lane / Tokens;
+        if (Prepare) {
+            constexpr uint rank = 256u;
+            constexpr uint streams = 4u;
+            const float scaled = sum / float(streams);
+            if (row < rank) {
+                output[token * rank + row] = scaled / (1.0f + exp(-scaled));
+            } else {
+                injection[token * streams + row - rank] = scaled;
+            }
+        } else {
+            output[token * n + row] = sum;
+        }
     }
 }
 
@@ -285,8 +299,29 @@ kernel void qwen4_mhc_down_split(
         first_row >= out_dim) return;
 
     if (tokens == 1u) {
-        qwen4_mhc_down_partitions<1>(weights, input, output, partial, first_row, lane, part);
+        qwen4_mhc_down_partitions<1>(weights, input, output, output, partial, first_row, lane, part);
     } else if (tokens == 2u) {
-        qwen4_mhc_down_partitions<2>(weights, input, output, partial, first_row, lane, part);
+        qwen4_mhc_down_partitions<2>(weights, input, output, output, partial, first_row, lane, part);
+    }
+}
+
+kernel void qwen4_mhc_down_split_prepared(
+    device const Qwen4Q8Block* weights [[buffer(0)]],
+    device const float* input [[buffer(1)]],
+    device float* prepared [[buffer(2)]],
+    device float* injection [[buffer(3)]],
+    constant uint& tokens [[buffer(4)]],
+    uint group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort part [[simdgroup_index_in_threadgroup]])
+{
+    constexpr uint rows = QWEN4_MHC_DOWN_ROWS_PER_GROUP;
+    constexpr uint parts = QWEN4_MHC_DOWN_PARTITIONS;
+    threadgroup float partial[rows * 2u * parts];
+    const uint first_row = group * rows;
+    if (tokens == 1u) {
+        qwen4_mhc_down_partitions<1, true>(weights, input, prepared, injection, partial, first_row, lane, part);
+    } else if (tokens == 2u) {
+        qwen4_mhc_down_partitions<2, true>(weights, input, prepared, injection, partial, first_row, lane, part);
     }
 }

@@ -103,6 +103,28 @@ require "./expert_projection"
         true
       end
 
+      def self.encode_mhc_down_prepared(encoder : ML::Metal::ComputeEncoder, weights : ExpertProjection::View,
+                                       input : ExpertProjection::View, prepared : ExpertProjection::View,
+                                       inject : ExpertProjection::View, tokens : Int32) : Bool
+        return false unless tokens.in?(1..2)
+        pipeline = ML::Metal::PipelineCache.get_or_compile("qwen4_mhc_down_split_prepared", SOURCE)
+        return false unless pipeline.thread_execution_width == SIMD_WIDTH &&
+                            pipeline.max_total_threads_per_threadgroup >= THREADS_PER_GROUP
+
+        weight_bytes = dense_weight_bytes(TensorType::Q8_0, 8192, 260)
+        weights.validate!(weight_bytes, "mHC down/injection weights")
+        encoder.set_pipeline(pipeline)
+        encoder.set_buffer(weights.buffer, 0, offset: weights.offset, length: weight_bytes)
+        encoder.set_buffer(input.buffer, 1, offset: input.offset, length: tokens.to_i64 * 8192 * sizeof(Float32))
+        encoder.set_buffer(prepared.buffer, 2, ML::Metal::BufferAccess::Write,
+          offset: prepared.offset, length: tokens.to_i64 * 256 * sizeof(Float32))
+        encoder.set_buffer(inject.buffer, 3, ML::Metal::BufferAccess::Write,
+          offset: inject.offset, length: tokens.to_i64 * 4 * sizeof(Float32))
+        encoder.set_value(tokens.to_u32, 4)
+        encoder.dispatch_threadgroups({65, 1, 1}, {THREADS_PER_GROUP, 1, 1})
+        true
+      end
+
       private def self.dispatch(encoder : ML::Metal::ComputeEncoder, type : TensorType, kernel_name : String,
                                 weights : ExpertProjection::View, input : ExpertProjection::View,
                                 output : ExpertProjection::View, in_dim : Int32, out_dim : Int32, tokens : Int32,
