@@ -7,6 +7,26 @@ static inline float4 qwen4_batch_q6k_values(uchar4 low, uchar4 high, uint low_sh
     return scale * float4(int4(low_bits | high_bits) - 32);
 }
 
+static inline uchar2 qwen4_batch_q5k_scale_min(
+    uint sub_block,
+    device const uchar* scales) {
+    if (sub_block < 4u) {
+        return uchar2{uchar(scales[sub_block] & 0x3fu), uchar(scales[sub_block + 4u] & 0x3fu)};
+    }
+
+    return uchar2{
+        uchar((scales[sub_block + 4u] & 0x0fu) | ((scales[sub_block - 4u] >> 6u) << 4u)),
+        uchar((scales[sub_block + 4u] >> 4u) | ((scales[sub_block] >> 6u) << 4u))
+    };
+}
+
+static inline float4 qwen4_batch_q5k_values(uchar4 low, uchar4 high, uint low_shift,
+                                            uint high_shift, float scale, float minimum) {
+    const uint4 low_bits = (uint4(low) >> low_shift) & 15u;
+    const uint4 high_bits = ((uint4(high) >> high_shift) & 1u) << 4u;
+    return scale * float4(low_bits | high_bits) - minimum;
+}
+
 // Four SIMD groups cover the 16x16 quadrants of a 32x32 FP32 output tile.
 kernel void qwen4_dense_matrix_projection(
     device const uchar* weights [[buffer(0)]],
@@ -81,11 +101,22 @@ kernel void qwen4_dense_matrix_projection(
                 w0 = qwen4_batch_q6k_values(uchar4(low[0]), uchar4(high[0]), low_shift, high_shift, scale);
                 w1 = qwen4_batch_q6k_values(uchar4(low[1]), uchar4(high[1]), low_shift, high_shift, scale);
             } else {
-                #pragma unroll
-                for (uint element = 0; element < 4; ++element) {
-                    w0[element] = qwen4_batch_q5k_weight(weights, out_row, k + column + element, in_dim);
-                    w1[element] = qwen4_batch_q5k_weight(weights, out_row, k + column + 4u + element, in_dim);
-                }
+                const uint first = k + column;
+                const uint within = first & 255u;
+                const uint sub_block = within / 32u;
+                const uint lane = within & 31u;
+                const ulong block_offset = (ulong(out_row) * (in_dim / 256u) + first / 256u) * 176ul;
+                const device uchar* block = weights + block_offset;
+                // The eight adjacent codes share a 32-value scale/minimum group.
+                const uchar2 scale_min = qwen4_batch_q5k_scale_min(sub_block, block + 4ul);
+                const float scale = qwen4_batch_load_f16_le(block, 0ul) * float(scale_min.x);
+                const float minimum = qwen4_batch_load_f16_le(block, 2ul) * float(scale_min.y);
+                const device packed_uchar4* low = (const device packed_uchar4*)(
+                    block + 48u + (sub_block / 2u) * 32u + lane);
+                const device packed_uchar4* high = (const device packed_uchar4*)(block + 16u + lane);
+                const uint low_shift = (sub_block & 1u) * 4u;
+                w0 = qwen4_batch_q5k_values(uchar4(low[0]), uchar4(high[0]), low_shift, sub_block, scale, minimum);
+                w1 = qwen4_batch_q5k_values(uchar4(low[1]), uchar4(high[1]), low_shift, sub_block, scale, minimum);
             }
         }
         weight_panel[2 * tid] = w0;

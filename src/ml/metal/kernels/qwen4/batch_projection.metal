@@ -18,41 +18,6 @@ static inline float qwen4_batch_load_bf16(device const uchar* bytes, ulong eleme
     return as_type<float>(uint(bits) << 16u);
 }
 
-static inline uchar2 qwen4_batch_q5k_scale_min(
-    uint sub_block,
-    device const uchar* scales) {
-    if (sub_block < 4u) {
-        return uchar2{uchar(scales[sub_block] & 0x3fu), uchar(scales[sub_block + 4u] & 0x3fu)};
-    }
-
-    return uchar2{
-        uchar((scales[sub_block + 4u] & 0x0fu) | ((scales[sub_block - 4u] >> 6u) << 4u)),
-        uchar((scales[sub_block + 4u] >> 4u) | ((scales[sub_block] >> 6u) << 4u))
-    };
-}
-
-// Decode one Q5_K value from the GGUF row-major weight matrix.
-static inline float qwen4_batch_q5k_weight(
-    device const uchar* weights, uint output_row, uint column, uint in_dim)
-{
-    const uint blocks_per_row = in_dim / 256u;
-    const ulong block_offset =
-        (ulong(output_row) * ulong(blocks_per_row) + ulong(column / 256u)) * 176ul;
-    const uint within = column & 255u;
-    const uint half_group = within & 63u;
-    const uint sub_block = (within / 64u) * 2u + uint(half_group >= 32u);
-    const uint lane = half_group & 31u;
-    device const uchar* block = weights + block_offset;
-    const uchar2 scale_min = qwen4_batch_q5k_scale_min(sub_block, block + 4ul);
-    const uchar packed = block[48ul + ulong(sub_block / 2u) * 32ul + ulong(lane)];
-    const uint low = sub_block % 2u == 0u ? uint(packed & 0x0fu) : uint(packed >> 4u);
-    const uchar high_byte = block[16ul + ulong(lane)];
-    const uint high = (uint(high_byte) & (1u << sub_block)) == 0u ? 0u : 16u;
-    const float d = qwen4_batch_load_f16_le(block, 0ul);
-    const float dmin = qwen4_batch_load_f16_le(block, 2ul);
-    return d * float(scale_min.x) * float(low + high) - dmin * float(scale_min.y);
-}
-
 kernel void qwen4_dense_batch_projection_bf16(
     device const uchar* weights [[buffer(0)]],
     device const float* input [[buffer(1)]],

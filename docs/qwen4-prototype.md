@@ -1036,6 +1036,23 @@ block was larger than the difference between the candidate and the
 nearest control. These runs leave the 64-column speedup unestablished;
 the active kernel keeps the 32-column tile.
 
+### Vectorized Q5_K matrix loads
+
+Each thread loads eight consecutive Q5_K codes in two groups of four.
+The codes fit within one 32-value group and reuse its scale and minimum.
+The FP32 matrix tile and accumulation order are unchanged.
+
+A resident A/B/B/A followed by B/A/A/B on the 64 GiB M2 Max used a
+1,536-token Crystal source prompt at width 512. Excluding the first
+chunk in each request, the median GDN stage fell from 504.65 to
+253.45 ms and chunk wall time fell from 1,787.82 to 1,512.76 ms
+(286.4 to 338.5 tokens/s). Final prompt logits matched bit for bit
+in all eight trials. The Release CLI with fast prefill and MTP
+matched all 128 previous fast-prefill greedy output IDs under
+Metal API validation. Windowed Release at width 128 matched all
+1,536 prompt IDs and the first eight windowed reference output IDs
+under the same validation.
+
 ### Batched native MTP draft
 
 The single MTP block encodes one command buffer per prefill chunk. Each
