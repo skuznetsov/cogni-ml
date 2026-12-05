@@ -1559,6 +1559,34 @@ and both Metal validation layers enabled, resident greedy and MTP also
 matched the prior seven-token digest after the 2,050-token prompt,
 through target position 2,055.
 
+### Batched PLE gate and convolution
+
+Fast resident prefill processes up to 32 PLE positions per projection tile.
+The gate and RMS normalization run across the tile. Convolution reads older
+positions from the persistent ring and current positions from the normalized
+tile. After convolution, the newest ring-sized suffix is committed with one
+write per slot. The key-projection workspace holds the normalized tile after
+the gate consumes it. A 32-position tile uses 992 KiB more PLE scratch than
+the previous path for the 8,192-channel checkpoint. A single position keeps
+the direct ring update, including decode and MTP verification.
+
+The production Release dispatch was compared with the previous PLE encoder
+on the same resident 1,536-token Crystal prompt. Each of eight ordered runs
+used three 512-token chunks. Excluding the first pair with cold model mapping,
+the PLE stage median decreased from 38.70 to 7.52 ms. The full instrumented
+GPU command median decreased from 997.96 to 968.73 ms, with all nine warm
+matched chunks faster. The complete uninstrumented prefill timing varied
+more than the GPU-stage saving, so these measurements do not establish a
+whole-prompt throughput gain.
+
+Full FP32 logit digests matched across the 24 profiled chunks. In the
+uninstrumented panel, the prefill and next two decode rows also matched
+bitwise on 512- and 1,536-token Crystal prompts and an 88-token prose
+prompt in all eight runs per prompt length. The PLE CPU oracle exercises a
+ring wrap within a tile, a three-position call after an earlier batch,
+and a 33-position call that ends in the scalar path. All 51 Qwen4
+specifications passed with Metal API and GPU Validation.
+
 ### Batched native MTP draft
 
 The single MTP block encodes one command buffer per prefill chunk. Each

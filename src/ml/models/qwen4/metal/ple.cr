@@ -35,7 +35,7 @@ require "./expert_projection"
           raise ArgumentError.new("Invalid Qwen4 PLE token batch")
         end
         projection_tokens = Math.min(tokens, PROJECTION_BATCH)
-        (projection_tokens.to_i64 * (@channels + @width).to_i64 + @channels) * sizeof(Float32)
+        projection_tokens.to_i64 * (2 * @channels + @width) * sizeof(Float32)
       end
 
       def encode(encoder : ML::Metal::ComputeEncoder, weights, embedding : View,
@@ -67,8 +67,7 @@ require "./expert_projection"
           value_bytes = projection_tokens.to_i64 * @width * sizeof(Float32)
           keys = View.new(workspace.buffer, workspace.offset, key_bytes)
           values = View.new(workspace.buffer, workspace.offset + key_bytes, value_bytes)
-          gated = View.new(workspace.buffer, workspace.offset + key_bytes + value_bytes,
-            @channels.to_i64 * sizeof(Float32))
+          gated = View.new(workspace.buffer, workspace.offset + key_bytes + value_bytes, key_bytes)
           embedding_batch = View.new(embedding.buffer,
             embedding.offset + offset.to_i64 * @embedding_size * sizeof(Float32),
             projection_tokens.to_i64 * @embedding_size * sizeof(Float32))
@@ -78,34 +77,37 @@ require "./expert_projection"
           weights.project("ple_value.weight", embedding_batch, values,
             @embedding_size, @width, projection_tokens)
 
-          projection_tokens.times do |slot|
-            encode_token(encoder, row(streams, offset + slot, @channels), row(keys, slot, @channels),
-              row(values, slot, @width), key_gamma, query_gamma, conv_gamma, filter, gated,
-              row(output, offset + slot, @channels), position + offset + slot)
+          residual_batch = rows(streams, offset, @channels, projection_tokens)
+          output_batch = rows(output, offset, @channels, projection_tokens)
+          params = StaticArray[@width.to_u32, @channels.to_u32, @taps.to_u32, @dilation.to_u32,
+            (position + offset).to_u32, @eps.unsafe_as(UInt32)]
+          encode_gate(encoder, residual_batch, keys, values, key_gamma, query_gamma, gated, params, projection_tokens)
+          if projection_tokens == 1
+            encode_step(encoder, residual_batch, gated, conv_gamma, filter, history, output_batch, params)
+          else
+            # After the gate finishes the key rows can hold normalized values.
+            encode_tile(encoder, residual_batch, gated, keys, conv_gamma, filter, history, output_batch, params, projection_tokens)
           end
           offset += projection_tokens
         end
       end
 
-      private def encode_token(encoder : ML::Metal::ComputeEncoder, streams : View, keys : View,
-                               values : View, key_gamma : View, query_gamma : View, conv_gamma : View,
-                               filter : View, gated : View, output : View, position : Int32) : Nil
-        history = View.new(@history)
-        params = StaticArray[@width.to_u32, @channels.to_u32, @taps.to_u32, @dilation.to_u32,
-          position.to_u32, @eps.unsafe_as(UInt32)]
+      private def encode_gate(encoder, streams, keys, values, key_gamma, query_gamma, gated, params, tokens) : Nil
         encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen4_ple_gate", SOURCE))
         {streams, keys, values, key_gamma, query_gamma}.each_with_index do |view, index|
           encoder.set_buffer(view.buffer, index, offset: view.offset)
         end
         encoder.set_buffer(gated.buffer, 5, ML::Metal::BufferAccess::Write, offset: gated.offset)
-        encoder.set_bytes(params.to_unsafe.as(Void*), sizeof(StaticArray(UInt32, 6)), 6)
-        encoder.dispatch_threadgroups({@streams, 1, 1}, {32, 1, 1})
+        bind_params(encoder, params, 6)
+        encoder.dispatch_threadgroups({@streams, tokens, 1}, {32, 1, 1})
+      end
 
+      private def encode_step(encoder, streams, gated, conv_gamma, filter, history, output, params) : Nil
         encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen4_ple_normalize", SOURCE))
         encoder.set_buffer(gated.buffer, 0, offset: gated.offset)
         encoder.set_buffer(conv_gamma.buffer, 1, offset: conv_gamma.offset)
         encoder.set_buffer(history.buffer, 2, ML::Metal::BufferAccess::Write)
-        encoder.set_bytes(params.to_unsafe.as(Void*), sizeof(StaticArray(UInt32, 6)), 3)
+        bind_params(encoder, params, 3)
         encoder.dispatch_threadgroups({@streams, 1, 1}, {32, 1, 1})
 
         encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen4_ple_convolve", SOURCE))
@@ -113,14 +115,47 @@ require "./expert_projection"
           encoder.set_buffer(view.buffer, index, offset: view.offset)
         end
         encoder.set_buffer(output.buffer, 4, ML::Metal::BufferAccess::Write, offset: output.offset)
-        encoder.set_bytes(params.to_unsafe.as(Void*), sizeof(StaticArray(UInt32, 6)), 5)
+        bind_params(encoder, params, 5)
         encoder.set_value(@filter_f16, 6)
         encoder.dispatch_1d(@channels)
       end
 
-      private def row(view : View, index : Int32, elements : Int32) : View
+      private def encode_tile(encoder, streams, gated, normalized, conv_gamma, filter, history, output, params, tokens) : Nil
+        channel_groups = (@channels - 1) // 128 + 1
+        slots = (@taps - 1) * @dilation + 1
+
+        encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen4_ple_normalize_batch", SOURCE))
+        encoder.set_buffer(gated.buffer, 0, offset: gated.offset)
+        encoder.set_buffer(conv_gamma.buffer, 1, offset: conv_gamma.offset)
+        encoder.set_buffer(normalized.buffer, 2, ML::Metal::BufferAccess::Write, offset: normalized.offset)
+        bind_params(encoder, params, 3)
+        encoder.dispatch_threadgroups({@streams, tokens, 1}, {32, 1, 1})
+
+        encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen4_ple_convolve_batch", SOURCE))
+        {streams, gated, history, filter}.each_with_index do |view, index|
+          encoder.set_buffer(view.buffer, index, offset: view.offset)
+        end
+        encoder.set_buffer(output.buffer, 4, ML::Metal::BufferAccess::Write, offset: output.offset)
+        bind_params(encoder, params, 5)
+        encoder.set_value(@filter_f16, 6)
+        encoder.set_buffer(normalized.buffer, 7, offset: normalized.offset)
+        encoder.dispatch_threadgroups({channel_groups, tokens, 1}, {128, 1, 1})
+
+        encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen4_ple_commit_batch", SOURCE))
+        encoder.set_buffer(normalized.buffer, 0, offset: normalized.offset)
+        encoder.set_buffer(history.buffer, 1, ML::Metal::BufferAccess::Write)
+        bind_params(encoder, params, 2)
+        encoder.set_value(tokens.to_u32, 3)
+        encoder.dispatch_threadgroups({channel_groups, Math.min(tokens, slots), 1}, {128, 1, 1})
+      end
+
+      private def bind_params(encoder : ML::Metal::ComputeEncoder, params : StaticArray(UInt32, 6), index : Int32) : Nil
+        encoder.set_bytes(params.to_unsafe.as(Void*), sizeof(StaticArray(UInt32, 6)), index)
+      end
+
+      private def rows(view : View, offset : Int32, elements : Int32, count : Int32) : View
         bytes = elements.to_i64 * sizeof(Float32)
-        View.new(view.buffer, view.offset + bytes * index, bytes)
+        View.new(view.buffer, view.offset + bytes * offset, bytes * count)
       end
     end
   end
