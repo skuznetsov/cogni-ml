@@ -2355,3 +2355,36 @@ free-running output quality. Warm PP throughput increased by 4.3%,
 and mean NLL on the engine fixture increased by 0.0173 nats per token. The production graph
 retains FP32 dense operands. See
 `build/qwen4-neon-w1024-profile/half-quality.log`.
+
+### Resident fast prefill at width 1536
+
+The resident fast-prefill graph also accepts `--prefill-batch 1536`.
+This processes the 1,536-token engine-comparison prompt in one target
+chunk, removing the separate sweep of model weights for the 512-token
+suffix. Native MTP still seeds the draft in chunks of at most 64
+positions. The default prefill widths and windowed limits retain their
+existing values.
+
+A Release ABBA/BAAB comparison used the same warmed decoder at capacity
+1,536 in both arms on the 64 GiB M2 Max with UD-IQ4_XS. Width 1,536
+was faster in all four pairs. All eight final FP32 logit buffers matched
+bitwise and selected token 829. Wall time excludes model initialization.
+
+| Prefill width | Median wall | Median summed GPU commands | Wall throughput |
+| --- | ---: | ---: | ---: |
+| 1,024 | 2,008.4 ms | 1,980.3 ms | 764.8 tok/s |
+| 1,536 | 1,888.7 ms | 1,860.5 ms | 813.3 tok/s |
+
+A separate graph-capacity comparison reported 99.1 MiB more Metal
+allocation after prefill at capacity 1,536 than at capacity 1,024.
+The timing comparison deliberately holds capacity fixed. Raw runs are in
+`build/qwen4-resident-1536/paired.log` and
+`build/qwen4-neon-w1024-profile/widths-canonical.log`.
+
+Under Metal API and GPU Validation, the Release CLI reproduced the
+same prompt IDs, continuation IDs, and output bytes with W1024 greedy,
+W1536 greedy, and W1536 MTP. The fixtures covered 1,536 Crystal prompt
+tokens with 16 continuation tokens and 2,050 prompt tokens with seven
+continuation tokens across the sparse QSA cutoff. All 54 Qwen4 specs
+passed under both validators, including W1536 PLE byte and history
+parity, routed MoE output checks, and W1537 dispatch rejection.

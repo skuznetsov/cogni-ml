@@ -125,7 +125,7 @@ require "../src/ml/metal/process_lease"
       expect_raises(ArgumentError, /nextn_predict_layers/) { moe.bind_weights(gguf, 0) { raise "unexpected bind" } }
       gguf.metadata["qwen4exp.nextn_predict_layers"] = 1_u32
       moe.workspace_bytes(512).should be > 0
-      expect_raises(ArgumentError, /token count/) { moe.workspace_bytes(1025) }
+      expect_raises(ArgumentError, /token count/) { moe.workspace_bytes(1537) }
       expect_raises(Exception, "valid tensors") { moe.bind_weights(gguf, 0) { raise "valid tensors" } }
       down_index = gguf.tensors.index! { |info| info.name == "blk.0.ffn_down_exps.weight" }
       down = gguf.tensors[down_index]
@@ -271,7 +271,7 @@ require "../src/ml/metal/process_lease"
         fast_moe = Qwen4Moe.new(hidden, intermediate, shared, experts, top_k, fast_prefill: true)
         fast_moe.workspace_bytes(128).should eq(moe.workspace_bytes(128))
         fast_moe.workspace_bytes(129).should be > moe.workspace_bytes(129)
-        {128, 129, 512, 1024}.each do |wide_tokens|
+        {128, 129, 512, 1024, 1536}.each do |wide_tokens|
           wide_input = ML::MetalBuffer.from_array(Array(Float32).new(wide_tokens * hidden) { |i| input_values[i % input_values.size] })
           wide_output = ML::MetalBuffer.from_array(Array(Float32).new(wide_tokens * hidden + 2, -12345.0_f32))
           wide_workspace = ML::MetalBuffer.new(fast_moe.workspace_bytes(wide_tokens))

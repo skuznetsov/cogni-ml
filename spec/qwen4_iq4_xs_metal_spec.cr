@@ -138,7 +138,7 @@ require "../src/ml/metal/process_lease"
           expect_raises(ArgumentError, /expert IDs/) { layout.encode(encoder, w, x, Qwen4Projection::View.new(ids, 8_i64), y, 1, 1) }
           expect_raises(ArgumentError, /output/) { layout.encode(encoder, w, x, i, Qwen4Projection::View.new(output, 12_i64), 1, 1) }
           expect_raises(ArgumentError, /overlap/) { layout.encode(encoder, w, x, i, x, 1, 1) }
-          expect_raises(ArgumentError, /route count/) { layout.encode(encoder, w, x, i, y, 1025, 1) }
+          expect_raises(ArgumentError, /route count/) { layout.encode(encoder, w, x, i, y, 1537, 1) }
         end
         output.read(7).should eq(Array(Float32).new(7, -12345.0_f32))
       end
