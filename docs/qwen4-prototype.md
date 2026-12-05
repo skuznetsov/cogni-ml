@@ -1408,6 +1408,44 @@ reproduced the previous build's six continuation IDs after 641 tokens
 and seven IDs across the sparse QSA boundary after 2,050 tokens, in
 both greedy and native MTP.
 
+### Paired target decode stage profile
+
+A Release probe built against `1026118a` measured resident target decode
+on the 64 GiB M2 Max with UD-IQ4_XS and FP32 KV. The later W64 gate/up
+tile applies only to wide prefill. W1 used the same Q6_K GPU top-1 head
+as W2. Each sample replayed its prefix. W2 generated a real native MTP
+candidate before timing target verification. Each instrumented target
+step used one command buffer and one timestamped encoder per measured
+pass.
+
+There were eight adjacent W1/W2 pairs at position 127 and four at
+position 1,536 on the Crystal code fixture, with both ABBA and BAAB
+orders. The columns show arm medians and medians of the adjacent-pair
+differences, in milliseconds.
+
+| Time | W1 at 127 | W2 at 127 | Paired delta | W1 at 1,536 | W2 at 1,536 | Paired delta |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Target wall | 30.14 | 37.81 | 7.89 | 33.55 | 42.50 | 7.97 |
+| Command buffer GPU | 26.56 | 34.52 | 8.27 | 27.85 | 36.23 | 8.86 |
+| MoE total | 8.67 | 11.16 | 2.60 | 8.85 | 11.24 | 2.54 |
+| Routed gate, up, SwiGLU and down | 4.04 | 6.36 | 2.34 | 4.14 | 6.41 | 2.33 |
+| mHC | 6.08 | 8.44 | 2.47 | 6.15 | 8.43 | 2.41 |
+| GDN including projections | 4.04 | 5.86 | 1.84 | 4.08 | 5.82 | 1.79 |
+| QSA including projections | 3.78 | 4.37 | 0.63 | 5.08 | 6.36 | 1.30 |
+| Q6_K top-1 head | 1.28 | 1.99 | 0.72 | 1.28 | 1.99 | 0.70 |
+
+The routed Q4_K down projection alone added 1.32 and 1.33 ms in the
+two contexts. The mHC aggregate needs a projection-level breakdown
+before it can identify a kernel to change. The scored draft step took
+2.42 and 2.59 ms outside the target timer. These instrumented samples
+describe target verification cost. End-to-end MTP speed depends on
+acceptance and the full generation loop.
+
+All samples replayed the same candidate and target IDs within each
+fixture. W1 and W2 agreed on the first target output at both positions.
+The ordinary full-logits W1 path plus CPU argmax reproduced that ID
+in a separate calibration at each position.
+
 ### Batched native MTP draft
 
 The single MTP block encodes one command buffer per prefill chunk. Each
