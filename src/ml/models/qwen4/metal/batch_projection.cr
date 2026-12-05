@@ -21,6 +21,8 @@ require "./expert_projection"
                        {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/batch_matrix_blocked.metal") }}
       private MATRIX_TILE = 32
       private BLOCKED_MATRIX_CHANNELS = 64
+      private WIDE_MATRIX_TILE_TOKENS = 64
+      private WIDE_MATRIX_BATCH_TOKENS = 2048
       private BLOCKED_PARTIAL_MIN_TOKENS = 384
       private Q8_VECTOR_MAX_TOKENS = 15
       private Q8_VECTOR_OUTPUTS_PER_GROUP = 16
@@ -35,16 +37,19 @@ require "./expert_projection"
         tile_rows = OUTPUTS_PER_GROUP
         tile_tokens = TOKENS_PER_GROUP
         full_tiles = tokens % MATRIX_TILE == 0
+        wide_rows = tokens == WIDE_MATRIX_BATCH_TOKENS && in_dim >= 256 &&
+                    out_dim % BLOCKED_MATRIX_CHANNELS == 0 &&
+                    ML::Metal::Device.instance.max_threads_per_threadgroup >= 2 * THREADS_PER_GROUP
         blocked_kernel = if (full_tiles || tokens >= BLOCKED_PARTIAL_MIN_TOKENS) && in_dim % MATRIX_TILE == 0
                            if out_dim % BLOCKED_MATRIX_CHANNELS == 0
-                             blocked_matrix_kernel(type)
+                             blocked_matrix_kernel(type, wide_rows)
                            elsif full_tiles && type.q8_0? && in_dim == 8192 && out_dim == 260
                              "qwen4_q8_blocked_w64_mhc_down_fp32"
                            end
                          end
         kernel_name = if blocked_kernel
                         tile_rows = BLOCKED_MATRIX_CHANNELS
-                        tile_tokens = MATRIX_TILE
+                        tile_tokens = wide_rows ? WIDE_MATRIX_TILE_TOKENS : MATRIX_TILE
                         blocked_kernel
                       elsif tokens >= 16 && out_dim > 1 && in_dim % MATRIX_TILE == 0 && matrix_type?(type)
                         tile_rows = tile_tokens = MATRIX_TILE
@@ -102,9 +107,15 @@ require "./expert_projection"
                                 weights : ExpertProjection::View, input : ExpertProjection::View,
                                 output : ExpertProjection::View, in_dim : Int32, out_dim : Int32, tokens : Int32,
                                 tile_rows : Int32, tile_tokens : Int32, weight_bytes : Int64, *, blocked : Bool) : Nil
+        threads = tile_tokens == WIDE_MATRIX_TILE_TOKENS ? 2 * THREADS_PER_GROUP : THREADS_PER_GROUP
         pipeline = ML::Metal::PipelineCache.get_or_compile(kernel_name, SOURCE)
+        if threads > THREADS_PER_GROUP && pipeline.max_total_threads_per_threadgroup < threads
+          pipeline = ML::Metal::PipelineCache.get_or_compile(blocked_matrix_kernel(type, false).not_nil!, SOURCE)
+          threads = THREADS_PER_GROUP
+          tile_tokens = MATRIX_TILE
+        end
         unless pipeline.thread_execution_width == SIMD_WIDTH &&
-               pipeline.max_total_threads_per_threadgroup >= THREADS_PER_GROUP
+               pipeline.max_total_threads_per_threadgroup >= threads
           raise "Unsupported Metal SIMD layout for Qwen4 batch projection"
         end
 
@@ -122,18 +133,21 @@ require "./expert_projection"
         encoder.dispatch_threadgroups(
           {(out_dim - 1) // tile_rows + 1,
            (tokens - 1) // tile_tokens + 1, 1},
-          {THREADS_PER_GROUP, 1, 1}
+          {threads, 1, 1}
         )
       end
 
-      private def self.blocked_matrix_kernel(type : TensorType) : String?
-        case type
-        when .f32?  then "qwen4_f32_blocked_w64_fp32"
-        when .bf16? then "qwen4_bf16_blocked_w64_fp32"
-        when .q8_0? then "qwen4_q8_blocked_w64_fp32"
-        when .q5_k? then "qwen4_q5k_blocked_w64_fp32"
-        when .q6_k? then "qwen4_q6k_blocked_w64_fp32"
-        end
+      private def self.blocked_matrix_kernel(type : TensorType, wide_rows : Bool) : String?
+        format = case type
+                 when .f32?  then "f32"
+                 when .bf16? then "bf16"
+                 when .q8_0? then "q8"
+                 when .q5_k? then "q5k"
+                 when .q6_k? then "q6k"
+                 end
+        return unless format
+        suffix = wide_rows ? "m64_fp32" : "fp32"
+        "qwen4_#{format}_blocked_w64_#{suffix}"
       end
 
       private def self.matrix_type?(type : TensorType) : Bool

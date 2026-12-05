@@ -56,9 +56,9 @@ static inline void qwen4_blocked_decode(
     }
 }
 
-// 64-channel by 32-token tiles. Each SIMD group accumulates 32 channels
+// 64-channel tiles with 32 or 64 tokens. Each SIMD group accumulates 32 channels
 // over 16 tokens, using K32 stages laid out as contiguous 8x8 fragments.
-template<Qwen4BlockedMatrixFormat Format, bool Tail = false>
+template<Qwen4BlockedMatrixFormat Format, bool Tail = false, uint Rows = 32>
 kernel void qwen4_dense_blocked_w64_fp32(
     device const uchar* weights [[buffer(0)]],
     device const float* input [[buffer(1)]],
@@ -70,7 +70,8 @@ kernel void qwen4_dense_blocked_w64_fp32(
     uint simd [[simdgroup_index_in_threadgroup]])
 {
     constexpr uint channels = 64;
-    constexpr uint rows = 32;
+    constexpr uint rows = Rows;
+    constexpr uint row_fragments = rows / 8u;
     constexpr uint step = 32;
     constexpr uint matrix_dim = 8;
     constexpr uint fragment_elements = matrix_dim * matrix_dim;
@@ -81,7 +82,8 @@ kernel void qwen4_dense_blocked_w64_fp32(
 
     const uint first_channel = group.x * channels;
     const uint first_row = group.y * rows;
-    const uint weight_row = tid / 2u;
+    const bool loads_weight = rows == 32u || tid < 128u;
+    const uint weight_row = (rows == 32u ? tid : (tid & 127u)) / 2u;
     const uint weight_k = tid % 2u * 16u;
     const uint input_row = tid / 4u;
     const uint input_k = tid % 4u * matrix_dim;
@@ -101,7 +103,7 @@ kernel void qwen4_dense_blocked_w64_fp32(
         + (weight_k / matrix_dim * 8u + weight_row / matrix_dim) * fragment_elements
         + weight_row % matrix_dim;
     threadgroup float* input_stage = input_tiles
-        + (input_k / matrix_dim * 4u + input_row / matrix_dim) * fragment_elements
+        + (input_k / matrix_dim * row_fragments + input_row / matrix_dim) * fragment_elements
         + input_row % matrix_dim * matrix_dim;
 
     simdgroup_float8x8 acc[8];
@@ -113,7 +115,7 @@ kernel void qwen4_dense_blocked_w64_fp32(
     for (uint k = 0; k < in_dim; k += step) {
         // Decode 16 adjacent weights before reusing the operand scratch.
         float4 decoded[4];
-        if (valid_channel) {
+        if (loads_weight && valid_channel) {
             qwen4_blocked_decode<Format>(weight_data, k, weight_k, decoded);
         } else {
             #pragma unroll
@@ -124,12 +126,14 @@ kernel void qwen4_dense_blocked_w64_fp32(
         const float4 right = float4(activations[1]);
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        #pragma unroll
-        for (uint v = 0; v < 4u; ++v) {
+        if (loads_weight) {
             #pragma unroll
-            for (uint lane = 0; lane < 4u; ++lane) {
-                weight_stage[(v / 2u) * 8u * fragment_elements + (v % 2u * 4u + lane) * matrix_dim] =
-                    decoded[v][lane];
+            for (uint v = 0; v < 4u; ++v) {
+                #pragma unroll
+                for (uint lane = 0; lane < 4u; ++lane) {
+                    weight_stage[(v / 2u) * 8u * fragment_elements + (v % 2u * 4u + lane) * matrix_dim] =
+                        decoded[v][lane];
+                }
             }
         }
         *reinterpret_cast<threadgroup packed_float4*>(input_stage) = packed_float4(left);
@@ -142,7 +146,7 @@ kernel void qwen4_dense_blocked_w64_fp32(
             const threadgroup float* weight_source = weight_tiles
                 + (part * 8u + channel_base / matrix_dim) * fragment_elements;
             const threadgroup float* input_source = input_tiles
-                + (part * 4u + row_base / matrix_dim) * fragment_elements;
+                + (part * row_fragments + row_base / matrix_dim) * fragment_elements;
             simdgroup_barrier(mem_flags::mem_none);
             #pragma unroll
             for (uint i = 0; i < 4u; ++i) {
@@ -164,7 +168,7 @@ kernel void qwen4_dense_blocked_w64_fp32(
     if (Tail && first_channel + channels > out_dim) {
         // Reuse the weight tile for the masked write after every SIMD group
         // has finished consuming the last K fragment.
-        static_assert(rows <= step, "Qwen4 blocked matrix tail scratch");
+        static_assert(!Tail || rows <= step, "Qwen4 blocked matrix tail scratch");
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for (uint i = 0; i < 8u; ++i) {
@@ -204,3 +208,18 @@ qwen4_dense_blocked_w64_fp32<Qwen4BlockedF32>;
 
 template [[host_name("qwen4_q8_blocked_w64_mhc_down_fp32")]] kernel Qwen4BlockedMatrixKernel
 qwen4_dense_blocked_w64_fp32<Qwen4BlockedQ8, true>;
+
+template [[host_name("qwen4_f32_blocked_w64_m64_fp32")]] kernel Qwen4BlockedMatrixKernel
+qwen4_dense_blocked_w64_fp32<Qwen4BlockedF32, false, 64>;
+
+template [[host_name("qwen4_bf16_blocked_w64_m64_fp32")]] kernel Qwen4BlockedMatrixKernel
+qwen4_dense_blocked_w64_fp32<Qwen4BlockedBF16, false, 64>;
+
+template [[host_name("qwen4_q8_blocked_w64_m64_fp32")]] kernel Qwen4BlockedMatrixKernel
+qwen4_dense_blocked_w64_fp32<Qwen4BlockedQ8, false, 64>;
+
+template [[host_name("qwen4_q5k_blocked_w64_m64_fp32")]] kernel Qwen4BlockedMatrixKernel
+qwen4_dense_blocked_w64_fp32<Qwen4BlockedQ5K, false, 64>;
+
+template [[host_name("qwen4_q6k_blocked_w64_m64_fp32")]] kernel Qwen4BlockedMatrixKernel
+qwen4_dense_blocked_w64_fp32<Qwen4BlockedQ6K, false, 64>;

@@ -2688,3 +2688,46 @@ stays out of the decoder.
 
 See `build/qwen4-q5k-token-share/real-weight-validation.log` and
 `build/qwen4-q5k-token-share/results/q5k-share-20261205-135539/`.
+
+### Wider FP32 dense tiles for W2048
+
+At width 2,048, aligned F32, BF16, Q8_0, Q5_K and Q6_K projections
+can dispatch 64-channel by 64-token tiles. Two sets of four SIMD
+groups share the decoded K32 weight tile. Each group keeps the
+same 32-channel by 16-token accumulator layout and reduction order
+as the 32-token tile. The 64-token tile uses 16 KiB of static
+threadgroup scratch and requires 256 threads. Unaligned output
+channels, shorter batches and devices that cannot run the larger
+group use the existing tile. Both versions use the same graph
+workspace.
+
+Release ABBA/BAAB on the 64 GiB M2 Max used one open resident graph
+per fixture with UD-IQ4_XS. Both arms processed one warm W2048 chunk.
+All eight complete final logit buffers per fixture matched bitwise.
+
+| W2048 fixture | 32-token tile wall | 64-token tile wall | Wall throughput | Matched wall savings |
+| --- | ---: | ---: | ---: | ---: |
+| Crystal source | 2,201.01 ms | 2,166.81 ms | 930.5 to 945.2 tok/s | 28–43 ms |
+| Repeated prose | 2,209.94 ms | 2,141.75 ms | 926.7 to 956.2 tok/s | 35–95 ms |
+
+In the Crystal timestamp trace the GDN input projections fell from
+440.8 to 409.7 ms and mHC from 310.2 to 302.6 ms. A prototype that
+wrote operand scratch before the previous K iteration finished
+reading it failed repeatability. The integrated kernel keeps the
+barrier before those writes. A later formulation using a conditional
+initialization of the decoded weights matched logits but regressed
+GPU time by 48–55 ms in its four Crystal pairs. The timings above
+apply to the final implementation.
+
+See `build/qwen4-moe-m64/dense-production-else.log`,
+`build/qwen4-moe-m64/dense-final-holdout.log` and
+`build/qwen4-moe-m64/stages_dense_production.log`.
+
+All 54 Release Qwen4 specs passed with Metal API and GPU Validation.
+The guarded dense-projection spec exercises width 2,048 and K512
+for all five formats. Under both validators the Release CLI matched
+the reference input IDs, continuation IDs and continuation bytes
+with greedy and MTP, on both the 2,048-token source prompt and
+the 2,050-token prompt crossing the sparse QSA boundary.
+See `build/qwen4-moe-m64/dense-specs-validation.log` and
+`build/qwen4-moe-m64/dense-cli-validation.log`.
