@@ -200,3 +200,93 @@ kernel void qwen4_dense_batch_projection_q8_nr4(
             break;
     }
 }
+
+// For the narrow mHC down/inject shape, assign four SIMD groups to
+// disjoint K ranges instead of computing sixteen output rows per group.
+// The extra groups and shorter dot products trade one barrier for more
+// parallel work. The partition merge changes the FP32 addition order.
+constant uint QWEN4_MHC_DOWN_INPUTS = 8192u;
+constant uint QWEN4_MHC_DOWN_OUTPUTS = 260u;
+constant uint QWEN4_MHC_DOWN_ROWS_PER_GROUP = 4u;
+constant uint QWEN4_MHC_DOWN_PARTITIONS = 4u;
+
+template <uint Tokens>
+inline void qwen4_mhc_down_partitions(
+    device const Qwen4Q8Block* weights,
+    device const float* input,
+    device float* output,
+    threadgroup float* partial,
+    uint first_row,
+    uint lane,
+    uint part)
+{
+    constexpr uint k = QWEN4_MHC_DOWN_INPUTS;
+    constexpr uint n = QWEN4_MHC_DOWN_OUTPUTS;
+    constexpr uint blocks = k / QWEN4_Q8_BLOCK;
+    constexpr uint rows = QWEN4_MHC_DOWN_ROWS_PER_GROUP;
+    constexpr uint parts = QWEN4_MHC_DOWN_PARTITIONS;
+    constexpr uint blocks_per_part = blocks / parts;
+
+    float accum[rows][Tokens] = {};
+    const uint lane_block = lane / 8u;
+    const uint lane_col = (lane % 8u) * 4u;
+    const uint first_block = part * blocks_per_part;
+    const uint last = first_block + blocks_per_part;
+    for (uint block = first_block + lane_block; block < last; block += 4u) {
+        const uint col = block * QWEN4_Q8_BLOCK + lane_col;
+        const float4 x0 = float4(*(device const packed_float4*)(input + col));
+        const float4 x1 = Tokens == 2u ? float4(*(device const packed_float4*)(input + k + col)) : float4(0.0f);
+        #pragma clang loop unroll(full)
+        for (uint row = 0u; row < rows; ++row) {
+            const device Qwen4Q8Block &w = weights[(first_row + row) * blocks + block];
+            const float4 values = float4((char4)*(device const packed_char4*)(w.qs + lane_col)) * float(w.d);
+            accum[row][0] += dot(x0, values);
+            if (Tokens == 2u) accum[row][1] += dot(x1, values);
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint row = 0u; row < rows; ++row) {
+        #pragma clang loop unroll(full)
+        for (uint slot = 0u; slot < Tokens; ++slot) {
+            const float sum = simd_sum(accum[row][slot]);
+            if (lane == 0u) {
+                partial[(row * Tokens + slot) * parts + part] = sum;
+            }
+        }
+    }
+    // Each SIMD group contributes one partial per output and token.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (part == 0u && lane < rows * Tokens) {
+        float sum = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint p = 0u; p < parts; ++p) {
+            sum += partial[lane * parts + p];
+        }
+        output[(lane % Tokens) * n + first_row + lane / Tokens] = sum;
+    }
+}
+
+kernel void qwen4_mhc_down_split(
+    device const Qwen4Q8Block* weights [[buffer(0)]],
+    device const float* input [[buffer(1)]],
+    device float* output [[buffer(2)]],
+    constant uint& in_dim [[buffer(3)]],
+    constant uint& out_dim [[buffer(4)]],
+    constant uint& tokens [[buffer(5)]],
+    uint group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort part [[simdgroup_index_in_threadgroup]])
+{
+    constexpr uint rows = QWEN4_MHC_DOWN_ROWS_PER_GROUP;
+    constexpr uint parts = QWEN4_MHC_DOWN_PARTITIONS;
+    threadgroup float partial[rows * 2u * parts];
+    const uint first_row = group * rows;
+    if (in_dim != QWEN4_MHC_DOWN_INPUTS || out_dim != QWEN4_MHC_DOWN_OUTPUTS ||
+        first_row >= out_dim) return;
+
+    if (tokens == 1u) {
+        qwen4_mhc_down_partitions<1>(weights, input, output, partial, first_row, lane, part);
+    } else if (tokens == 2u) {
+        qwen4_mhc_down_partitions<2>(weights, input, output, partial, first_row, lane, part);
+    }
+}

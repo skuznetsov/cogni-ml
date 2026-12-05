@@ -34,6 +34,8 @@ require "./expert_projection"
         kernel_name = if tokens >= 16 && out_dim > 1 && in_dim % MATRIX_TILE == 0 && matrix_type?(type)
                         tile_rows = tile_tokens = MATRIX_TILE
                         "qwen4_dense_matrix_projection"
+                      elsif type.q8_0? && tokens <= 2 && in_dim == 8192 && out_dim == 260
+                        "qwen4_mhc_down_split"
                       elsif type.q8_0? && tokens <= Q8_VECTOR_MAX_TOKENS
                         tile_rows = Q8_VECTOR_OUTPUTS_PER_GROUP
                         "qwen4_dense_batch_projection_q8_nr4"

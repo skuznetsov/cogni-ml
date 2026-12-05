@@ -1509,6 +1509,56 @@ first output, with resident weights and fast prefill. All 51 Qwen4
 spec examples passed with Metal API and GPU Validation, including a
 35-output projection that exercises a partial output group.
 
+### Partitioned Q8_0 mHC down/inject for decode
+
+The narrow Q8_0 projection for 8,192 inputs and 260 outputs divides
+each four-row dot product across four SIMD groups for one or two token
+rows. The groups read disjoint 64-block ranges and merge their sums
+after one threadgroup barrier. The launch grows from 17 to 65
+threadgroups and each lane's block loop drops from 64 to 16
+iterations. Other shapes and wider prefill use their existing dispatch.
+
+A resident Release replay after a 1,408-token Crystal prefix compared
+the stock dispatch with the former kernel on the same 64 GiB M2 Max.
+It used 56 matched positions per width, after discarding eight warm-up
+positions, and reversed the arms on a second replay.
+
+| Target step | Former median (ms) | Partitioned median (ms) | Median paired savings (ms) |
+| --- | ---: | ---: | ---: |
+| Greedy, one token | 28.89 | 26.53 | 2.25 |
+| Verify, two tokens | 35.77 | 33.14 | 2.53 |
+
+Every one of the seven paired block medians improved at both widths.
+Increasing threadgroup count alone with identical arithmetic made
+verify-2 slower by 0.96 ms, and a two-row, two-SIMD tile recovered 1.14 ms.
+Those controls used the same replay protocol with their own baselines.
+
+Partitioning changes FP32 accumulation order. Full-reference argmax
+agreed for all 236 scored positions across one- and two-token runs on
+Crystal code and prose. The largest absolute full-logit difference
+was 7.63e-5, and the highest fixture-level RMS error was 1.77e-6.
+The maximum absolute change in mean teacher-forced NLL was
+3.3e-7 nat/token. The fixed-shape Float64 oracle covers both optimized
+widths and the three-token fallback with offset buffers and canaries.
+All 51 Qwen4 specifications passed under Metal API and GPU Validation.
+
+| Resident generation panel | Former (tok/s) | Partitioned (tok/s) |
+| --- | ---: | ---: |
+| Crystal code, greedy | 36.76 | 39.26 |
+| Crystal code, MTP | 48.36 | 52.00 |
+| Prose, greedy | 38.77 | 40.87 |
+| Prose, MTP | 48.70 | 50.39 |
+
+The panel used 1,536 Crystal prompt tokens and 88 prose prompt tokens
+with the same mixed-half prefill. Four runs per arm for each prompt
+and decode mode measured the 47 tokens after the first output. All 48
+outputs matched in every run. One of four adjacent MTP prose pairs
+favored the former kernel. The panel ran before selecting the final
+dispatch, with the same partition arithmetic. With the stock dispatch
+and both Metal validation layers enabled, resident greedy and MTP also
+matched the prior seven-token digest after the 2,050-token prompt,
+through target position 2,055.
+
 ### Batched native MTP draft
 
 The single MTP block encodes one command buffer per prefill chunk. Each
