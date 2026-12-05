@@ -2077,6 +2077,26 @@ wall time to first output grew from 2,151 to 2,178 ms. All 16
 continuation IDs and complete FP32 logits agreed. The resident
 path keeps the prior Q4_K down layout.
 
+### Fused mHC residual and normalization probe
+
+A Release probe combined the attention residual update and the following
+mHC RMSNorm in one Metal kernel. The kernel still wrote the residual for
+the FFN combine, and kept the existing 2,048-wide reduction order.
+An isolated check at widths 1, 2, 32, 128, and 512 matched both FP32
+outputs bitwise for two activation scales. At width 512 the isolated
+median fell from 361 to 258 µs at the smaller scale.
+
+A same-process resident fast-prefill panel on the 64 GiB M2 Max used the
+1,536-token Crystal fixture, one warm-up per arm, and four measured pairs.
+Median prefill GPU time was 2,114.8 vs 2,112.9 ms. Median time to first
+output was 2,150.7 vs 2,152.8 ms, with one pair favoring fusion. All
+16 continuation IDs and their FP32 logit digest agreed. A separate MTP
+panel with 64 outputs each on the Crystal and 88-token prose fixtures
+matched every output ID. Crystal decode took 1,003.7 vs 1,028.4 ms by
+arm median, with all four pairs slower for the candidate. Prose decode
+took 1,086.0 vs 1,063.4 ms, with two pairs each way. These panels keep
+the existing separate residual and normalization kernels.
+
 ### Windowed width 128
 
 An opt-in `--prefill-batch 128` uses the existing windowed arena, whose
