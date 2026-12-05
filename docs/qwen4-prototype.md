@@ -1313,6 +1313,53 @@ absolute error was 2.90e-5. The interleaved candidate passed the same
 fixture with validation disabled, and produced a NaN at width 2 on the
 same three-block input with GPU Validation enabled.
 
+### 64-channel routed Q4_K down projection
+
+Resident fast prefill uses a 64-output, 32-route tile for the Q4_K down
+projection on pipelines that support a 256-thread group with SIMD width
+32. It reuses one half-precision activation fragment across four
+output fragments, decodes Q4_K in four-byte vectors and keeps FP32
+matrix accumulators in registers across input tiles. Static threadgroup
+memory is 14 KiB. The 8-output pipeline remains available for smaller
+supported threadgroups. The change uses the existing 32-route descriptors.
+
+A same-process Release comparison on the 64 GiB M2 Max with
+UD-IQ4_XS switched only the down projection. Each arm had two warm
+samples in A/B/B/A or B/A/A/B order on the same Crystal code prompt.
+Host prefill time includes PLE reads and excludes model loading, the
+warm-up, and the four continuation IDs generated after each sample.
+
+| Prompt tokens | 8-output median (ms) | 64-output median (ms) | 8 / 64 output (tok/s) |
+| ---: | ---: | ---: | ---: |
+| 512 | 1,476.7 | 1,244.5 | 346.7 / 411.4 |
+| 641 (512 + 129) | 2,112.5 | 1,866.1 | 303.4 / 343.5 |
+| 1,536 | 4,973.8 | 3,847.8 | 308.8 / 399.2 |
+
+All four logit digests and continuation IDs matched within each prompt.
+On captured width-512 routes from two layers, an isolated comparison
+with synthetic Q4_K weights also matched every output under Metal API
+and GPU Validation, including a 2,051-channel ragged output. All 51
+Qwen4 specs passed with both validation layers enabled.
+With the same validation settings, fast-prefill greedy and MTP matched
+all six generated IDs after the 641-token prompt and all seven IDs
+after the 2,050-token prompt that crosses the QSA sparse boundary.
+The latter IDs also matched the previous fast-prefill build.
+
+The crossover recheck used the 64-output MMA kernel. Direct and MMA
+differed by about 1–2% at width 128 on the Crystal prompt and its tail after
+512 positions. Direct remained faster at width 88 on both Crystal
+positions. The prose width-88 samples overlapped. MMA remained faster
+at width 129 (544.8 vs 786.5 ms on Crystal), so the dispatch threshold
+remains 129. The next-token ID agreed in all seven recheck cases.
+
+A separate A/B/B/A timestamp profile measured a warmed 512-token chunk
+at position 1,536. It timed each stage in its own encoder in a single
+command buffer, with the same prefix and bitwise-identical sampled
+logits in all four runs. Median down time fell from 294.5 to 126.8 ms
+and total GPU time fell from 1,256.7 to 1,088.9 ms. Fused IQ4_XS gate/up
+was the largest remaining stage at 365.6 ms, followed by GDN at
+255.9 ms and QSA at 134.7 ms.
+
 ### Batched native MTP draft
 
 The single MTP block encodes one command buffer per prefill chunk. Each
