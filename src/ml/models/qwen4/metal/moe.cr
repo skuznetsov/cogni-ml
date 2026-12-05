@@ -16,6 +16,12 @@ require "./batch_projection"
 
       private KERNELS = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/moe.metal") }}
       private DENSE_KERNELS = {{ read_file("#{__DIR__}/../../../metal/kernels/shared/gemm_q56k.metal") }}
+      private MMA_TILE_WORDS = 34
+      private MMA_TILE_BYTES = MMA_TILE_WORDS * sizeof(UInt32)
+      private MMA_GRID_BYTES = 3 * sizeof(UInt32)
+      private MMA_ROUTE_TILES = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/moe_mma_route_tiles.metal") }}
+      private MMA_GATE_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/moe_mma_gate_up.metal") }}
+      private MMA_DOWN_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/moe_mma_down.metal") }}
       private MAX_HIDDEN = 2048
       private MAX_INTERMEDIATE = 512
 
@@ -26,7 +32,7 @@ require "./batch_projection"
       @down_projection : ExpertProjection
 
       def initialize(@hidden : Int32, @intermediate : Int32, @shared : Int32,
-                     @experts : Int32, @top_k : Int32, *, @draft : Bool = false)
+                     @experts : Int32, @top_k : Int32, *, @draft : Bool = false, @fast_prefill : Bool = false)
         @up_type = @draft ? TensorType::Q5_K : TensorType::IQ4_XS
         @down_type = @draft ? TensorType::Q5_K : TensorType::Q4_K
         @shared_type = @draft ? TensorType::Q5_K : TensorType::Q8_0
@@ -39,7 +45,7 @@ require "./batch_projection"
         @down_projection = ExpertProjection.new(@intermediate, @hidden, @experts, type: @down_type)
       end
 
-      def self.from_gguf(gguf : GGUFFile, *, draft : Bool = false) : self
+      def self.from_gguf(gguf : GGUFFile, *, draft : Bool = false, fast_prefill : Bool = false) : self
         unless gguf.get_string("general.architecture") == "qwen4exp"
           raise ArgumentError.new("Expected a qwen4exp MoE backbone")
         end
@@ -56,7 +62,7 @@ require "./batch_projection"
           end
           value.to_i32
         end
-        new(*dimensions, draft: draft)
+        new(*dimensions, draft: draft, fast_prefill: fast_prefill)
       end
 
       # Validate the layer's tensor headers and file extents before
@@ -197,18 +203,24 @@ require "./batch_projection"
           encode_router(encoder, weights.router, input, logits, Route.new(ids, probabilities), tokens)
         end
         active_experts = compact_route ? compact_count : nil
-        @up_projection.encode(encoder, weights.gate, input, ids, gate, tokens, @top_k, compact_experts: active_experts)
-        @up_projection.encode(encoder, weights.up, input, ids, up, tokens, @top_k, compact_experts: active_experts)
-        encode_swiglu(encoder, gate, up, tokens * @top_k * @intermediate)
-        if groups = compact_groups
-          @down_projection.encode_grouped(encoder, weights.down, gate, ids, groups, down, tokens, @top_k,
-            compact_group_count, compact_experts: active_experts.not_nil!)
-        elsif compact_route.nil? && @down_type.q4_k? && tokens >= ExpertProjection::GROUPED_MIN_TOKENS
-          @down_projection.encode_resident_grouped(encoder, weights.down, gate, ids,
-            groups_view, grid_view, down, tokens, @top_k)
+        if mma_prefill?(tokens) && compact_route.nil?
+          encode_mma_route_tiles(encoder, ids, groups_view, grid_view, tokens * @top_k)
+          encode_mma_gate(encoder, weights, input, groups_view, grid_view, gate, tokens)
+          encode_mma_down(encoder, weights, gate, groups_view, grid_view, down, tokens)
         else
-          @down_projection.encode(encoder, weights.down, gate, ids, down, tokens, @top_k,
-            input_per_route: true, compact_experts: active_experts)
+          @up_projection.encode(encoder, weights.gate, input, ids, gate, tokens, @top_k, compact_experts: active_experts)
+          @up_projection.encode(encoder, weights.up, input, ids, up, tokens, @top_k, compact_experts: active_experts)
+          encode_swiglu(encoder, gate, up, tokens * @top_k * @intermediate)
+          if groups = compact_groups
+            @down_projection.encode_grouped(encoder, weights.down, gate, ids, groups, down, tokens, @top_k,
+              compact_group_count, compact_experts: active_experts.not_nil!)
+          elsif compact_route.nil? && @down_type.q4_k? && tokens >= ExpertProjection::GROUPED_MIN_TOKENS
+            @down_projection.encode_resident_grouped(encoder, weights.down, gate, ids,
+              groups_view, grid_view, down, tokens, @top_k)
+          else
+            @down_projection.encode(encoder, weights.down, gate, ids, down, tokens, @top_k,
+              input_per_route: true, compact_experts: active_experts)
+          end
         end
 
         encode_dense(encoder, TensorType::F32, weights.shared_router, input, shared_logit, @hidden, 1, tokens)
@@ -242,11 +254,72 @@ require "./batch_projection"
           raise ArgumentError.new("Qwen4 MoE token count is outside the workspace bounds")
         end
         routes = tokens * @top_k
+        group_words = mma_prefill?(tokens) ? MMA_TILE_WORDS : EXPERT_GROUP_DESCRIPTOR_WORDS
+        grid_words = mma_prefill?(tokens) ? 6 : 3
         {tokens * @experts, routes, routes, routes * @intermediate, routes * @intermediate,
          routes * @hidden, tokens, tokens * @shared, tokens * @shared, tokens * @hidden,
-         routes * EXPERT_GROUP_DESCRIPTOR_WORDS, 3}.map do |elements|
+         routes * group_words, grid_words}.map do |elements|
           elements.to_i64 * sizeof(Float32)
         end
+      end
+
+      private def mma_prefill?(tokens : Int32) : Bool
+        @fast_prefill && !@draft && tokens == BatchProjection::MAX_TOKENS
+      end
+
+      private def encode_mma_route_tiles(encoder, ids, groups, grid, routes)
+        ids.validate!(routes.to_i64 * sizeof(UInt32), "wide route IDs")
+        groups.validate!(routes.to_i64 * MMA_TILE_BYTES, "wide expert tiles")
+        grid.validate!(2 * MMA_GRID_BYTES, "wide route indirect grids")
+        pipeline = ML::Metal::PipelineCache.get_or_compile("qwen4_moe_mma_route_tiles", MMA_ROUTE_TILES)
+        unless pipeline.max_total_threads_per_threadgroup >= ExpertProjection::MAX_EXPERTS
+          raise "Unsupported Metal expert tile group size"
+        end
+        encoder.set_pipeline(pipeline)
+        encoder.set_buffer(ids.buffer, 0, offset: ids.offset, length: routes.to_i64 * sizeof(UInt32))
+        encoder.set_buffer(groups.buffer, 1, ML::Metal::BufferAccess::Write,
+          offset: groups.offset, length: routes.to_i64 * MMA_TILE_BYTES)
+        encoder.set_buffer(grid.buffer, 2, ML::Metal::BufferAccess::Write,
+          offset: grid.offset, length: 2 * MMA_GRID_BYTES)
+        params = StaticArray[routes.to_u32, ((@intermediate + 15) // 16).to_u32,
+                             ((@hidden + 7) // 8).to_u32, 0_u32]
+        encoder.set_bytes(params.to_unsafe.as(Void*), sizeof(StaticArray(UInt32, 4)), 3)
+        encoder.dispatch_threadgroups({1, 1, 1}, {ExpertProjection::MAX_EXPERTS, 1, 1})
+      end
+
+      private def encode_mma_gate(encoder, weights, input, groups, grid, gate, tokens)
+        pipeline = ML::Metal::PipelineCache.get_or_compile("qwen4_moe_mma_iq4xs_gate_up", MMA_GATE_SOURCE)
+        raise "Unsupported wide gate SIMD layout" unless pipeline.thread_execution_width == 32 &&
+                                                         pipeline.max_total_threads_per_threadgroup >= 128
+        routes = tokens * @top_k
+        encoder.set_pipeline(pipeline)
+        encoder.set_buffer(weights.gate.buffer, 0, offset: weights.gate.offset, length: @up_projection.weight_bytes)
+        encoder.set_buffer(weights.up.buffer, 1, offset: weights.up.offset, length: @up_projection.weight_bytes)
+        encoder.set_buffer(input.buffer, 2, offset: input.offset, length: tokens.to_i64 * @hidden * sizeof(Float32))
+        encoder.set_buffer(groups.buffer, 3, offset: groups.offset, length: routes.to_i64 * MMA_TILE_BYTES)
+        encoder.set_buffer(gate.buffer, 4, ML::Metal::BufferAccess::Write,
+          offset: gate.offset, length: routes.to_i64 * @intermediate * sizeof(Float32))
+        params = StaticArray[(@hidden // 256).to_u32, @hidden.to_u32, @intermediate.to_u32, @experts.to_u32,
+                             @top_k.to_u32]
+        encoder.set_bytes(params.to_unsafe.as(Void*), sizeof(StaticArray(UInt32, 5)), 5)
+        encoder.dispatch_threadgroups_indirect(grid.buffer, grid.offset, {128, 1, 1})
+      end
+
+      private def encode_mma_down(encoder, weights, gate, groups, grid, down, tokens)
+        pipeline = ML::Metal::PipelineCache.get_or_compile("qwen4_moe_mma_q4k_down", MMA_DOWN_SOURCE)
+        raise "Unsupported wide down SIMD layout" unless pipeline.thread_execution_width == 32 &&
+                                                         pipeline.max_total_threads_per_threadgroup >= 128
+        routes = tokens * @top_k
+        encoder.set_pipeline(pipeline)
+        encoder.set_buffer(weights.down.buffer, 0, offset: weights.down.offset, length: @down_projection.weight_bytes)
+        encoder.set_buffer(gate.buffer, 1, offset: gate.offset,
+          length: routes.to_i64 * @intermediate * sizeof(Float32))
+        encoder.set_buffer(groups.buffer, 2, offset: groups.offset, length: routes.to_i64 * MMA_TILE_BYTES)
+        encoder.set_buffer(down.buffer, 3, ML::Metal::BufferAccess::Write,
+          offset: down.offset, length: routes.to_i64 * @hidden * sizeof(Float32))
+        params = StaticArray[(@intermediate // 256).to_u32, @hidden.to_u32, @experts.to_u32, routes.to_u32]
+        encoder.set_bytes(params.to_unsafe.as(Void*), sizeof(StaticArray(UInt32, 4)), 4)
+        encoder.dispatch_threadgroups_indirect(grid.buffer, grid.offset + MMA_GRID_BYTES, {128, 1, 1})
       end
 
       private def tensor!(gguf : GGUFFile, layer : Int32, name : String, type : TensorType, shape : Tuple) : TensorInfo

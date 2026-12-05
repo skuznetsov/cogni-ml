@@ -27,6 +27,11 @@ in place while the CLI is running. On a device with sufficient Metal memory,
 `--metal-graph --resident-weights --prefill-batch 32 --mtp` to the example
 to use native greedy speculative decoding with one proposal per round.
 The windowed prefill configuration is `--metal-graph --prefill-batch 32`.
+For resident greedy prefill, add
+`--metal-graph --resident-weights --prefill-batch 512 --fast-prefill`
+to use mixed-half routed MoE on full 512-token chunks. Partial chunks
+and scalar decode use the existing projections. Mixed-half prefill can
+change continuation IDs. Use of the flag requires ordinary greedy mode.
 
 ## Memory and scope
 
@@ -910,7 +915,45 @@ matched 126 of 128 argmax IDs. The first change was ID 309 to 670 at
 position 31 of the continuation. Switching both projections to FP32
 operands produced the same two argmax changes on the reference prefixes.
 It cut warm command GPU time from 3,112 to 2,083 ms in that paired run.
-The fused MMA paths remain experimental.
+The mixed-half M32 path is available with `--fast-prefill`. It is
+opt-in because the change in projection arithmetic can affect decoding.
+FP32 operands were a diagnostic arm.
+
+### Wide resident MoE quality
+
+The two argmax changes in the fixed-prefix greedy comparison were both
+top-two swaps. The baseline's winner-minus-runner-up logit margins at
+positions 31 (309 vs 670) and 32 (413 vs 554) were 0.02485 and 0.02087.
+The mixed-half margins for the same pairs were -0.05689 and -0.07155,
+and the FP32-operand MMA margins were -0.01204 and -0.01053.
+
+A separate teacher-forced comparison used the first 1,536 tokens of
+`src/ml/models/qwen4/metal/decoder.cr` as a prompt and scored the next
+128 source tokens. Each arm received the same token IDs at every step.
+NLL uses full-vocabulary log-sum-exp in FP64, in nats per token. The
+baseline logit captures matched bitwise across repeats of each test.
+
+| Operands | Mean NLL (source targets) | Mean NLL (baseline greedy targets) | Correct source predictions |
+| --- | ---: | ---: | ---: |
+| Existing projections | 0.377905 | 0.117148 | 110/128 |
+| FP32 MMA | 0.377907 | 0.117458 | 110/128 |
+| Mixed-half MMA | 0.377954 | 0.126160 | 110/128 |
+
+The mixed-half change was +0.000050 nats per source token
+(1.000050× perplexity). The largest absolute change for an individual
+source token was 0.321 nats. This covers one source continuation.
+
+The FP64 expert oracle independently decoded the checkpoint's packed
+weights for layer 12, expert 18, and multiplied them by 33 synthetic
+activation rows. FP32-operand MMA relative L2 error was
+8.18e-7 for gate, 7.99e-7 for up, and 4.10e-7 for down. Single-route
+tails in both the M16 and M32 layouts had errors of the same order.
+The wide MoE spec compares all 512 output rows against repeated
+CPU-checked scalar routes and checks write bounds.
+
+With Metal API and shader validation enabled, the public CLI with
+`--fast-prefill` reproduced the sparse-boundary fixture's 2,052 prompt
+IDs, four continuation IDs, and continuation bytes.
 
 ### Batched native MTP draft
 

@@ -58,11 +58,15 @@ require "./mtp/draft"
 
       def initialize(@checkpoint : Checkpoint, @context : Int32, *, resident_weights : Bool = false,
                      metal_graph : Bool = false, staging_pread : Bool = false, @prefill_batch : Int32 = 1,
-                     mtp : Bool = false)
+                     mtp : Bool = false, fast_prefill : Bool = false)
         raise ArgumentError.new("Qwen4 context must be 1..#{MAX_CONTEXT}") unless @context.in?(1..MAX_CONTEXT)
 
         if staging_pread && (!metal_graph || resident_weights)
           raise ArgumentError.new("Qwen4 pread staging requires the windowed Metal graph")
+        end
+
+        if fast_prefill && !(metal_graph && resident_weights && @prefill_batch == MAX_PREFILL_BATCH && !mtp)
+          raise ArgumentError.new("Qwen4 fast prefill requires the resident Metal graph with batch #{MAX_PREFILL_BATCH}")
         end
 
         max_prefill_batch = metal_graph ? Graph.max_prefill_batch(resident_weights, mtp) : 1
@@ -117,7 +121,7 @@ require "./mtp/draft"
         end
         @layers = [] of Recurrent::Block | AttentionLayer
         weights = MappedWeights.new(gguf, @hidden * @streams, @vocab_size,
-          resident: resident_weights, staged: metal_graph && !resident_weights)
+          resident: resident_weights, staged: metal_graph && !resident_weights, fast_prefill: fast_prefill)
         begin
           if metal_graph
             @graph = Graph.new(weights, configs, @context, @hidden, @streams, @rank, @eps, @vocab_size,

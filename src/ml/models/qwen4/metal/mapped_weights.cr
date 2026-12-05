@@ -38,7 +38,8 @@ require "./batch_projection"
       @encoding_owner : String? = nil
 
       # The caller owns the GGUF reader and keeps the checkpoint immutable.
-      def initialize(@gguf : GGUFFile, max_width : Int32, max_outputs : Int32, *, @resident : Bool = false, @staged : Bool = false)
+      def initialize(@gguf : GGUFFile, max_width : Int32, max_outputs : Int32, *, @resident : Bool = false, @staged : Bool = false,
+                     fast_prefill : Bool = false)
         unless max_width > 0 && max_outputs > 0
           raise ArgumentError.new("Invalid Qwen4 projection limits")
         end
@@ -46,7 +47,7 @@ require "./batch_projection"
         raise IO::Error.new("Unable to determine the system page size") unless @page > 0
         @tensors = @gguf.tensors.to_h { |info| {info.name, info} }
         @vectors = {} of String => Array(Float32)
-        @moe = Moe.from_gguf(@gguf)
+        @moe = Moe.from_gguf(@gguf, fast_prefill: fast_prefill)
         @locations = make_locations
         @base, @mapping_bytes = map_file(@gguf.path)
         @input, @output, @workspace = begin
