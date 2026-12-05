@@ -389,7 +389,7 @@ end
     prefix_positions : Array(Int32),
     batch_inputs : Array(Array(Float32)),
     batch_position : Int32,
-    *, rejected_row : Array(Float32)? = nil, cache_only_prefix : Bool = false, kv_f16 : Bool = false,
+    *, rejected_row : Array(Float32)? = nil, cache_only_tail : Int32? = nil, kv_f16 : Bool = false,
   ) : Tuple(Array(Array(Float32)), Array(Array(Float32)))
     block = Qwen4MetalAttention.new(config, 20, kv_f16: kv_f16)
     buffers = [] of ML::MetalBuffer
@@ -403,17 +403,17 @@ end
       # The CPU reference always consumes the entire prefix.
       prefix_inputs.each_with_index do |input, index|
         ML::GGUF::Qwen4::Attention.forward(cpu_weights, config, state, input, prefix_positions[index])
-        unless cache_only_prefix
+        unless cache_only_tail
           scalar_input.write(input)
           qwen4_attention_metal_step(block, metal_weights, scalar_input, scalar_output,
             scalar_workspace, prefix_positions[index])
         end
       end
 
-      if cache_only_prefix
+      if cache_only_tail
         # Start the batched seed inside an unfinished pool and complete it
         # across dispatches. The prefix's other RoPE positions have gaps.
-        scalar_prefix_size = prefix_inputs.size - 2
+        scalar_prefix_size = prefix_inputs.size - cache_only_tail
         prefix_inputs.each_with_index do |input, index|
           break if index >= scalar_prefix_size
           scalar_input.write(input)
@@ -479,6 +479,20 @@ end
         prefix_inputs[0, 10], positions[0, 10], batch, 50, kv_f16: kv_f16)
       qwen4_attention_assert_batch_parity(expected, actual)
 
+      # Two dense pools complete in the same batch before sparse attention.
+      # The first pool begins at a nonconsecutive RoPE position in the prefix.
+      pool_batch = Array(Array(Float32)).new(10) { |row| qwen4_qsa_input(30 + row.to_i32) }
+      pool_expected, pool_actual = qwen4_attention_run_qsa_batch(config, cpu_weights, metal_weights.not_nil!,
+        prefix_inputs[0, 6], positions[0, 6], pool_batch, 50, kv_f16: kv_f16)
+      qwen4_attention_assert_batch_parity(pool_expected, pool_actual)
+
+      # Seed the same two pools without computing their attention output.
+      _, pool_seeded = qwen4_attention_run_qsa_batch(config, cpu_weights, metal_weights.not_nil!,
+        prefix_inputs[0, 6] + pool_batch[0, 8], positions[0, 6] + (50..57).to_a,
+        pool_batch[8..], 58, cache_only_tail: 8, kv_f16: kv_f16)
+      qwen4_attention_assert_batch_parity(pool_expected[8..], pool_seeded)
+      pool_seeded.last.should eq(pool_actual.last)
+
       # Keep both endpoint queries fixed while changing only intervening future
       # K/V rows. Their aligned, high-magnitude projections make a missing
       # causal slot mask observable in row zero; the last row should still
@@ -520,11 +534,11 @@ end
       # Cache-only seeding must produce an identical sparse continuation,
       # including the replacement of a pool completed by a rejected proposal.
       _, seeded = qwen4_attention_run_qsa_batch(config, cpu_weights, metal_weights.not_nil!,
-        sparse_prefix, sparse_positions, short_batch, 51, rejected_row: rejected_row, cache_only_prefix: true, kv_f16: kv_f16)
+        sparse_prefix, sparse_positions, short_batch, 51, rejected_row: rejected_row, cache_only_tail: 2, kv_f16: kv_f16)
       seeded.should eq(clean)
 
       _, seeded_past_cutoff = qwen4_attention_run_qsa_batch(config, cpu_weights, metal_weights.not_nil!,
-        sparse_prefix + [short_batch.first], sparse_positions + [51], short_batch[1..], 52, cache_only_prefix: true, kv_f16: kv_f16)
+        sparse_prefix + [short_batch.first], sparse_positions + [51], short_batch[1..], 52, cache_only_tail: 2, kv_f16: kv_f16)
       seeded_past_cutoff.should eq(clean[1..])
       true
     ensure

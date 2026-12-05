@@ -2612,3 +2612,49 @@ validators. The PLE and MoE cases include width 2,048, and the MoE
 workspace and direct expert projection reject width 2,049. See
 `build/qwen4-w2048/cli-validation.log` and
 `build/qwen4-w2048/specs-validation.log`.
+
+### Batched QSA pool preparation
+
+Dense prefill and cache-only batches prepare newly completed index
+pools in one dispatch when two or more complete. Each threadgroup
+computes one pool. It keeps the original FP32 RMS summation order.
+The first pool reads its start position from the recorded history
+because it can start before the batch at a nonconsecutive RoPE
+position. The later pool starts are inside the contiguous batch.
+The sparse row path still prepares its own pool before scoring.
+
+One W2048 chunk on UD-IQ4_XS completes 512 pools per attention
+layer. Across ten layers the number of pool dispatches drops from
+10,240 to ten. A same-process Release ABBA/BAAB panel used the same
+W2048 Crystal fixture and one warmed graph for both arms. All eight
+final FP32 logit buffers matched bitwise, and the current Metal
+allocation after prefill was identical. The paired wall savings were
+114–281 ms.
+
+| W2048 pool preparation | Median prefill wall | Median GPU command | Wall throughput |
+| --- | ---: | ---: | ---: |
+| Per pool | 2,506.7 ms | 2,476.1 ms | 817.0 tok/s |
+| Batched | 2,327.3 ms | 2,300.0 ms | 880.0 tok/s |
+
+A separate same-process ABBA/BAAB panel compared both changes together.
+On the same fixture, W1536 + W512 with per-pool preparation took a
+median 2,510.6 ms (815.7 tok/s), and W2048 with batched preparation
+took 2,199.0 ms (931.3 tok/s). Each pair saved 310–313 ms. The harness
+asserted ten batch pool dispatches on the W2048 arm and zero on
+the control. All paired final FP32 logits were bitwise identical.
+See `build/qwen4-w2048-pool/combined.log`.
+
+An isolated check under Metal API and GPU Validation compared every
+pooled key bitwise against the two-dispatch reference. Cases included
+513 pools in one dispatch, a partial prefix with a gap in its RoPE
+positions, head widths 1, 128, 257, and 512, and guards around the
+output. The QSA specs exercise dense and cache-only batches completing
+two pools before the next sparse row with both FP32 and FP16 KV.
+All 54 Release Qwen4 specs passed with both validators. The Release
+CLI produced identical continuation IDs and bytes before and after
+batching for both W2048 greedy and W2048 MTP, on the 2,048-token code
+fixture and the 2,050-token sparse-boundary fixture.
+See `build/qwen4-w2048-pool/paired.log`,
+`build/qwen4-w2048-pool/pool_operator.log`,
+`build/qwen4-w2048-pool/specs-validation.log`, and
+`build/qwen4-w2048-pool/cli-validation.log`.

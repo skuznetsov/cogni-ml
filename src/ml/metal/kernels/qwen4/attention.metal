@@ -202,6 +202,67 @@ kernel void qwen4_qsa_pool_norm_rope(
   }
 }
 
+// One threadgroup handles each newly completed pool. Mean components and
+// output pairs are lane-parallel; lane zero keeps the RMS sum in the same
+// serial float order as qwen4_qsa_pool_norm_rope.
+kernel void qwen4_qsa_pool_batch(
+    device const float *index_key_cache [[buffer(0)]],
+    device const float *index_k_norm [[buffer(1)]],
+    device float *pooled_keys [[buffer(2)]],
+    constant uint &first_slot [[buffer(3)]],
+    constant uint &batch_start_slot [[buffer(4)]],
+    constant uint &pool_count [[buffer(5)]],
+    constant uint &index_head_dim [[buffer(6)]],
+    constant uint &compress_ratio [[buffer(7)]],
+    constant uint &rope_dim [[buffer(8)]],
+    constant uint &first_position [[buffer(9)]],
+    constant uint &batch_position [[buffer(10)]],
+    constant float &rope_base [[buffer(11)]],
+    constant float &rms_epsilon [[buffer(12)]],
+    threadgroup float *means [[threadgroup(0)]],
+    uint lane [[thread_index_in_threadgroup]],
+    uint pool_offset [[threadgroup_position_in_grid]]) {
+  if (pool_offset >= pool_count) return;
+  uint pool_first_slot = first_slot + pool_offset * compress_ratio;
+  uint pool_position = pool_offset == 0
+      ? first_position
+      : batch_position + (pool_first_slot - batch_start_slot);
+  const device float *raw_pool = index_key_cache + pool_first_slot * index_head_dim;
+  for (uint dim = lane; dim < index_head_dim; dim += 128) {
+    float sum = 0.0f;
+    for (uint member = 0; member < compress_ratio; ++member) {
+      sum += raw_pool[member * index_head_dim + dim];
+    }
+    means[dim] = sum / float(compress_ratio);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane == 0) {
+    float sum_squares = 0.0f;
+    for (uint dim = 0; dim < index_head_dim; ++dim) {
+      float value = means[dim];
+      sum_squares += value * value;
+    }
+    means[index_head_dim] = rsqrt(sum_squares / float(index_head_dim) + rms_epsilon);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device float *output = pooled_keys + pool_offset * index_head_dim;
+  float inverse_rms = means[index_head_dim];
+  uint rope_half = rope_dim / 2;
+  for (uint dim = lane; dim < rope_half; dim += 128) {
+    uint other = dim + rope_half;
+    float x0 = means[dim] * inverse_rms * index_k_norm[dim];
+    float x1 = means[other] * inverse_rms * index_k_norm[other];
+    float theta = float(pool_position) * qwen4_qsa_rope_frequency(dim, rope_dim, rope_base);
+    float cosine = cos(theta);
+    float sine = sin(theta);
+    output[dim] = x0 * cosine - x1 * sine;
+    output[other] = x0 * sine + x1 * cosine;
+  }
+  for (uint dim = rope_dim + lane; dim < index_head_dim; dim += 128) {
+    output[dim] = means[dim] * inverse_rms * index_k_norm[dim];
+  }
+}
+
 kernel void qwen4_qsa_score_pools(
     device const float *index_query [[buffer(0)]],
     device const float *pooled_keys [[buffer(1)]],

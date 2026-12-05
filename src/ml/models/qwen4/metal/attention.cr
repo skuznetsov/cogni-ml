@@ -223,9 +223,15 @@ require "../../../core/buffer"
           encode_prepare(encoder, layout_views, q_norm, k_norm, index_q_norm, position, prepared_rows, false,
             prepare_query: !output.nil?)
           prepared_rows.times do |row|
-            slot = @count + row
-            @positions[slot] = position + row
-            encode_completed_pool(encoder, layout_views, index_k_norm, slot + 1)
+            @positions[@count + row] = position + row
+          end
+          first_pool = @count // @config.compress_ratio
+          pool_count = (@count + prepared_rows) // @config.compress_ratio - first_pool
+          if pool_count > 1
+            encode_pools_batch(encoder, index_k_norm, first_pool, pool_count, position)
+          elsif pool_count == 1
+            first_slot = first_pool * @config.compress_ratio
+            encode_pool(encoder, layout_views, index_k_norm, first_pool, first_slot, @positions[first_slot])
           end
           if output
             scratch = View.new(workspace.buffer, workspace.offset + layout.dense_scratch)
@@ -481,6 +487,30 @@ require "../../../core/buffer"
         encoder.set_value(@config.rope_freq_base, 6)
         encoder.set_value(@config.rms_eps, 7)
         encoder.dispatch_1d(1, 1)
+      end
+
+      private def encode_pools_batch(encoder : ML::Metal::ComputeEncoder, index_k_norm : View,
+                                     first_pool : Int32, pool_count : Int32, position : Int32) : Nil
+        first_slot = first_pool * @config.compress_ratio
+        pooled_offset = @pooled_key_offset + first_pool.to_i64 * @config.index_head_dim * sizeof(Float32)
+        encoder.set_pipeline(pipeline("qwen4_qsa_pool_batch"))
+        encoder.set_buffer(@cache, 0, offset: @index_key_offset)
+        encoder.set_buffer(index_k_norm.buffer, 1, offset: index_k_norm.offset)
+        encoder.set_buffer(@cache, 2, ML::Metal::BufferAccess::Write, offset: pooled_offset)
+        encoder.set_value(first_slot.to_u32, 3)
+        encoder.set_value(@count.to_u32, 4)
+        encoder.set_value(pool_count.to_u32, 5)
+        encoder.set_value(@config.index_head_dim.to_u32, 6)
+        encoder.set_value(@config.compress_ratio.to_u32, 7)
+        encoder.set_value(@config.rope_dim.to_u32, 8)
+        # Only the first newly completed pool may start before the batch.
+        encoder.set_value(@positions[first_slot].to_u32, 9)
+        encoder.set_value(position.to_u32, 10)
+        encoder.set_value(@config.rope_freq_base, 11)
+        encoder.set_value(@config.rms_eps, 12)
+        scratch_bytes = (@config.index_head_dim + 1) * sizeof(Float32)
+        encoder.set_threadgroup_memory((scratch_bytes + 15) // 16 * 16, 0)
+        encoder.dispatch_threadgroups({pool_count, 1, 1}, {SCALAR_THREADS, 1, 1})
       end
 
       private def encode_sparse_selection(encoder : ML::Metal::ComputeEncoder, views,
