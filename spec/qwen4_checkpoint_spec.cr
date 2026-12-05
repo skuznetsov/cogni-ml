@@ -169,7 +169,7 @@ end
 describe ML::GGUF::Qwen4::Checkpoint do
   it "gathers wide PLE batches with the same bytes and history as bounded reads" do
     Qwen4CheckpointFixture.open do |backbone, ple|
-      {512, 513, 1024, 1536}.each do |width|
+      {512, 513, 1024, 1536, 2048}.each do |width|
         tokens = Array(Int32).new(width) { |index| [123, 456, 248_044, 789, 1_011][index % 5] }
         ML::GGUF::Qwen4::Checkpoint.open(backbone.path, ple.path, ple_mmap: false) do |model|
           row_bytes = model.ple_row_bytes * model.ple_index.heads

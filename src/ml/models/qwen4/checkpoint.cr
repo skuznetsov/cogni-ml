@@ -9,7 +9,7 @@ module ML::GGUF::Qwen4
   # The two-shard Unsloth checkpoint with a standalone IQ4_NL PLE table.
   class Checkpoint
     PLE_TENSOR          = "per_layer_token_embd.weight"
-    MAX_PREFILL_TOKENS  = 1536
+    MAX_PREFILL_TOKENS  = 2048
     MAX_PLE_READ_TOKENS =  128
 
     private PARALLEL_PLE_MIN_TOKENS = 512

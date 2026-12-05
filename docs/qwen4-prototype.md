@@ -2575,3 +2575,40 @@ W2 had two slower and two faster pairs. The W3 pooled change was
 stays out of the decoder. The target-only runs did not measure complete
 MTP throughput. See `build/qwen4-router-share/operator-validation.log`
 and `build/qwen4-router-share/results/paired-20261205-132711/`.
+
+### Resident fast prefill at width 2048
+
+The resident Metal graph accepts `--fast-prefill --prefill-batch 2048`.
+For prompts of at least 2,048 tokens, the first 2,048 positions fit in
+one target chunk. W512, W1024 and W1536 are still accepted, and the
+draft seed retains its limit of 64 positions per chunk. The decoder's
+total context limit remains 2,056 positions.
+
+A Release ABBA/BAAB panel on the 64 GiB M2 Max used one warmed resident
+graph at capacity 2,048, the same UD-IQ4_XS checkpoint and the first
+2,048 tokens of the checked-in Crystal decoder at `77d9ed18`. Each arm
+ran one excluded warmup. All eight final FP32 logit buffers matched
+bitwise. W2048 saved 113–140 ms wall in each of the four pairs.
+
+| Target chunks | Median prefill wall | Median summed GPU commands | Wall throughput |
+| --- | ---: | ---: | ---: |
+| 1,536 + 512 | 2,514.2 ms | 2,478.7 ms | 814.6 tok/s |
+| 2,048 | 2,375.8 ms | 2,343.4 ms | 862.0 tok/s |
+
+See `build/qwen4-w2048/fixture.json` and `build/qwen4-w2048/paired.log`.
+
+In a separate capacity comparison at context 2,056, width 2,048 added
+99.1 MiB of Metal allocation at decoder initialization and 98.8 MiB
+after prefill, measured relative to each decoder's pre-open reading.
+See `build/qwen4-w2048/capacity.log`.
+
+Under both Metal validators, the Release CLI matched the W1536 greedy
+input IDs, continuation IDs and bytes with W2048 greedy and W2048 MTP.
+The two fixtures exercised 2,048 code tokens plus nine generated tokens
+and 2,050 prompt tokens plus seven generated tokens, including the
+sparse QSA boundary. The 2,050-token fixture also matched the saved
+reference continuation. All 54 Qwen4 specs passed under the same
+validators. The PLE and MoE cases include width 2,048, and the MoE
+workspace and direct expert projection reject width 2,049. See
+`build/qwen4-w2048/cli-validation.log` and
+`build/qwen4-w2048/specs-validation.log`.
