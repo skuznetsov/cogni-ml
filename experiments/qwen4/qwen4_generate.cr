@@ -21,6 +21,7 @@ require "../../src/ml/metal/process_lease"
     mtp = false
     fast_prefill = false
     kv_f16 = false
+    fast_batches = Qwen4Decoder::FAST_PREFILL_BATCHES
     OptionParser.parse do |options|
       options.banner = "Usage: qwen4-generate --backbone FILE --ple FILE --prompt TEXT [--tokens N] [--context N] [--resident-weights] [--metal-graph] [--cache-dense-weights] [--staging-pread] [--prefill-batch N] [--mtp] [--fast-prefill] [--kv-f16] [--trace]"
       options.on("--backbone FILE", "First UD-IQ4_XS shard") { |path| backbone_path = path }
@@ -39,7 +40,7 @@ require "../../src/ml/metal/process_lease"
         cache_dense_weights = true
       end
       options.on("--staging-pread", "Read selected experts and PLE rows with pread in the windowed Metal graph") { staging_pread = true }
-      options.on("--prefill-batch N", "Metal prefill chunk width (greedy resident up to #{Qwen4Decoder::MAX_PREFILL_BATCH}, windowed up to #{Qwen4Decoder::MAX_WINDOWED_PREFILL_BATCH})") do |value|
+      options.on("--prefill-batch N", "Metal prefill chunk width (greedy resident up to #{Qwen4Decoder::MAX_PREFILL_BATCH}, windowed up to #{Qwen4Decoder::MAX_WINDOWED_PREFILL_BATCH}, fast prefill #{fast_batches.join(" or ")})") do |value|
         prefill_batch = value.to_i
       end
       fast_min = ML::GGUF::Qwen4::Metal::BatchProjection::FAST_PREFILL_MIN_TOKENS
@@ -65,8 +66,8 @@ require "../../src/ml/metal/process_lease"
     if cache_dense_weights && (!metal_graph || resident_weights)
       raise ArgumentError.new("--cache-dense-weights requires --metal-graph with windowed weights")
     end
-    if fast_prefill && !(metal_graph && resident_weights && prefill_batch == Qwen4Decoder::MAX_PREFILL_BATCH && !staging_pread)
-      raise ArgumentError.new("--fast-prefill requires --metal-graph --resident-weights and --prefill-batch #{Qwen4Decoder::MAX_PREFILL_BATCH}")
+    if fast_prefill && !(metal_graph && resident_weights && prefill_batch.in?(fast_batches) && !staging_pread)
+      raise ArgumentError.new("--fast-prefill requires --metal-graph --resident-weights and --prefill-batch #{fast_batches.join(" or ")}")
     end
 
     mtp_batch = 2..Qwen4Decoder::MAX_MTP_PREFILL_BATCH

@@ -9,10 +9,11 @@ module ML::GGUF::Qwen4
   # The two-shard Unsloth checkpoint with a standalone IQ4_NL PLE table.
   class Checkpoint
     PLE_TENSOR          = "per_layer_token_embd.weight"
-    MAX_PREFILL_TOKENS  = 512
-    MAX_PLE_READ_TOKENS = 128
+    MAX_PREFILL_TOKENS  = 1024
+    MAX_PLE_READ_TOKENS =  128
 
-    private PLE_READERS = 4
+    private PARALLEL_PLE_MIN_TOKENS = 512
+    private PLE_READERS             =   4
 
     getter backbone : GGUFFile
     getter ple_index : PleIndex
@@ -91,7 +92,7 @@ module ML::GGUF::Qwen4
         raise ArgumentError.new("Qwen4 PLE output buffer has the wrong size")
       end
       {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
-        if tokens.size == MAX_PREFILL_TOKENS && (region = @ple.mmap_region)
+        if tokens.size >= PARALLEL_PLE_MIN_TOKENS && (region = @ple.mmap_region)
           rows, previous, previous_previous = ple_rows(tokens, 0, tokens.size, previous, previous_previous)
           read_mapped_ple_batch(region[0] + @ple_file_offset, rows, destination)
           return {previous, previous_previous}

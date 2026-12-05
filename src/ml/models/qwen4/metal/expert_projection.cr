@@ -33,7 +33,7 @@ require "../../../formats/gguf/reader"
       private IQ4_VECTOR_MAX_TOKENS = 128
       MAX_EXPERTS = 256
       MAX_ROUTES_PER_TOKEN = 8
-      MAX_TOKENS = 512
+      MAX_TOKENS = 1024
       GROUPED_MIN_TOKENS = 16
       private Q4_VECTOR_MAX_TOKENS = GROUPED_MIN_TOKENS - 1
       INDIRECT_GRID_BYTES = 3_i64 * sizeof(UInt32)

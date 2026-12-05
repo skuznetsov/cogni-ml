@@ -167,33 +167,35 @@ describe ML::GGUF::Qwen4::Checkpoint do
 end
 
 describe ML::GGUF::Qwen4::Checkpoint do
-  it "gathers a 512-row PLE batch as bounded 128-row reads" do
+  it "gathers wide PLE batches with the same bytes and history as bounded reads" do
     Qwen4CheckpointFixture.open do |backbone, ple|
-      tokens = Array(Int32).new(512) { |index| [123, 456, 248_044, 789, 1_011][index % 5] }
-      ML::GGUF::Qwen4::Checkpoint.open(backbone.path, ple.path, ple_mmap: false) do |model|
-        row_bytes = model.ple_row_bytes * model.ple_index.heads
-        expected = Bytes.new(tokens.size * row_bytes)
-        previous = nil
-        previous_previous = nil
-        offset = 0
-        while offset < tokens.size
-          count = Math.min(128, tokens.size - offset)
-          destination = expected[offset * row_bytes, count * row_bytes]
-          previous, previous_previous = model.gather_ple(tokens[offset, count], destination,
-            previous, previous_previous)
-          offset += count
-        end
+      {512, 513, 1024}.each do |width|
+        tokens = Array(Int32).new(width) { |index| [123, 456, 248_044, 789, 1_011][index % 5] }
+        ML::GGUF::Qwen4::Checkpoint.open(backbone.path, ple.path, ple_mmap: false) do |model|
+          row_bytes = model.ple_row_bytes * model.ple_index.heads
+          expected = Bytes.new(tokens.size * row_bytes)
+          previous = nil
+          previous_previous = nil
+          offset = 0
+          while offset < tokens.size
+            count = Math.min(128, tokens.size - offset)
+            destination = expected[offset * row_bytes, count * row_bytes]
+            previous, previous_previous = model.gather_ple(tokens[offset, count], destination,
+              previous, previous_previous)
+            offset += count
+          end
 
-        actual = Bytes.new(tokens.size * row_bytes)
-        too_short = Bytes.new(actual.size - row_bytes)
-        expect_raises(ArgumentError, /wrong size/) { model.gather_ple(tokens, too_short) }
-        model.gather_ple(tokens, actual).should eq({previous, previous_previous})
-        actual.should eq(expected)
+          actual = Bytes.new(tokens.size * row_bytes)
+          too_short = Bytes.new(actual.size - row_bytes)
+          expect_raises(ArgumentError, /wrong size/) { model.gather_ple(tokens, too_short) }
+          model.gather_ple(tokens, actual).should eq({previous, previous_previous})
+          actual.should eq(expected)
 
-        ML::GGUF::Qwen4::Checkpoint.open(backbone.path, ple.path) do |mapped|
-          mapped_output = Bytes.new(actual.size, 0xAB_u8)
-          mapped.gather_ple(tokens, mapped_output).should eq({previous, previous_previous})
-          mapped_output.should eq(expected)
+          ML::GGUF::Qwen4::Checkpoint.open(backbone.path, ple.path) do |mapped|
+            mapped_output = Bytes.new(actual.size, 0xAB_u8)
+            mapped.gather_ple(tokens, mapped_output).should eq({previous, previous_previous})
+            mapped_output.should eq(expected)
+          end
         end
       end
     end

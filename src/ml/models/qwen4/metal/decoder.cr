@@ -12,6 +12,7 @@ require "./mtp/draft"
       DEFAULT_CONTEXT            =   128
       MAX_CONTEXT                = 2_056
       MAX_PREFILL_BATCH          = Graph::MAX_PREFILL_BATCH
+      FAST_PREFILL_BATCHES       = {MAX_PREFILL_BATCH, Graph::MAX_FAST_PREFILL_BATCH}
       MAX_WINDOWED_PREFILL_BATCH = Graph::MAX_WINDOWED_PREFILL_BATCH
       MAX_MTP_PREFILL_BATCH      = Graph::MAX_MTP_PREFILL_BATCH
 
@@ -70,8 +71,8 @@ require "./mtp/draft"
         end
 
         raise ArgumentError.new("Qwen4 FP16 KV requires the Metal graph") if kv_f16 && !metal_graph
-        if @fast_prefill && !(metal_graph && resident_weights && @prefill_batch == MAX_PREFILL_BATCH)
-          raise ArgumentError.new("Qwen4 fast prefill requires the resident Metal graph with batch #{MAX_PREFILL_BATCH}")
+        if @fast_prefill && !(metal_graph && resident_weights && @prefill_batch.in?(FAST_PREFILL_BATCHES))
+          raise ArgumentError.new("Qwen4 fast prefill requires the resident Metal graph with batch #{FAST_PREFILL_BATCHES.join(" or ")}")
         end
 
         max_prefill_batch = metal_graph ? Graph.max_prefill_batch(resident_weights, mtp, fast_prefill: @fast_prefill) : 1
