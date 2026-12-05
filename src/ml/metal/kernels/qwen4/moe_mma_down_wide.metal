@@ -96,18 +96,27 @@ kernel void qwen4_moe_mma_q4k_down_w64(
     simdgroup_float8x8 accumulator2 = make_filled_simdgroup_matrix<float, 8>(0.0f);
     simdgroup_float8x8 accumulator3 = make_filled_simdgroup_matrix<float, 8>(0.0f);
 
+    // Each thread stages up to two rows of packed activations per K slice.
+    constexpr uint vectors_per_row = K / 4u;
+    constexpr uint rows_per_pass = THREADS / vectors_per_row;
+    const uint first_input = uint(tid) / vectors_per_row;
+    const uint second_input = first_input + rows_per_pass;
+    const uint input_k = (uint(tid) % vectors_per_row) * 4u;
+    const uint active_rows = (count + 7u) & ~7u;
+    const uint route0 = first_input < count ? descriptor[2u + first_input] : route_count;
+    const uint route1 = second_input < count ? descriptor[2u + second_input] : route_count;
     for (uint k_base = 0u; k_base < input_dim; k_base += K) {
-        for (uint index = uint(tid); index < ROUTES * K; index += THREADS) {
-            const uint route_slot = index / K;
-            const uint k = index % K;
-            half value = 0.0h;
-            if (route_slot < count && k_base + k < input_dim) {
-                const uint route = descriptor[2u + route_slot];
-                if (route < route_count) {
-                    value = half(input[ulong(route) * ulong(input_dim) + ulong(k_base + k)]);
-                }
+        for (uint slot = first_input; slot < active_rows; slot += rows_per_pass) {
+            const uint route = slot == first_input ? route0 : route1;
+            half4 values = 0.0h;
+            if (route < route_count) {
+                const device packed_float4* source = reinterpret_cast<device const packed_float4*>(
+                    input + ulong(route) * ulong(input_dim) + ulong(k_base + input_k));
+                values = half4(float4(*source));
             }
-            activation_tile[index] = value;
+            threadgroup packed_half4* destination = reinterpret_cast<threadgroup packed_half4*>(
+                activation_tile + slot * K + input_k);
+            *destination = packed_half4(values);
         }
 
         // Each packed vector supplies four values to each of the two K32 halves.
@@ -157,11 +166,11 @@ kernel void qwen4_moe_mma_q4k_down_w64(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint index = uint(tid); index < ROUTES * OUTPUTS; index += THREADS) {
+    for (uint index = uint(tid); index < count * OUTPUTS; index += THREADS) {
         const uint route_slot = index / OUTPUTS;
         const uint output_local = index % OUTPUTS;
         const uint output_channel = first_output + output_local;
-        if (route_slot < count && output_channel < output_dim) {
+        if (output_channel < output_dim) {
             const uint route = descriptor[2u + route_slot];
             if (route < route_count) {
                 output[ulong(route) * ulong(output_dim) + ulong(output_channel)] = result_tile[index];

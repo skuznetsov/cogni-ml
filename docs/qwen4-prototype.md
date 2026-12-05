@@ -1705,6 +1705,30 @@ first ID stayed at 54.6–54.7 tok/s by arm median. The 2,050-token sparse
 boundary fixture matched the previous seven output IDs with and
 without MTP under both validation layers.
 
+### Vector activation staging in wide MoE prefill
+
+The W64 IQ4_XS gate/up and Q4_K down kernels resolve route IDs before the
+K loop and pack four activations per lane load. They stage rows through
+the final active eight-route fragment, zero-fill the last fragment's
+padding, and leave fully skipped fragments uninitialized. Q4_K down
+also limits the epilogue loop to live routes. The weight layout, operand
+precision, and MMA order are unchanged.
+
+On the same late W512 Crystal-code chunk, three timestamped runs per
+arm had bitwise-identical logits. Median GPU time fell from 934.32 to
+865.99 ms, including 221.78 to 178.63 ms for gate/up and 137.57 to
+111.82 ms for down.
+
+A separate Release A/B used the complete 1,536-token prompt with
+`--fast-prefill --mtp`, one warm-up per arm, and four adjacent pairs.
+GPU time through the first output went from 2.783 to 2.564 s by arm
+median and improved in all four pairs. Median time to first output,
+including draft seeding, fell from 3.112 to 2.985 s (494 to 515 prompt
+tokens/s), with three of four adjacent pairs improving. All runs
+generated the same 64 IDs. Two captured route maps with 515 output
+channels matched the previous Q4_K kernel bitwise and preserved both
+output guards under Metal API and GPU Validation.
+
 ### Batched native MTP draft
 
 The single MTP block encodes one command buffer per prefill chunk. Each

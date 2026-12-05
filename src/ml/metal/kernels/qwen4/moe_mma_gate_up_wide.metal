@@ -79,17 +79,25 @@ kernel void qwen4_moe_mma_iq4xs_gate_up_w64(
     simdgroup_float8x8 gate_acc3 = make_filled_simdgroup_matrix<float, 8>(0.0f);
     simdgroup_float8x8 up_acc3 = make_filled_simdgroup_matrix<float, 8>(0.0f);
 
+    // Stage only the rows consumed by active MMA fragments.
+    constexpr uint vectors_per_row = K / 4u;
+    const uint input_slot = uint(tid) / vectors_per_row;
+    const uint input_k = (uint(tid) % vectors_per_row) * 4u;
+    const uint active_rows = (route_count + 7u) & ~7u;
+    const ulong input_offset = input_slot < route_count
+        ? ulong(descriptors[descriptor + 2u + input_slot] / top_k) * ulong(input_dim)
+        : 0ul;
     for (uint k_base = 0u; k_base < input_dim; k_base += K) {
-        for (uint i = uint(tid); i < route_rows * K; i += 256u) {
-            const uint route_slot = i / K;
-            const uint k = i % K;
-            half value = 0.0h;
-            if (route_slot < route_count) {
-                const uint route = descriptors[descriptor + 2u + route_slot];
-                const uint token = route / top_k;
-                value = half(input[ulong(token) * ulong(input_dim) + ulong(k_base + k)]);
+        if (input_slot < active_rows) {
+            half4 values = 0.0h;
+            if (input_slot < route_count) {
+                const device packed_float4* source = reinterpret_cast<device const packed_float4*>(
+                    input + input_offset + ulong(k_base + input_k));
+                values = half4(float4(*source));
             }
-            activation_tile[i] = value;
+            threadgroup packed_half4* destination = reinterpret_cast<threadgroup packed_half4*>(
+                activation_tile + input_slot * K + input_k);
+            *destination = packed_half4(values);
         }
 
         const uint block = k_base / 256u;
