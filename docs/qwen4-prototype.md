@@ -2658,3 +2658,33 @@ See `build/qwen4-w2048-pool/paired.log`,
 `build/qwen4-w2048-pool/pool_operator.log`,
 `build/qwen4-w2048-pool/specs-validation.log`, and
 `build/qwen4-w2048-pool/cli-validation.log`.
+
+### Register SwiGLU and narrow Q5_K probes
+
+A 256-thread W64 IQ4_XS gate/up variant computed SwiGLU in registers
+instead of staging the accumulator matrices in threadgroup memory. The
+isolated operator went from 3.171 to 2.793 ms and matched the reference
+bitwise. The W2048 full-model panel also matched all final logit bits,
+but wall deltas were +1,139, -79, +139, and +236 ms in a session with
+substantial timing variation. The integrated kernel stays as it was.
+The isolated 128-thread gate/up and Q4_K down variants were 2.6% and
+19.6% slower respectively. See
+`build/qwen4-gate-occupancy/full_model_2048.log`.
+
+The one-output-row Q5_K candidate shared dequantization across
+two or three rows of activations. Metal API and GPU Validation
+checked 24,576 W2 and 36,864 W3 results bitwise on the real
+`blk.0.attn_qkv_gate.weight` matrix (K=2048, N=12288). The target-only
+Release panel on `77d9ed18` matched the scalar ID tape. Each candidate
+process recorded 510 calls on each width, and the control recorded
+zero. W2 was slower in three of four pairs and W3 was slower in all
+four. The W1 control median was 20.68 versus 20.57 ms. The candidate
+stays out of the decoder.
+
+| Verify width | Control median wall | Candidate median wall |
+| --- | ---: | ---: |
+| 2 | 27.27 ms | 28.01 ms |
+| 3 | 36.87 ms | 49.59 ms |
+
+See `build/qwen4-q5k-token-share/real-weight-validation.log` and
+`build/qwen4-q5k-token-share/results/q5k-share-20261205-135539/`.
