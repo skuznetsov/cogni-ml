@@ -1742,6 +1742,34 @@ the first output took 2.09 s with ordinary greedy and 1.57 s with MTP
 stopping after two outputs, and resuming the greedy decoder also matched
 the ordinary greedy output.
 
+### Deeper MTP acceptance and verification cost
+
+A resident UD-IQ4_XS Release replay at `94b3348b` timed width 1–4 on
+64 matched starts per width after a 1,408-token Crystal prefix on an M2
+Max. All scored IDs matched across widths. The wall medians were 23.30,
+29.70, 43.41, and 67.13 ms. Width 2 used the transactional verifier.
+Widths 3 and 4 only ran the target on the supplied tokens and took no
+snapshots for partial acceptance or rollback. Even dividing the full
+width by these observed times gives 67.3, 69.1, and 59.6 tok/s at
+widths 2–4 before charging for the draft.
+
+A separate blk.40 probe replayed 16 overlapping starts per fixture with
+fixed target tokens and teacher-forced target residuals. It recursively
+fed the draft's own residual along each accepted prefix.
+
+| Fixture | First accepted | First two accepted | All three accepted |
+| --- | ---: | ---: | ---: |
+| Crystal | 16/16 | 11/16 | 2/16 |
+| English | 13/16 | 8/16 | 6/16 |
+| Russian | 11/16 | 1/16 | 0/16 |
+
+The Crystal fixture implies 2.00, 2.69, and 2.81 output tokens per round
+with one, two, and three proposals. The sampled windows overlap. The
+live first proposal disagreed with the stored llama.cpp top-1 on four
+of 27 available anchors (two English and two Russian). One disagreement
+changed the acceptance result. These figures describe the fixed replay,
+not live independent generation or cross-engine parity.
+
 ### Windowed width 128
 
 An opt-in `--prefill-batch 128` uses the existing windowed arena, whose
