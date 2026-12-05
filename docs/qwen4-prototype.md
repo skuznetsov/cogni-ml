@@ -1083,3 +1083,22 @@ Metal allocations at widths 64 and 128. The width-128 `--staging-pread`
 smoke test matched all IDs and logit digests, with the same peak and
 26.72 s of prefill in one run. Physical 32 GiB memory pressure and swap
 remain unmeasured.
+
+Run the existing sparse-boundary fixture on the target Mac with both
+staging modes. The probe checks the 2,052 prompt IDs, four generated IDs,
+and continuation bytes. It records hardware memory, peak process RSS,
+process wall time, and sampled system memory pressure and swap. Process
+wall time includes startup and decode. The system swap counters include
+all processes on the host.
+
+```sh
+python3 -B scripts/qwen4_windowed_memory_probe.py build/qwen4-generate \
+  "$shard" build/qwen4-windowed-memory-mmap-first
+python3 -B scripts/qwen4_windowed_memory_probe.py build/qwen4-generate \
+  "$shard" build/qwen4-windowed-memory-pread-first --first pread
+```
+
+Each fresh output directory contains `summary.json`, per-mode pressure
+and swap samples, and the CLI traces. The probe uses the `run_safe.sh`
+system pressure guard. It measures RSS without using it as a stop
+condition because the mmap mode can fault in clean file-backed pages.
