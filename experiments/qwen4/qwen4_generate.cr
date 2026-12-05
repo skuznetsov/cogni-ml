@@ -19,8 +19,9 @@ require "../../src/ml/metal/process_lease"
     prefill_batch = 1
     mtp = false
     fast_prefill = false
+    kv_f16 = false
     OptionParser.parse do |options|
-      options.banner = "Usage: qwen4-generate --backbone FILE --ple FILE --prompt TEXT [--tokens N] [--context N] [--resident-weights] [--metal-graph] [--staging-pread] [--prefill-batch N] [--mtp] [--fast-prefill] [--trace]"
+      options.banner = "Usage: qwen4-generate --backbone FILE --ple FILE --prompt TEXT [--tokens N] [--context N] [--resident-weights] [--metal-graph] [--staging-pread] [--prefill-batch N] [--mtp] [--fast-prefill] [--kv-f16] [--trace]"
       options.on("--backbone FILE", "First UD-IQ4_XS shard") { |path| backbone_path = path }
       options.on("--ple FILE", "Second UD-IQ4_XS shard") { |path| ple_path = path }
       options.on("--prompt TEXT", "Raw text prompt") { |text| prompt = text }
@@ -39,6 +40,7 @@ require "../../src/ml/metal/process_lease"
       end
       fast_min = ML::GGUF::Qwen4::Metal::BatchProjection::FAST_PREFILL_MIN_TOKENS
       options.on("--fast-prefill", "Use faster matrix kernels on resident prefill chunks of #{fast_min} tokens or more") { fast_prefill = true }
+      options.on("--kv-f16", "Store target QSA keys and values in FP16 (requires --metal-graph)") { kv_f16 = true }
       options.on("--mtp", "Use native greedy MTP with --metal-graph --resident-weights and prefill batch 2..#{Qwen4Decoder::MAX_MTP_PREFILL_BATCH}, or with --fast-prefill") { mtp = true }
       options.on("-h", "--help", "Show this help") { puts options; exit 0 }
       options.unknown_args do |args|
@@ -55,6 +57,7 @@ require "../../src/ml/metal/process_lease"
       raise ArgumentError.new("Expected 1 <= tokens <= context <= #{ML::GGUF::Qwen4::Metal::Decoder::MAX_CONTEXT}")
     end
 
+    raise ArgumentError.new("--kv-f16 requires --metal-graph") if kv_f16 && !metal_graph
     if fast_prefill && !(metal_graph && resident_weights && prefill_batch == Qwen4Decoder::MAX_PREFILL_BATCH && !staging_pread)
       raise ArgumentError.new("--fast-prefill requires --metal-graph --resident-weights and --prefill-batch #{Qwen4Decoder::MAX_PREFILL_BATCH}")
     end
@@ -80,7 +83,7 @@ require "../../src/ml/metal/process_lease"
       begin
         raise IO::Error.new("No Metal device available") unless ML::Metal::Device.init!
         decoder = ML::GGUF::Qwen4::Metal::Decoder.new(checkpoint, context, resident_weights: resident_weights,
-          metal_graph: metal_graph, staging_pread: staging_pread, prefill_batch: prefill_batch, mtp: mtp, fast_prefill: fast_prefill)
+          metal_graph: metal_graph, staging_pread: staging_pread, prefill_batch: prefill_batch, mtp: mtp, fast_prefill: fast_prefill, kv_f16: kv_f16)
         begin
           unless decoder.vocab_size == tokenizer.vocab.size
             raise ArgumentError.new("Qwen4 output head and tokenizer vocabulary disagree")

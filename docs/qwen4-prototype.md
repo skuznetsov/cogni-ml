@@ -34,6 +34,12 @@ to use matrix QSA and batched PLE projections on chunks of at least
 uses the existing projections. Mixed-half prefill can change continuation
 IDs. The fast prefill flag also supports native greedy MTP.
 
+Add `--kv-f16` to store the target QSA keys and values in FP16 in either
+Metal graph mode. Pool scores and raw and pooled index keys use FP32.
+The separate MTP draft uses its existing FP32 cache. The target's matrix
+prefill kernel reads the FP16 cache directly and skips the packing pass.
+FP32 is the default. FP16 rounding can change continuation IDs.
+
 ## Memory and scope
 
 Metal runs matrix-vector projections and the routed and shared experts. Crystal
@@ -1085,6 +1091,40 @@ With Metal API and shader validation, Release greedy and native MTP
 matched all continuation IDs on 88-token prose, 600-token Crystal
 source with an 88-token final chunk, and the 2,050-token prompt whose
 continuation crosses the sparse cutoff.
+
+### Optional FP16 target QSA cache
+
+At context 2,056, FP16 removes 40.2 MiB of persistent K/V across the ten
+target QSA layers. The Metal device allocation increase at resident
+decoder initialization was 257.2 MiB with FP32 and 217.1 MiB with FP16.
+
+With Metal API and shader validation, at context 2,056 the seven
+continuation IDs after the 2,050-token sparse-boundary prompt matched
+across FP32 greedy, FP16 greedy and FP16 native MTP. With windowed mmap
+and pread staging at width 128, the 2,052-token reference fixture matched
+all prompt and continuation IDs and output bytes with FP16. Both runs
+used an M2 Max with 64 GiB and had zero additional swapouts. Physical
+32 GiB validation remains outstanding.
+
+On the same checkpoint with resident width-512 fast prefill, the
+teacher-forced NLL was 0.928083 / 0.928618 nats per token for FP32 /
+FP16 over 128 Crystal source targets, and 2.323063 / 2.322993 over
+32 prose targets. Both arms predicted 99/128 and 14/32 source targets,
+respectively.
+
+The Release timing used the same resident UD-IQ4_XS checkpoint and
+width-512 fast prefill on the M2 Max. It alternated warmed FP32 and FP16
+in ABBA and BAAB order, with four measurements per precision and fixture.
+The table reports medians. TG covers the 63 decode intervals after the
+first generated token.
+
+| Prompt | TTFT FP32 / FP16 (s) | TG FP32 / FP16 (tok/s) | Matching output IDs |
+| --- | ---: | ---: | ---: |
+| Crystal, 1,536 tokens | 6.013 / 6.007 | 29.29 / 29.38 | 64/64 |
+| Prose, 88 tokens | 0.623 / 0.627 | 29.71 / 29.61 | 64/64 |
+
+The measured improvement is in memory. Native FP16 storage had no
+material effect on TTFT or TG in these runs.
 
 ### Batched native MTP draft
 

@@ -1,6 +1,13 @@
 #include <metal_stdlib>
 using namespace metal;
 
+#ifdef QWEN4_KV_F16
+using qwen4_kv_t = half;
+#define qwen4_qsa_dense_short_gqa8_d256 qwen4_qsa_dense_short_gqa8_d256_f16
+#else
+using qwen4_kv_t = float;
+#endif
+
 // Short-query dense QSA attention. One threadgroup owns one (query row, query
 // head); its eight SIMD groups split the causal cache slots. Each SIMD group
 // keeps an independent online-softmax state, then the full threadgroup merges
@@ -8,8 +15,8 @@ using namespace metal;
 kernel void qwen4_qsa_dense_short_gqa8_d256(
     device const float *query [[buffer(0)]],
     device const float *gate [[buffer(1)]],
-    device const float *key_cache [[buffer(2)]],
-    device const float *value_cache [[buffer(3)]],
+    device const qwen4_kv_t *key_cache [[buffer(2)]],
+    device const qwen4_kv_t *value_cache [[buffer(3)]],
     device float *context [[buffer(4)]],
     constant uint &first_slot [[buffer(5)]],
     constant uint &dense_rows [[buffer(6)]],

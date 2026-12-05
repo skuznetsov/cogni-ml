@@ -1,6 +1,13 @@
 #include <metal_stdlib>
 using namespace metal;
 
+#ifdef QWEN4_KV_F16
+using qwen4_kv_t = half;
+#define qwen4_qsa_dense_flash_gqa8_d256 qwen4_qsa_dense_flash_gqa8_d256_f16
+#else
+using qwen4_kv_t = float;
+#endif
+
 // Dense-prefix QSA Flash for the checkpoint's 256-wide heads and 8:1 GQA.
 // A group owns one KV head and four query rows. Its eight SIMD groups map to
 // that KV head's eight query heads, so each staged K/V tile is shared across
@@ -9,8 +16,8 @@ using namespace metal;
 kernel void qwen4_qsa_dense_flash_gqa8_d256(
     device const float *query [[buffer(0)]],
     device const float *gate [[buffer(1)]],
-    device const float *key_cache [[buffer(2)]],
-    device const float *value_cache [[buffer(3)]],
+    device const qwen4_kv_t *key_cache [[buffer(2)]],
+    device const qwen4_kv_t *value_cache [[buffer(3)]],
     device float *context [[buffer(4)]],
     constant uint &first_slot [[buffer(5)]],
     constant uint &rows [[buffer(6)]],

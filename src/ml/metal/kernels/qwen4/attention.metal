@@ -1,6 +1,14 @@
 #include <metal_stdlib>
 using namespace metal;
 
+#ifdef QWEN4_KV_F16
+using qwen4_kv_t = half;
+#define qwen4_qsa_prepare qwen4_qsa_prepare_f16
+#define qwen4_qsa_context qwen4_qsa_context_f16
+#else
+using qwen4_kv_t = float;
+#endif
+
 static inline float qwen4_qsa_rms_value(device const float *x,
                                        device const float *weight,
                                        uint index,
@@ -27,8 +35,8 @@ kernel void qwen4_qsa_prepare(
     device float *query [[buffer(8)]],
     device float *gate [[buffer(9)]],
     device float *index_query [[buffer(10)]],
-    device float *key_cache [[buffer(11)]],
-    device float *value_cache [[buffer(12)]],
+    device qwen4_kv_t *key_cache [[buffer(11)]],
+    device qwen4_kv_t *value_cache [[buffer(12)]],
     device float *index_key_cache [[buffer(13)]],
     constant uint &n_head [[buffer(14)]],
     constant uint &n_head_kv [[buffer(15)]],
@@ -268,8 +276,8 @@ kernel void qwen4_qsa_select_pools(
 kernel void qwen4_qsa_context(
     device const float *query [[buffer(0)]],
     device const float *gate [[buffer(1)]],
-    device const float *key_cache [[buffer(2)]],
-    device const float *value_cache [[buffer(3)]],
+    device const qwen4_kv_t *key_cache [[buffer(2)]],
+    device const qwen4_kv_t *value_cache [[buffer(3)]],
     device const uint *selected_tokens [[buffer(4)]],
     device float *context [[buffer(5)]],
     constant uint &selected_count [[buffer(6)]],
@@ -300,7 +308,7 @@ kernel void qwen4_qsa_context(
   float weighted_value = 0.0f;
   for (uint selected = 0; selected < selected_count; ++selected) {
     uint token = sparse != 0 ? selected_tokens[selected] : selected;
-    const device float *key = key_cache + token * (n_head_kv * head_dim) + kv_offset;
+    const device qwen4_kv_t *key = key_cache + token * (n_head_kv * head_dim) + kv_offset;
     float partial = 0.0f;
     for (uint dim = lane; dim < head_dim; dim += 512) {
       partial += query[query_offset + dim] * key[dim];

@@ -387,9 +387,9 @@ end
     prefix_positions : Array(Int32),
     batch_inputs : Array(Array(Float32)),
     batch_position : Int32,
-    *, rejected_row : Array(Float32)? = nil, cache_only_prefix : Bool = false,
+    *, rejected_row : Array(Float32)? = nil, cache_only_prefix : Bool = false, kv_f16 : Bool = false,
   ) : Tuple(Array(Array(Float32)), Array(Array(Float32)))
-    block = Qwen4MetalAttention.new(config, 20)
+    block = Qwen4MetalAttention.new(config, 20, kv_f16: kv_f16)
     buffers = [] of ML::MetalBuffer
     begin
       state = ML::GGUF::Qwen4::AttentionState.new(config, 20)
@@ -456,7 +456,7 @@ end
     end
   end
 
-  private def qwen4_attention_check_qsa_batch_regression : Bool
+  private def qwen4_attention_check_qsa_batch_regression(kv_f16 : Bool) : Bool
     lease = ML::Metal::ProcessLease.acquire
     metal_weights : Qwen4MetalAttentionFixtureWeights? = nil
     begin
@@ -474,7 +474,7 @@ end
       # fifth row makes a partial four-row flash tile; the sixth is the first
       # sparse row after the completed-pool count exceeds top-k.
       expected, actual = qwen4_attention_run_qsa_batch(config, cpu_weights, metal_weights.not_nil!,
-        prefix_inputs[0, 10], positions[0, 10], batch, 50)
+        prefix_inputs[0, 10], positions[0, 10], batch, 50, kv_f16: kv_f16)
       qwen4_attention_assert_batch_parity(expected, actual)
 
       # Keep both endpoint queries fixed while changing only intervening future
@@ -486,7 +486,7 @@ end
         adversarial[row] = batch[0].map { |value| value * 32_f32 }
       end
       _, changed = qwen4_attention_run_qsa_batch(config, cpu_weights, metal_weights.not_nil!,
-        prefix_inputs[0, 10], positions[0, 10], adversarial, 50)
+        prefix_inputs[0, 10], positions[0, 10], adversarial, 50, kv_f16: kv_f16)
       actual[0].each_with_index do |value, column|
         value.to_f64.should be_close(changed[0][column].to_f64, 1.0e-6)
       end
@@ -501,7 +501,7 @@ end
       # its first sparse row.
       short_batch = batch[0, 4]
       short_expected, short_actual = qwen4_attention_run_qsa_batch(config, cpu_weights,
-        metal_weights.not_nil!, prefix_inputs, positions, short_batch, 50)
+        metal_weights.not_nil!, prefix_inputs, positions, short_batch, 50, kv_f16: kv_f16)
       qwen4_attention_assert_batch_parity(short_expected, short_actual)
 
       # A rejected proposal filled the first sparse pool. Reusing its slot
@@ -509,20 +509,20 @@ end
       sparse_prefix = prefix_inputs + batch[0, 3]
       sparse_positions = positions + [48, 49, 50]
       _, clean = qwen4_attention_run_qsa_batch(config, cpu_weights, metal_weights.not_nil!,
-        sparse_prefix, sparse_positions, short_batch, 51)
+        sparse_prefix, sparse_positions, short_batch, 51, kv_f16: kv_f16)
       rejected_row = batch.last.map { |value| value * 32_f32 }
       _, restored = qwen4_attention_run_qsa_batch(config, cpu_weights, metal_weights.not_nil!,
-        sparse_prefix, sparse_positions, short_batch, 51, rejected_row: rejected_row)
+        sparse_prefix, sparse_positions, short_batch, 51, rejected_row: rejected_row, kv_f16: kv_f16)
       restored.should eq(clean)
 
       # Cache-only seeding must produce an identical sparse continuation,
       # including the replacement of a pool completed by a rejected proposal.
       _, seeded = qwen4_attention_run_qsa_batch(config, cpu_weights, metal_weights.not_nil!,
-        sparse_prefix, sparse_positions, short_batch, 51, rejected_row: rejected_row, cache_only_prefix: true)
+        sparse_prefix, sparse_positions, short_batch, 51, rejected_row: rejected_row, cache_only_prefix: true, kv_f16: kv_f16)
       seeded.should eq(clean)
 
       _, seeded_past_cutoff = qwen4_attention_run_qsa_batch(config, cpu_weights, metal_weights.not_nil!,
-        sparse_prefix + [short_batch.first], sparse_positions + [51], short_batch[1..], 52, cache_only_prefix: true)
+        sparse_prefix + [short_batch.first], sparse_positions + [51], short_batch[1..], 52, cache_only_prefix: true, kv_f16: kv_f16)
       seeded_past_cutoff.should eq(clean[1..])
       true
     ensure
@@ -585,13 +585,13 @@ end
       input = ML::MetalBuffer.from_array(Array.new(tokens) { |row| qwen4_qsa_input(row + prefix_rows) }.flatten)
       output = ML::MetalBuffer.new(config.n_embd.to_i64 * tokens * sizeof(Float32))
       buffers.concat({prefix, input, output})
-      results = [false, true].map do |fast|
-        block = Qwen4MetalAttention.new(config, tokens + prefix_rows, fast_prefill: fast)
+      results = [{false, false}, {true, false}, {true, true}].map do |(fast, kv_f16)|
+        block = Qwen4MetalAttention.new(config, tokens + prefix_rows, fast_prefill: fast, kv_f16: kv_f16)
         workspace = nil
         begin
           workspace = ML::MetalBuffer.new(block.workspace_bytes(tokens), ML::StorageMode::Private)
           qwen4_attention_metal_batch_step(block, weights.not_nil!, prefix, output, workspace, 0, prefix_rows)
-          # The last row exceeds the pool limit and uses the FP32 sparse cache.
+          # The last row exceeds the pool limit and uses sparse attention.
           qwen4_attention_metal_batch_step(block, weights.not_nil!, input, output, workspace, prefix_rows, tokens)
           output.read(config.n_embd * tokens).each_slice(config.n_embd).to_a
         ensure
@@ -601,6 +601,8 @@ end
       end
       qwen4_attention_assert_batch_parity(results[0], results[1])
       results[1].last.map(&.unsafe_as(UInt32)).should eq(results[0].last.map(&.unsafe_as(UInt32)))
+      results[2][0...-1].should eq(results[1][0...-1])
+      qwen4_attention_assert_batch_parity(results[0], results[2])
       # Distinguish actual half dispatch from taking the FP32 fallback.
       results[1][0].should_not eq(results[0][0])
       true
@@ -663,10 +665,12 @@ end
       end
     end
 
-    it "keeps mixed dense and sparse batches causal at checkpoint QSA geometry" do
-      unless qwen4_attention_check_qsa_batch_regression
-        pending!("Metal device is unavailable")
-        next
+    {false, true}.each do |kv_f16|
+      it "keeps mixed dense and sparse batches causal with #{kv_f16 ? "FP16" : "FP32"} KV" do
+        unless qwen4_attention_check_qsa_batch_regression(kv_f16)
+          pending!("Metal device is unavailable")
+          next
+        end
       end
     end
   end

@@ -58,13 +58,14 @@ require "./mtp/draft"
 
       def initialize(@checkpoint : Checkpoint, @context : Int32, *, resident_weights : Bool = false,
                      metal_graph : Bool = false, staging_pread : Bool = false, @prefill_batch : Int32 = 1,
-                     mtp : Bool = false, fast_prefill : Bool = false)
+                     mtp : Bool = false, fast_prefill : Bool = false, kv_f16 : Bool = false)
         raise ArgumentError.new("Qwen4 context must be 1..#{MAX_CONTEXT}") unless @context.in?(1..MAX_CONTEXT)
 
         if staging_pread && (!metal_graph || resident_weights)
           raise ArgumentError.new("Qwen4 pread staging requires the windowed Metal graph")
         end
 
+        raise ArgumentError.new("Qwen4 FP16 KV requires the Metal graph") if kv_f16 && !metal_graph
         if fast_prefill && !(metal_graph && resident_weights && @prefill_batch == MAX_PREFILL_BATCH)
           raise ArgumentError.new("Qwen4 fast prefill requires the resident Metal graph with batch #{MAX_PREFILL_BATCH}")
         end
@@ -126,7 +127,7 @@ require "./mtp/draft"
           if metal_graph
             @graph = Graph.new(weights, configs, @context, @hidden, @streams, @rank, @eps, @vocab_size,
               @ple_layer, @ple_elements, positive(gguf, "ple.conv_kernel"), positive(gguf, "ple.ngram_size"),
-              resident: resident_weights, staging_pread: staging_pread, prefill_batch: @prefill_batch, mtp: mtp, fast_prefill: fast_prefill)
+              resident: resident_weights, staging_pread: staging_pread, prefill_batch: @prefill_batch, mtp: mtp, fast_prefill: fast_prefill, kv_f16: kv_f16)
             if mtp
               @draft = Mtp::DraftGraph.new(weights, @context, prefill_batch: Math.min(@prefill_batch, MAX_MTP_PREFILL_BATCH))
             end
