@@ -24,10 +24,8 @@ static inline uchar2 qwen4_w64_q4k_scale_min(uint sub_block, device const uchar*
     };
 }
 
-// Decode four consecutive values from one Q4_K packed byte vector. A lane
-// handles two such vectors (eight quantized weights) when staging an N64xK32
-// tile, amortizing scale and block-header loads across the vector.
-static inline void qwen4_w64_decode_q4k4(
+// An aligned K64 slice covers both nibble groups of a Q4_K sub-block pair.
+static inline void qwen4_w64_decode_q4k_pair(
     device const uchar* weights,
     ulong row_block_offset,
     uint sub_block,
@@ -35,21 +33,25 @@ static inline void qwen4_w64_decode_q4k4(
     threadgroup half* destination) {
     const float d = qwen4_w64_load_f16_le(weights, row_block_offset);
     const float dmin = qwen4_w64_load_f16_le(weights, row_block_offset + 2ul);
-    const uchar2 scale_min = qwen4_w64_q4k_scale_min(sub_block, weights + row_block_offset + 4ul);
+    const device uchar* scales = weights + row_block_offset + 4ul;
+    const uchar2 lo = qwen4_w64_q4k_scale_min(sub_block, scales);
+    const uchar2 hi = qwen4_w64_q4k_scale_min(sub_block + 1u, scales);
     const uchar4 packed = *reinterpret_cast<device const uchar4*>(
         weights + row_block_offset + 16ul + ulong(sub_block / 2u) * 32ul + ulong(lane_base));
-    const float scaled = d * float(scale_min.x);
-    const float minimum = dmin * float(scale_min.y);
+    const float scale_lo = d * float(lo.x);
+    const float min_lo = dmin * float(lo.y);
+    const float scale_hi = d * float(hi.x);
+    const float min_hi = dmin * float(hi.y);
     for (uint i = 0u; i < 4u; ++i) {
-        const uint code = (sub_block & 1u) == 0u ? (uint(packed[i]) & 0x0fu) : (uint(packed[i]) >> 4u);
-        destination[i] = half(scaled * float(code) - minimum);
+        destination[i] = half(scale_lo * float(packed[i] & 0x0fu) - min_lo);
+        destination[i + 32u] = half(scale_hi * float(packed[i] >> 4u) - min_hi);
     }
 }
 
 // W64xM32 tile: four route fragments each serve two SIMD groups. Each SIMD
 // group owns 32 outputs (four 8-column MMA accumulators), so one staged
-// activation fragment feeds four output fragments. The full weight tile is
-// staged once per K32 block.
+// activation fragment feeds four output fragments. A K64 stage unpacks
+// both halves of one Q4_K nibble pair before the next group barrier.
 kernel void qwen4_moe_mma_q4k_down_w64(
     device const uchar* weights [[buffer(0)]],
     device const float* input [[buffer(1)]],
@@ -61,15 +63,15 @@ kernel void qwen4_moe_mma_q4k_down_w64(
     ushort simd [[simdgroup_index_in_threadgroup]]) {
     constexpr uint ROUTES = 32u;
     constexpr uint OUTPUTS = 64u;
-    constexpr uint K = 32u;
+    constexpr uint K = 64u;
     constexpr uint THREADS = 256u;
-    constexpr uint STATIC_TG_BYTES = ROUTES * K * sizeof(half) +
-        OUTPUTS * K * sizeof(half) + ROUTES * OUTPUTS * sizeof(float);
-    static_assert(STATIC_TG_BYTES <= 16u * 1024u, "W64 Q4_K tile exceeds the 16 KiB threadgroup budget");
-
-    threadgroup half activation_tile[ROUTES * K];
-    threadgroup half weight_tile[OUTPUTS * K];
-    threadgroup float result_tile[ROUTES * OUTPUTS];
+    constexpr uint stage_bytes = (ROUTES + OUTPUTS) * K * sizeof(half);
+    constexpr uint result_bytes = ROUTES * OUTPUTS * sizeof(float);
+    constexpr uint scratch_bytes = stage_bytes > result_bytes ? stage_bytes : result_bytes;
+    static_assert(scratch_bytes <= 16u * 1024u, "threadgroup footprint under shader validation");
+    threadgroup uint scratch[scratch_bytes / sizeof(uint)];
+    threadgroup half* activation_tile = reinterpret_cast<threadgroup half*>(scratch);
+    threadgroup half* weight_tile = activation_tile + ROUTES * K;
 
     const uint blocks_per_row = params[0];
     const uint output_dim = params[1];
@@ -87,6 +89,7 @@ kernel void qwen4_moe_mma_q4k_down_w64(
     const ulong row_bytes = ulong(blocks_per_row) * 144ul;
     const ulong expert_bytes = ulong(output_dim) * row_bytes;
     const uint route_base = route_fragment * 8u;
+    const bool active = route_base < count;
     const uint tile_output_base = output_fragment * 32u;
     simdgroup_float8x8 accumulator0 = make_filled_simdgroup_matrix<float, 8>(0.0f);
     simdgroup_float8x8 accumulator1 = make_filled_simdgroup_matrix<float, 8>(0.0f);
@@ -107,8 +110,7 @@ kernel void qwen4_moe_mma_q4k_down_w64(
             activation_tile[index] = value;
         }
 
-        // There are eight four-byte vectors per output row. With 256 threads,
-        // each lane decodes two vectors (eight weights) into the shared tile.
+        // Each packed vector supplies four values to each of the two K32 halves.
         for (uint vector_index = uint(tid); vector_index < OUTPUTS * 8u; vector_index += THREADS) {
             const uint output_local = vector_index / 8u;
             const uint vector_in_row = vector_index & 7u;
@@ -121,32 +123,38 @@ kernel void qwen4_moe_mma_q4k_down_w64(
                 const uint sub_block = (absolute_k & 255u) / 32u;
                 const ulong row_block_offset = ulong(expert) * expert_bytes +
                     ulong(output_channel) * row_bytes + ulong(block) * 144ul;
-                qwen4_w64_decode_q4k4(weights, row_block_offset, sub_block, lane_base & 31u, destination);
+                qwen4_w64_decode_q4k_pair(weights, row_block_offset, sub_block, lane_base, destination);
             } else {
-                for (uint i = 0u; i < 4u; ++i) destination[i] = 0.0h;
+                for (uint i = 0u; i < 4u; ++i) destination[i] = destination[i + 32u] = 0.0h;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        simdgroup_half8x8 activations, weights0, weights1, weights2, weights3;
-        for (uint k_local = 0u; k_local < K; k_local += 8u) {
-            simdgroup_load(activations, activation_tile + route_base * K + k_local, K);
-            simdgroup_load(weights0, weight_tile + tile_output_base * K + k_local, K, 0, true);
-            simdgroup_load(weights1, weight_tile + (tile_output_base + 8u) * K + k_local, K, 0, true);
-            simdgroup_load(weights2, weight_tile + (tile_output_base + 16u) * K + k_local, K, 0, true);
-            simdgroup_load(weights3, weight_tile + (tile_output_base + 24u) * K + k_local, K, 0, true);
-            simdgroup_multiply_accumulate(accumulator0, activations, weights0, accumulator0);
-            simdgroup_multiply_accumulate(accumulator1, activations, weights1, accumulator1);
-            simdgroup_multiply_accumulate(accumulator2, activations, weights2, accumulator2);
-            simdgroup_multiply_accumulate(accumulator3, activations, weights3, accumulator3);
+        if (active) {
+            simdgroup_half8x8 activations, weights0, weights1, weights2, weights3;
+            for (uint k_local = 0u; k_local < K; k_local += 8u) {
+                simdgroup_load(activations, activation_tile + route_base * K + k_local, K);
+                simdgroup_load(weights0, weight_tile + tile_output_base * K + k_local, K, 0, true);
+                simdgroup_load(weights1, weight_tile + (tile_output_base + 8u) * K + k_local, K, 0, true);
+                simdgroup_load(weights2, weight_tile + (tile_output_base + 16u) * K + k_local, K, 0, true);
+                simdgroup_load(weights3, weight_tile + (tile_output_base + 24u) * K + k_local, K, 0, true);
+                simdgroup_multiply_accumulate(accumulator0, activations, weights0, accumulator0);
+                simdgroup_multiply_accumulate(accumulator1, activations, weights1, accumulator1);
+                simdgroup_multiply_accumulate(accumulator2, activations, weights2, accumulator2);
+                simdgroup_multiply_accumulate(accumulator3, activations, weights3, accumulator3);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    simdgroup_store(accumulator0, result_tile + route_base * OUTPUTS + tile_output_base, OUTPUTS);
-    simdgroup_store(accumulator1, result_tile + route_base * OUTPUTS + tile_output_base + 8u, OUTPUTS);
-    simdgroup_store(accumulator2, result_tile + route_base * OUTPUTS + tile_output_base + 16u, OUTPUTS);
-    simdgroup_store(accumulator3, result_tile + route_base * OUTPUTS + tile_output_base + 24u, OUTPUTS);
+    // The last K iteration has finished reading both operand tiles.
+    threadgroup float* result_tile = reinterpret_cast<threadgroup float*>(scratch);
+    if (active) {
+        simdgroup_store(accumulator0, result_tile + route_base * OUTPUTS + tile_output_base, OUTPUTS);
+        simdgroup_store(accumulator1, result_tile + route_base * OUTPUTS + tile_output_base + 8u, OUTPUTS);
+        simdgroup_store(accumulator2, result_tile + route_base * OUTPUTS + tile_output_base + 16u, OUTPUTS);
+        simdgroup_store(accumulator3, result_tile + route_base * OUTPUTS + tile_output_base + 24u, OUTPUTS);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint index = uint(tid); index < ROUTES * OUTPUTS; index += THREADS) {

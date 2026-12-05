@@ -63,6 +63,7 @@ kernel void qwen4_moe_mma_iq4xs_gate_up_w64(
     threadgroup half* up_tile = gate_tile + OUTPUTS * K;
 
     const uint route_base = (uint(simd) / 2u) * 8u;
+    const bool active = route_base < route_count;
     const uint out_base = (uint(simd) & 1u) * (OUTPUTS / 2u);
     const uint output_base = group.x * OUTPUTS;
     const ulong row_bytes = ulong(blocks_per_row) * 136ul;
@@ -114,25 +115,28 @@ kernel void qwen4_moe_mma_iq4xs_gate_up_w64(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        simdgroup_half8x8 activation, weight;
-        for (uint k_fragment = 0u; k_fragment < K; k_fragment += 8u) {
-            simdgroup_load(activation, activation_tile + route_base * K + k_fragment, K);
-            simdgroup_load(weight, gate_tile + (out_base + 0u) * K + k_fragment, K, 0, true);
-            simdgroup_multiply_accumulate(gate_acc0, activation, weight, gate_acc0);
-            simdgroup_load(weight, up_tile + (out_base + 0u) * K + k_fragment, K, 0, true);
-            simdgroup_multiply_accumulate(up_acc0, activation, weight, up_acc0);
-            simdgroup_load(weight, gate_tile + (out_base + 8u) * K + k_fragment, K, 0, true);
-            simdgroup_multiply_accumulate(gate_acc1, activation, weight, gate_acc1);
-            simdgroup_load(weight, up_tile + (out_base + 8u) * K + k_fragment, K, 0, true);
-            simdgroup_multiply_accumulate(up_acc1, activation, weight, up_acc1);
-            simdgroup_load(weight, gate_tile + (out_base + 16u) * K + k_fragment, K, 0, true);
-            simdgroup_multiply_accumulate(gate_acc2, activation, weight, gate_acc2);
-            simdgroup_load(weight, up_tile + (out_base + 16u) * K + k_fragment, K, 0, true);
-            simdgroup_multiply_accumulate(up_acc2, activation, weight, up_acc2);
-            simdgroup_load(weight, gate_tile + (out_base + 24u) * K + k_fragment, K, 0, true);
-            simdgroup_multiply_accumulate(gate_acc3, activation, weight, gate_acc3);
-            simdgroup_load(weight, up_tile + (out_base + 24u) * K + k_fragment, K, 0, true);
-            simdgroup_multiply_accumulate(up_acc3, activation, weight, up_acc3);
+        // Empty SIMD groups still stage operands and reach both group barriers.
+        if (active) {
+            simdgroup_half8x8 activation, weight;
+            for (uint k_fragment = 0u; k_fragment < K; k_fragment += 8u) {
+                simdgroup_load(activation, activation_tile + route_base * K + k_fragment, K);
+                simdgroup_load(weight, gate_tile + (out_base + 0u) * K + k_fragment, K, 0, true);
+                simdgroup_multiply_accumulate(gate_acc0, activation, weight, gate_acc0);
+                simdgroup_load(weight, up_tile + (out_base + 0u) * K + k_fragment, K, 0, true);
+                simdgroup_multiply_accumulate(up_acc0, activation, weight, up_acc0);
+                simdgroup_load(weight, gate_tile + (out_base + 8u) * K + k_fragment, K, 0, true);
+                simdgroup_multiply_accumulate(gate_acc1, activation, weight, gate_acc1);
+                simdgroup_load(weight, up_tile + (out_base + 8u) * K + k_fragment, K, 0, true);
+                simdgroup_multiply_accumulate(up_acc1, activation, weight, up_acc1);
+                simdgroup_load(weight, gate_tile + (out_base + 16u) * K + k_fragment, K, 0, true);
+                simdgroup_multiply_accumulate(gate_acc2, activation, weight, gate_acc2);
+                simdgroup_load(weight, up_tile + (out_base + 16u) * K + k_fragment, K, 0, true);
+                simdgroup_multiply_accumulate(up_acc2, activation, weight, up_acc2);
+                simdgroup_load(weight, gate_tile + (out_base + 24u) * K + k_fragment, K, 0, true);
+                simdgroup_multiply_accumulate(gate_acc3, activation, weight, gate_acc3);
+                simdgroup_load(weight, up_tile + (out_base + 24u) * K + k_fragment, K, 0, true);
+                simdgroup_multiply_accumulate(up_acc3, activation, weight, up_acc3);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -140,14 +144,16 @@ kernel void qwen4_moe_mma_iq4xs_gate_up_w64(
     threadgroup float* gate_result = reinterpret_cast<threadgroup float*>(scratch);
     threadgroup float* up_result = gate_result + route_rows * OUTPUTS;
     const uint result_offset = route_base * OUTPUTS + out_base;
-    simdgroup_store(gate_acc0, gate_result + result_offset + 0u, OUTPUTS);
-    simdgroup_store(up_acc0, up_result + result_offset + 0u, OUTPUTS);
-    simdgroup_store(gate_acc1, gate_result + result_offset + 8u, OUTPUTS);
-    simdgroup_store(up_acc1, up_result + result_offset + 8u, OUTPUTS);
-    simdgroup_store(gate_acc2, gate_result + result_offset + 16u, OUTPUTS);
-    simdgroup_store(up_acc2, up_result + result_offset + 16u, OUTPUTS);
-    simdgroup_store(gate_acc3, gate_result + result_offset + 24u, OUTPUTS);
-    simdgroup_store(up_acc3, up_result + result_offset + 24u, OUTPUTS);
+    if (active) {
+        simdgroup_store(gate_acc0, gate_result + result_offset + 0u, OUTPUTS);
+        simdgroup_store(up_acc0, up_result + result_offset + 0u, OUTPUTS);
+        simdgroup_store(gate_acc1, gate_result + result_offset + 8u, OUTPUTS);
+        simdgroup_store(up_acc1, up_result + result_offset + 8u, OUTPUTS);
+        simdgroup_store(gate_acc2, gate_result + result_offset + 16u, OUTPUTS);
+        simdgroup_store(up_acc2, up_result + result_offset + 16u, OUTPUTS);
+        simdgroup_store(gate_acc3, gate_result + result_offset + 24u, OUTPUTS);
+        simdgroup_store(up_acc3, up_result + result_offset + 24u, OUTPUTS);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint i = uint(tid); i < route_count * OUTPUTS; i += 256u) {

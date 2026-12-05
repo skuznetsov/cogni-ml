@@ -1664,6 +1664,47 @@ with the first selected expert in its last round. All 52 Qwen4 specs passed
 under Metal API and GPU Validation. All 236 teacher-forced decode logit rows
 and 24 profiled prefill logit rows matched bitwise.
 
+### Skip empty MoE matrix fragments and stage Q4_K nibble pairs
+
+The resident W64 MoE kernels omit matrix operations and result stores for
+8-route fragments with no live routes. All threads still stage operands and
+reach the same threadgroup barriers. The Q4_K down projection stages K64
+at a time so one vector load supplies both 32-value halves. It preserves
+the original K order in the accumulation and reuses the staging allocation
+for output after the last operand barrier. Static threadgroup storage is
+12 KiB for down and 16 KiB for gate/up.
+
+On the 64 GiB M2 Max, a profiled Release replay of the third 512-token
+chunk of a 1,536-token Crystal prompt gave the following medians (two
+runs per arm). The full FP32 logit digest was identical in every arm.
+
+| W64 routed MoE | GPU (ms) | Gate/up (ms) | Down (ms) |
+| --- | ---: | ---: | ---: |
+| Previous W64 | 991.45 | 255.41 | 176.75 |
+| Skip empty fragments | 913.15 | 211.53 | 150.33 |
+| Skip and stage K64 | 895.45 | 211.68 | 134.83 |
+
+In a separate paired trial, unpacking both Q4_K nibbles from one vector
+load reduced the down stage from 135.37 to 133.24 ms. The replay sampled
+different thermal and cache conditions from the first panel, so compare
+only the arms within each trial.
+
+The two route-map checks used real W512 routing from layers 12 and 31,
+515 output channels, deterministic Q4_K test weights, and both Metal
+API and GPU Validation. Singleton and partial route tiles matched the
+previous kernel bitwise and left the output guards intact. All 52 Qwen4
+specifications passed under both validation layers.
+
+An uninstrumented same-process Release A/B used the same 1,536-token
+prompt with `--fast-prefill --mtp`. The harness observed 120 gate and 120
+down dispatches per run for the selected arm. After one warm-up per arm,
+median time to the first token fell from 3.486 s to 3.024 s (441 to 508
+prompt tokens/s, including draft seeding). Three of four adjacent pairs
+improved. All runs generated the same 64 IDs, and generation after the
+first ID stayed at 54.6–54.7 tok/s by arm median. The 2,050-token sparse
+boundary fixture matched the previous seven output IDs with and
+without MTP under both validation layers.
+
 ### Batched native MTP draft
 
 The single MTP block encodes one command buffer per prefill chunk. Each
