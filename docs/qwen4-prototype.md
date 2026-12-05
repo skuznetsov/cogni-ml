@@ -3288,3 +3288,28 @@ Neither layout advanced to a full-model test. W2 regressed across
 both run orders and W3 offered no actionable gain. The benchmark
 source, validation, and timings are in
 `build/qwen4-q5k-mini-mma-54ac7e75/`.
+
+### Resident MoE bindings during MTP
+
+Each target advance used to validate and bind eight MoE tensors per
+layer before encoding. The resident graph now keeps the resulting views
+per layer after the first successful bind. The views borrow the existing
+backbone buffer. The staged graph still binds weights within the active
+layer window.
+
+An isolated Release A/B changed only the resident target MoE binding.
+Both arms used the same model, width-1536 prefill and native MTP. The
+1,536-token Crystal prompt and 88-token prose prompt each generated 96
+IDs per run. Every output ID matched. Across ABBA and BAAB the cache
+reduced generation wall time outside command waits by 24.6–41.5 ms in
+all eight adjacent pairs (median 36.2 ms). The largest A/A difference for
+that interval was 4.9 ms across four control pairs. Total generation wall
+time fell in six of eight pairs (median 46.9 ms), with GPU time changing by
+up to 104.1 ms between runs. The outside-wait interval is the primary
+measurement of this host-side change. The benchmark logs are under
+`build/qwen4-tg-prebind/`.
+
+With the cache installed, Metal API and GPU validation passed all 54
+Qwen4 specs. Resident greedy and MTP matched the seven expected IDs
+across the QSA sparse boundary. The windowed width-128 smoke matched the
+previous logit digest and all 16 output IDs.

@@ -248,6 +248,7 @@ require "./greedy_head"
       @layers = [] of Layer
       @buffers = [] of ML::MetalBuffer
       @staging : ExpertStaging? = nil
+      @resident_moe = [] of Moe::Weights?
       @ple : Ple? = nil
       @closed = false
       @greedy_head : GreedyHead? = nil
@@ -285,7 +286,11 @@ require "./greedy_head"
           ple = Ple.new(@width, @streams, @ple_elements, ple_taps, ple_ngram, eps,
             @weights.tensor("blk.#{@ple_layer}.ple_conv1d.weight"))
           @ple = ple
-          @staging = ExpertStaging.new(@weights, staging_pread, @prefill_batch) unless resident
+          if resident
+            @resident_moe = Array(Moe::Weights?).new(configs.size, nil)
+          else
+            @staging = ExpertStaging.new(@weights, staging_pread, @prefill_batch)
+          end
 
           hidden_bytes = @width.to_i64 * sizeof(Float32)
           scratch_bytes = Math.max(@layers.max_of { |layer| layer.workspace_bytes(@prefill_batch) },
@@ -436,7 +441,10 @@ require "./greedy_head"
         if staging
           @weights.moe.encode_router(encoder, weights.tensor("ffn_gate_inp.weight"), mixed, @scratch, staging.route, slots)
         else
-          bound = @weights.moe.bind_weights(@weights.gguf, index) { |info| @weights.tensor_view(info) }
+          # The resident views borrow the backbone buffer for the graph's lifetime.
+          bound = @resident_moe[index] ||= @weights.moe.bind_weights(@weights.gguf, index) do |info|
+            @weights.tensor_view(info)
+          end
           @weights.moe.encode(encoder, bound, mixed, @block, @scratch, slots)
           combine(encoder, temporary, streams, slots)
         end
