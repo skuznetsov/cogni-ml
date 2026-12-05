@@ -850,7 +850,7 @@ route IDs in those chunks matched the concatenated width-128 captures.
 Resident greedy decoding accepts an opt-in `--prefill-batch 512`.
 The checkpoint gathers PLE in reads covering at most 128 tokens
 each and carries both predecessor IDs across read boundaries. The
-windowed and MTP caps remain 128 and 64 respectively.
+windowed prefill and native MTP draft still have caps of 128 and 64.
 
 In a same-process width 128/512/512/128 trial on the 64 GiB M2 Max,
 the common 1,540-token suffix starting at position 512 took
@@ -1044,6 +1044,13 @@ populate only the attention K/V and index-key caches. Completed pools are
 built at their original positions. During decode, a two-row catch-up
 shares one command buffer and evaluates the draft FFN and greedy head for
 the final row.
+
+The resident CLI accepts `--fast-prefill --mtp --prefill-batch 512`. The
+target uses the same full-width kernels as fast-prefill greedy. Draft
+cache seeding partitions each captured target chunk into batches of at
+most 64, carrying the last target residual across both draft and target
+chunk boundaries. Compare generated IDs against greedy with the same
+fast-prefill setting.
 
 On a 2,050-token prompt at width 32, batching reduces the draft prefill
 from 2,050 command buffers to 65. The attention regression fixture

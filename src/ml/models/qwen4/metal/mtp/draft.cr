@@ -41,7 +41,7 @@ require "../greedy_head"
 
       @weights : ML::GGUF::Qwen4::Metal::MappedWeights
       @capacity : Int32
-      @prefill_batch : Int32
+      getter prefill_batch : Int32
       @position = 0
       @failed = false
       @closed = false

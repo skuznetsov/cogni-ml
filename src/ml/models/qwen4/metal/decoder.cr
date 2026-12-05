@@ -65,11 +65,11 @@ require "./mtp/draft"
           raise ArgumentError.new("Qwen4 pread staging requires the windowed Metal graph")
         end
 
-        if fast_prefill && !(metal_graph && resident_weights && @prefill_batch == MAX_PREFILL_BATCH && !mtp)
+        if fast_prefill && !(metal_graph && resident_weights && @prefill_batch == MAX_PREFILL_BATCH)
           raise ArgumentError.new("Qwen4 fast prefill requires the resident Metal graph with batch #{MAX_PREFILL_BATCH}")
         end
 
-        max_prefill_batch = metal_graph ? Graph.max_prefill_batch(resident_weights, mtp) : 1
+        max_prefill_batch = metal_graph ? Graph.max_prefill_batch(resident_weights, mtp, fast_prefill: fast_prefill) : 1
         unless @prefill_batch.in?(1..max_prefill_batch)
           raise ArgumentError.new("Qwen4 prefill batch must be 1..#{max_prefill_batch} for this mode")
         end
@@ -128,7 +128,7 @@ require "./mtp/draft"
               @ple_layer, @ple_elements, positive(gguf, "ple.conv_kernel"), positive(gguf, "ple.ngram_size"),
               resident: resident_weights, staging_pread: staging_pread, prefill_batch: @prefill_batch, mtp: mtp, fast_prefill: fast_prefill)
             if mtp
-              @draft = Mtp::DraftGraph.new(weights, @context, prefill_batch: @prefill_batch)
+              @draft = Mtp::DraftGraph.new(weights, @context, prefill_batch: Math.min(@prefill_batch, MAX_MTP_PREFILL_BATCH))
             end
           else
             configs.each do |config|
@@ -288,10 +288,14 @@ require "./mtp/draft"
         prompt.each_slice(@prefill_batch) do |chunk|
           logits = advance_graph(graph, chunk, @position + chunk.size == prompt.size, capture: true)
           @position += chunk.size
-          draft_inputs = [prior]
-          (chunk.size - 1).times { |slot| draft_inputs << graph.captured_stream(slot) }
-          draft.advance(chunk, draft_inputs)
-          prior = graph.captured_stream(chunk.size - 1)
+          offset = 0
+          chunk.each_slice(draft.prefill_batch) do |draft_chunk|
+            draft_inputs = [prior]
+            (draft_chunk.size - 1).times { |slot| draft_inputs << graph.captured_stream(offset + slot) }
+            draft.advance(draft_chunk, draft_inputs)
+            offset += draft_chunk.size
+            prior = graph.captured_stream(offset - 1)
+          end
         end
         {self.class.greedy(logits.not_nil!), prior}
       end

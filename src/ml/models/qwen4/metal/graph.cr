@@ -20,8 +20,8 @@ require "./greedy_head"
       MAX_WINDOWED_PREFILL_BATCH = 128
       MAX_MTP_PREFILL_BATCH      =  64
 
-      def self.max_prefill_batch(resident : Bool, mtp : Bool) : Int32
-        return MAX_MTP_PREFILL_BATCH if mtp
+      def self.max_prefill_batch(resident : Bool, mtp : Bool, *, fast_prefill : Bool = false) : Int32
+        return MAX_MTP_PREFILL_BATCH if mtp && !fast_prefill
         resident ? MAX_PREFILL_BATCH : MAX_WINDOWED_PREFILL_BATCH
       end
 
@@ -254,7 +254,7 @@ require "./greedy_head"
                      @streams : Int32, rank : Int32, eps : Float32, @vocab : Int32,
                      @ple_layer : Int32, @ple_elements : Int32, ple_taps : Int32, ple_ngram : Int32,
                      *, resident : Bool, staging_pread : Bool, @prefill_batch : Int32, mtp : Bool = false, @fast_prefill : Bool = false)
-        max_prefill_batch = Graph.max_prefill_batch(resident, mtp)
+        max_prefill_batch = Graph.max_prefill_batch(resident, mtp, fast_prefill: @fast_prefill)
         unless @prefill_batch.in?(1..max_prefill_batch)
           raise ArgumentError.new("Qwen4 Metal prefill batch must be 1..#{max_prefill_batch} for this mode")
         end
