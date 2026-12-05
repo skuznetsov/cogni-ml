@@ -1643,6 +1643,27 @@ the 47 tokens after the first output, with four runs per arm. Greedy and
 MTP also matched the existing seven-token digest at the sparse QSA
 boundary with Metal API and GPU Validation.
 
+### Exclude selected experts in the local top-k candidate list
+
+The router now removes the winning expert from its lane's candidate list
+in each top-k round. This replaces the per-candidate scan of every earlier
+winner. Invalid lanes and removed candidates use negative infinity. Valid
+softmax probabilities include zero, so underflowed scores still participate
+in the existing lowest-ID tie break.
+
+In a paired resident Release replay on the M2 Max, the one-token median
+fell from 25.33 to 24.69 ms, with 0.51 ms median paired savings and all
+seven paired blocks faster. The two-token median fell from 31.91 to
+31.45 ms, with 0.49 ms median paired savings. One of the two replay
+orders favored the previous kernel at width two. Across nine matched warm
+512-token chunks, the router stage fell from 7.26 to 6.49 ms and whole
+GPU time stayed within 0.5 ms by paired median.
+
+The new spec checks ties and zero probabilities on a partial expert group
+with the first selected expert in its last round. All 52 Qwen4 specs passed
+under Metal API and GPU Validation. All 236 teacher-forced decode logit rows
+and 24 profiled prefill logit rows matched bitwise.
+
 ### Batched native MTP draft
 
 The single MTP block encodes one command buffer per prefill chunk. Each

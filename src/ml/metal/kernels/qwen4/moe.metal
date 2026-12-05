@@ -105,7 +105,8 @@ kernel void qwen4_moe_route(
     }
     const float full_exp_sum = simd_sum(local_exp_sum);
     for (uint round = 0u; round < 8u; ++round) {
-        lane_probs[round] /= full_exp_sum;
+        lane_probs[round] = lane_ids[round] < expert_count
+            ? lane_probs[round] / full_exp_sum : -INFINITY;
     }
 
     uint selected_ids[8];
@@ -116,14 +117,6 @@ kernel void qwen4_moe_route(
         uint local_best_id = 0xffffffffu;
         for (uint round = 0u; round < 8u; ++round) {
             const uint expert = lane_ids[round];
-            if (expert >= expert_count) continue;
-
-            bool already_selected = false;
-            for (uint previous = 0u; previous < rank; ++previous) {
-                already_selected = already_selected || (selected_ids[previous] == expert);
-            }
-            if (already_selected) continue;
-
             const float probability = lane_probs[round];
             if (probability > local_best_prob ||
                 (probability == local_best_prob && expert < local_best_id)) {
@@ -137,6 +130,9 @@ kernel void qwen4_moe_route(
             ? local_best_id
             : 0xffffffffu;
         const uint best_id = simd_min(tie_candidate);
+        // Unselected valid probabilities are nonnegative, including underflow
+        // to zero. Only the lane owning the winning expert changes its list.
+        if ((best_id & 31u) == lane) lane_probs[best_id >> 5u] = -INFINITY;
         selected_ids[rank] = best_id;
         selected_probs[rank] = best_probability;
         selected_sum += best_probability;

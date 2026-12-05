@@ -141,6 +141,42 @@ require "../src/ml/metal/process_lease"
       file.try &.delete
     end
 
+    it "preserves top-k tie order when the remaining probabilities underflow" do
+      lease = ML::Metal::ProcessLease.acquire
+      buffers = [] of ML::MetalBuffer
+      begin
+        unless ML::Metal::Device.init!
+          pending!("Metal device is unavailable")
+          next
+        end
+
+        hidden, experts, top_k, tokens = 256, 35, 8, 2
+        moe = Qwen4Moe.new(hidden, 256, 32, experts, top_k)
+        router = Array(Float32).new(experts * hidden, 0_f32)
+        router[(experts - 1) * hidden] = 1_000_f32
+        input = Array(Float32).new(tokens * hidden, 0_f32)
+        input[0] = 1_f32
+        weights = ML::MetalBuffer.from_array(router)
+        activations = ML::MetalBuffer.from_array(input)
+        logits = ML::MetalBuffer.new(tokens.to_i64 * experts * sizeof(Float32))
+        ids = ML::MetalBuffer.new(tokens.to_i64 * top_k * sizeof(UInt32))
+        probabilities = ML::MetalBuffer.new(tokens.to_i64 * top_k * sizeof(Float32))
+        buffers.concat({weights, activations, logits, ids, probabilities})
+        qwen4_moe_encode do |encoder|
+          moe.encode_router(encoder, Qwen4Moe::View.new(weights), Qwen4Moe::View.new(activations),
+            Qwen4Moe::View.new(logits), Qwen4Moe::Route.new(Qwen4Moe::View.new(ids), Qwen4Moe::View.new(probabilities)), tokens)
+        end
+
+        actual_ids = ids.contents.as(UInt32*).to_slice(tokens * top_k)
+        actual_ids[0, top_k].to_a.should eq([34_u32, 0_u32, 1_u32, 2_u32, 3_u32, 4_u32, 5_u32, 6_u32])
+        actual_ids[top_k, top_k].to_a.should eq((0_u32...8_u32).to_a)
+        probabilities.read(tokens * top_k).should eq([1_f32] + Array(Float32).new(7, 0_f32) + Array(Float32).new(8, 0.125_f32))
+      ensure
+        buffers.each &.release
+        lease.close
+      end
+    end
+
     it "matches the full CPU MoE for independent tokens, including a top-k tie" do
       lease = ML::Metal::ProcessLease.acquire
       buffers = [] of ML::MetalBuffer
