@@ -374,7 +374,7 @@ require "../src/ml/metal/process_lease"
         tiled_rows[config.key_dim].should_not eq(tiled_rows[config.key_dim + config.state_size])
         tiled_rows[2 * config.key_dim].should_not eq(tiled_rows[2 * config.key_dim + config.state_size])
 
-        inputs = Array(Array(Float32)).new(36) do |token|
+        inputs = Array(Array(Float32)).new(548) do |token|
           Array(Float32).new(hidden) do |column|
             (((token * 11 + column * 5 + token // 3) % 23).to_f32 - 11.0_f32) * 0.12_f32
           end
@@ -384,7 +384,7 @@ require "../src/ml/metal/process_lease"
 
         recurrent = Qwen4RecurrentMetalBlock.new(config)
         scalar_recurrent = Qwen4RecurrentMetalBlock.new(config)
-        required_workspace = recurrent.not_nil!.workspace_bytes(32)
+        required_workspace = recurrent.not_nil!.workspace_bytes(512)
         guard_bytes = 64_i64
         canary = -1234.5_f32
         workspace = ML::MetalBuffer.new(required_workspace + 2 * guard_bytes)
@@ -396,7 +396,7 @@ require "../src/ml/metal/process_lease"
         scalar_outputs = [] of Float32
         offset = 0
         wrong_proposal = Array(Float32).new(hidden, 1.7_f32)
-        [{1, false}, {2, true}, {32, nil}, {1, false}].each do |tokens, decision|
+        [{1, false}, {2, true}, {32, nil}, {512, nil}, {1, false}].each do |tokens, decision|
           rows = inputs[offset, tokens]
           rows << wrong_proposal if decision == false
           dispatch_tokens = rows.size
@@ -455,7 +455,7 @@ require "../src/ml/metal/process_lease"
         suffix_start = guard_elements + (required_workspace // sizeof(Float32)).to_i32
         guarded[suffix_start, guard_elements].each { |value| value.should eq(canary) }
 
-        puts "Qwen4 recurrent chunk parity: max GPU/CPU output delta=#{max_output_delta}, GPU/scalar delta=#{gpu_scalar_delta}, final persistent-state delta=#{state_delta}; chunk widths=2,2,32,2 with reject, accept, normal, reject; nonzero workspace offset guarded"
+        puts "Qwen4 recurrent chunk parity: max GPU/CPU output delta=#{max_output_delta}, GPU/scalar delta=#{gpu_scalar_delta}, final persistent-state delta=#{state_delta}; chunk widths=2,2,32,512,2 with reject, accept, normal, normal, reject; nonzero workspace offset guarded"
       ensure
         recurrent.try &.close
         scalar_recurrent.try &.close

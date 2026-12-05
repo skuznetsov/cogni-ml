@@ -197,9 +197,28 @@ kernel void qwen4_recurrent_delta_step(
     output[gid] = result * scale;
 }
 
+// Compute each token/head pair once before the per-state-row scan.
+kernel void qwen4_recurrent_prepare_decay(
+    device float* beta_alpha [[buffer(0)]],
+    device const float* dt_bias [[buffer(1)]],
+    device const float* ssm_a [[buffer(2)]],
+    constant uint& value_heads [[buffer(3)]],
+    constant uint& tokens [[buffer(4)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= tokens * value_heads) return;
+    const uint head = i % value_heads;
+    device float* row = beta_alpha + 2 * (i - head);
+    const float beta = qwen4_sigmoid(row[head]);
+    const float alpha = row[value_heads + head] + dt_bias[head];
+    const float decay = exp(qwen4_softplus(alpha) * ssm_a[head]);
+    row[head] = beta;
+    row[value_heads + head] = decay;
+}
+
 // One SIMD group owns one full 128-element state row for the entire causal
 // scan. Adjacent lanes access adjacent columns and keep four columns each.
-template<bool verify>
+template<bool verify, bool prepared = false>
 static inline void qwen4_recurrent_delta_chunk128_impl(
     device float* state,
     device const float* qkv,
@@ -228,9 +247,15 @@ static inline void qwen4_recurrent_delta_chunk128_impl(
 
     for (uint token = 0; token < tokens; ++token) {
         device const float* alpha_beta = beta_alpha + token * 2 * value_heads;
-        const float beta = qwen4_sigmoid(alpha_beta[head]);
-        const float alpha = alpha_beta[value_heads + head] + dt_bias[head];
-        const float decay = exp(qwen4_softplus(alpha) * ssm_a[head]);
+        float beta, decay;
+        if (prepared) {
+            beta = alpha_beta[head];
+            decay = alpha_beta[value_heads + head];
+        } else {
+            beta = qwen4_sigmoid(alpha_beta[head]);
+            const float alpha = alpha_beta[value_heads + head] + dt_bias[head];
+            decay = exp(qwen4_softplus(alpha) * ssm_a[head]);
+        }
 
         device const float* q = qkv + token * qkv_dim + key_offset;
         device const float* k = q + key_dim;
@@ -277,6 +302,27 @@ kernel void qwen4_recurrent_delta_chunk128(
     ushort simd_group [[simdgroup_index_in_threadgroup]])
 {
     qwen4_recurrent_delta_chunk128_impl<false>(state, qkv, beta_alpha, dt_bias, ssm_a, output, recurrent_offset, group_count, value_heads,
+        qkv_dim, scale, tokens, state, group, lane, simd_group);
+}
+
+kernel void qwen4_recurrent_delta_chunk128_prepared(
+    device float* state [[buffer(0)]],
+    device const float* qkv [[buffer(1)]],
+    device const float* beta_alpha [[buffer(2)]],
+    device const float* dt_bias [[buffer(3)]],
+    device const float* ssm_a [[buffer(4)]],
+    device float* output [[buffer(5)]],
+    constant uint& recurrent_offset [[buffer(6)]],
+    constant uint& group_count [[buffer(7)]],
+    constant uint& value_heads [[buffer(8)]],
+    constant uint& qkv_dim [[buffer(9)]],
+    constant float& scale [[buffer(10)]],
+    constant uint& tokens [[buffer(11)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort simd_group [[simdgroup_index_in_threadgroup]])
+{
+    qwen4_recurrent_delta_chunk128_impl<false, true>(state, qkv, beta_alpha, dt_bias, ssm_a, output, recurrent_offset, group_count, value_heads,
         qkv_dim, scale, tokens, state, group, lane, simd_group);
 }
 

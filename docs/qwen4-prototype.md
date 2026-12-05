@@ -2495,3 +2495,44 @@ specialization. The four paired changes were +0.56, -0.40, -1.07 and
 30.6 ms target-only budget. The specialization stays out of the decoder.
 See `build/qwen4-w3-q6k/results/matched-q6k3-20261205-130958/` and
 `build/qwen4-w3-q6k/projection-validation.log`.
+
+### Precomputed GDN coefficients for wide prefill
+
+For register-scan batches of at least 512 tokens, one Metal dispatch
+transforms the projected beta/alpha scratch in place to beta/decay.
+The scan reads one prepared pair per token and value head, reusing
+it across the 128 state rows. The state update and SIMD reduction
+order are preserved. The projection overwrites the scratch for
+each layer. There is no extra workspace or persistent state.
+Smaller chunks and the transactional W2 scan use the inline
+coefficient calculation.
+
+On the 64 GiB M2 Max with UD-IQ4_XS, each Release ABBA/BAAB panel
+reused a single resident graph. The prompt was the first 512 tokens
+or all 1,536 tokens of the canonical Crystal fixture. Each arm warmed
+up before timing. All measured final logits matched bitwise. Wall
+time covers prompt prefill on an open decoder.
+
+| Prompt width | Inline wall | Prepared wall | Inline GPU | Prepared GPU |
+| --- | ---: | ---: | ---: | ---: |
+| 512 | 692.68 ms | 685.64 ms | 677.53 ms | 669.19 ms |
+| 1,536 | 1,835.11 ms | 1,806.65 ms | 1,810.70 ms | 1,781.56 ms |
+
+All four pairs at each width favored prepared coefficients. The
+W1536 wall rate went from 837.0 to 850.2 tok/s. Matched wall savings
+were 1–10 ms at W512 and 24–32 ms at W1536. The 512-token threshold
+is the smallest width timed in these panels. See
+`build/qwen4-gdn-decay/production-512.log` and
+`build/qwen4-gdn-decay/production-1536.log`.
+
+All 54 Qwen4 specs passed with Metal API and GPU Validation. The
+mixed-chunk recurrent spec now exercises the prepared W512 path
+between transactional chunks, compares every output and the final
+state against the scalar Metal scan, checks against the CPU reference,
+and protects both ends of a nonzero-offset workspace.
+
+With both Metal validators enabled, W1024 greedy, W1536 greedy,
+and W1536 MTP matched the pre-change input IDs, output IDs and
+continuation bytes for the 1,536-token Crystal prompt and the
+2,050-token prompt that crosses the sparse QSA cutoff during
+generation. See `build/qwen4-gdn-decay/cli-validation.log`.
