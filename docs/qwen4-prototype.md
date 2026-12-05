@@ -1009,6 +1009,33 @@ With Metal API and shader validation, the public fast-prefill CLI
 matched all 2,052 prompt IDs, four output IDs, and continuation bytes
 in the sparse-boundary fixture.
 
+### Dense projection experiments at width 512
+
+The mixed-half dense projection experiment changed the matrix operands
+to FP16 with FP32 accumulators. It applied to full 512-token projections
+in F32, BF16, Q8_0, and Q6_K. Both arms used mixed-half MoE, matrix QSA,
+and batched PLE. On the 64 GiB M2 Max, the A/B/B/A arm means for the
+1,536 positions after the first chunk were 4.638 s with FP32 operands
+and 4.538 s with FP16 operands (331.2 and 338.5 tokens/s). The four
+continuation IDs agreed; logits matched across repeats of each arm
+and differed across precision paths. The small change in throughput
+and the change in arithmetic favor retaining the FP32 projections.
+
+At width 512, with real checkpoint weights and synthetic input rows,
+isolated projection latencies were 2.386 vs 2.227 ms for Q8_0 GDN
+`blk.0.ssm_out.weight` and 3.288 vs 2.913 ms for BF16
+`blk.1.ple_key.weight`. Normalized RMS output changes were 2.84e-4
+and 2.02e-4 respectively. The latter operator test used 512 input rows
+directly, whereas the PLE graph projects in tiles of 32.
+
+A separate FP32 experiment widened the output tile from 32 to 64
+columns. The four continuation logit vectors matched bitwise in both
+A/B/B/A blocks. The three warm chunks took 12.546/11.310/10.799/8.930 s
+and 7.132/4.943/4.846/4.654 s respectively. Baseline drift within each
+block was larger than the difference between the candidate and the
+nearest control. These runs leave the 64-column speedup unestablished;
+the active kernel keeps the 32-column tile.
+
 ### Batched native MTP draft
 
 The single MTP block encodes one command buffer per prefill chunk. Each
