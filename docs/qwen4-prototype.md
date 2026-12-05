@@ -1360,6 +1360,54 @@ and total GPU time fell from 1,256.7 to 1,088.9 ms. Fused IQ4_XS gate/up
 was the largest remaining stage at 365.6 ms, followed by GDN at
 255.9 ms and QSA at 134.7 ms.
 
+### 64-channel routed IQ4_XS gate/up projection
+
+The resident fast-prefill graph uses a 64-output by 32-route fused tile
+where the pipeline supports SIMD32 and 256 threads. Each staging thread
+reads a 32-bit IQ4_XS quant word per projection and expands its eight
+weights with one scale calculation. Half MMA operands and FP32
+accumulation match the 16-channel kernel. The two FP32 result planes
+reuse the operand staging memory after the final K-slice barrier. A
+static assertion caps threadgroup storage at 16 KiB. The 16-channel
+kernel remains the capability fallback. The MoE dispatch threshold
+and the decode and windowed paths are unchanged.
+
+A same-process A/B/B/A timestamp profile used a warmed 512-token chunk
+at position 1,536 after a Crystal-code prefix on the 64 GiB M2 Max
+(UD-IQ4_XS). The sole toggle was the gate/up layout. All four runs
+matched the sampled FP32 logit digest. Medians across each pair:
+
+| Layout | Gate/up GPU | Command buffer GPU | Chunk wall | Chunk throughput |
+| --- | ---: | ---: | ---: | ---: |
+| 16-channel | 358.32 ms | 1,072.54 ms | 1,095.31 ms | 467.5 tok/s |
+| 64-channel | 184.70 ms | 898.42 ms | 918.33 ms | 557.5 tok/s |
+
+GDN including projections was the largest remaining stage at 251.24 ms.
+In separate full-graph probes at 512 tokens, the 16-channel vector
+unpack and the 32-channel tile improved throughput from 412 to 465
+and from 411 to 487 tok/s in their respective paired comparisons.
+These probes shared the same continuation IDs and bitwise logits.
+
+Full prefill replay warmed both arms on the 1,536-token Crystal fixture
+before sampling. Each tested length matched bitwise logits and all four
+continuation IDs. The 512- and 641-token samples showed separated timing
+ranges. The two 1,536-token ranges overlapped.
+
+| Crystal prompt | 16-channel median | 64-channel median |
+| --- | ---: | ---: |
+| 512 tokens | 409.9 tok/s | 500.5 tok/s |
+| 641 tokens | 359.4 tok/s | 439.5 tok/s |
+| 1,536 tokens | 376.2 tok/s | 415.8 tok/s |
+
+All 51 Qwen4 specs passed with Metal API and GPU Validation enabled.
+The isolated gate/up comparison also matched every FP32 element at 512
+and 515 output channels, using synthetic IQ4_XS weights and two captured
+route distributions. With the same validation settings, the
+integrated fast-prefill graph
+reproduced the previous build's six continuation IDs after 641 tokens
+and seven IDs across the sparse QSA boundary after 2,050 tokens, in
+both greedy and native MTP.
+
 ### Batched native MTP draft
 
 The single MTP block encodes one command buffer per prefill chunk. Each

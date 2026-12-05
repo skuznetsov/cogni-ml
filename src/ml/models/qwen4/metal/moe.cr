@@ -23,6 +23,9 @@ require "./batch_projection"
       private MMA_GRID_BYTES = 3 * sizeof(UInt32)
       private MMA_ROUTE_TILES = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/moe_mma_route_tiles.metal") }}
       private MMA_GATE_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/moe_mma_gate_up.metal") }}
+      private MMA_GATE_WIDE_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/moe_mma_gate_up_wide.metal") }}
+      private MMA_GATE_WIDE_COLUMNS = 64
+      private MMA_GATE_WIDE_THREADS = 256
       private MMA_DOWN_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/moe_mma_down.metal") }}
       private MMA_DOWN_WIDE_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/moe_mma_down_wide.metal") }}
       private MMA_DOWN_WIDE_COLUMNS = 64
@@ -209,9 +212,10 @@ require "./batch_projection"
         end
         active_experts = compact_route ? compact_count : nil
         if mma_prefill?(tokens) && compact_route.nil?
+          gate_pipeline, gate_columns, gate_threads = mma_gate_layout
           down_pipeline, down_columns, down_threads = mma_down_layout
-          encode_mma_route_tiles(encoder, ids, groups_view, grid_view, tokens * @top_k, down_columns)
-          encode_mma_gate(encoder, weights, input, groups_view, grid_view, gate, tokens)
+          encode_mma_route_tiles(encoder, ids, groups_view, grid_view, tokens * @top_k, gate_columns, down_columns)
+          encode_mma_gate(encoder, weights, input, groups_view, grid_view, gate, tokens, gate_pipeline, gate_threads)
           encode_mma_down(encoder, weights, gate, groups_view, grid_view, down, tokens, down_pipeline, down_threads)
         else
           @up_projection.encode(encoder, weights.gate, input, ids, gate, tokens, @top_k, compact_experts: active_experts)
@@ -273,7 +277,7 @@ require "./batch_projection"
         @fast_prefill && !@draft && tokens >= MMA_MIN_PREFILL_TOKENS
       end
 
-      private def encode_mma_route_tiles(encoder, ids, groups, grid, routes, down_columns : Int32)
+      private def encode_mma_route_tiles(encoder, ids, groups, grid, routes, gate_columns : Int32, down_columns : Int32)
         ids.validate!(routes.to_i64 * sizeof(UInt32), "wide route IDs")
         groups.validate!(routes.to_i64 * MMA_TILE_BYTES, "wide expert tiles")
         grid.validate!(2 * MMA_GRID_BYTES, "wide route indirect grids")
@@ -287,16 +291,27 @@ require "./batch_projection"
           offset: groups.offset, length: routes.to_i64 * MMA_TILE_BYTES)
         encoder.set_buffer(grid.buffer, 2, ML::Metal::BufferAccess::Write,
           offset: grid.offset, length: 2 * MMA_GRID_BYTES)
-        params = StaticArray[routes.to_u32, ((@intermediate + 15) // 16).to_u32,
+        params = StaticArray[routes.to_u32, ((@intermediate - 1) // gate_columns + 1).to_u32,
                              ((@hidden - 1) // down_columns + 1).to_u32, 0_u32]
         encoder.set_bytes(params.to_unsafe.as(Void*), sizeof(StaticArray(UInt32, 4)), 3)
         encoder.dispatch_threadgroups({1, 1, 1}, {ExpertProjection::MAX_EXPERTS, 1, 1})
       end
 
-      private def encode_mma_gate(encoder, weights, input, groups, grid, gate, tokens)
+      private def mma_gate_layout
+        if ML::Metal::Device.instance.max_threads_per_threadgroup >= MMA_GATE_WIDE_THREADS
+          wide = ML::Metal::PipelineCache.get_or_compile("qwen4_moe_mma_iq4xs_gate_up_w64", MMA_GATE_WIDE_SOURCE)
+          if wide.thread_execution_width == 32 && wide.max_total_threads_per_threadgroup >= MMA_GATE_WIDE_THREADS
+            return {wide, MMA_GATE_WIDE_COLUMNS, MMA_GATE_WIDE_THREADS}
+          end
+        end
         pipeline = ML::Metal::PipelineCache.get_or_compile("qwen4_moe_mma_iq4xs_gate_up", MMA_GATE_SOURCE)
         raise "Unsupported wide gate SIMD layout" unless pipeline.thread_execution_width == 32 &&
                                                          pipeline.max_total_threads_per_threadgroup >= 128
+        {pipeline, 16, 128}
+      end
+
+      private def encode_mma_gate(encoder, weights, input, groups, grid, gate, tokens,
+                                  pipeline : ML::Metal::ComputePipeline, threads : Int32)
         routes = tokens * @top_k
         encoder.set_pipeline(pipeline)
         encoder.set_buffer(weights.gate.buffer, 0, offset: weights.gate.offset, length: @up_projection.weight_bytes)
@@ -308,7 +323,7 @@ require "./batch_projection"
         params = StaticArray[(@hidden // 256).to_u32, @hidden.to_u32, @intermediate.to_u32, @experts.to_u32,
                              @top_k.to_u32]
         encoder.set_bytes(params.to_unsafe.as(Void*), sizeof(StaticArray(UInt32, 5)), 5)
-        encoder.dispatch_threadgroups_indirect(grid.buffer, grid.offset, {128, 1, 1})
+        encoder.dispatch_threadgroups_indirect(grid.buffer, grid.offset, {threads, 1, 1})
       end
 
       private def mma_down_layout
