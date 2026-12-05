@@ -3074,3 +3074,35 @@ Metal API and shader validation also matched the previous native MTP
 outputs byte for byte on the 1,536-token Crystal fixture, the
 2,050-token QSA cutoff fixture, and a 10-token prompt split into five
 two-row chunks to exercise repeated carry-buffer reuse.
+
+### Native MTP with one verified n-gram extension
+
+A width-three prototype added one n-gram proposal when the current
+native draft completed a matching suffix of length 6–8. The target
+verified all emitted IDs, and the longest accepted input prefix
+determined the live GDN bank, QSA cache cursor, and previous token IDs
+for PLE. A third GDN bank added 62.81 MiB on first use. Width three
+required an 11-row PLE ring: with ten rows, speculative position p+2
+overwrites p−8, which the replacement at p+1 can still read after a
+reject-both round. The ten-row negative control failed that regression
+test and the 11-row case passed.
+
+On M2 Max with UD-IQ4_XS and resident W1536 fast prefill, a release
+ABBA/BAAB panel matched all 96 IDs per fixture across Crystal, prose,
+Rust, and Russian. Crystal attempted W3 in 14 rounds per run. It
+accepted both proposals 12 times and just the first twice. The other
+three fixtures never enabled W3 in this continuation. Median Crystal
+generation was 63.30 tok/s at native W2 and 63.39 tok/s with the extension.
+A second ABBA with full generation warmup and 192 matched Crystal IDs
+had 22 W3 rounds per run, of which 18 accepted both proposals. The
+medians were 65.16 and 64.59 tok/s, with W3 behind in both matched pairs.
+
+The 55 focused specs passed with Metal API and shader validation.
+A forced-proposal replay on the 2,050-token QSA fixture exercised
+all three prefix lengths and callback stops after two and three
+outputs. Every checked prefix matched the reference IDs and
+position. The acceptance counts from the earlier offline trace
+predicted proposal coverage but did not predict wall-clock gain.
+Keep native W2 in the decoder. Revisit W3 after measuring a lower
+width-three verifier cost. The prototype patch and logs are in
+`build/qwen4-mtp-ngram/`.
