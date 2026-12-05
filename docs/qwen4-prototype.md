@@ -855,6 +855,63 @@ All four reference continuation IDs and full FP32 logit digests
 matched. The public generate CLI also matched the reference prompt
 IDs and continuation bytes at width 512.
 
+### Wide resident expert projection probes
+
+The following isolated probes used the same two-shard UD-IQ4_XS checkpoint
+and width-512 resident graph on the 64 GiB M2 Max. The times are medians
+over warm full-width chunks within each arm. Routed gate/up, routed down,
+route grouping, shared experts, and reduction are included in the MoE
+stage. These are directional paired probes.
+
+| Prompt | Routed down arm | Command GPU (ms) | MoE GPU (ms) | Matching greedy IDs | Max logit delta |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 2,052-token sparse-boundary | Existing grouped4 | 3,136.45 | 2,162.55 | 4/4 | 0 |
+| 2,052-token sparse-boundary | Mixed-half MMA M16 | 2,709.42 | 1,717.17 | 4/4 | 2.39132 |
+| 2,052-token sparse-boundary | Mixed-half MMA M32 | 2,699.42 | 1,717.03 | 4/4 | 2.39132 |
+| 2,052-token sparse-boundary | Existing grouped4, exact-grouping trial | 3,083.50 | 2,097.34 | 4/4 | 0 |
+| 2,052-token sparse-boundary | Exact grouped8 | 3,591.76 | 2,605.25 | 4/4 | 0 |
+| 1,536-token Crystal code | Existing grouped4 | 3,072.14 | 2,111.57 | 16/16 | 0 |
+| 1,536-token Crystal code | FP32-operand MMA M16 | 2,763.21 | 1,801.74 | 16/16 | 0.04551 |
+
+The mixed-half M16 and M32 down arms produced identical output logit
+digests to each other. Both differed from the existing FP32 reduction.
+The FP32-operand MMA also changes the reduction order. Exact grouped8
+matched all four full FP32 digests and added 508 ms of command GPU
+time per warm chunk in its paired probe. The production graph retains
+the grouped4 down kernel.
+
+A fused mixed-half IQ4_XS gate/up kernel shares each staged activation
+across gate and up, accumulates in FP32, then writes only the SwiGLU
+result. The combined arm also uses mixed-half Q4_K down. On the
+1,536-token Crystal prompt, all five arms matched the sixteen greedy IDs.
+
+| Crystal code arm | Warm chunk wall (ms) | Command GPU (ms) | MoE GPU (ms) | Max logit delta |
+| --- | ---: | ---: | ---: | ---: |
+| Existing kernels | 3,654.18 | 3,074.93 | 2,113.68 | 0 |
+| Fused gate/up M16 | 2,849.64 | 2,254.65 | 1,291.17 | 1.90703 |
+| Fused gate/up M32 | 2,786.93 | 2,203.62 | 1,240.99 | 1.90703 |
+| Fused gate/up and down M16 | 2,489.20 | 1,897.13 | 934.80 | 1.90998 |
+| Fused gate/up and down M32 | 2,482.09 | 1,895.90 | 933.27 | 1.90998 |
+
+With one serial encoder per chunk, the 2,052-token sparse-boundary
+prompt took 9.51/5.29/5.29/9.55 s on the 1,540-token suffix in an
+existing/M32/M32/existing trial (median 161.7 versus 291.2 tok/s).
+Full prefill took 18.35/12.44/12.21/17.47 s in the same order.
+Each arm reproduced the four reference greedy IDs. The two M32 arms
+were bit-identical to one another and the maximum logit delta versus
+the existing graph was 1.06218.
+
+A single layer with real checkpoint weights and captured width-512
+routes matched the direct gated result to relative L2 error 0.000414
+on synthetic inputs, including single-route tiles. The longer
+full-graph check exposed a difference. Scored at every position
+against the reference prefix on the Crystal prompt, mixed-half M32
+matched 126 of 128 argmax IDs. The first change was ID 309 to 670 at
+position 31 of the continuation. Switching both projections to FP32
+operands produced the same two argmax changes on the reference prefixes.
+It cut warm command GPU time from 3,112 to 2,083 ms in that paired run.
+The fused MMA paths remain experimental.
+
 ### Batched native MTP draft
 
 The single MTP block encodes one command buffer per prefill chunk. Each
