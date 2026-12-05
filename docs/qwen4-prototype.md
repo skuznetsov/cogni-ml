@@ -2815,3 +2815,40 @@ ID and every continuation byte in both greedy and MTP runs on the
 2,048-token Crystal fixture and the 2,050-token fixture that crosses
 the sparse QSA boundary during generation. Both Metal validators were
 enabled. See `build/qwen4-moe-m64/repack-final-cli.log`.
+
+### Select 64-token dense tiles at W1536
+
+The resident dispatcher selects the existing 64×64 FP32 dense kernels
+for W1536 and W2048. It retains the dimension and pipeline limits from
+W2048, including the fallback to the 32-token tile on smaller pipelines.
+
+Release ABBA/BAAB on the 64 GiB M2 Max held the W2048 MoE changes fixed.
+The code prompt used the exact 1,536 IDs from the cross-engine report.
+The prose holdout used the first 1,536 IDs of the repeated-prose fixture.
+A W1024 probe processed the same 1,536-token prompts as W1024 + W512 and
+changed the tile only on the first chunk. Results cover full prefill
+through scoring the first token. All final FP32 logit hashes agreed
+within each fixture across both widths and both tile layouts.
+
+| Fixture and chunk split | 32-token tile wall PP (tok/s) | 64-token tile wall PP (tok/s) | Matched wall savings |
+| --- | ---: | ---: | ---: |
+| Canonical Crystal, 1536 | 806.5 | 843.8 | 2–88 ms |
+| Repeated prose, 1536 | 674.3 | 694.8 | 14–130 ms |
+| Canonical Crystal, 1024 + 512 | 818.0 | 833.4 | 16–36 ms |
+| Repeated prose, 1024 + 512 | 638.6 | 631.7 | −99 to +56 ms |
+
+W1024 retains its 32-token tile. The prose holdout had mixed paired
+directions for that width. The cross-engine report timed streamed output
+on different engine builds. Its historical throughput is a reference
+point for the canonical fixture.
+See `build/qwen4-audit-followup/dense-1536.log`,
+`dense-1536-prose.log`, `dense-1024.log` and `dense-1024-prose.log`
+in the same directory.
+
+All 54 Release Qwen4 specs passed with Metal API and GPU Validation.
+The guarded projection spec covers W1536 at K512 for all five formats.
+With the same validators, the native CLI matched baseline greedy input
+IDs, continuation IDs, and bytes for both greedy and MTP. The checks
+covered the canonical prompt with 64 outputs and the 2,050-token prompt
+with seven outputs across the sparse QSA cutoff.
+See `build/qwen4-audit-followup/specs.log` and `validate-w1536.log`.

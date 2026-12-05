@@ -22,7 +22,7 @@ require "./expert_projection"
       private MATRIX_TILE = 32
       private BLOCKED_MATRIX_CHANNELS = 64
       private WIDE_MATRIX_TILE_TOKENS = 64
-      private WIDE_MATRIX_BATCH_TOKENS = 2048
+      private WIDE_MATRIX_BATCH_TOKENS = {1536, 2048}
       private BLOCKED_PARTIAL_MIN_TOKENS = 384
       private Q8_VECTOR_MAX_TOKENS = 15
       private Q8_VECTOR_OUTPUTS_PER_GROUP = 16
@@ -37,7 +37,7 @@ require "./expert_projection"
         tile_rows = OUTPUTS_PER_GROUP
         tile_tokens = TOKENS_PER_GROUP
         full_tiles = tokens % MATRIX_TILE == 0
-        wide_rows = tokens == WIDE_MATRIX_BATCH_TOKENS && in_dim >= 256 &&
+        wide_rows = tokens.in?(WIDE_MATRIX_BATCH_TOKENS) && in_dim >= 256 &&
                     out_dim % BLOCKED_MATRIX_CHANNELS == 0 &&
                     ML::Metal::Device.instance.max_threads_per_threadgroup >= 2 * THREADS_PER_GROUP
         blocked_kernel = if (full_tiles || tokens >= BLOCKED_PARTIAL_MIN_TOKENS) && in_dim % MATRIX_TILE == 0
