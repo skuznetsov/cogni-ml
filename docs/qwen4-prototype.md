@@ -2731,3 +2731,39 @@ with greedy and MTP, on both the 2,048-token source prompt and
 the 2,050-token prompt crossing the sparse QSA boundary.
 See `build/qwen4-moe-m64/dense-specs-validation.log` and
 `build/qwen4-moe-m64/dense-cli-validation.log`.
+
+### Mixed MoE tiles and mHC tail probes at W2048
+
+In the Crystal fixture, 75% of the token-to-expert routes occupy complete
+64-route tiles when the remaining routes retain 32-route tiles.
+Across 40 layers the descriptor count drops from 25,854 to 18,209.
+Under both Metal validators the mixed route emitter matched the
+CPU descriptor oracle for those layers and seven synthetic cases
+with guard words. The full-model candidate also matched the final
+FP32 logits bitwise in its validated and timed runs.
+
+The same-process Release Crystal panel observed 16–25 ms wall
+savings in four pairs with 64-route tiles for both routed
+projections. The repeated-prose holdout saved 28.42, 31.66, 18.94,
+and 0.18 ms in four matched pairs, with identical final logit bits.
+The separate timestamp trace measured 316.34 to
+284.70 ms for down and 450.59 to 465.19 ms for gate/up. Using
+64 routes for down while keeping 32-route gate/up work changed its
+dispatch schedule as well. That variant saved 25–47 ms in three
+Crystal pairs and lost 70 ms in the fourth. The scratch layout was
+sized for W2048 and would overlap at small route counts. Keep the
+existing runtime until down can be tested with the original gate/up
+dispatch and a workspace layout with explicit route-count bounds.
+See `build/qwen4-moe-m64/route-validation.log`,
+`build/qwen4-moe-m64/paired.log`, `build/qwen4-moe-m64/moe-holdout.log`,
+`build/qwen4-moe-m64/stages.log` and
+`build/qwen4-moe-m64/panel_split-paired.log`.
+
+Two mHC down probes used the installed wide dense tiles
+for the other projections. A 64-token tile with a compact store for
+the final four channels added 4–17 ms wall in four Crystal pairs.
+Keeping the 32-token tile and skipping MMA for padded output channels
+added 3–9 ms in four pairs. Both matched all final logit bits.
+The mHC down projection keeps its existing kernel.
+See `build/qwen4-moe-m64/mhc-tail-paired.log` and
+`build/qwen4-moe-m64/mhc-skip-paired.log`.
