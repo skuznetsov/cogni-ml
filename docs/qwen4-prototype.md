@@ -3253,3 +3253,38 @@ The experiment stays in
 `build/qwen4-narrow-epilogues/rejected-moe.patch`, with the runs in
 `operators-lanes.log` and `combined-{summary,greedy,mtp}.log`
 in the same directory.
+
+### Narrow Q5_K Mini-MMA experiment
+
+Two FP32 Mini-MMA kernels shared weight dequantization across two or
+three input rows by padding the input to one eight-row MMA fragment.
+The operator test used eight real 2,048-by-12,288 Q5_K GDN input
+projections from UD-IQ4_XS (132 MiB in total), a different deterministic
+input per layer and row, and the production `simd_mv_q5k_f32` as the
+control. Every arm traversed all eight layers in the same order, using
+one command buffer per projection. This measures the operator under
+rotation and does not reproduce the full decoder's command schedule.
+
+Metal API and GPU Validation passed. Both Mini-MMA layouts agreed with
+the control within `6.68e-6` maximum absolute error across 491,520
+outputs per layout. The maximum absolute error across 360 sampled FP64
+dot products was `4.74e-6`.
+
+The Release measurement used three processes, each with four A/A
+control pairs at each width and eight matched pairs per candidate.
+Candidate minus control is the median paired difference in the sum of
+the eight projection GPU intervals. Negative values favor Mini-MMA.
+
+| Verify width | N×M×K tile | Paired delta (ms) | Candidate wins |
+| --- | --- | ---: | ---: |
+| 2 | 64×8×32 | +1.212 | 0/24 |
+| 2 | 32×8×64 | +1.867 | 0/24 |
+| 3 | 64×8×32 | −0.004 | 15/24 |
+| 3 | 32×8×64 | +0.197 | 0/24 |
+
+The A/A absolute delta was 0.041 ms median at W2 and 0.003 ms at W3,
+with occasional deviations up to 0.386 and 0.223 ms, respectively.
+Neither layout advanced to a full-model test. W2 regressed across
+both run orders and W3 offered no actionable gain. The benchmark
+source, validation, and timings are in
+`build/qwen4-q5k-mini-mma-54ac7e75/`.
