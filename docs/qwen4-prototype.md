@@ -2226,10 +2226,10 @@ mapped gather from width 512 upward, while positional reads still use
 subchunks of at most 128 tokens.
 
 On the 64 GiB M2 Max, a Release ABBA/BAAB comparison used the same
-warmed decoder at graph capacity 1,024 in both arms. At 1,536 Crystal
-prompt tokens, width 1,024 brought median prefill wall time from
-2,146.3 to 2,010.4 ms (715.6 to 764.0 tokens/s) and summed GPU command
-time from 2,112.4 to 1,980.6 ms. The wider chunk won all four pairs
+warmed decoder at graph capacity 1,024 in both arms. On the alternate
+1,536-token Crystal prompt, width 1,024 brought median prefill wall time
+from 2,146.3 to 2,010.4 ms (715.6 to 764.0 tokens/s) and summed GPU
+command time from 2,112.4 to 1,980.6 ms. The wider chunk won all four pairs
 and reproduced the full FP32 logit buffer bitwise in each pair.
 These timings exclude model initialization.
 
@@ -2239,3 +2239,119 @@ greedy, width 1,024 greedy, and width 1,024 MTP. The fixtures covered
 1,536 Crystal prompt tokens with 16 continuation tokens and a
 2,050-token prompt with seven continuation tokens across the sparse
 QSA cutoff. All 54 Qwen4 specs passed under both validators.
+
+### Width 1024 on the engine-comparison fixture
+
+A second same-process Release ABBA/BAAB panel at `25d4e02d` used the
+1,536-token `code` fixture from `build/qwen4-engine-bench/fixtures.json`.
+It differs from the alternate Crystal fixture at 973 positions. Both
+arms used the same warmed resident graph at capacity 1,024 on the 64 GiB
+M2 Max with UD-IQ4_XS. Width 1,024 improved wall time in all four pairs.
+All eight final FP32 logit buffers had the same SHA-256 digest and
+selected token 829. The wall intervals start after decoder initialization.
+
+| Prefill width | Median wall | Median summed GPU commands | Wall throughput |
+| --- | ---: | ---: | ---: |
+| 512 | 2,149.6 ms | 2,113.3 ms | 714.5 tok/s |
+| 1,024 | 2,018.3 ms | 1,982.6 ms | 761.0 tok/s |
+
+The earlier llama.cpp and Ollama Release runs recorded about 869 and
+871 tok/s, respectively, with FP16 KV and no MTP. llama.cpp received the
+exact IDs. Ollama received the same raw text and reported 1,536 tokens.
+Those process runs use their own timing boundaries.
+The llama.cpp FP32-KV run recorded about 858 tok/s prefill and 47.2 tok/s
+in generation after the first output. The FP16-KV run recorded about
+58.0 tok/s in that same generation interval.
+
+Two timestamped replays of the 1,024 + 512 split produced the same
+final FP32 logit digest as the production command path. The table sums
+each stage across both chunks and reports the median across the two
+replays. The summed command time was 1,993.1–1,993.6 ms with tracing.
+
+| Stage | W1024 (ms) | W512 suffix (ms) | Total (ms) |
+| --- | ---: | ---: | ---: |
+| Routed MoE gate/up and down | 434.1 | 263.1 | 697.2 |
+| GDN input and output projections | 284.1 | 147.6 | 431.7 |
+| QSA including projections | 184.3 | 107.6 | 291.9 |
+| mHC | 158.1 | 90.8 | 248.9 |
+| GDN recurrent update | 83.6 | 41.6 | 125.2 |
+
+Raw runs are in `build/qwen4-neon-w1024-profile/widths-canonical.log`
+and `build/qwen4-neon-w1024-profile/stages.log`. The recurrence accounts
+for about 6% of measured PP GPU time on this fixture. The routed MoE
+projections are the largest measured stage.
+
+### Three-position MTP target replay
+
+A Release replay at `25d4e02d` used the same engine-comparison fixture
+with 16 starts at positions 1,408–1,453, repeated across four width
+orders. All three widths scored their rows with the GPU greedy head.
+W2 used the transactional verifier. W3 used a scratch graph with a
+three-row head and the ordinary batched target path. It did not capture
+target residuals, stage rollback state, or run the draft. All scored
+IDs agreed across widths on the teacher-forced inputs.
+
+| Target width | Matched samples | Median wall |
+| --- | ---: | ---: |
+| 1 | 64 | 21.28 ms |
+| 2 | 64 | 27.63 ms |
+| 3 | 64 | 39.48 ms |
+
+The associated single traced W1 and W2 steps at position 1,536 selected
+ID 7320 and verified IDs [7320, 14116], respectively. GDN input
+projections and routed MoE down had the largest observed stage increases
+(+1.50 and +1.33 ms). These are individual stage observations. The
+multi-start wall replay is the control for overall cost.
+
+At the earlier Crystal replay's 2.6875 outputs per round and 2.6 ms
+per draft step, the observed W3 target cost implies about 60 tok/s
+before rollback and capture costs. A rate of 75 tok/s under the same
+assumptions needs a W3 target of about 30.6 ms minus any additional
+transaction costs. The replay estimates an economic threshold for a
+follow-up W3 kernel. The acceptance estimate comes from a separate set
+of overlapping starts and cannot establish live speed or acceptance.
+The raw width observations are in
+`build/qwen4-neon-w1024-profile/verify-cost.log`.
+
+### Half operands in blocked dense prefill
+
+A scratch Release variant rounded both operands of the aligned 64×32
+dense tile to FP16 and kept FP32 accumulators. It covered Q5_K, Q8_0,
+Q6_K, BF16, and F32. The 260-output Q8_0 mHC projection and general
+matrix tail kept their FP32 paths. Threadgroup operand storage for an
+aligned tile fell from 12 to 6 KiB.
+
+A warm same-decoder ABBA/BAAB panel used the engine-comparison Crystal
+fixture at width 1,024. All four pairs improved by 76–87 ms wall and
+85–88 ms of summed GPU time. Each precision mode produced its own
+reproducible full logit digest. The next token was 829 in both modes.
+The final full-vocabulary logit RMS difference was 0.114, with a
+maximum absolute difference of 0.623.
+
+| Dense tile operands | Median wall | Median summed GPU commands | Wall throughput |
+| --- | ---: | ---: | ---: |
+| FP32 | 2,011.6 ms | 1,980.1 ms | 763.6 tok/s |
+| FP16 | 1,928.9 ms | 1,893.4 ms | 796.3 tok/s |
+
+Raw timing pairs and logit differences are in
+`build/qwen4-half-w1024/paired-run.log`.
+
+A separate Release quality probe used 1,408-token prefixes followed by
+128 fixed source tokens each. It measured the NLL of each known token
+before feeding that token to the next scalar step. All score vectors
+were finite. Top-1 source-token hit counts stayed at 99, 110, and 70 in
+the three fixtures, respectively. The two precision paths selected a
+different top-1 ID at five of the 384 positions.
+
+| Fixture | FP32 mean NLL | FP16 mean NLL | Changed top-1 | Largest baseline margin on a change |
+| --- | ---: | ---: | ---: | ---: |
+| Engine Crystal | 0.928083 | 0.945345 | 1 | 0.13349 |
+| Alternate Crystal | 0.651170 | 0.654338 | 0 | — |
+| English technical prose | 2.130682 | 2.119846 | 4 | 0.29054 |
+
+The prose fixture used the repository README at `25d4e02d`. The
+teacher-forced results cover these source slices and do not measure
+free-running output quality. Warm PP throughput increased by 4.3%,
+and mean NLL on the engine fixture increased by 0.0173 nats per token. The production graph
+retains FP32 dense operands. See
+`build/qwen4-neon-w1024-profile/half-quality.log`.
