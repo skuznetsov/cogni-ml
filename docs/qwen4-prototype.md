@@ -2998,3 +2998,57 @@ The projection spec additionally covers 351 and 353 rows against
 its CPU reference. All 54 focused specs passed. See
 `build/qwen4-neon-router-split/pp-band.log` and
 `build/qwen4-neon-router-split/pp-band-parity.log`.
+
+### Native draft shortlist and n-gram proposal replay
+
+A fixed-trace replay sampled every live blk.40 proposal on four
+128-ID continuations after the split-K router change. Prompt lengths
+were 1536 for Crystal, 88 for English prose, 51 for Rust and 29
+for Russian. A separate full Q6_K draft head agreed with the native
+greedy head at every sampled position. The four native MTP
+continuations matched a separate target-greedy run for all 512 IDs.
+
+| Fixture | Scored proposals | Full head top-1 | Full head top-2 coverage | History only | History + first 4096 IDs | History + first 8192 IDs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Crystal | 66 | 61 | 65 | 61 | 61 | 61 |
+| English prose | 75 | 51 | 58 | 34 | 44 | 49 |
+| Rust | 64 | 63 | 64 | 45 | 56 | 59 |
+| Russian | 71 | 55 | 62 | 22 | 27 | 29 |
+
+The shortlist columns count target matches from the highest scoring
+token in each subset. The leading ID spans are a heuristic for
+common tokens. A corpus-frequency shortlist was outside this replay.
+A global heuristic shortlist would lose 32 accepted proposals out of
+276 even at the larger cutoff. On the Russian fixture the shortlist
+would need a roughly 21% reduction in total time per round to break
+even under the fixed-round model. The independently measured full
+scored draft alone costs 2.62 ms of a roughly 32 ms target-plus-draft
+round on Crystal.
+
+The replay also ran the existing n-gram lookup on the already emitted
+history plus the full-head draft token. With minimum n-gram length 6,
+the draft token and first extension matched together on 20 of 22
+Crystal attempts and 3 of 3 Rust attempts. There were zero attempts
+on the two other fixtures. Matching contiguous extensions totalled
+62 and 8 tokens, respectively, counting up to four extra tokens per
+start. Starts can overlap, and those counts describe the existing
+native schedule. They do not measure output throughput on a new
+schedule.
+
+The first extension is enough for a targeted W3 follow-up. It needs
+an accepted-prefix verifier across GDN, QSA and PLE, and a paired
+wall-time comparison on prompts outside this replay. Top-2 coverage
+measures availability of the correct first proposal. A branching
+verifier would have additional work and branch state. See
+`build/qwen4-neon-router-split/oracle{,-greedy,-summary}.log`.
+
+### Streamed narrow Q5_K projection replay
+
+A second narrow Q5_K candidate reused dequantized weights across
+activation rows and streamed the activation values instead of
+holding a full block per row in registers. In the resident MTP
+ABBA/BAAB panel it preserved all 64 output IDs on both fixtures and
+was slower in all eight pairs. Median decode rate fell from 61.93
+to 51.53 tok/s on Crystal and from 58.93 to 49.05 tok/s on prose.
+The candidate stays out of the decoder. See
+`build/qwen4-neon-router-split/q5-mtp.log`.
