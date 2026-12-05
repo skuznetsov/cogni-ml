@@ -1587,6 +1587,31 @@ ring wrap within a tile, a three-position call after an earlier batch,
 and a 33-position call that ends in the scalar path. All 51 Qwen4
 specifications passed with Metal API and GPU Validation.
 
+### Read ahead the next PLE chunk during fast prefill
+
+Resident fast prefill overlaps the positional reads for the next compressed
+PLE chunk with target execution and, when enabled, draft seeding for the
+current chunk. The first chunk reads synchronously. One worker alternates two
+packed buffers and submits only one read at a time. A 512-token session uses
+576 KiB of additional host storage. The n-gram predecessors travel with the
+read request and are committed in prompt order. The worker is joined on exit,
+including when either read or GPU execution raises.
+
+On the 64 GiB M2 Max, a Release panel used an identical 1,536-token Crystal
+prompt in four sessions per arm, alternating ABBA and BAAB. Median complete
+prefill fell from 9.59 s to 7.99 s (160 to 192 tokens/s). This includes first
+use of the resident backbone in each session. Three of the four adjacent
+pairs favored read-ahead. Full FP32 digests matched for both the final
+prefill row and the next decode row across all eight sessions. In a separate
+instrumented probe with the same prompt, median PLE wait on the main thread
+fell from 1.67 s to 0.55 s. The benefit depends on storage and page-cache state.
+
+With Metal API and GPU Validation, an incremental prefill at nonzero
+position spanning a 512+88 split matched all four FP32 digests. Draft seeding
+matched twelve MTP output IDs. An injected read failure propagated to the
+caller and the failed session refused another token. The 2,050-token sparse
+fixture matched all seven continuation IDs in greedy and MTP.
+
 ### Paired F32 expert routers for narrow decode
 
 For one or two token rows with resident expert weights, one dispatch

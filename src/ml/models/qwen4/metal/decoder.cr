@@ -58,7 +58,7 @@ require "./mtp/draft"
 
       def initialize(@checkpoint : Checkpoint, @context : Int32, *, resident_weights : Bool = false,
                      metal_graph : Bool = false, staging_pread : Bool = false, @prefill_batch : Int32 = 1,
-                     mtp : Bool = false, fast_prefill : Bool = false, kv_f16 : Bool = false)
+                     mtp : Bool = false, @fast_prefill : Bool = false, kv_f16 : Bool = false)
         raise ArgumentError.new("Qwen4 context must be 1..#{MAX_CONTEXT}") unless @context.in?(1..MAX_CONTEXT)
 
         if staging_pread && (!metal_graph || resident_weights)
@@ -66,11 +66,11 @@ require "./mtp/draft"
         end
 
         raise ArgumentError.new("Qwen4 FP16 KV requires the Metal graph") if kv_f16 && !metal_graph
-        if fast_prefill && !(metal_graph && resident_weights && @prefill_batch == MAX_PREFILL_BATCH)
+        if @fast_prefill && !(metal_graph && resident_weights && @prefill_batch == MAX_PREFILL_BATCH)
           raise ArgumentError.new("Qwen4 fast prefill requires the resident Metal graph with batch #{MAX_PREFILL_BATCH}")
         end
 
-        max_prefill_batch = metal_graph ? Graph.max_prefill_batch(resident_weights, mtp, fast_prefill: fast_prefill) : 1
+        max_prefill_batch = metal_graph ? Graph.max_prefill_batch(resident_weights, mtp, fast_prefill: @fast_prefill) : 1
         unless @prefill_batch.in?(1..max_prefill_batch)
           raise ArgumentError.new("Qwen4 prefill batch must be 1..#{max_prefill_batch} for this mode")
         end
@@ -122,12 +122,12 @@ require "./mtp/draft"
         end
         @layers = [] of Recurrent::Block | AttentionLayer
         weights = MappedWeights.new(gguf, @hidden * @streams, @vocab_size,
-          resident: resident_weights, staged: metal_graph && !resident_weights, fast_prefill: fast_prefill)
+          resident: resident_weights, staged: metal_graph && !resident_weights, fast_prefill: @fast_prefill)
         begin
           if metal_graph
             @graph = Graph.new(weights, configs, @context, @hidden, @streams, @rank, @eps, @vocab_size,
               @ple_layer, @ple_elements, positive(gguf, "ple.conv_kernel"), positive(gguf, "ple.ngram_size"),
-              resident: resident_weights, staging_pread: staging_pread, prefill_batch: @prefill_batch, mtp: mtp, fast_prefill: fast_prefill, kv_f16: kv_f16)
+              resident: resident_weights, staging_pread: staging_pread, prefill_batch: @prefill_batch, mtp: mtp, fast_prefill: @fast_prefill, kv_f16: kv_f16)
             if mtp
               @draft = Mtp::DraftGraph.new(weights, @context, prefill_batch: Math.min(@prefill_batch, MAX_MTP_PREFILL_BATCH))
             end
@@ -187,9 +187,9 @@ require "./mtp/draft"
         end_position = @position + tokens.size
         result = nil
         begin
-          tokens.each_slice(@prefill_batch) do |chunk|
+          each_prefill_chunk(tokens) do |chunk, packed_ple|
             logits = @position + chunk.size == end_position
-            result = advance_graph(graph, chunk, logits)
+            result = advance_graph(graph, chunk, logits, packed_ple: packed_ple)
             @position += chunk.size
           end
           result.not_nil!
@@ -286,8 +286,8 @@ require "./mtp/draft"
       private def seed_mtp(graph : Graph, draft : Mtp::DraftGraph, prompt : Indexable(Int32)) : {Int32, Array(Float32)}
         prior = Array(Float32).new(@streams * @hidden, 0_f32)
         logits = nil
-        prompt.each_slice(@prefill_batch) do |chunk|
-          logits = advance_graph(graph, chunk, @position + chunk.size == prompt.size, capture: true)
+        each_prefill_chunk(prompt) do |chunk, packed_ple|
+          logits = advance_graph(graph, chunk, @position + chunk.size == prompt.size, capture: true, packed_ple: packed_ple)
           @position += chunk.size
           offset = 0
           chunk.each_slice(draft.prefill_batch) do |draft_chunk|
@@ -301,10 +301,58 @@ require "./mtp/draft"
         {self.class.greedy(logits.not_nil!), prior}
       end
 
+      private def each_prefill_chunk(tokens : Indexable(Int32), &) : Nil
+        unless @fast_prefill && tokens.size > @prefill_batch
+          tokens.each_slice(@prefill_batch) { |chunk| yield chunk, nil }
+          return
+        end
+
+        chunks = tokens.each_slice(@prefill_batch)
+        chunk = chunks.next.as(Array(Int32))
+        data = @ple_bytes
+        spare = Bytes.new(data.size)
+        @previous, @previous_previous = @checkpoint.gather_ple(chunk, data, @previous, @previous_previous)
+        jobs = Channel({Array(Int32), Bytes, Int32?, Int32?}).new
+        results = Channel({Int32?, Int32?} | Exception).new(1)
+        worker = Fiber::ExecutionContext::Isolated.new("qwen4-ple-read-ahead") do
+          while job = jobs.receive?
+            result = begin
+              @checkpoint.gather_ple(*job)
+            rescue ex
+              ex
+            end
+            results.send(result)
+          end
+        end
+        begin
+          loop do
+            following = chunks.next
+            if following.is_a?(Array(Int32))
+              jobs.send({following, spare[0, following.size * @ple_token_bytes], @previous, @previous_previous})
+            end
+            yield chunk, data
+            break unless following.is_a?(Array(Int32))
+
+            result = results.receive
+            raise result if result.is_a?(Exception)
+            @previous, @previous_previous = result
+            chunk = following
+            data, spare = spare, data
+          end
+        ensure
+          # One buffered result lets the worker finish even if GPU execution raises.
+          jobs.close
+          worker.join
+        end
+      end
+
       private def advance_graph(graph : Graph, tokens : Indexable(Int32), logits : Bool, *,
-                                capture : Bool = false, greedy : Bool = false, verify : Bool = false) : Array(Float32)?
-        data = @ple_bytes[0, tokens.size * @ple_token_bytes]
-        @previous, @previous_previous = @checkpoint.gather_ple(tokens, data, @previous, @previous_previous)
+                                capture : Bool = false, greedy : Bool = false, verify : Bool = false,
+                                packed_ple : Bytes? = nil) : Array(Float32)?
+        data = packed_ple || @ple_bytes[0, tokens.size * @ple_token_bytes]
+        unless packed_ple
+          @previous, @previous_previous = @checkpoint.gather_ple(tokens, data, @previous, @previous_previous)
+        end
         embeddings = tokens.map { |token| @weights.row("token_embd.weight", token) }
         ple_embeddings = Array(Array(Float32)).new(tokens.size) do |index|
           packed = data[index * @ple_token_bytes, @ple_token_bytes]
