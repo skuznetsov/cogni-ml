@@ -2026,6 +2026,40 @@ generation rate after the first output.
 The greedy gain was small and the MTP pair directions were mixed.
 The prototype retains its existing routed projections for decode.
 
+### Blocked half operands for routed gate and up
+
+The resident W64 gate/up kernel stages IQ4_XS words into contiguous
+8×8 half fragments. It fetches and unpacks the next K slice before
+the scratch reuse barrier. The FP32 MMA sequence, SwiGLU epilogue,
+dispatch, and 16 KiB static threadgroup allocation are preserved.
+
+An isolated Release operator trial used real layer 12 weights, 4,096
+captured routes from a 512-token chunk, and fixed synthetic input.
+The two ABBA cycles gave median GPU time of 3.55 to 3.22 ms.
+All outputs matched bitwise. A separate descriptor with route counts
+32 and 1 and 515 output channels preserved its output sentinels
+and produced the same bits as the prior layout.
+
+Two Release panels on the M2 Max 64 GiB used the same 1,536-token
+Crystal fixture and resident fast prefill, with one warm-up per arm
+and four measured pairs in each panel.
+
+| Panel | Base | Blocked | Pairs favoring blocked |
+| --- | ---: | ---: | ---: |
+| Wall to first output | 2,457 ms | 2,403 ms | 3/4 |
+| Prefill command-buffer GPU time | 2,448 ms | 2,405 ms | 3/4 |
+| Wall to first output in the GPU timing panel | 2,477 ms | 2,434 ms | 3/4 |
+
+The first panel matched all 16 continuation IDs and their complete
+FP32 logit digest. The second matched all four continuation IDs.
+The observed prefill change is small relative to the timing spread
+in individual pairs.
+
+All 54 Release Qwen4 specs passed under Metal API and GPU Validation.
+The installed kernel repeated the 515-channel tail and W512 operator
+parity checks under both layers. The 2,050-token sparse-boundary fixture
+agreed on all seven greedy and MTP continuation IDs.
+
 ### Windowed width 128
 
 An opt-in `--prefill-batch 128` uses the existing windowed arena, whose
