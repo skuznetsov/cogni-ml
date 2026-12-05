@@ -137,7 +137,6 @@ require "./batch_projection"
 
         kernel, width, source = case info.type
                                 when .f32?  then {"simd_mv_f32_f32", 4, DENSE_SOURCE}
-                                when .q8_0? then {"simd_mv_q8_0_f32", 4, DENSE_SOURCE}
                                 when .q5_k? then {"simd_mv_q5k_f32", 2, DENSE_SOURCE}
                                 when .q6_k? then {"simd_mv_q6k_f32", 2, DENSE_SOURCE}
                                 when .bf16? then {"qwen35_bf16_gemv_f32", 2, BF16_SOURCE}

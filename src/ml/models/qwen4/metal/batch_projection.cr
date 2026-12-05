@@ -19,18 +19,24 @@ require "./expert_projection"
                        {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/batch_q8.metal") }} +
                        {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/batch_matrix.metal") }}
       private MATRIX_TILE = 32
+      private Q8_VECTOR_MAX_TOKENS = 15
+      private Q8_VECTOR_OUTPUTS_PER_GROUP = 16
 
       def self.encode(encoder : ML::Metal::ComputeEncoder, type : TensorType,
                      weights : ExpertProjection::View, input : ExpertProjection::View,
                      output : ExpertProjection::View, in_dim : Int32, out_dim : Int32,
                      tokens : Int32) : Bool
-        return false unless tokens.in?(2..MAX_TOKENS) && in_dim > 0 && out_dim > 0
+        return false unless tokens.in?(1..MAX_TOKENS) && in_dim > 0 && out_dim > 0
+        return false if tokens == 1 && !type.q8_0?
         return false unless in_dim % type.block_elements == 0
         tile_rows = OUTPUTS_PER_GROUP
         tile_tokens = TOKENS_PER_GROUP
         kernel_name = if tokens >= 16 && out_dim > 1 && in_dim % MATRIX_TILE == 0 && matrix_type?(type)
                         tile_rows = tile_tokens = MATRIX_TILE
                         "qwen4_dense_matrix_projection"
+                      elsif type.q8_0? && tokens <= Q8_VECTOR_MAX_TOKENS
+                        tile_rows = Q8_VECTOR_OUTPUTS_PER_GROUP
+                        "qwen4_dense_batch_projection_q8_nr4"
                       elsif type.q8_0?
                         "qwen4_dense_batch_projection_q8"
                       elsif type.q6_k? && in_dim == 256 && tokens <= 4

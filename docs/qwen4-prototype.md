@@ -1167,6 +1167,43 @@ windowed mmap at width 128 matched the 2,052 prompt IDs, all four
 continuation IDs, and output bytes against the reference with zero
 additional swapouts.
 
+### Vectorized Q8_0 dense projections for narrow batches
+
+Qwen4 uses packed Q8_0 loads and four output rows per SIMD group for
+batches of one through 15 tokens. The kernel can reuse packed weights
+across four token rows, and reuse input fragments across four output
+rows. Both ordinary greedy and two-token MTP verification reach this
+path. The matrix path for batches of 16 or more tokens retains its
+existing selection rules.
+
+On the 64 GiB M2 Max, a Release build alternated the prior and vectorized
+paths in ABBA and BAAB order for each decode mode, starting from the
+vectorized expert baseline. Both arms used resident UD-IQ4_XS, width-512
+fast prefill, and FP32 K/V. TG is the median of four measurements per arm
+and excludes the first token of each 64-token continuation.
+
+| Prompt | Greedy prior / vector (tok/s) | MTP prior / vector (tok/s) |
+| --- | ---: | ---: |
+| Crystal, 1,536 tokens | 32.00 / 35.38 | 41.18 / 45.85 |
+| Prose, 88 tokens | 33.92 / 36.57 | 37.89 / 43.36 |
+
+All 64 continuation IDs per prompt matched across the four combinations.
+Teacher-forced NLL changed by less than 0.000001 nats per token on 128
+Crystal source targets and 32 prose targets. The CPU projection test
+compares against a Float64 dot product, including unaligned packed
+blocks, four-byte-offset views, and partial output groups.
+All 51 Qwen4 specs passed under Metal API and GPU Validation. Greedy
+and MTP also produced the same seven IDs on a 79-token source prompt
+and across the sparse QSA cutoff, with a matching next ID after early
+stop and greedy resume in both cases.
+
+A separate 88-token prose comparison at prefill width 15 kept the
+vectorized decode path in both arms and used the wider vectorized kernel
+for chunks of 15 and 13 only in the candidate. After excluding the
+initial cold sample, median time to the first token was 1.079 s across
+three baseline samples and 0.984 s across four candidate samples. All
+two-token continuations agreed.
+
 ### Batched native MTP draft
 
 The single MTP block encodes one command buffer per prefill chunk. Each

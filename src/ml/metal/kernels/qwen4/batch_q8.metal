@@ -64,3 +64,139 @@ kernel void qwen4_dense_batch_projection_q8(
         case 4: qwen4_dense_q8_rows<4>(weights, input_tile, output_tile, in_dim, out_dim, nb, tiisg); break;
     }
 }
+
+constant uint QWEN4_Q8_NR4_OUTPUTS_PER_THREADGROUP = 16u;
+constant uint QWEN4_Q8_NR4_OUTPUTS_PER_SIMDGROUP = 4u;
+
+// A SIMD group owns four adjacent output rows. Each lane consumes one
+// packed four-value slice from one of four Q8 blocks per iteration. The
+// block selector is lane >> 3 and the packed-vector selector is lane & 7,
+// so the 32 lanes cover 4 * 8 * 4 = 128 K values before simd_sum.
+template <uint Slots>
+inline void qwen4_dense_q8_nr4_slots(
+    device const uint8_t* w_raw,
+    device const float* x,
+    device float* output,
+    uint in_dim,
+    uint out_dim,
+    uint blocks,
+    uint first_output,
+    uint first_token,
+    ushort lane)
+{
+    const uint rows = min(QWEN4_Q8_NR4_OUTPUTS_PER_SIMDGROUP, out_dim - first_output);
+    const size_t row_bytes = size_t(blocks) * sizeof(Qwen4Q8Block);
+    const uint vector_offset = (uint(lane) & 7u) * 4u;
+    const uint block_lane = uint(lane) >> 3u;
+
+    // Specializing Slots makes the batch tail's accumulator footprint
+    // explicit: one through four live token rows, with no inactive sums.
+    float sums[QWEN4_Q8_NR4_OUTPUTS_PER_SIMDGROUP][Slots];
+    #pragma unroll
+    for (uint row = 0u; row < QWEN4_Q8_NR4_OUTPUTS_PER_SIMDGROUP; ++row) {
+        #pragma unroll
+        for (uint slot = 0u; slot < Slots; ++slot) {
+            sums[row][slot] = 0.0f;
+        }
+    }
+
+    for (uint first_block = 0u; first_block < blocks; first_block += 4u) {
+        const uint block_index = first_block + block_lane;
+        const bool block_valid = block_index < blocks;
+        const uint safe_block = min(block_index, blocks - 1u);
+
+        float4 inputs[Slots];
+        #pragma unroll
+        for (uint slot = 0u; slot < Slots; ++slot) {
+            const uint token = first_token + slot;
+            const device float* input_values = x + size_t(token) * size_t(in_dim) +
+                size_t(safe_block) * QWEN4_Q8_BLOCK + vector_offset;
+            const device packed_float4* packed_input =
+                (device const packed_float4*)input_values;
+            inputs[slot] = float4(packed_input[0]);
+        }
+
+        float4 scaled_weights[QWEN4_Q8_NR4_OUTPUTS_PER_SIMDGROUP];
+        #pragma unroll
+        for (uint row = 0u; row < QWEN4_Q8_NR4_OUTPUTS_PER_SIMDGROUP; ++row) {
+            // Clamp inactive rows to a valid row for safe address formation;
+            // their sums and stores are skipped below.
+            const uint output_row = first_output + min(row, rows - 1u);
+            const device Qwen4Q8Block* weight_row =
+                (device const Qwen4Q8Block*)(w_raw + size_t(output_row) * row_bytes);
+            const device Qwen4Q8Block& block = weight_row[safe_block];
+            // qs + vector_offset is always within the 32-byte payload. The
+            // packed_char4 load is four bytes at offsets 0,4,...,28, even
+            // though successive Q8 blocks are only 34 bytes apart.
+            const device packed_char4* packed_codes =
+                (device const packed_char4*)(block.qs + vector_offset);
+            const float4 codes = float4((char4)packed_codes[0]);
+            const float scale = block_valid ? float(block.d) : 0.0f;
+            scaled_weights[row] = codes * scale;
+        }
+
+        #pragma unroll
+        for (uint row = 0u; row < QWEN4_Q8_NR4_OUTPUTS_PER_SIMDGROUP; ++row) {
+            if (row < rows) {
+                #pragma unroll
+                for (uint slot = 0u; slot < Slots; ++slot) {
+                    sums[row][slot] += dot(inputs[slot], scaled_weights[row]);
+                }
+            }
+        }
+    }
+
+    device float* output_tile = output + size_t(first_token) * size_t(out_dim) + first_output;
+    #pragma unroll
+    for (uint row = 0u; row < QWEN4_Q8_NR4_OUTPUTS_PER_SIMDGROUP; ++row) {
+        if (row < rows) {
+            #pragma unroll
+            for (uint slot = 0u; slot < Slots; ++slot) {
+                const float total = simd_sum(sums[row][slot]);
+                if (lane == 0u) {
+                    output_tile[size_t(slot) * size_t(out_dim) + row] = total;
+                }
+            }
+        }
+    }
+}
+
+// ABI matches qwen4_dense_batch_projection_q8: raw Q8_0 weights, token-major
+// F32 input/output, and in_dim/out_dim/tokens at buffers 3/4/5. Dispatch with
+// 128 threads, grid.x = ceil(out_dim / 16), and grid.y = ceil(tokens / 4).
+kernel void qwen4_dense_batch_projection_q8_nr4(
+    device const uint8_t* w_raw [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* output [[buffer(2)]],
+    constant uint& in_dim [[buffer(3)]],
+    constant uint& out_dim [[buffer(4)]],
+    constant uint& tokens [[buffer(5)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort simdgroup [[simdgroup_index_in_threadgroup]])
+{
+    const uint first_output = group.x * QWEN4_Q8_NR4_OUTPUTS_PER_THREADGROUP +
+        uint(simdgroup) * QWEN4_Q8_NR4_OUTPUTS_PER_SIMDGROUP;
+    const uint first_token = group.y * QWEN4_BATCH_TOKENS_PER_GROUP;
+    if (first_output >= out_dim || first_token >= tokens) return;
+
+    const uint blocks = in_dim / QWEN4_Q8_BLOCK;
+    switch (min(tokens - first_token, QWEN4_BATCH_TOKENS_PER_GROUP)) {
+        case 1u:
+            qwen4_dense_q8_nr4_slots<1>(w_raw, x, output, in_dim, out_dim, blocks,
+                                        first_output, first_token, lane);
+            break;
+        case 2u:
+            qwen4_dense_q8_nr4_slots<2>(w_raw, x, output, in_dim, out_dim, blocks,
+                                        first_output, first_token, lane);
+            break;
+        case 3u:
+            qwen4_dense_q8_nr4_slots<3>(w_raw, x, output, in_dim, out_dim, blocks,
+                                        first_output, first_token, lane);
+            break;
+        case 4u:
+            qwen4_dense_q8_nr4_slots<4>(w_raw, x, output, in_dim, out_dim, blocks,
+                                        first_output, first_token, lane);
+            break;
+    }
+}

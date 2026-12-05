@@ -342,7 +342,6 @@ require "./batch_projection"
 
         name, rows_per_group = case type
                                when .f32?  then {"simd_mv_f32_f32", 4}
-                               when .q8_0? then {"simd_mv_q8_0_f32", 4}
                                when .q5_k? then {"simd_mv_q5k_f32", 2}
                                else             raise ArgumentError.new("Invalid Qwen4 dense MoE format")
                                end

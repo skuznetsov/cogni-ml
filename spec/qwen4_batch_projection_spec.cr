@@ -96,7 +96,78 @@ require "../src/ml/metal/process_lease"
     end
   end
 
+  private def qwen4_check_q8_vector_shape(tokens : Int32, in_dim : Int32, out_dim : Int32) : Nil
+    type = ML::GGUF::TensorType::Q8_0
+    blocks = in_dim // type.block_elements * out_dim
+    packed = qwen4_batch_weights(type, in_dim, out_dim)
+    scales = StaticArray[0x1c00_u16, 0xa000_u16, 0x2480_u16, 0x0000_u16]
+    blocks.times do |block|
+      offset = block * type.block_bytes
+      scale = scales[block % scales.size]
+      packed[offset] = (scale & 255).to_u8
+      packed[offset + 1] = (scale >> 8).to_u8
+    end
+    values = qwen4_batch_input(tokens, in_dim)
+    output_count = tokens * out_dim
+    weights = ML::MetalBuffer.new(packed.size.to_i64 + 4)
+    input = ML::MetalBuffer.new(values.size.to_i64 * 4 + 4)
+    output = ML::MetalBuffer.from_array(Array(Float32).new(output_count + 2, -12345.0_f32))
+    begin
+      (weights.contents.as(UInt8*) + 4).copy_from(packed.to_unsafe, packed.size)
+      (input.contents.as(Float32*) + 1).copy_from(values.to_unsafe, values.size)
+      weight_view = ML::GGUF::Qwen4::Metal::ExpertProjection::View.new(weights, 4_i64)
+      input_view = ML::GGUF::Qwen4::Metal::ExpertProjection::View.new(input, 4_i64)
+      output_view = ML::GGUF::Qwen4::Metal::ExpertProjection::View.new(output, 4_i64)
+      command = ML::Metal::CommandBuffer.new
+      encoder = ML::Metal::ComputeEncoder.new(command)
+      begin
+        Qwen4BatchProjection.encode(encoder, type, weight_view, input_view, output_view,
+          in_dim, out_dim, tokens).should be_true
+      ensure
+        encoder.end_encoding
+      end
+      command.commit_and_wait
+
+      actual = output.read(output_count + 2)
+      actual.first.should eq(-12345.0_f32)
+      actual.last.should eq(-12345.0_f32)
+      unpacked = ML::GGUF::Dequant.dequantize(packed, type, in_dim * out_dim)
+      tokens.times do |token|
+        out_dim.times do |row|
+          expected = in_dim.times.sum(0.0) do |column|
+            values[token * in_dim + column].to_f64 * unpacked[row * in_dim + column].to_f64
+          end
+          got = actual[1 + token * out_dim + row].to_f64
+          tolerance = 5.0e-5 + expected.abs * 5.0e-6
+          if !got.finite? || (got - expected).abs > tolerance
+            raise "Q8_0 B=#{tokens} K=#{in_dim} row=#{row} token=#{token}: expected #{expected}, got #{got}, tolerance #{tolerance}"
+          end
+        end
+      end
+    ensure
+      output.release
+      input.release
+      weights.release
+    end
+  end
+
   describe Qwen4BatchProjection do
+    it "matches a Float64 Q8_0 reference with offset views and partial tiles" do
+      lease = ML::Metal::ProcessLease.acquire
+      unless ML::Metal::Device.init!
+        pending! "Metal is unavailable"
+        next
+      end
+
+      {32, 96, 160, 2048}.each do |in_dim|
+        {1, 2, 3, 4, 5, 15, 16}.each do |tokens|
+          qwen4_check_q8_vector_shape(tokens, in_dim, 19)
+        end
+      end
+    ensure
+      lease.try &.close
+    end
+
     it "matches repeated Qwen4 GEMV for each enabled dense batch path" do
       lease = ML::Metal::ProcessLease.acquire
       unless ML::Metal::Device.init!
