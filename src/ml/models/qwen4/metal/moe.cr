@@ -32,6 +32,17 @@ require "./batch_projection"
       private MMA_DOWN_WIDE_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/moe_mma_down_wide.metal") }}
       private MMA_DOWN_WIDE_COLUMNS = 64
       private MMA_DOWN_WIDE_THREADS = 256
+      private MMA_DOWN_M64_SOURCE = MMA_DOWN_WIDE_SOURCE + "\n" +
+        {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/moe_mma_down_w64_m64.metal") }}
+      private MMA_REPACK_SOURCE = MMA_ROUTE_TILES + "\n" +
+        {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/moe_mma_repack_down.metal") }}
+      private MMA_DOWN_M64_TOKENS = 2048
+      private MMA_DOWN_M64_TOP_K = 8
+      private MMA_DOWN_M64_TILE_BYTES = 66 * sizeof(UInt32)
+      # Each expert leaves at most two M32 tiles after taking its full M64 tiles.
+      private MMA_REPACK_NARROW_BYTES = 2_i64 * ExpertProjection::MAX_EXPERTS * MMA_TILE_BYTES
+      private MMA_REPACK_WIDE_BYTES = (MMA_DOWN_M64_TOKENS * MMA_DOWN_M64_TOP_K // 64).to_i64 * MMA_DOWN_M64_TILE_BYTES
+      private MMA_REPACK_GRID_OFFSET = 2 * MMA_GRID_BYTES + MMA_ROUTE_COUNT_BYTES
       private MAX_HIDDEN = 2048
       private MAX_INTERMEDIATE = 512
 
@@ -220,9 +231,24 @@ require "./batch_projection"
         if mma_prefill?(tokens) && compact_route.nil?
           gate_pipeline, gate_columns, gate_threads = mma_gate_layout
           down_pipeline, down_columns, down_threads = mma_down_layout
-          encode_mma_route_tiles(encoder, ids, groups_view, grid_view, tokens * @top_k, gate_columns, down_columns)
+          routes = tokens * @top_k
+          encode_mma_route_tiles(encoder, ids, groups_view, grid_view, routes, gate_columns, down_columns)
+          down_m64 = mma_down_m64_pipeline(tokens, down_threads)
+          if down_m64
+            encode_mma_repack_down(encoder, groups_view, grid_view, routes, down_columns)
+          end
           encode_mma_gate(encoder, weights, input, groups_view, grid_view, gate, tokens, gate_pipeline, gate_threads)
-          encode_mma_down(encoder, weights, gate, groups_view, grid_view, down, tokens, down_pipeline, down_threads)
+          if down_m64
+            narrow = View.new(groups_view.buffer, groups_view.offset + routes.to_i64 * MMA_TILE_BYTES)
+            wide = View.new(narrow.buffer, narrow.offset + MMA_REPACK_NARROW_BYTES)
+            grids = View.new(grid_view.buffer, grid_view.offset + MMA_REPACK_GRID_OFFSET)
+            encode_mma_down(encoder, weights, gate, narrow, grids, down, tokens, down_pipeline, down_threads,
+              groups_bytes: MMA_REPACK_NARROW_BYTES, grid_offset: 0)
+            encode_mma_down(encoder, weights, gate, wide, grids, down, tokens, down_m64, MMA_DOWN_WIDE_THREADS,
+              groups_bytes: MMA_REPACK_WIDE_BYTES)
+          else
+            encode_mma_down(encoder, weights, gate, groups_view, grid_view, down, tokens, down_pipeline, down_threads)
+          end
         else
           @up_projection.encode(encoder, weights.gate, input, ids, gate, tokens, @top_k, compact_experts: active_experts)
           @up_projection.encode(encoder, weights.up, input, ids, up, tokens, @top_k, compact_experts: active_experts)
@@ -272,15 +298,29 @@ require "./batch_projection"
         routes = tokens * @top_k
         group_words = mma_prefill?(tokens) ? MMA_TILE_WORDS : EXPERT_GROUP_DESCRIPTOR_WORDS
         grid_words = mma_prefill?(tokens) ? 6 + MMA_ROUTE_COUNT_BYTES // sizeof(UInt32) : 3
-        {tokens * @experts, routes, routes, routes * @intermediate, routes * @intermediate,
+        sizes = {tokens * @experts, routes, routes, routes * @intermediate, routes * @intermediate,
          routes * @hidden, tokens, tokens * @shared, tokens * @shared, tokens * @hidden,
          routes * group_words, grid_words}.map do |elements|
           elements.to_i64 * sizeof(Float32)
         end
+        return sizes unless mma_down_repack?(tokens)
+        {sizes[0], sizes[1], sizes[2], sizes[3], sizes[4], sizes[5], sizes[6], sizes[7], sizes[8], sizes[9],
+         sizes[10] + MMA_REPACK_NARROW_BYTES + MMA_REPACK_WIDE_BYTES, sizes[11] + 2 * MMA_GRID_BYTES}
       end
 
       private def mma_prefill?(tokens : Int32) : Bool
         @fast_prefill && !@draft && tokens >= MMA_MIN_PREFILL_TOKENS
+      end
+
+      private def mma_down_repack?(tokens : Int32) : Bool
+        tokens == MMA_DOWN_M64_TOKENS && @top_k == MMA_DOWN_M64_TOP_K && mma_prefill?(tokens)
+      end
+
+      private def mma_down_m64_pipeline(tokens : Int32, down_threads : Int32) : ML::Metal::ComputePipeline?
+        return unless mma_down_repack?(tokens) && down_threads == MMA_DOWN_WIDE_THREADS
+        wide = ML::Metal::PipelineCache.get_or_compile("qwen4_moe_mma_q4k_down_w64_m64", MMA_DOWN_M64_SOURCE)
+        return wide if wide.thread_execution_width == 32 && wide.max_total_threads_per_threadgroup >= MMA_DOWN_WIDE_THREADS
+        nil
       end
 
       private def encode_mma_route_tiles(encoder, ids, groups, grid, routes, gate_columns : Int32, down_columns : Int32)
@@ -360,19 +400,43 @@ require "./batch_projection"
         {pipeline, 8, 128}
       end
 
+      private def encode_mma_repack_down(encoder, groups, grid, routes, down_columns : Int32)
+        original_bytes = routes.to_i64 * MMA_TILE_BYTES
+        groups.validate!(original_bytes + MMA_REPACK_NARROW_BYTES + MMA_REPACK_WIDE_BYTES, "repacked expert tiles")
+        grid.validate!(MMA_REPACK_GRID_OFFSET + 2 * MMA_GRID_BYTES, "repacked expert grids")
+        pipeline = ML::Metal::PipelineCache.get_or_compile("qwen4_moe_mma_repack_down", MMA_REPACK_SOURCE)
+        unless pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= MMA_ROUTE_THREADS
+          raise "Unsupported Metal expert tile group size"
+        end
+        encoder.set_pipeline(pipeline)
+        encoder.set_buffer(groups.buffer, 0, offset: groups.offset, length: original_bytes)
+        encoder.set_buffer(groups.buffer, 1, ML::Metal::BufferAccess::Write,
+          offset: groups.offset + original_bytes, length: MMA_REPACK_NARROW_BYTES)
+        encoder.set_buffer(groups.buffer, 2, ML::Metal::BufferAccess::Write,
+          offset: groups.offset + original_bytes + MMA_REPACK_NARROW_BYTES, length: MMA_REPACK_WIDE_BYTES)
+        encoder.set_buffer(grid.buffer, 3, ML::Metal::BufferAccess::Write,
+          offset: grid.offset + MMA_REPACK_GRID_OFFSET, length: 2 * MMA_GRID_BYTES)
+        encoder.set_buffer(grid.buffer, 4, offset: grid.offset + 2 * MMA_GRID_BYTES, length: MMA_ROUTE_COUNT_BYTES)
+        columns = StaticArray[((@hidden - 1) // down_columns + 1).to_u32,
+                              ((@hidden - 1) // MMA_DOWN_WIDE_COLUMNS + 1).to_u32]
+        encoder.set_bytes(columns.to_unsafe.as(Void*), sizeof(StaticArray(UInt32, 2)), 5)
+        encoder.dispatch_threadgroups({ExpertProjection::MAX_EXPERTS, 1, 1}, {MMA_ROUTE_THREADS, 1, 1})
+      end
+
       private def encode_mma_down(encoder, weights, gate, groups, grid, down, tokens,
-                                  pipeline : ML::Metal::ComputePipeline, threads : Int32)
+                                  pipeline : ML::Metal::ComputePipeline, threads : Int32,
+                                  *, groups_bytes = tokens.to_i64 * @top_k * MMA_TILE_BYTES, grid_offset = MMA_GRID_BYTES)
         routes = tokens * @top_k
         encoder.set_pipeline(pipeline)
         encoder.set_buffer(weights.down.buffer, 0, offset: weights.down.offset, length: @down_projection.weight_bytes)
         encoder.set_buffer(gate.buffer, 1, offset: gate.offset,
           length: routes.to_i64 * @intermediate * sizeof(Float32))
-        encoder.set_buffer(groups.buffer, 2, offset: groups.offset, length: routes.to_i64 * MMA_TILE_BYTES)
+        encoder.set_buffer(groups.buffer, 2, offset: groups.offset, length: groups_bytes)
         encoder.set_buffer(down.buffer, 3, ML::Metal::BufferAccess::Write,
           offset: down.offset, length: routes.to_i64 * @hidden * sizeof(Float32))
         params = StaticArray[(@intermediate // 256).to_u32, @hidden.to_u32, @experts.to_u32, routes.to_u32]
         encoder.set_bytes(params.to_unsafe.as(Void*), sizeof(StaticArray(UInt32, 4)), 4)
-        encoder.dispatch_threadgroups_indirect(grid.buffer, grid.offset + MMA_GRID_BYTES, {threads, 1, 1})
+        encoder.dispatch_threadgroups_indirect(grid.buffer, grid.offset + grid_offset, {threads, 1, 1})
       end
 
       private def tensor!(gguf : GGUFFile, layer : Int32, name : String, type : TensorType, shape : Tuple) : TensorInfo

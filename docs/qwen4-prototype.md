@@ -2751,9 +2751,8 @@ The separate timestamp trace measured 316.34 to
 64 routes for down while keeping 32-route gate/up work changed its
 dispatch schedule as well. That variant saved 25–47 ms in three
 Crystal pairs and lost 70 ms in the fourth. The scratch layout was
-sized for W2048 and would overlap at small route counts. Keep the
-existing runtime until down can be tested with the original gate/up
-dispatch and a workspace layout with explicit route-count bounds.
+sized for W2048 and would exceed its arena at small route counts.
+Neither of these prototype dispatches entered the runtime.
 See `build/qwen4-moe-m64/route-validation.log`,
 `build/qwen4-moe-m64/paired.log`, `build/qwen4-moe-m64/moe-holdout.log`,
 `build/qwen4-moe-m64/stages.log` and
@@ -2767,3 +2766,52 @@ added 3–9 ms in four pairs. Both matched all final logit bits.
 The mHC down projection keeps its existing kernel.
 See `build/qwen4-moe-m64/mhc-tail-paired.log` and
 `build/qwen4-moe-m64/mhc-skip-paired.log`.
+
+### Repack full MoE down tiles at W2048
+
+Gate/up consumes its original 32-route descriptors. The down path
+copies pairs of full descriptors for the same expert into 64-route
+tiles and forwards the remaining 32-route descriptors. Both down
+kernels keep the original K64 and FP32 accumulation order. The
+64-route kernel uses 16 KiB of static threadgroup memory and 256
+threads. It is selected only for fast-prefill width 2,048 with
+eight routes per token on the 256-thread layout.
+
+Each expert leaves at most two 32-route descriptors. The number of
+64-route descriptors is at most `2048 * 8 / 64`. These capacities
+and two indirect grids add 137,240 bytes to the reusable W2048 MoE
+workspace. An empty partition dispatches a single zero-count tile.
+
+Release ABBA/BAAB on the 64 GiB M2 Max held the wide dense tiles
+fixed and compared the down dispatches within each open resident
+graph. All eight final logit buffers matched bitwise per fixture.
+
+| W2048 fixture | Original down wall | Repacked down wall | Wall throughput | Matched wall savings |
+| --- | ---: | ---: | ---: | ---: |
+| Crystal source | 2,164.77 ms | 2,135.25 ms | 946.1 to 959.1 tok/s | 26–35 ms |
+| Repeated prose | 2,213.37 ms | 2,151.27 ms | 925.3 to 952.0 tok/s | 20–71 ms |
+
+The GPU-time savings were 29–32 ms in the Crystal pairs and
+20–71 ms in the repeated-prose pairs. See
+`build/qwen4-moe-m64/repack-final-crystal.log` and
+`build/qwen4-moe-m64/repack-final-holdout.log`.
+
+A separate Crystal ABBA/BAAB panel compared both changes together
+against the original dense and down dispatches. Median wall time
+fell from 2,313.43 to 2,240.20 ms (885.3 to 914.2 tok/s), with
+63–112 ms wall savings in every pair and bitwise-identical final
+logits across all eight runs. See
+`build/qwen4-moe-m64/combined-final-crystal.log`.
+
+The descriptor oracle compared both partitions and their indirect
+grids against CPU output for 40 real layers and seven synthetic
+route lists, including empty partitions and guard words. This
+oracle and all 54 Release Qwen4 specs passed with Metal API and
+GPU Validation. See `build/qwen4-moe-m64/repack-final-route-validation.log`
+and `build/qwen4-moe-m64/repack-final-specs.log`.
+
+The native Release CLI matched every reference input and output token
+ID and every continuation byte in both greedy and MTP runs on the
+2,048-token Crystal fixture and the 2,050-token fixture that crosses
+the sparse QSA boundary during generation. Both Metal validators were
+enabled. See `build/qwen4-moe-m64/repack-final-cli.log`.
