@@ -4436,3 +4436,23 @@ six tapes, including prose, Rust and Python, offered no extensions.
 This estimates coverage when the first proposal is correct. It omits
 real MTP acceptance and the effect of accepted prefixes on scheduling
 (`results/gate-fixed-abba/oracle-ngram.log`).
+
+### Q6_K mHC up row-pair probe
+
+A one-block Q6_K probe assigned two output channels to each SIMD group
+and put both channels' partials back on the original even lanes before
+the reduction. The scratch dispatch admitted only 256 inputs, 8,192
+outputs and one or two tokens. With both Metal validators enabled, all
+80 real up projections and output guards matched the shared scalar
+GEMV at W1 and the existing two-token kernel at W2. The isolated W2
+replay improved from 1.275 to 1.007 ms over 80 projections.
+
+In full-model Release ABBA/BAAB, greedy improved from 56.09 to 56.65
+tok/s on Crystal (4/4 wall wins) and from 58.04 to 58.39 on prose
+(2/4). MTP went from 74.55 to 74.02 on Crystal (2/4) and from 71.03
+to 69.97 on prose (1/4). All 32 continuations matched their controls.
+The observed greedy gain was fixture-dependent and did not justify
+dispatching an additional production kernel. The source and validator
+log are in `build/qwen4-mhc-up-lift/` (`validation-real-w1.log`).
+The full-model logs are `up-rowpair-greedy.log` and
+`up-rowpair-mtp-retry.log` in `build/qwen4-tg-sprint/`.
