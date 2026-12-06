@@ -3520,3 +3520,29 @@ All 57 Qwen4 specs passed under Metal API and GPU validation, including
 signed-zero cutoff ties spanning tiles and a 65,536-pool selector fixture.
 The same Release GGUF checks reproduced all eight common greedy continuation
 IDs at 4,096 input positions and all seven at 8,185 positions.
+
+### Exact tiled index scoring
+
+The native four-head, 128-dimensional index scorer shares 16 pooled keys
+among 16 causal query rows. It transposes a padded FP32 key tile in
+threadgroup memory and computes four head dot products in parallel. Each
+head keeps its original accumulation order, and the final ReLU, head sum,
+and scale are unchanged. Other index shapes use the generic sparse scorer.
+
+Synthetic paired Release medians on the M2 Max, per QSA layer:
+
+| Positions | Query rows | Generic | Tiled |
+| ---: | ---: | ---: | ---: |
+| 32,768 | 1 | 0.414 ms | 0.083 ms |
+| 32,768 | 32 | 4.622 ms | 0.144 ms |
+| 262,144 | 1 | 1.732 ms | 0.247 ms |
+| 262,144 | 32 | 31.264 ms | 0.846 ms |
+
+The score buffers, including untouched future pools, matched bit for bit.
+All 58 Qwen4 specs passed under Metal API and GPU validation. The tiled
+score spec includes partial query and key tiles with a changing causal
+pool count. With the same UD-IQ4_XS weights, W2048, and FP16 KV, the old
+and new scorers emitted identical IDs and bytes for the 4,096- and
+8,185-token code prompts and the 8,144-token retrieval prompt. This
+benchmark measures scoring in isolation. It leaves the cost of exact
+selection and gathered attention in the full sparse path.

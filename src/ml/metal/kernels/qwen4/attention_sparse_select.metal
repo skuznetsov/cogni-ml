@@ -35,6 +35,50 @@ kernel void qwen4_qsa_score_sparse_batch(
   scores[size_t(row) * max_pool_count + pool] = score / sqrt(float(index_head_dim));
 }
 
+// One group stages 16 keys for 16 query rows. The padded transpose makes
+// the global load contiguous and the per-query reads bank-conflict free
+// within each half SIMD group. Keep the scalar scorer's dimension and head
+// accumulation orders so a changed rounding cannot move the radix cutoff.
+kernel void qwen4_qsa_score_sparse_tiled_4x128(
+    device const float *index_query [[buffer(0)]],
+    device const float *pooled_keys [[buffer(1)]],
+    device float *scores [[buffer(2)]],
+    constant uint &first_count [[buffer(3)]],
+    constant uint &max_pool_count [[buffer(4)]],
+    constant uint &rows [[buffer(5)]],
+    constant uint &compress_ratio [[buffer(7)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  constexpr uint dim = 128;
+  constexpr uint pools = 16;
+  constexpr uint threads = 256;
+  constexpr uint rows_per_group = threads / pools;
+  threadgroup float keys[dim][pools + 1];
+  const uint pool_base = group.x * pools;
+  for (uint i = tid; i < pools * dim; i += threads) {
+    const uint slot = pool_base + i / dim;
+    const uint d = i % dim;
+    keys[d][i / dim] = slot < max_pool_count ? pooled_keys[size_t(slot) * dim + d] : 0.0f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint local_pool = tid % pools;
+  const uint pool = pool_base + local_pool;
+  const uint row = group.y * rows_per_group + tid / pools;
+  if (row >= rows || pool >= min(max_pool_count, (first_count + row) / compress_ratio)) return;
+
+  const size_t query_base = size_t(row) * 4 * dim;
+  float4 dot(0.0f);
+  for (uint d = 0; d < dim; ++d) {
+    const float4 q(index_query[query_base + d], index_query[query_base + dim + d],
+                   index_query[query_base + 2 * dim + d], index_query[query_base + 3 * dim + d]);
+    dot += q * keys[d][local_pool];
+  }
+  float score = 0.0f;
+  for (uint head = 0; head < 4; ++head) score += max(0.0f, dot[head]);
+  scores[size_t(row) * max_pool_count + pool] = score / sqrt(float(dim));
+}
+
 // QSA scores are nonnegative, so their FP32 bit patterns sort in numeric
 // order. Canonicalize both signed zero encodings to the same radix key.
 static inline uint qwen4_qsa_sparse_score_key(float score) {

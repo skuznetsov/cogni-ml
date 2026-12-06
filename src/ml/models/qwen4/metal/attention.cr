@@ -51,6 +51,8 @@ require "../../../core/buffer"
       private SHORT_SPLIT_PART_WIDTH = 256 + 2
       # Native short sessions end at 2,056 positions with four rows per pool.
       private LEGACY_SPARSE_MAX_POOLS = 514
+      private SCORE_TILE = 16
+      private SCORE_THREADS = SCORE_TILE * SCORE_TILE
       private SPARSE_TILE_ROWS = 32
       private SPARSE_PREFILL_PARTS = 4
       private MMA_ROWS = 8
@@ -615,16 +617,24 @@ require "../../../core/buffer"
         end
         encode_cache_rows(encoder, views, q_norm, k_norm, index_q_norm, index_k_norm, position, rows, true)
 
-        encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen4_qsa_score_sparse_batch", SPARSE_SELECT_SOURCE))
+        tiled_score = @config.index_n_head == 4 && @config.index_head_dim == 128
+        score_name = tiled_score ? "qwen4_qsa_score_sparse_tiled_4x128" : "qwen4_qsa_score_sparse_batch"
+        scorer = ML::Metal::PipelineCache.get_or_compile(score_name, SPARSE_SELECT_SOURCE)
+        encoder.set_pipeline(scorer)
         encoder.set_buffer(views[:index_query].buffer, 0, offset: views[:index_query].offset)
         encoder.set_buffer(@cache, 1, offset: @pooled_key_offset)
         encoder.set_buffer(views[:scores].buffer, 2, ML::Metal::BufferAccess::Write, offset: views[:scores].offset)
         encoder.set_value(first_count.to_u32, 3)
         encoder.set_value(max_pools.to_u32, 4)
-        encoder.set_value(@config.index_n_head.to_u32, 5)
-        encoder.set_value(@config.index_head_dim.to_u32, 6)
         encoder.set_value(@config.compress_ratio.to_u32, 7)
-        encoder.dispatch_threadgroups({(max_pools + SCALAR_THREADS - 1) // SCALAR_THREADS, rows, 1}, {SCALAR_THREADS, 1, 1})
+        if tiled_score
+          encoder.set_value(rows.to_u32, 5)
+          encoder.dispatch_threadgroups({(max_pools + SCORE_TILE - 1) // SCORE_TILE, (rows + SCORE_TILE - 1) // SCORE_TILE, 1}, {SCORE_THREADS, 1, 1})
+        else
+          encoder.set_value(@config.index_n_head.to_u32, 5)
+          encoder.set_value(@config.index_head_dim.to_u32, 6)
+          encoder.dispatch_threadgroups({(max_pools + SCALAR_THREADS - 1) // SCALAR_THREADS, rows, 1}, {SCALAR_THREADS, 1, 1})
+        end
 
         encoder.set_pipeline(selector)
         encoder.set_buffer(views[:scores].buffer, 0, offset: views[:scores].offset)

@@ -701,6 +701,68 @@ end
     end
   end
 
+  private def qwen4_attention_check_tiled_scores : Bool
+    lease = ML::Metal::ProcessLease.acquire
+    buffers = [] of ML::MetalBuffer
+    begin
+      return false unless ML::Metal::Device.init!
+
+      rows = 35
+      dim = 128
+      heads = 4
+      first_count = 2061
+      ratio = 4
+      pools = (first_count + rows - 1) // ratio
+      rng = Random.new(341)
+      query = ML::MetalBuffer.from_array(Array.new(rows * heads * dim) { rng.rand(-1_f32..1_f32) })
+      buffers << query
+      keys = ML::MetalBuffer.from_array(Array.new(pools * dim) { rng.rand(-1_f32..1_f32) })
+      buffers << keys
+      sentinel = -42_f32
+      initial = Array.new(rows * pools, sentinel)
+      source = {{ read_file("#{__DIR__}/../src/ml/metal/kernels/qwen4/attention_sparse_select.metal") }}
+      scalar, tiled = {false, true}.map do |use_tile|
+        scores = ML::MetalBuffer.from_array(initial)
+        buffers << scores
+        command = ML::Metal::CommandBuffer.new
+        encoder = ML::Metal::ComputeEncoder.new(command)
+        begin
+          name = use_tile ? "qwen4_qsa_score_sparse_tiled_4x128" : "qwen4_qsa_score_sparse_batch"
+          encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile(name, source))
+          encoder.set_buffer(query, 0)
+          encoder.set_buffer(keys, 1)
+          encoder.set_buffer(scores, 2, ML::Metal::BufferAccess::Write)
+          encoder.set_value(first_count.to_u32, 3)
+          encoder.set_value(pools.to_u32, 4)
+          encoder.set_value(ratio.to_u32, 7)
+          if use_tile
+            encoder.set_value(rows.to_u32, 5)
+            encoder.dispatch_threadgroups({(pools + 15) // 16, (rows + 15) // 16, 1}, {256, 1, 1})
+          else
+            encoder.set_value(heads.to_u32, 5)
+            encoder.set_value(dim.to_u32, 6)
+            encoder.dispatch_threadgroups({(pools + 127) // 128, rows, 1}, {128, 1, 1})
+          end
+        ensure
+          encoder.end_encoding
+        end
+        command.commit_and_wait
+        scores.read(rows * pools)
+      end
+
+      tiled.map(&.unsafe_as(UInt32)).should eq(scalar.map(&.unsafe_as(UInt32)))
+      rows.times do |row|
+        completed = (first_count + row) // ratio
+        tiled[row * pools, completed].all? { |score| score >= 0_f32 }.should be_true
+        tiled[row * pools + completed, pools - completed].all? { |score| score == sentinel }.should be_true
+      end
+      true
+    ensure
+      buffers.reverse_each &.release
+      lease.close
+    end
+  end
+
   private def qwen4_attention_check_radix_ties(top_pools : Int32, first_count : Int32) : Bool
     lease = ML::Metal::ProcessLease.acquire
     scores = selected = nil
@@ -763,6 +825,10 @@ end
   end
 
   describe Qwen4MetalAttention do
+    it "keeps exact sparse scores across partial key and query tiles" do
+      pending!("Metal device is unavailable") unless qwen4_attention_check_tiled_scores
+    end
+
     it "ranks sparse ties across tiles and excludes future pools" do
       pending!("Metal device is unavailable") unless qwen4_attention_check_radix_ties(145, 1031)
     end
