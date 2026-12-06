@@ -3493,3 +3493,30 @@ engines for 8,185 input tokens. cogni-ml generated its eighth token at the
 8,192-position boundary. These runs establish a correctness checkpoint.
 Index scoring still scans all available pools per query, and KV remains
 in Metal memory.
+
+### Exact four-way radix selection
+
+The legacy quadratic selector rejects long sparse output requests before
+updating the cache. The batched selector uses four radix buckets per pass,
+with SIMD reductions for the histogram and SIMD prefix sums to emit selected
+IDs in sequence order. It preserves the lower-ID tie break and the causal
+tail. The Metal path checks the SIMD width before updating the cache.
+
+An isolated paired Release benchmark on the M2 Max used 65,536 FP32 pooled
+keys (262,144 positions). Median times below are per layer. The fixture
+compared the selected token lists on every row against the binary radix
+kernel and checked the first and last rows against a CPU sort.
+
+| Query rows | Score | Binary selection | Four-way selection | KV context, before merge |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1.12 ms | 3.72 ms | 1.62 ms | 0.08 ms |
+| 32 | 31.51 ms | 4.09 ms | 1.83 ms | 1.02 ms |
+
+At W32, scoring is the largest measured operator. At W1, selection still
+takes longer than scoring. The operator benchmark uses synthetic keys and
+does not extend the full-model context limit beyond 8,192 positions.
+
+All 57 Qwen4 specs passed under Metal API and GPU validation, including
+signed-zero cutoff ties spanning tiles and a 65,536-pool selector fixture.
+The same Release GGUF checks reproduced all eight common greedy continuation
+IDs at 4,096 input positions and all seven at 8,185 positions.

@@ -701,28 +701,28 @@ end
     end
   end
 
-  private def qwen4_attention_check_radix_ties : Bool
+  private def qwen4_attention_check_radix_ties(top_pools : Int32, first_count : Int32) : Bool
     lease = ML::Metal::ProcessLease.acquire
     scores = selected = nil
     begin
       return false unless ML::Metal::Device.init!
 
       ratio = 4
-      top_pools = 145
-      first_count = 1031
       rows = 6
       max_pools = (first_count + rows - 1) // ratio
       row_stride = top_pools * ratio + ratio - 1
       # Row zero ties at signed zero, including ties across tiles. Remaining
-      # rows interleave three larger scores and values outside the causal span.
+      # rows interleave positive scores and values outside the causal span.
       values = Array(Float32).new(rows * max_pools) do |index|
         row, pool = index.divmod(max_pools)
         if pool >= (first_count + row) // ratio
           1.0e5_f32
         elsif row == 0
           pool.even? ? -0.0_f32 : 0.0_f32
-        else
+        elsif row.even?
           ((pool * row + pool // 8) % 3).to_f32
+        else
+          (((pool * row + pool // 8) % 67).to_f32 / 11_f32) ** row
         end
       end
       scores = ML::MetalBuffer.new(values.size.to_i64 * sizeof(Float32))
@@ -764,7 +764,11 @@ end
 
   describe Qwen4MetalAttention do
     it "ranks sparse ties across tiles and excludes future pools" do
-      pending!("Metal device is unavailable") unless qwen4_attention_check_radix_ties
+      pending!("Metal device is unavailable") unless qwen4_attention_check_radix_ties(145, 1031)
+    end
+
+    it "selects the exact pools and causal tails at a 256K context" do
+      pending!("Metal device is unavailable") unless qwen4_attention_check_radix_ties(512, 262_139)
     end
 
     {32, 512}.each do |tokens|

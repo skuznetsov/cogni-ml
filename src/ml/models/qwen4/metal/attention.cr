@@ -609,6 +609,10 @@ require "../../../core/buffer"
         first_count = @count + 1
         next_count = @count + rows
         max_pools = next_count // @config.compress_ratio
+        selector = ML::Metal::PipelineCache.get_or_compile("qwen4_qsa_select_sparse_batch", SPARSE_SELECT_SOURCE)
+        unless selector.thread_execution_width == 32 && selector.max_total_threads_per_threadgroup >= SCALAR_THREADS
+          raise "Unsupported Metal SIMD layout for Qwen4 sparse pool selection"
+        end
         encode_cache_rows(encoder, views, q_norm, k_norm, index_q_norm, index_k_norm, position, rows, true)
 
         encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen4_qsa_score_sparse_batch", SPARSE_SELECT_SOURCE))
@@ -622,7 +626,7 @@ require "../../../core/buffer"
         encoder.set_value(@config.compress_ratio.to_u32, 7)
         encoder.dispatch_threadgroups({(max_pools + SCALAR_THREADS - 1) // SCALAR_THREADS, rows, 1}, {SCALAR_THREADS, 1, 1})
 
-        encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen4_qsa_select_sparse_batch", SPARSE_SELECT_SOURCE))
+        encoder.set_pipeline(selector)
         encoder.set_buffer(views[:scores].buffer, 0, offset: views[:scores].offset)
         encoder.set_buffer(views[:selected_tokens].buffer, 1, ML::Metal::BufferAccess::Write, offset: views[:selected_tokens].offset)
         encoder.set_value(first_count.to_u32, 2)
