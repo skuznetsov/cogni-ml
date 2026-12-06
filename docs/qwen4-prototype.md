@@ -4405,3 +4405,34 @@ comparisons pending. Evidence is under `build/qwen4-tg-sprint/`
 (`greedy-preflight.log`, `mtp-preflight.log`, `exact-f32.log`,
 `cutoff-f32.log`, `cutoff-f16.log`, `cutoff-mtp-f16.log`
 and `production-specs.log`).
+
+### Measure the three-row verifier before enabling another proposal
+
+A Release probe at `900873c9` widened the split mHC down and MoE
+router, paired QSA K/V, and fused shared-expert gate/up paths to three
+rows. The first replay caught missing input rows in the three-row mHC
+specialization. The corrected path loads and accumulates all three
+rows before applying the existing mHC epilogue.
+
+An ABBA/BAAB panel used identical Crystal continuations and resident
+UD-IQ4_XS. The widened W3 target took 31.971 ms against 37.493 ms with
+the existing W3 fallbacks. All 128 paired samples improved and every
+output ID across both arms and all three widths matched the same
+48-position scalar tape. The W1 control moved from 17.875 to 17.924 ms
+and the transactional W2 control from 23.951 to 24.025 ms.
+
+W3 measured the target alone. Drafting, acceptance and speculative
+state snapshots were outside its timed scope. Three outputs on every
+round would yield about 94 tok/s at this target time before accounting
+for those costs. Native MTP continues to use W2. The scratch sources,
+runner and paired logs are under `build/qwen4-w3-lift/`, with the
+summary in `results/gate-fixed-abba/summary.log`.
+
+A CPU replay using the known next token as the first proposal found
+60 possible n-gram extensions across 190 Crystal continuation starts,
+of which 53 matched the following token. The short Crystal fixture
+matched two of six proposed extensions across 62 starts. The other
+six tapes, including prose, Rust and Python, offered no extensions.
+This estimates coverage when the first proposal is correct. It omits
+real MTP acceptance and the effect of accepted prefixes on scheduling
+(`results/gate-fixed-abba/oracle-ngram.log`).
