@@ -4266,3 +4266,23 @@ The mHC down M64 and masked-tail experiment preserved the output bits but
 did not show a repeatable GPU gain. The narrow paired Q6_K output head
 likewise preserved the tested generation IDs, but its isolated kernel
 gain did not carry through the full MTP decode panel.
+
+### W2048 embedding rows from the backbone mapping
+
+Resident fast prefill reads each W2048 token embedding directly from the
+existing read-only GGUF mapping. It uses the same dequantizer and retains the
+original file-read path for the other widths and modes. PLE gathering is
+unchanged.
+
+A same-binary Release comparison on Crystal W2048
+(`build/qwen4-pp-split-gate/mapped-embed-ab.log`) reduced median input
+preparation from 21.33 to 16.23 ms, with three of four adjacent pairs faster
+and a median paired saving of 5.05 ms. The median wall interval outside the
+GPU fell from 26.76 to 21.50 ms. GPU times varied enough between pairs that
+this panel does not establish a change in end-to-end throughput.
+
+The full-logit digest and all four output IDs matched under Metal API and
+GPU validation (`mapped-embed-validation.log`). The 66 Qwen4 specs passed
+with both validators (`mapped-embed-specs.log`), including mapped row reads
+at a nonzero tensor offset and rejection of reads past the tensor or after
+the mapping closes.

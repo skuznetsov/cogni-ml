@@ -96,7 +96,7 @@ require "./batch_projection"
         tensor?(name) || raise ArgumentError.new("Missing Qwen4 tensor #{name}")
       end
 
-      def row(name : String, index : Int32) : Array(Float32)
+      def row(name : String, index : Int32, *, mapped : Bool = false) : Array(Float32)
         ensure_open!
         info = tensor(name)
         unless info.dims.size == 2 && 0 <= index < info.dims[1]
@@ -106,8 +106,17 @@ require "./batch_projection"
         unless width % info.type.block_elements == 0
           raise ArgumentError.new("Misaligned Qwen4 tensor row for #{name}")
         end
-        packed = Bytes.new(width // info.type.block_elements * info.type.block_bytes)
-        @gguf.read_tensor_range(info, index.to_i64 * packed.size, packed)
+        row_bytes = width // info.type.block_elements * info.type.block_bytes
+        row_offset = index.to_i64 * row_bytes
+        packed = if mapped
+                   # Tensor storage was validated when the read-only backbone was mapped.
+                   start = @gguf.data_offset + info.offset.to_i64 + row_offset
+                   Bytes.new(@base + start, row_bytes, read_only: true)
+                 else
+                   data = Bytes.new(row_bytes)
+                   @gguf.read_tensor_range(info, row_offset, data)
+                   data
+                 end
         Dequant.dequantize(packed, info.type, width)
       end
 

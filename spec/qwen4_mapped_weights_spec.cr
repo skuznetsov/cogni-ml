@@ -64,6 +64,8 @@ require "../src/ml/metal/process_lease"
                 baseline = ML::MetalBuffer.stats[:live_buffers]
                 input = [1_f32, 2_f32, 3_f32, 4_f32]
                 weights.row("blk.0.probe.weight", 1).should eq([4_f32, 3_f32, 2_f32, 1_f32])
+                weights.row("blk.1.probe.weight", 2, mapped: true).should eq([-3_f32, 3_f32, -3_f32, 3_f32])
+                expect_raises(ArgumentError) { weights.row("blk.1.probe.weight", 3, mapped: true) }
                 weights.project("blk.0.probe.weight", input).should eq([30_f32, 20_f32, 2_f32])
                 first = weights.vector_view("blk.0.probe.weight").buffer
                 ML::MetalBuffer.stats[:live_buffers].should eq(baseline + 1)
@@ -86,6 +88,7 @@ require "../src/ml/metal/process_lease"
                 first.valid?.should be_false
                 ML::MetalBuffer.stats[:live_buffers].should eq(baseline - 3)
                 expect_raises(IO::Error, /closed/) { weights.project("blk.0.probe.weight", input) }
+                expect_raises(IO::Error, /closed/) { weights.row("blk.1.probe.weight", 2, mapped: true) }
               ensure
                 weights.close
               end

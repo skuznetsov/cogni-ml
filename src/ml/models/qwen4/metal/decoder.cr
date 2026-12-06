@@ -481,7 +481,8 @@ require "./mtp/draft"
         unless packed_ple
           @previous, @previous_previous = @checkpoint.gather_ple(tokens, data, @previous, @previous_previous)
         end
-        embeddings = tokens.map { |token| @weights.row("token_embd.weight", token) }
+        mapped_embeddings = @fast_prefill && tokens.size == Graph::MAX_FAST_PREFILL_BATCH
+        embeddings = tokens.map { |token| @weights.row("token_embd.weight", token, mapped: mapped_embeddings) }
         ple_embeddings = Array(Array(Float32)).new(tokens.size) do |index|
           packed = data[index * @ple_token_bytes, @ple_token_bytes]
           Dequant.dequantize(packed, TensorType::IQ4_NL, @ple_elements)
