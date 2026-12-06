@@ -4456,3 +4456,57 @@ dispatching an additional production kernel. The source and validator
 log are in `build/qwen4-mhc-up-lift/` (`validation-real-w1.log`).
 The full-model logs are `up-rowpair-greedy.log` and
 `up-rowpair-mtp-retry.log` in `build/qwen4-tg-sprint/`.
+
+### Narrow QSA, GDN and Q5_K decode follow-up
+
+Same-binary Release comparisons at `60369fe2` used resident UD-IQ4_XS
+on an M2 Max on AC power, with the 1,536-ID Crystal and 88-ID prose
+fixtures. Paired timings exclude the first output token. Every
+continuation matched its control on the two fixtures.
+
+- **QSA.** Updating the short-path online softmax with one exponential
+  preserved the full FP32 greedy logit tape under both Metal
+  validators, covering 12 outputs per fixture. The Release greedy panel split
+  2–2 on both fixtures. Sharing K/V across two query rows lost
+  0.180 ms per output in the Crystal MTP median and won one of two
+  pairs. The short prose fixture did not dispatch the shared K/V
+  kernel.
+- **GDN preparation.** A fused convolution, SiLU and Q/K norm also
+  prepared beta and decay in the same dispatch. The first MTP panel
+  favored it in seven of eight wall pairs, with median savings of
+  0.370 ms per output on Crystal and 0.227 ms on prose. The 56-output
+  holdout favored it in one of four wall pairs on each fixture.
+  Holdout greedy wall changes also differed by fixture.
+- **GDN beta/alpha projection.** Splitting the 64 outputs across
+  64 SIMD groups saved 0.127 ms in isolated replays across the 30
+  real Q8_0 matrices at both W1 and W2. It won all 16 timed pairs
+  per width, while the A/A median deltas were within 0.010 ms.
+  In the 48-output full-model MTP holdout it lost seven of eight
+  GPU pairs. The kernel replay establishes a local benefit.
+- **GDN state rows.** Combining fused preparation with two rows per
+  SIMD group won the first four MTP wall pairs. In a separate
+  42-output panel with both orders and three A/A pairs per fixture,
+  median wall savings were -0.055 ms on Crystal (4/8 wins) and
+  +0.052 ms on prose (5/8). A/A differences reached 0.468 and
+  0.819 ms per output, respectively. Four rows per SIMD group also
+  lost the initial MTP comparison. The two- and four-row variants
+  matched the greedy logit digest in a 12-output prose replay.
+  All variants matched the first six greedy IDs in the verified
+  MTP boundary replay starting with 2,050 prompt IDs. These
+  correctness replays used Metal API and GPU validation.
+- **GDN Q5_K input projection.** In a Release replay of eight real
+  matrices (132 MiB), staging the activation and the two
+  row/token-pair variants won 0/6, 1/6 and 2/6 W2 GPU pairs,
+  respectively. A/A extrapolated to the full 30 layers differed
+  by 0.011 ms at the median. W1–W3, an odd W2 output width and the
+  output guards matched the baseline in the operator validator.
+
+Production dispatches are unchanged. Full-model panels and validator
+logs are in `build/qwen4-tg-sprint/` (`next-exact.log`,
+`next-greedy.log`, `next-mtp-screen.log`, `next-decay-mtp.log`,
+`next-decay-holdout-{greedy,mtp}.log`,
+`next-rows-confirm-{greedy,mtp}.log`, `next-rows-exact.log`,
+`next-rows-mtp-cutoff.log` and `next-delta2-holdout-mtp.log`).
+The standalone beta replay is in
+`build/qwen4-tg-next/beta-probe-timing.log`, and the Q5_K replay is
+in `build/qwen4-q5k-output-pair/timing.log`.
