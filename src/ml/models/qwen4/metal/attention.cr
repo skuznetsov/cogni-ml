@@ -46,6 +46,7 @@ require "../../../core/buffer"
       private MAX_WORKSPACE_BYTES = 512_i64 * 1024 * 1024
       private CONTEXT_THREADS = 512
       private SCALAR_THREADS = 128
+      private PREPARE_SIMD_WIDTH = 32
       private FLASH_ROWS = 4
       private FLASH_THREADS = 256
       private SHORT_SPLIT_MIN_PREFIX = 1280
@@ -548,7 +549,9 @@ require "../../../core/buffer"
         *,
         prepare_query : Bool = true,
       ) : Nil
-        prepare = @kv_f16 ? ML::Metal::PipelineCache.get_or_compile("qwen4_qsa_prepare_f16", SOURCE_F16) : pipeline("qwen4_qsa_prepare")
+        prepare = narrow_prepare_pipeline if tokens <= 2
+        parallel = !prepare.nil?
+        prepare ||= @kv_f16 ? ML::Metal::PipelineCache.get_or_compile("qwen4_qsa_prepare_f16", SOURCE_F16) : pipeline("qwen4_qsa_prepare")
         encoder.set_pipeline(prepare)
         encoder.set_buffer(views[:q_and_gate].buffer, 0, offset: views[:q_and_gate].offset)
         encoder.set_buffer(views[:raw_key].buffer, 1, offset: views[:raw_key].offset)
@@ -579,8 +582,26 @@ require "../../../core/buffer"
         encoder.set_value(@count.to_u32, 24)
         encoder.set_value(@raw_index_tail_slots.to_u32, 25)
         encoder.set_value(Math.max(0, tokens - @raw_index_tail_slots).to_u32, 26)
-        count = query_heads + @config.n_head_kv + index_heads + @kv_width + @config.index_head_dim
-        encoder.dispatch_threadgroups({(count - 1) // SCALAR_THREADS + 1, tokens, 1}, {SCALAR_THREADS, 1, 1})
+        vectors = query_heads + @config.n_head_kv + index_heads
+        copies = @kv_width + @config.index_head_dim
+        if parallel
+          groups = vectors + (copies + PREPARE_SIMD_WIDTH - 1) // PREPARE_SIMD_WIDTH
+          encoder.dispatch_threadgroups({groups, tokens, 1}, {PREPARE_SIMD_WIDTH, 1, 1})
+        else
+          encoder.dispatch_threadgroups({(vectors + copies - 1) // SCALAR_THREADS + 1, tokens, 1}, {SCALAR_THREADS, 1, 1})
+        end
+      end
+
+      private def narrow_prepare_pipeline : ML::Metal::ComputePipeline?
+        prepare = if @kv_f16
+                    ML::Metal::PipelineCache.get_or_compile("qwen4_qsa_prepare_parallel_f16", SOURCE_F16)
+                  else
+                    pipeline("qwen4_qsa_prepare_parallel")
+                  end
+        if prepare.thread_execution_width == PREPARE_SIMD_WIDTH &&
+           prepare.max_total_threads_per_threadgroup >= PREPARE_SIMD_WIDTH
+          prepare
+        end
       end
 
       private def encode_pool(

@@ -4364,3 +4364,44 @@ and dequantization suites reported 70 passing examples and two optional
 libggml comparisons pending. Logs are under
 `build/qwen4-pp-split-gate/` (`final-route-holdout.log`,
 `final-route-validation.log` and `final-route-specs.log`).
+
+### Parallel QSA preparation for decode
+
+For one- and two-row inputs, each query, key and index-query head now
+gets one SIMD group. Lane zero retains the scalar RMS sum, and the
+group distributes the elementwise RoPE, norm and gate work across its
+lanes. The same dispatch supports FP32 and FP16 K/V. Wider rows use the
+existing preparation kernel.
+
+A same-binary Release panel on AC power used the 1,536-ID Crystal and
+88-ID prose fixtures, resident UD-IQ4_XS and 64 output IDs per run.
+The timings cover the 63 outputs after the first token. GPU time
+improved in all 16 pairs, and wall time improved in 15. Every run
+returned the same continuation IDs as its control.
+
+| Mode and fixture | Wall rate, tok/s, control → parallel | GPU time per output, ms, control → parallel |
+| --- | ---: | ---: |
+| Greedy, Crystal | 53.1 → 54.7 | 17.281 → 16.559 |
+| Greedy, prose | 52.8 → 56.7 | 16.984 → 16.167 |
+| MTP, Crystal | 68.7 → 73.6 | 14.130 → 13.272 |
+| MTP, prose | 65.3 → 70.7 | 14.998 → 13.840 |
+
+A separate mHC down/inject probe measured one output row per threadgroup,
+up from 65 to 260 groups per projection. The new layout improved an
+isolated 80-projection replay by about 0.15–0.22 ms at W1/W2. Across
+the full decode it lost three of four Crystal greedy pairs and split
+the Crystal MTP pairs 2–2, so the production layout stays at four rows.
+The paired logs are `mhc-greedy.log` and `mhc-mtp.log` in the same
+directory as the QSA results.
+
+A separate FP32 greedy replay matched every bit of the logits at each
+of 24 output positions per fixture. The 2,050-ID Crystal replay with
+seven outputs crossed into sparse QSA. Both KV formats matched all
+greedy logits against their respective controls. FP16 MTP matched all
+seven greedy IDs. These cutoff runs and the focused Qwen4 and
+dequantization specs used Metal API and GPU validation. The specs
+reported 72 examples, zero failures and two optional libggml
+comparisons pending. Evidence is under `build/qwen4-tg-sprint/`
+(`greedy-preflight.log`, `mtp-preflight.log`, `exact-f32.log`,
+`cutoff-f32.log`, `cutoff-f16.log`, `cutoff-mtp-f16.log`
+and `production-specs.log`).

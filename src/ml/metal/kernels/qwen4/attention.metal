@@ -4,6 +4,7 @@ using namespace metal;
 #ifdef QWEN4_KV_F16
 using qwen4_kv_t = half;
 #define qwen4_qsa_prepare qwen4_qsa_prepare_f16
+#define qwen4_qsa_prepare_parallel qwen4_qsa_prepare_parallel_f16
 #define qwen4_qsa_context qwen4_qsa_context_f16
 #else
 using qwen4_kv_t = float;
@@ -151,6 +152,104 @@ kernel void qwen4_qsa_prepare(
       uint index = copy_id - kv_width;
       uint tail_row = (first_slot + row) % index_tail_slots;
       raw_index_tail[tail_row * index_head_dim + index] = raw_index_key[index];
+    }
+  }
+}
+
+// Short batches give each head its own SIMD group to spread RoPE across lanes.
+kernel void qwen4_qsa_prepare_parallel(
+    device const float *q_and_gate [[buffer(0)]],
+    device const float *raw_key [[buffer(1)]],
+    device const float *raw_value [[buffer(2)]],
+    device const float *raw_index_query [[buffer(3)]],
+    device const float *raw_index_key [[buffer(4)]],
+    device const float *q_norm [[buffer(5)]],
+    device const float *k_norm [[buffer(6)]],
+    device const float *index_q_norm [[buffer(7)]],
+    device float *query [[buffer(8)]],
+    device float *gate [[buffer(9)]],
+    device float *index_query [[buffer(10)]],
+    device qwen4_kv_t *key_cache [[buffer(11)]],
+    device qwen4_kv_t *value_cache [[buffer(12)]],
+    device float *raw_index_tail [[buffer(13)]],
+    constant uint &n_head [[buffer(14)]],
+    constant uint &n_head_kv [[buffer(15)]],
+    constant uint &index_n_head [[buffer(16)]],
+    constant uint &head_dim [[buffer(17)]],
+    constant uint &index_head_dim [[buffer(18)]],
+    constant uint &rope_dim [[buffer(19)]],
+    constant uint &first_position [[buffer(20)]],
+    constant float &rope_base [[buffer(21)]],
+    constant float &rms_epsilon [[buffer(22)]],
+    constant uint &kv_width [[buffer(23)]],
+    constant uint &first_slot [[buffer(24)]],
+    constant uint &index_tail_slots [[buffer(25)]],
+    constant uint &first_tail_row [[buffer(26)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint id = group.x;
+  const uint row = group.y;
+  const uint q_width = n_head * head_dim;
+  const uint head_vectors = n_head + n_head_kv + index_n_head;
+  if (id >= head_vectors) {
+    const uint copy_id = (id - head_vectors) * 32u + lane;
+    if (copy_id < kv_width) {
+      value_cache[row * kv_width + copy_id] = raw_value[row * kv_width + copy_id];
+    } else if (copy_id < kv_width + index_head_dim && row >= first_tail_row) {
+      const uint index = copy_id - kv_width;
+      const uint tail_row = (first_slot + row) % index_tail_slots;
+      raw_index_tail[tail_row * index_head_dim + index] = raw_index_key[row * index_head_dim + index];
+    }
+    return;
+  }
+
+  const bool is_query = id < n_head;
+  const bool is_key = !is_query && id < n_head + n_head_kv;
+  const uint dim_count = is_query || is_key ? head_dim : index_head_dim;
+  const uint head = is_query ? id : (is_key ? id - n_head : id - n_head - n_head_kv);
+  const device float *source = is_query ? q_and_gate + row * 2 * q_width + head * 2 * head_dim
+                               : is_key ? raw_key + row * kv_width + head * head_dim
+                                        : raw_index_query + (row * index_n_head + head) * index_head_dim;
+  const device float *weights = is_query ? q_norm : (is_key ? k_norm : index_q_norm);
+  device float *target = is_query ? query + row * q_width + head * head_dim
+                         : is_key ? nullptr
+                                  : index_query + (row * index_n_head + head) * index_head_dim;
+  device qwen4_kv_t *target_key = is_key ? key_cache + row * kv_width + head * head_dim : nullptr;
+
+  // Preserve the scalar FP32 sum order. Spread the elementwise work across the SIMD group.
+  float inverse_rms = 0.0f;
+  if (lane == 0u) {
+    float sum_squares = 0.0f;
+    for (uint dim = 0u; dim < dim_count; ++dim) {
+      const float value = source[dim];
+      sum_squares += value * value;
+    }
+    inverse_rms = rsqrt(sum_squares / float(dim_count) + rms_epsilon);
+  }
+  inverse_rms = simd_broadcast_first(inverse_rms);
+  const uint rope_half = rope_dim / 2u;
+  for (uint dim = lane; dim < dim_count; dim += 32u) {
+    if (is_query) {
+      gate[row * q_width + head * head_dim + dim] = source[head_dim + dim];
+    }
+    if (dim < rope_half) {
+      const uint other = dim + rope_half;
+      const float x0 = qwen4_qsa_rms_value(source, weights, dim, inverse_rms);
+      const float x1 = qwen4_qsa_rms_value(source, weights, other, inverse_rms);
+      const float theta = float(first_position + row) * qwen4_qsa_rope_frequency(dim, rope_dim, rope_base);
+      const float cosine = cos(theta);
+      const float sine = sin(theta);
+      if (is_key) {
+        target_key[dim] = x0 * cosine - x1 * sine;
+        target_key[other] = x0 * sine + x1 * cosine;
+      } else {
+        target[dim] = x0 * cosine - x1 * sine;
+        target[other] = x0 * sine + x1 * cosine;
+      }
+    } else if (dim >= rope_dim) {
+      const float normalized = qwen4_qsa_rms_value(source, weights, dim, inverse_rms);
+      if (is_key) target_key[dim] = normalized;
+      else target[dim] = normalized;
     }
   }
 }
