@@ -6,8 +6,8 @@ module ML::GGUF::Qwen4::Metal
   # A small stream wrapper for exact Qwen4 greedy-session state.
   # The decoder owns the fixed tensor layout and writes those fields in a
   # deterministic order through this stream. Private Metal ranges are moved
-  # through one bounded Shared buffer, so the artifact path never needs to
-  # materialize the whole KV cache in host memory.
+  # through bounded Shared staging buffers without materializing the whole
+  # KV cache in host memory.
   class SessionSnapshot
     MAGIC                 = "Q4SS".to_slice
     VERSION               = 2_i32
@@ -19,6 +19,9 @@ module ML::GGUF::Qwen4::Metal
     @remaining_bytes : Int64
     @staging : ML::MetalBuffer?
     @finished : Bool
+    @restore_staging = StaticArray(ML::MetalBuffer?, 2).new(nil)
+    @restore_commands = StaticArray(ML::Metal::CommandBuffer?, 2).new(nil)
+    @restore_slot = 0
 
     private def initialize(@io : IO, @restoring : Bool, file_size : Int64 = 0_i64)
       @remaining_bytes = file_size
@@ -161,6 +164,16 @@ module ML::GGUF::Qwen4::Metal
     end
 
     def close : Nil
+      @restore_staging.each_with_index do |buffer, slot|
+        begin
+          finish_restore_slot(slot)
+        rescue
+          # An incomplete restore has already discarded its decoder state.
+        ensure
+          buffer.try(&.release)
+          @restore_staging[slot] = nil
+        end
+      end
       if staging = @staging
         staging.release
         @staging = nil
@@ -173,6 +186,7 @@ module ML::GGUF::Qwen4::Metal
       unless @remaining_bytes == 0 && @io.read_byte.nil?
         raise ArgumentError.new("Qwen4 session snapshot has an unexpected payload length")
       end
+      2.times { |slot| finish_restore_slot(slot) }
       @finished = true
     end
 
@@ -214,27 +228,34 @@ module ML::GGUF::Qwen4::Metal
         destination = contents.as(UInt8*) + offset
         while cursor < length
           count = transfer_chunk(length - cursor)
-          bytes = Bytes.new(count)
-          read_bytes(bytes)
-          (destination + cursor).copy_from(bytes.to_unsafe, count)
+          read_bytes(Bytes.new(destination + cursor, count))
           cursor += count
         end
         return
       end
 
       validate_blit_range!(offset, length)
-      staging = staging_buffer
-      source = staging.contents
-      raise IO::Error.new("Qwen4 snapshot staging buffer has no CPU contents") if source.null?
+      # Refill one slot while the previous blit consumes the other.
       while cursor < length
+        slot = @restore_slot
+        finish_restore_slot(slot)
+        staging = @restore_staging[slot] ||= ML::MetalBuffer.new(STAGING_BYTES.to_i64, ML::StorageMode::Shared)
+        source = staging.contents
+        raise IO::Error.new("Qwen4 snapshot staging buffer has no CPU contents") if source.null?
         count = transfer_chunk(length - cursor)
-        bytes = Bytes.new(source.as(UInt8*), count)
-        read_bytes(bytes)
-        ML::Metal::Dispatch.execute_blit do |blit|
+        read_bytes(Bytes.new(source.as(UInt8*), count))
+        @restore_commands[slot] = ML::Metal::Dispatch.execute_blit_async do |blit|
           blit.copy_buffer(staging, 0, buffer, (offset + cursor).to_i32, count)
         end
+        @restore_slot = 1 - slot
         cursor += count
       end
+    end
+
+    private def finish_restore_slot(slot : Int32) : Nil
+      return unless command = @restore_commands[slot]
+      @restore_commands[slot] = nil
+      command.wait
     end
 
     private def staging_buffer : ML::MetalBuffer

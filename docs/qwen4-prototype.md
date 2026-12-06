@@ -3898,3 +3898,34 @@ two direct advances, then compared the saved and next logits bit for
 bit against the full-logits route, including the CPU scan's tie and
 non-finite cases. Logs are in `build/qwen4-strict-greedy/runs/three-*.log`
 and `build/qwen4-strict-greedy/direct.5V0mBqXt/`.
+
+### Pipelined snapshot restore
+
+Restore overlaps sequential snapshot reads with Private Metal buffer
+uploads using two reusable 16 MiB Shared staging buffers. Each slot
+waits before reuse, and the restore waits for both before returning.
+Error cleanup drains outstanding uploads before releasing staging.
+The v2 format and its existing metadata and length checks still
+apply. The additional staging allocation is bounded to 16 MiB.
+
+On the M2 Max, four pairs at each context compared fresh Release
+processes with alternating ABBA and BAAB order. Median restore time
+was 441.7 to 376.6 ms at 128K and 879.5 to 764.2 ms at 256K. The
+paired median savings were 66.1 and 117.9 ms, with eight wins in
+eight pairs and identical restored logits. An earlier synchronous
+64 MiB staging experiment used fewer uploads but gave no consistent
+restore speedup, so it was discarded.
+
+The first token comes from the snapshot's saved logits. Their greedy
+scan took about 0.3 ms after restore. A separate CLI first-byte ABBA
+smoke test showed a mixed result at 128K and a paired median 166 ms
+saving at 256K (two pairs each). The first new model command can
+still spend several seconds in submit and wait in a fresh process.
+This is a separate cost from snapshot restore, and the timing does
+not isolate initial Metal mapping from file paging.
+
+With Metal API and GPU validation enabled, the suite passed 65
+examples, including a transfer larger than two staging slots with
+truncated and extended payload checks. The 128K and 256K v2 fixtures
+also matched both the restored logits and first new logits bitwise.
+Logs are in `build/qwen4-restore-timing/`.

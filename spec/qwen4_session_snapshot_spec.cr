@@ -1,5 +1,6 @@
 require "spec"
 require "../src/ml/models/qwen4/metal/session_snapshot"
+require "../src/ml/metal/process_lease"
 
 private alias Snapshot = ML::GGUF::Qwen4::Metal::SessionSnapshot
 
@@ -59,4 +60,49 @@ describe Snapshot do
       expect_raises(ArgumentError, /unexpected payload length/) { Snapshot.read(path, &.read_int) }
     end
   end
+
+  {% if flag?(:darwin) && flag?(:aarch64) %}
+    it "drains pending restore blits before returning or rejecting a damaged payload" do
+      lease = ML::Metal::ProcessLease.acquire
+      begin
+        unless ML::Metal::Device.init!
+          pending!("Metal device is unavailable")
+        end
+
+        with_snapshot_directory do |directory|
+          path = File.join(directory, "state.q4ss")
+          chunk = Snapshot::STAGING_BYTES
+          size = 2 * chunk + 4
+          values = Bytes.new(size) { |index| ((index // chunk) + index).to_u8! }
+          private_buffer = ML::MetalBuffer.new(size.to_i64, ML::StorageMode::Private)
+          readback = ML::MetalBuffer.new(size.to_i64, ML::StorageMode::Shared)
+          begin
+            Snapshot.write(path) { |stream| stream.write_bytes(values) }
+            Snapshot.read(path) { |stream| stream.transfer(private_buffer, 0_i64, size.to_i64) }
+            ML::Metal::Dispatch.execute_blit do |blit|
+              blit.copy_buffer(private_buffer, 0, readback, 0, size)
+            end
+            Bytes.new(readback.contents.as(UInt8*), size).should eq(values)
+
+            File.open(path, "ab", &.write_byte(0_u8))
+            expect_raises(ArgumentError, /unexpected payload length/) do
+              Snapshot.read(path) { |stream| stream.transfer(private_buffer, 0_i64, size.to_i64) }
+            end
+
+            File.open(path, "r+") do |file|
+              file.truncate(Snapshot::MAGIC.size + sizeof(Int32) + chunk + 4)
+            end
+            expect_raises(ArgumentError, /truncated/) do
+              Snapshot.read(path) { |stream| stream.transfer(private_buffer, 0_i64, size.to_i64) }
+            end
+          ensure
+            private_buffer.release
+            readback.release
+          end
+        end
+      ensure
+        lease.close
+      end
+    end
+  {% end %}
 end
