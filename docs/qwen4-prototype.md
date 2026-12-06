@@ -3850,3 +3850,25 @@ Inputs took 28–33 ms in all three runs. The warm-up advanced the
 position by one and the single comparison localizes the cold delay to
 submit and wait without distinguishing initial Metal buffer mapping
 from file paging. See `build/qwen4-batched-select/host-*.log`.
+
+### Decode dispatch probes
+
+A strict GPU argmax prototype preserves lowest-ID ties and rejects a
+non-finite value anywhere in the logits. Two Release timing runs each
+restored the 128K snapshot, warmed both paths, and fed the same 24
+recorded input IDs through one decoder. Every predicted ID matched.
+The mean paired saving was 0.42 ms per step in ABBA order and 0.39 ms
+with alternating ABBA and BAAB blocks. One of the eight blocks
+regressed, and the CPU control group means spanned about 0.95 ms
+within each run. The prototype remains experimental pending
+independent paired runs and snapshot integration checks. Logs are in
+`build/qwen4-strict-greedy/runs/steady-*.log`.
+
+A separate private-buffer projection probe at layers 3 and 11 used a
+concurrent encoder for independent QSA projections and compared the
+outputs bit for bit against serial dispatch. It passed on W1 and W2.
+Across the four layer and width combinations, stage wall latency
+improved by 1.19–1.26x over nine alternating repetitions per
+combination. The stage probe excludes the cost of splitting and
+rejoining the decoder's serial encoder and does not cover the full
+decoder's hazard graph. See `build/qwen4-concurrent-stage/README.md`.
