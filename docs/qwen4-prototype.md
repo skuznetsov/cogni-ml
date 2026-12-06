@@ -3955,3 +3955,126 @@ the saved and first new arrays of 248,320 FP32 logits bit for bit.
 This fixture covers the sparse transition and saved-logits behavior;
 the performance comparison above is specific to the 128K fixture.
 See `build/qwen4-strict-greedy/production/cutoff-panel.log`.
+
+### Three-record retrieval and session replay
+
+Both Release retrieval prompts place three unique codes among repeated
+log entries, at roughly 10%, 47% and 79% of the records. The requested
+output order differs from the order of the records. With resident
+UD-IQ4_XS weights, W2048 prefill, FP16 K/V and FP32 index keys, both
+128K and 256K returned all three codes in the requested order. At
+128K the first run used 128,629 prompt IDs and a 128-ID output cap;
+it reached that cap before finishing the third code in the final list.
+At 256K the run used 259,266 prompt IDs and stopped after 40 output
+IDs. Its last three nonempty lines were the exact requested codes,
+with an additional introductory line. This fixture establishes retrieval
+on these two lengths and separately records response-format adherence.
+
+The production strict-greedy decoder also loaded the original
+single-record v2 snapshots in fresh processes and reproduced all 46
+continuation IDs at 128K and 58 at 256K. The output bytes matched in
+both cases. These are separate fixtures from the three-record run.
+
+A fresh 128K run with a 320-ID output budget stopped after 138 IDs.
+Its last three nonempty lines matched all three requested codes, with
+preceding explanation. Restoring the actual three-record snapshot in
+a separate process produced the same 138 IDs and identical output
+bytes. The complete run took 208.40 s and the restored run 8.12 s,
+both with first-use costs included. See
+`build/qwen4-multi-needle/verify-production.log`.
+
+A separate 256K run saved the three-record prompt in a 5.3 GiB
+snapshot. The restored process reproduced all 40 IDs and the output
+bytes. The full run including snapshot write took 468.17 s, and
+restore plus generation took 5.61 s. Each length has one measured
+three-record replay. See
+`build/qwen4-multi-needle/verify-256-replay.log`.
+
+### First new step after a fresh-process restore
+
+A separate timing panel compared synchronous and overlapped uploads in
+fresh processes on each of the two existing snapshots. The raw run order
+was A/B/B/A twice per length. Pairing it in the recorded order gives
+median restore savings of 38 ms at 128K and 42 ms at 256K, with matching
+restored and next logits. This panel differs from the restore-only alternating-order panel above.
+
+The first new step took 4.93–10.18 s at 128K and 9.35–9.92 s at 256K,
+with 21.7–27.4 ms of GPU execution across both lengths. The pending
+interval before GPU execution accounted for nearly all of the difference.
+Its overlap with the Metal command's reported kernel interval locates
+the delay but does not distinguish residency, paging, and driver work.
+The panel does not establish a repeatable first-step speedup.
+See `build/qwen4-restore-timing/first-step-corrected.log`.
+
+A diagnostic command then read one 32-bit word through the same full
+resident no-copy buffer before the model step. With one control and
+one probe per length, the small command spent 7.68 s pending at 128K
+and 6.66 s at 256K, followed by about 0.012 ms of GPU execution in
+both cases. The first real model command still spent 4.93 s and
+6.34 s pending, respectively, compared with 9.53 s and 6.83 s
+without the diagnostic command. In the probe runs, the system-wide
+page-in counter increased predominantly during the one-word command.
+The experiment establishes a cold cost on the first GPU use of the
+full resource. It neither attributes the entire model-step delay to
+wiring nor shows a speedup from pre-touching. Both restored and next
+logit arrays matched bit for bit. See `build/qwen4-restore-timing/backbone-panel.log`.
+
+### Concurrent QSA projections in the full graph
+
+An isolated Release build switched the independent Q, paired K/V and
+index-key projections from the graph's serial encoder to a concurrent
+encoder segment. The segment closes before the graph consumes the
+projections. The candidate and control used the same executable.
+At 1,536 Crystal source prompt IDs and 32 generated IDs, all eight runs
+per mode matched the prompt IDs, generated IDs and output bytes.
+
+| Mode | A/B/B/A process wall change | B/A/A/B process wall change |
+| --- | ---: | ---: |
+| Greedy W1 | -13.8% | +7.2% |
+| MTP W2 | -3.5% | -12.7% |
+
+Process wall time includes first-use weight mapping, prefill and decode.
+The full-process logs do not attribute these deltas to decode. The W1
+sign changed with run order. W2 favored the candidate in each order
+mean, with a 4.75 s candidate and control times ranging from 6.43 to
+8.21 s across the full panel. Timing summaries and traces are in
+`build/qwen4-qsa-integrated/runs/20261206-065313/`.
+
+A second panel recorded command boundaries on the same fixture.
+With exact IDs and output bytes in all runs, the paired median
+change in target GPU time was -3.96 ms across 31 W1 target commands
+and -4.55 ms across 18 W2 target commands. From first target commit
+to last target wait, the paired median change was +0.64 ms for W1
+and -11.29 ms for W2. The latter includes intervening draft commands
+but starts after the first draft and excludes output emission. See
+`build/qwen4-qsa-integrated/profile-summary.log` and the matching
+raw profile runs.
+
+The uninstrumented W2 build then ran the same prompt for 128 output
+IDs in ABBA and BAAB order, followed by two serial A/A pairs. All
+twelve runs reproduced the IDs and bytes. From first to last output
+bytes, the medians were 1.788 s serial and 1.784 s concurrent. The
+paired median saving was 8.7 ms with two wins in four pairs, while
+the two A/A pairs differed by 17.0 and 100.6 ms. This supersedes an
+earlier streaming panel whose final run timed out behind the 256K
+replay's GPU lease. The repeatable target-GPU improvement did not
+establish a decode-wall benefit. The opt-in candidate stays in the
+benchmark mirror. See `build/qwen4-qsa-integrated/stream-panel-aa.log`.
+
+### Gathered K/V experiments on the late W2048 chunk
+
+Four candidates retained the FP32 attention arithmetic and were
+compared on the same resident FP16-K/V snapshot around 128K. A
+single replay per variant tested a 16-entry tile, FP32 staging, and
+an online-softmax rescale shortcut. All final logits matched bit for
+bit. Layer 3 gathered-attention time was 60.97 ms for the control and
+60.41, 64.75, and 63.26 ms respectively. Full-command GPU time was
+3,245.70 ms for the control and 3,267.79, 3,412.50, and 3,369.09 ms
+respectively.
+
+A vector-load candidate staged the same eight entries using aligned
+`half4` loads. In the warmed full-command ABBA panel, GPU times were
+3,293.02 / 3,036.25 / 3,474.88 / 3,146.88 ms. All four arrays of
+248,320 logits were identical. This produced one pair win and one
+loss. The current gathered implementation remains the production path.
+See `build/qwen4-sparse-tile16/` for the replay and stage logs.
