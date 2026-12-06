@@ -84,6 +84,26 @@ module ML::GGUF::Qwen4
       {@backbone.file_info, @ple.file_info}
     end
 
+    # Slices borrow the validated checkpoint mapping for the duration of an input write.
+    struct MappedPle
+      def initialize(@base : Pointer(UInt8), @row_bytes : Int32, @index : PleIndex)
+      end
+
+      delegate head_dim, heads, to: @index
+
+      def each_row(token : Int32, previous : Int32?, previous_previous : Int32?, &) : Nil
+        @index.each_row_id(token, previous, previous_previous) do |row|
+          yield Bytes.new(@base + row * @row_bytes, @row_bytes, read_only: true)
+        end
+      end
+    end
+
+    def mapped_ple : MappedPle?
+      if region = @ple.mmap_region
+        MappedPle.new(region[0] + @ple_file_offset, @ple_row_bytes, @ple_index)
+      end
+    end
+
     # Output consists of one compressed row per token and head, in token-major order.
     # The returned predecessors can be passed to the next block after a successful read.
     def gather_ple(tokens : Indexable(Int32), destination : Bytes, previous : Int32? = nil,

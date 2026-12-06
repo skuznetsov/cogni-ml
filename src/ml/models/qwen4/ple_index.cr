@@ -99,6 +99,12 @@ module ML::GGUF::Qwen4
     # Callers pass the nearest predecessor first. A missing, negative, or EOS
     # predecessor resets it and all older context to the PLE EOS token.
     def row_ids(token : Int32, prev : Int32? = nil, prev_prev : Int32? = nil) : Array(Int64)
+      rows = Array(Int64).new(@heads)
+      each_row_id(token, prev, prev_prev) { |row| rows << row }
+      rows
+    end
+
+    def each_row_id(token : Int32, prev : Int32?, prev_prev : Int32?, &) : Nil
       if token < 0
         raise ArgumentError.new("PLE current token must be nonnegative")
       end
@@ -111,8 +117,7 @@ module ML::GGUF::Qwen4
                             normalized_predecessor(prev_prev)
                           end
 
-      context = [token.to_u64, previous, previous_previous]
-      rows = Array(Int64).new(@heads)
+      context = {token.to_u64, previous, previous_previous}
       (2..@ngram_size).each do |gram_size|
         mixed = context[0] &* @layer_multipliers[0]
         (1...gram_size).each do |position|
@@ -122,10 +127,9 @@ module ML::GGUF::Qwen4
         head_base = (gram_size - 2) * @heads_per_ngram
         @heads_per_ngram.times do |group_head|
           head = head_base + group_head
-          rows << @head_offsets[head] + (mixed % @head_vocab_sizes[head].to_u64).to_i64
+          yield @head_offsets[head] + (mixed % @head_vocab_sizes[head].to_u64).to_i64
         end
       end
-      rows
     end
 
     private def self.required_positive_int(gguf : GGUFFile, key : String) : Int64

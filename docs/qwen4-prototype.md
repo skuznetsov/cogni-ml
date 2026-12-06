@@ -4318,3 +4318,20 @@ around each call. Of 40 repeats, 34 without a collection took 2.37 ms
 median and six with a collection took 3.58 ms. The initial gather took
 8.16 ms without a collection. This measures warm allocation overhead
 separately from the first access in that process (`ple-gc-probe.log`).
+
+### Decode mapped PLE rows directly for W2048
+
+A resident W2048 chunk with mapped PLE and no outstanding read-ahead
+decodes IQ4_NL rows directly into the existing shared Metal buffers.
+The four input workers compute row IDs without allocating a temporary
+array per token. Each worker uses the two preceding tokens from the
+chunk or the decoder's history. The packed input path still handles
+read-ahead and checkpoints opened with positional PLE reads.
+
+On the warmed Crystal W2048 fixture, the same-binary Release panel
+(`build/qwen4-pp-split-gate/mapped-ple-ab.log`) moved median host input
+preparation from 4.90 to 4.17 ms. Seven of eight adjacent pairs improved,
+with a median paired saving of 1.26 ms. All 16 runs matched the full
+logit digest and four continuation IDs. GPU time drifted from roughly
+2.05 to 2.43 seconds across the panel, and wall time improved in four of
+eight pairs. This establishes a host-side saving.

@@ -1,3 +1,4 @@
+require "../checkpoint"
 require "./mapped_weights"
 require "./mhc"
 require "./recurrent"
@@ -16,6 +17,7 @@ require "./strict_argmax"
       alias View = ExpertProjection::View
       alias Config = Recurrent::Config | AttentionConfig
       alias Layer = RecurrentBlock | AttentionBlock
+      private alias WidePle = Bytes | Checkpoint::MappedPle
 
       MAX_PREFILL_BATCH          = 512
       MAX_FAST_PREFILL_BATCH     = BatchProjection::MAX_TOKENS
@@ -387,17 +389,22 @@ require "./strict_argmax"
         advance_prepared(position, slots, logits, capture, greedy, verify, copy_logits, reduce_logits)
       end
 
-      def advance_wide_prefill(tokens : Indexable(Int32), packed_ple : Bytes, position : Int32,
-                               logits : Bool, *, capture : Bool = false) : Array(Float32)?
+      def advance_wide_prefill(tokens : Indexable(Int32), packed_ple : WidePle, position : Int32,
+                               logits : Bool, *, capture : Bool = false,
+                               previous : Int32? = nil, previous_previous : Int32? = nil) : Array(Float32)?
         raise IO::Error.new("Qwen4 Metal graph is closed") if @closed
         slots = tokens.size
         ple_bytes = @ple_elements // TensorType::IQ4_NL.block_elements * TensorType::IQ4_NL.block_bytes
+        valid_ple = case packed_ple
+                    when Bytes then packed_ple.size == slots * ple_bytes
+                    else            packed_ple.head_dim * packed_ple.heads == @ple_elements
+                    end
         unless @fast_prefill && !@staging && slots == MAX_FAST_PREFILL_BATCH && slots <= @prefill_batch &&
-               packed_ple.size == slots * ple_bytes && (!capture || @greedy_head)
+               valid_ple && (!capture || @greedy_head)
           raise ArgumentError.new("Invalid Qwen4 wide prefill inputs")
         end
         @captured_rows = 0
-        write_wide_prefill_inputs(tokens, packed_ple, ple_bytes)
+        write_wide_prefill_inputs(tokens, packed_ple, ple_bytes, previous, previous_previous)
         advance_prepared(position, slots, logits, capture, false, false, true, nil)
       end
 
@@ -474,7 +481,8 @@ require "./strict_argmax"
 
       private WIDE_PREFILL_INPUT_WORKERS = 4
 
-      private def write_wide_prefill_inputs(tokens : Indexable(Int32), packed_ple : Bytes, ple_bytes : Int32) : Nil
+      private def write_wide_prefill_inputs(tokens : Indexable(Int32), packed_ple : WidePle, ple_bytes : Int32,
+                                            previous : Int32?, previous_previous : Int32?) : Nil
         primary = @activation.primary.buffer.contents.as(Float32*)
         ple = @activation.ple.buffer.contents.as(Float32*)
         rows_per_worker = tokens.size // WIDE_PREFILL_INPUT_WORKERS
@@ -485,10 +493,12 @@ require "./strict_argmax"
             start = tokens.size * worker_index // WIDE_PREFILL_INPUT_WORKERS
             finish = tokens.size * (worker_index + 1) // WIDE_PREFILL_INPUT_WORKERS
             workers << Fiber::ExecutionContext::Isolated.new("qwen4-wide-prefill-input") do
-              write_wide_prefill_rows(tokens, packed_ple, ple_bytes, primary, ple, start, finish - start)
+              write_wide_prefill_rows(tokens, packed_ple, ple_bytes, primary, ple, start, finish - start,
+                previous, previous_previous)
             end
           end
-          write_wide_prefill_rows(tokens, packed_ple, ple_bytes, primary, ple, 0, rows_per_worker)
+          write_wide_prefill_rows(tokens, packed_ple, ple_bytes, primary, ple, 0, rows_per_worker,
+            previous, previous_previous)
         ensure
           # Every worker owns disjoint token rows. Join before Metal submission,
           # including on failure, so no worker can outlive these shared buffers.
@@ -503,14 +513,25 @@ require "./strict_argmax"
         raise failure if failure
       end
 
-      private def write_wide_prefill_rows(tokens : Indexable(Int32), packed_ple : Bytes, ple_bytes : Int32,
-                                          primary : Float32*, ple : Float32*, start : Int32, count : Int32) : Nil
+      private def write_wide_prefill_rows(tokens : Indexable(Int32), packed_ple : WidePle, ple_bytes : Int32,
+                                          primary : Float32*, ple : Float32*, start : Int32, count : Int32,
+                                          previous : Int32?, previous_previous : Int32?) : Nil
         (start...(start + count)).each do |slot|
           destination = primary + slot * @streams * @width
           @weights.write_mapped_embedding(tokens[slot], Slice.new(destination, @width))
           (1...@streams).each { |stream| (destination + stream * @width).copy_from(destination, @width) }
-          packed = packed_ple[slot * ple_bytes, ple_bytes]
-          Dequant.dequantize_iq4_nl_into(packed, Slice.new(ple + slot * @ple_elements, @ple_elements))
+          ple_row = ple + slot * @ple_elements
+          if packed_ple.is_a?(Bytes)
+            packed = packed_ple[slot * ple_bytes, ple_bytes]
+            Dequant.dequantize_iq4_nl_into(packed, Slice.new(ple_row, @ple_elements))
+          else
+            preceding = slot == 0 ? previous : tokens[slot - 1]
+            earlier = slot == 0 ? previous_previous : (slot == 1 ? previous : tokens[slot - 2])
+            packed_ple.each_row(tokens[slot], preceding, earlier) do |row|
+              Dequant.dequantize_iq4_nl_into(row, Slice.new(ple_row, packed_ple.head_dim))
+              ple_row += packed_ple.head_dim
+            end
+          end
         end
       end
 

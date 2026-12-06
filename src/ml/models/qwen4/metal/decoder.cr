@@ -473,6 +473,12 @@ require "./mtp/draft"
                                 packed_ple : Bytes? = nil) : Array(Float32)?
         if @fast_prefill && !greedy && !verify && tokens.size == Graph::MAX_FAST_PREFILL_BATCH &&
            @weights.tensor("token_embd.weight").type.q5_k?
+          if packed_ple.nil? && (mapped_ple = @checkpoint.mapped_ple)
+            result = graph.advance_wide_prefill(tokens, mapped_ple, @position, logits, capture: capture,
+              previous: @previous, previous_previous: @previous_previous)
+            @previous, @previous_previous = tokens[-1], tokens[-2]
+            return result
+          end
           return graph.advance_wide_prefill(tokens, packed_ple_inputs(tokens, packed_ple), @position, logits, capture: capture)
         end
         embeddings, ple_embeddings = graph_inputs(tokens, packed_ple)

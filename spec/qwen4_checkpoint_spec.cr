@@ -148,6 +148,20 @@ describe ML::GGUF::Qwen4::Checkpoint do
         prev, prev_prev = model.gather_ple(tokens[2, 1], blocks[2 * stride, stride], prev, prev_prev)
         model.gather_ple(tokens[3, 2], blocks[3 * stride, 2 * stride], prev, prev_prev)
         blocks.should eq(packed)
+
+        mapped = model.mapped_ple.not_nil!
+        borrowed = Bytes.new(packed.size)
+        offset = 0
+        tokens.each_with_index do |token, slot|
+          previous = tokens[slot - 1] if slot >= 1
+          previous_previous = tokens[slot - 2] if slot >= 2
+          mapped.each_row(token, previous, previous_previous) do |row|
+            borrowed[offset, row.size].copy_from(row)
+            offset += row.size
+          end
+        end
+        offset.should eq(packed.size)
+        borrowed.should eq(packed)
       end
     end
   end
@@ -172,6 +186,7 @@ describe ML::GGUF::Qwen4::Checkpoint do
       {512, 513, 1024, 1536, 2048}.each do |width|
         tokens = Array(Int32).new(width) { |index| [123, 456, 248_044, 789, 1_011][index % 5] }
         ML::GGUF::Qwen4::Checkpoint.open(backbone.path, ple.path, ple_mmap: false) do |model|
+          model.mapped_ple.should be_nil
           row_bytes = model.ple_row_bytes * model.ple_index.heads
           expected = Bytes.new(tokens.size * row_bytes)
           previous = nil
