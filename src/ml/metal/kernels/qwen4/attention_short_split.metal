@@ -5,9 +5,16 @@ constant uint qsa_head_dim = 256u;
 constant uint qsa_part_stride = qsa_head_dim + 2u;
 #ifdef QWEN4_KV_F16
 using qsa_kv_t = half;
-#define qwen4_qsa_dense_split_gqa8_d256 qwen4_qsa_dense_split_gqa8_d256_f16
 #else
 using qsa_kv_t = float;
+#endif
+
+#if defined(QWEN4_SPARSE_CONTEXT) && defined(QWEN4_KV_F16)
+#define qwen4_qsa_dense_split_gqa8_d256 qwen4_qsa_sparse_split_gqa8_d256_f16
+#elif defined(QWEN4_SPARSE_CONTEXT)
+#define qwen4_qsa_dense_split_gqa8_d256 qwen4_qsa_sparse_split_gqa8_d256
+#elif defined(QWEN4_KV_F16)
+#define qwen4_qsa_dense_split_gqa8_d256 qwen4_qsa_dense_split_gqa8_d256_f16
 #endif
 
 // A group shares a KV tile across the eight query heads. Distinct groups
@@ -20,6 +27,11 @@ kernel void qwen4_qsa_dense_split_gqa8_d256(
     constant uint &first_slot [[buffer(4)]],
     constant uint &kv_heads [[buffer(5)]],
     constant uint &part_count [[buffer(6)]],
+#ifdef QWEN4_SPARSE_CONTEXT
+    device const uint *selected_tokens [[buffer(7)]],
+    constant uint &top_tokens [[buffer(8)]],
+    constant uint &compress_ratio [[buffer(9)]],
+#endif
     uint3 group [[threadgroup_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]],
     ushort subgroup [[simdgroup_index_in_threadgroup]],
@@ -35,7 +47,13 @@ kernel void qwen4_qsa_dense_split_gqa8_d256(
     const uint head_count = 8u * kv_heads;
     const uint kv_width = kv_heads * qsa_head_dim;
     const uint part = group.z;
-    const uint total = first_slot + row + 1;
+    const uint causal_count = first_slot + row + 1;
+#ifdef QWEN4_SPARSE_CONTEXT
+    const uint total = top_tokens + causal_count % compress_ratio;
+    selected_tokens += (size_t)row * (top_tokens + compress_ratio - 1u);
+#else
+    const uint total = causal_count;
+#endif
     const uint start = total * part / part_count;
     const uint end = total * (part + 1) / part_count;
     const size_t query_base = ((size_t)row * head_count + head) * qsa_head_dim;
@@ -54,7 +72,12 @@ kernel void qwen4_qsa_dense_split_gqa8_d256(
         #pragma clang loop unroll(full)
         for (uint i = 0; i < cache_tile; ++i) {
             if (i < valid) {
-                const size_t source = (size_t)(base + i) * kv_width + head_base + tid;
+#ifdef QWEN4_SPARSE_CONTEXT
+                const uint slot = selected_tokens[base + i];
+#else
+                const uint slot = base + i;
+#endif
+                const size_t source = (size_t)slot * kv_width + head_base + tid;
                 shared_keys[i][tid] = key[source];
                 shared_values[i][tid] = value[source];
             }

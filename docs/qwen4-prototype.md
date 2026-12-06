@@ -3460,3 +3460,36 @@ preserves the raw rows needed to rebuild a pool after up to two speculative
 rows are discarded. The Metal attention fixtures exercise FP16 and FP32 KV,
 a batched prefix longer than the tail, and rejection across a pool boundary.
 This change preserves the existing 2,056-position decoder limit.
+
+### Batched sparse QSA through 8,192 positions
+
+Greedy Metal sessions configured above 2,056 positions use a tiled sparse
+QSA path. It keeps the full prefill width for the weight projections and
+processes sparse attention in groups of up to 32 causal queries. It skips
+the dense path as soon as the number of completed pools exceeds top-k.
+CPU reference and native MTP sessions retain the 2,056-position limit.
+
+Each query scores only its completed index pools in FP32 with the same
+head and dimension accumulation order as the scalar selector. A radix
+threshold replaces quadratic ranking. Equal scores prefer lower pool IDs
+and selected pools are emitted in sequence order followed by the incomplete
+group. Sparse attention shares each gathered KV tile among the eight query
+heads and merges split softmax accumulators. The merge changes rounding
+order relative to the sequential attention kernel. The score and selected-ID
+scratch are bounded by 32 queries even when model prefill uses W2048.
+
+On a 64 GiB M2 Max, all 55 Qwen4 specs passed under Metal API and GPU
+validation. The selector test checks exact IDs across multiple tiles,
+signed-zero ties and future-pool exclusion. The attention fixture compares
+every output row against independently computed CPU and legacy Metal
+outputs for both FP16 and FP32 KV. It crosses the cutoff mid-batch and
+runs two full sparse tiles followed by a tail.
+
+Release runs used the original UD-IQ4_XS model, resident weights, FP16 KV
+and W2048 fast prefill. Against llama.cpp `7258196bf3df` with the same
+tokenized Crystal source, greedy continuations matched on all eight
+available IDs for 4,096 input tokens and on the seven IDs returned by both
+engines for 8,185 input tokens. cogni-ml generated its eighth token at the
+8,192-position boundary. These runs establish a correctness checkpoint.
+Index scoring still scans all available pools per query, and KV remains
+in Metal memory.

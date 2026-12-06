@@ -390,12 +390,13 @@ end
     batch_inputs : Array(Array(Float32)),
     batch_position : Int32,
     *, rejected_row : Array(Float32)? = nil, rejection_depth : Int32 = 1,
-    cache_only_tail : Int32? = nil, kv_f16 : Bool = false,
+    cache_only_tail : Int32? = nil, kv_f16 : Bool = false, batched_sparse : Bool = false,
   ) : Tuple(Array(Array(Float32)), Array(Array(Float32)))
-    block = Qwen4MetalAttention.new(config, 20, kv_f16: kv_f16)
+    capacity = Math.max(20, prefix_inputs.size + batch_inputs.size)
+    block = Qwen4MetalAttention.new(config, capacity, kv_f16: kv_f16, batched_sparse: batched_sparse)
     buffers = [] of ML::MetalBuffer
     begin
-      state = ML::GGUF::Qwen4::AttentionState.new(config, 20)
+      state = ML::GGUF::Qwen4::AttentionState.new(config, capacity)
       scalar_input = ML::MetalBuffer.new(config.n_embd.to_i64 * sizeof(Float32))
       scalar_output = ML::MetalBuffer.new(config.n_embd.to_i64 * sizeof(Float32))
       scalar_workspace = ML::MetalBuffer.new(block.workspace_bytes, ML::StorageMode::Private)
@@ -556,6 +557,16 @@ end
         cache_only_tail: 13, kv_f16: kv_f16)
       qwen4_attention_assert_batch_parity(clean_expected, ring_clean)
       ring_replayed.should eq(ring_clean)
+      # The sparse route begins mid-chunk, then runs two full tiles and
+      # a small tail. Compare every attention output with an independent CPU
+      # prefix and the legacy per-row Metal selector.
+      wide = Array.new(71) { |row| qwen4_qsa_input(100 + row) }
+      expected, legacy = qwen4_attention_run_qsa_batch(config, cpu_weights, metal_weights.not_nil!,
+        prefix_inputs[0, 10], qwen4_qsa_positions[0, 10], wide, 50, kv_f16: kv_f16)
+      _, sparse = qwen4_attention_run_qsa_batch(config, cpu_weights, metal_weights.not_nil!,
+        prefix_inputs[0, 10], qwen4_qsa_positions[0, 10], wide, 50, kv_f16: kv_f16, batched_sparse: true)
+      qwen4_attention_assert_batch_parity(expected, sparse)
+      qwen4_attention_assert_batch_parity(legacy, sparse)
       true
     ensure
       metal_weights.try &.close
@@ -690,7 +701,72 @@ end
     end
   end
 
+  private def qwen4_attention_check_radix_ties : Bool
+    lease = ML::Metal::ProcessLease.acquire
+    scores = selected = nil
+    begin
+      return false unless ML::Metal::Device.init!
+
+      ratio = 4
+      top_pools = 145
+      first_count = 1031
+      rows = 6
+      max_pools = (first_count + rows - 1) // ratio
+      row_stride = top_pools * ratio + ratio - 1
+      # Row zero ties at signed zero, including ties across tiles. Remaining
+      # rows interleave three larger scores and values outside the causal span.
+      values = Array(Float32).new(rows * max_pools) do |index|
+        row, pool = index.divmod(max_pools)
+        if pool >= (first_count + row) // ratio
+          1.0e5_f32
+        elsif row == 0
+          pool.even? ? -0.0_f32 : 0.0_f32
+        else
+          ((pool * row + pool // 8) % 3).to_f32
+        end
+      end
+      scores = ML::MetalBuffer.new(values.size.to_i64 * sizeof(Float32))
+      scores.write(values)
+      selected = ML::MetalBuffer.new(rows.to_i64 * row_stride * sizeof(UInt32))
+      source = {{ read_file("#{__DIR__}/../src/ml/metal/kernels/qwen4/attention_sparse_select.metal") }}
+      command = ML::Metal::CommandBuffer.new
+      encoder = ML::Metal::ComputeEncoder.new(command)
+      begin
+        encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen4_qsa_select_sparse_batch", source))
+        encoder.set_buffer(scores, 0)
+        encoder.set_buffer(selected, 1, ML::Metal::BufferAccess::Write)
+        encoder.set_value(first_count.to_u32, 2)
+        encoder.set_value(max_pools.to_u32, 3)
+        encoder.set_value(top_pools.to_u32, 4)
+        encoder.set_value(ratio.to_u32, 5)
+        encoder.dispatch_threadgroups({rows, 1, 1}, {128, 1, 1})
+      ensure
+        encoder.end_encoding
+      end
+      command.commit_and_wait
+
+      rows.times do |row|
+        count = first_count + row
+        complete = count // ratio
+        chosen = (0...complete).to_a.sort_by { |pool| {-values[row * max_pools + pool], pool} }
+        expected = chosen[0, top_pools].sort.flat_map { |pool| (pool * ratio...(pool + 1) * ratio).to_a }
+        expected.concat((complete * ratio...count).to_a)
+        actual = Slice.new(selected.contents.as(Pointer(UInt32)) + row * row_stride, expected.size)
+        actual.to_a.should eq(expected.map(&.to_u32))
+      end
+      true
+    ensure
+      selected.try &.release
+      scores.try &.release
+      lease.close
+    end
+  end
+
   describe Qwen4MetalAttention do
+    it "ranks sparse ties across tiles and excludes future pools" do
+      pending!("Metal device is unavailable") unless qwen4_attention_check_radix_ties
+    end
+
     {32, 512}.each do |tokens|
       it "uses matrix attention for a partial dense tile and preserves the final sparse row at width #{tokens}" do
         unless qwen4_attention_check_mma_sparse_boundary(tokens)

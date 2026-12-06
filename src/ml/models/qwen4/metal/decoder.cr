@@ -10,7 +10,8 @@ require "./mtp/draft"
     # One raw-text sequence with ordered prefill and autoregressive steps.
     class Decoder
       DEFAULT_CONTEXT            =   128
-      MAX_CONTEXT                = 2_056
+      SHORT_CONTEXT_LIMIT        = 2_056
+      MAX_CONTEXT                = 8_192
       MAX_PREFILL_BATCH          = Graph::MAX_PREFILL_BATCH
       FAST_PREFILL_BATCHES       = {MAX_PREFILL_BATCH, 1024, 1536, Graph::MAX_FAST_PREFILL_BATCH}
       MAX_WINDOWED_PREFILL_BATCH = Graph::MAX_WINDOWED_PREFILL_BATCH
@@ -62,6 +63,10 @@ require "./mtp/draft"
                      mtp : Bool = false, @fast_prefill : Bool = false, kv_f16 : Bool = false,
                      cache_dense_weights : Bool = false)
         raise ArgumentError.new("Qwen4 context must be 1..#{MAX_CONTEXT}") unless @context.in?(1..MAX_CONTEXT)
+
+        if @context > SHORT_CONTEXT_LIMIT && (!metal_graph || mtp)
+          raise ArgumentError.new("Qwen4 context beyond #{SHORT_CONTEXT_LIMIT} requires the greedy Metal graph")
+        end
 
         if staging_pread && (!metal_graph || resident_weights)
           raise ArgumentError.new("Qwen4 pread staging requires the windowed Metal graph")
@@ -133,7 +138,8 @@ require "./mtp/draft"
           if metal_graph
             @graph = Graph.new(weights, configs, @context, @hidden, @streams, @rank, @eps, @vocab_size,
               @ple_layer, @ple_elements, positive(gguf, "ple.conv_kernel"), positive(gguf, "ple.ngram_size"),
-              resident: resident_weights, staging_pread: staging_pread, prefill_batch: @prefill_batch, mtp: mtp, fast_prefill: @fast_prefill, kv_f16: kv_f16)
+              resident: resident_weights, staging_pread: staging_pread, prefill_batch: @prefill_batch, mtp: mtp, fast_prefill: @fast_prefill, kv_f16: kv_f16,
+              batched_sparse: @context > SHORT_CONTEXT_LIMIT)
             if mtp
               @draft = Mtp::DraftGraph.new(weights, @context, prefill_batch: Math.min(@prefill_batch, MAX_MTP_PREFILL_BATCH))
             end

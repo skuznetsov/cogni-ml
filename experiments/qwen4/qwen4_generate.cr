@@ -28,7 +28,7 @@ require "../../src/ml/metal/process_lease"
       options.on("--ple FILE", "Second UD-IQ4_XS shard") { |path| ple_path = path }
       options.on("--prompt TEXT", "Raw text prompt") { |text| prompt = text }
       options.on("--tokens N", "Maximum number of tokens to generate (default 8)") { |value| tokens = value.to_i }
-      options.on("--context N", "Context limit (default #{context}, maximum #{ML::GGUF::Qwen4::Metal::Decoder::MAX_CONTEXT})") do |value|
+      options.on("--context N", "Context limit (default #{context}, greedy Metal up to #{Qwen4Decoder::MAX_CONTEXT}, CPU/MTP up to #{Qwen4Decoder::SHORT_CONTEXT_LIMIT})") do |value|
         context = value.to_i
       end
       options.on("--trace", "Report input and generated token IDs to stderr") { trace = true }
@@ -60,6 +60,10 @@ require "../../src/ml/metal/process_lease"
     text = prompt.not_nil!
     unless context.in?(1..ML::GGUF::Qwen4::Metal::Decoder::MAX_CONTEXT) && tokens.in?(1..context)
       raise ArgumentError.new("Expected 1 <= tokens <= context <= #{ML::GGUF::Qwen4::Metal::Decoder::MAX_CONTEXT}")
+    end
+
+    if context > Qwen4Decoder::SHORT_CONTEXT_LIMIT && (!metal_graph || mtp)
+      raise ArgumentError.new("Qwen4 context beyond #{Qwen4Decoder::SHORT_CONTEXT_LIMIT} requires the greedy Metal graph")
     end
 
     raise ArgumentError.new("--kv-f16 requires --metal-graph") if kv_f16 && !metal_graph
