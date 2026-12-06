@@ -2,8 +2,11 @@
 
 The native Crystal and Metal CLI runs the 40 base text blocks on Apple Silicon.
 It accepts one raw prompt and emits a greedy continuation. The default context
-is 128 positions. Set `--context` to opt into up to 2,056 positions, including
-generated tokens fed back to produce the next token. The supported checkpoint is
+is 128 positions. Set `--context` to include both prompt positions and
+generated tokens fed back to produce the next token. The greedy Metal graph
+supports up to 262,144 positions and requires `--kv-f16` above 32,768.
+The other paths remain limited to 2,056 positions. Use `--prompt-file` for
+prompts that exceed the command-line argument limit. The supported checkpoint is
 [Unsloth UD-IQ4_XS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c/UD-IQ4_XS)
 at revision `85a51187d937d87d799be9a10fa30732ee31432c`.
 
@@ -3665,3 +3668,23 @@ Attention over selected K/V took 64.6% of the four measured phases.
 The instrumented command reported 2.897 s GPU time, compared with
 2.936 s in the uninstrumented run. The phase timings include the
 separate compute passes and describe this one layer and prompt.
+
+### Greedy capacity at 128K and 256K
+
+A Release capacity build based on `973eb88d` ran the native UD-IQ4_XS
+checkpoint on a 64 GiB M2 Max with resident weights, W2048 fast prefill,
+FP16 K/V, FP32 index pools, and up to 48 new tokens. Prompts were supplied
+as files; both contained one marked record among repeated distractors.
+
+| Context capacity | Prompt IDs | Generated IDs | Whole process | Peak process footprint |
+| ---: | ---: | ---: | ---: | ---: |
+| 131,072 | 128,678 | 46 | 221.17 s | 3.34 GiB |
+| 262,144 | 259,318 | 48 | 553.45 s | 6.00 GiB |
+
+Both outputs contained `Q4-LARK-7319` on its own line. At 128K the
+model emitted a stop token. At 256K the code appeared inside the
+thinking section and the token budget ended at its closing marker.
+This establishes single-record retrieval on these fixtures. Process
+footprint comes from `/usr/bin/time -l` and does not include total
+Metal allocations. The command reported zero process swaps in both runs.
+Raw fixtures, output, and timings are in `build/qwen4-long-context/`.

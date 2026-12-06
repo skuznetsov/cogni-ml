@@ -10,6 +10,7 @@ require "../../src/ml/metal/process_lease"
     backbone_path = nil
     ple_path = nil
     prompt = nil
+    prompt_path = nil
     tokens = 8
     context = ML::GGUF::Qwen4::Metal::Decoder::DEFAULT_CONTEXT
     trace = false
@@ -23,10 +24,11 @@ require "../../src/ml/metal/process_lease"
     kv_f16 = false
     fast_batches = Qwen4Decoder::FAST_PREFILL_BATCHES
     OptionParser.parse do |options|
-      options.banner = "Usage: qwen4-generate --backbone FILE --ple FILE --prompt TEXT [--tokens N] [--context N] [--resident-weights] [--metal-graph] [--cache-dense-weights] [--staging-pread] [--prefill-batch N] [--mtp] [--fast-prefill] [--kv-f16] [--trace]"
+      options.banner = "Usage: qwen4-generate --backbone FILE --ple FILE (--prompt TEXT | --prompt-file FILE) [--tokens N] [--context N] [--resident-weights] [--metal-graph] [--cache-dense-weights] [--staging-pread] [--prefill-batch N] [--mtp] [--fast-prefill] [--kv-f16] [--trace]"
       options.on("--backbone FILE", "First UD-IQ4_XS shard") { |path| backbone_path = path }
       options.on("--ple FILE", "Second UD-IQ4_XS shard") { |path| ple_path = path }
       options.on("--prompt TEXT", "Raw text prompt") { |text| prompt = text }
+      options.on("--prompt-file FILE", "Read the raw text prompt from a file") { |path| prompt_path = path }
       options.on("--tokens N", "Maximum number of tokens to generate (default 8)") { |value| tokens = value.to_i }
       options.on("--context N", "Context limit (default #{context}, greedy Metal up to #{Qwen4Decoder::MAX_CONTEXT}, CPU/MTP up to #{Qwen4Decoder::SHORT_CONTEXT_LIMIT})") do |value|
         context = value.to_i
@@ -56,8 +58,9 @@ require "../../src/ml/metal/process_lease"
     backbone = backbone_path.not_nil!
     raise ArgumentError.new("--ple is required") unless ple_path
     ple = ple_path.not_nil!
-    raise ArgumentError.new("--prompt is required") unless prompt
-    text = prompt.not_nil!
+    if prompt.nil? == prompt_path.nil?
+      raise ArgumentError.new("Specify exactly one of --prompt or --prompt-file")
+    end
     unless context.in?(1..ML::GGUF::Qwen4::Metal::Decoder::MAX_CONTEXT) && tokens.in?(1..context)
       raise ArgumentError.new("Expected 1 <= tokens <= context <= #{ML::GGUF::Qwen4::Metal::Decoder::MAX_CONTEXT}")
     end
@@ -67,6 +70,9 @@ require "../../src/ml/metal/process_lease"
     end
 
     raise ArgumentError.new("--kv-f16 requires --metal-graph") if kv_f16 && !metal_graph
+    if context > Qwen4Decoder::FP32_KV_CONTEXT_LIMIT && !kv_f16
+      raise ArgumentError.new("Qwen4 context beyond #{Qwen4Decoder::FP32_KV_CONTEXT_LIMIT} requires --kv-f16")
+    end
     if cache_dense_weights && (!metal_graph || resident_weights)
       raise ArgumentError.new("--cache-dense-weights requires --metal-graph with windowed weights")
     end
@@ -85,6 +91,8 @@ require "../../src/ml/metal/process_lease"
       end
       # The existing Qwen35 pretokenizer and whole-piece-first BPE also match Qwen4.
       tokenizer = ML::GGUF::Qwen35Tokenizer.from_gguf(checkpoint.backbone, backbone)
+      text = prompt
+      text = File.read(prompt_path.not_nil!) if text.nil?
       input = tokenizer.encode(text)
       if input.empty? || input.size + tokens - 1 > context
         raise ArgumentError.new("Prompt and requested decode steps do not fit the Qwen4 context")

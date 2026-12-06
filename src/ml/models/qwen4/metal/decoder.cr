@@ -11,7 +11,8 @@ require "./mtp/draft"
     class Decoder
       DEFAULT_CONTEXT            =    128
       SHORT_CONTEXT_LIMIT        =  2_056
-      MAX_CONTEXT                = 32_768
+      FP32_KV_CONTEXT_LIMIT      =  32_768
+      MAX_CONTEXT                = 262_144
       MAX_PREFILL_BATCH          = Graph::MAX_PREFILL_BATCH
       FAST_PREFILL_BATCHES       = {MAX_PREFILL_BATCH, 1024, 1536, Graph::MAX_FAST_PREFILL_BATCH}
       MAX_WINDOWED_PREFILL_BATCH = Graph::MAX_WINDOWED_PREFILL_BATCH
@@ -76,6 +77,9 @@ require "./mtp/draft"
         end
 
         raise ArgumentError.new("Qwen4 FP16 KV requires the Metal graph") if kv_f16 && !metal_graph
+        if @context > FP32_KV_CONTEXT_LIMIT && !kv_f16
+          raise ArgumentError.new("Qwen4 context beyond #{FP32_KV_CONTEXT_LIMIT} requires FP16 KV")
+        end
         if @fast_prefill && !(metal_graph && resident_weights && @prefill_batch.in?(FAST_PREFILL_BATCHES))
           raise ArgumentError.new("Qwen4 fast prefill requires the resident Metal graph with batch #{FAST_PREFILL_BATCHES.join(" or ")}")
         end
@@ -90,6 +94,9 @@ require "./mtp/draft"
         end
 
         gguf = @checkpoint.backbone
+        if @context > positive(gguf, "context_length")
+          raise ArgumentError.new("Qwen4 context exceeds the GGUF context length")
+        end
         @hidden = positive(gguf, "embedding_length")
         @streams = positive(gguf, "hyper_connection.count")
         @rank = positive(gguf, "hyper_connection.low_rank")
