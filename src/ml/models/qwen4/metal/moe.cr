@@ -238,15 +238,24 @@ require "./batch_projection"
           if down_m64
             encode_mma_repack_down(encoder, groups_view, grid_view, routes, down_columns)
           end
-          encode_mma_gate(encoder, weights, input, groups_view, grid_view, gate, tokens, gate_pipeline, gate_threads)
+          compact = compact_mma_layout(tokens, gate_threads, down_m64)
+          gate_input = input
+          operand_bytes = sizeof(Float32)
+          if compact
+            gate_pipeline, down_pipeline, down_m64 = compact
+            operand_bytes = sizeof(UInt16)
+            gate_input = encode_mma_half_input(encoder, input, gate, sizes[3], tokens)
+          end
+          encode_mma_gate(encoder, weights, gate_input, groups_view, grid_view, gate, tokens, gate_pipeline, gate_threads,
+            operand_bytes: operand_bytes)
           if down_m64
             narrow = View.new(groups_view.buffer, groups_view.offset + routes.to_i64 * MMA_TILE_BYTES)
             wide = View.new(narrow.buffer, narrow.offset + MMA_REPACK_NARROW_BYTES)
             grids = View.new(grid_view.buffer, grid_view.offset + MMA_REPACK_GRID_OFFSET)
             encode_mma_down(encoder, weights, gate, narrow, grids, down, tokens, down_pipeline, down_threads,
-              groups_bytes: MMA_REPACK_NARROW_BYTES, grid_offset: 0)
+              groups_bytes: MMA_REPACK_NARROW_BYTES, grid_offset: 0, operand_bytes: operand_bytes)
             encode_mma_down(encoder, weights, gate, wide, grids, down, tokens, down_m64, MMA_DOWN_WIDE_THREADS,
-              groups_bytes: MMA_REPACK_WIDE_BYTES)
+              groups_bytes: MMA_REPACK_WIDE_BYTES, operand_bytes: operand_bytes)
           else
             encode_mma_down(encoder, weights, gate, groups_view, grid_view, down, tokens, down_pipeline, down_threads)
           end
@@ -376,16 +385,48 @@ require "./batch_projection"
         {pipeline, 16, 128}
       end
 
+      private def compact_mma_layout(tokens : Int32, gate_threads : Int32, down_m64 : ML::Metal::ComputePipeline?)
+        return unless down_m64 && tokens == MMA_DOWN_M64_TOKENS && gate_threads == MMA_GATE_WIDE_THREADS
+        return unless @hidden == MAX_HIDDEN && @intermediate == MAX_INTERMEDIATE
+
+        gate = ML::Metal::PipelineCache.get_or_compile("qwen4_moe_mma_iq4xs_gate_up_w64_compact", MMA_GATE_WIDE_SOURCE)
+        down32 = ML::Metal::PipelineCache.get_or_compile("qwen4_moe_mma_q4k_down_w64_compact", MMA_DOWN_WIDE_SOURCE)
+        down64 = ML::Metal::PipelineCache.get_or_compile("qwen4_moe_mma_q4k_down_w64_m64_compact", MMA_DOWN_M64_SOURCE)
+        if {gate, down32, down64}.all? { |p| p.thread_execution_width == 32 && p.max_total_threads_per_threadgroup >= 256 }
+          {gate, down32, down64}
+        end
+      end
+
+      # Both projections already round their operands to FP16 before MMA.
+      # Pack the two half buffers into the existing FP32 gate workspace.
+      private def encode_mma_half_input(encoder, input, gate, workspace_bytes, tokens) : View
+        elements = tokens * @hidden
+        input_bytes = elements.to_i64 * sizeof(UInt16)
+        gate_bytes = tokens.to_i64 * @top_k * @intermediate * sizeof(UInt16)
+        if gate_bytes + input_bytes > workspace_bytes
+          raise ArgumentError.new("Insufficient compact Qwen4 MoE workspace")
+        end
+        half_input = View.new(gate.buffer, gate.offset + gate_bytes, input_bytes)
+        pipeline = ML::Metal::PipelineCache.get_or_compile("qwen4_moe_cast_half", MMA_GATE_WIDE_SOURCE)
+        encoder.set_pipeline(pipeline)
+        encoder.set_buffer(input.buffer, 0, offset: input.offset, length: elements.to_i64 * sizeof(Float32))
+        encoder.set_buffer(half_input.buffer, 1, ML::Metal::BufferAccess::Write,
+          offset: half_input.offset, length: input_bytes)
+        encoder.set_value((elements // 4).to_u32, 2)
+        encoder.dispatch_1d(elements // 4)
+        half_input
+      end
+
       private def encode_mma_gate(encoder, weights, input, groups, grid, gate, tokens,
-                                  pipeline : ML::Metal::ComputePipeline, threads : Int32)
+                                  pipeline : ML::Metal::ComputePipeline, threads : Int32, *, operand_bytes = sizeof(Float32))
         routes = tokens * @top_k
         encoder.set_pipeline(pipeline)
         encoder.set_buffer(weights.gate.buffer, 0, offset: weights.gate.offset, length: @up_projection.weight_bytes)
         encoder.set_buffer(weights.up.buffer, 1, offset: weights.up.offset, length: @up_projection.weight_bytes)
-        encoder.set_buffer(input.buffer, 2, offset: input.offset, length: tokens.to_i64 * @hidden * sizeof(Float32))
+        encoder.set_buffer(input.buffer, 2, offset: input.offset, length: tokens.to_i64 * @hidden * operand_bytes)
         encoder.set_buffer(groups.buffer, 3, offset: groups.offset, length: routes.to_i64 * MMA_TILE_BYTES)
         encoder.set_buffer(gate.buffer, 4, ML::Metal::BufferAccess::Write,
-          offset: gate.offset, length: routes.to_i64 * @intermediate * sizeof(Float32))
+          offset: gate.offset, length: routes.to_i64 * @intermediate * operand_bytes)
         params = StaticArray[(@hidden // 256).to_u32, @hidden.to_u32, @intermediate.to_u32, @experts.to_u32,
                              @top_k.to_u32]
         encoder.set_bytes(params.to_unsafe.as(Void*), sizeof(StaticArray(UInt32, 5)), 5)
@@ -430,12 +471,13 @@ require "./batch_projection"
 
       private def encode_mma_down(encoder, weights, gate, groups, grid, down, tokens,
                                   pipeline : ML::Metal::ComputePipeline, threads : Int32,
-                                  *, groups_bytes = tokens.to_i64 * @top_k * MMA_TILE_BYTES, grid_offset = MMA_GRID_BYTES)
+                                  *, groups_bytes = tokens.to_i64 * @top_k * MMA_TILE_BYTES, grid_offset = MMA_GRID_BYTES,
+                                  operand_bytes = sizeof(Float32))
         routes = tokens * @top_k
         encoder.set_pipeline(pipeline)
         encoder.set_buffer(weights.down.buffer, 0, offset: weights.down.offset, length: @down_projection.weight_bytes)
         encoder.set_buffer(gate.buffer, 1, offset: gate.offset,
-          length: routes.to_i64 * @intermediate * sizeof(Float32))
+          length: routes.to_i64 * @intermediate * operand_bytes)
         encoder.set_buffer(groups.buffer, 2, offset: groups.offset, length: groups_bytes)
         encoder.set_buffer(down.buffer, 3, ML::Metal::BufferAccess::Write,
           offset: down.offset, length: routes.to_i64 * @hidden * sizeof(Float32))

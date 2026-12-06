@@ -4229,3 +4229,40 @@ and captured route IDs with synthetic activations.
 Logs are under `build/qwen4-pp-split-gate/`, including
 `dense-lanes-panel.log`, `dense-long-parity.log`,
 `pingpong-{0,1}-layer-{12,29}.log` and `half-io-m64-layer-{12,29}.log`.
+
+### Compact routed MoE operands for W2048
+
+The resident W2048 fast-prefill path stores routed gate/up activation inputs
+and SwiGLU outputs in FP16. The existing MMA kernels already round both
+operands to FP16 at their respective loads. Rounding the stored operands
+at the same boundaries preserves FP32 accumulation and the GGUF weights.
+Gate/up evaluates SwiGLU directly from the FP32 accumulator fragments,
+which removes the shared-memory store and reload of both result matrices.
+The gate/up threadgroup allocation drops from 16 KiB to 10 KiB.
+
+The compact path uses 16 MiB of SwiGLU output and 8 MiB of packed input
+inside the existing 32 MiB gate workspace. It is selected for the resident
+W2048 wide gate with both M32 and M64 down tiles at the model's 2048/512
+hidden and expert widths. The narrower and staged paths keep their
+existing layouts.
+
+On M2 Max with UD-IQ4_XS, a warmed same-binary Crystal-code panel
+(`compact-prod-ab.log`) improved from 962.9 to 981.4 prompt tok/s (median
+2.127 to 2.087 s wall). All four adjacent pairs improved on both wall and
+GPU time. The median paired wall saving was 19.9 ms. A scratch prototype
+on the same fixture measured 990.1 tok/s wall and 1,003.5 tok/s for the
+GPU interval alone. Two later holdout panels ran at substantially lower
+throughput, with one Crystal panel split 2/4 on wall, so the exact speedup
+varies with run conditions.
+
+Output IDs and full-logit digests matched across all measured Release
+pairs. A separate run with Metal API and GPU validation enabled reproduced
+the previous full-logit digest and all four generated IDs at each of
+2,048, 4,097 and 6,145 prompt tokens. The 66 Qwen4 specs also passed with
+both validators. The logs are under `build/qwen4-pp-split-gate/`,
+including `compact-prod-validation.log` and `compact-specs-validation.log`.
+
+The mHC down M64 and masked-tail experiment preserved the output bits but
+did not show a repeatable GPU gain. The narrow paired Q6_K output head
+likewise preserved the tested generation IDs, but its isolated kernel
+gain did not carry through the full MTP decode panel.

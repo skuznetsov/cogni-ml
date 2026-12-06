@@ -1,9 +1,10 @@
 // W64xM64 tile: eight SIMD groups each own eight routes and all 64 outputs.
 // The two 64x64 half tiles occupy 16 KiB; after the last K iteration, that
 // storage is reused for the 64x64 FP32 result tile.
-kernel void qwen4_moe_mma_q4k_down_w64_m64(
+template<typename Scalar>
+kernel void qwen4_moe_wide_down_m64(
     device const uchar* weights [[buffer(0)]],
-    device const float* input [[buffer(1)]],
+    device const Scalar* input [[buffer(1)]],
     device const uint* groups [[buffer(2)]],
     device float* output [[buffer(3)]],
     constant uint* params [[buffer(4)]],
@@ -60,9 +61,8 @@ kernel void qwen4_moe_mma_q4k_down_w64_m64(
             if (route_slot < count) {
                 const uint route = descriptor[2u + route_slot];
                 if (route < route_count) {
-                    const device packed_float4* source = reinterpret_cast<device const packed_float4*>(
+                    values = qwen4_moe_down_load(
                         input + ulong(route) * ulong(input_dim) + ulong(k_base + input_k));
-                    values = half4(float4(*source));
                 }
             }
             threadgroup packed_half4* destination = reinterpret_cast<threadgroup packed_half4*>(
@@ -142,3 +142,9 @@ kernel void qwen4_moe_mma_q4k_down_w64_m64(
         }
     }
 }
+
+template [[host_name("qwen4_moe_mma_q4k_down_w64_m64")]] kernel Qwen4WideDown<float>
+qwen4_moe_wide_down_m64<float>;
+
+template [[host_name("qwen4_moe_mma_q4k_down_w64_m64_compact")]] kernel Qwen4WideDown<half>
+qwen4_moe_wide_down_m64<half>;

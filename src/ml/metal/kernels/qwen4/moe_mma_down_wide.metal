@@ -48,13 +48,22 @@ static inline void qwen4_w64_decode_q4k_pair(
     }
 }
 
+static inline half4 qwen4_moe_down_load(const device float* input) {
+    return half4(float4(*reinterpret_cast<device const packed_float4*>(input)));
+}
+
+static inline half4 qwen4_moe_down_load(const device half* input) {
+    return half4(*reinterpret_cast<device const packed_half4*>(input));
+}
+
 // W64xM32 tile: four route fragments each serve two SIMD groups. Each SIMD
 // group owns 32 outputs (four 8-column MMA accumulators), so one staged
 // activation fragment feeds four output fragments. A K64 stage unpacks
 // both halves of one Q4_K nibble pair before the next group barrier.
-kernel void qwen4_moe_mma_q4k_down_w64(
+template<typename Scalar>
+kernel void qwen4_moe_wide_down_m32(
     device const uchar* weights [[buffer(0)]],
-    device const float* input [[buffer(1)]],
+    device const Scalar* input [[buffer(1)]],
     device const uint* groups [[buffer(2)]],
     device float* output [[buffer(3)]],
     constant uint* params [[buffer(4)]],
@@ -110,9 +119,8 @@ kernel void qwen4_moe_mma_q4k_down_w64(
             const uint route = slot == first_input ? route0 : route1;
             half4 values = 0.0h;
             if (route < route_count) {
-                const device packed_float4* source = reinterpret_cast<device const packed_float4*>(
+                values = qwen4_moe_down_load(
                     input + ulong(route) * ulong(input_dim) + ulong(k_base + input_k));
-                values = half4(float4(*source));
             }
             threadgroup packed_half4* destination = reinterpret_cast<threadgroup packed_half4*>(
                 activation_tile + slot * K + input_k);
@@ -178,3 +186,13 @@ kernel void qwen4_moe_mma_q4k_down_w64(
         }
     }
 }
+
+template<typename Scalar>
+using Qwen4WideDown = void(device const uchar*, device const Scalar*, device const uint*,
+                          device float*, constant uint*, uint3, ushort, ushort);
+
+template [[host_name("qwen4_moe_mma_q4k_down_w64")]] kernel Qwen4WideDown<float>
+qwen4_moe_wide_down_m32<float>;
+
+template [[host_name("qwen4_moe_mma_q4k_down_w64_compact")]] kernel Qwen4WideDown<half>
+qwen4_moe_wide_down_m32<half>;

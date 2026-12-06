@@ -36,14 +36,52 @@ static inline uint qwen4_w64_blocked_offset(uint k, uint output) {
     return ((k / 8u) * 8u + output / 8u) * 64u + (k & 7u) * 8u + (output & 7u);
 }
 
+// Apple SIMD 8x8 register layout, matching inkling2_prefill_flash.metal:
+// fm = (qid & 4) + ((lane / 2) % 4), fn = (qid & 2) * 2 + (lane % 2) * 2.
+// Each lane owns the two adjacent columns at fn and fn + 1 for row fm.
+static inline void qwen4_w64_register_swiglu_store(
+    thread simdgroup_float8x8& gate_matrix,
+    thread simdgroup_float8x8& up_matrix,
+    device const uint* descriptors,
+    device half* output,
+    uint descriptor,
+    uint route_base,
+    uint route_count,
+    uint output_base,
+    uint output_fragment,
+    uint output_dim,
+    uint lane) {
+    const uint row = (lane / 16u) * 4u + (lane % 8u) / 2u;
+    const uint column = ((lane % 16u) / 8u) * 4u + (lane % 2u) * 2u;
+    const uint route_slot = route_base + row;
+    if (route_slot < route_count) {
+        const uint route = descriptors[descriptor + 2u + route_slot];
+        const uint channel0 = output_base + output_fragment + column;
+        if (channel0 < output_dim) {
+            const float gate0 = gate_matrix.thread_elements()[0];
+            const float up0 = up_matrix.thread_elements()[0];
+            output[ulong(route) * ulong(output_dim) + ulong(channel0)] =
+                half((gate0 / (1.0f + exp(-gate0))) * up0);
+        }
+        const uint channel1 = channel0 + 1u;
+        if (channel1 < output_dim) {
+            const float gate1 = gate_matrix.thread_elements()[1];
+            const float up1 = up_matrix.thread_elements()[1];
+            output[ulong(route) * ulong(output_dim) + ulong(channel1)] =
+                half((gate1 / (1.0f + exp(-gate1))) * up1);
+        }
+    }
+}
+
 // Stage the next IQ4_XS words while the preceding MMA uses scratch.
 // Store KxN operands as contiguous 8x8 fragments.
-kernel void qwen4_moe_mma_iq4xs_gate_up_w64(
+template<typename Scalar, bool Compact>
+kernel void qwen4_wide_gate_up(
     device const uchar* gate_weights [[buffer(0)]],
     device const uchar* up_weights [[buffer(1)]],
-    device const float* input [[buffer(2)]],
+    device const Scalar* input [[buffer(2)]],
     device const uint* descriptors [[buffer(3)]],
-    device float* output [[buffer(4)]],
+    device Scalar* output [[buffer(4)]],
     constant uint* params [[buffer(5)]],
     uint2 group [[threadgroup_position_in_grid]],
     ushort tid [[thread_index_in_threadgroup]],
@@ -63,7 +101,7 @@ kernel void qwen4_moe_mma_iq4xs_gate_up_w64(
 
     constexpr uint stage_bytes = (route_rows + 2u * OUTPUTS) * K * sizeof(half);
     constexpr uint result_bytes = 2u * route_rows * OUTPUTS * sizeof(float);
-    constexpr uint scratch_bytes = stage_bytes > result_bytes ? stage_bytes : result_bytes;
+    constexpr uint scratch_bytes = Compact ? stage_bytes : (stage_bytes > result_bytes ? stage_bytes : result_bytes);
     static_assert(scratch_bytes <= 16u * 1024u, "threadgroup footprint under shader validation");
     threadgroup uint scratch[scratch_bytes / sizeof(uint)];
     threadgroup half* activation_tile = reinterpret_cast<threadgroup half*>(scratch);
@@ -102,9 +140,12 @@ kernel void qwen4_moe_mma_iq4xs_gate_up_w64(
     for (uint k_base = 0u; k_base < input_dim; k_base += K) {
         half4 activation_values = 0.0h;
         if (input_slot < active_rows && input_slot < route_count) {
-            const device packed_float4* source = reinterpret_cast<device const packed_float4*>(
-                input + input_offset + ulong(k_base + input_k));
-            activation_values = half4(float4(*source));
+            const device Scalar* source = input + input_offset + ulong(k_base + input_k);
+            if (Compact) {
+                activation_values = half4(*reinterpret_cast<device const packed_half4*>(source));
+            } else {
+                activation_values = half4(float4(*reinterpret_cast<device const packed_float4*>(source)));
+            }
         }
 
         half4 gate_low = 0.0h;
@@ -169,6 +210,19 @@ kernel void qwen4_moe_mma_iq4xs_gate_up_w64(
         }
     }
 
+    if (Compact) {
+        const uint lane = uint(tid) % 32u;
+        qwen4_w64_register_swiglu_store(gate_acc0, up_acc0, descriptors, reinterpret_cast<device half*>(output),
+            descriptor, route_base, route_count, output_base + out_base, 0u, output_dim, lane);
+        qwen4_w64_register_swiglu_store(gate_acc1, up_acc1, descriptors, reinterpret_cast<device half*>(output),
+            descriptor, route_base, route_count, output_base + out_base, 8u, output_dim, lane);
+        qwen4_w64_register_swiglu_store(gate_acc2, up_acc2, descriptors, reinterpret_cast<device half*>(output),
+            descriptor, route_base, route_count, output_base + out_base, 16u, output_dim, lane);
+        qwen4_w64_register_swiglu_store(gate_acc3, up_acc3, descriptors, reinterpret_cast<device half*>(output),
+            descriptor, route_base, route_count, output_base + out_base, 24u, output_dim, lane);
+        return;
+    }
+
     threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup float* gate_result = reinterpret_cast<threadgroup float*>(scratch);
     threadgroup float* up_result = gate_result + route_rows * OUTPUTS;
@@ -197,4 +251,25 @@ kernel void qwen4_moe_mma_iq4xs_gate_up_w64(
                 (gate / (1.0f + exp(-gate))) * up;
         }
     }
+}
+
+template<typename Scalar>
+using Qwen4WideGate = void(device const uchar*, device const uchar*, device const Scalar*,
+                          device const uint*, device Scalar*, constant uint*, uint2, ushort, ushort);
+
+template [[host_name("qwen4_moe_mma_iq4xs_gate_up_w64")]] kernel Qwen4WideGate<float>
+qwen4_wide_gate_up<float, false>;
+
+template [[host_name("qwen4_moe_mma_iq4xs_gate_up_w64_compact")]] kernel Qwen4WideGate<half>
+qwen4_wide_gate_up<half, true>;
+
+kernel void qwen4_moe_cast_half(
+    device const float* source [[buffer(0)]],
+    device half* destination [[buffer(1)]],
+    constant uint& count [[buffer(2)]],
+    uint id [[thread_position_in_grid]]) {
+    if (id >= count) return;
+    const device packed_float4* from = reinterpret_cast<device const packed_float4*>(source);
+    device packed_half4* to = reinterpret_cast<device packed_half4*>(destination);
+    to[id] = packed_half4(half4(float4(from[id])));
 }
