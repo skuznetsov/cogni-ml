@@ -3777,3 +3777,25 @@ The complete MTP run took 282.79 s; the earlier greedy run took
 221.17 s. These are independent whole-process runs, including the
 additional draft prefill in the MTP run. They do not isolate generation
 throughput. Evidence is in `build/qwen4-long-mtp/`.
+
+### QBit P4 snapshot experiment
+
+An offline probe round-tripped the populated K/V from the same 128K
+snapshot through the Inkling 2 P4 codec in blocks of 128 values. It left
+the FP32 index and the stored next-token logits unchanged and rebuilt
+an ordinary FP16 snapshot for loading. The packed sizes below are
+projections, including the state left uncompressed.
+
+| Snapshot state | Projected bytes | Matching greedy IDs by position | Needle on its own line |
+| --- | ---: | ---: | --- |
+| FP16 baseline | 2,867,256,392 | 46/46 | Yes |
+| K and V in P4 | 973,116,232 | 1/46 | No |
+| V in P4, K in FP16 | 1,920,186,312 | 29/46 | No |
+
+Both P4 variants output the literal needle in surrounding prose and
+exhausted the 48-token budget. The V-only variant began an isolated
+answer and ran out before completing it. This layout did not preserve
+the exact continuation or the response format of the fixture. The
+engine keeps FP16 session snapshots. The probe does not measure a
+GPU-native P4 decoder, other block layouts, or multi-needle retrieval.
+Artifacts are in `build/qwen4-long-p4/probe.w62pFz3p/`.
