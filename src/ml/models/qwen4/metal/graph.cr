@@ -406,7 +406,10 @@ require "./strict_argmax"
           @weights.encode { |encoder| encode_head(encoder, slots - 1) } if logits
         else
           @weights.encode do |encoder|
-            encode_resident(encoder, position, slots, logits, greedy: greedy, verify: verify)
+            state_only_tail = @fast_prefill && slots >= BatchProjection::FAST_PREFILL_MIN_TOKENS &&
+                              !logits && !capture && !greedy
+            encode_resident(encoder, position, slots, logits, greedy: greedy, verify: verify,
+              state_only_tail: state_only_tail)
             reduce_logits.try &.encode(encoder, @logits)
           end
         end
@@ -451,9 +454,10 @@ require "./strict_argmax"
       end
 
       private def encode_resident(encoder : ML::Metal::ComputeEncoder, position : Int32, slots : Int32,
-                                  logits : Bool, *, greedy : Bool, verify : Bool) : Nil
+                                  logits : Bool, *, greedy : Bool, verify : Bool, state_only_tail : Bool = false) : Nil
         @layers.each_with_index do |layer, index|
-          encode_layer(encoder, layer, index, position, slots, nil, verify: verify)
+          encode_layer(encoder, layer, index, position, slots, nil, verify: verify,
+            state_only: state_only_tail && index == @layers.size - 1)
         end
         if greedy
           encode_greedy_head(encoder, slots)
@@ -487,7 +491,7 @@ require "./strict_argmax"
 
       private def encode_layer(encoder : ML::Metal::ComputeEncoder, layer : Layer,
                                index : Int32, position : Int32, slots : Int32,
-                               staging : ExpertStaging?, *, verify : Bool = false) : Nil
+                               staging : ExpertStaging?, *, verify : Bool = false, state_only : Bool = false) : Nil
         weights = LayerWeights.new(@weights, encoder, "blk.#{index}.")
         streams, temporary = layer_views(index)
         if index == @ple_layer
@@ -510,8 +514,16 @@ require "./strict_argmax"
         when RecurrentBlock
           layer.encode_batch(encoder, weights, mixed, @block, @scratch, @width, slots, verify: verify)
         when AttentionBlock
-          layer.encode_batch(encoder, weights, mixed, @block, @scratch, position, slots)
+          if state_only
+            layer.encode_cache_batch(encoder, weights, mixed, @scratch, position, slots)
+          else
+            layer.encode_batch(encoder, weights, mixed, @block, @scratch, position, slots)
+          end
         end
+        # The last layer's FFN has no persistent state. Cache seeding still
+        # processes every row, including the rows that complete sparse pools.
+        return if state_only
+
         combine(encoder, streams, temporary, slots)
         @mixing.encode_pre_batch(encoder, weights, "hc_ffn", temporary, mixed, inject, @scratch, slots)
         if staging

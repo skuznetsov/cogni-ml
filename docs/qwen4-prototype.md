@@ -4078,3 +4078,68 @@ A vector-load candidate staged the same eight entries using aligned
 248,320 logits were identical. This produced one pair win and one
 loss. The current gathered implementation remains the production path.
 See `build/qwen4-sparse-tile16/` for the replay and stage logs.
+
+### Resident prefill and speculative decode baselines
+
+At `e59a79c8`, four warmed Release runs on an AC-powered M2 Max
+processed the same 2,048 Crystal token IDs at a median of 955.6
+tokens/s. Reaching 1,000 tokens/s on this fixture requires saving
+95 ms from the 2,143 ms median. A separate stage profile measured
+the largest stages at 450–457 ms for routed gate/up, 409–415 ms for
+GDN input projections, and 317–323 ms for routed down. In an isolated
+projection probe on the real first-layer Q5_K weights, narrowing the
+output tile from 64 to 32 channels kept all 25,165,824 output values
+bitwise identical and was slower in all eight pairs. The medians were
+13.66 ms for N64 and 14.71 ms for N32.
+Doubling the token tile from 64 to 128 on the same projection also
+matched bitwise. It lost three of four pairs (13.72 versus 14.69 ms
+median) and required 24 KiB of threadgroup memory, above the 16 KiB
+budget for validated production kernels.
+
+The native MTP acceptance panel generated 128 tokens on 1,536-token
+Crystal source and 88-token prose fixtures. The first token came from
+prefill. In two repeats per fixture, Crystal accepted 61 candidates
+in 66 rounds and prose accepted 51 in 75. The median wall times for
+the 127 subsequent outputs were 1.761 and 1.982 s (72.1 and 64.1
+tokens/s). At the same outputs per round, 100 tokens/s requires an
+average round of 19.24 ms on Crystal and 16.93 ms on prose.
+
+The target-only replay measured 64 fixed-prefix samples per width.
+W2 used the transactional verifier. W3 and W4 used a widened ordinary
+batch and scored each row without speculative state management. All
+rows reproduced the fixed greedy sequence. These figures measure the
+tested dispatches without running the draft model.
+
+| Target width | Median wall time |
+| --- | ---: |
+| 1 | 17.92 ms |
+| 2 | 24.57 ms |
+| 3 | 37.72 ms |
+| 4 | 64.54 ms |
+
+Raw logs are in `build/qwen4-target-1000-100/`.
+
+### Skip unused last-layer work during resident prefill
+
+An intermediate resident fast-prefill chunk advances all layer caches
+but exposes no output activations. On its last layer, the graph now
+populates attention keys, values, and index pools without computing
+attention outputs, then skips the stateless FFN half-layer. The guard
+requires a wide chunk with no requested logits, greedy head, or MTP
+residual capture.
+
+On an AC-powered M2 Max with UD-IQ4_XS, the warmed Release test used
+6,145 Crystal tokens, W2048, and FP16 KV. Median prompt processing time
+went from 7.807 to 7.620 s (787 to 806 tokens/s). The change won three of
+four adjacent A/B pairs, with a median paired saving of 183 ms wall and
+190 ms GPU. The last intermediate sparse chunk saved 109–120 ms GPU
+in all four pairs. The unchanged final chunk varied by at most 1.3 ms
+GPU within a pair. One pair lost 216 ms overall as the first two chunks
+slowed. The adjacent A/A differed by 2.7 ms wall and 0.3 ms GPU.
+
+Digests of all logits for the first four output positions matched in
+every W2048 run on the 2,048-, 4,097-, and 6,145-token fixtures. Both
+Metal validators passed 66 specs and a separate exact-logit W512 test
+at 513 and 2,561 tokens, including an intermediate sparse chunk.
+See `build/qwen4-target-1000-100/tail-ab-chunks.log` and
+`tail-validation.log` in the same directory.
