@@ -3721,6 +3721,16 @@ and generation. The earlier hash-based prototype took 21.72 s for the
 same operation in a separate run, not a paired timing series. Raw logs
 are in `build/qwen4-snapshot/niah128-v2.7eyPp7sw/`.
 
+At 256K, a Release replay at `4b501604` used 259,318 prompt IDs and
+a 128-token generation budget. The model emitted `Q4-LARK-7319`
+after its thinking section and stopped after 58 IDs. Saving and
+generating took 470.17 s including startup and prefill. A fresh
+process loaded the 5,709,982,792-byte snapshot and reproduced all
+58 generated IDs and 206 continuation bytes in 12.60 s including
+startup and generation. Both processes reported zero process swaps.
+This is a single-record retrieval fixture. Logs are in
+`build/qwen4-snapshot/niah256-v2.xGhUeSyZ/`.
+
 At 4,097 tokens under both Metal validators, version 2 restored the
 initial logits and all eight subsequent logit arrays bit for bit.
 Zeroing K/V, pooled index keys, PLE history, or GDN state independently
@@ -3829,3 +3839,14 @@ consistent speedup. At layer 3, a separate stage profile measured
 includes comparisons against the existing selector at 32K and 256K
 with signed-zero ties, causal tails, output canaries, and a four-byte
 scratch offset. Logs are in `build/qwen4-batched-select/`.
+
+A separate timing probe measured one cold grouped replay at 12,090 ms
+wall, of which 12,041 ms was inside submit and wait and 3,127 ms was
+GPU execution. After one W1 advance on the same restored fixture, the
+warm control and grouped runs each replayed the same W2048 suffix from
+the same position. Wall time was 3,607 and 3,193 ms, with 3,534 and
+3,122 ms on the GPU. Their final logits were bitwise identical.
+Inputs took 28–33 ms in all three runs. The warm-up advanced the
+position by one and the single comparison localizes the cold delay to
+submit and wait without distinguishing initial Metal buffer mapping
+from file paging. See `build/qwen4-batched-select/host-*.log`.
