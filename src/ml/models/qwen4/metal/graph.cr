@@ -344,13 +344,22 @@ require "./greedy_head"
         @logits_at = count if snapshot.restoring?
       end
 
+      def current_greedy_id : Int32
+        raise IO::Error.new("Qwen4 Metal graph is closed") if @closed
+        raise IO::Error.new("Qwen4 has no current logits") unless @logits_at
+        contents = @logits.buffer.contents
+        raise IO::Error.new("Qwen4 Shared logits buffer has no CPU contents") if contents.null?
+        # The command has completed and the backing view never leaves this call.
+        Decoder.greedy(Slice.new(contents.as(Float32*), @vocab))
+      end
+
       def session_logits : Array(Float32)
         @logits.buffer.read(@vocab)
       end
 
       def advance(embeddings : Indexable(Array(Float32)), ple_embeddings : Indexable(Array(Float32)),
                   position : Int32, logits : Bool, *, capture : Bool = false, greedy : Bool = false,
-                  verify : Bool = false) : Array(Float32)?
+                  verify : Bool = false, copy_logits : Bool = true) : Array(Float32)?
         raise IO::Error.new("Qwen4 Metal graph is closed") if @closed
         slots = embeddings.size
         if ((capture || greedy) && !@greedy_head) ||
@@ -386,7 +395,7 @@ require "./greedy_head"
         end
         @captured_rows = slots if capture
         @logits_at = logits ? position + slots : nil
-        @logits.buffer.read(@vocab) if logits
+        @logits.buffer.read(@vocab) if logits && copy_logits
       end
 
       # Deferred inputs are written after CPU encoding but before target submission.

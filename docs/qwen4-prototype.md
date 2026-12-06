@@ -3872,3 +3872,29 @@ improved by 1.19–1.26x over nine alternating repetitions per
 combination. The stage probe excludes the cost of splitting and
 rejoining the decoder's serial encoder and does not cover the full
 decoder's hazard graph. See `build/qwen4-concurrent-stage/README.md`.
+
+### Direct greedy scan of Shared logits
+
+The greedy generator scans the completed Shared Metal logits buffer
+directly on subsequent decode steps. It retains the existing FP32
+projection, lowest-ID ties and rejection of non-finite logits. The
+public full-logits path still returns an owned array, and checkpoints
+still see the current logits after a direct greedy step. The direct
+scan avoids one 993,280-byte allocation and copy per generated step.
+
+A warmed Release probe on the 128K snapshot forced the same 36 token
+IDs in each arm, covering all six orders of copied CPU, strict GPU
+reduction, and direct Shared CPU. All 216 predictions matched across
+the three arms. The direct scan beat the copied control in six of six
+orders, by a median 0.166 ms per step. Strict GPU reduction saved a
+median 0.337 ms in the same probe but regressed in one order. The
+generator uses the smaller direct-scan change and leaves the GPU
+reduction experimental. The per-order control means ranged from
+21.17 to 25.07 ms, so this measures a small local improvement.
+
+With Metal API and GPU validation enabled, the Qwen4 suite passed
+64 examples. A separate code replay across the sparse cutoff checked
+two direct advances, then compared the saved and next logits bit for
+bit against the full-logits route, including the CPU scan's tie and
+non-finite cases. Logs are in `build/qwen4-strict-greedy/runs/three-*.log`
+and `build/qwen4-strict-greedy/direct.5V0mBqXt/`.

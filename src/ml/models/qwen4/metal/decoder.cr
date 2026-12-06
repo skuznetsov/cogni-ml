@@ -252,16 +252,33 @@ require "./mtp/draft"
       end
 
       def advance(token : Int32, *, logits : Bool = true) : Array(Float32)?
+        advance_token(token) do
+          if graph = @graph
+            advance_graph(graph, [token], logits)
+          else
+            evaluate(token, logits)
+          end
+        end
+      end
+
+      def advance_greedy(token : Int32) : Int32
+        advance_token(token) do
+          if graph = @graph
+            advance_graph(graph, [token], true, copy_logits: false)
+            graph.current_greedy_id
+          else
+            self.class.greedy(evaluate(token, true).not_nil!)
+          end
+        end
+      end
+
+      private def advance_token(token : Int32, & : -> T) : T forall T
         raise IO::Error.new("Qwen4 session failed during an earlier token") if @failed
         raise ArgumentError.new("Qwen4 context is full") if @position >= @context
         raise ArgumentError.new("Qwen4 token ID is outside the vocabulary") unless token.in?(0...@vocab_size)
 
         begin
-          result = if graph = @graph
-                     advance_graph(graph, [token], logits)
-                   else
-                     evaluate(token, logits)
-                   end
+          result = yield
           @position += 1
           result
         rescue ex
@@ -453,9 +470,10 @@ require "./mtp/draft"
 
       private def advance_graph(graph : Graph, tokens : Indexable(Int32), logits : Bool, *,
                                 capture : Bool = false, greedy : Bool = false, verify : Bool = false,
-                                packed_ple : Bytes? = nil) : Array(Float32)?
+                                packed_ple : Bytes? = nil, copy_logits : Bool = true) : Array(Float32)?
         embeddings, ple_embeddings = graph_inputs(tokens, packed_ple)
-        graph.advance(embeddings, ple_embeddings, @position, logits, capture: capture, greedy: greedy, verify: verify)
+        graph.advance(embeddings, ple_embeddings, @position, logits, capture: capture, greedy: greedy,
+          verify: verify, copy_logits: copy_logits)
       end
 
       private def graph_inputs(tokens : Indexable(Int32), packed_ple : Bytes?)

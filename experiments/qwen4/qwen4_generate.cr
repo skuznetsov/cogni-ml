@@ -145,12 +145,11 @@ require "../../src/ml/metal/process_lease"
             if path = save_session
               decoder.save_session(path)
             end
-            logits = logits.not_nil!
+            best = Qwen4Decoder.greedy(logits.not_nil!)
             tokens.times do |step|
-              best = ML::GGUF::Qwen4::Metal::Decoder.greedy(logits)
               break unless emit.call(best)
               break if step + 1 == tokens
-              logits = decoder.advance(best).not_nil!
+              best = decoder.advance_greedy(best)
             end
           end
           STDOUT.puts
