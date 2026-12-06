@@ -434,8 +434,9 @@ require "./strict_argmax"
           @weights.encode do |encoder|
             state_only_tail = @fast_prefill && slots >= BatchProjection::FAST_PREFILL_MIN_TOKENS &&
                               !logits && !capture && !greedy
+            last_row_only = @fast_prefill && slots == MAX_FAST_PREFILL_BATCH && logits && !capture && !greedy && !verify
             encode_resident(encoder, position, slots, logits, greedy: greedy, verify: verify,
-              state_only_tail: state_only_tail)
+              state_only_tail: state_only_tail, last_row_only: last_row_only)
             reduce_logits.try &.encode(encoder, @logits)
           end
         end
@@ -536,10 +537,12 @@ require "./strict_argmax"
       end
 
       private def encode_resident(encoder : ML::Metal::ComputeEncoder, position : Int32, slots : Int32,
-                                  logits : Bool, *, greedy : Bool, verify : Bool, state_only_tail : Bool = false) : Nil
+                                  logits : Bool, *, greedy : Bool, verify : Bool, state_only_tail : Bool = false,
+                                  last_row_only : Bool = false) : Nil
         @layers.each_with_index do |layer, index|
+          last_layer = index == @layers.size - 1
           encode_layer(encoder, layer, index, position, slots, nil, verify: verify,
-            state_only: state_only_tail && index == @layers.size - 1)
+            state_only: state_only_tail && last_layer, last_row_only: last_row_only && last_layer)
         end
         if greedy
           encode_greedy_head(encoder, slots)
@@ -573,7 +576,8 @@ require "./strict_argmax"
 
       private def encode_layer(encoder : ML::Metal::ComputeEncoder, layer : Layer,
                                index : Int32, position : Int32, slots : Int32,
-                               staging : ExpertStaging?, *, verify : Bool = false, state_only : Bool = false) : Nil
+                               staging : ExpertStaging?, *, verify : Bool = false, state_only : Bool = false,
+                               last_row_only : Bool = false) : Nil
         weights = LayerWeights.new(@weights, encoder, "blk.#{index}.")
         streams, temporary = layer_views(index)
         if index == @ple_layer
@@ -615,8 +619,15 @@ require "./strict_argmax"
           bound = @resident_moe[index] ||= @weights.moe.bind_weights(@weights.gguf, index) do |info|
             @weights.tensor_view(info)
           end
-          @weights.moe.encode(encoder, bound, mixed, @block, @scratch, slots)
-          combine(encoder, temporary, streams, slots)
+          @weights.moe.encode(encoder, bound, mixed, @block, @scratch, slots, last_row_only: last_row_only)
+          if last_row_only
+            slot = slots - 1
+            channels = @width * @streams
+            @mixing.encode_combine(encoder, row(temporary, slot, channels), row(@block, slot, @width),
+              row(inject, slot, @streams), row(streams, slot, channels), 1)
+          else
+            combine(encoder, temporary, streams, slots)
+          end
         end
       end
 

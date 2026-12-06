@@ -4335,3 +4335,32 @@ with a median paired saving of 1.26 ms. All 16 runs matched the full
 logit digest and four continuation IDs. GPU time drifted from roughly
 2.05 to 2.43 seconds across the panel, and wall time improved in four of
 eight pairs. This establishes a host-side saving.
+
+### Run only the final row's routed experts for W2048 output
+
+When a resident fast-prefill chunk of 2,048 tokens requests logits for
+its final row, the last layer executes routed MoE only for that row's
+experts. Attention, recurrent state and PLE still process the entire
+chunk. The route planner retains each selected expert's complete route
+list to preserve its tile shape, arithmetic and route order. The last
+MoE and mHC combines write only the row consumed by the output head.
+The path is disabled while capturing streams for MTP, during
+verification, and for windowed weights.
+
+On M2 Max with UD-IQ4_XS, a warmed same-binary Release panel on
+Crystal W2048 improved median complete prefill from 999.9 to 1,008.0
+tokens/s (2.0483 to 2.0317 s). All four pairs improved, with a median
+paired wall saving of 16.7 ms. All eight runs matched the full-logit
+digest and four continuation IDs (`final-route-ab.log`). This panel was
+measured before adding the guard for an empty expert grid.
+
+Metal API and GPU validation covered a second W2048 prompt from the NIAH
+fixture and a Crystal run that starts with the optimized W2048 prefix,
+then crosses the sparse QSA boundary at a total of 4,097 prompt tokens.
+Both reproduced the reference full-logit digest and four continuation
+IDs. The focused specs also check that the earlier output rows remain
+untouched and that NaN routing produces a valid empty tile. The Qwen4
+and dequantization suites reported 70 passing examples and two optional
+libggml comparisons pending. Logs are under
+`build/qwen4-pp-split-gate/` (`final-route-holdout.log`,
+`final-route-validation.log` and `final-route-specs.log`).

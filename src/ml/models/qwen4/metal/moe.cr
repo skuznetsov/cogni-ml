@@ -136,7 +136,10 @@ require "./batch_projection"
       def encode(encoder : ML::Metal::ComputeEncoder, weights : Weights, input : View,
                  output : View, workspace : View, tokens : Int32, *, compact_route : Route? = nil,
                  compact_experts : Int32 = 0, compact_groups : View? = nil,
-                 compact_group_count : Int32 = 0) : Nil
+                 compact_group_count : Int32 = 0, last_row_only : Bool = false) : Nil
+        if last_row_only && (tokens != MMA_DOWN_M64_TOKENS || !mma_prefill?(tokens) || compact_route)
+          raise ArgumentError.new("Qwen4 last-row MoE requires resident W2048 MMA")
+        end
         compact_count = 0
         if compact_route
           if compact_experts == 0 && tokens == 1
@@ -233,7 +236,8 @@ require "./batch_projection"
           gate_pipeline, gate_columns, gate_threads = mma_gate_layout
           down_pipeline, down_columns, down_threads = mma_down_layout
           routes = tokens * @top_k
-          encode_mma_route_tiles(encoder, ids, groups_view, grid_view, routes, gate_columns, down_columns)
+          encode_mma_route_tiles(encoder, ids, groups_view, grid_view, routes, gate_columns, down_columns,
+            last_row_only ? @top_k : 0)
           down_m64 = mma_down_m64_pipeline(tokens, down_threads)
           if down_m64
             encode_mma_repack_down(encoder, groups_view, grid_view, routes, down_columns)
@@ -285,7 +289,18 @@ require "./batch_projection"
         end
         encode_dense(encoder, @shared_type, weights.shared_down, shared_gate, shared_down, @shared, @hidden, tokens)
 
-        encode_combine(encoder, down, probabilities, shared_down, shared_logit, output, tokens)
+        if last_row_only
+          slot = (tokens - 1).to_i64
+          row_bytes = @hidden * sizeof(Float32)
+          down = View.new(down.buffer, down.offset + slot * @top_k * row_bytes)
+          probabilities = View.new(probabilities.buffer, probabilities.offset + slot * @top_k * sizeof(Float32))
+          shared_down = View.new(shared_down.buffer, shared_down.offset + slot * row_bytes)
+          shared_logit = View.new(shared_logit.buffer, shared_logit.offset + slot * sizeof(Float32))
+          output = View.new(output.buffer, output.offset + slot * row_bytes)
+          encode_combine(encoder, down, probabilities, shared_down, shared_logit, output, 1)
+        else
+          encode_combine(encoder, down, probabilities, shared_down, shared_logit, output, tokens)
+        end
       end
 
       def encode_router(encoder : ML::Metal::ComputeEncoder, router : View, input : View,
@@ -337,7 +352,7 @@ require "./batch_projection"
         nil
       end
 
-      private def encode_mma_route_tiles(encoder, ids, groups, grid, routes, gate_columns : Int32, down_columns : Int32)
+      private def encode_mma_route_tiles(encoder, ids, groups, grid, routes, gate_columns : Int32, down_columns : Int32, tail_routes : Int32)
         id_bytes = routes.to_i64 * sizeof(UInt32)
         counts_offset = grid.offset + 2 * MMA_GRID_BYTES
         ids.validate!(id_bytes, "wide route IDs")
@@ -356,7 +371,8 @@ require "./batch_projection"
         encoder.set_buffer(ids.buffer, 0, offset: ids.offset, length: id_bytes)
         encoder.set_buffer(grid.buffer, 1, ML::Metal::BufferAccess::Write,
           offset: counts_offset, length: MMA_ROUTE_COUNT_BYTES)
-        encoder.set_value(routes.to_u32, 2)
+        counts_params = StaticArray[routes.to_u32, tail_routes.to_u32]
+        encoder.set_bytes(counts_params.to_unsafe.as(Void*), sizeof(StaticArray(UInt32, 2)), 2)
         encoder.dispatch_threadgroups(shape, threads)
 
         encoder.set_pipeline(emit)

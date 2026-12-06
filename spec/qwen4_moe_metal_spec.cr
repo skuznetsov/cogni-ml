@@ -320,6 +320,29 @@ require "../src/ml/metal/process_lease"
             end
             Math.sqrt(error / reference).should be < 0.003
           end
+          if wide_tokens == 2048
+            wide_words = Slice.new(wide_output.contents.as(UInt32*), wide_tokens * hidden + 2)
+            sentinel = (-12345.0_f32).unsafe_as(UInt32)
+            wide_words.fill(sentinel)
+            qwen4_moe_encode do |encoder|
+              fast_moe.encode(encoder, weights, Qwen4Moe::View.new(wide_input), Qwen4Moe::View.new(wide_output, 4_i64),
+                Qwen4Moe::View.new(wide_workspace, 4_i64), wide_tokens, last_row_only: true)
+            end
+            final_offset = 1 + (wide_tokens - 1) * hidden
+            wide_words[0, final_offset].all? { |word| word == sentinel }.should be_true
+            hidden.times do |channel|
+              wide_words[final_offset + channel].should eq(wide_actual[final_offset + channel].unsafe_as(UInt32))
+            end
+            wide_words.last.should eq(sentinel)
+            workspace_words[0].should eq(0xdeadbeef_u32)
+            workspace_words[last_word].should eq(0xdeadbeef_u32)
+            wide_input.contents.as(Float32*)[(wide_tokens - 1) * hidden] = Float32::NAN
+            qwen4_moe_encode do |encoder|
+              fast_moe.encode(encoder, weights, Qwen4Moe::View.new(wide_input), Qwen4Moe::View.new(wide_output, 4_i64),
+                Qwen4Moe::View.new(wide_workspace, 4_i64), wide_tokens, last_row_only: true)
+            end
+            wide_output.read(wide_tokens * hidden + 2)[final_offset, hidden].all?(&.nan?).should be_true
+          end
         end
 
         # Compact in router rank order and retain the probabilities from the

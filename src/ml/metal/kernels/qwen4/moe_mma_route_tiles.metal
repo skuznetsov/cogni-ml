@@ -20,10 +20,23 @@ static inline uint route_tile_count(uint count) {
 kernel void qwen4_moe_mma_count_routes(
     device const uint* ids [[buffer(0)]],
     device packed_uint4* counts [[buffer(1)]],
-    constant uint& routes [[buffer(2)]],
+    constant uint2& params [[buffer(2)]],
     uint expert [[threadgroup_position_in_grid]],
     uint simd [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
+    const uint routes = params.x;
+    const uint tail_routes = params.y;
+    if (tail_routes != 0u) {
+        // Keep the original tiling for every expert used by the last token.
+        bool keep = false;
+        for (uint route = routes - tail_routes; route < routes; ++route) {
+            keep |= ids[route] == expert;
+        }
+        if (!keep) {
+            if (simd == 0u && lane == 0u) counts[expert] = packed_uint4(0u, 0u, 0u, 0u);
+            return;
+        }
+    }
     threadgroup uint segment_counts[ROUTE_SEGMENTS];
     const uint segment_size = route_segment_size(routes);
     const uint begin = simd * segment_size;
@@ -69,11 +82,13 @@ kernel void qwen4_moe_mma_emit_route_tiles(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint prefix = tile_prefix[0] + tile_prefix[1] + tile_prefix[2] + tile_prefix[3];
     if (expert == 0u && tid == 0u) {
+        // Non-finite router logits may leave no valid routes.
+        if (prefix == 0u) descriptors[0] = descriptors[1] = 0u;
         dispatches[0] = params.y;
-        dispatches[1] = prefix;
+        dispatches[1] = max(prefix, 1u);
         dispatches[2] = 1u;
         dispatches[3] = params.z;
-        dispatches[4] = prefix;
+        dispatches[4] = max(prefix, 1u);
         dispatches[5] = 1u;
     }
     if (expert_segments[simd] == 0u) return;
