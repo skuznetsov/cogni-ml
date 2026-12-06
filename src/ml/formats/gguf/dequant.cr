@@ -86,9 +86,18 @@ module ML::GGUF::Dequant
   # Block layout: [d:f16][qs:u8[16]]. Low nibbles encode elements 0..15,
   # high nibbles encode elements 16..31, matching llama.cpp dequantize_row_iq4_nl.
   def self.dequantize_iq4_nl(data : Bytes, n : Int32) : Array(Float32)
+    result = Array(Float32).new(n, 0.0_f32)
+    dequantize_iq4_nl_into(data, Slice.new(result.to_unsafe, n))
+    result
+  end
+
+  def self.dequantize_iq4_nl_into(data : Bytes, result : Slice(Float32)) : Nil
+    raise ArgumentError.new("IQ4_NL output slice is read-only") if result.read_only?
+
+    n = result.size
+    output = result.to_unsafe
     block_size = 18
     nb = (n + QK4_NL - 1) // QK4_NL
-    result = Array(Float32).new(n, 0.0_f32)
 
     nb.times do |i|
       off = i * block_size
@@ -98,18 +107,16 @@ module ML::GGUF::Dequant
       first_count = Math.min(QK4_NL // 2, n - base)
       first_count.times do |j|
         q = qs_ptr[j] & 0x0F
-        result[base + j] = d * IQ4_NL_VALUES[q].to_f32
+        output[base + j] = d * IQ4_NL_VALUES[q].to_f32
       end
 
       second_base = base + QK4_NL // 2
       second_count = Math.min(QK4_NL // 2, n - second_base)
       second_count.times do |j|
         q = qs_ptr[j] >> 4
-        result[second_base + j] = d * IQ4_NL_VALUES[q].to_f32
+        output[second_base + j] = d * IQ4_NL_VALUES[q].to_f32
       end
     end
-
-    result
   end
 
   # IQ4_XS: 4.25 bits per weight, QK_K=256 block, 136 bytes/block.
@@ -200,8 +207,17 @@ module ML::GGUF::Dequant
   # Q5_K: 5.5 bits per weight, QK_K=256 block, 176 bytes/block
   # Block layout: [d:f16][dmin:f16][scales:12B][qh:32B][qs:128B]
   def self.dequantize_q5_k(data : Bytes, n : Int32) : Array(Float32)
-    nb = n // QK_K
     result = Array(Float32).new(n, 0.0_f32)
+    dequantize_q5_k_into(data, Slice.new(result.to_unsafe, n))
+    result
+  end
+
+  def self.dequantize_q5_k_into(data : Bytes, result : Slice(Float32)) : Nil
+    raise ArgumentError.new("Q5_K output slice is read-only") if result.read_only?
+
+    n = result.size
+    output = result.to_unsafe
+    nb = n // QK_K
     block_size = 176 # 2+2+12+32+128
     yi = 0
 
@@ -228,13 +244,13 @@ module ML::GGUF::Dequant
         32.times do |l|
           q_low = ql_ptr[l] & 0x0F
           q_high = (qh_ptr[l] & u1) != 0 ? 16 : 0
-          result[yi] = d1 * (q_low + q_high) - m1
+          output[yi] = d1 * (q_low + q_high) - m1
           yi += 1
         end
         32.times do |l|
           q_low = (ql_ptr[l] >> 4) & 0x0F
           q_high = (qh_ptr[l] & u2) != 0 ? 16 : 0
-          result[yi] = d2 * (q_low + q_high) - m2
+          output[yi] = d2 * (q_low + q_high) - m2
           yi += 1
         end
 
@@ -244,8 +260,6 @@ module ML::GGUF::Dequant
         u2 = u2 << 2
       end
     end
-
-    result
   end
 
   # Q6_K: 6.5625 bits per weight, QK_K=256 block, 210 bytes/block

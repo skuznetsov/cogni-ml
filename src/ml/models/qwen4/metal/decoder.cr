@@ -471,16 +471,25 @@ require "./mtp/draft"
       private def advance_graph(graph : Graph, tokens : Indexable(Int32), logits : Bool, *,
                                 capture : Bool = false, greedy : Bool = false, verify : Bool = false,
                                 packed_ple : Bytes? = nil) : Array(Float32)?
+        if @fast_prefill && !greedy && !verify && tokens.size == Graph::MAX_FAST_PREFILL_BATCH &&
+           @weights.tensor("token_embd.weight").type.q5_k?
+          return graph.advance_wide_prefill(tokens, packed_ple_inputs(tokens, packed_ple), @position, logits, capture: capture)
+        end
         embeddings, ple_embeddings = graph_inputs(tokens, packed_ple)
         graph.advance(embeddings, ple_embeddings, @position, logits, capture: capture, greedy: greedy,
           verify: verify)
       end
 
+      private def packed_ple_inputs(tokens : Indexable(Int32), packed_ple : Bytes?) : Bytes
+        return packed_ple[0, tokens.size * @ple_token_bytes] if packed_ple
+
+        data = @ple_bytes[0, tokens.size * @ple_token_bytes]
+        @previous, @previous_previous = @checkpoint.gather_ple(tokens, data, @previous, @previous_previous)
+        data
+      end
+
       private def graph_inputs(tokens : Indexable(Int32), packed_ple : Bytes?)
-        data = packed_ple || @ple_bytes[0, tokens.size * @ple_token_bytes]
-        unless packed_ple
-          @previous, @previous_previous = @checkpoint.gather_ple(tokens, data, @previous, @previous_previous)
-        end
+        data = packed_ple_inputs(tokens, packed_ple)
         mapped_embeddings = @fast_prefill && tokens.size == Graph::MAX_FAST_PREFILL_BATCH
         embeddings = tokens.map { |token| @weights.row("token_embd.weight", token, mapped: mapped_embeddings) }
         ple_embeddings = Array(Array(Float32)).new(tokens.size) do |index|

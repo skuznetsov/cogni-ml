@@ -384,7 +384,26 @@ require "./strict_argmax"
         end
         @captured_rows = 0
         write_inputs(embeddings, ple_embeddings, slots)
+        advance_prepared(position, slots, logits, capture, greedy, verify, copy_logits, reduce_logits)
+      end
 
+      def advance_wide_prefill(tokens : Indexable(Int32), packed_ple : Bytes, position : Int32,
+                               logits : Bool, *, capture : Bool = false) : Array(Float32)?
+        raise IO::Error.new("Qwen4 Metal graph is closed") if @closed
+        slots = tokens.size
+        ple_bytes = @ple_elements // TensorType::IQ4_NL.block_elements * TensorType::IQ4_NL.block_bytes
+        unless @fast_prefill && !@staging && slots == MAX_FAST_PREFILL_BATCH && slots <= @prefill_batch &&
+               packed_ple.size == slots * ple_bytes && (!capture || @greedy_head)
+          raise ArgumentError.new("Invalid Qwen4 wide prefill inputs")
+        end
+        @captured_rows = 0
+        write_wide_prefill_inputs(tokens, packed_ple, ple_bytes)
+        advance_prepared(position, slots, logits, capture, false, false, true, nil)
+      end
+
+      private def advance_prepared(position : Int32, slots : Int32, logits : Bool, capture : Bool,
+                                   greedy : Bool, verify : Bool, copy_logits : Bool,
+                                   reduce_logits : StrictArgmax?) : Array(Float32)?
         if staging = @staging
           @layers.each_with_index do |layer, index|
             @weights.encode { |encoder| encode_layer(encoder, layer, index, position, slots, staging) }
@@ -450,6 +469,48 @@ require "./strict_argmax"
           @streams.times { |stream| (destination + stream * @width).copy_from(embedding.to_unsafe, @width) }
           ple_destination = @activation.ple.buffer.contents.as(Float32*) + slot * @ple_elements
           ple_destination.copy_from(ple_embeddings[slot].to_unsafe, @ple_elements)
+        end
+      end
+
+      private WIDE_PREFILL_INPUT_WORKERS = 4
+
+      private def write_wide_prefill_inputs(tokens : Indexable(Int32), packed_ple : Bytes, ple_bytes : Int32) : Nil
+        primary = @activation.primary.buffer.contents.as(Float32*)
+        ple = @activation.ple.buffer.contents.as(Float32*)
+        rows_per_worker = tokens.size // WIDE_PREFILL_INPUT_WORKERS
+        workers = Array(Fiber::ExecutionContext::Isolated).new(WIDE_PREFILL_INPUT_WORKERS - 1)
+        failure = nil.as(Exception?)
+        begin
+          (1...WIDE_PREFILL_INPUT_WORKERS).each do |worker_index|
+            start = tokens.size * worker_index // WIDE_PREFILL_INPUT_WORKERS
+            finish = tokens.size * (worker_index + 1) // WIDE_PREFILL_INPUT_WORKERS
+            workers << Fiber::ExecutionContext::Isolated.new("qwen4-wide-prefill-input") do
+              write_wide_prefill_rows(tokens, packed_ple, ple_bytes, primary, ple, start, finish - start)
+            end
+          end
+          write_wide_prefill_rows(tokens, packed_ple, ple_bytes, primary, ple, 0, rows_per_worker)
+        ensure
+          # Every worker owns disjoint token rows. Join before Metal submission,
+          # including on failure, so no worker can outlive these shared buffers.
+          workers.each do |worker|
+            begin
+              worker.wait
+            rescue ex
+              failure ||= ex
+            end
+          end
+        end
+        raise failure if failure
+      end
+
+      private def write_wide_prefill_rows(tokens : Indexable(Int32), packed_ple : Bytes, ple_bytes : Int32,
+                                          primary : Float32*, ple : Float32*, start : Int32, count : Int32) : Nil
+        (start...(start + count)).each do |slot|
+          destination = primary + slot * @streams * @width
+          @weights.write_mapped_embedding(tokens[slot], Slice.new(destination, @width))
+          (1...@streams).each { |stream| (destination + stream * @width).copy_from(destination, @width) }
+          packed = packed_ple[slot * ple_bytes, ple_bytes]
+          Dequant.dequantize_iq4_nl_into(packed, Slice.new(ple + slot * @ple_elements, @ple_elements))
         end
       end
 

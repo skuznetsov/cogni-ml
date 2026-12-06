@@ -109,15 +109,32 @@ require "./batch_projection"
         row_bytes = width // info.type.block_elements * info.type.block_bytes
         row_offset = index.to_i64 * row_bytes
         packed = if mapped
-                   # Tensor storage was validated when the read-only backbone was mapped.
-                   start = @gguf.data_offset + info.offset.to_i64 + row_offset
-                   Bytes.new(@base + start, row_bytes, read_only: true)
+                   mapped_row(info, row_offset, row_bytes)
                  else
                    data = Bytes.new(row_bytes)
                    @gguf.read_tensor_range(info, row_offset, data)
                    data
                  end
         Dequant.dequantize(packed, info.type, width)
+      end
+
+      def write_mapped_embedding(index : Int32, destination : Slice(Float32)) : Nil
+        ensure_open!
+        info = tensor("token_embd.weight")
+        unless info.dims.size == 2 && info.type.q5_k? &&
+               info.dims.first == destination.size && destination.size % info.type.block_elements == 0 &&
+               0 <= index < info.dims[1]
+          raise ArgumentError.new("Invalid Qwen4 mapped embedding row")
+        end
+        row_bytes = destination.size // info.type.block_elements * info.type.block_bytes
+        packed = mapped_row(info, index.to_i64 * row_bytes, row_bytes)
+        Dequant.dequantize_q5_k_into(packed, destination)
+      end
+
+      private def mapped_row(info : TensorInfo, offset : Int64, bytes : Int32) : Bytes
+        # Tensor storage was validated when the read-only backbone was mapped.
+        start = @gguf.data_offset + info.offset.to_i64 + offset
+        Bytes.new(@base + start, bytes, read_only: true)
       end
 
       def project(name : String, x : Array(Float32)) : Array(Float32)

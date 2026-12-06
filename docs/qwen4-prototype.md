@@ -4286,3 +4286,35 @@ GPU validation (`mapped-embed-validation.log`). The 66 Qwen4 specs passed
 with both validators (`mapped-embed-specs.log`), including mapped row reads
 at a nonzero tensor offset and rejection of reads past the tensor or after
 the mapping closes.
+
+### Parallel W2048 input preparation
+
+The resident fast-prefill path decodes mapped Q5_K token embeddings and
+packed IQ4_NL PLE into the existing shared Metal buffers. Four CPU workers
+each own a disjoint range of token rows, including the replicated embedding
+streams. All workers finish before submission, including on errors. The
+existing path covers narrower batches and other embedding formats, and PLE
+gathering retains its mmap, positional-read and read-ahead behavior.
+
+On the warmed Crystal W2048 fixture, a same-binary Release panel with eight
+adjacent pairs reduced median unpacking and placement from 11.09 to
+1.78 ms (8/8 pairs). Median time outside the GPU decreased from 16.38 to
+8.29 ms (8/8). Complete prefill moved from 990.15 to 993.07 tokens/s
+(5/8 pairs, 3.20 ms median paired wall saving). GPU variation was larger
+than the host gain in some pairs. The production panel stayed below
+1,000 tokens/s. All 16 runs matched the full-logit digest and four
+continuation IDs. See `build/qwen4-pp-split-gate/direct-input-prod-ab.log`.
+
+Metal API and GPU validation reproduced the previous full-logit digests
+and continuation IDs at 2,048, 4,097 and 6,145 prompt tokens. Native MTP
+with capture enabled reproduced all four output IDs on the 2,048-token
+fixture. The Qwen4 and dequantization specs ran with both validators:
+70 passed and two optional libggml comparisons were pending. See
+`direct-input-prod-validation.log`, `direct-input-prod-mtp.log` and
+`direct-input-prod-specs.log` in the same directory.
+
+An isolated warm PLE gather probe recorded the Boehm collection count
+around each call. Of 40 repeats, 34 without a collection took 2.37 ms
+median and six with a collection took 3.58 ms. The initial gather took
+8.16 ms without a collection. This measures warm allocation overhead
+separately from the first access in that process (`ple-gc-probe.log`).
