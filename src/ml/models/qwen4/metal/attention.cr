@@ -80,7 +80,9 @@ require "../../../core/buffer"
       @cache : ML::MetalBuffer
       @key_offset : Int64
       @value_offset : Int64
-      @index_key_offset : Int64
+      @raw_index_tail_offset : Int64
+      @raw_index_tail_slots : Int32
+      @raw_index_history_floor = 0
       @pooled_key_offset : Int64
       @cache_bytes : Int64
       @positions : Array(Int32)
@@ -111,9 +113,12 @@ require "../../../core/buffer"
         key_bytes = @kv_row_bytes * @capacity
         @value_offset = key_bytes
         value_bytes = key_bytes
-        @index_key_offset = checked_add(@value_offset, value_bytes, "Qwen4 index cache")
-        index_bytes = checked_bytes(@capacity, @config.index_head_dim, "Qwen4 raw index cache")
-        @pooled_key_offset = checked_add(@index_key_offset, index_bytes, "Qwen4 pooled index cache")
+        @raw_index_tail_offset = checked_add(@value_offset, value_bytes, "Qwen4 index cache")
+        # Two groups retain all members of any partial pool exposed by a
+        # one- or two-row verification rollback, including at ring wrap.
+        @raw_index_tail_slots = Math.min(@capacity, 2 * @config.compress_ratio)
+        tail_bytes = checked_bytes(@raw_index_tail_slots, @config.index_head_dim, "Qwen4 raw index tail")
+        @pooled_key_offset = checked_add(@raw_index_tail_offset, tail_bytes, "Qwen4 pooled index cache")
         pooled_bytes = checked_bytes(@pool_capacity, @config.index_head_dim, "Qwen4 pooled index cache")
         @cache_bytes = checked_add(@pooled_key_offset, pooled_bytes, "Qwen4 attention cache")
         if @cache_bytes > MAX_CACHE_BYTES
@@ -168,7 +173,12 @@ require "../../../core/buffer"
         unless @count >= 2 && @last_position == position
           raise IO::Error.new("Invalid Qwen4 attention verification position")
         end
-        @count -= 1
+        retained = @count - 1
+        partial_start = retained - retained % @config.compress_ratio
+        if retained != partial_start && partial_start < @raw_index_history_floor
+          raise IO::Error.new("Qwen4 attention rollback exceeds retained raw index history")
+        end
+        @count = retained
         @positions[@count] = -1
         @last_position = @positions[@count - 1]
         # A rejected row's completed pool is outside the new count.
@@ -224,19 +234,8 @@ require "../../../core/buffer"
                           0
                         end
         if prepared_rows > 0
-          encode_prepare(encoder, layout_views, q_norm, k_norm, index_q_norm, position, prepared_rows, false,
-            prepare_query: !output.nil?)
-          prepared_rows.times do |row|
-            @positions[@count + row] = position + row
-          end
-          first_pool = @count // @config.compress_ratio
-          pool_count = (@count + prepared_rows) // @config.compress_ratio - first_pool
-          if pool_count > 1
-            encode_pools_batch(encoder, index_k_norm, first_pool, pool_count, position)
-          elsif pool_count == 1
-            first_slot = first_pool * @config.compress_ratio
-            encode_pool(encoder, layout_views, index_k_norm, first_pool, first_slot, @positions[first_slot])
-          end
+          encode_cache_rows(encoder, layout_views, q_norm, k_norm, index_q_norm, index_k_norm,
+            position, prepared_rows, prepare_query: !output.nil?)
           if output
             scratch = View.new(workspace.buffer, workspace.offset + layout.dense_scratch)
             if mma_prefill?(tokens)
@@ -296,9 +295,7 @@ require "../../../core/buffer"
         new_count = @count + 1
         pool_count = new_count // @config.compress_ratio
         sparse = pool_count > @top_pool_count
-        encode_prepare(encoder, layout_views, q_norm, k_norm, index_q_norm, position, 1, sparse)
-        @positions[@count] = position
-        encode_completed_pool(encoder, layout_views, index_k_norm, new_count)
+        encode_cache_rows(encoder, layout_views, q_norm, k_norm, index_q_norm, index_k_norm, position, 1, sparse)
 
         selected_count = if sparse
                            @config.indexer_top_k + new_count - pool_count * @config.compress_ratio
@@ -314,13 +311,28 @@ require "../../../core/buffer"
         @last_position = position
       end
 
-      private def encode_completed_pool(encoder : ML::Metal::ComputeEncoder, views, index_k_norm : View,
-                                        count : Int32) : Nil
-        if count % @config.compress_ratio == 0
-          first = count - @config.compress_ratio
-          pool = count // @config.compress_ratio - 1
-          encode_pool(encoder, views, index_k_norm, pool, first, @positions[first])
+      private def encode_cache_rows(encoder : ML::Metal::ComputeEncoder, views, q_norm : View,
+                                    k_norm : View, index_q_norm : View, index_k_norm : View,
+                                    position : Int32, rows : Int32, prepare_index_query : Bool = false,
+                                    *, prepare_query : Bool = true) : Nil
+        next_count = @count + rows
+        rows.times do |row|
+          @positions[@count + row] = position + row
         end
+        first_pool = @count // @config.compress_ratio
+        pool_count = next_count // @config.compress_ratio - first_pool
+        if rows > 1 && pool_count > 0
+          # Finish pools directly from the projected batch and old tail before
+          # prepare overwrites the tail with the newest rows.
+          encode_pools_batch(encoder, views[:raw_index_key], index_k_norm, first_pool, pool_count, position)
+        end
+        encode_prepare(encoder, views, q_norm, k_norm, index_q_norm, position, rows, prepare_index_query,
+          prepare_query: prepare_query)
+        if rows == 1 && pool_count > 0
+          first_slot = first_pool * @config.compress_ratio
+          encode_pool(encoder, views, index_k_norm, first_pool, first_slot, @positions[first_slot])
+        end
+        @raw_index_history_floor = Math.max(@raw_index_history_floor, next_count - @raw_index_tail_slots)
       end
 
       private def mma_prefill?(tokens : Int32) : Bool
@@ -472,7 +484,7 @@ require "../../../core/buffer"
         encoder.set_buffer(views[:index_query].buffer, 10, ML::Metal::BufferAccess::Write, offset: views[:index_query].offset)
         encoder.set_buffer(@cache, 11, ML::Metal::BufferAccess::Write, offset: @key_offset + @kv_row_bytes * @count)
         encoder.set_buffer(@cache, 12, ML::Metal::BufferAccess::Write, offset: @value_offset + @kv_row_bytes * @count)
-        encoder.set_buffer(@cache, 13, ML::Metal::BufferAccess::Write, offset: @index_key_offset + @count.to_i64 * @config.index_head_dim * sizeof(Float32))
+        encoder.set_buffer(@cache, 13, ML::Metal::BufferAccess::Write, offset: @raw_index_tail_offset)
         query_heads = prepare_query ? @config.n_head : 0
         encoder.set_value(query_heads.to_u32, 14)
         encoder.set_value(@config.n_head_kv.to_u32, 15)
@@ -485,6 +497,9 @@ require "../../../core/buffer"
         encoder.set_value(@config.rope_freq_base, 21)
         encoder.set_value(@config.rms_eps, 22)
         encoder.set_value(@kv_width.to_u32, 23)
+        encoder.set_value(@count.to_u32, 24)
+        encoder.set_value(@raw_index_tail_slots.to_u32, 25)
+        encoder.set_value(Math.max(0, tokens - @raw_index_tail_slots).to_u32, 26)
         count = query_heads + @config.n_head_kv + index_heads + @kv_width + @config.index_head_dim
         encoder.dispatch_threadgroups({(count - 1) // SCALAR_THREADS + 1, tokens, 1}, {SCALAR_THREADS, 1, 1})
       end
@@ -498,11 +513,12 @@ require "../../../core/buffer"
         first_position : Int32,
       ) : Nil
         encoder.set_pipeline(pipeline("qwen4_qsa_pool_mean"))
-        encoder.set_buffer(@cache, 0, offset: @index_key_offset)
+        encoder.set_buffer(@cache, 0, offset: @raw_index_tail_offset)
         encoder.set_buffer(views[:pool_mean].buffer, 1, ML::Metal::BufferAccess::Write, offset: views[:pool_mean].offset)
-        encoder.set_value(first_slot.to_u32, 2)
+        encoder.set_value((first_slot % @raw_index_tail_slots).to_u32, 2)
         encoder.set_value(@config.index_head_dim.to_u32, 3)
         encoder.set_value(@config.compress_ratio.to_u32, 4)
+        encoder.set_value(@raw_index_tail_slots.to_u32, 5)
         encoder.dispatch_1d(@config.index_head_dim, SCALAR_THREADS)
 
         pooled_offset = @pooled_key_offset + pool_index.to_i64 * @config.index_head_dim * sizeof(Float32)
@@ -518,12 +534,12 @@ require "../../../core/buffer"
         encoder.dispatch_1d(1, 1)
       end
 
-      private def encode_pools_batch(encoder : ML::Metal::ComputeEncoder, index_k_norm : View,
+      private def encode_pools_batch(encoder : ML::Metal::ComputeEncoder, raw_index_key : View, index_k_norm : View,
                                      first_pool : Int32, pool_count : Int32, position : Int32) : Nil
         first_slot = first_pool * @config.compress_ratio
         pooled_offset = @pooled_key_offset + first_pool.to_i64 * @config.index_head_dim * sizeof(Float32)
         encoder.set_pipeline(pipeline("qwen4_qsa_pool_batch"))
-        encoder.set_buffer(@cache, 0, offset: @index_key_offset)
+        encoder.set_buffer(@cache, 0, offset: @raw_index_tail_offset)
         encoder.set_buffer(index_k_norm.buffer, 1, offset: index_k_norm.offset)
         encoder.set_buffer(@cache, 2, ML::Metal::BufferAccess::Write, offset: pooled_offset)
         encoder.set_value(first_slot.to_u32, 3)
@@ -537,6 +553,8 @@ require "../../../core/buffer"
         encoder.set_value(position.to_u32, 10)
         encoder.set_value(@config.rope_freq_base, 11)
         encoder.set_value(@config.rms_eps, 12)
+        encoder.set_buffer(raw_index_key.buffer, 13, offset: raw_index_key.offset)
+        encoder.set_value(@raw_index_tail_slots.to_u32, 14)
         scratch_bytes = (@config.index_head_dim + 1) * sizeof(Float32)
         encoder.set_threadgroup_memory((scratch_bytes + 15) // 16 * 16, 0)
         encoder.dispatch_threadgroups({pool_count, 1, 1}, {SCALAR_THREADS, 1, 1})

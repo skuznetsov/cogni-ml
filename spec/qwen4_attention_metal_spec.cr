@@ -389,7 +389,8 @@ end
     prefix_positions : Array(Int32),
     batch_inputs : Array(Array(Float32)),
     batch_position : Int32,
-    *, rejected_row : Array(Float32)? = nil, cache_only_tail : Int32? = nil, kv_f16 : Bool = false,
+    *, rejected_row : Array(Float32)? = nil, rejection_depth : Int32 = 1,
+    cache_only_tail : Int32? = nil, kv_f16 : Bool = false,
   ) : Tuple(Array(Array(Float32)), Array(Array(Float32)))
     block = Qwen4MetalAttention.new(config, 20, kv_f16: kv_f16)
     buffers = [] of ML::MetalBuffer
@@ -430,9 +431,13 @@ end
 
       if rejected_row
         scalar_input.write(rejected_row)
-        qwen4_attention_metal_step(block, metal_weights, scalar_input, scalar_output,
-          scalar_workspace, batch_position)
-        block.discard_last(batch_position)
+        rejection_depth.times do |row|
+          qwen4_attention_metal_step(block, metal_weights, scalar_input, scalar_output,
+            scalar_workspace, batch_position + row)
+        end
+        rejection_depth.times do |row|
+          block.discard_last(batch_position + rejection_depth - row - 1)
+        end
       end
 
       expected = batch_inputs.each_with_index.map do |input, row|
@@ -540,6 +545,17 @@ end
       _, seeded_past_cutoff = qwen4_attention_run_qsa_batch(config, cpu_weights, metal_weights.not_nil!,
         sparse_prefix + [short_batch.first], sparse_positions + [51], short_batch[1..], 52, cache_only_tail: 2, kv_f16: kv_f16)
       seeded_past_cutoff.should eq(clean[1..])
+      # A cache-only batch longer than the tail ring ends one row before
+      # closing a pool. Reject two rows across the boundary and rebuild it.
+      prefix = prefix_inputs[0, 11] + pool_batch[0, 4]
+      positions = positions[0, 2] + (8..20).to_a
+      clean_expected, ring_clean = qwen4_attention_run_qsa_batch(config, cpu_weights, metal_weights.not_nil!,
+        prefix, positions, short_batch, 21, cache_only_tail: 13, kv_f16: kv_f16)
+      _, ring_replayed = qwen4_attention_run_qsa_batch(config, cpu_weights, metal_weights.not_nil!,
+        prefix, positions, short_batch, 21, rejected_row: rejected_row, rejection_depth: 2,
+        cache_only_tail: 13, kv_f16: kv_f16)
+      qwen4_attention_assert_batch_parity(clean_expected, ring_clean)
+      ring_replayed.should eq(ring_clean)
       true
     ensure
       metal_weights.try &.close

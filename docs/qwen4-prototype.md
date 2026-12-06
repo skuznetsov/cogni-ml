@@ -3445,3 +3445,18 @@ geometry spends more time applying the state and output matrices alone
 than the complete scan takes. See `build/qwen4-wy-gpu/wy-v1.log`,
 `wy-fast.log`, `wy-tiled-1.log`, `wy-tiled-2.log`, `wy-tiled-4.log`, and
 `wy-tiled-8-full.log` in the same directory.
+
+## Long-context QSA
+
+The raw FP32 index projection is retained for the last two compression groups
+per layer. Completed groups keep their normalized FP32 keys. Prefill pools
+read the projected batch directly and read older members of the first pool
+from the raw tail before appending to it. Pool membership follows the cache
+slot and pooled RoPE still uses the first token's original position.
+
+On Qwen4 the raw tail is eight rows per layer, or 40 KiB over ten layers.
+This replaces 1.25 GiB of raw-key capacity at 256 Ki positions. The tail also
+preserves the raw rows needed to rebuild a pool after up to two speculative
+rows are discarded. The Metal attention fixtures exercise FP16 and FP32 KV,
+a batched prefix longer than the tail, and rejection across a pool boundary.
+This change preserves the existing 2,056-position decoder limit.

@@ -37,7 +37,7 @@ kernel void qwen4_qsa_prepare(
     device float *index_query [[buffer(10)]],
     device qwen4_kv_t *key_cache [[buffer(11)]],
     device qwen4_kv_t *value_cache [[buffer(12)]],
-    device float *index_key_cache [[buffer(13)]],
+    device float *raw_index_tail [[buffer(13)]],
     constant uint &n_head [[buffer(14)]],
     constant uint &n_head_kv [[buffer(15)]],
     constant uint &index_n_head [[buffer(16)]],
@@ -48,6 +48,9 @@ kernel void qwen4_qsa_prepare(
     constant float &rope_base [[buffer(21)]],
     constant float &rms_epsilon [[buffer(22)]],
     constant uint &kv_width [[buffer(23)]],
+    constant uint &first_slot [[buffer(24)]],
+    constant uint &index_tail_slots [[buffer(25)]],
+    constant uint &first_tail_row [[buffer(26)]],
     uint2 grid [[thread_position_in_grid]]) {
   uint id = grid.x;
   uint row = grid.y;
@@ -63,7 +66,6 @@ kernel void qwen4_qsa_prepare(
   index_query += row * index_n_head * index_head_dim;
   key_cache += row * kv_width;
   value_cache += row * kv_width;
-  index_key_cache += row * index_head_dim;
 
   uint head_vectors = n_head + n_head_kv + index_n_head;
   uint copy_vectors = kv_width + index_head_dim;
@@ -145,25 +147,27 @@ kernel void qwen4_qsa_prepare(
     uint copy_id = id - head_vectors;
     if (copy_id < kv_width) {
       value_cache[copy_id] = raw_value[copy_id];
-    } else {
+    } else if (row >= first_tail_row) {
       uint index = copy_id - kv_width;
-      index_key_cache[index] = raw_index_key[index];
+      uint tail_row = (first_slot + row) % index_tail_slots;
+      raw_index_tail[tail_row * index_head_dim + index] = raw_index_key[index];
     }
   }
 }
 
 kernel void qwen4_qsa_pool_mean(
-    device const float *index_key_cache [[buffer(0)]],
+    device const float *raw_index_tail [[buffer(0)]],
     device float *mean_key [[buffer(1)]],
     constant uint &first_slot [[buffer(2)]],
     constant uint &index_head_dim [[buffer(3)]],
     constant uint &compress_ratio [[buffer(4)]],
+    constant uint &index_tail_slots [[buffer(5)]],
     uint dim [[thread_position_in_grid]]) {
   if (dim >= index_head_dim) return;
   float sum = 0.0f;
-  uint first = first_slot * index_head_dim + dim;
   for (uint member = 0; member < compress_ratio; ++member) {
-    sum += index_key_cache[first + member * index_head_dim];
+    uint slot = (first_slot + member) % index_tail_slots;
+    sum += raw_index_tail[slot * index_head_dim + dim];
   }
   mean_key[dim] = sum / float(compress_ratio);
 }
@@ -206,7 +210,7 @@ kernel void qwen4_qsa_pool_norm_rope(
 // output pairs are lane-parallel; lane zero keeps the RMS sum in the same
 // serial float order as qwen4_qsa_pool_norm_rope.
 kernel void qwen4_qsa_pool_batch(
-    device const float *index_key_cache [[buffer(0)]],
+    device const float *raw_index_tail [[buffer(0)]],
     device const float *index_k_norm [[buffer(1)]],
     device float *pooled_keys [[buffer(2)]],
     constant uint &first_slot [[buffer(3)]],
@@ -219,6 +223,8 @@ kernel void qwen4_qsa_pool_batch(
     constant uint &batch_position [[buffer(10)]],
     constant float &rope_base [[buffer(11)]],
     constant float &rms_epsilon [[buffer(12)]],
+    device const float *batch_keys [[buffer(13)]],
+    constant uint &index_tail_slots [[buffer(14)]],
     threadgroup float *means [[threadgroup(0)]],
     uint lane [[thread_index_in_threadgroup]],
     uint pool_offset [[threadgroup_position_in_grid]]) {
@@ -227,11 +233,13 @@ kernel void qwen4_qsa_pool_batch(
   uint pool_position = pool_offset == 0
       ? first_position
       : batch_position + (pool_first_slot - batch_start_slot);
-  const device float *raw_pool = index_key_cache + pool_first_slot * index_head_dim;
   for (uint dim = lane; dim < index_head_dim; dim += 128) {
     float sum = 0.0f;
     for (uint member = 0; member < compress_ratio; ++member) {
-      sum += raw_pool[member * index_head_dim + dim];
+      uint slot = pool_first_slot + member;
+      sum += slot < batch_start_slot
+          ? raw_index_tail[(slot % index_tail_slots) * index_head_dim + dim]
+          : batch_keys[(slot - batch_start_slot) * index_head_dim + dim];
     }
     means[dim] = sum / float(compress_ratio);
   }
