@@ -9,9 +9,9 @@ require "./mtp/draft"
   module ML::GGUF::Qwen4::Metal
     # One raw-text sequence with ordered prefill and autoregressive steps.
     class Decoder
-      DEFAULT_CONTEXT            =   128
-      SHORT_CONTEXT_LIMIT        = 2_056
-      MAX_CONTEXT                = 8_192
+      DEFAULT_CONTEXT            =    128
+      SHORT_CONTEXT_LIMIT        =  2_056
+      MAX_CONTEXT                = 32_768
       MAX_PREFILL_BATCH          = Graph::MAX_PREFILL_BATCH
       FAST_PREFILL_BATCHES       = {MAX_PREFILL_BATCH, 1024, 1536, Graph::MAX_FAST_PREFILL_BATCH}
       MAX_WINDOWED_PREFILL_BATCH = Graph::MAX_WINDOWED_PREFILL_BATCH

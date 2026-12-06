@@ -3546,3 +3546,37 @@ and new scorers emitted identical IDs and bytes for the 4,096- and
 8,185-token code prompts and the 8,144-token retrieval prompt. This
 benchmark measures scoring in isolation. It leaves the cost of exact
 selection and gathered attention in the full sparse path.
+
+### Greedy Metal through 32,768 positions
+
+The greedy Metal graph admits up to 32,768 positions. In a Release run
+on the 64 GiB M2 Max with resident UD-IQ4_XS weights, W2048 prefill, and
+FP16 KV, the tokenizer matched llama.cpp on all 32,721 prompt IDs. The
+model evaluated the final context position and emitted all 48 requested
+IDs. Both engines recovered `Q4-LARK-7319` from position 16,359. They
+matched for the first 39 generated IDs and diverged after reproducing the
+answer. The standalone Cogni CLI took 61.71 s including startup and
+finished with a maximum process RSS of 517 MiB. RSS does not include all
+Metal allocations. An instrumented run measured 20.22 GiB allocated by
+Metal immediately after prefill.
+
+A second boundary run used 32,761 tokens from the Qwen4 Crystal sources
+and eight generated tokens. Cogni and llama.cpp matched on every input
+and output ID. Both used W2048 and FP16 KV. The standalone Cogni process
+took 48.59 s, while the llama.cpp request to a loaded server took
+38.62 s. The elapsed times include different startup costs.
+
+The 32,769-position request and 32,768-position requests without the
+Metal graph or with MTP were rejected by the CLI. At 32,768 positions,
+the ten FP16 K/V caches use 640 MiB and their FP32 pooled index keys use
+40 MiB, excluding the raw-key ring and per-layer workspace. These
+measurements apply to the resident run on the 64 GiB machine.
+
+An earlier 8,144-token retrieval fixture also recovered the answer in
+both engines. At the first divergence (output token 15), the best and
+runner-up IDs were `25` and `13` in Cogni, separated by 1.804 logits, and
+`9707` and `13` in llama.cpp, separated by 1.220 logits as derived from
+log probabilities. The two winning IDs were separated by 2.505 logits
+in Cogni and 1.228 in llama.cpp. The original and tiled scorers emitted
+the same continuation in Cogni. The source of the cross-engine logit
+difference is undetermined.
