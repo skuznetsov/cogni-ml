@@ -16,7 +16,9 @@ require "../greedy_head"
       private STREAM_WIDTH = HIDDEN * STREAMS
       private RANK = 256
       private LAYER = 40
-      private MAX_CONTEXT = 2_056
+      private SHORT_CONTEXT_LIMIT = 2_056
+      private FP32_KV_CONTEXT_LIMIT = 32_768
+      private MAX_CONTEXT = 262_144
       private MAX_PREFILL_BATCH = 64
       # Keep Q5_K EH matrix projection batches within the currently qualified width.
       private MAX_EH_PROJECTION_ROWS = 64
@@ -72,11 +74,18 @@ require "../greedy_head"
       @head_inject : ML::MetalBuffer
 
       def initialize(weights : ML::GGUF::Qwen4::Metal::MappedWeights,
-                     @capacity : Int32, *, @prefill_batch : Int32)
+                     @capacity : Int32, *, @prefill_batch : Int32,
+                     kv_f16 : Bool = false, batched_sparse : Bool = false)
         @weights = weights
         unless @capacity.in?(1..MAX_CONTEXT) &&
                @prefill_batch.in?(1..MAX_PREFILL_BATCH)
           raise ArgumentError.new("Invalid Qwen4 MTP capacity or prefill batch")
+        end
+        if @capacity > FP32_KV_CONTEXT_LIMIT && !kv_f16
+          raise ArgumentError.new("Qwen4 MTP capacity beyond #{FP32_KV_CONTEXT_LIMIT} requires FP16 KV")
+        end
+        if @capacity > SHORT_CONTEXT_LIMIT && !batched_sparse
+          raise ArgumentError.new("Qwen4 MTP capacity beyond #{SHORT_CONTEXT_LIMIT} requires batched sparse QSA")
         end
 
         gguf = @weights.gguf
@@ -84,6 +93,12 @@ require "../greedy_head"
                gguf.get_int("qwen4exp.nextn_predict_layers") == 1_i64 &&
                gguf.get_int("qwen4exp.block_count") == 41_i64
           raise ArgumentError.new("Expected a one-block Qwen4 MTP checkpoint")
+        end
+        unless positive(gguf, "embedding_length") == HIDDEN &&
+               positive(gguf, "hyper_connection.count") == STREAMS &&
+               positive(gguf, "hyper_connection.low_rank") == RANK &&
+               @capacity <= positive(gguf, "context_length")
+          raise ArgumentError.new("Qwen4 MTP capacity or text dimensions exceed checkpoint metadata")
         end
         @epsilon = (gguf.get_float("qwen4exp.attention.layer_norm_rms_epsilon") || 0.0).to_f32
         unless @epsilon.finite? && @epsilon > 0.0_f32
@@ -105,7 +120,8 @@ require "../greedy_head"
         @moe = ML::GGUF::Qwen4::Metal::Moe.from_gguf(gguf, draft: true)
         @expert_weights = @moe.bind_weights(gguf, LAYER) { |info| @weights.tensor_view(info) }
         @mixing = ML::GGUF::Qwen4::Metal::Mhc.new(HIDDEN, STREAMS, RANK, @epsilon)
-        @attention = ML::GGUF::Qwen4::Metal::AttentionBlock.new(attention_config(gguf), @capacity)
+        @attention = ML::GGUF::Qwen4::Metal::AttentionBlock.new(attention_config(gguf), @capacity,
+          kv_f16: kv_f16, batched_sparse: batched_sparse)
         @greedy_head = begin
           ML::GGUF::Qwen4::Metal::GreedyHead.new(HIDDEN, @vocab, 1)
         rescue ex
@@ -312,7 +328,9 @@ require "../greedy_head"
         head_dim = positive(gguf, "attention.key_length")
         value_dim = positive(gguf, "attention.value_length")
         ratio = gguf.get_int_array("qwen4exp.attention.compress_ratios")
-        unless value_dim == head_dim && ratio && ratio.size == 41 && ratio[LAYER] == 4_i64
+        recurrent = gguf.get_bool_array("qwen4exp.attention.recurrent_layers")
+        unless value_dim == head_dim && ratio && ratio.size == 41 && ratio[LAYER] == 4_i64 &&
+               recurrent && recurrent.size == 41 && !recurrent[LAYER]
           raise ArgumentError.new("Unsupported Qwen4 MTP attention layout")
         end
         ML::GGUF::Qwen4::AttentionConfig.new(n_embd: HIDDEN,

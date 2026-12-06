@@ -3756,3 +3756,24 @@ with synthetic Q/K/V tensors, decoded membership and causality matched,
 and maximum attention output error was below `1.8e-8`. Including the
 list merge and output reduction, it took 1.74–2.56x the baseline GPU time
 on the M2 Max. This rejects that layout for the production path.
+
+### Native MTP after the sparse cutoff
+
+The resident Metal draft now uses the tiled sparse attention block for
+long contexts. It uses the selected KV format above 2,056 positions
+and retains its original FP32 cache for the short mode. Contexts above
+32,768 positions require FP16 K/V in both graphs. The draft seed still
+runs in batches of at most 64, independent of the target prefill width.
+
+| Fixture | Prompt IDs | Matching greedy and MTP output IDs | Matching output bytes |
+| --- | ---: | ---: | ---: |
+| NIAH, both Metal validators | 8,144 | 48/48 | 202 |
+| Crystal source, Release | 32,761 | 8/8 | 38 |
+| NIAH, Release | 128,678 | 46/46 | 136 |
+
+Each comparison also matched all prompt IDs. At 128K both modes
+returned the needle on its own line and emitted the same stop token.
+The complete MTP run took 282.79 s; the earlier greedy run took
+221.17 s. These are independent whole-process runs, including the
+additional draft prefill in the MTP run. They do not isolate generation
+throughput. Evidence is in `build/qwen4-long-mtp/`.

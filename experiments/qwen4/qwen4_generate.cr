@@ -34,7 +34,7 @@ require "../../src/ml/metal/process_lease"
       options.on("--load-session FILE", "Restore a greedy Metal session, optionally appending prompt tokens") { |path| load_session = path }
       options.on("--save-session FILE", "Save greedy Metal state after prefill in a new file") { |path| save_session = path }
       options.on("--tokens N", "Maximum number of tokens to generate (default 8)") { |value| tokens = value.to_i }
-      options.on("--context N", "Context limit (default #{context}, greedy Metal up to #{Qwen4Decoder::MAX_CONTEXT}, CPU/MTP up to #{Qwen4Decoder::SHORT_CONTEXT_LIMIT})") do |value|
+      options.on("--context N", "Context limit (default #{context}, Metal graph up to #{Qwen4Decoder::MAX_CONTEXT}, other paths up to #{Qwen4Decoder::SHORT_CONTEXT_LIMIT})") do |value|
         context = value.to_i
       end
       options.on("--trace", "Report input and generated token IDs to stderr") { trace = true }
@@ -72,8 +72,8 @@ require "../../src/ml/metal/process_lease"
       raise ArgumentError.new("Expected 1 <= tokens <= context <= #{ML::GGUF::Qwen4::Metal::Decoder::MAX_CONTEXT}")
     end
 
-    if context > Qwen4Decoder::SHORT_CONTEXT_LIMIT && (!metal_graph || mtp)
-      raise ArgumentError.new("Qwen4 context beyond #{Qwen4Decoder::SHORT_CONTEXT_LIMIT} requires the greedy Metal graph")
+    if context > Qwen4Decoder::SHORT_CONTEXT_LIMIT && !metal_graph
+      raise ArgumentError.new("Qwen4 context beyond #{Qwen4Decoder::SHORT_CONTEXT_LIMIT} requires the Metal graph")
     end
 
     raise ArgumentError.new("--kv-f16 requires --metal-graph") if kv_f16 && !metal_graph

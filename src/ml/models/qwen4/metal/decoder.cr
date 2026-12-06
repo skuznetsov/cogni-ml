@@ -9,8 +9,8 @@ require "./mtp/draft"
   module ML::GGUF::Qwen4::Metal
     # One raw-text sequence with ordered prefill and autoregressive steps.
     class Decoder
-      DEFAULT_CONTEXT            =    128
-      SHORT_CONTEXT_LIMIT        =  2_056
+      DEFAULT_CONTEXT            =     128
+      SHORT_CONTEXT_LIMIT        =   2_056
       FP32_KV_CONTEXT_LIMIT      =  32_768
       MAX_CONTEXT                = 262_144
       MAX_PREFILL_BATCH          = Graph::MAX_PREFILL_BATCH
@@ -65,8 +65,8 @@ require "./mtp/draft"
                      cache_dense_weights : Bool = false)
         raise ArgumentError.new("Qwen4 context must be 1..#{MAX_CONTEXT}") unless @context.in?(1..MAX_CONTEXT)
 
-        if @context > SHORT_CONTEXT_LIMIT && (!metal_graph || mtp)
-          raise ArgumentError.new("Qwen4 context beyond #{SHORT_CONTEXT_LIMIT} requires the greedy Metal graph")
+        if @context > SHORT_CONTEXT_LIMIT && !metal_graph
+          raise ArgumentError.new("Qwen4 context beyond #{SHORT_CONTEXT_LIMIT} requires the Metal graph")
         end
 
         if staging_pread && (!metal_graph || resident_weights)
@@ -148,7 +148,10 @@ require "./mtp/draft"
               resident: resident_weights, staging_pread: staging_pread, prefill_batch: @prefill_batch, mtp: mtp, fast_prefill: @fast_prefill, kv_f16: kv_f16,
               batched_sparse: @context > SHORT_CONTEXT_LIMIT)
             if mtp
-              @draft = Mtp::DraftGraph.new(weights, @context, prefill_batch: Math.min(@prefill_batch, MAX_MTP_PREFILL_BATCH))
+              long_context = @context > SHORT_CONTEXT_LIMIT
+              @draft = Mtp::DraftGraph.new(weights, @context,
+                prefill_batch: Math.min(@prefill_batch, MAX_MTP_PREFILL_BATCH),
+                kv_f16: kv_f16 && long_context, batched_sparse: long_context)
             end
           else
             configs.each do |config|
