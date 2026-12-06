@@ -3580,3 +3580,36 @@ log probabilities. The two winning IDs were separated by 2.505 logits
 in Cogni and 1.228 in llama.cpp. The original and tiled scorers emitted
 the same continuation in Cogni. The source of the cross-engine logit
 difference is undetermined.
+
+### Parallel exact sparse selection for long single queries
+
+The W1 sparse path uses four byte-radix passes from 6,144 completed
+pools (24,576 positions at the checkpoint's compression ratio). Each pass
+builds independent histograms over 1,024-pool tiles. A reduction chooses
+the next byte of the cutoff and retains the rank within its bin. The final
+count and scatter passes resolve ties by earlier pool ID and emit selected
+tokens in causal order, followed by the unfinished pool. Shorter W1
+queries and multirow tiles keep the existing selector.
+
+The radix scratch is reused by the gathered-attention pass. It needs
+64 KiB plus 8 bytes at 256K positions. In a Release A/B on the M2 Max,
+the old and new selectors used the same input scores and compared every
+output ID with CPU sorting. The ranges are medians for three score
+distributions (continuous scores, repeated scores, and signed-zero ties).
+The test includes partial final tiles and unfinished pools.
+
+| Positions | Previous W1 | Parallel W1 |
+| ---: | ---: | ---: |
+| 24,576 | 0.476–0.513 ms | 0.245–0.332 ms |
+| 32,766 | 0.614–0.664 ms | 0.242–0.341 ms |
+| 131,073 | 0.776–1.162 ms | 0.132–0.174 ms |
+| 262,143 | 1.534–1.618 ms | 0.145–0.159 ms |
+
+These times measure selection for a single layer. The 128K and 256K
+cases use synthetic scores. The earlier screening run was near parity at 16K
+and slower at 8K, so the threshold leaves both ranges on the existing
+path. In the resident UD-IQ4_XS retrieval run at the 32,768-position
+limit, all 32,721 prompt IDs, all 48 generated IDs, and all 209 output
+bytes matched the previous Cogni build. It again recovered
+`Q4-LARK-7319`. The Qwen4 suite passed all 59 examples with Metal API
+and Shader Validation enabled.

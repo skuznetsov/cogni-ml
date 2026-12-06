@@ -1,5 +1,6 @@
 require "../cpu/attention"
 require "./batch_projection"
+require "./sparse_pool_selector"
 require "../../../metal/device"
 require "../../../metal/dispatch"
 require "../../../core/buffer"
@@ -438,8 +439,9 @@ require "../../../core/buffer"
         packed_bytes = mma_prefill?(tokens) && !@kv_f16 ?
           checked_bytes(@capacity, @kv_width, "Qwen4 half K/V scratch") : 0_i64
         sparse_bytes = if batched_sparse?
-                         Math.max(short_split_bytes(sparse_rows, SPARSE_PREFILL_PARTS),
-                           short_split_bytes(Math.min(sparse_rows, FLASH_ROWS - 1)))
+                         {short_split_bytes(sparse_rows, SPARSE_PREFILL_PARTS),
+                          short_split_bytes(Math.min(sparse_rows, FLASH_ROWS - 1)),
+                          SparsePoolSelector.workspace_bytes(@pool_capacity)}.max
                        else
                          0_i64
                        end
@@ -611,9 +613,13 @@ require "../../../core/buffer"
         first_count = @count + 1
         next_count = @count + rows
         max_pools = next_count // @config.compress_ratio
-        selector = ML::Metal::PipelineCache.get_or_compile("qwen4_qsa_select_sparse_batch", SPARSE_SELECT_SOURCE)
-        unless selector.thread_execution_width == 32 && selector.max_total_threads_per_threadgroup >= SCALAR_THREADS
-          raise "Unsupported Metal SIMD layout for Qwen4 sparse pool selection"
+        if rows == 1 && max_pools > @top_pool_count && SparsePoolSelector.supports?(max_pools)
+          wide_selector = SparsePoolSelector.new
+        else
+          selector = ML::Metal::PipelineCache.get_or_compile("qwen4_qsa_select_sparse_batch", SPARSE_SELECT_SOURCE)
+          unless selector.thread_execution_width == 32 && selector.max_total_threads_per_threadgroup >= SCALAR_THREADS
+            raise "Unsupported Metal SIMD layout for Qwen4 sparse pool selection"
+          end
         end
         encode_cache_rows(encoder, views, q_norm, k_norm, index_q_norm, index_k_norm, position, rows, true)
 
@@ -636,14 +642,19 @@ require "../../../core/buffer"
           encoder.dispatch_threadgroups({(max_pools + SCALAR_THREADS - 1) // SCALAR_THREADS, rows, 1}, {SCALAR_THREADS, 1, 1})
         end
 
-        encoder.set_pipeline(selector)
-        encoder.set_buffer(views[:scores].buffer, 0, offset: views[:scores].offset)
-        encoder.set_buffer(views[:selected_tokens].buffer, 1, ML::Metal::BufferAccess::Write, offset: views[:selected_tokens].offset)
-        encoder.set_value(first_count.to_u32, 2)
-        encoder.set_value(max_pools.to_u32, 3)
-        encoder.set_value(@top_pool_count.to_u32, 4)
-        encoder.set_value(@config.compress_ratio.to_u32, 5)
-        encoder.dispatch_threadgroups({rows, 1, 1}, {SCALAR_THREADS, 1, 1})
+        if wide_selector
+          wide_selector.encode(encoder, views[:scores], views[:selected_tokens], scratch,
+            next_count, @top_pool_count, @config.compress_ratio)
+        elsif selector
+          encoder.set_pipeline(selector)
+          encoder.set_buffer(views[:scores].buffer, 0, offset: views[:scores].offset)
+          encoder.set_buffer(views[:selected_tokens].buffer, 1, ML::Metal::BufferAccess::Write, offset: views[:selected_tokens].offset)
+          encoder.set_value(first_count.to_u32, 2)
+          encoder.set_value(max_pools.to_u32, 3)
+          encoder.set_value(@top_pool_count.to_u32, 4)
+          encoder.set_value(@config.compress_ratio.to_u32, 5)
+          encoder.dispatch_threadgroups({rows, 1, 1}, {SCALAR_THREADS, 1, 1})
+        end
 
         encode_short_split_context(encoder, views, scratch, rows, sparse: true)
         @count = next_count

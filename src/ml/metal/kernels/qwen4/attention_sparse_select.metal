@@ -224,3 +224,162 @@ kernel void qwen4_qsa_select_sparse_batch(
     selected_tokens[output_row_base + tail_output_start + tail_offset] = tail_start + tail_offset;
   }
 }
+
+// Wide W1 selection: parallel per-tile histograms, then stable compaction.
+constant constexpr uint qwen4_radix_width = 256u;
+constant constexpr uint qwen4_radix_threads = 128u;
+constant constexpr uint qwen4_radix_simds = 4u;
+constant constexpr uint qwen4_radix_tile = 1024u;
+
+kernel void qwen4_qsa_wide_histogram(
+    device const float *scores [[buffer(0)]],
+    device uint *histogram [[buffer(1)]],
+    device const uint *state [[buffer(2)]],
+    constant uint &pools [[buffer(3)]],
+    constant uint &shift [[buffer(4)]],
+    uint block [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup atomic_uint counts[qwen4_radix_simds][qwen4_radix_width];
+  for (uint bin = tid; bin < qwen4_radix_simds * qwen4_radix_width; bin += qwen4_radix_threads) {
+    atomic_store_explicit(&counts[bin / qwen4_radix_width][bin % qwen4_radix_width], 0u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint mask = shift == 24u ? 0u : 0xffffff00u << shift;
+  const uint prefix = shift == 24u ? 0u : state[0];
+  const uint start = block * qwen4_radix_tile;
+  for (uint i = tid; i < qwen4_radix_tile; i += qwen4_radix_threads) {
+    const uint pool = start + i;
+    const uint key = pool < pools ? qwen4_qsa_sparse_score_key(scores[pool]) : 0u;
+    const bool eligible = pool < pools && (key & mask) == prefix;
+    const uint digit = eligible ? (key >> shift) & 255u : 256u;
+
+    // Identical scores are common. Combine a uniform SIMD vote before
+    // updating the histogram so an all-tied tile cannot serialize 32 atomics.
+    if (simd_all(digit == simd_broadcast_first(digit))) {
+      if (lane == 0u && eligible) {
+        atomic_fetch_add_explicit(&counts[sg][digit], 32u, memory_order_relaxed);
+      }
+    } else if (eligible) {
+      atomic_fetch_add_explicit(&counts[sg][digit], 1u, memory_order_relaxed);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint bin = tid; bin < qwen4_radix_width; bin += qwen4_radix_threads) {
+    uint total = 0u;
+    for (uint simd = 0u; simd < qwen4_radix_simds; ++simd) {
+      total += atomic_load_explicit(&counts[simd][bin], memory_order_relaxed);
+    }
+    histogram[block * qwen4_radix_width + bin] = total;
+  }
+}
+
+kernel void qwen4_qsa_wide_radix_cutoff(
+    device const uint *histogram [[buffer(0)]],
+    device uint *state [[buffer(1)]],
+    constant uint &blocks [[buffer(2)]],
+    constant uint &top [[buffer(3)]],
+    constant uint &shift [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup uint totals[qwen4_radix_width];
+  uint count = 0u;
+  for (uint block = 0u; block < blocks; ++block) {
+    count += histogram[block * qwen4_radix_width + tid];
+  }
+  totals[tid] = count;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    uint rank = shift == 24u ? top - 1u : state[1];
+    uint digit = 255u;
+    while (digit > 0u && rank >= totals[digit]) {
+      rank -= totals[digit];
+      --digit;
+    }
+    const uint prefix = shift == 24u ? 0u : state[0];
+    state[0] = prefix | (digit << shift);
+    state[1] = rank;
+  }
+}
+
+kernel void qwen4_qsa_wide_count(
+    device const float *scores [[buffer(0)]],
+    device packed_uint2 *counts [[buffer(1)]],
+    device const uint *state [[buffer(2)]],
+    constant uint &pools [[buffer(3)]],
+    uint block [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup uint2 totals[qwen4_radix_simds];
+  const uint cutoff = state[0];
+  const uint start = block * qwen4_radix_tile;
+  uint2 local(0u);
+  for (uint i = tid; i < qwen4_radix_tile && start + i < pools; i += qwen4_radix_threads) {
+    const uint key = qwen4_qsa_sparse_score_key(scores[start + i]);
+    local += uint2(key > cutoff, key == cutoff);
+  }
+  const uint2 sum(simd_sum(local.x), simd_sum(local.y));
+  if (lane == 0u) totals[sg] = sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) counts[block] = packed_uint2(totals[0] + totals[1] + totals[2] + totals[3]);
+}
+
+kernel void qwen4_qsa_wide_scatter(
+    device const float *scores [[buffer(0)]],
+    device const packed_uint2 *counts [[buffer(1)]],
+    device const uint *state [[buffer(2)]],
+    device uint *selected [[buffer(3)]],
+    constant uint &pools [[buffer(4)]],
+    constant uint &top [[buffer(5)]],
+    constant uint &ratio [[buffer(6)]],
+    constant uint &token_count [[buffer(7)]],
+    uint block [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup uint2 preceding[qwen4_radix_simds];
+  threadgroup uint2 tile[qwen4_radix_simds];
+  uint2 local(0u);
+  for (uint i = tid; i < block; i += qwen4_radix_threads) local += uint2(counts[i]);
+  const uint2 sum(simd_sum(local.x), simd_sum(local.y));
+  if (lane == 0u) preceding[sg] = sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  // Counts from all earlier tiles make the write rank global and stable.
+  uint2 completed = preceding[0] + preceding[1] + preceding[2] + preceding[3];
+
+  const uint cutoff = state[0];
+  const uint ties = state[1] + 1u;
+  const uint start = block * qwen4_radix_tile;
+  for (uint i = 0u; i < qwen4_radix_tile && start + i < pools; i += qwen4_radix_threads) {
+    const uint pool = start + i + tid;
+    const uint key = pool < pools ? qwen4_qsa_sparse_score_key(scores[pool]) : 0u;
+    const uint greater = pool < pools && key > cutoff;
+    const uint equal = pool < pools && key == cutoff;
+    const uint2 simd_prefix(simd_prefix_inclusive_sum(greater), simd_prefix_inclusive_sum(equal));
+    if (lane == 31u) tile[sg] = simd_prefix;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint2 prefix = completed + simd_prefix;
+    for (uint group = 0u; group < qwen4_radix_simds; ++group) {
+      const uint2 count = tile[group];
+      if (group < sg) prefix += count;
+      completed += count;
+    }
+    if (greater || (equal && prefix.y <= ties)) {
+      const uint rank = prefix.x + min(prefix.y, ties) - 1u;
+      for (uint member = 0u; member < ratio; ++member) {
+        selected[rank * ratio + member] = pool * ratio + member;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (block == 0u) {
+    for (uint member = tid; member < token_count - pools * ratio; member += qwen4_radix_threads) {
+      selected[top * ratio + member] = pools * ratio + member;
+    }
+  }
+}

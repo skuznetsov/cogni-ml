@@ -763,16 +763,15 @@ end
     end
   end
 
-  private def qwen4_attention_check_radix_ties(top_pools : Int32, first_count : Int32) : Bool
+  private def qwen4_attention_check_radix_ties(top_pools : Int32, first_count : Int32, *, wide = false) : Bool
     lease = ML::Metal::ProcessLease.acquire
-    scores = selected = nil
+    scores = selected = scratch = nil
     begin
       return false unless ML::Metal::Device.init!
 
       ratio = 4
       rows = 6
       max_pools = (first_count + rows - 1) // ratio
-      row_stride = top_pools * ratio + ratio - 1
       # Row zero ties at signed zero, including ties across tiles. Remaining
       # rows interleave positive scores and values outside the causal span.
       values = Array(Float32).new(rows * max_pools) do |index|
@@ -781,6 +780,8 @@ end
           1.0e5_f32
         elsif row == 0
           pool.even? ? -0.0_f32 : 0.0_f32
+        elsif row == 2
+          pool % 13 == 0 ? 1_f32 : 0_f32
         elsif row.even?
           ((pool * row + pool // 8) % 3).to_f32
         else
@@ -789,35 +790,58 @@ end
       end
       scores = ML::MetalBuffer.new(values.size.to_i64 * sizeof(Float32))
       scores.write(values)
+      # Extra sentinel after every row catches overscatter, including past a
+      # fully populated incomplete-pool tail.
+      row_stride = top_pools * ratio + ratio - 1 + (wide ? 1 : 0)
+      sentinel = UInt32::MAX
       selected = ML::MetalBuffer.new(rows.to_i64 * row_stride * sizeof(UInt32))
+      Slice.new(selected.contents.as(Pointer(UInt32)), rows * row_stride).fill(sentinel)
       source = {{ read_file("#{__DIR__}/../src/ml/metal/kernels/qwen4/attention_sparse_select.metal") }}
       command = ML::Metal::CommandBuffer.new
       encoder = ML::Metal::ComputeEncoder.new(command)
       begin
-        encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen4_qsa_select_sparse_batch", source))
-        encoder.set_buffer(scores, 0)
-        encoder.set_buffer(selected, 1, ML::Metal::BufferAccess::Write)
-        encoder.set_value(first_count.to_u32, 2)
-        encoder.set_value(max_pools.to_u32, 3)
-        encoder.set_value(top_pools.to_u32, 4)
-        encoder.set_value(ratio.to_u32, 5)
-        encoder.dispatch_threadgroups({rows, 1, 1}, {128, 1, 1})
+        if wide
+          selector = ML::GGUF::Qwen4::Metal::SparsePoolSelector.new
+          view = ML::GGUF::Qwen4::Metal::ExpertProjection::View
+          prefix_bytes = sizeof(UInt32).to_i64
+          scratch = ML::MetalBuffer.new(prefix_bytes + ML::GGUF::Qwen4::Metal::SparsePoolSelector.workspace_bytes(max_pools))
+          scratch.contents.as(Pointer(UInt32)).value = sentinel
+          rows.times do |row|
+            selector.encode(encoder,
+              view.new(scores, row.to_i64 * max_pools * sizeof(Float32)),
+              view.new(selected, row.to_i64 * row_stride * sizeof(UInt32)),
+              view.new(scratch, prefix_bytes), first_count + row, top_pools, ratio)
+          end
+        else
+          encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen4_qsa_select_sparse_batch", source))
+          encoder.set_buffer(scores, 0)
+          encoder.set_buffer(selected, 1, ML::Metal::BufferAccess::Write)
+          encoder.set_value(first_count.to_u32, 2)
+          encoder.set_value(max_pools.to_u32, 3)
+          encoder.set_value(top_pools.to_u32, 4)
+          encoder.set_value(ratio.to_u32, 5)
+          encoder.dispatch_threadgroups({rows, 1, 1}, {128, 1, 1})
+        end
       ensure
         encoder.end_encoding
       end
       command.commit_and_wait
 
+      if scratch
+        scratch.contents.as(Pointer(UInt32)).value.should eq(sentinel)
+      end
       rows.times do |row|
         count = first_count + row
         complete = count // ratio
         chosen = (0...complete).to_a.sort_by { |pool| {-values[row * max_pools + pool], pool} }
         expected = chosen[0, top_pools].sort.flat_map { |pool| (pool * ratio...(pool + 1) * ratio).to_a }
         expected.concat((complete * ratio...count).to_a)
-        actual = Slice.new(selected.contents.as(Pointer(UInt32)) + row * row_stride, expected.size)
-        actual.to_a.should eq(expected.map(&.to_u32))
+        actual = Slice.new(selected.contents.as(Pointer(UInt32)) + row * row_stride, row_stride)
+        actual.to_a.should eq(expected.map(&.to_u32) + Array(UInt32).new(row_stride - expected.size, sentinel))
       end
       true
     ensure
+      scratch.try &.release
       selected.try &.release
       scores.try &.release
       lease.close
@@ -835,6 +859,11 @@ end
 
     it "selects the exact pools and causal tails at a 256K context" do
       pending!("Metal device is unavailable") unless qwen4_attention_check_radix_ties(512, 262_139)
+    end
+
+    it "selects the exact W1 pools at the wide-selector threshold and 256K" do
+      pending!("Metal device is unavailable") unless qwen4_attention_check_radix_ties(512, 24_576, wide: true) &&
+                                                     qwen4_attention_check_radix_ties(512, 262_139, wide: true)
     end
 
     {32, 512}.each do |tokens|
