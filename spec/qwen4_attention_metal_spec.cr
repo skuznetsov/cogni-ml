@@ -763,14 +763,14 @@ end
     end
   end
 
-  private def qwen4_attention_check_radix_ties(top_pools : Int32, first_count : Int32, *, wide = false) : Bool
+  private def qwen4_attention_check_radix_ties(top_pools : Int32, first_count : Int32, *, wide = false, batched = false) : Bool
     lease = ML::Metal::ProcessLease.acquire
-    scores = selected = scratch = nil
+    scores = selected = scratch = baseline_selected = nil
     begin
       return false unless ML::Metal::Device.init!
 
       ratio = 4
-      rows = 6
+      rows = batched ? 32 : 6
       max_pools = (first_count + rows - 1) // ratio
       # Row zero ties at signed zero, including ties across tiles. Remaining
       # rows interleave positive scores and values outside the causal span.
@@ -812,6 +812,27 @@ end
               view.new(selected, row.to_i64 * row_stride * sizeof(UInt32)),
               view.new(scratch, prefix_bytes), first_count + row, top_pools, ratio)
           end
+      elsif batched
+        view = ML::GGUF::Qwen4::Metal::ExpertProjection::View
+        prefix_bytes = sizeof(UInt32).to_i64
+        scratch_bytes = ML::GGUF::Qwen4::Metal::BatchedSparsePoolSelector.workspace_bytes(max_pools, rows)
+        scratch = ML::MetalBuffer.new(prefix_bytes + scratch_bytes)
+        scratch.contents.as(Pointer(UInt32)).value = sentinel
+        baseline_selected = ML::MetalBuffer.new(rows.to_i64 * row_stride * sizeof(UInt32))
+        Slice.new(baseline_selected.contents.as(Pointer(UInt32)), rows * row_stride).fill(sentinel)
+
+        selector = ML::GGUF::Qwen4::Metal::BatchedSparsePoolSelector.new
+        selector.encode(encoder, view.new(scores), view.new(selected), view.new(scratch, prefix_bytes),
+          first_count, max_pools, top_pools, ratio, rows)
+
+        encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen4_qsa_select_sparse_batch", source))
+        encoder.set_buffer(scores, 0)
+        encoder.set_buffer(baseline_selected, 1, ML::Metal::BufferAccess::Write)
+        encoder.set_value(first_count.to_u32, 2)
+        encoder.set_value(max_pools.to_u32, 3)
+        encoder.set_value(top_pools.to_u32, 4)
+        encoder.set_value(ratio.to_u32, 5)
+        encoder.dispatch_threadgroups({rows, 1, 1}, {128, 1, 1})
         else
           encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen4_qsa_select_sparse_batch", source))
           encoder.set_buffer(scores, 0)
@@ -838,10 +859,15 @@ end
         expected.concat((complete * ratio...count).to_a)
         actual = Slice.new(selected.contents.as(Pointer(UInt32)) + row * row_stride, row_stride)
         actual.to_a.should eq(expected.map(&.to_u32) + Array(UInt32).new(row_stride - expected.size, sentinel))
+        if baseline_selected
+          baseline = Slice.new(baseline_selected.contents.as(Pointer(UInt32)) + row * row_stride, row_stride)
+          actual.to_a.should eq(baseline.to_a)
+        end
       end
       true
     ensure
       scratch.try &.release
+      baseline_selected.try &.release
       selected.try &.release
       scores.try &.release
       lease.close
@@ -849,6 +875,25 @@ end
   end
 
   describe Qwen4MetalAttention do
+    it "gates grouped radix to full W32 tiles at 8K pools and sizes their scratch" do
+      selector = ML::GGUF::Qwen4::Metal::BatchedSparsePoolSelector
+      selector.supports?(8_191, 32).should be_false
+      selector.supports?(8_192, 31).should be_false
+      selector.supports?(8_192, 32).should be_true
+      selector.supports?(262_145, 32).should be_false
+      selector.workspace_bytes(8_191, 32).should eq(0_i64)
+      selector.workspace_bytes(65_536, 1).should eq(0_i64)
+      selector.workspace_bytes(65_536, 32).should eq(2_113_796_i64)
+    end
+
+    it "matches the existing selector for grouped W32 ties and causal tails" do
+      unless qwen4_attention_check_radix_ties(512, 32_737, batched: true) &&
+             qwen4_attention_check_radix_ties(512, 262_113, batched: true)
+        pending!("Metal device is unavailable")
+        next
+      end
+    end
+
     it "keeps exact sparse scores across partial key and query tiles" do
       pending!("Metal device is unavailable") unless qwen4_attention_check_tiled_scores
     end

@@ -472,7 +472,8 @@ require "../../../core/buffer"
         sparse_bytes = if batched_sparse?
                          {short_split_bytes(sparse_rows, SPARSE_PREFILL_PARTS),
                           short_split_bytes(Math.min(sparse_rows, FLASH_ROWS - 1)),
-                          SparsePoolSelector.workspace_bytes(@pool_capacity)}.max
+                          SparsePoolSelector.workspace_bytes(@pool_capacity),
+                          BatchedSparsePoolSelector.workspace_bytes(@pool_capacity, sparse_rows)}.max
                        else
                          0_i64
                        end
@@ -646,6 +647,9 @@ require "../../../core/buffer"
         max_pools = next_count // @config.compress_ratio
         if rows == 1 && max_pools > @top_pool_count && SparsePoolSelector.supports?(max_pools)
           wide_selector = SparsePoolSelector.new
+        elsif rows == SPARSE_TILE_ROWS && first_count // @config.compress_ratio > @top_pool_count &&
+              BatchedSparsePoolSelector.supports?(max_pools, rows)
+          batched_selector = BatchedSparsePoolSelector.new
         else
           selector = ML::Metal::PipelineCache.get_or_compile("qwen4_qsa_select_sparse_batch", SPARSE_SELECT_SOURCE)
           unless selector.thread_execution_width == 32 && selector.max_total_threads_per_threadgroup >= SCALAR_THREADS
@@ -676,6 +680,9 @@ require "../../../core/buffer"
         if wide_selector
           wide_selector.encode(encoder, views[:scores], views[:selected_tokens], scratch,
             next_count, @top_pool_count, @config.compress_ratio)
+        elsif batched_selector
+          batched_selector.encode(encoder, views[:scores], views[:selected_tokens], scratch,
+            first_count, max_pools, @top_pool_count, @config.compress_ratio, rows)
         elsif selector
           encoder.set_pipeline(selector)
           encoder.set_buffer(views[:scores].buffer, 0, offset: views[:scores].offset)

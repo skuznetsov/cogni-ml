@@ -3799,3 +3799,33 @@ the exact continuation or the response format of the fixture. The
 engine keeps FP16 session snapshots. The probe does not measure a
 GPU-native P4 decoder, other block layouts, or multi-needle retrieval.
 Artifacts are in `build/qwen4-long-p4/probe.w62pFz3p/`.
+
+### Grouped sparse selection for long prefill
+
+Full 32-query sparse tiles with at least 8,192 pools use four byte-wise
+radix passes. Each pass builds per-query histograms over 1,024-pool
+tiles, then computes a cutoff byte per query. Count and scatter passes
+emit selected pools in ascending pool order. Equal scores favor the
+lower pool ID, and each row keeps its own causal cutoff and incomplete
+tail. The existing paths cover smaller or incomplete tiles and single
+queries. At 256K the grouped selector can use up to 2,113,796 bytes of
+the reused attention workspace. The scratch layout supports a
+four-byte-aligned base by rounding the `uint2` totals region up to
+eight bytes.
+
+On the M2 Max, isolated W32 selection measured 0.690 to 0.291 ms at
+32K, 1.207 to 0.264 ms at 128K, and 2.316 to 0.370 ms at 256K. At 8K
+the grouped dispatch was slower (0.163 to 0.290 ms), so the existing
+selector remains in use there.
+
+An integrated Release replay restored the same 128,678-ID snapshot and
+appended the same W2048 code suffix in each process. In ABBA order the
+full prefill command took 3,540.4 / 3,132.4 / 3,126.9 / 3,539.5 ms on
+the GPU. The host-inclusive range was 8.12–10.78 s and did not show a
+consistent speedup. At layer 3, a separate stage profile measured
+53.29 to 12.30 ms for selection across 64 tiles, with scoring at about
+27.2 ms and gathered attention at about 60.9 ms in both arms. All
+248,320 final logits matched bit for bit in the replay. The suite
+includes comparisons against the existing selector at 32K and 256K
+with signed-zero ties, causal tails, output canaries, and a four-byte
+scratch offset. Logs are in `build/qwen4-batched-select/`.
