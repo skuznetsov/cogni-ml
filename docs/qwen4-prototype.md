@@ -3600,10 +3600,10 @@ The test includes partial final tiles and unfinished pools.
 
 | Positions | Previous W1 | Parallel W1 |
 | ---: | ---: | ---: |
-| 24,576 | 0.476–0.513 ms | 0.245–0.332 ms |
-| 32,766 | 0.614–0.664 ms | 0.242–0.341 ms |
-| 131,073 | 0.776–1.162 ms | 0.132–0.174 ms |
-| 262,143 | 1.534–1.618 ms | 0.145–0.159 ms |
+| 24,576 | 0.160–0.172 ms | 0.088–0.109 ms |
+| 32,766 | 0.206–0.222 ms | 0.082–0.112 ms |
+| 131,073 | 0.775–0.832 ms | 0.108–0.132 ms |
+| 262,143 | 1.534–1.618 ms | 0.145–0.157 ms |
 
 These times measure selection for a single layer. The 128K and 256K
 cases use synthetic scores. The earlier screening run was near parity at 16K
@@ -3613,3 +3613,55 @@ limit, all 32,721 prompt IDs, all 48 generated IDs, and all 209 output
 bytes matched the previous Cogni build. It again recovered
 `Q4-LARK-7319`. The Qwen4 suite passed all 59 examples with Metal API
 and Shader Validation enabled.
+
+Repeating the synthetic comparison in fresh ascending and descending
+size sweeps exposed a first-block timing effect. At 24,576 positions,
+the continuous-score case took 0.509/0.247 ms (old/new) when run first
+and 0.170/0.088 ms when run last. At 32,766 positions the sweeps agreed
+at 0.206–0.222 ms old and 0.082–0.112 ms new. Every selected token ID
+still matched CPU sorting. The table combines medians from both size
+orders, using only the sweep where each boundary size ran last. These
+are standalone command measurements.
+The 6,144-pool dispatch threshold remains in place.
+
+### Long-context diagnostics
+
+The 8,144-token retrieval probe forced the same first 14 continuation
+IDs in two builds of `6da10e95`. Both used resident weights, W2048 fast
+prefill, and FP16 attention K/V. The second build rounded raw and pooled
+index keys to FP16 at the storage boundaries, including the batched
+input to pooling. Both built the same 8,144 prompt IDs and selected token
+`25` at output position 15. Its logit advantage over llama.cpp's `9707`
+increased from 2.5054 to 3.7059. This rules out index-cache storage
+precision alone as a sufficient explanation for llama.cpp's choice on
+this prefix. The probe measures final logits. Per-layer pool-set
+overlap remains unmeasured.
+
+A Release timing run at `a5f490f0` used the 32,721-token retrieval
+fixture, resident UD-IQ4_XS, W2048 fast prefill, and FP16 K/V. All 48
+greedy continuation IDs matched the saved Cogni result. Prefill through
+the first logits took 48.258 s, including the first command's wait. The
+16 command buffers reported 45.382 s of total GPU time. The entire
+process took 50.17 s. The last full W2048 chunk (base position 28,672)
+took 2.963 s wall and 2.936 s GPU, or 691 tok/s wall. The final partial
+chunk of 2,001 rows took 3.084 s wall and 3.056 s GPU. These are internal
+Cogni intervals on the 64 GiB M2 Max. The partial chunk uses different
+dense, GDN delta, and MoE down kernels because their wide paths have
+exact-width gates. This timing leaves their individual costs unresolved.
+
+A separate timestamped replay used the same FP16 K/V, prompt, and
+W2048 chunk at base position 28,672. It split the sparse attention at
+block 3 across Metal compute encoders, with 64 samples per phase in one
+command buffer. All 48 continuation IDs matched the uninstrumented run.
+
+| Block 3 sparse attention phase | GPU time over 64 tiles |
+| --- | ---: |
+| Prepare and store cache rows | 13.261 ms |
+| Score index pools | 6.787 ms |
+| Select pools | 13.489 ms |
+| Read selected K/V, run attention, and merge | 61.125 ms |
+
+Attention over selected K/V took 64.6% of the four measured phases.
+The instrumented command reported 2.897 s GPU time, compared with
+2.936 s in the uninstrumented run. The phase timings include the
+separate compute passes and describe this one layer and prompt.
