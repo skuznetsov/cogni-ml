@@ -4194,3 +4194,38 @@ end-to-end generation throughput.
 
 The production kernels are unchanged. See `build/qwen4-next-levers/`
 for the GPU stage replay, isolated kernels and wall/timeline panels.
+
+### All-lane dense decode for W2048 prefill
+
+The 64-token FP32 blocked projection now has all 256 threads decode
+eight weights each per K32 stage. Previously the first 128 threads
+decoded sixteen each. The layout in threadgroup memory and the order of
+the FP32 MMA operations are the same. The 32-token tile still uses
+128 threads and sixteen weights per thread, including the masked
+output-channel path.
+
+Neon's proposal won all four adjacent Release pairs on the resident
+Crystal W2048 fixture on an Apple M2 Max. Median prefill time fell
+from 2.1085 to 2.0890 s (971.3 to 980.4 tokens/s), with GPU time down
+from 2.0820 to 2.0620 s. These are within-session, warmed measurements
+on UD-IQ4_XS. All four output IDs agreed in every run. A separate
+original-versus-all-lane comparison matched the prefill logit digest
+and all four continuation IDs at 2,048, 4,097, and 6,145 prompt tokens
+with the same FP32 KV format. The latter two fixtures cross the sparse
+QSA boundary. The 66 Release specs passed with Metal API and GPU
+Validation enabled.
+
+Two real W2048 route captures (layers 12 and 29) also constrained the
+MoE changes suggested by Neon and Claude. A separate gate/up pass and
+a narrower fused 8 KiB tile both lost in the Release replay. Double
+buffering an M64×N32 gate/up tile lost about 0.24 ms per layer to its
+single-buffer counterpart, and both lost to the stock gate/up kernel.
+Predecoding the weights to FP16 lost with preprocessing included.
+FP16 activation and SwiGLU scratch with the conversion charged saved
+about 0.45 ms per layer in the replay with M32 down tiles and 0.40 ms
+with both M64 and M32 down tiles. These probes used the model's weights
+and captured route IDs with synthetic activations.
+
+Logs are under `build/qwen4-pp-split-gate/`, including
+`dense-lanes-panel.log`, `dense-long-parity.log`,
+`pingpong-{0,1}-layer-{12,29}.log` and `half-io-m64-layer-{12,29}.log`.

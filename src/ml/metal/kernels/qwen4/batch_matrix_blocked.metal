@@ -1,9 +1,9 @@
 enum Qwen4BlockedMatrixFormat { Qwen4BlockedF32, Qwen4BlockedBF16, Qwen4BlockedQ8,
                                Qwen4BlockedQ5K, Qwen4BlockedQ6K };
 
-template<Qwen4BlockedMatrixFormat Format>
+template<Qwen4BlockedMatrixFormat Format, uint Vectors>
 static inline void qwen4_blocked_decode(
-    const device uchar* weight_data, uint k, uint weight_k, thread float4 (&decoded)[4])
+    const device uchar* weight_data, uint k, uint weight_k, thread float4 (&decoded)[Vectors])
 {
     if (Format == Qwen4BlockedQ5K) {
         const uint sub = k % 256u / 32u;
@@ -16,7 +16,7 @@ static inline void qwen4_blocked_decode(
         const device packed_uchar4* high = reinterpret_cast<device const packed_uchar4*>(
             block + 16u + weight_k);
         #pragma unroll
-        for (uint v = 0; v < 4u; ++v) {
+        for (uint v = 0; v < Vectors; ++v) {
             decoded[v] = qwen4_batch_q5k_values(
                 uchar4(low[v]), uchar4(high[v]), (sub % 2u) * 4u, sub, scale, minimum);
         }
@@ -33,7 +33,7 @@ static inline void qwen4_blocked_decode(
         const device packed_uchar4* high = reinterpret_cast<device const packed_uchar4*>(
             block + 128u + half_index * 32u + lane);
         #pragma unroll
-        for (uint v = 0; v < 4u; ++v) {
+        for (uint v = 0; v < Vectors; ++v) {
             decoded[v] = qwen4_batch_q6k_values(uchar4(low[v]), uchar4(high[v]),
                 (quarter / 2u) * 4u, quarter * 2u, scale);
         }
@@ -42,17 +42,17 @@ static inline void qwen4_blocked_decode(
         const float scale = qwen4_batch_load_f16_le(block, 0ul);
         const device packed_char4* codes = reinterpret_cast<device const packed_char4*>(block + 2u + weight_k);
         #pragma unroll
-        for (uint v = 0; v < 4u; ++v) decoded[v] = scale * float4(char4(codes[v]));
+        for (uint v = 0; v < Vectors; ++v) decoded[v] = scale * float4(char4(codes[v]));
     } else if (Format == Qwen4BlockedBF16) {
         const device packed_ushort4* codes = reinterpret_cast<device const packed_ushort4*>(
             weight_data + 2ul * (k + weight_k));
         #pragma unroll
-        for (uint v = 0; v < 4u; ++v) decoded[v] = as_type<float4>(uint4(ushort4(codes[v])) << 16u);
+        for (uint v = 0; v < Vectors; ++v) decoded[v] = as_type<float4>(uint4(ushort4(codes[v])) << 16u);
     } else {
         const device packed_float4* values = reinterpret_cast<device const packed_float4*>(
             weight_data + sizeof(float) * (k + weight_k));
         #pragma unroll
-        for (uint v = 0; v < 4u; ++v) decoded[v] = float4(values[v]);
+        for (uint v = 0; v < Vectors; ++v) decoded[v] = float4(values[v]);
     }
 }
 
@@ -73,6 +73,9 @@ kernel void qwen4_dense_blocked_w64_fp32(
     constexpr uint rows = Rows;
     constexpr uint row_fragments = rows / 8u;
     constexpr uint step = 32;
+    constexpr uint weights_per_thread = rows == 64u ? 8u : 16u;
+    constexpr uint threads_per_channel = step / weights_per_thread;
+    constexpr uint weight_vectors = weights_per_thread / 4u;
     constexpr uint matrix_dim = 8;
     constexpr uint fragment_elements = matrix_dim * matrix_dim;
     constexpr uint scratch_bytes = (channels + rows) * step * sizeof(float);
@@ -82,9 +85,8 @@ kernel void qwen4_dense_blocked_w64_fp32(
 
     const uint first_channel = group.x * channels;
     const uint first_row = group.y * rows;
-    const bool loads_weight = rows == 32u || tid < 128u;
-    const uint weight_row = (rows == 32u ? tid : (tid & 127u)) / 2u;
-    const uint weight_k = tid % 2u * 16u;
+    const uint weight_row = tid / threads_per_channel;
+    const uint weight_k = tid % threads_per_channel * weights_per_thread;
     const uint input_row = tid / 4u;
     const uint input_k = tid % 4u * matrix_dim;
     const uint channel_base = (simd % 2u) * 32u;
@@ -113,27 +115,25 @@ kernel void qwen4_dense_blocked_w64_fp32(
     }
 
     for (uint k = 0; k < in_dim; k += step) {
-        // Decode 16 adjacent weights before reusing the operand scratch.
-        float4 decoded[4];
-        if (loads_weight && valid_channel) {
+        // Decode adjacent weights before reusing the operand scratch.
+        float4 decoded[weight_vectors];
+        if (valid_channel) {
             qwen4_blocked_decode<Format>(weight_data, k, weight_k, decoded);
         } else {
             #pragma unroll
-            for (uint i = 0; i < 4u; ++i) decoded[i] = float4(0.0f);
+            for (uint i = 0; i < weight_vectors; ++i) decoded[i] = float4(0.0f);
         }
         const device packed_float4* activations = reinterpret_cast<device const packed_float4*>(input_data + k);
         const float4 left = float4(activations[0]);
         const float4 right = float4(activations[1]);
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (loads_weight) {
+        #pragma unroll
+        for (uint v = 0; v < weight_vectors; ++v) {
             #pragma unroll
-            for (uint v = 0; v < 4u; ++v) {
-                #pragma unroll
-                for (uint lane = 0; lane < 4u; ++lane) {
-                    weight_stage[(v / 2u) * 8u * fragment_elements + (v % 2u * 4u + lane) * matrix_dim] =
-                        decoded[v][lane];
-                }
+            for (uint lane = 0; lane < 4u; ++lane) {
+                weight_stage[(v / 2u) * 8u * fragment_elements + (v % 2u * 4u + lane) * matrix_dim] =
+                    decoded[v][lane];
             }
         }
         *reinterpret_cast<threadgroup packed_float4*>(input_stage) = packed_float4(left);
