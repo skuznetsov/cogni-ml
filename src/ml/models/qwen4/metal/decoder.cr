@@ -264,8 +264,8 @@ require "./mtp/draft"
       def advance_greedy(token : Int32) : Int32
         advance_token(token) do
           if graph = @graph
-            advance_graph(graph, [token], true, copy_logits: false)
-            graph.current_greedy_id
+            embeddings, ple_embeddings = graph_inputs([token], nil)
+            graph.advance_greedy(embeddings, ple_embeddings, @position)
           else
             self.class.greedy(evaluate(token, true).not_nil!)
           end
@@ -470,10 +470,10 @@ require "./mtp/draft"
 
       private def advance_graph(graph : Graph, tokens : Indexable(Int32), logits : Bool, *,
                                 capture : Bool = false, greedy : Bool = false, verify : Bool = false,
-                                packed_ple : Bytes? = nil, copy_logits : Bool = true) : Array(Float32)?
+                                packed_ple : Bytes? = nil) : Array(Float32)?
         embeddings, ple_embeddings = graph_inputs(tokens, packed_ple)
         graph.advance(embeddings, ple_embeddings, @position, logits, capture: capture, greedy: greedy,
-          verify: verify, copy_logits: copy_logits)
+          verify: verify)
       end
 
       private def graph_inputs(tokens : Indexable(Int32), packed_ple : Bytes?)

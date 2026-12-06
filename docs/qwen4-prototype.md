@@ -3860,8 +3860,8 @@ recorded input IDs through one decoder. Every predicted ID matched.
 The mean paired saving was 0.42 ms per step in ABBA order and 0.39 ms
 with alternating ABBA and BAAB blocks. One of the eight blocks
 regressed, and the CPU control group means spanned about 0.95 ms
-within each run. The prototype remains experimental pending
-independent paired runs and snapshot integration checks. Logs are in
+within each run. That prototype preceded the wider paired probe and
+snapshot integration checks below. Logs are in
 `build/qwen4-strict-greedy/runs/steady-*.log`.
 
 A separate private-buffer projection probe at layers 3 and 11 used a
@@ -3888,8 +3888,7 @@ reduction, and direct Shared CPU. All 216 predictions matched across
 the three arms. The direct scan beat the copied control in six of six
 orders, by a median 0.166 ms per step. Strict GPU reduction saved a
 median 0.337 ms in the same probe but regressed in one order. The
-generator uses the smaller direct-scan change and leaves the GPU
-reduction experimental. The per-order control means ranged from
+initial generator change used the smaller direct scan. The per-order control means ranged from
 21.17 to 25.07 ms, so this measures a small local improvement.
 
 With Metal API and GPU validation enabled, the Qwen4 suite passed
@@ -3929,3 +3928,30 @@ examples, including a transfer larger than two staging slots with
 truncated and extended payload checks. The 128K and 256K v2 fixtures
 also matched both the restored logits and first new logits bitwise.
 Logs are in `build/qwen4-restore-timing/`.
+
+### GPU reduction of resident long-context greedy logits
+
+For resident graph contexts above 2,056 positions, a two-stage Metal
+reduction follows the ordinary FP32 vocabulary projection in the same
+encoder. The host reads the ID and a validity word. The reduction retains
+lowest-ID ties, including signed zero, and checks every logit for NaN or
+infinity. Checkpoints and the full-logits API retain the FP32 projection.
+Short and windowed greedy use the direct Shared scan.
+
+The follow-up Release probe at 128K used six orders of contiguous
+12-step blocks. Each arm fed the same 36 recorded input IDs per order,
+with two timing warm-up steps per block. The three arms agreed on all
+216 predictions. Median time was 22.39 ms per step for direct Shared
+CPU and 21.53 ms for strict GPU reduction. The median paired saving was
+0.90 ms per step, with five wins and one 0.009 ms loss. This compares
+warmed decode steps after restoring the same snapshot. Logs are in
+`build/qwen4-strict-greedy/runs/blocks-*.log`.
+
+The Metal-validated suite passed 66 examples. An 8,192-context parity
+check used a 2,051-ID Crystal prefix and advanced across the first
+sparse position. The strict GPU IDs agreed with the full FP32 host
+control. A fresh process loaded the candidate snapshot and matched
+the saved and first new arrays of 248,320 FP32 logits bit for bit.
+This fixture covers the sparse transition and saved-logits behavior;
+the performance comparison above is specific to the 128K fixture.
+See `build/qwen4-strict-greedy/production/cutoff-panel.log`.

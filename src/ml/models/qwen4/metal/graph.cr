@@ -4,6 +4,7 @@ require "./recurrent"
 require "./attention"
 require "./ple"
 require "./greedy_head"
+require "./strict_argmax"
 
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   require "fiber/execution_context/isolated"
@@ -252,6 +253,8 @@ require "./greedy_head"
       @ple : Ple? = nil
       @closed = false
       @greedy_head : GreedyHead? = nil
+      @strict_argmax : StrictArgmax? = nil
+      @reduce_greedy_on_gpu : Bool
       @captured_rows = 0
       @logits_at : Int32? = nil
 
@@ -274,6 +277,7 @@ require "./greedy_head"
           raise ArgumentError.new("Qwen4 MTP requires resident weights, batch width of at least two, and a Q6_K output head")
         end
         @mixing = Mhc.new(@width, @streams, rank, eps)
+        @reduce_greedy_on_gpu = resident && batched_sparse
         @activation, @block, @logits, @scratch = begin
           if mtp
             @greedy_head = GreedyHead.new(@width, @vocab, 2)
@@ -325,6 +329,7 @@ require "./greedy_head"
         @staging.try &.close
         @ple.try &.close
         @greedy_head.try &.close
+        @strict_argmax.try &.close
         @buffers.each(&.release)
       end
 
@@ -357,14 +362,25 @@ require "./greedy_head"
         @logits.buffer.read(@vocab)
       end
 
+      def advance_greedy(embeddings : Indexable(Array(Float32)), ple_embeddings : Indexable(Array(Float32)),
+                         position : Int32) : Int32
+        raise IO::Error.new("Qwen4 Metal graph is closed") if @closed
+        reduction = (@strict_argmax ||= StrictArgmax.new(@vocab)) if @reduce_greedy_on_gpu
+        advance(embeddings, ple_embeddings, position, true, copy_logits: false, reduce_logits: reduction)
+        reduction ? reduction.read : current_greedy_id
+      end
+
       def advance(embeddings : Indexable(Array(Float32)), ple_embeddings : Indexable(Array(Float32)),
                   position : Int32, logits : Bool, *, capture : Bool = false, greedy : Bool = false,
-                  verify : Bool = false, copy_logits : Bool = true) : Array(Float32)?
+                  verify : Bool = false, copy_logits : Bool = true, reduce_logits : StrictArgmax? = nil) : Array(Float32)?
         raise IO::Error.new("Qwen4 Metal graph is closed") if @closed
         slots = embeddings.size
         if ((capture || greedy) && !@greedy_head) ||
            (greedy && (logits || slots > 2)) || (verify && !(greedy && slots == 2))
           raise ArgumentError.new("Invalid Qwen4 MTP graph advance")
+        end
+        if reduce_logits && (!logits || copy_logits || slots != 1 || @staging)
+          raise ArgumentError.new("Invalid Qwen4 GPU greedy advance")
         end
         @captured_rows = 0
         write_inputs(embeddings, ple_embeddings, slots)
@@ -391,6 +407,7 @@ require "./greedy_head"
         else
           @weights.encode do |encoder|
             encode_resident(encoder, position, slots, logits, greedy: greedy, verify: verify)
+            reduce_logits.try &.encode(encoder, @logits)
           end
         end
         @captured_rows = slots if capture
