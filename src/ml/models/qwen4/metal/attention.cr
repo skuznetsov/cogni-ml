@@ -1,6 +1,7 @@
 require "../cpu/attention"
 require "./batch_projection"
 require "./sparse_pool_selector"
+require "./session_snapshot"
 require "../../../metal/device"
 require "../../../metal/dispatch"
 require "../../../core/buffer"
@@ -148,6 +149,36 @@ require "../../../core/buffer"
         return if @closed
         @closed = true
         @cache.release
+      end
+
+      # Decoder sessions use contiguous positions starting at zero.
+      # Write only the populated KV rows, raw tail and completed pools.
+      def transfer_session(snapshot : SessionSnapshot, count : Int32) : Nil
+        ensure_open!
+        unless count.in?(1..@capacity)
+          raise IO::Error.new("Invalid Qwen4 attention session length")
+        end
+        history_floor = Math.max(0, count - @raw_index_tail_slots)
+        if snapshot.restoring?
+          raise IO::Error.new("Qwen4 attention restore requires an empty cache") unless @count == 0
+        elsif @count != count || @last_position != count - 1 ||
+              @raw_index_history_floor != history_floor || (0...count).any? { |i| @positions[i] != i }
+          raise IO::Error.new("Qwen4 attention cache is outside the sequential session format")
+        end
+
+        kv_bytes = @kv_row_bytes * count
+        index_row_bytes = @config.index_head_dim.to_i64 * sizeof(Float32)
+        snapshot.transfer(@cache, @key_offset, kv_bytes)
+        snapshot.transfer(@cache, @value_offset, kv_bytes)
+        snapshot.transfer(@cache, @raw_index_tail_offset, index_row_bytes * Math.min(count, @raw_index_tail_slots))
+        snapshot.transfer(@cache, @pooled_key_offset, index_row_bytes * (count // @config.compress_ratio))
+
+        if snapshot.restoring?
+          count.times { |i| @positions[i] = i }
+          @count = count
+          @last_position = count - 1
+          @raw_index_history_floor = history_floor
+        end
       end
 
       # `weights` is bound to the same borrowed encoder. Its project calls add

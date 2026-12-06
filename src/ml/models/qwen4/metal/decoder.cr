@@ -59,9 +59,9 @@ require "./mtp/draft"
       @draft : Mtp::DraftGraph? = nil
       @norms = {} of String => Mixing::Streams
 
-      def initialize(@checkpoint : Checkpoint, @context : Int32, *, resident_weights : Bool = false,
+      def initialize(@checkpoint : Checkpoint, @context : Int32, *, @resident_weights : Bool = false,
                      metal_graph : Bool = false, staging_pread : Bool = false, @prefill_batch : Int32 = 1,
-                     mtp : Bool = false, @fast_prefill : Bool = false, kv_f16 : Bool = false,
+                     mtp : Bool = false, @fast_prefill : Bool = false, @kv_f16 : Bool = false,
                      cache_dense_weights : Bool = false)
         raise ArgumentError.new("Qwen4 context must be 1..#{MAX_CONTEXT}") unless @context.in?(1..MAX_CONTEXT)
 
@@ -172,6 +172,80 @@ require "./mtp/draft"
         @draft.try &.close
         @graph.try &.close
         @weights.close
+      end
+
+      def save_session(path : String) : Nil
+        graph = snapshot_graph
+        raise ArgumentError.new("Qwen4 session snapshot requires prefill or a decoded step") if @position == 0
+        SessionSnapshot.write(path) do |snapshot|
+          transfer_shard_info(snapshot)
+          snapshot.write_int(@context)
+          snapshot.write_int(@prefill_batch)
+          snapshot.write_int(snapshot_mode)
+          snapshot.write_int(@position)
+          snapshot.write_int(@previous.not_nil!)
+          snapshot.write_int(@previous_previous || -1)
+          graph.transfer_session(snapshot, @position)
+        end
+      end
+
+      def restore_session(path : String) : Array(Float32)
+        graph = snapshot_graph
+        raise ArgumentError.new("Qwen4 session restore requires a fresh decoder") unless @position == 0
+        position, previous, previous_previous = SessionSnapshot.read(path) do |snapshot|
+          transfer_shard_info(snapshot)
+          unless snapshot.read_int == @context &&
+                 snapshot.read_int == @prefill_batch && snapshot.read_int == snapshot_mode
+            raise ArgumentError.new("Qwen4 snapshot graph configuration differs")
+          end
+          count = snapshot.read_int
+          last = snapshot.read_int
+          earlier = snapshot.read_int
+          valid_earlier = count == 1 ? earlier == -1 : earlier.in?(0...@vocab_size)
+          unless count.in?(1..@context) && last.in?(0...@vocab_size) && valid_earlier
+            raise IO::Error.new("Invalid Qwen4 snapshot position or token history")
+          end
+          begin
+            graph.transfer_session(snapshot, count)
+            {count, last, earlier}
+          ensure
+            # A failed or incomplete transfer can leave private buffers partially restored.
+            @failed = true
+          end
+        end
+        logits = graph.session_logits
+        @position = position
+        @previous = previous
+        @previous_previous = previous_previous < 0 ? nil : previous_previous
+        @failed = false
+        logits
+      end
+
+      private def snapshot_graph : Graph
+        raise IO::Error.new("Qwen4 session failed during an earlier token") if @failed
+        raise ArgumentError.new("Qwen4 snapshots require a non-MTP Metal graph") if @draft
+        @graph || raise ArgumentError.new("Qwen4 snapshots require the Metal graph")
+      end
+
+      private def snapshot_mode : Int32
+        (@resident_weights ? 1 : 0) | (@fast_prefill ? 2 : 0) | (@kv_f16 ? 4 : 0)
+      end
+
+      private def transfer_shard_info(snapshot : SessionSnapshot) : Nil
+        @checkpoint.shard_file_info.each do |info|
+          modified = info.modification_time
+          if snapshot.restoring?
+            unless snapshot.read_long == info.size &&
+                   snapshot.read_long == modified.to_unix &&
+                   snapshot.read_int == modified.nanosecond
+              raise ArgumentError.new("Qwen4 snapshot checkpoint shard size or mtime differs")
+            end
+          else
+            snapshot.write_long(info.size)
+            snapshot.write_long(modified.to_unix)
+            snapshot.write_int(modified.nanosecond)
+          end
+        end
       end
 
       def advance(token : Int32, *, logits : Bool = true) : Array(Float32)?

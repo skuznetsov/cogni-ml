@@ -1,6 +1,7 @@
 require "../cpu/recurrent"
 require "./moe"
 require "./batch_projection"
+require "./session_snapshot"
 
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   module ML::GGUF::Qwen4::Metal
@@ -47,6 +48,14 @@ require "./batch_projection"
         raise IO::Error.new("No pending Qwen4 recurrent verification") unless @verification_pending
         @state, @verification_state = @verification_state, @state if accepted
         @verification_pending = false
+      end
+
+      def transfer_session(snapshot : SessionSnapshot) : Nil
+        if @verification_pending || @initialized == snapshot.restoring?
+          raise IO::Error.new("Qwen4 recurrent state is outside the session boundary")
+        end
+        snapshot.transfer(ensure_open!, 0_i64, state_bytes)
+        @initialized = true if snapshot.restoring?
       end
 
       # Appends one token's Qwen4 recurrent-attention work to the caller's

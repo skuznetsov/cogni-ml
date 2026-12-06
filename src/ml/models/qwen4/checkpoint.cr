@@ -80,6 +80,10 @@ module ML::GGUF::Qwen4
       @backbone.close
     end
 
+    def shard_file_info : {File::Info, File::Info}
+      {@backbone.file_info, @ple.file_info}
+    end
+
     # Output consists of one compressed row per token and head, in token-major order.
     # The returned predecessors can be passed to the next block after a successful read.
     def gather_ple(tokens : Indexable(Int32), destination : Bytes, previous : Int32? = nil,

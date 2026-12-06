@@ -1,4 +1,5 @@
 require "./expert_projection"
+require "./session_snapshot"
 
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   module ML::GGUF::Qwen4::Metal
@@ -28,6 +29,12 @@ require "./expert_projection"
 
       def close : Nil
         @history.release
+      end
+
+      def transfer_session(snapshot : SessionSnapshot, count : Int32) : Nil
+        slots = (@taps - 1) * @dilation + 1
+        bytes = Math.min(count, slots).to_i64 * @channels * sizeof(Float32)
+        snapshot.transfer(@history, 0_i64, bytes)
       end
 
       def workspace_bytes(tokens : Int32 = 1) : Int64

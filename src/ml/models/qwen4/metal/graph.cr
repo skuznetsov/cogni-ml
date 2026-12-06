@@ -253,6 +253,7 @@ require "./greedy_head"
       @closed = false
       @greedy_head : GreedyHead? = nil
       @captured_rows = 0
+      @logits_at : Int32? = nil
 
       @activation : Activation
       @mixing : Mhc
@@ -327,6 +328,26 @@ require "./greedy_head"
         @buffers.each(&.release)
       end
 
+      def transfer_session(snapshot : SessionSnapshot, count : Int32) : Nil
+        raise IO::Error.new("Qwen4 graph is closed") if @closed
+        unless snapshot.restoring? || @logits_at == count
+          raise ArgumentError.new("Qwen4 session snapshot requires logits at its last position")
+        end
+        snapshot.transfer(@logits.buffer, @logits.offset, @vocab.to_i64 * sizeof(Float32))
+        @layers.each do |layer|
+          case layer
+          when AttentionBlock then layer.transfer_session(snapshot, count)
+          when RecurrentBlock then layer.transfer_session(snapshot)
+          end
+        end
+        @ple.not_nil!.transfer_session(snapshot, count)
+        @logits_at = count if snapshot.restoring?
+      end
+
+      def session_logits : Array(Float32)
+        @logits.buffer.read(@vocab)
+      end
+
       def advance(embeddings : Indexable(Array(Float32)), ple_embeddings : Indexable(Array(Float32)),
                   position : Int32, logits : Bool, *, capture : Bool = false, greedy : Bool = false,
                   verify : Bool = false) : Array(Float32)?
@@ -364,6 +385,7 @@ require "./greedy_head"
           end
         end
         @captured_rows = slots if capture
+        @logits_at = logits ? position + slots : nil
         @logits.buffer.read(@vocab) if logits
       end
 
@@ -375,6 +397,7 @@ require "./greedy_head"
           raise ArgumentError.new("Qwen4 draft verification requires a resident MTP graph")
         end
         @captured_rows = 0
+        @logits_at = nil
         fill = ->(_command : ML::Metal::CommandBuffer) do
           embeddings, ple_embeddings = inputs.call
           write_inputs(embeddings, ple_embeddings, 2)

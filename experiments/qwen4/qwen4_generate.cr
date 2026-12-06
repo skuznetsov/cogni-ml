@@ -11,6 +11,8 @@ require "../../src/ml/metal/process_lease"
     ple_path = nil
     prompt = nil
     prompt_path = nil
+    save_session = nil
+    load_session = nil
     tokens = 8
     context = ML::GGUF::Qwen4::Metal::Decoder::DEFAULT_CONTEXT
     trace = false
@@ -24,11 +26,13 @@ require "../../src/ml/metal/process_lease"
     kv_f16 = false
     fast_batches = Qwen4Decoder::FAST_PREFILL_BATCHES
     OptionParser.parse do |options|
-      options.banner = "Usage: qwen4-generate --backbone FILE --ple FILE (--prompt TEXT | --prompt-file FILE) [--tokens N] [--context N] [--resident-weights] [--metal-graph] [--cache-dense-weights] [--staging-pread] [--prefill-batch N] [--mtp] [--fast-prefill] [--kv-f16] [--trace]"
+      options.banner = "Usage: qwen4-generate --backbone FILE --ple FILE [--prompt TEXT | --prompt-file FILE] [--load-session FILE] [--save-session FILE] [--tokens N] [--context N] [--resident-weights] [--metal-graph] [--cache-dense-weights] [--staging-pread] [--prefill-batch N] [--mtp] [--fast-prefill] [--kv-f16] [--trace]"
       options.on("--backbone FILE", "First UD-IQ4_XS shard") { |path| backbone_path = path }
       options.on("--ple FILE", "Second UD-IQ4_XS shard") { |path| ple_path = path }
       options.on("--prompt TEXT", "Raw text prompt") { |text| prompt = text }
       options.on("--prompt-file FILE", "Read the raw text prompt from a file") { |path| prompt_path = path }
+      options.on("--load-session FILE", "Restore a greedy Metal session, optionally appending prompt tokens") { |path| load_session = path }
+      options.on("--save-session FILE", "Save greedy Metal state after prefill in a new file") { |path| save_session = path }
       options.on("--tokens N", "Maximum number of tokens to generate (default 8)") { |value| tokens = value.to_i }
       options.on("--context N", "Context limit (default #{context}, greedy Metal up to #{Qwen4Decoder::MAX_CONTEXT}, CPU/MTP up to #{Qwen4Decoder::SHORT_CONTEXT_LIMIT})") do |value|
         context = value.to_i
@@ -58,8 +62,11 @@ require "../../src/ml/metal/process_lease"
     backbone = backbone_path.not_nil!
     raise ArgumentError.new("--ple is required") unless ple_path
     ple = ple_path.not_nil!
-    if prompt.nil? == prompt_path.nil?
-      raise ArgumentError.new("Specify exactly one of --prompt or --prompt-file")
+    if prompt && prompt_path || (!prompt && !prompt_path && !load_session)
+      raise ArgumentError.new("Specify one prompt source, or --load-session")
+    end
+    if (load_session || save_session) && (!metal_graph || mtp)
+      raise ArgumentError.new("Qwen4 session files require the non-MTP Metal graph")
     end
     unless context.in?(1..ML::GGUF::Qwen4::Metal::Decoder::MAX_CONTEXT) && tokens.in?(1..context)
       raise ArgumentError.new("Expected 1 <= tokens <= context <= #{ML::GGUF::Qwen4::Metal::Decoder::MAX_CONTEXT}")
@@ -92,9 +99,11 @@ require "../../src/ml/metal/process_lease"
       # The existing Qwen35 pretokenizer and whole-piece-first BPE also match Qwen4.
       tokenizer = ML::GGUF::Qwen35Tokenizer.from_gguf(checkpoint.backbone, backbone)
       text = prompt
-      text = File.read(prompt_path.not_nil!) if text.nil?
-      input = tokenizer.encode(text)
-      if input.empty? || input.size + tokens - 1 > context
+      if path = prompt_path
+        text = File.read(path)
+      end
+      input = text ? tokenizer.encode(text) : [] of Int32
+      if (text && input.empty?) || input.size + tokens - 1 > context
         raise ArgumentError.new("Prompt and requested decode steps do not fit the Qwen4 context")
       end
       STDERR.puts "prompt_ids=#{input}" if trace
@@ -122,7 +131,21 @@ require "../../src/ml/metal/process_lease"
           if mtp
             decoder.generate_mtp(input, tokens) { |best| emit.call(best) }
           else
-            logits = decoder.prefill(input)
+            logits = if path = load_session
+                       begin
+                         decoder.restore_session(path)
+                       rescue ex : ArgumentError | IO::Error
+                         raise IO::Error.new("Could not restore Qwen4 cache: #{ex.message}. Rebuild it from the original session without --load-session.")
+                       end
+                     end
+            if decoder.position + input.size + tokens - 1 > context
+              raise ArgumentError.new("Session, prompt and requested decode steps do not fit the Qwen4 context")
+            end
+            logits = decoder.prefill(input) unless input.empty?
+            if path = save_session
+              decoder.save_session(path)
+            end
+            logits = logits.not_nil!
             tokens.times do |step|
               best = ML::GGUF::Qwen4::Metal::Decoder.greedy(logits)
               break unless emit.call(best)

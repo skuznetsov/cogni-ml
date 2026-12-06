@@ -170,6 +170,10 @@ module ML::GGUF
       @io.close
     end
 
+    def file_info : File::Info
+      @io.info
+    end
+
     # Read a tensor's data, dequantize to Float32.
     # Uses mmap (zero-copy) when available, falls back to read.
     def read_tensor_f32(info : TensorInfo) : Array(Float32)

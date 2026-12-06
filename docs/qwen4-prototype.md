@@ -3674,7 +3674,7 @@ separate compute passes and describe this one layer and prompt.
 A Release capacity build based on `973eb88d` ran the native UD-IQ4_XS
 checkpoint on a 64 GiB M2 Max with resident weights, W2048 fast prefill,
 FP16 K/V, FP32 index pools, and up to 48 new tokens. Prompts were supplied
-as files; both contained one marked record among repeated distractors.
+as files; both contained one marked record among repeated filler records.
 
 | Context capacity | Prompt IDs | Generated IDs | Whole process | Peak process footprint |
 | ---: | ---: | ---: | ---: | ---: |
@@ -3688,3 +3688,71 @@ This establishes single-record retrieval on these fixtures. Process
 footprint comes from `/usr/bin/time -l` and does not include total
 Metal allocations. The command reported zero process swaps in both runs.
 Raw fixtures, output, and timings are in `build/qwen4-long-context/`.
+
+### Greedy session snapshots
+
+The Metal CLI accepts `--save-session FILE` at the prompt boundary and
+`--load-session FILE` in a fresh process. Use the same Qwen4 checkpoint,
+context capacity, prefill width, and graph settings. A load can also
+append a separately tokenized prompt suffix through `--prompt-file`.
+The format stores the position, PLE token history, exact next-token
+logits, used K/V and pooled index keys, raw index-key ring, recurrent
+and convolution state, and the active PLE convolution rows. MTP
+sessions have their own draft state and are outside this format.
+
+Version 2 checks the layout version, the two opened shards' size and
+nanosecond modification time, the decoder configuration, and payload
+length. It reads no checkpoint or payload checksum. A shard replacement
+or timestamp change may require regenerating the cache. Same-size
+payload corruption can remain undetected. If loading fails, discard
+the cache and replay the original session. If GPU state may have been
+partially loaded, the decoder rejects further use.
+
+A synced temporary file is published under an unused filename. Private
+buffers stream through a reusable 16 MiB Shared buffer. Publication has
+not been qualified for sudden power loss. A cache layout change requires
+a format version bump.
+
+On the 128K fixture above, the 128,678-token prefill produced a
+2.7 GiB snapshot. Loading a version 2 snapshot in a fresh process and
+running generation took 6.43 s combined. All 46 IDs and all 136 output
+bytes matched the earlier no-snapshot run. This includes model startup
+and generation. The earlier hash-based prototype took 21.72 s for the
+same operation in a separate run, not a paired timing series. Raw logs
+are in `build/qwen4-snapshot/niah128-v2.7eyPp7sw/`.
+
+At 4,097 tokens under both Metal validators, version 2 restored the
+initial logits and all eight subsequent logit arrays bit for bit.
+Zeroing K/V, pooled index keys, PLE history, or GDN state independently
+changed all eight arrays. Zeroing the raw index ring changed the newly
+completed pool in all ten layers. Removing the last byte was rejected
+and the partly restored decoder rejected further use.
+
+The 128K continuation trace contains 45 decode steps across ten QSA
+layers. Median adjacent-step Jaccard overlap was 0.479. A simulated
+256 MiB LRU keyed by layer and pool had a cold first step with 5,120
+misses. Across the following steps it hit 87.8%, with 551 median misses
+and 1,114 p95 misses per step. At 8 KiB per pool, p95 corresponds to
+8.70 MiB, before filesystem page rounding or read coalescing. Increasing
+the simulated LRU to 512 MiB did not improve this trace. This experiment
+measures selected IDs and simulated cache occupancy. The CLI restores
+K/V to Metal storage and does not issue per-pool SSD reads. A read-only
+replay of the trace on freshly packed 8 KiB FP16 pools with `F_NOCACHE`
+measured 11.89 ms median and 27.05 ms p95 at 16 read workers. The cold
+first step took 88 ms. Packing was sequential; the replay coalesced
+adjacent extents per layer and excluded Metal upload. The numbers are
+specific to one trace, the immediately written file, and the Python
+reader. Keep sequential restore as the session path for this context
+range. See `build/qwen4-snapshot/niah128.6zKSXcPj/` for the raw trace
+and replay logs.
+
+### Sparse K/V sharing experiment
+
+For a 32K selection trace, a union of eight adjacent queries reduced
+nominal selected K/V reads by 2.5–2.7x on code and 3.2–3.4x on the retrieval
+prompt. A four-row Metal prototype merged sorted pool lists, attached a
+four-bit membership mask, and shared K/V tiles. On those real pool lists
+with synthetic Q/K/V tensors, decoded membership and causality matched,
+and maximum attention output error was below `1.8e-8`. Including the
+list merge and output reduction, it took 1.74–2.56x the baseline GPU time
+on the M2 Max. This rejects that layout for the production path.
