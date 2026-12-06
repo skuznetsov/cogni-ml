@@ -792,6 +792,41 @@ end
       end
     end
 
+    it "rejects large quadratic fallback batches before projecting any rows" do
+      lease = ML::Metal::ProcessLease.acquire
+      block = weights = input = output = workspace = nil
+      begin
+        unless ML::Metal::Device.init!
+          pending!("Metal device is unavailable")
+          next
+        end
+
+        # This shape cannot use the tiled sparse kernel. The batch completes
+        # 515 pools, one more than the native short-context path allows.
+        config = qwen4_sparse_attention_config
+        rows = 1030
+        block = Qwen4MetalAttention.new(config, rows, batched_sparse: true)
+        weights = Qwen4MetalAttentionFixtureWeights.new(qwen4_attention_fixture_data)
+        input = ML::MetalBuffer.from_array(Array(Float32).new(rows * config.n_embd, 1_f32))
+        output = ML::MetalBuffer.new(rows.to_i64 * config.n_embd * sizeof(Float32))
+        workspace = ML::MetalBuffer.new(block.workspace_bytes(rows), ML::StorageMode::Private)
+
+        expect_raises(ArgumentError, /tiled sparse QSA/) do
+          qwen4_attention_metal_batch_step(block.not_nil!, weights.not_nil!, input.not_nil!,
+            output.not_nil!, workspace.not_nil!, 0, rows)
+        end
+        weights.index_query_projections.should eq(0)
+        qwen4_attention_metal_batch_step(block, weights, input, output, workspace, 0, 2)
+      ensure
+        workspace.try &.release
+        output.try &.release
+        input.try &.release
+        weights.try &.close
+        block.try &.close
+        lease.close
+      end
+    end
+
     it "matches the CPU scorer when RoPE positions rotate Q, K, and pooled index keys" do
       inputs = [
         [1_f32, 10_f32], [1_f32, 20_f32],

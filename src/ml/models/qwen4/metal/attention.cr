@@ -49,6 +49,8 @@ require "../../../core/buffer"
       private SHORT_SPLIT_MIN_PREFIX = 1280
       private SHORT_SPLIT_PARTS = 24
       private SHORT_SPLIT_PART_WIDTH = 256 + 2
+      # Native short sessions end at 2,056 positions with four rows per pool.
+      private LEGACY_SPARSE_MAX_POOLS = 514
       private SPARSE_TILE_ROWS = 32
       private SPARSE_PREFILL_PARTS = 4
       private MMA_ROWS = 8
@@ -198,6 +200,11 @@ require "../../../core/buffer"
         unless tokens.in?(1..(@capacity - @count)) && tokens - 1 <= Int32::MAX - position
           raise ArgumentError.new("Qwen4 Metal attention batch exceeds the available positions")
         end
+        last_pool_count = (@count + tokens) // @config.compress_ratio
+        if output && last_pool_count > Math.max(@top_pool_count, LEGACY_SPARSE_MAX_POOLS) && !batched_sparse?
+          raise ArgumentError.new("Qwen4 attention requires tiled sparse QSA for #{last_pool_count} completed pools")
+        end
+
         input_bytes = checked_bytes(tokens, @config.n_embd, "Qwen4 attention input")
         input.validate!(input_bytes, "attention input")
         output.try &.validate!(input_bytes, "attention output")
