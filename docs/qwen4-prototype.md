@@ -4143,3 +4143,54 @@ Metal validators passed 66 specs and a separate exact-logit W512 test
 at 513 and 2,561 tokens, including an intermediate sparse chunk.
 See `build/qwen4-target-1000-100/tail-ab-chunks.log` and
 `tail-validation.log` in the same directory.
+
+### Resident W2 and W2048 kernel probes
+
+At `992f1999`, a matched resident UD-IQ4_XS target replay on the M2 Max
+used Crystal source positions 1,408–1,423. The uninstrumented
+command GPU medians were 18.02 ms at W1 and 24.15 ms at verify W2
+(16 samples each). The timestamp-per-stage replay adds encoder
+boundaries. Its medians locate the extra work, without estimating
+end-to-end generation throughput.
+
+| Stage | W1 GPU | W2 GPU | Increase |
+| --- | ---: | ---: | ---: |
+| GDN Q5_K input | 1.85 ms | 3.31 ms | 1.46 ms |
+| Routed down | 1.62 ms | 2.95 ms | 1.33 ms |
+| Routed gate and up | 2.25 ms | 3.25 ms | 1.00 ms |
+| Greedy head including mHC mix | 1.27 ms | 1.99 ms | 0.72 ms |
+| QSA | 3.39 ms | 3.87 ms | 0.48 ms |
+| PLE | 0.26 ms | 0.51 ms | 0.25 ms |
+
+- **W2 routed down.** An NR4 probe decoded Q4_K once for routes with
+  the same expert and kept independent accumulators. It matched stock
+  bits on 11 fixtures covering 0–8 shared experts, duplicate IDs and an
+  invalid ID. On 480 captured route pairs with 1,779 matching pairs
+  of expert IDs across 7,680 route slots and synthetic packed weights
+  at model shape,
+  it lost all eight pairs (34.77 vs 40.74 ms median aggregate GPU time).
+  Supplying a precomputed route map outside the timed region still
+  lost all eight pairs (34.90 vs 36.20 ms). The precomputed test gives
+  the kernel the map without charging for its production.
+- **W2 short QSA.** Sharing one staged K/V tile between two query rows
+  while preserving their independent split boundaries matched partials
+  bitwise across five positions and both K/V formats. At position 2,049
+  it took about 92 vs 73 microseconds with FP32 K/V and 81 vs 63
+  microseconds with FP16 K/V. This layout halves the number of
+  workgroups and gives each one two sets of accumulators.
+- **W2048 GDN scan.** Four alternative workgroup layouts matched the
+  outputs and final recurrent state bitwise on synthetic inputs with a
+  nonzero initial state. The current four rows per SIMD group and two
+  groups per threadgroup took 3.45 ms per layer. The closest layout
+  took 3.51 ms, and the remaining layouts took 4.19–6.12 ms.
+- **W2 PLE.** Using the existing batched PLE path for verification
+  preserved all 96 continuation IDs per run on code and prose. A
+  Release wall-time panel favored the change in four of four code
+  pairs (18.9 ms median saving per continuation) and two of four
+  prose pairs. The repeated command-timeline panel won two of four
+  pairs on each fixture. Its median GPU savings were 2.5 ms on code
+  and 1.3 ms on prose, within the respective A/A differences of
+  32.6 and 3.2 ms. This experiment checked IDs, not logit parity.
+
+The production kernels are unchanged. See `build/qwen4-next-levers/`
+for the GPU stage replay, isolated kernels and wall/timeline panels.
