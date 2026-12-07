@@ -79,6 +79,76 @@ kernel void qwen4_qsa_score_sparse_tiled_4x128(
   scores[size_t(row) * max_pool_count + pool] = score / sqrt(float(dim));
 }
 
+// Each thread owns two pools for one causal row. The independent float4
+// accumulators visit dimensions in ascending order, matching the production
+// tiled scorer's FP32 order for each dot. Incomplete row/pool cells are left
+// untouched so the caller's invalid-score sentinel remains intact.
+kernel void qwen4_qsa_score_sparse_tiled_2p_4x128(
+    device const float *index_query [[buffer(0)]],
+    device const float *pooled_keys [[buffer(1)]],
+    device float *scores [[buffer(2)]],
+    constant uint &first_count [[buffer(3)]],
+    constant uint &max_pool_count [[buffer(4)]],
+    constant uint &rows [[buffer(5)]],
+    constant uint &compress_ratio [[buffer(7)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  constexpr uint dim = 128u;
+  constexpr uint pools = 16u;
+  constexpr uint threads = 128u;
+  constexpr uint pools_per_thread = 2u;
+  constexpr uint thread_pool_span = pools / pools_per_thread;
+  constexpr uint rows_per_group = threads / thread_pool_span;
+  static_assert(dim * (pools + 1u) * sizeof(float) <= 16u * 1024u,
+                "threadgroup footprint under shader validation");
+  threadgroup float keys[dim][pools + 1u];
+
+  const uint pool_base = group.x * pools;
+  for (uint i = tid; i < pools * dim; i += threads) {
+    const uint local_pool = i / dim;
+    const uint d = i % dim;
+    const uint slot = pool_base + local_pool;
+    keys[d][local_pool] = slot < max_pool_count
+        ? pooled_keys[size_t(slot) * dim + d]
+        : 0.0f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint row = group.y * rows_per_group + tid / thread_pool_span;
+  if (row >= rows) return;
+
+  const uint local_pool = tid % thread_pool_span;
+  const uint pool0 = pool_base + local_pool;
+  const uint pool1 = pool0 + thread_pool_span;
+  const uint pool_count = min(max_pool_count, (first_count + row) / compress_ratio);
+  const bool valid0 = pool0 < pool_count;
+  const bool valid1 = pool1 < pool_count;
+  if (!valid0 && !valid1) return;
+
+  const size_t query_base = size_t(row) * 4u * dim;
+  float4 dot0(0.0f);
+  float4 dot1(0.0f);
+  for (uint d = 0; d < dim; ++d) {
+    const float4 q(index_query[query_base + d],
+                   index_query[query_base + dim + d],
+                   index_query[query_base + 2u * dim + d],
+                   index_query[query_base + 3u * dim + d]);
+    dot0 += q * keys[d][local_pool];
+    dot1 += q * keys[d][local_pool + thread_pool_span];
+  }
+
+  if (valid0) {
+    float score0 = 0.0f;
+    for (uint head = 0; head < 4u; ++head) score0 += max(0.0f, dot0[head]);
+    scores[size_t(row) * max_pool_count + pool0] = score0 / sqrt(float(dim));
+  }
+  if (valid1) {
+    float score1 = 0.0f;
+    for (uint head = 0; head < 4u; ++head) score1 += max(0.0f, dot1[head]);
+    scores[size_t(row) * max_pool_count + pool1] = score1 / sqrt(float(dim));
+  }
+}
+
 // QSA scores are nonnegative, so their FP32 bit patterns sort in numeric
 // order. Canonicalize both signed zero encodings to the same radix key.
 static inline uint qwen4_qsa_sparse_score_key(float score) {

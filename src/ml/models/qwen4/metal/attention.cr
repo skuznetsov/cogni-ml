@@ -56,6 +56,9 @@ require "../../../core/buffer"
       private LEGACY_SPARSE_MAX_POOLS = 514
       private SCORE_TILE = 16
       private SCORE_THREADS = SCORE_TILE * SCORE_TILE
+      private TWO_POOL_SCORE_THREADS = SCORE_THREADS // 2
+      # Keep short queries on the single-pool scorer, which wins at width 1.
+      private TWO_POOL_SCORE_MIN_POOLS = 8192
       private SPARSE_TILE_ROWS = 32
       private SPARSE_CONTEXT_ROWS      = 8 * SPARSE_TILE_ROWS
       private SPARSE_CONTEXT_TAIL_ROWS = 2 * SPARSE_TILE_ROWS
@@ -707,7 +710,14 @@ require "../../../core/buffer"
         encode_cache_rows(encoder, views, q_norm, k_norm, index_q_norm, index_k_norm, position, rows, true)
 
         tiled_score = @config.index_n_head == 4 && @config.index_head_dim == 128
-        score_name = tiled_score ? "qwen4_qsa_score_sparse_tiled_4x128" : "qwen4_qsa_score_sparse_batch"
+        two_pool_score = tiled_score && rows == SPARSE_TILE_ROWS && max_pools >= TWO_POOL_SCORE_MIN_POOLS
+        score_name = if two_pool_score
+                       "qwen4_qsa_score_sparse_tiled_2p_4x128"
+                     elsif tiled_score
+                       "qwen4_qsa_score_sparse_tiled_4x128"
+                     else
+                       "qwen4_qsa_score_sparse_batch"
+                     end
         scorer = ML::Metal::PipelineCache.get_or_compile(score_name, SPARSE_SELECT_SOURCE)
         encoder.set_pipeline(scorer)
         encoder.set_buffer(views[:index_query].buffer, 0, offset: views[:index_query].offset)
@@ -718,7 +728,8 @@ require "../../../core/buffer"
         encoder.set_value(@config.compress_ratio.to_u32, 7)
         if tiled_score
           encoder.set_value(rows.to_u32, 5)
-          encoder.dispatch_threadgroups({(max_pools + SCORE_TILE - 1) // SCORE_TILE, (rows + SCORE_TILE - 1) // SCORE_TILE, 1}, {SCORE_THREADS, 1, 1})
+          threads = two_pool_score ? TWO_POOL_SCORE_THREADS : SCORE_THREADS
+          encoder.dispatch_threadgroups({(max_pools + SCORE_TILE - 1) // SCORE_TILE, (rows + SCORE_TILE - 1) // SCORE_TILE, 1}, {threads, 1, 1})
         else
           encoder.set_value(@config.index_n_head.to_u32, 5)
           encoder.set_value(@config.index_head_dim.to_u32, 6)

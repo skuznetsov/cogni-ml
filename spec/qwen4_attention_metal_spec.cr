@@ -721,13 +721,16 @@ end
       sentinel = -42_f32
       initial = Array.new(rows * pools, sentinel)
       source = {{ read_file("#{__DIR__}/../src/ml/metal/kernels/qwen4/attention_sparse_select.metal") }}
-      scalar, tiled = {false, true}.map do |use_tile|
+      scalar, tiled, two_pool = {
+        {"qwen4_qsa_score_sparse_batch", 128, false},
+        {"qwen4_qsa_score_sparse_tiled_4x128", 256, true},
+        {"qwen4_qsa_score_sparse_tiled_2p_4x128", 128, true},
+      }.map do |name, threads, use_tile|
         scores = ML::MetalBuffer.from_array(initial)
         buffers << scores
         command = ML::Metal::CommandBuffer.new
         encoder = ML::Metal::ComputeEncoder.new(command)
         begin
-          name = use_tile ? "qwen4_qsa_score_sparse_tiled_4x128" : "qwen4_qsa_score_sparse_batch"
           encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile(name, source))
           encoder.set_buffer(query, 0)
           encoder.set_buffer(keys, 1)
@@ -737,11 +740,11 @@ end
           encoder.set_value(ratio.to_u32, 7)
           if use_tile
             encoder.set_value(rows.to_u32, 5)
-            encoder.dispatch_threadgroups({(pools + 15) // 16, (rows + 15) // 16, 1}, {256, 1, 1})
+            encoder.dispatch_threadgroups({(pools + 15) // 16, (rows + 15) // 16, 1}, {threads, 1, 1})
           else
             encoder.set_value(heads.to_u32, 5)
             encoder.set_value(dim.to_u32, 6)
-            encoder.dispatch_threadgroups({(pools + 127) // 128, rows, 1}, {128, 1, 1})
+            encoder.dispatch_threadgroups({(pools + threads - 1) // threads, rows, 1}, {threads, 1, 1})
           end
         ensure
           encoder.end_encoding
@@ -751,6 +754,7 @@ end
       end
 
       tiled.map(&.unsafe_as(UInt32)).should eq(scalar.map(&.unsafe_as(UInt32)))
+      two_pool.map(&.unsafe_as(UInt32)).should eq(scalar.map(&.unsafe_as(UInt32)))
       rows.times do |row|
         completed = (first_count + row) // ratio
         tiled[row * pools, completed].all? { |score| score >= 0_f32 }.should be_true

@@ -4583,3 +4583,38 @@ precisions.
 Raw output for these replays is in `build/qwen4-sparse-ilp/`
 (`confirm128k.log`, `confirm32k.log`, `scale.log`, `screen.log` and
 `w256-production-specs.log`).
+
+### Share sparse QSA query loads across two pools
+
+At 8,192 completed pools or more, a full 32-row tile with four
+128-dimensional index heads runs two independent pool scores per
+thread. This halves the threadgroup width for the same 16-by-16 tile
+and shares query loads. The dot products and head reduction still use
+the original FP32 order. Each pool has its own causal store guard.
+The threadgroup footprint is 8.5 KiB and workspace size is unchanged.
+Other shapes, partial selector tiles and W1 keep their original scorer.
+
+On the M2 Max, an isolated W32 replay lowered scoring from 0.357 to
+0.301 ms with 32,768 pools and from 1.344 to 1.087 ms with 131,072.
+The same change slowed W1 in both cases. In a whole-model, same-binary
+ABBA with 256-row gather groups, the W2048 suffix at position 128,679
+used 2,956.9 versus 2,911.8 ms of GPU time. Median wall time was
+3,003.2 versus 2,979.2 ms, and one of two adjacent wall pairs improved.
+At position 32,762, median GPU time was 2,712.6 versus 2,702.4 ms and
+wall time was 2,757.3 versus 2,745.9 ms, with both wall pairs faster.
+Final logits matched bitwise in every timing arm. The 32K timing
+panel also compared four teacher-forced continuation rows bitwise.
+The production scorer matched all five logit vectors from the
+original 128K replay. All 66 Qwen4 specs passed both Metal validators,
+including a direct comparison of scores and invalid-cell sentinels
+across the three kernels.
+
+Widening gather groups from 256 to 512 or 1,024 saved less than 1.4 ms
+per layer in a single-arm screen while using about 18 or 54 MiB more
+shared workspace. A SIMD-parallel prefix-maximum and exponential
+probe preserved the checked logits but increased the isolated stage
+from 50.6 to 66.6 ms. Neither variant is enabled.
+
+Raw full-model outputs are in `build/qwen4-sparse-ilp/`
+(`register128k.log`, `register32k.log`, `scan-size128k.log`,
+`register-production128k.log`, `register-production-specs.log`).
