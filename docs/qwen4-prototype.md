@@ -4745,3 +4745,51 @@ timed region, the candidate lost all eight adjacent A/B pairs
 The scratch kernel, harness and results are under
 `build/qwen4-width-gate/` (`q4_shared.metal`, `q4_shared.cr`,
 `q4-shared.log`).
+
+### Narrow Q4_K routed down load scheduling
+
+An isolated Release probe on the M2 Max compared the stock NR4
+kernel against an aligned 128-bit header load and a K=512
+specialization that issues the packed loads for both Q4_K blocks
+before accumulating either block. Each arm replayed 480 route
+samples interleaved across four UD-IQ4_XS layers, with recorded
+expert IDs and synthetic FP32 inputs. The probe used freshly
+allocated shared weight buffers. Speedups are medians of eight
+adjacent stock/candidate GPU-time ratios per width, balanced across
+both orders.
+
+| Variant | W1 | W2 |
+| --- | ---: | ---: |
+| Vector header only | 1.015× (5/8) | 0.991× (3/8) |
+| Early packed loads | 1.100× (8/8) | 1.110× (8/8) |
+| Early packed loads and vector headers | 1.116× (8/8) | 1.102× (8/8) |
+
+All three variants matched the stock output bitwise on 4,718,592
+compared values each across W1 and W2 with Metal API and GPU
+Validation. The oracle also rejected a seeded wrong-block nibble
+load. The adjacent A/A pairs varied by up to 2.8% after excluding
+the first W1 pair containing the cold dispatch.
+
+A same-binary full-model Release A/B then switched only the
+resident K=512 W1/W2 routed down dispatch to early packed loads.
+The panel generated 128 IDs on each prompt per run, with paired
+ABBA/BAAB ordering and timing counters disabled.
+
+| Mode and prompt | Stock → candidate, tok/s | Paired median gain | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Greedy, Crystal | 55.35 → 55.76 | 0.33% | 2/4 |
+| Greedy, prose | 56.71 → 57.59 | 1.17% | 4/4 |
+| Native MTP, Crystal | 73.45 → 74.30 | 1.10% | 4/4 |
+| Native MTP, prose | 65.00 → 65.72 | 1.33% | 4/4 |
+
+Generated IDs matched in every arm. A separate greedy A/B also
+matched hashes of all 12 full logit vectors per prompt with both
+Metal validators enabled. The candidates remain experimental
+because both early-load variants fell below the 1.15× isolated
+promotion gate and the full-model gain was small.
+
+The probe and its logs are in `build/qwen4-q4-down-loads/`
+(`release-ab.log`, `combined-ab.log`, `validation.log`,
+`combined-validation.log` and `seeded-defect.log`). The full-model
+logs are in `build/qwen4-tg-sprint/` (`q4-down-payload-greedy.log`,
+`q4-down-payload-mtp.log` and `q4-down-payload-exact.log`).
