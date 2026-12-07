@@ -156,7 +156,7 @@ kernel void qwen4_qsa_prepare(
   }
 }
 
-// Short batches give each head its own SIMD group to spread RoPE across lanes.
+// Give each head its own SIMD group to spread RoPE across lanes.
 kernel void qwen4_qsa_prepare_parallel(
     device const float *q_and_gate [[buffer(0)]],
     device const float *raw_key [[buffer(1)]],

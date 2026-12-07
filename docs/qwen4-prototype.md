@@ -4618,3 +4618,40 @@ from 50.6 to 66.6 ms. Neither variant is enabled.
 Raw full-model outputs are in `build/qwen4-sparse-ilp/`
 (`register128k.log`, `register32k.log`, `scan-size128k.log`,
 `register-production128k.log`, `register-production-specs.log`).
+
+### Reuse SIMD query preparation for full sparse tiles
+
+Full 32-row sparse selector tiles now use the existing SIMD prepare
+kernel. A lane keeps the original FP32 accumulation order for the
+normalization factor, while lanes distribute the elementwise
+normalization and RoPE. Pool construction still precedes the raw-key
+tail write. No workspace is added, and dense prefill, the width-one
+decode path and partial sparse tiles retain their dispatch choices.
+The scalar kernel remains available as the SIMD-width fallback.
+
+In an isolated layer profile at 128K, sparse prepare took 13.0 ms with
+the scalar kernel and 2.9 ms with the SIMD kernel. In a held-out
+full-model ABBA at position 32,762, enabling only SIMD prepare cut
+median W2048 time from 2,742.7 to 2,641.1 ms, with both pairs faster.
+The separate 128K prepare-only panel contained a GPU-time outlier.
+
+In a same-binary combined ABBA at position 128,680, W256 context
+groups, two-pool scoring and SIMD prepare together cut median W2048
+time from 3,064.9 to 2,847.4 ms (668.2 to 719.3 tok/s) versus the
+previous W64 path. GPU time fell from 3,017.6 to 2,806.2 ms, with
+both pairs faster. These rates cover the warmed 2,048-token suffix on
+the M2 Max with UD-IQ4_XS and FP16 K/V. The final and four
+teacher-forced continuation logit vectors matched bitwise in every
+arm. Additional matched pairs at positions 32,764 and 32,765 give
+full-tile replay coverage of all four pool-start residues across the
+32K and 128K panels.
+
+The production gate passed all 66 Qwen4 specs with Metal API and
+GPU Validation, including the mixed dense-to-sparse fixture with a
+partial tail in both K/V formats. A separate 128K production replay
+matched all five logit vectors from the pre-change reference bitwise.
+
+Raw outputs are in `build/qwen4-sparse-ilp/` (`prep-score128k.log`,
+`prepare128k.log`, `prepare32k.log`, `combined128k.log`,
+`prepare-residue-3.log`, `prepare-residue-4.log`,
+`prepare-production-specs.log`, `prepare-production128k.log`).

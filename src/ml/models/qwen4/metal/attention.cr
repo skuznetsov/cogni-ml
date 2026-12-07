@@ -579,7 +579,7 @@ require "../../../core/buffer"
         *,
         prepare_query : Bool = true,
       ) : Nil
-        prepare = narrow_prepare_pipeline if tokens <= 2
+        prepare = parallel_prepare_pipeline if tokens <= 2 || (prepare_index_query && tokens == SPARSE_TILE_ROWS)
         parallel = !prepare.nil?
         prepare ||= @kv_f16 ? ML::Metal::PipelineCache.get_or_compile("qwen4_qsa_prepare_f16", SOURCE_F16) : pipeline("qwen4_qsa_prepare")
         encoder.set_pipeline(prepare)
@@ -622,7 +622,7 @@ require "../../../core/buffer"
         end
       end
 
-      private def narrow_prepare_pipeline : ML::Metal::ComputePipeline?
+      private def parallel_prepare_pipeline : ML::Metal::ComputePipeline?
         prepare = if @kv_f16
                     ML::Metal::PipelineCache.get_or_compile("qwen4_qsa_prepare_parallel_f16", SOURCE_F16)
                   else
