@@ -4552,3 +4552,34 @@ Replay sources and raw logs are in `build/qwen4-exact-pp-next/`
 (`w64-full-summary.log`, `w64-stage-summary.log`,
 `w64-continuation-summary.log`, `w64-32k-summary.log` and
 `w64-production-specs.log`).
+
+### Gather up to eight sparse QSA tiles per dispatch
+
+Full sparse groups now gather and merge 256 rows at once. Remaining
+rows use groups of 64 or a selector tile of up to 32. Causal cache preparation
+and pool selection still advance in 32-row tiles, and each complete tile
+uses four gather partitions. The additional shared attention workspace
+is bounded by 13.60 MiB for the real model relative to the 64-row path.
+
+Same-binary Release replays on the M2 Max used 2,048 Crystal code tokens
+after one untimed row, resident UD-IQ4_XS weights and FP16 K/V. Each arm
+restored the same prefix snapshot. At position 128,679 the mirrored
+64/128/256 panel gave median wall times of 3,055.1, 3,015.1 and 2,998.4 ms.
+At position 32,762 the 64/256 ABBA gave 2,816.4 and 2,757.5 ms. Both
+pairs at each prefix favored 256 over 64. The final logits and four
+successive teacher-forced logit rows matched bitwise in all arms.
+
+An independent layer-3 replay at position 128,679 measured gather
+and merge at 56.71 ms (32 pairs) for 64 rows and 50.58 ms (eight pairs)
+for 256. A screening variant that computed eight scores ahead of the
+ordered softmax update matched logits but increased stage time from
+56.85 to 58.80 ms at width 64.
+
+All 66 Qwen4 examples passed under Metal API and GPU validation. The
+dense-to-sparse regression covers a 256-row group, a 64-row group and
+a two-row tail against CPU and rowwise Metal references in both K/V
+precisions.
+
+Raw output for these replays is in `build/qwen4-sparse-ilp/`
+(`confirm128k.log`, `confirm32k.log`, `scale.log`, `screen.log` and
+`w256-production-specs.log`).

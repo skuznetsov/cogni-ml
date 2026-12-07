@@ -57,7 +57,8 @@ require "../../../core/buffer"
       private SCORE_TILE = 16
       private SCORE_THREADS = SCORE_TILE * SCORE_TILE
       private SPARSE_TILE_ROWS = 32
-      private SPARSE_CONTEXT_ROWS = 2 * SPARSE_TILE_ROWS
+      private SPARSE_CONTEXT_ROWS      = 8 * SPARSE_TILE_ROWS
+      private SPARSE_CONTEXT_TAIL_ROWS = 2 * SPARSE_TILE_ROWS
       private SPARSE_PREFILL_PARTS = 4
       private MMA_ROWS = 8
       private MMA_THREADS = 128
@@ -307,7 +308,7 @@ require "../../../core/buffer"
             rows = sparse_context_rows(tokens - row)
             first_slot = @count
             # Reuse score scratch while keeping queries, gates and selections
-            # from both tiles available to the combined context dispatch.
+            # from every tile available to the combined context dispatch.
             tile = 0
             while tile < rows
               tile_rows = Math.min(rows - tile, SPARSE_TILE_ROWS)
@@ -330,6 +331,7 @@ require "../../../core/buffer"
 
       private def sparse_context_rows(remaining : Int32) : Int32
         return SPARSE_CONTEXT_ROWS if remaining >= SPARSE_CONTEXT_ROWS
+        return SPARSE_CONTEXT_TAIL_ROWS if remaining >= SPARSE_CONTEXT_TAIL_ROWS
         Math.min(remaining, SPARSE_TILE_ROWS)
       end
 

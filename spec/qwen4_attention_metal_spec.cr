@@ -557,10 +557,10 @@ end
         cache_only_tail: 13, kv_f16: kv_f16)
       qwen4_attention_assert_batch_parity(clean_expected, ring_clean)
       ring_replayed.should eq(ring_clean)
-      # The sparse route begins mid-chunk, then runs two full tiles and
-      # a small tail. Compare every attention output with an independent CPU
-      # prefix and the legacy per-row Metal selector.
-      wide = Array.new(71) { |row| qwen4_qsa_input(100 + row) }
+      # The sparse route begins mid-chunk, then runs a 256-row group,
+      # a 64-row group, and a short tail. Compare every attention output
+      # with an independent CPU prefix and the legacy per-row Metal selector.
+      wide = Array.new(327) { |row| qwen4_qsa_input(100 + row) }
       expected, legacy = qwen4_attention_run_qsa_batch(config, cpu_weights, metal_weights.not_nil!,
         prefix_inputs[0, 10], qwen4_qsa_positions[0, 10], wide, 50, kv_f16: kv_f16)
       _, sparse = qwen4_attention_run_qsa_batch(config, cpu_weights, metal_weights.not_nil!,
