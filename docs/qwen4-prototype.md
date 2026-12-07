@@ -3931,12 +3931,14 @@ Logs are in `build/qwen4-restore-timing/`.
 
 ### GPU reduction of resident long-context greedy logits
 
-For resident graph contexts above 2,056 positions, a two-stage Metal
-reduction follows the ordinary FP32 vocabulary projection in the same
-encoder. The host reads the ID and a validity word. The reduction retains
-lowest-ID ties, including signed zero, and checks every logit for NaN or
-infinity. Checkpoints and the full-logits API retain the FP32 projection.
-Short and windowed greedy use the direct Shared scan.
+The first implementation enabled a two-stage Metal reduction for resident
+graph contexts above 2,056 positions. It follows the ordinary FP32
+vocabulary projection in the same encoder. The host reads the ID and a
+validity word. The reduction retains lowest-ID ties, including signed
+zero, and checks every logit for NaN or infinity. Checkpoints and the
+full-logits API retain the FP32 projection. The short-context extension
+below enables the same reduction for all resident graphs. Windowed
+greedy continues to scan the Shared logits on the host.
 
 The follow-up Release probe at 128K used six orders of contiguous
 12-step blocks. Each arm fed the same 36 recorded input IDs per order,
@@ -4991,3 +4993,34 @@ seven output IDs after a 2,050-token prefix crossing the QSA cutoff.
 Source and logs are in `build/qwen4-moe-overlap.wBzeekWV/` under
 `snapshot/`, `summary.log`, `release-*.log`, `validation-*.log`,
 and `barrier-*`.
+
+### GPU reduction of short resident greedy logits
+
+A Release A/B at 11baceb2 compared the direct Shared-buffer CPU scan
+against the existing strict GPU reduction on an M2 Max with resident
+UD-IQ4_XS, a context limit of 2,056 and fast prefill width 1,536.
+Each trial generated 64 IDs and measured the 63 steps after the first
+token. Each prompt ran 12 matched GPU-vs-CPU pairs and six A/A pairs.
+Every arm produced the same 64 IDs per prompt. The measured candidate
+ran 63 GPU reductions per trial and added no command buffers.
+
+| Prompt | CPU scan wall/token | GPU reduction wall/token | Paired median saved | GPU wins |
+| --- | ---: | ---: | ---: | ---: |
+| Crystal 1,536 | 16.89 ms | 16.21 ms | 0.683 ms | 12/12 |
+| Prose 88 | 16.45 ms | 15.78 ms | 0.683 ms | 11/12 |
+
+Paired GPU time increased by 0.065 and 0.054 ms/token, respectively.
+The paired wall-minus-GPU gap fell by 0.716 and 0.737 ms/token.
+The A/A median absolute wall differences were 0.232 and 0.244 ms/token.
+Median summed command-buffer GPU time as a share of wall time rose
+from 91.2% to 95.4% on Crystal and from 90.8% to 94.9% on prose.
+The host reads two 32-bit words per step in place of scanning 248,320
+FP32 logits. The first-token path and the full-logits API keep their
+existing behavior. The next step still needs the token ID on the host
+for embedding and PLE input preparation.
+
+With both Metal validators enabled, all 68 examples passed. The Release
+CLI matched all 12 generated IDs per prompt against both validated A/B
+arms, including the first token.
+
+Logs and the A/B harness are in `build/qwen4-short-gpu-greedy.cDhwvSwZ/`.

@@ -279,7 +279,7 @@ require "./strict_argmax"
           raise ArgumentError.new("Qwen4 MTP requires resident weights, batch width of at least two, and a Q6_K output head")
         end
         @mixing = Mhc.new(@width, @streams, rank, eps)
-        @reduce_greedy_on_gpu = resident && batched_sparse
+        @reduce_greedy_on_gpu = resident
         @activation, @block, @logits, @scratch = begin
           if mtp
             @greedy_head = GreedyHead.new(@width, @vocab, 2)
