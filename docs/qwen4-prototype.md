@@ -4734,3 +4734,14 @@ Raw evidence is in `build/qwen4-tg-sprint/` (`paired-tg-greedy.log`,
 `build/qwen4-width-gate/` (`iq4-pair.log`, `paired-specs.log`,
 `reject-pool.log`, `width-tg.log`, `qsa-w4-fixed.log`,
 `stage-paired.log`, `omlx-depth.log`, `omlx-ablation.log`, `omlx-moe-ablation.log`).
+
+A follow-up W2 Q4_K down probe supplied precomputed partner indices
+for the 1,779 shared expert pairs in the 480-route-pair tape. It
+reused each matched expert's packed NR4 weights across both input
+rows. Four real layers were interleaved, and all 786,432 compared
+values matched bitwise. With partner discovery already outside the
+timed region, the candidate lost all eight adjacent A/B pairs
+(34.93 → 37.12 ms GPU across the tape). This version is not enabled.
+The scratch kernel, harness and results are under
+`build/qwen4-width-gate/` (`q4_shared.metal`, `q4_shared.cr`,
+`q4-shared.log`).
