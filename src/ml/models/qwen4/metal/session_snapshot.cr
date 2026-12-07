@@ -11,10 +11,12 @@ module ML::GGUF::Qwen4::Metal
   class SessionSnapshot
     MAGIC                 = "Q4SS".to_slice
     VERSION               = 2_i32
+    JOURNAL_MAGIC         = "Q4SJ".to_slice
+    JOURNAL_VERSION       = 1_i32
     STAGING_BYTES         = 16 * 1024 * 1024
     MAX_BLIT_OFFSET_BYTES = Int32::MAX.to_i64 + 1_i64
 
-    @io : IO
+    @io : File
     @restoring : Bool
     @remaining_bytes : Int64
     @staging : ML::MetalBuffer?
@@ -23,32 +25,34 @@ module ML::GGUF::Qwen4::Metal
     @restore_commands = StaticArray(ML::Metal::CommandBuffer?, 2).new(nil)
     @restore_slot = 0
 
-    private def initialize(@io : IO, @restoring : Bool, file_size : Int64 = 0_i64)
+    private def initialize(@io : File, @restoring : Bool, journal : Bool, file_size : Int64 = 0_i64)
       @remaining_bytes = file_size
       @staging = nil
       @finished = false
 
+      expected_magic = journal ? JOURNAL_MAGIC : MAGIC
+      version = journal ? JOURNAL_VERSION : VERSION
       if @restoring
-        minimum_size = MAGIC.size.to_i64 + sizeof(Int32)
+        minimum_size = expected_magic.size.to_i64 + sizeof(Int32)
         if file_size < minimum_size
           raise ArgumentError.new("Qwen4 session snapshot is truncated")
         end
 
-        magic = Bytes.new(MAGIC.size)
+        magic = Bytes.new(expected_magic.size)
         read_bytes(magic)
-        unless magic == MAGIC
+        unless magic == expected_magic
           raise ArgumentError.new("Invalid Qwen4 session snapshot magic")
         end
-        unless read_int == VERSION
+        unless read_int == version
           raise ArgumentError.new("Unsupported Qwen4 session snapshot version")
         end
       else
-        write_bytes(MAGIC)
-        write_int(VERSION)
+        write_bytes(expected_magic)
+        write_int(version)
       end
     end
 
-    def self.write(path : String, &block : SessionSnapshot -> Nil) : Nil
+    def self.write(path : String, *, journal : Bool = false, &block : SessionSnapshot -> Nil) : Nil
       directory = File.dirname(path)
       directory = "." if directory.empty?
       FileUtils.mkdir_p(directory)
@@ -58,7 +62,7 @@ module ML::GGUF::Qwen4::Metal
       temporary_path = temporary.path
       stream = nil.as(SessionSnapshot?)
       begin
-        stream = new(temporary, false)
+        stream = new(temporary, false, journal)
         yield stream.not_nil!
         temporary.flush
         sync_file!(temporary)
@@ -75,7 +79,7 @@ module ML::GGUF::Qwen4::Metal
       end
     end
 
-    def self.read(path : String, &block : SessionSnapshot -> T) : T forall T
+    def self.read(path : String, *, journal : Bool = false, &block : SessionSnapshot -> T) : T forall T
       path_info = File.info?(path, false) || raise ArgumentError.new("Qwen4 session snapshot does not exist")
       unless path_info.file? && !path_info.symlink?
         raise ArgumentError.new("Qwen4 session snapshot must be a regular non-symlink file")
@@ -88,7 +92,7 @@ module ML::GGUF::Qwen4::Metal
         unless opened_info.same_file?(path_info) && opened_info.size == path_info.size
           raise ArgumentError.new("Qwen4 session snapshot changed while opening")
         end
-        stream = new(file, true, opened_info.size)
+        stream = new(file, true, journal, opened_info.size)
         result = yield stream.not_nil!
         stream.not_nil!.finish_read!
         result
@@ -151,16 +155,29 @@ module ML::GGUF::Qwen4::Metal
     # reader into a buffer. All mutable decode-state buffers in Qwen4 are
     # Private; their ranges are staged in bounded chunks and each blit waits
     # for completion before the host reads or rewrites the Shared staging area.
-    def transfer(buffer : ML::MetalBuffer, offset : Int64, length : Int64) : Nil
+    def transfer(buffer : ML::MetalBuffer, offset : Int64, length : Int64, *, restore_buffer : Bool = true) : Nil
       ensure_open!
       validate_range!(buffer, offset, length)
       return if length == 0
 
       if @restoring
-        transfer_into(buffer, offset, length)
+        if restore_buffer
+          transfer_into(buffer, offset, length)
+        else
+          skip(length)
+        end
       else
         transfer_out(buffer, offset, length)
       end
+    end
+
+    def skip(length : Int64) : Nil
+      ensure_mode!(restoring: true)
+      unless length.in?(0_i64..@remaining_bytes)
+        raise ArgumentError.new("Qwen4 session snapshot payload is truncated or oversized")
+      end
+      @io.seek(length, IO::Seek::Current)
+      @remaining_bytes -= length
     end
 
     def close : Nil

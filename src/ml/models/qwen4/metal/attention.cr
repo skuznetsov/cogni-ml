@@ -159,28 +159,31 @@ require "../../../core/buffer"
 
       # Decoder sessions use contiguous positions starting at zero.
       # Write only the populated KV rows, raw tail and completed pools.
-      def transfer_session(snapshot : SessionSnapshot, count : Int32) : Nil
+      def transfer_session(snapshot : SessionSnapshot, count : Int32, start : Int32, restore_state : Bool) : Nil
         ensure_open!
-        unless count.in?(1..@capacity)
+        unless count.in?(1..@capacity) && start.in?(0...count)
           raise IO::Error.new("Invalid Qwen4 attention session length")
         end
         history_floor = Math.max(0, count - @raw_index_tail_slots)
         if snapshot.restoring?
-          raise IO::Error.new("Qwen4 attention restore requires an empty cache") unless @count == 0
+          raise IO::Error.new("Qwen4 attention restore does not start at the cache tail") unless @count == start
         elsif @count != count || @last_position != count - 1 ||
-              @raw_index_history_floor != history_floor || (0...count).any? { |i| @positions[i] != i }
+              @raw_index_history_floor != history_floor || (start...count).any? { |i| @positions[i] != i }
           raise IO::Error.new("Qwen4 attention cache is outside the sequential session format")
         end
 
-        kv_bytes = @kv_row_bytes * count
+        kv_start = @kv_row_bytes * start
+        kv_bytes = @kv_row_bytes * (count - start)
         index_row_bytes = @config.index_head_dim.to_i64 * sizeof(Float32)
-        snapshot.transfer(@cache, @key_offset, kv_bytes)
-        snapshot.transfer(@cache, @value_offset, kv_bytes)
-        snapshot.transfer(@cache, @raw_index_tail_offset, index_row_bytes * Math.min(count, @raw_index_tail_slots))
-        snapshot.transfer(@cache, @pooled_key_offset, index_row_bytes * (count // @config.compress_ratio))
+        pool_start = start // @config.compress_ratio
+        pools = count // @config.compress_ratio - pool_start
+        snapshot.transfer(@cache, @key_offset + kv_start, kv_bytes)
+        snapshot.transfer(@cache, @value_offset + kv_start, kv_bytes)
+        snapshot.transfer(@cache, @raw_index_tail_offset, index_row_bytes * Math.min(count, @raw_index_tail_slots), restore_buffer: restore_state)
+        snapshot.transfer(@cache, @pooled_key_offset + index_row_bytes * pool_start, index_row_bytes * pools)
 
         if snapshot.restoring?
-          count.times { |i| @positions[i] = i }
+          (start...count).each { |i| @positions[i] = i }
           @count = count
           @last_position = count - 1
           @raw_index_history_floor = history_floor

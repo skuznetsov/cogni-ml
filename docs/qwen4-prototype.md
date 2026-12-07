@@ -3713,6 +3713,37 @@ buffers stream through a reusable 16 MiB Shared buffer. Publication has
 not been qualified for sudden power loss. A cache layout change requires
 a format version bump.
 
+Use `--session-journal DIR` to checkpoint a greedy session after prefill
+and again after generation. Start with a new directory path and a prompt,
+or resume an existing journal with an optional prompt suffix. The journal
+consumes the last emitted non-stop token so resuming starts at the next
+token. Reserve one more position than for the single-file CLI. An existing
+version 2 snapshot can seed a new journal via `--load-session FILE`.
+
+Each checkpoint publishes an immutable segment named by the previous
+committed position. It appends K/V rows and completed index pools, plus
+the current logits and recurrent state. Restore checks segment continuity,
+loads the K/V and pools from each segment, and loads the mutable state
+from the last one. A failed append leaves the earlier segments available.
+Keep the directory together. The format retains roughly 64 MiB of mutable
+state per checkpoint on disk, so it is intended for prefill and generation
+boundaries. Restore still loads all K/V into Metal storage. If a journal
+cannot be loaded, discard it and replay the original session.
+
+On the M2 Max, a Release run imported the 128,678-token FP16 snapshot
+below. In that process, two full saves of the extended session wrote
+2.67 GiB each in 1,411.1 and 1,799.9 ms. The journal wrote its initial
+2.67 GiB in 1,168.9 ms, then appended three prefill tokens in 47.5 ms
+and one decode token in 39.3 ms. Each append wrote about 64 MiB, including
+the new state. Restoring the journal took 621.7 ms and reproduced the
+current logits and all five subsequent logit arrays bit for bit. These
+are phase timings from one run, excluding model startup and inference.
+The 2,057-position fixture also matched bit for bit under both Metal
+validators across the sparse cutoff. It rejected a missing middle segment
+and a truncated final segment. A separate CLI run in two fresh processes
+reproduced the eight IDs and output bytes of one uninterrupted process.
+Raw logs are in `build/qwen4-journal/run.DOdwbE6x/`.
+
 On the 128K fixture above, the 128,678-token prefill produced a
 2.7 GiB snapshot. Loading a version 2 snapshot in a fresh process and
 running generation took 6.43 s combined. All 46 IDs and all 136 output

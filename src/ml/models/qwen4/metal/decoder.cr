@@ -44,6 +44,8 @@ require "./mtp/draft"
       @failed = false
       @previous : Int32? = nil
       @previous_previous : Int32? = nil
+      @journal_path : String? = nil
+      @journal_position = 0
       @hidden : Int32
       @streams : Int32
       @rank : Int32
@@ -181,13 +183,7 @@ require "./mtp/draft"
         graph = snapshot_graph
         raise ArgumentError.new("Qwen4 session snapshot requires prefill or a decoded step") if @position == 0
         SessionSnapshot.write(path) do |snapshot|
-          transfer_shard_info(snapshot)
-          snapshot.write_int(@context)
-          snapshot.write_int(@prefill_batch)
-          snapshot.write_int(snapshot_mode)
-          snapshot.write_int(@position)
-          snapshot.write_int(@previous.not_nil!)
-          snapshot.write_int(@previous_previous || -1)
+          write_session_header(snapshot)
           graph.transfer_session(snapshot, @position)
         end
       end
@@ -196,26 +192,104 @@ require "./mtp/draft"
         graph = snapshot_graph
         raise ArgumentError.new("Qwen4 session restore requires a fresh decoder") unless @position == 0
         position, previous, previous_previous = SessionSnapshot.read(path) do |snapshot|
-          transfer_shard_info(snapshot)
-          unless snapshot.read_int == @context &&
-                 snapshot.read_int == @prefill_batch && snapshot.read_int == snapshot_mode
-            raise ArgumentError.new("Qwen4 snapshot graph configuration differs")
+          header = read_session_header(snapshot)
+          # A failed or incomplete transfer can leave private buffers partially restored.
+          @failed = true
+          graph.transfer_session(snapshot, header[0])
+          header
+        end
+        finish_session_restore(graph, position, previous, previous_previous)
+      end
+
+      def save_session_journal(path : String) : Nil
+        graph = snapshot_graph
+        raise ArgumentError.new("Qwen4 session journal requires prefill or a decoded step") if @position == 0
+        directory = File.expand_path(path)
+        if bound = @journal_path
+          raise ArgumentError.new("Decoder is bound to another Qwen4 session journal") unless bound == directory
+        else
+          FileUtils.mkdir_p(File.dirname(directory))
+          Dir.mkdir(directory)
+          @journal_path = directory
+        end
+        start = @journal_position
+        return if start == @position
+        SessionSnapshot.write(journal_segment(directory, start), journal: true) do |snapshot|
+          snapshot.write_int(start)
+          write_session_header(snapshot)
+          graph.transfer_session(snapshot, @position, start: start)
+        end
+        @journal_position = @position
+      end
+
+      def restore_session_journal(path : String) : Array(Float32)
+        graph = snapshot_graph
+        raise ArgumentError.new("Qwen4 session restore requires a fresh decoder") unless @position == 0
+        directory = File.expand_path(path)
+        unless File.info?(directory, false).try(&.directory?)
+          raise ArgumentError.new("Qwen4 session journal must be a non-symlink directory")
+        end
+        segments = Dir.children(directory).select { |name| name.ends_with?(".q4sj") }.sort!
+        raise ArgumentError.new("Qwen4 session journal has no committed segments") if segments.empty?
+
+        position = 0
+        previous = previous_previous = -1
+        segments.each_with_index do |name, index|
+          segment = journal_segment(directory, position)
+          unless File.basename(segment) == name
+            raise ArgumentError.new("Qwen4 session journal contains a gap or invalid segment name")
           end
-          count = snapshot.read_int
-          last = snapshot.read_int
-          earlier = snapshot.read_int
-          valid_earlier = count == 1 ? earlier == -1 : earlier.in?(0...@vocab_size)
-          unless count.in?(1..@context) && last.in?(0...@vocab_size) && valid_earlier
-            raise IO::Error.new("Invalid Qwen4 snapshot position or token history")
-          end
-          begin
-            graph.transfer_session(snapshot, count)
-            {count, last, earlier}
-          ensure
-            # A failed or incomplete transfer can leave private buffers partially restored.
+          start = position
+          position, previous, previous_previous = SessionSnapshot.read(segment, journal: true) do |snapshot|
+            unless snapshot.read_int == start
+              raise ArgumentError.new("Qwen4 session journal segment starts at the wrong position")
+            end
+            header = read_session_header(snapshot)
+            unless header[0] > start
+              raise ArgumentError.new("Qwen4 session journal segment does not advance the position")
+            end
             @failed = true
+            graph.transfer_session(snapshot, header[0], start: start, restore_state: index == segments.size - 1)
+            header
           end
         end
+        logits = finish_session_restore(graph, position, previous, previous_previous)
+        @journal_path = directory
+        @journal_position = position
+        logits
+      end
+
+      private def journal_segment(directory : String, start : Int32) : String
+        File.join(directory, start.to_s.rjust(10, '0') + ".q4sj")
+      end
+
+      private def write_session_header(snapshot : SessionSnapshot) : Nil
+        transfer_shard_info(snapshot)
+        snapshot.write_int(@context)
+        snapshot.write_int(@prefill_batch)
+        snapshot.write_int(snapshot_mode)
+        snapshot.write_int(@position)
+        snapshot.write_int(@previous.not_nil!)
+        snapshot.write_int(@previous_previous || -1)
+      end
+
+      private def read_session_header(snapshot : SessionSnapshot) : Tuple(Int32, Int32, Int32)
+        transfer_shard_info(snapshot)
+        unless snapshot.read_int == @context &&
+               snapshot.read_int == @prefill_batch && snapshot.read_int == snapshot_mode
+          raise ArgumentError.new("Qwen4 snapshot graph configuration differs")
+        end
+        count = snapshot.read_int
+        last = snapshot.read_int
+        earlier = snapshot.read_int
+        valid_earlier = count == 1 ? earlier == -1 : earlier.in?(0...@vocab_size)
+        unless count.in?(1..@context) && last.in?(0...@vocab_size) && valid_earlier
+          raise IO::Error.new("Invalid Qwen4 snapshot position or token history")
+        end
+        {count, last, earlier}
+      end
+
+      private def finish_session_restore(graph : Graph, position : Int32, previous : Int32, previous_previous : Int32) : Array(Float32)
         logits = graph.session_logits
         @position = position
         @previous = previous

@@ -31,10 +31,10 @@ require "./session_snapshot"
         @history.release
       end
 
-      def transfer_session(snapshot : SessionSnapshot, count : Int32) : Nil
+      def transfer_session(snapshot : SessionSnapshot, count : Int32, restore_state : Bool) : Nil
         slots = (@taps - 1) * @dilation + 1
         bytes = Math.min(count, slots).to_i64 * @channels * sizeof(Float32)
-        snapshot.transfer(@history, 0_i64, bytes)
+        snapshot.transfer(@history, 0_i64, bytes, restore_buffer: restore_state)
       end
 
       def workspace_bytes(tokens : Int32 = 1) : Int64

@@ -50,12 +50,12 @@ require "./session_snapshot"
         @verification_pending = false
       end
 
-      def transfer_session(snapshot : SessionSnapshot) : Nil
+      def transfer_session(snapshot : SessionSnapshot, restore_state : Bool) : Nil
         if @verification_pending || @initialized == snapshot.restoring?
           raise IO::Error.new("Qwen4 recurrent state is outside the session boundary")
         end
-        snapshot.transfer(ensure_open!, 0_i64, state_bytes)
-        @initialized = true if snapshot.restoring?
+        snapshot.transfer(ensure_open!, 0_i64, state_bytes, restore_buffer: restore_state)
+        @initialized = true if snapshot.restoring? && restore_state
       end
 
       # Appends one token's Qwen4 recurrent-attention work to the caller's

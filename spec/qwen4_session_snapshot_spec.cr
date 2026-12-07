@@ -15,6 +15,27 @@ private def with_snapshot_directory(&)
 end
 
 describe Snapshot do
+  it "opens journal segments separately and skips bounded historical state" do
+    with_snapshot_directory do |directory|
+      path = File.join(directory, "0000000000.q4sj")
+      Snapshot.write(path, journal: true) do |stream|
+        stream.write_int(0)
+        stream.write_long(123_i64)
+        stream.write_int(9)
+      end
+      expect_raises(ArgumentError, /magic/) { Snapshot.read(path, &.read_int) }
+      Snapshot.read(path, journal: true) do |stream|
+        stream.read_int.should eq(0)
+        expect_raises(ArgumentError, /payload/) { stream.skip(13_i64) }
+        stream.skip(8_i64)
+        stream.read_int.should eq(9)
+      end
+      expect_raises(ArgumentError, /already exists/) do
+        Snapshot.write(path, journal: true) { |stream| stream.write_int(1) }
+      end
+    end
+  end
+
   it "publishes a complete snapshot and preserves it on repeated saves" do
     with_snapshot_directory do |directory|
       path = File.join(directory, "state.q4ss")

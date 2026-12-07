@@ -335,20 +335,20 @@ require "./strict_argmax"
         @buffers.each(&.release)
       end
 
-      def transfer_session(snapshot : SessionSnapshot, count : Int32) : Nil
+      def transfer_session(snapshot : SessionSnapshot, count : Int32, *, start : Int32 = 0, restore_state : Bool = true) : Nil
         raise IO::Error.new("Qwen4 graph is closed") if @closed
         unless snapshot.restoring? || @logits_at == count
           raise ArgumentError.new("Qwen4 session snapshot requires logits at its last position")
         end
-        snapshot.transfer(@logits.buffer, @logits.offset, @vocab.to_i64 * sizeof(Float32))
+        snapshot.transfer(@logits.buffer, @logits.offset, @vocab.to_i64 * sizeof(Float32), restore_buffer: restore_state)
         @layers.each do |layer|
           case layer
-          when AttentionBlock then layer.transfer_session(snapshot, count)
-          when RecurrentBlock then layer.transfer_session(snapshot)
+          when AttentionBlock then layer.transfer_session(snapshot, count, start, restore_state)
+          when RecurrentBlock then layer.transfer_session(snapshot, restore_state)
           end
         end
-        @ple.not_nil!.transfer_session(snapshot, count)
-        @logits_at = count if snapshot.restoring?
+        @ple.not_nil!.transfer_session(snapshot, count, restore_state)
+        @logits_at = count if snapshot.restoring? && restore_state
       end
 
       def current_greedy_id : Int32
