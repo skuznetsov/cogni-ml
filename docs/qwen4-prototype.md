@@ -4655,3 +4655,22 @@ Raw outputs are in `build/qwen4-sparse-ilp/` (`prep-score128k.log`,
 `prepare128k.log`, `prepare32k.log`, `combined128k.log`,
 `prepare-residue-3.log`, `prepare-residue-4.log`,
 `prepare-production-specs.log`, `prepare-production128k.log`).
+
+### Sparse scorer and MTP follow-up probes
+
+A four-pool scorer kept the exact score order and causal sentinels but
+lost to the two-pool kernel on the isolated W32 path. At 128K positions
+the median increased from 0.3510 to 0.4704 ms. At 256K it increased
+from 0.6942 to 0.9345 ms. A 35-row holdout at 128K also lost, from
+0.4416 to 0.5764 ms. The scratch kernel and replay logs are under
+`build/qwen4-score-fourpool/`.
+
+An uninstrumented Release target oracle exercised W2 commit and
+rollback at positions 2,046 and 2,058 (pool-start residue two). After
+each transaction, all four full greedy logit vectors matched a W1
+continuation bitwise, for 16 matching vectors across dense and sparse
+QSA. The rollback replay reuses the rejected slot for the same token
+to check cache recovery on that tape.
+Wider verification, different rejected proposals, and generation
+throughput are outside this check. See
+`build/qwen4-width-gate/rollback-release-fast.log`.
