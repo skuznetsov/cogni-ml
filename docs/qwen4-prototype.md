@@ -4894,3 +4894,41 @@ passed all 68 examples with the same validation settings.
 The logs are in `build/qwen4-mhc-ushort/` (`release.log`,
 `integrated-{isolated,validation,specs,cutoff}.log`, and
 `matched-full-w2.log`).
+
+### Narrow MoE down and combine scheduling
+
+At 51684b04, a Release probe replayed 480 recorded route pairs against
+four resident UD-IQ4_XS layers with synthetic FP32 inputs. The control
+used the K=512 routed Q4_K kernel, the shared Q8_0 projection, and the
+ordered MoE combine. Two variants fused the three dispatches into one.
+The nine-SIMD-group layout dedicated one group to each routed expert
+and one to the shared projection for each four output channels. The
+five-group layout ran two routed ranks per group. Both retained the
+stock FP32 reduction and accumulation order.
+
+The nine-group variant reduced W1 GPU time by 2.69% and 4.81% in two
+balanced panels (8/8 and 7/8 pairs). It increased W2 time by 4.32%
+and 4.35% (0/8 wins in both panels). The five-group layout lost all
+eight pairs at each width, adding 28.98% at W1 and 20.91% at W2.
+Neither fusion variant was integrated.
+
+A separate probe kept the stock kernels and overlapped only the
+independent down projections in a concurrent encoder. It used a
+barrier before combine and another before reusing the workspace.
+Across two balanced panels it won 16/16 pairs at each width.
+Paired median GPU savings were 6.88% and 6.25% at W1 and 5.04%
+and 4.70% at W2. Simple extrapolation to 40 layers gives about
+0.12 ms per W1 step and 0.15 ms per W2 round. The experiment
+does not measure decoder wall time or the cost of introducing
+concurrent encoder segments in the complete graph. One W2 A/A
+pair varied by 2.81 ms across the tape, exceeding the paired saving
+on that tape. The W2 result repeated with held-out A/A variation
+at or below 0.23 ms.
+
+Each candidate matched 294,912 final floats bitwise with output
+bounds checks, Metal API Validation, and Metal GPU Validation.
+The oracle flagged an injected wrong final output. Benchmarks
+used no per-dispatch timestamps. The source and logs are in
+`build/qwen4-fused-down.8Mm0Qfhq/` (`probe.cr`, `stage.metal`,
+`release.log`, `release-five.log`, `validation-five.log`,
+`seeded-defect.log`, `concurrent.cr`, `concurrent-*.log`).
