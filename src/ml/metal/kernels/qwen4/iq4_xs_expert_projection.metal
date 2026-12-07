@@ -99,17 +99,17 @@ static inline float4 qwen4_iq4_xs_nr4_lookup(uint packed, threadgroup const floa
 // Each SIMD group projects up to four rows. Sixteen lanes cover one block,
 // each taking eight consecutive packed bytes and both corresponding halves
 // of the input. The same input fragment is reused for all four rows.
-kernel void qwen4_iq4_xs_expert_projection_nr4(
-    device const uint* weights [[buffer(0)]],
-    device const packed_float4* input [[buffer(1)]],
-    device const uint* expert_ids [[buffer(2)]],
-    device float* output [[buffer(3)]],
-    constant uint* params [[buffer(4)]],
-    uint2 group [[threadgroup_position_in_grid]],
-    ushort thread_index [[thread_index_in_threadgroup]],
-    ushort lane [[thread_index_in_simdgroup]],
-    ushort simdgroup [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float values[16];
+static inline void qwen4_iq4_xs_expert_projection_nr4_row_group(
+    device const uint* weights,
+    device const packed_float4* input,
+    device const uint* expert_ids,
+    device float* output,
+    constant uint* params,
+    uint2 group,
+    ushort thread_index,
+    ushort lane,
+    ushort simdgroup,
+    threadgroup float* values) {
     if (thread_index < 16u) values[thread_index] = float(qwen4_iq4_xs_values[thread_index]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -169,4 +169,38 @@ kernel void qwen4_iq4_xs_expert_projection_nr4(
         const float total = simd_sum(accumulators[row]);
         if (lane == 0) destination[row] = total;
     }
+}
+
+kernel void qwen4_iq4_xs_expert_projection_nr4(
+    device const uint* weights [[buffer(0)]],
+    device const packed_float4* input [[buffer(1)]],
+    device const uint* expert_ids [[buffer(2)]],
+    device float* output [[buffer(3)]],
+    constant uint* params [[buffer(4)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort thread_index [[thread_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort simdgroup [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float values[16];
+    qwen4_iq4_xs_expert_projection_nr4_row_group(weights, input, expert_ids, output,
+        params, group, thread_index, lane, simdgroup, values);
+}
+
+// A common launch lets the GPU schedule both independent projections together.
+kernel void qwen4_iq4_xs_expert_projection_nr4_pair(
+    device const uint* gate_weights [[buffer(0)]],
+    device const packed_float4* input [[buffer(1)]],
+    device const uint* expert_ids [[buffer(2)]],
+    device float* gate_output [[buffer(3)]],
+    constant uint* params [[buffer(4)]],
+    device const uint* up_weights [[buffer(5)]],
+    device float* up_output [[buffer(6)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    ushort thread_index [[thread_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort simdgroup [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float values[16];
+    qwen4_iq4_xs_expert_projection_nr4_row_group(group.z == 0u ? gate_weights : up_weights,
+        input, expert_ids, group.z == 0u ? gate_output : up_output,
+        params, group.xy, thread_index, lane, simdgroup, values);
 }

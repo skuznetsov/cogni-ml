@@ -83,7 +83,8 @@ require "../../../formats/gguf/reader"
       # avoid aliasing through distinct Metal buffers that wrap the same memory.
       def encode(encoder : ML::Metal::ComputeEncoder, weights : View, input : View,
                  expert_ids : View, output : View, tokens : Int32, routes_per_token : Int32,
-                 *, input_per_route : Bool = false, compact_experts : Int32? = nil) : Nil
+                 *, input_per_route : Bool = false, compact_experts : Int32? = nil,
+                 paired_projection : Tuple(View, View)? = nil) : Nil
         unless tokens.in?(1..MAX_TOKENS) && routes_per_token.in?(1..MAX_ROUTES_PER_TOKEN)
           raise ArgumentError.new("Qwen4 expert route count exceeds the dispatch bounds")
         end
@@ -107,6 +108,26 @@ require "../../../formats/gguf/reader"
         end
 
         kernel = tokens <= @vector_max_tokens ? @vector_kernel : nil
+        if paired_projection
+          unless kernel == "qwen4_iq4_xs_expert_projection_nr4"
+            raise ArgumentError.new("Qwen4 paired expert projection requires IQ4_XS NR4")
+          end
+          other_weights, other_output = paired_projection
+          other_weights.validate!(active_weight_bytes, "paired expert weights")
+          other_output.validate!(output_bytes, "paired expert output")
+          {
+            {weights, active_weight_bytes}, {other_weights, active_weight_bytes},
+            {input, input_bytes}, {expert_ids, ids_bytes}, {output, output_bytes},
+          }.each do |read_view, read_bytes|
+            if other_output.overlaps?(output_bytes, read_view, read_bytes)
+              raise ArgumentError.new("Qwen4 paired expert output must not overlap another view")
+            end
+          end
+          if output.overlaps?(output_bytes, other_weights, active_weight_bytes)
+            raise ArgumentError.new("Qwen4 expert output must not overlap paired weights")
+          end
+          kernel = "qwen4_iq4_xs_expert_projection_nr4_pair"
+        end
         outputs_per_group = kernel ? VECTOR_OUTPUTS_PER_GROUP : OUTPUTS_PER_GROUP
         pipeline = ML::Metal::PipelineCache.get_or_compile(kernel || @kernel, @source)
         threads = SIMD_WIDTH * OUTPUTS_PER_GROUP
@@ -122,8 +143,13 @@ require "../../../formats/gguf/reader"
         encoder.set_buffer(expert_ids.buffer, 2, offset: expert_ids.offset, length: ids_bytes)
         encoder.set_buffer(output.buffer, 3, ML::Metal::BufferAccess::Write, offset: output.offset, length: output_bytes)
         encoder.set_bytes(params.to_unsafe.as(Void*), sizeof(StaticArray(UInt32, 4)), 4)
+        if paired_projection
+          other_weights, other_output = paired_projection
+          encoder.set_buffer(other_weights.buffer, 5, offset: other_weights.offset, length: active_weight_bytes)
+          encoder.set_buffer(other_output.buffer, 6, ML::Metal::BufferAccess::Write, offset: other_output.offset, length: output_bytes)
+        end
         output_groups = (@out_dim - 1) // outputs_per_group + 1
-        encoder.dispatch_threadgroups({output_groups, routes, 1}, {threads, 1, 1})
+        encoder.dispatch_threadgroups({output_groups, routes, paired_projection ? 2 : 1}, {threads, 1, 1})
       end
 
       # Compact down projections may group up to four routes for one expert.

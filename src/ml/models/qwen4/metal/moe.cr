@@ -264,8 +264,13 @@ require "./batch_projection"
             encode_mma_down(encoder, weights, gate, groups_view, grid_view, down, tokens, down_pipeline, down_threads)
           end
         else
-          @up_projection.encode(encoder, weights.gate, input, ids, gate, tokens, @top_k, compact_experts: active_experts)
-          @up_projection.encode(encoder, weights.up, input, ids, up, tokens, @top_k, compact_experts: active_experts)
+          if paired_routed_gate_up?(tokens, compact_route)
+            @up_projection.encode(encoder, weights.gate, input, ids, gate, tokens, @top_k,
+              paired_projection: {weights.up, up})
+          else
+            @up_projection.encode(encoder, weights.gate, input, ids, gate, tokens, @top_k, compact_experts: active_experts)
+            @up_projection.encode(encoder, weights.up, input, ids, up, tokens, @top_k, compact_experts: active_experts)
+          end
           encode_swiglu(encoder, gate, up, tokens * @top_k * @intermediate)
           if groups = compact_groups
             @down_projection.encode_grouped(encoder, weights.down, gate, ids, groups, down, tokens, @top_k,
@@ -301,6 +306,10 @@ require "./batch_projection"
         else
           encode_combine(encoder, down, probabilities, shared_down, shared_logit, output, tokens)
         end
+      end
+
+      private def paired_routed_gate_up?(tokens : Int32, compact_route : Route?) : Bool
+        compact_route.nil? && tokens <= 2 && @up_type.iq4_xs?
       end
 
       def encode_router(encoder : ML::Metal::ComputeEncoder, router : View, input : View,

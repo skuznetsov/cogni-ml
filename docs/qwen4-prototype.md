@@ -4674,3 +4674,63 @@ to check cache recovery on that tape.
 Wider verification, different rejected proposals, and generation
 throughput are outside this check. See
 `build/qwen4-width-gate/rollback-release-fast.log`.
+
+### Pair narrow resident IQ4_XS gate and up dispatches
+
+The W1/W2 resident MoE path dispatches the two routed IQ4_XS
+projections as adjacent planes of one grid. The workgroups use the
+same NR4 math and write to separate views. This removes one dispatch
+and its scheduling dependency per eligible layer. Each plane still
+loads its own weights and activations. Compact staging and wider
+batches keep their existing paths.
+
+On an M2 Max, an isolated A/B over four real layers and 480 route
+pairs improved all eight samples at each width. A warmed Release
+panel on UD-IQ4_XS used two prompts, 128 generated IDs per sample,
+and ABBA/BAAB ordering. Wall-clock rates use the 127 tokens after
+the first token.
+
+| Prompt | Greedy, tok/s | Native MTP, tok/s |
+| --- | ---: | ---: |
+| Crystal, 1,536 tokens | 54.89 → 55.96 | 67.83 → 71.16 |
+| Prose, 88 tokens | 56.65 → 58.26 | 59.99 → 61.82 |
+
+All 16 matched wall-clock pairs improved and their generated IDs
+matched exactly. A separate 12-token greedy A/B matched full
+logits bitwise for both prompts. Under Metal API and GPU Validation,
+all 67 Qwen4 specs passed, and seven output IDs matched with MTP
+crossing the sparse QSA boundary using FP16 KV. A separate
+transactional replay at positions 2,046 and 2,058 confirmed that
+rejecting a different proposal restores all ten modified QSA pool
+rows and the next four full logit vectors bitwise.
+
+The teacher-forced Release target probe starting at position 1,408
+measured wall medians of 17.16, 23.43, 38.03, and 65.00 ms at W1–W4.
+W2 used the transactional verifier. W3/W4 used ordinary widened
+forward passes. Forcing split QSA in a separate W4 probe reduced
+65.03 to 44.55 ms with identical IDs, equivalent to about 89.8
+tok/s at full acceptance before draft and transaction costs.
+
+On the same machine with the same two prompts, oMLX 0.8.5
+(`8b153658`, MLX 0.32.5) ran a different checkpoint, oQ4e-mtp.
+Warm averages at fixed draft depths 1, 2, and 3 were 98.90/85.95,
+98.97/80.08, and 86.21/72.01 tok/s (Crystal/prose). The adaptive
+policy averaged 95.68/85.15. The output bytes matched across these
+oMLX settings. Traces put most of the round in the target, and
+shortlist and copy-path ablations had smaller or prompt-dependent
+effects. The depth comparison gives a reason to prioritize cheaper
+W1/W2 target work over wider speculation on this tape.
+
+A fresh stage profile on 16 replay positions with the pair enabled
+attributed the largest W2 increases to the GDN input projection
+(1.94 → 3.32 ms), routed down (1.63 → 2.96 ms), routed gate/up
+(1.73 → 2.56 ms), and the head (1.29 → 1.99 ms). The complete mHC
+category rose from 3.50 to 3.92 ms. These are medians from a
+timestamp-encoder replay and help rank candidates. With counters
+disabled the target GPU medians were 16.95 and 22.22 ms at W1/W2.
+
+Raw evidence is in `build/qwen4-tg-sprint/` (`paired-tg-greedy.log`,
+`paired-tg-mtp.log`, `paired-logits.log`, `paired-cutoff.log`) and
+`build/qwen4-width-gate/` (`iq4-pair.log`, `paired-specs.log`,
+`reject-pool.log`, `width-tg.log`, `qsa-w4-fixed.log`,
+`stage-paired.log`, `omlx-depth.log`, `omlx-ablation.log`, `omlx-moe-ablation.log`).
