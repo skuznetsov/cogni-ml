@@ -4510,3 +4510,45 @@ logs are in `build/qwen4-tg-sprint/` (`next-exact.log`,
 The standalone beta replay is in
 `build/qwen4-tg-next/beta-probe-timing.log`, and the Q5_K replay is
 in `build/qwen4-q5k-output-pair/timing.log`.
+
+### Pair the sparse QSA context dispatches
+
+Sparse prefill now prepares and selects pools in chronological 32-row
+tiles, then gathers K/V and merges attention for two complete tiles at
+once. The tiles share score and selector scratch and keep separate query,
+gate and selected-ID rows. The gather uses the starting slot captured
+before either tile updates the cache. Both widths use the same four K
+partitions per row. A final incomplete tile retains its previous
+partition count. On the tested model, the aggregation adds at most
+2.27 MiB to the shared attention workspace.
+
+A same-binary Release ABBA replay restored the same 128,678-token
+snapshot, ran one untimed token, and appended the same 2,048 Crystal
+code tokens in resident UD-IQ4_XS mode with FP16 K/V. Median prefill
+wall time fell from 3,105.0 to 3,060.0 ms (659.6 to 669.3 tok/s),
+with both pairs faster and identical final FP32 logits. In a separate
+layer-3 profile, halving the gather/merge pairs from 64 to 32 reduced
+that stage from 61.0 to 56.8 ms. Score and selection timings were
+unchanged within 0.1 ms.
+
+The W32 diagnostic that read a single hot location for all selected
+K/V rows took 54.9 ms in that layer's gather and merge stage. The
+diagnostic changes attention values and downstream activations. It
+measures sensitivity to that particular substitution and cannot
+predict the hit rate or speed of a production K/V cache.
+
+The Qwen4 spec run under Metal API and GPU validation passed all 66
+examples, including a batched transition from dense to sparse across
+two full selector tiles and a short tail in both K/V precisions.
+Separate model replays started at each of the four pool residues.
+For every residue, the last prefill logits and four subsequent
+teacher-forced one-token logit vectors matched bitwise.
+A second ABBA panel started at position 32,762 on a Crystal code
+prefix. Median wall time fell from 2,870.4 to 2,831.8 ms on a suffix of the same
+length. Both pairs improved and all five logit vectors matched
+bitwise. These measurements cover resident FP16 K/V on the M2 Max.
+
+Replay sources and raw logs are in `build/qwen4-exact-pp-next/`
+(`w64-full-summary.log`, `w64-stage-summary.log`,
+`w64-continuation-summary.log`, `w64-32k-summary.log` and
+`w64-production-specs.log`).

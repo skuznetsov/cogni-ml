@@ -57,6 +57,7 @@ require "../../../core/buffer"
       private SCORE_TILE = 16
       private SCORE_THREADS = SCORE_TILE * SCORE_TILE
       private SPARSE_TILE_ROWS = 32
+      private SPARSE_CONTEXT_ROWS = 2 * SPARSE_TILE_ROWS
       private SPARSE_PREFILL_PARTS = 4
       private MMA_ROWS = 8
       private MMA_THREADS = 128
@@ -303,10 +304,20 @@ require "../../../core/buffer"
           scratch = View.new(workspace.buffer, workspace.offset + layout.dense_scratch)
           row = prepared_rows
           while row < tokens
-            rows = Math.min(tokens - row, SPARSE_TILE_ROWS)
-            views = row_views(layout_views, row, rows)
-            encode_sparse_rows(encoder, views, scratch, q_norm, k_norm, index_q_norm, index_k_norm,
-              position + row, rows)
+            rows = sparse_context_rows(tokens - row)
+            first_slot = @count
+            # Reuse score scratch while keeping queries, gates and selections
+            # from both tiles available to the combined context dispatch.
+            tile = 0
+            while tile < rows
+              tile_rows = Math.min(rows - tile, SPARSE_TILE_ROWS)
+              views = sparse_tile_views(layout_views, row + tile, tile, tile_rows)
+              encode_sparse_selection_rows(encoder, views, scratch, q_norm, k_norm, index_q_norm, index_k_norm,
+                position + row + tile, tile_rows)
+              tile += tile_rows
+            end
+            views = sparse_tile_views(layout_views, row, 0, rows)
+            encode_short_split_context(encoder, views, scratch, rows, sparse: true, first_slot: first_slot)
             row += rows
           end
         else
@@ -315,6 +326,19 @@ require "../../../core/buffer"
           end
         end
         yield "attn_output.weight", layout_views[:context], output, @q_width, @config.n_embd
+      end
+
+      private def sparse_context_rows(remaining : Int32) : Int32
+        return SPARSE_CONTEXT_ROWS if remaining >= SPARSE_CONTEXT_ROWS
+        Math.min(remaining, SPARSE_TILE_ROWS)
+      end
+
+      private def sparse_tile_views(views, row : Int32, tile : Int32, rows : Int32)
+        row_views(views, row, rows).merge({
+          query:           row_view(views[:query], tile, @q_width, rows),
+          gate:            row_view(views[:gate], tile, @q_width, rows),
+          selected_tokens: row_view(views[:selected_tokens], tile, @max_selected_tokens, rows),
+        })
       end
 
       private def row_views(views, row : Int32, rows : Int32 = 1)
@@ -464,14 +488,15 @@ require "../../../core/buffer"
         pool_mean, offset = workspace_slot(offset, @config.index_head_dim, "pooled index mean")
         scores, offset = workspace_slot(offset, @pool_capacity, "pool scores", sparse_rows)
         ranked_pools, offset = workspace_slot(offset, batched_sparse? ? 0 : @pool_capacity, "pool ranks")
-        selected_tokens, offset = workspace_slot(offset, @max_selected_tokens, "selected tokens", sparse_rows)
+        sparse_context = batched_sparse? ? sparse_context_rows(tokens) : 1
+        selected_tokens, offset = workspace_slot(offset, @max_selected_tokens, "selected tokens", sparse_context)
         dense_scratch = offset
         split_bytes = short_split_shape? ? short_split_bytes(Math.min(tokens, FLASH_ROWS - 1)) : 0_i64
         # Two F16 arrays use the same byte count as one F32 array.
         packed_bytes = mma_prefill?(tokens) && !@kv_f16 ?
           checked_bytes(@capacity, @kv_width, "Qwen4 half K/V scratch") : 0_i64
         sparse_bytes = if batched_sparse?
-                         {short_split_bytes(sparse_rows, SPARSE_PREFILL_PARTS),
+                         {short_split_bytes(sparse_context, SPARSE_PREFILL_PARTS),
                           short_split_bytes(Math.min(sparse_rows, FLASH_ROWS - 1)),
                           SparsePoolSelector.workspace_bytes(@pool_capacity),
                           BatchedSparsePoolSelector.workspace_bytes(@pool_capacity, sparse_rows)}.max
@@ -660,9 +685,9 @@ require "../../../core/buffer"
         encoder.dispatch_threadgroups({pool_count, 1, 1}, {SCALAR_THREADS, 1, 1})
       end
 
-      private def encode_sparse_rows(encoder : ML::Metal::ComputeEncoder, views, scratch : View,
-                                     q_norm : View, k_norm : View, index_q_norm : View, index_k_norm : View,
-                                     position : Int32, rows : Int32) : Nil
+      private def encode_sparse_selection_rows(encoder : ML::Metal::ComputeEncoder, views, scratch : View,
+                                               q_norm : View, k_norm : View, index_q_norm : View, index_k_norm : View,
+                                               position : Int32, rows : Int32) : Nil
         first_count = @count + 1
         next_count = @count + rows
         max_pools = next_count // @config.compress_ratio
@@ -715,7 +740,6 @@ require "../../../core/buffer"
           encoder.dispatch_threadgroups({rows, 1, 1}, {SCALAR_THREADS, 1, 1})
         end
 
-        encode_short_split_context(encoder, views, scratch, rows, sparse: true)
         @count = next_count
         @last_position = position + (rows - 1)
       end
@@ -770,7 +794,8 @@ require "../../../core/buffer"
       end
 
       private def encode_short_split_context(encoder : ML::Metal::ComputeEncoder, views,
-                                             scratch : View, rows : Int32, *, sparse : Bool = false) : Nil
+                                             scratch : View, rows : Int32, *, sparse : Bool = false,
+                                             first_slot : Int32 = @count) : Nil
         name, source = if sparse
                          @kv_f16 ? {"qwen4_qsa_sparse_split_gqa8_d256_f16", SPARSE_SPLIT_SOURCE_F16} :
                                    {"qwen4_qsa_sparse_split_gqa8_d256", SPARSE_SPLIT_SOURCE}
@@ -792,7 +817,7 @@ require "../../../core/buffer"
         encoder.set_buffer(@cache, 1, offset: @key_offset)
         encoder.set_buffer(@cache, 2, offset: @value_offset)
         encoder.set_buffer(scratch.buffer, 3, ML::Metal::BufferAccess::Write, offset: scratch.offset, length: bytes)
-        encoder.set_value(@count.to_u32, 4)
+        encoder.set_value(first_slot.to_u32, 4)
         encoder.set_value(@config.n_head_kv.to_u32, 5)
         encoder.set_value(parts.to_u32, 6)
         if sparse
