@@ -3856,6 +3856,78 @@ Exact SSD reads would add a selector-to-staging dependency. Keep
 incremental persistence and resident decode as the current path. Logs
 and the scratch harness are in `build/qwen4-ssd-prefetch/`.
 
+### SSD reads for a late W2048 prefill chunk
+
+A Release probe at `abe0cf79` on the M2 Max restored a 128,678-token
+retrieval session, warmed one token, and encoded a 2,048-token Crystal
+suffix with FP16 K/V. The probe recorded each row's 512 complete pool
+IDs in all ten QSA layers. The captured IDs were unique and causal
+per row, and each selected pool contained all four of its token IDs.
+The trace and uninstrumented control matched the last prefill logits
+and four subsequent teacher-forced logit vectors bitwise. The resident
+control took 3,056 ms wall and 2,826 ms in one Metal command buffer.
+
+The selected historical pools occupied 1,164 MiB of a 2,513 MiB packed
+FP16 snapshot. The I/O replay excluded the current chunk and the
+incomplete prefix pool. It used eight workers with `F_NOCACHE`,
+reads up to 1 MiB, and a 256 MiB reuse budget within each layer.
+The coalesced variants read through gaps of up to three pools. The
+figures are medians of four passes with reversed ordering.
+
+| I/O plan | Read volume (MiB) | Read calls | Read time (ms) |
+| --- | ---: | ---: | ---: |
+| W256 groups, exact extents | 1,164 | 89,196 | 3,919 |
+| W256 groups, coalesced | 1,393 | 43,076 | 2,108 |
+| W512 groups, coalesced | 1,437 | 30,191 | 1,603 |
+| W2048 groups, coalesced | 1,534 | 14,266 | 857 |
+| Full historical K/V, layer order | 2,513 | 2,520 | 387 |
+
+The replay checked extent coverage and verified every read byte against
+the packed source in a separate pass. For this fixture the sequential
+plan read 2.16x as many bytes as exact W256 and took 9.9% as long.
+Its read offsets are known before the layer's query scores exist.
+At Claude's suggestion, a native `pread` reader replayed the exact
+and full-history tapes with reusable scratch and worker caps of 8, 32,
+and 64. It cut the exact W256 time to 2,631–2,888 ms. Full-history
+reads stayed at 389–391 ms, at least 6.7x faster than exact W256.
+This rules out the Python harness as the main cause of the gap.
+
+In a separate ABBA test, an independent reader scanned an APFS clone
+with `F_NOCACHE` during the resident chunk. It finished the ten layers
+in 406–414 ms, with individual reads of one layer taking 39–44 ms.
+The reader-on Metal times were 2,840–2,877 ms, versus 2,839–2,842 ms
+for the reader-off controls. All four logit dumps matched the reference.
+The GPU still used its resident K/V. In a separate timestamp run,
+the three GDN layers between successive QSA layers took 152.3–153.3 ms
+as a group across all nine gaps. The five logit vectors matched the
+resident reference bitwise. The measured GDN work alone exceeded the
+longest observed 44 ms layer read by more than 108 ms. This makes a
+single reusable layer buffer a candidate. The buffer handoff and
+deadlines still need an integrated run.
+
+That buffer would hold about 251 MiB of historical K/V at this position
+before tail and index storage. The attention kernel binds separate K and
+V planes, so refill should use the native Q4SS planes. The replay tape
+interleaves K and V by pool. Keep each layer's new K/V across refill for
+the next chunk and incremental snapshot writes. An integrated test
+should compare startup latency, PP, peak allocations, and continuation
+logits after a second chunk against full restore. Inject a short read
+to check that waiters complete and tentative session state is rejected.
+The I/O measurements cover this chunk and SSD. The harness, pool tape,
+and logs are under `build/qwen4-ssd-prefill/`.
+
+For W1 decode, the existing held-out traces also measure the candidates
+that can be certified before the last two byte-radix passes. Comparing
+the upper 16 bits of order-preserving FP32 score keys with the final
+cutoff prefix identified 8,296 of 8,902 simulated SSD misses at 128K
+and 11,474 of 12,265 at 256K. Equal-prefix scores still depend on the
+remaining passes. The whole exact selector on synthetic W1 inputs
+takes 0.108–0.157 ms per layer at these sizes. An early handoff can
+overlap at most that much selector time before paying for an added
+scatter and notification. Coverage alone therefore gives little
+reason to split the decoder at that boundary. No early I/O was issued
+in this analysis.
+
 ### Sparse K/V sharing experiment
 
 For a 32K selection trace, a union of eight adjacent queries reduced
