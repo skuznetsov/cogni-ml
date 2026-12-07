@@ -3901,9 +3901,8 @@ The GPU still used its resident K/V. In a separate timestamp run,
 the three GDN layers between successive QSA layers took 152.3–153.3 ms
 as a group across all nine gaps. The five logit vectors matched the
 resident reference bitwise. The measured GDN work alone exceeded the
-longest observed 44 ms layer read by more than 108 ms. This makes a
-single reusable layer buffer a candidate. The buffer handoff and
-deadlines still need an integrated run.
+longest observed 44 ms layer read by more than 108 ms. This made a
+single reusable layer buffer a candidate for the integrated run below.
 
 That buffer would hold about 251 MiB of historical K/V at this position
 before tail and index storage. The attention kernel binds separate K and
@@ -3927,6 +3926,51 @@ overlap at most that much selector time before paying for an added
 scatter and notification. Coverage alone therefore gives little
 reason to split the decoder at that boundary. No early I/O was issued
 in this analysis.
+
+### Integrated SSD K/V prefill handoff
+
+An experimental overlay at `c87e3278` ran both paths on the M2 Max
+with the same UD-IQ4_XS weights, a 128,678-token Q4SS v2 session, FP16
+K/V, and the FP32 sparse index. It appended two distinct 2,048-token
+Crystal chunks and advanced one teacher-forced token. The streamed
+path read the original K/V planes directly into one 264 MiB Shared
+Metal buffer, reused it across the ten QSA layers, and retained new
+K/V in 80 MiB of per-layer suffix storage. One layer's `pread` ran
+while the preceding GDN group was in flight. Each QSA command was
+submitted after its exact read succeeded.
+
+| Release ABBA measurement | Resident restore | SSD layer buffer |
+| --- | ---: | ---: |
+| Restore call, excluding model open | 490–492 ms | 36–38 ms |
+| First W2048 wall time in process | 5.94–6.48 s | 7.12–9.37 s |
+| Second W2048 wall time | 2.827–2.830 s | 2.859–2.861 s |
+| Second W2048 throughput | 724 tok/s | 716 tok/s |
+| Maximum sampled Metal allocations | 22.33 GiB | 20.09 GiB |
+| Next teacher-forced token wall time | 21.8–22.0 ms | 87.6–387.4 ms |
+
+The second chunk read 2,513 MiB of historical K/V in each streamed
+arm. Native and Metal timestamps overlapped for 72 of 75 ms and 370
+of 373 ms of cumulative read time, respectively. The streamed graph
+submitted 20 commands per chunk versus one for resident. The first
+chunk includes first use of the resident weight mapping and file I/O.
+Restore latency alone therefore overstates the benefit to the first
+suffix. Metal allocations were sampled at phase boundaries.
+
+All four Release arms matched the 248,320 FP32 logits bitwise at all
+four checkpoints: after restore, after each W2048 chunk, and after the
+teacher-forced token. An injected short read during the second chunk
+at QSA layer 7 returned an I/O error, preserved the last committed
+position (130,726), rejected decoder reuse, and produced no logit
+output. With Metal API and GPU Validation enabled, both paths matched
+the Release reference and the short-read case again rejected reuse.
+The overlay and logs are in `build/qwen4-ssd-stream/`.
+
+For this fixture, streaming is a capacity tradeoff for wide prefill:
+it saved 2.24 GiB in sampled Metal allocations at about 1.1% cost on
+the second chunk. The same full-history reads made W1 substantially
+slower. This experiment used a read-only base snapshot and kept its
+suffix in RAM. It did not exercise appending K/V to disk or measure
+an SSD-backed decode cache.
 
 ### Sparse K/V sharing experiment
 
