@@ -3950,11 +3950,21 @@ submitted after its exact read succeeded.
 
 The second chunk read 2,513 MiB of historical K/V in each streamed
 arm. Native and Metal timestamps overlapped for 72 of 75 ms and 370
-of 373 ms of cumulative read time, respectively. The streamed graph
-submitted 20 commands per chunk versus one for resident. The first
-chunk includes first use of the resident weight mapping and file I/O.
-Restore latency alone therefore overstates the benefit to the first
-suffix. Metal allocations were sampled at phase boundaries.
+of 373 ms of cumulative read time, respectively. The 75 ms result is
+consistent with the OS serving data cached by the preceding buffered
+restore. `F_NOCACHE` can still hit already cached pages. The streamed
+graph submitted 20 commands per chunk versus one for resident.
+
+At Claude's suggestion, two more Release streamed arms each used a
+fresh APFS clone to avoid that cached snapshot. The second chunk took
+2.851 and 2.862 s wall despite 402 ms of cumulative read time in both
+runs. About 399 ms (99%) of each read total overlapped GPU execution.
+System-wide drive read counters advanced by 11.15 and 10.95 GB over the
+whole runs. Both arms matched the original resident logits at all four
+checkpoints. The first suffix took 6.05–6.56 s and the W1 step took
+415–420 ms. The first chunk includes first use of the resident weight
+mapping and file I/O. The smaller restore time did not give a consistent
+end-to-end gain to the first suffix across these runs.
 
 All four Release arms matched the 248,320 FP32 logits bitwise at all
 four checkpoints: after restore, after each W2048 chunk, and after the
@@ -3966,11 +3976,13 @@ the Release reference and the short-read case again rejected reuse.
 The overlay and logs are in `build/qwen4-ssd-stream/`.
 
 For this fixture, streaming is a capacity tradeoff for wide prefill:
-it saved 2.24 GiB in sampled Metal allocations at about 1.1% cost on
-the second chunk. The same full-history reads made W1 substantially
-slower. This experiment used a read-only base snapshot and kept its
-suffix in RAM. It did not exercise appending K/V to disk or measure
-an SSD-backed decode cache.
+it saved 2.24 GiB at about 1% wall-time cost on the second chunk. The
+allocation figures are maxima of samples through both chunks and the
+W1 step while streaming stays active. The same full-history reads made
+W1 substantially slower. Restoring all K/V before decode may give back
+the prefill memory saving. The probe used a read-only base snapshot and
+kept its suffix in RAM. It did not measure journal appends or a selective
+SSD-backed decode cache.
 
 ### Sparse K/V sharing experiment
 
