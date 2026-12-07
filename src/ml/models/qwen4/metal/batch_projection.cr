@@ -62,7 +62,12 @@ require "./expert_projection"
                       elsif type.q8_0?
                         "qwen4_dense_batch_projection_q8"
                       elsif type.q6_k? && in_dim == 256 && tokens == 2
-                        "qwen4_dense_batch_projection_q6k_pair"
+                        if out_dim == 8192
+                          tile_rows = 2 * OUTPUTS_PER_GROUP
+                          "qwen4_dense_batch_projection_q6k_pair_rows"
+                        else
+                          "qwen4_dense_batch_projection_q6k_pair"
+                        end
                       elsif type.q6_k? && in_dim == 256 && tokens <= 4
                         "qwen4_dense_batch_projection_q6k"
                       elsif type.bf16?

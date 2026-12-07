@@ -4829,3 +4829,68 @@ The integrated logs are in `build/qwen4-q4-down-loads/`
 (`production-release-ab.log`, `production-validation.log`, and
 `production-specs.log`) and `build/qwen4-tg-sprint/`
 (`q4-down-integrated-{greedy,mtp,exact}.log`).
+
+### Fill both lane parities for W2 Q6_K mHC up
+
+A Release probe on the 80 backbone Q6_K mHC up tensors tested 16-bit
+payload loads and the number of output channels per SIMD group separately.
+Two channels per group with byte loads improved W2 from 1.273 to 1.005 ms
+across the 80 projections. Changing just the loads from bytes to 16-bit
+words added 0.044 ms on W1 and 0.018 ms on W2 (median paired deltas,
+12/12 slower on both widths). Four channels with 16-bit loads lost another
+0.055 ms on W1 and 0.052 ms on W2, also in 12/12 pairs. All variants
+matched 655,360 W1 and 1,310,720 W2 outputs bitwise under both Metal
+validators. The oracle rejected an injected wrong result at the last
+output. Its output guards remained intact in the unmodified runs.
+
+The first full-model probe used the byte-load row pair only at W2.
+It reduced target GPU time in 4/4 pairs on each prompt. Its wall-time
+deltas were within the variability of the A/A blocks. This limits the
+claim from the first probe to the target GPU stage.
+
+The integrated path is restricted to W2, Q6_K, and 256 input by 8,192
+output channels. Odd lanes compute the second output channel and
+shuffle its partial sums onto the even lanes before reduction. Both
+channels therefore use the same FP32 lane placement and reduction
+order as the previous one-channel kernel. The integrated version
+also omits the probe's W1 branches. It adds no buffers or weight
+formats. The W1 path and other W2 shapes keep their existing dispatch.
+
+On the same 80 tensors, the integrated kernel ran in 0.801 ms versus
+1.275 ms for the previous kernel (1.59×, 12/12 pairs). The stock A/A
+median absolute delta was 0.003 ms. Both Metal validators passed all
+1,310,720 bitwise comparisons against the previous kernel, including
+output guards. The focused Qwen4 spec suite covers the dispatch shape
+with an offset output and guards.
+
+The shared partial-dot helper was also checked through the fallback
+one-channel kernel. It matched 1,310,720 outputs bitwise and moved the
+paired median by 0.029 ms in its favor on the same 80 tensors. The
+first integrated 64-output A/B against the original kernel reduced
+median paired target GPU time per MTP round by 0.455 ms on Crystal
+and 0.411 ms on prose (4/4 pairs each). The baseline arm in that
+panel bypassed the batch entry validation, so use the matched
+dispatch panel for end-to-end comparisons.
+
+The matched Release panel used the same host validation and dispatch
+code for both arms, changing only the pipeline and rows per group.
+It ran four balanced A/B blocks and two A/A blocks per prompt, with
+resident weights and native MTP. Each of the 24 runs per prompt
+produced the same 64 token IDs and used the same number of verification
+rounds.
+
+| Prompt | Target GPU savings per round, paired median | Target A/A absolute median | TG, median of block means | TG gain, paired median | TG A/A absolute median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Crystal, 1,536 prompt tokens | 0.939 ms | 0.196 ms | 68.60 → 71.58 tok/s | 2.54 tok/s | 1.51 tok/s |
+| Prose, 88 prompt tokens | 0.872 ms | 0.292 ms | 66.71 → 68.60 tok/s | 2.48 tok/s | 3.31 tok/s |
+
+Both metrics improved in every A/B block. Target GPU time improved in
+both full-model panels. The prose TG gain in the matched panel was
+within its A/A variability. The QSA cutoff check used a 2,050-token
+prompt and crossed into sparse attention during MTP. All seven output
+IDs matched with Metal API and GPU Validation enabled. The Qwen4 suite
+passed all 68 examples with the same validation settings.
+
+The logs are in `build/qwen4-mhc-ushort/` (`release.log`,
+`integrated-{isolated,validation,specs,cutoff}.log`, and
+`matched-full-w2.log`).

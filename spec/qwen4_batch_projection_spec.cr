@@ -187,6 +187,7 @@ require "../src/ml/metal/process_lease"
           {513, 64}, {1024, 128}, {1536, 64}, {2048, 64},
         ]
         shapes.concat([{2, 35}, {3, 35}, {4, 35}]) unless type.f32? || type.q5_k?
+        shapes << {2, 8192} if type.q6_k?
         shapes.each do |rows, out_dim|
           in_dim = rows >= 1536 || (type.q6_k? && rows == 33) ? 512 : 256
           packed = qwen4_batch_weights(type, in_dim, out_dim)
