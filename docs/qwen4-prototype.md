@@ -3787,6 +3787,75 @@ reader. Keep sequential restore as the session path for this context
 range. See `build/qwen4-snapshot/niah128.6zKSXcPj/` for the raw trace
 and replay logs.
 
+### Causal SSD prefetch replay
+
+A Release trace at `54935644` recorded the selected pools and FP32
+index scores at all ten QSA layers for 45 and 57 greedy decode steps
+after restoring the 128,678- and 259,318-token retrieval sessions. The
+restored runs reproduced all 46 and 58 generated IDs respectively.
+Each replay used the same 256 MiB LRU simulated over actual demands.
+Only completed pools already present on disk required an SSD read.
+
+The candidate predictors use the previous token's near-cutoff pools
+in the same layer, the current token's selection from the preceding
+QSA layer, or the two signals together. They spend the read budget on
+pools outside the LRU. The combined predictor prioritizes near-cutoff
+pools that the preceding layer selected. On the held-out ends of the
+two traces (23 and 29 decode steps), a 16-pool budget across each
+request predicted 4.2% and 3.6% of required SSD misses. A 64-pool
+budget predicted 11.3% and 11.1%, at roughly 154% and 140% extra
+logical read volume. These figures describe prediction quality for
+two continuations of a single retrieval prompt pattern.
+
+The replays read the packed 8 KiB FP16 pools from the internal SSD
+with eight workers and `F_NOCACHE`. The demand-only control, the causal
+predictors, a random-read control, and an oracle share the same
+demand schedule. The oracle sees the exact misses early and bounds
+what the synthetic lead can hide. Predictions do not alter the
+set of K/V pools required by attention. The replay precomputes
+prediction and cache lookup, excludes Metal stages, and models the
+lead time on the host. The result cannot establish an end-to-end
+prefill or generation speedup.
+
+The table reports the median across passes of the per-token p50 and
+p95 residual I/O delay, summed across ten layer deadlines. The matched
+passes used a 3.7 ms lead per request and a native monotonic spin timer
+after the initial sleep-based passes showed timer drift. The table's
+median cumulative timer overshoot stayed below 0.05 ms per token in all
+cases. Residual delay includes draining any outstanding speculative reads
+before continuing to the following layer. At each length, the retained
+series had five demand-only passes, four combined 64-pool passes, two
+passes each for the combined 16-pool and random controls, and one oracle
+pass. Order varied across passes.
+
+| Context | Reader | p50 / p95 residual (ms/token) | Extra logical read volume |
+| --- | --- | ---: | ---: |
+| 128K | Demand only | 3.50 / 5.60 | 0% |
+| 128K | Combined, 16 pools | 3.54 / 5.60 | 37% |
+| 128K | Combined, 64 pools | 3.67 / 5.44 | 154% |
+| 128K | Random, 64 pools | 4.35 / 6.00 | 165% |
+| 128K | Oracle, one pass | 0.46 / 0.77 | 0% |
+| 256K | Demand only | 13.75 / 27.35 | 0% |
+| 256K | Combined, 16 pools | 13.52 / 26.38 | 34% |
+| 256K | Combined, 64 pools | 12.81 / 25.90 | 140% |
+| 256K | Random, 64 pools | 14.58 / 27.82 | 151% |
+| 256K | Oracle, one pass | 2.05 / 9.02 | 0% |
+
+At 128K neither causal budget improved the median. At 256K the
+64-pool plan saved 0.94 ms at p50 and 1.45 ms at p95 over demand-only
+I/O while issuing 2.40x total logical read volume. It made 11.1% of the
+required misses ready by the deadline. Its per-pass p50 ranged from
+12.55 to 13.00 ms, versus 13.37 to 13.96 ms for demand-only I/O. At
+16 workers, the demand-only
+median fell to 11.90 ms and the 64-pool prefetch median to 11.25 ms.
+An 8 ms lead at eight workers saved 0.70 ms at p50 with the causal
+predictor. The oracle with the same lead reduced p50 to 0.54 ms in
+one pass, showing the potential of more accurate early selection.
+Today the Qwen4 selector feeds attention inside one Metal encoder.
+Exact SSD reads would add a selector-to-staging dependency. Keep
+incremental persistence and resident decode as the current path. Logs
+and the scratch harness are in `build/qwen4-ssd-prefetch/`.
+
 ### Sparse K/V sharing experiment
 
 For a 32K selection trace, a union of eight adjacent queries reduced
