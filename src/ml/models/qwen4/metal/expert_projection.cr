@@ -108,6 +108,10 @@ require "../../../formats/gguf/reader"
         end
 
         kernel = tokens <= @vector_max_tokens ? @vector_kernel : nil
+        if kernel == "qwen4_q4_k_expert_projection_nr4" && tokens <= 2 &&
+           input_per_route && compact_experts.nil? && @blocks_per_row == 2 && @out_dim == 2048
+          kernel = "qwen4_q4_k_expert_projection_nr4_pair_blocks"
+        end
         if paired_projection
           unless kernel == "qwen4_iq4_xs_expert_projection_nr4"
             raise ArgumentError.new("Qwen4 paired expert projection requires IQ4_XS NR4")

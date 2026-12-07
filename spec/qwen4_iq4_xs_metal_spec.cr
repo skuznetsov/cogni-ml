@@ -170,6 +170,32 @@ require "../src/ml/metal/process_lease"
       end
     end
 
+    it "matches compact Q4_K down projection bitwise at the resident two-block shape" do
+      in_dim = 512
+      out_dim = 2048
+      experts = 3
+      type = ML::GGUF::TensorType::Q4_K
+      route_ids = [2_u32, 0_u32, UInt32::MAX, 2_u32]
+      qwen4_projection_resources(in_dim, out_dim, experts, route_ids.size, route_ids, type) do |weights, input, ids, output, packed, input_values|
+        layout = Qwen4Projection.new(in_dim, out_dim, experts, type: type)
+        w = Qwen4Projection::View.new(weights, 4_i64)
+        x = Qwen4Projection::View.new(input, 4_i64)
+        i = Qwen4Projection::View.new(ids, 4_i64)
+        y = Qwen4Projection::View.new(output, 4_i64)
+        qwen4_encode do |encoder|
+          layout.encode(encoder, w, x, i, y, 2, 2, input_per_route: true, compact_experts: experts)
+        end
+        output_size = route_ids.size * out_dim + 2
+        reference = output.read(output_size).map { |value| value.unsafe_as(UInt32) }
+        Slice.new(output.contents.as(Float32*) + 1, output_size - 2).fill(-12345.0_f32)
+        qwen4_encode do |encoder|
+          layout.encode(encoder, w, x, i, y, 2, 2, input_per_route: true)
+        end
+        output.read(output_size).map { |value| value.unsafe_as(UInt32) }.should eq(reference)
+        qwen4_assert_projection(output, packed, input_values, route_ids, in_dim, out_dim, experts, 1, type)
+      end
+    end
+
     it "rejects truncated views, misalignment, and overlapping output before dispatch" do
       qwen4_projection_resources(256, 5, 1, 1, [0_u32]) do |weights, input, ids, output, _, _|
         layout = Qwen4Projection.new(256, 5, 1)

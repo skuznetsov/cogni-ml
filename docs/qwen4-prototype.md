@@ -4784,12 +4784,48 @@ ABBA/BAAB ordering and timing counters disabled.
 
 Generated IDs matched in every arm. A separate greedy A/B also
 matched hashes of all 12 full logit vectors per prompt with both
-Metal validators enabled. The candidates remain experimental
-because both early-load variants fell below the 1.15× isolated
-promotion gate and the full-model gain was small.
+Metal validators enabled. Neither early-load variant cleared the
+original 1.15× isolated promotion gate.
 
 The probe and its logs are in `build/qwen4-q4-down-loads/`
 (`release-ab.log`, `combined-ab.log`, `validation.log`,
 `combined-validation.log` and `seeded-defect.log`). The full-model
 logs are in `build/qwen4-tg-sprint/` (`q4-down-payload-greedy.log`,
 `q4-down-payload-mtp.log` and `q4-down-payload-exact.log`).
+
+### Enable early packed loads for resident routed down
+
+The production Q4_K kernel issues the payload loads for both blocks
+before accumulating either one. The dispatch is limited to
+resident W1/W2 routed down projections from 512 to 2,048 channels,
+using the existing 4-byte buffer alignment. Other shapes and
+compact staging use their existing kernels. The specialization
+adds no buffers and preserves the order of FP32 accumulation.
+
+The integrated kernel won 8/8 Release pairs at both widths.
+Median adjacent-pair speedups were 1.077× for W1 and 1.096× for
+W2. Both Metal validators passed 4,718,592 bitwise comparisons
+against the previous kernel. The focused Qwen4 suite passed 68/68
+examples, including a 4-byte-offset W2 projection with repeated
+and invalid expert IDs checked against the compact path and CPU.
+
+The same-binary full-model Release A/B confirmed that the dispatch
+was reached in both arms. The baseline arm substituted the previous
+kernel at that dispatch. Each timed run generated 128 IDs.
+
+| Mode and prompt | Baseline → integrated, tok/s | Paired median gain | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Greedy, Crystal | 55.80 → 56.83 | 1.59% | 3/4 |
+| Greedy, prose | 57.70 → 58.46 | 0.82% | 2/4 |
+| Native MTP, Crystal | 70.75 → 73.34 | 3.86% | 4/4 |
+| Native MTP, prose | 63.43 → 64.08 | 0.89% | 4/4 |
+
+Every sequence matched, and 12 full greedy logit vectors per prompt
+matched bitwise under Metal API and GPU Validation. The MTP gain
+had the same sign in the earlier experiment and the integrated
+A/B on both prompts. The greedy prose pairs were mixed.
+
+The integrated logs are in `build/qwen4-q4-down-loads/`
+(`production-release-ab.log`, `production-validation.log`, and
+`production-specs.log`) and `build/qwen4-tg-sprint/`
+(`q4-down-integrated-{greedy,mtp,exact}.log`).
