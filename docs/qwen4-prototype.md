@@ -4932,3 +4932,62 @@ used no per-dispatch timestamps. The source and logs are in
 `build/qwen4-fused-down.8Mm0Qfhq/` (`probe.cr`, `stage.metal`,
 `release.log`, `release-five.log`, `validation-five.log`,
 `seeded-defect.log`, `concurrent.cr`, `concurrent-*.log`).
+
+### Resident narrow MoE branch scheduling in the full graph
+
+A Release probe at fb34af0f compared serial dispatch with two target
+schedules on a 38-core M2 Max using resident UD-IQ4_XS. Both schedules
+overlap the router and shared gate/up. The early schedule pairs shared
+down with routed top-k. The late schedule pairs it with routed down.
+Each schedule opens one concurrent encoder segment per layer, puts
+buffer barriers between dependent dispatches, and resumes serial
+encoding before the ordered combine. All three arms use the same
+encoder wrapper in the scratch build. The draft graph is unchanged.
+
+Each width and prompt ran 24 Release trials, with four matched pairs
+per candidate and four A/A pairs. Each run returned the same 64 IDs
+within its width and prompt. The table shows paired median candidate
+minus serial latency. GPU time is per target step for W1 and per
+target round for MTP. Wall time is per emitted token after the first.
+
+| Prompt and mode | Early GPU | Early wall | Late GPU | Late wall | A/A absolute median GPU / wall |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Crystal 1,536, greedy | +0.106 ms | +1.006 ms | +0.178 ms | +0.446 ms | 0.216 / 0.632 ms |
+| Prose 88, greedy | -0.041 ms | +0.270 ms | +0.105 ms | +0.555 ms | 0.293 / 0.320 ms |
+| Crystal 1,536, native MTP | -0.451 ms | +0.003 ms | -0.218 ms | +0.102 ms | 0.188 / 0.110 ms |
+| Prose 88, native MTP | -0.167 ms | +0.283 ms | +0.290 ms | +0.203 ms | 0.194 / 0.142 ms |
+
+Early improved target GPU time in all four Crystal MTP pairs. Its
+wall time improved in two of those pairs and slowed in three of
+four prose pairs. Late slowed every greedy pair across both prompts.
+Neither schedule was integrated. The full-graph comparison measures
+GPU scheduling and encoder transitions together.
+
+The same logs show a separate host-side opportunity in scalar decode.
+Across the 16 serial observations per prompt, median command-buffer
+GPU time was 91.2% of greedy generation wall time on Crystal and
+91.1% on prose. The respective wall-minus-GPU gaps were 1.58 and
+1.56 ms per emitted token. In native MTP both ratios were 97.7%
+and the remaining gaps were 0.30 and 0.31 ms per emitted token.
+The ratios sum command-buffer durations and divide by generation
+wall time. They do not measure shader occupancy or attribute the gap
+to a specific host operation.
+
+A three-arm control on the previous 480-route, four-layer tape
+compared serial dispatch, a concurrent encoder adding a barrier
+between every kernel, and a concurrent encoder overlapping both
+down projections. Against serial, the barrier-only arm added
+0.58 ms at W1 and 0.32 ms at W2 per tape. The overlap arm saved
+1.72 ms at W1 and 1.40 ms at W2, eight wins in eight pairs at
+each width. Median absolute A/A differences were 0.16 and 0.35 ms.
+Both arms matched 294,912 final floats bitwise per arm with both
+Metal validators enabled. The tape supports a local overlap gain
+under these conditions.
+
+Both validators also passed the full graph probe. The three arms
+had identical full greedy logit digests across 12 generated tokens
+on each prompt, matched all 32 MTP IDs per prompt, and matched all
+seven output IDs after a 2,050-token prefix crossing the QSA cutoff.
+Source and logs are in `build/qwen4-moe-overlap.wBzeekWV/` under
+`snapshot/`, `summary.log`, `release-*.log`, `validation-*.log`,
+and `barrier-*`.
