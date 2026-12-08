@@ -152,7 +152,8 @@ static inline void inkling2_flash_core(
     constexpr uint key_stride = PaddedStage ? inkling2_flash_ldk : inkling2_flash_bk;
     constexpr uint value_stride = PaddedStage ? inkling2_flash_ldv : inkling2_flash_head_dim;
     static_assert(!VectorLoader || HeadsPerGroup != 3u ||
-        (sizeof(Operand) == sizeof(half) && value_stride % 4u == 0u &&
+        (__is_same(Operand, half) && __is_same(KV, half) &&
+         inkling2_flash_head_dim % 8u == 0u && value_stride % 8u == 0u &&
          inkling2_flash_bk * value_stride <= inkling2_flash_head_dim * key_stride),
         "Shared GQA prefix requires aligned half-vector staging");
 
@@ -206,18 +207,18 @@ static inline void inkling2_flash_core(
         p.sliding_window == 0u && p.cache_capacity >= p.start
         ? (visible_cache_end / inkling2_flash_bk) * inkling2_flash_bk : key_begin;
     // Store the cached prefix as aligned row vectors. The masked tail restages K in its own layout.
+    constexpr uint vectors_per_key = inkling2_flash_head_dim / 8u;
+    constexpr uint prefix_vectors = inkling2_flash_bk * vectors_per_key;
     for (uint key0 = key_begin; key0 < cold_end; key0 += inkling2_flash_bk) {
-        for (uint item = tid; item < inkling2_flash_bk * (inkling2_flash_head_dim / 4u); item += group_threads) {
-            const uint key_offset = item / (inkling2_flash_head_dim / 4u);
-            const uint channel = (item % (inkling2_flash_head_dim / 4u)) * 4u;
+        for (uint item = tid; item < prefix_vectors; item += group_threads) {
+            const uint key_offset = item / vectors_per_key;
+            const uint channel = (item % vectors_per_key) * 8u;
             const uint key = key0 + key_offset;
             const size_t source_base = (((size_t)key * p.kv_heads + kv_head) * inkling2_flash_head_dim) + channel;
-            const SourceVector4 kval = inkling2_flash_load_vector4(cache_k + source_base);
-            const SourceVector4 vval = inkling2_flash_load_vector4(cache_v + source_base);
-            using StageVector = vec<Operand, 4>;
             const size_t stage_offset = (size_t)key_offset * value_stride + channel;
-            *((threadgroup StageVector*)(key_stage + stage_offset)) = StageVector(kval);
-            *((threadgroup StageVector*)(value_stage + stage_offset)) = StageVector(vval);
+            // Copy eight half bit patterns from each aligned cache row.
+            *((threadgroup uint4*)(key_stage + stage_offset)) = *((device const uint4*)(cache_k + source_base));
+            *((threadgroup uint4*)(value_stage + stage_offset)) = *((device const uint4*)(cache_v + source_base));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -500,8 +501,8 @@ kernel void inkling2_flash_f16_vec_gqa3_f16(
     uint3 group                             [[threadgroup_position_in_grid]],
     uint tid                                [[thread_index_in_threadgroup]])
 {
-    alignas(8) threadgroup half key_stage[inkling2_flash_head_dim * inkling2_flash_ldk];
-    alignas(8) threadgroup half value_stage[inkling2_flash_bk * inkling2_flash_ldv];
+    alignas(16) threadgroup half key_stage[inkling2_flash_head_dim * inkling2_flash_ldk];
+    alignas(16) threadgroup half value_stage[inkling2_flash_bk * inkling2_flash_ldv];
     inkling2_flash_core<half, half, false, true, true, 3>(q, local_k, local_v, q_rel, relative_bias, gate, sink,
         cache_k, cache_v, output, relative_table, p, group, tid, key_stage, value_stage);
 }
