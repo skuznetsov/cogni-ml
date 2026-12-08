@@ -7,6 +7,7 @@ require "../src/ml/metal/process_lease"
 
   private QWEN4_BATCH_DENSE_SOURCE = {{ read_file("#{__DIR__}/../src/ml/metal/kernels/shared/gemm_q56k.metal") }}
   private QWEN4_BATCH_BF16_SOURCE = {{ read_file("#{__DIR__}/../src/ml/metal/kernels/qwen35/mtp_qwen35.metal") }}
+  private QWEN4_BATCH_MHC_SOURCE = {{ read_file("#{__DIR__}/../src/ml/metal/kernels/qwen4/mhc.metal") }}
 
   private def qwen4_batch_weights(type : ML::GGUF::TensorType, in_dim : Int32, out_dim : Int32) : Bytes
     elements = in_dim * out_dim
@@ -241,6 +242,72 @@ require "../src/ml/metal/process_lease"
             weight_buffer.release
           end
         end
+      end
+    ensure
+      lease.try &.close
+    end
+
+    it "preserves the paired Q6_K projection and mHC mix bits across both rows" do
+      lease = ML::Metal::ProcessLease.acquire
+      unless ML::Metal::Device.init!
+        pending! "Metal is unavailable"
+        next
+      end
+
+      type = ML::GGUF::TensorType::Q6_K
+      packed = qwen4_batch_weights(type, 256, 8192)
+      scales = StaticArray[0x0800_u16, 0x0c00_u16, 0x8800_u16, 0x0000_u16]
+      8192.times do |row|
+        scale = scales[row % scales.size]
+        offset = row * type.block_bytes + 208
+        packed[offset] = (scale & 255).to_u8
+        packed[offset + 1] = (scale >> 8).to_u8
+      end
+
+      weights = ML::MetalBuffer.new(packed.size.to_i64)
+      prepared = ML::MetalBuffer.from_array(qwen4_batch_input(2, 256))
+      normalized = ML::MetalBuffer.from_array(qwen4_batch_input(2, 8192))
+      gates = ML::MetalBuffer.new(16384_i64 * sizeof(Float32))
+      reference = ML::MetalBuffer.new(4096_i64 * sizeof(Float32))
+      sentinel = -12345_f32
+      actual = ML::MetalBuffer.from_array(Array(Float32).new(4098, sentinel))
+      begin
+        weights.write_bytes(packed.to_unsafe, packed.size)
+        weight_view = ML::GGUF::Qwen4::Metal::ExpertProjection::View.new(weights)
+        prepared_view = ML::GGUF::Qwen4::Metal::ExpertProjection::View.new(prepared)
+        normalized_view = ML::GGUF::Qwen4::Metal::ExpertProjection::View.new(normalized)
+        gate_view = ML::GGUF::Qwen4::Metal::ExpertProjection::View.new(gates)
+        output_view = ML::GGUF::Qwen4::Metal::ExpertProjection::View.new(actual, sizeof(Float32).to_i64, 4096_i64 * sizeof(Float32))
+
+        command = ML::Metal::CommandBuffer.new
+        encoder = ML::Metal::ComputeEncoder.new(command)
+        begin
+          Qwen4BatchProjection.encode(encoder, type, weight_view, prepared_view, gate_view, 256, 8192, 2).should be_true
+          mix = ML::Metal::PipelineCache.get_or_compile("qwen4_mhc_mix", QWEN4_BATCH_MHC_SOURCE)
+          encoder.set_pipeline(mix)
+          encoder.set_buffer(normalized, 0)
+          encoder.set_buffer(gates, 1)
+          encoder.set_buffer(reference, 2, ML::Metal::BufferAccess::Write)
+          encoder.set_value(2048_u32, 3)
+          encoder.set_value(4_u32, 4)
+          encoder.dispatch_2d(2048, 2, {256, 1})
+          expect_raises(ArgumentError, "must not overlap a read view") do
+            Qwen4BatchProjection.encode_mhc_up_mix_w2(encoder, weight_view, prepared_view, normalized_view, normalized_view)
+          end
+          Qwen4BatchProjection.encode_mhc_up_mix_w2(encoder, weight_view, prepared_view, normalized_view, output_view).should be_true
+        ensure
+          encoder.end_encoding
+        end
+        command.commit_and_wait
+
+        expected = reference.read(4096)
+        expected.all?(&.finite?).should be_true
+        values = actual.read(4098)
+        values.first.should eq(sentinel)
+        values.last.should eq(sentinel)
+        values[1, 4096].map(&.unsafe_as(UInt32)).should eq(expected.map(&.unsafe_as(UInt32)))
+      ensure
+        {weights, prepared, normalized, gates, reference, actual}.each &.release
       end
     ensure
       lease.try &.close

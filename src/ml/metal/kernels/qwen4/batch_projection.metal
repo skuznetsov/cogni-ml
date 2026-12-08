@@ -277,3 +277,44 @@ kernel void qwen4_dense_batch_projection_q6k_pair_rows(
         output[ulong(out_dim) + output_pair + 1ul] = row1_total1;
     }
 }
+
+// One SIMD group per stream, with two neighboring channels per threadgroup.
+kernel void qwen4_mhc_up_mix_w2(
+    device const uchar* weights [[buffer(0)]],
+    device const float* prepared [[buffer(1)]],
+    device const float* normalized [[buffer(2)]],
+    device float* mixed [[buffer(3)]],
+    uint group [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort simdgroup [[simdgroup_index_in_threadgroup]]) {
+    const uint channel = 2u * group;
+    const ushort odd = lane & 1u;
+    const uint row = uint(simdgroup) * 2048u + channel + odd;
+    const float2 partial = qwen4_q6k_pair_partials(weights, prepared, row, lane / 2u);
+    const float neighbor0 = simd_shuffle_down(partial.x, 1);
+    const float neighbor1 = simd_shuffle_down(partial.y, 1);
+    const float gate00 = simd_sum(odd ? 0.0f : partial.x);
+    const float gate01 = simd_sum(odd ? 0.0f : neighbor0);
+    const float gate10 = simd_sum(odd ? 0.0f : partial.y);
+    const float gate11 = simd_sum(odd ? 0.0f : neighbor1);
+    threadgroup float gates[4][4];
+    if (lane == 0u) {
+        gates[0][simdgroup] = gate00;
+        gates[1][simdgroup] = gate01;
+        gates[2][simdgroup] = gate10;
+        gates[3][simdgroup] = gate11;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 4u) {
+        const uint token = tid / 2u;
+        const uint output = channel + (tid & 1u);
+        float sum = 0.0f;
+        for (uint stream = 0u; stream < 4u; ++stream) {
+            const uint index = token * 8192u + stream * 2048u + output;
+            const float gate = 1.0f / (1.0f + exp(-gates[tid][stream]));
+            sum += normalized[index] * gate;
+        }
+        mixed[token * 2048u + output] = sum / 4.0f;
+    }
+}

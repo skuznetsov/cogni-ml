@@ -48,6 +48,14 @@ require "./strict_argmax"
           end
         end
 
+        def mhc_up_q6k_view?(suffix : String) : View?
+          return unless @weights.resident?
+          info = @weights.tensor(@prefix + suffix)
+          if info.type.q6_k? && info.dims.size == 2 && info.dims[0] == 256 && info.dims[1] == 8192
+            @weights.tensor_view(info)
+          end
+        end
+
         def vector(suffix : String) : View
           @weights.vector_view(@prefix + suffix)
         end

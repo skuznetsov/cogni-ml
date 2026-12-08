@@ -5281,3 +5281,34 @@ validators.
 
 The Release comparison harness, timing traces and logit dumps are in
 `build/omlx-tg-ablation/`.
+
+### Fused paired Q6_K mHC projection and mix
+
+For resident target rows of width two, the Q6_K up projection now
+feeds the mHC mix inside the same kernel. A threadgroup covers two
+adjacent channels with one SIMD group per stream. It keeps the existing
+paired projection reduction and stream accumulation order and avoids
+writing the projected gates to the activation arena. This removes one
+dispatch at each of the 80 mHC sites in a two-row target step. The
+dispatch requires a 2,048-wide four-stream mHC block of rank 256. The
+unfused path covers other widths, the draft graph and windowed weights.
+
+A warm Release A/B on the M2 Max used resident UD-IQ4_XS, fast W2048
+prefill, native MTP-1 and no stage profiling. Each trial measured 96
+generated tokens after the first. All 97 output IDs matched on each
+fixture. Median throughput rose from 77.70 to 80.18 tokens/s on the
+1,536-token Crystal prompt, from 70.34 to 71.42 on its 2,048-token
+variant and from 79.86 to 80.81 on 305-token prose. The fused arm won
+all four ordered pairs on each fixture, with one effectively flat pair
+on the 2,048-token prompt. The latter traverses the sparse QSA cutoff.
+A second Release A/B on the final dispatch and validation path measured
+77.15 to 78.78 tokens/s at 1,536, with all four pairs faster by
+21.6–39.6 ms over 96 tokens. The A/A difference was 15.7 ms. All 97
+IDs matched on the repeat.
+
+The installed Release path reproduced all 97 IDs on the cutoff fixture.
+Both Metal validators passed all 70 Qwen4 examples. The installed
+operator matched 327,680 FP32 output bit patterns across the 80 real
+Q6_K weight matrices, using the paired projection and standalone
+mix as the reference. Raw measurements and scope are in
+`build/omlx-decode-followup/REPORT.md`.

@@ -108,6 +108,37 @@ require "./expert_projection"
         true
       end
 
+      def self.encode_mhc_up_mix_w2(encoder : ML::Metal::ComputeEncoder, weights : ExpertProjection::View,
+                                    prepared : ExpertProjection::View, normalized : ExpertProjection::View,
+                                    mixed : ExpertProjection::View) : Bool
+        pipeline = ML::Metal::PipelineCache.get_or_compile("qwen4_mhc_up_mix_w2", SOURCE)
+        return false unless pipeline.thread_execution_width == SIMD_WIDTH &&
+                            pipeline.max_total_threads_per_threadgroup >= THREADS_PER_GROUP
+
+        weight_bytes = dense_weight_bytes(TensorType::Q6_K, 256, 8192)
+        prepared_bytes = 2_i64 * 256 * sizeof(Float32)
+        normalized_bytes = 2_i64 * 8192 * sizeof(Float32)
+        mixed_bytes = 2_i64 * 2048 * sizeof(Float32)
+        weights.validate!(weight_bytes, "mHC up weights")
+        prepared.validate!(prepared_bytes, "mHC up input")
+        normalized.validate!(normalized_bytes, "mHC mix input")
+        mixed.validate!(mixed_bytes, "mHC mix output")
+        if mixed.overlaps?(mixed_bytes, weights, weight_bytes) ||
+           mixed.overlaps?(mixed_bytes, prepared, prepared_bytes) ||
+           mixed.overlaps?(mixed_bytes, normalized, normalized_bytes)
+          raise ArgumentError.new("Qwen4 mHC mix output must not overlap a read view")
+        end
+
+        encoder.set_pipeline(pipeline)
+        encoder.set_buffer(weights.buffer, 0, offset: weights.offset, length: weight_bytes)
+        encoder.set_buffer(prepared.buffer, 1, offset: prepared.offset, length: prepared_bytes)
+        encoder.set_buffer(normalized.buffer, 2, offset: normalized.offset, length: normalized_bytes)
+        encoder.set_buffer(mixed.buffer, 3, ML::Metal::BufferAccess::Write,
+          offset: mixed.offset, length: mixed_bytes)
+        encoder.dispatch_threadgroups({1024, 1, 1}, {THREADS_PER_GROUP, 1, 1})
+        true
+      end
+
       def self.encode_mhc_down_prepared(encoder : ML::Metal::ComputeEncoder, weights : ExpertProjection::View,
                                        input : ExpertProjection::View, prepared : ExpertProjection::View,
                                        inject : ExpertProjection::View, tokens : Int32) : Bool

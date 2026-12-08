@@ -109,7 +109,9 @@ require "./batch_projection"
             encode_prepare_batch(encoder, projected, inject, prepared, tokens)
           end
         end
-        yield "#{name}_up.weight", prepared, gates, @rank, @count * @width
+        up_suffix = "#{name}_up.weight"
+        return if encode_up_mix(encoder, weights, up_suffix, prepared, normalized, mixed, tokens)
+        yield up_suffix, prepared, gates, @rank, @count * @width
         encode_mix(encoder, normalized, gates, mixed, tokens)
       end
 
@@ -119,6 +121,14 @@ require "./batch_projection"
         weight = weights.q8_projection_view?(suffix, 8192, 260)
         return false unless weight
         BatchProjection.encode_mhc_down_prepared(encoder, weight, input, prepared, inject, tokens)
+      end
+
+      private def encode_up_mix(encoder, weights, suffix, prepared : View, normalized : View, mixed : View, tokens : Int32) : Bool
+        return false unless tokens == 2 && @width == 2048 && @rank == 256 && @count == 4
+        return false unless weights.responds_to?(:mhc_up_q6k_view?)
+        weight = weights.mhc_up_q6k_view?(suffix)
+        return false unless weight
+        BatchProjection.encode_mhc_up_mix_w2(encoder, weight, prepared, normalized, mixed)
       end
 
       private def encode_prepare_batch(encoder, projected, inject, prepared, tokens) : Nil
