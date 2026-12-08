@@ -560,11 +560,18 @@ module ML::GGUF
         name = weight.type.f32? ? "inkling2_resident_gemm_f32" : "inkling2_resident_gemm_q8_0"
         source = SOURCE
         tile = BATCH_TILE
+        output_tile = BATCH_TILE
         {% if flag?(:aarch64) %}
           if weight.type.q8_0? && rows >= MIN_GROUPED_ROWS
             name = "inkling2_resident_gemm_q8_0_simd"
             source = Q8_MATRIX_SOURCE
             tile = Q8_MATRIX_TILE
+            output_tile = Q8_MATRIX_TILE
+            if @fast_prefill && rows >= 512 && rows % Q8_MATRIX_TILE == 0 &&
+               weight.out_dim % 64 == 0 && prefill_blocked_q8?
+              name = "inkling2_resident_gemm_q8_0_blocked"
+              output_tile = 64
+            end
           end
         {% end %}
         encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile(name, source))
@@ -573,11 +580,15 @@ module ML::GGUF
         encoder.set_buffer(output, 2, ML::Metal::BufferAccess::Write, offset: output_offset)
         encoder.set_value(weight.in_dim.to_u32, 3)
         encoder.set_value(weight.out_dim.to_u32, 4)
-        encoder.set_value(rows.to_u32, 5)
+        encoder.set_value(rows.to_u32, 5) unless output_tile == 64
         encoder.dispatch_threadgroups(
-          {(weight.out_dim + tile - 1) // tile, (rows + tile - 1) // tile, 1},
+          {(weight.out_dim + output_tile - 1) // output_tile, (rows + tile - 1) // tile, 1},
           {128, 1, 1},
         )
+      end
+
+      private def prefill_blocked_q8? : Bool
+        true
       end
 
       private def encode_route(encoder : ML::Metal::ComputeEncoder,

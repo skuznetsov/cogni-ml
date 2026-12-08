@@ -253,3 +253,112 @@ kernel void inkling2_resident_gemm_q8_0_simd_pair64(
             result_tile[row * TILE + col];
     }
 }
+
+// Full 32-token by 64-channel tile, staged in contiguous 8x8 FP32 fragments.
+kernel void inkling2_resident_gemm_q8_0_blocked(
+    device const block_q8_0_56* weights [[buffer(0)]],
+    device const float* input [[buffer(1)]],
+    device float* output [[buffer(2)]],
+    constant uint& in_dim [[buffer(3)]],
+    constant uint& out_dim [[buffer(4)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]])
+{
+    constexpr uint channels = 64;
+    constexpr uint rows = 32;
+    constexpr uint row_fragments = rows / 8u;
+    constexpr uint step = 32;
+    constexpr uint weights_per_thread = 16u;
+    constexpr uint threads_per_channel = step / weights_per_thread;
+    constexpr uint weight_vectors = weights_per_thread / 4u;
+    constexpr uint matrix_dim = 8;
+    constexpr uint fragment_elements = matrix_dim * matrix_dim;
+    constexpr uint scratch_bytes = (channels + rows) * step * sizeof(float);
+    static_assert(scratch_bytes <= 16u * 1024u, "Inkling 2 blocked Q8_0 scratch budget");
+    threadgroup float weight_tiles[channels * step];
+    threadgroup float input_tiles[rows * step];
+
+    const uint first_channel = group.x * channels;
+    const uint first_row = group.y * rows;
+    const uint weight_row = tid / threads_per_channel;
+    const uint weight_k = tid % threads_per_channel * weights_per_thread;
+    const uint input_row = tid / 4u;
+    const uint input_k = tid % 4u * matrix_dim;
+    const uint channel_base = (simd % 2u) * 32u;
+    const uint row_base = (simd / 2u) * 16u;
+
+    const device block_q8_0_56* weight_data =
+        weights + ulong(first_channel + weight_row) * (in_dim / step);
+    const device float* input_data = input + ulong(first_row + input_row) * in_dim + input_k;
+    threadgroup float* weight_stage = weight_tiles
+        + (weight_k / matrix_dim * 8u + weight_row / matrix_dim) * fragment_elements
+        + weight_row % matrix_dim;
+    threadgroup float* input_stage = input_tiles
+        + (input_k / matrix_dim * row_fragments + input_row / matrix_dim) * fragment_elements
+        + input_row % matrix_dim * matrix_dim;
+
+    simdgroup_float8x8 acc[8];
+    #pragma unroll
+    for (uint i = 0; i < 8u; ++i) {
+        acc[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    }
+
+    for (uint k = 0; k < in_dim; k += step) {
+        const device block_q8_0_56& block = weight_data[k / step];
+        const float scale = float(block.d);
+        const device packed_char4* codes =
+            reinterpret_cast<device const packed_char4*>(block.qs + weight_k);
+        float4 decoded[weight_vectors];
+        #pragma unroll
+        for (uint i = 0; i < weight_vectors; ++i) {
+            decoded[i] = scale * float4(char4(codes[i]));
+        }
+        const device packed_float4* activations = reinterpret_cast<device const packed_float4*>(input_data + k);
+        const float4 left = float4(activations[0]);
+        const float4 right = float4(activations[1]);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint v = 0; v < weight_vectors; ++v) {
+            #pragma unroll
+            for (uint lane = 0; lane < 4u; ++lane) {
+                weight_stage[(v / 2u) * 8u * fragment_elements + (v % 2u * 4u + lane) * matrix_dim] =
+                    decoded[v][lane];
+            }
+        }
+        *reinterpret_cast<threadgroup packed_float4*>(input_stage) = packed_float4(left);
+        *reinterpret_cast<threadgroup packed_float4*>(input_stage + 4u) = packed_float4(right);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint part = 0; part < step / matrix_dim; ++part) {
+            simdgroup_float8x8 w[4], x[2];
+            const threadgroup float* weight_source = weight_tiles
+                + (part * 8u + channel_base / matrix_dim) * fragment_elements;
+            const threadgroup float* input_source = input_tiles
+                + (part * row_fragments + row_base / matrix_dim) * fragment_elements;
+            simdgroup_barrier(mem_flags::mem_none);
+            #pragma unroll
+            for (uint i = 0; i < 4u; ++i) {
+                simdgroup_load(w[i], weight_source + i * fragment_elements, matrix_dim);
+            }
+            simdgroup_barrier(mem_flags::mem_none);
+            #pragma unroll
+            for (uint i = 0; i < 2u; ++i) {
+                simdgroup_load(x[i], input_source + i * fragment_elements, matrix_dim);
+            }
+            simdgroup_barrier(mem_flags::mem_none);
+            #pragma unroll
+            for (uint i = 0; i < 8u; ++i) {
+                simdgroup_multiply_accumulate(acc[i], x[i / 4u], w[i % 4u], acc[i]);
+            }
+        }
+    }
+
+    device float* dest = output + ulong(first_row + row_base) * out_dim + first_channel + channel_base;
+    #pragma unroll
+    for (uint i = 0; i < 8u; ++i) {
+        simdgroup_store(acc[i], dest + ulong(i / 4u * matrix_dim) * out_dim + i % 4u * matrix_dim, out_dim);
+    }
+}

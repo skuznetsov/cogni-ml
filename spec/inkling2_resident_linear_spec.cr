@@ -13,16 +13,17 @@ require "../src/ml/gguf/inkling2_engine"
       Bytes.new(values.to_unsafe.as(UInt8*), values.size * sizeof(Float32), read_only: true)
     end
 
-    def q8_bytes(out_dim : Int32, in_dim : Int32, expert : Int32 = 0) : Bytes
+    def q8_bytes(out_dim : Int32, in_dim : Int32, expert : Int32 = 0, *, varying_scale : Bool = false) : Bytes
       raise ArgumentError.new("Q8 fixture width must be divisible by 32") unless in_dim % 32 == 0
       blocks = in_dim // 32
       bytes = Bytes.new(out_dim * blocks * 34, 0_u8)
       out_dim.times do |row|
         blocks.times do |block|
           offset = (row * blocks + block) * 34
-          # Q8_0 scale = 0.125.
-          bytes[offset] = 0x00_u8
-          bytes[offset + 1] = 0x30_u8
+          # FP16 scale in [0.125, 0.1875), with a distinct scale per fixture block.
+          scale = varying_scale ? 0x3001 + row * blocks + block : 0x3000
+          bytes[offset] = (scale & 0xff).to_u8
+          bytes[offset + 1] = (scale >> 8).to_u8
           32.times do |column|
             code = ((expert * 11 + row * 3 + block * 7 + column * 5) % 17) - 8
             bytes[offset + 2 + column] = code.to_i8.unsafe_as(UInt8)
@@ -94,6 +95,9 @@ require "../src/ml/gguf/inkling2_engine"
 
         offsets["q8_group_projection"] = io.pos
         io.write(q8_bytes(12, 96))
+
+        offsets["q8_blocked_projection"] = io.pos
+        io.write(q8_bytes(129, 96, varying_scale: true))
 
         router = Array(Float32).new(3 * 32, 0_f32)
         router[0] = 16_f32
@@ -557,6 +561,53 @@ require "../src/ml/gguf/inkling2_engine"
         ensure
           buffers.each(&.release)
           linear.close
+          gguf.close
+          File.delete?(fixture.path)
+        end
+      end
+
+      it "writes exact FP32 results for full Q8_0 tiles and falls back for tails" do
+        pending! "Metal unavailable" unless ML::Metal::Device.init!
+
+        fixture = Inkling2LinearSpecSupport.write_model
+        gguf = ML::GGUF::GGUFFile.new(fixture.path)
+        baseline = ML::GGUF::Inkling2ResidentLinear.new(gguf)
+        fast = ML::GGUF::Inkling2ResidentLinear.new(gguf, fast_prefill: true)
+        buffers = [] of ML::MetalBuffer
+        begin
+          in_dim = 96
+          pipeline = "inkling2_resident_gemm_q8_0_blocked"
+          # A row tail and a channel tail must stay on the original kernel.
+          # Check them before the full shape so pipeline creation reveals routing.
+          { {513, 128, false}, {512, 129, false}, {512, 128, true} }.each do |rows, out_dim, blocked|
+            elements = rows * out_dim
+            raw = Inkling2LinearSpecSupport.mapped_bytes(gguf, fixture.offsets["q8_blocked_projection"],
+              out_dim * (in_dim // 32) * 34)
+            weight = ML::GGUF::QuantWeight.new(raw, ML::GGUF::TensorType::Q8_0, out_dim, in_dim)
+            input = Inkling2LinearSpecSupport.float_view(
+              Array(Float32).new(rows * in_dim + 1) { |i| ((i * 13) % 71 - 35).to_f32 * 0.019_f32 },
+              buffers
+            ).slice(1)
+            reference = Inkling2LinearSpecSupport.float_view(Array(Float32).new(elements, 0_f32), buffers)
+            guarded = Inkling2LinearSpecSupport.float_view(Array(Float32).new(elements + 2, 123_f32), buffers)
+
+            command = ML::Metal::CommandBuffer.new
+            encoder = ML::Metal::ComputeEncoder.new(command)
+            baseline.project(encoder, weight, input, reference, rows)
+            fast.project(encoder, weight, input, guarded.slice(1), rows)
+            ML::Metal::PipelineCache.resident_linear_spec_contains?(pipeline).should eq(blocked)
+            encoder.end_encoding
+            command.commit_and_wait
+
+            data = Inkling2LinearSpecSupport.read(guarded, elements + 2)
+            {data.first, data.last}.should eq({123_f32, 123_f32})
+            expected = Inkling2LinearSpecSupport.read(reference, elements)
+            Inkling2LinearSpecSupport.float_bits(data[1, elements]).should eq(Inkling2LinearSpecSupport.float_bits(expected))
+          end
+        ensure
+          buffers.each(&.release)
+          fast.close
+          baseline.close
           gguf.close
           File.delete?(fixture.path)
         end
