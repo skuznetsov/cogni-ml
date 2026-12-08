@@ -1,10 +1,11 @@
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 
 // Exact-shape Qwen prefill attention kernel. Host admission is deliberately
-// narrow: d256, F16 K/V and GQA4/GQA6 on the profiled device. Prefixes and
-// partial tiles are explicit host experiments only. Full key tiles use MMA;
-// the final partial tile uses bounded SIMD attention without cache padding.
+// narrow: d256 with F16 K/V, and GQA4/6 with four KV heads or GQA8 with two.
+// Full key tiles use MMA. The final partial tile uses bounded SIMD attention
+// without cache padding.
 // The caller must provide base_pos+n_tokens complete K/V rows.
 
 constant short QWEN35_FLASH_DK = 256;
@@ -39,8 +40,9 @@ kernel void qwen35_attn_flash_d256(
     const uint h = tgpig.y;
     if (h >= n_head || n_head_kv == 0 || n_head % n_head_kv != 0 ||
         heads_per_group != n_head / n_head_kv ||
-        (heads_per_group != 4 && heads_per_group != 6) ||
-        head_dim != QWEN35_FLASH_DK || n_head_kv != 4 ||
+        !((n_head_kv == 4 && (heads_per_group == 4 || heads_per_group == 6)) ||
+          (n_head_kv == 2 && heads_per_group == 8)) ||
+        head_dim != QWEN35_FLASH_DK ||
         n_tokens == 0 || n_tokens > 2048 || base_pos > 8192 - n_tokens ||
         iq1 >= n_tokens) {
         return;

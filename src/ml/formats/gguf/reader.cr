@@ -4,7 +4,7 @@
 #   [magic "GGUF"] [version u32] [n_tensors i64] [n_kv i64]
 #   [kv_pairs...] [tensor_infos...] [aligned tensor data blob]
 #
-# Supports quantized types: F32, F16, BF16, Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL
+# Supports quantized types including Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL and IQ4_XS.
 
 require "./dequant"
 
@@ -46,6 +46,7 @@ module ML::GGUF
     Q6_K = 14
     Q8_K = 15
     IQ4_NL = 20
+    IQ4_XS = 23
     BF16 = 30
 
     # Bytes per quantization block.
@@ -66,6 +67,7 @@ module ML::GGUF
       in .q6_k? then 210    # 128 + 64 + 16 + 2
       in .q8_k? then 292
       in .iq4_nl? then 18   # 2 + 16, QK4_NL=32
+      in .iq4_xs? then 136  # 2 + 2 + 4 + 128
       end
     end
 
@@ -76,6 +78,7 @@ module ML::GGUF
       in .q4_0?, .q4_1?, .q5_0?, .q5_1?, .q8_0? then 32
       in .q2_k?, .q3_k?, .q4_k?, .q5_k?, .q6_k?, .q8_k? then 256 # QK_K
       in .iq4_nl? then 32 # QK4_NL
+      in .iq4_xs? then 256 # QK_K
       end
     end
 
@@ -96,6 +99,7 @@ module ML::GGUF
       in .q6_k? then "Q6_K"
       in .q8_k? then "Q8_K"
       in .iq4_nl? then "IQ4_NL"
+      in .iq4_xs? then "IQ4_XS"
       end
     end
   end
@@ -166,6 +170,10 @@ module ML::GGUF
       @io.close
     end
 
+    def file_info : File::Info
+      @io.info
+    end
+
     # Read a tensor's data, dequantize to Float32.
     # Uses mmap (zero-copy) when available, falls back to read.
     def read_tensor_f32(info : TensorInfo) : Array(Float32)
@@ -177,6 +185,39 @@ module ML::GGUF
     # Read raw tensor bytes — zero-copy slice from mmap
     def read_tensor_raw(info : TensorInfo) : Bytes
       tensor_bytes(info)
+    end
+
+    # Check that the complete tensor is backed by the open descriptor.
+    def validate_tensor_storage!(info : TensorInfo) : Nil
+      start, size = tensor_storage(info)
+      file_size = @io.size
+      if start > file_size || size > file_size - start
+        raise IO::EOFError.new("Truncated GGUF tensor #{info.name}")
+      end
+    end
+
+    # Read into a caller-owned buffer with a 64-bit offset relative to the tensor.
+    # Positional I/O uses the open descriptor without touching the mmap or its cursor.
+    def read_tensor_range(info : TensorInfo, offset : Int64, buffer : Bytes) : Nil
+      start, size = tensor_storage(info)
+      unless 0 <= offset <= size && buffer.size <= size - offset
+        raise ArgumentError.new("GGUF tensor range outside #{info.name}")
+      end
+      @io.read_at(start + offset, buffer.size) { |reader| reader.read_fully(buffer) }
+    end
+
+    private def tensor_storage(info : TensorInfo) : {Int64, Int64}
+      if info.dims.empty? || info.dims.any? { |dim| dim <= 0 }
+        raise ArgumentError.new("Invalid dimensions for GGUF tensor #{info.name}")
+      end
+      start = @data_offset + info.offset.to_i64
+      size = info.data_bytes
+      if size > Int64::MAX - start
+        raise ArgumentError.new("Invalid file range for GGUF tensor #{info.name}")
+      end
+      {start, size}
+    rescue OverflowError
+      raise ArgumentError.new("Invalid file range for GGUF tensor #{info.name}")
     end
 
     # Base pointer + size of the underlying mmap region (or nil if
@@ -249,11 +290,8 @@ module ML::GGUF
     # Get integer metadata
     def get_int(key : String) : Int64?
       case v = @metadata[key]?
-      when Int32  then v.to_i64
-      when UInt32 then v.to_i64
-      when Int64  then v
-      when UInt64 then v.to_i64
-      else             nil
+      when Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64, UInt64 then v.to_i64
+      else                                                               nil
       end
     end
 
