@@ -449,6 +449,7 @@ module ML::GGUF
       private FAST_SPLIT_PARALLEL_SCORE_LIMIT = 4096_i32
       private SPLIT_PARALLEL_THREADS = 128_i32
       private SPLIT_WIDE_QK_MIN_PARTITION = 128_i32
+      private GLOBAL_SHARED_DECODE_MIN_KEYS = 32_768_i32
       private PREFILL_SCORE_LIMIT = 1024_i32
       private MAX_PREFILL_ATTENTION_ROWS = 512_i32
       private MAX_GLOBAL_BULK_ROWS = 256_i32
@@ -1395,6 +1396,18 @@ module ML::GGUF
         if @cold_p4 && !parallel
           raise ArgumentError.new("Cold P4 requires cached split attention")
         end
+        if parallel && !decode_block && rows == 1 && query_row_offset == 0 && !@sliding && !@cold_p4 &&
+           @kv_storage.f16? && @prefill_mode.fast? && keys >= GLOBAL_SHARED_DECODE_MIN_KEYS &&
+           @config.n_head == 3 * @config.n_head_kv && split_wide_qk?(partition_size)
+          mark = scratch.mark
+          score_stride = partition_size + 1
+          scores = scratch.take(checked_elements(score_stride * 3, partitions * @config.n_head_kv, "shared decode scores"))
+          encode_attention_shared_decode(encoder, q, k, v, q_rel, sink, relative_bias,
+            scores, partials, start, relative_extent, partitions, score_stride)
+          scratch.rewind(mark)
+          encode_attention_combine(encoder, partials, gate, output, rows, partitions)
+          return
+        end
         if parallel
           scalar = !decode_block && rows == 1
           long_global_block = decode_block && @prefill_mode.fast? && !@sliding &&
@@ -1441,6 +1454,37 @@ module ML::GGUF
         encoder.dispatch({threads * partitions, rows, head_groups}, {threads, 1, 1})
 
         encode_attention_combine(encoder, partials, gate, output, rows, partitions)
+      end
+
+      private def encode_attention_shared_decode(
+        encoder : ML::Metal::ComputeEncoder,
+        q : Inkling2View, k : Inkling2View, v : Inkling2View, q_rel : Inkling2View,
+        sink : Inkling2View, relative_bias : Inkling2View, scores : Inkling2View, partials : Inkling2View,
+        start : Int32, relative_extent : Int32, partitions : Int32, score_stride : Int32,
+      ) : Nil
+        # Both kernels use the same split-K spans and score-buffer stride.
+        # The serial encoder retains resource bindings across pipeline changes.
+        encoder.set_pipeline(pipeline("inkling2_resident_attention_long_gqa3_scores"))
+        encoder.set_buffer(q.buffer, 0, offset: q.offset)
+        encoder.set_buffer(k.buffer, 1, offset: k.offset)
+        encoder.set_buffer(q_rel.buffer, 3, offset: q_rel.offset)
+        encoder.set_buffer(sink.buffer, 5, offset: sink.offset)
+        encoder.set_buffer(relative_bias.buffer, 6, offset: relative_bias.offset)
+        encoder.set_buffer(@k_cache.not_nil!, 7)
+        encoder.set_buffer(scores.buffer, 9, ML::Metal::BufferAccess::Write, offset: scores.offset)
+        encoder.set_value(start.to_u32, 10)
+        encoder.set_value(@kv_width.to_u32, 13)
+        encoder.set_value(relative_extent.to_u32, 18)
+        encoder.set_value(partitions.to_u32, 21)
+        encoder.set_value(score_stride.to_u32, 23)
+        encoder.dispatch_threadgroups({partitions, @config.n_head_kv, 1}, {256, 1, 1})
+
+        encoder.set_pipeline(pipeline("inkling2_resident_attention_long_gqa3_values"))
+        encoder.set_buffer(v.buffer, 2, offset: v.offset)
+        encoder.set_buffer(@v_cache.not_nil!, 8)
+        encoder.set_buffer(partials.buffer, 9, ML::Metal::BufferAccess::Write, offset: partials.offset)
+        encoder.set_buffer(scores.buffer, 24, offset: scores.offset)
+        encoder.dispatch_threadgroups({partitions, @config.n_head_kv, 1}, {128, 1, 1})
       end
 
       private def encode_attention_combine(encoder : ML::Metal::ComputeEncoder, partials : Inkling2View,

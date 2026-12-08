@@ -717,6 +717,13 @@ scores per partition. Global attention uses four partitions through
 16,384 visible keys and adds partitions as the context grows. On Apple
 Silicon, fast block verification uses eight SIMD groups for cached
 scores on global attention once a block reaches 16,384 visible keys.
+At 32,768 visible keys and above, fast scalar global attention on Apple
+Silicon shares FP16 K/V loads across three query heads per KV head when
+the model has 128 head channels and 16 relative channels. Separate score
+and value dispatches preserve the split-K boundaries, FP32 reduction
+order and merge. Their temporary storage uses three FP32 values per key
+and KV head plus three per partition and KV head for the maxima and up
+to one padded key per partition.
 
 Set `INKLING2_PREFILL_ATTENTION=scores` to cache FP32 scores during
 multirow resident prefill. Set it to `shared_kv` to share each K/V load

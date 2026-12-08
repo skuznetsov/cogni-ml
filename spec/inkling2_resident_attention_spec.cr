@@ -1508,6 +1508,46 @@ require "../src/ml/gguf/inkling2_resident_math"
         end
       end
 
+      {% if flag?(:aarch64) %}
+        it "shares global FP16 decode K/V across three heads without changing split-K results" do
+          start = 32_766_i32
+          max_seq = start + 3
+          config = resident_test_config(sliding: false, n_head: 3_i32, n_head_kv: 1_i32,
+            head_dim: 128_i32, rel_dim: 16_i32, window: 1_024_i32, max_seq: max_seq)
+          weights = resident_attention_weights(config)
+          matmul = ML::GGUF::Inkling2CPUMatmul.new
+          pattern = resident_projected_rows(weights, matmul, resident_inputs(config, 23_i32))
+          mode = ML::GGUF::Inkling2ResidentAttention::PrefillMode::Fast
+          storage = ML::GGUF::Inkling2ResidentAttention::KVStorage::F16
+          attention = ML::GGUF::Inkling2ResidentAttention.new(config, false, max_seq,
+            rollback_rows: 1_i32, prefill_mode: mode, kv_storage: storage)
+          begin
+            (0...start).step(by: 256_i32) do |position|
+              count = Math.min(256, start - position)
+              projected = Array(ResidentProjectedRow).new(count) { |row| pattern[(position + row) % pattern.size] }
+              resident_run_tile(attention, position, projected, weights, config)
+            end
+
+            (start...max_seq).each do |position|
+              projected = [pattern[position % pattern.size]]
+              expected = resident_run_tile(attention, position, projected, weights, config, decode_block: true)
+              attention.rewind(position)
+              ML::Metal::PipelineCache.clear
+              actual = resident_run_tile(attention, position, projected, weights, config)
+              actual.all?(&.finite?).should be_true
+              resident_bits(actual).should eq(resident_bits(expected))
+
+              shared = position >= start + 1
+              ML::Metal::PipelineCache.resident_spec_contains?("inkling2_resident_attention_long_gqa3_scores").should eq(shared)
+              ML::Metal::PipelineCache.resident_spec_contains?("inkling2_resident_attention_long_gqa3_values").should eq(shared)
+              ML::Metal::PipelineCache.resident_spec_contains?("inkling2_resident_attention_split_qk8_f16").should eq(!shared)
+            end
+          ensure
+            attention.close
+          end
+        end
+      {% end %}
+
       it "keeps verify4 causal across the 16,384-key global boundary and after rewind" do
         start = 16_381_i32
         max_seq = start + 4

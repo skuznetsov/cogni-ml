@@ -1611,3 +1611,144 @@ typedef decltype(inkling2_resident_attention_split_qk8_cold_p4_affine_gqa3_unspl
 template [[host_name("inkling2_resident_attention_split_qk8_cold_p4_bitplane")]]
     kernel inkling2_resident_attention_split_qk8_cold_p4_affine_gqa3_unsplit_bitplane_t
     inkling2_resident_attention_split_qk8_cold_p4_affine_gqa3_unsplit<true>;
+
+// The long, non-sliding scalar path has one uncommitted key following the
+// cache. Keep the original split-K spans and share each K/V load across GQA.
+kernel void inkling2_resident_attention_long_gqa3_scores(
+    device const float* q [[buffer(0)]],
+    device const half* k_tile [[buffer(1)]],
+    device const float* q_relative [[buffer(3)]],
+    device const float* sink [[buffer(5)]],
+    device const float* relative_bias [[buffer(6)]],
+    device const half* k_cache [[buffer(7)]],
+    device packed_float3* scores [[buffer(9)]],
+    constant uint& start [[buffer(10)]],
+    constant uint& kv_width [[buffer(13)]],
+    constant uint& relative_extent [[buffer(18)]],
+    constant uint& partitions [[buffer(21)]],
+    constant uint& score_stride [[buffer(23)]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort group [[simdgroup_index_in_threadgroup]],
+    uint2 tile [[threadgroup_position_in_grid]])
+{
+    const uint partition = tile.x;
+    const uint kv_head = tile.y;
+    const uint base = (start + 1) / partitions;
+    const uint extra = (start + 1) % partitions;
+    const uint key_begin = base * partition + min(partition, extra);
+    const uint count = base + uint(partition < extra);
+    const uint cache_count = min(count, start - min(start, key_begin));
+    const uint query_head = 3 * kv_head;
+    const uint head_offset = kv_head * 128;
+    device packed_float3* weights = scores + (size_t(kv_head) * partitions + partition) * score_stride;
+    device const float* query = q + query_head * 128 + lane;
+    const float4 q0 = {query[0], query[32], query[64], query[96]};
+    query += 128;
+    const float4 q1 = {query[0], query[32], query[64], query[96]};
+    query += 128;
+    const float4 q2 = {query[0], query[32], query[64], query[96]};
+    device const float* relative = q_relative + query_head * 16;
+    const float3 relative_lane = lane < 16
+        ? float3(relative[lane], relative[16 + lane], relative[32 + lane]) : float3(0.f);
+    const float3 head_sink = {sink[query_head], sink[query_head + 1], sink[query_head + 2]};
+    float3 local_max = float3(-INFINITY);
+    const uint groups = 8;
+    uint i = group;
+    size_t key_offset = size_t(key_begin + i) * kv_width + head_offset + lane;
+    #pragma clang loop unroll_count(2)
+    for (; i < cache_count; i += groups, key_offset += size_t(groups) * kv_width) {
+        device const half* key = k_cache + key_offset;
+        const float4 k = {float(key[0]), float(key[32]), float(key[64]), float(key[96])};
+        const float3 qk = {simd_sum(inkling2_split_qk_partial(q0, k)),
+                          simd_sum(inkling2_split_qk_partial(q1, k)),
+                          simd_sum(inkling2_split_qk_partial(q2, k))};
+        const uint distance = start - key_begin - i;
+        float3 score = qk * rsqrt(128.f);
+        if (distance < relative_extent) {
+            const float bias = lane < 16 ? relative_bias[size_t(distance) * 16 + lane] : 0.f;
+            const float3 partial = relative_lane * bias;
+            score += float3(simd_sum(partial[0]), simd_sum(partial[1]), simd_sum(partial[2]));
+        }
+        if (lane == 0) {
+            score -= head_sink;
+            weights[i] = packed_float3(score);
+            local_max = max(local_max, score);
+        }
+    }
+    if (i < count) {
+        device const half* key = k_tile + head_offset + lane;
+        const float4 k = {float(key[0]), float(key[32]), float(key[64]), float(key[96])};
+        const float3 qk = {simd_sum(inkling2_split_qk_partial(q0, k)),
+                          simd_sum(inkling2_split_qk_partial(q1, k)),
+                          simd_sum(inkling2_split_qk_partial(q2, k))};
+        float3 score = qk * rsqrt(128.f);
+        if (relative_extent != 0) {
+            const float bias = lane < 16 ? relative_bias[lane] : 0.f;
+            const float3 partial = relative_lane * bias;
+            score += float3(simd_sum(partial[0]), simd_sum(partial[1]), simd_sum(partial[2]));
+        }
+        if (lane == 0) {
+            score -= head_sink;
+            weights[i] = packed_float3(score);
+            local_max = max(local_max, score);
+        }
+    }
+    threadgroup float3 maxima[groups];
+    if (lane == 0) maxima[group] = local_max;
+    // All SIMD groups normalize from the same scores and maxima.
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    const float3 lo = max(max(maxima[0], maxima[1]), max(maxima[2], maxima[3]));
+    const float3 hi = max(max(maxima[4], maxima[5]), max(maxima[6], maxima[7]));
+    const float3 maximum = max(lo, hi);
+    const uint index = group * 32 + lane;
+    for (uint slot = index; slot < count; slot += groups * 32) {
+        weights[slot] = packed_float3(exp(float3(weights[slot]) - maximum));
+    }
+    if (index == 0) weights[score_stride - 1] = packed_float3(maximum);
+}
+
+kernel void inkling2_resident_attention_long_gqa3_values(
+    device const half* v_tile [[buffer(2)]],
+    device const half* v_cache [[buffer(8)]],
+    device float* partials [[buffer(9)]],
+    constant uint& start [[buffer(10)]],
+    constant uint& kv_width [[buffer(13)]],
+    constant uint& partitions [[buffer(21)]],
+    constant uint& score_stride [[buffer(23)]],
+    device const packed_float3* scores [[buffer(24)]],
+    ushort channel [[thread_index_in_threadgroup]],
+    uint2 tile [[threadgroup_position_in_grid]])
+{
+    const uint partition = tile.x;
+    const uint kv_head = tile.y;
+    const uint base = (start + 1) / partitions;
+    const uint extra = (start + 1) % partitions;
+    const uint key_begin = base * partition + min(partition, extra);
+    const uint count = base + uint(partition < extra);
+    const uint cache_count = min(count, start - min(start, key_begin));
+    const uint head_offset = kv_head * 128;
+    device const packed_float3* weights = scores + (size_t(kv_head) * partitions + partition) * score_stride;
+    device const half* value = v_cache + size_t(key_begin) * kv_width + head_offset + channel;
+    float3 context = float3(0.f);
+    float3 denominator = float3(0.f);
+    #pragma clang loop unroll_count(8)
+    for (uint i = 0; i < cache_count; ++i, value += kv_width) {
+        const float3 weight = float3(weights[i]);
+        if (channel < 32) denominator += weight;
+        context += weight * float(*value);
+    }
+    if (cache_count < count) {
+        const float3 weight = float3(weights[cache_count]);
+        if (channel < 32) denominator += weight;
+        context += weight * float(v_tile[head_offset + channel]);
+    }
+    const float3 maximum = float3(weights[score_stride - 1]);
+    for (uint head = 0; head < 3; ++head) {
+        const size_t partial_base = (size_t(3 * kv_head + head) * partitions + partition) * 130;
+        if (channel == 0) {
+            partials[partial_base] = maximum[head];
+            partials[partial_base + 1] = denominator[head];
+        }
+        partials[partial_base + 2 + channel] = context[head];
+    }
+}
