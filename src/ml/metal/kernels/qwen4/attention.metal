@@ -6,6 +6,7 @@ using qwen4_kv_t = half;
 #define qwen4_qsa_prepare qwen4_qsa_prepare_f16
 #define qwen4_qsa_prepare_parallel qwen4_qsa_prepare_parallel_f16
 #define qwen4_qsa_context qwen4_qsa_context_f16
+#define qwen4_qsa_sparse_context_d256 qwen4_qsa_sparse_context_d256_f16
 #else
 using qwen4_kv_t = float;
 #endif
@@ -508,4 +509,90 @@ kernel void qwen4_qsa_context(
     float sigmoid = gate_value >= 0.0f ? 1.0f / (1.0f + exp(-gate_value)) : exp(gate_value) / (1.0f + exp(gate_value));
     context[query_offset + lane] = attended * sigmoid;
   }
+}
+
+// Each SIMD group scores one key, then all 256 threads update one output
+// dimension each. The dot tree and online softmax match qwen4_qsa_context.
+kernel void qwen4_qsa_sparse_context_d256(
+    device const float *query [[buffer(0)]],
+    device const float *gate [[buffer(1)]],
+    device const qwen4_kv_t *key_cache [[buffer(2)]],
+    device const qwen4_kv_t *value_cache [[buffer(3)]],
+    device const uint *selected_tokens [[buffer(4)]],
+    device float *context [[buffer(5)]],
+    constant uint &selected_count [[buffer(6)]],
+    constant uint &n_head_kv [[buffer(7)]],
+    constant uint &heads_per_kv [[buffer(8)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint head_dim = 256;
+  constexpr uint simd_width = 32;
+  constexpr uint tile = head_dim / simd_width;
+  const uint head = group.y;
+  const uint query_base = head * head_dim;
+  const uint kv_base = (head / heads_per_kv) * head_dim;
+  const uint kv_width = n_head_kv * head_dim;
+  threadgroup uint offsets[tile];
+  threadgroup float scores[tile];
+  threadgroup float scales[tile];
+  threadgroup float weights[tile];
+  threadgroup float denominator;
+  float q[tile];
+  for (uint i = 0; i < tile; ++i) {
+    q[i] = query[query_base + lane + i * simd_width];
+  }
+
+  float running_max = -INFINITY;
+  float running_sum = 0.0f;
+  float weighted = 0.0f;
+  for (uint start = 0; start < selected_count; start += tile) {
+    const uint count = min(tile, selected_count - start);
+    if (simd < count) {
+      const uint offset = selected_tokens[start + simd] * kv_width + kv_base;
+      // Retain the reference's initial zero and its padded stride-256 step.
+      float dot[4];
+      for (uint i = 0; i < 4; ++i) {
+        const float lo = 0.0f + q[i] * key_cache[offset + lane + i * simd_width];
+        const float hi = 0.0f + q[i + 4] * key_cache[offset + lane + (i + 4) * simd_width];
+        dot[i] = (lo + 0.0f) + (hi + 0.0f);
+      }
+      float partial = (dot[0] + dot[2]) + (dot[1] + dot[3]);
+      for (uint stride = 16; stride > 0; stride >>= 1) {
+        partial += simd_shuffle_xor(partial, stride);
+      }
+      if (lane == 0) {
+        offsets[simd] = offset;
+        scores[simd] = partial / sqrt(float(head_dim));
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0) {
+      for (uint i = 0; i < count; ++i) {
+        const float score = scores[i];
+        const float next_max = max(running_max, score);
+        const float rescale = isinf(running_max) ? 0.0f : exp(running_max - next_max);
+        const float weight = exp(score - next_max);
+        running_sum = running_sum * rescale + weight;
+        running_max = next_max;
+        scales[i] = rescale;
+        weights[i] = weight;
+      }
+      denominator = running_sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = 0; i < count; ++i) {
+      weighted = weighted * scales[i] + weights[i] * value_cache[offsets[i] + tid];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const uint index = query_base + tid;
+  const float attended = weighted / denominator;
+  const float gate_value = gate[index];
+  const float sigmoid = gate_value >= 0.0f ? 1.0f / (1.0f + exp(-gate_value)) : exp(gate_value) / (1.0f + exp(gate_value));
+  context[index] = attended * sigmoid;
 }

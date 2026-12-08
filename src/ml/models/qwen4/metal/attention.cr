@@ -45,6 +45,7 @@ require "../../../core/buffer"
       private MAX_CACHE_BYTES = 2_i64 * 1024 * 1024 * 1024
       private MAX_WORKSPACE_BYTES = 512_i64 * 1024 * 1024
       private CONTEXT_THREADS = 512
+      private SPARSE_D256_THREADS = 256
       private SCALAR_THREADS = 128
       private PREPARE_SIMD_WIDTH = 32
       private FLASH_ROWS = 4
@@ -789,10 +790,32 @@ require "../../../core/buffer"
 
       private def encode_context(encoder : ML::Metal::ComputeEncoder, views,
                                  selected_count : Int32, sparse : Bool) : Nil
+        if sparse && @config.head_dim == 256
+          name = @kv_f16 ? "qwen4_qsa_sparse_context_d256_f16" : "qwen4_qsa_sparse_context_d256"
+          narrow = ML::Metal::PipelineCache.get_or_compile(name, @kv_f16 ? SOURCE_F16 : SOURCE)
+          if narrow.thread_execution_width == 32 && narrow.max_total_threads_per_threadgroup >= SPARSE_D256_THREADS
+            bind_context_buffers(encoder, narrow, views, selected_count)
+            encoder.set_value(@config.n_head_kv.to_u32, 7)
+            encoder.set_value((@config.n_head // @config.n_head_kv).to_u32, 8)
+            encoder.dispatch_threadgroups({1, @config.n_head, 1}, {SPARSE_D256_THREADS, 1, 1})
+            return
+          end
+        end
         context = @kv_f16 ? ML::Metal::PipelineCache.get_or_compile("qwen4_qsa_context_f16", SOURCE_F16) : pipeline("qwen4_qsa_context")
         unless context.max_total_threads_per_threadgroup >= CONTEXT_THREADS
           raise "Qwen4 QSA requires a 512-thread context group"
         end
+        bind_context_buffers(encoder, context, views, selected_count)
+        encoder.set_value(sparse ? 1_u32 : 0_u32, 7)
+        encoder.set_value(@config.n_head.to_u32, 8)
+        encoder.set_value(@config.n_head_kv.to_u32, 9)
+        encoder.set_value(@config.head_dim.to_u32, 10)
+        encoder.set_value((@config.n_head // @config.n_head_kv).to_u32, 11)
+        encoder.dispatch_threadgroups({1, @config.n_head, 1}, {CONTEXT_THREADS, 1, 1})
+      end
+
+      private def bind_context_buffers(encoder : ML::Metal::ComputeEncoder, context : ML::Metal::ComputePipeline, views,
+                                       selected_count : Int32) : Nil
         encoder.set_pipeline(context)
         encoder.set_buffer(views[:query].buffer, 0, offset: views[:query].offset)
         encoder.set_buffer(views[:gate].buffer, 1, offset: views[:gate].offset)
@@ -801,12 +824,6 @@ require "../../../core/buffer"
         encoder.set_buffer(views[:selected_tokens].buffer, 4, offset: views[:selected_tokens].offset)
         encoder.set_buffer(views[:context].buffer, 5, ML::Metal::BufferAccess::Write, offset: views[:context].offset)
         encoder.set_value(selected_count.to_u32, 6)
-        encoder.set_value(sparse ? 1_u32 : 0_u32, 7)
-        encoder.set_value(@config.n_head.to_u32, 8)
-        encoder.set_value(@config.n_head_kv.to_u32, 9)
-        encoder.set_value(@config.head_dim.to_u32, 10)
-        encoder.set_value((@config.n_head // @config.n_head_kv).to_u32, 11)
-        encoder.dispatch_threadgroups({1, @config.n_head, 1}, {CONTEXT_THREADS, 1, 1})
       end
 
       private def encode_short_split_context(encoder : ML::Metal::ComputeEncoder, views,

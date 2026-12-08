@@ -5252,3 +5252,32 @@ CLI matched all 12 generated IDs per prompt against both validated A/B
 arms, including the first token.
 
 Logs and the A/B harness are in `build/qwen4-short-gpu-greedy.cDhwvSwZ/`.
+
+### Exact sparse QSA at the short-context cutoff
+
+The short graph (capacity up to 2,056) previously routed sparse rows to
+a 512-thread reduction with a threadgroup barrier at every reduction
+stride for every key. A 256-thread kernel now scores eight consecutive
+selected keys at once, one per SIMD group, with three threadgroup
+barriers per tile. It keeps the padded dot-product tree, key order and
+online softmax recurrence. The FP32 and FP16 cache formats share the
+same source. Other head dimensions and unsupported launch geometry
+retain the general kernel.
+
+Release ABBA on the M2 Max used a fixed 2,048-ID Crystal code prompt,
+resident UD-IQ4_XS, a 2,056-position graph, fast W2048 prefill and
+eight decode steps. Across the five sparse positions, median target
+GPU time fell from 66.02 to 31.97 ms and median command wall time from
+66.81 to 32.73 ms. The improvement held in both adjacent pairs. All
+nine full FP32 logit rows and emitted IDs were bitwise identical to
+the reference. This is a local cutoff result. The existing long
+sparse split-K path is faster on this fixture and uses a different
+reduction order.
+
+With Metal API and GPU validation enabled, the FP16 A/B produced
+byte-identical full logits and both MTP runs reproduced all nine
+greedy IDs. The Qwen4 spec suite passed all 69 examples under both
+validators.
+
+The Release comparison harness, timing traces and logit dumps are in
+`build/omlx-tg-ablation/`.
