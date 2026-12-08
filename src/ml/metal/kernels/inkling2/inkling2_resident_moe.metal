@@ -840,3 +840,82 @@ kernel void inkling2_resident_moe_combine(
     }
     result[element] = sum;
 }
+
+// Load eight columns per lane ahead of the original ordered FP32 sum.
+inline float inkling2_resident_f32_dot_u8(device const float* weights, device const float* input, uint in_dim, ushort lane)
+{
+    float sum = 0.0f;
+    uint col = lane;
+    const uint block_end = in_dim / 256 * 256;
+    for (; col < block_end; col += 256) {
+        const float w0 = weights[col];
+        const float x0 = input[col];
+        const float w1 = weights[col + 32];
+        const float x1 = input[col + 32];
+        const float w2 = weights[col + 64];
+        const float x2 = input[col + 64];
+        const float w3 = weights[col + 96];
+        const float x3 = input[col + 96];
+        const float w4 = weights[col + 128];
+        const float x4 = input[col + 128];
+        const float w5 = weights[col + 160];
+        const float x5 = input[col + 160];
+        const float w6 = weights[col + 192];
+        const float x6 = input[col + 192];
+        const float w7 = weights[col + 224];
+        const float x7 = input[col + 224];
+        sum += w0 * x0;
+        sum += w1 * x1;
+        sum += w2 * x2;
+        sum += w3 * x3;
+        sum += w4 * x4;
+        sum += w5 * x5;
+        sum += w6 * x6;
+        sum += w7 * x7;
+    }
+    for (; col < in_dim; col += 32) {
+        sum += weights[col] * input[col];
+    }
+    return sum;
+}
+
+
+kernel void inkling2_resident_f32_projection_u8(
+    device const float*   w       [[buffer(0)]],
+    device const float*   x       [[buffer(1)]],
+    device       float*   output  [[buffer(2)]],
+    constant     uint&    in_dim  [[buffer(3)]],
+    constant     uint&    out_dim [[buffer(4)]],
+    constant     uint&    batch   [[buffer(5)]],
+    uint3  tgpig [[threadgroup_position_in_grid]],
+    ushort tiisg [[thread_index_in_simdgroup]],
+    ushort sgitg [[simdgroup_index_in_threadgroup]])
+{
+    const uint first_row = (tgpig.x * MVF32_NSG + sgitg) * MVF32_NR0;
+    const uint n = tgpig.y;
+    if (first_row >= out_dim || n >= batch) return;
+
+    device const float * y_base = x + n * in_dim;
+    float tot = simd_sum(inkling2_resident_f32_dot_u8(w + first_row * in_dim, y_base, in_dim, tiisg));
+    if (tiisg == 0) output[n * out_dim + first_row] = tot;
+}
+
+kernel void inkling2_resident_f32_projection_triplet_u8(
+    device const uchar* model          [[buffer(0)]],
+    device const float* input          [[buffer(1)]],
+    device       float* output         [[buffer(2)]],
+    constant     ulong* weight_offsets [[buffer(3)]],
+    constant     uint&  in_dim         [[buffer(4)]],
+    constant     uint&  out_dim        [[buffer(5)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort simd [[simdgroup_index_in_threadgroup]])
+{
+    const uint row = group.x * 4 + simd;
+    if (row >= out_dim) return;
+    device const float* weights = (device const float*)(model + weight_offsets[group.y]);
+    device const float* x = input + (size_t)group.y * in_dim;
+    float sum = inkling2_resident_f32_dot_u8(weights + row * in_dim, x, in_dim, lane);
+    const float total = simd_sum(sum);
+    if (lane == 0) output[(size_t)group.y * out_dim + row] = total;
+}

@@ -258,6 +258,11 @@ module ML::GGUF
         ensure_view!(output, checked_bytes(3, first.out_dim, "projection triplet output"))
         offsets = StaticArray(UInt64, 3).new { |index| model_offset(weights[index].raw).to_u64 }
         name = "inkling2_resident_f32_projection_triplet"
+        {% if flag?(:aarch64) %}
+          if first.in_dim == 4608 && first.out_dim == 64
+            name = "inkling2_resident_f32_projection_triplet_u8"
+          end
+        {% end %}
         encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile(name, SOURCE))
         encoder.set_buffer(@model, 0)
         encoder.set_buffer(input.buffer, 1, offset: input.offset)
@@ -550,6 +555,12 @@ module ML::GGUF
             output_tile = 8
           else
             name = weight.type.f32? ? "simd_mv_f32_f32" : "simd_mv_q8_0_f32"
+            {% if flag?(:aarch64) %}
+              shape = {weight.in_dim, weight.out_dim}
+              if weight.type.f32? && (shape == {2304, 128} || shape == {4608, 64})
+                name = "inkling2_resident_f32_projection_u8"
+              end
+            {% end %}
             output_tile = 4
           end
           encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile(name, SOURCE))
