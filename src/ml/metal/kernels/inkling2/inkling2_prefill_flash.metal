@@ -151,6 +151,10 @@ static inline void inkling2_flash_core(
 
     constexpr uint key_stride = PaddedStage ? inkling2_flash_ldk : inkling2_flash_bk;
     constexpr uint value_stride = PaddedStage ? inkling2_flash_ldv : inkling2_flash_head_dim;
+    static_assert(!VectorLoader || HeadsPerGroup != 3u ||
+        (sizeof(Operand) == sizeof(half) && value_stride % 4u == 0u &&
+         inkling2_flash_bk * value_stride <= inkling2_flash_head_dim * key_stride),
+        "Shared GQA prefix requires aligned half-vector staging");
 
     constexpr uint simds_per_head = inkling2_flash_threads / 32;
     constexpr uint group_threads = inkling2_flash_threads * HeadsPerGroup;
@@ -201,6 +205,7 @@ static inline void inkling2_flash_core(
     const uint cold_end = VectorLoader && HeadsPerGroup == 3u &&
         p.sliding_window == 0u && p.cache_capacity >= p.start
         ? (visible_cache_end / inkling2_flash_bk) * inkling2_flash_bk : key_begin;
+    // Store the cached prefix as aligned row vectors. The masked tail restages K in its own layout.
     for (uint key0 = key_begin; key0 < cold_end; key0 += inkling2_flash_bk) {
         for (uint item = tid; item < inkling2_flash_bk * (inkling2_flash_head_dim / 4u); item += group_threads) {
             const uint key_offset = item / (inkling2_flash_head_dim / 4u);
@@ -209,16 +214,10 @@ static inline void inkling2_flash_core(
             const size_t source_base = (((size_t)key * p.kv_heads + kv_head) * inkling2_flash_head_dim) + channel;
             const SourceVector4 kval = inkling2_flash_load_vector4(cache_k + source_base);
             const SourceVector4 vval = inkling2_flash_load_vector4(cache_v + source_base);
-            const size_t stage_k = (size_t)channel * key_stride + key_offset;
-            const size_t stage_v = (size_t)key_offset * value_stride + channel;
-            key_stage[stage_k] = Operand(kval.x);
-            key_stage[stage_k + key_stride] = Operand(kval.y);
-            key_stage[stage_k + 2u * key_stride] = Operand(kval.z);
-            key_stage[stage_k + 3u * key_stride] = Operand(kval.w);
-            value_stage[stage_v] = Operand(vval.x);
-            value_stage[stage_v + 1u] = Operand(vval.y);
-            value_stage[stage_v + 2u] = Operand(vval.z);
-            value_stage[stage_v + 3u] = Operand(vval.w);
+            using StageVector = vec<Operand, 4>;
+            const size_t stage_offset = (size_t)key_offset * value_stride + channel;
+            *((threadgroup StageVector*)(key_stage + stage_offset)) = StageVector(kval);
+            *((threadgroup StageVector*)(value_stage + stage_offset)) = StageVector(vval);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -229,7 +228,7 @@ static inline void inkling2_flash_core(
             #pragma clang loop unroll(full)
             for (uint db = 0; db < inkling2_flash_head_dim / 8; ++db) {
                 OperandMatrix key_matrix;
-                simdgroup_load(key_matrix, key_stage + db * 8u * key_stride + kb * 8u, key_stride);
+                simdgroup_load(key_matrix, key_stage + kb * 8u * value_stride + db * 8u, value_stride, 0, true);
                 simdgroup_multiply_accumulate(score_matrix[kb], query_matrix[db], key_matrix, score_matrix[kb]);
             }
         }
@@ -501,8 +500,8 @@ kernel void inkling2_flash_f16_vec_gqa3_f16(
     uint3 group                             [[threadgroup_position_in_grid]],
     uint tid                                [[thread_index_in_threadgroup]])
 {
-    threadgroup half key_stage[inkling2_flash_head_dim * inkling2_flash_ldk];
-    threadgroup half value_stage[inkling2_flash_bk * inkling2_flash_ldv];
+    alignas(8) threadgroup half key_stage[inkling2_flash_head_dim * inkling2_flash_ldk];
+    alignas(8) threadgroup half value_stage[inkling2_flash_bk * inkling2_flash_ldv];
     inkling2_flash_core<half, half, false, true, true, 3>(q, local_k, local_v, q_rel, relative_bias, gate, sink,
         cache_k, cache_v, output, relative_table, p, group, tid, key_stage, value_stage);
 }
