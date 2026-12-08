@@ -452,7 +452,8 @@ module ML::GGUF
       private PREFILL_SCORE_LIMIT = 1024_i32
       private MAX_PREFILL_ATTENTION_ROWS = 512_i32
       private MAX_GLOBAL_BULK_ROWS = 256_i32
-      private MID_CONTEXT_GLOBAL_BULK_KEYS = 16_384..32_768
+      # Full FP16 spans use shared K/V through the validated 64K context.
+      private GLOBAL_BULK_PREFILL_KEYS = 16_384..65_536
       private GLOBAL_ORDERED_PANEL_ROWS = 32_i32
       private GLOBAL_ORDERED_KEY_LIMIT  = PREFILL_SCORE_LIMIT * MAX_PREFILL_ATTENTION_ROWS // GLOBAL_ORDERED_PANEL_ROWS
       private PREFILL_THREADS = 128_i32
@@ -628,7 +629,7 @@ module ML::GGUF
           span_start = start + row_offset
           span_rows = Math.min(rows - row_offset, row_limit)
           global_bulk = bounded_bulk || (bulk_compatible && span_rows == MAX_PREFILL_ATTENTION_ROWS &&
-                                        (span_start + span_rows).in?(MID_CONTEXT_GLOBAL_BULK_KEYS))
+                                        (span_start + span_rows).in?(GLOBAL_BULK_PREFILL_KEYS))
           kv_offset = row_offset.to_i64 * @kv_width * @kv_element_bytes
           span_key = keys.slice_bytes(kv_offset)
           span_value = values.slice_bytes(kv_offset)

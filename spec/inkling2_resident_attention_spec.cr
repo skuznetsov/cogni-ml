@@ -548,11 +548,10 @@ require "../src/ml/gguf/inkling2_resident_math"
         end
       end
 
-      it "uses shared GQA Flash for full mid-context spans and keeps short tails on causal Flash" do
+      it "uses shared GQA Flash for full FP16 spans through 64K and causal Flash for short tails" do
         span = 512_i32
-        start = 16_384_i32 - span
         tail = 36_i32
-        max_seq = start + span + tail
+        max_seq = 65_536_i32 + span
         config = resident_test_config(sliding: false, n_head: 3_i32, n_head_kv: 1_i32,
           head_dim: 128_i32, rel_dim: 16_i32, window: 1_024_i32, max_seq: max_seq)
         weights = resident_attention_weights(config)
@@ -566,19 +565,24 @@ require "../src/ml/gguf/inkling2_resident_math"
         stock = "inkling2_flash_f16_vec_f16"
         begin
           ML::Metal::PipelineCache.clear
-          (0...start).step(span) do |offset|
-            resident_run_tile(attention, offset, projected[offset, span], weights, config)
+          (0...65_536).step(span) do |offset|
+            if {16_384, 33_280, 65_536}.includes?(offset + span)
+              ML::Metal::PipelineCache.resident_spec_contains?(bulk).should be_false if offset + span == 16_384
+              ML::Metal::PipelineCache.clear
+              expected = resident_run_tile(attention, offset, projected[offset, tail], weights, config)
+              ML::Metal::PipelineCache.resident_spec_contains?(bulk).should be_false
+              attention.rewind(offset)
+              actual = resident_run_tile(attention, offset, projected[offset, span], weights, config)
+              ML::Metal::PipelineCache.resident_spec_contains?(bulk).should be_true
+              resident_bits(actual.first(tail * config.n_head * config.head_dim)).should eq(resident_bits(expected))
+            else
+              resident_run_tile(attention, offset, projected[offset, span], weights, config)
+            end
           end
-          ML::Metal::PipelineCache.resident_spec_contains?(bulk).should be_false
-          expected = resident_run_tile(attention, start, projected[start, tail], weights, config)
-          attention.rewind(start)
-          actual = resident_run_tile(attention, start, projected[start, span], weights, config)
-          ML::Metal::PipelineCache.resident_spec_contains?(bulk).should be_true
-          resident_bits(actual.first(tail * config.n_head * config.head_dim)).should eq(resident_bits(expected))
 
           ML::Metal::PipelineCache.clear
-          ending = start + span
-          resident_run_tile(attention, ending, projected[ending, tail], weights, config)
+          ending = 65_536_i32
+          resident_run_tile(attention, ending, projected[ending, span], weights, config)
           ML::Metal::PipelineCache.resident_spec_contains?(stock).should be_true
           ML::Metal::PipelineCache.resident_spec_contains?(bulk).should be_false
         ensure
