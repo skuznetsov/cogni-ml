@@ -8,6 +8,7 @@ require "./scratch"
     module Inkling2ResidentMath
       THREADS = 256_i32
       SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/inkling2/inkling2_resident_math.metal") }}
+      private REGISTER_DEPTH_MIX_SOURCE = "#define INKLING2_DEPTH_MIX_REGISTERS 1\n" + SOURCE
       private TOP1_TILE = 4 * THREADS
 
     # CPU RMSNorm accumulates squared values in Float64 before converting the
@@ -169,7 +170,7 @@ require "./scratch"
     ) : Nil
       validate_view_extent!(weights, width, "Depth mix RMS weights")
       validate_view_extent!(output, width, "Depth mix RMS output")
-      bind_scalar_depth_mix(encoder, "inkling2_resident_depth_mix_rms",
+      bind_scalar_depth_mix(encoder, "inkling2_resident_depth_mix_rms", "inkling2_resident_depth_mix_rms_register",
         input, bank, query, width, count, 1, save_to_bank)
       encoder.set_buffer(weights.buffer, 3, offset: weights.offset)
       encoder.set_buffer(output.buffer, 4, ML::Metal::BufferAccess::Write, offset: output.offset)
@@ -190,7 +191,7 @@ require "./scratch"
     ) : Nil
       validate_view_extent!(output, triplet_elements(width, 3), "Depth mix RMS triplet output")
       weights.each { |weight| validate_view_extent!(weight, width, "Depth mix RMS triplet weights") }
-      bind_scalar_depth_mix(encoder, "inkling2_resident_depth_mix_rms_triplet",
+      bind_scalar_depth_mix(encoder, "inkling2_resident_depth_mix_rms_triplet", "inkling2_resident_depth_mix_rms_triplet_register",
         input, bank, queries, width, count, 3, save_to_bank)
       weights.each_with_index do |weight, index|
         encoder.set_buffer(weight.buffer, 3 + index, offset: weight.offset)
@@ -218,7 +219,7 @@ require "./scratch"
       validate_view_extent!(messages, triplet_elements(width, feature_count), "Depth mix messages")
       validate_view_extent!(mixed, triplet_elements(width, query_count), "Depth mix mixtures")
       validate_view_extent!(features, triplet_elements(width, 2 * feature_count), "Depth mix features")
-      bind_scalar_depth_mix(encoder, "inkling2_resident_depth_mix_concat",
+      bind_scalar_depth_mix(encoder, "inkling2_resident_depth_mix_concat", "inkling2_resident_depth_mix_concat_register",
         input, bank, queries, width, count, query_count, save_to_bank)
       encoder.set_buffer(messages.buffer, 3, offset: messages.offset)
       encoder.set_buffer(mixed.buffer, 4, ML::Metal::BufferAccess::Write, offset: mixed.offset)
@@ -232,7 +233,7 @@ require "./scratch"
     end
 
     private def self.bind_scalar_depth_mix(
-      encoder : ML::Metal::ComputeEncoder, kernel : String,
+      encoder : ML::Metal::ComputeEncoder, kernel : String, register_kernel : String,
       input : Inkling2View, bank : Inkling2View, queries : Inkling2View,
       width : Int32, count : Int32, query_count : Int32, save_to_bank : Bool,
     ) : Nil
@@ -247,7 +248,18 @@ require "./scratch"
       payload_bytes = (width + (count + 1) * 9) * sizeof(Float32)
       scratch_bytes = (payload_bytes + 15) // 16 * 16
       bank_access = save_to_bank ? ML::Metal::BufferAccess::ReadWrite : ML::Metal::BufferAccess::Read
-      encoder.set_pipeline(pipeline(kernel))
+      selected = {% if flag?(:aarch64) %}
+                   if width == 2304 && count >= 2
+                     ML::Metal::PipelineCache.get(register_kernel) do
+                       ML::Metal::ComputePipeline.new(register_kernel, REGISTER_DEPTH_MIX_SOURCE, kernel)
+                     end
+                   else
+                     pipeline(kernel)
+                   end
+                 {% else %}
+                   pipeline(kernel)
+                 {% end %}
+      encoder.set_pipeline(selected)
       encoder.set_buffer(input.buffer, 0, offset: input.offset)
       encoder.set_buffer(bank.buffer, 1, bank_access, offset: bank.offset)
       encoder.set_buffer(queries.buffer, 2, offset: queries.offset)

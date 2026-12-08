@@ -368,8 +368,137 @@ inline void inkling2_resident_depth_mix_normalized_row(
     }
 }
 
-// One token and one depth query. Keep the two intermediate rows in
-// threadgroup memory with the same lane ownership and FP32 reductions.
+#ifdef INKLING2_DEPTH_MIX_REGISTERS
+template <bool Concat>
+inline void inkling2_resident_depth_mix_register_row(
+    device const float* input,
+    device       float* bank,
+    device const float* query,
+    device const float* weights_or_message,
+    device       float* mixed,
+    device       float* output,
+    uint width,
+    uint bank_count,
+    float unit_eps,
+    float output_eps,
+    bool save_to_bank,
+    threadgroup float* scratch,
+    threadgroup float* rms_partials,
+    ushort tiisg,
+    ushort sgitg,
+    ushort tid)
+{
+    const uint key_count = bank_count + 1;
+    const uint scores_offset = key_count * INKLING2_RESIDENT_SIMDGROUPS;
+    // 2304 columns give nine values to each of the 256 threads.
+    float input_values[9];
+    float messages[Concat ? 9 : 1];
+    float query_values[9];
+    float bank_values[4][9];
+    const uint lanes = INKLING2_RESIDENT_THREADS;
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 9; ++i) {
+        const uint column = tid + i * lanes;
+        input_values[i] = input[column];
+        query_values[i] = query[column];
+    }
+    if (Concat) {
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 9; ++i) {
+            messages[i] = weights_or_message[tid + i * lanes];
+        }
+        float message_squares = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 9; ++i) {
+            message_squares += messages[i] * messages[i];
+        }
+        const float message_group_sum = simd_sum(message_squares);
+        if (tiisg == 0) rms_partials[2 * INKLING2_RESIDENT_SIMDGROUPS + sgitg] = message_group_sum;
+    }
+    float square_sum = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 9; ++i) {
+        square_sum += input_values[i] * input_values[i];
+    }
+    const float unit_squares = simd_sum(square_sum);
+    if (tiisg == 0) rms_partials[sgitg] = unit_squares;
+    #pragma clang loop unroll(full)
+    for (uint key = 0; key < 4; ++key) {
+        if (key >= bank_count) continue;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 9; ++i) {
+            bank_values[key][i] = bank[(size_t)key * width + tid + i * lanes];
+        }
+        float score = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 9; ++i) {
+            score += bank_values[key][i] * query_values[i];
+        }
+        const float group_dot = simd_sum(score);
+        if (tiisg == 0) scratch[key * INKLING2_RESIDENT_SIMDGROUPS + sgitg] = group_dot;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float unit_scale = inkling2_resident_rms_scale(rms_partials, width, unit_eps);
+    float dot = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 9; ++i) {
+        input_values[i] *= unit_scale;
+        dot += input_values[i] * query_values[i];
+    }
+    const float current_dot = simd_sum(dot);
+    if (tiisg == 0) scratch[bank_count * INKLING2_RESIDENT_SIMDGROUPS + sgitg] = current_dot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0) inkling2_resident_depth_mix_weights(scratch, key_count, width);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    square_sum = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 9; ++i) {
+        const float unit = input_values[i];
+        const uint column = tid + i * lanes;
+        if (save_to_bank) bank[(size_t)bank_count * width + column] = unit;
+        float value = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint key = 0; key < 4; ++key) {
+            if (key < bank_count) value += scratch[scores_offset + key] * bank_values[key][i];
+        }
+        value += scratch[scores_offset + bank_count] * unit;
+        input_values[i] = value;
+        if (Concat && mixed != nullptr) mixed[column] = value;
+        square_sum += value * value;
+    }
+    const float output_squares = simd_sum(square_sum);
+    if (tiisg == 0) rms_partials[INKLING2_RESIDENT_SIMDGROUPS + sgitg] = output_squares;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float output_scale = inkling2_resident_rms_scale(
+        rms_partials + INKLING2_RESIDENT_SIMDGROUPS, width, output_eps);
+    if (Concat) {
+        const float message_scale = inkling2_resident_rms_scale(
+            rms_partials + 2 * INKLING2_RESIDENT_SIMDGROUPS, width, output_eps);
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 9; ++i) {
+            const uint column = tid + i * lanes;
+            output[column] = input_values[i] * output_scale;
+            output[width + column] = messages[i] * message_scale;
+        }
+    } else {
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 9; ++i) {
+            const uint column = tid + i * lanes;
+            const float normalized = input_values[i] * output_scale;
+            output[column] = normalized * weights_or_message[column];
+        }
+    }
+}
+#define INKLING2_RESIDENT_SCALAR_DEPTH_MIX_ROW inkling2_resident_depth_mix_register_row
+#else
+#define INKLING2_RESIDENT_SCALAR_DEPTH_MIX_ROW inkling2_resident_depth_mix_normalized_row
+#endif
+
+// One token and one depth query with the original FP32 reduction order.
 kernel void inkling2_resident_depth_mix_rms(
     device const float* input        [[buffer(0)]],
     device       float* bank         [[buffer(1)]],
@@ -387,7 +516,7 @@ kernel void inkling2_resident_depth_mix_rms(
     ushort tid   [[thread_index_in_threadgroup]])
 {
     threadgroup float rms_partials[2 * INKLING2_RESIDENT_SIMDGROUPS];
-    inkling2_resident_depth_mix_normalized_row<false>(
+    INKLING2_RESIDENT_SCALAR_DEPTH_MIX_ROW<false>(
         input, bank, query, weights, nullptr, output, width, bank_count, unit_eps, output_eps,
         save_to_bank != 0, scratch, rms_partials, tiisg, sgitg, tid);
 }
@@ -415,7 +544,7 @@ kernel void inkling2_resident_depth_mix_rms_triplet(
     const size_t offset = (size_t)part * width;
     device const float* weights = part == 0 ? weight0 : (part == 1 ? weight1 : weight2);
     threadgroup float rms_partials[2 * INKLING2_RESIDENT_SIMDGROUPS];
-    inkling2_resident_depth_mix_normalized_row<false>(
+    INKLING2_RESIDENT_SCALAR_DEPTH_MIX_ROW<false>(
         input, bank, queries + offset, weights, nullptr, output + offset, width, bank_count,
         unit_eps, output_eps, save_to_bank != 0 && part == 0, scratch, rms_partials, tiisg, sgitg, tid);
 }
@@ -445,11 +574,13 @@ kernel void inkling2_resident_depth_mix_concat(
     const size_t query_offset = query_count == 1 ? 0 : feature_offset;
     device float* raw = query_count == 1 && part != 0 ? nullptr : mixed + query_offset;
     threadgroup float rms_partials[3 * INKLING2_RESIDENT_SIMDGROUPS];
-    inkling2_resident_depth_mix_normalized_row<true>(
+    INKLING2_RESIDENT_SCALAR_DEPTH_MIX_ROW<true>(
         input, bank, queries + query_offset, messages + feature_offset, raw,
         features + 2 * feature_offset, width, bank_count, eps, eps,
         save_to_bank != 0 && part == 0, scratch, rms_partials, tiisg, sgitg, tid);
 }
+
+#undef INKLING2_RESIDENT_SCALAR_DEPTH_MIX_ROW
 
 kernel void inkling2_resident_add(
     device const float* x      [[buffer(0)]],

@@ -629,6 +629,28 @@ Full FP32 logits, live KV, and raw convolution histories matched bitwise.
 The checks covered the 1,024-token boundary and block4 rollback and replay
 after keeping one through four tokens.
 
+### Register-resident scalar depth mix
+
+On Apple Silicon, the scalar weighted RMS, Q/K/V RMS triplet, and
+controller RMS-concat paths retain the width-2,304 input and two to four
+bank rows in registers through softmax and the final RMS. The per-thread
+FP32 summation order, SIMD reductions, and bank append are identical to
+the generic kernels. Other widths and smaller banks use the generic path.
+
+A same-binary Release A/B on M2 Max used the IQ4_NL checkpoint, fixed
+three passes, FP16 KV, and 64 greedy advances after prefill. Each prompt
+had four alternating measured pairs after warmup, with stage timing disabled.
+
+| Prompt | Generic (tok/s) | Registers (tok/s) | Paired wins | Median saving (ms/token) |
+| --- | ---: | ---: | ---: | ---: |
+| 2,048 Crystal code | 37.165 | 38.405 | 4/4 | 0.703 |
+| 305 prose | 39.426 | 40.434 | 4/4 | 0.641 |
+
+All 65 token IDs matched for both prompts. Full FP32 logits on the
+2,048-token prompt and 12 subsequent decode steps matched bitwise with
+Metal API and GPU validation. The resident math specs also check bank
+writes, weighted RMS, and raw controller mixtures.
+
 ## Fixed-depth Metal execution contract
 
 Scalar decode submits one Metal command buffer per token. Prefill evaluates a
