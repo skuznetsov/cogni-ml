@@ -216,8 +216,14 @@ module ML::GGUF
 
           pair64 = rows >= Q8_MATRIX_PAIR64_MIN_ROWS
           tile = pair64 ? 64_i32 : Q8_MATRIX_TILE
-          name = pair64 ? "inkling2_resident_gemm_q8_0_simd_pair64" :
-            "inkling2_resident_gemm_q8_0_simd_pair"
+          blocked = @fast_prefill && pair64 && rows % tile == 0 && first.out_dim % Q8_MATRIX_TILE == 0
+          name = if blocked
+                   "inkling2_resident_gemm_q8_0_simd_pair64_blocked"
+                 elsif pair64
+                   "inkling2_resident_gemm_q8_0_simd_pair64"
+                 else
+                   "inkling2_resident_gemm_q8_0_simd_pair"
+                 end
           encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile(name, Q8_MATRIX_SOURCE))
           weights.each_with_index do |weight, index|
             encoder.set_buffer(@model, index, offset: model_offset(weight.raw))

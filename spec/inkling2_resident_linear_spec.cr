@@ -514,19 +514,27 @@ require "../src/ml/gguf/inkling2_engine"
         fixture = Inkling2LinearSpecSupport.write_model
         gguf = ML::GGUF::GGUFFile.new(fixture.path)
         linear = ML::GGUF::Inkling2ResidentLinear.new(gguf)
+        fast = ML::GGUF::Inkling2ResidentLinear.new(gguf, fast_prefill: true)
         buffers = [] of ML::MetalBuffer
         begin
-          in_dim, out_dim = 64, 39
           pair64_pipeline = "inkling2_resident_gemm_q8_0_simd_pair64"
-          bytes = out_dim * (in_dim // 32) * 34
-          weights = {"q8_tiled_projection", "gate_up"}.map do |name|
-            raw = Inkling2LinearSpecSupport.mapped_bytes(gguf, fixture.offsets[name], bytes)
-            ML::GGUF::QuantWeight.new(raw, ML::GGUF::TensorType::Q8_0, out_dim, in_dim)
-          end
-
-          # 35 and 511 stay on Pair32; 512 crosses the route boundary; 513
-          # exercises Pair64's one-row tail and the 39-column output tail.
-          {35, 511, 512, 513}.each do |rows|
+          blocked_pipeline = "inkling2_resident_gemm_q8_0_simd_pair64_blocked"
+          # Cover Pair32, Pair64's row and column tails, and the full blocked tile.
+          shapes = { {35, 64, 39}, {511, 64, 39}, {512, 64, 39}, {513, 64, 39},
+                     {513, 96, 64}, {512, 96, 64} }
+          shapes.each do |rows, in_dim, out_dim|
+            bytes = out_dim * (in_dim // 32) * 34
+            offsets = fixture.offsets
+            positions = if in_dim == 64
+                          {offsets["q8_tiled_projection"], offsets["gate_up"]}
+                        else
+                          start = offsets["q8_blocked_projection"]
+                          {start, start + bytes}
+                        end
+            weights = positions.map do |position|
+              raw = Inkling2LinearSpecSupport.mapped_bytes(gguf, position, bytes)
+              ML::GGUF::QuantWeight.new(raw, ML::GGUF::TensorType::Q8_0, out_dim, in_dim)
+            end
             elements = rows * out_dim
             input = Inkling2LinearSpecSupport.float_view(
               Array(Float32).new(rows * in_dim + 1) { |index| ((index * 13) % 71 - 35).to_f32 * 0.019_f32 },
@@ -543,11 +551,13 @@ require "../src/ml/gguf/inkling2_engine"
             weights.each_with_index do |weight, i|
               linear.project(encoder, weight, input, reference.slice(i * elements), rows)
             end
-            linear.project_q8_prefill_pair(encoder, weights, input, outputs, 15).should be_false
-            linear.project_q8_prefill_pair(encoder, weights, input, outputs, rows).should be_true
+            fast.project_q8_prefill_pair(encoder, weights, input, outputs, 15).should be_false
+            fast.project_q8_prefill_pair(encoder, weights, input, outputs, rows).should be_true
             if rows >= 512
               ML::Metal::PipelineCache.resident_linear_spec_contains?(pair64_pipeline).should be_true
             end
+            eligible = rows == 512 && out_dim == 64
+            ML::Metal::PipelineCache.resident_linear_spec_contains?(blocked_pipeline).should eq(eligible)
             encoder.end_encoding
             command.commit_and_wait
 
@@ -560,6 +570,7 @@ require "../src/ml/gguf/inkling2_engine"
           end
         ensure
           buffers.each(&.release)
+          fast.close
           linear.close
           gguf.close
           File.delete?(fixture.path)
