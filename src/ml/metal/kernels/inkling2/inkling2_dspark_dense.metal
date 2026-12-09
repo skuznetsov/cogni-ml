@@ -79,8 +79,9 @@ kernel void inkling2_dspark_dense_candidates(
     }
 }
 
-// Full draft blocks specialize eight rows so there are no row predicates
-// in the accumulation loop.
+// Four simdgroups cover eight output channels. Each group reuses the eight
+// activation values across a pair of channels, keeping the same lane-local
+// accumulation order and simd_sum as the single-channel kernel.
 kernel void inkling2_dspark_dense_rows8(
     device const ushort* weights [[buffer(0)]],
     device const float* input [[buffer(1)]],
@@ -90,7 +91,38 @@ kernel void inkling2_dspark_dense_rows8(
     uint3 group [[threadgroup_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]],
     ushort simdgroup [[simdgroup_index_in_threadgroup]]) {
-    inkling2_dspark_dense_tile<8>(weights, input, output, in_dim, out_dim, 8u, 0u, group.x, lane, simdgroup);
+    const uint first = group.x * 8 + uint(simdgroup) * 2;
+    if (first >= out_dim) return;
+
+    float sums[2][8] = {};
+    for (uint column = uint(lane); column < in_dim; column += 32) {
+        float pair[2];
+        #pragma unroll
+        for (uint channel = 0; channel < 2; ++channel) {
+            pair[channel] = first + channel < out_dim
+                ? inkling2_dspark_bf16_to_f32(weights[(first + channel) * in_dim + column])
+                : 0.0f;
+        }
+        #pragma unroll
+        for (uint row = 0; row < 8; ++row) {
+            const float value = input[row * in_dim + column];
+            #pragma unroll
+            for (uint channel = 0; channel < 2; ++channel) {
+                sums[channel][row] += value * pair[channel];
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint channel = 0; channel < 2; ++channel) {
+        if (first + channel < out_dim) {
+            #pragma unroll
+            for (uint row = 0; row < 8; ++row) {
+                const float total = simd_sum(sums[channel][row]);
+                if (lane == 0) output[row * out_dim + first + channel] = total;
+            }
+        }
+    }
 }
 
 // Context absorption can specialize every complete row tile and handle the

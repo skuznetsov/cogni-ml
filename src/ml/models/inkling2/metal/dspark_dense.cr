@@ -10,7 +10,8 @@ require "../../../core/buffer"
     # row-major [rows, in_dim] and [rows, out_dim].
     module Inkling2DSparkDense
       private ROW_TILE = 8_i32
-      private THREADS  = 256_i32
+      private THREADS       = 256_i32
+      private ROWS8_THREADS = 128_i32
       private SOURCE   = {{ read_file("#{__DIR__}/../../../metal/kernels/inkling2/inkling2_dspark_dense.metal") }}
 
       def self.project(
@@ -67,7 +68,7 @@ require "../../../core/buffer"
             ((rows.to_i64 + ROW_TILE - 1) // ROW_TILE).to_i32,
             1,
           },
-          {THREADS, 1, 1},
+          {full_tile ? ROWS8_THREADS : THREADS, 1, 1},
         )
       end
 

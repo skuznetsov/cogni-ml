@@ -755,6 +755,32 @@ both prompts.
 The 49 resident math, linear, and attention specs passed with both
 Metal validators enabled.
 
+### Paired outputs in eight-row DSpark projections
+
+The eight-row BF16 projection uses four SIMD groups per threadgroup, with
+each group evaluating two output channels from the same activation loads.
+Each channel retains its lane-local FP32 accumulation and SIMD reduction
+order. Partial draft blocks and the tiled prefill projection keep their
+existing dispatches.
+
+On M2 Max, four warmed Release pairs on 2,048 Crystal tokens with three
+fixed passes and FP16 K/V reduced median per-run mean draft time from
+7.05 to 6.16 ms. Forced W2 rose from 38.28 to 38.62 tok/s, improving all
+four pairs. Every run accepted 27 of 34 proposals and matched all 65
+target IDs. Scalar greedy measured 39.35 tok/s in the same panel.
+
+On 305 prose tokens, the median draft also improved in both panels
+(5.96 to 5.14 ms and 5.94 to 5.06 ms). End-to-end forced W2 was mixed
+(28.46 to 28.07 tok/s and 28.06 to 28.51 tok/s, with two unchanged-kernel
+control pairs in the second panel). The verifier accepted 10 of 51
+proposals on this prompt.
+
+With Metal API and GPU validation, the original and paired kernels
+produced bitwise identical candidate states in 232 rounds on the Crystal
+and prose prompts at W2, W3, and W4. All six runs matched the 65 target IDs.
+The 49 resident math, linear, and attention specs passed under both
+validators, including the odd output width and partial input block.
+
 ## Fixed-depth Metal execution contract
 
 Scalar decode submits one Metal command buffer per token. Prefill evaluates a
