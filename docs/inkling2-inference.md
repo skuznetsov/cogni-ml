@@ -902,6 +902,38 @@ requested, and the next scalar step. Kernel probes also covered all-single,
 all-paired, and mixed route lists, including triple and quadruple expert
 occurrences.
 
+### Fused convolutions for two verifier rows
+
+The resident two-row verifier computes K and V convolution in one dispatch,
+adds the FFN residual in the convolution kernel, and runs the static attention
+output convolution directly after the Q8_0 output projection. Each channel
+consumes both output rows before updating its history with the raw inputs.
+The verifier still uses the existing speculative commit and rewind paths.
+
+Same-binary Release A/B on M2 Max used three fixed passes and FP16 K/V.
+After warming both arms, each prompt ran four balanced pairs. Generation
+timed 128 advances after prefill and every run matched 129 scalar greedy IDs.
+
+| Prompt | Prompt tokens | Verifier | Separate (tok/s) | Fused (tok/s) | Pairs won |
+| --- | ---: | --- | ---: | ---: | ---: |
+| Crystal suffix | 224 | Forced W2 | 44.79 | 46.11 | 4/4 |
+| Python | 107 | Forced W2 | 35.81 | 37.81 | 4/4 |
+
+Adaptive DSpark matched the same IDs on the 2,048-token Crystal prompt and
+107-token Python prompt. In one measured pair per prompt the adaptive policy
+chose different verifier schedules. Among the three pairs per prompt with
+identical schedules, the fused path won all three on Crystal and one on
+Python. Those results do not establish a general adaptive gain.
+
+All 55 focused specs passed under both Metal validators. Real-checkpoint
+checks matched full logits, live convolution history, KV, and the next
+scalar step after committing one or both rows and after early EOS. The checks used a one-token prefix and a 1,026-token prefix
+that crossed the 1,028-row sliding KV ring during verification.
+
+A separate output-head experiment with two output channels per SIMD group
+showed no repeatable gain. Extending the GPU expert route plan to W2 also
+had mixed results and stayed experimental.
+
 ## Fixed-depth Metal execution contract
 
 Scalar decode submits one Metal command buffer per token. Prefill evaluates a

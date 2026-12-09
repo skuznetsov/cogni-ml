@@ -1066,8 +1066,8 @@ module ML::GGUF
       bias = layer.router_bias.try { |array| constant(array) }
       routed = @linear.moe(encoder, @scratch, layer, @config, ffn_in, bias, tile.rows, decode_block: tile.decode_block?)
       taps = constant(layer.ffn_post_conv)
-      if fuse_convolution
-        visit.ffn_conv.encode_scalar_residual(encoder, tile.start, routed, taps, tile.next_state, residual)
+      if fuse_convolution || (tile.decode_block? && tile.rows == 2)
+        visit.ffn_conv.encode_residual(encoder, tile.start, routed, taps, tile.next_state, residual, rows: tile.rows)
       else
         convolved = visit.ffn_conv.encode(encoder, @scratch, tile.start, tile.rows, routed, taps)
         MathOps.add(encoder, residual, convolved, tile.next_state, tile.elements)
@@ -1120,7 +1120,7 @@ module ML::GGUF
       end
       projected = project(tile, weight.output, context)
       if output = residual_output
-        visit.post_conv.encode_scalar_residual(tile.encoder, tile.start, projected, taps, output,
+        visit.post_conv.encode_residual(tile.encoder, tile.start, projected, taps, output,
           add_residual ? tile.current : nil)
         return
       end

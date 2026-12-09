@@ -108,6 +108,31 @@ kernel void inkling2_resident_scalar_convolution_residual(
     output[channel] = params.add_residual ? residual[channel] + convolved : convolved;
 }
 
+kernel void inkling2_resident_pair_convolution_residual(
+    device const float* input       [[buffer(0)]],
+    device const float* weights     [[buffer(1)]],
+    device       float* history     [[buffer(2)]],
+    device const float* residual    [[buffer(3)]],
+    device       float* output      [[buffer(4)]],
+    constant Inkling2ScalarConvolutionResidualParams& params [[buffer(5)]],
+    uint channel [[thread_position_in_grid]])
+{
+    if (channel >= params.channels) return;
+
+    const uint second = params.channels + channel;
+    const float first = inkling2_resident_convolve_channel(input, weights, input, history,
+        params.channels, params.taps, params.start, 0, params.history_slots, 0, channel);
+    // Both rows consume the old prefix before either history slot changes.
+    const float next = inkling2_resident_convolve_channel(input, weights, input, history,
+        params.channels, params.taps, params.start, 0, params.history_slots, 1, channel);
+    if (params.history_slots > 0) {
+        history[(params.start % params.history_slots) * params.channels + channel] = input[channel];
+        history[((params.start + 1) % params.history_slots) * params.channels + channel] = input[second];
+    }
+    output[channel] = params.add_residual ? residual[channel] + first : first;
+    output[second] = params.add_residual ? residual[second] + next : next;
+}
+
 struct Inkling2ScalarConvolutionPairParams {
     uint channels;
     uint taps;
@@ -146,6 +171,40 @@ kernel void inkling2_resident_scalar_kv_convolution(
         params.channels, params.taps, params.start, heads, params.history_slots, 0, channel);
     // With no rollback reserve this slot aliases the oldest tap we just read.
     history[(params.start % params.history_slots) * params.channels + channel] = input[channel];
+}
+
+kernel void inkling2_resident_paired_kv_convolution(
+    device const float* key_input           [[buffer(0)]],
+    device const float* key_weights         [[buffer(1)]],
+    device const float* key_dynamic_taps    [[buffer(2)]],
+    device       float* key_history         [[buffer(3)]],
+    device       float* key_output          [[buffer(4)]],
+    device const float* value_input         [[buffer(5)]],
+    device const float* value_weights       [[buffer(6)]],
+    device const float* value_dynamic_taps  [[buffer(7)]],
+    device       float* value_history       [[buffer(8)]],
+    device       float* value_output        [[buffer(9)]],
+    constant Inkling2ScalarConvolutionPairParams& params [[buffer(10)]],
+    uint2 tid [[thread_position_in_grid]])
+{
+    const uint channel = tid.x;
+    if (channel >= params.channels) return;
+
+    const bool is_key = tid.y == 0;
+    device const float* input = is_key ? key_input : value_input;
+    device const float* weights = is_key ? key_weights : value_weights;
+    device const float* dynamic_taps = is_key ? key_dynamic_taps : value_dynamic_taps;
+    device float* history = is_key ? key_history : value_history;
+    device float* output = is_key ? key_output : value_output;
+    const uint heads = is_key ? params.key_dynamic_heads : params.value_dynamic_heads;
+
+    const uint second = params.channels + channel;
+    output[channel] = inkling2_resident_convolve_channel(input, weights, dynamic_taps, history,
+        params.channels, params.taps, params.start, heads, params.history_slots, 0, channel);
+    output[second] = inkling2_resident_convolve_channel(input, weights, dynamic_taps, history,
+        params.channels, params.taps, params.start, heads, params.history_slots, 1, channel);
+    history[(params.start % params.history_slots) * params.channels + channel] = input[channel];
+    history[((params.start + 1) % params.history_slots) * params.channels + channel] = input[second];
 }
 
 // Commit only the newest input for each history slot. This remains correct

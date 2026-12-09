@@ -221,6 +221,7 @@ require "../src/ml/gguf/inkling2_resident_math"
     input_values : Array(Float32),
     taps_values : Array(Float32),
     residual_values : Array(Float32),
+    rows : Int32 = 1,
   ) : Nil
     width = input_values.size.to_i32
     buffers = [] of ML::MetalBuffer
@@ -240,14 +241,14 @@ require "../src/ml/gguf/inkling2_resident_math"
         reference_residual = resident_guarded_view(residual_values, buffers)
         fused_residual = resident_guarded_view(residual_values, buffers)
 
-        expected_copy_conv = reference[0].encode(encoder, scratch, start, 1_i32, reference_copy_input, taps)
+        expected_copy_conv = reference[0].encode(encoder, scratch, start, rows, reference_copy_input, taps)
         ML::GGUF::Inkling2ResidentMath.copy(encoder, expected_copy_conv, expected_copy, width)
 
-        expected_add_conv = reference[1].encode(encoder, scratch, start, 1_i32, reference_add_input, taps)
+        expected_add_conv = reference[1].encode(encoder, scratch, start, rows, reference_add_input, taps)
         ML::GGUF::Inkling2ResidentMath.add(encoder, reference_residual, expected_add_conv, expected_add, width)
 
-        fused[0].encode_scalar_residual(encoder, start, fused_copy_input, taps, fused_copy_input)
-        fused[1].encode_scalar_residual(encoder, start, fused_add_input, taps, fused_residual, fused_residual)
+        fused[0].encode_residual(encoder, start, fused_copy_input, taps, fused_copy_input, rows: rows)
+        fused[1].encode_residual(encoder, start, fused_add_input, taps, fused_residual, fused_residual, rows: rows)
       ensure
         unless encoder_ended
           encoder.end_encoding
@@ -398,8 +399,9 @@ require "../src/ml/gguf/inkling2_resident_math"
     reference : {ML::GGUF::Inkling2ResidentConvolution, ML::GGUF::Inkling2ResidentConvolution},
     paired : {ML::GGUF::Inkling2ResidentConvolution, ML::GGUF::Inkling2ResidentConvolution},
     seed : Int32,
+    rows : Int32 = 1,
   ) : Nil
-    width = reference[0].channels
+    width = reference[0].channels * rows
     taps = reference[0].taps
     heads = 3_i32
     buffers = [] of ML::MetalBuffer
@@ -415,12 +417,12 @@ require "../src/ml/gguf/inkling2_resident_math"
         ML::GGUF::Inkling2View.new(view.buffer, 4_i64 * sizeof(Float32))
       end
       weights = StaticArray(ML::GGUF::Inkling2View, 2).new do |side|
-        view = resident_shared_view(Array(Float32).new(width * taps + 4) do |index|
+        view = resident_shared_view(Array(Float32).new(reference[0].channels * taps + 4) do |index|
           Math.cos((index + 1) * (side + 1) * 0.077).to_f32
         end, buffers)
         ML::GGUF::Inkling2View.new(view.buffer, 4_i64 * sizeof(Float32))
       end
-      dynamic_taps = resident_shared_view(Array(Float32).new(heads * taps + 4) do |index|
+      dynamic_taps = resident_shared_view(Array(Float32).new(rows * heads * taps + 4) do |index|
         Math.sin((seed + index + 1) * 0.17).to_f32
       end, buffers)
       dynamic = StaticArray(ML::GGUF::Inkling2View?, 2).new do |side|
@@ -429,11 +431,11 @@ require "../src/ml/gguf/inkling2_resident_math"
 
       begin
         expected = StaticArray(ML::GGUF::Inkling2View, 2).new do |side|
-          reference[side].encode(encoder, scratch, start, 1, inputs[side], weights[side],
+          reference[side].encode(encoder, scratch, start, rows, inputs[side], weights[side],
             dynamic[side], dynamic_heads: dynamic[side] ? heads : 0)
         end
-        actual = paired[0].encode_scalar_pair(encoder, scratch, start, paired[1],
-          {inputs[0], inputs[1]}, {weights[0], weights[1]}, {dynamic[0], dynamic[1]}, heads)
+        actual = paired[0].encode_kv_pair(encoder, scratch, start, paired[1],
+          {inputs[0], inputs[1]}, {weights[0], weights[1]}, {dynamic[0], dynamic[1]}, heads, rows: rows)
         {expected[0], expected[1], actual[0], actual[1]}.each_with_index do |view, index|
           destination = ML::GGUF::Inkling2View.new(readback, index.to_i64 * width * sizeof(Float32))
           ML::GGUF::Inkling2ResidentMath.copy(encoder, view, destination, width)
@@ -1745,7 +1747,7 @@ require "../src/ml/gguf/inkling2_resident_math"
         end
       end
 
-      it "matches separate scalar K/V convolutions across a history wrap and partial keep" do
+      it "matches separate K/V convolutions across a history wrap and partial keep" do
         {0_i32, 4_i32}.each do |reserve|
           reference = {ML::GGUF::Inkling2ResidentConvolution.new(129, 3, rollback_rows: reserve),
                        ML::GGUF::Inkling2ResidentConvolution.new(129, 3, rollback_rows: reserve)}
@@ -1755,9 +1757,10 @@ require "../src/ml/gguf/inkling2_resident_math"
             5.times { |position| resident_check_scalar_convolution_pair(position, reference, paired, position) }
             if reserve > 0
               {reference, paired}.each { |convolutions| convolutions.each(&.begin_speculation(5)) }
-              5.upto(8) { |position| resident_check_scalar_convolution_pair(position, reference, paired, position) }
-              {reference, paired}.each { |convolutions| convolutions.each(&.finish_speculation(7)) }
-              7.upto(10) { |position| resident_check_scalar_convolution_pair(position, reference, paired, position + 20) }
+              5.upto(6) { |position| resident_check_scalar_convolution_pair(position, reference, paired, position) }
+              resident_check_scalar_convolution_pair(7, reference, paired, 7, rows: 2)
+              {reference, paired}.each { |convolutions| convolutions.each(&.finish_speculation(8)) }
+              8.upto(10) { |position| resident_check_scalar_convolution_pair(position, reference, paired, position + 20) }
             end
             resident_check_scalar_convolution_pair(0, reference, paired, 42)
           ensure
@@ -1838,12 +1841,10 @@ require "../src/ml/gguf/inkling2_resident_math"
           {replay_reference, replay_fused}.each do |convolutions|
             convolutions.each(&.begin_speculation(4_i32))
           end
-          4.upto(5) do |position|
-            input, residual = resident_scalar_convolution_row(channels, position.to_i32 + 20)
-            resident_check_scalar_convolution_residual(
-              position.to_i32, replay_reference, replay_fused, input, tap_values, residual
-            )
-          end
+          first, first_residual = resident_scalar_convolution_row(channels, 24)
+          second, second_residual = resident_scalar_convolution_row(channels, 25)
+          resident_check_scalar_convolution_residual(4, replay_reference, replay_fused,
+            first + second, tap_values, first_residual + second_residual, rows: 2)
           {replay_reference, replay_fused}.each do |convolutions|
             convolutions.each(&.finish_speculation(5_i32))
           end

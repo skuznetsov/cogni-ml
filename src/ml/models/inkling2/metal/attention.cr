@@ -94,24 +94,27 @@ module ML::GGUF
 
       # The output may alias either input at the same row offset. The
       # history ring always receives the raw convolution input.
-      def encode_scalar_residual(
+      def encode_residual(
         encoder : ML::Metal::ComputeEncoder,
         start : Int32,
         input : Inkling2View,
         taps_weights : Inkling2View,
         output : Inkling2View,
         residual : Inkling2View? = nil,
+        *, rows : Int32 = 1,
       ) : Nil
-        validate_encode!(start, 1, input, taps_weights, nil, 0)
-        validate_view!(output, @channels, "convolution output")
-        validate_view!(residual, @channels, "convolution residual") if residual
+        raise ArgumentError.new("Inkling 2 fused residual convolution needs one or two rows") unless rows.in?(1..2)
+        total = validate_encode!(start, rows, input, taps_weights, nil, 0)
+        validate_view!(output, total, "convolution output")
+        validate_view!(residual, total, "convolution residual") if residual
 
         history = history_for_encode || input.buffer
         addend = residual || input
         params = LibInkling2Attention::ScalarConvolutionResidualParams.new(
           channels: @channels.to_u32, taps: @taps.to_u32, start: start.to_u32,
           history_slots: @history_slots.to_u32, add_residual: residual ? 1_u32 : 0_u32)
-        encoder.set_pipeline(pipeline("inkling2_resident_scalar_convolution_residual"))
+        name = rows == 1 ? "inkling2_resident_scalar_convolution_residual" : "inkling2_resident_pair_convolution_residual"
+        encoder.set_pipeline(pipeline(name))
         encoder.set_buffer(input.buffer, 0, offset: input.offset)
         encoder.set_buffer(taps_weights.buffer, 1, offset: taps_weights.offset)
         encoder.set_buffer(history, 2, ML::Metal::BufferAccess::ReadWrite)
@@ -119,7 +122,7 @@ module ML::GGUF
         encoder.set_buffer(output.buffer, 4, ML::Metal::BufferAccess::Write, offset: output.offset)
         encoder.set_bytes(pointerof(params).as(Void*), sizeof(LibInkling2Attention::ScalarConvolutionResidualParams), 5)
         encoder.dispatch_1d(@channels, scalar_residual_threads)
-        record_encoded_tile(start, 1)
+        record_encoded_tile(start, rows)
       end
 
       # Override for same-binary geometry measurements.
@@ -129,7 +132,7 @@ module ML::GGUF
 
       # Each thread owns one channel of one history ring. It reads the old
       # taps before replacing the current slot with the raw projection.
-      def encode_scalar_pair(
+      def encode_kv_pair(
         encoder : ML::Metal::ComputeEncoder,
         scratch : Inkling2ResidentScratch,
         start : Int32,
@@ -138,24 +141,26 @@ module ML::GGUF
         weights : {Inkling2View, Inkling2View},
         dynamic : {Inkling2View?, Inkling2View?},
         dynamic_heads : Int32,
+        *, rows : Int32 = 1,
       ) : {Inkling2View, Inkling2View}
-        unless !same?(value_convolution) && @taps > 1 && @taps == value_convolution.taps &&
+        unless rows.in?(1..2) && !same?(value_convolution) && @taps > 1 && @taps == value_convolution.taps &&
                @channels == value_convolution.channels && @rollback_rows == value_convolution.rollback_rows
-          raise ArgumentError.new("Inkling 2 resident scalar K/V convolution needs two matching history rings")
+          raise ArgumentError.new("Inkling 2 resident paired K/V convolution needs two matching history rings")
         end
 
         key_heads = dynamic[0] ? dynamic_heads : 0
         value_heads = dynamic[1] ? dynamic_heads : 0
-        validate_encode!(start, 1, inputs[0], weights[0], dynamic[0], key_heads)
-        value_convolution.validate_encode!(start, 1, inputs[1], weights[1], dynamic[1], value_heads)
+        total = validate_encode!(start, rows, inputs[0], weights[0], dynamic[0], key_heads)
+        value_convolution.validate_encode!(start, rows, inputs[1], weights[1], dynamic[1], value_heads)
 
         histories = {history_for_encode.not_nil!, value_convolution.history_for_encode.not_nil!}
-        outputs = {scratch.take(@channels), scratch.take(@channels)}
+        outputs = {scratch.take(total), scratch.take(total)}
         params = LibInkling2Attention::ScalarConvolutionPairParams.new(
           channels: @channels.to_u32, taps: @taps.to_u32, start: start.to_u32,
           history_slots: @history_slots.to_u32, key_dynamic_heads: key_heads.to_u32,
           value_dynamic_heads: value_heads.to_u32)
-        encoder.set_pipeline(pipeline("inkling2_resident_scalar_kv_convolution"))
+        name = rows == 1 ? "inkling2_resident_scalar_kv_convolution" : "inkling2_resident_paired_kv_convolution"
+        encoder.set_pipeline(pipeline(name))
         inputs.each_with_index do |input, side|
           base = side * 5
           taps_weights = weights[side]
@@ -169,12 +174,12 @@ module ML::GGUF
         end
         encoder.set_bytes(pointerof(params).as(Void*), sizeof(LibInkling2Attention::ScalarConvolutionPairParams), 10)
         encoder.dispatch_threadgroups({(@channels - 1) // 128 + 1, 2, 1}, {128, 1, 1})
-        record_encoded_tile(start, 1)
-        value_convolution.record_encoded_tile(start, 1)
+        record_encoded_tile(start, rows)
+        value_convolution.record_encoded_tile(start, rows)
         outputs
       end
 
-      # Fuse the four Q8_0 verifier rows with the static causal convolution.
+      # Fuse two or four Q8_0 verifier rows with the static causal convolution.
       # The ring stores raw projected inputs, before the convolution.
       def encode_q8_block(
         encoder : ML::Metal::ComputeEncoder,
@@ -187,7 +192,7 @@ module ML::GGUF
         taps_weights : Inkling2View,
       ) : Inkling2View?
         ensure_open!
-        return unless rows == 4 && @history_slots > 0 && weight.out_dim == @channels &&
+        return unless (rows == 2 || rows == 4) && @history_slots > 0 && weight.out_dim == @channels &&
                       weight.type.q8_0? && Inkling2ResidentLinear.projection_supported?(weight)
 
         input_width = weight.in_dim
@@ -198,8 +203,8 @@ module ML::GGUF
         weights = linear.view(weight)
         output = scratch.take(checked_elements(rows, @channels, "convolution output"))
         history = history_for_encode.not_nil!
-        encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile(
-          "inkling2_resident_q8_post_conv_batch", Q8_PROJECTION_CONV_SOURCE))
+        name = rows == 2 ? "inkling2_resident_q8_post_conv_pair" : "inkling2_resident_q8_post_conv_batch"
+        encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile(name, Q8_PROJECTION_CONV_SOURCE))
         encoder.set_buffer(weights.buffer, 0, offset: weights.offset)
         encoder.set_buffer(input.buffer, 1, offset: input.offset)
         encoder.set_buffer(output.buffer, 2, ML::Metal::BufferAccess::Write, offset: output.offset)
@@ -594,9 +599,14 @@ module ML::GGUF
         discard_pending_cold_p4 if start == 0
         ensure_cache_capacity(encoder, required_capacity, start)
 
-        key, value = if rows == 1 && !decode_block && @config.conv_size > 1 && scalar_kv_convolution_pair?
-                       @key_convolution.encode_scalar_pair(encoder, scratch, start, @value_convolution,
-                         {k, v}, {k_taps, v_taps}, {dynamic_k, dynamic_v}, n_head_kv)
+        paired_convolution = if decode_block
+                               rows == 2
+                             else
+                               rows == 1 && scalar_kv_convolution_pair?
+                             end
+        key, value = if paired_convolution && @config.conv_size > 1
+                       @key_convolution.encode_kv_pair(encoder, scratch, start, @value_convolution,
+                         {k, v}, {k_taps, v_taps}, {dynamic_k, dynamic_v}, n_head_kv, rows: rows)
                      else
                        {@key_convolution.encode(encoder, scratch, start, rows, k, k_taps, dynamic_k, dynamic_heads: dynamic_k ? n_head_kv : 0),
                         @value_convolution.encode(encoder, scratch, start, rows, v, v_taps, dynamic_v, dynamic_heads: dynamic_v ? n_head_kv : 0)}
