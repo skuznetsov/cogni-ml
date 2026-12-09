@@ -812,6 +812,35 @@ across W2, W3, and W4 were bitwise identical. Each width reproduced the
 context and the prose prompt exercised the short context. All 49 resident
 math, linear, and attention specs passed with both validators enabled.
 
+### Adaptive DSpark verification width
+
+The optional drafter starts with two target rows after its two scalar
+calibration steps. Six consecutive fully accepted pairs with no outstanding
+drafting debt allow a four-row trial. The drafter stays at four rows while
+each wide round pays for itself, returns to pairs after an unprofitable wide
+round, and retains the per-request budget for falling back to scalar decode.
+
+Same-binary Release runs on M2 Max used three fixed passes and FP16 K/V.
+Generation includes the first draft's context setup and excludes prefill.
+All 33 timed runs reproduced the scalar token IDs.
+
+| Prompt | Prompt tokens | Output tokens | Scalar tok/s | Previous DSpark tok/s | Adaptive DSpark tok/s | DSpark TG pairs won |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Crystal | 2,048 | 33 | 29.87 | 26.85 | 27.27 | 2/2 |
+| Crystal | 2,048 | 65 | 32.58 | 30.96 | 32.59 | 2/2 |
+| Python | 104 | 129 | 39.71 | 39.88 | 41.52 | 4/4 |
+| Crystal suffix | 224 | 129 | 38.15 | 35.34 | 38.72 | 2/2 |
+| Prose | 305 | 65 | 38.21 | 35.74 | 36.56 | 2/2 |
+
+The shortest Crystal continuation still favors scalar and its end-to-end
+time grew slightly with the adaptive policy (5.27 to 5.31 s). The 65-token
+Crystal continuation improved from 5.78 to 5.71 s end to end. The Python
+fixture exercised the wide path. On prose, draft acceptance was zero and
+scalar was faster. The Crystal suffix comes from the 2,048-token prompt.
+
+Metal API and GPU validation passed 44 request boundary checks and 51
+specs, including cached-prefix recovery across a ring wrap.
+
 ## Fixed-depth Metal execution contract
 
 Scalar decode submits one Metal command buffer per token. Prefill evaluates a

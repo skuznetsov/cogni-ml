@@ -379,11 +379,13 @@ To load the native DSpark drafter, pass its checkpoint and keep the checkpoint
 DSpark requires fixed three-pass resident Metal and is incompatible with
 QBit P4, n-gram verification, LoopCD, loop tracing, and adaptive or depth
 speculation. The server uses it only for greedy requests whose output limit
-is at least eight tokens. Positive-temperature requests use target sampling,
-not DSpark drafting. Greedy DSpark starts with two scalar steps, then verifies
-blocks of up to four draft rows against the target. Only target-confirmed
-tokens are returned; low-acceptance work returns to scalar decode. The draft
-context is limited to the most recent 1,023 positions.
+is at least eight tokens. Positive-temperature requests use target sampling.
+Greedy DSpark starts with two scalar steps, then verifies
+one candidate at a time against the target. After six consecutive accepted
+pairs, it can try three candidates if drafting has paid for itself. A wide
+round that fails to pay for itself returns to pairs. The scalar cost budget
+limits work on low-acceptance continuations. Only target-confirmed tokens are
+returned. The draft context is limited to the most recent 1,023 positions.
 
 ## Measured M2 Max observations
 

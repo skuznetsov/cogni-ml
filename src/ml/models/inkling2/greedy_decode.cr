@@ -9,6 +9,7 @@ module ML::GGUF
     private DSPARK_SCALAR_STEPS   =   2
     private DSPARK_PROBE_BUDGET   = 2.0
     private DSPARK_SAVINGS_LIMIT  = 2.0
+    private DSPARK_WIDEN_STREAK   =   6
 
     record Result, ids : Array(Int32), blocks : Int32, accepted_rows : Int32
 
@@ -40,6 +41,8 @@ module ML::GGUF
       dspark_scalar_steps = 0
       dspark_scalar_ms = 0.0
       dspark_debt_ms = 0.0
+      dspark_pair_streak = 0
+      dspark_wide = nil.as(Bool?)
 
       while ids.size < limit
         ids << pending
@@ -58,8 +61,8 @@ module ML::GGUF
         end
 
         if dspark
-          width = Math.min(4, Math.min(limit - ids.size, engine.max_seq - engine.position))
-          if width >= 3 && dspark_scalar_steps < DSPARK_SCALAR_STEPS
+          available = Math.min(limit - ids.size, engine.max_seq - engine.position)
+          if available >= 2 && dspark_scalar_steps < DSPARK_SCALAR_STEPS
             # The first scalar step can absorb the prompt and warm pipelines.
             # Time the next step as the local cost of advancing one row.
             started = Time.instant
@@ -67,8 +70,12 @@ module ML::GGUF
             dspark_scalar_steps += 1
             dspark_scalar_ms = (Time.instant - started).total_milliseconds
             next
-          elsif width >= 3
+          elsif available >= 2
             started = Time.instant
+            # Try four rows only after exact pairs have paid for drafting.
+            # A losing wide round retires that width for the response.
+            use_wide = dspark_wide.nil? ? dspark_pair_streak >= DSPARK_WIDEN_STREAK && dspark_debt_ms <= 0.0 : dspark_wide
+            width = available >= 4 && use_wide ? 4 : 2
             block, accepted, pending = engine.verify_dspark(pending, width, eos_id: eos_id)
             elapsed = (Time.instant - started).total_milliseconds
             blocks += 1
@@ -79,8 +86,14 @@ module ML::GGUF
             end
             # Charge discarded work and retain up to two scalar steps of
             # savings so a brief dip in acceptance can spend prior gains.
+            scalar_cost = accepted * dspark_scalar_ms
+            if width == 4
+              dspark_wide = elapsed < scalar_cost
+            else
+              dspark_pair_streak = accepted == 2 ? dspark_pair_streak + 1 : 0
+            end
             dspark_debt_ms = Math.max(-DSPARK_SAVINGS_LIMIT * dspark_scalar_ms,
-              dspark_debt_ms + elapsed - accepted * dspark_scalar_ms)
+              dspark_debt_ms + elapsed - scalar_cost)
             if dspark_debt_ms > DSPARK_PROBE_BUDGET * dspark_scalar_ms
               dspark = false
               engine.disable_dspark
