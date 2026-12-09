@@ -387,6 +387,15 @@ round that fails to pay for itself returns to pairs. The scalar cost budget
 limits work on low-acceptance continuations. Only target-confirmed tokens are
 returned. The draft context is limited to the most recent 1,023 positions.
 
+On Metal, the server binds aligned DSpark BF16 tensors directly from their
+read-only checkpoint mapping. Checkpoints that cannot use this mapping are
+uploaded on demand. In a warm-page-cache Python test with a newly constructed
+engine, the first target-verifier round took 42–43 ms with the mapping and
+124–130 ms with lazy copies. The mapped runs completed 49 speculative rounds
+versus one with lazy copies, with identical 97-token continuations. Peak
+process memory footprint fell from about 870 MiB to 264 MiB in this test.
+These figures exclude Metal-visible model memory from the process footprint.
+
 For workloads with a predictable vocabulary, set
 `INKLING2_DSPARK_VOCAB_RANKING=/path/to/token-ids.txt` before starting the server.
 Use one unpadded token ID from the model's tokenizer per line, in descending

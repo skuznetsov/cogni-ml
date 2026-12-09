@@ -79,6 +79,13 @@ module ML::GGUF
       @io.close
     end
 
+    # Borrow the read-only mapping until this reader is closed.
+    def mmap_region : {Pointer(UInt8), UInt64}?
+      if ptr = @mmap
+        {ptr, @mmap_size}
+      end
+    end
+
     def tensor(name : String) : SafeTensorInfo?
       @tensors.find { |t| t.name == name }
     end

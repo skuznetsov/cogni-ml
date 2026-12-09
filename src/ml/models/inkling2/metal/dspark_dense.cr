@@ -38,7 +38,9 @@ require "../../../core/buffer"
         validate_extent!(weight, weight_bytes, "BF16 weight")
         validate_extent!(input, input_bytes, "F32 input")
         validate_extent!(output, output_bytes, "F32 output")
-        validate_alignment!(weight, 16_i64, "BF16 weight")
+        # The Metal kernels read scalar ushort weights. Native checkpoint
+        # views can start eight bytes past a 16-byte boundary.
+        validate_alignment!(weight, 8_i64, "BF16 weight")
         validate_alignment!(input, 4_i64, "F32 input")
         validate_alignment!(output, 4_i64, "F32 output")
         reject_overlap!(weight, weight_bytes, input, input_bytes, "weight", "input")

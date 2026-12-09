@@ -2,19 +2,22 @@ require "json"
 
 require "../weights"
 require "../../../formats/safetensors/reader"
-require "./scratch"
+require "./linear"
 
 module ML::GGUF
-  # Lazily uploaded, release-validated DSpark checkpoint tensors. Each view
-  # owns an aligned shared Metal buffer so Safetensors' header-relative
-  # alignment never leaks into the GPU binding alignment.
+  # Validated BF16 checkpoint tensors backed by a read-only Metal mapping
+  # when possible, with aligned lazy uploads for other layouts.
   class Inkling2DSparkWeights
     private MAX_FILE_BYTES   = 1_073_741_824_i64
     private MAX_HEADER_BYTES = 64_i64 * 1024 * 1024
     private MAX_CONFIG_BYTES = 1_i64 * 1024 * 1024
-    private VIEW_ALIGNMENT   = 16_i64
+    private UPLOAD_ALIGNMENT = 16_i64
+    # Current DSpark kernels read BF16 as scalar ushort values. Kernels
+    # requiring stronger alignment must check the tensor view offset.
+    private MAPPED_ALIGNMENT = 8_i64
 
     @safetensors : SafetensorsFile?
+    @mapped : ML::MetalBuffer? = nil
     @infos : Hash(String, SafeTensorInfo)
     @buffers : Hash(String, ML::MetalBuffer)
     @allocated_bytes : Int64
@@ -36,6 +39,7 @@ module ML::GGUF
         reader = SafetensorsFile.new(path)
         @safetensors = reader
         validate_inventory!(reader, path)
+        @mapped = try_map(reader)
       rescue ex
         if reader = @safetensors
           reader.close rescue nil
@@ -46,8 +50,6 @@ module ML::GGUF
       end
     end
 
-    # Return a 16-byte-aligned BF16 tensor view. Uploads are cached on first
-    # use; this keeps cold construction bounded while avoiding repeated copies.
     def view(name : String) : Inkling2View
       @mutex.synchronize do
         ensure_open!
@@ -56,18 +58,22 @@ module ML::GGUF
         end
 
         info = @infos[name]? || raise ArgumentError.new("inkling2_dspark_weights: unknown tensor #{name.inspect}")
+        reader = @safetensors || raise "inkling2_dspark_weights: checkpoint is closed"
+        if mapped = @mapped
+          return Inkling2View.new(mapped, reader.data_offset + info.data_start)
+        end
+
         byte_count = info.data_bytes
         raise ArgumentError.new("inkling2_dspark_weights: invalid byte extent for #{name.inspect}") unless byte_count > 0
         raise ArgumentError.new("inkling2_dspark_weights: tensor #{name.inspect} exceeds the allocation bound") if byte_count > MAX_FILE_BYTES
         raise ArgumentError.new("inkling2_dspark_weights: aggregate tensor uploads exceed the allocation bound") if @allocated_bytes > MAX_FILE_BYTES - byte_count
 
-        reader = @safetensors || raise "inkling2_dspark_weights: checkpoint is closed"
         raw = reader.tensor_bytes(info)
         raise ArgumentError.new("inkling2_dspark_weights: #{name.inspect} raw byte extent changed") unless raw.size.to_i64 == byte_count
 
         buffer = ML::MetalBuffer.new(byte_count, ML::StorageMode::Shared)
         begin
-          raise ArgumentError.new("inkling2_dspark_weights: Metal buffer base is not 16-byte aligned") unless buffer.contents.address % VIEW_ALIGNMENT.to_u64 == 0
+          raise ArgumentError.new("inkling2_dspark_weights: Metal buffer base is not 16-byte aligned") unless buffer.contents.address % UPLOAD_ALIGNMENT.to_u64 == 0
           buffer.write_bytes(raw.to_unsafe, byte_count.to_i)
 
           view = Inkling2View.new(buffer, 0_i64)
@@ -86,6 +92,10 @@ module ML::GGUF
         return if @closed
 
         @closed = true
+        # The resident engine completes its Metal commands before closing.
+        # Release the borrowed Metal buffer before unmapping its bytes.
+        @mapped.try(&.release)
+        @mapped = nil
         @buffers.each_value(&.release)
         @buffers.clear
         @allocated_bytes = 0_i64
@@ -101,6 +111,19 @@ module ML::GGUF
 
     def finalize
       close rescue nil
+    end
+
+    private def try_map(reader : SafetensorsFile) : ML::MetalBuffer?
+      return unless region = reader.mmap_region
+      return unless @infos.each_value.all? { |info| (reader.data_offset + info.data_start) % MAPPED_ALIGNMENT == 0 }
+
+      base, bytes = region
+      page = Inkling2ResidentSystem.getpagesize.to_i64
+      length = ((bytes.to_i64 + page - 1) // page) * page
+      ML::MetalBuffer.wrap_no_copy(base.as(Void*), length)
+    rescue
+      # Unsupported Metal mapping or resource pressure can use lazy copies.
+      nil
     end
 
     private def ensure_open! : Nil
@@ -206,9 +229,8 @@ module ML::GGUF
           unless start_byte >= 0 && end_byte >= start_byte && end_byte - start_byte == expected_bytes && end_byte <= data_bytes
             raise ArgumentError.new("inkling2_dspark_weights: #{name} has invalid data extent [#{start_byte},#{end_byte})")
           end
-          # Safetensors aligns offsets relative to the data section. The
-          # section itself may start at an address that is only 8-byte aligned;
-          # `view` copies each tensor into its own aligned Metal allocation.
+          # Safetensors uses offsets relative to the data section. Check
+          # absolute tensor alignment separately before borrowing the mapping.
           unless start_byte % 2 == 0
             raise ArgumentError.new("inkling2_dspark_weights: #{name} is not BF16-aligned in the checkpoint")
           end
