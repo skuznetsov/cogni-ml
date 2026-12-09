@@ -97,29 +97,39 @@ module ML::GGUF
         nil
       end
 
-      # Return the normalized `[8, 2304]` F32 block states. The trained block
-      # is the anchor plus seven mask embeddings. All block positions attend
-      # mutually to the full block and to the bounded committed context.
+      # Return normalized candidate states in the order of block rows 1..count.
+      # The trained anchor and seven mask embeddings still supply every key
+      # and value. Final-layer query positions retain their original RoPE.
       def encode_hidden(
         encoder : ML::Metal::ComputeEncoder,
         anchor_embedding : Inkling2View,
         position : Int32,
         scratch : Inkling2ResidentScratch,
+        count : Int32,
       ) : Inkling2View
         ensure_open!
         raise ArgumentError.new("Inkling 2 DSpark hidden position must be non-negative") if position < 0
+        unless count.in?(1..3)
+          raise ArgumentError.new("Inkling 2 DSpark hidden count must be in 1..3")
+        end
         validate_view!(anchor_embedding, HIDDEN, "anchor embedding")
 
         block_elements = checked_elements(BLOCK, HIDDEN, "draft block")
-        query_elements = checked_elements(BLOCK, Q_HEADS * HEAD_DIM, "draft queries")
         key_value_elements = checked_elements(BLOCK, KV_HEADS * HEAD_DIM, "draft keys and values")
-        intermediate_elements = checked_elements(BLOCK, INTERMEDIATE, "draft MLP")
 
         x = scratch.take(block_elements)
         encode_block_init(encoder, anchor_embedding, x)
         residual = x
 
         LAYERS.times do |layer|
+          # Earlier layers still need every query row for the next layer's
+          # keys and values. The final layer only emits candidate rows.
+          final_layer = layer == LAYERS - 1
+          first_query = final_layer ? 1 : 0
+          rows = final_layer ? count : BLOCK
+          output_elements = rows * HIDDEN
+          intermediate_elements = rows * INTERMEDIATE
+          query_elements = rows * Q_HEADS * HEAD_DIM
           summed = if layer == 0
                      x
                    else
@@ -137,7 +147,7 @@ module ML::GGUF
           value_raw = scratch.take(key_value_elements)
           attention = "#{prefix}.self_attn"
           Inkling2DSparkDense.project(encoder, weight("#{attention}.q_proj.weight"),
-            normalized, query_raw, BLOCK, HIDDEN, Q_HEADS * HEAD_DIM)
+            normalized.slice(first_query * HIDDEN), query_raw, rows, HIDDEN, Q_HEADS * HEAD_DIM)
           Inkling2DSparkDense.project(encoder, weight("#{attention}.k_proj.weight"),
             normalized, key_raw, BLOCK, HIDDEN, KV_HEADS * HEAD_DIM)
           Inkling2DSparkDense.project(encoder, weight("#{attention}.v_proj.weight"),
@@ -145,42 +155,42 @@ module ML::GGUF
 
           query = scratch.take(query_elements)
           encode_block_qk(encoder, query_raw, weight("#{attention}.q_norm.weight"), query,
-            Q_HEADS, BLOCK, position)
+            Q_HEADS, rows, position + first_query)
           key = scratch.take(key_value_elements)
           encode_block_qk(encoder, key_raw, weight("#{attention}.k_norm.weight"), key,
             KV_HEADS, BLOCK, position)
           context = scratch.take(query_elements)
-          encode_block_attention(encoder, layer, query, key, value_raw, context, position)
+          encode_block_attention(encoder, layer, query, key, value_raw, context, position, rows)
 
-          attention_output = scratch.take(block_elements)
+          attention_output = scratch.take(output_elements)
           Inkling2DSparkDense.project(encoder, weight("#{attention}.o_proj.weight"),
-            context, attention_output, BLOCK, Q_HEADS * HEAD_DIM, HIDDEN)
-          attention_residual = scratch.take(block_elements)
-          Inkling2ResidentMath.add(encoder, attention_output, summed, attention_residual, block_elements)
+            context, attention_output, rows, Q_HEADS * HEAD_DIM, HIDDEN)
+          attention_residual = scratch.take(output_elements)
+          Inkling2ResidentMath.add(encoder, attention_output, summed.slice(first_query * HIDDEN), attention_residual, output_elements)
 
-          post_normalized = scratch.take(block_elements)
+          post_normalized = scratch.take(output_elements)
           encode_rms_norm(encoder, attention_residual, weight("#{prefix}.post_attention_layernorm.weight"),
-            post_normalized, HIDDEN, BLOCK)
+            post_normalized, HIDDEN, rows)
           gate = scratch.take(intermediate_elements)
           up = scratch.take(intermediate_elements)
           Inkling2DSparkDense.project(encoder, weight("#{prefix}.mlp.gate_proj.weight"),
-            post_normalized, gate, BLOCK, HIDDEN, INTERMEDIATE)
+            post_normalized, gate, rows, HIDDEN, INTERMEDIATE)
           Inkling2DSparkDense.project(encoder, weight("#{prefix}.mlp.up_proj.weight"),
-            post_normalized, up, BLOCK, HIDDEN, INTERMEDIATE)
+            post_normalized, up, rows, HIDDEN, INTERMEDIATE)
           activated = scratch.take(intermediate_elements)
           encode_swiglu(encoder, gate, up, activated, intermediate_elements)
-          next_x = scratch.take(block_elements)
+          next_x = scratch.take(output_elements)
           Inkling2DSparkDense.project(encoder, weight("#{prefix}.mlp.down_proj.weight"),
-            activated, next_x, BLOCK, INTERMEDIATE, HIDDEN)
+            activated, next_x, rows, INTERMEDIATE, HIDDEN)
 
           x = next_x
           residual = attention_residual
         end
 
-        final_sum = scratch.take(block_elements)
-        Inkling2ResidentMath.add(encoder, x, residual, final_sum, block_elements)
-        output = scratch.take(block_elements)
-        encode_rms_norm(encoder, final_sum, weight("norm.weight"), output, HIDDEN, BLOCK)
+        final_sum = scratch.take(count * HIDDEN)
+        Inkling2ResidentMath.add(encoder, x, residual, final_sum, count * HIDDEN)
+        output = scratch.take(count * HIDDEN)
+        encode_rms_norm(encoder, final_sum, weight("norm.weight"), output, HIDDEN, count)
         output
       end
 
@@ -326,6 +336,7 @@ module ML::GGUF
         value : Inkling2View,
         output : Inkling2View,
         position : Int32,
+        rows : Int32,
       ) : Nil
         encoder.set_pipeline(pipeline("inkling2_dspark_block_attention"))
         encoder.set_buffer(query.buffer, 0, offset: query.offset)
@@ -335,7 +346,7 @@ module ML::GGUF
         encoder.set_buffer(@context_values[layer], 4)
         encoder.set_buffer(output.buffer, 5, ML::Metal::BufferAccess::Write, offset: output.offset)
         encoder.set_value(position.to_u32, 6)
-        encoder.dispatch_threadgroups({Q_HEADS, BLOCK, 1}, {THREADS, 1, 1})
+        encoder.dispatch_threadgroups({Q_HEADS, rows, 1}, {THREADS, 1, 1})
       end
 
       private def encode_swiglu(

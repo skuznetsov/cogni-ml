@@ -126,7 +126,7 @@ module ML::GGUF
       end
 
       @scratch.reset
-      hidden = @transformer.encode_hidden(encoder, embedding, position, @scratch)
+      hidden = @transformer.encode_hidden(encoder, embedding, position, @scratch, count)
       ids = @ids_buffer ||= ML::MetalBuffer.new(3_i64 * sizeof(Int32))
       @markov.encode(encoder, anchor, hidden, context, Inkling2View.new(ids), count, @scratch)
     end

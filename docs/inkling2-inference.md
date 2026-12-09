@@ -728,6 +728,33 @@ decode, accepted pairs, rejected pairs, mixed acceptance, and a forced EOS.
 The 49 resident specs passed, including a two-row projection with a
 partial input tile and odd output width.
 
+### Candidate rows in the DSpark draft
+
+The final draft layer runs its query, attention output, and MLP projections
+for the one to three rows consumed by the Markov head. The first two layers
+still evaluate all eight rows, and every layer provides all eight block
+keys and values. The final queries use their original RoPE positions and
+the original committed context window. Fixed-width BF16 projections keep
+the existing FP32 accumulation order.
+
+On M2 Max, four warmed Release pairs on 2,048 tokens of Crystal compared
+the compact and full draft in the same process with three fixed passes
+and FP16 K/V. The median per-run mean draft time fell from 7.80 to
+6.85 ms and forced W2 rose from 36.93 to 37.79 tok/s. All four pairs
+improved. Each run accepted 27 of 34 proposals and reproduced all 65
+target IDs. On 305 tokens of prose, draft time fell from 6.77 to
+5.92 ms and forced W2 rose from 27.65 to 27.98 tok/s, also improving all
+four pairs. Each run accepted 10 of 51 proposals and reproduced all 65
+target IDs. Scalar greedy measured 39.21 tok/s on Crystal and 40.24 tok/s
+on prose in this panel.
+
+With Metal API and GPU validation, the compact and full drafts matched
+bitwise on every candidate state across 232 W2, W3, and W4 rounds. The
+draft proposals and emitted target IDs matched at all three widths on
+both prompts.
+The 49 resident math, linear, and attention specs passed with both
+Metal validators enabled.
+
 ## Fixed-depth Metal execution contract
 
 Scalar decode submits one Metal command buffer per token. Prefill evaluates a

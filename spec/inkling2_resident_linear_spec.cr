@@ -220,7 +220,7 @@ require "../src/ml/gguf/inkling2_engine"
   alias Inkling2LinearSpecSupport = Inkling2ResidentLinearSpecSupport
 
   describe ML::GGUF::Inkling2DSparkDense do
-    it "matches generic BF16 projections for eight rows and multiple tiles with a tail" do
+    it "matches generic BF16 projections for specialized rows and multiple tiles with a tail" do
       pending! "Metal unavailable" unless ML::Metal::Device.init!
 
       in_dim = 67
@@ -240,7 +240,7 @@ require "../src/ml/gguf/inkling2_engine"
         weight = ML::GGUF::Inkling2View.new(weight_buffer)
         input = Inkling2LinearSpecSupport.float_view([123_f32] + values, buffers).slice(1)
         reference = Inkling2LinearSpecSupport.float_view(Array(Float32).new(reference_rows * out_dim, 0_f32), buffers)
-        cases = [{8, false}, {65, true}].map do |rows, tiled|
+        cases = [{1, false}, {2, false}, {3, false}, {8, false}, {65, true}].map do |rows, tiled|
           elements = rows * out_dim
           guarded = Inkling2LinearSpecSupport.float_view(Array(Float32).new(elements + 2, 123_f32), buffers)
           {rows, tiled, elements, guarded}
@@ -254,6 +254,7 @@ require "../src/ml/gguf/inkling2_engine"
         encoder.end_encoding
         command.commit_and_wait
 
+        ML::Metal::PipelineCache.resident_linear_spec_contains?("inkling2_dspark_dense_candidates").should be_true
         ML::Metal::PipelineCache.resident_linear_spec_contains?("inkling2_dspark_dense_tiled").should be_true
         cases.each do |_, _, elements, guarded|
           actual = Inkling2LinearSpecSupport.read(guarded, elements + 2)

@@ -39,7 +39,7 @@ kernel void inkling2_dspark_markov_input(
 
     const uint hidden_index = index - 2u * rank;
     if (hidden_index < hidden_size) {
-        input[index] = hidden[(step + 1u) * hidden_size + hidden_index];
+        input[index] = hidden[step * hidden_size + hidden_index];
     } else {
         input[index] = last_context[hidden_index - hidden_size];
     }
@@ -78,6 +78,6 @@ kernel void inkling2_dspark_markov_adjust_hidden(
     constant uint &step [[buffer(5)]],
     uint index [[thread_position_in_grid]]) {
     if (index >= hidden_size) return;
-    output[index] = hidden[(step + 1u) * hidden_size + index] + delta[index] +
+    output[index] = hidden[step * hidden_size + index] + delta[index] +
         inkling2_dspark_markov_bf16_to_f32(bias[index]);
 }

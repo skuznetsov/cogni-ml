@@ -47,6 +47,8 @@ require "../../../core/buffer"
         full_tile = rows == ROW_TILE
         name = if full_tile
                  "inkling2_dspark_dense_rows8"
+               elsif rows <= 3
+                 "inkling2_dspark_dense_candidates"
                elsif tiled && rows > ROW_TILE
                  "inkling2_dspark_dense_tiled"
                else

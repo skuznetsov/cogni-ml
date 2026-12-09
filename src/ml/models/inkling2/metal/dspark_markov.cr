@@ -44,7 +44,7 @@ require "./math"
         @hidden_out_bias = @weights.view("markov_head.hidden_out.bias")
       end
 
-      # `hidden` is the normalized DSpark block `[anchor, candidate...]` in
+      # `hidden` contains the normalized DSpark candidate states in
       # row-major F32. `last_context` is already the fuse_weight[3]-mixed,
       # dflare-normalized confirmed tap. `output_ids` stores Int32 IDs in a
       # same-sized Inkling2View; `slice` uses the common four-byte element size.
@@ -63,7 +63,7 @@ require "./math"
         stride = @target.output.out_dim
         raise ArgumentError.new("Inkling 2 DSpark Markov anchor is outside the unpadded vocabulary") unless 0 <= anchor_id < vocab
 
-        validate_view!(hidden, (count + 1).to_i64 * HIDDEN.to_i64, "DSpark Markov hidden block")
+        validate_view!(hidden, count.to_i64 * HIDDEN, "DSpark Markov hidden block")
         validate_view!(last_context, HIDDEN.to_i64, "DSpark Markov last context")
         validate_view!(output_ids, count.to_i64, "DSpark Markov output IDs")
 
