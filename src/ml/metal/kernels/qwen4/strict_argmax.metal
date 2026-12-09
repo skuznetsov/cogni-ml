@@ -61,24 +61,46 @@ kernel void qwen4_strict_argmax_final(
     device uint *result_id [[buffer(3)]],
     device uint *result_valid [[buffer(4)]],
     constant uint &tiles [[buffer(5)]],
-    uint index [[thread_position_in_grid]]) {
-    if (index != 0u) return;
+    uint thread_id [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float scores[8];
+    threadgroup uint ids[8];
+    threadgroup uint non_finite[8];
 
     float best_score = -INFINITY;
     uint best_id = 0xffffffffu;
     uint invalid = 0u;
-    for (uint tile = 0u; tile < tiles; tile++) {
+    for (uint tile = thread_id; tile < tiles; tile += 256u) {
         invalid |= partial_non_finite[tile];
         uint candidate_id = partial_ids[tile];
         float candidate_score = partial_scores[tile];
-        if (candidate_id != 0xffffffffu &&
-            (best_id == 0xffffffffu || candidate_score > best_score ||
-             (candidate_score == best_score && candidate_id < best_id))) {
+        if (candidate_score > best_score ||
+            (candidate_score == best_score && candidate_id < best_id)) {
             best_score = candidate_score;
             best_id = candidate_id;
         }
     }
 
-    result_id[0] = best_id;
-    result_valid[0] = invalid == 0u && best_id != 0xffffffffu ? 1u : 0u;
+    float simd_score = simd_max(best_score);
+    uint simd_id = simd_min(best_score == simd_score ? best_id : 0xffffffffu);
+    uint simd_invalid = simd_max(invalid);
+    if (lane == 0u) {
+        scores[simd] = simd_score;
+        ids[simd] = simd_id;
+        non_finite[simd] = simd_invalid;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd == 0u) {
+        float score = lane < 8u ? scores[lane] : -INFINITY;
+        uint id = lane < 8u ? ids[lane] : 0xffffffffu;
+        float winner_score = simd_max(score);
+        uint winner_id = simd_min(score == winner_score ? id : 0xffffffffu);
+        uint winner_invalid = simd_max(lane < 8u ? non_finite[lane] : 0u);
+        if (lane == 0u) {
+            result_id[0] = winner_id;
+            result_valid[0] = winner_invalid == 0u && winner_id != 0xffffffffu;
+        }
+    }
 }

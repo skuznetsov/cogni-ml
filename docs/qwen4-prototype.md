@@ -5682,3 +5682,30 @@ validators.
 Raw runs are in `build/qwen4-row-reuse/` (`head-prod.jsonl`,
 `q5-prod.jsonl`, `timeline-mtp.jsonl`, `model-headwall.jsonl`,
 `model-logits.jsonl`, `model-cutoff.jsonl`, `production-specs.log`).
+
+### Parallel final reduction for strict greedy
+
+Resident greedy still writes the full FP32 logits. Its final GPU
+reduction now scans the tile partials with one 256-thread group. The
+SIMD reductions preserve the lowest ID among tied scores and propagate
+the flag for any non-finite logit. The first reduction pass is unchanged.
+
+On M2 Max with 248,320 logits, the two reduction passes took 87.75 us
+with the serial final pass and 17.96 us with the parallel final pass.
+The paired median saving was 69.8 us (24/24 wins, 0.21 us A/A median
+absolute variation). All 180 isolated checks passed with both Metal
+validators, including partial tiles, ties, NaN and both infinities.
+
+In the Release Crystal greedy run, the two alternating orders over the
+same 117 eligible token steps had median GPU savings of 25 and 151 us.
+The pooled paired median was 116 us (77/117 faster). The separately run
+all-serial and all-parallel arms gave a paired GPU median of 107 us.
+All 128 generated IDs matched in every run. There was one homogeneous
+wall-clock pair, which measured 59.36 to 59.88 tok/s.
+With both validators enabled, the production MTP head matched all 16
+serial-final greedy IDs from a 2,050-token prompt across the sparse
+QSA cutoff.
+
+See `build/qwen4-row-reuse/strict-simd.jsonl`, `strict-simd-validated.jsonl`,
+`strict-model-greedy.jsonl`, `production-cutoff.jsonl` and
+`production-specs.log`.
