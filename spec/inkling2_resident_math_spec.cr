@@ -310,6 +310,62 @@ require "../src/ml/gguf/inkling2_resident_math"
       end
     end
 
+    it "keeps the two verifier rows and their depth-bank writes independent" do
+      pending! "Metal unavailable" unless ML::Metal::Device.init!
+
+      support = Inkling2ResidentMathSpecSupport
+      math = ML::GGUF::Inkling2ResidentMath
+      prefix = Inkling2ResidentMathSpecSupport::PREFIX
+      suffix = 3
+      width = 2304
+      count = 2
+      slots = 4
+      eps = 1e-6_f32
+      buffers = [] of ML::MetalBuffer
+
+      begin
+        input = support.float_view(Array(Float32).new(2 * width) do |i|
+          ((i * 17 % 127) - 63).to_f32 * 0.0078125_f32
+        end, buffers)
+        query = support.float_view(Array(Float32).new(width) { |i| ((i % 31) - 15).to_f32 * 0.03125_f32 }, buffers)
+        weights = support.float_view(Array(Float32).new(width) { |i| 0.5_f32 + (i % 23).to_f32 * 0.03125_f32 }, buffers)
+        bank_values = Array(Float32).new(slots * 2 * width) do |i|
+          ((i * 23 % 251) - 125).to_f32 * 0.00390625_f32
+        end
+        bank = support.guarded_float_view(bank_values, suffix, buffers)
+        reference_banks = Array.new(2) do |row|
+          values = (0...slots).flat_map { |slot| bank_values[(slot * 2 + row) * width, width] }
+          support.float_view(values, buffers)
+        end
+        initial_output = Array(Float32).new(2 * width, 123.0_f32)
+        expected = support.guarded_float_view(initial_output, suffix, buffers)
+        output = support.guarded_float_view(initial_output, suffix, buffers)
+
+        ML::Metal::Dispatch.execute_sequence do |command|
+          encoder = ML::Metal::ComputeEncoder.new(command)
+          begin
+            reference_banks.each_with_index do |reference_bank, row|
+              math.depth_mix_rms(encoder, input.slice(row * width), reference_bank, count, query, weights,
+                expected.slice(row * width), width, eps, eps, save_to_bank: true)
+            end
+            math.depth_mix_rms(encoder, input, bank, count, query, weights, output,
+              width, eps, eps, save_to_bank: true, rows: 2)
+          ensure
+            encoder.end_encoding
+          end
+        end
+
+        output_extent = prefix + 2 * width + suffix
+        support.raw_bits(output, output_extent).should eq(support.raw_bits(expected, output_extent))
+        expected_bank = Array(Float32).new(prefix, -777.0_f32) + (0...slots).flat_map do |slot|
+          reference_banks.flat_map { |view| support.read(view.slice(slot * width), width) }
+        end + Array(Float32).new(suffix, -999.0_f32)
+        support.raw_bits(bank, expected_bank.size).should eq(expected_bank.map(&.unsafe_as(UInt32)))
+      ensure
+        buffers.each(&.release)
+      end
+    end
+
     it "matches scalar controller features and weighted depth-mix triplets bitwise" do
       pending! "Metal unavailable" unless ML::Metal::Device.init!
 

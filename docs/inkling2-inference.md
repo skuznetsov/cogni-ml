@@ -680,6 +680,27 @@ decode, and EOS in the verifier. Rejection and EOS retained the same
 history as scalar decode. The 48 resident math, linear, and attention
 specs passed, including an exact two-row check for both expert formats.
 
+### Fused depth mix for two-row verification
+
+The two-row verifier uses the same depth mix, RMS, and controller feature
+reductions as scalar decode. Each token gets its own threadgroup per query.
+The bank is laid out by depth slot, token row, and channel. Each token
+writes its own normalized bank row, and later projections consume the
+results in the existing order.
+
+With 32 accepted pairs per run and the same Release settings as above,
+the median target step took 44.165 ms instead of 45.400 ms on Crystal code
+and 42.689 ms instead of 44.110 ms on prose. The fused path won three of
+four alternating pairs on code and four of four on prose. Both prompts
+kept all 65 token IDs. This measures target verification with a known
+continuation. Native DSpark also pays draft and rejected-token costs.
+
+On both prompts, full-model checks matched the previous path bitwise for
+logits, live KV, and convolution history across scalar decode, accepted
+pairs, rejected pairs, mixed acceptance, and a forced EOS. The 49 resident
+math, linear, and attention specs passed with Metal API and GPU validation
+enabled.
+
 ## Fixed-depth Metal execution contract
 
 Scalar decode submits one Metal command buffer per token. Prefill evaluates a

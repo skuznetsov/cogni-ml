@@ -284,6 +284,7 @@ inline void inkling2_resident_depth_mix_normalized_row(
     device       float* output,
     uint width,
     uint bank_count,
+    uint bank_stride,
     float unit_eps,
     float output_eps,
     bool save_to_bank,
@@ -314,7 +315,7 @@ inline void inkling2_resident_depth_mix_normalized_row(
     const float unit_squares = simd_sum(square_sum);
     if (tiisg == 0) rms_partials[sgitg] = unit_squares;
     for (uint key = 0; key < bank_count; ++key) {
-        const float group_dot = inkling2_resident_depth_mix_dot(bank + (size_t)key * width, query, width, tid);
+        const float group_dot = inkling2_resident_depth_mix_dot(bank + (size_t)key * bank_stride, query, width, tid);
         if (tiisg == 0) scratch[key * INKLING2_RESIDENT_SIMDGROUPS + sgitg] = group_dot;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -336,11 +337,11 @@ inline void inkling2_resident_depth_mix_normalized_row(
     square_sum = 0.0f;
     for (uint column = tid; column < width; column += INKLING2_RESIDENT_THREADS) {
         const float unit = row[column];
-        if (save_to_bank != 0) bank[(size_t)bank_count * width + column] = unit;
+        if (save_to_bank != 0) bank[(size_t)bank_count * bank_stride + column] = unit;
 
         float value = 0.0f;
         for (uint key = 0; key < bank_count; ++key) {
-            value += scratch[scores_offset + key] * bank[(size_t)key * width + column];
+            value += scratch[scores_offset + key] * bank[(size_t)key * bank_stride + column];
         }
         value += scratch[scores_offset + bank_count] * unit;
         row[column] = value;
@@ -379,6 +380,7 @@ inline void inkling2_resident_depth_mix_register_row(
     device       float* output,
     uint width,
     uint bank_count,
+    uint bank_stride,
     float unit_eps,
     float output_eps,
     bool save_to_bank,
@@ -427,7 +429,7 @@ inline void inkling2_resident_depth_mix_register_row(
         if (key >= bank_count) continue;
         #pragma clang loop unroll(full)
         for (uint i = 0; i < 9; ++i) {
-            bank_values[key][i] = bank[(size_t)key * width + tid + i * lanes];
+            bank_values[key][i] = bank[(size_t)key * bank_stride + tid + i * lanes];
         }
         float score = 0.0f;
         #pragma clang loop unroll(full)
@@ -458,7 +460,7 @@ inline void inkling2_resident_depth_mix_register_row(
     for (uint i = 0; i < 9; ++i) {
         const float unit = input_values[i];
         const uint column = tid + i * lanes;
-        if (save_to_bank) bank[(size_t)bank_count * width + column] = unit;
+        if (save_to_bank) bank[(size_t)bank_count * bank_stride + column] = unit;
         float value = 0.0f;
         #pragma clang loop unroll(full)
         for (uint key = 0; key < 4; ++key) {
@@ -510,14 +512,18 @@ kernel void inkling2_resident_depth_mix_rms(
     constant     float& unit_eps     [[buffer(7)]],
     constant     float& output_eps   [[buffer(8)]],
     constant     uint&  save_to_bank [[buffer(9)]],
+    constant     uint&  rows         [[buffer(10)]],
     threadgroup  float* scratch      [[threadgroup(0)]],
+    uint3  tgpig [[threadgroup_position_in_grid]],
     ushort tiisg [[thread_index_in_simdgroup]],
     ushort sgitg [[simdgroup_index_in_threadgroup]],
     ushort tid   [[thread_index_in_threadgroup]])
 {
+    const size_t offset = (size_t)tgpig.y * width;
     threadgroup float rms_partials[2 * INKLING2_RESIDENT_SIMDGROUPS];
     INKLING2_RESIDENT_SCALAR_DEPTH_MIX_ROW<false>(
-        input, bank, query, weights, nullptr, output, width, bank_count, unit_eps, output_eps,
+        input + offset, bank + offset, query, weights, nullptr, output + offset,
+        width, bank_count, width * rows, unit_eps, output_eps,
         save_to_bank != 0, scratch, rms_partials, tiisg, sgitg, tid);
 }
 
@@ -534,6 +540,7 @@ kernel void inkling2_resident_depth_mix_rms_triplet(
     constant     float& unit_eps     [[buffer(9)]],
     constant     float& output_eps   [[buffer(10)]],
     constant     uint&  save_to_bank [[buffer(11)]],
+    constant     uint&  rows         [[buffer(12)]],
     threadgroup  float* scratch      [[threadgroup(0)]],
     uint3  tgpig [[threadgroup_position_in_grid]],
     ushort tiisg [[thread_index_in_simdgroup]],
@@ -541,11 +548,14 @@ kernel void inkling2_resident_depth_mix_rms_triplet(
     ushort tid   [[thread_index_in_threadgroup]])
 {
     const uint part = tgpig.x;
-    const size_t offset = (size_t)part * width;
+    const uint stride = width * rows;
+    const size_t row_offset = (size_t)tgpig.y * width;
+    const size_t output_offset = (size_t)part * stride + row_offset;
     device const float* weights = part == 0 ? weight0 : (part == 1 ? weight1 : weight2);
     threadgroup float rms_partials[2 * INKLING2_RESIDENT_SIMDGROUPS];
     INKLING2_RESIDENT_SCALAR_DEPTH_MIX_ROW<false>(
-        input, bank, queries + offset, weights, nullptr, output + offset, width, bank_count,
+        input + row_offset, bank + row_offset, queries + (size_t)part * width, weights, nullptr,
+        output + output_offset, width, bank_count, stride,
         unit_eps, output_eps, save_to_bank != 0 && part == 0, scratch, rms_partials, tiisg, sgitg, tid);
 }
 
@@ -563,6 +573,7 @@ kernel void inkling2_resident_depth_mix_concat(
     constant     float& eps          [[buffer(8)]],
     constant     uint&  query_count  [[buffer(9)]],
     constant     uint&  save_to_bank [[buffer(10)]],
+    constant     uint&  rows         [[buffer(11)]],
     threadgroup  float* scratch      [[threadgroup(0)]],
     uint3  tgpig [[threadgroup_position_in_grid]],
     ushort tiisg [[thread_index_in_simdgroup]],
@@ -570,13 +581,17 @@ kernel void inkling2_resident_depth_mix_concat(
     ushort tid   [[thread_index_in_threadgroup]])
 {
     const uint part = tgpig.x;
-    const size_t feature_offset = (size_t)part * width;
-    const size_t query_offset = query_count == 1 ? 0 : feature_offset;
-    device float* raw = query_count == 1 && part != 0 ? nullptr : mixed + query_offset;
+    const uint stride = width * rows;
+    const size_t row_offset = (size_t)tgpig.y * width;
+    const size_t feature_offset = (size_t)part * stride + row_offset;
+    const uint query_index = query_count == 1 ? 0 : part;
+    device float* raw = mixed + (size_t)query_index * stride + row_offset;
+    if (query_count == 1 && part != 0) raw = nullptr;
     threadgroup float rms_partials[3 * INKLING2_RESIDENT_SIMDGROUPS];
     INKLING2_RESIDENT_SCALAR_DEPTH_MIX_ROW<true>(
-        input, bank, queries + query_offset, messages + feature_offset, raw,
-        features + 2 * feature_offset, width, bank_count, eps, eps,
+        input + row_offset, bank + row_offset, queries + (size_t)query_index * width,
+        messages + feature_offset, raw, features + 2 * feature_offset,
+        width, bank_count, stride, eps, eps,
         save_to_bank != 0 && part == 0, scratch, rms_partials, tiisg, sgitg, tid);
 }
 

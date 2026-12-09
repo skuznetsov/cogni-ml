@@ -805,7 +805,7 @@ module ML::GGUF
     end
 
     private def encode_output_normalized(tile : Tile, rows : Int32, output : Inkling2View? = nil) : Inkling2View
-      if rows == 1 && decode_fused_depth_mix?(tile)
+      if rows == tile.rows && decode_fused_depth_mix?(tile)
         return normalize_depth_mix(tile, tile.current, @weights.output_res_query, @weights.output_norm, output)
       end
       mixed = mix(tile, tile.current, @weights.output_res_query, 1)
@@ -982,7 +982,6 @@ module ML::GGUF
       save_block = physical % @config.res_block_size == 0
       queries = layer.attn_res_query
       fused_attn_query = queries if fuse_depth_mix && sliding && messages.nil?
-      fuse_scalar_inputs = fuse_depth_mix && !tile.decode_block?
       saved_attention_block = false
       fuse_convolution = tile.rows == 1 && !tile.decode_block? && decode_fused_scalar_convolution?
       attended = attend(tile, layer.attention, visit, recycle_attention_inputs,
@@ -992,16 +991,16 @@ module ML::GGUF
           saved_attention_block = save_block
           next {q_in, q_in, q_in}
         end
-        if fuse_scalar_inputs && !sliding && messages.nil? && queries && decode_fused_global_inputs?
-          output = @scratch.take(MathOps.triplet_elements(tile.width, 3))
+        if fuse_depth_mix && !sliding && messages.nil? && queries && decode_fused_global_inputs?
+          output = @scratch.take(MathOps.triplet_elements(tile.elements, 3))
           weights = {constant(layer.q_norm), constant(layer.k_norm), constant(layer.v_norm)}
           MathOps.depth_mix_rms_triplet(encoder, tile.current, tile.blocks, tile.block_count,
-            constant(queries), weights, output, tile.width, DEPTH_EPS, @config.rms_eps, save_to_bank: save_block)
+            constant(queries), weights, output, tile.width, DEPTH_EPS, @config.rms_eps, save_to_bank: save_block, rows: tile.rows)
           saved_attention_block = save_block
-          next {output, output.slice(tile.width), output.slice(2 * tile.width)}
+          next {output, output.slice(tile.elements), output.slice(2 * tile.elements)}
         end
         query_count = sliding ? 1 : 3
-        if fuse_scalar_inputs && queries && controller && messages && decode_fused_attention_inputs?
+        if fuse_depth_mix && queries && controller && messages && decode_fused_attention_inputs?
           mixed, features = mix_control_inputs(tile, tile.current, queries, messages, query_count, 3,
             save_to_bank: save_block)
           saved_attention_block = save_block
@@ -1046,7 +1045,7 @@ module ML::GGUF
                else
                  if controller && messages
                    message = messages.slice(3 * tile.elements)
-                   if fuse_scalar_inputs && decode_fused_ffn_inputs?
+                   if fuse_depth_mix && decode_fused_ffn_inputs?
                      mixed_ffn, ffn_features = mix_control_inputs(tile, residual, layer.ffn_res_query, message, 1, 1)
                    else
                      mixed_ffn = mix(tile, residual, layer.ffn_res_query, 1)
@@ -1151,10 +1150,10 @@ module ML::GGUF
 
     private def mix_control_inputs(tile : Tile, input : Inkling2View, queries : Array(Float32), messages : Inkling2View,
                                    query_count : Int32, feature_count : Int32, *, save_to_bank : Bool = false) : {Inkling2View, Inkling2View}
-      mixed = @scratch.take(query_count * tile.width)
-      features = @scratch.take(feature_count * 2 * tile.width)
+      mixed = @scratch.take(query_count * tile.elements)
+      features = @scratch.take(feature_count * 2 * tile.elements)
       MathOps.depth_mix_concat(tile.encoder, input, tile.blocks, tile.block_count, constant(queries), messages,
-        mixed, features, tile.width, DEPTH_EPS, query_count, feature_count, save_to_bank: save_to_bank)
+        mixed, features, tile.width, DEPTH_EPS, query_count, feature_count, save_to_bank: save_to_bank, rows: tile.rows)
       {mixed, features}
     end
 
@@ -1162,7 +1161,7 @@ module ML::GGUF
                                     output : Inkling2View? = nil, *, save_to_bank : Bool = false) : Inkling2View
       result = output || tile.hidden
       MathOps.depth_mix_rms(tile.encoder, input, tile.blocks, tile.block_count, constant(query), constant(weight),
-        result, tile.width, DEPTH_EPS, @config.rms_eps, save_to_bank: save_to_bank)
+        result, tile.width, DEPTH_EPS, @config.rms_eps, save_to_bank: save_to_bank, rows: tile.rows)
       result
     end
 
@@ -1192,7 +1191,8 @@ module ML::GGUF
     # Override in a same-binary comparison with the independent reductions.
     private def decode_fused_depth_mix?(tile : Tile) : Bool
       {% if flag?(:aarch64) %}
-        tile.rows == 1 && MathOps.depth_mix_rms_supported?(tile.width, @block_slots)
+        (tile.rows == 1 || (tile.decode_block? && tile.rows == 2)) &&
+          MathOps.depth_mix_rms_supported?(tile.width, @block_slots)
       {% else %}
         false
       {% end %}
