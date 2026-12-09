@@ -54,28 +54,14 @@ inline float inkling2_decode_iq4_nl_dot(
     return acc[0] + acc[1] + acc[2] + acc[3];
 }
 
-// Each 64-thread group has two SIMD groups. Each SIMD group computes one
-// column's gate/up pair, retaining the scalar IQ4_NL GEMV's lane/K order.
-kernel void inkling2_resident_moe_matvec_situ_iq4_nl(
-    device const uint8_t* weights      [[buffer(0)]],
-    device const float*   x            [[buffer(1)]],
-    device const uint*    selected_ids [[buffer(2)]],
-    device       float*   gated        [[buffer(3)]],
-    constant     uint&    in_dim       [[buffer(4)]],
-    constant     uint&    expert_dim   [[buffer(5)]],
-    constant     uint&    expert_bytes [[buffer(6)]],
-    constant     uint&    top_k        [[buffer(7)]],
-    constant     uint&    routed_base  [[buffer(8)]],
-    constant     float&   beta         [[buffer(9)]],
-    constant     float&   linear_beta  [[buffer(10)]],
-    uint3 group [[threadgroup_position_in_grid]],
-    ushort lane [[thread_index_in_simdgroup]],
-    ushort simd [[simdgroup_index_in_threadgroup]])
+inline void inkling2_decode_iq4_nl_gate_up_single(
+    device const uint8_t* weights,
+    device const float* x,
+    device const uint* selected_ids,
+    device float* gated,
+    uint in_dim, uint expert_dim, uint expert_bytes, uint top_k,
+    float beta, float linear_beta, uint route, uint column, ushort lane)
 {
-    const uint column = group.x * 2 + (uint)simd;
-    if (column >= expert_dim) return;
-
-    const uint route = routed_base + group.y;
     const uint expert_id = selected_ids[route];
     const device uint8_t* expert_raw = weights + (size_t)expert_id * expert_bytes;
     const uint nb = in_dim / IQ4_NL_QK;
@@ -107,6 +93,154 @@ kernel void inkling2_resident_moe_matvec_situ_iq4_nl(
     if (lane == 0) {
         gated[(size_t)route * expert_dim + column] =
             inkling2_resident_situ(gate, up, beta, linear_beta);
+    }
+}
+
+// Each 64-thread group has two SIMD groups. Each SIMD group computes one
+// column's gate/up pair, retaining the scalar IQ4_NL GEMV's lane/K order.
+kernel void inkling2_resident_moe_matvec_situ_iq4_nl(
+    device const uint8_t* weights      [[buffer(0)]],
+    device const float*   x            [[buffer(1)]],
+    device const uint*    selected_ids [[buffer(2)]],
+    device       float*   gated        [[buffer(3)]],
+    constant     uint&    in_dim       [[buffer(4)]],
+    constant     uint&    expert_dim   [[buffer(5)]],
+    constant     uint&    expert_bytes [[buffer(6)]],
+    constant     uint&    top_k        [[buffer(7)]],
+    constant     uint&    routed_base  [[buffer(8)]],
+    constant     float&   beta         [[buffer(9)]],
+    constant     float&   linear_beta  [[buffer(10)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort simd [[simdgroup_index_in_threadgroup]])
+{
+    const uint column = group.x * 2 + (uint)simd;
+    if (column >= expert_dim) return;
+
+    const uint route = routed_base + group.y;
+    inkling2_decode_iq4_nl_gate_up_single(weights, x, selected_ids, gated, in_dim, expert_dim,
+        expert_bytes, top_k, beta, linear_beta, route, column, lane);
+}
+
+// One SIMD group builds the plan for four tokens with eight routes each.
+// Slots [0, 32) hold single routes, [32, 48) hold packed pairs, and the
+// final six words hold two indirect grids. Both projections reuse the plan.
+kernel void inkling2_resident_moe_pair_routes(
+    device const uint* selected_ids [[buffer(0)]],
+    device uint* routes [[buffer(1)]],
+    constant uint& columns [[buffer(2)]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    const uint expert = selected_ids[lane];
+    // Pair consecutive occurrences of this expert in route order. An odd
+    // final occurrence stays single, including experts that occur once.
+    uint matches = 0;
+    for (ushort i = 0; i < 32; ++i)
+        matches |= uint(simd_shuffle(expert, i) == expert) << i;
+    const uint prior_bits = (1u << lane) - 1u;
+    const bool owner = (popcount(matches & prior_bits) & 1u) == 0u;
+    const uint later = matches & ~(prior_bits | (1u << lane));
+    const bool single = owner && later == 0u;
+    const bool pair = owner && later != 0u;
+    const uint single_lanes = uint(static_cast<simd_vote::vote_t>(simd_ballot(single)));
+    const uint pair_lanes = uint(static_cast<simd_vote::vote_t>(simd_ballot(pair)));
+    if (single) routes[popcount(single_lanes & prior_bits)] = lane;
+    if (pair) routes[32 + popcount(pair_lanes & prior_bits)] = lane | (ctz(later) << 8u);
+    if (lane == 0) {
+        routes[48] = columns;
+        routes[49] = popcount(single_lanes);
+        routes[50] = 1;
+        routes[51] = columns;
+        routes[52] = popcount(pair_lanes);
+        routes[53] = 1;
+    }
+}
+
+kernel void inkling2_resident_moe_matvec_situ_iq4_nl_single(
+    device const uint8_t* weights      [[buffer(0)]],
+    device const float*   x            [[buffer(1)]],
+    device const uint*    selected_ids [[buffer(2)]],
+    device       float*   gated        [[buffer(3)]],
+    constant     uint&    in_dim       [[buffer(4)]],
+    constant     uint&    expert_dim   [[buffer(5)]],
+    constant     uint&    expert_bytes [[buffer(6)]],
+    constant     uint&    top_k        [[buffer(7)]],
+    constant     float&   beta         [[buffer(9)]],
+    constant     float&   linear_beta  [[buffer(10)]],
+    device const uint*    routes       [[buffer(11)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort simd [[simdgroup_index_in_threadgroup]])
+{
+    const uint column = group.x * 2 + (uint)simd;
+    if (column >= expert_dim) return;
+
+    const uint route = routes[group.y];
+    inkling2_decode_iq4_nl_gate_up_single(weights, x, selected_ids, gated, in_dim, expert_dim,
+        expert_bytes, top_k, beta, linear_beta, route, column, lane);
+}
+
+kernel void inkling2_resident_moe_matvec_situ_iq4_nl_pair(
+    device const uint8_t* weights      [[buffer(0)]],
+    device const float*   x            [[buffer(1)]],
+    device const uint*    selected_ids [[buffer(2)]],
+    device       float*   gated        [[buffer(3)]],
+    constant     uint&    in_dim       [[buffer(4)]],
+    constant     uint&    expert_dim   [[buffer(5)]],
+    constant     uint&    expert_bytes [[buffer(6)]],
+    constant     uint&    top_k        [[buffer(7)]],
+    constant     float&   beta         [[buffer(9)]],
+    constant     float&   linear_beta  [[buffer(10)]],
+    device const uint*    routes       [[buffer(11)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort simd [[simdgroup_index_in_threadgroup]])
+{
+    const uint column = group.x * 2 + (uint)simd;
+    if (column >= expert_dim) return;
+
+    const uint entry = routes[32 + group.y];
+    const uint route = entry & 255u;
+    const uint mate = entry >> 8u;
+    const uint expert_id = selected_ids[route];
+    const device uint8_t* expert_raw = weights + (size_t)expert_id * expert_bytes;
+    const uint nb = in_dim / IQ4_NL_QK;
+    const uint row_bytes = nb * 18;
+    const uint input_row = route / top_k;
+    const device float* y_base = x + (size_t)input_row * in_dim;
+    const ushort ix = lane / 2;
+    const ushort it = lane & 1;
+    const device float* mate_base = x + (size_t)(mate / top_k) * in_dim;
+    const device block_iq4_nl_56* gate_row =
+        (device const block_iq4_nl_56*)(expert_raw + (size_t)column * row_bytes);
+    const device block_iq4_nl_56* up_row =
+        (device const block_iq4_nl_56*)(expert_raw + (size_t)(column + expert_dim) * row_bytes);
+    float gate_a = 0.f;
+    float gate_b = 0.f;
+    float up_a = 0.f;
+    float up_b = 0.f;
+    for (uint ib = ix; ib < nb; ib += 16) {
+        const size_t offset = (size_t)ib * IQ4_NL_QK + it * 8;
+        const device float4* a = (device const float4*)(y_base + offset);
+        const device float4* b = (device const float4*)(mate_base + offset);
+
+        const auto gate = inkling2_decode_iq4_nl_half(gate_row + ib, it);
+        const float gate_scale = (float)gate_row[ib].d;
+        gate_a += gate_scale * inkling2_decode_iq4_nl_dot(gate, a[0], a[4], a[1], a[5]);
+        gate_b += gate_scale * inkling2_decode_iq4_nl_dot(gate, b[0], b[4], b[1], b[5]);
+
+        const auto up = inkling2_decode_iq4_nl_half(up_row + ib, it);
+        const float up_scale = (float)up_row[ib].d;
+        up_a += up_scale * inkling2_decode_iq4_nl_dot(up, a[0], a[4], a[1], a[5]);
+        up_b += up_scale * inkling2_decode_iq4_nl_dot(up, b[0], b[4], b[1], b[5]);
+    }
+    const float gate0 = simd_sum(gate_a);
+    const float up0 = simd_sum(up_a);
+    const float gate1 = simd_sum(gate_b);
+    const float up1 = simd_sum(up_b);
+    if (lane == 0) {
+        gated[(size_t)route * expert_dim + column] = inkling2_resident_situ(gate0, up0, beta, linear_beta);
+        gated[(size_t)mate * expert_dim + column] = inkling2_resident_situ(gate1, up1, beta, linear_beta);
     }
 }
 
@@ -310,6 +444,126 @@ kernel void inkling2_resident_moe_decode_grouped_situ_iq4_nl(
             const uint route = routes[slot];
             gated[(size_t)route * expert_dim + column] =
                 inkling2_resident_situ(gate, up, beta, linear_beta);
+        }
+    }
+}
+
+kernel void inkling2_resident_moe_down_iq4_nl_single(
+    device const uint8_t* expert_weights [[buffer(0)]],
+    device const float*   x              [[buffer(1)]],
+    device const uint*    selected_ids   [[buffer(2)]],
+    device       float*   output         [[buffer(3)]],
+    constant     uint&    in_dim         [[buffer(4)]],
+    constant     uint&    out_dim        [[buffer(5)]],
+    constant     uint&    expert_bytes   [[buffer(6)]],
+    constant     uint&    input_stride   [[buffer(7)]],
+    device const uint*    routes         [[buffer(11)]],
+    uint3  tgpig [[threadgroup_position_in_grid]],
+    ushort tiisg [[thread_index_in_simdgroup]],
+    ushort sgitg [[simdgroup_index_in_threadgroup]])
+{
+    const uint route = routes[tgpig.y];
+    const uint first_row = (tgpig.x * 2 + (uint)sgitg) * 2;
+    if (first_row >= out_dim) return;
+
+    const uint expert_id = selected_ids[route];
+    const size_t expert_offset = (size_t)expert_id * (size_t)expert_bytes;
+    device const uint8_t* w_raw = expert_weights + expert_offset;
+    const uint nb = in_dim / IQ4_NL_QK;
+    const uint row_bytes = nb * 18;
+    device const float* y_base = x + (size_t)route * input_stride;
+    float sumf[2] = {0.f, 0.f};
+
+    const ushort ix = tiisg / 2;
+    const ushort it = tiisg & 1;
+    device const float* yb = y_base + ix * IQ4_NL_QK + it * 8;
+
+    for (uint ib = ix; ib < nb; ib += 16) {
+        device const float4* y4 = (device const float4*)yb;
+        const float4 yl0 = y4[0];
+        const float4 yl1 = y4[4];
+        const float4 yl2 = y4[1];
+        const float4 yl3 = y4[5];
+
+        for (short row = 0; row < 2; ++row) {
+            const uint row_id = first_row + row;
+            if (row_id >= out_dim) continue;
+            device const block_iq4_nl_56* block =
+                (device const block_iq4_nl_56*)(w_raw + row_id * row_bytes) + ib;
+            sumf[row] += (float)block->d * iq4_nl_dot_half(block, it, yl0, yl1, yl2, yl3);
+        }
+        yb += 16 * IQ4_NL_QK;
+    }
+
+    for (short row = 0; row < 2 && first_row + row < out_dim; ++row) {
+        const float total = simd_sum(sumf[row]);
+        if (tiisg == 0) output[(size_t)route * out_dim + first_row + row] = total;
+    }
+}
+
+kernel void inkling2_resident_moe_down_iq4_nl_pair(
+    device const uint8_t* expert_weights [[buffer(0)]],
+    device const float*   x              [[buffer(1)]],
+    device const uint*    selected_ids   [[buffer(2)]],
+    device       float*   output         [[buffer(3)]],
+    constant     uint&    in_dim         [[buffer(4)]],
+    constant     uint&    out_dim        [[buffer(5)]],
+    constant     uint&    expert_bytes   [[buffer(6)]],
+    constant     uint&    input_stride   [[buffer(7)]],
+    device const uint*    routes         [[buffer(11)]],
+    uint3  tgpig [[threadgroup_position_in_grid]],
+    ushort tiisg [[thread_index_in_simdgroup]],
+    ushort sgitg [[simdgroup_index_in_threadgroup]])
+{
+    const uint entry = routes[32 + tgpig.y];
+    const uint route = entry & 255u;
+    const uint mate = entry >> 8u;
+    const uint first_row = (tgpig.x * 2 + (uint)sgitg) * 2;
+    if (first_row >= out_dim) return;
+
+    const uint expert_id = selected_ids[route];
+    const size_t expert_offset = (size_t)expert_id * (size_t)expert_bytes;
+    device const uint8_t* w_raw = expert_weights + expert_offset;
+    const uint nb = in_dim / IQ4_NL_QK;
+    const uint row_bytes = nb * 18;
+    device const float* y_base = x + (size_t)route * input_stride;
+    const device float* y_mate = x + (size_t)mate * input_stride;
+    float sumf[2] = {0.f, 0.f};
+    float mate_sums[2] = {0.f, 0.f};
+
+    const ushort ix = tiisg / 2;
+    const ushort it = tiisg & 1;
+    device const float* yb = y_base + ix * IQ4_NL_QK + it * 8;
+
+    const device float* ym = y_mate + ix * IQ4_NL_QK + it * 8;
+    for (uint ib = ix; ib < nb; ib += 16) {
+        device const float4* y4 = (device const float4*)yb;
+        const device float4* m4 = (device const float4*)ym;
+        const float4 yl0 = y4[0];
+        const float4 yl1 = y4[4];
+        const float4 yl2 = y4[1];
+        const float4 yl3 = y4[5];
+
+        for (short row = 0; row < 2; ++row) {
+            const uint row_id = first_row + row;
+            if (row_id >= out_dim) continue;
+            device const block_iq4_nl_56* block =
+                (device const block_iq4_nl_56*)(w_raw + row_id * row_bytes) + ib;
+            const auto w = inkling2_decode_iq4_nl_half(block, it);
+            const float d = (float)block->d;
+            sumf[row] += d * inkling2_decode_iq4_nl_dot(w, yl0, yl1, yl2, yl3);
+            mate_sums[row] += d * inkling2_decode_iq4_nl_dot(w, m4[0], m4[4], m4[1], m4[5]);
+        }
+        yb += 16 * IQ4_NL_QK;
+        ym += 16 * IQ4_NL_QK;
+    }
+
+    for (short row = 0; row < 2 && first_row + row < out_dim; ++row) {
+        const float total = simd_sum(sumf[row]);
+        const float other = simd_sum(mate_sums[row]);
+        if (tiisg == 0) {
+            output[(size_t)route * out_dim + first_row + row] = total;
+            output[(size_t)mate * out_dim + first_row + row] = other;
         }
     }
 }

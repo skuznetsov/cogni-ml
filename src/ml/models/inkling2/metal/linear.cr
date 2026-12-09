@@ -25,6 +25,9 @@ module ML::GGUF
       private MAX_LINEAR_ELEMENTS_PER_GRID = 4_194_304_i32
       private BATCH_TILE = 4_i32
       private MAX_DECODE_BLOCK_ROWS = 4_i32
+      private DECODE_PAIR_PLAN_BYTES = 54_i64 * sizeof(UInt32)
+      private DECODE_PAIR_GRID_OFFSET = 48_i64 * sizeof(UInt32)
+      private INDIRECT_GRID_BYTES = 3_i64 * sizeof(UInt32)
       {% if flag?(:aarch64) %}
         private Q8_MATRIX_TILE = 32_i32
         private Q8_MATRIX_PAIR64_MIN_ROWS = 512_i32
@@ -536,6 +539,7 @@ module ML::GGUF
                        tile_routes, expert_output_tiles(layer.gate_up), expert_output_tiles(layer.down),
                        indirect: @prefill_indirect_dispatch && !decode_block)
                    end
+        pair_plan = nil.as(Inkling2View?)
         if grouping && !decode_block
           encode_grouped_experts(encoder, layer.gate_up, input, gated, grouping, config.n_expert_used,
             purpose: :gate_up, situ: {config.situ_beta, config.situ_linear_beta})
@@ -544,8 +548,17 @@ module ML::GGUF
           if grouping
             encode_grouped_experts_decode(encoder, layer.gate_up, input, gated, grouping, config.n_expert_used, situ: situ)
           else
+            # Both projection kernels can reuse the same x dimension in their
+            # indirect grids when they cover the same number of columns.
+            columns = (config.expert_dim + 1) // 2
+            if decode_block && direct_decode && rows == MAX_DECODE_BLOCK_ROWS &&
+               config.n_expert_used == 8 && layer.down.type.iq4_nl? &&
+               (layer.down.out_dim + 3) // 4 == columns
+              pair_plan = scratch.take_bytes(DECODE_PAIR_PLAN_BYTES)
+              encode_decode_expert_pairs(encoder, ids, pair_plan, columns)
+            end
             encode_experts_decode_situ(encoder, layer.gate_up, input, ids, gated,
-              config.n_expert_used, routed_rows.to_i32, situ)
+              config.n_expert_used, routed_rows.to_i32, situ, pair_plan)
           end
         else
           gate_up = scratch.take(checked_elements(routed_rows.to_i32, layer.gate_up.out_dim, "expert gate/up"))
@@ -558,7 +571,9 @@ module ML::GGUF
           encode_situ(encoder, gate_up, gated, config.expert_dim, routed_rows.to_i32,
             config.situ_beta, config.situ_linear_beta)
         end
-        if decode_block && grouping
+        if pair_plan
+          encode_experts_decode_down(encoder, layer.down, gated, ids, down, pair_plan)
+        elsif decode_block && grouping
           encode_grouped_experts_decode(encoder, layer.down, gated, down, grouping, 1_i32)
         else
           encode_experts(encoder, layer.down, gated, ids, down,
@@ -710,10 +725,13 @@ module ML::GGUF
                                              weight : Inkling2ExpertWeights,
                                              input : Inkling2View, ids : Inkling2View,
                                              output : Inkling2View, top_k : Int32,
-                                             routed_rows : Int32, situ : {Float32, Float32}) : Nil
+                                             routed_rows : Int32, situ : {Float32, Float32},
+                                             pair_plan : Inkling2View?) : Nil
         width = weight.out_dim // 2
         name = "inkling2_resident_moe_matvec_situ_iq4_nl"
-        encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile(name, DECODE_EXPERT_SOURCE))
+        unless pair_plan
+          encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile(name, DECODE_EXPERT_SOURCE))
+        end
         encoder.set_buffer(@model, 0, offset: model_offset(weight.raw))
         encoder.set_buffer(input.buffer, 1, offset: input.offset)
         encoder.set_buffer(ids.buffer, 2, offset: ids.offset)
@@ -724,6 +742,10 @@ module ML::GGUF
         encoder.set_value(top_k.to_u32, 7)
         encoder.set_value(situ[0], 9)
         encoder.set_value(situ[1], 10)
+        if pair_plan
+          dispatch_decode_expert_pairs(encoder, pair_plan, name)
+          return
+        end
 
         routed_base = 0_i32
         while routed_base < routed_rows
@@ -731,6 +753,40 @@ module ML::GGUF
           encoder.set_value(routed_base.to_u32, 8)
           encoder.dispatch_threadgroups({(width - 1) // 2 + 1, count, 1}, {64, 1, 1})
           routed_base += count
+        end
+      end
+
+      private def encode_decode_expert_pairs(encoder : ML::Metal::ComputeEncoder,
+                                             ids : Inkling2View, plan : Inkling2View, columns : Int32) : Nil
+        name = "inkling2_resident_moe_pair_routes"
+        encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile(name, DECODE_EXPERT_SOURCE))
+        encoder.set_buffer(ids.buffer, 0, offset: ids.offset)
+        encoder.set_buffer(plan.buffer, 1, ML::Metal::BufferAccess::Write, offset: plan.offset)
+        encoder.set_value(columns.to_u32, 2)
+        encoder.dispatch_threadgroups({1, 1, 1}, {32, 1, 1})
+      end
+
+      private def encode_experts_decode_down(encoder : ML::Metal::ComputeEncoder,
+                                             weight : Inkling2ExpertWeights, input : Inkling2View,
+                                             ids : Inkling2View, output : Inkling2View, plan : Inkling2View) : Nil
+        encoder.set_buffer(@model, 0, offset: model_offset(weight.raw))
+        encoder.set_buffer(input.buffer, 1, offset: input.offset)
+        encoder.set_buffer(ids.buffer, 2, offset: ids.offset)
+        encoder.set_buffer(output.buffer, 3, ML::Metal::BufferAccess::Write, offset: output.offset)
+        encoder.set_value(weight.in_dim.to_u32, 4)
+        encoder.set_value(weight.out_dim.to_u32, 5)
+        encoder.set_value(weight.expert_bytes.to_u32, 6)
+        encoder.set_value(weight.in_dim.to_u32, 7)
+        dispatch_decode_expert_pairs(encoder, plan, "inkling2_resident_moe_down_iq4_nl")
+      end
+
+      private def dispatch_decode_expert_pairs(encoder : ML::Metal::ComputeEncoder,
+                                               plan : Inkling2View, kernel : String) : Nil
+        encoder.set_buffer(plan.buffer, 11, offset: plan.offset)
+        {"#{kernel}_single", "#{kernel}_pair"}.each_with_index do |name, index|
+          encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile(name, DECODE_EXPERT_SOURCE))
+          offset = plan.offset + DECODE_PAIR_GRID_OFFSET + INDIRECT_GRID_BYTES * index
+          encoder.dispatch_threadgroups_indirect(plan.buffer, offset, {64, 1, 1})
         end
       end
 

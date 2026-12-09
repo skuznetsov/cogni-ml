@@ -865,6 +865,43 @@ committed lengths and an EOS in the third row, then checked the next scalar
 step. These results apply to warmed, forced W4 generation. The adaptive
 policy may spend most of a response at W2.
 
+### Shared IQ4_NL expert weights for four verifier rows
+
+The direct resident decode path builds one GPU route plan for four rows
+with eight experts per row when the gate/up and down projections are both
+IQ4_NL and can share a dispatch grid. Each pair of routes for the same
+expert shares the weight unpack in both projections. Unpaired routes use
+the original FP32 dot product. The kernels write to the original route
+slots, preserving the accumulation order of the weighted sum. The plan
+uses 216 bytes from the existing scratch arena.
+
+The first prototype searched for matching expert IDs inside each output
+threadgroup. It slowed the case where all 32 routes use different experts.
+The separate route plan keeps that case within measurement noise across
+16 real model layers and lets both projections use the same pairs.
+
+Same-binary Release A/B measurements on M2 Max used three fixed passes,
+FP16 K/V, and forced four-row DSpark where four target rows were available.
+After warming both arms, each prompt ran four balanced pairs. Generation
+timed 128 advances after prefill. All runs matched the 129 scalar greedy IDs.
+
+| Prompt | Prompt tokens | Direct (tok/s) | Paired (tok/s) | Pairs won |
+| --- | ---: | ---: | ---: | ---: |
+| Crystal suffix | 224 | 44.94 | 45.42 | 4/4 |
+| Python | 107 | 50.68 | 51.67 | 4/4 |
+
+The same prompts ran four pairs with adaptive DSpark. The policy used four
+rows in 3 of 65 rounds on Crystal and 1 of 66 on Python. The paired path won
+2 of 4 runs on each prompt, so these runs did not establish an adaptive
+throughput gain. Both arms produced the same scalar greedy IDs.
+
+All 55 specs passed with Metal API and GPU validation. Crafted blocks
+checked committed prefix lengths one through four and EOS inside the block.
+They compared the live KV and convolution state, the full logits where
+requested, and the next scalar step. Kernel probes also covered all-single,
+all-paired, and mixed route lists, including triple and quadruple expert
+occurrences.
+
 ## Fixed-depth Metal execution contract
 
 Scalar decode submits one Metal command buffer per token. Prefill evaluates a
