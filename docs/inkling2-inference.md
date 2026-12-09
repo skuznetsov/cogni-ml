@@ -341,6 +341,48 @@ under `fast-prefill-stack-20261125.vYu44dHy`,
 `scratch-rewind-grow-20261125.4rGLaYCt`, and
 `flash-gqa3-global-20261125.StGHpUZT`.
 
+#### Scaling to 32,768 tokens
+
+On the M2 Max, the three-pass IQ4_NL fast path with FP16 K/V processed
+the same Crystal source prefix at 648 tok/s for 2,048 tokens,
+606–608 tok/s for 8,192, and 544 tok/s for 32,768. These warmed Release
+measurements used the normal command schedule with timing instrumentation
+disabled. The two 32,768-token runs took 60.26 and 60.27 s.
+
+A diagnostic phase capture measured three 2,048-row chunks. The phase
+totals exclude host time. Logits, sampled live state, and the IDs from
+16 subsequent scalar steps matched between the profiled and normal paths.
+
+| Keys before chunk | Sum of GPU phases | Global attention | Routed expert projections |
+| ---: | ---: | ---: | ---: |
+| 0 | 2,768 ms | 67 ms | 1,490 ms |
+| 6,144 | 3,354 ms | 390 ms | 1,600 ms |
+| 30,720 | 4,169 ms | 1,259 ms | 1,570 ms |
+
+Global attention accounts for the increase between the middle and late
+chunks. An ablation staging two consecutive 16-key prefix tiles at once
+preserved reduction order and parity. It increased static scratch from
+10.25 to 17 KiB, and the late chunk took 3,947 ms at the median against
+3,912 ms with one tile. It lost all four wall-time pairs.
+The same late-chunk profile put global attention at 1,215 ms against
+1,180 ms with one tile.
+
+Prefetching the next KV tile into registers kept the original threadgroup
+allocation and preserved the same parity checks. The global-attention
+phase was 1,300 ms against 1,388 ms in one diagnostic pair. The wall-time
+comparison split two pairs each, with a median of 4,568 ms against
+4,588 ms. The phase result did not establish a repeatable prefill gain.
+
+Skipping accumulator rescaling when every lane had a scale of one also
+preserved parity and kept the original scratch allocation. It lost all
+four late-chunk pairs, with a median of 3,930 ms against 3,913 ms.
+The diagnostic global-attention phase took 1,198 ms against 1,181 ms.
+
+Loading four packed IQ4_NL bytes together in the M64 gate/up path also
+preserved parity. It lost two of the three pairs after the initial Metal
+warmup. In the phase capture, the affected gate/up dispatches took 835 ms
+against 814 ms with separate byte loads. The default loader stays in place.
+
 ### FP16 KV storage
 
 The server's automatic KV layout is `fp16-all` only on the supported
