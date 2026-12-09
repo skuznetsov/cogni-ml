@@ -5308,3 +5308,72 @@ stop during calibration also returned the expected three-token prefix.
 
 The Release measurements and handoff logs are in
 `build/qwen4-mtp-auto/`.
+
+### Shared embedding work in the draft EH projection
+
+The upstream Qwen4 MTP embedding contribution is shared by all four
+hyperconnection streams. With the GGUF Q5_K EH matrix, the first eight
+blocks of each row carry the embedding and the next eight carry the
+stream hidden state. A Release prototype computed the embedding dot
+product once per token and output row. It reused each decoded hidden
+weight across the four hidden-state dot products for that token and
+skipped input concatenation.
+
+On an M2 Max, 12 matched GPU-timestamp pairs per width used the refreshed
+Unsloth EH tensor and fixed FP32 activations. The full input preparation
+and projection took 0.082/0.156 ms at draft width 1/2 on the baseline and
+0.085/0.183 ms on the candidate. The candidate won 4/12 and 0/12 pairs.
+Its largest difference against the baseline was 2.98e-7. Its largest
+difference against FP64 on sampled rows was 1.27e-7. In full Release
+runs on Crystal and prose, all 1,024 generated IDs matched the refreshed
+checkpoint's greedy reference. Startup variation made the full-run
+timings inconclusive. The isolated regression and the small absolute
+cost of EH leave the existing runtime projection in place. Metal API
+and GPU validation passed the isolated projection at both widths. The
+patch, isolated probe and logs are under `build/qwen4-native-mtp/`.
+
+### Two native proposals on the greedy trajectory
+
+`experiments/qwen4/qwen4_mtp_depth_probe.cr` rolls the same draft block
+forward a second time using its own four-stream residual before the head.
+This follows the depth-two input dependency in the T-Head SGLang
+implementation at `2265782a8ee1a22755b10cd6286080b148cd4d01`. The probe
+discards the trial attention row and verifies recovery against a run
+that makes only the first proposal. The target generates in W1
+throughout. For each fixture the probe emits 96 greedy IDs and scores
+94 starts with two future target IDs. Replay follows each width's
+accepted prefixes over those same 94 anchors.
+
+| Weights | Prompt | Neither | First only | Both | W2 outputs/round | W3 outputs/round |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Prior | Crystal 1,536 | 12 | 29 | 53 | 1.918 | 2.474 |
+| Refreshed | Crystal 1,536 | 11 | 18 | 65 | 1.880 | 2.474 |
+| Prior | Prose 92 | 33 | 41 | 20 | 1.649 | 1.918 |
+| Refreshed | Prose 92 | 36 | 25 | 33 | 1.649 | 1.958 |
+| Prior | Math 41 | 13 | 33 | 48 | 1.880 | 2.186 |
+| Refreshed | Math 41 | 15 | 12 | 67 | 1.808 | 2.474 |
+
+The first-proposal control matched all 564 IDs after trial-row
+rollback. All 576 target IDs matched the control. The 384 Crystal and
+prose target IDs also matched the frozen greedy references in
+`build/qwen4-mtp-auto/panel.jsonl`. The second draft step with rollback
+cost 2.08–2.14 ms in median wall time across these fixtures. With both
+Metal validators enabled, the 2,050-token cutoff fixture crossed the
+sparse-QSA boundary, matching all 16 greedy and 14 first-proposal IDs
+against the control. All 72 Qwen4 specs passed under the same validators.
+This replay measures agreement and proposal cost. It excludes target W3 execution,
+state transactions and draft catch-up after accepting two proposals.
+
+At 2.474 outputs per round, refreshed Crystal would need a full W3
+round under 32.2 ms to exceed the measured 76.79 tok/s fixed W2.
+Subtracting the two standalone draft steps gives about 27.9 ms
+for the W3 target and remaining overhead. Even the historical widened
+W3 target alone took 31.97 ms. W2 stays in production. Revisit depth two
+when a transactional W3 measurement meets the budget on the same
+fixtures.
+
+The six Release traces are in `build/qwen4-native-mtp/depth.jsonl`.
+The probe takes the GGUF backbone and PLE paths, a JSON object mapping
+fixture names to prompt IDs, a fixture label and an output count. The
+panel used the frozen `build/qwen4-mtp-1207/prompts.json` for Crystal
+and prose and the probe's built-in math prompt.
