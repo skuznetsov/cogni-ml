@@ -5643,3 +5643,42 @@ the W2 head saved 0.149 ms (1.869 to 1.721 ms, 12/12 paired wins,
 0.003 ms absolute median A/A variation). Every tile winner's score
 bits and ID and both final winners matched for all three input pairs.
 This result is operator-only. See `build/qwen4-q6-head/xreuse.jsonl`.
+
+### Input reuse across Q6_K MTP head rows
+
+The native draft and target verifier share the Qwen4 greedy-head
+implementation. Each SIMD group loads an input fragment once and uses it
+for six output rows, preserving each row's accumulation order. The
+shared entry point used by other models retains one row at a time.
+
+On M2 Max in Release, the deployed 417,177,600-byte vocabulary matrix
+saved 0.037 ms at W1 and 0.150 ms at W2, with 12/12 matched wins and
+median absolute A/A differences under 0.002 ms. Each tile winner's ID
+and score bits matched for three independent activations at both widths.
+In the full Crystal MTP graph, rotating four configurations across 63
+identical rounds saved a paired median of 0.165 ms of combined draft
+and target GPU time with the head change alone (48/63 rounds).
+With both Q5_K kernels held at the experimental NR2 setting, the head
+saved 0.180 ms (48/63).
+
+In a Release A/B panel on 1,536 Crystal tokens and 92 prose tokens,
+the head won 4/4 wall-clock pairs per prompt. Median steady MTP
+throughput rose from 80.53 to 81.67 tok/s on Crystal and from 71.21
+to 72.54 tok/s on prose. Including the first generation gap and its
+draft preparation, those medians were 77.04 to 78.15 and 70.63 to
+71.94 tok/s. All 128 generated IDs per run matched the respective
+greedy reference.
+The 73-example Qwen4 spec suite passed with Metal API and GPU Validation.
+
+The full-graph comparison rejected the two-output-row Q5_K GDN
+projection. It added 0.052–0.054 ms of combined GPU time per MTP round
+with either head, despite isolated gains. The combined experiment also
+lost all four Crystal greedy wall-clock pairs. The accepted Q5_K
+projection remains the packed one-output-row kernel. In the combined
+experiment, 12 full FP32 output vectors per prompt agreed bitwise, and
+MTP matched 16 greedy IDs through the sparse QSA cutoff under both Metal
+validators.
+
+Raw runs are in `build/qwen4-row-reuse/` (`head-prod.jsonl`,
+`q5-prod.jsonl`, `timeline-mtp.jsonl`, `model-headwall.jsonl`,
+`model-logits.jsonl`, `model-cutoff.jsonl`, `production-specs.log`).

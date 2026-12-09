@@ -36,7 +36,7 @@ require "./expert_projection"
         type = TensorType::Q6_K
         weights.validate!(@hidden.to_i64 // type.block_elements * type.block_bytes * @vocab, "greedy head weights")
         mixed.validate!(@hidden.to_i64 * tokens * sizeof(Float32), "greedy head inputs")
-        encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("simd_mv_q6k_top1_tiles_batch_f32", SOURCE))
+        encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen4_q6k_top1_tiles_batch_f32", SOURCE))
         encoder.set_buffer(weights.buffer, 0, offset: weights.offset)
         encoder.set_buffer(mixed.buffer, 1, offset: mixed.offset)
         encoder.set_buffer(@tile_values, 2, ML::Metal::BufferAccess::Write)
