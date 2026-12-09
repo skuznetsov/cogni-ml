@@ -488,9 +488,9 @@ module ML::GGUF
         project(encoder, layer.router, input, logits, rows, decode_block: decode_block)
         encode_route(encoder, logits, bias || logits, bias != nil, ids, routing_weights,
           config.n_expert, config.n_expert_used, rows, config.expert_scale)
-        # On four-row Mini fast blocks the extra bucket pass and grouped
-        # dispatch cost more than reloading repeated IQ4_NL or Q8_0 experts.
-        direct_decode = @fast_prefill && rows == MAX_DECODE_BLOCK_ROWS &&
+        # On two- and four-row Mini fast blocks, direct projections cost
+        # less than bucketing routes and dispatching grouped projections.
+        direct_decode = @fast_prefill && (rows == 2 || rows == MAX_DECODE_BLOCK_ROWS) &&
                         {layer.gate_up.type, layer.down.type}.all? { |type| type.iq4_nl? || type.q8_0? }
         grouped_decode = decode_block && config.n_expert <= 256 && !direct_decode
         grouping = if grouped_decode || grouped_experts?(rows, config.n_expert)

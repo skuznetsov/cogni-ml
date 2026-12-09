@@ -651,6 +651,35 @@ All 65 token IDs matched for both prompts. Full FP32 logits on the
 Metal API and GPU validation. The resident math specs also check bank
 writes, weighted RMS, and raw controller mixtures.
 
+### Direct MoE for two-row verification
+
+Fast resident blocks use the existing direct expert projections for two
+rows when both projections use IQ4_NL or Q8_0, as they do for four rows.
+This uses the ordered route IDs directly and skips the route buckets.
+
+In a same-binary Release A/B with the IQ4_NL checkpoint, fixed three
+passes, and FP16 KV, the verifier received the known greedy continuation.
+The timing covers 32 fully accepted pairs per run, with stage timing
+disabled.
+
+| Prompt | Grouped (ms/pair) | Direct (ms/pair) | Scalar (ms/token) | Paired wins |
+| --- | ---: | ---: | ---: | ---: |
+| 2,048 Crystal code | 56.008 | 46.497 | 26.072 | 4/4 |
+| 305 prose | 52.454 | 43.894 | 24.659 | 4/4 |
+
+The two paths returned the same 65 IDs on both prompts. With a free
+draft, the measured verifier needs about 78% acceptance to break even with
+scalar decode. The generation policy retains its existing width and
+fallback rules.
+
+Under Metal API and GPU validation, the previous and direct MoE paths
+matched bitwise for full FP32 logits and live KV and convolution history
+on both prompts. The comparison covered 16 advances for each of full
+acceptance, forced rejection, mixed acceptance and rejection, scalar
+decode, and EOS in the verifier. Rejection and EOS retained the same
+history as scalar decode. The 48 resident math, linear, and attention
+specs passed, including an exact two-row check for both expert formats.
+
 ## Fixed-depth Metal execution contract
 
 Scalar decode submits one Metal command buffer per token. Prefill evaluates a

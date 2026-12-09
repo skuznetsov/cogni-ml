@@ -716,6 +716,7 @@ require "../src/ml/gguf/inkling2_engine"
       linear_indirect = ML::GGUF::Inkling2ResidentLinear.new(gguf, prefill_indirect_dispatch: true)
       linear_m32 = ML::GGUF::Inkling2ResidentLinear.new(gguf, prefill_expert_tile_routes: 32_i32)
       linear_m64 = ML::GGUF::Inkling2ResidentLinear.new(gguf, prefill_expert_tile_routes: 64_i32)
+      linear_fast = ML::GGUF::Inkling2ResidentLinear.new(gguf, fast_prefill: true)
       scratch = ML::GGUF::Inkling2ResidentScratch.new
       scratch_indirect = ML::GGUF::Inkling2ResidentScratch.new
       scratch_m32 = ML::GGUF::Inkling2ResidentScratch.new
@@ -854,7 +855,16 @@ require "../src/ml/gguf/inkling2_engine"
           end
         end
         decode_moe_view = Inkling2LinearSpecSupport.float_view(decode_moe_input, buffers)
-        decode_moe_cases = {layer, iq4_layer}.zip({bias_view, iq4_bias_view}).map do |weights, bias|
+        decode_weights = {layer, iq4_layer}.zip({bias_view, iq4_bias_view})
+        direct_pair_cases = decode_weights.map do |weights, bias|
+          direct = linear_fast.moe(encoder, scratch, weights, config, decode_moe_view, bias, 2_i32, decode_block: true)
+          readback = Inkling2LinearSpecSupport.float_view(Array(Float32).new(2 * 32, 0_f32), buffers)
+          ML::GGUF::Inkling2ResidentMath.copy(encoder, direct, readback, 2 * 32)
+          readback
+        end
+        ML::Metal::PipelineCache.resident_linear_spec_contains?("inkling2_resident_moe_group_routes").should be_false
+
+        decode_moe_cases = decode_weights.map do |weights, bias|
           rowwise = linear.moe(encoder, scratch, weights, config, decode_moe_view, bias, 4_i32)
           rowwise_readback = Inkling2LinearSpecSupport.float_view(Array(Float32).new(4 * 32, 0_f32), buffers)
           ML::GGUF::Inkling2ResidentMath.copy(encoder, rowwise, rowwise_readback, 4 * 32)
@@ -1002,8 +1012,9 @@ require "../src/ml/gguf/inkling2_engine"
         Inkling2LinearSpecSupport.read(iq4_readback, 96_i32).zip(expected_iq4).each do |actual, expected|
           actual.should be_close(expected, 2e-2_f32)
         end
-        decode_moe_cases.each do |rowwise_readback, grouped_readback, grouped_m32_readback, grouped_indirect_readback|
+        decode_moe_cases.each_with_index do |(rowwise_readback, grouped_readback, grouped_m32_readback, grouped_indirect_readback), index|
           expected = Inkling2LinearSpecSupport.float_bits(Inkling2LinearSpecSupport.read(rowwise_readback, 4 * 32))
+          Inkling2LinearSpecSupport.float_bits(Inkling2LinearSpecSupport.read(direct_pair_cases[index], 2 * 32)).should eq(expected[0, 2 * 32])
           {grouped_readback, grouped_m32_readback, grouped_indirect_readback}.each do |readback|
             Inkling2LinearSpecSupport.float_bits(Inkling2LinearSpecSupport.read(readback, 4 * 32)).should eq(expected)
           end
@@ -1043,6 +1054,7 @@ require "../src/ml/gguf/inkling2_engine"
         linear_indirect.close
         linear_m32.close
         linear_m64.close
+        linear_fast.close
         gguf.close
         File.delete(fixture.path) if File.exists?(fixture.path)
       end
