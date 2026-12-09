@@ -781,6 +781,37 @@ and prose prompts at W2, W3, and W4. All six runs matched the 65 target IDs.
 The 49 resident math, linear, and attention specs passed under both
 validators, including the odd output width and partial input block.
 
+### Ordered value loading in DSpark attention
+
+The draft attention value reduction walks the chronological context as
+two contiguous ring spans at most, followed by the draft block. Loading
+four values before the dependent additions exposes independent memory
+reads and preserves the original FP32 sum order. The scalar tail of each
+span skips loads beyond that span. The kernel uses the same buffers and
+threadgroup grid.
+
+On M2 Max, an isolated safe-math comparison at position 2,050 reduced
+eight-query-row attention from 0.336 to 0.202 ms and one-query-row
+attention from 0.237 to 0.093 ms. All outputs matched bitwise at positions
+0, 305, 1,023, and 2,050, including the wrapped context.
+
+In four warmed same-process Release pairs with three fixed passes and
+FP16 target K/V, forced W2 on 2,048 Crystal tokens rose from 38.62 to
+39.26 tok/s, winning all four pairs. The median per-run mean draft time
+after the first round fell from 5.96 to 5.18 ms. Scalar greedy ranged
+from 38.06 to 39.03 tok/s across five anchors in that panel. On 305 prose
+tokens, the steady draft fell from 5.09 to 4.82 ms and forced W2 rose
+from 28.49 to 28.72 tok/s (three of four pairs). Scalar greedy measured
+41.08 to 41.17 tok/s. Each arm reproduced all 65 target IDs on both
+prompts. Each code run accepted 27 of 34 proposals and each prose run
+accepted 10 of 51.
+
+With Metal API and GPU validation, all 70 candidate-state comparisons
+across W2, W3, and W4 were bitwise identical. Each width reproduced the
+25 target IDs on both prompts. The Crystal prompt exercised the wrapped
+context and the prose prompt exercised the short context. All 49 resident
+math, linear, and attention specs passed with both validators enabled.
+
 ## Fixed-depth Metal execution contract
 
 Scalar decode submits one Metal command buffer per token. Prefill evaluates a

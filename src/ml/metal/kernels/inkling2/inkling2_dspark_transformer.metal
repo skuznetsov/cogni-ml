@@ -319,17 +319,36 @@ kernel void inkling2_dspark_block_attention(
     const size_t output_offset = ((size_t)query_row * INKLING2_DSPARK_Q_HEADS + query_head) * INKLING2_DSPARK_HEAD_DIM;
     for (uint dim = tid; dim < INKLING2_DSPARK_HEAD_DIM; dim += INKLING2_DSPARK_THREADS) {
         float value = 0.0f;
-        for (uint key_index = 0; key_index < key_count; ++key_index) {
-            const device float* value_vector;
-            if (key_index < context_count) {
-                const uint absolute_key = context_start + key_index;
-                const uint slot = absolute_key & (INKLING2_DSPARK_RING - 1);
-                value_vector = context_value + ((size_t)slot * INKLING2_DSPARK_KV_HEADS + kv_head) * INKLING2_DSPARK_HEAD_DIM;
-            } else {
-                const uint block_row = key_index - context_count;
-                value_vector = block_value + ((size_t)block_row * INKLING2_DSPARK_KV_HEADS + kv_head) * INKLING2_DSPARK_HEAD_DIM;
+        // Visit the chronological context as at most two contiguous ring
+        // spans, then the draft block. Issue four loads before the dependent
+        // additions while preserving the original FP32 accumulation order.
+        const uint first_slot = context_start & (INKLING2_DSPARK_RING - 1);
+        const uint first_count = min(context_count, INKLING2_DSPARK_RING - first_slot);
+        const size_t stride = INKLING2_DSPARK_KV_HEADS * INKLING2_DSPARK_HEAD_DIM;
+        const size_t channel = kv_head * INKLING2_DSPARK_HEAD_DIM + dim;
+        const device float* inputs[3] = {
+            context_value + first_slot * stride + channel,
+            context_value + channel,
+            block_value + channel
+        };
+        const uint counts[3] = {first_count, context_count - first_count, INKLING2_DSPARK_BLOCK};
+        uint score_index = 0;
+        #pragma unroll
+        for (uint segment = 0; segment < 3; ++segment) {
+            const uint count = counts[segment];
+            const device float* source = inputs[segment];
+            uint local = 0;
+            for (; local + 4 <= count; local += 4) {
+                float loaded[4];
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i) loaded[i] = source[(local + i) * stride];
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i) value += scores[score_index + local + i] * loaded[i];
             }
-            value += scores[key_index] * value_vector[dim];
+            for (; local < count; ++local) {
+                value += scores[score_index + local] * source[local * stride];
+            }
+            score_index += count;
         }
         output[output_offset + dim] = value;
     }
