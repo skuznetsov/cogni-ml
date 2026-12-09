@@ -60,17 +60,22 @@ kernel void qwen4_q5k_expert_projection(
         device const uchar* qh = weights + block_offset + 16ul;
         device const uchar* qs = weights + block_offset + 48ul;
 
-        for (uint element = uint(lane); element < 256u; element += 32u) {
-            const uint half_group = element & 63u;
-            const uint sub_block = (element / 64u) * 2u + uint(half_group >= 32u);
-            const uint packed_lane = element & 31u;
-            const uchar2 scale_min = qwen4_q5k_scale_min(sub_block, scales);
-            const uchar packed = qs[(sub_block / 2u) * 32u + packed_lane];
-            const uint low = (sub_block & 1u) == 0u ? uint(packed & 0x0fu) : uint(packed >> 4u);
-            const uint high = (uint(qh[packed_lane]) & (1u << sub_block)) == 0u ? 0u : 16u;
-            const float weight = d * float(scale_min.x) * float(low + high) - dmin * float(scale_min.y);
-            const ulong input_index = input_row_base + ulong(block) * 256ul + ulong(element);
-            partial += input[input_index] * weight;
+        // Adjacent sub-blocks share one byte of low bits. Each lane owns all eight high bits.
+        const uint high_bits = qh[lane];
+        const ulong input_block = input_row_base + ulong(block) * 256ul + lane;
+        #pragma clang loop unroll(full)
+        for (uint pair = 0; pair < 4; ++pair) {
+            const uint packed = qs[pair * 32u + lane];
+            const uint even = pair * 2u;
+            const uint odd = even + 1u;
+            const uchar2 even_scale = qwen4_q5k_scale_min(even, scales);
+            const uchar2 odd_scale = qwen4_q5k_scale_min(odd, scales);
+            const uint even_code = (packed & 0x0fu) + (((high_bits >> even) & 1u) << 4u);
+            const uint odd_code = (packed >> 4u) + (((high_bits >> odd) & 1u) << 4u);
+            const float even_weight = d * float(even_scale.x) * float(even_code) - dmin * float(even_scale.y);
+            const float odd_weight = d * float(odd_scale.x) * float(odd_code) - dmin * float(odd_scale.y);
+            partial += input[input_block + even * 32u] * even_weight;
+            partial += input[input_block + odd * 32u] * odd_weight;
         }
     }
 

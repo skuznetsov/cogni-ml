@@ -5483,3 +5483,40 @@ expert, plus its original randomized blocks. A/B also matched
 hashes of 12 full FP32 logit vectors per prompt in greedy mode,
 and all 16 continuation IDs on a 2,050-token prompt that crossed the
 sparse QSA cutoff in fixed MTP mode.
+
+## Reuse the packed bytes of adjacent Q5_K sub-blocks
+
+The routed expert kernel reads the high-bit byte once per lane and
+reuses each low-bit byte for its two adjacent sub-blocks. The lane
+still visits the same input elements in the same order. Each weight
+uses the original FP32 scale and minimum expression, and the SIMD
+reduction is unchanged. The dispatch shape and buffer layout stay
+unchanged.
+
+The isolated Release probe used the actual refreshed blk.40 Q5_K
+expert tensors. Gate and up project 2,048 to 512 and down projects
+512 to 2,048. Each step routes one token to eight experts, with
+non-overlapping expert sets on adjacent steps. Each timing samples
+32 steps. The three projections together took 197.52 → 145.38 µs
+per step, a 1.355× median paired speedup with 12/12 wins. The A/A
+median absolute difference was 0.23%. A two-output-row variant with
+the same byte reuse took 145.64 µs in its own panel and adds no clear
+gain. A control that omitted the input loads took 123.93 µs and
+changed the arithmetic, so it serves only as a timing comparison.
+The exact variants each matched all 786,432 Release outputs and
+294,912 outputs under Metal API and GPU validation bitwise,
+including the invalid-route NaN case.
+
+The full Release smoke test used fixed MTP, FP16 KV and a same-binary
+`ABBA` switch with 64 outputs per run. All four pairs won, with
+paired changes of +0.36% and +1.67% on Crystal and +1.31% and +1.02%
+on prose. All generated IDs matched the corresponding greedy
+control. This short panel can catch a regression and its size
+cannot isolate a roughly 52 µs saving in a full MTP round. Raw
+results are under `build/qwen4-draft-q5/`.
+
+All 72 Qwen4 specs passed under Metal API and GPU validation. On the
+2,050-token cutoff prompt, greedy and both MTP arms produced the same
+16 continuation IDs through position 2,065 under the same validators.
+An independent integer check matched every lane mapping and all
+524,288 packed-byte and high-bit combinations.
