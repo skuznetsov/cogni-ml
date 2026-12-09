@@ -5709,3 +5709,34 @@ QSA cutoff.
 See `build/qwen4-row-reuse/strict-simd.jsonl`, `strict-simd-validated.jsonl`,
 `strict-model-greedy.jsonl`, `production-cutoff.jsonl` and
 `production-specs.log`.
+
+### Reuse the batched QSA pool kernel during W1 decode
+
+W1 now closes a QSA index pool with the same kernel as wider batches.
+The dispatch reads the newest projected key and the preceding raw keys
+from the tail ring before cache preparation can overwrite the ring.
+The pool mean, FP32 RMS accumulation, and RoPE position are preserved.
+This removes one dispatch per QSA layer on every fourth decode step and
+removes the intermediate pool-mean workspace.
+
+On M2 Max, ten isolated old mean and norm/RoPE sequences took 330 us,
+compared with 116 us for the batched kernel (median saving of 214 us,
+28/28 paired wins). The Release Crystal runs used 1,536- and
+1,537-token prompts to shift the closing phase. Across eight comparisons,
+the median GPU cost of closing a pool above the two neighboring
+non-closing steps fell by 169–339 us. The four separate whole-run
+wall-clock pairs split 2/4, so the improvement is established at the
+GPU stage and the change in total tok/s is within run-to-run variation.
+Every run preserved all 128 continuation IDs against its reference.
+
+An isolated parity test compared pooled keys and attention outputs
+bitwise after ring wrap and after rejecting and replaying a pool-closing
+row. It covered FP32 and FP16 KV with per-row and batched sparse routes
+under Metal API and GPU validation. At the dense-to-sparse QSA cutoff,
+the A/B probe matched all 16 sets of FP32 logits bitwise, and the final
+Release build matched all 16 greedy and MTP IDs against the baseline.
+All 73 Qwen4 specs passed with both Metal validators enabled.
+
+See `build/qwen4-w1-pool/summary.log`, `code-1536.jsonl`,
+`code-1537.jsonl`, `isolated.log`, `parity.log`, `cutoff-logits.jsonl`,
+`production-cutoff.jsonl`, and `production-specs.log`.

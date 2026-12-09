@@ -254,60 +254,9 @@ kernel void qwen4_qsa_prepare_parallel(
   }
 }
 
-kernel void qwen4_qsa_pool_mean(
-    device const float *raw_index_tail [[buffer(0)]],
-    device float *mean_key [[buffer(1)]],
-    constant uint &first_slot [[buffer(2)]],
-    constant uint &index_head_dim [[buffer(3)]],
-    constant uint &compress_ratio [[buffer(4)]],
-    constant uint &index_tail_slots [[buffer(5)]],
-    uint dim [[thread_position_in_grid]]) {
-  if (dim >= index_head_dim) return;
-  float sum = 0.0f;
-  for (uint member = 0; member < compress_ratio; ++member) {
-    uint slot = (first_slot + member) % index_tail_slots;
-    sum += raw_index_tail[slot * index_head_dim + dim];
-  }
-  mean_key[dim] = sum / float(compress_ratio);
-}
-
-kernel void qwen4_qsa_pool_norm_rope(
-    device const float *mean_key [[buffer(0)]],
-    device const float *index_k_norm [[buffer(1)]],
-    device float *pooled_keys [[buffer(2)]],
-    constant uint &index_head_dim [[buffer(3)]],
-    constant uint &rope_dim [[buffer(4)]],
-    constant uint &position [[buffer(5)]],
-    constant float &rope_base [[buffer(6)]],
-    constant float &rms_epsilon [[buffer(7)]],
-    uint id [[thread_position_in_grid]]) {
-  if (id != 0) return;
-  float sum_squares = 0.0f;
-  for (uint dim = 0; dim < index_head_dim; ++dim) {
-    float value = mean_key[dim];
-    sum_squares += value * value;
-  }
-  float inverse_rms = rsqrt(sum_squares / float(index_head_dim) + rms_epsilon);
-  uint rope_half = rope_dim / 2;
-  for (uint dim = 0; dim < index_head_dim; ++dim) {
-    if (dim < rope_half) {
-      uint other = dim + rope_half;
-      float x0 = mean_key[dim] * inverse_rms * index_k_norm[dim];
-      float x1 = mean_key[other] * inverse_rms * index_k_norm[other];
-      float theta = float(position) * qwen4_qsa_rope_frequency(dim, rope_dim, rope_base);
-      float cosine = cos(theta);
-      float sine = sin(theta);
-      pooled_keys[dim] = x0 * cosine - x1 * sine;
-      pooled_keys[other] = x0 * sine + x1 * cosine;
-    } else if (dim >= rope_dim) {
-      pooled_keys[dim] = mean_key[dim] * inverse_rms * index_k_norm[dim];
-    }
-  }
-}
-
 // One threadgroup handles each newly completed pool. Mean components and
-// output pairs are lane-parallel; lane zero keeps the RMS sum in the same
-// serial float order as qwen4_qsa_pool_norm_rope.
+// output pairs are lane-parallel; lane zero accumulates the RMS sum
+// in dimension order to preserve FP32 results.
 kernel void qwen4_qsa_pool_batch(
     device const float *raw_index_tail [[buffer(0)]],
     device const float *index_k_norm [[buffer(1)]],

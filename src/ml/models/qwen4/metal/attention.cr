@@ -77,7 +77,6 @@ require "../../../core/buffer"
         gate : Int64,
         index_query : Int64,
         context : Int64,
-        pool_mean : Int64,
         scores : Int64,
         ranked_pools : Int64,
         selected_tokens : Int64,
@@ -416,17 +415,13 @@ require "../../../core/buffer"
         end
         first_pool = @count // @config.compress_ratio
         pool_count = next_count // @config.compress_ratio - first_pool
-        if rows > 1 && pool_count > 0
+        if pool_count > 0
           # Finish pools directly from the projected batch and old tail before
           # prepare overwrites the tail with the newest rows.
           encode_pools_batch(encoder, views[:raw_index_key], index_k_norm, first_pool, pool_count, position)
         end
         encode_prepare(encoder, views, q_norm, k_norm, index_q_norm, position, rows, prepare_index_query,
           prepare_query: prepare_query)
-        if rows == 1 && pool_count > 0
-          first_slot = first_pool * @config.compress_ratio
-          encode_pool(encoder, views, index_k_norm, first_pool, first_slot, @positions[first_slot])
-        end
         @raw_index_history_floor = Math.max(@raw_index_history_floor, next_count - @raw_index_tail_slots)
       end
 
@@ -493,7 +488,6 @@ require "../../../core/buffer"
         sparse_rows = batched_sparse? ? Math.min(tokens, SPARSE_TILE_ROWS) : 1
         index_query, offset = workspace_slot(offset, @index_width, "index query", sparse_rows)
         context, offset = workspace_slot(offset, @q_width, "attention context", tokens)
-        pool_mean, offset = workspace_slot(offset, @config.index_head_dim, "pooled index mean")
         scores, offset = workspace_slot(offset, @pool_capacity, "pool scores", sparse_rows)
         ranked_pools, offset = workspace_slot(offset, batched_sparse? ? 0 : @pool_capacity, "pool ranks")
         sparse_context = batched_sparse? ? sparse_context_rows(tokens) : 1
@@ -513,7 +507,7 @@ require "../../../core/buffer"
                        end
         offset = checked_add(offset, {split_bytes, packed_bytes, sparse_bytes}.max, "Qwen4 attention workspace")
         WorkspaceLayout.new(q_and_gate, raw_key, raw_value, raw_index_query, raw_index_key,
-          query, gate, index_query, context, pool_mean, scores, ranked_pools, selected_tokens, dense_scratch, offset)
+          query, gate, index_query, context, scores, ranked_pools, selected_tokens, dense_scratch, offset)
       end
 
       private def workspace_slot(offset : Int64, elements : Int32, label : String, tokens : Int32 = 1) : {Int64, Int64}
@@ -523,7 +517,7 @@ require "../../../core/buffer"
 
       private def workspace_views(workspace : View, layout : WorkspaceLayout) : NamedTuple(
         q_and_gate: View, raw_key: View, raw_value: View, raw_index_query: View, raw_index_key: View,
-        query: View, gate: View, index_query: View, context: View, pool_mean: View, scores: View,
+        query: View, gate: View, index_query: View, context: View, scores: View,
         ranked_pools: View, selected_tokens: View,
       )
         {
@@ -536,7 +530,6 @@ require "../../../core/buffer"
           gate: View.new(workspace.buffer, workspace.offset + layout.gate),
           index_query: View.new(workspace.buffer, workspace.offset + layout.index_query),
           context: View.new(workspace.buffer, workspace.offset + layout.context),
-          pool_mean: View.new(workspace.buffer, workspace.offset + layout.pool_mean),
           scores: View.new(workspace.buffer, workspace.offset + layout.scores),
           ranked_pools: View.new(workspace.buffer, workspace.offset + layout.ranked_pools),
           selected_tokens: View.new(workspace.buffer, workspace.offset + layout.selected_tokens),
@@ -635,36 +628,6 @@ require "../../../core/buffer"
            prepare.max_total_threads_per_threadgroup >= PREPARE_SIMD_WIDTH
           prepare
         end
-      end
-
-      private def encode_pool(
-        encoder : ML::Metal::ComputeEncoder,
-        views,
-        index_k_norm : View,
-        pool_index : Int32,
-        first_slot : Int32,
-        first_position : Int32,
-      ) : Nil
-        encoder.set_pipeline(pipeline("qwen4_qsa_pool_mean"))
-        encoder.set_buffer(@cache, 0, offset: @raw_index_tail_offset)
-        encoder.set_buffer(views[:pool_mean].buffer, 1, ML::Metal::BufferAccess::Write, offset: views[:pool_mean].offset)
-        encoder.set_value((first_slot % @raw_index_tail_slots).to_u32, 2)
-        encoder.set_value(@config.index_head_dim.to_u32, 3)
-        encoder.set_value(@config.compress_ratio.to_u32, 4)
-        encoder.set_value(@raw_index_tail_slots.to_u32, 5)
-        encoder.dispatch_1d(@config.index_head_dim, SCALAR_THREADS)
-
-        pooled_offset = @pooled_key_offset + pool_index.to_i64 * @config.index_head_dim * sizeof(Float32)
-        encoder.set_pipeline(pipeline("qwen4_qsa_pool_norm_rope"))
-        encoder.set_buffer(views[:pool_mean].buffer, 0, offset: views[:pool_mean].offset)
-        encoder.set_buffer(index_k_norm.buffer, 1, offset: index_k_norm.offset)
-        encoder.set_buffer(@cache, 2, ML::Metal::BufferAccess::Write, offset: pooled_offset)
-        encoder.set_value(@config.index_head_dim.to_u32, 3)
-        encoder.set_value(@config.rope_dim.to_u32, 4)
-        encoder.set_value(first_position.to_u32, 5)
-        encoder.set_value(@config.rope_freq_base, 6)
-        encoder.set_value(@config.rms_eps, 7)
-        encoder.dispatch_1d(1, 1)
       end
 
       private def encode_pools_batch(encoder : ML::Metal::ComputeEncoder, raw_index_key : View, index_k_norm : View,
