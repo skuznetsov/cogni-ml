@@ -40187,3 +40187,20 @@ Refresh after source/toolchain/device/model/workload changes.
   `/opt/mldata_ssd/cogni-ml/inkling-2-mini/p4-single-copy-20261203.ycjZhyA7/REPORT.md`.
   Refresh after changes to the model, selector, packed layout, suffix reader,
   or Metal backend. Sparse quality evidence applies to the replayed tasks.
+
+## Inkling 2 IQ4_NL expert decode on M2 Max
+
+- At `fdffdc76`, an isolated gate/up and down probe used eight selected
+  experts, 2,304 input channels, 1,152 intermediate channels, and a rotating
+  286.65 MB synthetic weight set. The two production kernels took
+  140.16 µs per step. Two serial streaming dispatches over the same byte
+  counts took 104.83 µs. The gap includes mapping, decode and arithmetic.
+- Packed loads and 128-thread groups were flat. A timing-only linear LUT
+  reached 131.45 µs. The exact register and SIMD-shuffle LUTs were slower.
+  Splitting scale and code planes preserved gate and down bits across all
+  eight expert sets under both Metal validators (140.16 to 136.49 µs,
+  16 of 16 pairs). This isolated result did not warrant adding a resident
+  weight format. No end-to-end gain was measured for the split planes.
+- Sources and paired timings are in `build/inkling-tg-next/moe-stream/` in
+  the Inkling worktree. Revisit after a change in expert geometry, device,
+  compiler, or physical layout with a larger paired microbenchmark gain.
