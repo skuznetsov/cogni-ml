@@ -5252,3 +5252,59 @@ CLI matched all 12 generated IDs per prompt against both validated A/B
 arms, including the first token.
 
 Logs and the A/B harness are in `build/qwen4-short-gpu-greedy.cDhwvSwZ/`.
+
+### Select native MTP by measured decode cost
+
+`qwen4-generate --mtp=auto` uses the native one-block draft on eligible
+resident Metal graphs with a request budget of at least 32 output tokens.
+Smaller requests and runs with session persistence use the greedy path
+without draft seeding. Bare `--mtp` continues to select fixed W2
+verification.
+
+Auto times three W1 steps against the current prompt and uses their
+median as its reference. The draft consumes each corresponding prefix
+row without scoring. During W2, the comparison uses round wall time
+divided by actual output count, excluding the output callback. Two
+consecutive eight-round windows more than 5% slower per output than W1
+trigger a one-way switch after committing the verified prefix. Draft
+seeding and calibration still cost time on requests that start probing.
+
+The old and refreshed Unsloth GGUF shards carry the same single-draft
+metadata. With `--trace`, the CLI reports the route and a fingerprint
+of the first 4 KiB of the draft's EH projection. The fingerprint
+distinguishes these weight samples for diagnostics. Runtime selection
+uses the measured cost. No filename or fingerprint is required for a
+checkpoint to qualify.
+
+The reference stays fixed for the request. Changes in context length or
+GPU performance can affect the comparison, and a later increase in
+draft acceptance cannot re-enable MTP after a switch.
+
+Release checks on the M2 Max used the same 1,536-token Crystal and
+92-token prose fixtures with 128 generated tokens. The two MTP modes
+were interleaved in A/B/B/A order, reversed for the refreshed shard.
+Generation speed after the first token, in tokens/s:
+
+| Unsloth weights | Prompt | Greedy | Fixed MTP | Auto |
+| --- | --- | ---: | ---: | ---: |
+| Prior | Crystal | 55.56 | 80.56 | 79.58 |
+| Refreshed | Crystal | 58.17 | 76.79 | 76.40 |
+| Prior | Prose | 54.22 | 65.88 | 70.44 |
+| Refreshed | Prose | 59.45 | 67.84 | 67.34 |
+
+The table uses a single greedy reference and the median of two runs
+per MTP mode. All 2,048 generated IDs across fixed and auto runs
+matched the corresponding greedy reference. Auto kept W2 on the
+128-token runs. The eight-token runs matched greedy without preparing a
+draft. This panel checks policy behavior and parity on these fixtures.
+The short series and single greedy reference limit conclusions about
+the speed difference between weight revisions.
+
+With Metal API and GPU validation enabled, a test harness injected
+one wrong proposal and one correct proposal in separate runs near the
+sparse-QSA boundary. It forced the handoff to W1 at positions 2,054
+and 2,055, respectively. Each run matched all 48 greedy IDs. An early
+stop during calibration also returned the expected three-token prefix.
+
+The Release measurements and handoff logs are in
+`build/qwen4-mtp-auto/`.
