@@ -406,23 +406,25 @@ Q8_0 output head. The target still verifies every proposed token against the
 full vocabulary. Draft acceptance and generation speed depend on the ranking
 and prompt. The full draft head remains the default.
 
-For repetitive greedy completions, set `INKLING2_DSPARK_HISTORY=1` to try
-a four-row history block before running the neural draft. Two earlier
-occurrences of a six- to eight-token suffix must agree on all three next
-tokens. The lookup uses up to 4,096 prompt tokens and the generated
-continuation. The same full target verifier commits the accepted prefix.
-A history block that commits fewer than three rows disables history
-proposals for the rest of the completion. The neural controller keeps
-its own width and debt policy. This option can be used with either
-draft vocabulary mode.
+During greedy DSpark decoding, the history path can propose a four-row
+block before running the neural draft. Two earlier occurrences of a six- to
+eight-token suffix must agree on all three next tokens. The lookup uses up to
+4,096 prompt tokens and the generated continuation. The same full target
+verifier commits the accepted prefix. A history block that commits fewer than
+three rows disables history proposals for the rest of the completion. The
+neural controller keeps its own width and debt policy. History works with
+either draft vocabulary mode. Set `INKLING2_DSPARK_HISTORY=0` to disable it
+for diagnostics.
 
-On an M2 Max warm-cache test of a repetitive sensor-log completion, the
-history path raised median decode throughput from 43.65 to 50.71 tok/s with
-the full draft head and from 46.01 to 53.22 tok/s with the ranked head. All
-four measured pairs improved in each mode with identical 129-token
-continuations. Metal API and GPU validation also covered repeated requests
-with prefix reuse, draft window rollover, and a partial history acceptance on
-a 2,048-token Crystal prompt.
+On a warm M2 Max in Release mode with the full draft head, the default
+history path raised median decode throughput from 44.75 to 52.72 tok/s on a
+repetitive sensor log, improving all four pairs. Python, prose, and a
+2,048-token Crystal prompt had median changes within 1.6%. Each run matched
+all 129 greedy token IDs, including the Crystal case that committed two
+rows and retired history proposals. A separate test with the ranked draft
+head raised sensor-log throughput from 46.01 to 53.22 tok/s. Metal API and
+GPU validation covered repeated requests with prefix reuse and draft
+window rollover.
 
 Four-row verification with an even channel count shares the attention
 output projection's input loads across two channels per SIMD group. The

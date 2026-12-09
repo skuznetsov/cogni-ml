@@ -36,9 +36,7 @@ module ML::GGUF
         raise ArgumentError.new("Inkling 2 depth speculation was not enabled") unless engine.depth_speculation?
       end
       history = NgramDraft::IndexedHistory.new(prefix, max_ngram: 8, min_ngram: 6) if ngram && limit > 4
-      if dspark && limit >= MIN_DSPARK_COMPLETION && ENV["INKLING2_DSPARK_HISTORY"]? == "1"
-        draft_history = NgramDraft::IndexedHistory.new(prefix.last(DSPARK_HISTORY_PREFIX), max_ngram: 8, min_ngram: 6)
-      end
+      draft_history = nil.as(NgramDraft::IndexedHistory?)
       ids = [] of Int32
       blocks = 0
       accepted_rows = 0
@@ -66,8 +64,13 @@ module ML::GGUF
         end
 
         if dspark
-          draft_history.try(&.append(pending))
           available = Math.min(limit - ids.size, engine.max_seq - engine.position)
+          # Defer building the index until after the first token is emitted.
+          if ids.size == 1 && limit >= MIN_DSPARK_COMPLETION && available >= 4 &&
+             ENV.fetch("INKLING2_DSPARK_HISTORY", "1") == "1"
+            draft_history = NgramDraft::IndexedHistory.new(prefix.last(DSPARK_HISTORY_PREFIX), max_ngram: 8, min_ngram: 6)
+          end
+          draft_history.try(&.append(pending))
           if available >= 2 && dspark_scalar_steps < DSPARK_SCALAR_STEPS
             # The first scalar step can absorb the prompt and warm pipelines.
             # Time the next step as the local cost of advancing one row.
