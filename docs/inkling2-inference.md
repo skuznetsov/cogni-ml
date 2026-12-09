@@ -841,6 +841,30 @@ scalar was faster. The Crystal suffix comes from the 2,048-token prompt.
 Metal API and GPU validation passed 44 request boundary checks and 51
 specs, including cached-prefix recovery across a ring wrap.
 
+### Fused depth mix for four verifier rows
+
+Four-row decode blocks reuse the narrow depth-mix kernels for the attention
+and FFN inputs, controller features, and output normalization. Each row keeps
+its own bank slots and feature offsets. The dispatch gate covers full
+four-row decode blocks, including the target path used by DSpark and n-gram
+verification.
+
+Same-binary Release A/B measurements on M2 Max used three fixed passes,
+FP16 K/V, and forced four-row DSpark. After warming both arms, each prompt
+ran four alternating pairs. The timer covers 128 generation advances after
+prefill, and all runs reproduced the same 129 scalar greedy IDs.
+
+| Prompt | Prompt tokens | Separate depth mix (tok/s) | Fused depth mix (tok/s) | Pairs won |
+| --- | ---: | ---: | ---: | ---: |
+| Crystal suffix | 224 | 43.46 | 45.02 | 4/4 |
+| Python | 107 | 49.55 | 50.84 | 4/4 |
+
+Under Metal API and GPU validation, crafted blocks compared full logits and
+live KV and convolution state between the paths. They exercised all four
+committed lengths and an EOS in the third row, then checked the next scalar
+step. These results apply to warmed, forced W4 generation. The adaptive
+policy may spend most of a response at W2.
+
 ## Fixed-depth Metal execution contract
 
 Scalar decode submits one Metal command buffer per token. Prefill evaluates a

@@ -1191,7 +1191,7 @@ module ML::GGUF
     # Override in a same-binary comparison with the independent reductions.
     private def decode_fused_depth_mix?(tile : Tile) : Bool
       {% if flag?(:aarch64) %}
-        (tile.rows == 1 || (tile.decode_block? && tile.rows == 2)) &&
+        (tile.rows == 1 || (tile.decode_block? && (tile.rows == 2 || tile.rows == 4))) &&
           MathOps.depth_mix_rms_supported?(tile.width, @block_slots)
       {% else %}
         false

@@ -169,7 +169,7 @@ require "./scratch"
       width : Int32, unit_eps : Float32, output_eps : Float32, *, save_to_bank : Bool = false, rows : Int32 = 1,
     ) : Nil
       validate_view_extent!(weights, width, "Depth mix RMS weights")
-      raise ArgumentError.new("Inkling 2 narrow depth mix requires one or two rows") unless 1 <= rows <= 2
+      raise ArgumentError.new("Inkling 2 narrow depth mix requires one to four rows") unless 1 <= rows <= 4
       validate_view_extent!(output, triplet_elements(width, rows), "Depth mix RMS output")
       bind_narrow_depth_mix(encoder, "inkling2_resident_depth_mix_rms", "inkling2_resident_depth_mix_rms_register",
         input, bank, query, width, count, 1, save_to_bank, rows)
@@ -191,7 +191,7 @@ require "./scratch"
       output : Inkling2View, width : Int32, unit_eps : Float32, output_eps : Float32,
       *, save_to_bank : Bool = false, rows : Int32 = 1,
     ) : Nil
-      raise ArgumentError.new("Inkling 2 narrow depth mix requires one or two rows") unless 1 <= rows <= 2
+      raise ArgumentError.new("Inkling 2 narrow depth mix requires one to four rows") unless 1 <= rows <= 4
       validate_view_extent!(output, triplet_elements(width, rows * 3), "Depth mix RMS triplet output")
       weights.each { |weight| validate_view_extent!(weight, width, "Depth mix RMS triplet weights") }
       bind_narrow_depth_mix(encoder, "inkling2_resident_depth_mix_rms_triplet", "inkling2_resident_depth_mix_rms_triplet_register",
@@ -220,7 +220,7 @@ require "./scratch"
       unless (feature_count == 1 || feature_count == 3) && (query_count == 1 || query_count == feature_count)
         raise ArgumentError.new("Unsupported Inkling 2 narrow controller feature layout")
       end
-      raise ArgumentError.new("Inkling 2 narrow depth mix requires one or two rows") unless 1 <= rows <= 2
+      raise ArgumentError.new("Inkling 2 narrow depth mix requires one to four rows") unless 1 <= rows <= 4
       validate_view_extent!(messages, triplet_elements(width, rows * feature_count), "Depth mix messages")
       validate_view_extent!(mixed, triplet_elements(width, rows * query_count), "Depth mix mixtures")
       validate_view_extent!(features, triplet_elements(width, rows * 2 * feature_count), "Depth mix features")
