@@ -5578,3 +5578,68 @@ with 18/24 wins in one order, within its 97.0 µs A/A variation, and
 roughly 5 µs in the reverse order. Using packed loads inside the
 split-half kernel was 28.7 µs slower than the production kernel
 (1/24 wins). The split-half experiments stay out of production.
+
+A follow-up on eight different layers (138,412,032 bytes) swapped the
+packed and scalar W2 kernels between the baseline and middle slots.
+The packed kernel saved 25.8 and 26.8 µs in the two orders, winning
+43/48 pairs in total. Scalar against itself showed a 1.0 µs signed
+median difference. See `build/qwen4-w2-gdn/prod-reverse.jsonl`.
+
+## Paired IQ4_XS codebook for narrow routed projections
+
+Each byte in an IQ4_XS weight block encodes two signed codebook entries.
+The resident paired gate/up kernel now looks up both entries together
+in a 256-entry threadgroup table. The entries are exactly representable
+in `half2`; the kernel converts them back to FP32 before the existing
+multiply, accumulation and reduction sequence. The table costs 1 KiB
+per threadgroup and is initialized by the existing 128 threads before
+the existing barrier. Wider and compact routes still use the 16-entry
+FP32 codebook in the single-projection kernel.
+
+On an eight-layer M2 Max Release holdout, with four of the eight expert
+routes shared between the two W2 tokens, the paired projection kernel
+ran 1.185× faster at W1 and 1.133× at W2 (12/12 wins each).
+Median absolute A/A variation was 0.95% and 0.33%, respectively.
+All 1,179,648 output words matched, including invalid-expert NaNs.
+An earlier panel also found the 256-entry FP32 pair table flat or slower
+and the signed-byte pair table 12% slower at W2. See
+`build/qwen4-iq4-pairlookup/{production,half,float,char}.jsonl`.
+
+In the full-model same-binary Release A/B/B/A on the updated Unsloth
+UD-IQ4_XS checkpoint, each arm generated 128 tokens with FP16 KV.
+Steady TG excludes the first inter-token gap.
+
+| Prompt | Mode | Previous tok/s | Pair table tok/s | Paired wins |
+| --- | --- | ---: | ---: | ---: |
+| Crystal (1,536 tokens) | greedy | 61.31 | 62.00 | 2/2 |
+| Prose (92 tokens) | greedy | 62.97 | 63.96 | 2/2 |
+| Crystal (1,536 tokens) | MTP | 79.61 | 79.84 | 2/2 |
+| Prose (92 tokens) | MTP | 71.12 | 71.95 | 2/2 |
+
+Every arm matched the 128 baseline greedy IDs. The Crystal MTP change
+was only 0.29% on the median. The larger repeatable effect was in the
+projection probe. A W8 probe of the single-projection kernel matched
+3,145,728 words bitwise and measured a 1.005× speed ratio.
+See `build/qwen4-iq4-pairlookup/{model-greedy,model-mtp,unpaired-w8}.jsonl`.
+
+Under Metal API and GPU validation, both arms produced identical
+full-logit digests for 12 FP32 vectors per prompt. Both MTP arms
+matched 16/16 greedy IDs across the sparse-QSA cutoff. All 72 Qwen4
+specs passed with both validators enabled.
+
+Sharing the decoded scale between adjacent SIMD lanes preserved all
+1,179,648 output words but increased time by 22% at W1 and 21% at W2
+(0/12 wins per width). See `build/qwen4-iq4-pairlookup/share-scale.jsonl`.
+
+A separate Q6_K output-head probe used all 417,177,600 bytes of the
+deployed matrix and checked 1,489,920 row scores bitwise, tile winners,
+and the final argmax. Using packed four-byte weight loads at two-byte
+alignment cost 0.161 ms at W2 (0/12 wins against the 1.867 ms baseline).
+Changing the tile height only shifted time by a few microseconds.
+See `build/qwen4-q6-head/panel.jsonl`.
+
+Reusing the input fragment across six output rows per SIMD group in
+the W2 head saved 0.149 ms (1.869 to 1.721 ms, 12/12 paired wins,
+0.003 ms absolute median A/A variation). Every tile winner's score
+bits and ID and both final winners matched for all three input pairs.
+This result is operator-only. See `build/qwen4-q6-head/xreuse.jsonl`.
