@@ -28,7 +28,7 @@ module ML::GGUF::Qwen4::Metal
       raise ArgumentError.new("Expected a fresh decoder and at least three outputs") unless @position == 0 && outputs >= 3
       draft = @draft.not_nil!
       graph = @graph.not_nil!
-      input, prior = seed_mtp(graph, draft, prompt)
+      input, prior = seed_mtp(graph, draft, prompt) { true }.not_nil!
       ids = [input]
       first_ids = [] of Int32
       second_ids = [] of Int32

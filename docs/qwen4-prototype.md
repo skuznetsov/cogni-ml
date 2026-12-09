@@ -5377,3 +5377,44 @@ The probe takes the GGUF backbone and PLE paths, a JSON object mapping
 fixture names to prompt IDs, a fixture label and an output count. The
 panel used the frozen `build/qwen4-mtp-1207/prompts.json` for Crystal
 and prose and the probe's built-in math prompt.
+
+## Stream the first MTP token before final draft seeding
+
+The target's final prefill chunk already determines the first greedy ID.
+Emit it while retaining the captured target residuals. On continuation,
+blk.40 consumes those residuals before verification begins. If the caller
+stops on the first ID, the decoder skips seeding the final prompt chunk.
+This applies to fixed MTP and to auto mode when it starts an MTP probe.
+
+An A/B/B/A Release panel with the refreshed UD-IQ4_XS checkpoint matched
+all 128 greedy IDs on every arm for both prompts. Medians were measured
+from output callbacks. Steady TG excludes the first-to-second interval.
+
+| Prompt | First-to-second gap before → after | Steady TG before → after |
+| --- | ---: | ---: |
+| Crystal 1,536 | 26.74 → 82.80 ms | 77.41 → 77.85 tok/s |
+| Prose 92 | 26.19 → 29.51 ms | 69.58 → 68.79 tok/s |
+
+The extra 56.1 ms on Crystal and 3.3 ms on prose estimate how much draft
+work moved past the first callback. Seconds of model paging variation
+dominated absolute TTFT in this panel. Total generation work with a
+continuing callback stays the same. Throughput measured from the first
+callback includes the deferred seed and can consequently read lower.
+Raw results are in `build/qwen4-w2-ple/first-release.jsonl`.
+
+With both Metal validators enabled, a 2,050-token prompt followed by
+16 outputs matched the greedy continuation through the sparse QSA
+boundary. Auto MTP cancellation on the same prompt emitted the correct
+first ID and left the draft at 1,536 while the target stopped at 2,050.
+All 72 Qwen4 specs passed under both validators. The cutoff and
+cancellation traces are `first-cutoff.jsonl` and `first-cancel.jsonl`
+in the same directory.
+
+The narrow target PLE and output mHC experiments preserved the tested
+greedy IDs, with no repeatable end-to-end gain across both prompts.
+Skipping the unscored first attention output in the draft's W2 catch-up
+preserved the proposal trace and saved 23–33 µs of draft GPU time.
+Forcing the existing FP32 matrix kernel for the draft's narrow EH
+projection added GPU time at W1 and W2. The production kernels stay
+on the existing paths. Raw panels and trial patches are in
+`build/qwen4-w2-ple`.

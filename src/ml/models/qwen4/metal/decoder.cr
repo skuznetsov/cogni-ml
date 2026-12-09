@@ -416,8 +416,9 @@ require "./mtp/auto_policy"
             end
             return
           end
-          input, prior = seed_mtp(graph, draft, prompt)
-          return unless yield input
+          seeded = seed_mtp(graph, draft, prompt) { |first| yield first }
+          return unless seeded
+          input, prior = seeded
 
           remaining = max_tokens - 1
           policy = if auto
@@ -523,13 +524,21 @@ require "./mtp/auto_policy"
         best
       end
 
-      private def seed_mtp(graph : Graph, draft : Mtp::DraftGraph, prompt : Indexable(Int32)) : {Int32, ExpertProjection::View}
+      private def seed_mtp(graph : Graph, draft : Mtp::DraftGraph, prompt : Indexable(Int32),
+                           & : Int32 -> Bool) : {Int32, ExpertProjection::View}?
         prior = draft.seed_residual
-        logits = nil
+        input = nil
         each_prefill_chunk(prompt) do |chunk, packed_ple|
           final_chunk = @position + chunk.size == prompt.size
           logits = advance_graph(graph, chunk, final_chunk, capture: true, packed_ple: packed_ple)
           @position += chunk.size
+          if final_chunk
+            input = self.class.greedy(logits.not_nil!)
+            # The target already has the first answer. Its captured residuals
+            # stay live while the draft consumes the final prompt chunk.
+            return nil unless yield(input)
+          end
+
           offset = 0
           chunk.each_slice(draft.prefill_batch) do |draft_chunk|
             rows = graph.captured_streams(offset, draft_chunk.size)
@@ -540,7 +549,7 @@ require "./mtp/auto_policy"
             prior = carry ? draft.seed_residual(saved: true) : tail
           end
         end
-        {self.class.greedy(logits.not_nil!), prior}
+        {input.not_nil!, prior}
       end
 
       private def each_prefill_chunk(tokens : Indexable(Int32), &) : Nil
