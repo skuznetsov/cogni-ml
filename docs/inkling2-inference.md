@@ -934,6 +934,56 @@ A separate output-head experiment with two output channels per SIMD group
 showed no repeatable gain. Extending the GPU expert route plan to W2 also
 had mixed results and stayed experimental.
 
+### Three-pass decode follow-up
+
+On the IQ4_NL Crystal workload, the diagnostic single-command-buffer profile
+measured 28.5–29.8 ms at one row, 40.2–41.0 ms at two rows, and 57.4–58.1 ms
+at four rows. Attention projections used 4.44, 5.34, and 6.74 ms. Routed
+gate/up and down together used 7.83, 14.27, and 24.93 ms. The apparent layer
+setup cost includes timestamp boundaries. Attention input mixing and
+controller projections are the larger measured pieces of actual setup work.
+
+Preloading more Q8 attention projection blocks preserved the established
+arithmetic order. It won all eight forced W2 pairs on Crystal and prose.
+In the complete adaptive policy on Crystal it moved the median from 40.90
+to 41.01 tok/s and won two of four pairs. Python and the repetitive sensor
+log also split their pairs. Full logits, sampled live state, and the next
+scalar result matched across acceptance, rejection, and early EOS under
+both Metal validators. Keep the established projection schedule.
+
+The adaptive policy pays different costs per emitted token depending on
+the workload. The diagnostic runs use the real draft and retain the scalar
+greedy IDs. Rollback takes under 0.004 ms per emitted token in this sample.
+
+| Prompt | Policy rounds | Draft per emitted token | Target per emitted token |
+| --- | --- | ---: | ---: |
+| Crystal source | W2 | 2.96 ms | 21.46 ms |
+| Python code | W2 | 2.63 ms | 19.82 ms |
+| Prose | W2 | 4.86 ms | 35.05 ms |
+| Repetitive sensor log | W2 | 2.74 ms | 19.61 ms |
+
+The prose sample emitted one token in each of its measured initial W2
+rounds. Forced W4 was cheaper per emitted token for Python and the sensor
+log, while the adaptive sample rarely had enough evidence to stay at W4.
+An offline replay of the scalar IDs found that accepting a lone historical
+match would introduce earlier misses on Crystal and the sensor log. The
+history proposer still requires corroborating occurrences.
+
+The history verifier retains measured savings up to the cost of one
+scalar step. After a history block that commits fewer than three rows,
+it keeps looking only when the block leaves a positive balance. The neural
+draft uses its existing width and fallback policy. This changes when history
+is consulted and preserves the target verification and committed-prefix rules.
+
+On Crystal source, the policy verified three additional full history
+blocks after a two-row match, reduced neural draft rounds from 48 to 42,
+and raised the median from 40.74 to 42.18 tok/s in four out of four warmed
+Release pairs. All 97 output IDs matched in each arm. Two other Crystal
+source windows, Rust, Python, and prose offered no history blocks. The
+repetitive sensor log accepted the same eight full history blocks.
+Forcing a wrong first proposal after the two-row match exhausted the
+credit. History then stopped and all 97 output IDs still matched greedy.
+
 ## Fixed-depth Metal execution contract
 
 Scalar decode submits one Metal command buffer per token. Prefill evaluates a

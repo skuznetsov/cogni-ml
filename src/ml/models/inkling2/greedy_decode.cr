@@ -44,6 +44,7 @@ module ML::GGUF
       dspark_scalar_steps = 0
       dspark_scalar_ms = 0.0
       dspark_debt_ms = 0.0
+      history_savings_ms = 0.0
       dspark_pair_streak = 0
       dspark_wide = nil.as(Bool?)
 
@@ -101,8 +102,10 @@ module ML::GGUF
               draft_history.try(&.append(block[row]))
             end
             if triplet
-              # A wide block must typically commit at least three rows.
-              draft_history = nil if accepted < 3
+              # Let a profitable history block fund another try after a
+              # partial match. Cap the credit at one scalar step.
+              history_savings_ms = (history_savings_ms + accepted * dspark_scalar_ms - elapsed).clamp(0.0, dspark_scalar_ms)
+              draft_history = nil if accepted < 3 && history_savings_ms <= 0.0
               next
             end
             # Charge discarded work and retain up to two scalar steps of
