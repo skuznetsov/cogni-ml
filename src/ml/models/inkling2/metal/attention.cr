@@ -203,7 +203,14 @@ module ML::GGUF
         weights = linear.view(weight)
         output = scratch.take(checked_elements(rows, @channels, "convolution output"))
         history = history_for_encode.not_nil!
-        name = rows == 2 ? "inkling2_resident_q8_post_conv_pair" : "inkling2_resident_q8_post_conv_batch"
+        paired_channels = rows == 4 && @channels.even?
+        name = if paired_channels
+                 "inkling2_resident_q8_post_conv_batch_nr2"
+               elsif rows == 2
+                 "inkling2_resident_q8_post_conv_pair"
+               else
+                 "inkling2_resident_q8_post_conv_batch"
+               end
         encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile(name, Q8_PROJECTION_CONV_SOURCE))
         encoder.set_buffer(weights.buffer, 0, offset: weights.offset)
         encoder.set_buffer(input.buffer, 1, offset: input.offset)
@@ -216,7 +223,8 @@ module ML::GGUF
         encoder.set_value(start.to_u32, 8)
         encoder.set_value(@taps.to_u32, 9)
         encoder.set_value(@history_slots.to_u32, 10)
-        encoder.dispatch_threadgroups({(@channels + 3) // 4, 1, 1}, {128, 1, 1})
+        channels_per_group = paired_channels ? 8 : 4
+        encoder.dispatch_threadgroups({(@channels + channels_per_group - 1) // channels_per_group, 1, 1}, {128, 1, 1})
         record_encoded_tile(start, rows)
         output
       end

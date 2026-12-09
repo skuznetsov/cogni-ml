@@ -424,6 +424,15 @@ continuations. Metal API and GPU validation also covered repeated requests
 with prefix reuse, draft window rollover, and a partial history acceptance on
 a 2,048-token Crystal prompt.
 
+Four-row verification with an even channel count shares the attention
+output projection's input loads across two channels per SIMD group. The
+convolution keeps its existing per-channel accumulation and history layout.
+On a warmed M2 Max, forcing four-row DSpark verification on a Python
+completion raised median decode throughput from 51.81 to 52.72 tok/s in four
+paired comparisons, with identical 129-token continuations. An adaptive
+Crystal completion exercised the four-row path only three times and showed
+no measurable throughput change.
+
 ## Measured M2 Max observations
 
 These are measurements from specific local runs, not a throughput guarantee.

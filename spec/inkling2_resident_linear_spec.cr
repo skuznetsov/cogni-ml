@@ -632,7 +632,7 @@ require "../src/ml/gguf/inkling2_engine"
       end
     {% end %}
 
-    it "keeps raw Q8_0 projection history across post-convolution wrap and rewind" do
+    check_projection_history = ->(channels : Int32) do
       pending! "Metal unavailable" unless ML::Metal::Device.init!
 
       fixture = Inkling2LinearSpecSupport.write_model
@@ -641,7 +641,6 @@ require "../src/ml/gguf/inkling2_engine"
       buffers = [] of ML::MetalBuffer
       scratch = ML::GGUF::Inkling2ResidentScratch.new
       begin
-        channels = 39_i32
         input_width = 64_i32
         tap_count = 3_i32
         raw = Inkling2LinearSpecSupport.mapped_bytes(gguf, fixture.offsets["q8_tiled_projection"], channels * 2 * 34)
@@ -697,6 +696,12 @@ require "../src/ml/gguf/inkling2_engine"
         linear.close
         gguf.close
         File.delete?(fixture.path)
+      end
+    end
+
+    {38_i32, 39_i32}.each do |channels|
+      it "keeps raw Q8_0 projection history across post-convolution wrap and rewind at #{channels} channels" do
+        check_projection_history.call(channels)
       end
     end
 
