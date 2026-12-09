@@ -5520,3 +5520,61 @@ All 72 Qwen4 specs passed under Metal API and GPU validation. On the
 16 continuation IDs through position 2,065 under the same validators.
 An independent integer check matched every lane mapping and all
 524,288 packed-byte and high-bit combinations.
+
+## Pack narrow GDN Q5_K weight loads
+
+The W1/W2 2,048-to-12,288 GDN input projection loads the Q5_K
+payload as three eight-byte words per lane and block, then extracts the
+same codes in the original FP32 accumulation order. Dispatch requires an
+eight-byte-aligned mapped tensor. The 176-byte block stride, offsets of
+the high and low payloads, and lane offsets all preserve this alignment.
+The scalar entry point and wider projection paths remain available.
+
+Each Release probe interleaves eight real GDN tensors, totaling 132 MiB.
+On a holdout set for the final dispatch implementation, the original and
+packed W1 GPU medians were 455.0 and 441.6 µs (24/24 paired wins).
+At W2 the scalar wrapper and packed implementation took 851.8 and
+823.0 µs (21/24 wins). Median paired savings were 13.1 and 30.8 µs
+per eight layers. An A/B/A control comparing the factored scalar wrapper
+to the original had a −1.0 µs median paired difference within 10.9 µs
+A/A variation. The output checks included all rows of both tokens.
+
+Keeping both queries in one threadgroup without sharing the unpacked
+weights did not improve the stock W2 kernel (−0.09 µs paired saving,
+12/24 wins). The full-coverage control that shifts the second query's
+rows by half the matrix was 43.0 µs slower than the co-located candidate.
+This counts both colocation and traversal effects. A deliberate
+half-grid arm left exactly half the output words unwritten and was
+caught by the sentinel check. Aliasing all rows to a single physical
+row made the stock geometry slower, so it is not a useful arithmetic
+floor. Additional vector input loads did not improve the packed payload
+result reproducibly. Raw probes are under `build/qwen4-w2-gdn/`.
+
+On M2 Max with the updated Unsloth UD-IQ4_XS checkpoint, Release
+A/B/B/A panels used the same binary, FP16 KV, and 128 output tokens per
+run. Steady TG excludes the first inter-token gap.
+
+| Prompt | Mode | Scalar tok/s | Packed tok/s | Paired wins |
+| --- | --- | ---: | ---: | ---: |
+| Crystal (1,536 tokens) | greedy | 61.30 | 61.63 | 2/2 |
+| Prose (92 tokens) | greedy | 61.12 | 62.01 | 1/2 |
+| Crystal (1,536 tokens) | MTP | 78.62 | 79.27 | 2/2 |
+| Prose (92 tokens) | MTP | 70.19 | 70.83 | 2/2 |
+
+All 128 continuation IDs agreed with scalar greedy in every timed run.
+The full-model differences are small, and the paired operator probe is
+stronger evidence for the speedup. Metal API and GPU validation passed
+all 72 Qwen4 specs and the separate packed operator probe.
+The 12 full FP32 logit vectors per prompt matched bitwise. Both MTP
+arms matched all 16 greedy IDs on the 2,050-token prompt through the
+sparse-QSA cutoff under the same validators.
+
+A split-half W2 kernel shared unpacked codes between tokens and
+preserved every compared output bit. Its byte-load version saved
+50.1 µs per eight layers against the original scalar kernel in
+24/24 pairs. Direct comparisons with the packed production kernel
+changed sign with run order. A holdout set showed a 78.9 µs benefit
+with 18/24 wins in one order, within its 97.0 µs A/A variation, and
+roughly 5 µs in the reverse order. Using packed loads inside the
+split-half kernel was 28.7 µs slower than the production kernel
+(1/24 wins). The split-half experiments stay out of production.

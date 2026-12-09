@@ -387,16 +387,13 @@ constant short MV5_NSG = 2;
 constant short MV5_NR0 = 1;
 
 // GEMV for Q5_K, direct port of llama.cpp kernel_mul_mv_q5_K_f32_impl.
-kernel void simd_mv_q5k_f32(
-    device const uint8_t* w_raw   [[buffer(0)]],
-    device const float*   x       [[buffer(1)]],
-    device       float*   output  [[buffer(2)]],
-    constant     uint&    in_dim  [[buffer(3)]],
-    constant     uint&    out_dim [[buffer(4)]],
-    constant     uint&    batch   [[buffer(5)]],
-    uint3  tgpig [[threadgroup_position_in_grid]],
-    ushort tiisg [[thread_index_in_simdgroup]],
-    ushort sgitg [[simdgroup_index_in_threadgroup]])
+template <bool Packed>
+inline void simd_mv_q5k_f32_impl(
+    device const uint8_t* w_raw,
+    device const float* x,
+    device float* output,
+    uint in_dim, uint out_dim, uint batch,
+    uint3 tgpig, ushort tiisg, ushort sgitg)
 {
     constexpr uint16_t kmask1 = 0x3f3f;
     constexpr uint16_t kmask2 = 0x0f0f;
@@ -458,12 +455,23 @@ kernel void simd_mv_q5k_f32(
 
             float4 acc1 = {0.f, 0.f, 0.f, 0.f};
             float4 acc2 = {0.f, 0.f, 0.f, 0.f};
+            uint2 high_bits, low0_bits, low1_bits;
+            if (Packed) {
+                // The packed entry point requires 8-byte-aligned weights. All
+                // block fields and lane offsets used here preserve that alignment.
+                high_bits = *reinterpret_cast<device const uint2*>(qh);
+                low0_bits = *reinterpret_cast<device const uint2*>(q1);
+                low1_bits = *reinterpret_cast<device const uint2*>(q2);
+            }
             FOR_UNROLL for (short l = 0; l < 8; ++l) {
-                uint8_t h = qh[l];
-                acc1[0] += yl[l + 0] * (q1[l] & 0x0F);
-                acc1[1] += yl[l + 8] * (q1[l] & 0xF0);
-                acc1[2] += yh[l + 0] * (q2[l] & 0x0F);
-                acc1[3] += yh[l + 8] * (q2[l] & 0xF0);
+                const uint shift = (l & 3) * 8;
+                const uint h = Packed ? high_bits[l >> 2] >> shift : qh[l];
+                const uint q_low = Packed ? low0_bits[l >> 2] >> shift : q1[l];
+                const uint q_high = Packed ? low1_bits[l >> 2] >> shift : q2[l];
+                acc1[0] += yl[l + 0] * (q_low & 0x0F);
+                acc1[1] += yl[l + 8] * (q_low & 0xF0);
+                acc1[2] += yh[l + 0] * (q_high & 0x0F);
+                acc1[3] += yh[l + 8] * (q_high & 0xF0);
                 acc2[0] += h & hm1 ? yl[l + 0] : 0.f;
                 acc2[1] += h & hm2 ? yl[l + 8] : 0.f;
                 acc2[2] += h & hm3 ? yh[l + 0] : 0.f;
@@ -487,6 +495,34 @@ kernel void simd_mv_q5k_f32(
             output[n * out_dim + first_row + row] = tot;
         }
     }
+}
+
+kernel void simd_mv_q5k_f32(
+    device const uint8_t* w_raw   [[buffer(0)]],
+    device const float*   x       [[buffer(1)]],
+    device       float*   output  [[buffer(2)]],
+    constant     uint&    in_dim  [[buffer(3)]],
+    constant     uint&    out_dim [[buffer(4)]],
+    constant     uint&    batch   [[buffer(5)]],
+    uint3  tgpig [[threadgroup_position_in_grid]],
+    ushort tiisg [[thread_index_in_simdgroup]],
+    ushort sgitg [[simdgroup_index_in_threadgroup]])
+{
+    simd_mv_q5k_f32_impl<false>(w_raw, x, output, in_dim, out_dim, batch, tgpig, tiisg, sgitg);
+}
+
+kernel void simd_mv_q5k_f32_packed(
+    device const uint8_t* w_raw   [[buffer(0)]],
+    device const float*   x       [[buffer(1)]],
+    device       float*   output  [[buffer(2)]],
+    constant     uint&    in_dim  [[buffer(3)]],
+    constant     uint&    out_dim [[buffer(4)]],
+    constant     uint&    batch   [[buffer(5)]],
+    uint3  tgpig [[threadgroup_position_in_grid]],
+    ushort tiisg [[thread_index_in_simdgroup]],
+    ushort sgitg [[simdgroup_index_in_threadgroup]])
+{
+    simd_mv_q5k_f32_impl<true>(w_raw, x, output, in_dim, out_dim, batch, tgpig, tiisg, sgitg);
 }
 
 // ============================================================================

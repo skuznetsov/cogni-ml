@@ -174,7 +174,10 @@ require "./batch_projection"
 
         kernel, width, source = case info.type
                                 when .f32?  then {"simd_mv_f32_f32", 4, DENSE_SOURCE}
-                                when .q5_k? then {"simd_mv_q5k_f32", 2, DENSE_SOURCE}
+                                when .q5_k?
+                                  packed = tokens <= 2 && in_dim == 2048 && out_dim == 12_288 &&
+                                           weights.offset % 8 == 0 && name.ends_with?(".attn_qkv_gate.weight")
+                                  {packed ? "simd_mv_q5k_f32_packed" : "simd_mv_q5k_f32", 2, DENSE_SOURCE}
                                 when .q6_k? then {"simd_mv_q6k_f32", 2, DENSE_SOURCE}
                                 when .bf16? then {"qwen35_bf16_gemv_f32", 2, BF16_SOURCE}
                                 else
