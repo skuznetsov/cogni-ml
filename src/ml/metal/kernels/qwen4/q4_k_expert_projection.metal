@@ -209,9 +209,17 @@ static inline float qwen4_q4_nr4_dot(device const uint* weight, uint packed, uin
     const uint s0 = weight[1];
     const uint s1 = weight[2];
     const uint s2 = weight[3];
-    const uint even_sub_block = pair * 2u;
-    const uchar2 even = qwen4_q4_nr4_scale_min(even_sub_block, s0, s1, s2);
-    const uchar2 odd = qwen4_q4_nr4_scale_min(even_sub_block + 1u, s0, s1, s2);
+    // Decode adjacent sub-blocks together. Each metadata byte is independent.
+    const uint shift = (pair & 1u) * 16u;
+    const uint low = s2 >> shift;
+    const uint scale_low = s0 >> shift;
+    const uint min_low = s1 >> shift;
+    const uint both_scales = pair < 2u ? (scale_low & 0x3f3fu) :
+        ((low & 0x0f0fu) | ((scale_low >> 2u) & 0x3030u));
+    const uint both_mins = pair < 2u ? (min_low & 0x3f3fu) :
+        (((low >> 4u) & 0x0f0fu) | ((min_low >> 2u) & 0x3030u));
+    const uchar2 even = uchar2(uchar(both_scales), uchar(both_mins));
+    const uchar2 odd = uchar2(uchar(both_scales >> 8u), uchar(both_mins >> 8u));
     const float4 codes_even = float4(as_type<uchar4>(packed & 0x0f0f0f0fu));
     const float4 codes_odd = float4(as_type<uchar4>((packed >> 4u) & 0x0f0f0f0fu));
     const float even_dot = dot(input_even, codes_even);

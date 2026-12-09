@@ -5418,3 +5418,68 @@ Forcing the existing FP32 matrix kernel for the draft's narrow EH
 projection added GPU time at W1 and W2. The production kernels stay
 on the existing paths. Raw panels and trial patches are in
 `build/qwen4-w2-ple`.
+
+## Decode both Q4_K scale and minimum bytes together
+
+The resident routed-down kernel for the 512-to-2,048 projection
+decodes the metadata for both adjacent 32-value sub-blocks in
+parallel. The low sub-blocks use six-bit fields. The high sub-blocks
+combine four bits from the last header word with two bits from
+the earlier words. The packed operations leave the FP32 dot
+products and their accumulation order unchanged. The generic and
+compact kernels retain the independent per-sub-block decoder.
+
+The isolated Release panel interleaved eight real model layers,
+varying the routed expert and FP32 activation. Its W2 tape shares
+four of eight experts between tokens. Twelve order-balanced
+pairs per width produced the following median stock/candidate
+GPU-time ratios.
+
+| Candidate | W1 | W2 |
+| --- | ---: | ---: |
+| Interleave four rows of packed Q4_K weights | 0.967× (2/12) | 0.996× (3/12) |
+| IQ4_XS paired gate/up constant lookup table | 0.911× (0/12) | 0.885× (0/12) |
+| IQ4_XS paired gate/up SIMD shuffle lookup | 0.326× (0/12) | 0.277× (0/12) |
+| Decode Q4_K metadata in pairs | 1.350× (12/12) | 1.307× (12/12) |
+
+The Q4_K interleave keeps the byte count. In the stock layout each
+SIMD group already loads one contiguous 32-word region per row and
+block. In separate timing controls, replacing the Q4_K payload load
+with data-dependent synthetic values ran at 0.955× at W2. Replacing
+the scale decode with a simpler expression that depends on all three
+header words ran at 1.399×. Those controls can also affect register
+liveness and instruction scheduling. The exact metadata candidate
+matched all 2,359,296 Release outputs and all 786,432 outputs checked
+with Metal API and GPU validation, including invalid expert IDs.
+The Release A/A median differences were 0.56% at W1 and 0.37% at W2.
+
+The full Release panel used the refreshed Unsloth UD-IQ4_XS
+checkpoint with FP16 KV and the same-binary dispatch switch.
+It measured the interval from the second output callback to the
+last, excluding the deferred draft seed. The comparison retained
+every timed arm, including the first negative prose pair. The
+MTP order `BABABBAAABBABAAB` includes six adjacent mixed pairs
+and two same-arm controls per prompt. The greatest absolute
+same-arm change was 2.32% on Crystal and 1.03% on prose. Thus the
+isolated A/B establishes the kernel win, and the full panel
+estimates the smaller end-to-end effect at its measured noise level.
+
+| Prompt and mode | Baseline → candidate, median tok/s | Median paired gain | Paired wins |
+| --- | ---: | ---: | ---: |
+| Crystal 1,536, greedy | 59.51 → 60.85 | +1.27% | 3/4 |
+| Prose 92, greedy | 61.09 → 62.27 | +2.06% | 4/4 |
+| Crystal 1,536, fixed MTP | 77.21 → 79.13 | +1.76% | 5/6 |
+| Prose 92, fixed MTP | 68.28 → 70.34 | +2.25% | 5/6 |
+
+The greedy order was `ABBABAAB`. Every timed run matched all 128
+tokens of the corresponding baseline greedy continuation. The raw
+panels, isolated kernel probes and test scripts are under
+`build/qwen4-q4-decode/`.
+
+With Metal API and GPU validation, all 72 Qwen4 specs passed.
+The routed-down spec compares the independent compact decoder
+and the paired decoder over 512 boundary header combinations per
+expert, plus its original randomized blocks. A/B also matched
+hashes of 12 full FP32 logit vectors per prompt in greedy mode,
+and all 16 continuation IDs on a 2,050-token prompt that crossed the
+sparse QSA cutoff in fixed MTP mode.
