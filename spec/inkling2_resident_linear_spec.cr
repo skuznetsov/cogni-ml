@@ -72,7 +72,7 @@ require "../src/ml/gguf/inkling2_engine"
 
         3.times do |matrix|
           offsets["f32_triplet_#{matrix}"] = io.pos
-          values = Array(Float32).new(37 * 7) do |index|
+          values = Array(Float32).new(293 * 7) do |index|
             ((index * 13 + matrix * 19) % 41 - 20).to_f32 * 0.017_f32
           end
           io.write(f32_bytes(values))
@@ -408,7 +408,7 @@ require "../src/ml/gguf/inkling2_engine"
       linear = ML::GGUF::Inkling2ResidentLinear.new(gguf)
       buffers = [] of ML::MetalBuffer
       begin
-        in_dim = 37
+        in_dim = 293
         out_dim = 7
         weights = {0, 1, 2}.map do |index|
           raw = Inkling2LinearSpecSupport.mapped_bytes(gguf, fixture.offsets["f32_triplet_#{index}"],
@@ -416,26 +416,32 @@ require "../src/ml/gguf/inkling2_engine"
           ML::GGUF::QuantWeight.new(raw, ML::GGUF::TensorType::F32, out_dim, in_dim)
         end
         # Distinct inputs and nonzero buffer offsets catch cross-talk and writes
-        # outside a projection. Thirty-seven columns span two lane iterations.
-        {1, 4}.each do |rows|
+        # outside a projection. The input spans a full 256-column tile and a tail.
+        {1, 2, 4}.each do |rows|
           in_elements = rows * in_dim
           out_elements = rows * out_dim
           values = Array(Float32).new(3 * in_elements) { |index| ((index * 7) % 31 - 15).to_f32 * 0.019_f32 }
           input = Inkling2LinearSpecSupport.float_view([123_f32] + values, buffers).slice(1)
           reference = Inkling2LinearSpecSupport.float_view(Array(Float32).new(3 * out_elements, 0_f32), buffers)
           guarded = Inkling2LinearSpecSupport.float_view(Array(Float32).new(3 * out_elements + 2, 123_f32), buffers)
-          singles = Inkling2LinearSpecSupport.float_view(Array(Float32).new(3 * out_elements + 2, 123_f32), buffers) if rows == 4
+          singles = Inkling2LinearSpecSupport.float_view(Array(Float32).new(3 * out_elements + 2, 123_f32), buffers) if rows > 1
           command = ML::Metal::CommandBuffer.new
           encoder = ML::Metal::ComputeEncoder.new(command)
           weights.each_with_index do |weight, index|
             part = input.slice(index * in_elements)
             linear.project(encoder, weight, part, reference.slice(index * out_elements), rows)
             if singles
-              linear.project_controller_down_rows4(encoder, weight, part,
-                singles.slice(1 + index * out_elements)).should be_true
+              output = singles.slice(1 + index * out_elements)
+              if rows == 2
+                linear.project_controller_down_rows2(encoder, weight, part, output).should be_true
+              else
+                linear.project_controller_down_rows4(encoder, weight, part, output).should be_true
+              end
             end
           end
-          if rows == 4
+          if rows == 2
+            linear.project_controller_down_triplet_rows2(encoder, weights, input, guarded.slice(1))
+          elsif rows == 4
             linear.project_controller_down_triplet_rows4(encoder, weights, input, guarded.slice(1))
           else
             linear.project_f32_triplet(encoder, weights, input, guarded.slice(1))

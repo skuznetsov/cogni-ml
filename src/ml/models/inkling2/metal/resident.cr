@@ -1237,6 +1237,14 @@ module ML::GGUF
       {% end %}
     end
 
+    private def decode_controller_down_rows2? : Bool
+      {{ flag?(:aarch64) }}
+    end
+
+    private def controller_down_rows2?(tile : Tile) : Bool
+      tile.decode_block? && tile.rows == 2 && decode_controller_down_rows2?
+    end
+
     # Same-binary comparison with the general F32 GEMM in the verifier.
     private def decode_controller_down_rows4? : Bool
       {{ flag?(:aarch64) }}
@@ -1261,9 +1269,10 @@ module ML::GGUF
                                   messages : Inkling2View, prepared_features : Inkling2View? = nil) : {Inkling2View, Inkling2View, Inkling2View}
       downs = {controller.down[0], controller.down[1], controller.down[2]}
       feature_dim = 2 * tile.elements
-      if controller_down_rows4?(tile) && decode_controller_down_triplet_rows4? &&
-         Inkling2ResidentLinear.f32_triplet_supported?(downs)
-        return control_attention_rows4(tile, controller, downs, inputs, messages, prepared_features)
+      packed_down = (prepared_features && controller_down_rows2?(tile)) ||
+                    (controller_down_rows4?(tile) && decode_controller_down_triplet_rows4?)
+      if packed_down && Inkling2ResidentLinear.f32_triplet_supported?(downs)
+        return control_attention_narrow(tile, controller, downs, inputs, messages, prepared_features)
       end
       unless tile.rows == 1 && Inkling2ResidentLinear.f32_triplet_supported?(downs)
         return {0, 1, 2}.map do |part|
@@ -1319,10 +1328,10 @@ module ML::GGUF
       results
     end
 
-    private def control_attention_rows4(tile : Tile, controller : Inkling2LoopWeights,
-                                        downs : {QuantWeight, QuantWeight, QuantWeight},
-                                        inputs : {Inkling2View, Inkling2View, Inkling2View},
-                                        messages : Inkling2View, prepared_features : Inkling2View?) : {Inkling2View, Inkling2View, Inkling2View}
+    private def control_attention_narrow(tile : Tile, controller : Inkling2LoopWeights,
+                                         downs : {QuantWeight, QuantWeight, QuantWeight},
+                                         inputs : {Inkling2View, Inkling2View, Inkling2View},
+                                         messages : Inkling2View, prepared_features : Inkling2View?) : {Inkling2View, Inkling2View, Inkling2View}
       results = {tile.hidden, tile.hidden, tile.hidden}
       mark = @scratch.mark
       feature_elements = 2 * tile.elements
@@ -1335,7 +1344,11 @@ module ML::GGUF
             features.slice(index * feature_elements), tile.width, tile.rows, DEPTH_EPS)
         end
       end
-      @linear.project_controller_down_triplet_rows4(tile.encoder, downs, features, ranks)
+      if tile.rows == 2
+        @linear.project_controller_down_triplet_rows2(tile.encoder, downs, features, ranks)
+      else
+        @linear.project_controller_down_triplet_rows4(tile.encoder, downs, features, ranks)
+      end
 
       apply_mark = @scratch.mark
       inputs.each_with_index do |input, index|
@@ -1358,7 +1371,8 @@ module ML::GGUF
       end
       down = controller.down[index]
       rank = @scratch.take(down.out_dim * tile.rows)
-      unless (controller_down_rows4?(tile) && @linear.project_controller_down_rows4(tile.encoder, down, features, rank)) ||
+      unless (index == 3 && controller_down_rows2?(tile) && @linear.project_controller_down_rows2(tile.encoder, down, features, rank)) ||
+             (controller_down_rows4?(tile) && @linear.project_controller_down_rows4(tile.encoder, down, features, rank)) ||
              @linear.project_controller_down_mma(tile.encoder, down, features, rank, tile.rows)
         @linear.project(tile.encoder, down, features, rank, tile.rows, decode_block: tile.decode_block?)
       end

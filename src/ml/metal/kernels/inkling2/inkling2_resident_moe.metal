@@ -314,6 +314,46 @@ kernel void inkling2_resident_gemm_f32(
     }
 }
 
+// Two verifier rows share each weight load. Stage eight lane strides before
+// accumulation while keeping the generic GEMM's per-lane and SIMD sum order.
+kernel void inkling2_resident_f32_controller_down_rows2(
+    device const uchar* model [[buffer(0)]], device const float* input [[buffer(1)]],
+    device float* output [[buffer(2)]], constant ulong* weight_offsets [[buffer(3)]],
+    constant uint& in_dim [[buffer(4)]], constant uint& out_dim [[buffer(5)]],
+    uint3 group [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],
+    ushort simd [[simdgroup_index_in_threadgroup]])
+{
+    const uint part = group.y;
+    const uint row = group.x * 2 + simd;
+    if (row >= out_dim) return;
+
+    device const float* weights = (device const float*)(model + weight_offsets[part]) + (size_t)row * in_dim;
+    device const float* part_input = input + (size_t)part * 2 * in_dim;
+    float2 sums = 0.0f;
+    uint col = lane;
+    const uint full = in_dim / 256 * 256;
+    for (; col < full; col += 256) {
+        float weight_values[8];
+        float2 input_values[8];
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 8; ++i) {
+            const uint c = col + 32 * i;
+            weight_values[i] = weights[c];
+            input_values[i] = float2(part_input[c], part_input[in_dim + c]);
+        }
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 8; ++i) sums += input_values[i] * weight_values[i];
+    }
+    for (; col < in_dim; col += 32) {
+        sums += float2(part_input[col], part_input[in_dim + col]) * weights[col];
+    }
+    const float2 totals = float2(simd_sum(sums.x), simd_sum(sums.y));
+    if (lane == 0) {
+        output[(2 * part) * out_dim + row] = totals.x;
+        output[(2 * part + 1) * out_dim + row] = totals.y;
+    }
+}
+
 // One simdgroup computes one output for four fixed rows. Single controller
 // projections use part zero; Q/K/V triplets occupy the grid's y dimension.
 kernel void inkling2_resident_f32_controller_down_rows4(

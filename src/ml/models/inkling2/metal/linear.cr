@@ -413,6 +413,28 @@ module ML::GGUF
         {% end %}
       end
 
+      # Two verifier rows share a weight stream and use the general GEMM's sum order.
+      def project_controller_down_rows2(encoder : ML::Metal::ComputeEncoder,
+                                        weight : QuantWeight, input : Inkling2View,
+                                        output : Inkling2View) : Bool
+        ensure_open!
+        return false unless weight.type.f32? && self.class.projection_supported?(weight)
+        return false unless controller_down_views_supported?(input, output, 2_i64 * weight.in_dim, 2_i64 * weight.out_dim)
+
+        offsets = StaticArray[model_offset(weight.raw).to_u64, 0_u64, 0_u64]
+        encode_controller_down_rows(encoder, offsets, input, output, weight.in_dim, weight.out_dim, 1, 2)
+        true
+      end
+
+      # Encode three controllers in part-major order, with two rows in each part.
+      def project_controller_down_triplet_rows2(
+        encoder : ML::Metal::ComputeEncoder,
+        weights : {QuantWeight, QuantWeight, QuantWeight},
+        input : Inkling2View, output : Inkling2View,
+      ) : Nil
+        project_controller_down_triplet(encoder, weights, input, output, 2)
+      end
+
       # Encode four controller.down rows with the resident F32 GEMM reduction
       # order. A false return leaves the caller's projection fallback intact.
       def project_controller_down_rows4(encoder : ML::Metal::ComputeEncoder,
@@ -423,10 +445,10 @@ module ML::GGUF
 
         input_elements = 4_i64 * weight.in_dim.to_i64
         output_elements = 4_i64 * weight.out_dim.to_i64
-        return false unless controller_down_rows4_views_supported?(input, output, input_elements, output_elements)
+        return false unless controller_down_views_supported?(input, output, input_elements, output_elements)
 
         offsets = StaticArray[model_offset(weight.raw).to_u64, 0_u64, 0_u64]
-        encode_controller_down_rows4(encoder, offsets, input, output, weight.in_dim, weight.out_dim, 1)
+        encode_controller_down_rows(encoder, offsets, input, output, weight.in_dim, weight.out_dim, 1, 4)
         true
       end
 
@@ -437,20 +459,28 @@ module ML::GGUF
         weights : {QuantWeight, QuantWeight, QuantWeight},
         input : Inkling2View, output : Inkling2View,
       ) : Nil
+        project_controller_down_triplet(encoder, weights, input, output, 4)
+      end
+
+      private def project_controller_down_triplet(
+        encoder : ML::Metal::ComputeEncoder,
+        weights : {QuantWeight, QuantWeight, QuantWeight},
+        input : Inkling2View, output : Inkling2View, rows : Int32,
+      ) : Nil
         ensure_open!
         unless self.class.f32_triplet_supported?(weights)
           raise ArgumentError.new("Inkling 2 F32 controller.down triplet needs three matrices of the same shape")
         end
 
         first = weights[0]
-        input_elements = 12_i64 * first.in_dim.to_i64
-        output_elements = 12_i64 * first.out_dim.to_i64
-        unless controller_down_rows4_views_supported?(input, output, input_elements, output_elements)
+        input_elements = 3_i64 * rows * first.in_dim
+        output_elements = 3_i64 * rows * first.out_dim
+        unless controller_down_views_supported?(input, output, input_elements, output_elements)
           raise ArgumentError.new("Inkling 2 F32 controller.down triplet views are unsupported")
         end
 
         offsets = StaticArray(UInt64, 3).new { |index| model_offset(weights[index].raw).to_u64 }
-        encode_controller_down_rows4(encoder, offsets, input, output, first.in_dim, first.out_dim, 3)
+        encode_controller_down_rows(encoder, offsets, input, output, first.in_dim, first.out_dim, 3, rows)
       end
 
       # Encode router, expert up/gate, SiTU activation, expert down, and
@@ -953,7 +983,7 @@ module ML::GGUF
         view.offset <= view.buffer.size && bytes <= view.buffer.size - view.offset
       end
 
-      private def controller_down_rows4_views_supported?(input : Inkling2View, output : Inkling2View,
+      private def controller_down_views_supported?(input : Inkling2View, output : Inkling2View,
                                                            input_elements : Int64, output_elements : Int64) : Bool
         return false if input_elements > UInt32::MAX.to_i64 || output_elements > UInt32::MAX.to_i64
         return false unless view_fits?(input, input_elements) && view_fits?(output, output_elements)
@@ -963,20 +993,27 @@ module ML::GGUF
         true
       end
 
-      private def encode_controller_down_rows4(encoder : ML::Metal::ComputeEncoder,
-                                               offsets : StaticArray(UInt64, 3),
-                                               input : Inkling2View, output : Inkling2View,
-                                               in_dim : Int32, out_dim : Int32, parts : Int32) : Nil
-        encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile(
-          "inkling2_resident_f32_controller_down_rows4", SOURCE,
-        ))
+      private def encode_controller_down_rows(encoder : ML::Metal::ComputeEncoder,
+                                              offsets : StaticArray(UInt64, 3),
+                                              input : Inkling2View, output : Inkling2View,
+                                              in_dim : Int32, out_dim : Int32, parts : Int32, rows : Int32) : Nil
+        if rows == 2
+          kernel = "inkling2_resident_f32_controller_down_rows2"
+          groups = 1 + (out_dim - 1) // 2
+          threads = 64
+        else
+          kernel = "inkling2_resident_f32_controller_down_rows4"
+          groups = out_dim
+          threads = 32
+        end
+        encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile(kernel, SOURCE))
         encoder.set_buffer(@model, 0)
         encoder.set_buffer(input.buffer, 1, offset: input.offset)
         encoder.set_buffer(output.buffer, 2, ML::Metal::BufferAccess::Write, offset: output.offset)
         encoder.set_bytes(offsets.to_unsafe.as(Void*), sizeof(UInt64) * 3, 3)
         encoder.set_value(in_dim.to_u32, 4)
         encoder.set_value(out_dim.to_u32, 5)
-        encoder.dispatch_threadgroups({out_dim, parts, 1}, {32, 1, 1})
+        encoder.dispatch_threadgroups({groups, parts, 1}, {threads, 1, 1})
       end
 
       private def view_overlaps?(left : Inkling2View, left_elements : Int64,

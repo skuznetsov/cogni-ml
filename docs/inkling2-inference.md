@@ -701,6 +701,33 @@ pairs, rejected pairs, mixed acceptance, and a forced EOS. The 49 resident
 math, linear, and attention specs passed with Metal API and GPU validation
 enabled.
 
+### Controller down projections for two-row verification
+
+The two-row Metal verifier projects the prepared Q/K/V controller features
+in one dispatch. Each SIMD group computes two token rows for one output
+channel. It loads eight lane strides of operands before accumulating them
+in the existing FP32 order. The single FFN controller projection uses the
+same kernel. The gain and forget projections keep their existing paths.
+
+On the M2 Max, the same Release binary ran four alternating baseline and
+candidate pairs per prompt with three fixed passes and FP16 K/V. Median
+target time for two accepted rows fell from 45.172 to 40.455 ms on
+2,048 tokens of Crystal and from 41.669 to 37.309 ms on prose. The
+candidate won all eight pairs and kept all 65 token IDs per run. This
+test uses a known draft continuation.
+
+With a real DSpark draft on the same Crystal prompt, forced two-row
+verification rose from 33.27 to 36.08 tok/s over two paired runs after
+warm-up. Each run accepted 27 of 34 drafts and matched all 65 token IDs.
+Scalar greedy reached 37.34 tok/s. The adaptive policy reached approximately
+35.5 tok/s with either kernel and attempted at most three rounds per run.
+
+With Metal API and GPU validation, both prompts matched the baseline
+bitwise for logits, live K/V, and convolution history across scalar
+decode, accepted pairs, rejected pairs, mixed acceptance, and a forced EOS.
+The 49 resident specs passed, including a two-row projection with a
+partial input tile and odd output width.
+
 ## Fixed-depth Metal execution contract
 
 Scalar decode submits one Metal command buffer per token. Prefill evaluates a
