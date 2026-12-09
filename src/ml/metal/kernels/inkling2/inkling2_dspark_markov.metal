@@ -81,3 +81,43 @@ kernel void inkling2_dspark_markov_adjust_hidden(
     output[index] = hidden[step * hidden_size + index] + delta[index] +
         inkling2_dspark_markov_bf16_to_f32(bias[index]);
 }
+
+// Project only the indexed Q8_0 rows. Keep the per-lane accumulation order
+// of simd_mv_q8_0_f32 so selecting rows does not change their scores.
+struct Inkling2DSparkQ8Block {
+    half scale;
+    char codes[32];
+};
+
+kernel void inkling2_dspark_shortlist_project(
+    device const Inkling2DSparkQ8Block* weights [[buffer(0)]],
+    device const float* input [[buffer(1)]],
+    device float* scores [[buffer(2)]],
+    constant uint& input_width [[buffer(3)]],
+    constant uint& count [[buffer(4)]],
+    device const uint* shortlist [[buffer(5)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort simd [[simdgroup_index_in_threadgroup]]
+) {
+    const uint row = group.x * 4 + simd;
+    if (row >= count) return;
+
+    const uint blocks = input_width / 32;
+    device const Inkling2DSparkQ8Block* source = weights + shortlist[row] * blocks;
+    float sum = 0.0f;
+    for (uint block = 0; block < blocks; ++block) {
+        sum += float(source[block].scale) * input[block * 32 + lane] * float(source[block].codes[lane]);
+    }
+    const float total = simd_sum(sum);
+    if (lane == 0) scores[row] = total;
+}
+
+kernel void inkling2_dspark_shortlist_remap(
+    device int* id [[buffer(0)]],
+    device const int* shortlist [[buffer(1)]],
+    constant uint& count [[buffer(2)]]
+) {
+    const int winner = *id;
+    *id = winner >= 0 && uint(winner) < count ? shortlist[winner] : -1;
+}

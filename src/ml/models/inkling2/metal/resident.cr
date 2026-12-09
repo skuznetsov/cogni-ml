@@ -214,6 +214,10 @@ module ML::GGUF
       @dspark.try(&.reset(false))
     end
 
+    def configure_dspark_shortlist(prompt : Array(Int32), eos_id : Int32) : Nil
+      @dspark.try(&.configure_shortlist(prompt, eos_id))
+    end
+
     def draft_dspark(token : Int32, position : Int32, count : Int32) : Array(Int32)
       drafter = @dspark || raise ArgumentError.new("Inkling 2 DSpark weights were not loaded")
       @ids.contents.as(Int32*).value = token

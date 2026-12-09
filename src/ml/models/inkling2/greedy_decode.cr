@@ -28,6 +28,7 @@ module ML::GGUF
           raise ArgumentError.new("Inkling 2 DSpark cannot be combined with another greedy drafter")
         end
         raise ArgumentError.new("Inkling 2 DSpark was not enabled") unless engine.dspark?
+        engine.configure_dspark_shortlist(prefix, eos_id) if limit >= MIN_DSPARK_COMPLETION
       end
       if depth_speculation
         raise ArgumentError.new("Inkling 2 cannot combine depth speculation and n-gram verification") if ngram

@@ -673,6 +673,12 @@ module ML::GGUF
       {% end %}
     end
 
+    def configure_dspark_shortlist(prompt : Array(Int32), eos_id : Int32) : Nil
+      {% if flag?(:darwin) && !flag?(:cpu_only) %}
+        @resident.try(&.configure_dspark_shortlist(prompt, eos_id))
+      {% end %}
+    end
+
     def disable_dspark : Nil
       {% if flag?(:darwin) && !flag?(:cpu_only) %}
         @resident.try(&.disable_dspark)

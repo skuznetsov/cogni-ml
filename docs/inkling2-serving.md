@@ -387,6 +387,16 @@ round that fails to pay for itself returns to pairs. The scalar cost budget
 limits work on low-acceptance continuations. Only target-confirmed tokens are
 returned. The draft context is limited to the most recent 1,023 positions.
 
+For workloads with a predictable vocabulary, set
+`INKLING2_DSPARK_VOCAB_RANKING=/path/to/token-ids.txt` before starting the server.
+Use one unpadded token ID from the model's tokenizer per line, in descending
+priority. The draft head scores up to 8,192 distinct IDs, including the prompt
+IDs and EOS before filling the remaining slots from the ranking. Prompts whose
+required IDs exceed that budget use the full draft head. The option requires a
+Q8_0 output head. The target still verifies every proposed token against the
+full vocabulary. Draft acceptance and generation speed depend on the ranking
+and prompt. The full draft head remains the default.
+
 ## Measured M2 Max observations
 
 These are measurements from specific local runs, not a throughput guarantee.

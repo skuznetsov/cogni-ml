@@ -47,6 +47,7 @@ module ML::GGUF
     end
 
     def reset(@active : Bool) : Nil
+      @markov.clear_shortlist
       @pending = nil
       @context_start = 0
       @context_end = 0
@@ -76,7 +77,12 @@ module ML::GGUF
       end
     end
 
+    def configure_shortlist(prompt : Array(Int32), eos_id : Int32) : Nil
+      @markov.configure_shortlist(prompt, eos_id)
+    end
+
     def close : Nil
+      @markov.close
       @tap_buffer.try(&.release)
       @context_buffer.try(&.release)
       @ids_buffer.try(&.release)
