@@ -2,6 +2,15 @@ require "./spec_helper"
 require "../src/ml/gguf/ngram_draft"
 
 describe ML::GGUF::NgramDraft do
+  it "requires two complete matching continuations for a history triplet" do
+    index = ML::GGUF::NgramDraft::IndexedHistory.new([1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4, 5, 6], max_ngram: 8, min_ngram: 6)
+    index.agreed_triplet.should be_nil
+    index.append([7, 8, 9, 1, 2, 3, 4, 5, 6])
+    index.agreed_triplet.should eq(StaticArray[7, 8, 9])
+    index.append([7, 8, 10, 1, 2, 3, 4, 5, 6])
+    index.agreed_triplet.should be_nil
+  end
+
   it "returns no candidates when no suffix match reaches the minimum length" do
     history = [1, 2, 3, 4, 5, 6]
     ML::GGUF::NgramDraft.candidates(history, gamma: 4, max_ngram: 4, min_ngram: 3).should eq([] of Int32)

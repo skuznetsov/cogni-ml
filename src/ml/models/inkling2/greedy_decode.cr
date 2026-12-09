@@ -5,11 +5,12 @@ module ML::GGUF
   module Inkling2GreedyDecode
     extend self
 
-    MIN_DSPARK_COMPLETION =   8
-    private DSPARK_SCALAR_STEPS   =   2
-    private DSPARK_PROBE_BUDGET   = 2.0
-    private DSPARK_SAVINGS_LIMIT  = 2.0
-    private DSPARK_WIDEN_STREAK   =   6
+    MIN_DSPARK_COMPLETION =    8
+    private DSPARK_SCALAR_STEPS   =    2
+    private DSPARK_PROBE_BUDGET   =  2.0
+    private DSPARK_SAVINGS_LIMIT  =  2.0
+    private DSPARK_WIDEN_STREAK   =    6
+    private DSPARK_HISTORY_PREFIX = 4096
 
     record Result, ids : Array(Int32), blocks : Int32, accepted_rows : Int32
 
@@ -35,6 +36,9 @@ module ML::GGUF
         raise ArgumentError.new("Inkling 2 depth speculation was not enabled") unless engine.depth_speculation?
       end
       history = NgramDraft::IndexedHistory.new(prefix, max_ngram: 8, min_ngram: 6) if ngram && limit > 4
+      if dspark && limit >= MIN_DSPARK_COMPLETION && ENV["INKLING2_DSPARK_HISTORY"]? == "1"
+        draft_history = NgramDraft::IndexedHistory.new(prefix.last(DSPARK_HISTORY_PREFIX), max_ngram: 8, min_ngram: 6)
+      end
       ids = [] of Int32
       blocks = 0
       accepted_rows = 0
@@ -62,6 +66,7 @@ module ML::GGUF
         end
 
         if dspark
+          draft_history.try(&.append(pending))
           available = Math.min(limit - ids.size, engine.max_seq - engine.position)
           if available >= 2 && dspark_scalar_steps < DSPARK_SCALAR_STEPS
             # The first scalar step can absorb the prompt and warm pipelines.
@@ -77,13 +82,25 @@ module ML::GGUF
             # A losing wide round retires that width for the response.
             use_wide = dspark_wide.nil? ? dspark_pair_streak >= DSPARK_WIDEN_STREAK && dspark_debt_ms <= 0.0 : dspark_wide
             width = available >= 4 && use_wide ? 4 : 2
-            block, accepted, pending = engine.verify_dspark(pending, width, eos_id: eos_id)
+            triplet = available >= 4 ? draft_history.try(&.agreed_triplet) : nil
+            triplet = nil if triplet.try(&.includes?(eos_id))
+            block, accepted, pending = if triplet
+                                         engine.verify_dspark_history([pending, triplet[0], triplet[1], triplet[2]], eos_id: eos_id)
+                                       else
+                                         engine.verify_dspark(pending, width, eos_id: eos_id)
+                                       end
             elapsed = (Time.instant - started).total_milliseconds
             blocks += 1
             accepted_rows += accepted
             (1...accepted).each do |row|
               ids << block[row]
               return Result.new(ids, blocks, accepted_rows) unless yield(block[row])
+              draft_history.try(&.append(block[row]))
+            end
+            if triplet
+              # A wide block must typically commit at least three rows.
+              draft_history = nil if accepted < 3
+              next
             end
             # Charge discarded work and retain up to two scalar steps of
             # savings so a brief dip in acceptance can spend prior gains.

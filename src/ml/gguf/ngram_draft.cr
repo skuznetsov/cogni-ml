@@ -78,6 +78,28 @@ module ML::GGUF
         end
       end
 
+      # Use two observed occurrences with complete, matching continuations.
+      def agreed_triplet : StaticArray(Int32, 3)?
+        Math.min(@max_ngram, @history.size).downto(@min_ngram) do |n|
+          positions = @positions[key_at(@history.size - n, n)]?
+          next unless positions
+
+          latest = nil.as(StaticArray(Int32, 3)?)
+          positions.reverse_each do |start|
+            offset = start + n
+            next if offset + 3 > @history.size
+
+            continuation = StaticArray[@history[offset], @history[offset + 1], @history[offset + 2]]
+            if previous = latest
+              return previous if previous == continuation
+              break
+            end
+            latest = continuation
+          end
+        end
+        nil
+      end
+
       def candidate_span(gamma : Int32,
                          recursive : Bool = false,
                          min_candidates : Int32 = 0) : CandidateSpan?

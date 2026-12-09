@@ -341,6 +341,15 @@ module ML::GGUF
       {% end %}
     end
 
+    # Verify externally proposed rows with the same commit and draft-tap
+    # handling as neural proposals. The next target capture absorbs prior taps.
+    def verify_dspark_history(tokens : Array(Int32), *, eos_id : Int32) : {Array(Int32), Int32, Int32}
+      raise ArgumentError.new("Inkling 2 DSpark was not enabled") unless dspark?
+      raise ArgumentError.new("Inkling 2 history requires four non-EOS inputs") unless tokens.size == 4 && !tokens.includes?(eos_id)
+
+      verify_dspark_tokens(tokens, eos_id)
+    end
+
     private def verify_dspark_tokens(tokens : Array(Int32), eos_id : Int32) : {Array(Int32), Int32, Int32}
       if tokens.size == 1
         return {tokens, 1, forward_greedy(tokens[0])}
