@@ -6,6 +6,8 @@ require "../src/ml/metal/process_lease"
   private alias Qwen4BatchProjection = ML::GGUF::Qwen4::Metal::BatchProjection
 
   private QWEN4_BATCH_DENSE_SOURCE = {{ read_file("#{__DIR__}/../src/ml/metal/kernels/shared/gemm_q56k.metal") }}
+  private QWEN4_BATCH_Q8_SOURCE = {{ read_file("#{__DIR__}/../src/ml/metal/kernels/qwen4/batch_projection.metal") }} +
+                                   {{ read_file("#{__DIR__}/../src/ml/metal/kernels/qwen4/batch_q8.metal") }}
   private QWEN4_BATCH_BF16_SOURCE = {{ read_file("#{__DIR__}/../src/ml/metal/kernels/qwen35/mtp_qwen35.metal") }}
 
   private def qwen4_batch_weights(type : ML::GGUF::TensorType, in_dim : Int32, out_dim : Int32) : Bytes
@@ -96,7 +98,7 @@ require "../src/ml/metal/process_lease"
     end
   end
 
-  private def qwen4_check_q8_vector_shape(tokens : Int32, in_dim : Int32, out_dim : Int32) : Nil
+  private def qwen4_check_q8_vector_shape(tokens : Int32, in_dim : Int32, out_dim : Int32, *, check_nr4 = false) : Nil
     type = ML::GGUF::TensorType::Q8_0
     blocks = in_dim // type.block_elements * out_dim
     packed = qwen4_batch_weights(type, in_dim, out_dim)
@@ -131,6 +133,25 @@ require "../src/ml/metal/process_lease"
       actual = output.read(output_count + 2)
       actual.first.should eq(-12345.0_f32)
       actual.last.should eq(-12345.0_f32)
+      if check_nr4
+        reference = ML::Metal::CommandBuffer.new
+        encoder = ML::Metal::ComputeEncoder.new(reference)
+        begin
+          encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile(
+            "qwen4_dense_batch_projection_q8_nr4", QWEN4_BATCH_Q8_SOURCE))
+          encoder.set_buffer(weights, 0, offset: weight_view.offset)
+          encoder.set_buffer(input, 1, offset: input_view.offset)
+          encoder.set_buffer(output, 2, ML::Metal::BufferAccess::Write, offset: output_view.offset)
+          encoder.set_value(in_dim.to_u32, 3)
+          encoder.set_value(out_dim.to_u32, 4)
+          encoder.set_value(tokens.to_u32, 5)
+          encoder.dispatch_threadgroups({4, 1, 1}, {128, 1, 1})
+        ensure
+          encoder.end_encoding
+        end
+        reference.commit_and_wait
+        output.read(output_count + 2).map(&.unsafe_as(UInt32)).should eq(actual.map(&.unsafe_as(UInt32)))
+      end
       unpacked = ML::GGUF::Dequant.dequantize(packed, type, in_dim * out_dim)
       tokens.times do |token|
         out_dim.times do |row|
@@ -163,6 +184,9 @@ require "../src/ml/metal/process_lease"
         {1, 2, 3, 4, 5, 15, 16}.each do |tokens|
           qwen4_check_q8_vector_shape(tokens, in_dim, 19)
         end
+      end
+      {1, 2, 3}.each do |tokens|
+        qwen4_check_q8_vector_shape(tokens, 2048, 64, check_nr4: tokens <= 2)
       end
       {1, 2, 3, 32}.each do |tokens|
         qwen4_check_q8_vector_shape(tokens, 8192, 260)

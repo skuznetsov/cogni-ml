@@ -36,6 +36,7 @@ require "./expert_projection"
         return false unless in_dim % type.block_elements == 0
         tile_rows = OUTPUTS_PER_GROUP
         tile_tokens = TOKENS_PER_GROUP
+        threads_per_group = THREADS_PER_GROUP
         full_tiles = tokens % MATRIX_TILE == 0
         wide_rows = tokens.in?(WIDE_MATRIX_BATCH_TOKENS) && in_dim >= 256 &&
                     out_dim % BLOCKED_MATRIX_CHANNELS == 0 &&
@@ -56,6 +57,10 @@ require "./expert_projection"
                         "qwen4_dense_matrix_projection"
                       elsif type.q8_0? && tokens <= 2 && in_dim == 8192 && out_dim == 260
                         "qwen4_mhc_down_split"
+                      elsif type.q8_0? && tokens <= 2 && in_dim == 2048 && out_dim == 64
+                        tile_rows = 2
+                        threads_per_group = tile_rows * SIMD_WIDTH
+                        "qwen4_q8_gdn_beta_alpha_narrow"
                       elsif type.q8_0? && tokens <= Q8_VECTOR_MAX_TOKENS
                         tile_rows = Q8_VECTOR_OUTPUTS_PER_GROUP
                         "qwen4_dense_batch_projection_q8_nr4"
@@ -105,7 +110,7 @@ require "./expert_projection"
             in_dim, out_dim, tail, MATRIX_TILE, MATRIX_TILE, weight_bytes, blocked: false)
         else
           dispatch(encoder, type, kernel_name, weights, input, output, in_dim, out_dim, tokens,
-            tile_rows, tile_tokens, weight_bytes, blocked: !blocked_kernel.nil?)
+            tile_rows, tile_tokens, weight_bytes, blocked: !blocked_kernel.nil?, threads_per_group: threads_per_group)
         end
         true
       end
@@ -135,8 +140,9 @@ require "./expert_projection"
       private def self.dispatch(encoder : ML::Metal::ComputeEncoder, type : TensorType, kernel_name : String,
                                 weights : ExpertProjection::View, input : ExpertProjection::View,
                                 output : ExpertProjection::View, in_dim : Int32, out_dim : Int32, tokens : Int32,
-                                tile_rows : Int32, tile_tokens : Int32, weight_bytes : Int64, *, blocked : Bool) : Nil
-        threads = tile_tokens == WIDE_MATRIX_TILE_TOKENS ? 2 * THREADS_PER_GROUP : THREADS_PER_GROUP
+                                tile_rows : Int32, tile_tokens : Int32, weight_bytes : Int64, *, blocked : Bool,
+                                threads_per_group : Int32 = THREADS_PER_GROUP) : Nil
+        threads = tile_tokens == WIDE_MATRIX_TILE_TOKENS ? 2 * THREADS_PER_GROUP : threads_per_group
         pipeline = ML::Metal::PipelineCache.get_or_compile(kernel_name, SOURCE)
         if threads > THREADS_PER_GROUP && pipeline.max_total_threads_per_threadgroup < threads
           pipeline = ML::Metal::PipelineCache.get_or_compile(blocked_matrix_kernel(type, false).not_nil!, SOURCE)

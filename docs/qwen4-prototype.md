@@ -5774,3 +5774,54 @@ checks the fixed shape bitwise against two separate BF16 GEMVs.
 See `build/qwen4-w2-indexer-bf16/summary.log`, `micro.jsonl`,
 `shared-ab.jsonl`, `shared-validation.jsonl`, `selection-summary.log`,
 and `production-specs-retry.log`.
+
+### Increase Q8_0 GDN beta/alpha occupancy at W1 and W2
+
+For the 2,048-to-64 projection, use one output row per SIMD group
+and launch two SIMD groups per threadgroup. This increases the grid
+from four to 32 threadgroups and preserves the per-lane dot products
+and SIMD reduction. The generic Q8_0 kernel is used for wider batches.
+
+An isolated Release replay on 30 real UD-IQ4_XS GDN tensors on M2 Max
+measured 8.86 to 3.57 us on W1 and 12.38 to 4.76 us on W2. Each width
+won all 16 pairs against the generic path, with A/A paired median
+differences of 0.01 and 0.05 us. All 7,680 W1 and 15,360 W2 output values
+matched the reference bitwise across the seven tested variants. Offset
+views and output canaries were included.
+
+Against the preceding BF16-indexer baseline, a Release panel with the
+same warmed weights and fresh decoder state measured the following
+paired median steady-generation changes:
+
+| Prompt | Greedy | MTP |
+| --- | ---: | ---: |
+| Crystal, 1,536 input tokens | +2.14% (3/4) | +0.06% (3/4) |
+| Prose, 92 input tokens | +0.49% (1/2) | +1.42% (2/2) |
+
+All 128 continuation IDs in each Release arm matched its reference.
+The Crystal MTP and prose greedy changes were within run-to-run
+variation. End-to-end time was mixed on Crystal.
+
+A separate full-model crossover alternated the kernel every decode
+round. Complementary runs used the opposite kernel at the same input
+position. Only target command buffers were GPU-timed, with identical
+prefill, continuation IDs and MTP decisions. This checks that the
+local gain survives the graph, where the earlier 64-SIMD-group
+variant lost seven of eight GPU pairs.
+
+| Prompt | W1 target GPU saving | W2 target GPU saving |
+| --- | ---: | ---: |
+| Crystal | 0.193 ms (2/2 pairs) | 0.157 ms (2/2 pairs) |
+| Prose | 0.172 ms (1 pair) | 0.174 ms (1 pair) |
+
+The largest absolute Crystal A/A pair median was 0.020 ms. W1 pairs
+compared 95 positions each, and W2 pairs compared 50 Crystal or 57
+prose positions. The crossover supports a target GPU gain at both
+widths. End-to-end Crystal MTP remains within the timing variation.
+Both Metal validators passed the 73-example suite, the W1/W2 bitwise
+NR4 comparison with offset views, and the paired continuation checks
+on Crystal, prose and across the QSA cutoff.
+
+See `build/qwen4-beta-alpha-probe/summary.log`, `model-summary.log`,
+`shared-ab.jsonl`, `crossover-summary.log`, `shared-validation.jsonl`,
+and `production-specs.log`.

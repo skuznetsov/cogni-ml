@@ -68,12 +68,12 @@ kernel void qwen4_dense_batch_projection_q8(
 constant uint QWEN4_Q8_NR4_OUTPUTS_PER_THREADGROUP = 16u;
 constant uint QWEN4_Q8_NR4_OUTPUTS_PER_SIMDGROUP = 4u;
 
-// A SIMD group owns four adjacent output rows. Each lane consumes one
-// packed four-value slice from one of four Q8 blocks per iteration. The
+// The generic variant assigns four adjacent output rows to each SIMD group.
+// Each lane consumes a packed four-value slice from one of four Q8 blocks. The
 // block selector is lane >> 3 and the packed-vector selector is lane & 7,
 // so the 32 lanes cover 4 * 8 * 4 = 128 K values before simd_sum.
-template <uint Slots>
-inline void qwen4_dense_q8_nr4_slots(
+template <uint Slots, uint Rows = QWEN4_Q8_NR4_OUTPUTS_PER_SIMDGROUP>
+inline void qwen4_dense_q8_vector_slots(
     device const uint8_t* w_raw,
     device const float* x,
     device float* output,
@@ -84,16 +84,16 @@ inline void qwen4_dense_q8_nr4_slots(
     uint first_token,
     ushort lane)
 {
-    const uint rows = min(QWEN4_Q8_NR4_OUTPUTS_PER_SIMDGROUP, out_dim - first_output);
+    const uint rows = min(Rows, out_dim - first_output);
     const size_t row_bytes = size_t(blocks) * sizeof(Qwen4Q8Block);
     const uint vector_offset = (uint(lane) & 7u) * 4u;
     const uint block_lane = uint(lane) >> 3u;
 
     // Specializing Slots makes the batch tail's accumulator footprint
     // explicit: one through four live token rows, with no inactive sums.
-    float sums[QWEN4_Q8_NR4_OUTPUTS_PER_SIMDGROUP][Slots];
+    float sums[Rows][Slots];
     #pragma unroll
-    for (uint row = 0u; row < QWEN4_Q8_NR4_OUTPUTS_PER_SIMDGROUP; ++row) {
+    for (uint row = 0u; row < Rows; ++row) {
         #pragma unroll
         for (uint slot = 0u; slot < Slots; ++slot) {
             sums[row][slot] = 0.0f;
@@ -116,9 +116,9 @@ inline void qwen4_dense_q8_nr4_slots(
             inputs[slot] = float4(packed_input[0]);
         }
 
-        float4 scaled_weights[QWEN4_Q8_NR4_OUTPUTS_PER_SIMDGROUP];
+        float4 scaled_weights[Rows];
         #pragma unroll
-        for (uint row = 0u; row < QWEN4_Q8_NR4_OUTPUTS_PER_SIMDGROUP; ++row) {
+        for (uint row = 0u; row < Rows; ++row) {
             // Clamp inactive rows to a valid row for safe address formation;
             // their sums and stores are skipped below.
             const uint output_row = first_output + min(row, rows - 1u);
@@ -136,7 +136,7 @@ inline void qwen4_dense_q8_nr4_slots(
         }
 
         #pragma unroll
-        for (uint row = 0u; row < QWEN4_Q8_NR4_OUTPUTS_PER_SIMDGROUP; ++row) {
+        for (uint row = 0u; row < Rows; ++row) {
             if (row < rows) {
                 #pragma unroll
                 for (uint slot = 0u; slot < Slots; ++slot) {
@@ -148,7 +148,7 @@ inline void qwen4_dense_q8_nr4_slots(
 
     device float* output_tile = output + size_t(first_token) * size_t(out_dim) + first_output;
     #pragma unroll
-    for (uint row = 0u; row < QWEN4_Q8_NR4_OUTPUTS_PER_SIMDGROUP; ++row) {
+    for (uint row = 0u; row < Rows; ++row) {
         if (row < rows) {
             #pragma unroll
             for (uint slot = 0u; slot < Slots; ++slot) {
@@ -183,21 +183,40 @@ kernel void qwen4_dense_batch_projection_q8_nr4(
     const uint blocks = in_dim / QWEN4_Q8_BLOCK;
     switch (min(tokens - first_token, QWEN4_BATCH_TOKENS_PER_GROUP)) {
         case 1u:
-            qwen4_dense_q8_nr4_slots<1>(w_raw, x, output, in_dim, out_dim, blocks,
-                                        first_output, first_token, lane);
+            qwen4_dense_q8_vector_slots<1>(w_raw, x, output, in_dim, out_dim, blocks,
+                                           first_output, first_token, lane);
             break;
         case 2u:
-            qwen4_dense_q8_nr4_slots<2>(w_raw, x, output, in_dim, out_dim, blocks,
-                                        first_output, first_token, lane);
+            qwen4_dense_q8_vector_slots<2>(w_raw, x, output, in_dim, out_dim, blocks,
+                                           first_output, first_token, lane);
             break;
         case 3u:
-            qwen4_dense_q8_nr4_slots<3>(w_raw, x, output, in_dim, out_dim, blocks,
-                                        first_output, first_token, lane);
+            qwen4_dense_q8_vector_slots<3>(w_raw, x, output, in_dim, out_dim, blocks,
+                                           first_output, first_token, lane);
             break;
         case 4u:
-            qwen4_dense_q8_nr4_slots<4>(w_raw, x, output, in_dim, out_dim, blocks,
-                                        first_output, first_token, lane);
+            qwen4_dense_q8_vector_slots<4>(w_raw, x, output, in_dim, out_dim, blocks,
+                                           first_output, first_token, lane);
             break;
+    }
+}
+
+// GDN beta/alpha has only 64 outputs. Assign one row per SIMD group
+// to dispatch 32 threadgroups instead of four while keeping the same reduction.
+kernel void qwen4_q8_gdn_beta_alpha_narrow(
+    device const uint8_t* w_raw [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* output [[buffer(2)]],
+    constant uint& tokens [[buffer(5)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort simdgroup [[simdgroup_index_in_threadgroup]])
+{
+    const uint first_output = group.x * 2u + uint(simdgroup);
+    if (tokens == 1u) {
+        qwen4_dense_q8_vector_slots<1, 1>(w_raw, x, output, 2048u, 64u, 64u, first_output, 0u, lane);
+    } else {
+        qwen4_dense_q8_vector_slots<2, 1>(w_raw, x, output, 2048u, 64u, 64u, first_output, 0u, lane);
     }
 }
 
