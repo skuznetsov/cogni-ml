@@ -8,28 +8,31 @@ require "../src/ml/metal/process_lease"
   private class PleFixtureWeights
     alias View = ML::GGUF::Qwen4::Metal::ExpertProjection::View
     private SOURCE = {{ read_file("#{__DIR__}/../src/ml/metal/kernels/shared/gemm_q56k.metal") }}
+    private BF16_SOURCE = {{ read_file("#{__DIR__}/../src/ml/metal/kernels/qwen35/mtp_qwen35.metal") }}
 
     getter batch_projection_calls = 0
 
-    def initialize(@encoder : ML::Metal::ComputeEncoder, @buffers : Hash(String, ML::MetalBuffer))
+    def initialize(@encoder : ML::Metal::ComputeEncoder, @buffers : Hash(String, ML::MetalBuffer),
+                   @type : ML::GGUF::TensorType)
     end
 
     def project(name : String, input : View, output : View, width : Int32, rows : Int32,
                 tokens : Int32 = 1) : Nil
       weights = @buffers[name]
-      if ML::GGUF::Qwen4::Metal::BatchProjection.encode(@encoder, ML::GGUF::TensorType::F32,
+      if ML::GGUF::Qwen4::Metal::BatchProjection.encode(@encoder, @type,
            View.new(weights), input, output, width, rows, tokens)
         @batch_projection_calls += 1
         return
       end
-      @encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("simd_mv_f32_f32", SOURCE))
+      kernel, source, rows_per_group = @type.bf16? ? {"qwen35_bf16_gemv_f32", BF16_SOURCE, 2} : {"simd_mv_f32_f32", SOURCE, 4}
+      @encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile(kernel, source))
       @encoder.set_buffer(weights, 0)
       @encoder.set_buffer(input.buffer, 1, offset: input.offset)
       @encoder.set_buffer(output.buffer, 2, ML::Metal::BufferAccess::Write, offset: output.offset)
       @encoder.set_value(width.to_u32, 3)
       @encoder.set_value(rows.to_u32, 4)
-      @encoder.set_value(tokens.to_u32, 5)
-      @encoder.dispatch_threadgroups({(rows + 3) // 4, tokens, 1}, {128, 1, 1})
+      @encoder.set_value(tokens.to_u32, 5) unless @type.bf16?
+      @encoder.dispatch_threadgroups({(rows - 1) // rows_per_group + 1, tokens, 1}, {rows_per_group * 32, 1, 1})
     end
 
     def vector(name : String) : View
@@ -41,15 +44,13 @@ require "../src/ml/metal/process_lease"
     end
   end
 
-  describe ML::GGUF::Qwen4::Metal::Ple do
-    it "matches scalar output while preserving causal history with batched projections" do
+  private def check_ple_history(width : Int32, type : ML::GGUF::TensorType, batches : Array(Int32))
       lease = ML::Metal::ProcessLease.acquire
       unless ML::Metal::Device.init!
         pending! "Metal device unavailable"
-        next
+        return
       end
 
-      width = 32
       streams = 4
       channels = width * streams
       taps = 3
@@ -72,12 +73,20 @@ require "../src/ml/metal/process_lease"
         "ple_norm_conv.weight"  => conv_gamma,
       }
       buffers = {} of String => ML::MetalBuffer
-      tensors.each { |name, data| buffers[name] = ML::MetalBuffer.from_array(data) }
+      tensors.each do |name, data|
+        if type.bf16? && name.in?({"ple_key.weight", "ple_value.weight"})
+          buffer = buffers[name] = ML::MetalBuffer.new(data.size.to_i64 * sizeof(UInt16))
+          packed = buffer.contents.as(UInt16*)
+          data.each_with_index { |weight, i| packed[i] = (weight.unsafe_as(UInt32) >> 16).to_u16 }
+        else
+          buffers[name] = ML::MetalBuffer.from_array(data)
+        end
+      end
 
       info = ML::GGUF::TensorInfo.new("ple_conv1d.weight", [taps.to_i64, channels.to_i64], :f32, 0_u64)
       gpu = ML::GGUF::Qwen4::Metal::Ple.new(width, streams, width, taps, dilation, epsilon, info)
       batched_gpu = ML::GGUF::Qwen4::Metal::Ple.new(width, streams, width, taps, dilation, epsilon, info)
-      slots = 49
+      slots = batches.max
       embedding = buffers["embedding"] = ML::MetalBuffer.new(slots.to_i64 * width * sizeof(Float32))
       input = buffers["input"] = ML::MetalBuffer.new(slots.to_i64 * channels * sizeof(Float32))
       output = buffers["output"] = ML::MetalBuffer.new(slots.to_i64 * channels * sizeof(Float32))
@@ -96,19 +105,19 @@ require "../src/ml/metal/process_lease"
 
       view = ML::GGUF::Qwen4::Metal::Ple::View
       position = 0
-      {49, 2, 1, 33, 49}.each do |rows|
-        expected = Array(Array(Float32)).new(rows) do |slot|
+      batches.each do |rows|
+        expected = Array.new(rows) do |slot|
           x = values.call(width)
           residual = values.call(channels)
           (embedding.contents.as(Float32*) + slot * width).copy_from(x.to_unsafe, width)
           (input.contents.as(Float32*) + slot * channels).copy_from(residual.to_unsafe, channels)
-          oracle.apply(x, residual.each_slice(width).to_a).flatten
+          oracle.apply(x, residual.each_slice(width).to_a).flatten if type.f32?
         end
 
         command = ML::Metal::CommandBuffer.new
         encoder = ML::Metal::ComputeEncoder.new(command)
         begin
-          weights = PleFixtureWeights.new(encoder, buffers)
+          weights = PleFixtureWeights.new(encoder, buffers, type)
           rows.times do |slot|
             embedding_offset = (slot * width * sizeof(Float32)).to_i64
             residual_offset = (slot * channels * sizeof(Float32)).to_i64
@@ -117,7 +126,8 @@ require "../src/ml/metal/process_lease"
           end
           batched_gpu.encode_batch(encoder, weights, view.new(embedding), view.new(input), view.new(batched_output),
             view.new(batched_workspace), position, rows)
-          weights.batch_projection_calls.should eq(2 * (rows // 32 + (rows % 32 >= 16 ? 1 : 0)))
+          batches_used = type.bf16? ? (rows == 2 ? 1 : 0) : rows // 32 + (rows % 32 >= 16 ? 1 : 0)
+          weights.batch_projection_calls.should eq(2 * batches_used)
         ensure
           encoder.end_encoding
         end
@@ -125,10 +135,16 @@ require "../src/ml/metal/process_lease"
         scalar = output.read(rows * channels)
         batched = batched_output.read(rows * channels)
         batched.each_with_index do |actual, i|
-          actual.should be_close(scalar[i], 3.0e-5_f32)
+          if rows <= 2
+            actual.unsafe_as(UInt32).should eq(scalar[i].unsafe_as(UInt32))
+          else
+            actual.should be_close(scalar[i], 3.0e-5_f32)
+          end
         end
-        scalar.each_with_index do |actual, i|
-          actual.should be_close(expected[i // channels][i % channels], 3.0e-6_f32)
+        if type.f32?
+          scalar.each_with_index do |actual, i|
+            actual.should be_close(expected[i // channels].not_nil![i % channels], 3.0e-6_f32)
+          end
         end
         position += rows
       end
@@ -137,6 +153,15 @@ require "../src/ml/metal/process_lease"
       batched_gpu.try &.close
       buffers.try &.each_value(&.release)
       lease.try &.close
+  end
+
+  describe ML::GGUF::Qwen4::Metal::Ple do
+    it "matches scalar output while preserving causal history with batched projections" do
+      check_ple_history(32, :f32, [49, 2, 1, 33, 49])
+    end
+
+    it "matches scalar BF16 projections and PLE history bitwise across a W2 ring wrap" do
+      check_ple_history(2048, :bf16, [1, 1, 1, 1, 2, 1])
     end
   end
 {% end %}
