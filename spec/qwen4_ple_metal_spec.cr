@@ -161,7 +161,7 @@ require "../src/ml/metal/process_lease"
     end
 
     it "matches scalar BF16 projections and PLE history bitwise across a W2 ring wrap" do
-      check_ple_history(2048, :bf16, [1, 1, 1, 1, 2, 1])
+      check_ple_history(2048, :bf16, [1, 1, 1, 1, 2, 1, 1])
     end
   end
 {% end %}

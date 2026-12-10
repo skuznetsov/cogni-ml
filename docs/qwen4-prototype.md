@@ -5910,10 +5910,10 @@ pair. The generic batch probe did not consistently improve Crystal
 and its separate A/A magnitudes were 0.037 and 0.014 ms. The paired
 BF16 spec compares all three output shapes bitwise against two scalar
 GEMVs with output canaries. The PLE specs also compare W2 and the following W1
-bitwise against scalar PLE across a history ring wrap, using both
-small F32 weights and the production BF16 projection shapes. All 74
+rows bitwise against scalar PLE across a history ring wrap. The production
+BF16 fixture reaches the first W1 read of the wrapped slot. All 74
 Qwen4 specs passed under Metal API and GPU Validation. See
-`build/qwen4-ple-exact/qwen4-specs.log`.
+`build/qwen4-ple-exact/qwen4-specs-wrap.log`.
 
 Under the same validators, full-model MTP matched the first 96 stock
 continuation IDs on each of the Crystal, prose and 2,050-token QSA
