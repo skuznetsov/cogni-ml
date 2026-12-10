@@ -5764,14 +5764,22 @@ On M2 Max with UD-IQ4_XS and the full native draft vocabulary, the
 Release panel used host wall time without GPU timers. It matched round
 positions, draft IDs, and acceptance, timing each complete round from
 draft launch through target verification, rollback, and token emission.
-The two stock-versus-stock pairs had matched median deltas of -0.006
-and +0.043 ms. Positive savings below favor the fused path.
+The primary result on prose was about **0.5 ms saved per complete
+round** (paired median 0.506 ms, with individual pairs spanning
+0.229–1.076 ms). The two stock-versus-stock pairs had matched round
+median deltas of -0.006 and +0.043 ms. Positive savings below favor
+the fused path.
 
-| Prompt | Pairs faster | Paired median saved per round | Steady TG (tok/s) |
-| --- | ---: | ---: | ---: |
-| Prose, 92 tokens | 6/6 | 0.506 ms | 71.37 → 73.25 |
-| Held-out prose, 91 tokens | 2/2 | 0.699 ms | 67.04 → 72.50 |
-| Crystal, 1,536 tokens | 2/2 | 0.561 ms | 79.58 → 82.55 |
+| Prompt | Pairs faster | Paired median saved per round | Observed steady TG, stock → fused (tok/s) | Stock A/A steady TG (tok/s) |
+| --- | ---: | ---: | ---: | --- |
+| Prose, 92 tokens | 6/6 | 0.506 ms | 71.37 → 73.25 | 66.64 vs 72.28, 72.32 vs 72.39 |
+| Held-out prose, 91 tokens | 2/2 | 0.699 ms | 67.04 → 72.50 | — |
+| Crystal, 1,536 tokens | 2/2 | 0.561 ms | 79.58 → 82.55 | — |
+
+The largest A/A steady TG separation was 5.63 tok/s, exceeding the
+1.88 tok/s separation of the main prose A/B medians. The TG column
+describes the runs. The position-matched round differences establish
+the speedup. A/A was run on the 92-token prose fixture only.
 
 Across both MTP arms and the stock controls, all 3,072 generated IDs
 matched their greedy references. A four-token model smoke test under
