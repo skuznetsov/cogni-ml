@@ -6150,3 +6150,65 @@ to 100 tok/s on these fixtures.
 
 See `build/qwen4-w2-dedup/crossover-summary.log`, `crossover.jsonl`,
 `smoke.jsonl`, `spec-validation.log`, and `history-replay.log`.
+
+### Fused residual and normalization in the prose W2 verifier
+
+The resident W2 prototype fused mHC residual addition into the next
+2,048-wide normalization. The kernel wrote both the original FP32
+residual and the normalized output. It removed 78 dispatches per verify
+round across the attention-to-FFN and FFN-to-next-layer boundaries. It
+used separate operations across PLE and at the final head boundary.
+
+The same-binary Release crossover at `044783f2` used the 92-ID prose
+fixture, refreshed Unsloth UD-IQ4_XS, resident FP16 KV and the M2 Max
+on AC. It measured wall time from before draft submission through
+target verification, state resolution and output emission. GPU
+timestamps and Metal validators were disabled. Each comparison used
+77 matched W2 positions and reversed assignments in the paired run.
+Positive numbers in this table mean the candidate took longer.
+
+| Phase-balanced estimate | Difference (ms/round) |
+| --- | ---: |
+| Stock versus stock | +0.039, -0.031 |
+| Fused versus stock | +0.025, +0.067, +0.031, +0.047 |
+
+All 1,536 timed output IDs and 128 more with fusion enabled at every
+W2 verification matched greedy. Draft proposals and acceptance decisions
+also matched. A separate operator example checked FP32 bit patterns
+for both outputs and checked offset-view canaries under both Metal
+validators. The full-round experiment yielded no improvement, so the
+fusion stayed experimental. Stock averaged 20.934 ms at 1.610 IDs per
+round (76.93 tok/s). At the same acceptance, 100 tok/s would require
+16.104 ms per round, a saving of 4.830 ms.
+
+See `build/qwen4-w2-verify-prose/crossover-summary.log`, `crossover.jsonl`,
+and `parity.log`.
+
+A separate draft-head trace recorded the winning logit and existing
+vocabulary tile maxima for 256 generated IDs on each of the prose
+and Crystal fixtures. Both traces matched greedy. The test fitted a
+threshold on the first 81 complete prose rounds and applied it to the
+next 81 and to 134 complete Crystal rounds. The scores were the
+winning logit's margin over the best other tile and its softmax over
+tile maxima. The latter uses one value per tile and is not a calibrated
+probability. The offline test credited 5.1 ms saved by a W1 target and
+debited the baseline cost of one output ID whenever it skipped a hit.
+
+| Draft score | Prose fit (ms/round) | Prose holdout (ms/round) | Crystal holdout (ms/round) |
+| --- | ---: | ---: | ---: |
+| Other-tile margin | +0.428 | +0.337 | +0.017 |
+| Softmax over tile maxima | +0.457 | +0.749 | -0.145 |
+
+Positive numbers are modeled savings. The second rule skipped 17
+holdout prose rounds, including two hits. It skipped three Crystal
+rounds, all hits. With 70 rejections in 162 complete prose rounds,
+a perfect rejection oracle could save 2.204 ms per recorded round
+under the same model. These are fixed-tape estimates, not measured
+throughput. They omit anchor changes, score extraction costs and lost
+host overlap. The current target encoder advances host-side attention
+and recurrent state during encoding. Selecting W1 after observing the
+draft would require choosing before encoding or making encoding
+transactional. This trace does not justify a live gate for either score.
+
+See `build/qwen4-w2-verify-prose/confidence-summary.log` and
+`confidence.jsonl`.
