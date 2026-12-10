@@ -1,0 +1,165 @@
+require "json"
+require "digest/sha256"
+require "../../src/ml/models/qwen4/metal/decoder"
+require "../../src/ml/models/qwen35/tokenizer"
+require "../../src/ml/models/inkling2/engine"
+require "../../src/ml/models/inkling2/tokenizer"
+require "../../src/ml/metal/process_lease"
+
+alias QwenCheckpoint = ML::GGUF::Qwen4::Checkpoint
+alias QwenDecoder = ML::GGUF::Qwen4::Metal::Decoder
+alias InklingEngine = ML::GGUF::Inkling2Engine
+
+record BenchmarkCase, name : String, fixture : String, inputs : Int32, mode : String, outputs : Int32,
+  prefix : Int32 = 0
+
+private def fixtures : Hash(String, String)
+  code = String.build do |io|
+    256.times do |i|
+      io << "def adjust_window_" << i << "(samples : Array(Int32), cap : Int32) : Int64\n"
+      io << "  total = " << (i * 17 + 3) % 101 << "_i64\n"
+      io << "  samples.each_with_index do |value, index|\n"
+      io << "    next if index % " << (i % 7 + 2) << " == 0\n"
+      io << "    total += Math.min(value, cap).to_i64\n"
+      io << "  end\n  total\nend\n\n"
+    end
+  end
+  prose = <<-TEXT
+    The last train left the station just before sunrise. Mara waited beside
+    the ticket office with a notebook, a paper map, and a letter she had
+    promised to deliver before the river rose. The stationmaster had drawn
+    two routes in pencil. She crossed out the road along the river and
+    circled the old bridge instead. A baker came out to sweep the steps
+    and asked why she had turned back. Mara folded the map and told him
+    about the light she had seen in the upstairs window the night before.
+    He listened until she mentioned the name on the envelope, then set
+    down his broom and walked with her as far as the bridge.
+    TEXT
+  {"code" => code, "prose" => prose}
+end
+
+private def emit_sample(bench : BenchmarkCase, prompt : Array(Int32), &run : (Proc(Int32, Bool) -> Nil))
+  ids = Array(Int32).new(bench.outputs)
+  start = Time.instant
+  first = second = last = start
+  run.call(->(id : Int32) do
+    last = Time.instant
+    first = last if ids.empty?
+    second = last if ids.size == 1
+    ids << id
+    ids.size < bench.outputs
+  end)
+  finished = Time.instant
+  raise "#{bench.name}: expected #{bench.outputs} output IDs, got #{ids.size}" unless ids.size == bench.outputs
+
+  metrics = if ids.empty?
+              {pp_tps:     bench.inputs / (finished - start).total_seconds,
+               prefill_ms: (finished - start).total_milliseconds}
+            else
+              {ttft_ms:       (first - start).total_milliseconds,
+               first_gap_ms:  (second - first).total_milliseconds,
+               tg_tps:        (ids.size - 1) / (last - first).total_seconds,
+               steady_tg_tps: (ids.size - 2) / (last - second).total_seconds,
+               e2e_ms:        (last - start).total_milliseconds}
+            end
+  puts({case: bench.name, inputs: bench.inputs, prefix: bench.prefix, outputs: ids.size,
+        prompt_sha256: Digest::SHA256.hexdigest(prompt.to_json),
+        output_sha256: ids.empty? ? nil : Digest::SHA256.hexdigest(ids.to_json),
+        metrics: metrics}.to_json)
+  STDOUT.flush
+end
+
+private def run_matrix(suite, repeats, tokenizer, &)
+  texts = fixtures
+  cases = [
+    BenchmarkCase.new("pp-2048", "code", 2048, "prefill", 0),
+    BenchmarkCase.new("pp-8192", "code", 8192, "prefill", 0),
+    BenchmarkCase.new("pp-2048-after-2048", "code", 2048, "prefill", 0, prefix: 2048),
+    BenchmarkCase.new("code-greedy", "code", 1536, "greedy", 128),
+    BenchmarkCase.new("prose-greedy", "prose", 96, "greedy", 128),
+  ]
+  if suite == "qwen4"
+    cases << BenchmarkCase.new("code-mtp", "code", 1536, "mtp", 128)
+    cases << BenchmarkCase.new("prose-mtp", "prose", 96, "mtp", 128)
+  end
+  source = texts.transform_values { |text| tokenizer.encode(text) }
+  prompts = cases.to_h do |bench|
+    ids = source[bench.fixture]
+    total = bench.prefix + bench.inputs
+    raise "Fixture too short for #{bench.name}" if ids.size < total
+    {bench.name, ids.first(total)}
+  end
+  (repeats + 1).times do |pass|
+    order = pass.odd? ? cases.reverse_each : cases.each
+    order.each { |bench| yield bench, prompts[bench.name] }
+  end
+end
+
+private def run_qwen(backbone, ple, repeats)
+  QwenCheckpoint.open(backbone, ple) do |checkpoint|
+    tokenizer = ML::GGUF::Qwen35Tokenizer.from_gguf(checkpoint.backbone, backbone)
+    run_matrix("qwen4", repeats, tokenizer) do |bench, prompt|
+      mtp = bench.mode == "mtp"
+      batch = bench.outputs.zero? ? 2048 : 1536
+      decoder = QwenDecoder.new(checkpoint, prompt.size + bench.outputs, resident_weights: true,
+        metal_graph: true, prefill_batch: batch, fast_prefill: true, kv_f16: true, mtp: mtp)
+      begin
+        decoder.prefill(prompt.first(bench.prefix)) if bench.prefix > 0
+        input = prompt[bench.prefix, bench.inputs]
+        emit_sample(bench, prompt) do |emit|
+          if mtp
+            decoder.generate_mtp(input, bench.outputs, auto: false) { |id| emit.call(id) }
+          else
+            logits = decoder.prefill(input)
+            unless bench.outputs.zero?
+              id = QwenDecoder.greedy(logits)
+              while emit.call(id)
+                id = decoder.advance_greedy(id)
+              end
+            end
+          end
+        end
+      ensure
+        decoder.close
+      end
+    end
+  end
+end
+
+private def run_inkling(model, repeats)
+  engine = InklingEngine.new(model, 8192, metal: true, resident: true, passes: 3,
+    fast_prefill: true, greedy_verifier: false, kv_cache: ML::GGUF::Inkling2KVCache::F32)
+  begin
+    tokenizer = ML::GGUF::Inkling2Tokenizer.from_gguf(engine.weights.gguf)
+    run_matrix("inkling2", repeats, tokenizer) do |bench, prompt|
+      engine.reset
+      engine.prefill(prompt.first(bench.prefix)) if bench.prefix > 0
+      input = prompt[bench.prefix, bench.inputs]
+      emit_sample(bench, prompt) do |emit|
+        logits = engine.prefill(input)
+        unless bench.outputs.zero?
+          id = InklingEngine.greedy_token_id(logits)
+          while emit.call(id)
+            id = engine.forward_greedy(id)
+          end
+        end
+      end
+    end
+  ensure
+    engine.close
+  end
+end
+
+suite, repeats_text, model, ple = ARGV
+repeats = repeats_text.to_i
+lease = ML::Metal::ProcessLease.acquire
+begin
+  raise "Metal device unavailable" unless ML::Metal::Device.init!
+  case suite
+  when "qwen4"    then run_qwen(model, ple, repeats)
+  when "inkling2" then run_inkling(model, repeats)
+  else                 raise "Unknown benchmark suite: #{suite}"
+  end
+ensure
+  lease.close
+end
