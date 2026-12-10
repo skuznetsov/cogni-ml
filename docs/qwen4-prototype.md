@@ -6632,3 +6632,59 @@ The scratch sources and logs are under
 checks using `python3 summarize.py cross.jsonl fold.jsonl
 guard-cross.jsonl cold-cross.jsonl` and
 `python3 check_full.py fold-all.jsonl guard.jsonl cold.jsonl`.
+
+### Separate the W2 mHC fold's hot loop from its overflow replay
+
+Variant U uses compile-time raw and max-scaled loop bodies for the W2
+Q8_0 down/inject projection. The ordinary loop accumulates squared
+inputs with the dot products. If either slot in a stream reaches
+`2^126` in its sum of squares, the SIMD group replays the weights
+with each slot's own scaling before multiplying by gamma. The ordinary
+loop contains no division in safe-mode Metal AIR. The fold changes
+FP32 rounding relative to the stock normalization and projection
+sequence.
+
+Under Metal API and GPU Validation, U passed six W2 pairs in both
+slot orders. These cover ordinary inputs, dense `1e19`, dense `1e37`
+against zero, dense `3e38` against ordinary and tiny inputs, and a
+single `3e38` outlier against tiny inputs. The normalized, prepared and
+injection outputs were finite. Maximum absolute errors against the
+stock GPU sequence were `3.58e-7`, `9.87e-32` and `1.23e-4`,
+respectively. The raw-square control failed on the first `1e19`
+ordering. In the tested GGUF all 655,360 gamma values in the target's
+80 normalization tensors were finite and had magnitude at most 14.
+At the cutoff, Cauchy–Schwarz gives an absolute partial dot bound of
+`4.90e28` for this gamma range and finite Q8_0 block scales.
+
+The Release panel used source `818683a1` and the preceding experiment's
+hardware, model, prompt and draft prefix. Wall time spans the complete
+MTP round. GPU timestamps and Metal validators were disabled for timing.
+On matching prose positions the counterbalanced orders yielded these
+phase-adjusted medians.
+
+| Comparison | Savings in the two orders (ms/round) |
+| --- | ---: |
+| U versus stock | +0.577 / +0.549 |
+| Raw fold versus stock | +0.583 / +0.557 |
+| U versus raw fold in the same binary | -0.002 / -0.007 |
+
+The stock and raw A/A medians were +0.063 and +0.011 ms. Across four
+whole-generation runs per arm, stock averaged 19.991 ms per measured
+round and U averaged 19.216 ms. Median steady throughput rose from
+80.60 to 83.83 tok/s. All four ordinal stock/U comparisons favored U.
+At 48 accepts across 78 timed proposals, 100 tok/s requires 16.154 ms
+per round, leaving 3.062 ms against U's measured average.
+
+The timed crossover and whole-generation panels matched all 3,584
+emitted IDs against greedy and retained native proposals and acceptance
+decisions. The second prose prompt and the 1,536-token Crystal prompt
+added 512 matching IDs and unchanged native traces, with one run per
+arm on each prompt. These are checkpoint-specific results for the W2
+verification shape. Keep U as an experimental candidate while the FP32
+reordering has this validation scope.
+
+Sources and raw results are in `build/qwen4-w2-mhc-u/`. Inspect
+`range.log`, `range-raw.log`, `gamma.log`, `cross-summary.log`,
+`full-summary.log` and `holdout-summary.log`. Replay the recorded
+comparisons with `python3 summarize.py cross.jsonl` and
+`python3 check_full.py full.jsonl holdout.jsonl`.
