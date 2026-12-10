@@ -134,6 +134,7 @@ require "../src/ml/metal/process_lease"
       actual.first.should eq(-12345.0_f32)
       actual.last.should eq(-12345.0_f32)
       if check_nr4
+        Slice.new(output.contents.as(Float32*), output_count + 2).fill(-12345.0_f32)
         reference = ML::Metal::CommandBuffer.new
         encoder = ML::Metal::ComputeEncoder.new(reference)
         begin
