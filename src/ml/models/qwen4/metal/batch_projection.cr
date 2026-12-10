@@ -110,9 +110,11 @@ require "./expert_projection"
 
       def self.encode_mhc_down_prepared(encoder : ML::Metal::ComputeEncoder, weights : ExpertProjection::View,
                                        input : ExpertProjection::View, prepared : ExpertProjection::View,
-                                       inject : ExpertProjection::View, tokens : Int32) : Bool
-        return false unless tokens.in?(1..2)
-        pipeline = ML::Metal::PipelineCache.get_or_compile("qwen4_mhc_down_split_prepared", SOURCE)
+                                       inject : ExpertProjection::View, tokens : Int32, *,
+                                       normalization : {ExpertProjection::View, ExpertProjection::View, Float32}? = nil) : Bool
+        return false unless tokens.in?(1..2) && (!normalization || tokens == 2)
+        kernel = normalization ? "qwen4_mhc_down_w2_normalized" : "qwen4_mhc_down_split_prepared"
+        pipeline = ML::Metal::PipelineCache.get_or_compile(kernel, SOURCE)
         return false unless pipeline.thread_execution_width == SIMD_WIDTH &&
                             pipeline.max_total_threads_per_threadgroup >= THREADS_PER_GROUP
 
@@ -120,12 +122,20 @@ require "./expert_projection"
         weights.validate!(weight_bytes, "mHC down/injection weights")
         encoder.set_pipeline(pipeline)
         encoder.set_buffer(weights.buffer, 0, offset: weights.offset, length: weight_bytes)
-        encoder.set_buffer(input.buffer, 1, offset: input.offset, length: tokens.to_i64 * 8192 * sizeof(Float32))
+        input_bytes = tokens.to_i64 * 8192 * sizeof(Float32)
+        access = normalization ? ML::Metal::BufferAccess::Write : ML::Metal::BufferAccess::Read
+        encoder.set_buffer(input.buffer, 1, access, offset: input.offset, length: input_bytes)
         encoder.set_buffer(prepared.buffer, 2, ML::Metal::BufferAccess::Write,
           offset: prepared.offset, length: tokens.to_i64 * 256 * sizeof(Float32))
         encoder.set_buffer(inject.buffer, 3, ML::Metal::BufferAccess::Write,
           offset: inject.offset, length: tokens.to_i64 * 4 * sizeof(Float32))
         encoder.set_value(tokens.to_u32, 4)
+        if normalization
+          streams, gamma, epsilon = normalization
+          encoder.set_buffer(streams.buffer, 5, offset: streams.offset, length: input_bytes)
+          encoder.set_buffer(gamma.buffer, 6, offset: gamma.offset, length: 8192_i64 * sizeof(Float32))
+          encoder.set_value(epsilon, 7)
+        end
         encoder.dispatch_threadgroups({65, 1, 1}, {THREADS_PER_GROUP, 1, 1})
         true
       end

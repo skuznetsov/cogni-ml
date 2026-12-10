@@ -5740,3 +5740,41 @@ All 73 Qwen4 specs passed with both Metal validators enabled.
 See `build/qwen4-w1-pool/summary.log`, `code-1536.jsonl`,
 `code-1537.jsonl`, `isolated.log`, `parity.log`, `cutoff-logits.jsonl`,
 `production-cutoff.jsonl`, and `production-specs.log`.
+
+### Fold mHC normalization into the W2 target projection
+
+For resident W2 MTP verification at the supported 4 × 2,048 stream shape
+and rank 256, the Q8_0 down projection applies the inverse RMS to each
+stream's dot product before summing across streams. The same dispatch
+writes the normalized vector for the subsequent mix. Admission checks
+the FP32 gains and epsilon, and large or nonfinite activation norms
+replay through scaled normalization. The fallback keeps the split
+normalization and down projection. The fused operation changes FP32
+rounding order and uses the existing workspace.
+
+The W2 regression uses Q8 weights that yield observable nonzero SiLU
+outputs. It compares the normalized vector, prepared projection, and
+injection separately for each row in both orders, including finite
+extremes, tiny and zero companions, NaN, and positive infinity. The
+isolated controls rejected the old all-zero fixture, a deliberate
+output corruption, and the unguarded projection on overflow and +Inf.
+All 74 Qwen4 examples passed under Metal API and GPU Validation.
+
+On M2 Max with UD-IQ4_XS and the full native draft vocabulary, the
+Release panel used host wall time without GPU timers. It matched round
+positions, draft IDs, and acceptance, timing each complete round from
+draft launch through target verification, rollback, and token emission.
+The two stock-versus-stock pairs had matched median deltas of -0.006
+and +0.043 ms. Positive savings below favor the fused path.
+
+| Prompt | Pairs faster | Paired median saved per round | Steady TG (tok/s) |
+| --- | ---: | ---: | ---: |
+| Prose, 92 tokens | 6/6 | 0.506 ms | 71.37 → 73.25 |
+| Held-out prose, 91 tokens | 2/2 | 0.699 ms | 67.04 → 72.50 |
+| Crystal, 1,536 tokens | 2/2 | 0.561 ms | 79.58 → 82.55 |
+
+Across both MTP arms and the stock controls, all 3,072 generated IDs
+matched their greedy references. A four-token model smoke test under
+both Metal validators also matched greedy and preserved the MTP round
+trace. See `build/mhc-u-panel/spec.log`, `release.jsonl`,
+`release-summary.log`, and `warmup-validation.log`.

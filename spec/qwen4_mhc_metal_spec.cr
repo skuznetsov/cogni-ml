@@ -4,6 +4,7 @@ require "../src/ml/models/qwen4/metal/mhc"
 require "../src/ml/metal/process_lease"
 
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+  private MHC_TEST_NORM_SOURCE = {{ read_file("#{__DIR__}/../src/ml/metal/kernels/qwen4/mhc.metal") }}
   private MHC_TEST_DENSE_SOURCE = {{ read_file("#{__DIR__}/../src/ml/metal/kernels/shared/gemm_q56k.metal") }}
 
   private class MhcMetalSpecWeights
@@ -140,6 +141,122 @@ require "../src/ml/metal/process_lease"
         gamma_buffer.release
       end
     ensure
+      lease.try &.close
+    end
+
+    it "preserves W2 down and injection outputs when either row triggers the scaled norm" do
+      lease = ML::Metal::ProcessLease.acquire
+      unless ML::Metal::Device.init!
+        pending! "Metal unavailable"
+        next
+      end
+
+      width, channels, rank, streams = 2048, 8192, 256, 4
+      epsilon = 1.0e-6_f32
+      sentinel = -Float32::MAX
+      packed = Bytes.new((rank + streams) * (channels // 32) * 34) do |i|
+        case i % 34
+        when 0 then 0_u8
+        when 1 then 0x14_u8 # FP16 scale 2^-10 keeps the SiLU output observable.
+        else        ((i * 29 + i // 7 * 13 + 17) % 256).to_u8
+        end
+      end
+      weight = ML::MetalBuffer.new(packed.size.to_i64)
+      weight.contents.as(UInt8*).copy_from(packed.to_unsafe, packed.size)
+      gamma = ML::MetalBuffer.from_array(Array(Float32).new(channels) { |i| 0.5_f32 + (i % 100).to_f32 / 100 })
+      sizes = {channels, rank, streams}
+      stock = sizes.map { |size| ML::MetalBuffer.new(2_i64 * size * sizeof(Float32)) }
+      fused = sizes.map { |size| ML::MetalBuffer.new(2_i64 * size * sizeof(Float32)) }
+      view = ->(buffer : ML::MetalBuffer) { MhcMetalSpecWeights::View.new(buffer) }
+      normalizer = ML::Metal::PipelineCache.get_or_compile("qwen4_mhc_normalize_2048", MHC_TEST_NORM_SOURCE)
+
+      cases = {
+        {1.0_f32, false, 1.0_f32},
+        {1.0e19_f32, false, 1.0_f32},
+        {1.0e37_f32, false, 0.0_f32},
+        {3.0e38_f32, false, 1.0_f32},
+        {3.0e38_f32, false, 1.0e-30_f32},
+        {3.0e38_f32, true, 1.0e-30_f32},
+        {Float32::NAN, true, 1.0_f32},
+        {Float32::INFINITY, true, 1.0_f32},
+        {Float32::NAN, true, 1.0e-30_f32},
+        {Float32::INFINITY, true, 0.0_f32},
+      }
+      cases.each do |amplitude, outlier, companion|
+        2.times do |extreme_slot|
+          input = ML::MetalBuffer.from_array(Array(Float32).new(2 * channels) do |i|
+            col = i % channels % width
+            value = (((i.to_u32 &* 2654435761_u32) >> 16) & 255).to_f32 / 128.0_f32 - 1.0_f32
+            if i // channels != extreme_slot
+              value * companion
+            elsif i % channels // width == 2
+              outlier ? (col == 117 ? amplitude : value * 1.0e-30_f32) : value * amplitude
+            else
+              value
+            end
+          end)
+          begin
+            sizes.each_with_index do |size, i|
+              {stock[i], fused[i]}.each do |buffer|
+                ptr = buffer.contents.as(Float32*)
+                (2 * size).times { |j| ptr[j] = sentinel }
+              end
+            end
+            command = ML::Metal::CommandBuffer.new
+            encoder = ML::Metal::ComputeEncoder.new(command)
+            begin
+              encoder.set_pipeline(normalizer)
+              encoder.set_buffer(input, 0)
+              encoder.set_buffer(gamma, 1)
+              encoder.set_buffer(stock[0], 2, ML::Metal::BufferAccess::Write)
+              encoder.set_value(width.to_u32, 3)
+              encoder.set_value(streams.to_u32, 4)
+              encoder.set_value(epsilon, 5)
+              encoder.dispatch_threadgroups({1, streams, 2}, {256, 1, 1})
+              batch = ML::GGUF::Qwen4::Metal::BatchProjection
+              batch.encode_mhc_down_prepared(encoder, view.call(weight), view.call(stock[0]),
+                view.call(stock[1]), view.call(stock[2]), 2).should be_true
+              batch.encode_mhc_down_prepared(encoder, view.call(weight), view.call(fused[0]),
+                view.call(fused[1]), view.call(fused[2]), 2,
+                normalization: {view.call(input), view.call(gamma), epsilon}).should be_true
+            ensure
+              encoder.end_encoding
+            end
+            command.commit_and_wait
+
+            sizes.each_with_index do |size, i|
+              expected = stock[i].read(2 * size)
+              actual = fused[i].read(2 * size)
+              2.times do |slot|
+                peak = max_error = 0.0_f32
+                size.times do |row|
+                  x, y = expected[slot * size + row], actual[slot * size + row]
+                  if !amplitude.finite? && slot == extreme_slot && (i != 0 || row // width == 2)
+                    (x.nan? && y.nan?).should be_true
+                  else
+                    (x.finite? && y.finite? && x != sentinel && y != sentinel).should be_true
+                    peak = Math.max(peak, x.abs)
+                    max_error = Math.max(max_error, (x - y).abs)
+                  end
+                end
+                if i == 1 && (slot == extreme_slot ? amplitude.finite? : !companion.zero?)
+                  active = expected[slot * rank, rank].count { |x| x.abs > 1.0e-3_f32 * peak }
+                  active.should be >= 128
+                  peak.should be > 1.0e-3_f32 if slot == extreme_slot || companion == 1.0_f32
+                end
+                max_error.should be <= 1.0e-5_f32 * peak
+              end
+            end
+          ensure
+            input.release
+          end
+        end
+      end
+    ensure
+      stock.try &.each(&.release)
+      fused.try &.each(&.release)
+      gamma.try &.release
+      weight.try &.release
       lease.try &.close
     end
 

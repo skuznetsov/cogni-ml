@@ -50,22 +50,22 @@ require "./batch_projection"
         *,
         merged : Bool = true,
       ) : Nil
-        encode_pre_rows(encoder, weights, name, streams, mixed, inject, workspace, 1, merged) do |suffix, input, output, in_dim, out_dim|
+        encode_pre_rows(encoder, weights, name, streams, mixed, inject, workspace, 1, merged, false) do |suffix, input, output, in_dim, out_dim|
           weights.project(suffix, input, output, in_dim, out_dim)
         end
       end
 
       def encode_pre_batch(encoder : ML::Metal::ComputeEncoder, weights, name : String,
                            streams : View, mixed : View, inject : View, workspace : View,
-                           tokens : Int32) : Nil
-        encode_pre_rows(encoder, weights, name, streams, mixed, inject, workspace, tokens, true) do |suffix, input, output, in_dim, out_dim|
+                           tokens : Int32, *, fold_norm : Bool = false) : Nil
+        encode_pre_rows(encoder, weights, name, streams, mixed, inject, workspace, tokens, true, fold_norm) do |suffix, input, output, in_dim, out_dim|
           weights.project(suffix, input, output, in_dim, out_dim, tokens)
         end
       end
 
       private def encode_pre_rows(encoder : ML::Metal::ComputeEncoder, weights, name : String,
                                   streams : View, mixed : View, inject : View, workspace : View,
-                                  tokens : Int32, merged : Bool, &) : Nil
+                                  tokens : Int32, merged : Bool, fold_norm : Bool, &) : Nil
         streams_bytes = stream_bytes * tokens
         mixed_bytes = vector_bytes(@width) * tokens
         inject_bytes = vector_bytes(@count) * tokens
@@ -93,7 +93,6 @@ require "./batch_projection"
         projected = View.new(workspace.buffer, workspace.offset + streams_bytes, projected_bytes)
         gates = View.new(workspace.buffer, workspace.offset + streams_bytes + projection_bytes(true) * tokens, streams_bytes)
 
-        encode_normalize(encoder, streams, gamma, normalized, tokens)
         down_suffix = merged ? "#{name}_down_inject.weight" : "#{name}_down.weight"
         down_outputs = merged ? @rank + @count : @rank
         prepared = if tokens == 1
@@ -101,24 +100,30 @@ require "./batch_projection"
                    else
                      View.new(workspace.buffer, gates.offset + streams_bytes, projection_bytes(false) * tokens)
                    end
-        unless merged && encode_down_prepared(encoder, weights, down_suffix, normalized, prepared, inject, tokens)
-          yield down_suffix, normalized, projected, @count * @width, down_outputs
-          if tokens == 1
-            encode_prepare_down(encoder, projected, inject, merged)
-          else
-            encode_prepare_batch(encoder, projected, inject, prepared, tokens)
+        folded = fold_norm && tokens == 2 && merged &&
+                 encode_down_prepared(encoder, weights, down_suffix, normalized, prepared, inject, tokens,
+                   normalization: {streams, gamma, @epsilon})
+        unless folded
+          encode_normalize(encoder, streams, gamma, normalized, tokens)
+          unless merged && encode_down_prepared(encoder, weights, down_suffix, normalized, prepared, inject, tokens)
+            yield down_suffix, normalized, projected, @count * @width, down_outputs
+            if tokens == 1
+              encode_prepare_down(encoder, projected, inject, merged)
+            else
+              encode_prepare_batch(encoder, projected, inject, prepared, tokens)
+            end
           end
         end
         yield "#{name}_up.weight", prepared, gates, @rank, @count * @width
         encode_mix(encoder, normalized, gates, mixed, tokens)
       end
 
-      private def encode_down_prepared(encoder, weights, suffix, input : View, prepared : View, inject : View, tokens : Int32) : Bool
+      private def encode_down_prepared(encoder, weights, suffix, input : View, prepared : View, inject : View, tokens : Int32, *, normalization : {View, View, Float32}? = nil) : Bool
         return false unless tokens.in?(1..2) && @width == 2048 && @rank == 256 && @count == 4
         return false unless weights.responds_to?(:q8_projection_view?)
         weight = weights.q8_projection_view?(suffix, 8192, 260)
         return false unless weight
-        BatchProjection.encode_mhc_down_prepared(encoder, weight, input, prepared, inject, tokens)
+        BatchProjection.encode_mhc_down_prepared(encoder, weight, input, prepared, inject, tokens, normalization: normalization)
       end
 
       private def encode_prepare_batch(encoder, projected, inject, prepared, tokens) : Nil

@@ -262,6 +262,7 @@ require "./strict_argmax"
 
       @activation : Activation
       @mixing : Mhc
+      @fold_mhc_verification : Bool
       @block : View
       @scratch : View
       @logits : View
@@ -279,6 +280,9 @@ require "./strict_argmax"
           raise ArgumentError.new("Qwen4 MTP requires resident weights, batch width of at least two, and a Q6_K output head")
         end
         @mixing = Mhc.new(@width, @streams, rank, eps)
+        @fold_mhc_verification = mtp && resident && @width == 2048 && @streams == 4 && rank == 256 &&
+                                 eps >= 1.0e-20_f32 && eps <= 1.0_f32 &&
+                                 bounded_mhc_gains?(configs.size)
         @reduce_greedy_on_gpu = resident
         @activation, @block, @logits, @scratch = begin
           if mtp
@@ -321,6 +325,19 @@ require "./strict_argmax"
         rescue ex
           close
           raise ex
+        end
+      end
+
+      private def bounded_mhc_gains?(layers : Int32) : Bool
+        # The fused path projects before applying the inverse RMS. Bound the
+        # raw dot product away from FP32 overflow for finite Q8_0 scales.
+        # Larger activation norms replay before that raw product is used.
+        layers.times.all? do |layer|
+          {"hc_attn", "hc_ffn"}.all? do |site|
+            info = @weights.tensor?("blk.#{layer}.#{site}_norm.weight")
+            info && info.type.f32? && info.n_elements == 8192 &&
+              @weights.gguf.read_tensor_f32(info).all? { |gain| gain.abs <= 1.0e8_f32 }
+          end
         end
       end
 
@@ -595,7 +612,8 @@ require "./strict_argmax"
         end
 
         mixed, inject = @activation.mixed, @activation.inject
-        @mixing.encode_pre_batch(encoder, weights, "hc_attn", streams, mixed, inject, @scratch, slots)
+        @mixing.encode_pre_batch(encoder, weights, "hc_attn", streams, mixed, inject, @scratch, slots,
+          fold_norm: verify && @fold_mhc_verification)
         case layer
         when RecurrentBlock
           layer.encode_batch(encoder, weights, mixed, @block, @scratch, @width, slots, verify: verify)
@@ -611,7 +629,8 @@ require "./strict_argmax"
         return if state_only
 
         combine(encoder, streams, temporary, slots)
-        @mixing.encode_pre_batch(encoder, weights, "hc_ffn", temporary, mixed, inject, @scratch, slots)
+        @mixing.encode_pre_batch(encoder, weights, "hc_ffn", temporary, mixed, inject, @scratch, slots,
+          fold_norm: verify && @fold_mhc_verification)
         if staging
           @weights.moe.encode_router(encoder, weights.tensor("ffn_gate_inp.weight"), mixed, @scratch, staging.route, slots)
         else
