@@ -50,22 +50,22 @@ require "./batch_projection"
         *,
         merged : Bool = true,
       ) : Nil
-        encode_pre_rows(encoder, weights, name, streams, mixed, inject, workspace, 1, merged, false) do |suffix, input, output, in_dim, out_dim|
+        encode_pre_rows(encoder, weights, name, streams, mixed, inject, workspace, 1, merged, false, false) do |suffix, input, output, in_dim, out_dim|
           weights.project(suffix, input, output, in_dim, out_dim)
         end
       end
 
       def encode_pre_batch(encoder : ML::Metal::ComputeEncoder, weights, name : String,
                            streams : View, mixed : View, inject : View, workspace : View,
-                           tokens : Int32, *, fold_norm : Bool = false) : Nil
-        encode_pre_rows(encoder, weights, name, streams, mixed, inject, workspace, tokens, true, fold_norm) do |suffix, input, output, in_dim, out_dim|
+                           tokens : Int32, *, fold_norm : Bool = false, fuse_up_mix : Bool = false) : Nil
+        encode_pre_rows(encoder, weights, name, streams, mixed, inject, workspace, tokens, true, fold_norm, fuse_up_mix) do |suffix, input, output, in_dim, out_dim|
           weights.project(suffix, input, output, in_dim, out_dim, tokens)
         end
       end
 
       private def encode_pre_rows(encoder : ML::Metal::ComputeEncoder, weights, name : String,
                                   streams : View, mixed : View, inject : View, workspace : View,
-                                  tokens : Int32, merged : Bool, fold_norm : Bool, &) : Nil
+                                  tokens : Int32, merged : Bool, fold_norm : Bool, fuse_up_mix : Bool, &) : Nil
         streams_bytes = stream_bytes * tokens
         mixed_bytes = vector_bytes(@width) * tokens
         inject_bytes = vector_bytes(@count) * tokens
@@ -114,7 +114,13 @@ require "./batch_projection"
             end
           end
         end
-        yield "#{name}_up.weight", prepared, gates, @rank, @count * @width
+        up_suffix = "#{name}_up.weight"
+        if fuse_up_mix && tokens == 2 && @width == 2048 && @rank == 256 && @count == 4
+          if weights.responds_to?(:q6_mhc_up_view?) && (up = weights.q6_mhc_up_view?(up_suffix))
+            return if BatchProjection.encode_mhc_up_mix(encoder, up, prepared, normalized, mixed)
+          end
+        end
+        yield up_suffix, prepared, gates, @rank, @count * @width
         encode_mix(encoder, normalized, gates, mixed, tokens)
       end
 

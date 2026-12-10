@@ -277,3 +277,42 @@ kernel void qwen4_dense_batch_projection_q6k_pair_rows(
         output[ulong(out_dim) + output_pair + 1ul] = row1_total1;
     }
 }
+
+// Each SIMD group projects one stream for the same two channels.
+// Keep the stock paired-row reductions and mix the four streams in order.
+kernel void qwen4_mhc_q6k_up_mix_w2(
+    device const uchar* weights [[buffer(0)]],
+    device const float* input [[buffer(1)]],
+    device const float* normalized [[buffer(2)]],
+    device float* mixed [[buffer(3)]],
+    uint group [[threadgroup_position_in_grid]],
+    ushort thread_id [[thread_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort stream [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float4 gates[4];
+    const uint first_channel = group * 2u;
+    const ushort row_in_pair = lane & 1u;
+    const uint weight_row = uint(stream) * 2048u + first_channel + row_in_pair;
+    const float2 partial = qwen4_q6k_pair_partials(weights, input, weight_row, lane / 2u);
+    const float neighbor0 = simd_shuffle_down(partial.x, 1);
+    const float neighbor1 = simd_shuffle_down(partial.y, 1);
+    const bool even_lane = row_in_pair == 0u;
+    const float row0_total0 = simd_sum(even_lane ? partial.x : 0.0f);
+    const float row1_total0 = simd_sum(even_lane ? neighbor0 : 0.0f);
+    const float row0_total1 = simd_sum(even_lane ? partial.y : 0.0f);
+    const float row1_total1 = simd_sum(even_lane ? neighbor1 : 0.0f);
+    if (lane == 0u) gates[stream] = float4{row0_total0, row1_total0, row0_total1, row1_total1};
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (thread_id < 4u) {
+        const uint token = uint(thread_id) / 2u;
+        const uint channel = first_channel + (uint(thread_id) & 1u);
+        float sum = 0.0f;
+        for (uint plane = 0u; plane < 4u; ++plane) {
+            const uint index = token * 8192u + plane * 2048u + channel;
+            const float gate = 1.0f / (1.0f + exp(-gates[plane][thread_id]));
+            sum += normalized[index] * gate;
+        }
+        mixed[token * 2048u + channel] = sum / 4.0f;
+    }
+}

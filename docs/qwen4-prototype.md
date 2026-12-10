@@ -5786,3 +5786,46 @@ matched their greedy references. A four-token model smoke test under
 both Metal validators also matched greedy and preserved the MTP round
 trace. See `build/mhc-u-panel/spec.log`, `release.jsonl`,
 `release-summary.log`, and `warmup-validation.log`.
+
+### W2 mHC up projection and stream mixing
+
+Fuse the Q6_K up projection and four-stream mix in the resident
+two-row verifier. Each 128-thread group projects two channels for all
+four streams. The kernel keeps the paired-row SIMD reductions and
+applies sigmoid and stream accumulation in their original order. It
+avoids up to 80 dispatches per W2 round, one for each attention and
+feed-forward mix across the 40 target layers. The existing workspace
+and the separate paths for greedy, ordinary prefill, the draft, and
+unsupported weight shapes are retained. The earlier development
+branch explored the same fusion in `b7fb3468`.
+
+The operation test compares the old and new outputs with nonzero
+fixtures, NaN, and positive infinity in both W2 row orders. Finite
+outputs matched bitwise and guard lanes were preserved. All 75 Qwen4
+examples passed under Metal API and GPU Validation.
+
+The primary metric is the time saved per complete MTP round, measured
+in Release on M2 Max without GPU timers. Complementary run arms
+alternate the fused and stock paths at the same positions. Adjacent
+opposite assignments form disjoint, order-balanced pairs. Every pair
+of runs has identical draft IDs, acceptance, and generated IDs.
+
+| Prompt | Savings per round in the two crossover orders | Stock A/A, local balanced | Whole-run A/B steady TG (tok/s) |
+| --- | ---: | ---: | ---: |
+| Prose, 92 tokens | 0.251, 0.316 ms | -0.001 ms | 72.18 → 73.79 |
+| Held-out prose, 91 tokens | 0.310, 0.349 ms | +0.018 ms | 70.38 → 72.04 |
+| Crystal, 1,536 tokens | 0.263, 0.391 ms | -0.088 ms | — |
+
+The primary result is about **0.3 ms saved per round**. Whole-run
+stock A/A pairs moved by as much as 2.94 ms per round, so the raw TG
+changes are descriptive. Across the prose crossover and whole-run
+panels, all 4,608 MTP output IDs matched greedy. Another 768 matched
+on the Crystal crossover. The production build matched 384/384 IDs
+across the three prompts and 16/16 IDs on a 2,050-token prompt crossing
+the QSA cutoff with both validators enabled.
+An untimed replay on real weights matched all 79 digests of the two-row
+target residual between stock and fused on the 92-token prose fixture.
+
+See `build/qwen4-w2-mhc-up-mix/oracle-validation.log`,
+`production-specs.log`, `crossover-local.log`, `release-summary.log`,
+`code-crossover-summary.log`, `production-parity.log`, and `digest-summary.log`.

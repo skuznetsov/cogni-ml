@@ -27,6 +27,35 @@ require "./expert_projection"
       private Q8_VECTOR_MAX_TOKENS = 15
       private Q8_VECTOR_OUTPUTS_PER_GROUP = 16
 
+      def self.encode_mhc_up_mix(encoder : ML::Metal::ComputeEncoder,
+                                 weights : ExpertProjection::View, input : ExpertProjection::View,
+                                 normalized : ExpertProjection::View, output : ExpertProjection::View) : Bool
+        pipeline = ML::Metal::PipelineCache.get_or_compile("qwen4_mhc_q6k_up_mix_w2", SOURCE)
+        return false unless pipeline.thread_execution_width == SIMD_WIDTH &&
+                            pipeline.max_total_threads_per_threadgroup >= THREADS_PER_GROUP
+
+        weight_bytes = dense_weight_bytes(TensorType::Q6_K, 256, 8192)
+        input_bytes = 2_i64 * 256 * sizeof(Float32)
+        normalized_bytes = 2_i64 * 8192 * sizeof(Float32)
+        output_bytes = 2_i64 * 2048 * sizeof(Float32)
+        weights.validate!(weight_bytes, "mHC up weights")
+        input.validate!(input_bytes, "mHC up input")
+        normalized.validate!(normalized_bytes, "mHC normalized streams")
+        output.validate!(output_bytes, "mHC mixed output")
+        if output.overlaps?(output_bytes, weights, weight_bytes) ||
+           output.overlaps?(output_bytes, input, input_bytes) ||
+           output.overlaps?(output_bytes, normalized, normalized_bytes)
+          raise ArgumentError.new("mHC mixed output must not overlap a read view")
+        end
+        encoder.set_pipeline(pipeline)
+        encoder.set_buffer(weights.buffer, 0, offset: weights.offset, length: weight_bytes)
+        encoder.set_buffer(input.buffer, 1, offset: input.offset, length: input_bytes)
+        encoder.set_buffer(normalized.buffer, 2, offset: normalized.offset, length: normalized_bytes)
+        encoder.set_buffer(output.buffer, 3, ML::Metal::BufferAccess::Write, offset: output.offset, length: output_bytes)
+        encoder.dispatch_threadgroups({1024, 1, 1}, {THREADS_PER_GROUP, 1, 1})
+        true
+      end
+
       def self.encode(encoder : ML::Metal::ComputeEncoder, type : TensorType,
                      weights : ExpertProjection::View, input : ExpertProjection::View,
                      output : ExpertProjection::View, in_dim : Int32, out_dim : Int32,

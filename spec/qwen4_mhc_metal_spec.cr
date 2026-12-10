@@ -260,6 +260,89 @@ require "../src/ml/metal/process_lease"
       lease.try &.close
     end
 
+    it "preserves the paired Q6_K up and mix results in both W2 row orders" do
+      lease = ML::Metal::ProcessLease.acquire
+      unless ML::Metal::Device.init!
+        pending! "Metal unavailable"
+        next
+      end
+
+      width, channels, rank, streams = 2048, 8192, 256, 4
+      type = ML::GGUF::TensorType::Q6_K
+      random = Random.new(409)
+      packed = Bytes.new(4 + channels * type.block_bytes)
+      channels.times do |row|
+        offset = 4 + row * type.block_bytes
+        192.times { |i| packed[offset + i] = random.rand(0..255).to_u8 }
+        (192...208).each { |i| packed[offset + i] = random.rand(1..23).to_u8 }
+        packed[offset + 208] = (row % 8).to_u8
+        packed[offset + 209] = 0x16_u8
+      end
+      weights = ML::MetalBuffer.new(packed.size.to_i64)
+      weights.write_bytes(packed.to_unsafe, packed.size)
+      view = MhcMetalSpecWeights::View
+      weight_view = view.new(weights, 4_i64)
+      gate = ML::MetalBuffer.new(2_i64 * channels * sizeof(Float32))
+      mix = ML::Metal::PipelineCache.get_or_compile("qwen4_mhc_mix", MHC_TEST_NORM_SOURCE)
+      batch = ML::GGUF::Qwen4::Metal::BatchProjection
+      guard = 4
+      sentinel = 9123.25_f32
+      output_offset = (guard * sizeof(Float32)).to_i64
+      output_size = 2 * width + 2 * guard
+      vectors = [1, 8].map do |salt|
+        Array.new(rank) { |i| (Math.sin((i * 17 + salt) * 0.141) * Math.cos(i * 0.951)).to_f32 }
+      end
+      rows = [21, 31].map do |salt|
+        Array.new(channels) { |i| Math.sin((i * 17 + salt) * 0.141).to_f32 }
+      end
+      rows[0][211] = Float32::NAN
+      streams.times { |plane| rows[1][plane * width + 327] = Float32::INFINITY }
+      2.times do |order|
+        input = ML::MetalBuffer.from_array(vectors.flatten)
+        normalized = ML::MetalBuffer.from_array(rows.flatten)
+        stock = ML::MetalBuffer.from_array(Array.new(output_size, sentinel))
+        fused = ML::MetalBuffer.from_array(Array.new(output_size, sentinel))
+        begin
+          command = ML::Metal::CommandBuffer.new
+          encoder = ML::Metal::ComputeEncoder.new(command)
+          begin
+            batch.encode(encoder, type, weight_view, view.new(input), view.new(gate), rank, channels, 2).should be_true
+            encoder.set_pipeline(mix)
+            encoder.set_buffer(normalized, 0)
+            encoder.set_buffer(gate, 1)
+            encoder.set_buffer(stock, 2, ML::Metal::BufferAccess::Write, offset: output_offset)
+            encoder.set_value(width.to_u32, 3)
+            encoder.set_value(streams.to_u32, 4)
+            encoder.dispatch_2d(width, 2, {256, 1})
+            batch.encode_mhc_up_mix(encoder, weight_view, view.new(input), view.new(normalized),
+              view.new(fused, output_offset, 2_i64 * width * sizeof(Float32))).should be_true
+          ensure
+            encoder.end_encoding
+          end
+          command.commit_and_wait
+
+          actual = fused.read(output_size)
+          actual.zip(stock.read(output_size)).each do |got, want|
+            (got.unsafe_as(UInt32) == want.unsafe_as(UInt32) || (got.nan? && want.nan?)).should be_true
+          end
+          (actual.first(guard) + actual.last(guard)).should eq(Array.new(2 * guard, sentinel))
+          actual[guard + order * width + 211].nan?.should be_true
+          actual[guard + (1 - order) * width + 327].should eq(Float32::INFINITY)
+          2.times do |slot|
+            actual[guard + slot * width, width].count { |x| x.finite? && !x.zero? }.should be > 2000
+          end
+        ensure
+          {input, normalized, stock, fused}.each(&.release)
+        end
+        vectors.reverse!
+        rows.reverse!
+      end
+    ensure
+      gate.try &.release
+      weights.try &.release
+      lease.try &.close
+    end
+
     it "supports the unmixed output projection and reports checkpoint workspace" do
       lease = ML::Metal::ProcessLease.acquire
       unless ML::Metal::Device.init!
