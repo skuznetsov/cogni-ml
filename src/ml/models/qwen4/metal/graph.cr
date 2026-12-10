@@ -48,6 +48,13 @@ require "./strict_argmax"
           end
         end
 
+        def q6_mhc_up_view?(suffix : String) : View?
+          info = @weights.tensor(@prefix + suffix)
+          if info.type.q6_k? && info.dims.size == 2 && info.dims[0] == 256 && info.dims[1] == 8192
+            @weights.tensor_view(info)
+          end
+        end
+
         def vector(suffix : String) : View
           @weights.vector_view(@prefix + suffix)
         end
@@ -603,7 +610,7 @@ require "./strict_argmax"
         end
 
         mixed, inject = @activation.mixed, @activation.inject
-        @mixing.encode_pre_batch(encoder, weights, "hc_attn", streams, mixed, inject, @scratch, slots)
+        @mixing.encode_pre_batch(encoder, weights, "hc_attn", streams, mixed, inject, @scratch, slots, fuse_up_mix: verify)
         case layer
         when RecurrentBlock
           layer.encode_batch(encoder, weights, mixed, @block, @scratch, @width, slots, verify: verify)
@@ -619,7 +626,7 @@ require "./strict_argmax"
         return if state_only
 
         combine(encoder, streams, temporary, slots)
-        @mixing.encode_pre_batch(encoder, weights, "hc_ffn", temporary, mixed, inject, @scratch, slots)
+        @mixing.encode_pre_batch(encoder, weights, "hc_ffn", temporary, mixed, inject, @scratch, slots, fuse_up_mix: verify)
         if staging
           @weights.moe.encode_router(encoder, weights.tensor("ffn_gate_inp.weight"), mixed, @scratch, staging.route, slots)
         else

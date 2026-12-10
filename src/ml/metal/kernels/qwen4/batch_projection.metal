@@ -306,3 +306,45 @@ kernel void qwen4_dense_batch_projection_q6k_pair_rows(
         output[ulong(out_dim) + output_pair + 1ul] = row1_total1;
     }
 }
+
+// Each group projects two adjacent channels of all four residual streams.
+kernel void qwen4_mhc_q6k_up_mix_w2(
+    device const uchar* weights [[buffer(0)]],
+    device const float* input [[buffer(1)]],
+    device const float* normalized [[buffer(2)]],
+    device float* mixed [[buffer(3)]],
+    uint group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort stream [[simdgroup_index_in_threadgroup]]) {
+    const uint channel_pair = group * 2u;
+    const uint output_pair = stream * 2048u + channel_pair;
+    const ushort row_in_pair = lane & 1u;
+    const float2 partial = qwen4_q6k_pair_partials(weights, input, output_pair + row_in_pair, lane / 2u);
+    const float neighbor0 = simd_shuffle_down(partial.x, 1);
+    const float neighbor1 = simd_shuffle_down(partial.y, 1);
+    const bool even_lane = row_in_pair == 0u;
+    const float row0_total0 = simd_sum(even_lane ? partial.x : 0.0f);
+    const float row1_total0 = simd_sum(even_lane ? neighbor0 : 0.0f);
+    const float row0_total1 = simd_sum(even_lane ? partial.y : 0.0f);
+    const float row1_total1 = simd_sum(even_lane ? neighbor1 : 0.0f);
+
+    threadgroup float gate[4][4];
+    if (lane == 0u) {
+        gate[stream][0] = row0_total0;
+        gate[stream][1] = row1_total0;
+        gate[stream][2] = row0_total1;
+        gate[stream][3] = row1_total1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (stream == 0u && lane < 4u) {
+        const uint token = lane / 2u;
+        const uint channel = channel_pair + (lane & 1u);
+        float sum = 0.0f;
+        for (uint source = 0u; source < 4u; ++source) {
+            const uint index = token * 8192u + source * 2048u + channel;
+            const float coefficient = 1.0f / (1.0f + exp(-gate[source][lane]));
+            sum += normalized[index] * coefficient;
+        }
+        mixed[token * 2048u + channel] = sum / 4.0f;
+    }
+}

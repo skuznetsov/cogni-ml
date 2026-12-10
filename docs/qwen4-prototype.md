@@ -6266,3 +6266,55 @@ and `validation-summary.log`.
 A 100 tok/s result on the same prose trace would need 16.104 ms per
 round. The index skip recovers 0.376 ms of the 4.816 ms gap in the
 mean and gives no saving at sparse-capable context limits.
+
+### Fuse the Q6_K mHC up projection with W2 stream mixing
+
+The mapped target verifier uses one threadgroup per two adjacent output
+channels. Its four SIMD groups compute the gates for the four mHC streams
+on both token rows. After one threadgroup barrier, four lanes combine
+the streams in the original FP32 order. The per-gate reduction, sigmoid
+and ordered sum stay the same. The fused path is limited to W2, width
+2,048, rank 256 and four streams with Q6_K up weights. The original
+projection and mix still handle the other cases. The fused path avoids
+materializing the gate matrix and a separate mix dispatch at both mHC
+sites in each target layer. An earlier W2 up/mix fusion did not show a
+repeatable full-command benefit. This variant uses the paired-row Q6_K
+reduction as its baseline and tests the full round at matching positions.
+
+The Release experiment at `565f2eee` used refreshed Unsloth UD-IQ4_XS
+on an M2 Max on AC, resident FP16 KV and fast prefill. The experiment
+timed the full MTP round, from before the draft through target
+verification, state resolution and output emission. Both Metal
+validators and GPU timings were disabled. Each A/B pair alternated the
+fused and stock path on matched W2 positions in opposite phases. The
+analysis excluded the first round and checked proposal and acceptance
+parity before comparing latencies.
+
+| Prompt | Median paired saving | A/B range | A/A range | Timed IDs matching greedy |
+| --- | ---: | ---: | ---: | ---: |
+| Prose, 92 IDs | 0.233 ms | +0.159 to +0.309 ms | -0.028 to +0.018 ms | 1,536/1,536 |
+| Crystal, 1,536 IDs | 0.283 ms | +0.184 to +0.370 ms | +0.014 to +0.016 ms | 1,536/1,536 |
+
+On prose, the pooled means across the four A/B pairs were 20.693 to
+20.459 ms per round, or 77.82 to 78.71 tok/s at 1.610 IDs per round.
+The corresponding budget at 100 tok/s is 16.104 ms, leaving 4.355 ms
+per round. All four Crystal pairs favored the fusion after phase
+balancing. One Crystal pair had a 0.533 ms whole-run offset, larger
+than its phase-balanced effect. The other three pairs also favored
+the fusion. Logs are in `build/qwen4-w2-mhc-up-mix/`, including
+`prose-summary.log`, `prose-means.log`, and `code-summary.log`.
+
+The Release Qwen4 suite passed all 77 examples under Metal API and GPU
+Validation. The focused operator example compared all 4,096 FP32 outputs
+bitwise with the stock projection and mix at nonzero buffer offsets,
+checked output canaries, and rejected output aliasing. Reversing the
+fused stream order in an isolated build made the bitwise assertion fail
+(`order-mutation.log`). The production dispatches matched greedy on all 128 prose IDs and all 16 IDs from the
+2,050-input replay crossing the sparse QSA cutoff, with both validators
+enabled. See `spec-validation.log` and `production-validation-summary.log`.
+
+A separate Release panel enabled fusion on every W2 target round in
+each candidate run and reversed the order between whole-run pairs. All four adjacent whole-run pairs
+favored fusion, saving 0.204 to 0.480 ms per round. The pooled means
+were 20.875 to 20.558 ms (77.15 to 78.33 tok/s), with all 1,024
+output IDs matching greedy. See `all-on-summary.log`.
