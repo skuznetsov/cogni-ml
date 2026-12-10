@@ -5829,3 +5829,49 @@ target residual between stock and fused on the 92-token prose fixture.
 See `build/qwen4-w2-mhc-up-mix/oracle-validation.log`,
 `production-specs.log`, `crossover-local.log`, `release-summary.log`,
 `code-crossover-summary.log`, `production-parity.log`, and `digest-summary.log`.
+
+### Batch BF16 PLE in the W2 verifier
+
+Batch PLE for the two-row MTP target verifier when both projections
+are BF16 and the PLE uses a hidden width of 2,048 with four streams.
+The paired projection loads each BF16 weight once and keeps the FP32
+accumulation order of the scalar projection for each row. This ports
+the PLE portion of `720b09c8` onto the W2 mHC fusion, with the paired
+projection limited to the two PLE output widths. The ordinary prefill
+configuration reserves enough PLE workspace for the verifier as well.
+
+The primary metric is elapsed time per complete MTP round on an
+M2 Max in Release, with GPU timing disabled. Complementary crossover
+arms switch paths at the same token positions. Adjacent rounds with
+opposite assignments form the order-balanced estimate. Stock A/A
+uses the same estimator with placebo assignments. All 3,072 output
+IDs in the crossover, whole-run A/B, and A/A arms matched greedy.
+Draft IDs and acceptance matched at every measured position, including
+both accepted and rejected proposals.
+
+| Prompt | Round savings in both crossover orders | Stock A/A, locally balanced | Whole-run A/B steady TG (tok/s) | Stock A/A steady TG (tok/s) |
+| --- | ---: | ---: | --- | --- |
+| Prose, 92 tokens | 0.307, 0.242 ms | +0.010 ms | 75.38 → 76.59, 74.60 → 76.77 | 76.02 vs 75.26 |
+| Held-out prose, 91 tokens | 0.330, 0.285 ms | -0.048 ms | 73.56 → 73.62, 73.00 → 73.91 | 74.00 vs 72.85 |
+| Crystal, 1,536 tokens | 0.266, 0.206 ms | — | — | — |
+
+Batching saves about **0.3 ms per complete round** on the two prose
+fixtures. The crossover favored batching in 137 of 146 locally balanced
+prose samples. Raw steady TG describes the individual runs. The A/A TG
+differences reached 1.15 tok/s.
+
+The BF16 projections matched the scalar reference bitwise at both
+output widths. The PLE history test rejects the second row, retries the
+position in another W2 tile, and continues at W1. Narrow outputs match
+bitwise, and a mutation that reads the rejected row fails the test.
+All 75 Qwen4 specs passed under Metal API and GPU Validation.
+
+An untimed replay matched both target residual rows bitwise across 79
+and 80 W2 verifications on the two prose fixtures. The uninstrumented
+build matched greedy on both prose prompts, on Crystal, and on prose
+with ordinary prefill (512/512 IDs). It also matched 16/16 IDs from a
+2,050-token prompt crossing the QSA cutoff under both validators.
+
+See `build/qwen4-w2-bf16-ple/measure-summary.log`,
+`final-bitwise-specs.log`, `rewind-bitwise-mutant.log`, `production.jsonl`,
+`production-cutoff.jsonl`, and `hidden-digest-summary.log`.

@@ -54,6 +54,36 @@ kernel void qwen4_dense_batch_projection_bf16(
     }
 }
 
+// Share each BF16 load across both W2 PLE rows while preserving the
+// scalar GEMV column order and SIMD reduction.
+kernel void qwen4_dense_bf16_pair_2048(
+    device const ushort* weights [[buffer(0)]],
+    device const float* input [[buffer(1)]],
+    device float* output [[buffer(2)]],
+    constant uint& out_dim [[buffer(4)]],
+    uint group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort simdgroup [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint in_dim = 2048u;
+    const uint row = group * QWEN4_BATCH_OUTPUTS_PER_GROUP + uint(simdgroup);
+    if (row >= out_dim) return;
+    device const ushort* w = weights + row * in_dim + uint(lane);
+    device const float* x = input + uint(lane);
+    float first = 0.0f;
+    float second = 0.0f;
+    for (uint k = 0u; k < in_dim; k += QWEN4_BATCH_SIMD_WIDTH) {
+        const float weight = as_type<float>(uint(w[k]) << 16u);
+        first += weight * x[k];
+        second += weight * x[k + in_dim];
+    }
+    first = simd_sum(first);
+    second = simd_sum(second);
+    if (lane == 0u) {
+        output[row] = first;
+        output[row + out_dim] = second;
+    }
+}
+
 // Q6_K specialization using the same block ownership and quantized SIMD
 // accumulation as simd_mv_q6k_f32. Each SIMD lane decodes one block slice once
 // and reuses its four scaled sums across the four token rows.

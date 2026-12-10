@@ -96,20 +96,23 @@ require "../src/ml/metal/process_lease"
 
       view = ML::GGUF::Qwen4::Metal::Ple::View
       position = 0
-      {49, 3, 33, 49}.each do |rows|
-        expected = Array(Array(Float32)).new(rows) do |slot|
+      # Reject the second row of one W2 tile and overwrite it in the next.
+      # The scalar reference never sees the rejected row.
+      { {49, 49}, {2, 1}, {2, 2}, {1, 1}, {33, 33}, {49, 49} }.each do |rows, accepted|
+        expected = [] of Array(Float32)
+        rows.times do |slot|
           x = values.call(width)
           residual = values.call(channels)
           (embedding.contents.as(Float32*) + slot * width).copy_from(x.to_unsafe, width)
           (input.contents.as(Float32*) + slot * channels).copy_from(residual.to_unsafe, channels)
-          oracle.apply(x, residual.each_slice(width).to_a).flatten
+          expected << oracle.apply(x, residual.each_slice(width).to_a).flatten if slot < accepted
         end
 
         command = ML::Metal::CommandBuffer.new
         encoder = ML::Metal::ComputeEncoder.new(command)
         begin
           weights = PleFixtureWeights.new(encoder, buffers)
-          rows.times do |slot|
+          accepted.times do |slot|
             embedding_offset = (slot * width * sizeof(Float32)).to_i64
             residual_offset = (slot * channels * sizeof(Float32)).to_i64
             gpu.encode(encoder, weights, view.new(embedding, embedding_offset), view.new(input, residual_offset),
@@ -122,15 +125,19 @@ require "../src/ml/metal/process_lease"
           encoder.end_encoding
         end
         command.commit_and_wait
-        scalar = output.read(rows * channels)
-        batched = batched_output.read(rows * channels)
-        batched.each_with_index do |actual, i|
-          actual.should be_close(scalar[i], 3.0e-5_f32)
+        scalar = output.read(accepted * channels)
+        batched = batched_output.read(accepted * channels)
+        if rows <= 2
+          batched.map(&.unsafe_as(UInt32)).should eq(scalar.map(&.unsafe_as(UInt32)))
+        else
+          batched.each_with_index do |actual, i|
+            actual.should be_close(scalar[i], 3.0e-5_f32)
+          end
         end
         scalar.each_with_index do |actual, i|
           actual.should be_close(expected[i // channels][i % channels], 3.0e-6_f32)
         end
-        position += rows
+        position += accepted
       end
     ensure
       gpu.try &.close
