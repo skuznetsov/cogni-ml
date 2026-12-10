@@ -6520,3 +6520,53 @@ and the raw `screen.jsonl`, `panel.jsonl`, `compact.jsonl`, and
 `compact-reverse.jsonl` in that directory. `summarize.py` and
 `check_compact.py` check output and proposal traces and report the full
 round and wall estimators.
+
+### Assemble complete Q5_K codes in the W2 GDN projection
+
+On the matched prose anchors in
+`build/qwen4-w2-refresh/diag/matched.log`, the GDN input projection
+had the largest measured W1-to-W2 increment. The split-encoder
+diagnostic attributed 1.402 ms to these 30 Q5_K projections and
+0.935 ms to routed Q4_K down. The extra time establishes priorities
+for a probe. It does not establish recoverable savings.
+
+At `2fcf5c13`, a scratch kernel combined each Q5_K code's low nibble
+and high bit before the dot product. It keeps the packed loads,
+dispatch geometry, scales and minimum correction. Four FP32
+accumulators replace the eight that sum the planes separately, which
+changes the order of floating-point operations. The integer decoding
+check matched all 524,288 lane, nibble and high-bit cases.
+
+Only the target's W2 GDN input projections took the alternate kernel.
+Both arms used the experimental 65,536-row draft. Release runs on
+M2 Max on AC used the refreshed Unsloth UD-IQ4_XS checkpoint,
+resident FP16 KV, fast prefill, 92 prose input IDs and 128 output IDs.
+The host clock covered the full MTP round from before draft submission
+through verification, state resolution and emission. GPU timestamps
+and Metal validators were disabled in the timing panel.
+
+The alternating-round crossover paired identical positions, proposals
+and acceptance, with the first proposal excluded from time estimates.
+The four phase-balanced A/B pairs added 0.418 to 0.524 ms per round.
+The two A/A pairs reported apparent savings of 0.028 and 0.283 ms.
+All 1,536 timed output IDs matched greedy. With Metal API and GPU
+Validation enabled, both arms also matched all 256 output IDs.
+
+With the candidate enabled for the whole generation, three of four
+pairs slowed. The pooled round averaged 19.685 to 20.098 ms and
+median steady generation moved from 82.18 to 80.04 tok/s. The four
+position-paired median changes were +0.671, +0.602, -0.090 and
++0.465 ms. All 1,024 output IDs matched greedy and all proposal traces
+matched across arms. Both arms accepted 48 of 78 timed proposals,
+which permits 16.154 ms per round to reach 100 tok/s. This panel's
+stock margin to that budget was 3.531 ms. The faster prior panel's
+stock margin was 3.073 ms.
+
+Keep the production packed projection. The Release measurements
+reject this change in accumulation order as a throughput improvement
+on the tested prose workload. They leave the cause of the kernel
+slowdown and the performance of other W2 layouts open. Source and
+raw traces are in `build/qwen4-w2-q5k-fullcode/`. Run
+`python3 check_codes.py`, `python3 cross.py cross.jsonl` and
+`python3 all_on.py all-on.jsonl validation.jsonl` there to check
+the integer mapping and compare the recorded outputs and rounds.
