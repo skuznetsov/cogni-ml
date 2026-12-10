@@ -5938,3 +5938,57 @@ at W2. Crystal saved 0.008 and 0.012 ms, against an A/A difference of
 of 0.050 ms. Generated IDs and verification decisions matched in all
 four pairs. The measurements do not establish an end-to-end gain
 for this change. See `build/qwen4-w2-head-mix/crossover-summary.log`.
+
+### Narrow decode geometry and router selector ablations
+
+These experiments used the 1,536-token Crystal and 92-token prose
+fixtures on M2 Max with the Unsloth UD-IQ4_XS checkpoint. Each
+crossover paired identical target positions with alternating enabled
+and disabled dispatches. All pairs matched continuation IDs and MTP
+proposals and acceptance decisions.
+
+- **mHC down/inject.** Two output rows per threadgroup instead of four
+  saved 0.093–0.148 ms on W1 across the four crossover pairs. Crystal
+  W2 changed by -0.048 and +0.096 ms in the savings convention.
+  With GPU timing disabled, the median paired greedy throughput gain
+  across four pairs was +0.275% on Crystal and -2.166% on prose.
+  A/A changes were -0.006% and +0.418%. The two negative prose
+  pairs included the two fastest stock runs, making the prose result
+  sensitive to the spread between runs. The four-row path remains
+  the default. See `build/qwen4-mhc-down-r2/crossover-summary.log`
+  and `build/qwen4-mhc-down-r2/release-summary.log`.
+- **Router lane selector.** Computing four even/odd probability
+  maxima in parallel before the existing SIMD reductions retained the
+  probability and expert-ID comparison order. Crystal W2 savings
+  were -0.088 and -0.012 ms, and prose savings were -0.062 and
+  -0.173 ms. A/A differences were +0.011 and +0.050 ms. W1 did not
+  show a repeatable improvement. Keep the existing lane scan.
+  See `build/qwen4-moeroute-lane-pairs/crossover-summary.log`.
+- **Aligned 4,096-to-2,048 Q8_0.** Specializing the existing NR4
+  projection for full row and input-block tiles covers 30 GDN output
+  projections and 10 QSA output projections. W2 saved 0.111 and
+  0.124 ms on Crystal and 0.102 and 0.131 ms on prose. The respective
+  A/A differences were -0.023 and -0.001 ms. W1 was mixed.
+  In six W2-only A/B pairs per fixture with GPU timing disabled,
+  median MTP throughput changed by -0.094% on Crystal (2/6 faster)
+  and +0.400% on prose (5/6 faster). A/A changes reached 2.64% in
+  magnitude. A second position-matched crossover used monotonic
+  host time from the start of the draft/target round through target
+  state resolution, with GPU timing disabled. On prose, both pairs
+  saved 0.110–0.115 ms against A/A differences of 0.022–0.031 ms.
+  Crystal saved +0.013 and +0.138 ms against A/A differences of
+  +0.073 and +0.245 ms. Crystal therefore remains unresolved at the
+  end-to-end level. Keep the general NR4 dispatch in production.
+  See `build/qwen4-q8-gdn-out-fixed/crossover-summary.log`,
+  `build/qwen4-q8-gdn-out-fixed/release-summary.log`, and
+  `build/qwen4-q8-w2-round-wall/round-wall-summary.log`.
+- **GDN dispatch calibration.** Inserting one empty SIMD-group
+  dispatch between convolution and Q/K normalization in each of the
+  30 GDN blocks on W2 changed full-target GPU time by the equivalent
+  of +0.045 and -0.018 ms saved on Crystal and -0.042 and -0.079 ms on
+  prose. The corresponding A/A differences were -0.041 and +0.002 ms.
+  The Crystal effect is mixed, and the largest measured penalty on
+  prose was 0.079 ms for the 30 extra dispatches. This isolates the
+  cost of adding dispatches at those boundaries. A fusion that also
+  removes data movement would require a separate measurement.
+  See `build/qwen4-gdn-dispatch-calibration/crossover-summary.log`.
