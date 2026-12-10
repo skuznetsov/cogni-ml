@@ -210,3 +210,31 @@ kernel void qwen4_moe_combine(
     const ulong shared_offset = ulong(token) * ulong(hidden) + ulong(channel);
     output[index] = value + shared_gate * shared_down[shared_offset];
 }
+
+// Keep each channel's ordered MoE sum in a register for all four mHC streams.
+kernel void qwen4_moe_mhc_combine_w2(
+    device const float* expert_down [[buffer(0)]],
+    device const float* route_weights [[buffer(1)]],
+    device const float* shared_down [[buffer(2)]],
+    device const float* shared_gate_logits [[buffer(3)]],
+    device const float* streams [[buffer(4)]],
+    device const float* inject [[buffer(5)]],
+    device float* output [[buffer(6)]],
+    constant uint& top_k [[buffer(7)]],
+    uint2 position [[thread_position_in_grid]]) {
+    const uint token = position.y;
+    const uint channel = position.x;
+    const ulong route_base = ulong(token) * ulong(top_k);
+    float value = 0.0f;
+    for (uint rank = 0u; rank < top_k; ++rank) {
+        const ulong route = route_base + ulong(rank);
+        value += expert_down[route * 2048u + channel] * route_weights[route];
+    }
+    const float shared_gate = qwen4_moe_sigmoid(shared_gate_logits[token]);
+    const float block = value + shared_gate * shared_down[token * 2048u + channel];
+    for (uint stream = 0u; stream < 4u; ++stream) {
+        const float scatter = 2.0f / (1.0f + exp(-inject[token * 4u + stream]));
+        const uint residual = (token * 4u + stream) * 2048u + channel;
+        output[residual] = streams[residual] + block * scatter;
+    }
+}

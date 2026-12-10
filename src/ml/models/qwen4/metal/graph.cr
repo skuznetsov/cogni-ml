@@ -634,14 +634,18 @@ require "./strict_argmax"
           bound = @resident_moe[index] ||= @weights.moe.bind_weights(@weights.gguf, index) do |info|
             @weights.tensor_view(info)
           end
-          @weights.moe.encode(encoder, bound, mixed, @block, @scratch, slots, last_row_only: last_row_only)
-          if last_row_only
-            slot = slots - 1
-            channels = @width * @streams
-            @mixing.encode_combine(encoder, row(temporary, slot, channels), row(@block, slot, @width),
-              row(inject, slot, @streams), row(streams, slot, channels), 1)
+          if verify && slots == 2 && @width == 2048 && @streams == 4
+            @weights.moe.encode(encoder, bound, mixed, streams, @scratch, slots, residual: {temporary, inject})
           else
-            combine(encoder, temporary, streams, slots)
+            @weights.moe.encode(encoder, bound, mixed, @block, @scratch, slots, last_row_only: last_row_only)
+            if last_row_only
+              slot = slots - 1
+              channels = @width * @streams
+              @mixing.encode_combine(encoder, row(temporary, slot, channels), row(@block, slot, @width),
+                row(inject, slot, @streams), row(streams, slot, channels), 1)
+            else
+              combine(encoder, temporary, streams, slots)
+            end
           end
         end
       end

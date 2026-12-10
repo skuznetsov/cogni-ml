@@ -136,7 +136,11 @@ require "./batch_projection"
       def encode(encoder : ML::Metal::ComputeEncoder, weights : Weights, input : View,
                  output : View, workspace : View, tokens : Int32, *, compact_route : Route? = nil,
                  compact_experts : Int32 = 0, compact_groups : View? = nil,
-                 compact_group_count : Int32 = 0, last_row_only : Bool = false) : Nil
+                 compact_group_count : Int32 = 0, last_row_only : Bool = false,
+                 residual : {View, View}? = nil) : Nil
+        if residual && (tokens != 2 || @hidden != 2048 || compact_route || last_row_only)
+          raise ArgumentError.new("Fused Qwen4 residual requires resident W2 with width 2048 and four mHC streams")
+        end
         if last_row_only && (tokens != MMA_DOWN_M64_TOKENS || !mma_prefill?(tokens) || compact_route)
           raise ArgumentError.new("Qwen4 last-row MoE requires resident W2048 MMA")
         end
@@ -167,17 +171,26 @@ require "./batch_projection"
         io_bytes = tokens.to_i64 * @hidden * sizeof(Float32)
         total = sizes.sum
         input.validate!(io_bytes, "MoE input")
-        output.validate!(io_bytes, "MoE output")
+        output_bytes = residual ? io_bytes * 4 : io_bytes
+        output.validate!(output_bytes, "MoE output")
         workspace.validate!(total, "MoE workspace")
-        if workspace.overlaps?(total, input, io_bytes) || workspace.overlaps?(total, output, io_bytes) ||
-           output.overlaps?(io_bytes, input, io_bytes)
+        if residual
+          { {residual[0], output_bytes}, {residual[1], 8_i64 * sizeof(Float32)} }.each do |view, bytes|
+            view.validate!(bytes, "MoE residual input")
+            if output.overlaps?(output_bytes, view, bytes) || workspace.overlaps?(total, view, bytes)
+              raise ArgumentError.new("Qwen4 MoE residual inputs must not overlap writable views")
+            end
+          end
+        end
+        if workspace.overlaps?(total, input, io_bytes) || workspace.overlaps?(total, output, output_bytes) ||
+           output.overlaps?(output_bytes, input, io_bytes)
           raise ArgumentError.new("Qwen4 MoE input, output and workspace must be disjoint")
         end
         if compact_route
           route_bytes = tokens.to_i64 * @top_k * sizeof(UInt32)
           {compact_route.ids, compact_route.probabilities}.each do |view|
             view.validate!(route_bytes, "packed MoE route")
-            if workspace.overlaps?(total, view, route_bytes) || output.overlaps?(io_bytes, view, route_bytes)
+            if workspace.overlaps?(total, view, route_bytes) || output.overlaps?(output_bytes, view, route_bytes)
               raise ArgumentError.new("Qwen4 MoE writable views must not overlap the route")
             end
           end
@@ -188,7 +201,7 @@ require "./batch_projection"
         if groups = compact_groups
           group_bytes = compact_group_count.to_i64 * EXPERT_GROUP_DESCRIPTOR_WORDS * sizeof(UInt32)
           groups.validate!(group_bytes, "compact expert descriptors")
-          if workspace.overlaps?(total, groups, group_bytes) || output.overlaps?(io_bytes, groups, group_bytes)
+          if workspace.overlaps?(total, groups, group_bytes) || output.overlaps?(output_bytes, groups, group_bytes)
             raise ArgumentError.new("Qwen4 compact expert descriptors must not overlap writable views")
           end
           if compact_route
@@ -210,7 +223,7 @@ require "./batch_projection"
           {weights.shared_down, shared_weight_bytes(@shared, @hidden)},
         }.each do |weight, bytes|
           weight.validate!(bytes, "MoE weights")
-          if workspace.overlaps?(total, weight, bytes) || output.overlaps?(io_bytes, weight, bytes)
+          if workspace.overlaps?(total, weight, bytes) || output.overlaps?(output_bytes, weight, bytes)
             raise ArgumentError.new("Qwen4 MoE writable views must not overlap weights")
           end
         end
@@ -305,6 +318,8 @@ require "./batch_projection"
           shared_logit = View.new(shared_logit.buffer, shared_logit.offset + slot * sizeof(Float32))
           output = View.new(output.buffer, output.offset + slot * row_bytes)
           encode_combine(encoder, down, probabilities, shared_down, shared_logit, output, 1)
+        elsif residual
+          encode_residual_combine(encoder, down, probabilities, shared_down, shared_logit, residual, output)
         else
           encode_combine(encoder, down, probabilities, shared_down, shared_logit, output, tokens)
         end
@@ -599,6 +614,16 @@ require "./batch_projection"
         encoder.set_buffer(up.buffer, 1, offset: up.offset)
         encoder.set_value(count.to_u32, 2)
         encoder.dispatch_1d(count)
+      end
+
+      private def encode_residual_combine(encoder, down, probabilities, shared_down, shared_logit, residual, output) : Nil
+        encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen4_moe_mhc_combine_w2", KERNELS))
+        {down, probabilities, shared_down, shared_logit, residual[0], residual[1]}.each_with_index do |view, index|
+          encoder.set_buffer(view.buffer, index, offset: view.offset)
+        end
+        encoder.set_buffer(output.buffer, 6, ML::Metal::BufferAccess::Write, offset: output.offset)
+        encoder.set_value(@top_k.to_u32, 7)
+        encoder.dispatch_2d(2048, 2, {64, 1})
       end
 
       private def encode_combine(encoder, down, probabilities, shared_down, shared_logit, output, tokens) : Nil

@@ -6318,3 +6318,74 @@ each candidate run and reversed the order between whole-run pairs. All four adja
 favored fusion, saving 0.204 to 0.480 ms per round. The pooled means
 were 20.875 to 20.558 ms (77.15 to 78.33 tok/s), with all 1,024
 output IDs matching greedy. See `all-on-summary.log`.
+
+### Match W1 greedy and W2 verification on prose positions
+
+On the 92-ID prose prompt, match a real MTP target command to the greedy
+command at the same anchor position. Both consume the same committed
+prefix. The W2 command also consumes the actual draft proposal, including
+the 31 rejected proposals out of 79 positions. Reverse the order of W1 and
+W2 runs and compare only matched positions. Both MTP replays emitted the same
+128 IDs as greedy. The target command uses the native verifier, including
+rollback snapshots and the W2 output head.
+
+| Order | Positions | W1 median GPU time | W2 median GPU time | Median paired W2 minus W1 |
+| --- | ---: | ---: | ---: | ---: |
+| W1 then W2 | 79 | 14.209 ms | 18.068 ms | 3.621 ms |
+| W2 then W1 | 79 | 14.552 ms | 17.499 ms | 3.046 ms |
+
+A separate split-encoder diagnostic checked 12 of the positions. Its
+largest paired GPU-time increases were the GDN Q5_K input projection
+(1.402 ms), routed Q4_K down (0.935 ms), the vocabulary projection
+(0.570 ms), and routed IQ4_XS gate/up/activation (0.457 ms). Splitting
+the encoder changes execution and timing. Use these figures to rank
+candidates. The isolated Q5_K reuse and routed-down dedup probes in
+earlier sections did not produce a reproducible full-round gain on this
+configuration. See `build/qwen4-w2-refresh/diag/matched.log`.
+
+### Fuse the W2 MoE sum with the FFN mHC residual scatter
+
+The mapped verifier computes the ordered routed sum and shared contribution
+once per token and channel. The result stays in a register through four
+mHC residual updates. The fused path is restricted to resident W2 target
+verification at width 2,048 with four streams. The scheduler and draft
+depth stay the same, and routed experts still consume the same weights.
+
+For the Release measurements at `b7fb3468` the same instrumented host binary
+timed the complete MTP round, from before draft through target verification,
+state resolution and output emission. GPU timestamps and Metal validation
+were disabled. The test used refreshed Unsloth UD-IQ4_XS, resident FP16 KV,
+fast prefill and an M2 Max on AC. The comparison omitted the first round and
+matched positions, proposals and acceptance.
+
+On prose, the four opposite-phase A/B pairs saved 0.086 to 0.165 ms
+per round by the phase-balanced estimator (median 0.121 ms). The two
+stock controls measured -0.017 and -0.007 ms. Two pairs had whole-run
+offsets above 0.3 ms. An independent recomputation using adjacent rounds
+within each run and balancing the two phases found a 0.115 ms median
+saving, with every A/B pair ahead of both controls. All 1,536 IDs matched
+greedy. With fusion enabled on every W2 round, three of four adjacent
+whole-run pairs improved and the fourth moved by -0.009 ms. The pooled
+full round averaged 20.623 to 20.426 ms (78.09 to 78.84 tok/s at 1.610
+IDs per round). All 1,024 IDs matched greedy.
+
+Dropping the fastest pair reduces the whole-run saving to 0.101 ms.
+At the observed acceptance rate, 100 tok/s requires 16.104 ms per round,
+about 4.32 ms below the measured all-fused mean.
+
+The Crystal holdout (1,536 input IDs and 128 generated IDs) matched
+greedy on all 1,280 output IDs. Its phase-balanced differences ranged
+from a 0.040 ms loss to a 0.122 ms gain. Run offsets exceeded 0.3 ms
+and the A/A control moved by -0.163 ms. This panel found no repeatable
+slowdown. It does not establish a precise code speedup. Logs are in
+`build/qwen4-w2-refresh/candidate/{prose,all-on,code}-summary.log`.
+
+All 78 Release specs passed under Metal API and GPU Validation. The
+direct MoE dispatch fixture compared 16,384 FP32 output words bitwise
+against the stock MoE and mHC dispatches, checked canaries, and rejected
+unsupported shapes and overlapping writable views. Shifting the host
+inject binding by one Float32 in an isolated build made all 16,384
+words differ and the parity assertion fail. Final full-model validation
+matched greedy on 128/128 prose IDs and 16/16 IDs across the sparse QSA
+cutoff. See `spec-validation.log`, `host-mutation.log`, and
+`production-validation-summary.log` in the same directory.

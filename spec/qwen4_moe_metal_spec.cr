@@ -1,5 +1,6 @@
 require "./spec_helper"
 require "../src/ml/models/qwen4/metal/moe"
+require "../src/ml/models/qwen4/metal/mhc"
 require "../src/ml/metal/process_lease"
 
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
@@ -115,6 +116,87 @@ require "../src/ml/metal/process_lease"
   end
 
   describe Qwen4Moe do
+    it "preserves the stock W2 MoE residual bits and validates the fused views" do
+      lease = ML::Metal::ProcessLease.acquire
+      buffers = [] of ML::MetalBuffer
+      begin
+        unless ML::Metal::Device.init!
+          pending!("Metal device is unavailable")
+          next
+        end
+        width, intermediate, shared, experts, top_k = 2048, 256, 256, 9, 8
+        slots, streams = 2, 4
+        moe = Qwen4Moe.new(width, intermediate, shared, experts, top_k)
+        mixing = ML::GGUF::Qwen4::Metal::Mhc.new(width, streams, 256, 1.0e-6_f32)
+        random = Random.new(1717_u64)
+        canary = -12345.0_f32
+        random_view = ->(n : Int32) do
+          values = Array(Float32).new(n + 2) { (random.rand.to_f32 - 0.5_f32) * 2.0_f32 }
+          buffer = ML::MetalBuffer.from_array(values)
+          buffers << buffer
+          Qwen4Moe::View.new(buffer, 4_i64)
+        end
+        packed_view = ->(kind : ML::GGUF::TensorType, n : Int32, seed : UInt64) do
+          bytes = qwen4_moe_packed(kind, n, seed)
+          buffer = ML::MetalBuffer.new(bytes.size.to_i64 + 8)
+          buffers << buffer
+          (buffer.contents.as(UInt8*) + 8).copy_from(bytes.to_unsafe, bytes.size)
+          Qwen4Moe::View.new(buffer, 8_i64)
+        end
+        weights = Qwen4Moe::Weights.new(random_view.call(width * experts), random_view.call(width),
+          packed_view.call(ML::GGUF::TensorType::IQ4_XS, width * intermediate * experts, 23_u64),
+          packed_view.call(ML::GGUF::TensorType::IQ4_XS, width * intermediate * experts, 24_u64),
+          packed_view.call(ML::GGUF::TensorType::Q4_K, intermediate * width * experts, 25_u64),
+          packed_view.call(ML::GGUF::TensorType::Q8_0, width * shared, 26_u64),
+          packed_view.call(ML::GGUF::TensorType::Q8_0, width * shared, 27_u64),
+          packed_view.call(ML::GGUF::TensorType::Q8_0, shared * width, 28_u64))
+        input = random_view.call(slots * width)
+        block = random_view.call(slots * width)
+        residual = random_view.call(slots * width * streams)
+        inject = random_view.call(slots * streams)
+        workspace = ML::MetalBuffer.new(moe.workspace_bytes(slots) + 8)
+        scratch = Qwen4Moe::View.new(workspace, 8_i64)
+        size = slots * width * streams + 2
+        stock = ML::MetalBuffer.from_array(Array(Float32).new(size, canary))
+        fused = ML::MetalBuffer.from_array(Array(Float32).new(size, canary))
+        buffers.concat({workspace, stock, fused})
+        stock_view = Qwen4Moe::View.new(stock, 4_i64)
+        fused_view = Qwen4Moe::View.new(fused, 4_i64)
+        inputs = {residual, inject}
+
+        qwen4_moe_encode do |encoder|
+          expect_raises(ArgumentError, /resident W2/) do
+            moe.encode(encoder, weights, input, fused_view, scratch, 1, residual: inputs)
+          end
+          expect_raises(ArgumentError, /resident W2/) do
+            moe.encode(encoder, weights, input, fused_view, scratch, slots, last_row_only: true, residual: inputs)
+          end
+          expect_raises(ArgumentError, /resident W2/) do
+            moe.encode(encoder, weights, input, fused_view, scratch, slots,
+              compact_route: Qwen4Moe::Route.new(scratch, scratch), residual: inputs)
+          end
+          expect_raises(ArgumentError, /residual inputs must not overlap/) do
+            moe.encode(encoder, weights, input, fused_view, scratch, slots, residual: {fused_view, inject})
+          end
+          expect_raises(ArgumentError, /residual inputs must not overlap/) do
+            moe.encode(encoder, weights, input, fused_view, scratch, slots, residual: {residual, scratch})
+          end
+          moe.encode(encoder, weights, input, block, scratch, slots)
+          mixing.encode_combine(encoder, residual, block, inject, stock_view, slots)
+          moe.encode(encoder, weights, input, fused_view, scratch, slots, residual: inputs)
+        end
+        expected, actual = stock.read(size), fused.read(size)
+        {expected.first, expected.last, actual.first, actual.last}.each { |value| value.should eq(canary) }
+        expected[1, size - 2].all?(&.finite?).should be_true
+        expected[1, size - 2].should_not eq(residual.buffer.read(size)[1, size - 2])
+        actual[1, size - 2].map { |value| value.unsafe_as(UInt32) }.should eq(
+          expected[1, size - 2].map { |value| value.unsafe_as(UInt32) })
+      ensure
+        buffers.each &.release
+        lease.close
+      end
+    end
+
     it "validates base layer GGUF metadata, GGML axes and storage before invoking the binder" do
       file = File.tempfile("qwen4-moe", ".gguf")
       qwen4_moe_gguf(file)
