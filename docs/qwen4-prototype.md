@@ -6456,3 +6456,67 @@ Raw evidence: `build/qwen4-w2-geometry/screen.txt`,
 `build/qwen4-w2-attn-norm/{prose,oracle}-summary.log`, and
 `build/qwen4-w2-head-reject/{prose-summary.log,by-acceptance.log,all-panel.jsonl}`.
 Final runs are in `build/qwen4-head-validation/{panel,current,injected}/`.
+
+### Narrow draft vocabulary at fixed W2 target verification
+
+The draft Q6_K head scores 248,320 rows. The existing one-row projection
+can score a contiguous prefix by reducing its row count. The target keeps
+the full vocabulary and its verification certificate. The experiment
+changes proposals and acceptance while preserving greedy output through
+the target's normal acceptance and rollback paths.
+
+At `34a13f18`, the scratch Release driver measured complete MTP rounds by
+host clock, from before draft submission through target verification,
+state resolution and output emission. It used refreshed Unsloth UD-IQ4_XS,
+resident FP16 KV and fast prefill on M2 Max on AC, with GPU timestamps and
+both Metal validators off. Each run generated 128 IDs. The round estimator
+drops the first proposal. The wall throughput estimator runs from the
+second output ID to the last.
+
+The 92-ID English prose prompt used two separate full/short/short/full
+crossovers. The 16,384-row head saved 1.050–1.144 ms per round, with 47/79
+proposals accepted versus 48/78 for the full head. The 65,536-row head saved
+0.498–1.195 ms per round, with 48/78 accepted in every run. It moved the
+pooled mean from 20.073 to 19.227 ms and wall throughput from 80.47 to
+84.02 tok/s. At the measured 1.615 IDs per round, 100 tok/s permits
+16.154 ms, leaving 3.073 ms. The initial screen's 1.389 ms difference is
+larger than the earlier isolated draft head cost. The crossover is the
+better estimate of the round effect.
+
+A second English prose prompt kept 45/79 accepts at 65,536 rows and
+generated 82.44 tok/s. The two bracketing controls measured 67.53 and
+77.40 tok/s, limiting the precision of this one observation. On Crystal,
+the 16,384-row head slowed generation from 88.23 to 79.82 tok/s, while
+one 65,536-row run reached 91.54 tok/s. On Russian prose, 47/78 accepts
+fell to 36/89 at 65,536 rows and 29/96 at 16,384 rows. All 3,200 output
+IDs across the screen and crossover matched greedy. These workloads
+rule out a fixed vocabulary prefix as a default.
+
+The tokenizer coverage check counted original draft IDs at the same
+positions. On Russian prose, the first 16,384 rows covered 17 of 47
+accepted proposals. Adding input IDs raised coverage to 23. Adding
+Cyrillic rows covered all 47 at 34,898 rows. On Crystal, adding input IDs
+to the same prefix raised coverage from 48 to 58 of 58. These oracle
+counts measure membership of known proposals.
+
+The Russian prototype copied those 34,898 sorted Q6_K rows once into
+a 58,628,640-byte shared Metal buffer and mapped the compact argmax
+back to an original vocabulary ID before target submission. Across
+the two run orders, the full round averaged 20.168 to 19.364 ms and
+wall throughput moved from 79.35 to 82.58 tok/s. Both compact runs
+retained the original draft proposal at all 79 recorded rounds and
+the timed 47/78 acceptance. All 512 IDs in the compact panel matched
+greedy. The repeat driver hit the resident Metal budget guard on
+opening a session after a compact run. The final control ran in a
+fresh process, so this small panel establishes direction and output
+parity for the tested Russian prompt. Cold TTFT ranged from 9.3 to
+12.2 seconds and includes model mapping. It does not isolate the
+compact buffer setup cost or characterize repeated-session resource
+use. The production draft head remains full vocabulary.
+
+Reproduce and inspect using
+`build/qwen4-w2-draft-prefix/{crossover.cr,run.zsh,prompts-holdout.json}`
+and the raw `screen.jsonl`, `panel.jsonl`, `compact.jsonl`, and
+`compact-reverse.jsonl` in that directory. `summarize.py` and
+`check_compact.py` check output and proposal traces and report the full
+round and wall estimators.
