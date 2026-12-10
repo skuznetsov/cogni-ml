@@ -5848,3 +5848,36 @@ The exact rewrite matched the stock kernel on 393,216 W1 and 786,432
 W2 compared values, including offset views, and won only 9/16 pairs
 at each width. Keep the existing packed projection. See
 `build/qwen4-q5k-knockouts/summary.log`, `w1.jsonl`, and `w2.jsonl`.
+
+### Narrow Q5_K working-set ablation
+
+Two Release probes retained the packed projection's launch grid and
+arithmetic while changing the addresses it loads. Both rotated eight
+real GDN matrices from the Unsloth UD-IQ4_XS checkpoint on an M2 Max
+on AC power. The weight probe compared the 132 MiB working set with
+22 KiB of weights by masking the row index. A full-size matrix tiled
+with the same two rows separated address reuse from differences in
+weight values. The activation probe kept the real weights and pointed
+both slots at the same input row. Runtime masks kept each comparison
+on the same diagnostic pipeline.
+
+| Diagnostic | Paired W2 minus W1, full addresses | Paired W2 minus W1, reused addresses | Median paired reduction of the gap |
+| --- | ---: | ---: | ---: |
+| Real weights vs. two rows per layer, 24 panels | 47.435 us | 47.602 us | -0.333 us |
+| Tiled weights vs. the same two rows, 24 panels | 47.370 us | 47.602 us | -0.365 us |
+| Distinct input addresses vs. one input row, 20 panels | 47.660 us | 47.839 us | -0.160 us |
+
+The stock gaps in the two runs were 47.242 and 47.724 us. The
+absolute A/A paired median gap differences were at most 0.195 us.
+Both Metal validators passed the output canaries and all 884,736
+bitwise comparisons per control, including stock vs. unmasked and
+equal-value full vs. compact addresses.
+
+The roughly 47 us width penalty survives both forms of address reuse.
+This rules out working-set size as its principal driver under this
+repeated-dispatch probe. It does not separate execution throughput,
+occupancy or on-chip load cost, and it does not measure DRAM traffic
+in the full decoder. Keep the existing packed path. See
+`build/qwen4-q5k-working-set/summary.log` and
+`build/qwen4-q5k-input-reuse/summary.log` with their adjacent validation
+and timing logs.
