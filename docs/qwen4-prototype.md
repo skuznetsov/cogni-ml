@@ -6389,3 +6389,70 @@ words differ and the parity assertion fail. Final full-model validation
 matched greedy on 128/128 prose IDs and 16/16 IDs across the sparse QSA
 cutoff. See `spec-validation.log`, `host-mutation.log`, and
 `production-validation-summary.log` in the same directory.
+
+### Skip continuation scoring after a verified W2 rejection
+
+The resident MTP verifier needs the second vocabulary row only when the
+target's first row accepts the draft proposal. A prepass scores the
+proposal's Q6_K tile with the same FP32 projection code. During the main
+vocabulary dispatch, any first-row tile with a strictly higher score can
+publish rejection. Second-row SIMD groups that observe it skip their dot
+products and still publish a tile result. Ties leave the flag unset.
+Late observations cost extra work and leave the result unchanged.
+
+The reduction always computes the first-row winner. If it accepts the
+proposal despite a rejection flag, the host replays the stock one-row
+projection on the retained second hidden row before emitting the next ID.
+The flag and proposal score are initialized before each certified
+submission. Ordinary greedy and draft scoring use their existing kernels.
+
+At `4f7108e7`, four alternative routed Q4_K down geometries fell at or
+below the A/A control on matched prose rounds. Fusing the post-attention
+residual combine with FFN normalization also lost in the four
+phase-balanced pairs. The oracle that skipped the second vocabulary row
+on known rejections saved a median 0.508 ms on those rounds. The actual
+certificate followed that result: median 0.515 ms on rejected rounds,
+and the four mixed-phase prose pairs saved 0.099–0.266 ms per full round
+against A/A offsets of +0.010/+0.039 ms in the same estimator.
+
+The always-on prototype timed the complete native MTP round in Release
+with GPU timestamps and validation disabled. It used the refreshed
+Unsloth UD-IQ4_XS on M2 Max, fast prefill and resident FP16 KV. The
+first round was removed from each sample and adjacent pairs matched by
+position, proposal and acceptance. On 92-ID prose all four pairs
+improved by 0.112–0.206 ms, for a pooled 20.720 to 20.568 ms per round
+(77.72 to 78.30 tok/s). At 1.610 IDs per round the 100 tok/s budget
+is 16.104 ms, a remaining difference of 4.464 ms for this panel.
+The Crystal whole-run estimator did not resolve the effect. One pair
+included a 49.78 ms candidate round versus 20.37 ms in stock. Discarding
+that round and the preceding outlier changes the -0.471 ms pair to
++0.021 ms. The median reject-versus-accept differential was 0.454–0.670
+ms on Crystal and 0.385–0.580 ms on prose. Crystal rejects 8 of the 66
+timed proposals, so the expected overall gain is smaller than the
++0.281 to +0.349 ms measured in its other pairs. All 2,048 timed output
+IDs matched greedy across the two prompts.
+
+A second panel using the final integration paired the same positions
+with alternating run order. Prose moved from 20.807 to 20.777 ms per
+round (77.64 to 77.75 tok/s), with two wins and two losses. Crystal
+moved from 21.687 to 21.550 ms (86.63 to 87.18 tok/s), with three wins
+and one loss. Relative to accepted rounds, rejected rounds improved
+in all eight pairs by 0.240–0.694 ms. The release-to-release magnitude
+is within run-to-run variation on prose. The conditioned effect
+isolates the work removed on a verified rejection. This panel matched
+greedy on all 2,048 output IDs. At its observed prose acceptance, 100
+tok/s permits 16.154 ms for a round, leaving a 4.623 ms gap.
+
+All 78 Release specs passed with Metal API and GPU Validation. Full
+generation matched greedy on 128 prose IDs and 16 IDs across the QSA
+cutoff. The focused operator spec also passed under both validators,
+including ties, clearing the rejection flag and scoring the retained
+second row. An isolated Release build forced the rejection flag even
+when the proposal won. The production recovery path replayed the head
+114 times and matched all 272 greedy IDs across prose, Crystal and the
+sparse cutoff.
+
+Raw evidence: `build/qwen4-w2-geometry/screen.txt`,
+`build/qwen4-w2-attn-norm/{prose,oracle}-summary.log`, and
+`build/qwen4-w2-head-reject/{prose-summary.log,by-acceptance.log,all-panel.jsonl}`.
+Final runs are in `build/qwen4-head-validation/{panel,current,injected}/`.

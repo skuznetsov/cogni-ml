@@ -32,18 +32,38 @@ require "../src/ml/metal/process_lease"
             end
           end
 
-          {1, 2}.each do |tokens|
+          weight_view = Qwen4GreedyHead::View.new(weights)
+          encode = ->(inputs : Qwen4GreedyHead::View, tokens : Int32, proposal : Int32?) do
+            head.prime_verification(proposal) if proposal
             ML::Metal::Dispatch.execute_sequence do |command|
               encoder = ML::Metal::ComputeEncoder.new(command)
               begin
-                head.encode(encoder, Qwen4GreedyHead::View.new(weights), Qwen4GreedyHead::View.new(mixed), tokens)
+                head.encode(encoder, weight_view, inputs, tokens, verifying: !proposal.nil?)
               ensure
                 encoder.end_encoding
               end
             end
-            head.read(0).should eq(3)
-            head.read(1).should eq(13) if tokens == 2
           end
+
+          # Stock and later verified calls must ignore a previous rejection flag.
+          mixed_view = Qwen4GreedyHead::View.new(mixed)
+          [{1, nil}, {2, nil}, {2, 3}, {2, 7}, {2, 13}, {2, nil}, {2, 13}, {2, 3}, {2, 13}].each do |tokens, proposal|
+            encode.call(mixed_view, tokens, proposal)
+            head.read(0).should eq(3)
+            rejected = proposal == 13
+            head.verification_rejected?.should eq(rejected)
+            if rejected
+              expect_raises(IO::Error, "Qwen4 skipped the draft continuation score") { head.read(1) }
+            elsif tokens == 2
+              head.read(1).should eq(13)
+            end
+          end
+
+          # A stock replay from hidden row 1 writes its answer into slot 0.
+          row_bytes = hidden.to_i64 * sizeof(Float32)
+          encode.call(Qwen4GreedyHead::View.new(mixed, row_bytes, row_bytes), 1, nil)
+          head.verification_rejected?.should be_false
+          head.read(0).should eq(13)
         ensure
           head.close
           mixed.release

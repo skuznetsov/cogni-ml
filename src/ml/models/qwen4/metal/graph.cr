@@ -462,7 +462,7 @@ require "./strict_argmax"
 
       # Deferred inputs are written after CPU encoding but before target submission.
       def verify_draft(position : Int32, *, capture : Bool,
-                       &inputs : -> {Array(Array(Float32)), Array(Array(Float32))}) : Nil
+                       &inputs : -> {Array(Array(Float32)), Array(Array(Float32)), Int32}) : Nil
         raise IO::Error.new("Qwen4 Metal graph is closed") if @closed
         if @staging || !@greedy_head || @prefill_batch < 2
           raise ArgumentError.new("Qwen4 draft verification requires a resident MTP graph")
@@ -470,7 +470,8 @@ require "./strict_argmax"
         @captured_rows = 0
         @logits_at = nil
         fill = ->(_command : ML::Metal::CommandBuffer) do
-          embeddings, ple_embeddings = inputs.call
+          embeddings, ple_embeddings, proposal = inputs.call
+          @greedy_head.not_nil!.prime_verification(proposal)
           write_inputs(embeddings, ple_embeddings, 2)
         end
         @weights.encode(after: fill) do |encoder|
@@ -560,7 +561,7 @@ require "./strict_argmax"
             state_only: state_only_tail && last_layer, last_row_only: last_row_only && last_layer)
         end
         if greedy
-          encode_greedy_head(encoder, slots)
+          encode_greedy_head(encoder, slots, verifying: verify)
         elsif logits
           encode_head(encoder, slots - 1)
         end
@@ -568,6 +569,19 @@ require "./strict_argmax"
 
       def greedy_id(slot : Int32) : Int32
         @greedy_head.not_nil!.read(slot)
+      end
+
+      def accepted_draft_next_id : Int32
+        head = @greedy_head.not_nil!
+        return head.read(1) unless head.verification_rejected?
+
+        # A score mismatch across pipeline specializations cannot change the
+        # result: recompute the possibly incomplete second row if it is needed.
+        @weights.encode do |encoder|
+          weights = LayerWeights.new(@weights, encoder, "").tensor("output.weight")
+          head.encode(encoder, weights, row(@activation.mixed, 1, @width), 1)
+        end
+        head.read(0)
       end
 
       # The draft must finish reading this view before the next target submission.
@@ -660,10 +674,10 @@ require "./strict_argmax"
         head.project("output.weight", mixed, @logits, @width, @vocab)
       end
 
-      private def encode_greedy_head(encoder : ML::Metal::ComputeEncoder, slots : Int32) : Nil
+      private def encode_greedy_head(encoder : ML::Metal::ComputeEncoder, slots : Int32, *, verifying : Bool) : Nil
         head = LayerWeights.new(@weights, encoder, "")
         slots.times { |slot| mix_head(encoder, head, slot) }
-        @greedy_head.not_nil!.encode(encoder, head.tensor("output.weight"), @activation.mixed, slots)
+        @greedy_head.not_nil!.encode(encoder, head.tensor("output.weight"), @activation.mixed, slots, verifying: verifying)
       end
 
       private def mix_head(encoder : ML::Metal::ComputeEncoder, head : LayerWeights, slot : Int32) : View

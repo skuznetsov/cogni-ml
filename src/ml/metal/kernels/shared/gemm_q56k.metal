@@ -1213,13 +1213,15 @@ kernel void simd_mv_q6k_top2_tiles_f32(
 
 // Hoist the input fragment across output rows while keeping each row's
 // block accumulation and SIMD reduction in the original order.
-template <uint ReusedRows>
+template <uint ReusedRows, uint CertificateMode = 0>
 inline void simd_mv_q6k_top1_tiles_batch_impl(
     device const uint8_t* w_raw, device const float* x,
     device float* tile_values, device uint* tile_ids,
     uint in_dim, uint out_dim, uint tile_count,
     uint3 tgpig, ushort tiisg, ushort sgitg,
-    threadgroup float* sg_values, threadgroup uint* sg_ids)
+    threadgroup float* sg_values, threadgroup uint* sg_ids,
+    device atomic_uint* reject = nullptr,
+    device float* draft_score = nullptr, uint proposal = 0)
 {
     constexpr uint8_t kmask1 = 0x03;
     constexpr uint8_t kmask2 = 0x0C;
@@ -1248,7 +1250,16 @@ inline void simd_mv_q6k_top1_tiles_batch_impl(
     constexpr uint tile_rows_per_sg = MV6_TOP_ROWS_PER_TG / MV6_NSG;
     static_assert(tile_rows_per_sg % ReusedRows == 0);
     const uint first_row = tgpig.x * MV6_TOP_ROWS_PER_TG + sgitg;
-    for (uint tile_row = 0; tile_row < tile_rows_per_sg; tile_row += ReusedRows) {
+    // A stale load only causes extra work. Keep the SIMD reduction uniform.
+    bool skip = false;
+    if constexpr (CertificateMode == 2) {
+        if (batch_id == 1) {
+            uint rejected = 0;
+            if (tiisg == 0) rejected = atomic_load_explicit(reject, memory_order_relaxed);
+            skip = simd_broadcast_first(rejected) != 0;
+        }
+    }
+    for (uint tile_row = 0; !skip && tile_row < tile_rows_per_sg; tile_row += ReusedRows) {
         if (first_row + tile_row * MV6_NSG >= out_dim) break;
         float sumf[ReusedRows] = {};
         for (uint i = ix; i < nb; i += 2) {
@@ -1289,6 +1300,9 @@ inline void simd_mv_q6k_top1_tiles_batch_impl(
             const uint row_id = first_row + (tile_row + r) * MV6_NSG;
             if (row_id >= out_dim) continue;
             const float total = simd_sum(sumf[r]);
+            if constexpr (CertificateMode == 1) {
+                if (tiisg == 0 && row_id == proposal) *draft_score = total;
+            }
             if (tiisg == 0 && (total > best || (total == best && row_id < best_id))) {
                 best = total;
                 best_id = row_id;
@@ -1311,6 +1325,14 @@ inline void simd_mv_q6k_top1_tiles_batch_impl(
             if (v > group_best || (v == group_best && id < group_best_id)) {
                 group_best = v;
                 group_best_id = id;
+            }
+        }
+        if constexpr (CertificateMode == 2) {
+            // The flag only transitions from zero to one in this dispatch. A
+            // tie cannot certify rejection, since the proposal may win by ID.
+            if (batch_id == 0 && group_best > *draft_score &&
+                atomic_load_explicit(reject, memory_order_relaxed) == 0) {
+                atomic_store_explicit(reject, 1, memory_order_relaxed);
             }
         }
         const uint out_idx = batch_id * tile_count + tgpig.x;
@@ -1355,6 +1377,49 @@ kernel void qwen4_q6k_top1_tiles_batch_f32(
     simd_mv_q6k_top1_tiles_batch_impl<MV6_TOP_ROWS_PER_TG / MV6_NSG>(
         w_raw, x, tile_values, tile_ids, in_dim, out_dim, tile_count, tgpig, tiisg, sgitg,
         sg_values, sg_ids);
+}
+
+kernel void qwen4_q6k_certify_proposal(
+    device const uint8_t* w_raw [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* tile_values [[buffer(2)]],
+    device uint* tile_ids [[buffer(3)]],
+    constant uint& in_dim [[buffer(4)]],
+    constant uint& out_dim [[buffer(5)]],
+    constant uint& tile_count [[buffer(6)]],
+    device const uint& proposal [[buffer(7)]],
+    device float* draft_score [[buffer(8)]],
+    ushort tiisg [[thread_index_in_simdgroup]],
+    ushort sgitg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float sg_values[MV6_NSG];
+    threadgroup uint sg_ids[MV6_NSG];
+    // The following dispatch overwrites this tile before the global reduction.
+    const uint3 tile = uint3(proposal / MV6_TOP_ROWS_PER_TG, 0, 0);
+    simd_mv_q6k_top1_tiles_batch_impl<MV6_TOP_ROWS_PER_TG / MV6_NSG, 1>(
+        w_raw, x, tile_values, tile_ids, in_dim, out_dim, tile_count, tile, tiisg, sgitg,
+        sg_values, sg_ids, nullptr, draft_score, proposal);
+}
+
+kernel void qwen4_q6k_top1_certified(
+    device const uint8_t* w_raw [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* tile_values [[buffer(2)]],
+    device uint* tile_ids [[buffer(3)]],
+    constant uint& in_dim [[buffer(4)]],
+    constant uint& out_dim [[buffer(5)]],
+    constant uint& tile_count [[buffer(6)]],
+    device atomic_uint* reject [[buffer(7)]],
+    device float* draft_score [[buffer(8)]],
+    uint3 tile [[threadgroup_position_in_grid]],
+    ushort tiisg [[thread_index_in_simdgroup]],
+    ushort sgitg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float sg_values[MV6_NSG];
+    threadgroup uint sg_ids[MV6_NSG];
+    simd_mv_q6k_top1_tiles_batch_impl<MV6_TOP_ROWS_PER_TG / MV6_NSG, 2>(
+        w_raw, x, tile_values, tile_ids, in_dim, out_dim, tile_count, tile, tiisg, sgitg,
+        sg_values, sg_ids, reject, draft_score);
 }
 
 kernel void qwen35_top1_reduce_tiles(

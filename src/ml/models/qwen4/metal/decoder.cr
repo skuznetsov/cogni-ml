@@ -462,7 +462,7 @@ require "./mtp/auto_policy"
 
             return unless continues
             remaining -= 1
-            best = graph.greedy_id(1) if accepted
+            best = graph.accepted_draft_next_id if accepted
             switch_to_greedy = if policy && verification_time && resolve_started
                                  policy.observe(verification_time + (Time.instant - resolve_started), accepted ? 2 : 1)
                                end
@@ -506,7 +506,9 @@ require "./mtp/auto_policy"
         draft_tokens = pending ? [pending, input] : [input]
         verify = ->(candidate : Proc(Int32)) do
           graph.verify_draft(@position, capture: capture) do
-            graph_inputs([input, candidate.call], nil)
+            proposal = candidate.call
+            embeddings, ple_embeddings = graph_inputs([input, proposal], nil)
+            {embeddings, ple_embeddings, proposal}
           end
         end
         draft.advance(draft_tokens, prior, score_last: true, while_scoring: verify).not_nil!
