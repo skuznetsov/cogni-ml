@@ -1095,6 +1095,11 @@ For CPU-only builds:
 crystal build -Dcpu_only your_app.cr
 ```
 
+### Benchmark Across Apple Silicon Macs
+
+Run the same Qwen4 or Inkling 2 Mini workloads on multiple Macs and compare
+matched JSON reports. See the [Apple Silicon benchmark guide](docs/macos-benchmark.md).
+
 ### Benchmark Against llama.cpp
 
 Build the matched benchmark:
