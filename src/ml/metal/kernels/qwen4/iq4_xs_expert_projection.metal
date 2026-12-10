@@ -96,9 +96,40 @@ static inline float4 qwen4_iq4_xs_nr4_lookup(uint packed, threadgroup const floa
     return float4(values[indices.x], values[indices.y], values[indices.z], values[indices.w]);
 }
 
+static inline void qwen4_iq4_xs_fill_lookup(threadgroup float* values, uint tid) {
+    if (tid < 16u) values[tid] = float(qwen4_iq4_xs_values[tid]);
+}
+
+static inline void qwen4_iq4_xs_fill_lookup(threadgroup half2* values, uint tid) {
+    // The signed integer codes are exact in half. Each entry decodes both
+    // nibbles, and the dot products still operate on float.
+    for (uint code = tid; code < 256u; code += 128u) {
+        values[code] = half2(qwen4_iq4_xs_values[code & 15u], qwen4_iq4_xs_values[code >> 4u]);
+    }
+}
+
+struct Qwen4IQ4Pair {
+    float4 low;
+    float4 high;
+};
+
+static inline Qwen4IQ4Pair qwen4_iq4_xs_nr4_codes(uint packed, threadgroup const float* values) {
+    return {qwen4_iq4_xs_nr4_lookup(packed, values), qwen4_iq4_xs_nr4_lookup(packed >> 4u, values)};
+}
+
+static inline Qwen4IQ4Pair qwen4_iq4_xs_nr4_codes(uint packed, threadgroup const half2* values) {
+    const uchar4 codes = as_type<uchar4>(packed);
+    const float2 a = float2(values[codes.x]);
+    const float2 b = float2(values[codes.y]);
+    const float2 c = float2(values[codes.z]);
+    const float2 d = float2(values[codes.w]);
+    return {float4(a.x, b.x, c.x, d.x), float4(a.y, b.y, c.y, d.y)};
+}
+
 // Each SIMD group projects up to four rows. Sixteen lanes cover one block,
 // each taking eight consecutive packed bytes and both corresponding halves
 // of the input. The same input fragment is reused for all four rows.
+template <typename LookupEntry>
 static inline void qwen4_iq4_xs_expert_projection_nr4_row_group(
     device const uint* weights,
     device const packed_float4* input,
@@ -109,8 +140,8 @@ static inline void qwen4_iq4_xs_expert_projection_nr4_row_group(
     ushort thread_index,
     ushort lane,
     ushort simdgroup,
-    threadgroup float* values) {
-    if (thread_index < 16u) values[thread_index] = float(qwen4_iq4_xs_values[thread_index]);
+    threadgroup LookupEntry* values) {
+    qwen4_iq4_xs_fill_lookup(values, thread_index);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint blocks = params[0];
@@ -155,10 +186,12 @@ static inline void qwen4_iq4_xs_expert_projection_nr4_row_group(
             const float scale = float(as_type<half>(ushort(header))) * float(int(scale_lo | (scale_hi << 4u)) - 32);
             const uint packed0 = weight[2u + scale_group * 4u + half_group * 2u];
             const uint packed1 = weight[3u + scale_group * 4u + half_group * 2u];
-            float4 products = xlo0 * qwen4_iq4_xs_nr4_lookup(packed0, values);
-            products += xhi0 * qwen4_iq4_xs_nr4_lookup(packed0 >> 4u, values);
-            products += xlo1 * qwen4_iq4_xs_nr4_lookup(packed1, values);
-            products += xhi1 * qwen4_iq4_xs_nr4_lookup(packed1 >> 4u, values);
+            const auto codes0 = qwen4_iq4_xs_nr4_codes(packed0, values);
+            const auto codes1 = qwen4_iq4_xs_nr4_codes(packed1, values);
+            float4 products = xlo0 * codes0.low;
+            products += xhi0 * codes0.high;
+            products += xlo1 * codes1.low;
+            products += xhi1 * codes1.high;
             accumulators[row] += scale * ((products.x + products.y) + (products.z + products.w));
         }
     }
@@ -199,7 +232,7 @@ kernel void qwen4_iq4_xs_expert_projection_nr4_pair(
     ushort thread_index [[thread_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]],
     ushort simdgroup [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float values[16];
+    threadgroup half2 values[256];
     qwen4_iq4_xs_expert_projection_nr4_row_group(group.z == 0u ? gate_weights : up_weights,
         input, expert_ids, group.z == 0u ? gate_output : up_output,
         params, group.xy, thread_index, lane, simdgroup, values);

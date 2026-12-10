@@ -4,6 +4,7 @@ require "../mixing"
 require "../cpu/recurrent"
 require "./graph"
 require "./mtp/draft"
+require "./mtp/auto_policy"
 
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   module ML::GGUF::Qwen4::Metal
@@ -40,6 +41,7 @@ require "./mtp/draft"
 
       getter position = 0
       getter vocab_size : Int32
+      getter mtp_auto_fallback_position : Int32? = nil
 
       @failed = false
       @previous : Int32? = nil
@@ -388,7 +390,7 @@ require "./mtp/draft"
 
       # Streams one greedy sequence. Returning false from the callback ends
       # generation, including when a proposal verifies to a stop token.
-      def generate_mtp(prompt : Indexable(Int32), max_tokens : Int32, &emit : Int32 -> Bool) : Nil
+      def generate_mtp(prompt : Indexable(Int32), max_tokens : Int32, *, auto : Bool = false, &emit : Int32 -> Bool) : Nil
         raise IO::Error.new("Qwen4 session failed during an earlier token") if @failed
         draft = @draft || raise ArgumentError.new("Qwen4 MTP is disabled")
         graph = @graph.not_nil!
@@ -399,6 +401,14 @@ require "./mtp/draft"
         end
 
         begin
+          if auto && !Mtp::AutoPolicy.probe?(max_tokens)
+            best = self.class.greedy(prefill(prompt))
+            max_tokens.times do |step|
+              return unless yield best
+              best = advance_greedy(best) if step + 1 < max_tokens
+            end
+            return
+          end
           if max_tokens <= 2
             token = self.class.greedy(prefill(prompt))
             if yield(token) && max_tokens == 2
@@ -406,12 +416,28 @@ require "./mtp/draft"
             end
             return
           end
-          input, prior = seed_mtp(graph, draft, prompt)
-          return unless yield input
+          seeded = seed_mtp(graph, draft, prompt) { |first| yield first }
+          return unless seeded
+          input, prior = seeded
 
           remaining = max_tokens - 1
+          policy = if auto
+                     samples = StaticArray(Time::Span, 3).new(Time::Span.zero)
+                     samples.size.times do |i|
+                       # Consume the old capture before W1 overwrites it.
+                       draft.advance([input], prior)
+                       started = Time.instant
+                       input = advance_mtp_greedy(graph, input, capture: true)
+                       samples[i] = Time.instant - started
+                       return unless yield input
+                       prior = graph.captured_streams(0)
+                       remaining -= 1
+                     end
+                     Mtp::AutoPolicy.new({samples[0], samples[1], samples[2]})
+                   end
           pending : Int32? = nil
           while remaining > 0
+            started = policy && remaining > 1 ? Time.instant : nil
             before_verify = @position
             previous = @previous
             candidate = if remaining > 1
@@ -421,7 +447,9 @@ require "./mtp/draft"
                           nil
                         end
             best = graph.greedy_id(0)
+            verification_time = started.try { |time| Time.instant - time }
             continues = yield best
+            resolve_started = verification_time ? Time.instant : nil
             accepted = continues && candidate == best
             if candidate
               graph.resolve_verification(before_verify, accepted)
@@ -434,12 +462,25 @@ require "./mtp/draft"
 
             return unless continues
             remaining -= 1
+            best = graph.greedy_id(1) if accepted
+            switch_to_greedy = if policy && verification_time && resolve_started
+                                 policy.observe(verification_time + (Time.instant - resolve_started), accepted ? 2 : 1)
+                               end
             if accepted
-              best = graph.greedy_id(1)
               return unless yield best
               remaining -= 1
             end
             break if remaining == 0
+
+            if switch_to_greedy
+              # Verification has committed every row before the last emitted ID.
+              @mtp_auto_fallback_position = @position
+              remaining.times do
+                best = advance_mtp_greedy(graph, best)
+                return unless yield best
+              end
+              return
+            end
 
             input = best
             if remaining > 1
@@ -451,6 +492,12 @@ require "./mtp/draft"
           @failed = true
           raise ex
         end
+      end
+
+      private def advance_mtp_greedy(graph : Graph, input : Int32, *, capture : Bool = false) : Int32
+        advance_graph(graph, [input], false, capture: capture, greedy: true)
+        @position += 1
+        graph.greedy_id(0)
       end
 
       private def verify_mtp_candidate(graph : Graph, draft : Mtp::DraftGraph, input : Int32,
@@ -477,13 +524,21 @@ require "./mtp/draft"
         best
       end
 
-      private def seed_mtp(graph : Graph, draft : Mtp::DraftGraph, prompt : Indexable(Int32)) : {Int32, ExpertProjection::View}
+      private def seed_mtp(graph : Graph, draft : Mtp::DraftGraph, prompt : Indexable(Int32),
+                           & : Int32 -> Bool) : {Int32, ExpertProjection::View}?
         prior = draft.seed_residual
-        logits = nil
+        input = nil
         each_prefill_chunk(prompt) do |chunk, packed_ple|
           final_chunk = @position + chunk.size == prompt.size
           logits = advance_graph(graph, chunk, final_chunk, capture: true, packed_ple: packed_ple)
           @position += chunk.size
+          if final_chunk
+            input = self.class.greedy(logits.not_nil!)
+            # The target already has the first answer. Its captured residuals
+            # stay live while the draft consumes the final prompt chunk.
+            return nil unless yield(input)
+          end
+
           offset = 0
           chunk.each_slice(draft.prefill_batch) do |draft_chunk|
             rows = graph.captured_streams(offset, draft_chunk.size)
@@ -494,7 +549,7 @@ require "./mtp/draft"
             prior = carry ? draft.seed_residual(saved: true) : tail
           end
         end
-        {self.class.greedy(logits.not_nil!), prior}
+        {input.not_nil!, prior}
       end
 
       private def each_prefill_chunk(tokens : Indexable(Int32), &) : Nil

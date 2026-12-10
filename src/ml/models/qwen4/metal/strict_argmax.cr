@@ -54,7 +54,7 @@
         encoder.set_buffer(@result_id, 3, ML::Metal::BufferAccess::Write)
         encoder.set_buffer(@result_valid, 4, ML::Metal::BufferAccess::Write)
         encoder.set_value(@tiles.to_u32, 5)
-        encoder.dispatch_threadgroups({1, 1, 1}, {1, 1, 1})
+        encoder.dispatch_threadgroups({1, 1, 1}, {TILE_WIDTH, 1, 1})
       end
 
       def read : Int32

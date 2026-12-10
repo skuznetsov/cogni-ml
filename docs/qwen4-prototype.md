@@ -5252,3 +5252,491 @@ CLI matched all 12 generated IDs per prompt against both validated A/B
 arms, including the first token.
 
 Logs and the A/B harness are in `build/qwen4-short-gpu-greedy.cDhwvSwZ/`.
+
+### Select native MTP by measured decode cost
+
+`qwen4-generate --mtp=auto` uses the native one-block draft on eligible
+resident Metal graphs with a request budget of at least 32 output tokens.
+Smaller requests and runs with session persistence use the greedy path
+without draft seeding. Bare `--mtp` continues to select fixed W2
+verification.
+
+Auto times three W1 steps against the current prompt and uses their
+median as its reference. The draft consumes each corresponding prefix
+row without scoring. During W2, the comparison uses round wall time
+divided by actual output count, excluding the output callback. Two
+consecutive eight-round windows more than 5% slower per output than W1
+trigger a one-way switch after committing the verified prefix. Draft
+seeding and calibration still cost time on requests that start probing.
+
+The old and refreshed Unsloth GGUF shards carry the same single-draft
+metadata. With `--trace`, the CLI reports the route and a fingerprint
+of the first 4 KiB of the draft's EH projection. The fingerprint
+distinguishes these weight samples for diagnostics. Runtime selection
+uses the measured cost. No filename or fingerprint is required for a
+checkpoint to qualify.
+
+The reference stays fixed for the request. Changes in context length or
+GPU performance can affect the comparison, and a later increase in
+draft acceptance cannot re-enable MTP after a switch.
+
+Release checks on the M2 Max used the same 1,536-token Crystal and
+92-token prose fixtures with 128 generated tokens. The two MTP modes
+were interleaved in A/B/B/A order, reversed for the refreshed shard.
+Generation speed after the first token, in tokens/s:
+
+| Unsloth weights | Prompt | Greedy | Fixed MTP | Auto |
+| --- | --- | ---: | ---: | ---: |
+| Prior | Crystal | 55.56 | 80.56 | 79.58 |
+| Refreshed | Crystal | 58.17 | 76.79 | 76.40 |
+| Prior | Prose | 54.22 | 65.88 | 70.44 |
+| Refreshed | Prose | 59.45 | 67.84 | 67.34 |
+
+The table uses a single greedy reference and the median of two runs
+per MTP mode. All 2,048 generated IDs across fixed and auto runs
+matched the corresponding greedy reference. Auto kept W2 on the
+128-token runs. The eight-token runs matched greedy without preparing a
+draft. This panel checks policy behavior and parity on these fixtures.
+The short series and single greedy reference limit conclusions about
+the speed difference between weight revisions.
+
+With Metal API and GPU validation enabled, a test harness injected
+one wrong proposal and one correct proposal in separate runs near the
+sparse-QSA boundary. It forced the handoff to W1 at positions 2,054
+and 2,055, respectively. Each run matched all 48 greedy IDs. An early
+stop during calibration also returned the expected three-token prefix.
+
+The Release measurements and handoff logs are in
+`build/qwen4-mtp-auto/`.
+
+### Shared embedding work in the draft EH projection
+
+The upstream Qwen4 MTP embedding contribution is shared by all four
+hyperconnection streams. With the GGUF Q5_K EH matrix, the first eight
+blocks of each row carry the embedding and the next eight carry the
+stream hidden state. A Release prototype computed the embedding dot
+product once per token and output row. It reused each decoded hidden
+weight across the four hidden-state dot products for that token and
+skipped input concatenation.
+
+On an M2 Max, 12 matched GPU-timestamp pairs per width used the refreshed
+Unsloth EH tensor and fixed FP32 activations. The full input preparation
+and projection took 0.082/0.156 ms at draft width 1/2 on the baseline and
+0.085/0.183 ms on the candidate. The candidate won 4/12 and 0/12 pairs.
+Its largest difference against the baseline was 2.98e-7. Its largest
+difference against FP64 on sampled rows was 1.27e-7. In full Release
+runs on Crystal and prose, all 1,024 generated IDs matched the refreshed
+checkpoint's greedy reference. Startup variation made the full-run
+timings inconclusive. The isolated regression and the small absolute
+cost of EH leave the existing runtime projection in place. Metal API
+and GPU validation passed the isolated projection at both widths. The
+patch, isolated probe and logs are under `build/qwen4-native-mtp/`.
+
+### Two native proposals on the greedy trajectory
+
+`experiments/qwen4/qwen4_mtp_depth_probe.cr` rolls the same draft block
+forward a second time using its own four-stream residual before the head.
+This follows the depth-two input dependency in the T-Head SGLang
+implementation at `2265782a8ee1a22755b10cd6286080b148cd4d01`. The probe
+discards the trial attention row and verifies recovery against a run
+that makes only the first proposal. The target generates in W1
+throughout. For each fixture the probe emits 96 greedy IDs and scores
+94 starts with two future target IDs. Replay follows each width's
+accepted prefixes over those same 94 anchors.
+
+| Weights | Prompt | Neither | First only | Both | W2 outputs/round | W3 outputs/round |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Prior | Crystal 1,536 | 12 | 29 | 53 | 1.918 | 2.474 |
+| Refreshed | Crystal 1,536 | 11 | 18 | 65 | 1.880 | 2.474 |
+| Prior | Prose 92 | 33 | 41 | 20 | 1.649 | 1.918 |
+| Refreshed | Prose 92 | 36 | 25 | 33 | 1.649 | 1.958 |
+| Prior | Math 41 | 13 | 33 | 48 | 1.880 | 2.186 |
+| Refreshed | Math 41 | 15 | 12 | 67 | 1.808 | 2.474 |
+
+The first-proposal control matched all 564 IDs after trial-row
+rollback. All 576 target IDs matched the control. The 384 Crystal and
+prose target IDs also matched the frozen greedy references in
+`build/qwen4-mtp-auto/panel.jsonl`. The second draft step with rollback
+cost 2.08–2.14 ms in median wall time across these fixtures. With both
+Metal validators enabled, the 2,050-token cutoff fixture crossed the
+sparse-QSA boundary, matching all 16 greedy and 14 first-proposal IDs
+against the control. All 72 Qwen4 specs passed under the same validators.
+This replay measures agreement and proposal cost. It excludes target W3 execution,
+state transactions and draft catch-up after accepting two proposals.
+
+At 2.474 outputs per round, refreshed Crystal would need a full W3
+round under 32.2 ms to exceed the measured 76.79 tok/s fixed W2.
+Subtracting the two standalone draft steps gives about 27.9 ms
+for the W3 target and remaining overhead. Even the historical widened
+W3 target alone took 31.97 ms. W2 stays in production. Revisit depth two
+when a transactional W3 measurement meets the budget on the same
+fixtures.
+
+The six Release traces are in `build/qwen4-native-mtp/depth.jsonl`.
+The probe takes the GGUF backbone and PLE paths, a JSON object mapping
+fixture names to prompt IDs, a fixture label and an output count. The
+panel used the frozen `build/qwen4-mtp-1207/prompts.json` for Crystal
+and prose and the probe's built-in math prompt.
+
+## Stream the first MTP token before final draft seeding
+
+The target's final prefill chunk already determines the first greedy ID.
+Emit it while retaining the captured target residuals. On continuation,
+blk.40 consumes those residuals before verification begins. If the caller
+stops on the first ID, the decoder skips seeding the final prompt chunk.
+This applies to fixed MTP and to auto mode when it starts an MTP probe.
+
+An A/B/B/A Release panel with the refreshed UD-IQ4_XS checkpoint matched
+all 128 greedy IDs on every arm for both prompts. Medians were measured
+from output callbacks. Steady TG excludes the first-to-second interval.
+
+| Prompt | First-to-second gap before → after | Steady TG before → after |
+| --- | ---: | ---: |
+| Crystal 1,536 | 26.74 → 82.80 ms | 77.41 → 77.85 tok/s |
+| Prose 92 | 26.19 → 29.51 ms | 69.58 → 68.79 tok/s |
+
+The extra 56.1 ms on Crystal and 3.3 ms on prose estimate how much draft
+work moved past the first callback. Seconds of model paging variation
+dominated absolute TTFT in this panel. Total generation work with a
+continuing callback stays the same. Throughput measured from the first
+callback includes the deferred seed and can consequently read lower.
+Raw results are in `build/qwen4-w2-ple/first-release.jsonl`.
+
+With both Metal validators enabled, a 2,050-token prompt followed by
+16 outputs matched the greedy continuation through the sparse QSA
+boundary. Auto MTP cancellation on the same prompt emitted the correct
+first ID and left the draft at 1,536 while the target stopped at 2,050.
+All 72 Qwen4 specs passed under both validators. The cutoff and
+cancellation traces are `first-cutoff.jsonl` and `first-cancel.jsonl`
+in the same directory.
+
+The narrow target PLE and output mHC experiments preserved the tested
+greedy IDs, with no repeatable end-to-end gain across both prompts.
+Skipping the unscored first attention output in the draft's W2 catch-up
+preserved the proposal trace and saved 23–33 µs of draft GPU time.
+Forcing the existing FP32 matrix kernel for the draft's narrow EH
+projection added GPU time at W1 and W2. The production kernels stay
+on the existing paths. Raw panels and trial patches are in
+`build/qwen4-w2-ple`.
+
+## Decode both Q4_K scale and minimum bytes together
+
+The resident routed-down kernel for the 512-to-2,048 projection
+decodes the metadata for both adjacent 32-value sub-blocks in
+parallel. The low sub-blocks use six-bit fields. The high sub-blocks
+combine four bits from the last header word with two bits from
+the earlier words. The packed operations leave the FP32 dot
+products and their accumulation order unchanged. The generic and
+compact kernels retain the independent per-sub-block decoder.
+
+The isolated Release panel interleaved eight real model layers,
+varying the routed expert and FP32 activation. Its W2 tape shares
+four of eight experts between tokens. Twelve order-balanced
+pairs per width produced the following median stock/candidate
+GPU-time ratios.
+
+| Candidate | W1 | W2 |
+| --- | ---: | ---: |
+| Interleave four rows of packed Q4_K weights | 0.967× (2/12) | 0.996× (3/12) |
+| IQ4_XS paired gate/up constant lookup table | 0.911× (0/12) | 0.885× (0/12) |
+| IQ4_XS paired gate/up SIMD shuffle lookup | 0.326× (0/12) | 0.277× (0/12) |
+| Decode Q4_K metadata in pairs | 1.350× (12/12) | 1.307× (12/12) |
+
+The Q4_K interleave keeps the byte count. In the stock layout each
+SIMD group already loads one contiguous 32-word region per row and
+block. In separate timing controls, replacing the Q4_K payload load
+with data-dependent synthetic values ran at 0.955× at W2. Replacing
+the scale decode with a simpler expression that depends on all three
+header words ran at 1.399×. Those controls can also affect register
+liveness and instruction scheduling. The exact metadata candidate
+matched all 2,359,296 Release outputs and all 786,432 outputs checked
+with Metal API and GPU validation, including invalid expert IDs.
+The Release A/A median differences were 0.56% at W1 and 0.37% at W2.
+
+The full Release panel used the refreshed Unsloth UD-IQ4_XS
+checkpoint with FP16 KV and the same-binary dispatch switch.
+It measured the interval from the second output callback to the
+last, excluding the deferred draft seed. The comparison retained
+every timed arm, including the first negative prose pair. The
+MTP order `BABABBAAABBABAAB` includes six adjacent mixed pairs
+and two same-arm controls per prompt. The greatest absolute
+same-arm change was 2.32% on Crystal and 1.03% on prose. Thus the
+isolated A/B establishes the kernel win, and the full panel
+estimates the smaller end-to-end effect at its measured noise level.
+
+| Prompt and mode | Baseline → candidate, median tok/s | Median paired gain | Paired wins |
+| --- | ---: | ---: | ---: |
+| Crystal 1,536, greedy | 59.51 → 60.85 | +1.27% | 3/4 |
+| Prose 92, greedy | 61.09 → 62.27 | +2.06% | 4/4 |
+| Crystal 1,536, fixed MTP | 77.21 → 79.13 | +1.76% | 5/6 |
+| Prose 92, fixed MTP | 68.28 → 70.34 | +2.25% | 5/6 |
+
+The greedy order was `ABBABAAB`. Every timed run matched all 128
+tokens of the corresponding baseline greedy continuation. The raw
+panels, isolated kernel probes and test scripts are under
+`build/qwen4-q4-decode/`.
+
+With Metal API and GPU validation, all 72 Qwen4 specs passed.
+The routed-down spec compares the independent compact decoder
+and the paired decoder over 512 boundary header combinations per
+expert, plus its original randomized blocks. A/B also matched
+hashes of 12 full FP32 logit vectors per prompt in greedy mode,
+and all 16 continuation IDs on a 2,050-token prompt that crossed the
+sparse QSA cutoff in fixed MTP mode.
+
+## Reuse the packed bytes of adjacent Q5_K sub-blocks
+
+The routed expert kernel reads the high-bit byte once per lane and
+reuses each low-bit byte for its two adjacent sub-blocks. The lane
+still visits the same input elements in the same order. Each weight
+uses the original FP32 scale and minimum expression, and the SIMD
+reduction is unchanged. The dispatch shape and buffer layout stay
+unchanged.
+
+The isolated Release probe used the actual refreshed blk.40 Q5_K
+expert tensors. Gate and up project 2,048 to 512 and down projects
+512 to 2,048. Each step routes one token to eight experts, with
+non-overlapping expert sets on adjacent steps. Each timing samples
+32 steps. The three projections together took 197.52 → 145.38 µs
+per step, a 1.355× median paired speedup with 12/12 wins. The A/A
+median absolute difference was 0.23%. A two-output-row variant with
+the same byte reuse took 145.64 µs in its own panel and adds no clear
+gain. A control that omitted the input loads took 123.93 µs and
+changed the arithmetic, so it serves only as a timing comparison.
+The exact variants each matched all 786,432 Release outputs and
+294,912 outputs under Metal API and GPU validation bitwise,
+including the invalid-route NaN case.
+
+The full Release smoke test used fixed MTP, FP16 KV and a same-binary
+`ABBA` switch with 64 outputs per run. All four pairs won, with
+paired changes of +0.36% and +1.67% on Crystal and +1.31% and +1.02%
+on prose. All generated IDs matched the corresponding greedy
+control. This short panel can catch a regression and its size
+cannot isolate a roughly 52 µs saving in a full MTP round. Raw
+results are under `build/qwen4-draft-q5/`.
+
+All 72 Qwen4 specs passed under Metal API and GPU validation. On the
+2,050-token cutoff prompt, greedy and both MTP arms produced the same
+16 continuation IDs through position 2,065 under the same validators.
+An independent integer check matched every lane mapping and all
+524,288 packed-byte and high-bit combinations.
+
+## Pack narrow GDN Q5_K weight loads
+
+The W1/W2 2,048-to-12,288 GDN input projection loads the Q5_K
+payload as three eight-byte words per lane and block, then extracts the
+same codes in the original FP32 accumulation order. Dispatch requires an
+eight-byte-aligned mapped tensor. The 176-byte block stride, offsets of
+the high and low payloads, and lane offsets all preserve this alignment.
+The scalar entry point and wider projection paths remain available.
+
+Each Release probe interleaves eight real GDN tensors, totaling 132 MiB.
+On a holdout set for the final dispatch implementation, the original and
+packed W1 GPU medians were 455.0 and 441.6 µs (24/24 paired wins).
+At W2 the scalar wrapper and packed implementation took 851.8 and
+823.0 µs (21/24 wins). Median paired savings were 13.1 and 30.8 µs
+per eight layers. An A/B/A control comparing the factored scalar wrapper
+to the original had a −1.0 µs median paired difference within 10.9 µs
+A/A variation. The output checks included all rows of both tokens.
+
+Keeping both queries in one threadgroup without sharing the unpacked
+weights did not improve the stock W2 kernel (−0.09 µs paired saving,
+12/24 wins). The full-coverage control that shifts the second query's
+rows by half the matrix was 43.0 µs slower than the co-located candidate.
+This counts both colocation and traversal effects. A deliberate
+half-grid arm left exactly half the output words unwritten and was
+caught by the sentinel check. Aliasing all rows to a single physical
+row made the stock geometry slower, so it is not a useful arithmetic
+floor. Additional vector input loads did not improve the packed payload
+result reproducibly. Raw probes are under `build/qwen4-w2-gdn/`.
+
+On M2 Max with the updated Unsloth UD-IQ4_XS checkpoint, Release
+A/B/B/A panels used the same binary, FP16 KV, and 128 output tokens per
+run. Steady TG excludes the first inter-token gap.
+
+| Prompt | Mode | Scalar tok/s | Packed tok/s | Paired wins |
+| --- | --- | ---: | ---: | ---: |
+| Crystal (1,536 tokens) | greedy | 61.30 | 61.63 | 2/2 |
+| Prose (92 tokens) | greedy | 61.12 | 62.01 | 1/2 |
+| Crystal (1,536 tokens) | MTP | 78.62 | 79.27 | 2/2 |
+| Prose (92 tokens) | MTP | 70.19 | 70.83 | 2/2 |
+
+All 128 continuation IDs agreed with scalar greedy in every timed run.
+The full-model differences are small, and the paired operator probe is
+stronger evidence for the speedup. Metal API and GPU validation passed
+all 72 Qwen4 specs and the separate packed operator probe.
+The 12 full FP32 logit vectors per prompt matched bitwise. Both MTP
+arms matched all 16 greedy IDs on the 2,050-token prompt through the
+sparse-QSA cutoff under the same validators.
+
+A split-half W2 kernel shared unpacked codes between tokens and
+preserved every compared output bit. Its byte-load version saved
+50.1 µs per eight layers against the original scalar kernel in
+24/24 pairs. Direct comparisons with the packed production kernel
+changed sign with run order. A holdout set showed a 78.9 µs benefit
+with 18/24 wins in one order, within its 97.0 µs A/A variation, and
+roughly 5 µs in the reverse order. Using packed loads inside the
+split-half kernel was 28.7 µs slower than the production kernel
+(1/24 wins). The split-half experiments stay out of production.
+
+A follow-up on eight different layers (138,412,032 bytes) swapped the
+packed and scalar W2 kernels between the baseline and middle slots.
+The packed kernel saved 25.8 and 26.8 µs in the two orders, winning
+43/48 pairs in total. Scalar against itself showed a 1.0 µs signed
+median difference. See `build/qwen4-w2-gdn/prod-reverse.jsonl`.
+
+## Paired IQ4_XS codebook for narrow routed projections
+
+Each byte in an IQ4_XS weight block encodes two signed codebook entries.
+The resident paired gate/up kernel now looks up both entries together
+in a 256-entry threadgroup table. The entries are exactly representable
+in `half2`; the kernel converts them back to FP32 before the existing
+multiply, accumulation and reduction sequence. The table costs 1 KiB
+per threadgroup and is initialized by the existing 128 threads before
+the existing barrier. Wider and compact routes still use the 16-entry
+FP32 codebook in the single-projection kernel.
+
+On an eight-layer M2 Max Release holdout, with four of the eight expert
+routes shared between the two W2 tokens, the paired projection kernel
+ran 1.185× faster at W1 and 1.133× at W2 (12/12 wins each).
+Median absolute A/A variation was 0.95% and 0.33%, respectively.
+All 1,179,648 output words matched, including invalid-expert NaNs.
+An earlier panel also found the 256-entry FP32 pair table flat or slower
+and the signed-byte pair table 12% slower at W2. See
+`build/qwen4-iq4-pairlookup/{production,half,float,char}.jsonl`.
+
+In the full-model same-binary Release A/B/B/A on the updated Unsloth
+UD-IQ4_XS checkpoint, each arm generated 128 tokens with FP16 KV.
+Steady TG excludes the first inter-token gap.
+
+| Prompt | Mode | Previous tok/s | Pair table tok/s | Paired wins |
+| --- | --- | ---: | ---: | ---: |
+| Crystal (1,536 tokens) | greedy | 61.31 | 62.00 | 2/2 |
+| Prose (92 tokens) | greedy | 62.97 | 63.96 | 2/2 |
+| Crystal (1,536 tokens) | MTP | 79.61 | 79.84 | 2/2 |
+| Prose (92 tokens) | MTP | 71.12 | 71.95 | 2/2 |
+
+Every arm matched the 128 baseline greedy IDs. The Crystal MTP change
+was only 0.29% on the median. The larger repeatable effect was in the
+projection probe. A W8 probe of the single-projection kernel matched
+3,145,728 words bitwise and measured a 1.005× speed ratio.
+See `build/qwen4-iq4-pairlookup/{model-greedy,model-mtp,unpaired-w8}.jsonl`.
+
+Under Metal API and GPU validation, both arms produced identical
+full-logit digests for 12 FP32 vectors per prompt. Both MTP arms
+matched 16/16 greedy IDs across the sparse-QSA cutoff. All 72 Qwen4
+specs passed with both validators enabled.
+
+Sharing the decoded scale between adjacent SIMD lanes preserved all
+1,179,648 output words but increased time by 22% at W1 and 21% at W2
+(0/12 wins per width). See `build/qwen4-iq4-pairlookup/share-scale.jsonl`.
+
+A separate Q6_K output-head probe used all 417,177,600 bytes of the
+deployed matrix and checked 1,489,920 row scores bitwise, tile winners,
+and the final argmax. Using packed four-byte weight loads at two-byte
+alignment cost 0.161 ms at W2 (0/12 wins against the 1.867 ms baseline).
+Changing the tile height only shifted time by a few microseconds.
+See `build/qwen4-q6-head/panel.jsonl`.
+
+Reusing the input fragment across six output rows per SIMD group in
+the W2 head saved 0.149 ms (1.869 to 1.721 ms, 12/12 paired wins,
+0.003 ms absolute median A/A variation). Every tile winner's score
+bits and ID and both final winners matched for all three input pairs.
+This result is operator-only. See `build/qwen4-q6-head/xreuse.jsonl`.
+
+### Input reuse across Q6_K MTP head rows
+
+The native draft and target verifier share the Qwen4 greedy-head
+implementation. Each SIMD group loads an input fragment once and uses it
+for six output rows, preserving each row's accumulation order. The
+shared entry point used by other models retains one row at a time.
+
+On M2 Max in Release, the deployed 417,177,600-byte vocabulary matrix
+saved 0.037 ms at W1 and 0.150 ms at W2, with 12/12 matched wins and
+median absolute A/A differences under 0.002 ms. Each tile winner's ID
+and score bits matched for three independent activations at both widths.
+In the full Crystal MTP graph, rotating four configurations across 63
+identical rounds saved a paired median of 0.165 ms of combined draft
+and target GPU time with the head change alone (48/63 rounds).
+With both Q5_K kernels held at the experimental NR2 setting, the head
+saved 0.180 ms (48/63).
+
+In a Release A/B panel on 1,536 Crystal tokens and 92 prose tokens,
+the head won 4/4 wall-clock pairs per prompt. Median steady MTP
+throughput rose from 80.53 to 81.67 tok/s on Crystal and from 71.21
+to 72.54 tok/s on prose. Including the first generation gap and its
+draft preparation, those medians were 77.04 to 78.15 and 70.63 to
+71.94 tok/s. All 128 generated IDs per run matched the respective
+greedy reference.
+The 73-example Qwen4 spec suite passed with Metal API and GPU Validation.
+
+The full-graph comparison rejected the two-output-row Q5_K GDN
+projection. It added 0.052–0.054 ms of combined GPU time per MTP round
+with either head, despite isolated gains. The combined experiment also
+lost all four Crystal greedy wall-clock pairs. The accepted Q5_K
+projection remains the packed one-output-row kernel. In the combined
+experiment, 12 full FP32 output vectors per prompt agreed bitwise, and
+MTP matched 16 greedy IDs through the sparse QSA cutoff under both Metal
+validators.
+
+Raw runs are in `build/qwen4-row-reuse/` (`head-prod.jsonl`,
+`q5-prod.jsonl`, `timeline-mtp.jsonl`, `model-headwall.jsonl`,
+`model-logits.jsonl`, `model-cutoff.jsonl`, `production-specs.log`).
+
+### Parallel final reduction for strict greedy
+
+Resident greedy still writes the full FP32 logits. Its final GPU
+reduction now scans the tile partials with one 256-thread group. The
+SIMD reductions preserve the lowest ID among tied scores and propagate
+the flag for any non-finite logit. The first reduction pass is unchanged.
+
+On M2 Max with 248,320 logits, the two reduction passes took 87.75 us
+with the serial final pass and 17.96 us with the parallel final pass.
+The paired median saving was 69.8 us (24/24 wins, 0.21 us A/A median
+absolute variation). All 180 isolated checks passed with both Metal
+validators, including partial tiles, ties, NaN and both infinities.
+
+In the Release Crystal greedy run, the two alternating orders over the
+same 117 eligible token steps had median GPU savings of 25 and 151 us.
+The pooled paired median was 116 us (77/117 faster). The separately run
+all-serial and all-parallel arms gave a paired GPU median of 107 us.
+All 128 generated IDs matched in every run. There was one homogeneous
+wall-clock pair, which measured 59.36 to 59.88 tok/s.
+With both validators enabled, the production MTP head matched all 16
+serial-final greedy IDs from a 2,050-token prompt across the sparse
+QSA cutoff.
+
+See `build/qwen4-row-reuse/strict-simd.jsonl`, `strict-simd-validated.jsonl`,
+`strict-model-greedy.jsonl`, `production-cutoff.jsonl` and
+`production-specs.log`.
+
+### Reuse the batched QSA pool kernel during W1 decode
+
+W1 now closes a QSA index pool with the same kernel as wider batches.
+The dispatch reads the newest projected key and the preceding raw keys
+from the tail ring before cache preparation can overwrite the ring.
+The pool mean, FP32 RMS accumulation, and RoPE position are preserved.
+This removes one dispatch per QSA layer on every fourth decode step and
+removes the intermediate pool-mean workspace.
+
+On M2 Max, ten isolated old mean and norm/RoPE sequences took 330 us,
+compared with 116 us for the batched kernel (median saving of 214 us,
+28/28 paired wins). The Release Crystal runs used 1,536- and
+1,537-token prompts to shift the closing phase. Across eight comparisons,
+the median GPU cost of closing a pool above the two neighboring
+non-closing steps fell by 169–339 us. The four separate whole-run
+wall-clock pairs split 2/4, so the improvement is established at the
+GPU stage and the change in total tok/s is within run-to-run variation.
+Every run preserved all 128 continuation IDs against its reference.
+
+An isolated parity test compared pooled keys and attention outputs
+bitwise after ring wrap and after rejecting and replaying a pool-closing
+row. It covered FP32 and FP16 KV with per-row and batched sparse routes
+under Metal API and GPU validation. At the dense-to-sparse QSA cutoff,
+the A/B probe matched all 16 sets of FP32 logits bitwise, and the final
+Release build matched all 16 greedy and MTP IDs against the baseline.
+All 73 Qwen4 specs passed with both Metal validators enabled.
+
+See `build/qwen4-w1-pool/summary.log`, `code-1536.jsonl`,
+`code-1537.jsonl`, `isolated.log`, `parity.log`, `cutoff-logits.jsonl`,
+`production-cutoff.jsonl`, and `production-specs.log`.

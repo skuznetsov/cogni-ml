@@ -1,10 +1,12 @@
 require "option_parser"
+require "digest/sha256"
 require "../../src/ml/models/qwen4/metal/decoder"
 require "../../src/ml/models/qwen35/tokenizer"
 require "../../src/ml/metal/process_lease"
 
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   private alias Qwen4Decoder = ML::GGUF::Qwen4::Metal::Decoder
+  private alias Qwen4MtpAutoPolicy = ML::GGUF::Qwen4::Mtp::AutoPolicy
 
   private def qwen4_generate : Nil
     backbone_path = nil
@@ -23,11 +25,12 @@ require "../../src/ml/metal/process_lease"
     staging_pread = false
     prefill_batch = 1
     mtp = false
+    mtp_auto = false
     fast_prefill = false
     kv_f16 = false
     fast_batches = Qwen4Decoder::FAST_PREFILL_BATCHES
-    OptionParser.parse do |options|
-      options.banner = "Usage: qwen4-generate --backbone FILE --ple FILE [--prompt TEXT | --prompt-file FILE] [--load-session FILE] [--save-session FILE] [--session-journal DIR] [--tokens N] [--context N] [--resident-weights] [--metal-graph] [--cache-dense-weights] [--staging-pread] [--prefill-batch N] [--mtp] [--fast-prefill] [--kv-f16] [--trace]"
+    OptionParser.parse(gnu_optional_args: true) do |options|
+      options.banner = "Usage: qwen4-generate --backbone FILE --ple FILE [--prompt TEXT | --prompt-file FILE] [--load-session FILE] [--save-session FILE] [--session-journal DIR] [--tokens N] [--context N] [--resident-weights] [--metal-graph] [--cache-dense-weights] [--staging-pread] [--prefill-batch N] [--mtp[=auto]] [--fast-prefill] [--kv-f16] [--trace]"
       options.on("--backbone FILE", "First UD-IQ4_XS shard") { |path| backbone_path = path }
       options.on("--ple FILE", "Second UD-IQ4_XS shard") { |path| ple_path = path }
       options.on("--prompt TEXT", "Raw text prompt") { |text| prompt = text }
@@ -54,7 +57,13 @@ require "../../src/ml/metal/process_lease"
       fast_min = ML::GGUF::Qwen4::Metal::BatchProjection::FAST_PREFILL_MIN_TOKENS
       options.on("--fast-prefill", "Use faster matrix kernels on resident prefill chunks of #{fast_min} tokens or more") { fast_prefill = true }
       options.on("--kv-f16", "Store target QSA keys and values in FP16 (requires --metal-graph)") { kv_f16 = true }
-      options.on("--mtp", "Use native greedy MTP with --metal-graph --resident-weights and prefill batch 2..#{Qwen4Decoder::MAX_MTP_PREFILL_BATCH}, or with --fast-prefill") { mtp = true }
+      options.on("--mtp [MODE]", "Use native MTP with resident Metal. Use --mtp=auto to select by decode speed") do |mode|
+        case mode
+        when ""     then mtp, mtp_auto = true, false
+        when "auto" then mtp, mtp_auto = false, true
+        else             raise ArgumentError.new("Expected --mtp or --mtp=auto")
+        end
+      end
       options.on("-h", "--help", "Show this help") { puts options; exit 0 }
       options.unknown_args do |args|
         raise ArgumentError.new("Unexpected arguments: #{args.join(' ')}") unless args.empty?
@@ -96,7 +105,8 @@ require "../../src/ml/metal/process_lease"
     end
 
     mtp_batch = 2..Qwen4Decoder::MAX_MTP_PREFILL_BATCH
-    if mtp && !(metal_graph && resident_weights && (fast_prefill || prefill_batch.in?(mtp_batch)) && !staging_pread)
+    mtp_eligible = metal_graph && resident_weights && (fast_prefill || prefill_batch.in?(mtp_batch)) && !staging_pread
+    if mtp && !mtp_eligible
       raise ArgumentError.new("--mtp requires --metal-graph --resident-weights and --prefill-batch #{mtp_batch}, or --fast-prefill")
     end
 
@@ -116,11 +126,24 @@ require "../../src/ml/metal/process_lease"
       end
       STDERR.puts "prompt_ids=#{input}" if trace
 
+      draft_projection = checkpoint.backbone.tensor("blk.40.nextn.eh_proj.weight") if mtp_auto
+      use_auto = mtp_auto && mtp_eligible && !(load_session || save_session || session_journal) &&
+                 Qwen4MtpAutoPolicy.probe?(tokens) && !draft_projection.nil? &&
+                 checkpoint.backbone.get_int("qwen4exp.nextn_predict_layers") == 1_i64
+      if trace && mtp_auto
+        STDERR.puts "mtp_auto_initial=#{use_auto ? "probe" : "greedy"}"
+        if draft_projection
+          sample = Bytes.new(4096)
+          checkpoint.backbone.read_tensor_range(draft_projection, 0_i64, sample)
+          STDERR.puts "mtp_eh_sample_sha256=#{Digest::SHA256.hexdigest(sample)}"
+        end
+      end
+
       lease = ML::Metal::ProcessLease.acquire
       begin
         raise IO::Error.new("No Metal device available") unless ML::Metal::Device.init!
         decoder = ML::GGUF::Qwen4::Metal::Decoder.new(checkpoint, context, resident_weights: resident_weights,
-          metal_graph: metal_graph, staging_pread: staging_pread, prefill_batch: prefill_batch, mtp: mtp,
+          metal_graph: metal_graph, staging_pread: staging_pread, prefill_batch: prefill_batch, mtp: mtp || use_auto,
           fast_prefill: fast_prefill, kv_f16: kv_f16, cache_dense_weights: cache_dense_weights)
         begin
           unless decoder.vocab_size == tokenizer.vocab.size
@@ -136,8 +159,11 @@ require "../../src/ml/metal/process_lease"
             end
             !stop
           end
-          if mtp
-            decoder.generate_mtp(input, tokens) { |best| emit.call(best) }
+          if mtp || use_auto
+            decoder.generate_mtp(input, tokens, auto: use_auto) { |best| emit.call(best) }
+            if trace && (position = decoder.mtp_auto_fallback_position)
+              STDERR.puts "mtp_auto_fallback_position=#{position}"
+            end
           else
             logits = begin
               if path = load_session

@@ -387,16 +387,13 @@ constant short MV5_NSG = 2;
 constant short MV5_NR0 = 1;
 
 // GEMV for Q5_K, direct port of llama.cpp kernel_mul_mv_q5_K_f32_impl.
-kernel void simd_mv_q5k_f32(
-    device const uint8_t* w_raw   [[buffer(0)]],
-    device const float*   x       [[buffer(1)]],
-    device       float*   output  [[buffer(2)]],
-    constant     uint&    in_dim  [[buffer(3)]],
-    constant     uint&    out_dim [[buffer(4)]],
-    constant     uint&    batch   [[buffer(5)]],
-    uint3  tgpig [[threadgroup_position_in_grid]],
-    ushort tiisg [[thread_index_in_simdgroup]],
-    ushort sgitg [[simdgroup_index_in_threadgroup]])
+template <bool Packed>
+inline void simd_mv_q5k_f32_impl(
+    device const uint8_t* w_raw,
+    device const float* x,
+    device float* output,
+    uint in_dim, uint out_dim, uint batch,
+    uint3 tgpig, ushort tiisg, ushort sgitg)
 {
     constexpr uint16_t kmask1 = 0x3f3f;
     constexpr uint16_t kmask2 = 0x0f0f;
@@ -458,12 +455,23 @@ kernel void simd_mv_q5k_f32(
 
             float4 acc1 = {0.f, 0.f, 0.f, 0.f};
             float4 acc2 = {0.f, 0.f, 0.f, 0.f};
+            uint2 high_bits, low0_bits, low1_bits;
+            if (Packed) {
+                // The packed entry point requires 8-byte-aligned weights. All
+                // block fields and lane offsets used here preserve that alignment.
+                high_bits = *reinterpret_cast<device const uint2*>(qh);
+                low0_bits = *reinterpret_cast<device const uint2*>(q1);
+                low1_bits = *reinterpret_cast<device const uint2*>(q2);
+            }
             FOR_UNROLL for (short l = 0; l < 8; ++l) {
-                uint8_t h = qh[l];
-                acc1[0] += yl[l + 0] * (q1[l] & 0x0F);
-                acc1[1] += yl[l + 8] * (q1[l] & 0xF0);
-                acc1[2] += yh[l + 0] * (q2[l] & 0x0F);
-                acc1[3] += yh[l + 8] * (q2[l] & 0xF0);
+                const uint shift = (l & 3) * 8;
+                const uint h = Packed ? high_bits[l >> 2] >> shift : qh[l];
+                const uint q_low = Packed ? low0_bits[l >> 2] >> shift : q1[l];
+                const uint q_high = Packed ? low1_bits[l >> 2] >> shift : q2[l];
+                acc1[0] += yl[l + 0] * (q_low & 0x0F);
+                acc1[1] += yl[l + 8] * (q_low & 0xF0);
+                acc1[2] += yh[l + 0] * (q_high & 0x0F);
+                acc1[3] += yh[l + 8] * (q_high & 0xF0);
                 acc2[0] += h & hm1 ? yl[l + 0] : 0.f;
                 acc2[1] += h & hm2 ? yl[l + 8] : 0.f;
                 acc2[2] += h & hm3 ? yh[l + 0] : 0.f;
@@ -487,6 +495,34 @@ kernel void simd_mv_q5k_f32(
             output[n * out_dim + first_row + row] = tot;
         }
     }
+}
+
+kernel void simd_mv_q5k_f32(
+    device const uint8_t* w_raw   [[buffer(0)]],
+    device const float*   x       [[buffer(1)]],
+    device       float*   output  [[buffer(2)]],
+    constant     uint&    in_dim  [[buffer(3)]],
+    constant     uint&    out_dim [[buffer(4)]],
+    constant     uint&    batch   [[buffer(5)]],
+    uint3  tgpig [[threadgroup_position_in_grid]],
+    ushort tiisg [[thread_index_in_simdgroup]],
+    ushort sgitg [[simdgroup_index_in_threadgroup]])
+{
+    simd_mv_q5k_f32_impl<false>(w_raw, x, output, in_dim, out_dim, batch, tgpig, tiisg, sgitg);
+}
+
+kernel void simd_mv_q5k_f32_packed(
+    device const uint8_t* w_raw   [[buffer(0)]],
+    device const float*   x       [[buffer(1)]],
+    device       float*   output  [[buffer(2)]],
+    constant     uint&    in_dim  [[buffer(3)]],
+    constant     uint&    out_dim [[buffer(4)]],
+    constant     uint&    batch   [[buffer(5)]],
+    uint3  tgpig [[threadgroup_position_in_grid]],
+    ushort tiisg [[thread_index_in_simdgroup]],
+    ushort sgitg [[simdgroup_index_in_threadgroup]])
+{
+    simd_mv_q5k_f32_impl<true>(w_raw, x, output, in_dim, out_dim, batch, tgpig, tiisg, sgitg);
 }
 
 // ============================================================================
@@ -1175,17 +1211,15 @@ kernel void simd_mv_q6k_top2_tiles_f32(
     }
 }
 
-kernel void simd_mv_q6k_top1_tiles_batch_f32(
-    device const uint8_t* w_raw       [[buffer(0)]],
-    device const float*   x           [[buffer(1)]],
-    device       float*   tile_values [[buffer(2)]],
-    device       uint*    tile_ids    [[buffer(3)]],
-    constant     uint&    in_dim      [[buffer(4)]],
-    constant     uint&    out_dim     [[buffer(5)]],
-    constant     uint&    tile_count  [[buffer(6)]],
-    uint3  tgpig [[threadgroup_position_in_grid]],
-    ushort tiisg [[thread_index_in_simdgroup]],
-    ushort sgitg [[simdgroup_index_in_threadgroup]])
+// Hoist the input fragment across output rows while keeping each row's
+// block accumulation and SIMD reduction in the original order.
+template <uint ReusedRows>
+inline void simd_mv_q6k_top1_tiles_batch_impl(
+    device const uint8_t* w_raw, device const float* x,
+    device float* tile_values, device uint* tile_ids,
+    uint in_dim, uint out_dim, uint tile_count,
+    uint3 tgpig, ushort tiisg, ushort sgitg,
+    threadgroup float* sg_values, threadgroup uint* sg_ids)
 {
     constexpr uint8_t kmask1 = 0x03;
     constexpr uint8_t kmask2 = 0x0C;
@@ -1208,20 +1242,17 @@ kernel void simd_mv_q6k_top1_tiles_batch_f32(
     const short q_offset_l =  64 * ip + l0;
     const short q_offset_h =  32 * ip + l0;
 
-    threadgroup float sg_values[MV6_NSG];
-    threadgroup uint  sg_ids[MV6_NSG];
-
     float best = -INFINITY;
     uint best_id = 0;
 
-    for (short tile_row = 0; tile_row < MV6_TOP_ROWS_PER_TG / MV6_NSG; ++tile_row) {
-        const uint row_id = tgpig.x * MV6_TOP_ROWS_PER_TG + tile_row * MV6_NSG + sgitg;
-        if (row_id >= out_dim) continue;
-
-        float sumf = 0.0f;
-        float yl[16];
-
+    constexpr uint tile_rows_per_sg = MV6_TOP_ROWS_PER_TG / MV6_NSG;
+    static_assert(tile_rows_per_sg % ReusedRows == 0);
+    const uint first_row = tgpig.x * MV6_TOP_ROWS_PER_TG + sgitg;
+    for (uint tile_row = 0; tile_row < tile_rows_per_sg; tile_row += ReusedRows) {
+        if (first_row + tile_row * MV6_NSG >= out_dim) break;
+        float sumf[ReusedRows] = {};
         for (uint i = ix; i < nb; i += 2) {
+            float yl[16];
             device const float * y = x_row + i * Q56K_QK_K + y_offset;
             for (short l = 0; l < 4; ++l) {
                 yl[4*l + 0] = y[l +  0];
@@ -1229,32 +1260,39 @@ kernel void simd_mv_q6k_top1_tiles_batch_f32(
                 yl[4*l + 2] = y[l + 64];
                 yl[4*l + 3] = y[l + 96];
             }
+            FOR_UNROLL for (uint r = 0; r < ReusedRows; ++r) {
+                const uint row_id = first_row + (tile_row + r) * MV6_NSG;
+                if (row_id >= out_dim) continue;
+                device const block_q6_K_56 * blk =
+                    (device const block_q6_K_56 *)(w_raw + row_id * row_bytes) + i;
 
-            device const block_q6_K_56 * blk =
-                (device const block_q6_K_56 *)(w_raw + row_id * row_bytes) + i;
+                device const uint8_t * q1 = blk->ql + q_offset_l;
+                device const uint8_t * q2 = q1 + 32;
+                device const uint8_t * qh = blk->qh + q_offset_h;
+                device const int8_t  * sc = blk->scales + is;
+                device const half    * dh = &blk->d;
 
-            device const uint8_t * q1 = blk->ql + q_offset_l;
-            device const uint8_t * q2 = q1 + 32;
-            device const uint8_t * qh = blk->qh + q_offset_h;
-            device const int8_t  * sc = blk->scales + is;
-            device const half    * dh = &blk->d;
+                float4 sums = {0.f, 0.f, 0.f, 0.f};
+                FOR_UNROLL for (short l = 0; l < 4; ++l) {
+                    sums[0] += yl[4*l + 0] * ((int8_t)((q1[l] & 0xF) | ((qh[l] & kmask1) << 4)) - 32);
+                    sums[1] += yl[4*l + 1] * ((int8_t)((q2[l] & 0xF) | ((qh[l] & kmask2) << 2)) - 32);
+                    sums[2] += yl[4*l + 2] * ((int8_t)((q1[l]  >> 4) | ((qh[l] & kmask3) << 0)) - 32);
+                    sums[3] += yl[4*l + 3] * ((int8_t)((q2[l]  >> 4) | ((qh[l] & kmask4) >> 2)) - 32);
+                }
 
-            float4 sums = {0.f, 0.f, 0.f, 0.f};
-            FOR_UNROLL for (short l = 0; l < 4; ++l) {
-                sums[0] += yl[4*l + 0] * ((int8_t)((q1[l] & 0xF) | ((qh[l] & kmask1) << 4)) - 32);
-                sums[1] += yl[4*l + 1] * ((int8_t)((q2[l] & 0xF) | ((qh[l] & kmask2) << 2)) - 32);
-                sums[2] += yl[4*l + 2] * ((int8_t)((q1[l]  >> 4) | ((qh[l] & kmask3) << 0)) - 32);
-                sums[3] += yl[4*l + 3] * ((int8_t)((q2[l]  >> 4) | ((qh[l] & kmask4) >> 2)) - 32);
+                sumf[r] += dh[0] * (sums[0] * sc[0] + sums[1] * sc[2] +
+                                    sums[2] * sc[4] + sums[3] * sc[6]);
             }
-
-            sumf += dh[0] * (sums[0] * sc[0] + sums[1] * sc[2] +
-                             sums[2] * sc[4] + sums[3] * sc[6]);
         }
 
-        const float total = simd_sum(sumf);
-        if (tiisg == 0 && (total > best || (total == best && row_id < best_id))) {
-            best = total;
-            best_id = row_id;
+        FOR_UNROLL for (uint r = 0; r < ReusedRows; ++r) {
+            const uint row_id = first_row + (tile_row + r) * MV6_NSG;
+            if (row_id >= out_dim) continue;
+            const float total = simd_sum(sumf[r]);
+            if (tiisg == 0 && (total > best || (total == best && row_id < best_id))) {
+                best = total;
+                best_id = row_id;
+            }
         }
     }
 
@@ -1279,6 +1317,44 @@ kernel void simd_mv_q6k_top1_tiles_batch_f32(
         tile_values[out_idx] = group_best;
         tile_ids[out_idx] = group_best_id;
     }
+}
+
+kernel void simd_mv_q6k_top1_tiles_batch_f32(
+    device const uint8_t* w_raw       [[buffer(0)]],
+    device const float*   x           [[buffer(1)]],
+    device       float*   tile_values [[buffer(2)]],
+    device       uint*    tile_ids    [[buffer(3)]],
+    constant     uint&    in_dim      [[buffer(4)]],
+    constant     uint&    out_dim     [[buffer(5)]],
+    constant     uint&    tile_count  [[buffer(6)]],
+    uint3  tgpig [[threadgroup_position_in_grid]],
+    ushort tiisg [[thread_index_in_simdgroup]],
+    ushort sgitg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float sg_values[MV6_NSG];
+    threadgroup uint  sg_ids[MV6_NSG];
+    simd_mv_q6k_top1_tiles_batch_impl<1>(
+        w_raw, x, tile_values, tile_ids, in_dim, out_dim, tile_count, tgpig, tiisg, sgitg,
+        sg_values, sg_ids);
+}
+
+kernel void qwen4_q6k_top1_tiles_batch_f32(
+    device const uint8_t* w_raw       [[buffer(0)]],
+    device const float*   x           [[buffer(1)]],
+    device       float*   tile_values [[buffer(2)]],
+    device       uint*    tile_ids    [[buffer(3)]],
+    constant     uint&    in_dim      [[buffer(4)]],
+    constant     uint&    out_dim     [[buffer(5)]],
+    constant     uint&    tile_count  [[buffer(6)]],
+    uint3  tgpig [[threadgroup_position_in_grid]],
+    ushort tiisg [[thread_index_in_simdgroup]],
+    ushort sgitg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float sg_values[MV6_NSG];
+    threadgroup uint  sg_ids[MV6_NSG];
+    simd_mv_q6k_top1_tiles_batch_impl<MV6_TOP_ROWS_PER_TG / MV6_NSG>(
+        w_raw, x, tile_values, tile_ids, in_dim, out_dim, tile_count, tgpig, tiisg, sgitg,
+        sg_values, sg_ids);
 }
 
 kernel void qwen35_top1_reduce_tiles(

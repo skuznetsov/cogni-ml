@@ -177,6 +177,20 @@ require "../src/ml/metal/process_lease"
       type = ML::GGUF::TensorType::Q4_K
       route_ids = [2_u32, 0_u32, UInt32::MAX, 2_u32]
       qwen4_projection_resources(in_dim, out_dim, experts, route_ids.size, route_ids, type) do |weights, input, ids, output, packed, input_values|
+        # Combine eight boundary byte patterns across the three metadata words.
+        patterns = StaticArray[0x00_u8, 0xff_u8, 0xc0_u8, 0x3f_u8, 0x0f_u8, 0xf0_u8, 0x80_u8, 0x40_u8]
+        blocks_per_expert = out_dim * (in_dim // type.block_elements)
+        experts.times do |expert|
+          512.times do |combination|
+            header = (expert * blocks_per_expert + combination) * type.block_bytes + 4
+            3.times do |word|
+              value = patterns[(combination >> (word * 3)) & 7]
+              packed[header + word * 4, 4].fill(value)
+            end
+          end
+        end
+        weights.contents.as(UInt8*).+(4).copy_from(packed.to_unsafe, packed.size)
+
         layout = Qwen4Projection.new(in_dim, out_dim, experts, type: type)
         w = Qwen4Projection::View.new(weights, 4_i64)
         x = Qwen4Projection::View.new(input, 4_i64)

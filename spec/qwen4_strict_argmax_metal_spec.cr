@@ -30,23 +30,24 @@ require "../src/ml/metal/process_lease"
       lease = ML::Metal::ProcessLease.acquire
       begin
         pending!("Metal device is unavailable") unless ML::Metal::Device.init!
-        logits = Array(Float32).new(777, -8.0_f32)
+        # Exercise a partial tile and multiple tiles per final reduction lane.
+        logits = Array(Float32).new(248_319, -8.0_f32)
         reduction = StrictArgmax.new(logits.size)
         begin
           logits[255] = 0.0_f32
           logits[256] = -0.0_f32
-          logits[776] = 0.0_f32
+          logits[-1] = 0.0_f32
           gpu_argmax(logits, reduction).should eq(GreedyDecoder.greedy(logits))
           gpu_argmax(logits, reduction).should eq(255)
 
-          logits[776] = 9.0_f32
-          gpu_argmax(logits, reduction).should eq(776)
+          logits[-1] = 9.0_f32
+          gpu_argmax(logits, reduction).should eq(logits.size - 1)
           [Float32::NAN, Float32::INFINITY, -Float32::INFINITY].each do |invalid|
-            logits[513] = invalid
+            logits[-2] = invalid
             expect_raises(IO::Error, /non-finite logit/) { gpu_argmax(logits, reduction) }
           end
-          logits[513] = -8.0_f32
-          gpu_argmax(logits, reduction).should eq(776)
+          logits[-2] = -8.0_f32
+          gpu_argmax(logits, reduction).should eq(logits.size - 1)
         ensure
           reduction.close
         end
