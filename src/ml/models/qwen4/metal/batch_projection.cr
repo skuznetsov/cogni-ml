@@ -63,7 +63,11 @@ require "./expert_projection"
                         "qwen4_q8_gdn_beta_alpha_narrow"
                       elsif type.q8_0? && tokens <= Q8_VECTOR_MAX_TOKENS
                         tile_rows = Q8_VECTOR_OUTPUTS_PER_GROUP
-                        "qwen4_dense_batch_projection_q8_nr4"
+                        if tokens == 2 && in_dim == 4096 && out_dim == 2048
+                          "qwen4_dense_q8_4096x2048_w2"
+                        else
+                          "qwen4_dense_batch_projection_q8_nr4"
+                        end
                       elsif type.q8_0?
                         "qwen4_dense_batch_projection_q8"
                       elsif type.q6_k? && in_dim == 256 && tokens == 2

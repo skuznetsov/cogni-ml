@@ -146,7 +146,7 @@ require "../src/ml/metal/process_lease"
           encoder.set_value(in_dim.to_u32, 3)
           encoder.set_value(out_dim.to_u32, 4)
           encoder.set_value(tokens.to_u32, 5)
-          encoder.dispatch_threadgroups({4, 1, 1}, {128, 1, 1})
+          encoder.dispatch_threadgroups({(out_dim + 15) // 16, (tokens + 3) // 4, 1}, {128, 1, 1})
         ensure
           encoder.end_encoding
         end
@@ -189,6 +189,7 @@ require "../src/ml/metal/process_lease"
       {1, 2, 3}.each do |tokens|
         qwen4_check_q8_vector_shape(tokens, 2048, 64, check_nr4: tokens <= 2)
       end
+      qwen4_check_q8_vector_shape(2, 4096, 2048, check_nr4: true)
       {1, 2, 3, 32}.each do |tokens|
         qwen4_check_q8_vector_shape(tokens, 8192, 260)
       end

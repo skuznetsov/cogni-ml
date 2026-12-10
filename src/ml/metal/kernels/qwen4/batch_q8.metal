@@ -72,7 +72,7 @@ constant uint QWEN4_Q8_NR4_OUTPUTS_PER_SIMDGROUP = 4u;
 // Each lane consumes a packed four-value slice from one of four Q8 blocks. The
 // block selector is lane >> 3 and the packed-vector selector is lane & 7,
 // so the 32 lanes cover 4 * 8 * 4 = 128 K values before simd_sum.
-template <uint Slots, uint Rows = QWEN4_Q8_NR4_OUTPUTS_PER_SIMDGROUP>
+template <uint Slots, uint Rows = QWEN4_Q8_NR4_OUTPUTS_PER_SIMDGROUP, bool FullTiles = false>
 inline void qwen4_dense_q8_vector_slots(
     device const uint8_t* w_raw,
     device const float* x,
@@ -84,7 +84,7 @@ inline void qwen4_dense_q8_vector_slots(
     uint first_token,
     ushort lane)
 {
-    const uint rows = min(Rows, out_dim - first_output);
+    const uint rows = FullTiles ? Rows : min(Rows, out_dim - first_output);
     const size_t row_bytes = size_t(blocks) * sizeof(Qwen4Q8Block);
     const uint vector_offset = (uint(lane) & 7u) * 4u;
     const uint block_lane = uint(lane) >> 3u;
@@ -102,8 +102,8 @@ inline void qwen4_dense_q8_vector_slots(
 
     for (uint first_block = 0u; first_block < blocks; first_block += 4u) {
         const uint block_index = first_block + block_lane;
-        const bool block_valid = block_index < blocks;
-        const uint safe_block = min(block_index, blocks - 1u);
+        const bool block_valid = FullTiles || block_index < blocks;
+        const uint safe_block = FullTiles ? block_index : min(block_index, blocks - 1u);
 
         float4 inputs[Slots];
         #pragma unroll
@@ -121,7 +121,7 @@ inline void qwen4_dense_q8_vector_slots(
         for (uint row = 0u; row < Rows; ++row) {
             // Clamp inactive rows to a valid row for safe address formation;
             // their sums and stores are skipped below.
-            const uint output_row = first_output + min(row, rows - 1u);
+            const uint output_row = first_output + (FullTiles ? row : min(row, rows - 1u));
             const device Qwen4Q8Block* weight_row =
                 (device const Qwen4Q8Block*)(w_raw + size_t(output_row) * row_bytes);
             const device Qwen4Q8Block& block = weight_row[safe_block];
@@ -199,6 +199,24 @@ kernel void qwen4_dense_batch_projection_q8_nr4(
                                            first_output, first_token, lane);
             break;
     }
+}
+
+// The host selects this only for two tokens and a 4096-by-2048 projection.
+kernel void qwen4_dense_q8_4096x2048_w2(
+    device const uint8_t* weights [[buffer(0)]],
+    device const float* input [[buffer(1)]],
+    device float* output [[buffer(2)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort simdgroup [[simdgroup_index_in_threadgroup]])
+{
+    constexpr uint rows = QWEN4_Q8_NR4_OUTPUTS_PER_SIMDGROUP;
+    constexpr uint in_dim = 4096u;
+    constexpr uint out_dim = 2048u;
+    const uint first_output = group.x * QWEN4_Q8_NR4_OUTPUTS_PER_THREADGROUP +
+        uint(simdgroup) * rows;
+    qwen4_dense_q8_vector_slots<2, rows, true>(
+        weights, input, output, in_dim, out_dim, in_dim / 32u, first_output, 0u, lane);
 }
 
 // GDN beta/alpha has only 64 outputs. Assign one row per SIMD group

@@ -5978,8 +5978,9 @@ proposals and acceptance decisions.
   saved 0.110–0.115 ms against A/A differences of 0.022–0.031 ms.
   Crystal saved +0.013 and +0.138 ms against A/A differences of
   +0.073 and +0.245 ms. Crystal therefore remains unresolved at the
-  end-to-end level. Keep the general NR4 dispatch in production.
-  See `build/qwen4-q8-gdn-out-fixed/crossover-summary.log`,
+  end-to-end level in that panel. The first evaluation kept the general
+  NR4 dispatch in production. See
+  `build/qwen4-q8-gdn-out-fixed/crossover-summary.log`,
   `build/qwen4-q8-gdn-out-fixed/release-summary.log`, and
   `build/qwen4-q8-w2-round-wall/round-wall-summary.log`.
 - **GDN dispatch calibration.** Inserting one empty SIMD-group
@@ -5992,3 +5993,44 @@ proposals and acceptance decisions.
   cost of adding dispatches at those boundaries. A fusion that also
   removes data movement would require a separate measurement.
   See `build/qwen4-gdn-dispatch-calibration/crossover-summary.log`.
+
+### Full-tile Q8_0 output projections on W2
+
+The aligned NR4 kernel fixes the width to two rows of activations and
+the projection shape to 4,096 inputs and 2,048 outputs. Each output tile
+and every four-block group is complete, so the kernel can omit bounds
+clamps while keeping the FP32 accumulation and reduction order.
+
+A follow-up tested an analogous 512-to-2,048 Q8_0 `shared_down` variant.
+Run pairs were the units of comparison. On its own it did not give a
+repeatable full-target GPU gain on W1 or W2. With both shapes enabled,
+the paired W2 GPU savings against the general kernel were 0.225–0.248
+ms on Crystal and 0.254–0.270 ms on prose. To isolate the contribution
+of `shared_down`, the next crossover kept the 4,096-input shape enabled
+in both arms. Adding the 512-input shape changed the paired W2 savings
+by -0.045 and +0.360 ms on Crystal, and +0.174 and -1.039 ms on prose.
+The A/A differences were +0.049 and -0.026 ms. The 512-input shape
+stayed on the general kernel. The arms matched all continuation IDs
+and MTP proposals and acceptance decisions.
+
+The follow-up Release A/B enabled only the 4,096-input specialization
+and kept GPU timing off in both A/B and A/A. Median paired generation
+throughput increased 0.58% on Crystal and 1.54% on prose, with four of
+six positive pairs per fixture. A/A throughput differences ranged
+from -0.98% to +2.20% on Crystal and -0.97% to +0.05% on prose. Median
+paired end-to-end time changed by +13 ms on Crystal and -26 ms on
+prose. The Crystal change lies within the large A/A spread, so this
+panel does not resolve a Crystal end-to-end gain. The earlier
+position-matched full-target GPU savings of 0.102–0.131 ms supported
+selecting the specialization for W2. All other widths use their
+existing paths.
+
+Metal API and GPU validation passed all 74 Qwen4 specs. The production
+dispatch matched generic NR4 bitwise with offset views and output
+canaries, and was checked against an independent Float64 reference.
+The full model matched 128 IDs per case on Crystal and prose with MTP,
+and on the 2,050-token sparse QSA boundary fixture with MTP and greedy.
+
+See the four crossover summaries, `release-output-summary.log`,
+`production-specs.log`, `validation/production-summary.log`, and
+the adjacent JSONL records in `build/qwen4-q8-aligned-decode/`.
