@@ -126,6 +126,52 @@ static inline Qwen4IQ4Pair qwen4_iq4_xs_nr4_codes(uint packed, threadgroup const
     return {float4(a.x, b.x, c.x, d.x), float4(a.y, b.y, c.y, d.y)};
 }
 
+template <typename LookupEntry, bool FullRows = false>
+static inline float4 qwen4_iq4_xs_nr4_dots(
+    device const uint* weights, device const packed_float4* input,
+    uint blocks, uint out_dim, uint expert, uint first_row, uint rows,
+    uint route, uint routes_per_input, ushort lane, threadgroup const LookupEntry* values) {
+    const uint lane_block = uint(lane) / 16u;
+    const uint scale_group = (uint(lane) % 16u) / 2u;
+    const uint half_group = uint(lane) % 2u;
+    const uint scale_shift = 4u * scale_group;
+    const uint high_shift = 16u + 2u * scale_group;
+    const ulong row_words = ulong(blocks) * 34ul;
+    device const uint* first_weight = weights + (ulong(expert) * out_dim + first_row) * row_words;
+    device const packed_float4* first_input = input + ulong(route / routes_per_input) * blocks * 64ul;
+    float4 accumulators(0.0f);
+
+    for (uint block = lane_block; block < blocks; block += 2u) {
+        device const packed_float4* x = first_input + ulong(block) * 64ul + scale_group * 8u + half_group * 2u;
+        const float4 xlo0 = float4(x[0]);
+        const float4 xlo1 = float4(x[1]);
+        const float4 xhi0 = float4(x[4]);
+        const float4 xhi1 = float4(x[5]);
+        device const uint* w = first_weight + ulong(block) * 34ul;
+
+        #pragma unroll
+        for (uint row = 0; row < 4u; ++row) {
+            if (!FullRows && row >= rows) break;
+            device const uint* weight = w + ulong(row) * row_words;
+            const uint header = weight[0];
+            const uint scale_lo = (weight[1] >> scale_shift) & 15u;
+            const uint scale_hi = (header >> high_shift) & 3u;
+            const float scale = float(as_type<half>(ushort(header))) * float(int(scale_lo | (scale_hi << 4u)) - 32);
+            const uint packed0 = weight[2u + scale_group * 4u + half_group * 2u];
+            const uint packed1 = weight[3u + scale_group * 4u + half_group * 2u];
+            const auto codes0 = qwen4_iq4_xs_nr4_codes(packed0, values);
+            const auto codes1 = qwen4_iq4_xs_nr4_codes(packed1, values);
+            float4 products = xlo0 * codes0.low;
+            products += xhi0 * codes0.high;
+            products += xlo1 * codes1.low;
+            products += xhi1 * codes1.high;
+            accumulators[row] += scale * ((products.x + products.y) + (products.z + products.w));
+        }
+    }
+
+    return accumulators;
+}
+
 // Each SIMD group projects up to four rows. Sixteen lanes cover one block,
 // each taking eight consecutive packed bytes and both corresponding halves
 // of the input. The same input fragment is reused for all four rows.
@@ -158,43 +204,8 @@ static inline void qwen4_iq4_xs_expert_projection_nr4_row_group(
         return;
     }
 
-    const uint lane_block = uint(lane) / 16u;
-    const uint scale_group = (uint(lane) % 16u) / 2u;
-    const uint half_group = uint(lane) % 2u;
-    const uint scale_shift = 4u * scale_group;
-    const uint high_shift = 16u + 2u * scale_group;
-    const ulong row_words = ulong(blocks) * 34ul;
-    device const uint* first_weight = weights + (ulong(expert) * out_dim + first_row) * row_words;
-    device const packed_float4* first_input = input + ulong(group.y / params[3]) * blocks * 64ul;
-    float accumulators[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-
-    for (uint block = lane_block; block < blocks; block += 2u) {
-        device const packed_float4* x = first_input + ulong(block) * 64ul + scale_group * 8u + half_group * 2u;
-        const float4 xlo0 = float4(x[0]);
-        const float4 xlo1 = float4(x[1]);
-        const float4 xhi0 = float4(x[4]);
-        const float4 xhi1 = float4(x[5]);
-        device const uint* w = first_weight + ulong(block) * 34ul;
-
-        #pragma unroll
-        for (uint row = 0; row < 4u; ++row) {
-            if (row >= rows) break;
-            device const uint* weight = w + ulong(row) * row_words;
-            const uint header = weight[0];
-            const uint scale_lo = (weight[1] >> scale_shift) & 15u;
-            const uint scale_hi = (header >> high_shift) & 3u;
-            const float scale = float(as_type<half>(ushort(header))) * float(int(scale_lo | (scale_hi << 4u)) - 32);
-            const uint packed0 = weight[2u + scale_group * 4u + half_group * 2u];
-            const uint packed1 = weight[3u + scale_group * 4u + half_group * 2u];
-            const auto codes0 = qwen4_iq4_xs_nr4_codes(packed0, values);
-            const auto codes1 = qwen4_iq4_xs_nr4_codes(packed1, values);
-            float4 products = xlo0 * codes0.low;
-            products += xhi0 * codes0.high;
-            products += xlo1 * codes1.low;
-            products += xhi1 * codes1.high;
-            accumulators[row] += scale * ((products.x + products.y) + (products.z + products.w));
-        }
-    }
+    const float4 accumulators = qwen4_iq4_xs_nr4_dots(weights, input, blocks, out_dim,
+        expert, first_row, rows, group.y, params[3], lane, values);
 
     #pragma unroll
     for (uint row = 0; row < 4u; ++row) {
@@ -236,4 +247,50 @@ kernel void qwen4_iq4_xs_expert_projection_nr4_pair(
     qwen4_iq4_xs_expert_projection_nr4_row_group(group.z == 0u ? gate_weights : up_weights,
         input, expert_ids, group.z == 0u ? gate_output : up_output,
         params, group.xy, thread_index, lane, simdgroup, values);
+}
+
+// Two SIMD groups project eight gate rows and two project the matching up
+// rows. Only the fused activation leaves the threadgroup.
+kernel void qwen4_iq4_xs_expert_projection_nr4_fused(
+    device const uint* gate_weights [[buffer(0)]],
+    device const packed_float4* input [[buffer(1)]],
+    device const uint* expert_ids [[buffer(2)]],
+    device float* output [[buffer(3)]],
+    constant uint* params [[buffer(4)]],
+    device const uint* up_weights [[buffer(5)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    ushort thread_index [[thread_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort simdgroup [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half2 values[256];
+    threadgroup float dots[16];
+    qwen4_iq4_xs_fill_lookup(values, thread_index);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint blocks = params[0];
+    const uint out_dim = params[1];
+    const uint first_row = group.x * 8u + uint(simdgroup & 1u) * 4u;
+    const uint expert = expert_ids[group.y];
+    if (expert >= params[2]) {
+        if (thread_index < 8u) {
+            output[ulong(group.y) * out_dim + group.x * 8u + thread_index] = as_type<float>(0x7fc00000u);
+        }
+        return;
+    }
+    device const uint* weights = simdgroup < 2 ? gate_weights : up_weights;
+
+    const float4 accumulators = qwen4_iq4_xs_nr4_dots<half2, true>(weights, input,
+        blocks, out_dim, expert, first_row, 4u, group.y, params[3], lane, values);
+
+    #pragma unroll
+    for (uint row = 0; row < 4u; ++row) {
+        const float total = simd_sum(accumulators[row]);
+        if (lane == 0) dots[simdgroup * 4u + row] = total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (thread_index < 8u) {
+        const float gate = dots[thread_index];
+        output[ulong(group.y) * out_dim + group.x * 8u + thread_index] =
+            (gate / (1.0f + exp(-gate))) * dots[thread_index + 8u];
+    }
 }

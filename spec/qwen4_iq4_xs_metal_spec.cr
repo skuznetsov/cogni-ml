@@ -65,6 +65,15 @@ require "../src/ml/metal/process_lease"
     command.commit_and_wait
   end
 
+  private def qwen4_encode_swiglu(encoder, gate, up, count)
+    source = {{ read_file("#{__DIR__}/../src/ml/metal/kernels/qwen4/moe.metal") }}
+    encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen4_moe_swiglu_inplace", source))
+    encoder.set_buffer(gate.buffer, 0, ML::Metal::BufferAccess::ReadWrite, offset: gate.offset)
+    encoder.set_buffer(up.buffer, 1, offset: up.offset)
+    encoder.set_value(count.to_u32, 2)
+    encoder.dispatch_1d(count)
+  end
+
   describe Qwen4Projection do
     it "matches CPU projection at Qwen4 width for one token and eight selected experts" do
       in_dim = 2048
@@ -103,47 +112,74 @@ require "../src/ml/metal/process_lease"
       end
     end
 
-    it "preserves both IQ4_XS projections with separate weights and adjacent output views" do
-      in_dim = 768
-      out_dim = 19
-      experts = 3
-      route_ids = [2_u32, 0_u32, 2_u32, UInt32::MAX]
-      qwen4_projection_resources(in_dim, out_dim, experts, 2, route_ids) do |weights, input, ids, output, packed, _|
-        layout = Qwen4Projection.new(in_dim, out_dim, experts)
-        up_weights = ML::MetalBuffer.new(packed.size.to_i64 + 4)
-        row_count = route_ids.size * out_dim
-        paired = ML::MetalBuffer.from_array(Array(Float32).new(2 * row_count + 2, -12345.0_f32))
-        begin
-          expert_bytes = packed.size // experts
-          experts.times do |expert|
-            destination = up_weights.contents.as(UInt8*) + 4 + expert * expert_bytes
-            destination.copy_from(packed.to_unsafe + (experts - 1 - expert) * expert_bytes, expert_bytes)
-          end
-          gate = Qwen4Projection::View.new(weights, 4_i64)
-          up = Qwen4Projection::View.new(up_weights, 4_i64)
-          x = Qwen4Projection::View.new(input, 4_i64)
-          i = Qwen4Projection::View.new(ids, 4_i64)
-          y = Qwen4Projection::View.new(output, 4_i64)
-          gate_result = Qwen4Projection::View.new(paired, 4_i64)
-          up_result = Qwen4Projection::View.new(paired, (row_count + 1).to_i64 * sizeof(Float32))
-          references = {gate, up}.map do |weight|
-            qwen4_encode { |encoder| layout.encode(encoder, weight, x, i, y, 2, 2) }
-            output.read(row_count + 2)[1, row_count].map { |value| value.unsafe_as(UInt32) }
-          end
-          qwen4_encode do |encoder|
-            expect_raises(ArgumentError, /overlap/) do
-              layout.encode(encoder, gate, x, i, gate_result, 2, 2, paired_projection: {up, gate_result})
+    {19, 24}.each do |out_dim|
+      it "preserves IQ4_XS paired outputs and conditionally fuses SwiGLU at width #{out_dim}" do
+        in_dim = 768
+        experts = 3
+        route_ids = [2_u32, 0_u32, 2_u32, UInt32::MAX]
+        qwen4_projection_resources(in_dim, out_dim, experts, 2, route_ids) do |weights, input, ids, output, packed, _|
+          layout = Qwen4Projection.new(in_dim, out_dim, experts)
+          up_weights = ML::MetalBuffer.new(packed.size.to_i64 + 4)
+          row_count = route_ids.size * out_dim
+          paired = ML::MetalBuffer.from_array(Array(Float32).new(2 * row_count + 2, -12345.0_f32))
+          begin
+            expert_bytes = packed.size // experts
+            experts.times do |expert|
+              destination = up_weights.contents.as(UInt8*) + 4 + expert * expert_bytes
+              destination.copy_from(packed.to_unsafe + (experts - 1 - expert) * expert_bytes, expert_bytes)
             end
-            layout.encode(encoder, gate, x, i, gate_result, 2, 2, paired_projection: {up, up_result})
+            gate = Qwen4Projection::View.new(weights, 4_i64)
+            up = Qwen4Projection::View.new(up_weights, 4_i64)
+            x = Qwen4Projection::View.new(input, 4_i64)
+            i = Qwen4Projection::View.new(ids, 4_i64)
+            y = Qwen4Projection::View.new(output, 4_i64)
+            gate_result = Qwen4Projection::View.new(paired, 4_i64)
+            up_result = Qwen4Projection::View.new(paired, (row_count + 1).to_i64 * sizeof(Float32))
+            references = {gate, up}.map do |weight|
+              qwen4_encode { |encoder| layout.encode(encoder, weight, x, i, y, 2, 2) }
+              output.read(row_count + 2)[1, row_count].map { |value| value.unsafe_as(UInt32) }
+            end
+            qwen4_encode do |encoder|
+              expect_raises(ArgumentError, /overlap/) do
+                layout.encode(encoder, gate, x, i, gate_result, 2, 2, paired_projection: {up, gate_result})
+              end
+              layout.encode(encoder, gate, x, i, gate_result, 2, 2, paired_projection: {up, up_result})
+            end
+            actual = paired.read(2 * row_count + 2)
+            actual.first.should eq(-12345.0_f32)
+            actual.last.should eq(-12345.0_f32)
+            actual[1, row_count].map { |value| value.unsafe_as(UInt32) }.should eq(references[0])
+            actual[row_count + 1, row_count].map { |value| value.unsafe_as(UInt32) }.should eq(references[1])
+            output.write(Array(Float32).new(row_count + 2, -12345.0_f32))
+
+            qwen4_encode do |encoder|
+              if out_dim % 8 != 0
+                expect_raises(ArgumentError, /eight-channel tiles/) do
+                  layout.encode(encoder, gate, x, i, y, 2, 2, paired_projection: {up, nil})
+                end
+              else
+                qwen4_encode_swiglu(encoder, gate_result, up_result, row_count)
+                layout.encode(encoder, gate, x, i, y, 2, 2, paired_projection: {up, nil})
+              end
+            end
+            if out_dim % 8 == 0
+              expected = paired.read(row_count + 1)
+              fused = output.read(row_count + 2)
+              fused.first.should eq(-12345.0_f32)
+              fused.last.should eq(-12345.0_f32)
+              fused[1, row_count].each_with_index do |value, index|
+                reference = expected[index + 1]
+                if reference.nan?
+                  value.nan?.should be_true
+                else
+                  value.unsafe_as(UInt32).should eq(reference.unsafe_as(UInt32))
+                end
+              end
+            end
+          ensure
+            paired.release
+            up_weights.release
           end
-          actual = paired.read(2 * row_count + 2)
-          actual.first.should eq(-12345.0_f32)
-          actual.last.should eq(-12345.0_f32)
-          actual[1, row_count].map { |value| value.unsafe_as(UInt32) }.should eq(references[0])
-          actual[row_count + 1, row_count].map { |value| value.unsafe_as(UInt32) }.should eq(references[1])
-        ensure
-          paired.release
-          up_weights.release
         end
       end
     end

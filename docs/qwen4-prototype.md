@@ -6034,3 +6034,70 @@ and on the 2,050-token sparse QSA boundary fixture with MTP and greedy.
 See the four crossover summaries, `release-output-summary.log`,
 `production-specs.log`, `validation/production-summary.log`, and
 the adjacent JSONL records in `build/qwen4-q8-aligned-decode/`.
+
+### Fused IQ4_XS gate/up and SwiGLU on resident W2
+
+The fused path arranges two SIMD groups for gate rows and two for up
+rows in a 128-thread group. It shares the half2 IQ4_XS lookup, saves the
+matching dot products to threadgroup memory, and writes the FP32 SwiGLU
+result directly to the gate buffer. That removes the standalone SwiGLU
+dispatch and the write/read of the up result for each of the 40 layers.
+The encoder guards resident W2, token-row input and full eight-channel
+tiles. The dot order and SwiGLU expression match the separately
+dispatched operations.
+
+The experiment used the updated Unsloth UD-IQ4_XS weights on an M2 Max
+on AC power, resident FP16 KV and fast prefill at batch 1,536. The
+Crystal and prose prompts had 1,536 and 92 IDs. The Release harness used
+monotonic host time from immediately before draft submission through
+target verification, accept/reject state resolution and output emission.
+GPU timings and validators were disabled for the timing runs. The
+crossover alternated the variant by round inside one process and
+reversed the assignment in a second run. The comparison matched
+proposal ID, position and acceptance before pairing times, omitted the
+first W2 round, and checked all 128 output IDs against greedy.
+
+Each crossover estimate averages the two phase medians. This removes
+a constant offset between complementary runs from the estimate. The
+position-matched comparisons saved 0.234 and 0.279 ms on Crystal and
+0.261 and 0.306 ms on prose per complete W2 round. The A/A estimates
+ranged from a 0.048 ms loss to a 0.014 ms saving. These comparisons
+matched 3,072 output IDs against greedy.
+
+The GDN alternatives varied the SIMD grouping, packed Q5_K loop bounds
+and token-to-lane assignment. None established a repeatable gain. Several
+pairs showed run offsets above 0.3 ms, and the phase-balanced changes
+ranged from a 0.081 ms loss to a 0.067 ms saving. Eight rows per SIMD
+group for routed Q4_K down saved 0.003 ms on Crystal and lost 0.033 ms
+on prose, with a large run offset in the prose pair. The follow-up
+matched a further 1,536 output IDs.
+
+See `crossover-balanced-summary.log` and `followup-balanced-summary.log`
+in `build/qwen4-w2-gdn-moe/`.
+
+A separate Release run with each arm enabled for the full continuation
+reversed the A/B order on both fixtures. Median generation throughput
+across the two runs per arm was 80.55 to 82.49 tokens/s on Crystal and
+74.47 to 74.77 tokens/s on prose. Each pair favored fusion, with more
+spread on Crystal than in the interleaved crossover. All 1,024 output
+IDs matched greedy, and the draft proposals and target acceptance
+decisions matched across arms. See `final-release-summary.log` in
+the same build directory. The Release spec suite passed 75/75 under
+Metal API and GPU Validation.
+The 2,050-token fixture matched all 128 IDs across the sparse QSA
+boundary with both validators enabled. A separate eight-example suite
+compiled the pre-change paired kernel from `ee1eeb4a` as an independent
+reference. The fused gate matched it bitwise on valid routes, including
+repeated and last-expert IDs, and preserved NaNs for invalid routes and
+the output canaries. See `final-cutoff-summary.log` and
+`old-pair-oracle.log`.
+
+A separate GDN prototype dispatched the 12,288-output Q5_K QKV/gate
+projection and the 64-output Q8_0 beta/alpha projection in one grid.
+Both halves reused the existing inner kernels. The balanced savings
+were 0.011 ms on Crystal and 0.079 ms on prose. The prose pair had a
+0.899 ms run offset. Reversing and rerunning it reduced the offset to
+0.050 ms and yielded a 0.066 ms saving, close to the 0.056 ms A/A
+control from the same series. The combined grid stayed experimental.
+All 768 output IDs matched greedy. See `grid-summary.log` and
+`grid-repeat-summary.log`.

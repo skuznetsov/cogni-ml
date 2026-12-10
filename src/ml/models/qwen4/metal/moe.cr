@@ -264,14 +264,16 @@ require "./batch_projection"
             encode_mma_down(encoder, weights, gate, groups_view, grid_view, down, tokens, down_pipeline, down_threads)
           end
         else
-          if paired_routed_gate_up?(tokens, compact_route)
+          paired_gate_up = paired_routed_gate_up?(tokens, compact_route)
+          fused_gate_up = paired_gate_up && tokens == 2 && @intermediate % 8 == 0
+          if paired_gate_up
             @up_projection.encode(encoder, weights.gate, input, ids, gate, tokens, @top_k,
-              paired_projection: {weights.up, up})
+              paired_projection: {weights.up, fused_gate_up ? nil : up})
           else
             @up_projection.encode(encoder, weights.gate, input, ids, gate, tokens, @top_k, compact_experts: active_experts)
             @up_projection.encode(encoder, weights.up, input, ids, up, tokens, @top_k, compact_experts: active_experts)
           end
-          encode_swiglu(encoder, gate, up, tokens * @top_k * @intermediate)
+          encode_swiglu(encoder, gate, up, tokens * @top_k * @intermediate) unless fused_gate_up
           if groups = compact_groups
             @down_projection.encode_grouped(encoder, weights.down, gate, ids, groups, down, tokens, @top_k,
               compact_group_count, compact_experts: active_experts.not_nil!)
