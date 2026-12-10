@@ -5825,3 +5825,26 @@ on Crystal, prose and across the QSA cutoff.
 See `build/qwen4-beta-alpha-probe/summary.log`, `model-summary.log`,
 `shared-ab.jsonl`, `crossover-summary.log`, `shared-validation.jsonl`,
 and `production-specs.log`.
+
+### Narrow Q5_K arithmetic ablation
+
+The packed Q5_K GDN input projection was timed against three
+diagnostic approximations and an exact bitmask rewrite. The Release
+probe rotated eight real matrices (132 MiB of weights) and balanced
+16 adjacent pair orders per variant. The table extrapolates measured
+paired medians to the 30 GDN layers.
+
+| Probe variant | W1 isolated saving across 30 layers | W2 isolated saving across 30 layers |
+| --- | ---: | ---: |
+| Omit activation sums | 0.018 ms | 0.088 ms |
+| Omit high-bit contribution | 0.035 ms | 0.125 ms |
+| Substitute for scale/min decoding | 0.051 ms | 0.168 ms |
+| Exact bitmask rewrite | <0.001 ms | 0.010 ms |
+
+The approximations intentionally change the projected values. Their
+savings measure these particular ablations, including compiler
+effects, and cannot be added or treated as gains for an exact kernel.
+The exact rewrite matched the stock kernel on 393,216 W1 and 786,432
+W2 compared values, including offset views, and won only 9/16 pairs
+at each width. Keep the existing packed projection. See
+`build/qwen4-q5k-knockouts/summary.log`, `w1.jsonl`, and `w2.jsonl`.
