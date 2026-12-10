@@ -96,7 +96,7 @@ require "../src/ml/metal/process_lease"
 
       view = ML::GGUF::Qwen4::Metal::Ple::View
       position = 0
-      {49, 3, 33, 49}.each do |rows|
+      {49, 2, 1, 33, 49}.each do |rows|
         expected = Array(Array(Float32)).new(rows) do |slot|
           x = values.call(width)
           residual = values.call(channels)

@@ -54,17 +54,17 @@ kernel void qwen4_dense_batch_projection_bf16(
     }
 }
 
-// The W2 indexer reuses each BF16 word with two FP32 sums. Keep the
-// column order and SIMD reduction of the general BF16 projection.
-kernel void qwen4_bf16_indexer_pair(
+// The W2 indexer and PLE reuse each BF16 word with two FP32 sums.
+// Keep the column order and SIMD reduction of the scalar BF16 projection.
+kernel void qwen4_dense_bf16_pair_2048(
     device const ushort* weights [[buffer(0)]],
     device const float* input [[buffer(1)]],
     device float* output [[buffer(2)]],
+    constant uint& out_dim [[buffer(4)]],
     uint group [[threadgroup_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]],
     ushort simdgroup [[simdgroup_index_in_threadgroup]]) {
     constexpr uint in_dim = 2048u;
-    constexpr uint out_dim = 128u;
     const uint row = group * QWEN4_BATCH_OUTPUTS_PER_GROUP + uint(simdgroup);
     device const ushort* w = weights + row * in_dim + uint(lane);
     device const float* x = input + uint(lane);

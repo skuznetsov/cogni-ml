@@ -280,6 +280,9 @@ require "./strict_argmax"
         end
         @mixing = Mhc.new(@width, @streams, rank, eps)
         @reduce_greedy_on_gpu = resident
+        @batch_ple_verify = mtp && @ple_elements == 2048 && @width == 2048 && @streams == 4 &&
+                            @weights.tensor("blk.#{@ple_layer}.ple_key.weight").type.bf16? &&
+                            @weights.tensor("blk.#{@ple_layer}.ple_value.weight").type.bf16?
         @activation, @block, @logits, @scratch = begin
           if mtp
             @greedy_head = GreedyHead.new(@width, @vocab, 2)
@@ -303,7 +306,8 @@ require "./strict_argmax"
           hidden_bytes = @width.to_i64 * sizeof(Float32)
           scratch_bytes = Math.max(@layers.max_of { |layer| layer.workspace_bytes(@prefill_batch) },
             @weights.moe.workspace_bytes(@prefill_batch))
-          ple_workspace_bytes = ple.workspace_bytes(@fast_prefill ? @prefill_batch : 1)
+          ple_slots = @fast_prefill ? @prefill_batch : (@batch_ple_verify ? 2 : 1)
+          ple_workspace_bytes = ple.workspace_bytes(ple_slots)
           scratch_bytes = Math.max(scratch_bytes, Math.max(@mixing.workspace_bytes(@prefill_batch), ple_workspace_bytes))
           activation = Activation.new(
             allocate(hidden_bytes * @streams * @prefill_batch, ML::StorageMode::Shared),
@@ -583,7 +587,7 @@ require "./strict_argmax"
         if index == @ple_layer
           ple = @ple.not_nil!
           channels = @width * @streams
-          if @fast_prefill && slots >= BatchProjection::FAST_PREFILL_MIN_TOKENS
+          if (verify && @batch_ple_verify && slots == 2) || (@fast_prefill && slots >= BatchProjection::FAST_PREFILL_MIN_TOKENS)
             ple.encode_batch(encoder, weights, row(@activation.ple, 0, @ple_elements * slots),
               row(temporary, 0, channels * slots), row(streams, 0, channels * slots), @scratch, position, slots)
           else

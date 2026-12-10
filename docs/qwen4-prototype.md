@@ -5881,3 +5881,58 @@ in the full decoder. Keep the existing packed path. See
 `build/qwen4-q5k-working-set/summary.log` and
 `build/qwen4-q5k-input-reuse/summary.log` with their adjacent validation
 and timing logs.
+
+### Batch the BF16 PLE projections during MTP verification
+
+Use the existing batched PLE convolution for two-row verification when
+both projections are BF16 and have the measured 2,048-to-8,192 and
+2,048-to-2,048 shapes. The fixed-width BF16 projection used by the QSA
+indexer now also handles these two outputs. Each SIMD group loads a
+weight once for both accumulators and retains the scalar column order
+and SIMD reduction. The batched convolution reads prior rows from
+the history ring and new rows directly, then leaves both rows in the
+same ring slots as the two scalar calls.
+
+On M2 Max with the Unsloth UD-IQ4_XS checkpoint, a Release crossover
+alternated the candidate by verification round and compared the same
+positions in complementary runs. Each pair had identical continuation
+IDs and MTP proposals and acceptance decisions. These are paired
+medians of GPU time for the full W2 target command, excluding the
+draft and host overhead.
+
+| Prompt | A/A difference | Existing generic BF16 batch savings | Fixed-width BF16 batch savings |
+| --- | ---: | ---: | ---: |
+| Crystal, 1,536 input tokens | 0.027 ms | -0.083, +0.048 ms | +0.199, +0.291 ms |
+| Prose, 92 input tokens | 0.028 ms | +0.110, +0.050 ms | +0.368, +0.271 ms |
+
+The fixed-width probe compared 50 Crystal or 57 prose positions per
+pair. The generic batch probe did not consistently improve Crystal
+and its separate A/A magnitudes were 0.037 and 0.014 ms. The paired
+BF16 spec compares all three output shapes bitwise against two scalar
+GEMVs with output canaries. The PLE spec includes a two-row tile
+across the history ring wrap followed by a scalar step. All 73 Qwen4
+specs passed under Metal API and GPU Validation.
+
+Under the same validators, full-model MTP matched the first 96 stock
+continuation IDs on each of the Crystal, prose and 2,050-token QSA
+cutoff prompts. All three stock runs included rejected proposals.
+On the cutoff prompt, production MTP and greedy matched all 128
+continuation IDs while crossing into sparse QSA.
+
+With command-buffer timing disabled, three paired 96-token Release
+runs per prompt gave median TG of 77.42 to 78.39 tok/s on Crystal
+(paired gains +1.90%, +1.25%, -0.30%) and 73.32 to 73.96 tok/s on
+prose (+0.04%, +1.56%, +1.20%). The A/A controls were -0.04% and
++0.13%. All eight pairs matched both continuation IDs and MTP decisions.
+See `build/qwen4-w2-ple-release/summary.log` and `release.jsonl`.
+
+See `build/qwen4-w2-ple/crossover-summary.log` and
+`build/qwen4-w2-ple-pair/crossover-summary.log` with their adjacent
+JSONL records, `production-specs.log` and `production-validation.log`.
+
+A separate crossover batched the unmerged output-head mHC projection
+at W2. Crystal saved 0.008 and 0.012 ms, against an A/A difference of
+-0.003 ms. Prose saved 0.144 and 0.039 ms, against an A/A difference
+of 0.050 ms. Generated IDs and verification decisions matched in all
+four pairs. The measurements do not establish an end-to-end gain
+for this change. See `build/qwen4-w2-head-mix/crossover-summary.log`.

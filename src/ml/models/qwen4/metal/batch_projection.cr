@@ -75,8 +75,8 @@ require "./expert_projection"
                         end
                       elsif type.q6_k? && in_dim == 256 && tokens <= 4
                         "qwen4_dense_batch_projection_q6k"
-                      elsif type.bf16? && tokens == 2 && in_dim == 2048 && out_dim == 128
-                        "qwen4_bf16_indexer_pair"
+                      elsif type.bf16? && tokens == 2 && in_dim == 2048 && out_dim.in?({128, 2048, 8192})
+                        "qwen4_dense_bf16_pair_2048"
                       elsif type.bf16?
                         "qwen4_dense_batch_projection_bf16"
                       else

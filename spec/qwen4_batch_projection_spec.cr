@@ -213,9 +213,9 @@ require "../src/ml/metal/process_lease"
         ]
         shapes.concat([{2, 35}, {3, 35}, {4, 35}]) unless type.f32? || type.q5_k?
         shapes << {2, 8192} if type.q6_k?
-        shapes << {2, 128} if type.bf16?
+        shapes.concat([{2, 128}, {2, 2048}, {2, 8192}]) if type.bf16?
         shapes.each do |rows, out_dim|
-          fixed_bf16_pair = type.bf16? && rows == 2 && out_dim == 128
+          fixed_bf16_pair = type.bf16? && rows == 2 && out_dim.in?({128, 2048, 8192})
           in_dim = rows >= 1536 || (type.q6_k? && rows == 33) ? 512 : 256
           in_dim = 2048 if fixed_bf16_pair
           packed = qwen4_batch_weights(type, in_dim, out_dim)
