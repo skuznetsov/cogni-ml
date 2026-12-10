@@ -6101,3 +6101,52 @@ were 0.011 ms on Crystal and 0.079 ms on prose. The prose pair had a
 control from the same series. The combined grid stayed experimental.
 All 768 output IDs matched greedy. See `grid-summary.log` and
 `grid-repeat-summary.log`.
+
+### Selective expert deduplication in resident W2 gate/up
+
+The candidate uses the existing fused IQ4_XS gate/up and SwiGLU dispatch.
+When both rows select an expert, the first route owns both results. It
+reuses the decoded weight fragments in two separate FP32 dot products
+and writes each result to its original route slot. Singleton routes keep
+the stock dot product and the second occurrence skips its threadgroup.
+The experiment leaves Q4_K down on the stock path.
+
+The same-binary Release crossover used the refreshed Unsloth UD-IQ4_XS
+checkpoint, resident FP16 KV, and an M2 Max on AC power. It timed the
+full native MTP round on the host from before the draft through target
+verification, state resolution and output emission. GPU timestamps and
+Metal validators were off in the timing panel. The pair assignments
+alternated by W2 round and reversed on the repeat. Each estimate
+averages the two phase medians at matching positions after dropping the
+first W2 round. Positive differences below mean the candidate took longer.
+
+| Prompt | Candidate minus stock (ms) | Stock versus stock (ms, signed) | Stock IDs/round | Stock wall (ms/round) | Wall budget for 100 tok/s (ms/round) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Crystal, 1,536 IDs | +0.430, +0.357 | +0.029, +0.012 | 1.879 | 21.779 | 18.788 |
+| Prose, 92 IDs | +0.400, +0.418 | -0.012, -0.045 | 1.610 | 20.877 | 16.104 |
+
+All 2,048 generated IDs in the timed panel matched greedy. Candidate
+proposals and acceptance decisions matched within every pair. Two
+separate all-candidate runs matched another 256 greedy IDs.
+The candidate slowed down all four comparisons, exceeding the largest
+phase-balanced A/A difference of 0.045 ms. The stock gate/up remains in
+use. This rejects the dual-dot implementation under these workloads.
+The panel does not measure physical memory traffic or identify which
+resource caused the slowdown. Two focused operator examples under Metal
+API and GPU validation also passed. They covered matched, unmatched,
+and repeated routes, invalid IDs, and output canaries.
+
+At the observed acceptance rates, 100 tok/s needs 2.991 ms less per
+Crystal round and 4.773 ms less per prose round. At 100% W2 acceptance,
+the full round still needs to fit in 20 ms. The native depth-two replay
+above puts the corresponding W3 budgets at 24.74 and 19.58 ms, while
+the historical W3 target alone took 31.97 ms. At that historical cost,
+raising draft acceptance alone cannot meet the goal. A CPU replay of a
+standalone suffix draft on the same greedy output tapes used the latest
+prior match in the prompt or emitted history. With a four-token suffix
+and up to two proposed IDs, it attempted seven speculative rounds on
+Crystal and none on prose. This excludes only this history-only policy as a route
+to 100 tok/s on these fixtures.
+
+See `build/qwen4-w2-dedup/crossover-summary.log`, `crossover.jsonl`,
+`smoke.jsonl`, `spec-validation.log`, and `history-replay.log`.
