@@ -188,8 +188,11 @@ require "../src/ml/metal/process_lease"
         ]
         shapes.concat([{2, 35}, {3, 35}, {4, 35}]) unless type.f32? || type.q5_k?
         shapes << {2, 8192} if type.q6_k?
+        shapes << {2, 128} if type.bf16?
         shapes.each do |rows, out_dim|
+          fixed_bf16_pair = type.bf16? && rows == 2 && out_dim == 128
           in_dim = rows >= 1536 || (type.q6_k? && rows == 33) ? 512 : 256
+          in_dim = 2048 if fixed_bf16_pair
           packed = qwen4_batch_weights(type, in_dim, out_dim)
           values = qwen4_batch_input(rows, in_dim)
           input_bytes = values.size.to_i64 * sizeof(Float32)
@@ -227,6 +230,10 @@ require "../src/ml/metal/process_lease"
             actual = guarded[1, output_count]
             expected = reference_output.read(output_count)
             actual.zip(expected).each do |got, want|
+              if fixed_bf16_pair
+                got.unsafe_as(UInt32).should eq(want.unsafe_as(UInt32))
+                next
+              end
               # The batch path and reference GEMV use different reduction trees;
               # allow a small float32 accumulation-order delta across 256+ terms.
               tolerance = Math.max(1.0e-3_f32, want.abs * 1.0e-4_f32)

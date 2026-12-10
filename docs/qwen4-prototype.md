@@ -5740,3 +5740,37 @@ All 73 Qwen4 specs passed with both Metal validators enabled.
 See `build/qwen4-w1-pool/summary.log`, `code-1536.jsonl`,
 `code-1537.jsonl`, `isolated.log`, `parity.log`, `cutoff-logits.jsonl`,
 `production-cutoff.jsonl`, and `production-specs.log`.
+
+### Specialize the BF16 QSA indexer projection for W2
+
+The BF16 2,048-to-128 projection uses two FP32 accumulators per lane
+for a two-token batch. The fixed shape removes the runtime token loop
+and uses aligned 16-bit loads. It keeps the general BF16 kernel's column
+order, SIMD reduction, and 32 threadgroups. Other shapes keep their
+existing dispatch.
+
+On M2 Max, an isolated Release probe on 11 real UD-IQ4_XS indexer
+tensors measured a median of 33.18 to 10.84 us per dispatch, with 32/32
+paired wins. The A/A median difference was 0.02 us. All 11,264 outputs
+matched the general kernel bitwise across six probe variants. Changing
+only the threadgroup geometry was slower.
+
+The full Release MTP panel used Unsloth `400b9113` UD-IQ4_XS, FP16 KV,
+and fast prefill. The arms reused a warmed weight mapping and created
+fresh decoder state. Steady TG went from 80.67 to 81.57 tok/s on the
+1,536-token Crystal prompt and from 71.25 to 71.82 tok/s on the 92-token
+prose prompt. Paired medians were +1.25% and +1.08%, with three wins in
+four pairs on each prompt. All 128 continuation IDs per run matched.
+TTFT varied within the controls. Full wall time was flat on Crystal
+and the paired median on prose fell by 0.90%.
+
+Under Metal API and GPU validation, the A/B matched all 16 continuation
+IDs and every speculative round record on Crystal, prose, and at the
+dense-to-sparse QSA cutoff. A separate selection trace showed 103
+binding calls for the corresponding W2 kernel in each arm: 100 for
+target verification and three for draft catch-up. The projection spec
+checks the fixed shape bitwise against two separate BF16 GEMVs.
+
+See `build/qwen4-w2-indexer-bf16/summary.log`, `micro.jsonl`,
+`shared-ab.jsonl`, `shared-validation.jsonl`, `selection-summary.log`,
+and `production-specs-retry.log`.
