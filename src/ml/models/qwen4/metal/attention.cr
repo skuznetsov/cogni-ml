@@ -106,8 +106,9 @@ require "../../../core/buffer"
       @count = 0
       @last_position : Int32? = nil
       @closed = false
+      @maintain_index : Bool
 
-      def initialize(@config : ML::GGUF::Qwen4::AttentionConfig, @capacity : Int32, *, @fast_prefill : Bool = false, @kv_f16 : Bool = false, @batched_sparse : Bool = false)
+      def initialize(@config : ML::GGUF::Qwen4::AttentionConfig, @capacity : Int32, *, @fast_prefill : Bool = false, @kv_f16 : Bool = false, @batched_sparse : Bool = false, skip_dense_index : Bool = false)
         validate_config!
         unless @capacity.in?(1..MAX_CAPACITY)
           raise ArgumentError.new("Qwen4 Metal attention capacity must be in 1..#{MAX_CAPACITY}")
@@ -119,6 +120,9 @@ require "../../../core/buffer"
         @index_width = checked_int32_product(@config.index_n_head, @config.index_head_dim, "index query width")
         @pool_capacity = @capacity // @config.compress_ratio
         @top_pool_count = @config.indexer_top_k // @config.compress_ratio
+        # A fixed-capacity decoder can omit index K only if no row can need
+        # more than the dense allowance of completed pools.
+        @maintain_index = !skip_dense_index || @pool_capacity > @top_pool_count
         @max_selected_tokens = Math.min(@capacity, @config.indexer_top_k + @config.compress_ratio - 1)
         @workspace = workspace_layout
         if @workspace.bytes > MAX_WORKSPACE_BYTES
@@ -163,6 +167,7 @@ require "../../../core/buffer"
         unless count.in?(1..@capacity) && start.in?(0...count)
           raise IO::Error.new("Invalid Qwen4 attention session length")
         end
+        raise IO::Error.new("Qwen4 dense-only attention cannot transfer indexed sessions") unless @maintain_index
         history_floor = Math.max(0, count - @raw_index_tail_slots)
         if snapshot.restoring?
           raise IO::Error.new("Qwen4 attention restore does not start at the cache tail") unless @count == start
@@ -279,7 +284,9 @@ require "../../../core/buffer"
         if output && @count + tokens > dense_limit
           yield "indexer.q_proj.weight", input, layout_views[:raw_index_query], @config.n_embd, @index_width
         end
-        yield "indexer.k_proj.weight", input, layout_views[:raw_index_key], @config.n_embd, @config.index_head_dim
+        if @maintain_index
+          yield "indexer.k_proj.weight", input, layout_views[:raw_index_key], @config.n_embd, @config.index_head_dim
+        end
 
         prepared_rows = if output.nil?
                           tokens
@@ -415,7 +422,7 @@ require "../../../core/buffer"
         end
         first_pool = @count // @config.compress_ratio
         pool_count = next_count // @config.compress_ratio - first_pool
-        if pool_count > 0
+        if @maintain_index && pool_count > 0
           # Finish pools directly from the projected batch and old tail before
           # prepare overwrites the tail with the newest rows.
           encode_pools_batch(encoder, views[:raw_index_key], index_k_norm, first_pool, pool_count, position)
@@ -599,7 +606,8 @@ require "../../../core/buffer"
         index_heads = prepare_index_query ? @config.index_n_head : 0
         encoder.set_value(index_heads.to_u32, 16)
         encoder.set_value(@config.head_dim.to_u32, 17)
-        encoder.set_value(@config.index_head_dim.to_u32, 18)
+        index_head_dim = @maintain_index ? @config.index_head_dim : 0
+        encoder.set_value(index_head_dim.to_u32, 18)
         encoder.set_value(@config.rope_dim.to_u32, 19)
         encoder.set_value(position.to_u32, 20)
         encoder.set_value(@config.rope_freq_base, 21)
@@ -609,7 +617,7 @@ require "../../../core/buffer"
         encoder.set_value(@raw_index_tail_slots.to_u32, 25)
         encoder.set_value(Math.max(0, tokens - @raw_index_tail_slots).to_u32, 26)
         vectors = query_heads + @config.n_head_kv + index_heads
-        copies = @kv_width + @config.index_head_dim
+        copies = @kv_width + index_head_dim
         if parallel
           groups = vectors + (copies + PREPARE_SIMD_WIDTH - 1) // PREPARE_SIMD_WIDTH
           encoder.dispatch_threadgroups({groups, tokens, 1}, {PREPARE_SIMD_WIDTH, 1, 1})

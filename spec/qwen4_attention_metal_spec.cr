@@ -276,6 +276,7 @@ end
     @vector_views : Hash(String, Qwen4AttentionView) = {} of String => Qwen4AttentionView
     @encoder : ML::Metal::ComputeEncoder?
     getter index_query_projections = 0
+    getter index_key_projections = 0
 
     def initialize(data : Qwen4AttentionFixtureData)
       data.projections.each do |name, values|
@@ -301,6 +302,7 @@ end
     def project(name : String, input : Qwen4AttentionView, output : Qwen4AttentionView,
                 in_dim : Int32, out_dim : Int32, tokens : Int32 = 1) : Nil
       @index_query_projections += 1 if name == "indexer.q_proj.weight"
+      @index_key_projections += 1 if name == "indexer.k_proj.weight"
       encoder = @encoder.not_nil!
       @projection_views[name].validate!(in_dim.to_i64 * out_dim * sizeof(Float32), "fixture weights")
       input.validate!(in_dim.to_i64 * tokens * sizeof(Float32), "fixture input")
@@ -391,9 +393,10 @@ end
     batch_position : Int32,
     *, rejected_row : Array(Float32)? = nil, rejection_depth : Int32 = 1,
     cache_only_tail : Int32? = nil, kv_f16 : Bool = false, batched_sparse : Bool = false,
+    skip_dense_index : Bool = false, capacity : Int32 = Math.max(20, prefix_inputs.size + batch_inputs.size),
   ) : Tuple(Array(Array(Float32)), Array(Array(Float32)))
-    capacity = Math.max(20, prefix_inputs.size + batch_inputs.size)
-    block = Qwen4MetalAttention.new(config, capacity, kv_f16: kv_f16, batched_sparse: batched_sparse)
+    block = Qwen4MetalAttention.new(config, capacity, kv_f16: kv_f16, batched_sparse: batched_sparse,
+      skip_dense_index: skip_dense_index)
     buffers = [] of ML::MetalBuffer
     begin
       state = ML::GGUF::Qwen4::AttentionState.new(config, capacity)
@@ -879,6 +882,39 @@ end
   end
 
   describe Qwen4MetalAttention do
+    it "omits index keys only below the first sparse row, including after a rollback" do
+      lease = ML::Metal::ProcessLease.acquire
+      weights = nil
+      begin
+        unless ML::Metal::Device.init!
+          pending!("Metal device is unavailable")
+          next
+        end
+
+        config = qwen4_sparse_attention_config
+        fixture = qwen4_attention_fixture_data
+        cpu_weights = Qwen4AttentionFixtureWeights.new(fixture)
+        weights = Qwen4MetalAttentionFixtureWeights.new(fixture)
+
+        # The second completed pool at row four is the first sparse row.
+        [3, 4].each do |capacity|
+          inputs = [[1_f32, 20_f32], [-1_f32, 30_f32], [1_f32, 70_f32]].first(capacity - 1)
+          prefix = [[1_f32, 10_f32]]
+          rejected_row = [-1_f32, 100_f32]
+          _, reference = qwen4_attention_run_qsa_batch(config, cpu_weights, weights, prefix,
+            [0], inputs, 1, rejected_row: rejected_row, capacity: capacity)
+          previous_projections = weights.index_key_projections
+          _, actual = qwen4_attention_run_qsa_batch(config, cpu_weights, weights, prefix,
+            [0], inputs, 1, rejected_row: rejected_row, skip_dense_index: true, capacity: capacity)
+          actual.flatten.map(&.unsafe_as(UInt32)).should eq(reference.flatten.map(&.unsafe_as(UInt32)))
+          (weights.index_key_projections - previous_projections).should eq(capacity == 3 ? 0 : 3)
+        end
+      ensure
+        weights.try &.close
+        lease.close
+      end
+    end
+
     it "gates grouped radix to full W32 tiles at 8K pools and sizes their scratch" do
       selector = ML::GGUF::Qwen4::Metal::BatchedSparsePoolSelector
       selector.supports?(8_191, 32).should be_false

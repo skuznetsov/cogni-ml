@@ -290,8 +290,12 @@ require "./strict_argmax"
           configs.each do |config|
             @layers << case config
             when Recurrent::Config then RecurrentBlock.new(config)
-            when AttentionConfig   then AttentionBlock.new(config, capacity, fast_prefill: @fast_prefill, kv_f16: kv_f16, batched_sparse: batched_sparse)
-            else                        raise ArgumentError.new("Invalid Qwen4 Metal layer")
+            when AttentionConfig
+              # MTP graphs do not support session transfer. Dense-only ones
+              # have no consumer for the sparse index for their lifetime.
+              AttentionBlock.new(config, capacity, fast_prefill: @fast_prefill, kv_f16: kv_f16,
+                batched_sparse: batched_sparse, skip_dense_index: mtp)
+            else raise ArgumentError.new("Invalid Qwen4 Metal layer")
             end
           end
           ple = Ple.new(@width, @streams, @ple_elements, ple_taps, ple_ngram, eps,

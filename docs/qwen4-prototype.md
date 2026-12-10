@@ -6212,3 +6212,57 @@ transactional. This trace does not justify a live gate for either score.
 
 See `build/qwen4-w2-verify-prose/confidence-summary.log` and
 `confidence.jsonl`.
+
+### Omit sparse index maintenance in dense-only MTP targets
+
+The target can skip index K projection, pool completion and raw index
+tail copies when its fixed capacity cannot complete more pools than
+the dense allowance. On this checkpoint that means a context limit of
+at most 2,051. The comparison uses each layer's compression ratio
+and top-k instead of hard-coding that limit. Target graphs that can
+reach sparse attention and the separate draft graph keep the index.
+The decoder already excludes MTP graphs from session snapshots and
+journals. The attention block also rejects direct transfer if it has
+omitted the index.
+
+The same-binary Release experiment used refreshed Unsloth UD-IQ4_XS
+with resident FP16 KV on an M2 Max on AC. It timed the full MTP round
+from before the draft through target verification, state resolution
+and output emission. GPU timestamps and both Metal validators were
+disabled during the timed runs. The comparison matched round positions
+and excluded the first W2 round. Candidate and stock ran in both
+orders. The model, draft decisions and number of accepted IDs matched
+across arms.
+
+On 92-ID prose, all four pairs favored the candidate by median
+position-paired savings of 0.260 to 0.468 ms. The median across pairs
+was 0.381 ms. Across these four pairs the full round averaged 20.920
+to 20.544 ms (76.98 to 78.39 tok/s at 1.610 IDs per round). The two
+stock-versus-stock controls drifted by 1.093 and 0.286 ms between whole
+runs. The four candidate pairs had the same sign in both orders.
+All 1,536 timed MTP IDs matched greedy, including the controls.
+
+The holdout used 1,536 Crystal-code prompt IDs and the same 128-ID
+output length. The first two opposite-order candidate pairs saved
+0.316 and -0.072 ms. Two more pairs in the opposite order saved 0.748
+and 0.025 ms. The median was 0.171 ms and the stock control moved by
+0.101 ms. All 1,280 timed MTP IDs matched greedy. The four pairs show
+no repeatable regression on code, with a smaller and noisier estimate
+than on prose.
+
+See `build/qwen4-w2-target-prose/prose-summary.log`, `code-summary.log`
+and `code-replication-summary.log` for the timed panel.
+
+The Release Qwen4 suite passed all 76 examples with Metal API and GPU
+validation. A focused rollback fixture checks bitwise outputs and zero
+index-K projections below the first sparse row, and three projections
+at the first sparse row. Dropping the capacity guard in an isolated
+build made the same fixture fail with zero projections instead of
+three. Full-model validation matched greedy on all 28 IDs across the
+prose run and the 2,050-input run that crosses the QSA cutoff. See
+`build/qwen4-w2-target-prose/spec-validation.log`, `guard-mutation.log`
+and `validation-summary.log`.
+
+A 100 tok/s result on the same prose trace would need 16.104 ms per
+round. The index skip recovers 0.376 ms of the 4.816 ms gap in the
+mean and gives no saving at sparse-capable context limits.
