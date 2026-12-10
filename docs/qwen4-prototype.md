@@ -6570,3 +6570,65 @@ raw traces are in `build/qwen4-w2-q5k-fullcode/`. Run
 `python3 check_codes.py`, `python3 cross.py cross.jsonl` and
 `python3 all_on.py all-on.jsonl validation.jsonl` there to check
 the integer mapping and compare the recorded outputs and rounds.
+
+### Fold W2 mHC normalization into the down projection
+
+The split-encoder profile attributed 0.760 ms to the target's 80 mHC
+normalization dispatches on the matched prose positions. To measure the
+cost without GPU timestamps, a crossover either repeated each exact
+normalization or omitted it while replaying the same positions and
+decisions. Repeating it added 0.467 and 0.578 ms per round and retained
+all native proposals, acceptances and output IDs. Omission saved 0.425
+and 0.348 ms. It changed 96–110 native decisions per run, so the
+omission result only estimates a timing bound on the recorded tape.
+A/A apparent savings were -0.004 and -0.060 ms.
+
+For Q8_0 down/inject W2, each SIMD group already owns one of the four
+2,048-channel streams. The scratch fusion accumulates squared inputs
+alongside the dot products, applies the reciprocal RMS to each partial,
+and distributes the normalized stream writes across 64 of the 65
+threadgroups. This reorders FP32 operations. Two safeguards used the
+same exponent-bit test and recomputed the dot products over max-scaled
+inputs on the slow path. One repeats the original loop, and one uses a
+separate non-inlined dot loop.
+
+Release tests started from `abaf2f73` on the M2 Max on AC, using the
+refreshed Unsloth UD-IQ4_XS model, resident FP16 KV, fast prefill, 92
+English prose input IDs, 128 output IDs and the same experimental
+65,536-row draft prefix in every MTP arm. The full host round covers
+draft through verification, state resolution and emission. Timings
+exclude the first proposal and run with GPU timestamps and Metal
+validators disabled. Positive crossover numbers mean saved time.
+
+| Candidate | Matched crossover savings (ms/round) | Whole-generation steady tok/s |
+| --- | ---: | ---: |
+| Raw-square fold | +0.506 / +0.521 | 82.14 to 85.37 |
+| Guard with repeated loop | -0.158 / -0.212 | 83.46 to 80.75 |
+| Guard with separate dot loop | -0.704 / -0.667 | 82.34 to 78.84 |
+| Concurrent encoder with a buffer barrier after every dispatch | -0.369 / -0.349 | — |
+
+The A/A median ranged from -0.029 to +0.024 ms across these three
+panels. The four native crossover arms each matched all 512 output
+IDs against greedy. All three whole-generation panels also matched all
+1,536 output IDs and kept the native proposals and acceptance trace.
+There were 48 accepts in 78 timed rounds, yielding a 16.154 ms round
+budget at 100 tok/s. The fastest whole-generation stock control in
+these panels averaged 19.370 ms per round, leaving 3.216 ms.
+
+An adversarial stream with amplitude near 1e19 exposed a maximum raw
+normalized-output error of 2.5224. With Metal API and GPU Validation,
+the repeated-loop guard tested amplitudes 1, 1e19 and 1e37. Its
+maximum normalized-output error was 2.4e-7 and its maximum prepared
+output error was 3.21e-4 versus the stock GPU sequence on the
+synthetic weights. Keep the stock normalization and serial encoder.
+The concurrent control measured a barrier after every dispatch. It
+does not measure overlap in a schedule that batches independent
+dispatches between barriers.
+
+The scratch sources and logs are under
+`build/qwen4-w2-mhc-norm-gate/`. Inspect `cross-summary.log`,
+`fold-summary.log`, `guard-summary.log`, `cold-summary.log`,
+`full-summary.log`, `range.log` and `range-raw.log`. Replay the ID
+checks using `python3 summarize.py cross.jsonl fold.jsonl
+guard-cross.jsonl cold-cross.jsonl` and
+`python3 check_full.py fold-all.jsonl guard.jsonl cold.jsonl`.
