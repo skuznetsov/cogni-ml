@@ -1,14 +1,15 @@
 require "json"
 require "digest/sha256"
 
-# Versioned text-to-image boundary between the reference Qwen3-VL encoder and
-# the native Qwen-Image 2.1 Metal denoiser. No model weights live in this file.
+# Versioned conditioning boundary for the Qwen-Image 2.1 Metal denoiser.
 module ML::GGUF
   class QwenImage21ConditioningBundle
     PAYLOAD_FILE     = "qwen_image21_conditioning.bin"
     CONTEXT_DIM      = 4096
     LATENT_CHANNELS  =   64
     VAE_SCALE_FACTOR =   16
+    MAX_IMAGE_SIDE   = 4096
+    MAX_ENCODER_ROWS = 1024
 
     getter prompt : String
     getter seed : Int64
@@ -23,11 +24,13 @@ module ML::GGUF
     getter encoder_hidden_states_mask : Array(Bool)
     getter encoder_img_mask : Array(Bool)
     getter initial_target_latents : Array(Float32)
+    getter reference_latents : Array(Float32)
 
     def initialize(
       @prompt, @seed, @model_revision, @conditioning_payload_sha256, @image_width, @image_height,
       @latent_width, @latent_height, @img_shapes, @encoder_hidden_states,
       @encoder_hidden_states_mask, @encoder_img_mask, @initial_target_latents,
+      @reference_latents = [] of Float32,
     )
     end
 
@@ -41,7 +44,8 @@ module ML::GGUF
     def self.parse(manifest_json : String, payload : Bytes) : self
       manifest = JSON.parse(manifest_json)
       expect(manifest["schema"].as_s == "qwen-image21-conditioning", "unsupported conditioning schema")
-      expect(manifest["schema_version"].as_i == 1, "unsupported conditioning schema version")
+      version = manifest["schema_version"].as_i
+      expect(version == 1 || version == 2, "unsupported conditioning schema version")
       model = manifest["model"]
       expect(model["repo"].as_s == "Qwen/Qwen-Image-2.1", "wrong conditioning model")
       revision = model["revision"].as_s
@@ -53,19 +57,27 @@ module ML::GGUF
       image = manifest["image"]
       width = image["width"].as_i
       height = image["height"].as_i
-      expect(width >= 32 && height >= 32 && width <= 4096 && height <= 4096, "image dimensions out of range")
+      expect(width.in?(32..MAX_IMAGE_SIDE) && height.in?(32..MAX_IMAGE_SIDE), "image dimensions out of range")
       expect(width.divisible_by?(32) && height.divisible_by?(32), "image dimensions must be multiples of 32")
       expect(image["vae_scale_factor"].as_i == VAE_SCALE_FACTOR, "wrong VAE spatial factor")
       latent_width = image["latent_width"].as_i
       latent_height = image["latent_height"].as_i
       expect(latent_width == width // VAE_SCALE_FACTOR && latent_height == height // VAE_SCALE_FACTOR,
         "Qwen-Image 2.1 latent grid must be unpatched image/16")
-      shapes = image["img_shapes"].as_a
-      expect(shapes.size == 1, "text-to-image requires exactly one target shape")
-      target_shape = shapes.first.as_a.map(&.as_i)
-      expect(target_shape == [1, latent_height, latent_width], "target img_shapes mismatch")
+      shape_descriptors = image["img_shapes"].as_a
+      editing = version == 2
+      expect(shape_descriptors.size == (editing ? 2 : 1), "conditioning img_shapes count mismatch")
+      shapes = shape_descriptors.map do |descriptor|
+        shape = descriptor.as_a.map(&.as_i)
+        expect(shape.size == 3 && shape[0] == 1, "conditioning shape must describe one frame")
+        max_latent_side = MAX_IMAGE_SIDE // VAE_SCALE_FACTOR
+        expect(shape[1..].all? { |side| side.in?(2..max_latent_side) && side.even? },
+          "conditioning latent sides must be even and within bounds")
+        StaticArray[shape[0], shape[1], shape[2]]
+      end
+      expect(shapes.last == StaticArray[1, latent_height, latent_width], "target img_shapes mismatch")
       target_tokens = latent_width * latent_height
-      expect(target_tokens.divisible_by?(4), "target image must use complete four-token VLM slots")
+      reference_tokens = editing ? shapes.first[1] * shapes.first[2] : 0
 
       tensors = manifest["tensors"]
       expect(manifest["payload_file"].as_s == PAYLOAD_FILE, "conditioning payload file mismatch")
@@ -76,7 +88,7 @@ module ML::GGUF
       state_shape = state_descriptor["shape"].as_a.map(&.as_i)
       expect(state_shape.size == 2 && state_shape[1] == CONTEXT_DIM, "Qwen3-VL context width mismatch")
       text_tokens = state_shape[0]
-      expect(text_tokens > 0 && text_tokens <= 1024, "text sequence length out of range")
+      expect(text_tokens.in?(1..MAX_ENCODER_ROWS), "encoder sequence length out of range")
       offset = 0
       state_bytes = tensor_bytes(state_descriptor, "float32-le", [text_tokens, CONTEXT_DIM], offset)
       offset += state_bytes
@@ -88,17 +100,28 @@ module ML::GGUF
       offset += image_bytes
       latent_descriptor = tensors["initial_target_latents"]
       latent_bytes = tensor_bytes(latent_descriptor, "float32-le", [target_tokens, LATENT_CHANNELS], offset)
+      latent_offset = offset
       offset += latent_bytes
+      reference_offset = offset
+      if editing
+        offset += tensor_bytes(tensors["reference_latents"], "float32-le", [reference_tokens, LATENT_CHANNELS], offset)
+      end
       expect(payload.size == offset, "conditioning payload length mismatch")
 
       hidden = read_floats(payload[0, state_bytes])
       valid = read_mask(payload[state_bytes, valid_bytes])
       image_mask = read_mask(payload[state_bytes + valid_bytes, image_bytes])
       expect(valid.any?, "conditioning has no valid text tokens")
-      expect(image_mask.none?, "text-to-image conditioning contains image placeholders")
-      latents = read_floats(payload[state_bytes + valid_bytes + image_bytes, latent_bytes])
+      expect(image_mask.count(true) == reference_tokens // 4, "image placeholder count does not match the reference latent grid")
+      if first_image_row = image_mask.index(true)
+        (first_image_row...(first_image_row + reference_tokens // 4)).each do |row|
+          expect(image_mask[row] && valid[row], "reference image placeholders must be contiguous and valid")
+        end
+      end
+      latents = read_floats(payload[latent_offset, latent_bytes])
+      reference = read_floats(payload[reference_offset, offset - reference_offset])
       new(prompt, seed, revision, payload_sha256, width, height, latent_width, latent_height,
-        [StaticArray[1, latent_height, latent_width]], hidden, valid, image_mask, latents)
+        shapes, hidden, valid, image_mask, latents, reference)
     end
 
     private def self.tensor_bytes(descriptor : JSON::Any, dtype : String, shape : Array(Int32), offset : Int32) : Int32

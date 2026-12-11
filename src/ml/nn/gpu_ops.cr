@@ -554,7 +554,8 @@ module ML
         output : Tensor,
         stride : Int32 = 1,
         padding : Int32 = 1,
-        fuse_relu : Bool = false
+        fuse_relu : Bool = false,
+        rows_per_command : Int32? = nil,
       ) : Nil
         ensure_initialized
 
@@ -577,24 +578,29 @@ module ML
         # Create dummy bias buffer if not provided
         bias_buf = bias.try(&.buffer) || input.buffer.not_nil!
 
-        Metal::Dispatch.execute(pipeline) do |encoder|
-          encoder.set_buffer(input.buffer.not_nil!, 0)
-          encoder.set_buffer(weight.buffer.not_nil!, 1)
-          encoder.set_buffer(bias_buf, 2)
-          encoder.set_buffer(output.buffer.not_nil!, 3)
-          encoder.set_value(batch.to_u32, 4)
-          encoder.set_value(in_h.to_u32, 5)
-          encoder.set_value(in_w.to_u32, 6)
-          encoder.set_value(in_channels.to_u32, 7)
-          encoder.set_value(out_channels.to_u32, 8)
-          encoder.set_value(kernel_h.to_u32, 9)
-          encoder.set_value(kernel_w.to_u32, 10)
-          encoder.set_value(stride.to_u32, 11)
-          encoder.set_value(padding.to_u32, 12)
-          encoder.set_value(use_bias, 13)
+        rows_per_command = rows_per_command || out_h
+        raise ArgumentError.new("convolution rows per command must be positive") unless rows_per_command > 0
 
-          # Dispatch: (out_w, out_h, batch * out_channels)
-          encoder.dispatch_3d(out_w, out_h, batch * out_channels, {8, 8, 4})
+        (0...out_h).step(rows_per_command) do |first_row|
+          row_count = Math.min(rows_per_command, out_h - first_row)
+          Metal::Dispatch.execute(pipeline) do |encoder|
+            encoder.set_buffer(input.buffer.not_nil!, 0)
+            encoder.set_buffer(weight.buffer.not_nil!, 1)
+            encoder.set_buffer(bias_buf, 2)
+            encoder.set_buffer(output.buffer.not_nil!, 3)
+            encoder.set_value(batch.to_u32, 4)
+            encoder.set_value(in_h.to_u32, 5)
+            encoder.set_value(in_w.to_u32, 6)
+            encoder.set_value(in_channels.to_u32, 7)
+            encoder.set_value(out_channels.to_u32, 8)
+            encoder.set_value(kernel_h.to_u32, 9)
+            encoder.set_value(kernel_w.to_u32, 10)
+            encoder.set_value(stride.to_u32, 11)
+            encoder.set_value(padding.to_u32, 12)
+            encoder.set_value(use_bias, 13)
+            encoder.set_value(first_row.to_u32, 14)
+            encoder.dispatch_3d(out_w, row_count, batch * out_channels, {8, 8, 4})
+          end
         end
       end
 

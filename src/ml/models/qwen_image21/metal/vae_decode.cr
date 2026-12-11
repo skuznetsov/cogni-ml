@@ -233,6 +233,69 @@ module ML::QwenImage21::Metal::VaeDecode
     end
   end
 
+  # CPU contract for QwenImage21AvgDown3D's channel/spatial reshape. The Metal
+  # shortcut kernel uses the same group geometry; keeping this host reference
+  # available lets focused tests validate the non-obvious temporal/channel map.
+  module AvgDown3D
+    extend self
+
+    def group_size(input_channels : Int32, output_channels : Int32,
+                   temporal_factor : Int32, spatial_factor : Int32) : Int32
+      unless input_channels > 0 && output_channels > 0 &&
+             temporal_factor.in?({1, 2}) && spatial_factor.in?({1, 2})
+        raise ArgumentError.new("invalid Qwen-Image 2.1 VAE average-down channel geometry")
+      end
+      factor = temporal_factor * spatial_factor * spatial_factor
+      numerator = input_channels.to_i64 * factor
+      unless numerator % output_channels == 0
+        raise ArgumentError.new("invalid Qwen-Image 2.1 VAE average-down channel geometry")
+      end
+      value = numerator // output_channels
+      unless value > 0 && value <= Int32::MAX
+        raise ArgumentError.new("invalid Qwen-Image 2.1 VAE average-down group size")
+      end
+      value.to_i32
+    end
+
+    def reduce(values : Array(Float32), height : Int32, width : Int32,
+               input_channels : Int32, output_channels : Int32,
+               temporal_factor : Int32, spatial_factor : Int32) : Array(Float32)
+      groups = group_size(input_channels, output_channels, temporal_factor, spatial_factor)
+      expected = height.to_i64 * width * input_channels
+      unless height > 0 && width > 0 && values.size.to_i64 == expected &&
+             height % spatial_factor == 0 && width % spatial_factor == 0
+        raise ArgumentError.new("invalid Qwen-Image 2.1 VAE average-down input geometry")
+      end
+      factor = temporal_factor * spatial_factor * spatial_factor
+      output_height = height // spatial_factor
+      output_width = width // spatial_factor
+      Array(Float32).new(output_height * output_width * output_channels) do |index|
+        output_channel = index % output_channels
+        pixel = index // output_channels
+        output_y = pixel // output_width
+        output_x = pixel % output_width
+        sum = 0.0_f32
+        groups.times do |group|
+          expanded = output_channel * groups + group
+          source_channel = expanded // factor
+          within = expanded % factor
+          temporal_slot = within // (spatial_factor * spatial_factor)
+          within_spatial = within % (spatial_factor * spatial_factor)
+          sub_y = within_spatial // spatial_factor
+          sub_x = within_spatial % spatial_factor
+          # AvgDown3D pads a missing frame on the left, so temporal slot zero
+          # is zero and slot one is the single source frame.
+          next if temporal_factor == 2 && temporal_slot == 0
+          source_y = output_y * spatial_factor + sub_y
+          source_x = output_x * spatial_factor + sub_x
+          source_index = (source_y * width + source_x) * input_channels + source_channel
+          sum += values[source_index]
+        end
+        sum / groups.to_f32
+      end
+    end
+  end
+
   module AttentionMemory
     extend self
 
@@ -260,7 +323,8 @@ module ML::QwenImage21::Metal::VaeDecode
   end
 
   {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
-    private class DecoderCheckpoint
+    # Shared checkpoint and layer primitives also back the native encoder.
+    class DecoderCheckpoint
       @reader : ML::GGUF::SafetensorsFile
       @file_size : Int64
 
@@ -309,7 +373,7 @@ module ML::QwenImage21::Metal::VaeDecode
       end
     end
 
-    private module Kernels
+    module Kernels
       extend self
 
       SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen_image21/vae.metal") }}
@@ -392,6 +456,75 @@ module ML::QwenImage21::Metal::VaeDecode
         output
       end
 
+      def pad_right_bottom(input : ML::Tensor) : ML::Tensor
+        height = input.shape[1]
+        width = input.shape[2]
+        channels = input.shape[3]
+        output = ML::Tensor.new(1, height + 1, width + 1, channels, device: ML::Tensor::Device::GPU)
+        pipeline = get_pipeline("qwen_image21_vae_pad_right_bottom")
+        ML::Metal::Dispatch.execute(pipeline) do |encoder|
+          encoder.set_buffer(input.buffer.not_nil!, 0)
+          encoder.set_buffer(output.buffer.not_nil!, 1)
+          encoder.set_value(height.to_u32, 2)
+          encoder.set_value(width.to_u32, 3)
+          encoder.set_value(channels.to_u32, 4)
+          encoder.dispatch_1d((height + 1) * (width + 1) * channels, THREADS)
+        end
+        output
+      end
+
+      def avg_down3d_shortcut(input : ML::Tensor, input_channels : Int32,
+                              output_channels : Int32, temporal_factor : Int32,
+                              spatial_factor : Int32) : ML::Tensor
+        height = input.shape[1]
+        width = input.shape[2]
+        group_size = AvgDown3D.group_size(input_channels, output_channels, temporal_factor, spatial_factor)
+        unless input.shape[0] == 1 && input.shape[3] == input_channels &&
+               height % spatial_factor == 0 && width % spatial_factor == 0
+          raise ArgumentError.new("invalid Qwen-Image 2.1 VAE average-down input geometry")
+        end
+        output_height = height // spatial_factor
+        output_width = width // spatial_factor
+        output = ML::Tensor.new(1, output_height, output_width, output_channels, device: ML::Tensor::Device::GPU)
+        pipeline = get_pipeline("qwen_image21_vae_avg_down3d_shortcut")
+        ML::Metal::Dispatch.execute(pipeline) do |encoder|
+          encoder.set_buffer(input.buffer.not_nil!, 0)
+          encoder.set_buffer(output.buffer.not_nil!, 1)
+          encoder.set_value(height.to_u32, 2)
+          encoder.set_value(width.to_u32, 3)
+          encoder.set_value(input_channels.to_u32, 4)
+          encoder.set_value(output_channels.to_u32, 5)
+          encoder.set_value(temporal_factor.to_u32, 6)
+          encoder.set_value(spatial_factor.to_u32, 7)
+          encoder.set_value(group_size.to_u32, 8)
+          encoder.dispatch_3d(output_width, output_height, output_channels, {8, 8, 4})
+        end
+        output
+      end
+
+      def posterior_mode_normalize(input : ML::Tensor, means : ML::Tensor,
+                                   stds : ML::Tensor) : ML::Tensor
+        unless input.shape[0] == 1 && input.shape[3] == CHANNELS * 2 &&
+               means.shape == ML::Shape.new([CHANNELS]) && stds.shape == ML::Shape.new([CHANNELS])
+          raise ArgumentError.new("invalid Qwen-Image 2.1 VAE posterior geometry")
+        end
+        height = input.shape[1]
+        width = input.shape[2]
+        output = ML::Tensor.new(1, height, width, CHANNELS, device: ML::Tensor::Device::GPU)
+        pipeline = get_pipeline("qwen_image21_vae_posterior_mode_normalize")
+        count = height * width * CHANNELS
+        ML::Metal::Dispatch.execute(pipeline) do |encoder|
+          encoder.set_buffer(input.buffer.not_nil!, 0)
+          encoder.set_buffer(means.buffer.not_nil!, 1)
+          encoder.set_buffer(stds.buffer.not_nil!, 2)
+          encoder.set_buffer(output.buffer.not_nil!, 3)
+          encoder.set_value(count.to_u32, 4)
+          encoder.set_value(CHANNELS.to_u32, 5)
+          encoder.dispatch_1d(count, THREADS)
+        end
+        output
+      end
+
       private def get_pipeline(name : String) : ML::Metal::ComputePipeline
         pipeline = ML::Metal::PipelineCache.get_or_compile(name, SOURCE)
         unless pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= THREADS
@@ -401,7 +534,11 @@ module ML::QwenImage21::Metal::VaeDecode
       end
     end
 
-    private class ConvLayer
+    class ConvLayer
+      # Large spatial stages can exceed the macOS GPU interactivity limit.
+      # Partition output rows while keeping each pixel's accumulation order.
+      MAX_MACS_PER_COMMAND = 4_000_000_000_i64
+
       getter input_channels : Int32
       getter output_channels : Int32
       getter kernel_height : Int32
@@ -427,24 +564,36 @@ module ML::QwenImage21::Metal::VaeDecode
       end
 
       def forward(input : ML::Tensor) : ML::Tensor
+        forward(input, 1, @kernel_height // 2)
+      end
+
+      def forward(input : ML::Tensor, stride : Int32, padding : Int32) : ML::Tensor
         unless input.shape[0] == 1 && input.shape[3] == @input_channels
           raise ArgumentError.new("Qwen-Image 2.1 VAE convolution expected #{@input_channels} input channels")
         end
         height = input.shape[1]
         width = input.shape[2]
-        padding = @kernel_height // 2
-        output_height = height + 2 * padding - @kernel_height + 1
-        output_width = width + 2 * padding - @kernel_width + 1
+        unless stride > 0 && padding >= 0
+          raise ArgumentError.new("invalid Qwen-Image 2.1 VAE convolution stride or padding")
+        end
+        output_height = (height + 2 * padding - @kernel_height) // stride + 1
+        output_width = (width + 2 * padding - @kernel_width) // stride + 1
+        unless output_height > 0 && output_width > 0
+          raise ArgumentError.new("Qwen-Image 2.1 VAE convolution output geometry is empty")
+        end
         output = ML::Tensor.new(1, output_height, output_width, @output_channels, device: ML::Tensor::Device::GPU)
         # QwenImage21CausalConv3d is an nn.Conv2d image specialization in the
         # pinned source: it squeezes the one frame, pads only H/W, then calls
         # Conv2d. The checkpoint weight is therefore used as its OIHW slice.
-        ML::NN::GPUOps.conv2d_forward(input, @weight, @bias, output, padding: padding)
+        macs_per_row = output_width.to_i64 * @output_channels * @input_channels * @kernel_height * @kernel_width
+        rows_per_command = (MAX_MACS_PER_COMMAND // macs_per_row).clamp(1_i64, output_height.to_i64).to_i32
+        ML::NN::GPUOps.conv2d_forward(input, @weight, @bias, output,
+          stride: stride, padding: padding, rows_per_command: rows_per_command)
         output
       end
     end
 
-    private class RMSNorm
+    class RMSNorm
       getter channels : Int32
       @gamma : ML::Tensor
 
@@ -465,7 +614,7 @@ module ML::QwenImage21::Metal::VaeDecode
       end
     end
 
-    private class ResidualBlock
+    class ResidualBlock
       @norm1 : RMSNorm
       @conv1 : ConvLayer
       @norm2 : RMSNorm
@@ -513,7 +662,7 @@ module ML::QwenImage21::Metal::VaeDecode
       end
     end
 
-    private class AttentionBlock
+    class AttentionBlock
       @norm : RMSNorm
       @qkv : ConvLayer
       @projection : ConvLayer

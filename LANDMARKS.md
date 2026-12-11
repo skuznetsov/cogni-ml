@@ -6,6 +6,25 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [LM-QWEN-IMAGE21-NATIVE-EDIT-2026-12-11] Native single-reference PNG editing
+
+- The Crystal/Metal edit launcher completes PNG-to-PNG on the 512×512
+  studio teapot with Q4, 40 Euler steps and seed 1729. It exits zero in
+  503 s with no Python executable on PATH. The reference cache builds
+  once and hits 39 times. The v1 text-to-image conditioning regression
+  is byte-identical on the fixed prompt and noise.
+- The cup turns dark emerald and both silhouettes stay in place. The
+  background acquires texture and the teapot highlights shift. The
+  matched control uses the Transformers/Diffusers encoders and the same
+  native Q4 denoiser and decoder. Its full-frame RGB MAE against the
+  native edit is 0.023/255. The VAE reference latent RMS difference is
+  7.04e-6, and the retained encoder relative RMS difference on non-image
+  rows is 3.49%.
+- See the [launcher and pilot](docs/qwen-image21-gguf-frontier.md#native-single-reference-editing)
+  for the source and output fingerprints and the repeatable comparison.
+  Refresh on checkpoint, prompt, geometry, precision, device or runtime
+  changes.
+
 ### [LM-QWEN-IMAGE21-NATIVE-T2I-2026-12-11] Native prompt-to-RGBA on Metal
 
 - On M2 Max, the Qwen3-VL encoder, Q4 GGUF Metal denoiser and native RGBA

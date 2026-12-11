@@ -1204,10 +1204,11 @@ kernel void conv2d_forward(
     constant uint& stride [[buffer(11)]],
     constant uint& padding [[buffer(12)]],
     constant uint& use_bias [[buffer(13)]],
+    constant uint& first_output_row [[buffer(14)]],
     uint3 gid [[thread_position_in_grid]]  // (out_w, out_h, batch * out_channels)
 ) {
     uint ox = gid.x;  // output x
-    uint oy = gid.y;  // output y
+    uint oy = gid.y + first_output_row;
     uint boc = gid.z; // batch * out_channels + out_channel
 
     uint out_h = (in_h + 2 * padding - kernel_h) / stride + 1;
@@ -1273,10 +1274,11 @@ kernel void conv2d_forward_relu(
     constant uint& stride [[buffer(11)]],
     constant uint& padding [[buffer(12)]],
     constant uint& use_bias [[buffer(13)]],
+    constant uint& first_output_row [[buffer(14)]],
     uint3 gid [[thread_position_in_grid]]
 ) {
     uint ox = gid.x;
-    uint oy = gid.y;
+    uint oy = gid.y + first_output_row;
     uint boc = gid.z;
 
     uint out_h = (in_h + 2 * padding - kernel_h) / stride + 1;

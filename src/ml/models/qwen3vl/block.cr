@@ -132,6 +132,9 @@ module ML::GGUF
       config : Qwen3VLTextBlockConfig,
       *,
       trace : Hash(String, Array(Float32))? = nil,
+      position_ids : Array(Tuple(Int32, Int32, Int32))? = nil,
+      visual_token_mask : Array(Bool)? = nil,
+      deepstack_visual_embeds : Array(Float32)? = nil,
     ) : Array(Float32)
       hidden_dim = config.hidden_dim
       unless hidden_states.size > 0 && hidden_states.size.divisible_by?(hidden_dim)
@@ -165,11 +168,22 @@ module ML::GGUF
       k = normalized_qk[:k]
       trace_boundary(trace, "layers.0.self_attn.k_norm", k)
 
-      positions = text_only_position_ids(token_count)
-      q = apply_text_rope(q, token_count, config.heads, config.head_dim, positions, config.rope_theta)
-      trace_boundary(trace, "post_rope_q", q)
-      k = apply_text_rope(k, token_count, config.kv_heads, config.head_dim, positions, config.rope_theta)
-      trace_boundary(trace, "post_rope_k", k)
+      if multimodal_positions = position_ids
+        unless multimodal_positions.size == token_count
+          raise ArgumentError.new("position_ids size mismatch")
+        end
+        q = apply_multimodal_rope(q, token_count, config.heads, config.head_dim, multimodal_positions, config.rope_theta)
+        trace_boundary(trace, "post_rope_q", q)
+        k = apply_multimodal_rope(k, token_count, config.kv_heads, config.head_dim, multimodal_positions, config.rope_theta)
+        trace_boundary(trace, "post_rope_k", k)
+      else
+        # Keep the original scalar path and allocation pattern unchanged.
+        positions = text_only_position_ids(token_count)
+        q = apply_text_rope(q, token_count, config.heads, config.head_dim, positions, config.rope_theta)
+        trace_boundary(trace, "post_rope_q", q)
+        k = apply_text_rope(k, token_count, config.kv_heads, config.head_dim, positions, config.rope_theta)
+        trace_boundary(trace, "post_rope_k", k)
+      end
       attended = causal_gqa_attention(q, k, v, attention_mask, token_count, config)
       trace_boundary(trace, "attended", attended)
       attention_branch = linear(
@@ -205,6 +219,10 @@ module ML::GGUF
       )
       trace_boundary(trace, "layers.0.mlp.down_proj", mlp_branch)
       output = residual_add(residual, mlp_branch)
+      if visual_features = deepstack_visual_embeds
+        mask = visual_token_mask || raise ArgumentError.new("deepstack_visual_embeds requires visual_token_mask")
+        output = add_deepstack_visual_features(output, mask, visual_features, token_count, hidden_dim)
+      end
       trace_boundary(trace, "layers.0", output)
       output
     end
@@ -596,6 +614,80 @@ module ML::GGUF
         end
       end
       output
+    end
+
+    # Qwen3-VL M-RoPE positions are [time, height, width] per token. The pinned
+    # model uses sections [24, 20, 20]; after frequency recomposition, H selects
+    # pair slots 1,4,...,58, W selects 2,5,...,59, and all other pairs use T.
+    # The same frequency is applied to both halves, matching the duplicated
+    # cosine/sine vectors consumed by Qwen3VLTextRotaryEmbedding.
+    private def self.apply_multimodal_rope(input : Array(Float32), tokens : Int32, heads : Int32,
+                                           head_dim : Int32,
+                                           positions : Array(Tuple(Int32, Int32, Int32)),
+                                           theta : Float32) : Array(Float32)
+      half_dim = head_dim // 2
+      output = Array(Float32).new(input.size, 0.0_f32)
+      tokens.times do |token|
+        time_position, height_position, width_position = positions[token]
+        heads.times do |head|
+          base = (token * heads + head) * head_dim
+          half_dim.times do |pair|
+            position = if pair < 60 && pair % 3 == 1
+                         height_position
+                       elsif pair < 60 && pair % 3 == 2
+                         width_position
+                       else
+                         time_position
+                       end
+            exponent = (2 * pair).to_f32 / head_dim.to_f32
+            inverse_frequency = 1.0_f32 / (theta ** exponent)
+            angle = (position.to_f32 * inverse_frequency).to_f32
+            cos = bf16(Math.cos(angle.to_f64).to_f32)
+            sin = bf16(Math.sin(angle.to_f64).to_f32)
+            first = bf16(input[base + pair])
+            second = bf16(input[base + pair + half_dim])
+            output[base + pair] = bf16(
+              bf16(first * cos) + bf16(-second * sin)
+            )
+            output[base + pair + half_dim] = bf16(
+              bf16(second * cos) + bf16(first * sin)
+            )
+          end
+        end
+      end
+      output
+    end
+
+    # Add one flattened [visual_tokens, hidden_dim] DeepStack feature array at
+    # the true mask slots. The input/output arithmetic remains a BF16 module
+    # boundary; no per-token intermediates are allocated.
+    private def self.add_deepstack_visual_features(hidden : Array(Float32),
+                                                   visual_token_mask : Array(Bool),
+                                                   features : Array(Float32),
+                                                   token_count : Int32,
+                                                   hidden_dim : Int32) : Array(Float32)
+      unless visual_token_mask.size == token_count
+        raise ArgumentError.new("visual_token_mask size mismatch")
+      end
+      visual_count = 0
+      visual_token_mask.each { |visible| visual_count += 1 if visible }
+      expected_feature_values = visual_count.to_i64 * hidden_dim
+      unless features.size.to_i64 == expected_feature_values
+        raise ArgumentError.new("deepstack_visual_embeds size mismatch")
+      end
+
+      feature_row = 0
+      token_count.times do |token|
+        next unless visual_token_mask[token]
+        hidden_offset = token * hidden_dim
+        feature_offset = feature_row * hidden_dim
+        hidden_dim.times do |column|
+          hidden_index = hidden_offset + column
+          hidden[hidden_index] = bf16(hidden[hidden_index] + bf16(features[feature_offset + column]))
+        end
+        feature_row += 1
+      end
+      hidden
     end
 
     private def self.causal_gqa_attention(q : Array(Float32), k : Array(Float32),

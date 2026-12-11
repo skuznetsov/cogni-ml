@@ -5,6 +5,7 @@ set -euo pipefail
 
 usage() {
   echo "Usage: $0 MODEL_DIR MODEL.gguf OUTPUT_DIR WIDTH HEIGHT SEED PROMPT [STEPS=40]"
+  echo "       $0 --edit MODEL_DIR MODEL.gguf INPUT.png OUTPUT_DIR SEED INSTRUCTION [STEPS=40]"
 }
 
 if [[ $# == 1 && $1 == --help ]]; then
@@ -16,13 +17,24 @@ if [[ $# != 7 && $# != 8 ]]; then
   exit 2
 fi
 
-model_dir=$1
-gguf=$2
-output_dir=$3
-width=$4
-height=$5
-seed=$6
-prompt=$7
+if [[ $1 == --edit ]]; then
+  model_dir=$2
+  gguf=$3
+  input_png=$4
+  output_dir=$5
+  prepare_stage=qwen_image21_prepare_native_edit
+  prepare_args=("$input_png" "$6" "$7")
+  if [[ ! -f $input_png ]]; then
+    echo "Expected a local PNG to edit." >&2
+    exit 2
+  fi
+else
+  model_dir=$1
+  gguf=$2
+  output_dir=$3
+  prepare_stage=qwen_image21_prepare_native_conditioning
+  prepare_args=("$4" "$5" "$6" "$7")
+fi
 steps=${8:-40}
 if ! [[ $steps =~ ^([2-9]|[1-9][0-9]|100)$ ]]; then
   echo "STEPS must be an integer in 2..100" >&2
@@ -35,7 +47,7 @@ fi
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 bin_dir=${QWEN_IMAGE21_BIN_DIR:-"$root/build"}
-prepare="$bin_dir/qwen_image21_prepare_native_conditioning"
+prepare="$bin_dir/$prepare_stage"
 denoise="$bin_dir/qwen_image21_generate_latents"
 decode="$bin_dir/qwen_image21_decode_latent"
 for binary in "$prepare" "$denoise" "$decode"; do
@@ -46,6 +58,6 @@ for binary in "$prepare" "$denoise" "$decode"; do
 done
 
 mkdir -- "$output_dir"
-"$prepare" "$model_dir" "$output_dir/conditioning" "$width" "$height" "$seed" "$prompt"
+"$prepare" "$model_dir" "$output_dir/conditioning" "${prepare_args[@]}"
 "$denoise" "$gguf" "$output_dir/conditioning/qwen_image21_conditioning.json" "$output_dir/latents" "$steps"
 "$decode" "$model_dir" "$output_dir/latents/qwen_image21_latents.json" "$output_dir/image.png"

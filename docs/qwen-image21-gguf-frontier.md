@@ -3,6 +3,100 @@
 Status: active implementation frontier; prompt-to-PNG path admitted, with
 optimization candidates gated by real-prompt parity and paired latency checks
 
+## Native single-reference editing
+
+The first editing path takes an aligned 8-bit RGB or RGBA PNG and an
+instruction, then produces an RGBA PNG at the same dimensions. Qualify
+it on the existing 512×512 studio teapot image on Apple Silicon. The
+native Qwen3-VL path composites alpha over white for vision conditioning,
+while the native VAE encoder receives all four original channels. Use
+the VAE posterior mode and the checkpoint's latent normalization. The
+denoiser consumes reference latents first and updates only target
+latents. Reject unsupported input geometry before loading the models.
+
+The v2 conditioning bundle adds a reference shape and a separate reference
+tensor. The consumer checks that the image placeholders match the reference
+grid. Existing v1 text-to-image bundles keep their format and entry point.
+The editing wrapper can be removed independently to roll back the new route.
+VAE convolution divides large output grids into commands over disjoint
+row ranges. The partition keeps per-pixel accumulation order and bounds
+command duration after the macOS GPU interactivity failures.
+
+Check preprocessing, multimodal encoder output and normalized reference
+latents against the pinned Diffusers and Transformers reference. Qualify
+the normal native wrapper with a 40-step run and a PATH containing no
+Python executable. Measure the target cup color and compare the teapot,
+background, and lit and shadowed regions on the original pixel grid.
+Report visible drift and measured differences in the direct VAE decode.
+
+### Build and run
+
+Build the native denoiser and decoder as described below, then build the
+multimodal conditioning executable with the same Metal bridge.
+
+```bash
+metal_flags="-fuse-ld=/usr/bin/ld $PWD/build/bridge.o -framework Metal -framework Foundation -lc++"
+crystal build --release --link-flags="$metal_flags" \
+  scripts/qwen_image21_prepare_native_edit.cr -o build/qwen_image21_prepare_native_edit
+```
+
+```bash
+QWEN_IMAGE21_ATTENTION_TILE=1 QWEN_IMAGE21_ATTENTION_BF16_STAGES=0 \
+QWEN_IMAGE21_TIMING=1 \
+scripts/qwen_image21_generate_native.sh --edit "$MODEL_DIR" "$GGUF" \
+  "$INPUT_PNG" "$OUTPUT_DIR" 1729 \
+  'Change only the cobalt-blue cup on the right to emerald green. Preserve the red teapot, the cup shape and position, table, background, lighting, reflections and shadows.' \
+  40
+```
+
+Pass a new output directory whose parent already exists. The result is
+`image.png` alongside the v2 conditioning bundle and final target
+latents. The input must be non-interlaced RGB or RGBA, with sides
+divisible by 32 and at least 65,536 pixels. The vision placeholders and
+instruction together must fit in the 1,024-row conditioning limit.
+
+### Teapot recolor pilot
+
+Use the PNG from the studio teapot text-to-image qualification as the
+reference (`6cbae0ca8723170d9ae4c27eefad69274b7a284884106dfdcc05026b858dc47c`).
+The paired runs use the Q4 GGUF, M2 Max, 512×512, 40 Euler steps and
+identical native PCG32 target noise. The diagnostic control substitutes
+the pinned Transformers multimodal features and Diffusers VAE reference
+latents. It uses the same native denoiser and decoder as the native edit.
+Compare direct PNG decodes on fixed source-derived cup, teapot and
+background pixel regions. For cup hue, use the saturated pixels in the
+interior region. For lighting, compare linear-sRGB luminance on the
+backdrop and table regions.
+
+The retained 307 encoder rows contain 256 image placeholders. The
+attention and image masks agree with the reference, as does the initial
+noise across both runs. The normalized reference latents differ by
+7.04e-6 RMS. Encoder hidden states differ by 27.59% relative RMS across
+all rows and by 3.49% on the non-image rows. The denoiser fills the
+image placeholder positions with the encoded reference latents. The
+multimodal encoder is qualified for this visual pilot only.
+
+The launcher exited zero in 503.05 s with only `dirname` and `mkdir`
+on PATH. The denoiser built the reference prefix cache once and hit it
+39 times. The direct RGBA PNG has SHA-256
+`23738e0f21c8be399b8aefec7f14431c96bd7219a2c4ea82e34ef180d665268f`.
+The cup changed from cobalt to dark emerald. The cup and teapot
+retained their recognizable silhouettes and placement. The smooth
+background became mottled, highlights and surface texture changed
+on the teapot, and mean linear background luminance fell by 0.040.
+Average absolute 8-bit RGB change was 13.7/255 in the teapot region
+and 9.4/255 in the background region. The native PNG and the control
+differed by 0.023/255 over the full RGB frame.
+These preservation measurements apply to the direct decode on this
+one image and seed.
+
+The bounded decoder reproduces the earlier unpartitioned decoder PNG
+byte-for-byte on the first native edit's saved latents. The Metal
+partition guard compares both the regular convolution and fused ReLU
+with a short final row range. The focused CPU suite passes 95 examples
+with the real GGUF loader check enabled. The studio text-to-image
+conditioning manifest and payload match the pre-edit artifacts exactly.
+
 ## Native text-to-image pipeline (2026-12-11)
 
 The native route uses the local official processor and BF16 text weights,

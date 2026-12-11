@@ -31,6 +31,32 @@ private def write_qwen_latent_bundle(height : Int32, width : Int32, values : Arr
   {root, manifest_path}
 end
 
+{% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+  describe "Metal VAE convolution command partitioning" do
+    it "keeps padded convolution and fused ReLU bit-identical across a short final row chunk" do
+      ML::Metal::Device.init!.should be_true
+      input_shape = ML::Shape.new(2, 5, 7, 3)
+      output_shape = ML::Shape.new(2, 5, 7, 4)
+      input = ML::Tensor.from_array(Array(Float32).new(2 * 5 * 7 * 3) { |i| (i % 23 - 11).to_f32 / 17 }, input_shape).to_gpu
+      weights = ML::Tensor.from_array(Array(Float32).new(4 * 3 * 3 * 3) { |i| (i % 19 - 9).to_f32 / 11 }, ML::Shape.new(4, 3, 3, 3)).to_gpu
+
+      {false, true}.each do |relu|
+        expected = ML::Tensor.new(output_shape, device: ML::Tensor::Device::GPU)
+        actual = ML::Tensor.new(output_shape, device: ML::Tensor::Device::GPU)
+        ML::NN::GPUOps.conv2d_forward(input, weights, nil, expected, fuse_relu: relu)
+        ML::NN::GPUOps.conv2d_forward(input, weights, nil, actual, fuse_relu: relu, rows_per_command: 2)
+        expected.to_cpu!
+        actual.to_cpu!
+        expected_data = expected.cpu_data.not_nil!
+        expected_data.any? { |value| value != 0 }.should be_true
+        actual.cpu_data.not_nil!.to_unsafe.as(UInt32*).to_slice(expected_data.size).should eq(
+          expected_data.to_unsafe.as(UInt32*).to_slice(expected_data.size)
+        )
+      end
+    end
+  end
+{% end %}
+
 private def remove_qwen_temp_dir(root : String) : Nil
   Dir.glob(File.join(root, "*")).each { |path| File.delete?(path) }
   Dir.delete?(root)

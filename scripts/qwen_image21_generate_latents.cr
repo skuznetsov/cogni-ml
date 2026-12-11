@@ -223,7 +223,7 @@ begin
                   end
   result = ML::GGUF::QwenImage21LatentDenoiser.run(
     conditioning.initial_target_latents,
-    [] of Float32,
+    conditioning.reference_latents,
     conditioning.encoder_hidden_states,
     conditioning.img_shapes,
     conditioning.encoder_img_mask,

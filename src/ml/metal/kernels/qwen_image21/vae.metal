@@ -91,3 +91,82 @@ kernel void qwen_image21_vae_dup_upsample_add(
     const uint output_index = (y * output_width + x) * output_channels + channel;
     output[output_index] = input[source_index] + learned[output_index];
 }
+
+kernel void qwen_image21_vae_pad_right_bottom(
+    device const float* input [[buffer(0)]],
+    device float* output [[buffer(1)]],
+    constant uint& height [[buffer(2)]],
+    constant uint& width [[buffer(3)]],
+    constant uint& channels [[buffer(4)]],
+    uint index [[thread_position_in_grid]]) {
+    const uint output_width = width + 1u;
+    const uint output_height = height + 1u;
+    const uint output_count = output_height * output_width * channels;
+    if (index >= output_count) return;
+
+    const uint channel = index % channels;
+    const uint pixel = index / channels;
+    const uint x = pixel % output_width;
+    const uint y = pixel / output_width;
+    if (x < width && y < height) {
+        output[index] = input[(y * width + x) * channels + channel];
+    } else {
+        output[index] = 0.0f;
+    }
+}
+
+kernel void qwen_image21_vae_avg_down3d_shortcut(
+    device const float* input [[buffer(0)]],
+    device float* output [[buffer(1)]],
+    constant uint& height [[buffer(2)]],
+    constant uint& width [[buffer(3)]],
+    constant uint& input_channels [[buffer(4)]],
+    constant uint& output_channels [[buffer(5)]],
+    constant uint& temporal_factor [[buffer(6)]],
+    constant uint& spatial_factor [[buffer(7)]],
+    constant uint& group_size [[buffer(8)]],
+    uint3 position [[thread_position_in_grid]]) {
+    const uint output_width = width / spatial_factor;
+    const uint output_height = height / spatial_factor;
+    const uint x = position.x;
+    const uint y = position.y;
+    const uint channel = position.z;
+    if (x >= output_width || y >= output_height || channel >= output_channels) return;
+
+    const uint factor = temporal_factor * spatial_factor * spatial_factor;
+    float sum = 0.0f;
+    for (uint group = 0; group < group_size; ++group) {
+        const uint expanded = channel * group_size + group;
+        const uint source_channel = expanded / factor;
+        const uint within = expanded % factor;
+        const uint temporal_slot = within / (spatial_factor * spatial_factor);
+        const uint within_spatial = within % (spatial_factor * spatial_factor);
+        const uint sub_y = within_spatial / spatial_factor;
+        const uint sub_x = within_spatial % spatial_factor;
+
+        // QwenImage21AvgDown3D pads one frame on the left before its reshape.
+        if (temporal_factor == 2u && temporal_slot == 0u) continue;
+        if (source_channel >= input_channels) continue;
+        const uint source_y = y * spatial_factor + sub_y;
+        const uint source_x = x * spatial_factor + sub_x;
+        const uint source_index = (source_y * width + source_x) * input_channels + source_channel;
+        sum += input[source_index];
+    }
+
+    output[(y * output_width + x) * output_channels + channel] = sum / float(group_size);
+}
+
+kernel void qwen_image21_vae_posterior_mode_normalize(
+    device const float* posterior [[buffer(0)]],
+    device const float* means [[buffer(1)]],
+    device const float* stds [[buffer(2)]],
+    device float* output [[buffer(3)]],
+    constant uint& count [[buffer(4)]],
+    constant uint& channels [[buffer(5)]],
+    uint index [[thread_position_in_grid]]) {
+    if (index >= count) return;
+    const uint channel = index % channels;
+    const uint pixel = index / channels;
+    const float mode = posterior[pixel * channels * 2u + channel];
+    output[index] = (mode - means[channel]) / stds[channel];
+}

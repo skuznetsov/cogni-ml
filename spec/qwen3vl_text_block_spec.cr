@@ -408,6 +408,96 @@ describe ML::GGUF::Qwen3VLTextBlock do
     ML::GGUF::Qwen3VLTextBlock.text_only_position_ids(4).should eq([0, 1, 2, 3])
   end
 
+  it "uses the pinned Qwen3-VL M-RoPE axis sections for visual positions" do
+    width = 128
+    multimodal_config = ML::GGUF::Qwen3VLTextBlockConfig.new(
+      hidden_dim: width,
+      heads: 1,
+      kv_heads: 1,
+      head_dim: width,
+      intermediate_dim: 1,
+      rope_theta: 5_000_000.0_f32,
+    )
+    trace = Hash(String, Array(Float32)).new
+    ML::GGUF::Qwen3VLTextBlock.forward(
+      Array(Float32).new(width, 1.0_f32),
+      [true],
+      qwen3vl_text_block_spec_rope_weights,
+      multimodal_config,
+      position_ids: [{7, 11, 13}],
+      trace: trace,
+    )
+
+    q = trace["layers.0.self_attn.q_norm"]
+    rotated = trace["post_rope_q"]
+    # Pair 1 selects height, pair 2 selects width, and the first pair after
+    # the 60-slot spatial sections falls back to time.
+    [
+      {pair: 1, position: 11},
+      {pair: 2, position: 13},
+      {pair: 60, position: 7},
+    ].each do |entry|
+      pair = entry[:pair]
+      angle = (entry[:position].to_f32 * (1.0_f32 / (5_000_000.0_f32 ** ((2 * pair).to_f32 / width.to_f32)))).to_f32
+      cos = qwen3vl_text_block_spec_bf16(Math.cos(angle.to_f64).to_f32)
+      sin = qwen3vl_text_block_spec_bf16(Math.sin(angle.to_f64).to_f32)
+      first = qwen3vl_text_block_spec_bf16(q[pair])
+      second = qwen3vl_text_block_spec_bf16(q[pair + width // 2])
+      expected_first = qwen3vl_text_block_spec_bf16(
+        qwen3vl_text_block_spec_bf16(first * cos) +
+        qwen3vl_text_block_spec_bf16(-second * sin)
+      )
+      expected_second = qwen3vl_text_block_spec_bf16(
+        qwen3vl_text_block_spec_bf16(second * cos) +
+        qwen3vl_text_block_spec_bf16(first * sin)
+      )
+      rotated[pair].should eq(expected_first)
+      rotated[pair + width // 2].should eq(expected_second)
+    end
+  end
+
+  it "adds DeepStack features only at the supplied visual slots" do
+    base = ML::GGUF::Qwen3VLTextBlock.forward(
+      qwen3vl_text_block_spec_hidden,
+      [true, true, true],
+      qwen3vl_text_block_spec_weights,
+      config,
+    )
+    features = [0.5_f32, -0.25_f32, 0.25_f32, 1.0_f32]
+    actual = ML::GGUF::Qwen3VLTextBlock.forward(
+      qwen3vl_text_block_spec_hidden,
+      [true, true, true],
+      qwen3vl_text_block_spec_weights,
+      config,
+      visual_token_mask: [false, true, false],
+      deepstack_visual_embeds: features,
+    )
+
+    4.times do |column|
+      index = 4 + column
+      expected = qwen3vl_text_block_spec_bf16(
+        qwen3vl_text_block_spec_bf16(base[index]) +
+        qwen3vl_text_block_spec_bf16(features[column])
+      )
+      actual[index].should eq(expected)
+    end
+    actual[0, 4].should eq(base[0, 4])
+    actual[8, 4].should eq(base[8, 4])
+  end
+
+  it "rejects a DeepStack feature array that does not match visual rows" do
+    expect_raises(ArgumentError, /deepstack_visual_embeds size mismatch/) do
+      ML::GGUF::Qwen3VLTextBlock.forward(
+        qwen3vl_text_block_spec_hidden,
+        [true, true, true],
+        qwen3vl_text_block_spec_weights,
+        config,
+        visual_token_mask: [false, true, false],
+        deepstack_visual_embeds: [0.0_f32],
+      )
+    end
+  end
+
   it "rejects input and mask shapes that are not one-batch token rows" do
     expect_raises(ArgumentError, /hidden_states size mismatch/) do
       ML::GGUF::Qwen3VLTextBlock.forward(
