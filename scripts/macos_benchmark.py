@@ -212,10 +212,16 @@ def compare_reports(baseline, candidate, selected=None):
         if a["metrics"].keys() != b["metrics"].keys():
             raise ValueError(f"{name}: different metrics")
         for metric in a["metrics"]:
-            old_value = a["metrics"][metric]["median"]
-            new_value = b["metrics"][metric]["median"]
-            speedup = new_value / old_value if metric.endswith("_tps") else old_value / new_value
-            rows.append((name, metric, old_value, new_value, speedup))
+            old_stats, new_stats = a["metrics"][metric], b["metrics"][metric]
+            old_median, new_median = old_stats["median"], new_stats["median"]
+            if metric.endswith("_tps"):
+                old_best, new_best = old_stats["max"], new_stats["max"]
+                median_speedup, best_speedup = new_median / old_median, new_best / old_best
+            else:
+                old_best, new_best = old_stats["min"], new_stats["min"]
+                median_speedup, best_speedup = old_median / new_median, old_best / new_best
+            rows.append((name, metric, old_median, new_median, median_speedup,
+                         old_best, new_best, best_speedup))
     return rows
 
 
@@ -274,9 +280,11 @@ def main():
             print(f"{baseline['host']['chip']} → {candidate['host']['chip']}")
             if baseline["host"]["power_end"] != candidate["host"]["power_end"]:
                 print("The reported power configurations differ", file=sys.stderr)
-            print(f"{'Case':<20} {'Metric':<16} {'Baseline':>10} {'Candidate':>10} {'Speedup':>10}")
-            for name, metric, old, new, speedup in rows:
-                print(f"{name:<20} {metric:<16} {old:>10.2f} {new:>10.2f} {speedup:>9.3f}x")
+            print(f"{'Case':<20} {'Metric':<16} {'Base median':>12} {'New median':>11} "
+                  f"{'Median x':>9} {'Base best':>10} {'New best':>10} {'Best x':>9}")
+            for name, metric, old_median, new_median, median_speedup, old_best, new_best, best_speedup in rows:
+                print(f"{name:<20} {metric:<16} {old_median:>12.2f} {new_median:>11.2f} "
+                      f"{median_speedup:>8.3f}x {old_best:>10.2f} {new_best:>10.2f} {best_speedup:>8.3f}x")
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"macos_benchmark: {error}\n")
 

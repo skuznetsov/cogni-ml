@@ -104,4 +104,8 @@ prompt and continuation ID digests. The Qwen4 suite checks MTP against greedy
 locally for both prompts. If a cross-machine continuation differs, pass
   `--case pp-2048 --case pp-8192 --case pp-2048-after-2048` to compare only
   matching prefill workloads.
-Speedup above 1 means the candidate is faster for both rates and latencies.
+The comparison shows each machine's median and best measured value, with
+speedups for both. Best means the highest token rate or the lowest latency.
+Each best value comes from that metric's fastest sample and may come from a
+different sample than another metric's best. Speedup above 1 means the
+candidate is faster for both rates and latencies.

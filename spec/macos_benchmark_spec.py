@@ -22,19 +22,21 @@ class ComparisonTest(unittest.TestCase):
                     "outputs": 128,
                     "prompt_sha256": "prompt",
                     "output_sha256": "output",
-                    "metrics": {"tg_tps": {"median": 50.0}},
+                    "metrics": {"tg_tps": {"median": 50.0, "min": 45.0, "max": 55.0}},
                 }
             },
         }
         self.candidate = copy.deepcopy(self.baseline)
-        self.candidate["cases"]["code-greedy"]["metrics"]["tg_tps"]["median"] = 60.0
+        self.candidate["cases"]["code-greedy"]["metrics"]["tg_tps"].update(
+            median=60.0, min=48.0, max=77.0,
+        )
 
     def test_matched_workload_gets_ratio_despite_different_warmup(self):
         self.baseline["cases"]["code-greedy"]["warmup_profile"] = {"decode": {"gpu_busy_pct": 70.0}}
         self.candidate["cases"]["code-greedy"]["warmup_profile"] = {"decode": {"gpu_busy_pct": 90.0}}
         self.assertEqual(
             bench.compare_reports(self.baseline, self.candidate),
-            [("code-greedy", "tg_tps", 50.0, 60.0, 1.2)],
+            [("code-greedy", "tg_tps", 50.0, 60.0, 1.2, 55.0, 77.0, 1.4)],
         )
 
     def test_different_weights_or_engine_revision_reject_comparison(self):
@@ -58,13 +60,15 @@ class ComparisonTest(unittest.TestCase):
             report["cases"]["pp-2048"] = {
                 "inputs": 2048, "prefix": 0, "outputs": 0,
                 "prompt_sha256": "prefill", "output_sha256": None,
-                "metrics": {"prefill_ms": {"median": 10.0}},
+                "metrics": {"prefill_ms": {"median": 10.0, "min": 9.0, "max": 12.0}},
             }
         self.candidate["cases"]["code-greedy"]["output_sha256"] = "different"
-        self.candidate["cases"]["pp-2048"]["metrics"]["prefill_ms"]["median"] = 5.0
+        self.candidate["cases"]["pp-2048"]["metrics"]["prefill_ms"].update(
+            median=5.0, min=3.0, max=7.0,
+        )
         self.assertEqual(
             bench.compare_reports(self.baseline, self.candidate, ["pp-2048"]),
-            [("pp-2048", "prefill_ms", 10.0, 5.0, 2.0)],
+            [("pp-2048", "prefill_ms", 10.0, 5.0, 2.0, 9.0, 3.0, 3.0)],
         )
 
 
