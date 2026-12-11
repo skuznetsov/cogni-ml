@@ -5,8 +5,8 @@ module ML::Video::MetalOps
   TILED_ATTENTION_SOURCE = {{ read_file("#{__DIR__}/../metal/kernels/video/attention_tiled.metal") }}
 
   def self.tiled_attention_pipeline(head_dim : Int32) : ML::Metal::ComputePipeline
-    unless {64, 128}.includes?(head_dim)
-      raise ArgumentError.new("Tiled video attention requires head dimension 64 or 128")
+    unless {64, 128, 256}.includes?(head_dim)
+      raise ArgumentError.new("Tiled video attention requires head dimension 64, 128, or 256")
     end
     name = "video_tiled_attention_#{head_dim}"
     ML::Metal::PipelineCache.get(name) { ML::Metal::ComputePipeline.new(name, TILED_ATTENTION_SOURCE) }
@@ -42,8 +42,8 @@ module ML::Video::MetalOps
                                  first_tile : Int32, tile_count : Int32,
                                  batches : Int32 = 1) : Nil
     dims(q_rows, k_rows, heads, head_dim, batches)
-    unless {64, 128}.includes?(head_dim)
-      raise ArgumentError.new("Tiled video attention requires head dimension 64 or 128")
+    unless {64, 128, 256}.includes?(head_dim)
+      raise ArgumentError.new("Tiled video attention requires head dimension 64, 128, or 256")
     end
     total_groups = tiled_attention_group_count(q_rows, heads, batches)
     range_end = first_tile.to_i64 + tile_count

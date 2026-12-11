@@ -92,3 +92,4 @@ kernel void video_tiled_attention_##D(device const float *q [[buffer(0)]], \
 }
 VIDEO_TILED_ATTN(64)
 VIDEO_TILED_ATTN(128)
+VIDEO_TILED_ATTN(256)
