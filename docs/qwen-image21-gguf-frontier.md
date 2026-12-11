@@ -4768,6 +4768,27 @@ decoded-image quality check; `QWEN_IMAGE21_ATTENTION_TILE=0` is the immediate
 rollback. The A/B runner reports performance without a speed hard gate, but
 fails closed on pin, route, finite-output, and numerical-parity violations.
 
+### 512px product photo A/B (2026-12-11)
+
+Set `QWEN_IMAGE21_AB_CONDITIONING_SHA` to the inspected conditioning payload
+digest to run the same checks on another text-to-image bundle. The default
+continues to pin the 768px seed-7 portrait. The 512px seed-1729 photo used
+payload SHA-256 `0896478582b588ecfc9cefd171fc0287cc955005db07fbbd3e6bac1282baf12e`,
+41 text tokens and 1024 image tokens. Build used step 0, and cache hit and
+uncached used the shared baseline-derived step-1 latent. Schedule length was
+40. Stage-level BF16 attention rounding was disabled in both modes.
+
+| 32-layer route | Original median wall | Tiled median wall | Tiled/original GPU-command |
+| --- | ---: | ---: | ---: |
+| Prefix build | 7.393 s | 6.701 s | 0.9059 |
+| Prefix hit | 7.887 s | 6.644 s | 0.8421 |
+| Uncached | 7.358 s | 6.697 s | 0.9099 |
+
+All three alternating AB/BA pairs favored tiled attention in each route.
+Every full and target output was exactly equal (`max_abs=0`, RMS 0,
+cosine 1.0), including cache hit versus uncached. The host observer reported
+CPU-load noise in several samples. The candidate remains opt-in.
+
 ### SIMD-local recurrence: implemented, opt-in, not speed-promoted
 
 The experiment removes the two *per-key* threadgroup barriers used

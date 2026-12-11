@@ -1,6 +1,6 @@
 #!/usr/bin/env crystal
 
-# Real 768x768 Qwen-Image 2.1 attention A/B. This is an evidence runner, not
+# Real-prompt Qwen-Image 2.1 attention A/B. This is an evidence runner, not
 # an automatic performance-promotion gate: it fails closed on pinned inputs,
 # route invariants, finite outputs, parity, and cache-hit equivalence, while
 # reporting paired wall/GPU timings and host-load observations without a speed
@@ -113,6 +113,8 @@ private def qwen_image21_ab_usage : NoReturn
   N=1 is a pilot only; promotion-quality sampling requires both measured orders
   and a larger paired set. Host-load thresholds annotate observations; they do
   not alter timings or impose a performance cutoff.
+  Set QWEN_IMAGE21_AB_CONDITIONING_SHA to pin a different text-to-image bundle.
+  The default is the original pinned 768x768 portrait.
   USAGE
 end
 
@@ -458,15 +460,19 @@ begin
   actual_gguf_sha = qwen_image21_ab_sha256_file(gguf_path)
   abort "GGUF SHA-256 mismatch: got #{actual_gguf_sha}, expected #{QWEN_IMAGE21_AB_GGUF_SHA}" unless actual_gguf_sha == QWEN_IMAGE21_AB_GGUF_SHA
   conditioning = ML::GGUF::QwenImage21ConditioningBundle.load(conditioning_path)
-  abort "conditioning seed must be 7" unless conditioning.seed == 7
+  custom_sha = ENV["QWEN_IMAGE21_AB_CONDITIONING_SHA"]?
+  expected_sha = custom_sha || QWEN_IMAGE21_AB_CONDITIONING_SHA
   abort "conditioning model revision mismatch" unless conditioning.model_revision == QWEN_IMAGE21_AB_REVISION
-  abort "conditioning payload SHA-256 mismatch" unless conditioning.conditioning_payload_sha256 == QWEN_IMAGE21_AB_CONDITIONING_SHA
-  abort "expected 768x768 conditioning" unless conditioning.image_width == 768 && conditioning.image_height == 768
+  abort "conditioning payload SHA-256 mismatch" unless conditioning.conditioning_payload_sha256 == expected_sha
   target_tokens = conditioning.latent_width * conditioning.latent_height
-  abort "expected 2304 target tokens" unless target_tokens == 2304
   encoder_tokens = conditioning.encoder_hidden_states.size // ML::GGUF::QwenImage21Weights::HIDDEN_DIM
-  abort "expected exactly 105 text tokens" unless encoder_tokens == 105 &&
-                                                  conditioning.encoder_hidden_states.size == encoder_tokens * ML::GGUF::QwenImage21Weights::HIDDEN_DIM
+  abort "unexpected text tensor shape" unless encoder_tokens > 0 &&
+                                              conditioning.encoder_hidden_states.size == encoder_tokens * ML::GGUF::QwenImage21Weights::HIDDEN_DIM
+  unless custom_sha
+    abort "expected the pinned 768x768 seed-7 portrait" unless conditioning.seed == 7 &&
+                                                               conditioning.image_width == 768 && conditioning.image_height == 768 &&
+                                                               target_tokens == 2304 && encoder_tokens == 105
+  end
 
   loaded_model = ML::GGUF::QwenImage21Weights.from_gguf(gguf_path)
   model = loaded_model
@@ -479,8 +485,9 @@ begin
   layout = ML::GGUF::QwenImage21TransformerCPU.build_layout(
     img_mask, shapes, encoder_tokens, conditioning.encoder_hidden_states_mask,
   )
-  abort "expected the 105 text + 2304 target = 2409 token layout" unless layout.token_count == 2409 &&
-                                                                         layout.target_token_mask.first(encoder_tokens).none? && layout.target_token_mask[encoder_tokens..].all?
+  abort "expected all text tokens followed by the target tokens" unless layout.token_count == encoder_tokens + target_tokens &&
+                                                                        layout.target_token_mask.first(encoder_tokens).none? &&
+                                                                        layout.target_token_mask[encoder_tokens..].all?
   abort "conditioning latent tensor shape mismatch" unless conditioning.initial_target_latents.size == target_tokens * config.input_dim
   abort "input/output dimensions must match for FlowMatch Euler" unless config.input_dim == config.output_dim
 
@@ -522,9 +529,9 @@ begin
   puts "fixed_step1=baseline_step0_euler t0=#{timestep0} t1=#{timestep1} " \
        "initial_target_tokens=#{target_tokens} held_identical=true"
 
-  puts "probe=real_768_attention_ab gguf=#{File.basename(gguf_path)} gguf_sha256=#{actual_gguf_sha} " \
+  puts "probe=real_attention_ab gguf=#{File.basename(gguf_path)} gguf_sha256=#{actual_gguf_sha} " \
        "conditioning_revision=#{conditioning.model_revision} conditioning_payload_sha256=#{conditioning.conditioning_payload_sha256} " \
-       "seed=#{conditioning.seed} image=768x768 text_tokens=#{encoder_tokens} " \
+       "seed=#{conditioning.seed} image=#{conditioning.image_width}x#{conditioning.image_height} text_tokens=#{encoder_tokens} " \
        "target_tokens=#{target_tokens} total_tokens=#{layout.token_count} layers=#{loaded_model.layers.size} " \
        "steps=#{steps} pairs=#{pairs} profile=1 attention_tile_baseline=0 candidate=1 " \
        "command_buffers=1 intermediate_readbacks=0 final_readbacks=1 " \
