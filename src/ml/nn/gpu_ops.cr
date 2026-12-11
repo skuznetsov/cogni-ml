@@ -260,9 +260,10 @@ module ML
 
         pipeline = get_pipeline("fused_attention_tiled")
 
-        # Threadgroup memory for scores and partial V accumulation
+        # Each query gets one group, with one reduction slot per thread.
+        threadgroup_size = 256
         scores_mem_size = seq_len * sizeof(Float32)
-        v_mem_size = head_dim * sizeof(Float32)
+        reduction_mem_size = threadgroup_size * sizeof(Float32)
 
         Metal::Dispatch.execute(pipeline) do |encoder|
           encoder.set_buffer(q.buffer.not_nil!, 0)
@@ -274,9 +275,8 @@ module ML
           encoder.set_value(head_dim.to_u32, 6)
           encoder.set_value(scale, 7)
           encoder.set_threadgroup_memory(scores_mem_size, 0)
-          encoder.set_threadgroup_memory(v_mem_size, 1)
-          # One threadgroup per query position
-          encoder.dispatch_1d(batch_heads * seq_len)
+          encoder.set_threadgroup_memory(reduction_mem_size, 1)
+          encoder.dispatch_threadgroups({batch_heads * seq_len, 1, 1}, {threadgroup_size, 1, 1})
         end
       end
 

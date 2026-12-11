@@ -4789,6 +4789,16 @@ Every full and target output was exactly equal (`max_abs=0`, RMS 0,
 cosine 1.0), including cache hit versus uncached. The host observer reported
 CPU-load noise in several samples. The candidate remains opt-in.
 
+The same 512px bundle completed a full 40-step generation with original
+attention and twice with tiled attention. All three final latent payloads
+have SHA-256 `03ef1dd856c260ddeb8facb52eecddbb3a60845a3e6b6758ec30822b0488ea69`.
+The original route reported 328.62 seconds for denoising. The first tiled
+process took about 308 seconds including model load and bundle write. The
+instrumented tiled repeat took 278.75 seconds for denoising. Its route
+trace records 32 full-shape and 1248 cached-hit dispatches across the 32
+layers, all on `qi21_block_causal_attention_tiled`. Use the alternating
+pairs to estimate the kernel gain across similar host conditions.
+
 ### SIMD-local recurrence: implemented, opt-in, not speed-promoted
 
 The experiment removes the two *per-key* threadgroup barriers used

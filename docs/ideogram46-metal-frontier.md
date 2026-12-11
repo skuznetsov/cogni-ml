@@ -31,6 +31,130 @@ The full blocks use matching BF16 rounding points for AdaLN, Q/K RMSNorm, three-
 | FP8 | 171.14 ms | 105.37 ms | 0.00390625 |
 | NF4 | 170.09 ms | 105.79 ms | 0.001953125 |
 
+The whole model exposed a residual gate of 54.25 at layer 3. On M2 Max,
+Metal's fast `tanh` turned that finite value into NaN across the channel.
+The residual kernel clamps its argument to ±8 before taking the hyperbolic
+tangent. The correctly rounded BF16 result is already exactly ±1 at those
+bounds. The regression tests both signs and the observed threshold-crossing
+gate.
+
+## Native packed denoising
+
+The Crystal CLI runs all 34 blocks and the resolution-adjusted 12-step
+schedule in Metal. The timestep and DiT activations round at the model's BF16
+boundaries. The Euler state stays in F32 on device through all steps, with one
+readback of the final image latent. Both official packed snapshots can be
+used directly.
+
+| 512×512 photo, same initial F32 latent and BF16 text | Resident checkpoint bytes | 12-step denoising wall |
+| --- | ---: | ---: |
+| FP8, tiled | 9,289,741,056 | 44.32 s |
+| NF4, tiled | 5,682,822,464 | 44.50 s |
+| FP8, original attention | 9,289,741,056 | 71.52 s |
+
+The byte counts describe the buffers populated from the transformer
+checkpoint, including quantization data and dense BF16 parameters. Timings
+are single guarded passes on Apple M2 Max, excluding checkpoint load and
+decode. Tiling cuts the matched FP8 run by 38.0%. NF4 reduces resident
+transformer checkpoint bytes by 38.8%. The tiled FP8 and NF4 timings differ
+by 0.18 seconds in this pair.
+
+```sh
+crystal build --release \
+  --link-flags="-fuse-ld=/usr/bin/ld $PWD/build/bridge.o -framework Metal -framework Foundation -lc++" \
+  scripts/ideogram46_generate_latents.cr -o build/ideogram46-generate-latents
+RUN_SAFE_PASSTHROUGH_STDIO=1 scripts/run_safe.sh build/ideogram46-generate-latents 1200 28000 \
+  "$IDEOGRAM_PACKED" "$INPUT_SAFETENSORS" "$LATENTS" 512 512 --tiled-attention
+```
+
+The default uses original Metal attention. Pass `--tiled-attention` to
+enable the measured fast route with the same checkpoint and input. The reference probe can prepare a matched input,
+independently denoise from the FP8 snapshot, and decode the resulting
+`latent.f32` with the upstream VAE. For the first prompt, the final tiled
+FP8 latent has 8.27% relative RMS error and 0.99659 cosine similarity
+versus the PyTorch MPS FP8 oracle. Original and tiled Metal attention
+have 7.13% relative RMS difference on the final latent. With the same
+upstream decoder in every arm, tiled FP8 yields 34.59 dB PSNR and 0.94
+mean absolute RGB8 difference versus the oracle, and 35.35 dB and 0.85
+levels versus original attention. With original attention, the final
+latent differs by 4.35% relative RMS and the decoded image reaches
+43.62 dB and 0.40 levels versus the same oracle. Both paths exceed
+the provisional 1.5% latent parity target. The closer oracle agreement
+keeps original attention as the default.
+
+```sh
+RUN_SAFE_PASSTHROUGH_STDIO=1 scripts/run_safe.sh "$IDEOGRAM_PYTHON" 420 34000 \
+  scripts/ideogram46_native_probe.py --weights "$IDEOGRAM_FP8" \
+  denoise-reference --input "$INPUT_SAFETENSORS" --output "$LATENTS/reference.f32"
+RUN_SAFE_PASSTHROUGH_STDIO=1 scripts/run_safe.sh "$IDEOGRAM_PYTHON" 420 16000 \
+  scripts/ideogram46_native_probe.py --weights "$IDEOGRAM_BF16" \
+  decode --latent "$LATENTS/latent.f32" --latent "$LATENTS/reference.f32"
+```
+
+## Native prompt preparation
+
+The Crystal text encoder uses the BF16 snapshot's Qwen3-VL text weights
+with Apple Accelerate. It streams one layer at a time and retains the 13
+hidden-state taps in the order expected by the denoiser. It accepts text
+prompts and uses a deterministic PCG32-based Gaussian sampler. Supply a
+reference input as the last argument to use its exact initial noise for
+matched comparisons.
+
+```sh
+crystal build --release scripts/ideogram46_prepare_native_input.cr \
+  -o build/ideogram46-prepare-native-input
+VECLIB_MAXIMUM_THREADS=2 RUN_SAFE_PASSTHROUGH_STDIO=1 scripts/run_safe.sh \
+  build/ideogram46-prepare-native-input 420 12000 \
+  "$IDEOGRAM_BF16" "$NATIVE_INPUT_DIR" 512 512 1729 "$PROMPT"
+```
+
+Pass `$NATIVE_INPUT_DIR/input.safetensors` to the Metal denoiser. The first
+pilot prompt's 41 token IDs exactly match the pinned official tokenizer;
+the 13 packed feature taps together have 0.245% relative RMS difference
+from official full conditioning. With identical initial noise and packed
+FP8 denoising, the two text encoders give 5.90% final latent relative RMS
+difference and 37.48 dB PSNR under the same reference decoder. The 46-token
+poster prompt took 29.75 seconds for native encoding with two Accelerate
+threads; its packed features have 0.263% relative RMS difference.
+
+## Native PNG decoding
+
+The 512×512 text-to-image route uses Metal for the official BF16 Flux2-style
+decoder and writes an RGB PNG in Crystal. It accepts the `latent.f32` from
+either packed denoiser. Pass the optional fourth argument to export the raw
+NHWC FP32 RGB result for comparisons.
+
+```sh
+crystal build --release \
+  --link-flags="-fuse-ld=/usr/bin/ld $PWD/build/bridge.o -framework Metal -framework Foundation -lc++" \
+  scripts/ideogram46_decode_latent.cr -o build/ideogram46_decode_latent
+RUN_SAFE_PASSTHROUGH_STDIO=1 scripts/run_safe.sh build/ideogram46_decode_latent 480 16000 \
+  "$IDEOGRAM_BF16" "$LATENTS/latent.f32" "$LATENTS/image.png"
+```
+
+The native path currently validates one image at 512×512. Use the BF16
+snapshot for the tokenizer, text encoder and VAE, and point the denoiser at
+the FP8 or NF4 snapshot. The three stages run offline with those snapshots
+present. The reference runner uses the upstream Python implementation for
+comparison.
+
+The shared attention kernel assigns one query to a threadgroup. The host
+now launches one full group per query and reserves one reduction slot per
+thread. The GPU regression checks every element of two 257-query batches
+with an 8-element head. On the saved photo latent, the corrected native
+decoder produced all 786,432 finite RGB values and a valid RGB PNG.
+Against the upstream decoder on the identical latent, raw RGB relative RMS
+error fell from 10.15% to 0.193%, and RGB8 PSNR rose from 29.86 to 60.44 dB.
+Mean absolute RGB8 difference was 0.059 levels. The corrected guarded run
+reported 37.45 seconds, including VAE load and file writes.
+
+With native conditioning, identical PCG32 noise and tiled attention, the
+FP8 and NF4 poster PNGs both render `NIGHT TRAIN` and `NEW YORK`. FP8 produces
+a white background and NF4 produces a checkerboard pattern in the RGB
+pixels. Both runs use the same native decoder and its BF16 weights. NF4
+also completes with the default attention, taking 72.97 seconds to denoise
+this poster and preserving both strings and the checkerboard background.
+
 ## BF16 image baseline
 
 Run the pinned upstream code in a Python environment with Torch 2.15.0 and Transformers 5.27.1, using a local copy of the gated BF16 snapshot. The reference wrapper builds the original Float64 schedule on CPU for compatibility with MPS.
@@ -45,6 +169,24 @@ RUN_SAFE_PASSTHROUGH_STDIO=1 scripts/run_safe.sh "$IDEOGRAM_PYTHON" 1800 46000 \
 ```
 
 The 12-step MPS BF16 run took 46.70 and 45.19 seconds for denoising. The teapot and cup appeared in the requested positions. The poster rendered both exact strings with black and gold type on a cream card. Compact text conditioning reduced median isolated encoding from 2.649 to 0.201 seconds on the first prompt, with max/mean absolute feature changes 18.0/0.0289. The reference defaults to full conditioning.
+
+## Image comparison pilot
+
+Both models generated at 512×512 and seed 1729, with each runtime's own Gaussian sampler. Ideogram used the official BF16 weights, upstream full text conditioning and the 12-step schedule on MPS. Qwen used the pinned Q4_K_M GGUF, CPU BF16 text conditioning, 40 native Metal denoising steps, and the official VAE on CPU in F32.
+
+| Prompt | Ideogram 4.6 Dev BF16 | Qwen-Image 2.1 Q4_K_M |
+| --- | --- | --- |
+| Teapot and cup | Red pot left, one blue cup right, no lettering. More visible enamel texture and softer lighting. | Same placement and colors with no lettering. More sharply defined silhouettes and reflections. |
+| Art Deco poster | Both requested strings are exact. Minimal type on a cream card with a checkerboard surround. | Both strings are exact. Geometric gold ornaments, a thin gold frame and strongly stylized type. |
+
+The original Qwen attention took 328.62 seconds to denoise the photo in
+40 steps. The instrumented tiled repeat took 278.75 seconds with the same
+conditioning and seed. The original run and both tiled runs produced
+byte-identical final latents. Use `QWEN_IMAGE21_ATTENTION_TILE=1` and
+`QWEN_IMAGE21_ATTENTION_BF16_STAGES=0` for this optional route. The tiled
+poster denoised in 269.17 seconds. The
+[Qwen attention measurements](qwen-image21-gguf-frontier.md#512px-product-photo-ab-2026-12-11)
+give matched per-step wall times for three alternating-order pairs.
 
 ## Reproduce the native checks
 

@@ -1,0 +1,167 @@
+require "digest/sha256"
+require "json"
+require "../qwen35/tokenizer"
+require "../qwen3vl/block"
+require "../../video/checkpoint"
+
+module ML::Ideogram46
+  # Text-only generation uses equal RoPE axes and attends to the preceding
+  # text tokens. No image token can contribute to any of these activations.
+  class TextEncoder
+    HIDDEN     = 4096
+    TAPS       = {0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 35}
+    CHANNELS   = HIDDEN * TAPS.size
+    MAX_TOKENS = 2048
+
+    private VOCAB         = 151936
+    private CONFIG_SHA    = "24db0009fc4d7801f0d1698b489a8ac3a3f38de0330088fd18444ea274e6b756"
+    private TOKENIZER_SHA = "be75606093db2094d7cd20f3c2f385c212750648bd6ea4fb2bf507a6a4c55506"
+    private PRETOKENIZER  = /(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+/
+
+    private alias Checkpoint = ML::Video::CheckpointFile
+    private alias Tensor = ML::Video::CheckpointTensor
+    private alias Block = ML::GGUF::Qwen3VLTextBlock
+    private alias BlockConfig = ML::GGUF::Qwen3VLTextBlockConfig
+    private alias BlockWeights = ML::GGUF::Qwen3VLTextBlockWeights
+    @tokenizer : ML::GGUF::Qwen35Tokenizer
+
+    def initialize(model_dir : String)
+      encoder_dir = File.join(model_dir, "text_encoder")
+      config = File.read(File.join(encoder_dir, "config.json"))
+      unless Digest::SHA256.hexdigest(config) == CONFIG_SHA
+        raise ArgumentError.new("Unsupported Ideogram BF16 text encoder config")
+      end
+      @weights_path = File.join(encoder_dir, "model.safetensors")
+      @tokenizer = load_tokenizer(File.join(model_dir, "tokenizer", "tokenizer.json"))
+    end
+
+    def tokenize(prompt : String) : Array(Int32)
+      ids = @tokenizer.encode("<|im_start|>user\n#{prompt}<|im_end|>\n<|im_start|>assistant\n".unicode_normalize)
+      unless ids.size <= MAX_TOKENS
+        raise ArgumentError.new("Ideogram text prompt exceeds #{MAX_TOKENS} tokens")
+      end
+      ids
+    end
+
+    # Compact causal computation with the native Qwen3-VL BF16 arithmetic.
+    # Output is [token, hidden channel, tap] flattened to [token, 53248].
+    def encode(tokens : Array(Int32)) : Array(Float32)
+      unless 0 < tokens.size <= MAX_TOKENS && tokens.all? { |id| 0 <= id < VOCAB }
+        raise ArgumentError.new("Invalid Ideogram text token IDs")
+      end
+      {% unless flag?(:darwin) %}
+        raise "Ideogram native text encoding requires Apple Accelerate"
+      {% end %}
+      snapshot = File.info(@weights_path)
+      checkpoint = Checkpoint.new(@weights_path, expected_info: snapshot)
+      begin
+        tensors = checkpoint.tensors
+        embedding = tensor(tensors, "language_model.embed_tokens.weight", VOCAB, HIDDEN)
+        hidden = read_embedding_rows(checkpoint, embedding, tokens, snapshot)
+        mask = Array(Bool).new(tokens.size, true)
+        packed = Array(Float32).new(tokens.size * CHANNELS, 0_f32)
+        config = BlockConfig.new(HIDDEN, 32, 8, 128, 12288,
+          attention_arithmetic: BlockConfig::AttentionArithmetic::SdpaF32,
+          projection_backend: BlockConfig::ProjectionBackend::Accelerate)
+        tap = 0
+        36.times do |layer|
+          hidden = Block.forward(hidden, mask, block_weights(checkpoint, tensors, layer), config)
+          if layer == TAPS[tap]
+            hidden.each_with_index { |value, index| packed[index * TAPS.size + tap] = value }
+            tap += 1
+          end
+        end
+        raise "Ideogram text encoder produced non-finite features" unless packed.all?(&.finite?)
+        packed
+      ensure
+        checkpoint.close
+      end
+    end
+
+    private def load_tokenizer(path : String) : ML::GGUF::Qwen35Tokenizer
+      bytes = File.read(path)
+      unless Digest::SHA256.hexdigest(bytes) == TOKENIZER_SHA
+        raise ArgumentError.new("Unsupported Ideogram tokenizer")
+      end
+      root = JSON.parse(bytes)
+      model = root["model"]
+      vocab = Array(String).new(VOCAB, "")
+      token_to_id = {} of String => Int32
+      kinds = Array(Int32).new(VOCAB, 0)
+      model["vocab"].as_h.each do |text, entry|
+        id = entry.as_i
+        vocab[id] = text
+        token_to_id[text] = id
+      end
+      root["added_tokens"].as_a.each do |entry|
+        id, text = entry["id"].as_i, entry["content"].as_s
+        vocab[id] = text
+        token_to_id[text] = id
+        kinds[id] = 3
+      end
+      merges = {} of Tuple(String, String) => Int32
+      model["merges"].as_a.each_with_index do |pair, rank|
+        merges[{pair[0].as_s, pair[1].as_s}] = rank
+      end
+      ML::GGUF::Qwen35Tokenizer.new(vocab, 151645, 151643, false, path,
+        token_to_id: token_to_id, bpe_ranks: merges, token_types: kinds, pretokenizer: PRETOKENIZER)
+    end
+
+    private def block_weights(checkpoint : Checkpoint, tensors : Hash(String, Tensor), layer : Int32) : BlockWeights
+      prefix = "language_model.layers.#{layer}."
+      BlockWeights.new(
+        input_layernorm: read(checkpoint, tensor(tensors, prefix + "input_layernorm.weight", HIDDEN)),
+        q_proj: read(checkpoint, tensor(tensors, prefix + "self_attn.q_proj.weight", HIDDEN, HIDDEN)),
+        k_proj: read(checkpoint, tensor(tensors, prefix + "self_attn.k_proj.weight", 1024, HIDDEN)),
+        v_proj: read(checkpoint, tensor(tensors, prefix + "self_attn.v_proj.weight", 1024, HIDDEN)),
+        q_norm: read(checkpoint, tensor(tensors, prefix + "self_attn.q_norm.weight", 128)),
+        k_norm: read(checkpoint, tensor(tensors, prefix + "self_attn.k_norm.weight", 128)),
+        o_proj: read(checkpoint, tensor(tensors, prefix + "self_attn.o_proj.weight", HIDDEN, HIDDEN)),
+        post_attention_layernorm: read(checkpoint, tensor(tensors, prefix + "post_attention_layernorm.weight", HIDDEN)),
+        gate_proj: read(checkpoint, tensor(tensors, prefix + "mlp.gate_proj.weight", 12288, HIDDEN)),
+        up_proj: read(checkpoint, tensor(tensors, prefix + "mlp.up_proj.weight", 12288, HIDDEN)),
+        down_proj: read(checkpoint, tensor(tensors, prefix + "mlp.down_proj.weight", HIDDEN, 12288)),
+      )
+    end
+
+    private def tensor(tensors : Hash(String, Tensor), name : String, *dimensions : Int32) : Tensor
+      info = tensors[name]
+      unless info.dtype.bf16? && info.shape == dimensions.to_a.map(&.to_i64)
+        raise ArgumentError.new("Invalid Ideogram text tensor #{name}")
+      end
+      info
+    end
+
+    private def read(checkpoint : Checkpoint, info : Tensor) : Array(Float32)
+      bytes = Bytes.new(info.data_bytes.to_i32)
+      checkpoint.copy_raw(info, bytes)
+      Array(Float32).new(info.n_elements.to_i32) { |index| bf16_at(bytes, index) }
+    end
+
+    private def read_embedding_rows(checkpoint : Checkpoint, info : Tensor, tokens : Array(Int32),
+                                    snapshot : File::Info) : Array(Float32)
+      row_bytes = HIDDEN * sizeof(UInt16)
+      bytes = Bytes.new(row_bytes)
+      rows = Array(Float32).new(tokens.size * HIDDEN, 0_f32)
+      checkpoint.validate_tensor!(info)
+      File.open(checkpoint.path) do |file|
+        opened = file.info
+        unless opened.same_file?(snapshot) && opened.size == snapshot.size &&
+               opened.modification_time == snapshot.modification_time
+          raise ArgumentError.new("Ideogram embedding checkpoint changed after admission")
+        end
+        base = checkpoint.data_offset + info.data_start
+        tokens.each_with_index do |id, token|
+          file.read_at(base + id.to_i64 * row_bytes, row_bytes) { |reader| reader.read_fully(bytes) }
+          HIDDEN.times { |channel| rows[token * HIDDEN + channel] = bf16_at(bytes, channel) }
+        end
+      end
+      checkpoint.unchanged!
+      rows
+    end
+
+    private def bf16_at(bytes : Bytes, index : Int32) : Float32
+      ((bytes[index * 2].to_u32 << 16) | (bytes[index * 2 + 1].to_u32 << 24)).unsafe_as(Float32)
+    end
+  end
+end

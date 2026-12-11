@@ -6,6 +6,25 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [LM-IDEOGRAM46-PACKED-DIT-2026-12-11] Official packed denoiser on Metal
+
+- Both 34-layer Dev variants complete the 12-step 512px text-to-image path on
+  M2 Max. GEMM expands each FP8/NF4 weight panel in threadgroup memory.
+  Original attention stays the default; use the opt-in switch to tile.
+  NF4 lowers transformer checkpoint residency 38.8% versus FP8 with similar
+  single-run denoising time (44.50/44.32 s). The matched original attention
+  FP8 control took 71.52 s.
+- On one pinned photo, final FP8 latent relative RMS error is 8.27% versus
+  the upstream MPS comparison (4.35% with original attention). One shared
+  upstream decode gives 34.59 dB PSNR (43.62 dB with original attention).
+  On an identical photo latent the native BF16 VAE reaches 60.44 dB PSNR
+  versus upstream after correcting the Metal dispatch to one group per
+  query. The two-batch, 257-query GPU guard covers a short head and sequence
+  tail.
+  Use the packed block guards and paired image checks when changing
+  kernels. Refresh on source, checkpoint, runtime, device or geometry changes.
+  Return point and commands are in [the Ideogram Metal frontier](docs/ideogram46-metal-frontier.md).
+
 ### [LM-HY-NOMAS-QUERY-FIXED-PHASE-2026-11-06] Frozen affinity heads fail phase-invariant content retrieval
 
 - The fixed-phase null freezes heads 12/15, frames 1/14/29 and K roll +17.

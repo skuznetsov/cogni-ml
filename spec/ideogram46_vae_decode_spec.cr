@@ -1,0 +1,187 @@
+require "spec"
+require "../src/ml/models/ideogram46/metal/vae_decode"
+require "../src/ml/metal/process_lease"
+
+describe ML::Ideogram46::Metal::VaeDecode::Latent do
+  it "unpacks patch-major token features into NHWC and restores official latent statistics" do
+    latent = Array(Float32).new(ML::Ideogram46::Metal::VaeDecode::LATENT_SIZE, 0.0_f32)
+    latent[0] = 1.0_f32
+    latent[33 * 128] = 1.0_f32
+
+    unpacked = ML::Ideogram46::Metal::VaeDecode::Latent.unpack(latent)
+    channels = ML::Ideogram46::Metal::VaeDecode::LATENT_CHANNELS
+    width = ML::Ideogram46::Metal::VaeDecode::TOKEN_GRID * 2
+    pixel = ->(y : Int32, x : Int32, channel : Int32) { (y * width + x) * channels + channel }
+
+    unpacked[pixel.call(0, 0, 0)].should eq(ML::Ideogram46::Metal::VaeDecode::Latent.bf16(1.63933691_f32 + 0.01984364_f32))
+    unpacked[pixel.call(0, 1, 0)].should eq(ML::Ideogram46::Metal::VaeDecode::Latent.bf16(0.02583857_f32))
+    unpacked[pixel.call(1, 0, 0)].should eq(ML::Ideogram46::Metal::VaeDecode::Latent.bf16(0.01924137_f32))
+    unpacked[pixel.call(1, 1, 0)].should eq(ML::Ideogram46::Metal::VaeDecode::Latent.bf16(0.02578168_f32))
+    unpacked[pixel.call(2, 2, 0)].should eq(ML::Ideogram46::Metal::VaeDecode::Latent.bf16(1.63933691_f32 + 0.01984364_f32))
+    unpacked.size.should eq(64 * 64 * 32)
+  end
+
+  it "rejects a latent with the wrong token-major extent" do
+    expect_raises(ArgumentError, "token-major [1024,128]") do
+      ML::Ideogram46::Metal::VaeDecode::Latent.unpack(Array(Float32).new(128, 0.0_f32))
+    end
+  end
+end
+
+describe ML::Ideogram46::Metal::VaeDecode::Pixels do
+  it "clamps and rounds RGB values like the official output conversion" do
+    values = [-2.0_f32, -1.0_f32, 0.0_f32, 1.0_f32, 2.0_f32, -1.0_f32]
+    ML::Ideogram46::Metal::VaeDecode::Pixels.rgb8(values, height: 1, width: 2)
+      .should eq([0_u8, 0_u8, 128_u8, 255_u8, 255_u8, 0_u8])
+  end
+end
+
+describe ML::Ideogram46::Metal::VaeDecode::Pixels do
+  it "writes RGB float data as little-endian values for parity comparison" do
+    path = File.tempname("ideogram46-rgb-f32")
+    values = [-1.0_f32, 0.0_f32, 1.0_f32]
+    begin
+      ML::Ideogram46::Metal::VaeDecode::Pixels.write_rgb_f32(path, values, height: 1, width: 1)
+      bytes = File.read(path).to_slice
+      bytes.should eq(Bytes[0x00, 0x00, 0x80, 0xbf, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3f])
+    ensure
+      File.delete(path) if File.exists?(path)
+    end
+  end
+end
+
+describe ML::Ideogram46::Metal::VaeDecode::WeightLayout do
+  it "keeps ordinary convolution weights rank four" do
+    ML::Ideogram46::Metal::VaeDecode::WeightLayout.convolution_shape([512_i64, 32_i64, 3_i64, 3_i64])
+      .should eq([512, 32, 3, 3])
+    expect_raises(ArgumentError, "rank-two weights require the attention 1x1 path") do
+      ML::Ideogram46::Metal::VaeDecode::WeightLayout.convolution_shape([512_i64, 512_i64])
+    end
+  end
+
+  it "maps an explicitly allowed rank-two attention projection to OIHW 1x1" do
+    ML::Ideogram46::Metal::VaeDecode::WeightLayout.convolution_shape([512_i64, 512_i64], linear_1x1: true)
+      .should eq([512, 512, 1, 1])
+  end
+end
+
+describe ML::Ideogram46::Metal::VaeDecode::Pixels do
+  it "writes valid RGB PNG chunks with CRCs and a zlib-filtered scanline" do
+    path = File.tempname("ideogram46-rgb")
+    pixels = [255_u8, 0_u8, 0_u8, 0_u8, 255_u8, 0_u8]
+    begin
+      ML::Ideogram46::Metal::VaeDecode::Pixels.write_png(path, pixels, height: 1, width: 2)
+      png = File.read(path).to_slice
+      png[0, 8].should eq(Bytes[137_u8, 80_u8, 78_u8, 71_u8, 13_u8, 10_u8, 26_u8, 10_u8])
+
+      offset = 8
+      idat = Bytes.empty
+      while offset < png.size
+        length = IO::ByteFormat::BigEndian.decode(UInt32, png[offset, 4]).to_i
+        kind_bytes = png[offset + 4, 4]
+        kind = String.new(kind_bytes)
+        data = png[offset + 8, length]
+        stored_crc = IO::ByteFormat::BigEndian.decode(UInt32, png[offset + 8 + length, 4])
+        expected_crc = Digest::CRC32.update(kind_bytes, Digest::CRC32.initial)
+        expected_crc = Digest::CRC32.update(data, expected_crc)
+        stored_crc.should eq(expected_crc)
+
+        if kind == "IHDR"
+          data.size.should eq(13)
+          IO::ByteFormat::BigEndian.decode(UInt32, data[0, 4]).should eq(2_u32)
+          IO::ByteFormat::BigEndian.decode(UInt32, data[4, 4]).should eq(1_u32)
+          data[8, 5].should eq(Bytes[8_u8, 2_u8, 0_u8, 0_u8, 0_u8])
+        elsif kind == "IDAT"
+          idat = data
+        elsif kind == "IEND"
+          data.size.should eq(0)
+        end
+        offset += length + 12
+      end
+
+      decoded = Bytes.new(7)
+      reader = Compress::Zlib::Reader.new(IO::Memory.new(idat))
+      begin
+        reader.read_fully(decoded)
+        reader.read_byte.should be_nil
+      ensure
+        reader.close
+      end
+      decoded.should eq(Bytes[0_u8, 255_u8, 0_u8, 0_u8, 0_u8, 255_u8, 0_u8])
+    ensure
+      File.delete(path) if File.exists?(path)
+    end
+  end
+end
+
+{% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+  describe "Ideogram 4.6 VAE tiled attention dispatch" do
+    it "writes every query row for two batches with a sequence tail and head_dim below group width" do
+      lease = nil.as(ML::Metal::ProcessLease?)
+      begin
+        lease = ML::Metal::ProcessLease.acquire
+        unless ML::Metal::Device.init!
+          pending! "Metal device unavailable"
+          next
+        end
+
+        batches = 2
+        sequence = 257
+        head_dim = 8
+        shape = ML::Shape.new([batches, sequence, head_dim])
+        values_per_batch = sequence * head_dim
+        query = ML::Tensor.from_array(Array(Float32).new(batches * values_per_batch, 0.0_f32), shape).to_gpu
+        key = ML::Tensor.from_array(Array(Float32).new(batches * values_per_batch, 0.0_f32), shape).to_gpu
+        value = ML::Tensor.from_array(Array(Float32).new(batches * values_per_batch) do |index|
+          index < values_per_batch ? 2.0_f32 : -3.0_f32
+        end, shape).to_gpu
+        output = ML::Tensor.from_array(Array(Float32).new(batches * values_per_batch, 12345.0_f32), shape).to_gpu
+
+        ML::NN::GPUOps.fused_attention_tiled(query, key, value, output, (1.0_f32 / Math.sqrt(head_dim.to_f32)).to_f32)
+        output.to_cpu!
+        actual = output.cpu_data.not_nil!
+        actual.size.should eq(batches * values_per_batch)
+        actual.each_with_index do |result, index|
+          expected = index < values_per_batch ? 2.0_f32 : -3.0_f32
+          result.should be_close(expected, 1.0e-4_f32)
+        end
+      ensure
+        lease.try(&.close)
+      end
+    end
+  end
+
+  describe "Ideogram 4.6 VAE SiLU Metal kernel" do
+    it "matches eager BF16 sigmoid then multiply rounding, including large finite inputs" do
+      lease = nil.as(ML::Metal::ProcessLease?)
+      begin
+        lease = ML::Metal::ProcessLease.acquire
+        unless ML::Metal::Device.init!
+          pending! "Metal device unavailable"
+          next
+        end
+
+        inputs = [-14.75_f32, -3.125_f32, -1.5_f32, 0.5_f32, 1.25_f32, 4.0_f32, 10_000.0_f32, -10_000.0_f32]
+        expected_high_bits = [0xb6c3_u32, 0xbe06_u32, 0xbe8c_u32, 0x3e9f_u32, 0x3f79_u32, 0x407b_u32, 0x461c_u32, 0x8000_u32]
+        values = ML::Tensor.from_array(inputs, ML::Shape.new([inputs.size])).to_gpu
+        source = {{ read_file("#{__DIR__}/../src/ml/metal/kernels/ideogram46/vae_decode.metal") }}
+        pipeline = ML::Metal::PipelineCache.get_or_compile("ideogram46_vae_silu", source)
+
+        ML::Metal::Dispatch.execute(pipeline) do |encoder|
+          encoder.set_buffer(values.buffer.not_nil!, 0, ML::Metal::BufferAccess::ReadWrite)
+          encoder.set_value(inputs.size.to_u32, 1)
+          encoder.dispatch_1d(inputs.size, 256)
+        end
+        values.to_cpu!
+        actual = values.cpu_data.not_nil!
+
+        actual.each_with_index do |value, index|
+          (value.unsafe_as(UInt32) >> 16).should eq(expected_high_bits[index])
+        end
+        actual.all?(&.finite?).should be_true
+      ensure
+        lease.try(&.close)
+      end
+    end
+  end
+{% end %}

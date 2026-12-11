@@ -1,0 +1,650 @@
+require "json"
+require "compress/zlib"
+require "digest/crc32"
+require "../../../core/tensor"
+require "../../../metal/dispatch"
+require "../../../nn/gpu_ops"
+
+module ML::Ideogram46::Metal::VaeDecode
+  TOKEN_GRID      = 32
+  TOKEN_COUNT     = TOKEN_GRID * TOKEN_GRID
+  PATCH_SIZE      =  2
+  LATENT_CHANNELS = 32
+  LATENT_FEATURES = PATCH_SIZE * PATCH_SIZE * LATENT_CHANNELS
+  LATENT_SIZE     = TOKEN_COUNT * LATENT_FEATURES
+  OUTPUT_HEIGHT   = TOKEN_GRID * PATCH_SIZE * 8
+  OUTPUT_WIDTH    = OUTPUT_HEIGHT
+  OUTPUT_CHANNELS = 3
+
+  # Pinned from ideogram4.latent_norm.get_latent_norm() at upstream 8d4685de.
+  private LATENT_SHIFT = [
+    0.01984364_f32, 0.10149707_f32, 0.29689495_f32, 0.27188619_f32,
+    -0.21445648_f32, -0.15979549_f32, 0.05021099_f32, -0.15083604_f32,
+    -0.15360136_f32, -0.20131799_f32, 0.01922352_f32, 0.0622626_f32,
+    0.10140969_f32, -0.06739428_f32, 0.3758261_f32, -0.233712_f32,
+    0.35164491_f32, -0.02590912_f32, -0.0271935_f32, -0.10833897_f32,
+    -0.1476848_f32, -0.01130957_f32, -0.2298372_f32, 0.23526423_f32,
+    -0.10893522_f32, 0.11957631_f32, 0.04047799_f32, 0.3134589_f32,
+    -0.17225064_f32, -0.18646109_f32, -0.34691978_f32, -0.03571246_f32,
+    0.02583857_f32, 0.10190072_f32, 0.28402294_f32, 0.26952152_f32,
+    -0.21634675_f32, -0.17938656_f32, 0.04358909_f32, -0.15007621_f32,
+    -0.1548502_f32, -0.18971131_f32, 0.02710861_f32, 0.05609494_f32,
+    0.10697846_f32, -0.06854968_f32, 0.38167698_f32, -0.24269937_f32,
+    0.35705471_f32, -0.03063305_f32, -0.02946109_f32, -0.11244286_f32,
+    -0.14336038_f32, -0.01362137_f32, -0.21863696_f32, 0.23228983_f32,
+    -0.11739769_f32, 0.11693044_f32, 0.02563311_f32, 0.31356594_f32,
+    -0.17420591_f32, -0.19006285_f32, -0.34905377_f32, -0.04025005_f32,
+    0.01924137_f32, 0.07652984_f32, 0.2995608_f32, 0.2628057_f32,
+    -0.22011674_f32, -0.12715361_f32, 0.04879879_f32, -0.14075719_f32,
+    -0.15935895_f32, -0.2123584_f32, 0.01974813_f32, 0.05523547_f32,
+    0.10011992_f32, -0.06428964_f32, 0.37781868_f32, -0.21491644_f32,
+    0.34254215_f32, -0.03153528_f32, -0.0310082_f32, -0.10761415_f32,
+    -0.14730405_f32, -0.02475182_f32, -0.2285588_f32, 0.2515081_f32,
+    -0.10445128_f32, 0.12446_f32, 0.07062869_f32, 0.30880162_f32,
+    -0.18016875_f32, -0.18869164_f32, -0.34533499_f32, -0.0129177_f32,
+    0.02578168_f32, 0.07993659_f32, 0.28642181_f32, 0.26038408_f32,
+    -0.22459419_f32, -0.14820155_f32, 0.04059549_f32, -0.14043529_f32,
+    -0.16111187_f32, -0.2020305_f32, 0.02602069_f32, 0.04852717_f32,
+    0.10432153_f32, -0.06309942_f32, 0.38402443_f32, -0.22397003_f32,
+    0.34814481_f32, -0.03774432_f32, -0.03381438_f32, -0.11245691_f32,
+    -0.14128767_f32, -0.02853208_f32, -0.21752016_f32, 0.24872463_f32,
+    -0.11399775_f32, 0.1222687_f32, 0.05620835_f32, 0.309178_f32,
+    -0.18065738_f32, -0.19401479_f32, -0.34495114_f32, -0.01760592_f32,
+  ] of Float32
+
+  private LATENT_SCALE = [
+    1.63933691_f32, 1.70204478_f32, 1.73642566_f32, 1.90004803_f32,
+    1.6675316_f32, 1.69059584_f32, 1.56853198_f32, 1.62314944_f32,
+    1.89106626_f32, 1.58086668_f32, 1.60822129_f32, 1.60962993_f32,
+    1.63322129_f32, 1.56074359_f32, 1.73419528_f32, 1.7919265_f32,
+    1.64040632_f32, 1.66802808_f32, 1.60390303_f32, 1.75480492_f32,
+    1.63187587_f32, 1.64334594_f32, 1.61722884_f32, 1.60146046_f32,
+    1.63459219_f32, 1.55291476_f32, 1.68771497_f32, 1.68415657_f32,
+    1.78966054_f32, 1.66631641_f32, 1.65626686_f32, 1.65976433_f32,
+    1.63487607_f32, 1.69513249_f32, 1.72933756_f32, 1.91310663_f32,
+    1.67035057_f32, 1.72286863_f32, 1.56719251_f32, 1.61934825_f32,
+    1.88628859_f32, 1.56911539_f32, 1.59455129_f32, 1.60829869_f32,
+    1.62470611_f32, 1.56052853_f32, 1.73677003_f32, 1.77563606_f32,
+    1.63732541_f32, 1.66370527_f32, 1.59508952_f32, 1.75153949_f32,
+    1.63029275_f32, 1.64517667_f32, 1.61659342_f32, 1.59722044_f32,
+    1.64103121_f32, 1.5408531_f32, 1.68610394_f32, 1.67772755_f32,
+    1.78998563_f32, 1.66621713_f32, 1.65458955_f32, 1.66041308_f32,
+    1.64710857_f32, 1.68163503_f32, 1.74000294_f32, 1.92784786_f32,
+    1.67411194_f32, 1.67395548_f32, 1.57406532_f32, 1.62199356_f32,
+    1.87618195_f32, 1.5584375_f32, 1.57438785_f32, 1.61711053_f32,
+    1.63094305_f32, 1.55644029_f32, 1.73124302_f32, 1.80666627_f32,
+    1.6463621_f32, 1.65932006_f32, 1.60816188_f32, 1.75682671_f32,
+    1.64695873_f32, 1.63121722_f32, 1.61380832_f32, 1.60478651_f32,
+    1.63396035_f32, 1.53505068_f32, 1.65534289_f32, 1.67132281_f32,
+    1.80317197_f32, 1.6767314_f32, 1.65700938_f32, 1.68426259_f32,
+    1.65339716_f32, 1.67540638_f32, 1.73298504_f32, 1.94067348_f32,
+    1.67893609_f32, 1.70635117_f32, 1.5730906_f32, 1.61928553_f32,
+    1.87148809_f32, 1.56244866_f32, 1.56697152_f32, 1.61584394_f32,
+    1.62759496_f32, 1.55480378_f32, 1.73484107_f32, 1.79055143_f32,
+    1.64688773_f32, 1.66121492_f32, 1.60135887_f32, 1.75254572_f32,
+    1.64798332_f32, 1.62989921_f32, 1.61381592_f32, 1.60792883_f32,
+    1.63939668_f32, 1.53075757_f32, 1.65371318_f32, 1.66801185_f32,
+    1.80029087_f32, 1.67591476_f32, 1.65655173_f32, 1.68533454_f32,
+  ] of Float32
+
+  module WeightLayout
+    extend self
+
+    # PyTorch attention projections can be stored as [out, in] linear weights;
+    # the Metal convolution path consumes the equivalent [out, in, 1, 1] OIHW view.
+    # This exception is opt-in so ordinary convolution tensors remain rank-checked.
+    def convolution_shape(shape : Array(Int64), linear_1x1 : Bool = false) : Array(Int32)
+      dimensions = if shape.size == 2 && linear_1x1
+                     [shape[0], shape[1], 1_i64, 1_i64]
+                   else
+                     shape
+                   end
+      unless dimensions.size == 4 && dimensions.all? { |dimension| dimension > 0 && dimension <= Int32::MAX }
+        raise ArgumentError.new("Ideogram VAE convolution weight must be OIHW; rank-two weights require the attention 1x1 path")
+      end
+      dimensions.map(&.to_i32)
+    end
+  end
+
+  module Latent
+    extend self
+
+    # Round to BF16 with round-to-nearest, ties-to-even. The tensor decoder
+    # consumes BF16 activations even though its buffers use Float32 storage.
+    def bf16(value : Float32) : Float32
+      bits = value.unsafe_as(UInt32)
+      return value if bits & 0x7f80_0000_u32 == 0x7f80_0000_u32
+      rounded = (bits &+ 0x7fff_u32 &+ ((bits >> 16) & 1_u32)) & 0xffff_0000_u32
+      rounded.unsafe_as(Float32)
+    end
+
+    # Undo the official patch-major token packing and per-feature latent norm.
+    # Output is NHWC to match the repository's Metal convolution kernels.
+    def unpack(values : Array(Float32), grid_height : Int32 = TOKEN_GRID, grid_width : Int32 = TOKEN_GRID) : Array(Float32)
+      unless grid_height == TOKEN_GRID && grid_width == TOKEN_GRID && values.size == LATENT_SIZE
+        raise ArgumentError.new("Ideogram 4.6 VAE expects token-major [1024,128] latents")
+      end
+
+      height = grid_height * PATCH_SIZE
+      width = grid_width * PATCH_SIZE
+      Array(Float32).new(height * width * LATENT_CHANNELS) do |index|
+        channel = index % LATENT_CHANNELS
+        pixel = index // LATENT_CHANNELS
+        x = pixel % width
+        y = pixel // width
+        token = (y // PATCH_SIZE) * grid_width + (x // PATCH_SIZE)
+        patch_offset = ((y % PATCH_SIZE) * PATCH_SIZE + x % PATCH_SIZE) * LATENT_CHANNELS
+        feature = patch_offset + channel
+        bf16(values[token * LATENT_FEATURES + feature] * LATENT_SCALE[feature] + LATENT_SHIFT[feature])
+      end
+    end
+  end
+
+  module Pixels
+    extend self
+
+    # Matches torch.round after clamping the decoder output to [-1, 1].
+    def rgb8(values : Array(Float32), height : Int32 = OUTPUT_HEIGHT, width : Int32 = OUTPUT_WIDTH) : Array(UInt8)
+      expected = height.to_i64 * width * OUTPUT_CHANNELS
+      raise ArgumentError.new("Ideogram VAE image has #{values.size} values; expected #{expected}") unless values.size.to_i64 == expected
+
+      Array(UInt8).new(values.size) do |index|
+        value = values[index].clamp(-1.0_f32, 1.0_f32)
+        scaled = ((value + 1.0_f32) * 127.5_f32).to_f64
+        floor_value = scaled.floor
+        fraction = scaled - floor_value
+        rounded = if fraction > 0.5
+                    floor_value + 1.0
+                  elsif fraction < 0.5 || floor_value.to_i.even?
+                    floor_value
+                  else
+                    floor_value + 1.0
+                  end
+        rounded.to_u8
+      end
+    end
+
+    def write_ppm(path : String, pixels : Array(UInt8), height : Int32 = OUTPUT_HEIGHT, width : Int32 = OUTPUT_WIDTH) : Nil
+      expected = height.to_i64 * width * OUTPUT_CHANNELS
+      raise ArgumentError.new("Ideogram VAE RGB payload has #{pixels.size} bytes; expected #{expected}") unless pixels.size.to_i64 == expected
+      File.open(path, "wb") do |file|
+        file << "P6\n#{width} #{height}\n255\n"
+        file.write(Bytes.new(pixels.to_unsafe, pixels.size))
+      end
+    end
+
+    def write_png(path : String, pixels : Array(UInt8), height : Int32 = OUTPUT_HEIGHT, width : Int32 = OUTPUT_WIDTH) : Nil
+      expected = height.to_i64 * width * OUTPUT_CHANNELS
+      raise ArgumentError.new("Ideogram VAE RGB payload has #{pixels.size} bytes; expected #{expected}") unless pixels.size.to_i64 == expected
+      unless height > 0 && width > 0
+        raise ArgumentError.new("Ideogram VAE PNG dimensions must be positive")
+      end
+
+      row_bytes = width * OUTPUT_CHANNELS
+      filtered = Bytes.new(height * (row_bytes + 1))
+      height.times do |y|
+        destination = y * (row_bytes + 1)
+        source = y * row_bytes
+        filtered[destination] = 0_u8 # PNG filter None
+        (filtered.to_unsafe + destination + 1).copy_from(pixels.to_unsafe + source, row_bytes)
+      end
+
+      compressed = IO::Memory.new
+      Compress::Zlib::Writer.open(compressed, level: Compress::Zlib::BEST_SPEED) do |writer|
+        writer.write(filtered)
+      end
+      compressed.rewind
+      compressed_bytes = Bytes.new(compressed.size.to_i32)
+      compressed.read_fully(compressed_bytes)
+
+      header = IO::Memory.new
+      header.write_bytes(width.to_u32, IO::ByteFormat::BigEndian)
+      header.write_bytes(height.to_u32, IO::ByteFormat::BigEndian)
+      header.write(Bytes[8_u8, 2_u8, 0_u8, 0_u8, 0_u8]) # 8-bit RGB, deflate, adaptive filter, no interlace
+      File.open(path, "wb") do |file|
+        file.write(Bytes[137_u8, 80_u8, 78_u8, 71_u8, 13_u8, 10_u8, 26_u8, 10_u8])
+        write_png_chunk(file, "IHDR", header.to_slice)
+        write_png_chunk(file, "IDAT", compressed_bytes)
+        write_png_chunk(file, "IEND", Bytes.empty)
+      end
+    end
+
+    private def write_png_chunk(file : File, kind : String, data : Bytes) : Nil
+      file.write_bytes(data.size.to_u32, IO::ByteFormat::BigEndian)
+      kind_bytes = kind.to_slice
+      file.write(kind_bytes)
+      file.write(data)
+      checksum = Digest::CRC32.update(kind_bytes, Digest::CRC32.initial)
+      checksum = Digest::CRC32.update(data, checksum) unless data.empty?
+      file.write_bytes(checksum, IO::ByteFormat::BigEndian)
+    end
+
+    def write_rgb_f32(path : String, values : Array(Float32), height : Int32 = OUTPUT_HEIGHT, width : Int32 = OUTPUT_WIDTH) : Nil
+      expected = height.to_i64 * width * OUTPUT_CHANNELS
+      raise ArgumentError.new("Ideogram VAE RGB tensor has #{values.size} values; expected #{expected}") unless values.size.to_i64 == expected
+      bytes = Bytes.new(values.size * sizeof(Float32))
+      values.each_with_index do |value, index|
+        bits = value.unsafe_as(UInt32)
+        offset = index * 4
+        bytes[offset] = (bits & 0xff_u32).to_u8
+        bytes[offset + 1] = ((bits >> 8) & 0xff_u32).to_u8
+        bytes[offset + 2] = ((bits >> 16) & 0xff_u32).to_u8
+        bytes[offset + 3] = ((bits >> 24) & 0xff_u32).to_u8
+      end
+      File.open(path, "wb") { |file| file.write(bytes) }
+    end
+  end
+
+  {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+    private record CheckpointTensor, dtype : String, shape : Array(Int64), start : Int64, finish : Int64 do
+      def elements : Int64
+        shape.reduce(1_i64) { |product, dim| product * dim }
+      end
+
+      def byte_size : Int64
+        finish - start
+      end
+    end
+
+    # The shared Safetensors reader currently rejects the VAE file's unrelated
+    # I64 batch counter. This narrow reader skips that tensor and decodes only
+    # the BF16/F32 decoder parameters selected below.
+    private class DecoderCheckpoint
+      @file : File
+      @file_size : Int64
+      @data_offset : Int64
+      @tensors : Hash(String, CheckpointTensor)
+
+      def initialize(path : String)
+        file = File.new(path, "rb")
+        file_size = File.size(path)
+        data_offset = 0_i64
+        tensors = {} of String => CheckpointTensor
+        begin
+          header_size_bytes = Bytes.new(8)
+          file.read_fully(header_size_bytes)
+          header_size = IO::ByteFormat::LittleEndian.decode(UInt64, header_size_bytes).to_i64
+          unless header_size > 0 && header_size <= 64_i64 * 1024 * 1024 && header_size <= file_size - 8
+            raise ArgumentError.new("Invalid Ideogram VAE Safetensors header size")
+          end
+
+          header = Bytes.new(header_size.to_i32)
+          file.read_fully(header)
+          data_offset = 8_i64 + header_size
+          JSON.parse(String.new(header)).as_h.each do |name, value|
+            next if name == "__metadata__"
+            item = value.as_h
+            shape = item["shape"].as_a.map(&.as_i64)
+            offsets = item["data_offsets"].as_a.map(&.as_i64)
+            unless offsets.size == 2 && offsets[0] >= 0 && offsets[1] >= offsets[0] && data_offset + offsets[1] <= file_size
+              raise ArgumentError.new("Invalid Ideogram VAE Safetensors extent for #{name}")
+            end
+            tensors[name] = CheckpointTensor.new(item["dtype"].as_s, shape, offsets[0], offsets[1])
+          end
+        rescue ex
+          file.close unless file.closed?
+          raise ex
+        end
+        @file = file
+        @file_size = file_size
+        @data_offset = data_offset
+        @tensors = tensors
+      end
+
+      def close : Nil
+        @file.close unless @file.closed?
+      end
+
+      def has?(name : String) : Bool
+        @tensors.has_key?(name)
+      end
+
+      def shape(name : String) : Array(Int64)
+        tensor = @tensors[name]? || raise ArgumentError.new("Missing Ideogram VAE tensor #{name}")
+        tensor.shape
+      end
+
+      def read_f32(name : String) : Array(Float32)
+        tensor = @tensors[name]? || raise ArgumentError.new("Missing Ideogram VAE tensor #{name}")
+        element_bytes = case tensor.dtype
+                        when "BF16" then 2_i64
+                        when "F32"  then 4_i64
+                        else
+                          raise ArgumentError.new("Unsupported Ideogram VAE tensor dtype #{tensor.dtype} for #{name}")
+                        end
+        expected_bytes = tensor.elements * element_bytes
+        unless tensor.elements > 0 && expected_bytes == tensor.byte_size && expected_bytes <= Int32::MAX
+          raise ArgumentError.new("Invalid Ideogram VAE tensor extent for #{name}")
+        end
+
+        raw = Bytes.new(expected_bytes.to_i32)
+        @file.seek(@data_offset + tensor.start)
+        @file.read_fully(raw)
+        if tensor.dtype == "BF16"
+          Array(Float32).new(tensor.elements.to_i32) do |index|
+            offset = index * 2
+            bits = (raw[offset + 1].to_u32 << 24) | (raw[offset].to_u32 << 16)
+            bits.unsafe_as(Float32)
+          end
+        else
+          Array(Float32).new(tensor.elements.to_i32) do |index|
+            IO::ByteFormat::LittleEndian.decode(Float32, raw[index * 4, 4])
+          end
+        end
+      end
+    end
+
+    private module Kernels
+      extend self
+
+      SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/ideogram46/vae_decode.metal") }}
+      THREADS = 256
+
+      def round_bf16(tensor : ML::Tensor) : Nil
+        count = tensor.numel
+        pipeline = get_pipeline("ideogram46_vae_round_bf16")
+        ML::Metal::Dispatch.execute(pipeline) do |encoder|
+          encoder.set_buffer(tensor.buffer.not_nil!, 0, ML::Metal::BufferAccess::ReadWrite)
+          encoder.set_value(count.to_u32, 1)
+          encoder.dispatch_1d(count, THREADS)
+        end
+      end
+
+      def silu(tensor : ML::Tensor) : Nil
+        count = tensor.numel
+        pipeline = get_pipeline("ideogram46_vae_silu")
+        ML::Metal::Dispatch.execute(pipeline) do |encoder|
+          encoder.set_buffer(tensor.buffer.not_nil!, 0, ML::Metal::BufferAccess::ReadWrite)
+          encoder.set_value(count.to_u32, 1)
+          encoder.dispatch_1d(count, THREADS)
+        end
+      end
+
+      def add_residual(left : ML::Tensor, right : ML::Tensor) : ML::Tensor
+        raise ArgumentError.new("Ideogram VAE residual shape mismatch") unless left.numel == right.numel && left.shape == right.shape
+        output = ML::Tensor.new(left.shape, device: ML::Tensor::Device::GPU)
+        count = left.numel
+        pipeline = get_pipeline("ideogram46_vae_residual_add")
+        ML::Metal::Dispatch.execute(pipeline) do |encoder|
+          encoder.set_buffer(left.buffer.not_nil!, 0)
+          encoder.set_buffer(right.buffer.not_nil!, 1)
+          encoder.set_buffer(output.buffer.not_nil!, 2)
+          encoder.set_value(count.to_u32, 3)
+          encoder.dispatch_1d(count, THREADS)
+        end
+        output
+      end
+
+      def group_norm(input : ML::Tensor, gamma : ML::Tensor, beta : ML::Tensor, channels : Int32) : ML::Tensor
+        height = input.shape[1]
+        width = input.shape[2]
+        unless input.shape[0] == 1 && input.shape[3] == channels && channels % 32 == 0
+          raise ArgumentError.new("Invalid Ideogram VAE GroupNorm input geometry")
+        end
+        output = ML::Tensor.new(1, height, width, channels, device: ML::Tensor::Device::GPU)
+        pipeline = get_pipeline("ideogram46_vae_group_norm")
+        ML::Metal::Dispatch.execute(pipeline) do |encoder|
+          encoder.set_buffer(input.buffer.not_nil!, 0)
+          encoder.set_buffer(gamma.buffer.not_nil!, 1)
+          encoder.set_buffer(beta.buffer.not_nil!, 2)
+          encoder.set_buffer(output.buffer.not_nil!, 3)
+          encoder.set_value(height.to_u32, 4)
+          encoder.set_value(width.to_u32, 5)
+          encoder.set_value(channels.to_u32, 6)
+          encoder.set_value(32_u32, 7)
+          encoder.set_value(1.0e-6_f32, 8)
+          encoder.dispatch_threadgroups({32, 1, 1}, {THREADS, 1, 1})
+        end
+        output
+      end
+
+      private def get_pipeline(name : String) : ML::Metal::ComputePipeline
+        pipeline = ML::Metal::PipelineCache.get_or_compile(name, SOURCE)
+        unless pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= THREADS
+          raise "Unsupported Metal SIMD layout for Ideogram VAE decoder"
+        end
+        pipeline
+      end
+    end
+
+    private class ConvLayer
+      getter input_channels : Int32
+      getter output_channels : Int32
+      getter kernel_height : Int32
+      getter kernel_width : Int32
+
+      @weight : ML::Tensor
+      @bias : ML::Tensor
+
+      def initialize(checkpoint : DecoderCheckpoint, prefix : String, linear_1x1 : Bool = false)
+        weight_name = "#{prefix}.weight"
+        begin
+          shape = WeightLayout.convolution_shape(checkpoint.shape(weight_name), linear_1x1)
+        rescue ex : ArgumentError
+          raise ArgumentError.new("Invalid Ideogram VAE convolution shape for #{weight_name}: #{ex.message}")
+        end
+        @output_channels = shape[0]
+        @input_channels = shape[1]
+        @kernel_height = shape[2]
+        @kernel_width = shape[3]
+        weight_values = checkpoint.read_f32(weight_name)
+        bias_values = checkpoint.read_f32("#{prefix}.bias")
+        raise ArgumentError.new("Invalid Ideogram VAE bias shape for #{prefix}") unless bias_values.size == @output_channels
+        @weight = ML::Tensor.from_array(weight_values, ML::Shape.new(shape)).to_gpu
+        @bias = ML::Tensor.from_array(bias_values, ML::Shape.new([@output_channels])).to_gpu
+      end
+
+      def forward(input : ML::Tensor) : ML::Tensor
+        unless input.shape[0] == 1 && input.shape[3] == @input_channels
+          raise ArgumentError.new("Ideogram VAE convolution expected #{@input_channels} input channels")
+        end
+        height = input.shape[1]
+        width = input.shape[2]
+        padding_height = @kernel_height // 2
+        padding_width = @kernel_width // 2
+        output_height = (height + 2 * padding_height - @kernel_height) + 1
+        output_width = (width + 2 * padding_width - @kernel_width) + 1
+        output = ML::Tensor.new(1, output_height, output_width, @output_channels, device: ML::Tensor::Device::GPU)
+        ML::NN::GPUOps.conv2d_forward(input, @weight, @bias, output, padding: padding_height)
+        Kernels.round_bf16(output)
+        output
+      end
+    end
+
+    private class GroupNorm
+      @gamma : ML::Tensor
+      @beta : ML::Tensor
+      getter channels : Int32
+
+      def initialize(checkpoint : DecoderCheckpoint, prefix : String)
+        gamma_name = "#{prefix}.weight"
+        shape = checkpoint.shape(gamma_name)
+        raise ArgumentError.new("Invalid Ideogram VAE GroupNorm shape for #{gamma_name}") unless shape.size == 1
+        @channels = shape[0].to_i32
+        @gamma = ML::Tensor.from_array(checkpoint.read_f32(gamma_name), ML::Shape.new([@channels])).to_gpu
+        @beta = ML::Tensor.from_array(checkpoint.read_f32("#{prefix}.bias"), ML::Shape.new([@channels])).to_gpu
+      end
+
+      def forward(input : ML::Tensor) : ML::Tensor
+        Kernels.group_norm(input, @gamma, @beta, @channels)
+      end
+    end
+
+    private class ResidualBlock
+      @norm1 : GroupNorm
+      @conv1 : ConvLayer
+      @norm2 : GroupNorm
+      @conv2 : ConvLayer
+      @shortcut : ConvLayer?
+
+      def initialize(checkpoint : DecoderCheckpoint, prefix : String)
+        @norm1 = GroupNorm.new(checkpoint, "#{prefix}.norm1")
+        @conv1 = ConvLayer.new(checkpoint, "#{prefix}.conv1")
+        @norm2 = GroupNorm.new(checkpoint, "#{prefix}.norm2")
+        @conv2 = ConvLayer.new(checkpoint, "#{prefix}.conv2")
+        shortcut_prefix = "#{prefix}.conv_shortcut"
+        @shortcut = checkpoint.has?("#{shortcut_prefix}.weight") ? ConvLayer.new(checkpoint, shortcut_prefix) : nil
+        unless @norm1.channels == @conv1.input_channels && @norm2.channels == @conv1.output_channels &&
+               @conv2.input_channels == @conv1.output_channels && @conv2.output_channels == @conv1.output_channels
+          raise ArgumentError.new("Inconsistent Ideogram VAE residual block shapes for #{prefix}")
+        end
+        if shortcut = @shortcut
+          raise ArgumentError.new("Inconsistent Ideogram VAE shortcut shape for #{prefix}") unless shortcut.input_channels == @conv1.input_channels && shortcut.output_channels == @conv2.output_channels
+        elsif @conv1.input_channels != @conv2.output_channels
+          raise ArgumentError.new("Missing Ideogram VAE shortcut for #{prefix}")
+        end
+      end
+
+      def forward(input : ML::Tensor) : ML::Tensor
+        residual = @shortcut.try(&.forward(input)) || input
+        hidden = @norm1.forward(input)
+        Kernels.silu(hidden)
+        hidden = @conv1.forward(hidden)
+        hidden = @norm2.forward(hidden)
+        Kernels.silu(hidden)
+        hidden = @conv2.forward(hidden)
+        Kernels.add_residual(residual, hidden)
+      end
+    end
+
+    private class AttentionBlock
+      @norm : GroupNorm
+      @query : ConvLayer
+      @key : ConvLayer
+      @value : ConvLayer
+      @projection : ConvLayer
+      getter channels : Int32
+
+      def initialize(checkpoint : DecoderCheckpoint, prefix : String)
+        @norm = GroupNorm.new(checkpoint, "#{prefix}.group_norm")
+        @channels = @norm.channels
+        @query = ConvLayer.new(checkpoint, "#{prefix}.to_q", linear_1x1: true)
+        @key = ConvLayer.new(checkpoint, "#{prefix}.to_k", linear_1x1: true)
+        @value = ConvLayer.new(checkpoint, "#{prefix}.to_v", linear_1x1: true)
+        @projection = ConvLayer.new(checkpoint, "#{prefix}.to_out.0", linear_1x1: true)
+        unless {@query, @key, @value, @projection}.all? { |layer| layer.input_channels == @channels && layer.output_channels == @channels }
+          raise ArgumentError.new("Inconsistent Ideogram VAE attention shapes for #{prefix}")
+        end
+      end
+
+      def forward(input : ML::Tensor) : ML::Tensor
+        raise ArgumentError.new("Invalid Ideogram VAE attention input") unless input.shape[3] == @channels
+        height = input.shape[1]
+        width = input.shape[2]
+        sequence = height * width
+        normalized = @norm.forward(input)
+        query = @query.forward(normalized).reshape(1, sequence, @channels)
+        key = @key.forward(normalized).reshape(1, sequence, @channels)
+        value = @value.forward(normalized).reshape(1, sequence, @channels)
+        attended = ML::Tensor.new(1, sequence, @channels, device: ML::Tensor::Device::GPU)
+        ML::NN::GPUOps.fused_attention_tiled(query, key, value, attended, (1.0_f32 / Math.sqrt(@channels.to_f32)).to_f32)
+        Kernels.round_bf16(attended)
+        projected = @projection.forward(attended.reshape(1, height, width, @channels))
+        Kernels.add_residual(input, projected)
+      end
+    end
+
+    # Native Flux2-style VAE decoder for a single 512x512 text-to-image latent.
+    # It loads only decoder tensors from the official BF16 safetensors snapshot.
+    class Decoder
+      @post_quant : ConvLayer
+      @conv_in : ConvLayer
+      @mid_first : ResidualBlock
+      @mid_attention : AttentionBlock
+      @mid_second : ResidualBlock
+      @up_blocks : Array(Array(ResidualBlock))
+      @up_convolutions : Hash(Int32, ConvLayer)
+      @norm_out : GroupNorm
+      @conv_out : ConvLayer
+
+      def self.available? : Bool
+        ML::Metal::Device.available?
+      end
+
+      def initialize(model_dir : String)
+        raise "Ideogram VAE decoder requires Apple Silicon Metal" unless self.class.available?
+        checkpoint_path = File.join(model_dir, "vae", "diffusion_pytorch_model.safetensors")
+        raise ArgumentError.new("Missing Ideogram VAE checkpoint #{checkpoint_path}") unless File.file?(checkpoint_path)
+        checkpoint = DecoderCheckpoint.new(checkpoint_path)
+        begin
+          @post_quant = ConvLayer.new(checkpoint, "post_quant_conv")
+          @conv_in = ConvLayer.new(checkpoint, "decoder.conv_in")
+          @mid_first = ResidualBlock.new(checkpoint, "decoder.mid_block.resnets.0")
+          @mid_attention = AttentionBlock.new(checkpoint, "decoder.mid_block.attentions.0")
+          @mid_second = ResidualBlock.new(checkpoint, "decoder.mid_block.resnets.1")
+          @up_blocks = Array(Array(ResidualBlock)).new(4) { [] of ResidualBlock }
+          @up_convolutions = {} of Int32 => ConvLayer
+          4.times do |level|
+            upstream_index = 3 - level
+            3.times do |block|
+              prefix = "decoder.up_blocks.#{upstream_index}.resnets.#{block}"
+              @up_blocks[level] << ResidualBlock.new(checkpoint, prefix)
+            end
+            if level > 0
+              prefix = "decoder.up_blocks.#{upstream_index}.upsamplers.0.conv"
+              @up_convolutions[level] = ConvLayer.new(checkpoint, prefix)
+            end
+          end
+          @norm_out = GroupNorm.new(checkpoint, "decoder.conv_norm_out")
+          @conv_out = ConvLayer.new(checkpoint, "decoder.conv_out")
+        ensure
+          checkpoint.close
+        end
+        unless @post_quant.input_channels == LATENT_CHANNELS && @post_quant.output_channels == LATENT_CHANNELS &&
+               @conv_in.input_channels == LATENT_CHANNELS && @mid_attention.channels == 512 &&
+               @norm_out.channels == 128 && @conv_out.output_channels == OUTPUT_CHANNELS
+          raise ArgumentError.new("Official Ideogram VAE decoder tensor geometry did not match the pinned config")
+        end
+      end
+
+      def decode_rgb_f32(token_major_latents : Array(Float32)) : Array(Float32)
+        unpacked = Latent.unpack(token_major_latents)
+        activation = ML::Tensor.from_array(unpacked, ML::Shape.new(1, TOKEN_GRID * PATCH_SIZE, TOKEN_GRID * PATCH_SIZE, LATENT_CHANNELS)).to_gpu
+        activation = @post_quant.forward(activation)
+        activation = @conv_in.forward(activation)
+        activation = @mid_first.forward(activation)
+        activation = @mid_attention.forward(activation)
+        activation = @mid_second.forward(activation)
+        assert_shape!(activation, 64, 64, 512, "middle block")
+
+        expected_channels = {128, 256, 512, 512}
+        3.downto(0) do |level|
+          @up_blocks[level].each do |block|
+            activation = block.forward(activation)
+          end
+          expected_height = 64 << (3 - level)
+          assert_shape!(activation, expected_height, expected_height, expected_channels[level], "up block #{3 - level}")
+          if level > 0
+            height = activation.shape[1]
+            width = activation.shape[2]
+            channels = activation.shape[3]
+            upsampled = ML::Tensor.new(1, height * 2, width * 2, channels, device: ML::Tensor::Device::GPU)
+            ML::NN::GPUOps.upsample_nearest_2x(activation, upsampled)
+            activation = @up_convolutions[level].forward(upsampled)
+          end
+        end
+
+        activation = @norm_out.forward(activation)
+        Kernels.silu(activation)
+        activation = @conv_out.forward(activation)
+        assert_shape!(activation, OUTPUT_HEIGHT, OUTPUT_WIDTH, OUTPUT_CHANNELS, "output")
+        activation.to_cpu!
+        activation.cpu_data.not_nil!.dup
+      end
+
+      def decode(token_major_latents : Array(Float32)) : Array(UInt8)
+        Pixels.rgb8(decode_rgb_f32(token_major_latents))
+      end
+
+      private def assert_shape!(tensor : ML::Tensor, height : Int32, width : Int32, channels : Int32, stage : String) : Nil
+        unless tensor.shape[0] == 1 && tensor.shape[1] == height && tensor.shape[2] == width && tensor.shape[3] == channels
+          raise "Ideogram VAE #{stage} produced unexpected geometry #{tensor.shape}; expected [1,#{height},#{width},#{channels}]"
+        end
+      end
+
+      def decode_to_ppm(token_major_latents : Array(Float32), output_path : String) : Nil
+        Pixels.write_ppm(output_path, decode(token_major_latents))
+      end
+    end
+  {% end %}
+end
