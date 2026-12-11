@@ -80,7 +80,12 @@ class WarmupProfileTest(unittest.TestCase):
             "metrics": {"prefill_ms": 10.0},
         }
         self.profile = {
-            "prefill": {"wall_ms": 30.0, "gpu_ms": 24.0, "gpu_busy_pct": 80.0},
+            "prefill": {
+                "wall_ms": 30.0, "gpu_ms": 24.0, "gpu_busy_pct": 80.0,
+                "ple_read_ms": 2.0, "command_encode_ms": 3.0,
+                "gpu_start_wait_ms": 5.0, "first_gpu_start_wait_ms": 4.0,
+                "first_commit_ms": 1.0,
+            },
         }
         self.warmup = {
             **self.sample, "metrics": {"prefill_ms": 30.0}, "warmup_profile": self.profile,

@@ -84,10 +84,25 @@ Stage times can overlap and should be read separately from the phase total.
 If a timestamp is missing, the affected GPU totals are omitted and the
 affected stage reports its untimed command count.
 
-This is temporal command coverage. It cannot measure GPU core occupancy or
-attribute time to individual kernels inside a command buffer. The uncovered
-interval can include CPU work, submission latency, and first-use mapping.
-Compare warmup profiles as diagnostics and use the clean samples for PP/TG.
+Warmup phases also report these intervals in milliseconds.
+
+- `ple_read_ms` is the union of Qwen4's host PLE gather intervals, including
+  row lookup and copies. The direct mmap path reads and dequantizes in one
+  pass, so the interval includes both. Inkling does not use PLE.
+- `command_encode_ms` covers the lifetime of host compute and blit encoders,
+  including pipeline lookup or compilation inside those intervals.
+- `gpu_start_wait_ms` sums the time from entering Metal's `commit` to GPU
+  execution start for each command. `first_gpu_start_wait_ms` reports the
+  same interval for the first command submitted in the phase.
+  `first_commit_ms` is the time spent inside that command's `commit`.
+  GPU execution can start before `commit` returns. Start waits require valid
+  Metal timestamps. Small negative values can reflect timestamp uncertainty.
+
+These intervals can overlap each other and GPU execution. They do not add up
+to `uncovered_ms`, and a long submit-to-start interval alone cannot identify
+first-use mapping as its cause. GPU coverage measures command execution time
+without measuring core occupancy or individual kernels. Use warmup to
+diagnose delays and the clean samples to compare PP/TG.
 
 ## Compare
 
