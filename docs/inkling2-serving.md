@@ -1,5 +1,8 @@
 # Inkling 2 Mini serving
 
+See the [Apple Silicon benchmark results](text-inference-benchmarks.md) for
+Inkling 2 Mini prefill and generation throughput.
+
 ## Quick start
 
 Build the server with the path to a local Inkling 2 Mini IQ4_NL GGUF.

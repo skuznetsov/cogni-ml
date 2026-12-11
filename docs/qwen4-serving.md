@@ -1,5 +1,8 @@
 # Qwen4-35B-A3B serving
 
+See the [Apple Silicon benchmark results](text-inference-benchmarks.md) for
+Qwen4 prefill and generation throughput.
+
 ## Quick start
 
 Build from source on Apple Silicon with Crystal and Apple's command line
@@ -18,6 +21,8 @@ The default address is `127.0.0.1:8081`, the model ID is `qwen4-35b-a3b`,
 and the context is 8,192 tokens including the answer. Use `--host`,
 `--port`, `--model-id`, and `--context` to override these values.
 The server uses FP16 keys and values when configured for more than 2,056 tokens.
+Resident serving uses a 512-token prefill batch. Windowed serving uses
+128-token batches. The standalone benchmark also exercises W2048.
 Resident Metal weights are the default. Use `--windowed-weights` to lower
 the resident weight footprint, or add `--mtp` to resident mode to enable
 native speculative greedy decoding. The first inference can take longer while

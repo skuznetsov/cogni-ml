@@ -3,7 +3,8 @@
 Run the same Release build, GGUF files, and workloads on each Mac. The runner
 uses the native Metal decoders. It collects passive Metal command timings on
 warmup and runs a separate Qwen4 kernel replay. The measured passes use
-monotonic wall time with GPU timing and Metal validation disabled.
+monotonic wall time with GPU timing and Metal validation disabled. See the
+[published results](text-inference-benchmarks.md) for measured medians and maxima.
 
 ## Run
 

@@ -5,7 +5,7 @@ Cogni-ML is a Crystal machine learning library with native Apple Silicon GPU acc
 - Start with the [Crystal usage guide](docs/USAGE.md) and [class and import reference](docs/API.md).
 - Run [Inkling 2 Mini](docs/inkling2-serving.md) or [Qwen4-35B-A3B](docs/qwen4-serving.md) through an OpenAI-compatible HTTP and SSE server.
 - Load additional GGUF models with the [llama.cpp bindings](docs/LLM.md).
-- Find release changes, migration examples, and the full model inventory in the [v0.41.0 release notes](docs/releases/v0.41.0.md).
+- See [v0.42.0 release notes](docs/releases/v0.42.0.md) and [Apple Silicon inference results](docs/text-inference-benchmarks.md). The [v0.41.0 release notes](docs/releases/v0.41.0.md) include the model inventory and migration examples.
 
 ## Highlights
 
@@ -1458,7 +1458,7 @@ video model components with their associated examples. [Model additions since v0
 dependencies:
   cogni-ml:
     github: skuznetsov/cogni-ml
-    version: ~> 0.41.0
+    version: ~> 0.42.0
 ```
 
 ## Build And Test
