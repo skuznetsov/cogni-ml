@@ -7,8 +7,14 @@ module ML::GGUF
     BF16
     F16
     F32
+    F8_E4M3
+    U8
 
-    def self.parse(value : String) : SafeTensorDType
+    def self.parse(value : String, *, allow_packed : Bool = false) : SafeTensorDType
+      if allow_packed
+        return F8_E4M3 if value == "F8_E4M3"
+        return U8 if value == "U8"
+      end
       case value
       when "BF16" then BF16
       when "F16"  then F16
@@ -20,8 +26,9 @@ module ML::GGUF
 
     def bytes_per_element : Int32
       case self
-      in .bf16?, .f16? then 2
-      in .f32?         then 4
+      in .bf16?, .f16?    then 2
+      in .f32?            then 4
+      in .f8_e4_m3?, .u8? then 1
       end
     end
   end
@@ -114,6 +121,8 @@ module ML::GGUF
         Array(Float32).new(info.n_elements.to_i32) do |i|
           IO::ByteFormat::LittleEndian.decode(Float32, raw[i * 4, 4])
         end
+      in .f8_e4_m3?, .u8?
+        raise ArgumentError.new("Packed safetensors weights require a format-specific decoder")
       end
     end
 

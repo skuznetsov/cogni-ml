@@ -801,6 +801,8 @@ module ML::Video::HyNomasQ4Cache
       in .f32?  then "F32"
       in .bf16? then "BF16"
       in .f16?  then "F16"
+      in .f8_e4_m3?, .u8?
+        raise ArgumentError.new("Hy-Nomas Q4 source dtype must be a dense floating-point tensor")
       end
     end
 

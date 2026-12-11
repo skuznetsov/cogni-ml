@@ -1,0 +1,74 @@
+{% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+  require "../../qwen4/metal/expert_projection"
+
+  module ML::Ideogram46::Metal
+    # The input contains BF16-valued activations in FP32 storage. The BF16
+    # output option casts the accumulator as it is written by the projection.
+    module QuantizedProjection
+      alias View = ML::GGUF::Qwen4::Metal::ExpertProjection::View
+
+      private SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/ideogram46/quantized_projection.metal") }}
+      private TILE           = 32
+      private TOKEN_TILE     = 64
+      private NF4_BLOCK_SIZE = 64
+
+      def self.encode_fp8(encoder : ML::Metal::ComputeEncoder, weights : View, scales : View,
+                          input : View, output : View, in_dim : Int32, out_dim : Int32, tokens : Int32,
+                          *, bf16_output : Bool = false) : Nil
+        encode(encoder, weights, scales, input, output, in_dim, out_dim, tokens, nil, bf16_output)
+      end
+
+      def self.encode_nf4(encoder : ML::Metal::ComputeEncoder, weights : View, scales : View, codebook : View,
+                          input : View, output : View, in_dim : Int32, out_dim : Int32, tokens : Int32,
+                          *, bf16_output : Bool = false) : Nil
+        encode(encoder, weights, scales, input, output, in_dim, out_dim, tokens, codebook, bf16_output)
+      end
+
+      private def self.encode(encoder : ML::Metal::ComputeEncoder, weights : View, scales : View,
+                              input : View, output : View, in_dim : Int32, out_dim : Int32, tokens : Int32,
+                              codebook : View?, bf16_output : Bool) : Nil
+        alignment = codebook ? NF4_BLOCK_SIZE : TILE
+        unless in_dim > 0 && in_dim % alignment == 0 && out_dim > 0 && tokens > 0
+          raise ArgumentError.new("Invalid Ideogram quantized projection dimensions")
+        end
+        elements = in_dim.to_i64 * out_dim
+        weight_bytes = codebook ? elements // 2 : elements
+        scale_elements = codebook ? elements // NF4_BLOCK_SIZE : out_dim.to_i64
+        scale_bytes = scale_elements * sizeof(Float32)
+        codebook_bytes = 16_i64 * sizeof(Float32)
+        input_bytes = in_dim.to_i64 * tokens * sizeof(Float32)
+        output_bytes = out_dim.to_i64 * tokens * (bf16_output ? sizeof(UInt16) : sizeof(Float32))
+        weights.validate!(weight_bytes, "Ideogram quantized weights")
+        scales.validate!(scale_bytes, "Ideogram quantized scales")
+        input.validate!(input_bytes, "Ideogram projection input")
+        output.validate!(output_bytes, "Ideogram projection output")
+        codebook.try &.validate!(codebook_bytes, "Ideogram NF4 codebook")
+        if output.overlaps?(output_bytes, weights, weight_bytes) ||
+           output.overlaps?(output_bytes, scales, scale_bytes) ||
+           output.overlaps?(output_bytes, input, input_bytes) ||
+           (codebook && output.overlaps?(output_bytes, codebook, codebook_bytes))
+          raise ArgumentError.new("Ideogram quantized projection output overlaps a read view")
+        end
+
+        kernel = codebook ? "ideogram46_nf4_projection" : "ideogram46_fp8_projection"
+        kernel += "_bf16" if bf16_output
+        pipeline = ML::Metal::PipelineCache.get_or_compile(kernel, SOURCE)
+        unless pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= 128
+          raise "Unsupported Metal SIMD layout for Ideogram quantized projection"
+        end
+        encoder.set_pipeline(pipeline)
+        encoder.set_buffer(weights.buffer, 0, offset: weights.offset, length: weight_bytes)
+        encoder.set_buffer(scales.buffer, 1, offset: scales.offset, length: scale_bytes)
+        encoder.set_buffer(input.buffer, 2, offset: input.offset, length: input_bytes)
+        encoder.set_buffer(output.buffer, 3, ML::Metal::BufferAccess::Write, offset: output.offset, length: output_bytes)
+        encoder.set_value(in_dim.to_u32, 4)
+        encoder.set_value(out_dim.to_u32, 5)
+        encoder.set_value(tokens.to_u32, 6)
+        if codebook
+          encoder.set_buffer(codebook.buffer, 7, offset: codebook.offset, length: codebook_bytes)
+        end
+        encoder.dispatch_threadgroups({(out_dim - 1) // TILE + 1, (tokens - 1) // TOKEN_TILE + 1, 1}, {128, 1, 1})
+      end
+    end
+  end
+{% end %}

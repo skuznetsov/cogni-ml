@@ -27,7 +27,7 @@ module ML::Video
     @initial_info : File::Info
     @closed = false
 
-    def initialize(@path : String, *, expected_info : File::Info? = nil)
+    def initialize(@path : String, *, expected_info : File::Info? = nil, @allow_packed : Bool = false)
       @io = File.open(path, "rb")
       @initial_info = @io.info
       begin
@@ -117,7 +117,7 @@ module ML::Video
           raise ArgumentError.new("Duplicate checkpoint tensor field") unless fields.add?(key)
           case key
           when "dtype"
-            dtype = ML::GGUF::SafeTensorDType.parse(pull.read_string)
+            dtype = ML::GGUF::SafeTensorDType.parse(pull.read_string, allow_packed: @allow_packed)
           when "shape"
             pull.read_array do
               raise ArgumentError.new("Excessive checkpoint tensor rank") if shape.size >= 16
@@ -367,6 +367,8 @@ module ML::Video
                 in .f32?  then 0_u32
                 in .bf16? then 1_u32
                 in .f16?  then 2_u32
+                in .f8_e4_m3?, .u8?
+                  raise ArgumentError.new("Video weight decoding requires a dense floating-point tensor")
                 end
           encoder.set_pipeline(@pipeline.not_nil!)
           encoder.set_buffer(raw, 0, offset: entry.raw_offset)
