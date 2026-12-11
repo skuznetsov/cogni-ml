@@ -47,7 +47,9 @@ kernel void ideogram46_norm(
         const float weight = as_type<float>(uint(gamma[col]) << 16);
         const float normalized = ideogram46_bf16((x * inverse_rms) * weight);
         const float mod = ideogram46_bf16(modulation[col]);
-        const float multiplier = ideogram46_bf16(Residual ? tanh(mod) : 1.0f + mod);
+        // Metal fast tanh can overflow for large finite gates. Outside this
+        // interval the correctly rounded BF16 tanh is already exactly ±1.
+        const float multiplier = ideogram46_bf16(Residual ? tanh(clamp(mod, -8.0f, 8.0f)) : 1.0f + mod);
         const float scaled = ideogram46_bf16(normalized * multiplier);
         output[index] = Residual ? ideogram46_bf16(residual[index] + scaled) : scaled;
     }

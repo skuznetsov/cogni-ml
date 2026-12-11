@@ -20,6 +20,9 @@ require "../src/ml/models/ideogram46/metal/block_ops"
       rows = Array.new(count) { |i| ((i * 7 % 29) - 14).to_f32 / 19 }
       gamma = Array.new(dim) { |i| bf16_value(0.3_f32 + (i % 7).to_f32 / 9) }
       modulation = Array.new(dim) { |i| ((i % 17) - 8).to_f32 / 13 }
+      modulation[0] = 128.0_f32
+      modulation[1] = -128.0_f32
+      modulation[2] = 54.25_f32
       state = Array.new(count) { |i| bf16_value(((i * 5 % 31) - 15).to_f32 / 9) }
       buffers = [] of ML::MetalBuffer
       ML::Metal::Device.init!
