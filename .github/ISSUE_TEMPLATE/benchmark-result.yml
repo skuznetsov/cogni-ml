@@ -1,0 +1,28 @@
+name: Apple Silicon benchmark result
+description: Share a Qwen4 or Inkling 2 Mini benchmark from your Mac.
+title: "[Benchmark] "
+body:
+  - type: dropdown
+    id: model
+    attributes:
+      label: Model
+      options:
+        - Qwen4-35B-A3B
+        - Inkling 2 Mini
+    validations:
+      required: true
+  - type: input
+    id: chip
+    attributes:
+      label: Apple chip
+      placeholder: Apple M5 Max
+    validations:
+      required: true
+  - type: upload
+    id: report
+    attributes:
+      label: Full benchmark JSON
+      description: Upload the complete JSON file written by the benchmark's --output option.
+    validations:
+      required: true
+      accept: ".json"

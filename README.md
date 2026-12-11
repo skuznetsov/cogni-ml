@@ -1113,6 +1113,8 @@ crystal build -Dcpu_only your_app.cr
 
 Run the same Qwen4 or Inkling 2 Mini workloads on multiple Macs and compare
 matched JSON reports. See the [Apple Silicon benchmark guide](docs/macos-benchmark.md).
+Share your model, Apple chip, and full JSON through the
+[benchmark results form on GitHub Issues](https://github.com/skuznetsov/cogni-ml/issues/new?template=benchmark-result.yml).
 
 ### Benchmark Against llama.cpp
 

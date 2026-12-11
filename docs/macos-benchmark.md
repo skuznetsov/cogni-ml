@@ -40,6 +40,12 @@ Samples run serially, alternating the order of the cases each pass.
 Use `--repeats 1` on both machines for a quick checkout test. Use the default
 for comparison and inspect the min/max spread alongside the median.
 
+## Share your results
+
+Select the model, enter your Apple chip, and upload the complete JSON file
+written by `--output`.
+[Submit a benchmark result on GitHub Issues](https://github.com/skuznetsov/cogni-ml/issues/new?template=benchmark-result.yml).
+
 ## Workloads and metrics
 
 | Case | Prompt tokens | Generated tokens | What it measures |
