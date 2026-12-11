@@ -237,29 +237,43 @@ private def run_narrow_grid(backbone, ple, repeats)
   }
   tests = ENV.fetch("NARROW_GRID_VARIANTS", "aa,mhc,moe,both,both64").split(',')
   outputs = ENV.fetch("NARROW_GRID_OUTPUTS", "128").to_i
+  started = Time.instant
+  progress = ->(message : String) do
+    elapsed = (Time.instant - started).total_seconds.round(2)
+    STDERR.puts "narrow-grid pid=#{Process.pid} +#{elapsed}s #{message}"
+    STDERR.flush
+  end
+  progress.call("opening checkpoint shards")
   QwenCheckpoint.open(backbone, ple) do |checkpoint|
+    progress.call("loading tokenizer")
     tokenizer = ML::GGUF::Qwen35Tokenizer.from_gguf(checkpoint.backbone, backbone)
     output_rows = checkpoint.backbone.tensor("output.weight").not_nil!.dims[1].to_i32
+    progress.call("mapping backbone weights")
     weights = ML::GGUF::Qwen4::Metal::MappedWeights.new(checkpoint.backbone, 8192, output_rows,
       resident: true, fast_prefill: true)
     begin
       fixtures_to_run.each do |fixture|
+        progress.call("tokenizing #{fixture}")
         prompt = tokenizer.encode(fixtures[fixture]).first(fixture == "prose" ? 96 : 1536)
         reference : Array(Int32)? = nil
         run = ->(variant : String, mode : String, pair : Int32) do
+          sample = "#{fixture} #{mode} #{variant} pair=#{pair}"
           mix, scatter, combine = variants[variant]
           ML::GGUF::Qwen4::Metal::Mhc.narrow_mix_threads = mix
           ML::GGUF::Qwen4::Metal::Mhc.narrow_combine_threads = scatter
           ML::GGUF::Qwen4::Metal::Moe.narrow_combine_threads = combine
           ML::GGUF::Qwen4::Metal::Moe.narrow_fixed_route = variant == "route"
           mtp = mode == "mtp"
+          progress.call("#{sample}: allocating decoder")
           decoder = QwenDecoder.new(checkpoint, prompt.size + outputs, resident_weights: true,
             metal_graph: true, prefill_batch: 1536, fast_prefill: true, kv_f16: true, mtp: mtp, benchmark_weights: weights)
           begin
             ids = Array(Int32).new(outputs)
+            progress.call("#{sample}: prefill (#{prompt.size} input tokens)")
             first = Time.instant
             last = first
             emit = ->(id : Int32) do
+              progress.call("#{sample}: first token received") if pair < 0 && ids.empty?
               last = Time.instant
               first = last if ids.empty?
               ids << id
@@ -285,6 +299,7 @@ private def run_narrow_grid(backbone, ple, repeats)
           ensure
             decoder.close
           end
+          progress.call("#{sample}: completed #{outputs} tokens")
         end
         run.call("base", "greedy", -1)
         run.call("base", "mtp", -1)
@@ -302,6 +317,7 @@ private def run_narrow_grid(backbone, ple, repeats)
       weights.close
     end
   end
+  progress.call("finished")
 end
 
 private def run_inkling(model, repeats)
