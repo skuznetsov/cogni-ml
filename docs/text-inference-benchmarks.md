@@ -8,27 +8,47 @@ inference. The HTTP guides list the server defaults.
 
 ## Matched macOS suite
 
-The Macs ran on AC power with 64 GiB of unified memory. Each row contains
-three measured samples. Qwen4-35B-A3B used the same UD-IQ4_XS GGUF shards and
-FP16 KV on both chips, from revision `7ced5c8060c2`. Inkling 2 Mini used IQ4_NL,
-FP32 KV and fixed three-pass inference from revision `c9208bf35b6a`.
+The Macs ran on AC power with 64 GiB of unified memory. Each cell summarizes
+three measured samples. Suffix PP appends 2,048 tokens after a resident
+2,048-token prefix and includes attention over that prefix. TG measures from
+the first output token to the last of 128 generated tokens. The code prompt
+has 1,536 tokens and the prose prompt has 96. Greedy processes one token per
+step.
 
-| Model | Chip | Warm suffix PP, W2048 | Code greedy TG | Prose greedy TG | Code MTP TG | Prose MTP TG |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B | M2 Max, 38 GPU cores | 827.07 / 827.78 | 60.09 / 60.10 | 62.35 / 63.44 | 83.24 / 83.76 | 73.92 / 74.45 |
-| Qwen4-35B-A3B | M5 Max, 40 GPU cores | 1,515.25 / 1,519.68 | 101.27 / 101.87 | 104.24 / 104.41 | 150.02 / 150.32 | 126.07 / 126.11 |
-| Inkling 2 Mini | M2 Max, 38 GPU cores | 619.66 / 626.03 | 33.51 / 33.83 | 35.91 / 36.00 | — | — |
+### Qwen4-35B-A3B on M2 Max and M5 Max
 
-The PP case appends 2,048 tokens after a resident 2,048-token prefix. It includes
-the cost of attention over the prefix. TG cases generate 128 tokens after a
-1,536-token code prompt or a 96-token prose prompt. Greedy processes one
-token per step. Qwen4 MTP verifies two rows per round and produced the same
-token IDs as greedy on each chip for both fixtures. Code IDs also match across
-the two chips. Prose IDs differ across chips, so the prose rows describe
-the resulting workloads on each chip. TG measures from the first
-output to the last. The separate steady metric starts at the second output
-and peaked at 158.25 tok/s for Qwen4 MTP code on M5 Max. No Inkling 2 Mini
-M5 Max results are included in this series.
+Both chips used the same UD-IQ4_XS GGUF shards and FP16 KV at revision
+`7ced5c8060c2`.
+
+| Chip | Warm suffix PP, W2048 | Code greedy TG | Prose greedy TG | Code MTP TG | Prose MTP TG |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| M2 Max, 38 GPU cores | 827.07 / 827.78 | 60.09 / 60.10 | 62.35 / 63.44 | 83.24 / 83.76 | 73.92 / 74.45 |
+| M5 Max, 40 GPU cores | 1,515.25 / 1,519.68 | 101.27 / 101.87 | 104.24 / 104.41 | 150.02 / 150.32 | 126.07 / 126.11 |
+
+MTP verifies two rows per round and produced the same token IDs as greedy on
+each chip for both fixtures. Code output IDs also match across chips. Prose
+output IDs differ across chips. The separate steady TG metric starts at the
+second output token and peaked at 158.25 tok/s for MTP code on M5 Max.
+
+### Inkling 2 Mini on M2 Max and M5 Max
+
+Both chips ran `v0.42.0` (`22c9e779`) with matching IQ4_NL GGUF SHA-256,
+FP32 KV and fixed three-pass inference. The M2 Max build used Crystal 1.22.3
+and the M5 Max build used Crystal 1.22.2.
+
+| Chip | Fresh PP, W2048 | 8K PP, W2048 | Warm suffix PP, W2048 | Code greedy TG | Prose greedy TG |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| M2 Max, 38 GPU cores | 706.84 / 708.35 | 661.94 / 662.08 | 671.11 / 671.15 | 33.96 / 34.00 | 36.36 / 36.42 |
+| M5 Max, 40 GPU cores | 1,081.51 / 1,083.26 | 1,014.54 / 1,032.31 | 1,026.80 / 1,045.39 | 52.51 / 52.70 | 57.14 / 57.16 |
+
+Fresh PP starts from an empty context, and the 8K result covers all 8,192
+prompt tokens in four W2048 blocks. Two of the three fresh W2048 samples on
+M5 Max exceeded 1,000 tok/s. The third measured 906.92 tok/s.
+
+The prompt ID digests matched in every case, and all 128 code output IDs
+matched across chips. The prose output ID digests differed, so the prose TG
+cells describe the continuation generated on each chip. The strict comparator
+rejects that case.
 
 [Reproduce the suite and compare JSON reports](macos-benchmark.md).
 
@@ -110,10 +130,9 @@ processing throughput.
 | oMLX 0.8.6rc1 at `8afab1cf` | oQ4e-mtp | 623.80 / 643.10 | 53.68 / 54.47 | 596.30 | 47.43 |
 | Locals at `560f452` | MLX research checkpoint | 532.13 / 539.76 | 29.23 / 29.27 | 370.75 | 26.47 |
 
-The release-line Inkling suite also measured a fresh W2048 run at
-637.98 / 640.36 tok/s. In the external panel, Cogni-ML used W2048 prefill
-and FP16 KV. llama.cpp used batch and microbatch sizes of
-2,048 with Flash Attention disabled. The GGUF comparisons use a shared
+In the external panel, Cogni-ML used W2048 prefill and FP16 KV. llama.cpp
+used batch and microbatch sizes of 2,048 with Flash Attention disabled.
+The GGUF comparisons use a shared
 continuation fixture for decode. oMLX used MLX 0.32.5 and generated its own
 continuation. oMLX and Locals are comparisons with their respective checkpoint
 and execution stack.
