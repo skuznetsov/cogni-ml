@@ -3,7 +3,7 @@
 Cogni-ML is a Crystal machine learning library with native Apple Silicon GPU acceleration. It provides tensors, autograd, neural network layers, optimizers, model readers, and inference engines you can embed or run locally.
 
 - Start with the [Crystal usage guide](docs/USAGE.md) and [class and import reference](docs/API.md).
-- Run Inkling 2 Mini with the [OpenAI-compatible HTTP and SSE server](docs/inkling2-serving.md) or [native Crystal API](docs/inkling2-inference.md).
+- Run [Inkling 2 Mini](docs/inkling2-serving.md) or [Qwen4-35B-A3B](docs/qwen4-serving.md) through an OpenAI-compatible HTTP and SSE server.
 - Load additional GGUF models with the [llama.cpp bindings](docs/LLM.md).
 - Find release changes, migration examples, and the full model inventory in the [v0.41.0 release notes](docs/releases/v0.41.0.md).
 
@@ -69,6 +69,20 @@ The serving guide covers the OpenAI Python client, SSE, native tool calls,
 authentication, and reusing a QBit P4 snapshot. The native engine guide covers
 the generation CLI, the CPU fallback, and the variable-loop research checkpoint.
 [Serving guide](docs/inkling2-serving.md) · [Inference guide](docs/inkling2-inference.md)
+
+## Qwen4
+
+On Apple Silicon, build the Qwen4 server and pass both UD-IQ4_XS GGUF shards.
+It listens on `127.0.0.1:8081` and exposes model ID `qwen4-35b-a3b`.
+
+```sh
+make build/qwen4_serve
+./build/qwen4_serve \
+  --model ./Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --ple ./Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf
+```
+
+[Serving guide with curl and OpenAI SDK examples](docs/qwen4-serving.md) · [Native inference and benchmarks](docs/qwen4-prototype.md)
 
 ## Gemma 4 energy profiles
 

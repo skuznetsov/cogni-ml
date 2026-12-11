@@ -141,6 +141,16 @@ module ML::GGUF
       !@token_to_id.empty? && !@bpe_ranks.empty?
     end
 
+    # Encode user data without recognizing embedded control tokens or adding BOS.
+    def encode_ordinary(text : String) : Array(Int32)
+      ids = [] of Int32
+      encode_native_text(text, ids)
+      if ids.any? { |id| (@token_types[id]? || 0).in?(2..4) }
+        raise ArgumentError.new("Ordinary text encoded to a special token")
+      end
+      ids
+    end
+
     private QWEN35_PRETOKENIZER = /(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+/
 
     private def encode_native(text : String) : Array(Int32)

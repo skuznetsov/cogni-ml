@@ -61,11 +61,13 @@ require "./mtp/auto_policy"
       @ple : Mixing::PleTransform? = nil
       @graph : Graph? = nil
       @draft : Mtp::DraftGraph? = nil
+      @metal_configs : Array(Graph::Config)? = nil
+      @closed = false
       @norms = {} of String => Mixing::Streams
 
       def initialize(@checkpoint : Checkpoint, @context : Int32, *, @resident_weights : Bool = false,
-                     metal_graph : Bool = false, staging_pread : Bool = false, @prefill_batch : Int32 = 1,
-                     mtp : Bool = false, @fast_prefill : Bool = false, @kv_f16 : Bool = false,
+                     metal_graph : Bool = false, @staging_pread : Bool = false, @prefill_batch : Int32 = 1,
+                     @mtp : Bool = false, @fast_prefill : Bool = false, @kv_f16 : Bool = false,
                      cache_dense_weights : Bool = false)
         raise ArgumentError.new("Qwen4 context must be 1..#{MAX_CONTEXT}") unless @context.in?(1..MAX_CONTEXT)
 
@@ -147,16 +149,8 @@ require "./mtp/auto_policy"
           cache_dense_weights: cache_dense_weights)
         begin
           if metal_graph
-            @graph = Graph.new(weights, configs, @context, @hidden, @streams, @rank, @eps, @vocab_size,
-              @ple_layer, @ple_elements, positive(gguf, "ple.conv_kernel"), positive(gguf, "ple.ngram_size"),
-              resident: resident_weights, staging_pread: staging_pread, prefill_batch: @prefill_batch, mtp: mtp, fast_prefill: @fast_prefill, kv_f16: kv_f16,
-              batched_sparse: @context > SHORT_CONTEXT_LIMIT)
-            if mtp
-              long_context = @context > SHORT_CONTEXT_LIMIT
-              @draft = Mtp::DraftGraph.new(weights, @context,
-                prefill_batch: Math.min(@prefill_batch, MAX_MTP_PREFILL_BATCH),
-                kv_f16: kv_f16 && long_context, batched_sparse: long_context)
-            end
+            @metal_configs = configs
+            build_metal_graph(weights, configs)
           else
             configs.each do |config|
               @layers << case config
@@ -176,9 +170,46 @@ require "./mtp/auto_policy"
       end
 
       def close : Nil
+        return if @closed
+        @closed = true
         @draft.try &.close
         @graph.try &.close
         @weights.close
+      end
+
+      # Discard all request-local state while keeping the immutable GGUF mapping
+      # and its Metal views. The caller must serialize requests on this decoder.
+      def restart_metal_session : Nil
+        raise IO::Error.new("Qwen4 decoder is closed") if @closed
+        configs = @metal_configs || raise ArgumentError.new("Qwen4 session restart requires the Metal graph")
+
+        @failed = true
+        @draft.try &.close
+        @draft = nil
+        @graph.try &.close
+        @graph = nil
+        build_metal_graph(@weights, configs)
+        @position = 0
+        @previous = nil
+        @previous_previous = nil
+        @journal_path = nil
+        @journal_position = 0
+        @mtp_auto_fallback_position = nil
+        @failed = false
+      end
+
+      private def build_metal_graph(weights : MappedWeights, configs : Array(Graph::Config)) : Nil
+        gguf = @checkpoint.backbone
+        long_context = @context > SHORT_CONTEXT_LIMIT
+        @graph = Graph.new(weights, configs, @context, @hidden, @streams, @rank, @eps, @vocab_size,
+          @ple_layer, @ple_elements, positive(gguf, "ple.conv_kernel"), positive(gguf, "ple.ngram_size"),
+          resident: @resident_weights, staging_pread: @staging_pread, prefill_batch: @prefill_batch, mtp: @mtp,
+          fast_prefill: @fast_prefill, kv_f16: @kv_f16, batched_sparse: long_context)
+        if @mtp
+          @draft = Mtp::DraftGraph.new(weights, @context,
+            prefill_batch: Math.min(@prefill_batch, MAX_MTP_PREFILL_BATCH),
+            kv_f16: @kv_f16 && long_context, batched_sparse: long_context)
+        end
       end
 
       def save_session(path : String) : Nil

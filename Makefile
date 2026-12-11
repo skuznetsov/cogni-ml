@@ -1008,6 +1008,12 @@ $(BUILD_DIR)/inkling2_generate $(BUILD_DIR)/inkling2_verify_bench $(BUILD_DIR)/i
 	$(CRYSTAL) build --release $(filter bin/%.cr benchmarks/inkling2/%.cr,$^) -o $@ \
 		--link-flags="-fuse-ld=/usr/bin/ld $(shell pwd)/$(BRIDGE_OBJ) $(LINK_FLAGS)"
 
+$(BUILD_DIR)/qwen4_serve: bin/qwen4_serve.cr $(BRIDGE_OBJ) Makefile \
+		$(shell find src/ml -type f \( -name '*.cr' -o -name '*.metal' \))
+	@test "$(IS_DARWIN)" = Darwin || (echo "qwen4_serve requires Apple Silicon Metal"; exit 1)
+	$(CRYSTAL) build --release $< -o $@ \
+		--link-flags="-fuse-ld=/usr/bin/ld $(abspath $(BRIDGE_OBJ)) $(LINK_FLAGS)"
+
 build: $(BRIDGE_OBJ)
 	$(CRYSTAL) build src/ml.cr \
 		--link-flags="$(shell pwd)/$(BRIDGE_OBJ) $(LINK_FLAGS)"
@@ -1117,6 +1123,7 @@ help:
 	@echo "  spec_cpu  - run specs in CPU-only mode"
 	@echo "  build_cpu - build in CPU-only mode"
 	@echo "  $(BUILD_DIR)/inkling2_serve - build the local Inkling 2 HTTP server"
+	@echo "  $(BUILD_DIR)/qwen4_serve - build the local Qwen4 HTTP server"
 	@echo "  profile_nomic - run native Metal stage profiler for nomic GGUF"
 	@echo "  profile_nomic_layers - run per-layer native Metal profiler for nomic GGUF"
 	@echo "  profile_nomic_vs_llama - compare native Metal embeddings against llama.cpp"

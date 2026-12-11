@@ -9,6 +9,8 @@ The other paths remain limited to 2,056 positions. Use `--prompt-file` for
 prompts that exceed the command-line argument limit. The supported checkpoint is
 [Unsloth UD-IQ4_XS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c/UD-IQ4_XS)
 at revision `85a51187d937d87d799be9a10fa30732ee31432c`.
+For chat, streaming, and OpenAI SDK examples, see the
+[Qwen4 serving guide](qwen4-serving.md).
 
 ## Build and run
 
