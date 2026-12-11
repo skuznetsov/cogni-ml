@@ -989,11 +989,15 @@ $(BUILD_DIR)/hy_nomas_serial_benchmark: examples/hy_nomas_serial_benchmark.cr $(
 
 hy_nomas_serial_benchmark: $(BUILD_DIR)/hy_nomas_serial_benchmark
 
-$(BUILD_DIR)/macos_benchmark: benchmarks/macos/runner.cr benchmarks/macos/warmup_profile.cr $(BRIDGE_OBJ) Makefile \
+$(BUILD_DIR)/macos_benchmark_kernel_counters.o: benchmarks/macos/kernel_counters.mm | $(BUILD_SENTINEL)
+	xcrun clang++ -c $< -o $@ -std=c++17 -fobjc-arc -fPIC
+
+$(BUILD_DIR)/macos_benchmark: benchmarks/macos/runner.cr benchmarks/macos/warmup_profile.cr \
+		benchmarks/macos/kernel_profile.cr $(BRIDGE_OBJ) $(BUILD_DIR)/macos_benchmark_kernel_counters.o Makefile \
 		$(shell find src/ml -type f \( -name '*.cr' -o -name '*.metal' \))
 	@test "$(IS_DARWIN)" = Darwin || (echo "macos_benchmark requires macOS"; exit 1)
 	$(CRYSTAL) build --release -Dmacos_benchmark $< -o $@ \
-		--link-flags="-fuse-ld=/usr/bin/ld $(abspath $(BRIDGE_OBJ)) $(LINK_FLAGS)"
+		--link-flags="-fuse-ld=/usr/bin/ld $(abspath $(BRIDGE_OBJ)) $(abspath $(BUILD_DIR)/macos_benchmark_kernel_counters.o) $(LINK_FLAGS)"
 
 $(BUILD_DIR)/inkling2_generate $(BUILD_DIR)/inkling2_serve: $(BUILD_DIR)/%: bin/%.cr
 $(BUILD_DIR)/inkling2_verify_bench $(BUILD_DIR)/inkling2_depth_bench: $(BUILD_DIR)/%: benchmarks/inkling2/%.cr

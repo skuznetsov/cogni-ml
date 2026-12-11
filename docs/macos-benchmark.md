@@ -2,8 +2,8 @@
 
 Run the same Release build, GGUF files, and workloads on each Mac. The runner
 uses the native Metal decoders. It collects passive Metal command timings on
-warmup only. The measured passes use monotonic wall time with GPU timing and
-Metal validation disabled.
+warmup and runs a separate Qwen4 kernel replay. The measured passes use
+monotonic wall time with GPU timing and Metal validation disabled.
 
 ## Run
 
@@ -103,6 +103,37 @@ to `uncovered_ms`, and a long submit-to-start interval alone cannot identify
 first-use mapping as its cause. GPU coverage measures command execution time
 without measuring core occupancy or individual kernels. Use warmup to
 diagnose delays and the clean samples to compare PP/TG.
+
+### Qwen4 kernel diagnostics
+
+The Qwen4 runner collects a separate replay after the last measured sample.
+It writes three profiles under `kernel_profiles`. Each profile checks its
+output ID against the regular warmup. Placing the replay last also preserves
+the regular warmup's first-use Metal measurements.
+
+| Profile | Capture |
+| --- | --- |
+| `prose-w1` | One greedy target step at position 96 |
+| `prose-w2` | First two-row MTP target verification at position 96, excluding the draft |
+| `pp-w2048` | The 2,048-token code prefill, including the final logits head |
+
+Rows in `kernels` group launches by pipeline and launch geometry. They include
+the grid, threadgroup shape, SIMD width, maximum pipeline threads per
+threadgroup, static and dynamic threadgroup memory, timed launch count, and
+summed GPU milliseconds. An indirect dispatch has a null grid because its
+threadgroup count comes from a GPU buffer. `available_counter_sets` describes
+what the device exposes, and `sampled_counter_sets` describes what the replay
+could collect. Unsupported or missing samples provide no measurement.
+
+Metal devices that support dispatch-boundary sampling keep the original
+encoder structure and insert counter samples around each dispatch. Devices
+with only stage-boundary sampling use a serial, one-dispatch-per-encoder
+replay. The report identifies the sampling method. Compare durations using the
+same method and launch geometry. Instrumentation affects scheduling and
+cache behavior, so these durations are diagnostic. The scored PP/TG samples
+run with the counters disabled. Launch geometry can reveal a small grid or a
+partial SIMD group, while measured occupancy requires appropriate hardware
+counters.
 
 ## Compare
 

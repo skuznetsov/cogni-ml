@@ -6,6 +6,7 @@ require "../../src/ml/models/inkling2/engine"
 require "../../src/ml/models/inkling2/tokenizer"
 require "../../src/ml/metal/process_lease"
 require "./warmup_profile"
+require "./kernel_profile"
 
 alias QwenCheckpoint = ML::GGUF::Qwen4::Checkpoint
 alias QwenDecoder = ML::GGUF::Qwen4::Metal::Decoder
@@ -86,6 +87,7 @@ private def emit_sample(bench : BenchmarkCase, prompt : Array(Int32), warmup : B
     puts(sample.to_json)
   end
   STDOUT.flush
+  ids
 end
 
 private def run_matrix(suite, repeats, tokenizer, &)
@@ -117,6 +119,10 @@ end
 private def run_qwen(backbone, ple, repeats)
   QwenCheckpoint.open(backbone, ple) do |checkpoint|
     tokenizer = ML::GGUF::Qwen35Tokenizer.from_gguf(checkpoint.backbone, backbone)
+    prose = [] of Int32
+    prose_ids = [] of Int32
+    wide = [] of Int32
+    wide_id : Int32? = nil
     run_matrix("qwen4", repeats, tokenizer) do |bench, prompt, warmup|
       mtp = bench.mode == "mtp"
       batch = bench.outputs.zero? ? 2048 : 1536
@@ -125,11 +131,13 @@ private def run_qwen(backbone, ple, repeats)
       begin
         decoder.prefill(prompt.first(bench.prefix)) if bench.prefix > 0
         input = prompt[bench.prefix, bench.inputs]
-        emit_sample(bench, prompt, warmup) do |emit|
+        prefill_logits : Array(Float32)? = nil
+        ids = emit_sample(bench, prompt, warmup) do |emit|
           if mtp
             decoder.generate_mtp(input, bench.outputs, auto: false) { |id| emit.call(id) }
           else
             logits = decoder.prefill(input)
+            prefill_logits = logits if warmup && bench.name == "pp-2048"
             unless bench.outputs.zero?
               id = QwenDecoder.greedy(logits)
               while emit.call(id)
@@ -138,9 +146,79 @@ private def run_qwen(backbone, ple, repeats)
             end
           end
         end
+        if warmup && bench.name == "prose-greedy"
+          prose = prompt
+          prose_ids = ids.first(2)
+        elsif prefill_logits
+          wide = prompt
+          wide_id = QwenDecoder.greedy(prefill_logits.not_nil!)
+        end
       ensure
         decoder.close
       end
+    end
+    # The counter replay can serialize dispatches and perturb clocks. Run it
+    # after all scored samples, on fresh sequences with the same configurations.
+    run_qwen_kernel_profiles(checkpoint, prose, prose_ids, wide, wide_id.not_nil!)
+  end
+end
+
+private def emit_kernel_profile(name : String, width : Int32, position : Int32, prompt : Array(Int32),
+                                expected_id : Int32, &run : BenchmarkKernelProfile -> Int32) : Nil
+  profile = BenchmarkKernelProfile.new
+  begin
+    id = run.call(profile)
+    raise "#{name}: profiled output ID #{id} differs from reference #{expected_id}" unless id == expected_id
+    report = profile.report.merge({
+      "case" => JSON::Any.new(name), "width" => JSON::Any.new(width.to_i64),
+      "position" => JSON::Any.new(position.to_i64), "output_id" => JSON::Any.new(id.to_i64),
+      "prompt_sha256" => JSON::Any.new(Digest::SHA256.hexdigest(prompt.to_json)),
+    })
+    puts({kernel_profile: report}.to_json)
+    STDOUT.flush
+  ensure
+    profile.close
+  end
+end
+
+private def run_qwen_kernel_profiles(checkpoint, prose, prose_ids, wide, wide_id) : Nil
+  emit_kernel_profile("prose-w1", 1, prose.size, prose, prose_ids[1]) do |profile|
+    decoder = QwenDecoder.new(checkpoint, prose.size + 128, resident_weights: true,
+      metal_graph: true, prefill_batch: 1536, fast_prefill: true, kv_f16: true)
+    begin
+      input = QwenDecoder.greedy(decoder.prefill(prose))
+      raise "prose-w1: prefill output differs from reference" unless input == prose_ids[0]
+      profile.capture { decoder.advance_greedy(input) }
+    ensure
+      decoder.close
+    end
+  end
+
+  emit_kernel_profile("prose-w2", 2, prose.size, prose, prose_ids[1]) do |profile|
+    decoder = QwenDecoder.new(checkpoint, prose.size + 128, resident_weights: true,
+      metal_graph: true, prefill_batch: 1536, fast_prefill: true, kv_f16: true, mtp: true)
+    begin
+      ids = [] of Int32
+      BenchmarkKernelProfile.prose_verify = profile
+      decoder.generate_mtp(prose, 4, auto: false) do |id|
+        ids << id
+        ids.size < 2
+      end
+      raise "prose-w2: prefill output differs from reference" unless ids[0] == prose_ids[0]
+      ids[1]
+    ensure
+      BenchmarkKernelProfile.prose_verify = nil
+      decoder.close
+    end
+  end
+
+  emit_kernel_profile("pp-w2048", 2048, 0, wide, wide_id) do |profile|
+    decoder = QwenDecoder.new(checkpoint, wide.size, resident_weights: true,
+      metal_graph: true, prefill_batch: 2048, fast_prefill: true, kv_f16: true)
+    begin
+      QwenDecoder.greedy(profile.capture { decoder.prefill(wide) })
+    ensure
+      decoder.close
     end
   end
 end

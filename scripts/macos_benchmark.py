@@ -37,6 +37,11 @@ PROFILES = {
         "generation": "greedy",
     },
 }
+KERNEL_PROFILE_CASES = {
+    "prose-w1": {"width": 1, "position": 96, "prompt_case": "prose-greedy"},
+    "prose-w2": {"width": 2, "position": 96, "prompt_case": "prose-greedy"},
+    "pp-w2048": {"width": 2048, "position": 0, "prompt_case": "pp-2048"},
+}
 ENV = {
     **{key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR", "DEVELOPER_DIR") if key in os.environ},
     "LC_ALL": "C",
@@ -114,6 +119,84 @@ def summarize_samples(samples, repeats):
     return cases
 
 
+def ingest_runner_record(record, samples, kernel_profiles):
+    if not isinstance(record, dict):
+        raise ValueError("The native runner returned a non-object JSON record")
+    if "kernel_profile" in record:
+        profile = record["kernel_profile"]
+        if not isinstance(profile, dict):
+            raise ValueError("The native runner returned a malformed kernel profile")
+        name = profile.get("case")
+        if not isinstance(name, str) or not name:
+            raise ValueError("The native runner returned a kernel profile without a case name")
+        if name in kernel_profiles:
+            raise ValueError(f"{name}: duplicate kernel profile")
+        kernel_profiles[name] = profile
+        return "kernel_profile", name, len(kernel_profiles)
+
+    name = record.get("case")
+    if not isinstance(name, str) or not name:
+        raise ValueError("The native runner returned a scored record without a case name")
+    records = samples.setdefault(name, [])
+    records.append(record)
+    return "sample", name, len(records) - 1
+
+
+def validate_kernel_profiles(kernel_profiles, suite, cases):
+    if suite != "qwen4":
+        if kernel_profiles:
+            raise ValueError("Kernel profiles are supported for Qwen4 only")
+        return {}
+
+    expected = KERNEL_PROFILE_CASES.keys()
+    if kernel_profiles.keys() != expected:
+        raise ValueError("Qwen4: expected exactly the three kernel profile cases")
+
+    for name, spec in KERNEL_PROFILE_CASES.items():
+        profile = kernel_profiles[name]
+        if not isinstance(profile, dict) or profile.get("case") != name:
+            raise ValueError(f"{name}: invalid kernel profile case")
+        for field in ("width", "position"):
+            if type(profile.get(field)) is not int or profile[field] != spec[field]:
+                raise ValueError(f"{name}: invalid kernel profile {field}")
+        if not isinstance(profile.get("prompt_sha256"), str):
+            raise ValueError(f"{name}: invalid kernel profile prompt_sha256")
+        prompt_case = cases.get(spec["prompt_case"])
+        if not isinstance(prompt_case, dict) or not isinstance(prompt_case.get("prompt_sha256"), str):
+            raise ValueError(f"{name}: missing {spec['prompt_case']} prompt_sha256")
+        if profile["prompt_sha256"] != prompt_case["prompt_sha256"]:
+            raise ValueError(f"{name}: kernel profile prompt_sha256 differs from {spec['prompt_case']}")
+        if type(profile.get("output_id")) is not int or profile["output_id"] < 0:
+            raise ValueError(f"{name}: invalid kernel profile output_id")
+        kernels = profile.get("kernels")
+        if not isinstance(kernels, list) or not kernels:
+            raise ValueError(f"{name}: invalid kernel profile kernels")
+        launch_count = 0
+        for kernel in kernels:
+            if not isinstance(kernel, dict):
+                raise ValueError(f"{name}: invalid kernel profile dispatch counts")
+            launches = kernel.get("launches")
+            timed_launches = kernel.get("timed_launches")
+            if type(launches) is not int or launches <= 0:
+                raise ValueError(f"{name}: invalid kernel profile dispatch counts")
+            if type(timed_launches) is not int or not 0 <= timed_launches <= launches:
+                raise ValueError(f"{name}: invalid kernel profile sampled counts")
+            launch_count += launches
+
+        dispatches = profile.get("dispatches")
+        omitted_dispatches = profile.get("omitted_dispatches")
+        if type(dispatches) is not int or dispatches <= 0:
+            raise ValueError(f"{name}: invalid kernel profile dispatch count")
+        if type(omitted_dispatches) is not int or omitted_dispatches < 0:
+            raise ValueError(f"{name}: invalid kernel profile omitted dispatch count")
+        if launch_count + omitted_dispatches != dispatches:
+            raise ValueError(f"{name}: inconsistent kernel profile dispatch counts")
+
+    if kernel_profiles["prose-w1"]["output_id"] != kernel_profiles["prose-w2"]["output_id"]:
+        raise ValueError("prose-w1 and prose-w2: different output_id")
+    return kernel_profiles
+
+
 def measure(args):
     if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
         raise ValueError("The run command requires native Apple Silicon macOS")
@@ -144,17 +227,19 @@ def measure(args):
     started_at = datetime.now(timezone.utc).isoformat()
     before = power_state()
     samples = defaultdict(list)
+    kernel_profiles = {}
     command = [str(ROOT / RUNNER), args.suite, str(args.repeats), str(models["backbone"]),
                str(models.get("ple", ""))]
     with subprocess.Popen(command, cwd=ROOT, env=ENV, stdout=subprocess.PIPE, text=True) as process:
         try:
             for line in process.stdout:
-                sample = json.loads(line)
-                result = samples[sample["case"]]
-                result.append(sample)
-                index = len(result) - 1
-                label = "warmup" if index == 0 else f"{index}/{args.repeats}"
-                print(f"{sample['case']} ({label})", file=sys.stderr)
+                record = json.loads(line)
+                kind, name, index = ingest_runner_record(record, samples, kernel_profiles)
+                if kind == "kernel_profile":
+                    print(f"{name} (kernel profile)", file=sys.stderr)
+                else:
+                    label = "warmup" if index == 0 else f"{index}/{args.repeats}"
+                    print(f"{name} ({label})", file=sys.stderr)
         except BaseException:
             if process.poll() is None:
                 process.terminate()
@@ -171,6 +256,7 @@ def measure(args):
     if samples.keys() != expected:
         raise ValueError("The native runner did not return the complete suite")
     cases = summarize_samples(samples, args.repeats)
+    kernel_profiles = validate_kernel_profiles(kernel_profiles, args.suite, cases)
     if args.suite == "qwen4":
         for fixture in ("code", "prose"):
             for field in ("prompt_sha256", "output_sha256"):
@@ -178,7 +264,7 @@ def measure(args):
                     raise ValueError(f"{fixture}: MTP differs from greedy ({field})")
 
     identities = {role: model_identity(path, model_states[role]) for role, path in models.items()}
-    return {
+    report = {
         "contract": {
             "schema": SCHEMA, "revision": revision, "suite": args.suite,
             "profile": PROFILES[args.suite], "repeats": args.repeats, "models": identities,
@@ -186,6 +272,9 @@ def measure(args):
         "host": {**hardware, "power_start": before, "power_end": after},
         "started_at_utc": started_at, "cases": cases,
     }
+    if args.suite == "qwen4":
+        report["kernel_profiles"] = kernel_profiles
+    return report
 
 
 def compare_reports(baseline, candidate, selected=None):
