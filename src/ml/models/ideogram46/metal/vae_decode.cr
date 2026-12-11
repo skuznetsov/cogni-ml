@@ -1,6 +1,5 @@
 require "json"
-require "compress/zlib"
-require "digest/crc32"
+require "../../../core/png"
 require "../../../core/tensor"
 require "../../../metal/dispatch"
 require "../../../nn/gpu_ops"
@@ -174,49 +173,7 @@ module ML::Ideogram46::Metal::VaeDecode
     end
 
     def write_png(path : String, pixels : Array(UInt8), height : Int32 = OUTPUT_HEIGHT, width : Int32 = OUTPUT_WIDTH) : Nil
-      expected = height.to_i64 * width * OUTPUT_CHANNELS
-      raise ArgumentError.new("Ideogram VAE RGB payload has #{pixels.size} bytes; expected #{expected}") unless pixels.size.to_i64 == expected
-      unless height > 0 && width > 0
-        raise ArgumentError.new("Ideogram VAE PNG dimensions must be positive")
-      end
-
-      row_bytes = width * OUTPUT_CHANNELS
-      filtered = Bytes.new(height * (row_bytes + 1))
-      height.times do |y|
-        destination = y * (row_bytes + 1)
-        source = y * row_bytes
-        filtered[destination] = 0_u8 # PNG filter None
-        (filtered.to_unsafe + destination + 1).copy_from(pixels.to_unsafe + source, row_bytes)
-      end
-
-      compressed = IO::Memory.new
-      Compress::Zlib::Writer.open(compressed, level: Compress::Zlib::BEST_SPEED) do |writer|
-        writer.write(filtered)
-      end
-      compressed.rewind
-      compressed_bytes = Bytes.new(compressed.size.to_i32)
-      compressed.read_fully(compressed_bytes)
-
-      header = IO::Memory.new
-      header.write_bytes(width.to_u32, IO::ByteFormat::BigEndian)
-      header.write_bytes(height.to_u32, IO::ByteFormat::BigEndian)
-      header.write(Bytes[8_u8, 2_u8, 0_u8, 0_u8, 0_u8]) # 8-bit RGB, deflate, adaptive filter, no interlace
-      File.open(path, "wb") do |file|
-        file.write(Bytes[137_u8, 80_u8, 78_u8, 71_u8, 13_u8, 10_u8, 26_u8, 10_u8])
-        write_png_chunk(file, "IHDR", header.to_slice)
-        write_png_chunk(file, "IDAT", compressed_bytes)
-        write_png_chunk(file, "IEND", Bytes.empty)
-      end
-    end
-
-    private def write_png_chunk(file : File, kind : String, data : Bytes) : Nil
-      file.write_bytes(data.size.to_u32, IO::ByteFormat::BigEndian)
-      kind_bytes = kind.to_slice
-      file.write(kind_bytes)
-      file.write(data)
-      checksum = Digest::CRC32.update(kind_bytes, Digest::CRC32.initial)
-      checksum = Digest::CRC32.update(data, checksum) unless data.empty?
-      file.write_bytes(checksum, IO::ByteFormat::BigEndian)
+      ML::PNG.write(path, pixels, width, height)
     end
 
     def write_rgb_f32(path : String, values : Array(Float32), height : Int32 = OUTPUT_HEIGHT, width : Int32 = OUTPUT_WIDTH) : Nil

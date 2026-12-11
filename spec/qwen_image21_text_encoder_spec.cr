@@ -1,0 +1,81 @@
+require "./spec_helper"
+require "../src/ml/models/qwen_image21/text_encoder"
+
+private def qwen21_byte_tokenizer : ML::GGUF::Qwen35Tokenizer
+  specials = {
+    151644 => "<|im_start|>",
+    151645 => "<|im_end|>",
+    151655 => "<|image_pad|>",
+  }
+  vocab = Array(String).new(151656, "")
+  token_types = Array(Int32).new(vocab.size, 0)
+  token_to_id = {} of String => Int32
+  256.times do |byte|
+    piece = ML::GGUF::Qwen35Tokenizer.gpt2_char_for(byte.to_u8).to_s
+    vocab[byte] = piece
+    token_to_id[piece] = byte.to_i32
+  end
+  specials.each do |id, piece|
+    vocab[id] = piece
+    token_types[id] = 3
+    token_to_id[piece] = id.to_i32
+  end
+  # Keep the native encoder available without merging any byte pairs used by
+  # the ASCII-only template assertions below.
+  byte_zero = ML::GGUF::Qwen35Tokenizer.gpt2_char_for(0_u8).to_s
+  byte_one = ML::GGUF::Qwen35Tokenizer.gpt2_char_for(1_u8).to_s
+  ML::GGUF::Qwen35Tokenizer.new(
+    vocab,
+    eos_id: 151645,
+    pad_id: 151643,
+    add_bos: false,
+    model_path: "synthetic-qwen-image21-tokenizer",
+    token_to_id: token_to_id,
+    bpe_ranks: { {byte_zero, byte_one} => 0 },
+    token_types: token_types,
+  )
+end
+
+describe ML::QwenImage21::TextEncoder do
+  it "derives drop_idx from the complete system prefix including its trailing newline" do
+    tokenizer = qwen21_byte_tokenizer
+    prompt = "A lighthouse by a quiet harbor."
+    input = ML::QwenImage21::TextEncoder.prepare_prompt(prompt, tokenizer)
+    system_text = "<|im_start|>system\n#{ML::QwenImage21::TextEncoder::SYSTEM_PROMPT}<|im_end|>\n"
+
+    input.raw_template_text.should eq(
+      "#{system_text}<|im_start|>user\n#{prompt}<|im_end|>\n<|im_start|>assistant\n"
+    )
+    input.drop_idx.should eq(tokenizer.encode_native_only(system_text).size)
+    input.raw_token_ids[0, input.drop_idx].should eq(tokenizer.encode_native_only(system_text))
+    input.raw_token_ids[input.drop_idx].should eq(151644)
+    input.retained_rows.first.should eq(input.drop_idx)
+    input.retained_token_ids.first.should eq(151644)
+    input.retained_rows.size.should eq(input.retained_token_ids.size)
+  end
+
+  it "uses the embedded native BPE even when the Qwen 3.5 bootstrap override is set" do
+    old = ENV["QWEN35_NATIVE_TOKENIZER_OFF"]?
+    ENV["QWEN35_NATIVE_TOKENIZER_OFF"] = "1"
+    tokenizer = qwen21_byte_tokenizer
+    input = ML::QwenImage21::TextEncoder.prepare_prompt("offline prompt", tokenizer)
+    input.raw_token_ids[input.drop_idx].should eq(151644)
+    input.retained_token_ids.should_not be_empty
+  ensure
+    if old
+      ENV["QWEN35_NATIVE_TOKENIZER_OFF"] = old
+    else
+      ENV.delete("QWEN35_NATIVE_TOKENIZER_OFF")
+    end
+  end
+
+  it "rejects empty prompts and retained sequences beyond the bundle limit" do
+    tokenizer = qwen21_byte_tokenizer
+    expect_raises(ArgumentError, "prompt must not be empty") do
+      ML::QwenImage21::TextEncoder.prepare_prompt("", tokenizer)
+    end
+    expect_raises(ArgumentError, "retained Qwen-Image 2.1 prompt exceeds") do
+      ML::QwenImage21::TextEncoder.prepare_prompt("a" * (ML::QwenImage21::TextEncoder::MAX_TOKENS + 1), tokenizer)
+    end
+  end
+end

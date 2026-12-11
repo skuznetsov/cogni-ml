@@ -137,6 +137,14 @@ module ML::GGUF
       encode_external(text, add_bos_override: add_bos_override)
     end
 
+    # Encode without consulting the Qwen 3.5 bootstrap A/B override. Callers
+    # that load an embedded BPE vocabulary can use this entry point when the
+    # external llama.cpp tokenizer is not part of their runtime contract.
+    def encode_native_only(text : String) : Array(Int32)
+      raise ArgumentError.new("native BPE vocabulary is unavailable") unless native_encoder_available?
+      encode_native(text)
+    end
+
     def native_encoder_available? : Bool
       !@token_to_id.empty? && !@bpe_ranks.empty?
     end

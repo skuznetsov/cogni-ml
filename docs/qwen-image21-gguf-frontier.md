@@ -3,6 +3,127 @@
 Status: active implementation frontier; prompt-to-PNG path admitted, with
 optimization candidates gated by real-prompt parity and paired latency checks
 
+## Native text-to-image pipeline (2026-12-11)
+
+The native route uses the local official processor and BF16 text weights,
+the existing Metal GGUF DiT, and the official RGBA VAE weights. The three
+executables exchange the existing conditioning and latent bundles. The
+independent reference uses the pinned Transformers and Diffusers code.
+See the [Qwen-Image-2.1 model](https://github.com/QwenLM/Qwen-Image-2.1)
+and the [Diffusers pipeline](https://huggingface.co/docs/diffusers/main/api/pipelines/qwenimage21).
+
+The qualification targets single-image text-to-image on Apple Silicon at
+512×512. The reference text comparison requires the same processor token
+IDs, retained row order, position handling and active masks. Compare the
+pre-final-RMSNorm embeddings on the two fixed pilot prompts. Allow up to
+3.5% relative RMS on these prompts given the earlier 2.2–2.3% native BF16
+observations. Compare the RGBA VAE separately on identical real latents
+and on a small synthetic latent with an alpha signal. Require finite F32
+pixels, matching image shape and alpha channel, and at least 45 dB RGBA8
+PSNR on each input. Run the native prompt-to-PNG command for all 40
+steps and inspect prompt adherence. Image editing and vision conditioning
+are outside this qualification.
+
+The text stage reuses the native Qwen BPE and Qwen3-VL decoder blocks,
+with BF16 module boundaries and Accelerate SGEMM on CPU. The VAE shares
+Cogni-ML's Metal convolution, nearest upsampling and attention operations
+with the Ideogram decoder, along with the PNG writer. Its decoder graph,
+latent statistics, single-frame residual upsampling and RGBA layout are
+specific to Qwen.
+
+Use the hybrid commands in the local package section for reference runs
+and rollback. Repeat the component checks when the text processor, model
+weights, bundle geometry, VAE kernels or runtime changes.
+
+### Build and run
+
+Use the local package's `model/` directory (including `processor/`,
+`text_encoder/` and `vae/`) and a compatible DiT GGUF. Build from the
+checkout root on Apple Silicon:
+
+```bash
+make build/bridge.o
+crystal build --release --link-flags='-fuse-ld=/usr/bin/ld' \
+  scripts/qwen_image21_prepare_native_conditioning.cr \
+  -o build/qwen_image21_prepare_native_conditioning
+metal_flags="-fuse-ld=/usr/bin/ld $PWD/build/bridge.o -framework Metal -framework Foundation -lc++"
+crystal build --release --link-flags="$metal_flags" \
+  scripts/qwen_image21_generate_latents.cr -o build/qwen_image21_generate_latents
+crystal build --release --link-flags="$metal_flags" \
+  scripts/qwen_image21_decode_latent.cr -o build/qwen_image21_decode_latent
+```
+
+```bash
+scripts/qwen_image21_generate_native.sh "$MODEL_DIR" "$GGUF" "$OUTPUT_DIR" \
+  512 512 1729 "A red enamel teapot next to a cobalt-blue cup." 40
+```
+
+Pass a new output directory whose parent already exists. The result is
+`image.png` with the conditioning and latent bundles alongside it. The
+three executables run sequentially, releasing each stage's weights before
+loading the next stage. Set `QWEN_IMAGE21_BIN_DIR` to use prebuilt binaries
+from another directory.
+
+The native initializer uses PCG32 and Box–Muller. For an experiment that
+changes only the text encoder, pass an existing reference conditioning
+manifest as the optional seventh argument to
+`qwen_image21_prepare_native_conditioning` to copy its exact initial
+latents. Set `QWEN_IMAGE21_TEXT_TRACE=1` to compare full prompt token IDs
+and retained rows against AutoProcessor.
+
+### Component results on Apple M2 Max
+
+The official conditioning and VAE reference used the local
+`790c92633540aa0cb11d9abf19eb46d861714758` model snapshot with PyTorch
+2.6.0, Transformers 5.17.0 and Diffusers
+`8b3c707ebd3ec4881f4190cf42931da07eaf3b65`. Both conditioning comparisons
+matched the full processor IDs, dropped 14 system tokens, and matched
+the text and image masks and the copied initial noise exactly.
+
+| Text case | Input IDs | Retained rows | Relative embedding RMS error | Native encoder |
+|---|---:|---:|---:|---:|
+| Studio teapot and cup | 55 | 41 | 2.539% | 11.73 s |
+| Art Deco train poster | 60 | 46 | 2.296% | 10.67 s |
+
+The VAE comparisons used identical input latents and checked the raw
+Float32 decode sample after the reference's `[-1,1]` clamp. PNG
+verification checked all four channels and reproduced conversion from the
+raw sample with ties-to-even rounding.
+
+| VAE case | RGBA8 PSNR | Relative Float32 RMS error | Native decode |
+|---|---:|---:|---:|
+| 64×64 synthetic latent with alpha 0–255 | 85.50 dB | 0.0006595% | 0.97 s |
+| 512×512 studio photo latent | 91.44 dB | 0.0000723% | 62.89 s |
+
+### Full native run on Apple M2 Max
+
+```bash
+QWEN_IMAGE21_ATTENTION_TILE=1 QWEN_IMAGE21_ATTENTION_BF16_STAGES=0 \
+QWEN_IMAGE21_TIMING=1 \
+scripts/qwen_image21_generate_native.sh "$MODEL_DIR" "$GGUF" "$OUTPUT_DIR" \
+  512 512 1729 \
+  'A red enamel teapot on the left and one cobalt-blue cup on the right, cream tabletop, soft side light, studio product photograph, no lettering.' \
+  40
+```
+
+With the packaged Q4 GGUF and Euler scheduler, the command exited zero
+in 352.00 s with only `dirname` and `mkdir` on its `PATH`. The native
+encoder took 10.67 s, Metal denoising 276.02 s, and Metal VAE decoding
+64.13 s. The verified 512×512 PNG contains a red teapot on the left and a
+blue cup on the right, with alpha values from 250 to 255. The final
+`32×32×64` Float32 latent contained only finite values and its manifest
+linked to the new native conditioning bundle. The PNG SHA-256 was
+`6cbae0ca8723170d9ae4c27eefad69274b7a284884106dfdcc05026b858dc47c`.
+An independent PyTorch Float32 CPU decode of that same final latent
+reached 92.77 dB RGBA8 PSNR against the native PNG, with a maximum alpha
+error of one 8-bit value. The reference command completed in about 9 s
+including weight loading, measured separately by the resource guard.
+
+The model-backed Metal regression suite passed 103 examples. The CPU
+suite ran 72 examples successfully and skipped three optional
+`llama-tokenize` examples because the external binary was unavailable.
+The timings describe one end-to-end run with tiled DiT attention enabled.
+
 ## DiT blocks 4-7: CPU prerequisites checked, runtime remains open (2026-09-30)
 
 Current frontier: the next selected weights and three separate block-3

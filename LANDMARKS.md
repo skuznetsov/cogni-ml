@@ -6,6 +6,23 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [LM-QWEN-IMAGE21-NATIVE-T2I-2026-12-11] Native prompt-to-RGBA on Metal
+
+- On M2 Max, the Qwen3-VL encoder, Q4 GGUF Metal denoiser and native RGBA
+  VAE complete one 512×512 generation in 352 s with 40 Euler steps, seed
+  1729 and opt-in tiled DiT attention. The launcher exits zero with only
+  `dirname` and `mkdir` on `PATH`. The native initializer uses PCG32 and
+  Box–Muller; the reference-noise input permits matched experiments.
+- Two text prompts match the pinned processor IDs and masks exactly.
+  Relative embedding RMS error is 2.539% and 2.296%. With identical input
+  latents the 512×512 VAE comparison reaches 91.44 dB RGBA8 PSNR and the
+  64×64 alpha sentinel reaches 85.50 dB with exact alpha. The Metal suite
+  passes 103 examples.
+- Reuse the Qwen BPE and decoder blocks for text, and the shared Metal
+  primitives and PNG writer for the Qwen-specific VAE graph. Refresh on
+  checkpoint, processor, precision, runtime, device or geometry changes.
+  [Build, run, and reproduce the comparisons](docs/qwen-image21-gguf-frontier.md#native-text-to-image-pipeline-2026-12-11).
+
 ### [LM-IDEOGRAM46-PACKED-DIT-2026-12-11] Official packed denoiser on Metal
 
 - Both 34-layer Dev variants complete the 12-step 512px text-to-image path on

@@ -1,8 +1,7 @@
 #!/usr/bin/env crystal
 
-# Run the native GGUF Metal DiT on a real Qwen3-VL prompt-conditioning bundle.
-# The companion reference-side scripts prepare the bundle and decode this
-# output. Diffusers never executes the transformer in this path.
+# Run the native GGUF Metal DiT on a Qwen3-VL prompt-conditioning bundle.
+# Both the native and reference text encoders can produce the input bundle.
 require "digest/sha256"
 require "../src/ml/gguf/qwen_image21_conditioning_bundle"
 require "../src/ml/gguf/qwen_image21_metal"

@@ -98,11 +98,11 @@ NVIDIA board watts/joules and separate Fluke circuit measurements.
 
 ## Qwen-Image 2.1
 
-The local text-to-image package runs the official Qwen3-VL text encoder and
-VAE through Python on CPU and the GGUF denoiser on native Metal. The first-run
-example shows how to prepare the pinned assets, build the denoiser, and
-generate a PNG from a text prompt. [First image](docs/releases/v0.41.0.md#qwen-image-21) ·
-[Package guide](docs/qwen-image21-gguf-frontier.md#local-package-frontier-2026-09-23)
+On Apple Silicon, the native text-to-image CLI runs Qwen3-VL conditioning
+with Accelerate, the GGUF denoiser on Metal, and the official RGBA decoder on
+Metal. It generates a PNG from a text prompt using local model files.
+[Native build and run](docs/qwen-image21-gguf-frontier.md#build-and-run) ·
+[Pinned asset package](docs/qwen-image21-gguf-frontier.md#local-package-frontier-2026-09-23)
 
 The official Qwen-Image 2.1 components use the Qwen Research License.
 [License](https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE)
@@ -1443,7 +1443,7 @@ minimum cosine 0.999978.
 | `Qwen3.6-27B` | GGUF Q4_K_M and MTP sidecars | Experimental multi-token prediction and quantization probes. |
 | `Qwen3.8-27B` | GGUF Q4_K_M | Experimental path for the specific checkpoint covered in the Qwen engine guide. |
 | `Gemma 4 12B IT` | GGUF Q4_K_M | Native CPU/Metal research probes and llama.cpp-based energy profiles. |
-| `Qwen-Image 2.1` | DiT GGUF and official model components | Text-to-image package with a native Metal denoiser. |
+| `Qwen-Image 2.1` | DiT GGUF and official model components | Native text-to-image on Apple Silicon with RGBA PNG output. |
 | `DRAMA-3` | MLX-converted Q4 Safetensors | Native speech generation and local Metal Studio. |
 | `Hy-Nomas` | Distilled DiT and PixelUMM cache | Bounded native Metal video previews with prepared conditioning. |
 | `nomic-embed-text-v2-moe` | GGUF Q5_K_M | Native Metal embedding pipeline. |
