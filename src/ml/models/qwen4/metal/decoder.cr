@@ -57,6 +57,7 @@ require "./mtp/auto_policy"
       @ple_bytes : Bytes
       @ple_token_bytes : Int32
       @weights : MappedWeights
+      @owns_weights : Bool
       @layers : Array(Recurrent::Block | AttentionLayer)
       @ple : Mixing::PleTransform? = nil
       @graph : Graph? = nil
@@ -66,7 +67,7 @@ require "./mtp/auto_policy"
       def initialize(@checkpoint : Checkpoint, @context : Int32, *, @resident_weights : Bool = false,
                      metal_graph : Bool = false, staging_pread : Bool = false, @prefill_batch : Int32 = 1,
                      mtp : Bool = false, @fast_prefill : Bool = false, @kv_f16 : Bool = false,
-                     cache_dense_weights : Bool = false)
+                     cache_dense_weights : Bool = false, benchmark_weights : MappedWeights? = nil)
         raise ArgumentError.new("Qwen4 context must be 1..#{MAX_CONTEXT}") unless @context.in?(1..MAX_CONTEXT)
 
         if @context > SHORT_CONTEXT_LIMIT && !metal_graph
@@ -142,7 +143,8 @@ require "./mtp/auto_policy"
           recurrent[index] ? recurrent_config : attention_config(gguf, ratios[index].to_i32)
         end
         @layers = [] of Recurrent::Block | AttentionLayer
-        weights = MappedWeights.new(gguf, @hidden * @streams, @vocab_size,
+        @owns_weights = benchmark_weights.nil?
+        weights = benchmark_weights || MappedWeights.new(gguf, @hidden * @streams, @vocab_size,
           resident: resident_weights, staged: metal_graph && !resident_weights, fast_prefill: @fast_prefill,
           cache_dense_weights: cache_dense_weights)
         begin
@@ -169,7 +171,7 @@ require "./mtp/auto_policy"
           end
         rescue ex
           @graph.try &.close
-          weights.close
+          weights.close if @owns_weights
           raise ex
         end
         @weights = weights
@@ -178,7 +180,7 @@ require "./mtp/auto_policy"
       def close : Nil
         @draft.try &.close
         @graph.try &.close
-        @weights.close
+        @weights.close if @owns_weights
       end
 
       def save_session(path : String) : Nil

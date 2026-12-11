@@ -9,6 +9,8 @@ require "./batch_projection"
 
       private KERNELS = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/mhc.metal") }}
       private THREADS = 256
+      class_property narrow_mix_threads = THREADS
+      class_property narrow_combine_threads = THREADS
       private MAX_STREAMS = 4
       private REGISTER_NORM_WIDTH = 2048
 
@@ -169,7 +171,8 @@ require "./batch_projection"
         encoder.set_buffer(output.buffer, 3, ML::Metal::BufferAccess::Write, offset: output.offset)
         encoder.set_value(@width.to_u32, 4)
         encoder.set_value(@count.to_u32, 5)
-        encoder.dispatch_2d(@width * @count, tokens, {THREADS, 1})
+        threads = @width == 2048 && @count == 4 && tokens <= 2 ? @@narrow_combine_threads : THREADS
+        encoder.dispatch_2d(@width * @count, tokens, {threads, 1})
       end
 
       private def encode_normalize(encoder, streams, gamma, output, tokens) : Nil
@@ -209,7 +212,8 @@ require "./batch_projection"
         encoder.set_buffer(mixed.buffer, 2, ML::Metal::BufferAccess::Write, offset: mixed.offset)
         encoder.set_value(@width.to_u32, 3)
         encoder.set_value(@count.to_u32, 4)
-        encoder.dispatch_2d(@width, tokens, {THREADS, 1})
+        threads = @width == 2048 && @count == 4 && tokens <= 2 ? @@narrow_mix_threads : THREADS
+        encoder.dispatch_2d(@width, tokens, {threads, 1})
       end
 
       private def reject_overlap!(target, target_bytes, other, other_bytes, message) : Nil

@@ -65,14 +65,12 @@ QWEN4_ROUTER_SPLIT(1)
 QWEN4_ROUTER_SPLIT(2)
 #undef QWEN4_ROUTER_SPLIT
 
-kernel void qwen4_moe_route(
-    device const float* logits [[buffer(0)]],
-    device uint* expert_ids [[buffer(1)]],
-    device float* route_weights [[buffer(2)]],
-    constant uint& expert_count [[buffer(3)]],
-    constant uint& top_k [[buffer(4)]],
-    uint token [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]) {
+template <bool FixedShape>
+static inline void qwen4_moe_route_impl(
+    device const float* logits,
+    device uint* expert_ids,
+    device float* route_weights,
+    uint expert_count, uint top_k, uint token, uint lane) {
     // The host contract admits 1..256 experts and 1..min(8, expert_count)
     // routes. Reject malformed dimensions before forming any buffer address.
     if (expert_count == 0u || expert_count > 256u ||
@@ -158,7 +156,14 @@ kernel void qwen4_moe_route(
         const uint best_id = simd_min(tie_candidate);
         // Unselected valid probabilities are nonnegative, including underflow
         // to zero. Only the lane owning the winning expert changes its list.
-        if ((best_id & 31u) == lane) lane_probs[best_id >> 5u] = -INFINITY;
+        if (FixedShape) {
+            #pragma unroll
+            for (uint round = 0; round < 8; ++round) {
+                lane_probs[round] = best_id == lane + round * 32u ? -INFINITY : lane_probs[round];
+            }
+        } else if ((best_id & 31u) == lane) {
+            lane_probs[best_id >> 5u] = -INFINITY;
+        }
         selected_ids[rank] = best_id;
         selected_probs[rank] = best_probability;
         selected_sum += best_probability;
@@ -171,6 +176,26 @@ kernel void qwen4_moe_route(
             route_weights[route_base + ulong(rank)] = selected_probs[rank] / selected_sum;
         }
     }
+}
+
+kernel void qwen4_moe_route(
+    device const float* logits [[buffer(0)]],
+    device uint* expert_ids [[buffer(1)]],
+    device float* route_weights [[buffer(2)]],
+    constant uint& expert_count [[buffer(3)]],
+    constant uint& top_k [[buffer(4)]],
+    uint token [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    qwen4_moe_route_impl<false>(logits, expert_ids, route_weights, expert_count, top_k, token, lane);
+}
+
+kernel void qwen4_moe_route_256_top8(
+    device const float* logits [[buffer(0)]],
+    device uint* expert_ids [[buffer(1)]],
+    device float* route_weights [[buffer(2)]],
+    uint token [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    qwen4_moe_route_impl<true>(logits, expert_ids, route_weights, 256u, 8u, token, lane);
 }
 
 kernel void qwen4_moe_swiglu_inplace(

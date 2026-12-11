@@ -11,6 +11,9 @@ require "./batch_projection"
 
       record Route, ids : View, probabilities : View
 
+      class_property narrow_combine_threads = 256
+      class_property narrow_fixed_route = false
+
       getter top_k : Int32
       getter experts : Int32
 
@@ -563,13 +566,17 @@ require "./batch_projection"
       end
 
       private def encode_route(encoder, logits, ids, probabilities, tokens) : Nil
-        pipeline = ML::Metal::PipelineCache.get_or_compile("qwen4_moe_route", KERNELS)
+        fixed = @@narrow_fixed_route && tokens <= 2 && @experts == 256 && @top_k == 8
+        name = fixed ? "qwen4_moe_route_256_top8" : "qwen4_moe_route"
+        pipeline = ML::Metal::PipelineCache.get_or_compile(name, KERNELS)
         encoder.set_pipeline(pipeline)
         encoder.set_buffer(logits.buffer, 0, offset: logits.offset)
         encoder.set_buffer(ids.buffer, 1, ML::Metal::BufferAccess::Write, offset: ids.offset)
         encoder.set_buffer(probabilities.buffer, 2, ML::Metal::BufferAccess::Write, offset: probabilities.offset)
-        encoder.set_value(@experts.to_u32, 3)
-        encoder.set_value(@top_k.to_u32, 4)
+        unless fixed
+          encoder.set_value(@experts.to_u32, 3)
+          encoder.set_value(@top_k.to_u32, 4)
+        end
         encoder.dispatch_threadgroups({tokens, 1, 1}, {32, 1, 1})
       end
 
@@ -608,7 +615,8 @@ require "./batch_projection"
         encoder.set_value(@hidden.to_u32, 5)
         encoder.set_value(@top_k.to_u32, 6)
         encoder.set_value(tokens.to_u32, 7)
-        encoder.dispatch_1d(tokens * @hidden)
+        threads = @hidden == 2048 && tokens <= 2 ? @@narrow_combine_threads : 256
+        encoder.dispatch_1d(tokens * @hidden, threads)
       end
     end
   end

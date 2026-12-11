@@ -223,6 +223,87 @@ private def run_qwen_kernel_profiles(checkpoint, prose, prose_ids, wide, wide_id
   end
 end
 
+# Paired, uninstrumented narrow-decode experiment.
+private def run_narrow_grid(backbone, ple, repeats)
+  fixtures_to_run = ENV.fetch("NARROW_GRID_FIXTURES", "prose").split(',')
+  variants = {
+    "base" => {256, 256, 256},
+    "aa" => {256, 256, 256},
+    "mhc" => {32, 128, 256},
+    "moe" => {256, 256, 64},
+    "both" => {32, 128, 64},
+    "both64" => {64, 64, 64},
+    "route" => {256, 256, 256},
+  }
+  tests = ENV.fetch("NARROW_GRID_VARIANTS", "aa,mhc,moe,both,both64").split(',')
+  outputs = ENV.fetch("NARROW_GRID_OUTPUTS", "128").to_i
+  QwenCheckpoint.open(backbone, ple) do |checkpoint|
+    tokenizer = ML::GGUF::Qwen35Tokenizer.from_gguf(checkpoint.backbone, backbone)
+    output_rows = checkpoint.backbone.tensor("output.weight").not_nil!.dims[1].to_i32
+    weights = ML::GGUF::Qwen4::Metal::MappedWeights.new(checkpoint.backbone, 8192, output_rows,
+      resident: true, fast_prefill: true)
+    begin
+      fixtures_to_run.each do |fixture|
+        prompt = tokenizer.encode(fixtures[fixture]).first(fixture == "prose" ? 96 : 1536)
+        reference : Array(Int32)? = nil
+        run = ->(variant : String, mode : String, pair : Int32) do
+          mix, scatter, combine = variants[variant]
+          ML::GGUF::Qwen4::Metal::Mhc.narrow_mix_threads = mix
+          ML::GGUF::Qwen4::Metal::Mhc.narrow_combine_threads = scatter
+          ML::GGUF::Qwen4::Metal::Moe.narrow_combine_threads = combine
+          ML::GGUF::Qwen4::Metal::Moe.narrow_fixed_route = variant == "route"
+          mtp = mode == "mtp"
+          decoder = QwenDecoder.new(checkpoint, prompt.size + outputs, resident_weights: true,
+            metal_graph: true, prefill_batch: 1536, fast_prefill: true, kv_f16: true, mtp: mtp, benchmark_weights: weights)
+          begin
+            ids = Array(Int32).new(outputs)
+            first = Time.instant
+            last = first
+            emit = ->(id : Int32) do
+              last = Time.instant
+              first = last if ids.empty?
+              ids << id
+              ids.size < outputs
+            end
+            if mtp
+              decoder.generate_mtp(prompt, outputs, auto: false) { |id| emit.call(id) }
+            else
+              id = QwenDecoder.greedy(decoder.prefill(prompt))
+              while emit.call(id)
+                id = decoder.advance_greedy(id)
+              end
+            end
+            finished = Time.instant
+            raise "Expected #{outputs} IDs, got #{ids.size}" unless ids.size == outputs
+            reference ||= ids
+            raise "#{fixture} #{mode} #{variant} differs from greedy" unless ids == reference
+            puts({fixture: fixture, mode: mode, variant: variant, pair: pair, outputs: ids.size,
+                  decode_ms: (finished - first).total_milliseconds,
+                  tg_tps: (ids.size - 1) / (last - first).total_seconds,
+                  ids_sha256: Digest::SHA256.hexdigest(ids.to_json)}.to_json)
+            STDOUT.flush
+          ensure
+            decoder.close
+          end
+        end
+        run.call("base", "greedy", -1)
+        run.call("base", "mtp", -1)
+        run.call("route", "greedy", -1) if tests.includes?("route")
+        repeats.times do |pair|
+          ordered = tests.rotate(pair % tests.size)
+          ordered.each_with_index do |test, test_index|
+            modes = (pair + test_index).even? ? {"greedy", "mtp"} : {"mtp", "greedy"}
+            arms = pair.even? ? {"base", test} : {test, "base"}
+            modes.each { |mode| arms.each { |arm| run.call(arm, mode, pair) } }
+          end
+        end
+      end
+    ensure
+      weights.close
+    end
+  end
+end
+
 private def run_inkling(model, repeats)
   engine = InklingEngine.new(model, 8192, metal: true, resident: true, passes: 3,
     fast_prefill: true, greedy_verifier: false, kv_cache: ML::GGUF::Inkling2KVCache::F32)
@@ -255,6 +336,7 @@ begin
   case suite
   when "qwen4"    then run_qwen(model, ple, repeats)
   when "inkling2" then run_inkling(model, repeats)
+  when "qwen4-narrow-grid" then run_narrow_grid(model, ple, repeats)
   else                 raise "Unknown benchmark suite: #{suite}"
   end
 ensure
