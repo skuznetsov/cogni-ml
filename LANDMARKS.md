@@ -6,6 +6,20 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [LM-QWEN-IMAGE21-NATIVE-MASKED-EDIT-2026-12-11] Byte-exact preservation outside a PNG mask
+
+- The native launcher accepts `--edit --mask` with aligned grayscale PNG
+  coverage. The decoder copies the original straight RGBA at zero
+  coverage. The full image and instruction still condition the denoiser.
+- The 512×512 Q4 studio pilot with seed 1729 and 40 Euler steps recolored the
+  cup with zero differences across 976,348 outside-mask RGBA bytes.
+  The unmasked control changed 722,379 of those bytes. Both runs produced
+  identical conditioning and final latent payloads. An independent
+  compositor matched the complete masked output, including partial coverage.
+- Refresh the pixel comparison after changes to the PNG codec, compositor
+  or launcher. Repeat the image-quality check after model, prompt or mask
+  changes. [Command and pilot evidence](docs/qwen-image21-gguf-frontier.md#masked-edit-contract).
+
 ### [LM-QWEN-IMAGE21-NATIVE-EDIT-2026-12-11] Native single-reference PNG editing
 
 - The Crystal/Metal edit launcher completes PNG-to-PNG on the 512×512

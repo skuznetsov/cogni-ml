@@ -1,7 +1,8 @@
 # Qwen-Image 2.1 GGUF Frontier
 
-Status: active implementation frontier; prompt-to-PNG path admitted, with
-optimization candidates gated by real-prompt parity and paired latency checks
+The native frontier includes prompt-to-PNG, single-reference editing, and
+output-masked editing. Optimization candidates require real-prompt parity
+and paired latency checks.
 
 ## Native single-reference editing
 
@@ -96,6 +97,50 @@ partition guard compares both the regular convolution and fused ReLU
 with a short final row range. The focused CPU suite passes 95 examples
 with the real GGUF loader check enabled. The studio text-to-image
 conditioning manifest and payload match the pre-edit artifacts exactly.
+
+### Masked edit contract
+
+The native launcher accepts `--edit --mask MASK.png` with a non-interlaced
+8-bit grayscale PNG at the source dimensions. Zero coverage copies all four
+original RGBA bytes. Full coverage selects the decoded edit. Intermediate
+coverage blends each channel with nearest-integer rounding. The prepare stage
+validates the mask before model loading and snapshots the exact source pixels
+and coverage alongside the conditioning bundle for the final decoder.
+
+The masked mode uses the same executables as the unmasked edit.
+
+```sh
+scripts/qwen_image21_generate_native.sh --edit --mask "$MASK_PNG" \
+  "$MODEL_DIR" "$GGUF" "$INPUT_PNG" "$OUTPUT_DIR" 1729 "$INSTRUCTION" 40
+```
+
+The mask constrains the PNG produced by the edit. The denoiser still sees the
+full original reference and instruction. The pilot uses the frozen source cup
+contour with the hole in the handle excluded and a soft edge entirely inside
+the contour.
+
+On the 512×512 studio frame, the native Q4 run with seed 1729 and 40 Euler
+steps completed in 473.5 s with only `dirname` and `mkdir` on `PATH`. The
+median hue in the fixed cup region shifted from 234.8° to 156.1°. The model
+also changed the glaze texture and highlights within the cup.
+
+An independent comparison found zero differences in the 976,348 decoded
+RGBA bytes across 244,087 zero-coverage pixels. The unrestricted edit
+changed 722,379 bytes across 243,992 pixels in the same region. An injected
+one-bit alpha change in the handle hole produced exactly one detected
+byte difference. The conditioning and 40-step latent payloads matched the
+unrestricted run byte-for-byte. The masked PNG matched Pillow's compositor
+over the original, the unrestricted decode, and the same mask across the
+entire frame. The focused CPU suite passed 98 examples. The legacy unmasked
+64×64 VAE decode reproduced both the PNG and raw RGBA floats byte-for-byte.
+
+The pilot inputs and output have these SHA-256 fingerprints.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Source PNG | `6cbae0ca8723170d9ae4c27eefad69274b7a284884106dfdcc05026b858dc47c` |
+| Coverage PNG | `f7543e0bc561c22d7bb93dece30f6ebc479502942fbb0eb13a3eb88e12a17a3d` |
+| Masked RGBA PNG | `4a32f8b1a30b06a8a8559704e372206729a36057791d1de3c48f3ff48feec79e` |
 
 ## Native text-to-image pipeline (2026-12-11)
 

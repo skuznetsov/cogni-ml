@@ -6,11 +6,19 @@ module ML::PNG
 
   # Write interleaved 8-bit RGB or RGBA pixels in top-to-bottom row order.
   def write(path : String, pixels : Array(UInt8), width : Int32, height : Int32, *, alpha : Bool = false) : Nil
+    write_samples(path, pixels.to_unsafe.to_slice(pixels.size), width, height, alpha ? 4 : 3, alpha ? 6_u8 : 2_u8)
+  end
+
+  def write_gray8(path : String, pixels : Bytes, width : Int32, height : Int32) : Nil
+    write_samples(path, pixels, width, height, 1, 0_u8)
+  end
+
+  private def write_samples(path : String, pixels : Bytes, width : Int32, height : Int32,
+                            channels : Int32, color_type : UInt8) : Nil
     unless width > 0 && height > 0
       raise ArgumentError.new("PNG dimensions must be positive")
     end
 
-    channels = alpha ? 4 : 3
     stride = width.to_i64 * channels + 1
     if stride > Int32::MAX // height || pixels.size.to_i64 != (stride - 1) * height
       raise ArgumentError.new("PNG pixel count does not match its dimensions and color type")
@@ -31,7 +39,6 @@ module ML::PNG
     header = IO::Memory.new
     header.write_bytes(width.to_u32, IO::ByteFormat::BigEndian)
     header.write_bytes(height.to_u32, IO::ByteFormat::BigEndian)
-    color_type = alpha ? 6_u8 : 2_u8
     header.write(Bytes[8_u8, color_type, 0_u8, 0_u8, 0_u8])
     File.open(path, "wb") do |file|
       file.write(Bytes[137_u8, 80_u8, 78_u8, 71_u8, 13_u8, 10_u8, 26_u8, 10_u8])

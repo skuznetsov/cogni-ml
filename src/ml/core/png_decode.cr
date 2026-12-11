@@ -2,9 +2,19 @@ require "./png"
 
 module ML::PNG
   private SIGNATURE = Bytes[137_u8, 80_u8, 78_u8, 71_u8, 13_u8, 10_u8, 26_u8, 10_u8]
+  alias Raster = NamedTuple(pixels: Bytes, width: Int32, height: Int32)
 
   # Preserve straight alpha and unmodified color samples for model input.
-  def read_rgba(path : String, *, max_side : Int32 = 4096) : NamedTuple(pixels: Bytes, width: Int32, height: Int32)
+  def read_rgba(path : String, *, max_side : Int32 = 4096) : Raster
+    read_samples(path, max_side, grayscale: false)
+  end
+
+  # Read grayscale values directly, without alpha or color conversion.
+  def read_gray8(path : String, *, max_side : Int32 = 4096) : Raster
+    read_samples(path, max_side, grayscale: true)
+  end
+
+  private def read_samples(path : String, max_side : Int32, *, grayscale : Bool) : Raster
     width = height = channels = 0
     compressed = IO::Memory.new
     File.open(path, "rb") do |file|
@@ -26,10 +36,13 @@ module ML::PNG
         raise ArgumentError.new("PNG dimensions exceed the supported range")
       end
       width, height = raw_width.to_i32, raw_height.to_i32
-      unless header[8] == 8 && header[9].in?({2, 6}) && header[10, 3] == Bytes[0, 0, 0]
-        raise ArgumentError.new("expected non-interlaced 8-bit RGB or RGBA PNG")
+      color_type = header[9]
+      valid_color = grayscale ? color_type == 0 : color_type.in?({2, 6})
+      unless header[8] == 8 && valid_color && header[10, 3] == Bytes[0, 0, 0]
+        color_label = grayscale ? "grayscale" : "RGB or RGBA"
+        raise ArgumentError.new("expected non-interlaced 8-bit #{color_label} PNG")
       end
-      channels = header[9] == 6 ? 4 : 3
+      channels = grayscale ? 1 : (color_type == 6 ? 4 : 3)
 
       loop do
         kind, data = read_chunk(file)
@@ -44,7 +57,7 @@ module ML::PNG
           end
           break
         when "tRNS"
-          raise ArgumentError.new("PNG transparency requires an RGBA input")
+          raise ArgumentError.new("PNG transparency chunks are unsupported")
         else
           unless kind.to_slice[0].bit(5) == 1
             raise ArgumentError.new("unsupported PNG critical chunk")
@@ -82,11 +95,12 @@ module ML::PNG
       end
     end
 
-    pixels = Bytes.new(width * height * 4, 255_u8)
+    output_channels = grayscale ? 1 : 4
+    pixels = Bytes.new(width * height * output_channels, 255_u8)
     height.times do |row|
       scanline = filtered[row * stride + 1, row_bytes]
-      if channels == 4
-        pixels[row * width * 4, row_bytes].copy_from(scanline)
+      if channels == output_channels
+        pixels[row * row_bytes, row_bytes].copy_from(scanline)
       else
         width.times do |column|
           pixels[(row * width + column) * 4, 3].copy_from(scanline[column * 3, 3])

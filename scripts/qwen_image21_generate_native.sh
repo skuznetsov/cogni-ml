@@ -6,11 +6,22 @@ set -euo pipefail
 usage() {
   echo "Usage: $0 MODEL_DIR MODEL.gguf OUTPUT_DIR WIDTH HEIGHT SEED PROMPT [STEPS=40]"
   echo "       $0 --edit MODEL_DIR MODEL.gguf INPUT.png OUTPUT_DIR SEED INSTRUCTION [STEPS=40]"
+  echo "       $0 --edit --mask MASK.png MODEL_DIR MODEL.gguf INPUT.png OUTPUT_DIR SEED INSTRUCTION [STEPS=40]"
 }
 
 if [[ $# == 1 && $1 == --help ]]; then
   usage
   exit 0
+fi
+mask_png=
+if [[ $# -ge 2 && $1 == --edit && $2 == --mask ]]; then
+  if [[ $# -lt 3 || ! -f $3 ]]; then
+    echo "Expected a local grayscale PNG mask." >&2
+    exit 2
+  fi
+  mask_png=$3
+  shift 3
+  set -- --edit "$@"
 fi
 if [[ $# != 7 && $# != 8 ]]; then
   usage >&2
@@ -58,6 +69,11 @@ for binary in "$prepare" "$denoise" "$decode"; do
 done
 
 mkdir -- "$output_dir"
+decode_args=("$model_dir" "$output_dir/latents/qwen_image21_latents.json" "$output_dir/image.png")
+if [[ -n $mask_png ]]; then
+  prepare_args+=("$mask_png")
+  decode_args+=(--edit-mask "$output_dir/conditioning")
+fi
 "$prepare" "$model_dir" "$output_dir/conditioning" "${prepare_args[@]}"
 "$denoise" "$gguf" "$output_dir/conditioning/qwen_image21_conditioning.json" "$output_dir/latents" "$steps"
-"$decode" "$model_dir" "$output_dir/latents/qwen_image21_latents.json" "$output_dir/image.png"
+"$decode" "${decode_args[@]}"
