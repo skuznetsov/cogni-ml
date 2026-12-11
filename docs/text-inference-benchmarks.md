@@ -56,6 +56,48 @@ rejects that case.
 
 ### Qwen4-35B-A3B
 
+#### Greedy and MTP generation
+
+On M2 Max, Cogni-ML led llama.cpp in both greedy and native MTP. With
+MTP enabled in both engines, Cogni-ML's median TG was **29% higher on
+Crystal** and **36% higher on prose**.
+
+| Engine and mode | Crystal TG median / max | Prose TG median / max |
+| --- | ---: | ---: |
+| Cogni-ML at `19123499`, greedy | 62.04 / 62.36 | 63.81 / 64.83 |
+| llama.cpp b13112 at `0a59041a3`, greedy | 53.73 / 53.85 | 54.77 / 55.34 |
+| Cogni-ML at `19123499`, native MTP, depth 1 | 81.89 / 83.07 | 73.31 / 73.66 |
+| llama.cpp b13112 at `0a59041a3`, native MTP, up to 3 draft tokens | 63.54 / 63.77 | 54.06 / 54.24 |
+| oMLX 0.8.6rc1 at `8afab1cf`, greedy | 77.69 / 77.79 | 79.38 / 79.87 |
+| oMLX 0.8.6rc1 at `8afab1cf`, native MTP, depth 1 | 100.71 / 101.00 | 92.77 / 92.97 |
+
+All three engines received identical prompt IDs (1,536 for Crystal, 92 for
+prose). Each cell uses three runs on AC power with fresh context and GPU
+profiling disabled. Cogni-ML and llama.cpp used the same split UD-IQ4_XS GGUF
+and FP16 target KV. Cogni-ML used its Release in-process decoder with W1536
+prefill and a new decoder per run. llama.cpp used its Release server with
+Metal, Flash Attention, batch and microbatch 512, and server-side decode
+timings. TG covers 127 intervals from the first to the last of 128 output
+IDs. oMLX's reported rate was scaled by 127/128 to use the same numerator.
+
+Each engine reproduced its output IDs across repeats, and each engine's
+MTP output matched its own greedy output on both prompts. The check
+confirmed active drafting and acceptance in llama.cpp and oMLX. Cogni-ML
+and llama.cpp matched all 128 Crystal IDs. Their prose outputs first
+differed at token 13.
+
+Cogni-ML reached 81% of oMLX's depth-1 MTP median on Crystal and 79% on
+prose in this panel. oMLX used MLX 0.32.5 and the oQ4e-mtp checkpoint. Its
+continuations differed from the GGUF runs, so these rows compare complete
+engine and checkpoint configurations. A separate three-run control per mode
+with a resident Cogni-ML decoder and a fresh context each time reproduced
+the same IDs. Its MTP medians were 80.74 tok/s on Crystal and 71.26 on prose.
+
+[Earlier llama.cpp greedy panel](qwen4-prototype.md#matched-crystal-and-prose-generation) ·
+[Earlier Ollama reference](qwen4-prototype.md#paired-qsa-projections-and-a-narrow-mhc-epilogue).
+
+#### Standalone W2048 prefill
+
 The v0.42.0 engine at `8dd5e400` processed a standalone W2048 code prompt
 at **1,010.53 / 1,012.77 tok/s** on M2 Max with UD-IQ4_XS and FP32 KV. The
 three measured runs reused one resident decoder after resetting its context.
@@ -81,38 +123,24 @@ request. Both llama.cpp W2048 rows use Flash Attention.
 | llama.cpp b13000 at `8b8de44c2` | W2048 | FP32 | 889.83 / 902.43 |
 | llama.cpp b13000 at `8b8de44c2` | W512 | FP32 | 829.76 / 842.70 |
 
-[Same-checkpoint prefill and decode panel](qwen4-prototype.md#matched-w2048-crystal-prefill-against-llamacpp).
+[Same-checkpoint prefill panel](qwen4-prototype.md#matched-w2048-crystal-prefill-against-llamacpp).
 
-The historical same-GGUF decode panel below used 128 output tokens. Crystal
-had 1,536 prompt tokens and prose had 88. This panel and the macOS suite use
-different prose fixture lengths. The public experiment records medians.
-The historical Ollama entry came from a separate session on the same Crystal
-prompt, GGUF and output length.
+#### Earlier warm oMLX panel
 
-| Engine and mode | Crystal TG median / max | Prose TG median / max |
-| --- | ---: | ---: |
-| Cogni-ML at `0275d923`, greedy | 45.25 / — | 47.02 / — |
-| Cogni-ML at `0275d923`, native MTP | 63.19 / — | 57.13 / — |
-| llama.cpp b13000 at `8b8de44c2`, greedy, FP16 KV | 55.27 / — | 56.53 / — |
-| Ollama, same-GGUF historical run | 66.61 / — | — |
-
-[Decode panel](qwen4-prototype.md#matched-crystal-and-prose-generation) ·
-[Ollama reference](qwen4-prototype.md#paired-qsa-projections-and-a-narrow-mhc-epilogue).
-
-A later oMLX panel used the same Crystal prompt IDs as Cogni-ML and a
-different oQ4e-mtp checkpoint. Both engines verified MTP against their
-own greedy output. Cogni-ML ran from the long-prefill development branch
-at `70e5a5c2`. PP uses a warm resident model without prefix reuse. TG
-uses a 1,536-token code prompt and 128 decode intervals. The cold Cogni-ML
-TG trial included first use of the decode pipelines, so the table reports
-one warm TG sample for that row.
+In the earlier Crystal panel, the single warm Cogni-ML MTP sample was
+89% of oMLX's median, and Cogni-ML led on standalone W2048 PP. Both engines
+used the same prompt IDs and the checkpoints listed below. Both matched
+their own greedy output in MTP. PP uses a warm resident model with a fresh
+context. TG uses a 1,536-token Crystal prompt and 128 decode intervals.
 
 | Engine and checkpoint | W2048 PP median / max | Greedy TG median / max | MTP depth 1 TG median / max |
 | --- | ---: | ---: | ---: |
 | Cogni-ML at `70e5a5c2`, UD-IQ4_XS | 1,012.72 / 1,013.57 | 57.41 / 57.41 | 82.72 / 82.72 |
 | oMLX at `8afab1cf`, oQ4e-mtp | 909.65 / 909.70 | 77.25 / 78.69 | 92.78 / 93.57 |
 
-Cogni-ML has three warm PP samples. The oMLX cells each have two samples.
+Cogni-ML has three warm PP samples and one warm TG sample per mode.
+The first Cogni-ML TG trial warmed the decode pipelines. The oMLX cells
+each have two samples.
 
 ### Inkling 2 Mini
 
