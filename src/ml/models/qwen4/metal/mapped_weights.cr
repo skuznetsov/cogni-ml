@@ -381,13 +381,17 @@ require "./batch_projection"
       end
 
       def encode(*, after : Proc(ML::Metal::CommandBuffer, Nil)? = nil,
-                 while_pending : Proc(ML::Metal::CommandBuffer, Nil)? = nil, &) : Nil
+                 while_pending : Proc(ML::Metal::CommandBuffer, Nil)? = nil,
+                 benchmark_stage : Symbol = :target, &) : Nil
         ensure_open!
         raise IO::Error.new("Nested Qwen4 Metal commands are unsupported") if @encoding
         if while_pending && (!@resident || @resident_command_pending)
           raise IO::Error.new("Overlapping Qwen4 commands require idle resident weights")
         end
         command = ML::Metal::CommandBuffer.new
+        {% if flag?(:macos_benchmark) %}
+          command.benchmark_stage = benchmark_stage
+        {% end %}
         @encoding = true
         begin
           begin

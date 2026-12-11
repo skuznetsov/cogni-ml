@@ -93,6 +93,8 @@ def summarize_samples(samples, repeats):
         if len(records) != repeats + 1:
             raise ValueError(f"{name}: expected one warmup and {repeats} samples")
         warmup, *measured = records
+        if "warmup_profile" not in warmup or any("warmup_profile" in record for record in measured):
+            raise ValueError(f"{name}: expected a warmup profile on the first sample only")
         identity = {key: warmup[key] for key in TOKEN_FIELDS}
         metrics = {}
         for record in measured:
@@ -108,7 +110,7 @@ def summarize_samples(samples, repeats):
                 "median": statistics.median(values), "min": min(values),
                 "max": max(values), "samples": values,
             }
-        cases[name] = {**identity, "metrics": metrics}
+        cases[name] = {**identity, "metrics": metrics, "warmup_profile": warmup["warmup_profile"]}
     return cases
 
 

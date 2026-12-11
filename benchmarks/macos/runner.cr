@@ -5,6 +5,7 @@ require "../../src/ml/models/qwen35/tokenizer"
 require "../../src/ml/models/inkling2/engine"
 require "../../src/ml/models/inkling2/tokenizer"
 require "../../src/ml/metal/process_lease"
+require "./warmup_profile"
 
 alias QwenCheckpoint = ML::GGUF::Qwen4::Checkpoint
 alias QwenDecoder = ML::GGUF::Qwen4::Metal::Decoder
@@ -38,17 +39,26 @@ private def fixtures : Hash(String, String)
   {"code" => code, "prose" => prose}
 end
 
-private def emit_sample(bench : BenchmarkCase, prompt : Array(Int32), &run : (Proc(Int32, Bool) -> Nil))
+private def emit_sample(bench : BenchmarkCase, prompt : Array(Int32), warmup : Bool, &run : (Proc(Int32, Bool) -> Nil))
+  profile = BenchmarkWarmupProfile.new if warmup
   ids = Array(Int32).new(bench.outputs)
   start = Time.instant
   first = second = last = start
-  run.call(->(id : Int32) do
-    last = Time.instant
-    first = last if ids.empty?
-    second = last if ids.size == 1
-    ids << id
-    ids.size < bench.outputs
-  end)
+  BenchmarkWarmupProfile.current = profile
+  begin
+    run.call(->(id : Int32) do
+      last = Time.instant
+      if ids.empty?
+        first = last
+        profile.try &.decoding!
+      end
+      second = last if ids.size == 1
+      ids << id
+      ids.size < bench.outputs
+    end)
+  ensure
+    BenchmarkWarmupProfile.current = nil
+  end
   finished = Time.instant
   raise "#{bench.name}: expected #{bench.outputs} output IDs, got #{ids.size}" unless ids.size == bench.outputs
 
@@ -62,10 +72,19 @@ private def emit_sample(bench : BenchmarkCase, prompt : Array(Int32), &run : (Pr
                steady_tg_tps: (ids.size - 2) / (last - second).total_seconds,
                e2e_ms:        (last - start).total_milliseconds}
             end
-  puts({case: bench.name, inputs: bench.inputs, prefix: bench.prefix, outputs: ids.size,
-        prompt_sha256: Digest::SHA256.hexdigest(prompt.to_json),
-        output_sha256: ids.empty? ? nil : Digest::SHA256.hexdigest(ids.to_json),
-        metrics: metrics}.to_json)
+  sample = {case: bench.name, inputs: bench.inputs, prefix: bench.prefix, outputs: ids.size,
+            prompt_sha256: Digest::SHA256.hexdigest(prompt.to_json),
+            output_sha256: ids.empty? ? nil : Digest::SHA256.hexdigest(ids.to_json),
+            metrics: metrics}
+  if profile
+    prefill_ms = ((ids.empty? ? finished : first) - start).total_milliseconds
+    # The final token can be followed by cache resolution before run returns.
+    # Use that same completion boundary for the wall and GPU intervals.
+    decode_ms = (finished - first).total_milliseconds unless ids.empty?
+    puts(sample.merge({warmup_profile: profile.summary(prefill_ms, decode_ms)}).to_json)
+  else
+    puts(sample.to_json)
+  end
   STDOUT.flush
 end
 
@@ -91,14 +110,14 @@ private def run_matrix(suite, repeats, tokenizer, &)
   end
   (repeats + 1).times do |pass|
     order = pass.odd? ? cases.reverse_each : cases.each
-    order.each { |bench| yield bench, prompts[bench.name] }
+    order.each { |bench| yield bench, prompts[bench.name], pass.zero? }
   end
 end
 
 private def run_qwen(backbone, ple, repeats)
   QwenCheckpoint.open(backbone, ple) do |checkpoint|
     tokenizer = ML::GGUF::Qwen35Tokenizer.from_gguf(checkpoint.backbone, backbone)
-    run_matrix("qwen4", repeats, tokenizer) do |bench, prompt|
+    run_matrix("qwen4", repeats, tokenizer) do |bench, prompt, warmup|
       mtp = bench.mode == "mtp"
       batch = bench.outputs.zero? ? 2048 : 1536
       decoder = QwenDecoder.new(checkpoint, prompt.size + bench.outputs, resident_weights: true,
@@ -106,7 +125,7 @@ private def run_qwen(backbone, ple, repeats)
       begin
         decoder.prefill(prompt.first(bench.prefix)) if bench.prefix > 0
         input = prompt[bench.prefix, bench.inputs]
-        emit_sample(bench, prompt) do |emit|
+        emit_sample(bench, prompt, warmup) do |emit|
           if mtp
             decoder.generate_mtp(input, bench.outputs, auto: false) { |id| emit.call(id) }
           else
@@ -131,11 +150,11 @@ private def run_inkling(model, repeats)
     fast_prefill: true, greedy_verifier: false, kv_cache: ML::GGUF::Inkling2KVCache::F32)
   begin
     tokenizer = ML::GGUF::Inkling2Tokenizer.from_gguf(engine.weights.gguf)
-    run_matrix("inkling2", repeats, tokenizer) do |bench, prompt|
+    run_matrix("inkling2", repeats, tokenizer) do |bench, prompt, warmup|
       engine.reset
       engine.prefill(prompt.first(bench.prefix)) if bench.prefix > 0
       input = prompt[bench.prefix, bench.inputs]
-      emit_sample(bench, prompt) do |emit|
+      emit_sample(bench, prompt, warmup) do |emit|
         logits = engine.prefill(input)
         unless bench.outputs.zero?
           id = InklingEngine.greedy_token_id(logits)

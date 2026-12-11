@@ -1,8 +1,9 @@
 # Apple Silicon benchmark
 
 Run the same Release build, GGUF files, and workloads on each Mac. The runner
-uses the native Metal decoders. It measures monotonic wall time with Metal
-profiling and validation disabled by the launch environment.
+uses the native Metal decoders. It collects passive Metal command timings on
+warmup only. The measured passes use monotonic wall time with GPU timing and
+Metal validation disabled.
 
 ## Run
 
@@ -32,7 +33,8 @@ Start from a quiet machine and keep other GPU workloads closed. Use comparable
 power modes and model storage if the goal is to isolate the chip. The report
 records power source and mode at the start and end,
 macOS and SDK versions, Crystal and Clang versions, chip, cores, and memory.
-Each case has one discarded warmup and three measured samples by default.
+Each case has one diagnostic warmup and three measured samples by default.
+Only measured samples contribute to the performance statistics.
 Samples run serially, alternating the order of the cases each pass.
 Use `--repeats 1` on both machines for a quick checkout test. Use the default
 for comparison and inspect the min/max spread alongside the median.
@@ -64,6 +66,28 @@ Inkling resets its sequence between samples and keeps its model resident.
   For Qwen4 MTP, final prompt-chunk draft seeding falls inside the first gap.
 - **E2E** is wall time from starting prefill to emitting the final ID. All
   timed intervals exclude model setup, tokenization, and hashing.
+
+## Warmup diagnostics
+
+Each case records `warmup_profile` in the JSON, with separate `prefill` and
+`decode` phases where applicable. The prefill phase ends at the first emitted
+token for generation cases. The decode phase runs from that token until the
+generation call returns, including any final cache resolution. Model setup and
+the untimed prefix in `pp-2048-after-2048` are outside the profile.
+
+Each phase reports wall time, the union of Metal command execution intervals
+(`gpu_ms`), that union as a percentage of wall time (`gpu_busy_pct`), and the
+remaining wall time (`uncovered_ms`). Stage totals and command counts distinguish
+normal model work (`target`) from Qwen4 MTP seed (`draft_seed`) and proposal
+(`draft`) work. MTP seed work after the first token appears under decode.
+Stage times can overlap and should be read separately from the phase total.
+If a timestamp is missing, the affected GPU totals are omitted and the
+affected stage reports its untimed command count.
+
+This is temporal command coverage. It cannot measure GPU core occupancy or
+attribute time to individual kernels inside a command buffer. The uncovered
+interval can include CPU work, submission latency, and first-use mapping.
+Compare warmup profiles as diagnostics and use the clean samples for PP/TG.
 
 ## Compare
 

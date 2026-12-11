@@ -29,7 +29,9 @@ class ComparisonTest(unittest.TestCase):
         self.candidate = copy.deepcopy(self.baseline)
         self.candidate["cases"]["code-greedy"]["metrics"]["tg_tps"]["median"] = 60.0
 
-    def test_matched_workload_gets_ratio(self):
+    def test_matched_workload_gets_ratio_despite_different_warmup(self):
+        self.baseline["cases"]["code-greedy"]["warmup_profile"] = {"decode": {"gpu_busy_pct": 70.0}}
+        self.candidate["cases"]["code-greedy"]["warmup_profile"] = {"decode": {"gpu_busy_pct": 90.0}}
         self.assertEqual(
             bench.compare_reports(self.baseline, self.candidate),
             [("code-greedy", "tg_tps", 50.0, 60.0, 1.2)],
@@ -64,6 +66,35 @@ class ComparisonTest(unittest.TestCase):
             bench.compare_reports(self.baseline, self.candidate, ["pp-2048"]),
             [("pp-2048", "prefill_ms", 10.0, 5.0, 2.0)],
         )
+
+
+class WarmupProfileTest(unittest.TestCase):
+    def setUp(self):
+        self.sample = {
+            "inputs": 2048, "prefix": 0, "outputs": 0,
+            "prompt_sha256": "prompt", "output_sha256": None,
+            "metrics": {"prefill_ms": 10.0},
+        }
+        self.profile = {
+            "prefill": {"wall_ms": 30.0, "gpu_ms": 24.0, "gpu_busy_pct": 80.0},
+        }
+        self.warmup = {
+            **self.sample, "metrics": {"prefill_ms": 30.0}, "warmup_profile": self.profile,
+        }
+
+    def test_warmup_profile_is_reported_outside_measured_statistics(self):
+        result = bench.summarize_samples({"pp-2048": [self.warmup, self.sample]}, 1)
+        self.assertEqual(result["pp-2048"]["warmup_profile"], self.profile)
+        self.assertEqual(result["pp-2048"]["metrics"]["prefill_ms"]["samples"], [10.0])
+
+    def test_profile_is_only_allowed_on_warmup(self):
+        for records in (
+            [self.sample, self.sample],
+            [self.warmup, {**self.sample, "warmup_profile": self.profile}],
+        ):
+            with self.subTest(records=records):
+                with self.assertRaisesRegex(ValueError, "warmup profile"):
+                    bench.summarize_samples({"pp-2048": records}, 1)
 
 
 if __name__ == "__main__":

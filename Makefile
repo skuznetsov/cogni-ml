@@ -989,10 +989,10 @@ $(BUILD_DIR)/hy_nomas_serial_benchmark: examples/hy_nomas_serial_benchmark.cr $(
 
 hy_nomas_serial_benchmark: $(BUILD_DIR)/hy_nomas_serial_benchmark
 
-$(BUILD_DIR)/macos_benchmark: benchmarks/macos/runner.cr $(BRIDGE_OBJ) Makefile \
+$(BUILD_DIR)/macos_benchmark: benchmarks/macos/runner.cr benchmarks/macos/warmup_profile.cr $(BRIDGE_OBJ) Makefile \
 		$(shell find src/ml -type f \( -name '*.cr' -o -name '*.metal' \))
 	@test "$(IS_DARWIN)" = Darwin || (echo "macos_benchmark requires macOS"; exit 1)
-	$(CRYSTAL) build --release $< -o $@ \
+	$(CRYSTAL) build --release -Dmacos_benchmark $< -o $@ \
 		--link-flags="-fuse-ld=/usr/bin/ld $(abspath $(BRIDGE_OBJ)) $(LINK_FLAGS)"
 
 $(BUILD_DIR)/inkling2_generate $(BUILD_DIR)/inkling2_serve: $(BUILD_DIR)/%: bin/%.cr

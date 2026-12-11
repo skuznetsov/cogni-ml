@@ -182,7 +182,8 @@ require "../greedy_head"
                         nil
                       end
                     end
-          @weights.encode(after: after, while_pending: overlap) do |encoder|
+          @weights.encode(after: after, while_pending: overlap,
+            benchmark_stage: score_last ? :draft : :draft_seed) do |encoder|
             layer = LayerWeights.new(@weights, encoder)
             enorm = layer.vector("nextn.enorm.weight")
             if embedding_weights
