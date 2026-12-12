@@ -27,6 +27,13 @@ Rich landmarks include full State/Relations/Evidence structure.
   had no all-zero MMA weight panel in `w1`, `w3` or QKV across 34
   layers. Keep the existing wide dispatch for this geometry.
   [Evidence](docs/ideogram46-metal-frontier.md#exact-mma-elision-in-the-nf4-token-tail-2026-12-12).
+- Consecutive SIMD groups in the wide M2 Max tile now process adjacent
+  32-row token blocks for the same 16-channel half. All accumulators keep
+  their ascending K8 sequence. GPU command time fell 2.33–3.16% in 18
+  paired checks against the previous 128-token assignment. Both output
+  formats and all four native 512px generation replays matched byte for
+  byte. Refresh after compiler, device, checkpoint or geometry changes.
+  [Evidence](docs/ideogram46-metal-frontier.md#simd-group-assignment-in-the-128-token-nf4-tile-2026-12-12).
 
 ### [LM-QWEN-IMAGE21-Q8-EIGHT-ROWS-2026-12-12] Reuse packed Q8 blocks across eight input rows
 

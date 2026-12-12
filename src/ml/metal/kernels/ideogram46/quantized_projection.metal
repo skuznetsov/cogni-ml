@@ -64,8 +64,14 @@ kernel void ideogram46_low_precision_projection(
     const uint first_token = group.y * TokenTile;
     const uint out_count = min(out_dim - first_out, Tile);
     const uint token_count = min(tokens - first_token, TokenTile);
+#if defined(IDEOGRAM46_NF4_WIDE_TILE)
+    // Consecutive SIMD groups process adjacent token blocks for the same channel half.
+    const uint out_base = 16 * (simd >> 2);
+    const uint token_base = 32 * (simd & 3u);
+#else
     const uint out_base = 16 * (simd & 1u);
     const uint token_base = 32 * (simd >> 1);
+#endif
     const bool active = out_base < out_count && token_base < token_count;
 
     threadgroup float weights_tile[Tile * Tile];

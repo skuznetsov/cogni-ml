@@ -264,6 +264,53 @@ paired timing series, checkpoint counts and byte comparisons. Revisit
 after a change to the checkpoint, tile utilization, compiler or MMA
 primitive.
 
+### SIMD group assignment in the 128-token NF4 tile (2026-12-12)
+
+The M2 Max wide kernel gives four adjacent SIMD groups the four 32-row
+token blocks for one 16-channel half of the tile. The previous layout
+interleaved the two channel halves. The new assignment is a permutation
+of the same eight 32×16 blocks, including in a partial tile. Fragment
+loads, the staging layout, the number of MMA calls, and each output
+accumulator's ascending K8 sequence are identical.
+
+A screen at 1122 tokens compared the original 128×32 tile with alternate
+group orders and tile shapes. The 128×32 candidates with sixteen SIMD
+groups took 18–23% longer and the generic 192×32 variant took 8.6–8.9%
+longer on the two screened projections. Eight paired ABBA/BAAB groups
+per check then confirmed that assigning the adjacent groups to the same
+channel half saved 2.33–3.16% of GPU command time (median 2.71%) across
+all 18 checks, winning 143 of 144 individual groups. The baseline
+duplicate's per-check median stayed within 0.59%. Every output byte
+matched for checkpoint `w1`, `w3` (F32), and QKV (BF16) at 1089, 1122,
+1139, 1144, 1145, and 1152 tokens. The inputs were BF16-valued synthetic
+activations. The reported metric is GPU command time.
+
+The specialized 192×32 tile keeps 32×16 blocks per SIMD group
+and uses 384 threads and 28 KiB of threadgroup memory. Direct paired
+tests at 1122 and 1145 tokens matched every byte and took 7.39–11.38%
+more GPU time than the reordered 128-token tile. Four independent MMA
+issue schedules were also bit-exact. Reversing the output-half issue order
+and preloading four activation fragments had mixed timing. Staggering
+the first activation load saved a median 0.32% against 0.40% maximum
+per-check A/A drift. Interleaving two K8 steps per token panel took
+14.26–16.73% longer than the original wide tile. The production choice
+is the reordered 128-token tile with the existing issue sequence.
+
+Four separate 512×512 native replays used the production wide shader
+and the original 12-step schedule. PNG, final latent, and conditioning
+files matched both the pinned outputs and the original wide route with
+`cmp`. Wall times ranged from 72.15 to 83.75 seconds. Separate processes
+had variable text and denoiser times. The scratch `nf4-mma-simd` reports
+retain stages, individual Metal samples, source hashes, and PNG digests.
+
+A loaded native poster denoiser alternated assignments over three
+12-step trajectories. The trace confirmed both projection output types
+and all three latents matched the pinned output. Across five warm pairs
+of two steps per arm, the median GPU step time fell 0.48%, with paired
+changes from -2.94% to +2.62%. The A/A group differed by 0.18%. This
+denoise estimate applies to the measured poster and is less stable
+than the isolated projection speedup.
+
 ## Native prompt preparation
 
 The Crystal text encoder uses the BF16 snapshot's Qwen3-VL text weights
