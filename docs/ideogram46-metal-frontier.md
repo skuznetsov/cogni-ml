@@ -150,6 +150,65 @@ and baseline-duplicate controls. The initial single-round result was
 invalidated by A/A drift. Revisit these layouts only with a changed
 geometry or an independently measured reduction in warm command time.
 
+### K32 profiling and the 128-token NF4 tile (2026-12-12)
+
+Tests on Apple M2 Max used checkpoint weights for `w1`, `w2` and QKV,
+BF16-valued synthetic activations in F32 storage, and 1144 tokens. The
+unchanged K32 shader sustained 6.20–6.35 TFLOP/s of useful matrix work.
+Each change was measured in eight warmed ABBA/BAAB groups, with a separate
+baseline-duplicate control that stayed within 0.21%.
+
+| Diagnostic change | GPU command time across three projections |
+| --- | ---: |
+| Half the MMA instructions, using both staged operands across the remaining panels | −20.4% to −17.4% |
+| Repeat each MMA with its existing operands | +45.3% to +47.2% |
+| Replace the NF4 table lookup with a cheap mapping from the same packed codes | −1.1% to +0.2% |
+| Omit the BF16 rounding on the decoded weight | −3.9% to −2.5% |
+| Reuse a 256-element K window for global loads of weights, activations, or both | −2.5% to +0.3% |
+
+These perturbations measure sensitivity of the whole dispatch. The
+arithmetic and locality probes change values and can affect scheduling,
+register allocation and cache traffic together. MMA has the strongest
+measured influence. The results do not assign additive percentages to
+GPU units or isolate threadgroup memory latency. The device exposes
+only the timestamp counter through Metal's public sampling API. The
+exact BF16 operand staging with F32 accumulation took 23.8% more GPU time
+on `w1`. Smaller K panels and different SIMD tiles also lost time in the
+screen.
+
+Set `IDEOGRAM46_NF4_WIDE=1` with
+`IDEOGRAM46_NF4_CONTIGUOUS_FRAGMENTS=1` on Apple M2 Max to use eight SIMD
+groups for a 128-token by 32-channel tile. Each SIMD group keeps its
+32-token by 16-channel accumulators and the original K8 operation order
+within each K32 panel. Packed weights are decoded to the same
+BF16-rounded values in threadgroup memory, where the panel serves twice
+as many token rows. The wide tile uses 20 KiB of threadgroup memory.
+
+The route applies at 1089–1152 tokens to 4608→12288 F32 projections and
+4608→13824 BF16 projections. The 12288→4608 `w2` ran 3.0% slower with
+the wide tile in the standalone screen and uses the existing tile.
+Clear the new flag to restore the 64-token geometry. With the final
+shader source, nine real-weight checks on `w1`, `w3` and QKV at
+1089, 1145 and 1152 tokens matched every output bit, with 3.0–4.5%
+lower GPU time and at most 0.26% control drift. The scratch
+`nf4-k32-profile/probe` directory retains individual times and source
+hashes.
+
+The loaded native poster denoiser alternated the two routes over three
+12-step trajectories. Five warm ABBA/BAAB groups showed a 3.04% median
+reduction in GPU step time, with a 2.99–4.79% range and 0.74% A/A drift.
+The route trace confirmed the expected QKV and feed-forward dispatches,
+and all three final latents matched the pinned baseline. Four separate
+native 512px replays matched the pinned and previous tuned PNG, final
+latent, and conditioning bytes. Their wall times ranged from 71.00 to
+90.40 seconds, with large timing shifts in the text encoder between
+fresh processes. The controlled denoiser comparison used one loaded
+process. Both focused projection and attention preprocessing specs
+passed with Metal API and shader validation. The scratch
+`nf4-k32-profile` reports contain both timing series and the byte
+comparisons. Refresh after changes to the compiler, hardware,
+checkpoint, schedule or geometry.
+
 ## Native prompt preparation
 
 The Crystal text encoder uses the BF16 snapshot's Qwen3-VL text weights

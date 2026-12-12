@@ -49,8 +49,13 @@ kernel void ideogram46_low_precision_projection(
     uint simd [[simdgroup_index_in_threadgroup]])
 {
     constexpr uint Tile = 32;
+#if defined(IDEOGRAM46_NF4_WIDE_TILE)
+    constexpr uint TokenTile = 128;
+    constexpr uint Threads = 256;
+#else
     constexpr uint TokenTile = 64;
     constexpr uint Threads = 128;
+#endif
     constexpr uint Fragment = 8;
     constexpr uint FragmentSize = Fragment * Fragment;
     constexpr uint WeightFragments = Tile / Fragment;
@@ -65,11 +70,17 @@ kernel void ideogram46_low_precision_projection(
 
     threadgroup float weights_tile[Tile * Tile];
     threadgroup float input_tile[TokenTile * Tile];
+#if defined(IDEOGRAM46_NF4_WIDE_TILE)
+    const uint row = tid / 8;
+    const uint column = (tid % 8) * 4;
+    const bool valid_weight = row < out_count;
+#else
     const uint row = tid / 4;
     const uint column = (tid % 4) * 8;
     const bool valid_weight = row < out_count;
     const bool valid_input = row < token_count;
     const bool valid_input_tail = row + Tile < token_count;
+#endif
     // The reference casts the row scale to BF16 before its BF16 product.
     const float row_scale = !NF4 && valid_weight ? ideogram46_round_bf16(float4(scales[first_out + row])).x : 0.0f;
     const ulong weight_start = ulong(first_out + row) * in_dim;
@@ -83,6 +94,51 @@ kernel void ideogram46_low_precision_projection(
 
     for (uint k = 0; k < in_dim; k += Tile) {
         const float scale = NF4 && valid_weight ? scales[(weight_start + k) / 64] : row_scale;
+#if defined(IDEOGRAM46_NF4_WIDE_TILE)
+        // Eight SIMD groups share a panel across 128 tokens. Each group
+        // retains its 32-token by 16-channel tile and K8 accumulation order.
+        const uint col = column;
+        float4 value(0.0f);
+        if (valid_weight) {
+            const ulong index = weight_start + k + col;
+            if (NF4) {
+                value = ideogram46_nf4(weights[index / 2], weights[index / 2 + 1], codebook);
+            } else {
+                const packed_uchar4 codes = *reinterpret_cast<device const packed_uchar4*>(weights + index);
+                value = ideogram46_e4m3fn(uint4(uchar4(codes)));
+            }
+        }
+        const float4 decoded = ideogram46_round_bf16(value * scale);
+        {
+            // Organize both operands by K fragment. Within each fragment,
+            // weights are [K][channel] and activations are [token][K].
+            const uint weight_fragment = col / Fragment * WeightFragments + row / Fragment;
+            const uint weight_slot = weight_fragment * FragmentSize + row % Fragment;
+            #pragma unroll
+            for (uint lane = 0; lane < 4; ++lane) {
+                weights_tile[weight_slot + (col % Fragment + lane) * Fragment] = decoded[lane];
+            }
+        }
+
+        #pragma unroll
+        for (uint segment = 0; segment < TokenTile / Tile; ++segment) {
+            const uint segment_row = row + segment * Tile;
+            const bool valid_input_segment = segment_row < token_count;
+            const float4 activation = valid_input_segment
+                ? float4(*reinterpret_cast<device const packed_float4*>(input + input_start +
+                    ulong(segment) * Tile * in_dim + k + col))
+                : float4(0.0f);
+            {
+                // Four 32-token segments extend the token-fragment sequence
+                // without changing the matrix-load order within any segment.
+                const uint input_fragment = col / Fragment * TokenFragments + row / Fragment;
+                const uint input_slot = input_fragment * FragmentSize + row % Fragment * Fragment + col % Fragment;
+                const uint segment_offset = segment * (Tile / Fragment) * FragmentSize;
+                *reinterpret_cast<threadgroup packed_float4*>(input_tile + input_slot + segment_offset) =
+                    packed_float4(activation);
+            }
+        }
+#else
         #pragma unroll
         for (uint j = 0; j < 8; j += 4) {
             const uint col = column + j;
@@ -124,6 +180,7 @@ kernel void ideogram46_low_precision_projection(
                 *reinterpret_cast<threadgroup packed_float4*>(input_tile + slot + Tile * Tile) = packed_float4(activation_tail);
             }
         }
+#endif
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (active) {
@@ -172,6 +229,14 @@ kernel void ideogram46_low_precision_projection(
     }
 }
 
+#if defined(IDEOGRAM46_NF4_WIDE_TILE)
+template [[host_name("ideogram46_nf4_projection_contiguous_wide")]] kernel void ideogram46_low_precision_projection<true, float, true>(
+    device const uchar*, device const float*, device const float*, device float*,
+    constant uint&, constant uint&, constant uint&, constant float*, uint2, uint, uint);
+template [[host_name("ideogram46_nf4_projection_contiguous_wide_bf16")]] kernel void ideogram46_low_precision_projection<true, ushort, true>(
+    device const uchar*, device const float*, device const float*, device ushort*,
+    constant uint&, constant uint&, constant uint&, constant float*, uint2, uint, uint);
+#else
 template [[host_name("ideogram46_fp8_projection")]] kernel void ideogram46_low_precision_projection<false, float>(
     device const uchar*, device const float*, device const float*, device float*,
     constant uint&, constant uint&, constant uint&, constant float*, uint2, uint, uint);
@@ -190,3 +255,4 @@ template [[host_name("ideogram46_nf4_projection_contiguous")]] kernel void ideog
 template [[host_name("ideogram46_nf4_projection_contiguous_bf16")]] kernel void ideogram46_low_precision_projection<true, ushort, true>(
     device const uchar*, device const float*, device const float*, device ushort*,
     constant uint&, constant uint&, constant uint&, constant float*, uint2, uint, uint);
+#endif

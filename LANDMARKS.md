@@ -6,6 +6,21 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [LM-IDEOGRAM-NF4-K32-WIDE-2026-12-12] Share a locally decoded NF4 panel across 128 tokens
+
+- With `IDEOGRAM46_NF4_CONTIGUOUS_FRAGMENTS=1`, the opt-in
+  `IDEOGRAM46_NF4_WIDE=1` uses a 128-token tile for the M2 Max
+  `w1`, `w3` and QKV projection shapes at 1089–1152 tokens, retaining
+  the K32 accumulation order. Clear the wide flag to restore the
+  64-token tile. The 64-token tile was faster for `w2`.
+- MMA count had the strongest effect in the K32 workload perturbations.
+  Nine real-weight projection comparisons were bit-exact. The loaded
+  poster denoiser used 3.04% less median warm GPU step time and matched
+  the pinned latent. Four native 512px replays matched every PNG, final
+  latent and conditioning byte. Refresh after compiler, device,
+  checkpoint, scheduler or geometry changes.
+  [Evidence](docs/ideogram46-metal-frontier.md#k32-profiling-and-the-128-token-nf4-tile-2026-12-12).
+
 ### [LM-QWEN-IMAGE21-Q8-EIGHT-ROWS-2026-12-12] Reuse packed Q8 blocks across eight input rows
 
 - On Apple M2 Max, `QWEN_IMAGE21_Q8_STATIC_8_ROWS=1` extends the static

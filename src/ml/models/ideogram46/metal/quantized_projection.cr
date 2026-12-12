@@ -8,6 +8,7 @@
       alias View = ML::GGUF::Qwen4::Metal::ExpertProjection::View
 
       private SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/ideogram46/quantized_projection.metal") }}
+      private WIDE_SOURCE = "#define IDEOGRAM46_NF4_WIDE_TILE 1\n" + SOURCE
       private TILE           = 32
       private TOKEN_TILE     = 64
       private NF4_BLOCK_SIZE = 64
@@ -51,13 +52,23 @@
         end
 
         kernel = codebook ? "ideogram46_nf4_projection" : "ideogram46_fp8_projection"
+        token_tile = TOKEN_TILE
+        threads = 128
+        source = SOURCE
         if codebook && out_dim % TILE == 0 && tokens >= 1024 && tokens <= 1536 &&
            ENV["IDEOGRAM46_NF4_CONTIGUOUS_FRAGMENTS"]? == "1" && ML::Metal::Device.instance.name == "Apple M2 Max"
           kernel += "_contiguous"
+          if ENV["IDEOGRAM46_NF4_WIDE"]? == "1" && (1089..1152).includes?(tokens) &&
+             in_dim == 4608 && out_dim == (bf16_output ? 13824 : 12288)
+            kernel += "_wide"
+            token_tile = 128
+            threads = 256
+            source = WIDE_SOURCE
+          end
         end
         kernel += "_bf16" if bf16_output
-        pipeline = ML::Metal::PipelineCache.get_or_compile(kernel, SOURCE)
-        unless pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= 128
+        pipeline = ML::Metal::PipelineCache.get_or_compile(kernel, source)
+        unless pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= threads
           raise "Unsupported Metal SIMD layout for Ideogram quantized projection"
         end
         encoder.set_pipeline(pipeline)
@@ -71,7 +82,7 @@
         if codebook
           encoder.set_buffer(codebook.buffer, 7, offset: codebook.offset, length: codebook_bytes)
         end
-        encoder.dispatch_threadgroups({(out_dim - 1) // TILE + 1, (tokens - 1) // TOKEN_TILE + 1, 1}, {128, 1, 1})
+        encoder.dispatch_threadgroups({(out_dim - 1) // TILE + 1, (tokens - 1) // token_tile + 1, 1}, {threads, 1, 1})
       end
     end
   end
