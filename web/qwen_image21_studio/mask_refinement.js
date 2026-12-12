@@ -44,7 +44,7 @@
     return Math.sqrt(red * red + green * green + blue * blue + light * light);
   }
 
-  function refine(rgba, mask, width, height, radius) {
+  function refine(rgba, mask, width, height, radius, eligible = null) {
     validateBuffers(rgba, mask, width, height, radius);
 
     const pixelCount = width * height;
@@ -148,7 +148,7 @@
         // This conservative pass only recovers likely foreground pixels. It
         // never trims existing coverage; similar-looking hair can still be an
         // uncertain match, so review the overlay when fine strands touch cloth.
-        if (labels[index]) continue;
+        if (labels[index] || (eligible && !eligible(x, y))) continue;
         const colorIndex = index * 4;
         if (rgba[colorIndex + 3] < 32) continue;
 
@@ -247,7 +247,47 @@
     return output;
   }
 
-  const api = Object.freeze({ refine });
+  function proposeFringe({ rgba, edited = null, mask, width, height, radius, bounds = null }) {
+    if (edited && edited.length !== rgba.length) {
+      throw new TypeError("Input and result RGBA data must have the same length.");
+    }
+    const left = bounds?.x ?? 0;
+    const top = bounds?.y ?? 0;
+    const right = bounds ? left + bounds.width : width;
+    const bottom = bounds ? top + bounds.height : height;
+
+    function eligible(x, y) {
+      if (x < left || x >= right || y < top || y >= bottom) return false;
+      if (!edited) return true;
+      const candidate = (y * width + x) * 4;
+      for (let channel = 0; channel < 4; channel += 1) {
+        if (Math.abs(rgba[candidate + channel] - edited[candidate + channel]) > 8) return false;
+      }
+      // The old garment color must lie next to an actual local edit.
+      for (let sy = Math.max(top, y - radius); sy < Math.min(bottom, y + radius + 1); sy += 1) {
+        for (let sx = Math.max(left, x - radius); sx < Math.min(right, x + radius + 1); sx += 1) {
+          const sample = sy * width + sx;
+          if (!mask[sample]) continue;
+          const p = sample * 4;
+          if (rgba[p + 3] < 32 || edited[p + 3] < 32) continue;
+          if (Math.abs(rgba[p] - edited[p]) >= 24 ||
+              Math.abs(rgba[p + 1] - edited[p + 1]) >= 24 ||
+              Math.abs(rgba[p + 2] - edited[p + 2]) >= 24) return true;
+        }
+      }
+      return false;
+    }
+
+    const additions = refine(rgba, mask, width, height, radius, eligible);
+    let count = 0;
+    for (let i = 0; i < additions.length; i += 1) {
+      if (mask[i]) additions[i] = 0;
+      if (additions[i]) count += 1;
+    }
+    return { additions, count };
+  }
+
+  const api = Object.freeze({ refine, proposeFringe });
   root.StudioMaskRefinement = api;
   if (typeof module === "object" && module && module.exports) module.exports = api;
 })(globalThis);

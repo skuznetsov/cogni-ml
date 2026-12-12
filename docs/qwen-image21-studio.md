@@ -71,6 +71,16 @@ edges before applying, especially where their colors blend. For a garment
 with a new silhouette, extend the mask to cover the space the new garment
 needs.
 
+**Preview fringe** works with the current painted, imported, or SAM 3
+mask. It marks likely leftover edge pixels in cyan, up to five source
+pixels from the mask and within a custom edit window. After a masked
+edit, previewing the same selection compares Input with Result to look
+for original colors beside the area the model changed. Review the
+proposal around fine hair.
+**Expand mask** adds only the marked pixels. **Cancel** keeps the
+current selection. To rerun the last edit from its original input,
+expand the mask, choose Undo, and generate again with either model.
+
 For a recolor where hair overlaps clothing, enable **Matte hair edges**
 on the selection preview. The browser estimates fractional garment
 coverage from nearby source colors in a four-pixel band. Both native

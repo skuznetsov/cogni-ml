@@ -1,7 +1,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const { refine } = require("./mask_refinement.js");
+const { refine, proposeFringe } = require("./mask_refinement.js");
 
 function setPixel(rgba, width, x, y, color, alpha = 255) {
   const offset = (y * width + x) * 4;
@@ -65,4 +65,32 @@ function createPortraitEdge() {
 }
 
 assert.throws(() => refine(new Uint8Array(16), new Uint8Array(4), 2, 2, 0), RangeError);
-console.log("mask_refinement: synthetic hair/skin, transparent, radius, ambiguity, and immutability checks passed");
+
+{
+  const { rgba, mask, width, height } = createPortraitEdge();
+  const edited = new Uint8ClampedArray(rgba);
+  for (let y = 23; y < height; y += 1) {
+    for (let x = 43; x < width; x += 1) setPixel(edited, width, x, y, [23, 80, 98]);
+  }
+  setPixel(edited, width, 50, 20, [23, 80, 98]);
+  mask[25 * width + 52] = 127;
+  const originalMask = mask.slice();
+  const at = (x, y) => y * width + x;
+  const bounds = { x: 0, y: 0, width: 56, height };
+  const proposal = proposeFringe({ rgba, edited, mask, width, height, radius: 4, bounds });
+
+  assert.ok(proposal.count > 0);
+  assert.equal(proposal.additions[at(50, 21)], 255, "include the unchanged knit beside the edit");
+  assert.equal(proposal.additions[at(50, 20)], 0, "do not add an already recolored pixel");
+  assert.equal(proposal.additions[at(57, 21)], 0, "do not add outside the edit window");
+  assert.equal(proposal.additions[at(52, 25)], 0, "do not replace partial coverage");
+  assert.equal(proposal.additions[at(15, 21)], 0, "do not add the nearby hair");
+  assert.equal(proposal.additions[at(31, 21)], 0, "do not add nearby skin");
+  assert.deepEqual(mask, originalMask, "preview must leave the mask untouched");
+  assert.equal(proposeFringe({ rgba, edited: rgba, mask, width, height, radius: 4 }).count, 0,
+    "a completed edit without a local color change cannot show a leftover fringe");
+  assert.ok(proposeFringe({ rgba, mask, width, height, radius: 4 }).count > 0,
+    "a painted or uploaded mask can be previewed before generation");
+}
+
+console.log("mask_refinement: contour and fringe preview checks passed");

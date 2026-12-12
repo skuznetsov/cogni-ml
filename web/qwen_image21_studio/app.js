@@ -21,6 +21,8 @@
     generationPrompt: byId("generation-prompt"), generationWidth: byId("generation-width"), generationHeight: byId("generation-height"), generationSeed: byId("generation-seed"), generationSteps: byId("generation-steps"), generationStepsValue: byId("generation-steps-value"), generateButton: byId("generate-button"), generateNote: byId("generate-capability-note"),
     paintTool: byId("paint-tool"), eraseTool: byId("erase-tool"), clearMask: byId("clear-mask-button"), brushSize: byId("brush-size"), brushSizeValue: byId("brush-size-value"), importMask: byId("import-mask-button"), maskHint: byId("mask-hint"),
     useModelPixels: byId("use-model-pixels"),
+    fringePreview: byId("fringe-preview-button"), fringeApply: byId("fringe-apply-button"),
+    fringeCancel: byId("fringe-cancel-button"), fringeStatus: byId("fringe-status"),
     samModeButton: byId("sam-mode-button"), samModeLabel: byId("sam-mode-label"), samPanel: byId("sam-panel"), samPositive: byId("sam-positive-button"), samNegative: byId("sam-negative-button"), samStatus: byId("sam-selection-status"), samPreview: byId("sam-preview-button"), samApply: byId("sam-apply-button"), samReset: byId("sam-reset-button"), samCancel: byId("sam-cancel-button"),
     samEdgeControls: byId("sam-edge-controls"), samEdgeRefine: byId("sam-edge-refine"), samEdgeRadius: byId("sam-edge-radius"), samEdgeWidth: byId("sam-edge-width"),
     samHairOption: byId("sam-hair-option"), samHairMatte: byId("sam-hair-matte"),
@@ -40,6 +42,9 @@
   let maskReferences = null;
   let maskWidth = 0;
   let maskHeight = 0;
+  let maskVersion = 0;
+  let submittedMaskVersion = null;
+  let fringePreview = null;
   let segmentationAvailable = false;
   let samMode = false;
   let samPointLabel = 1;
@@ -327,6 +332,7 @@
     maskHeight = height;
     maskPixels = new Uint8Array(size);
     maskReferences = null;
+    markMaskChanged();
     renderMaskOverlay();
     updateMaskLabels();
   }
@@ -386,7 +392,7 @@
     }
     const context = canvas.getContext("2d");
     context.clearRect(0, 0, maskWidth, maskHeight);
-    const preview = activeSamPreview();
+    const preview = fringePreview?.additions || activeSamPreview();
     if (preview) {
       const data = new Uint8ClampedArray(preview.length * 4);
       for (let index = 0, target = 0; index < preview.length; index += 1, target += 4) {
@@ -394,7 +400,7 @@
         data[target] = 63;
         data[target + 1] = 190;
         data[target + 2] = 196;
-        data[target + 3] = Math.round(coverage * 0.58);
+        data[target + 3] = Math.round(coverage * (fringePreview ? 0.9 : 0.58));
       }
       context.putImageData(new ImageData(data, maskWidth, maskHeight), 0, 0);
     }
@@ -492,6 +498,7 @@
       return;
     }
     if (!segmentationContext()) return;
+    clearFringePreview();
     resetSamState(false);
     // Comparison mode can show the previous revision in the input canvas. SAM
     // always segments documentState.revision, so clear that temporary image and
@@ -610,6 +617,77 @@
     }
   }
 
+  function readImagePixels(image, width, height) {
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const drawing = canvas.getContext("2d", { willReadFrequently: true });
+    drawing.drawImage(image, 0, 0);
+    return drawing.getImageData(0, 0, width, height).data;
+  }
+
+  function setFringeStatus(message) {
+    ui.fringeStatus.textContent = message;
+    ui.fringeStatus.hidden = !message;
+  }
+
+  function clearFringePreview() {
+    if (fringePreview) {
+      fringePreview = null;
+      renderSamOverlay();
+    }
+    setFringeStatus("");
+  }
+
+  function markMaskChanged() {
+    maskVersion += 1;
+    clearFringePreview();
+  }
+
+  function previewFringe() {
+    if (ui.fringePreview.disabled || !sourceImage) return;
+    clearFringePreview();
+    try {
+      const bounds = windowMode === "custom" ? readWindowBounds(false) : null;
+      const againstResult = Boolean(compareImage && maskVersion === submittedMaskVersion);
+      const rgba = readImagePixels(againstResult ? compareImage : sourceImage, maskWidth, maskHeight);
+      const edited = againstResult ? readImagePixels(sourceImage, maskWidth, maskHeight) : null;
+      const proposal = globalThis.StudioMaskRefinement.proposeFringe({
+        rgba, edited, mask: maskPixels, width: maskWidth, height: maskHeight, radius: 5, bounds
+      });
+      if (proposal.count) {
+        fringePreview = { ...proposal, againstResult };
+        setFringeStatus(`${proposal.count.toLocaleString()} suggested pixels in cyan. Review fine edges before expanding.`);
+        if (compareImage && !againstResult) setCurrentView("result");
+        renderSamOverlay();
+      } else {
+        setFringeStatus("No likely fringe found within 5 pixels of the mask.");
+      }
+    } catch (error) {
+      setFringeStatus(escapeError(error));
+    }
+    updateUi();
+    if (fringePreview) ui.fringeApply.focus({ preventScroll: true });
+  }
+
+  function applyFringePreview() {
+    if (!fringePreview || ui.fringeApply.disabled) return;
+    const { additions, count, againstResult } = fringePreview;
+    clearFringePreview();
+    // Accepting a fringe proposal extends this selection for a retry.
+    for (let i = 0; i < additions.length; i += 1) {
+      if (additions[i]) maskPixels[i] = 255;
+    }
+    renderMaskOverlay();
+    updateMaskLabels();
+    setFringeStatus(againstResult
+      ? `Added ${count.toLocaleString()} pixels. Use Undo to retry from the input with the expanded mask.`
+      : `Added ${count.toLocaleString()} pixels to the edit mask.`);
+    if (againstResult || !compareImage) setCurrentView("input");
+    else updateUi();
+    ui.fringePreview.focus({ preventScroll: true });
+  }
+
   function refineSamPreview() {
     const context = segmentationContext();
     if (!isCurrentSegmentationContext(context) || !samPreviewPixels || samPending || requestBusy || isRunning()) return;
@@ -618,12 +696,7 @@
     if (ui.samEdgeRefine.checked || ui.samHairMatte.checked) {
       try {
         // The preview and its color references belong to the active source revision.
-        const canvas = document.createElement("canvas");
-        canvas.width = context.width;
-        canvas.height = context.height;
-        const drawing = canvas.getContext("2d", { willReadFrequently: true });
-        drawing.drawImage(sourceImage, 0, 0);
-        const rgba = drawing.getImageData(0, 0, context.width, context.height).data;
+        const rgba = readImagePixels(sourceImage, context.width, context.height);
         const radius = Number(ui.samEdgeRadius.value);
         if (ui.samEdgeRefine.checked) {
           samRefinedPixels = globalThis.StudioMaskRefinement.refine(rgba, samPreviewPixels, context.width, context.height, radius);
@@ -665,6 +738,7 @@
     }
     maskPixels = new Uint8Array(activeSamPreview());
     maskReferences = samMatte?.references || null;
+    markMaskChanged();
     renderMaskOverlay();
     updateMaskLabels();
     resetSamState(true);
@@ -695,7 +769,6 @@
     ui.resultImage.hidden = showInput;
     ui.sourceCanvas.hidden = !showInput;
     ui.maskOverlay.hidden = !showInput || !hasImage();
-    ui.segmentationPreview.hidden = !showInput || !samMode || !hasImage();
     ui.windowOverlay.hidden = !showInput || windowMode !== "custom" || !hasImage();
     if (showInput) renderCanvasImage(currentInputImage());
     else if (sourceImage) {
@@ -769,6 +842,7 @@
     const hadPaintedMask = sameDocument && hasPaintedMask();
     const nextDimensions = `${payload.width}x${payload.height}`;
     if (!sameDocument || oldRevision !== nextRevision || oldImageUrl !== nextImageUrl) {
+      clearFringePreview();
       resetSamState(true);
       maskReferences = null;
     }
@@ -924,6 +998,7 @@
     const windowIssue = imageAvailable ? unsupportedWindowMessage(model) : "";
     const promptReady = ui.generationPrompt.value.trim().length > 0;
     const editPromptReady = ui.editPrompt.value.trim().length > 0;
+    const maskReady = hasPaintedMask();
 
     ui.emptyStage.hidden = imageAvailable || running;
     ui.imageStage.hidden = !imageAvailable;
@@ -940,14 +1015,22 @@
     ui.modelSelect.disabled = !models.some((candidate) => candidate.available !== false) || requestBusy || running;
     ui.useModelPixels.disabled = !imageAvailable || requestBusy || running || samMode;
     ui.generateButton.disabled = !statusPayload || !canGenerate || !promptReady || requestBusy || running;
-    ui.editButton.disabled = !statusPayload || !canEdit || Boolean(windowIssue) || !imageAvailable || !editPromptReady || !hasPaintedMask() || requestBusy || running || samMode || !state || state.revision === null || state.revision === undefined;
+    ui.editButton.disabled = !statusPayload || !canEdit || Boolean(windowIssue) || !imageAvailable || !editPromptReady || !maskReady || requestBusy || running || samMode || Boolean(fringePreview) || !state || state.revision === null || state.revision === undefined;
     ui.undo.disabled = !state || !state.can_undo || requestBusy || running;
     ui.redo.disabled = !state || !state.can_redo || requestBusy || running;
     ui.download.disabled = !imageAvailable || !state || !state.image_url;
     ui.resultView.disabled = !imageAvailable || !compareImage || running;
     ui.sourceView.disabled = !imageAvailable || running;
     ui.maskOverlay.style.cursor = samMode ? (samPointLabel === 1 ? "crosshair" : "not-allowed") : (tool === "erase" ? "not-allowed" : "crosshair");
-    ui.segmentationPreview.hidden = !imageAvailable || currentView !== "input" || !samMode;
+    ui.segmentationPreview.hidden = !imageAvailable || !(fringePreview || (currentView === "input" && samMode));
+    const canPreviewFringe = imageAvailable && sourceImage?.src === imageUrlFromState(state) &&
+      maskReady && !samMode && !requestBusy && !running &&
+      ui.maskOverlay.dataset.drawing !== "true" && (windowMode !== "custom" || Boolean(readWindowBounds(false)));
+    ui.fringePreview.hidden = Boolean(fringePreview);
+    ui.fringePreview.disabled = !canPreviewFringe || !globalThis.StudioMaskRefinement?.proposeFringe;
+    ui.fringeApply.hidden = !fringePreview;
+    ui.fringeApply.disabled = !canPreviewFringe || !fringePreview;
+    ui.fringeCancel.hidden = !fringePreview;
     ui.samModeButton.hidden = !segmentationAvailable;
     ui.samModeButton.disabled = !imageAvailable || !segmentationContext() || requestBusy || running;
     ui.samModeButton.classList.toggle("is-active", samMode);
@@ -995,7 +1078,7 @@
     const generationNote = !statusPayload ? "Connect to the local studio to generate." : !model || model.available === false ? "This model is not available." : !canGenerate ? "This model does not support prompt generation." : "Images are generated on this machine.";
     ui.generateNote.textContent = generationNote;
     ui.generateNote.classList.toggle("is-warning", !canGenerate);
-    const editNote = samMode ? "Apply or cancel the SAM 3 selection before generating an edit." : !statusPayload ? "Connect to the local studio to edit." : !model || model.available === false ? "This model is not available." : !canEdit ? "Masked editing is not enabled for this model. Switch to a model with edit support." : windowIssue ? windowIssue : !hasPaintedMask() ? "Paint a white area or import a mask to enable editing." : !editPromptReady ? "Add an instruction for the selected area." : "White mask areas are regenerated; black areas are preserved.";
+    const editNote = samMode ? "Apply or cancel the SAM 3 selection before generating an edit." : fringePreview ? "Apply or cancel the fringe preview before generating an edit." : !statusPayload ? "Connect to the local studio to edit." : !model || model.available === false ? "This model is not available." : !canEdit ? "Masked editing is not enabled for this model. Switch to a model with edit support." : windowIssue ? windowIssue : !maskReady ? "Paint a white area or import a mask to enable editing." : !editPromptReady ? "Add an instruction for the selected area." : "White mask areas are regenerated; black areas are preserved.";
     ui.editNote.textContent = editNote;
     ui.editNote.classList.toggle("is-warning", !canEdit);
     ui.maskHint.textContent = ui.useModelPixels.checked
@@ -1007,6 +1090,7 @@
   }
 
   function setWindowMode(mode) {
+    clearFringePreview();
     windowMode = mode;
     document.querySelectorAll(".context-button").forEach((button) => {
       const active = button.dataset.window === mode;
@@ -1089,6 +1173,7 @@
     const point = pointerPosition(event);
     if (!point) return;
     event.preventDefault();
+    markMaskChanged();
     try { ui.maskOverlay.setPointerCapture(event.pointerId); } catch (_) { /* Pointer capture is optional. */ }
     const value = tool === "paint" ? 255 : 0;
     paintCircle(point.x, point.y, brushSize, value);
@@ -1122,6 +1207,7 @@
 
   function clearMask() {
     if (!maskPixels || !hasPaintedMask()) return;
+    markMaskChanged();
     maskPixels.fill(0);
     maskReferences = null;
     renderMaskOverlay();
@@ -1357,7 +1443,7 @@
 
   async function runEdit() {
     const model = selectedModel();
-    if (!documentState || !hasImage() || !model || !model.can_edit || !hasPaintedMask() || requestBusy || isRunning() || samMode) return;
+    if (!documentState || !hasImage() || !model || !model.can_edit || !hasPaintedMask() || requestBusy || isRunning() || samMode || fringePreview) return;
     if (unsupportedWindowMessage(model)) {
       updateUi();
       return;
@@ -1370,6 +1456,7 @@
     updateUi();
     showNote("Encoding the grayscale edit mask…");
     try {
+      const editMaskVersion = maskVersion;
       const useModelPixels = ui.useModelPixels.checked;
       const matte = useModelPixels ? undefined : encodeMatteReferences();
       const mask = await encodeMaskPngBase64(useModelPixels);
@@ -1385,6 +1472,7 @@
         model: model.id
       };
       const payload = await requestJson(`/api/documents/${encodeURIComponent(documentState.id)}/edit`, jsonOptions("POST", body));
+      submittedMaskVersion = editMaskVersion;
       await applyDocumentState(payload, "edit-start");
       showNote("Masked edit queued. The input stays available while the result is generated.");
     } catch (error) {
@@ -1515,6 +1603,7 @@
     try {
       const decoded = await decodeGrayscalePng(file);
       if (decoded.width !== maskWidth || decoded.height !== maskHeight) throw new Error(`Mask dimensions must match the source (${maskWidth} × ${maskHeight}).`);
+      markMaskChanged();
       maskPixels = decoded.pixels;
       maskReferences = null;
       renderMaskOverlay();
@@ -1546,6 +1635,7 @@
     pollTimer = null;
     safeStorage.remove(DOCUMENT_KEY);
     clearDocumentUrl();
+    clearFringePreview();
     resetSamState(true);
     documentState = null;
     sourceImage = null;
@@ -1600,6 +1690,13 @@
     ui.imageFile.addEventListener("change", () => void handleImageFile(ui.imageFile.files && ui.imageFile.files[0]));
     ui.maskFile.addEventListener("change", () => void importMaskFile(ui.maskFile.files && ui.maskFile.files[0]));
     ui.importMask.addEventListener("click", () => ui.maskFile.click());
+    ui.fringePreview.addEventListener("click", previewFringe);
+    ui.fringeApply.addEventListener("click", applyFringePreview);
+    ui.fringeCancel.addEventListener("click", () => {
+      clearFringePreview();
+      updateUi();
+      ui.fringePreview.focus({ preventScroll: true });
+    });
     ui.generateButton.addEventListener("click", () => void generateImage());
     ui.editButton.addEventListener("click", () => void runEdit());
     ui.undo.addEventListener("click", () => void historyAction("undo"));
@@ -1641,7 +1738,7 @@
     ui.maskOverlay.addEventListener("pointercancel", endStroke);
     ui.maskOverlay.addEventListener("lostpointercapture", endStroke);
     document.querySelectorAll(".context-button").forEach((button) => button.addEventListener("click", () => setWindowMode(button.dataset.window)));
-    [ui.windowX, ui.windowY, ui.windowWidth, ui.windowHeight].forEach((input) => input.addEventListener("input", () => { readWindowBounds(false); updateWindowOverlay(); updateUi(); }));
+    [ui.windowX, ui.windowY, ui.windowWidth, ui.windowHeight].forEach((input) => input.addEventListener("input", () => { clearFringePreview(); readWindowBounds(false); updateWindowOverlay(); updateUi(); }));
     ui.sourceView.addEventListener("click", () => setCurrentView("input"));
     ui.resultView.addEventListener("click", () => setCurrentView("result"));
     byId("fit-button").addEventListener("click", () => { renderCanvasImage(currentInputImage()); ui.canvasViewport.scrollIntoView({ block: "nearest", behavior: "smooth" }); });
