@@ -3,9 +3,17 @@ using namespace metal;
 
 #define KEY_TILE 8
 
-// Each SIMDgroup follows one query. All four share the same K/V tile.
+#ifdef IDEOGRAM_ATTENTION_QUERY8
+#define IDEOGRAM_QUERY_KERNEL ideogram46_attention_query_tiled_query8_f32
+#define IDEOGRAM_QUERY_ROWS 8
+#else
+#define IDEOGRAM_QUERY_KERNEL ideogram46_attention_query_tiled_f32
+#define IDEOGRAM_QUERY_ROWS 4
+#endif
+
+// Each SIMDgroup follows one query; all SIMDgroups share the same K/V tile.
 // The eight 32-lane dot partials and the softmax updates keep their original order.
-kernel void ideogram46_attention_query_tiled_f32(
+kernel void IDEOGRAM_QUERY_KERNEL(
     device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
     device const float *v [[buffer(2)]], device float *y [[buffer(3)]],
     constant uint &nq [[buffer(4)]], constant uint &nk [[buffer(5)]],
@@ -15,7 +23,7 @@ kernel void ideogram46_attention_query_tiled_f32(
     uint sg [[simdgroup_index_in_threadgroup]]) {
     if (dim != 256) return;
     const uint head = group % heads;
-    const uint query = (group / heads) * 4 + sg;
+    const uint query = (group / heads) * IDEOGRAM_QUERY_ROWS + sg;
     const bool active = query < nq;
     const uint qb = (query * heads + head) * 256;
 
@@ -30,7 +38,7 @@ kernel void ideogram46_attention_query_tiled_f32(
     float running_sum = 0.0f;
 
     for (uint key_start = 0; key_start < nk; key_start += KEY_TILE) {
-        for (uint index = tid * 4; index < KEY_TILE * 256; index += 128 * 4) {
+        for (uint index = tid * 4; index < KEY_TILE * 256; index += IDEOGRAM_QUERY_ROWS * 32 * 4) {
             const uint key = key_start + index / 256;
             const uint offset = index % 256;
             float4 key_value = 0.0f;

@@ -6,6 +6,25 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [LM-IDEOGRAM-QUERY8-2026-12-12] Eight queries share an eight-key K/V tile
+
+- `IDEOGRAM46_ATTENTION_QUERY8=1` uses 256 threads on the existing
+  M2 Max tiled attention route for 1024–1536 tokens. Each query retains
+  the existing dot reduction, online softmax and key iteration order.
+- At 1144 tokens and 18 heads, the standalone kernel took 28.10 ms
+  over eight paired measurements, down from 34.55 ms. Both query
+  geometries matched the dense output for this shape and for a 9×17 tail.
+  A separate two-query, sixteen-key tile matched both outputs and took
+  128.06 ms against 34.11 ms for the original four-query tile.
+  In the native poster denoiser, five warm ABBA/BAAB groups cut median
+  step time by 4.50%, with 0.12% A/A drift and identical final latents.
+- All four pinned 12-step 512px replays matched final PNG and latent
+  bytes. The saved 1340-token sweater edit selected the eight-query
+  kernel 408 times and matched its final latent.
+  Clear the flag to restore the four-query tile. Refresh after changes
+  to hardware, compiler, checkpoint, geometry, or schedule. The
+  `denoise-pass4` reports contain the timings, branch trace and byte comparisons.
+
 ### [LM-QWEN-IMAGE21-Q56-WIDE-2026-12-12] Reuse a locally unpacked weight tile across 64 input rows
 
 - The opt-in `QWEN_IMAGE21_Q56_WIDE=1` uses 256 threads and 16 KiB of
