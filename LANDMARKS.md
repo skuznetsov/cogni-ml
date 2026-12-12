@@ -40268,6 +40268,17 @@ Refresh after source/toolchain/device/model/workload changes.
   Model choice applies to the next job. A job binds to the revision
   and history epoch it started from. Refresh on changes to geometry,
   mask decoding, compositing, snapshot serialization or job ownership.
+- Native SAM 3 previews bind to the current revision and history epoch and
+  share the native job lease. The browser displays the active revision
+  in selection mode and applies an exact replacement of the editable mask.
+  On a 640×512 red sweater portrait, the first click isolated 1,597 pixels
+  of knit. Five include and four exclude points yielded a 45,436-pixel mask
+  with a better garment contour and residual uncertainty at loose hair.
+  Both Qwen Q4 and Ideogram NF4 changed all 45,436 selected pixels and
+  preserved all 1,128,976 zero-mask RGBA bytes on this case. The mask left
+  a thin rim of the red knit near the neckline and hair.
+  Rerun the same browser and HTTP clicks after changes to coordinates,
+  mask decoding, checkpoint, tracker, or the Metal accumulator patch.
 - Qwen Q4 changed a yellow blazer into a teal quilted jacket on an Ideogram
   NF4 draft. The browser-facing run used a `16,96,480,416` crop, compared
   672,132 zero-mask RGBA bytes, and verified the exact Undo and Redo PNGs.

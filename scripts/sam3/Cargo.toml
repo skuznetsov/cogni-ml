@@ -1,0 +1,15 @@
+[package]
+name = "cogni-sam3-click"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "sam3-click"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+eyre = "0.6"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp"] }
+sam3rs = { version = "=0.4.0", default-features = false }

@@ -66,6 +66,7 @@
               <div class="image-stage" id="image-stage" hidden>
                 <canvas id="source-canvas" aria-label="Source image"></canvas>
                 <canvas id="mask-overlay" aria-label="Paint the areas to regenerate"></canvas>
+                <canvas id="segmentation-preview" aria-hidden="true"></canvas>
                 <div class="window-overlay" id="window-overlay" aria-hidden="true" hidden></div>
                 <img id="result-image" alt="Generated image result" hidden>
               </div>
@@ -130,6 +131,24 @@
 
             <section class="inspector-section edit-section" id="edit-section" hidden>
               <div class="section-heading"><div><h2>Refine the image</h2></div></div>
+              <button class="button button-light button-small sam-mode-button" id="sam-mode-button" type="button" aria-pressed="false" hidden><span aria-hidden="true">✣</span> <span id="sam-mode-label">Select with SAM 3</span></button>
+              <div class="sam-panel" id="sam-panel" hidden>
+                <div class="sam-panel-heading"><strong>Click to guide the selection</strong></div>
+                <p class="sam-copy">Include points on the object, add Exclude points to refine, then preview. Replace mask overwrites the current edit mask; Cancel keeps it unchanged.</p>
+                <div class="sam-point-tools" role="group" aria-label="SAM point type">
+                  <button class="sam-point-button is-active" id="sam-positive-button" data-label="1" type="button" aria-pressed="true"><span aria-hidden="true">＋</span> Include</button>
+                  <button class="sam-point-button" id="sam-negative-button" data-label="0" type="button" aria-pressed="false"><span aria-hidden="true">−</span> Exclude</button>
+                </div>
+                <p class="sam-selection-status" id="sam-selection-status" role="status" aria-live="polite">No points yet. Add at least one include point.</p>
+                <div class="sam-actions">
+                  <button class="button button-primary button-small" id="sam-preview-button" type="button" disabled>Preview selection</button>
+                  <button class="button button-light button-small" id="sam-apply-button" type="button" disabled>Replace mask</button>
+                </div>
+                <div class="sam-secondary-actions">
+                  <button class="text-button" id="sam-reset-button" type="button" disabled>Reset points</button>
+                  <button class="text-button" id="sam-cancel-button" type="button">Cancel</button>
+                </div>
+              </div>
               <div class="mask-tools" aria-label="Mask brush tools">
                 <button class="tool-button is-active" id="paint-tool" type="button" aria-pressed="true"><span class="tool-icon paint-icon" aria-hidden="true">◉</span><span>Paint</span><kbd>B</kbd></button>
                 <button class="tool-button" id="erase-tool" type="button" aria-pressed="false"><span class="tool-icon erase-icon" aria-hidden="true">◌</span><span>Erase</span><kbd>E</kbd></button>

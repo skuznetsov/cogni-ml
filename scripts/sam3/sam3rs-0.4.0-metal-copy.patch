@@ -1,0 +1,24 @@
+--- a/src/metal/kernels/attention.metal
++++ b/src/metal/kernels/attention.metal
+@@ -225,7 +225,9 @@
+     auto p0 = pv.template get_left_input_cooperative_tensor<float, float, float>(s);
+     // named accumulators, since cooperative tensors can't form arrays; unused ones fold away
+     auto o0 = pv.template get_destination_cooperative_tensor<decltype(p0), decltype(mv0), float>();
+-    auto o1 = o0, o2 = o0, o3 = o0;
++    auto o1 = pv.template get_destination_cooperative_tensor<decltype(p0), decltype(mv0), float>();
++    auto o2 = pv.template get_destination_cooperative_tensor<decltype(p0), decltype(mv0), float>();
++    auto o3 = pv.template get_destination_cooperative_tensor<decltype(p0), decltype(mv0), float>();
+     static_assert(NC <= 4, "values at most 256 wide");
+     auto each = [&](auto f) {
+         f(o0, 0);
+@@ -358,7 +360,9 @@
+     auto mv0 = tv.template slice<DC, COOP_BK>(0, 0);
+     auto s = qk.template get_destination_cooperative_tensor<decltype(mq), decltype(mk0), float>();
+     auto o0 = pv.template get_destination_cooperative_tensor<decltype(mp), decltype(mv0), float>();
+-    auto o1 = o0, o2 = o0, o3 = o0;
++    auto o1 = pv.template get_destination_cooperative_tensor<decltype(mp), decltype(mv0), float>();
++    auto o2 = pv.template get_destination_cooperative_tensor<decltype(mp), decltype(mv0), float>();
++    auto o3 = pv.template get_destination_cooperative_tensor<decltype(mp), decltype(mv0), float>();
+     static_assert(NC <= 4, "values at most 256 wide");
+     auto each = [&](auto f) {
+         f(o0, 0);

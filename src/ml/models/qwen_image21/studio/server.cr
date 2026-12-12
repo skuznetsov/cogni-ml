@@ -6,6 +6,7 @@ require "../../../core/png_decode"
 require "../edit_mask"
 require "./store"
 require "./backend"
+require "./sam3_backend"
 
 module ML::QwenImage21::Studio
   class App
@@ -18,12 +19,14 @@ module ML::QwenImage21::Studio
     def initialize(@store : Store, @backend : NativeBackend, @port : Int32)
       @closed = false
       @thread_mutex = Mutex.new
+      @sam3 = SAM3Backend.new
       FileUtils.mkdir_p(File.join(@store.root, "tmp"))
     end
 
     def close : Nil
       @thread_mutex.synchronize { @closed = true }
       @backend.close
+      @sam3.close
     end
 
     def call(context : HTTP::Server::Context) : Nil
@@ -48,7 +51,7 @@ module ML::QwenImage21::Studio
       error(context, 409, ex.message || "another image job is running")
     rescue ex : Store::CapacityError
       error(context, 507, ex.message || "studio storage limit reached")
-    rescue ex : NativeBackend::UnavailableError
+    rescue ex : NativeBackend::UnavailableError | SAM3Backend::UnavailableError
       error(context, 503, ex.message || "native model is unavailable")
     rescue ex : KeyError
       error(context, 404, ex.message || "document not found")
@@ -78,12 +81,16 @@ module ML::QwenImage21::Studio
         upload_document(context)
       elsif method == "POST" && path == "/api/generations"
         create_generation(context)
+      elsif method == "GET" && path == "/api/segmentation"
+        json(context, {available: @sam3.available?})
       elsif method == "GET" && (match = path.match(/\A\/api\/documents\/([^\/]+)\/revisions\/([^\/]+)\.png\z/))
         serve_revision(context, match[1], match[2])
       elsif method == "GET" && (match = path.match(/\A\/api\/documents\/([^\/]+)\z/))
         json(context, @store.document(match[1]))
       elsif method == "POST" && (match = path.match(/\A\/api\/documents\/([^\/]+)\/edit\z/))
         edit_document(context, match[1])
+      elsif method == "POST" && (match = path.match(/\A\/api\/documents\/([^\/]+)\/segment\z/))
+        segment_document(context, match[1])
       elsif method == "POST" && (match = path.match(/\A\/api\/documents\/([^\/]+)\/(undo|redo)\z/))
         history_action(context, match[1], match[2])
       else
@@ -185,6 +192,33 @@ module ML::QwenImage21::Studio
       revision = required_string(fields, "revision")
       state = action == "undo" ? @store.undo(id, revision) : @store.redo(id, revision)
       json(context, state)
+    end
+
+    private def segment_document(context : HTTP::Server::Context, id : String) : Nil
+      raise SAM3Backend::UnavailableError.new("native SAM 3 is unavailable") unless @sam3.available?
+      fields = json_body(context, 4 * 1024).as_h
+      revision = required_string(fields, "base_revision_id")
+      points = fields["points"]?.try(&.as_a?)
+      unless points && points.size.in?(1..SAM3Backend::MAX_POINTS)
+        raise ArgumentError.new("selection needs 1 to #{SAM3Backend::MAX_POINTS} points")
+      end
+
+      image = @store.with_selection_source(id, revision) do |source|
+        clicks = points.map do |point|
+          point_fields = point.as_h
+          SAM3Backend::Point.new(
+            required_int(point_fields, "x", 0, source.width - 1),
+            required_int(point_fields, "y", 0, source.height - 1),
+            required_int(point_fields, "label", 0, 1),
+          )
+        end
+        raise ArgumentError.new("selection needs a foreground point") unless clicks.any? { |click| click.label == 1 }
+        directory = File.join(@store.root, "tmp", "sam3-#{UUID.random}")
+        @sam3.preview(source, clicks, directory)
+      end
+      context.response.content_type = "image/png"
+      context.response.content_length = image.size
+      context.response.write(image)
     end
 
     private def schedule_job(input : JobInput, job_dir : String? = nil) : Nil

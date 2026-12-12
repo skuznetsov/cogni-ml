@@ -24,6 +24,7 @@ module ML::QwenImage21::Studio
 
     record JobToken, document_id : String, job_id : String, source_revision : String?, source_epoch : Int64,
       model : String, operation : String
+    record SelectionSource, path : String, width : Int32, height : Int32
 
     getter root : String
 
@@ -141,6 +142,35 @@ module ML::QwenImage21::Studio
         raise KeyError.new("revision image missing") unless File.file?(path)
         path
       end
+    end
+
+    # A preview consumes the same native resources as an image job, but
+    # holds no document job record and writes no history or snapshot.
+    def with_selection_source(id : String, revision : String, &)
+      validate_id!(id, "document id")
+      validate_id!(revision, "revision")
+      lease = new_id
+      source, epoch = @mutex.synchronize do
+        ensure_idle!
+        doc = document!(id)
+        raise ConflictError.new("document revision conflict") unless current_revision(doc) == revision
+        snapshot = doc["snapshots"][revision]
+        path = snapshot_path(id, revision)
+        raise KeyError.new("revision image missing") unless File.file?(path)
+        source = SelectionSource.new(path, snapshot["width"].as_i, snapshot["height"].as_i)
+        @active_job_id = lease
+        {source, doc["epoch"].as_i64}
+      end
+      preview = yield source
+      @mutex.synchronize do
+        doc = document!(id)
+        unless current_revision(doc) == revision && doc["epoch"].as_i64 == epoch
+          raise ConflictError.new("document revision changed during selection")
+        end
+      end
+      preview
+    ensure
+      @mutex.synchronize { @active_job_id = nil if lease && @active_job_id == lease }
     end
 
     def undo(id : String, expected_revision : String) : JSON::Any

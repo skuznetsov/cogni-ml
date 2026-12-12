@@ -7,18 +7,20 @@
   const MAX_MASK_PIXELS = 16_777_216;
   const MAX_MASK_SIDE = 4096;
   const MAX_MASK_FILE_BYTES = 64 * 1024 * 1024;
+  const MAX_SEGMENTATION_POINTS = 16;
 
   const byId = (id) => document.getElementById(id);
   const ui = {
     connection: byId("connection-status"), newImage: byId("new-image-button"), undo: byId("undo-button"), redo: byId("redo-button"), download: byId("download-button"),
     canvasTitle: byId("canvas-title"), documentNumber: byId("document-number"), canvasToolbar: byId("canvas-toolbar"), canvasFooter: byId("canvas-footer"), canvasViewport: byId("canvas-viewport"),
-    emptyStage: byId("empty-stage"), imageStage: byId("image-stage"), sourceCanvas: byId("source-canvas"), maskOverlay: byId("mask-overlay"), windowOverlay: byId("window-overlay"), resultImage: byId("result-image"),
+    emptyStage: byId("empty-stage"), imageStage: byId("image-stage"), sourceCanvas: byId("source-canvas"), maskOverlay: byId("mask-overlay"), segmentationPreview: byId("segmentation-preview"), windowOverlay: byId("window-overlay"), resultImage: byId("result-image"),
     imageDimensions: byId("image-dimensions"), maskStateLabel: byId("mask-state-label"), jobOverlay: byId("job-overlay"), jobKicker: byId("job-kicker"), jobTitle: byId("job-title"), jobDetail: byId("job-detail"), jobProgressFill: byId("job-progress-fill"), jobProgressLabel: byId("job-progress-label"),
     dropOverlay: byId("drop-overlay"), note: byId("canvas-note"), historyStrip: byId("history-strip"), revisionLabel: byId("revision-label"), revisionChip: byId("revision-chip"),
     sourceView: byId("source-view-button"), resultView: byId("result-view-button"), modelSelect: byId("model-select"), modelReady: byId("model-ready"), modelDescription: byId("model-description"),
     createSection: byId("create-section"), editSection: byId("edit-section"), contextSection: byId("context-section"), promptEditSection: byId("prompt-edit-section"),
     generationPrompt: byId("generation-prompt"), generationWidth: byId("generation-width"), generationHeight: byId("generation-height"), generationSeed: byId("generation-seed"), generationSteps: byId("generation-steps"), generationStepsValue: byId("generation-steps-value"), generateButton: byId("generate-button"), generateNote: byId("generate-capability-note"),
     paintTool: byId("paint-tool"), eraseTool: byId("erase-tool"), clearMask: byId("clear-mask-button"), brushSize: byId("brush-size"), brushSizeValue: byId("brush-size-value"), importMask: byId("import-mask-button"), maskHint: byId("mask-hint"),
+    samModeButton: byId("sam-mode-button"), samModeLabel: byId("sam-mode-label"), samPanel: byId("sam-panel"), samPositive: byId("sam-positive-button"), samNegative: byId("sam-negative-button"), samStatus: byId("sam-selection-status"), samPreview: byId("sam-preview-button"), samApply: byId("sam-apply-button"), samReset: byId("sam-reset-button"), samCancel: byId("sam-cancel-button"),
     boundsGrid: byId("bounds-grid"), windowX: byId("window-x"), windowY: byId("window-y"), windowWidth: byId("window-width"), windowHeight: byId("window-height"), windowHint: byId("window-hint"),
     editPrompt: byId("edit-prompt"), editSeed: byId("edit-seed"), editSteps: byId("edit-steps"), editButton: byId("edit-button"), editNote: byId("edit-capability-note"),
     uploadButton: byId("upload-button"), imageFile: byId("image-file"), maskFile: byId("mask-file"), toast: byId("toast")
@@ -34,6 +36,17 @@
   let maskPixels = null;
   let maskWidth = 0;
   let maskHeight = 0;
+  let segmentationAvailable = false;
+  let samMode = false;
+  let samPointLabel = 1;
+  let samPoints = [];
+  let samPreviewPixels = null;
+  let samPreviewEmpty = false;
+  let samStatusMessage = "No points yet. Add at least one include point.";
+  let samStatusError = false;
+  let samPending = false;
+  let samController = null;
+  let samRequestSequence = 0;
   let windowMode = "auto";
   let tool = "paint";
   let brushSize = 42;
@@ -135,6 +148,18 @@
       showNote(escapeError(error), "error");
       updateUi();
     }
+  }
+
+  async function loadSegmentationCapability() {
+    try {
+      const payload = await requestJson("/api/segmentation", { method: "GET" });
+      segmentationAvailable = payload.available === true;
+    } catch (_) {
+      // Older local studio servers simply hide the optional segmentation workflow.
+      segmentationAvailable = false;
+    }
+    if (!segmentationAvailable) resetSamState(true);
+    updateUi();
   }
 
   function renderModelOptions() {
@@ -314,6 +339,8 @@
       canvas.height = height;
       overlay.width = width;
       overlay.height = height;
+      ui.segmentationPreview.width = width;
+      ui.segmentationPreview.height = height;
     }
     const context = canvas.getContext("2d", { alpha: false });
     context.clearRect(0, 0, width, height);
@@ -339,6 +366,251 @@
     context.putImageData(new ImageData(data, maskWidth, maskHeight), 0, 0);
   }
 
+  function renderSamOverlay() {
+    const canvas = ui.segmentationPreview;
+    if (!maskWidth || !maskHeight) {
+      const context = canvas.getContext("2d");
+      context.clearRect(0, 0, canvas.width, canvas.height);
+      return;
+    }
+    if (canvas.width !== maskWidth || canvas.height !== maskHeight) {
+      canvas.width = maskWidth;
+      canvas.height = maskHeight;
+    }
+    const context = canvas.getContext("2d");
+    context.clearRect(0, 0, maskWidth, maskHeight);
+    if (samPreviewPixels) {
+      const data = new Uint8ClampedArray(samPreviewPixels.length * 4);
+      for (let index = 0, target = 0; index < samPreviewPixels.length; index += 1, target += 4) {
+        const coverage = samPreviewPixels[index];
+        data[target] = 63;
+        data[target + 1] = 190;
+        data[target + 2] = 196;
+        data[target + 3] = Math.round(coverage * 0.58);
+      }
+      context.putImageData(new ImageData(data, maskWidth, maskHeight), 0, 0);
+    }
+    if (!samPoints.length) return;
+    const rect = canvas.getBoundingClientRect();
+    const displayScale = rect.width > 0 ? rect.width / maskWidth : 1;
+    const radius = Math.max(2, 7 / Math.max(displayScale, 0.001));
+    const lineWidth = Math.max(1, 2 / Math.max(displayScale, 0.001));
+    context.save();
+    context.font = `bold ${Math.max(7, 10 / Math.max(displayScale, 0.001))}px sans-serif`;
+    context.textAlign = "center";
+    context.textBaseline = "middle";
+    for (const point of samPoints) {
+      const include = point.label === 1;
+      context.beginPath();
+      context.arc(point.x + 0.5, point.y + 0.5, radius, 0, Math.PI * 2);
+      context.fillStyle = include ? "rgba(43, 139, 86, .96)" : "rgba(194, 74, 53, .96)";
+      context.fill();
+      context.lineWidth = lineWidth;
+      context.strokeStyle = "rgba(255,255,255,.96)";
+      context.stroke();
+      context.fillStyle = "white";
+      context.fillText(include ? "+" : "−", point.x + 0.5, point.y + 0.5);
+    }
+    context.restore();
+  }
+
+  function setSamStatus(message, isError) {
+    samStatusMessage = message;
+    samStatusError = Boolean(isError);
+    ui.samStatus.textContent = message;
+    ui.samStatus.classList.toggle("is-error", samStatusError);
+  }
+
+  function clearSamPreview() {
+    samPreviewPixels = null;
+    samPreviewEmpty = false;
+  }
+
+  function invalidateSamRequest() {
+    samRequestSequence += 1;
+    if (samController) {
+      try { samController.abort(); } catch (_) { /* Sequence checks also reject a late response. */ }
+    }
+    samController = null;
+    samPending = false;
+  }
+
+  function resetSamState(exitMode) {
+    invalidateSamRequest();
+    samPoints = [];
+    clearSamPreview();
+    samPointLabel = 1;
+    samStatusError = false;
+    samStatusMessage = "No points yet. Add at least one include point.";
+    if (exitMode) samMode = false;
+    renderSamOverlay();
+  }
+
+  function segmentationContext() {
+    if (!documentState || !hasImage() || documentState.revision === null || documentState.revision === undefined) return null;
+    const width = positiveInteger(documentState.width);
+    const height = positiveInteger(documentState.height);
+    if (!width || !height || width > MAX_MASK_SIDE || height > MAX_MASK_SIDE || width * height > MAX_MASK_PIXELS) return null;
+    return { documentId: String(documentState.id), revision: String(documentState.revision), width, height };
+  }
+
+  function isCurrentSegmentationContext(context) {
+    const current = segmentationContext();
+    return Boolean(segmentationAvailable && samMode && currentView === "input" && context && current &&
+      current.documentId === context.documentId && current.revision === context.revision &&
+      current.width === context.width && current.height === context.height);
+  }
+
+  function invalidateSamPreview(message) {
+    invalidateSamRequest();
+    clearSamPreview();
+    if (message) setSamStatus(message, false);
+    renderSamOverlay();
+  }
+
+  function toggleSamMode() {
+    if (!segmentationAvailable || !hasImage() || requestBusy || isRunning()) return;
+    if (samMode) {
+      resetSamState(true);
+      updateUi();
+      return;
+    }
+    if (!segmentationContext()) return;
+    resetSamState(false);
+    // Comparison mode can show the previous revision in the input canvas. SAM
+    // always segments documentState.revision, so clear that temporary image and
+    // route to sourceImage (the active revision) before accepting points.
+    compareImage = null;
+    setCurrentView("input");
+    samMode = true;
+    setSamStatus("Click the image to add include points. Switch to Exclude to refine.", false);
+    updateUi();
+  }
+
+  function setSamPointLabel(label) {
+    if (!samMode || (label !== 0 && label !== 1) || samPointLabel === label) return;
+    samPointLabel = label;
+    if (samPending) {
+      setSamStatus("The current preview request still matches its points. Add a new point to refine it.", false);
+    } else if (samPreviewPixels) {
+      setSamStatus("The preview still matches its points. Add a new point to refine it.", false);
+    } else if (!samPoints.length) {
+      setSamStatus("No points yet. Add at least one include point.", false);
+    } else {
+      setSamStatus("Point mode changed. Add a point, then preview again.", false);
+    }
+    updateUi();
+  }
+
+  function addSamPoint(point) {
+    if (!samMode || !point) return;
+    if (samPoints.length >= MAX_SEGMENTATION_POINTS) {
+      showToast(`SAM 3 selection supports up to ${MAX_SEGMENTATION_POINTS} points.`, "error");
+      return;
+    }
+    invalidateSamPreview();
+    samPoints.push({ x: point.x, y: point.y, label: samPointLabel });
+    const includes = samPoints.filter((candidate) => candidate.label === 1).length;
+    setSamStatus(includes ? `${samPoints.length} point${samPoints.length === 1 ? "" : "s"} added. Preview when ready.` : "Add at least one include point before previewing.", false);
+    renderSamOverlay();
+    updateUi();
+  }
+
+  function resetSamPoints() {
+    if (!samMode) return;
+    resetSamState(false);
+    samMode = true;
+    setSamStatus("Points and preview cleared. Add at least one include point.", false);
+    updateUi();
+  }
+
+  async function readSamResponseBlob(response) {
+    if (!response.ok) {
+      const raw = await response.text();
+      let payload = null;
+      if (raw) {
+        try { payload = JSON.parse(raw); }
+        catch (_) { payload = { error: raw }; }
+      }
+      throw new Error(payload && (payload.error || payload.message) ? String(payload.error || payload.message) : `SAM 3 preview failed (${response.status})`);
+    }
+    const contentType = response.headers.get("content-type") || "";
+    if (contentType && !contentType.toLowerCase().startsWith("image/png")) throw new Error("SAM 3 returned a non-PNG preview.");
+    const blob = await response.blob();
+    if (!blob.size || blob.size > MAX_MASK_FILE_BYTES) throw new Error("SAM 3 returned an empty or oversized preview.");
+    return blob;
+  }
+
+  async function previewSamSelection() {
+    const context = segmentationContext();
+    const hasIncludePoint = samPoints.some((point) => point.label === 1);
+    if (!segmentationAvailable || !samMode || !context || !hasIncludePoint || samPending || requestBusy || isRunning()) return;
+    invalidateSamRequest();
+    const sequence = ++samRequestSequence;
+    const controller = new AbortController();
+    samController = controller;
+    samPending = true;
+    clearSamPreview();
+    setSamStatus(`Requesting a preview from ${samPoints.length} point${samPoints.length === 1 ? "" : "s"}…`, false);
+    const points = samPoints.map((point) => ({ x: point.x, y: point.y, label: point.label }));
+    renderSamOverlay();
+    updateUi();
+    try {
+      const response = await fetch(`/api/documents/${encodeURIComponent(context.documentId)}/segment`, {
+        method: "POST",
+        cache: "no-store",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", Accept: "image/png" },
+        body: JSON.stringify({ base_revision_id: context.revision, points }),
+        signal: controller.signal
+      });
+      const blob = await readSamResponseBlob(response);
+      if (sequence !== samRequestSequence || !isCurrentSegmentationContext(context)) return;
+      const decoded = await decodeGrayscalePng(blob);
+      if (decoded.width !== context.width || decoded.height !== context.height) {
+        throw new Error(`SAM 3 preview must match the source image (${context.width} × ${context.height}).`);
+      }
+      let selected = 0;
+      for (let index = 0; index < decoded.pixels.length; index += 1) if (decoded.pixels[index] > 0) selected += 1;
+      if (sequence !== samRequestSequence || !isCurrentSegmentationContext(context)) return;
+      if (!selected) {
+        samPreviewEmpty = true;
+        setSamStatus("No area was found. Add or move points, then preview again.", false);
+      } else {
+        samPreviewPixels = decoded.pixels;
+        setSamStatus(`Preview ready · ${selected.toLocaleString()} selected pixels. Apply it or refine the points.`, false);
+      }
+      renderSamOverlay();
+    } catch (error) {
+      if (sequence !== samRequestSequence) return;
+      if (error && error.name === "AbortError") return;
+      setSamStatus(escapeError(error), true);
+    } finally {
+      if (sequence === samRequestSequence) {
+        samPending = false;
+        samController = null;
+        updateUi();
+      }
+    }
+  }
+
+  function applySamSelection() {
+    const context = segmentationContext();
+    if (!samPreviewPixels || samPreviewEmpty || !context || !samMode || requestBusy || isRunning()) return;
+    if (maskWidth !== context.width || maskHeight !== context.height || !maskPixels) {
+      resetSamState(true);
+      updateUi();
+      showNote("The source image changed. Create a new SAM 3 preview before applying it.", "error");
+      return;
+    }
+    maskPixels = new Uint8Array(samPreviewPixels);
+    renderMaskOverlay();
+    updateMaskLabels();
+    resetSamState(true);
+    updateUi();
+    showNote("SAM 3 selection replaced the edit mask. Paint or erase to refine it.", "success");
+  }
+
   function updateMaskLabels() {
     if (!maskPixels || !maskPixels.length) {
       ui.maskStateLabel.textContent = "No mask";
@@ -351,6 +623,7 @@
   }
 
   function setCurrentView(view) {
+    if (view !== "input" && samMode) resetSamState(true);
     currentView = view;
     const showInput = view === "input";
     ui.sourceView.classList.toggle("is-active", showInput);
@@ -360,6 +633,7 @@
     ui.resultImage.hidden = showInput;
     ui.sourceCanvas.hidden = !showInput;
     ui.maskOverlay.hidden = !showInput || !hasImage();
+    ui.segmentationPreview.hidden = !showInput || !samMode || !hasImage();
     ui.windowOverlay.hidden = !showInput || windowMode !== "custom" || !hasImage();
     if (showInput) renderCanvasImage(currentInputImage());
     else if (sourceImage) {
@@ -367,6 +641,7 @@
       ui.resultImage.hidden = false;
     }
     updateWindowOverlay();
+    updateUi();
   }
 
   function renderDocumentImage(url, width, height, options) {
@@ -426,9 +701,12 @@
     const sameDocument = documentState && String(documentState.id) === String(payload.id);
     const oldImageUrl = sameDocument ? imageUrlFromState(documentState) : null;
     const nextImageUrl = imageUrlFromState(payload);
+    const oldRevision = sameDocument ? String(documentState.revision == null ? "" : documentState.revision) : null;
+    const nextRevision = String(payload.revision == null ? "" : payload.revision);
     const oldDimensions = sameDocument ? `${documentState.width}x${documentState.height}` : null;
     const hadPaintedMask = sameDocument && hasPaintedMask();
     const nextDimensions = `${payload.width}x${payload.height}`;
+    if (!sameDocument || oldRevision !== nextRevision || oldImageUrl !== nextImageUrl) resetSamState(true);
     if (!sameDocument) {
       sourceImage = null;
       compareImage = null;
@@ -595,13 +873,34 @@
     ui.uploadButton.disabled = requestBusy || running;
     ui.modelSelect.disabled = !models.some((candidate) => candidate.available !== false) || requestBusy || running;
     ui.generateButton.disabled = !statusPayload || !canGenerate || !promptReady || requestBusy || running;
-    ui.editButton.disabled = !statusPayload || !canEdit || Boolean(windowIssue) || !imageAvailable || !editPromptReady || !hasPaintedMask() || requestBusy || running || !state || state.revision === null || state.revision === undefined;
+    ui.editButton.disabled = !statusPayload || !canEdit || Boolean(windowIssue) || !imageAvailable || !editPromptReady || !hasPaintedMask() || requestBusy || running || samMode || !state || state.revision === null || state.revision === undefined;
     ui.undo.disabled = !state || !state.can_undo || requestBusy || running;
     ui.redo.disabled = !state || !state.can_redo || requestBusy || running;
     ui.download.disabled = !imageAvailable || !state || !state.image_url;
     ui.resultView.disabled = !imageAvailable || !compareImage || running;
     ui.sourceView.disabled = !imageAvailable || running;
-    ui.maskOverlay.style.cursor = tool === "erase" ? "not-allowed" : "crosshair";
+    ui.maskOverlay.style.cursor = samMode ? (samPointLabel === 1 ? "crosshair" : "not-allowed") : (tool === "erase" ? "not-allowed" : "crosshair");
+    ui.segmentationPreview.hidden = !imageAvailable || currentView !== "input" || !samMode;
+    ui.samModeButton.hidden = !segmentationAvailable;
+    ui.samModeButton.disabled = !imageAvailable || !segmentationContext() || requestBusy || running;
+    ui.samModeButton.classList.toggle("is-active", samMode);
+    ui.samModeButton.setAttribute("aria-pressed", String(samMode));
+    ui.samModeLabel.textContent = samMode ? "SAM 3 active · Exit" : "Select with SAM 3";
+    ui.samPanel.hidden = !samMode || !segmentationAvailable;
+    ui.samPositive.classList.toggle("is-active", samPointLabel === 1);
+    ui.samPositive.setAttribute("aria-pressed", String(samPointLabel === 1));
+    ui.samNegative.classList.toggle("is-active", samPointLabel === 0);
+    ui.samNegative.setAttribute("aria-pressed", String(samPointLabel === 0));
+    const canInteractWithSam = segmentationAvailable && samMode && imageAvailable && currentView === "input";
+    const hasIncludePoint = samPoints.some((point) => point.label === 1);
+    ui.samPositive.disabled = !canInteractWithSam || requestBusy || running;
+    ui.samNegative.disabled = !canInteractWithSam || requestBusy || running;
+    ui.samPreview.disabled = !canInteractWithSam || !hasIncludePoint || samPending || requestBusy || running;
+    ui.samApply.disabled = !canInteractWithSam || !samPreviewPixels || samPreviewEmpty || samPending || requestBusy || running;
+    ui.samReset.disabled = !canInteractWithSam || (!samPoints.length && !samPreviewPixels && !samPreviewEmpty && !samPending) || requestBusy || running;
+    ui.samCancel.disabled = !samMode;
+    ui.samStatus.textContent = samStatusMessage;
+    ui.samStatus.classList.toggle("is-error", samStatusError);
     ui.canvasTitle.textContent = imageAvailable ? "Image workbench" : (running ? "Making your image" : "Start with an idea");
     ui.documentNumber.textContent = state && state.id ? `/ ${String(state.id).slice(-8).toUpperCase()}` : "/ NEW";
     if (imageAvailable) {
@@ -621,7 +920,7 @@
     const generationNote = !statusPayload ? "Connect to the local studio to generate." : !model || model.available === false ? "This model is not available." : !canGenerate ? "This model does not support prompt generation." : "Images are generated on this machine.";
     ui.generateNote.textContent = generationNote;
     ui.generateNote.classList.toggle("is-warning", !canGenerate);
-    const editNote = !statusPayload ? "Connect to the local studio to edit." : !model || model.available === false ? "This model is not available." : !canEdit ? "Masked editing is not enabled for this model. Switch to a model with edit support." : windowIssue ? windowIssue : !hasPaintedMask() ? "Paint a white area or import a mask to enable editing." : !editPromptReady ? "Add an instruction for the selected area." : "White mask areas are regenerated; black areas are preserved.";
+    const editNote = samMode ? "Apply or cancel the SAM 3 selection before generating an edit." : !statusPayload ? "Connect to the local studio to edit." : !model || model.available === false ? "This model is not available." : !canEdit ? "Masked editing is not enabled for this model. Switch to a model with edit support." : windowIssue ? windowIssue : !hasPaintedMask() ? "Paint a white area or import a mask to enable editing." : !editPromptReady ? "Add an instruction for the selected area." : "White mask areas are regenerated; black areas are preserved.";
     ui.editNote.textContent = editNote;
     ui.editNote.classList.toggle("is-warning", !canEdit);
     ui.maskHint.textContent = maskPixels ? "White coverage marks pixels to regenerate. The single source canvas and mask share native image coordinates." : "Paint over the area you want the model to regenerate.";
@@ -643,6 +942,7 @@
   }
 
   function activateTool(nextTool) {
+    if (samMode) resetSamState(true);
     tool = nextTool;
     const paint = nextTool === "paint";
     ui.paintTool.classList.toggle("is-active", paint);
@@ -650,6 +950,7 @@
     ui.eraseTool.classList.toggle("is-active", !paint);
     ui.eraseTool.setAttribute("aria-pressed", String(!paint));
     ui.maskOverlay.style.cursor = paint ? "crosshair" : "cell";
+    updateUi();
   }
 
   function setBrushSize(value) {
@@ -699,6 +1000,14 @@
   }
 
   function beginStroke(event) {
+    if (samMode) {
+      if (!hasImage() || currentView !== "input" || !maskPixels || event.button !== 0) return;
+      const point = pointerPosition(event);
+      if (!point) return;
+      event.preventDefault();
+      addSamPoint(point);
+      return;
+    }
     if (!hasImage() || currentView !== "input" || !maskPixels || event.button !== 0) return;
     const point = pointerPosition(event);
     if (!point) return;
@@ -749,6 +1058,7 @@
       showToast("Choose a PNG image.", "error");
       return;
     }
+    resetSamState(true);
     requestBusy = true;
     updateUi();
     showNote(`Opening ${file.name}…`);
@@ -815,6 +1125,7 @@
     const height = positiveInteger(model.fixed_height) || clampDimension(ui.generationHeight.value, minDimension, maxDimension, dimensionMultiple);
     const steps = positiveInteger(model.fixed_steps) || clampNumber(ui.generationSteps.value, minSteps, maxSteps, 36);
     const seed = clampNumber(ui.generationSeed.value, 0, 2147483647, 1729);
+    resetSamState(true);
     requestBusy = true;
     updateUi();
     showNote("Submitting a local image job…");
@@ -948,7 +1259,7 @@
 
   async function runEdit() {
     const model = selectedModel();
-    if (!documentState || !hasImage() || !model || !model.can_edit || !hasPaintedMask() || requestBusy || isRunning()) return;
+    if (!documentState || !hasImage() || !model || !model.can_edit || !hasPaintedMask() || requestBusy || isRunning() || samMode) return;
     if (unsupportedWindowMessage(model)) {
       updateUi();
       return;
@@ -986,6 +1297,7 @@
 
   async function historyAction(action) {
     if (!documentState || requestBusy || isRunning()) return;
+    resetSamState(true);
     requestBusy = true;
     updateUi();
     try {
@@ -1132,6 +1444,7 @@
     pollTimer = null;
     safeStorage.remove(DOCUMENT_KEY);
     clearDocumentUrl();
+    resetSamState(true);
     documentState = null;
     sourceImage = null;
     compareImage = null;
@@ -1205,6 +1518,13 @@
     });
     ui.paintTool.addEventListener("click", () => activateTool("paint"));
     ui.eraseTool.addEventListener("click", () => activateTool("erase"));
+    ui.samModeButton.addEventListener("click", toggleSamMode);
+    ui.samPositive.addEventListener("click", () => setSamPointLabel(1));
+    ui.samNegative.addEventListener("click", () => setSamPointLabel(0));
+    ui.samPreview.addEventListener("click", () => void previewSamSelection());
+    ui.samApply.addEventListener("click", applySamSelection);
+    ui.samReset.addEventListener("click", resetSamPoints);
+    ui.samCancel.addEventListener("click", () => { resetSamState(true); updateUi(); });
     ui.clearMask.addEventListener("click", clearMask);
     ui.brushSize.addEventListener("input", () => setBrushSize(ui.brushSize.value));
     ui.maskOverlay.addEventListener("pointerdown", beginStroke);
@@ -1218,6 +1538,7 @@
     ui.resultView.addEventListener("click", () => setCurrentView("result"));
     byId("fit-button").addEventListener("click", () => { renderCanvasImage(currentInputImage()); ui.canvasViewport.scrollIntoView({ block: "nearest", behavior: "smooth" }); });
     document.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", renderSamOverlay);
 
     let dragDepth = 0;
     ui.canvasViewport.addEventListener("dragenter", (event) => {
@@ -1248,6 +1569,7 @@
     setWindowMode("auto");
     activateTool("paint");
     await loadStatus();
+    await loadSegmentationCapability();
     await loadStoredDocument();
     updateUi();
   }

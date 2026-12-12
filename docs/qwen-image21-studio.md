@@ -34,6 +34,17 @@ models share one serial job slot. The outer resource guard covers
 the process tree and the native stages release their checkpoints
 on exit.
 
+### SAM 3 click selection
+
+Build the optional [native SAM 3 point tracker](../scripts/sam3/README.md)
+and obtain its local checkpoint bundle.
+Set `SAM3_CLICK_BIN` to the native segmentation executable and
+`SAM3_MODEL_BUNDLE` to its local checkpoint directory before starting
+the Studio server. The segmenter receives the active revision's PNG and
+the current set of clicks. It runs through `sam3rs` on Apple Silicon
+Metal with macOS 26.1 or newer. Preview requests share the Studio's
+image job slot.
+
 ## Edit a document
 
 Open an RGB or RGBA PNG, or start with a prompt and generate a draft.
@@ -41,6 +52,17 @@ Choose a model for the next revision. Select the area to change with
 the brush or import an 8-bit grayscale PNG mask of the same
 dimensions. Black preserves the source pixels, white replaces them
 and intermediate values blend all four RGBA channels.
+
+With SAM 3 available, select the object tool and add a foreground
+click. Use foreground and background clicks to add missing parts and
+exclude neighboring pixels. Preview shows a proposal before any edit
+mask changes. Applying a preview replaces the current edit mask.
+The brush and eraser can then adjust the approved mask before running
+either model. Starting a selection after an edit displays the active
+revision so the clicks and the tracker see the same image. Check the
+preview at the contour of interest. For a
+garment with a new silhouette, extend the mask to cover the space the
+new garment needs.
 
 Auto centers a conditioning crop around the selection. Full presents
 the entire frame to the model. Draw or enter a custom context window
@@ -71,6 +93,32 @@ in the current browser tab when switching models. Re-import the mask after
 reopening the document in a new tab.
 
 ## Verify a masked edit
+
+### Click selection boundary
+
+SAM 3 previews are derived from the active immutable PNG revision, using
+foreground and background clicks in source-image pixels. They share the
+native job slot with generation and editing. A preview does not change
+document history or the current edit mask. Apply explicitly replaces the
+tab's editable mask with a same-size grayscale result. The mask remains
+editable with the existing brush and eraser. Changing the active
+revision invalidates an outstanding preview.
+
+The HTTP checks cover unavailable models, stale revisions, invalid
+clicks, and preview responses that cannot produce an edit mask. On the
+640×512 red cable-knit portrait ([Pexels 3771123](https://www.pexels.com/photo/portrait-photo-of-woman-in-red-sweater-in-front-of-white-background-3771123/)),
+one click selected a 1,597-pixel patch of knit. Five include and four
+exclude points selected 45,436 pixels and followed the neckline and main
+hair lock across the shoulder. Individual flyaway strands remained
+imprecise. Chromium delivered a byte-identical SAM 3 PNG for the same
+clicks as the HTTP client. Apply replaced an unrelated painted area while
+the preview alone preserved it.
+
+On this portrait, Qwen-Image 2.1 Q4 and Ideogram 4.6 NF4 each used the
+same refined mask and the same `64,0,512,512` context crop to recolor the
+sweater. Both changed all 45,436 selected pixels and preserved all
+1,128,976 decoded RGBA bytes at mask value 0. A thin rim of red knit
+remained where the mask excluded pixels near the neckline and hair.
 
 Compare the decoded RGBA samples of the source and edit wherever the input
 mask has value 0. Require at least one changed pixel inside the mask as

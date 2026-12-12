@@ -109,4 +109,31 @@ describe ML::QwenImage21::Studio::Store do
       FileUtils.rm_rf(root) if File.exists?(root)
     end
   end
+
+  it "uses the image slot for a selection and discards a preview after undo and redo" do
+    root = File.tempname("qwen-image21-studio-stale-selection")
+    store = ML::QwenImage21::Studio::Store.new(root)
+    document = qwen_studio_document(store)
+    id = document["id"].as_s
+    original = document["revision"].as_s
+    edit = store.start_edit(id, original, "qwen-image21", "edit", 1_i64, 4, "full")
+    qwen_studio_finish(store, edit, 60_u8).should be_true
+    revision = store.document(id)["revision"].as_s
+
+    expect_raises(ML::QwenImage21::Studio::Store::ConflictError, "revision changed") do
+      store.with_selection_source(id, revision) do |source|
+        source.path.should eq(store.revision_path(id, revision))
+        expect_raises(ML::QwenImage21::Studio::Store::BusyError) do
+          store.create_generation("ideogram46", "busy", 512, 512, 1_i64, 12)
+        end
+        store.undo(id, revision)
+        store.redo(id, original)
+      end
+    end
+
+    store.status["active_job"].as_bool.should be_false
+    store.document(id)["revision"].as_s.should eq(revision)
+  ensure
+    FileUtils.rm_rf(root) if root && File.exists?(root)
+  end
 end

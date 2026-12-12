@@ -13,7 +13,7 @@ private class QwenImage21StudioHTTPServer
   @environment : Hash(String, String?)
   getter root : String
 
-  def initialize(fail_launcher : Bool = false)
+  def initialize(fail_launcher : Bool = false, sam3 : String? = nil)
     @root = File.tempname("qwen-image21-studio-http")
     FileUtils.mkdir_p(@root)
     bf16 = File.join(@root, "bf16")
@@ -38,6 +38,25 @@ private class QwenImage21StudioHTTPServer
     end
     File.chmod(launcher, 0o755)
 
+    sam3_executable = File.join(bin, "sam3-click")
+    sam3_model = File.join(@root, "sam3-test-bundle")
+    if sam3
+      FileUtils.mkdir_p(sam3_model)
+      %w[model.safetensors vocab.json merges.txt].each do |file|
+        File.touch(File.join(sam3_model, file))
+      end
+      ML::PNG.write_gray8(File.join(sam3_model, "mask.png"), Bytes[0, 255, 255, 0, 0, 0], 3, 2)
+      File.write(sam3_executable, <<-SH)
+        #!/bin/sh
+        set -eu
+        if [ "$5" != "--point" ] || [ "$6" != "+1,0" ] || [ "$7" != "--point" ] || [ "$8" != "-2,1" ]; then
+          exit 11
+        fi
+        #{sam3 == "invalid" ? "cp \"$4\" \"${10}\"" : "cp \"$2/mask.png\" \"${10}\""}
+        SH
+      File.chmod(sam3_executable, 0o755)
+    end
+
     @environment = {} of String => String?
     {
       "IDEOGRAM46_BF16_MODEL_DIR"   => bf16,
@@ -46,6 +65,8 @@ private class QwenImage21StudioHTTPServer
       "IDEOGRAM46_NATIVE_LAUNCHER"  => launcher,
       "IDEOGRAM46_ENABLE_EDIT"      => nil,
       "QWEN_STUDIO_SMOKE_PNG"       => template,
+      "SAM3_CLICK_BIN"              => sam3 ? sam3_executable : nil,
+      "SAM3_MODEL_BUNDLE"           => sam3 ? sam3_model : nil,
     }.each do |key, value|
       @environment[key] = ENV[key]?
       if value
@@ -65,12 +86,20 @@ private class QwenImage21StudioHTTPServer
     spawn { @server.listen }
   end
 
-  def request(method : String, path : String, body : String = "") : HTTP::Client::Response
+  def request(method : String, path : String, body : String = "", type : String = "application/json") : HTTP::Client::Response
     headers = HTTP::Headers{
       "Origin"       => @base,
-      "Content-Type" => "application/json",
+      "Content-Type" => type,
     }
     HTTP::Client.exec(method, @base + path, headers, body)
+  end
+
+  def upload_segmentation_fixture : JSON::Any
+    png = File.join(@root, "segmentation-source.png")
+    ML::PNG.write(png, Array(UInt8).new(24, 32_u8), 3, 2, alpha: true)
+    response = request("POST", "/api/documents", File.read(png), "image/png")
+    response.status_code.should eq(201)
+    JSON.parse(response.body)
   end
 
   def close : Nil
@@ -88,6 +117,52 @@ private class QwenImage21StudioHTTPServer
 end
 
 describe ML::QwenImage21::Studio::App do
+  it "reports when the optional SAM 3 runtime is absent" do
+    server = QwenImage21StudioHTTPServer.new
+    response = server.request("GET", "/api/segmentation")
+    response.status_code.should eq(200)
+    JSON.parse(response.body)["available"].as_bool.should be_false
+  ensure
+    server.try(&.close)
+  end
+
+  it "previews positive and negative clicks without adding an image revision" do
+    server = QwenImage21StudioHTTPServer.new(sam3: "valid")
+    document = server.upload_segmentation_fixture
+    id = document["id"].as_s
+    endpoint = "/api/documents/#{id}/segment"
+    points = [{x: 1, y: 0, label: 1}, {x: 2, y: 1, label: 0}]
+    args = {base_revision_id: document["revision"].as_s, points: points}
+
+    response = server.request("POST", endpoint, args.to_json)
+    response.status_code.should eq(200)
+    response.headers["Content-Type"].should eq("image/png")
+    response.body.to_slice.should eq(File.read(File.join(server.root, "sam3-test-bundle", "mask.png")).to_slice)
+    JSON.parse(server.request("GET", "/api/documents/#{id}").body).should eq(document)
+    JSON.parse(server.request("GET", "/api/status").body)["active_job"].as_bool.should be_false
+
+    stale = args.merge({base_revision_id: "00000000-0000-0000-0000-000000000001"})
+    server.request("POST", endpoint, stale.to_json).status_code.should eq(409)
+    server.request("POST", endpoint, args.merge({points: [{x: 3, y: 1, label: 1}]}).to_json).status_code.should eq(400)
+    server.request("POST", endpoint, args.merge({points: [{x: 0, y: 1, label: 0}]}).to_json).status_code.should eq(400)
+    server.request("POST", endpoint, args.merge({points: [{x: 0, y: 1, label: 2}]}).to_json).status_code.should eq(400)
+  ensure
+    server.try(&.close)
+  end
+
+  it "rejects an invalid native mask and releases the image slot" do
+    server = QwenImage21StudioHTTPServer.new(sam3: "invalid")
+    document = server.upload_segmentation_fixture
+    response = server.request("POST", "/api/documents/#{document["id"].as_s}/segment", {
+      base_revision_id: document["revision"].as_s,
+      points:           [{x: 1, y: 0, label: 1}, {x: 2, y: 1, label: 0}],
+    }.to_json)
+    response.status_code.should eq(500)
+    JSON.parse(server.request("GET", "/api/status").body)["active_job"].as_bool.should be_false
+  ensure
+    server.try(&.close)
+  end
+
   it "keeps HTTP responsive while a native launcher process is waiting" do
     server = QwenImage21StudioHTTPServer.new
     response = server.request("POST", "/api/generations", {
