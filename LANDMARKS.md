@@ -20,6 +20,13 @@ Rich landmarks include full State/Relations/Evidence structure.
   latent and conditioning byte. Refresh after compiler, device,
   checkpoint, scheduler or geometry changes.
   [Evidence](docs/ideogram46-metal-frontier.md#k32-profiling-and-the-128-token-nf4-tile-2026-12-12).
+- Exact MMA elision in the token tail removed up to 2.08% of wide
+  projection calls. Every tested split-tail check with an extra
+  dispatch took 1.5–4.2% more GPU time. Four full replays preserved
+  every PNG, final latent and conditioning byte. The pinned checkpoint
+  had no all-zero MMA weight panel in `w1`, `w3` or QKV across 34
+  layers. Keep the existing wide dispatch for this geometry.
+  [Evidence](docs/ideogram46-metal-frontier.md#exact-mma-elision-in-the-nf4-token-tail-2026-12-12).
 
 ### [LM-QWEN-IMAGE21-Q8-EIGHT-ROWS-2026-12-12] Reuse packed Q8 blocks across eight input rows
 

@@ -209,6 +209,61 @@ passed with Metal API and shader validation. The scratch
 comparisons. Refresh after changes to the compiler, hardware,
 checkpoint, schedule or geometry.
 
+### Exact MMA elision in the NF4 token tail (2026-12-12)
+
+The wide tile issues two 8×8 MMA calls per K8 step for each eight-token
+panel in each active SIMD group. Each stored element depends on the
+original sequence of K8 accumulations. The Metal 3.1
+`simdgroup_matrix` header rejects K16 operands. Skipping the first K8
+step of each K32 panel reduced command time by 11.6–12.3% and changed
+output bits in all twelve checks. Those checks covered the three wide
+projection shapes and the four pinned generation token counts with
+the same checkpoint weights and BF16-valued activation fixture.
+
+Fully discarded token panels can skip both calls without changing any
+stored accumulator. The wide path already skips inactive 32-token
+SIMD cohorts. With full output-channel tiles, its effective token rows
+for MMA are rounded up to a multiple of 32. Removing the remaining
+unused eight-token panels rounds that count up to a multiple of eight.
+This removes 0.69%, 2.08%, 0.69% and 0% of the calls for `type`,
+`layout`, `materials` and `scene`, respectively. These percentages
+apply to the tested projections. They are derived from the launch
+geometry and the source loop bounds.
+
+A per-panel SIMD-uniform guard preserved every tested output bit and
+took 20.9–22.5% more GPU time. A dynamically bounded panel loop and a
+separate unrolled branch for a complete SIMD cohort both took over
+3.5 times the wide tile's GPU time. Eight alternating ABBA/BAAB groups
+per check kept the duplicate shader within 0.63%. A separate scratch
+route dispatches the original kernel over the complete 32-token
+cohorts. It then runs a static one-, two- or three-panel kernel for
+the remaining rows in the same command buffer. The token count that
+already needs all four panels continues to use a single dispatch.
+
+The separate tail matched all 13 projection checks. All ten checks
+that issued the extra dispatch took 1.5–4.2% more warm GPU time.
+These include a one-token entry into the two-panel specialization.
+The three single-dispatch controls used the existing wide pipeline
+and measured within the baseline-duplicate drift. An independent
+`cmp` across four native 512px, 12-step replays matched every PNG,
+final latent and conditioning byte against both the pinned outputs
+and the original wide run. The single-dispatch `scene` also moved
+from 68.63 to 57.71 seconds in fresh-process denoising, illustrating
+the timing spread between full runs. The paired projection timing
+supports retaining the existing wide dispatch.
+
+The scan of the pinned NF4 checkpoint counted 94,003,200 aligned
+8-output by K8 weight panels across all 34 layers of `w1`, `w3` and
+QKV. Zero scales and all-zero panels both numbered zero. The scanner
+distinguished a fully zero panel from an isolated zero row and
+verified that BF16 rounding could not add zeros at the observed scale
+minima. A future zero-weight elision on stored outputs would also need
+to guard floating-point cases such as an activation NaN multiplied
+by zero. The scratch `nf4-mma-exact` directory retains the shaders,
+paired timing series, checkpoint counts and byte comparisons. Revisit
+after a change to the checkpoint, tile utilization, compiler or MMA
+primitive.
+
 ## Native prompt preparation
 
 The Crystal text encoder uses the BF16 snapshot's Qwen3-VL text weights
