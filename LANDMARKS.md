@@ -6,6 +6,28 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [LM-QWEN-IMAGE21-ATTENTION-QUERY8-2026-12-12] Eight query rows share each staged K/V tile
+
+- On M2 Max, `QWEN_IMAGE21_ATTENTION_QUERY8=1` specializes the existing
+  vector-load tile when tiled attention and vector loading are enabled,
+  the head width is 128, there are at least 256 query rows, and total
+  tokens are at most 1536. Each 256-thread group shares one staged K/V tile
+  across eight queries and preserves the per-query reductions.
+- On the pinned 512px set with 36 Euler steps, independent `cmp` checks
+  matched PNG and latent bytes for both arms and the saved outputs on all
+  four prompts. The paired median native denoise and full wall time fell
+  3.31% and 3.86% in fresh processes. The layout denoise time rose 3.09% in
+  its fresh-process pair. In same-process ABBA/BAAB runs, all six blocks per
+  prompt improved for the poster and layout, with median warm GPU step
+  reductions of 2.15% and 1.01% and A/A drift at most 0.15%.
+- A saved two-step sweater edit with 2117 total tokens kept all 64 attention
+  dispatches on the existing tile and matched both step hashes and the saved
+  final latent.
+- Clear `QWEN_IMAGE21_ATTENTION_QUERY8` to restore the four-query tile.
+  Refresh correctness and timing after a compiler, device, checkpoint,
+  scheduler, or geometry change. The `denoise-pass3` benchmark directory
+  records the fresh pairs, same-process controls, and byte comparisons.
+
 ### [LM-QWEN-IMAGE21-Q8-STATIC-SLOTS-2026-12-12] Qwen4 register slots in native Qwen Image
 
 - The M2 Max opt-in specializes the live token rows of the existing 4×4

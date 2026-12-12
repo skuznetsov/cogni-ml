@@ -34,7 +34,8 @@ describe ML::GGUF::QwenImage21MetalAttentionRouteTrace do
     selected.should be < dispatched
     dispatched.should be < observed
     encoder[observed..].should contain("kernel_name, config.head_dim, total_tokens, query_tokens")
-    encoder.should contain("threads = tiled || staged ? 128 : head_threads(config.head_dim)")
+    encoder.should contain("rows_per_group * 32")
+    encoder.should contain("((query_tokens + rows_per_group - 1) // rows_per_group) * config.heads")
     encoder.should contain("query_tokens * config.heads")
     encoder.should contain("query_offset: query_offset")
   end

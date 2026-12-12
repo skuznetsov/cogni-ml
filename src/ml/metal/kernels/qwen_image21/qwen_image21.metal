@@ -531,14 +531,20 @@ kernel void qi21_block_causal_attention_bf16_staged(
     }
 }
 
-// Experimental 128-wide path. Four SIMDgroups own four consecutive queries
-// at one head. Each 8-key K/V tile is staged once for the whole threadgroup;
+// Experimental 128-wide path. Each SIMDgroup owns one query at one head.
+// Each 8-key K/V tile is staged once for the whole threadgroup;
 // each query SIMDgroup keeps the legacy four 32-lane dot partials and their
 // ordered accumulation before applying the same online-softmax recurrence.
-#ifdef QI21_ATTENTION_VECTOR_LOAD
+#if defined(QI21_ATTENTION_QUERY8)
+#define QI21_TILED_ATTENTION_NAME qi21_block_causal_attention_tiled_vector_query8
+#define QI21_ATTENTION_QUERIES 8
+#elif defined(QI21_ATTENTION_VECTOR_LOAD)
 #define QI21_TILED_ATTENTION_NAME qi21_block_causal_attention_tiled_vector
 #else
 #define QI21_TILED_ATTENTION_NAME qi21_block_causal_attention_tiled
+#endif
+#ifndef QI21_ATTENTION_QUERIES
+#define QI21_ATTENTION_QUERIES 4
 #endif
 kernel void QI21_TILED_ATTENTION_NAME(
     device const float* q [[buffer(0)]],
@@ -560,7 +566,7 @@ kernel void QI21_TILED_ATTENTION_NAME(
     uint threads [[threads_per_threadgroup]]) {
     const uint query_group = group / heads;
     const uint head = group - query_group * heads;
-    const uint query_local = query_group * 4 + simdgroup;
+    const uint query_local = query_group * QI21_ATTENTION_QUERIES + simdgroup;
     const bool query_active = query_local < query_tokens;
     const uint query_token = query_offset + query_local;
     const uint qbase = (query_local * heads + head) * head_dim;
@@ -690,6 +696,7 @@ kernel void QI21_TILED_ATTENTION_NAME(
     }
 }
 #undef QI21_TILED_ATTENTION_NAME
+#undef QI21_ATTENTION_QUERIES
 
 kernel void qi21_copy_f32(
     device const float* input [[buffer(0)]],

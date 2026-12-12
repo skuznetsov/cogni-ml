@@ -766,14 +766,14 @@ module ML::GGUF
   end
 
   # Opt-in route policy for the experimental query/KV-tiled attention kernel.
-  # Its 8-key tile and 4-query mapping are admitted only for the measured
-  # implementation shape; all other shapes retain the legacy kernel.
+  # The 8-key tile shares K/V across consecutive queries in the same head.
   module QwenImage21MetalAttentionPolicy
-    LEGACY_KERNEL       = "qi21_block_causal_attention"
-    TILED_KERNEL        = "qi21_block_causal_attention_tiled"
-    VECTOR_TILED_KERNEL = "qi21_block_causal_attention_tiled_vector"
-    BF16_STAGED_KERNEL  = "qi21_block_causal_attention_bf16_staged"
-    BF16_STAGED_TOKENS  = 1254
+    LEGACY_KERNEL        = "qi21_block_causal_attention"
+    TILED_KERNEL         = "qi21_block_causal_attention_tiled"
+    VECTOR_TILED_KERNEL  = "qi21_block_causal_attention_tiled_vector"
+    VECTOR_QUERY8_KERNEL = "qi21_block_causal_attention_tiled_vector_query8"
+    BF16_STAGED_KERNEL   = "qi21_block_causal_attention_bf16_staged"
+    BF16_STAGED_TOKENS   = 1254
 
     def self.kernel_name(
       head_dim : Int32, total_tokens : Int32, query_tokens : Int32,
@@ -1962,7 +1962,14 @@ module ML::GGUF
 
       private def self.pipeline(name : String) : ML::Metal::ComputePipeline
         ML::Metal::PipelineCache.get(name) {
-          source = name == QwenImage21MetalAttentionPolicy::VECTOR_TILED_KERNEL ? "#define QI21_ATTENTION_VECTOR_LOAD 1\n" + SOURCE : SOURCE
+          source = case name
+                   when QwenImage21MetalAttentionPolicy::VECTOR_QUERY8_KERNEL
+                     "#define QI21_ATTENTION_VECTOR_LOAD 1\n#define QI21_ATTENTION_QUERY8 1\n" + SOURCE
+                   when QwenImage21MetalAttentionPolicy::VECTOR_TILED_KERNEL
+                     "#define QI21_ATTENTION_VECTOR_LOAD 1\n" + SOURCE
+                   else
+                     SOURCE
+                   end
           ML::Metal::ComputePipeline.new(name, source)
         }
       end
@@ -2026,9 +2033,20 @@ module ML::GGUF
         staged = kernel_name == QwenImage21MetalAttentionPolicy::BF16_STAGED_KERNEL
         if tiled && query_tokens >= 256 && total_tokens <= 1536 &&
            ENV["QWEN_IMAGE21_ATTENTION_VECTOR_LOAD"]? == "1" && ML::Metal::Device.instance.name == "Apple M2 Max"
-          kernel_name = QwenImage21MetalAttentionPolicy::VECTOR_TILED_KERNEL
+          kernel_name = if ENV["QWEN_IMAGE21_ATTENTION_QUERY8"]? == "1"
+                          QwenImage21MetalAttentionPolicy::VECTOR_QUERY8_KERNEL
+                        else
+                          QwenImage21MetalAttentionPolicy::VECTOR_TILED_KERNEL
+                        end
         end
-        threads = tiled || staged ? 128 : head_threads(config.head_dim)
+        rows_per_group = kernel_name == QwenImage21MetalAttentionPolicy::VECTOR_QUERY8_KERNEL ? 8 : 4
+        threads = if tiled
+                    rows_per_group * 32
+                  elsif staged
+                    128
+                  else
+                    head_threads(config.head_dim)
+                  end
         encoder.set_pipeline(pipeline(kernel_name))
         encoder.set_buffer(q, 0)
         encoder.set_buffer(k, 1)
@@ -2043,7 +2061,7 @@ module ML::GGUF
         encoder.set_value(config.head_dim.to_u32, 10)
         encoder.set_value((1.0_f64 / Math.sqrt(config.head_dim)).to_f32, 11)
         groups = if tiled
-                   ((query_tokens + 3) // 4) * config.heads
+                   ((query_tokens + rows_per_group - 1) // rows_per_group) * config.heads
                  else
                    query_tokens * config.heads
                  end
