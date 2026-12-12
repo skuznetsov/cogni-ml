@@ -1258,6 +1258,52 @@ kernel void conv2d_forward(
     output[out_idx] = sum;
 }
 
+// One SIMDgroup processes the output channels of one pixel. The weights are
+// stored as [kh, kw, input_channel, output_channel], with the same FP32 values
+// as the OIHW reference. Keep the per-output accumulation in kh/kw/ic order.
+kernel void conv2d_channel_contiguous(
+    device const float *input [[buffer(0)]],
+    device const float *weight [[buffer(1)]],
+    device const float *bias [[buffer(2)]],
+    device float *output [[buffer(3)]],
+    constant uint &batch [[buffer(4)]],
+    constant uint &in_h [[buffer(5)]],
+    constant uint &in_w [[buffer(6)]],
+    constant uint &in_channels [[buffer(7)]],
+    constant uint &out_channels [[buffer(8)]],
+    constant uint &kernel_h [[buffer(9)]],
+    constant uint &kernel_w [[buffer(10)]],
+    constant uint &stride [[buffer(11)]],
+    constant uint &padding [[buffer(12)]],
+    constant uint &use_bias [[buffer(13)]],
+    constant uint &first_output_row [[buffer(14)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint oc = gid.x;
+    const uint ox = gid.y;
+    const uint oy = gid.z + first_output_row;
+    const uint out_h = (in_h + 2 * padding - kernel_h) / stride + 1;
+    const uint out_w = (in_w + 2 * padding - kernel_w) / stride + 1;
+    if (batch != 1 || oc >= out_channels || ox >= out_w || oy >= out_h) return;
+
+    float sum = 0.0f;
+    for (uint kh = 0; kh < kernel_h; ++kh) {
+        for (uint kw = 0; kw < kernel_w; ++kw) {
+            const int ih = int(oy * stride + kh) - int(padding);
+            const int iw = int(ox * stride + kw) - int(padding);
+            if (ih >= 0 && ih < int(in_h) && iw >= 0 && iw < int(in_w)) {
+                const uint input_base = (uint(ih) * in_w + uint(iw)) * in_channels;
+                const uint weight_base = (kh * kernel_w + kw) * in_channels * out_channels + oc;
+                for (uint ic = 0; ic < in_channels; ++ic) {
+                    sum += input[input_base + ic] * weight[weight_base + ic * out_channels];
+                }
+            }
+        }
+    }
+    if (use_bias != 0) sum += bias[oc];
+    output[(oy * out_w + ox) * out_channels + oc] = sum;
+}
+
 // Conv2D forward with ReLU fused
 kernel void conv2d_forward_relu(
     device const float* input [[buffer(0)]],

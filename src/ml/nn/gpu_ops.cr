@@ -542,9 +542,29 @@ module ML
         end
       end
 
+      # Keep VAE checkpoint weights in OIHW unless the exact HWIO Metal path is enabled.
+      def image_vae_conv2d_weights(values : Array(Float32), shape : Shape) : {Tensor, Bool}
+        out_channels, in_channels, kernel_h, kernel_w = shape.to_a
+        unless ENV["COGNI_IMAGE_VAE_CONV_CONTIGUOUS"]? == "1" &&
+               Metal::Device.instance.name == "Apple M2 Max" &&
+               kernel_h == 3 && kernel_w == 3 && out_channels >= 64 && out_channels % 32 == 0
+          return {Tensor.from_array(values, shape).to_gpu, false}
+        end
+
+        packed = Array(Float32).new(values.size, 0_f32)
+        out_channels.times do |oc|
+          in_channels.times do |ic|
+            9.times do |k|
+              packed[(k * in_channels + ic) * out_channels + oc] = values[(oc * in_channels + ic) * 9 + k]
+            end
+          end
+        end
+        {Tensor.from_array(packed, Shape.new(kernel_h, kernel_w, in_channels, out_channels)).to_gpu, true}
+      end
+
       # Conv2D forward: output = conv2d(input, weight) + bias
       # input: [batch, H, W, in_channels] (NHWC format)
-      # weight: [out_channels, in_channels, kH, kW] (OIHW format)
+      # weight: [out_channels, in_channels, kH, kW], or [kH, kW, in_channels, out_channels] with channel_contiguous
       # bias: [out_channels] or nil
       # output: [batch, H_out, W_out, out_channels]
       def conv2d_forward(
@@ -556,6 +576,7 @@ module ML
         padding : Int32 = 1,
         fuse_relu : Bool = false,
         rows_per_command : Int32? = nil,
+        channel_contiguous : Bool = false,
       ) : Nil
         ensure_initialized
 
@@ -564,15 +585,26 @@ module ML
         in_w = input.shape[2]
         in_channels = input.shape[3]
 
-        out_channels = weight.shape[0]
-        kernel_h = weight.shape[2]
-        kernel_w = weight.shape[3]
+        if channel_contiguous
+          unless batch == 1 && !fuse_relu && weight.shape[2] == in_channels
+            raise ArgumentError.new("HWIO convolution requires one batch, matching input channels, and no fused ReLU")
+          end
+          kernel_h, kernel_w, out_channels = weight.shape[0], weight.shape[1], weight.shape[3]
+        else
+          out_channels, kernel_h, kernel_w = weight.shape[0], weight.shape[2], weight.shape[3]
+        end
 
         out_h = (in_h + 2 * padding - kernel_h) // stride + 1
         out_w = (in_w + 2 * padding - kernel_w) // stride + 1
 
         use_bias = bias ? 1_u32 : 0_u32
-        kernel_name = fuse_relu ? "conv2d_forward_relu" : "conv2d_forward"
+        kernel_name = if channel_contiguous
+                        "conv2d_channel_contiguous"
+                      elsif fuse_relu
+                        "conv2d_forward_relu"
+                      else
+                        "conv2d_forward"
+                      end
         pipeline = get_pipeline(kernel_name)
 
         # Create dummy bias buffer if not provided
@@ -599,7 +631,11 @@ module ML
             encoder.set_value(padding.to_u32, 12)
             encoder.set_value(use_bias, 13)
             encoder.set_value(first_row.to_u32, 14)
-            encoder.dispatch_3d(out_w, row_count, batch * out_channels, {8, 8, 4})
+            if channel_contiguous
+              encoder.dispatch_3d(out_channels, out_w, row_count, {32, 4, 1})
+            else
+              encoder.dispatch_3d(out_w, row_count, batch * out_channels, {8, 8, 4})
+            end
           end
         end
       end

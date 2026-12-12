@@ -410,6 +410,7 @@ module ML::Ideogram46::Metal::VaeDecode
 
       @weight : ML::Tensor
       @bias : ML::Tensor
+      @channel_contiguous : Bool
 
       def initialize(checkpoint : DecoderCheckpoint, prefix : String, linear_1x1 : Bool = false)
         weight_name = "#{prefix}.weight"
@@ -425,7 +426,7 @@ module ML::Ideogram46::Metal::VaeDecode
         weight_values = checkpoint.read_f32(weight_name)
         bias_values = checkpoint.read_f32("#{prefix}.bias")
         raise ArgumentError.new("Invalid Ideogram VAE bias shape for #{prefix}") unless bias_values.size == @output_channels
-        @weight = ML::Tensor.from_array(weight_values, ML::Shape.new(shape)).to_gpu
+        @weight, @channel_contiguous = ML::NN::GPUOps.image_vae_conv2d_weights(weight_values, ML::Shape.new(shape))
         @bias = ML::Tensor.from_array(bias_values, ML::Shape.new([@output_channels])).to_gpu
       end
 
@@ -440,7 +441,8 @@ module ML::Ideogram46::Metal::VaeDecode
         output_width = (width + 2 * padding - @kernel_width) // stride + 1
         output = ML::Tensor.new(1, output_height, output_width, @output_channels, device: ML::Tensor::Device::GPU)
         ML::NN::GPUOps.conv2d_forward(input, @weight, @bias, output,
-          stride: stride, padding: padding, rows_per_command: rows_per_command)
+          stride: stride, padding: padding, rows_per_command: rows_per_command,
+          channel_contiguous: @channel_contiguous)
         Kernels.round_bf16(output)
         output
       end

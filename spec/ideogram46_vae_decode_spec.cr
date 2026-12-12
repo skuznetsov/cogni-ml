@@ -126,6 +126,52 @@ describe ML::Ideogram46::Metal::VaeDecode::Pixels do
 end
 
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+  describe "Channel-contiguous VAE convolution" do
+    it "keeps each padded, strided output bit-identical across split commands" do
+      option = "COGNI_IMAGE_VAE_CONV_CONTIGUOUS"
+      previous = ENV[option]?
+      lease = nil.as(ML::Metal::ProcessLease?)
+      begin
+        lease = ML::Metal::ProcessLease.acquire
+        unless ML::Metal::Device.init! && ML::Metal::Device.instance.name == "Apple M2 Max"
+          pending! "Metal convolution A/B requires Apple M2 Max"
+          next
+        end
+
+        input_shape = ML::Shape.new(1, 7, 9, 3)
+        output_shape = ML::Shape.new(1, 4, 5, 64)
+        weight_shape = ML::Shape.new(64, 3, 3, 3)
+        values = Array(Float32).new(weight_shape.numel) { |i| (i * 17 % 103 - 51) * 0.003_f32 }
+        input_values = Array(Float32).new(input_shape.numel) { |i| (i * 23 % 99 - 49) * 0.013_f32 }
+        bias_values = Array(Float32).new(64) { |i| i * 0.011_f32 }
+        input = ML::Tensor.from_array(input_values, input_shape).to_gpu
+        bias = ML::Tensor.from_array(bias_values, ML::Shape.new(64)).to_gpu
+
+        outputs = {"0", "1"}.map do |mode|
+          ENV[option] = mode
+          weight, packed = ML::NN::GPUOps.image_vae_conv2d_weights(values, weight_shape)
+          packed.should eq(mode == "1")
+          output = ML::Tensor.new(1, 4, 5, 64, device: ML::Tensor::Device::GPU)
+          ML::NN::GPUOps.conv2d_forward(input, weight, bias, output,
+            stride: 2, padding: 1, rows_per_command: 3, channel_contiguous: packed)
+          output.to_cpu!
+          pixels = output.cpu_data.not_nil!
+          pixels.size.should eq(output_shape.numel)
+          pixels.all?(&.finite?).should be_true
+          pixels.map { |pixel| pixel.unsafe_as(UInt32) }
+        end
+        outputs[0].should eq(outputs[1])
+      ensure
+        if previous
+          ENV[option] = previous
+        else
+          ENV.delete(option)
+        end
+        lease.try(&.close)
+      end
+    end
+  end
+
   describe "Ideogram 4.6 VAE tiled attention dispatch" do
     it "writes every query row for two batches with a sequence tail and head_dim below group width" do
       lease = nil.as(ML::Metal::ProcessLease?)
