@@ -21,6 +21,7 @@
     generationPrompt: byId("generation-prompt"), generationWidth: byId("generation-width"), generationHeight: byId("generation-height"), generationSeed: byId("generation-seed"), generationSteps: byId("generation-steps"), generationStepsValue: byId("generation-steps-value"), generateButton: byId("generate-button"), generateNote: byId("generate-capability-note"),
     paintTool: byId("paint-tool"), eraseTool: byId("erase-tool"), clearMask: byId("clear-mask-button"), brushSize: byId("brush-size"), brushSizeValue: byId("brush-size-value"), importMask: byId("import-mask-button"), maskHint: byId("mask-hint"),
     samModeButton: byId("sam-mode-button"), samModeLabel: byId("sam-mode-label"), samPanel: byId("sam-panel"), samPositive: byId("sam-positive-button"), samNegative: byId("sam-negative-button"), samStatus: byId("sam-selection-status"), samPreview: byId("sam-preview-button"), samApply: byId("sam-apply-button"), samReset: byId("sam-reset-button"), samCancel: byId("sam-cancel-button"),
+    samEdgeControls: byId("sam-edge-controls"), samEdgeRefine: byId("sam-edge-refine"), samEdgeRadius: byId("sam-edge-radius"), samEdgeWidth: byId("sam-edge-width"),
     boundsGrid: byId("bounds-grid"), windowX: byId("window-x"), windowY: byId("window-y"), windowWidth: byId("window-width"), windowHeight: byId("window-height"), windowHint: byId("window-hint"),
     editPrompt: byId("edit-prompt"), editSeed: byId("edit-seed"), editSteps: byId("edit-steps"), editButton: byId("edit-button"), editNote: byId("edit-capability-note"),
     uploadButton: byId("upload-button"), imageFile: byId("image-file"), maskFile: byId("mask-file"), toast: byId("toast")
@@ -41,6 +42,7 @@
   let samPointLabel = 1;
   let samPoints = [];
   let samPreviewPixels = null;
+  let samRefinedPixels = null;
   let samPreviewEmpty = false;
   let samStatusMessage = "No points yet. Add at least one include point.";
   let samStatusError = false;
@@ -379,10 +381,11 @@
     }
     const context = canvas.getContext("2d");
     context.clearRect(0, 0, maskWidth, maskHeight);
-    if (samPreviewPixels) {
-      const data = new Uint8ClampedArray(samPreviewPixels.length * 4);
-      for (let index = 0, target = 0; index < samPreviewPixels.length; index += 1, target += 4) {
-        const coverage = samPreviewPixels[index];
+    const preview = samRefinedPixels || samPreviewPixels;
+    if (preview) {
+      const data = new Uint8ClampedArray(preview.length * 4);
+      for (let index = 0, target = 0; index < preview.length; index += 1, target += 4) {
+        const coverage = preview[index];
         data[target] = 63;
         data[target + 1] = 190;
         data[target + 2] = 196;
@@ -390,7 +393,7 @@
       }
       context.putImageData(new ImageData(data, maskWidth, maskHeight), 0, 0);
     }
-    if (!samPoints.length) return;
+    if (!samPoints.length || samRefinedPixels) return;
     const rect = canvas.getBoundingClientRect();
     const displayScale = rect.width > 0 ? rect.width / maskWidth : 1;
     const radius = Math.max(2, 7 / Math.max(displayScale, 0.001));
@@ -423,6 +426,8 @@
 
   function clearSamPreview() {
     samPreviewPixels = null;
+    samRefinedPixels = null;
+    ui.samEdgeRefine.checked = false;
     samPreviewEmpty = false;
   }
 
@@ -594,16 +599,47 @@
     }
   }
 
+  function refineSamContour() {
+    const context = segmentationContext();
+    if (!isCurrentSegmentationContext(context) || !samPreviewPixels || samPending || requestBusy || isRunning()) return;
+    samRefinedPixels = null;
+    if (ui.samEdgeRefine.checked) {
+      try {
+        // Read the active source separately from the compare and mask layers.
+        const canvas = document.createElement("canvas");
+        canvas.width = context.width;
+        canvas.height = context.height;
+        const drawing = canvas.getContext("2d", { willReadFrequently: true });
+        drawing.drawImage(sourceImage, 0, 0);
+        const rgba = drawing.getImageData(0, 0, context.width, context.height).data;
+        const refined = globalThis.StudioMaskRefinement.refine(rgba, samPreviewPixels, context.width, context.height, Number(ui.samEdgeRadius.value));
+        let added = 0;
+        for (let index = 0; index < refined.length; index += 1) {
+          if (refined[index] > 0 && samPreviewPixels[index] === 0) added += 1;
+        }
+        samRefinedPixels = refined;
+        setSamStatus(`Contour preview · ${added.toLocaleString()} pixels added. Uncheck to compare.`, false);
+      } catch (error) {
+        ui.samEdgeRefine.checked = false;
+        setSamStatus(escapeError(error), true);
+      }
+    } else {
+      setSamStatus("Showing the original SAM 3 preview.", false);
+    }
+    renderSamOverlay();
+    updateUi();
+  }
+
   function applySamSelection() {
     const context = segmentationContext();
-    if (!samPreviewPixels || samPreviewEmpty || !context || !samMode || requestBusy || isRunning()) return;
+    if (!samPreviewPixels || samPreviewEmpty || !context || !samMode || samPending || requestBusy || isRunning()) return;
     if (maskWidth !== context.width || maskHeight !== context.height || !maskPixels) {
       resetSamState(true);
       updateUi();
       showNote("The source image changed. Create a new SAM 3 preview before applying it.", "error");
       return;
     }
-    maskPixels = new Uint8Array(samPreviewPixels);
+    maskPixels = new Uint8Array(samRefinedPixels || samPreviewPixels);
     renderMaskOverlay();
     updateMaskLabels();
     resetSamState(true);
@@ -899,6 +935,9 @@
     ui.samApply.disabled = !canInteractWithSam || !samPreviewPixels || samPreviewEmpty || samPending || requestBusy || running;
     ui.samReset.disabled = !canInteractWithSam || (!samPoints.length && !samPreviewPixels && !samPreviewEmpty && !samPending) || requestBusy || running;
     ui.samCancel.disabled = !samMode;
+    ui.samEdgeControls.hidden = !globalThis.StudioMaskRefinement || !canInteractWithSam || !samPreviewPixels || samPreviewEmpty;
+    ui.samEdgeRefine.disabled = ui.samEdgeControls.hidden || samPending || requestBusy || running;
+    ui.samEdgeRadius.disabled = ui.samEdgeRefine.disabled || !ui.samEdgeRefine.checked;
     ui.samStatus.textContent = samStatusMessage;
     ui.samStatus.classList.toggle("is-error", samStatusError);
     ui.canvasTitle.textContent = imageAvailable ? "Image workbench" : (running ? "Making your image" : "Start with an idea");
@@ -1522,6 +1561,9 @@
     ui.samPositive.addEventListener("click", () => setSamPointLabel(1));
     ui.samNegative.addEventListener("click", () => setSamPointLabel(0));
     ui.samPreview.addEventListener("click", () => void previewSamSelection());
+    ui.samEdgeRefine.addEventListener("change", refineSamContour);
+    ui.samEdgeRadius.addEventListener("input", () => { ui.samEdgeWidth.value = `${ui.samEdgeRadius.value} px`; });
+    ui.samEdgeRadius.addEventListener("change", refineSamContour);
     ui.samApply.addEventListener("click", applySamSelection);
     ui.samReset.addEventListener("click", resetSamPoints);
     ui.samCancel.addEventListener("click", () => { resetSamState(true); updateUi(); });

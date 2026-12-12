@@ -59,10 +59,17 @@ exclude neighboring pixels. Preview shows a proposal before any edit
 mask changes. Applying a preview replaces the current edit mask.
 The brush and eraser can then adjust the approved mask before running
 either model. Starting a selection after an edit displays the active
-revision so the clicks and the tracker see the same image. Check the
-preview at the contour of interest. For a
-garment with a new silhouette, extend the mask to cover the space the
-new garment needs.
+revision so the clicks and the tracker see the same image.
+
+After a successful selection preview, enable **Refine contour from
+image**. The browser adds connected pixels whose colors match the
+selected side of the boundary. It preserves existing mask coverage.
+**Edge width** limits the search in source-image pixels (1–12, default 6).
+Uncheck refinement to compare against the same SAM 3 proposal.
+**Replace mask** applies the visible proposal. Inspect hair and fabric
+edges before applying, especially where their colors blend. For a garment
+with a new silhouette, extend the mask to cover the space the new garment
+needs.
 
 Auto centers a conditioning crop around the selection. Full presents
 the entire frame to the model. Draw or enter a custom context window
@@ -115,10 +122,21 @@ clicks as the HTTP client. Apply replaced an unrelated painted area while
 the preview alone preserved it.
 
 On this portrait, Qwen-Image 2.1 Q4 and Ideogram 4.6 NF4 each used the
-same refined mask and the same `64,0,512,512` context crop to recolor the
-sweater. Both changed all 45,436 selected pixels and preserved all
+same nine-click SAM 3 mask and the same `64,0,512,512` context crop to
+recolor the sweater. Both changed all 45,436 selected pixels and preserved all
 1,128,976 decoded RGBA bytes at mask value 0. A thin rim of red knit
 remained where the mask excluded pixels near the neckline and hair.
+
+At the default 6-pixel edge width, contour refinement preserved that
+mask and added 354 pixels. Chromium's preview toggle left the painted
+mask unchanged and restored the original proposal when unchecked. After
+applying the refinement, both model selections sent the same 45,790-pixel
+mask. The two native edits with the same crop, prompt and seed each
+changed all 45,790 selected pixels and preserved all 1,127,560 decoded
+RGBA bytes at zero mask coverage. The neckline rim became thinner.
+Some red remains beneath the overlapping hair, and two dark pixels on
+the hair–knit seam have ambiguous ownership. A negative control that
+changed one outside byte was rejected for each output.
 
 Compare the decoded RGBA samples of the source and edit wherever the input
 mask has value 0. Require at least one changed pixel inside the mask as
@@ -126,12 +144,13 @@ well. Compare downloaded Undo and Redo results as complete PNG files with
 `cmp`. The Undo download must equal the exact source PNG. The Redo
 download must equal the first download of the edit.
 
-Run the compositor, revision store and desktop HTTP boundary specs from
-the repository root:
+Run the contour, compositor, revision store and desktop HTTP boundary
+checks from the repository root.
 
 ```sh
 crystal spec -Dcpu_only spec/qwen_image21_edit_mask_spec.cr \
   spec/qwen_image21_studio_store_spec.cr spec/qwen_image21_studio_http_spec.cr
+node --test web/qwen_image21_studio/mask_refinement.test.js
 ```
 
 For release checks with local checkpoints, use an offset context window and

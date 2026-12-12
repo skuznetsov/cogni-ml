@@ -40279,6 +40279,14 @@ Refresh after source/toolchain/device/model/workload changes.
   a thin rim of the red knit near the neckline and hair.
   Rerun the same browser and HTTP clicks after changes to coordinates,
   mask decoding, checkpoint, tracker, or the Metal accumulator patch.
+- Optional browser contour refinement adds connected pixels near the SAM 3
+  boundary using local color evidence. It preserves the original proposal
+  and applies to either model through the same edit mask. On the same
+  sweater at a six-pixel width, it added 354 pixels and both native edits
+  preserved all 1,127,560 decoded RGBA bytes at zero coverage. The
+  neckline rim decreased and some red remained under the overlapping
+  hair. Rerun the contour preview and paired edits after changes to
+  edge classification, source decoding, or mask serialization.
 - Qwen Q4 changed a yellow blazer into a teal quilted jacket on an Ideogram
   NF4 draft. The browser-facing run used a `16,96,480,416` crop, compared
   672,132 zero-mask RGBA bytes, and verified the exact Undo and Redo PNGs.

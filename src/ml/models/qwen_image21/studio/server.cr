@@ -100,10 +100,11 @@ module ML::QwenImage21::Studio
 
     private def static_asset(path : String) : {String, String}?
       case path
-      when "/"                               then {"text/html; charset=utf-8", File.join(STATIC_ROOT, "index.html")}
-      when "/qwen_image21_studio/app.js"     then {"text/javascript; charset=utf-8", File.join(STATIC_ROOT, "app.js")}
-      when "/qwen_image21_studio/styles.css" then {"text/css; charset=utf-8", File.join(STATIC_ROOT, "styles.css")}
-      else                                        nil
+      when "/"                                       then {"text/html; charset=utf-8", File.join(STATIC_ROOT, "index.html")}
+      when "/qwen_image21_studio/app.js"             then {"text/javascript; charset=utf-8", File.join(STATIC_ROOT, "app.js")}
+      when "/qwen_image21_studio/mask_refinement.js" then {"text/javascript; charset=utf-8", File.join(STATIC_ROOT, "mask_refinement.js")}
+      when "/qwen_image21_studio/styles.css"         then {"text/css; charset=utf-8", File.join(STATIC_ROOT, "styles.css")}
+      else                                                nil
       end
     end
 

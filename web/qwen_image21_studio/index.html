@@ -8,6 +8,7 @@
     <title>Qwen Image Studio · Cogni-ML</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Crect width=%2232%22 height=%2232%22 rx=%229%22 fill=%22%23202522%22/%3E%3Cpath d=%22M8 21V11h4l4 6 4-6h4v10h-4v-4l-4 5-4-5v4z%22 fill=%22%23a2c3a7%22/%3E%3C/svg%3E">
     <link rel="stylesheet" href="/qwen_image21_studio/styles.css">
+    <script src="/qwen_image21_studio/mask_refinement.js" defer></script>
     <script src="/qwen_image21_studio/app.js" defer></script>
   </head>
   <body>
@@ -140,6 +141,11 @@
                   <button class="sam-point-button" id="sam-negative-button" data-label="0" type="button" aria-pressed="false"><span aria-hidden="true">−</span> Exclude</button>
                 </div>
                 <p class="sam-selection-status" id="sam-selection-status" role="status" aria-live="polite">No points yet. Add at least one include point.</p>
+                <div class="sam-edge-controls" id="sam-edge-controls" hidden>
+                  <label class="sam-edge-toggle"><input id="sam-edge-refine" type="checkbox"> Refine contour from image</label>
+                  <label class="field-label" for="sam-edge-radius">Edge width <output id="sam-edge-width">6 px</output></label>
+                  <input class="range-input" id="sam-edge-radius" type="range" min="1" max="12" value="6" disabled>
+                </div>
                 <div class="sam-actions">
                   <button class="button button-primary button-small" id="sam-preview-button" type="button" disabled>Preview selection</button>
                   <button class="button button-light button-small" id="sam-apply-button" type="button" disabled>Replace mask</button>
