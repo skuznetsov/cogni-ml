@@ -91,6 +91,22 @@ RUN_SAFE_PASSTHROUGH_STDIO=1 scripts/run_safe.sh "$IDEOGRAM_PYTHON" 420 16000 \
   decode --latent "$LATENTS/latent.f32" --latent "$LATENTS/reference.f32"
 ```
 
+### Exact query tiling
+
+For the original attention arithmetic with shared K/V tiles, set
+`IDEOGRAM46_ATTENTION_QUERY_TILE=1` and keep `IDEOGRAM46_ATTENTION=original`
+in the native generation shell. For direct CLI use, omit `--tiled-attention`.
+On M2 Max the opt-in route covers sequences of 1,024–1,536 tokens. Four
+query SIMDgroups share each eight-key K/V tile and retain the original
+dot-product reduction and online softmax order. Clear the flag to roll back.
+
+In the 512×512 NF4 poster control, the same release binary took 79.77 s
+with original attention and 55.91 s with query tiling for all 12 steps.
+The poster, object grid, materials photo, and rainy street in the same
+fixed-seed suite reproduced the original Studio latent and PNG bytes.
+Re-run the paired latent and PNG comparisons after changing the compiler,
+device, checkpoint, or sequence geometry.
+
 ## Native prompt preparation
 
 The Crystal text encoder uses the BF16 snapshot's Qwen3-VL text weights

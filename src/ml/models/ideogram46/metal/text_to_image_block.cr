@@ -14,6 +14,8 @@
       MLP_DIM   = 12288
       ADALN_DIM =   512
 
+      private QUERY_TILED_ATTENTION_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/ideogram46/attention_query_tiled.metal") }}
+
       private alias DType = ML::GGUF::SafeTensorDType
       private alias Checkpoint = ML::Video::CheckpointFile
       private alias View = QuantizedProjection::View
@@ -24,6 +26,7 @@
       # The caller retains this workspace until all commands finish.
       class Workspace
         getter tokens : Int32
+        getter? query_tiled_attention : Bool
         getter modulation : ML::MetalBuffer
         getter qkv : ML::MetalBuffer
         getter q : ML::MetalBuffer
@@ -40,6 +43,9 @@
           unless tokens > 0 && tokens <= Int32::MAX // (3 * HIDDEN)
             raise ArgumentError.new("Invalid Ideogram block token count")
           end
+          @query_tiled_attention = (1024..1536).includes?(tokens) &&
+                                   ENV["IDEOGRAM46_ATTENTION_QUERY_TILE"]? == "1" &&
+                                   ML::Metal::Device.instance.name == "Apple M2 Max"
           hidden_bytes = tokens.to_i64 * HIDDEN * sizeof(Float32)
           mlp_bytes = tokens.to_i64 * MLP_DIM * sizeof(Float32)
           @modulation, @qkv, @q, @k, @v, @temporary, @residual, @gate, @up, @activated = allocate(
@@ -139,6 +145,8 @@
         # A single unpadded sample has one segment ID, so all keys are visible.
         if tiled_attention
           ops.attention_tiled(encoder, work.q, work.k, work.v, work.temporary, tokens, tokens, HEADS, HEAD_DIM)
+        elsif work.query_tiled_attention?
+          encode_query_tiled_attention(encoder, work)
         else
           ops.attention(encoder, work.q, work.k, work.v, work.temporary, tokens, tokens, HEADS, HEAD_DIM)
         end
@@ -168,6 +176,18 @@
       private def modulation(work : Workspace, chunk : Int32) : View
         bytes = HIDDEN.to_i64 * sizeof(Float32)
         View.new(work.modulation, chunk * bytes, bytes)
+      end
+
+      private def encode_query_tiled_attention(encoder : ML::Metal::ComputeEncoder, work : Workspace) : Nil
+        kernel = ML::Metal::PipelineCache.get_or_compile("ideogram46_attention_query_tiled_f32", QUERY_TILED_ATTENTION_SOURCE)
+        tokens = work.tokens
+        encoder.set_pipeline(kernel)
+        encoder.set_buffer(work.q, 0).set_buffer(work.k, 1).set_buffer(work.v, 2)
+        encoder.set_buffer(work.temporary, 3, ML::Metal::BufferAccess::Write)
+        encoder.set_value(tokens.to_u32, 4).set_value(tokens.to_u32, 5)
+        encoder.set_value(HEADS.to_u32, 6).set_value(HEAD_DIM.to_u32, 7)
+        encoder.set_value(1.0_f32 / Math.sqrt(HEAD_DIM.to_f32), 8)
+        encoder.dispatch_threadgroups({((tokens + 3) // 4) * HEADS, 1, 1}, {128, 1, 1})
       end
 
       private def self.load_bf16(shard : Checkpoint, name : String, shape : Array(Int64)) : ML::MetalBuffer
