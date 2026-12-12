@@ -223,6 +223,7 @@ textarea::placeholder, input::placeholder { color: #acb1a7; }
 .sam-edge-toggle { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; color: #48564a; font-size: 11px; }
 .sam-edge-toggle[hidden] { display: none; }
 .sam-edge-toggle input { accent-color: #466b4d; }
+.model-pixels-toggle { margin: 12px 0 0; }
 .sam-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 9px; }
 .sam-actions .button { justify-content: center; padding: 7px 8px; font-size: 10px; }
 .sam-secondary-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 5px; }

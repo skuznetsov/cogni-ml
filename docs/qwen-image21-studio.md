@@ -81,6 +81,14 @@ compare before replacing the edit mask. Paint and erase take precedence
 over matte coverage. For a subsequent edit, preview the matte again on
 the active revision to update its color samples.
 
+To get the model's decoded pixels throughout the selected area, enable
+**Use model pixels inside mask**. Include the whole lock of hair and the
+garment beneath it, and name what should stay in the edit prompt. The
+overlay shows all nonzero mask pixels at full coverage and the edit
+skips the hair matte. Uncheck the option to use the original grayscale
+coverage and any applied matte. Both models preserve every source RGBA
+byte at zero coverage.
+
 Auto centers a conditioning crop around the selection. Full presents
 the entire frame to the model. Draw or enter a custom context window
 to control how much surrounding content the model sees. The window must

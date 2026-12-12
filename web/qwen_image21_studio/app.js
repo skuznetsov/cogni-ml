@@ -20,6 +20,7 @@
     createSection: byId("create-section"), editSection: byId("edit-section"), contextSection: byId("context-section"), promptEditSection: byId("prompt-edit-section"),
     generationPrompt: byId("generation-prompt"), generationWidth: byId("generation-width"), generationHeight: byId("generation-height"), generationSeed: byId("generation-seed"), generationSteps: byId("generation-steps"), generationStepsValue: byId("generation-steps-value"), generateButton: byId("generate-button"), generateNote: byId("generate-capability-note"),
     paintTool: byId("paint-tool"), eraseTool: byId("erase-tool"), clearMask: byId("clear-mask-button"), brushSize: byId("brush-size"), brushSizeValue: byId("brush-size-value"), importMask: byId("import-mask-button"), maskHint: byId("mask-hint"),
+    useModelPixels: byId("use-model-pixels"),
     samModeButton: byId("sam-mode-button"), samModeLabel: byId("sam-mode-label"), samPanel: byId("sam-panel"), samPositive: byId("sam-positive-button"), samNegative: byId("sam-negative-button"), samStatus: byId("sam-selection-status"), samPreview: byId("sam-preview-button"), samApply: byId("sam-apply-button"), samReset: byId("sam-reset-button"), samCancel: byId("sam-cancel-button"),
     samEdgeControls: byId("sam-edge-controls"), samEdgeRefine: byId("sam-edge-refine"), samEdgeRadius: byId("sam-edge-radius"), samEdgeWidth: byId("sam-edge-width"),
     samHairOption: byId("sam-hair-option"), samHairMatte: byId("sam-hair-matte"),
@@ -363,7 +364,7 @@
     const context = ui.maskOverlay.getContext("2d", { willReadFrequently: false });
     const data = new Uint8ClampedArray(maskPixels.length * 4);
     for (let index = 0, target = 0; index < maskPixels.length; index += 1, target += 4) {
-      const coverage = maskPixels[index];
+      const coverage = ui.useModelPixels.checked && maskPixels[index] > 0 ? 255 : maskPixels[index];
       data[target] = 246;
       data[target + 1] = 112;
       data[target + 2] = 82;
@@ -668,7 +669,8 @@
     updateMaskLabels();
     resetSamState(true);
     updateUi();
-    showNote(maskReferences ? "Applied the hair matte. Paint or erase to adjust coverage." : "SAM 3 selection replaced the edit mask. Paint or erase to refine it.", "success");
+    const usesMatte = maskReferences && !ui.useModelPixels.checked;
+    showNote(usesMatte ? "Applied the hair matte. Paint or erase to adjust coverage." : "SAM 3 selection replaced the edit mask. Paint or erase to refine it.", "success");
   }
 
   function updateMaskLabels() {
@@ -771,6 +773,7 @@
       maskReferences = null;
     }
     if (!sameDocument) {
+      ui.useModelPixels.checked = false;
       sourceImage = null;
       compareImage = null;
       pendingInputUrl = null;
@@ -935,6 +938,7 @@
     ui.newImage.disabled = requestBusy || running;
     ui.uploadButton.disabled = requestBusy || running;
     ui.modelSelect.disabled = !models.some((candidate) => candidate.available !== false) || requestBusy || running;
+    ui.useModelPixels.disabled = !imageAvailable || requestBusy || running || samMode;
     ui.generateButton.disabled = !statusPayload || !canGenerate || !promptReady || requestBusy || running;
     ui.editButton.disabled = !statusPayload || !canEdit || Boolean(windowIssue) || !imageAvailable || !editPromptReady || !hasPaintedMask() || requestBusy || running || samMode || !state || state.revision === null || state.revision === undefined;
     ui.undo.disabled = !state || !state.can_undo || requestBusy || running;
@@ -994,7 +998,9 @@
     const editNote = samMode ? "Apply or cancel the SAM 3 selection before generating an edit." : !statusPayload ? "Connect to the local studio to edit." : !model || model.available === false ? "This model is not available." : !canEdit ? "Masked editing is not enabled for this model. Switch to a model with edit support." : windowIssue ? windowIssue : !hasPaintedMask() ? "Paint a white area or import a mask to enable editing." : !editPromptReady ? "Add an instruction for the selected area." : "White mask areas are regenerated; black areas are preserved.";
     ui.editNote.textContent = editNote;
     ui.editNote.classList.toggle("is-warning", !canEdit);
-    ui.maskHint.textContent = maskPixels ? "White coverage marks pixels to regenerate. The single source canvas and mask share native image coordinates." : "Paint over the area you want the model to regenerate.";
+    ui.maskHint.textContent = ui.useModelPixels.checked
+      ? "Every selected pixel comes from the model. For hair over clothing, include the entire lock and the area beneath it."
+      : "Paint over the area you want the model to regenerate. Intermediate mask values blend with the source.";
     if (model && model.available === false) ui.modelReady.querySelector("span").textContent = "Unavailable";
     updateJobUi();
     updateWindowOverlay();
@@ -1218,14 +1224,15 @@
     }
   }
 
-  async function encodeMaskPngBase64() {
+  async function encodeMaskPngBase64(useModelPixels) {
     if (!maskPixels || maskWidth !== Number(documentState.width) || maskHeight !== Number(documentState.height)) throw new Error("The edit mask does not match the source image dimensions.");
     const rowBytes = maskWidth + 1;
     const raw = new Uint8Array(rowBytes * maskHeight);
     for (let y = 0; y < maskHeight; y += 1) {
       const start = y * rowBytes;
-      raw[start] = 0; // PNG filter: None. The following bytes are the original 8-bit gray coverage.
-      raw.set(maskPixels.subarray(y * maskWidth, (y + 1) * maskWidth), start + 1);
+      // PNG filter: None. A zero mask sample always stays outside the edit.
+      const row = maskPixels.subarray(y * maskWidth, (y + 1) * maskWidth);
+      raw.set(useModelPixels ? row.map((coverage) => coverage === 0 ? 0 : 255) : row, start + 1);
     }
     let compressed;
     if (typeof CompressionStream === "function") {
@@ -1363,8 +1370,9 @@
     updateUi();
     showNote("Encoding the grayscale edit mask…");
     try {
-      const matte = encodeMatteReferences();
-      const mask = await encodeMaskPngBase64();
+      const useModelPixels = ui.useModelPixels.checked;
+      const matte = useModelPixels ? undefined : encodeMatteReferences();
+      const mask = await encodeMaskPngBase64(useModelPixels);
       pendingInputUrl = imageUrlFromState(documentState);
       const body = {
         revision: documentState.revision,
@@ -1625,6 +1633,7 @@
     ui.samReset.addEventListener("click", resetSamPoints);
     ui.samCancel.addEventListener("click", () => { resetSamState(true); updateUi(); });
     ui.clearMask.addEventListener("click", clearMask);
+    ui.useModelPixels.addEventListener("change", () => { renderMaskOverlay(); updateUi(); });
     ui.brushSize.addEventListener("input", () => setBrushSize(ui.brushSize.value));
     ui.maskOverlay.addEventListener("pointerdown", beginStroke);
     ui.maskOverlay.addEventListener("pointermove", continueStroke);
