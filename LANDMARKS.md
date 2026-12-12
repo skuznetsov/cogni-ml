@@ -6,6 +6,26 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [LM-QWEN-IMAGE21-Q56-WIDE-2026-12-12] Reuse a locally unpacked weight tile across 64 input rows
+
+- The opt-in `QWEN_IMAGE21_Q56_WIDE=1` uses 256 threads and 16 KiB of
+  staging for three Qwen Image 2.1 projection shapes on M2 Max at
+  1024–1152 rows. One K32 panel serves 64 input rows. Q5_K and Q6_K stay
+  packed in resident buffers and dequantize to half within the kernel.
+  The K32 arithmetic and final half rounding stay in the original order.
+- The paired 36-step poster trajectory cut median warm GPU step time by
+  3.95% over six ABBA/BAAB groups, with at most 0.39% A/A drift.
+  All 36 step hashes and the final latent matched the pinned trajectory.
+  All four pinned 512px replays matched final PNG and latent bytes.
+  The saved two-step sweater edit matched both step hashes and its final latent.
+- Removing SIMD barriers was exact and slower on the real projection
+  shapes. The 32-row tile matched the previous kernel bit-for-bit and
+  within 0.35% per-shape median time across nine real-weight checks.
+  Clear the flag to restore that tile. Refresh after changes
+  to hardware, compiler, checkpoint, geometry, or schedule. The
+  `denoise-pass4` reports contain the projection screen, paired trajectory,
+  full pipeline timings and byte comparisons.
+
 ### [LM-QWEN-IMAGE21-ATTENTION-QUERY8-2026-12-12] Eight query rows share each staged K/V tile
 
 - On M2 Max, `QWEN_IMAGE21_ATTENTION_QUERY8=1` specializes the existing

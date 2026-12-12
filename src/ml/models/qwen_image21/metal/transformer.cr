@@ -1004,6 +1004,22 @@ module ML::GGUF
         batch >= 16 && ENV["QWEN_IMAGE21_Q8_BATCH"]? != "0"
       end
 
+      private def self.encode_shared_projection(
+        encoder : ML::Metal::ComputeEncoder, weight : QuantWeight,
+        input : ML::MetalBuffer, output : ML::MetalBuffer, batch : Int32,
+      ) : Bool
+        wide_shape = if weight.type.q5_k?
+                       weight.in_dim == 4096 && weight.out_dim == 24576
+                     elsif weight.type.q6_k?
+                       weight.out_dim == 4096 && (weight.in_dim == 4096 || weight.in_dim == 12288)
+                     else
+                       false
+                     end
+        wide = wide_shape && (1024..1152).includes?(batch) &&
+               ENV["QWEN_IMAGE21_Q56_WIDE"]? == "1" && ML::Metal::Device.instance.name == "Apple M2 Max"
+        Qwen35Metal.encode_matmul_to_buffer(encoder, weight, input, output, batch, q56_wide: wide)
+      end
+
       private def self.encode_quant_projection(
         encoder : ML::Metal::ComputeEncoder, weight : QuantWeight,
         input : ML::MetalBuffer, output : ML::MetalBuffer, batch : Int32,
@@ -1011,7 +1027,7 @@ module ML::GGUF
         if q8_batch_enabled?(batch) && weight.type.q8_0?
           return true if QwenImage21MetalQ8.encode_matmul_to_buffer(encoder, weight, input, output, batch)
         end
-        Qwen35Metal.encode_matmul_to_buffer(encoder, weight, input, output, batch)
+        encode_shared_projection(encoder, weight, input, output, batch)
       end
 
       private def self.encode_qkv_projection(
@@ -1417,7 +1433,7 @@ module ML::GGUF
               state_buf, norm2_buf, gate2_buf, active_tokens, dim, config.eps,
             )
             command, encoder = phase_boundary(probe, command, encoder, "norm_gate")
-            unless Qwen35Metal.encode_matmul_to_buffer(
+            unless encode_shared_projection(
                      encoder, weights.gate_up, norm2_buf, fused_buf, active_tokens
                    )
               raise ArgumentError.new("no resident Metal route for gate/up projection")
@@ -1425,7 +1441,7 @@ module ML::GGUF
             command, encoder = phase_boundary(probe, command, encoder, "ffn_projection")
             encode_swiglu(encoder, fused_buf, activated_buf, active_tokens, intermediate)
             command, encoder = phase_boundary(probe, command, encoder, "swiglu")
-            unless Qwen35Metal.encode_matmul_to_buffer(
+            unless encode_shared_projection(
                      encoder, weights.mlp_out, activated_buf, mlp_buf, active_tokens
                    )
               raise ArgumentError.new("no resident Metal route for MLP output projection")
@@ -1632,7 +1648,7 @@ module ML::GGUF
               state_buf, norm2_buf, gate2_buf, token_count, dim, config.eps,
             )
             command, encoder = phase_boundary(probe, command, encoder, "norm_gate")
-            unless Qwen35Metal.encode_matmul_to_buffer(
+            unless encode_shared_projection(
                      encoder, weights.gate_up, norm2_buf, fused_buf, token_count
                    )
               raise ArgumentError.new("no resident Metal route for gate/up projection")
@@ -1640,7 +1656,7 @@ module ML::GGUF
             command, encoder = phase_boundary(probe, command, encoder, "ffn_projection")
             encode_swiglu(encoder, fused_buf, activated_buf, token_count, intermediate)
             command, encoder = phase_boundary(probe, command, encoder, "swiglu")
-            unless Qwen35Metal.encode_matmul_to_buffer(
+            unless encode_shared_projection(
                      encoder, weights.mlp_out, activated_buf, mlp_buf, token_count
                    )
               raise ArgumentError.new("no resident Metal route for MLP output projection")

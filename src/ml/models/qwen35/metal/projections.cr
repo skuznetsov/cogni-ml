@@ -477,6 +477,13 @@ module ML
           }
         end
 
+        private def self.mm_q56_f32out_wide_pipeline(type : TensorType) : ML::Metal::ComputePipeline
+          name = type.q5_k? ? "simd_mm_q5k_f32out_wide" : "simd_mm_q6k_f32out_wide"
+          ML::Metal::PipelineCache.get(name) {
+            ML::Metal::ComputePipeline.new(name, "#define MM_Q56_F32OUT_WIDE 1\n" + GEMM_MM_SOURCE)
+          }
+        end
+
         private def self.mm6_f32out_add_pipeline : ML::Metal::ComputePipeline
           @@mm6_f32out_add_pipeline ||= ML::Metal::PipelineCache.get("qwen35_simd_mm_q6k_f32out_add") {
             ML::Metal::ComputePipeline.new("simd_mm_q6k_f32out_add", GEMM_MM_SOURCE)
@@ -1178,7 +1185,7 @@ module ML
                                               w_offset : Int64,
                                               in_dim : Int32,
                                               out_dim : Int32,
-                                              batch : Int32) : Nil
+                                              batch : Int32, wide : Bool = false) : Nil
           x16_buf = Scratch.get(:mm56_x16, (batch * in_dim).to_i64 * 2_i64)
 
           Profile.bump_conversion("f32_to_f16 q56_gemm_input #{in_dim} b#{batch}", (batch * in_dim).to_i64 * 6_i64)
@@ -1195,13 +1202,14 @@ module ML
           enc.set_value(in_dim.to_u32, 3)
           enc.set_value(out_dim.to_u32, 4)
           enc.set_value(batch.to_u32, 5)
-          enc.set_threadgroup_memory(MM_SHMEM, 0)
+          enc.set_threadgroup_memory(wide ? MM64_SHMEM : MM_SHMEM, 0)
+          rows_per_group = wide ? MM64_NR1 : MM_NR1
           grid = {
-            (batch   + MM_NR1 - 1) // MM_NR1,
+            (batch   + rows_per_group - 1) // rows_per_group,
             (out_dim + MM_NR0 - 1) // MM_NR0,
             1,
           }
-          enc.dispatch_threadgroups(grid, {MM_TG, 1, 1})
+          enc.dispatch_threadgroups(grid, {wide ? MM64_TG : MM_TG, 1, 1})
         end
 
         private def self.encode_q56k_gemm_f32_add(enc : ML::Metal::ComputeEncoder,
@@ -2571,7 +2579,7 @@ module ML
                                          qw : QuantWeight,
                                          x_buf : ML::MetalBuffer,
                                          out_buf : ML::MetalBuffer,
-                                         batch : Int32 = 1) : Bool
+                                         batch : Int32 = 1, *, q56_wide : Bool = false) : Bool
           return false if batch <= 0
           return false if x_buf.size < batch.to_i64 * qw.in_dim * sizeof(Float32)
           return false if out_buf.size < batch.to_i64 * qw.out_dim * sizeof(Float32)
@@ -2581,7 +2589,14 @@ module ML
           return false if pipeline.nil?
           w_buf, w_off = weight_slot(qw)
 
-          encode_matmul(enc, pipeline, qw, x_buf, out_buf, w_buf, w_off, qw.in_dim, qw.out_dim, batch)
+          if q56_wide && q56_batch_gemm_enabled? && batch > GEMM_BATCH_THRESHOLD &&
+             (qw.type.q5_k? || qw.type.q6_k?)
+            wide_pipeline = mm_q56_f32out_wide_pipeline(qw.type)
+            Profile.bump_matmul_shape("q56_wide #{qw.type.name} #{qw.in_dim}x#{qw.out_dim} b#{batch}#{profile_route_tag(qw)}", qw.raw.size.to_i64)
+            encode_q56k_gemm_f32(enc, wide_pipeline, x_buf, out_buf, w_buf, w_off, qw.in_dim, qw.out_dim, batch, wide: true)
+          else
+            encode_matmul(enc, pipeline, qw, x_buf, out_buf, w_buf, w_off, qw.in_dim, qw.out_dim, batch)
+          end
           true
         end
 

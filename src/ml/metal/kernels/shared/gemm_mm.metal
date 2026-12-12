@@ -401,7 +401,23 @@ kernel void simd_mm_q6k(
 // half, but write the final f32 value directly and skip the extra conversion
 // dispatch.
 
-kernel void simd_mm_q5k_f32out(
+// The wide variant shares the same weight tile across twice as many input
+// rows. The first 128 threads load weights and all threads stage inputs.
+#ifdef MM_Q56_F32OUT_WIDE
+#define MM_F32OUT_Q5_KERNEL simd_mm_q5k_f32out_wide
+#define MM_F32OUT_Q6_KERNEL simd_mm_q6k_f32out_wide
+constant short MM_F32OUT_THREADS = 256;
+constant int MM_F32OUT_BATCH_ROWS = 64;
+#else
+#define MM_F32OUT_Q5_KERNEL simd_mm_q5k_f32out
+#define MM_F32OUT_Q6_KERNEL simd_mm_q6k_f32out
+constant short MM_F32OUT_THREADS = 128;
+constant int MM_F32OUT_BATCH_ROWS = MM_NR1;
+#endif
+constant int MM_F32OUT_INPUT_FRAGMENTS = MM_F32OUT_BATCH_ROWS / 8;
+constant int MM_F32OUT_PANEL_BYTES = MM_SA_SIZE + MM_F32OUT_BATCH_ROWS * MM_NK * sizeof(half);
+
+kernel void MM_F32OUT_Q5_KERNEL(
     device const uint8_t* w_raw   [[buffer(0)]],
     device const half*    x       [[buffer(1)]],
     device       float*   output  [[buffer(2)]],
@@ -415,18 +431,18 @@ kernel void simd_mm_q5k_f32out(
 {
     threadgroup half * sa_buf[2] = {
         (threadgroup half *)(shmem),
-        (threadgroup half *)(shmem + MM_TILE_SIZE)
+        (threadgroup half *)(shmem + MM_F32OUT_PANEL_BYTES)
     };
     threadgroup half * sb_buf[2] = {
         (threadgroup half *)(shmem + MM_SA_SIZE),
-        (threadgroup half *)(shmem + MM_TILE_SIZE + MM_SA_SIZE)
+        (threadgroup half *)(shmem + MM_F32OUT_PANEL_BYTES + MM_SA_SIZE)
     };
 
     const int r0 = tgpig.y * MM_NR0;
-    const int r1 = tgpig.x * MM_NR1;
+    const int r1 = tgpig.x * MM_F32OUT_BATCH_ROWS;
     const short nr0 = min(MM_NR0, (int)out_dim - r0);
-    const short nr1 = min(MM_NR1, (int)batch - r1);
-    const short lr0 = min((short)(tiitg/MM_NL0), (short)(nr0 - 1));
+    const short nr1 = min(MM_F32OUT_BATCH_ROWS, (int)batch - r1);
+    const short lr0 = min((short)((tiitg % 128)/MM_NL0), (short)(nr0 - 1));
     const short lr1 = min((short)(tiitg/MM_NL1), (short)(nr1 - 1));
     const short il0 = tiitg % MM_NL0;
     short il = il0;
@@ -444,20 +460,22 @@ kernel void simd_mm_q5k_f32out(
     {
         threadgroup half * sa = sa_buf[0];
         threadgroup half * sb = sb_buf[0];
-        half4x4 temp_a;
-        dequantize_q5_K_fn(xw, il, temp_a);
-        FOR_UNROLL for (short i = 0; i < 16; i++) {
-            const short sx = 2*il0 + i/8;
-            const short sy = (tiitg/MM_NL0)/8;
-            const short lx = (tiitg/MM_NL0)%8;
-            const short ly = i%8;
-            *(sa + 64*(8*sx + sy) + 8*ly + lx) = temp_a[i/4][i%4];
+        if (MM_F32OUT_THREADS == 128 || tiitg < 128) {
+            half4x4 temp_a;
+            dequantize_q5_K_fn(xw, il, temp_a);
+            FOR_UNROLL for (short i = 0; i < 16; i++) {
+                const short sx = 2*il0 + i/8;
+                const short sy = (tiitg/MM_NL0)/8;
+                const short lx = (tiitg/MM_NL0)%8;
+                const short ly = i%8;
+                *(sa + 64*(8*sx + sy) + 8*ly + lx) = temp_a[i/4][i%4];
+            }
         }
         {
             const short sx = (tiitg % MM_NL1);
             const short sy = (tiitg/MM_NL1)/8;
             const short ly = (tiitg/MM_NL1)%8;
-            *(threadgroup half2x4 *)(sb + 64*(4*sx + sy) + 8*ly) = *(device const half2x4 *)y;
+            *(threadgroup half2x4 *)(sb + 64*(MM_F32OUT_INPUT_FRAGMENTS*sx + sy) + 8*ly) = *(device const half2x4 *)y;
         }
         il = (il + 2 < MM_NL) ? il + 2 : il % 2;
         xw = (il < 2) ? xw + (2 + MM_NL - 1)/MM_NL : xw;
@@ -480,25 +498,27 @@ kernel void simd_mm_q5k_f32out(
             FOR_UNROLL for (short i = 0; i < 2; i++) simdgroup_load(mb[i], lsmb + 64*i, 8, 0, false);
             simdgroup_barrier(mem_flags::mem_none);
             FOR_UNROLL for (short i = 0; i < 8; i++) simdgroup_multiply_accumulate(mc[i], mb[i/4], ma[i%4], mc[i]);
-            lsma += 8*64; lsmb += 4*64;
+            lsma += 8*64; lsmb += MM_F32OUT_INPUT_FRAGMENTS*64;
         }
         if (iter + 1 < n_iter) {
             threadgroup half * sa_n = sa_buf[nxt];
             threadgroup half * sb_n = sb_buf[nxt];
-            half4x4 temp_a;
-            dequantize_q5_K_fn(xw, il, temp_a);
-            FOR_UNROLL for (short i = 0; i < 16; i++) {
-                const short sx = 2*il0 + i/8;
-                const short sy = (tiitg/MM_NL0)/8;
-                const short lx = (tiitg/MM_NL0)%8;
-                const short ly = i%8;
-                *(sa_n + 64*(8*sx + sy) + 8*ly + lx) = temp_a[i/4][i%4];
+            if (MM_F32OUT_THREADS == 128 || tiitg < 128) {
+                half4x4 temp_a;
+                dequantize_q5_K_fn(xw, il, temp_a);
+                FOR_UNROLL for (short i = 0; i < 16; i++) {
+                    const short sx = 2*il0 + i/8;
+                    const short sy = (tiitg/MM_NL0)/8;
+                    const short lx = (tiitg/MM_NL0)%8;
+                    const short ly = i%8;
+                    *(sa_n + 64*(8*sx + sy) + 8*ly + lx) = temp_a[i/4][i%4];
+                }
             }
             {
                 const short sx = (tiitg % MM_NL1);
                 const short sy = (tiitg/MM_NL1)/8;
                 const short ly = (tiitg/MM_NL1)%8;
-                *(threadgroup half2x4 *)(sb_n + 64*(4*sx + sy) + 8*ly) = *(device const half2x4 *)y;
+                *(threadgroup half2x4 *)(sb_n + 64*(MM_F32OUT_INPUT_FRAGMENTS*sx + sy) + 8*ly) = *(device const half2x4 *)y;
             }
             il = (il + 2 < MM_NL) ? il + 2 : il % 2;
             xw = (il < 2) ? xw + (2 + MM_NL - 1)/MM_NL : xw;
@@ -517,14 +537,14 @@ kernel void simd_mm_q5k_f32out(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const int total_out = nr0 * nr1;
-    for (int idx = (int)tiitg; idx < total_out; idx += 128) {
+    for (int idx = (int)tiitg; idx < total_out; idx += MM_F32OUT_THREADS) {
         const int i = idx % nr0;
         const int j = idx / nr0;
         output[(r1 + j) * out_dim + r0 + i] = float(half(temp[j * MM_NR0 + i]));
     }
 }
 
-kernel void simd_mm_q6k_f32out(
+kernel void MM_F32OUT_Q6_KERNEL(
     device const uint8_t* w_raw   [[buffer(0)]],
     device const half*    x       [[buffer(1)]],
     device       float*   output  [[buffer(2)]],
@@ -538,18 +558,18 @@ kernel void simd_mm_q6k_f32out(
 {
     threadgroup half * sa_buf[2] = {
         (threadgroup half *)(shmem),
-        (threadgroup half *)(shmem + MM_TILE_SIZE)
+        (threadgroup half *)(shmem + MM_F32OUT_PANEL_BYTES)
     };
     threadgroup half * sb_buf[2] = {
         (threadgroup half *)(shmem + MM_SA_SIZE),
-        (threadgroup half *)(shmem + MM_TILE_SIZE + MM_SA_SIZE)
+        (threadgroup half *)(shmem + MM_F32OUT_PANEL_BYTES + MM_SA_SIZE)
     };
 
     const int r0 = tgpig.y * MM_NR0;
-    const int r1 = tgpig.x * MM_NR1;
+    const int r1 = tgpig.x * MM_F32OUT_BATCH_ROWS;
     const short nr0 = min(MM_NR0, (int)out_dim - r0);
-    const short nr1 = min(MM_NR1, (int)batch - r1);
-    const short lr0 = min((short)(tiitg/MM_NL0), (short)(nr0 - 1));
+    const short nr1 = min(MM_F32OUT_BATCH_ROWS, (int)batch - r1);
+    const short lr0 = min((short)((tiitg % 128)/MM_NL0), (short)(nr0 - 1));
     const short lr1 = min((short)(tiitg/MM_NL1), (short)(nr1 - 1));
     const short il0 = tiitg % MM_NL0;
     short il = il0;
@@ -567,20 +587,22 @@ kernel void simd_mm_q6k_f32out(
     {
         threadgroup half * sa = sa_buf[0];
         threadgroup half * sb = sb_buf[0];
-        half4x4 temp_a;
-        dequantize_q6_K_fn(xw, il, temp_a);
-        FOR_UNROLL for (short i = 0; i < 16; i++) {
-            const short sx = 2*il0 + i/8;
-            const short sy = (tiitg/MM_NL0)/8;
-            const short lx = (tiitg/MM_NL0)%8;
-            const short ly = i%8;
-            *(sa + 64*(8*sx + sy) + 8*ly + lx) = temp_a[i/4][i%4];
+        if (MM_F32OUT_THREADS == 128 || tiitg < 128) {
+            half4x4 temp_a;
+            dequantize_q6_K_fn(xw, il, temp_a);
+            FOR_UNROLL for (short i = 0; i < 16; i++) {
+                const short sx = 2*il0 + i/8;
+                const short sy = (tiitg/MM_NL0)/8;
+                const short lx = (tiitg/MM_NL0)%8;
+                const short ly = i%8;
+                *(sa + 64*(8*sx + sy) + 8*ly + lx) = temp_a[i/4][i%4];
+            }
         }
         {
             const short sx = (tiitg % MM_NL1);
             const short sy = (tiitg/MM_NL1)/8;
             const short ly = (tiitg/MM_NL1)%8;
-            *(threadgroup half2x4 *)(sb + 64*(4*sx + sy) + 8*ly) = *(device const half2x4 *)y;
+            *(threadgroup half2x4 *)(sb + 64*(MM_F32OUT_INPUT_FRAGMENTS*sx + sy) + 8*ly) = *(device const half2x4 *)y;
         }
         il = (il + 2 < MM_NL) ? il + 2 : il % 2;
         xw = (il < 2) ? xw + (2 + MM_NL - 1)/MM_NL : xw;
@@ -603,25 +625,27 @@ kernel void simd_mm_q6k_f32out(
             FOR_UNROLL for (short i = 0; i < 2; i++) simdgroup_load(mb[i], lsmb + 64*i, 8, 0, false);
             simdgroup_barrier(mem_flags::mem_none);
             FOR_UNROLL for (short i = 0; i < 8; i++) simdgroup_multiply_accumulate(mc[i], mb[i/4], ma[i%4], mc[i]);
-            lsma += 8*64; lsmb += 4*64;
+            lsma += 8*64; lsmb += MM_F32OUT_INPUT_FRAGMENTS*64;
         }
         if (iter + 1 < n_iter) {
             threadgroup half * sa_n = sa_buf[nxt];
             threadgroup half * sb_n = sb_buf[nxt];
-            half4x4 temp_a;
-            dequantize_q6_K_fn(xw, il, temp_a);
-            FOR_UNROLL for (short i = 0; i < 16; i++) {
-                const short sx = 2*il0 + i/8;
-                const short sy = (tiitg/MM_NL0)/8;
-                const short lx = (tiitg/MM_NL0)%8;
-                const short ly = i%8;
-                *(sa_n + 64*(8*sx + sy) + 8*ly + lx) = temp_a[i/4][i%4];
+            if (MM_F32OUT_THREADS == 128 || tiitg < 128) {
+                half4x4 temp_a;
+                dequantize_q6_K_fn(xw, il, temp_a);
+                FOR_UNROLL for (short i = 0; i < 16; i++) {
+                    const short sx = 2*il0 + i/8;
+                    const short sy = (tiitg/MM_NL0)/8;
+                    const short lx = (tiitg/MM_NL0)%8;
+                    const short ly = i%8;
+                    *(sa_n + 64*(8*sx + sy) + 8*ly + lx) = temp_a[i/4][i%4];
+                }
             }
             {
                 const short sx = (tiitg % MM_NL1);
                 const short sy = (tiitg/MM_NL1)/8;
                 const short ly = (tiitg/MM_NL1)%8;
-                *(threadgroup half2x4 *)(sb_n + 64*(4*sx + sy) + 8*ly) = *(device const half2x4 *)y;
+                *(threadgroup half2x4 *)(sb_n + 64*(MM_F32OUT_INPUT_FRAGMENTS*sx + sy) + 8*ly) = *(device const half2x4 *)y;
             }
             il = (il + 2 < MM_NL) ? il + 2 : il % 2;
             xw = (il < 2) ? xw + (2 + MM_NL - 1)/MM_NL : xw;
@@ -640,12 +664,15 @@ kernel void simd_mm_q6k_f32out(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const int total_out = nr0 * nr1;
-    for (int idx = (int)tiitg; idx < total_out; idx += 128) {
+    for (int idx = (int)tiitg; idx < total_out; idx += MM_F32OUT_THREADS) {
         const int i = idx % nr0;
         const int j = idx / nr0;
         output[(r1 + j) * out_dim + r0 + i] = float(half(temp[j * MM_NR0 + i]));
     }
 }
+
+#undef MM_F32OUT_Q5_KERNEL
+#undef MM_F32OUT_Q6_KERNEL
 
 // Same as simd_mm_q6k_f32out, but folds residual add into the output write.
 kernel void simd_mm_q6k_f32out_add(
