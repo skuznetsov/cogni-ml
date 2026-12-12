@@ -40287,6 +40287,19 @@ Refresh after source/toolchain/device/model/workload changes.
   neckline rim decreased and some red remained under the overlapping
   hair. Rerun the contour preview and paired edits after changes to
   edge classification, source decoding, or mask serialization.
+- Hair matting uses a four-pixel band outside the input contour to
+  estimate fractional cloth coverage. The native Studio transfers the
+  model's local cloth RGB change to those mixed pixels before saving
+  the revision. On the same sweater and default six-pixel contour,
+  Chromium produced 857 fractional samples and identical matte data
+  for both model selections. Both real edits preserved all 1,124,132
+  zero-coverage RGBA bytes and matched a separate recomposition at
+  every mixed pixel. Exact Undo and Redo PNGs passed. Strict red counts
+  under the hair decreased from 244 to 192 (Qwen Q4) and 194 (Ideogram
+  NF4). Color remained under the hair and five near-tip pixels changed
+  in each edit, above the prior two-pixel guard. The control is opt-in.
+  Rerun the paired recolor after changes to the estimator, reference
+  encoding, source color handling or compositor.
 - Qwen Q4 changed a yellow blazer into a teal quilted jacket on an Ideogram
   NF4 draft. The browser-facing run used a `16,96,480,416` crop, compared
   672,132 zero-mask RGBA bytes, and verified the exact Undo and Redo PNGs.

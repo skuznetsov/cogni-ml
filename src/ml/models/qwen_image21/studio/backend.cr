@@ -1,6 +1,7 @@
 require "json"
 require "file_utils"
 require "../../../core/png_decode"
+require "./hair_matte"
 
 module ML::QwenImage21::Studio
   record JobInput,
@@ -12,6 +13,7 @@ module ML::QwenImage21::Studio
     height : Int32?,
     source_path : String?,
     mask_path : String?,
+    matte : HairMatteReferences?,
     window : String
 
   record JobOutput, path : String, width : Int32, height : Int32
@@ -201,6 +203,10 @@ module ML::QwenImage21::Studio
         unless raster[:width] == source[:width] && raster[:height] == source[:height]
           raise "native edit output dimensions do not match the source image"
         end
+        if matte = input.matte
+          mask = ML::PNG.read_gray8(input.mask_path.not_nil!, max_side: 4096)
+          rewrite_with_matte!(image, raster, source, mask, matte)
+        end
       elsif input.width && input.height
         unless raster[:width] == input.width && raster[:height] == input.height
           raise "native generation output dimensions do not match the requested size"
@@ -384,6 +390,17 @@ module ML::QwenImage21::Studio
 
     private def expand_repo_path(path : String) : String
       Path.new(path).absolute? ? File.expand_path(path) : File.expand_path(path, @repo_root)
+    end
+
+    private def rewrite_with_matte!(image_path : String, output : ML::PNG::Raster,
+                                    source : ML::PNG::Raster, mask : ML::PNG::Raster,
+                                    matte : HairMatteReferences) : Nil
+      matte.apply!(source, mask, output)
+      temporary = "#{image_path}.hair-matte.tmp.png"
+      ML::PNG.write(temporary, output[:pixels].to_a, output[:width], output[:height], alpha: true)
+      File.rename(temporary, image_path)
+    ensure
+      File.delete(temporary) if temporary && File.exists?(temporary)
     end
   end
 end

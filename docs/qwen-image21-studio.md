@@ -71,6 +71,16 @@ edges before applying, especially where their colors blend. For a garment
 with a new silhouette, extend the mask to cover the space the new garment
 needs.
 
+For a recolor where hair overlaps clothing, enable **Matte hair edges**
+on the selection preview. The browser estimates fractional garment
+coverage from nearby source colors in a four-pixel band. Both native
+editors use the same grayscale mask. At mixed pixels with a reliable
+cloth sample, the Studio applies the color change from nearby fully
+selected cloth in proportion to the coverage. Uncheck the option to
+compare before replacing the edit mask. Paint and erase take precedence
+over matte coverage. For a subsequent edit, preview the matte again on
+the active revision to update its color samples.
+
 Auto centers a conditioning crop around the selection. Full presents
 the entire frame to the model. Draw or enter a custom context window
 to control how much surrounding content the model sees. The window must
@@ -138,19 +148,37 @@ Some red remains beneath the overlapping hair, and two dark pixels on
 the hair–knit seam have ambiguous ownership. A negative control that
 changed one outside byte was rejected for each output.
 
+The same portrait and six-pixel contour with a four-pixel hair matte
+added 857 fractional edge pixels. Chromium sent identical coverage and
+cloth references for both model choices. With the same crop, prompt,
+seed and model-specific step counts, both native results preserved all
+1,124,132 decoded RGBA bytes at zero coverage. An independent check
+recomputed the RGB transfer exactly at all 857 mixed pixels. Undo and
+Redo reproduced the source and edited PNGs byte for byte.
+
+In the same fixed hair-underlay and neckline rectangles, the strict
+HSV red counts dropped from 244 to 192 and 32 to 25 with Qwen. With
+Ideogram they dropped from 244 to 194 and 32 to 27. The collar rim
+became less visible and a red trace remained under the hair. The skin
+and central hair guards had zero changed pixels. The near-tip rectangle
+had five changed pixels per model, exceeding the prior two-pixel guard.
+These measurements cover this recolor and this source frame.
+
 Compare the decoded RGBA samples of the source and edit wherever the input
 mask has value 0. Require at least one changed pixel inside the mask as
 well. Compare downloaded Undo and Redo results as complete PNG files with
 `cmp`. The Undo download must equal the exact source PNG. The Redo
 download must equal the first download of the edit.
 
-Run the contour, compositor, revision store and desktop HTTP boundary
-checks from the repository root.
+Run the contour, matte, compositor, revision store and desktop HTTP
+boundary checks from the repository root.
 
 ```sh
 crystal spec -Dcpu_only spec/qwen_image21_edit_mask_spec.cr \
-  spec/qwen_image21_studio_store_spec.cr spec/qwen_image21_studio_http_spec.cr
-node --test web/qwen_image21_studio/mask_refinement.test.js
+  spec/qwen_image21_studio_store_spec.cr spec/qwen_image21_studio_http_spec.cr \
+  spec/qwen_image21_studio_hair_matte_spec.cr
+node --test web/qwen_image21_studio/mask_refinement.test.js \
+  web/qwen_image21_studio/hair_matting.test.js
 ```
 
 For release checks with local checkpoints, use an offset context window and

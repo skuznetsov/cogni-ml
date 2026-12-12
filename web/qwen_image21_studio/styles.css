@@ -221,6 +221,7 @@ textarea::placeholder, input::placeholder { color: #acb1a7; }
 .sam-selection-status.is-error { color: #a5533f; }
 .sam-edge-controls { margin-top: 9px; padding-top: 9px; border-top: 1px solid #dce5db; }
 .sam-edge-toggle { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; color: #48564a; font-size: 11px; }
+.sam-edge-toggle[hidden] { display: none; }
 .sam-edge-toggle input { accent-color: #466b4d; }
 .sam-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 9px; }
 .sam-actions .button { justify-content: center; padding: 7px 8px; font-size: 10px; }

@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "base64"
 require "http/client"
 require "file_utils"
 require "../src/ml/core/png"
@@ -13,7 +14,7 @@ private class QwenImage21StudioHTTPServer
   @environment : Hash(String, String?)
   getter root : String
 
-  def initialize(fail_launcher : Bool = false, sam3 : String? = nil)
+  def initialize(fail_launcher : Bool = false, sam3 : String? = nil, ideogram_edit : Bool = false)
     @root = File.tempname("qwen-image21-studio-http")
     FileUtils.mkdir_p(@root)
     bf16 = File.join(@root, "bf16")
@@ -34,7 +35,24 @@ private class QwenImage21StudioHTTPServer
     if fail_launcher
       File.write(launcher, "#!/bin/sh\nprintf '%s\\n' 'fatal prompt=local scheduler fixture path=#{@root}' >&2\nexit 2\n")
     else
-      File.write(launcher, "#!/bin/sh\nset -eu\nmkdir -p \"$3\"\nprintf 'prompt=%s\\n' \"$7\"\necho studio_stage=conditioning\necho studio_stage=denoising\necho step=1 seconds=0.1\nsleep 1.5\necho studio_stage=decoding\ncp \"$QWEN_STUDIO_SMOKE_PNG\" \"$3/image.png\"\n")
+      File.write(launcher, <<-SH)
+        #!/bin/sh
+        set -eu
+        if [ "${1:-}" = "--edit" ]; then
+          out="$7"
+          mkdir -p "$out"
+          cp "$QWEN_STUDIO_SMOKE_PNG" "$out/image.png"
+          exit 0
+        fi
+        mkdir -p "$3"
+        printf 'prompt=%s\\n' "$7"
+        echo studio_stage=conditioning
+        echo studio_stage=denoising
+        echo step=1 seconds=0.1
+        sleep 1.5
+        echo studio_stage=decoding
+        cp "$QWEN_STUDIO_SMOKE_PNG" "$3/image.png"
+        SH
     end
     File.chmod(launcher, 0o755)
 
@@ -63,7 +81,7 @@ private class QwenImage21StudioHTTPServer
       "IDEOGRAM46_PACKED_MODEL_DIR" => packed,
       "IDEOGRAM46_BIN_DIR"          => bin,
       "IDEOGRAM46_NATIVE_LAUNCHER"  => launcher,
-      "IDEOGRAM46_ENABLE_EDIT"      => nil,
+      "IDEOGRAM46_ENABLE_EDIT"      => ideogram_edit ? "1" : nil,
       "QWEN_STUDIO_SMOKE_PNG"       => template,
       "SAM3_CLICK_BIN"              => sam3 ? sam3_executable : nil,
       "SAM3_MODEL_BUNDLE"           => sam3 ? sam3_model : nil,
@@ -102,6 +120,35 @@ private class QwenImage21StudioHTTPServer
     JSON.parse(response.body)
   end
 
+  def upload_edit_fixture : JSON::Any
+    png = File.join(@root, "edit-source.png")
+    pixels = Bytes.new(512 * 512 * 4, 96_u8)
+    (512 * 512).times { |pixel| pixels[pixel * 4 + 3] = 255_u8 }
+    ML::PNG.write(png, pixels.to_a, 512, 512, alpha: true)
+    response = request("POST", "/api/documents", File.read(png), "image/png")
+    response.status_code.should eq(201)
+    JSON.parse(response.body)
+  end
+
+  def encoded_edit_mask : String
+    path = File.join(@root, "edit-mask.png")
+    pixels = Bytes.new(512 * 512, 0_u8)
+    pixels[0] = 255_u8
+    pixels[1] = 128_u8
+    ML::PNG.write_gray8(path, pixels, 512, 512)
+    Base64.encode(File.read(path).to_slice)
+  end
+
+  def wait_for_job(document_id : String) : JSON::Any
+    state = nil.as(JSON::Any?)
+    200.times do
+      state = JSON.parse(request("GET", "/api/documents/#{document_id}").body)
+      break if state.not_nil!["job"]["status"].as_s != "running"
+      sleep 10.milliseconds
+    end
+    state.not_nil!
+  end
+
   def close : Nil
     @app.close
     @server.close
@@ -117,6 +164,89 @@ private class QwenImage21StudioHTTPServer
 end
 
 describe ML::QwenImage21::Studio::App do
+  it "keeps edits without matte compatible and applies supplied hair references before snapshotting" do
+    server = QwenImage21StudioHTTPServer.new(ideogram_edit: true)
+    asset = server.request("GET", "/qwen_image21_studio/hair_matting.js")
+    asset.status_code.should eq(200)
+    asset.headers["Content-Type"].should eq("text/javascript; charset=utf-8")
+    candidate_path = File.join(server.root, "native-candidate.png")
+    candidate = Bytes.new(512 * 512 * 4, 0_u8)
+    (512 * 512).times do |pixel|
+      offset = pixel * 4
+      candidate[offset, 4].copy_from(Bytes[99_u8, 98_u8, 97_u8, 255_u8])
+    end
+    candidate[0, 4].copy_from(Bytes[210_u8, 120_u8, 0_u8, 64_u8])
+    candidate[4, 4].copy_from(Bytes[1_u8, 2_u8, 3_u8, 44_u8])
+    ML::PNG.write(candidate_path, candidate.to_a, 512, 512, alpha: true)
+    ENV["QWEN_STUDIO_SMOKE_PNG"] = candidate_path
+    mask = server.encoded_edit_mask
+
+    compatible_source = server.upload_edit_fixture
+    compatible = server.request("POST", "/api/documents/#{compatible_source["id"].as_s}/edit", {
+      revision: compatible_source["revision"].as_s,
+      model:    "ideogram46",
+      prompt:   "keep existing edit clients working",
+      seed:     1,
+      steps:    12,
+      window:   "full",
+      mask:     mask,
+    }.to_json)
+    compatible.status_code.should eq(202)
+    compatible_state = server.wait_for_job(compatible_source["id"].as_s)
+    compatible_state["job"]["status"].as_s.should eq("succeeded")
+    compatible_png = File.join(server.root, "compatible-result.png")
+    compatible_response = server.request("GET", compatible_state["image_url"].as_s)
+    File.write(compatible_png, compatible_response.body)
+    compatible_raster = ML::PNG.read_rgba(compatible_png)
+    compatible_raster[:pixels][4, 4].should eq(Bytes[1_u8, 2_u8, 3_u8, 44_u8])
+
+    matte_source = server.upload_edit_fixture
+    references = IO::Memory.new
+    references.write_bytes(1_u32, IO::ByteFormat::LittleEndian)
+    references.write_bytes(0_u32, IO::ByteFormat::LittleEndian)
+    matte = server.request("POST", "/api/documents/#{matte_source["id"].as_s}/edit", {
+      revision: matte_source["revision"].as_s,
+      model:    "ideogram46",
+      prompt:   "recompose mixed hair",
+      seed:     2,
+      steps:    12,
+      window:   "full",
+      mask:     mask,
+      matte:    Base64.encode(references.to_slice),
+    }.to_json)
+    matte.status_code.should eq(202)
+    matte_state = server.wait_for_job(matte_source["id"].as_s)
+    matte_state["job"]["status"].as_s.should eq("succeeded")
+    matte_png = File.join(server.root, "matte-result.png")
+    matte_response = server.request("GET", matte_state["image_url"].as_s)
+    File.write(matte_png, matte_response.body)
+    matte_raster = ML::PNG.read_rgba(matte_png)
+    matte_raster[:pixels][0, 4].should eq(Bytes[210_u8, 120_u8, 0_u8, 64_u8])
+    matte_raster[:pixels][4, 4].should eq(Bytes[153_u8, 108_u8, 48_u8, 255_u8])
+    matte_raster[:pixels][8, 4].should eq(Bytes[99_u8, 98_u8, 97_u8, 255_u8])
+  ensure
+    server.try(&.close)
+  end
+
+  it "rejects malformed matte records before starting an edit" do
+    server = QwenImage21StudioHTTPServer.new(ideogram_edit: true)
+    source = server.upload_edit_fixture
+    response = server.request("POST", "/api/documents/#{source["id"].as_s}/edit", {
+      revision: source["revision"].as_s,
+      model:    "ideogram46",
+      prompt:   "invalid matte",
+      seed:     2,
+      steps:    12,
+      window:   "full",
+      mask:     server.encoded_edit_mask,
+      matte:    Base64.encode(Bytes[1_u8, 2_u8]),
+    }.to_json)
+    response.status_code.should eq(400)
+    JSON.parse(server.request("GET", "/api/status").body)["active_job"].as_bool.should be_false
+  ensure
+    server.try(&.close)
+  end
+
   it "reports when the optional SAM 3 runtime is absent" do
     server = QwenImage21StudioHTTPServer.new
     response = server.request("GET", "/api/segmentation")

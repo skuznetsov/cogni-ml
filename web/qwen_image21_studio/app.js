@@ -22,6 +22,7 @@
     paintTool: byId("paint-tool"), eraseTool: byId("erase-tool"), clearMask: byId("clear-mask-button"), brushSize: byId("brush-size"), brushSizeValue: byId("brush-size-value"), importMask: byId("import-mask-button"), maskHint: byId("mask-hint"),
     samModeButton: byId("sam-mode-button"), samModeLabel: byId("sam-mode-label"), samPanel: byId("sam-panel"), samPositive: byId("sam-positive-button"), samNegative: byId("sam-negative-button"), samStatus: byId("sam-selection-status"), samPreview: byId("sam-preview-button"), samApply: byId("sam-apply-button"), samReset: byId("sam-reset-button"), samCancel: byId("sam-cancel-button"),
     samEdgeControls: byId("sam-edge-controls"), samEdgeRefine: byId("sam-edge-refine"), samEdgeRadius: byId("sam-edge-radius"), samEdgeWidth: byId("sam-edge-width"),
+    samHairOption: byId("sam-hair-option"), samHairMatte: byId("sam-hair-matte"),
     boundsGrid: byId("bounds-grid"), windowX: byId("window-x"), windowY: byId("window-y"), windowWidth: byId("window-width"), windowHeight: byId("window-height"), windowHint: byId("window-hint"),
     editPrompt: byId("edit-prompt"), editSeed: byId("edit-seed"), editSteps: byId("edit-steps"), editButton: byId("edit-button"), editNote: byId("edit-capability-note"),
     uploadButton: byId("upload-button"), imageFile: byId("image-file"), maskFile: byId("mask-file"), toast: byId("toast")
@@ -35,6 +36,7 @@
   let sourceImage = null;
   let compareImage = null;
   let maskPixels = null;
+  let maskReferences = null;
   let maskWidth = 0;
   let maskHeight = 0;
   let segmentationAvailable = false;
@@ -43,6 +45,7 @@
   let samPoints = [];
   let samPreviewPixels = null;
   let samRefinedPixels = null;
+  let samMatte = null;
   let samPreviewEmpty = false;
   let samStatusMessage = "No points yet. Add at least one include point.";
   let samStatusError = false;
@@ -322,6 +325,7 @@
     maskWidth = width;
     maskHeight = height;
     maskPixels = new Uint8Array(size);
+    maskReferences = null;
     renderMaskOverlay();
     updateMaskLabels();
   }
@@ -381,7 +385,7 @@
     }
     const context = canvas.getContext("2d");
     context.clearRect(0, 0, maskWidth, maskHeight);
-    const preview = samRefinedPixels || samPreviewPixels;
+    const preview = activeSamPreview();
     if (preview) {
       const data = new Uint8ClampedArray(preview.length * 4);
       for (let index = 0, target = 0; index < preview.length; index += 1, target += 4) {
@@ -393,7 +397,7 @@
       }
       context.putImageData(new ImageData(data, maskWidth, maskHeight), 0, 0);
     }
-    if (!samPoints.length || samRefinedPixels) return;
+    if (!samPoints.length || samRefinedPixels || samMatte) return;
     const rect = canvas.getBoundingClientRect();
     const displayScale = rect.width > 0 ? rect.width / maskWidth : 1;
     const radius = Math.max(2, 7 / Math.max(displayScale, 0.001));
@@ -427,8 +431,14 @@
   function clearSamPreview() {
     samPreviewPixels = null;
     samRefinedPixels = null;
+    samMatte = null;
     ui.samEdgeRefine.checked = false;
+    ui.samHairMatte.checked = false;
     samPreviewEmpty = false;
+  }
+
+  function activeSamPreview() {
+    return samMatte?.alpha || samRefinedPixels || samPreviewPixels;
   }
 
   function invalidateSamRequest() {
@@ -599,28 +609,41 @@
     }
   }
 
-  function refineSamContour() {
+  function refineSamPreview() {
     const context = segmentationContext();
     if (!isCurrentSegmentationContext(context) || !samPreviewPixels || samPending || requestBusy || isRunning()) return;
     samRefinedPixels = null;
-    if (ui.samEdgeRefine.checked) {
+    samMatte = null;
+    if (ui.samEdgeRefine.checked || ui.samHairMatte.checked) {
       try {
-        // Read the active source separately from the compare and mask layers.
+        // The preview and its color references belong to the active source revision.
         const canvas = document.createElement("canvas");
         canvas.width = context.width;
         canvas.height = context.height;
         const drawing = canvas.getContext("2d", { willReadFrequently: true });
         drawing.drawImage(sourceImage, 0, 0);
         const rgba = drawing.getImageData(0, 0, context.width, context.height).data;
-        const refined = globalThis.StudioMaskRefinement.refine(rgba, samPreviewPixels, context.width, context.height, Number(ui.samEdgeRadius.value));
-        let added = 0;
-        for (let index = 0; index < refined.length; index += 1) {
-          if (refined[index] > 0 && samPreviewPixels[index] === 0) added += 1;
+        const radius = Number(ui.samEdgeRadius.value);
+        if (ui.samEdgeRefine.checked) {
+          samRefinedPixels = globalThis.StudioMaskRefinement.refine(rgba, samPreviewPixels, context.width, context.height, radius);
+          let added = 0;
+          for (let index = 0; index < samRefinedPixels.length; index += 1) {
+            if (samRefinedPixels[index] > 0 && samPreviewPixels[index] === 0) added += 1;
+          }
+          setSamStatus(`Contour preview · ${added.toLocaleString()} pixels added. Uncheck to compare.`, false);
         }
-        samRefinedPixels = refined;
-        setSamStatus(`Contour preview · ${added.toLocaleString()} pixels added. Uncheck to compare.`, false);
+        if (ui.samHairMatte.checked) {
+          const contourMask = samRefinedPixels || samPreviewPixels;
+          samMatte = globalThis.StudioHairMatting.matteHairOverGarment({ rgba, width: context.width, height: context.height, contourMask });
+          let mixed = 0;
+          for (const reference of samMatte.references) if (reference >= 0) mixed += 1;
+          if (!mixed) samMatte = null;
+          setSamStatus(mixed ? `Hair matte preview · ${mixed.toLocaleString()} mixed pixels. Uncheck to compare.` : "No mixed edge pixels matched the hair matte.", false);
+        }
       } catch (error) {
-        ui.samEdgeRefine.checked = false;
+        samMatte = null;
+        if (!samRefinedPixels) ui.samEdgeRefine.checked = false;
+        ui.samHairMatte.checked = false;
         setSamStatus(escapeError(error), true);
       }
     } else {
@@ -639,12 +662,13 @@
       showNote("The source image changed. Create a new SAM 3 preview before applying it.", "error");
       return;
     }
-    maskPixels = new Uint8Array(samRefinedPixels || samPreviewPixels);
+    maskPixels = new Uint8Array(activeSamPreview());
+    maskReferences = samMatte?.references || null;
     renderMaskOverlay();
     updateMaskLabels();
     resetSamState(true);
     updateUi();
-    showNote("SAM 3 selection replaced the edit mask. Paint or erase to refine it.", "success");
+    showNote(maskReferences ? "Applied the hair matte. Paint or erase to adjust coverage." : "SAM 3 selection replaced the edit mask. Paint or erase to refine it.", "success");
   }
 
   function updateMaskLabels() {
@@ -742,7 +766,10 @@
     const oldDimensions = sameDocument ? `${documentState.width}x${documentState.height}` : null;
     const hadPaintedMask = sameDocument && hasPaintedMask();
     const nextDimensions = `${payload.width}x${payload.height}`;
-    if (!sameDocument || oldRevision !== nextRevision || oldImageUrl !== nextImageUrl) resetSamState(true);
+    if (!sameDocument || oldRevision !== nextRevision || oldImageUrl !== nextImageUrl) {
+      resetSamState(true);
+      maskReferences = null;
+    }
     if (!sameDocument) {
       sourceImage = null;
       compareImage = null;
@@ -935,8 +962,13 @@
     ui.samApply.disabled = !canInteractWithSam || !samPreviewPixels || samPreviewEmpty || samPending || requestBusy || running;
     ui.samReset.disabled = !canInteractWithSam || (!samPoints.length && !samPreviewPixels && !samPreviewEmpty && !samPending) || requestBusy || running;
     ui.samCancel.disabled = !samMode;
-    ui.samEdgeControls.hidden = !globalThis.StudioMaskRefinement || !canInteractWithSam || !samPreviewPixels || samPreviewEmpty;
-    ui.samEdgeRefine.disabled = ui.samEdgeControls.hidden || samPending || requestBusy || running;
+    const hasHairMatting = Boolean(globalThis.StudioHairMatting);
+    const hasContourRefinement = Boolean(globalThis.StudioMaskRefinement);
+    ui.samEdgeControls.hidden = !(hasContourRefinement || hasHairMatting) || !canInteractWithSam || !samPreviewPixels || samPreviewEmpty;
+    const canRefine = !ui.samEdgeControls.hidden && !samPending && !requestBusy && !running;
+    ui.samHairOption.hidden = !hasHairMatting;
+    ui.samHairMatte.disabled = !canRefine || !hasHairMatting;
+    ui.samEdgeRefine.disabled = !canRefine || !hasContourRefinement;
     ui.samEdgeRadius.disabled = ui.samEdgeRefine.disabled || !ui.samEdgeRefine.checked;
     ui.samStatus.textContent = samStatusMessage;
     ui.samStatus.classList.toggle("is-error", samStatusError);
@@ -1085,6 +1117,7 @@
   function clearMask() {
     if (!maskPixels || !hasPaintedMask()) return;
     maskPixels.fill(0);
+    maskReferences = null;
     renderMaskOverlay();
     updateMaskLabels();
     updateUi();
@@ -1219,10 +1252,29 @@
       pngChunk("IDAT", compressed),
       pngChunk("IEND", new Uint8Array(0))
     ]);
+    return bytesToBase64(png);
+  }
+
+  function bytesToBase64(bytes) {
     let binary = "";
     const stride = 0x8000;
-    for (let offset = 0; offset < png.length; offset += stride) binary += String.fromCharCode(...png.subarray(offset, Math.min(offset + stride, png.length)));
+    for (let offset = 0; offset < bytes.length; offset += stride) binary += String.fromCharCode(...bytes.subarray(offset, offset + stride));
     return btoa(binary);
+  }
+
+  function encodeMatteReferences() {
+    if (!maskReferences) return undefined;
+    const records = [];
+    for (let pixel = 0; pixel < maskReferences.length; pixel += 1) {
+      const reference = maskReferences[pixel];
+      // Brush and eraser overrides take precedence over the applied matte.
+      if (reference >= 0 && maskPixels[pixel] > 0 && maskPixels[pixel] < 255 && maskPixels[reference] === 255) records.push(pixel, reference);
+    }
+    if (!records.length) return undefined;
+    const bytes = new Uint8Array(records.length * 4);
+    const view = new DataView(bytes.buffer);
+    records.forEach((value, index) => view.setUint32(index * 4, value, true));
+    return bytesToBase64(bytes);
   }
 
   function deflateStored(bytes) {
@@ -1311,12 +1363,14 @@
     updateUi();
     showNote("Encoding the grayscale edit mask…");
     try {
+      const matte = encodeMatteReferences();
       const mask = await encodeMaskPngBase64();
       pendingInputUrl = imageUrlFromState(documentState);
       const body = {
         revision: documentState.revision,
         prompt,
         mask,
+        matte,
         window: windowValue,
         seed: clampNumber(ui.editSeed.value, 0, 2147483647, 1729),
         steps: clampNumber(ui.editSteps.value, Number(ui.editSteps.min) || 2, Number(ui.editSteps.max) || 100, 40),
@@ -1454,6 +1508,7 @@
       const decoded = await decodeGrayscalePng(file);
       if (decoded.width !== maskWidth || decoded.height !== maskHeight) throw new Error(`Mask dimensions must match the source (${maskWidth} × ${maskHeight}).`);
       maskPixels = decoded.pixels;
+      maskReferences = null;
       renderMaskOverlay();
       updateMaskLabels();
       updateUi();
@@ -1488,6 +1543,7 @@
     sourceImage = null;
     compareImage = null;
     maskPixels = null;
+    maskReferences = null;
     maskWidth = 0;
     maskHeight = 0;
     pendingInputUrl = null;
@@ -1561,9 +1617,10 @@
     ui.samPositive.addEventListener("click", () => setSamPointLabel(1));
     ui.samNegative.addEventListener("click", () => setSamPointLabel(0));
     ui.samPreview.addEventListener("click", () => void previewSamSelection());
-    ui.samEdgeRefine.addEventListener("change", refineSamContour);
+    ui.samEdgeRefine.addEventListener("change", refineSamPreview);
+    ui.samHairMatte.addEventListener("change", refineSamPreview);
     ui.samEdgeRadius.addEventListener("input", () => { ui.samEdgeWidth.value = `${ui.samEdgeRadius.value} px`; });
-    ui.samEdgeRadius.addEventListener("change", refineSamContour);
+    ui.samEdgeRadius.addEventListener("change", refineSamPreview);
     ui.samApply.addEventListener("click", applySamSelection);
     ui.samReset.addEventListener("click", resetSamPoints);
     ui.samCancel.addEventListener("click", () => { resetSamState(true); updateUi(); });

@@ -103,6 +103,7 @@ module ML::QwenImage21::Studio
       when "/"                                       then {"text/html; charset=utf-8", File.join(STATIC_ROOT, "index.html")}
       when "/qwen_image21_studio/app.js"             then {"text/javascript; charset=utf-8", File.join(STATIC_ROOT, "app.js")}
       when "/qwen_image21_studio/mask_refinement.js" then {"text/javascript; charset=utf-8", File.join(STATIC_ROOT, "mask_refinement.js")}
+      when "/qwen_image21_studio/hair_matting.js"    then {"text/javascript; charset=utf-8", File.join(STATIC_ROOT, "hair_matting.js")}
       when "/qwen_image21_studio/styles.css"         then {"text/css; charset=utf-8", File.join(STATIC_ROOT, "styles.css")}
       else                                                nil
       end
@@ -132,7 +133,7 @@ module ML::QwenImage21::Studio
       steps = optional_int(fields, "steps", default_steps, 2, 100)
       @backend.validate_generation!(model, width, height, steps)
       token = @store.create_generation(model, prompt, width, height, seed, steps)
-      job_input = JobInput.new(token, prompt, seed, steps, width, height, nil, nil, "full")
+      job_input = JobInput.new(token, prompt, seed, steps, width, height, nil, nil, nil, "full")
       schedule_job(job_input)
       context.response.status_code = 202
       json(context, @store.document(token.document_id))
@@ -170,6 +171,14 @@ module ML::QwenImage21::Studio
       source = ML::PNG.read_rgba(source_path, max_side: 4096)
       mask = ML::PNG.read_gray8(mask_path, max_side: 4096)
       raise ArgumentError.new("mask must cover at least one pixel") unless mask[:pixels].any? { |value| value != 0 }
+      matte = if matte_text = optional_string(fields, "matte")
+                encoded_limit = ((HairMatteReferences::MAX_BYTES + 2) // 3) * 4
+                raise ArgumentError.new("hair matte references are too large") if matte_text.bytesize > encoded_limit
+                records = Base64.decode(matte_text)
+                HairMatteReferences.new(records, source, mask)
+              else
+                nil
+              end
       edit_selection = ML::QwenImage21::EditMask.new(
         source,
         mask,
@@ -179,7 +188,7 @@ module ML::QwenImage21::Studio
       @backend.ensure_edit_geometry!(model, edit_selection.window.width, edit_selection.window.height)
 
       token = @store.start_edit(document_id, revision, model, prompt, seed, steps, window)
-      job_input = JobInput.new(token, prompt, seed, steps, nil, nil, source_path, mask_path, window)
+      job_input = JobInput.new(token, prompt, seed, steps, nil, nil, source_path, mask_path, matte, window)
       schedule_job(job_input, job_dir)
       context.response.status_code = 202
       json(context, @store.document(document_id))
