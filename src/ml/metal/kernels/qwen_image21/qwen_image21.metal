@@ -535,7 +535,12 @@ kernel void qi21_block_causal_attention_bf16_staged(
 // at one head. Each 8-key K/V tile is staged once for the whole threadgroup;
 // each query SIMDgroup keeps the legacy four 32-lane dot partials and their
 // ordered accumulation before applying the same online-softmax recurrence.
-kernel void qi21_block_causal_attention_tiled(
+#ifdef QI21_ATTENTION_VECTOR_LOAD
+#define QI21_TILED_ATTENTION_NAME qi21_block_causal_attention_tiled_vector
+#else
+#define QI21_TILED_ATTENTION_NAME qi21_block_causal_attention_tiled
+#endif
+kernel void QI21_TILED_ATTENTION_NAME(
     device const float* q [[buffer(0)]],
     device const float* k [[buffer(1)]],
     device const float* v [[buffer(2)]],
@@ -560,8 +565,13 @@ kernel void qi21_block_causal_attention_tiled(
     const uint query_token = query_offset + query_local;
     const uint qbase = (query_local * heads + head) * head_dim;
 
+#ifdef QI21_ATTENTION_VECTOR_LOAD
+    alignas(16) threadgroup float staged_k[QI21_ATTENTION_TILE_KEYS * QI21_ATTENTION_TILE_DIM];
+    alignas(16) threadgroup float staged_v[QI21_ATTENTION_TILE_KEYS * QI21_ATTENTION_TILE_DIM];
+#else
     threadgroup float staged_k[QI21_ATTENTION_TILE_KEYS * QI21_ATTENTION_TILE_DIM];
     threadgroup float staged_v[QI21_ATTENTION_TILE_KEYS * QI21_ATTENTION_TILE_DIM];
+#endif
 
     const uint d0 = lane;
     const uint d1 = lane + 32;
@@ -586,6 +596,25 @@ kernel void qi21_block_causal_attention_tiled(
     float running_sum = 0.0f;
 
     for (uint tile_start = 0; tile_start < total_tokens; tile_start += QI21_ATTENTION_TILE_KEYS) {
+#ifdef QI21_ATTENTION_VECTOR_LOAD
+        // Each 128-wide head starts at a float4 boundary. Both paths
+        // share the dot reductions and value updates below.
+        for (uint index = tid * 4;
+             index < QI21_ATTENTION_TILE_KEYS * QI21_ATTENTION_TILE_DIM;
+             index += threads * 4) {
+            const uint tile_token = tile_start + index / QI21_ATTENTION_TILE_DIM;
+            const uint dimension = index % QI21_ATTENTION_TILE_DIM;
+            float4 key = 0.0f;
+            float4 value = 0.0f;
+            if (tile_token < total_tokens) {
+                const uint kvbase = (tile_token * heads + head) * head_dim + dimension;
+                key = *(device const float4*)(k + kvbase);
+                value = *(device const float4*)(v + kvbase);
+            }
+            *(threadgroup float4*)(staged_k + index) = key;
+            *(threadgroup float4*)(staged_v + index) = value;
+        }
+#else
         for (uint index = tid;
              index < QI21_ATTENTION_TILE_KEYS * QI21_ATTENTION_TILE_DIM;
              index += threads) {
@@ -600,6 +629,7 @@ kernel void qi21_block_causal_attention_tiled(
                 staged_v[index] = 0.0f;
             }
         }
+#endif
         // Every SIMDgroup, including padded query groups, reaches this barrier.
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -659,6 +689,7 @@ kernel void qi21_block_causal_attention_tiled(
         output[qbase + d3] = accum3 * inverse_sum;
     }
 }
+#undef QI21_TILED_ATTENTION_NAME
 
 kernel void qi21_copy_f32(
     device const float* input [[buffer(0)]],

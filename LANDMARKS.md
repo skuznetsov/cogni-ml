@@ -6,6 +6,20 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [LM-IMAGE-DENOISE-EXACT-ATTENTION-2026-12-12] Exact attention staging on M2 Max
+
+- Four fixed 512px prompts produced byte-identical final latents and PNGs
+  after opt-in K/V staging changes in both native generation pipelines.
+  Qwen ran 36 steps and Ideogram ran 12. Keep the existing precision and
+  scheduler while comparing the attention routes.
+- Qwen's vector loads sped up both prefix-cache routes in paired two-step
+  runs. The alternative `8×2` Q8 register layout was exact and slower than
+  `4×4` on the real block-0 Q projection. Ideogram's shared K/V tile cut
+  matched 12-step denoise from 79.77 s to 55.91 s.
+  [Qwen evidence](docs/qwen-image21-gguf-frontier.md#exact-vector-loads-for-tiled-attention-2026-12-12)
+  and [Ideogram evidence](docs/ideogram46-metal-frontier.md#exact-query-tiling).
+  Refresh on checkpoint, Metal compiler, device, or geometry changes.
+
 ### [LM-QWEN-IMAGE21-NATIVE-MASKED-EDIT-2026-12-11] Byte-exact preservation outside a PNG mask
 
 - The native launcher accepts `--edit --mask` with aligned grayscale PNG

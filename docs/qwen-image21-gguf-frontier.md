@@ -5082,6 +5082,33 @@ trace records 32 full-shape and 1248 cached-hit dispatches across the 32
 layers, all on `qi21_block_causal_attention_tiled`. Use the alternating
 pairs to estimate the kernel gain across similar host conditions.
 
+### Exact vector loads for tiled attention (2026-12-12)
+
+Set `QWEN_IMAGE21_ATTENTION_TILE=1` and
+`QWEN_IMAGE21_ATTENTION_VECTOR_LOAD=1` on Apple M2 Max to stage K/V tiles
+with aligned `float4` loads. The route requires at least 256 query rows and
+at most 1536 total rows. The scalar and vector kernels share the mask,
+dot-product reductions, value accumulation, and partial-tile handling.
+Clear `QWEN_IMAGE21_ATTENTION_VECTOR_LOAD` to restore scalar staging.
+
+Two paired two-step native runs with Q8 register reuse enabled cut denoise
+wall time by 3.4–4.3%. The first step populated the text cache and the second
+reused it. Step latents matched bitwise in both orders. Four fixed 512px
+prompts at 36 steps also produced byte-identical final latents and PNG files
+against their pinned original runs.
+
+On the fixed typography prompt, a same-binary 36-step comparison measured
+226.10 s with scalar staging and 224.26 s with vector staging in summed
+Metal command time. Native denoise wall time was 228.78 s and 237.22 s,
+respectively. First-step wall time was 7.91 s and 17.60 s, respectively.
+The output matched byte for byte. Full-run wall speedup remains unconfirmed
+for this flag, so the route stays opt-in.
+
+The existing register-reuse `4×4` layout stayed faster than `8×2` on the
+real-weight block-0 Q projection with 1065 rows. The latter matched all output
+bits but took 31.61 ms versus 26.33 ms for `4×4`. Repeat the paired measurements
+when the device, Metal compiler, weight package, or sequence shape changes.
+
 ### SIMD-local recurrence: implemented, opt-in, not speed-promoted
 
 The experiment removes the two *per-key* threadgroup barriers used
