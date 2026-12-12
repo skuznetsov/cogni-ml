@@ -774,3 +774,64 @@ kernel void qi21_final_layernorm_scale(
                            (1.0f + scales[base + d]);
     }
 }
+
+// Reuse each input across four output channels, preserving block and lane order.
+kernel void qi21_q8_0_register_reuse4x4_matmul(
+    device const uchar* weights [[buffer(0)]],
+    device const float* input [[buffer(1)]],
+    device float* output [[buffer(2)]],
+    constant uint& in_dim [[buffer(3)]],
+    constant uint& out_dim [[buffer(4)]],
+    constant uint& batch [[buffer(5)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort simdgroup [[simdgroup_index_in_threadgroup]]) {
+    const uint first_output_row = group.x * 16 + uint(simdgroup) * 4;
+    const uint first_batch = group.y * 4;
+    if (first_output_row + 3 >= out_dim || first_batch >= batch) return;
+
+    const uint blocks_per_row = in_dim / 32;
+    const uint bytes_per_row = blocks_per_row * 34;
+    device const qi21_q8_0_block* weight_row0 =
+        (device const qi21_q8_0_block*)(weights + first_output_row * bytes_per_row);
+    device const qi21_q8_0_block* weight_row1 = weight_row0 + blocks_per_row;
+    device const qi21_q8_0_block* weight_row2 = weight_row1 + blocks_per_row;
+    device const qi21_q8_0_block* weight_row3 = weight_row2 + blocks_per_row;
+    float sums0[4] = {0.0f};
+    float sums1[4] = {0.0f};
+    float sums2[4] = {0.0f};
+    float sums3[4] = {0.0f};
+
+    for (uint block = 0; block < blocks_per_row; ++block) {
+        const float scale0 = (float)weight_row0[block].scale;
+        const float quant0 = (float)weight_row0[block].values[lane];
+        const float scale1 = (float)weight_row1[block].scale;
+        const float quant1 = (float)weight_row1[block].values[lane];
+        const float scale2 = (float)weight_row2[block].scale;
+        const float quant2 = (float)weight_row2[block].values[lane];
+        const float scale3 = (float)weight_row3[block].scale;
+        const float quant3 = (float)weight_row3[block].values[lane];
+        const uint column = block * 32 + lane;
+        for (uint row = 0; row < 4 && first_batch + row < batch; ++row) {
+            const float value = input[(first_batch + row) * in_dim + column];
+            sums0[row] += scale0 * value * quant0;
+            sums1[row] += scale1 * value * quant1;
+            sums2[row] += scale2 * value * quant2;
+            sums3[row] += scale3 * value * quant3;
+        }
+    }
+
+    for (uint row = 0; row < 4 && first_batch + row < batch; ++row) {
+        const float total0 = simd_sum(sums0[row]);
+        const float total1 = simd_sum(sums1[row]);
+        const float total2 = simd_sum(sums2[row]);
+        const float total3 = simd_sum(sums3[row]);
+        if (lane == 0) {
+            const uint output_index = (first_batch + row) * out_dim + first_output_row;
+            output[output_index] = total0;
+            output[output_index + 1] = total1;
+            output[output_index + 2] = total2;
+            output[output_index + 3] = total3;
+        }
+    }
+}

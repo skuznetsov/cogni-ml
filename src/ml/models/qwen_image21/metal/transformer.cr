@@ -277,7 +277,13 @@ module ML::GGUF
         return false if input.size < batch.to_i64 * weight.in_dim * sizeof(Float32)
         return false if output.size < batch.to_i64 * weight.out_dim * sizeof(Float32)
         ML::Metal::Device.init!
-        name = kernel_name(ML::Metal::Device.instance.name, batch, ENV["QWEN_IMAGE21_Q8_REGISTER_REUSE"]?)
+        device_name = ML::Metal::Device.instance.name
+        name = kernel_name(device_name, batch, ENV["QWEN_IMAGE21_Q8_REGISTER_REUSE"]?)
+        if name == "qi21_q8_0_register_reuse_matmul" && device_name == "Apple M2 Max" &&
+           batch >= 256 && weight.in_dim == 4096 && weight.out_dim == 4096 &&
+           ENV["QWEN_IMAGE21_Q8_REGISTER4"]? == "1"
+          name = "qi21_q8_0_register_reuse4x4_matmul"
+        end
         weight_buffer, weight_offset = Qwen35Metal.weight_buffer_slot(weight)
         encoder.set_pipeline(pipeline(name))
         encoder.set_buffer(weight_buffer, 0, offset: weight_offset)
@@ -286,7 +292,9 @@ module ML::GGUF
         encoder.set_value(weight.in_dim.to_u32, 3)
         encoder.set_value(weight.out_dim.to_u32, 4)
         encoder.set_value(batch.to_u32, 5)
-        if name == "qi21_q8_0_register_reuse_matmul"
+        if name == "qi21_q8_0_register_reuse4x4_matmul"
+          encoder.dispatch_threadgroups({weight.out_dim // 16, (batch + 3) // 4, 1}, {128, 1, 1})
+        elsif name == "qi21_q8_0_register_reuse_matmul"
           encoder.dispatch_threadgroups({(weight.out_dim + 7) // 8, (batch + 7) // 8, 1}, {128, 1, 1})
         else
           encoder.dispatch_threadgroups({(weight.out_dim + 3) // 4, (batch + 7) // 8, 1}, {128, 1, 1})
