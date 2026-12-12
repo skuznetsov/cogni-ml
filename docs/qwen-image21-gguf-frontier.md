@@ -5143,6 +5143,54 @@ loading, and first-step host latency varied across fresh processes. Keep
 the specialization opt-in and re-run the comparisons after checkpoint,
 compiler, device, or projection shape changes.
 
+### Eight input rows per Q8 register tile on M2 Max (2026-12-12)
+
+Set `QWEN_IMAGE21_Q8_STATIC_8_ROWS=1` along with
+`QWEN_IMAGE21_Q8_REGISTER4=1` and `QWEN_IMAGE21_Q8_STATIC_SLOTS=1`.
+The new tile is available for 4096×4096 Q8_0 projections with 1024–1536
+input rows on M2 Max. The same four output channels serve eight input
+rows per SIMD group, reusing the packed weight loads and scales. Each lane
+still decodes Q8_0 inside the kernel. Every output keeps the same Q8
+block order, FP32 accumulation, and SIMD reduction. Clear
+`QWEN_IMAGE21_Q8_STATIC_8_ROWS` to restore the four-row tile.
+
+On real block-0 Q weights with synthetic activations, the projection
+used 23.4–24.4% less GPU time over ten row counts. All bits matched
+the four-row tile, including all seven partial-tile sizes and both
+limits of the dispatch range. The largest median A/A difference
+was under 1% across those shapes.
+
+The fixed typography prompt ran 36 Euler steps in one loaded process
+using four-row and eight-row tiles in ABBA and BAAB groups. The selected
+kernel trace showed 96 Q8 projections per step under both arms. All six
+warm groups improved, with a median 11.1% reduction in GPU command
+time and a maximum 1.8% difference in the two A/A groups. The 36
+post-Euler hashes and the final F32 latent matched the pinned trajectory.
+
+The four pinned 512×512 native replays each ran 36 Euler steps. Independent
+`cmp` checks matched every conditioning payload, final latent, and PNG
+against both the previous tuned run and the pinned original. The fresh
+processes had a median 6.8% per-prompt reduction in native denoise time
+and 4.5% in total wall time compared with the previous tuned run.
+The materials prompt measured 180.55 s and 180.79 s for native denoise
+across those runs. In its separate same-process trajectory, all six
+mixed groups improved, with a median 9.9% reduction in GPU command time
+and at most 0.54% A/A difference. Its final latent matched the pinned
+output. Conditioning and VAE timings varied, especially for the street
+scene. The first replay's verbose route trace was clipped. Its completion
+time was recovered from the log timestamp and its output files passed
+the same independent comparisons.
+
+In the saved two-step sweater edit, the 2048-row cache build selected
+96 four-row projections and the 1024-row cache hit selected 96
+eight-row projections. Both step hashes and the final latent matched
+the saved edit.
+
+The `denoise-pass6` reports include the real-weight projection screen,
+the alternating trajectories, and full stage timings and file hashes.
+Keep the route opt-in and recheck after changing the device, Metal
+compiler, GGUF checkpoint, scheduler, or sequence geometry.
+
 ### SIMD-local recurrence: implemented, opt-in, not speed-promoted
 
 The experiment removes the two *per-key* threadgroup barriers used

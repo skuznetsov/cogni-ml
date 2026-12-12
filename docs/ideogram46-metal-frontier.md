@@ -135,6 +135,21 @@ the saved latent. Image preparation and decoding varied across fresh
 processes. Keep the route opt-in and repeat the comparisons after
 compiler, device, checkpoint, or shape changes.
 
+On the contiguous K32 route, a later real-weight screen kept the
+accumulation order and varied SIMD ownership, output-alignment checks,
+and reuse of each NF4 scale across two K32 panels. Every candidate matched
+the reference output bits. The token-first SIMD layout raised GPU time by
+7.0–8.2% on F32 `w1`, `w2`, and attention output projections. With BF16
+QKV output at 1024, 1065, and 1144 tokens, the strongest SIMD layout saved
+0.5–1.4%. Specializing the aligned F32 path saved 0.6–1.1%. Reusing scales
+saved at most 1.6% across those six cases. Retain the existing K32 route.
+
+The scratch `denoise-pass6/validation/ideogram-grouped` and
+`ideogram-scale` reports hold eight warmed ABBA/BAAB rounds per candidate
+and baseline-duplicate controls. The initial single-round result was
+invalidated by A/A drift. Revisit these layouts only with a changed
+geometry or an independently measured reduction in warm command time.
+
 ## Native prompt preparation
 
 The Crystal text encoder uses the BF16 snapshot's Qwen3-VL text weights

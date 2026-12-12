@@ -815,8 +815,8 @@ kernel void qi21_final_layernorm_scale(
 
 // Reuse each input across four output channels, preserving block and lane order.
 #ifdef QI21_Q8_STATIC_SLOTS
-template <uint Slots>
-static inline void qi21_q8_0_register_reuse4x4_slots(
+template <uint Slots, uint TileRows = 4>
+static inline void qi21_q8_0_register_reuse4_slots(
     device const uchar* weights, device const float* input, device float* output,
     uint in_dim, uint out_dim, uint3 group, ushort lane, ushort simdgroup) {
 #else
@@ -832,11 +832,12 @@ kernel void qi21_q8_0_register_reuse4x4_matmul(
     ushort simdgroup [[simdgroup_index_in_threadgroup]]) {
 #endif
     const uint first_output_row = group.x * 16 + uint(simdgroup) * 4;
-    const uint first_batch = group.y * 4;
 #ifdef QI21_Q8_STATIC_SLOTS
+    const uint first_batch = group.y * TileRows;
     constexpr uint SlotCount = Slots;
     const uint rows = Slots;
 #else
+    const uint first_batch = group.y * 4;
     if (first_output_row + 3 >= out_dim || first_batch >= batch) return;
     constexpr uint SlotCount = 4;
 #endif
@@ -914,10 +915,38 @@ kernel void qi21_q8_0_register_reuse4x4_static_matmul(
     const uint first_batch = group.y * 4;
     if (first_output_row + 3 >= out_dim || first_batch >= batch) return;
     switch (min(batch - first_batch, 4u)) {
-        case 1: qi21_q8_0_register_reuse4x4_slots<1>(weights, input, output, in_dim, out_dim, group, lane, simdgroup); break;
-        case 2: qi21_q8_0_register_reuse4x4_slots<2>(weights, input, output, in_dim, out_dim, group, lane, simdgroup); break;
-        case 3: qi21_q8_0_register_reuse4x4_slots<3>(weights, input, output, in_dim, out_dim, group, lane, simdgroup); break;
-        case 4: qi21_q8_0_register_reuse4x4_slots<4>(weights, input, output, in_dim, out_dim, group, lane, simdgroup); break;
+        case 1: qi21_q8_0_register_reuse4_slots<1>(weights, input, output, in_dim, out_dim, group, lane, simdgroup); break;
+        case 2: qi21_q8_0_register_reuse4_slots<2>(weights, input, output, in_dim, out_dim, group, lane, simdgroup); break;
+        case 3: qi21_q8_0_register_reuse4_slots<3>(weights, input, output, in_dim, out_dim, group, lane, simdgroup); break;
+        case 4: qi21_q8_0_register_reuse4_slots<4>(weights, input, output, in_dim, out_dim, group, lane, simdgroup); break;
     }
 }
+
+#ifdef QI21_Q8_STATIC_8_ROWS
+// Reuse the same packed Q8 block across twice as many input rows.
+kernel void qi21_q8_0_register_reuse4x8_static_matmul(
+    device const uchar* weights [[buffer(0)]],
+    device const float* input [[buffer(1)]],
+    device float* output [[buffer(2)]],
+    constant uint& in_dim [[buffer(3)]],
+    constant uint& out_dim [[buffer(4)]],
+    constant uint& batch [[buffer(5)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort simdgroup [[simdgroup_index_in_threadgroup]]) {
+    const uint first_output_row = group.x * 16 + uint(simdgroup) * 4;
+    const uint first_batch = group.y * 8;
+    if (first_output_row + 3 >= out_dim || first_batch >= batch) return;
+    switch (min(batch - first_batch, 8u)) {
+        case 1: qi21_q8_0_register_reuse4_slots<1, 8>(weights, input, output, in_dim, out_dim, group, lane, simdgroup); break;
+        case 2: qi21_q8_0_register_reuse4_slots<2, 8>(weights, input, output, in_dim, out_dim, group, lane, simdgroup); break;
+        case 3: qi21_q8_0_register_reuse4_slots<3, 8>(weights, input, output, in_dim, out_dim, group, lane, simdgroup); break;
+        case 4: qi21_q8_0_register_reuse4_slots<4, 8>(weights, input, output, in_dim, out_dim, group, lane, simdgroup); break;
+        case 5: qi21_q8_0_register_reuse4_slots<5, 8>(weights, input, output, in_dim, out_dim, group, lane, simdgroup); break;
+        case 6: qi21_q8_0_register_reuse4_slots<6, 8>(weights, input, output, in_dim, out_dim, group, lane, simdgroup); break;
+        case 7: qi21_q8_0_register_reuse4_slots<7, 8>(weights, input, output, in_dim, out_dim, group, lane, simdgroup); break;
+        case 8: qi21_q8_0_register_reuse4_slots<8, 8>(weights, input, output, in_dim, out_dim, group, lane, simdgroup); break;
+    }
+}
+#endif
 #endif

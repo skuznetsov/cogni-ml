@@ -6,6 +6,23 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [LM-QWEN-IMAGE21-Q8-EIGHT-ROWS-2026-12-12] Reuse packed Q8 blocks across eight input rows
+
+- On Apple M2 Max, `QWEN_IMAGE21_Q8_STATIC_8_ROWS=1` extends the static
+  register route to eight input rows per SIMD group for 4096×4096 Q8_0
+  projections with 1024–1536 rows. Each lane decodes its packed weights
+  in the kernel and preserves the existing FP32 block and reduction
+  order. Clear the new flag to restore the four-row tile.
+- A real projection matched every output bit across ten row counts and
+  took 23.4–24.4% less GPU time. The alternating 36-step poster trajectory
+  reproduced every pinned step hash and cut median warm GPU time by
+  11.1% with at most 1.8% A/A drift.
+- All four 512px native replays matched the pinned PNG, final latent,
+  and conditioning payload under independent byte comparisons. Fresh
+  process denoise had a 6.8% median reduction against the earlier tuned
+  route. Recheck after compiler, device, checkpoint, scheduler, or
+  geometry changes. [Evidence](docs/qwen-image21-gguf-frontier.md#eight-input-rows-per-q8-register-tile-on-m2-max-2026-12-12).
+
 ### [LM-IDEOGRAM-QUERY8-2026-12-12] Eight queries share an eight-key K/V tile
 
 - `IDEOGRAM46_ATTENTION_QUERY8=1` uses 256 threads on the existing
@@ -96,6 +113,10 @@ Rich landmarks include full State/Relations/Evidence structure.
   Clear `IDEOGRAM46_NF4_CONTIGUOUS_FRAGMENTS` to restore original staging.
   Refresh after compiler, device, checkpoint, or shape changes.
   [Ideogram evidence](docs/ideogram46-metal-frontier.md#contiguous-nf4-fragments-on-m2-max).
+- The subsequent aligned-output, SIMD-ownership, and scale-reuse tests
+  matched every output bit. Token-first SIMD ownership cost 7.0–8.2%
+  on three F32 projections. The largest gain from scale reuse was 1.6%.
+  Keep the existing K32 route on this device and geometry.
 
 ### [LM-IMAGE-DENOISE-EXACT-ATTENTION-2026-12-12] Exact attention staging on M2 Max
 
