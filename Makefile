@@ -1024,6 +1024,27 @@ drama3_studio: $(BRIDGE_OBJ) | $(BUILD_SENTINEL)
 		-o $(BUILD_DIR)/drama3_studio \
 		--link-flags="$(abspath $(BRIDGE_OBJ)) $(LINK_FLAGS) -framework MetalPerformanceShaders -fuse-ld=/usr/bin/ld"
 
+QWEN_IMAGE21_STAGES := qwen_image21_prepare_native_conditioning qwen_image21_prepare_native_edit qwen_image21_generate_latents qwen_image21_decode_latent
+
+.PHONY: qwen_image21_studio ideogram46_native
+qwen_image21_studio: $(BRIDGE_OBJ) | $(BUILD_SENTINEL)
+	@test "$(IS_DARWIN)" = Darwin || (echo "Image Studio requires macOS Metal"; exit 1)
+	@set -e; for stage in $(QWEN_IMAGE21_STAGES); do \
+		$(CRYSTAL) build --release scripts/$$stage.cr -o $(BUILD_DIR)/$$stage \
+			--link-flags="-fuse-ld=/usr/bin/ld $(abspath $(BRIDGE_OBJ)) $(LINK_FLAGS)"; \
+	done
+	$(CRYSTAL) build --release examples/qwen_image21_studio.cr -o $(BUILD_DIR)/qwen_image21_studio \
+		--link-flags="-fuse-ld=/usr/bin/ld"
+
+ideogram46_native: $(BRIDGE_OBJ) | $(BUILD_SENTINEL)
+	@test "$(IS_DARWIN)" = Darwin || (echo "Native Ideogram requires macOS Metal"; exit 1)
+	$(CRYSTAL) build --release scripts/ideogram46_prepare_native_input.cr -o $(BUILD_DIR)/ideogram46-prepare-native-input \
+		--link-flags="-fuse-ld=/usr/bin/ld $(abspath $(BRIDGE_OBJ)) $(LINK_FLAGS)"
+	$(CRYSTAL) build --release scripts/ideogram46_generate_latents.cr -o $(BUILD_DIR)/ideogram46-generate-latents \
+		--link-flags="-fuse-ld=/usr/bin/ld $(abspath $(BRIDGE_OBJ)) $(LINK_FLAGS)"
+	$(CRYSTAL) build --release scripts/ideogram46_decode_latent.cr -o $(BUILD_DIR)/ideogram46_decode_latent \
+		--link-flags="-fuse-ld=/usr/bin/ld $(abspath $(BRIDGE_OBJ)) $(LINK_FLAGS)"
+
 profile_nomic: $(BRIDGE_OBJ)
 	$(CRYSTAL) run experiments/nomic/profile_nomic_stages.cr \
 		--link-flags="$(shell pwd)/$(BRIDGE_OBJ) $(LINK_FLAGS)" \
@@ -1120,6 +1141,8 @@ help:
 	@echo "  spec  - run specs with Metal bridge linked"
 	@echo "  build - compile library entrypoint"
 	@echo "  drama3_studio - build the local native Metal voice studio"
+	@echo "  qwen_image21_studio - build the local image studio and Qwen-Image 2.1 stages"
+	@echo "  ideogram46_native - build optional native Ideogram 4.6 stages"
 	@echo "  spec_cpu  - run specs in CPU-only mode"
 	@echo "  build_cpu - build in CPU-only mode"
 	@echo "  $(BUILD_DIR)/inkling2_serve - build the local Inkling 2 HTTP server"

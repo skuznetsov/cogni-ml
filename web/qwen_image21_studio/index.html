@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#202522">
+    <meta name="color-scheme" content="light">
+    <title>Qwen Image Studio · Cogni-ML</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Crect width=%2232%22 height=%2232%22 rx=%229%22 fill=%22%23202522%22/%3E%3Cpath d=%22M8 21V11h4l4 6 4-6h4v10h-4v-4l-4 5-4-5v4z%22 fill=%22%23a2c3a7%22/%3E%3C/svg%3E">
+    <link rel="stylesheet" href="/qwen_image21_studio/styles.css">
+    <script src="/qwen_image21_studio/app.js" defer></script>
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <a class="brand" href="/" aria-label="Cogni-ML image studio home">
+          <span class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></span>
+          <span class="brand-copy"><strong>COGNI / IMAGE</strong><small>local studio · 2.1</small></span>
+        </a>
+        <div class="topbar-center"><span class="local-lock" aria-hidden="true">▣</span> Runs on this machine</div>
+        <div class="topbar-actions">
+          <span class="connection" id="connection-status" role="status"><i></i><span>Connecting</span></span>
+          <button class="button button-top" id="new-image-button" type="button" title="Start a new image">New image <span aria-hidden="true">＋</span></button>
+        </div>
+      </header>
+
+      <main class="workspace">
+        <section class="canvas-column" aria-label="Image canvas">
+          <div class="canvas-heading">
+            <div>
+              <p class="eyebrow">WORKSPACE <span id="document-number">/ NEW</span></p>
+              <h1 id="canvas-title">Start with an idea</h1>
+            </div>
+            <div class="canvas-actions">
+              <button class="icon-button" id="undo-button" type="button" aria-label="Undo last image change" title="Undo · ⌘/Ctrl Z" disabled><span aria-hidden="true">↶</span></button>
+              <button class="icon-button" id="redo-button" type="button" aria-label="Redo image change" title="Redo · ⌘/Ctrl Shift Z" disabled><span aria-hidden="true">↷</span></button>
+              <span class="action-divider" aria-hidden="true"></span>
+              <button class="button button-outline" id="download-button" type="button" disabled><span aria-hidden="true">↓</span> Download</button>
+            </div>
+          </div>
+
+          <div class="canvas-card" id="canvas-card">
+            <div class="canvas-toolbar" id="canvas-toolbar" hidden>
+              <div class="view-switch" role="group" aria-label="Image view">
+                <button type="button" id="source-view-button" class="view-button is-active" aria-pressed="true">Input <span class="view-indicator"></span></button>
+                <button type="button" id="result-view-button" class="view-button" aria-pressed="false" disabled>Result <span class="view-indicator"></span></button>
+              </div>
+              <div class="canvas-meta"><span class="meta-dot"></span><span id="image-dimensions">—</span><span class="meta-separator">·</span><span id="mask-state-label">No mask</span></div>
+            </div>
+
+            <div class="canvas-viewport" id="canvas-viewport">
+              <div class="empty-stage" id="empty-stage">
+                <div class="empty-illustration" aria-hidden="true">
+                  <span class="sun"></span><span class="mountain mountain-back"></span><span class="mountain mountain-front"></span><span class="frame-corner tl"></span><span class="frame-corner tr"></span><span class="frame-corner bl"></span><span class="frame-corner br"></span>
+                </div>
+                <p class="eyebrow">YOUR NEXT IMAGE</p>
+                <h2>Give it a beginning.</h2>
+                <p>Create from a prompt, or bring a PNG to paint a precise edit mask.</p>
+                <div class="empty-actions">
+                  <button class="button button-primary" id="empty-create-button" type="button">Create from prompt <span aria-hidden="true">↗</span></button>
+                  <button class="button button-light" id="empty-upload-button" type="button"><span aria-hidden="true">↑</span> Open PNG</button>
+                </div>
+                <p class="privacy-note"><span aria-hidden="true">●</span> Images stay on this machine</p>
+              </div>
+
+              <div class="image-stage" id="image-stage" hidden>
+                <canvas id="source-canvas" aria-label="Source image"></canvas>
+                <canvas id="mask-overlay" aria-label="Paint the areas to regenerate"></canvas>
+                <div class="window-overlay" id="window-overlay" aria-hidden="true" hidden></div>
+                <img id="result-image" alt="Generated image result" hidden>
+              </div>
+
+              <div class="job-overlay" id="job-overlay" hidden>
+                <div class="job-orbit" aria-hidden="true"><span></span></div>
+                <p class="eyebrow" id="job-kicker">WORKING LOCALLY</p>
+                <h2 id="job-title">Preparing your image</h2>
+                <p id="job-detail">The native model is getting ready.</p>
+                <div class="job-progress"><span id="job-progress-fill"></span></div>
+                <span class="job-progress-label" id="job-progress-label">Waiting for progress</span>
+              </div>
+
+              <div class="drop-overlay" id="drop-overlay" hidden>
+                <div class="drop-frame"><span aria-hidden="true">↑</span><strong>Drop a PNG to open it</strong><small>Your image remains on this machine.</small></div>
+              </div>
+            </div>
+
+            <div class="canvas-footer" id="canvas-footer" hidden>
+              <div class="footer-left"><span class="cursor-hint" aria-hidden="true">⌖</span><span>Paint directly on the image</span><span class="footer-divider">·</span><kbd>+</kbd><kbd>−</kbd><span>brush size</span></div>
+              <button class="text-button" id="fit-button" type="button" title="Fit image to canvas">Fit image <span aria-hidden="true">⤢</span></button>
+            </div>
+          </div>
+
+          <div class="canvas-note" id="canvas-note" role="status" aria-live="polite" hidden></div>
+          <div class="history-strip" id="history-strip" hidden>
+            <div class="history-copy"><span class="history-icon" aria-hidden="true">◷</span><span><strong>Revision history</strong><small id="revision-label">Current image</small></span></div>
+            <span class="revision-chip" id="revision-chip">REV —</span>
+          </div>
+        </section>
+
+        <aside class="inspector" aria-label="Image controls">
+          <div class="inspector-scroll">
+            <section class="inspector-section model-section">
+              <div class="section-heading"><div><h2>Choose a model</h2></div><span class="model-ready" id="model-ready"><i></i><span>Loading</span></span></div>
+              <label class="sr-only" for="model-select">Image model</label>
+              <select id="model-select" class="model-select" disabled><option>Loading local models…</option></select>
+              <p class="model-description" id="model-description">Model capabilities load from the local server.</p>
+            </section>
+
+            <section class="inspector-section create-section" id="create-section">
+              <div class="section-heading"><div><h2>Describe the scene</h2></div></div>
+              <label class="field-label" for="generation-prompt">Prompt <span class="required-mark">*</span></label>
+              <textarea id="generation-prompt" rows="5" maxlength="6000" placeholder="A quiet greenhouse at blue hour, rain beading on the glass…"></textarea>
+              <div class="generation-grid">
+                <label class="field-label">Width <span class="unit-label">px</span><input id="generation-width" type="number" min="32" max="4096" step="32" value="512" inputmode="numeric"></label>
+                <label class="field-label">Height <span class="unit-label">px</span><input id="generation-height" type="number" min="32" max="4096" step="32" value="512" inputmode="numeric"></label>
+              </div>
+              <div class="field-row">
+                <label class="field-label" for="generation-seed">Seed</label>
+                <input id="generation-seed" type="number" min="0" max="2147483647" step="1" value="1729" inputmode="numeric">
+                <button class="dice-button" id="random-seed-button" type="button" aria-label="Choose a random seed" title="Choose a random seed">⤨</button>
+              </div>
+              <details class="advanced-settings" id="generation-advanced">
+                <summary><span>Advanced settings</span><span class="summary-chevron" aria-hidden="true">⌄</span></summary>
+                <label class="field-label" for="generation-steps">Steps <output id="generation-steps-value">28</output></label>
+                <input class="range-input" id="generation-steps" type="range" min="2" max="100" value="36">
+              </details>
+              <button class="button button-primary button-wide generate-button" id="generate-button" type="button" disabled><span aria-hidden="true">✳</span> Generate image <span class="button-shortcut">↵</span></button>
+              <p class="button-note" id="generate-capability-note">Connect to the local studio to generate.</p>
+            </section>
+
+            <section class="inspector-section edit-section" id="edit-section" hidden>
+              <div class="section-heading"><div><h2>Refine the image</h2></div></div>
+              <div class="mask-tools" aria-label="Mask brush tools">
+                <button class="tool-button is-active" id="paint-tool" type="button" aria-pressed="true"><span class="tool-icon paint-icon" aria-hidden="true">◉</span><span>Paint</span><kbd>B</kbd></button>
+                <button class="tool-button" id="erase-tool" type="button" aria-pressed="false"><span class="tool-icon erase-icon" aria-hidden="true">◌</span><span>Erase</span><kbd>E</kbd></button>
+                <button class="clear-mask-button" id="clear-mask-button" type="button" title="Clear all painted mask areas">Clear</button>
+              </div>
+              <div class="brush-row">
+                <label class="field-label" for="brush-size">Brush size <output id="brush-size-value">42 px</output></label>
+                <input class="range-input" id="brush-size" type="range" min="2" max="320" value="42">
+              </div>
+              <div class="mask-actions">
+                <button class="button button-light button-small" id="import-mask-button" type="button"><span aria-hidden="true">▧</span> Import grayscale mask</button>
+                <span class="mask-legend"><i></i> White edits <b>·</b> black keeps</span>
+              </div>
+              <p class="section-hint" id="mask-hint">Paint over the area you want the model to regenerate. The mask is aligned to the original pixels.</p>
+            </section>
+
+            <section class="inspector-section context-section" id="context-section" hidden>
+              <div class="section-heading compact-heading"><div><h2>Set the edit window</h2></div></div>
+              <div class="context-options" role="group" aria-label="Edit window">
+                <button type="button" class="context-button is-active" data-window="auto" aria-pressed="true"><span class="context-icon" aria-hidden="true">↗</span><span><strong>Auto</strong><small>Around mask</small></span></button>
+                <button type="button" class="context-button" data-window="full" aria-pressed="false"><span class="context-icon" aria-hidden="true">▣</span><span><strong>Full</strong><small>Entire image</small></span></button>
+                <button type="button" class="context-button" data-window="custom" aria-pressed="false"><span class="context-icon" aria-hidden="true">⌗</span><span><strong>Custom</strong><small>Choose bounds</small></span></button>
+              </div>
+              <div class="bounds-grid" id="bounds-grid" hidden>
+                <label class="field-label">X<input id="window-x" type="number" min="0" step="1" value="0" inputmode="numeric"></label>
+                <label class="field-label">Y<input id="window-y" type="number" min="0" step="1" value="0" inputmode="numeric"></label>
+                <label class="field-label">Width<input id="window-width" type="number" min="1" step="1" value="512" inputmode="numeric"></label>
+                <label class="field-label">Height<input id="window-height" type="number" min="1" step="1" value="512" inputmode="numeric"></label>
+              </div>
+              <p class="window-hint" id="window-hint">Custom bounds are shown on the canvas.</p>
+            </section>
+
+            <section class="inspector-section prompt-edit-section" id="prompt-edit-section" hidden>
+              <div class="section-heading compact-heading"><div><h2>What should change?</h2></div></div>
+              <label class="sr-only" for="edit-prompt">Describe the edit</label>
+              <textarea id="edit-prompt" rows="3" maxlength="6000" placeholder="Replace the selected area with…"></textarea>
+              <div class="edit-settings-row">
+                <label class="field-label" for="edit-seed">Seed<input id="edit-seed" type="number" min="0" max="2147483647" value="1729" inputmode="numeric"></label>
+                <label class="field-label" for="edit-steps">Steps<input id="edit-steps" type="number" min="2" max="100" step="1" value="40" inputmode="numeric"></label>
+              </div>
+              <button class="button button-primary button-wide generate-button" id="edit-button" type="button" disabled><span aria-hidden="true">✳</span> Generate edit <span class="button-shortcut">⌘ ↵</span></button>
+              <p class="button-note" id="edit-capability-note">Choose a model with masked edit support.</p>
+            </section>
+
+            <section class="inspector-section file-section" id="file-section">
+              <div class="section-heading compact-heading"><div><h2>Bring an image</h2></div></div>
+              <button class="upload-card" id="upload-button" type="button"><span class="upload-glyph" aria-hidden="true">↑</span><span><strong>Open a PNG</strong><small>Drop or choose a local image</small></span><span class="upload-arrow" aria-hidden="true">↗</span></button>
+              <input id="image-file" class="sr-only" type="file" accept="image/png,.png">
+              <input id="mask-file" class="sr-only" type="file" accept="image/png,.png">
+              <p class="local-footnote"><span aria-hidden="true">◈</span> Your files are sent only to this local studio.</p>
+            </section>
+          </div>
+          <footer class="inspector-footer"><span>COGNI-ML</span><span class="footer-status"><i></i> Local session</span></footer>
+        </aside>
+      </main>
+      <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+    </div>
+  </body>
+</html>

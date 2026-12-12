@@ -1,0 +1,389 @@
+require "json"
+require "file_utils"
+require "../../../core/png_decode"
+
+module ML::QwenImage21::Studio
+  record JobInput,
+    token : Store::JobToken,
+    prompt : String,
+    seed : Int64,
+    steps : Int32,
+    width : Int32?,
+    height : Int32?,
+    source_path : String?,
+    mask_path : String?,
+    window : String
+
+  record JobOutput, path : String, width : Int32, height : Int32
+
+  # Thin launcher for the existing staged native executables. The launcher
+  # scripts resolve build paths from their own location, independent of cwd.
+  class NativeBackend
+    QWEN_MODEL                = "qwen-image21"
+    IDEOGRAM_MODEL            = "ideogram46"
+    DEFAULT_IDEOGRAM_LAUNCHER = File.expand_path("../../../../../scripts/ideogram46_generate_native.sh", __DIR__)
+    DEFAULT_QWEN_LAUNCHER     = File.expand_path("../../../../../scripts/qwen_image21_generate_native.sh", __DIR__)
+
+    class UnavailableError < Exception
+    end
+
+    @model_dir : String
+    @gguf : String
+    @repo_root : String
+    @qwen_bin_dir : String
+    @ideogram_bin_dir : String
+    @ideogram_bf16 : String?
+    @ideogram_packed : String?
+    @ideogram_launcher : String
+    @process_mutex : Mutex
+    @process : Process?
+    @closed : Bool
+
+    def initialize(@model_dir : String, @gguf : String)
+      @repo_root = File.expand_path("../../../../../", __DIR__)
+      @process_mutex = Mutex.new
+      @process = nil.as(Process?)
+      @closed = false
+      @qwen_bin_dir = expand_repo_path(ENV["QWEN_IMAGE21_BIN_DIR"]? || File.join(@repo_root, "build"))
+      @ideogram_bin_dir = expand_repo_path(ENV["IDEOGRAM46_BIN_DIR"]? || File.join(@repo_root, "build"))
+      @ideogram_bf16 = ENV["IDEOGRAM46_BF16_MODEL_DIR"]?.try { |path| expand_repo_path(path) }
+      @ideogram_packed = ENV["IDEOGRAM46_PACKED_MODEL_DIR"]?.try { |path| expand_repo_path(path) }
+      @ideogram_launcher = expand_repo_path(ENV["IDEOGRAM46_NATIVE_LAUNCHER"]? || DEFAULT_IDEOGRAM_LAUNCHER)
+    end
+
+    def status : JSON::Any
+      qwen_generate = qwen_generation_ready?
+      qwen_edit = qwen_edit_ready?
+      ideogram_available = ideogram_ready?
+      ideogram_edit = ideogram_available && ENV["IDEOGRAM46_ENABLE_EDIT"]? == "1"
+      JSON.parse({
+        "status"        => "ok",
+        "default_model" => QWEN_MODEL,
+        "models"        => [
+          {
+            "id"                 => QWEN_MODEL,
+            "label"              => "Qwen Image 2.1",
+            "available"          => qwen_generate || qwen_edit,
+            "can_generate"       => qwen_generate,
+            "can_edit"           => qwen_edit,
+            "steps_min"          => 2,
+            "steps_max"          => 100,
+            "dimension_multiple" => 32,
+            "max_dimension"      => 4096,
+            "window_modes"       => ["auto", "full", "custom"],
+            "unavailable_reason" => qwen_generate ? nil : "Qwen native model files or build executables are unavailable.",
+          },
+          {
+            "id"                 => IDEOGRAM_MODEL,
+            "label"              => "Ideogram 4.6",
+            "available"          => ideogram_available,
+            "can_generate"       => ideogram_available,
+            "can_edit"           => ideogram_edit,
+            "fixed_width"        => 512,
+            "fixed_height"       => 512,
+            "fixed_steps"        => 12,
+            "window_modes"       => ideogram_edit ? ["auto", "full", "custom"] : [] of String,
+            "edit_window_width"  => 512,
+            "edit_window_height" => 512,
+            "unavailable_reason" => ideogram_available ? nil : "Ideogram native checkpoints or build executables are unavailable.",
+          },
+        ],
+      }.to_json)
+    end
+
+    def available?(model : String) : Bool
+      case model
+      when QWEN_MODEL     then qwen_generation_ready? || qwen_edit_ready?
+      when IDEOGRAM_MODEL then ideogram_ready?
+      else                     false
+      end
+    end
+
+    def can_edit?(model : String) : Bool
+      case model
+      when QWEN_MODEL
+        qwen_edit_ready?
+      when IDEOGRAM_MODEL
+        ideogram_ready? && ENV["IDEOGRAM46_ENABLE_EDIT"]? == "1"
+      else
+        false
+      end
+    end
+
+    def ensure_available!(model : String, operation : String) : Nil
+      capability = operation == "edit" ? can_edit?(model) : available?(model)
+      unless capability
+        message = operation == "edit" ? "#{model} masked editing is unavailable" : "#{model} native generation is unavailable"
+        raise UnavailableError.new(message)
+      end
+    end
+
+    def ensure_edit_geometry!(model : String, width : Int32, height : Int32) : Nil
+      case model
+      when QWEN_MODEL
+        unless width % 32 == 0 && height % 32 == 0 && width.to_i64 * height >= 65_536
+          raise ArgumentError.new("Qwen edit context windows must have sides divisible by 32 and at least 256×256 pixels")
+        end
+      when IDEOGRAM_MODEL
+        unless width == 512 && height == 512
+          raise ArgumentError.new("Ideogram masked editing currently requires a 512×512 context window")
+        end
+      else
+        raise ArgumentError.new("unknown image model")
+      end
+    end
+
+    def validate_generation!(model : String, width : Int32, height : Int32, steps : Int32) : Nil
+      ensure_available!(model, "generate")
+      case model
+      when QWEN_MODEL
+        unless width.in?(256..4096) && height.in?(256..4096) && width % 32 == 0 && height % 32 == 0
+          raise ArgumentError.new("Qwen output dimensions must be multiples of 32 between 256 and 4096")
+        end
+        raise ArgumentError.new("Qwen generation steps must be in 2..100") unless steps.in?(2..100)
+      when IDEOGRAM_MODEL
+        unless width == 512 && height == 512 && steps == 12
+          raise ArgumentError.new("Ideogram generation requires 512×512 output and its fixed 12-step schedule")
+        end
+      else
+        raise ArgumentError.new("unknown image model")
+      end
+    end
+
+    def run(input : JobInput, output_dir : String, &progress : String, Int32? -> Nil) : JobOutput
+      token = input.token
+      ensure_available!(token.model, token.operation)
+      FileUtils.mkdir_p(File.dirname(output_dir))
+      args = case token.model
+             when QWEN_MODEL     then qwen_args(input, output_dir)
+             when IDEOGRAM_MODEL then ideogram_args(input, output_dir)
+             else                     raise ArgumentError.new("unknown image model")
+             end
+      launcher = token.model == QWEN_MODEL ? DEFAULT_QWEN_LAUNCHER : @ideogram_launcher
+      raise ArgumentError.new("native image launcher is unavailable") unless File::Info.executable?(launcher)
+
+      log_path = File.join(File.dirname(output_dir), "#{token.job_id}.log")
+      progress_stage = nil.as(String?)
+      progress_step = nil.as(Int32?)
+      status = File.open(log_path, "w") do |log|
+        process = @process_mutex.synchronize do
+          raise "native image backend is closed" if @closed
+          @process = Process.new(launcher, args, output: log, error: log, chdir: @repo_root)
+        end
+        begin
+          wait_for_process(process, log_path, token.model, input.steps) do |stage, step|
+            progress_stage = stage
+            progress_step = step if step
+            progress.call(stage, step)
+          end
+        ensure
+          @process_mutex.synchronize { @process = nil if @process == process }
+        end
+      end
+      unless status.success?
+        summary = native_failure_summary(log_path, input, output_dir)
+        unless summary.empty?
+          STDERR.puts "Qwen Image Studio native failure (#{token.model}, exit #{status.exit_code}):"
+          STDERR.puts summary
+        end
+        context = progress_stage ? " during #{progress_stage}" : ""
+        step_context = progress_step ? " at step #{progress_step}/#{input.steps}" : ""
+        raise "native image job failed#{context}#{step_context} (exit status #{status.exit_code})"
+      end
+
+      image = File.join(output_dir, "image.png")
+      raise "native image launcher completed without an image" unless File.file?(image)
+      size = File.size(image)
+      raise "generated image exceeds the Studio image size limit" if size > Store::MAX_SNAPSHOT_BYTES
+      raster = ML::PNG.read_rgba(image, max_side: 4096)
+      if token.operation == "edit"
+        source = ML::PNG.read_rgba(input.source_path.not_nil!, max_side: 4096)
+        unless raster[:width] == source[:width] && raster[:height] == source[:height]
+          raise "native edit output dimensions do not match the source image"
+        end
+      elsif input.width && input.height
+        unless raster[:width] == input.width && raster[:height] == input.height
+          raise "native generation output dimensions do not match the requested size"
+        end
+      end
+      JobOutput.new(image, raster[:width], raster[:height])
+    ensure
+      File.delete(log_path) if log_path && File.exists?(log_path)
+    end
+
+    def close : Nil
+      @process_mutex.synchronize do
+        @closed = true
+        @process.try do |process|
+          begin
+            process.terminate
+          rescue
+          end
+        end
+      end
+    end
+
+    private def qwen_generation_ready? : Bool
+      File.directory?(@model_dir) && File.file?(@gguf) &&
+        File::Info.executable?(DEFAULT_QWEN_LAUNCHER) &&
+        %w[qwen_image21_prepare_native_conditioning qwen_image21_generate_latents qwen_image21_decode_latent]
+          .all? { |name| File::Info.executable?(File.join(@qwen_bin_dir, name)) }
+    end
+
+    private def qwen_edit_ready? : Bool
+      qwen_generation_ready? && File::Info.executable?(File.join(@qwen_bin_dir, "qwen_image21_prepare_native_edit"))
+    end
+
+    private def ideogram_ready? : Bool
+      bf16 = @ideogram_bf16 || return false
+      packed = @ideogram_packed || return false
+      File.directory?(bf16) && File.directory?(packed) &&
+        File::Info.executable?(@ideogram_launcher) &&
+        %w[ideogram46-prepare-native-input ideogram46-generate-latents ideogram46_decode_latent]
+          .all? { |name| File::Info.executable?(File.join(@ideogram_bin_dir, name)) }
+    end
+
+    private def wait_for_process(process : Process, log_path : String, model : String, steps : Int32,
+                                 &progress : String, Int32? -> Nil) : Process::Status
+      result = Channel(Process::Status | Exception).new(1)
+      spawn do
+        begin
+          result.send(process.wait)
+        rescue ex
+          result.send(ex)
+        end
+      end
+
+      reported_stage = nil.as(String?)
+      reported_step = nil.as(Int32?)
+      loop do
+        stage, step = read_progress(log_path, model, steps)
+        stage ||= reported_stage
+        step ||= reported_step
+        if stage && (stage != reported_stage || step != reported_step)
+          progress.call(stage, step)
+          reported_stage = stage
+          reported_step = step
+        end
+
+        select
+        when value = result.receive
+          raise value if value.is_a?(Exception)
+          return value.as(Process::Status)
+        when timeout(100.milliseconds)
+        end
+      end
+    end
+
+    private def read_progress(log_path : String, model : String, steps : Int32) : {String?, Int32?}
+      return {nil, nil} unless File.file?(log_path)
+      tail = File.open(log_path, "r") do |file|
+        file.seek(Math.max(0_i64, file.size - 64 * 1024), IO::Seek::Set)
+        file.gets_to_end
+      end
+
+      stage = nil.as(String?)
+      step = nil.as(Int32?)
+      tail.each_line do |line|
+        if match = line.match(/\Astudio_stage=(conditioning|denoising|decoding)\s*\z/)
+          stage = match[1]
+          step = nil unless stage == "denoising"
+        elsif match = line.match(/\Adenoising_step index=([0-9]+)\s/)
+          stage = "denoising"
+          step = Math.min(match[1].to_i + 1, steps)
+        elsif model == IDEOGRAM_MODEL && (match = line.match(/\Astep=([0-9]+) seconds=/))
+          stage = "denoising"
+          step = Math.min(match[1].to_i, steps)
+        end
+      end
+      {stage, step}
+    end
+
+    private def native_failure_summary(log_path : String, input : JobInput, output_dir : String) : String
+      return "" unless File.file?(log_path)
+      tail = File.open(log_path, "r") do |file|
+        file.seek(Math.max(0_i64, file.size - 4 * 1024), IO::Seek::Set)
+        file.gets_to_end
+      end
+      tail = tail.gsub(input.prompt, "[prompt redacted]") unless input.prompt.empty?
+      paths = [
+        @repo_root,
+        @model_dir,
+        @gguf,
+        @ideogram_bf16,
+        @ideogram_packed,
+        input.source_path,
+        input.mask_path,
+        output_dir,
+        log_path,
+      ].compact.uniq.sort_by { |path| -path.bytesize }
+      paths.each { |path| tail = tail.gsub(path, "[local path]") unless path.empty? }
+      tail = tail.gsub(/(?:\/[A-Za-z0-9._-]+){2,}/, "[local path]")
+      tail.gsub(/\e\[[0-9;]*[A-Za-z]/, "").chars.select do |character|
+        character == '\n' || character == '\r' || character == '\t' || !character.control?
+      end.join.chars.last(4 * 1024).join.strip
+    end
+
+    private def qwen_args(input : JobInput, output_dir : String) : Array(String)
+      if input.token.operation == "edit"
+        args = ["--edit", "--mask", input.mask_path.not_nil!]
+        unless input.window == "full"
+          args.concat(["--context-window", input.window])
+        end
+        args.concat([
+          @model_dir,
+          @gguf,
+          input.source_path.not_nil!,
+          output_dir,
+          input.seed.to_s,
+          input.prompt,
+          input.steps.to_s,
+        ])
+      else
+        [
+          @model_dir,
+          @gguf,
+          output_dir,
+          input.width.not_nil!.to_s,
+          input.height.not_nil!.to_s,
+          input.seed.to_s,
+          input.prompt,
+          input.steps.to_s,
+        ]
+      end
+    end
+
+    private def ideogram_args(input : JobInput, output_dir : String) : Array(String)
+      if input.token.operation == "edit"
+        args = ["--edit", "--mask", input.mask_path.not_nil!]
+        unless input.window == "full"
+          args.concat(["--context-window", input.window])
+        end
+        args.concat([
+          @ideogram_bf16.not_nil!,
+          @ideogram_packed.not_nil!,
+          input.source_path.not_nil!,
+          output_dir,
+          input.seed.to_s,
+          input.prompt,
+          "12",
+        ])
+      else
+        [
+          @ideogram_bf16.not_nil!,
+          @ideogram_packed.not_nil!,
+          output_dir,
+          "512",
+          "512",
+          input.seed.to_s,
+          input.prompt,
+          "12",
+        ]
+      end
+    end
+
+    private def expand_repo_path(path : String) : String
+      Path.new(path).absolute? ? File.expand_path(path) : File.expand_path(path, @repo_root)
+    end
+  end
+end

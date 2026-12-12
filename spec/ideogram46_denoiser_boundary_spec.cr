@@ -59,6 +59,55 @@ private record IdeogramBoundaryComparison,
   bound_violations : Int32,
   non_finite_count : Int32
 
+describe "Ideogram 4.6 denoiser sequence layout" do
+  it "inserts one 16x16 reference between text and output tokens" do
+    layout = ML::Ideogram46::Metal::DenoiserBoundary::TokenLayout.new(3, 256, 4)
+
+    layout.reference_start.should eq(3)
+    layout.output_start.should eq(259)
+    layout.total_tokens.should eq(263)
+    layout.image_indicator_row(2).should eq(0)
+    layout.reference_indicator_row(2).should eq(0)
+    layout.image_indicator_row(3).should eq(0)
+    layout.reference_indicator_row(3).should eq(1)
+    layout.image_indicator_row(258).should eq(0)
+    layout.reference_indicator_row(258).should eq(1)
+    layout.image_indicator_row(259).should eq(1)
+    layout.reference_indicator_row(259).should eq(0)
+
+    positions = layout.position_ids(2)
+    positions[0, 9].should eq([0, 0, 0, 1, 1, 1, 2, 2, 2])
+    positions[9, 3].should eq([3, 3, 3])
+    positions[12, 3].should eq([3, 3, 4])
+    positions[57, 3].should eq([3, 4, 3])
+    positions[774, 3].should eq([3, 18, 18])
+    positions[777, 3].should eq([65_536, 65_536, 65_536])
+    positions[780, 3].should eq([65_536, 65_536, 65_537])
+    positions[783, 3].should eq([65_536, 65_537, 65_536])
+  end
+
+  it "preserves the no-reference text/output positions and roles" do
+    layout = ML::Ideogram46::Metal::DenoiserBoundary::TokenLayout.new(2, 0, 4)
+    positions = layout.position_ids(2)
+
+    positions[0, 6].should eq([0, 0, 0, 1, 1, 1])
+    positions[6, 3].should eq([65_536, 65_536, 65_536])
+    layout.image_indicator_row(1).should eq(0)
+    layout.reference_indicator_row(1).should eq(0)
+    layout.image_indicator_row(2).should eq(1)
+    layout.reference_indicator_row(2).should eq(0)
+  end
+
+  it "rejects partial reference grids and invalid output grids" do
+    expect_raises(ArgumentError) do
+      ML::Ideogram46::Metal::DenoiserBoundary::TokenLayout.new(3, 255, 4)
+    end
+    layout = ML::Ideogram46::Metal::DenoiserBoundary::TokenLayout.new(3, 256, 4)
+    expect_raises(ArgumentError) { layout.position_ids(0) }
+    expect_raises(ArgumentError) { layout.position_ids(3) }
+  end
+end
+
 describe "Ideogram 4.6 FP8 denoiser boundary fixture" do
   it "pins the official CPU boundary outputs and retains the raw F32 latent witness" do
     path = File.join(__DIR__, "fixtures", "ideogram46_denoiser_boundary_fp8_upstream.json")

@@ -14,6 +14,9 @@ module ML::Ideogram46::Metal::VaeDecode
   OUTPUT_HEIGHT   = TOKEN_GRID * PATCH_SIZE * 8
   OUTPUT_WIDTH    = OUTPUT_HEIGHT
   OUTPUT_CHANNELS = 3
+  REF_PATCH_SIZE  = 4
+  REF_GRID        = OUTPUT_WIDTH // (8 * REF_PATCH_SIZE)
+  REF_FEATURES    = REF_PATCH_SIZE * REF_PATCH_SIZE * LATENT_CHANNELS
 
   # Pinned from ideogram4.latent_norm.get_latent_norm() at upstream 8d4685de.
   private LATENT_SHIFT = [
@@ -115,6 +118,26 @@ module ML::Ideogram46::Metal::VaeDecode
       return value if bits & 0x7f80_0000_u32 == 0x7f80_0000_u32
       rounded = (bits &+ 0x7fff_u32 &+ ((bits >> 16) & 1_u32)) & 0xffff_0000_u32
       rounded.unsafe_as(Float32)
+    end
+
+    # Read the posterior mean from [64,64,64] NHWC moments and apply the
+    # 2x2 normalization lattice before packing the 4x4 reference tokens.
+    def pack_reference(moments : Array(Float32)) : Array(Float32)
+      side = REF_GRID * REF_PATCH_SIZE
+      unless moments.size == side * side * LATENT_CHANNELS * 2
+        raise ArgumentError.new("Ideogram encoder returned unexpected reference moments")
+      end
+      Array(Float32).new(REF_GRID * REF_GRID * REF_FEATURES) do |index|
+        token, feature = index.divmod(REF_FEATURES)
+        patch, channel = feature.divmod(LATENT_CHANNELS)
+        token_y, token_x = token.divmod(REF_GRID)
+        patch_y, patch_x = patch.divmod(REF_PATCH_SIZE)
+        y = token_y * REF_PATCH_SIZE + patch_y
+        x = token_x * REF_PATCH_SIZE + patch_x
+        slot = ((y % PATCH_SIZE) * PATCH_SIZE + x % PATCH_SIZE) * LATENT_CHANNELS + channel
+        mean = moments[(y * side + x) * LATENT_CHANNELS * 2 + channel]
+        (mean - LATENT_SHIFT[slot]) / LATENT_SCALE[slot]
+      end
     end
 
     # Undo the official patch-major token packing and per-feature latent norm.
@@ -355,6 +378,21 @@ module ML::Ideogram46::Metal::VaeDecode
         output
       end
 
+      def pad_bottom_right(input : ML::Tensor) : ML::Tensor
+        height, width, channels = input.shape[1], input.shape[2], input.shape[3]
+        output = ML::Tensor.new(1, height + 1, width + 1, channels, device: ML::Tensor::Device::GPU)
+        pipeline = get_pipeline("ideogram46_vae_pad_bottom_right")
+        ML::Metal::Dispatch.execute(pipeline) do |encoder|
+          encoder.set_buffer(input.buffer.not_nil!, 0)
+          encoder.set_buffer(output.buffer.not_nil!, 1)
+          encoder.set_value(height.to_u32, 2)
+          encoder.set_value(width.to_u32, 3)
+          encoder.set_value(channels.to_u32, 4)
+          encoder.dispatch_1d(output.numel, THREADS)
+        end
+        output
+      end
+
       private def get_pipeline(name : String) : ML::Metal::ComputePipeline
         pipeline = ML::Metal::PipelineCache.get_or_compile(name, SOURCE)
         unless pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= THREADS
@@ -391,18 +429,18 @@ module ML::Ideogram46::Metal::VaeDecode
         @bias = ML::Tensor.from_array(bias_values, ML::Shape.new([@output_channels])).to_gpu
       end
 
-      def forward(input : ML::Tensor) : ML::Tensor
+      def forward(input : ML::Tensor, *, stride : Int32 = 1, padding : Int32 = @kernel_height // 2,
+                  rows_per_command : Int32? = nil) : ML::Tensor
         unless input.shape[0] == 1 && input.shape[3] == @input_channels
           raise ArgumentError.new("Ideogram VAE convolution expected #{@input_channels} input channels")
         end
         height = input.shape[1]
         width = input.shape[2]
-        padding_height = @kernel_height // 2
-        padding_width = @kernel_width // 2
-        output_height = (height + 2 * padding_height - @kernel_height) + 1
-        output_width = (width + 2 * padding_width - @kernel_width) + 1
+        output_height = (height + 2 * padding - @kernel_height) // stride + 1
+        output_width = (width + 2 * padding - @kernel_width) // stride + 1
         output = ML::Tensor.new(1, output_height, output_width, @output_channels, device: ML::Tensor::Device::GPU)
-        ML::NN::GPUOps.conv2d_forward(input, @weight, @bias, output, padding: padding_height)
+        ML::NN::GPUOps.conv2d_forward(input, @weight, @bias, output,
+          stride: stride, padding: padding, rows_per_command: rows_per_command)
         Kernels.round_bf16(output)
         output
       end
@@ -452,14 +490,14 @@ module ML::Ideogram46::Metal::VaeDecode
         end
       end
 
-      def forward(input : ML::Tensor) : ML::Tensor
-        residual = @shortcut.try(&.forward(input)) || input
+      def forward(input : ML::Tensor, *, rows_per_command : Int32? = nil) : ML::Tensor
+        residual = @shortcut.try(&.forward(input, rows_per_command: rows_per_command)) || input
         hidden = @norm1.forward(input)
         Kernels.silu(hidden)
-        hidden = @conv1.forward(hidden)
+        hidden = @conv1.forward(hidden, rows_per_command: rows_per_command)
         hidden = @norm2.forward(hidden)
         Kernels.silu(hidden)
-        hidden = @conv2.forward(hidden)
+        hidden = @conv2.forward(hidden, rows_per_command: rows_per_command)
         Kernels.add_residual(residual, hidden)
       end
     end

@@ -1,0 +1,93 @@
+#!/bin/bash
+# Release the native weights between prompt encoding, denoising and decoding.
+set -euo pipefail
+
+usage() {
+  echo "Usage: $0 BF16_MODEL PACKED_MODEL OUTPUT_DIR 512 512 SEED PROMPT [12]"
+  echo "       $0 --edit --mask MASK.png [--context-window auto|X,Y,512,512] BF16_MODEL PACKED_MODEL SOURCE.png OUTPUT_DIR SEED INSTRUCTION [12]"
+}
+if [[ $# == 1 && $1 == --help ]]; then
+  usage
+  exit 0
+fi
+mask=
+window=full
+if [[ ${1-} == --edit ]]; then
+  if [[ ${2-} != --mask || ! -f ${3-} ]]; then
+    echo "Expected --edit --mask followed by a local grayscale mask PNG." >&2
+    exit 2
+  fi
+  mask=$3
+  shift 3
+  if [[ ${1-} == --context-window ]]; then
+    if [[ -z ${2-} ]]; then
+      echo "Expected a context window after --context-window." >&2
+      exit 2
+    fi
+    window=$2
+    shift 2
+  fi
+fi
+
+if [[ -n $mask ]]; then
+  if [[ ( $# != 6 && $# != 7 ) || ! -f ${3-} ]]; then
+    usage >&2
+    exit 2
+  fi
+  bf16_model=$1
+  packed_model=$2
+  source_image=$3
+  output=$4
+  width=512
+  height=512
+  seed=$5
+  prompt=$6
+  steps=${7:-12}
+else
+  if [[ $# != 7 && $# != 8 ]]; then
+    usage >&2
+    exit 2
+  fi
+  bf16_model=$1
+  packed_model=$2
+  output=$3
+  width=$4
+  height=$5
+  seed=$6
+  prompt=$7
+  steps=${8:-12}
+fi
+if [[ $width != 512 || $height != 512 || $steps != 12 ]]; then
+  echo "Native Ideogram supports 512x512 output with its fixed 12-step schedule." >&2
+  exit 2
+fi
+if [[ ! -d $bf16_model || ! -d $packed_model ]]; then
+  echo "Expected local BF16 and packed Ideogram checkpoint directories." >&2
+  exit 2
+fi
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+bin_dir=${IDEOGRAM46_BIN_DIR:-"$root/build"}
+prepare="$bin_dir/ideogram46-prepare-native-input"
+denoise="$bin_dir/ideogram46-generate-latents"
+decode="$bin_dir/ideogram46_decode_latent"
+for binary in "$prepare" "$denoise" "$decode"; do
+  if [[ ! -x $binary ]]; then
+    echo "Native Ideogram executable not found: $binary" >&2
+    exit 1
+  fi
+done
+
+mkdir -- "$output"
+prepare_args=("$bf16_model" "$output/conditioning" "$width" "$height" "$seed" "$prompt")
+decode_args=("$bf16_model" "$output/latents/latent.f32" "$output/image.png")
+if [[ -n $mask ]]; then
+  prepare_args+=(--edit "$source_image" "$mask" "$window")
+  decode_args+=(--edit-mask "$output/conditioning")
+fi
+printf '%s\n' 'studio_stage=conditioning'
+"$prepare" "${prepare_args[@]}"
+printf '%s\n' 'studio_stage=denoising'
+"$denoise" "$packed_model" "$output/conditioning/input.safetensors" "$output/latents" "$width" "$height"
+printf '%s\n' 'studio_stage=decoding'
+"$decode" "${decode_args[@]}"

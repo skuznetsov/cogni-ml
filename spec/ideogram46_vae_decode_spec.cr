@@ -21,6 +21,17 @@ describe ML::Ideogram46::Metal::VaeDecode::Latent do
     unpacked.size.should eq(64 * 64 * 32)
   end
 
+  it "normalizes posterior means and packs 4x4 patches in row-column-channel order" do
+    moments = Array(Float32).new(64 * 64 * 64) { |index| index % 64 < 32 ? 0_f32 : 900_f32 }
+    moments[(5 * 64 + 6) * 64] = 5_f32
+    reference = ML::Ideogram46::Metal::VaeDecode::Latent.pack_reference(moments)
+    reference.size.should eq(16 * 16 * 512)
+    # Pixel (5,6) is token (1,1), patch (1,2), channel 0. Its
+    # normalization slot is (1,0), independent of the reference patch size.
+    reference[17 * 512 + 6 * 32].should be_close((5_f32 - 0.01924137_f32) / 1.64710857_f32, 1e-6_f32)
+    reference.all? { |value| value.abs < 10_f32 }.should be_true
+  end
+
   it "rejects a latent with the wrong token-major extent" do
     expect_raises(ArgumentError, "token-major [1024,128]") do
       ML::Ideogram46::Metal::VaeDecode::Latent.unpack(Array(Float32).new(128, 0.0_f32))

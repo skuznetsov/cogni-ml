@@ -9,8 +9,8 @@ alias NativeConditioning = ML::QwenImage21::NativeConditioning
 alias EditTextEncoder = ML::QwenImage21::TextEncoder
 alias EditVae = ML::QwenImage21::Metal::VaeEncode
 
-unless ARGV.size.in?(5..6)
-  abort "usage: qwen_image21_prepare_native_edit MODEL_DIR OUTPUT_DIR INPUT.png SEED INSTRUCTION [MASK.png]"
+unless ARGV.size.in?(5..7)
+  abort "usage: qwen_image21_prepare_native_edit MODEL_DIR OUTPUT_DIR INPUT.png SEED INSTRUCTION [MASK.png [auto|X,Y,WIDTH,HEIGHT]]"
 end
 
 model_dir, output_dir, input_path, seed_arg, prompt = ARGV
@@ -21,18 +21,17 @@ seed = NativeConditioning.parse_seed(seed_arg)
 begin
   started = Time.instant
   image = ML::PNG.read_rgba(input_path, max_side: NativeConditioning::MAX_IMAGE_SIDE)
-  pixels, width, height = image.values
+  edit_mask = if mask_path
+                mask = ML::PNG.read_gray8(mask_path, max_side: NativeConditioning::MAX_IMAGE_SIDE)
+                ML::QwenImage21::EditMask.new(image, mask, ARGV[6]?)
+              end
+  pixels, width, height = (edit_mask.try(&.source_for_conditioning) || image).values
   if !width.divisible_by?(32) || !height.divisible_by?(32) || width * height < 65_536
     raise ArgumentError.new("edit input must have sides divisible by 32 and at least 65536 pixels")
   end
   if width * height // (32 * 32) >= ML::GGUF::QwenImage21ConditioningBundle::MAX_ENCODER_ROWS
     raise ArgumentError.new("edit input exceeds the conditioning sequence capacity")
   end
-  edit_mask = if mask_path
-                mask = ML::PNG.read_gray8(mask_path, max_side: NativeConditioning::MAX_IMAGE_SIDE)
-                ML::QwenImage21::EditMask.new(image, mask)
-              end
-
   image_loaded = Time.instant
   text_encoder = EditTextEncoder.new(model_dir)
   begin
@@ -70,6 +69,9 @@ begin
     reference_latents: reference.values,
   )
   edit_mask.try(&.save(output_dir))
+  if edit_mask && ARGV[6]?
+    puts "context_window=#{edit_mask.window}"
+  end
   puts "conditioning=#{manifest}"
   puts "timing png_read_ms=#{(image_loaded - started).total_milliseconds.round(3)} " \
        "vision_text_ms=#{(text_done - image_loaded).total_milliseconds.round(3)} " \

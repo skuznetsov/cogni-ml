@@ -35,8 +35,10 @@ module ML::Ideogram46
       @tokenizer = load_tokenizer(File.join(model_dir, "tokenizer", "tokenizer.json"))
     end
 
-    def tokenize(prompt : String) : Array(Int32)
-      ids = @tokenizer.encode("<|im_start|>user\n#{prompt}<|im_end|>\n<|im_start|>assistant\n".unicode_normalize)
+    def tokenize(prompt : String, *, reference_edit : Bool = false) : Array(Int32)
+      text = "<|im_start|>user\n#{prompt}<|im_end|>\n"
+      text += "<|im_start|>assistant\n" unless reference_edit
+      ids = @tokenizer.encode(text.unicode_normalize)
       unless ids.size <= MAX_TOKENS
         raise ArgumentError.new("Ideogram text prompt exceeds #{MAX_TOKENS} tokens")
       end

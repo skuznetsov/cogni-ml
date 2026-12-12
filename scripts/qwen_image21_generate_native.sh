@@ -6,7 +6,7 @@ set -euo pipefail
 usage() {
   echo "Usage: $0 MODEL_DIR MODEL.gguf OUTPUT_DIR WIDTH HEIGHT SEED PROMPT [STEPS=40]"
   echo "       $0 --edit MODEL_DIR MODEL.gguf INPUT.png OUTPUT_DIR SEED INSTRUCTION [STEPS=40]"
-  echo "       $0 --edit --mask MASK.png MODEL_DIR MODEL.gguf INPUT.png OUTPUT_DIR SEED INSTRUCTION [STEPS=40]"
+  echo "       $0 --edit --mask MASK.png [--context-window auto|X,Y,WIDTH,HEIGHT] MODEL_DIR MODEL.gguf INPUT.png OUTPUT_DIR SEED INSTRUCTION [STEPS=40]"
 }
 
 if [[ $# == 1 && $1 == --help ]]; then
@@ -14,6 +14,7 @@ if [[ $# == 1 && $1 == --help ]]; then
   exit 0
 fi
 mask_png=
+context_window=
 if [[ $# -ge 2 && $1 == --edit && $2 == --mask ]]; then
   if [[ $# -lt 3 || ! -f $3 ]]; then
     echo "Expected a local grayscale PNG mask." >&2
@@ -21,6 +22,14 @@ if [[ $# -ge 2 && $1 == --edit && $2 == --mask ]]; then
   fi
   mask_png=$3
   shift 3
+  if [[ ${1-} == --context-window ]]; then
+    if [[ -z ${2-} ]]; then
+      echo "Expected auto or x,y,width,height after --context-window." >&2
+      exit 2
+    fi
+    context_window=$2
+    shift 2
+  fi
   set -- --edit "$@"
 fi
 if [[ $# != 7 && $# != 8 ]]; then
@@ -72,8 +81,14 @@ mkdir -- "$output_dir"
 decode_args=("$model_dir" "$output_dir/latents/qwen_image21_latents.json" "$output_dir/image.png")
 if [[ -n $mask_png ]]; then
   prepare_args+=("$mask_png")
+  if [[ -n $context_window ]]; then
+    prepare_args+=("$context_window")
+  fi
   decode_args+=(--edit-mask "$output_dir/conditioning")
 fi
+printf '%s\n' 'studio_stage=conditioning'
 "$prepare" "$model_dir" "$output_dir/conditioning" "${prepare_args[@]}"
+printf '%s\n' 'studio_stage=denoising'
 "$denoise" "$gguf" "$output_dir/conditioning/qwen_image21_conditioning.json" "$output_dir/latents" "$steps"
+printf '%s\n' 'studio_stage=decoding'
 "$decode" "${decode_args[@]}"

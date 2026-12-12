@@ -47,7 +47,10 @@ begin
 
     png_started = Time.instant
     rgba8 = QwenVae::Pixels.rgba8(rgba_f32, output_height, output_width)
-    edit_mask.try(&.apply!(rgba8))
+    if edit_mask
+      rgba8 = edit_mask.compose(rgba8)
+      output_width, output_height = edit_mask.width, edit_mask.height
+    end
     ML::PNG.write(png_absolute_path, rgba8, output_width, output_height, alpha: true)
     png_write_ms = (Time.instant - png_started).total_milliseconds
     puts "saved #{output_width}x#{output_height} RGBA image to #{output_path}"

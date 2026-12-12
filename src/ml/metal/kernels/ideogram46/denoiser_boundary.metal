@@ -98,26 +98,30 @@ kernel void ideogram46_boundary_silu(
     }
 }
 
-// Adds the two no-reference indicator tables in upstream order, preserving the
-// BF16 cast after each addition. Text uses image-indicator row 0; image uses 1.
+// Adds both indicator tables in upstream order, preserving the BF16 cast after
+// each addition. Only output and reference tokens use their respective row 1.
 kernel void ideogram46_boundary_add_indicators(
     device float* hidden [[buffer(0)]],
     device const ushort* image_indicator [[buffer(1)]],
     device const ushort* reference_indicator [[buffer(2)]],
     constant uint& text_tokens [[buffer(3)]],
-    constant uint& total_tokens [[buffer(4)]],
+    constant uint& reference_tokens [[buffer(4)]],
+    constant uint& total_tokens [[buffer(5)]],
     uint index [[thread_position_in_grid]]) {
     const uint count = total_tokens * IdeogramBoundaryHidden;
     if (index < count) {
         const uint token = index / IdeogramBoundaryHidden;
         const uint dim = index % IdeogramBoundaryHidden;
-        const uint image_row = token < text_tokens ? 0u : 1u;
+        const uint reference_start = text_tokens;
+        const uint output_start = text_tokens + reference_tokens;
+        const uint image_row = token >= output_start ? 1u : 0u;
+        const uint reference_row = token >= reference_start && token < output_start ? 1u : 0u;
         const float first = ideogram46_boundary_bf16(
             ideogram46_boundary_bf16(hidden[index]) +
             ideogram46_boundary_bf16_value(image_indicator[image_row * IdeogramBoundaryHidden + dim])
         );
         hidden[index] = ideogram46_boundary_bf16(
-            first + ideogram46_boundary_bf16_value(reference_indicator[dim])
+            first + ideogram46_boundary_bf16_value(reference_indicator[reference_row * IdeogramBoundaryHidden + dim])
         );
     }
 }

@@ -4,6 +4,29 @@ The native frontier includes prompt-to-PNG, single-reference editing, and
 output-masked editing. Optimization candidates require real-prompt parity
 and paired latency checks.
 
+## Context windows and Image Studio
+
+A context window passes a crop of the source to the native vision encoder,
+VAE and denoiser. The compositor writes back to the original pixel grid.
+An explicit window must contain every nonzero mask sample, including soft
+edges. Auto aligns the minimum crop dimensions to the model grid and
+adds surrounding context where the source permits. Full keeps the
+existing full-frame behavior.
+
+The loopback Studio keeps immutable PNG revisions. Undo and Redo move
+the active revision pointer. Model choice applies to the next job in the
+same document. A job can only install an edit over the revision it used.
+The Studio advertises each configured model's generation and editing
+capabilities independently.
+
+The Studio's Q4 wardrobe edit used a `16,96,480,416` context on a
+512×512 Ideogram NF4 draft. It changed 93,535 pixels inside the soft
+mask and preserved all 672,132 RGBA bytes at zero coverage. The browser's
+Undo and Redo downloads matched the uploaded and edited PNG files
+byte for byte. The browser preserved the mask samples through the
+conditioning bundle. See [Image Studio](qwen-image21-studio.md) for
+the launch and replay checks. Legacy native CLI arguments stay valid.
+
 ## Native single-reference editing
 
 The first editing path takes an aligned 8-bit RGB or RGBA PNG and an

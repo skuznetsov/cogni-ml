@@ -40256,3 +40256,30 @@ Refresh after source/toolchain/device/model/workload changes.
   `/opt/mldata_ssd/cogni-ml/inkling-2-mini/p4-single-copy-20261203.ycjZhyA7/REPORT.md`.
   Refresh after changes to the model, selector, packed layout, suffix reader,
   or Metal backend. Sparse quality evidence applies to the replayed tasks.
+
+## Image Studio native masked edits (2026-12-11)
+
+- An edit window crops model conditioning. The full-canvas compositor
+  restores every straight RGBA sample at zero mask coverage, including
+  RGB behind zero alpha. Validate the whole nonzero selection against
+  the window before inference. Qualify changes with an asymmetric crop
+  and a soft mask edge.
+- The local Studio uses immutable PNG snapshots and a revision cursor.
+  Model choice applies to the next job. A job binds to the revision
+  and history epoch it started from. Refresh on changes to geometry,
+  mask decoding, compositing, snapshot serialization or job ownership.
+- Qwen Q4 changed a yellow blazer into a teal quilted jacket on an Ideogram
+  NF4 draft. The browser-facing run used a `16,96,480,416` crop, compared
+  672,132 zero-mask RGBA bytes, and verified the exact Undo and Redo PNGs.
+  The Ideogram NF4 offset run compared 1,116,308 zero-mask bytes on a
+  640×512 canvas. The native Ideogram encoder matched the upstream
+  BF16 MPS reference at cosine 0.999985 for the tested crop.
+  An Ideogram NF4 continuation of the Qwen revision in the same Studio
+  document preserved all 672,132 zero-mask bytes and its Undo returned
+  the exact preceding Qwen PNG.
+- The current native path accepts one source image per edit. Ideogram
+  uses a 512×512 context and its 12-step schedule. Refresh the VAE oracle
+  and real edit when changing the checkpoint, reference token packing,
+  position IDs, or quantized projection routing. See
+  [Image Studio](docs/qwen-image21-studio.md) and the
+  [Ideogram frontier](docs/ideogram46-metal-frontier.md).

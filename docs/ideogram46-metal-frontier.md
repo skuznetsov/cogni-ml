@@ -155,6 +155,31 @@ pixels. Both runs use the same native decoder and its BF16 weights. NF4
 also completes with the default attention, taking 72.97 seconds to denoise
 this poster and preserving both strings and the checkerboard background.
 
+## Native masked reference editing
+
+The single-reference route uses the packed denoiser with a 512×512
+reference context and its 12-step schedule. The BF16 Flux2 encoder
+produces posterior moments. The reference sequence uses normalized
+posterior means packed in 4×4 latent patches. The transformer orders
+its sequence as text, reference and output tokens, then advances only
+the output latent. The original 512×512 prompt-to-image path keeps its
+chat template, sequence layout and fixed schedule.
+
+The output compositor uses the same grayscale coverage contract as
+Qwen-Image 2.1 and writes a full-canvas RGBA PNG. The selected 512×512
+window must cover every nonzero mask pixel. The adversarial check uses an
+offset crop to distinguish crop coordinates from canvas coordinates and
+compares every channel of every zero-coverage pixel.
+
+The 640×512 wardrobe fixture used an explicit `64,0,512,512` window.
+The native reference encoder's `[256,512]` output had cosine similarity
+0.999985 and RMSE 0.00546 against the pinned BF16 MPS implementation.
+Native NF4 with tiled attention completed all 12 steps and changed
+47,975 pixels under the soft mask. All 1,116,308 original RGBA bytes at
+zero coverage were identical. This run exercised a single reference and
+512×512 context. Larger reference windows and additional references
+require separate implementation and qualification.
+
 ## BF16 image baseline
 
 Run the pinned upstream code in a Python environment with Torch 2.15.0 and Transformers 5.27.1, using a local copy of the gated BF16 snapshot. The reference wrapper builds the original Float64 schedule on CPU for compatibility with MPS.

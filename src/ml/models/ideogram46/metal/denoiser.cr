@@ -9,12 +9,12 @@
     class Denoiser
       LATENT_CHANNELS = 128
       TEXT_CHANNELS   = 53248
+      REFERENCE_CHANNELS = 512
       PIXELS_PER_TOKEN = 16
       LAYERS = 34
 
       private EULER_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/ideogram46/euler.metal") }}
       private COMMAND_LAYERS = 8
-      private IMAGE_POSITION_OFFSET = 65536
 
       private alias View = DenoiserBoundary::F32View
       private alias Checkpoint = ML::Video::CheckpointFile
@@ -65,9 +65,24 @@
             raise ArgumentError.new("Invalid Ideogram text feature extent")
           end
           text_tokens = text_rows.to_i32
-          tokens = text_tokens + image_tokens
+          reference_info = tensors["reference"]?
+          reference_tokens = if reference_info
+                               unless reference_info.dtype == DType::F32 &&
+                                      reference_info.shape == [DenoiserBoundary::REFERENCE_TOKENS.to_i64, REFERENCE_CHANNELS.to_i64]
+                                 raise ArgumentError.new("Invalid Ideogram reference feature shape or dtype")
+                               end
+                               DenoiserBoundary::REFERENCE_TOKENS
+                             else
+                               0
+                             end
+          token_layout = DenoiserBoundary::TokenLayout.new(text_tokens, reference_tokens, image_tokens)
+          tokens = token_layout.total_tokens
           text = upload(inputs, text_info, DType::F32, [text_rows, TEXT_CHANNELS.to_i64], buffers)
-          positions = upload_positions(text_tokens, image_tokens, width // PIXELS_PER_TOKEN, buffers)
+          positions = upload_positions(token_layout, width // PIXELS_PER_TOKEN, buffers)
+          reference = if info = reference_info
+                        upload(inputs, info, DType::F32,
+                          [DenoiserBoundary::REFERENCE_TOKENS.to_i64, REFERENCE_CHANNELS.to_i64], buffers)
+                      end
           latent = upload(inputs, tensors["latent"], DType::F32, [image_rows, LATENT_CHANNELS.to_i64], buffers)
           inputs.close
 
@@ -76,7 +91,7 @@
           hidden_a = allocate(tokens.to_i64 * TextToImageBlock::HIDDEN, buffers)
           hidden_b = allocate(tokens.to_i64 * TextToImageBlock::HIDDEN, buffers)
           block_work = TextToImageBlock::Workspace.new(tokens)
-          boundary_work = DenoiserBoundary::Workspace.new(text_tokens, image_tokens)
+          boundary_work = DenoiserBoundary::Workspace.new(text_tokens, image_tokens, reference_tokens)
           schedule = FlowMatch.schedule(height, width)
           schedule.timesteps.each_with_index do |timestep, step|
             started = Time.instant
@@ -85,7 +100,8 @@
               limit = Math.min(first + COMMAND_LAYERS, @layers.size)
               command_batch do |encoder|
                 if first == 0
-                  @boundary.encode_input(encoder, View.new(text), View.new(latent), timestep, View.new(hidden_a), View.new(adaln), boundary_work)
+                  @boundary.encode_input(encoder, View.new(text), View.new(latent), timestep,
+                    View.new(hidden_a), View.new(adaln), boundary_work, reference.try { |buffer| View.new(buffer) })
                 end
                 (first...limit).each do |index|
                   @layers[index].encode(encoder, hidden_a, adaln, positions, hidden_b, block_work,
@@ -143,18 +159,10 @@
         ML::MetalBuffer.new(bytes).tap { |buffer| buffers << buffer }
       end
 
-      private def upload_positions(text_tokens : Int32, image_tokens : Int32, grid_width : Int32,
+      private def upload_positions(layout : DenoiserBoundary::TokenLayout, grid_width : Int32,
                                    buffers : Array(ML::MetalBuffer)) : ML::MetalBuffer
-        count = (text_tokens + image_tokens) * 3
-        data = Array(Int32).new(count) do |index|
-          row, axis = index.divmod(3)
-          if row < text_tokens
-            row
-          else
-            h, w = (row - text_tokens).divmod(grid_width)
-            IMAGE_POSITION_OFFSET + {0, h, w}[axis]
-          end
-        end
+        data = layout.position_ids(grid_width)
+        count = data.size
         target = allocate(count.to_i64, buffers)
         target.write_bytes(data.to_unsafe.as(UInt8*), count * sizeof(Int32))
         target

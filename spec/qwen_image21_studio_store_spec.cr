@@ -1,0 +1,112 @@
+require "./spec_helper"
+require "file_utils"
+require "../src/ml/core/png"
+require "../src/ml/models/qwen_image21/studio/store"
+
+private def qwen_studio_png(path : String, value : UInt8) : Bytes
+  ML::PNG.write(path, Array(UInt8).new(4 * 4 * 4, value), 4, 4, alpha: true)
+  File.read(path).to_slice.dup
+end
+
+private def qwen_studio_document(store : ML::QwenImage21::Studio::Store, value : UInt8 = 10_u8) : JSON::Any
+  source = File.join(store.root, "tmp", "source.png")
+  store.create_document(qwen_studio_png(source, value), 4, 4)
+end
+
+private def qwen_studio_finish(store : ML::QwenImage21::Studio::Store,
+                               token : ML::QwenImage21::Studio::Store::JobToken,
+                               value : UInt8) : Bool
+  output = File.join(store.root, "tmp", "#{token.job_id}.png")
+  qwen_studio_png(output, value)
+  store.finish_job(token, output, 4, 4)
+end
+
+describe ML::QwenImage21::Studio::Store do
+  it "keeps immutable snapshots across undo, redo, and a branched edit" do
+    root = File.tempname("qwen-image21-studio-history")
+    begin
+      store = ML::QwenImage21::Studio::Store.new(root)
+      original = qwen_studio_document(store)
+      id = original["id"].as_s
+      revision0 = original["revision"].as_s
+      path0 = store.revision_path(id, revision0)
+      bytes0 = File.read(path0)
+
+      first = store.start_edit(id, revision0, "qwen-image21", "first edit", 7_i64, 4, "full")
+      qwen_studio_finish(store, first, 80_u8).should be_true
+      revision1 = store.document(id)["revision"].as_s
+      path1 = store.revision_path(id, revision1)
+      bytes1 = File.read(path1)
+
+      undone = store.undo(id, revision1)
+      undone["revision"].as_s.should eq(revision0)
+      undone["can_redo"].as_bool.should be_true
+      store.redo(id, revision0)["revision"].as_s.should eq(revision1)
+      store.undo(id, revision1)["revision"].as_s.should eq(revision0)
+
+      branch = store.start_edit(id, revision0, "ideogram46", "branch edit", 8_i64, 12, "auto")
+      qwen_studio_finish(store, branch, 160_u8).should be_true
+      branched = store.document(id)
+      revision2 = branched["revision"].as_s
+      revision2.should_not eq(revision1)
+      branched["can_undo"].as_bool.should be_true
+      branched["can_redo"].as_bool.should be_false
+
+      File.read(store.revision_path(id, revision0)).should eq(bytes0)
+      File.read(store.revision_path(id, revision1)).should eq(bytes1)
+      store.undo(id, revision2)["revision"].as_s.should eq(revision0)
+      store.redo(id, revision0)["revision"].as_s.should eq(revision2)
+    ensure
+      FileUtils.rm_rf(root) if File.exists?(root)
+    end
+  end
+
+  it "discards a job made stale by undo and redo returning to the same revision" do
+    root = File.tempname("qwen-image21-studio-stale-job")
+    begin
+      store = ML::QwenImage21::Studio::Store.new(root)
+      original = qwen_studio_document(store)
+      id = original["id"].as_s
+      revision0 = original["revision"].as_s
+
+      initial_edit = store.start_edit(id, revision0, "qwen-image21", "first", 1_i64, 4, "full")
+      qwen_studio_finish(store, initial_edit, 60_u8).should be_true
+      revision1 = store.document(id)["revision"].as_s
+
+      stale = store.start_edit(id, revision1, "qwen-image21", "stale", 2_i64, 4, "full")
+      store.undo(id, revision1)["revision"].as_s.should eq(revision0)
+      store.redo(id, revision0)["revision"].as_s.should eq(revision1)
+      qwen_studio_finish(store, stale, 200_u8).should be_false
+
+      state = store.document(id)
+      state["revision"].as_s.should eq(revision1)
+      state["job"]["status"].as_s.should eq("discarded")
+      state["job"]["error"].as_s.should contain("revision changed")
+      store.revision_path(id, revision1).should be_a(String)
+      state["revision_models"].as_h.size.should eq(2)
+    ensure
+      FileUtils.rm_rf(root) if File.exists?(root)
+    end
+  end
+
+  it "marks an interrupted edit failed after restart without changing the active revision" do
+    root = File.tempname("qwen-image21-studio-restart")
+    begin
+      store = ML::QwenImage21::Studio::Store.new(root)
+      original = qwen_studio_document(store)
+      id = original["id"].as_s
+      revision = original["revision"].as_s
+      store.start_edit(id, revision, "qwen-image21", "interrupted", 3_i64, 4, "full")
+
+      restarted = ML::QwenImage21::Studio::Store.new(root)
+      state = restarted.document(id)
+      state["revision"].as_s.should eq(revision)
+      state["job"]["status"].as_s.should eq("failed")
+      state["job"]["stage"].as_s.should eq("interrupted")
+      state["job"]["error"].as_s.should eq("server restarted while the job was running")
+      restarted.status["active_job"].as_bool.should be_false
+    ensure
+      FileUtils.rm_rf(root) if File.exists?(root)
+    end
+  end
+end

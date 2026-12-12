@@ -1,0 +1,108 @@
+# Local Image Studio
+
+Image Studio runs Qwen-Image 2.1 and optionally Ideogram 4.6 Dev on Apple
+Silicon. The browser connects to a loopback Crystal server. The native
+executables load local checkpoints, emit PNGs and exit between stages.
+The studio's data directory holds the document and revision history.
+
+## Build and run
+
+From the repository root:
+
+```sh
+make qwen_image21_studio
+make ideogram46_native     # optional
+```
+
+Point Qwen at the native components and a supported Q4 GGUF. To enable
+Ideogram, provide its official BF16 and packed NF4 or FP8 snapshots.
+Use separate directories for the checkpoints and document data.
+
+```sh
+export IDEOGRAM46_BF16_MODEL_DIR=/absolute/path/to/ideogram-bf16
+export IDEOGRAM46_PACKED_MODEL_DIR=/absolute/path/to/ideogram-nf4
+export IDEOGRAM46_ENABLE_EDIT=1
+
+QWEN_IMAGE21_ATTENTION_TILE=1 QWEN_IMAGE21_ATTENTION_BF16_STAGES=0 \
+  scripts/run_safe.sh build/qwen_image21_studio 43200 28000 \
+  /absolute/path/to/qwen-model /absolute/path/to/qwen.gguf \
+  /absolute/path/to/studio-data 8721
+```
+
+Open <http://127.0.0.1:8721>. Stop the server with Ctrl-C. The two
+models share one serial job slot. The outer resource guard covers
+the process tree and the native stages release their checkpoints
+on exit.
+
+## Edit a document
+
+Open an RGB or RGBA PNG, or start with a prompt and generate a draft.
+Choose a model for the next revision. Select the area to change with
+the brush or import an 8-bit grayscale PNG mask of the same
+dimensions. Black preserves the source pixels, white replaces them
+and intermediate values blend all four RGBA channels.
+
+Auto centers a conditioning crop around the selection. Full presents
+the entire frame to the model. Draw or enter a custom context window
+to control how much surrounding content the model sees. The window must
+contain the entire nonzero mask. Qwen's window sides must be multiples
+of 32 with at least 65,536 pixels. Ideogram uses a fixed 512×512 context
+and a fixed 12-step schedule. Output keeps the full canvas dimensions
+and copies every RGBA byte at zero coverage from the source.
+For reflective objects, include the reflected region in the mask if it
+should change with the edit. Original reflections outside the mask are
+part of the preserved canvas.
+
+Switching models retains the current document. For example, generate
+a 512×512 draft with Ideogram, choose Qwen, paint the part to refine and
+apply an instruction. The active PNG becomes the next job's image
+reference. Each edit accepts a single image reference in this build.
+The upstream [Qwen model card](https://huggingface.co/Qwen/Qwen-Image-2.1)
+advertises up to ten input images. The upstream
+[Ideogram Dev pipeline](https://github.com/ideogram-oss/ideogram4.6/blob/main/docs/inference.md)
+has a shared budget of 20,480 reference tokens, one per 32×32 pixel tile.
+
+Undo and Redo select stored PNG revisions. They are independent of the
+selected model and require no inference. A successful edit after an
+Undo starts a new history branch and clears the Redo path. Preserve a
+revision by downloading its PNG. Keep the data directory to reopen the
+history after restarting the server. The mask and context selection stay
+in the current browser tab when switching models. Re-import the mask after
+reopening the document in a new tab.
+
+## Verify a masked edit
+
+Compare the decoded RGBA samples of the source and edit wherever the input
+mask has value 0. Require at least one changed pixel inside the mask as
+well. Compare downloaded Undo and Redo results as complete PNG files with
+`cmp`. The Undo download must equal the exact source PNG. The Redo
+download must equal the first download of the edit.
+
+Run the compositor, revision store and desktop HTTP boundary specs from
+the repository root:
+
+```sh
+crystal spec -Dcpu_only spec/qwen_image21_edit_mask_spec.cr \
+  spec/qwen_image21_studio_store_spec.cr spec/qwen_image21_studio_http_spec.cr
+```
+
+For release checks with local checkpoints, use an offset context window and
+a mask with intermediate coverage at the garment edge. Switch models on
+the same document and use another edit to exercise the revision handoff.
+
+The Q4 wardrobe check changed a blazer into a quilted jacket on an
+Ideogram NF4 draft. Qwen used a `16,96,480,416` window on a 512×512
+canvas. An independent PNG decoder found zero changes in 672,132
+zero-coverage RGBA bytes, with 93,535 changed pixels inside the mask.
+The original upload and the Undo download were identical, as were the
+first edit download and the Redo download.
+
+The separate Ideogram NF4 offset check used a `64,0,512,512` window on a
+640×512 canvas. It changed 47,975 pixels inside the mask and preserved
+1,116,308 zero-coverage RGBA bytes. The check covers the native text
+and reference encoders, packed denoiser, decoder, and output compositor.
+
+In the same Studio document as the Qwen check, Ideogram NF4 then used
+the Qwen PNG as input and changed the jacket to burgundy. It changed
+92,895 pixels inside the same mask and preserved all 672,132
+zero-coverage RGBA bytes. Undo returned the exact Qwen PNG.

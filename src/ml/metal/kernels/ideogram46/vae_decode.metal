@@ -128,3 +128,22 @@ kernel void ideogram46_vae_group_norm(
         output[pixel * channels + channel] = ideogram46_vae_bf16(normalized * gamma[channel] + beta[channel]);
     }
 }
+
+kernel void ideogram46_vae_pad_bottom_right(
+    device const float *input [[buffer(0)]],
+    device float *output [[buffer(1)]],
+    constant uint &height [[buffer(2)]],
+    constant uint &width [[buffer(3)]],
+    constant uint &channels [[buffer(4)]],
+    uint index [[thread_position_in_grid]]) {
+    uint padded_width = width + 1;
+    if (index >= (height + 1) * padded_width * channels) {
+        return;
+    }
+    uint pixel = index / channels;
+    uint x = pixel % padded_width;
+    uint y = pixel / padded_width;
+    output[index] = (x < width && y < height)
+        ? input[(y * width + x) * channels + index % channels]
+        : 0.0f;
+}

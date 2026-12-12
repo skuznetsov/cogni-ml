@@ -1,6 +1,11 @@
 #!/usr/bin/env crystal
 
 require "../src/ml/models/ideogram46/text_encoder"
+require "../src/ml/models/qwen_image21/edit_mask"
+require "../src/ml/models/ideogram46/metal/vae_encode"
+require "../src/ml/metal/process_lease"
+
+alias IdeogramVae = ML::Ideogram46::Metal::VaeDecode
 
 private def noise(count : Int32, seed : UInt64) : Array(Float32)
   rng = Random::PCG32.new(seed)
@@ -14,24 +19,34 @@ private def noise(count : Int32, seed : UInt64) : Array(Float32)
   result
 end
 
-private def write_input(path : String, text : Array(Float32), tokens : Int32, latent : Bytes, rows : Int32)
+private def write_input(path : String, text : Array(Float32), tokens : Int32, latent : Bytes, rows : Int32, reference : Array(Float32)?)
   text_bytes = text.size * sizeof(Float32)
-  metadata = {
+  reference_start = text_bytes + latent.size
+  tensors = {
     "text" => {dtype: "F32", shape: {tokens, ML::Ideogram46::TextEncoder::CHANNELS},
                data_offsets: {0, text_bytes}},
-    "latent" => {dtype: "F32", shape: {rows, 128}, data_offsets: {text_bytes, text_bytes + latent.size}},
-  }.to_json
+    "latent" => {dtype: "F32", shape: {rows, 128}, data_offsets: {text_bytes, reference_start}},
+  }
+  if reference
+    tensors["reference"] = {dtype: "F32", shape: {IdeogramVae::REF_GRID ** 2, IdeogramVae::REF_FEATURES},
+                            data_offsets: {reference_start, reference_start + reference.size * sizeof(Float32)}}
+  end
+  metadata = tensors.to_json
   padding = (8 - metadata.bytesize % 8) % 8
   File.open(path, "wb") do |file|
     file.write_bytes((metadata.bytesize + padding).to_u64, IO::ByteFormat::LittleEndian)
     file << metadata << (" " * padding)
     file.write(Bytes.new(text.to_unsafe.as(UInt8*), text_bytes))
     file.write(latent)
+    if reference
+      file.write(Bytes.new(reference.to_unsafe.as(UInt8*), reference.size * sizeof(Float32)))
+    end
   end
 end
 
-unless (6..7).includes?(ARGV.size)
-  abort "usage: ideogram46-prepare-native-input BF16_MODEL OUTPUT_DIR WIDTH HEIGHT SEED PROMPT [REFERENCE_INPUT]"
+editing = ARGV[6]? == "--edit" && ARGV.size == 10
+unless editing || (6..7).includes?(ARGV.size)
+  abort "usage: ideogram46-prepare-native-input BF16_MODEL OUTPUT_DIR WIDTH HEIGHT SEED PROMPT [REFERENCE_INPUT | --edit SOURCE.png MASK.png WINDOW]"
 end
 model_dir, output_dir, width_arg, height_arg, seed_arg, prompt = ARGV
 width, height = width_arg.to_i, height_arg.to_i
@@ -39,15 +54,40 @@ unless width > 0 && height > 0 && width % 16 == 0 && height % 16 == 0 &&
        width.to_i64 * height <= 4096_i64 * 4096
   abort "Image dimensions must be positive multiples of 16 with at most 4096² pixels"
 end
+edit = if editing
+         source_image = ML::PNG.read_rgba(ARGV[7])
+         mask = ML::PNG.read_gray8(ARGV[8])
+         window = ARGV[9]
+         selection = ML::QwenImage21::EditMask.new(source_image, mask, window == "full" ? nil : window, auto_size: IdeogramVae::OUTPUT_WIDTH)
+         selection.check_output_geometry!(width, height)
+         unless width == IdeogramVae::OUTPUT_WIDTH && height == IdeogramVae::OUTPUT_HEIGHT
+           abort "Native Ideogram reference editing supports a 512x512 context window"
+         end
+         selection
+       end
 rows = (width // 16) * (height // 16)
 seed = seed_arg.to_u64
 encoder = ML::Ideogram46::TextEncoder.new(model_dir)
-ids = encoder.tokenize(prompt)
+ids = encoder.tokenize(prompt, reference_edit: editing)
 puts "tokens=#{ids.to_json}"
 started = Time.instant
 text = encoder.encode(ids)
 puts "text_seconds=#{(Time.instant - started).total_seconds}"
-source = ARGV[6]?
+reference = if edit
+              {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+                image = edit.source_for_conditioning
+                lease = ML::Metal::ProcessLease.acquire
+                begin
+                  raise "Apple Silicon Metal is unavailable" unless ML::Metal::Device.init!
+                  IdeogramVae::Encoder.new(model_dir).encode_reference(image[:pixels], width, height)
+                ensure
+                  lease.close
+                end
+              {% else %}
+                abort "Ideogram reference encoding requires Apple Silicon Metal"
+              {% end %}
+            end
+source = ARGV[6]? unless editing
 latent = Bytes.new(rows * 128 * sizeof(Float32))
 if source
   checkpoint = ML::Video::CheckpointFile.new(source)
@@ -66,5 +106,6 @@ else
 end
 Dir.mkdir(output_dir)
 path = File.join(output_dir, "input.safetensors")
-write_input(path, text, ids.size, latent, rows)
+write_input(path, text, ids.size, latent, rows, reference)
+edit.try(&.save(output_dir))
 puts "input=#{path}"
