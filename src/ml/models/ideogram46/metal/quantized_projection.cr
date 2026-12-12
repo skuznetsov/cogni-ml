@@ -51,6 +51,10 @@
         end
 
         kernel = codebook ? "ideogram46_nf4_projection" : "ideogram46_fp8_projection"
+        if codebook && out_dim % TILE == 0 && tokens >= 1024 && tokens <= 1536 &&
+           ENV["IDEOGRAM46_NF4_CONTIGUOUS_FRAGMENTS"]? == "1" && ML::Metal::Device.instance.name == "Apple M2 Max"
+          kernel += "_contiguous"
+        end
         kernel += "_bf16" if bf16_output
         pipeline = ML::Metal::PipelineCache.get_or_compile(kernel, SOURCE)
         unless pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= 128

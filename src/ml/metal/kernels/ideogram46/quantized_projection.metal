@@ -34,7 +34,7 @@ static inline void ideogram46_store(device ushort& output, float value) {
 
 // Four SIMD groups compute a 64-token by 32-channel output tile. Only a panel is
 // unpacked into threadgroup memory. No expanded weights are written to VRAM.
-template <bool NF4, typename Output>
+template <bool NF4, typename Output, bool Contiguous = false>
 kernel void ideogram46_low_precision_projection(
     device const uchar* weights [[buffer(0)]],
     device const float* scales [[buffer(1)]],
@@ -51,6 +51,10 @@ kernel void ideogram46_low_precision_projection(
     constexpr uint Tile = 32;
     constexpr uint TokenTile = 64;
     constexpr uint Threads = 128;
+    constexpr uint Fragment = 8;
+    constexpr uint FragmentSize = Fragment * Fragment;
+    constexpr uint WeightFragments = Tile / Fragment;
+    constexpr uint TokenFragments = TokenTile / Fragment;
     const uint first_out = group.x * Tile;
     const uint first_token = group.y * TokenTile;
     const uint out_count = min(out_dim - first_out, Tile);
@@ -99,10 +103,26 @@ kernel void ideogram46_low_precision_projection(
             const float4 activation_tail = valid_input_tail
                 ? float4(*reinterpret_cast<device const packed_float4*>(input + input_start + ulong(Tile) * in_dim + k + col))
                 : float4(0.0f);
-            *reinterpret_cast<threadgroup packed_float4*>(weights_tile + slot) =
-                packed_float4(ideogram46_round_bf16(value * scale));
-            *reinterpret_cast<threadgroup packed_float4*>(input_tile + slot) = packed_float4(activation);
-            *reinterpret_cast<threadgroup packed_float4*>(input_tile + slot + Tile * Tile) = packed_float4(activation_tail);
+            const float4 decoded = ideogram46_round_bf16(value * scale);
+            if (Contiguous) {
+                // Organize both operands by K fragment. Within each fragment,
+                // weights are [K][channel] and activations are [token][K].
+                const uint weight_fragment = col / Fragment * WeightFragments + row / Fragment;
+                const uint input_fragment = col / Fragment * TokenFragments + row / Fragment;
+                const uint weight_slot = weight_fragment * FragmentSize + row % Fragment;
+                const uint input_slot = input_fragment * FragmentSize + row % Fragment * Fragment + col % Fragment;
+                #pragma unroll
+                for (uint lane = 0; lane < 4; ++lane) {
+                    weights_tile[weight_slot + (col % Fragment + lane) * Fragment] = decoded[lane];
+                }
+                *reinterpret_cast<threadgroup packed_float4*>(input_tile + input_slot) = packed_float4(activation);
+                *reinterpret_cast<threadgroup packed_float4*>(input_tile + input_slot + Tile * Fragment) =
+                    packed_float4(activation_tail);
+            } else {
+                *reinterpret_cast<threadgroup packed_float4*>(weights_tile + slot) = packed_float4(decoded);
+                *reinterpret_cast<threadgroup packed_float4*>(input_tile + slot) = packed_float4(activation);
+                *reinterpret_cast<threadgroup packed_float4*>(input_tile + slot + Tile * Tile) = packed_float4(activation_tail);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -110,12 +130,23 @@ kernel void ideogram46_low_precision_projection(
             #pragma unroll
             for (uint step = 0; step < Tile; step += 8) {
                 simdgroup_float8x8 b0, b1;
-                simdgroup_load(b0, weights_tile + out_base * Tile + step, Tile, 0, true);
-                simdgroup_load(b1, weights_tile + (out_base + 8) * Tile + step, Tile, 0, true);
+                if (Contiguous) {
+                    const uint weight_fragment = step / Fragment * WeightFragments + out_base / Fragment;
+                    simdgroup_load(b0, weights_tile + weight_fragment * FragmentSize, Fragment);
+                    simdgroup_load(b1, weights_tile + (weight_fragment + 1) * FragmentSize, Fragment);
+                } else {
+                    simdgroup_load(b0, weights_tile + out_base * Tile + step, Tile, 0, true);
+                    simdgroup_load(b1, weights_tile + (out_base + 8) * Tile + step, Tile, 0, true);
+                }
                 #pragma unroll
                 for (uint panel = 0; panel < 4; ++panel) {
                     simdgroup_float8x8 a;
-                    simdgroup_load(a, input_tile + (token_base + 8 * panel) * Tile + step, Tile);
+                    if (Contiguous) {
+                        const uint input_fragment = step / Fragment * TokenFragments + token_base / Fragment + panel;
+                        simdgroup_load(a, input_tile + input_fragment * FragmentSize, Fragment);
+                    } else {
+                        simdgroup_load(a, input_tile + (token_base + 8 * panel) * Tile + step, Tile);
+                    }
                     simdgroup_multiply_accumulate(acc[panel][0], a, b0, acc[panel][0]);
                     simdgroup_multiply_accumulate(acc[panel][1], a, b1, acc[panel][1]);
                 }
@@ -151,5 +182,11 @@ template [[host_name("ideogram46_fp8_projection_bf16")]] kernel void ideogram46_
     device const uchar*, device const float*, device const float*, device ushort*,
     constant uint&, constant uint&, constant uint&, constant float*, uint2, uint, uint);
 template [[host_name("ideogram46_nf4_projection_bf16")]] kernel void ideogram46_low_precision_projection<true, ushort>(
+    device const uchar*, device const float*, device const float*, device ushort*,
+    constant uint&, constant uint&, constant uint&, constant float*, uint2, uint, uint);
+template [[host_name("ideogram46_nf4_projection_contiguous")]] kernel void ideogram46_low_precision_projection<true, float, true>(
+    device const uchar*, device const float*, device const float*, device float*,
+    constant uint&, constant uint&, constant uint&, constant float*, uint2, uint, uint);
+template [[host_name("ideogram46_nf4_projection_contiguous_bf16")]] kernel void ideogram46_low_precision_projection<true, ushort, true>(
     device const uchar*, device const float*, device const float*, device ushort*,
     constant uint&, constant uint&, constant uint&, constant float*, uint2, uint, uint);

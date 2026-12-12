@@ -107,6 +107,34 @@ fixed-seed suite reproduced the original Studio latent and PNG bytes.
 Re-run the paired latent and PNG comparisons after changing the compiler,
 device, checkpoint, or sequence geometry.
 
+### Contiguous NF4 fragments on M2 Max
+
+Set `IDEOGRAM46_NF4_CONTIGUOUS_FRAGMENTS=1` for NF4 projections with 1024–1536
+tokens and output dimensions divisible by 32. The kernel uses Inkling's
+8×8 operand layout (`59c50315`, `70e5a5c2`) inside the existing 12 KiB
+threadgroup panel. It decodes NF4 weights to the same BF16-rounded values,
+with the same K32 accumulation order. FP8 and shapes outside the tested
+range use the original routes. Clear the flag to restore the original NF4
+staging.
+
+On the real NF4 `w1` weights with BF16-rounded synthetic activations,
+projection GPU time fell 3.9% with F32 output and 4.0% with BF16 output.
+All 14,057,472 elements matched in each output mode. A K64 alternative was
+exact but raised GPU time by about 59% at 1144 tokens, so K32 remains.
+Native masked-reference denoise with 1,340 total tokens selected both new
+kernels and matched the saved final latent. Short NF4 and FP8 fallback
+projection specs passed with Metal API and shader validation enabled.
+
+Both arms of each fixed-seed 512px generation and the saved originals
+produced identical final latents and PNG files. Native denoise wall time
+fell on three of the four prompts, with a median paired reduction of 1.7%.
+Two 12-step runs alternated both kernels within one loaded process on the
+saved poster input. The new route was faster in all six four-step groups
+and cut median warm step wall time by 2.5%. Both mixed runs reproduced
+the saved latent. Image preparation and decoding varied across fresh
+processes. Keep the route opt-in and repeat the comparisons after
+compiler, device, checkpoint, or shape changes.
+
 ## Native prompt preparation
 
 The Crystal text encoder uses the BF16 snapshot's Qwen3-VL text weights

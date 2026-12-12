@@ -6,6 +6,21 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [LM-IDEOGRAM-NF4-CONTIGUOUS-FRAGMENTS-2026-12-12] Inkling operand staging in native Ideogram
+
+- The M2 Max opt-in stages NF4 operands as contiguous 8×8 fragments inside
+  the original K32 panel. F32 and BF16 projection outputs matched on real
+  weights. The 12-step generation produced identical PNGs and final
+  latents on all four pinned 512px prompts. Alternating routes in one
+  process cut warm step time by a median of 2.5% and preserved the saved
+  latent. Fresh-process denoise had a median reduction of 1.7%.
+- The K64 alternative was exact and 59% slower at 1144 tokens. A saved
+  1340-token reference edit matched its final latent under the new route.
+  Keep this opt-in scoped to the qualified device, weights, and geometry.
+  Clear `IDEOGRAM46_NF4_CONTIGUOUS_FRAGMENTS` to restore original staging.
+  Refresh after compiler, device, checkpoint, or shape changes.
+  [Ideogram evidence](docs/ideogram46-metal-frontier.md#contiguous-nf4-fragments-on-m2-max).
+
 ### [LM-IMAGE-DENOISE-EXACT-ATTENTION-2026-12-12] Exact attention staging on M2 Max
 
 - Four fixed 512px prompts produced byte-identical final latents and PNGs
