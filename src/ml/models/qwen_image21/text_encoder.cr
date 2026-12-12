@@ -240,7 +240,7 @@ module ML::QwenImage21
         head_dim: ML::GGUF::Qwen3VLTextWeights::HEAD_DIM,
         intermediate_dim: ML::GGUF::Qwen3VLTextWeights::INTERMEDIATE_SIZE,
         attention_arithmetic: ML::GGUF::Qwen3VLTextBlockConfig::AttentionArithmetic::SdpaF32,
-        projection_backend: ML::GGUF::Qwen3VLTextBlockConfig::ProjectionBackend::Accelerate,
+        projection_backend: ML::GGUF::Qwen3VLTextBlockConfig::ProjectionBackend.for_bf16_checkpoint,
       )
     end
 

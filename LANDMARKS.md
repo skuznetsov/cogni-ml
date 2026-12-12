@@ -40420,3 +40420,24 @@ Refresh after source/toolchain/device/model/workload changes.
   position IDs, or quantized projection routing. See
   [Image Studio](docs/qwen-image21-studio.md) and the
   [Ideogram frontier](docs/ideogram46-metal-frontier.md).
+
+## Native image text projection copies (2026-12-12)
+
+- `COGNI_IMAGE_TEXT_DIRECT_BF16=1` passes BF16-decoded checkpoint weights
+  directly to the existing Accelerate SGEMM in both image text encoders.
+  This removes 252 temporary projection copies per 36-layer encode.
+  Omitting the flag selects the existing rounding path.
+- On M2 Max, the first and repeated runs of the same prompt spent 9.69 s
+  and 1.65 s reading Qwen weights, and 14.75 s and 2.08 s reading Ideogram
+  weights. External SSD transfers dropped from about 8.0 GB to zero and
+  from 13.3 GB to 79 MB respectively. The repeated runs spent 5.56 s and
+  5.73 s on projection weight copies before the change.
+- Same-binary warm ABBA and BAAB controls reduced median encoder time from
+  13.49 s to 8.06 s for Qwen and from 19.34 s to 13.81 s for Ideogram.
+  All eight 512×512 generation replays matched their pinned conditioning,
+  latent, and PNG files with `cmp`. The wrong-prompt controls differed.
+  The 25 focused specs passed. Evidence is in the task artifact bundle
+  under `generation-quality/text-pass1/verification.json`.
+- Refresh the paired timings and byte comparisons after changes to the
+  checkpoint decoders, projection shapes or layout, or Accelerate. The
+  full timing also depends on the storage and file-cache state.

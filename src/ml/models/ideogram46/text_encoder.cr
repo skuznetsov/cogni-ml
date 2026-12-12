@@ -64,7 +64,7 @@ module ML::Ideogram46
         packed = Array(Float32).new(tokens.size * CHANNELS, 0_f32)
         config = BlockConfig.new(HIDDEN, 32, 8, 128, 12288,
           attention_arithmetic: BlockConfig::AttentionArithmetic::SdpaF32,
-          projection_backend: BlockConfig::ProjectionBackend::Accelerate)
+          projection_backend: BlockConfig::ProjectionBackend.for_bf16_checkpoint)
         tap = 0
         36.times do |layer|
           hidden = Block.forward(hidden, mask, block_weights(checkpoint, tensors, layer), config)

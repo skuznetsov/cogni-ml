@@ -27,6 +27,14 @@ module ML::GGUF
 
       # Opt in to Apple's row-major CBLAS SGEMM for diagnostic text sweeps.
       Accelerate
+
+      # Use only with projection arrays decoded directly from BF16 checkpoint
+      # bytes. Passing arbitrary Float32 weights here changes the arithmetic.
+      AccelerateDecodedBf16
+
+      def self.for_bf16_checkpoint : self
+        ENV["COGNI_IMAGE_TEXT_DIRECT_BF16"]? == "1" ? AccelerateDecodedBf16 : Accelerate
+      end
     end
 
     enum QKVProjectionBackend
@@ -77,8 +85,8 @@ module ML::GGUF
 
   # Explicit single-block weights, with projection matrices row-major [out,in].
   # The arrays are owned by the caller and are expected to contain values
-  # decoded from BF16 (the forward path quantizes each consumed value to BF16
-  # again so synthetic Float32 inputs follow the same arithmetic contract).
+  # decoded from BF16. Backends round synthetic Float32 weights to BF16
+  # unless the caller explicitly selects the decoded checkpoint path.
   class Qwen3VLTextBlockWeights
     getter input_layernorm : Array(Float32)
     getter q_proj : Array(Float32)
@@ -357,9 +365,9 @@ module ML::GGUF
       case backend
       when .scalar?
         linear_scalar(input, rows, input_dim, output_dim, weight)
-      when .accelerate?
+      when .accelerate?, .accelerate_decoded_bf16?
         {% if flag?(:darwin) %}
-          linear_accelerate(input, rows, input_dim, output_dim, weight)
+          linear_accelerate(input, rows, input_dim, output_dim, weight, backend.accelerate_decoded_bf16?)
         {% else %}
           raise ArgumentError.new("Accelerate projection backend requires macOS")
         {% end %}
@@ -388,11 +396,9 @@ module ML::GGUF
     end
 
     private def self.linear_accelerate(input : Array(Float32), rows : Int32, input_dim : Int32,
-                                       output_dim : Int32, weight : Array(Float32)) : Array(Float32)
-      # The official loader already exposes BF16-decoded values, but preserve
-      # the projection contract for synthetic callers too by rounding weights
-      # before SGEMM. Inputs are BF16 module values at every call site.
-      bf16_weight = Array(Float32).new(weight.size) { |index| bf16(weight[index]) }
+                                       output_dim : Int32, weight : Array(Float32),
+                                       decoded_bf16 : Bool) : Array(Float32)
+      bf16_weight = decoded_bf16 ? weight : Array(Float32).new(weight.size) { |index| bf16(weight[index]) }
       output = Array(Float32).new(rows * output_dim, 0.0_f32)
 
       # Row-major A=[rows,input_dim], B=[output_dim,input_dim], so B is
