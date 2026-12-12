@@ -5109,6 +5109,40 @@ real-weight block-0 Q projection with 1065 rows. The latter matched all output
 bits but took 31.61 ms versus 26.33 ms for `4×4`. Repeat the paired measurements
 when the device, Metal compiler, weight package, or sequence shape changes.
 
+### Static Q8 register slots on M2 Max (2026-12-12)
+
+Set `QWEN_IMAGE21_Q8_REGISTER4=1` and `QWEN_IMAGE21_Q8_STATIC_SLOTS=1` to use
+four compile-time variants for the live rows in the existing 4×4 register
+tile. The route is limited to 4096×4096 Q8_0 projections with at least 256
+input rows. The dispatch geometry, GGUF weight bytes, Q8 block order, and
+SIMD lane reduction stay the same. Each lane decodes its weights in the
+kernel. Clear `QWEN_IMAGE21_Q8_STATIC_SLOTS` to restore the previous route.
+
+This adapts the static slot count from Qwen4 (`65638f07`). On the real
+block-0 Q weights with synthetic activations, GPU time for the projection
+fell by 20.7–21.7% with exact outputs over 1024, 1144, 1065, 1066, and 1067
+rows. The last three cover all partial-tile sizes. Both vectorized loads
+with lane reassignment and a separate aligned weight layout preserved the
+bits but raised GPU time. The existing packed layout remained the better
+input for static slots.
+
+In a 36-step run on the fixed typography prompt, the old and new routes
+alternated in four-step groups within the same loaded process. The new
+route had lower GPU times in all eight groups. The median reduction was
+6.5% after excluding the first group, and the mixed run matched the saved
+final latent byte for byte. Two-step edit comparisons with a saved
+single-reference sweater input matched both step latents under both
+routes and reduced summed GPU time by 6.9%.
+
+The normal native pipeline replayed each of the four pinned 512px prompts
+with both routes at 36 Euler steps. Both arms and the saved originals
+matched under `cmp` for every PNG and final latent. Paired native denoise
+wall time fell in all four cases, with a median reduction of 7.7%. Summed
+GPU command time fell by a paired median of 7.8%. Text encoder, VAE
+loading, and first-step host latency varied across fresh processes. Keep
+the specialization opt-in and re-run the comparisons after checkpoint,
+compiler, device, or projection shape changes.
+
 ### SIMD-local recurrence: implemented, opt-in, not speed-promoted
 
 The experiment removes the two *per-key* threadgroup barriers used

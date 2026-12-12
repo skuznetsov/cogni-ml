@@ -6,6 +6,21 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [LM-QWEN-IMAGE21-Q8-STATIC-SLOTS-2026-12-12] Qwen4 register slots in native Qwen Image
+
+- The M2 Max opt-in specializes the live token rows of the existing 4×4
+  Q8_0 tile. It keeps the original packed buffers, block order, and SIMD
+  reduction. The 36-step replay reproduced the pinned PNG and final latent
+  bytes for all four 512px prompts. Fresh-process native denoise fell by
+  a paired median of 7.7%. Within one loaded process, alternation reduced
+  warm GPU command time by 6.5% and reproduced the saved latent.
+- The alternative packed vector load and aligned weight layout were both
+  exact and slower on real Q weights. All three partial-tile sizes passed
+  with static slots, and a saved reference edit matched two step latents.
+  Clear `QWEN_IMAGE21_Q8_STATIC_SLOTS` to use the original 4×4 route.
+  Refresh after compiler, device, GGUF, or geometry changes.
+  [Qwen Image evidence](docs/qwen-image21-gguf-frontier.md#static-q8-register-slots-on-m2-max-2026-12-12).
+
 ### [LM-IDEOGRAM-NF4-CONTIGUOUS-FRAGMENTS-2026-12-12] Inkling operand staging in native Ideogram
 
 - The M2 Max opt-in stages NF4 operands as contiguous 8×8 fragments inside

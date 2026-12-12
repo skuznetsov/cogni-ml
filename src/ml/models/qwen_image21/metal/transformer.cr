@@ -266,7 +266,9 @@ module ML::GGUF
         false
       end
     {% else %}
-      SOURCE = QWEN_IMAGE21_METAL_SOURCE
+      SOURCE                  = QWEN_IMAGE21_METAL_SOURCE
+      REGISTER4_KERNEL        = "qi21_q8_0_register_reuse4x4_matmul"
+      STATIC_REGISTER4_KERNEL = "qi21_q8_0_register_reuse4x4_static_matmul"
 
       def self.encode_matmul_to_buffer(
         encoder : ML::Metal::ComputeEncoder, weight : QuantWeight,
@@ -282,7 +284,7 @@ module ML::GGUF
         if name == "qi21_q8_0_register_reuse_matmul" && device_name == "Apple M2 Max" &&
            batch >= 256 && weight.in_dim == 4096 && weight.out_dim == 4096 &&
            ENV["QWEN_IMAGE21_Q8_REGISTER4"]? == "1"
-          name = "qi21_q8_0_register_reuse4x4_matmul"
+          name = ENV["QWEN_IMAGE21_Q8_STATIC_SLOTS"]? == "1" ? STATIC_REGISTER4_KERNEL : REGISTER4_KERNEL
         end
         weight_buffer, weight_offset = Qwen35Metal.weight_buffer_slot(weight)
         encoder.set_pipeline(pipeline(name))
@@ -292,7 +294,7 @@ module ML::GGUF
         encoder.set_value(weight.in_dim.to_u32, 3)
         encoder.set_value(weight.out_dim.to_u32, 4)
         encoder.set_value(batch.to_u32, 5)
-        if name == "qi21_q8_0_register_reuse4x4_matmul"
+        if name == REGISTER4_KERNEL || name == STATIC_REGISTER4_KERNEL
           encoder.dispatch_threadgroups({weight.out_dim // 16, (batch + 3) // 4, 1}, {128, 1, 1})
         elsif name == "qi21_q8_0_register_reuse_matmul"
           encoder.dispatch_threadgroups({(weight.out_dim + 7) // 8, (batch + 7) // 8, 1}, {128, 1, 1})
@@ -304,7 +306,8 @@ module ML::GGUF
 
       private def self.pipeline(name : String) : ML::Metal::ComputePipeline
         ML::Metal::PipelineCache.get(name) do
-          ML::Metal::ComputePipeline.new(name, SOURCE)
+          source = name == STATIC_REGISTER4_KERNEL ? "#define QI21_Q8_STATIC_SLOTS 1\n" + SOURCE : SOURCE
+          ML::Metal::ComputePipeline.new(name, source)
         end
       end
     {% end %}
