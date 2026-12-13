@@ -28,6 +28,9 @@ module ML::Video
     @io : File
     @initial_info : File::Info
     @closed = false
+    {% if flag?(:darwin) && flag?(:aarch64) %}
+      @retained_mapping : ReadMapping?
+    {% end %}
 
     def initialize(@path : String, *, expected_info : File::Info? = nil, @allow_packed : Bool = false)
       @io = File.open(path, "rb")
@@ -49,6 +52,10 @@ module ML::Video
     def close : Nil
       return if @closed
       @closed = true
+      {% if flag?(:darwin) && flag?(:aarch64) %}
+        @retained_mapping.try(&.close)
+        @retained_mapping = nil
+      {% end %}
       @io.close
     end
 
@@ -96,6 +103,12 @@ module ML::Video
         address = LibC.mmap(Pointer(Void).null, length.to_u64,
           LibC::PROT_READ, LibC::MAP_PRIVATE, @io.fd, 0_i64)
         ReadMapping.new(self, address, length, page) unless address == LibC::MAP_FAILED
+      end
+
+      # The checkpoint owns this mapping until close. Callers must finish
+      # every device borrow before returning control to the checkpoint owner.
+      def retained_read_mapping : ReadMapping?
+        @retained_mapping ||= map_readonly
       end
 
       class ReadMapping

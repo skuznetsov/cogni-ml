@@ -10,6 +10,12 @@ if [[ $# == 1 && $1 == --help ]]; then
   usage
   exit 0
 fi
+prepared=0
+if [[ ${1-} == --prepared-conditioning ]]; then
+  prepared=1
+  shift
+fi
+
 mask=
 window=full
 if [[ ${1-} == --edit ]]; then
@@ -78,15 +84,19 @@ for binary in "$prepare" "$denoise" "$decode"; do
   fi
 done
 
-mkdir -- "$output"
 prepare_args=("$bf16_model" "$output/conditioning" "$width" "$height" "$seed" "$prompt")
 decode_args=("$bf16_model" "$output/latents/latent.f32" "$output/image.png")
 if [[ -n $mask ]]; then
   prepare_args+=(--edit "$source_image" "$mask" "$window")
   decode_args+=(--edit-mask "$output/conditioning")
 fi
-printf '%s\n' 'studio_stage=conditioning'
-"$prepare" "${prepare_args[@]}"
+if [[ $prepared == 1 ]]; then
+  [[ -z $mask && -f $output/conditioning/input.safetensors ]] || exit 2
+else
+  mkdir -- "$output"
+  printf '%s\n' 'studio_stage=conditioning'
+  "$prepare" "${prepare_args[@]}"
+fi
 printf '%s\n' 'studio_stage=denoising'
 "$denoise" "$packed_model" "$output/conditioning/input.safetensors" "$output/latents" "$width" "$height"
 printf '%s\n' 'studio_stage=decoding'

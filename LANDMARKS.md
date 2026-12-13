@@ -41137,3 +41137,35 @@ Refresh after source/toolchain/device/model/workload changes.
   Recheck parity and buffer lifetime on checkpoint layout, compiler, or
   Metal runtime changes. Recheck timings on comparable storage, filesystem
   cache state, and host load.
+
+## Studio resident Qwen3VL weight mappings (2026-12-13)
+
+- `COGNI_IMAGE_STUDIO_RESIDENT_CONDITIONING=1` lets one private generation
+  worker retain the active model's tokenizer, checkpoint descriptors, and
+  read-only CPU mappings. Each request drains its Metal views and releases
+  the lease. The first accepted job for the other model, including an
+  edit, synchronously reaps the worker. The Store serializes jobs. Editing
+  uses its one-shot conditioning path. A failed worker or checkpoint path
+  identity change falls back to one-shot conditioning.
+- Counterbalanced four-prompt replay on M2 Max with 252 mapped views and
+  zero staging copies in both arms measured a median repeat of
+  3.842→2.347 s (Qwen) and 3.413→2.168 s (Ideogram). Median peak physical
+  footprint over a two-request encoder process was 195→211 MB and
+  240→234 MB respectively. All 32 bundles matched by direct comparison.
+  Fresh-process medians were 3.979→3.882 s and 3.545→3.638 s with the OS
+  file cache left in its ordinary state.
+- The actual Studio backend alternated models three times over eight
+  512×512 generations. Qwen used 36 Fast MMA steps and Ideogram used 12
+  ordered NF4 steps. All eight bundles and PNGs matched byte for byte,
+  and final latent hashes matched. Idle `vmmap` showed 17.53 GB and
+  16.29 GB of virtual file mappings with about 150 MiB physical footprint.
+  The prior worker had exited at each switch, and all four workers had
+  exited at shutdown. The pinned Qwen decoder in that panel uses the
+  one-shot fallback. A separate Studio replay used the verified latents
+  and the resident VAE, preserved the same VAE PID across both switches,
+  and matched all four conditioning bundles and PNGs.
+- Evidence: `generation-quality/text-metal-studio-mmap/verification.json`.
+  Refresh lifecycle evidence if the single-job invariant or ownership
+  changes. Refresh parity when checkpoint layout, Metal runtime, or
+  compiler changes. Compare timings with similar filesystem cache state
+  and host load.

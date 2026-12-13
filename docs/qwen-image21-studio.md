@@ -31,9 +31,18 @@ QWEN_IMAGE21_ATTENTION_TILE=1 QWEN_IMAGE21_ATTENTION_BF16_STAGES=0 \
 ```
 
 Open <http://127.0.0.1:8721>. Stop the server with Ctrl-C. The two
-models share one serial job slot. The native conditioning and denoising
-stages release their checkpoints on exit. The outer resource guard
-covers the entire Studio process tree.
+models share one serial job slot. The one-shot native stages release their
+checkpoints on exit. The outer resource guard covers the Studio process tree.
+
+Set `COGNI_IMAGE_STUDIO_RESIDENT_CONDITIONING=1` to keep a native text
+worker between generation jobs for the active model. When the existing
+M2 Max BF16 Metal projection path is active, the worker also keeps the
+read-only Qwen3VL shard mappings. Each request releases its Metal views
+and lease before denoising starts. The first accepted job for another
+model reaps the old text worker before running either generation or
+editing. Editing uses its one-shot conditioning path. A changed
+checkpoint or failed worker falls back to one-shot conditioning for the
+job.
 
 Qwen loads the VAE lazily at the first decode. The worker releases its
 Metal lease between requests and keeps its decoder weights across model

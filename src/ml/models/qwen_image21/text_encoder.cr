@@ -59,7 +59,7 @@ module ML::QwenImage21
     @weights : ML::GGUF::Qwen3VLTextWeights
     @closed : Bool
 
-    def initialize(model_dir : String)
+    def initialize(model_dir : String, *, @retain_weight_mappings : Bool = false)
       @model_dir = File.realpath(model_dir)
       raise ArgumentError.new("Qwen-Image 2.1 model path is not a directory") unless Dir.exists?(@model_dir)
       validate_model_index!
@@ -101,7 +101,7 @@ module ML::QwenImage21
       attention_mask = Array(Bool).new(token_count, true)
       hidden = @weights.embedding_rows_f32(input.raw_token_ids)
       config = text_block_config
-      metal_projections = ML::GGUF::Qwen3VLTextMetalProjections.for_rows(token_count)
+      metal_projections = ML::GGUF::Qwen3VLTextMetalProjections.for_rows(token_count, retain_weight_mappings: @retain_weight_mappings)
 
       begin
         0.upto(ML::GGUF::Qwen3VLTextWeights::NUM_LAYERS - 1) do |layer|

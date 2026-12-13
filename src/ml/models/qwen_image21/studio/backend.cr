@@ -3,6 +3,7 @@ require "file_utils"
 require "../../../core/png_decode"
 require "./hair_matte"
 require "./resident_vae"
+require "./resident_conditioning"
 
 module ML::QwenImage21::Studio
   record JobInput,
@@ -41,6 +42,7 @@ module ML::QwenImage21::Studio
     @process_mutex : Mutex
     @process : Process?
     @resident_vae : ResidentVae?
+    @resident_conditioning : ResidentConditioning?
     @timing : Bool
     @closed : Bool
 
@@ -52,6 +54,9 @@ module ML::QwenImage21::Studio
       @qwen_bin_dir = expand_repo_path(ENV["QWEN_IMAGE21_BIN_DIR"]? || File.join(@repo_root, "build"))
       unless ENV["QWEN_IMAGE21_STUDIO_RESIDENT_VAE"]? == "0"
         @resident_vae = ResidentVae.new(qwen_decoder, @model_dir, @repo_root)
+      end
+      if ENV["COGNI_IMAGE_STUDIO_RESIDENT_CONDITIONING"]? == "1"
+        @resident_conditioning = ResidentConditioning.new(@repo_root)
       end
       @timing = ENV["QWEN_IMAGE21_STUDIO_TIMING"]? == "1"
       @ideogram_bin_dir = expand_repo_path(ENV["IDEOGRAM46_BIN_DIR"]? || File.join(@repo_root, "build"))
@@ -162,6 +167,7 @@ module ML::QwenImage21::Studio
     def run(input : JobInput, output_dir : String, &progress : String, Int32? -> Nil) : JobOutput
       token = input.token
       ensure_available!(token.model, token.operation)
+      @resident_conditioning.try(&.switch_to(token.model))
       FileUtils.mkdir_p(File.dirname(output_dir))
       args = case token.model
              when QWEN_MODEL     then qwen_args(input, output_dir)
@@ -172,7 +178,6 @@ module ML::QwenImage21::Studio
       raise ArgumentError.new("native image launcher is unavailable") unless File::Info.executable?(launcher)
 
       resident = @resident_vae if token.model == QWEN_MODEL
-      args.unshift("--latents-only") if resident
       log_path = File.join(File.dirname(output_dir), "#{token.job_id}.log")
       progress_stage = nil.as(String?)
       progress_step = nil.as(Int32?)
@@ -183,6 +188,8 @@ module ML::QwenImage21::Studio
       end
       image = File.join(output_dir, "image.png")
       status = File.open(log_path, "w") do |log|
+        args.unshift("--prepared-conditioning") if prepare_resident_conditioning(input, output_dir, log)
+        args.unshift("--latents-only") if resident
         result = run_process(launcher, args, log, log_path, input, &on_progress)
         if result.success? && resident
           log.puts "studio_stage=decoding"
@@ -255,7 +262,42 @@ module ML::QwenImage21::Studio
           end
         end
       end
+      @resident_conditioning.try(&.close)
       @resident_vae.try(&.close)
+    end
+
+    private def prepare_resident_conditioning(input : JobInput, output_dir : String, log : IO) : Bool
+      worker = @resident_conditioning
+      return false unless worker && input.token.operation == "generate"
+
+      model = input.token.model
+      if model == QWEN_MODEL
+        executable = File.join(@qwen_bin_dir, "qwen_image21_prepare_native_conditioning")
+        model_dir = @model_dir
+      else
+        # Custom launchers own their conditioning interface.
+        return false unless @ideogram_launcher == DEFAULT_IDEOGRAM_LAUNCHER
+        executable = File.join(@ideogram_bin_dir, "ideogram46-prepare-native-input")
+        model_dir = @ideogram_bf16.not_nil!
+      end
+
+      Dir.mkdir(output_dir)
+      request = ConditioningWorkerProtocol::Request.new(File.join(output_dir, "conditioning"),
+        input.width.not_nil!, input.height.not_nil!, input.seed, input.prompt)
+      started = Time.instant
+      begin
+        log.puts "studio_stage=conditioning"
+        pid = worker.prepare(model, executable, model_dir, request, log)
+        log.puts "conditioning_worker_pid=#{pid} conditioning_request_ms=#{(Time.instant - started).total_milliseconds.round(3)}"
+        log.flush
+        true
+      rescue ex : IO::Error | File::Error
+        # Only this job's newly reserved directory can contain partial output.
+        FileUtils.rm_rf(output_dir)
+        log.puts "conditioning_worker_fallback=true"
+        log.flush
+        false
+      end
     end
 
     private def qwen_decoder : String
@@ -278,7 +320,7 @@ module ML::QwenImage21::Studio
       File.each_line(log_path) do |line|
         if match = line.match(/\Astudio_stage=(conditioning|denoising|decoding)\z/)
           stage = match[1]
-        elsif line.matches?(/\A(?:timing (?:[a-z_]+_ms=[\d.]+ ?)+|(?:load|text|denoise|decode)_seconds=[\d.]+|vae_worker_pid=\d+ vae_cache_hit=(?:true|false) (?:[a-z_]+=[\d.]+ ?)+)\z/)
+        elsif line.matches?(/\A(?:timing (?:[a-z_]+_ms=[\d.]+ ?)+|(?:load|text|denoise|decode)_seconds=[\d.]+|conditioning_worker_pid=\d+ conditioning_request_ms=[\d.]+|conditioning_worker_fallback=true|text_metal_weights (?:[a-z_]+=\d+ ?)+|vae_worker_pid=\d+ vae_cache_hit=(?:true|false) (?:[a-z_]+=[\d.]+ ?)+)\z/)
           STDERR.puts "studio_native_timing job=#{token.job_id} model=#{token.model} stage=#{stage} #{line}"
         end
       end

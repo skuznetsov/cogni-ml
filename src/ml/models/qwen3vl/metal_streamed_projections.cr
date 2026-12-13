@@ -75,7 +75,7 @@ module ML::GGUF
       @weight_mappings = {} of Checkpoint => Checkpoint::ReadMapping?
     {% end %}
 
-    def self.for_rows(rows : Int32) : self?
+    def self.for_rows(rows : Int32, *, retain_weight_mappings : Bool = false) : self?
       return unless rows.in?(MIN_ROWS..MAX_ROWS)
       down = ENV[DOWN_ENV]? == "1"
       gate_up = ENV[GATE_UP_ENV]? == "1"
@@ -84,12 +84,14 @@ module ML::GGUF
       return unless down || gate_up || attention || gqa
       {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
         if ML::Metal::Device.init! && ML::Metal::Device.instance.name == "Apple M2 Max"
-          new(down_enabled: down, gate_up_enabled: gate_up, attention_enabled: attention, gqa_enabled: gqa)
+          new(down_enabled: down, gate_up_enabled: gate_up, attention_enabled: attention,
+            gqa_enabled: gqa, retain_weight_mappings: retain_weight_mappings)
         end
       {% end %}
     end
 
-    private def initialize(*, @down_enabled : Bool, @gate_up_enabled : Bool, @attention_enabled : Bool, @gqa_enabled : Bool)
+    private def initialize(*, @down_enabled : Bool, @gate_up_enabled : Bool, @attention_enabled : Bool, @gqa_enabled : Bool,
+                           @retain_weight_mappings : Bool)
       {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
         @closed = false
         begin
@@ -337,7 +339,7 @@ module ML::GGUF
       private def encode_mapped_weight(checkpoint : Checkpoint, info : Tensor, size : Int64,
                                        encode_weight : Proc(View, Nil)) : Bool
         mapping = @weight_mappings.fetch(checkpoint) do
-          @weight_mappings[checkpoint] = checkpoint.map_readonly
+          @weight_mappings[checkpoint] = @retain_weight_mappings ? checkpoint.retained_read_mapping : checkpoint.map_readonly
         end
         return false unless mapping
 
@@ -429,7 +431,9 @@ module ML::GGUF
       end
       @weight_buffer = nil
       {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
-        @weight_mappings.each_value { |mapping| mapping.try(&.close) }
+        unless @retain_weight_mappings
+          @weight_mappings.each_value { |mapping| mapping.try(&.close) }
+        end
         @weight_mappings.clear
       {% end %}
       begin

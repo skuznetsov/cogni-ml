@@ -23,6 +23,12 @@ if [[ ${1-} == --latents-only ]]; then
   shift
 fi
 
+prepared=0
+if [[ ${1-} == --prepared-conditioning ]]; then
+  prepared=1
+  shift
+fi
+
 mask_png=
 context_window=
 if [[ $# -ge 2 && $1 == --edit && $2 == --mask ]]; then
@@ -87,7 +93,6 @@ for binary in "$prepare" "$denoise" "$decode"; do
   fi
 done
 
-mkdir -- "$output_dir"
 decode_args=("$model_dir" "$output_dir/latents/qwen_image21_latents.json" "$output_dir/image.png")
 if [[ -n $mask_png ]]; then
   prepare_args+=("$mask_png")
@@ -96,8 +101,15 @@ if [[ -n $mask_png ]]; then
   fi
   decode_args+=(--edit-mask "$output_dir/conditioning")
 fi
-printf '%s\n' 'studio_stage=conditioning'
-"$prepare" "$model_dir" "$output_dir/conditioning" "${prepare_args[@]}"
+if [[ $prepared == 1 ]]; then
+  [[ $prepare_stage == qwen_image21_prepare_native_conditioning &&
+     -f $output_dir/conditioning/qwen_image21_conditioning.json &&
+     -f $output_dir/conditioning/qwen_image21_conditioning.bin ]] || exit 2
+else
+  mkdir -- "$output_dir"
+  printf '%s\n' 'studio_stage=conditioning'
+  "$prepare" "$model_dir" "$output_dir/conditioning" "${prepare_args[@]}"
+fi
 printf '%s\n' 'studio_stage=denoising'
 denoise_args=("$gguf" "$output_dir/conditioning/qwen_image21_conditioning.json" "$output_dir/latents" "$steps")
 if [[ $latents_only == 1 ]]; then

@@ -1,27 +1,23 @@
 #!/usr/bin/env crystal
 
 require "../src/ml/models/qwen_image21/native_conditioning"
+require "../src/ml/models/qwen_image21/conditioning_worker_protocol"
 
 alias NativeConditioning = ML::QwenImage21::NativeConditioning
 
-unless (6..7).includes?(ARGV.size)
-  abort "usage: crystal run scripts/qwen_image21_prepare_native_conditioning.cr -- MODEL_DIR OUTPUT_DIR WIDTH HEIGHT SEED PROMPT [REFERENCE_CONDITIONING_JSON]"
+alias TextEncoder = ML::QwenImage21::TextEncoder
+alias Worker = ML::QwenImage21::ConditioningWorkerProtocol
+
+private def validate(width : Int32, height : Int32, prompt : String) : Nil
+  raise ArgumentError.new("prompt must not be empty") if prompt.empty?
+  unless {width, height}.all? { |side| side > 0 && side <= NativeConditioning::MAX_IMAGE_SIDE && side % 32 == 0 }
+    raise ArgumentError.new("image width and height must be positive multiples of 32 and at most #{NativeConditioning::MAX_IMAGE_SIDE} pixels")
+  end
 end
 
-model_dir, output_dir, width_arg, height_arg, seed_arg, prompt = ARGV[0, 6]
-abort "prompt must not be empty" if prompt.empty?
-width = NativeConditioning.parse_positive_int(width_arg, "width")
-height = NativeConditioning.parse_positive_int(height_arg, "height")
-seed = NativeConditioning.parse_seed(seed_arg)
-unless width <= NativeConditioning::MAX_IMAGE_SIDE && height <= NativeConditioning::MAX_IMAGE_SIDE && width % 32 == 0 && height % 32 == 0
-  abort "image width and height must be multiples of 32 and at most #{NativeConditioning::MAX_IMAGE_SIDE} pixels"
-end
-target_tokens = (height // 16) * (width // 16)
-abort "target image must use complete four-token VLM slots" unless target_tokens % 4 == 0
-
-started = Time.instant
-encoder = ML::QwenImage21::TextEncoder.new(model_dir)
-begin
+private def prepare(encoder : TextEncoder, output_dir : String, width : Int32, height : Int32,
+                    seed : Int64, prompt : String, reference_path : String?, model_load_ms : Float64)
+  target_tokens = (height // 16) * (width // 16)
   model_loaded = Time.instant
   prompt_input = ML::QwenImage21::TextEncoder.prepare_prompt(prompt, encoder.tokenizer)
   tokenized_at = Time.instant
@@ -37,7 +33,6 @@ begin
   hidden = encoder.encode(prompt_input, progress: ENV["QWEN_IMAGE21_TEXT_PROGRESS"]? == "1")
   text_done = Time.instant
 
-  reference_path = ARGV[6]?
   latents : Array(Float32)
   noise_source_dtype : String
   noise_generator_algorithm : String
@@ -72,10 +67,43 @@ begin
   )
   write_done = Time.instant
   puts "conditioning=#{manifest_path}"
-  puts "timing model_load_ms=#{(model_loaded - started).total_milliseconds.round(3)} " \
+  puts "timing model_load_ms=#{model_load_ms.round(3)} " \
        "tokenizer_ms=#{(tokenized_at - model_loaded).total_milliseconds.round(3)} " \
        "text_encoder_ms=#{(text_done - text_started).total_milliseconds.round(3)} " \
        "bundle_write_ms=#{(write_done - write_started).total_milliseconds.round(3)}"
-ensure
-  encoder.close
+end
+
+if ARGV.size == 2 && ARGV[0] == "--studio-worker"
+  model_dir = ARGV[1]
+  snapshot = Worker::CheckpointSnapshot.new(
+    %w[model_index.json processor/tokenizer.json text_encoder/config.json text_encoder/model.safetensors.index.json]
+      .map { |path| File.join(model_dir, path) } + Dir.glob(File.join(model_dir, "text_encoder", "*.safetensors")))
+  started = Time.instant
+  encoder = TextEncoder.new(model_dir, retain_weight_mappings: true)
+  load_ms = (Time.instant - started).total_milliseconds
+  begin
+    Worker.serve(snapshot) do |request|
+      validate(request.width, request.height, request.prompt)
+      prepare(encoder, request.output_dir, request.width, request.height, request.seed, request.prompt, nil, load_ms)
+      load_ms = 0.0
+    end
+  ensure
+    encoder.close
+  end
+else
+  unless (6..7).includes?(ARGV.size)
+    abort "usage: crystal run scripts/qwen_image21_prepare_native_conditioning.cr -- MODEL_DIR OUTPUT_DIR WIDTH HEIGHT SEED PROMPT [REFERENCE_CONDITIONING_JSON]"
+  end
+  model_dir, output_dir, width_arg, height_arg, seed_arg, prompt = ARGV[0, 6]
+  width = NativeConditioning.parse_positive_int(width_arg, "width")
+  height = NativeConditioning.parse_positive_int(height_arg, "height")
+  seed = NativeConditioning.parse_seed(seed_arg)
+  validate(width, height, prompt)
+  started = Time.instant
+  encoder = TextEncoder.new(model_dir)
+  begin
+    prepare(encoder, output_dir, width, height, seed, prompt, ARGV[6]?, (Time.instant - started).total_milliseconds)
+  ensure
+    encoder.close
+  end
 end

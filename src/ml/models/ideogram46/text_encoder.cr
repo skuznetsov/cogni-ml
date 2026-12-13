@@ -26,6 +26,8 @@ module ML::Ideogram46
     private alias BlockWeights = ML::GGUF::Qwen3VLTextBlockWeights
     private alias MetalProjections = ML::GGUF::Qwen3VLTextMetalProjections
     @tokenizer : ML::GGUF::Qwen35Tokenizer
+    @retained_checkpoint : Checkpoint?
+    @closed = false
     getter streamed_attention_projection_count : Int32 = 0
     getter streamed_gqa_count : Int32 = 0
     getter streamed_gqa_fallback_rows : Int32 = 0
@@ -33,7 +35,7 @@ module ML::Ideogram46
     getter streamed_down_projection_count : Int32 = 0
     getter streamed_gate_up_projection_count : Int32 = 0
 
-    def initialize(model_dir : String)
+    def initialize(model_dir : String, *, @retain_weight_mappings : Bool = false)
       encoder_dir = File.join(model_dir, "text_encoder")
       config = File.read(File.join(encoder_dir, "config.json"))
       unless Digest::SHA256.hexdigest(config) == CONFIG_SHA
@@ -62,8 +64,13 @@ module ML::Ideogram46
       {% unless flag?(:darwin) %}
         raise "Ideogram native text encoding requires Apple Accelerate"
       {% end %}
+      raise ArgumentError.new("Ideogram text encoder is closed") if @closed
       snapshot = File.info(@weights_path)
-      checkpoint = Checkpoint.new(@weights_path, expected_info: snapshot)
+      checkpoint = if @retain_weight_mappings && text_only_generation
+                     @retained_checkpoint ||= Checkpoint.new(@weights_path, expected_info: snapshot)
+                   else
+                     Checkpoint.new(@weights_path, expected_info: snapshot)
+                   end
       @streamed_attention_projection_count = 0
       @streamed_gqa_count = 0
       @streamed_gqa_fallback_rows = 0
@@ -80,7 +87,7 @@ module ML::Ideogram46
         config = BlockConfig.new(HIDDEN, 32, 8, 128, 12288,
           attention_arithmetic: BlockConfig::AttentionArithmetic::SdpaF32,
           projection_backend: BlockConfig::ProjectionBackend.for_bf16_checkpoint)
-        metal_projections = MetalProjections.for_rows(tokens.size.to_i32) if text_only_generation
+        metal_projections = MetalProjections.for_rows(tokens.size.to_i32, retain_weight_mappings: @retain_weight_mappings) if text_only_generation
         tap = 0
         36.times do |layer|
           prefix = "language_model.layers.#{layer}."
@@ -131,9 +138,15 @@ module ML::Ideogram46
         begin
           metal_projections.try(&.close)
         ensure
-          checkpoint.close
+          checkpoint.close unless checkpoint == @retained_checkpoint
         end
       end
+    end
+
+    def close : Nil
+      @closed = true
+      @retained_checkpoint.try(&.close)
+      @retained_checkpoint = nil
     end
 
     private def load_tokenizer(path : String) : ML::GGUF::Qwen35Tokenizer
