@@ -143,6 +143,7 @@ module ML::GGUF
       position_ids : Array(Tuple(Int32, Int32, Int32))? = nil,
       visual_token_mask : Array(Bool)? = nil,
       deepstack_visual_embeds : Array(Float32)? = nil,
+      streamed_down_projection : Proc(Array(Float32), Int32, Array(Float32))? = nil,
     ) : Array(Float32)
       hidden_dim = config.hidden_dim
       unless hidden_states.size > 0 && hidden_states.size.divisible_by?(hidden_dim)
@@ -152,7 +153,7 @@ module ML::GGUF
       unless attention_mask.size == token_count
         raise ArgumentError.new("attention_mask size mismatch")
       end
-      validate_weights!(weights, config)
+      validate_weights!(weights, config, validate_down_projection: streamed_down_projection.nil?)
 
       # The text encoder's hidden states, linear outputs, RMSNorm outputs, and
       # residuals are BF16 module values. Decode-to-F32 inputs are rounded here.
@@ -221,10 +222,17 @@ module ML::GGUF
         silu = silu_bf16(gate[index])
         activated[index] = bf16(silu * up[index])
       end
-      mlp_branch = linear(
-        activated, token_count, config.intermediate_dim, hidden_dim, weights.down_proj,
-        config.projection_backend,
-      )
+      mlp_branch = if down_projection = streamed_down_projection
+                     down_projection.call(activated, token_count)
+                   else
+                     linear(
+                       activated, token_count, config.intermediate_dim, hidden_dim, weights.down_proj,
+                       config.projection_backend,
+                     )
+                   end
+      unless mlp_branch.size == token_count * hidden_dim
+        raise ArgumentError.new("down_proj output shape mismatch")
+      end
       trace_boundary(trace, "layers.0.mlp.down_proj", mlp_branch)
       output = residual_add(residual, mlp_branch)
       if visual_features = deepstack_visual_embeds
@@ -318,7 +326,8 @@ module ML::GGUF
     end
 
     private def self.validate_weights!(weights : Qwen3VLTextBlockWeights,
-                                       config : Qwen3VLTextBlockConfig) : Nil
+                                       config : Qwen3VLTextBlockConfig,
+                                       *, validate_down_projection : Bool = true) : Nil
       hidden_dim = config.hidden_dim
       query_dim = config.heads * config.head_dim
       kv_dim = config.kv_heads * config.head_dim
@@ -333,7 +342,9 @@ module ML::GGUF
       validate_vector!(weights.post_attention_layernorm, hidden_dim, "post_attention_layernorm")
       validate_matrix!(weights.gate_proj, intermediate_dim, hidden_dim, "gate_proj")
       validate_matrix!(weights.up_proj, intermediate_dim, hidden_dim, "up_proj")
-      validate_matrix!(weights.down_proj, hidden_dim, intermediate_dim, "down_proj")
+      if validate_down_projection
+        validate_matrix!(weights.down_proj, hidden_dim, intermediate_dim, "down_proj")
+      end
     end
 
     private def self.validate_vector!(weight : Array(Float32), length : Int32, name : String) : Nil
@@ -347,6 +358,12 @@ module ML::GGUF
 
     private def self.quantize_bf16(values : Array(Float32)) : Array(Float32)
       values.map { |value| bf16(value) }
+    end
+
+    # Shared IEEE-754 round-to-nearest, ties-to-even boundary used by the
+    # streamed Metal projection after its FP32 accumulation.
+    def self.round_bf16(value : Float32) : Float32
+      bf16(value)
     end
 
     # IEEE-754 round-to-nearest, ties-to-even conversion, returned as Float32

@@ -2,6 +2,7 @@ require "digest/sha256"
 require "json"
 require "../qwen35/tokenizer"
 require "../qwen3vl/block"
+require "../qwen3vl/metal_streamed_down_projection"
 require "../../video/checkpoint"
 
 module ML::Ideogram46
@@ -23,7 +24,9 @@ module ML::Ideogram46
     private alias Block = ML::GGUF::Qwen3VLTextBlock
     private alias BlockConfig = ML::GGUF::Qwen3VLTextBlockConfig
     private alias BlockWeights = ML::GGUF::Qwen3VLTextBlockWeights
+    private alias StreamedDownProjection = ML::GGUF::Qwen3VLTextMetalDownProjection
     @tokenizer : ML::GGUF::Qwen35Tokenizer
+    getter streamed_down_projection_count : Int32
 
     def initialize(model_dir : String)
       encoder_dir = File.join(model_dir, "text_encoder")
@@ -33,6 +36,7 @@ module ML::Ideogram46
       end
       @weights_path = File.join(encoder_dir, "model.safetensors")
       @tokenizer = load_tokenizer(File.join(model_dir, "tokenizer", "tokenizer.json"))
+      @streamed_down_projection_count = 0
     end
 
     def tokenize(prompt : String, *, reference_edit : Bool = false) : Array(Int32)
@@ -47,7 +51,7 @@ module ML::Ideogram46
 
     # Compact causal computation with the native Qwen3-VL BF16 arithmetic.
     # Output is [token, hidden channel, tap] flattened to [token, 53248].
-    def encode(tokens : Array(Int32)) : Array(Float32)
+    def encode(tokens : Array(Int32), *, text_only_generation : Bool = false) : Array(Float32)
       unless 0 < tokens.size <= MAX_TOKENS && tokens.all? { |id| 0 <= id < VOCAB }
         raise ArgumentError.new("Invalid Ideogram text token IDs")
       end
@@ -56,6 +60,8 @@ module ML::Ideogram46
       {% end %}
       snapshot = File.info(@weights_path)
       checkpoint = Checkpoint.new(@weights_path, expected_info: snapshot)
+      streamed_down = nil.as(StreamedDownProjection?)
+      @streamed_down_projection_count = 0
       begin
         tensors = checkpoint.tensors
         embedding = tensor(tensors, "language_model.embed_tokens.weight", VOCAB, HIDDEN)
@@ -65,18 +71,37 @@ module ML::Ideogram46
         config = BlockConfig.new(HIDDEN, 32, 8, 128, 12288,
           attention_arithmetic: BlockConfig::AttentionArithmetic::SdpaF32,
           projection_backend: BlockConfig::ProjectionBackend.for_bf16_checkpoint)
+        if text_only_generation && StreamedDownProjection.enabled_for_rows?(tokens.size.to_i32)
+          streamed_down = StreamedDownProjection.new
+        end
         tap = 0
         36.times do |layer|
-          hidden = Block.forward(hidden, mask, block_weights(checkpoint, tensors, layer), config)
+          weights = block_weights(checkpoint, tensors, layer, include_down_projection: streamed_down.nil?)
+          down_projection = if session = streamed_down
+                              name = "language_model.layers.#{layer}.mlp.down_proj.weight"
+                              info = tensor(tensors, name, HIDDEN, 12288)
+                              ->(input : Array(Float32), rows : Int32) {
+                                session.project(checkpoint, info, input, rows)
+                              }
+                            end
+          hidden = Block.forward(
+            hidden, mask, weights, config,
+            streamed_down_projection: down_projection,
+          )
           if layer == TAPS[tap]
             hidden.each_with_index { |value, index| packed[index * TAPS.size + tap] = value }
             tap += 1
           end
         end
+        @streamed_down_projection_count = streamed_down.try(&.projection_count) || 0
         raise "Ideogram text encoder produced non-finite features" unless packed.all?(&.finite?)
         packed
       ensure
-        checkpoint.close
+        begin
+          streamed_down.try(&.close)
+        ensure
+          checkpoint.close
+        end
       end
     end
 
@@ -109,7 +134,8 @@ module ML::Ideogram46
         token_to_id: token_to_id, bpe_ranks: merges, token_types: kinds, pretokenizer: PRETOKENIZER)
     end
 
-    private def block_weights(checkpoint : Checkpoint, tensors : Hash(String, Tensor), layer : Int32) : BlockWeights
+    private def block_weights(checkpoint : Checkpoint, tensors : Hash(String, Tensor), layer : Int32,
+                              *, include_down_projection : Bool = true) : BlockWeights
       prefix = "language_model.layers.#{layer}."
       BlockWeights.new(
         input_layernorm: read(checkpoint, tensor(tensors, prefix + "input_layernorm.weight", HIDDEN)),
@@ -122,7 +148,9 @@ module ML::Ideogram46
         post_attention_layernorm: read(checkpoint, tensor(tensors, prefix + "post_attention_layernorm.weight", HIDDEN)),
         gate_proj: read(checkpoint, tensor(tensors, prefix + "mlp.gate_proj.weight", 12288, HIDDEN)),
         up_proj: read(checkpoint, tensor(tensors, prefix + "mlp.up_proj.weight", 12288, HIDDEN)),
-        down_proj: read(checkpoint, tensor(tensors, prefix + "mlp.down_proj.weight", HIDDEN, 12288)),
+        down_proj: include_down_projection ?
+          read(checkpoint, tensor(tensors, prefix + "mlp.down_proj.weight", HIDDEN, 12288)) :
+          [] of Float32,
       )
     end
 

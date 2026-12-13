@@ -40677,3 +40677,37 @@ Refresh after source/toolchain/device/model/workload changes.
 - Refresh the paired timings and byte comparisons after changes to the
   checkpoint decoders, projection shapes or layout, or Accelerate. The
   full timing also depends on the storage and file-cache state.
+
+## Native image text MLP down projection on Metal (2026-12-12)
+
+- `COGNI_QWEN3VL_TEXT_METAL_DOWN_PROJECTION=1` enables the Qwen4 BF16
+  batch projection for text-only Qwen Image 2.1 and Ideogram 4.6
+  conditioning on Apple M2 Max with 16–256 text rows. The BF16 checkpoint
+  matrix is copied into a reusable shared buffer, unpacked by the Metal
+  kernel, accumulated in FP32, and rounded to BF16 at the block boundary.
+  Image-conditioned editing uses the CPU route.
+- With `COGNI_IMAGE_TEXT_DIRECT_BF16=1` in both arms, the two warm
+  same-binary samples per arm on `type` measured median encoder times
+  of 9.045 to 8.660 s for Qwen and 14.536 to 12.120 s for Ideogram.
+  First-run measurements were excluded from these medians.
+- The warm Accelerate screen on the same prompt compared thread limits
+  of 1, 2, 4 and 8 with exact conditioning in every run. The largest
+  improvement over 2 was 0.27% for Qwen at 4 and 0.79% for Ideogram at 8.
+  Both were within the interleaved 2-thread control spread. Retain the
+  existing limit. Reports are under `generation-quality/text-thread-screen`.
+- All four 512×512 prompts per model selected 36 streamed projections
+  per generation. Independent `cmp` checks matched each pinned
+  conditioning, final latent and PNG payload with the exact DiT and
+  implicit MMA VAE enabled. Median total was 234.487 s for Qwen Q4 at
+  36 steps and 81.449 s for Ideogram NF4 at 12 steps, including checkpoint
+  loads and PNG encoding.
+- After the final source cleanup, the rebuilt conditioners reproduced
+  the eight conditioning payloads.
+  The focused text block, weights, encoder and bundle suite passed all
+  31 examples. Full replay binaries and rebuilt conditioner binaries
+  are recorded separately.
+- Refresh route traces, parity and paired timings after changes to
+  the Qwen4 BF16 kernel, checkpoint admission, block rounding, Metal
+  runtime or tested device. Evidence is in the task artifact bundle
+  under `generation-quality/text-metal-validation` and its linked full
+  replays.

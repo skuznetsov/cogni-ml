@@ -1,6 +1,7 @@
 require "json"
 require "set"
 require "../../formats/safetensors/reader"
+require "../../video/checkpoint"
 require "./block"
 
 module ML::GGUF
@@ -30,7 +31,12 @@ module ML::GGUF
 
     @embedding_io : File?
     @embedding_data_offset : Int64
-    @tensor_sources : Hash(String, NamedTuple(path: String, data_offset: Int64, byte_size: Int64))
+    alias Checkpoint = ML::Video::CheckpointFile
+    alias Tensor = ML::Video::CheckpointTensor
+
+    @tensor_sources : Hash(String, NamedTuple(path: String, data_offset: Int64, byte_size: Int64, file_info: File::Info))
+    @checkpoint_files : Hash(String, Checkpoint)
+    @checkpoint_tensors : Hash(String, Tensor)
     @closed : Bool
     @mutex : Mutex
 
@@ -84,7 +90,9 @@ module ML::GGUF
       @hidden_size = HIDDEN_SIZE
       @embedding_io = nil
       @embedding_data_offset = -1_i64
-      @tensor_sources = {} of String => NamedTuple(path: String, data_offset: Int64, byte_size: Int64)
+      @tensor_sources = {} of String => NamedTuple(path: String, data_offset: Int64, byte_size: Int64, file_info: File::Info)
+      @checkpoint_files = {} of String => Checkpoint
+      @checkpoint_tensors = {} of String => Tensor
       @closed = false
       @mutex = Mutex.new
 
@@ -98,6 +106,7 @@ module ML::GGUF
       rescue ex
         @embedding_io.try(&.close)
         @embedding_io = nil
+        close_checkpoints_unlocked
         raise ex
       end
     end
@@ -135,7 +144,7 @@ module ML::GGUF
     # Load one decoder block's weights in the order consumed by
     # Qwen3VLTextBlock. This expands the pinned block to roughly 0.72 GiB of
     # Float32 arrays, so it is intended for bounded CPU parity probes.
-    def block_weights(layer_index : Int32) : Qwen3VLTextBlockWeights
+    def block_weights(layer_index : Int32, *, include_down_projection : Bool = true) : Qwen3VLTextBlockWeights
       unless 0 <= layer_index < NUM_LAYERS
         raise ArgumentError.new("qwen3vl text weights: layer index #{layer_index} outside 0...#{NUM_LAYERS}")
       end
@@ -154,8 +163,48 @@ module ML::GGUF
           post_attention_layernorm: read_layer_tensor_f32_unlocked(prefix + "post_attention_layernorm.weight", layer_index),
           gate_proj: read_layer_tensor_f32_unlocked(prefix + "mlp.gate_proj.weight", layer_index),
           up_proj: read_layer_tensor_f32_unlocked(prefix + "mlp.up_proj.weight", layer_index),
-          down_proj: read_layer_tensor_f32_unlocked(prefix + "mlp.down_proj.weight", layer_index),
+          down_proj: include_down_projection ?
+            read_layer_tensor_f32_unlocked(prefix + "mlp.down_proj.weight", layer_index) :
+            [] of Float32,
         )
+      end
+    end
+
+    # Return the pinned BF16 down-projection descriptor for the optional text
+    # Metal path. The checkpoint stays owned by this loader until close.
+    def down_projection_source(layer_index : Int32) : NamedTuple(checkpoint: Checkpoint, tensor: Tensor)
+      unless 0 <= layer_index < NUM_LAYERS
+        raise ArgumentError.new("qwen3vl text weights: layer index #{layer_index} outside 0...#{NUM_LAYERS}")
+      end
+
+      name = "model.language_model.layers.#{layer_index}.mlp.down_proj.weight"
+      @mutex.synchronize do
+        raise ArgumentError.new("qwen3vl text weights: loader is closed") if @closed
+        source = @tensor_sources[name]?
+        raise ArgumentError.new("qwen3vl text weights: validated source for #{name} is unavailable") unless source
+        checkpoint = @checkpoint_files[source[:path]]? || begin
+          opened = Checkpoint.new(source[:path], expected_info: source[:file_info])
+          begin
+            @checkpoint_files[source[:path]] = opened
+          rescue ex
+            opened.close
+            raise ex
+          end
+          opened
+        end
+        tensor = @checkpoint_tensors[name]? || begin
+          descriptor = checkpoint.tensors[name]?
+          unless descriptor && descriptor.dtype.bf16? &&
+                 descriptor.shape == [HIDDEN_SIZE.to_i64, INTERMEDIATE_SIZE.to_i64] &&
+                 descriptor.data_bytes == source[:byte_size] &&
+                 checkpoint.data_offset + descriptor.data_start == source[:data_offset] &&
+                 checkpoint.path == source[:path]
+            raise ArgumentError.new("qwen3vl text weights: checkpoint descriptor mismatch for #{name}")
+          end
+          checkpoint.validate_tensor!(descriptor)
+          @checkpoint_tensors[name] = descriptor
+        end
+        {checkpoint: checkpoint, tensor: tensor}
       end
     end
 
@@ -165,6 +214,7 @@ module ML::GGUF
         return if @closed
         @embedding_io.try(&.close)
         @embedding_io = nil
+        close_checkpoints_unlocked
         @closed = true
       end
     end
@@ -351,6 +401,7 @@ module ML::GGUF
       seen = Set(String).new
 
       shard_paths.each do |shard_name, path|
+        snapshot = File.info(path)
         preflight_safetensors_header!(path, shard_name)
         reader = begin
           SafetensorsFile.new(path)
@@ -381,6 +432,7 @@ module ML::GGUF
               path:        path,
               data_offset: reader.data_offset + info.data_start,
               byte_size:   info.data_bytes,
+              file_info:   snapshot,
             }
             seen << info.name
           end
@@ -389,6 +441,12 @@ module ML::GGUF
         ensure
           reader.close
         end
+
+        current = File.info(path)
+        unless current.same_file?(snapshot) && current.size == snapshot.size &&
+               current.modification_time == snapshot.modification_time
+          raise ArgumentError.new("qwen3vl text weights: shard #{shard_name} changed during admission")
+        end
       end
 
       missing = required.reject { |name| seen.includes?(name) }
@@ -396,6 +454,12 @@ module ML::GGUF
         preview = missing.first(8).join(", ")
         raise ArgumentError.new("qwen3vl text weights: shards are missing required tensors (#{missing.size}); first missing: #{preview}")
       end
+    end
+
+    private def close_checkpoints_unlocked : Nil
+      @checkpoint_files.each_value(&.close)
+      @checkpoint_files.clear
+      @checkpoint_tensors.clear
     end
 
     private def preflight_safetensors_header!(path : String, shard_name : String) : Nil

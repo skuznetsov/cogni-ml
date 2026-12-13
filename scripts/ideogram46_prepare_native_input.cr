@@ -71,8 +71,9 @@ encoder = ML::Ideogram46::TextEncoder.new(model_dir)
 ids = encoder.tokenize(prompt, reference_edit: editing)
 puts "tokens=#{ids.to_json}"
 started = Time.instant
-text = encoder.encode(ids)
+text = encoder.encode(ids, text_only_generation: !editing && ARGV[6]?.nil?)
 puts "text_seconds=#{(Time.instant - started).total_seconds}"
+puts "text_metal_down_projection count=#{encoder.streamed_down_projection_count} rows=#{ids.size}"
 reference = if edit
               {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
                 image = edit.source_for_conditioning

@@ -3,6 +3,7 @@ require "json"
 require "../qwen35/tokenizer"
 require "../qwen3vl/block"
 require "../qwen3vl/weights"
+require "../qwen3vl/metal_streamed_down_projection"
 require "../qwen3vl/vision"
 
 module ML::QwenImage21
@@ -100,23 +101,34 @@ module ML::QwenImage21
       attention_mask = Array(Bool).new(token_count, true)
       hidden = @weights.embedding_rows_f32(input.raw_token_ids)
       config = text_block_config
+      streamed_down = if ML::GGUF::Qwen3VLTextMetalDownProjection.enabled_for_rows?(token_count)
+                       ML::GGUF::Qwen3VLTextMetalDownProjection.new
+                     end
 
-      0.upto(ML::GGUF::Qwen3VLTextWeights::NUM_LAYERS - 1) do |layer|
-        layer_started = Time.instant
-        hidden = forward_layer(hidden, attention_mask, layer.to_i32, config)
-        if progress
-          elapsed_ms = (Time.instant - layer_started).total_milliseconds.round(3)
-          puts "text_layer index=#{layer} elapsed_ms=#{elapsed_ms} tokens=#{token_count}"
+      begin
+        0.upto(ML::GGUF::Qwen3VLTextWeights::NUM_LAYERS - 1) do |layer|
+          layer_started = Time.instant
+          hidden = forward_layer(hidden, attention_mask, layer.to_i32, config, streamed_down)
+          if progress
+            elapsed_ms = (Time.instant - layer_started).total_milliseconds.round(3)
+            route = streamed_down ? "metal" : "cpu"
+            puts "text_layer index=#{layer} elapsed_ms=#{elapsed_ms} tokens=#{token_count} down_projection=#{route}"
+          end
         end
-      end
+        if progress && (session = streamed_down)
+          puts "text_metal_down_projection count=#{session.projection_count} rows=#{token_count}"
+        end
 
-      retained = Array(Float32).new(input.retained_rows.size * HIDDEN_SIZE)
-      input.retained_rows.each do |row|
-        offset = row * HIDDEN_SIZE
-        HIDDEN_SIZE.times { |column| retained << hidden[offset + column] }
+        retained = Array(Float32).new(input.retained_rows.size * HIDDEN_SIZE)
+        input.retained_rows.each do |row|
+          offset = row * HIDDEN_SIZE
+          HIDDEN_SIZE.times { |column| retained << hidden[offset + column] }
+        end
+        raise "Qwen-Image 2.1 text encoder produced non-finite features" unless retained.all?(&.finite?)
+        retained
+      ensure
+        streamed_down.try(&.close)
       end
-      raise "Qwen-Image 2.1 text encoder produced non-finite features" unless retained.all?(&.finite?)
-      retained
     end
 
     # Encode one processor-identity RGBA image and an edit prompt through the
@@ -227,9 +239,19 @@ module ML::QwenImage21
 
     private def forward_layer(hidden : Array(Float32), attention_mask : Array(Bool),
                               layer : Int32,
-                              config : ML::GGUF::Qwen3VLTextBlockConfig) : Array(Float32)
-      weights = @weights.block_weights(layer)
-      ML::GGUF::Qwen3VLTextBlock.forward(hidden, attention_mask, weights, config)
+                              config : ML::GGUF::Qwen3VLTextBlockConfig,
+                              streamed_down : ML::GGUF::Qwen3VLTextMetalDownProjection? = nil) : Array(Float32)
+      weights = @weights.block_weights(layer, include_down_projection: streamed_down.nil?)
+      down_projection = if session = streamed_down
+                          source = @weights.down_projection_source(layer)
+                          ->(input : Array(Float32), rows : Int32) {
+                            session.project(source[:checkpoint], source[:tensor], input, rows)
+                          }
+                        end
+      ML::GGUF::Qwen3VLTextBlock.forward(
+        hidden, attention_mask, weights, config,
+        streamed_down_projection: down_projection,
+      )
     end
 
     private def text_block_config : ML::GGUF::Qwen3VLTextBlockConfig
