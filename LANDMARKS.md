@@ -60,6 +60,28 @@ Rich landmarks include full State/Relations/Evidence structure.
   pixel/SIMD mapping against stock HWIO, with dispatch geometry and
   clock state controlled.
 
+### [LM-IMAGE-VAE-IMPLICIT-MMA-2026-12-12] Stage 3×3 VAE operands in local tiles
+
+- On Apple M2 Max, set `COGNI_IMAGE_VAE_IMPLICIT_MMA=1` alongside
+  `COGNI_IMAGE_VAE_CONV_CONTIGUOUS=1` to use the shared FP32 matrix path
+  for eligible 3×3 VAE convolutions. Gather NHWC activations and HWIO
+  weights into 16×16 tiles, traverse K in `kh, kw, ic` order, and add
+  bias at the output. Clear the MMA flag to restore the scalar HWIO
+  implementation. The option is scoped to the finite model checkpoints.
+- Each model replayed four pinned 512px latents in same-executable ABBA
+  pairs. All 38 completed decodes matched the paired raw Float32 output
+  and the pinned PNG byte for byte. Two initial quiet-host aborts were
+  replaced by complete ABBA repeats for Qwen layout and Ideogram scene.
+  See `vae-implicit-mma-probe/validation/{current-run,recovery-qwen-layout,
+  recovery-ideogram-scene}/report.json` in the generation-quality artifacts.
+- Qwen median decode time fell 19.29–24.33% across fixtures. Ideogram
+  timed decode plus setup and writes and fell 8.19–11.24%. Scene medians
+  were 7.120 → 5.633 s for Qwen decode and 3.773 → 3.397 s for Ideogram's
+  combined stage. Both VAE spec files passed 19 examples with the flag
+  off and on. The Metal trace selected the matrix kernel only for 3×3.
+  Refresh after changes to the Metal compiler, device, weights, geometry,
+  or dispatch.
+
 ### [LM-IMAGE-VAE-HWIO-POINTWISE-2026-12-12] Use the shared HWIO path for pointwise convolutions
 
 - With `COGNI_IMAGE_VAE_CONV_CONTIGUOUS=1` on Apple M2 Max, pack eligible

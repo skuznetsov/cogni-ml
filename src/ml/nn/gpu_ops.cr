@@ -9,6 +9,7 @@ module ML
   module NN
     # Load nn.metal kernel source at compile time
     NN_KERNEL_SOURCE = {{ read_file("#{__DIR__}/../metal/kernels/nn/nn.metal") }}
+    VAE_IMPLICIT_MMA_SOURCE = {{ read_file("#{__DIR__}/../metal/kernels/nn/vae_implicit_mma.metal") }}
 
     # GPU operations module
     module GPUOps
@@ -600,6 +601,9 @@ module ML
         out_w = (in_w + 2 * padding - kernel_w) // stride + 1
 
         use_bias = bias ? 1_u32 : 0_u32
+        implicit_mma = channel_contiguous && kernel_h == 3 && kernel_w == 3 &&
+                       ENV["COGNI_IMAGE_VAE_IMPLICIT_MMA"]? == "1" &&
+                       Metal::Device.instance.name == "Apple M2 Max"
         kernel_name = if channel_contiguous
                         "conv2d_channel_contiguous"
                       elsif fuse_relu
@@ -607,7 +611,12 @@ module ML
                       else
                         "conv2d_forward"
                       end
-        pipeline = get_pipeline(kernel_name)
+        pipeline = if implicit_mma
+                     name = "conv2d_channel_contiguous_implicit_mma"
+                     @@pipelines[name] ||= Metal::ComputePipeline.new(name, VAE_IMPLICIT_MMA_SOURCE, name)
+                   else
+                     get_pipeline(kernel_name)
+                   end
 
         # Create dummy bias buffer if not provided
         bias_buf = bias.try(&.buffer) || input.buffer.not_nil!
@@ -633,7 +642,10 @@ module ML
             encoder.set_value(padding.to_u32, 12)
             encoder.set_value(use_bias, 13)
             encoder.set_value(first_row.to_u32, 14)
-            if channel_contiguous
+            if implicit_mma
+              encoder.set_value(row_count.to_u32, 15)
+              encoder.dispatch_threadgroups({(out_channels + 15) // 16, (row_count * out_w + 15) // 16, 1}, {128, 1, 1})
+            elsif channel_contiguous
               encoder.dispatch_3d(out_channels, out_w, row_count, {32, 4, 1})
             else
               encoder.dispatch_3d(out_w, row_count, batch * out_channels, {8, 8, 4})
