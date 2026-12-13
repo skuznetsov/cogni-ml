@@ -44,7 +44,20 @@ private class ResidentVaeFixture
           if [ -f "$2/crash" ]; then
             rm "$2/crash"
             echo partial > "$output"
+            echo discarded-diagnostic >&2
+            /usr/bin/awk 'BEGIN { for (i=0; i<16384; ++i) printf "x"; printf "\n" }' >&2
+            echo last-decoder-diagnostic >&2
             exit 17
+          fi
+          if [ -f "$2/drop-reply" ]; then
+            rm "$2/drop-reply"
+            echo '{}'  # The worker stays alive after this invalid reply.
+            continue
+          fi
+          if [ -f "$2/close-output" ]; then
+            rm "$2/close-output"
+            exec 1>&-
+            continue
           fi
           case "$line" in
             *\"conditioning_dir\":*) echo edit >> "$2/routes" ;;
@@ -56,6 +69,7 @@ private class ResidentVaeFixture
       else
         if [ -e "$3" ]; then exit 18; fi
         echo fallback >> "$1/routes"
+        cp "$(dirname "$3").log" "$(dirname "$3").captured-log"
         cp "$1/fixture.png" "$3"
       fi
       SH
@@ -97,6 +111,13 @@ describe ML::QwenImage21::Studio::NativeBackend do
     run.call("recovered", false)
     fixture.worker_pids.size.should eq(1)
     Process.exists?(fixture.worker_pids.first).should be_false
+    crash_log = File.read(File.join(fixture.root, "recovered.captured-log"))
+    crash_log.should contain("vae_worker_fallback=true")
+    crash_log.should contain("vae_worker_failure=eof")
+    crash_log.should contain("vae_worker_exit_code=17")
+    crash_log.should contain("vae_worker_kill_sent=false")
+    crash_log.should contain("last-decoder-diagnostic")
+    crash_log.should_not contain("discarded-diagnostic")
 
     run.call("restarted", false)
     fixture.worker_pids.size.should eq(2)
@@ -104,8 +125,29 @@ describe ML::QwenImage21::Studio::NativeBackend do
     run.call("new-checkpoint", false)
     fixture.worker_pids.size.should eq(3)
     Process.exists?(fixture.worker_pids[1]).should be_false
-    File.read_lines(File.join(fixture.model, "routes")).should eq(%w[generate edit fallback generate generate])
-    File.read_lines(File.join(fixture.root, "calls")).size.should eq(5)
+    File.touch(File.join(fixture.model, "drop-reply"))
+    run.call("invalid-reply", false)
+    invalid_log = File.read(File.join(fixture.root, "invalid-reply.captured-log"))
+    invalid_log.should contain("vae_worker_fallback=true")
+    invalid_log.should contain("vae_worker_failure=reply")
+    invalid_log.should contain("vae_worker_exit_signal=KILL")
+    invalid_log.should contain("vae_worker_kill_sent=true")
+    Process.exists?(fixture.worker_pids.last).should be_false
+
+    run.call("after-invalid-reply", false)
+    fixture.worker_pids.size.should eq(4)
+    File.touch(File.join(fixture.model, "close-output"))
+    run.call("closed-output", false)
+    closed_log = File.read(File.join(fixture.root, "closed-output.captured-log"))
+    closed_log.should contain("vae_worker_failure=eof")
+    closed_log.should contain("vae_worker_exit_signal=KILL")
+    closed_log.should contain("vae_worker_kill_sent=true")
+    Process.exists?(fixture.worker_pids.last).should be_false
+
+    run.call("after-closed-output", false)
+    fixture.worker_pids.size.should eq(5)
+    File.read_lines(File.join(fixture.model, "routes")).should eq(%w[generate edit fallback generate generate fallback generate fallback generate])
+    File.read_lines(File.join(fixture.root, "calls")).size.should eq(9)
 
     backend.close
     Process.exists?(fixture.worker_pids.last).should be_false

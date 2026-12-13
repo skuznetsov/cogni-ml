@@ -198,8 +198,9 @@ module ML::QwenImage21::Studio
           conditioning = File.join(output_dir, "conditioning") if token.operation == "edit"
           request = VaeWorkerProtocol::Request.new(
             File.join(output_dir, "latents", "qwen_image21_latents.json"), image, conditioning)
+          diagnostic_start = log.pos
           begin
-            pid, reply = resident.decode(request)
+            pid, reply = resident.decode(request, failure_log: log)
             if @timing
               log.puts "vae_worker_pid=#{pid} vae_cache_hit=#{reply.cache_hit} vae_load_ms=#{reply.load_ms.round(3)} " \
                        "vae_decode_ms=#{reply.decode_ms.round(3)} png_write_ms=#{reply.png_ms.round(3)} " \
@@ -209,6 +210,9 @@ module ML::QwenImage21::Studio
           rescue IO::Error | File::Error | JSON::ParseException | JSON::SerializableError
             # Recover from a crashed worker or a decoder from an older build.
             # The completed conditioning and denoise artifacts are still valid.
+            log.puts "vae_worker_fallback=true"
+            log.flush
+            report_vae_fallback(log_path, input, output_dir, diagnostic_start)
             File.delete(image) if File.exists?(image)
             decode_args = [@model_dir, request.manifest, request.output]
             decode_args.concat(["--edit-mask", conditioning]) if conditioning
@@ -320,7 +324,7 @@ module ML::QwenImage21::Studio
       File.each_line(log_path) do |line|
         if match = line.match(/\Astudio_stage=(conditioning|denoising|decoding)\z/)
           stage = match[1]
-        elsif line.matches?(/\A(?:timing (?:[a-z_]+_ms=[\d.]+ ?)+|(?:load|text|denoise|decode)_seconds=[\d.]+|conditioning_worker_pid=\d+ conditioning_request_ms=[\d.]+|conditioning_worker_fallback=true|text_metal_weights (?:[a-z_]+=\d+ ?)+|vae_worker_pid=\d+ vae_cache_hit=(?:true|false) (?:[a-z_]+=[\d.]+ ?)+)\z/)
+        elsif line.matches?(/\A(?:timing (?:[a-z_]+_ms=[\d.]+ ?)+|(?:load|text|denoise|decode)_seconds=[\d.]+|conditioning_worker_pid=\d+ conditioning_request_ms=[\d.]+|conditioning_worker_fallback=true|vae_worker_fallback=true|text_metal_weights (?:[a-z_]+=\d+ ?)+|vae_worker_pid=\d+ vae_cache_hit=(?:true|false) (?:[a-z_]+=[\d.]+ ?)+)\z/)
           STDERR.puts "studio_native_timing job=#{token.job_id} model=#{token.model} stage=#{stage} #{line}"
         end
       end
@@ -402,10 +406,17 @@ module ML::QwenImage21::Studio
       {stage, step}
     end
 
-    private def native_failure_summary(log_path : String, input : JobInput, output_dir : String) : String
+    private def report_vae_fallback(log_path : String, input : JobInput, output_dir : String, from : Int64) : Nil
+      detail = native_failure_summary(log_path, input, output_dir, from: from)
+      STDERR.puts "Qwen Image Studio VAE fallback (job #{input.token.job_id}):\n#{detail}"
+    rescue IO::Error | File::Error
+      # Failure reporting must not interfere with the one-shot recovery.
+    end
+
+    private def native_failure_summary(log_path : String, input : JobInput, output_dir : String, *, from = 0_i64) : String
       return "" unless File.file?(log_path)
       tail = File.open(log_path, "r") do |file|
-        file.seek(Math.max(0_i64, file.size - 4 * 1024), IO::Seek::Set)
+        file.seek(Math.max(from, file.size - 4 * 1024), IO::Seek::Set)
         file.gets_to_end
       end
       tail = tail.gsub(input.prompt, "[prompt redacted]") unless input.prompt.empty?
