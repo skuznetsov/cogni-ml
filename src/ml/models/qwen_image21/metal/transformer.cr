@@ -800,13 +800,14 @@ module ML::GGUF
   # Opt-in route policy for the experimental query/KV-tiled attention kernel.
   # The 8-key tile shares K/V across consecutive queries in the same head.
   module QwenImage21MetalAttentionPolicy
-    LEGACY_KERNEL        = "qi21_block_causal_attention"
-    TILED_KERNEL         = "qi21_block_causal_attention_tiled"
-    VECTOR_TILED_KERNEL  = "qi21_block_causal_attention_tiled_vector"
-    VECTOR_QUERY8_KERNEL = "qi21_block_causal_attention_tiled_vector_query8"
-    DENSE_SUFFIX_KERNEL  = "qi21_block_causal_attention_tiled_vector_query8_dense_suffix"
-    BF16_STAGED_KERNEL   = "qi21_block_causal_attention_bf16_staged"
-    BF16_STAGED_TOKENS   = 1254
+    LEGACY_KERNEL               = "qi21_block_causal_attention"
+    TILED_KERNEL                = "qi21_block_causal_attention_tiled"
+    VECTOR_TILED_KERNEL         = "qi21_block_causal_attention_tiled_vector"
+    VECTOR_QUERY8_KERNEL        = "qi21_block_causal_attention_tiled_vector_query8"
+    DENSE_SUFFIX_KERNEL         = "qi21_block_causal_attention_tiled_vector_query8_dense_suffix"
+    DENSE_SUFFIX_QUERY16_KERNEL = "qi21_block_causal_attention_tiled_vector_query16_dense_suffix"
+    BF16_STAGED_KERNEL          = "qi21_block_causal_attention_bf16_staged"
+    BF16_STAGED_TOKENS          = 1254
 
     def self.kernel_name(
       head_dim : Int32, total_tokens : Int32, query_tokens : Int32,
@@ -829,6 +830,13 @@ module ML::GGUF
       return false unless 0 < prefix_tokens < image_ids.size && image_ids.size == key_valid.size
       image = image_ids[prefix_tokens]
       image >= 0 && key_valid.all? && (prefix_tokens...image_ids.size).all? { |index| image_ids[index] == image }
+    end
+
+    # The caller has already established a dense suffix and the M2 Max vector route.
+    def self.dense_suffix_kernel(query_tokens : Int32, heads : Int32,
+                                 setting : String? = ENV["QWEN_IMAGE21_ATTENTION_QUERY16"]?) : String
+      return DENSE_SUFFIX_QUERY16_KERNEL if setting == "1" && query_tokens == 1024 && heads == 32
+      DENSE_SUFFIX_KERNEL
     end
 
     # Match the block-causal predicate used by both attention Metal kernels.
@@ -2064,9 +2072,13 @@ module ML::GGUF
         buffer
       end
 
+      private ATTENTION_QUERY16_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen_image21/attention_query16.metal") }}
+
       private def self.pipeline(name : String) : ML::Metal::ComputePipeline
         ML::Metal::PipelineCache.get(name) {
           source = case name
+                   when QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_QUERY16_KERNEL
+                     ATTENTION_QUERY16_SOURCE
                    when QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_KERNEL
                      "#define QI21_ATTENTION_VECTOR_LOAD 1\n#define QI21_ATTENTION_DENSE_SUFFIX 1\n" + SOURCE
                    when QwenImage21MetalAttentionPolicy::VECTOR_QUERY8_KERNEL
@@ -2152,10 +2164,14 @@ module ML::GGUF
                         end
         end
         query8 = kernel_name == QwenImage21MetalAttentionPolicy::VECTOR_QUERY8_KERNEL
-        kernel_name = QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_KERNEL if query8 && dense_suffix
+        if query8 && dense_suffix
+          kernel_name = QwenImage21MetalAttentionPolicy.dense_suffix_kernel(query_tokens, config.heads)
+        end
+        query16 = kernel_name == QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_QUERY16_KERNEL
         rows_per_group = query8 ? 8 : 4
+        rows_per_group *= 2 if query16
         threads = if tiled
-                    rows_per_group * 32
+                    query16 ? 256 : rows_per_group * 32
                   elsif staged
                     128
                   else

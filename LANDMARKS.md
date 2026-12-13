@@ -41050,3 +41050,28 @@ Refresh after source/toolchain/device/model/workload changes.
   Refresh parity on changes to the arithmetic, compiler, device,
   checkpoints, or token geometry. Refresh timings under comparable
   host load and filesystem cache state.
+
+## Qwen Image 2.1 ordered 16-query attention tile (2026-12-13)
+
+- `QWEN_IMAGE21_ATTENTION_QUERY16=1` selects the ordered two-query
+  SIMD-group kernel after the existing M2 Max, width-128 and dense-suffix
+  guards. It additionally requires 32 heads and 1,024 query rows. A
+  threadgroup reuses the 8 KiB K/V tile across 16 queries. Each query
+  retains its own key order, four dot-product reductions, and FP32
+  online-softmax recurrence.
+- The final shader compiled and the focused Metal spec passed (20
+  examples, six pending). Four full native 512×512, 36-step Euler runs
+  matched the saved exact PNGs, conditioning, final latents, and all
+  144 step snapshots. Kernel traces showed query8 on step 0 and query16
+  on 35 cache hits for each prompt.
+- Same-binary four-step runs held the hashes fixed and reduced median
+  cache-hit GPU time from 3,883 to 3,623 ms on the type prompt (ABBA)
+  and from 3,761 to 3,525 ms on the street scene (BAAB). Across the
+  four separately scheduled 36-step replays three denoise times fell
+  (141.023→135.056, 146.368→138.944, 159.969→148.388 s), and the
+  street scene rose (152.780→167.374 s). The paired result supports
+  the opt-in path, with full-run throughput still sensitive to session.
+- Evidence: `generation-quality/qwen-exact-attention16-probe/lane01-production`
+  (`short-report.json`, `full-report.json`, `spec.log`). Recheck byte
+  parity and paired timings when changing the attention recurrence,
+  compiler, device, or admission geometry.

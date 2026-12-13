@@ -114,6 +114,15 @@ describe ML::GGUF::QwenImage21MetalAttentionPolicy do
     policy.valid_rows?([-1, 0], [true]).should be_false
   end
 
+  it "keeps two queries per SIMD group opt-in on the measured dense suffix shape" do
+    policy = ML::GGUF::QwenImage21MetalAttentionPolicy
+
+    policy.dense_suffix_kernel(1024, 32, nil).should eq(ML::GGUF::QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_KERNEL)
+    policy.dense_suffix_kernel(1024, 32, "1").should eq(ML::GGUF::QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_QUERY16_KERNEL)
+    policy.dense_suffix_kernel(1023, 32, "1").should eq(ML::GGUF::QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_KERNEL)
+    policy.dense_suffix_kernel(1024, 16, "1").should eq(ML::GGUF::QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_KERNEL)
+  end
+
   it "preserves NaN and infinity in the staged kernel's BF16 conversion guard" do
     source = File.read(File.expand_path("../src/ml/metal/kernels/qwen_image21/qwen_image21.metal", __DIR__))
 
