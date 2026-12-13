@@ -6,6 +6,38 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [LM-IDEOGRAM-F32-FLASH-2026-12-12] Keep the exact attention reduction for the pinned route
+
+- On M2 Max, the existing width-256 FP32 tiled Metal attention was
+  tested against the original query-eight kernel on the same native
+  executable and the same 12-step 512px scene. Route tracing captured
+  all 408 dispatches per arm. Conditioning bytes matched and the
+  original arm reproduced the pinned final latent and PNG.
+- The isolated tiled kernel used 53–55% of the original attention GPU
+  time with relative RMS below 1e-6. The matched native denoise took
+  49.954 s and 44.667 s respectively. Trajectory relative RMS grew
+  from 2.27e-4 at step zero to 0.1292 at step eleven, crossing the
+  1e-3 budget at step two. The PNG reached 29.98 dB PSNR with a maximum
+  RGB8 delta of 192 and visibly different awning details.
+- Keep the query-eight route for this contract. An isolated attention
+  tolerance does not qualify the accumulated trajectory. The paired
+  reports are under `image-flash-preflight/full/{scalar,flash}` in
+  the local generation-quality artifacts. Refresh after changing
+  arithmetic, checkpoint, scheduler, precision, or geometry.
+
+### [LM-IDEOGRAM-ATTENTION-BF16-STORE-2026-12-12] Keep the separate activation round
+
+- At `335854cb`, applying the existing BF16 round helper in the final
+  FP32 store of the query-four and query-eight attention kernels matched
+  the separate round command on synthetic post-preprocess inputs with
+  1024, 1144, 1151, and 1536 tokens. The dedicated raw round test also
+  covered ties, subnormals, and NaN payloads.
+- Eight alternating ABBA/BAAB groups at 1144 tokens gave 34.191 → 34.517 ms
+  for query-four and 29.194 → 29.275 ms for query-eight. This isolated
+  comparison provided no measured speed benefit. Retain the original
+  store and round path. See `ideogram-fused-attention-store/report.json`.
+  A changed encoder or kernel schedule needs a matched replay.
+
 ### [LM-IMAGE-VAE-HWIO-X4-2026-12-12] Keep the single-pixel HWIO mapping
 
 - An isolated M2 Max comparison at `3f4e2472` reused each HWIO weight
