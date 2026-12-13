@@ -122,6 +122,31 @@ describe ML::GGUF::QwenImage21MetalAttentionPolicy do
   end
 end
 
+describe ML::GGUF::QwenImage21MetalFastMmaPolicy do
+  it "selects independent opt-in routes for the admitted cached image suffix" do
+    policy = ML::GGUF::QwenImage21MetalFastMmaPolicy
+    device = "Apple M2 Max"
+    ids = [-1, -1] + Array(Int32).new(1024, 0)
+    visible = Array(Bool).new(ids.size, true)
+
+    policy.routes(device, ids, visible, 2, nil, nil, nil).should eq({false, false})
+    policy.routes(device, ids, visible, 2, nil, "1", nil).should eq({true, false})
+    policy.routes(device, ids, visible, 2, nil, nil, "1").should eq({false, true})
+    policy.routes(device, ids, visible, 2, "1", nil, nil).should eq({true, true})
+    policy.routes("Apple M3 Max", ids, visible, 2, "1", nil, nil).should eq({false, false})
+    policy.routes(device, ids, visible, 1, "1", nil, nil).should eq({false, false})
+
+    visible[0] = false
+    policy.routes(device, ids, visible, 2, "1", nil, nil).should eq({false, false})
+    visible[0] = true
+    ids[0] = 3
+    policy.routes(device, ids, visible, 2, "1", nil, nil).should eq({false, false})
+    ids[0] = -1
+    ids[-1] = 1
+    policy.routes(device, ids, visible, 2, "1", nil, nil).should eq({false, false})
+  end
+end
+
 private def qwen_image21_attention_stage_runtime_output(
   pipeline : ML::Metal::ComputePipeline,
   q : Array(Float32), k : Array(Float32), v : Array(Float32),

@@ -41000,3 +41000,53 @@ Refresh after source/toolchain/device/model/workload changes.
   to arithmetic, compiler, device, checkpoint, or geometry. Refresh
   performance and lifetime evidence after changes to host load,
   buffer ownership, or runtime scheduling.
+
+## Qwen Image 2.1 opt-in Fast MMA denoise (2026-12-13)
+
+- `QWEN_IMAGE21_FAST_MMA=1` opts into FP32 MMA Q8_0 projections
+  and attention on the resident transformer cache-hit path. The
+  independent `QWEN_IMAGE21_FAST_MMA_Q8` and
+  `QWEN_IMAGE21_FAST_MMA_ATTENTION` flags select one for ablation.
+  The policy requires M2 Max, 32 heads of width 128, a text-only
+  prefix, and one all-valid 1,024-token image suffix with at most
+  1,536 total tokens. The Q8_0 route reuses Qwen4 packed projection
+  with in-kernel unpacking and a per-tensor shape/alignment check.
+  Clearing all three flags restores the exact route.
+- Same-binary replays at 512×512 and 36 Euler steps used identical
+  weights, prompt seeds, text and VAE executables, and baseline flags.
+  With Fast MMA disabled, all four PNGs, conditioning bundles,
+  final latents, and 144 step latents matched the saved `7334f065`
+  reference. Each Fast MMA run retained exact conditioning and
+  step 0, with 3,360 Q8_0 MMA and 1,120 fast attention dispatches
+  across 35 cache hits.
+- Median denoise was 149.574→82.084 s; median cache-hit GPU step
+  was 4.060→2.127 s, and median pipeline wall time was
+  167.485→94.024 s. On the four-step route screen the GPU-step
+  medians for exact, Q8_0, attention, and both were 3.738, 2.667,
+  3.122, and 2.026 s. The first exact type run had colder
+  conditioning and VAE stages. The fast type stage wall times
+  were recovered from file timestamps after its wrapper's trace
+  check expected the wrong Q8 counter format. Native GPU and
+  denoise timings came directly from the logs.
+- All fast trajectories were finite. Minimum cosine was
+  0.9999978236, maximum relative RMS was 0.0020864, PNG PSNR
+  ranged from 62.19 to 66.28 dB, and peak RGB8 delta was 19.
+  The poster retained its three strings; the magnified difference
+  map revealed local text-edge changes. All four fast PNGs differ
+  from exact, so the route remains opt-in.
+- A two-step masked sweater edit reused saved native conditioning
+  with a 512×512 context in a 640×512 frame. Both flag states used
+  one exact cache hit at 1,024 query and 2,117 total tokens. Both
+  step latents and the full PNG matched byte for byte across flag
+  states. The masked composite changed 81,449 pixels inside
+  and zero bytes across 246,227 RGBA pixels outside the mask.
+  The checker rejected a one-byte outside-mask change and an
+  injected fast-dispatch trace.
+- The focused Metal spec reported 19 examples, zero failures,
+  and six pending. The denoiser passed the CPU-only typecheck.
+  Evidence is under `generation-quality/qwen-fast-mma-replay`
+  (`verify_panel.sh`, `panel-verifier.json`, visual pairs) and
+  `generation-quality/qwen-fast-mma-edit/cached-sweater-ab`.
+  Refresh parity on changes to the arithmetic, compiler, device,
+  checkpoints, or token geometry. Refresh timings under comparable
+  host load and filesystem cache state.

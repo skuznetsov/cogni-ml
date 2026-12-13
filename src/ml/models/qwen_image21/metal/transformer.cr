@@ -1,5 +1,6 @@
 require "../transformer"
 require "../../qwen35/metal/engine"
+require "../../qwen4/metal/batch_projection"
 
 # Hybrid reference backend for Qwen-Image 2.1 block admission.
 #
@@ -262,6 +263,7 @@ module ML::GGUF
       def self.encode_matmul_to_buffer(
         encoder : ML::Metal::ComputeEncoder, weight : QuantWeight,
         input : ML::MetalBuffer, output : ML::MetalBuffer, batch : Int32,
+        *, fast_mma : Bool = false,
       ) : Bool
         false
       end
@@ -274,6 +276,7 @@ module ML::GGUF
       def self.encode_matmul_to_buffer(
         encoder : ML::Metal::ComputeEncoder, weight : QuantWeight,
         input : ML::MetalBuffer, output : ML::MetalBuffer, batch : Int32,
+        *, fast_mma : Bool = false,
       ) : Bool
         return false unless weight.type.q8_0? && batch > 0 && weight.out_dim > 0 && weight.in_dim > 0 && weight.in_dim % 32 == 0
         return false unless weight.raw.size.to_i64 == weight.out_dim.to_i64 * (weight.in_dim // 32) * 34_i64
@@ -294,6 +297,19 @@ module ML::GGUF
           end
         end
         weight_buffer, weight_offset = Qwen35Metal.weight_buffer_slot(weight)
+        {% if flag?(:darwin) && flag?(:aarch64) %}
+          if fast_mma && batch == 1024 && weight.in_dim == 4096 && weight.out_dim == 4096 &&
+             weight_offset % 4 == 0 && input != output
+            view = Qwen4::Metal::ExpertProjection::View
+            if Qwen4::Metal::BatchProjection.encode(
+                 encoder, weight.type, view.new(weight_buffer, weight_offset, weight.raw.size.to_i64),
+                 view.new(input), view.new(output), weight.in_dim, weight.out_dim, batch,
+               )
+              QwenImage21MetalAttentionRouteDiagnostics.record_fast_q8
+              return true
+            end
+          end
+        {% end %}
         encoder.set_pipeline(pipeline(name))
         encoder.set_buffer(weight_buffer, 0, offset: weight_offset)
         encoder.set_buffer(input, 1)
@@ -829,6 +845,26 @@ module ML::GGUF
     end
   end
 
+  # Approximate kernels are admitted only on cache hits with the measured
+  # single-image layout. Reference prefixes and sparse masks keep exact math.
+  module QwenImage21MetalFastMmaPolicy
+    def self.routes(
+      device : String, image_ids : Array(Int32), key_valid : Array(Bool), prefix_tokens : Int32,
+      setting : String? = ENV["QWEN_IMAGE21_FAST_MMA"]?,
+      q8_setting : String? = ENV["QWEN_IMAGE21_FAST_MMA_Q8"]?,
+      attention_setting : String? = ENV["QWEN_IMAGE21_FAST_MMA_ATTENTION"]?,
+    ) : {Bool, Bool}
+      q8 = setting == "1" || q8_setting == "1"
+      attention = setting == "1" || attention_setting == "1"
+      return {false, false} unless q8 || attention
+      return {false, false} unless device == "Apple M2 Max" &&
+                                   image_ids.size - prefix_tokens == 1024 && image_ids.size <= 1536 &&
+                                   QwenImage21MetalAttentionPolicy.dense_suffix?(image_ids, key_valid, prefix_tokens) &&
+                                   (0...prefix_tokens).all? { |index| image_ids[index] < 0 }
+      {q8, attention}
+    end
+  end
+
   # Aggregates the kernel names observed at the Metal dispatch site. The
   # singleton caches its opt-in flag so disabled tracing is one branch per
   # attention dispatch and performs no allocation or I/O on that path.
@@ -839,6 +875,7 @@ module ML::GGUF
     def initialize(@enabled : Bool)
       @dispatches = Hash(Dispatch, Int64).new(0_i64)
       @mutex = Mutex.new
+      @fast_q8_dispatches = 0_i64
     end
 
     def record_selected(
@@ -854,15 +891,22 @@ module ML::GGUF
       @mutex.synchronize { @dispatches[dispatch] += 1_i64 }
     end
 
+    def record_fast_q8 : Nil
+      return unless @enabled
+      @mutex.synchronize { @fast_q8_dispatches += 1_i64 }
+    end
+
     def summary_lines : Array(String)
       return [] of String unless @enabled
 
       @mutex.synchronize do
-        @dispatches.map do |dispatch, count|
+        lines = @dispatches.map do |dispatch, count|
           "qwen_image21_attention_dispatch kernel=#{dispatch[:kernel]} " \
           "head_dim=#{dispatch[:head_dim]} total_tokens=#{dispatch[:total_tokens]} " \
           "query_tokens=#{dispatch[:query_tokens]} dispatches=#{count}"
         end.sort
+        lines << "qwen_image21_fast_mma_q8_dispatches count=#{@fast_q8_dispatches}" if @fast_q8_dispatches > 0
+        lines
       end
     end
   end
@@ -877,6 +921,10 @@ module ML::GGUF
       query_tokens : Int32,
     ) : Nil
       TRACE.record_selected(kernel_name, head_dim, total_tokens, query_tokens)
+    end
+
+    def self.record_fast_q8 : Nil
+      TRACE.record_fast_q8
     end
 
     def self.write_summary(io : IO = STDOUT) : Nil
@@ -1050,9 +1098,10 @@ module ML::GGUF
       private def self.encode_quant_projection(
         encoder : ML::Metal::ComputeEncoder, weight : QuantWeight,
         input : ML::MetalBuffer, output : ML::MetalBuffer, batch : Int32,
+        *, fast_mma : Bool = false,
       ) : Bool
-        if q8_batch_enabled?(batch) && weight.type.q8_0?
-          return true if QwenImage21MetalQ8.encode_matmul_to_buffer(encoder, weight, input, output, batch)
+        if (fast_mma || q8_batch_enabled?(batch)) && weight.type.q8_0?
+          return true if QwenImage21MetalQ8.encode_matmul_to_buffer(encoder, weight, input, output, batch, fast_mma: fast_mma)
         end
         encode_shared_projection(encoder, weight, input, output, batch)
       end
@@ -1060,25 +1109,27 @@ module ML::GGUF
       private def self.encode_qkv_projection(
         encoder : ML::Metal::ComputeEncoder, weight : QuantWeight,
         input : ML::MetalBuffer, output : ML::MetalBuffer, batch : Int32,
+        *, fast_mma : Bool = false,
       ) : Bool
         if weight.type.bf16?
           return QwenImage21MetalBF16.encode_matmul_to_buffer(
             encoder, weight, input, output, batch,
           )
         end
-        encode_quant_projection(encoder, weight, input, output, batch)
+        encode_quant_projection(encoder, weight, input, output, batch, fast_mma: fast_mma)
       end
 
       private def self.encode_qkv(
         encoder : ML::Metal::ComputeEncoder, weights : QwenImage21BlockWeights,
         input : ML::MetalBuffer, q : ML::MetalBuffer, k : ML::MetalBuffer,
         v : ML::MetalBuffer, batch : Int32,
+        *, fast_mma : Bool = false,
       ) : Bool
         has_bf16 = weights.to_q.type.bf16? || weights.to_k.type.bf16? || weights.to_v.type.bf16?
-        if has_bf16 || q8_batch_enabled?(batch)
-          return encode_qkv_projection(encoder, weights.to_q, input, q, batch) &&
-                 encode_qkv_projection(encoder, weights.to_k, input, k, batch) &&
-                 encode_qkv_projection(encoder, weights.to_v, input, v, batch)
+        if has_bf16 || fast_mma || q8_batch_enabled?(batch)
+          return encode_qkv_projection(encoder, weights.to_q, input, q, batch, fast_mma: fast_mma) &&
+                 encode_qkv_projection(encoder, weights.to_k, input, k, batch, fast_mma: fast_mma) &&
+                 encode_qkv_projection(encoder, weights.to_v, input, v, batch, fast_mma: fast_mma)
         end
         Qwen35Metal.encode_matmul_many_to_buffers(
           encoder, [weights.to_q, weights.to_k, weights.to_v], input, [q, k, v], batch,
@@ -1338,6 +1389,13 @@ module ML::GGUF
         intermediate = config.intermediate_dim
         dense_attention = ENV["QWEN_IMAGE21_ATTENTION_DENSE_SUFFIX"]? == "1" &&
                           QwenImage21MetalAttentionPolicy.dense_suffix?(image_ids, valid, prefix_tokens)
+        fast_q8, fast_attention = if resident_input && config.head_dim == 128 && config.heads == 32
+                                    QwenImage21MetalFastMmaPolicy.routes(
+                                      ML::Metal::Device.instance.name, image_ids, valid, prefix_tokens,
+                                    )
+                                  else
+                                    {false, false}
+                                  end
         active_tokens = token_count - prefix_tokens
         active_count = active_tokens * dim
         active_bytes = active_count.to_i64 * sizeof(Float32)
@@ -1419,13 +1477,13 @@ module ML::GGUF
               { {weights.to_q, q_buf, "q_projection"},
                 {weights.to_k, active_k_buf, "k_projection"},
                 {weights.to_v, active_v_buf, "v_projection"} }.each do |weight, output, phase|
-                unless encode_qkv_projection(encoder, weight, norm1_buf, output, active_tokens)
+                unless encode_qkv_projection(encoder, weight, norm1_buf, output, active_tokens, fast_mma: fast_q8)
                   raise ArgumentError.new("no resident Metal route for #{phase}")
                 end
                 command, encoder = phase_boundary(probe, command, encoder, phase)
               end
             else
-              unless encode_qkv(encoder, weights, norm1_buf, q_buf, active_k_buf, active_v_buf, active_tokens)
+              unless encode_qkv(encoder, weights, norm1_buf, q_buf, active_k_buf, active_v_buf, active_tokens, fast_mma: fast_q8)
                 raise ArgumentError.new("no resident Metal route for Q/K/V projections")
               end
             end
@@ -1449,10 +1507,11 @@ module ML::GGUF
             encode_attention(
               encoder, q_buf, full_k_buf, full_v_buf, image_ids_buf, key_valid_buf,
               attended_buf, token_count, active_tokens, prefix_tokens, config, dense_attention,
+              fast_mma: fast_attention,
             )
             command, encoder = phase_boundary(probe, command, encoder, "attention")
             unless encode_quant_projection(
-                     encoder, weights.to_out, attended_buf, projected_buf, active_tokens
+                     encoder, weights.to_out, attended_buf, projected_buf, active_tokens, fast_mma: fast_q8,
                    )
               raise ArgumentError.new("no resident Metal route for attention output projection")
             end
@@ -2071,7 +2130,13 @@ module ML::GGUF
         output : ML::MetalBuffer, total_tokens : Int32,
         query_tokens : Int32, query_offset : Int32,
         config : QwenImage21BlockConfig, dense_suffix : Bool = false,
+        *, fast_mma : Bool = false,
       ) : Nil
+        if fast_mma
+          encode_fast_mma_attention(encoder, q, k, v, image_ids, key_valid, output,
+            total_tokens, query_tokens, query_offset, config)
+          return
+        end
         kernel_name = QwenImage21MetalAttentionPolicy.kernel_name(
           config.head_dim, total_tokens, query_tokens,
           query_offset: query_offset,
@@ -2118,6 +2183,32 @@ module ML::GGUF
         QwenImage21MetalAttentionRouteDiagnostics.record_selected(
           kernel_name, config.head_dim, total_tokens, query_tokens,
         )
+      end
+
+      private FAST_MMA_ATTENTION_KERNEL = "qi21_fast_mma_attention_128"
+      private FAST_MMA_ATTENTION_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen_image21/fast_mma_attention.metal") }}
+
+      private def self.encode_fast_mma_attention(
+        encoder : ML::Metal::ComputeEncoder, q : ML::MetalBuffer, k : ML::MetalBuffer,
+        v : ML::MetalBuffer, image_ids : ML::MetalBuffer, key_valid : ML::MetalBuffer,
+        output : ML::MetalBuffer, total_tokens : Int32, query_tokens : Int32, query_offset : Int32,
+        config : QwenImage21BlockConfig,
+      ) : Nil
+        name = FAST_MMA_ATTENTION_KERNEL
+        pipeline = ML::Metal::PipelineCache.get(name) { ML::Metal::ComputePipeline.new(name, FAST_MMA_ATTENTION_SOURCE) }
+        scale = (1.0_f64 / Math.sqrt(config.head_dim)).to_f32
+        params = StaticArray[query_tokens.to_u32, total_tokens.to_u32, config.heads.to_u32,
+          scale.unsafe_as(UInt32), query_offset.to_u32]
+        encoder.set_pipeline(pipeline)
+        encoder.set_buffer(q, 0)
+        encoder.set_buffer(k, 1)
+        encoder.set_buffer(v, 2)
+        encoder.set_buffer(output, 3, ML::Metal::BufferAccess::Write)
+        encoder.set_bytes(params.to_unsafe.as(Void*), 5 * sizeof(UInt32), 4)
+        encoder.set_buffer(image_ids, 5)
+        encoder.set_buffer(key_valid, 6)
+        encoder.dispatch_threadgroups({((query_tokens + 7) // 8) * config.heads, 1, 1}, {32, 1, 1})
+        QwenImage21MetalAttentionRouteDiagnostics.record_selected(name, config.head_dim, total_tokens, query_tokens)
       end
 
       private def self.encode_copy_f32(
