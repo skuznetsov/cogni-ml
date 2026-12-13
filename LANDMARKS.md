@@ -40764,3 +40764,30 @@ Refresh after source/toolchain/device/model/workload changes.
   proof and parity gate after changing mask or suffix semantics.
   Refresh the speed measurement after a kernel, compiler, device,
   checkpoint, or workload-shape change.
+
+## Qwen Image 2.1 Q5_K and Q6_K SIMD-group assignment (2026-12-12)
+
+- At `5b002053`, the M2 Max 64-token Q5_K/Q6_K prototype assigned
+  consecutive SIMD groups to the same output-channel half. It changed
+  both operand read offsets and the accumulator store by the same
+  permutation. The kernel retained local weight decode, the ascending
+  K32 panels and four ordered K8 MMA operations per panel.
+- All six real-weight comparisons over `gate_up`, `to_v`, and
+  `mlp_out` at 1024 and 1145 tokens matched raw Float32 output.
+  Changing only the stores failed all six parity checks. Median
+  paired GPU-time changes ranged from -0.15% to +0.95%, within the
+  corresponding A/A variation.
+- The same-process 36-step `type` comparison kept cached-suffix attention
+  enabled in both arms. The candidate/control GPU ratio was 1.00045
+  across six warm ABBA/BAAB quartets (three wins). Maximum warm A/A
+  drift was 0.684%. Every step selected 32 Q5_K and 64 Q6_K pipelines in
+  the specified arm and matched the pinned latent bytes.
+- All four 512×512, 36-step Euler replays matched pinned PNG,
+  conditioning, final latent, and all 144 step-latent payloads with
+  `cmp`. Grouped Q5_K and Q6_K selections are recorded for each case.
+  The full `type` selection log was truncated by the stderr drain.
+  The separate same-prompt A/B log retained every selection.
+- Keep the previous wide tile assignment. The candidate patch, raw
+  paired timings, and replay verifier are in the local task artifacts
+  under `generation-quality/qwen-q56-grouped-pass8`. Recheck on a
+  changed tile, compiler, device, or checkpoint.
