@@ -6,6 +6,26 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [LM-QWEN-IMAGE21-VAE-HWIO144-2026-12-12] Use the HWIO convolution for the final decoder block
+
+- On Apple M2 Max with `COGNI_IMAGE_VAE_CONV_CONTIGUOUS=1`, the existing
+  HWIO kernel handles the six 3×3 convolutions with 144 output channels
+  in the final Qwen Image 2.1 decoder block. Its last SIMD group is
+  partial. The dispatch retains the same per-output accumulation order
+  and bias placement.
+- The 64/144-channel regression matched all Float32 bits with padded,
+  strided convolution, split row dispatches, and a poisoned destination.
+  The two VAE spec files passed all 19 examples.
+- Four pinned 512px Studio latents replayed with HWIO enabled on both
+  `aaaecf0c` and the 144-channel candidate. Decode time fell by
+  54.00–55.62% (median 54.84% across prompts). The scene ABBA medians
+  were 16.739 s and 7.428 s. Ten decodes passed raw Float32 byte
+  comparisons and matched their pinned Studio PNGs. Stage timings
+  exclude weight loading. The `qwen-vae-hwio144/report.json` replay
+  artifact contains the run order, latent and binary hashes, and stage
+  timings. Recheck after Metal compiler, device, decoder weights,
+  convolution geometry, or dispatch changes.
+
 ### [LM-IDEOGRAM-NF4-K32-WIDE-2026-12-12] Share a locally decoded NF4 panel across 128 tokens
 
 - With `IDEOGRAM46_NF4_CONTIGUOUS_FRAGMENTS=1`, the opt-in

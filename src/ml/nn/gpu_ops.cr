@@ -547,7 +547,8 @@ module ML
         out_channels, in_channels, kernel_h, kernel_w = shape.to_a
         unless ENV["COGNI_IMAGE_VAE_CONV_CONTIGUOUS"]? == "1" &&
                Metal::Device.instance.name == "Apple M2 Max" &&
-               kernel_h == 3 && kernel_w == 3 && out_channels >= 64 && out_channels % 32 == 0
+               kernel_h == 3 && kernel_w == 3 && out_channels >= 64 &&
+               (out_channels % 32 == 0 || out_channels == 144)
           return {Tensor.from_array(values, shape).to_gpu, false}
         end
 

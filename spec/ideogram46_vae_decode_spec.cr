@@ -139,28 +139,31 @@ end
         end
 
         input_shape = ML::Shape.new(1, 7, 9, 3)
-        output_shape = ML::Shape.new(1, 4, 5, 64)
-        weight_shape = ML::Shape.new(64, 3, 3, 3)
-        values = Array(Float32).new(weight_shape.numel) { |i| (i * 17 % 103 - 51) * 0.003_f32 }
         input_values = Array(Float32).new(input_shape.numel) { |i| (i * 23 % 99 - 49) * 0.013_f32 }
-        bias_values = Array(Float32).new(64) { |i| i * 0.011_f32 }
         input = ML::Tensor.from_array(input_values, input_shape).to_gpu
-        bias = ML::Tensor.from_array(bias_values, ML::Shape.new(64)).to_gpu
 
-        outputs = {"0", "1"}.map do |mode|
-          ENV[option] = mode
-          weight, packed = ML::NN::GPUOps.image_vae_conv2d_weights(values, weight_shape)
-          packed.should eq(mode == "1")
-          output = ML::Tensor.new(1, 4, 5, 64, device: ML::Tensor::Device::GPU)
-          ML::NN::GPUOps.conv2d_forward(input, weight, bias, output,
-            stride: 2, padding: 1, rows_per_command: 3, channel_contiguous: packed)
-          output.to_cpu!
-          pixels = output.cpu_data.not_nil!
-          pixels.size.should eq(output_shape.numel)
-          pixels.all?(&.finite?).should be_true
-          pixels.map { |pixel| pixel.unsafe_as(UInt32) }
+        {64, 144}.each do |channels|
+          output_shape = ML::Shape.new(1, 4, 5, channels)
+          weight_shape = ML::Shape.new(channels, 3, 3, 3)
+          values = Array(Float32).new(weight_shape.numel) { |i| (i * 17 % 103 - 51) * 0.003_f32 }
+          bias_values = Array(Float32).new(channels) { |i| i * 0.011_f32 }
+          bias = ML::Tensor.from_array(bias_values, ML::Shape.new(channels)).to_gpu
+
+          outputs = {"0", "1"}.map do |mode|
+            ENV[option] = mode
+            weight, packed = ML::NN::GPUOps.image_vae_conv2d_weights(values, weight_shape)
+            packed.should eq(mode == "1")
+            output = ML::Tensor.from_array(Array(Float32).new(output_shape.numel, Float32::NAN), output_shape).to_gpu
+            ML::NN::GPUOps.conv2d_forward(input, weight, bias, output,
+              stride: 2, padding: 1, rows_per_command: 3, channel_contiguous: packed)
+            output.to_cpu!
+            pixels = output.cpu_data.not_nil!
+            pixels.size.should eq(output_shape.numel)
+            pixels.all?(&.finite?).should be_true
+            pixels.map { |pixel| pixel.unsafe_as(UInt32) }
+          end
+          outputs[0].should eq(outputs[1])
         end
-        outputs[0].should eq(outputs[1])
       ensure
         if previous
           ENV[option] = previous
