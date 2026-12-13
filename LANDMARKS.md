@@ -40711,3 +40711,22 @@ Refresh after source/toolchain/device/model/workload changes.
   runtime or tested device. Evidence is in the task artifact bundle
   under `generation-quality/text-metal-validation` and its linked full
   replays.
+
+## Ideogram NF4 W2 wide tile native screen (2026-12-12)
+
+- The 128-token K32 tile retained in-kernel NF4 decoding and K8
+  accumulation order. The real-weight F32 W2 projection screen at
+  1089 and 1144 rows found 1.90% and 1.76% lower GPU time with exact
+  output. The activation fixture's origin was unverified.
+- On the 1144-token native `type` case, both arms kept the existing
+  wide route enabled. Separate 12-step traces confirmed 34 additional
+  wide F32 W2 selections per step, with 172 total contiguous NF4
+  selections in each arm. All timed and traced final latents matched
+  the pinned latent byte for byte.
+- Four warm ABBA/BAAB groups measured a median candidate/control
+  ratio of 0.99315. The warm A/A drift reached 1.63%, and the measured
+  changes had mixed signs. The prior W2 routing remains in place.
+  The task artifact bundle under `generation-quality/nf4-k32-w2-refresh`
+  retains the candidate diff and the `native-w2-ab-slot3` report.
+  Refresh after changes to the NF4 pipeline, target device, or token
+  geometry.
