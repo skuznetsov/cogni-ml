@@ -40867,3 +40867,45 @@ Refresh after source/toolchain/device/model/workload changes.
   to the worker lifetime, VAE, Metal cleanup, or Studio scheduling.
   Refresh latency measurements on a changed device, host load,
   filesystem cache state, or generation shape.
+
+## Qwen3VL text gate/up projections on Metal (2026-12-13)
+
+- `COGNI_QWEN3VL_TEXT_METAL_GATE_UP=1` opts both native text encoders
+  into the Qwen4 BF16 batch projection on Apple M2 Max for text-only
+  generation with 16–256 input tokens. The preexisting
+  `COGNI_QWEN3VL_TEXT_METAL_DOWN_PROJECTION` switch remains
+  independent. Visual editing and other devices or lengths use the
+  existing CPU path.
+- Gate and up share a single BF16-rounded input upload. The per-encode
+  session stages one raw BF16 weight at a time in 96 MiB of Metal
+  storage. It waits for each command and consumes the BF16-rounded
+  output before reusing the staging buffers. Raw descriptors are
+  checked against the weights' shape and checkpoint identity. The
+  existing CPU activation and residual boundaries are retained.
+- Forty BF16 output comparisons against Accelerate matched using
+  real inputs from the first and last blocks of both checkpoints,
+  including 16, 31, 32, and 33 rows. The four pinned 512×512 prompts
+  exercised all 72 gate/up and 36 down dispatches in each of eight
+  full renders. Literal `cmp` matched all conditioning bundles,
+  final latents, and PNGs against the pinned exact baselines and
+  rejected crossed prompt pairs. All 192 intermediate latents matched
+  (144 Qwen and 48 Ideogram). The focused specs passed 26 examples.
+- A direct Metal buffer contents lookup retained 96 MiB beyond
+  wrapper release in the isolated control. Scoped lookup and release
+  fixed the retention. The encoder resolves all three pointers inside
+  the initial autorelease pool. In one Qwen→Ideogram→Qwen→Ideogram
+  process, tracked live bytes were zero and the driver's idle allocation
+  was 393,216 bytes after every encode. Tracked peak was 120 MiB.
+- After one warm-up per model, the same release binary alternated
+  down-only and all three projections on `type`. Median native encoder
+  time went from 8.62 s to 7.31 s for Qwen and 12.53 s to 7.86 s for
+  Ideogram. All eight timed encodes matched the original conditioning.
+  The separate full-render medians include run-to-run variation in
+  denoise and VAE with unchanged binaries.
+- Run `compare_gate_up_runs.py` from the task artifact directory
+  `generation-quality/text-metal-gate-up` for direct comparisons.
+  The resulting `comparison.json` and `timing-deltas.csv` record
+  reproducible inputs, route counts, binary digests, and the full
+  stage times. Refresh parity after changes to projection arithmetic,
+  checkpoint, geometry, device or compiler. Refresh timing on
+  changes to host load or cache state.

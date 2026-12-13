@@ -144,7 +144,8 @@ module ML::GGUF
     # Load one decoder block's weights in the order consumed by
     # Qwen3VLTextBlock. This expands the pinned block to roughly 0.72 GiB of
     # Float32 arrays, so it is intended for bounded CPU parity probes.
-    def block_weights(layer_index : Int32, *, include_down_projection : Bool = true) : Qwen3VLTextBlockWeights
+    def block_weights(layer_index : Int32, *, include_gate_up_projection : Bool = true,
+                      include_down_projection : Bool = true) : Qwen3VLTextBlockWeights
       unless 0 <= layer_index < NUM_LAYERS
         raise ArgumentError.new("qwen3vl text weights: layer index #{layer_index} outside 0...#{NUM_LAYERS}")
       end
@@ -161,23 +162,29 @@ module ML::GGUF
           k_norm: read_layer_tensor_f32_unlocked(prefix + "self_attn.k_norm.weight", layer_index),
           o_proj: read_layer_tensor_f32_unlocked(prefix + "self_attn.o_proj.weight", layer_index),
           post_attention_layernorm: read_layer_tensor_f32_unlocked(prefix + "post_attention_layernorm.weight", layer_index),
-          gate_proj: read_layer_tensor_f32_unlocked(prefix + "mlp.gate_proj.weight", layer_index),
-          up_proj: read_layer_tensor_f32_unlocked(prefix + "mlp.up_proj.weight", layer_index),
-          down_proj: include_down_projection ?
-            read_layer_tensor_f32_unlocked(prefix + "mlp.down_proj.weight", layer_index) :
-            [] of Float32,
+          gate_proj: include_gate_up_projection ? read_layer_tensor_f32_unlocked(prefix + "mlp.gate_proj.weight", layer_index) : [] of Float32,
+          up_proj: include_gate_up_projection ? read_layer_tensor_f32_unlocked(prefix + "mlp.up_proj.weight", layer_index) : [] of Float32,
+          down_proj: include_down_projection ? read_layer_tensor_f32_unlocked(prefix + "mlp.down_proj.weight", layer_index) : [] of Float32,
         )
       end
     end
 
-    # Return the pinned BF16 down-projection descriptor for the optional text
+    # Return the pinned BF16 MLP projection descriptor for the optional text
     # Metal path. The checkpoint stays owned by this loader until close.
-    def down_projection_source(layer_index : Int32) : NamedTuple(checkpoint: Checkpoint, tensor: Tensor)
+    def mlp_projection_source(layer_index : Int32, projection : String) : NamedTuple(checkpoint: Checkpoint, tensor: Tensor)
       unless 0 <= layer_index < NUM_LAYERS
         raise ArgumentError.new("qwen3vl text weights: layer index #{layer_index} outside 0...#{NUM_LAYERS}")
       end
 
-      name = "model.language_model.layers.#{layer_index}.mlp.down_proj.weight"
+      shape = case projection
+              when "down_proj"
+                [HIDDEN_SIZE.to_i64, INTERMEDIATE_SIZE.to_i64]
+              when "gate_proj", "up_proj"
+                [INTERMEDIATE_SIZE.to_i64, HIDDEN_SIZE.to_i64]
+              else
+                raise ArgumentError.new("qwen3vl text weights: invalid MLP projection #{projection}")
+              end
+      name = "model.language_model.layers.#{layer_index}.mlp.#{projection}.weight"
       @mutex.synchronize do
         raise ArgumentError.new("qwen3vl text weights: loader is closed") if @closed
         source = @tensor_sources[name]?
@@ -195,7 +202,7 @@ module ML::GGUF
         tensor = @checkpoint_tensors[name]? || begin
           descriptor = checkpoint.tensors[name]?
           unless descriptor && descriptor.dtype.bf16? &&
-                 descriptor.shape == [HIDDEN_SIZE.to_i64, INTERMEDIATE_SIZE.to_i64] &&
+                 descriptor.shape == shape &&
                  descriptor.data_bytes == source[:byte_size] &&
                  checkpoint.data_offset + descriptor.data_start == source[:data_offset] &&
                  checkpoint.path == source[:path]

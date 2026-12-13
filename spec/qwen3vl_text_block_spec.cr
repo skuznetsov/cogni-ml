@@ -199,6 +199,30 @@ describe ML::GGUF::Qwen3VLTextBlock do
     rope_theta: 10_000.0_f32,
   )
 
+  it "consumes streamed gate and up outputs at the same BF16 boundaries as CPU outputs" do
+    block = ML::GGUF::Qwen3VLTextBlock
+    weights = qwen3vl_text_block_spec_weights
+    hidden = qwen3vl_text_block_spec_hidden
+    mask = [true, true, true]
+    trace = {} of String => Array(Float32)
+    expected = block.forward(hidden, mask, weights, config, trace: trace)
+    weights.gate_proj.clear
+    weights.up_proj.clear
+    streamed = ->(input : Array(Float32), rows : Int32) {
+      rows.should eq(mask.size)
+      input.should eq(trace["layers.0.post_attention_layernorm"])
+      {gate: trace["layers.0.mlp.gate_proj"], up: trace["layers.0.mlp.up_proj"]}
+    }
+    block.forward(hidden, mask, weights, config, streamed_gate_up_projection: streamed).should eq(expected)
+
+    truncated = ->(_input : Array(Float32), _rows : Int32) {
+      {gate: trace["layers.0.mlp.gate_proj"], up: [] of Float32}
+    }
+    expect_raises(ArgumentError, "gate/up projection output shape mismatch") do
+      block.forward(hidden, mask, weights, config, streamed_gate_up_projection: truncated)
+    end
+  end
+
   it "matches an independent PyTorch BF16 tiny GQA decoder-layer oracle" do
     # Golden values were generated independently with PyTorch 2.6.0 CPU BF16
     # (the pinned reference venv) using F.linear, Qwen3-VL RMSNorm/RoPE/eager

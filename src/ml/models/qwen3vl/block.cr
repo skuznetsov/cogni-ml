@@ -111,6 +111,8 @@ module ML::GGUF
   end
 
   module Qwen3VLTextBlock
+    alias GateUpProjection = Proc(Array(Float32), Int32, NamedTuple(gate: Array(Float32), up: Array(Float32)))
+
     {% if flag?(:darwin) %}
       @[Link(framework: "Accelerate")]
       lib LibQwen3VLAccelerate
@@ -143,6 +145,7 @@ module ML::GGUF
       position_ids : Array(Tuple(Int32, Int32, Int32))? = nil,
       visual_token_mask : Array(Bool)? = nil,
       deepstack_visual_embeds : Array(Float32)? = nil,
+      streamed_gate_up_projection : GateUpProjection? = nil,
       streamed_down_projection : Proc(Array(Float32), Int32, Array(Float32))? = nil,
     ) : Array(Float32)
       hidden_dim = config.hidden_dim
@@ -153,7 +156,9 @@ module ML::GGUF
       unless attention_mask.size == token_count
         raise ArgumentError.new("attention_mask size mismatch")
       end
-      validate_weights!(weights, config, validate_down_projection: streamed_down_projection.nil?)
+      validate_weights!(weights, config,
+        validate_gate_up_projection: streamed_gate_up_projection.nil?,
+        validate_down_projection: streamed_down_projection.nil?)
 
       # The text encoder's hidden states, linear outputs, RMSNorm outputs, and
       # residuals are BF16 module values. Decode-to-F32 inputs are rounded here.
@@ -207,15 +212,25 @@ module ML::GGUF
         residual, token_count, weights.post_attention_layernorm, config
       )
       trace_boundary(trace, "layers.0.post_attention_layernorm", normalized)
-      gate = linear(
-        normalized, token_count, hidden_dim, config.intermediate_dim, weights.gate_proj,
-        config.projection_backend,
-      )
+      if projection = streamed_gate_up_projection
+        projected = projection.call(normalized, token_count)
+        gate = projected[:gate]
+        up = projected[:up]
+        expected_size = token_count * config.intermediate_dim
+        unless gate.size == expected_size && up.size == expected_size
+          raise ArgumentError.new("gate/up projection output shape mismatch")
+        end
+      else
+        gate = linear(
+          normalized, token_count, hidden_dim, config.intermediate_dim, weights.gate_proj,
+          config.projection_backend,
+        )
+        up = linear(
+          normalized, token_count, hidden_dim, config.intermediate_dim, weights.up_proj,
+          config.projection_backend,
+        )
+      end
       trace_boundary(trace, "layers.0.mlp.gate_proj", gate)
-      up = linear(
-        normalized, token_count, hidden_dim, config.intermediate_dim, weights.up_proj,
-        config.projection_backend,
-      )
       trace_boundary(trace, "layers.0.mlp.up_proj", up)
       activated = Array(Float32).new(gate.size, 0.0_f32)
       gate.size.times do |index|
@@ -327,7 +342,8 @@ module ML::GGUF
 
     private def self.validate_weights!(weights : Qwen3VLTextBlockWeights,
                                        config : Qwen3VLTextBlockConfig,
-                                       *, validate_down_projection : Bool = true) : Nil
+                                       *, validate_gate_up_projection : Bool,
+                                       validate_down_projection : Bool) : Nil
       hidden_dim = config.hidden_dim
       query_dim = config.heads * config.head_dim
       kv_dim = config.kv_heads * config.head_dim
@@ -340,8 +356,10 @@ module ML::GGUF
       validate_vector!(weights.k_norm, config.head_dim, "k_norm")
       validate_matrix!(weights.o_proj, hidden_dim, query_dim, "o_proj")
       validate_vector!(weights.post_attention_layernorm, hidden_dim, "post_attention_layernorm")
-      validate_matrix!(weights.gate_proj, intermediate_dim, hidden_dim, "gate_proj")
-      validate_matrix!(weights.up_proj, intermediate_dim, hidden_dim, "up_proj")
+      if validate_gate_up_projection
+        validate_matrix!(weights.gate_proj, intermediate_dim, hidden_dim, "gate_proj")
+        validate_matrix!(weights.up_proj, intermediate_dim, hidden_dim, "up_proj")
+      end
       if validate_down_projection
         validate_matrix!(weights.down_proj, hidden_dim, intermediate_dim, "down_proj")
       end

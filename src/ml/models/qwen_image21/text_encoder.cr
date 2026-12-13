@@ -3,7 +3,7 @@ require "json"
 require "../qwen35/tokenizer"
 require "../qwen3vl/block"
 require "../qwen3vl/weights"
-require "../qwen3vl/metal_streamed_down_projection"
+require "../qwen3vl/metal_streamed_mlp"
 require "../qwen3vl/vision"
 
 module ML::QwenImage21
@@ -101,22 +101,22 @@ module ML::QwenImage21
       attention_mask = Array(Bool).new(token_count, true)
       hidden = @weights.embedding_rows_f32(input.raw_token_ids)
       config = text_block_config
-      streamed_down = if ML::GGUF::Qwen3VLTextMetalDownProjection.enabled_for_rows?(token_count)
-                       ML::GGUF::Qwen3VLTextMetalDownProjection.new
-                     end
+      metal_mlp = ML::GGUF::Qwen3VLTextMetalMlp.for_rows(token_count)
 
       begin
         0.upto(ML::GGUF::Qwen3VLTextWeights::NUM_LAYERS - 1) do |layer|
           layer_started = Time.instant
-          hidden = forward_layer(hidden, attention_mask, layer.to_i32, config, streamed_down)
+          hidden = forward_layer(hidden, attention_mask, layer.to_i32, config, metal_mlp)
           if progress
             elapsed_ms = (Time.instant - layer_started).total_milliseconds.round(3)
-            route = streamed_down ? "metal" : "cpu"
-            puts "text_layer index=#{layer} elapsed_ms=#{elapsed_ms} tokens=#{token_count} down_projection=#{route}"
+            down_route = metal_mlp.try(&.down_enabled?) ? "metal" : "cpu"
+            gate_up_route = metal_mlp.try(&.gate_up_enabled?) ? "metal" : "cpu"
+            puts "text_layer index=#{layer} elapsed_ms=#{elapsed_ms} tokens=#{token_count} down_projection=#{down_route} gate_up_projection=#{gate_up_route}"
           end
         end
-        if progress && (session = streamed_down)
-          puts "text_metal_down_projection count=#{session.projection_count} rows=#{token_count}"
+        if progress && (session = metal_mlp)
+          puts "text_metal_down_projection count=#{session.down_projection_count} rows=#{token_count}" if session.down_enabled?
+          puts "text_metal_gate_up count=#{session.gate_up_projection_count} rows=#{token_count}" if session.gate_up_enabled?
         end
 
         retained = Array(Float32).new(input.retained_rows.size * HIDDEN_SIZE)
@@ -127,7 +127,7 @@ module ML::QwenImage21
         raise "Qwen-Image 2.1 text encoder produced non-finite features" unless retained.all?(&.finite?)
         retained
       ensure
-        streamed_down.try(&.close)
+        metal_mlp.try(&.close)
       end
     end
 
@@ -240,16 +240,21 @@ module ML::QwenImage21
     private def forward_layer(hidden : Array(Float32), attention_mask : Array(Bool),
                               layer : Int32,
                               config : ML::GGUF::Qwen3VLTextBlockConfig,
-                              streamed_down : ML::GGUF::Qwen3VLTextMetalDownProjection? = nil) : Array(Float32)
-      weights = @weights.block_weights(layer, include_down_projection: streamed_down.nil?)
-      down_projection = if session = streamed_down
-                          source = @weights.down_projection_source(layer)
-                          ->(input : Array(Float32), rows : Int32) {
-                            session.project(source[:checkpoint], source[:tensor], input, rows)
-                          }
+                              metal_mlp : ML::GGUF::Qwen3VLTextMetalMlp?) : Array(Float32)
+      weights = @weights.block_weights(layer,
+        include_gate_up_projection: !metal_mlp.try(&.gate_up_enabled?),
+        include_down_projection: !metal_mlp.try(&.down_enabled?))
+      gate_up_projection = if metal_mlp && metal_mlp.gate_up_enabled?
+                             metal_mlp.gate_up_projection(
+                               @weights.mlp_projection_source(layer, "gate_proj"),
+                               @weights.mlp_projection_source(layer, "up_proj"))
+                           end
+      down_projection = if metal_mlp && metal_mlp.down_enabled?
+                          metal_mlp.down_projection(@weights.mlp_projection_source(layer, "down_proj"))
                         end
       ML::GGUF::Qwen3VLTextBlock.forward(
         hidden, attention_mask, weights, config,
+        streamed_gate_up_projection: gate_up_projection,
         streamed_down_projection: down_projection,
       )
     end
