@@ -311,6 +311,30 @@ changes from -2.94% to +2.62%. The A/A group differed by 0.18%. This
 denoise estimate applies to the measured poster and is less stable
 than the isolated projection speedup.
 
+### K16 double-buffered staging in the 128-token NF4 tile (2026-12-12)
+
+The scratch shader alternates two K16 weight and activation panels while
+retaining the production 128×32 output tile, eight SIMD groups, and the
+ascending K8 sequence in each output accumulator. The measured static
+threadgroup storage is 20 KiB for both shaders. The candidate stages the
+next panel after the current SIMD group finishes its MMA and reuses an
+NF4 scale across four K16 panels. The final barrier protects the MMA
+readers before the input scratch is reused for output.
+
+On M2 Max, eight ABBA/BAAB groups per case compared the candidate with
+the K32 shader at `aaaecf0c`. The six cases used real checkpoint
+`w1` and `w3` with F32 output and QKV with BF16 output, each at
+1122 and 1145 tokens. Every output matched bitwise. Candidate median GPU
+command time increased 10.03–11.08% across cases (median 10.71%). K16
+lost all 48 paired groups, and the largest absolute per-case duplicate
+baseline median was 1.42%. Keep K32 for this corridor. The screen tests
+the combined change to staging and scale reuse and leaves the
+contributions of scheduling and operand delivery unresolved.
+
+The `nf4-k16-screen` artifact contains the two shaders, source hashes,
+individual command times, and `summary.json`. Refresh after a compiler,
+device, projection geometry, or staging change.
+
 ## Native prompt preparation
 
 The Crystal text encoder uses the BF16 snapshot's Qwen3-VL text weights

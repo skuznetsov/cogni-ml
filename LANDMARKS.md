@@ -55,6 +55,12 @@ Rich landmarks include full State/Relations/Evidence structure.
   byte. Refresh after compiler, device, checkpoint or geometry changes.
   [Evidence](docs/ideogram46-metal-frontier.md#simd-group-assignment-in-the-128-token-nf4-tile-2026-12-12).
 
+- K16 double-buffered staging retained the K8 sequence and 20 KiB of
+  threadgroup memory. It matched all projection bytes but took
+  10.03–11.08% more GPU time across six M2 Max cases, losing every paired
+  group. Keep the K32 route for this geometry.
+  [Evidence](docs/ideogram46-metal-frontier.md#k16-double-buffered-staging-in-the-128-token-nf4-tile-2026-12-12).
+
 ### [LM-QWEN-IMAGE21-Q8-EIGHT-ROWS-2026-12-12] Reuse packed Q8 blocks across eight input rows
 
 - On Apple M2 Max, `QWEN_IMAGE21_Q8_STATIC_8_ROWS=1` extends the static
