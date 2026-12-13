@@ -218,6 +218,26 @@ Rich landmarks include full State/Relations/Evidence structure.
   route. Recheck after compiler, device, checkpoint, scheduler, or
   geometry changes. [Evidence](docs/qwen-image21-gguf-frontier.md#eight-input-rows-per-q8-register-tile-on-m2-max-2026-12-12).
 
+### [LM-QWEN-IMAGE21-Q8-BLOCKED-MMA-2026-12-12] Keep the exact register projections
+
+- The M2 Max prototype reused Qwen4 FP32 blocked MMA for Qwen Image
+  Q8_0 Q, K, and output projections after text-prefix caching. An
+  isolated real projection dropped from 15.1–15.8 ms to 4.14–4.28 ms,
+  with relative RMS around 1.1e-6 before rounding.
+- The four pinned 36-step prompts preserved conditioning and the cold
+  step. Native denoise decreased from 164.825 to 109.629 s for scene,
+  160.108 to 107.971 s for layout, 165.052 to 123.944 s for type, and
+  172.588 to 135.454 s for materials. Layout, type, and materials used
+  the same DiT executable for both arms and alternated the first arm
+  across cases. The scene control used a separate DiT executable.
+- None reproduced the original PNG bytes. Scene and materials passed
+  the declared numerical gate. Layout and type exceeded its 1e-3
+  trajectory RMS limit and had maximum RGB8 deltas of 18, against a
+  ceiling of 16. Retain the exact register route. The prototype patch
+  and four full replay comparisons are in the local
+  `qwen-q8-mma-validation` artifacts. Refresh after projection arithmetic,
+  checkpoint, solver, or geometry changes.
+
 ### [LM-IDEOGRAM-QUERY8-2026-12-12] Eight queries share an eight-key K/V tile
 
 - `IDEOGRAM46_ATTENTION_QUERY8=1` uses 256 threads on the existing
