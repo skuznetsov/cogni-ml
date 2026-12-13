@@ -41191,3 +41191,20 @@ Refresh after source/toolchain/device/model/workload changes.
 - See `generation-quality/denoise-live-optimization/studio-paired-v2/`,
   `q-screen.log`, and `attention-probe.log`. Recheck parity after
   cache-route, kernel, or Metal compiler changes.
+
+## Ideogram 4.6 fused NF4 gate/up and SwiGLU (2026-12-13)
+
+- The M2 Max wide, contiguous NF4 route fuses the gate and up projections
+  with the existing BF16-rounded SwiGLU epilogue on the qualified
+  4,608→12,288 shape at 1,089–1,152 tokens. The two projections keep
+  separate packed weights, scales, codebooks, and K8 accumulators.
+  The activation load is shared and the only result written is the
+  rounded activation for w2. Set `IDEOGRAM46_NF4_FUSED_GATE_UP=0`
+  to restore the separate projections and epilogue.
+- The three real-weight kernel shapes matched byte for byte and took
+  8.3–10.4% less time. A 12-step denoise ABBA with the pinned poster
+  conditioning fell from a 50.117 s median to 48.097 s (4.03%).
+  All four final latents matched the pinned bytes. See
+  `generation-quality/denoise-live-optimization/ideogram-fuse-screen-v2.log`
+  and `i-fuse-abba.log`. Refresh on packed layout, SIMD layout, BF16
+  rounding, or Metal compiler changes.

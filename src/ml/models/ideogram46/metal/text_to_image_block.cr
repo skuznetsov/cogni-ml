@@ -27,6 +27,7 @@
       class Workspace
         getter tokens : Int32
         getter? query_tiled_attention : Bool
+        getter? fused_gate_up : Bool
         getter modulation : ML::MetalBuffer
         getter qkv : ML::MetalBuffer
         getter q : ML::MetalBuffer
@@ -46,6 +47,11 @@
           @query_tiled_attention = (1024..1536).includes?(tokens) &&
                                    ENV["IDEOGRAM46_ATTENTION_QUERY_TILE"]? == "1" &&
                                    ML::Metal::Device.instance.name == "Apple M2 Max"
+          @fused_gate_up = (1089..1152).includes?(tokens) &&
+                           ENV["IDEOGRAM46_NF4_FUSED_GATE_UP"]? != "0" &&
+                           ENV["IDEOGRAM46_NF4_CONTIGUOUS_FRAGMENTS"]? == "1" &&
+                           ENV["IDEOGRAM46_NF4_WIDE"]? == "1" &&
+                           ML::Metal::Device.instance.name == "Apple M2 Max"
           hidden_bytes = tokens.to_i64 * HIDDEN * sizeof(Float32)
           mlp_bytes = tokens.to_i64 * MLP_DIM * sizeof(Float32)
           @modulation, @qkv, @q, @k, @v, @temporary, @residual, @gate, @up, @activated = allocate(
@@ -157,10 +163,13 @@
           View.new(input), residual, tokens, HIDDEN)
 
         BlockOps.normalize_scale(encoder, residual, View.new(ffn_norm1), modulation(work, 2), scratch, tokens, HIDDEN)
-        gate, up, activated = View.new(work.gate), View.new(work.up), View.new(work.activated)
-        w1.encode(encoder, scratch, gate, tokens)
-        w3.encode(encoder, scratch, up, tokens)
-        BlockOps.swiglu(encoder, gate, up, activated, tokens * MLP_DIM)
+        activated = View.new(work.activated)
+        unless work.fused_gate_up? && w1.encode_fused_gate_up(encoder, w3, scratch, activated, tokens)
+          gate, up = View.new(work.gate), View.new(work.up)
+          w1.encode(encoder, scratch, gate, tokens)
+          w3.encode(encoder, scratch, up, tokens)
+          BlockOps.swiglu(encoder, gate, up, activated, tokens * MLP_DIM)
+        end
         w2.encode(encoder, activated, scratch, tokens)
         BlockOps.normalize_residual(encoder, scratch, View.new(ffn_norm2), modulation(work, 3), residual,
           View.new(output), tokens, HIDDEN)
