@@ -79,6 +79,7 @@ module ML::Ideogram46
       @streamed_gate_up_projection_count = 0
       metal_projections = nil.as(MetalProjections?)
       begin
+        checkpoint.unchanged!(snapshot) if checkpoint == @retained_checkpoint
         tensors = checkpoint.tensors
         embedding = tensor(tensors, "language_model.embed_tokens.weight", VOCAB, HIDDEN)
         hidden = read_embedding_rows(checkpoint, embedding, tokens, snapshot)

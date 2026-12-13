@@ -119,6 +119,25 @@ describe ML::Video::CheckpointFile do
     end
   end
 
+  it "rejects a replacement snapshot when a retained descriptor is still readable" do
+    with_video_checkpoint(checkpoint_header, Bytes.new(8)) do |path|
+      admitted = File.info(path)
+      file = ML::Video::CheckpointFile.new(path, expected_info: admitted)
+      begin
+        with_video_checkpoint(checkpoint_header, Bytes.new(8)) do |replacement|
+          File.utime(Time.utc(2020, 1, 1), admitted.modification_time, replacement)
+          File.rename(replacement, path)
+          file.unchanged!
+          expect_raises(ArgumentError, /changed after admission/) do
+            file.unchanged!(File.info(path))
+          end
+        end
+      ensure
+        file.close
+      end
+    end
+  end
+
   it "admits a scalar and preserves the original descriptor without CPU decoding" do
     with_video_checkpoint(checkpoint_header(shape: "[]", offsets: "[0,4]"), Bytes[0, 0, 128, 63]) do |path|
       file = ML::Video::CheckpointFile.new(path)

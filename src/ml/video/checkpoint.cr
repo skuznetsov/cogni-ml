@@ -63,10 +63,11 @@ module ML::Video
       close
     end
 
-    def unchanged! : Nil
+    def unchanged!(expected_info : File::Info = @initial_info) : Nil
       raise ArgumentError.new("Checkpoint is closed") if @closed
       info = @io.info
-      unless info.same_file?(@initial_info) && info.size == @initial_info.size && info.modification_time == @initial_info.modification_time
+      unless info.same_file?(expected_info) && info.size == expected_info.size &&
+             info.modification_time == expected_info.modification_time
         raise ArgumentError.new("Checkpoint changed after admission")
       end
     end
