@@ -27,6 +27,9 @@ module ML::Ideogram46
     private alias MetalProjections = ML::GGUF::Qwen3VLTextMetalProjections
     @tokenizer : ML::GGUF::Qwen35Tokenizer
     getter streamed_attention_projection_count : Int32 = 0
+    getter streamed_gqa_count : Int32 = 0
+    getter streamed_gqa_fallback_rows : Int32 = 0
+    getter streamed_gqa_elapsed : Time::Span = Time::Span.zero
     getter streamed_down_projection_count : Int32 = 0
     getter streamed_gate_up_projection_count : Int32 = 0
 
@@ -62,6 +65,9 @@ module ML::Ideogram46
       snapshot = File.info(@weights_path)
       checkpoint = Checkpoint.new(@weights_path, expected_info: snapshot)
       @streamed_attention_projection_count = 0
+      @streamed_gqa_count = 0
+      @streamed_gqa_fallback_rows = 0
+      @streamed_gqa_elapsed = Time::Span.zero
       @streamed_down_projection_count = 0
       @streamed_gate_up_projection_count = 0
       metal_projections = nil.as(MetalProjections?)
@@ -103,6 +109,7 @@ module ML::Ideogram46
                             end
           hidden = Block.forward(
             hidden, mask, weights, config,
+            streamed_gqa_attention: metal_projections.try { |session| session.gqa_attention if session.gqa_enabled? },
             streamed_attention_projections: attention_projections,
             streamed_gate_up_projection: gate_up_projection,
             streamed_down_projection: down_projection,
@@ -113,6 +120,9 @@ module ML::Ideogram46
           end
         end
         @streamed_attention_projection_count = metal_projections.try(&.attention_projection_count) || 0
+        @streamed_gqa_count = metal_projections.try(&.gqa_count) || 0
+        @streamed_gqa_fallback_rows = metal_projections.try(&.gqa_fallback_rows) || 0
+        @streamed_gqa_elapsed = metal_projections.try(&.gqa_elapsed) || Time::Span.zero
         @streamed_down_projection_count = metal_projections.try(&.down_projection_count) || 0
         @streamed_gate_up_projection_count = metal_projections.try(&.gate_up_projection_count) || 0
         raise "Ideogram text encoder produced non-finite features" unless packed.all?(&.finite?)

@@ -10,7 +10,7 @@ require "./block"
 {% end %}
 
 module ML::GGUF
-  # Opt-in text-only BF16 projections for the Qwen-Image and Ideogram encoders.
+  # Opt-in text-only Metal operations for the Qwen-Image and Ideogram encoders.
   class Qwen3VLTextMetalProjections
     MIN_ROWS      =     16
     MAX_ROWS      =    256
@@ -20,6 +20,17 @@ module ML::GGUF
     ATTENTION_ENV = "COGNI_QWEN3VL_TEXT_METAL_ATTENTION"
     DOWN_ENV      = "COGNI_QWEN3VL_TEXT_METAL_DOWN_PROJECTION"
     GATE_UP_ENV   = "COGNI_QWEN3VL_TEXT_METAL_GATE_UP"
+    GQA_ENV       = "COGNI_QWEN3VL_TEXT_METAL_GQA"
+    private GQA_HEADS     =  32
+    private GQA_CHANNELS  = 128
+    private GQA_Q_BYTES   = MAX_ROWS.to_i64 * HIDDEN * sizeof(Float32)
+    private GQA_K_BYTES   = MAX_ROWS.to_i64 * KV_HIDDEN * sizeof(Float32)
+    private GQA_K         = GQA_Q_BYTES
+    private GQA_V         = GQA_K + GQA_K_BYTES
+    private GQA_OUTPUT    = GQA_V + GQA_K_BYTES
+    private GQA_MASK      = GQA_OUTPUT + GQA_Q_BYTES
+    private GQA_FALLBACK  = GQA_MASK + MAX_ROWS
+    private GQA_SOURCE    = {{ read_file("#{__DIR__}/../../metal/kernels/qwen3vl/text_gqa.metal") }}
 
     alias Checkpoint = ML::Video::CheckpointFile
     alias Tensor = ML::Video::CheckpointTensor
@@ -35,6 +46,12 @@ module ML::GGUF
     getter gate_up_projection_count : Int32 = 0
     getter? down_enabled : Bool
     getter? gate_up_enabled : Bool
+    getter? gqa_enabled : Bool
+    getter gqa_count : Int32 = 0
+    getter gqa_fallback_rows : Int32 = 0
+    getter gqa_elapsed : Time::Span = Time::Span.zero
+    @gqa_buffer : ML::MetalBuffer? = nil
+    @gqa_contents = Pointer(UInt8).null
     @weight_buffer : ML::MetalBuffer? = nil
     @input_buffer : ML::MetalBuffer? = nil
     @output_buffer : ML::MetalBuffer? = nil
@@ -49,15 +66,16 @@ module ML::GGUF
       down = ENV[DOWN_ENV]? == "1"
       gate_up = ENV[GATE_UP_ENV]? == "1"
       attention = ENV[ATTENTION_ENV]? == "1"
-      return unless down || gate_up || attention
+      gqa = ENV[GQA_ENV]? == "1"
+      return unless down || gate_up || attention || gqa
       {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
         if ML::Metal::Device.init! && ML::Metal::Device.instance.name == "Apple M2 Max"
-          new(down_enabled: down, gate_up_enabled: gate_up, attention_enabled: attention)
+          new(down_enabled: down, gate_up_enabled: gate_up, attention_enabled: attention, gqa_enabled: gqa)
         end
       {% end %}
     end
 
-    private def initialize(*, @down_enabled : Bool, @gate_up_enabled : Bool, @attention_enabled : Bool)
+    private def initialize(*, @down_enabled : Bool, @gate_up_enabled : Bool, @attention_enabled : Bool, @gqa_enabled : Bool)
       {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
         @closed = false
         begin
@@ -66,15 +84,21 @@ module ML::GGUF
           device = ML::Metal::Device.instance
           raise "Qwen3VL text Metal projections is scoped to Apple M2 Max" unless device.name == "Apple M2 Max"
           with_projection_pool(-> do
-            max_weight_dim = @down_enabled || @gate_up_enabled ? INTERMEDIATE : HIDDEN
-            @weight_buffer = ML::MetalBuffer.new(HIDDEN.to_i64 * max_weight_dim * sizeof(UInt16))
-            @input_buffer = ML::MetalBuffer.new(MAX_ROWS.to_i64 * (@down_enabled ? INTERMEDIATE : HIDDEN) * sizeof(Float32))
-            @output_buffer = ML::MetalBuffer.new(MAX_ROWS.to_i64 * (@gate_up_enabled ? INTERMEDIATE : HIDDEN) * sizeof(Float32))
-            # Metal can retain shared buffers through autoreleased objects even
-            # for a contents lookup. Resolve the host views inside the pool.
-            @weight_contents = @weight_buffer.not_nil!.contents.as(UInt8*)
-            @input_contents = @input_buffer.not_nil!.contents.as(Float32*)
-            @output_contents = @output_buffer.not_nil!.contents.as(Float32*)
+            if @down_enabled || @gate_up_enabled || @attention_enabled
+              max_weight_dim = @down_enabled || @gate_up_enabled ? INTERMEDIATE : HIDDEN
+              @weight_buffer = ML::MetalBuffer.new(HIDDEN.to_i64 * max_weight_dim * sizeof(UInt16))
+              @input_buffer = ML::MetalBuffer.new(MAX_ROWS.to_i64 * (@down_enabled ? INTERMEDIATE : HIDDEN) * sizeof(Float32))
+              @output_buffer = ML::MetalBuffer.new(MAX_ROWS.to_i64 * (@gate_up_enabled ? INTERMEDIATE : HIDDEN) * sizeof(Float32))
+              # Metal can retain shared buffers through autoreleased objects
+              # even for a contents lookup. Resolve host views inside the pool.
+              @weight_contents = @weight_buffer.not_nil!.contents.as(UInt8*)
+              @input_contents = @input_buffer.not_nil!.contents.as(Float32*)
+              @output_contents = @output_buffer.not_nil!.contents.as(Float32*)
+            end
+            if @gqa_enabled
+              @gqa_buffer = ML::MetalBuffer.new(GQA_FALLBACK + MAX_ROWS * GQA_HEADS)
+              @gqa_contents = @gqa_buffer.not_nil!.contents.as(UInt8*)
+            end
             nil
           end)
         rescue ex
@@ -87,6 +111,94 @@ module ML::GGUF
       {% else %}
         raise "Qwen3VL text Metal projections requires Apple Silicon Metal"
       {% end %}
+    end
+
+    def gqa_attention : Qwen3VLTextBlock::GqaAttention
+      raise ArgumentError.new("Qwen3VL streamed GQA is disabled") unless gqa_enabled?
+      ->compute_gqa(Array(Float32), Array(Float32), Array(Float32), Array(Bool))
+    end
+
+    private def compute_gqa(q : Array(Float32), k : Array(Float32),
+                            v : Array(Float32), mask : Array(Bool)) : Array(Float32)
+      ensure_open!
+      rows = mask.size
+      unless rows.in?(MIN_ROWS..MAX_ROWS) && q.size == rows * HIDDEN &&
+             k.size == rows * KV_HIDDEN && v.size == k.size
+        raise ArgumentError.new("Invalid Qwen3VL streamed GQA input shape")
+      end
+      {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+        started = Time.instant
+        head_rows = rows * GQA_HEADS
+        scale = 1.0_f32 / Math.sqrt(GQA_CHANNELS.to_f64).to_f32
+        result = Array(Float32).new(q.size, 0.0_f32)
+        unless normal_attention_inputs?(q) && normal_attention_inputs?(k) && normal_attention_inputs?(v)
+          head_rows.times { |row| repair_gqa_row(q, k, v, mask, result, row, scale) }
+          @gqa_elapsed += Time.instant - started
+          return result
+        end
+        buffer = @gqa_buffer.not_nil!
+        @gqa_contents.as(Float32*).copy_from(q.to_unsafe, q.size)
+        (@gqa_contents + GQA_K).as(Float32*).copy_from(k.to_unsafe, k.size)
+        (@gqa_contents + GQA_V).as(Float32*).copy_from(v.to_unsafe, v.size)
+        mask.each_with_index { |visible, index| @gqa_contents[GQA_MASK + index] = visible ? 1_u8 : 0_u8 }
+        output = (@gqa_contents + GQA_OUTPUT).as(Float32*)
+        fallback = @gqa_contents + GQA_FALLBACK
+        head_rows.times { |index| fallback[index] = 0xff_u8 }
+        q.size.times { |index| output.as(UInt32*)[index] = 0x7fc10000_u32 }
+        submit(->(encoder : ML::Metal::ComputeEncoder) do
+          encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen3vl_text_gqa", GQA_SOURCE))
+          q_bytes = q.size.to_i64 * sizeof(Float32)
+          k_bytes = k.size.to_i64 * sizeof(Float32)
+          encoder.set_buffer(buffer, 0, length: q_bytes)
+          encoder.set_buffer(buffer, 1, offset: GQA_K, length: k_bytes)
+          encoder.set_buffer(buffer, 2, offset: GQA_V, length: k_bytes)
+          encoder.set_buffer(buffer, 3, offset: GQA_MASK, length: rows.to_i64)
+          encoder.set_buffer(buffer, 4, ML::Metal::BufferAccess::Write, offset: GQA_OUTPUT, length: q_bytes)
+          encoder.set_value(scale, 5)
+          encoder.set_buffer(buffer, 6, ML::Metal::BufferAccess::Write, offset: GQA_FALLBACK, length: head_rows.to_i64)
+          encoder.dispatch_threadgroups({rows, GQA_HEADS, 1}, {GQA_CHANNELS, 1, 1})
+          nil
+        end)
+        head_rows.times do |row|
+          case fallback[row]
+          when 0
+            offset = row * GQA_CHANNELS
+            GQA_CHANNELS.times do |column|
+              index = offset + column
+              value = output[index]
+              raise "Qwen3VL streamed GQA produced unwritten/non-finite output at #{index}" unless value.finite?
+              result[index] = value
+            end
+          when 1
+            repair_gqa_row(q, k, v, mask, result, row, scale)
+          else
+            raise "Qwen3VL streamed GQA produced unwritten status at head row #{row}"
+          end
+        end
+        @gqa_count += 1
+        @gqa_elapsed += Time.instant - started
+        result
+      {% else %}
+        raise "Qwen3VL text Metal GQA requires Apple Silicon Metal"
+      {% end %}
+    end
+
+    private def normal_attention_inputs?(values : Array(Float32)) : Bool
+      # The M2 Max path only needs normal FP32 arithmetic. The input bounds
+      # and the exp range produce terms whose smallest nonzero cancellation
+      # stays normal in both ordered reductions.
+      values.all? do |value|
+        magnitude = value.unsafe_as(UInt32) & 0x7fffffff_u32
+        magnitude == 0 || magnitude.in?(0x2b800000_u32..0x51000000_u32) # 2^-40..2^35
+      end
+    end
+
+    private def repair_gqa_row(q : Array(Float32), k : Array(Float32), v : Array(Float32),
+                               mask : Array(Bool), result : Array(Float32), row : Int32, scale : Float32) : Nil
+      query, head = row.divmod(GQA_HEADS)
+      Qwen3VLTextBlock.sdpa_f32_causal_gqa_row(q, k, v, mask, result, query, head,
+        GQA_HEADS, KV_HIDDEN // GQA_CHANNELS, GQA_CHANNELS, scale)
+      @gqa_fallback_rows += 1
     end
 
     def attention_projections(query : Source, key : Source, value : Source,
@@ -162,26 +274,13 @@ module ML::GGUF
         output_count = rows * output_dim
         output_count.times { |index| output_ptr.as(UInt32*)[index] = 0x7fc10000_u32 }
 
-        # Command and encoder temporaries can hold Metal buffers after
-        # synchronous completion. Drain them before reusing the buffers.
-        with_projection_pool(-> do
-          command = ML::Metal::CommandBuffer.new
-          begin
-            encoder = ML::Metal::ComputeEncoder.new(command)
-            begin
-              unless Batch.encode(encoder, ML::GGUF::TensorType::BF16,
-                       View.new(weight_buffer, 0_i64, weight_size),
-                       View.new(input_buffer, 0_i64, rows.to_i64 * input_dim * sizeof(Float32)),
-                       View.new(output_buffer, 0_i64, output_count.to_i64 * sizeof(Float32)),
-                       input_dim, output_dim, rows)
-                raise ArgumentError.new("Qwen4 BatchProjection rejected streamed Qwen3VL #{name}")
-              end
-            ensure
-              encoder.end_encoding
-            end
-            command.commit_and_wait
-          ensure
-            command.discard unless command.committed?
+        submit(->(encoder : ML::Metal::ComputeEncoder) do
+          unless Batch.encode(encoder, ML::GGUF::TensorType::BF16,
+                   View.new(weight_buffer, 0_i64, weight_size),
+                   View.new(input_buffer, 0_i64, rows.to_i64 * input_dim * sizeof(Float32)),
+                   View.new(output_buffer, 0_i64, output_count.to_i64 * sizeof(Float32)),
+                   input_dim, output_dim, rows)
+            raise ArgumentError.new("Qwen4 BatchProjection rejected streamed Qwen3VL #{name}")
           end
           nil
         end)
@@ -199,6 +298,26 @@ module ML::GGUF
     end
 
     {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+      private def submit(encode : Proc(ML::Metal::ComputeEncoder, Nil)) : Nil
+        # Command and encoder temporaries can hold Metal buffers after
+        # synchronous completion. Drain them before reusing the buffers.
+        with_projection_pool(-> do
+          command = ML::Metal::CommandBuffer.new
+          begin
+            encoder = ML::Metal::ComputeEncoder.new(command)
+            begin
+              encode.call(encoder)
+            ensure
+              encoder.end_encoding
+            end
+            command.commit_and_wait
+          ensure
+            command.discard unless command.committed?
+          end
+          nil
+        end)
+      end
+
       private def with_projection_pool(operation : Proc(Nil)) : Nil
         failure = nil.as(Exception?)
         callback = -> do
@@ -221,7 +340,14 @@ module ML::GGUF
       @weight_contents = Pointer(UInt8).null
       @input_contents = Pointer(Float32).null
       @output_contents = Pointer(Float32).null
+      @gqa_contents = Pointer(UInt8).null
       failure = nil.as(Exception?)
+      begin
+        release_buffer(@gqa_buffer)
+      rescue ex
+        failure ||= ex
+      end
+      @gqa_buffer = nil
       begin
         release_buffer(@output_buffer)
       rescue ex

@@ -199,6 +199,36 @@ describe ML::GGUF::Qwen3VLTextBlock do
     rope_theta: 10_000.0_f32,
   )
 
+  it "consumes streamed SDPA between RoPE and the output projection" do
+    block = ML::GGUF::Qwen3VLTextBlock
+    weights = qwen3vl_text_block_spec_weights
+    hidden = qwen3vl_text_block_spec_hidden
+    mask = [false, true, false]
+    sdpa = ML::GGUF::Qwen3VLTextBlockConfig.new(
+      hidden_dim: 4, heads: 2, kv_heads: 1, head_dim: 2, intermediate_dim: 3,
+      attention_arithmetic: ML::GGUF::Qwen3VLTextBlockConfig::AttentionArithmetic::SdpaF32)
+    trace = {} of String => Array(Float32)
+    expected = block.forward(hidden, mask, weights, sdpa, trace: trace)
+    streamed = ->(q : Array(Float32), k : Array(Float32), v : Array(Float32), keys : Array(Bool)) {
+      q.should eq(trace["post_rope_q"])
+      k.should eq(trace["post_rope_k"])
+      v.should eq(trace["layers.0.self_attn.v_proj"])
+      keys.should eq(mask)
+      trace["attended"]
+    }
+    streamed_trace = {} of String => Array(Float32)
+    block.forward(hidden, mask, weights, sdpa, trace: streamed_trace,
+      streamed_gqa_attention: streamed).should eq(expected)
+    streamed_trace.should eq(trace)
+    expect_raises(ArgumentError, "streamed GQA requires text-only SDPA") do
+      block.forward(hidden, mask, weights, config, streamed_gqa_attention: streamed)
+    end
+    truncated = ->(_q : Array(Float32), _k : Array(Float32), _v : Array(Float32), _keys : Array(Bool)) { [] of Float32 }
+    expect_raises(ArgumentError, "streamed GQA output shape mismatch") do
+      block.forward(hidden, mask, weights, sdpa, streamed_gqa_attention: truncated)
+    end
+  end
+
   it "consumes streamed attention projections at the original BF16 boundaries" do
     block = ML::GGUF::Qwen3VLTextBlock
     weights = qwen3vl_text_block_spec_weights

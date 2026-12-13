@@ -115,6 +115,7 @@ module ML::GGUF
     alias AttentionProjections = NamedTuple(qkv: Proc(Array(Float32), Int32, QkvOutput),
       output: Proc(Array(Float32), Int32, Array(Float32)))
     alias GateUpProjection = Proc(Array(Float32), Int32, NamedTuple(gate: Array(Float32), up: Array(Float32)))
+    alias GqaAttention = Proc(Array(Float32), Array(Float32), Array(Float32), Array(Bool), Array(Float32))
 
     {% if flag?(:darwin) %}
       @[Link(framework: "Accelerate")]
@@ -148,6 +149,7 @@ module ML::GGUF
       position_ids : Array(Tuple(Int32, Int32, Int32))? = nil,
       visual_token_mask : Array(Bool)? = nil,
       deepstack_visual_embeds : Array(Float32)? = nil,
+      streamed_gqa_attention : GqaAttention? = nil,
       streamed_attention_projections : AttentionProjections? = nil,
       streamed_gate_up_projection : GateUpProjection? = nil,
       streamed_down_projection : Proc(Array(Float32), Int32, Array(Float32))? = nil,
@@ -162,6 +164,10 @@ module ML::GGUF
       end
       if streamed_attention_projections && config.qkv_projection_backend
         raise ArgumentError.new("streamed attention projections require the standard Q/K/V backend")
+      end
+      if streamed_gqa_attention && (!config.attention_arithmetic.sdpa_f32? ||
+         position_ids || visual_token_mask || deepstack_visual_embeds)
+        raise ArgumentError.new("streamed GQA requires text-only SDPA")
       end
       validate_weights!(weights, config,
         validate_attention_projections: streamed_attention_projections.nil?,
@@ -216,7 +222,15 @@ module ML::GGUF
         k = apply_text_rope(k, token_count, config.kv_heads, config.head_dim, positions, config.rope_theta)
         trace_boundary(trace, "post_rope_k", k)
       end
-      attended = causal_gqa_attention(q, k, v, attention_mask, token_count, config)
+      attended = if attention = streamed_gqa_attention
+                   result = attention.call(q, k, v, attention_mask)
+                   unless result.size == hidden_states.size
+                     raise ArgumentError.new("streamed GQA output shape mismatch")
+                   end
+                   result
+                 else
+                   causal_gqa_attention(q, k, v, attention_mask, token_count, config)
+                 end
       trace_boundary(trace, "attended", attended)
       attention_branch = if projections = streamed_attention_projections
                            projected = projections[:output].call(attended, token_count)
@@ -831,50 +845,55 @@ module ML::GGUF
                                                    v : Array(Float32), attention_mask : Array(Bool),
                                                    tokens : Int32,
                                                    config : Qwen3VLTextBlockConfig) : Array(Float32)
-      hidden_dim = config.hidden_dim
-      heads = config.heads
-      kv_heads = config.kv_heads
-      head_dim = config.head_dim
-      groups = heads // kv_heads
-      output = Array(Float32).new(tokens * hidden_dim, 0.0_f32)
-      scale = 1.0_f32 / Math.sqrt(head_dim.to_f64).to_f32
-
-      tokens.times do |query_index|
-        heads.times do |head|
-          kv_head = head // groups
-          query_offset = (query_index * heads + head) * head_dim
-          visible_keys = [] of Int32
-          scores = [] of Float32
-          (query_index + 1).times do |key_index|
-            next unless attention_mask[key_index]
-            key_offset = (key_index * kv_heads + kv_head) * head_dim
-            dot = 0.0_f32
-            head_dim.times do |column|
-              dot += q[query_offset + column] * k[key_offset + column]
-            end
-            scores << dot * scale
-            visible_keys << key_index
-          end
-
-          next if visible_keys.empty?
-          maximum = scores.max
-          exponentials = scores.map { |score| Math.exp((score - maximum).to_f64).to_f32 }
-          denominator = 0.0_f32
-          exponentials.each { |value| denominator += value }
-          attended = Array(Float32).new(head_dim, 0.0_f32)
-          visible_keys.each_with_index do |key_index, score_index|
-            probability = exponentials[score_index] / denominator
-            value_offset = (key_index * kv_heads + kv_head) * head_dim
-            head_dim.times do |column|
-              attended[column] += probability * v[value_offset + column]
-            end
-          end
-          head_dim.times do |column|
-            output[query_index * hidden_dim + head * head_dim + column] = bf16(attended[column])
-          end
+      output = Array(Float32).new(tokens * config.hidden_dim, 0.0_f32)
+      scale = 1.0_f32 / Math.sqrt(config.head_dim.to_f64).to_f32
+      tokens.times do |query|
+        config.heads.times do |head|
+          sdpa_f32_causal_gqa_row(q, k, v, attention_mask, output, query, head,
+            config.heads, config.kv_heads, config.head_dim, scale)
         end
       end
       output
+    end
+
+    # :nodoc:
+    # Reuse the CPU arithmetic for rows the Metal exp cannot round safely.
+    # The caller provides a zero-initialized output row within output.
+    def self.sdpa_f32_causal_gqa_row(q : Array(Float32), k : Array(Float32),
+                                     v : Array(Float32), attention_mask : Array(Bool),
+                                     output : Array(Float32), query : Int32, head : Int32,
+                                     heads : Int32, kv_heads : Int32, head_dim : Int32, scale : Float32) : Nil
+      kv_head = head // (heads // kv_heads)
+      query_offset = (query * heads + head) * head_dim
+      visible_keys = [] of Int32
+      scores = [] of Float32
+      (query + 1).times do |key|
+        next unless attention_mask[key]
+        key_offset = (key * kv_heads + kv_head) * head_dim
+        dot = 0.0_f32
+        head_dim.times do |column|
+          dot += q[query_offset + column] * k[key_offset + column]
+        end
+        scores << dot * scale
+        visible_keys << key
+      end
+
+      return if visible_keys.empty?
+      maximum = scores.max
+      exponentials = scores.map { |score| Math.exp((score - maximum).to_f64).to_f32 }
+      denominator = 0.0_f32
+      exponentials.each { |value| denominator += value }
+      attended = Array(Float32).new(head_dim, 0.0_f32)
+      visible_keys.each_with_index do |key, score_index|
+        probability = exponentials[score_index] / denominator
+        value_offset = (key * kv_heads + kv_head) * head_dim
+        head_dim.times do |column|
+          attended[column] += probability * v[value_offset + column]
+        end
+      end
+      head_dim.times do |column|
+        output[query_offset + column] = bf16(attended[column])
+      end
     end
 
     private def self.silu_bf16(value : Float32) : Float32

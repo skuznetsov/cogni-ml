@@ -40953,3 +40953,50 @@ Refresh after source/toolchain/device/model/workload changes.
   Refresh memory evidence after changes to buffer ownership or
   autorelease pooling and refresh latency under comparable load
   and filesystem cache state.
+
+## Qwen3VL text GQA on Metal (2026-12-13)
+
+- Opt-in `COGNI_QWEN3VL_TEXT_METAL_GQA=1` selects text-only SDPA
+  in both native image encoders on Apple M2 Max for 16–256 tokens.
+  The three projection flags remain independent. The kernel keeps
+  Q·K in channel order and the denominator and weighted V sums in
+  visible-key order, with contraction disabled. It writes BF16 RNE
+  output at the original attention boundary. Other routes use CPU SDPA.
+- Metal `precise::exp` with ordered folds changed 1,211 BF16 values
+  on the real activation probe. A reduced degree-11 exponential in
+  paired Float32 restored bit parity across all 72 layers from the
+  two checkpoints and the prefix and all-masked controls. The CPU
+  SDPA row handles midpoint ambiguity and logits below −32 after
+  subtracting the row maximum. Out-of-range Q/K/V magnitudes bypass
+  the layer GPU route. Synthetic sparse-mask, 256-token, cancellation
+  order, and fallback cases matched the CPU oracle. K-as-V differed
+  on both checkpoints.
+- The math probe accepted 1,999,737 exponentials and checked
+  1,313,538 production-domain divisions with zero bit mismatches.
+  It rejected 139 midpoint-uncertain in-domain exponentials. The
+  separate mul/add control differed from FMA. An out-of-domain
+  control found mismatches on subnormal division cases.
+- Against the previous CPU-GQA baseline, all eight 512×512 renders
+  matched conditioning, final latents, and PNGs byte for byte, and
+  all 192 step latents matched. Each encode used 36 GQA dispatches
+  and the same 144 attention, 72 gate/up and 36 down projections.
+  The verifier rejected all eight cross-prompt controls and pinned
+  the same denoiser and VAE binaries. The focused Crystal suite
+  passed 28 examples.
+- GQA elapsed medians across the four prompts were 0.122 s for Qwen
+  and 0.092 s for Ideogram. CPU repairs covered 0.580% and 0.524%
+  of head rows. In a warmed same-binary BAAB test on type, median
+  encoder times were 6.725→4.096 s for Qwen and 5.897→3.838 s for
+  Ideogram with exact conditioning throughout. Full replay medians
+  were 173.490→182.690 s and 61.925→61.260 s respectively. The
+  Qwen replay spent more time in the same denoiser binary.
+- Alternating Qwen→Ideogram→Qwen→Ideogram in one process released
+  all tracked scratch allocations after every encode. Driver idle
+  bytes returned to 393,216 and tracked staging peaked at
+  136,323,328 bytes.
+- Evidence is under `generation-quality/text-metal-gqa` and
+  `generation-quality/text-metal-gqa-probes`. The offline verifier
+  is `compare_text_metal_gqa_runs.py`. Refresh parity after changes
+  to arithmetic, compiler, device, checkpoint, or geometry. Refresh
+  performance and lifetime evidence after changes to host load,
+  buffer ownership, or runtime scheduling.

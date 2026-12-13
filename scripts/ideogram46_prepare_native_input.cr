@@ -75,6 +75,10 @@ text = encoder.encode(ids, text_only_generation: !editing && ARGV[6]?.nil?)
 puts "text_seconds=#{(Time.instant - started).total_seconds}"
 puts "text_metal_down_projection count=#{encoder.streamed_down_projection_count} rows=#{ids.size}"
 puts "text_metal_attention count=#{encoder.streamed_attention_projection_count} rows=#{ids.size}"
+puts "text_metal_gqa count=#{encoder.streamed_gqa_count} rows=#{ids.size}"
+if encoder.streamed_gqa_count > 0 || encoder.streamed_gqa_fallback_rows > 0
+  puts "text_metal_gqa_timing elapsed_ms=#{encoder.streamed_gqa_elapsed.total_milliseconds.round(3)} fallback_head_rows=#{encoder.streamed_gqa_fallback_rows}"
+end
 puts "text_metal_gate_up count=#{encoder.streamed_gate_up_projection_count} rows=#{ids.size}"
 reference = if edit
               {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}

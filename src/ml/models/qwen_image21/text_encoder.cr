@@ -119,6 +119,10 @@ module ML::QwenImage21
           puts "text_metal_down_projection count=#{session.down_projection_count} rows=#{token_count}" if session.down_enabled?
           puts "text_metal_gate_up count=#{session.gate_up_projection_count} rows=#{token_count}" if session.gate_up_enabled?
           puts "text_metal_attention count=#{session.attention_projection_count} rows=#{token_count}" if session.attention_enabled?
+          if session.gqa_enabled?
+            puts "text_metal_gqa count=#{session.gqa_count} rows=#{token_count}"
+            puts "text_metal_gqa_timing elapsed_ms=#{session.gqa_elapsed.total_milliseconds.round(3)} fallback_head_rows=#{session.gqa_fallback_rows}"
+          end
         end
 
         retained = Array(Float32).new(input.retained_rows.size * HIDDEN_SIZE)
@@ -264,6 +268,7 @@ module ML::QwenImage21
                         end
       ML::GGUF::Qwen3VLTextBlock.forward(
         hidden, attention_mask, weights, config,
+        streamed_gqa_attention: metal_projections.try { |session| session.gqa_attention if session.gqa_enabled? },
         streamed_attention_projections: attention_projections,
         streamed_gate_up_projection: gate_up_projection,
         streamed_down_projection: down_projection,
