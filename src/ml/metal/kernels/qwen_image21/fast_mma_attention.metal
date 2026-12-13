@@ -4,7 +4,7 @@ using namespace metal;
 
 // Opt-in FP32 MMA attention with separate query and key lengths. One SIMD
 // group owns eight query rows and streams ascending blocks of 32 key rows.
-template <uint D>
+template <uint D, bool Dense = false>
 inline void masked_tiled_attention(device const float *q, device const float *k,
     device const float *v, device float *out, constant uint *p,
     uint tile, uint lane,
@@ -23,7 +23,7 @@ inline void masked_tiled_attention(device const float *q, device const float *k,
   const uint fn = (((lane / 4) & 2) * 2) + (lane % 2) * 2;
   const uint qr = qbase + fm;
   const uint query_token = query_offset + qr;
-  const int query_image = qr < nq ? image_ids[query_token] : -1;
+  const int query_image = !Dense && qr < nq ? image_ids[query_token] : -1;
   const float scale = as_type<float>(p[3]);
   float2 acco[D / 8];
   for (uint d = 0; d < D / 8; ++d) acco[d] = float2(0.f);
@@ -39,15 +39,15 @@ inline void masked_tiled_attention(device const float *q, device const float *k,
         for (uint j = 0; j < 2; ++j) {
           const uint qc = dd * 8 + fn + j;
           const uint kr = kb + sk * 8 + fn + j;
-          aq.thread_elements()[j] = qr < nq ? q[qb + ulong(qr) * channels + head * D + qc] : 0.f;
+          aq.thread_elements()[j] = (Dense || qr < nq) ? q[qb + ulong(qr) * channels + head * D + qc] : 0.f;
           bk.thread_elements()[j] = kr < nk ? k[kb0 + ulong(kr) * channels + head * D + dd * 8 + fm] : 0.f;
         }
         simdgroup_multiply_accumulate(score, aq, bk, score);
       }
       for (uint j = 0; j < 2; ++j) {
         const uint kr = kb + sk * 8 + fn + j;
-        allowed[sk][j] = qr < nq && kr < nk && key_valid[kr] != 0 &&
-            (query_token >= kr || (query_image >= 0 && query_image == image_ids[kr]));
+        allowed[sk][j] = Dense ? kr < nk : (qr < nq && kr < nk && key_valid[kr] != 0 &&
+            (query_token >= kr || (query_image >= 0 && query_image == image_ids[kr])));
         prob[sk][j] = allowed[sk][j] ? score.thread_elements()[j] * scale : -MAXFLOAT;
       }
       float local = max(prob[sk].x, prob[sk].y);
@@ -85,7 +85,7 @@ inline void masked_tiled_attention(device const float *q, device const float *k,
       acco[dd] = float2(output.thread_elements()[0], output.thread_elements()[1]);
     }
   }
-  if (qr < nq) {
+  if (Dense || qr < nq) {
     for (uint dd = 0; dd < D / 8; ++dd)
       for (uint j = 0; j < 2; ++j)
         out[qb + ulong(qr) * channels + head * D + dd * 8 + fn + j] = acco[dd][j] / norm;
@@ -98,4 +98,14 @@ kernel void qi21_fast_mma_attention_128(
     device const uchar *key_valid [[buffer(6)]],
     uint tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
   masked_tiled_attention<128>(q, k, v, out, p, tile, lane, image_ids, key_valid);
+}
+
+
+kernel void qi21_fast_mma_attention_dense_128(
+    device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
+    device const float *v [[buffer(2)]], device float *out [[buffer(3)]],
+    constant uint *p [[buffer(4)]], device const int *image_ids [[buffer(5)]],
+    device const uchar *key_valid [[buffer(6)]],
+    uint tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  masked_tiled_attention<128, true>(q, k, v, out, p, tile, lane, image_ids, key_valid);
 }

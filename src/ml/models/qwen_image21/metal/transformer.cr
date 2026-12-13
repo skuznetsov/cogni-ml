@@ -2203,6 +2203,7 @@ module ML::GGUF
       end
 
       private FAST_MMA_ATTENTION_KERNEL = "qi21_fast_mma_attention_128"
+      private FAST_MMA_DENSE_ATTENTION_KERNEL = "qi21_fast_mma_attention_dense_128"
       private FAST_MMA_ATTENTION_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen_image21/fast_mma_attention.metal") }}
 
       private def self.encode_fast_mma_attention(
@@ -2211,7 +2212,12 @@ module ML::GGUF
         output : ML::MetalBuffer, total_tokens : Int32, query_tokens : Int32, query_offset : Int32,
         config : QwenImage21BlockConfig,
       ) : Nil
-        name = FAST_MMA_ATTENTION_KERNEL
+        # The FastMmaPolicy certifies that every suffix query sees every key.
+        name = if query_tokens == 1024 && ENV["QWEN_IMAGE21_FAST_MMA_DENSE_ATTENTION"]? != "0"
+                 FAST_MMA_DENSE_ATTENTION_KERNEL
+               else
+                 FAST_MMA_ATTENTION_KERNEL
+               end
         pipeline = ML::Metal::PipelineCache.get(name) { ML::Metal::ComputePipeline.new(name, FAST_MMA_ATTENTION_SOURCE) }
         scale = (1.0_f64 / Math.sqrt(config.head_dim)).to_f32
         params = StaticArray[query_tokens.to_u32, total_tokens.to_u32, config.heads.to_u32,

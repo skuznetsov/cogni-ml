@@ -41169,3 +41169,25 @@ Refresh after source/toolchain/device/model/workload changes.
   changes. Refresh parity when checkpoint layout, Metal runtime, or
   compiler changes. Compare timings with similar filesystem cache state
   and host load.
+
+## Qwen Image 2.1 dense Fast MMA attention (2026-12-13)
+
+- The existing Fast MMA policy admits a single visible 1,024-token
+  image suffix on a Metal cache hit on M2 Max. The new specialization
+  elides the redundant image-ID and key-validity loads while preserving
+  padded-key bounds, K32 traversal, and FP32 MMA and softmax order.
+  Set `QWEN_IMAGE21_FAST_MMA_DENSE_ATTENTION=0` to use the masked Fast
+  MMA path for a qualified suffix.
+- A/B on the four 512×512, 36-step native Studio generation prompts
+  produced byte-identical conditioning, final latents, and PNG files
+  in both arms against the guarded replay. The traces show 1,120
+  specialized dispatches per candidate and the existing prefix build.
+  The median paired denoise reduction was 1.48% (0.49–7.04% per prompt)
+  and the full-request reduction was 1.45%. A shorter paired denoise
+  replay gave 2,032→1,975 ms for cached GPU steps with identical step
+  hashes. A disabled-key control distinguished the dense specialization
+  from the masked kernel. Query hoisting and a wider Q8 tile did not
+  demonstrate a consistent improvement in the screens.
+- See `generation-quality/denoise-live-optimization/studio-paired-v2/`,
+  `q-screen.log`, and `attention-probe.log`. Recheck parity after
+  cache-route, kernel, or Metal compiler changes.
