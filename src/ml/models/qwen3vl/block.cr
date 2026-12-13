@@ -111,6 +111,9 @@ module ML::GGUF
   end
 
   module Qwen3VLTextBlock
+    alias QkvOutput = NamedTuple(q: Array(Float32), k: Array(Float32), v: Array(Float32))
+    alias AttentionProjections = NamedTuple(qkv: Proc(Array(Float32), Int32, QkvOutput),
+      output: Proc(Array(Float32), Int32, Array(Float32)))
     alias GateUpProjection = Proc(Array(Float32), Int32, NamedTuple(gate: Array(Float32), up: Array(Float32)))
 
     {% if flag?(:darwin) %}
@@ -145,6 +148,7 @@ module ML::GGUF
       position_ids : Array(Tuple(Int32, Int32, Int32))? = nil,
       visual_token_mask : Array(Bool)? = nil,
       deepstack_visual_embeds : Array(Float32)? = nil,
+      streamed_attention_projections : AttentionProjections? = nil,
       streamed_gate_up_projection : GateUpProjection? = nil,
       streamed_down_projection : Proc(Array(Float32), Int32, Array(Float32))? = nil,
     ) : Array(Float32)
@@ -156,7 +160,11 @@ module ML::GGUF
       unless attention_mask.size == token_count
         raise ArgumentError.new("attention_mask size mismatch")
       end
+      if streamed_attention_projections && config.qkv_projection_backend
+        raise ArgumentError.new("streamed attention projections require the standard Q/K/V backend")
+      end
       validate_weights!(weights, config,
+        validate_attention_projections: streamed_attention_projections.nil?,
         validate_gate_up_projection: streamed_gate_up_projection.nil?,
         validate_down_projection: streamed_down_projection.nil?)
 
@@ -169,7 +177,17 @@ module ML::GGUF
       )
       trace_boundary(trace, "layers.0.input_layernorm", normalized)
 
-      qkv = project_qkv(normalized, token_count, weights, config)
+      qkv = if projections = streamed_attention_projections
+              projected = projections[:qkv].call(normalized, token_count)
+              kv_size = token_count * config.kv_heads * config.head_dim
+              unless projected[:q].size == token_count * hidden_dim &&
+                     projected[:k].size == kv_size && projected[:v].size == kv_size
+                raise ArgumentError.new("streamed Q/K/V projection output shape mismatch")
+              end
+              projected
+            else
+              project_qkv(normalized, token_count, weights, config)
+            end
       q = qkv[:q]
       trace_boundary(trace, "layers.0.self_attn.q_proj", q)
       k = qkv[:k]
@@ -200,10 +218,16 @@ module ML::GGUF
       end
       attended = causal_gqa_attention(q, k, v, attention_mask, token_count, config)
       trace_boundary(trace, "attended", attended)
-      attention_branch = linear(
-        attended, token_count, config.hidden_dim, hidden_dim, weights.o_proj,
-        config.projection_backend,
-      )
+      attention_branch = if projections = streamed_attention_projections
+                           projected = projections[:output].call(attended, token_count)
+                           unless projected.size == token_count * hidden_dim
+                             raise ArgumentError.new("streamed o_proj output shape mismatch")
+                           end
+                           projected
+                         else
+                           linear(attended, token_count, hidden_dim, hidden_dim,
+                             weights.o_proj, config.projection_backend)
+                         end
       trace_boundary(trace, "layers.0.self_attn.o_proj", attention_branch)
       after_attention = residual_add(residual, attention_branch)
 
@@ -263,7 +287,7 @@ module ML::GGUF
     # a sidecar probe exercises the same QKV-only selector as production.
     def self.project_qkv(normalized : Array(Float32), token_count : Int32,
                          weights : Qwen3VLTextBlockWeights,
-                         config : Qwen3VLTextBlockConfig) : NamedTuple(q: Array(Float32), k: Array(Float32), v: Array(Float32))
+                         config : Qwen3VLTextBlockConfig) : QkvOutput
       hidden_dim = config.hidden_dim
       raise ArgumentError.new("token_count must be positive") unless token_count > 0
       raise ArgumentError.new("normalized input shape mismatch") unless normalized.size == token_count * hidden_dim
@@ -342,19 +366,22 @@ module ML::GGUF
 
     private def self.validate_weights!(weights : Qwen3VLTextBlockWeights,
                                        config : Qwen3VLTextBlockConfig,
-                                       *, validate_gate_up_projection : Bool,
+                                       *, validate_attention_projections : Bool,
+                                       validate_gate_up_projection : Bool,
                                        validate_down_projection : Bool) : Nil
       hidden_dim = config.hidden_dim
       query_dim = config.heads * config.head_dim
       kv_dim = config.kv_heads * config.head_dim
       intermediate_dim = config.intermediate_dim
       validate_vector!(weights.input_layernorm, hidden_dim, "input_layernorm")
-      validate_matrix!(weights.q_proj, query_dim, hidden_dim, "q_proj")
-      validate_matrix!(weights.k_proj, kv_dim, hidden_dim, "k_proj")
-      validate_matrix!(weights.v_proj, kv_dim, hidden_dim, "v_proj")
+      if validate_attention_projections
+        validate_matrix!(weights.q_proj, query_dim, hidden_dim, "q_proj")
+        validate_matrix!(weights.k_proj, kv_dim, hidden_dim, "k_proj")
+        validate_matrix!(weights.v_proj, kv_dim, hidden_dim, "v_proj")
+        validate_matrix!(weights.o_proj, hidden_dim, query_dim, "o_proj")
+      end
       validate_vector!(weights.q_norm, config.head_dim, "q_norm")
       validate_vector!(weights.k_norm, config.head_dim, "k_norm")
-      validate_matrix!(weights.o_proj, hidden_dim, query_dim, "o_proj")
       validate_vector!(weights.post_attention_layernorm, hidden_dim, "post_attention_layernorm")
       if validate_gate_up_projection
         validate_matrix!(weights.gate_proj, intermediate_dim, hidden_dim, "gate_proj")

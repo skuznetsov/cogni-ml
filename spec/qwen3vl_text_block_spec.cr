@@ -199,6 +199,52 @@ describe ML::GGUF::Qwen3VLTextBlock do
     rope_theta: 10_000.0_f32,
   )
 
+  it "consumes streamed attention projections at the original BF16 boundaries" do
+    block = ML::GGUF::Qwen3VLTextBlock
+    weights = qwen3vl_text_block_spec_weights
+    hidden = qwen3vl_text_block_spec_hidden
+    mask = [true, false, true]
+    trace = {} of String => Array(Float32)
+    expected = block.forward(hidden, mask, weights, config, trace: trace)
+    weights.q_proj.clear
+    weights.k_proj.clear
+    weights.v_proj.clear
+    weights.o_proj.clear
+    qkv = ->(input : Array(Float32), rows : Int32) {
+      rows.should eq(mask.size)
+      input.should eq(trace["layers.0.input_layernorm"])
+      {q: trace["layers.0.self_attn.q_proj"], k: trace["layers.0.self_attn.k_proj"], v: trace["layers.0.self_attn.v_proj"]}
+    }
+    output = ->(input : Array(Float32), rows : Int32) {
+      rows.should eq(mask.size)
+      input.should eq(trace["attended"])
+      trace["layers.0.self_attn.o_proj"]
+    }
+    streamed_trace = {} of String => Array(Float32)
+    block.forward(hidden, mask, weights, config, trace: streamed_trace,
+      streamed_attention_projections: {qkv: qkv, output: output}).should eq(expected)
+    streamed_trace.should eq(trace)
+
+    swapped = ->(input : Array(Float32), rows : Int32) {
+      projected = qkv.call(input, rows)
+      {q: projected[:k], k: projected[:q], v: projected[:v]}
+    }
+    expect_raises(ArgumentError, "streamed Q/K/V projection output shape mismatch") do
+      block.forward(hidden, mask, weights, config, streamed_attention_projections: {qkv: swapped, output: output})
+    end
+
+    truncated = ->(_input : Array(Float32), _rows : Int32) { [] of Float32 }
+    expect_raises(ArgumentError, "streamed o_proj output shape mismatch") do
+      block.forward(hidden, mask, weights, config, streamed_attention_projections: {qkv: qkv, output: truncated})
+    end
+
+    explicit_backend = ML::GGUF::Qwen3VLTextBlockConfig.new(4, 2, 1, 2, 3,
+      qkv_projection_backend: ML::GGUF::Qwen3VLTextBlockConfig::QKVProjectionBackend::Torch26Arm64Bf16)
+    expect_raises(ArgumentError, "require the standard Q/K/V backend") do
+      block.forward(hidden, mask, weights, explicit_backend, streamed_attention_projections: {qkv: qkv, output: output})
+    end
+  end
+
   it "consumes streamed gate and up outputs at the same BF16 boundaries as CPU outputs" do
     block = ML::GGUF::Qwen3VLTextBlock
     weights = qwen3vl_text_block_spec_weights

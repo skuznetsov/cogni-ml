@@ -10,15 +10,16 @@ require "./block"
 {% end %}
 
 module ML::GGUF
-  # Opt-in text-only MLP projections for the Qwen-Image and Ideogram encoders.
-  class Qwen3VLTextMetalMlp
-    MIN_ROWS     =     16
-    MAX_ROWS     =    256
-    HIDDEN       =  4_096
-    INTERMEDIATE = 12_288
-    WEIGHT_BYTES = HIDDEN.to_i64 * INTERMEDIATE * sizeof(UInt16)
-    DOWN_ENV     = "COGNI_QWEN3VL_TEXT_METAL_DOWN_PROJECTION"
-    GATE_UP_ENV  = "COGNI_QWEN3VL_TEXT_METAL_GATE_UP"
+  # Opt-in text-only BF16 projections for the Qwen-Image and Ideogram encoders.
+  class Qwen3VLTextMetalProjections
+    MIN_ROWS      =     16
+    MAX_ROWS      =    256
+    HIDDEN        =  4_096
+    INTERMEDIATE  = 12_288
+    KV_HIDDEN     =  1_024
+    ATTENTION_ENV = "COGNI_QWEN3VL_TEXT_METAL_ATTENTION"
+    DOWN_ENV      = "COGNI_QWEN3VL_TEXT_METAL_DOWN_PROJECTION"
+    GATE_UP_ENV   = "COGNI_QWEN3VL_TEXT_METAL_GATE_UP"
 
     alias Checkpoint = ML::Video::CheckpointFile
     alias Tensor = ML::Video::CheckpointTensor
@@ -28,6 +29,8 @@ module ML::GGUF
       alias View = ML::GGUF::Qwen4::Metal::ExpertProjection::View
     {% end %}
 
+    getter attention_projection_count : Int32 = 0
+    getter? attention_enabled : Bool
     getter down_projection_count : Int32 = 0
     getter gate_up_projection_count : Int32 = 0
     getter? down_enabled : Bool
@@ -45,24 +48,26 @@ module ML::GGUF
       return unless rows.in?(MIN_ROWS..MAX_ROWS)
       down = ENV[DOWN_ENV]? == "1"
       gate_up = ENV[GATE_UP_ENV]? == "1"
-      return unless down || gate_up
+      attention = ENV[ATTENTION_ENV]? == "1"
+      return unless down || gate_up || attention
       {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
         if ML::Metal::Device.init! && ML::Metal::Device.instance.name == "Apple M2 Max"
-          new(down_enabled: down, gate_up_enabled: gate_up)
+          new(down_enabled: down, gate_up_enabled: gate_up, attention_enabled: attention)
         end
       {% end %}
     end
 
-    private def initialize(*, @down_enabled : Bool, @gate_up_enabled : Bool)
+    private def initialize(*, @down_enabled : Bool, @gate_up_enabled : Bool, @attention_enabled : Bool)
       {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
         @closed = false
         begin
           @lease = ML::Metal::ProcessLease.acquire
           raise "Metal is unavailable" unless ML::Metal::Device.init!
           device = ML::Metal::Device.instance
-          raise "Qwen3VL text Metal MLP is scoped to Apple M2 Max" unless device.name == "Apple M2 Max"
+          raise "Qwen3VL text Metal projections is scoped to Apple M2 Max" unless device.name == "Apple M2 Max"
           with_projection_pool(-> do
-            @weight_buffer = ML::MetalBuffer.new(WEIGHT_BYTES)
+            max_weight_dim = @down_enabled || @gate_up_enabled ? INTERMEDIATE : HIDDEN
+            @weight_buffer = ML::MetalBuffer.new(HIDDEN.to_i64 * max_weight_dim * sizeof(UInt16))
             @input_buffer = ML::MetalBuffer.new(MAX_ROWS.to_i64 * (@down_enabled ? INTERMEDIATE : HIDDEN) * sizeof(Float32))
             @output_buffer = ML::MetalBuffer.new(MAX_ROWS.to_i64 * (@gate_up_enabled ? INTERMEDIATE : HIDDEN) * sizeof(Float32))
             # Metal can retain shared buffers through autoreleased objects even
@@ -80,8 +85,28 @@ module ML::GGUF
           raise ex
         end
       {% else %}
-        raise "Qwen3VL text Metal MLP requires Apple Silicon Metal"
+        raise "Qwen3VL text Metal projections requires Apple Silicon Metal"
       {% end %}
+    end
+
+    def attention_projections(query : Source, key : Source, value : Source,
+                              output : Source) : Qwen3VLTextBlock::AttentionProjections
+      raise ArgumentError.new("Qwen3VL streamed attention projections are disabled") unless attention_enabled?
+      qkv_projection = ->(input : Array(Float32), rows : Int32) {
+        upload_input(input, rows, HIDDEN)
+        q = project(query, "self_attn.q_proj", rows, HIDDEN, HIDDEN)
+        k = project(key, "self_attn.k_proj", rows, HIDDEN, KV_HIDDEN)
+        v = project(value, "self_attn.v_proj", rows, HIDDEN, KV_HIDDEN)
+        @attention_projection_count += 3
+        {q: q, k: k, v: v}
+      }
+      output_projection = ->(input : Array(Float32), rows : Int32) {
+        upload_input(input, rows, HIDDEN)
+        result = project(output, "self_attn.o_proj", rows, HIDDEN, HIDDEN)
+        @attention_projection_count += 1
+        result
+      }
+      {qkv: qkv_projection, output: output_projection}
     end
 
     def gate_up_projection(gate : Source, up : Source) : Qwen3VLTextBlock::GateUpProjection
@@ -90,8 +115,8 @@ module ML::GGUF
         upload_input(input, rows, HIDDEN)
         # Both projections read the same normalized input. Each dispatch
         # finishes and copies out before the staging buffers are overwritten.
-        gate_output = project(gate, "gate_proj", rows, HIDDEN, INTERMEDIATE)
-        up_output = project(up, "up_proj", rows, HIDDEN, INTERMEDIATE)
+        gate_output = project(gate, "mlp.gate_proj", rows, HIDDEN, INTERMEDIATE)
+        up_output = project(up, "mlp.up_proj", rows, HIDDEN, INTERMEDIATE)
         @gate_up_projection_count += 2
         {gate: gate_output, up: up_output}
       }
@@ -101,7 +126,7 @@ module ML::GGUF
       raise ArgumentError.new("Qwen3VL streamed down is disabled") unless down_enabled?
       ->(input : Array(Float32), rows : Int32) {
         upload_input(input, rows, INTERMEDIATE)
-        result = project(down, "down_proj", rows, INTERMEDIATE, HIDDEN)
+        result = project(down, "mlp.down_proj", rows, INTERMEDIATE, HIDDEN)
         @down_projection_count += 1
         result
       }
@@ -119,17 +144,18 @@ module ML::GGUF
                         input_dim : Int32, output_dim : Int32) : Array(Float32)
       {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
         checkpoint, info = source[:checkpoint], source[:tensor]
-        unless info.name.matches?(/\A(?:model\.)?language_model\.layers\.\d+\.mlp\.(?:gate|up|down)_proj\.weight\z/) &&
+        weight_buffer = @weight_buffer.not_nil!
+        weight_size = input_dim.to_i64 * output_dim * sizeof(UInt16)
+        unless info.name.matches?(/\A(?:model\.)?language_model\.layers\.\d+\.(?:mlp\.(?:gate|up|down)_proj|self_attn\.[qkvo]_proj)\.weight\z/) &&
                info.name.ends_with?(".#{name}.weight") &&
                info.dtype.bf16? && info.shape == [output_dim.to_i64, input_dim.to_i64] &&
-               info.data_bytes == WEIGHT_BYTES
+               info.data_bytes == weight_size && weight_size <= weight_buffer.size
           raise ArgumentError.new("Invalid Qwen3VL streamed #{name} descriptor")
         end
 
-        weight_buffer = @weight_buffer.not_nil!
         input_buffer = @input_buffer.not_nil!
         output_buffer = @output_buffer.not_nil!
-        weight_bytes = Bytes.new(@weight_contents, WEIGHT_BYTES.to_i32)
+        weight_bytes = Bytes.new(@weight_contents, weight_size.to_i32)
         checkpoint.copy_raw(info, weight_bytes)
 
         output_ptr = @output_contents
@@ -144,7 +170,7 @@ module ML::GGUF
             encoder = ML::Metal::ComputeEncoder.new(command)
             begin
               unless Batch.encode(encoder, ML::GGUF::TensorType::BF16,
-                       View.new(weight_buffer, 0_i64, WEIGHT_BYTES),
+                       View.new(weight_buffer, 0_i64, weight_size),
                        View.new(input_buffer, 0_i64, rows.to_i64 * input_dim * sizeof(Float32)),
                        View.new(output_buffer, 0_i64, output_count.to_i64 * sizeof(Float32)),
                        input_dim, output_dim, rows)
@@ -168,7 +194,7 @@ module ML::GGUF
           Qwen3VLTextBlock.round_bf16(value)
         end
       {% else %}
-        raise "Qwen3VL text Metal MLP requires Apple Silicon Metal"
+        raise "Qwen3VL text Metal projections requires Apple Silicon Metal"
       {% end %}
     end
 
@@ -231,7 +257,7 @@ module ML::GGUF
     end
 
     private def ensure_open! : Nil
-      raise ArgumentError.new("Qwen3VL text Metal MLP is closed") if @closed
+      raise ArgumentError.new("Qwen3VL text Metal projections is closed") if @closed
     end
   end
 end

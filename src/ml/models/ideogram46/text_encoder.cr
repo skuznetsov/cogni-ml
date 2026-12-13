@@ -2,7 +2,7 @@ require "digest/sha256"
 require "json"
 require "../qwen35/tokenizer"
 require "../qwen3vl/block"
-require "../qwen3vl/metal_streamed_mlp"
+require "../qwen3vl/metal_streamed_projections"
 require "../../video/checkpoint"
 
 module ML::Ideogram46
@@ -24,8 +24,9 @@ module ML::Ideogram46
     private alias Block = ML::GGUF::Qwen3VLTextBlock
     private alias BlockConfig = ML::GGUF::Qwen3VLTextBlockConfig
     private alias BlockWeights = ML::GGUF::Qwen3VLTextBlockWeights
-    private alias MetalMlp = ML::GGUF::Qwen3VLTextMetalMlp
+    private alias MetalProjections = ML::GGUF::Qwen3VLTextMetalProjections
     @tokenizer : ML::GGUF::Qwen35Tokenizer
+    getter streamed_attention_projection_count : Int32 = 0
     getter streamed_down_projection_count : Int32 = 0
     getter streamed_gate_up_projection_count : Int32 = 0
 
@@ -60,9 +61,10 @@ module ML::Ideogram46
       {% end %}
       snapshot = File.info(@weights_path)
       checkpoint = Checkpoint.new(@weights_path, expected_info: snapshot)
+      @streamed_attention_projection_count = 0
       @streamed_down_projection_count = 0
       @streamed_gate_up_projection_count = 0
-      metal_mlp = nil.as(MetalMlp?)
+      metal_projections = nil.as(MetalProjections?)
       begin
         tensors = checkpoint.tensors
         embedding = tensor(tensors, "language_model.embed_tokens.weight", VOCAB, HIDDEN)
@@ -72,25 +74,36 @@ module ML::Ideogram46
         config = BlockConfig.new(HIDDEN, 32, 8, 128, 12288,
           attention_arithmetic: BlockConfig::AttentionArithmetic::SdpaF32,
           projection_backend: BlockConfig::ProjectionBackend.for_bf16_checkpoint)
-        metal_mlp = MetalMlp.for_rows(tokens.size.to_i32) if text_only_generation
+        metal_projections = MetalProjections.for_rows(tokens.size.to_i32) if text_only_generation
         tap = 0
         36.times do |layer|
           prefix = "language_model.layers.#{layer}."
           weights = block_weights(checkpoint, tensors, prefix,
-            include_gate_up_projection: !metal_mlp.try(&.gate_up_enabled?),
-            include_down_projection: !metal_mlp.try(&.down_enabled?))
-          gate_up_projection = if metal_mlp && metal_mlp.gate_up_enabled?
+            include_attention_projections: !metal_projections.try(&.attention_enabled?),
+            include_gate_up_projection: !metal_projections.try(&.gate_up_enabled?),
+            include_down_projection: !metal_projections.try(&.down_enabled?))
+          attention_projections = if metal_projections && metal_projections.attention_enabled?
+                                    query = tensor(tensors, prefix + "self_attn.q_proj.weight", HIDDEN, HIDDEN)
+                                    key = tensor(tensors, prefix + "self_attn.k_proj.weight", 1024, HIDDEN)
+                                    value = tensor(tensors, prefix + "self_attn.v_proj.weight", 1024, HIDDEN)
+                                    output = tensor(tensors, prefix + "self_attn.o_proj.weight", HIDDEN, HIDDEN)
+                                    metal_projections.attention_projections(
+                                      {checkpoint: checkpoint, tensor: query}, {checkpoint: checkpoint, tensor: key},
+                                      {checkpoint: checkpoint, tensor: value}, {checkpoint: checkpoint, tensor: output})
+                                  end
+          gate_up_projection = if metal_projections && metal_projections.gate_up_enabled?
                                  gate = tensor(tensors, prefix + "mlp.gate_proj.weight", 12288, HIDDEN)
                                  up = tensor(tensors, prefix + "mlp.up_proj.weight", 12288, HIDDEN)
-                                 metal_mlp.gate_up_projection({checkpoint: checkpoint, tensor: gate},
+                                 metal_projections.gate_up_projection({checkpoint: checkpoint, tensor: gate},
                                    {checkpoint: checkpoint, tensor: up})
                                end
-          down_projection = if metal_mlp && metal_mlp.down_enabled?
+          down_projection = if metal_projections && metal_projections.down_enabled?
                               down = tensor(tensors, prefix + "mlp.down_proj.weight", HIDDEN, 12288)
-                              metal_mlp.down_projection({checkpoint: checkpoint, tensor: down})
+                              metal_projections.down_projection({checkpoint: checkpoint, tensor: down})
                             end
           hidden = Block.forward(
             hidden, mask, weights, config,
+            streamed_attention_projections: attention_projections,
             streamed_gate_up_projection: gate_up_projection,
             streamed_down_projection: down_projection,
           )
@@ -99,13 +112,14 @@ module ML::Ideogram46
             tap += 1
           end
         end
-        @streamed_down_projection_count = metal_mlp.try(&.down_projection_count) || 0
-        @streamed_gate_up_projection_count = metal_mlp.try(&.gate_up_projection_count) || 0
+        @streamed_attention_projection_count = metal_projections.try(&.attention_projection_count) || 0
+        @streamed_down_projection_count = metal_projections.try(&.down_projection_count) || 0
+        @streamed_gate_up_projection_count = metal_projections.try(&.gate_up_projection_count) || 0
         raise "Ideogram text encoder produced non-finite features" unless packed.all?(&.finite?)
         packed
       ensure
         begin
-          metal_mlp.try(&.close)
+          metal_projections.try(&.close)
         ensure
           checkpoint.close
         end
@@ -142,15 +156,16 @@ module ML::Ideogram46
     end
 
     private def block_weights(checkpoint : Checkpoint, tensors : Hash(String, Tensor), prefix : String,
-                              *, include_gate_up_projection : Bool, include_down_projection : Bool) : BlockWeights
+                              *, include_attention_projections : Bool,
+                              include_gate_up_projection : Bool, include_down_projection : Bool) : BlockWeights
       BlockWeights.new(
         input_layernorm: read(checkpoint, tensor(tensors, prefix + "input_layernorm.weight", HIDDEN)),
-        q_proj: read(checkpoint, tensor(tensors, prefix + "self_attn.q_proj.weight", HIDDEN, HIDDEN)),
-        k_proj: read(checkpoint, tensor(tensors, prefix + "self_attn.k_proj.weight", 1024, HIDDEN)),
-        v_proj: read(checkpoint, tensor(tensors, prefix + "self_attn.v_proj.weight", 1024, HIDDEN)),
+        q_proj: include_attention_projections ? read(checkpoint, tensor(tensors, prefix + "self_attn.q_proj.weight", HIDDEN, HIDDEN)) : [] of Float32,
+        k_proj: include_attention_projections ? read(checkpoint, tensor(tensors, prefix + "self_attn.k_proj.weight", 1024, HIDDEN)) : [] of Float32,
+        v_proj: include_attention_projections ? read(checkpoint, tensor(tensors, prefix + "self_attn.v_proj.weight", 1024, HIDDEN)) : [] of Float32,
         q_norm: read(checkpoint, tensor(tensors, prefix + "self_attn.q_norm.weight", 128)),
         k_norm: read(checkpoint, tensor(tensors, prefix + "self_attn.k_norm.weight", 128)),
-        o_proj: read(checkpoint, tensor(tensors, prefix + "self_attn.o_proj.weight", HIDDEN, HIDDEN)),
+        o_proj: include_attention_projections ? read(checkpoint, tensor(tensors, prefix + "self_attn.o_proj.weight", HIDDEN, HIDDEN)) : [] of Float32,
         post_attention_layernorm: read(checkpoint, tensor(tensors, prefix + "post_attention_layernorm.weight", HIDDEN)),
         gate_proj: include_gate_up_projection ? read(checkpoint, tensor(tensors, prefix + "mlp.gate_proj.weight", 12288, HIDDEN)) : [] of Float32,
         up_proj: include_gate_up_projection ? read(checkpoint, tensor(tensors, prefix + "mlp.up_proj.weight", 12288, HIDDEN)) : [] of Float32,

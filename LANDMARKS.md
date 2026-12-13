@@ -40909,3 +40909,47 @@ Refresh after source/toolchain/device/model/workload changes.
   stage times. Refresh parity after changes to projection arithmetic,
   checkpoint, geometry, device or compiler. Refresh timing on
   changes to host load or cache state.
+
+## Qwen3VL text attention projections on Metal (2026-12-13)
+
+- `COGNI_QWEN3VL_TEXT_METAL_ATTENTION=1` streams Q, K, V and
+  `o_proj` through the Qwen4 BF16 batch projection for text-only
+  generation in both native encoders. The route is scoped to Apple
+  M2 Max and 16–256 input tokens. The two MLP switches remain
+  independent. The explicit PyTorch Q/K/V diagnostic, reference
+  editing, and other devices and input lengths use their CPU paths.
+- Q/K/V share one BF16-rounded input upload. The output projection
+  takes the BF16 attended values after CPU GQA. Q/K normalization,
+  RoPE and the residual boundaries remain in the existing block.
+  Each raw checkpoint descriptor is validated, and each Metal view
+  spans only its tensor. The existing pooled per-encode buffers
+  are reused when MLP projections are enabled.
+- Eighty rounded BF16 comparisons against Accelerate matched on
+  real activations from layer 0 and layer 35 of both checkpoints.
+  Tested rows were 16, 31, 32, 33 and the full type prompt for each
+  checkpoint. The K/V swap failed in both checkpoints. The test
+  enabled Metal attention independently of the MLP routes.
+- Eight 512×512 renders over the four pinned prompts dispatched all
+  144 attention, 72 gate/up, and 36 down projections per encode.
+  The conditioning bundles, final latents, and PNGs matched their
+  gate/up baselines byte for byte. All 192 step latents matched
+  (144 Qwen and 48 Ideogram). The verifier rejected eight crossed
+  prompt comparisons and confirmed identical denoiser and VAE
+  binaries. The focused Crystal suite passed 27 examples.
+- A Qwen→Ideogram→Qwen→Ideogram sequence in one process had zero
+  tracked live staging bytes and 393,216 bytes of idle allocation
+  reported by the Metal driver after every encode. Peak tracked
+  storage for all projections was 120 MiB.
+- On the warmed type prompt, the same binary alternated the attention
+  flag in BAAB order with both MLP flags enabled. Median encoder
+  times were 7.08→6.69 s for Qwen and 7.47→5.70 s for Ideogram.
+  All timed and warm-up conditioning passed `cmp`. Full-render
+  denoise and decode timings varied with identical binaries.
+- Evidence is under `generation-quality/text-metal-attention`
+  and `generation-quality/text-metal-attention-probes`. Run
+  `compare_text_metal_attention_runs.py` to regenerate the offline
+  comparison and stage timings. Refresh parity after changes to
+  checkpoint, geometry, device, compiler or projection arithmetic.
+  Refresh memory evidence after changes to buffer ownership or
+  autorelease pooling and refresh latency under comparable load
+  and filesystem cache state.

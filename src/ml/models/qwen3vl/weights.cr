@@ -144,7 +144,8 @@ module ML::GGUF
     # Load one decoder block's weights in the order consumed by
     # Qwen3VLTextBlock. This expands the pinned block to roughly 0.72 GiB of
     # Float32 arrays, so it is intended for bounded CPU parity probes.
-    def block_weights(layer_index : Int32, *, include_gate_up_projection : Bool = true,
+    def block_weights(layer_index : Int32, *, include_attention_projections : Bool = true,
+                      include_gate_up_projection : Bool = true,
                       include_down_projection : Bool = true) : Qwen3VLTextBlockWeights
       unless 0 <= layer_index < NUM_LAYERS
         raise ArgumentError.new("qwen3vl text weights: layer index #{layer_index} outside 0...#{NUM_LAYERS}")
@@ -155,12 +156,12 @@ module ML::GGUF
         prefix = "model.language_model.layers.#{layer_index}."
         Qwen3VLTextBlockWeights.new(
           input_layernorm: read_layer_tensor_f32_unlocked(prefix + "input_layernorm.weight", layer_index),
-          q_proj: read_layer_tensor_f32_unlocked(prefix + "self_attn.q_proj.weight", layer_index),
-          k_proj: read_layer_tensor_f32_unlocked(prefix + "self_attn.k_proj.weight", layer_index),
-          v_proj: read_layer_tensor_f32_unlocked(prefix + "self_attn.v_proj.weight", layer_index),
+          q_proj: include_attention_projections ? read_layer_tensor_f32_unlocked(prefix + "self_attn.q_proj.weight", layer_index) : [] of Float32,
+          k_proj: include_attention_projections ? read_layer_tensor_f32_unlocked(prefix + "self_attn.k_proj.weight", layer_index) : [] of Float32,
+          v_proj: include_attention_projections ? read_layer_tensor_f32_unlocked(prefix + "self_attn.v_proj.weight", layer_index) : [] of Float32,
           q_norm: read_layer_tensor_f32_unlocked(prefix + "self_attn.q_norm.weight", layer_index),
           k_norm: read_layer_tensor_f32_unlocked(prefix + "self_attn.k_norm.weight", layer_index),
-          o_proj: read_layer_tensor_f32_unlocked(prefix + "self_attn.o_proj.weight", layer_index),
+          o_proj: include_attention_projections ? read_layer_tensor_f32_unlocked(prefix + "self_attn.o_proj.weight", layer_index) : [] of Float32,
           post_attention_layernorm: read_layer_tensor_f32_unlocked(prefix + "post_attention_layernorm.weight", layer_index),
           gate_proj: include_gate_up_projection ? read_layer_tensor_f32_unlocked(prefix + "mlp.gate_proj.weight", layer_index) : [] of Float32,
           up_proj: include_gate_up_projection ? read_layer_tensor_f32_unlocked(prefix + "mlp.up_proj.weight", layer_index) : [] of Float32,
@@ -169,22 +170,26 @@ module ML::GGUF
       end
     end
 
-    # Return the pinned BF16 MLP projection descriptor for the optional text
+    # Return the pinned BF16 projection descriptor for the optional text
     # Metal path. The checkpoint stays owned by this loader until close.
-    def mlp_projection_source(layer_index : Int32, projection : String) : NamedTuple(checkpoint: Checkpoint, tensor: Tensor)
+    def projection_source(layer_index : Int32, projection : String) : NamedTuple(checkpoint: Checkpoint, tensor: Tensor)
       unless 0 <= layer_index < NUM_LAYERS
         raise ArgumentError.new("qwen3vl text weights: layer index #{layer_index} outside 0...#{NUM_LAYERS}")
       end
 
       shape = case projection
-              when "down_proj"
+              when "mlp.down_proj"
                 [HIDDEN_SIZE.to_i64, INTERMEDIATE_SIZE.to_i64]
-              when "gate_proj", "up_proj"
+              when "mlp.gate_proj", "mlp.up_proj"
                 [INTERMEDIATE_SIZE.to_i64, HIDDEN_SIZE.to_i64]
+              when "self_attn.q_proj", "self_attn.o_proj"
+                [HIDDEN_SIZE.to_i64, HIDDEN_SIZE.to_i64]
+              when "self_attn.k_proj", "self_attn.v_proj"
+                [(NUM_KEY_VALUE_HEADS * HEAD_DIM).to_i64, HIDDEN_SIZE.to_i64]
               else
-                raise ArgumentError.new("qwen3vl text weights: invalid MLP projection #{projection}")
+                raise ArgumentError.new("qwen3vl text weights: invalid projection #{projection}")
               end
-      name = "model.language_model.layers.#{layer_index}.mlp.#{projection}.weight"
+      name = "model.language_model.layers.#{layer_index}.#{projection}.weight"
       @mutex.synchronize do
         raise ArgumentError.new("qwen3vl text weights: loader is closed") if @closed
         source = @tensor_sources[name]?
