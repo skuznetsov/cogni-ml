@@ -6,6 +6,33 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [LM-IMAGE-VAE-HWIO-POINTWISE-2026-12-12] Use the shared HWIO path for pointwise convolutions
+
+- With `COGNI_IMAGE_VAE_CONV_CONTIGUOUS=1` on Apple M2 Max, pack eligible
+  1×1 decoder weights into HWIO alongside 3×3 weights. Both layouts feed
+  the same FP32 channel accumulation and add bias after the final tap.
+- At `b5d3eabc`, dispatch timestamps on the pinned 512px scene attributed
+  5.668 s of GPU time to HWIO 3×3 and 1.097 s to OIHW 1×1 for Qwen Image
+  2.1 (686 commands). Ideogram 4.6 spent 2.904 s and 0.552 s respectively
+  (159 commands). The sums of command dispatch wall time minus the GPU
+  intervals were 0.389 s and 0.180 s. Those intervals also include host
+  waits and scheduling. See `vae-dispatch-profile/report.json` in the
+  local generation-quality artifacts for source, runs, and shape groups.
+- Four pinned Studio latents per model replayed with both layouts. All 28
+  decodes matched the paired raw FP32 bytes and the pinned Studio PNG.
+  Per-prompt median decode reductions were 11.17–16.31% for Qwen and
+  8.79–16.29% for Ideogram. Scene ABBA medians were 7.766 → 6.500 s
+  and 4.068 → 3.711 s. These times exclude weight loading. Two initial
+  Qwen pairs were slower, so layout and type each received a profiled
+  BAAB repeat. Layout's sum of 1×1 GPU times fell from 1.112 s to 0.089 s
+  while the 3×3 sums stayed within 4 ms across both arms. The initial and
+  repeat samples are retained in `vae-hwio1x1/report.json` and
+  `vae-hwio1x1/rerun/report.json`.
+- The 1×1 spec initially failed the packing-route assertion. It passed
+  with the pointwise path, alongside the padded 3×3 check and both VAE
+  spec files (19 examples). Recheck parity and timing after changing
+  Metal compiler, device, decoder weights, geometry, or dispatch.
+
 ### [LM-QWEN-IMAGE21-VAE-HWIO144-2026-12-12] Use the HWIO convolution for the final decoder block
 
 - On Apple M2 Max with `COGNI_IMAGE_VAE_CONV_CONTIGUOUS=1`, the existing

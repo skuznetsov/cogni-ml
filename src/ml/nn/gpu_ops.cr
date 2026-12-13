@@ -547,16 +547,17 @@ module ML
         out_channels, in_channels, kernel_h, kernel_w = shape.to_a
         unless ENV["COGNI_IMAGE_VAE_CONV_CONTIGUOUS"]? == "1" &&
                Metal::Device.instance.name == "Apple M2 Max" &&
-               kernel_h == 3 && kernel_w == 3 && out_channels >= 64 &&
+               kernel_h == kernel_w && kernel_h.in?({1, 3}) && out_channels >= 64 &&
                (out_channels % 32 == 0 || out_channels == 144)
           return {Tensor.from_array(values, shape).to_gpu, false}
         end
 
+        kernel_elements = kernel_h * kernel_w
         packed = Array(Float32).new(values.size, 0_f32)
         out_channels.times do |oc|
           in_channels.times do |ic|
-            9.times do |k|
-              packed[(k * in_channels + ic) * out_channels + oc] = values[(oc * in_channels + ic) * 9 + k]
+            kernel_elements.times do |k|
+              packed[(k * in_channels + ic) * out_channels + oc] = values[(oc * in_channels + ic) * kernel_elements + k]
             end
           end
         end

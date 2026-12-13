@@ -127,7 +127,7 @@ end
 
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   describe "Channel-contiguous VAE convolution" do
-    it "keeps each padded, strided output bit-identical across split commands" do
+    it "keeps 1x1 and padded 3x3 outputs bit-identical across split commands" do
       option = "COGNI_IMAGE_VAE_CONV_CONTIGUOUS"
       previous = ENV[option]?
       lease = nil.as(ML::Metal::ProcessLease?)
@@ -142,9 +142,9 @@ end
         input_values = Array(Float32).new(input_shape.numel) { |i| (i * 23 % 99 - 49) * 0.013_f32 }
         input = ML::Tensor.from_array(input_values, input_shape).to_gpu
 
-        {64, 144}.each do |channels|
+        { {64, 3}, {144, 3}, {64, 1}, {144, 1} }.each do |channels, kernel_size|
           output_shape = ML::Shape.new(1, 4, 5, channels)
-          weight_shape = ML::Shape.new(channels, 3, 3, 3)
+          weight_shape = ML::Shape.new(channels, 3, kernel_size, kernel_size)
           values = Array(Float32).new(weight_shape.numel) { |i| (i * 17 % 103 - 51) * 0.003_f32 }
           bias_values = Array(Float32).new(channels) { |i| i * 0.011_f32 }
           bias = ML::Tensor.from_array(bias_values, ML::Shape.new(channels)).to_gpu
@@ -155,7 +155,7 @@ end
             packed.should eq(mode == "1")
             output = ML::Tensor.from_array(Array(Float32).new(output_shape.numel, Float32::NAN), output_shape).to_gpu
             ML::NN::GPUOps.conv2d_forward(input, weight, bias, output,
-              stride: 2, padding: 1, rows_per_command: 3, channel_contiguous: packed)
+              stride: 2, padding: kernel_size // 2, rows_per_command: 3, channel_contiguous: packed)
             output.to_cpu!
             pixels = output.cpu_data.not_nil!
             pixels.size.should eq(output_shape.numel)
