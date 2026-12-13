@@ -995,6 +995,13 @@ extern "C" void encoder_set_threadgroup_memory_impl(void* encoder_handle, int32_
 // C Symbol Exports (for Crystal FFI)
 // ============================================================================
 
+// A persistent caller has no Cocoa event loop to drain per-request temporaries.
+extern "C" void gs_metal_with_autorelease_pool(void (*callback)(void*), void* context) {
+    @autoreleasepool {
+        callback(context);
+    }
+}
+
 // MetalFFI (buffer management)
 extern "C" void* gs_create_buffer(int64_t size, int32_t storage_mode) {
     return create_buffer_impl(size, storage_mode);

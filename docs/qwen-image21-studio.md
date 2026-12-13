@@ -2,8 +2,9 @@
 
 Image Studio runs Qwen-Image 2.1 and optionally Ideogram 4.6 Dev on Apple
 Silicon. The browser connects to a loopback Crystal server. The native
-executables load local checkpoints, emit PNGs and exit between stages.
-The studio's data directory holds the document and revision history.
+executables load local checkpoints and emit PNGs. Qwen Studio reuses a
+native VAE decoder process for generation and editing. The studio's
+data directory holds the document and revision history.
 
 ## Build and run
 
@@ -30,9 +31,22 @@ QWEN_IMAGE21_ATTENTION_TILE=1 QWEN_IMAGE21_ATTENTION_BF16_STAGES=0 \
 ```
 
 Open <http://127.0.0.1:8721>. Stop the server with Ctrl-C. The two
-models share one serial job slot. The outer resource guard covers
-the process tree and the native stages release their checkpoints
-on exit.
+models share one serial job slot. The native conditioning and denoising
+stages release their checkpoints on exit. The outer resource guard
+covers the entire Studio process tree.
+
+Qwen loads the VAE lazily at the first decode. The worker releases its
+Metal lease between requests and keeps its decoder weights across model
+switches. Changing the VAE checkpoint or configuration replaces the
+worker at the next Qwen decode. The Studio reaps a failed worker and
+retries that decode once with the existing one-shot decoder. Closing
+the Studio releases the resident worker's memory.
+
+Set `QWEN_IMAGE21_STUDIO_RESIDENT_VAE=0` before starting Studio to
+use one-shot decoding on a memory-constrained host. Set
+`QWEN_IMAGE21_STUDIO_TIMING=1` to log native stage timings, VAE cache
+hits, and the worker's Metal allocation counters to stderr. The
+standalone generation script uses one-shot decoding by default.
 
 ### SAM 3 click selection
 
@@ -194,7 +208,7 @@ boundary checks from the repository root.
 ```sh
 crystal spec -Dcpu_only spec/qwen_image21_edit_mask_spec.cr \
   spec/qwen_image21_studio_store_spec.cr spec/qwen_image21_studio_http_spec.cr \
-  spec/qwen_image21_studio_hair_matte_spec.cr
+  spec/qwen_image21_studio_hair_matte_spec.cr spec/qwen_image21_studio_resident_vae_spec.cr
 node --test web/qwen_image21_studio/mask_refinement.test.js \
   web/qwen_image21_studio/hair_matting.test.js
 ```

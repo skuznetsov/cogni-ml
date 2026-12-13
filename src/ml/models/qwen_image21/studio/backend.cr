@@ -2,6 +2,7 @@ require "json"
 require "file_utils"
 require "../../../core/png_decode"
 require "./hair_matte"
+require "./resident_vae"
 
 module ML::QwenImage21::Studio
   record JobInput,
@@ -39,6 +40,8 @@ module ML::QwenImage21::Studio
     @ideogram_launcher : String
     @process_mutex : Mutex
     @process : Process?
+    @resident_vae : ResidentVae?
+    @timing : Bool
     @closed : Bool
 
     def initialize(@model_dir : String, @gguf : String)
@@ -47,6 +50,10 @@ module ML::QwenImage21::Studio
       @process = nil.as(Process?)
       @closed = false
       @qwen_bin_dir = expand_repo_path(ENV["QWEN_IMAGE21_BIN_DIR"]? || File.join(@repo_root, "build"))
+      unless ENV["QWEN_IMAGE21_STUDIO_RESIDENT_VAE"]? == "0"
+        @resident_vae = ResidentVae.new(qwen_decoder, @model_dir, @repo_root)
+      end
+      @timing = ENV["QWEN_IMAGE21_STUDIO_TIMING"]? == "1"
       @ideogram_bin_dir = expand_repo_path(ENV["IDEOGRAM46_BIN_DIR"]? || File.join(@repo_root, "build"))
       @ideogram_bf16 = ENV["IDEOGRAM46_BF16_MODEL_DIR"]?.try { |path| expand_repo_path(path) }
       @ideogram_packed = ENV["IDEOGRAM46_PACKED_MODEL_DIR"]?.try { |path| expand_repo_path(path) }
@@ -164,23 +171,44 @@ module ML::QwenImage21::Studio
       launcher = token.model == QWEN_MODEL ? DEFAULT_QWEN_LAUNCHER : @ideogram_launcher
       raise ArgumentError.new("native image launcher is unavailable") unless File::Info.executable?(launcher)
 
+      resident = @resident_vae if token.model == QWEN_MODEL
+      args.unshift("--latents-only") if resident
       log_path = File.join(File.dirname(output_dir), "#{token.job_id}.log")
       progress_stage = nil.as(String?)
       progress_step = nil.as(Int32?)
+      on_progress = ->(stage : String, step : Int32?) do
+        progress_stage = stage
+        progress_step = step if step
+        progress.call(stage, step)
+      end
+      image = File.join(output_dir, "image.png")
       status = File.open(log_path, "w") do |log|
-        process = @process_mutex.synchronize do
-          raise "native image backend is closed" if @closed
-          @process = Process.new(launcher, args, output: log, error: log, chdir: @repo_root)
-        end
-        begin
-          wait_for_process(process, log_path, token.model, input.steps) do |stage, step|
-            progress_stage = stage
-            progress_step = step if step
-            progress.call(stage, step)
+        result = run_process(launcher, args, log, log_path, input, &on_progress)
+        if result.success? && resident
+          log.puts "studio_stage=decoding"
+          log.flush
+          on_progress.call("decoding", nil)
+          conditioning = File.join(output_dir, "conditioning") if token.operation == "edit"
+          request = VaeWorkerProtocol::Request.new(
+            File.join(output_dir, "latents", "qwen_image21_latents.json"), image, conditioning)
+          begin
+            pid, reply = resident.decode(request)
+            if @timing
+              log.puts "vae_worker_pid=#{pid} vae_cache_hit=#{reply.cache_hit} vae_load_ms=#{reply.load_ms.round(3)} " \
+                       "vae_decode_ms=#{reply.decode_ms.round(3)} png_write_ms=#{reply.png_ms.round(3)} " \
+                       "vae_cleanup_ms=#{reply.cleanup_ms.round(3)} vae_metal_bytes=#{reply.metal_bytes} " \
+                       "vae_buffer_peak_bytes=#{reply.buffer_peak_bytes}"
+            end
+          rescue IO::Error | File::Error | JSON::ParseException | JSON::SerializableError
+            # Recover from a crashed worker or a decoder from an older build.
+            # The completed conditioning and denoise artifacts are still valid.
+            File.delete(image) if File.exists?(image)
+            decode_args = [@model_dir, request.manifest, request.output]
+            decode_args.concat(["--edit-mask", conditioning]) if conditioning
+            result = run_process(qwen_decoder, decode_args, log, log_path, input, &on_progress)
           end
-        ensure
-          @process_mutex.synchronize { @process = nil if @process == process }
         end
+        result
       end
       unless status.success?
         summary = native_failure_summary(log_path, input, output_dir)
@@ -193,7 +221,7 @@ module ML::QwenImage21::Studio
         raise "native image job failed#{context}#{step_context} (exit status #{status.exit_code})"
       end
 
-      image = File.join(output_dir, "image.png")
+      log_timing(log_path, token) if @timing
       raise "native image launcher completed without an image" unless File.file?(image)
       size = File.size(image)
       raise "generated image exceeds the Studio image size limit" if size > Store::MAX_SNAPSHOT_BYTES
@@ -225,6 +253,33 @@ module ML::QwenImage21::Studio
             process.terminate
           rescue
           end
+        end
+      end
+      @resident_vae.try(&.close)
+    end
+
+    private def qwen_decoder : String
+      File.join(@qwen_bin_dir, "qwen_image21_decode_latent")
+    end
+
+    private def run_process(command : String, args : Array(String), log : File, log_path : String,
+                            input : JobInput, &progress : String, Int32? -> Nil) : Process::Status
+      process = @process_mutex.synchronize do
+        raise "native image backend is closed" if @closed
+        @process = Process.new(command, args, output: log, error: log, chdir: @repo_root)
+      end
+      wait_for_process(process, log_path, input.token.model, input.steps, &progress)
+    ensure
+      @process_mutex.synchronize { @process = nil if @process == process }
+    end
+
+    private def log_timing(log_path : String, token : Store::JobToken) : Nil
+      stage = "conditioning"
+      File.each_line(log_path) do |line|
+        if match = line.match(/\Astudio_stage=(conditioning|denoising|decoding)\z/)
+          stage = match[1]
+        elsif line.matches?(/\A(?:timing (?:[a-z_]+_ms=[\d.]+ ?)+|(?:load|text|denoise|decode)_seconds=[\d.]+|vae_worker_pid=\d+ vae_cache_hit=(?:true|false) (?:[a-z_]+=[\d.]+ ?)+)\z/)
+          STDERR.puts "studio_native_timing job=#{token.job_id} model=#{token.model} stage=#{stage} #{line}"
         end
       end
     end

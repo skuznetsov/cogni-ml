@@ -40825,3 +40825,45 @@ Refresh after source/toolchain/device/model/workload changes.
   `probe-report.json`, `probe-edges.log`, `warm/report.json`, and
   `verification.json`. Refresh timing and parity after a device,
   compiler, weight, projection geometry, or accumulator order change.
+
+## Qwen Image Studio resident native VAE (2026-12-13)
+
+- Studio lazily loads one native Qwen VAE worker for generation and
+  masked decoding. Each request takes the shared Metal lease only
+  while it loads, decodes, and releases its temporaries. The worker
+  remains idle across Ideogram jobs and is reaped when Studio closes.
+  A changed checkpoint file identity, size, or modification time
+  replaces the worker. A failed worker falls back to a one-shot decode
+  of the completed latents. Set `QWEN_IMAGE21_STUDIO_RESIDENT_VAE=0`
+  to use one-shot decoding.
+- On a 64 GiB M2 Max, Studio ran Qwen `type` cold, Ideogram `type`,
+  and four 512×512 Qwen Q4 runs at 36 Euler steps after returning to
+  Qwen. Literal `cmp` passed all six PNGs against the pinned references
+  and rejected the previous approximate Q8 MMA PNG. One worker PID
+  survived all 158 Ideogram samples and reported four cache hits
+  after the switch. Studio SIGTERM reaped the worker. The observed
+  first load was 13.04 s. All four subsequent loads were zero and
+  decode through publication took 5.36–6.62 s. A separate one-shot
+  decode with a warm filesystem cache loaded in about 0.92 s.
+- Initial probing found that idle Metal allocation grew by 4.25 MiB
+  per decode without explicit cleanup. Scoping autoreleased objects
+  to the request and collecting after the pool drains held the idle
+  Metal allocation at exactly 1,012,858,880 bytes after each of the
+  five Studio decodes. The worker's peak buffer allocations were
+  7.22 GiB. Studio process-tree peak RSS was 7.65 GiB, and the worker
+  held about 1.20 GiB RSS during Ideogram. System swap usage and
+  swapout counts stayed flat throughout the measured sequence.
+- A real masked sweater replay produced the same PNG as the one-shot
+  decoder and preserved all 246,227 pixels outside the mask. On
+  a separate four-step denoise probe of `type`, the resident/control
+  warm GPU-time ratios were 0.9793 (ABBA) and 0.9903 (BAAB). Each ratio
+  was within the measured first/last same-arm drift. All step hashes
+  matched. The four full Studio wall times were slower than the
+  previous CLI replay. The short probe does not establish a
+  full-sequence speedup or isolate the cause of the wall-time change.
+- The replay script, the pinned prompt inputs, and evidence are linked
+  from `generation-quality/qwen-vae-resident-pass10/README.md` in the
+  task artifacts. Refresh PID, PNG, and memory evidence after changes
+  to the worker lifetime, VAE, Metal cleanup, or Studio scheduling.
+  Refresh latency measurements on a changed device, host load,
+  filesystem cache state, or generation shape.

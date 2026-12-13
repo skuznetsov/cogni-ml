@@ -13,6 +13,13 @@ if [[ $# == 1 && $1 == --help ]]; then
   usage
   exit 0
 fi
+# Studio takes ownership of the decode step after these stages exit.
+latents_only=0
+if [[ ${1-} == --latents-only ]]; then
+  latents_only=1
+  shift
+fi
+
 mask_png=
 context_window=
 if [[ $# -ge 2 && $1 == --edit && $2 == --mask ]]; then
@@ -89,6 +96,10 @@ fi
 printf '%s\n' 'studio_stage=conditioning'
 "$prepare" "$model_dir" "$output_dir/conditioning" "${prepare_args[@]}"
 printf '%s\n' 'studio_stage=denoising'
-"$denoise" "$gguf" "$output_dir/conditioning/qwen_image21_conditioning.json" "$output_dir/latents" "$steps"
+denoise_args=("$gguf" "$output_dir/conditioning/qwen_image21_conditioning.json" "$output_dir/latents" "$steps")
+if [[ $latents_only == 1 ]]; then
+  exec "$denoise" "${denoise_args[@]}"
+fi
+"$denoise" "${denoise_args[@]}"
 printf '%s\n' 'studio_stage=decoding'
 "$decode" "${decode_args[@]}"
