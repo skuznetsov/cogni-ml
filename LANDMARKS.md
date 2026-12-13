@@ -6,6 +6,28 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [LM-QWEN-IMAGE21-MASKED-F32-FLASH-2026-12-12] Require trajectory parity for masked attention
+
+- The width-128 masked tiled FP32 attention prototype used the global
+  query offset and preserved causal, same-image, and valid-key visibility.
+  An isolated M2 Max cached suffix probe (1024 queries, 1145 keys, 32
+  heads) took 13.6 ms against 38.4 ms for query-eight, with relative RMS
+  below 8e-7. The comparison exercised partial and fully masked key
+  panels and an exactly one-visible-key row.
+- The 36-step scene used identical conditioning, Euler parameters and
+  decoder binaries. The candidate DiT used its own instrumented
+  executable and selected the masked kernel 1152 times. Relative to the
+  prior exact scene control, denoise took 164.825 → 134.640 s and median
+  cached step GPU time 4240.339 → 3386.876 ms. This was a fresh-process
+  timing comparison across two executable hashes.
+- Trajectory relative RMS crossed 1e-3 at step index 32 and rose to
+  0.0015935 with minimum cosine 0.9999987304. The PNG reached 56.34 dB
+  PSNR with maximum RGB8 delta 27 and differed in 38,054 pixels. Retain
+  query-eight under the current quality contract. The isolated and
+  full-scene reports are under `qwen-flash-mask-preflight` in the local
+  generation-quality artifacts. Refresh after mask arithmetic, weights,
+  scheduler, or geometry changes.
+
 ### [LM-IDEOGRAM-F32-FLASH-2026-12-12] Keep the exact attention reduction for the pinned route
 
 - On M2 Max, the existing width-256 FP32 tiled Metal attention was
@@ -37,6 +59,21 @@ Rich landmarks include full State/Relations/Evidence structure.
   comparison provided no measured speed benefit. Retain the original
   store and round path. See `ideogram-fused-attention-store/report.json`.
   A changed encoder or kernel schedule needs a matched replay.
+
+### [LM-IDEOGRAM-ATTENTION-SPLIT-SCORE-2026-12-12] Keep scores inside the query-eight kernel
+
+- At `f8868195`, the M2 Max probe separated QK score formation from the
+  original online softmax and value recurrence. Both routes retained
+  the production BF16 round dispatch. Their outputs matched raw bytes
+  for 1024, 1144, 1151, and 1536 tokens on synthetic post-preprocess
+  inputs. The raw rounding control also covered ties and special values.
+- Eight alternating ABBA/BAAB groups at 1144 tokens measured 28.007 ms
+  for the original command buffer and 33.687 ms for the split command
+  buffer. The candidate writes and rereads an additional 94,228,992
+  bytes of scores at this shape. Keep scores local for this geometry.
+  See `ideogram-attention-split-preflight/report.json` in the local
+  generation-quality artifacts. Recheck a design that changes score
+  materialization or dispatch cost against the same exact baseline.
 
 ### [LM-IMAGE-VAE-HWIO-X4-2026-12-12] Keep the single-pixel HWIO mapping
 
