@@ -41102,3 +41102,38 @@ Refresh after source/toolchain/device/model/workload changes.
   `generation-quality/qwen-fast-mma-default/verification.json`.
   Recheck the screen if admission changes or if the model, compiler,
   or device changes.
+
+## Qwen3VL text projection weight mappings (2026-12-13)
+
+- On the existing Apple M2 Max text-only BF16 Metal projection route,
+  each encode reuses a read-only CPU mapping per opened checkpoint shard.
+  A page-aligned Metal buffer covers one tensor window and is released
+  after its synchronous command, before request teardown unmaps the shard.
+  Checkpoint tensor descriptors are validated before submission. File
+  snapshots are checked before and after it. Alignment or mapping failures
+  use the existing staging copy.
+  Set `COGNI_QWEN3VL_TEXT_METAL_MAPPED_WEIGHTS=0` for the copy route.
+- A transient CPU mapping per projection removed the same explicit copies,
+  but slowed Ideogram. In the interleaved Ideogram poster probe, the
+  one-shard mapping took 3.25–3.55 s against 5.60–5.90 s with per-tensor CPU
+  mappings, while retaining per-projection Metal views and exact output.
+- In a counterbalanced four-prompt paired replay, each mapped request used
+  252 Metal views and eliminated 13,891,534,848 bytes of staging copies.
+  Median first-bundle time was 4.23→3.77 s for Qwen and 4.19→3.46 s for
+  Ideogram. Median repeat request was 4.03→3.44 s and 3.82→3.19 s.
+  Peak process physical footprint across both requests was 333→207 MB and
+  383→242 MB. All 32 conditioning bundles matched their pinned references
+  with `cmp`. The first request uses a fresh process with ordinary OS
+  file caching, and the repeat uses the same text encoder object.
+- Both release CLI entry points used mapped weights with the setting absent
+  and reproduced all eight conditioning bundles byte for byte. Eight fresh
+  native 512×512 renders reproduced the pinned PNGs with `cmp` and matched
+  the final latent hashes. Qwen used 36 Fast MMA steps and Ideogram used 12
+  ordered NF4 steps. A single process alternating Qwen and Ideogram twice
+  retained zero tracked Metal buffer bytes between requests. The driver's
+  allocation returned to 393,216 bytes at each boundary.
+- The checkpoint specs passed (23 examples). Evidence:
+  `generation-quality/text-metal-mapped-weights/verification.json`.
+  Recheck parity and buffer lifetime on checkpoint layout, compiler, or
+  Metal runtime changes. Recheck timings on comparable storage, filesystem
+  cache state, and host load.

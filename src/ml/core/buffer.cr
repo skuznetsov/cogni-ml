@@ -171,9 +171,15 @@ module ML
                           mode : StorageMode = StorageMode::Shared) : MetalBuffer
       raise ArgumentError.new("Buffer size must be positive") if size <= 0
       raise ArgumentError.new("Null pointer") if ptr.null?
+      try_wrap_no_copy(ptr, size, mode) ||
+        raise "newBufferWithBytesNoCopy failed (ptr=#{ptr}, size=#{size}) — check page alignment"
+    end
+
+    def self.try_wrap_no_copy(ptr : Pointer(Void), size : Int64,
+                              mode : StorageMode = StorageMode::Shared) : MetalBuffer?
+      return if size <= 0 || ptr.null?
       handle = MetalFFI.gs_create_buffer_no_copy(ptr, size, mode.value)
-      raise "newBufferWithBytesNoCopy failed (ptr=#{ptr}, size=#{size}) — check page alignment" if handle.null?
-      new_from_external(handle, size, mode)
+      new_from_external(handle, size, mode) unless handle.null?
     end
 
     # Construct from an externally-created MTLBuffer handle that this

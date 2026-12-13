@@ -32,6 +32,77 @@ private class FailingVideoCheckpoint < ML::Video::CheckpointFile
 end
 
 describe ML::Video::CheckpointFile do
+  {% if flag?(:darwin) && flag?(:aarch64) %}
+    it "borrows exactly the admitted tensor from its opened descriptor" do
+      header = checkpoint_header
+      header += " " * ((4 - header.bytesize % 4) % 4)
+      payload = Bytes[1, 2, 3, 4, 5, 6, 7, 8]
+      with_video_checkpoint(header, payload) do |path|
+        file = ML::Video::CheckpointFile.new(path)
+        begin
+          info = file.tensors["w"]
+          mapping = file.map_readonly.not_nil!
+          begin
+            addresses = [] of UInt64
+            2.times do
+              mapping.with_tensor(info, alignment: 4) do |base, length, offset|
+                page = LibC.sysconf(LibC::SC_PAGESIZE)
+                (base.address % page).should eq(0)
+                (length % page).should eq(0)
+                offset.should eq(file.data_offset)
+                Bytes.new(base.as(UInt8*) + offset, payload.size, read_only: true).should eq(payload)
+                addresses << base.address
+                true
+              end.should be_true
+            end
+            addresses[0].should eq(addresses[1])
+
+            invalid = info.snapshot
+            invalid.shape[0] += 1
+            expect_raises(ArgumentError, /descriptor/) do
+              mapping.with_tensor(invalid, alignment: 4) { raise "invalid range admitted" }
+            end
+            File.open(path, "ab") { |changed| changed << "x" }
+            expect_raises(ArgumentError, /changed after admission/) do
+              mapping.with_tensor(info, alignment: 4) { raise "modified file admitted" }
+            end
+          ensure
+            mapping.close
+          end
+          mapping.close
+          expect_raises(ArgumentError, /mapping is closed/) do
+            mapping.with_tensor(info, alignment: 4) { raise "closed mapping admitted" }
+          end
+        ensure
+          file.close
+        end
+      end
+    end
+
+    it "keeps a valid unaligned tensor on the copying route" do
+      header = checkpoint_header
+      header += " " * ((5 - header.bytesize % 4) % 4)
+      payload = Bytes[1, 2, 3, 4, 5, 6, 7, 8]
+      with_video_checkpoint(header, payload) do |path|
+        file = ML::Video::CheckpointFile.new(path)
+        begin
+          info = file.tensors["w"]
+          mapping = file.map_readonly.not_nil!
+          begin
+            mapping.with_tensor(info, alignment: 4) { raise "unaligned range admitted" }.should be_false
+          ensure
+            mapping.close
+          end
+          destination = Bytes.new(payload.size)
+          file.copy_raw(info, destination)
+          destination.should eq(payload)
+        ensure
+          file.close
+        end
+      end
+    end
+  {% end %}
+
   it "binds an opened descriptor to the authenticated file snapshot" do
     with_video_checkpoint(checkpoint_header, Bytes.new(8)) do |path|
       admitted = File.info(path)

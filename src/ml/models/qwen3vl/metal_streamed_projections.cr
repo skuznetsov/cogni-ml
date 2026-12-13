@@ -32,6 +32,8 @@ module ML::GGUF
     private GQA_FALLBACK  = GQA_MASK + MAX_ROWS
     private GQA_SOURCE    = {{ read_file("#{__DIR__}/../../metal/kernels/qwen3vl/text_gqa.metal") }}
 
+    MAPPED_WEIGHT_ENV = "COGNI_QWEN3VL_TEXT_METAL_MAPPED_WEIGHTS"
+
     alias Checkpoint = ML::Video::CheckpointFile
     alias Tensor = ML::Video::CheckpointTensor
     alias Source = NamedTuple(checkpoint: Checkpoint, tensor: Tensor)
@@ -60,6 +62,18 @@ module ML::GGUF
     @output_contents = Pointer(Float32).null
     @lease : ML::Metal::ProcessLease? = nil
     @closed : Bool = false
+    @mapped_weights : Bool = (ENV[MAPPED_WEIGHT_ENV]? || "1") == "1"
+    @trace_weights : Bool = ENV["COGNI_QWEN3VL_TEXT_METAL_WEIGHT_TRACE"]? == "1"
+    @mapped_projections = 0
+    @mapped_weight_bytes = 0_i64
+    @copied_projections = 0
+    @copied_weight_bytes = 0_i64
+    @mapped_weight_time = Time::Span.zero
+    @copied_weight_time = Time::Span.zero
+    @weight_submit_time = Time::Span.zero
+    {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+      @weight_mappings = {} of Checkpoint => Checkpoint::ReadMapping?
+    {% end %}
 
     def self.for_rows(rows : Int32) : self?
       return unless rows.in?(MIN_ROWS..MAX_ROWS)
@@ -85,13 +99,11 @@ module ML::GGUF
           raise "Qwen3VL text Metal projections is scoped to Apple M2 Max" unless device.name == "Apple M2 Max"
           with_projection_pool(-> do
             if @down_enabled || @gate_up_enabled || @attention_enabled
-              max_weight_dim = @down_enabled || @gate_up_enabled ? INTERMEDIATE : HIDDEN
-              @weight_buffer = ML::MetalBuffer.new(HIDDEN.to_i64 * max_weight_dim * sizeof(UInt16))
+              allocate_weight_buffer unless @mapped_weights
               @input_buffer = ML::MetalBuffer.new(MAX_ROWS.to_i64 * (@down_enabled ? INTERMEDIATE : HIDDEN) * sizeof(Float32))
               @output_buffer = ML::MetalBuffer.new(MAX_ROWS.to_i64 * (@gate_up_enabled ? INTERMEDIATE : HIDDEN) * sizeof(Float32))
               # Metal can retain shared buffers through autoreleased objects
               # even for a contents lookup. Resolve host views inside the pool.
-              @weight_contents = @weight_buffer.not_nil!.contents.as(UInt8*)
               @input_contents = @input_buffer.not_nil!.contents.as(Float32*)
               @output_contents = @output_buffer.not_nil!.contents.as(Float32*)
             end
@@ -256,34 +268,48 @@ module ML::GGUF
                         input_dim : Int32, output_dim : Int32) : Array(Float32)
       {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
         checkpoint, info = source[:checkpoint], source[:tensor]
-        weight_buffer = @weight_buffer.not_nil!
         weight_size = input_dim.to_i64 * output_dim * sizeof(UInt16)
         unless info.name.matches?(/\A(?:model\.)?language_model\.layers\.\d+\.(?:mlp\.(?:gate|up|down)_proj|self_attn\.[qkvo]_proj)\.weight\z/) &&
                info.name.ends_with?(".#{name}.weight") &&
                info.dtype.bf16? && info.shape == [output_dim.to_i64, input_dim.to_i64] &&
-               info.data_bytes == weight_size && weight_size <= weight_buffer.size
+               info.data_bytes == weight_size && weight_size <= max_weight_bytes
           raise ArgumentError.new("Invalid Qwen3VL streamed #{name} descriptor")
         end
-
-        input_buffer = @input_buffer.not_nil!
-        output_buffer = @output_buffer.not_nil!
-        weight_bytes = Bytes.new(@weight_contents, weight_size.to_i32)
-        checkpoint.copy_raw(info, weight_bytes)
 
         output_ptr = @output_contents
         output_count = rows * output_dim
         output_count.times { |index| output_ptr.as(UInt32*)[index] = 0x7fc10000_u32 }
-
-        submit(->(encoder : ML::Metal::ComputeEncoder) do
-          unless Batch.encode(encoder, ML::GGUF::TensorType::BF16,
-                   View.new(weight_buffer, 0_i64, weight_size),
-                   View.new(input_buffer, 0_i64, rows.to_i64 * input_dim * sizeof(Float32)),
-                   View.new(output_buffer, 0_i64, output_count.to_i64 * sizeof(Float32)),
-                   input_dim, output_dim, rows)
-            raise ArgumentError.new("Qwen4 BatchProjection rejected streamed Qwen3VL #{name}")
-          end
+        encode_weight = ->(weight : View) do
+          before_submit = Time.instant if @trace_weights
+          submit(->(encoder : ML::Metal::ComputeEncoder) do
+            unless Batch.encode(encoder, ML::GGUF::TensorType::BF16, weight,
+                     View.new(@input_buffer.not_nil!, 0_i64, rows.to_i64 * input_dim * sizeof(Float32)),
+                     View.new(@output_buffer.not_nil!, 0_i64, output_count.to_i64 * sizeof(Float32)),
+                     input_dim, output_dim, rows)
+              raise ArgumentError.new("Qwen4 BatchProjection rejected streamed Qwen3VL #{name}")
+            end
+            nil
+          end)
+          @weight_submit_time += Time.instant - before_submit if before_submit
           nil
-        end)
+        end
+        before_mapping = Time.instant if @trace_weights && @mapped_weights
+        mapped = @mapped_weights && encode_mapped_weight(checkpoint, info, weight_size, encode_weight)
+        @mapped_weight_time += Time.instant - before_mapping if before_mapping
+        if mapped
+          @mapped_projections += 1
+          @mapped_weight_bytes += weight_size
+        else
+          unless @weight_buffer
+            with_projection_pool(-> { allocate_weight_buffer })
+          end
+          before_copy = Time.instant if @trace_weights
+          checkpoint.copy_raw(info, Bytes.new(@weight_contents, weight_size.to_i32))
+          @copied_weight_time += Time.instant - before_copy if before_copy
+          encode_weight.call(View.new(@weight_buffer.not_nil!, 0_i64, weight_size))
+          @copied_projections += 1
+          @copied_weight_bytes += weight_size
+        end
 
         # This is the explicit host copy boundary: the command has completed,
         # and every active output must have been overwritten with a finite value.
@@ -298,6 +324,42 @@ module ML::GGUF
     end
 
     {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+      private def max_weight_bytes : Int64
+        max_weight_dim = @down_enabled || @gate_up_enabled ? INTERMEDIATE : HIDDEN
+        HIDDEN.to_i64 * max_weight_dim * sizeof(UInt16)
+      end
+
+      private def allocate_weight_buffer : Nil
+        @weight_buffer = ML::MetalBuffer.new(max_weight_bytes)
+        @weight_contents = @weight_buffer.not_nil!.contents.as(UInt8*)
+      end
+
+      private def encode_mapped_weight(checkpoint : Checkpoint, info : Tensor, size : Int64,
+                                       encode_weight : Proc(View, Nil)) : Bool
+        mapping = @weight_mappings.fetch(checkpoint) do
+          @weight_mappings[checkpoint] = checkpoint.map_readonly
+        end
+        return false unless mapping
+
+        mapping.with_tensor(info, alignment: 4) do |address, length, offset|
+          used = false
+          # Keep only one tensor window visible to Metal, including any
+          # references retained by the completed command.
+          with_projection_pool(-> do
+            if buffer = ML::MetalBuffer.try_wrap_no_copy(address, length)
+              begin
+                encode_weight.call(View.new(buffer, offset, size))
+                used = true
+              ensure
+                buffer.release
+              end
+            end
+            nil
+          end)
+          used
+        end
+      end
+
       private def submit(encode : Proc(ML::Metal::ComputeEncoder, Nil)) : Nil
         # Command and encoder temporaries can hold Metal buffers after
         # synchronous completion. Drain them before reusing the buffers.
@@ -366,6 +428,10 @@ module ML::GGUF
         failure ||= ex
       end
       @weight_buffer = nil
+      {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+        @weight_mappings.each_value { |mapping| mapping.try(&.close) }
+        @weight_mappings.clear
+      {% end %}
       begin
         @lease.try(&.close)
       rescue ex
@@ -373,6 +439,10 @@ module ML::GGUF
       end
       @lease = nil
       raise failure.not_nil! if failure
+      if @trace_weights && @mapped_projections + @copied_projections > 0
+        puts "text_metal_weights mapped_calls=#{@mapped_projections} mapped_bytes=#{@mapped_weight_bytes} copied_calls=#{@copied_projections} copied_bytes=#{@copied_weight_bytes}"
+        puts "text_metal_weight_timing mapped_span_ms=#{@mapped_weight_time.total_milliseconds.round(3)} copied_span_ms=#{@copied_weight_time.total_milliseconds.round(3)} projection_submit_ms=#{@weight_submit_time.total_milliseconds.round(3)}"
+      end
     end
 
     private def release_buffer(buffer : ML::MetalBuffer?) : Nil

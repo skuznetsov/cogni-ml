@@ -1,5 +1,7 @@
 require "json"
 require "set"
+require "c/sys/mman"
+require "c/unistd"
 require "../gguf/safetensors"
 require "./metal_ops"
 
@@ -15,9 +17,9 @@ module ML::Video
     end
   end
 
-  # Header-only, strict admission for immutable local safetensors. Uses the
-  # engine's dtype representation, but never invokes its CPU F32 decoder or
-  # maps an entire multi-GB shard. Keep files immutable while a plan is used.
+  # Header-only, strict admission for immutable local safetensors. Consumers
+  # can read raw tensors or open a scoped, read-only file mapping. Keep files
+  # immutable while a plan is used.
   class CheckpointFile
     MAX_HEADER_BYTES = 16_i64 * 1024 * 1024
     getter path : String
@@ -82,6 +84,53 @@ module ML::Video
       @io.read_fully(destination)
       unchanged!
     end
+
+    {% if flag?(:darwin) && flag?(:aarch64) %}
+      # Map the admitted file into CPU virtual memory once per consumer. Only
+      # page-rounded tensor windows are borrowed for device use.
+      def map_readonly : ReadMapping?
+        unchanged!
+        page = LibC.sysconf(LibC::SC_PAGESIZE).to_i64
+        return unless page > 0
+        length = (@initial_info.size + page - 1) // page * page
+        address = LibC.mmap(Pointer(Void).null, length.to_u64,
+          LibC::PROT_READ, LibC::MAP_PRIVATE, @io.fd, 0_i64)
+        ReadMapping.new(self, address, length, page) unless address == LibC::MAP_FAILED
+      end
+
+      class ReadMapping
+        def initialize(@checkpoint : CheckpointFile, @address : Void*, @length : Int64, @page : Int64)
+        end
+
+        # The consumer must complete device work and release all references
+        # to the borrowed window before returning.
+        def with_tensor(info : CheckpointTensor, *, alignment : Int32,
+                        & : Pointer(Void), Int64, Int64 -> Bool) : Bool
+          raise ArgumentError.new("Checkpoint mapping is closed") if @address.null?
+          raise ArgumentError.new("Invalid checkpoint tensor alignment") unless alignment > 0
+          @checkpoint.validate_tensor!(info)
+          absolute = @checkpoint.data_offset + info.data_start
+          return false unless absolute % alignment == 0
+
+          start = absolute // @page * @page
+          offset = absolute - start
+          length = (offset + info.data_bytes + @page - 1) // @page * @page
+          result = yield (@address.as(UInt8*) + start).as(Void*), length, offset
+          @checkpoint.unchanged!
+          result
+        end
+
+        def close : Nil
+          return if @address.null?
+          LibC.munmap(@address, @length.to_u64)
+          @address = Pointer(Void).null
+        end
+
+        def finalize
+          close
+        end
+      end
+    {% end %}
 
     private def parse! : Nil
       size = @initial_info.size
