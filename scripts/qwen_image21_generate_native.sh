@@ -11,6 +11,9 @@ usage() {
 
 if [[ $# == 1 && $1 == --help ]]; then
   usage
+  echo
+  echo "Eligible M2 Max generation uses Fast MMA by default."
+  echo "Set QWEN_IMAGE21_FAST_MMA=0 for ordered denoising."
   exit 0
 fi
 # Studio takes ownership of the decode step after these stages exit.

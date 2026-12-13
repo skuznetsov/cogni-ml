@@ -41001,7 +41001,7 @@ Refresh after source/toolchain/device/model/workload changes.
   performance and lifetime evidence after changes to host load,
   buffer ownership, or runtime scheduling.
 
-## Qwen Image 2.1 opt-in Fast MMA denoise (2026-12-13)
+## Qwen Image 2.1 initial Fast MMA qualification (2026-12-13)
 
 - `QWEN_IMAGE21_FAST_MMA=1` opts into FP32 MMA Q8_0 projections
   and attention on the resident transformer cache-hit path. The
@@ -41011,7 +41011,7 @@ Refresh after source/toolchain/device/model/workload changes.
   prefix, and one all-valid 1,024-token image suffix with at most
   1,536 total tokens. The Q8_0 route reuses Qwen4 packed projection
   with in-kernel unpacking and a per-tensor shape/alignment check.
-  Clearing all three flags restores the exact route.
+  The initial implementation required explicitly enabling Fast MMA.
 - Same-binary replays at 512×512 and 36 Euler steps used identical
   weights, prompt seeds, text and VAE executables, and baseline flags.
   With Fast MMA disabled, all four PNGs, conditioning bundles,
@@ -41033,7 +41033,7 @@ Refresh after source/toolchain/device/model/workload changes.
   ranged from 62.19 to 66.28 dB, and peak RGB8 delta was 19.
   The poster retained its three strings; the magnified difference
   map revealed local text-edge changes. All four fast PNGs differ
-  from exact, so the route remains opt-in.
+  from the exact reference.
 - A two-step masked sweater edit reused saved native conditioning
   with a 512×512 context in a 640×512 frame. Both flag states used
   one exact cache hit at 1,024 query and 2,117 total tokens. Both
@@ -41075,3 +41075,30 @@ Refresh after source/toolchain/device/model/workload changes.
   (`short-report.json`, `full-report.json`, `spec.log`). Recheck byte
   parity and paired timings when changing the attention recurrence,
   compiler, device, or admission geometry.
+
+## Qwen Image 2.1 default Fast MMA on the qualified M2 Max route (2026-12-13)
+
+- Fast MMA is the default for the existing admitted resident cache hits.
+  Set `QWEN_IMAGE21_FAST_MMA=0` to restore ordered math. The two
+  per-arm switches accept `0` or `1` as explicit overrides of the master
+  setting. The device, layout, visibility, and kernel admission checks
+  still apply to both arms.
+- The four native 512×512, 36-step replays with the three Fast MMA flags
+  absent matched the former opt-in PNGs, conditioning, and all 144 step
+  latents byte for byte. Step 0 matched the exact latent in all four
+  cases. Each run recorded 1,120 fast attention and 3,360 fast Q8_0
+  dispatches. On the same executable the poster ran in 149.605→78.869 s
+  denoise and 160.929→90.749 s end to end. Explicit opt-out matched its
+  exact PNG, conditioning, and all 36 latents. The four default runs
+  had median denoise 88.189 s and median end-to-end 99.754 s under the
+  existing tuned benchmark settings.
+- A four-step scene replay without the optional denoiser benchmark
+  switches admitted both fast kernels on all three cache hits. A
+  two-step cached masked sweater edit dispatched neither fast kernel
+  and reproduced the previous exact PNG and latent trajectory. All
+  984,908 RGBA bytes outside the mask matched the original.
+- The focused Metal spec passed (20 examples, six pending) and the
+  CPU-only denoiser typecheck passed. Evidence:
+  `generation-quality/qwen-fast-mma-default/verification.json`.
+  Recheck the screen if admission changes or if the model, compiler,
+  or device changes.

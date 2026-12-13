@@ -132,27 +132,33 @@ describe ML::GGUF::QwenImage21MetalAttentionPolicy do
 end
 
 describe ML::GGUF::QwenImage21MetalFastMmaPolicy do
-  it "selects independent opt-in routes for the admitted cached image suffix" do
+  it "defaults both routes on for the admitted cached image suffix" do
     policy = ML::GGUF::QwenImage21MetalFastMmaPolicy
     device = "Apple M2 Max"
     ids = [-1, -1] + Array(Int32).new(1024, 0)
     visible = Array(Bool).new(ids.size, true)
 
-    policy.routes(device, ids, visible, 2, nil, nil, nil).should eq({false, false})
-    policy.routes(device, ids, visible, 2, nil, "1", nil).should eq({true, false})
-    policy.routes(device, ids, visible, 2, nil, nil, "1").should eq({false, true})
+    policy.routes(device, ids, visible, 2, nil, nil, nil).should eq({true, true})
+    policy.routes(device, ids, visible, 2, "0", nil, nil).should eq({false, false})
+    policy.routes(device, ids, visible, 2, "0", "1", nil).should eq({true, false})
+    policy.routes(device, ids, visible, 2, "0", nil, "1").should eq({false, true})
+    policy.routes(device, ids, visible, 2, nil, "0", nil).should eq({false, true})
+    policy.routes(device, ids, visible, 2, "1", nil, "0").should eq({true, false})
+    policy.routes(device, ids, visible, 2, "1", "0", "0").should eq({false, false})
     policy.routes(device, ids, visible, 2, "1", nil, nil).should eq({true, true})
-    policy.routes("Apple M3 Max", ids, visible, 2, "1", nil, nil).should eq({false, false})
-    policy.routes(device, ids, visible, 1, "1", nil, nil).should eq({false, false})
+    policy.routes("Apple M3 Max", ids, visible, 2, nil, nil, nil).should eq({false, false})
+    policy.routes(device, ids, visible, 1, nil, nil, nil).should eq({false, false})
+    long_prefix = Array(Int32).new(513, -1) + ids[2..]
+    policy.routes(device, long_prefix, Array(Bool).new(long_prefix.size, true), 513, nil, nil, nil).should eq({false, false})
 
     visible[0] = false
-    policy.routes(device, ids, visible, 2, "1", nil, nil).should eq({false, false})
+    policy.routes(device, ids, visible, 2, nil, nil, nil).should eq({false, false})
     visible[0] = true
     ids[0] = 3
-    policy.routes(device, ids, visible, 2, "1", nil, nil).should eq({false, false})
+    policy.routes(device, ids, visible, 2, nil, nil, nil).should eq({false, false})
     ids[0] = -1
     ids[-1] = 1
-    policy.routes(device, ids, visible, 2, "1", nil, nil).should eq({false, false})
+    policy.routes(device, ids, visible, 2, nil, nil, nil).should eq({false, false})
   end
 end
 

@@ -862,8 +862,9 @@ module ML::GGUF
       q8_setting : String? = ENV["QWEN_IMAGE21_FAST_MMA_Q8"]?,
       attention_setting : String? = ENV["QWEN_IMAGE21_FAST_MMA_ATTENTION"]?,
     ) : {Bool, Bool}
-      q8 = setting == "1" || q8_setting == "1"
-      attention = setting == "1" || attention_setting == "1"
+      enabled = setting.nil? || setting == "1"
+      q8 = q8_setting.nil? ? enabled : q8_setting == "1"
+      attention = attention_setting.nil? ? enabled : attention_setting == "1"
       return {false, false} unless q8 || attention
       return {false, false} unless device == "Apple M2 Max" &&
                                    image_ids.size - prefix_tokens == 1024 && image_ids.size <= 1536 &&
