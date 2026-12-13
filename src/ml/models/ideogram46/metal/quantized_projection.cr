@@ -8,6 +8,7 @@
       alias View = ML::GGUF::Qwen4::Metal::ExpertProjection::View
 
       private SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/ideogram46/quantized_projection.metal") }}
+      private W64_SOURCE = SOURCE + {{ read_file("#{__DIR__}/../../../metal/kernels/ideogram46/nf4_w64.metal") }}
       private WIDE_SOURCE = "#define IDEOGRAM46_NF4_WIDE_TILE 1\n" + SOURCE
       private TILE           = 32
       private TOKEN_TILE     = 64
@@ -52,6 +53,7 @@
         end
 
         kernel = codebook ? "ideogram46_nf4_projection" : "ideogram46_fp8_projection"
+        out_tile = TILE
         token_tile = TOKEN_TILE
         threads = 128
         source = SOURCE
@@ -66,7 +68,26 @@
             source = WIDE_SOURCE
           end
         end
-        kernel += "_bf16" if bf16_output
+        # QKV's BF16 output and w2's FP32 output have different baseline tiles.
+        # The weight width is a multiple of 64 on both admitted shapes.
+        w64_shape = if bf16_output
+                      in_dim == 4608 && out_dim == 13824
+                    else
+                      in_dim == 12288 && out_dim == 4608
+                    end
+        w64 = codebook && w64_shape && (1089..1152).includes?(tokens) &&
+              ENV["IDEOGRAM46_NF4_CONTIGUOUS_FRAGMENTS"]? == "1" &&
+              ENV["IDEOGRAM46_NF4_WIDE"]? == "1" &&
+              ENV["IDEOGRAM46_NF4_W64"]? != "0" &&
+              ML::Metal::Device.instance.name == "Apple M2 Max"
+        if w64
+          kernel = bf16_output ? "ideogram46_nf4_w64_m64_bf16" : "ideogram46_nf4_w64_m64_f32"
+          out_tile = token_tile = 64
+          threads = 256
+          source = W64_SOURCE
+        elsif bf16_output
+          kernel += "_bf16"
+        end
         pipeline = ML::Metal::PipelineCache.get_or_compile(kernel, source)
         unless pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= threads
           raise "Unsupported Metal SIMD layout for Ideogram quantized projection"
@@ -82,7 +103,7 @@
         if codebook
           encoder.set_buffer(codebook.buffer, 7, offset: codebook.offset, length: codebook_bytes)
         end
-        encoder.dispatch_threadgroups({(out_dim - 1) // TILE + 1, (tokens - 1) // token_tile + 1, 1}, {threads, 1, 1})
+        encoder.dispatch_threadgroups({(out_dim - 1) // out_tile + 1, (tokens - 1) // token_tile + 1, 1}, {threads, 1, 1})
       end
     end
   end

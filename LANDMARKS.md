@@ -41208,3 +41208,24 @@ Refresh after source/toolchain/device/model/workload changes.
   `generation-quality/denoise-live-optimization/ideogram-fuse-screen-v2.log`
   and `i-fuse-abba.log`. Refresh on packed layout, SIMD layout, BF16
   rounding, or Metal compiler changes.
+
+## Ideogram 4.6 NF4 W64×M64 projection tile (2026-12-13)
+
+- The W64×M64 tile qualifies the 4,608→13,824 BF16 QKV and
+  12,288→4,608 FP32 w2 projections on the same M2 Max wide,
+  contiguous NF4 route and token range. Weights are decoded and
+  BF16-rounded inside each threadgroup. K32 staging and ascending K8
+  FP32 accumulation preserve the existing output boundaries. Set
+  `IDEOGRAM46_NF4_W64=0` to restore the prior tile.
+- The real-weight screens matched both output types byte for byte.
+  With fusion enabled in both arms, the pinned poster ABBA gave
+  51.835→47.600 s median denoise (8.17%), with 3.03% A/A spread
+  and all four final latents identical to the pinned bytes.
+- The native Studio panel with both Ideogram specialists active
+  matched conditioning, final latents, and PNG bytes across all four
+  512×512, 12-step prompts. The median paired denoise reduction was
+  6.58% and the end-to-end reduction was 3.70%. One request's text
+  encoder latency exceeded its denoise benefit.
+- See `generation-quality/denoise-live-optimization/studio-paired-v2/`,
+  `i-w64-abba.json`, and the `ideogram-w64-*.log` projection screens.
+  Refresh parity on quantized layout, tile, or Metal compiler changes.
