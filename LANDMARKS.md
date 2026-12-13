@@ -6,6 +6,28 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [LM-IMAGE-VAE-HWIO-X4-2026-12-12] Keep the single-pixel HWIO mapping
+
+- An isolated M2 Max comparison at `3f4e2472` reused each HWIO weight
+  across four horizontal outputs per thread while keeping a separate FP32
+  accumulator and the original tap order for each output. All eight
+  padded odd-width, split-row, poisoned-output checks and all timed
+  slices matched the reference bits.
+- Both timed kernels used the same packed checkpoint weight and
+  deterministic activation. Four alternating ABBA/BAAB cycles per
+  fixture gave median paired GPU-time ratios (four pixels / one pixel)
+  of 1.210 for Qwen 512×512, 288→288; 1.235 for Ideogram 512×512,
+  128→128; and 1.192 for Qwen 64×64, 1152→1152. Ideogram timings had
+  more variance, and one cycle favored the candidate. The 64×64 test
+  used the five-row production dispatch and the highest aggregate
+  convolution shape from the Qwen dispatch profile.
+- Retain the current single-pixel mapping. The initial OIHW comparisons
+  measure the layout gain and do not isolate pixel reuse. The corrected
+  timing evidence is in `vae-x4-probe/{qwen,ideogram,qwen64}_hwio.log`
+  in the local generation-quality artifacts. Recheck a different
+  pixel/SIMD mapping against stock HWIO, with dispatch geometry and
+  clock state controlled.
+
 ### [LM-IMAGE-VAE-HWIO-POINTWISE-2026-12-12] Use the shared HWIO path for pointwise convolutions
 
 - With `COGNI_IMAGE_VAE_CONV_CONTIGUOUS=1` on Apple M2 Max, pack eligible
