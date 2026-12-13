@@ -40791,3 +40791,37 @@ Refresh after source/toolchain/device/model/workload changes.
   paired timings, and replay verifier are in the local task artifacts
   under `generation-quality/qwen-q56-grouped-pass8`. Recheck on a
   changed tile, compiler, device, or checkpoint.
+
+## Qwen Image 2.1 exact 128-token Q5_K and Q6_K projections (2026-12-13)
+
+- `QWEN_IMAGE21_Q56_WIDE_128=1` specializes the existing
+  `QWEN_IMAGE21_Q56_WIDE=1` route on Apple M2 Max for exactly 1,024 rows.
+  The eligible shapes are Q5_K gate/up and Q6_K value and MLP output.
+  The eight SIMD groups reuse decoded weights across two 64-row bands
+  with separate FP32 accumulators. Each result sees the same ascending
+  K32 panels and four ascending K8 MMAs per panel, with the same FP16
+  rounding on store. Double-buffered operands use 24 KiB of threadgroup
+  memory. Each 64-row store pass reuses 16 KiB of that space.
+- Real-weight comparisons against MM64 at 64, 65, 1,024, 1,025, and
+  1,145 rows passed all 15 raw FP32 comparisons. A deliberate wrong
+  upper-band store is detected by the first upper row at 65. At 1,024
+  rows the three projections took 2.60%, 8.56%, and 4.31% less median
+  paired GPU time for value, gate/up, and MLP output, respectively.
+  Tail shapes lacked consistent gains, so their route stays on MM64
+  where the previous wide route applies.
+- The same-binary `type` comparison with exact cached-suffix attention
+  matched all 36 step latents. The warm MM128/MM64 GPU-time ratio was
+  0.97915, with six wins in six ABBA/BAAB groups and 0.291% maximum A/A
+  drift. Each group verified both projection types selected the intended
+  tile. Timings are scoped to this device and one paired generation.
+- The four pinned 512×512, 36-step Euler generations selected MM64 for
+  32 Q5_K and 64 Q6_K dispatches on the first step. Every later step
+  selected MM128 for those same 96 dispatches. Literal `cmp` matched four
+  PNGs, four conditioning payloads, four final latents, and all 144 step
+  latents. The prior approximate Q8 MMA PNG failed the comparison.
+  The focused spec also ran with zero failures and five pending examples.
+- Commands and evidence live in the task artifact bundle at
+  `generation-quality/qwen-q56-mm128-pass9` in `launch_full.sh`,
+  `probe-report.json`, `probe-edges.log`, `warm/report.json`, and
+  `verification.json`. Refresh timing and parity after a device,
+  compiler, weight, projection geometry, or accumulator order change.
