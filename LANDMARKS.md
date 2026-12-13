@@ -40730,3 +40730,37 @@ Refresh after source/toolchain/device/model/workload changes.
   retains the candidate diff and the `native-w2-ab-slot3` report.
   Refresh after changes to the NF4 pipeline, target device, or token
   geometry.
+
+## Qwen Image 2.1 exact cached-suffix attention (2026-12-12)
+
+- `QWEN_IMAGE21_ATTENTION_DENSE_SUFFIX=1` specializes the existing
+  M2 Max Query8 route on a cached target suffix only when every key is
+  valid and all suffix rows share a nonnegative image ID. Prefix keys
+  precede all queries. Suffix keys are visible through the same-image
+  rule. The kernel skips the per-key mask lookup and keeps the 8-key
+  tile, four ordered dot partials, FP32 online-softmax recurrence, and
+  padded-key handling.
+- Isolated M2 Max Metal timings at 1,024 queries and 1,097/1,144 keys
+  moved from 37.795/38.136 ms to 32.104/33.222 ms against the duplicate
+  Query8 control. Raw F32 output also matched on a fixture with a
+  partial query group and partial key tile. Forcing the specialization
+  on masked fixtures produced differences. A 16-key tile, extra
+  unrolling, and conditional correction were slower than the 8-key
+  specialization.
+- The same-binary `type` replay won all six warm ABBA/BAAB blocks,
+  median GPU ratio 0.95816 and maximum warm A/A drift 0.665%. All 36
+  step latents matched. The four pinned 512×512 Q4, 36-step Euler runs
+  each selected ordinary Query8 for 32 dispatches on the cache build
+  and the dense kernel for 1,120 cache-hit dispatches. PNG, conditioning,
+  final latents, and all 144 step latents passed literal `cmp`.
+  The previous approximate Q8 MMA PNG failed the same comparison.
+  A native two-step replay with one masked text key hit the prefix cache
+  and retained ordinary Query8 with the flag off and on. Final latents
+  matched byte for byte. The focused Metal spec reported no failures,
+  with five opt-in examples pending.
+- Evidence and replay commands live under
+  `generation-quality/qwen-exact-attention-pass7` in `kernel.log`,
+  `warm/report.json`, `full.sh`, and `verification.json`. Refresh the
+  proof and parity gate after changing mask or suffix semantics.
+  Refresh the speed measurement after a kernel, compiler, device,
+  checkpoint, or workload-shape change.

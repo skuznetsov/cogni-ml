@@ -788,6 +788,7 @@ module ML::GGUF
     TILED_KERNEL         = "qi21_block_causal_attention_tiled"
     VECTOR_TILED_KERNEL  = "qi21_block_causal_attention_tiled_vector"
     VECTOR_QUERY8_KERNEL = "qi21_block_causal_attention_tiled_vector_query8"
+    DENSE_SUFFIX_KERNEL  = "qi21_block_causal_attention_tiled_vector_query8_dense_suffix"
     BF16_STAGED_KERNEL   = "qi21_block_causal_attention_bf16_staged"
     BF16_STAGED_TOKENS   = 1254
 
@@ -804,6 +805,14 @@ module ML::GGUF
       return LEGACY_KERNEL unless setting == "1"
       return LEGACY_KERNEL unless head_dim == 128 && total_tokens >= 8 && query_tokens >= 4
       TILED_KERNEL
+    end
+
+    # Every prefix key precedes the first query. Every remaining key
+    # belongs to the same image as every query, so future keys are visible.
+    def self.dense_suffix?(image_ids : Array(Int32), key_valid : Array(Bool), prefix_tokens : Int32) : Bool
+      return false unless 0 < prefix_tokens < image_ids.size && image_ids.size == key_valid.size
+      image = image_ids[prefix_tokens]
+      image >= 0 && key_valid.all? && (prefix_tokens...image_ids.size).all? { |index| image_ids[index] == image }
     end
 
     # Match the block-causal predicate used by both attention Metal kernels.
@@ -1325,6 +1334,8 @@ module ML::GGUF
 
         dim = config.hidden_dim
         intermediate = config.intermediate_dim
+        dense_attention = ENV["QWEN_IMAGE21_ATTENTION_DENSE_SUFFIX"]? == "1" &&
+                          QwenImage21MetalAttentionPolicy.dense_suffix?(image_ids, valid, prefix_tokens)
         active_tokens = token_count - prefix_tokens
         active_count = active_tokens * dim
         active_bytes = active_count.to_i64 * sizeof(Float32)
@@ -1435,7 +1446,7 @@ module ML::GGUF
             command, encoder = phase_boundary(probe, command, encoder, "cache_copy")
             encode_attention(
               encoder, q_buf, full_k_buf, full_v_buf, image_ids_buf, key_valid_buf,
-              attended_buf, token_count, active_tokens, prefix_tokens, config,
+              attended_buf, token_count, active_tokens, prefix_tokens, config, dense_attention,
             )
             command, encoder = phase_boundary(probe, command, encoder, "attention")
             unless encode_quant_projection(
@@ -1995,6 +2006,8 @@ module ML::GGUF
       private def self.pipeline(name : String) : ML::Metal::ComputePipeline
         ML::Metal::PipelineCache.get(name) {
           source = case name
+                   when QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_KERNEL
+                     "#define QI21_ATTENTION_VECTOR_LOAD 1\n#define QI21_ATTENTION_DENSE_SUFFIX 1\n" + SOURCE
                    when QwenImage21MetalAttentionPolicy::VECTOR_QUERY8_KERNEL
                      "#define QI21_ATTENTION_VECTOR_LOAD 1\n#define QI21_ATTENTION_QUERY8 1\n" + SOURCE
                    when QwenImage21MetalAttentionPolicy::VECTOR_TILED_KERNEL
@@ -2055,7 +2068,7 @@ module ML::GGUF
         image_ids : ML::MetalBuffer, key_valid : ML::MetalBuffer,
         output : ML::MetalBuffer, total_tokens : Int32,
         query_tokens : Int32, query_offset : Int32,
-        config : QwenImage21BlockConfig,
+        config : QwenImage21BlockConfig, dense_suffix : Bool = false,
       ) : Nil
         kernel_name = QwenImage21MetalAttentionPolicy.kernel_name(
           config.head_dim, total_tokens, query_tokens,
@@ -2071,7 +2084,9 @@ module ML::GGUF
                           QwenImage21MetalAttentionPolicy::VECTOR_TILED_KERNEL
                         end
         end
-        rows_per_group = kernel_name == QwenImage21MetalAttentionPolicy::VECTOR_QUERY8_KERNEL ? 8 : 4
+        query8 = kernel_name == QwenImage21MetalAttentionPolicy::VECTOR_QUERY8_KERNEL
+        kernel_name = QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_KERNEL if query8 && dense_suffix
+        rows_per_group = query8 ? 8 : 4
         threads = if tiled
                     rows_per_group * 32
                   elsif staged

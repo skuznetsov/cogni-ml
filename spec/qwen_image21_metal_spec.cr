@@ -91,6 +91,20 @@ describe ML::GGUF::QwenImage21MetalAttentionPolicy do
       .should eq(ML::GGUF::QwenImage21MetalAttentionPolicy::BF16_STAGED_KERNEL)
   end
 
+  it "elides masking only when every key is visible to all suffix queries" do
+    policy = ML::GGUF::QwenImage21MetalAttentionPolicy
+    visible = [true, true, true, true, true]
+
+    policy.dense_suffix?([-1, 8, 0, 0, 0], visible, 2).should be_true
+    policy.dense_suffix?([-1, 8, 0, 0, 0], [true, false, true, true, true], 2).should be_false
+    policy.dense_suffix?([-1, 8, 0, 0, 0], [true, true, true, false, true], 2).should be_false
+    policy.dense_suffix?([-1, 8, 0, 0, 1], visible, 2).should be_false
+    policy.dense_suffix?([-1, 8, -1, -1, -1], visible, 2).should be_false
+    policy.dense_suffix?([-1, 8, 0, 0, 0], visible, 0).should be_false
+    policy.dense_suffix?([-1, 8, 0, 0, 0], visible, 5).should be_false
+    policy.dense_suffix?([-1, 8, 0, 0, 0], [true], 2).should be_false
+  end
+
   it "rejects all-masked rows before any attention kernel dispatch" do
     policy = ML::GGUF::QwenImage21MetalAttentionPolicy
 

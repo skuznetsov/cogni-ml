@@ -535,7 +535,10 @@ kernel void qi21_block_causal_attention_bf16_staged(
 // Each 8-key K/V tile is staged once for the whole threadgroup;
 // each query SIMDgroup keeps the legacy four 32-lane dot partials and their
 // ordered accumulation before applying the same online-softmax recurrence.
-#if defined(QI21_ATTENTION_QUERY8)
+#if defined(QI21_ATTENTION_DENSE_SUFFIX)
+#define QI21_TILED_ATTENTION_NAME qi21_block_causal_attention_tiled_vector_query8_dense_suffix
+#define QI21_ATTENTION_QUERIES 8
+#elif defined(QI21_ATTENTION_QUERY8)
 #define QI21_TILED_ATTENTION_NAME qi21_block_causal_attention_tiled_vector_query8
 #define QI21_ATTENTION_QUERIES 8
 #elif defined(QI21_ATTENTION_VECTOR_LOAD)
@@ -642,6 +645,11 @@ kernel void QI21_TILED_ATTENTION_NAME(
         for (uint tile_key = 0; tile_key < QI21_ATTENTION_TILE_KEYS; ++tile_key) {
             const uint key_token = tile_start + tile_key;
             const bool key_in_range = key_token < total_tokens;
+#ifdef QI21_ATTENTION_DENSE_SUFFIX
+            // Host proves all real keys are visible to every query in the suffix.
+            // Keep padded queries and keys on the existing masked recurrence.
+            const bool allowed = query_active && key_in_range;
+#else
             bool allowed = false;
             if (query_active && key_in_range) {
                 const int query_image = image_ids[query_token];
@@ -649,6 +657,7 @@ kernel void QI21_TILED_ATTENTION_NAME(
                 const bool same_image = query_image >= 0 && query_image == key_image;
                 allowed = key_valid[key_token] != 0 && (query_token >= key_token || same_image);
             }
+#endif
 
             const uint tile_base = tile_key * QI21_ATTENTION_TILE_DIM;
             const float p0 = simd_sum(allowed ? q0 * staged_k[tile_base + d0] : 0.0f);
