@@ -41229,3 +41229,36 @@ Refresh after source/toolchain/device/model/workload changes.
 - See `generation-quality/denoise-live-optimization/studio-paired-v2/`,
   `i-w64-abba.json`, and the `ideogram-w64-*.log` projection screens.
   Refresh parity on quantized layout, tile, or Metal compiler changes.
+
+## Qwen Image 2.1 Q5_K MM128 activation staging (2026-12-13)
+
+- On the existing M2 Max Q5_K 4,096→24,576 projection at 1,024
+  tokens, copy the next activation panel before decoding its weight
+  panel. Both panels are disjoint and retain the same barrier,
+  FP16 staging, and ascending K32/K8 FP32 MMA order. The existing
+  wide-route eligibility applies. Set `QWEN_IMAGE21_MM128_Q5_INPUT_FIRST=0`
+  to select the previous MM128 schedule.
+- Widening weight decode to 256 lanes and explicit Q5 packed loads
+  preserved the checked bytes but produced no repeatable speedup.
+  The alternate coalesced split regressed all three real-weight
+  projections by 6.7–8.3%. Activation-first Q5_K gate/up took 1.43%
+  less median GPU time in eight of eight pairs. Its Q6_K counterparts
+  remained within control drift.
+- Mixed ABBA/BAAB replay on the same process and with dense Fast MMA
+  reduced median cached-step GPU time by 0.63% on type and 0.57%
+  on scene, with six of six wins on each and A/A drift up to 0.20%.
+  Scene retained the macOS background load. Type's 36 step latents
+  matched the all-A bytes. Scene's 36 hashes matched the Studio
+  all-A run, and both final latents matched the pinned bytes.
+- Eight native Studio runs (two arms, four 512×512 36-step prompts)
+  matched the pinned conditioning, final latent, and PNG bytes.
+  All 144 paired step hashes matched. The resident VAE served every
+  run without fallback. Individual requests exhibited GPU drift;
+  observed median paired denoise and full-request reductions were
+  1.34% and 0.67%, with a 10.25% type denoise regression in the
+  across-request comparison during rising GPU times.
+- Evidence is under `generation-quality/mm128-dequant256`, including
+  `input-first.log`, `warm-verify.log`, `warm-scene-ambient.log`,
+  and `studio-ab/{timings.csv,native-route-verification.json}`.
+  Refresh on a weight layout, shader compiler, device, or dispatch
+  eligibility change. Compare timing under matched host load.

@@ -477,12 +477,16 @@ module ML
           }
         end
 
-        private def self.mm_q56_f32out_wide_pipeline(type : TensorType, tile_rows : Int32) : ML::Metal::ComputePipeline
+        private def self.mm_q56_f32out_wide_pipeline(type : TensorType, tile_rows : Int32, input_first : Bool) : ML::Metal::ComputePipeline
           name = type.q5_k? ? "simd_mm_q5k_f32out_wide" : "simd_mm_q6k_f32out_wide"
           defines = "#define MM_Q56_F32OUT_WIDE 1\n"
           if tile_rows == MM128_SG8_NR1
             name += "128"
             defines = "#define MM_Q56_F32OUT_128 1\n"
+          end
+          if input_first
+            name += "_input_first"
+            defines += "#define MM_Q5_MM128_INPUT_FIRST 1\n"
           end
           ML::Metal::PipelineCache.get(name) {
             ML::Metal::ComputePipeline.new(name, defines + GEMM_MM_SOURCE)
@@ -2589,7 +2593,7 @@ module ML
                                          x_buf : ML::MetalBuffer,
                                          out_buf : ML::MetalBuffer,
                                          batch : Int32 = 1, *, q56_wide : Bool = false,
-                                         q56_wide_128 : Bool = false) : Bool
+                                         q56_wide_128 : Bool = false, q5_mm128_input_first : Bool = false) : Bool
           return false if batch <= 0
           return false if x_buf.size < batch.to_i64 * qw.in_dim * sizeof(Float32)
           return false if out_buf.size < batch.to_i64 * qw.out_dim * sizeof(Float32)
@@ -2602,8 +2606,10 @@ module ML
           if q56_wide && q56_batch_gemm_enabled? && batch > GEMM_BATCH_THRESHOLD &&
              (qw.type.q5_k? || qw.type.q6_k?)
             tile_rows = q56_wide_128 ? MM128_SG8_NR1 : MM64_NR1
-            wide_pipeline = mm_q56_f32out_wide_pipeline(qw.type, tile_rows)
+            input_first = q5_mm128_input_first && q56_wide_128 && qw.type.q5_k?
+            wide_pipeline = mm_q56_f32out_wide_pipeline(qw.type, tile_rows, input_first)
             route = q56_wide_128 ? "q56_wide128" : "q56_wide"
+            route += "_input_first" if input_first
             Profile.bump_matmul_shape("#{route} #{qw.type.name} #{qw.in_dim}x#{qw.out_dim} b#{batch}#{profile_route_tag(qw)}", qw.raw.size.to_i64)
             encode_q56k_gemm_f32(enc, wide_pipeline, x_buf, out_buf, w_buf, w_off, qw.in_dim, qw.out_dim, batch, tile_rows)
           else

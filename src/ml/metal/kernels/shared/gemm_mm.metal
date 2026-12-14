@@ -404,7 +404,11 @@ kernel void simd_mm_q6k(
 // The wide variant shares the same weight tile across twice as many input
 // rows. The first 128 threads load weights and all threads stage inputs.
 #if defined(MM_Q56_F32OUT_128)
+#if defined(MM_Q5_MM128_INPUT_FIRST)
+#define MM_F32OUT_Q5_KERNEL simd_mm_q5k_f32out_wide128_input_first
+#else
 #define MM_F32OUT_Q5_KERNEL simd_mm_q5k_f32out_wide128
+#endif
 #define MM_F32OUT_Q6_KERNEL simd_mm_q6k_f32out_wide128
 constant short MM_F32OUT_THREADS = 256;
 constant int MM_F32OUT_BATCH_ROWS = 128;
@@ -421,6 +425,23 @@ constant int MM_F32OUT_BATCH_ROWS = MM_NR1;
 #endif
 constant int MM_F32OUT_INPUT_FRAGMENTS = MM_F32OUT_BATCH_ROWS / 8;
 constant int MM_F32OUT_PANEL_BYTES = MM_SA_SIZE + MM_F32OUT_BATCH_ROWS * MM_NK * sizeof(half);
+
+// Stage the same weight panel on either side of the next activation copy.
+static inline void stage_f32out_q5_weights(
+        threadgroup half * panel, device const block_q5_K * xw,
+        short il, short il0, ushort lane) {
+        if (MM_F32OUT_THREADS == 128 || lane < 128) {
+            half4x4 temp_a;
+            dequantize_q5_K_fn(xw, il, temp_a);
+            FOR_UNROLL for (short i = 0; i < 16; i++) {
+                const short sx = 2*il0 + i/8;
+                const short sy = (lane/MM_NL0)/8;
+                const short lx = (lane/MM_NL0)%8;
+                const short ly = i%8;
+                *(panel + 64*(8*sx + sy) + 8*ly + lx) = temp_a[i/4][i%4];
+            }
+        }
+}
 
 kernel void MM_F32OUT_Q5_KERNEL(
     device const uint8_t* w_raw   [[buffer(0)]],
@@ -474,17 +495,7 @@ kernel void MM_F32OUT_Q5_KERNEL(
     {
         threadgroup half * sa = sa_buf[0];
         threadgroup half * sb = sb_buf[0];
-        if (MM_F32OUT_THREADS == 128 || tiitg < 128) {
-            half4x4 temp_a;
-            dequantize_q5_K_fn(xw, il, temp_a);
-            FOR_UNROLL for (short i = 0; i < 16; i++) {
-                const short sx = 2*il0 + i/8;
-                const short sy = (tiitg/MM_NL0)/8;
-                const short lx = (tiitg/MM_NL0)%8;
-                const short ly = i%8;
-                *(sa + 64*(8*sx + sy) + 8*ly + lx) = temp_a[i/4][i%4];
-            }
-        }
+        stage_f32out_q5_weights(sa, xw, il, il0, tiitg);
         {
             const short sx = (tiitg % MM_NL1);
             const short sy = (tiitg/MM_NL1)/8;
@@ -535,17 +546,9 @@ kernel void MM_F32OUT_Q5_KERNEL(
         if (iter + 1 < n_iter) {
             threadgroup half * sa_n = sa_buf[nxt];
             threadgroup half * sb_n = sb_buf[nxt];
-            if (MM_F32OUT_THREADS == 128 || tiitg < 128) {
-                half4x4 temp_a;
-                dequantize_q5_K_fn(xw, il, temp_a);
-                FOR_UNROLL for (short i = 0; i < 16; i++) {
-                    const short sx = 2*il0 + i/8;
-                    const short sy = (tiitg/MM_NL0)/8;
-                    const short lx = (tiitg/MM_NL0)%8;
-                    const short ly = i%8;
-                    *(sa_n + 64*(8*sx + sy) + 8*ly + lx) = temp_a[i/4][i%4];
-                }
-            }
+#if !defined(MM_Q5_MM128_INPUT_FIRST)
+            stage_f32out_q5_weights(sa_n, xw, il, il0, tiitg);
+#endif
             {
                 const short sx = (tiitg % MM_NL1);
                 const short sy = (tiitg/MM_NL1)/8;
@@ -555,6 +558,9 @@ kernel void MM_F32OUT_Q5_KERNEL(
                 *(threadgroup half2x4 *)(sb_n + 64*(MM_F32OUT_INPUT_FRAGMENTS*sx + sy + 8) + 8*ly) = *(device const half2x4 *)y_upper;
 #endif
             }
+#if defined(MM_Q5_MM128_INPUT_FIRST)
+            stage_f32out_q5_weights(sa_n, xw, il, il0, tiitg);
+#endif
             il = (il + 2 < MM_NL) ? il + 2 : il % 2;
             xw = (il < 2) ? xw + (2 + MM_NL - 1)/MM_NL : xw;
             y += MM_NK;

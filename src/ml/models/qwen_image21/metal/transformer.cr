@@ -1101,7 +1101,8 @@ module ML::GGUF
                ENV["QWEN_IMAGE21_Q56_WIDE"]? == "1" && ML::Metal::Device.instance.name == "Apple M2 Max"
         wide_128 = wide && batch == 1024 && ENV["QWEN_IMAGE21_Q56_WIDE_128"]? == "1"
         Qwen35Metal.encode_matmul_to_buffer(encoder, weight, input, output, batch,
-          q56_wide: wide, q56_wide_128: wide_128)
+          q56_wide: wide, q56_wide_128: wide_128,
+          q5_mm128_input_first: wide_128 && ENV["QWEN_IMAGE21_MM128_Q5_INPUT_FIRST"]? != "0")
       end
 
       private def self.encode_quant_projection(
