@@ -124,6 +124,9 @@ module ML::GGUF
     {% if flag?(:darwin) && flag?(:aarch64) %}
       private PARALLEL_GQA_MIN_TOKENS = 1024
       private PARALLEL_GQA_WORKERS    =    8
+      private GQA_QUERY_HEADS_PER_KV  =    4
+      private GQA_HEAD_DIM            =  128
+      private GQA_GROUP_DIM           =  512
     {% end %}
 
     {% if flag?(:darwin) %}
@@ -888,16 +891,12 @@ module ML::GGUF
         wait_error = nil.as(Exception?)
         begin
           # Workers share Q/K/V and each writes disjoint heads in every row.
-          # Each row uses the same ordered dot products, softmax, and V sum.
           (1...PARALLEL_GQA_WORKERS).each do |index|
-            first = config.heads * index // PARALLEL_GQA_WORKERS
-            last = config.heads * (index + 1) // PARALLEL_GQA_WORKERS
             workers << Fiber::ExecutionContext::Isolated.new("qwen3vl-gqa") do
-              sdpa_f32_causal_gqa_heads(q, k, v, attention_mask, output, tokens, config, scale, first...last)
+              sdpa_f32_causal_gqa_worker(q, k, v, attention_mask, output, tokens, config, scale, index)
             end
           end
-          sdpa_f32_causal_gqa_heads(q, k, v, attention_mask, output, tokens, config, scale,
-            0...(config.heads // PARALLEL_GQA_WORKERS))
+          sdpa_f32_causal_gqa_worker(q, k, v, attention_mask, output, tokens, config, scale, 0)
         ensure
           workers.each do |worker|
             begin
@@ -908,6 +907,102 @@ module ML::GGUF
           end
         end
         raise wait_error if wait_error
+      end
+
+      private def self.sdpa_f32_causal_gqa_worker(q : Array(Float32), k : Array(Float32),
+                                                  v : Array(Float32), attention_mask : Array(Bool),
+                                                  output : Array(Float32), tokens : Int32,
+                                                  config : Qwen3VLTextBlockConfig, scale : Float32,
+                                                  worker : Int32) : Nil
+        if config.kv_heads == PARALLEL_GQA_WORKERS &&
+           config.heads == config.kv_heads * GQA_QUERY_HEADS_PER_KV && config.head_dim == GQA_HEAD_DIM
+          sdpa_f32_causal_gqa_group(q, k, v, attention_mask, output, config, scale, worker)
+        else
+          first = config.heads * worker // PARALLEL_GQA_WORKERS
+          last = config.heads * (worker + 1) // PARALLEL_GQA_WORKERS
+          sdpa_f32_causal_gqa_heads(q, k, v, attention_mask, output, tokens, config, scale, first...last)
+        end
+      end
+
+      # Four query heads share one K/V head. Load each K channel once and
+      # keep four independent dot products, each in ascending channel order.
+      # Forward validates the input shapes before this fixed-width path.
+      private def self.sdpa_f32_causal_gqa_group(q : Array(Float32), k : Array(Float32),
+                                                 v : Array(Float32), attention_mask : Array(Bool),
+                                                 output : Array(Float32), config : Qwen3VLTextBlockConfig,
+                                                 scale : Float32, kv_head : Int32) : Nil
+        tokens = attention_mask.size
+        kv_stride = config.kv_heads * GQA_HEAD_DIM
+        query_head_offset = kv_head * GQA_GROUP_DIM
+        key_offsets = Array(Int32).new(tokens)
+        scores = Array(Float32).new(tokens * GQA_QUERY_HEADS_PER_KV, 0.0_f32)
+        scores0 = scores.to_unsafe
+        scores1 = scores0 + tokens
+        scores2 = scores1 + tokens
+        scores3 = scores2 + tokens
+
+        tokens.times do |query|
+          if attention_mask.unsafe_fetch(query)
+            key_offsets << query * kv_stride + kv_head * GQA_HEAD_DIM
+          end
+          next if key_offsets.empty?
+
+          row_offset = query * config.hidden_dim + query_head_offset
+          row = q.to_unsafe + row_offset
+          # Interleave the independent query heads for SIMD multiplies.
+          packed = uninitialized StaticArray(Float32, GQA_GROUP_DIM)
+          GQA_HEAD_DIM.times do |column|
+            offset = column * GQA_QUERY_HEADS_PER_KV
+            packed.unsafe_put(offset, row[column])
+            packed.unsafe_put(offset + 1, row[GQA_HEAD_DIM + column])
+            packed.unsafe_put(offset + 2, row[2 * GQA_HEAD_DIM + column])
+            packed.unsafe_put(offset + 3, row[3 * GQA_HEAD_DIM + column])
+          end
+          query_columns = packed.to_unsafe
+          key_offsets.each_with_index do |key_offset, index|
+            key = k.to_unsafe + key_offset
+            dot0 = dot1 = dot2 = dot3 = 0.0_f32
+            GQA_HEAD_DIM.times do |column|
+              value = key[column]
+              offset = column * GQA_QUERY_HEADS_PER_KV
+              dot0 += query_columns[offset] * value
+              dot1 += query_columns[offset + 1] * value
+              dot2 += query_columns[offset + 2] * value
+              dot3 += query_columns[offset + 3] * value
+            end
+            scores0[index] = dot0 * scale
+            scores1[index] = dot1 * scale
+            scores2[index] = dot2 * scale
+            scores3[index] = dot3 * scale
+          end
+
+          GQA_QUERY_HEADS_PER_KV.times do |head|
+            # Reuse the score storage for exp. Both reductions still visit
+            # the visible keys in order, including when the mask has holes.
+            weights = Slice.new(scores0 + head * tokens, key_offsets.size)
+            maximum = weights.max
+            denominator = 0.0_f32
+            weights.map! do |score|
+              exponential = Math.exp((score - maximum).to_f64).to_f32
+              denominator += exponential
+              exponential
+            end
+
+            sum = StaticArray(Float32, GQA_HEAD_DIM).new(0.0_f32)
+            accumulators = sum.to_unsafe
+            key_offsets.each_with_index do |key_offset, index|
+              probability = weights.unsafe_fetch(index) / denominator
+              value = v.to_unsafe + key_offset
+              GQA_HEAD_DIM.times do |column|
+                accumulators[column] += probability * value[column]
+              end
+            end
+            out_row = output.to_unsafe + row_offset + head * GQA_HEAD_DIM
+            GQA_HEAD_DIM.times do |column|
+              out_row[column] = bf16(accumulators[column])
+            end
+          end
+        end
       end
     {% end %}
 

@@ -1,6 +1,15 @@
 require "./spec_helper"
 require "../src/ml/gguf/qwen3vl_text_block"
 
+{% if flag?(:darwin) && flag?(:aarch64) %}
+  module ML::GGUF::Qwen3VLTextBlock
+    def self.sdpa_for_spec(q : Array(Float32), k : Array(Float32), v : Array(Float32),
+                           mask : Array(Bool), config : Qwen3VLTextBlockConfig) : Array(Float32)
+      sdpa_f32_causal_gqa_attention(q, k, v, mask, mask.size, config)
+    end
+  end
+{% end %}
+
 private def qwen3vl_text_block_spec_bf16(value : Float32) : Float32
   bits = value.unsafe_as(UInt32)
   rounded = bits + 0x7fff_u32 + ((bits >> 16) & 1_u32)
@@ -230,6 +239,32 @@ describe ML::GGUF::Qwen3VLTextBlock do
   end
 
   {% if flag?(:darwin) && flag?(:aarch64) %}
+    it "retains ordered SDPA bits when four query heads share a key head" do
+      block = ML::GGUF::Qwen3VLTextBlock
+      tokens, heads, kv_heads, head_dim = 1025, 32, 8, 128
+      grouped_config = ML::GGUF::Qwen3VLTextBlockConfig.new(
+        hidden_dim: heads * head_dim, heads: heads, kv_heads: kv_heads, head_dim: head_dim,
+        intermediate_dim: 1,
+        attention_arithmetic: ML::GGUF::Qwen3VLTextBlockConfig::AttentionArithmetic::SdpaF32,
+      )
+      rng = Random.new(319_u64)
+      q = Array(Float32).new(tokens * heads * head_dim) { block.round_bf16(rng.rand(-256..256).to_f32 / 257.0_f32) }
+      k = Array(Float32).new(tokens * kv_heads * head_dim) { block.round_bf16(rng.rand(-256..256).to_f32 / 257.0_f32) }
+      v = Array(Float32).new(k.size) { block.round_bf16(rng.rand(-256..256).to_f32 / 257.0_f32) }
+      mask = Array(Bool).new(tokens) { |index| index % 113 == 2 || index == tokens - 1 }
+      scale = 1.0_f32 / Math.sqrt(head_dim.to_f64).to_f32
+      expected = Array(Float32).new(q.size, 0.0_f32)
+      tokens.times do |query|
+        heads.times do |head|
+          block.sdpa_f32_causal_gqa_row(q, k, v, mask, expected, query, head, heads, kv_heads, head_dim, scale)
+        end
+      end
+      actual = block.sdpa_for_spec(q, k, v, mask, grouped_config)
+      actual_bytes = Bytes.new(actual.to_unsafe.as(UInt8*), actual.size * sizeof(Float32))
+      expected_bytes = Bytes.new(expected.to_unsafe.as(UInt8*), expected.size * sizeof(Float32))
+      (actual_bytes == expected_bytes).should be_true
+    end
+
     it "matches ordered SDPA for long masked prompts with uneven head groups" do
       block = ML::GGUF::Qwen3VLTextBlock
       tokens = 1025

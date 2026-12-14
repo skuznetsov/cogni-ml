@@ -41389,9 +41389,9 @@ Refresh after source/toolchain/device/model/workload changes.
 
 - On Apple Silicon, SDPA with at least 1,024 raw positions and eight
   query heads assigns disjoint heads to eight execution contexts. The
-  ordered dot, softmax, and weighted sum still use the reference row
-  implementation. The long masked block spec checks bits against the
-  serial traversal with uneven head groups and fully masked early rows.
+  initial parallel path used the reference row implementation. The
+  long masked block spec checks bits against the serial traversal with
+  uneven head groups and fully masked early rows.
 - On M2 Max, a layer-0 probe with the pinned Qwen3-VL weights and
   tokenized prompts measured 61.70 → 9.35 seconds of GQA at 4,096
   retained rows (63.78 → 11.45 seconds for the block) and 278.64 →
@@ -41406,3 +41406,23 @@ Refresh after source/toolchain/device/model/workload changes.
   Conditioning, the two-step latent, and the decoded 256×256 PNG
   matched byte for byte. PNG SHA-256:
   `1c12c5cfe170dc4a8c54c5649ada46598e6871a2f898b2def3e9322df28f1ad8`.
+
+- The 32-query/8-KV, 128-channel CPU path now groups the four query
+  heads sharing each K/V head. It loads one K channel for four
+  products while preserving per-head channel and visible-key order.
+  The grouped masked spec checks bits against the reference row with
+  fully masked early rows and gaps between keys.
+- On M2 Max with the same direct BF16 projections in both arms, layer-0
+  GQA took 10.43 → 1.99 s at 4,096 retained rows and 45.79 → 10.68 s
+  at 8,192 retained rows. The full layer took 12.24 → 3.84 s and
+  49.48 → 14.31 s, respectively. GQA and layer bytes matched in both
+  probes.
+- With all 36 layers, a 1,043-row generation prompt encoded in
+  46.54 → 22.99 s. For a 512×512 masked edit with an ordered face and
+  clothing reference pair and 1,211 retained rows, vision plus text
+  took 90.95 → 45.45 s. For both inputs, conditioning and two-step
+  Euler/Q4 latents and PNGs matched byte for byte. The edit preserved
+  RGBA on all 145,368 mask-zero pixels. Its PNG SHA-256 is
+  `5607f51775cbdb5717feb1a2cbb94962a39daa83807740cb87e6ef3229d52a7b`.
+  Recheck the focused text block spec and native byte comparisons
+  when changing SDPA arithmetic, processor geometry, or compiler.
