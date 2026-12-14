@@ -508,6 +508,47 @@ describe ML::GGUF::QwenImage21FlowMatch do
     result.should eq(expected_latents)
   end
 
+  it "resumes Euler after step six with the original schedule indices and exact final state" do
+    schedule = ML::GGUF::QwenImage21FlowMatch.schedule(12, 256)
+    initial = [0.25_f32, -0.5_f32, 1.25_f32]
+    predictor = ->(latents : Array(Float32), timestep : Float32, index : Int32) {
+      Array(Float32).new(latents.size) do |value_index|
+        latents[value_index] * 0.125_f32 + timestep * (index + 1) + value_index.to_f32 / 16.0_f32
+      end
+    }
+    uninterrupted = ML::GGUF::QwenImage21FlowMatch.denoise(initial, schedule) do |latents, timestep, index|
+      predictor.call(latents, timestep, index)
+    end
+
+    preview_indices = [] of Int32
+    preview = ML::GGUF::QwenImage21FlowMatch.denoise_until(
+      initial, schedule, 0, 6,
+      step_observer: ->(index : Int32, _sigma : Float32, _timestep : Float32, _elapsed : Time::Span) {
+        preview_indices << index
+        nil
+      },
+    ) do |latents, timestep, index|
+      predictor.call(latents, timestep, index)
+    end
+    resumed_indices = [] of Int32
+    resumed = ML::GGUF::QwenImage21FlowMatch.denoise_until(
+      preview.latents, schedule, preview.next_step_index, schedule.step_count,
+      step_observer: ->(index : Int32, _sigma : Float32, _timestep : Float32, _elapsed : Time::Span) {
+        resumed_indices << index
+        nil
+      },
+    ) do |latents, timestep, index|
+      predictor.call(latents, timestep, index)
+    end
+
+    preview_indices.should eq((0...6).to_a)
+    preview.next_step_index.should eq(6)
+    preview.last_model_output.should_not be_nil
+    resumed_indices.should eq((6...12).to_a)
+    resumed.next_step_index.should eq(12)
+    resumed.latents.should eq(uninterrupted)
+  end
+
   it "reports post-update latent snapshots without exposing the live trajectory" do
     schedule = ML::GGUF::QwenImage21FlowMatch.schedule(3, 256)
     initial = [0.25_f32, -0.5_f32]

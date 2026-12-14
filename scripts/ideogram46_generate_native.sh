@@ -16,6 +16,27 @@ if [[ ${1-} == --prepared-conditioning ]]; then
   shift
 fi
 
+stop_after=${COGNI_IMAGE_DENOISE_STOP_AFTER-}
+resume_from=${COGNI_IMAGE_DENOISE_RESUME_FROM-}
+if [[ -n $stop_after && -n $resume_from ]]; then
+  echo "COGNI_IMAGE_DENOISE_STOP_AFTER and COGNI_IMAGE_DENOISE_RESUME_FROM are mutually exclusive" >&2
+  exit 2
+fi
+if [[ -n $stop_after && $stop_after != 6 ]]; then
+  echo "COGNI_IMAGE_DENOISE_STOP_AFTER currently supports only 6" >&2
+  exit 2
+fi
+if [[ -n $resume_from ]]; then
+  if [[ $resume_from != /* || ! -d $resume_from ]]; then
+    echo "COGNI_IMAGE_DENOISE_RESUME_FROM must name an existing absolute checkpoint directory" >&2
+    exit 2
+  fi
+  if [[ $prepared != 1 ]]; then
+    echo "Resuming Ideogram denoising requires --prepared-conditioning" >&2
+    exit 2
+  fi
+fi
+
 mask=
 window=full
 if [[ ${1-} == --edit ]]; then

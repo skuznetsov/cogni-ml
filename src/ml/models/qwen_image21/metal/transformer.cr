@@ -2329,11 +2329,12 @@ module ML::GGUF
     include QwenImage21LayerStackBackend
     include QwenImage21FusedLayerStackBackend
     include QwenImage21ResidentInputStackBackend
+    include QwenImage21PrefixCacheMetrics
 
     getter last_stats : QwenImage21MetalBlockStats?
     getter invocations = 0
-    getter prefix_cache_builds = 0
-    getter prefix_cache_hits = 0
+    getter prefix_cache_builds : Int32 = 0
+    getter prefix_cache_hits : Int32 = 0
     getter resident_head_invocations = 0
     getter resident_input_invocations = 0
 

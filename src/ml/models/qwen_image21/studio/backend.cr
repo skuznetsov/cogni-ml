@@ -16,9 +16,11 @@ module ML::QwenImage21::Studio
     source_path : String?,
     mask_path : String?,
     matte : HairMatteReferences?,
-    window : String
+    window : String,
+    preview_at_step : Int32? = nil,
+    checkpoint_dir : String? = nil
 
-  record JobOutput, path : String, width : Int32, height : Int32
+  record JobOutput, path : String, width : Int32, height : Int32, checkpoint_dir : String?
 
   # Thin launcher for the existing staged native executables. The launcher
   # scripts resolve build paths from their own location, independent of cwd.
@@ -79,6 +81,7 @@ module ML::QwenImage21::Studio
             "label"              => "Qwen Image 2.1",
             "available"          => qwen_generate || qwen_edit,
             "can_generate"       => qwen_generate,
+            "can_preview"        => qwen_generate && qwen_euler?,
             "can_edit"           => qwen_edit,
             "steps_min"          => 2,
             "steps_max"          => 100,
@@ -92,6 +95,7 @@ module ML::QwenImage21::Studio
             "label"              => "Ideogram 4.6",
             "available"          => ideogram_available,
             "can_generate"       => ideogram_available,
+            "can_preview"        => ideogram_available,
             "can_edit"           => ideogram_edit,
             "fixed_width"        => 512,
             "fixed_height"       => 512,
@@ -147,7 +151,8 @@ module ML::QwenImage21::Studio
       end
     end
 
-    def validate_generation!(model : String, width : Int32, height : Int32, steps : Int32) : Nil
+    def validate_generation!(model : String, width : Int32, height : Int32, steps : Int32,
+                             *, preview_at_step : Int32? = nil) : Nil
       ensure_available!(model, "generate")
       case model
       when QWEN_MODEL
@@ -155,6 +160,9 @@ module ML::QwenImage21::Studio
           raise ArgumentError.new("Qwen output dimensions must be multiples of 32 between 256 and 4096")
         end
         raise ArgumentError.new("Qwen generation steps must be in 2..100") unless steps.in?(2..100)
+        if preview_at_step && !qwen_euler?
+          raise ArgumentError.new("Qwen denoise preview requires the Euler solver")
+        end
       when IDEOGRAM_MODEL
         unless width == 512 && height == 512 && steps == 12
           raise ArgumentError.new("Ideogram generation requires 512×512 output and its fixed 12-step schedule")
@@ -188,9 +196,23 @@ module ML::QwenImage21::Studio
       end
       image = File.join(output_dir, "image.png")
       status = File.open(log_path, "w") do |log|
-        args.unshift("--prepared-conditioning") if prepare_resident_conditioning(input, output_dir, log)
+        prepared = if checkpoint_dir = input.checkpoint_dir
+                     Dir.mkdir(output_dir)
+                     File.symlink(File.join(checkpoint_dir, "conditioning"), File.join(output_dir, "conditioning"))
+                     true
+                   else
+                     prepare_resident_conditioning(input, output_dir, log)
+                   end
+        args.unshift("--prepared-conditioning") if prepared
         args.unshift("--latents-only") if resident
-        result = run_process(launcher, args, log, log_path, input, &on_progress)
+        env = {
+          "COGNI_IMAGE_DENOISE_STOP_AFTER"  => input.preview_at_step.try(&.to_s),
+          "COGNI_IMAGE_DENOISE_RESUME_FROM" => input.checkpoint_dir.try { |dir| File.join(dir, "latents") },
+        }
+        result = run_process(launcher, args, log, log_path, input, env: env, &on_progress)
+        if result.success? && input.checkpoint_dir && !confirmed_resume?(log_path)
+          raise "native denoiser did not confirm checkpoint resumption"
+        end
         if result.success? && resident
           log.puts "studio_stage=decoding"
           log.flush
@@ -251,7 +273,8 @@ module ML::QwenImage21::Studio
           raise "native generation output dimensions do not match the requested size"
         end
       end
-      JobOutput.new(image, raster[:width], raster[:height])
+      checkpoint = retain_preview_state(output_dir) if input.preview_at_step
+      JobOutput.new(image, raster[:width], raster[:height], checkpoint)
     ensure
       File.delete(log_path) if log_path && File.exists?(log_path)
     end
@@ -308,11 +331,34 @@ module ML::QwenImage21::Studio
       File.join(@qwen_bin_dir, "qwen_image21_decode_latent")
     end
 
+    private def retain_preview_state(output_dir : String) : String
+      latents = File.join(output_dir, "latents")
+      checkpoint = File.join(output_dir, "checkpoint")
+      Dir.mkdir(checkpoint, 0o700)
+      retained_latents = File.join(checkpoint, "latents")
+      Dir.mkdir(retained_latents, 0o700)
+      %w[checkpoint.f32 checkpoint.json].each do |name|
+        file = File.join(latents, name)
+        unless File.file?(file) && File.size(file) > 0
+          raise "native denoiser did not produce a preview checkpoint"
+        end
+        File.rename(file, File.join(retained_latents, name))
+      end
+      File.rename(File.join(output_dir, "conditioning"), File.join(checkpoint, "conditioning"))
+      checkpoint
+    end
+
+    private def confirmed_resume?(log_path : String) : Bool
+      expected = "denoise_resume_completed_steps=#{Store::PREVIEW_STEP}"
+      File.each_line(log_path) { |line| return true if line == expected }
+      false
+    end
+
     private def run_process(command : String, args : Array(String), log : File, log_path : String,
-                            input : JobInput, &progress : String, Int32? -> Nil) : Process::Status
+                            input : JobInput, *, env = nil, &progress : String, Int32? -> Nil) : Process::Status
       process = @process_mutex.synchronize do
         raise "native image backend is closed" if @closed
-        @process = Process.new(command, args, output: log, error: log, chdir: @repo_root)
+        @process = Process.new(command, args, env: env, output: log, error: log, chdir: @repo_root)
       end
       wait_for_process(process, log_path, input.token.model, input.steps, &progress)
     ensure
@@ -324,7 +370,7 @@ module ML::QwenImage21::Studio
       File.each_line(log_path) do |line|
         if match = line.match(/\Astudio_stage=(conditioning|denoising|decoding)\z/)
           stage = match[1]
-        elsif line.matches?(/\A(?:timing (?:[a-z_]+_ms=[\d.]+ ?)+|(?:load|text|denoise|decode)_seconds=[\d.]+|conditioning_worker_pid=\d+ conditioning_request_ms=[\d.]+|conditioning_worker_fallback=true|vae_worker_fallback=true|text_metal_weights (?:[a-z_]+=\d+ ?)+|vae_worker_pid=\d+ vae_cache_hit=(?:true|false) (?:[a-z_]+=[\d.]+ ?)+)\z/)
+        elsif line.matches?(/\A(?:timing (?:[a-z_]+_ms=[\d.]+ ?)+|(?:load|text|denoise|decode)_seconds=[\d.]+|conditioning_worker_pid=\d+ conditioning_request_ms=[\d.]+|conditioning_worker_fallback=true|vae_worker_fallback=true|text_metal_weights (?:[a-z_]+=\d+ ?)+|vae_worker_pid=\d+ vae_cache_hit=(?:true|false) (?:[a-z_]+=[\d.]+ ?)+|denoising_step index=\d+ .*|step=\d+ seconds=[\d.]+)\z/)
           STDERR.puts "studio_native_timing job=#{token.job_id} model=#{token.model} stage=#{stage} #{line}"
         end
       end
@@ -335,6 +381,10 @@ module ML::QwenImage21::Studio
         File::Info.executable?(DEFAULT_QWEN_LAUNCHER) &&
         %w[qwen_image21_prepare_native_conditioning qwen_image21_generate_latents qwen_image21_decode_latent]
           .all? { |name| File::Info.executable?(File.join(@qwen_bin_dir, name)) }
+    end
+
+    private def qwen_euler? : Bool
+      (ENV["QWEN_IMAGE21_SOLVER"]? || "euler").downcase == "euler"
     end
 
     private def qwen_edit_ready? : Bool

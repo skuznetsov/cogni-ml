@@ -127,6 +127,13 @@ module ML::GGUF
     ) : Array(Float32)?
   end
 
+  # Observable cache counters let resumed native inference verify that the
+  # required prefix was rebuilt before entering the resumed scheduler path.
+  module QwenImage21PrefixCacheMetrics
+    abstract def prefix_cache_builds : Int32
+    abstract def prefix_cache_hits : Int32
+  end
+
   module QwenImage21TransformerCPU
     IMG_TOKENS_PER_SLOT = 4
 

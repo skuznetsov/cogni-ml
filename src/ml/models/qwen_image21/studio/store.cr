@@ -11,6 +11,8 @@ module ML::QwenImage21::Studio
     MAX_OPERATIONS     =   512
     MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024
     MAX_STORE_BYTES    = 2_i64 * 1024 * 1024 * 1024
+    PREVIEW_STEP       =  6
+    PREVIEW_STEPS      = 12
     UUID_PATTERN       = /\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/
 
     class ConflictError < ArgumentError
@@ -25,6 +27,8 @@ module ML::QwenImage21::Studio
     record JobToken, document_id : String, job_id : String, source_revision : String?, source_epoch : Int64,
       model : String, operation : String
     record SelectionSource, path : String, width : Int32, height : Int32
+    record ResumeSource, token : JobToken, prompt : String, seed : Int64, width : Int32, height : Int32,
+      checkpoint_dir : String
 
     getter root : String
 
@@ -121,6 +125,33 @@ module ML::QwenImage21::Studio
       end
     end
 
+    def start_resume(document_id : String, revision : String) : ResumeSource
+      validate_id!(document_id, "document id")
+      validate_id!(revision, "revision")
+      @mutex.synchronize do
+        ensure_idle!
+        doc = document!(document_id)
+        raise ConflictError.new("document revision conflict") unless current_revision(doc) == revision
+        preview = current_preview(doc, revision)
+        raise ConflictError.new("this revision has no resumable denoise checkpoint") unless preview
+        raise CapacityError.new("document snapshot limit reached") if doc["snapshots"].as_h.size >= MAX_SNAPSHOTS
+
+        original = operation_for(doc, preview["job_id"].as_s)
+        model = original["model"].as_s
+        prompt = original["prompt"].as_s
+        seed = original["seed"].as_i64
+        width = original["width"].as_i
+        height = original["height"].as_i
+        token = JobToken.new(document_id, new_id, revision, doc["epoch"].as_i64, model, "resume")
+        updated = copy(doc)
+        begin_job!(updated, token, prompt, seed, PREVIEW_STEPS, nil, width, height)
+        persist_document!(updated)
+        @documents[document_id] = updated
+        @active_job_id = token.job_id
+        ResumeSource.new(token, prompt, seed, width, height, checkpoint_path(document_id))
+      end
+    end
+
     def document(id : String) : JSON::Any
       validate_id!(id, "document id")
       @mutex.synchronize { state_unlocked(document!(id)) }
@@ -183,7 +214,8 @@ module ML::QwenImage21::Studio
 
     # If the current revision changed during inference, do not publish the
     # result. The caller marks the associated job discarded and cleans its temp.
-    def finish_job(token : JobToken, image_path : String, width : Int32, height : Int32) : Bool
+    def finish_job(token : JobToken, image_path : String, width : Int32, height : Int32,
+                   checkpoint_dir : String? = nil) : Bool
       validate_dimensions!(width, height)
       size = File.size(image_path)
       raise CapacityError.new("generated PNG exceeds the snapshot limit") if size > MAX_SNAPSHOT_BYTES
@@ -196,7 +228,8 @@ module ML::QwenImage21::Studio
           return false
         end
 
-        ensure_capacity!(size)
+        checkpoint_bytes = checkpoint_dir ? checkpoint_size(checkpoint_dir) : 0_i64
+        ensure_capacity!(size + checkpoint_bytes)
         raise CapacityError.new("document snapshot limit reached") if doc["snapshots"].as_h.size >= MAX_SNAPSHOTS
 
         revision = new_id
@@ -217,17 +250,28 @@ module ML::QwenImage21::Studio
           operation["result_revision"] = JSON::Any.new(revision)
         end
 
+        retained = checkpoint_path(token.document_id)
         destination = snapshot_path(token.document_id, revision)
-        write_snapshot_from_file!(destination, image_path)
+        published_checkpoint = false
         begin
+          write_snapshot_from_file!(destination, image_path)
+          if checkpoint_dir
+            File.rename(checkpoint_dir, retained)
+            published_checkpoint = true
+            updated.as_h["preview"] = JSON.parse({revision: revision, job_id: token.job_id}.to_json)
+          elsif token.operation == "resume"
+            updated.as_h.delete("preview")
+          end
           persist_document!(updated)
-          @documents[token.document_id] = updated
-          @stored_bytes += size
-          @active_job_id = nil if @active_job_id == token.job_id
         rescue ex
           File.delete(destination) if File.exists?(destination)
+          FileUtils.rm_rf(retained) if published_checkpoint
           raise ex
         end
+        @documents[token.document_id] = updated
+        @stored_bytes += size + checkpoint_bytes
+        remove_consumed_checkpoint(retained) if token.operation == "resume"
+        @active_job_id = nil if @active_job_id == token.job_id
         true
       end
     end
@@ -313,6 +357,16 @@ module ML::QwenImage21::Studio
           raise "studio snapshot exceeds its size limit" if size > MAX_SNAPSHOT_BYTES
           @stored_bytes += size
         end
+        checkpoint = checkpoint_path(id)
+        if Dir.exists?(checkpoint)
+          if doc["preview"]?
+            @stored_bytes += checkpoint_size(checkpoint)
+          else
+            # A crash between the directory rename and manifest update, or
+            # after committing a resume, can leave an unreferenced checkpoint.
+            FileUtils.rm_rf(checkpoint)
+          end
+        end
         if job = doc["job"]?.try(&.as_h?)
           if job["status"]?.try(&.as_s?) == "running"
             updated = copy(doc)
@@ -392,7 +446,8 @@ module ML::QwenImage21::Studio
         "id"     => token.job_id,
         "status" => "running",
         "model"  => token.model,
-        "stage"  => token.operation == "generate" ? "preparing generation" : "preparing edit",
+        "stage"  => "preparing #{token.operation == "generate" ? "generation" : token.operation}",
+        "step"   => token.operation == "resume" ? PREVIEW_STEP : nil,
         "steps"  => steps,
       }.to_json)
     end
@@ -442,19 +497,26 @@ module ML::QwenImage21::Studio
       cursor = doc["cursor"].as_i
       revision = cursor >= 0 ? history[cursor].as_s : nil
       snapshot = revision ? doc["snapshots"].as_h[revision] : nil
+      preview = current_preview(doc, revision)
       revision_models = {} of String => String
       doc["snapshots"].as_h.each do |id, record|
         revision_models[id] = record["model"].as_s
       end
       JSON.parse({
-        "id"              => doc["id"].as_s,
-        "revision"        => revision,
-        "image_url"       => revision ? "/api/documents/#{doc["id"].as_s}/revisions/#{revision}.png" : nil,
-        "width"           => snapshot ? snapshot["width"].as_i : 0,
-        "height"          => snapshot ? snapshot["height"].as_i : 0,
-        "can_undo"        => cursor > 0,
-        "can_redo"        => cursor >= 0 && cursor + 1 < history.size,
-        "job"             => doc["job"]?,
+        "id"        => doc["id"].as_s,
+        "revision"  => revision,
+        "image_url" => revision ? "/api/documents/#{doc["id"].as_s}/revisions/#{revision}.png" : nil,
+        "width"     => snapshot ? snapshot["width"].as_i : 0,
+        "height"    => snapshot ? snapshot["height"].as_i : 0,
+        "can_undo"  => cursor > 0,
+        "can_redo"  => cursor >= 0 && cursor + 1 < history.size,
+        "job"       => doc["job"]?,
+        "preview"   => preview ? {
+          "revision"        => revision,
+          "completed_steps" => PREVIEW_STEP,
+          "total_steps"     => PREVIEW_STEPS,
+          "can_resume"      => doc["job"]?.try { |job| job["status"]?.try(&.as_s?) } != "running",
+        } : nil,
         "revision_models" => revision_models,
       }.to_json)
     end
@@ -501,6 +563,28 @@ module ML::QwenImage21::Studio
 
     private def document_dir(id : String) : String
       File.join(@documents_dir, id)
+    end
+
+    private def current_preview(doc : JSON::Any, revision : String?) : JSON::Any?
+      preview = doc["preview"]?
+      return unless revision && preview && preview["revision"].as_s == revision
+      preview if File.file?(File.join(checkpoint_path(doc["id"].as_s), "latents", "checkpoint.f32"))
+    end
+
+    private def checkpoint_path(id : String) : String
+      File.join(document_dir(id), "checkpoint")
+    end
+
+    private def checkpoint_size(path : String) : Int64
+      Dir.glob(File.join(path, "**", "*")).sum(0_i64) { |entry| File.file?(entry) ? File.size(entry) : 0_i64 }
+    end
+
+    private def remove_consumed_checkpoint(path : String) : Nil
+      bytes = checkpoint_size(path)
+      FileUtils.rm_rf(path)
+      @stored_bytes -= bytes unless Dir.exists?(path)
+    rescue ex : IO::Error | File::Error
+      STDERR.puts "Image Studio could not remove a consumed denoise checkpoint: #{ex.message}"
     end
 
     private def write_snapshot!(path : String, png : Bytes) : Nil

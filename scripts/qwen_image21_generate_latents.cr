@@ -3,6 +3,7 @@
 # Run the native GGUF Metal DiT on a Qwen3-VL prompt-conditioning bundle.
 # Both the native and reference text encoders can produce the input bundle.
 require "digest/sha256"
+require "json"
 require "../src/ml/gguf/qwen_image21_conditioning_bundle"
 require "../src/ml/gguf/qwen_image21_metal"
 require "../src/ml/gguf/qwen_image21_weights"
@@ -17,6 +18,8 @@ private def write_latent_bundle(
   timestep_precision : ML::GGUF::QwenImage21ModelTimestepPrecision,
   latent_state_precision : ML::GGUF::QwenImage21LatentStatePrecision,
   gguf_path : String,
+  preview_completed_steps : Int32? = nil,
+  resumed_from_step_index : Int32? = nil,
 ) : Nil
   expected = conditioning.latent_height * conditioning.latent_width * 64
   raise ArgumentError.new("denoiser output size mismatch") unless latents.size == expected
@@ -55,6 +58,14 @@ private def write_latent_bundle(
       json.field "model_timestep_precision", timestep_precision.label
       json.field "latent_state_precision", latent_state_precision.label
       json.field "dit_gguf", File.expand_path(gguf_path)
+      if completed_steps = preview_completed_steps
+        json.field "denoising_complete", false
+        json.field "denoising_completed_steps", completed_steps
+        json.field "denoising_next_step_index", completed_steps
+        json.field "preview_latent_kind", "euler_velocity_clean_estimate"
+      elsif start_index = resumed_from_step_index
+        json.field "denoising_resumed_from_step_index", start_index
+      end
     end
   end
   File.write(manifest_path, manifest)
@@ -75,6 +86,204 @@ private def resolve_new_step_latent_directory(path : String?, output_dir : Strin
   parent = File.dirname(expanded)
   abort "step latent directory parent does not exist: #{parent}" unless Dir.exists?(parent)
   expanded
+end
+
+private DENOISE_CHECKPOINT_FORMAT = "qwen-image21-denoise-checkpoint-v1"
+private DENOISER_ENV_FLAGS        = [
+  "QWEN_IMAGE21_FAST_MMA",
+  "QWEN_IMAGE21_FAST_MMA_DENSE_ATTENTION",
+  "QWEN_IMAGE21_MM128_Q5_INPUT_FIRST",
+  "QWEN_IMAGE21_FAST_MMA_SHARED_K",
+]
+
+private def assert_checkpoint(condition : Bool, message : String) : Nil
+  raise ArgumentError.new(message) unless condition
+end
+
+private def float32_payload(latents : Array(Float32)) : Bytes
+  bytes = IO::Memory.new(latents.size * sizeof(Float32))
+  latents.each { |value| bytes.write_bytes(value, IO::ByteFormat::LittleEndian) }
+  bytes.to_slice
+end
+
+private def float32_bits(value : Float32) : String
+  value.unsafe_as(UInt32).to_s(16).rjust(8, '0')
+end
+
+private def denoiser_environment_flags : Hash(String, String?)
+  DENOISER_ENV_FLAGS.to_h { |name| {name, ENV[name]?} }
+end
+
+private def write_checkpoint(
+  directory : String,
+  conditioning : ML::GGUF::QwenImage21ConditioningBundle,
+  latents : Array(Float32),
+  completed_steps : Int32,
+  steps : Int32,
+  schedule : ML::GGUF::QwenImage21FlowMatchSchedule,
+  solver : ML::GGUF::QwenImage21FlowMatchSolver,
+  timestep_precision : ML::GGUF::QwenImage21ModelTimestepPrecision,
+  latent_state_precision : ML::GGUF::QwenImage21LatentStatePrecision,
+  gguf_path : String,
+) : Nil
+  expected = conditioning.latent_height * conditioning.latent_width * 64
+  assert_checkpoint(latents.size == expected, "checkpoint state size mismatch")
+  assert_checkpoint(latents.all?(&.finite?), "checkpoint state contains non-finite latents")
+  assert_checkpoint(steps == 12 && completed_steps == 6,
+    "Qwen Image 2.1 preview checkpoints require step 6 of 12")
+  gguf_info = File.info(gguf_path)
+
+  Dir.mkdir_p(directory)
+  payload_path = File.join(directory, "checkpoint.f32")
+  manifest_path = File.join(directory, "checkpoint.json")
+  assert_checkpoint(!File.exists?(payload_path) && !File.symlink?(payload_path),
+    "checkpoint payload already exists: #{payload_path}")
+  assert_checkpoint(!File.exists?(manifest_path) && !File.symlink?(manifest_path),
+    "checkpoint manifest already exists: #{manifest_path}")
+  payload = float32_payload(latents)
+  payload_sha256 = Digest::SHA256.hexdigest(payload)
+  manifest = JSON.build do |json|
+    json.object do
+      json.field "format", DENOISE_CHECKPOINT_FORMAT
+      json.field "payload", "checkpoint.f32"
+      json.field "payload_dtype", "float32-le"
+      json.field "payload_layout", "tokens_hwc"
+      json.field "payload_bytes", payload.size
+      json.field "payload_sha256", payload_sha256
+      json.field "channels", 64
+      json.field "latent_height", conditioning.latent_height
+      json.field "latent_width", conditioning.latent_width
+      json.field "completed_steps", completed_steps
+      json.field "next_step_index", completed_steps
+      json.field "denoising_steps", steps
+      json.field "flow_match_solver", solver.label
+      json.field "model_timestep_precision", timestep_precision.label
+      json.field "latent_state_precision", latent_state_precision.label
+      json.field "conditioning_payload_sha256", conditioning.conditioning_payload_sha256
+      json.field "model_revision", conditioning.model_revision
+      json.field "image_width", conditioning.image_width
+      json.field "image_height", conditioning.image_height
+      json.field "seed", conditioning.seed
+      json.field "schedule_sigmas_f32_bits", schedule.sigmas.map { |value| float32_bits(value) }
+      json.field "dit_gguf_real_path", File.realpath(gguf_path)
+      json.field "dit_gguf_size_bytes", gguf_info.size
+      json.field "dit_gguf_mtime_unix_ns", gguf_info.modification_time.to_unix_ns
+      json.field "denoiser_environment_flags" do
+        json.object do
+          denoiser_environment_flags.each do |name, value|
+            json.field name, value
+          end
+        end
+      end
+    end
+  end
+
+  File.open(payload_path, "w") { |file| file.write(payload) }
+  File.write(manifest_path, manifest)
+  puts "denoise_checkpoint completed_steps=#{completed_steps} next_step_index=#{completed_steps} " \
+       "payload=#{payload_path} manifest=#{manifest_path} sha256=#{payload_sha256}"
+end
+
+private def load_checkpoint(
+  directory : String,
+  conditioning : ML::GGUF::QwenImage21ConditioningBundle,
+  steps : Int32,
+  schedule : ML::GGUF::QwenImage21FlowMatchSchedule,
+  solver : ML::GGUF::QwenImage21FlowMatchSolver,
+  timestep_precision : ML::GGUF::QwenImage21ModelTimestepPrecision,
+  latent_state_precision : ML::GGUF::QwenImage21LatentStatePrecision,
+  gguf_path : String,
+) : Tuple(Array(Float32), Int32)
+  assert_checkpoint(directory.starts_with?('/'), "resume directory must be absolute")
+  expanded = File.expand_path(directory)
+  assert_checkpoint(Dir.exists?(expanded), "resume directory not found: #{expanded}")
+  payload_path = File.join(expanded, "checkpoint.f32")
+  manifest_path = File.join(expanded, "checkpoint.json")
+  assert_checkpoint(File.file?(payload_path) && !File.symlink?(payload_path),
+    "checkpoint payload not found or is a symlink: #{payload_path}")
+  assert_checkpoint(File.file?(manifest_path) && !File.symlink?(manifest_path),
+    "checkpoint manifest not found or is a symlink: #{manifest_path}")
+
+  manifest = JSON.parse(File.read(manifest_path)).as_h
+  assert_checkpoint(manifest["format"].as_s == DENOISE_CHECKPOINT_FORMAT,
+    "unsupported denoising checkpoint format")
+  assert_checkpoint(manifest["payload"].as_s == "checkpoint.f32", "checkpoint payload name mismatch")
+  assert_checkpoint(manifest["payload_dtype"].as_s == "float32-le", "checkpoint payload dtype mismatch")
+  assert_checkpoint(manifest["payload_layout"].as_s == "tokens_hwc", "checkpoint layout mismatch")
+  assert_checkpoint(manifest["channels"].as_i == 64, "checkpoint channel count mismatch")
+  assert_checkpoint(manifest["latent_height"].as_i == conditioning.latent_height &&
+                    manifest["latent_width"].as_i == conditioning.latent_width,
+    "checkpoint latent shape mismatch")
+  assert_checkpoint(steps == 12 && manifest["denoising_steps"].as_i == steps,
+    "checkpoint denoising step count mismatch")
+  completed_steps = manifest["completed_steps"].as_i
+  next_step_index = manifest["next_step_index"].as_i
+  assert_checkpoint(completed_steps == 6 && next_step_index == 6 && next_step_index < steps,
+    "checkpoint completed step range is invalid")
+  assert_checkpoint(manifest["flow_match_solver"].as_s == solver.label,
+    "checkpoint solver flag mismatch")
+  assert_checkpoint(manifest["model_timestep_precision"].as_s == timestep_precision.label,
+    "checkpoint timestep precision flag mismatch")
+  assert_checkpoint(manifest["latent_state_precision"].as_s == latent_state_precision.label,
+    "checkpoint latent precision flag mismatch")
+  assert_checkpoint(solver == ML::GGUF::QwenImage21FlowMatchSolver::Euler,
+    "native checkpoint resume currently requires the Euler solver")
+  assert_checkpoint(manifest["conditioning_payload_sha256"].as_s == conditioning.conditioning_payload_sha256,
+    "checkpoint conditioning payload mismatch")
+  assert_checkpoint(manifest["model_revision"].as_s == conditioning.model_revision,
+    "checkpoint conditioning model revision mismatch")
+  assert_checkpoint(manifest["image_width"].as_i == conditioning.image_width &&
+                    manifest["image_height"].as_i == conditioning.image_height,
+    "checkpoint image dimensions mismatch")
+  assert_checkpoint(manifest["seed"].as_i64 == conditioning.seed, "checkpoint seed mismatch")
+  saved_sigmas = manifest["schedule_sigmas_f32_bits"].as_a.map(&.as_s)
+  assert_checkpoint(saved_sigmas == schedule.sigmas.map { |value| float32_bits(value) },
+    "checkpoint sigma schedule mismatch")
+  gguf_info = File.info(gguf_path)
+  assert_checkpoint(manifest["dit_gguf_real_path"].as_s == File.realpath(gguf_path) &&
+                    manifest["dit_gguf_size_bytes"].as_i64 == gguf_info.size &&
+                    manifest["dit_gguf_mtime_unix_ns"].as_i64 == gguf_info.modification_time.to_unix_ns,
+    "checkpoint DiT GGUF file identity mismatch")
+
+  saved_flags = manifest["denoiser_environment_flags"].as_h
+  current_flags = denoiser_environment_flags
+  assert_checkpoint(saved_flags.size == current_flags.size,
+    "checkpoint denoiser flag set mismatch")
+  current_flags.each do |name, value|
+    assert_checkpoint(saved_flags.has_key?(name), "checkpoint denoiser flag set mismatch")
+    saved = saved_flags[name]
+    assert_checkpoint(saved.raw == value, "checkpoint denoiser environment flag mismatch: #{name}")
+  end
+
+  expected_values = conditioning.latent_height * conditioning.latent_width * 64
+  expected_bytes = expected_values * sizeof(Float32)
+  assert_checkpoint(manifest["payload_bytes"].as_i == expected_bytes,
+    "checkpoint payload length metadata mismatch")
+  assert_checkpoint(File.size(payload_path) == expected_bytes, "checkpoint payload length mismatch")
+  payload = File.read(payload_path).to_slice
+  payload_sha256 = Digest::SHA256.hexdigest(payload)
+  assert_checkpoint(manifest["payload_sha256"].as_s == payload_sha256,
+    "checkpoint payload checksum mismatch")
+  latents = Array(Float32).new(expected_values) do |index|
+    IO::ByteFormat::LittleEndian.decode(Float32, payload[index * 4, 4])
+  end
+  assert_checkpoint(latents.all?(&.finite?), "checkpoint payload contains non-finite latents")
+  if latent_state_precision == ML::GGUF::QwenImage21LatentStatePrecision::BFloat16
+    assert_checkpoint(latents.all? { |value| (value.unsafe_as(UInt32) & 0x0000ffff_u32) == 0 },
+      "checkpoint payload is not BF16-exact")
+  end
+  {latents, next_step_index}
+rescue error : Exception
+  raise ArgumentError.new(error.message || "invalid denoising checkpoint")
+end
+
+private def write_unused_output_checkpoint_guard(output_dir : String) : Nil
+  latent_dir = output_dir
+  ["checkpoint.f32", "checkpoint.json", "qwen_image21_latents.bin", "qwen_image21_latents.json"].each do |name|
+    path = File.join(latent_dir, name)
+    assert_checkpoint(!File.exists?(path) && !File.symlink?(path),
+      "denoising output already contains #{name}: #{path}")
+  end
 end
 
 private def create_step_latent_directory(path : String?) : Nil
@@ -113,6 +322,20 @@ conditioning_path = ARGV[1]? || abort "missing CONDITIONING.json"
 output_dir = ARGV[2]? || abort "missing OUTPUT_DIR"
 steps = ARGV[3]?.try(&.to_i) || 40
 abort "steps must be in 2..100" unless steps >= 2 && steps <= 100
+stop_after_text = ENV["COGNI_IMAGE_DENOISE_STOP_AFTER"]?
+resume_directory = ENV["COGNI_IMAGE_DENOISE_RESUME_FROM"]?
+abort "COGNI_IMAGE_DENOISE_STOP_AFTER must not be empty" if stop_after_text == ""
+abort "COGNI_IMAGE_DENOISE_RESUME_FROM must not be empty" if resume_directory == ""
+abort "choose either stop-after or resume mode" if stop_after_text && resume_directory
+stop_after_step = if value = stop_after_text
+                    abort "COGNI_IMAGE_DENOISE_STOP_AFTER must be an integer" unless value.matches?(/\A[0-9]+\z/)
+                    count = value.to_i
+                    abort "native preview checkpoints require step 6 of a 12-step run" unless count == 6 && steps == 12
+                    count
+                  else
+                    nil
+                  end
+checkpoint_mode = !stop_after_step.nil? || !resume_directory.nil?
 step_latent_dir = resolve_new_step_latent_directory(
   ENV["QWEN_IMAGE21_STEP_LATENT_DIR"]?, output_dir,
 )
@@ -120,6 +343,10 @@ solver = begin
   ML::GGUF::QwenImage21FlowMatchSolver.parse(ENV["QWEN_IMAGE21_SOLVER"]? || "euler")
 rescue error : ArgumentError
   abort "invalid QWEN_IMAGE21_SOLVER: #{error.message}"
+end
+if checkpoint_mode
+  abort "native checkpoint mode requires the Euler solver" unless solver == ML::GGUF::QwenImage21FlowMatchSolver::Euler
+  abort "native checkpoint mode requires a 12-step schedule" unless steps == 12
 end
 timestep_precision = begin
   ML::GGUF::QwenImage21ModelTimestepPrecision.parse(
@@ -139,6 +366,28 @@ abort "GGUF file not found: #{gguf_path}" unless File.file?(gguf_path)
 abort "Metal backend unavailable" unless ML::GGUF::QwenImage21MetalProjectionBackend.available?
 
 conditioning = ML::GGUF::QwenImage21ConditioningBundle.load(conditioning_path)
+schedule = ML::GGUF::QwenImage21FlowMatch.schedule(
+  steps, conditioning.latent_height * conditioning.latent_width,
+)
+initial_latents = conditioning.initial_target_latents
+start_step_index = 0
+stop_step_index = stop_after_step || steps
+resumed_from_step_index : Int32? = nil
+if checkpoint_mode
+  write_unused_output_checkpoint_guard(output_dir)
+  if resume_path = resume_directory
+    begin
+      initial_latents, start_step_index = load_checkpoint(
+        resume_path, conditioning, steps, schedule, solver,
+        timestep_precision, latent_state_precision, gguf_path,
+      )
+    rescue error : Exception
+      abort "invalid native denoising checkpoint: #{error.message}"
+    end
+    resumed_from_step_index = start_step_index
+    puts "denoise_resume_completed_steps=#{start_step_index}"
+  end
+end
 create_step_latent_directory(step_latent_dir)
 if directory = step_latent_dir
   puts "step_latent_snapshot_format directory=#{directory} layout=tokens_hwc " \
@@ -183,10 +432,10 @@ begin
                     ->(index : Int32, sigma : Float32, timestep : Float32, elapsed : Time::Span) {
                       cache_builds = stack.prefix_cache_builds
                       cache_hits = stack.prefix_cache_hits
-                      cache_mode = if cache_builds > previous_cache_builds
-                                     "build"
-                                   elsif cache_hits > previous_cache_hits
+                      cache_mode = if cache_hits > previous_cache_hits
                                      "hit"
+                                   elsif cache_builds > previous_cache_builds
+                                     "build"
                                    else
                                      "none"
                                    end
@@ -222,7 +471,7 @@ begin
                     nil
                   end
   result = ML::GGUF::QwenImage21LatentDenoiser.run(
-    conditioning.initial_target_latents,
+    initial_latents,
     conditioning.reference_latents,
     conditioning.encoder_hidden_states,
     conditioning.img_shapes,
@@ -239,13 +488,44 @@ begin
     solver: solver,
     timestep_precision: timestep_precision,
     latent_state_precision: latent_state_precision,
+    start_step_index: start_step_index,
+    stop_after_step: stop_step_index,
+    prime_prefix_cache_on_resume: resumed_from_step_index != nil,
   )
   denoised_at = Time.instant
-  raise "wrong number of transformer evaluations" unless result.transformer_evaluations == steps
-  write_latent_bundle(
-    output_dir, conditioning, result.latents, steps, solver,
-    timestep_precision, latent_state_precision, gguf_path,
-  )
+  expected_evaluations = stop_step_index - start_step_index
+  raise "wrong number of transformer evaluations" unless result.transformer_evaluations == expected_evaluations
+  raise "denoiser stopped at an unexpected scheduler index" unless result.next_step_index == stop_step_index
+  if prime_ms = result.resume_cache_prime_ms
+    puts "denoise_resume_prefix_cache_prime index=#{start_step_index} " \
+         "timestep=#{result.schedule.model_timestep(start_step_index, timestep_precision)} " \
+         "model_evaluations=1 scheduler_updates=0 output=discarded " \
+         "cache_builds=#{stack.prefix_cache_builds} cache_hits=#{stack.prefix_cache_hits}"
+    puts "timing resume_cache_prime_ms=#{prime_ms.round(3)}"
+  end
+  if stop_after_step
+    write_checkpoint(
+      output_dir, conditioning, result.latents,
+      result.next_step_index, steps, result.schedule, solver,
+      timestep_precision, latent_state_precision, gguf_path,
+    )
+    velocity = result.last_model_output || raise "partial denoising result omitted its final velocity"
+    sigma = result.schedule.sigmas[result.next_step_index]
+    preview_latents = Array(Float32).new(result.latents.size) do |index|
+      result.latents[index] - sigma * velocity[index]
+    end
+    write_latent_bundle(
+      output_dir, conditioning, preview_latents, steps,
+      solver, timestep_precision, latent_state_precision, gguf_path,
+      preview_completed_steps: result.next_step_index,
+    )
+  else
+    write_latent_bundle(
+      output_dir, conditioning, result.latents, steps, solver,
+      timestep_precision, latent_state_precision, gguf_path,
+      resumed_from_step_index: resumed_from_step_index,
+    )
+  end
   if timing || step_timing
     written_at = Time.instant
     puts "timing model_load_ms=#{(loaded_at - load_started).total_milliseconds.round(3)} " \

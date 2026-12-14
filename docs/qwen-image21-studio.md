@@ -68,6 +68,30 @@ the current set of clicks. It runs through `sam3rs` on Apple Silicon
 Metal with macOS 26.1 or newer. Preview requests share the Studio's
 image job slot.
 
+## Preview and continue a generation
+
+Choose **Make a resumable preview**, then generate. The native model runs the
+first six steps of its 12-step schedule. The VAE decodes a clean
+estimate from the sixth prediction for inspection. Studio saves the
+actual post-step latents and original conditioning in the local library.
+
+Choose **Continue to 12** on that revision to run steps 7–12 with the
+original model, prompt, dimensions, seed, and schedule. Qwen previews
+require Euler, the default solver. On continuation, Qwen rebuilds its
+Metal prefix cache with one extra transformer evaluation and discards
+that prediction before applying the remaining six Euler updates. Keep the
+model weights and runtime settings the same across server restarts. A failed
+attempt leaves the checkpoint available for retry. A successful continuation
+consumes the checkpoint and creates a new PNG revision. Undo and Redo switch
+between the saved preview and the final PNG.
+
+API clients can send `"preview_at_step": 6` and `"steps": 12` to
+`POST /api/generations`. A completed preview exposes the active revision
+and step counts in the document's `preview` field. When `can_resume` is
+true, send `{"revision": "<preview revision>"}` to
+`POST /api/documents/<id>/resume`. Only the active, unconsumed preview
+can start a continuation.
+
 ## Edit a document
 
 Open an RGB or RGBA PNG, or start with a prompt and generate a draft.

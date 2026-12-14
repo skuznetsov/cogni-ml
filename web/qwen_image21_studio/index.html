@@ -98,6 +98,13 @@
             <div class="history-copy"><span class="history-icon" aria-hidden="true">◷</span><span><strong>Revision history</strong><small id="revision-label">Current image</small></span></div>
             <span class="revision-chip" id="revision-chip">REV —</span>
           </div>
+          <div class="preview-action" id="preview-action" hidden aria-live="polite">
+            <div class="preview-action-copy">
+              <strong id="preview-action-title">Resumable preview</strong>
+              <small id="preview-action-detail">Step 6 of 12 is saved.</small>
+            </div>
+            <button class="button button-light button-small" id="resume-preview-button" type="button" hidden>Continue to 12</button>
+          </div>
         </section>
 
         <aside class="inspector" aria-label="Image controls">
@@ -127,7 +134,11 @@
                 <label class="field-label" for="generation-steps">Steps <output id="generation-steps-value">28</output></label>
                 <input class="range-input" id="generation-steps" type="range" min="2" max="100" value="36">
               </details>
-              <button class="button button-primary button-wide generate-button" id="generate-button" type="button" disabled><span aria-hidden="true">✳</span> Generate image <span class="button-shortcut">↵</span></button>
+              <label class="preview-choice" for="generation-preview">
+                <input id="generation-preview" type="checkbox">
+                <span><strong>Make a resumable preview</strong><small>Generate steps 1–6 of a 12-step run, then continue later.</small></span>
+              </label>
+              <button class="button button-primary button-wide generate-button" id="generate-button" type="button" disabled><span aria-hidden="true">✳</span> <span id="generate-action-label">Generate image</span> <span class="button-shortcut">↵</span></button>
               <p class="button-note" id="generate-capability-note">Connect to the local studio to generate.</p>
             </section>
 

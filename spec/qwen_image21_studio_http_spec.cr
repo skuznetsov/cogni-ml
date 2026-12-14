@@ -38,6 +38,20 @@ private class QwenImage21StudioHTTPServer
       File.write(launcher, <<-SH)
         #!/bin/sh
         set -eu
+        if [ "${1:-}" = "--prepared-conditioning" ]; then
+          shift
+          test "$(cat "$3/conditioning/input.safetensors")" = "original fixture"
+          test "$(cat "$COGNI_IMAGE_DENOISE_RESUME_FROM/checkpoint.f32")" = "step six fixture"
+          test -s "$COGNI_IMAGE_DENOISE_RESUME_FROM/checkpoint.json"
+          test "$6" = 17
+          test "$7" = "preview fixture"
+          if [ ! -f "$QWEN_STUDIO_SMOKE_PNG.no-resume-marker" ]; then
+            echo denoise_resume_completed_steps=6
+          fi
+          echo step=7 seconds=0.1
+          cp "$QWEN_STUDIO_SMOKE_PNG" "$3/image.png"
+          exit 0
+        fi
         if [ "${1:-}" = "--edit" ]; then
           out="$7"
           mkdir -p "$out"
@@ -45,6 +59,12 @@ private class QwenImage21StudioHTTPServer
           exit 0
         fi
         mkdir -p "$3"
+        if [ "${COGNI_IMAGE_DENOISE_STOP_AFTER:-}" = 6 ]; then
+          mkdir -p "$3/conditioning" "$3/latents"
+          printf '%s' 'original fixture' > "$3/conditioning/input.safetensors"
+          printf '%s' 'step six fixture' > "$3/latents/checkpoint.f32"
+          printf '%s' '{"next_step":6}' > "$3/latents/checkpoint.json"
+        fi
         printf 'prompt=%s\\n' "$7"
         echo studio_stage=conditioning
         echo studio_stage=denoising
@@ -164,6 +184,46 @@ private class QwenImage21StudioHTTPServer
 end
 
 describe ML::QwenImage21::Studio::App do
+  it "resumes the current preview with the original conditioning and keeps it in history" do
+    server = QwenImage21StudioHTTPServer.new
+    args = {model: "ideogram46", prompt: "preview fixture", width: 512, height: 512, seed: 17, steps: 12, preview_at_step: 6}
+    server.request("POST", "/api/generations", args.merge({preview_at_step: 5}).to_json).status_code.should eq(400)
+    server.request("POST", "/api/generations", args.merge({steps: 6}).to_json).status_code.should eq(400)
+    generation = server.request("POST", "/api/generations", args.to_json)
+    generation.status_code.should eq(202)
+    id = JSON.parse(generation.body)["id"].as_s
+    document = "/api/documents/#{id}"
+    preview = server.wait_for_job(id)
+    preview["job"]["status"].as_s.should eq("succeeded")
+    preview["preview"]["completed_steps"].as_i.should eq(6)
+    preview["preview"]["total_steps"].as_i.should eq(12)
+    preview["preview"]["can_resume"].as_bool.should be_true
+    revision = preview["revision"].as_s
+    preview["preview"]["revision"].as_s.should eq(revision)
+    server.request("POST", "#{document}/resume", {revision: UUID.random.to_s}.to_json).status_code.should eq(409)
+    resume = {revision: revision}.to_json
+    marker = "#{ENV["QWEN_STUDIO_SMOKE_PNG"]}.no-resume-marker"
+    File.touch(marker)
+    server.request("POST", "#{document}/resume", resume).status_code.should eq(202)
+    failed = server.wait_for_job(id)
+    failed["job"]["error"].as_s.should contain("did not confirm checkpoint resumption")
+    failed["preview"]["can_resume"].as_bool.should be_true
+    File.delete(marker)
+    server.request("POST", "#{document}/resume", resume).status_code.should eq(202)
+    server.request("POST", "#{document}/resume", resume).status_code.should eq(409)
+    final = server.wait_for_job(id)
+    final["job"]["status"].as_s.should eq("succeeded")
+    final["revision"].as_s.should_not eq(revision)
+    final["preview"].raw.should be_nil
+    undo = server.request("POST", "#{document}/undo", {revision: final["revision"].as_s}.to_json)
+    undone = JSON.parse(undo.body)
+    undone["revision"].as_s.should eq(revision)
+    undone["preview"].raw.should be_nil
+    server.request("POST", "#{document}/resume", resume).status_code.should eq(409)
+  ensure
+    server.try(&.close)
+  end
+
   it "keeps edits without matte compatible and applies supplied hair references before snapshotting" do
     server = QwenImage21StudioHTTPServer.new(ideogram_edit: true)
     asset = server.request("GET", "/qwen_image21_studio/hair_matting.js")

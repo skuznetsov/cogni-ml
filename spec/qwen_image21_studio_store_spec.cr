@@ -22,6 +22,46 @@ private def qwen_studio_finish(store : ML::QwenImage21::Studio::Store,
 end
 
 describe ML::QwenImage21::Studio::Store do
+  it "preserves an unconsumed preview after a failed or interrupted resume" do
+    root = File.tempname("qwen-image21-studio-resume-restart")
+    store = ML::QwenImage21::Studio::Store.new(root)
+    png = File.join(root, "tmp", "preview.png")
+    qwen_studio_png(png, 62_u8)
+    stage = File.join(root, "tmp", "checkpoint")
+    FileUtils.mkdir_p(File.join(stage, "latents"))
+    File.write(File.join(stage, "latents", "checkpoint.f32"), "step six")
+
+    token = store.create_generation("qwen-image21", "original description", 4, 4, 17_i64, 12)
+    store.finish_job(token, png, 4, 4, stage).should be_true
+    id = token.document_id
+    revision = store.document(id)["revision"].as_s
+    store = ML::QwenImage21::Studio::Store.new(root)
+    first = store.start_resume(id, revision)
+    first.token.model.should eq("qwen-image21")
+    first.prompt.should eq("original description")
+    first.seed.should eq(17_i64)
+    store.document(id)["preview"]["can_resume"].as_bool.should be_false
+    store.fail_job(first.token, "launcher failed")
+    store.document(id)["preview"]["can_resume"].as_bool.should be_true
+    store.start_resume(id, revision)
+
+    restarted = ML::QwenImage21::Studio::Store.new(root)
+    restarted.document(id)["job"]["stage"].as_s.should eq("interrupted")
+    retry_job = restarted.start_resume(id, revision)
+    File.read(File.join(retry_job.checkpoint_dir, "latents", "checkpoint.f32")).should eq("step six")
+    final_png = File.join(root, "tmp", "result.png")
+    qwen_studio_png(final_png, 92_u8)
+    restarted.finish_job(retry_job.token, final_png, 4, 4).should be_true
+    Dir.exists?(retry_job.checkpoint_dir).should be_false
+    final = restarted.document(id)
+    undone = restarted.undo(id, final["revision"].as_s)
+    undone["revision"].as_s.should eq(revision)
+    undone["preview"].raw.should be_nil
+    File.read(restarted.revision_path(id, revision)).should eq(File.read(png))
+  ensure
+    FileUtils.rm_rf(root) if root && File.exists?(root)
+  end
+
   it "keeps immutable snapshots across undo, redo, and a branched edit" do
     root = File.tempname("qwen-image21-studio-history")
     begin

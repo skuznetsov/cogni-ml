@@ -41287,3 +41287,22 @@ Refresh after source/toolchain/device/model/workload changes.
   `studio-ab/{timings.csv,routes.json}`, and the controlled native reports.
   Recheck dispatch, byte parity, and paired Studio latency after changes
   to the Metal compiler, device, tensor layouts, or route eligibility.
+
+## Studio step-six denoise preview and continuation (2026-12-13)
+
+- Both native generation routes can pause after step six of the original
+  12-step schedule. Studio retains the private checkpoint with its preview
+  revision, resumes steps 7–12 with the original settings, and keeps the
+  preview PNG in Undo/Redo history after consuming its checkpoint.
+- The first Qwen resume attempt lost byte parity after reinitializing the
+  prefix cache. A discarded native forward at the saved latent and next
+  timestep primes the same cache route before the first resumed Euler
+  update. Ideogram retains the unrounded solver state and decodes a clean
+  estimate for the intermediate PNG.
+- All four 512×512 M2 Max prompts per model matched the uninterrupted
+  conditioning, final float32 latents, and PNG bytes. The median preview
+  appeared in 23.86 s for Qwen and 33.14 s for Ideogram. The paired median
+  extra wall time for the split run was 9.81 s and 1.91 s, respectively.
+- See `generation-quality/preview-resume/{results.json,timings.csv,summary.json}`
+  for stage timing, step coverage, and byte comparisons. Recheck after
+  changes to weights, conditioning, scheduler, Metal dispatch or geometry.

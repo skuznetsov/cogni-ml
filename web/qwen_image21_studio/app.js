@@ -18,7 +18,8 @@
     dropOverlay: byId("drop-overlay"), note: byId("canvas-note"), historyStrip: byId("history-strip"), revisionLabel: byId("revision-label"), revisionChip: byId("revision-chip"),
     sourceView: byId("source-view-button"), resultView: byId("result-view-button"), modelSelect: byId("model-select"), modelReady: byId("model-ready"), modelDescription: byId("model-description"),
     createSection: byId("create-section"), editSection: byId("edit-section"), contextSection: byId("context-section"), promptEditSection: byId("prompt-edit-section"),
-    generationPrompt: byId("generation-prompt"), generationWidth: byId("generation-width"), generationHeight: byId("generation-height"), generationSeed: byId("generation-seed"), generationSteps: byId("generation-steps"), generationStepsValue: byId("generation-steps-value"), generateButton: byId("generate-button"), generateNote: byId("generate-capability-note"),
+    generationPrompt: byId("generation-prompt"), generationWidth: byId("generation-width"), generationHeight: byId("generation-height"), generationSeed: byId("generation-seed"), generationSteps: byId("generation-steps"), generationStepsValue: byId("generation-steps-value"), generationPreview: byId("generation-preview"), generateButton: byId("generate-button"), generateActionLabel: byId("generate-action-label"), generateNote: byId("generate-capability-note"),
+    previewAction: byId("preview-action"), previewActionTitle: byId("preview-action-title"), previewActionDetail: byId("preview-action-detail"), resumePreviewButton: byId("resume-preview-button"),
     paintTool: byId("paint-tool"), eraseTool: byId("erase-tool"), clearMask: byId("clear-mask-button"), brushSize: byId("brush-size"), brushSizeValue: byId("brush-size-value"), importMask: byId("import-mask-button"), maskHint: byId("mask-hint"),
     useModelPixels: byId("use-model-pixels"),
     fringePreview: byId("fringe-preview-button"), fringeApply: byId("fringe-apply-button"),
@@ -287,6 +288,21 @@
 
   function isRunning() {
     return Boolean(documentState && documentState.job && documentState.job.status === "running");
+  }
+
+  function currentPreview(state) {
+    if (!state || state.revision === null || state.revision === undefined) return null;
+    const preview = state.preview;
+    return preview && typeof preview === "object" && String(preview.revision) === String(state.revision) ? preview : null;
+  }
+
+  function supportsResumablePreview(model) {
+    if (!model || model.available === false || !model.can_generate || model.can_preview !== true) return false;
+    const fixedSteps = positiveInteger(model.fixed_steps);
+    if (fixedSteps) return fixedSteps === 12;
+    const minimum = positiveInteger(model.steps_min) || 2;
+    const maximum = positiveInteger(model.steps_max) || 100;
+    return minimum <= 12 && maximum >= 12;
   }
 
   function hasImage() {
@@ -994,6 +1010,9 @@
     const imageAvailable = hasImage();
     const model = selectedModel();
     const canGenerate = Boolean(model && model.available !== false && model.can_generate);
+    const previewSupported = supportsResumablePreview(model);
+    if (!previewSupported && ui.generationPreview.checked) ui.generationPreview.checked = false;
+    const previewMode = ui.generationPreview.checked;
     const canEdit = Boolean(model && model.available !== false && model.can_edit);
     const windowIssue = imageAvailable ? unsupportedWindowMessage(model) : "";
     const promptReady = ui.generationPrompt.value.trim().length > 0;
@@ -1014,13 +1033,33 @@
     ui.uploadButton.disabled = requestBusy || running;
     ui.modelSelect.disabled = !models.some((candidate) => candidate.available !== false) || requestBusy || running;
     ui.useModelPixels.disabled = !imageAvailable || requestBusy || running || samMode;
-    ui.generateButton.disabled = !statusPayload || !canGenerate || !promptReady || requestBusy || running;
+    ui.generationPreview.disabled = !statusPayload || !previewSupported || requestBusy || running;
+    const previewChoice = ui.generationPreview.closest(".preview-choice");
+    previewChoice.hidden = !previewSupported;
+    previewChoice.classList.toggle("is-disabled", ui.generationPreview.disabled);
+    ui.generateButton.disabled = !statusPayload || !canGenerate || (previewMode && !previewSupported) || !promptReady || requestBusy || running;
+    ui.generateActionLabel.textContent = previewMode ? "Generate 6-step preview" : "Generate image";
     ui.editButton.disabled = !statusPayload || !canEdit || Boolean(windowIssue) || !imageAvailable || !editPromptReady || !maskReady || requestBusy || running || samMode || Boolean(fringePreview) || !state || state.revision === null || state.revision === undefined;
     ui.undo.disabled = !state || !state.can_undo || requestBusy || running;
     ui.redo.disabled = !state || !state.can_redo || requestBusy || running;
     ui.download.disabled = !imageAvailable || !state || !state.image_url;
     ui.resultView.disabled = !imageAvailable || !compareImage || running;
     ui.sourceView.disabled = !imageAvailable || running;
+    const preview = currentPreview(state);
+    const canResumePreview = Boolean(preview && preview.can_resume === true && !requestBusy && !running);
+    ui.previewAction.hidden = !preview || (requestBusy && preview.can_resume === true);
+    ui.resumePreviewButton.hidden = !canResumePreview;
+    ui.resumePreviewButton.disabled = !canResumePreview;
+    if (preview) {
+      const completedSteps = positiveInteger(preview.completed_steps) || 6;
+      const totalSteps = positiveInteger(preview.total_steps) || 12;
+      ui.previewActionTitle.textContent = canResumePreview ? "Resumable preview ready" : (running ? "Preview in use" : "Preview continuation unavailable");
+      ui.previewActionDetail.textContent = canResumePreview
+        ? `${completedSteps} of ${totalSteps} steps saved. Resume continues with the original model and run settings.`
+        : running
+          ? `${completedSteps} of ${totalSteps} steps remain in history. Undo can restore this preview after the active job completes.`
+          : `Step ${completedSteps} of ${totalSteps} is saved in revision history.`;
+    }
     ui.maskOverlay.style.cursor = samMode ? (samPointLabel === 1 ? "crosshair" : "not-allowed") : (tool === "erase" ? "not-allowed" : "crosshair");
     ui.segmentationPreview.hidden = !imageAvailable || !(fringePreview || (currentView === "input" && samMode));
     const canPreviewFringe = imageAvailable && sourceImage?.src === imageUrlFromState(state) &&
@@ -1075,9 +1114,9 @@
       ui.revisionLabel.textContent = "No document yet";
       ui.revisionChip.textContent = "REV —";
     }
-    const generationNote = !statusPayload ? "Connect to the local studio to generate." : !model || model.available === false ? "This model is not available." : !canGenerate ? "This model does not support prompt generation." : "Images are generated on this machine.";
+    const generationNote = !statusPayload ? "Connect to the local studio to generate." : !model || model.available === false ? "This model is not available." : !canGenerate ? "This model does not support prompt generation." : previewMode && !previewSupported ? "This model cannot create a 6-of-12-step preview." : previewMode ? "Runs steps 1–6 of a 12-step schedule; your regular step setting is kept." : "Images are generated on this machine.";
     ui.generateNote.textContent = generationNote;
-    ui.generateNote.classList.toggle("is-warning", !canGenerate);
+    ui.generateNote.classList.toggle("is-warning", !canGenerate || (previewMode && !previewSupported));
     const editNote = samMode ? "Apply or cancel the SAM 3 selection before generating an edit." : fringePreview ? "Apply or cancel the fringe preview before generating an edit." : !statusPayload ? "Connect to the local studio to edit." : !model || model.available === false ? "This model is not available." : !canEdit ? "Masked editing is not enabled for this model. Switch to a model with edit support." : windowIssue ? windowIssue : !maskReady ? "Paint a white area or import a mask to enable editing." : !editPromptReady ? "Add an instruction for the selected area." : "White mask areas are regenerated; black areas are preserved.";
     ui.editNote.textContent = editNote;
     ui.editNote.classList.toggle("is-warning", !canEdit);
@@ -1275,6 +1314,11 @@
   async function generateImage() {
     const model = selectedModel();
     if (!model || !model.can_generate || model.available === false || requestBusy || isRunning()) return;
+    const previewMode = ui.generationPreview.checked;
+    if (previewMode && !supportsResumablePreview(model)) {
+      showNote("This model cannot create a 6-of-12-step preview.", "error");
+      return;
+    }
     const prompt = ui.generationPrompt.value.trim();
     if (!prompt) {
       ui.generationPrompt.focus();
@@ -1287,21 +1331,23 @@
     const maxSteps = positiveInteger(model.steps_max) || 100;
     const width = positiveInteger(model.fixed_width) || clampDimension(ui.generationWidth.value, minDimension, maxDimension, dimensionMultiple);
     const height = positiveInteger(model.fixed_height) || clampDimension(ui.generationHeight.value, minDimension, maxDimension, dimensionMultiple);
-    const steps = positiveInteger(model.fixed_steps) || clampNumber(ui.generationSteps.value, minSteps, maxSteps, 36);
+    const steps = previewMode ? 12 : (positiveInteger(model.fixed_steps) || clampNumber(ui.generationSteps.value, minSteps, maxSteps, 36));
     const seed = clampNumber(ui.generationSeed.value, 0, 2147483647, 1729);
+    const requestBody = { model: model.id, prompt, width, height, seed, steps };
+    if (previewMode) requestBody.preview_at_step = 6;
     resetSamState(true);
     requestBusy = true;
     updateUi();
-    showNote("Submitting a local image job…");
+    showNote(previewMode ? "Submitting a resumable local preview…" : "Submitting a local image job…");
     try {
-      const payload = await requestJson("/api/generations", jsonOptions("POST", { model: model.id, prompt, width, height, seed, steps }));
+      const payload = await requestJson("/api/generations", jsonOptions("POST", requestBody));
       documentState = null;
       sourceImage = null;
       compareImage = null;
       maskPixels = null;
       pendingInputUrl = null;
       await applyDocumentState(payload, "generation");
-      showNote("Your prompt was sent to the native model.", "success");
+      showNote(previewMode ? "Your 6-step preview was sent to the native model." : "Your prompt was sent to the native model.", "success");
     } catch (error) {
       showNote(escapeError(error), "error");
     } finally {
@@ -1496,6 +1542,34 @@
       await applyDocumentState(payload, action);
       showNote(action === "undo" ? "Returned to the previous image revision." : "Restored the next image revision.", "success");
     } catch (error) {
+      showNote(escapeError(error), "error");
+    } finally {
+      requestBusy = false;
+      updateUi();
+    }
+  }
+
+  async function resumePreview() {
+    const state = documentState;
+    const preview = currentPreview(state);
+    if (!state || !preview || preview.can_resume !== true || requestBusy || isRunning()) return;
+    const revision = String(state.revision);
+    requestBusy = true;
+    updateUi();
+    showNote("Resuming the saved preview with its original model and run settings…");
+    try {
+      const payload = await requestJson(`/api/documents/${encodeURIComponent(state.id)}/resume`, jsonOptions("POST", { revision }));
+      pendingInputUrl = null;
+      compareImage = null;
+      await applyDocumentState(payload, "resume");
+      showNote("Preview continuation queued. The saved preview remains available through Undo after the result finishes.", "success");
+    } catch (error) {
+      try {
+        const latest = await requestJson(`/api/documents/${encodeURIComponent(state.id)}`, { method: "GET" });
+        await applyDocumentState(latest, "resume-reconcile");
+      } catch (_) {
+        // Keep the original resume error visible if the state refresh also fails.
+      }
       showNote(escapeError(error), "error");
     } finally {
       requestBusy = false;
@@ -1698,6 +1772,8 @@
       ui.fringePreview.focus({ preventScroll: true });
     });
     ui.generateButton.addEventListener("click", () => void generateImage());
+    ui.generationPreview.addEventListener("change", updateUi);
+    ui.resumePreviewButton.addEventListener("click", () => void resumePreview());
     ui.editButton.addEventListener("click", () => void runEdit());
     ui.undo.addEventListener("click", () => void historyAction("undo"));
     ui.redo.addEventListener("click", () => void historyAction("redo"));

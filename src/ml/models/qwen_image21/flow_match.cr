@@ -274,6 +274,43 @@ module ML::GGUF
       latent_state_precision : QwenImage21LatentStatePrecision = QwenImage21LatentStatePrecision::Float32,
       &predictor : Array(Float32), Float32, Int32 -> Array(Float32)
     ) : Array(Float32)
+      denoise_until(
+        initial_latents, schedule,
+        0, schedule.step_count,
+        step_observer: step_observer,
+        step_latent_hash_observer: step_latent_hash_observer,
+        step_latent_snapshot_observer: step_latent_snapshot_observer,
+        solver: solver,
+        timestep_precision: timestep_precision,
+        latent_state_precision: latent_state_precision,
+      ) { |latents, timestep, index| yield latents, timestep, index }.latents
+    end
+
+    # Continue the same schedule from an already completed state. `stop_after_step`
+    # is the exclusive scheduler index, so a value of 6 means evaluations 0..5
+    # have completed and a resumed call starts with evaluation 6.
+    def self.denoise_until(
+      initial_latents : Array(Float32),
+      schedule : QwenImage21FlowMatchSchedule,
+      start_step_index : Int32,
+      stop_after_step : Int32,
+      step_observer : Proc(Int32, Float32, Float32, Time::Span, Nil)? = nil,
+      step_latent_hash_observer : Proc(Int32, Float32, String, Nil)? = nil,
+      step_latent_snapshot_observer : Proc(Int32, Float32, Array(Float32), Nil)? = nil,
+      solver : QwenImage21FlowMatchSolver = QwenImage21FlowMatchSolver::Euler,
+      timestep_precision : QwenImage21ModelTimestepPrecision = QwenImage21ModelTimestepPrecision::Float32,
+      latent_state_precision : QwenImage21LatentStatePrecision = QwenImage21LatentStatePrecision::Float32,
+      &predictor : Array(Float32), Float32, Int32 -> Array(Float32)
+    ) : QwenImage21FlowMatchTrajectory
+      unless start_step_index.in?(0..schedule.step_count)
+        raise ArgumentError.new("start step index is outside the flow schedule")
+      end
+      unless stop_after_step.in?(start_step_index..schedule.step_count)
+        raise ArgumentError.new("stop step index is outside the remaining flow schedule")
+      end
+      if start_step_index > 0 && solver == QwenImage21FlowMatchSolver::AdamsBashforth2
+        raise ArgumentError.new("resumed Adams-Bashforth 2 requires saved solver history")
+      end
       if solver == QwenImage21FlowMatchSolver::AdamsBashforth2 &&
          latent_state_precision == QwenImage21LatentStatePrecision::BFloat16
         raise ArgumentError.new("bfloat16 latent state precision requires the euler solver")
@@ -285,7 +322,9 @@ module ML::GGUF
                   initial_latents.dup
                 end
       previous_model_output : Array(Float32)? = nil
-      schedule.step_count.times do |index|
+      last_model_output : Array(Float32)? = nil
+      next_step_index = start_step_index
+      (start_step_index...stop_after_step).each do |index|
         step_started_at = Time.instant if step_observer
         model_timestep = schedule.model_timestep(index, timestep_precision)
         model_output = yield latents, model_timestep, index
@@ -313,6 +352,10 @@ module ML::GGUF
         unless latents.all?(&.finite?)
           raise ArgumentError.new("non-finite latents after denoising step #{index}")
         end
+        if stop_after_step < schedule.step_count && index + 1 == stop_after_step
+          last_model_output = model_output.dup
+        end
+        next_step_index = index + 1
         if observer = step_observer
           observer.call(
             index, schedule.sigmas[index], schedule.timesteps[index],
@@ -328,7 +371,7 @@ module ML::GGUF
           observer.call(index, schedule.timesteps[index], latents.dup)
         end
       end
-      latents
+      QwenImage21FlowMatchTrajectory.new(latents, next_step_index, last_model_output)
     end
 
     private def self.float32_latents_sha256(latents : Array(Float32)) : String
@@ -339,12 +382,25 @@ module ML::GGUF
     end
   end
 
+  class QwenImage21FlowMatchTrajectory
+    getter latents : Array(Float32)
+    getter next_step_index : Int32
+    getter last_model_output : Array(Float32)?
+
+    def initialize(@latents, @next_step_index, @last_model_output)
+    end
+  end
+
   class QwenImage21DenoisingResult
     getter latents : Array(Float32)
     getter schedule : QwenImage21FlowMatchSchedule
     getter transformer_evaluations : Int32
+    getter next_step_index : Int32
+    getter last_model_output : Array(Float32)?
+    getter resume_cache_prime_ms : Float64?
 
-    def initialize(@latents, @schedule, @transformer_evaluations)
+    def initialize(@latents, @schedule, @transformer_evaluations, @next_step_index,
+                   @last_model_output, @resume_cache_prime_ms = nil)
     end
   end
 
@@ -371,6 +427,9 @@ module ML::GGUF
       solver : QwenImage21FlowMatchSolver = QwenImage21FlowMatchSolver::Euler,
       timestep_precision : QwenImage21ModelTimestepPrecision = QwenImage21ModelTimestepPrecision::Float32,
       latent_state_precision : QwenImage21LatentStatePrecision = QwenImage21LatentStatePrecision::Float32,
+      start_step_index : Int32 = 0,
+      stop_after_step : Int32? = nil,
+      prime_prefix_cache_on_resume : Bool = false,
     ) : QwenImage21DenoisingResult
       raise ArgumentError.new("img_shapes must contain a target image") if img_shapes.empty?
       unless config.input_dim == config.output_dim
@@ -402,9 +461,51 @@ module ML::GGUF
       schedule = QwenImage21FlowMatch.schedule(
         num_inference_steps, target_tokens, scheduler_config
       )
+      stop_step = stop_after_step || schedule.step_count
       evaluations = 0
-      latents = QwenImage21FlowMatch.denoise(
-        initial_target_latents, schedule,
+      resume_cache_prime_ms : Float64? = nil
+      if prime_prefix_cache_on_resume
+        raise ArgumentError.new("prefix cache priming requires a resumed scheduler index") if start_step_index == 0
+        raise ArgumentError.new("prefix cache priming requires a remaining scheduler step") if start_step_index >= schedule.step_count
+        raise ArgumentError.new("prefix cache priming requires Euler") unless solver == QwenImage21FlowMatchSolver::Euler
+        resident_projection = backend.as?(QwenImage21ResidentInputProjectionBackend)
+        unless resident_projection && resident_projection.resident_input?
+          raise ArgumentError.new("prefix cache priming requires resident input projection")
+        end
+        resident_stack = layer_stack_backend.as?(QwenImage21ResidentInputStackBackend)
+        metrics = layer_stack_backend.as?(QwenImage21PrefixCacheMetrics)
+        unless resident_stack && metrics
+          raise ArgumentError.new("prefix cache priming requires a measurable resident cache backend")
+        end
+
+        builds_before = metrics.prefix_cache_builds
+        hits_before = metrics.prefix_cache_hits
+        prime_latents = if latent_state_precision == QwenImage21LatentStatePrecision::BFloat16
+                          initial_target_latents.map { |value| QwenImage21BFloat16.round(value, "latent") }
+                        else
+                          initial_target_latents
+                        end
+        prime_started_at = Time.instant
+        QwenImage21TransformerCPU.forward(
+          condition_latents + prime_latents,
+          encoder_hidden_states,
+          schedule.model_timestep(start_step_index, timestep_precision),
+          img_shapes,
+          transformer_mask,
+          weights,
+          config,
+          encoder_hidden_states_mask: encoder_hidden_states_mask,
+          backend: backend,
+          layer_stack_backend: layer_stack_backend,
+        )
+        resume_cache_prime_ms = (Time.instant - prime_started_at).total_milliseconds
+        unless metrics.prefix_cache_builds == builds_before + 1 &&
+               metrics.prefix_cache_hits == hits_before
+          raise ArgumentError.new("resume prefix cache priming did not build exactly one native prefix cache")
+        end
+      end
+      trajectory = QwenImage21FlowMatch.denoise_until(
+        initial_target_latents, schedule, start_step_index, stop_step,
         step_observer: step_observer,
         step_latent_hash_observer: step_latent_hash_observer,
         step_latent_snapshot_observer: step_latent_snapshot_observer,
@@ -427,7 +528,11 @@ module ML::GGUF
         evaluations += 1
         result.output.last(target_tokens * config.output_dim)
       end
-      QwenImage21DenoisingResult.new(latents, schedule, evaluations)
+      QwenImage21DenoisingResult.new(
+        trajectory.latents, schedule, evaluations,
+        trajectory.next_step_index, trajectory.last_model_output,
+        resume_cache_prime_ms,
+      )
     end
 
     private def self.shape_tokens(shape : StaticArray(Int32, 3)) : Int32

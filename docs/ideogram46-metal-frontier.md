@@ -475,3 +475,31 @@ IDEOGRAM46_QUANTIZED_PROBE="$FP8_PROBE" IDEOGRAM46_QUANTIZED_SHARD="$FP8_QKV_SHA
 For NF4 use `--format nf4` and an environment with bitsandbytes 0.51.0. For full-block parity generate `spec/support/ideogram46_block_reference.py` outputs using the same snapshot named by `IDEOGRAM46_BLOCK_MODEL` and pass the generated directory as `IDEOGRAM46_BLOCK_PROBE` to the linked `spec/ideogram46_text_to_image_block_spec.cr` binary. Set `IDEOGRAM46_BENCHMARK_BLOCK=1` for three alternating-order block timing pairs.
 
 Re-run the model-backed guards after a checkpoint, kernel, reference library, compiler, or device change.
+
+## Native denoise checkpoint continuation (2026-12-13)
+
+The native Studio replay on M2 Max compared four 512×512 prompts with
+fixed seeds in uninterrupted and split 12-step runs. All four resumed
+PNGs, final latent arrays and conditioning bundles matched byte for byte.
+The replay logged original steps 1–6 and 7–12 and checked that Undo and
+Redo retrieved the exact saved PNGs.
+
+- Preview interface: set `COGNI_IMAGE_DENOISE_STOP_AFTER=6`. The VAE
+  reads `latents/latent.f32`, a clean estimate formed from the sixth model
+  velocity on a separate buffer. `latents/checkpoint.f32` stores the exact
+  post-Euler state after original schedule index 5; `checkpoint.json` binds its
+  shape, next schedule index, schedule fingerprint, prepared-conditioning hash
+  and payload checksum.
+- Resume interface: pass the absolute private saved latents directory
+  as `COGNI_IMAGE_DENOISE_RESUME_FROM` and use `--prepared-conditioning` with
+  the original conditioning. Resume accepts only the step-six, 12-step
+  checkpoint with matching geometry, schedule and conditioning. It executes
+  original schedule indices 6–11 and logs
+  `denoise_resume_completed_steps=6` after checkpoint admission.
+- Rejected: simultaneous stop and resume flags, other preview counts, changed
+  conditioning or geometry, malformed or non-private checkpoint files, and
+  state with a changed length, checksum or non-finite values.
+- Recheck after changes to weights, kernels, conditioning or schedule. Run
+  both arms from a fixed initial latent, compare the resumed final
+  `latent.f32` and PNG byte for byte, and confirm that the logs cover
+  steps 1–6 then 7–12.

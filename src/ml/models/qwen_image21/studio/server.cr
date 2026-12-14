@@ -89,6 +89,8 @@ module ML::QwenImage21::Studio
         json(context, @store.document(match[1]))
       elsif method == "POST" && (match = path.match(/\A\/api\/documents\/([^\/]+)\/edit\z/))
         edit_document(context, match[1])
+      elsif method == "POST" && (match = path.match(/\A\/api\/documents\/([^\/]+)\/resume\z/))
+        resume_document(context, match[1])
       elsif method == "POST" && (match = path.match(/\A\/api\/documents\/([^\/]+)\/segment\z/))
         segment_document(context, match[1])
       elsif method == "POST" && (match = path.match(/\A\/api\/documents\/([^\/]+)\/(undo|redo)\z/))
@@ -131,12 +133,30 @@ module ML::QwenImage21::Studio
       seed = optional_seed(fields)
       default_steps = model == NativeBackend::IDEOGRAM_MODEL ? 12 : 40
       steps = optional_int(fields, "steps", default_steps, 2, 100)
-      @backend.validate_generation!(model, width, height, steps)
+      preview_at_step = if fields.has_key?("preview_at_step")
+                          required_int(fields, "preview_at_step", Store::PREVIEW_STEP, Store::PREVIEW_STEP)
+                        end
+      if preview_at_step && steps != Store::PREVIEW_STEPS
+        raise ArgumentError.new("denoise preview requires a 12-step schedule")
+      end
+      @backend.validate_generation!(model, width, height, steps, preview_at_step: preview_at_step)
       token = @store.create_generation(model, prompt, width, height, seed, steps)
-      job_input = JobInput.new(token, prompt, seed, steps, width, height, nil, nil, nil, "full")
+      job_input = JobInput.new(token, prompt, seed, steps, width, height, nil, nil, nil, "full",
+        preview_at_step: preview_at_step)
       schedule_job(job_input)
       context.response.status_code = 202
       json(context, @store.document(token.document_id))
+    end
+
+    private def resume_document(context : HTTP::Server::Context, document_id : String) : Nil
+      fields = json_body(context).as_h
+      revision = required_string(fields, "revision")
+      source = @store.start_resume(document_id, revision)
+      input = JobInput.new(source.token, source.prompt, source.seed, Store::PREVIEW_STEPS, source.width,
+        source.height, nil, nil, nil, "full", checkpoint_dir: source.checkpoint_dir)
+      schedule_job(input)
+      context.response.status_code = 202
+      json(context, @store.document(document_id))
     end
 
     private def edit_document(context : HTTP::Server::Context, document_id : String) : Nil
@@ -240,12 +260,13 @@ module ML::QwenImage21::Studio
         raise Store::BusyError.new("studio server is closing") if @closed
         spawn do
           begin
-            @store.update_job_stage(token, "conditioning", steps: input.steps)
+            stage = input.checkpoint_dir ? "loading denoise checkpoint" : "conditioning"
+            @store.update_job_stage(token, stage, steps: input.steps)
             output = @backend.run(input, output_dir) do |stage, step|
               @store.update_job_stage(token, stage, step: step, steps: input.steps)
             end
             @store.update_job_stage(token, "saving immutable image snapshot", steps: input.steps)
-            @store.finish_job(token, output.path, output.width, output.height)
+            @store.finish_job(token, output.path, output.width, output.height, output.checkpoint_dir)
           rescue ex
             begin
               @store.fail_job(token, ex.message || "native image job failed")

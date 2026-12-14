@@ -97,6 +97,92 @@ private class QwenImage21RecordingLayerStack
   end
 end
 
+private class QwenImage21ResumePrimeBackend
+  include ML::GGUF::ComputeBackend
+  include ML::GGUF::QwenImage21ResidentInputProjectionBackend
+
+  @reference = ML::GGUF::F32Backend.new
+
+  def resident_input? : Bool
+    true
+  end
+
+  def matmul(x : Array(Float32), rows : Int32, qw : ML::GGUF::QuantWeight,
+             bias : Array(Float32)) : Array(Float32)
+    @reference.matmul(x, rows, qw, bias)
+  end
+
+  def layer_norm!(x : Array(Float32), n_pos : Int32, dim : Int32,
+                  w : Array(Float32), b : Array(Float32)) : Nil
+    @reference.layer_norm!(x, n_pos, dim, w, b)
+  end
+
+  def softmax_row!(scores : Array(Float32), offset : Int32, len : Int32) : Nil
+    @reference.softmax_row!(scores, offset, len)
+  end
+
+  def gelu(x : Float32) : Float32
+    @reference.gelu(x)
+  end
+
+  def dot(a : Array(Float32), a_off : Int32, b : Array(Float32),
+          b_off : Int32, len : Int32) : Float32
+    @reference.dot(a, a_off, b, b_off, len)
+  end
+end
+
+private class QwenImage21ResumePrimeStack
+  include ML::GGUF::QwenImage21LayerStackBackend
+  include ML::GGUF::QwenImage21ResidentInputStackBackend
+  include ML::GGUF::QwenImage21PrefixCacheMetrics
+
+  getter prefix_cache_builds : Int32 = 0
+  getter prefix_cache_hits : Int32 = 0
+
+  def initialize(@record_cache : Bool = true)
+  end
+
+  def forward_layers(
+    hidden : Array(Float32), token_count : Int32,
+    modulation : Array(Float32),
+    positions : Array(StaticArray(Int32, 3)),
+    image_ids : Array(Int32),
+    layers : Array(ML::GGUF::QwenImage21BlockWeights),
+    config : ML::GGUF::QwenImage21BlockConfig,
+    key_valid : Array(Bool)?, target_start : Int32?,
+  ) : Array(Float32)
+    raise "unexpected non-resident transformer route"
+  end
+
+  def forward_resident_input(
+    image_input : Array(Float32), projected_text : Array(Float32),
+    time_input : Array(Float32), img_mask : Array(Bool),
+    layout : ML::GGUF::QwenImage21TokenLayout,
+    weights : ML::GGUF::QwenImage21TransformerWeights,
+    config : ML::GGUF::QwenImage21TransformerConfig,
+  ) : Array(Float32)?
+    nil
+  end
+
+  def forward_resident_cached_input(
+    image_input : Array(Float32), encoder_hidden : Array(Float32),
+    projected_text : Array(Float32), time_input : Array(Float32),
+    img_mask : Array(Bool), layout : ML::GGUF::QwenImage21TokenLayout,
+    weights : ML::GGUF::QwenImage21TransformerWeights,
+    config : ML::GGUF::QwenImage21TransformerConfig, prefix_tokens : Int32,
+  ) : Array(Float32)?
+    if @record_cache
+      if @prefix_cache_builds == 0
+        @prefix_cache_builds += 1
+      else
+        @prefix_cache_hits += 1
+      end
+    end
+    target_tokens = layout.target_token_mask.count { |is_target| is_target }
+    Array(Float32).new(target_tokens * config.output_dim, 0.0_f32)
+  end
+end
+
 describe ML::GGUF::QwenImage21TransformerCPU do
   it "builds exact block boundaries, centered positions, and padding validity" do
     layout = ML::GGUF::QwenImage21TransformerCPU.build_layout(
@@ -253,5 +339,76 @@ describe ML::GGUF::QwenImage21TransformerCPU do
     stack.calls.should eq(2)
     stack.layers_seen.should eq(fixture[:weights].layers.size)
     stack.target_starts.should eq([7, 7])
+  end
+end
+
+describe ML::GGUF::QwenImage21LatentDenoiser do
+  it "primes a resumed prefix once, discards that velocity, and keeps the scheduler index" do
+    fixture = qwen_image21_transformer_fixture
+    stack = QwenImage21ResumePrimeStack.new
+    result = ML::GGUF::QwenImage21LatentDenoiser.run(
+      Array(Float32).new(16, 0.25_f32),
+      Array(Float32).new(16, -0.125_f32),
+      fixture[:encoder_hidden],
+      fixture[:img_shapes],
+      fixture[:img_mask].first(4),
+      fixture[:weights],
+      fixture[:config],
+      2,
+      encoder_hidden_states_mask: fixture[:encoder_valid],
+      backend: QwenImage21ResumePrimeBackend.new,
+      layer_stack_backend: stack,
+      start_step_index: 1,
+      stop_after_step: 2,
+      prime_prefix_cache_on_resume: true,
+    )
+
+    result.transformer_evaluations.should eq(1)
+    result.next_step_index.should eq(2)
+    result.resume_cache_prime_ms.should_not be_nil
+    stack.prefix_cache_builds.should eq(1)
+    stack.prefix_cache_hits.should eq(1)
+    result.latents.should eq(Array(Float32).new(16, 0.25_f32))
+  end
+
+  it "fails closed when resumed cache priming cannot build a measurable native cache" do
+    fixture = qwen_image21_transformer_fixture
+
+    expect_raises(ArgumentError, "prefix cache priming requires resident input projection") do
+      ML::GGUF::QwenImage21LatentDenoiser.run(
+        Array(Float32).new(16, 0.25_f32),
+        Array(Float32).new(16, -0.125_f32),
+        fixture[:encoder_hidden],
+        fixture[:img_shapes],
+        fixture[:img_mask].first(4),
+        fixture[:weights],
+        fixture[:config],
+        2,
+        encoder_hidden_states_mask: fixture[:encoder_valid],
+        layer_stack_backend: QwenImage21ResumePrimeStack.new,
+        start_step_index: 1,
+        stop_after_step: 2,
+        prime_prefix_cache_on_resume: true,
+      )
+    end
+
+    expect_raises(ArgumentError, "resume prefix cache priming did not build exactly one native prefix cache") do
+      ML::GGUF::QwenImage21LatentDenoiser.run(
+        Array(Float32).new(16, 0.25_f32),
+        Array(Float32).new(16, -0.125_f32),
+        fixture[:encoder_hidden],
+        fixture[:img_shapes],
+        fixture[:img_mask].first(4),
+        fixture[:weights],
+        fixture[:config],
+        2,
+        encoder_hidden_states_mask: fixture[:encoder_valid],
+        backend: QwenImage21ResumePrimeBackend.new,
+        layer_stack_backend: QwenImage21ResumePrimeStack.new(record_cache: false),
+        start_step_index: 1,
+        stop_after_step: 2,
+        prime_prefix_cache_on_resume: true,
+      )
+    end
   end
 end
