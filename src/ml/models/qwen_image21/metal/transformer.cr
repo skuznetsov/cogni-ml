@@ -1444,6 +1444,9 @@ module ML::GGUF
                             QwenImage21MetalAttentionPolicy.dense_suffix?(layout_a.image_ids, layout_a.key_valid, prefix_a)
         dense_attention_b = ENV["QWEN_IMAGE21_ATTENTION_DENSE_SUFFIX"]? == "1" &&
                             QwenImage21MetalAttentionPolicy.dense_suffix?(layout_b.image_ids, layout_b.key_valid, prefix_b)
+        # The two attention dispatches have the same query count, so the
+        # command budget uses the sum of their key counts.
+        layer_batches = layer_batch_recorder(nil, active_a, tokens_a + tokens_b)
 
         buffers = [] of ML::MetalBuffer
         output = nil.as(ML::MetalBuffer?)
@@ -1621,6 +1624,12 @@ module ML::GGUF
             end
             encode_residual_gate_add(encoder, state, gate2, mlp, next_hidden, active_count)
             current_hidden, next_hidden = next_hidden, current_hidden
+            if batch = layer_batches
+              next_layer = layer_index + 1
+              if next_layer < layers.size && next_layer % LONG_CONTEXT_LAYERS_PER_COMMAND == 0
+                command, encoder = batch.rotate(command, encoder, "layer_batch")
+              end
+            end
           end
 
           encode_final_layernorm_scale(
@@ -1632,14 +1641,18 @@ module ML::GGUF
             raise ArgumentError.new("no resident Metal route for paired final projection")
           end
 
-          encoder.end_encoding
-          command.commit
-          command.wait
+          if recorder = layer_batches
+            recorder.finish(command, encoder, "final_head")
+          else
+            encoder.end_encoding
+            command.commit
+            command.wait
+          end
 
           output_buffer = output.not_nil!
           buffers.delete(output_buffer)
           stats = QwenImage21MetalBlockStats.new(
-            1, layers.size * 6 + 6, 0, 0, paired_active, paired_active,
+            layer_batches.try(&.command_buffers) || 1, layers.size * 6 + 6, 0, 0, paired_active, paired_active,
           )
           QwenImage21MetalProjectedResult.new([] of Float32, stats, output_buffer)
         ensure
