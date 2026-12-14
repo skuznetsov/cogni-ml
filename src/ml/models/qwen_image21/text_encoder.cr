@@ -10,8 +10,10 @@ module ML::QwenImage21
   # The text-only Qwen-Image 2.1 path consumes all 36 Qwen3-VL decoder blocks
   # and keeps the final block output before the model's final RMSNorm.
   class TextEncoder
-    HIDDEN_SIZE = ML::GGUF::Qwen3VLTextWeights::HIDDEN_SIZE
-    MAX_TOKENS  = 1024
+    HIDDEN_SIZE          = ML::GGUF::Qwen3VLTextWeights::HIDDEN_SIZE
+    MAX_TOKENS           = 1024
+    MAX_REFERENCE_DONORS =    2
+    MAX_EDIT_IMAGES      = MAX_REFERENCE_DONORS + 1
 
     MODEL_REPO         = "Qwen/Qwen-Image-2.1"
     MODEL_REVISION     = ML::GGUF::Qwen3VLTextWeights::EXPECTED_MODEL_REVISION
@@ -250,17 +252,30 @@ module ML::QwenImage21
       EditConditioning.new(retained, hidden_mask, image_mask, retained_count.to_i32)
     end
 
-    # Encode the existing edit image followed by one donor reference in the
-    # order required by Qwen-Image 2.1. The original one-image method remains
-    # independent so requests without a donor retain their existing path.
+    # Keep the existing single-donor entry point for callers that already use it.
     def encode_edit_with_donor(prompt : String,
                                base_rgba : Bytes, base_width : Int32, base_height : Int32,
                                donor_rgba : Bytes, donor_width : Int32, donor_height : Int32,
                                *, progress : Bool = false) : EditConditioning
+      encode_edit_with_donors(
+        prompt, base_rgba, base_width, base_height,
+        [{donor_rgba, donor_width, donor_height}], progress: progress)
+    end
+
+    # Encode the base edit image followed by up to two ordered donor references.
+    def encode_edit_with_donors(prompt : String,
+                                base_rgba : Bytes, base_width : Int32, base_height : Int32,
+                                donors : Array(Tuple(Bytes, Int32, Int32)),
+                                *, progress : Bool = false) : EditConditioning
       raise ArgumentError.new("Qwen-Image 2.1 text encoder is closed") if @closed
+      unless donors.size.in?(1..MAX_REFERENCE_DONORS)
+        raise ArgumentError.new("Qwen-Image 2.1 edit supports one or two donor references")
+      end
       base_pixels = ML::GGUF::Qwen3VLVision.prepare_rgba(base_rgba, base_width, base_height)
-      donor_pixels = ML::GGUF::Qwen3VLVision.prepare_rgba(donor_rgba, donor_width, donor_height)
-      images = [base_pixels, donor_pixels]
+      donor_pixels = donors.map do |rgba, width, height|
+        ML::GGUF::Qwen3VLVision.prepare_rgba(rgba, width, height)
+      end
+      images = [base_pixels] + donor_pixels
       grids = images.map { |pixels| {pixels.grid_height, pixels.grid_width} }
       input = self.class.prepare_multi_image_edit_prompt(prompt, @tokenizer, grids)
 
@@ -298,7 +313,7 @@ module ML::QwenImage21
         end
       end
       unless image_index == images.size && image_slot == 0
-        raise "Qwen-Image 2.1 edit template did not consume both ordered image blocks"
+        raise "Qwen-Image 2.1 edit template did not consume all ordered image blocks"
       end
 
       attention_mask = Array(Bool).new(input.raw_token_ids.size, true)
@@ -321,7 +336,7 @@ module ML::QwenImage21
         )
         if progress
           elapsed_ms = (Time.instant - layer_started).total_milliseconds.round(3)
-          puts "text_layer index=#{layer} elapsed_ms=#{elapsed_ms} tokens=#{input.raw_token_ids.size} image_blocks=2"
+          puts "text_layer index=#{layer} elapsed_ms=#{elapsed_ms} tokens=#{input.raw_token_ids.size} image_blocks=#{images.size}"
         end
       end
 
@@ -346,7 +361,9 @@ module ML::QwenImage21
       tokenizer : ML::GGUF::Qwen35Tokenizer,
       grids : Array(Tuple(Int32, Int32)),
     ) : MultiImageEditPrompt
-      raise ArgumentError.new("multi-image edit requires at least two images") if grids.size < 2
+      unless grids.size.in?(2..MAX_EDIT_IMAGES)
+        raise ArgumentError.new("multi-image edit requires two or three condition images")
+      end
       image_slots = grids.map do |grid_height, grid_width|
         unless grid_height > 0 && grid_width > 0 && grid_height.even? && grid_width.even?
           raise ArgumentError.new("Qwen-Image 2.1 condition image grids must have positive even sides")

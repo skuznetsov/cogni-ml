@@ -162,19 +162,22 @@ a 512×512 draft with Ideogram, choose Qwen, paint the part to refine and
 apply an instruction. The active frame is image 1 and supplies the pixels
 that the mask preserves.
 
-Use **Add reference image** beside the edit prompt to attach image 2.
-For Qwen, try `Replace the sweater on the person in <image1> with the
-sweater shown in <image2>.` For Ideogram, refer to `image 1` and `image 2`
-in the same instruction.
-The browser fits the donor PNG, JPEG, or WebP into a 512×512 PNG without
-stretching it and displays the image passed to the model. The image is
-kept in the current tab across edits and model switches. Remove it to
-go back to editing with the canvas alone.
+Use **Add reference image** beside the edit prompt to attach up to two
+images to the active frame. For Qwen, try `Give the person in <image1>
+the face from <image2> and the jacket from <image3>.` For Ideogram,
+refer to `image 1`, `image 2`, and `image 3`. Paint the face and clothing
+in the edit mask. Pixels outside the mask come from the active frame.
 
-The edit endpoint accepts optional `reference_image`, a base64-encoded
-512×512, 8-bit RGB or RGBA PNG up to 2 MiB. It is read from a private
-temporary job directory and cleared with the job. Studio accepts one
-donor in addition to the active frame. The upstream
+The browser fits each PNG, JPEG, or WebP into a 512×512 PNG and displays
+the normalized input. References stay in order in the current tab
+across edits and model switches. Replacing a reference retains its
+number. Removing a reference renumbers the ones after it.
+
+The edit endpoint accepts optional `reference_images`, an ordered array
+of up to two base64-encoded 512×512, 8-bit RGB or RGBA PNGs up to 2 MiB each.
+Existing clients can still pass the single `reference_image` field.
+Files are stored in a private temporary directory and removed with the
+job. The upstream
 [Qwen model card](https://huggingface.co/Qwen/Qwen-Image-2.1) advertises
 up to ten input images. The upstream
 [Ideogram Dev pipeline](https://github.com/ideogram-oss/ideogram4.6/blob/main/docs/inference.md)

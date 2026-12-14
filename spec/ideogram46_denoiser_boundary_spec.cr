@@ -105,6 +105,26 @@ describe "Ideogram 4.6 denoiser sequence layout" do
     layout.image_indicator_row(515).should eq(1)
   end
 
+  it "keeps three 16x16 references ordered with non-overlapping upstream RoPE grids" do
+    layout = ML::Ideogram46::Metal::DenoiserBoundary::TokenLayout.new(3, 768, 4)
+
+    layout.reference_start.should eq(3)
+    layout.output_start.should eq(771)
+    layout.total_tokens.should eq(775)
+
+    positions = layout.position_ids(2)
+    positions[9, 3].should eq([3, 3, 3])
+    positions[774, 3].should eq([3, 18, 18])
+    positions[777, 3].should eq([20, 20, 20])
+    positions[1545, 3].should eq([37, 37, 37])
+    positions[2310, 3].should eq([37, 52, 52])
+    positions[2313, 3].should eq([65_536, 65_536, 65_536])
+    layout.reference_indicator_row(258).should eq(1)
+    layout.reference_indicator_row(514).should eq(1)
+    layout.reference_indicator_row(770).should eq(1)
+    layout.image_indicator_row(771).should eq(1)
+  end
+
   it "preserves the no-reference text/output positions and roles" do
     layout = ML::Ideogram46::Metal::DenoiserBoundary::TokenLayout.new(2, 0, 4)
     positions = layout.position_ids(2)
@@ -122,11 +142,21 @@ describe "Ideogram 4.6 denoiser sequence layout" do
       ML::Ideogram46::Metal::DenoiserBoundary::TokenLayout.new(3, 255, 4)
     end
     expect_raises(ArgumentError) do
-      ML::Ideogram46::Metal::DenoiserBoundary::TokenLayout.new(3, 768, 4)
+      ML::Ideogram46::Metal::DenoiserBoundary::TokenLayout.new(3, 1_024, 4)
     end
     layout = ML::Ideogram46::Metal::DenoiserBoundary::TokenLayout.new(3, 256, 4)
     expect_raises(ArgumentError) { layout.position_ids(0) }
     expect_raises(ArgumentError) { layout.position_ids(3) }
+  end
+
+  it "accepts at most three complete reference feature grids" do
+    boundary = ML::Ideogram46::Metal::DenoiserBoundary
+
+    boundary.reference_tokens_from_rows(256_i64).should eq(256)
+    boundary.reference_tokens_from_rows(512_i64).should eq(512)
+    boundary.reference_tokens_from_rows(768_i64).should eq(768)
+    expect_raises(ArgumentError) { boundary.reference_tokens_from_rows(255_i64) }
+    expect_raises(ArgumentError) { boundary.reference_tokens_from_rows(1_024_i64) }
   end
 end
 

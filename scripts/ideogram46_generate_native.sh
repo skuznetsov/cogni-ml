@@ -4,7 +4,7 @@ set -euo pipefail
 
 usage() {
   echo "Usage: $0 BF16_MODEL PACKED_MODEL OUTPUT_DIR 512 512 SEED PROMPT [12]"
-  echo "       $0 --edit --mask MASK.png [--edit-reference-image DONOR.png] [--context-window auto|X,Y,512,512] BF16_MODEL PACKED_MODEL SOURCE.png OUTPUT_DIR SEED INSTRUCTION [12]"
+  echo "       $0 --edit --mask MASK.png [--edit-reference-image DONOR_1.png [--edit-reference-image DONOR_2.png]] [--context-window auto|X,Y,512,512] BF16_MODEL PACKED_MODEL SOURCE.png OUTPUT_DIR SEED INSTRUCTION [12]"
 }
 if [[ $# == 1 && $1 == --help ]]; then
   usage
@@ -38,7 +38,8 @@ if [[ -n $resume_from ]]; then
 fi
 
 mask=
-reference_image=
+reference_images=()
+reference_count=0
 window=full
 if [[ ${1-} == --edit ]]; then
   if [[ ${2-} != --mask || ! -f ${3-} ]]; then
@@ -62,18 +63,19 @@ if [[ ${1-} == --edit ]]; then
           echo "Expected a local prepared PNG after --edit-reference-image." >&2
           exit 2
         fi
-        if [[ -n $reference_image ]]; then
-          echo "Native Ideogram accepts one optional donor image." >&2
+        if (( reference_count >= 2 )); then
+          echo "Native Ideogram accepts at most two ordered donor images." >&2
           exit 2
         fi
-        reference_image=$2
+        reference_images+=("$2")
+        reference_count=$((reference_count + 1))
         shift 2
         ;;
     esac
   done
 fi
 
-if [[ $prepared == 1 && -n $reference_image ]]; then
+if [[ $prepared == 1 && $reference_count -gt 0 ]]; then
   echo "--edit-reference-image cannot be combined with --prepared-conditioning; prepare the donor into the saved conditioning first." >&2
   exit 2
 fi
@@ -131,8 +133,10 @@ prepare_args=("$bf16_model" "$output/conditioning" "$width" "$height" "$seed" "$
 decode_args=("$bf16_model" "$output/latents/latent.f32" "$output/image.png")
 if [[ -n $mask ]]; then
   prepare_args+=(--edit "$source_image" "$mask" "$window")
-  if [[ -n $reference_image ]]; then
-    prepare_args+=(--edit-reference-image "$reference_image")
+  if (( reference_count > 0 )); then
+    for reference_image in "${reference_images[@]}"; do
+      prepare_args+=(--edit-reference-image "$reference_image")
+    done
   fi
   decode_args+=(--edit-mask "$output/conditioning")
 fi

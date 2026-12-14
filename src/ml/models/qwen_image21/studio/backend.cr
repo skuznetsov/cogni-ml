@@ -19,7 +19,7 @@ module ML::QwenImage21::Studio
     window : String,
     preview_at_step : Int32? = nil,
     checkpoint_dir : String? = nil,
-    reference_path : String? = nil
+    reference_paths : Array(String)? = nil
 
   record JobOutput, path : String, width : Int32, height : Int32, checkpoint_dir : String?
 
@@ -29,6 +29,7 @@ module ML::QwenImage21::Studio
     QWEN_MODEL                = "qwen-image21"
     IDEOGRAM_MODEL            = "ideogram46"
     EDIT_REFERENCE_SIZE       = 512
+    MAX_EDIT_REFERENCES       =   2
     DEFAULT_IDEOGRAM_LAUNCHER = File.expand_path("../../../../../scripts/ideogram46_generate_native.sh", __DIR__)
     DEFAULT_QWEN_LAUNCHER     = File.expand_path("../../../../../scripts/qwen_image21_generate_native.sh", __DIR__)
 
@@ -86,6 +87,7 @@ module ML::QwenImage21::Studio
             "can_preview"         => qwen_generate && qwen_euler?,
             "can_edit"            => qwen_edit,
             "edit_reference_size" => qwen_edit ? EDIT_REFERENCE_SIZE : nil,
+            "max_edit_references" => qwen_edit ? MAX_EDIT_REFERENCES : nil,
             "steps_min"           => 2,
             "steps_max"           => 100,
             "dimension_multiple"  => 32,
@@ -101,6 +103,7 @@ module ML::QwenImage21::Studio
             "can_preview"         => ideogram_available,
             "can_edit"            => ideogram_edit,
             "edit_reference_size" => ideogram_edit ? EDIT_REFERENCE_SIZE : nil,
+            "max_edit_references" => ideogram_edit ? MAX_EDIT_REFERENCES : nil,
             "fixed_width"         => 512,
             "fixed_height"        => 512,
             "fixed_steps"         => 12,
@@ -482,11 +485,13 @@ module ML::QwenImage21::Studio
         @ideogram_packed,
         input.source_path,
         input.mask_path,
-        input.reference_path,
         output_dir,
         log_path,
-      ].compact.uniq.sort_by { |path| -path.bytesize }
-      paths.each { |path| tail = tail.gsub(path, "[local path]") unless path.empty? }
+      ].compact
+      paths.concat(input.reference_paths.not_nil!) if input.reference_paths
+      paths.uniq.sort_by { |path| -path.bytesize }.each do |path|
+        tail = tail.gsub(path, "[local path]") unless path.empty?
+      end
       tail = tail.gsub(/(?:\/[A-Za-z0-9._-]+){2,}/, "[local path]")
       tail.gsub(/\e\[[0-9;]*[A-Za-z]/, "").chars.select do |character|
         character == '\n' || character == '\r' || character == '\t' || !character.control?
@@ -496,7 +501,7 @@ module ML::QwenImage21::Studio
     private def qwen_args(input : JobInput, output_dir : String) : Array(String)
       if input.token.operation == "edit"
         args = ["--edit", "--mask", input.mask_path.not_nil!]
-        if reference = input.reference_path
+        input.reference_paths.try &.each do |reference|
           args.concat(["--edit-reference-image", reference])
         end
         unless input.window == "full"
@@ -528,7 +533,7 @@ module ML::QwenImage21::Studio
     private def ideogram_args(input : JobInput, output_dir : String) : Array(String)
       if input.token.operation == "edit"
         args = ["--edit", "--mask", input.mask_path.not_nil!]
-        if reference = input.reference_path
+        input.reference_paths.try &.each do |reference|
           args.concat(["--edit-reference-image", reference])
         end
         unless input.window == "full"

@@ -123,6 +123,58 @@ describe ML::GGUF::QwenImage21ConditioningBundle do
     end
   end
 
+  it "round-trips two ordered donors as schema v4 while retaining separate latent blocks" do
+    output_dir = File.join(Dir.tempdir, "qwen-image21-conditioning-v4-#{Process.pid}-#{Random.rand(1_000_000_000)}")
+    reference_shapes = [StaticArray[1, 2, 4], StaticArray[1, 2, 2], StaticArray[1, 4, 2]]
+    target = Array(Float32).new(4 * 64, 0.25_f32)
+    base_latents = Array(Float32).new(8 * 64, -4.0_f32)
+    first_donor = Array(Float32).new(4 * 64, -5.0_f32)
+    second_donor = Array(Float32).new(8 * 64, -6.0_f32)
+    references = base_latents + first_donor + second_donor
+    begin
+      manifest_path = ML::QwenImage21::NativeConditioning.write_bundle(
+        output_dir, "keep composition and use both ordered donors", 32, 32,
+        11_i64, 8, Array(Float32).new(8 * 4096, 0.0_f32), target,
+        "float32", "native-pcg32-box-muller",
+        valid_mask: Array(Bool).new(8, true),
+        image_mask: [true, true, false, true, false, true, true, false],
+        reference_latents: references,
+        reference_shapes: reference_shapes,
+      )
+      bundle = ML::GGUF::QwenImage21ConditioningBundle.load(manifest_path)
+
+      JSON.parse(File.read(manifest_path))["schema_version"].as_i.should eq(4)
+      bundle.img_shapes.should eq([
+        StaticArray[1, 2, 4], StaticArray[1, 2, 2], StaticArray[1, 4, 2], StaticArray[1, 2, 2],
+      ])
+      bundle.encoder_img_mask.should eq([true, true, false, true, false, true, true, false])
+      bundle.initial_target_latents.should eq(target)
+      bundle.reference_latents.size.should eq(20 * 64)
+      bundle.reference_latents[0].should eq(-4.0_f32)
+      bundle.reference_latents[8 * 64].should eq(-5.0_f32)
+      bundle.reference_latents[12 * 64].should eq(-6.0_f32)
+    ensure
+      if Dir.exists?(output_dir)
+        Dir.each_child(output_dir) { |path| File.delete(File.join(output_dir, path)) }
+        Dir.delete(output_dir)
+      end
+    end
+  end
+
+  it "rejects more than three condition reference shapes when writing a bundle" do
+    reference_shapes = Array(StaticArray(Int32, 3)).new(4, StaticArray[1, 2, 2])
+    expect_raises(ArgumentError, /at most three valid reference image shapes/) do
+      ML::QwenImage21::NativeConditioning.write_bundle(
+        File.join(Dir.tempdir, "qwen-image21-conditioning-too-many-#{Process.pid}"),
+        "too many images", 32, 32, 1_i64, 1, Array(Float32).new(4096, 0.0_f32),
+        Array(Float32).new(4 * 64, 0.0_f32), "float32", "test",
+        image_mask: Array(Bool).new(1, true),
+        reference_latents: Array(Float32).new(16 * 64, 0.0_f32),
+        reference_shapes: reference_shapes,
+      )
+    end
+  end
+
   it "rejects a reference grid without four latent tokens per placeholder" do
     manifest, payload = qwen_image21_test_conditioning(edit: true, image_mask: Bytes[0, 1])
     expect_raises(ArgumentError, /placeholder count/) do

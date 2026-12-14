@@ -97,16 +97,16 @@ module ML::QwenImage21::NativeConditioning
                              raise ArgumentError.new("reference shapes require reference latents") if reference_shapes
                              [] of StaticArray(Int32, 3)
                            end
-    valid_reference_count = reference_latents ? reference_shape_list.size.in?(1..2) : reference_shape_list.empty?
+    valid_reference_count = reference_latents ? reference_shape_list.size.in?(1..3) : reference_shape_list.empty?
     unless valid_reference_count && reference_shape_list.all? do |shape|
              max_latent_side = Bundle::MAX_IMAGE_SIDE // VAE_SCALE_FACTOR
              shape[0] == 1 && shape[1].in?(2..max_latent_side) && shape[2].in?(2..max_latent_side) &&
              shape[1].even? && shape[2].even?
            end
-      raise ArgumentError.new("native conditioning supports at most two valid reference image shapes")
+      raise ArgumentError.new("native conditioning supports at most three valid reference image shapes")
     end
     reference_tokens = reference_shape_list.sum { |shape| shape[1] * shape[2] }
-    version = reference_shape_list.size == 2 ? 3 : (reference_shape_list.empty? ? 1 : 2)
+    version = reference_shape_list.size + 1
     unless rows.in?(1..Bundle::MAX_ENCODER_ROWS) && hidden.size == rows * Bundle::CONTEXT_DIM &&
            valid_mask.size == rows && image_mask.size == rows
       raise ArgumentError.new("native text encoder output shape mismatch")

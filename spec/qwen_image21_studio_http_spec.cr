@@ -53,8 +53,14 @@ private class QwenImage21StudioHTTPServer
           exit 0
         fi
         if [ "${1:-}" = "--edit" ]; then
-          if [ "${4:-}" = "--edit-reference-image" ]; then
+          if [ -f "$QWEN_STUDIO_SMOKE_PNG.reference" ]; then
+            test "$4" = "--edit-reference-image"
             cmp "$5" "$QWEN_STUDIO_SMOKE_PNG.reference"
+            if [ -f "$QWEN_STUDIO_SMOKE_PNG.reference-next" ]; then
+              test "$6" = "--edit-reference-image"
+              cmp "$7" "$QWEN_STUDIO_SMOKE_PNG.reference-next"
+              shift 2
+            fi
             test "$6" = "--context-window"
             test "$7" = "auto"
             shift 4
@@ -347,6 +353,45 @@ describe ML::QwenImage21::Studio::App do
     result["job"]["status"].as_s.should eq("succeeded")
     result["revision"].as_s.should_not eq(revision)
     Dir.children(tmp).should be_empty
+  ensure
+    server.try(&.close)
+  end
+
+  it "forwards two donors in prompt order and rejects an invalid second donor without starting a job" do
+    server = QwenImage21StudioHTTPServer.new(ideogram_edit: true)
+    source = server.upload_edit_fixture
+    document = "/api/documents/#{source["id"].as_s}"
+    revision = source["revision"].as_s
+    fixture = ENV["QWEN_STUDIO_SMOKE_PNG"]
+    donors = [".reference", ".reference-next"].map_with_index do |suffix, index|
+      path = fixture + suffix
+      ML::PNG.write(path, Array(UInt8).new(512 * 512 * 4, (150 + index).to_u8), 512, 512, alpha: true)
+      Base64.strict_encode(File.read(path))
+    end
+    request = {
+      revision: revision,
+      model:    "ideogram46",
+      prompt:   "Use the face from image 2 and the jacket from image 3",
+      steps:    12,
+      window:   "auto",
+      mask:     server.encoded_edit_mask,
+    }
+    [
+      request.merge(reference_images: [donors[0], "aW52YWxpZCBQTkc="]).to_json,
+      request.merge(reference_images: donors + [donors[0]]).to_json,
+      request.merge(reference_images: donors, reference_image: donors[0]).to_json,
+    ].each do |body|
+      server.request("POST", "#{document}/edit", body).status_code.should eq(400)
+      Dir.children(File.join(server.root, "data", "tmp")).should be_empty
+      JSON.parse(server.request("GET", document).body)["revision"].as_s.should eq(revision)
+      JSON.parse(server.request("GET", "/api/status").body)["active_job"].as_bool.should be_false
+    end
+    response = server.request("POST", "#{document}/edit", request.merge(reference_images: donors).to_json)
+    response.status_code.should eq(202)
+    result = server.wait_for_job(source["id"].as_s)
+    result["job"]["status"].as_s.should eq("succeeded")
+    result["revision"].as_s.should_not eq(revision)
+    Dir.children(File.join(server.root, "data", "tmp")).should be_empty
   ensure
     server.try(&.close)
   end

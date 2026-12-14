@@ -11,7 +11,7 @@ require "./sam3_backend"
 module ML::QwenImage21::Studio
   class App
     JSON_LIMIT      = 128 * 1024
-    EDIT_JSON_LIMIT = 31 * 1024 * 1024
+    EDIT_JSON_LIMIT = 34 * 1024 * 1024
     IMAGE_LIMIT     = 20 * 1024 * 1024
     REFERENCE_LIMIT = 2 * 1024 * 1024
     PROMPT_LIMIT    = 8 * 1024
@@ -188,9 +188,9 @@ module ML::QwenImage21::Studio
       Dir.mkdir(job_dir, 0o700)
       mask_path = File.join(job_dir, "mask.png")
       File.write(mask_path, mask_bytes)
-      reference_path = if reference = optional_string(fields, "reference_image")
-                         save_edit_reference(reference, job_dir)
-                       end
+      reference_paths = edit_references(fields).map_with_index do |reference, index|
+        save_edit_reference(reference, File.join(job_dir, "reference-#{index + 2}.png"))
+      end
 
       source = ML::PNG.read_rgba(source_path, max_side: 4096)
       mask = ML::PNG.read_gray8(mask_path, max_side: 4096)
@@ -213,7 +213,7 @@ module ML::QwenImage21::Studio
 
       token = @store.start_edit(document_id, revision, model, prompt, seed, steps, window)
       job_input = JobInput.new(token, prompt, seed, steps, nil, nil, source_path, mask_path, matte, window,
-        reference_path: reference_path)
+        reference_paths: reference_paths)
       schedule_job(job_input, job_dir)
       context.response.status_code = 202
       json(context, @store.document(document_id))
@@ -222,12 +222,23 @@ module ML::QwenImage21::Studio
       raise ex
     end
 
-    private def save_edit_reference(encoded : String, job_dir : String) : String
+    private def edit_references(fields : Hash(String, JSON::Any)) : Array(String)
+      single = optional_string(fields, "reference_image")
+      if references = fields["reference_images"]?
+        raise ArgumentError.new("use either reference_images or reference_image") if single
+        images = references.as_a? || raise ArgumentError.new("reference_images must be an array of strings")
+        limit = NativeBackend::MAX_EDIT_REFERENCES
+        raise ArgumentError.new("reference_images accepts up to #{limit} donors") if images.size > limit
+        return images.map { |image| image.as_s? || raise ArgumentError.new("reference_images must be an array of strings") }
+      end
+      single ? [single] : [] of String
+    end
+
+    private def save_edit_reference(encoded : String, path : String) : String
       encoded_limit = ((REFERENCE_LIMIT + 2) // 3) * 4
       raise ArgumentError.new("reference PNG exceeds 2 MiB") if encoded.bytesize > encoded_limit
       bytes = Base64.decode(encoded)
       raise ArgumentError.new("reference PNG is empty or exceeds 2 MiB") if bytes.empty? || bytes.size > REFERENCE_LIMIT
-      path = File.join(job_dir, "reference.png")
       File.write(path, bytes, perm: 0o600)
       size = NativeBackend::EDIT_REFERENCE_SIZE
       raster = ML::PNG.read_rgba(path, max_side: size)

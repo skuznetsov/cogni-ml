@@ -41333,3 +41333,31 @@ Refresh after source/toolchain/device/model/workload changes.
 - See `generation-quality/edit-reference/{results.json,timings.csv,comparison.png,qwen-prompt-results.json}`.
   Recheck donor causality, color transfer, and byte parity after changes
   to input geometry, conditioning, masks, model weights, or Metal routes.
+
+## Studio masked edits with two ordered donors (2026-12-14)
+
+- Studio conditions both native editors on the active edit window followed
+  by up to two ordered 512×512 donors. The API still accepts the legacy
+  single donor field. The browser keeps donor slots across model switches.
+- Qwen bundle schema v4 contains three condition grids before the target.
+  The 512×512 replay has three 256-slot vision runs and three 1,024-row
+  reference latent blocks. The encoder retains up to 1,024 total rows.
+  Ideogram packs three 256-row clean reference blocks and gives each a
+  distinct MRoPE range.
+- The M2 Max portrait replay used the same source, face and jacket donors,
+  mask, seed 1729, and 12 steps. Both models ran without VAE fallback.
+  Each preserved all 145,368 mask-zero RGBA pixels and restored the full
+  PNG bytes via Undo and Redo. Full requests took 356.4 s for Qwen and
+  217.0 s for Ideogram. Both transferred the jacket. Qwen changed facial
+  features more visibly, and both retained a strong source resemblance.
+- Muting only the source face inside the existing mask gave Ideogram a
+  closer visual match to the face donor and kept the jacket. Both donor
+  blocks stayed byte-identical to the first Ideogram run. All mask-zero
+  RGBA stayed exact against the unmodified source. Undo restored the
+  preprocessed input PNG. Both direct edits show a thin pink trace along
+  the right shoulder.
+- See `generation-quality/edit-two-references/` for `replay.py`,
+  `comparison.png`, `face-comparison.png`, and
+  `{qwen-image21,ideogram46,ideogram46-muted-face}/result.json`.
+  Recheck ordering, image fidelity, and byte parity after changes to
+  input geometry, conditioning, masks, model weights, or Metal routes.

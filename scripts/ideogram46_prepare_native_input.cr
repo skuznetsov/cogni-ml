@@ -61,8 +61,8 @@ end
 private def prepare(encoder : TextEncoder, model_dir : String, output_dir : String,
                     width : Int32, height : Int32, seed : UInt64, prompt : String,
                     source : String? = nil, edit : EditMask? = nil,
-                    donor_pixels : Bytes? = nil)
-  raise ArgumentError.new("Ideogram donor reference requires an edit base image") if donor_pixels && !edit
+                    donor_pixels : Array(Bytes) = [] of Bytes)
+  raise ArgumentError.new("Ideogram donor references require an edit base image") if !donor_pixels.empty? && !edit
   rows = (width // 16) * (height // 16)
   ids = encoder.tokenize(prompt, reference_edit: !edit.nil?)
   puts "tokens=#{ids.to_json}"
@@ -76,27 +76,27 @@ private def prepare(encoder : TextEncoder, model_dir : String, output_dir : Stri
     puts "text_metal_gqa_timing elapsed_ms=#{encoder.streamed_gqa_elapsed.total_milliseconds.round(3)} fallback_head_rows=#{encoder.streamed_gqa_fallback_rows}"
   end
   puts "text_metal_gate_up count=#{encoder.streamed_gate_up_projection_count} rows=#{ids.size}"
-  reference, donor_reference = if edit
-                                 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
-                                   image = edit.source_for_conditioning
-                                   lease = ML::Metal::ProcessLease.acquire
-                                   begin
-                                     raise "Apple Silicon Metal is unavailable" unless ML::Metal::Device.init!
-                                     vae_encoder = IdeogramVae::Encoder.new(model_dir)
-                                     base = vae_encoder.encode_reference(image[:pixels], width, height)
-                                     donor = donor_pixels.try do |pixels|
-                                       vae_encoder.encode_reference(pixels, IdeogramVae::OUTPUT_WIDTH, IdeogramVae::OUTPUT_HEIGHT)
-                                     end
-                                     {base, donor}
-                                   ensure
-                                     lease.close
-                                   end
-                                 {% else %}
-                                   abort "Ideogram reference encoding requires Apple Silicon Metal"
-                                 {% end %}
-                               else
-                                 {nil.as(Array(Float32)?), nil.as(Array(Float32)?)}
-                               end
+  reference, donor_references = if edit
+                                  {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+                                    image = edit.source_for_conditioning
+                                    lease = ML::Metal::ProcessLease.acquire
+                                    begin
+                                      raise "Apple Silicon Metal is unavailable" unless ML::Metal::Device.init!
+                                      vae_encoder = IdeogramVae::Encoder.new(model_dir)
+                                      base = vae_encoder.encode_reference(image[:pixels], width, height)
+                                      donors = donor_pixels.map do |pixels|
+                                        vae_encoder.encode_reference(pixels, IdeogramVae::OUTPUT_WIDTH, IdeogramVae::OUTPUT_HEIGHT)
+                                      end
+                                      {base, donors}
+                                    ensure
+                                      lease.close
+                                    end
+                                  {% else %}
+                                    abort "Ideogram reference encoding requires Apple Silicon Metal"
+                                  {% end %}
+                                else
+                                  {nil.as(Array(Float32)?), [] of Array(Float32)}
+                                end
   latent = Bytes.new(rows * 128 * sizeof(Float32))
   if source
     checkpoint = ML::Video::CheckpointFile.new(source)
@@ -115,7 +115,7 @@ private def prepare(encoder : TextEncoder, model_dir : String, output_dir : Stri
   end
   Dir.mkdir(output_dir)
   path = File.join(output_dir, "input.safetensors")
-  references = ML::Ideogram46::NativeReferenceInput.pack_features(reference, donor_reference)
+  references = ML::Ideogram46::NativeReferenceInput.pack_features(reference, donor_references)
   write_input(path, text, ids.size, latent, rows, references)
   edit.try(&.save(output_dir))
   puts "input=#{path}"
@@ -136,10 +136,23 @@ if ARGV.size == 2 && ARGV[0] == "--studio-worker"
     encoder.close
   end
 else
-  editing = ARGV[6]? == "--edit" &&
-            (ARGV.size == 10 || (ARGV.size == 12 && ARGV[10] == "--edit-reference-image"))
+  editing = ARGV[6]? == "--edit" && ARGV.size >= 10
   unless editing || (6..7).includes?(ARGV.size)
-    abort "usage: ideogram46-prepare-native-input BF16_MODEL OUTPUT_DIR WIDTH HEIGHT SEED PROMPT [REFERENCE_INPUT | --edit SOURCE.png MASK.png WINDOW [--edit-reference-image DONOR.png]]"
+    abort "usage: ideogram46-prepare-native-input BF16_MODEL OUTPUT_DIR WIDTH HEIGHT SEED PROMPT [REFERENCE_INPUT | --edit SOURCE.png MASK.png WINDOW [--edit-reference-image DONOR_1.png [--edit-reference-image DONOR_2.png]]]"
+  end
+  donor_paths = [] of String
+  if editing
+    donor_index = 10
+    while donor_index < ARGV.size
+      unless ARGV[donor_index]? == "--edit-reference-image" && ARGV[donor_index + 1]?
+        abort "Expected --edit-reference-image followed by a local donor PNG."
+      end
+      donor_paths << ARGV[donor_index + 1]
+      if donor_paths.size > ML::Ideogram46::NativeReferenceInput::MAX_DONOR_IMAGES
+        abort "Native Ideogram accepts at most two ordered donor images."
+      end
+      donor_index += 2
+    end
   end
   model_dir, output_dir, width_arg, height_arg, seed_arg, prompt = ARGV
   width, height = width_arg.to_i, height_arg.to_i
@@ -155,9 +168,7 @@ else
            end
            selection
          end
-  donor_pixels = if editing && ARGV.size == 12
-                   ML::Ideogram46::NativeReferenceInput.read_donor_png(ARGV[11])
-                 end
+  donor_pixels = donor_paths.map { |path| ML::Ideogram46::NativeReferenceInput.read_donor_png(path) }
   seed = seed_arg.to_u64
   encoder = TextEncoder.new(model_dir)
   begin

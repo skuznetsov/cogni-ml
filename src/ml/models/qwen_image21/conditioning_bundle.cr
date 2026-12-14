@@ -45,7 +45,7 @@ module ML::GGUF
       manifest = JSON.parse(manifest_json)
       expect(manifest["schema"].as_s == "qwen-image21-conditioning", "unsupported conditioning schema")
       version = manifest["schema_version"].as_i
-      expect(version.in?(1..3), "unsupported conditioning schema version")
+      expect(version.in?(1..4), "unsupported conditioning schema version")
       model = manifest["model"]
       expect(model["repo"].as_s == "Qwen/Qwen-Image-2.1", "wrong conditioning model")
       revision = model["revision"].as_s

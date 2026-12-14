@@ -109,6 +109,51 @@ describe ML::QwenImage21::TextEncoder do
     input.position_ids[image_rows[511]][2].should eq(input.position_ids[image_rows[511]][0] + 15)
   end
 
+  it "keeps a base image and two donor blocks ordered with independent MRoPE grids" do
+    tokenizer = qwen21_byte_tokenizer
+    input = ML::QwenImage21::TextEncoder.prepare_multi_image_edit_prompt(
+      "Use the first donor's subject and the second donor's style.", tokenizer,
+      [{16, 32}, {32, 16}, {32, 32}],
+    )
+    image_rows = [] of Int32
+    input.raw_token_ids.each_with_index do |token_id, index|
+      image_rows << index if token_id == ML::QwenImage21::TextEncoder::IMAGE_TOKEN_ID
+    end
+
+    input.image_slots.should eq([128, 128, 256])
+    image_rows.size.should eq(512)
+    input.image_mask_raw.count(true).should eq(512)
+    first_start = image_rows[0]
+    second_start = first_start + 16 + (image_rows[128] - (first_start + 128))
+    third_start = second_start + 16 + (image_rows[256] - (image_rows[128] + 128))
+    input.position_ids[first_start].should eq({first_start, first_start, first_start})
+    input.position_ids[image_rows[127]].should eq({first_start, first_start + 7, first_start + 15})
+    input.position_ids[image_rows[128]].should eq({second_start, second_start, second_start})
+    input.position_ids[image_rows[255]].should eq({second_start, second_start + 15, second_start + 7})
+    input.position_ids[image_rows[256]].should eq({third_start, third_start, third_start})
+    input.position_ids[image_rows[511]].should eq({third_start, third_start + 15, third_start + 15})
+  end
+
+  it "fits three prepared 512-square images and a short prompt inside 1024 rows" do
+    tokenizer = qwen21_byte_tokenizer
+    input = ML::QwenImage21::TextEncoder.prepare_multi_image_edit_prompt(
+      "Use both references.", tokenizer, [{32, 32}, {32, 32}, {32, 32}],
+    )
+
+    input.image_slots.should eq([256, 256, 256])
+    input.image_mask_raw.count(true).should eq(768)
+    input.retained_count.should be <= ML::QwenImage21::TextEncoder::MAX_TOKENS
+  end
+
+  it "rejects a fourth condition image before text model loading" do
+    tokenizer = qwen21_byte_tokenizer
+    expect_raises(ArgumentError, /two or three condition images/) do
+      ML::QwenImage21::TextEncoder.prepare_multi_image_edit_prompt(
+        "Use the references.", tokenizer, [{32, 32}, {32, 32}, {32, 32}, {32, 32}],
+      )
+    end
+  end
+
   it "rejects multi-image prompts that exceed the native encoder row limit" do
     tokenizer = qwen21_byte_tokenizer
     expect_raises(ArgumentError, /exceeds 1024 tokens/) do

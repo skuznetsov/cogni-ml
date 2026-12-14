@@ -1,8 +1,8 @@
 # Qwen-Image 2.1 GGUF Frontier
 
-The native frontier includes prompt-to-PNG, single-reference editing, and
-output-masked editing. Optimization candidates require real-prompt parity
-and paired latency checks.
+The native frontier includes prompt-to-PNG, edits conditioned on the source
+and up to two ordered donor references, and output-masked editing. Optimization
+candidates require real-prompt parity and paired latency checks.
 
 ## Context windows and Image Studio
 
@@ -26,6 +26,29 @@ Undo and Redo downloads matched the uploaded and edited PNG files
 byte for byte. The browser preserved the mask samples through the
 conditioning bundle. See [Image Studio](qwen-image21-studio.md) for
 the launch and replay checks. Legacy native CLI arguments stay valid.
+
+## Native ordered-reference edit contract (2026-12-14)
+
+The edit CLI accepts up to two repeated `--edit-reference-image DONOR_512.png`
+flags. The source image comes first, followed by donors in flag order, in both
+the Qwen3-VL image sequence and VAE latent blocks. No-donor and one-donor
+commands retain their existing paths and bundle meanings. A third donor is
+rejected before native stages start.
+
+Conditioning bundle versions 1, 2, and 3 remain readable with their existing
+text-to-image, source-only edit, and source-plus-one-donor layouts. Version 4
+stores three ordered condition references followed by the target shape and
+their concatenated normalized latent blocks. The native text encoder limit is
+1,024 retained rows. Each 512×512 condition image contributes 256 vision
+slots, so a 512×512 source and two 512×512 donors contribute 768 slots before
+prompt and template rows. The script checks total image slots before loading
+text weights, and the encoder validates the complete prompt row count.
+
+The CPU contract suite covers the 768-slot prompt, distinct image grids and
+their MRoPE positions, ordered v4 latent blocks, legacy v1–v3 bundle reads,
+zero/one/two-donor CLI forwarding, and third-donor rejection. See the
+[ordered-donor Studio replay](../LANDMARKS.md#studio-masked-edits-with-two-ordered-donors-2026-12-14)
+for model-backed evidence at 512×512.
 
 ## Native single-reference editing
 

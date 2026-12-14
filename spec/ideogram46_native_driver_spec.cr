@@ -6,7 +6,7 @@ private def ideogram46_native_driver_make_executable(path : String) : Nil
 end
 
 describe "Ideogram 4.6 native shell driver" do
-  it "preserves base-only preparation arguments and appends one donor when requested" do
+  it "preserves base-only preparation arguments and appends donor arguments in order" do
     root = File.tempname("ideogram46-native-driver")
     bin = File.join(root, "bin")
     bf16 = File.join(root, "bf16")
@@ -29,13 +29,15 @@ describe "Ideogram 4.6 native shell driver" do
     source = File.join(root, "base.png")
     mask = File.join(root, "mask.png")
     donor = File.join(root, "donor.png")
-    {source, mask, donor}.each { |path| File.write(path, "stub") }
+    donor_two = File.join(root, "donor-two.png")
+    donor_three = File.join(root, "donor-three.png")
+    {source, mask, donor, donor_two, donor_three}.each { |path| File.write(path, "stub") }
 
     base_output = File.join(root, "base-output")
     output = IO::Memory.new
     error = IO::Memory.new
-    status = Process.run("bash", [script, "--edit", "--mask", mask, bf16, packed, source,
-                                  base_output, "23", "base-only"],
+    status = Process.run("/bin/bash", [script, "--edit", "--mask", mask, bf16, packed, source,
+                                       base_output, "23", "base-only"],
       env: {"IDEOGRAM46_BIN_DIR" => bin, "IDEOGRAM46_CAPTURE" => capture},
       output: output, error: error)
     status.success?.should be_true, error.to_s
@@ -47,10 +49,10 @@ describe "Ideogram 4.6 native shell driver" do
     donor_output = File.join(root, "donor-output")
     output.clear
     error.clear
-    status = Process.run("bash", [script, "--edit", "--mask", mask,
-                                  "--context-window", "0,0,512,512",
-                                  "--edit-reference-image", donor,
-                                  bf16, packed, source, donor_output, "29", "use donor"],
+    status = Process.run("/bin/bash", [script, "--edit", "--mask", mask,
+                                       "--context-window", "0,0,512,512",
+                                       "--edit-reference-image", donor,
+                                       bf16, packed, source, donor_output, "29", "use donor"],
       env: {"IDEOGRAM46_BIN_DIR" => bin, "IDEOGRAM46_CAPTURE" => capture},
       output: output, error: error)
     status.success?.should be_true, error.to_s
@@ -58,6 +60,35 @@ describe "Ideogram 4.6 native shell driver" do
       bf16, File.join(donor_output, "conditioning"), "512", "512", "29", "use donor",
       "--edit", source, mask, "0,0,512,512", "--edit-reference-image", donor,
     ])
+
+    two_donor_output = File.join(root, "two-donor-output")
+    output.clear
+    error.clear
+    status = Process.run("/bin/bash", [script, "--edit", "--mask", mask,
+                                       "--edit-reference-image", donor,
+                                       "--context-window", "0,0,512,512",
+                                       "--edit-reference-image", donor_two,
+                                       bf16, packed, source, two_donor_output, "31", "use both donors"],
+      env: {"IDEOGRAM46_BIN_DIR" => bin, "IDEOGRAM46_CAPTURE" => capture},
+      output: output, error: error)
+    status.success?.should be_true, error.to_s
+    File.read(capture).lines.map(&.chomp).should eq([
+      bf16, File.join(two_donor_output, "conditioning"), "512", "512", "31", "use both donors",
+      "--edit", source, mask, "0,0,512,512",
+      "--edit-reference-image", donor, "--edit-reference-image", donor_two,
+    ])
+
+    output.clear
+    error.clear
+    status = Process.run("/bin/bash", [script, "--edit", "--mask", mask,
+                                       "--edit-reference-image", donor,
+                                       "--edit-reference-image", donor_two,
+                                       "--edit-reference-image", donor_three,
+                                       bf16, packed, source, File.join(root, "too-many"), "37", "reject third donor"],
+      env: {"IDEOGRAM46_BIN_DIR" => bin, "IDEOGRAM46_CAPTURE" => capture},
+      output: output, error: error)
+    status.success?.should be_false
+    error.to_s.should contain("at most two ordered donor images")
   ensure
     FileUtils.rm_rf(root) if root && Dir.exists?(root)
   end

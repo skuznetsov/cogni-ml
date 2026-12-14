@@ -6,8 +6,8 @@ set -euo pipefail
 usage() {
   echo "Usage: $0 MODEL_DIR MODEL.gguf OUTPUT_DIR WIDTH HEIGHT SEED PROMPT [STEPS=40]"
   echo "       $0 --edit MODEL_DIR MODEL.gguf INPUT.png OUTPUT_DIR SEED INSTRUCTION [STEPS=40]"
-  echo "       $0 --edit --edit-reference-image DONOR_512.png MODEL_DIR MODEL.gguf INPUT.png OUTPUT_DIR SEED INSTRUCTION [STEPS=40]"
-  echo "       $0 --edit --mask MASK.png [--edit-reference-image DONOR_512.png] [--context-window auto|X,Y,WIDTH,HEIGHT] MODEL_DIR MODEL.gguf INPUT.png OUTPUT_DIR SEED INSTRUCTION [STEPS=40]"
+  echo "       $0 --edit --edit-reference-image DONOR_512.png [--edit-reference-image DONOR2_512.png] MODEL_DIR MODEL.gguf INPUT.png OUTPUT_DIR SEED INSTRUCTION [STEPS=40]"
+  echo "       $0 --edit --mask MASK.png [--edit-reference-image DONOR_512.png [--edit-reference-image DONOR2_512.png]] [--context-window auto|X,Y,WIDTH,HEIGHT] MODEL_DIR MODEL.gguf INPUT.png OUTPUT_DIR SEED INSTRUCTION [STEPS=40]"
 }
 
 if [[ $# == 1 && $1 == --help ]]; then
@@ -33,6 +33,7 @@ fi
 mask_png=
 context_window=
 edit_reference_png=
+edit_reference_pngs=()
 if [[ ${1-} == --edit ]]; then
   shift
   while [[ $# -gt 0 ]]; do
@@ -54,11 +55,15 @@ if [[ ${1-} == --edit ]]; then
         shift 2
         ;;
       --edit-reference-image)
-        if [[ -n $edit_reference_png || -z ${2-} || ! -f ${2-} ]]; then
-          echo "Expected one local prepared PNG after --edit-reference-image." >&2
+        if [[ ${#edit_reference_pngs[@]} -ge 2 ]]; then
+          echo "At most two local prepared PNGs may follow --edit-reference-image." >&2
           exit 2
         fi
-        edit_reference_png=$2
+        if [[ -z ${2-} || ! -f ${2-} ]]; then
+          echo "Expected a local prepared PNG after --edit-reference-image." >&2
+          exit 2
+        fi
+        edit_reference_pngs+=("$2")
         shift 2
         ;;
       *)
@@ -78,7 +83,7 @@ if [[ $# != 7 && $# != 8 ]]; then
 fi
 
 if [[ $1 == --edit ]]; then
-  if [[ $prepared == 1 && -n $edit_reference_png ]]; then
+  if [[ $prepared == 1 && ${#edit_reference_pngs[@]} -gt 0 ]]; then
     echo "--edit-reference-image cannot be used with --prepared-conditioning." >&2
     exit 2
   fi
@@ -129,8 +134,10 @@ if [[ -n $mask_png ]]; then
   fi
   decode_args+=(--edit-mask "$output_dir/conditioning")
 fi
-if [[ -n $edit_reference_png ]]; then
-  prepare_args+=(--edit-reference-image "$edit_reference_png")
+if (( ${#edit_reference_pngs[@]} )); then
+  for edit_reference_png in "${edit_reference_pngs[@]}"; do
+    prepare_args+=(--edit-reference-image "$edit_reference_png")
+  done
 fi
 if [[ $prepared == 1 ]]; then
   [[ $prepare_stage == qwen_image21_prepare_native_conditioning &&

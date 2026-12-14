@@ -91,12 +91,10 @@
           reference_tokens = if reference_info
                                reference_rows = reference_info.shape.first? || 0_i64
                                unless reference_info.dtype == DType::F32 &&
-                                      reference_info.shape == [reference_rows, REFERENCE_CHANNELS.to_i64] &&
-                                      reference_rows.in?({DenoiserBoundary::REFERENCE_TOKENS.to_i64,
-                                                          2_i64 * DenoiserBoundary::REFERENCE_TOKENS})
+                                      reference_info.shape == [reference_rows, REFERENCE_CHANNELS.to_i64]
                                  raise ArgumentError.new("Invalid Ideogram reference feature shape or dtype")
                                end
-                               reference_rows.to_i32
+                               DenoiserBoundary.reference_tokens_from_rows(reference_rows)
                              else
                                0
                              end

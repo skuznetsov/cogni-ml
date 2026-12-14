@@ -19,6 +19,31 @@ describe ML::Ideogram46::NativeReferenceInput do
     packed[-1].should eq(4_f32)
   end
 
+  it "packs two ordered donors after the base clean block" do
+    block = ML::Ideogram46::NativeReferenceInput::FEATURES_PER_REFERENCE
+    base = Array(Float32).new(block, 1_f32)
+    first = Array(Float32).new(block, 2_f32)
+    second = Array(Float32).new(block, 3_f32)
+
+    packed = ML::Ideogram46::NativeReferenceInput.pack_features(base, [first, second]).not_nil!
+    packed.size.should eq(3 * block)
+    packed[0].should eq(1_f32)
+    packed[block - 1].should eq(1_f32)
+    packed[block].should eq(2_f32)
+    packed[2 * block - 1].should eq(2_f32)
+    packed[2 * block].should eq(3_f32)
+    packed[-1].should eq(3_f32)
+  end
+
+  it "rejects more than two donor blocks" do
+    block = ML::Ideogram46::NativeReferenceInput::FEATURES_PER_REFERENCE
+    base = Array(Float32).new(block, 0_f32)
+    donors = Array.new(3) { Array(Float32).new(block, 0_f32) }
+    expect_raises(ArgumentError, "at most two donor") do
+      ML::Ideogram46::NativeReferenceInput.pack_features(base, donors)
+    end
+  end
+
   it "keeps the base-only block unchanged" do
     base = Array(Float32).new(ML::Ideogram46::NativeReferenceInput::FEATURES_PER_REFERENCE, 0_f32)
     base[7] = 0.25_f32

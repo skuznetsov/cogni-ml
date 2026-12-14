@@ -15,17 +15,28 @@ module ML::Ideogram46::Metal
     ADALN_DIM  =    512
     REF_DIM    =    512
 
-    REFERENCE_TOKENS      =    256
-    REFERENCE_GRID        =     16
-    IMAGE_POSITION_OFFSET = 65_536
+    REFERENCE_TOKENS          =    256
+    REFERENCE_GRID            =     16
+    MAX_REFERENCE_IMAGES      =      3
+    IMAGE_POSITION_OFFSET     = 65_536
+    REFERENCE_POSITION_STRIDE = REFERENCE_GRID + 1
 
-    # The packed sequence is [text, zero to two ordered 16x16 references, output image].
+    def self.reference_tokens_from_rows(rows : Int64) : Int32
+      maximum = MAX_REFERENCE_IMAGES.to_i64 * REFERENCE_TOKENS
+      unless rows > 0 && rows <= maximum && rows % REFERENCE_TOKENS == 0
+        raise ArgumentError.new("Invalid Ideogram reference feature extent")
+      end
+      rows.to_i32
+    end
+
+    # The packed sequence is [text, zero to three ordered 16x16 references, output image].
     # Keep this layout host-visible so token positions and indicator roles have
     # a CPU regression even when Metal is not dispatched.
     record TokenLayout, text_tokens : Int32, reference_tokens : Int32, image_tokens : Int32 do
       def initialize(@text_tokens : Int32, @reference_tokens : Int32, @image_tokens : Int32)
         unless text_tokens > 0 && image_tokens > 0 &&
-               reference_tokens.in?({0, REFERENCE_TOKENS, 2 * REFERENCE_TOKENS}) &&
+               reference_tokens >= 0 && reference_tokens <= MAX_REFERENCE_IMAGES * REFERENCE_TOKENS &&
+               reference_tokens % REFERENCE_TOKENS == 0 &&
                text_tokens.to_i64 + reference_tokens + image_tokens <= Int32::MAX
           raise ArgumentError.new("Invalid Ideogram denoiser token layout")
         end
@@ -73,7 +84,7 @@ module ML::Ideogram46::Metal
             # virtual vision_start token, then advances by the reference grid's
             # maximum side. For the native 16x16 donor geometry, each image's
             # position base is therefore 17 positions after the previous one.
-            image_offset = reference_image * (REFERENCE_GRID + 1)
+            image_offset = reference_image * REFERENCE_POSITION_STRIDE
             {text_tokens + image_offset,
              text_tokens + image_offset + row,
              text_tokens + image_offset + column}[axis]

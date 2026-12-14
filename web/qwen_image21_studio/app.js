@@ -30,8 +30,7 @@
     boundsGrid: byId("bounds-grid"), windowX: byId("window-x"), windowY: byId("window-y"), windowWidth: byId("window-width"), windowHeight: byId("window-height"), windowHint: byId("window-hint"),
     editPrompt: byId("edit-prompt"), editSeed: byId("edit-seed"), editSteps: byId("edit-steps"), editButton: byId("edit-button"), editNote: byId("edit-capability-note"),
     referenceSection: byId("edit-reference"), addReference: byId("add-reference-button"), referenceFile: byId("reference-file"),
-    referenceCard: byId("reference-card"), referencePreview: byId("reference-preview"), referenceName: byId("reference-name"),
-    removeReference: byId("remove-reference-button"), referenceHint: byId("reference-hint"),
+    referenceList: byId("reference-list"), referenceTemplate: byId("reference-template"), referenceHint: byId("reference-hint"),
     uploadButton: byId("upload-button"), imageFile: byId("image-file"), maskFile: byId("mask-file"), toast: byId("toast")
   };
 
@@ -44,7 +43,8 @@
   let compareImage = null;
   let maskPixels = null;
   let maskReferences = null;
-  let editReference = null;
+  const editReferences = [];
+  let referenceFileIndex = 0;
   let maskWidth = 0;
   let maskHeight = 0;
   let maskVersion = 0;
@@ -261,7 +261,7 @@
 
   function unsupportedWindowMessage(model) {
     if (!model) return "";
-    if (editReference && !positiveInteger(model.edit_reference_size)) return "Remove the reference or select a model that supports it.";
+    if (editReferences.length > editReferenceLimit(model)) return "Remove extra references or select a model that supports them.";
     const supported = Array.isArray(model.window_modes) ? model.window_modes : null;
     if (supported && !supported.includes(windowMode)) return `This model does not support the ${windowMode} edit window. Your selection is preserved; switch models or choose a supported window.`;
     if (windowMode === "custom") {
@@ -868,7 +868,7 @@
       maskReferences = null;
     }
     if (!sameDocument) {
-      clearEditReference();
+      clearEditReferences();
       ui.useModelPixels.checked = false;
       sourceImage = null;
       compareImage = null;
@@ -1035,15 +1035,19 @@
     ui.contextSection.hidden = !imageAvailable;
     ui.promptEditSection.hidden = !imageAvailable;
     const referenceSize = canEdit && positiveInteger(model.edit_reference_size);
-    ui.referenceSection.hidden = !referenceSize && !editReference;
+    ui.referenceSection.hidden = !referenceSize && !editReferences.length;
+    ui.addReference.hidden = editReferences.length >= editReferenceLimit(model);
     ui.addReference.disabled = !referenceSize || requestBusy || running;
-    ui.addReference.textContent = editReference ? "Replace reference image" : "Add reference image";
-    ui.removeReference.disabled = requestBusy || running;
-    ui.referenceCard.hidden = !editReference;
-    ui.referenceHint.hidden = !editReference;
-    if (editReference) {
-      const [canvasTag, donorTag] = model?.id === "qwen-image21" ? ["<image1>", "<image2>"] : ["image 1", "image 2"];
-      ui.referenceHint.textContent = `Edit ${canvasTag} using details from ${donorTag}.`;
+    for (const [index, card] of Array.from(ui.referenceList.children).entries()) {
+      card.querySelector('[data-reference-action="replace"]').disabled =
+        requestBusy || running || !referenceSize || index >= editReferenceLimit(model);
+      card.querySelector('[data-reference-action="remove"]').disabled = requestBusy || running;
+    }
+    ui.referenceHint.hidden = !editReferences.length;
+    if (editReferences.length) {
+      const tag = (number) => model?.id === "qwen-image21" ? `<image${number}>` : `image ${number}`;
+      const donors = editReferences.map((_, index) => tag(index + 2)).join(" and ");
+      ui.referenceHint.textContent = `Edit the canvas ${tag(1)} using details from ${donors}.`;
     }
     ui.jobOverlay.hidden = !running;
     ui.newImage.disabled = requestBusy || running;
@@ -1323,16 +1327,42 @@
     }
   }
 
-  function clearEditReference() {
-    if (editReference) URL.revokeObjectURL(editReference.url);
-    editReference = null;
-    ui.referencePreview.removeAttribute("src");
-    ui.referenceName.textContent = "";
+  function editReferenceLimit(model) {
+    if (!model?.can_edit || !positiveInteger(model.edit_reference_size)) return 0;
+    return positiveInteger(model.max_edit_references) || 1;
   }
 
-  async function handleReferenceFile(file) {
-    const size = positiveInteger(selectedModel()?.edit_reference_size);
-    if (!file || !hasImage() || !size || requestBusy || isRunning()) return;
+  function renderEditReferences() {
+    const cards = editReferences.map((reference, index) => {
+      const card = ui.referenceTemplate.content.firstElementChild.cloneNode(true);
+      card.dataset.index = String(index);
+      const label = `Image ${index + 2}`;
+      card.querySelector("img").src = reference.url;
+      card.querySelector("strong").textContent = label;
+      card.querySelector("small").textContent = reference.name;
+      card.querySelector('[data-reference-action="replace"]').setAttribute("aria-label", `Replace ${label}`);
+      card.querySelector('[data-reference-action="remove"]').setAttribute("aria-label", `Remove ${label}`);
+      return card;
+    });
+    ui.referenceList.replaceChildren(...cards);
+  }
+
+  function clearEditReferences() {
+    for (const reference of editReferences) URL.revokeObjectURL(reference.url);
+    editReferences.length = 0;
+    renderEditReferences();
+  }
+
+  function chooseReferenceFile(index) {
+    referenceFileIndex = index;
+    ui.referenceFile.click();
+  }
+
+  async function handleReferenceFile(file, index) {
+    const model = selectedModel();
+    const size = positiveInteger(model?.edit_reference_size);
+    if (!file || !hasImage() || !size || requestBusy || isRunning() ||
+        index > editReferences.length || index >= editReferenceLimit(model)) return;
     const uploadLimit = 20 * 1024 * 1024;
     const supportedFile = /\.(png|jpe?g|webp)$/i.test(file.name) || /^image\/(png|jpeg|webp)$/.test(file.type);
     if (file.size > uploadLimit || !supportedFile) {
@@ -1359,10 +1389,10 @@
       if (!png) throw new Error("The browser could not encode the reference as PNG.");
       const base64 = bytesToBase64(new Uint8Array(await png.arrayBuffer()));
       const url = URL.createObjectURL(png);
-      clearEditReference();
-      editReference = { base64, url };
-      ui.referencePreview.src = url;
-      ui.referenceName.textContent = file.name;
+      const previous = editReferences[index];
+      if (previous) URL.revokeObjectURL(previous.url);
+      editReferences[index] = { base64, url, name: file.name };
+      renderEditReferences();
     } catch (error) {
       showToast(escapeError(error), "error");
     } finally {
@@ -1578,12 +1608,15 @@
         prompt,
         mask,
         matte,
-        reference_image: editReference?.base64,
         window: windowValue,
         seed: clampNumber(ui.editSeed.value, 0, 2147483647, 1729),
         steps: clampNumber(ui.editSteps.value, Number(ui.editSteps.min) || 2, Number(ui.editSteps.max) || 100, 40),
         model: model.id
       };
+      if (editReferences.length) {
+        if (model.max_edit_references) body.reference_images = editReferences.map((reference) => reference.base64);
+        else body.reference_image = editReferences[0].base64;
+      }
       const payload = await requestJson(`/api/documents/${encodeURIComponent(documentState.id)}/edit`, jsonOptions("POST", body));
       submittedMaskVersion = editMaskVersion;
       await applyDocumentState(payload, "edit-start");
@@ -1778,7 +1811,7 @@
     clearDocumentUrl();
     clearFringePreview();
     resetSamState(true);
-    clearEditReference();
+    clearEditReferences();
     documentState = null;
     sourceImage = null;
     compareImage = null;
@@ -1843,16 +1876,25 @@
     ui.generationPreview.addEventListener("change", updateUi);
     ui.resumePreviewButton.addEventListener("click", () => void resumePreview());
     ui.editButton.addEventListener("click", () => void runEdit());
-    ui.addReference.addEventListener("click", () => ui.referenceFile.click());
+    ui.addReference.addEventListener("click", () => chooseReferenceFile(editReferences.length));
     ui.referenceFile.addEventListener("change", () => {
       const file = ui.referenceFile.files[0];
       ui.referenceFile.value = "";
-      void handleReferenceFile(file);
+      void handleReferenceFile(file, referenceFileIndex);
     });
-    ui.removeReference.addEventListener("click", () => {
-      clearEditReference();
+    ui.referenceList.addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-reference-action]");
+      if (!button || button.disabled) return;
+      const index = Number(button.closest(".reference-card").dataset.index);
+      if (button.dataset.referenceAction === "replace") {
+        chooseReferenceFile(index);
+        return;
+      }
+      const [removed] = editReferences.splice(index, 1);
+      URL.revokeObjectURL(removed.url);
+      renderEditReferences();
       updateUi();
-      ui.addReference.focus();
+      if (!ui.addReference.hidden && !ui.addReference.disabled) ui.addReference.focus();
     });
     ui.undo.addEventListener("click", () => void historyAction("undo"));
     ui.redo.addEventListener("click", () => void historyAction("redo"));
