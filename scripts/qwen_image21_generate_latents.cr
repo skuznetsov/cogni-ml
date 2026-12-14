@@ -11,8 +11,35 @@ require "../src/ml/gguf/qwen_image21_flow_match"
 require "../src/ml/models/qwen_image21/context_capacity"
 require "../src/ml/models/qwen_image21/metal/flow_match"
 require "../src/ml/models/qwen_image21/metal/vae_decode"
+require "../src/ml/models/qwen_image21/generation_worker_protocol"
 require "../src/ml/core/png"
 require "../src/ml/metal/process_lease"
+
+{% if flag?(:darwin) && !flag?(:cpu_only) %}
+  lib GenerationWorkerMetalFFI
+    fun with_autorelease_pool = gs_metal_with_autorelease_pool(callback : Void* ->, context : Void*) : Void
+  end
+{% end %}
+
+private def with_generation_autorelease_pool(operation : Proc(Nil)) : Nil
+  {% if flag?(:darwin) && !flag?(:cpu_only) %}
+    failure = nil.as(Exception?)
+    callback = -> do
+      begin
+        operation.call
+      rescue ex
+        failure = ex
+      end
+      nil
+    end
+    GenerationWorkerMetalFFI.with_autorelease_pool(
+      ->(context : Void*) { Box(Proc(Nil)).unbox(context).call }, Box.box(callback),
+    )
+    failure.try { |error| raise error }
+  {% else %}
+    operation.call
+  {% end %}
+end
 
 private def write_latent_bundle(
   output_dir : String,
@@ -323,25 +350,284 @@ private def write_step_latent_snapshot(
 end
 
 private def decode_resident_rgba(model_dir : String, output_path : String,
-                                 latents : ML::MetalBuffer, height : Int32, width : Int32) : Nil
+                                 latents : ML::MetalBuffer, height : Int32, width : Int32,
+                                 decoder : ML::QwenImage21::Metal::VaeDecode::Decoder?) : ML::QwenImage21::Metal::VaeDecode::Decoder
   {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
-    puts "studio_stage=decoding"
-    load_started = Time.instant
-    decoder = ML::QwenImage21::Metal::VaeDecode::Decoder.new(model_dir)
-    decode_started = Time.instant
-    pixels = decoder.decode_rgba_f32(latents, height, width)
-    png_started = Time.instant
-    image_height = height * ML::QwenImage21::Metal::VaeDecode::SPATIAL_SCALE
-    image_width = width * ML::QwenImage21::Metal::VaeDecode::SPATIAL_SCALE
-    rgba = ML::QwenImage21::Metal::VaeDecode::Pixels.rgba8(pixels, image_height, image_width)
-    ML::PNG.write(output_path, rgba, image_width, image_height, alpha: true)
-    puts "timing vae_load_ms=#{(decode_started - load_started).total_milliseconds.round(3)} " \
-         "vae_decode_ms=#{(png_started - decode_started).total_milliseconds.round(3)} " \
-         "png_write_ms=#{(Time.instant - png_started).total_milliseconds.round(3)}"
-    puts "resident_path=1"
+    result = decoder
+    with_generation_autorelease_pool(-> do
+      puts "studio_stage=decoding"
+      load_started = Time.instant
+      active_decoder = (result || ML::QwenImage21::Metal::VaeDecode::Decoder.new(model_dir)).not_nil!
+      decode_started = Time.instant
+      pixels = active_decoder.decode_rgba_f32(latents, height, width)
+      png_started = Time.instant
+      image_height = height * ML::QwenImage21::Metal::VaeDecode::SPATIAL_SCALE
+      image_width = width * ML::QwenImage21::Metal::VaeDecode::SPATIAL_SCALE
+      rgba = ML::QwenImage21::Metal::VaeDecode::Pixels.rgba8(pixels, image_height, image_width)
+      ML::PNG.write(output_path, rgba, image_width, image_height, alpha: true)
+      puts "timing vae_load_ms=#{(decode_started - load_started).total_milliseconds.round(3)} " \
+           "vae_decode_ms=#{(png_started - decode_started).total_milliseconds.round(3)} " \
+           "png_write_ms=#{(Time.instant - png_started).total_milliseconds.round(3)}"
+      puts "resident_path=1"
+      result = active_decoder
+    end)
+    result.not_nil!
   {% else %}
     raise "Apple Silicon Metal is unavailable"
   {% end %}
+end
+
+private def prepare_generation_step_timing : Bool
+  step_timing = ENV["QWEN_IMAGE21_STEP_TIMING"]? == "1"
+  if step_timing && ENV["QWEN_IMAGE21_PROFILE"]?.nil?
+    # Preserve the single-command route's device timing without phase splits.
+    ENV["QWEN_IMAGE21_PROFILE"] = "1"
+  end
+  step_timing
+end
+
+private def build_generation_observers(
+  stack : ML::GGUF::QwenImage21MetalLayerStackBackend,
+  step_latent_dir : String?,
+)
+  step_timing = ENV["QWEN_IMAGE21_STEP_TIMING"]? == "1"
+  step_hashes = ENV["QWEN_IMAGE21_STEP_HASHES"]? == "1"
+  profile_mode = ENV["QWEN_IMAGE21_PROFILE"]?
+  previous_cache_builds = 0
+  previous_cache_hits = 0
+  step_latent_hash_observer = if step_hashes
+                                ->(index : Int32, timestep : Float32, sha256 : String) {
+                                  puts "denoising_step_hash index=#{index} timestep=#{timestep} sha256=#{sha256}"
+                                  nil
+                                }
+                              else
+                                nil
+                              end
+  step_latent_snapshot_observer = if directory = step_latent_dir
+                                    ->(index : Int32, timestep : Float32, latents : Array(Float32)) {
+                                      write_step_latent_snapshot(directory, index, timestep, latents)
+                                    }
+                                  else
+                                    nil
+                                  end
+  step_observer = if step_timing
+                    ->(index : Int32, sigma : Float32, timestep : Float32, elapsed : Time::Span) {
+                      cache_builds = stack.prefix_cache_builds
+                      cache_hits = stack.prefix_cache_hits
+                      cache_mode = if cache_hits > previous_cache_hits
+                                     "hit"
+                                   elsif cache_builds > previous_cache_builds
+                                     "build"
+                                   else
+                                     "none"
+                                   end
+                      previous_cache_builds = cache_builds
+                      previous_cache_hits = cache_hits
+                      stats = stack.last_stats
+                      layer_fields = if stats
+                                       " layer_stack_invocations=#{stack.invocations}" \
+                                       " active_tokens=#{stats.active_tokens}" \
+                                       " image_projection_rows=#{stats.image_projection_rows}" \
+                                       " command_buffers=#{stats.command_buffers}" \
+                                       " projection_dispatches=#{stats.projection_dispatches}" \
+                                       " intermediate_readbacks=#{stats.intermediate_readbacks}" \
+                                       " final_readbacks=#{stats.final_readbacks}" \
+                                       " buffer_prepare_ms=#{stats.buffer_prepare_ms.try(&.round(3)) || "unavailable"}" \
+                                       " readback_ms=#{stats.readback_ms.try(&.round(3)) || "unavailable"}"
+                                     else
+                                       " layer_stats=unavailable"
+                                     end
+                      gpu_ms = stats.try(&.gpu_command_ms)
+                      gpu_field = if profile_mode == "phases"
+                                    " gpu_phase_split_sum_ms=#{gpu_ms.try(&.round(3)) || "unavailable"}"
+                                  else
+                                    " gpu_command_ms=#{gpu_ms.try(&.round(3)) || "unavailable"}"
+                                  end
+                      puts "denoising_step index=#{index} sigma=#{sigma} timestep=#{timestep}" \
+                           " elapsed_ms=#{elapsed.total_milliseconds.round(3)}" \
+                           " cache=#{cache_mode} cache_builds=#{cache_builds} cache_hits=#{cache_hits}" \
+                           "#{layer_fields}#{gpu_field}"
+                      nil
+                    }
+                  else
+                    nil
+                  end
+
+  {
+    step_timing: step_timing,
+    step:        step_observer,
+    hash:        step_latent_hash_observer,
+    snapshot:    step_latent_snapshot_observer,
+  }
+end
+
+private def run_direct_generation(
+  gguf_path : String,
+  model_dir : String,
+  conditioning : ML::GGUF::QwenImage21ConditioningBundle,
+  output_dir : String,
+  image_path : String,
+  steps : Int32,
+  solver : ML::GGUF::QwenImage21FlowMatchSolver,
+  timestep_precision : ML::GGUF::QwenImage21ModelTimestepPrecision,
+  latent_state_precision : ML::GGUF::QwenImage21LatentStatePrecision,
+  step_latent_dir : String?,
+  decoder : ML::QwenImage21::Metal::VaeDecode::Decoder?,
+) : {ML::QwenImage21::Metal::VaeDecode::Decoder, ML::QwenImage21::GenerationWorkerProtocol::Reply}
+  cache_hit = !decoder.nil?
+  unless !ENV["COGNI_IMAGE_DENOISE_STOP_AFTER"]? && !ENV["COGNI_IMAGE_DENOISE_RESUME_FROM"]?
+    raise ArgumentError.new("resident Metal latents require uninterrupted denoising without checkpoints")
+  end
+  unless solver == ML::GGUF::QwenImage21FlowMatchSolver::Euler &&
+         latent_state_precision == ML::GGUF::QwenImage21LatentStatePrecision::Float32 &&
+         conditioning.reference_latents.empty? && ENV["QWEN_IMAGE21_PROFILE"]? != "phases"
+    raise ArgumentError.new("resident Metal latents require float32 Euler generation without reference latents or phase profiling")
+  end
+
+  lease = ML::Metal::ProcessLease.acquire
+  begin
+    prepare_generation_step_timing
+    load_started = Time.instant
+    model = ML::GGUF::QwenImage21Weights.from_gguf(gguf_path)
+    config = model.transformer_config
+    begin
+      ML::QwenImage21::ContextCapacity.check_denoiser!(
+        conditioning.encoder_hidden_states_mask.size,
+        conditioning.encoder_img_mask.count(true),
+        conditioning.latent_width * conditioning.latent_height,
+        config.hidden_dim, config.block.intermediate_dim, model.layers.size, File.size(gguf_path),
+      )
+    rescue error : ML::QwenImage21::ContextCapacity::Error
+      raise ArgumentError.new("#{ML::QwenImage21::ContextCapacity::ERROR_PREFIX}#{error.message}")
+    end
+    stack = ML::GGUF::QwenImage21MetalLayerStackBackend.new
+    loaded_at = Time.instant
+    puts "denoising prompt=#{conditioning.prompt.inspect} image=#{conditioning.image_width}x#{conditioning.image_height} seed=#{conditioning.seed} steps=#{steps} solver=#{solver.label} model_timestep_precision=#{timestep_precision.label} latent_state_precision=#{latent_state_precision.label}"
+
+    observers = build_generation_observers(stack, step_latent_dir)
+
+    begin
+      gpu_result = nil.as(ML::GGUF::QwenImage21MetalDenoisingResult?)
+      with_generation_autorelease_pool(-> do
+        gpu_result = ML::GGUF::QwenImage21LatentDenoiser.run_metal_resident(
+          conditioning.initial_target_latents,
+          conditioning.reference_latents,
+          conditioning.encoder_hidden_states,
+          conditioning.img_shapes,
+          conditioning.encoder_img_mask,
+          model.transformer_weights,
+          config,
+          steps,
+          encoder_hidden_states_mask: conditioning.encoder_hidden_states_mask,
+          backend: ML::GGUF::QwenImage21MetalProjectionBackend.new(strict: true),
+          layer_stack_backend: stack,
+          step_observer: observers[:step],
+          step_latent_hash_observer: observers[:hash],
+          step_latent_snapshot_observer: observers[:snapshot],
+          timestep_precision: timestep_precision,
+        )
+      end)
+      result = gpu_result.not_nil!
+      denoised_at = Time.instant
+      begin
+        raise "wrong number of transformer evaluations" unless result.transformer_evaluations == steps
+        raise "resident denoise read back a transformer output" unless result.final_readbacks == 0
+        stack.close
+        model.close
+        GC.collect
+        released_at = Time.instant
+        puts "timing model_load_ms=#{(loaded_at - load_started).total_milliseconds.round(3)} " \
+             "denoise_ms=#{(denoised_at - loaded_at).total_milliseconds.round(3)} " \
+             "dit_release_ms=#{(released_at - denoised_at).total_milliseconds.round(3)}"
+
+        decoder = decode_resident_rgba(model_dir, image_path, result.buffer,
+          conditioning.latent_height, conditioning.latent_width, decoder)
+        if ENV["COGNI_IMAGE_DUMP_GPU_LATENTS"]? == "1"
+          dump_started = Time.instant
+          write_latent_bundle(output_dir, conditioning, result.read_latents, steps,
+            solver, timestep_precision, latent_state_precision, gguf_path)
+          puts "timing latent_dump_ms=#{(Time.instant - dump_started).total_milliseconds.round(3)}"
+        end
+      ensure
+        result.release
+      end
+
+      GC.collect
+      metal_bytes = ML::Metal::Device.instance.current_allocated_size
+      buffer_peak_bytes = ML::MetalBuffer.stats[:peak_bytes]
+      raise "negative Metal allocation telemetry" if metal_bytes < 0 || buffer_peak_bytes < 0
+      retained_decoder = decoder.not_nil!
+      reply = ML::QwenImage21::GenerationWorkerProtocol::Reply.new(
+        cache_hit, metal_bytes.to_u64, buffer_peak_bytes.to_u64,
+      )
+      {retained_decoder, reply}
+    ensure
+      stack.close
+      model.close
+    end
+  ensure
+    lease.close
+  end
+end
+
+private def run_generation_worker(gguf_path : String, model_dir : String) : Nil
+  raise ArgumentError.new("GGUF file not found: #{gguf_path}") unless File.file?(gguf_path)
+  raise "Metal backend unavailable" unless ML::GGUF::QwenImage21MetalProjectionBackend.available?
+
+  STDOUT.sync = true
+  decoder = nil.as(ML::QwenImage21::Metal::VaeDecode::Decoder?)
+  while line = STDIN.gets
+    request = ML::QwenImage21::GenerationWorkerProtocol::Request.from_json(line)
+    raise ArgumentError.new("steps must be in 2..100") unless request.steps.in?(2..100)
+
+    conditioning = ML::GGUF::QwenImage21ConditioningBundle.load(request.conditioning_path)
+    solver = begin
+      ML::GGUF::QwenImage21FlowMatchSolver.parse(ENV["QWEN_IMAGE21_SOLVER"]? || "euler")
+    rescue error : ArgumentError
+      raise ArgumentError.new("invalid QWEN_IMAGE21_SOLVER: #{error.message}")
+    end
+    timestep_precision = begin
+      ML::GGUF::QwenImage21ModelTimestepPrecision.parse(
+        ENV["QWEN_IMAGE21_TIMESTEP_PRECISION"]? || "float32"
+      )
+    rescue error : ArgumentError
+      raise ArgumentError.new("invalid QWEN_IMAGE21_TIMESTEP_PRECISION: #{error.message}")
+    end
+    latent_state_precision = begin
+      ML::GGUF::QwenImage21LatentStatePrecision.parse(
+        ENV["QWEN_IMAGE21_LATENT_STATE_PRECISION"]? || "float32"
+      )
+    rescue error : ArgumentError
+      raise ArgumentError.new("invalid QWEN_IMAGE21_LATENT_STATE_PRECISION: #{error.message}")
+    end
+
+    step_latent_dir = resolve_new_step_latent_directory(
+      ENV["QWEN_IMAGE21_STEP_LATENT_DIR"]?, request.output_dir,
+    )
+    create_step_latent_directory(step_latent_dir)
+    if directory = step_latent_dir
+      puts "step_latent_snapshot_format directory=#{directory} layout=tokens_hwc " \
+           "channels=64 latent_height=#{conditioning.latent_height} " \
+           "latent_width=#{conditioning.latent_width} dtype=float32-le " \
+           "scaling=diffusers_normalized"
+    end
+    decoder, reply = run_direct_generation(
+      gguf_path, model_dir, conditioning, request.output_dir, request.image_path,
+      request.steps, solver, timestep_precision, latent_state_precision,
+      step_latent_dir, decoder,
+    )
+    puts "#{ML::QwenImage21::GenerationWorkerProtocol::REPLY_PREFIX}#{reply.to_json}"
+  end
+end
+
+if ARGV.size == 3 && ARGV[0] == "--worker"
+  begin
+    run_generation_worker(ARGV[1], ARGV[2])
+    exit 0
+  rescue ex
+    STDERR.puts "qwen_image21_generate_latents: worker request failed: #{ex.message}"
+    exit 2
+  end
 end
 
 usage = "usage: qwen_image21_generate_latents MODEL.gguf CONDITIONING.json OUTPUT_DIR [STEPS=40] [--gpu-resident-to-vae MODEL_DIR OUTPUT.png]"
@@ -437,132 +723,32 @@ if directory = step_latent_dir
        "scaling=diffusers_normalized"
 end
 timing = ENV["QWEN_IMAGE21_TIMING"]? == "1"
-step_timing = ENV["QWEN_IMAGE21_STEP_TIMING"]? == "1"
-step_hashes = ENV["QWEN_IMAGE21_STEP_HASHES"]? == "1"
-if step_timing && ENV["QWEN_IMAGE21_PROFILE"]?.nil?
-  # Profile the existing single-command route so the per-step report can
-  # include device elapsed time without enabling diagnostic phase splits.
-  ENV["QWEN_IMAGE21_PROFILE"] = "1"
-end
-profile_mode = ENV["QWEN_IMAGE21_PROFILE"]?
-lease = ML::Metal::ProcessLease.acquire if gpu_vae_dir
-begin
-  load_started = Time.instant
-  model = ML::GGUF::QwenImage21Weights.from_gguf(gguf_path)
-  config = model.transformer_config
+prepare_generation_step_timing
+if vae_dir = gpu_vae_dir
+  run_direct_generation(
+    gguf_path, vae_dir, conditioning, output_dir, gpu_png_path.not_nil!, steps,
+    solver, timestep_precision, latent_state_precision, step_latent_dir, nil,
+  )
+  ML::GGUF::QwenImage21MetalAttentionRouteDiagnostics.write_summary
+else
   begin
-    ML::QwenImage21::ContextCapacity.check_denoiser!(
-      conditioning.encoder_hidden_states_mask.size,
-      conditioning.encoder_img_mask.count(true),
-      conditioning.latent_width * conditioning.latent_height,
-      config.hidden_dim, config.block.intermediate_dim, model.layers.size, File.size(gguf_path),
-    )
-  rescue error : ML::QwenImage21::ContextCapacity::Error
-    abort "#{ML::QwenImage21::ContextCapacity::ERROR_PREFIX}#{error.message}"
-  end
-  stack = ML::GGUF::QwenImage21MetalLayerStackBackend.new
-  loaded_at = Time.instant
-  puts "denoising prompt=#{conditioning.prompt.inspect} image=#{conditioning.image_width}x#{conditioning.image_height} seed=#{conditioning.seed} steps=#{steps} solver=#{solver.label} model_timestep_precision=#{timestep_precision.label} latent_state_precision=#{latent_state_precision.label}"
-  previous_cache_builds = 0
-  previous_cache_hits = 0
-  step_latent_hash_observer = if step_hashes
-                                ->(index : Int32, timestep : Float32, sha256 : String) {
-                                  puts "denoising_step_hash index=#{index} timestep=#{timestep} sha256=#{sha256}"
-                                  nil
-                                }
-                              else
-                                nil
-                              end
-  step_latent_snapshot_observer = if directory = step_latent_dir
-                                    ->(index : Int32, timestep : Float32, latents : Array(Float32)) {
-                                      write_step_latent_snapshot(directory, index, timestep, latents)
-                                    }
-                                  else
-                                    nil
-                                  end
-  step_observer = if step_timing
-                    ->(index : Int32, sigma : Float32, timestep : Float32, elapsed : Time::Span) {
-                      cache_builds = stack.prefix_cache_builds
-                      cache_hits = stack.prefix_cache_hits
-                      cache_mode = if cache_hits > previous_cache_hits
-                                     "hit"
-                                   elsif cache_builds > previous_cache_builds
-                                     "build"
-                                   else
-                                     "none"
-                                   end
-                      previous_cache_builds = cache_builds
-                      previous_cache_hits = cache_hits
-                      stats = stack.last_stats
-                      layer_fields = if stats
-                                       " layer_stack_invocations=#{stack.invocations}" \
-                                       " active_tokens=#{stats.active_tokens}" \
-                                       " image_projection_rows=#{stats.image_projection_rows}" \
-                                       " command_buffers=#{stats.command_buffers}" \
-                                       " projection_dispatches=#{stats.projection_dispatches}" \
-                                       " intermediate_readbacks=#{stats.intermediate_readbacks}" \
-                                       " final_readbacks=#{stats.final_readbacks}" \
-                                       " buffer_prepare_ms=#{stats.buffer_prepare_ms.try(&.round(3)) || "unavailable"}" \
-                                       " readback_ms=#{stats.readback_ms.try(&.round(3)) || "unavailable"}"
-                                     else
-                                       " layer_stats=unavailable"
-                                     end
-                      gpu_ms = stats.try(&.gpu_command_ms)
-                      gpu_field = if profile_mode == "phases"
-                                    " gpu_phase_split_sum_ms=#{gpu_ms.try(&.round(3)) || "unavailable"}"
-                                  else
-                                    " gpu_command_ms=#{gpu_ms.try(&.round(3)) || "unavailable"}"
-                                  end
-                      puts "denoising_step index=#{index} sigma=#{sigma} timestep=#{timestep}" \
-                           " elapsed_ms=#{elapsed.total_milliseconds.round(3)}" \
-                           " cache=#{cache_mode} cache_builds=#{cache_builds} cache_hits=#{cache_hits}" \
-                           "#{layer_fields}#{gpu_field}"
-                      nil
-                    }
-                  else
-                    nil
-                  end
-  if vae_dir = gpu_vae_dir
-    gpu_result = ML::GGUF::QwenImage21LatentDenoiser.run_metal_resident(
-      initial_latents,
-      conditioning.reference_latents,
-      conditioning.encoder_hidden_states,
-      conditioning.img_shapes,
-      conditioning.encoder_img_mask,
-      model.transformer_weights,
-      config,
-      steps,
-      encoder_hidden_states_mask: conditioning.encoder_hidden_states_mask,
-      backend: ML::GGUF::QwenImage21MetalProjectionBackend.new(strict: true),
-      layer_stack_backend: stack,
-      step_observer: step_observer,
-      step_latent_hash_observer: step_latent_hash_observer,
-      step_latent_snapshot_observer: step_latent_snapshot_observer,
-      timestep_precision: timestep_precision,
-    )
-    denoised_at = Time.instant
+    load_started = Time.instant
+    model = ML::GGUF::QwenImage21Weights.from_gguf(gguf_path)
+    config = model.transformer_config
     begin
-      raise "wrong number of transformer evaluations" unless gpu_result.transformer_evaluations == steps
-      raise "resident denoise read back a transformer output" unless gpu_result.final_readbacks == 0
-      stack.close
-      model.close
-      GC.collect
-      released_at = Time.instant
-      puts "timing model_load_ms=#{(loaded_at - load_started).total_milliseconds.round(3)} " \
-           "denoise_ms=#{(denoised_at - loaded_at).total_milliseconds.round(3)} " \
-           "dit_release_ms=#{(released_at - denoised_at).total_milliseconds.round(3)}"
-      decode_resident_rgba(vae_dir, gpu_png_path.not_nil!, gpu_result.buffer,
-        conditioning.latent_height, conditioning.latent_width)
-      if ENV["COGNI_IMAGE_DUMP_GPU_LATENTS"]? == "1"
-        dump_started = Time.instant
-        write_latent_bundle(output_dir, conditioning, gpu_result.read_latents, steps,
-          solver, timestep_precision, latent_state_precision, gguf_path)
-        puts "timing latent_dump_ms=#{(Time.instant - dump_started).total_milliseconds.round(3)}"
-      end
-    ensure
-      gpu_result.release
+      ML::QwenImage21::ContextCapacity.check_denoiser!(
+        conditioning.encoder_hidden_states_mask.size,
+        conditioning.encoder_img_mask.count(true),
+        conditioning.latent_width * conditioning.latent_height,
+        config.hidden_dim, config.block.intermediate_dim, model.layers.size, File.size(gguf_path),
+      )
+    rescue error : ML::QwenImage21::ContextCapacity::Error
+      abort "#{ML::QwenImage21::ContextCapacity::ERROR_PREFIX}#{error.message}"
     end
-  else
+    stack = ML::GGUF::QwenImage21MetalLayerStackBackend.new
+    loaded_at = Time.instant
+    puts "denoising prompt=#{conditioning.prompt.inspect} image=#{conditioning.image_width}x#{conditioning.image_height} seed=#{conditioning.seed} steps=#{steps} solver=#{solver.label} model_timestep_precision=#{timestep_precision.label} latent_state_precision=#{latent_state_precision.label}"
+    observers = build_generation_observers(stack, step_latent_dir)
     result = ML::GGUF::QwenImage21LatentDenoiser.run(
       initial_latents,
       conditioning.reference_latents,
@@ -575,9 +761,9 @@ begin
       encoder_hidden_states_mask: conditioning.encoder_hidden_states_mask,
       backend: ML::GGUF::QwenImage21MetalProjectionBackend.new(strict: true),
       layer_stack_backend: stack,
-      step_observer: step_observer,
-      step_latent_hash_observer: step_latent_hash_observer,
-      step_latent_snapshot_observer: step_latent_snapshot_observer,
+      step_observer: observers[:step],
+      step_latent_hash_observer: observers[:hash],
+      step_latent_snapshot_observer: observers[:snapshot],
       solver: solver,
       timestep_precision: timestep_precision,
       latent_state_precision: latent_state_precision,
@@ -619,16 +805,15 @@ begin
         resumed_from_step_index: resumed_from_step_index,
       )
     end
-    if timing || step_timing
+    if timing || observers[:step_timing]
       written_at = Time.instant
       puts "timing model_load_ms=#{(loaded_at - load_started).total_milliseconds.round(3)} " \
            "denoise_ms=#{(denoised_at - loaded_at).total_milliseconds.round(3)} " \
            "bundle_write_ms=#{(written_at - denoised_at).total_milliseconds.round(3)}"
     end
+    ML::GGUF::QwenImage21MetalAttentionRouteDiagnostics.write_summary
+  ensure
+    stack.try(&.close)
+    model.try(&.close)
   end
-  ML::GGUF::QwenImage21MetalAttentionRouteDiagnostics.write_summary
-ensure
-  stack.try(&.close)
-  model.try(&.close)
-  lease.try(&.close)
 end

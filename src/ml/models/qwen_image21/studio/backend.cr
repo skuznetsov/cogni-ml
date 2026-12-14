@@ -6,6 +6,7 @@ require "../../../core/png_decode"
 require "./hair_matte"
 require "./resident_vae"
 require "./resident_conditioning"
+require "./resident_generation"
 
 module ML::QwenImage21::Studio
   record JobInput,
@@ -50,6 +51,7 @@ module ML::QwenImage21::Studio
     @process : Process?
     @resident_vae : ResidentVae?
     @resident_conditioning : ResidentConditioning?
+    @resident_generation : ResidentGeneration?
     @timing : Bool
     @closed : Bool
 
@@ -59,6 +61,8 @@ module ML::QwenImage21::Studio
       @process = nil.as(Process?)
       @closed = false
       @qwen_bin_dir = expand_repo_path(ENV["QWEN_IMAGE21_BIN_DIR"]? || File.join(@repo_root, "build"))
+      @resident_generation = ResidentGeneration.new(
+        File.join(@qwen_bin_dir, "qwen_image21_generate_latents"), @gguf, @model_dir, @repo_root)
       unless ENV["QWEN_IMAGE21_STUDIO_RESIDENT_VAE"]? == "0"
         @resident_vae = ResidentVae.new(qwen_decoder, @model_dir, @repo_root)
       end
@@ -215,12 +219,19 @@ module ML::QwenImage21::Studio
       launcher = token.model == QWEN_MODEL ? DEFAULT_QWEN_LAUNCHER : @ideogram_launcher
       raise ArgumentError.new("native image launcher is unavailable") unless File::Info.executable?(launcher)
 
+      resident = nil.as(ResidentVae?)
+      resident_generation_route = token.model == QWEN_MODEL && qwen_resident_generation?(input)
       if token.model == QWEN_MODEL
+        @resident_generation.try(&.unload) unless resident_generation_route
         if qwen_gpu_resident_latents?(input)
+          # The generation worker owns its VAE on this route; the legacy
+          # direct driver also decodes in-process and must not overlap a VAE worker.
           @resident_vae.try(&.unload)
         else
           resident = @resident_vae
         end
+      else
+        @resident_generation.try(&.unload)
       end
       log_path = File.join(File.dirname(output_dir), "#{token.job_id}.log")
       progress_stage = nil.as(String?)
@@ -232,54 +243,98 @@ module ML::QwenImage21::Studio
       end
       image = File.join(output_dir, "image.png")
       status = File.open(log_path, "w") do |log|
-        prepared = if checkpoint_dir = input.checkpoint_dir
+        prepared = if resident_generation_route
+                     prepare_qwen_generation_conditioning(input, output_dir, log, log_path, &on_progress)
+                   elsif checkpoint_dir = input.checkpoint_dir
                      Dir.mkdir(output_dir)
                      File.symlink(File.join(checkpoint_dir, "conditioning"), File.join(output_dir, "conditioning"))
                      true
                    else
                      prepare_resident_conditioning(input, output_dir, log)
                    end
-        args.unshift("--prepared-conditioning") if prepared
-        args.unshift("--latents-only") if resident
         env = {
           "COGNI_IMAGE_DENOISE_STOP_AFTER"  => input.preview_at_step.try(&.to_s),
           "COGNI_IMAGE_DENOISE_RESUME_FROM" => input.checkpoint_dir.try { |dir| File.join(dir, "latents") },
         }
-        result = run_process(launcher, args, log, log_path, input, env: env, &on_progress)
-        if result.success? && input.checkpoint_dir && !confirmed_resume?(log_path)
-          raise "native denoiser did not confirm checkpoint resumption"
-        end
-        if result.success? && resident
-          log.puts "studio_stage=decoding"
+
+        if resident_generation_route && prepared
+          log.puts "studio_stage=denoising"
           log.flush
-          on_progress.call("decoding", nil)
-          conditioning = File.join(output_dir, "conditioning") if token.operation == "edit"
-          request = VaeWorkerProtocol::Request.new(
-            File.join(output_dir, "latents", "qwen_image21_latents.json"), image, conditioning)
+          on_progress.call("denoising", nil)
+          request = GenerationWorkerProtocol::Request.new(
+            File.join(output_dir, "conditioning", "qwen_image21_conditioning.json"),
+            File.join(output_dir, "latents"), image, input.steps)
           diagnostic_start = log.pos
           begin
-            pid, reply = resident.decode(request, failure_log: log)
-            if @timing
-              log.puts "vae_worker_pid=#{pid} vae_cache_hit=#{reply.cache_hit} vae_load_ms=#{reply.load_ms.round(3)} " \
-                       "vae_decode_ms=#{reply.decode_ms.round(3)} png_write_ms=#{reply.png_ms.round(3)} " \
-                       "vae_cleanup_ms=#{reply.cleanup_ms.round(3)} vae_metal_bytes=#{reply.metal_bytes} " \
-                       "vae_buffer_peak_bytes=#{reply.buffer_peak_bytes}"
+            worker = @resident_generation.not_nil!
+            pid, reply, request_ms = worker.generate(request, failure_log: log) do |line|
+              log.puts line
+              log.flush
+              stage, step = read_progress(log_path, token.model, input.steps)
+              if stage && (stage != progress_stage || step != progress_step)
+                progress_stage = stage
+                progress_step = step if step
+                progress.call(stage, step)
+              end
             end
+            if @timing
+              log.puts "generation_worker_pid=#{pid} generation_request_ms=#{request_ms.round(3)} " \
+                       "generation_vae_cache_hit=#{reply.vae_cache_hit} generation_metal_bytes=#{reply.metal_bytes} " \
+                       "generation_buffer_peak_bytes=#{reply.buffer_peak_bytes}"
+            end
+            nil
           rescue IO::Error | File::Error | JSON::ParseException | JSON::SerializableError
-            # Recover from a crashed worker or a decoder from an older build.
-            # The completed conditioning and denoise artifacts are still valid.
-            log.puts "vae_worker_fallback=true"
+            # Keep the already prepared conditioning and rerun the original
+            # one-shot GPU direct route after discarding only worker outputs.
+            log.puts "generation_worker_fallback=true"
             log.flush
-            report_vae_fallback(log_path, input, output_dir, diagnostic_start)
+            report_generation_fallback(log_path, input, output_dir, diagnostic_start)
+            FileUtils.rm_rf(File.join(output_dir, "latents"))
             File.delete(image) if File.exists?(image)
-            decode_args = [@model_dir, request.manifest, request.output]
-            decode_args.concat(["--edit-mask", conditioning]) if conditioning
-            result = run_process(qwen_decoder, decode_args, log, log_path, input, &on_progress)
+            fallback_args = args.dup
+            fallback_args.unshift("--prepared-conditioning")
+            run_process(launcher, fallback_args, log, log_path, input, env: env, &on_progress)
           end
+        else
+          @resident_generation.try(&.unload) if resident_generation_route
+          args.unshift("--prepared-conditioning") if prepared
+          args.unshift("--latents-only") if resident
+          result = run_process(launcher, args, log, log_path, input, env: env, &on_progress)
+          if result.success? && input.checkpoint_dir && !confirmed_resume?(log_path)
+            raise "native denoiser did not confirm checkpoint resumption"
+          end
+          if result.success? && resident
+            log.puts "studio_stage=decoding"
+            log.flush
+            on_progress.call("decoding", nil)
+            conditioning = File.join(output_dir, "conditioning") if token.operation == "edit"
+            request = VaeWorkerProtocol::Request.new(
+              File.join(output_dir, "latents", "qwen_image21_latents.json"), image, conditioning)
+            diagnostic_start = log.pos
+            begin
+              pid, reply = resident.decode(request, failure_log: log)
+              if @timing
+                log.puts "vae_worker_pid=#{pid} vae_cache_hit=#{reply.cache_hit} vae_load_ms=#{reply.load_ms.round(3)} " \
+                         "vae_decode_ms=#{reply.decode_ms.round(3)} png_write_ms=#{reply.png_ms.round(3)} " \
+                         "vae_cleanup_ms=#{reply.cleanup_ms.round(3)} vae_metal_bytes=#{reply.metal_bytes} " \
+                         "vae_buffer_peak_bytes=#{reply.buffer_peak_bytes}"
+              end
+            rescue IO::Error | File::Error | JSON::ParseException | JSON::SerializableError
+              # Recover from a crashed worker or a decoder from an older build.
+              # The completed conditioning and denoise artifacts are still valid.
+              log.puts "vae_worker_fallback=true"
+              log.flush
+              report_vae_fallback(log_path, input, output_dir, diagnostic_start)
+              File.delete(image) if File.exists?(image)
+              decode_args = [@model_dir, request.manifest, request.output]
+              decode_args.concat(["--edit-mask", conditioning]) if conditioning
+              result = run_process(qwen_decoder, decode_args, log, log_path, input, &on_progress)
+            end
+          end
+          result
         end
-        result
       end
-      unless status.success?
+      unless status.nil? || status.success?
         summary = native_failure_summary(log_path, input, output_dir)
         unless summary.empty?
           STDERR.puts "Qwen Image Studio native failure (#{token.model}, exit #{status.exit_code}):"
@@ -331,8 +386,48 @@ module ML::QwenImage21::Studio
           end
         end
       end
+      @resident_generation.try(&.close)
       @resident_conditioning.try(&.close)
       @resident_vae.try(&.close)
+    end
+
+    private def prepare_qwen_generation_conditioning(input : JobInput, output_dir : String,
+                                                     log : File, log_path : String,
+                                                     &progress : String, Int32? -> Nil) : Bool
+      if File.exists?(output_dir) || Dir.exists?(output_dir) || File.symlink?(output_dir)
+        log.puts "generation_conditioning_prepare_fallback=true"
+        log.flush
+        return false
+      end
+      return true if prepare_resident_conditioning(input, output_dir, log)
+
+      executable = File.join(@qwen_bin_dir, "qwen_image21_prepare_native_conditioning")
+      conditioning_dir = File.join(output_dir, "conditioning")
+      owns_output_dir = false
+      begin
+        Dir.mkdir(output_dir)
+        owns_output_dir = true
+        log.puts "studio_stage=conditioning"
+        log.flush
+        progress.call("conditioning", nil)
+        args = [@model_dir, conditioning_dir, input.width.not_nil!.to_s, input.height.not_nil!.to_s,
+                input.seed.to_s, input.prompt]
+        status = run_process(executable, args, log, log_path, input, &progress)
+        valid_bundle = %w[qwen_image21_conditioning.json qwen_image21_conditioning.bin]
+          .all? { |name| File.file?(File.join(conditioning_dir, name)) }
+        return true if status.success? && valid_bundle
+
+        FileUtils.rm_rf(output_dir)
+        owns_output_dir = false
+        log.puts "generation_conditioning_prepare_fallback=true"
+        log.flush
+        false
+      rescue ex : IO::Error | File::Error
+        FileUtils.rm_rf(output_dir) if owns_output_dir
+        log.puts "generation_conditioning_prepare_fallback=true"
+        log.flush
+        false
+      end
     end
 
     private def prepare_resident_conditioning(input : JobInput, output_dir : String, log : IO) : Bool
@@ -412,7 +507,7 @@ module ML::QwenImage21::Studio
       File.each_line(log_path) do |line|
         if match = line.match(/\Astudio_stage=(conditioning|denoising|decoding)\z/)
           stage = match[1]
-        elsif line.matches?(/\A(?:timing (?:[a-z_]+_ms=[\d.]+ ?)+|(?:load|text|denoise|decode|denoise_load|dit_release|vae_(?:load|input|decode)|rgb_conversion|png_write|total|latent_dump)_seconds=[\d.]+|resident_path=1|conditioning_worker_pid=\d+ conditioning_request_ms=[\d.]+|conditioning_worker_fallback=true|vae_worker_fallback=true|text_metal_weights (?:[a-z_]+=\d+ ?)+|vae_worker_pid=\d+ vae_cache_hit=(?:true|false) (?:[a-z_]+=[\d.]+ ?)+|denoising_step index=\d+ .*|step=\d+ seconds=[\d.]+)\z/)
+        elsif line.matches?(/\A(?:timing (?:[a-z_]+_ms=[\d.]+ ?)+|(?:load|text|denoise|decode|denoise_load|dit_release|vae_(?:load|input|decode)|rgb_conversion|png_write|total|latent_dump)_seconds=[\d.]+|resident_path=1|conditioning_worker_pid=\d+ conditioning_request_ms=[\d.]+|conditioning_worker_fallback=true|generation_conditioning_prepare_fallback=true|generation_worker_fallback=true|generation_worker_pid=\d+ generation_request_ms=[\d.]+ generation_vae_cache_hit=(?:true|false) generation_metal_bytes=\d+ generation_buffer_peak_bytes=\d+|generation_worker_failure=[a-z_]+ generation_worker_pid=\d+ generation_worker_kill_sent=(?:true|false)|generation_worker_exit_(?:signal|code)=\d+|vae_worker_fallback=true|text_metal_weights (?:[a-z_]+=\d+ ?)+|vae_worker_pid=\d+ vae_cache_hit=(?:true|false) (?:[a-z_]+=[\d.]+ ?)+|denoising_step index=\d+ .*|step=\d+ seconds=[\d.]+)\z/)
           STDERR.puts "studio_native_timing job=#{token.job_id} model=#{token.model} stage=#{stage} #{line}"
         end
       end
@@ -435,6 +530,13 @@ module ML::QwenImage21::Studio
         (ENV["QWEN_IMAGE21_SOLVER"]? || "euler") == "euler" &&
         (ENV["QWEN_IMAGE21_LATENT_STATE_PRECISION"]? || "float32") == "float32" &&
         ENV["QWEN_IMAGE21_PROFILE"]? != "phases"
+    end
+
+    private def qwen_resident_generation?(input : JobInput) : Bool
+      references = input.reference_paths
+      qwen_gpu_resident_latents?(input) &&
+        ENV["QWEN_IMAGE21_STUDIO_RESIDENT_GENERATION"]? == "1" &&
+        (references.nil? || references.empty?)
     end
 
     private def qwen_euler? : Bool
@@ -513,6 +615,14 @@ module ML::QwenImage21::Studio
     private def report_vae_fallback(log_path : String, input : JobInput, output_dir : String, from : Int64) : Nil
       detail = native_failure_summary(log_path, input, output_dir, from: from)
       STDERR.puts "Qwen Image Studio VAE fallback (job #{input.token.job_id}):\n#{detail}"
+    rescue IO::Error | File::Error
+      # Failure reporting must not interfere with the one-shot recovery.
+    end
+
+    private def report_generation_fallback(log_path : String, input : JobInput,
+                                           output_dir : String, from : Int64) : Nil
+      detail = native_failure_summary(log_path, input, output_dir, from: from)
+      STDERR.puts "Qwen Image Studio generation worker fallback (job #{input.token.job_id}):\n#{detail}"
     rescue IO::Error | File::Error
       # Failure reporting must not interfere with the one-shot recovery.
     end

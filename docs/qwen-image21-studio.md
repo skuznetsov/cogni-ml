@@ -63,9 +63,21 @@ native generation script. Qwen supports uninterrupted FP32 Euler
 generation with the native model's BF16 boundary projections.
 Ideogram supports uninterrupted 512×512 generation. The VAE consumes
 the final device buffer in the same process after the denoiser
-releases its weights. Qwen loads a fresh decoder on this path and
-unloads any existing VAE worker before the job. Editing and resumable
-generation use the file-backed path.
+releases its weights. The default direct path loads a fresh Qwen
+decoder per job. Editing and resumable generation use the file-backed
+path.
+
+Set `QWEN_IMAGE21_STUDIO_RESIDENT_GENERATION=1` together with
+`COGNI_IMAGE_GPU_RESIDENT_LATENTS=1` to reuse the decoder in the same
+native worker that runs Qwen denoising. It handles uninterrupted FP32
+Euler text-to-image jobs without reference images or phase profiling.
+The worker releases the DiT after each denoise and holds the decoder
+between jobs. Studio schedules one job at a time and the worker
+releases the Metal lease between jobs. It exits when Studio starts a
+job on another model, starts a file-backed job, or shuts down. Studio
+retries a failed worker job once through one-shot native generation.
+With Studio timing enabled, `generation_worker_pid` and
+`generation_vae_cache_hit` track reuse.
 
 For parity checks, also set `COGNI_IMAGE_DUMP_GPU_LATENTS=1` to write
 the usual final latent file after decode. Leave this flag unset for

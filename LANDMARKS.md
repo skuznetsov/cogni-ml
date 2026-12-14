@@ -41485,3 +41485,33 @@ Refresh after source/toolchain/device/model/workload changes.
   `generation-quality/gpu-resident-handoff/`. Repeat the panel after
   changing scheduler arithmetic, geometry, weights, GPU kernels, or
   worker residency policy.
+
+## Qwen Image 2.1 resident generation worker (2026-12-14)
+
+- The native Studio worker passes the final Metal latent buffer directly
+  to a cached VAE. Each request releases its DiT and scratch before
+  decode and releases the Metal lease before the next request. Model
+  switches and Studio shutdown reap the generation worker. The worker
+  is opt-in and serves one eligible FP32 Euler generation at a time.
+  See [Studio launch flags](docs/qwen-image21-studio.md).
+- On M2 Max, replayed `type`, `layout`, `materials`, and `scene`
+  at 512×512 and 12 steps on three fresh Studio backends. The file-backed
+  route with resident VAE, one-shot direct route, and resident direct
+  route took 51.46, 57.01, and 55.07 s on the first request. Warm wall
+  medians were 35.71, 53.67, and 34.96 s, with sampled process-group RSS
+  peaks of 2.24, 2.76, and 2.50 GiB, respectively.
+- The resident direct route reused one PID with three VAE cache hits
+  and zero fallbacks. One-shot warm jobs loaded VAE in 4.32–12.94 s
+  each. The tracked worker Metal buffers peaked at 7.39 GiB.
+  Device Metal allocation after cleanup ranged from 1.01 to 1.22 GiB
+  across the four jobs.
+- All 12 jobs matched the historical conditioning, final FP32 latent
+  bundle, and PNG byte for byte. Both direct routes had zero
+  transformer-output readbacks, with latents dumped after decode for
+  parity checks. See `generation-quality/qwen-native-generation-worker/`
+  for the replay, stage and step timings, and RSS trace. Repeat the
+  panel after changes to scheduler arithmetic, geometry, model weights,
+  Metal kernels, or worker residency.
+- A separate Studio HTTP request for `layout` produced the same PNG
+  with the diagnostic latent dump disabled. Studio shutdown reaped the
+  generation worker.
