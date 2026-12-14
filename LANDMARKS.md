@@ -41262,3 +41262,28 @@ Refresh after source/toolchain/device/model/workload changes.
   and `studio-ab/{timings.csv,native-route-verification.json}`.
   Refresh on a weight layout, shader compiler, device, or dispatch
   eligibility change. Compare timing under matched host load.
+
+## Qwen shared K and Ideogram W64 attention output replay (2026-12-13)
+
+- On M2 Max at `79cb254a`, Qwen shares the K dequantization tile across
+  SIMD groups in cached dense Fast MMA attention. Ideogram extends
+  W64 FP32 projection to `attention.o` with the existing K8 MMA order.
+  Both candidates remain experimental. The replay patch enables them
+  with `QWEN_IMAGE21_FAST_MMA_SHARED_K=1` and
+  `IDEOGRAM46_NF4_W64_ATTENTION_OUT=1`, respectively.
+- Qwen interleaved native replay reduced median cached-step GPU time
+  by 1.91% on type and 1.75% on scene, with six of six wins each and
+  A/A drift up to 0.25%. Across Studio requests, median paired Qwen
+  denoise time increased by 1.85%. Ideogram native replay showed
+  reductions of 1.12% on type and 1.40% on layout against A/A drift
+  up to 3.10%. Its Studio median paired denoise reduction was 0.31%.
+- All 16 measured Studio renders at 512×512 matched pinned conditioning,
+  final latents, and PNG bytes. All 144 paired Qwen step hashes matched.
+  The Qwen layout baseline hit the existing one-shot VAE fallback after
+  a resident worker crash and still matched the pinned bytes. That
+  request includes 12.92 s of fallback VAE loading.
+- See `generation-quality/attention-shared-k-ideogram-o/` for
+  `candidates.patch`, `build-provenance.json`, `studio-exact-final.log`,
+  `studio-ab/{timings.csv,routes.json}`, and the controlled native reports.
+  Recheck dispatch, byte parity, and paired Studio latency after changes
+  to the Metal compiler, device, tensor layouts, or route eligibility.
