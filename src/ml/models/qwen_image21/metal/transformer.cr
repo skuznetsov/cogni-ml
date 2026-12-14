@@ -263,7 +263,7 @@ module ML::GGUF
       def self.encode_matmul_to_buffer(
         encoder : ML::Metal::ComputeEncoder, weight : QuantWeight,
         input : ML::MetalBuffer, output : ML::MetalBuffer, batch : Int32,
-        *, fast_mma : Bool = false,
+        *, fast_mma : Bool = false, route_batch : Int32? = nil,
       ) : Bool
         false
       end
@@ -276,7 +276,7 @@ module ML::GGUF
       def self.encode_matmul_to_buffer(
         encoder : ML::Metal::ComputeEncoder, weight : QuantWeight,
         input : ML::MetalBuffer, output : ML::MetalBuffer, batch : Int32,
-        *, fast_mma : Bool = false,
+        *, fast_mma : Bool = false, route_batch : Int32? = nil,
       ) : Bool
         return false unless weight.type.q8_0? && batch > 0 && weight.out_dim > 0 && weight.in_dim > 0 && weight.in_dim % 32 == 0
         return false unless weight.raw.size.to_i64 == weight.out_dim.to_i64 * (weight.in_dim // 32) * 34_i64
@@ -284,26 +284,28 @@ module ML::GGUF
         return false if output.size < batch.to_i64 * weight.out_dim * sizeof(Float32)
         ML::Metal::Device.init!
         device_name = ML::Metal::Device.instance.name
-        name = kernel_name(device_name, batch, ENV["QWEN_IMAGE21_Q8_REGISTER_REUSE"]?)
+        selection_batch = route_batch || batch
+        name = kernel_name(device_name, selection_batch, ENV["QWEN_IMAGE21_Q8_REGISTER_REUSE"]?)
         if name == "qi21_q8_0_register_reuse_matmul" && device_name == "Apple M2 Max" &&
-           batch >= 256 && weight.in_dim == 4096 && weight.out_dim == 4096 &&
+           selection_batch >= 256 && weight.in_dim == 4096 && weight.out_dim == 4096 &&
            ENV["QWEN_IMAGE21_Q8_REGISTER4"]? == "1"
           name = REGISTER4_KERNEL
           if ENV["QWEN_IMAGE21_Q8_STATIC_SLOTS"]? == "1"
             name = STATIC_REGISTER4_KERNEL
-            if 1024 <= batch <= 1536 && ENV["QWEN_IMAGE21_Q8_STATIC_8_ROWS"]? == "1"
+            if 1024 <= selection_batch <= 1536 && ENV["QWEN_IMAGE21_Q8_STATIC_8_ROWS"]? == "1"
               name = STATIC_REGISTER8_ROWS_KERNEL
             end
           end
         end
         weight_buffer, weight_offset = Qwen35Metal.weight_buffer_slot(weight)
         {% if flag?(:darwin) && flag?(:aarch64) %}
-          if fast_mma && batch == 1024 && weight.in_dim == 4096 && weight.out_dim == 4096 &&
+          if fast_mma && selection_batch == 1024 && weight.in_dim == 4096 && weight.out_dim == 4096 &&
              weight_offset % 4 == 0 && input != output
             view = Qwen4::Metal::ExpertProjection::View
             if Qwen4::Metal::BatchProjection.encode(
                  encoder, weight.type, view.new(weight_buffer, weight_offset, weight.raw.size.to_i64),
                  view.new(input), view.new(output), weight.in_dim, weight.out_dim, batch,
+                 route_tokens: selection_batch,
                )
               QwenImage21MetalAttentionRouteDiagnostics.record_fast_q8
               return true
@@ -656,6 +658,23 @@ module ML::GGUF
       @source_rows[prefix_tokens..].each_with_index.all? do |row, index|
         row == -(prefix_image_rows + index + 1)
       end
+    end
+  end
+
+  # One side of a paired cached-target transformer call. The input and token
+  # layout remain per-sample so raw prefix certification cannot alias across
+  # the pair; only target rows are packed for the shared DiT layer schedule.
+  class QwenImage21MetalCachedTargetPairInput
+    getter resident_input : QwenImage21MetalResidentInput
+    getter layout : QwenImage21TokenLayout
+    getter condition_image_input : Array(Float32)
+    getter encoder_hidden : Array(Float32)
+    getter prefix_tokens : Int32
+
+    def initialize(
+      @resident_input, @layout, @condition_image_input,
+      @encoder_hidden, @prefix_tokens,
+    )
     end
   end
 
@@ -1070,6 +1089,17 @@ module ML::GGUF
         raise "Metal disabled (cpu_only)"
       end
 
+      def self.forward_layers_resident_cached_target_pair(
+        sample_a : QwenImage21MetalCachedTargetPairInput,
+        cache_a : QwenImage21MetalPrefixCache,
+        sample_b : QwenImage21MetalCachedTargetPairInput,
+        cache_b : QwenImage21MetalPrefixCache,
+        layers : Array(QwenImage21BlockWeights), config : QwenImage21BlockConfig,
+        output_weight : QuantWeight,
+      ) : QwenImage21MetalProjectedResult
+        raise "Metal disabled (cpu_only)"
+      end
+
       def self.forward_layers_capture_prefix(
         hidden : Array(Float32), token_count : Int32,
         modulation : Array(Float32),
@@ -1142,14 +1172,16 @@ module ML::GGUF
         end
       end
 
-      private def self.q8_batch_enabled?(batch : Int32) : Bool
-        batch >= 16 && ENV["QWEN_IMAGE21_Q8_BATCH"]? != "0"
+      private def self.q8_batch_enabled?(batch : Int32, route_batch : Int32? = nil) : Bool
+        (route_batch || batch) >= 16 && ENV["QWEN_IMAGE21_Q8_BATCH"]? != "0"
       end
 
       private def self.encode_shared_projection(
         encoder : ML::Metal::ComputeEncoder, weight : QuantWeight,
         input : ML::MetalBuffer, output : ML::MetalBuffer, batch : Int32,
+        *, route_batch : Int32? = nil,
       ) : Bool
+        selection_batch = route_batch || batch
         wide_shape = if weight.type.q5_k?
                        weight.in_dim == 4096 && weight.out_dim == 24576
                      elsif weight.type.q6_k?
@@ -1157,52 +1189,69 @@ module ML::GGUF
                      else
                        false
                      end
-        wide = wide_shape && (1024..1152).includes?(batch) &&
+        wide = wide_shape && (1024..1152).includes?(selection_batch) &&
                ENV["QWEN_IMAGE21_Q56_WIDE"]? == "1" && ML::Metal::Device.instance.name == "Apple M2 Max"
-        wide_128 = wide && batch == 1024 && ENV["QWEN_IMAGE21_Q56_WIDE_128"]? == "1"
+        wide_128 = wide && selection_batch == 1024 && ENV["QWEN_IMAGE21_Q56_WIDE_128"]? == "1"
         Qwen35Metal.encode_matmul_to_buffer(encoder, weight, input, output, batch,
           q56_wide: wide, q56_wide_128: wide_128,
-          q5_mm128_input_first: wide_128 && ENV["QWEN_IMAGE21_MM128_Q5_INPUT_FIRST"]? != "0")
+          q5_mm128_input_first: wide_128 && ENV["QWEN_IMAGE21_MM128_Q5_INPUT_FIRST"]? != "0",
+          route_batch: selection_batch)
       end
 
       private def self.encode_quant_projection(
         encoder : ML::Metal::ComputeEncoder, weight : QuantWeight,
         input : ML::MetalBuffer, output : ML::MetalBuffer, batch : Int32,
-        *, fast_mma : Bool = false,
+        *, fast_mma : Bool = false, route_batch : Int32? = nil,
       ) : Bool
-        if (fast_mma || q8_batch_enabled?(batch)) && weight.type.q8_0?
-          return true if QwenImage21MetalQ8.encode_matmul_to_buffer(encoder, weight, input, output, batch, fast_mma: fast_mma)
+        if (fast_mma || q8_batch_enabled?(batch, route_batch)) && weight.type.q8_0?
+          return true if QwenImage21MetalQ8.encode_matmul_to_buffer(
+            encoder, weight, input, output, batch,
+            fast_mma: fast_mma, route_batch: route_batch,
+          )
         end
-        encode_shared_projection(encoder, weight, input, output, batch)
+        encode_shared_projection(encoder, weight, input, output, batch, route_batch: route_batch)
       end
 
       private def self.encode_qkv_projection(
         encoder : ML::Metal::ComputeEncoder, weight : QuantWeight,
         input : ML::MetalBuffer, output : ML::MetalBuffer, batch : Int32,
-        *, fast_mma : Bool = false,
+        *, fast_mma : Bool = false, route_batch : Int32? = nil,
       ) : Bool
         if weight.type.bf16?
           return QwenImage21MetalBF16.encode_matmul_to_buffer(
             encoder, weight, input, output, batch,
           )
         end
-        encode_quant_projection(encoder, weight, input, output, batch, fast_mma: fast_mma)
+        encode_quant_projection(
+          encoder, weight, input, output, batch,
+          fast_mma: fast_mma, route_batch: route_batch,
+        )
       end
 
       private def self.encode_qkv(
         encoder : ML::Metal::ComputeEncoder, weights : QwenImage21BlockWeights,
         input : ML::MetalBuffer, q : ML::MetalBuffer, k : ML::MetalBuffer,
         v : ML::MetalBuffer, batch : Int32,
-        *, fast_mma : Bool = false,
+        *, fast_mma : Bool = false, route_batch : Int32? = nil,
       ) : Bool
         has_bf16 = weights.to_q.type.bf16? || weights.to_k.type.bf16? || weights.to_v.type.bf16?
-        if has_bf16 || fast_mma || q8_batch_enabled?(batch)
-          return encode_qkv_projection(encoder, weights.to_q, input, q, batch, fast_mma: fast_mma) &&
-                 encode_qkv_projection(encoder, weights.to_k, input, k, batch, fast_mma: fast_mma) &&
-                 encode_qkv_projection(encoder, weights.to_v, input, v, batch, fast_mma: fast_mma)
+        if has_bf16 || fast_mma || q8_batch_enabled?(batch, route_batch)
+          return encode_qkv_projection(
+                   encoder, weights.to_q, input, q, batch,
+                   fast_mma: fast_mma, route_batch: route_batch,
+                 ) &&
+                 encode_qkv_projection(
+                   encoder, weights.to_k, input, k, batch,
+                   fast_mma: fast_mma, route_batch: route_batch,
+                 ) &&
+                 encode_qkv_projection(
+                   encoder, weights.to_v, input, v, batch,
+                   fast_mma: fast_mma, route_batch: route_batch,
+                 )
         end
         Qwen35Metal.encode_matmul_many_to_buffers(
           encoder, [weights.to_q, weights.to_k, weights.to_v], input, [q, k, v], batch,
+          route_batch: route_batch || batch,
         )
       end
 
@@ -1309,6 +1358,293 @@ module ML::GGUF
         QwenImage21MetalProjectedResult.new(
           result.hidden, result.stats, result.take_output_buffer,
         )
+      end
+
+      # One paired target pass shares every layer projection over the packed
+      # target rows. Each sample retains its own full-sequence attention
+      # metadata and dispatch, so query/key boundaries and route selection
+      # remain identical to the corresponding single-sample call.
+      def self.forward_layers_resident_cached_target_pair(
+        sample_a : QwenImage21MetalCachedTargetPairInput,
+        cache_a : QwenImage21MetalPrefixCache,
+        sample_b : QwenImage21MetalCachedTargetPairInput,
+        cache_b : QwenImage21MetalPrefixCache,
+        layers : Array(QwenImage21BlockWeights), config : QwenImage21BlockConfig,
+        output_weight : QuantWeight,
+      ) : QwenImage21MetalProjectedResult
+        input_a = sample_a.resident_input
+        input_b = sample_b.resident_input
+        layout_a = sample_a.layout
+        layout_b = sample_b.layout
+        tokens_a = layout_a.token_count
+        tokens_b = layout_b.token_count
+        prefix_a = sample_a.prefix_tokens
+        prefix_b = sample_b.prefix_tokens
+        active_a = tokens_a - prefix_a
+        active_b = tokens_b - prefix_b
+
+        raise ArgumentError.new("paired cached target requires equal non-empty target suffixes") unless active_a > 0 && active_a == active_b
+        raise ArgumentError.new("paired cached target requires distinct prefix caches") if cache_a.same?(cache_b)
+        raise ArgumentError.new("paired cached target prefix mismatch") unless cache_a.prefix_tokens == prefix_a && cache_b.prefix_tokens == prefix_b
+        raise ArgumentError.new("paired cached target sequence mismatch") unless cache_a.total_tokens == tokens_a && cache_b.total_tokens == tokens_b
+        raise ArgumentError.new("paired cached target prefix cache layer mismatch") unless cache_a.k_buffers.size == layers.size && cache_a.v_buffers.size == layers.size && cache_b.k_buffers.size == layers.size && cache_b.v_buffers.size == layers.size
+        raise ArgumentError.new("paired cached target timestep mismatch") unless input_a.time_input == input_b.time_input
+        raise ArgumentError.new("paired cached target timestep rows mismatch") unless input_a.time_rows == 2 && input_b.time_rows == 2
+        raise ArgumentError.new("paired cached target masks mismatch") unless input_a.target_mask == layout_a.target_token_mask && input_b.target_mask == layout_b.target_token_mask
+        raise ArgumentError.new("paired cached target route requires image-only target suffixes") unless input_a.image_target_suffix?(prefix_a) && input_b.image_target_suffix?(prefix_b)
+        raise ArgumentError.new("paired cached target buffers are required") unless input_a.target_image_buffer && input_b.target_image_buffer
+
+        validate_resident_input(
+          input_a, tokens_a, layout_a.positions, layout_a.image_ids,
+          layers, config, layout_a.key_valid, output_weight,
+        )
+        validate_resident_input(
+          input_b, tokens_b, layout_b.positions, layout_b.image_ids,
+          layers, config, layout_b.key_valid, output_weight,
+        )
+        validate_attention_rows(layout_a.image_ids, layout_a.key_valid)
+        validate_attention_rows(layout_b.image_ids, layout_b.key_valid)
+        unless output_weight.type.bf16? && output_weight.in_dim == config.hidden_dim
+          raise ArgumentError.new("paired cached target route requires a BF16 final projection")
+        end
+        ML::Metal::Device.init!
+
+        dim = config.hidden_dim
+        intermediate = config.intermediate_dim
+        paired_active = active_a * 2
+        active_count = paired_active * dim
+        active_values = active_count.to_i64
+        total_values = (tokens_a.to_i64 + tokens_b) * dim
+        image_width = input_a.image_weight.in_dim
+        unless input_b.image_weight.in_dim == image_width && input_a.image_weight.out_dim == dim && input_b.image_weight.out_dim == dim
+          raise ArgumentError.new("paired cached target image projection mismatch")
+        end
+
+        fast_q8_a, fast_attention_a = if config.head_dim == 128 && config.heads == 32
+                                        QwenImage21MetalFastMmaPolicy.routes(
+                                          ML::Metal::Device.instance.name, layout_a.image_ids,
+                                          layout_a.key_valid, prefix_a,
+                                        )
+                                      else
+                                        {false, false}
+                                      end
+        fast_q8_b, fast_attention_b = if config.head_dim == 128 && config.heads == 32
+                                        QwenImage21MetalFastMmaPolicy.routes(
+                                          ML::Metal::Device.instance.name, layout_b.image_ids,
+                                          layout_b.key_valid, prefix_b,
+                                        )
+                                      else
+                                        {false, false}
+                                      end
+        unless fast_q8_a == fast_q8_b
+          raise ArgumentError.new("paired cached target Q8 projection routes differ")
+        end
+        fast_q8 = fast_q8_a
+        dense_attention_a = ENV["QWEN_IMAGE21_ATTENTION_DENSE_SUFFIX"]? == "1" &&
+                            QwenImage21MetalAttentionPolicy.dense_suffix?(layout_a.image_ids, layout_a.key_valid, prefix_a)
+        dense_attention_b = ENV["QWEN_IMAGE21_ATTENTION_DENSE_SUFFIX"]? == "1" &&
+                            QwenImage21MetalAttentionPolicy.dense_suffix?(layout_b.image_ids, layout_b.key_valid, prefix_b)
+
+        buffers = [] of ML::MetalBuffer
+        output = nil.as(ML::MetalBuffer?)
+        begin
+          current_hidden = allocate(active_values * sizeof(Float32), buffers)
+          next_hidden = allocate(active_values * sizeof(Float32), buffers)
+          modulation = allocate(active_values * 4_i64 * sizeof(Float32), buffers)
+          scales = allocate(active_values * sizeof(Float32), buffers)
+          target_image_input = allocate(paired_active.to_i64 * image_width * sizeof(Float32), buffers)
+          q_norm_weights = layers.map { |weights| upload_f32(weights.norm_q, buffers) }
+          k_norm_weights = layers.map { |weights| upload_f32(weights.norm_k, buffers) }
+          positions = upload_i32(
+            layout_a.positions[prefix_a, active_a].concat(layout_b.positions[prefix_b, active_b]).flat_map(&.to_a),
+            buffers,
+          )
+          image_ids_a = upload_i32(layout_a.image_ids, buffers)
+          image_ids_b = upload_i32(layout_b.image_ids, buffers)
+          key_valid_a = upload_u8(layout_a.key_valid.map { |value| value ? 1_u8 : 0_u8 }, buffers)
+          key_valid_b = upload_u8(layout_b.key_valid.map { |value| value ? 1_u8 : 0_u8 }, buffers)
+
+          norm1 = allocate(active_values * sizeof(Float32), buffers)
+          gate1 = allocate(active_values * sizeof(Float32), buffers)
+          q = allocate(active_values * sizeof(Float32), buffers)
+          active_k = allocate(active_values * sizeof(Float32), buffers)
+          active_v = allocate(active_values * sizeof(Float32), buffers)
+          full_k = allocate(total_values * sizeof(Float32), buffers)
+          full_v = allocate(total_values * sizeof(Float32), buffers)
+          attended = allocate(active_values * sizeof(Float32), buffers)
+          projected = allocate(active_values * sizeof(Float32), buffers)
+          state = allocate(active_values * sizeof(Float32), buffers)
+          norm2 = allocate(active_values * sizeof(Float32), buffers)
+          gate2 = allocate(active_values * sizeof(Float32), buffers)
+          fused = allocate(paired_active.to_i64 * 2_i64 * intermediate * sizeof(Float32), buffers)
+          activated = allocate(paired_active.to_i64 * intermediate * sizeof(Float32), buffers)
+          mlp = allocate(active_values * sizeof(Float32), buffers)
+
+          time_input = upload_f32(input_a.time_input, buffers)
+          time_first = allocate(input_a.time_rows.to_i64 * dim * sizeof(Float32), buffers)
+          time_second = allocate(input_a.time_rows.to_i64 * dim * sizeof(Float32), buffers)
+          modulation_rows = allocate(input_a.time_rows.to_i64 * 4_i64 * dim * sizeof(Float32), buffers)
+          scale_rows = allocate(input_a.time_rows.to_i64 * dim * sizeof(Float32), buffers)
+          target_mask = upload_u8(Array(UInt8).new(paired_active, 1_u8), buffers)
+
+          output = allocate(paired_active.to_i64 * output_weight.out_dim * sizeof(Float32), buffers)
+          normalized = allocate(active_values * sizeof(Float32), buffers)
+
+          command = ML::Metal::CommandBuffer.new
+          encoder = ML::Metal::ComputeEncoder.new(command)
+          encode_copy_f32(
+            encoder, input_a.target_image_buffer.not_nil!, target_image_input,
+            active_a * image_width,
+          )
+          encode_copy_f32(
+            encoder, input_b.target_image_buffer.not_nil!, target_image_input,
+            active_b * image_width, destination_offset: active_a * image_width,
+          )
+          unless QwenImage21MetalBF16.encode_matmul_to_buffer(
+                   encoder, input_a.image_weight, target_image_input, current_hidden, paired_active,
+                 )
+            raise ArgumentError.new("no resident Metal route for paired image input projection")
+          end
+
+          unless QwenImage21MetalBF16.encode_matmul_to_buffer(
+                   encoder, input_a.timestep_linear_1, time_input, time_first, input_a.time_rows,
+                 )
+            raise ArgumentError.new("no resident Metal route for paired timestep projection")
+          end
+          QwenImage21MetalBF16.encode_silu_to_buffer(encoder, time_first, input_a.time_rows * dim)
+          unless QwenImage21MetalBF16.encode_matmul_to_buffer(
+                   encoder, input_a.timestep_linear_2, time_first, time_second, input_a.time_rows,
+                 )
+            raise ArgumentError.new("no resident Metal route for paired timestep projection")
+          end
+          QwenImage21MetalBF16.encode_silu_to_buffer(encoder, time_second, input_a.time_rows * dim)
+          unless QwenImage21MetalBF16.encode_matmul_to_buffer(
+                   encoder, input_a.modulation_weight, time_second, modulation_rows, input_a.time_rows,
+                 ) && QwenImage21MetalBF16.encode_matmul_to_buffer(
+                   encoder, input_a.scale_weight, time_second, scale_rows, input_a.time_rows,
+                 )
+            raise ArgumentError.new("no resident Metal route for paired timestep output projections")
+          end
+          encode_select_time_rows(
+            encoder, modulation_rows, target_mask, modulation, paired_active,
+            4 * dim, input_a.time_rows,
+          )
+          encode_select_time_rows(
+            encoder, scale_rows, target_mask, scales, paired_active,
+            dim, input_a.time_rows,
+          )
+
+          layers.each_with_index do |layer, layer_index|
+            encode_layernorm_modulate_gate(
+              encoder, current_hidden, modulation, norm1, gate1,
+              paired_active, dim, config.eps,
+            )
+            unless encode_qkv(
+                     encoder, layer, norm1, q, active_k, active_v, paired_active,
+                     fast_mma: fast_q8, route_batch: active_a,
+                   )
+              raise ArgumentError.new("no resident Metal route for paired Q/K/V projections")
+            end
+            encode_qk_rms_rope(
+              encoder, q, active_k, q_norm_weights[layer_index],
+              k_norm_weights[layer_index], positions, paired_active, config,
+            )
+
+            full_offset_b = tokens_a * dim
+            prefix_values_a = prefix_a * dim
+            prefix_values_b = prefix_b * dim
+            encode_copy_f32(encoder, cache_a.k_buffers[layer_index], full_k, prefix_values_a)
+            encode_copy_f32(encoder, cache_a.v_buffers[layer_index], full_v, prefix_values_a)
+            encode_copy_f32(
+              encoder, cache_b.k_buffers[layer_index], full_k, prefix_values_b,
+              destination_offset: full_offset_b,
+            )
+            encode_copy_f32(
+              encoder, cache_b.v_buffers[layer_index], full_v, prefix_values_b,
+              destination_offset: full_offset_b,
+            )
+            encode_copy_f32(
+              encoder, active_k, full_k, active_a * dim,
+              destination_offset: prefix_values_a,
+            )
+            encode_copy_f32(
+              encoder, active_v, full_v, active_a * dim,
+              destination_offset: prefix_values_a,
+            )
+            encode_copy_f32(
+              encoder, active_k, full_k, active_b * dim,
+              source_offset: active_a * dim,
+              destination_offset: full_offset_b + prefix_values_b,
+            )
+            encode_copy_f32(
+              encoder, active_v, full_v, active_b * dim,
+              source_offset: active_a * dim,
+              destination_offset: full_offset_b + prefix_values_b,
+            )
+
+            encode_attention(
+              encoder, q, full_k, full_v, image_ids_a, key_valid_a, attended,
+              tokens_a, active_a, prefix_a, config, dense_attention_a,
+              fast_mma: fast_attention_a,
+            )
+            encode_attention(
+              encoder, q, full_k, full_v, image_ids_b, key_valid_b, attended,
+              tokens_b, active_b, prefix_b, config, dense_attention_b,
+              fast_mma: fast_attention_b,
+              q_token_offset: active_a,
+              k_token_offset: tokens_a,
+              v_token_offset: tokens_a,
+              output_token_offset: active_a,
+            )
+            unless encode_quant_projection(
+                     encoder, layer.to_out, attended, projected, paired_active,
+                     fast_mma: fast_q8, route_batch: active_a,
+                   )
+              raise ArgumentError.new("no resident Metal route for paired attention output projection")
+            end
+            encode_residual_layernorm_modulate_gate(
+              encoder, current_hidden, projected, gate1, modulation,
+              state, norm2, gate2, paired_active, dim, config.eps,
+            )
+            unless encode_shared_projection(
+                     encoder, layer.gate_up, norm2, fused, paired_active,
+                     route_batch: active_a,
+                   )
+              raise ArgumentError.new("no resident Metal route for paired gate/up projection")
+            end
+            encode_swiglu(encoder, fused, activated, paired_active, intermediate)
+            unless encode_shared_projection(
+                     encoder, layer.mlp_out, activated, mlp, paired_active,
+                     route_batch: active_a,
+                   )
+              raise ArgumentError.new("no resident Metal route for paired MLP output projection")
+            end
+            encode_residual_gate_add(encoder, state, gate2, mlp, next_hidden, active_count)
+            current_hidden, next_hidden = next_hidden, current_hidden
+          end
+
+          encode_final_layernorm_scale(
+            encoder, current_hidden, scales, normalized, paired_active, dim, config.eps,
+          )
+          unless QwenImage21MetalBF16.encode_matmul_to_buffer(
+                   encoder, output_weight, normalized, output.not_nil!, paired_active,
+                 )
+            raise ArgumentError.new("no resident Metal route for paired final projection")
+          end
+
+          encoder.end_encoding
+          command.commit
+          command.wait
+
+          output_buffer = output.not_nil!
+          buffers.delete(output_buffer)
+          stats = QwenImage21MetalBlockStats.new(
+            1, layers.size * 6 + 6, 0, 0, paired_active, paired_active,
+          )
+          QwenImage21MetalProjectedResult.new([] of Float32, stats, output_buffer)
+        ensure
+          buffers.each(&.release)
+        end
       end
 
       def self.forward_layers_resident(
@@ -2257,10 +2593,16 @@ module ML::GGUF
         query_tokens : Int32, query_offset : Int32,
         config : QwenImage21BlockConfig, dense_suffix : Bool = false,
         *, fast_mma : Bool = false,
+        q_token_offset : Int32 = 0, k_token_offset : Int32 = 0,
+        v_token_offset : Int32 = 0,
+        output_token_offset : Int32 = 0,
       ) : Nil
         if fast_mma
           encode_fast_mma_attention(encoder, q, k, v, image_ids, key_valid, output,
-            total_tokens, query_tokens, query_offset, config)
+            total_tokens, query_tokens, query_offset, config,
+            q_token_offset: q_token_offset, k_token_offset: k_token_offset,
+            v_token_offset: v_token_offset,
+            output_token_offset: output_token_offset)
           return
         end
         kernel_name = QwenImage21MetalAttentionPolicy.kernel_name(
@@ -2292,12 +2634,14 @@ module ML::GGUF
                     head_threads(config.head_dim)
                   end
         encoder.set_pipeline(pipeline(kernel_name))
-        encoder.set_buffer(q, 0)
-        encoder.set_buffer(k, 1)
-        encoder.set_buffer(v, 2)
+        channels = config.heads * config.head_dim
+        encoder.set_buffer(q, 0, offset: q_token_offset.to_i64 * channels * sizeof(Float32))
+        encoder.set_buffer(k, 1, offset: k_token_offset.to_i64 * channels * sizeof(Float32))
+        encoder.set_buffer(v, 2, offset: v_token_offset.to_i64 * channels * sizeof(Float32))
         encoder.set_buffer(image_ids, 3)
         encoder.set_buffer(key_valid, 4)
-        encoder.set_buffer(output, 5, ML::Metal::BufferAccess::Write)
+        encoder.set_buffer(output, 5, ML::Metal::BufferAccess::Write,
+          offset: output_token_offset.to_i64 * channels * sizeof(Float32))
         encoder.set_value(total_tokens.to_u32, 6)
         encoder.set_value(query_tokens.to_u32, 7)
         encoder.set_value(query_offset.to_u32, 8)
@@ -2323,7 +2667,9 @@ module ML::GGUF
         encoder : ML::Metal::ComputeEncoder, q : ML::MetalBuffer, k : ML::MetalBuffer,
         v : ML::MetalBuffer, image_ids : ML::MetalBuffer, key_valid : ML::MetalBuffer,
         output : ML::MetalBuffer, total_tokens : Int32, query_tokens : Int32, query_offset : Int32,
-        config : QwenImage21BlockConfig,
+        config : QwenImage21BlockConfig, *, q_token_offset : Int32 = 0,
+        k_token_offset : Int32 = 0, v_token_offset : Int32 = 0,
+        output_token_offset : Int32 = 0,
       ) : Nil
         # The FastMmaPolicy certifies that every suffix query sees every key.
         name = if query_tokens == 1024 && ENV["QWEN_IMAGE21_FAST_MMA_DENSE_ATTENTION"]? != "0"
@@ -2336,10 +2682,12 @@ module ML::GGUF
         params = StaticArray[query_tokens.to_u32, total_tokens.to_u32, config.heads.to_u32,
           scale.unsafe_as(UInt32), query_offset.to_u32]
         encoder.set_pipeline(pipeline)
-        encoder.set_buffer(q, 0)
-        encoder.set_buffer(k, 1)
-        encoder.set_buffer(v, 2)
-        encoder.set_buffer(output, 3, ML::Metal::BufferAccess::Write)
+        channels = config.heads * config.head_dim
+        encoder.set_buffer(q, 0, offset: q_token_offset.to_i64 * channels * sizeof(Float32))
+        encoder.set_buffer(k, 1, offset: k_token_offset.to_i64 * channels * sizeof(Float32))
+        encoder.set_buffer(v, 2, offset: v_token_offset.to_i64 * channels * sizeof(Float32))
+        encoder.set_buffer(output, 3, ML::Metal::BufferAccess::Write,
+          offset: output_token_offset.to_i64 * channels * sizeof(Float32))
         encoder.set_bytes(params.to_unsafe.as(Void*), 5 * sizeof(UInt32), 4)
         encoder.set_buffer(image_ids, 5)
         encoder.set_buffer(key_valid, 6)
@@ -2444,6 +2792,7 @@ module ML::GGUF
     include QwenImage21PrefixCacheMetrics
 
     getter last_stats : QwenImage21MetalBlockStats?
+    getter prefix_cache : QwenImage21MetalPrefixCache?
     getter invocations = 0
     getter prefix_cache_builds : Int32 = 0
     getter prefix_cache_hits : Int32 = 0
@@ -2593,6 +2942,62 @@ module ML::GGUF
       ensure
         result.release
       end
+    end
+
+    # Runs two certified target suffixes through one shared layer schedule.
+    # Prefix K/V remains owned by each stack and is copied into disjoint ranges
+    # before each sample's existing attention route is dispatched.
+    def forward_resident_cached_target_pair_buffer(
+      other : QwenImage21MetalLayerStackBackend,
+      sample_a : QwenImage21MetalCachedTargetPairInput,
+      sample_b : QwenImage21MetalCachedTargetPairInput,
+      weights : QwenImage21TransformerWeights,
+      config : QwenImage21TransformerConfig,
+    ) : ML::MetalBuffer
+      raise ArgumentError.new("paired Qwen-Image Metal stacks must be distinct") if same?(other)
+      raise ArgumentError.new("Qwen-Image Metal layer stack is closed") if @closed || other.closed?
+      ensure_resident_buffer_route!(weights)
+
+      cache_a = @prefix_cache || raise ArgumentError.new("paired cached target A has no prefix cache")
+      cache_b = other.prefix_cache || raise ArgumentError.new("paired cached target B has no prefix cache")
+      unless cache_a.compatible_raw?(
+               sample_a.condition_image_input, sample_a.encoder_hidden,
+               sample_a.resident_input, sample_a.layout, weights,
+               config.block, sample_a.prefix_tokens,
+             )
+        raise ArgumentError.new("paired cached target A raw prefix certificate mismatch")
+      end
+      unless cache_b.compatible_raw?(
+               sample_b.condition_image_input, sample_b.encoder_hidden,
+               sample_b.resident_input, sample_b.layout, weights,
+               config.block, sample_b.prefix_tokens,
+             )
+        raise ArgumentError.new("paired cached target B raw prefix certificate mismatch")
+      end
+
+      result = QwenImage21MetalBlock.forward_layers_resident_cached_target_pair(
+        sample_a, cache_a, sample_b, cache_b,
+        weights.layers, config.block, weights.proj_out,
+      )
+      begin
+        record_paired_cached_target_invocation!(result.stats)
+        other.record_paired_cached_target_invocation!(result.stats)
+        result.take_output_buffer || raise ArgumentError.new("paired transformer did not retain its target output")
+      ensure
+        result.release
+      end
+    end
+
+    def closed? : Bool
+      @closed
+    end
+
+    protected def record_paired_cached_target_invocation!(stats : QwenImage21MetalBlockStats) : Nil
+      @last_stats = stats
+      @prefix_cache_hits += 1
+      @invocations += 1
+      @resident_head_invocations += 1
+      @resident_input_invocations += 1
     end
 
     private def ensure_resident_buffer_route!(weights : QwenImage21TransformerWeights) : Nil

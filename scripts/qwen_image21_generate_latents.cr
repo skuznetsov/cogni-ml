@@ -570,6 +570,249 @@ private def run_direct_generation(
   end
 end
 
+private def canonical_generation_path(path : String) : String
+  expanded = File.expand_path(path)
+  cursor = expanded
+  suffix = [] of String
+  until File.exists?(cursor) || File.symlink?(cursor)
+    parent = File.dirname(cursor)
+    break if parent == cursor
+    suffix << File.basename(cursor)
+    cursor = parent
+  end
+
+  resolved = if File.exists?(cursor) || File.symlink?(cursor)
+               File.realpath(cursor)
+             else
+               cursor
+             end
+  suffix.reverse_each { |component| resolved = File.join(resolved, component) }
+  resolved
+end
+
+private def validate_generation_batch2_output_paths!(
+  requests : Array(ML::QwenImage21::GenerationWorkerProtocol::Request),
+  dump_latents : Bool,
+) : Nil
+  unless requests.size == 2
+    raise ArgumentError.new("generation worker batch must contain exactly two jobs")
+  end
+
+  requests.each_with_index do |request, index|
+    if request.conditioning_path.strip.empty? || request.output_dir.strip.empty? || request.image_path.strip.empty?
+      raise ArgumentError.new("batch job #{index == 0 ? "A" : "B"} paths must not be empty")
+    end
+  end
+
+  output_dirs = requests.map { |request| canonical_generation_path(request.output_dir) }
+  unless output_dirs.uniq.size == 2
+    raise ArgumentError.new("batch jobs A and B must use distinct output directories")
+  end
+
+  outputs = [] of String
+  inputs = [] of String
+  requests.each do |request|
+    outputs << canonical_generation_path(request.image_path)
+    conditioning_path = canonical_generation_path(request.conditioning_path)
+    inputs << conditioning_path
+    inputs << canonical_generation_path(
+      File.join(File.dirname(request.conditioning_path), ML::GGUF::QwenImage21ConditioningBundle::PAYLOAD_FILE),
+    )
+    if dump_latents
+      outputs << canonical_generation_path(File.join(request.output_dir, "qwen_image21_latents.bin"))
+      outputs << canonical_generation_path(File.join(request.output_dir, "qwen_image21_latents.json"))
+    end
+  end
+
+  unless outputs.uniq.size == outputs.size
+    raise ArgumentError.new("batch jobs A and B have colliding output paths")
+  end
+  if outputs.any? { |path| output_dirs.includes?(path) }
+    raise ArgumentError.new("batch output path collides with an output directory")
+  end
+  if outputs.any? { |path| inputs.includes?(path) }
+    raise ArgumentError.new("batch output path collides with a conditioning input")
+  end
+end
+
+private def validate_generation_batch2_inputs!(
+  requests : Array(ML::QwenImage21::GenerationWorkerProtocol::Request),
+  conditioning_a : ML::GGUF::QwenImage21ConditioningBundle,
+  conditioning_b : ML::GGUF::QwenImage21ConditioningBundle,
+  solver : ML::GGUF::QwenImage21FlowMatchSolver,
+  latent_state_precision : ML::GGUF::QwenImage21LatentStatePrecision,
+) : Nil
+  request_a = requests[0]
+  request_b = requests[1]
+  unless request_a.steps.in?(2..100) && request_b.steps.in?(2..100)
+    raise ArgumentError.new("batch jobs A and B steps must be in 2..100")
+  end
+  unless request_a.steps == request_b.steps
+    raise ArgumentError.new("batch jobs A and B must use the same denoising schedule")
+  end
+  unless conditioning_a.image_width == conditioning_b.image_width &&
+         conditioning_a.image_height == conditioning_b.image_height &&
+         conditioning_a.latent_width == conditioning_b.latent_width &&
+         conditioning_a.latent_height == conditioning_b.latent_height &&
+         conditioning_a.img_shapes == conditioning_b.img_shapes
+    raise ArgumentError.new("batch jobs A and B must use the same image geometry")
+  end
+  unless conditioning_a.model_revision == conditioning_b.model_revision
+    raise ArgumentError.new("batch jobs A and B must use the same conditioning model revision")
+  end
+  unless conditioning_a.reference_latents.empty? && conditioning_b.reference_latents.empty?
+    raise ArgumentError.new("resident generation batches currently require text-to-image conditioning")
+  end
+  unless solver == ML::GGUF::QwenImage21FlowMatchSolver::Euler &&
+         latent_state_precision == ML::GGUF::QwenImage21LatentStatePrecision::Float32
+    raise ArgumentError.new("resident generation batches require float32 Euler generation")
+  end
+  if ENV["COGNI_IMAGE_DENOISE_STOP_AFTER"]? || ENV["COGNI_IMAGE_DENOISE_RESUME_FROM"]?
+    raise ArgumentError.new("resident generation batches do not support denoising checkpoints")
+  end
+  if ENV["QWEN_IMAGE21_STEP_LATENT_DIR"]? || ENV["QWEN_IMAGE21_STEP_HASHES"]? == "1"
+    raise ArgumentError.new("resident generation batches do not support step snapshots or hashes")
+  end
+  if ENV["QWEN_IMAGE21_PROFILE"]? == "phases"
+    raise ArgumentError.new("resident generation batches do not support phase profiling")
+  end
+end
+
+private def run_direct_generation_batch2(
+  gguf_path : String,
+  model_dir : String,
+  requests : Array(ML::QwenImage21::GenerationWorkerProtocol::Request),
+  conditioning_a : ML::GGUF::QwenImage21ConditioningBundle,
+  conditioning_b : ML::GGUF::QwenImage21ConditioningBundle,
+  timestep_precision : ML::GGUF::QwenImage21ModelTimestepPrecision,
+  decoder : ML::QwenImage21::Metal::VaeDecode::Decoder?,
+) : {ML::QwenImage21::Metal::VaeDecode::Decoder, ML::QwenImage21::GenerationWorkerProtocol::BatchReply}
+  request_a = requests[0]
+  request_b = requests[1]
+  steps = request_a.steps
+  step_observer = if ENV["QWEN_IMAGE21_STEP_TIMING"]? == "1"
+                    ->(index : Int32, sigma : Float32, timestep : Float32, elapsed : Time::Span) {
+                      puts "denoising_step index=#{index} sigma=#{sigma} timestep=#{timestep} " \
+                           "elapsed_ms=#{elapsed.total_milliseconds.round(3)} batch_pair=true"
+                      nil
+                    }
+                  else
+                    nil
+                  end
+
+  lease = ML::Metal::ProcessLease.acquire
+  model = nil.as(ML::GGUF::QwenImage21Weights?)
+  batch_results = nil.as(Tuple(ML::GGUF::QwenImage21MetalDenoisingResult,
+                               ML::GGUF::QwenImage21MetalDenoisingResult)?)
+  begin
+    load_started = Time.instant
+    active_model = ML::GGUF::QwenImage21Weights.from_gguf(gguf_path)
+    model = active_model
+    config = active_model.transformer_config
+    begin
+      ML::QwenImage21::ContextCapacity.check_denoiser_batch2!(
+        {conditioning_a.encoder_hidden_states_mask.size, conditioning_b.encoder_hidden_states_mask.size},
+        conditioning_a.latent_width * conditioning_a.latent_height,
+        config.hidden_dim, config.block.intermediate_dim, active_model.layers.size, File.size(gguf_path),
+      )
+    rescue error : ML::QwenImage21::ContextCapacity::Error
+      raise ArgumentError.new("#{ML::QwenImage21::ContextCapacity::ERROR_PREFIX}#{error.message}")
+    end
+    loaded_at = Time.instant
+
+    with_generation_autorelease_pool(-> do
+      batch_results = ML::GGUF::QwenImage21LatentDenoiser.run_metal_resident_batch2(
+        {conditioning_a, conditioning_b}, active_model.transformer_weights, config, steps,
+        step_observer: step_observer, timestep_precision: timestep_precision,
+      )
+    end)
+    denoised_at = Time.instant
+    results = batch_results.not_nil!
+    unless results[0].transformer_evaluations == steps && results[1].transformer_evaluations == steps
+      raise "paired denoiser returned unexpected per-job transformer counts"
+    end
+    unless results[0].final_readbacks == 0 && results[1].final_readbacks == 0
+      raise "paired denoiser read back a final transformer output"
+    end
+
+    active_model.close
+    model = nil
+    GC.collect
+    released_at = Time.instant
+    puts "generation_worker_batch_denoise prefix_builds=2 paired_steps=#{steps - 1} " \
+         "job_a_transformer_evaluations=#{results[0].transformer_evaluations} " \
+         "job_b_transformer_evaluations=#{results[1].transformer_evaluations} " \
+         "job_a_final_readbacks=#{results[0].final_readbacks} job_b_final_readbacks=#{results[1].final_readbacks}"
+    puts "timing model_load_ms=#{(loaded_at - load_started).total_milliseconds.round(3)} " \
+         "denoise_ms=#{(denoised_at - loaded_at).total_milliseconds.round(3)} " \
+         "dit_release_ms=#{(released_at - denoised_at).total_milliseconds.round(3)}"
+
+    dump_latents = ENV["COGNI_IMAGE_DUMP_GPU_LATENTS"]? == "1"
+    conditions = [conditioning_a, conditioning_b]
+    result_list = [results[0], results[1]]
+    replies = [] of ML::QwenImage21::GenerationWorkerProtocol::Reply
+    requests.zip(conditions).zip(result_list).each do |((job_request, conditioning), result)|
+      cache_hit = !decoder.nil?
+      decoder = decode_resident_rgba(
+        model_dir, job_request.image_path, result.buffer,
+        conditioning.latent_height, conditioning.latent_width, decoder,
+      )
+      if dump_latents
+        dump_started = Time.instant
+        write_latent_bundle(job_request.output_dir, conditioning, result.read_latents, steps,
+          ML::GGUF::QwenImage21FlowMatchSolver::Euler, timestep_precision,
+          ML::GGUF::QwenImage21LatentStatePrecision::Float32, gguf_path)
+        puts "timing latent_dump_ms=#{(Time.instant - dump_started).total_milliseconds.round(3)}"
+      end
+      result.release
+      GC.collect
+      metal_bytes = ML::Metal::Device.instance.current_allocated_size
+      buffer_peak_bytes = ML::MetalBuffer.stats[:peak_bytes]
+      raise "negative Metal allocation telemetry" if metal_bytes < 0 || buffer_peak_bytes < 0
+      unless File.file?(job_request.image_path) && File.size(job_request.image_path) > 0
+        raise IO::Error.new("Qwen generation worker batch job image is missing")
+      end
+      replies << ML::QwenImage21::GenerationWorkerProtocol::Reply.new(
+        cache_hit, metal_bytes.to_u64, buffer_peak_bytes.to_u64,
+      )
+    end
+
+    batch_reply = ML::QwenImage21::GenerationWorkerProtocol::BatchReply.new(replies)
+    batch_reply.validate!
+    {decoder.not_nil!, batch_reply}
+  ensure
+    if results = batch_results
+      results[0].release
+      results[1].release
+    end
+    model.try(&.close)
+    lease.close
+  end
+end
+
+private def parse_generation_settings
+  solver = begin
+    ML::GGUF::QwenImage21FlowMatchSolver.parse(ENV["QWEN_IMAGE21_SOLVER"]? || "euler")
+  rescue error : ArgumentError
+    raise ArgumentError.new("invalid QWEN_IMAGE21_SOLVER: #{error.message}")
+  end
+  timestep_precision = begin
+    ML::GGUF::QwenImage21ModelTimestepPrecision.parse(
+      ENV["QWEN_IMAGE21_TIMESTEP_PRECISION"]? || "float32"
+    )
+  rescue error : ArgumentError
+    raise ArgumentError.new("invalid QWEN_IMAGE21_TIMESTEP_PRECISION: #{error.message}")
+  end
+  latent_state_precision = begin
+    ML::GGUF::QwenImage21LatentStatePrecision.parse(
+      ENV["QWEN_IMAGE21_LATENT_STATE_PRECISION"]? || "float32"
+    )
+  rescue error : ArgumentError
+    raise ArgumentError.new("invalid QWEN_IMAGE21_LATENT_STATE_PRECISION: #{error.message}")
+  end
+  {solver: solver, timestep_precision: timestep_precision, latent_state_precision: latent_state_precision}
+end
+
 private def run_generation_worker(gguf_path : String, model_dir : String) : Nil
   raise ArgumentError.new("GGUF file not found: #{gguf_path}") unless File.file?(gguf_path)
   raise "Metal backend unavailable" unless ML::GGUF::QwenImage21MetalProjectionBackend.available?
@@ -577,46 +820,55 @@ private def run_generation_worker(gguf_path : String, model_dir : String) : Nil
   STDOUT.sync = true
   decoder = nil.as(ML::QwenImage21::Metal::VaeDecode::Decoder?)
   while line = STDIN.gets
-    request = ML::QwenImage21::GenerationWorkerProtocol::Request.from_json(line)
-    raise ArgumentError.new("steps must be in 2..100") unless request.steps.in?(2..100)
+    request = ML::QwenImage21::GenerationWorkerProtocol.parse_request(line)
+    case request
+    when ML::QwenImage21::GenerationWorkerProtocol::Request
+      raise ArgumentError.new("steps must be in 2..100") unless request.steps.in?(2..100)
 
-    conditioning = ML::GGUF::QwenImage21ConditioningBundle.load(request.conditioning_path)
-    solver = begin
-      ML::GGUF::QwenImage21FlowMatchSolver.parse(ENV["QWEN_IMAGE21_SOLVER"]? || "euler")
-    rescue error : ArgumentError
-      raise ArgumentError.new("invalid QWEN_IMAGE21_SOLVER: #{error.message}")
-    end
-    timestep_precision = begin
-      ML::GGUF::QwenImage21ModelTimestepPrecision.parse(
-        ENV["QWEN_IMAGE21_TIMESTEP_PRECISION"]? || "float32"
-      )
-    rescue error : ArgumentError
-      raise ArgumentError.new("invalid QWEN_IMAGE21_TIMESTEP_PRECISION: #{error.message}")
-    end
-    latent_state_precision = begin
-      ML::GGUF::QwenImage21LatentStatePrecision.parse(
-        ENV["QWEN_IMAGE21_LATENT_STATE_PRECISION"]? || "float32"
-      )
-    rescue error : ArgumentError
-      raise ArgumentError.new("invalid QWEN_IMAGE21_LATENT_STATE_PRECISION: #{error.message}")
-    end
+      conditioning = ML::GGUF::QwenImage21ConditioningBundle.load(request.conditioning_path)
+      settings = parse_generation_settings
 
-    step_latent_dir = resolve_new_step_latent_directory(
-      ENV["QWEN_IMAGE21_STEP_LATENT_DIR"]?, request.output_dir,
-    )
-    create_step_latent_directory(step_latent_dir)
-    if directory = step_latent_dir
-      puts "step_latent_snapshot_format directory=#{directory} layout=tokens_hwc " \
-           "channels=64 latent_height=#{conditioning.latent_height} " \
-           "latent_width=#{conditioning.latent_width} dtype=float32-le " \
-           "scaling=diffusers_normalized"
+      step_latent_dir = resolve_new_step_latent_directory(
+        ENV["QWEN_IMAGE21_STEP_LATENT_DIR"]?, request.output_dir,
+      )
+      create_step_latent_directory(step_latent_dir)
+      if directory = step_latent_dir
+        puts "step_latent_snapshot_format directory=#{directory} layout=tokens_hwc " \
+             "channels=64 latent_height=#{conditioning.latent_height} " \
+             "latent_width=#{conditioning.latent_width} dtype=float32-le " \
+             "scaling=diffusers_normalized"
+      end
+      decoder, reply = run_direct_generation(
+        gguf_path, model_dir, conditioning, request.output_dir, request.image_path,
+        request.steps, settings[:solver], settings[:timestep_precision], settings[:latent_state_precision],
+        step_latent_dir, decoder,
+      )
+      puts "#{ML::QwenImage21::GenerationWorkerProtocol::REPLY_PREFIX}#{reply.to_json}"
+    when ML::QwenImage21::GenerationWorkerProtocol::BatchRequest
+      requests = request.batch
+      dump_latents = ENV["COGNI_IMAGE_DUMP_GPU_LATENTS"]? == "1"
+      validate_generation_batch2_output_paths!(requests, dump_latents)
+      conditioning_a = begin
+        ML::GGUF::QwenImage21ConditioningBundle.load(requests[0].conditioning_path)
+      rescue error
+        raise ArgumentError.new("batch job A conditioning is invalid: #{error.message}")
+      end
+      conditioning_b = begin
+        ML::GGUF::QwenImage21ConditioningBundle.load(requests[1].conditioning_path)
+      rescue error
+        raise ArgumentError.new("batch job B conditioning is invalid: #{error.message}")
+      end
+      settings = parse_generation_settings
+      validate_generation_batch2_inputs!(
+        requests, conditioning_a, conditioning_b, settings[:solver], settings[:latent_state_precision],
+      )
+
+      decoder, reply = run_direct_generation_batch2(
+        gguf_path, model_dir, requests, conditioning_a, conditioning_b,
+        settings[:timestep_precision], decoder,
+      )
+      puts "#{ML::QwenImage21::GenerationWorkerProtocol::BATCH_REPLY_PREFIX}#{reply.to_json}"
     end
-    decoder, reply = run_direct_generation(
-      gguf_path, model_dir, conditioning, request.output_dir, request.image_path,
-      request.steps, solver, timestep_precision, latent_state_precision,
-      step_latent_dir, decoder,
-    )
-    puts "#{ML::QwenImage21::GenerationWorkerProtocol::REPLY_PREFIX}#{reply.to_json}"
   end
 end
 

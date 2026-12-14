@@ -449,6 +449,50 @@ describe ML::GGUF::QwenImage21MetalBlock do
       reference_stack.try(&.close)
       result.try(&.release)
     end
+
+    it "keeps independent text masks and latent bits when pairing either sample order" do
+      pending!("Metal is unavailable") unless ML::GGUF::QwenImage21MetalBlock.available?
+      config, weights = qwen_image21_resident_transformer_fixture
+      first, second = {3, 5}.map do |rows|
+        encoder = Array(Float32).new(rows * config.context_dim) do |index|
+          (((index * 19 + rows) % 23) - 11).to_f32 / 17.0_f32
+        end
+        initial = Array(Float32).new(8) { |index| (index * rows - 9).to_f32 / 21.0_f32 }
+        valid = Array(Bool).new(rows) { |index| index != 1 }
+        ML::GGUF::QwenImage21ConditioningBundle.new(
+          "sample #{rows}", rows.to_i64, "fixture", "fixture", 32, 32, 2, 2,
+          [StaticArray[1, 2, 2]], encoder, valid, Array(Bool).new(rows, false), initial,
+        )
+      end
+      cases = {first, second}
+      expected = cases.map do |item|
+        stack = ML::GGUF::QwenImage21MetalLayerStackBackend.new
+        result = ML::GGUF::QwenImage21LatentDenoiser.run_metal_resident(
+          item.initial_target_latents, item.reference_latents, item.encoder_hidden_states,
+          item.img_shapes, item.encoder_img_mask, weights, config, 3,
+          encoder_hidden_states_mask: item.encoder_hidden_states_mask, layer_stack_backend: stack,
+        )
+        result.read_latents.map(&.unsafe_as(UInt32))
+      ensure
+        result.try(&.release)
+        stack.try(&.close)
+      end
+      expected[0].should_not eq(expected[1])
+
+      {cases, {second, first}}.each_with_index do |order, order_index|
+        results = ML::GGUF::QwenImage21LatentDenoiser.run_metal_resident_batch2(order, weights, config, 3)
+        results.each_with_index do |result, sample_index|
+          result.transformer_evaluations.should eq(3)
+          result.final_readbacks.should eq(0)
+          result.diagnostic_readbacks.should eq(0)
+          result.buffer.storage_mode.should eq(ML::StorageMode::Private)
+          expected_index = (sample_index + order_index) % 2
+          result.read_latents.map(&.unsafe_as(UInt32)).should eq(expected[expected_index])
+        end
+      ensure
+        results.try { |pair| pair.each(&.release) }
+      end
+    end
   {% end %}
 
   it "certifies raw prefix inputs while ignoring changed target and target timestep" do

@@ -84,6 +84,24 @@ the usual final latent file after decode. Leave this flag unset for
 normal generation. With Studio timing enabled, `resident_path=1`
 identifies a completed direct handoff.
 
+The native worker also accepts an explicit two-image text-to-image
+request. Run `qwen_image21_generate_latents --worker MODEL.gguf MODEL_DIR`
+and send one JSON line with two existing conditioning manifests,
+matching image dimensions and step counts, and separate output paths.
+
+```json
+{"batch":[{"conditioning_path":"/tmp/first/conditioning/qwen_image21_conditioning.json","output_dir":"/tmp/first/latents","image_path":"/tmp/first/image.png","steps":12},{"conditioning_path":"/tmp/second/conditioning/qwen_image21_conditioning.json","output_dir":"/tmp/second/latents","image_path":"/tmp/second/image.png","steps":12}]}
+```
+
+The first step builds each prompt's own prefix cache. The following
+steps share the DiT projections and retain separate attention and Euler
+states. One resident VAE decodes the two GPU outputs in order. A
+`generation_worker_batch_reply=` line contains the two results in request
+order after both PNGs are written. Batch requests require FP32 Euler
+with no references, preview, resume or step snapshots. Both jobs must
+select the same Q8 projection route. Studio sends individual worker
+requests.
+
 ### SAM 3 click selection
 
 Build the optional [native SAM 3 point tracker](../scripts/sam3/README.md)

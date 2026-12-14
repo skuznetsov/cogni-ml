@@ -41515,3 +41515,32 @@ Refresh after source/toolchain/device/model/workload changes.
 - A separate Studio HTTP request for `layout` produced the same PNG
   with the diagnostic latent dump disabled. Studio shutdown reaped the
   generation worker.
+
+## Qwen Image 2.1 native batch of two (2026-12-14)
+
+- The native generation worker accepts an explicit two-job request for
+  compatible FP32 Euler text-to-image jobs. Step zero builds two prefix
+  caches. The next 11 steps of the 12-step panel share DiT projections
+  while keeping attention and Euler state per image. The worker decodes
+  each GPU latent with one resident VAE and replies in request order.
+  Studio continues to submit individual jobs.
+  See [the worker protocol](docs/qwen-image21-studio.md).
+- On M2 Max, with pinned conditioning for `type`, `layout`,
+  `materials`, and `scene` at 512×512 and 12 steps, mean request time
+  per frame was 32.39 s singly and 32.11 s paired. Mean denoise time
+  was 26.92 and 26.68 s per frame. The two batch replies arrived after
+  64.62 and 63.82 s. Sampled worker RSS peaked at 2.34 and 2.18 GiB,
+  process lifetime physical footprint at 8.36 and 8.40 GiB, and tracked
+  Metal buffers at 7.39 and 7.87 GiB, respectively.
+- All four FP32 latent payloads and PNGs matched the single requests and
+  the prior resident-worker run byte for byte. The trace recorded two
+  prefix builds, 11 shared projection steps, and zero transformer
+  readbacks per pair. At 32×64, aggregate row count alone crossed the
+  GEMV/GEMM threshold and changed both latents. Selecting projection
+  kernels from the per-image row count restored all four file matches.
+- Evidence is in `generation-quality/qwen-native-batch2/`. The final
+  replay is `runs/run-20261214T184109Z` and its config pins the inputs,
+  executable, and source diff. The timings start at worker submission
+  with conditioning already prepared. Repeat the panel and the
+  32×64 two-step check after changes to quantized kernel selection,
+  paired attention, FP32 Euler, or worker residency.

@@ -1,4 +1,5 @@
 require "../flow_match"
+require "../conditioning_bundle"
 require "./transformer"
 
 module ML::GGUF
@@ -148,27 +149,10 @@ module ML::GGUF
       condition_tokens = img_shapes.first(img_shapes.size - 1).sum { |shape| qwen_shape_tokens(shape) }
       raise ArgumentError.new("target latent size mismatch") unless initial_target_latents.size == target_tokens * config.input_dim
       raise ArgumentError.new("condition latent size mismatch") unless condition_latents.size == condition_tokens * config.input_dim
-      unless encoder_hidden_states.size.divisible_by?(config.context_dim)
-        raise ArgumentError.new("encoder hidden state size mismatch")
-      end
-      encoder_tokens = encoder_hidden_states.size // config.context_dim
-      raise ArgumentError.new("encoder image mask size mismatch") unless encoder_img_mask.size == encoder_tokens
-      unless target_tokens.divisible_by?(QwenImage21TransformerCPU::IMG_TOKENS_PER_SLOT)
-        raise ArgumentError.new("target image token count must be divisible by four")
-      end
-
-      transformer_mask = encoder_img_mask.dup
-      (target_tokens // QwenImage21TransformerCPU::IMG_TOKENS_PER_SLOT).times { transformer_mask << true }
-      layout = QwenImage21TransformerCPU.build_layout(
-        transformer_mask, img_shapes, encoder_tokens, encoder_hidden_states_mask,
+      layout, transformer_mask, prefix_tokens, encoder_tokens = resident_token_layout(
+        encoder_hidden_states, img_shapes, encoder_img_mask, encoder_hidden_states_mask,
+        config, target_tokens,
       )
-      prefix_tokens = layout.target_token_mask.index(true) ||
-                      raise ArgumentError.new("resident denoising target mask is empty")
-      unless layout.target_token_mask.first(prefix_tokens).none? &&
-             layout.target_token_mask[prefix_tokens..].all? &&
-             QwenImage21MetalRawPrefixCertificate.prefix_closed?(layout, prefix_tokens)
-        raise ArgumentError.new("resident denoising requires a closed image-only target suffix")
-      end
 
       schedule = QwenImage21FlowMatch.schedule(
         num_inference_steps, target_tokens, scheduler_config,
@@ -180,10 +164,7 @@ module ML::GGUF
         raise ArgumentError.new("resident text projection size mismatch")
       end
 
-      target_elements = target_tokens * config.output_dim
-      target_bytes = target_elements.to_i64 * sizeof(Float32)
-      raise ArgumentError.new("resident target extent exceeds Metal kernel bounds") if target_elements <= 0 || target_elements.to_u64 > UInt32::MAX
-      raise ArgumentError.new("resident target extent exceeds diagnostic blit bounds") if target_bytes > Int32::MAX
+      target_elements = resident_target_elements(target_tokens, config.output_dim)
       current_sample = ML::MetalBuffer.from_array(initial_target_latents, ML::StorageMode::Shared)
       transformer_evaluations = 0
       final_readbacks = 0
@@ -251,6 +232,181 @@ module ML::GGUF
         current_sample.release
         raise ex
       end
+    end
+
+    # Step zero builds the normal closed prefix separately for each sample.
+    # Later steps share transformer projections while retaining separate
+    # attention, scheduler states and borrowed VAE inputs.
+    def self.run_metal_resident_batch2(
+      conditionings : Tuple(QwenImage21ConditioningBundle, QwenImage21ConditioningBundle),
+      weights : QwenImage21TransformerWeights,
+      config : QwenImage21TransformerConfig,
+      num_inference_steps : Int32,
+      *,
+      step_observer : Proc(Int32, Float32, Float32, Time::Span, Nil)? = nil,
+      timestep_precision : QwenImage21ModelTimestepPrecision = QwenImage21ModelTimestepPrecision::Float32,
+    ) : Tuple(QwenImage21MetalDenoisingResult, QwenImage21MetalDenoisingResult)
+      unless conditionings.all? { |item| item.img_shapes.size == 1 && item.reference_latents.empty? && item.encoder_img_mask.none? }
+        raise ArgumentError.new("paired resident denoising requires text-to-image conditioning")
+      end
+      unless conditionings[0].img_shapes == conditionings[1].img_shapes
+        raise ArgumentError.new("paired resident denoising requires equal target geometry")
+      end
+      QwenImage21TransformerCPU.validate_weights_for_resident(weights, config)
+      raise ArgumentError.new("resident denoising requires equal input and output dimensions") unless config.input_dim == config.output_dim
+      raise ArgumentError.new("resident denoising requires causal target conditioning") unless config.causal_condition
+      raise ArgumentError.new("Qwen-Image Metal layer stack is unavailable") unless QwenImage21MetalLayerStackBackend.available?
+
+      target_tokens = qwen_shape_tokens(conditionings[0].img_shapes.last)
+      target_elements = resident_target_elements(target_tokens, config.output_dim)
+      unless conditionings.all? { |item| item.initial_target_latents.size == target_elements }
+        raise ArgumentError.new("target latent size mismatch")
+      end
+      schedule = QwenImage21FlowMatch.schedule(num_inference_steps, target_tokens)
+      backend = QwenImage21MetalProjectionBackend.new(strict: true)
+      inputs = conditionings.map do |conditioning|
+        layout, mask, prefix_tokens, encoder_tokens = resident_token_layout(
+          conditioning.encoder_hidden_states, conditioning.img_shapes,
+          conditioning.encoder_img_mask, conditioning.encoder_hidden_states_mask,
+          config, target_tokens,
+        )
+        projected_text = QwenImage21TransformerCPU.project_text_for_resident(
+          conditioning.encoder_hidden_states, encoder_tokens, weights, config, backend,
+        )
+        unless projected_text.size == encoder_tokens * config.hidden_dim
+          raise ArgumentError.new("resident text projection size mismatch")
+        end
+        source_rows = Array(Int32).new(layout.token_count) do |row|
+          row < encoder_tokens ? row : -(row - encoder_tokens + 1)
+        end
+        {layout: layout, mask: mask, prefix_tokens: prefix_tokens, projected_text: projected_text,
+         source_rows: source_rows}
+      end
+
+      stacks = {QwenImage21MetalLayerStackBackend.new, QwenImage21MetalLayerStackBackend.new}
+      samples = [] of ML::MetalBuffer
+      final_readbacks = StaticArray[0, 0]
+      begin
+        conditionings.each do |conditioning|
+          samples << ML::MetalBuffer.from_array(conditioning.initial_target_latents, ML::StorageMode::Shared)
+        end
+        schedule.step_count.times do |index|
+          step_started_at = Time.instant if step_observer
+          timestep = schedule.model_timestep(index, timestep_precision)
+          time_input = QwenImage21TransformerCPU.time_embedding_for_resident(timestep, config)
+          delta = schedule.sigmas[index + 1] - schedule.sigmas[index]
+          if index == 0
+            stacks.each_with_index do |stack, sample_index|
+              conditioning = conditionings[sample_index]
+              input = inputs[sample_index]
+              model_output = stack.forward_resident_cached_input_buffer(
+                conditioning.initial_target_latents, conditioning.encoder_hidden_states,
+                input[:projected_text], time_input, input[:mask], input[:layout],
+                weights, config, input[:prefix_tokens],
+              )
+              begin
+                next_sample = QwenImage21MetalFlowMatch.euler_step(
+                  samples[sample_index], model_output, input[:prefix_tokens] * config.output_dim,
+                  target_elements, delta,
+                )
+                samples[sample_index].release
+                samples[sample_index] = next_sample
+                final_readbacks[sample_index] += stack.last_stats.not_nil!.final_readbacks
+              ensure
+                model_output.release
+              end
+            end
+          else
+            paired_inputs = {0, 1}.map do |sample_index|
+              conditioning = conditionings[sample_index]
+              item = inputs[sample_index]
+              input = QwenImage21MetalResidentInput.new(
+                conditioning.reference_latents, item[:projected_text], time_input,
+                item[:source_rows], item[:layout].target_token_mask,
+                weights.img_in, weights.timestep_linear_1, weights.timestep_linear_2,
+                weights.modulation, weights.norm_out_linear, samples[sample_index], target_tokens,
+              )
+              QwenImage21MetalCachedTargetPairInput.new(
+                input, item[:layout], conditioning.reference_latents,
+                conditioning.encoder_hidden_states, item[:prefix_tokens],
+              )
+            end
+            model_output = stacks[0].forward_resident_cached_target_pair_buffer(
+              stacks[1], paired_inputs[0], paired_inputs[1], weights, config,
+            )
+            begin
+              unless model_output.element_count == 2_i64 * target_elements
+                raise ArgumentError.new("paired target projection size mismatch")
+              end
+              samples.each_with_index do |sample, sample_index|
+                next_sample = QwenImage21MetalFlowMatch.euler_step(
+                  sample, model_output, sample_index * target_elements, target_elements, delta,
+                )
+                sample.release
+                samples[sample_index] = next_sample
+                final_readbacks[sample_index] += stacks[sample_index].last_stats.not_nil!.final_readbacks
+              end
+            ensure
+              model_output.release
+            end
+          end
+          if observer = step_observer
+            observer.call(index, schedule.sigmas[index], schedule.timesteps[index], Time.instant - step_started_at.not_nil!)
+          end
+        end
+        unless stacks.all? { |stack| stack.prefix_cache_builds == 1 && stack.prefix_cache_hits == schedule.step_count - 1 }
+          raise ArgumentError.new("paired denoising did not complete the certified prefix route")
+        end
+        {
+          QwenImage21MetalDenoisingResult.new(samples[0], target_elements, stacks[0].invocations, final_readbacks[0]),
+          QwenImage21MetalDenoisingResult.new(samples[1], target_elements, stacks[1].invocations, final_readbacks[1]),
+        }
+      rescue ex
+        samples.each(&.release)
+        raise ex
+      ensure
+        stacks.each(&.close)
+      end
+    end
+
+    private def self.resident_token_layout(
+      encoder_hidden_states : Array(Float32),
+      img_shapes : Array(StaticArray(Int32, 3)),
+      encoder_img_mask : Array(Bool),
+      encoder_hidden_states_mask : Array(Bool)?,
+      config : QwenImage21TransformerConfig,
+      target_tokens : Int32,
+    )
+      unless encoder_hidden_states.size.divisible_by?(config.context_dim)
+        raise ArgumentError.new("encoder hidden state size mismatch")
+      end
+      encoder_tokens = encoder_hidden_states.size // config.context_dim
+      raise ArgumentError.new("encoder image mask size mismatch") unless encoder_img_mask.size == encoder_tokens
+      unless target_tokens.divisible_by?(QwenImage21TransformerCPU::IMG_TOKENS_PER_SLOT)
+        raise ArgumentError.new("target image token count must be divisible by four")
+      end
+
+      transformer_mask = encoder_img_mask.dup
+      (target_tokens // QwenImage21TransformerCPU::IMG_TOKENS_PER_SLOT).times { transformer_mask << true }
+      layout = QwenImage21TransformerCPU.build_layout(
+        transformer_mask, img_shapes, encoder_tokens, encoder_hidden_states_mask,
+      )
+      prefix_tokens = layout.target_token_mask.index(true) ||
+                      raise ArgumentError.new("resident denoising target mask is empty")
+      unless layout.target_token_mask.first(prefix_tokens).none? &&
+             layout.target_token_mask[prefix_tokens..].all? &&
+             QwenImage21MetalRawPrefixCertificate.prefix_closed?(layout, prefix_tokens)
+        raise ArgumentError.new("resident denoising requires a closed image-only target suffix")
+      end
+      {layout, transformer_mask, prefix_tokens, encoder_tokens}
+    end
+
+    private def self.resident_target_elements(target_tokens : Int32, dim : Int32) : Int32
+      target_elements = target_tokens * dim
+      target_bytes = target_elements.to_i64 * sizeof(Float32)
+      raise ArgumentError.new("resident target extent exceeds Metal kernel bounds") if target_elements <= 0 || target_elements.to_u64 > UInt32::MAX
+      raise ArgumentError.new("resident target extent exceeds diagnostic blit bounds") if target_bytes > Int32::MAX
+      target_elements
     end
 
     private def self.qwen_shape_tokens(shape : StaticArray(Int32, 3)) : Int32

@@ -30,14 +30,16 @@ require "./expert_projection"
       def self.encode(encoder : ML::Metal::ComputeEncoder, type : TensorType,
                      weights : ExpertProjection::View, input : ExpertProjection::View,
                      output : ExpertProjection::View, in_dim : Int32, out_dim : Int32,
-                     tokens : Int32) : Bool
+                     tokens : Int32, *, route_tokens : Int32? = nil) : Bool
         return false unless tokens.in?(1..MAX_TOKENS) && in_dim > 0 && out_dim > 0
         return false if tokens == 1 && !type.q8_0?
         return false unless in_dim % type.block_elements == 0
+        selection_tokens = route_tokens || tokens
+        return false unless selection_tokens.in?(1..MAX_TOKENS)
         tile_rows = OUTPUTS_PER_GROUP
         tile_tokens = TOKENS_PER_GROUP
         full_tiles = tokens % MATRIX_TILE == 0
-        wide_rows = tokens.in?(WIDE_MATRIX_BATCH_TOKENS) && in_dim >= 256 &&
+        wide_rows = selection_tokens.in?(WIDE_MATRIX_BATCH_TOKENS) && in_dim >= 256 &&
                     out_dim % BLOCKED_MATRIX_CHANNELS == 0 &&
                     ML::Metal::Device.instance.max_threads_per_threadgroup >= 2 * THREADS_PER_GROUP
         blocked_kernel = if (full_tiles || tokens >= BLOCKED_PARTIAL_MIN_TOKENS) && in_dim % MATRIX_TILE == 0

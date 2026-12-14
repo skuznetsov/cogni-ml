@@ -226,6 +226,12 @@ describe ML::QwenImage21::ContextCapacity do
     capacity.available_bytes(0_i64, 64_i64 * gib).should eq(0)
   end
 
+  it "rejects paired activation extents beyond the native indexing limit" do
+    expect_raises(ML::QwenImage21::ContextCapacity::Error, /paired denoiser.*activation indexing/) do
+      ML::QwenImage21::ContextCapacity.check_denoiser_batch2!({64, 80}, 16_000, 4096, 12_288, 32, 1_i64 << 30)
+    end
+  end
+
   it "enforces raw positions and the on-disk representation separately" do
     capacity = ML::QwenImage21::ContextCapacity
     max_rows = ML::GGUF::QwenImage21ConditioningBundle::MAX_ENCODER_ROWS

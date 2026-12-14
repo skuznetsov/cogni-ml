@@ -650,7 +650,8 @@ module ML
                                      out_dim : Int32,
                                      batch : Int32 = 1,
                                      profile_shape : Bool = true,
-                                     route_qw : QuantWeight? = nil) : Nil
+                                     route_qw : QuantWeight? = nil,
+                                     route_batch : Int32? = nil) : Nil
           if profile_shape
             quant_name, block_bytes, block_elems = gemv_profile_quant(pipeline)
             blocks_per_row = (in_dim + block_elems - 1) // block_elems
@@ -660,18 +661,19 @@ module ML
           actual_pipeline = pipeline
           rows_per_tg = gemv_rows_per_tg_for(pipeline)
           threads_per_tg = gemv_threads_per_tg_for(pipeline)
-          if q4_gemv_x16_enabled?(route_qw) && batch <= GEMM_BATCH_THRESHOLD && pipeline.same?(mv_pipeline) && (in_dim % QK_K == 0)
+          selection_batch = route_batch || batch
+          if q4_gemv_x16_enabled?(route_qw) && selection_batch <= GEMM_BATCH_THRESHOLD && pipeline.same?(mv_pipeline) && (in_dim % QK_K == 0)
             actual_pipeline = mv_q4_x16_pipeline
             rows_per_tg = MV_Q4_NSG * 2
             threads_per_tg = MV_Q4_NSG * 32
-          elsif q4_gemv_shape_layout_enabled?(route_qw) && batch <= GEMM_BATCH_THRESHOLD && pipeline.same?(mv_pipeline)
+          elsif q4_gemv_shape_layout_enabled?(route_qw) && selection_batch <= GEMM_BATCH_THRESHOLD && pipeline.same?(mv_pipeline)
             if layout = q4_gemv_shape_layout(in_dim, out_dim)
               nsg, nr0 = layout
               actual_pipeline = mv_q4_layout_pipeline(nsg, nr0)
               rows_per_tg = nsg * nr0
               threads_per_tg = nsg * 32
             end
-          elsif q6_gemv_shape_layout_enabled? && batch <= GEMM_BATCH_THRESHOLD && pipeline.same?(mv6_pipeline)
+          elsif q6_gemv_shape_layout_enabled? && selection_batch <= GEMM_BATCH_THRESHOLD && pipeline.same?(mv6_pipeline)
             if layout = q6_gemv_shape_layout(in_dim, out_dim)
               nsg, nr0 = layout
               actual_pipeline = mv_q6_layout_pipeline(nsg, nr0)
@@ -1373,16 +1375,18 @@ module ML
                                        w_offset : Int64,
                                        in_dim : Int32,
                                        out_dim : Int32,
-                                       batch : Int32) : Nil
+                                       batch : Int32,
+                                       *, route_batch : Int32? = nil) : Nil
+          selection_batch = route_batch || batch
           force_small_q4_gemv = small_q4_gemv_enabled? && qw.type.q4_k? && out_dim <= 64
-          use_q4_h16 = q4_h16_gemm_enabled? && qw.type.q4_k? && batch > GEMM_BATCH_THRESHOLD && !force_small_q4_gemv
+          use_q4_h16 = q4_h16_gemm_enabled? && qw.type.q4_k? && selection_batch > GEMM_BATCH_THRESHOLD && !force_small_q4_gemv
           route = if use_q4_h16
                     "q4_h16_gemm"
-                  elsif qw.type.q4_k? && batch > GEMM_BATCH_THRESHOLD && !force_small_q4_gemv
+                  elsif qw.type.q4_k? && selection_batch > GEMM_BATCH_THRESHOLD && !force_small_q4_gemv
                     "q4_gemm"
-                  elsif q56_batch_gemm_enabled? && qw.type.q5_k? && batch > GEMM_BATCH_THRESHOLD
+                  elsif q56_batch_gemm_enabled? && qw.type.q5_k? && selection_batch > GEMM_BATCH_THRESHOLD
                     "q5_gemm"
-                  elsif q56_batch_gemm_enabled? && qw.type.q6_k? && batch > GEMM_BATCH_THRESHOLD
+                  elsif q56_batch_gemm_enabled? && qw.type.q6_k? && selection_batch > GEMM_BATCH_THRESHOLD
                     "q6_gemm"
                   else
                     "gemv"
@@ -1391,14 +1395,18 @@ module ML
 
           if use_q4_h16
             encode_q4k_gemm_h16(enc, x_buf, out_buf, w_buf, w_offset, in_dim, out_dim, batch)
-          elsif qw.type.q4_k? && batch > GEMM_BATCH_THRESHOLD && !force_small_q4_gemv
+          elsif qw.type.q4_k? && selection_batch > GEMM_BATCH_THRESHOLD && !force_small_q4_gemv
             encode_q4k_gemm(enc, x_buf, out_buf, w_buf, w_offset, in_dim, out_dim, batch)
-          elsif q56_batch_gemm_enabled? && qw.type.q5_k? && batch > GEMM_BATCH_THRESHOLD
+          elsif q56_batch_gemm_enabled? && qw.type.q5_k? && selection_batch > GEMM_BATCH_THRESHOLD
             encode_q56k_gemm_f32(enc, mm5_f32out_pipeline, x_buf, out_buf, w_buf, w_offset, in_dim, out_dim, batch)
-          elsif q56_batch_gemm_enabled? && qw.type.q6_k? && batch > GEMM_BATCH_THRESHOLD
+          elsif q56_batch_gemm_enabled? && qw.type.q6_k? && selection_batch > GEMM_BATCH_THRESHOLD
             encode_q56k_gemm_f32(enc, mm6_f32out_pipeline, x_buf, out_buf, w_buf, w_offset, in_dim, out_dim, batch)
           else
-            encode_gemv(enc, gemv_pipeline, x_buf, out_buf, w_buf, w_offset, in_dim, out_dim, batch, profile_shape: false, route_qw: qw)
+            encode_gemv(
+              enc, gemv_pipeline, x_buf, out_buf, w_buf, w_offset,
+              in_dim, out_dim, batch, profile_shape: false, route_qw: qw,
+              route_batch: selection_batch,
+            )
           end
         end
 
@@ -1489,15 +1497,17 @@ module ML
                                                 w_offset : Int64,
                                                 in_dim : Int32,
                                                 out_dim : Int32,
-                                                batch : Int32) : Bool
+                                                batch : Int32,
+                                                *, route_batch : Int32? = nil) : Bool
+          selection_batch = route_batch || batch
           force_small_q4_gemv = small_q4_gemv_enabled? && qw.type.q4_k? && out_dim <= 64
-          if q4_h16_gemm_enabled? && qw.type.q4_k? && batch > GEMM_BATCH_THRESHOLD && !force_small_q4_gemv
+          if q4_h16_gemm_enabled? && qw.type.q4_k? && selection_batch > GEMM_BATCH_THRESHOLD && !force_small_q4_gemv
             Profile.bump_matmul_shape("q4_h16_gemm #{qw.type.name} #{in_dim}x#{out_dim} b#{batch}", qw.raw.size.to_i64)
             encode_q4k_gemm_h16_from_h16(enc, x16_buf, out_buf, w_buf, w_offset, in_dim, out_dim, batch)
-          elsif q56_batch_gemm_enabled? && qw.type.q5_k? && batch > GEMM_BATCH_THRESHOLD
+          elsif q56_batch_gemm_enabled? && qw.type.q5_k? && selection_batch > GEMM_BATCH_THRESHOLD
             Profile.bump_matmul_shape("q5_gemm #{qw.type.name} #{in_dim}x#{out_dim} b#{batch}", qw.raw.size.to_i64)
             encode_q56k_gemm_f32_from_h16(enc, mm5_f32out_pipeline, x16_buf, out_buf, w_buf, w_offset, in_dim, out_dim, batch)
-          elsif q56_batch_gemm_enabled? && qw.type.q6_k? && batch > GEMM_BATCH_THRESHOLD
+          elsif q56_batch_gemm_enabled? && qw.type.q6_k? && selection_batch > GEMM_BATCH_THRESHOLD
             Profile.bump_matmul_shape("q6_gemm #{qw.type.name} #{in_dim}x#{out_dim} b#{batch}", qw.raw.size.to_i64)
             encode_q56k_gemm_f32_from_h16(enc, mm6_f32out_pipeline, x16_buf, out_buf, w_buf, w_offset, in_dim, out_dim, batch)
           else
@@ -2593,7 +2603,9 @@ module ML
                                          x_buf : ML::MetalBuffer,
                                          out_buf : ML::MetalBuffer,
                                          batch : Int32 = 1, *, q56_wide : Bool = false,
-                                         q56_wide_128 : Bool = false, q5_mm128_input_first : Bool = false) : Bool
+                                         q56_wide_128 : Bool = false,
+                                         q5_mm128_input_first : Bool = false,
+                                         route_batch : Int32? = nil) : Bool
           return false if batch <= 0
           return false if x_buf.size < batch.to_i64 * qw.in_dim * sizeof(Float32)
           return false if out_buf.size < batch.to_i64 * qw.out_dim * sizeof(Float32)
@@ -2602,8 +2614,10 @@ module ML
           pipeline = gemv_pipeline_for(qw)
           return false if pipeline.nil?
           w_buf, w_off = weight_slot(qw)
+          selection_batch = route_batch || batch
+          return false if selection_batch <= 0
 
-          if q56_wide && q56_batch_gemm_enabled? && batch > GEMM_BATCH_THRESHOLD &&
+          if q56_wide && q56_batch_gemm_enabled? && selection_batch > GEMM_BATCH_THRESHOLD &&
              (qw.type.q5_k? || qw.type.q6_k?)
             tile_rows = q56_wide_128 ? MM128_SG8_NR1 : MM64_NR1
             input_first = q5_mm128_input_first && q56_wide_128 && qw.type.q5_k?
@@ -2613,7 +2627,10 @@ module ML
             Profile.bump_matmul_shape("#{route} #{qw.type.name} #{qw.in_dim}x#{qw.out_dim} b#{batch}#{profile_route_tag(qw)}", qw.raw.size.to_i64)
             encode_q56k_gemm_f32(enc, wide_pipeline, x_buf, out_buf, w_buf, w_off, qw.in_dim, qw.out_dim, batch, tile_rows)
           else
-            encode_matmul(enc, pipeline, qw, x_buf, out_buf, w_buf, w_off, qw.in_dim, qw.out_dim, batch)
+            encode_matmul(
+              enc, pipeline, qw, x_buf, out_buf, w_buf, w_off,
+              qw.in_dim, qw.out_dim, batch, route_batch: selection_batch,
+            )
           end
           true
         end
@@ -2687,11 +2704,14 @@ module ML
                                                qws : Array(QuantWeight),
                                                x_buf : ML::MetalBuffer,
                                                out_bufs : Array(ML::MetalBuffer),
-                                               batch : Int32 = 1) : Bool
+                                               batch : Int32 = 1,
+                                               *, route_batch : Int32? = nil) : Bool
           return false if batch <= 0
           return false if qws.empty? || qws.size != out_bufs.size
           in_dim = qws[0].in_dim
           return false if x_buf.size < batch.to_i64 * in_dim * sizeof(Float32)
+          selection_batch = route_batch || batch
+          return false if selection_batch <= 0
 
           slots = [] of {ML::Metal::ComputePipeline, ML::MetalBuffer, Int64, QuantWeight, ML::MetalBuffer}
           qws.each_with_index do |qw, i|
@@ -2705,7 +2725,9 @@ module ML
           end
 
           ML::Metal::Device.init!
-          if matmul_many_shared_h16_enabled?(batch) && batch > GEMM_BATCH_THRESHOLD && qws.all? { |qw| h16_batch_gemm_candidate?(qw, batch) }
+          if matmul_many_shared_h16_enabled?(selection_batch) &&
+             selection_batch > GEMM_BATCH_THRESHOLD &&
+             qws.all? { |qw| h16_batch_gemm_candidate?(qw, selection_batch) }
             x16_buf = Scratch.get(:matmul_many_x16, batch.to_i64 * in_dim * 2_i64)
             Profile.bump_conversion("f32_to_f16 matmul_many_shared_input #{in_dim} b#{batch}", (batch * in_dim).to_i64 * 6_i64)
             enc.set_pipeline(f32_to_f16_pipeline)
@@ -2715,13 +2737,19 @@ module ML
             enc.dispatch_1d(batch * in_dim, 256)
 
             slots.each do |_pipeline, w_buf, w_off, qw, out_buf|
-              return false unless encode_matmul_from_h16(enc, qw, x16_buf, out_buf, w_buf, w_off, qw.in_dim, qw.out_dim, batch)
+              return false unless encode_matmul_from_h16(
+                enc, qw, x16_buf, out_buf, w_buf, w_off,
+                qw.in_dim, qw.out_dim, batch, route_batch: selection_batch,
+              )
             end
             return true
           end
 
           slots.each do |pipeline, w_buf, w_off, qw, out_buf|
-            encode_matmul(enc, pipeline, qw, x_buf, out_buf, w_buf, w_off, qw.in_dim, qw.out_dim, batch)
+            encode_matmul(
+              enc, pipeline, qw, x_buf, out_buf, w_buf, w_off,
+              qw.in_dim, qw.out_dim, batch, route_batch: selection_batch,
+            )
           end
           true
         end

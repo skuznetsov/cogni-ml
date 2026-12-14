@@ -77,6 +77,23 @@ module ML::QwenImage21::ContextCapacity
     check_budget!("Metal denoiser", retained_rows, reference_slots, bytes, metal_headroom)
   end
 
+  def check_denoiser_batch2!(retained_rows : Tuple(Int32, Int32), target_rows : Int32,
+                             hidden : Int32, intermediate : Int32, layers : Int32, weight_bytes : Int64) : Nil
+    total_rows = retained_rows[0] + retained_rows[1]
+    joint = total_rows.to_i64 + 2_i64 * target_rows
+    if joint * 2 * intermediate * sizeof(Float32) > Int32::MAX
+      raise Error.new("Qwen-Image 2.1 paired denoiser exceeds native activation indexing")
+    end
+    # The two requests retain independent prefix caches and share one weight
+    # upload. Use the sum of both full scratch estimates for admission.
+    bytes = weight_bytes + retained_rows.sum do |rows|
+      denoiser_bytes(rows, 0, target_rows, hidden, intermediate, layers, 0_i64)
+    end
+    device = ML::Metal::Device.instance
+    metal_headroom = device.recommended_working_set_size - device.current_allocated_size
+    check_budget!("paired Metal denoiser", total_rows, 0, bytes, metal_headroom)
+  end
+
   def available_bytes(physical : Int64, reclaimable : Int64, metal_headroom : Int64? = nil) : Int64
     return 0_i64 unless physical > 0 && reclaimable.in?(0_i64..physical)
     reserve = Math.max(2_i64 * GIB, physical // 10)
