@@ -84,6 +84,10 @@ module ML::QwenImage21::Studio
       raise ex
     end
 
+    def unload : Nil
+      @mutex.synchronize { stop }
+    end
+
     def close : Nil
       @mutex.synchronize do
         @closed = true

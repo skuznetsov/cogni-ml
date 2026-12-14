@@ -30,6 +30,31 @@
         end
       end
 
+      # Owns the final sample buffer after denoiser scratch and weights are
+      # released. The VAE consumes this buffer directly, then the caller
+      # releases it after decoding (or after an optional diagnostic dump).
+      class ResidentLatent
+        getter buffer : ML::MetalBuffer
+        getter elements : Int32
+
+        def initialize(@buffer : ML::MetalBuffer, @elements : Int32)
+        end
+
+        def release : Nil
+          @buffer.release
+        end
+      end
+
+      private struct SegmentOutput
+        getter latents : Array(Float32)?
+        getter checkpoint_state : Array(Float32)?
+        getter resident_latent : ResidentLatent?
+
+        def initialize(@latents : Array(Float32)? = nil, @checkpoint_state : Array(Float32)? = nil,
+                       @resident_latent : ResidentLatent? = nil)
+        end
+      end
+
       private def initialize(@boundary : DenoiserBoundary, @layers : Array(TextToImageBlock))
       end
 
@@ -45,6 +70,25 @@
           boundary.release
           raise ex
         end
+      end
+
+      # Cheap shell-driver preflight: reject unsupported direct handoffs before
+      # loading the packed denoiser. References remain on the legacy path.
+      def self.gpu_resident_eligible?(input : String, width : Int32, height : Int32) : Bool
+        return false unless width == 512 && height == 512
+        checkpoint = nil.as(Checkpoint?)
+        checkpoint = Checkpoint.new(input)
+        tensors = checkpoint.not_nil!.tensors
+        text = tensors["text"]?
+        latent = tensors["latent"]?
+        return false unless text && latent && !tensors.has_key?("reference")
+        text.dtype == DType::F32 && text.shape.size == 2 &&
+          text.shape[1] == TEXT_CHANNELS && text.shape[0] > 0 &&
+          latent.dtype == DType::F32 && latent.shape == [1024_i64, LATENT_CHANNELS.to_i64]
+      rescue
+        false
+      ensure
+        checkpoint.try(&.close)
       end
 
       def release : Nil
@@ -67,8 +111,38 @@
                            start_step : Int32, stop_after : Int32,
                            initial_latent : Array(Float32)? = nil,
                            &observe : Int32, Float64 ->) : GenerationResult
+        result = run_segment(input, width, height, tiled_attention: tiled_attention,
+          start_step: start_step, stop_after: stop_after, initial_latent: initial_latent,
+          resident_output: false) do |step, seconds|
+          observe.call(step, seconds)
+        end
+        GenerationResult.new(result.latents.not_nil!, result.checkpoint_state)
+      end
+
+      # Full-schedule standard text-to-image output. The returned buffer is
+      # detached from denoiser-owned scratch and remains valid after `release`.
+      def generate_resident(input : String, width : Int32, height : Int32, *, tiled_attention : Bool = false,
+                            &observe : Int32, Float64 ->) : ResidentLatent
+        unless width == 512 && height == 512
+          raise ArgumentError.new("GPU-resident Ideogram handoff currently supports 512x512 text-to-image")
+        end
+        result = run_segment(input, width, height, tiled_attention: tiled_attention,
+          start_step: 0, stop_after: FlowMatch::DEFAULT_NUM_STEPS, initial_latent: nil,
+          resident_output: true) do |step, seconds|
+          observe.call(step, seconds)
+        end
+        result.resident_latent.not_nil!
+      end
+
+      private def run_segment(input : String, width : Int32, height : Int32, *, tiled_attention : Bool,
+                              start_step : Int32, stop_after : Int32, initial_latent : Array(Float32)?,
+                              resident_output : Bool,
+                              &observe : Int32, Float64 ->) : SegmentOutput
         unless width > 0 && height > 0 && width % PIXELS_PER_TOKEN == 0 && height % PIXELS_PER_TOKEN == 0
           raise ArgumentError.new("Ideogram width and height must be positive multiples of 16")
+        end
+        if resident_output && (start_step != 0 || stop_after != FlowMatch::DEFAULT_NUM_STEPS || initial_latent)
+          raise ArgumentError.new("GPU-resident Ideogram handoff does not support preview or resume")
         end
         image_rows = (width.to_i64 // PIXELS_PER_TOKEN) * (height.to_i64 // PIXELS_PER_TOKEN)
         unless image_rows * LATENT_CHANNELS <= Int32::MAX
@@ -88,6 +162,9 @@
           end
           text_tokens = text_rows.to_i32
           reference_info = tensors["reference"]?
+          if resident_output && reference_info
+            raise ArgumentError.new("GPU-resident Ideogram handoff currently requires text-to-image without references")
+          end
           reference_tokens = if reference_info
                                reference_rows = reference_info.shape.first? || 0_i64
                                unless reference_info.dtype == DType::F32 &&
@@ -165,14 +242,19 @@
             end
             observe.call(step, (Time.instant - started).total_seconds)
           end
-          state = latent.read(image_tokens * LATENT_CHANNELS)
-          raise "Ideogram denoiser produced non-finite latents" unless state.all?(&.finite?)
-          if clean = clean_estimate
-            preview = clean.read(image_tokens * LATENT_CHANNELS)
-            raise "Ideogram clean estimate produced non-finite latents" unless preview.all?(&.finite?)
-            GenerationResult.new(preview, state)
+          if resident_output
+            buffers.delete(latent)
+            SegmentOutput.new(resident_latent: ResidentLatent.new(latent, image_tokens * LATENT_CHANNELS))
           else
-            GenerationResult.new(state)
+            state = latent.read(image_tokens * LATENT_CHANNELS)
+            raise "Ideogram denoiser produced non-finite latents" unless state.all?(&.finite?)
+            if clean = clean_estimate
+              preview = clean.read(image_tokens * LATENT_CHANNELS)
+              raise "Ideogram clean estimate produced non-finite latents" unless preview.all?(&.finite?)
+              SegmentOutput.new(preview, state)
+            else
+              SegmentOutput.new(state)
+            end
           end
         ensure
           block_work.try(&.release)

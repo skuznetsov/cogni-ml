@@ -215,7 +215,13 @@ module ML::QwenImage21::Studio
       launcher = token.model == QWEN_MODEL ? DEFAULT_QWEN_LAUNCHER : @ideogram_launcher
       raise ArgumentError.new("native image launcher is unavailable") unless File::Info.executable?(launcher)
 
-      resident = @resident_vae if token.model == QWEN_MODEL
+      if token.model == QWEN_MODEL
+        if qwen_gpu_resident_latents?(input)
+          @resident_vae.try(&.unload)
+        else
+          resident = @resident_vae
+        end
+      end
       log_path = File.join(File.dirname(output_dir), "#{token.job_id}.log")
       progress_stage = nil.as(String?)
       progress_step = nil.as(Int32?)
@@ -406,7 +412,7 @@ module ML::QwenImage21::Studio
       File.each_line(log_path) do |line|
         if match = line.match(/\Astudio_stage=(conditioning|denoising|decoding)\z/)
           stage = match[1]
-        elsif line.matches?(/\A(?:timing (?:[a-z_]+_ms=[\d.]+ ?)+|(?:load|text|denoise|decode)_seconds=[\d.]+|conditioning_worker_pid=\d+ conditioning_request_ms=[\d.]+|conditioning_worker_fallback=true|vae_worker_fallback=true|text_metal_weights (?:[a-z_]+=\d+ ?)+|vae_worker_pid=\d+ vae_cache_hit=(?:true|false) (?:[a-z_]+=[\d.]+ ?)+|denoising_step index=\d+ .*|step=\d+ seconds=[\d.]+)\z/)
+        elsif line.matches?(/\A(?:timing (?:[a-z_]+_ms=[\d.]+ ?)+|(?:load|text|denoise|decode|denoise_load|dit_release|vae_(?:load|input|decode)|rgb_conversion|png_write|total|latent_dump)_seconds=[\d.]+|resident_path=1|conditioning_worker_pid=\d+ conditioning_request_ms=[\d.]+|conditioning_worker_fallback=true|vae_worker_fallback=true|text_metal_weights (?:[a-z_]+=\d+ ?)+|vae_worker_pid=\d+ vae_cache_hit=(?:true|false) (?:[a-z_]+=[\d.]+ ?)+|denoising_step index=\d+ .*|step=\d+ seconds=[\d.]+)\z/)
           STDERR.puts "studio_native_timing job=#{token.job_id} model=#{token.model} stage=#{stage} #{line}"
         end
       end
@@ -421,6 +427,14 @@ module ML::QwenImage21::Studio
 
     private def qwen_context_preview_ready? : Bool
       File.directory?(@model_dir) && File.file?(File.join(@model_dir, "processor", "tokenizer.json"))
+    end
+
+    private def qwen_gpu_resident_latents?(input : JobInput) : Bool
+      ENV["COGNI_IMAGE_GPU_RESIDENT_LATENTS"]? == "1" &&
+        input.token.operation == "generate" && !input.preview_at_step && !input.checkpoint_dir &&
+        (ENV["QWEN_IMAGE21_SOLVER"]? || "euler") == "euler" &&
+        (ENV["QWEN_IMAGE21_LATENT_STATE_PRECISION"]? || "float32") == "float32" &&
+        ENV["QWEN_IMAGE21_PROFILE"]? != "phases"
     end
 
     private def qwen_euler? : Bool

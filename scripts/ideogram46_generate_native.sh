@@ -148,6 +148,12 @@ else
   "$prepare" "${prepare_args[@]}"
 fi
 printf '%s\n' 'studio_stage=denoising'
+if [[ ${COGNI_IMAGE_GPU_RESIDENT_LATENTS-} == 1 && -z $stop_after && -z $resume_from && -z $mask ]]; then
+  if "$denoise" --gpu-resident-eligible "$output/conditioning/input.safetensors" "$width" "$height"; then
+    exec "$denoise" "$packed_model" "$output/conditioning/input.safetensors" "$output/latents" "$width" "$height" \
+      --gpu-resident-to-vae "$bf16_model" "$output/image.png"
+  fi
+fi
 "$denoise" "$packed_model" "$output/conditioning/input.safetensors" "$output/latents" "$width" "$height"
 printf '%s\n' 'studio_stage=decoding'
 "$decode" "${decode_args[@]}"

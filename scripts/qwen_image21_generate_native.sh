@@ -1,6 +1,6 @@
 #!/bin/bash
-# Run the three native Qwen-Image 2.1 stages in sequence so their weights
-# can be released between processes.
+# Run the native Qwen-Image 2.1 pipeline. The resident route releases its
+# DiT weights before decoding directly from the final Metal latent buffer.
 set -euo pipefail
 
 usage() {
@@ -152,6 +152,14 @@ printf '%s\n' 'studio_stage=denoising'
 denoise_args=("$gguf" "$output_dir/conditioning/qwen_image21_conditioning.json" "$output_dir/latents" "$steps")
 if [[ $latents_only == 1 ]]; then
   exec "$denoise" "${denoise_args[@]}"
+fi
+if [[ ${COGNI_IMAGE_GPU_RESIDENT_LATENTS:-0} == 1 &&
+      $prepare_stage == qwen_image21_prepare_native_conditioning &&
+      -z ${COGNI_IMAGE_DENOISE_STOP_AFTER-} && -z ${COGNI_IMAGE_DENOISE_RESUME_FROM-} &&
+      ${QWEN_IMAGE21_SOLVER-euler} == euler &&
+      ${QWEN_IMAGE21_LATENT_STATE_PRECISION-float32} == float32 &&
+      ${QWEN_IMAGE21_PROFILE-} != phases ]]; then
+  exec "$denoise" "${denoise_args[@]}" --gpu-resident-to-vae "$model_dir" "$output_dir/image.png"
 fi
 "$denoise" "${denoise_args[@]}"
 printf '%s\n' 'studio_stage=decoding'

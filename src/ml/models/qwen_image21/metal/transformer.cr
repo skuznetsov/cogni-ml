@@ -386,6 +386,10 @@ module ML::GGUF
       @resident_input
     end
 
+    def strict? : Bool
+      @strict
+    end
+
     def self.available? : Bool
       {% if flag?(:cpu_only) %}
         false
@@ -564,16 +568,54 @@ module ML::GGUF
   class QwenImage21MetalBlockResult
     getter hidden : Array(Float32)
     getter stats : QwenImage21MetalBlockStats
+    getter output_buffer : ML::MetalBuffer?
 
-    def initialize(@hidden, @stats)
+    def initialize(@hidden, @stats, @output_buffer = nil)
+    end
+
+    # Transfer the retained projected output to a caller that will consume it
+    # on Metal. The ordinary Array-returning API never retains this buffer.
+    def take_output_buffer : ML::MetalBuffer?
+      output = @output_buffer
+      @output_buffer = nil
+      output
+    end
+
+    def release : Nil
+      @output_buffer.try(&.release)
+      @output_buffer = nil
+    end
+
+    def finalize
+      release
+    rescue
+      nil
     end
   end
 
   class QwenImage21MetalProjectedResult
     getter output : Array(Float32)
     getter stats : QwenImage21MetalBlockStats
+    getter output_buffer : ML::MetalBuffer?
 
-    def initialize(@output, @stats)
+    def initialize(@output, @stats, @output_buffer = nil)
+    end
+
+    def take_output_buffer : ML::MetalBuffer?
+      output = @output_buffer
+      @output_buffer = nil
+      output
+    end
+
+    def release : Nil
+      @output_buffer.try(&.release)
+      @output_buffer = nil
+    end
+
+    def finalize
+      release
+    rescue
+      nil
     end
   end
 
@@ -588,14 +630,18 @@ module ML::GGUF
     getter timestep_linear_2 : QuantWeight
     getter modulation_weight : QuantWeight
     getter scale_weight : QuantWeight
+    getter target_image_buffer : ML::MetalBuffer?
+    getter target_image_rows : Int32
 
     def initialize(@image_input, @projected_text, @time_input, @source_rows,
                    @target_mask, @image_weight, @timestep_linear_1,
-                   @timestep_linear_2, @modulation_weight, @scale_weight)
+                   @timestep_linear_2, @modulation_weight, @scale_weight,
+                   @target_image_buffer : ML::MetalBuffer? = nil,
+                   @target_image_rows : Int32 = 0)
     end
 
     def image_rows : Int32
-      @image_input.size // @image_weight.in_dim
+      @image_input.size // @image_weight.in_dim + @target_image_rows
     end
 
     def time_rows : Int32
@@ -1006,6 +1052,7 @@ module ML::GGUF
         layers : Array(QwenImage21BlockWeights), config : QwenImage21BlockConfig,
         output_weight : QuantWeight, key_valid : Array(Bool)?, prefix_tokens : Int32,
         certificate : QwenImage21MetalRawPrefixCertificate,
+        *, retain_output_buffer : Bool = false,
       ) : Tuple(QwenImage21MetalProjectedResult, QwenImage21MetalPrefixCache)
         raise "Metal disabled (cpu_only)"
       end
@@ -1018,6 +1065,7 @@ module ML::GGUF
         cache : QwenImage21MetalPrefixCache,
         image_input : Array(Float32), encoder_hidden : Array(Float32),
         layout : QwenImage21TokenLayout, weights : QwenImage21TransformerWeights,
+        *, retain_output_buffer : Bool = false,
       ) : QwenImage21MetalProjectedResult
         raise "Metal disabled (cpu_only)"
       end
@@ -1211,6 +1259,7 @@ module ML::GGUF
         layers : Array(QwenImage21BlockWeights), config : QwenImage21BlockConfig,
         output_weight : QuantWeight, key_valid : Array(Bool)?, prefix_tokens : Int32,
         certificate : QwenImage21MetalRawPrefixCertificate,
+        *, retain_output_buffer : Bool = false,
       ) : Tuple(QwenImage21MetalProjectedResult, QwenImage21MetalPrefixCache)
         unless prefix_tokens > 0 && prefix_tokens < token_count
           raise ArgumentError.new("prefix_tokens must split a non-empty prefix and target")
@@ -1225,8 +1274,11 @@ module ML::GGUF
           result = forward_layers_impl(
             nil, token_count, nil, positions, image_ids,
             layers, config, valid, cache, nil, output_weight, input,
+            retain_output_buffer: retain_output_buffer,
           )
-          {QwenImage21MetalProjectedResult.new(result.hidden, result.stats), cache}
+          {QwenImage21MetalProjectedResult.new(
+             result.hidden, result.stats, result.take_output_buffer,
+           ), cache}
         rescue ex
           cache.close
           raise ex
@@ -1241,6 +1293,7 @@ module ML::GGUF
         cache : QwenImage21MetalPrefixCache,
         image_input : Array(Float32), encoder_hidden : Array(Float32),
         layout : QwenImage21TokenLayout, weights : QwenImage21TransformerWeights,
+        *, retain_output_buffer : Bool = false,
       ) : QwenImage21MetalProjectedResult
         unless cache.compatible_raw?(
                  image_input, encoder_hidden, input, layout, weights,
@@ -1251,8 +1304,11 @@ module ML::GGUF
         result = forward_layers_from_prefix_cache_impl(
           nil, token_count, nil, positions, image_ids, layers, config,
           key_valid, cache, nil, output_weight, input,
+          retain_output_buffer: retain_output_buffer,
         )
-        QwenImage21MetalProjectedResult.new(result.hidden, result.stats)
+        QwenImage21MetalProjectedResult.new(
+          result.hidden, result.stats, result.take_output_buffer,
+        )
       end
 
       def self.forward_layers_resident(
@@ -1373,6 +1429,7 @@ module ML::GGUF
         key_valid : Array(Bool)?, cache : QwenImage21MetalPrefixCache,
         final_scales : Array(Float32)?, output_weight : QuantWeight?,
         resident_input : QwenImage21MetalResidentInput? = nil,
+        *, retain_output_buffer : Bool = false,
       ) : QwenImage21MetalBlockResult
         if input = resident_input
           validate_resident_input(input, token_count, positions, image_ids,
@@ -1610,20 +1667,24 @@ module ML::GGUF
                            end
 
           readback_started = Time.instant if profile
+          retained_output = if retain_output_buffer
+                              final_output_buf || raise ArgumentError.new("retained output requires an output projection")
+                            end
           values = if output_buf = final_output_buf
-                     output_buf.read(token_count * output_weight.not_nil!.out_dim)
+                     retain_output_buffer ? [] of Float32 : output_buf.read(token_count * output_weight.not_nil!.out_dim)
                    else
                      cache.prefix_output + current_hidden_buf.read(active_count)
                    end
           readback_ms = (Time.instant - readback_started.not_nil!).total_milliseconds if profile
+          buffers.delete(retained_output) if retained_output
           projection_dispatches = layers.size * 6 + (final_output_buf ? 1 : 0) + (resident_input ? 5 : 0)
           QwenImage21MetalBlockResult.new(
             values,
             QwenImage21MetalBlockStats.new((probe || layer_batches).try(&.command_buffers) || 1,
-              projection_dispatches, 0, 1, active_tokens,
+              projection_dispatches, 0, retain_output_buffer ? 0 : 1, active_tokens,
               resident_input ? active_tokens : 0, input_encode_ms, gpu_command_ms,
               probe.try(&.phase_gpu_ms), probe.try(&.phase_wait_ms),
-              buffer_prepare_ms, readback_ms),
+              buffer_prepare_ms, readback_ms), retained_output,
           )
         ensure
           buffers.each(&.release)
@@ -1640,6 +1701,7 @@ module ML::GGUF
         key_valid : Array(Bool)?, capture_cache : QwenImage21MetalPrefixCache?,
         final_scales : Array(Float32)?, output_weight : QuantWeight?,
         resident_input : QwenImage21MetalResidentInput? = nil,
+        *, retain_output_buffer : Bool = false,
       ) : QwenImage21MetalBlockResult
         if input = resident_input
           validate_resident_input(input, token_count, positions, image_ids,
@@ -1832,20 +1894,24 @@ module ML::GGUF
                            end
 
           readback_started = Time.instant if profile
+          retained_output = if retain_output_buffer
+                              final_output_buf || raise ArgumentError.new("retained output requires an output projection")
+                            end
           values = if output_buf = final_output_buf
-                     output_buf.read(token_count * output_weight.not_nil!.out_dim)
+                     retain_output_buffer ? [] of Float32 : output_buf.read(token_count * output_weight.not_nil!.out_dim)
                    else
                      current_hidden_buf.read(hidden_count)
                    end
           readback_ms = (Time.instant - readback_started.not_nil!).total_milliseconds if profile
+          buffers.delete(retained_output) if retained_output
           projection_dispatches = layers.size * 6 + (final_output_buf ? 1 : 0) + (resident_input ? 5 : 0)
           QwenImage21MetalBlockResult.new(
             values,
             QwenImage21MetalBlockStats.new((probe || layer_batches).try(&.command_buffers) || 1,
-              projection_dispatches, 0, 1, token_count,
+              projection_dispatches, 0, retain_output_buffer ? 0 : 1, token_count,
               resident_input.try(&.image_rows) || 0, input_encode_ms, gpu_command_ms,
               probe.try(&.phase_gpu_ms), probe.try(&.phase_wait_ms),
-              buffer_prepare_ms, readback_ms),
+              buffer_prepare_ms, readback_ms), retained_output,
           )
         ensure
           buffers.each(&.release)
@@ -1890,6 +1956,15 @@ module ML::GGUF
         raise ArgumentError.new("resident source map size mismatch") unless input.source_rows.size == token_count
         raise ArgumentError.new("resident target mask size mismatch") unless input.target_mask.size == token_count
         raise ArgumentError.new("resident image input size mismatch") unless input.image_input.size.divisible_by?(input.image_weight.in_dim)
+        if target_buffer = input.target_image_buffer
+          raise ArgumentError.new("resident target row count must be positive") unless input.target_image_rows > 0
+          expected_target_elements = input.target_image_rows.to_i64 * input.image_weight.in_dim
+          unless target_buffer.valid? && target_buffer.element_count.to_i64 == expected_target_elements
+            raise ArgumentError.new("resident target buffer size mismatch")
+          end
+        else
+          raise ArgumentError.new("resident target rows require a target buffer") unless input.target_image_rows == 0
+        end
         image_row = 0
         input.source_rows.each do |row|
           next unless row < 0
@@ -1958,8 +2033,19 @@ module ML::GGUF
         active_tokens = token_count - prefix_tokens
         prefix_image_rows = input.source_rows.first(prefix_tokens).count { |row| row < 0 }
         image_width = input.image_weight.in_dim
-        image_input = input.image_input[prefix_image_rows * image_width, active_tokens * image_width]
-        image_input_buf = upload_f32(image_input, buffers)
+        image_input_buf = if target_buffer = input.target_image_buffer
+                            unless input.target_image_rows == active_tokens &&
+                                   input.image_input.size == prefix_image_rows * image_width &&
+                                   target_buffer.element_count == active_tokens * image_width
+                              raise ArgumentError.new("resident target buffer shape mismatch")
+                            end
+                            target_buffer
+                          else
+                            image_input = input.image_input[
+                              prefix_image_rows * image_width, active_tokens * image_width,
+                            ]
+                            upload_f32(image_input, buffers)
+                          end
         unless QwenImage21MetalBF16.encode_matmul_to_buffer(
                  encoder, input.image_weight, image_input_buf, hidden_buf, active_tokens
                )
@@ -2413,6 +2499,125 @@ module ML::GGUF
       @resident_head_invocations += 1
       @resident_input_invocations += 1
       result.output
+    end
+
+    # Runs the initial full-row projection while retaining the projected output
+    # on Metal. This call intentionally includes the initial target rows so the
+    # raw prefix certificate is built from the same all-row route as ordinary
+    # cached inference.
+    def forward_resident_cached_input_buffer(
+      image_input : Array(Float32), encoder_hidden : Array(Float32),
+      projected_text : Array(Float32), time_input : Array(Float32),
+      img_mask : Array(Bool), layout : QwenImage21TokenLayout,
+      weights : QwenImage21TransformerWeights,
+      config : QwenImage21TransformerConfig, prefix_tokens : Int32,
+    ) : ML::MetalBuffer
+      ensure_resident_buffer_route!(weights)
+      unless prefix_tokens > 0 && prefix_tokens < layout.token_count &&
+             QwenImage21MetalRawPrefixCertificate.prefix_closed?(layout, prefix_tokens)
+        raise ArgumentError.new("resident target buffer requires a closed non-empty prefix")
+      end
+      input = QwenImage21MetalResidentInput.new(
+        image_input, projected_text, time_input, resident_source_rows(img_mask),
+        layout.target_token_mask, weights.img_in, weights.timestep_linear_1,
+        weights.timestep_linear_2, weights.modulation, weights.norm_out_linear,
+      )
+      raise ArgumentError.new("resident target buffer route requires causal timestep rows") unless input.time_rows == 2
+      unless input.image_target_suffix?(prefix_tokens)
+        raise ArgumentError.new("resident target buffer route requires an image-only target suffix")
+      end
+
+      invalidate_prefix_cache
+      certificate = QwenImage21MetalRawPrefixCertificate.new(
+        image_input, encoder_hidden, input, layout, weights, prefix_tokens,
+      )
+      built = nil.as(QwenImage21MetalProjectedResult?)
+      begin
+        built, cache = QwenImage21MetalBlock.forward_layers_resident_capture_prefix(
+          input, layout.token_count, layout.positions, layout.image_ids,
+          weights.layers, config.block, weights.proj_out, layout.key_valid,
+          prefix_tokens, certificate, retain_output_buffer: true)
+        @prefix_cache = cache
+        @prefix_cache_builds += 1
+        @last_stats = built.stats
+        @invocations += 1
+        @resident_head_invocations += 1
+        @resident_input_invocations += 1
+        built.take_output_buffer || raise ArgumentError.new("resident transformer did not retain its output")
+      ensure
+        built.try(&.release)
+      end
+    end
+
+    # Continues from a GPU-resident target state. The cache must still match the
+    # raw prefix certificate; a mismatch is an error because re-projecting a
+    # private target through a host fallback would violate both parity and the
+    # resident ownership contract.
+    def forward_resident_cached_target_buffer(
+      condition_image_input : Array(Float32), target_image_buffer : ML::MetalBuffer,
+      target_image_rows : Int32, encoder_hidden : Array(Float32),
+      projected_text : Array(Float32), time_input : Array(Float32),
+      img_mask : Array(Bool), layout : QwenImage21TokenLayout,
+      weights : QwenImage21TransformerWeights,
+      config : QwenImage21TransformerConfig, prefix_tokens : Int32,
+    ) : ML::MetalBuffer
+      ensure_resident_buffer_route!(weights)
+      unless prefix_tokens > 0 && prefix_tokens < layout.token_count &&
+             QwenImage21MetalRawPrefixCertificate.prefix_closed?(layout, prefix_tokens)
+        raise ArgumentError.new("resident target buffer requires a closed non-empty prefix")
+      end
+      input = QwenImage21MetalResidentInput.new(
+        condition_image_input, projected_text, time_input, resident_source_rows(img_mask),
+        layout.target_token_mask, weights.img_in, weights.timestep_linear_1,
+        weights.timestep_linear_2, weights.modulation, weights.norm_out_linear,
+        target_image_buffer, target_image_rows,
+      )
+      raise ArgumentError.new("resident target buffer route requires causal timestep rows") unless input.time_rows == 2
+      unless input.image_target_suffix?(prefix_tokens)
+        raise ArgumentError.new("resident target buffer route requires an image-only target suffix")
+      end
+      cache = @prefix_cache || raise ArgumentError.new("resident target buffer has no certified prefix cache")
+      result = QwenImage21MetalBlock.forward_layers_resident_from_prefix_cache(
+        input, layout.token_count, layout.positions, layout.image_ids,
+        weights.layers, config.block, weights.proj_out, layout.key_valid,
+        cache, condition_image_input, encoder_hidden, layout, weights,
+        retain_output_buffer: true,
+      )
+      begin
+        @last_stats = result.stats
+        @prefix_cache_hits += 1
+        @invocations += 1
+        @resident_head_invocations += 1
+        @resident_input_invocations += 1
+        result.take_output_buffer || raise ArgumentError.new("resident transformer did not retain its output")
+      ensure
+        result.release
+      end
+    end
+
+    private def ensure_resident_buffer_route!(weights : QwenImage21TransformerWeights) : Nil
+      raise ArgumentError.new("Qwen-Image Metal layer stack is closed") if @closed
+      raise ArgumentError.new("Qwen-Image Metal route is unavailable") unless QwenImage21MetalBlock.available?
+      unless {weights.img_in, weights.timestep_linear_1, weights.timestep_linear_2,
+              weights.modulation, weights.norm_out_linear, weights.proj_out}.all?(&.type.bf16?)
+        raise ArgumentError.new("resident target buffer route requires BF16 input and output weights")
+      end
+    end
+
+    private def resident_source_rows(img_mask : Array(Bool)) : Array(Int32)
+      source_rows = [] of Int32
+      image_row = 0
+      img_mask.each_with_index do |is_image, base_row|
+        if is_image
+          QwenImage21TransformerCPU::IMG_TOKENS_PER_SLOT.times do
+            source_rows << -(image_row + 1)
+            image_row += 1
+          end
+        else
+          source_rows << base_row
+        end
+      end
+      source_rows
     end
 
     def forward_resident_cached_input(

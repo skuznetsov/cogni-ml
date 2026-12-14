@@ -9,6 +9,10 @@ require "../src/ml/gguf/qwen_image21_metal"
 require "../src/ml/gguf/qwen_image21_weights"
 require "../src/ml/gguf/qwen_image21_flow_match"
 require "../src/ml/models/qwen_image21/context_capacity"
+require "../src/ml/models/qwen_image21/metal/flow_match"
+require "../src/ml/models/qwen_image21/metal/vae_decode"
+require "../src/ml/core/png"
+require "../src/ml/metal/process_lease"
 
 private def write_latent_bundle(
   output_dir : String,
@@ -318,7 +322,36 @@ private def write_step_latent_snapshot(
        "sha256=#{sha256} bytes=#{payload.size} file=#{path}"
 end
 
-gguf_path = ARGV[0]? || abort "usage: crystal run scripts/qwen_image21_generate_latents.cr -- MODEL.gguf CONDITIONING.json OUTPUT_DIR [STEPS=40]"
+private def decode_resident_rgba(model_dir : String, output_path : String,
+                                 latents : ML::MetalBuffer, height : Int32, width : Int32) : Nil
+  {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+    puts "studio_stage=decoding"
+    load_started = Time.instant
+    decoder = ML::QwenImage21::Metal::VaeDecode::Decoder.new(model_dir)
+    decode_started = Time.instant
+    pixels = decoder.decode_rgba_f32(latents, height, width)
+    png_started = Time.instant
+    image_height = height * ML::QwenImage21::Metal::VaeDecode::SPATIAL_SCALE
+    image_width = width * ML::QwenImage21::Metal::VaeDecode::SPATIAL_SCALE
+    rgba = ML::QwenImage21::Metal::VaeDecode::Pixels.rgba8(pixels, image_height, image_width)
+    ML::PNG.write(output_path, rgba, image_width, image_height, alpha: true)
+    puts "timing vae_load_ms=#{(decode_started - load_started).total_milliseconds.round(3)} " \
+         "vae_decode_ms=#{(png_started - decode_started).total_milliseconds.round(3)} " \
+         "png_write_ms=#{(Time.instant - png_started).total_milliseconds.round(3)}"
+    puts "resident_path=1"
+  {% else %}
+    raise "Apple Silicon Metal is unavailable"
+  {% end %}
+end
+
+usage = "usage: qwen_image21_generate_latents MODEL.gguf CONDITIONING.json OUTPUT_DIR [STEPS=40] [--gpu-resident-to-vae MODEL_DIR OUTPUT.png]"
+gpu_vae_dir, gpu_png_path = if ARGV.size > 4
+                              abort usage unless ARGV.size == 7 && ARGV[4] == "--gpu-resident-to-vae"
+                              {ARGV[5], ARGV[6]}
+                            else
+                              {nil, nil}
+                            end
+gguf_path = ARGV[0]? || abort usage
 conditioning_path = ARGV[1]? || abort "missing CONDITIONING.json"
 output_dir = ARGV[2]? || abort "missing OUTPUT_DIR"
 steps = ARGV[3]?.try(&.to_i) || 40
@@ -367,6 +400,13 @@ abort "GGUF file not found: #{gguf_path}" unless File.file?(gguf_path)
 abort "Metal backend unavailable" unless ML::GGUF::QwenImage21MetalProjectionBackend.available?
 
 conditioning = ML::GGUF::QwenImage21ConditioningBundle.load(conditioning_path)
+if gpu_vae_dir
+  unless !checkpoint_mode && solver == ML::GGUF::QwenImage21FlowMatchSolver::Euler &&
+         latent_state_precision == ML::GGUF::QwenImage21LatentStatePrecision::Float32 &&
+         conditioning.reference_latents.empty? && ENV["QWEN_IMAGE21_PROFILE"]? != "phases"
+    abort "resident Metal latents require an uninterrupted float32 Euler generation without reference latents or phase profiling"
+  end
+end
 schedule = ML::GGUF::QwenImage21FlowMatch.schedule(
   steps, conditioning.latent_height * conditioning.latent_width,
 )
@@ -405,9 +445,10 @@ if step_timing && ENV["QWEN_IMAGE21_PROFILE"]?.nil?
   ENV["QWEN_IMAGE21_PROFILE"] = "1"
 end
 profile_mode = ENV["QWEN_IMAGE21_PROFILE"]?
-load_started = Time.instant
-model = ML::GGUF::QwenImage21Weights.from_gguf(gguf_path)
+lease = ML::Metal::ProcessLease.acquire if gpu_vae_dir
 begin
+  load_started = Time.instant
+  model = ML::GGUF::QwenImage21Weights.from_gguf(gguf_path)
   config = model.transformer_config
   begin
     ML::QwenImage21::ContextCapacity.check_denoiser!(
@@ -481,70 +522,113 @@ begin
                   else
                     nil
                   end
-  result = ML::GGUF::QwenImage21LatentDenoiser.run(
-    initial_latents,
-    conditioning.reference_latents,
-    conditioning.encoder_hidden_states,
-    conditioning.img_shapes,
-    conditioning.encoder_img_mask,
-    model.transformer_weights,
-    config,
-    steps,
-    encoder_hidden_states_mask: conditioning.encoder_hidden_states_mask,
-    backend: ML::GGUF::QwenImage21MetalProjectionBackend.new(strict: true),
-    layer_stack_backend: stack,
-    step_observer: step_observer,
-    step_latent_hash_observer: step_latent_hash_observer,
-    step_latent_snapshot_observer: step_latent_snapshot_observer,
-    solver: solver,
-    timestep_precision: timestep_precision,
-    latent_state_precision: latent_state_precision,
-    start_step_index: start_step_index,
-    stop_after_step: stop_step_index,
-    prime_prefix_cache_on_resume: resumed_from_step_index != nil,
-  )
-  denoised_at = Time.instant
-  expected_evaluations = stop_step_index - start_step_index
-  raise "wrong number of transformer evaluations" unless result.transformer_evaluations == expected_evaluations
-  raise "denoiser stopped at an unexpected scheduler index" unless result.next_step_index == stop_step_index
-  if prime_ms = result.resume_cache_prime_ms
-    puts "denoise_resume_prefix_cache_prime index=#{start_step_index} " \
-         "timestep=#{result.schedule.model_timestep(start_step_index, timestep_precision)} " \
-         "model_evaluations=1 scheduler_updates=0 output=discarded " \
-         "cache_builds=#{stack.prefix_cache_builds} cache_hits=#{stack.prefix_cache_hits}"
-    puts "timing resume_cache_prime_ms=#{prime_ms.round(3)}"
-  end
-  if stop_after_step
-    write_checkpoint(
-      output_dir, conditioning, result.latents,
-      result.next_step_index, steps, result.schedule, solver,
-      timestep_precision, latent_state_precision, gguf_path,
+  if vae_dir = gpu_vae_dir
+    gpu_result = ML::GGUF::QwenImage21LatentDenoiser.run_metal_resident(
+      initial_latents,
+      conditioning.reference_latents,
+      conditioning.encoder_hidden_states,
+      conditioning.img_shapes,
+      conditioning.encoder_img_mask,
+      model.transformer_weights,
+      config,
+      steps,
+      encoder_hidden_states_mask: conditioning.encoder_hidden_states_mask,
+      backend: ML::GGUF::QwenImage21MetalProjectionBackend.new(strict: true),
+      layer_stack_backend: stack,
+      step_observer: step_observer,
+      step_latent_hash_observer: step_latent_hash_observer,
+      step_latent_snapshot_observer: step_latent_snapshot_observer,
+      timestep_precision: timestep_precision,
     )
-    velocity = result.last_model_output || raise "partial denoising result omitted its final velocity"
-    sigma = result.schedule.sigmas[result.next_step_index]
-    preview_latents = Array(Float32).new(result.latents.size) do |index|
-      result.latents[index] - sigma * velocity[index]
+    denoised_at = Time.instant
+    begin
+      raise "wrong number of transformer evaluations" unless gpu_result.transformer_evaluations == steps
+      raise "resident denoise read back a transformer output" unless gpu_result.final_readbacks == 0
+      stack.close
+      model.close
+      GC.collect
+      released_at = Time.instant
+      puts "timing model_load_ms=#{(loaded_at - load_started).total_milliseconds.round(3)} " \
+           "denoise_ms=#{(denoised_at - loaded_at).total_milliseconds.round(3)} " \
+           "dit_release_ms=#{(released_at - denoised_at).total_milliseconds.round(3)}"
+      decode_resident_rgba(vae_dir, gpu_png_path.not_nil!, gpu_result.buffer,
+        conditioning.latent_height, conditioning.latent_width)
+      if ENV["COGNI_IMAGE_DUMP_GPU_LATENTS"]? == "1"
+        dump_started = Time.instant
+        write_latent_bundle(output_dir, conditioning, gpu_result.read_latents, steps,
+          solver, timestep_precision, latent_state_precision, gguf_path)
+        puts "timing latent_dump_ms=#{(Time.instant - dump_started).total_milliseconds.round(3)}"
+      end
+    ensure
+      gpu_result.release
     end
-    write_latent_bundle(
-      output_dir, conditioning, preview_latents, steps,
-      solver, timestep_precision, latent_state_precision, gguf_path,
-      preview_completed_steps: result.next_step_index,
-    )
   else
-    write_latent_bundle(
-      output_dir, conditioning, result.latents, steps, solver,
-      timestep_precision, latent_state_precision, gguf_path,
-      resumed_from_step_index: resumed_from_step_index,
+    result = ML::GGUF::QwenImage21LatentDenoiser.run(
+      initial_latents,
+      conditioning.reference_latents,
+      conditioning.encoder_hidden_states,
+      conditioning.img_shapes,
+      conditioning.encoder_img_mask,
+      model.transformer_weights,
+      config,
+      steps,
+      encoder_hidden_states_mask: conditioning.encoder_hidden_states_mask,
+      backend: ML::GGUF::QwenImage21MetalProjectionBackend.new(strict: true),
+      layer_stack_backend: stack,
+      step_observer: step_observer,
+      step_latent_hash_observer: step_latent_hash_observer,
+      step_latent_snapshot_observer: step_latent_snapshot_observer,
+      solver: solver,
+      timestep_precision: timestep_precision,
+      latent_state_precision: latent_state_precision,
+      start_step_index: start_step_index,
+      stop_after_step: stop_step_index,
+      prime_prefix_cache_on_resume: resumed_from_step_index != nil,
     )
-  end
-  if timing || step_timing
-    written_at = Time.instant
-    puts "timing model_load_ms=#{(loaded_at - load_started).total_milliseconds.round(3)} " \
-         "denoise_ms=#{(denoised_at - loaded_at).total_milliseconds.round(3)} " \
-         "bundle_write_ms=#{(written_at - denoised_at).total_milliseconds.round(3)}"
+    denoised_at = Time.instant
+    expected_evaluations = stop_step_index - start_step_index
+    raise "wrong number of transformer evaluations" unless result.transformer_evaluations == expected_evaluations
+    raise "denoiser stopped at an unexpected scheduler index" unless result.next_step_index == stop_step_index
+    if prime_ms = result.resume_cache_prime_ms
+      puts "denoise_resume_prefix_cache_prime index=#{start_step_index} " \
+           "timestep=#{result.schedule.model_timestep(start_step_index, timestep_precision)} " \
+           "model_evaluations=1 scheduler_updates=0 output=discarded " \
+           "cache_builds=#{stack.prefix_cache_builds} cache_hits=#{stack.prefix_cache_hits}"
+      puts "timing resume_cache_prime_ms=#{prime_ms.round(3)}"
+    end
+    if stop_after_step
+      write_checkpoint(
+        output_dir, conditioning, result.latents,
+        result.next_step_index, steps, result.schedule, solver,
+        timestep_precision, latent_state_precision, gguf_path,
+      )
+      velocity = result.last_model_output || raise "partial denoising result omitted its final velocity"
+      sigma = result.schedule.sigmas[result.next_step_index]
+      preview_latents = Array(Float32).new(result.latents.size) do |index|
+        result.latents[index] - sigma * velocity[index]
+      end
+      write_latent_bundle(
+        output_dir, conditioning, preview_latents, steps,
+        solver, timestep_precision, latent_state_precision, gguf_path,
+        preview_completed_steps: result.next_step_index,
+      )
+    else
+      write_latent_bundle(
+        output_dir, conditioning, result.latents, steps, solver,
+        timestep_precision, latent_state_precision, gguf_path,
+        resumed_from_step_index: resumed_from_step_index,
+      )
+    end
+    if timing || step_timing
+      written_at = Time.instant
+      puts "timing model_load_ms=#{(loaded_at - load_started).total_milliseconds.round(3)} " \
+           "denoise_ms=#{(denoised_at - loaded_at).total_milliseconds.round(3)} " \
+           "bundle_write_ms=#{(written_at - denoised_at).total_milliseconds.round(3)}"
+    end
   end
   ML::GGUF::QwenImage21MetalAttentionRouteDiagnostics.write_summary
 ensure
   stack.try(&.close)
-  model.close
+  model.try(&.close)
+  lease.try(&.close)
 end

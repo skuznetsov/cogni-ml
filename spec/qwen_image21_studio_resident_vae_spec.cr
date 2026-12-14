@@ -30,6 +30,11 @@ private class ResidentVaeFixture
       #!/bin/sh
       set -eu
       echo denoise >> "$(dirname "$1")/calls"
+      if [ "${5-}" = "--gpu-resident-to-vae" ]; then
+        echo studio_stage=decoding
+        cp "$6/fixture.png" "$7"
+        exit 0
+      fi
       mkdir -p "$3"
       touch "$3/qwen_image21_latents.json"
       SH
@@ -92,8 +97,10 @@ describe ML::QwenImage21::Studio::NativeBackend do
     fixture = ResidentVaeFixture.new
     prior_bin = ENV["QWEN_IMAGE21_BIN_DIR"]?
     prior_worker = ENV["QWEN_IMAGE21_STUDIO_RESIDENT_VAE"]?
+    prior_gpu_latents = ENV["COGNI_IMAGE_GPU_RESIDENT_LATENTS"]?
     ENV["QWEN_IMAGE21_BIN_DIR"] = fixture.root
     ENV["QWEN_IMAGE21_STUDIO_RESIDENT_VAE"] = "1"
+    ENV.delete("COGNI_IMAGE_GPU_RESIDENT_LATENTS")
     backend = ML::QwenImage21::Studio::NativeBackend.new(fixture.model, fixture.gguf)
     run = ->(id : String, edit : Bool) do
       token = ML::QwenImage21::Studio::Store::JobToken.new("doc", id, nil, 0_i64,
@@ -149,12 +156,21 @@ describe ML::QwenImage21::Studio::NativeBackend do
     File.read_lines(File.join(fixture.model, "routes")).should eq(%w[generate edit fallback generate generate fallback generate fallback generate])
     File.read_lines(File.join(fixture.root, "calls")).size.should eq(9)
 
+    ENV["COGNI_IMAGE_GPU_RESIDENT_LATENTS"] = "1"
+    run.call("gpu-resident", false)
+    File.exists?(File.join(fixture.root, "gpu-resident", "latents", "qwen_image21_latents.json")).should be_false
+    fixture.worker_pids.size.should eq(5)
+    Process.exists?(fixture.worker_pids.last).should be_false
+
+    run.call("edit-after-direct", true)
+    fixture.worker_pids.size.should eq(6)
     backend.close
     Process.exists?(fixture.worker_pids.last).should be_false
   ensure
     backend.try(&.close)
     ENV["QWEN_IMAGE21_BIN_DIR"] = prior_bin
     ENV["QWEN_IMAGE21_STUDIO_RESIDENT_VAE"] = prior_worker
+    ENV["COGNI_IMAGE_GPU_RESIDENT_LATENTS"] = prior_gpu_latents
     FileUtils.rm_rf(fixture.root) if fixture
   end
 end

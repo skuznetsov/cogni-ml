@@ -32,6 +32,37 @@ private def write_qwen_latent_bundle(height : Int32, width : Int32, values : Arr
 end
 
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+  describe "Metal VAE latent handoff" do
+    it "restores HWC channel statistics with the CPU rounding order" do
+      ML::Metal::Device.init!.should be_true
+      channels = QwenVaeContract::CHANNELS
+      values = Array(Float32).new(2 * 4 * channels) { |index| (index - 229).to_f32 / 131.0_f32 }
+      means = Array(Float32).new(channels) { |index| (index - 3).to_f32 / 53.0_f32 }
+      stds = Array(Float32).new(channels) { |index| (index + 11).to_f32 / 71.0_f32 }
+      # These operands yield a nonzero residual if the multiply-add fuses.
+      values[0] = 0x3f800001_u32.unsafe_as(Float32)
+      stds[0] = values[0]
+      means[0] = 0xbf800002_u32.unsafe_as(Float32)
+      expected = QwenVaeContract::Latent.prepare(values, 2, 4, means, stds)
+      expected[0].unsafe_as(UInt32).should eq(0_u32)
+      upload = ML::MetalBuffer.from_array(values)
+      resident = ML::MetalBuffer.new(upload.size, ML::StorageMode::Private)
+      begin
+        ML::Metal::Dispatch.execute_blit do |encoder|
+          encoder.copy_buffer(upload, 0, resident, 0, upload.size.to_i)
+        end
+        actual = QwenVaeContract::Kernels.denormalize_latents(resident, 2, 4, means, stds)
+        actual.to_cpu!
+        actual.cpu_data.not_nil!.map { |value| value.unsafe_as(UInt32) }.should eq(
+          expected.map { |value| value.unsafe_as(UInt32) }
+        )
+      ensure
+        resident.release
+        upload.release
+      end
+    end
+  end
+
   describe "Metal VAE convolution command partitioning" do
     it "keeps padded convolution and fused ReLU bit-identical across a short final row chunk" do
       ML::Metal::Device.init!.should be_true

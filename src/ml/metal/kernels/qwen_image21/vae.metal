@@ -156,6 +156,21 @@ kernel void qwen_image21_vae_avg_down3d_shortcut(
     output[(y * output_width + x) * output_channels + channel] = sum / float(group_size);
 }
 
+kernel void qwen_image21_vae_denormalize_latents(
+    device const float* latents [[buffer(0)]],
+    constant const float* means [[buffer(1)]],
+    constant const float* stds [[buffer(2)]],
+    device float* output [[buffer(3)]],
+    constant uint& count [[buffer(4)]],
+    constant uint& channels [[buffer(5)]],
+    uint index [[thread_position_in_grid]]) {
+    #pragma clang fp contract(off)
+    if (index >= count) return;
+    const uint channel = index % channels;
+    const float scaled = latents[index] * stds[channel];
+    output[index] = scaled + means[channel];
+}
+
 kernel void qwen_image21_vae_posterior_mode_normalize(
     device const float* posterior [[buffer(0)]],
     device const float* means [[buffer(1)]],

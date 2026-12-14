@@ -502,6 +502,28 @@ module ML::QwenImage21::Metal::VaeDecode
         output
       end
 
+      def denormalize_latents(input : ML::MetalBuffer, height : Int32, width : Int32,
+                              means : Array(Float32), stds : Array(Float32)) : ML::Tensor
+        unless height.in?(1..MAX_LATENT_SIDE) && width.in?(1..MAX_LATENT_SIDE) &&
+               input.valid? && input.size == height * width * CHANNELS * sizeof(Float32) &&
+               means.size == CHANNELS && stds.size == CHANNELS
+          raise ArgumentError.new("invalid Qwen-Image 2.1 resident VAE latent geometry")
+        end
+
+        output = ML::Tensor.new(1, height, width, CHANNELS, device: ML::Tensor::Device::GPU)
+        pipeline = get_pipeline("qwen_image21_vae_denormalize_latents")
+        ML::Metal::Dispatch.execute(pipeline) do |encoder|
+          encoder.set_buffer(input, 0)
+          encoder.set_bytes(means.to_unsafe.as(Void*), CHANNELS * sizeof(Float32), 1)
+          encoder.set_bytes(stds.to_unsafe.as(Void*), CHANNELS * sizeof(Float32), 2)
+          encoder.set_buffer(output.buffer.not_nil!, 3, ML::Metal::BufferAccess::Write)
+          encoder.set_value(output.numel.to_u32, 4)
+          encoder.set_value(CHANNELS.to_u32, 5)
+          encoder.dispatch_1d(output.numel, THREADS)
+        end
+        output
+      end
+
       def posterior_mode_normalize(input : ML::Tensor, means : ML::Tensor,
                                    stds : ML::Tensor) : ML::Tensor
         unless input.shape[0] == 1 && input.shape[3] == CHANNELS * 2 &&
@@ -811,6 +833,16 @@ module ML::QwenImage21::Metal::VaeDecode
         width = bundle.latent_width
         normalized = Latent.prepare(bundle.values, height, width, @latent_means, @latent_stds)
         activation = ML::Tensor.from_array(normalized, ML::Shape.new(1, height, width, CHANNELS)).to_gpu
+        decode_activation(activation, height, width)
+      end
+
+      # The caller owns the normalized DiT output through this synchronous decode.
+      def decode_rgba_f32(latents : ML::MetalBuffer, height : Int32, width : Int32) : Array(Float32)
+        activation = Kernels.denormalize_latents(latents, height, width, @latent_means, @latent_stds)
+        decode_activation(activation, height, width)
+      end
+
+      private def decode_activation(activation : ML::Tensor, height : Int32, width : Int32) : Array(Float32)
         activation = @post_quant.forward(activation)
         activation = @conv_in.forward(activation)
         assert_shape!(activation, height, width, 1152, "conv_in")

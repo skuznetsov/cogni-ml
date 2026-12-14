@@ -126,6 +126,48 @@ describe ML::Ideogram46::Metal::VaeDecode::Pixels do
 end
 
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+  describe "Ideogram resident latent unpack" do
+    it "matches CPU patch unpack and BF16 rounding bit for bit" do
+      lease = ML::Metal::ProcessLease.acquire
+      input = nil.as(ML::MetalBuffer?)
+      activation = nil.as(ML::Tensor?)
+      begin
+        values = Array(Float32).new(ML::Ideogram46::Metal::VaeDecode::LATENT_SIZE) do |index|
+          ((index % 2001).to_f32 - 1000.0_f32) / 127.0_f32
+        end
+        input = ML::MetalBuffer.from_array(values)
+        activation = ML::Ideogram46::Metal::VaeDecode::Latent.unpack_gpu(input.not_nil!)
+        activation.not_nil!.to_cpu!
+
+        expected = ML::Ideogram46::Metal::VaeDecode::Latent.unpack(values)
+        actual = activation.not_nil!.cpu_data.not_nil!
+        actual.size.should eq(expected.size)
+        actual.each_with_index do |value, index|
+          value.unsafe_as(UInt32).should eq(expected[index].unsafe_as(UInt32))
+        end
+      ensure
+        input.try(&.release)
+        lease.close
+      end
+    end
+
+    it "rejects non-finite denoiser samples before VAE dispatch returns" do
+      lease = ML::Metal::ProcessLease.acquire
+      input = nil.as(ML::MetalBuffer?)
+      begin
+        values = Array(Float32).new(ML::Ideogram46::Metal::VaeDecode::LATENT_SIZE, 0.0_f32)
+        values[13] = Float32::NAN
+        input = ML::MetalBuffer.from_array(values)
+        expect_raises(Exception, "denoiser produced non-finite latents") do
+          ML::Ideogram46::Metal::VaeDecode::Latent.unpack_gpu(input.not_nil!)
+        end
+      ensure
+        input.try(&.release)
+        lease.close
+      end
+    end
+  end
+
   describe "Channel-contiguous VAE convolution" do
     it "keeps 1x1 and padded 3x3 outputs bit-identical across split commands" do
       option = "COGNI_IMAGE_VAE_CONV_CONTIGUOUS"

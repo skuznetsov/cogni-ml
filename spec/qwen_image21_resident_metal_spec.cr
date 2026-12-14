@@ -1,6 +1,7 @@
 require "./spec_helper"
 require "../src/ml/gguf/qwen_image21_metal"
 require "../src/ml/gguf/qwen_image21_weights"
+require "../src/ml/models/qwen_image21/metal/flow_match"
 
 private def qwen_image21_resident_f32_weight(values : Array(Float32), out_dim : Int32, in_dim : Int32)
   raw = Bytes.new(values.size * sizeof(Float32))
@@ -76,6 +77,26 @@ private def qwen_image21_resident_fixture
     [0.85_f32, 1.05_f32, 0.9_f32, 1.15_f32, 0.8_f32, 1.1_f32],
     qwen_image21_resident_f32_weight(qwen_image21_resident_matrix(10, 6, 5), 10, 6),
     qwen_image21_resident_f32_weight(qwen_image21_resident_matrix(6, 5, 6), 6, 5),
+  )
+  {config, weights}
+end
+
+private def qwen_image21_resident_transformer_fixture
+  block_config, block_weights = qwen_image21_resident_fixture
+  image_weight = qwen_image21_resident_bf16_weight(qwen_image21_resident_matrix(6, 2, 21), 6, 2)
+  time_weight = qwen_image21_resident_bf16_weight(qwen_image21_resident_matrix(6, 6, 22), 6, 6)
+  modulation_weight = qwen_image21_resident_bf16_weight(qwen_image21_resident_matrix(24, 6, 23), 24, 6)
+  scale_weight = qwen_image21_resident_bf16_weight(qwen_image21_resident_matrix(6, 6, 24), 6, 6)
+  output_weight = qwen_image21_resident_bf16_weight(qwen_image21_resident_matrix(2, 6, 25), 2, 6)
+  text_input_weight = qwen_image21_resident_bf16_weight(qwen_image21_resident_matrix(6, 6, 26), 6, 6)
+  text_output_weight = qwen_image21_resident_bf16_weight(qwen_image21_resident_matrix(6, 6, 27), 6, 6)
+  weights = ML::GGUF::QwenImage21TransformerWeights.new(
+    image_weight, modulation_weight, scale_weight, output_weight,
+    time_weight, time_weight, text_input_weight, text_output_weight,
+    Array(Float32).new(6, 1.0_f32), [block_weights],
+  )
+  config = ML::GGUF::QwenImage21TransformerConfig.new(
+    2, 2, 6, 6, block_config, true,
   )
   {config, weights}
 end
@@ -301,6 +322,134 @@ describe ML::GGUF::QwenImage21MetalBlock do
     input.target_mask[1] = true
     input.image_target_suffix?(2).should be_false
   end
+
+  {% unless flag?(:cpu_only) %}
+    it "keeps Qwen Euler's Float32 operation order exact in a GPU output buffer" do
+      pending!("Metal is unavailable") unless ML::GGUF::QwenImage21MetalBlock.available?
+      sample_values = [0.58984375_f32, -0.3125_f32, 1.125_f32, -2.375_f32]
+      model_values = [91.0_f32, 92.0_f32, 0.03125_f32, -0.625_f32, 0.1875_f32, 0.875_f32]
+      sample = ML::MetalBuffer.from_array(sample_values)
+      model = ML::MetalBuffer.from_array(model_values)
+      output = ML::GGUF::QwenImage21MetalFlowMatch.euler_step(
+        sample, model, 2, sample_values.size.to_i32, -0.046875_f32,
+      )
+      begin
+        expected = Array(Float32).new(sample_values.size) do |index|
+          sample_values[index] + (-0.046875_f32 * model_values[index + 2])
+        end
+        actual = ML::GGUF::QwenImage21MetalFlowMatch.read_latents(output, sample_values.size.to_i32)
+        actual.map(&.unsafe_as(UInt32)).should eq(expected.map(&.unsafe_as(UInt32)))
+        output.storage_mode.should eq(ML::StorageMode::Private)
+      ensure
+        output.release
+        model.release
+        sample.release
+      end
+
+      # These exact operands cancel when the multiply rounds before the add.
+      # A fused multiply-add instead retains a non-zero 2^-46 residual.
+      fma_sample = ML::MetalBuffer.from_array([0xbf800002_u32.unsafe_as(Float32)])
+      fma_model = ML::MetalBuffer.from_array([0x3f800001_u32.unsafe_as(Float32)])
+      fma_output = ML::GGUF::QwenImage21MetalFlowMatch.euler_step(
+        fma_sample, fma_model, 0, 1, 0x3f800001_u32.unsafe_as(Float32),
+      )
+      begin
+        ML::GGUF::QwenImage21MetalFlowMatch.read_latents(fma_output, 1)
+          .map(&.unsafe_as(UInt32)).should eq([0_u32])
+      ensure
+        fma_output.release
+        fma_model.release
+        fma_sample.release
+      end
+
+      # Legacy denoising checks only the target suffix that it actually
+      # consumes. A non-finite discarded prefix must not change that contract.
+      bad_prefix = ML::MetalBuffer.from_array([Float32::NAN, 0.25_f32])
+      target = ML::MetalBuffer.from_array([0.5_f32])
+      prefix_output = ML::GGUF::QwenImage21MetalFlowMatch.euler_step(
+        target, bad_prefix, 1, 1, -0.125_f32,
+      )
+      begin
+        ML::GGUF::QwenImage21MetalFlowMatch.read_latents(prefix_output, 1)
+          .map(&.unsafe_as(UInt32)).should eq([0.46875_f32.unsafe_as(UInt32)])
+      ensure
+        prefix_output.release
+      end
+
+      bad_target = ML::MetalBuffer.from_array([0.25_f32, Float32::NAN])
+      begin
+        expect_raises(ArgumentError) do
+          ML::GGUF::QwenImage21MetalFlowMatch.euler_step(
+            target, bad_target, 1, 1, -0.125_f32,
+          )
+        end
+      ensure
+        bad_target.release
+        target.release
+        bad_prefix.release
+      end
+    end
+
+    it "keeps the full Euler trajectory resident through stack teardown" do
+      pending!("Metal is unavailable") unless ML::GGUF::QwenImage21MetalBlock.available?
+      config, weights = qwen_image21_resident_transformer_fixture
+      initial = Array(Float32).new(8) { |index| (index.to_f32 - 3.5_f32) / 17.0_f32 }
+      encoder = Array(Float32).new(6) { |index| (index.to_f32 + 1.0_f32) / 13.0_f32 }
+      shapes = [StaticArray[1, 2, 2]]
+      encoder_img_mask = [false]
+      reference_states = [] of Array(Float32)
+      backend = ML::GGUF::QwenImage21MetalProjectionBackend.new(strict: true)
+      reference_stack = ML::GGUF::QwenImage21MetalLayerStackBackend.new
+      reference = ML::GGUF::QwenImage21LatentDenoiser.run(
+        initial, [] of Float32, encoder, shapes, encoder_img_mask,
+        weights, config, 3,
+        backend: backend, layer_stack_backend: reference_stack,
+        step_latent_snapshot_observer: ->(_step : Int32, _time : Float32, state : Array(Float32)) {
+          reference_states << state.dup
+          nil
+        },
+      )
+
+      stack = ML::GGUF::QwenImage21MetalLayerStackBackend.new
+      resident_states = [] of Array(Float32)
+      result = ML::GGUF::QwenImage21LatentDenoiser.run_metal_resident(
+        initial, [] of Float32, encoder, shapes, encoder_img_mask,
+        weights, config, 3,
+        backend: backend,
+        layer_stack_backend: stack,
+        step_latent_snapshot_observer: ->(_step : Int32, _time : Float32, state : Array(Float32)) {
+          resident_states << state.dup
+          nil
+        },
+      )
+      stack.prefix_cache_builds.should eq(1)
+      stack.prefix_cache_hits.should eq(2)
+      stack.last_stats.not_nil!.final_readbacks.should eq(0)
+      result.transformer_evaluations.should eq(3)
+      result.final_readbacks.should eq(0)
+      result.diagnostic_readbacks.should eq(3)
+      result.elements.should eq(initial.size)
+      result.buffer.storage_mode.should eq(ML::StorageMode::Private)
+
+      # This attacks the ownership boundary: after the stack closes its cache,
+      # the scheduler result must still own the target-only buffer for VAE use.
+      stack.close
+      reference_stack.close
+      actual = result.read_latents
+      result.diagnostic_readbacks.should eq(4)
+      actual.size.should eq(reference.latents.size)
+      actual.map(&.unsafe_as(UInt32)).should eq(reference.latents.map(&.unsafe_as(UInt32)))
+      resident_states.size.should eq(reference_states.size)
+      resident_states.zip(reference_states).each do |resident, expected|
+        resident.map(&.unsafe_as(UInt32)).should eq(expected.map(&.unsafe_as(UInt32)))
+      end
+      result.release
+    ensure
+      stack.try(&.close)
+      reference_stack.try(&.close)
+      result.try(&.release)
+    end
+  {% end %}
 
   it "certifies raw prefix inputs while ignoring changed target and target timestep" do
     _, block = qwen_image21_resident_fixture
@@ -622,7 +771,7 @@ describe ML::GGUF::QwenImage21MetalBlock do
       ENV["QWEN_IMAGE21_PROFILE"] = "1"
       built, cache = block.forward_layers_capture_prefix(
         hidden, token_count, modulation, positions, image_ids, layers, config,
-        prefix_tokens: prefix_tokens,
+        nil, prefix_tokens,
       )
       hit = block.forward_layers_from_prefix_cache(
         hidden, token_count, modulation, positions, image_ids, layers, config, nil, cache,

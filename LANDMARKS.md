@@ -41460,3 +41460,28 @@ Refresh after source/toolchain/device/model/workload changes.
   The measurements cover single-prompt generation on M2 Max. The
   long-context projections, normalization, MRoPE, and MLP run on the
   CPU. Reference editing uses CPU GQA.
+
+## Metal denoise-to-VAE handoff in Image Studio (2026-12-14)
+
+- `COGNI_IMAGE_GPU_RESIDENT_LATENTS=1` enables Qwen FP32 Euler on Metal
+  and feeds the final latent buffer directly to each native Metal VAE.
+  The eligible routes are uninterrupted text-to-image generation with
+  Qwen's BF16 boundary projections or Ideogram at 512×512. Both release
+  DiT weights before opening the decoder.
+- Against `4a499f61` on M2 Max, the native Studio backend replayed
+  `type`, `layout`, `materials`, and `scene` at 512×512 and 12 steps.
+  All eight matched byte for byte in conditioning, final FP32 latents,
+  and PNG. The direct marker was present on all eight jobs. Qwen output
+  tensor readbacks fell from 48 to zero across the 48 transformer
+  evaluations. The diagnostic final latent dump ran after decode.
+- Qwen's three warm jobs loaded a fresh VAE in 9.80–11.66 s each. The
+  baseline reused a VAE worker, and median warm wall time rose from
+  37.17 to 51.31 s. The first Qwen request also saw conditioning time
+  rise from 4.41 to 27.95 s. Ideogram's median warm decode stage went
+  from 3.69 to 3.44 s, with warm direct input preparation taking
+  1.17–1.39 ms. This single serial A/B measures the two complete routes.
+- Keep the direct route opt-in. The paired stage timings, source
+  manifest, and byte comparisons are under
+  `generation-quality/gpu-resident-handoff/`. Repeat the panel after
+  changing scheduler arithmetic, geometry, weights, GPU kernels, or
+  worker residency policy.

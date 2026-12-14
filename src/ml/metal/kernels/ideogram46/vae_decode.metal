@@ -10,6 +10,45 @@ static inline float ideogram46_vae_bf16(float value) {
     return as_type<float>(rounded);
 }
 
+// Convert the denoiser's [1024,128] patch-major FP32 latent directly into the
+// VAE's [1,64,64,32] NHWC input. This is the GPU equivalent of
+// VaeDecode::Latent.unpack: restore per-feature latent statistics and round to
+// BF16 before the first convolution, without staging latent activations on CPU.
+kernel void ideogram46_vae_unpack_latent(
+    device const float* token_major [[buffer(0)]],
+    device float* nhwc [[buffer(1)]],
+    constant float* latent_shift [[buffer(2)]],
+    constant float* latent_scale [[buffer(3)]],
+    device atomic_uint* status [[buffer(4)]],
+    uint index [[thread_position_in_grid]])
+{
+    constexpr uint Grid = 32u;
+    constexpr uint Patch = 2u;
+    constexpr uint Channels = 32u;
+    constexpr uint Features = Patch * Patch * Channels;
+    constexpr uint Height = Grid * Patch;
+    constexpr uint Width = Grid * Patch;
+    constexpr uint Count = Height * Width * Channels;
+    if (index >= Count) return;
+
+    const uint channel = index % Channels;
+    const uint pixel = index / Channels;
+    const uint x = pixel % Width;
+    const uint y = pixel / Width;
+    const uint token = (y / Patch) * Grid + x / Patch;
+    const uint feature = ((y % Patch) * Patch + x % Patch) * Channels + channel;
+    const float value = token_major[token * Features + feature];
+    if (!isfinite(value)) {
+        atomic_store_explicit(status, 1u, memory_order_relaxed);
+    }
+
+    // Keep the multiply and add as separate FP32 operations to match Crystal's
+    // scalar implementation before BF16 rounding (and prevent contraction).
+    volatile float scaled = value * latent_scale[feature];
+    volatile float shifted = scaled + latent_shift[feature];
+    nhwc[index] = ideogram46_vae_bf16(shifted);
+}
+
 kernel void ideogram46_vae_round_bf16(
     device float* values [[buffer(0)]],
     constant uint& count [[buffer(1)]],

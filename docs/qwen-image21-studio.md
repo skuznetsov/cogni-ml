@@ -57,6 +57,21 @@ use one-shot decoding on a memory-constrained host. Set
 hits, and the worker's Metal allocation counters to stderr. The
 standalone generation script uses one-shot decoding by default.
 
+To pass denoised latents directly to the VAE on Metal, set
+`COGNI_IMAGE_GPU_RESIDENT_LATENTS=1` when starting Studio or either
+native generation script. Qwen supports uninterrupted FP32 Euler
+generation with the native model's BF16 boundary projections.
+Ideogram supports uninterrupted 512×512 generation. The VAE consumes
+the final device buffer in the same process after the denoiser
+releases its weights. Qwen loads a fresh decoder on this path and
+unloads any existing VAE worker before the job. Editing and resumable
+generation use the file-backed path.
+
+For parity checks, also set `COGNI_IMAGE_DUMP_GPU_LATENTS=1` to write
+the usual final latent file after decode. Leave this flag unset for
+normal generation. With Studio timing enabled, `resident_path=1`
+identifies a completed direct handoff.
+
 ### SAM 3 click selection
 
 Build the optional [native SAM 3 point tracker](../scripts/sam3/README.md)

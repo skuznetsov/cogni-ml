@@ -362,6 +362,32 @@ module ML::GGUF
       QwenImage21TransformerResult.new(output, layout)
     end
 
+    # Shared preparation helpers for the Metal resident scheduler. The text
+    # projection remains host-visible and is computed once per run; timestep
+    # embeddings are small host inputs rebuilt for each scheduler step.
+    def self.project_text_for_resident(
+      input : Array(Float32), rows : Int32,
+      weights : QwenImage21TransformerWeights,
+      config : QwenImage21TransformerConfig,
+      backend : ComputeBackend,
+    ) : Array(Float32)
+      project_text(input, rows, weights, config, backend)
+    end
+
+    def self.time_embedding_for_resident(
+      timestep : Float32, config : QwenImage21TransformerConfig,
+    ) : Array(Float32)
+      timesteps = config.causal_condition ? [timestep, 0.0_f32] : [timestep]
+      time_embedding(timesteps, config.time_input_dim)
+    end
+
+    def self.validate_weights_for_resident(
+      weights : QwenImage21TransformerWeights,
+      config : QwenImage21TransformerConfig,
+    ) : Nil
+      validate_weights(weights, config)
+    end
+
     private def self.project_text(
       input : Array(Float32), rows : Int32,
       weights : QwenImage21TransformerWeights,

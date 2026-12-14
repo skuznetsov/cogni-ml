@@ -123,4 +123,73 @@ describe "Ideogram 4.6 native shell driver" do
   ensure
     FileUtils.rm_rf(root) if root && Dir.exists?(root)
   end
+
+  it "opts into the resident denoise-to-VAE path only after a successful bundle probe" do
+    root = File.tempname("ideogram46-native-resident")
+    bin = File.join(root, "bin")
+    bf16 = File.join(root, "bf16")
+    packed = File.join(root, "packed")
+    capture = File.join(root, "denoise-args")
+    decode_capture = File.join(root, "decode-called")
+    script = File.expand_path("../scripts/ideogram46_generate_native.sh", __DIR__)
+    FileUtils.mkdir_p(bin)
+    Dir.mkdir(bf16)
+    Dir.mkdir(packed)
+
+    prepare = File.join(bin, "ideogram46-prepare-native-input")
+    File.write(prepare, "#!/bin/bash\nexit 0\n")
+    ideogram46_native_driver_make_executable(prepare)
+    denoise = File.join(bin, "ideogram46-generate-latents")
+    File.write(denoise, <<-'SH')
+      #!/bin/bash
+      if [[ ${1-} == --gpu-resident-eligible ]]; then
+        exit "${IDEOGRAM46_PROBE_STATUS:-0}"
+      fi
+      printf '%s\n' "$@" > "$IDEOGRAM46_DENOISE_CAPTURE"
+    SH
+    ideogram46_native_driver_make_executable(denoise)
+    decode = File.join(bin, "ideogram46_decode_latent")
+    File.write(decode, "#!/bin/bash\nprintf called > \"$IDEOGRAM46_DECODE_CAPTURE\"\n")
+    ideogram46_native_driver_make_executable(decode)
+
+    output = File.join(root, "output")
+    stdout = IO::Memory.new
+    stderr = IO::Memory.new
+    status = Process.run("/bin/bash", [script, bf16, packed, output, "512", "512", "23", "resident prompt"],
+      env: {
+        "COGNI_IMAGE_GPU_RESIDENT_LATENTS" => "1",
+        "IDEOGRAM46_BIN_DIR"               => bin,
+        "IDEOGRAM46_DENOISE_CAPTURE"       => capture,
+        "IDEOGRAM46_DECODE_CAPTURE"        => decode_capture,
+      }, output: stdout, error: stderr)
+    status.success?.should be_true, stderr.to_s
+    File.read(capture).lines.map(&.chomp).should eq([
+      packed, File.join(output, "conditioning", "input.safetensors"), File.join(output, "latents"),
+      "512", "512", "--gpu-resident-to-vae", bf16, File.join(output, "image.png"),
+    ])
+    File.exists?(decode_capture).should be_false
+
+    prepared_output = File.join(root, "prepared-output")
+    FileUtils.mkdir_p(File.join(prepared_output, "conditioning"))
+    File.write(File.join(prepared_output, "conditioning", "input.safetensors"), "fixture")
+    fallback_stdout = IO::Memory.new
+    fallback_stderr = IO::Memory.new
+    fallback_status = Process.run("/bin/bash", [script, "--prepared-conditioning", bf16, packed,
+                                                prepared_output, "512", "512", "23", "reference prompt"],
+      env: {
+        "COGNI_IMAGE_GPU_RESIDENT_LATENTS" => "1",
+        "IDEOGRAM46_BIN_DIR"               => bin,
+        "IDEOGRAM46_DENOISE_CAPTURE"       => capture,
+        "IDEOGRAM46_DECODE_CAPTURE"        => decode_capture,
+        "IDEOGRAM46_PROBE_STATUS"          => "3",
+      }, output: fallback_stdout, error: fallback_stderr)
+    fallback_status.success?.should be_true, fallback_stderr.to_s
+    File.read(capture).lines.map(&.chomp).should eq([
+      packed, File.join(prepared_output, "conditioning", "input.safetensors"),
+      File.join(prepared_output, "latents"), "512", "512",
+    ])
+    File.exists?(decode_capture).should be_true
+  ensure
+    FileUtils.rm_rf(root) if root && Dir.exists?(root)
+  end
 end

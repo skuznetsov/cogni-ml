@@ -160,6 +160,22 @@ module ML::Ideogram46::Metal::VaeDecode
         bf16(values[token * LATENT_FEATURES + feature] * LATENT_SCALE[feature] + LATENT_SHIFT[feature])
       end
     end
+
+    {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+      # GPU-resident equivalent of `unpack`. The input is the denoiser's final
+      # shared Metal buffer; only a four-byte finite-status value crosses back
+      # to the host. The returned activation is ready for the VAE's first conv.
+      def unpack_gpu(token_major_latents : ML::MetalBuffer) : ML::Tensor
+        expected_bytes = LATENT_SIZE.to_i64 * sizeof(Float32)
+        unless token_major_latents.valid? && token_major_latents.size == expected_bytes
+          raise ArgumentError.new("Ideogram 4.6 VAE expects a 524288-byte resident [1024,128] FP32 latent")
+        end
+        activation = ML::Tensor.new(1, TOKEN_GRID * PATCH_SIZE, TOKEN_GRID * PATCH_SIZE,
+          LATENT_CHANNELS, device: ML::Tensor::Device::GPU)
+        Kernels.unpack_latent(token_major_latents, activation)
+        activation
+      end
+    {% end %}
   end
 
   module Pixels
@@ -393,6 +409,36 @@ module ML::Ideogram46::Metal::VaeDecode
         output
       end
 
+      def unpack_latent(input : ML::MetalBuffer, output : ML::Tensor) : Nil
+        expected_bytes = LATENT_SIZE.to_i64 * sizeof(Float32)
+        unless input.valid? && input.size == expected_bytes
+          raise ArgumentError.new("Invalid resident Ideogram denoiser latent extent")
+        end
+        unless output.shape == ML::Shape.new(1, TOKEN_GRID * PATCH_SIZE, TOKEN_GRID * PATCH_SIZE, LATENT_CHANNELS) &&
+               output.device.gpu?
+          raise ArgumentError.new("Invalid GPU Ideogram VAE latent output geometry")
+        end
+
+        status = ML::MetalBuffer.new(sizeof(UInt32))
+        status_value = 0_u32
+        status.write_bytes(pointerof(status_value).as(Pointer(UInt8)), sizeof(UInt32))
+        begin
+          pipeline = get_pipeline("ideogram46_vae_unpack_latent")
+          ML::Metal::Dispatch.execute(pipeline) do |encoder|
+            encoder.set_buffer(input, 0)
+            encoder.set_buffer(output.buffer.not_nil!, 1, ML::Metal::BufferAccess::Write)
+            encoder.set_bytes(LATENT_SHIFT.to_unsafe.as(Pointer(Void)), LATENT_SHIFT.size * sizeof(Float32), 2)
+            encoder.set_bytes(LATENT_SCALE.to_unsafe.as(Pointer(Void)), LATENT_SCALE.size * sizeof(Float32), 3)
+            encoder.set_buffer(status, 4, ML::Metal::BufferAccess::ReadWrite)
+            encoder.dispatch_1d(output.numel, THREADS)
+          end
+          status.read_bytes(pointerof(status_value).as(Pointer(UInt8)), sizeof(UInt32))
+          raise "Ideogram denoiser produced non-finite latents" unless status_value == 0
+        ensure
+          status.release
+        end
+      end
+
       private def get_pipeline(name : String) : ML::Metal::ComputePipeline
         pipeline = ML::Metal::PipelineCache.get_or_compile(name, SOURCE)
         unless pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= THREADS
@@ -597,6 +643,21 @@ module ML::Ideogram46::Metal::VaeDecode
       def decode_rgb_f32(token_major_latents : Array(Float32)) : Array(Float32)
         unpacked = Latent.unpack(token_major_latents)
         activation = ML::Tensor.from_array(unpacked, ML::Shape.new(1, TOKEN_GRID * PATCH_SIZE, TOKEN_GRID * PATCH_SIZE, LATENT_CHANNELS)).to_gpu
+        decode_activation(activation)
+      end
+
+      def decode_rgb_f32(token_major_latents : ML::MetalBuffer) : Array(Float32)
+        decode_rgb_f32(token_major_latents) { |_| }
+      end
+
+      def decode_rgb_f32(token_major_latents : ML::MetalBuffer, &on_input : Float64 ->) : Array(Float32)
+        started = Time.instant
+        activation = Latent.unpack_gpu(token_major_latents)
+        on_input.call((Time.instant - started).total_seconds)
+        decode_activation(activation)
+      end
+
+      private def decode_activation(activation : ML::Tensor) : Array(Float32)
         activation = @post_quant.forward(activation)
         activation = @conv_in.forward(activation)
         activation = @mid_first.forward(activation)
