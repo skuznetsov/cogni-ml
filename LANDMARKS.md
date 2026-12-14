@@ -41384,3 +41384,25 @@ Refresh after source/toolchain/device/model/workload changes.
   At 4,109 raw text positions CPU encoder layers 0 and 1 took 80.64
   and 83.54 seconds. Recheck capacity and timing after changes to
   reference packing, cache storage, GPU kernels, or text arithmetic.
+
+### Long Qwen3-VL CPU attention
+
+- On Apple Silicon, SDPA with at least 1,024 raw positions and eight
+  query heads assigns disjoint heads to eight execution contexts. The
+  ordered dot, softmax, and weighted sum still use the reference row
+  implementation. The long masked block spec checks bits against the
+  serial traversal with uneven head groups and fully masked early rows.
+- On M2 Max, a layer-0 probe with the pinned Qwen3-VL weights and
+  tokenized prompts measured 61.70 → 9.35 seconds of GQA at 4,096
+  retained rows (63.78 → 11.45 seconds for the block) and 278.64 →
+  38.71 seconds of GQA at 8,192 retained rows (282.55 → 42.71
+  seconds for the block). Attention and block SHA-256 hashes matched
+  at both sizes. At 8,192 rows the process peak RSS was 4.12 → 4.15
+  GiB. Timings exclude checkpoint loading and use one measured block
+  per variant. Recheck parity and timing after CPU, toolchain, or
+  attention arithmetic changes.
+- In the 36-layer Qwen Image native path, the 1,043-row prompt
+  encoded in 63.48 seconds versus 205.98 seconds on the serial path.
+  Conditioning, the two-step latent, and the decoded 256×256 PNG
+  matched byte for byte. PNG SHA-256:
+  `1c12c5cfe170dc4a8c54c5649ada46598e6871a2f898b2def3e9322df28f1ad8`.

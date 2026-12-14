@@ -229,6 +229,54 @@ describe ML::GGUF::Qwen3VLTextBlock do
     end
   end
 
+  {% if flag?(:darwin) && flag?(:aarch64) %}
+    it "matches ordered SDPA for long masked prompts with uneven head groups" do
+      block = ML::GGUF::Qwen3VLTextBlock
+      tokens = 1025
+      heads = 10
+      kv_heads = 2
+      head_dim = 2
+      hidden_dim = heads * head_dim
+      kv_dim = kv_heads * head_dim
+      long_config = ML::GGUF::Qwen3VLTextBlockConfig.new(
+        hidden_dim: hidden_dim, heads: heads, kv_heads: kv_heads, head_dim: head_dim,
+        intermediate_dim: 3,
+        attention_arithmetic: ML::GGUF::Qwen3VLTextBlockConfig::AttentionArithmetic::SdpaF32,
+      )
+      weights = ML::GGUF::Qwen3VLTextBlockWeights.new(
+        input_layernorm: Array(Float32).new(hidden_dim, 1.0_f32),
+        q_proj: qwen3vl_text_block_spec_weight(hidden_dim, hidden_dim, 1),
+        k_proj: qwen3vl_text_block_spec_weight(kv_dim, hidden_dim, 2),
+        v_proj: qwen3vl_text_block_spec_weight(kv_dim, hidden_dim, 3),
+        q_norm: Array(Float32).new(head_dim, 1.0_f32),
+        k_norm: Array(Float32).new(head_dim, 1.0_f32),
+        o_proj: qwen3vl_text_block_spec_weight(hidden_dim, hidden_dim, 4),
+        post_attention_layernorm: Array(Float32).new(hidden_dim, 1.0_f32),
+        gate_proj: qwen3vl_text_block_spec_weight(3, hidden_dim, 5),
+        up_proj: qwen3vl_text_block_spec_weight(3, hidden_dim, 6),
+        down_proj: qwen3vl_text_block_spec_weight(hidden_dim, 3, 7),
+      )
+      hidden = qwen3vl_text_block_spec_weight(tokens, hidden_dim, 8)
+      mask = Array(Bool).new(tokens) { |index| index % 17 > 1 }
+      serial = ->(q : Array(Float32), k : Array(Float32), v : Array(Float32), keys : Array(Bool)) do
+        output = Array(Float32).new(q.size, 0.0_f32)
+        scale = 1.0_f32 / Math.sqrt(head_dim.to_f64).to_f32
+        tokens.times do |query|
+          heads.times do |head|
+            block.sdpa_f32_causal_gqa_row(q, k, v, keys, output, query, head, heads, kv_heads, head_dim, scale)
+          end
+        end
+        output
+      end
+      serial_trace = {} of String => Array(Float32)
+      parallel_trace = {} of String => Array(Float32)
+      expected = block.forward(hidden, mask, weights, long_config, trace: serial_trace, streamed_gqa_attention: serial)
+      actual = block.forward(hidden, mask, weights, long_config, trace: parallel_trace)
+      parallel_trace["attended"].map(&.unsafe_as(UInt32)).should eq(serial_trace["attended"].map(&.unsafe_as(UInt32)))
+      actual.map(&.unsafe_as(UInt32)).should eq(expected.map(&.unsafe_as(UInt32)))
+    end
+  {% end %}
+
   it "consumes streamed attention projections at the original BF16 boundaries" do
     block = ML::GGUF::Qwen3VLTextBlock
     weights = qwen3vl_text_block_spec_weights

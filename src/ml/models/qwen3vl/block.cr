@@ -9,6 +9,10 @@
 # backend's BF16 attention arithmetic. This remains a single-block reference,
 # not a full-model checkpoint parity claim.
 
+{% if flag?(:darwin) && flag?(:aarch64) %}
+  require "fiber/execution_context/isolated"
+{% end %}
+
 module ML::GGUF
   struct Qwen3VLTextBlockConfig
     enum AttentionArithmetic
@@ -116,6 +120,11 @@ module ML::GGUF
       output: Proc(Array(Float32), Int32, Array(Float32)))
     alias GateUpProjection = Proc(Array(Float32), Int32, NamedTuple(gate: Array(Float32), up: Array(Float32)))
     alias GqaAttention = Proc(Array(Float32), Array(Float32), Array(Float32), Array(Bool), Array(Float32))
+
+    {% if flag?(:darwin) && flag?(:aarch64) %}
+      private PARALLEL_GQA_MIN_TOKENS = 1024
+      private PARALLEL_GQA_WORKERS    =    8
+    {% end %}
 
     {% if flag?(:darwin) %}
       @[Link(framework: "Accelerate")]
@@ -847,14 +856,60 @@ module ML::GGUF
                                                    config : Qwen3VLTextBlockConfig) : Array(Float32)
       output = Array(Float32).new(tokens * config.hidden_dim, 0.0_f32)
       scale = 1.0_f32 / Math.sqrt(config.head_dim.to_f64).to_f32
+      {% if flag?(:darwin) && flag?(:aarch64) %}
+        if tokens >= PARALLEL_GQA_MIN_TOKENS && config.heads >= PARALLEL_GQA_WORKERS
+          sdpa_f32_causal_gqa_parallel(q, k, v, attention_mask, output, tokens, config, scale)
+          return output
+        end
+      {% end %}
+      sdpa_f32_causal_gqa_heads(q, k, v, attention_mask, output, tokens, config, scale, 0...config.heads)
+      output
+    end
+
+    private def self.sdpa_f32_causal_gqa_heads(q : Array(Float32), k : Array(Float32),
+                                               v : Array(Float32), attention_mask : Array(Bool),
+                                               output : Array(Float32), tokens : Int32,
+                                               config : Qwen3VLTextBlockConfig, scale : Float32,
+                                               heads : Range(Int32, Int32)) : Nil
       tokens.times do |query|
-        config.heads.times do |head|
+        heads.each do |head|
           sdpa_f32_causal_gqa_row(q, k, v, attention_mask, output, query, head,
             config.heads, config.kv_heads, config.head_dim, scale)
         end
       end
-      output
     end
+
+    {% if flag?(:darwin) && flag?(:aarch64) %}
+      private def self.sdpa_f32_causal_gqa_parallel(q : Array(Float32), k : Array(Float32),
+                                                    v : Array(Float32), attention_mask : Array(Bool),
+                                                    output : Array(Float32), tokens : Int32,
+                                                    config : Qwen3VLTextBlockConfig, scale : Float32) : Nil
+        workers = Array(Fiber::ExecutionContext::Isolated).new(PARALLEL_GQA_WORKERS - 1)
+        wait_error = nil.as(Exception?)
+        begin
+          # Workers share Q/K/V and each writes disjoint heads in every row.
+          # Each row uses the same ordered dot products, softmax, and V sum.
+          (1...PARALLEL_GQA_WORKERS).each do |index|
+            first = config.heads * index // PARALLEL_GQA_WORKERS
+            last = config.heads * (index + 1) // PARALLEL_GQA_WORKERS
+            workers << Fiber::ExecutionContext::Isolated.new("qwen3vl-gqa") do
+              sdpa_f32_causal_gqa_heads(q, k, v, attention_mask, output, tokens, config, scale, first...last)
+            end
+          end
+          sdpa_f32_causal_gqa_heads(q, k, v, attention_mask, output, tokens, config, scale,
+            0...(config.heads // PARALLEL_GQA_WORKERS))
+        ensure
+          workers.each do |worker|
+            begin
+              worker.wait
+            rescue ex : Exception
+              wait_error ||= ex
+            end
+          end
+        end
+        raise wait_error if wait_error
+      end
+    {% end %}
 
     # :nodoc:
     # Reuse the CPU arithmetic for rows the Metal exp cannot round safely.
