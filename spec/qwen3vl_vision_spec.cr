@@ -2,6 +2,14 @@ require "./spec_helper"
 require "../src/ml/models/qwen3vl/vision"
 
 describe ML::GGUF::Qwen3VLVision do
+  it "computes processor grids without materializing patch floats" do
+    vision = ML::GGUF::Qwen3VLVision
+    vision.grid_for_geometry(512, 512).should eq({32, 32, 256})
+    vision.grid_for_geometry(512, 256).should eq({16, 32, 128})
+    expect_raises(ArgumentError, /32-aligned/) { vision.grid_for_geometry(513, 512) }
+    expect_raises(ArgumentError, /row limit/) { vision.grid_for_geometry(2048, 2048) }
+  end
+
   it "white-composites RGBA and emits processor-ordered normalized patches" do
     width = 512
     height = 512

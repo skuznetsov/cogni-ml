@@ -170,6 +170,11 @@ kbd { min-width: 15px; padding: 1px 4px; border: 1px solid #d9dcd4; border-radiu
 .model-select:hover, input:hover, textarea:hover, select:hover { border-color: #bbc3b9; }
 .model-select:focus, input:focus, textarea:focus, select:focus { border-color: #84a38d; outline: none; box-shadow: 0 0 0 3px rgba(76,116,101,.1); }
 .model-description { min-height: 25px; margin: 7px 0 0; color: #92988e; font-size: 8px; line-height: 1.5; }
+.context-preview-panel { margin-top: 9px; padding: 9px; border: 1px solid #dce2d9; border-radius: 8px; background: #f8faf6; }
+.context-preview-panel .button { min-height: 28px; }
+.context-preview-status, .context-preview-result { margin: 6px 0 0; color: #7e887d; font-size: 11px; line-height: 1.5; }
+.context-preview-result { padding-top: 6px; border-top: 1px solid #e3e8e1; color: #536653; white-space: pre-line; font-variant-numeric: tabular-nums; }
+.context-preview-result.is-warning, .context-preview-status.is-warning { color: #9b664d; }
 .field-label { display: block; margin: 0 0 6px; color: #727a70; font-size: 9px; font-weight: 650; }
 .field-label input, .field-row > input { display: block; width: 100%; margin-top: 5px; padding: 8px 9px; font-size: 10px; font-weight: 450; }
 .field-label textarea, textarea { width: 100%; min-height: 88px; padding: 9px 10px; resize: vertical; font-size: 10px; line-height: 1.55; }

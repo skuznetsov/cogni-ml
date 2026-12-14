@@ -29,6 +29,9 @@ module ML::QwenImage21::ContextCapacity
     unless retained_rows.in?(1..Bundle::MAX_ENCODER_ROWS)
       raise Error.new("Qwen-Image 2.1 conditioning exceeds the native bundle size")
     end
+    if retained_rows > PREVIOUS_ROWS && raw_rows.to_i64 * 12_288 * sizeof(Float32) > Int32::MAX
+      raise Error.new("Qwen-Image 2.1 text context exceeds native activation indexing")
+    end
   end
 
   def prefix_rows(retained_rows : Int32, reference_slots : Int32) : Int64
@@ -58,9 +61,6 @@ module ML::QwenImage21::ContextCapacity
   def check_encoder!(raw_rows : Int32, retained_rows : Int32, reference_slots : Int32 = 0) : Nil
     validate_encoder_rows!(raw_rows, retained_rows)
     return if retained_rows <= PREVIOUS_ROWS
-    if raw_rows.to_i64 * 12_288 * sizeof(Float32) > Int32::MAX
-      raise Error.new("Qwen-Image 2.1 text context exceeds native activation indexing")
-    end
     check_budget!("text encoder", retained_rows, reference_slots, encoder_bytes(raw_rows, reference_slots))
   end
 
@@ -83,6 +83,19 @@ module ML::QwenImage21::ContextCapacity
     available = reclaimable - reserve
     available = Math.min(available, metal_headroom) if metal_headroom
     Math.max(0_i64, available)
+  end
+
+  # Return a point-in-time host budget using the same reserve as the long
+  # encoder gate. Nil means the platform cannot provide a reliable snapshot.
+  def current_host_available_bytes : Int64?
+    {% if flag?(:darwin) && !flag?(:cpu_only) %}
+      physical = reclaimable = footprint = peak = 0_u64
+      return nil unless HostMemory.snapshot(pointerof(physical), pointerof(reclaimable), pointerof(footprint), pointerof(peak)) == 1
+      return nil unless physical > 0 && reclaimable <= physical
+      available_bytes(physical.to_i64, reclaimable.to_i64)
+    {% else %}
+      nil
+    {% end %}
   end
 
   private def check_budget!(stage : String, rows : Int32, slots : Int32,

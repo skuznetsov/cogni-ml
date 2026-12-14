@@ -4,6 +4,8 @@ require "json"
 require "uuid"
 require "../../../core/png_decode"
 require "../edit_mask"
+require "../text_encoder"
+require "../../qwen3vl/vision"
 require "./store"
 require "./backend"
 require "./sam3_backend"
@@ -22,6 +24,8 @@ module ML::QwenImage21::Studio
     def initialize(@store : Store, @backend : NativeBackend, @port : Int32)
       @closed = false
       @thread_mutex = Mutex.new
+      @preview_tokenizer_mutex = Mutex.new
+      @preview_tokenizer = nil.as(ML::GGUF::Qwen35Tokenizer?)
       @sam3 = SAM3Backend.new
       FileUtils.mkdir_p(File.join(@store.root, "tmp"))
     end
@@ -58,7 +62,7 @@ module ML::QwenImage21::Studio
       error(context, 503, ex.message || "native model is unavailable")
     rescue ex : KeyError
       error(context, 404, ex.message || "document not found")
-    rescue ex : ArgumentError | JSON::ParseException | TypeCastError | OverflowError
+    rescue ex : ArgumentError | Base64::Error | JSON::ParseException | TypeCastError | OverflowError
       error(context, 400, ex.message || "invalid request")
     rescue ex
       STDERR.puts "Qwen Image Studio request failed: #{ex.message}"
@@ -84,6 +88,8 @@ module ML::QwenImage21::Studio
         upload_document(context)
       elsif method == "POST" && path == "/api/generations"
         create_generation(context)
+      elsif method == "POST" && path == "/api/context-preview"
+        preview_context(context)
       elsif method == "GET" && path == "/api/segmentation"
         json(context, {available: @sam3.available?})
       elsif method == "GET" && (match = path.match(/\A\/api\/documents\/([^\/]+)\/revisions\/([^\/]+)\.png\z/))
@@ -151,6 +157,129 @@ module ML::QwenImage21::Studio
       json(context, @store.document(token.document_id))
     end
 
+    private def preview_context(context : HTTP::Server::Context) : Nil
+      fields = json_body(context, EDIT_JSON_LIMIT).as_h
+      model = optional_string(fields, "model") || NativeBackend::QWEN_MODEL
+      raise ArgumentError.new("context preview is available only for Qwen Image 2.1") unless model == NativeBackend::QWEN_MODEL
+      operation = required_string(fields, "operation")
+      prompt = required_prompt(fields, model)
+
+      case operation
+      when "generate"
+        width = required_int(fields, "width", 1, 4096)
+        height = required_int(fields, "height", 1, 4096)
+        @backend.ensure_generation_geometry!(model, width, height)
+        input = ML::QwenImage21::TextEncoder.prepare_prompt(prompt, context_preview_tokenizer)
+        scale = ML::GGUF::QwenImage21ConditioningBundle::VAE_SCALE_FACTOR
+        target_rows = (width // scale) * (height // scale)
+        context_preview_response(context, operation, prompt, input.raw_token_ids.size.to_i32,
+          input.retained_rows.size.to_i32, [] of Int32, target_rows)
+      when "edit"
+        preview_edit_context(context, fields, prompt)
+      else
+        raise ArgumentError.new("operation must be generate or edit")
+      end
+    end
+
+    private def preview_edit_context(context : HTTP::Server::Context,
+                                     fields : Hash(String, JSON::Any), prompt : String) : Nil
+      preview_dir = nil.as(String?)
+      document_id = required_string(fields, "document_id")
+      revision = required_string(fields, "revision")
+      current_revision = @store.document(document_id)["revision"]?.try(&.as_s?)
+      raise Store::ConflictError.new("document revision conflict") unless current_revision == revision
+      source_path = @store.revision_path(document_id, revision)
+
+      window = edit_window(fields)
+      mask_bytes = decode_edit_mask(fields)
+
+      preview_dir = File.join(@store.root, "tmp", "context-#{UUID.random}")
+      Dir.mkdir(preview_dir, 0o700)
+      mask_path = File.join(preview_dir, "mask.png")
+      File.write(mask_path, mask_bytes, perm: 0o600)
+      reference_paths = edit_references(fields).map_with_index do |reference, index|
+        save_edit_reference(reference, File.join(preview_dir, "reference-#{index + 2}.png"))
+      end
+
+      source = ML::PNG.read_rgba(source_path, max_side: 4096)
+      mask = ML::PNG.read_gray8(mask_path, max_side: 4096)
+      raise ArgumentError.new("mask must cover at least one pixel") unless mask[:pixels].any? { |value| value != 0 }
+      selection = ML::QwenImage21::EditMask.new(source, mask, window == "full" ? nil : window)
+      @backend.ensure_edit_geometry!(NativeBackend::QWEN_MODEL, selection.window.width, selection.window.height)
+
+      grid_height, grid_width, source_slots = ML::GGUF::Qwen3VLVision.grid_for_geometry(
+        selection.window.width, selection.window.height,
+      )
+      grids = [{grid_height, grid_width}] of Tuple(Int32, Int32)
+      reference_paths.each do
+        donor_height, donor_width, _slots = ML::GGUF::Qwen3VLVision.grid_for_geometry(
+          NativeBackend::EDIT_REFERENCE_SIZE, NativeBackend::EDIT_REFERENCE_SIZE,
+        )
+        grids << {donor_height, donor_width}
+      end
+      tokenizer = context_preview_tokenizer
+      input = if reference_paths.empty?
+                ML::QwenImage21::TextEncoder.prepare_single_image_edit_prompt(
+                  prompt, tokenizer, grid_height, grid_width,
+                )
+              else
+                ML::QwenImage21::TextEncoder.prepare_multi_image_edit_prompt(prompt, tokenizer, grids)
+              end
+      image_slots = input.image_slots
+      unless image_slots.first == source_slots
+        raise "Qwen-Image 2.1 preview image slots differ from validated source geometry"
+      end
+
+      # A revision may have advanced while a large mask or prompt was being
+      # prepared. Do not return a preview for a source that is no longer current.
+      unless @store.document(document_id)["revision"]?.try(&.as_s?) == revision
+        raise Store::ConflictError.new("document revision changed during context preview")
+      end
+      scale = ML::GGUF::QwenImage21ConditioningBundle::VAE_SCALE_FACTOR
+      target_rows = (selection.window.width // scale) * (selection.window.height // scale)
+      context_preview_response(context, "edit", prompt, input.raw_token_ids.size.to_i32,
+        input.retained_count, image_slots, target_rows)
+    ensure
+      FileUtils.rm_rf(preview_dir) if preview_dir && File.directory?(preview_dir)
+    end
+
+    private def context_preview_tokenizer : ML::GGUF::Qwen35Tokenizer
+      @preview_tokenizer_mutex.synchronize do
+        @preview_tokenizer ||= @backend.load_context_preview_tokenizer
+      end
+    end
+
+    private def context_preview_response(context : HTTP::Server::Context, operation : String,
+                                         prompt : String, raw_rows : Int32, retained_rows : Int32,
+                                         image_slots : Array(Int32), target_rows : Int32) : Nil
+      total_slots = image_slots.sum
+      encoder_estimate = ML::QwenImage21::ContextCapacity.encoder_bytes(raw_rows, total_slots)
+      available = ML::QwenImage21::ContextCapacity.current_host_available_bytes
+      prefix_rows = ML::QwenImage21::ContextCapacity.prefix_rows(retained_rows, total_slots)
+      json(context, {
+        model:                    NativeBackend::QWEN_MODEL,
+        operation:                operation,
+        prompt_bytes:             prompt.bytesize,
+        raw_encoder_rows:         raw_rows,
+        retained_encoder_rows:    retained_rows,
+        prompt_and_template_rows: retained_rows - total_slots,
+        image_slots:              image_slots,
+        denoiser:                 {
+          prefix_rows: prefix_rows,
+          target_rows: target_rows,
+          joint_rows:  prefix_rows + target_rows,
+        },
+        memory: {
+          stage:                "text encoder",
+          estimated_bytes:      encoder_estimate,
+          available_host_bytes: available,
+          sufficient:           available.try { |bytes| encoder_estimate <= bytes },
+          reservation:          false,
+          note:                 "Point-in-time host estimate for the text encoder; not a reservation. Metal denoiser memory is checked before denoising.",
+        },
+      })
+    end
+
     private def resume_document(context : HTTP::Server::Context, document_id : String) : Nil
       fields = json_body(context).as_h
       revision = required_string(fields, "revision")
@@ -173,17 +302,9 @@ module ML::QwenImage21::Studio
       if model == NativeBackend::IDEOGRAM_MODEL && steps != 12
         raise ArgumentError.new("Ideogram masked editing uses its fixed 12-step schedule")
       end
-      window = optional_string(fields, "window") || "auto"
-      unless window == "full" || window == "auto" || /\A[0-9]+,[0-9]+,[0-9]+,[0-9]+\z/.matches?(window)
-        raise ArgumentError.new("window must be auto, full, or x,y,width,height")
-      end
-
+      window = edit_window(fields)
       source_path = @store.revision_path(document_id, revision)
-      mask_text = required_string(fields, "mask")
-      encoded_limit = ((IMAGE_LIMIT + 2) // 3) * 4
-      raise ArgumentError.new("mask PNG is too large") if mask_text.bytesize > encoded_limit
-      mask_bytes = Base64.decode(mask_text)
-      raise ArgumentError.new("mask PNG is empty or too large") if mask_bytes.empty? || mask_bytes.size > IMAGE_LIMIT
+      mask_bytes = decode_edit_mask(fields)
 
       job_id = UUID.random.to_s.downcase
       job_dir = File.join(@store.root, "tmp", job_id)
@@ -234,6 +355,23 @@ module ML::QwenImage21::Studio
         return images.map { |image| image.as_s? || raise ArgumentError.new("reference_images must be an array of strings") }
       end
       single ? [single] : [] of String
+    end
+
+    private def edit_window(fields : Hash(String, JSON::Any)) : String
+      window = optional_string(fields, "window") || "auto"
+      unless window == "full" || window == "auto" || /\A[0-9]+,[0-9]+,[0-9]+,[0-9]+\z/.matches?(window)
+        raise ArgumentError.new("window must be auto, full, or x,y,width,height")
+      end
+      window
+    end
+
+    private def decode_edit_mask(fields : Hash(String, JSON::Any)) : Bytes
+      mask_text = required_string(fields, "mask")
+      encoded_limit = ((IMAGE_LIMIT + 2) // 3) * 4
+      raise ArgumentError.new("mask PNG is too large") if mask_text.bytesize > encoded_limit
+      mask_bytes = Base64.decode(mask_text)
+      raise ArgumentError.new("mask PNG is empty or too large") if mask_bytes.empty? || mask_bytes.size > IMAGE_LIMIT
+      mask_bytes
     end
 
     private def save_edit_reference(encoded : String, path : String) : String

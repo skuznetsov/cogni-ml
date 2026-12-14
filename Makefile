@@ -1034,7 +1034,7 @@ qwen_image21_studio: $(BRIDGE_OBJ) | $(BUILD_SENTINEL)
 			--link-flags="-fuse-ld=/usr/bin/ld $(abspath $(BRIDGE_OBJ)) $(LINK_FLAGS)"; \
 	done
 	$(CRYSTAL) build --release examples/qwen_image21_studio.cr -o $(BUILD_DIR)/qwen_image21_studio \
-		--link-flags="-fuse-ld=/usr/bin/ld"
+		--link-flags="-fuse-ld=/usr/bin/ld $(abspath $(BRIDGE_OBJ)) $(LINK_FLAGS)"
 
 ideogram46_native: $(BRIDGE_OBJ) | $(BUILD_SENTINEL)
 	@test "$(IS_DARWIN)" = Darwin || (echo "Native Ideogram requires macOS Metal"; exit 1)

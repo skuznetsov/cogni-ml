@@ -1,4 +1,5 @@
 require "../context_capacity"
+require "../text_encoder"
 require "json"
 require "file_utils"
 require "../../../core/png_decode"
@@ -86,6 +87,7 @@ module ML::QwenImage21::Studio
             "available"           => qwen_generate || qwen_edit,
             "can_generate"        => qwen_generate,
             "can_preview"         => qwen_generate && qwen_euler?,
+            "can_preview_context" => qwen_context_preview_ready?,
             "can_edit"            => qwen_edit,
             "edit_reference_size" => qwen_edit ? EDIT_REFERENCE_SIZE : nil,
             "max_edit_references" => qwen_edit ? MAX_EDIT_REFERENCES : nil,
@@ -159,25 +161,45 @@ module ML::QwenImage21::Studio
       end
     end
 
-    def validate_generation!(model : String, width : Int32, height : Int32, steps : Int32,
-                             *, preview_at_step : Int32? = nil) : Nil
-      ensure_available!(model, "generate")
+    def ensure_generation_geometry!(model : String, width : Int32, height : Int32) : Nil
       case model
       when QWEN_MODEL
         unless width.in?(256..4096) && height.in?(256..4096) && width % 32 == 0 && height % 32 == 0
           raise ArgumentError.new("Qwen output dimensions must be multiples of 32 between 256 and 4096")
         end
-        raise ArgumentError.new("Qwen generation steps must be in 2..100") unless steps.in?(2..100)
-        if preview_at_step && !qwen_euler?
-          raise ArgumentError.new("Qwen denoise preview requires the Euler solver")
-        end
       when IDEOGRAM_MODEL
-        unless width == 512 && height == 512 && steps == 12
+        unless width == 512 && height == 512
           raise ArgumentError.new("Ideogram generation requires 512×512 output and its fixed 12-step schedule")
         end
       else
         raise ArgumentError.new("unknown image model")
       end
+    end
+
+    def validate_generation!(model : String, width : Int32, height : Int32, steps : Int32,
+                             *, preview_at_step : Int32? = nil) : Nil
+      ensure_available!(model, "generate")
+      ensure_generation_geometry!(model, width, height)
+      case model
+      when QWEN_MODEL
+        raise ArgumentError.new("Qwen generation steps must be in 2..100") unless steps.in?(2..100)
+        if preview_at_step && !qwen_euler?
+          raise ArgumentError.new("Qwen denoise preview requires the Euler solver")
+        end
+      when IDEOGRAM_MODEL
+        unless steps == 12
+          raise ArgumentError.new("Ideogram generation requires 512×512 output and its fixed 12-step schedule")
+        end
+      else
+        raise ArgumentError.new("unknown image model")
+      end
+    end
+
+    def load_context_preview_tokenizer : ML::GGUF::Qwen35Tokenizer
+      raise UnavailableError.new("Qwen-Image 2.1 context preview tokenizer is unavailable") unless qwen_context_preview_ready?
+      ML::QwenImage21::TextEncoder.load_tokenizer_for_prompt(@model_dir)
+    rescue ex : ArgumentError | IO::Error
+      raise UnavailableError.new("Qwen-Image 2.1 context preview tokenizer could not be read")
     end
 
     def run(input : JobInput, output_dir : String, &progress : String, Int32? -> Nil) : JobOutput
@@ -395,6 +417,10 @@ module ML::QwenImage21::Studio
         File::Info.executable?(DEFAULT_QWEN_LAUNCHER) &&
         %w[qwen_image21_prepare_native_conditioning qwen_image21_generate_latents qwen_image21_decode_latent]
           .all? { |name| File::Info.executable?(File.join(@qwen_bin_dir, name)) }
+    end
+
+    private def qwen_context_preview_ready? : Bool
+      File.directory?(@model_dir) && File.file?(File.join(@model_dir, "processor", "tokenizer.json"))
     end
 
     private def qwen_euler? : Bool

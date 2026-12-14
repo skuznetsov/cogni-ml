@@ -52,25 +52,32 @@ module ML::GGUF
     ROPE_THETA        = 10_000.0_f32
     LAYER_NORM_EPS    =     1e-6_f32
 
-    def self.prepare_rgba(rgba : Bytes, width : Int32, height : Int32) : Qwen3VLVisionPixels
+    # Validate the pinned processor geometry without constructing the large
+    # normalized patch and spatial-position arrays used by actual inference.
+    def self.grid_for_geometry(width : Int32, height : Int32) : Tuple(Int32, Int32, Int32)
       raise ArgumentError.new("image dimensions must be positive") unless width > 0 && height > 0
-      expected_bytes = width.to_i64 * height.to_i64 * 4_i64
-      unless expected_bytes == rgba.size.to_i64
-        raise ArgumentError.new("RGBA byte length does not match image dimensions")
-      end
       pixel_count = width.to_i64 * height.to_i64
       unless width.divisible_by?(32) && height.divisible_by?(32) &&
              MIN_PIXELS <= pixel_count <= MAX_PIXELS
         raise ArgumentError.new("Qwen3-VL edit input must be 32-aligned and between #{MIN_PIXELS} and #{MAX_PIXELS} pixels")
       end
-      rgb = composite_over_white(rgba, width, height)
       grid_height = height // PATCH_SIZE
       grid_width = width // PATCH_SIZE
-      patch_count = grid_height.to_i64 * grid_width.to_i64
-      image_slots = patch_count // (MERGE_SIZE * MERGE_SIZE)
+      image_slots = grid_height.to_i64 * grid_width // (MERGE_SIZE * MERGE_SIZE)
       if image_slots > MAX_IMAGE_SLOTS
         raise ArgumentError.new("Qwen3-VL image exceeds the native encoder row limit")
       end
+      {grid_height, grid_width, image_slots.to_i32}
+    end
+
+    def self.prepare_rgba(rgba : Bytes, width : Int32, height : Int32) : Qwen3VLVisionPixels
+      expected_bytes = width.to_i64 * height.to_i64 * 4_i64
+      unless expected_bytes == rgba.size.to_i64
+        raise ArgumentError.new("RGBA byte length does not match image dimensions")
+      end
+      grid_height, grid_width, image_slots = grid_for_geometry(width, height)
+      rgb = composite_over_white(rgba, width, height)
+      patch_count = grid_height.to_i64 * grid_width.to_i64
 
       patches = Array(Float32).new((patch_count * Qwen3VLVisionWeights::PATCH_INPUT_SIZE).to_i, 0.0_f32)
       positions = Array(Tuple(Int32, Int32)).new(patch_count.to_i)

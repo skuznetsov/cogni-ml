@@ -78,7 +78,7 @@ module ML::QwenImage21
       @model_dir = File.realpath(model_dir)
       raise ArgumentError.new("Qwen-Image 2.1 model path is not a directory") unless Dir.exists?(@model_dir)
       validate_model_index!
-      @tokenizer = load_tokenizer(File.join(@model_dir, "processor", "tokenizer.json"))
+      @tokenizer = self.class.load_tokenizer_for_prompt(@model_dir)
       @weights = ML::GGUF::Qwen3VLTextWeights.from_directory(File.join(@model_dir, "text_encoder"))
       @closed = false
     end
@@ -106,6 +106,14 @@ module ML::QwenImage21
         raise ArgumentError.new("text-to-image prompt contains the reserved <|image_pad|> token")
       end
       PromptInput.new(prompt, raw_template, raw_ids, drop_idx, retained_rows, retained_ids)
+    end
+
+    # Load only the pinned tokenizer for a Studio context preview. This does
+    # not validate or map model weights and does not initialize Metal.
+    def self.load_tokenizer_for_prompt(model_dir : String) : ML::GGUF::Qwen35Tokenizer
+      directory = File.realpath(model_dir)
+      raise ArgumentError.new("Qwen-Image 2.1 model path is not a directory") unless Dir.exists?(directory)
+      load_tokenizer(File.join(directory, "processor", "tokenizer.json"))
     end
 
     # Return the retained pre-final-RMSNorm decoder output as Float32 values
@@ -160,39 +168,17 @@ module ML::QwenImage21
                     *, progress : Bool = false) : EditConditioning
       raise ArgumentError.new("Qwen-Image 2.1 text encoder is closed") if @closed
       pixels = ML::GGUF::Qwen3VLVision.prepare_rgba(rgba, width, height)
-      image_slots = pixels.grid_height * pixels.grid_width // 4
+      input = self.class.prepare_single_image_edit_prompt(
+        prompt, @tokenizer, pixels.grid_height, pixels.grid_width,
+      )
+      image_slots = input.image_slots.first
       raise ArgumentError.new("edit image must produce at least one image slot") unless image_slots > 0
-
-      effective_prompt = prompt.empty? ? " " : prompt
-      system_text = "<|im_start|>system\n#{SYSTEM_PROMPT}<|im_end|>\n"
-      image_placeholders = String.build(image_slots * "<|image_pad|>".bytesize) do |io|
-        image_slots.times { io << "<|image_pad|>" }
-      end
-      raw_template = "#{system_text}<|im_start|>user\n<image1><|vision_start|>#{image_placeholders}<|vision_end|>#{effective_prompt}<|im_end|>\n<|im_start|>assistant\n"
-      normalized_template = raw_template.unicode_normalize(:nfc)
-      raw_token_ids = @tokenizer.encode_native_only(normalized_template)
-      system_ids = @tokenizer.encode_native_only(system_text.unicode_normalize(:nfc))
-      drop_idx = system_ids.size
-      unless drop_idx > 0 && raw_token_ids.size > drop_idx && raw_token_ids[0, drop_idx] == system_ids
-        raise ArgumentError.new("Qwen-Image 2.1 edit template does not begin with the pinned system prefix")
-      end
-      unless raw_token_ids.count(IMAGE_TOKEN_ID) == image_slots
-        raise ArgumentError.new("Qwen-Image 2.1 edit template image-pad count differs from processor grid")
-      end
-      retained_count = raw_token_ids.size - drop_idx
+      raw_token_ids = input.raw_token_ids
+      drop_idx = input.drop_idx
+      retained_count = input.retained_count
       ContextCapacity.check_encoder!(raw_token_ids.size, retained_count, image_slots)
-      first_image = raw_token_ids.index(IMAGE_TOKEN_ID) || raise ArgumentError.new("edit template has no image pad")
-      unless first_image == 22 && first_image > 0 &&
-             raw_token_ids[first_image - 1] == VISION_START_TOKEN_ID &&
-             raw_token_ids[first_image + image_slots]? == VISION_END_TOKEN_ID
-        raise ArgumentError.new("Qwen-Image 2.1 edit template image markers differ from the pinned processor rows")
-      end
-
-      positions = edit_position_ids(raw_token_ids, pixels.grid_height, pixels.grid_width)
-      unless positions.size == raw_token_ids.size
-        raise "Qwen-Image 2.1 edit position ids do not match input rows"
-      end
-      image_mask_raw = raw_token_ids.map { |token_id| token_id == IMAGE_TOKEN_ID }
+      positions = input.position_ids
+      image_mask_raw = input.image_mask_raw
 
       # Validate and tokenize the template before loading the visual stack; a
       # malformed or overlong request must fail before the model work begins.
@@ -364,6 +350,33 @@ module ML::QwenImage21
       unless grids.size.in?(2..MAX_EDIT_IMAGES)
         raise ArgumentError.new("multi-image edit requires two or three condition images")
       end
+      prepare_image_edit_prompt(prompt, tokenizer, grids)
+    end
+
+    # Build the exact no-donor edit template used for a masked image edit.
+    def self.prepare_single_image_edit_prompt(
+      prompt : String,
+      tokenizer : ML::GGUF::Qwen35Tokenizer,
+      grid_height : Int32,
+      grid_width : Int32,
+    ) : MultiImageEditPrompt
+      input = prepare_image_edit_prompt(prompt, tokenizer, [{grid_height, grid_width}])
+      first_image = input.raw_token_ids.index(IMAGE_TOKEN_ID) || raise ArgumentError.new("edit template has no image pad")
+      unless first_image == 22 && input.raw_token_ids[first_image - 1] == VISION_START_TOKEN_ID &&
+             input.raw_token_ids[first_image + input.image_slots.first]? == VISION_END_TOKEN_ID
+        raise ArgumentError.new("Qwen-Image 2.1 edit template image markers differ from the pinned processor rows")
+      end
+      input
+    end
+
+    private def self.prepare_image_edit_prompt(
+      prompt : String,
+      tokenizer : ML::GGUF::Qwen35Tokenizer,
+      grids : Array(Tuple(Int32, Int32)),
+    ) : MultiImageEditPrompt
+      unless grids.size.in?(1..MAX_EDIT_IMAGES)
+        raise ArgumentError.new("edit requires one to three condition images")
+      end
       image_slots = grids.map do |grid_height, grid_width|
         unless grid_height > 0 && grid_width > 0 && grid_height.even? && grid_width.even?
           raise ArgumentError.new("Qwen-Image 2.1 condition image grids must have positive even sides")
@@ -464,37 +477,6 @@ module ML::QwenImage21
       )
     end
 
-    private def edit_position_ids(token_ids : Array(Int32), grid_height : Int32,
-                                  grid_width : Int32) : Array(Tuple(Int32, Int32, Int32))
-      merge_size = 2
-      merged_height = grid_height // merge_size
-      merged_width = grid_width // merge_size
-      output = Array(Tuple(Int32, Int32, Int32)).new(token_ids.size)
-      current_position = 0
-      index = 0
-      while index < token_ids.size
-        if token_ids[index] == IMAGE_TOKEN_ID
-          image_index = 0
-          while index < token_ids.size && token_ids[index] == IMAGE_TOKEN_ID
-            row = image_index // merged_width
-            column = image_index % merged_width
-            output << {current_position, current_position + row, current_position + column}
-            index += 1
-            image_index += 1
-          end
-          unless image_index == merged_height * merged_width
-            raise ArgumentError.new("Qwen-Image 2.1 edit image-pad run differs from processor grid")
-          end
-          current_position += Math.max(grid_height, grid_width) // merge_size
-        else
-          output << {current_position, current_position, current_position}
-          current_position += 1
-          index += 1
-        end
-      end
-      output
-    end
-
     private def self.multi_image_edit_position_ids(
       token_ids : Array(Int32),
       grids : Array(Tuple(Int32, Int32)),
@@ -553,7 +535,7 @@ module ML::QwenImage21
       end
     end
 
-    private def load_tokenizer(path : String) : ML::GGUF::Qwen35Tokenizer
+    private def self.load_tokenizer(path : String) : ML::GGUF::Qwen35Tokenizer
       bytes = File.read(path)
       unless Digest::SHA256.hexdigest(bytes) == TOKENIZER_SHA256
         raise ArgumentError.new("unsupported Qwen-Image 2.1 tokenizer.json")

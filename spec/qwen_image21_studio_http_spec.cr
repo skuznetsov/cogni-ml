@@ -196,6 +196,40 @@ private class QwenImage21StudioHTTPServer
 end
 
 describe ML::QwenImage21::Studio::App do
+  it "advertises tokenizer preview capability and rejects stale or malformed preview inputs" do
+    server = QwenImage21StudioHTTPServer.new
+    status = JSON.parse(server.request("GET", "/api/status").body)
+    qwen = status["models"].as_a.find { |model| model["id"].as_s == "qwen-image21" }.not_nil!
+    qwen["can_preview_context"].as_bool.should be_false
+
+    malformed_operation = server.request("POST", "/api/context-preview", {
+      model: "qwen-image21", operation: "tokens", prompt: "a prompt",
+    }.to_json)
+    malformed_operation.status_code.should eq(400)
+
+    unavailable_tokenizer = server.request("POST", "/api/context-preview", {
+      model: "qwen-image21", operation: "generate", prompt: "a prompt", width: 512, height: 512,
+    }.to_json)
+    unavailable_tokenizer.status_code.should eq(503)
+
+    document = server.upload_edit_fixture
+    path = "/api/context-preview"
+    stale_revision = server.request("POST", path, {
+      model: "qwen-image21", operation: "edit", prompt: "replace this",
+      document_id: document["id"].as_s, revision: "stale", window: "full", mask: "!",
+    }.to_json)
+    stale_revision.status_code.should eq(409)
+
+    malformed_mask = server.request("POST", path, {
+      model: "qwen-image21", operation: "edit", prompt: "replace this",
+      document_id: document["id"].as_s, revision: document["revision"].as_s,
+      window: "full", mask: "not-base64!",
+    }.to_json)
+    malformed_mask.status_code.should eq(400)
+  ensure
+    server.try(&.close)
+  end
+
   it "accepts long escaped Qwen prompts while retaining the Ideogram byte cap" do
     server = QwenImage21StudioHTTPServer.new
     qwen_prompt = ("\n" * ((64 * 1024) - 1)) + "a"

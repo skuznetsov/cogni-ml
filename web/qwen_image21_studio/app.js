@@ -19,6 +19,7 @@
     sourceView: byId("source-view-button"), resultView: byId("result-view-button"), modelSelect: byId("model-select"), modelReady: byId("model-ready"), modelDescription: byId("model-description"),
     createSection: byId("create-section"), editSection: byId("edit-section"), contextSection: byId("context-section"), promptEditSection: byId("prompt-edit-section"),
     generationPrompt: byId("generation-prompt"), generationWidth: byId("generation-width"), generationHeight: byId("generation-height"), generationSeed: byId("generation-seed"), generationSteps: byId("generation-steps"), generationStepsValue: byId("generation-steps-value"), generationPreview: byId("generation-preview"), generateButton: byId("generate-button"), generateActionLabel: byId("generate-action-label"), generateNote: byId("generate-capability-note"),
+    generationContextPreview: byId("generation-context-preview"), generationContextButton: byId("preview-generation-context"), generationContextStatus: byId("generation-context-status"), generationContextResult: byId("generation-context-result"),
     previewAction: byId("preview-action"), previewActionTitle: byId("preview-action-title"), previewActionDetail: byId("preview-action-detail"), resumePreviewButton: byId("resume-preview-button"),
     paintTool: byId("paint-tool"), eraseTool: byId("erase-tool"), clearMask: byId("clear-mask-button"), brushSize: byId("brush-size"), brushSizeValue: byId("brush-size-value"), importMask: byId("import-mask-button"), maskHint: byId("mask-hint"),
     useModelPixels: byId("use-model-pixels"),
@@ -29,6 +30,7 @@
     samHairOption: byId("sam-hair-option"), samHairMatte: byId("sam-hair-matte"),
     boundsGrid: byId("bounds-grid"), windowX: byId("window-x"), windowY: byId("window-y"), windowWidth: byId("window-width"), windowHeight: byId("window-height"), windowHint: byId("window-hint"),
     editPrompt: byId("edit-prompt"), editSeed: byId("edit-seed"), editSteps: byId("edit-steps"), editButton: byId("edit-button"), editNote: byId("edit-capability-note"),
+    editContextPreview: byId("edit-context-preview"), editContextButton: byId("preview-edit-context"), editContextStatus: byId("edit-context-status"), editContextResult: byId("edit-context-result"),
     referenceSection: byId("edit-reference"), addReference: byId("add-reference-button"), referenceFile: byId("reference-file"),
     referenceList: byId("reference-list"), referenceTemplate: byId("reference-template"), referenceHint: byId("reference-hint"),
     uploadButton: byId("upload-button"), imageFile: byId("image-file"), maskFile: byId("mask-file"), toast: byId("toast")
@@ -44,6 +46,7 @@
   let maskPixels = null;
   let maskReferences = null;
   const editReferences = [];
+  let editReferencesVersion = 0;
   let referenceFileIndex = 0;
   let maskWidth = 0;
   let maskHeight = 0;
@@ -74,6 +77,11 @@
   let toastTimer = null;
   let noteTimer = null;
   let renderSequence = 0;
+  let contextPreviewSequence = 0;
+  let contextPreviewPending = null;
+  const contextPreviewRecords = { generation: null, edit: null };
+  const contextPreviewMessages = { generation: "", edit: "" };
+  const contextPreviewMessageKeys = { generation: null, edit: null };
 
   const safeStorage = {
     get(key) { try { return localStorage.getItem(key); } catch (_) { return null; } },
@@ -120,7 +128,11 @@
       try { payload = JSON.parse(raw); }
       catch (_) { payload = { error: raw }; }
     }
-    if (!response.ok) throw new Error(payload && (payload.error || payload.message) ? String(payload.error || payload.message) : `Request failed (${response.status})`);
+    if (!response.ok) {
+      const error = new Error(payload && (payload.error || payload.message) ? String(payload.error || payload.message) : `Request failed (${response.status})`);
+      error.status = response.status;
+      throw error;
+    }
     if (!payload || typeof payload !== "object") throw new Error("The local studio returned an invalid response.");
     return payload;
   }
@@ -142,6 +154,12 @@
   async function loadStatus() {
     try {
       statusPayload = await requestJson("/api/status", { method: "GET" });
+      contextPreviewRecords.generation = null;
+      contextPreviewRecords.edit = null;
+      contextPreviewMessages.generation = "";
+      contextPreviewMessages.edit = "";
+      contextPreviewMessageKeys.generation = null;
+      contextPreviewMessageKeys.edit = null;
       models = statusModels(statusPayload);
       const available = models.filter((model) => model.available !== false);
       const savedModel = safeStorage.get(MODEL_KEY);
@@ -154,6 +172,7 @@
       ui.modelReady.querySelector("span").textContent = available.length ? `${available.length} ready` : "No model ready";
       updateUi();
     } catch (error) {
+      statusPayload = null;
       models = [];
       selectedModelId = null;
       renderModelOptions();
@@ -997,9 +1016,9 @@
     return valid ? { x, y, width: w, height: h } : null;
   }
 
-  function editWindowValue() {
+  function editWindowValue(showError = true) {
     if (windowMode === "auto" || windowMode === "full") return windowMode;
-    const bounds = readWindowBounds(true);
+    const bounds = readWindowBounds(showError);
     if (!bounds) return null;
     return `${bounds.x},${bounds.y},${bounds.width},${bounds.height}`;
   }
@@ -1008,6 +1027,194 @@
     if (!maskPixels) return false;
     for (let index = 0; index < maskPixels.length; index += 1) if (maskPixels[index] > 0) return true;
     return false;
+  }
+
+  function supportsContextPreview(model) {
+    return Boolean(model && model.id === "qwen-image21" && model.can_preview_context === true);
+  }
+
+  function generationContextInput(model) {
+    if (!model) return null;
+    const prompt = ui.generationPrompt.value.trim();
+    if (!prompt) return null;
+    const multiple = positiveInteger(model.dimension_multiple) || 1;
+    const minimum = positiveInteger(model.min_dimension) || 64;
+    const maximum = positiveInteger(model.max_dimension) || 2048;
+    return {
+      prompt,
+      width: positiveInteger(model.fixed_width) || clampDimension(ui.generationWidth.value, minimum, maximum, multiple),
+      height: positiveInteger(model.fixed_height) || clampDimension(ui.generationHeight.value, minimum, maximum, multiple)
+    };
+  }
+
+  function editContextInput(model, maskReady = hasPaintedMask()) {
+    const state = documentState;
+    const prompt = ui.editPrompt.value.trim();
+    if (!model || !state || state.revision === null || state.revision === undefined ||
+        !hasImage() || !prompt || !maskReady || samMode || fringePreview ||
+        ui.maskOverlay.dataset.drawing === "true") return null;
+    const windowValue = editWindowValue(false);
+    if (!windowValue) return null;
+    const key = JSON.stringify([
+      model.id, String(state.id), String(state.revision), prompt, maskVersion,
+      ui.useModelPixels.checked, windowValue, editReferencesVersion
+    ]);
+    return { key, prompt, window: windowValue };
+  }
+
+  function contextPreviewKey(operation, model, maskReady) {
+    if (!supportsContextPreview(model)) return null;
+    if (operation === "generation") {
+      const input = generationContextInput(model);
+      return input ? JSON.stringify([model.id, input.prompt, input.width, input.height]) : null;
+    }
+    return editContextInput(model, maskReady)?.key || null;
+  }
+
+  function refreshContextPreviewState(model, maskReady) {
+    const keys = {
+      generation: contextPreviewKey("generation", model, maskReady),
+      edit: contextPreviewKey("edit", model, maskReady)
+    };
+    if (contextPreviewPending && keys[contextPreviewPending.operation] !== contextPreviewPending.key) {
+      const pending = contextPreviewPending;
+      contextPreviewPending = null;
+      contextPreviewSequence += 1;
+      pending.controller.abort();
+      contextPreviewMessages[pending.operation] = keys[pending.operation] ? "Inputs changed. Check context again." : "";
+      contextPreviewMessageKeys[pending.operation] = keys[pending.operation];
+    }
+    for (const operation of ["generation", "edit"]) {
+      const record = contextPreviewRecords[operation];
+      if (record && record.key !== keys[operation]) {
+        contextPreviewRecords[operation] = null;
+        contextPreviewMessages[operation] = keys[operation] ? "Inputs changed. Check context again." : "";
+        contextPreviewMessageKeys[operation] = keys[operation];
+      }
+    }
+    for (const operation of ["generation", "edit"]) {
+      if (contextPreviewMessageKeys[operation] !== keys[operation]) {
+        contextPreviewMessages[operation] = contextPreviewMessages[operation] && keys[operation] ? "Inputs changed. Check context again." : "";
+        contextPreviewMessageKeys[operation] = keys[operation];
+      }
+    }
+    return keys;
+  }
+
+  function formatContextPreview(payload) {
+    const number = (value) => Number(value).toLocaleString("en-US");
+    const slots = Array.isArray(payload.image_slots) ? payload.image_slots : [];
+    const imageLine = slots.length
+      ? `Image slots, in order: ${slots.map((count, index) => `${index === 0 ? "source" : `donor ${index}`} ${number(count)}`).join(" · ")}.`
+      : "Reference image slots: none.";
+    const denoiser = payload.denoiser || {};
+    const memory = payload.memory || {};
+    const estimate = Number(memory.estimated_bytes);
+    const available = memory.available_host_bytes === null ? null : Number(memory.available_host_bytes);
+    const gib = (bytes) => `${(bytes / (1024 ** 3)).toFixed(2)} GiB`;
+    const budget = Number.isFinite(estimate)
+      ? `${gib(estimate)} estimated; ${Number.isFinite(available) ? `${gib(available)} available host memory` : "available host memory unknown"}`
+      : "estimate unavailable; available host memory unknown";
+    const sufficiency = memory.sufficient === true ? "looks sufficient at this check" : memory.sufficient === false ? "below the estimate at this check" : "sufficiency unknown";
+    return [
+      `Text encoder rows: ${number(payload.raw_encoder_rows)} raw → ${number(payload.retained_encoder_rows)} retained; ${number(payload.prompt_and_template_rows)} prompt/template rows.`,
+      imageLine,
+      `Denoiser rows: ${number(denoiser.prefix_rows)} prefix + ${number(denoiser.target_rows)} target = ${number(denoiser.joint_rows)} joint.`,
+      `Text encoder host estimate: ${budget}; ${sufficiency}. Point-in-time snapshot, not a reservation. Metal denoiser memory is checked before denoising.`
+    ].join("\n");
+  }
+
+  function incompleteContextMessage(operation, model, maskReady) {
+    if (!supportsContextPreview(model)) return "";
+    if (operation === "generation") return "Add a prompt to check its token and memory estimate.";
+    if (!hasImage()) return "Load an image before checking edit context.";
+    if (!documentState || documentState.revision === null || documentState.revision === undefined) return "Wait for the image revision to finish before checking edit context.";
+    if (!ui.editPrompt.value.trim()) return "Add an edit instruction to check context.";
+    if (!maskReady) return "Paint a mask to check its source crop and context.";
+    if (samMode || fringePreview) return "Apply or cancel the active selection preview before checking context.";
+    if (ui.maskOverlay.dataset.drawing === "true") return "Finish the current brush stroke before checking context.";
+    if (windowMode === "custom" && !readWindowBounds(false)) return "Correct the custom edit bounds before checking context.";
+    return "Check the prompt, source crop, and reference images before editing.";
+  }
+
+  function renderContextPreview(operation, key, model, running, maskReady) {
+    const generation = operation === "generation";
+    const panel = generation ? ui.generationContextPreview : ui.editContextPreview;
+    const button = generation ? ui.generationContextButton : ui.editContextButton;
+    const status = generation ? ui.generationContextStatus : ui.editContextStatus;
+    const result = generation ? ui.generationContextResult : ui.editContextResult;
+    const supported = supportsContextPreview(model);
+    panel.hidden = !supported;
+    if (!supported) return;
+    const pending = contextPreviewPending && contextPreviewPending.operation === operation;
+    const record = contextPreviewRecords[operation];
+    const freshRecord = record && record.key === key ? record : null;
+    result.hidden = !freshRecord;
+    result.textContent = freshRecord ? formatContextPreview(freshRecord.payload) : "";
+    result.classList.toggle("is-warning", Boolean(freshRecord && freshRecord.payload.memory?.sufficient !== true));
+    button.disabled = !key || !statusPayload || requestBusy || running || Boolean(pending);
+    button.textContent = pending ? "Checking…" : freshRecord ? "Refresh context check" : "Check Qwen context";
+    status.classList.toggle("is-warning", Boolean(!freshRecord && !pending && contextPreviewMessages[operation]));
+    status.textContent = pending
+      ? "Counting with the pinned tokenizer and checking the current source geometry…"
+      : freshRecord ? "" : (contextPreviewMessages[operation] || incompleteContextMessage(operation, model, maskReady));
+  }
+
+  async function previewContext(operation) {
+    const model = selectedModel();
+    const key = contextPreviewKey(operation, model);
+    if (!key || !supportsContextPreview(model)) {
+      updateUi();
+      return;
+    }
+    if (contextPreviewPending) {
+      contextPreviewPending.controller.abort();
+      contextPreviewPending = null;
+      contextPreviewSequence += 1;
+    }
+    const controller = new AbortController();
+    const sequence = ++contextPreviewSequence;
+    contextPreviewPending = { operation, key, sequence, controller };
+    contextPreviewMessages[operation] = "";
+    contextPreviewMessageKeys[operation] = key;
+    updateUi();
+    try {
+      let body;
+      if (operation === "generation") {
+        const input = generationContextInput(model);
+        if (!input) return;
+        body = { model: model.id, operation: "generate", prompt: input.prompt, width: input.width, height: input.height };
+      } else {
+        const input = editContextInput(model);
+        if (!input || !documentState) return;
+        const useModelPixels = ui.useModelPixels.checked;
+        const mask = await encodeMaskPngBase64(useModelPixels);
+        if (sequence !== contextPreviewSequence || contextPreviewKey(operation, selectedModel()) !== key) return;
+        body = {
+          model: model.id,
+          operation: "edit",
+          prompt: input.prompt,
+          document_id: documentState.id,
+          revision: String(documentState.revision),
+          mask,
+          window: input.window
+        };
+        if (editReferences.length) body.reference_images = editReferences.map((reference) => reference.base64);
+      }
+      const payload = await requestJson("/api/context-preview", Object.assign(jsonOptions("POST", body), { signal: controller.signal }));
+      if (sequence !== contextPreviewSequence || contextPreviewKey(operation, selectedModel()) !== key) return;
+      contextPreviewRecords[operation] = { key, payload };
+      contextPreviewMessages[operation] = "";
+      contextPreviewMessageKeys[operation] = key;
+    } catch (error) {
+      if (sequence !== contextPreviewSequence || error?.name === "AbortError") return;
+      contextPreviewRecords[operation] = null;
+      contextPreviewMessages[operation] = `Context check failed: ${escapeError(error)}`;
+      contextPreviewMessageKeys[operation] = key;
+    } finally {
+      if (contextPreviewPending && contextPreviewPending.sequence === sequence) contextPreviewPending = null;
+      if (sequence === contextPreviewSequence) updateUi();
+    }
   }
 
   function updateUi() {
@@ -1024,6 +1231,7 @@
     const promptReady = ui.generationPrompt.value.trim().length > 0;
     const editPromptReady = ui.editPrompt.value.trim().length > 0;
     const maskReady = hasPaintedMask();
+    const contextKeys = refreshContextPreviewState(model, maskReady);
 
     ui.emptyStage.hidden = imageAvailable || running;
     ui.imageStage.hidden = !imageAvailable;
@@ -1138,9 +1346,11 @@
     const generationNote = !statusPayload ? "Connect to the local studio to generate." : !model || model.available === false ? "This model is not available." : !canGenerate ? "This model does not support prompt generation." : previewMode && !previewSupported ? "This model cannot create a 6-of-12-step preview." : previewMode ? "Runs steps 1–6 of a 12-step schedule; your regular step setting is kept." : "Images are generated on this machine.";
     ui.generateNote.textContent = generationNote;
     ui.generateNote.classList.toggle("is-warning", !canGenerate || (previewMode && !previewSupported));
+    renderContextPreview("generation", contextKeys.generation, model, running, maskReady);
     const editNote = samMode ? "Apply or cancel the SAM 3 selection before generating an edit." : fringePreview ? "Apply or cancel the fringe preview before generating an edit." : !statusPayload ? "Connect to the local studio to edit." : !model || model.available === false ? "This model is not available." : !canEdit ? "Masked editing is not enabled for this model. Switch to a model with edit support." : windowIssue ? windowIssue : !maskReady ? "Paint a white area or import a mask to enable editing." : !editPromptReady ? "Add an instruction for the selected area." : "White mask areas are regenerated; black areas are preserved.";
     ui.editNote.textContent = editNote;
     ui.editNote.classList.toggle("is-warning", !canEdit);
+    renderContextPreview("edit", contextKeys.edit, model, running, maskReady);
     ui.maskHint.textContent = ui.useModelPixels.checked
       ? "Every selected pixel comes from the model. For hair over clothing, include the entire lock and the area beneath it."
       : "Paint over the area you want the model to regenerate. Intermediate mask values blend with the source.";
@@ -1349,6 +1559,7 @@
 
   function clearEditReferences() {
     for (const reference of editReferences) URL.revokeObjectURL(reference.url);
+    if (editReferences.length) editReferencesVersion += 1;
     editReferences.length = 0;
     renderEditReferences();
   }
@@ -1392,6 +1603,7 @@
       const previous = editReferences[index];
       if (previous) URL.revokeObjectURL(previous.url);
       editReferences[index] = { base64, url, name: file.name };
+      editReferencesVersion += 1;
       renderEditReferences();
     } catch (error) {
       showToast(escapeError(error), "error");
@@ -1420,13 +1632,11 @@
       ui.generationPrompt.focus();
       return;
     }
-    const dimensionMultiple = positiveInteger(model.dimension_multiple) || 1;
-    const minDimension = positiveInteger(model.min_dimension) || 64;
-    const maxDimension = positiveInteger(model.max_dimension) || 2048;
+    const contextInput = generationContextInput(model);
     const minSteps = positiveInteger(model.steps_min) || 2;
     const maxSteps = positiveInteger(model.steps_max) || 100;
-    const width = positiveInteger(model.fixed_width) || clampDimension(ui.generationWidth.value, minDimension, maxDimension, dimensionMultiple);
-    const height = positiveInteger(model.fixed_height) || clampDimension(ui.generationHeight.value, minDimension, maxDimension, dimensionMultiple);
+    const width = contextInput.width;
+    const height = contextInput.height;
     const steps = previewMode ? 12 : (positiveInteger(model.fixed_steps) || clampNumber(ui.generationSteps.value, minSteps, maxSteps, 36));
     const seed = clampNumber(ui.generationSeed.value, 0, 2147483647, 1729);
     const requestBody = { model: model.id, prompt, width, height, seed, steps };
@@ -1873,9 +2083,11 @@
       ui.fringePreview.focus({ preventScroll: true });
     });
     ui.generateButton.addEventListener("click", () => void generateImage());
+    ui.generationContextButton.addEventListener("click", () => void previewContext("generation"));
     ui.generationPreview.addEventListener("change", updateUi);
     ui.resumePreviewButton.addEventListener("click", () => void resumePreview());
     ui.editButton.addEventListener("click", () => void runEdit());
+    ui.editContextButton.addEventListener("click", () => void previewContext("edit"));
     ui.addReference.addEventListener("click", () => chooseReferenceFile(editReferences.length));
     ui.referenceFile.addEventListener("change", () => {
       const file = ui.referenceFile.files[0];
@@ -1892,6 +2104,7 @@
       }
       const [removed] = editReferences.splice(index, 1);
       URL.revokeObjectURL(removed.url);
+      editReferencesVersion += 1;
       renderEditReferences();
       updateUi();
       if (!ui.addReference.hidden && !ui.addReference.disabled) ui.addReference.focus();
@@ -1902,6 +2115,7 @@
     byId("random-seed-button").addEventListener("click", () => { ui.generationSeed.value = String(Math.floor(Math.random() * 2147483647)); });
     ui.generationSteps.addEventListener("input", () => { ui.generationStepsValue.value = ui.generationSteps.value; });
     ui.generationPrompt.addEventListener("input", updateUi);
+    [ui.generationWidth, ui.generationHeight].forEach((input) => input.addEventListener("input", updateUi));
     ui.editPrompt.addEventListener("input", updateUi);
     ui.modelSelect.addEventListener("change", () => {
       const previousModel = selectedModel();

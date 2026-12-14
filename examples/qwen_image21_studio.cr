@@ -5,7 +5,8 @@ include ML::QwenImage21::Studio
 
 def usage : NoReturn
   STDERR.puts "usage: qwen_image21_studio MODEL_DIR GGUF DATA_DIR [PORT]"
-  STDERR.puts "Run with: crystal run examples/qwen_image21_studio.cr -- MODEL_DIR GGUF DATA_DIR [PORT]"
+  STDERR.puts "Build with: make qwen_image21_studio"
+  STDERR.puts "Run with: build/qwen_image21_studio MODEL_DIR GGUF DATA_DIR [PORT]"
   exit 2
 end
 

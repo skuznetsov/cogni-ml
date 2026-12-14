@@ -1,7 +1,7 @@
 require "./spec_helper"
 require "../src/ml/models/qwen_image21/text_encoder"
 
-private def qwen21_byte_tokenizer : ML::GGUF::Qwen35Tokenizer
+private def qwen21_byte_tokenizer(single_image_prefix : Bool = false) : ML::GGUF::Qwen35Tokenizer
   specials = {
     151644 => "<|im_start|>",
     151645 => "<|im_end|>",
@@ -9,7 +9,18 @@ private def qwen21_byte_tokenizer : ML::GGUF::Qwen35Tokenizer
     151653 => "<|vision_end|>",
     151655 => "<|image_pad|>",
   }
-  vocab = Array(String).new(151656, "")
+  if single_image_prefix
+    {
+      "<|im_start|>system\n",
+      "Comprehen",
+      "d and an",
+      "alyze the",
+      " provided",
+      " prompt.",
+      "<|im_end|>\n",
+    }.each_with_index { |piece, index| specials[151656 + index] = piece }
+  end
+  vocab = Array(String).new(specials.keys.max + 1, "")
   token_types = Array(Int32).new(vocab.size, 0)
   token_to_id = {} of String => Int32
   256.times do |byte|
@@ -104,6 +115,29 @@ describe ML::QwenImage21::TextEncoder do
     input.position_ids[image_rows[256]][2].should eq(input.position_ids[image_rows[256]][0])
     input.position_ids[image_rows[511]][1].should eq(input.position_ids[image_rows[511]][0] + 15)
     input.position_ids[image_rows[511]][2].should eq(input.position_ids[image_rows[511]][0] + 15)
+  end
+
+  it "builds the exact no-donor image template and MRoPE positions" do
+    tokenizer = qwen21_byte_tokenizer(true)
+    encoder = ML::QwenImage21::TextEncoder
+    prompt = "Keep the background unchanged."
+    input = encoder.prepare_single_image_edit_prompt(prompt, tokenizer, 32, 48)
+    slots = 16 * 24
+    system_text = "<|im_start|>system\n#{ML::QwenImage21::TextEncoder::SYSTEM_PROMPT}<|im_end|>\n"
+    image_block = "<image1><|vision_start|>#{"<|image_pad|>" * slots}<|vision_end|>"
+    template = "#{system_text}<|im_start|>user\n#{image_block}#{prompt}<|im_end|>\n<|im_start|>assistant\n"
+
+    input.raw_token_ids.should eq(tokenizer.encode_native_only(template.unicode_normalize(:nfc)))
+    input.image_slots.should eq([slots])
+    input.image_mask_raw.count(true).should eq(slots)
+    input.raw_token_ids.index(ML::QwenImage21::TextEncoder::IMAGE_TOKEN_ID).should eq(22)
+    input.position_ids[22].should eq({22, 22, 22})
+    input.position_ids[22 + slots - 1].should eq({22, 37, 45})
+
+    empty_prompt = encoder.prepare_single_image_edit_prompt("", tokenizer, 32, 48)
+    one_space_prompt = encoder.prepare_single_image_edit_prompt(" ", tokenizer, 32, 48)
+    empty_prompt.raw_token_ids.should eq(one_space_prompt.raw_token_ids)
+    empty_prompt.position_ids.should eq(one_space_prompt.position_ids)
   end
 
   it "keeps a base image and two donor blocks ordered with independent MRoPE grids" do
@@ -201,6 +235,9 @@ describe ML::QwenImage21::ContextCapacity do
     end
     expect_raises(ArgumentError, /bundle size/) do
       capacity.validate_encoder_rows!(max_rows + 12, max_rows + 1)
+    end
+    expect_raises(ArgumentError, /activation indexing/) do
+      capacity.validate_encoder_rows!(43_691, 16_384)
     end
   end
 end
