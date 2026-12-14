@@ -103,6 +103,9 @@ else
   encoder = TextEncoder.new(model_dir)
   begin
     prepare(encoder, output_dir, width, height, seed, prompt, ARGV[6]?, (Time.instant - started).total_milliseconds)
+  rescue error : ML::QwenImage21::ContextCapacity::Error
+    STDERR.puts "#{ML::QwenImage21::ContextCapacity::ERROR_PREFIX}#{error.message}"
+    exit 2
   ensure
     encoder.close
   end

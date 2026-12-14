@@ -10,12 +10,14 @@ require "./sam3_backend"
 
 module ML::QwenImage21::Studio
   class App
-    JSON_LIMIT      = 128 * 1024
-    EDIT_JSON_LIMIT = 34 * 1024 * 1024
-    IMAGE_LIMIT     = 20 * 1024 * 1024
-    REFERENCE_LIMIT = 2 * 1024 * 1024
-    PROMPT_LIMIT    = 8 * 1024
-    STATIC_ROOT     = File.expand_path("../../../../../web/qwen_image21_studio", __DIR__)
+    JSON_LIMIT            = 128 * 1024
+    GENERATION_JSON_LIMIT = 512 * 1024
+    EDIT_JSON_LIMIT       = 34 * 1024 * 1024
+    IMAGE_LIMIT           = 20 * 1024 * 1024
+    REFERENCE_LIMIT       = 2 * 1024 * 1024
+    PROMPT_LIMIT          = 8 * 1024
+    QWEN_PROMPT_LIMIT     = 64 * 1024
+    STATIC_ROOT           = File.expand_path("../../../../../web/qwen_image21_studio", __DIR__)
 
     def initialize(@store : Store, @backend : NativeBackend, @port : Int32)
       @closed = false
@@ -126,9 +128,9 @@ module ML::QwenImage21::Studio
     end
 
     private def create_generation(context : HTTP::Server::Context) : Nil
-      fields = json_body(context).as_h
+      fields = json_body(context, GENERATION_JSON_LIMIT).as_h
       model = optional_string(fields, "model") || NativeBackend::QWEN_MODEL
-      prompt = required_prompt(fields)
+      prompt = required_prompt(fields, model)
       width = required_int(fields, "width", 1, 4096)
       height = required_int(fields, "height", 1, 4096)
       seed = optional_seed(fields)
@@ -165,7 +167,7 @@ module ML::QwenImage21::Studio
       revision = required_string(fields, "revision")
       model = optional_string(fields, "model") || NativeBackend::QWEN_MODEL
       @backend.ensure_available!(model, "edit")
-      prompt = required_prompt(fields)
+      prompt = required_prompt(fields, model)
       seed = optional_seed(fields)
       steps = optional_int(fields, "steps", model == NativeBackend::IDEOGRAM_MODEL ? 12 : 40, 2, 100)
       if model == NativeBackend::IDEOGRAM_MODEL && steps != 12
@@ -365,10 +367,11 @@ module ML::QwenImage21::Studio
       buffer.to_slice.dup
     end
 
-    private def required_prompt(fields : Hash(String, JSON::Any)) : String
+    private def required_prompt(fields : Hash(String, JSON::Any), model : String) : String
       prompt = required_string(fields, "prompt")
       raise ArgumentError.new("prompt must not be empty") if prompt.strip.empty?
-      raise ArgumentError.new("prompt is too long") if prompt.bytesize > PROMPT_LIMIT
+      prompt_limit = model == NativeBackend::QWEN_MODEL ? QWEN_PROMPT_LIMIT : PROMPT_LIMIT
+      raise ArgumentError.new("prompt is too long") if prompt.bytesize > prompt_limit
       prompt
     end
 

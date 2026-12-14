@@ -119,7 +119,7 @@
             <section class="inspector-section create-section" id="create-section">
               <div class="section-heading"><div><h2>Describe the scene</h2></div></div>
               <label class="field-label" for="generation-prompt">Prompt <span class="required-mark">*</span></label>
-              <textarea id="generation-prompt" rows="5" maxlength="6000" placeholder="A quiet greenhouse at blue hour, rain beading on the glass…"></textarea>
+              <textarea id="generation-prompt" rows="5" placeholder="A quiet greenhouse at blue hour, rain beading on the glass…"></textarea>
               <div class="generation-grid">
                 <label class="field-label">Width <span class="unit-label">px</span><input id="generation-width" type="number" min="32" max="4096" step="32" value="512" inputmode="numeric"></label>
                 <label class="field-label">Height <span class="unit-label">px</span><input id="generation-height" type="number" min="32" max="4096" step="32" value="512" inputmode="numeric"></label>
@@ -210,7 +210,7 @@
             <section class="inspector-section prompt-edit-section" id="prompt-edit-section" hidden>
               <div class="section-heading compact-heading"><div><h2>What should change?</h2></div></div>
               <label class="sr-only" for="edit-prompt">Describe the edit</label>
-              <textarea id="edit-prompt" rows="3" maxlength="6000" placeholder="Replace the selected area with…"></textarea>
+              <textarea id="edit-prompt" rows="3" placeholder="Replace the selected area with…"></textarea>
               <div class="edit-reference" id="edit-reference" hidden>
                 <button class="button button-light button-small" id="add-reference-button" type="button">Add reference image</button>
                 <input id="reference-file" type="file" accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp" hidden>

@@ -1082,6 +1082,18 @@ module ML::GGUF
         probe ? probe.rotate(command, encoder, phase) : {command, encoder}
       end
 
+      private LONG_CONTEXT_LAYERS_PER_COMMAND = 4
+      private LONG_CONTEXT_ATTENTION_PAIRS    = 4096_i64 * 4096
+
+      private def self.layer_batch_recorder(probe : QwenImage21MetalPhaseRecorder?,
+                                            queries : Int32, keys : Int32) : QwenImage21MetalPhaseRecorder?
+        # Bound the work submitted to the Metal command watchdog on long
+        # passes, using the same kernels, data and order across commands.
+        if probe.nil? && queries.to_i64 * keys >= LONG_CONTEXT_ATTENTION_PAIRS
+          QwenImage21MetalPhaseRecorder.new
+        end
+      end
+
       private def self.q8_batch_enabled?(batch : Int32) : Bool
         batch >= 16 && ENV["QWEN_IMAGE21_Q8_BATCH"]? != "0"
       end
@@ -1417,6 +1429,7 @@ module ML::GGUF
         profile_mode = ENV["QWEN_IMAGE21_PROFILE"]?
         profile = profile_mode == "1" || profile_mode == "phases"
         probe = profile_mode == "phases" ? QwenImage21MetalPhaseRecorder.new : nil
+        layer_batches = layer_batch_recorder(probe, active_tokens, token_count)
         prepare_started = Time.instant if profile
 
         begin
@@ -1553,6 +1566,12 @@ module ML::GGUF
             previous_hidden_buf = current_hidden_buf
             current_hidden_buf = next_hidden_buf
             next_hidden_buf = previous_hidden_buf
+            if batch = layer_batches
+              next_layer = layer_index + 1
+              if next_layer < layers.size && next_layer % LONG_CONTEXT_LAYERS_PER_COMMAND == 0
+                command, encoder = batch.rotate(command, encoder, "layer_batch")
+              end
+            end
           end
           if scales_buf = final_scales_buf
             hidden_buf = final_hidden_buf.not_nil!
@@ -1576,9 +1595,9 @@ module ML::GGUF
               raise ArgumentError.new("no resident Metal route for final output projection")
             end
           end
-          gpu_command_ms = if phase_probe = probe
-                             phase_probe.finish(command, encoder, "final_head")
-                             phase_probe.gpu_total_ms
+          gpu_command_ms = if recorder = probe || layer_batches
+                             recorder.finish(command, encoder, "final_head")
+                             recorder.gpu_total_ms if profile
                            else
                              encoder.end_encoding
                              command.commit
@@ -1600,7 +1619,7 @@ module ML::GGUF
           projection_dispatches = layers.size * 6 + (final_output_buf ? 1 : 0) + (resident_input ? 5 : 0)
           QwenImage21MetalBlockResult.new(
             values,
-            QwenImage21MetalBlockStats.new(probe.try(&.command_buffers) || 1,
+            QwenImage21MetalBlockStats.new((probe || layer_batches).try(&.command_buffers) || 1,
               projection_dispatches, 0, 1, active_tokens,
               resident_input ? active_tokens : 0, input_encode_ms, gpu_command_ms,
               probe.try(&.phase_gpu_ms), probe.try(&.phase_wait_ms),
@@ -1642,6 +1661,7 @@ module ML::GGUF
         profile_mode = ENV["QWEN_IMAGE21_PROFILE"]?
         profile = profile_mode == "1" || profile_mode == "phases"
         probe = profile_mode == "phases" ? QwenImage21MetalPhaseRecorder.new : nil
+        layer_batches = layer_batch_recorder(probe, token_count, token_count)
         prepare_started = Time.instant if profile
 
         begin
@@ -1768,6 +1788,12 @@ module ML::GGUF
             previous_hidden_buf = current_hidden_buf
             current_hidden_buf = next_hidden_buf
             next_hidden_buf = previous_hidden_buf
+            if batch = layer_batches
+              next_layer = layer_index + 1
+              if next_layer < layers.size && next_layer % LONG_CONTEXT_LAYERS_PER_COMMAND == 0
+                command, encoder = batch.rotate(command, encoder, "layer_batch")
+              end
+            end
           end
           if cache = capture_cache
             encode_copy_f32(
@@ -1791,9 +1817,9 @@ module ML::GGUF
               raise ArgumentError.new("no resident Metal route for final output projection")
             end
           end
-          gpu_command_ms = if phase_probe = probe
-                             phase_probe.finish(command, encoder, "final_head")
-                             phase_probe.gpu_total_ms
+          gpu_command_ms = if recorder = probe || layer_batches
+                             recorder.finish(command, encoder, "final_head")
+                             recorder.gpu_total_ms if profile
                            else
                              encoder.end_encoding
                              command.commit
@@ -1815,7 +1841,7 @@ module ML::GGUF
           projection_dispatches = layers.size * 6 + (final_output_buf ? 1 : 0) + (resident_input ? 5 : 0)
           QwenImage21MetalBlockResult.new(
             values,
-            QwenImage21MetalBlockStats.new(probe.try(&.command_buffers) || 1,
+            QwenImage21MetalBlockStats.new((probe || layer_batches).try(&.command_buffers) || 1,
               projection_dispatches, 0, 1, token_count,
               resident_input.try(&.image_rows) || 0, input_encode_ms, gpu_command_ms,
               probe.try(&.phase_gpu_ms), probe.try(&.phase_wait_ms),

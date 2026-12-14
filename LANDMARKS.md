@@ -41361,3 +41361,26 @@ Refresh after source/toolchain/device/model/workload changes.
   `{qwen-image21,ideogram46,ideogram46-muted-face}/result.json`.
   Recheck ordering, image fidelity, and byte parity after changes to
   input geometry, conditioning, masks, model weights, or Metal routes.
+
+## Qwen Image 2.1 memory-based conditioning capacity (2026-12-14)
+
+- The native encoder and bundles accept the actual prompt and image
+  rows beyond the previous 1,024-row limit. Admission uses current
+  host and Metal headroom, bounded activation indexing, and the
+  target resolution. Each vision placeholder expands to four DiT rows.
+  See [context_capacity.cr](src/ml/models/qwen_image21/context_capacity.cr).
+- On M2 Max with the pinned Q4 GGUF, a 4,096-row synthetic bundle
+  with a base and two donor grids reached 7,424 joint rows. One
+  Metal command hit the 120-second watchdog. Four layers per command
+  completed the two-step 512×512 run in 200.18 seconds with the same
+  watchdog. A focused resident Metal spec checks bit equality against
+  phase-by-phase submission on both prefix builds and cache hits.
+- An 8,192-row synthetic bundle at 256×256 completed two steps in
+  249.72 seconds. Final latent bytes matched the 213.03-second
+  diagnostic phase-split run (SHA-256
+  `5813e02ec4a29fd87e033b5c0cd2e3060d5a822bcfc8f75a6672e0b084bda0ae`).
+- A real 1,043-row prompt completed native encoding, denoising, and PNG
+  decode. A 22-row prompt retained identical conditioning bytes.
+  At 4,109 raw text positions CPU encoder layers 0 and 1 took 80.64
+  and 83.54 seconds. Recheck capacity and timing after changes to
+  reference packing, cache storage, GPU kernels, or text arithmetic.

@@ -9,7 +9,10 @@ module ML::GGUF
     LATENT_CHANNELS  =   64
     VAE_SCALE_FACTOR =   16
     MAX_IMAGE_SIDE   = 4096
-    MAX_ENCODER_ROWS = 1024
+    # The binary format uses Int32 offsets. Leave room for every latent and
+    # both masks even when all four image shapes are at the format maximum.
+    MAX_ENCODER_ROWS = (Int32::MAX - 4 * (MAX_IMAGE_SIDE // VAE_SCALE_FACTOR)**2 *
+                                     LATENT_CHANNELS * sizeof(Float32)) // (CONTEXT_DIM * sizeof(Float32) + 2)
 
     getter prompt : String
     getter seed : Int64

@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "file_utils"
 require "json"
 require "../src/ml/gguf/qwen_image21_conditioning_bundle"
 require "../src/ml/models/qwen_image21/native_conditioning"
@@ -54,6 +55,24 @@ describe ML::GGUF::QwenImage21ConditioningBundle do
     bundle = ML::GGUF::QwenImage21ConditioningBundle.parse(manifest, payload)
 
     bundle.conditioning_payload_sha256.should eq(Digest::SHA256.hexdigest(payload))
+  end
+
+  it "round-trips native bundles above the former 1024-row ceiling" do
+    rows = 1025
+    hidden = Array(Float32).new(rows * 4096, 0_f32)
+    hidden[-1] = 0.125_f32
+    directory = File.tempname("qwen21-long-bundle")
+    begin
+      manifest = ML::QwenImage21::NativeConditioning.write_bundle(
+        directory, "Long conditioning", 32, 32, 7_i64, rows, hidden,
+        Array(Float32).new(4 * 64, 0_f32), "float32", "test",
+      )
+      bundle = ML::GGUF::QwenImage21ConditioningBundle.load(manifest)
+      bundle.encoder_hidden_states_mask.size.should eq(rows)
+      bundle.encoder_hidden_states.should eq(hidden)
+    ensure
+      FileUtils.rm_rf(directory)
+    end
   end
 
   it "loads the official unpatched 64-channel text-to-image tensor layout" do

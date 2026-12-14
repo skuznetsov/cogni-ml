@@ -5,14 +5,14 @@ require "../qwen3vl/block"
 require "../qwen3vl/weights"
 require "../qwen3vl/metal_streamed_projections"
 require "../qwen3vl/vision"
+require "./context_capacity"
 
 module ML::QwenImage21
   # The text-only Qwen-Image 2.1 path consumes all 36 Qwen3-VL decoder blocks
   # and keeps the final block output before the model's final RMSNorm.
   class TextEncoder
     HIDDEN_SIZE          = ML::GGUF::Qwen3VLTextWeights::HIDDEN_SIZE
-    MAX_TOKENS           = 1024
-    MAX_REFERENCE_DONORS =    2
+    MAX_REFERENCE_DONORS = 2
     MAX_EDIT_IMAGES      = MAX_REFERENCE_DONORS + 1
 
     MODEL_REPO         = "Qwen/Qwen-Image-2.1"
@@ -98,7 +98,7 @@ module ML::QwenImage21
         raise ArgumentError.new("Qwen-Image 2.1 tokenization no longer begins with the expected system-message prefix")
       end
       retained_count = raw_ids.size - drop_idx
-      raise ArgumentError.new("retained Qwen-Image 2.1 prompt exceeds #{MAX_TOKENS} tokens") if retained_count > MAX_TOKENS
+      ContextCapacity.validate_encoder_rows!(raw_ids.size, retained_count)
 
       retained_rows = Array(Int32).new(retained_count) { |index| (drop_idx + index).to_i32 }
       retained_ids = raw_ids[drop_idx, retained_count]
@@ -113,6 +113,7 @@ module ML::QwenImage21
     def encode(input : PromptInput, *, progress : Bool = false) : Array(Float32)
       raise ArgumentError.new("Qwen-Image 2.1 text encoder is closed") if @closed
       token_count = input.raw_token_ids.size.to_i32
+      ContextCapacity.check_encoder!(token_count, input.retained_rows.size)
       attention_mask = Array(Bool).new(token_count, true)
       hidden = @weights.embedding_rows_f32(input.raw_token_ids)
       config = text_block_config
@@ -179,9 +180,7 @@ module ML::QwenImage21
         raise ArgumentError.new("Qwen-Image 2.1 edit template image-pad count differs from processor grid")
       end
       retained_count = raw_token_ids.size - drop_idx
-      if retained_count > MAX_TOKENS
-        raise ArgumentError.new("retained Qwen-Image 2.1 edit prompt exceeds #{MAX_TOKENS} tokens")
-      end
+      ContextCapacity.check_encoder!(raw_token_ids.size, retained_count, image_slots)
       first_image = raw_token_ids.index(IMAGE_TOKEN_ID) || raise ArgumentError.new("edit template has no image pad")
       unless first_image == 22 && first_image > 0 &&
              raw_token_ids[first_image - 1] == VISION_START_TOKEN_ID &&
@@ -278,6 +277,7 @@ module ML::QwenImage21
       images = [base_pixels] + donor_pixels
       grids = images.map { |pixels| {pixels.grid_height, pixels.grid_width} }
       input = self.class.prepare_multi_image_edit_prompt(prompt, @tokenizer, grids)
+      ContextCapacity.check_encoder!(input.raw_token_ids.size, input.retained_count, input.image_slots.sum)
 
       vision_weights = ML::GGUF::Qwen3VLVisionWeights.new(File.join(@model_dir, "text_encoder"))
       vision_outputs = begin
@@ -386,9 +386,7 @@ module ML::QwenImage21
         raise ArgumentError.new("Qwen-Image 2.1 edit template does not begin with the pinned system prefix")
       end
       retained_count = raw_token_ids.size - drop_idx
-      if retained_count > MAX_TOKENS
-        raise ArgumentError.new("retained Qwen-Image 2.1 edit prompt exceeds #{MAX_TOKENS} tokens")
-      end
+      ContextCapacity.validate_encoder_rows!(raw_token_ids.size, retained_count)
 
       image_runs = [] of Tuple(Int32, Int32)
       index = 0

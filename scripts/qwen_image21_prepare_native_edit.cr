@@ -64,12 +64,11 @@ begin
   end
   vision_slot_side = (ML::GGUF::Qwen3VLVision::PATCH_SIZE * ML::GGUF::Qwen3VLVision::MERGE_SIZE).to_i64
   vision_slot_area = vision_slot_side * vision_slot_side
-  condition_image_slots = width.to_i64 * height.to_i64 // vision_slot_area
-  donors.each do |donor|
-    condition_image_slots += donor[:width].to_i64 * donor[:height].to_i64 // vision_slot_area
-  end
-  if condition_image_slots >= ML::GGUF::QwenImage21ConditioningBundle::MAX_ENCODER_ROWS.to_i64
-    raise ArgumentError.new("edit images exceed the conditioning sequence capacity")
+  # Preserve the per-image geometry envelope for native vision/VAE.
+  # Donors already have a fixed size; the encoder accounts for the actual
+  # sum of image slots and text rows after tokenization.
+  if width.to_i64 * height.to_i64 // vision_slot_area >= 1024
+    raise ArgumentError.new("edit source exceeds the current per-image vision geometry budget")
   end
   image_loaded = Time.instant
   text_encoder = EditTextEncoder.new(model_dir)
@@ -150,6 +149,9 @@ begin
        "vision_text_ms=#{(text_done - image_loaded).total_milliseconds.round(3)} " \
        "vae_encode_ms=#{(vae_done - vae_loaded).total_milliseconds.round(3)} " \
        "bundle_write_ms=#{(Time.instant - vae_done).total_milliseconds.round(3)}"
+rescue error : ML::QwenImage21::ContextCapacity::Error
+  STDERR.puts "#{ML::QwenImage21::ContextCapacity::ERROR_PREFIX}#{error.message}"
+  exit 2
 rescue ex
   STDERR.puts "qwen_image21_prepare_native_edit: error: #{ex.message}"
   exit 2

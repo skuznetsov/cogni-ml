@@ -196,6 +196,41 @@ private class QwenImage21StudioHTTPServer
 end
 
 describe ML::QwenImage21::Studio::App do
+  it "accepts long escaped Qwen prompts while retaining the Ideogram byte cap" do
+    server = QwenImage21StudioHTTPServer.new
+    qwen_prompt = ("\n" * ((64 * 1024) - 1)) + "a"
+    qwen_body = {
+      model:  "qwen-image21",
+      prompt: qwen_prompt,
+      width:  512,
+      height: 512,
+    }.to_json
+    qwen_body.bytesize.should be > (128 * 1024)
+    response = server.request("POST", "/api/generations", qwen_body)
+    # The fixture has no Qwen weights. Reaching the availability check proves
+    # the JSON body and 64 KiB prompt passed their request limits.
+    response.status_code.should eq(503)
+
+    too_long_qwen = qwen_prompt + "a"
+    rejected_qwen = server.request("POST", "/api/generations", {
+      model:  "qwen-image21",
+      prompt: too_long_qwen,
+      width:  512,
+      height: 512,
+    }.to_json)
+    rejected_qwen.status_code.should eq(400)
+
+    rejected_ideogram = server.request("POST", "/api/generations", {
+      model:  "ideogram46",
+      prompt: "a" * (8 * 1024 + 1),
+      width:  512,
+      height: 512,
+    }.to_json)
+    rejected_ideogram.status_code.should eq(400)
+  ensure
+    server.try(&.close)
+  end
+
   it "resumes the current preview with the original conditioning and keeps it in history" do
     server = QwenImage21StudioHTTPServer.new
     args = {model: "ideogram46", prompt: "preview fixture", width: 512, height: 512, seed: 17, steps: 12, preview_at_step: 6}

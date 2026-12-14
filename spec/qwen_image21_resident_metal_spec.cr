@@ -602,6 +602,45 @@ describe ML::GGUF::QwenImage21MetalBlock do
     end
   end
 
+  it "preserves long-attention outputs across layer batches and prefix cache hits" do
+    pending!("Metal is unavailable") unless ML::GGUF::QwenImage21MetalBlock.available?
+    block = ML::GGUF::QwenImage21MetalBlock
+    config, weights = qwen_image21_resident_fixture
+    token_count = 4352
+    prefix_tokens = 256
+    layers = Array.new(5, weights)
+    hidden = Array(Float32).new(token_count * config.hidden_dim) do |index|
+      ((index % 31) - 15).to_f32 / 23.0_f32
+    end
+    modulation = Array(Float32).new(token_count * 4 * config.hidden_dim) do |index|
+      ((index % 37) - 18).to_f32 / 113.0_f32
+    end
+    positions = Array.new(token_count) { |row| StaticArray[row, row % 64, row // 64] }
+    image_ids = Array.new(token_count) { |row| row < prefix_tokens ? -1 : 0 }
+    prior_profile = ENV["QWEN_IMAGE21_PROFILE"]?
+    begin
+      ENV["QWEN_IMAGE21_PROFILE"] = "1"
+      built, cache = block.forward_layers_capture_prefix(
+        hidden, token_count, modulation, positions, image_ids, layers, config,
+        prefix_tokens: prefix_tokens,
+      )
+      hit = block.forward_layers_from_prefix_cache(
+        hidden, token_count, modulation, positions, image_ids, layers, config, nil, cache,
+      )
+      built.stats.command_buffers.should eq(2)
+      hit.stats.command_buffers.should eq(2)
+      hit.stats.intermediate_readbacks.should eq(0)
+
+      ENV["QWEN_IMAGE21_PROFILE"] = "phases"
+      reference = block.forward_layers(hidden, token_count, modulation, positions, image_ids, layers, config)
+      built.hidden.should eq(reference.hidden)
+      hit.hidden.should eq(reference.hidden)
+    ensure
+      cache.try(&.close)
+      ENV["QWEN_IMAGE21_PROFILE"] = prior_profile
+    end
+  end
+
   it "preserves resident build and cache-hit outputs in diagnostic phase mode" do
     pending!("Metal is unavailable") unless ML::GGUF::QwenImage21MetalBlock.available?
     block_config, block_weights = qwen_image21_resident_fixture

@@ -71,13 +71,10 @@ describe ML::QwenImage21::TextEncoder do
     end
   end
 
-  it "rejects empty prompts and retained sequences beyond the bundle limit" do
+  it "rejects an empty prompt" do
     tokenizer = qwen21_byte_tokenizer
     expect_raises(ArgumentError, "prompt must not be empty") do
       ML::QwenImage21::TextEncoder.prepare_prompt("", tokenizer)
-    end
-    expect_raises(ArgumentError, "retained Qwen-Image 2.1 prompt exceeds") do
-      ML::QwenImage21::TextEncoder.prepare_prompt("a" * (ML::QwenImage21::TextEncoder::MAX_TOKENS + 1), tokenizer)
     end
   end
 
@@ -142,7 +139,7 @@ describe ML::QwenImage21::TextEncoder do
 
     input.image_slots.should eq([256, 256, 256])
     input.image_mask_raw.count(true).should eq(768)
-    input.retained_count.should be <= ML::QwenImage21::TextEncoder::MAX_TOKENS
+    input.retained_count.should be <= 1024
   end
 
   it "rejects a fourth condition image before text model loading" do
@@ -154,12 +151,56 @@ describe ML::QwenImage21::TextEncoder do
     end
   end
 
-  it "rejects multi-image prompts that exceed the native encoder row limit" do
+  it "keeps 4K and 8K actual encoder rows without clipping text or image runs" do
     tokenizer = qwen21_byte_tokenizer
-    expect_raises(ArgumentError, /exceeds 1024 tokens/) do
-      ML::QwenImage21::TextEncoder.prepare_multi_image_edit_prompt(
-        "long prompt", tokenizer, [{64, 64}, {64, 64}],
-      )
+    encoder = ML::QwenImage21::TextEncoder
+    text_overhead = encoder.prepare_prompt("x", tokenizer).retained_rows.size - 1
+    text = encoder.prepare_prompt("x " * ((8192 - text_overhead) // 2) + "x" * ((8192 - text_overhead) % 2), tokenizer)
+    text.retained_rows.size.should eq(8192)
+    text.retained_rows.last.should eq(text.raw_token_ids.size - 1)
+
+    grids = [{32, 32}, {32, 32}, {32, 32}]
+    edit_overhead = encoder.prepare_multi_image_edit_prompt("x", tokenizer, grids).retained_count - 1
+    words = 4096 - edit_overhead
+    edit = encoder.prepare_multi_image_edit_prompt("x " * (words // 2) + "x" * (words % 2), tokenizer, grids)
+    edit.retained_count.should eq(4096)
+    edit.image_slots.should eq([256, 256, 256])
+    edit.image_mask_raw.count(true).should eq(768)
+    edit.position_ids.size.should eq(edit.raw_token_ids.size)
+  end
+end
+
+describe ML::QwenImage21::ContextCapacity do
+  it "separates actual encoder rows from the expanded DiT prefix" do
+    capacity = ML::QwenImage21::ContextCapacity
+    capacity.prefix_rows(4096, 768).should eq(6400)
+    capacity.prefix_rows(8192, 0).should eq(8192)
+    gib = 1_i64 << 30
+    bytes = capacity.denoiser_bytes(8192, 0, 1024, 4096, 12288, 32, 5_i64 * gib)
+    bytes.should be > 14_i64 * gib
+    bytes.should be < 22_i64 * gib
+    capacity.denoiser_bytes(8192, 768, 1024, 4096, 12288, 32, 5_i64 * gib).should be > bytes
+    capacity.encoder_bytes(8203, 0).should be > 8_i64 * gib
+  end
+
+  it "reserves unified memory and honors the smaller live Metal budget" do
+    capacity = ML::QwenImage21::ContextCapacity
+    gib = 1_i64 << 30
+    capacity.available_bytes(64_i64 * gib, 30_i64 * gib).should eq(30_i64 * gib - (64_i64 * gib // 10))
+    capacity.available_bytes(64_i64 * gib, 30_i64 * gib, 10_i64 * gib).should eq(10_i64 * gib)
+    capacity.available_bytes(64_i64 * gib, gib).should eq(0)
+    capacity.available_bytes(0_i64, 64_i64 * gib).should eq(0)
+  end
+
+  it "enforces raw positions and the on-disk representation separately" do
+    capacity = ML::QwenImage21::ContextCapacity
+    max_rows = ML::GGUF::QwenImage21ConditioningBundle::MAX_ENCODER_ROWS
+    capacity.validate_encoder_rows!(8192 + 12, 8192)
+    expect_raises(ArgumentError, /raw positions/) do
+      capacity.validate_encoder_rows!(ML::QwenImage21::ContextCapacity::MAX_RAW_POSITIONS + 1, 8192)
+    end
+    expect_raises(ArgumentError, /bundle size/) do
+      capacity.validate_encoder_rows!(max_rows + 12, max_rows + 1)
     end
   end
 end

@@ -1,3 +1,4 @@
+require "../context_capacity"
 require "json"
 require "file_utils"
 require "../../../core/png_decode"
@@ -255,6 +256,12 @@ module ML::QwenImage21::Studio
         unless summary.empty?
           STDERR.puts "Qwen Image Studio native failure (#{token.model}, exit #{status.exit_code}):"
           STDERR.puts summary
+        end
+        if token.model == QWEN_MODEL
+          prefix = ContextCapacity::ERROR_PREFIX
+          summary.each_line do |line|
+            raise ArgumentError.new(line.lchop(prefix).strip) if line.starts_with?(prefix)
+          end
         end
         context = progress_stage ? " during #{progress_stage}" : ""
         step_context = progress_step ? " at step #{progress_step}/#{input.steps}" : ""

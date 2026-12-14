@@ -8,6 +8,7 @@ require "../src/ml/gguf/qwen_image21_conditioning_bundle"
 require "../src/ml/gguf/qwen_image21_metal"
 require "../src/ml/gguf/qwen_image21_weights"
 require "../src/ml/gguf/qwen_image21_flow_match"
+require "../src/ml/models/qwen_image21/context_capacity"
 
 private def write_latent_bundle(
   output_dir : String,
@@ -406,10 +407,20 @@ end
 profile_mode = ENV["QWEN_IMAGE21_PROFILE"]?
 load_started = Time.instant
 model = ML::GGUF::QwenImage21Weights.from_gguf(gguf_path)
-stack = ML::GGUF::QwenImage21MetalLayerStackBackend.new
-loaded_at = Time.instant
 begin
   config = model.transformer_config
+  begin
+    ML::QwenImage21::ContextCapacity.check_denoiser!(
+      conditioning.encoder_hidden_states_mask.size,
+      conditioning.encoder_img_mask.count(true),
+      conditioning.latent_width * conditioning.latent_height,
+      config.hidden_dim, config.block.intermediate_dim, model.layers.size, File.size(gguf_path),
+    )
+  rescue error : ML::QwenImage21::ContextCapacity::Error
+    abort "#{ML::QwenImage21::ContextCapacity::ERROR_PREFIX}#{error.message}"
+  end
+  stack = ML::GGUF::QwenImage21MetalLayerStackBackend.new
+  loaded_at = Time.instant
   puts "denoising prompt=#{conditioning.prompt.inspect} image=#{conditioning.image_width}x#{conditioning.image_height} seed=#{conditioning.seed} steps=#{steps} solver=#{solver.label} model_timestep_precision=#{timestep_precision.label} latent_state_precision=#{latent_state_precision.label}"
   previous_cache_builds = 0
   previous_cache_hits = 0
@@ -534,6 +545,6 @@ begin
   end
   ML::GGUF::QwenImage21MetalAttentionRouteDiagnostics.write_summary
 ensure
-  stack.close
+  stack.try(&.close)
   model.close
 end
