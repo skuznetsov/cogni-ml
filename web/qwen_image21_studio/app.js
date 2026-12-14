@@ -29,6 +29,9 @@
     samHairOption: byId("sam-hair-option"), samHairMatte: byId("sam-hair-matte"),
     boundsGrid: byId("bounds-grid"), windowX: byId("window-x"), windowY: byId("window-y"), windowWidth: byId("window-width"), windowHeight: byId("window-height"), windowHint: byId("window-hint"),
     editPrompt: byId("edit-prompt"), editSeed: byId("edit-seed"), editSteps: byId("edit-steps"), editButton: byId("edit-button"), editNote: byId("edit-capability-note"),
+    referenceSection: byId("edit-reference"), addReference: byId("add-reference-button"), referenceFile: byId("reference-file"),
+    referenceCard: byId("reference-card"), referencePreview: byId("reference-preview"), referenceName: byId("reference-name"),
+    removeReference: byId("remove-reference-button"), referenceHint: byId("reference-hint"),
     uploadButton: byId("upload-button"), imageFile: byId("image-file"), maskFile: byId("mask-file"), toast: byId("toast")
   };
 
@@ -41,6 +44,7 @@
   let compareImage = null;
   let maskPixels = null;
   let maskReferences = null;
+  let editReference = null;
   let maskWidth = 0;
   let maskHeight = 0;
   let maskVersion = 0;
@@ -257,6 +261,7 @@
 
   function unsupportedWindowMessage(model) {
     if (!model) return "";
+    if (editReference && !positiveInteger(model.edit_reference_size)) return "Remove the reference or select a model that supports it.";
     const supported = Array.isArray(model.window_modes) ? model.window_modes : null;
     if (supported && !supported.includes(windowMode)) return `This model does not support the ${windowMode} edit window. Your selection is preserved; switch models or choose a supported window.`;
     if (windowMode === "custom") {
@@ -863,6 +868,7 @@
       maskReferences = null;
     }
     if (!sameDocument) {
+      clearEditReference();
       ui.useModelPixels.checked = false;
       sourceImage = null;
       compareImage = null;
@@ -1028,6 +1034,17 @@
     ui.editSection.hidden = !imageAvailable;
     ui.contextSection.hidden = !imageAvailable;
     ui.promptEditSection.hidden = !imageAvailable;
+    const referenceSize = canEdit && positiveInteger(model.edit_reference_size);
+    ui.referenceSection.hidden = !referenceSize && !editReference;
+    ui.addReference.disabled = !referenceSize || requestBusy || running;
+    ui.addReference.textContent = editReference ? "Replace reference image" : "Add reference image";
+    ui.removeReference.disabled = requestBusy || running;
+    ui.referenceCard.hidden = !editReference;
+    ui.referenceHint.hidden = !editReference;
+    if (editReference) {
+      const [canvasTag, donorTag] = model?.id === "qwen-image21" ? ["<image1>", "<image2>"] : ["image 1", "image 2"];
+      ui.referenceHint.textContent = `Edit ${canvasTag} using details from ${donorTag}.`;
+    }
     ui.jobOverlay.hidden = !running;
     ui.newImage.disabled = requestBusy || running;
     ui.uploadButton.disabled = requestBusy || running;
@@ -1306,6 +1323,55 @@
     }
   }
 
+  function clearEditReference() {
+    if (editReference) URL.revokeObjectURL(editReference.url);
+    editReference = null;
+    ui.referencePreview.removeAttribute("src");
+    ui.referenceName.textContent = "";
+  }
+
+  async function handleReferenceFile(file) {
+    const size = positiveInteger(selectedModel()?.edit_reference_size);
+    if (!file || !hasImage() || !size || requestBusy || isRunning()) return;
+    const uploadLimit = 20 * 1024 * 1024;
+    const supportedFile = /\.(png|jpe?g|webp)$/i.test(file.name) || /^image\/(png|jpeg|webp)$/.test(file.type);
+    if (file.size > uploadLimit || !supportedFile) {
+      showToast("Choose a PNG, JPEG, or WebP reference up to 20 MiB.", "error");
+      return;
+    }
+    requestBusy = true;
+    updateUi();
+    let bitmap;
+    try {
+      bitmap = await createImageBitmap(file);
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = size;
+      const context = canvas.getContext("2d", { alpha: false });
+      if (!context) throw new Error("The browser could not prepare the reference image.");
+      const scale = size / Math.max(bitmap.width, bitmap.height);
+      const width = bitmap.width * scale;
+      const height = bitmap.height * scale;
+      context.fillStyle = "#808080";
+      context.fillRect(0, 0, size, size);
+      context.imageSmoothingQuality = "high";
+      context.drawImage(bitmap, (size - width) / 2, (size - height) / 2, width, height);
+      const png = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+      if (!png) throw new Error("The browser could not encode the reference as PNG.");
+      const base64 = bytesToBase64(new Uint8Array(await png.arrayBuffer()));
+      const url = URL.createObjectURL(png);
+      clearEditReference();
+      editReference = { base64, url };
+      ui.referencePreview.src = url;
+      ui.referenceName.textContent = file.name;
+    } catch (error) {
+      showToast(escapeError(error), "error");
+    } finally {
+      if (bitmap) bitmap.close();
+      requestBusy = false;
+      updateUi();
+    }
+  }
+
   function clampNumber(value, min, max, fallback) {
     const number = Math.round(Number(value));
     return Number.isFinite(number) ? Math.max(min, Math.min(max, number)) : fallback;
@@ -1512,6 +1578,7 @@
         prompt,
         mask,
         matte,
+        reference_image: editReference?.base64,
         window: windowValue,
         seed: clampNumber(ui.editSeed.value, 0, 2147483647, 1729),
         steps: clampNumber(ui.editSteps.value, Number(ui.editSteps.min) || 2, Number(ui.editSteps.max) || 100, 40),
@@ -1711,6 +1778,7 @@
     clearDocumentUrl();
     clearFringePreview();
     resetSamState(true);
+    clearEditReference();
     documentState = null;
     sourceImage = null;
     compareImage = null;
@@ -1775,6 +1843,17 @@
     ui.generationPreview.addEventListener("change", updateUi);
     ui.resumePreviewButton.addEventListener("click", () => void resumePreview());
     ui.editButton.addEventListener("click", () => void runEdit());
+    ui.addReference.addEventListener("click", () => ui.referenceFile.click());
+    ui.referenceFile.addEventListener("change", () => {
+      const file = ui.referenceFile.files[0];
+      ui.referenceFile.value = "";
+      void handleReferenceFile(file);
+    });
+    ui.removeReference.addEventListener("click", () => {
+      clearEditReference();
+      updateUi();
+      ui.addReference.focus();
+    });
     ui.undo.addEventListener("click", () => void historyAction("undo"));
     ui.redo.addEventListener("click", () => void historyAction("redo"));
     ui.download.addEventListener("click", downloadImage);

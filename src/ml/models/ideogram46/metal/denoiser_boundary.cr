@@ -19,13 +19,13 @@ module ML::Ideogram46::Metal
     REFERENCE_GRID        =     16
     IMAGE_POSITION_OFFSET = 65_536
 
-    # The packed sequence is [text, optional 16x16 reference, output image].
+    # The packed sequence is [text, zero to two ordered 16x16 references, output image].
     # Keep this layout host-visible so token positions and indicator roles have
     # a CPU regression even when Metal is not dispatched.
     record TokenLayout, text_tokens : Int32, reference_tokens : Int32, image_tokens : Int32 do
       def initialize(@text_tokens : Int32, @reference_tokens : Int32, @image_tokens : Int32)
         unless text_tokens > 0 && image_tokens > 0 &&
-               (reference_tokens == 0 || reference_tokens == REFERENCE_TOKENS) &&
+               reference_tokens.in?({0, REFERENCE_TOKENS, 2 * REFERENCE_TOKENS}) &&
                text_tokens.to_i64 + reference_tokens + image_tokens <= Int32::MAX
           raise ArgumentError.new("Invalid Ideogram denoiser token layout")
         end
@@ -67,8 +67,16 @@ module ML::Ideogram46::Metal
             token
           elsif token < output_start
             reference_index = token - reference_start
-            row, column = reference_index.divmod(REFERENCE_GRID)
-            {text_tokens, text_tokens + row, text_tokens + column}[axis]
+            reference_image, reference_token = reference_index.divmod(REFERENCE_TOKENS)
+            row, column = reference_token.divmod(REFERENCE_GRID)
+            # The upstream Qwen-VL mRoPE layout reserves one position for each
+            # virtual vision_start token, then advances by the reference grid's
+            # maximum side. For the native 16x16 donor geometry, each image's
+            # position base is therefore 17 positions after the previous one.
+            image_offset = reference_image * (REFERENCE_GRID + 1)
+            {text_tokens + image_offset,
+             text_tokens + image_offset + row,
+             text_tokens + image_offset + column}[axis]
           else
             row, column = (token - output_start).divmod(image_grid_width)
             IMAGE_POSITION_OFFSET + {0, row, column}[axis]

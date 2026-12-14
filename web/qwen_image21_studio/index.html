@@ -211,6 +211,16 @@
               <div class="section-heading compact-heading"><div><h2>What should change?</h2></div></div>
               <label class="sr-only" for="edit-prompt">Describe the edit</label>
               <textarea id="edit-prompt" rows="3" maxlength="6000" placeholder="Replace the selected area with…"></textarea>
+              <div class="edit-reference" id="edit-reference" hidden>
+                <button class="button button-light button-small" id="add-reference-button" type="button">Add reference image</button>
+                <input id="reference-file" type="file" accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp" hidden>
+                <div class="reference-card" id="reference-card" hidden>
+                  <img id="reference-preview" width="44" height="44" alt="Reference image 2">
+                  <span><strong>Image 2</strong><small id="reference-name"></small></span>
+                  <button class="text-button" id="remove-reference-button" type="button">Remove</button>
+                </div>
+                <p class="section-hint" id="reference-hint" hidden></p>
+              </div>
               <div class="edit-settings-row">
                 <label class="field-label" for="edit-seed">Seed<input id="edit-seed" type="number" min="0" max="2147483647" value="1729" inputmode="numeric"></label>
                 <label class="field-label" for="edit-steps">Steps<input id="edit-steps" type="number" min="2" max="100" step="1" value="40" inputmode="numeric"></label>

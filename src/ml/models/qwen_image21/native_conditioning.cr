@@ -81,28 +81,63 @@ module ML::QwenImage21::NativeConditioning
     valid_mask : Array(Bool) = Array.new(rows, true),
     image_mask : Array(Bool) = Array.new(rows, false),
     reference_latents : Array(Float32)? = nil,
+    reference_shapes : Array(StaticArray(Int32, 3))? = nil,
   ) : String
     output_dir = File.expand_path(output_dir)
     manifest_path = File.join(output_dir, MANIFEST_NAME)
     payload_path = File.join(output_dir, PAYLOAD_NAME)
 
     latent_height, latent_width = height // VAE_SCALE_FACTOR, width // VAE_SCALE_FACTOR
-    target_shape = [1, latent_height, latent_width]
+    target_shape = StaticArray[1, latent_height, latent_width]
     target_tokens = latent_height * latent_width
     latent_values = target_tokens * LATENT_CHANNELS
-    version = reference_latents ? 2 : 1
+    reference_shape_list = if reference_latents
+                             reference_shapes || [StaticArray[1, latent_height, latent_width]]
+                           else
+                             raise ArgumentError.new("reference shapes require reference latents") if reference_shapes
+                             [] of StaticArray(Int32, 3)
+                           end
+    valid_reference_count = reference_latents ? reference_shape_list.size.in?(1..2) : reference_shape_list.empty?
+    unless valid_reference_count && reference_shape_list.all? do |shape|
+             max_latent_side = Bundle::MAX_IMAGE_SIDE // VAE_SCALE_FACTOR
+             shape[0] == 1 && shape[1].in?(2..max_latent_side) && shape[2].in?(2..max_latent_side) &&
+             shape[1].even? && shape[2].even?
+           end
+      raise ArgumentError.new("native conditioning supports at most two valid reference image shapes")
+    end
+    reference_tokens = reference_shape_list.sum { |shape| shape[1] * shape[2] }
+    version = reference_shape_list.size == 2 ? 3 : (reference_shape_list.empty? ? 1 : 2)
     unless rows.in?(1..Bundle::MAX_ENCODER_ROWS) && hidden.size == rows * Bundle::CONTEXT_DIM &&
            valid_mask.size == rows && image_mask.size == rows
       raise ArgumentError.new("native text encoder output shape mismatch")
     end
-    unless initial_latents.size == latent_values && (reference_latents.nil? || reference_latents.size == latent_values)
+    expected_reference_runs = reference_shape_list.map { |shape| shape[1] * shape[2] // 4 }
+    actual_reference_runs = [] of Int32
+    image_index = 0
+    while image_index < image_mask.size
+      if image_mask[image_index]
+        first = image_index
+        while image_index < image_mask.size && image_mask[image_index]
+          image_index += 1
+        end
+        actual_reference_runs << (image_index - first).to_i32
+      else
+        image_index += 1
+      end
+    end
+    unless actual_reference_runs == expected_reference_runs
+      raise ArgumentError.new("native image mask does not match ordered reference image shapes")
+    end
+    unless initial_latents.size == latent_values &&
+           (reference_latents.nil? || reference_latents.size == reference_tokens * LATENT_CHANNELS)
       raise ArgumentError.new("native latent shape mismatch")
     end
     hidden_nbytes = hidden.size * sizeof(Float32)
     latents_nbytes = latent_values * sizeof(Float32)
     latent_offset = hidden_nbytes + 2 * rows
     reference_offset = latent_offset + latents_nbytes
-    output = IO::Memory.new(reference_offset + (reference_latents ? latents_nbytes : 0))
+    reference_nbytes = reference_tokens * LATENT_CHANNELS * sizeof(Float32)
+    output = IO::Memory.new(reference_offset + (reference_latents ? reference_nbytes : 0))
     write_floats(output, hidden)
     valid_mask.each { |valid| output.write_byte(valid ? 1_u8 : 0_u8) }
     image_mask.each { |image| output.write_byte(image ? 1_u8 : 0_u8) }
@@ -129,7 +164,7 @@ module ML::QwenImage21::NativeConditioning
             json.field "vae_scale_factor", VAE_SCALE_FACTOR
             json.field "latent_height", latent_height
             json.field "latent_width", latent_width
-            json.field "img_shapes", reference_latents ? [target_shape, target_shape] : [target_shape]
+            json.field "img_shapes", reference_shape_list + [target_shape]
           end
         end
         json.field "noise" do
@@ -168,7 +203,7 @@ module ML::QwenImage21::NativeConditioning
             end
             if reference_latents
               json.field "reference_latents" do
-                tensor_descriptor(json, "float32-le", [target_tokens, LATENT_CHANNELS], reference_offset, latents_nbytes)
+                tensor_descriptor(json, "float32-le", [reference_tokens, LATENT_CHANNELS], reference_offset, reference_nbytes)
               end
             end
           end

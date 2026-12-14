@@ -53,6 +53,12 @@ private class QwenImage21StudioHTTPServer
           exit 0
         fi
         if [ "${1:-}" = "--edit" ]; then
+          if [ "${4:-}" = "--edit-reference-image" ]; then
+            cmp "$5" "$QWEN_STUDIO_SMOKE_PNG.reference"
+            test "$6" = "--context-window"
+            test "$7" = "auto"
+            shift 4
+          fi
           out="$7"
           mkdir -p "$out"
           cp "$QWEN_STUDIO_SMOKE_PNG" "$out/image.png"
@@ -303,6 +309,44 @@ describe ML::QwenImage21::Studio::App do
     }.to_json)
     response.status_code.should eq(400)
     JSON.parse(server.request("GET", "/api/status").body)["active_job"].as_bool.should be_false
+  ensure
+    server.try(&.close)
+  end
+
+  it "validates and forwards an optional reference PNG alongside the existing context argument" do
+    server = QwenImage21StudioHTTPServer.new(ideogram_edit: true)
+    source = server.upload_edit_fixture
+    document = "/api/documents/#{source["id"].as_s}"
+    revision = source["revision"].as_s
+    donor = ENV["QWEN_STUDIO_SMOKE_PNG"] + ".reference"
+    ML::PNG.write(donor, Array(UInt8).new(512 * 512 * 4, 200_u8), 512, 512, alpha: true)
+    request = {
+      revision:        revision,
+      model:           "ideogram46",
+      prompt:          "Use the color in image 2",
+      steps:           12,
+      window:          "auto",
+      mask:            server.encoded_edit_mask,
+      reference_image: Base64.encode(File.read(donor)),
+    }
+    invalid = server.request("POST", "#{document}/edit", request.merge(reference_image: Base64.encode("invalid PNG")).to_json)
+    invalid.status_code.should eq(400)
+    JSON.parse(server.request("GET", document).body)["revision"].as_s.should eq(revision)
+    tmp = File.join(server.root, "data", "tmp")
+    Dir.children(tmp).should be_empty
+
+    small = File.join(server.root, "small-reference.png")
+    ML::PNG.write(small, [100_u8, 100_u8, 100_u8], 1, 1)
+    wrong_size = server.request("POST", "#{document}/edit", request.merge(reference_image: Base64.encode(File.read(small))).to_json)
+    wrong_size.status_code.should eq(400)
+    Dir.children(tmp).should be_empty
+
+    response = server.request("POST", "#{document}/edit", request.to_json)
+    response.status_code.should eq(202)
+    result = server.wait_for_job(source["id"].as_s)
+    result["job"]["status"].as_s.should eq("succeeded")
+    result["revision"].as_s.should_not eq(revision)
+    Dir.children(tmp).should be_empty
   ensure
     server.try(&.close)
   end

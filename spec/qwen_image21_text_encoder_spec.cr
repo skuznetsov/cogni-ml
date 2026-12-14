@@ -5,6 +5,8 @@ private def qwen21_byte_tokenizer : ML::GGUF::Qwen35Tokenizer
   specials = {
     151644 => "<|im_start|>",
     151645 => "<|im_end|>",
+    151652 => "<|vision_start|>",
+    151653 => "<|vision_end|>",
     151655 => "<|image_pad|>",
   }
   vocab = Array(String).new(151656, "")
@@ -76,6 +78,43 @@ describe ML::QwenImage21::TextEncoder do
     end
     expect_raises(ArgumentError, "retained Qwen-Image 2.1 prompt exceeds") do
       ML::QwenImage21::TextEncoder.prepare_prompt("a" * (ML::QwenImage21::TextEncoder::MAX_TOKENS + 1), tokenizer)
+    end
+  end
+
+  it "keeps two reference-image blocks ordered and gives each its own MRoPE grid" do
+    tokenizer = qwen21_byte_tokenizer
+    input = ML::QwenImage21::TextEncoder.prepare_multi_image_edit_prompt(
+      "Use the donor texture.", tokenizer, [{32, 32}, {32, 32}],
+    )
+    image_rows = [] of Int32
+    input.raw_token_ids.each_with_index do |token_id, index|
+      image_rows << index if token_id == ML::QwenImage21::TextEncoder::IMAGE_TOKEN_ID
+    end
+
+    input.image_slots.should eq([256, 256])
+    input.image_mask_raw.count(true).should eq(512)
+    input.position_ids.size.should eq(input.raw_token_ids.size)
+    first_image_row = image_rows[0]
+    last_base_image_row = image_rows[255]
+    first_donor_image_row = image_rows[256]
+    input.position_ids[first_image_row].should eq({first_image_row, first_image_row, first_image_row})
+    input.position_ids[image_rows[1]].should eq({first_image_row, first_image_row, first_image_row + 1})
+    input.position_ids[last_base_image_row].should eq({first_image_row, first_image_row + 15, first_image_row + 15})
+    first_run_end = last_base_image_row + 1
+    expected_donor_start = first_image_row + 16 + (first_donor_image_row - first_run_end)
+    input.position_ids[first_donor_image_row].should eq({expected_donor_start, expected_donor_start, expected_donor_start})
+    input.position_ids[image_rows[256]][1].should eq(input.position_ids[image_rows[256]][0])
+    input.position_ids[image_rows[256]][2].should eq(input.position_ids[image_rows[256]][0])
+    input.position_ids[image_rows[511]][1].should eq(input.position_ids[image_rows[511]][0] + 15)
+    input.position_ids[image_rows[511]][2].should eq(input.position_ids[image_rows[511]][0] + 15)
+  end
+
+  it "rejects multi-image prompts that exceed the native encoder row limit" do
+    tokenizer = qwen21_byte_tokenizer
+    expect_raises(ArgumentError, /exceeds 1024 tokens/) do
+      ML::QwenImage21::TextEncoder.prepare_multi_image_edit_prompt(
+        "long prompt", tokenizer, [{64, 64}, {64, 64}],
+      )
     end
   end
 end

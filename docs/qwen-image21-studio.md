@@ -159,12 +159,30 @@ part of the preserved canvas.
 
 Switching models retains the current document. For example, generate
 a 512×512 draft with Ideogram, choose Qwen, paint the part to refine and
-apply an instruction. The active PNG becomes the next job's image
-reference. Each edit accepts a single image reference in this build.
-The upstream [Qwen model card](https://huggingface.co/Qwen/Qwen-Image-2.1)
-advertises up to ten input images. The upstream
+apply an instruction. The active frame is image 1 and supplies the pixels
+that the mask preserves.
+
+Use **Add reference image** beside the edit prompt to attach image 2.
+For Qwen, try `Replace the sweater on the person in <image1> with the
+sweater shown in <image2>.` For Ideogram, refer to `image 1` and `image 2`
+in the same instruction.
+The browser fits the donor PNG, JPEG, or WebP into a 512×512 PNG without
+stretching it and displays the image passed to the model. The image is
+kept in the current tab across edits and model switches. Remove it to
+go back to editing with the canvas alone.
+
+The edit endpoint accepts optional `reference_image`, a base64-encoded
+512×512, 8-bit RGB or RGBA PNG up to 2 MiB. It is read from a private
+temporary job directory and cleared with the job. Studio accepts one
+donor in addition to the active frame. The upstream
+[Qwen model card](https://huggingface.co/Qwen/Qwen-Image-2.1) advertises
+up to ten input images. The upstream
 [Ideogram Dev pipeline](https://github.com/ideogram-oss/ideogram4.6/blob/main/docs/inference.md)
 has a shared budget of 20,480 reference tokens, one per 32×32 pixel tile.
+Qwen's native encoder counts both images and the prompt against its
+1,024-token limit. Use a smaller context window when they do not fit.
+For color edits, state the target hue in the prompt. In the 512×512
+sweater trial, Qwen rendered navy teal with that explicit instruction.
 
 Undo and Redo select stored PNG revisions. They are independent of the
 selected model and require no inference. A successful edit after an

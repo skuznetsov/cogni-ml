@@ -9,12 +9,36 @@ alias NativeConditioning = ML::QwenImage21::NativeConditioning
 alias EditTextEncoder = ML::QwenImage21::TextEncoder
 alias EditVae = ML::QwenImage21::Metal::VaeEncode
 
-unless ARGV.size.in?(5..7)
-  abort "usage: qwen_image21_prepare_native_edit MODEL_DIR OUTPUT_DIR INPUT.png SEED INSTRUCTION [MASK.png [auto|X,Y,WIDTH,HEIGHT]]"
+unless ARGV.size >= 5
+  abort "usage: qwen_image21_prepare_native_edit MODEL_DIR OUTPUT_DIR INPUT.png SEED INSTRUCTION [MASK.png [auto|X,Y,WIDTH,HEIGHT]] [--edit-reference-image DONOR_512.png]"
 end
 
-model_dir, output_dir, input_path, seed_arg, prompt = ARGV
-mask_path = ARGV[5]?
+model_dir = ARGV[0]
+output_dir = ARGV[1]
+input_path = ARGV[2]
+seed_arg = ARGV[3]
+prompt = ARGV[4]
+optional_args = [] of String
+5.upto(ARGV.size - 1) { |index| optional_args << ARGV[index] } if ARGV.size > 5
+donor_path : String? = nil
+remaining_args = [] of String
+index = 0
+while index < optional_args.size
+  if optional_args[index] == "--edit-reference-image"
+    abort "--edit-reference-image may be supplied only once" if donor_path
+    donor_path = optional_args[index + 1]? || abort "--edit-reference-image requires a PNG path"
+    index += 2
+  else
+    remaining_args << optional_args[index]
+    index += 1
+  end
+end
+unless remaining_args.size <= 2
+  abort "usage: qwen_image21_prepare_native_edit MODEL_DIR OUTPUT_DIR INPUT.png SEED INSTRUCTION [MASK.png [auto|X,Y,WIDTH,HEIGHT]] [--edit-reference-image DONOR_512.png]"
+end
+mask_path = remaining_args[0]?
+context_window = remaining_args[1]?
+abort "a context window requires a mask" if context_window && !mask_path
 abort "instruction must not be empty" if prompt.strip.empty?
 seed = NativeConditioning.parse_seed(seed_arg)
 
@@ -23,7 +47,7 @@ begin
   image = ML::PNG.read_rgba(input_path, max_side: NativeConditioning::MAX_IMAGE_SIDE)
   edit_mask = if mask_path
                 mask = ML::PNG.read_gray8(mask_path, max_side: NativeConditioning::MAX_IMAGE_SIDE)
-                ML::QwenImage21::EditMask.new(image, mask, ARGV[6]?)
+                ML::QwenImage21::EditMask.new(image, mask, context_window)
               end
   pixels, width, height = (edit_mask.try(&.source_for_conditioning) || image).values
   if !width.divisible_by?(32) || !height.divisible_by?(32) || width * height < 65_536
@@ -32,10 +56,22 @@ begin
   if width * height // (32 * 32) >= ML::GGUF::QwenImage21ConditioningBundle::MAX_ENCODER_ROWS
     raise ArgumentError.new("edit input exceeds the conditioning sequence capacity")
   end
+  donor = donor_path.try { |path| ML::PNG.read_rgba(path, max_side: 512) }
+  if donor && (donor[:width] != 512 || donor[:height] != 512)
+    raise ArgumentError.new("edit reference image must be a prepared 512x512 PNG")
+  end
   image_loaded = Time.instant
   text_encoder = EditTextEncoder.new(model_dir)
   begin
-    text = text_encoder.encode_edit(prompt, pixels, width, height, progress: ENV["QWEN_IMAGE21_TEXT_PROGRESS"]? == "1")
+    text = if donor
+             text_encoder.encode_edit_with_donor(
+               prompt, pixels, width, height, donor[:pixels], donor[:width], donor[:height],
+               progress: ENV["QWEN_IMAGE21_TEXT_PROGRESS"]? == "1",
+             )
+           else
+             text_encoder.encode_edit(prompt, pixels, width, height,
+               progress: ENV["QWEN_IMAGE21_TEXT_PROGRESS"]? == "1")
+           end
   ensure
     text_encoder.close
   end
@@ -48,6 +84,9 @@ begin
     vae = EditVae::Encoder.new(model_dir)
     vae_loaded = Time.instant
     reference = vae.encode_rgba8(pixels.to_a, height, width)
+    donor_reference = if donor
+                        vae.encode_rgba8(donor[:pixels].to_a, donor[:height], donor[:width])
+                      end
   ensure
     lease.close
   end
@@ -58,18 +97,30 @@ begin
   unless reference.latent_height == latent_height && reference.latent_width == latent_width
     raise ArgumentError.new("native reference geometry differs from the input PNG")
   end
-  if text.encoder_img_mask.count(true) * 4 != latent_height * latent_width
-    raise ArgumentError.new("native vision placeholders do not match the reference latent grid")
+  if donor_reference && (donor_reference.latent_height != 32 || donor_reference.latent_width != 32)
+    raise ArgumentError.new("native donor reference geometry differs from its 512x512 PNG")
+  end
+  reference_shapes = if donor
+                       encoded_donor = donor_reference || raise ArgumentError.new("native donor reference was not encoded")
+                       [StaticArray[1, latent_height, latent_width],
+                        StaticArray[1, encoded_donor.latent_height, encoded_donor.latent_width]]
+                     else
+                       nil
+                     end
+  condition_tokens = latent_height * latent_width + (donor ? 32 * 32 : 0)
+  if text.encoder_img_mask.count(true) * 4 != condition_tokens
+    raise ArgumentError.new("native vision placeholders do not match the ordered reference latent grids")
   end
   latents = NativeConditioning.target_noise(latent_height * latent_width * NativeConditioning::LATENT_CHANNELS, seed)
   manifest = NativeConditioning.write_bundle(
     output_dir, prompt, width, height, seed, text.sequence_length, text.encoder_hidden_states,
     latents, "float32", "native-pcg32-box-muller",
     valid_mask: text.encoder_hidden_states_mask, image_mask: text.encoder_img_mask,
-    reference_latents: reference.values,
+    reference_latents: donor_reference ? reference.values + donor_reference.values : reference.values,
+    reference_shapes: reference_shapes,
   )
   edit_mask.try(&.save(output_dir))
-  if edit_mask && ARGV[6]?
+  if edit_mask && context_window
     puts "context_window=#{edit_mask.window}"
   end
   puts "conditioning=#{manifest}"

@@ -89,11 +89,14 @@
           text_tokens = text_rows.to_i32
           reference_info = tensors["reference"]?
           reference_tokens = if reference_info
+                               reference_rows = reference_info.shape.first? || 0_i64
                                unless reference_info.dtype == DType::F32 &&
-                                      reference_info.shape == [DenoiserBoundary::REFERENCE_TOKENS.to_i64, REFERENCE_CHANNELS.to_i64]
+                                      reference_info.shape == [reference_rows, REFERENCE_CHANNELS.to_i64] &&
+                                      reference_rows.in?({DenoiserBoundary::REFERENCE_TOKENS.to_i64,
+                                                          2_i64 * DenoiserBoundary::REFERENCE_TOKENS})
                                  raise ArgumentError.new("Invalid Ideogram reference feature shape or dtype")
                                end
-                               DenoiserBoundary::REFERENCE_TOKENS
+                               reference_rows.to_i32
                              else
                                0
                              end
@@ -103,7 +106,7 @@
           positions = upload_positions(token_layout, width // PIXELS_PER_TOKEN, buffers)
           reference = if info = reference_info
                         upload(inputs, info, DType::F32,
-                          [DenoiserBoundary::REFERENCE_TOKENS.to_i64, REFERENCE_CHANNELS.to_i64], buffers)
+                          [reference_tokens.to_i64, REFERENCE_CHANNELS.to_i64], buffers)
                       end
           latent = upload(inputs, tensors["latent"], DType::F32, [image_rows, LATENT_CHANNELS.to_i64], buffers)
           if restored = initial_latent

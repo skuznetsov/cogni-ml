@@ -1,5 +1,7 @@
 require "./spec_helper"
+require "json"
 require "../src/ml/gguf/qwen_image21_conditioning_bundle"
+require "../src/ml/models/qwen_image21/native_conditioning"
 
 private def qwen_image21_test_conditioning(*, edit = false, image_mask = Bytes[1, 1]) : {String, Bytes}
   states = Array(Float32).new(2 * 4096, 0.0_f32)
@@ -83,6 +85,42 @@ describe ML::GGUF::QwenImage21ConditioningBundle do
     bundle.initial_target_latents[0].should eq(1.0_f32)
     bundle.reference_latents.size.should eq(8 * 64)
     bundle.reference_latents[0].should eq(-4.0_f32)
+  end
+
+  it "round-trips ordered base and donor latent blocks with independent img_shapes" do
+    output_dir = File.join(Dir.tempdir, "qwen-image21-conditioning-v3-#{Process.pid}-#{Random.rand(1_000_000_000)}")
+    reference_shapes = [StaticArray[1, 2, 4], StaticArray[1, 2, 2]]
+    target = Array(Float32).new(8 * 64, 0.25_f32)
+    references = Array(Float32).new(8 * 64, -4.0_f32) + Array(Float32).new(4 * 64, -5.0_f32)
+    begin
+      manifest_path = ML::QwenImage21::NativeConditioning.write_bundle(
+        output_dir, "keep the base composition; use the donor texture", 64, 32,
+        7_i64, 4, Array(Float32).new(4 * 4096, 0.0_f32), target,
+        "float32", "native-pcg32-box-muller",
+        valid_mask: Array(Bool).new(4, true),
+        image_mask: [true, true, false, true],
+        reference_latents: references,
+        reference_shapes: reference_shapes,
+      )
+      bundle = ML::GGUF::QwenImage21ConditioningBundle.load(manifest_path)
+
+      JSON.parse(File.read(manifest_path))["schema_version"].as_i.should eq(3)
+      bundle.image_width.should eq(64)
+      bundle.image_height.should eq(32)
+      bundle.img_shapes.should eq([
+        StaticArray[1, 2, 4], StaticArray[1, 2, 2], StaticArray[1, 2, 4],
+      ])
+      bundle.encoder_img_mask.should eq([true, true, false, true])
+      bundle.initial_target_latents.should eq(target)
+      bundle.reference_latents.size.should eq(12 * 64)
+      bundle.reference_latents[0].should eq(-4.0_f32)
+      bundle.reference_latents[8 * 64].should eq(-5.0_f32)
+    ensure
+      if Dir.exists?(output_dir)
+        Dir.each_child(output_dir) { |path| File.delete(File.join(output_dir, path)) }
+        Dir.delete(output_dir)
+      end
+    end
   end
 
   it "rejects a reference grid without four latent tokens per placeholder" do

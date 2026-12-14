@@ -86,6 +86,25 @@ describe "Ideogram 4.6 denoiser sequence layout" do
     positions[783, 3].should eq([65_536, 65_537, 65_536])
   end
 
+  it "keeps two 16x16 references ordered with the upstream per-image RoPE offset" do
+    layout = ML::Ideogram46::Metal::DenoiserBoundary::TokenLayout.new(3, 512, 4)
+
+    layout.reference_start.should eq(3)
+    layout.output_start.should eq(515)
+    layout.total_tokens.should eq(519)
+
+    positions = layout.position_ids(2)
+    positions[9, 3].should eq([3, 3, 3])
+    positions[774, 3].should eq([3, 18, 18])
+    positions[777, 3].should eq([20, 20, 20])
+    positions[1542, 3].should eq([20, 35, 35])
+    positions[1545, 3].should eq([65_536, 65_536, 65_536])
+    layout.reference_indicator_row(258).should eq(1)
+    layout.reference_indicator_row(259).should eq(1)
+    layout.reference_indicator_row(514).should eq(1)
+    layout.image_indicator_row(515).should eq(1)
+  end
+
   it "preserves the no-reference text/output positions and roles" do
     layout = ML::Ideogram46::Metal::DenoiserBoundary::TokenLayout.new(2, 0, 4)
     positions = layout.position_ids(2)
@@ -101,6 +120,9 @@ describe "Ideogram 4.6 denoiser sequence layout" do
   it "rejects partial reference grids and invalid output grids" do
     expect_raises(ArgumentError) do
       ML::Ideogram46::Metal::DenoiserBoundary::TokenLayout.new(3, 255, 4)
+    end
+    expect_raises(ArgumentError) do
+      ML::Ideogram46::Metal::DenoiserBoundary::TokenLayout.new(3, 768, 4)
     end
     layout = ML::Ideogram46::Metal::DenoiserBoundary::TokenLayout.new(3, 256, 4)
     expect_raises(ArgumentError) { layout.position_ids(0) }

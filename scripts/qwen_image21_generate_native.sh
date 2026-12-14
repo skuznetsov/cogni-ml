@@ -6,7 +6,8 @@ set -euo pipefail
 usage() {
   echo "Usage: $0 MODEL_DIR MODEL.gguf OUTPUT_DIR WIDTH HEIGHT SEED PROMPT [STEPS=40]"
   echo "       $0 --edit MODEL_DIR MODEL.gguf INPUT.png OUTPUT_DIR SEED INSTRUCTION [STEPS=40]"
-  echo "       $0 --edit --mask MASK.png [--context-window auto|X,Y,WIDTH,HEIGHT] MODEL_DIR MODEL.gguf INPUT.png OUTPUT_DIR SEED INSTRUCTION [STEPS=40]"
+  echo "       $0 --edit --edit-reference-image DONOR_512.png MODEL_DIR MODEL.gguf INPUT.png OUTPUT_DIR SEED INSTRUCTION [STEPS=40]"
+  echo "       $0 --edit --mask MASK.png [--edit-reference-image DONOR_512.png] [--context-window auto|X,Y,WIDTH,HEIGHT] MODEL_DIR MODEL.gguf INPUT.png OUTPUT_DIR SEED INSTRUCTION [STEPS=40]"
 }
 
 if [[ $# == 1 && $1 == --help ]]; then
@@ -31,20 +32,43 @@ fi
 
 mask_png=
 context_window=
-if [[ $# -ge 2 && $1 == --edit && $2 == --mask ]]; then
-  if [[ $# -lt 3 || ! -f $3 ]]; then
-    echo "Expected a local grayscale PNG mask." >&2
+edit_reference_png=
+if [[ ${1-} == --edit ]]; then
+  shift
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --mask)
+        if [[ -n $mask_png || -z ${2-} || ! -f ${2-} ]]; then
+          echo "Expected one local grayscale PNG mask after --mask." >&2
+          exit 2
+        fi
+        mask_png=$2
+        shift 2
+        ;;
+      --context-window)
+        if [[ -n $context_window || -z ${2-} ]]; then
+          echo "Expected one auto or x,y,width,height value after --context-window." >&2
+          exit 2
+        fi
+        context_window=$2
+        shift 2
+        ;;
+      --edit-reference-image)
+        if [[ -n $edit_reference_png || -z ${2-} || ! -f ${2-} ]]; then
+          echo "Expected one local prepared PNG after --edit-reference-image." >&2
+          exit 2
+        fi
+        edit_reference_png=$2
+        shift 2
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+  if [[ -n $context_window && -z $mask_png ]]; then
+    echo "--context-window requires --mask." >&2
     exit 2
-  fi
-  mask_png=$3
-  shift 3
-  if [[ ${1-} == --context-window ]]; then
-    if [[ -z ${2-} ]]; then
-      echo "Expected auto or x,y,width,height after --context-window." >&2
-      exit 2
-    fi
-    context_window=$2
-    shift 2
   fi
   set -- --edit "$@"
 fi
@@ -54,6 +78,10 @@ if [[ $# != 7 && $# != 8 ]]; then
 fi
 
 if [[ $1 == --edit ]]; then
+  if [[ $prepared == 1 && -n $edit_reference_png ]]; then
+    echo "--edit-reference-image cannot be used with --prepared-conditioning." >&2
+    exit 2
+  fi
   model_dir=$2
   gguf=$3
   input_png=$4
@@ -100,6 +128,9 @@ if [[ -n $mask_png ]]; then
     prepare_args+=("$context_window")
   fi
   decode_args+=(--edit-mask "$output_dir/conditioning")
+fi
+if [[ -n $edit_reference_png ]]; then
+  prepare_args+=(--edit-reference-image "$edit_reference_png")
 fi
 if [[ $prepared == 1 ]]; then
   [[ $prepare_stage == qwen_image21_prepare_native_conditioning &&

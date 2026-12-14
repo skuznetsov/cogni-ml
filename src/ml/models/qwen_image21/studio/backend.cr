@@ -18,7 +18,8 @@ module ML::QwenImage21::Studio
     matte : HairMatteReferences?,
     window : String,
     preview_at_step : Int32? = nil,
-    checkpoint_dir : String? = nil
+    checkpoint_dir : String? = nil,
+    reference_path : String? = nil
 
   record JobOutput, path : String, width : Int32, height : Int32, checkpoint_dir : String?
 
@@ -27,6 +28,7 @@ module ML::QwenImage21::Studio
   class NativeBackend
     QWEN_MODEL                = "qwen-image21"
     IDEOGRAM_MODEL            = "ideogram46"
+    EDIT_REFERENCE_SIZE       = 512
     DEFAULT_IDEOGRAM_LAUNCHER = File.expand_path("../../../../../scripts/ideogram46_generate_native.sh", __DIR__)
     DEFAULT_QWEN_LAUNCHER     = File.expand_path("../../../../../scripts/qwen_image21_generate_native.sh", __DIR__)
 
@@ -77,33 +79,35 @@ module ML::QwenImage21::Studio
         "default_model" => QWEN_MODEL,
         "models"        => [
           {
-            "id"                 => QWEN_MODEL,
-            "label"              => "Qwen Image 2.1",
-            "available"          => qwen_generate || qwen_edit,
-            "can_generate"       => qwen_generate,
-            "can_preview"        => qwen_generate && qwen_euler?,
-            "can_edit"           => qwen_edit,
-            "steps_min"          => 2,
-            "steps_max"          => 100,
-            "dimension_multiple" => 32,
-            "max_dimension"      => 4096,
-            "window_modes"       => ["auto", "full", "custom"],
-            "unavailable_reason" => qwen_generate ? nil : "Qwen native model files or build executables are unavailable.",
+            "id"                  => QWEN_MODEL,
+            "label"               => "Qwen Image 2.1",
+            "available"           => qwen_generate || qwen_edit,
+            "can_generate"        => qwen_generate,
+            "can_preview"         => qwen_generate && qwen_euler?,
+            "can_edit"            => qwen_edit,
+            "edit_reference_size" => qwen_edit ? EDIT_REFERENCE_SIZE : nil,
+            "steps_min"           => 2,
+            "steps_max"           => 100,
+            "dimension_multiple"  => 32,
+            "max_dimension"       => 4096,
+            "window_modes"        => ["auto", "full", "custom"],
+            "unavailable_reason"  => qwen_generate ? nil : "Qwen native model files or build executables are unavailable.",
           },
           {
-            "id"                 => IDEOGRAM_MODEL,
-            "label"              => "Ideogram 4.6",
-            "available"          => ideogram_available,
-            "can_generate"       => ideogram_available,
-            "can_preview"        => ideogram_available,
-            "can_edit"           => ideogram_edit,
-            "fixed_width"        => 512,
-            "fixed_height"       => 512,
-            "fixed_steps"        => 12,
-            "window_modes"       => ideogram_edit ? ["auto", "full", "custom"] : [] of String,
-            "edit_window_width"  => 512,
-            "edit_window_height" => 512,
-            "unavailable_reason" => ideogram_available ? nil : "Ideogram native checkpoints or build executables are unavailable.",
+            "id"                  => IDEOGRAM_MODEL,
+            "label"               => "Ideogram 4.6",
+            "available"           => ideogram_available,
+            "can_generate"        => ideogram_available,
+            "can_preview"         => ideogram_available,
+            "can_edit"            => ideogram_edit,
+            "edit_reference_size" => ideogram_edit ? EDIT_REFERENCE_SIZE : nil,
+            "fixed_width"         => 512,
+            "fixed_height"        => 512,
+            "fixed_steps"         => 12,
+            "window_modes"        => ideogram_edit ? ["auto", "full", "custom"] : [] of String,
+            "edit_window_width"   => 512,
+            "edit_window_height"  => 512,
+            "unavailable_reason"  => ideogram_available ? nil : "Ideogram native checkpoints or build executables are unavailable.",
           },
         ],
       }.to_json)
@@ -478,6 +482,7 @@ module ML::QwenImage21::Studio
         @ideogram_packed,
         input.source_path,
         input.mask_path,
+        input.reference_path,
         output_dir,
         log_path,
       ].compact.uniq.sort_by { |path| -path.bytesize }
@@ -491,6 +496,9 @@ module ML::QwenImage21::Studio
     private def qwen_args(input : JobInput, output_dir : String) : Array(String)
       if input.token.operation == "edit"
         args = ["--edit", "--mask", input.mask_path.not_nil!]
+        if reference = input.reference_path
+          args.concat(["--edit-reference-image", reference])
+        end
         unless input.window == "full"
           args.concat(["--context-window", input.window])
         end
@@ -520,6 +528,9 @@ module ML::QwenImage21::Studio
     private def ideogram_args(input : JobInput, output_dir : String) : Array(String)
       if input.token.operation == "edit"
         args = ["--edit", "--mask", input.mask_path.not_nil!]
+        if reference = input.reference_path
+          args.concat(["--edit-reference-image", reference])
+        end
         unless input.window == "full"
           args.concat(["--context-window", input.window])
         end

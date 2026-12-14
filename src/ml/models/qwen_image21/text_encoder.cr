@@ -53,6 +53,19 @@ module ML::QwenImage21
       end
     end
 
+    struct MultiImageEditPrompt
+      getter raw_token_ids : Array(Int32)
+      getter drop_idx : Int32
+      getter retained_count : Int32
+      getter image_slots : Array(Int32)
+      getter image_mask_raw : Array(Bool)
+      getter position_ids : Array(Tuple(Int32, Int32, Int32))
+
+      def initialize(@raw_token_ids, @drop_idx, @retained_count, @image_slots,
+                     @image_mask_raw, @position_ids)
+      end
+    end
+
     getter model_dir : String
     getter tokenizer : ML::GGUF::Qwen35Tokenizer
 
@@ -237,6 +250,155 @@ module ML::QwenImage21
       EditConditioning.new(retained, hidden_mask, image_mask, retained_count.to_i32)
     end
 
+    # Encode the existing edit image followed by one donor reference in the
+    # order required by Qwen-Image 2.1. The original one-image method remains
+    # independent so requests without a donor retain their existing path.
+    def encode_edit_with_donor(prompt : String,
+                               base_rgba : Bytes, base_width : Int32, base_height : Int32,
+                               donor_rgba : Bytes, donor_width : Int32, donor_height : Int32,
+                               *, progress : Bool = false) : EditConditioning
+      raise ArgumentError.new("Qwen-Image 2.1 text encoder is closed") if @closed
+      base_pixels = ML::GGUF::Qwen3VLVision.prepare_rgba(base_rgba, base_width, base_height)
+      donor_pixels = ML::GGUF::Qwen3VLVision.prepare_rgba(donor_rgba, donor_width, donor_height)
+      images = [base_pixels, donor_pixels]
+      grids = images.map { |pixels| {pixels.grid_height, pixels.grid_width} }
+      input = self.class.prepare_multi_image_edit_prompt(prompt, @tokenizer, grids)
+
+      vision_weights = ML::GGUF::Qwen3VLVisionWeights.new(File.join(@model_dir, "text_encoder"))
+      vision_outputs = begin
+        images.map do |pixels|
+          ML::GGUF::Qwen3VLVision.encode(pixels, vision_weights, progress: progress)
+        end
+      ensure
+        vision_weights.close
+      end
+      unless vision_outputs.size == images.size && vision_outputs.each_with_index.all? do |output, image_index|
+               expected_features = input.image_slots[image_index] * HIDDEN_SIZE
+               output.merged_features.size == expected_features && output.deepstack_features.size == 3 &&
+               output.deepstack_features.all? { |features| features.size == expected_features }
+             end
+        raise "Qwen-Image 2.1 vision features do not match the ordered image slots"
+      end
+
+      raw_hidden = @weights.embedding_rows_f32(input.raw_token_ids)
+      image_index = 0
+      image_slot = 0
+      input.raw_token_ids.each_with_index do |token_id, row|
+        next unless token_id == IMAGE_TOKEN_ID
+        output = vision_outputs[image_index]? || raise "Qwen-Image 2.1 edit template has too many image slots"
+        source = image_slot * HIDDEN_SIZE
+        destination = row * HIDDEN_SIZE
+        HIDDEN_SIZE.times do |column|
+          raw_hidden[destination + column] = output.merged_features[source + column]
+        end
+        image_slot += 1
+        if image_slot == input.image_slots[image_index]
+          image_index += 1
+          image_slot = 0
+        end
+      end
+      unless image_index == images.size && image_slot == 0
+        raise "Qwen-Image 2.1 edit template did not consume both ordered image blocks"
+      end
+
+      attention_mask = Array(Bool).new(input.raw_token_ids.size, true)
+      image_mask_raw = input.image_mask_raw
+      config = text_block_config
+      ML::GGUF::Qwen3VLTextWeights::NUM_LAYERS.times do |layer|
+        layer_started = Time.instant
+        deepstack : Array(Float32)? = nil
+        if layer < 3
+          deepstack = Array(Float32).new(input.image_slots.sum * HIDDEN_SIZE)
+          vision_outputs.each do |output|
+            output.deepstack_features[layer].each { |value| deepstack << value }
+          end
+        end
+        raw_hidden = ML::GGUF::Qwen3VLTextBlock.forward(
+          raw_hidden, attention_mask, @weights.block_weights(layer.to_i32), config,
+          position_ids: input.position_ids,
+          visual_token_mask: deepstack ? image_mask_raw : nil,
+          deepstack_visual_embeds: deepstack,
+        )
+        if progress
+          elapsed_ms = (Time.instant - layer_started).total_milliseconds.round(3)
+          puts "text_layer index=#{layer} elapsed_ms=#{elapsed_ms} tokens=#{input.raw_token_ids.size} image_blocks=2"
+        end
+      end
+
+      retained = Array(Float32).new(input.retained_count * HIDDEN_SIZE)
+      hidden_mask = Array(Bool).new(input.retained_count, true)
+      image_mask = Array(Bool).new(input.retained_count) do |index|
+        image_mask_raw[input.drop_idx + index]
+      end
+      input.drop_idx.upto(input.raw_token_ids.size - 1) do |row|
+        offset = row * HIDDEN_SIZE
+        HIDDEN_SIZE.times { |column| retained << raw_hidden[offset + column] }
+      end
+      raise "Qwen-Image 2.1 edit encoder produced non-finite features" unless retained.all?(&.finite?)
+      EditConditioning.new(retained, hidden_mask, image_mask, input.retained_count)
+    end
+
+    # Build the official ordered condition-image template and the processor's
+    # image-slot/MRoPE metadata without loading model weights. Kept public for
+    # targeted schema tests and the native inference path.
+    def self.prepare_multi_image_edit_prompt(
+      prompt : String,
+      tokenizer : ML::GGUF::Qwen35Tokenizer,
+      grids : Array(Tuple(Int32, Int32)),
+    ) : MultiImageEditPrompt
+      raise ArgumentError.new("multi-image edit requires at least two images") if grids.size < 2
+      image_slots = grids.map do |grid_height, grid_width|
+        unless grid_height > 0 && grid_width > 0 && grid_height.even? && grid_width.even?
+          raise ArgumentError.new("Qwen-Image 2.1 condition image grids must have positive even sides")
+        end
+        (grid_height // 2) * (grid_width // 2)
+      end
+      effective_prompt = prompt.empty? ? " " : prompt
+      system_text = "<|im_start|>system\n#{SYSTEM_PROMPT}<|im_end|>\n"
+      image_blocks = image_slots.each_with_index.map do |slots, image_index|
+        placeholders = String.build(slots * "<|image_pad|>".bytesize) do |io|
+          slots.times { io << "<|image_pad|>" }
+        end
+        "<image#{image_index + 1}><|vision_start|>#{placeholders}<|vision_end|>"
+      end
+      raw_template = "#{system_text}<|im_start|>user\n#{image_blocks.join(" ")}#{effective_prompt}<|im_end|>\n<|im_start|>assistant\n"
+      raw_token_ids = tokenizer.encode_native_only(raw_template.unicode_normalize(:nfc))
+      system_ids = tokenizer.encode_native_only(system_text.unicode_normalize(:nfc))
+      drop_idx = system_ids.size
+      unless drop_idx > 0 && raw_token_ids.size > drop_idx && raw_token_ids[0, drop_idx] == system_ids
+        raise ArgumentError.new("Qwen-Image 2.1 edit template does not begin with the pinned system prefix")
+      end
+      retained_count = raw_token_ids.size - drop_idx
+      if retained_count > MAX_TOKENS
+        raise ArgumentError.new("retained Qwen-Image 2.1 edit prompt exceeds #{MAX_TOKENS} tokens")
+      end
+
+      image_runs = [] of Tuple(Int32, Int32)
+      index = 0
+      while index < raw_token_ids.size
+        if raw_token_ids[index] == IMAGE_TOKEN_ID
+          first = index
+          while index < raw_token_ids.size && raw_token_ids[index] == IMAGE_TOKEN_ID
+            index += 1
+          end
+          image_runs << {first.to_i32, index.to_i32}
+        else
+          index += 1
+        end
+      end
+      unless image_runs.size == image_slots.size && image_runs.each_with_index.all? do |(first, finish), image_index|
+               finish - first == image_slots[image_index] && first > 0 &&
+               raw_token_ids[first - 1] == VISION_START_TOKEN_ID &&
+               raw_token_ids[finish]? == VISION_END_TOKEN_ID
+             end
+        raise ArgumentError.new("Qwen-Image 2.1 edit template image-pad runs differ from processor grids")
+      end
+      positions = multi_image_edit_position_ids(raw_token_ids, grids, image_runs)
+      image_mask = raw_token_ids.map { |token_id| token_id == IMAGE_TOKEN_ID }
+      MultiImageEditPrompt.new(raw_token_ids, drop_idx.to_i32, retained_count.to_i32,
+        image_slots, image_mask, positions)
+    end
+
     def close : Nil
       return if @closed
       @weights.close
@@ -314,6 +476,46 @@ module ML::QwenImage21
           current_position += 1
           index += 1
         end
+      end
+      output
+    end
+
+    private def self.multi_image_edit_position_ids(
+      token_ids : Array(Int32),
+      grids : Array(Tuple(Int32, Int32)),
+      image_runs : Array(Tuple(Int32, Int32)),
+    ) : Array(Tuple(Int32, Int32, Int32))
+      output = Array(Tuple(Int32, Int32, Int32)).new(token_ids.size)
+      current_position = 0
+      cursor = 0
+      token_ids.each_with_index do |token_id, index|
+        if token_id == IMAGE_TOKEN_ID
+          next if index < cursor
+          image_index = image_runs.index { |(first, _finish)| first == index } ||
+                        raise ArgumentError.new("Qwen-Image 2.1 edit image run has no processor grid")
+          grid_height, grid_width = grids[image_index]
+          merged_width = grid_width // 2
+          merged_height = grid_height // 2
+          first, finish = image_runs[image_index]
+          run_slots = finish - first
+          unless run_slots == merged_height * merged_width
+            raise ArgumentError.new("Qwen-Image 2.1 edit image-pad run differs from processor grid")
+          end
+          run_slots.times do |slot|
+            row = slot // merged_width
+            column = slot % merged_width
+            output << {current_position, current_position + row, current_position + column}
+          end
+          cursor = finish
+          current_position += Math.max(grid_height, grid_width) // 2
+        elsif index >= cursor
+          output << {current_position, current_position, current_position}
+          current_position += 1
+          cursor = index + 1
+        end
+      end
+      unless output.size == token_ids.size && image_runs.size == grids.size
+        raise ArgumentError.new("Qwen-Image 2.1 edit position ids do not match ordered image blocks")
       end
       output
     end

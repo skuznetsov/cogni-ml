@@ -45,7 +45,7 @@ module ML::GGUF
       manifest = JSON.parse(manifest_json)
       expect(manifest["schema"].as_s == "qwen-image21-conditioning", "unsupported conditioning schema")
       version = manifest["schema_version"].as_i
-      expect(version == 1 || version == 2, "unsupported conditioning schema version")
+      expect(version.in?(1..3), "unsupported conditioning schema version")
       model = manifest["model"]
       expect(model["repo"].as_s == "Qwen/Qwen-Image-2.1", "wrong conditioning model")
       revision = model["revision"].as_s
@@ -65,8 +65,8 @@ module ML::GGUF
       expect(latent_width == width // VAE_SCALE_FACTOR && latent_height == height // VAE_SCALE_FACTOR,
         "Qwen-Image 2.1 latent grid must be unpatched image/16")
       shape_descriptors = image["img_shapes"].as_a
-      editing = version == 2
-      expect(shape_descriptors.size == (editing ? 2 : 1), "conditioning img_shapes count mismatch")
+      editing = version > 1
+      expect(shape_descriptors.size == version, "conditioning img_shapes count mismatch")
       shapes = shape_descriptors.map do |descriptor|
         shape = descriptor.as_a.map(&.as_i)
         expect(shape.size == 3 && shape[0] == 1, "conditioning shape must describe one frame")
@@ -77,7 +77,8 @@ module ML::GGUF
       end
       expect(shapes.last == StaticArray[1, latent_height, latent_width], "target img_shapes mismatch")
       target_tokens = latent_width * latent_height
-      reference_tokens = editing ? shapes.first[1] * shapes.first[2] : 0
+      reference_shapes = shapes[0, shapes.size - 1]
+      reference_tokens = reference_shapes.sum { |shape| shape[1] * shape[2] }
 
       tensors = manifest["tensors"]
       expect(manifest["payload_file"].as_s == PAYLOAD_FILE, "conditioning payload file mismatch")
@@ -113,11 +114,22 @@ module ML::GGUF
       image_mask = read_mask(payload[state_bytes + valid_bytes, image_bytes])
       expect(valid.any?, "conditioning has no valid text tokens")
       expect(image_mask.count(true) == reference_tokens // 4, "image placeholder count does not match the reference latent grid")
-      if first_image_row = image_mask.index(true)
-        (first_image_row...(first_image_row + reference_tokens // 4)).each do |row|
-          expect(image_mask[row] && valid[row], "reference image placeholders must be contiguous and valid")
+      reference_slot_counts = reference_shapes.map { |shape| shape[1] * shape[2] // 4 }
+      image_runs = [] of Int32
+      row = 0
+      while row < image_mask.size
+        if image_mask[row]
+          first = row
+          while row < image_mask.size && image_mask[row]
+            expect(valid[row], "reference image placeholders must be valid")
+            row += 1
+          end
+          image_runs << (row - first).to_i32
+        else
+          row += 1
         end
       end
+      expect(image_runs == reference_slot_counts, "reference image placeholders must match ordered image blocks")
       latents = read_floats(payload[latent_offset, latent_bytes])
       reference = read_floats(payload[reference_offset, offset - reference_offset])
       new(prompt, seed, revision, payload_sha256, width, height, latent_width, latent_height,

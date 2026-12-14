@@ -41306,3 +41306,30 @@ Refresh after source/toolchain/device/model/workload changes.
 - See `generation-quality/preview-resume/{results.json,timings.csv,summary.json}`
   for stage timing, step coverage, and byte comparisons. Recheck after
   changes to weights, conditioning, scheduler, Metal dispatch or geometry.
+
+## Studio masked edits with a donor image (2026-12-13)
+
+- Studio places the active edit window in slot one and an optional prepared
+  512×512 donor PNG in slot two. The composite takes mask-zero RGBA from
+  the active revision. The browser keeps the donor while switching models
+  in the same document. The server deletes its copy with the job directory.
+- Qwen encodes two ordered Qwen3-VL vision runs and independent VAE grids.
+  Conditioning schema v3 stores `[base, donor, target]` shapes. The
+  reader also accepts v1/v2 bundles. Ideogram appends the second clean
+  16×16 reference block and advances its reference MRoPE text base by
+  17 positions.
+- Eight native Studio edits on the 512×512 sweater fixture with seed 1729
+  and 12 steps preserved all 207,720 mask-zero RGBA pixels. Undo and Redo
+  restored the complete corresponding PNG bytes. Swapping donors changed
+  the donor conditioning block while preserving the base and seed noise.
+  Ideogram followed the donor swatch hue. Qwen kept the sweater red with
+  both swatches under the first prompt. Naming both image roles still left
+  it red with the teal donor. Naming the target hue in that prompt gave
+  a teal sweater. That request used the existing native one-shot VAE
+  fallback after the resident worker exited with code 11.
+- The Ideogram donor increased the measured joint sequence from 1,332 to
+  1,588 rows, above the 1,536-row range of the fast route used by the
+  control. Full jobs took 85 s without the donor and 159–170 s with it.
+- See `generation-quality/edit-reference/{results.json,timings.csv,comparison.png,qwen-prompt-results.json}`.
+  Recheck donor causality, color transfer, and byte parity after changes
+  to input geometry, conditioning, masks, model weights, or Metal routes.

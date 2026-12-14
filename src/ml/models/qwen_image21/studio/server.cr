@@ -11,8 +11,9 @@ require "./sam3_backend"
 module ML::QwenImage21::Studio
   class App
     JSON_LIMIT      = 128 * 1024
-    EDIT_JSON_LIMIT = 28 * 1024 * 1024
+    EDIT_JSON_LIMIT = 31 * 1024 * 1024
     IMAGE_LIMIT     = 20 * 1024 * 1024
+    REFERENCE_LIMIT = 2 * 1024 * 1024
     PROMPT_LIMIT    = 8 * 1024
     STATIC_ROOT     = File.expand_path("../../../../../web/qwen_image21_studio", __DIR__)
 
@@ -184,9 +185,12 @@ module ML::QwenImage21::Studio
 
       job_id = UUID.random.to_s.downcase
       job_dir = File.join(@store.root, "tmp", job_id)
-      FileUtils.mkdir_p(job_dir)
+      Dir.mkdir(job_dir, 0o700)
       mask_path = File.join(job_dir, "mask.png")
       File.write(mask_path, mask_bytes)
+      reference_path = if reference = optional_string(fields, "reference_image")
+                         save_edit_reference(reference, job_dir)
+                       end
 
       source = ML::PNG.read_rgba(source_path, max_side: 4096)
       mask = ML::PNG.read_gray8(mask_path, max_side: 4096)
@@ -208,13 +212,32 @@ module ML::QwenImage21::Studio
       @backend.ensure_edit_geometry!(model, edit_selection.window.width, edit_selection.window.height)
 
       token = @store.start_edit(document_id, revision, model, prompt, seed, steps, window)
-      job_input = JobInput.new(token, prompt, seed, steps, nil, nil, source_path, mask_path, matte, window)
+      job_input = JobInput.new(token, prompt, seed, steps, nil, nil, source_path, mask_path, matte, window,
+        reference_path: reference_path)
       schedule_job(job_input, job_dir)
       context.response.status_code = 202
       json(context, @store.document(document_id))
     rescue ex
       FileUtils.rm_rf(job_dir) if job_dir && File.directory?(job_dir)
       raise ex
+    end
+
+    private def save_edit_reference(encoded : String, job_dir : String) : String
+      encoded_limit = ((REFERENCE_LIMIT + 2) // 3) * 4
+      raise ArgumentError.new("reference PNG exceeds 2 MiB") if encoded.bytesize > encoded_limit
+      bytes = Base64.decode(encoded)
+      raise ArgumentError.new("reference PNG is empty or exceeds 2 MiB") if bytes.empty? || bytes.size > REFERENCE_LIMIT
+      path = File.join(job_dir, "reference.png")
+      File.write(path, bytes, perm: 0o600)
+      size = NativeBackend::EDIT_REFERENCE_SIZE
+      raster = ML::PNG.read_rgba(path, max_side: size)
+      unless {raster[:width], raster[:height]} == {size, size}
+        raise ArgumentError.new("reference PNG must be #{size}×#{size}")
+      end
+      path
+    rescue ex : IO::Error
+      # Truncated or invalid compressed PNG data can fail during decoding.
+      raise ArgumentError.new("could not read reference PNG")
     end
 
     private def history_action(context : HTTP::Server::Context, id : String, action : String) : Nil

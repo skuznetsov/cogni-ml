@@ -256,6 +256,13 @@ textarea::placeholder, input::placeholder { color: #acb1a7; }
 .bounds-grid { margin-top: 10px; }
 .window-hint { min-height: 12px; }
 .window-hint.is-invalid { color: #ae6048; }
+.edit-reference { margin-top: 9px; }
+.reference-card { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.reference-card img { flex: 0 0 44px; border-radius: 5px; border: 1px solid #d9e1d7; }
+.reference-card span { min-width: 0; flex: 1; }
+.reference-card strong, .reference-card small { display: block; }
+.reference-card strong { font-size: 10px; }
+.reference-card small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 9px; }
 .edit-settings-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 9px 0 12px; }
 .edit-settings-row input { display: block; width: 100%; margin-top: 5px; padding: 7px 8px; font: 10px ui-monospace, SFMono-Regular, Menlo, monospace; }
 .file-section { padding-bottom: 15px; }
