@@ -886,17 +886,18 @@ module ML::GGUF
       private def self.sdpa_f32_causal_gqa_parallel(q : Array(Float32), k : Array(Float32),
                                                     v : Array(Float32), attention_mask : Array(Bool),
                                                     output : Array(Float32), tokens : Int32,
-                                                    config : Qwen3VLTextBlockConfig, scale : Float32) : Nil
+                                                    config : Qwen3VLTextBlockConfig, scale : Float32,
+                                                    repair : Slice(UInt8)? = nil) : Nil
         workers = Array(Fiber::ExecutionContext::Isolated).new(PARALLEL_GQA_WORKERS - 1)
         wait_error = nil.as(Exception?)
         begin
           # Workers share Q/K/V and each writes disjoint heads in every row.
           (1...PARALLEL_GQA_WORKERS).each do |index|
             workers << Fiber::ExecutionContext::Isolated.new("qwen3vl-gqa") do
-              sdpa_f32_causal_gqa_worker(q, k, v, attention_mask, output, tokens, config, scale, index)
+              sdpa_f32_causal_gqa_worker(q, k, v, attention_mask, output, tokens, config, scale, index, repair)
             end
           end
-          sdpa_f32_causal_gqa_worker(q, k, v, attention_mask, output, tokens, config, scale, 0)
+          sdpa_f32_causal_gqa_worker(q, k, v, attention_mask, output, tokens, config, scale, 0, repair)
         ensure
           workers.each do |worker|
             begin
@@ -913,10 +914,10 @@ module ML::GGUF
                                                   v : Array(Float32), attention_mask : Array(Bool),
                                                   output : Array(Float32), tokens : Int32,
                                                   config : Qwen3VLTextBlockConfig, scale : Float32,
-                                                  worker : Int32) : Nil
+                                                  worker : Int32, repair : Slice(UInt8)?) : Nil
         if config.kv_heads == PARALLEL_GQA_WORKERS &&
            config.heads == config.kv_heads * GQA_QUERY_HEADS_PER_KV && config.head_dim == GQA_HEAD_DIM
-          sdpa_f32_causal_gqa_group(q, k, v, attention_mask, output, config, scale, worker)
+          sdpa_f32_causal_gqa_group(q, k, v, attention_mask, output, config, scale, worker, repair)
         else
           first = config.heads * worker // PARALLEL_GQA_WORKERS
           last = config.heads * (worker + 1) // PARALLEL_GQA_WORKERS
@@ -930,7 +931,7 @@ module ML::GGUF
       private def self.sdpa_f32_causal_gqa_group(q : Array(Float32), k : Array(Float32),
                                                  v : Array(Float32), attention_mask : Array(Bool),
                                                  output : Array(Float32), config : Qwen3VLTextBlockConfig,
-                                                 scale : Float32, kv_head : Int32) : Nil
+                                                 scale : Float32, kv_head : Int32, repair : Slice(UInt8)?) : Nil
         tokens = attention_mask.size
         kv_stride = config.kv_heads * GQA_HEAD_DIM
         query_head_offset = kv_head * GQA_GROUP_DIM
@@ -946,6 +947,10 @@ module ML::GGUF
             key_offsets << query * kv_stride + kv_head * GQA_HEAD_DIM
           end
           next if key_offsets.empty?
+          repair_offset = query * config.heads + kv_head * GQA_QUERY_HEADS_PER_KV
+          if repair && (repair.to_unsafe + repair_offset).as(UInt32*)[0] == 0
+            next
+          end
 
           row_offset = query * config.hidden_dim + query_head_offset
           row = q.to_unsafe + row_offset
@@ -977,6 +982,7 @@ module ML::GGUF
           end
 
           GQA_QUERY_HEADS_PER_KV.times do |head|
+            next if repair && repair.unsafe_fetch(repair_offset + head) == 0
             # Reuse the score storage for exp. Both reductions still visit
             # the visible keys in order, including when the mask has holes.
             weights = Slice.new(scores0 + head * tokens, key_offsets.size)
@@ -1003,6 +1009,19 @@ module ML::GGUF
             end
           end
         end
+      end
+
+      # :nodoc:
+      # The long Metal route uses the same fixed shape as the grouped CPU
+      # path. A flag selects a query head for replay without overwriting the
+      # other results. A missing mask replays all heads for inadmissible input.
+      def self.sdpa_f32_causal_gqa_long_fallback(q : Array(Float32), k : Array(Float32),
+                                                 v : Array(Float32), attention_mask : Array(Bool),
+                                                 output : Array(Float32), repair : Slice(UInt8)? = nil) : Nil
+        config = Qwen3VLTextBlockConfig.new(hidden_dim: 4096, heads: 32, kv_heads: 8,
+          head_dim: GQA_HEAD_DIM, intermediate_dim: 12288, attention_arithmetic: :sdpa_f32)
+        scale = 1.0_f32 / Math.sqrt(config.head_dim.to_f64).to_f32
+        sdpa_f32_causal_gqa_parallel(q, k, v, attention_mask, output, attention_mask.size, config, scale, repair)
       end
     {% end %}
 

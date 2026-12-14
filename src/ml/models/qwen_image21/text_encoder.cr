@@ -146,6 +146,11 @@ module ML::QwenImage21
           if session.gqa_enabled?
             puts "text_metal_gqa count=#{session.gqa_count} rows=#{token_count}"
             puts "text_metal_gqa_timing elapsed_ms=#{session.gqa_elapsed.total_milliseconds.round(3)} fallback_head_rows=#{session.gqa_fallback_rows}"
+            if session.gqa_gpu_elapsed > Time::Span.zero
+              puts "text_metal_gqa_long gpu_ms=#{session.gqa_gpu_elapsed.total_milliseconds.round(3)} " \
+                   "cpu_repair_ms=#{session.gqa_repair_elapsed.total_milliseconds.round(3)} " \
+                   "exp_patches=#{session.gqa_exp_patches} buffer_bytes=#{session.gqa_buffer_bytes}"
+            end
           end
         end
 

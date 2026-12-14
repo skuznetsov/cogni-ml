@@ -41426,3 +41426,37 @@ Refresh after source/toolchain/device/model/workload changes.
   `5607f51775cbdb5717feb1a2cbb94962a39daa83807740cb87e6ef3229d52a7b`.
   Recheck the focused text block spec and native byte comparisons
   when changing SDPA arithmetic, processor geometry, or compiler.
+
+### Exact long Qwen3-VL Metal attention
+
+- On M2 Max, `COGNI_QWEN3VL_TEXT_METAL_LONG_GQA=1` enables tiled
+  GQA at 257–8,224 raw positions for the native text-to-image
+  encoders. Ideogram still validates at most 2,048 text tokens.
+  The separate short Metal path covers 16–256 positions when enabled.
+- The Metal session reuses score scratch for 32 queries and preserves
+  the CPU's ordered FP32 dot products, softmax sum, and value sum.
+  It patches ambiguous exp rounding in shared memory and replays whole
+  rows on the grouped CPU path for out-of-range scores or patch overflow.
+  The [Metal spec](spec/qwen3vl_text_metal_gqa_spec.cr) checks gapped
+  masks, patch overflow, and empty-mask reuse against the scalar oracle.
+- M2 Max layer-0 GQA medians (three trials per path, direct BF16
+  projections) were 1.983 → 0.557 s at 4,110 raw rows and
+  10.788 → 2.367 s at 8,206. GQA and complete block bytes matched.
+  The 8,206-row GPU session reserved 385 MiB, including 32 MiB for
+  tiled scores.
+- The 36-layer native Qwen encoder took 134.47 → 85.63 s at
+  4,096 retained rows and 497.40 → 217.88 s at 8,192. The manifest
+  and payload were identical in both paired runs. At 8,192, peak
+  process RSS was 8.36 → 9.51 GiB. At 1,043 retained rows the Metal
+  route took 23.53 → 34.78 s, so keep it opt-in.
+- The full Ideogram text encoder at 2,017 tokens took 54.61 →
+  60.16 s. Its paired input safetensors matched byte for byte.
+- At about 1K tokens, each Studio worker returned the CPU-equivalent
+  bundle used in the latent and PNG parity checks. The 256×256 Qwen
+  Euler/Q4 two-step case and the 512×512 Ideogram NF4 twelve-step case
+  matched their CPU-conditioned latent and PNG bytes.
+- Compare the native conditioning entrypoints with the flag disabled
+  and enabled after changing the arithmetic, checkpoint, or device.
+  The measurements cover single-prompt generation on M2 Max. The
+  long-context projections, normalization, MRoPE, and MLP run on the
+  CPU. Reference editing uses CPU GQA.

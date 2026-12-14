@@ -21,16 +21,17 @@ module ML::GGUF
     DOWN_ENV      = "COGNI_QWEN3VL_TEXT_METAL_DOWN_PROJECTION"
     GATE_UP_ENV   = "COGNI_QWEN3VL_TEXT_METAL_GATE_UP"
     GQA_ENV       = "COGNI_QWEN3VL_TEXT_METAL_GQA"
-    private GQA_HEADS     =  32
-    private GQA_CHANNELS  = 128
-    private GQA_Q_BYTES   = MAX_ROWS.to_i64 * HIDDEN * sizeof(Float32)
-    private GQA_K_BYTES   = MAX_ROWS.to_i64 * KV_HIDDEN * sizeof(Float32)
-    private GQA_K         = GQA_Q_BYTES
-    private GQA_V         = GQA_K + GQA_K_BYTES
-    private GQA_OUTPUT    = GQA_V + GQA_K_BYTES
-    private GQA_MASK      = GQA_OUTPUT + GQA_Q_BYTES
-    private GQA_FALLBACK  = GQA_MASK + MAX_ROWS
-    private GQA_SOURCE    = {{ read_file("#{__DIR__}/../../metal/kernels/qwen3vl/text_gqa.metal") }}
+    LONG_GQA_ENV  = "COGNI_QWEN3VL_TEXT_METAL_LONG_GQA"
+
+    private GQA_HEADS    =  32
+    private GQA_CHANNELS = 128
+    # Leave room for the chat template around an 8K Qwen Image prompt.
+    private LONG_GQA_MAX_ROWS       = 8224
+    private LONG_QUERY_GROUPS       =   32
+    private LONG_EXP_PATCH_CAPACITY = 8192
+    private GQA_SOURCE              = {{ read_file("#{__DIR__}/../../metal/kernels/qwen3vl/text_gqa.metal") }}
+    private LONG_GQA_SOURCE         = GQA_SOURCE + "\n#define GQA_EXP_PATCH_CAPACITY #{LONG_EXP_PATCH_CAPACITY}\n" +
+                                      {{ read_file("#{__DIR__}/../../metal/kernels/qwen3vl/text_gqa_long.metal") }}
 
     MAPPED_WEIGHT_ENV = "COGNI_QWEN3VL_TEXT_METAL_MAPPED_WEIGHTS"
 
@@ -52,6 +53,9 @@ module ML::GGUF
     getter gqa_count : Int32 = 0
     getter gqa_fallback_rows : Int32 = 0
     getter gqa_elapsed : Time::Span = Time::Span.zero
+    getter gqa_gpu_elapsed : Time::Span = Time::Span.zero
+    getter gqa_repair_elapsed : Time::Span = Time::Span.zero
+    getter gqa_exp_patches : Int32 = 0
     @gqa_buffer : ML::MetalBuffer? = nil
     @gqa_contents = Pointer(UInt8).null
     @weight_buffer : ML::MetalBuffer? = nil
@@ -76,22 +80,24 @@ module ML::GGUF
     {% end %}
 
     def self.for_rows(rows : Int32, *, retain_weight_mappings : Bool = false) : self?
-      return unless rows.in?(MIN_ROWS..MAX_ROWS)
-      down = ENV[DOWN_ENV]? == "1"
-      gate_up = ENV[GATE_UP_ENV]? == "1"
-      attention = ENV[ATTENTION_ENV]? == "1"
-      gqa = ENV[GQA_ENV]? == "1"
+      return unless rows.in?(MIN_ROWS..LONG_GQA_MAX_ROWS)
+      short = rows <= MAX_ROWS
+      down = short && ENV[DOWN_ENV]? == "1"
+      gate_up = short && ENV[GATE_UP_ENV]? == "1"
+      attention = short && ENV[ATTENTION_ENV]? == "1"
+      gqa = ENV[short ? GQA_ENV : LONG_GQA_ENV]? == "1"
       return unless down || gate_up || attention || gqa
       {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
         if ML::Metal::Device.init! && ML::Metal::Device.instance.name == "Apple M2 Max"
           new(down_enabled: down, gate_up_enabled: gate_up, attention_enabled: attention,
-            gqa_enabled: gqa, retain_weight_mappings: retain_weight_mappings)
+            gqa_enabled: gqa, gqa_capacity: short ? MAX_ROWS : rows,
+            retain_weight_mappings: retain_weight_mappings)
         end
       {% end %}
     end
 
     private def initialize(*, @down_enabled : Bool, @gate_up_enabled : Bool, @attention_enabled : Bool, @gqa_enabled : Bool,
-                           @retain_weight_mappings : Bool)
+                           @gqa_capacity : Int32, @retain_weight_mappings : Bool)
       {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
         @closed = false
         begin
@@ -110,7 +116,8 @@ module ML::GGUF
               @output_contents = @output_buffer.not_nil!.contents.as(Float32*)
             end
             if @gqa_enabled
-              @gqa_buffer = ML::MetalBuffer.new(GQA_FALLBACK + MAX_ROWS * GQA_HEADS)
+              layout = gqa_layout(@gqa_capacity)
+              @gqa_buffer = ML::MetalBuffer.new(layout[:bytes])
               @gqa_contents = @gqa_buffer.not_nil!.contents.as(UInt8*)
             end
             nil
@@ -132,11 +139,33 @@ module ML::GGUF
       ->compute_gqa(Array(Float32), Array(Float32), Array(Float32), Array(Bool))
     end
 
+    def gqa_buffer_bytes : Int64
+      @gqa_buffer.try(&.size) || 0_i64
+    end
+
+    private def long_gqa? : Bool
+      @gqa_capacity > MAX_ROWS
+    end
+
+    private def gqa_layout(rows : Int32)
+      q_bytes = rows.to_i64 * HIDDEN * sizeof(Float32)
+      kv_bytes = rows.to_i64 * KV_HIDDEN * sizeof(Float32)
+      output = q_bytes + 2 * kv_bytes
+      mask = output + q_bytes
+      fallback = mask + (rows.to_i64 + 3) // 4 * 4
+      patches = fallback + rows.to_i64 * GQA_HEADS
+      packed_k = patches + (1 + 2 * LONG_EXP_PATCH_CAPACITY) * sizeof(UInt32)
+      scores = packed_k + kv_bytes
+      bytes = long_gqa? ? scores + LONG_QUERY_GROUPS.to_i64 * GQA_HEADS * rows * sizeof(Float32) : patches
+      {q_bytes: q_bytes, kv_bytes: kv_bytes, output: output, mask: mask,
+       fallback: fallback, patches: patches, packed_k: packed_k, scores: scores, bytes: bytes}
+    end
+
     private def compute_gqa(q : Array(Float32), k : Array(Float32),
                             v : Array(Float32), mask : Array(Bool)) : Array(Float32)
       ensure_open!
       rows = mask.size
-      unless rows.in?(MIN_ROWS..MAX_ROWS) && q.size == rows * HIDDEN &&
+      unless rows.in?(MIN_ROWS..@gqa_capacity) && q.size == rows * HIDDEN &&
              k.size == rows * KV_HIDDEN && v.size == k.size
         raise ArgumentError.new("Invalid Qwen3VL streamed GQA input shape")
       end
@@ -146,33 +175,43 @@ module ML::GGUF
         scale = 1.0_f32 / Math.sqrt(GQA_CHANNELS.to_f64).to_f32
         result = Array(Float32).new(q.size, 0.0_f32)
         unless normal_attention_inputs?(q) && normal_attention_inputs?(k) && normal_attention_inputs?(v)
-          head_rows.times { |row| repair_gqa_row(q, k, v, mask, result, row, scale) }
+          if long_gqa?
+            repair_started = Time.instant
+            Qwen3VLTextBlock.sdpa_f32_causal_gqa_long_fallback(q, k, v, mask, result)
+            @gqa_fallback_rows += head_rows
+            @gqa_repair_elapsed += Time.instant - repair_started
+          else
+            head_rows.times { |row| repair_gqa_row(q, k, v, mask, result, row, scale) }
+          end
           @gqa_elapsed += Time.instant - started
           return result
         end
         buffer = @gqa_buffer.not_nil!
+        layout = gqa_layout(rows)
+        k_offset = layout[:q_bytes]
+        v_offset = k_offset + layout[:kv_bytes]
         @gqa_contents.as(Float32*).copy_from(q.to_unsafe, q.size)
-        (@gqa_contents + GQA_K).as(Float32*).copy_from(k.to_unsafe, k.size)
-        (@gqa_contents + GQA_V).as(Float32*).copy_from(v.to_unsafe, v.size)
-        mask.each_with_index { |visible, index| @gqa_contents[GQA_MASK + index] = visible ? 1_u8 : 0_u8 }
-        output = (@gqa_contents + GQA_OUTPUT).as(Float32*)
-        fallback = @gqa_contents + GQA_FALLBACK
+        (@gqa_contents + k_offset).as(Float32*).copy_from(k.to_unsafe, k.size)
+        (@gqa_contents + v_offset).as(Float32*).copy_from(v.to_unsafe, v.size)
+        mask.each_with_index { |visible, index| @gqa_contents[layout[:mask] + index] = visible ? 1_u8 : 0_u8 }
+        output = (@gqa_contents + layout[:output]).as(Float32*)
+        fallback = @gqa_contents + layout[:fallback]
         head_rows.times { |index| fallback[index] = 0xff_u8 }
         q.size.times { |index| output.as(UInt32*)[index] = 0x7fc10000_u32 }
-        submit(->(encoder : ML::Metal::ComputeEncoder) do
-          encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen3vl_text_gqa", GQA_SOURCE))
-          q_bytes = q.size.to_i64 * sizeof(Float32)
-          k_bytes = k.size.to_i64 * sizeof(Float32)
-          encoder.set_buffer(buffer, 0, length: q_bytes)
-          encoder.set_buffer(buffer, 1, offset: GQA_K, length: k_bytes)
-          encoder.set_buffer(buffer, 2, offset: GQA_V, length: k_bytes)
-          encoder.set_buffer(buffer, 3, offset: GQA_MASK, length: rows.to_i64)
-          encoder.set_buffer(buffer, 4, ML::Metal::BufferAccess::Write, offset: GQA_OUTPUT, length: q_bytes)
-          encoder.set_value(scale, 5)
-          encoder.set_buffer(buffer, 6, ML::Metal::BufferAccess::Write, offset: GQA_FALLBACK, length: head_rows.to_i64)
-          encoder.dispatch_threadgroups({rows, GQA_HEADS, 1}, {GQA_CHANNELS, 1, 1})
-          nil
-        end)
+        if long_gqa?
+          submit_long_gqa(buffer, layout, rows, scale)
+        else
+          submit(->(encoder : ML::Metal::ComputeEncoder) do
+            encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen3vl_text_gqa", GQA_SOURCE))
+            encoder.set_buffer(buffer, 1, offset: k_offset, length: layout[:kv_bytes])
+            encoder.set_buffer(buffer, 0, length: layout[:q_bytes])
+            encoder.set_value(scale, 5)
+            bind_gqa_output(encoder, buffer, layout, rows)
+            encoder.dispatch_threadgroups({rows, GQA_HEADS, 1}, {GQA_CHANNELS, 1, 1})
+            nil
+          end)
+        end
+        long_repairs = 0
         head_rows.times do |row|
           case fallback[row]
           when 0
@@ -184,10 +223,20 @@ module ML::GGUF
               result[index] = value
             end
           when 1
-            repair_gqa_row(q, k, v, mask, result, row, scale)
+            if long_gqa?
+              long_repairs += 1
+            else
+              repair_gqa_row(q, k, v, mask, result, row, scale)
+            end
           else
             raise "Qwen3VL streamed GQA produced unwritten status at head row #{row}"
           end
+        end
+        if long_repairs > 0
+          repair_started = Time.instant
+          Qwen3VLTextBlock.sdpa_f32_causal_gqa_long_fallback(q, k, v, mask, result, Slice.new(fallback, head_rows))
+          @gqa_fallback_rows += long_repairs
+          @gqa_repair_elapsed += Time.instant - repair_started
         end
         @gqa_count += 1
         @gqa_elapsed += Time.instant - started
@@ -196,6 +245,79 @@ module ML::GGUF
         raise "Qwen3VL text Metal GQA requires Apple Silicon Metal"
       {% end %}
     end
+
+    {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+      private def bind_gqa_output(encoder : ML::Metal::ComputeEncoder, buffer : ML::MetalBuffer,
+                                  layout, rows : Int32) : Nil
+        encoder.set_buffer(buffer, 2, offset: layout[:q_bytes] + layout[:kv_bytes], length: layout[:kv_bytes])
+        encoder.set_buffer(buffer, 3, offset: layout[:mask], length: rows.to_i64)
+        encoder.set_buffer(buffer, 4, ML::Metal::BufferAccess::Write, offset: layout[:output], length: layout[:q_bytes])
+        encoder.set_buffer(buffer, 6, ML::Metal::BufferAccess::ReadWrite,
+          offset: layout[:fallback], length: rows.to_i64 * GQA_HEADS)
+      end
+
+      private def submit_long_gqa(buffer : ML::MetalBuffer, layout, rows : Int32, scale : Float32) : Nil
+        submit(->(encoder : ML::Metal::ComputeEncoder) do
+          encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen3vl_text_gqa_pack_keys", LONG_GQA_SOURCE))
+          encoder.set_buffer(buffer, 0, offset: layout[:q_bytes], length: layout[:kv_bytes])
+          encoder.set_buffer(buffer, 1, ML::Metal::BufferAccess::Write, offset: layout[:packed_k])
+          encoder.set_value(rows.to_u32, 2)
+          encoder.dispatch_threadgroups({KV_HIDDEN // 16, (rows + 15) // 16, 1}, {16, 16, 1})
+          nil
+        end, measure_gqa: true)
+
+        # Each command completes before the CPU patches midpoint cases in
+        # the shared score tile. The GPU then finishes the affected rows.
+        patches = (@gqa_contents + layout[:patches]).as(UInt32*)
+        scores = (@gqa_contents + layout[:scores]).as(Float32*)
+        first = 0
+        while first < rows
+          groups = Math.min(LONG_QUERY_GROUPS, rows - first)
+          grid = {groups, GQA_HEADS, 1}
+          threads = {GQA_CHANNELS, 1, 1}
+          patches[0] = 0_u32
+          submit(->(encoder : ML::Metal::ComputeEncoder) do
+            encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen3vl_text_gqa_long", LONG_GQA_SOURCE))
+            encoder.set_buffer(buffer, 0, length: layout[:q_bytes])
+            encoder.set_buffer(buffer, 1, offset: layout[:packed_k], length: layout[:kv_bytes])
+            encoder.set_value(scale, 5)
+            bind_gqa_output(encoder, buffer, layout, rows)
+            encoder.set_buffer(buffer, 7, ML::Metal::BufferAccess::ReadWrite, offset: layout[:scores])
+            encoder.set_value(rows.to_u32, 8)
+            encoder.set_value(first.to_u32, 9)
+            encoder.set_buffer(buffer, 10, ML::Metal::BufferAccess::ReadWrite, offset: layout[:patches])
+            encoder.dispatch_threadgroups(grid, threads)
+            nil
+          end, measure_gqa: true)
+
+          count = Math.min(patches[0], LONG_EXP_PATCH_CAPACITY.to_u32).to_i32
+          if count > 0
+            repair_started = Time.instant
+            limit = groups.to_u32 * GQA_HEADS * rows
+            count.times do |index|
+              entry = patches + 1 + 2 * index
+              shifted = entry[1].unsafe_as(Float32)
+              unless entry[0] < limit && shifted.in?(-32.0_f32..0.0_f32)
+                raise "Invalid Qwen3VL Metal GQA exp patch at tile #{first} entry #{index}"
+              end
+              scores[entry[0]] = Math.exp(shifted.to_f64).to_f32
+            end
+            @gqa_exp_patches += count
+            @gqa_repair_elapsed += Time.instant - repair_started
+            submit(->(encoder : ML::Metal::ComputeEncoder) do
+              encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen3vl_text_gqa_finish", LONG_GQA_SOURCE))
+              bind_gqa_output(encoder, buffer, layout, rows)
+              encoder.set_buffer(buffer, 7, ML::Metal::BufferAccess::ReadWrite, offset: layout[:scores])
+              encoder.set_value(rows.to_u32, 8)
+              encoder.set_value(first.to_u32, 9)
+              encoder.dispatch_threadgroups(grid, threads)
+              nil
+            end, measure_gqa: true)
+          end
+          first += groups
+        end
+      end
+    {% end %}
 
     private def normal_attention_inputs?(values : Array(Float32)) : Bool
       # The M2 Max path only needs normal FP32 arithmetic. The input bounds
@@ -362,7 +484,7 @@ module ML::GGUF
         end
       end
 
-      private def submit(encode : Proc(ML::Metal::ComputeEncoder, Nil)) : Nil
+      private def submit(encode : Proc(ML::Metal::ComputeEncoder, Nil), *, measure_gqa : Bool = false) : Nil
         # Command and encoder temporaries can hold Metal buffers after
         # synchronous completion. Drain them before reusing the buffers.
         with_projection_pool(-> do
@@ -374,7 +496,14 @@ module ML::GGUF
             ensure
               encoder.end_encoding
             end
-            command.commit_and_wait
+            if measure_gqa
+              command.commit
+              if elapsed = command.wait_gpu_elapsed_seconds?
+                @gqa_gpu_elapsed += elapsed.seconds
+              end
+            else
+              command.commit_and_wait
+            end
           ensure
             command.discard unless command.committed?
           end
