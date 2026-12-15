@@ -41602,3 +41602,30 @@ Refresh after source/toolchain/device/model/workload changes.
   to the GPU or driver, weights, mask proof, kernel arithmetic, or
   geometry. Repeat timings in a matched session before generalizing
   throughput outside this panel.
+
+## Ideogram 4.6 ordered attention at 1024 × 1024 (2026-12-15)
+
+- Native M2 Max text-to-image generation with 4,097–4,608 joint tokens
+  accepts `IDEOGRAM46_ATTENTION_LONG_ORDERED=1`. The kernel shares
+  16 KiB of staged K/V across 16 queries and retains eight ordered FP32
+  dot-product partials and ascending eight-key tiles. Set the flag to
+  `0` to select the generic dense kernel. Both routes bound a 1024
+  denoise command to two layers.
+- The 1024 native CLI uses a size-aware VAE with bounded global score
+  scratch. It retains the 512 decode route, which reproduced the
+  existing binary's PNG from the same saved latent.
+- In the two-layer real NF4 control, median GPU command time fell from
+  3.349 s to 1.490 s. The pipeline trace observed the generic and new
+  kernels. Real block activations matched byte for byte and a one-bit
+  perturbation failed the equality check.
+- The matched native NF4 panel ran the same four prompts at 1024 × 1024
+  and 12 steps. Mean denoise time was 826.70 → 361.98 s. Mean wall time
+  including shared conditioning and the separate VAE process was
+  852.19 → 386.28 s. Peak physical footprint was 19.677 → 19.658 GiB,
+  set by the VAE. All four final FP32 latents and all four PNG files
+  matched byte for byte.
+- Evidence is in `generation-quality/ideogram-ordered-attention-1024/`
+  under `REPORT.md`, `timings.csv`, `micro/two-layer-run.log`, and
+  `replay/runs/full/comparison.json`. Refresh route and byte checks
+  after changes to GPU or driver, weights, tile arithmetic, or
+  geometry. Repeat paired timing before extending the performance claim.

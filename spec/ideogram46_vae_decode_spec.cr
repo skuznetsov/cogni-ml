@@ -286,4 +286,74 @@ end
       end
     end
   end
+  describe "Ideogram VAE global-score attention" do
+    it "matches full-key tiled attention across query batches" do
+      lease = ML::Metal::ProcessLease.acquire
+      scratch = nil.as(ML::MetalBuffer?)
+      begin
+        sequence = 32
+        channels = 64
+        tensors = Array(ML::Tensor).new(3) do |kind|
+          values = Array(Float32).new(sequence * channels) do |index|
+            (((index * (kind + 3)) % 97) - 48).to_f32 / 64_f32
+          end
+          ML::Tensor.from_array(values, ML::Shape.new(1, sequence, channels)).to_gpu
+        end
+        expected = ML::Tensor.new(1, sequence, channels, device: ML::Tensor::Device::GPU)
+        actual = ML::Tensor.new(1, sequence, channels, device: ML::Tensor::Device::GPU)
+        scale = 1_f32 / Math.sqrt(channels.to_f32)
+        ML::NN::GPUOps.fused_attention_tiled(tensors[0], tensors[1], tensors[2], expected, scale)
+        scratch = ML::MetalBuffer.new((16 * sequence * sizeof(Float32)).to_i64)
+        source = {{ read_file("#{__DIR__}/../src/ml/metal/kernels/ideogram46/vae_decode.metal") }}
+        pipeline = ML::Metal::PipelineCache.get_or_compile("ideogram46_vae_attention_global_scores", source)
+        [0, 16].each do |first|
+          ML::Metal::Dispatch.execute(pipeline) do |encoder|
+            encoder.set_buffer(tensors[0].buffer.not_nil!, 0)
+            encoder.set_buffer(tensors[1].buffer.not_nil!, 1)
+            encoder.set_buffer(tensors[2].buffer.not_nil!, 2)
+            encoder.set_buffer(actual.buffer.not_nil!, 3, ML::Metal::BufferAccess::Write)
+            encoder.set_buffer(scratch.not_nil!, 4, ML::Metal::BufferAccess::ReadWrite)
+            encoder.set_value(sequence.to_u32, 5)
+            encoder.set_value(channels.to_u32, 6)
+            encoder.set_value(scale, 7)
+            encoder.set_value(first.to_u32, 8)
+            encoder.set_threadgroup_memory(256 * sizeof(Float32), 0)
+            encoder.dispatch_threadgroups({16, 1, 1}, {256, 1, 1})
+          end
+        end
+        expected.to_cpu!
+        actual.to_cpu!
+        actual.cpu_data.not_nil!.each_with_index do |value, index|
+          value.should be_close(expected.cpu_data.not_nil![index], 1e-5_f32)
+        end
+      ensure
+        scratch.try(&.release)
+        lease.close
+      end
+    end
+  end
 {% end %}
+
+describe ML::Ideogram46::Metal::VaeDecode::Geometry do
+  it "converts image dimensions to the token grid and bounds allocations" do
+    geometry = ML::Ideogram46::Metal::VaeDecode::Geometry
+    geometry.grid_for_size(512, 512).should eq({32, 32})
+    geometry.grid_for_size(1024, 1024).should eq({64, 64})
+    geometry.grid_for_size(768, 512).should eq({32, 48})
+    expect_raises(ArgumentError) { geometry.grid_for_size(1023, 1024) }
+    expect_raises(ArgumentError) { geometry.grid_for_size(1040, 1024) }
+    expect_raises(ArgumentError) { geometry.grid_for_size(0, 512) }
+  end
+
+  it "unpacks rectangular grids using the supplied row stride" do
+    latent = Array(Float32).new(2 * 3 * 128, 0_f32)
+    latent[4 * 128] = 1_f32
+    unpacked = ML::Ideogram46::Metal::VaeDecode::Latent.unpack(latent, 2, 3)
+    # Token (1,1) begins at latent pixel (2,2) in a six-pixel-wide image.
+    unpacked[(2 * 6 + 2) * 32].should eq(ML::Ideogram46::Metal::VaeDecode::Latent.bf16(1.63933691_f32 + 0.01984364_f32))
+    unpacked.size.should eq(4 * 6 * 32)
+    expect_raises(ArgumentError) do
+      ML::Ideogram46::Metal::VaeDecode::Latent.unpack(latent, 3, 3)
+    end
+  end
+end

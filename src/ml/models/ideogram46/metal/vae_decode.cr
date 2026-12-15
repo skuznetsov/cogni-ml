@@ -108,6 +108,30 @@ module ML::Ideogram46::Metal::VaeDecode
     end
   end
 
+  module Geometry
+    extend self
+
+    # Bound decoder allocations and attention scratch to the supported 1024² workload.
+    MAX_TOKENS       = 4096
+    PIXELS_PER_TOKEN = PATCH_SIZE * 8
+
+    def validate_grid!(height : Int32, width : Int32) : Nil
+      unless height > 0 && width > 0 && height.to_i64 * width <= MAX_TOKENS
+        raise ArgumentError.new("Ideogram VAE token grid must be positive and contain at most #{MAX_TOKENS} tokens")
+      end
+    end
+
+    def grid_for_size(width : Int32, height : Int32) : {Int32, Int32}
+      unless width > 0 && height > 0 && width % PIXELS_PER_TOKEN == 0 && height % PIXELS_PER_TOKEN == 0
+        raise ArgumentError.new("Ideogram VAE image dimensions must be positive multiples of #{PIXELS_PER_TOKEN}")
+      end
+      grid_height = height // PIXELS_PER_TOKEN
+      grid_width = width // PIXELS_PER_TOKEN
+      validate_grid!(grid_height, grid_width)
+      {grid_height, grid_width}
+    end
+  end
+
   module Latent
     extend self
 
@@ -143,8 +167,10 @@ module ML::Ideogram46::Metal::VaeDecode
     # Undo the official patch-major token packing and per-feature latent norm.
     # Output is NHWC to match the repository's Metal convolution kernels.
     def unpack(values : Array(Float32), grid_height : Int32 = TOKEN_GRID, grid_width : Int32 = TOKEN_GRID) : Array(Float32)
-      unless grid_height == TOKEN_GRID && grid_width == TOKEN_GRID && values.size == LATENT_SIZE
-        raise ArgumentError.new("Ideogram 4.6 VAE expects token-major [1024,128] latents")
+      Geometry.validate_grid!(grid_height, grid_width)
+      tokens = grid_height * grid_width
+      unless values.size == tokens * LATENT_FEATURES
+        raise ArgumentError.new("Ideogram 4.6 VAE expects token-major [#{tokens},#{LATENT_FEATURES}] latents")
       end
 
       height = grid_height * PATCH_SIZE
@@ -409,6 +435,41 @@ module ML::Ideogram46::Metal::VaeDecode
         output
       end
 
+      # The existing tiled attention uses one threadgroup score per key. Larger
+      # grids exceed Metal's threadgroup memory limit, so bound global scratch
+      # by processing a fixed number of queries per command.
+      def attention(query : ML::Tensor, key : ML::Tensor, value : ML::Tensor, output : ML::Tensor, scale : Float32) : Nil
+        sequence, channels = query.shape[1], query.shape[2]
+        if sequence <= 4096
+          ML::NN::GPUOps.fused_attention_tiled(query, key, value, output, scale)
+          return
+        end
+
+        queries_per_command = 64
+        scratch = ML::MetalBuffer.new(queries_per_command * sequence * sizeof(Float32))
+        begin
+          pipeline = get_pipeline("ideogram46_vae_attention_global_scores")
+          (0...sequence).step(queries_per_command) do |first|
+            count = Math.min(queries_per_command, sequence - first)
+            ML::Metal::Dispatch.execute(pipeline) do |encoder|
+              encoder.set_buffer(query.buffer.not_nil!, 0)
+              encoder.set_buffer(key.buffer.not_nil!, 1)
+              encoder.set_buffer(value.buffer.not_nil!, 2)
+              encoder.set_buffer(output.buffer.not_nil!, 3, ML::Metal::BufferAccess::Write)
+              encoder.set_buffer(scratch, 4, ML::Metal::BufferAccess::ReadWrite)
+              encoder.set_value(sequence.to_u32, 5)
+              encoder.set_value(channels.to_u32, 6)
+              encoder.set_value(scale, 7)
+              encoder.set_value(first.to_u32, 8)
+              encoder.set_threadgroup_memory(THREADS * sizeof(Float32), 0)
+              encoder.dispatch_threadgroups({count, 1, 1}, {THREADS, 1, 1})
+            end
+          end
+        ensure
+          scratch.release
+        end
+      end
+
       def unpack_latent(input : ML::MetalBuffer, output : ML::Tensor) : Nil
         expected_bytes = LATENT_SIZE.to_i64 * sizeof(Float32)
         unless input.valid? && input.size == expected_bytes
@@ -486,6 +547,10 @@ module ML::Ideogram46::Metal::VaeDecode
         output_height = (height + 2 * padding - @kernel_height) // stride + 1
         output_width = (width + 2 * padding - @kernel_width) // stride + 1
         output = ML::Tensor.new(1, output_height, output_width, @output_channels, device: ML::Tensor::Device::GPU)
+        if rows_per_command
+          macs_per_row = output_width.to_i64 * @input_channels * @output_channels * @kernel_height * @kernel_width
+          rows_per_command = Math.min(rows_per_command.to_i64, Math.max(1_i64, 4_000_000_000_i64 // macs_per_row)).to_i32
+        end
         ML::NN::GPUOps.conv2d_forward(input, @weight, @bias, output,
           stride: stride, padding: padding, rows_per_command: rows_per_command,
           channel_contiguous: @channel_contiguous)
@@ -570,24 +635,24 @@ module ML::Ideogram46::Metal::VaeDecode
         end
       end
 
-      def forward(input : ML::Tensor) : ML::Tensor
+      def forward(input : ML::Tensor, *, rows_per_command : Int32? = nil) : ML::Tensor
         raise ArgumentError.new("Invalid Ideogram VAE attention input") unless input.shape[3] == @channels
         height = input.shape[1]
         width = input.shape[2]
         sequence = height * width
         normalized = @norm.forward(input)
-        query = @query.forward(normalized).reshape(1, sequence, @channels)
-        key = @key.forward(normalized).reshape(1, sequence, @channels)
-        value = @value.forward(normalized).reshape(1, sequence, @channels)
+        query = @query.forward(normalized, rows_per_command: rows_per_command).reshape(1, sequence, @channels)
+        key = @key.forward(normalized, rows_per_command: rows_per_command).reshape(1, sequence, @channels)
+        value = @value.forward(normalized, rows_per_command: rows_per_command).reshape(1, sequence, @channels)
         attended = ML::Tensor.new(1, sequence, @channels, device: ML::Tensor::Device::GPU)
-        ML::NN::GPUOps.fused_attention_tiled(query, key, value, attended, (1.0_f32 / Math.sqrt(@channels.to_f32)).to_f32)
+        Kernels.attention(query, key, value, attended, (1.0_f32 / Math.sqrt(@channels.to_f32)).to_f32)
         Kernels.round_bf16(attended)
-        projected = @projection.forward(attended.reshape(1, height, width, @channels))
+        projected = @projection.forward(attended.reshape(1, height, width, @channels), rows_per_command: rows_per_command)
         Kernels.add_residual(input, projected)
       end
     end
 
-    # Native Flux2-style VAE decoder for a single 512x512 text-to-image latent.
+    # Native Flux2-style VAE decoder for a single text-to-image latent.
     # It loads only decoder tensors from the official BF16 safetensors snapshot.
     class Decoder
       @post_quant : ConvLayer
@@ -640,10 +705,12 @@ module ML::Ideogram46::Metal::VaeDecode
         end
       end
 
-      def decode_rgb_f32(token_major_latents : Array(Float32)) : Array(Float32)
-        unpacked = Latent.unpack(token_major_latents)
-        activation = ML::Tensor.from_array(unpacked, ML::Shape.new(1, TOKEN_GRID * PATCH_SIZE, TOKEN_GRID * PATCH_SIZE, LATENT_CHANNELS)).to_gpu
-        decode_activation(activation)
+      def decode_rgb_f32(token_major_latents : Array(Float32), grid_height : Int32 = TOKEN_GRID, grid_width : Int32 = TOKEN_GRID) : Array(Float32)
+        unpacked = Latent.unpack(token_major_latents, grid_height, grid_width)
+        height = grid_height * PATCH_SIZE
+        width = grid_width * PATCH_SIZE
+        activation = ML::Tensor.from_array(unpacked, ML::Shape.new(1, height, width, LATENT_CHANNELS)).to_gpu
+        decode_activation(activation, height, width)
       end
 
       def decode_rgb_f32(token_major_latents : ML::MetalBuffer) : Array(Float32)
@@ -654,38 +721,41 @@ module ML::Ideogram46::Metal::VaeDecode
         started = Time.instant
         activation = Latent.unpack_gpu(token_major_latents)
         on_input.call((Time.instant - started).total_seconds)
-        decode_activation(activation)
+        decode_activation(activation, TOKEN_GRID * PATCH_SIZE, TOKEN_GRID * PATCH_SIZE)
       end
 
-      private def decode_activation(activation : ML::Tensor) : Array(Float32)
-        activation = @post_quant.forward(activation)
-        activation = @conv_in.forward(activation)
-        activation = @mid_first.forward(activation)
-        activation = @mid_attention.forward(activation)
-        activation = @mid_second.forward(activation)
-        assert_shape!(activation, 64, 64, 512, "middle block")
+      private def decode_activation(activation : ML::Tensor, latent_height : Int32, latent_width : Int32) : Array(Float32)
+        # Keep individual large convolutions below the command watchdog budget.
+        rows = latent_height > TOKEN_GRID * PATCH_SIZE || latent_width > TOKEN_GRID * PATCH_SIZE ? 16 : nil
+        activation = @post_quant.forward(activation, rows_per_command: rows)
+        activation = @conv_in.forward(activation, rows_per_command: rows)
+        activation = @mid_first.forward(activation, rows_per_command: rows)
+        activation = @mid_attention.forward(activation, rows_per_command: rows)
+        activation = @mid_second.forward(activation, rows_per_command: rows)
+        assert_shape!(activation, latent_height, latent_width, 512, "middle block")
 
         expected_channels = {128, 256, 512, 512}
         3.downto(0) do |level|
           @up_blocks[level].each do |block|
-            activation = block.forward(activation)
+            activation = block.forward(activation, rows_per_command: rows)
           end
-          expected_height = 64 << (3 - level)
-          assert_shape!(activation, expected_height, expected_height, expected_channels[level], "up block #{3 - level}")
+          expected_height = latent_height << (3 - level)
+          expected_width = latent_width << (3 - level)
+          assert_shape!(activation, expected_height, expected_width, expected_channels[level], "up block #{3 - level}")
           if level > 0
             height = activation.shape[1]
             width = activation.shape[2]
             channels = activation.shape[3]
             upsampled = ML::Tensor.new(1, height * 2, width * 2, channels, device: ML::Tensor::Device::GPU)
             ML::NN::GPUOps.upsample_nearest_2x(activation, upsampled)
-            activation = @up_convolutions[level].forward(upsampled)
+            activation = @up_convolutions[level].forward(upsampled, rows_per_command: rows)
           end
         end
 
         activation = @norm_out.forward(activation)
         Kernels.silu(activation)
-        activation = @conv_out.forward(activation)
-        assert_shape!(activation, OUTPUT_HEIGHT, OUTPUT_WIDTH, OUTPUT_CHANNELS, "output")
+        activation = @conv_out.forward(activation, rows_per_command: rows)
+        assert_shape!(activation, latent_height * 8, latent_width * 8, OUTPUT_CHANNELS, "output")
         activation.to_cpu!
         activation.cpu_data.not_nil!.dup
       end

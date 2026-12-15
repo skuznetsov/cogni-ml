@@ -15,6 +15,7 @@
       ADALN_DIM =   512
 
       private QUERY_TILED_ATTENTION_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/ideogram46/attention_query_tiled.metal") }}
+      private ORDERED_LONG_ATTENTION_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/ideogram46/attention_querypair16.metal") }}
 
       private alias DType = ML::GGUF::SafeTensorDType
       private alias Checkpoint = ML::Video::CheckpointFile
@@ -27,6 +28,7 @@
       class Workspace
         getter tokens : Int32
         getter? query_tiled_attention : Bool
+        getter? ordered_long_attention : Bool
         getter? fused_gate_up : Bool
         getter modulation : ML::MetalBuffer
         getter qkv : ML::MetalBuffer
@@ -40,13 +42,16 @@
         getter activated : ML::MetalBuffer
         @buffers = [] of ML::MetalBuffer
 
-        def initialize(@tokens : Int32)
+        def initialize(@tokens : Int32, *, long_text_to_image : Bool = false)
           unless tokens > 0 && tokens <= Int32::MAX // (3 * HIDDEN)
             raise ArgumentError.new("Invalid Ideogram block token count")
           end
           @query_tiled_attention = (1024..1536).includes?(tokens) &&
                                    ENV["IDEOGRAM46_ATTENTION_QUERY_TILE"]? == "1" &&
                                    ML::Metal::Device.instance.name == "Apple M2 Max"
+          @ordered_long_attention = long_text_to_image && (4097..4608).includes?(tokens) &&
+                                    ENV["IDEOGRAM46_ATTENTION_LONG_ORDERED"]? == "1" &&
+                                    ML::Metal::Device.instance.name == "Apple M2 Max"
           @fused_gate_up = (1089..1152).includes?(tokens) &&
                            ENV["IDEOGRAM46_NF4_FUSED_GATE_UP"]? != "0" &&
                            ENV["IDEOGRAM46_NF4_CONTIGUOUS_FRAGMENTS"]? == "1" &&
@@ -151,7 +156,7 @@
         # A single unpadded sample has one segment ID, so all keys are visible.
         if tiled_attention
           ops.attention_tiled(encoder, work.q, work.k, work.v, work.temporary, tokens, tokens, HEADS, HEAD_DIM)
-        elsif work.query_tiled_attention?
+        elsif work.ordered_long_attention? || work.query_tiled_attention?
           encode_query_tiled_attention(encoder, work)
         else
           ops.attention(encoder, work.q, work.k, work.v, work.temporary, tokens, tokens, HEADS, HEAD_DIM)
@@ -188,14 +193,15 @@
       end
 
       private def encode_query_tiled_attention(encoder : ML::Metal::ComputeEncoder, work : Workspace) : Nil
-        query8 = ENV["IDEOGRAM46_ATTENTION_QUERY8"]? == "1"
-        rows_per_group = query8 ? 8 : 4
-        kernel = if query8
-                   ML::Metal::PipelineCache.get_or_compile("ideogram46_attention_query_tiled_query8_f32",
-                     "#define IDEOGRAM_ATTENTION_QUERY8 1\n" + QUERY_TILED_ATTENTION_SOURCE)
-                 else
-                   ML::Metal::PipelineCache.get_or_compile("ideogram46_attention_query_tiled_f32", QUERY_TILED_ATTENTION_SOURCE)
-                 end
+        name, source, rows_per_group = if work.ordered_long_attention?
+                                         {"ideogram46_attention_querypair16_f32", ORDERED_LONG_ATTENTION_SOURCE, 16}
+                                       elsif ENV["IDEOGRAM46_ATTENTION_QUERY8"]? == "1"
+                                         {"ideogram46_attention_query_tiled_query8_f32",
+                                          "#define IDEOGRAM_ATTENTION_QUERY8 1\n" + QUERY_TILED_ATTENTION_SOURCE, 8}
+                                       else
+                                         {"ideogram46_attention_query_tiled_f32", QUERY_TILED_ATTENTION_SOURCE, 4}
+                                       end
+        kernel = ML::Metal::PipelineCache.get_or_compile(name, source)
         tokens = work.tokens
         encoder.set_pipeline(kernel)
         encoder.set_buffer(work.q, 0).set_buffer(work.k, 1).set_buffer(work.v, 2)
@@ -204,7 +210,7 @@
         encoder.set_value(HEADS.to_u32, 6).set_value(HEAD_DIM.to_u32, 7)
         encoder.set_value(1.0_f32 / Math.sqrt(HEAD_DIM.to_f32), 8)
         groups = ((tokens + rows_per_group - 1) // rows_per_group) * HEADS
-        encoder.dispatch_threadgroups({groups, 1, 1}, {rows_per_group * 32, 1, 1})
+        encoder.dispatch_threadgroups({groups, 1, 1}, {Math.min(rows_per_group, 8) * 32, 1, 1})
       end
 
       private def self.load_bf16(shard : Checkpoint, name : String, shape : Array(Int64)) : ML::MetalBuffer

@@ -16,6 +16,7 @@
       private EULER_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/ideogram46/euler.metal") }}
       private CLEAN_ESTIMATE_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/ideogram46/clean_estimate.metal") }}
       private COMMAND_LAYERS = 8
+      private LONG_COMMAND_LAYERS = 2
 
       private alias View = DenoiserBoundary::F32View
       private alias Checkpoint = ML::Video::CheckpointFile
@@ -201,7 +202,11 @@
           adaln = allocate(TextToImageBlock::ADALN_DIM.to_i64, buffers)
           hidden_a = allocate(tokens.to_i64 * TextToImageBlock::HIDDEN, buffers)
           hidden_b = allocate(tokens.to_i64 * TextToImageBlock::HIDDEN, buffers)
-          block_work = TextToImageBlock::Workspace.new(tokens)
+          long_square = width == 1024 && height == 1024
+          block_work = TextToImageBlock::Workspace.new(tokens,
+            long_text_to_image: long_square && reference_tokens == 0)
+          # Bound command duration on both attention paths at this resolution.
+          command_layers = long_square ? LONG_COMMAND_LAYERS : COMMAND_LAYERS
           boundary_work = DenoiserBoundary::Workspace.new(text_tokens, image_tokens, reference_tokens)
           schedule = FlowMatch.schedule(height, width)
           unless start_step >= 0 && start_step < schedule.step_count &&
@@ -216,7 +221,7 @@
             started = Time.instant
             first = 0
             while first < @layers.size
-              limit = Math.min(first + COMMAND_LAYERS, @layers.size)
+              limit = Math.min(first + command_layers, @layers.size)
               command_batch do |encoder|
                 if first == 0
                   @boundary.encode_input(encoder, View.new(text), View.new(latent), timestep,

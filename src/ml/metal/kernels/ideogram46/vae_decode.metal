@@ -186,3 +186,89 @@ kernel void ideogram46_vae_pad_bottom_right(
         ? input[(y * width + x) * channels + index % channels]
         : 0.0f;
 }
+
+// Full-key attention with bounded device scratch for grids exceeding threadgroup memory.
+kernel void ideogram46_vae_attention_global_scores(
+    device const float* Q [[buffer(0)]],
+    device const float* K [[buffer(1)]],
+    device const float* V [[buffer(2)]],
+    device float* output [[buffer(3)]],
+    device float* scores [[buffer(4)]],
+    constant uint& seq_len [[buffer(5)]],
+    constant uint& head_dim [[buffer(6)]],
+    constant float& scale [[buffer(7)]],
+    constant uint& first_query [[buffer(8)]],
+    threadgroup float* shared_v [[threadgroup(0)]],
+    uint bh_i [[threadgroup_position_in_grid]],  // batch_head * seq_len + query_i
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    uint bh = 0;
+    uint i = first_query + bh_i;
+    device float* shared_scores = scores + bh_i * seq_len;
+
+    uint Q_offset = bh * seq_len * head_dim;
+    uint K_offset = bh * seq_len * head_dim;
+    uint V_offset = bh * seq_len * head_dim;
+
+    // Step 1: Compute attention scores (parallelized over key positions)
+    float local_max = -INFINITY;
+    for (uint j = tid; j < seq_len; j += tg_size) {
+        float score = 0.0f;
+        for (uint k = 0; k < head_dim; k++) {
+            score += Q[Q_offset + i * head_dim + k] * K[K_offset + j * head_dim + k];
+        }
+        score *= scale;
+        shared_scores[j] = score;
+        local_max = max(local_max, score);
+    }
+
+    // Reduce to find global max
+    shared_v[tid] = local_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+
+    for (uint stride = tg_size / 2; stride > 0; stride /= 2) {
+        if (tid < stride && tid + stride < tg_size) {
+            shared_v[tid] = max(shared_v[tid], shared_v[tid + stride]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    }
+    float max_score = shared_v[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+
+    // Step 2: Compute softmax (exp and sum)
+    float local_sum = 0.0f;
+    for (uint j = tid; j < seq_len; j += tg_size) {
+        float attn = exp(shared_scores[j] - max_score);
+        shared_scores[j] = attn;  // Store attention weights
+        local_sum += attn;
+    }
+
+    // Reduce sum
+    shared_v[tid] = local_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+
+    for (uint stride = tg_size / 2; stride > 0; stride /= 2) {
+        if (tid < stride && tid + stride < tg_size) {
+            shared_v[tid] += shared_v[tid + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    }
+    float sum_exp = shared_v[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+
+    // Normalize attention weights
+    for (uint j = tid; j < seq_len; j += tg_size) {
+        shared_scores[j] /= sum_exp;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+
+    // Step 3: Compute output = attention @ V (parallelized over head_dim)
+    for (uint d = tid; d < head_dim; d += tg_size) {
+        float out_val = 0.0f;
+        for (uint j = 0; j < seq_len; j++) {
+            out_val += shared_scores[j] * V[V_offset + j * head_dim + d];
+        }
+        output[bh * seq_len * head_dim + i * head_dim + d] = out_val;
+    }
+}

@@ -3,7 +3,7 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: $0 BF16_MODEL PACKED_MODEL OUTPUT_DIR 512 512 SEED PROMPT [12]"
+  echo "Usage: $0 BF16_MODEL PACKED_MODEL OUTPUT_DIR WIDTH HEIGHT SEED PROMPT [12]"
   echo "       $0 --edit --mask MASK.png [--edit-reference-image DONOR_1.png [--edit-reference-image DONOR_2.png]] [--context-window auto|X,Y,512,512] BF16_MODEL PACKED_MODEL SOURCE.png OUTPUT_DIR SEED INSTRUCTION [12]"
 }
 if [[ $# == 1 && $1 == --help ]]; then
@@ -108,8 +108,8 @@ else
   prompt=$7
   steps=${8:-12}
 fi
-if [[ $width != 512 || $height != 512 || $steps != 12 ]]; then
-  echo "Native Ideogram supports 512x512 output with its fixed 12-step schedule." >&2
+if [[ $steps != 12 || ( $width:$height != 512:512 && $width:$height != 1024:1024 ) ]]; then
+  echo "Native Ideogram supports 512x512 or 1024x1024 output with its fixed 12-step schedule." >&2
   exit 2
 fi
 if [[ ! -d $bf16_model || ! -d $packed_model ]]; then
@@ -131,6 +131,9 @@ done
 
 prepare_args=("$bf16_model" "$output/conditioning" "$width" "$height" "$seed" "$prompt")
 decode_args=("$bf16_model" "$output/latents/latent.f32" "$output/image.png")
+if [[ $width == 1024 ]]; then
+  decode_args+=(--size "$width" "$height")
+fi
 if [[ -n $mask ]]; then
   prepare_args+=(--edit "$source_image" "$mask" "$window")
   if (( reference_count > 0 )); then
