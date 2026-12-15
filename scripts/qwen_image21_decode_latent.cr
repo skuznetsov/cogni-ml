@@ -1,6 +1,7 @@
 #!/usr/bin/env crystal
 
 require "../src/ml/core/png"
+require "../src/ml/metal/autorelease_pool"
 require "../src/ml/metal/process_lease"
 require "../src/ml/models/qwen_image21/edit_mask"
 require "../src/ml/models/qwen_image21/metal/vae_decode"
@@ -8,32 +9,6 @@ require "../src/ml/models/qwen_image21/vae_worker_protocol"
 
 alias QwenVae = ML::QwenImage21::Metal::VaeDecode
 alias VaeProtocol = ML::QwenImage21::VaeWorkerProtocol
-
-{% if flag?(:darwin) && !flag?(:cpu_only) %}
-  lib VaeWorkerMetalFFI
-    fun with_autorelease_pool = gs_metal_with_autorelease_pool(callback : Void* ->, context : Void*) : Void
-  end
-{% end %}
-
-# The callback stays on this worker's thread and returns before the pool drains.
-# Capture Crystal exceptions inside it and re-raise them on the Crystal side.
-def with_worker_autorelease_pool(operation : Proc(Nil)) : Nil
-  {% if flag?(:darwin) && !flag?(:cpu_only) %}
-    failure = nil.as(Exception?)
-    callback = -> do
-      begin
-        operation.call
-      rescue ex
-        failure = ex
-      end
-      nil
-    end
-    VaeWorkerMetalFFI.with_autorelease_pool(->(context : Void*) { Box(Proc(Nil)).unbox(context).call }, Box.box(callback))
-    failure.try { |error| raise error }
-  {% else %}
-    operation.call
-  {% end %}
-end
 
 class NativeVaeSession
   @decoder : QwenVae::Decoder?
@@ -95,10 +70,10 @@ def run_worker(model_dir : String) : Nil
     begin
       timing = VaeProtocol::Timing.new(0.0, 0.0, 0.0)
       cleanup_started = Time.instant
-      with_worker_autorelease_pool(-> do
+      ML::Metal::AutoreleasePool.with_pool do
         timing = session.decode(request)
         cleanup_started = Time.instant
-      end)
+      end
       # Release unreachable activation buffers before the next model takes the lease.
       GC.collect
       cleanup_ms = (Time.instant - cleanup_started).total_milliseconds
@@ -116,7 +91,9 @@ end
 
 begin
   if ARGV.size == 2 && ARGV[0] == "--worker"
-    run_worker(ARGV[1])
+    ML::Metal::AutoreleasePool.on_isolated_thread("qwen-image21-vae") do
+      run_worker(ARGV[1])
+    end
   else
     masked = ARGV.size == 5 && ARGV[3] == "--edit-mask"
     unless masked || (ARGV.size.in?(3..4) && ARGV[3]? != "--edit-mask")

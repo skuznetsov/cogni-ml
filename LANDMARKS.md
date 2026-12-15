@@ -41754,3 +41754,32 @@ Refresh after source/toolchain/device/model/workload changes.
   geometry, device, or VAE residency path.
 - Evidence is in `generation-quality/studio-wide-vae-1024-uM1cxY/`
   under `REPORT.md`, `timings.csv`, and `verification.json`.
+
+## Qwen Image resident Metal pool and VAE tile at 1024 square (2026-12-15)
+
+- The file-backed Qwen VAE worker reproduced the post-PNG crash without
+  denoise. LLDB observed entry to the Objective-C autorelease pool on the
+  main thread and exit on Crystal's `DEFAULT-0` thread. The fault was in
+  `AutoreleasePoolPage::releaseUntil`.
+- The Qwen generation and VAE worker loops each use an isolated Crystal
+  execution context. Metal pool callbacks stay on that context's system
+  thread across I/O suspensions. The fixed file-backed VAE worker reused
+  its decoder on its second saved-latent request and exited cleanly.
+  Both PNGs matched the pinned Studio outputs.
+- The 1024-square, 12-step Studio HTTP ABBA panel ran two requests in each
+  of four fresh blocks on M2 Max. All eight requests completed via direct
+  resident GPU handoff with no Studio fallback. Each warm request reused
+  the same worker PIDs and hit the VAE cache. All four A/B pairs matched
+  conditioning, FP32 latents and served PNGs byte for byte. Both arms also
+  matched the corresponding prior Studio latents and PNGs.
+- Mean VAE decode was 26.96 → 19.57 s. Mean Studio request through PNG
+  fetch was 375.83 → 366.93 s. The largest sampled combined physical
+  footprint of Studio and its generation and conditioning workers was
+  27.51 → 27.47 GiB. The Metal buffer high-water mark matched within each
+  pair. The independent memory tally includes samples where transient
+  guard helpers exited between enumeration and footprint collection.
+- Evidence is in `generation-quality/studio-resident-ab-6gChNM/` under
+  `REPORT.md`, `runs/independent-verification.json`, and
+  `runs/peak-memory.csv`. Repeat the single-worker replay and HTTP panel
+  when thread scheduling, the runtime, device, checkpoint, or tile
+  eligibility changes.

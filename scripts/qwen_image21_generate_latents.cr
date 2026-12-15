@@ -13,33 +13,8 @@ require "../src/ml/models/qwen_image21/metal/flow_match"
 require "../src/ml/models/qwen_image21/metal/vae_decode"
 require "../src/ml/models/qwen_image21/generation_worker_protocol"
 require "../src/ml/core/png"
+require "../src/ml/metal/autorelease_pool"
 require "../src/ml/metal/process_lease"
-
-{% if flag?(:darwin) && !flag?(:cpu_only) %}
-  lib GenerationWorkerMetalFFI
-    fun with_autorelease_pool = gs_metal_with_autorelease_pool(callback : Void* ->, context : Void*) : Void
-  end
-{% end %}
-
-private def with_generation_autorelease_pool(operation : Proc(Nil)) : Nil
-  {% if flag?(:darwin) && !flag?(:cpu_only) %}
-    failure = nil.as(Exception?)
-    callback = -> do
-      begin
-        operation.call
-      rescue ex
-        failure = ex
-      end
-      nil
-    end
-    GenerationWorkerMetalFFI.with_autorelease_pool(
-      ->(context : Void*) { Box(Proc(Nil)).unbox(context).call }, Box.box(callback),
-    )
-    failure.try { |error| raise error }
-  {% else %}
-    operation.call
-  {% end %}
-end
 
 private def write_latent_bundle(
   output_dir : String,
@@ -354,7 +329,7 @@ private def decode_resident_rgba(model_dir : String, output_path : String,
                                  decoder : ML::QwenImage21::Metal::VaeDecode::Decoder?) : ML::QwenImage21::Metal::VaeDecode::Decoder
   {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
     result = decoder
-    with_generation_autorelease_pool(-> do
+    ML::Metal::AutoreleasePool.with_pool do
       puts "studio_stage=decoding"
       load_started = Time.instant
       active_decoder = (result || ML::QwenImage21::Metal::VaeDecode::Decoder.new(model_dir)).not_nil!
@@ -368,9 +343,9 @@ private def decode_resident_rgba(model_dir : String, output_path : String,
       puts "timing vae_load_ms=#{(decode_started - load_started).total_milliseconds.round(3)} " \
            "vae_decode_ms=#{(png_started - decode_started).total_milliseconds.round(3)} " \
            "png_write_ms=#{(Time.instant - png_started).total_milliseconds.round(3)}"
-      puts "resident_path=1"
       result = active_decoder
-    end)
+    end
+    puts "resident_path=1"
     result.not_nil!
   {% else %}
     raise "Apple Silicon Metal is unavailable"
@@ -508,7 +483,7 @@ private def run_direct_generation(
 
     begin
       gpu_result = nil.as(ML::GGUF::QwenImage21MetalDenoisingResult?)
-      with_generation_autorelease_pool(-> do
+      ML::Metal::AutoreleasePool.with_pool do
         gpu_result = ML::GGUF::QwenImage21LatentDenoiser.run_metal_resident(
           conditioning.initial_target_latents,
           conditioning.reference_latents,
@@ -526,7 +501,7 @@ private def run_direct_generation(
           step_latent_snapshot_observer: observers[:snapshot],
           timestep_precision: timestep_precision,
         )
-      end)
+      end
       result = gpu_result.not_nil!
       denoised_at = Time.instant
       begin
@@ -720,12 +695,12 @@ private def run_direct_generation_batch2(
     end
     loaded_at = Time.instant
 
-    with_generation_autorelease_pool(-> do
+    ML::Metal::AutoreleasePool.with_pool do
       batch_results = ML::GGUF::QwenImage21LatentDenoiser.run_metal_resident_batch2(
         {conditioning_a, conditioning_b}, active_model.transformer_weights, config, steps,
         step_observer: step_observer, timestep_precision: timestep_precision,
       )
-    end)
+    end
     denoised_at = Time.instant
     results = batch_results.not_nil!
     unless results[0].transformer_evaluations == steps && results[1].transformer_evaluations == steps
@@ -874,7 +849,9 @@ end
 
 if ARGV.size == 3 && ARGV[0] == "--worker"
   begin
-    run_generation_worker(ARGV[1], ARGV[2])
+    ML::Metal::AutoreleasePool.on_isolated_thread("qwen-image21-generation") do
+      run_generation_worker(ARGV[1], ARGV[2])
+    end
     exit 0
   rescue ex
     STDERR.puts "qwen_image21_generate_latents: worker request failed: #{ex.message}"
