@@ -41667,3 +41667,23 @@ Refresh after source/toolchain/device/model/workload changes.
   `verified-matrix.json` and `ideogram/runs/full/`. Repeat route, byte
   and timing checks after changes to the GPU, weights, attention
   eligibility, projection arithmetic, or quantization.
+
+## Native nine-step image generation panel (2026-12-15)
+
+- `ideogram46-generate-latents ... --steps 9` uses a complete
+  resolution-adjusted schedule for a native run with latent output.
+  Custom schedules are separate from the twelve-step preview,
+  checkpoint and resident-decode interfaces. The terminal timestep
+  at 1024 square is 0.9994472 for both schedules.
+- Qwen's native worker used its existing nine-step request path.
+  On the same four prompts with wide projections, mean wall with
+  prepared conditioning was 362.33 → 308.00 s for Qwen and
+  313.57 → 255.26 s for Ideogram. Each native nine-step latent and
+  PNG differs from its twelve-step partner. The Qwen nine-step
+  series had a warmer VAE cache distribution.
+- The nine-step Qwen poster duplicated the date. Ideogram's two
+  posters had exactly the three required lines. Both models retained
+  the six-object layout. See the paired images, OCR, and schedule
+  witness under `generation-quality/1024-wide-replay-63mBMp/`.
+  Refresh quality observations after a model, precision, prompt,
+  resolution, seed, or scheduler change.

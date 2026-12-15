@@ -105,16 +105,17 @@
         end.latents
       end
 
-      # Runs a bounded interval of the original resolution-adjusted schedule.
+      # Runs a bounded interval of the resolution-adjusted schedule.
       # `start_step` and `stop_after` are absolute schedule indices/counts, so a
       # resumed state never renumbers the remaining six scheduler entries.
       def generate_segment(input : String, width : Int32, height : Int32, *, tiled_attention : Bool = false,
                            start_step : Int32, stop_after : Int32,
                            initial_latent : Array(Float32)? = nil,
+                           num_steps : Int32 = FlowMatch::DEFAULT_NUM_STEPS,
                            &observe : Int32, Float64 ->) : GenerationResult
         result = run_segment(input, width, height, tiled_attention: tiled_attention,
           start_step: start_step, stop_after: stop_after, initial_latent: initial_latent,
-          resident_output: false) do |step, seconds|
+          resident_output: false, num_steps: num_steps) do |step, seconds|
           observe.call(step, seconds)
         end
         GenerationResult.new(result.latents.not_nil!, result.checkpoint_state)
@@ -137,7 +138,7 @@
 
       private def run_segment(input : String, width : Int32, height : Int32, *, tiled_attention : Bool,
                               start_step : Int32, stop_after : Int32, initial_latent : Array(Float32)?,
-                              resident_output : Bool,
+                              resident_output : Bool, num_steps : Int32 = FlowMatch::DEFAULT_NUM_STEPS,
                               &observe : Int32, Float64 ->) : SegmentOutput
         unless width > 0 && height > 0 && width % PIXELS_PER_TOKEN == 0 && height % PIXELS_PER_TOKEN == 0
           raise ArgumentError.new("Ideogram width and height must be positive multiples of 16")
@@ -150,6 +151,11 @@
           raise ArgumentError.new("Ideogram latent extent is too large")
         end
         image_tokens = image_rows.to_i32
+        schedule = FlowMatch.schedule(height, width, num_steps: num_steps)
+        unless start_step >= 0 && start_step < schedule.step_count &&
+               stop_after > start_step && stop_after <= schedule.step_count
+          raise ArgumentError.new("Invalid Ideogram denoise schedule interval")
+        end
         inputs = Checkpoint.new(input)
         buffers = [] of ML::MetalBuffer
         boundary_work = nil
@@ -197,7 +203,7 @@
           inputs.close
 
           velocity = allocate(image_rows * LATENT_CHANNELS, buffers)
-          clean_estimate = stop_after < FlowMatch::DEFAULT_NUM_STEPS ?
+          clean_estimate = stop_after < schedule.step_count ?
                              allocate(image_rows * LATENT_CHANNELS, buffers) : nil
           adaln = allocate(TextToImageBlock::ADALN_DIM.to_i64, buffers)
           hidden_a = allocate(tokens.to_i64 * TextToImageBlock::HIDDEN, buffers)
@@ -208,14 +214,6 @@
           # Bound command duration on both attention paths at this resolution.
           command_layers = long_square ? LONG_COMMAND_LAYERS : COMMAND_LAYERS
           boundary_work = DenoiserBoundary::Workspace.new(text_tokens, image_tokens, reference_tokens)
-          schedule = FlowMatch.schedule(height, width)
-          unless start_step >= 0 && start_step < schedule.step_count &&
-                 stop_after > start_step && stop_after <= schedule.step_count
-            raise ArgumentError.new("Invalid Ideogram denoise schedule interval")
-          end
-          if stop_after < schedule.step_count && clean_estimate.nil?
-            raise ArgumentError.new("A partial Ideogram denoise interval requires a clean estimate buffer")
-          end
           (start_step...stop_after).each do |step|
             timestep = schedule.timesteps[step]
             started = Time.instant

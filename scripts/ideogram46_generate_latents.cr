@@ -13,7 +13,7 @@ require "../src/ml/metal/process_lease"
     exit(ML::Ideogram46::Metal::Denoiser.gpu_resident_eligible?(ARGV[1], width, height) ? 0 : 3)
   end
 
-  usage = "usage: ideogram46-generate-latents MODEL INPUT.safetensors OUTPUT_DIR WIDTH HEIGHT [--tiled-attention] [--gpu-resident-to-vae BF16_MODEL OUTPUT.png]"
+  usage = "usage: ideogram46-generate-latents MODEL INPUT.safetensors OUTPUT_DIR WIDTH HEIGHT [--steps N] [--tiled-attention] [--gpu-resident-to-vae BF16_MODEL OUTPUT.png]"
   args = ARGV.dup
   tiled_flags = args.count("--tiled-attention")
   abort usage if tiled_flags > 1
@@ -28,6 +28,13 @@ require "../src/ml/metal/process_lease"
     image_path = args[index + 2]
     3.times { args.delete_at(index) }
   end
+  default_steps = ML::Ideogram46::FlowMatch::DEFAULT_NUM_STEPS
+  num_steps = default_steps
+  if args.size == 7 && args[5] == "--steps"
+    num_steps = args.pop.to_i? || abort "invalid denoise step count"
+    args.pop
+    abort "denoise step count must be positive" unless num_steps > 0
+  end
   abort usage unless args.size == 5
   model_path, input, output, width_arg, height_arg = args
   width = width_arg.to_i? || abort "invalid image width"
@@ -40,6 +47,9 @@ require "../src/ml/metal/process_lease"
 
   stop_raw = ENV["COGNI_IMAGE_DENOISE_STOP_AFTER"]?
   resume_from = ENV["COGNI_IMAGE_DENOISE_RESUME_FROM"]?
+  if num_steps != default_steps && (stop_raw || resume_from || vae_model)
+    abort "A custom denoise step count requires a full run with latent output"
+  end
   abort "GPU-resident Ideogram handoff does not support preview or resume" if vae_model && (stop_raw || resume_from)
   if stop_raw && resume_from
     abort "COGNI_IMAGE_DENOISE_STOP_AFTER and COGNI_IMAGE_DENOISE_RESUME_FROM are mutually exclusive"
@@ -50,7 +60,7 @@ require "../src/ml/metal/process_lease"
                  end
                  6
                else
-                 ML::Ideogram46::FlowMatch::DEFAULT_NUM_STEPS
+                 num_steps
                end
 
   conditioning_sha256 = nil.as(String?)
@@ -83,6 +93,7 @@ require "../src/ml/metal/process_lease"
   if checkpoint = resume_checkpoint
     puts "denoise_resume_completed_steps=#{checkpoint.next_step}"
   end
+  puts "steps=#{num_steps}"
   started = Time.instant
   lease = ML::Metal::ProcessLease.acquire
   denoiser = nil.as(ML::Ideogram46::Metal::Denoiser?)
@@ -153,6 +164,7 @@ require "../src/ml/metal/process_lease"
           start_step: resume_checkpoint.try(&.next_step) || 0,
           stop_after: stop_after,
           initial_latent: resume_checkpoint.try(&.values),
+          num_steps: num_steps,
         ) do |step, seconds|
           puts "step=#{step + 1} seconds=#{seconds}"
         end
