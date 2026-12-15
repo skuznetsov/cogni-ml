@@ -1,13 +1,19 @@
 #include <metal_stdlib>
 using namespace metal;
 
+#ifdef QI21_ATTENTION_QUERY16_K16
+#define QI21_ATTENTION_QUERY16_NAME qi21_block_causal_attention_tiled_vector_query16_k16_dense_suffix
+#define QI21_ATTENTION_TILE_KEYS 16
+#else
+#define QI21_ATTENTION_QUERY16_NAME qi21_block_causal_attention_tiled_vector_query16_dense_suffix
 #define QI21_ATTENTION_TILE_KEYS 8
+#endif
 #define QI21_ATTENTION_TILE_DIM 128
 
 // Two queries share K/V loads. Each keeps the four ordered SIMD sums and the
 // key-by-key softmax/value recurrence of the eight-query dense suffix kernel.
 // Lanes 0 and 1 advance their respective softmax recurrences together.
-kernel void qi21_block_causal_attention_tiled_vector_query16_dense_suffix(
+kernel void QI21_ATTENTION_QUERY16_NAME(
     device const float* q [[buffer(0)]],
     device const float* k [[buffer(1)]],
     device const float* v [[buffer(2)]],
@@ -72,6 +78,10 @@ kernel void qi21_block_causal_attention_tiled_vector_query16_dense_suffix(
     float running_max_b = -INFINITY;
     float running_sum_b = 0.0f;
 
+#ifdef QI21_ATTENTION_QUERY16_K16
+    // Match the baseline's eight-key tail, including its masked updates.
+    const uint padded_tokens = (total_tokens + 7u) & ~7u;
+#endif
     for (uint tile_start = 0; tile_start < total_tokens; tile_start += QI21_ATTENTION_TILE_KEYS) {
         // Each 128-wide head starts at a float4 boundary.
         for (uint index = tid * 4;
@@ -92,7 +102,12 @@ kernel void qi21_block_causal_attention_tiled_vector_query16_dense_suffix(
         // Every SIMDgroup, including padded query groups, reaches this barrier.
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (uint tile_key = 0; tile_key < QI21_ATTENTION_TILE_KEYS; ++tile_key) {
+#ifdef QI21_ATTENTION_QUERY16_K16
+        const uint tile_keys = min(uint(QI21_ATTENTION_TILE_KEYS), padded_tokens - tile_start);
+#else
+        const uint tile_keys = QI21_ATTENTION_TILE_KEYS;
+#endif
+        for (uint tile_key = 0; tile_key < tile_keys; ++tile_key) {
             const uint key_token = tile_start + tile_key;
             const bool key_in_range = key_token < total_tokens;
             // Host proves all real keys are visible to every query in the suffix.

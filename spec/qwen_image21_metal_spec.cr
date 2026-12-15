@@ -123,6 +123,35 @@ describe ML::GGUF::QwenImage21MetalAttentionPolicy do
     policy.dense_suffix_kernel(1024, 16, "1").should eq(ML::GGUF::QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_KERNEL)
   end
 
+  it "limits wide long attention to a proven dense 4096-query suffix on M2 Max" do
+    policy = ML::GGUF::QwenImage21MetalAttentionPolicy
+    tokens = 4211
+    prefix = 115
+    ids = Array.new(tokens) { |index| index < prefix ? -1 : 0 }
+    keys = Array.new(tokens, true)
+
+    policy.cached_dense_suffix?(ids, keys, prefix, nil).should be_true
+    policy.cached_dense_suffix?(ids, keys, prefix, "0").should be_false
+    policy.long_tiled_kernel("Apple M2 Max", 32, tokens, tokens, 0, false, nil)
+      .should eq(ML::GGUF::QwenImage21MetalAttentionPolicy::VECTOR_TILED_KERNEL)
+    policy.long_tiled_kernel("Apple M2 Max", 32, tokens, 4096, prefix, true, nil)
+      .should eq(ML::GGUF::QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_QUERY16_K16_KERNEL)
+
+    keys[77] = false
+    dense = policy.cached_dense_suffix?(ids, keys, prefix, "1")
+    dense.should be_false
+    policy.long_tiled_kernel("Apple M2 Max", 32, tokens, 4096, prefix, dense, nil).should be_nil
+    keys[77] = true
+    ids[-1] = 1
+    policy.cached_dense_suffix?(ids, keys, prefix, nil).should be_false
+
+    policy.long_tiled_kernel("Apple M2 Max", 32, tokens, 4096, prefix, true, "0").should be_nil
+    policy.long_tiled_kernel("Apple M2 Max", 32, tokens, 4096, prefix - 1, true, nil).should be_nil
+    policy.long_tiled_kernel("Apple M2 Max", 32, 4609, 4096, 513, true, nil).should be_nil
+    policy.long_tiled_kernel("Apple M2 Pro", 32, tokens, 4096, prefix, true, nil).should be_nil
+    policy.long_tiled_kernel("Apple M2 Max", 16, tokens, 4096, prefix, true, nil).should be_nil
+  end
+
   it "preserves NaN and infinity in the staged kernel's BF16 conversion guard" do
     source = File.read(File.expand_path("../src/ml/metal/kernels/qwen_image21/qwen_image21.metal", __DIR__))
 

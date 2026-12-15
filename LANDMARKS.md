@@ -41571,3 +41571,34 @@ Refresh after source/toolchain/device/model/workload changes.
   `paired-block/20261215T011351Z`, and `runs/20261215T003105Z`.
   Repeat the matched step and worker parity checks after changes to
   tile arithmetic, command boundaries, GPU, geometry, or weights.
+
+## Qwen Image 2.1 ordered attention at 1024 × 1024 (2026-12-14)
+
+- With `QWEN_IMAGE21_ATTENTION_TILE=1` on M2 Max, the eligible
+  32-head, 128-wide route for 4,096 image queries and 1–512 prefix
+  tokens uses aligned vector K/V loads for the masked prefix build.
+  The cached suffix uses 16 query rows and 16 key rows per group when
+  all keys are visible to every query. The two jobs in a pair prove
+  visibility independently. The four per-key FP32 partial sums,
+  ascending key order, online softmax recurrence, and eight-key tail
+  updates match the earlier tiled kernel. Roll back with
+  `QWEN_IMAGE21_ATTENTION_LONG_ORDERED=0`.
+- Four real layers with frozen inputs and both routes in one process
+  gave 10.6% lower prefix-build GPU time, 27.1% lower cached single GPU
+  time, and 38.9% lower cached paired-call wall time. The route trace
+  observed both new kernels. Latents matched and a deliberately
+  changed bit failed comparison.
+- With the same four prompts, 12 steps and ready conditioning, native
+  worker wall time averaged 415.70 s/frame singly and 406.46 s/frame
+  paired. The prior separate sessions gave 593.10 and 632.27 s/frame.
+  Denoise averaged 388.29 and 378.61 s/frame. Worker lifetime physical
+  footprints peaked at 27.38 and 27.08 GiB. All eight final FP32 latent
+  bundles and PNGs matched the prior runs and the other mode byte for
+  byte. Both methods used one resident VAE load per worker and
+  completed without fallback.
+- Evidence is in `generation-quality/qwen-ordered-attention-1024/`
+  under `ordered-model-summary.json`, `REPORT.md`, and
+  `runs/20261215T023929Z`. Refresh the route and byte checks after changes
+  to the GPU or driver, weights, mask proof, kernel arithmetic, or
+  geometry. Repeat timings in a matched session before generalizing
+  throughput outside this panel.

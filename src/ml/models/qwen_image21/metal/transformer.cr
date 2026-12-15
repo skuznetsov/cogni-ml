@@ -865,14 +865,17 @@ module ML::GGUF
   # Opt-in route policy for the experimental query/KV-tiled attention kernel.
   # The 8-key tile shares K/V across consecutive queries in the same head.
   module QwenImage21MetalAttentionPolicy
-    LEGACY_KERNEL               = "qi21_block_causal_attention"
-    TILED_KERNEL                = "qi21_block_causal_attention_tiled"
-    VECTOR_TILED_KERNEL         = "qi21_block_causal_attention_tiled_vector"
-    VECTOR_QUERY8_KERNEL        = "qi21_block_causal_attention_tiled_vector_query8"
-    DENSE_SUFFIX_KERNEL         = "qi21_block_causal_attention_tiled_vector_query8_dense_suffix"
-    DENSE_SUFFIX_QUERY16_KERNEL = "qi21_block_causal_attention_tiled_vector_query16_dense_suffix"
-    BF16_STAGED_KERNEL          = "qi21_block_causal_attention_bf16_staged"
-    BF16_STAGED_TOKENS          = 1254
+    LEGACY_KERNEL                   = "qi21_block_causal_attention"
+    TILED_KERNEL                    = "qi21_block_causal_attention_tiled"
+    VECTOR_TILED_KERNEL             = "qi21_block_causal_attention_tiled_vector"
+    VECTOR_QUERY8_KERNEL            = "qi21_block_causal_attention_tiled_vector_query8"
+    DENSE_SUFFIX_KERNEL             = "qi21_block_causal_attention_tiled_vector_query8_dense_suffix"
+    DENSE_SUFFIX_QUERY16_KERNEL     = "qi21_block_causal_attention_tiled_vector_query16_dense_suffix"
+    DENSE_SUFFIX_QUERY16_K16_KERNEL = "qi21_block_causal_attention_tiled_vector_query16_k16_dense_suffix"
+    BF16_STAGED_KERNEL              = "qi21_block_causal_attention_bf16_staged"
+    BF16_STAGED_TOKENS              = 1254
+    private LONG_IMAGE_TOKENS               = 4096
+    private LONG_MAX_PREFIX_TOKENS          =  512
 
     def self.kernel_name(
       head_dim : Int32, total_tokens : Int32, query_tokens : Int32,
@@ -895,6 +898,28 @@ module ML::GGUF
       return false unless 0 < prefix_tokens < image_ids.size && image_ids.size == key_valid.size
       image = image_ids[prefix_tokens]
       image >= 0 && key_valid.all? && (prefix_tokens...image_ids.size).all? { |index| image_ids[index] == image }
+    end
+
+    def self.cached_dense_suffix?(image_ids : Array(Int32), key_valid : Array(Bool), prefix_tokens : Int32,
+                                  setting : String? = ENV["QWEN_IMAGE21_ATTENTION_DENSE_SUFFIX"]?) : Bool
+      enabled = setting == "1" || (setting.nil? && image_ids.size - prefix_tokens == LONG_IMAGE_TOKENS)
+      enabled && dense_suffix?(image_ids, key_valid, prefix_tokens)
+    end
+
+    # The long tiled route shares each K/V tile without changing the per-key
+    # reduction or the order of the online softmax updates.
+    def self.long_tiled_kernel(device : String, heads : Int32, total_tokens : Int32,
+                               query_tokens : Int32, query_offset : Int32, dense_suffix : Bool,
+                               setting : String? = ENV["QWEN_IMAGE21_ATTENTION_LONG_ORDERED"]?) : String?
+      return unless setting.nil? || setting == "1"
+      return unless device == "Apple M2 Max" && heads == 32
+      prefix_tokens = total_tokens - LONG_IMAGE_TOKENS
+      return unless (1..LONG_MAX_PREFIX_TOKENS).includes?(prefix_tokens)
+      if query_offset == 0 && query_tokens == total_tokens
+        VECTOR_TILED_KERNEL
+      elsif dense_suffix && query_tokens == LONG_IMAGE_TOKENS && query_offset == prefix_tokens
+        DENSE_SUFFIX_QUERY16_K16_KERNEL
+      end
     end
 
     # The caller has already established a dense suffix and the M2 Max vector route.
@@ -1445,10 +1470,8 @@ module ML::GGUF
           raise ArgumentError.new("paired cached target Q8 projection routes differ")
         end
         fast_q8 = fast_q8_a
-        dense_attention_a = ENV["QWEN_IMAGE21_ATTENTION_DENSE_SUFFIX"]? == "1" &&
-                            QwenImage21MetalAttentionPolicy.dense_suffix?(layout_a.image_ids, layout_a.key_valid, prefix_a)
-        dense_attention_b = ENV["QWEN_IMAGE21_ATTENTION_DENSE_SUFFIX"]? == "1" &&
-                            QwenImage21MetalAttentionPolicy.dense_suffix?(layout_b.image_ids, layout_b.key_valid, prefix_b)
+        dense_attention_a = QwenImage21MetalAttentionPolicy.cached_dense_suffix?(layout_a.image_ids, layout_a.key_valid, prefix_a)
+        dense_attention_b = QwenImage21MetalAttentionPolicy.cached_dense_suffix?(layout_b.image_ids, layout_b.key_valid, prefix_b)
         # The two attention dispatches have the same query count, so the
         # command budget uses the sum of their key counts.
         layer_batches = layer_batch_recorder(nil, active_a, tokens_a + tokens_b)
@@ -1820,8 +1843,7 @@ module ML::GGUF
 
         dim = config.hidden_dim
         intermediate = config.intermediate_dim
-        dense_attention = ENV["QWEN_IMAGE21_ATTENTION_DENSE_SUFFIX"]? == "1" &&
-                          QwenImage21MetalAttentionPolicy.dense_suffix?(image_ids, valid, prefix_tokens)
+        dense_attention = QwenImage21MetalAttentionPolicy.cached_dense_suffix?(image_ids, valid, prefix_tokens)
         fast_q8, fast_attention = if resident_input && config.head_dim == 128 && config.heads == 32
                                     QwenImage21MetalFastMmaPolicy.routes(
                                       ML::Metal::Device.instance.name, image_ids, valid, prefix_tokens,
@@ -2545,6 +2567,8 @@ module ML::GGUF
       private def self.pipeline(name : String) : ML::Metal::ComputePipeline
         ML::Metal::PipelineCache.get(name) {
           source = case name
+                   when QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_QUERY16_K16_KERNEL
+                     "#define QI21_ATTENTION_QUERY16_K16 1\n" + ATTENTION_QUERY16_SOURCE
                    when QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_QUERY16_KERNEL
                      ATTENTION_QUERY16_SOURCE
                    when QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_KERNEL
@@ -2629,21 +2653,29 @@ module ML::GGUF
         )
         tiled = kernel_name == QwenImage21MetalAttentionPolicy::TILED_KERNEL
         staged = kernel_name == QwenImage21MetalAttentionPolicy::BF16_STAGED_KERNEL
-        if tiled && query_tokens >= 256 && total_tokens <= 1536 &&
-           ENV["QWEN_IMAGE21_ATTENTION_VECTOR_LOAD"]? == "1" && ML::Metal::Device.instance.name == "Apple M2 Max"
-          kernel_name = if ENV["QWEN_IMAGE21_ATTENTION_QUERY8"]? == "1"
-                          QwenImage21MetalAttentionPolicy::VECTOR_QUERY8_KERNEL
-                        else
-                          QwenImage21MetalAttentionPolicy::VECTOR_TILED_KERNEL
-                        end
+        if tiled
+          device = ML::Metal::Device.instance.name
+          long_kernel = QwenImage21MetalAttentionPolicy.long_tiled_kernel(
+            device, config.heads, total_tokens, query_tokens, query_offset, dense_suffix,
+          )
+          if long_kernel
+            kernel_name = long_kernel
+          elsif query_tokens >= 256 && total_tokens <= 1536 &&
+                ENV["QWEN_IMAGE21_ATTENTION_VECTOR_LOAD"]? == "1" && device == "Apple M2 Max"
+            kernel_name = if ENV["QWEN_IMAGE21_ATTENTION_QUERY8"]? == "1"
+                            QwenImage21MetalAttentionPolicy::VECTOR_QUERY8_KERNEL
+                          else
+                            QwenImage21MetalAttentionPolicy::VECTOR_TILED_KERNEL
+                          end
+          end
         end
         query8 = kernel_name == QwenImage21MetalAttentionPolicy::VECTOR_QUERY8_KERNEL
         if query8 && dense_suffix
           kernel_name = QwenImage21MetalAttentionPolicy.dense_suffix_kernel(query_tokens, config.heads)
         end
-        query16 = kernel_name == QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_QUERY16_KERNEL
-        rows_per_group = query8 ? 8 : 4
-        rows_per_group *= 2 if query16
+        query16 = kernel_name.in?(QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_QUERY16_KERNEL,
+          QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_QUERY16_K16_KERNEL)
+        rows_per_group = query16 ? 16 : (query8 ? 8 : 4)
         threads = if tiled
                     query16 ? 256 : rows_per_group * 32
                   elsif staged
