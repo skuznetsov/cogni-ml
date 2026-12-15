@@ -41649,3 +41649,21 @@ Refresh after source/toolchain/device/model/workload changes.
   `verified-matrix.json`, `timings.csv` and `qwen/runs/full/`. Repeat
   the matched panel after changes to the GPU, weights, projection
   tile arithmetic, eligibility proof, or worker residency.
+
+## Ideogram 4.6 NF4 wide projections at 1024 × 1024 (2026-12-15)
+
+- `IDEOGRAM46_NF4_LONG_PROJECTIONS=1` extends the existing NF4
+  W64/M64 QKV and FFN down projections, contiguous attention output,
+  and fused gate/up to the ordered-attention 1024-square,
+  reference-free M2 Max route with 4,097–4,608 tokens. Existing shape
+  and NF4 flag guards apply. Set the new flag to `0` to roll back.
+- Four matched native text-to-image runs at 12 steps gave mean wall
+  of 342.90 → 313.57 s with ready conditioning and mean denoise of
+  320.70 → 292.78 s. Denoise process physical footprint peaked at
+  6.63 → 6.25 GiB. The VAE set the 19.66 GiB maximum in both arms.
+  All four FP32 latents and PNGs matched the control and prior
+  ordered-attention results byte for byte.
+- Evidence is in `generation-quality/1024-wide-replay-63mBMp/` under
+  `verified-matrix.json` and `ideogram/runs/full/`. Repeat route, byte
+  and timing checks after changes to the GPU, weights, attention
+  eligibility, projection arithmetic, or quantization.

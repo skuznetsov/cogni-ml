@@ -66,10 +66,10 @@
       end
 
       def encode(encoder : ML::Metal::ComputeEncoder, input : View, output : View, tokens : Int32,
-                 *, bf16_output : Bool = false) : Nil
+                 *, bf16_output : Bool = false, long_projections : Bool = false) : Nil
         if codebook = @codebook
           QuantizedProjection.encode_nf4(encoder, View.new(@weight), View.new(@scales), View.new(codebook),
-            input, output, @in_dim, @out_dim, tokens, bf16_output: bf16_output)
+            input, output, @in_dim, @out_dim, tokens, bf16_output: bf16_output, long_projections: long_projections)
         else
           QuantizedProjection.encode_fp8(encoder, View.new(@weight), View.new(@scales),
             input, output, @in_dim, @out_dim, tokens, bf16_output: bf16_output)
@@ -79,10 +79,10 @@
       # Keep both packed projections and their own NF4 scales/codebooks.
       # The only result is the rounded SwiGLU activation consumed by w2.
       def encode_fused_gate_up(encoder : ML::Metal::ComputeEncoder, up : self,
-                               input : View, output : View, tokens : Int32) : Bool
+                               input : View, output : View, tokens : Int32, *, long_projections : Bool = false) : Bool
         return false unless @in_dim == 4608 && @out_dim == 12288 &&
                             up.in_dim == @in_dim && up.out_dim == @out_dim &&
-                            (1089..1152).includes?(tokens)
+                            ((1089..1152).includes?(tokens) || (long_projections && (4097..4608).includes?(tokens)))
         gate_codebook = @codebook
         up_codebook = up.codebook
         return false unless gate_codebook && up_codebook

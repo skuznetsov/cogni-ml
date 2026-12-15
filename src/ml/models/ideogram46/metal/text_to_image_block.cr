@@ -30,6 +30,7 @@
         getter? query_tiled_attention : Bool
         getter? ordered_long_attention : Bool
         getter? fused_gate_up : Bool
+        getter? long_projections : Bool
         getter modulation : ML::MetalBuffer
         getter qkv : ML::MetalBuffer
         getter q : ML::MetalBuffer
@@ -52,7 +53,13 @@
           @ordered_long_attention = long_text_to_image && (4097..4608).includes?(tokens) &&
                                     ENV["IDEOGRAM46_ATTENTION_LONG_ORDERED"]? == "1" &&
                                     ML::Metal::Device.instance.name == "Apple M2 Max"
-          @fused_gate_up = (1089..1152).includes?(tokens) &&
+          # long_text_to_image is supplied only for 1024x1024 without reference
+          # images, so the image portion contains exactly 4096 rows.
+          @long_projections = @ordered_long_attention &&
+                              ENV["IDEOGRAM46_NF4_LONG_PROJECTIONS"]? == "1" &&
+                              ENV["IDEOGRAM46_NF4_CONTIGUOUS_FRAGMENTS"]? == "1" &&
+                              ENV["IDEOGRAM46_NF4_WIDE"]? == "1"
+          @fused_gate_up = ((1089..1152).includes?(tokens) || @long_projections) &&
                            ENV["IDEOGRAM46_NF4_FUSED_GATE_UP"]? != "0" &&
                            ENV["IDEOGRAM46_NF4_CONTIGUOUS_FRAGMENTS"]? == "1" &&
                            ENV["IDEOGRAM46_NF4_WIDE"]? == "1" &&
@@ -133,6 +140,7 @@
                  adaln : ML::MetalBuffer, positions : ML::MetalBuffer,
                  output : ML::MetalBuffer, work : Workspace, *, tiled_attention : Bool = false) : Nil
         tokens = work.tokens
+        long_projections = work.long_projections? && !tiled_attention
         qkv, out, w1, w2, w3 = @quantized
         mod_bias, norm_q, norm_k, attn_norm1, attn_norm2, ffn_norm1, ffn_norm2 = @dense
         ops = ML::Video::MetalOps
@@ -148,7 +156,7 @@
         scratch = View.new(work.temporary)
         residual = View.new(work.residual)
         BlockOps.normalize_scale(encoder, View.new(input), View.new(attn_norm1), modulation(work, 0), scratch, tokens, HIDDEN)
-        qkv.encode(encoder, scratch, View.new(work.qkv), tokens, bf16_output: true)
+        qkv.encode(encoder, scratch, View.new(work.qkv), tokens, bf16_output: true, long_projections: long_projections)
         unless AttentionPreprocess.encode(encoder, BF16View.new(work.qkv), BF16View.new(norm_q), BF16View.new(norm_k),
                  positions, F32View.new(work.q), F32View.new(work.k), F32View.new(work.v), tokens)
           raise "Ideogram attention preprocessing requires Apple SIMD groups"
@@ -163,19 +171,20 @@
         end
         BlockOps.round_activation(encoder, scratch, tokens * HIDDEN)
         attention_output = View.new(work.q)
-        out.encode(encoder, scratch, attention_output, tokens)
+        out.encode(encoder, scratch, attention_output, tokens, long_projections: long_projections)
         BlockOps.normalize_residual(encoder, attention_output, View.new(attn_norm2), modulation(work, 1),
           View.new(input), residual, tokens, HIDDEN)
 
         BlockOps.normalize_scale(encoder, residual, View.new(ffn_norm1), modulation(work, 2), scratch, tokens, HIDDEN)
         activated = View.new(work.activated)
-        unless work.fused_gate_up? && w1.encode_fused_gate_up(encoder, w3, scratch, activated, tokens)
+        unless work.fused_gate_up? && w1.encode_fused_gate_up(encoder, w3, scratch, activated, tokens,
+                 long_projections: long_projections)
           gate, up = View.new(work.gate), View.new(work.up)
-          w1.encode(encoder, scratch, gate, tokens)
-          w3.encode(encoder, scratch, up, tokens)
+          w1.encode(encoder, scratch, gate, tokens, long_projections: long_projections)
+          w3.encode(encoder, scratch, up, tokens, long_projections: long_projections)
           BlockOps.swiglu(encoder, gate, up, activated, tokens * MLP_DIM)
         end
-        w2.encode(encoder, activated, scratch, tokens)
+        w2.encode(encoder, activated, scratch, tokens, long_projections: long_projections)
         BlockOps.normalize_residual(encoder, scratch, View.new(ffn_norm2), modulation(work, 3), residual,
           View.new(output), tokens, HIDDEN)
       end

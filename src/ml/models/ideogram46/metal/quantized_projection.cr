@@ -22,13 +22,13 @@
 
       def self.encode_nf4(encoder : ML::Metal::ComputeEncoder, weights : View, scales : View, codebook : View,
                           input : View, output : View, in_dim : Int32, out_dim : Int32, tokens : Int32,
-                          *, bf16_output : Bool = false) : Nil
-        encode(encoder, weights, scales, input, output, in_dim, out_dim, tokens, codebook, bf16_output)
+                          *, bf16_output : Bool = false, long_projections : Bool = false) : Nil
+        encode(encoder, weights, scales, input, output, in_dim, out_dim, tokens, codebook, bf16_output, long_projections)
       end
 
       private def self.encode(encoder : ML::Metal::ComputeEncoder, weights : View, scales : View,
                               input : View, output : View, in_dim : Int32, out_dim : Int32, tokens : Int32,
-                              codebook : View?, bf16_output : Bool) : Nil
+                              codebook : View?, bf16_output : Bool, long_projections : Bool = false) : Nil
         alignment = codebook ? NF4_BLOCK_SIZE : TILE
         unless in_dim > 0 && in_dim % alignment == 0 && out_dim > 0 && tokens > 0
           raise ArgumentError.new("Invalid Ideogram quantized projection dimensions")
@@ -57,10 +57,15 @@
         token_tile = TOKEN_TILE
         threads = 128
         source = SOURCE
-        if codebook && out_dim % TILE == 0 && tokens >= 1024 && tokens <= 1536 &&
+        long_shape = long_projections && (4097..4608).includes?(tokens) &&
+                     ((in_dim == 4608 && out_dim == 13824 && bf16_output) ||
+                      (in_dim == 4608 && out_dim == 4608 && !bf16_output) ||
+                      (in_dim == 4608 && out_dim == 12288 && !bf16_output) ||
+                      (in_dim == 12288 && out_dim == 4608 && !bf16_output))
+        if codebook && out_dim % TILE == 0 && ((1024..1536).includes?(tokens) || long_shape) &&
            ENV["IDEOGRAM46_NF4_CONTIGUOUS_FRAGMENTS"]? == "1" && ML::Metal::Device.instance.name == "Apple M2 Max"
           kernel += "_contiguous"
-          if ENV["IDEOGRAM46_NF4_WIDE"]? == "1" && (1089..1152).includes?(tokens) &&
+          if ENV["IDEOGRAM46_NF4_WIDE"]? == "1" && ((1089..1152).includes?(tokens) || long_shape) &&
              in_dim == 4608 && out_dim == (bf16_output ? 13824 : 12288)
             kernel += "_wide"
             token_tile = 128
@@ -75,7 +80,7 @@
                     else
                       in_dim == 12288 && out_dim == 4608
                     end
-        w64 = codebook && w64_shape && (1089..1152).includes?(tokens) &&
+        w64 = codebook && w64_shape && ((1089..1152).includes?(tokens) || long_shape) &&
               ENV["IDEOGRAM46_NF4_CONTIGUOUS_FRAGMENTS"]? == "1" &&
               ENV["IDEOGRAM46_NF4_WIDE"]? == "1" &&
               ENV["IDEOGRAM46_NF4_W64"]? != "0" &&
