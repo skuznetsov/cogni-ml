@@ -83,7 +83,12 @@ private class QwenImage21StudioHTTPServer
         echo step=1 seconds=0.1
         sleep 1.5
         echo studio_stage=decoding
-        cp "$QWEN_STUDIO_SMOKE_PNG" "$3/image.png"
+        if [ "$4:$5" = 1024:1024 ]; then
+          printf '%s %s %s\n' "$4" "$5" "$8" > "$QWEN_STUDIO_SMOKE_PNG.args"
+          cp "$QWEN_STUDIO_SMOKE_PNG.1024" "$3/image.png"
+        else
+          cp "$QWEN_STUDIO_SMOKE_PNG" "$3/image.png"
+        fi
         SH
     end
     File.chmod(launcher, 0o755)
@@ -173,7 +178,7 @@ private class QwenImage21StudioHTTPServer
 
   def wait_for_job(document_id : String) : JSON::Any
     state = nil.as(JSON::Any?)
-    200.times do
+    1000.times do
       state = JSON.parse(request("GET", "/api/documents/#{document_id}").body)
       break if state.not_nil!["job"]["status"].as_s != "running"
       sleep 10.milliseconds
@@ -261,6 +266,30 @@ describe ML::QwenImage21::Studio::App do
       height: 512,
     }.to_json)
     rejected_ideogram.status_code.should eq(400)
+  ensure
+    server.try(&.close)
+  end
+
+  it "generates native 1024 square Ideogram images while retaining the preview and geometry guards" do
+    server = QwenImage21StudioHTTPServer.new
+    status = JSON.parse(server.request("GET", "/api/status").body)
+    model = status["models"].as_a.find { |entry| entry["id"].as_s == "ideogram46" }.not_nil!
+    model["generation_sizes"].as_a.map(&.as_i).should eq([512, 1024])
+    args = {model: "ideogram46", prompt: "size fixture", width: 1024, height: 1024, seed: 17, steps: 12}
+    server.request("POST", "/api/generations", args.merge({height: 512}).to_json).status_code.should eq(400)
+    server.request("POST", "/api/generations", args.merge({width: 768, height: 768}).to_json).status_code.should eq(400)
+    server.request("POST", "/api/generations", args.merge({steps: 9}).to_json).status_code.should eq(400)
+    server.request("POST", "/api/generations", args.merge({preview_at_step: 6}).to_json).status_code.should eq(400)
+    template = "#{ENV["QWEN_STUDIO_SMOKE_PNG"]}.1024"
+    ML::PNG.write(template, Array(UInt8).new(1024 * 1024 * 4, 96_u8), 1024, 1024, alpha: true)
+    response = server.request("POST", "/api/generations", args.to_json)
+    response.status_code.should eq(202)
+    id = JSON.parse(response.body)["id"].as_s
+    result = server.wait_for_job(id)
+    result["job"]["status"].as_s.should eq("succeeded")
+    result["width"].as_i.should eq(1024)
+    result["height"].as_i.should eq(1024)
+    File.read("#{ENV["QWEN_STUDIO_SMOKE_PNG"]}.args").strip.should eq("1024 1024 12")
   ensure
     server.try(&.close)
   end

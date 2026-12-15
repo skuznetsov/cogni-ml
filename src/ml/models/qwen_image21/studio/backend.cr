@@ -111,8 +111,7 @@ module ML::QwenImage21::Studio
             "can_edit"            => ideogram_edit,
             "edit_reference_size" => ideogram_edit ? EDIT_REFERENCE_SIZE : nil,
             "max_edit_references" => ideogram_edit ? MAX_EDIT_REFERENCES : nil,
-            "fixed_width"         => 512,
-            "fixed_height"        => 512,
+            "generation_sizes"    => [512, 1024],
             "fixed_steps"         => 12,
             "window_modes"        => ideogram_edit ? ["auto", "full", "custom"] : [] of String,
             "edit_window_width"   => 512,
@@ -172,8 +171,8 @@ module ML::QwenImage21::Studio
           raise ArgumentError.new("Qwen output dimensions must be multiples of 32 between 256 and 4096")
         end
       when IDEOGRAM_MODEL
-        unless width == 512 && height == 512
-          raise ArgumentError.new("Ideogram generation requires 512×512 output and its fixed 12-step schedule")
+        unless width == height && width.in?({512, 1024})
+          raise ArgumentError.new("Ideogram generation requires 512×512 or 1024×1024 output")
         end
       else
         raise ArgumentError.new("unknown image model")
@@ -192,7 +191,10 @@ module ML::QwenImage21::Studio
         end
       when IDEOGRAM_MODEL
         unless steps == 12
-          raise ArgumentError.new("Ideogram generation requires 512×512 output and its fixed 12-step schedule")
+          raise ArgumentError.new("Ideogram generation requires its fixed 12-step schedule")
+        end
+        if preview_at_step && width != 512
+          raise ArgumentError.new("Ideogram denoise preview currently requires 512×512 output")
         end
       else
         raise ArgumentError.new("unknown image model")
@@ -710,8 +712,8 @@ module ML::QwenImage21::Studio
           @ideogram_bf16.not_nil!,
           @ideogram_packed.not_nil!,
           output_dir,
-          "512",
-          "512",
+          input.width.not_nil!.to_s,
+          input.height.not_nil!.to_s,
           input.seed.to_s,
           input.prompt,
           "12",

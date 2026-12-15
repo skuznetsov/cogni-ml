@@ -125,7 +125,10 @@
                 <p class="context-preview-status" id="generation-context-status" role="status" aria-live="polite">Add a prompt to preview context.</p>
                 <p class="context-preview-result" id="generation-context-result" hidden></p>
               </div>
-              <div class="generation-grid">
+              <label class="field-label" id="generation-size-label" for="generation-size" hidden>Output size
+                <select id="generation-size" class="model-select"><option value="512">512 × 512</option><option value="1024">1024 × 1024</option></select>
+              </label>
+              <div class="generation-grid" id="generation-dimensions">
                 <label class="field-label">Width <span class="unit-label">px</span><input id="generation-width" type="number" min="32" max="4096" step="32" value="512" inputmode="numeric"></label>
                 <label class="field-label">Height <span class="unit-label">px</span><input id="generation-height" type="number" min="32" max="4096" step="32" value="512" inputmode="numeric"></label>
               </div>

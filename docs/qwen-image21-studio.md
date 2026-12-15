@@ -34,6 +34,10 @@ Open <http://127.0.0.1:8721>. Stop the server with Ctrl-C. The two
 models share one serial job slot. The one-shot native stages release their
 checkpoints on exit. The outer resource guard covers the Studio process tree.
 
+For Ideogram generation, choose 512×512 or 1024×1024 in **Output size**.
+Both sizes use the 12-step schedule. API clients can read the available
+square sizes from `generation_sizes` in `GET /api/status`.
+
 Set `COGNI_IMAGE_STUDIO_RESIDENT_CONDITIONING=1` to keep a native text
 worker between generation jobs for the active model. When the existing
 M2 Max BF16 Metal projection path is active, the worker also keeps the
@@ -67,11 +71,12 @@ To pass denoised latents directly to the VAE on Metal, set
 `COGNI_IMAGE_GPU_RESIDENT_LATENTS=1` when starting Studio or either
 native generation script. Qwen supports uninterrupted FP32 Euler
 generation with the native model's BF16 boundary projections.
-Ideogram supports uninterrupted 512×512 generation. The VAE consumes
-the final device buffer in the same process after the denoiser
+Ideogram uses this path for uninterrupted 512×512 generation. The VAE
+consumes the final device buffer in the same process after the denoiser
 releases its weights. The default direct path loads a fresh Qwen
-decoder per job. Editing and resumable generation use the file-backed
-path.
+decoder per job. Ideogram generation at 1024×1024 uses a file-backed
+handoff from denoising to decoding. Editing and resumable generation
+also use the file-backed path.
 
 Set `QWEN_IMAGE21_STUDIO_RESIDENT_GENERATION=1` together with
 `COGNI_IMAGE_GPU_RESIDENT_LATENTS=1` to reuse the decoder in the same
@@ -121,8 +126,9 @@ image job slot.
 
 ## Preview and continue a generation
 
-Choose **Make a resumable preview**, then generate. The native model runs the
-first six steps of its 12-step schedule. The VAE decodes a clean
+Choose **Make a resumable preview**, then generate. For Ideogram this
+option is available at 512×512. The native model runs the first six
+steps of its 12-step schedule. The VAE decodes a clean
 estimate from the sixth prediction for inspection. Studio saves the
 actual post-step latents and original conditioning in the local library.
 

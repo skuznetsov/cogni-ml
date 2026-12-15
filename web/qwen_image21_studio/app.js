@@ -18,7 +18,7 @@
     dropOverlay: byId("drop-overlay"), note: byId("canvas-note"), historyStrip: byId("history-strip"), revisionLabel: byId("revision-label"), revisionChip: byId("revision-chip"),
     sourceView: byId("source-view-button"), resultView: byId("result-view-button"), modelSelect: byId("model-select"), modelReady: byId("model-ready"), modelDescription: byId("model-description"),
     createSection: byId("create-section"), editSection: byId("edit-section"), contextSection: byId("context-section"), promptEditSection: byId("prompt-edit-section"),
-    generationPrompt: byId("generation-prompt"), generationWidth: byId("generation-width"), generationHeight: byId("generation-height"), generationSeed: byId("generation-seed"), generationSteps: byId("generation-steps"), generationStepsValue: byId("generation-steps-value"), generationPreview: byId("generation-preview"), generateButton: byId("generate-button"), generateActionLabel: byId("generate-action-label"), generateNote: byId("generate-capability-note"),
+    generationPrompt: byId("generation-prompt"), generationWidth: byId("generation-width"), generationHeight: byId("generation-height"), generationSize: byId("generation-size"), generationSizeLabel: byId("generation-size-label"), generationDimensions: byId("generation-dimensions"), generationSeed: byId("generation-seed"), generationSteps: byId("generation-steps"), generationStepsValue: byId("generation-steps-value"), generationPreview: byId("generation-preview"), generateButton: byId("generate-button"), generateActionLabel: byId("generate-action-label"), generateNote: byId("generate-capability-note"),
     generationContextPreview: byId("generation-context-preview"), generationContextButton: byId("preview-generation-context"), generationContextStatus: byId("generation-context-status"), generationContextResult: byId("generation-context-result"),
     previewAction: byId("preview-action"), previewActionTitle: byId("preview-action-title"), previewActionDetail: byId("preview-action-detail"), resumePreviewButton: byId("resume-preview-button"),
     paintTool: byId("paint-tool"), eraseTool: byId("erase-tool"), clearMask: byId("clear-mask-button"), brushSize: byId("brush-size"), brushSizeValue: byId("brush-size-value"), importMask: byId("import-mask-button"), maskHint: byId("mask-hint"),
@@ -242,6 +242,9 @@
     const maximumDimension = positiveInteger(model.max_dimension) || 2048;
     const minimumSteps = positiveInteger(model.steps_min) || 2;
     const maximumSteps = positiveInteger(model.steps_max) || 100;
+    const squareSizes = Array.isArray(model.generation_sizes) ? model.generation_sizes : [];
+    ui.generationSizeLabel.hidden = !squareSizes.length;
+    ui.generationDimensions.hidden = Boolean(squareSizes.length);
     setNumericConstraints(ui.generationWidth, fixedWidth || minimumDimension, fixedWidth || maximumDimension, fixedWidth || dimensionMultiple, fixedWidth);
     setNumericConstraints(ui.generationHeight, fixedHeight || minimumDimension, fixedHeight || maximumDimension, fixedHeight || dimensionMultiple, fixedHeight);
     if (fixedWidth) ui.generationWidth.value = String(fixedWidth);
@@ -322,6 +325,7 @@
 
   function supportsResumablePreview(model) {
     if (!model || model.available === false || !model.can_generate || model.can_preview !== true) return false;
+    if (model.id === "ideogram46" && Number(ui.generationSize.value) !== 512) return false;
     const fixedSteps = positiveInteger(model.fixed_steps);
     if (fixedSteps) return fixedSteps === 12;
     const minimum = positiveInteger(model.steps_min) || 2;
@@ -1042,8 +1046,8 @@
     const maximum = positiveInteger(model.max_dimension) || 2048;
     return {
       prompt,
-      width: positiveInteger(model.fixed_width) || clampDimension(ui.generationWidth.value, minimum, maximum, multiple),
-      height: positiveInteger(model.fixed_height) || clampDimension(ui.generationHeight.value, minimum, maximum, multiple)
+      width: (model.generation_sizes && positiveInteger(ui.generationSize.value)) || positiveInteger(model.fixed_width) || clampDimension(ui.generationWidth.value, minimum, maximum, multiple),
+      height: (model.generation_sizes && positiveInteger(ui.generationSize.value)) || positiveInteger(model.fixed_height) || clampDimension(ui.generationHeight.value, minimum, maximum, multiple)
     };
   }
 
@@ -2115,7 +2119,7 @@
     byId("random-seed-button").addEventListener("click", () => { ui.generationSeed.value = String(Math.floor(Math.random() * 2147483647)); });
     ui.generationSteps.addEventListener("input", () => { ui.generationStepsValue.value = ui.generationSteps.value; });
     ui.generationPrompt.addEventListener("input", updateUi);
-    [ui.generationWidth, ui.generationHeight].forEach((input) => input.addEventListener("input", updateUi));
+    [ui.generationWidth, ui.generationHeight, ui.generationSize].forEach((input) => input.addEventListener("input", updateUi));
     ui.editPrompt.addEventListener("input", updateUi);
     ui.modelSelect.addEventListener("change", () => {
       const previousModel = selectedModel();

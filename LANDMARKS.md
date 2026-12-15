@@ -41727,3 +41727,30 @@ Refresh after source/toolchain/device/model/workload changes.
   under `ideogram-stack-type.log`, `ideogram-full-type/summary.json`, and
   `ideogram-attention.patch`. The performance observation is scoped to
   this device, render order, weights, and source state.
+
+## Studio wide VAE generation A/B at 1024 square (2026-12-15)
+
+- Studio exposes 512 and 1024 square sizes for Ideogram 4.6 native
+  text-to-image generation with the 12-step schedule. Ideogram's
+  resumable preview uses 512 square. The 1024 route hands off latents
+  through a file.
+- The matched Studio HTTP panel ran four pinned prompts for each model
+  and tile on M2 Max. All eight pairs matched FP32 denoise latents,
+  conditioning, and served PNG files byte for byte. Every latent and
+  PNG also matched the earlier native CLI reference. Metal pipeline
+  traces distinguish the original kernel from the wide variant.
+- Mean VAE decode was 25.92 → 20.59 s for Qwen and 20.22 → 17.09 s
+  for Ideogram, with four and three paired wins, respectively. Maximum
+  sampled process-tree physical footprint was 26.52 → 26.53 GiB
+  and 19.86 → 19.86 GiB. Full Studio wall averaged 455.92 → 432.04 s
+  and 379.81 → 380.40 s. The Qwen controls for materials and scene
+  each took about 129 s to load the VAE, compared with about 13 s in
+  the other Qwen runs. Wall time includes this load variability and
+  denoise variation. The wide tile remains opt-in.
+- Both arms used one-shot native file-backed VAE without fallback.
+  A preliminary Qwen resident control crashed during autorelease pool
+  drain after output, and its evidence is separate from the panel.
+  Resume exactness and timing checks for a changed kernel, checkpoint,
+  geometry, device, or VAE residency path.
+- Evidence is in `generation-quality/studio-wide-vae-1024-uM1cxY/`
+  under `REPORT.md`, `timings.csv`, and `verification.json`.
