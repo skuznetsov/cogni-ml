@@ -1189,9 +1189,14 @@ module ML::GGUF
                      else
                        false
                      end
-        wide = wide_shape && (1024..1152).includes?(selection_batch) &&
-               ENV["QWEN_IMAGE21_Q56_WIDE"]? == "1" && ML::Metal::Device.instance.name == "Apple M2 Max"
-        wide_128 = wide && selection_batch == 1024 && ENV["QWEN_IMAGE21_Q56_WIDE_128"]? == "1"
+        # The wide tile is qualified for a cached pair of 4096 rows per image.
+        long_pair = selection_batch == 4096 && batch == 8192
+        default_wide_flag = long_pair ? "1" : "0"
+        wide = wide_shape && (long_pair || (1024..1152).includes?(selection_batch)) &&
+               (ENV["QWEN_IMAGE21_Q56_WIDE"]? || default_wide_flag) == "1" &&
+               ML::Metal::Device.instance.name == "Apple M2 Max"
+        wide_128 = wide && (long_pair || selection_batch == 1024) &&
+                   (ENV["QWEN_IMAGE21_Q56_WIDE_128"]? || default_wide_flag) == "1"
         Qwen35Metal.encode_matmul_to_buffer(encoder, weight, input, output, batch,
           q56_wide: wide, q56_wide_128: wide_128,
           q5_mm128_input_first: wide_128 && ENV["QWEN_IMAGE21_MM128_Q5_INPUT_FIRST"]? != "0",

@@ -41544,3 +41544,30 @@ Refresh after source/toolchain/device/model/workload changes.
   with conditioning already prepared. Repeat the panel and the
   32×64 two-step check after changes to quantized kernel selection,
   paired attention, FP32 Euler, or worker residency.
+
+## Qwen Image 2.1 ordered wide GEMM for long pairs (2026-12-14)
+
+- Apple M2 Max uses the M128 Q5_K/Q6_K kernels for eligible cached denoise
+  pairs with 4,096 image rows per job. The Q5_K dispatch loads activations
+  first. Both kernels retain the K32 accumulation order and K8 MMA order.
+  Set `QWEN_IMAGE21_Q56_WIDE=0` to use M32 for this geometry.
+- With real weights at 8,192 rows, median GPU time fell by 17.0% for
+  Q5_K gate/up, 12.9% for Q6_K down, and 11.7% for Q6_K V. All three
+  projection outputs matched M32 byte for byte. Matching four-layer
+  Metal command groups across complementary 32-layer cached steps gave
+  52.05 to 50.15 s of GPU time per frame for `type+layout` and 44.28
+  to 42.82 s for `materials+scene`. Both schedules produced identical
+  FP32 latents. The second pair's pass totals differed by 14.8%, so
+  use the balanced group sums for the tile comparison.
+- The native worker replay at 1024×1024 and 12 steps produced the same
+  four PNGs and FP32 latent bundles as the previous paired and single
+  runs. It completed both pairs without fallback, with 11 shared
+  projection steps per pair and one VAE load. Mean worker wall time
+  with ready conditioning was 632.27 s per frame, versus 629.50 s in
+  the previous paired session. Sampled physical footprint peaked at
+  27.44 GiB and the worker lifetime peak was 27.67 GiB.
+- Evidence is in `generation-quality/qwen-q56-gemm-batch2/` under
+  `micro/`, `paired-block/20261215T002504Z`,
+  `paired-block/20261215T011351Z`, and `runs/20261215T003105Z`.
+  Repeat the matched step and worker parity checks after changes to
+  tile arithmetic, command boundaries, GPU, geometry, or weights.
