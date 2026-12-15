@@ -41687,3 +41687,43 @@ Refresh after source/toolchain/device/model/workload changes.
   witness under `generation-quality/1024-wide-replay-63mBMp/`.
   Refresh quality observations after a model, precision, prompt,
   resolution, seed, or scheduler change.
+
+## Shared wide VAE convolution at 1024 × 1024 (2026-12-15)
+
+- `COGNI_IMAGE_VAE_IMPLICIT_MMA_WIDE=1` enables a 16-pixel × 32-channel
+  tile on Apple M2 Max for HWIO 3×3 convolutions with stride and padding
+  both 1, input channels divisible by 32, and at least 128 output channels.
+  The four SIMD groups reuse each activation fragment across two output
+  halves. K32 staging retains the original ascending K8 accumulator
+  sequence. Enable the HWIO and implicit MMA flags first. Set the wide
+  flag to `0` to select the original tile.
+- Same-executable A/B with alternating order replayed four pinned 1024px
+  latents per model. Qwen mean decode time fell from 20.926 to 15.369 s
+  and Ideogram from 17.728 to 13.586 s. Decoder process wall time averaged
+  32.462 → 26.487 s and 18.764 → 14.677 s, respectively. Peak physical
+  footprint was 26.32 GiB for Qwen and 19.66–19.68 GiB for Ideogram.
+  All eight pairs matched as raw FP32 pixels and PNG files. Both arms
+  also matched the pinned PNGs and the saved latent hashes.
+- Both native VAE encoders also produced byte-identical reference latents
+  from the same 512px sweater source. The Metal trace recorded both tile
+  variants for both encoders.
+- Evidence is in `generation-quality/1024-ordered-attention-next-r9zdCA/`
+  under `vae-full/summary.json`, `vae-full.log`, and `encode/`. Repeat the route,
+  exactness, and timing checks after changes to the working shapes,
+  checkpoints, GPU, Metal compiler, or accumulation order.
+
+## Ideogram two-lane ordered softmax full-render gate (2026-12-15)
+
+- Sharing the online softmax work across two SIMD lanes preserved
+  results and cut measured GPU time by 6.8% across all 17 interleaved
+  two-layer pairs from the first timestep of the 1024px NF4 type fixture.
+  Every pair matched its frozen-input control activations byte for byte.
+- In the same-binary twelve-step A-then-B native render, denoise time
+  rose from 272.46 to 288.86 s and wall time from 297.88 to 309.30 s.
+  Both latents and PNGs matched the previous pinned outputs. Keep the
+  existing ordered attention kernel. A counterbalanced full render is
+  the next useful timing test for this candidate.
+- Evidence and patch are in `generation-quality/1024-ordered-attention-next-r9zdCA/`
+  under `ideogram-stack-type.log`, `ideogram-full-type/summary.json`, and
+  `ideogram-attention.patch`. The performance observation is scoped to
+  this device, render order, weights, and source state.

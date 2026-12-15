@@ -215,6 +215,54 @@ end
         lease.try(&.close)
       end
     end
+
+    it "keeps wide MMA bit-identical across output-channel tails and uneven row slices" do
+      options = %w(COGNI_IMAGE_VAE_CONV_CONTIGUOUS COGNI_IMAGE_VAE_IMPLICIT_MMA COGNI_IMAGE_VAE_IMPLICIT_MMA_WIDE)
+      previous = options.map { |option| ENV[option]? }
+      lease = ML::Metal::ProcessLease.acquire
+      begin
+        unless ML::Metal::Device.init! && ML::Metal::Device.instance.name == "Apple M2 Max"
+          pending! "Metal convolution A/B requires Apple M2 Max"
+          next
+        end
+
+        ENV[options[0]] = ENV[options[1]] = "1"
+        out_channels = 144
+        output_shape = ML::Shape.new(1, 7, 9, out_channels)
+        bias_values = Array(Float32).new(out_channels) { |i| i * 0.015_f32 }
+        bias = ML::Tensor.from_array(bias_values, ML::Shape.new(out_channels)).to_gpu
+        # Cin=32 uses the wide path. Cin=48 needs the original K16 tail.
+        {32, 48}.each do |channels|
+          input_shape = ML::Shape.new(1, 7, 9, channels)
+          input_values = Array(Float32).new(input_shape.numel) { |i| (i * 23 % 101 - 50) * 0.013_f32 }
+          input = ML::Tensor.from_array(input_values, input_shape).to_gpu
+          weight_shape = ML::Shape.new(out_channels, channels, 3, 3)
+          weight_values = Array(Float32).new(weight_shape.numel) { |i| (i * 17 % 113 - 56) * 0.007_f32 }
+          weight, packed = ML::NN::GPUOps.image_vae_conv2d_weights(weight_values, weight_shape)
+          packed.should be_true
+
+          outputs = {"0", "1"}.map do |mode|
+            ENV[options[2]] = mode
+            output = ML::Tensor.from_array(Array(Float32).new(output_shape.numel, Float32::NAN), output_shape).to_gpu
+            ML::NN::GPUOps.conv2d_forward(input, weight, bias, output,
+              rows_per_command: 3, channel_contiguous: packed)
+            pixels = output.to_cpu!.cpu_data.not_nil!
+            pixels.all?(&.finite?).should be_true
+            pixels.map { |pixel| pixel.unsafe_as(UInt32) }
+          end
+          outputs[1].should eq(outputs[0])
+        end
+      ensure
+        options.zip(previous).each do |option, value|
+          if value
+            ENV[option] = value
+          else
+            ENV.delete(option)
+          end
+        end
+        lease.close
+      end
+    end
   end
 
   describe "Ideogram 4.6 VAE tiled attention dispatch" do

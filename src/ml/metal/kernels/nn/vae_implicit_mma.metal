@@ -2,12 +2,16 @@
 #include <metal_simdgroup_matrix>
 using namespace metal;
 
-// Four SIMD groups compute a 16 output-pixel by 16 output-channel tile,
-// each owning one 8x8 output quadrant.
+// Four SIMD groups compute 16 output pixels by 16 or 32 output channels.
+// Each group owns one 8x8 output fragment per 16-channel half.
 // The activation operand is gathered into threadgroup memory from NHWC for
 // each K panel. The HWIO weight panel is loaded directly from its stored
 // representation into threadgroup memory. No image-sized im2col is created.
+#if defined(COGNI_VAE_IMPLICIT_MMA_WIDE)
+kernel void conv2d_channel_contiguous_implicit_mma_wide(
+#else
 kernel void conv2d_channel_contiguous_implicit_mma(
+#endif
     device const float* input [[buffer(0)]],
     device const float* weight [[buffer(1)]],
     device const float* bias [[buffer(2)]],
@@ -29,8 +33,13 @@ kernel void conv2d_channel_contiguous_implicit_mma(
     uint simd [[simdgroup_index_in_threadgroup]])
 {
     constexpr uint TileM = 16;
+#if defined(COGNI_VAE_IMPLICIT_MMA_WIDE)
+    constexpr uint TileN = 32;
+    constexpr uint TileK = 32;
+#else
     constexpr uint TileN = 16;
     constexpr uint TileK = 16;
+#endif
     constexpr uint Fragment = 8;
     constexpr uint MatrixElements = TileM * TileN;
     constexpr uint ActivationElements = TileM * TileK;
@@ -51,7 +60,15 @@ kernel void conv2d_channel_contiguous_implicit_mma(
     threadgroup float activation_tile[ActivationElements];
     threadgroup float weight_tile[WeightElements];
     threadgroup float output_tile[MatrixElements];
+#if defined(COGNI_VAE_IMPLICIT_MMA_WIDE)
+    // Each SIMD group owns the same 8x8 fragment in both 16-channel halves.
+    simdgroup_float8x8 accumulators[2];
+    for (uint i = 0; i < 2; ++i) {
+        accumulators[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    }
+#else
     simdgroup_float8x8 accumulator = make_filled_simdgroup_matrix<float, 8>(0.0f);
+#endif
     const uint first_matrix_row = (simd >> 1) * Fragment;
     const uint first_matrix_column = (simd & 1u) * Fragment;
 
@@ -101,6 +118,23 @@ kernel void conv2d_channel_contiguous_implicit_mma(
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint fragment_k = 0; fragment_k < TileK; fragment_k += Fragment) {
+#if defined(COGNI_VAE_IMPLICIT_MMA_WIDE)
+            simdgroup_float8x8 activation_matrix0;
+            simdgroup_load(activation_matrix0,
+                activation_tile + first_matrix_row * TileK + fragment_k, TileK);
+            simdgroup_float8x8 weight_matrix0;
+            simdgroup_load(weight_matrix0,
+                weight_tile + fragment_k * TileN + first_matrix_column, TileN);
+            simdgroup_float8x8 weight_matrix1;
+            simdgroup_load(weight_matrix1,
+                weight_tile + fragment_k * TileN + first_matrix_column + 16, TileN);
+            simdgroup_multiply_accumulate(
+                accumulators[0], activation_matrix0, weight_matrix0,
+                accumulators[0]);
+            simdgroup_multiply_accumulate(
+                accumulators[1], activation_matrix0, weight_matrix1,
+                accumulators[1]);
+#else
             simdgroup_float8x8 activation_matrix;
             simdgroup_float8x8 weight_matrix;
             simdgroup_load(activation_matrix,
@@ -109,12 +143,20 @@ kernel void conv2d_channel_contiguous_implicit_mma(
                 weight_tile + fragment_k * TileN + first_matrix_column, TileN);
             simdgroup_multiply_accumulate(
                 accumulator, activation_matrix, weight_matrix, accumulator);
+#endif
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+#if defined(COGNI_VAE_IMPLICIT_MMA_WIDE)
+    simdgroup_store(accumulators[0],
+        output_tile + first_matrix_row * TileN + first_matrix_column, TileN);
+    simdgroup_store(accumulators[1],
+        output_tile + first_matrix_row * TileN + first_matrix_column + 16, TileN);
+#else
     simdgroup_store(accumulator,
         output_tile + first_matrix_row * TileN + first_matrix_column, TileN);
+#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint element = tid; element < MatrixElements; element += 128) {
         const uint row = element / TileN;

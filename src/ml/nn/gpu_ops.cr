@@ -604,6 +604,10 @@ module ML
         implicit_mma = channel_contiguous && kernel_h == 3 && kernel_w == 3 &&
                        ENV["COGNI_IMAGE_VAE_IMPLICIT_MMA"]? == "1" &&
                        Metal::Device.instance.name == "Apple M2 Max"
+        # Aligned K32 panels execute the same K8 fragments as the K16 path.
+        wide_implicit_mma = implicit_mma && stride == 1 && padding == 1 &&
+                            in_channels % 32 == 0 && out_channels >= 128 &&
+                            ENV["COGNI_IMAGE_VAE_IMPLICIT_MMA_WIDE"]? == "1"
         kernel_name = if channel_contiguous
                         "conv2d_channel_contiguous"
                       elsif fuse_relu
@@ -611,7 +615,11 @@ module ML
                       else
                         "conv2d_forward"
                       end
-        pipeline = if implicit_mma
+        pipeline = if wide_implicit_mma
+                     name = "conv2d_channel_contiguous_implicit_mma_wide"
+                     @@pipelines[name] ||= Metal::ComputePipeline.new(
+                       name, "#define COGNI_VAE_IMPLICIT_MMA_WIDE 1\n" + VAE_IMPLICIT_MMA_SOURCE, name)
+                   elsif implicit_mma
                      name = "conv2d_channel_contiguous_implicit_mma"
                      @@pipelines[name] ||= Metal::ComputePipeline.new(name, VAE_IMPLICIT_MMA_SOURCE, name)
                    else
@@ -644,7 +652,9 @@ module ML
             encoder.set_value(first_row.to_u32, 14)
             if implicit_mma
               encoder.set_value(row_count.to_u32, 15)
-              encoder.dispatch_threadgroups({(out_channels + 15) // 16, (row_count * out_w + 15) // 16, 1}, {128, 1, 1})
+              channels_per_group = wide_implicit_mma ? 32 : 16
+              encoder.dispatch_threadgroups({(out_channels + channels_per_group - 1) // channels_per_group,
+                                             (row_count * out_w + 15) // 16, 1}, {128, 1, 1})
             elsif channel_contiguous
               encoder.dispatch_3d(out_channels, out_w, row_count, {32, 4, 1})
             else
