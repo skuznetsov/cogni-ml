@@ -263,7 +263,7 @@ module ML::GGUF
       def self.encode_matmul_to_buffer(
         encoder : ML::Metal::ComputeEncoder, weight : QuantWeight,
         input : ML::MetalBuffer, output : ML::MetalBuffer, batch : Int32,
-        *, fast_mma : Bool = false, route_batch : Int32? = nil,
+        *, fast_mma : Bool = false, route_batch : Int32? = nil, long_projection_tiles : Bool = false,
       ) : Bool
         false
       end
@@ -276,7 +276,7 @@ module ML::GGUF
       def self.encode_matmul_to_buffer(
         encoder : ML::Metal::ComputeEncoder, weight : QuantWeight,
         input : ML::MetalBuffer, output : ML::MetalBuffer, batch : Int32,
-        *, fast_mma : Bool = false, route_batch : Int32? = nil,
+        *, fast_mma : Bool = false, route_batch : Int32? = nil, long_projection_tiles : Bool = false,
       ) : Bool
         return false unless weight.type.q8_0? && batch > 0 && weight.out_dim > 0 && weight.in_dim > 0 && weight.in_dim % 32 == 0
         return false unless weight.raw.size.to_i64 == weight.out_dim.to_i64 * (weight.in_dim // 32) * 34_i64
@@ -292,7 +292,8 @@ module ML::GGUF
           name = REGISTER4_KERNEL
           if ENV["QWEN_IMAGE21_Q8_STATIC_SLOTS"]? == "1"
             name = STATIC_REGISTER4_KERNEL
-            if 1024 <= selection_batch <= 1536 && ENV["QWEN_IMAGE21_Q8_STATIC_8_ROWS"]? == "1"
+            if (long_projection_tiles || (1024..1536).includes?(selection_batch)) &&
+               ENV["QWEN_IMAGE21_Q8_STATIC_8_ROWS"]? == "1"
               name = STATIC_REGISTER8_ROWS_KERNEL
             end
           end
@@ -922,6 +923,18 @@ module ML::GGUF
       end
     end
 
+    # Called only for a resident single image on a cache hit. A negative
+    # image ID denotes a text token, so reference image prefixes stay on the
+    # existing projection route.
+    def self.long_cached_projection_tiles?(device : String, heads : Int32, head_dim : Int32,
+                                           image_ids : Array(Int32), prefix_tokens : Int32, dense_suffix : Bool,
+                                           setting : String? = ENV["QWEN_IMAGE21_LONG_ORDERED_PROJECTIONS"]?) : Bool
+      return false unless setting == "1" && device == "Apple M2 Max" && heads == 32 && head_dim == 128 && dense_suffix
+      return false unless (1..LONG_MAX_PREFIX_TOKENS).includes?(prefix_tokens) &&
+                          image_ids.size - prefix_tokens == LONG_IMAGE_TOKENS
+      (0...prefix_tokens).all? { |index| image_ids[index] < 0 }
+    end
+
     # The caller has already established a dense suffix and the M2 Max vector route.
     def self.dense_suffix_kernel(query_tokens : Int32, heads : Int32,
                                  setting : String? = ENV["QWEN_IMAGE21_ATTENTION_QUERY16"]?) : String
@@ -1204,7 +1217,7 @@ module ML::GGUF
       private def self.encode_shared_projection(
         encoder : ML::Metal::ComputeEncoder, weight : QuantWeight,
         input : ML::MetalBuffer, output : ML::MetalBuffer, batch : Int32,
-        *, route_batch : Int32? = nil,
+        *, route_batch : Int32? = nil, long_projection_tiles : Bool = false,
       ) : Bool
         selection_batch = route_batch || batch
         wide_shape = if weight.type.q5_k?
@@ -1214,13 +1227,14 @@ module ML::GGUF
                      else
                        false
                      end
-        # The wide tile is qualified for a cached pair of 4096 rows per image.
+        # The paired and single resident routes both use 4096 rows per image.
         long_pair = selection_batch == 4096 && batch == 8192
+        long_single = long_projection_tiles && selection_batch == 4096 && batch == 4096
         default_wide_flag = long_pair ? "1" : "0"
-        wide = wide_shape && (long_pair || (1024..1152).includes?(selection_batch)) &&
+        wide = wide_shape && (long_pair || long_single || (1024..1152).includes?(selection_batch)) &&
                (ENV["QWEN_IMAGE21_Q56_WIDE"]? || default_wide_flag) == "1" &&
                ML::Metal::Device.instance.name == "Apple M2 Max"
-        wide_128 = wide && (long_pair || selection_batch == 1024) &&
+        wide_128 = wide && (long_pair || long_single || selection_batch == 1024) &&
                    (ENV["QWEN_IMAGE21_Q56_WIDE_128"]? || default_wide_flag) == "1"
         Qwen35Metal.encode_matmul_to_buffer(encoder, weight, input, output, batch,
           q56_wide: wide, q56_wide_128: wide_128,
@@ -1231,21 +1245,22 @@ module ML::GGUF
       private def self.encode_quant_projection(
         encoder : ML::Metal::ComputeEncoder, weight : QuantWeight,
         input : ML::MetalBuffer, output : ML::MetalBuffer, batch : Int32,
-        *, fast_mma : Bool = false, route_batch : Int32? = nil,
+        *, fast_mma : Bool = false, route_batch : Int32? = nil, long_projection_tiles : Bool = false,
       ) : Bool
         if (fast_mma || q8_batch_enabled?(batch, route_batch)) && weight.type.q8_0?
           return true if QwenImage21MetalQ8.encode_matmul_to_buffer(
             encoder, weight, input, output, batch,
-            fast_mma: fast_mma, route_batch: route_batch,
+            fast_mma: fast_mma, route_batch: route_batch, long_projection_tiles: long_projection_tiles,
           )
         end
-        encode_shared_projection(encoder, weight, input, output, batch, route_batch: route_batch)
+        encode_shared_projection(encoder, weight, input, output, batch,
+          route_batch: route_batch, long_projection_tiles: long_projection_tiles)
       end
 
       private def self.encode_qkv_projection(
         encoder : ML::Metal::ComputeEncoder, weight : QuantWeight,
         input : ML::MetalBuffer, output : ML::MetalBuffer, batch : Int32,
-        *, fast_mma : Bool = false, route_batch : Int32? = nil,
+        *, fast_mma : Bool = false, route_batch : Int32? = nil, long_projection_tiles : Bool = false,
       ) : Bool
         if weight.type.bf16?
           return QwenImage21MetalBF16.encode_matmul_to_buffer(
@@ -1254,7 +1269,7 @@ module ML::GGUF
         end
         encode_quant_projection(
           encoder, weight, input, output, batch,
-          fast_mma: fast_mma, route_batch: route_batch,
+          fast_mma: fast_mma, route_batch: route_batch, long_projection_tiles: long_projection_tiles,
         )
       end
 
@@ -1262,21 +1277,21 @@ module ML::GGUF
         encoder : ML::Metal::ComputeEncoder, weights : QwenImage21BlockWeights,
         input : ML::MetalBuffer, q : ML::MetalBuffer, k : ML::MetalBuffer,
         v : ML::MetalBuffer, batch : Int32,
-        *, fast_mma : Bool = false, route_batch : Int32? = nil,
+        *, fast_mma : Bool = false, route_batch : Int32? = nil, long_projection_tiles : Bool = false,
       ) : Bool
         has_bf16 = weights.to_q.type.bf16? || weights.to_k.type.bf16? || weights.to_v.type.bf16?
         if has_bf16 || fast_mma || q8_batch_enabled?(batch, route_batch)
           return encode_qkv_projection(
                    encoder, weights.to_q, input, q, batch,
-                   fast_mma: fast_mma, route_batch: route_batch,
+                   fast_mma: fast_mma, route_batch: route_batch, long_projection_tiles: long_projection_tiles,
                  ) &&
                  encode_qkv_projection(
                    encoder, weights.to_k, input, k, batch,
-                   fast_mma: fast_mma, route_batch: route_batch,
+                   fast_mma: fast_mma, route_batch: route_batch, long_projection_tiles: long_projection_tiles,
                  ) &&
                  encode_qkv_projection(
                    encoder, weights.to_v, input, v, batch,
-                   fast_mma: fast_mma, route_batch: route_batch,
+                   fast_mma: fast_mma, route_batch: route_batch, long_projection_tiles: long_projection_tiles,
                  )
         end
         Qwen35Metal.encode_matmul_many_to_buffers(
@@ -1844,6 +1859,9 @@ module ML::GGUF
         dim = config.hidden_dim
         intermediate = config.intermediate_dim
         dense_attention = QwenImage21MetalAttentionPolicy.cached_dense_suffix?(image_ids, valid, prefix_tokens)
+        long_projection_tiles = !!resident_input && QwenImage21MetalAttentionPolicy.long_cached_projection_tiles?(
+          ML::Metal::Device.instance.name, config.heads, config.head_dim, image_ids, prefix_tokens, dense_attention,
+        )
         fast_q8, fast_attention = if resident_input && config.head_dim == 128 && config.heads == 32
                                     QwenImage21MetalFastMmaPolicy.routes(
                                       ML::Metal::Device.instance.name, image_ids, valid, prefix_tokens,
@@ -1933,13 +1951,19 @@ module ML::GGUF
               { {weights.to_q, q_buf, "q_projection"},
                 {weights.to_k, active_k_buf, "k_projection"},
                 {weights.to_v, active_v_buf, "v_projection"} }.each do |weight, output, phase|
-                unless encode_qkv_projection(encoder, weight, norm1_buf, output, active_tokens, fast_mma: fast_q8)
+                unless encode_qkv_projection(
+                         encoder, weight, norm1_buf, output, active_tokens,
+                         fast_mma: fast_q8, long_projection_tiles: long_projection_tiles,
+                       )
                   raise ArgumentError.new("no resident Metal route for #{phase}")
                 end
                 command, encoder = phase_boundary(probe, command, encoder, phase)
               end
             else
-              unless encode_qkv(encoder, weights, norm1_buf, q_buf, active_k_buf, active_v_buf, active_tokens, fast_mma: fast_q8)
+              unless encode_qkv(
+                       encoder, weights, norm1_buf, q_buf, active_k_buf, active_v_buf, active_tokens,
+                       fast_mma: fast_q8, long_projection_tiles: long_projection_tiles,
+                     )
                 raise ArgumentError.new("no resident Metal route for Q/K/V projections")
               end
             end
@@ -1967,7 +1991,8 @@ module ML::GGUF
             )
             command, encoder = phase_boundary(probe, command, encoder, "attention")
             unless encode_quant_projection(
-                     encoder, weights.to_out, attended_buf, projected_buf, active_tokens, fast_mma: fast_q8,
+                     encoder, weights.to_out, attended_buf, projected_buf, active_tokens,
+                     fast_mma: fast_q8, long_projection_tiles: long_projection_tiles,
                    )
               raise ArgumentError.new("no resident Metal route for attention output projection")
             end
@@ -1978,7 +2003,8 @@ module ML::GGUF
             )
             command, encoder = phase_boundary(probe, command, encoder, "norm_gate")
             unless encode_shared_projection(
-                     encoder, weights.gate_up, norm2_buf, fused_buf, active_tokens
+                     encoder, weights.gate_up, norm2_buf, fused_buf, active_tokens,
+                     long_projection_tiles: long_projection_tiles,
                    )
               raise ArgumentError.new("no resident Metal route for gate/up projection")
             end
@@ -1986,7 +2012,8 @@ module ML::GGUF
             encode_swiglu(encoder, fused_buf, activated_buf, active_tokens, intermediate)
             command, encoder = phase_boundary(probe, command, encoder, "swiglu")
             unless encode_shared_projection(
-                     encoder, weights.mlp_out, activated_buf, mlp_buf, active_tokens
+                     encoder, weights.mlp_out, activated_buf, mlp_buf, active_tokens,
+                     long_projection_tiles: long_projection_tiles,
                    )
               raise ArgumentError.new("no resident Metal route for MLP output projection")
             end

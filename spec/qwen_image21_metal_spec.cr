@@ -158,6 +158,24 @@ describe ML::GGUF::QwenImage21MetalAttentionPolicy do
     source.should contain("if (!isfinite(value)) return value;")
     source.should contain("attention_stages_valid")
   end
+
+  it "admits ordered long projections only for the qualified text-only prefix and dense image suffix" do
+    policy = ML::GGUF::QwenImage21MetalAttentionPolicy
+    device = "Apple M2 Max"
+    prefix = 120
+    ids = Array(Int32).new(prefix, -1) + Array(Int32).new(4096, 0)
+
+    policy.long_cached_projection_tiles?(device, 32, 128, ids, prefix, true, "1").should be_true
+    policy.long_cached_projection_tiles?(device, 32, 128, ids, prefix, true, nil).should be_false
+    policy.long_cached_projection_tiles?(device, 32, 128, ids, prefix, true, "0").should be_false
+    policy.long_cached_projection_tiles?(device, 32, 128, ids, prefix, false, "1").should be_false
+    policy.long_cached_projection_tiles?("Apple M3 Max", 32, 128, ids, prefix, true, "1").should be_false
+    policy.long_cached_projection_tiles?(device, 32, 64, ids, prefix, true, "1").should be_false
+    policy.long_cached_projection_tiles?(device, 32, 128, ids[0...-1], prefix, true, "1").should be_false
+
+    ids[0] = 1
+    policy.long_cached_projection_tiles?(device, 32, 128, ids, prefix, true, "1").should be_false
+  end
 end
 
 describe ML::GGUF::QwenImage21MetalFastMmaPolicy do

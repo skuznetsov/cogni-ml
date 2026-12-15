@@ -41629,3 +41629,23 @@ Refresh after source/toolchain/device/model/workload changes.
   `replay/runs/full/comparison.json`. Refresh route and byte checks
   after changes to GPU or driver, weights, tile arithmetic, or
   geometry. Repeat paired timing before extending the performance claim.
+
+## Qwen Image 2.1 wide projections for cached single-image denoise (2026-12-15)
+
+- `QWEN_IMAGE21_LONG_ORDERED_PROJECTIONS=1` admits the M2 Max resident
+  cached single-image geometry with 4,096 dense image rows, 32 heads of
+  width 128 and a text-only prefix of up to 512 tokens. It allows the
+  existing 4×8 static Q8_0 and M128 Q5_K/Q6_K tiles under their
+  existing quant and shape flags. The K order is preserved. The route
+  guard excludes reference prefixes. Set the new flag to `0` to roll
+  back.
+- In the matched 1024×1024, 12-step native panel, mean wall with ready
+  conditioning was 408.96 → 362.33 s and denoise was 380.87 → 332.53 s.
+  Cached GPU command time was 327.76 → 277.19 s. The unmodified first
+  step averaged 43.85 → 43.56 s. Sampled physical footprint peaked at
+  26.71 → 27.04 GiB. All four FP32 latent bundles and PNGs matched
+  both arms and the previous ordered-attention run byte for byte.
+- Evidence is in `generation-quality/1024-wide-replay-63mBMp/` under
+  `verified-matrix.json`, `timings.csv` and `qwen/runs/full/`. Repeat
+  the matched panel after changes to the GPU, weights, projection
+  tile arithmetic, eligibility proof, or worker residency.
