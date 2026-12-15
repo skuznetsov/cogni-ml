@@ -41811,3 +41811,25 @@ Refresh after source/toolchain/device/model/workload changes.
   `runs/pipeline-witness.json`, and `encode/verification.json`. Repeat
   the switch gate after changes to VAE routing, worker lifecycle, device,
   or checkpoints.
+
+## Qwen Image denoise across fresh and switched Studio sessions (2026-12-15)
+
+- The matched-cache 1024-square, 12-step panel on M2 Max at `d8263b7c`
+  ran four fresh Studio processes in ABBA order. Both switched blocks
+  rendered Qwen and Ideogram before returning to Qwen. Two prompts got
+  faster and two slower after the switch. Mean denoise was
+  363.57 → 367.88 s, with DiT GPU command time 351.89 → 356.30 s.
+  The earlier sequential switch comparison was 53.63 s slower on
+  average, with 53.51 s in DiT GPU commands and no thermal telemetry.
+- The new panel observed frequency-dependent slowdowns in both arms.
+  Cached `materials` steps at 1313 and 764 MHz took 22.51 and 38.83 s
+  with matched Metal work counts. GPU time times active frequency varied
+  by about 0.4%. Other variation remained at similar frequencies.
+- All four prompt pairs matched conditioning, FP32 latents, and served
+  PNGs byte for byte. All eight renders used the resident wide VAE
+  with zero fallbacks. The maximum sampled combined process footprint
+  was 27.51 GiB fresh and 27.26 GiB after switching.
+- Evidence is in `generation-quality/studio-switch-cause-NuZPWC/`
+  under `REPORT.md`, `runs/metal-steps.csv`, and
+  `runs/independent-verification.json`. Repeat the paired profile
+  after runtime, workload, device, or power regime changes.
