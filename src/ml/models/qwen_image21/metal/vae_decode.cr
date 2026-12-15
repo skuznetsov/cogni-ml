@@ -582,7 +582,8 @@ module ML::QwenImage21::Metal::VaeDecode
         unless biases.size == @output_channels
           raise ArgumentError.new("invalid Qwen-Image 2.1 VAE bias shape for #{prefix}")
         end
-        @weight, @channel_contiguous = ML::NN::GPUOps.image_vae_conv2d_weights(weights, ML::Shape.new(shape))
+        @weight, @channel_contiguous = ML::NN::GPUOps.image_vae_conv2d_weights(weights, ML::Shape.new(shape),
+          wide_vae_by_default: true)
         @bias = ML::Tensor.from_array(biases, ML::Shape.new([@output_channels])).to_gpu
       end
 
@@ -612,7 +613,7 @@ module ML::QwenImage21::Metal::VaeDecode
         rows_per_command = (MAX_MACS_PER_COMMAND // macs_per_row).clamp(1_i64, output_height.to_i64).to_i32
         ML::NN::GPUOps.conv2d_forward(input, @weight, @bias, output,
           stride: stride, padding: padding, rows_per_command: rows_per_command,
-          channel_contiguous: @channel_contiguous)
+          channel_contiguous: @channel_contiguous, wide_vae_by_default: true)
         output
       end
     end

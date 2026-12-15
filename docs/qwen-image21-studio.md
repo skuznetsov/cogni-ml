@@ -61,11 +61,12 @@ use one-shot decoding on a memory-constrained host. Set
 hits, and the worker's Metal allocation counters to stderr. The
 standalone generation script uses one-shot decoding by default.
 
-On Apple M2 Max, set `COGNI_IMAGE_VAE_CONV_CONTIGUOUS=1`,
-`COGNI_IMAGE_VAE_IMPLICIT_MMA=1`, and `COGNI_IMAGE_VAE_IMPLICIT_MMA_WIDE=1`
-before launching Studio to use the wider Metal tile for eligible 3×3 VAE
-convolutions in both models. Set the wide flag to `0` to select the
-original MMA tile.
+On Apple M2 Max, Qwen Image 2.1 uses the wider Metal tile by default for
+eligible 3×3 convolutions in native VAE encode and decode. Set
+`COGNI_IMAGE_VAE_IMPLICIT_MMA_WIDE=0` before launching Studio to select the
+original MMA tile. Set `COGNI_IMAGE_VAE_IMPLICIT_MMA=0` to use scalar HWIO
+convolution or `COGNI_IMAGE_VAE_CONV_CONTIGUOUS=0` to use OIHW convolution.
+Ideogram 4.6 enables the wider tile with all three flags set to `1`.
 
 To pass denoised latents directly to the VAE on Metal, set
 `COGNI_IMAGE_GPU_RESIDENT_LATENTS=1` when starting Studio or either

@@ -544,9 +544,10 @@ module ML
       end
 
       # Keep VAE checkpoint weights in OIHW unless the exact HWIO Metal path is enabled.
-      def image_vae_conv2d_weights(values : Array(Float32), shape : Shape) : {Tensor, Bool}
+      def image_vae_conv2d_weights(values : Array(Float32), shape : Shape, *, wide_vae_by_default : Bool = false) : {Tensor, Bool}
         out_channels, in_channels, kernel_h, kernel_w = shape.to_a
-        unless ENV["COGNI_IMAGE_VAE_CONV_CONTIGUOUS"]? == "1" &&
+        default_flag = wide_vae_by_default ? "1" : "0"
+        unless ENV.fetch("COGNI_IMAGE_VAE_CONV_CONTIGUOUS", default_flag) == "1" &&
                Metal::Device.instance.name == "Apple M2 Max" &&
                kernel_h == kernel_w && kernel_h.in?({1, 3}) && out_channels >= 64 &&
                (out_channels % 32 == 0 || out_channels == 144)
@@ -580,6 +581,7 @@ module ML
         fuse_relu : Bool = false,
         rows_per_command : Int32? = nil,
         channel_contiguous : Bool = false,
+        wide_vae_by_default : Bool = false,
       ) : Nil
         ensure_initialized
 
@@ -601,13 +603,14 @@ module ML
         out_w = (in_w + 2 * padding - kernel_w) // stride + 1
 
         use_bias = bias ? 1_u32 : 0_u32
+        default_flag = wide_vae_by_default ? "1" : "0"
         implicit_mma = channel_contiguous && kernel_h == 3 && kernel_w == 3 &&
-                       ENV["COGNI_IMAGE_VAE_IMPLICIT_MMA"]? == "1" &&
+                       ENV.fetch("COGNI_IMAGE_VAE_IMPLICIT_MMA", default_flag) == "1" &&
                        Metal::Device.instance.name == "Apple M2 Max"
         # Aligned K32 panels execute the same K8 fragments as the K16 path.
         wide_implicit_mma = implicit_mma && stride == 1 && padding == 1 &&
                             in_channels % 32 == 0 && out_channels >= 128 &&
-                            ENV["COGNI_IMAGE_VAE_IMPLICIT_MMA_WIDE"]? == "1"
+                            ENV.fetch("COGNI_IMAGE_VAE_IMPLICIT_MMA_WIDE", default_flag) == "1"
         kernel_name = if channel_contiguous
                         "conv2d_channel_contiguous"
                       elsif fuse_relu

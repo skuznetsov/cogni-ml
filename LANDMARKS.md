@@ -41783,3 +41783,31 @@ Refresh after source/toolchain/device/model/workload changes.
   `runs/peak-memory.csv`. Repeat the single-worker replay and HTTP panel
   when thread scheduling, the runtime, device, checkpoint, or tile
   eligibility changes.
+
+## Qwen Image wide VAE default after a Studio model switch (2026-12-15)
+
+- The shared Qwen VAE convolution layer requests HWIO and implicit MMA
+  by default for eligible Apple M2 Max shapes. The original device and
+  shape guards apply. Set `COGNI_IMAGE_VAE_IMPLICIT_MMA_WIDE=0` to restore
+  the original MMA tile. Ideogram continues to use its explicit opt-in.
+- One Studio process rendered Qwen, then Ideogram at 512 square, then
+  four Qwen prompts at 1024 square and 12 steps with all three VAE
+  overrides absent. Both Qwen workers exited on the Ideogram switch.
+  The new Qwen generation worker built the wide pipeline and served all
+  four requests with one cold VAE load and three cache hits. The resident
+  generation and decode paths completed without worker fallback.
+- All four FP32 latent files, conditioning payloads, and served PNGs
+  matched both arms of the prior resident panel byte for byte. The
+  sampled combined physical footprint peaked at 27.85 GiB on `scene`,
+  compared with 27.47 GiB in the prior wide arm. Mean Studio wall through
+  PNG fetch was 419.40 s, including 381.39 s of denoising and 22.49 s of
+  VAE decode. This sequential switch replay had a slower denoise than
+  the prior A/B and a different cold-to-warm request distribution.
+- The saved `type` latent decoded to the pinned PNG with the explicit
+  narrow MMA override. The unflagged 512-square sweater encoder used
+  the wide kernel and matched the former OIHW path byte for byte.
+- Evidence is in `generation-quality/studio-wide-default-switch-xQLnQ5/`
+  under `REPORT.md`, `runs/independent-verification.json`,
+  `runs/pipeline-witness.json`, and `encode/verification.json`. Repeat
+  the switch gate after changes to VAE routing, worker lifecycle, device,
+  or checkpoints.
