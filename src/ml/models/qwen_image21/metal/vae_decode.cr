@@ -3,6 +3,9 @@ require "../../../core/tensor"
 require "../../../formats/safetensors/reader"
 require "../../../metal/dispatch"
 require "../../../nn/gpu_ops"
+{% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+  require "fiber/execution_context/isolated"
+{% end %}
 
 module ML::QwenImage21::Metal::VaeDecode
   FORMAT          = "qwen-image21-latents-v1"
@@ -350,6 +353,37 @@ module ML::QwenImage21::Metal::VaeDecode
         @reader.close
       end
 
+      # Read the still-image decoder in file order. The normal mmap reader
+      # remains authoritative and builds all Metal weights on the owner thread.
+      def prefetch_decoder : Int64
+        ranges = [] of Tuple(Int64, Int64)
+        @reader.tensors.sort_by(&.data_start).each do |info|
+          next unless info.name.starts_with?("decoder.") || info.name.starts_with?("post_quant_conv.")
+          next if info.name.includes?(".upsampler.time_conv.")
+          if (last = ranges.last?) && last[1] == info.data_start
+            ranges[-1] = {last[0], info.data_end}
+          else
+            ranges << {info.data_start, info.data_end}
+          end
+        end
+
+        buffer = Bytes.new(1024 * 1024)
+        total = 0_i64
+        File.open(@reader.path, "rb") do |io|
+          ranges.each do |first, limit|
+            io.seek(@reader.data_offset + first)
+            remaining = limit - first
+            while remaining > 0
+              size = Math.min(remaining, buffer.size).to_i
+              io.read_fully(buffer[0, size])
+              remaining -= size
+              total += size
+            end
+          end
+        end
+        total
+      end
+
       def has?(name : String) : Bool
         !@reader.tensor(name).nil?
       end
@@ -370,6 +404,70 @@ module ML::QwenImage21::Metal::VaeDecode
           raise ArgumentError.new("invalid Qwen-Image 2.1 VAE tensor extent for #{name}")
         end
         @reader.read_tensor_f32(info)
+      end
+    end
+
+    # A hint only. Always join on exit, including denoise failure. Keep the
+    # decoder and its Metal allocation lifetime outside the DiT lifetime.
+    class DecoderPreload
+      @context : Fiber::ExecutionContext::Isolated?
+      @failure : Exception?
+      @started : Time::Instant?
+      @finished : Time::Instant?
+      @bytes = 0_i64
+
+      def self.enabled?(cached : Bool, device : String, height : Int32, width : Int32,
+                        setting : String? = ENV["QWEN_IMAGE21_VAE_OVERLAP"]?) : Bool
+        setting == "1" && !cached && device == "Apple M2 Max" && height == 64 && width == 64
+      end
+
+      def initialize(@model_dir : String)
+      end
+
+      def start : Nil
+        raise "VAE preload already started" if @context || @failure
+        begin
+          @context = Fiber::ExecutionContext::Isolated.new("qwen-vae-prefetch") do
+            begin
+              @started = Time.instant
+              checkpoint = DecoderCheckpoint.new(File.join(@model_dir, "vae", "diffusion_pytorch_model.safetensors"))
+              begin
+                @bytes = checkpoint.prefetch_decoder
+              ensure
+                checkpoint.close
+              end
+              @finished = Time.instant
+            rescue ex
+              @failure = ex
+            end
+          end
+        rescue ex
+          @failure = ex
+        end
+      end
+
+      def finish(denoised_at : Time::Instant, timing : Bool = false) : Int64?
+        wait_started = Time.instant
+        @context.try(&.wait)
+        waited = Time.instant - wait_started
+        if error = @failure
+          puts "vae_overlap_skipped reason=#{error.class}" if timing
+          return nil
+        end
+        return nil if @bytes == 0
+        if timing
+          started = @started.not_nil!
+          finished = @finished.not_nil!
+          hidden = ({finished, denoised_at}.min - started).clamp(Time::Span.zero, finished - started)
+          puts "vae_overlap_bytes=#{@bytes}"
+          puts "vae_overlap_done load_ms=#{(finished - started).total_milliseconds.round(3)} " \
+               "hidden_ms=#{hidden.total_milliseconds.round(3)} wait_ms=#{waited.total_milliseconds.round(3)}"
+        end
+        @bytes
+      end
+
+      def close : Nil
+        @context.try(&.wait)
       end
     end
 
@@ -838,12 +936,12 @@ module ML::QwenImage21::Metal::VaeDecode
       end
 
       # The caller owns the normalized DiT output through this synchronous decode.
-      def decode_rgba_f32(latents : ML::MetalBuffer, height : Int32, width : Int32) : Array(Float32)
+      def decode_rgba_f32(latents : ML::MetalBuffer, height : Int32, width : Int32, *, reclaim_scratch : Bool = false) : Array(Float32)
         activation = Kernels.denormalize_latents(latents, height, width, @latent_means, @latent_stds)
-        decode_activation(activation, height, width)
+        decode_activation(activation, height, width, reclaim_scratch: reclaim_scratch)
       end
 
-      private def decode_activation(activation : ML::Tensor, height : Int32, width : Int32) : Array(Float32)
+      private def decode_activation(activation : ML::Tensor, height : Int32, width : Int32, *, reclaim_scratch : Bool = false) : Array(Float32)
         activation = @post_quant.forward(activation)
         activation = @conv_in.forward(activation)
         assert_shape!(activation, height, width, 1152, "conv_in")
@@ -851,6 +949,9 @@ module ML::QwenImage21::Metal::VaeDecode
 
         @up_blocks.each_with_index do |block, index|
           activation = block.forward(activation)
+          # After the last spatial upsample only its output is needed by the
+          # full-resolution residual block. Retire dead Metal temporaries now.
+          GC.collect if reclaim_scratch && index == 3
           # The first four blocks double spatial dimensions; the fifth keeps
           # them fixed while reducing the decoder width to 144 channels.
           scale_shift = index < 4 ? index + 1 : 4

@@ -326,15 +326,18 @@ end
 
 private def decode_resident_rgba(model_dir : String, output_path : String,
                                  latents : ML::MetalBuffer, height : Int32, width : Int32,
-                                 decoder : ML::QwenImage21::Metal::VaeDecode::Decoder?) : ML::QwenImage21::Metal::VaeDecode::Decoder
+                                 decoder : ML::QwenImage21::Metal::VaeDecode::Decoder?,
+                                 preload : ML::QwenImage21::Metal::VaeDecode::DecoderPreload? = nil,
+                                 denoised_at : Time::Instant = Time.instant) : ML::QwenImage21::Metal::VaeDecode::Decoder
   {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
     result = decoder
     ML::Metal::AutoreleasePool.with_pool do
       puts "studio_stage=decoding"
       load_started = Time.instant
+      preload.try { |task| task.finish(denoised_at, ENV["QWEN_IMAGE21_STEP_TIMING"]? == "1") }
       active_decoder = (result || ML::QwenImage21::Metal::VaeDecode::Decoder.new(model_dir)).not_nil!
       decode_started = Time.instant
-      pixels = active_decoder.decode_rgba_f32(latents, height, width)
+      pixels = active_decoder.decode_rgba_f32(latents, height, width, reclaim_scratch: !preload.nil?)
       png_started = Time.instant
       image_height = height * ML::QwenImage21::Metal::VaeDecode::SPATIAL_SCALE
       image_width = width * ML::QwenImage21::Metal::VaeDecode::SPATIAL_SCALE
@@ -489,6 +492,17 @@ private def run_direct_generation(
     puts "denoising prompt=#{conditioning.prompt.inspect} image=#{conditioning.image_width}x#{conditioning.image_height} seed=#{conditioning.seed} steps=#{steps} solver=#{solver.label} model_timestep_precision=#{timestep_precision.label} latent_state_precision=#{latent_state_precision.label}"
 
     observers = build_generation_observers(stack, step_latent_dir, loaded_at)
+    preload = if steps > 1 && ML::QwenImage21::Metal::VaeDecode::DecoderPreload.enabled?(
+                   cache_hit, ML::Metal::Device.instance.name, conditioning.latent_height, conditioning.latent_width,
+                 )
+                ML::QwenImage21::Metal::VaeDecode::DecoderPreload.new(model_dir)
+              end
+    start_preload = preload.try do |task|
+      -> {
+        puts "vae_overlap_start step=#{steps}" if observers[:step]
+        task.start
+      }
+    end
     rebind = if windowed && prestep == "hybrid"
                -> {
                  started = Time.instant
@@ -521,6 +535,7 @@ private def run_direct_generation(
           step_latent_snapshot_observer: observers[:snapshot],
           timestep_precision: timestep_precision,
           before_first_cache_hit: rebind,
+          before_last_target_submit: start_preload,
         )
       end
       result = gpu_result.not_nil!
@@ -537,7 +552,7 @@ private def run_direct_generation(
              "dit_release_ms=#{(released_at - denoised_at).total_milliseconds.round(3)}"
 
         decoder = decode_resident_rgba(model_dir, image_path, result.buffer,
-          conditioning.latent_height, conditioning.latent_width, decoder)
+          conditioning.latent_height, conditioning.latent_width, decoder, preload, denoised_at)
         if ENV["COGNI_IMAGE_DUMP_GPU_LATENTS"]? == "1"
           dump_started = Time.instant
           write_latent_bundle(output_dir, conditioning, result.read_latents, steps,
@@ -558,6 +573,7 @@ private def run_direct_generation(
       )
       {retained_decoder, reply}
     ensure
+      preload.try(&.close)
       stack.close
       model.close
     end

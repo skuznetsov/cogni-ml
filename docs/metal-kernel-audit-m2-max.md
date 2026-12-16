@@ -1,5 +1,102 @@
 # Metal kernel audit on M2 Max
 
+## Overlapping cold VAE reads on December 16
+
+On `ffcf1af1` the first decoder load traversed a file mapped with
+`MADV_RANDOM`. On four fresh APFS clones of the VAE on the external SSD,
+two plain decoder constructions took 13.102 and 13.095 s. Both incurred
+61,788 page-ins above the initial counter. In the middle two trials,
+reading the decoder prefix in 1 MiB chunks first cost 1.080 s and left
+0.914 and 0.912 s of decoder construction. This isolates the effect of
+sequential I/O from the time hidden behind GPU work.
+
+An initial Studio pilot started the read at the beginning of step 12.
+All 1.067 s of reading fit inside denoise, yet decoder construction
+still took 8.483 s. A 28 s idle delay in isolation retained the pages
+and left 0.925 s of decoder construction. Elapsed time alone did not
+explain the pilot. The pilot was excluded. Its worker memory probe read
+logical writes. We checked the SDK offset for the final probe using
+`ri_lifetime_max_phys_footprint`. The audit rejects a peak below any
+measured footprint for that worker.
+
+The [opt-in worker](qwen-image21-studio.md) starts reading just before
+the final four-layer Metal command of the last target pass. It sorts and
+merges the 128 still-image decoder tensors into five file ranges totalling
+1,012,281,936 bytes. One CPU thread reuses a 1 MiB buffer. No second
+decoder or private copy of all weights is retained. Metal weights are
+constructed on the owner thread after DiT release. The read is advisory
+and the regular decoder still validates and consumes its own checkpoint.
+
+Prefetch alone failed the memory gate. Across four cold Studio pairs,
+mean exposed load fell from 13.082 to 0.936 s, but maximum sampled
+footprint went from 27.277 to 27.307 GiB (+31.6 MiB) despite equal
+Metal peaks. In an isolated scene replay, 224 buffers remained live
+after the fourth upsample. One collection reduced that count to 130
+before the last full-resolution residual block. Tracked peak fell
+from 26.06 to 15.92 GiB. Both PNGs matched. The revised cold path
+includes that collection in the decode timer.
+
+### Cold Studio pairs with scratch reclamation
+
+The same release worker ran with `QWEN_IMAGE21_VAE_OVERLAP=0` (A)
+and `1` (B). Both used hybrid DiT binding, split first attention,
+uniform cached attention, wide VAE and 12 Euler steps at 1024×1024.
+Order was AB, BA, AB, BA. Each request used fresh Studio and worker
+processes and separate external SSD clones. All clones started with
+zero resident pages for DiT (363,717 pages) and VAE (82,458 pages).
+Text encoder storage was shared. Studio time spans enqueue through
+terminal polling. VAE load includes the wait for the reader.
+
+| Prompt and seed | Studio s A / B | Denoise s A / B | VAE load s A / B | Decode s A / B | Peak GiB A / B |
+|---|---:|---:|---:|---:|---:|
+| type 1729 | 316.13 / 338.13 | 260.32 / 298.57 | 13.035 / 0.922 | 19.96 / 17.07 | 27.03 / 16.98 |
+| layout 2917 | 341.17 / 332.56 | 299.76 / 310.16 | 12.968 / 0.953 | 20.87 / 17.46 | 27.01 / 17.20 |
+| materials 4231 | 349.62 / 330.62 | 293.29 / 291.88 | 12.917 / 0.942 | 19.76 / 17.26 | 27.36 / 17.30 |
+| scene 6043 | 333.01 / 321.61 | 295.54 / 299.53 | 12.874 / 0.916 | 19.02 / 16.47 | 27.36 / 16.93 |
+| Mean | 334.98 / 330.73 | 287.23 / 300.03 | 12.948 / 0.933 | 19.90 / 17.06 | 27.19 / 17.10 |
+
+All four reads finished before denoise ended. They took 1.068 s on
+average with no measurable wait. The process disk read counter reached
+its plateau about 2.05 s before decode. Page-ins between the last step
+and the memory peak fell from 61,788–61,811 to zero. Sequential access
+accounts for most of the 12.015 s reduction in exposed load. Only
+1.068 s of actual reading overlapped GPU work.
+
+The sum of step 12, DiT release, VAE load, decode, PNG write and
+latent dump fell on every prompt, averaging 58.27 versus 42.70 s.
+Full requests saved 4.25 s on average (1.27%). GPU commands in steps
+1–11 averaged 259.99 versus 273.49 s before the callback could run.
+On type alone those commands took 38.31 s longer in B, which finished
+22.00 s later overall. One pair per case cannot establish a stable
+whole-request gain. Keep this option off by default.
+
+Peak is the largest sampled sum of Studio, conditioning and generation
+physical footprints. The 0.5 s sampler was supplemented by an independent
+sampler during the last two steps and decode (median interval 25 ms,
+largest gap 111 ms). Samples may miss short peaks and exclude uncharged
+system file cache. Maxima fell from 27.36 to 17.30 GiB. The generation
+worker lifetime high-water mark fell from 27.19 to 17.13 GiB and tracked
+Metal buffers from 26.32 to 16.18 GiB. All three measures fell on every
+pair. They overlap and must not be summed.
+
+All 48 post-Euler samples, conditioning, final latents and both native
+and served PNGs matched byte for byte. The audit checked the previous
+hybrid and frozen references, actual attention dispatch, command counts,
+cold starts and absence of fallback. A one-bit mutation, wrong dispatch
+and missing overlap markers were rejected.
+
+A separate two-decode replay reused one decoder for scene and materials.
+After each request and collection, 128 weight buffers remained.
+Both PNGs matched. The cache hit skipped prefetch and early collection,
+so the isolated Metal high-water mark rose from 15.92 to 26.06 GiB.
+The lower peak in the table applies only to cold requests.
+
+Unset the flag or set it to `0` and restart the worker to roll back.
+Recheck after device, storage, model, driver, geometry, memory pressure,
+GC or command grouping changes. Local evidence under `generation-quality`
+includes `qwen-vae-overlap-wqpNCE` for the prefetch-only trial and
+`qwen-vae-reclaim-34Pgif/panel/RESULTS.md` for the final pairs.
+
 ## Hybrid DiT binding on December 16
 
 Starting from `a88381ef`, use page-aligned weight views and one layer

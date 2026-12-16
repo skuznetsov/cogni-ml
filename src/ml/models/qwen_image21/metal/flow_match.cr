@@ -138,6 +138,7 @@ module ML::GGUF
       step_latent_snapshot_observer : Proc(Int32, Float32, Array(Float32), Nil)? = nil,
       timestep_precision : QwenImage21ModelTimestepPrecision = QwenImage21ModelTimestepPrecision::Float32,
       before_first_cache_hit : Proc(Nil)? = nil,
+      before_last_target_submit : Proc(Nil)? = nil,
     ) : QwenImage21MetalDenoisingResult
       raise ArgumentError.new("img_shapes must contain a target image") if img_shapes.empty?
       QwenImage21TransformerCPU.validate_weights_for_resident(weights, config)
@@ -194,6 +195,7 @@ module ML::GGUF
                              encoder_hidden_states, projected_text, time_input,
                              transformer_mask, layout, weights, config, prefix_tokens,
                              single_image_shape: single_image_shape,
+                             before_final_submit: index == schedule.step_count - 1 ? before_last_target_submit : nil,
                            )
                          end
           transformer_evaluations += 1

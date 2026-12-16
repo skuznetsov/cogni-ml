@@ -1194,6 +1194,7 @@ module ML::GGUF
         image_input : Array(Float32), encoder_hidden : Array(Float32),
         layout : QwenImage21TokenLayout, weights : QwenImage21TransformerWeights,
         *, retain_output_buffer : Bool = false,
+        before_final_submit : Proc(Nil)? = nil,
       ) : QwenImage21MetalProjectedResult
         raise "Metal disabled (cpu_only)"
       end
@@ -1459,6 +1460,7 @@ module ML::GGUF
         image_input : Array(Float32), encoder_hidden : Array(Float32),
         layout : QwenImage21TokenLayout, weights : QwenImage21TransformerWeights,
         *, retain_output_buffer : Bool = false,
+        before_final_submit : Proc(Nil)? = nil,
       ) : QwenImage21MetalProjectedResult
         unless cache.compatible_raw?(
                  image_input, encoder_hidden, input, layout, weights,
@@ -1470,6 +1472,7 @@ module ML::GGUF
           nil, token_count, nil, positions, image_ids, layers, config,
           key_valid, cache, nil, output_weight, input,
           retain_output_buffer: retain_output_buffer,
+          before_final_submit: before_final_submit,
         )
         QwenImage21MetalProjectedResult.new(
           result.hidden, result.stats, result.take_output_buffer,
@@ -1893,6 +1896,7 @@ module ML::GGUF
         final_scales : Array(Float32)?, output_weight : QuantWeight?,
         resident_input : QwenImage21MetalResidentInput? = nil,
         *, retain_output_buffer : Bool = false,
+        before_final_submit : Proc(Nil)? = nil,
       ) : QwenImage21MetalBlockResult
         if input = resident_input
           validate_resident_input(input, token_count, positions, image_ids,
@@ -2130,6 +2134,9 @@ module ML::GGUF
               raise ArgumentError.new("no resident Metal route for final output projection")
             end
           end
+          # Earlier layer batches have drained. A cold decoder can now read
+          # ahead while Metal executes the last target batch and final head.
+          before_final_submit.try(&.call)
           gpu_command_ms = if recorder = probe || layer_batches
                              recorder.finish(command, encoder, "final_head")
                              recorder.gpu_total_ms if profile
@@ -3097,6 +3104,7 @@ module ML::GGUF
       weights : QwenImage21TransformerWeights,
       config : QwenImage21TransformerConfig, prefix_tokens : Int32,
       *, single_image_shape : StaticArray(Int32, 3)? = nil,
+      before_final_submit : Proc(Nil)? = nil,
     ) : ML::MetalBuffer
       ensure_resident_buffer_route!(weights)
       unless prefix_tokens > 0 && prefix_tokens < layout.token_count &&
@@ -3118,6 +3126,7 @@ module ML::GGUF
         weights.layers, config.block, weights.proj_out, layout.key_valid,
         cache, condition_image_input, encoder_hidden, layout, weights,
         retain_output_buffer: true,
+        before_final_submit: before_final_submit,
       )
       begin
         @last_stats = result.stats

@@ -114,6 +114,35 @@ include its Euler update. In hybrid mode `denoise_rebind_ms` measures
 the switch between steps, outside both step timers. All three
 intervals are already included in `denoise_ms`.
 
+Set `QWEN_IMAGE21_VAE_OVERLAP=1` before launching Studio to prefetch
+the decoder when the last Metal batch of the final denoise step is
+about to run. This option defaults to off. It applies to single direct
+1024×1024 generations with at least two Euler steps on Apple M2 Max. A
+cached decoder, paired generation, reference edits and checkpoint jobs skip
+this read. The option is independent of `QWEN_IMAGE21_PRESTEP_FAST`.
+Restart the generation worker after changing either setting.
+
+An isolated CPU thread reads the decoder and post-quantization weights
+in file order through a reusable 1 MiB buffer. It skips the encoder and
+temporal upsampling weights. File pages can remain in the system cache.
+The owner still releases DiT before building the Metal decoder. A read
+error leaves loading and validation to the usual decoder. Early exits
+wait for the reader before releasing the worker lease.
+
+On the same cold path, the worker runs one collection after the last
+spatial upsample. This lets the runtime reclaim earlier GPU activations
+before allocating the last full-resolution residual block. The current
+activation and decoder weights stay live. The cost is included in
+`vae_decode_ms`. Subsequent cache hits retain their usual allocation
+schedule. See the [paired measurements](metal-kernel-audit-m2-max.md).
+
+With `QWEN_IMAGE21_STEP_TIMING=1`, `vae_overlap_start` identifies the
+step and `vae_overlap_bytes` counts the requested weight bytes.
+`vae_overlap_done` reports the read duration, the portion completed
+before denoise ended and the wait at the decoder boundary. The wait is
+included in `vae_load_ms`. Do not add the background duration to wall
+time. A failed prefetch reports `vae_overlap_skipped`.
+
 Set `QWEN_IMAGE21_ATTENTION_SPLIT_FIRST=1` with
 `QWEN_IMAGE21_ATTENTION_TILE=1` to try split attention while building
 the first resident prefix cache on Apple M2 Max. This option defaults

@@ -41978,3 +41978,21 @@ Refresh after source/toolchain/device/model/workload changes.
   model, geometry or command scheduling. See
   `docs/metal-kernel-audit-m2-max.md` and the local
   `generation-quality/qwen-hybrid-4BLwvr/REPORT.md`.
+
+## Qwen Image 2.1 cold VAE overlap on M2 Max (2026-12-16)
+
+- From `ffcf1af1`, `QWEN_IMAGE21_VAE_OVERLAP=1` reads decoder weights
+  sequentially during the final transformer batch. Metal construction
+  stays after DiT release. Prefetch alone raised maximum sampled
+  footprint by 31.6 MiB. One collection after the fourth upsample
+  reduced the final panel peak from 27.36 to 17.30 GiB. Cache hits
+  keep the old allocation schedule.
+- Four fresh Studio pairs at 1024×1024, 12 Euler steps and hybrid DiT
+  binding averaged 12.948 versus 0.933 s of exposed load. Only 1.068 s
+  of reading overlapped denoise. Studio averaged 334.98 versus 330.73 s.
+  Type took 22.00 s longer, with slower GPU commands before the callback.
+  Keep the default off. Conditioning, 48 step pairs, final latents and
+  PNGs matched byte for byte without fallback.
+- Recheck after device, storage, driver, model, geometry, command
+  grouping, GC or pressure changes. See `docs/metal-kernel-audit-m2-max.md`
+  and local `generation-quality/qwen-vae-reclaim-34Pgif/panel/RESULTS.md`.

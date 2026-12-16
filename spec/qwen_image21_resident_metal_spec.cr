@@ -450,12 +450,13 @@ describe ML::GGUF::QwenImage21MetalBlock do
       result.try(&.release)
     end
 
-    it "transitions once between the prefix build and first hit with diagnostics disabled" do
+    it "fires the first-hit and final-target submission hooks once in order with diagnostics disabled" do
       pending!("Metal is unavailable") unless ML::GGUF::QwenImage21MetalBlock.available?
       config, weights = qwen_image21_resident_transformer_fixture
       [2, 3].each do |steps|
         stack = ML::GGUF::QwenImage21MetalLayerStackBackend.new
         calls = 0
+        final_calls = 0
         begin
           result = ML::GGUF::QwenImage21LatentDenoiser.run_metal_resident(
             Array(Float32).new(8, 0.25_f32), Array(Float32).new, Array(Float32).new(6, 0.5_f32),
@@ -468,8 +469,15 @@ describe ML::GGUF::QwenImage21MetalBlock do
               calls += 1
               nil
             },
+            before_last_target_submit: -> {
+              calls.should eq(1)
+              stack.prefix_cache_hits.should eq(steps - 2)
+              final_calls += 1
+              nil
+            },
           )
           calls.should eq(1)
+          final_calls.should eq(1)
           stack.prefix_cache_hits.should eq(steps - 1)
           result.diagnostic_readbacks.should eq(0)
         ensure
