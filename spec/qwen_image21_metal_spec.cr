@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "../src/ml/metal/process_lease"
 require "../src/ml/gguf/qwen_image21_weights"
 require "../src/ml/gguf/qwen_image21_metal"
 require "../src/ml/gguf/qwen_image21_flow_match"
@@ -133,6 +134,90 @@ describe ML::GGUF::QwenImage21MetalAttentionPolicy do
     policy.dense_suffix_kernel(1024, 32, "1").should eq(ML::GGUF::QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_QUERY16_KERNEL)
     policy.dense_suffix_kernel(1023, 32, "1").should eq(ML::GGUF::QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_KERNEL)
     policy.dense_suffix_kernel(1024, 16, "1").should eq(ML::GGUF::QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_KERNEL)
+  end
+
+  it "selects uniform attention only for ordered resident cache hits with a dense text-only prefix" do
+    policy = ML::GGUF::QwenImage21MetalAttentionPolicy
+    original = ML::GGUF::QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_QUERY16_K16_KERNEL
+    uniform = "qi21_block_causal_attention_cached_uniform"
+    device = "Apple M2 Max"
+    {1, 8, 15, 16, 98, 115, 120, 121, 512}.each do |prefix|
+      shape = StaticArray[1, 64, 64]
+      tokens = prefix + 4096
+      {nil, "1", "0", "invalid"}.each do |setting|
+        actual = policy.long_tiled_kernel(device, 32, tokens, 4096, prefix, true, "1",
+          cached_shape: shape, uniform: setting)
+        actual.should eq(setting.nil? || setting == "1" ? uniform : original)
+      end
+      # A split first step or a paired suffix can have exactly the same geometry.
+      policy.long_tiled_kernel(device, 32, tokens, 4096, prefix, true, "1", uniform: "1").should eq(original)
+      policy.long_tiled_kernel(device, 32, tokens, 4096, prefix, false, "1", cached_shape: shape).should be_nil
+      policy.long_tiled_kernel(device, 32, tokens, 4096, prefix, true, "0", cached_shape: shape).should be_nil
+      {StaticArray[1, 32, 128], StaticArray[2, 64, 32]}.each do |other|
+        policy.long_tiled_kernel(device, 32, tokens, 4096, prefix, true, "1", cached_shape: other).should eq(original)
+      end
+    end
+  end
+
+  it "matches ordered K16 bytes across heads and partial key tiles on the uniform path" do
+    pending!("set QWEN_IMAGE21_STAGE_RUNTIME=1 to dispatch the Metal comparison") unless ENV["QWEN_IMAGE21_STAGE_RUNTIME"]? == "1"
+    pending!("Metal is unavailable") unless ML::Metal::Device.init!
+
+    # Two heads exercise the changed grid order with a small working set.
+    # Use all 256 query groups per head and both sides of the eight-key tail.
+    heads = 2
+    queries = 4096
+    elements = queries * heads * 128
+    lease = ML::Metal::ProcessLease.acquire
+    buffers = [] of ML::MetalBuffer
+    begin
+      source = File.read(Path[__DIR__] / "../src/ml/metal/kernels/qwen_image21/attention_query16.metal")
+      pipelines = [
+        ML::Metal::ComputePipeline.new(ML::GGUF::QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_QUERY16_K16_KERNEL,
+          "#define QI21_ATTENTION_QUERY16_K16 1\n" + source),
+        ML::Metal::ComputePipeline.new(ML::GGUF::QwenImage21MetalAttentionPolicy::CACHED_UNIFORM_KERNEL,
+          "#define QI21_ATTENTION_CACHED_UNIFORM 1\n" + source),
+      ]
+      random = Random::PCG32.new(1729_u64)
+      3.times do
+        values = Array(Float32).new((queries + 16) * heads * 128) { (random.rand(1.0_f32) - 0.5_f32) * 3 }
+        buffers << ML::MetalBuffer.from_array(values, ML::StorageMode::Shared)
+      end
+      output = ML::MetalBuffer.new(elements.to_i64 * sizeof(Float32), ML::StorageMode::Shared)
+      buffers << output
+      result = Slice(Float32).new(output.contents.as(Float32*), elements)
+      {1, 8, 9, 15, 16}.each do |prefix|
+        reference = Bytes.empty
+        pipelines.each_with_index do |pipeline, index|
+          result.fill(Float32::NAN)
+          command = ML::Metal::CommandBuffer.new
+          encoder = ML::Metal::ComputeEncoder.new(command)
+          begin
+            encoder.set_pipeline(pipeline)
+            3.times { |slot| encoder.set_buffer(buffers[slot], slot) }
+            encoder.set_buffer(output, 5, ML::Metal::BufferAccess::Write)
+            encoder.set_value((queries + prefix).to_u32, 6)
+            encoder.set_value(queries.to_u32, 7)
+            encoder.set_value(heads.to_u32, 9)
+            encoder.set_value(128_u32, 10)
+            encoder.set_value((1.0_f64 / Math.sqrt(128)).to_f32, 11)
+            encoder.dispatch_threadgroups({queries // 16 * heads, 1, 1}, {256, 1, 1})
+          ensure
+            encoder.end_encoding
+          end
+          command.commit_and_wait
+          result.all?(&.finite?).should be_true
+          if index == 0
+            reference = result.to_unsafe_bytes.dup
+          else
+            (reference == result.to_unsafe_bytes).should be_true
+          end
+        end
+      end
+    ensure
+      buffers.each(&.release)
+      lease.close
+    end
   end
 
   it "limits wide long attention to a proven dense 4096-query suffix on M2 Max" do

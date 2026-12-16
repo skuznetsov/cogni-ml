@@ -1,7 +1,11 @@
 #include <metal_stdlib>
 using namespace metal;
 
-#ifdef QI21_ATTENTION_QUERY16_K16
+#ifdef QI21_ATTENTION_CACHED_UNIFORM
+#define QI21_ATTENTION_QUERY16_K16 1
+#define QI21_ATTENTION_QUERY16_NAME qi21_block_causal_attention_cached_uniform
+#define QI21_ATTENTION_TILE_KEYS 16
+#elif defined(QI21_ATTENTION_QUERY16_K16)
 #define QI21_ATTENTION_QUERY16_NAME qi21_block_causal_attention_tiled_vector_query16_k16_dense_suffix
 #define QI21_ATTENTION_TILE_KEYS 16
 #else
@@ -28,12 +32,25 @@ kernel void QI21_ATTENTION_QUERY16_NAME(
     uint lane [[thread_index_in_simdgroup]],
     uint simdgroup [[simdgroup_index_in_threadgroup]],
     uint threads [[threads_per_threadgroup]]) {
+#ifdef QI21_ATTENTION_CACHED_UNIFORM
+    // The host admits exactly 4096 dense queries. Schedule all 256 full
+    // groups of a head together so neighboring groups reuse its K/V rows.
+    constexpr uint groups_per_head = 4096 / 16;
+    const uint query_group = group % groups_per_head;
+    const uint head = group / groups_per_head;
+#else
     const uint query_group = group / heads;
     const uint head = group - query_group * heads;
+#endif
     const uint query_local_a = query_group * 16 + simdgroup * 2;
     const uint query_local_b = query_local_a + 1;
+#ifdef QI21_ATTENTION_CACHED_UNIFORM
+    constexpr bool query_active_a = true;
+    constexpr bool query_active_b = true;
+#else
     const bool query_active_a = query_local_a < query_tokens;
     const bool query_active_b = query_local_b < query_tokens;
+#endif
     const uint qbase_a = (query_local_a * heads + head) * head_dim;
     const uint qbase_b = (query_local_b * heads + head) * head_dim;
 
@@ -73,10 +90,15 @@ kernel void QI21_ATTENTION_QUERY16_NAME(
     float accum_b1 = 0.0f;
     float accum_b2 = 0.0f;
     float accum_b3 = 0.0f;
+#ifdef QI21_ATTENTION_CACHED_UNIFORM
+    float running_max = -INFINITY;
+    float running_sum = 0.0f;
+#else
     float running_max_a = -INFINITY;
     float running_sum_a = 0.0f;
     float running_max_b = -INFINITY;
     float running_sum_b = 0.0f;
+#endif
 
 #ifdef QI21_ATTENTION_QUERY16_K16
     // Match the baseline's eight-key tail, including its masked updates.
@@ -110,10 +132,15 @@ kernel void QI21_ATTENTION_QUERY16_NAME(
         for (uint tile_key = 0; tile_key < tile_keys; ++tile_key) {
             const uint key_token = tile_start + tile_key;
             const bool key_in_range = key_token < total_tokens;
-            // Host proves all real keys are visible to every query in the suffix.
-            // Keep each padded query on the existing masked recurrence.
+#ifdef QI21_ATTENTION_CACHED_UNIFORM
+            // Out-of-range K/V rows were zero-filled. Mask their scores below
+            // and keep the exact eight-key tail of the ordered recurrence.
+            constexpr bool allowed_a = true;
+            constexpr bool allowed_b = true;
+#else
             const bool allowed_a = query_active_a && key_in_range;
             const bool allowed_b = query_active_b && key_in_range;
+#endif
 
             const uint tile_base = tile_key * QI21_ATTENTION_TILE_DIM;
             const float k0 = staged_k[tile_base + d0];
@@ -133,6 +160,25 @@ kernel void QI21_ATTENTION_QUERY16_NAME(
             const float pb2 = simd_sum(allowed_b ? qb2 * k2 : 0.0f);
             const float pb3 = simd_sum(allowed_b ? qb3 * k3 : 0.0f);
 
+#ifdef QI21_ATTENTION_CACHED_UNIFORM
+            // Run one recurrence per lane without a lane-dependent branch.
+            // Only lane 0 (query A) and lane 1 (query B) publish their state.
+            float dot = 0.0f;
+            dot += (lane == 0 ? pa0 : pb0);
+            dot += (lane == 0 ? pa1 : pb1);
+            dot += (lane == 0 ? pa2 : pb2);
+            dot += (lane == 0 ? pa3 : pb3);
+            const float score = key_in_range ? dot * scale : -INFINITY;
+            const float next_max = max(running_max, score);
+            const float correction = isinf(running_max) ? 0.0f : exp(running_max - next_max);
+            const float probability = key_in_range ? exp(score - next_max) : 0.0f;
+            running_sum = running_sum * correction + probability;
+            running_max = next_max;
+            const float probability_a = simd_broadcast(probability, 0);
+            const float correction_a = simd_broadcast(correction, 0);
+            const float probability_b = simd_broadcast(probability, 1);
+            const float correction_b = simd_broadcast(correction, 1);
+#else
             float probability_a = 0.0f;
             float correction_a = 0.0f;
             float probability_b = 0.0f;
@@ -166,6 +212,7 @@ kernel void QI21_ATTENTION_QUERY16_NAME(
             correction_a = simd_broadcast(correction_a, 0);
             probability_b = simd_broadcast(probability_b, 1);
             correction_b = simd_broadcast(correction_b, 1);
+#endif
             accum_a0 = accum_a0 * correction_a + probability_a * v0;
             accum_a1 = accum_a1 * correction_a + probability_a * v1;
             accum_a2 = accum_a2 * correction_a + probability_a * v2;
@@ -180,10 +227,16 @@ kernel void QI21_ATTENTION_QUERY16_NAME(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+#ifdef QI21_ATTENTION_CACHED_UNIFORM
+    const float inverse_sum = 1.0f / running_sum;
+    const float inverse_sum_a = simd_broadcast(inverse_sum, 0);
+    const float inverse_sum_b = simd_broadcast(inverse_sum, 1);
+#else
     float inverse_sum_a = lane == 0 ? 1.0f / running_sum_a : 0.0f;
     float inverse_sum_b = lane == 1 ? 1.0f / running_sum_b : 0.0f;
     inverse_sum_a = simd_broadcast(inverse_sum_a, 0);
     inverse_sum_b = simd_broadcast(inverse_sum_b, 1);
+#endif
     if (query_active_a) {
         output[qbase_a + d0] = accum_a0 * inverse_sum_a;
         output[qbase_a + d1] = accum_a1 * inverse_sum_a;

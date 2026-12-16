@@ -41923,3 +41923,22 @@ Refresh after source/toolchain/device/model/workload changes.
   the observed wall reduction. See `docs/metal-kernel-audit-m2-max.md`
   and `generation-quality/qwen-split-studio-2Fdo6b/`. Recheck after
   changes to the device, model, attention visibility, cache layout or solver.
+
+## Qwen Image 2.1 ordered attention on cache hits (2026-12-16)
+
+- On base `ec7da495`, serialized scene steps 2, 7 and 12 attributed
+  50.79% of GPU time to attention, 27.36% to Q8 and 12.28% to Q5_K.
+  The Q8 unroll and double-buffered attention lost their microbenchmarks.
+- Use head-major uniform softmax updates only for the resident M2 Max
+  single-image 1024-square dense suffix with valid text-only prefix
+  under the long ordered tiled route. Keep the first-step split opt-in.
+  `QWEN_IMAGE21_ATTENTION_CACHED_UNIFORM=0` restores the previous K16 path.
+- On the same four 12-step prompts, mean cached GPU time fell from
+  272.99 to 242.26 s and Studio wall from 364.16 to 335.42 s.
+  The matched warm 32-layer scene replay saved 6.08% by median.
+  The full panel had variable startup costs and one pair per prompt.
+  All 48 intermediate pairs, final latents, conditioning and PNGs
+  matched byte for byte. No fallback occurred. Metal peaks matched.
+- See `docs/metal-kernel-audit-m2-max.md` and the local
+  `generation-quality/qwen-cached-jI4uuu/REPORT.md`. Recheck after
+  device, compiler, weights, visibility, geometry or solver changes.

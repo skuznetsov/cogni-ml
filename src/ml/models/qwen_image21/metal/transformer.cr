@@ -875,6 +875,7 @@ module ML::GGUF
     DENSE_SUFFIX_KERNEL             = "qi21_block_causal_attention_tiled_vector_query8_dense_suffix"
     DENSE_SUFFIX_QUERY16_KERNEL     = "qi21_block_causal_attention_tiled_vector_query16_dense_suffix"
     DENSE_SUFFIX_QUERY16_K16_KERNEL = "qi21_block_causal_attention_tiled_vector_query16_k16_dense_suffix"
+    CACHED_UNIFORM_KERNEL           = "qi21_block_causal_attention_cached_uniform"
     BF16_STAGED_KERNEL              = "qi21_block_causal_attention_bf16_staged"
     BF16_STAGED_TOKENS              = 1254
     private LONG_IMAGE_TOKENS               = 4096
@@ -913,7 +914,9 @@ module ML::GGUF
     # reduction or the order of the online softmax updates.
     def self.long_tiled_kernel(device : String, heads : Int32, total_tokens : Int32,
                                query_tokens : Int32, query_offset : Int32, dense_suffix : Bool,
-                               setting : String? = ENV["QWEN_IMAGE21_ATTENTION_LONG_ORDERED"]?) : String?
+                               setting : String? = ENV["QWEN_IMAGE21_ATTENTION_LONG_ORDERED"]?,
+                               *, cached_shape : StaticArray(Int32, 3)? = nil,
+                               uniform : String? = ENV["QWEN_IMAGE21_ATTENTION_CACHED_UNIFORM"]?) : String?
       return unless setting.nil? || setting == "1"
       return unless device == "Apple M2 Max" && heads == 32
       prefix_tokens = total_tokens - LONG_IMAGE_TOKENS
@@ -921,6 +924,11 @@ module ML::GGUF
       if query_offset == 0 && (query_tokens == total_tokens || (query_tokens == prefix_tokens && prefix_tokens >= 4))
         VECTOR_TILED_KERNEL
       elsif dense_suffix && query_tokens == LONG_IMAGE_TOKENS && query_offset == prefix_tokens
+        # Only a resident text-to-image cache hit supplies the shape. The first
+        # step and paired requests can also dispatch 4096 fully visible queries.
+        if cached_shape == StaticArray[1, 64, 64] && (uniform.nil? || uniform == "1")
+          return CACHED_UNIFORM_KERNEL
+        end
         DENSE_SUFFIX_QUERY16_K16_KERNEL
       end
     end
@@ -1882,6 +1890,10 @@ module ML::GGUF
         dim = config.hidden_dim
         intermediate = config.intermediate_dim
         dense_attention = QwenImage21MetalAttentionPolicy.cached_dense_suffix?(image_ids, valid, prefix_tokens)
+        cached_shape = if (input = resident_input) && input.target_image_buffer && dense_attention &&
+                          (0...prefix_tokens).all? { |row| image_ids[row] < 0 }
+                         input.single_image_shape
+                       end
         long_projection_tiles = !!resident_input && QwenImage21MetalAttentionPolicy.long_cached_projection_tiles?(
           ML::Metal::Device.instance.name, config.heads, config.head_dim, image_ids, prefix_tokens, dense_attention,
         )
@@ -2010,7 +2022,7 @@ module ML::GGUF
             encode_attention(
               encoder, q_buf, full_k_buf, full_v_buf, image_ids_buf, key_valid_buf,
               attended_buf, token_count, active_tokens, prefix_tokens, config, dense_attention,
-              fast_mma: fast_attention,
+              fast_mma: fast_attention, cached_shape: cached_shape,
             )
             command, encoder = phase_boundary(probe, command, encoder, "attention")
             unless encode_quant_projection(
@@ -2633,6 +2645,8 @@ module ML::GGUF
       private def self.pipeline(name : String) : ML::Metal::ComputePipeline
         ML::Metal::PipelineCache.get(name) {
           source = case name
+                   when QwenImage21MetalAttentionPolicy::CACHED_UNIFORM_KERNEL
+                     "#define QI21_ATTENTION_CACHED_UNIFORM 1\n" + ATTENTION_QUERY16_SOURCE
                    when QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_QUERY16_K16_KERNEL
                      "#define QI21_ATTENTION_QUERY16_K16 1\n" + ATTENTION_QUERY16_SOURCE
                    when QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_QUERY16_KERNEL
@@ -2700,7 +2714,7 @@ module ML::GGUF
         output : ML::MetalBuffer, total_tokens : Int32,
         query_tokens : Int32, query_offset : Int32,
         config : QwenImage21BlockConfig, dense_suffix : Bool = false,
-        *, fast_mma : Bool = false,
+        *, fast_mma : Bool = false, cached_shape : StaticArray(Int32, 3)? = nil,
         q_token_offset : Int32 = 0, k_token_offset : Int32 = 0,
         v_token_offset : Int32 = 0,
         output_token_offset : Int32 = 0,
@@ -2723,6 +2737,7 @@ module ML::GGUF
           device = ML::Metal::Device.instance.name
           long_kernel = QwenImage21MetalAttentionPolicy.long_tiled_kernel(
             device, config.heads, total_tokens, query_tokens, query_offset, dense_suffix,
+            cached_shape: cached_shape,
           )
           if long_kernel
             kernel_name = long_kernel
@@ -2740,7 +2755,8 @@ module ML::GGUF
           kernel_name = QwenImage21MetalAttentionPolicy.dense_suffix_kernel(query_tokens, config.heads)
         end
         query16 = kernel_name.in?(QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_QUERY16_KERNEL,
-          QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_QUERY16_K16_KERNEL)
+          QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_QUERY16_K16_KERNEL,
+          QwenImage21MetalAttentionPolicy::CACHED_UNIFORM_KERNEL)
         rows_per_group = query16 ? 16 : (query8 ? 8 : 4)
         threads = if tiled
                     query16 ? 256 : rows_per_group * 32
@@ -3027,6 +3043,7 @@ module ML::GGUF
       img_mask : Array(Bool), layout : QwenImage21TokenLayout,
       weights : QwenImage21TransformerWeights,
       config : QwenImage21TransformerConfig, prefix_tokens : Int32,
+      *, single_image_shape : StaticArray(Int32, 3)? = nil,
     ) : ML::MetalBuffer
       ensure_resident_buffer_route!(weights)
       unless prefix_tokens > 0 && prefix_tokens < layout.token_count &&
@@ -3037,8 +3054,7 @@ module ML::GGUF
         condition_image_input, projected_text, time_input, resident_source_rows(img_mask),
         layout.target_token_mask, weights.img_in, weights.timestep_linear_1,
         weights.timestep_linear_2, weights.modulation, weights.norm_out_linear,
-        target_image_buffer, target_image_rows,
-      )
+        target_image_buffer, target_image_rows, single_image_shape: single_image_shape)
       raise ArgumentError.new("resident target buffer route requires causal timestep rows") unless input.time_rows == 2
       unless input.image_target_suffix?(prefix_tokens)
         raise ArgumentError.new("resident target buffer route requires an image-only target suffix")

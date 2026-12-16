@@ -170,6 +170,7 @@ module ML::GGUF
       final_readbacks = 0
       diagnostic_readbacks = 0
       first_image_input = condition_latents + initial_target_latents
+      single_image_shape = img_shapes.first if img_shapes.size == 1 && encoder_img_mask.none?
 
       begin
         schedule.step_count.times do |index|
@@ -181,13 +182,14 @@ module ML::GGUF
                              first_image_input, encoder_hidden_states, projected_text,
                              time_input, transformer_mask, layout, weights, config,
                              prefix_tokens,
-                             single_image_shape: img_shapes.size == 1 && encoder_img_mask.none? ? img_shapes.first : nil,
+                             single_image_shape: single_image_shape,
                            )
                          else
                            layer_stack_backend.forward_resident_cached_target_buffer(
                              condition_latents, current_sample, target_tokens,
                              encoder_hidden_states, projected_text, time_input,
                              transformer_mask, layout, weights, config, prefix_tokens,
+                             single_image_shape: single_image_shape,
                            )
                          end
           transformer_evaluations += 1

@@ -104,6 +104,21 @@ Paired warmups, other geometries and subsequent cache hits retain
 their usual paths. With `QWEN_IMAGE21_ATTENTION_ROUTE_TRACE=1`, the
 generation worker reports dispatch counts to stderr once per request.
 
+With `QWEN_IMAGE21_ATTENTION_TILE=1`, eligible resident cache hits
+use `qi21_block_causal_attention_cached_uniform` by default. This
+requires Apple M2 Max, 32 heads of width 128, one 1024×1024 target,
+1–512 text-only prefix rows, valid keys and a fully visible image
+suffix. Long ordered and dense suffix attention must both be enabled.
+The kernel keeps the ordered Q16/K16 reductions and the eight-key tail.
+The first step can still be joint or split. Paired jobs, reference
+images and other geometries retain their previous routes.
+
+Set `QWEN_IMAGE21_ATTENTION_CACHED_UNIFORM=0` on the worker to restore
+the previous ordered K16 cache hits. On a 12-step job with the split
+enabled, the route trace should show 32 masked prefix launches, 32
+ordinary dense launches and 352 uniform launches. With a joint first
+step the first 64 launches are replaced by 32 joint launches.
+
 For parity checks, also set `COGNI_IMAGE_DUMP_GPU_LATENTS=1` to write
 the usual final latent file after decode. Leave this flag unset for
 normal generation. With Studio timing enabled, `resident_path=1`

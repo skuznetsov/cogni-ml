@@ -1,5 +1,78 @@
 # Metal kernel audit on M2 Max
 
+## Resident cache hits on December 16
+
+This measurement starts at `ec7da495` and supersedes the historical
+lane-state estimate below. A diagnostic replayed the real scene input
+for steps 2, 7 and 12 with the original cache, serialized the dispatches
+for attribution and matched each recorded post-Euler state. Each step
+had 622 dispatches. Use the separate Studio times for end-to-end costs.
+
+| Kernel | Launches per step | Mean GPU ms | Share |
+|---|---:|---:|---:|
+| Ordered Q16/K16 attention | 32 | 11083 | 50.79% |
+| Q8_0 static 4×8 | 96 | 5970 | 27.36% |
+| Q5_K input-first 128 | 32 | 2679 | 12.28% |
+| Q6_K wide 128 | 64 | 1804 | 8.27% |
+
+On fully visible image queries the new kernel groups work by head,
+removes redundant query bounds checks and updates a single online
+softmax state per lane. Lanes 0 and 1 broadcast the two queries.
+Each query keeps the original four reductions in order, then the
+per-key FP32 recurrence and the padded eight-key tail. All 64 timed
+64 MiB outputs matched across the four prefix lengths. Median kernel
+time fell 12.27–13.41%. Double-buffering K/V took 12.97–14.74% longer.
+The four-block Q8 unroll matched bytes but regressed from 61.113 to
+64.902 ms in a block-0 projection test. Keep Q8 and Q5_K unchanged.
+
+A warm replay of scene step 7 alternated ABBA then BAAB over 32 layers.
+The two blocks reduced mean GPU time by 5.60% and 6.72%. Overall GPU
+medians were 22.05 and 20.71 s. Each trial preserved flow output,
+the Euler update and all 65 prefix buffers. This replay used the same
+shader before the host check was narrowed to square images.
+
+The final release worker ran eight fresh Studio processes with the same
+wide VAE and split first step, 1024×1024, 12 Euler steps, one image
+per job. The only kernel toggle was
+`QWEN_IMAGE21_ATTENTION_CACHED_UNIFORM=0` (A) or `1` (B). Orders
+were AB, BA, AB, BA. Cached GPU is the sum over steps 2–12.
+
+| Prompt | Cached GPU s A / B | Denoise s A / B | Studio s A / B | Peak GiB A / B |
+|---|---|---|---|---|
+| type | 273.24 / 250.06 | 301.23 / 294.15 | 359.38 / 350.52 | 26.94 / 26.66 |
+| layout | 282.11 / 245.63 | 324.18 / 286.95 | 378.05 / 339.73 | 27.44 / 26.89 |
+| materials | 271.30 / 234.80 | 313.22 / 274.40 | 364.62 / 323.39 | 26.49 / 26.49 |
+| scene | 265.32 / 238.56 | 305.43 / 279.08 | 354.61 / 328.03 | 26.62 / 26.93 |
+
+Average cached GPU time fell from 272.99 to 242.26 s (11.26%).
+Elapsed time across these steps fell from 273.98 to 243.23 s.
+Denoise fell from 311.01 to 283.65 s (8.80%). Studio POST through
+terminal status fell from 364.16 to 335.42 s (7.89%). One pair per
+prompt limits attribution. For example, Metal startup to first joint
+assembly took 0.62 s in the first A job and 10.32–10.45 s in the other
+seven, before the first optimized launch. The unchanged first step
+averaged 28.94 versus 29.89 GPU seconds. Keep these costs in the totals.
+For planning, the same-process replay provides a more conservative
+estimate of the cached step improvement.
+
+The physical peak sums simultaneous samples for Studio and both workers
+at roughly 0.5 s intervals. Generation Metal buffer peaks matched to the
+byte within each pair and reached 26.317 GiB. No request fell back.
+Each B job issued 352 uniform launches across 11 cache hits. All 48
+post-Euler state pairs and all four conditioning, final latent and PNG
+pairs matched directly and against frozen references. With split and
+uniform flags unset, a separate scene check built the joint prefix
+and compared the first cache hit with the K16 rollback, including all
+65 prefix buffers and both saved Euler states.
+
+Use the [Studio switches](qwen-image21-studio.md) to reproduce or
+disable this path. Keep the first-step split opt-in. Recheck after
+device, compiler, model, cache layout, mask, shape or solver changes.
+Next, isolate the pre-step interval and profile Q8 register pressure
+without increasing K unrolling. The local
+`generation-quality/qwen-cached-jI4uuu/REPORT.md` links the timing
+CSVs, dispatch breakdown, worker patch and byte audit.
+
 ## Follow-up on the resident path, December 16
 
 Commit `9b3d8ab1` separated the LayerNorm broadcast from the partial sums.
@@ -309,6 +382,9 @@ Check the actual worker flags and kernel trace for every comparison.
   `QWEN_IMAGE21_ATTENTION_TILE=1`. Under that outer gate, long ordered
   attention is eligible by default on the matching M2 Max shape.
   `QWEN_IMAGE21_ATTENTION_LONG_ORDERED=1` pins that choice.
+  To isolate cache hits, keep the first pass fixed and vary only
+  `QWEN_IMAGE21_ATTENTION_CACHED_UNIFORM`. Verify kernel counts with
+  `QWEN_IMAGE21_ATTENTION_ROUTE_TRACE=1`.
 - **Resident generation.** For the benchmark path use
   `COGNI_IMAGE_GPU_RESIDENT_LATENTS=1` and
   `QWEN_IMAGE21_STUDIO_RESIDENT_GENERATION=1` with FP32 Euler.
