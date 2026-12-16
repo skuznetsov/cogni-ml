@@ -41833,3 +41833,31 @@ Refresh after source/toolchain/device/model/workload changes.
   under `REPORT.md`, `runs/metal-steps.csv`, and
   `runs/independent-verification.json`. Repeat the paired profile
   after runtime, workload, device, or power regime changes.
+
+## Qwen Image Studio thermal pacing on M2 Max (2026-12-15)
+
+- A scratch build from `a157e24d` logged 84 pacing decisions per
+  1024×1024, 12-step render at completed Metal layer-group boundaries.
+  Four prompts ran once per mode in counterbalanced order with fresh
+  workers and cold wide VAEs. All 16 requests used the resident path
+  without fallback. The production default remains unpaced.
+- Off, 40 ms, 70 ms and Foundation-adaptive pacing averaged 392.56,
+  424.36, 407.82 and 430.41 s through PNG retrieval. Mean active clocks
+  during denoise were 1143, 1050, 1101 and 1036 MHz. Mean Heavy pressure
+  shares were 52.6%, 59.9%, 53.8% and 59.0%. PMU sensor means are
+  separate from GPU core temperature. No paced arm met both the 2%
+  time budget and lower Heavy pressure on this panel.
+- The control started cooler twice, including a 42 s quiet-host wait
+  before the layout request. Omitting the first prompt changed the
+  70 ms wall delta from +3.89% to −1.24%. Retest with repeated pairs
+  at matched thermal starts before inferring a pacing effect.
+- All 12 paced/control pairs matched conditioning. Both fixed modes
+  matched FP32 latents and PNGs on every prompt. Adaptive layout
+  differed on 4,504 RGBA pixels by at most one level per channel.
+  The original requested 84 waits of 40 ms. A separate adaptive
+  repeat requested 66 and matched the control. The cause remains open.
+- Evidence under `generation-quality/studio-thermal-6mR5rX/` includes
+  `REPORT.md`, `thermal.html`, `runs/timings.csv`, `runs/final-audit.json`
+  and `runs/repeat-comparisons.json`. The diagnostic repeat lives in
+  `studio-thermal-recheck-hKoJ1V/`. Recheck after runtime, workload,
+  hardware, or power regime changes.
