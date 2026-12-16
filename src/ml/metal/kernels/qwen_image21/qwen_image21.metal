@@ -205,6 +205,8 @@ kernel void qi21_select_time_rows(
     selected[index] = rows[row * width + column];
 }
 
+// Use a separate broadcast slot so the next reduction cannot overwrite
+// the mean while a different SIMD group is still reading it.
 inline float qi21_reduce_sum(float value,
                              threadgroup float* partials,
                              uint tid,
@@ -217,10 +219,10 @@ inline float qi21_reduce_sum(float value,
     if (tid == 0) {
         float total = 0.0f;
         for (uint i = 0; i < simdgroups; ++i) total += partials[i];
-        partials[0] = total;
+        partials[simdgroups] = total;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    return partials[0];
+    return partials[simdgroups];
 }
 
 kernel void qi21_layernorm_modulate_gate(
@@ -237,7 +239,7 @@ kernel void qi21_layernorm_modulate_gate(
     uint simdgroup [[simdgroup_index_in_threadgroup]],
     uint threads [[threads_per_threadgroup]]) {
     if (row >= tokens) return;
-    threadgroup float partials[QI21_MAX_SIMDGROUPS];
+    threadgroup float partials[QI21_MAX_SIMDGROUPS + 1];
     const uint simdgroups = (threads + 31) / 32;
     const uint base = row * dim;
     const uint mod_base = row * 4 * dim;
@@ -732,7 +734,7 @@ kernel void qi21_residual_layernorm_modulate_gate(
     uint simdgroup [[simdgroup_index_in_threadgroup]],
     uint threads [[threads_per_threadgroup]]) {
     if (row >= tokens) return;
-    threadgroup float partials[QI21_MAX_SIMDGROUPS];
+    threadgroup float partials[QI21_MAX_SIMDGROUPS + 1];
     const uint simdgroups = (threads + 31) / 32;
     const uint base = row * dim;
     const uint mod_base = row * 4 * dim;
@@ -800,7 +802,7 @@ kernel void qi21_final_layernorm_scale(
     uint simdgroup [[simdgroup_index_in_threadgroup]],
     uint threads [[threads_per_threadgroup]]) {
     if (row >= tokens) return;
-    threadgroup float partials[QI21_MAX_SIMDGROUPS];
+    threadgroup float partials[QI21_MAX_SIMDGROUPS + 1];
     const uint simdgroups = (threads + 31) / 32;
     const uint base = row * dim;
 

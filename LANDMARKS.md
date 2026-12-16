@@ -41885,3 +41885,26 @@ Refresh after source/toolchain/device/model/workload changes.
   before enabling this route. Recheck after source or device changes.
 - Local evidence is under `generation-quality/metal-audit-zH9YUr/`
   and `generation-quality/studio-warm-pacing-4u4vsr/`.
+
+## Qwen Image 2.1 LayerNorm broadcast lifetime (2026-12-16)
+
+- On base `32ae5f9d`, the variance reduction could overwrite partial 0
+  before every SIMD group had read the sum for the mean. Reserve a
+  separate broadcast slot in all three callers. Keep the existing
+  reduction order and barriers. The next reduction's first barrier
+  protects the preceding broadcast until every reader has arrived.
+- The Metal regression in `spec/qwen_image21_layernorm_spec.cr` exposed
+  the original alias and rejected a short caller allocation. All 94
+  focused examples passed. Under forced scheduling skew on M2 Max,
+  the old callers differed from a post-read barrier control in 24/24
+  trials. The separate slot matched in 24/24.
+- Two fresh Studio processes per prompt at 1024×1024 and 12 Euler steps
+  matched on all 48 post-step FP32 pairs and four final PNG pairs.
+  All eight completed jobs matched the four archived conditioning,
+  final latent and PNG references and used no generation fallback.
+  The old type outlier remains unattributed.
+- Metal interrupted seven other requests and a one-layer diagnostic
+  with `Impacting Interactivity`. All 54 available partial snapshots
+  matched the completed trajectories. Investigate those interruptions
+  separately. Recheck after kernel, compiler or device changes.
+  Local evidence is in `generation-quality/qwen-layernorm-gp7cmz/REPORT.md`.
