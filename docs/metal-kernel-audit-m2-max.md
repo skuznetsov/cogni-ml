@@ -1,5 +1,78 @@
 # Metal kernel audit on M2 Max
 
+## Cold DiT startup on December 16
+
+On top of `0552b284`, the first BF16 text projection consumed 32 MiB of
+weights. Its no-copy Metal buffer covered the entire DiT mapping on the
+external SSD. The process read counter advanced from 614,400 to
+5,959,131,136 bytes and resident pages rose from 38 to 363,717.
+Submission to GPU start took 10.405 s. The projection itself ran for
+16.13 ms. With the file already resident the delay fell below 0.5 s.
+
+Binding only the pages of each weight cut projection time to 149 ms
+but still took 35.96 s through the first Euler update. The waits moved
+into the layer stack. The selected variant submits the next layer on
+the same queue before waiting for the current one. It checks every
+completion and drains outstanding work before releasing scratch.
+On the cold scene replay, process reads by the end of text projection
+fell from 5,959 to 68 MB. By the first latent both had read the full
+file. Model open through that latent fell from 35.96 to 27.72 s.
+With warm weights an ABBA replay averaged 27.86 versus 27.06 s.
+
+The Studio panel used one release binary with explicit
+`QWEN_IMAGE21_PRESTEP_FAST=0` (A) and `1` (B), split first attention,
+uniform cache hits, wide VAE and 12 Euler steps at 1024×1024.
+Each job used fresh processes and a private APFS clone of the same
+GGUF with zero resident pages at preflight. Order was AB, BA, AB, BA.
+First latent starts at the end of DiT loading. Studio includes
+conditioning, denoising, decoding and polling through terminal status.
+
+| Prompt and seed | Prestep s A / B | First latent s A / B | Denoise s A / B | Studio s A / B | Peak GiB A / B |
+|---|---|---|---|---|---|
+| type 1729 | 10.474 / 0.152 | 44.99 / 32.64 | 313.13 / 296.33 | 372.34 / 350.86 | 27.16 / 26.57 |
+| layout 2917 | 10.397 / 0.143 | 40.64 / 32.93 | 293.60 / 293.10 | 344.87 / 345.51 | 25.96 / 27.11 |
+| materials 4231 | 10.430 / 0.153 | 39.53 / 31.82 | 279.92 / 288.53 | 329.56 / 338.96 | 27.24 / 26.74 |
+| scene 6043 | 10.429 / 0.154 | 39.85 / 31.54 | 288.11 / 289.67 | 336.87 / 338.56 | 26.40 / 27.29 |
+
+Mean preparation fell from 10.433 to 0.151 s. Time through the first
+latent fell from 41.25 to 32.23 s. Elapsed time across steps 2–12
+rose from 252.39 to 259.63 s, including 6.63 s more in GPU intervals.
+Each cache hit still used eight commands and 198 projection dispatches.
+Mean denoising took 293.69 versus 291.91 s. Mean Studio time fell
+from 345.91 to 343.47 s. Only type was faster overall. Its A job
+also spent 4.68 s longer on conditioning and 1.28 s longer writing
+the PNG. One pair per prompt cannot separate GPU clock variation,
+system load and binding costs.
+
+A separate native replay held scene step 2 and all 65 prefix buffers
+fixed. In each block it rebound the weights once, ran a first use, then
+repeated without rebinding. Across ABBA then BAAB, all 16 replays
+matched the flow and Euler outputs and retained every prefix byte.
+On the eight repeats, time outside GPU commands rose from 75.87 to
+129.89 ms. The two orders added 53.91 and 54.13 ms, consistent with
+about 0.6 s over eleven hits. Repeat GPU time averaged 23.49 versus
+22.31 s, reversing the direction of the full-panel GPU difference.
+The larger slowdown seen in Studio remains unattributed. An initial
+probe using a custom autorelease pool crashed at pool teardown.
+Those samples were excluded. The complete replay used the resident
+worker's isolated thread and pool helper.
+
+Peak physical footprint sums simultaneous samples of Studio and its
+two workers about every 0.5 s. Short peaks may be missed. The worker's
+Metal buffer peak matched per pair and reached 26.317 GiB. All 48
+post-Euler latent pairs, conditioning, final latents and both native
+and served PNGs matched byte for byte, including frozen references.
+No fallback occurred. A negative control rejected one flipped bit and
+an incorrect dispatch route.
+
+Keep [the switch](qwen-image21-studio.md) opt-in until a repeated
+full-job panel shows a consistent gain. The only worker source change
+after the explicit A/B was to make the unset switch select A.
+Recheck on changes to storage, device, memory pressure, driver,
+weights, geometry or command scheduling. The local
+`generation-quality/qwen-prestep-oszH8W/REPORT.md` links both timing
+CSVs, the source pin and the isolation probes.
+
 ## Resident cache hits on December 16
 
 This measurement starts at `ec7da495` and supersedes the historical
@@ -68,8 +141,8 @@ and compared the first cache hit with the K16 rollback, including all
 Use the [Studio switches](qwen-image21-studio.md) to reproduce or
 disable this path. Keep the first-step split opt-in. Recheck after
 device, compiler, model, cache layout, mask, shape or solver changes.
-Next, isolate the pre-step interval and profile Q8 register pressure
-without increasing K unrolling. The local
+The cold-start study above covers the pre-step interval. Profile Q8
+register pressure without increasing K unrolling. The local
 `generation-quality/qwen-cached-jI4uuu/REPORT.md` links the timing
 CSVs, dispatch breakdown, worker patch and byte audit.
 

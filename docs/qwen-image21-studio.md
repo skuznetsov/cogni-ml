@@ -91,6 +91,22 @@ retries a failed worker job once through one-shot native generation.
 With Studio timing enabled, `generation_worker_pid` and
 `generation_vae_cache_hit` track reuse.
 
+Set `QWEN_IMAGE21_PRESTEP_FAST=1` before starting Studio to try a faster
+cold start for direct Qwen generation on Apple M2 Max. This requires one
+1024×1024 target and 1–512 text-only prefix rows. Both the resident and
+one-shot direct workers can use it. The worker binds page-aligned views
+of individual DiT weights and queues one layer ahead while building the
+prefix cache. Cache hits keep the views and use four layers per command.
+The stepping order, attention settings and shaders stay the same.
+
+The switch defaults to off. Unset it or set it to `0` and restart the
+worker to use the whole GGUF buffer. In the [cold-start A/B](metal-kernel-audit-m2-max.md)
+the first latent arrived earlier on all four inputs. Three complete
+jobs took longer. With `QWEN_IMAGE21_STEP_TIMING=1`, the direct worker
+reports `timing denoise_prestep_ms` from the end of model loading to the
+first step's start. Add the first `elapsed_ms` to include the Euler update.
+Both intervals are already included in `denoise_ms`.
+
 Set `QWEN_IMAGE21_ATTENTION_SPLIT_FIRST=1` with
 `QWEN_IMAGE21_ATTENTION_TILE=1` to try split attention while building
 the first resident prefix cache on Apple M2 Max. This option defaults

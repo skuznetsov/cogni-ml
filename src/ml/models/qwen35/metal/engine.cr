@@ -431,10 +431,11 @@ module ML
           ML::Metal::CommandBuffer.new(queue: cmd_queue, fast: wave_fast_command_buffer_enabled?)
         end
 
-        # Whole-mmap MetalBuffer. Registered once per model load via
-        # `register_mmap`. All weights whose `raw` bytes are slices
-        # inside this region dispatch against it with a byte offset —
-        # true zero-copy on Apple Silicon unified memory.
+        # One registration owns either a whole-file wrapper (the default) or
+        # lazy read-only views of just the pages touched by each weight.
+        private MMAP_PAGE = 16384_i64
+        private alias MmapWindows = Hash(Tuple(Int64, Int64), ML::MetalBuffer)
+        @@mmap_windows : MmapWindows? = nil
         @@mmap_base_addr : UInt64 = 0_u64
         @@mmap_size      : Int64  = 0_i64
         @@mmap_buf       : ML::MetalBuffer? = nil
@@ -444,45 +445,44 @@ module ML
           ML::Metal::Device.init!
         end
 
-        # Register the mmap'd weight file as a single zero-copy
-        # MetalBuffer. Must be called before `matmul(qw, ...)` if you
-        # want zero-copy dispatch. Idempotent on the same region;
-        # subsequent calls with a different region replace the buffer
-        # (previous one is released).
-        def self.register_mmap(base : Pointer(UInt8), size : UInt64) : Nil
+        # Callers quiesce all uses of a registration before replacing it.
+        # The GGUF owner retains the mapping until after unregistration.
+        def self.register_mmap(base : Pointer(UInt8), size : UInt64, *, windowed : Bool = false) : Nil
           return unless available?
           @@mmap_registry_mutex.synchronize do
-            page = 16384_u64
+            page = MMAP_PAGE.to_u64
             raise "mmap base #{base.address} not page-aligned (page=#{page})" unless base.address % page == 0
-            # newBufferWithBytesNoCopy also requires the length to be a
-            # multiple of page size. mmap'd files are page-rounded on Darwin.
-            aligned_size = ((size + page - 1) // page) * page
-            if aligned_size.to_i64 > size.to_i64
-              # safer to pass a smaller, still page-aligned length that
-              # lies entirely within the mmap region
-              aligned_size = (size // page) * page
-            end
+            aligned_size = (size - size % page).to_i64
             raise "mmap region too small (size=#{size})" if aligned_size == 0
 
-            # Construct the replacement first. If Objective-C allocation
-            # fails, the currently registered wrapper remains valid.
-            new_buf = ML::MetalBuffer.wrap_no_copy(
-              base.as(Pointer(Void)),
-              aligned_size.to_i64,
-            )
-
-            if buf = @@mmap_buf
-              # Replace previous — release the ObjC wrapper (not the bytes).
-              # Callers must quiesce users before replacing a registration.
-              buf.release
-            end
-
+            # Construct the replacement before releasing any current wrapper.
+            windows = MmapWindows.new if windowed
+            buffer = ML::MetalBuffer.wrap_no_copy(base.as(Void*), aligned_size) unless windowed
+            release_mmap_buffers
             @@mmap_base_addr = base.address
-            @@mmap_size = aligned_size.to_i64
-            @@mmap_buf = new_buf
+            @@mmap_size = aligned_size
+            @@mmap_buf = buffer
+            @@mmap_windows = windows
             ConstCache.clear
           end
           nil
+        end
+
+        private def self.release_mmap_buffers : Nil
+          @@mmap_buf.try(&.release)
+          @@mmap_buf = nil
+          @@mmap_windows.try(&.each_value(&.release))
+          @@mmap_windows = nil
+        end
+
+        private def self.registered_slice?(raw : Bytes) : Bool
+          addr = raw.to_unsafe.address
+          !raw.empty? && raw.size <= @@mmap_size && addr >= @@mmap_base_addr &&
+            addr - @@mmap_base_addr <= (@@mmap_size - raw.size).to_u64
+        end
+
+        def self.windowed_mmap?(raw : Bytes) : Bool
+          @@mmap_registry_mutex.synchronize { !@@mmap_windows.nil? && registered_slice?(raw) }
         end
 
         # Release the no-copy wrapper only when it still belongs to `base`.
@@ -492,12 +492,8 @@ module ML
         # an unknown/already-unregistered base. Repeated calls are harmless.
         def self.unregister_mmap(base : Pointer(UInt8)) : Bool
           @@mmap_registry_mutex.synchronize do
-            return false unless @@mmap_base_addr == base.address
-            buf = @@mmap_buf
-            return false unless buf
-
-            buf.release
-            @@mmap_buf = nil
+            return false unless @@mmap_size > 0 && @@mmap_base_addr == base.address
+            release_mmap_buffers
             @@mmap_base_addr = 0_u64
             @@mmap_size = 0_i64
             ConstCache.clear
@@ -510,14 +506,21 @@ module ML
         # fall back to per-weight upload.
         private def self.mmap_slot_for(raw : Bytes) : {ML::MetalBuffer, Int64}?
           @@mmap_registry_mutex.synchronize do
-            return nil if @@mmap_buf.nil?
+            return nil unless registered_slice?(raw)
             base = @@mmap_base_addr
-            size = @@mmap_size
-            addr = raw.to_unsafe.address
-            return nil if addr < base
-            off = (addr - base).to_i64
-            return nil if off + raw.size > size
-            {@@mmap_buf.not_nil!, off}
+            off = (raw.to_unsafe.address - base).to_i64
+            if windows = @@mmap_windows
+              # The region ends on a page boundary. The checks above also
+              # exclude weights straddling the file's partial final page.
+              lo = off - off % MMAP_PAGE
+              hi = (off + raw.size + MMAP_PAGE - 1) // MMAP_PAGE * MMAP_PAGE
+              view = windows[{lo, hi}] ||= ML::MetalBuffer.wrap_no_copy(
+                Pointer(Void).new(base + lo.to_u64), hi - lo,
+              )
+              {view, off - lo}
+            else
+              {@@mmap_buf.not_nil!, off}
+            end
           end
         end
 
@@ -529,7 +532,7 @@ module ML
           end
         end
 
-        # Reuse the registered whole-model mmap for specialized resident
+        # Reuse the registered mmap for specialized resident
         # kernels without exposing registry internals or duplicating weights.
         # The returned buffer and offset remain valid only while the owning
         # model registration is alive.

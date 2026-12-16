@@ -521,14 +521,15 @@ module ML::GGUF
     end
   end
 
-  # Diagnostic-only command boundaries. GPU intervals are measured for the
-  # same kernels and buffers, but each boundary adds submission overhead, so
-  # these values attribute phases rather than predict fused-command latency.
+  # Phase probes wait at every boundary. Long resident passes also use this
+  # recorder to bound command size and sum completed GPU intervals.
   class QwenImage21MetalPhaseRecorder
     getter command_buffers = 0
     getter phase_wait_ms = Hash(String, Float64).new(0.0)
 
-    def initialize
+    @pending : Tuple(ML::Metal::CommandBuffer, String)? = nil
+
+    def initialize(@lookahead : Bool = false)
       @phase_gpu_ms = Hash(String, Float64).new(0.0)
       @timestamps_available = true
     end
@@ -545,7 +546,7 @@ module ML::GGUF
       command : ML::Metal::CommandBuffer, encoder : ML::Metal::ComputeEncoder,
       phase : String,
     ) : {ML::Metal::CommandBuffer, ML::Metal::ComputeEncoder}
-      finish(command, encoder, phase)
+      submit(command, encoder, phase)
       next_command = ML::Metal::CommandBuffer.new
       {next_command, ML::Metal::ComputeEncoder.new(next_command)}
     end
@@ -554,9 +555,39 @@ module ML::GGUF
       command : ML::Metal::CommandBuffer, encoder : ML::Metal::ComputeEncoder,
       phase : String,
     ) : Nil
+      submit(command, encoder, phase)
+      drain
+    end
+
+    # Submit one group ahead on the same tracked queue. Metal can fault in
+    # its weight windows while the preceding group uses the shared scratch.
+    # Retain the new command before checking the previous completion status
+    # so even a failed wait leaves the last submission available to drain.
+    private def submit(command : ML::Metal::CommandBuffer, encoder : ML::Metal::ComputeEncoder, phase : String) : Nil
+      previous = @pending
+      if previous && previous[0].transport_identity != command.transport_identity
+        raise ArgumentError.new("layer lookahead requires the same Metal queue")
+      end
       encoder.end_encoding
-      started = Time.instant
-      command.commit
+      if @lookahead
+        command.commit
+        @pending = {command, phase}
+        record(*previous) if previous
+      else
+        started = Time.instant
+        command.commit
+        record(command, phase, started)
+      end
+    end
+
+    def drain : Nil
+      if pending = @pending
+        @pending = nil
+        record(*pending)
+      end
+    end
+
+    private def record(command : ML::Metal::CommandBuffer, phase : String, started = Time.instant) : Nil
       elapsed = command.wait_gpu_elapsed_seconds?
       @phase_wait_ms[phase] += (Time.instant - started).total_milliseconds
       @command_buffers += 1
@@ -862,6 +893,15 @@ module ML::GGUF
     private def prefix_matches?(values : Array(Float32), expected : Array(Float32)) : Bool
       return false if values.size < expected.size
       expected.each_with_index.all? { |value, index| values[index] == value }
+    end
+  end
+
+  module QwenImage21MetalPrestepPolicy
+    def self.windowed?(device : String, shapes : Array(StaticArray(Int32, 3)),
+                       image_mask : Array(Bool), setting : String? = ENV["QWEN_IMAGE21_PRESTEP_FAST"]?) : Bool
+      setting == "1" && device == "Apple M2 Max" &&
+        shapes.size == 1 && shapes.first == StaticArray[1, 64, 64] &&
+        (1..512).includes?(image_mask.size) && image_mask.none?
     end
   end
 
@@ -2161,7 +2201,15 @@ module ML::GGUF
         profile_mode = ENV["QWEN_IMAGE21_PROFILE"]?
         profile = profile_mode == "1" || profile_mode == "phases"
         probe = profile_mode == "phases" ? QwenImage21MetalPhaseRecorder.new : nil
-        layer_batches = layer_batch_recorder(probe, token_count, token_count)
+        # Only the first resident pass needs cold DiT pages. Issue one layer
+        # per command there, keeping the four-layer cache-hit path unchanged.
+        stream_weights = !!(probe.nil? && resident_input && capture_cache &&
+                            token_count >= 4096 && !layers.empty? && Qwen35Metal.windowed_mmap?(layers.first.to_q.raw))
+        layer_batches = if stream_weights
+                          QwenImage21MetalPhaseRecorder.new(lookahead: true)
+                        else
+                          layer_batch_recorder(probe, token_count, token_count)
+                        end
         split_prefix = if (cache = capture_cache) && (input = resident_input) && input.single_image_shape &&
                           QwenImage21MetalAttentionPolicy.split_first_attention?(
                             ML::Metal::Device.instance.name, config.heads, config.head_dim,
@@ -2306,7 +2354,7 @@ module ML::GGUF
             next_hidden_buf = previous_hidden_buf
             if batch = layer_batches
               next_layer = layer_index + 1
-              if next_layer < layers.size && next_layer % LONG_CONTEXT_LAYERS_PER_COMMAND == 0
+              if next_layer < layers.size && (stream_weights || next_layer % LONG_CONTEXT_LAYERS_PER_COMMAND == 0)
                 command, encoder = batch.rotate(command, encoder, "layer_batch")
               end
             end
@@ -2368,7 +2416,12 @@ module ML::GGUF
               buffer_prepare_ms, readback_ms), retained_output,
           )
         ensure
-          buffers.each(&.release)
+          # An encode failure may leave the previous layer in flight.
+          begin
+            layer_batches.try(&.drain)
+          ensure
+            buffers.each(&.release)
+          end
         end
       end
 

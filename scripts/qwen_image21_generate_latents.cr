@@ -364,6 +364,7 @@ end
 private def build_generation_observers(
   stack : ML::GGUF::QwenImage21MetalLayerStackBackend,
   step_latent_dir : String?,
+  loaded_at : Time::Instant? = nil,
 )
   step_timing = ENV["QWEN_IMAGE21_STEP_TIMING"]? == "1"
   step_hashes = ENV["QWEN_IMAGE21_STEP_HASHES"]? == "1"
@@ -387,6 +388,10 @@ private def build_generation_observers(
                                   end
   step_observer = if step_timing
                     ->(index : Int32, sigma : Float32, timestep : Float32, elapsed : Time::Span) {
+                      if index == 0 && (start = loaded_at)
+                        # The observer runs immediately after Euler, before diagnostics.
+                        puts "timing denoise_prestep_ms=#{(Time.instant - start - elapsed).total_milliseconds.round(3)}"
+                      end
                       cache_builds = stack.prefix_cache_builds
                       cache_hits = stack.prefix_cache_hits
                       cache_mode = if cache_hits > previous_cache_hits
@@ -463,7 +468,10 @@ private def run_direct_generation(
   begin
     prepare_generation_step_timing
     load_started = Time.instant
-    model = ML::GGUF::QwenImage21Weights.from_gguf(gguf_path)
+    windowed = ML::GGUF::Qwen35Metal.available? && ML::GGUF::QwenImage21MetalPrestepPolicy.windowed?(
+      ML::Metal::Device.instance.name, conditioning.img_shapes, conditioning.encoder_img_mask,
+    )
+    model = ML::GGUF::QwenImage21Weights.from_gguf(gguf_path, windowed: windowed)
     config = model.transformer_config
     begin
       ML::QwenImage21::ContextCapacity.check_denoiser!(
@@ -479,7 +487,7 @@ private def run_direct_generation(
     loaded_at = Time.instant
     puts "denoising prompt=#{conditioning.prompt.inspect} image=#{conditioning.image_width}x#{conditioning.image_height} seed=#{conditioning.seed} steps=#{steps} solver=#{solver.label} model_timestep_precision=#{timestep_precision.label} latent_state_precision=#{latent_state_precision.label}"
 
-    observers = build_generation_observers(stack, step_latent_dir)
+    observers = build_generation_observers(stack, step_latent_dir, loaded_at)
 
     begin
       gpu_result = nil.as(ML::GGUF::QwenImage21MetalDenoisingResult?)

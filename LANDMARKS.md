@@ -41942,3 +41942,22 @@ Refresh after source/toolchain/device/model/workload changes.
 - See `docs/metal-kernel-audit-m2-max.md` and the local
   `generation-quality/qwen-cached-jI4uuu/REPORT.md`. Recheck after
   device, compiler, weights, visibility, geometry or solver changes.
+
+## Qwen Image 2.1 cold DiT binding on M2 Max (2026-12-16)
+
+- From `0552b284`, the 32 MiB text projection bound a 5.96 GB GGUF
+  buffer. The process read the file before GPU work began. A cold
+  trace measured 10.405 s to GPU start and 16.13 ms on the GPU.
+  Smaller views alone moved the wait to the first layer stack.
+- `QWEN_IMAGE21_PRESTEP_FAST=1` combines page-aligned weight views
+  with one layer of lookahead during single-image 1024-square
+  resident cache builds. Keep the original default. The four cold
+  Studio pairs with split attention and 12 steps averaged 10.433
+  versus 0.151 s before step 1 and 41.25 versus 32.23 s through
+  the first latent. Only type was faster end to end. All 48 latent
+  pairs and four PNG pairs matched byte for byte with no fallback.
+- A controlled replay added 54 ms outside GPU intervals per cache hit
+  but did not reproduce the aggregate GPU slowdown. Recheck on changes
+  to storage, driver, device, model, geometry or queue scheduling.
+  See `docs/metal-kernel-audit-m2-max.md` and the local
+  `generation-quality/qwen-prestep-oszH8W/REPORT.md`.

@@ -39,7 +39,7 @@ module ML::GGUF
       @mmap_base : Pointer(UInt8)?
     {% end %}
 
-    def initialize(@gguf : GGUFFile, @inventory : QwenImage21GGUFInventory)
+    def initialize(@gguf : GGUFFile, @inventory : QwenImage21GGUFInventory, *, windowed : Bool = false)
       unless @inventory.reader_compatible?
         raise ArgumentError.new(
           "Qwen-Image 2.1 GGUF contains unsupported tensor types: #{@inventory.unsupported_type_labels.join(", ")}"
@@ -80,25 +80,24 @@ module ML::GGUF
         load_layer(layer)
       end
 
-      # Reuse the established Qwen 3.5 whole-file Metal registration. This
-      # creates one no-copy MetalBuffer for the mmap instead of uploading each
-      # projection independently.
+      # A whole-file Metal binding can fault in the entire DiT on the first
+      # text projection. Windowed bindings keep the same mmap and byte order.
       {% unless flag?(:cpu_only) %}
         if Qwen35Metal.available?
           if region = @gguf.mmap_region
             base, size = region
-            Qwen35Metal.register_mmap(base, size)
+            Qwen35Metal.register_mmap(base, size, windowed: windowed)
             @mmap_base = base
           end
         end
       {% end %}
     end
 
-    def self.from_gguf(path : String) : self
+    def self.from_gguf(path : String, *, windowed : Bool = false) : self
       gguf = GGUFFile.new(path)
       begin
         inventory = QwenImage21GGUFInventory.from_file(gguf)
-        new(gguf, inventory)
+        new(gguf, inventory, windowed: windowed)
       rescue ex
         gguf.close
         raise ex
