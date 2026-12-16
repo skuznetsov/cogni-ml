@@ -91,21 +91,28 @@ retries a failed worker job once through one-shot native generation.
 With Studio timing enabled, `generation_worker_pid` and
 `generation_vae_cache_hit` track reuse.
 
-Set `QWEN_IMAGE21_PRESTEP_FAST=1` before starting Studio to try a faster
-cold start for direct Qwen generation on Apple M2 Max. This requires one
-1024×1024 target and 1–512 text-only prefix rows. Both the resident and
-one-shot direct workers can use it. The worker binds page-aligned views
-of individual DiT weights and queues one layer ahead while building the
-prefix cache. Cache hits keep the views and use four layers per command.
-The stepping order, attention settings and shaders stay the same.
+Set `QWEN_IMAGE21_PRESTEP_FAST` before starting Studio to choose how
+the direct Qwen worker binds DiT weights. Restart the worker after
+changing the setting. The two experimental modes require an Apple M2
+Max, one 1024×1024 target and 1–512 text-only prefix rows. Both the
+resident and one-shot direct workers support the switch.
 
-The switch defaults to off. Unset it or set it to `0` and restart the
-worker to use the whole GGUF buffer. In the [cold-start A/B](metal-kernel-audit-m2-max.md)
-the first latent arrived earlier on all four inputs. Three complete
-jobs took longer. With `QWEN_IMAGE21_STEP_TIMING=1`, the direct worker
-reports `timing denoise_prestep_ms` from the end of model loading to the
-first step's start. Add the first `elapsed_ms` to include the Euler update.
-Both intervals are already included in `denoise_ms`.
+- Unset or `0` uses one Metal buffer over the GGUF throughout. This is
+  the default and also applies outside the supported geometry.
+- `1` binds page-aligned views of individual weights and queues one layer
+  ahead while building the prefix cache. Cache hits keep these views.
+- `hybrid` uses the same views and lookahead on step 1. Once the stack
+  and Euler update complete, it switches to a single buffer over the
+  same mapping before step 2. Later steps reuse the prefix cache.
+
+The stepping order, attention settings and shaders stay the same.
+The [cold-start measurements](metal-kernel-audit-m2-max.md) cover
+first-latent latency and total job time separately. With
+`QWEN_IMAGE21_STEP_TIMING=1`, `denoise_prestep_ms` runs from the end of
+model loading to the start of step 1. Add the first `elapsed_ms` to
+include its Euler update. In hybrid mode `denoise_rebind_ms` measures
+the switch between steps, outside both step timers. All three
+intervals are already included in `denoise_ms`.
 
 Set `QWEN_IMAGE21_ATTENTION_SPLIT_FIRST=1` with
 `QWEN_IMAGE21_ATTENTION_TILE=1` to try split attention while building

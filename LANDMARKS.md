@@ -41961,3 +41961,20 @@ Refresh after source/toolchain/device/model/workload changes.
   to storage, driver, device, model, geometry or queue scheduling.
   See `docs/metal-kernel-audit-m2-max.md` and the local
   `generation-quality/qwen-prestep-oszH8W/REPORT.md`.
+
+## Qwen Image 2.1 hybrid DiT binding on M2 Max (2026-12-16)
+
+- From `a88381ef`, `QWEN_IMAGE21_PRESTEP_FAST=hybrid` streams the
+  first stack only. After Euler it binds the same live mapping once
+  for steps 2–12. The switch averaged 1.011 ms. Time outside GPU
+  commands on steps 3–12 averaged 88.27 ms per step versus 89.94 ms
+  for the whole mapping and 145.53 ms in the earlier windowed run.
+- Four cold 1024-square Studio pairs with split first attention and
+  12 Euler steps averaged 39.05 versus 31.68 s to first latent and
+  342.46 versus 332.71 s overall. All 48 step pairs, conditioning,
+  final latents and PNGs matched byte for byte without fallback.
+  Keep the default unchanged. Type took 12.90 s longer overall.
+- Recheck after changes to the device, storage, driver, memory pressure,
+  model, geometry or command scheduling. See
+  `docs/metal-kernel-audit-m2-max.md` and the local
+  `generation-quality/qwen-hybrid-4BLwvr/REPORT.md`.

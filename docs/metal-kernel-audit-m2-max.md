@@ -1,5 +1,74 @@
 # Metal kernel audit on M2 Max
 
+## Hybrid DiT binding on December 16
+
+Starting from `a88381ef`, use page-aligned weight views and one layer
+of lookahead for the prefix build. After the first Euler update and
+before the first cache hit, bind the same live GGUF mapping as one
+Metal buffer. The switch checks the owner and constructs the new
+wrapper before retiring the views. The layer stack must finish all
+commands borrowing those views first. The prefix and samples stay live.
+
+A cheap registration could defer work until the first GPU use. In
+an isolated cold scene replay, registering the whole mapping took
+0.693 ms and the process read counter stayed at 5,959,155,712 bytes.
+Step 2 took 416.8 ms outside measured GPU commands on first use and
+78.4 and 77.1 ms on two repeats. The three runs matched on flow,
+post-Euler bytes and all 65 prefix buffers. This probe used the
+general registration path. The worker uses an owner-checked transition.
+
+The paired Studio run used a single release binary with
+`QWEN_IMAGE21_PRESTEP_FAST=0` (A) and `hybrid` (B). Both used split
+first attention, uniform cached attention, wide VAE and 12 Euler steps
+at 1024×1024 on the M2 Max. Order was AB, BA, AB, BA. Each request
+started fresh Studio and worker processes with a separate APFS clone
+of the DiT on the external SSD. All eight clones started with zero of
+363,717 pages resident. First-latent time starts at the end of DiT
+loading. Studio wall includes conditioning through terminal status.
+
+| Prompt and seed | Prestep s A / B | First latent s A / B | Denoise s A / B | Studio s A / B | Peak GiB A / B |
+|---|---|---|---|---|---|
+| type 1729 | 10.406 / 0.151 | 35.01 / 30.24 | 261.59 / 271.56 | 311.84 / 324.75 | 26.87 / 26.02 |
+| layout 2917 | 10.434 / 0.147 | 39.13 / 29.72 | 288.39 / 271.17 | 337.85 / 317.83 | 26.71 / 26.55 |
+| materials 4231 | 10.399 / 0.150 | 42.89 / 35.62 | 334.00 / 307.61 | 390.18 / 361.27 | 27.49 / 27.15 |
+| scene 6043 | 10.396 / 0.156 | 39.16 / 31.11 | 279.15 / 276.18 | 329.97 / 326.98 | 26.28 / 27.47 |
+
+Mean prestep fell from 10.409 to 0.151 s. Step 1 itself took 2.89 s
+longer on average, leaving 7.37 s saved through the first latent
+(39.05 to 31.68 s). The switch took 1.011 ms on average, counted
+once in denoise between the first two step timers. To check for
+deferred work, subtract measured GPU command time from elapsed time.
+That difference includes host work, waiting and scheduling.
+
+| Mode | Step 2 ms | Steps 3–12 ms per step | Switch and steps 2–12 outside GPU commands, ms |
+|---|---:|---:|---:|
+| Whole | 92.63 | 89.94 | 992.01 |
+| Hybrid | 145.81 | 88.27 | 1029.50 |
+| Windowed throughout, earlier panel | 149.51 | 145.53 | 1604.77 |
+
+The last row is historical. In the paired run, step 2 took longer
+on all four hybrid jobs, including 0.944 s more in GPU intervals
+on average. Total elapsed time across steps 2–12 averaged 251.70
+versus 249.91 s. Mean denoise fell from 290.78 to 281.63 s and Studio
+wall from 342.46 to 332.71 s (2.85%). Three jobs finished earlier.
+On type, the hybrid spent 14.72 s more in GPU commands across the
+cache hits and finished 12.90 s later. On materials it spent 19.17 s
+less in those commands. One pair per prompt cannot isolate clock
+variation, thermal state or other system activity.
+
+Peak physical footprint sums simultaneous Studio and worker samples
+about every 0.5 s. Short peaks may be missed. The Metal buffer peak
+reached 26.317 GiB in both arms. All 48 post-Euler pairs, conditioning,
+final latents and native and served PNGs matched byte for byte, also
+against frozen references. No fallback occurred. The audit rejected
+one-bit mutations, incorrect dispatches and invalid switch timing.
+
+Keep [hybrid binding](qwen-image21-studio.md) opt-in pending repeated
+full-job gains without regressions. Recheck on changes to storage,
+device, driver, memory pressure, weights, geometry or queue scheduling.
+See the local `generation-quality/qwen-hybrid-4BLwvr/REPORT.md` for
+timing CSVs, the runtime pin and the replay log.
+
 ## Cold DiT startup on December 16
 
 On top of `0552b284`, the first BF16 text projection consumed 32 MiB of

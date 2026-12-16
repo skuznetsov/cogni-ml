@@ -899,7 +899,7 @@ module ML::GGUF
   module QwenImage21MetalPrestepPolicy
     def self.windowed?(device : String, shapes : Array(StaticArray(Int32, 3)),
                        image_mask : Array(Bool), setting : String? = ENV["QWEN_IMAGE21_PRESTEP_FAST"]?) : Bool
-      setting == "1" && device == "Apple M2 Max" &&
+      (setting == "1" || setting == "hybrid") && device == "Apple M2 Max" &&
         shapes.size == 1 && shapes.first == StaticArray[1, 64, 64] &&
         (1..512).includes?(image_mask.size) && image_mask.none?
     end

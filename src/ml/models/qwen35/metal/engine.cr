@@ -485,6 +485,19 @@ module ML
           @@mmap_registry_mutex.synchronize { !@@mmap_windows.nil? && registered_slice?(raw) }
         end
 
+        # The owner must quiesce all commands borrowing the views first.
+        # Reuse the same mapping and its page-rounded extent. Validate the
+        # owner and allocate before retiring the views under one lock.
+        def self.bind_whole_mmap(base : Pointer(UInt8)) : Bool
+          @@mmap_registry_mutex.synchronize do
+            return false unless @@mmap_windows && @@mmap_base_addr == base.address
+            buffer = ML::MetalBuffer.wrap_no_copy(base.as(Void*), @@mmap_size)
+            release_mmap_buffers
+            @@mmap_buf = buffer
+            true
+          end
+        end
+
         # Release the no-copy wrapper only when it still belongs to `base`.
         # A later model load may have replaced the process-global registration;
         # an older weight set must not tear down that newer model's buffer.

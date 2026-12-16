@@ -137,6 +137,7 @@ module ML::GGUF
       step_latent_hash_observer : Proc(Int32, Float32, String, Nil)? = nil,
       step_latent_snapshot_observer : Proc(Int32, Float32, Array(Float32), Nil)? = nil,
       timestep_precision : QwenImage21ModelTimestepPrecision = QwenImage21ModelTimestepPrecision::Float32,
+      before_first_cache_hit : Proc(Nil)? = nil,
     ) : QwenImage21MetalDenoisingResult
       raise ArgumentError.new("img_shapes must contain a target image") if img_shapes.empty?
       QwenImage21TransformerCPU.validate_weights_for_resident(weights, config)
@@ -174,6 +175,9 @@ module ML::GGUF
 
       begin
         schedule.step_count.times do |index|
+          # The previous stack has drained and Euler owns a separate sample.
+          # Account for rebinding between steps even with diagnostics off.
+          before_first_cache_hit.try(&.call) if index == 1
           step_started_at = Time.instant if step_observer
           timestep = schedule.model_timestep(index, timestep_precision)
           time_input = QwenImage21TransformerCPU.time_embedding_for_resident(timestep, config)

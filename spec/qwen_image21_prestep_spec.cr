@@ -18,7 +18,11 @@ describe "Qwen Image resident weight streaming" do
     PrestepPolicy.windowed?(device, [image], [] of Bool, "1").should be_false
     PrestepPolicy.windowed?(device, [image], Array(Bool).new(512, false), "1").should be_true
     PrestepPolicy.windowed?(device, [image], Array(Bool).new(513, false), "1").should be_false
+    PrestepPolicy.windowed?(device, [image], mask, "hybrid").should be_true
+    PrestepPolicy.windowed?("Apple M2", [image], mask, "hybrid").should be_false
+    PrestepPolicy.windowed?(device, [image, image], mask, "hybrid").should be_false
     mask[7] = true
+    PrestepPolicy.windowed?(device, [image], mask, "hybrid").should be_false
     PrestepPolicy.windowed?(device, [image], mask, "1").should be_false
   end
 

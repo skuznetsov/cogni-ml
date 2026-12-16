@@ -450,6 +450,35 @@ describe ML::GGUF::QwenImage21MetalBlock do
       result.try(&.release)
     end
 
+    it "transitions once between the prefix build and first hit with diagnostics disabled" do
+      pending!("Metal is unavailable") unless ML::GGUF::QwenImage21MetalBlock.available?
+      config, weights = qwen_image21_resident_transformer_fixture
+      [2, 3].each do |steps|
+        stack = ML::GGUF::QwenImage21MetalLayerStackBackend.new
+        calls = 0
+        begin
+          result = ML::GGUF::QwenImage21LatentDenoiser.run_metal_resident(
+            Array(Float32).new(8, 0.25_f32), Array(Float32).new, Array(Float32).new(6, 0.5_f32),
+            [StaticArray[1, 2, 2]], [false], weights, config, steps,
+            layer_stack_backend: stack,
+            before_first_cache_hit: -> {
+              stack.prefix_cache_builds.should eq(1)
+              stack.prefix_cache_hits.should eq(0)
+              stack.prefix_cache.should_not be_nil
+              calls += 1
+              nil
+            },
+          )
+          calls.should eq(1)
+          stack.prefix_cache_hits.should eq(steps - 1)
+          result.diagnostic_readbacks.should eq(0)
+        ensure
+          result.try(&.release)
+          stack.close
+        end
+      end
+    end
+
     it "keeps independent text masks and latent bits when pairing either sample order" do
       pending!("Metal is unavailable") unless ML::GGUF::QwenImage21MetalBlock.available?
       config, weights = qwen_image21_resident_transformer_fixture

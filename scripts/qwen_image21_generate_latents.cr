@@ -468,8 +468,9 @@ private def run_direct_generation(
   begin
     prepare_generation_step_timing
     load_started = Time.instant
+    prestep = ENV["QWEN_IMAGE21_PRESTEP_FAST"]?
     windowed = ML::GGUF::Qwen35Metal.available? && ML::GGUF::QwenImage21MetalPrestepPolicy.windowed?(
-      ML::Metal::Device.instance.name, conditioning.img_shapes, conditioning.encoder_img_mask,
+      ML::Metal::Device.instance.name, conditioning.img_shapes, conditioning.encoder_img_mask, prestep,
     )
     model = ML::GGUF::QwenImage21Weights.from_gguf(gguf_path, windowed: windowed)
     config = model.transformer_config
@@ -488,6 +489,17 @@ private def run_direct_generation(
     puts "denoising prompt=#{conditioning.prompt.inspect} image=#{conditioning.image_width}x#{conditioning.image_height} seed=#{conditioning.seed} steps=#{steps} solver=#{solver.label} model_timestep_precision=#{timestep_precision.label} latent_state_precision=#{latent_state_precision.label}"
 
     observers = build_generation_observers(stack, step_latent_dir, loaded_at)
+    rebind = if windowed && prestep == "hybrid"
+               -> {
+                 started = Time.instant
+                 model.bind_whole_mmap!
+                 if observers[:step]
+                   puts "timing denoise_rebind_ms=#{(Time.instant - started).total_milliseconds.round(3)}"
+                   puts "denoise_binding windows_to_whole=true"
+                 end
+                 nil
+               }
+             end
 
     begin
       gpu_result = nil.as(ML::GGUF::QwenImage21MetalDenoisingResult?)
@@ -508,6 +520,7 @@ private def run_direct_generation(
           step_latent_hash_observer: observers[:hash],
           step_latent_snapshot_observer: observers[:snapshot],
           timestep_precision: timestep_precision,
+          before_first_cache_hit: rebind,
         )
       end
       result = gpu_result.not_nil!

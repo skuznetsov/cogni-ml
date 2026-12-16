@@ -89,6 +89,38 @@ describe "Qwen Image mmap weight windows" do
     {% end %}
   end
 
+  it "switches only live owner windows to the same whole mapping exactly once" do
+    {% if flag?(:cpu_only) %}
+      pending!("Metal unavailable in cpu_only builds")
+    {% else %}
+      pending!("Metal unavailable") unless ML::GGUF::Qwen35Metal.available?
+      with_qwen_window_memory do |base|
+        with_qwen_window_memory do |stale|
+          page = QWEN_WINDOW_SPEC_PAGE
+          ML::GGUF::Qwen35Metal.register_mmap(base, (3 * page + 80).to_u64, windowed: true)
+          weight = qwen_window_weight(base + page + 12, 32)
+          old, offset = ML::GGUF::Qwen35Metal.weight_buffer_slot(weight)
+          offset.should eq(12)
+          ptr = old.contents.as(UInt8*) + offset
+          ML::GGUF::Qwen35Metal.bind_whole_mmap(stale).should be_false
+          old.valid?.should be_true
+          ML::GGUF::Qwen35Metal.bind_whole_mmap(base).should be_true
+          old.valid?.should be_false
+          ML::GGUF::Qwen35Metal.windowed_mmap?(weight.raw).should be_false
+          whole, offset = ML::GGUF::Qwen35Metal.weight_buffer_slot(weight)
+          whole.size.should eq(3 * page)
+          offset.should eq(page + 12)
+          (whole.contents.as(UInt8*) + offset).should eq(ptr)
+          ML::GGUF::Qwen35Metal.bind_whole_mmap(base).should be_false
+          whole.valid?.should be_true
+          ML::GGUF::Qwen35Metal.unregister_mmap(base).should be_true
+          whole.valid?.should be_false
+          ML::GGUF::Qwen35Metal.bind_whole_mmap(base).should be_false
+        end
+      end
+    {% end %}
+  end
+
   it "releases replaced windows and protects the new registration from stale owners" do
     {% if flag?(:cpu_only) %}
       pending!("Metal unavailable in cpu_only builds")

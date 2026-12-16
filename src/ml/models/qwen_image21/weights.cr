@@ -132,6 +132,18 @@ module ML::GGUF
       )
     end
 
+    {% unless flag?(:cpu_only) %}
+      # Called only after the first resident stack and Euler have completed.
+      def bind_whole_mmap! : Nil
+        @close_mutex.synchronize do
+          base = @mmap_base
+          unless base && Qwen35Metal.bind_whole_mmap(base)
+            raise "Qwen Image windowed weight registration is no longer active"
+          end
+        end
+      end
+    {% end %}
+
     # Callers must quiesce in-flight Metal work before closing the loader.
     def close : Nil
       @close_mutex.synchronize do
