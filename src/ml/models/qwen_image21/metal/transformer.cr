@@ -635,12 +635,14 @@ module ML::GGUF
     getter scale_weight : QuantWeight
     getter target_image_buffer : ML::MetalBuffer?
     getter target_image_rows : Int32
+    getter single_image_shape : StaticArray(Int32, 3)?
 
     def initialize(@image_input, @projected_text, @time_input, @source_rows,
                    @target_mask, @image_weight, @timestep_linear_1,
                    @timestep_linear_2, @modulation_weight, @scale_weight,
                    @target_image_buffer : ML::MetalBuffer? = nil,
-                   @target_image_rows : Int32 = 0)
+                   @target_image_rows : Int32 = 0,
+                   @single_image_shape : StaticArray(Int32, 3)? = nil)
     end
 
     def image_rows : Int32
@@ -916,11 +918,28 @@ module ML::GGUF
       return unless device == "Apple M2 Max" && heads == 32
       prefix_tokens = total_tokens - LONG_IMAGE_TOKENS
       return unless (1..LONG_MAX_PREFIX_TOKENS).includes?(prefix_tokens)
-      if query_offset == 0 && query_tokens == total_tokens
+      if query_offset == 0 && (query_tokens == total_tokens || (query_tokens == prefix_tokens && prefix_tokens >= 4))
         VECTOR_TILED_KERNEL
       elsif dense_suffix && query_tokens == LONG_IMAGE_TOKENS && query_offset == prefix_tokens
         DENSE_SUFFIX_QUERY16_K16_KERNEL
       end
+    end
+
+    # Only the single resident denoiser supplies a target shape. Paired
+    # warmups use the same cache builder and must retain the joint route.
+    def self.split_first_attention?(
+      device : String, heads : Int32, head_dim : Int32,
+      shape : StaticArray(Int32, 3)?, image_ids : Array(Int32), key_valid : Array(Bool), prefix_tokens : Int32,
+      setting : String? = ENV["QWEN_IMAGE21_ATTENTION_SPLIT_FIRST"]?,
+      tile : String? = ENV["QWEN_IMAGE21_ATTENTION_TILE"]?,
+      ordered : String? = ENV["QWEN_IMAGE21_ATTENTION_LONG_ORDERED"]?,
+      dense : String? = ENV["QWEN_IMAGE21_ATTENTION_DENSE_SUFFIX"]?,
+    ) : Bool
+      return false unless setting == "1" && tile == "1" && head_dim == 128 && shape == StaticArray[1, 64, 64]
+      return false unless prefix_tokens.in?(4..LONG_MAX_PREFIX_TOKENS) && image_ids.size - LONG_IMAGE_TOKENS == prefix_tokens
+      return false unless long_tiled_kernel(device, heads, image_ids.size, prefix_tokens, 0, false, ordered) == VECTOR_TILED_KERNEL
+      cached_dense_suffix?(image_ids, key_valid, prefix_tokens, dense) &&
+        (0...prefix_tokens).all? { |row| image_ids[row] < 0 }
     end
 
     # Called only for a resident single image on a cache hit. A negative
@@ -1008,7 +1027,7 @@ module ML::GGUF
       @mutex.synchronize { @fast_q8_dispatches += 1_i64 }
     end
 
-    def summary_lines : Array(String)
+    def summary_lines(*, reset : Bool = false) : Array(String)
       return [] of String unless @enabled
 
       @mutex.synchronize do
@@ -1018,6 +1037,10 @@ module ML::GGUF
           "query_tokens=#{dispatch[:query_tokens]} dispatches=#{count}"
         end.sort
         lines << "qwen_image21_fast_mma_q8_dispatches count=#{@fast_q8_dispatches}" if @fast_q8_dispatches > 0
+        if reset
+          @dispatches.clear
+          @fast_q8_dispatches = 0_i64
+        end
         lines
       end
     end
@@ -1039,8 +1062,8 @@ module ML::GGUF
       TRACE.record_fast_q8
     end
 
-    def self.write_summary(io : IO = STDOUT) : Nil
-      TRACE.summary_lines.each { |line| io.puts(line) }
+    def self.write_summary(io : IO = STDOUT, *, reset : Bool = false) : Nil
+      TRACE.summary_lines(reset: reset).each { |line| io.puts(line) }
     end
   end
 
@@ -2127,6 +2150,13 @@ module ML::GGUF
         profile = profile_mode == "1" || profile_mode == "phases"
         probe = profile_mode == "phases" ? QwenImage21MetalPhaseRecorder.new : nil
         layer_batches = layer_batch_recorder(probe, token_count, token_count)
+        split_prefix = if (cache = capture_cache) && (input = resident_input) && input.single_image_shape &&
+                          QwenImage21MetalAttentionPolicy.split_first_attention?(
+                            ML::Metal::Device.instance.name, config.heads, config.head_dim,
+                            input.single_image_shape, image_ids, valid, cache.prefix_tokens,
+                          )
+                         cache.prefix_tokens
+                       end
         prepare_started = Time.instant if profile
 
         begin
@@ -2215,10 +2245,19 @@ module ML::GGUF
               encode_copy_f32(encoder, v_buf, cache.v_buffers[layer_index], prefix_values)
               command, encoder = phase_boundary(probe, command, encoder, "cache_copy")
             end
+            # Text queries still need causal masking. Image queries can see
+            # every key. Keep K/V at zero and move only Q and output views.
             encode_attention(
               encoder, q_buf, k_buf, v_buf, image_ids_buf, key_valid_buf,
-              attended_buf, token_count, token_count, 0, config,
+              attended_buf, token_count, split_prefix || token_count, 0, config,
             )
+            if prefix = split_prefix
+              encode_attention(
+                encoder, q_buf, k_buf, v_buf, image_ids_buf, key_valid_buf,
+                attended_buf, token_count, token_count - prefix, prefix, config, true,
+                q_token_offset: prefix, output_token_offset: prefix,
+              )
+            end
             command, encoder = phase_boundary(probe, command, encoder, "attention")
             unless encode_quant_projection(
                      encoder, weights.to_out, attended_buf, projected_buf, token_count
@@ -2937,6 +2976,7 @@ module ML::GGUF
       img_mask : Array(Bool), layout : QwenImage21TokenLayout,
       weights : QwenImage21TransformerWeights,
       config : QwenImage21TransformerConfig, prefix_tokens : Int32,
+      *, single_image_shape : StaticArray(Int32, 3)? = nil,
     ) : ML::MetalBuffer
       ensure_resident_buffer_route!(weights)
       unless prefix_tokens > 0 && prefix_tokens < layout.token_count &&
@@ -2947,6 +2987,7 @@ module ML::GGUF
         image_input, projected_text, time_input, resident_source_rows(img_mask),
         layout.target_token_mask, weights.img_in, weights.timestep_linear_1,
         weights.timestep_linear_2, weights.modulation, weights.norm_out_linear,
+        single_image_shape: single_image_shape,
       )
       raise ArgumentError.new("resident target buffer route requires causal timestep rows") unless input.time_rows == 2
       unless input.image_target_suffix?(prefix_tokens)

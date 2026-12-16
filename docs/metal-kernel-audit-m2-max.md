@@ -1,11 +1,56 @@
 # Metal kernel audit on M2 Max
 
-The strongest new performance lead is the first Qwen Image attention pass at
-1024×1024. Resolve the independent LayerNorm synchronization hazard before
-promoting changes based on exact replay. All probes here ran outside production.
-No runtime default changed.
+## Follow-up on the resident path, December 16
 
-## Coverage and limits
+Commit `9b3d8ab1` separated the LayerNorm broadcast from the partial sums.
+The [resident split option](qwen-image21-studio.md) now admits only the
+single unpadded 1024-square cache build. This follow-up uses that repair
+and supersedes the earlier prototype's integration status below.
+
+The same native release worker ran eight cold Studio jobs on M2 Max at
+1024×1024, 12 Euler steps. A used the joint first pass and B split text
+from image queries. Orders were AB, BA, AB, BA. GPU time is the sum of
+completed layer-stack command intervals on step zero. Studio wall covers
+the generation POST through terminal status, excluding the subsequent
+HTTP image fetch. Peak is the largest sampled sum of physical footprints
+of Studio, the text worker and the generation worker.
+
+| Prompt | First GPU s A / B | Denoise s A / B | Studio s A / B | Peak GiB A / B |
+|---|---|---|---|---|
+| type | 33.12 / 27.03 | 287.81 / 287.32 | 350.22 / 343.24 | 27.09 / 27.53 |
+| layout | 37.84 / 27.74 | 311.67 / 292.57 | 364.92 / 345.99 | 26.05 / 27.42 |
+| materials | 41.74 / 29.52 | 329.08 / 311.79 | 382.53 / 364.77 | 27.12 / 27.06 |
+| scene | 45.07 / 30.03 | 341.33 / 326.10 | 394.90 / 378.95 | 27.34 / 26.65 |
+
+Every arm used the wide VAE and the resident generation worker without
+fallback. Each A recorded 32 joint and 352 dense launches. Each B
+recorded 32 masked text and 384 dense launches. All 48 FP32 post-Euler
+pairs, four conditioning payloads, four final latents and four PNG pairs
+matched byte for byte, including comparisons against the saved fixed
+controls. The generation buffer peak matched exactly within each pair.
+
+A separate diagnostic compared full flow, first Euler state, prefix
+output and all 32 pairs of layer K/V buffers in memory on each prompt.
+Each fixture used ABBA or BAAB after one shared A/B warm-up. All bytes
+matched, and each first Euler state matched the corresponding Studio
+dump. The four median GPU reductions ranged from 29.28% to 33.28% in
+this isolated first-step probe. These runs exclude VAE and later steps.
+
+In Studio the first-step GPU mean fell from 39.44 to 28.58 s. Mean Studio wall
+fell from 373.14 to 358.24 s in this panel. Only one pair ran per prompt.
+The earlier fixed-build repeats differed by 5.84–86.76 s within a prompt.
+Keep the split opt-in pending replicated full-request gains. Recheck
+after changes to hardware, weights, compiler, masking, solver or geometry.
+See `generation-quality/qwen-split-studio-2Fdo6b/` for the local logs,
+`timings.csv`, `verify_panel.py` and prefix comparison harness.
+
+## Original audit
+
+The sections below describe the earlier revisions and prototype results.
+The LayerNorm repair and opt-in split above supersede their open integration
+steps. The production default remains the joint first pass.
+
+### Coverage and limits
 
 The source audit covers Qwen4 at `db1a734d`, Inkling 2 there and at
 `e931377e`, and Qwen Image 2.1 and Ideogram 4.6 Dev at `207eefea`.

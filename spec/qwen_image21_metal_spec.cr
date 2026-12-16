@@ -15,6 +15,18 @@ describe ML::GGUF::QwenImage21MetalAttentionRouteTrace do
     ])
   end
 
+  it "drains attention diagnostics between resident worker requests" do
+    trace = ML::GGUF::QwenImage21MetalAttentionRouteTrace.new(enabled: true)
+    trace.record_selected("first", 128, 4211, 115)
+    trace.record_fast_q8
+    trace.summary_lines(reset: true).size.should eq(2)
+    trace.summary_lines.should be_empty
+    trace.record_selected("second", 128, 4211, 4096)
+    trace.summary_lines(reset: true).should eq([
+      "qwen_image21_attention_dispatch kernel=second head_dim=128 total_tokens=4211 query_tokens=4096 dispatches=1",
+    ])
+  end
+
   it "leaves no dispatch records when disabled" do
     trace = ML::GGUF::QwenImage21MetalAttentionRouteTrace.new(enabled: false)
     trace.record_selected("qi21_block_causal_attention", 128, 768, 768)
@@ -150,6 +162,49 @@ describe ML::GGUF::QwenImage21MetalAttentionPolicy do
     policy.long_tiled_kernel("Apple M2 Max", 32, 4609, 4096, 513, true, nil).should be_nil
     policy.long_tiled_kernel("Apple M2 Pro", 32, tokens, 4096, prefix, true, nil).should be_nil
     policy.long_tiled_kernel("Apple M2 Max", 16, tokens, 4096, prefix, true, nil).should be_nil
+  end
+
+  it "limits the first-step query split to opted-in square text-only cache builds" do
+    policy = ML::GGUF::QwenImage21MetalAttentionPolicy
+    shape = StaticArray[1, 64, 64]
+    {3, 4, 115, 512, 513}.each do |prefix|
+      ids = Array.new(prefix + 4096) { |i| i < prefix ? -1 : 0 }
+      valid = Array.new(ids.size, true)
+      eligible = policy.split_first_attention?("Apple M2 Max", 32, 128, shape, ids, valid, prefix, "1", "1", nil, nil)
+      eligible.should eq(prefix.in?(4..512))
+      if eligible
+        policy.long_tiled_kernel("Apple M2 Max", 32, ids.size, prefix, 0, false, nil)
+          .should eq(ML::GGUF::QwenImage21MetalAttentionPolicy::VECTOR_TILED_KERNEL)
+      end
+    end
+    ids = Array.new(4211) { |i| i < 115 ? -1 : 0 }
+    valid = Array.new(ids.size, true)
+    policy.split_first_attention?("Apple M2 Max", 32, 128, shape, ids, valid, 115, "1", "1", "1", "1").should be_true
+    {nil, "0", "true"}.each do |flag|
+      policy.split_first_attention?("Apple M2 Max", 32, 128, shape, ids, valid, 115, flag, "1", "1", "1").should be_false
+    end
+    { {"0", "1", "1"}, {"1", "0", "1"}, {"1", "1", "0"} }.each do |tile, ordered, dense|
+      policy.split_first_attention?("Apple M2 Max", 32, 128, shape, ids, valid, 115, "1", tile, ordered, dense).should be_false
+    end
+    {nil, StaticArray[1, 32, 128], StaticArray[1, 32, 32], StaticArray[2, 32, 64]}.each do |other|
+      policy.split_first_attention?("Apple M2 Max", 32, 128, other, ids, valid, 115, "1", "1", nil, nil).should be_false
+    end
+    policy.split_first_attention?("Apple M2 Pro", 32, 128, shape, ids, valid, 115, "1", "1", nil, nil).should be_false
+    policy.split_first_attention?("Apple M2 Max", 16, 128, shape, ids, valid, 115, "1", "1", nil, nil).should be_false
+    policy.split_first_attention?("Apple M2 Max", 32, 64, shape, ids, valid, 115, "1", "1", nil, nil).should be_false
+    {114, Int32::MIN, Int32::MAX}.each do |prefix|
+      policy.split_first_attention?("Apple M2 Max", 32, 128, shape, ids, valid, prefix, "1", "1", nil, nil).should be_false
+    end
+    policy.split_first_attention?("Apple M2 Max", 32, 128, shape, ids, valid[0...-1], 115, "1", "1", nil, nil).should be_false
+    {0, 114, 115, 4210}.each do |row|
+      valid[row] = false
+      policy.split_first_attention?("Apple M2 Max", 32, 128, shape, ids, valid, 115, "1", "1", nil, nil).should be_false
+      valid[row] = true
+      prior = ids[row]
+      ids[row] = 1
+      policy.split_first_attention?("Apple M2 Max", 32, 128, shape, ids, valid, 115, "1", "1", nil, nil).should be_false
+      ids[row] = prior
+    end
   end
 
   it "preserves NaN and infinity in the staged kernel's BF16 conversion guard" do

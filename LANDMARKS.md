@@ -41908,3 +41908,18 @@ Refresh after source/toolchain/device/model/workload changes.
   matched the completed trajectories. Investigate those interruptions
   separately. Recheck after kernel, compiler or device changes.
   Local evidence is in `generation-quality/qwen-layernorm-gp7cmz/REPORT.md`.
+
+## Qwen Image 2.1 resident first-step attention split (2026-12-16)
+
+- On top of LayerNorm repair `9b3d8ab1`, `QWEN_IMAGE21_ATTENTION_SPLIT_FIRST=1`
+  opts into masked prefix plus ordered dense suffix attention during a
+  single 1024-square resident cache build on M2 Max. Keep full K/V views.
+  Paired warmups share this cache API but never supply the single target shape.
+- The four 12-step Studio pairs matched all 48 FP32 states and four PNGs.
+  The separate full-depth probe matched prefix output and every layer's K/V.
+  Mean first-step GPU time fell from 39.44 to 28.58 s. Studio wall fell
+  from 373.14 to 358.24 s in this panel. Repeat balanced full requests
+  before promotion because earlier identical-build variation exceeded
+  the observed wall reduction. See `docs/metal-kernel-audit-m2-max.md`
+  and `generation-quality/qwen-split-studio-2Fdo6b/`. Recheck after
+  changes to the device, model, attention visibility, cache layout or solver.

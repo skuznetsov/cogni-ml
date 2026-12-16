@@ -181,6 +181,7 @@ module ML::GGUF
                              first_image_input, encoder_hidden_states, projected_text,
                              time_input, transformer_mask, layout, weights, config,
                              prefix_tokens,
+                             single_image_shape: img_shapes.size == 1 && encoder_img_mask.none? ? img_shapes.first : nil,
                            )
                          else
                            layer_stack_backend.forward_resident_cached_target_buffer(

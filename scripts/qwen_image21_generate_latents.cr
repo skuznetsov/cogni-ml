@@ -818,6 +818,7 @@ private def run_generation_worker(gguf_path : String, model_dir : String) : Nil
         request.steps, settings[:solver], settings[:timestep_precision], settings[:latent_state_precision],
         step_latent_dir, decoder,
       )
+      ML::GGUF::QwenImage21MetalAttentionRouteDiagnostics.write_summary(STDERR, reset: true)
       puts "#{ML::QwenImage21::GenerationWorkerProtocol::REPLY_PREFIX}#{reply.to_json}"
     when ML::QwenImage21::GenerationWorkerProtocol::BatchRequest
       requests = request.batch
@@ -842,6 +843,7 @@ private def run_generation_worker(gguf_path : String, model_dir : String) : Nil
         gguf_path, model_dir, requests, conditioning_a, conditioning_b,
         settings[:timestep_precision], decoder,
       )
+      ML::GGUF::QwenImage21MetalAttentionRouteDiagnostics.write_summary(STDERR, reset: true)
       puts "#{ML::QwenImage21::GenerationWorkerProtocol::BATCH_REPLY_PREFIX}#{reply.to_json}"
     end
   end

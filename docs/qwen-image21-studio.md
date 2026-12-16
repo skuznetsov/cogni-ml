@@ -91,6 +91,19 @@ retries a failed worker job once through one-shot native generation.
 With Studio timing enabled, `generation_worker_pid` and
 `generation_vae_cache_hit` track reuse.
 
+Set `QWEN_IMAGE21_ATTENTION_SPLIT_FIRST=1` with
+`QWEN_IMAGE21_ATTENTION_TILE=1` to try split attention while building
+the first resident prefix cache on Apple M2 Max. This option defaults
+to off. It requires a single 1024×1024 target, 4–512 valid text tokens
+without image references, all keys valid and 32 heads of width 128.
+The text queries keep the causal mask. The 4096 image queries use the
+ordered dense kernel over the original full K/V buffers. Disabling
+`QWEN_IMAGE21_ATTENTION_LONG_ORDERED` or
+`QWEN_IMAGE21_ATTENTION_DENSE_SUFFIX` with `0` keeps the joint pass.
+Paired warmups, other geometries and subsequent cache hits retain
+their usual paths. With `QWEN_IMAGE21_ATTENTION_ROUTE_TRACE=1`, the
+generation worker reports dispatch counts to stderr once per request.
+
 For parity checks, also set `COGNI_IMAGE_DUMP_GPU_LATENTS=1` to write
 the usual final latent file after decode. Leave this flag unset for
 normal generation. With Studio timing enabled, `resident_path=1`
