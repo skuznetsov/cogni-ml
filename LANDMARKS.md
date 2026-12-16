@@ -41861,3 +41861,27 @@ Refresh after source/toolchain/device/model/workload changes.
   and `runs/repeat-comparisons.json`. The diagnostic repeat lives in
   `studio-thermal-recheck-hKoJ1V/`. Recheck after runtime, workload,
   hardware, or power regime changes.
+
+## M2 Max kernel audit and warm Qwen Studio replay (2026-12-15)
+
+- [The source audit](docs/metal-kernel-audit-m2-max.md) maps Qwen4,
+  Inkling 2, Qwen Image 2.1 and Ideogram 4.6 Dev across the pinned
+  revisions. Only Qwen Image received new device trials, based on
+  `207eefea`. All candidate changes stayed in scratch builds.
+- At 1024×1024 and 12 steps, eight off/70 ms pairs averaged 418.74
+  and 423.27 s through PNG retrieval. Heavy pressure fell from 58.88%
+  to 55.14%. Feedback lost its apparent advantage without the unusually
+  cool scene request. None of the 21 jobs fell back. All 40 scored
+  conditioning pairs matched. The four latent and PNG mismatches share
+  one unpaced type repeat. Leave pacing off.
+- An isolated stress test exposed a slot reuse hazard between two
+  LayerNorm reductions. The separate broadcast slot and extra-barrier
+  controls agreed. The link to the render discrepancy remains unproven.
+  Verify all three callers and compare every step on repeated full runs.
+- Splitting first-step text and image queries reduced 32-layer GPU time
+  by 35.16% on materials and 28.60% on scene. All captured outputs,
+  Euler latents and prefix caches matched. Timing variance was high.
+  Test full Studio wall time, memory, per-step parity and final PNGs
+  before enabling this route. Recheck after source or device changes.
+- Local evidence is under `generation-quality/metal-audit-zH9YUr/`
+  and `generation-quality/studio-warm-pacing-4u4vsr/`.

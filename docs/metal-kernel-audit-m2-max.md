@@ -1,0 +1,296 @@
+# Metal kernel audit on M2 Max
+
+The strongest new performance lead is the first Qwen Image attention pass at
+1024×1024. Resolve the independent LayerNorm synchronization hazard before
+promoting changes based on exact replay. All probes here ran outside production.
+No runtime default changed.
+
+## Coverage and limits
+
+The source audit covers Qwen4 at `db1a734d`, Inkling 2 there and at
+`e931377e`, and Qwen Image 2.1 and Ideogram 4.6 Dev at `207eefea`.
+It follows the model dispatch code into shared Metal files, including Qwen3VL,
+GEMM and VAE. The inventory has 76 paths, 87 distinct file versions and 461
+distinct export names across those revisions. It includes inactive variants
+and unrelated exports in shared source files. The five additional Qwen4 branch
+tips are listed separately, with nine extra export names across all five.
+Only the Qwen Image probes below ran anew on hardware.
+
+The 35 successful pipeline setup names in the Qwen worker logs are present in
+the inventory. A pipeline record proves setup only. For selection and counts
+use dispatch traces, for cost use device and wall times, and for correctness
+compare the consumed buffers. Recheck after changing device, source,
+compiler, checkpoint, flags, context, concurrency or thermal regime.
+
+## Qwen Image LayerNorm hazard
+
+In `qwen_image21.metal` lines 208–224, the last barrier publishes a sum in
+`partials[0]`. The next reduction reuses that same slot before its first
+barrier. A group starting variance can overwrite the mean before another
+group loads it. The three affected layer norms call the helper twice at
+lines 247/254, 747/754 and 809/816. Each uses 256 threads. See Apple's
+[Metal synchronization guidance](https://developer.apple.com/documentation/apple-silicon/porting-your-metal-code-to-apple-silicon).
+
+A standalone probe compared the original helper, a dedicated broadcast slot,
+and a read-before-reuse barrier on 32 rows of width 4,096. All 128 normal
+repeats agreed. Diagnostic versions inserted a volatile load and delayed
+the other groups with a runtime number of relaxed atomic increments.
+At 1 and 32 increments the three versions agreed in five trials each.
+At 256 and 2,048 increments the original differed from both controls
+in 5/5 and 2/2 trials respectively. The controls agreed throughout.
+All guard and finite checks passed, and a one-bit mutation was detected.
+
+The separate-slot patch stores the broadcast at `partials[simdgroups]` in
+33 floats. The next invocation writes only lower slots before its first
+barrier, so the old broadcast remains intact until all readers arrive.
+This preserves accumulation order and adds no barrier. The diagnostic
+reproduces a hazard under forced scheduling. It does not identify the cause
+of an individual full-render discrepancy. Check all three real kernels and
+cold and warm full renders with per-step hashes before deploying the patch.
+
+## Warm Studio pacing
+
+Four 1024×1024 prompts ran at 12 Euler steps, with a separate warm-up.
+Each scored request used a fresh Studio, resident native worker and cold
+wide VAE. Each prompt received two off/70 ms pairs in opposite orders and
+one feedback run. The 84 decisions per request follow completed four-layer
+groups. Full time includes receipt of the PNG. Clock is weighted by active
+DVFM residency during denoise. Heavy is the percentage of denoise time at
+that system pressure level. PMU values average die sensors, not GPU junction
+readings. Peak is the highest sampled sum of the three core process footprints.
+
+| Policy | Runs | Full s | Denoise s | GPU s | Wait s | MHz | Heavy | PMU °C | Peak GiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Off | 8 | 418.74 | 366.14 | 354.71 | 0 | 1037 | 58.88% | 63.90 | 27.42 |
+| Fixed 70 ms | 8 | 423.27 | 370.57 | 352.75 | 6.32 | 1042 | 55.14% | 63.59 | 27.37 |
+| Feedback | 4 | 410.75 | 357.88 | 345.63 | 0.83 | 1072 | 55.28% | 64.75 | 26.83 |
+
+The fixed policy added 1.08% wall time and reduced Heavy by 3.74 percentage
+points. In the six pairs starting within 2 °C the time delta was −0.99%
+and Heavy fell 1.45 points. This is a small sample with variable clocks.
+Feedback tried 35 ms after simultaneous slowdowns in clocks and matched
+group time, with a conditional increase to 70 ms. Its scene request began
+at 42.71 °C following an aborted preflight and a 236 s gap. Excluding scene,
+feedback averaged 422.27 s against 416.01 s off, reversing its apparent gain.
+Two inconsistent telemetry readings 25–30 s after B2-scene denoise were
+excluded from whole-request hardware summaries only. Denoise coverage
+exceeded 99.98% in every scored request.
+
+All 21 jobs used resident generation without worker fallback. The verifier
+replayed 1,764 decisions. All 40 within-prompt scored comparisons matched
+conditioning including initial noise. Latents and PNGs agreed in 36/40.
+All four differences involve the same unpaced repeat, A2-type. It differed
+from the frozen control on 2,376 RGBA pixels out of 1,048,576 by at most
+one level per channel. No step snapshots were collected in these timed
+runs. Keep pacing off until baseline repeatability and the mixed-start
+result have been investigated.
+
+## Qwen Image first-step query split
+
+On the first step, the resident path captures a text prefix and sends every
+query through a masked four-query tile. The prototype sends just the text
+queries through that tile. The 4,096 image queries use the existing ordered
+16-query, 16-key dense kernel, which already handles subsequent cached steps.
+All K/V rows are visible to the image suffix. Only Q and output offsets change.
+Eligibility is restricted to the M2 Max tiled route, 32 heads of width 128,
+all keys valid, a text-only prefix of 4–512 tokens and one contiguous image.
+The probe aborts out of scope. Production integration would need the existing
+fallback for all other cases. No Metal arithmetic was edited.
+
+The probe used the initial sample and conditioning for step one of a 12-step
+schedule. Each depth had a warm-up for both arms followed by ABBA or BAAB
+per prompt. Times below are medians of two scored trials per arm, in seconds.
+GPU time covers all layer-stack commands. Wall time runs from stack evaluation
+through the Euler update and stops before diagnostic copies.
+
+| Layers | Prompt | GPU before | GPU split | GPU reduction | Wall before | Wall split |
+|---:|---|---:|---:|---:|---:|---:|
+| 4 | type | 5.21 | 3.69 | 29.11% | 5.29 | 3.77 |
+| 4 | layout | 5.13 | 3.75 | 26.94% | 5.23 | 3.83 |
+| 4 | materials | 4.84 | 3.52 | 27.34% | 4.92 | 3.60 |
+| 4 | scene | 4.86 | 3.55 | 26.88% | 4.94 | 3.63 |
+| 32 | materials | 59.65 | 38.68 | 35.16% | 59.74 | 38.76 |
+| 32 | scene | 63.16 | 45.10 | 28.60% | 63.25 | 45.19 |
+
+All twelve adjacent comparisons favored the split. Dispatch traces accounted
+for 108 and 480 attention launches including warm-ups. Within each fixture
+and depth, full flow output, Euler latents, prefix output and every layer's
+prefix K/V matched byte for byte. A corrupted buffer count or query shape
+must fail verification. Shape checks cover 509 eligible prefix lengths and
+rejection cases. They establish masking and indexing properties only.
+
+The 32-layer materials controls took 46.65 and 72.66 s, so the size of the
+speedup remains uncertain. The unpaced Studio panel spent 45.78 of 418.74 s
+on average in first-step GPU commands. A 25% reduction there would save
+about 11.4 s or 2.7% per frame if everything else held steady. That transfer
+has not been measured. The 12-step PNG comparisons above concern pacing only.
+Before promotion, repeat complete 12-step Studio renders and inspect all
+step hashes, final PNGs, peak memory and out-of-scope routes.
+
+## Local evidence
+
+Artifacts live under `generation-quality/` in the local experiment workspace.
+
+- `metal-audit-zH9YUr/` holds `metal-files.csv`, `metal-entrypoints.csv`,
+  the four model reviews, `qwen4-branch-deltas.csv` and `SYNC.md`.
+  Rebuild with `python3 inventory.py` at the pinned source revisions.
+- `metal-audit-zH9YUr/audit/reduce/` holds the test, logs and
+  `broadcast-slot.patch`. Run `python3 verify.py` there to compare the
+  source bodies, verify the patch applies and check the controls.
+- `metal-audit-zH9YUr/split/` contains `candidate.patch` and the first-step
+  captures. Run `python3 shape_check.py` and `python3 confirm.py` there.
+- `studio-warm-pacing-4u4vsr/` holds `design.md`, `REPORT.md`, `chart.html`,
+  `restart-note.md`, `runs/pairs.csv`, `runs/measurements.csv`,
+  `runs/numerical-drift.json` and `runs/verified.json`. The complete audit
+  asserts the original checkout and binary hashes. Replaying it on a changed
+  checkout fails the source pin by design.
+
+## Prior work and next experiments
+
+Source pins are Qwen4 `db1a734d`, Inkling experimental `e931377e` with shipped comparison
+`db1a734d`, and Qwen Image plus Ideogram `207eefea`. Timings below are historical and
+workload-scoped.
+
+### Qwen4
+
+- **Profile** — The W2048 replay lists compact IQ4_XS MMA gate/up at 382.73 ms and Q5_K M64 at
+  357.51 ms. Refresh the trace before assigning a current cost.
+- **Measurement scope** — The replay is from `7ced5c80`, with resident weights, FP16 KV,
+  2,048-token prefill, fixed MTP, and three repeats. It reports no occupancy and does not
+  decompose scored PP wall time.
+- **Current route** — `db1a734d` keeps W32 QSA selection and batches context gathers up to 256
+  rows. Bare CLI defaults to 8 tokens, no Metal graph, residency, fast prefill, FP16 KV, or
+  MTP (`experiments/qwen4/qwen4_generate.cr#L19-L30`).
+- **Next test** — Refresh W2048 timings. If compact IQ4_XS MMA remains costly, isolate one
+  scheduling/layout factor inside the exact 2,048-token gate. Inspect route sparsity and
+  indirect-grid work before changing it (`src/ml/models/qwen4/metal/moe.cr#L349-L423,
+  #L445-L512`).
+- **Falsifier** — Require balanced repeats beyond A/A drift, better dispatch and scored-PP
+  wall time, bitwise full logits, and identical continuation IDs across dense-to-sparse tails
+  and all four pool residues.
+- **Counterevidence** — Sorted-union selection was 1.74–2.56× slower. Strict argmax fused into
+  Q6_K output projection lost all 48 pairs. Fewer launches alone do not establish a win.
+- **Evidence** — `build/bench-results/qwen4-m2-max-kernels.json` at `7ced5c80`.
+  `docs/qwen4-prototype.md#L4746-L4890`, `#L5649-L5744` at `db1a734d`. Source gates are
+  `src/ml/models/qwen4/metal/attention.cr#L309-L328, #L659-L720`.
+
+### Inkling 2
+
+- **Profile** — At 32K, global attention grew from 390 ms at 6,144 keys to 1,259 ms late.
+  Expert projections remained larger at 1,570 of 4,169 late-chunk phase ms.
+- **Measurement scope** — This was the three-pass IQ4_NL, FP16-KV fast profile. It isolates
+  the growth in global attention. Bandwidth saturation remains unproven.
+- **Defaults and enacted** — The server defaults to fast/32K/Metal on Darwin. The generator
+  defaults to fast/2K/32 output tokens/FP32 KV. At experimental `e931377e`, full-span GQA3
+  Flash selects BQ32/BK16 only for compatible FP16-KV, non-sliding, non-cold-P4, non-decode
+  shapes. Shipped comparison is `db1a734d`.
+- **Next test** — Test a separate BK32 kernel only behind that gate. It halves tile
+  iterations. K/V bytes stay constant and staging grows from 10.25 to 18.5 KiB per threadgroup
+  (`src/ml/metal/kernels/inkling2/inkling2_prefill_flash.metal#L4-L10`).
+- **Falsifier** — Require lower late-phase and full 8K/32K prefill wall time beyond A/A drift,
+  exact same-fast-profile logits, live KV, convolution history, and next IDs, with no resource
+  regression.
+- **Counterevidence** — Staging two adjacent BK16 tiles preserved parity but lost all four
+  late pairs and used more scratch. Prefetch was inconclusive, skipping rescale lost four
+  pairs, and packed IQ4 lost two of three.
+- **Evidence** — `docs/inkling2-inference.md#L344-L384`. Current route gates at
+  `src/ml/models/inkling2/metal/attention.cr#L637-L660, #L976-L985, #L1089-L1107` on
+  `e931377e`.
+
+### Qwen Image 2.1
+
+- **Profile** — An older eight-layer profile assigned 49.3% of kernel time to attention. Treat
+  it as a historical prioritization signal.
+- **Measurement scope** — The 49.3% slice is from `4070a3aa` and does not establish the
+  current 1024 hot path. The warm Studio run used explicit launch overrides.
+- **Current route** — At `207eefea`, long ordered attention requires outer
+  `QWEN_IMAGE21_ATTENTION_TILE=1`, then auto-qualifies with its own flag unset on M2 Max, 32
+  heads, a valid dense 4,096-row suffix, and 1–512 prefix rows. Long projections remain a
+  separate opt-in and require text-only prefix gates
+  (`src/ml/models/qwen_image21/metal/transformer.cr#L891-L935, #L2677-L2690`).
+- **Next test** — Recheck the lane-state query-layout variant against the current two-query
+  recurrence in `src/ml/metal/kernels/qwen_image21/attention_query16.metal#L140-L184` with a
+  dispatch trace. The unversioned historical `lane-qwen.jsonl` showed about 1.05% micro-time
+  improvement on a 64 MiB shape with byte-equal outputs. Full transfer would save about 0.52%
+  or 28 ms in that historical slice.
+- **Falsifier** — Use counterbalanced same-process A/B plus A/A. Require exact block outputs,
+  every step latent, cache state, final latent and PNG, with no watchdog or command-memory
+  regression.
+- **Counterevidence** — Fast MMA is enabled when unset but needs a 1,024-row suffix and at
+  most 1,536 total tokens, so it cannot dispatch at 1024. `QUERY16=0` does not disable long
+  K16×Q16. Fast 512 routes alter output. Old one-exp/skip/direct variants lost 0.58–16.55%.
+- **Evidence** — `generation-quality/1024-render-headroom-cLhbik/summary.json` at `4070a3aa`.
+  `generation-quality/1024-ordered-attention-next-r9zdCA/lane-qwen.jsonl` and the warm-up
+  worker log.
+
+### Ideogram 4.6 Dev
+
+- **Profile** — Ordered long attention remains the strongest historical end-to-end win. Four
+  matched 1024-square renders had byte-identical final latents and PNGs.
+- **Measurement scope** — They were 12-step, text-only, no-reference M2 Max renders. Across
+  four matched prompts, CSV `denoise_s` averaged 826.70→361.98 s and `denoise_process_wall_s`
+  829.54→364.07 s. The latter includes model load and FP32 latent save. Both fell about 56%.
+  Wide VAE decode improved alone, but Studio wall was 379.81 versus 380.40 s, so no end-to-end
+  VAE gain was shown.
+- **Current route** — At `207eefea`, bare defaults use CPU Accelerate BF16 text, shared video
+  attention, regular NF4, and non-wide VAE. Querypair16 requires
+  `IDEOGRAM46_ATTENTION_LONG_ORDERED=1`, M2 Max, 4,097–4,608 joint rows, and no reference
+  image (`src/ml/models/ideogram46/metal/text_to_image_block.cr#L46-L66, #L204-L223`).
+- **Next test** — Recheck long NF4 as a one-flag differential behind ordered attention and its
+  contiguous/wide/W64/fused gates. The historical A12→B12 replay at base `4070a3aa` saved 8.7%
+  denoise with exact outputs. Then refresh querypair16 with kernel-name traces and report
+  denoise, VAE decode, and Studio wall separately.
+- **Falsifier** — Require exact block and every-step latent parity, identical final PNGs,
+  balanced full renders, and wall gains beyond A/A drift.
+- **Counterevidence** — Two-lane softmax had exact local parity but regressed in its full
+  render. K16 buffering lost 10–11%, split-tail was slower, and long-text GQA regressed at
+  2,017 tokens.
+- **Evidence** — Ordered attention at
+  `generation-quality/ideogram-ordered-attention-1024/REPORT.md` (base `4070a3aa`), long NF4
+  at `generation-quality/1024-wide-replay-63mBMp/REPORT.md` (base `4070a3aa` plus recorded
+  diff), wide VAE at `generation-quality/studio-wide-vae-1024-uM1cxY/REPORT.md` and
+  `source-revision.txt` (`f45d0ebb`). The failed two-lane gate is
+  `LANDMARKS.md#L41715-L41729`. Current NF4 gates are
+  `src/ml/models/ideogram46/metal/quantized_projection.cr#L55-L95`.
+
+## Studio dispatch checklist
+
+Pin the base commit, weights, prompts, seeds and solver. Use text-only
+1024×1024, 12 steps, with preview, checkpoints and references off.
+Check the actual worker flags and kernel trace for every comparison.
+
+- **Qwen Image.** A bare environment selects legacy attention.
+  The documented launch in `docs/qwen-image21-studio.md` enables
+  `QWEN_IMAGE21_ATTENTION_TILE=1`. Under that outer gate, long ordered
+  attention is eligible by default on the matching M2 Max shape.
+  `QWEN_IMAGE21_ATTENTION_LONG_ORDERED=1` pins that choice.
+- **Resident generation.** For the benchmark path use
+  `COGNI_IMAGE_GPU_RESIDENT_LATENTS=1` and
+  `QWEN_IMAGE21_STUDIO_RESIDENT_GENERATION=1` with FP32 Euler.
+  Check `src/ml/models/qwen_image21/studio/backend.cr` lines 529–546.
+  Hold text, VAE and diagnostic settings constant when isolating the DiT.
+- **Long single-image projections.** With the `QWEN_IMAGE21_` prefix,
+  set `Q8_REGISTER4`, `Q8_STATIC_SLOTS`, `Q8_STATIC_8_ROWS`, `Q56_WIDE`,
+  `Q56_WIDE_128` and `MM128_Q5_INPUT_FIRST` to 1. Compare only
+  `LONG_ORDERED_PROJECTIONS=0` vs `1` on the cached route. The batch-two
+  defaults differ. See `transformer.cr` lines 290–304, 929–936 and 1217–1242.
+- **Ideogram.** Set `IDEOGRAM46_ATTENTION_LONG_ORDERED=1`,
+  `IDEOGRAM46_NF4_CONTIGUOUS_FRAGMENTS=1` and `IDEOGRAM46_NF4_WIDE=1`.
+  Toggle `IDEOGRAM46_NF4_LONG_PROJECTIONS` in isolation. W64 and fused
+  gate/up accept unset flags once their other conditions hold. Pin
+  `IDEOGRAM46_NF4_W64=1` and `IDEOGRAM46_NF4_FUSED_GATE_UP=1` to repeat
+  the profile. Use the NF4 checkpoint. These flags cannot measure FP8.
+- **VAE.** For a width-only A/B pin both `COGNI_IMAGE_VAE_CONV_CONTIGUOUS=1`
+  and `COGNI_IMAGE_VAE_IMPLICIT_MMA=1` before toggling
+  `COGNI_IMAGE_VAE_IMPLICIT_MMA_WIDE`. Eligible Qwen layers enable these
+  by default. Ideogram leaves them off. See `src/ml/nn/gpu_ops.cr`
+  lines 547–659 and the model-specific VAE callers.
+- **Verification.** Alternate ABBA and BAAB, measure repeat drift, and compare
+  conditioning, every step latent, final FP32 latent, raw pixels and PNGs.
+  Check edits, references, preview and batch fallback paths separately.
+  Count numerical head-row repairs independently of worker failures.
+
+The warm-up launch record in `studio-warm-pacing-4u4vsr/runs/W-type/` contains
+both models' switches. Only Qwen ran in that panel. The independent runtime
+pin lives in `runs/runtime-pin.json`. A launch flag cannot establish which
+kernel ran.
