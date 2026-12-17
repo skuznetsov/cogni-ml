@@ -1,5 +1,48 @@
 # Metal kernel audit on M2 Max
 
+## Qwen Image 2.1 four-channel Q8 replay on December 17
+
+The [replay](../benchmarks/image_studio/q8_vec4/README.md) isolates the Q8_0
+4×8 static projectors at `bf94aee6` on M2 Max. Each SIMD lane reads the same
+K position in four adjacent output channels. Interleaving the int8 values
+and separately grouping the original FP16 scales permits `char4` and `half4`
+loads. The K32 loop, multiply order, FP32 accumulators and reductions are
+identical in the generated Metal sources.
+
+We replayed stock 1024×1024 Studio inputs from a 12-step schedule. Step 1
+rebuilt the prefix. The selected cached step started at its saved incoming
+latent. Both stock Euler outputs matched the saved latents in each capture
+and all 65 prefix buffers stayed unchanged. Layers 0, 15 and 31 supplied
+Q and K before RoPE and the attention output projection. The second test
+rebuilt the benchmark, reversed the fixture order and reused those inputs.
+
+| Run and input | Stock GPU ms | Interleaved GPU ms | Time delta | A/A median absolute delta |
+|---|---:|---:|---:|---:|
+| First, type step 7 | 77.965 | 59.607 | −23.55% | 0.43% |
+| First, scene step 12 | 83.508 | 63.913 | −23.46% | 0.17% |
+| Repeat, scene step 12 | 66.451 | 50.843 | −23.49% | 0.61% |
+| Repeat, type step 7 | 61.624 | 47.378 | −23.12% | 0.75% |
+
+Mean GPU time per projection fell 23.50% and 23.31% respectively. Each
+run had 72 balanced four-dispatch groups, all favoring the new layout.
+Absolute GPU times varied across runs. Compare within groups. The probe
+matched 18 distinct 64 MiB tensors byte for byte across 936 dispatches,
+including duplicate controls and warm-ups. Separate file comparisons
+passed. The weight and output checks rejected single-bit changes in a
+quant, a scale and the final output byte.
+
+The packer took 0.329 ms per 17 MiB matrix on the first panel (median of
+warm medians, timed separately). It never expands weights to floating
+point. Try one reusable buffer on the resident 4096-row cache hit before
+considering a persistent 96-matrix copy (1.594 GiB). Verify the GPU
+dependency between each read and the next overwrite, full-step bytes
+and memory first. This experiment leaves Studio unchanged. The candidate
+has no end-to-end latent, PNG or wall-time result yet.
+
+Local evidence under `generation-quality/qwen-q8-vec4-q82Qhv/` includes
+`REPORT.md`, `loads.diff`, `audit.json`, `groups.csv`, `bytes.csv`, the capture
+tool, saved fixtures and `repeat/audit.json`.
+
 ## Warmed Studio energy and throughput repeat on December 17
 
 The [paired benchmark](../benchmarks/image_studio/README.md) repeated

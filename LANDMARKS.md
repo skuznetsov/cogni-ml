@@ -42063,3 +42063,14 @@ Refresh after source/toolchain/device/model/workload changes.
 - Recheck if device, driver, model, geometry or scheduling changes.
   See `docs/metal-kernel-audit-m2-max.md` and the local
   `generation-quality/denoise-both-81u8jP/replay/REPLAY.md`.
+
+## Qwen Image 2.1 interleaved Q8 projection replay (2026-12-17)
+
+- On M2 Max at `bf94aee6`, interleaving four output channels at each K
+  position preserved K32 order. Two isolated replays cut projection GPU
+  time by 23.50% and 23.31%. All 18 saved Q, K and output tensors matched
+  byte for byte on both runs. See the [audit](docs/metal-kernel-audit-m2-max.md)
+  and [replay](benchmarks/image_studio/q8_vec4/README.md).
+- Keep the Studio path unchanged until a resident test includes packing,
+  buffer reuse, full-step parity and memory. Recheck for other layouts,
+  token counts, devices, compiler changes or shader revisions.
