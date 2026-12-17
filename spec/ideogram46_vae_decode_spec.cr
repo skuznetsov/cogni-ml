@@ -2,6 +2,19 @@ require "spec"
 require "../src/ml/models/ideogram46/metal/vae_decode"
 require "../src/ml/metal/process_lease"
 
+describe ML::Ideogram46::Metal::VaeDecode do
+  it "restricts scratch reclamation to opted-in unmasked 1024-square M2 Max decodes" do
+    vae = ML::Ideogram46::Metal::VaeDecode
+    vae.reclaim_scratch?(false, "Apple M2 Max", 1024, 1024, "1").should be_true
+    vae.reclaim_scratch?(true, "Apple M2 Max", 1024, 1024, "1").should be_false
+    vae.reclaim_scratch?(false, "Apple M2 Max", 1024, 1024, nil).should be_false
+    vae.reclaim_scratch?(false, "Apple M2 Max", 1024, 1024, "0").should be_false
+    vae.reclaim_scratch?(false, "Apple M2 Pro", 1024, 1024, "1").should be_false
+    vae.reclaim_scratch?(false, "Apple M2 Max", 512, 512, "1").should be_false
+    vae.reclaim_scratch?(false, "Apple M2 Max", 512, 2048, "1").should be_false
+  end
+end
+
 describe ML::Ideogram46::Metal::VaeDecode::Latent do
   it "unpacks patch-major token features into NHWC and restores official latent statistics" do
     latent = Array(Float32).new(ML::Ideogram46::Metal::VaeDecode::LATENT_SIZE, 0.0_f32)

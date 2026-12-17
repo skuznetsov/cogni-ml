@@ -15,6 +15,11 @@ module ML::QwenImage21::Metal::VaeDecode
   OUTPUT_CHANNELS =   4
   MAX_LATENT_SIDE = 256
 
+  def self.reclaim_cached_scratch?(cached : Bool, device : String, height : Int32, width : Int32,
+                                   setting : String? = ENV["COGNI_IMAGE_VAE_RECLAIM"]?) : Bool
+    cached && setting == "1" && device == "Apple M2 Max" && height == 64 && width == 64
+  end
+
   struct LatentBundle
     getter latent_height : Int32
     getter latent_width : Int32

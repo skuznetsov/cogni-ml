@@ -46,8 +46,12 @@ require "../src/ml/metal/process_lease"
     decoder = ML::Ideogram46::Metal::VaeDecode::Decoder.new(model_dir)
     puts "vae_load_seconds=#{(Time.instant - load_started).total_seconds}"
     decode_started = Time.instant
-    rgb_f32 = decoder.decode_rgb_f32(latent, grid_height, grid_width)
+    reclaim = ML::Ideogram46::Metal::VaeDecode.reclaim_scratch?(masked, ML::Metal::Device.instance.name, height, width)
+    rgb_f32 = decoder.decode_rgb_f32(latent, grid_height, grid_width, reclaim_scratch: reclaim)
     puts "vae_decode_seconds=#{(Time.instant - decode_started).total_seconds}"
+    if ENV["COGNI_IMAGE_VAE_RECLAIM"]?
+      puts "ideogram_vae_reclaim=#{reclaim ? 1 : 0} ideogram_buffer_peak_bytes=#{ML::MetalBuffer.stats[:peak_bytes]}"
+    end
   ensure
     lease.close
   end

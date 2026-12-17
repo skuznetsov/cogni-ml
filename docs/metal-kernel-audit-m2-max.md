@@ -1,5 +1,66 @@
 # Metal kernel audit on M2 Max
 
+## Warm Studio VAE scratch on December 16
+
+The cold Qwen path on `ff8f0f85` already reclaimed scratch during
+prefetched decodes. A cache hit skipped that collection. In the warm
+control, decoder loading rounded to zero while process footprint still
+peaked during decode. The [opt-in setting](qwen-image21-studio.md)
+reuses the existing collection after the fourth upsample. Ideogram
+collects after the last upsample convolution and each of three
+full-resolution residual blocks. Only completed synchronous operations
+cross these boundaries. The current activation and weights remain live.
+
+The same release executables ran with `COGNI_IMAGE_VAE_RECLAIM=0` (A)
+and `1` (B). Each model ran A01, B01, B23, A23 serially. Each block
+started a fresh Studio, warmed it at 512×512 and served two measured
+1024×1024 images at 12 steps. Warm-up used two steps for Qwen and 12
+for Ideogram. The text worker stayed resident within each block.
+Qwen used hybrid binding, split first attention, uniform cached attention,
+wide VAE, cold overlap off and the same generation worker on both cache
+hits. Ideogram used contiguous implicit MMA with wide tiles off. Its
+file route launched a new decoder for each request. Neither model used
+a worker fallback.
+
+Studio time spans enqueue to the observed terminal status. Decode time
+includes collection. Peak is the maximum concurrent process-tree physical
+footprint sampled within that request. All 16 peaks occurred during decode.
+
+| Model and seed | Studio s A / B | Denoise s A / B | VAE decode s A / B | Peak GiB A / B |
+|---|---:|---:|---:|---:|
+| Qwen type 1729 | 277.76 / 320.26 | 254.60 / 297.84 | 19.33 / 19.79 | 27.15 / 16.99 |
+| Qwen layout 2917 | 387.54 / 356.51 | 359.32 / 334.04 | 20.46 / 19.99 | 27.30 / 17.13 |
+| Qwen materials 4231 | 318.98 / 330.95 | 294.99 / 309.32 | 20.21 / 18.94 | 27.45 / 17.03 |
+| Qwen scene 6043 | 339.30 / 354.04 | 309.54 / 331.34 | 20.79 / 18.37 | 27.59 / 17.08 |
+| Ideogram type 1729 | 368.49 / 329.51 | 342.92 / 307.68 | 21.83 / 18.28 | 19.87 / 10.83 |
+| Ideogram layout 2917 | 342.02 / 339.28 | 311.08 / 317.70 | 18.81 / 17.92 | 19.89 / 10.85 |
+| Ideogram materials 4231 | 333.49 / 331.99 | 309.98 / 310.41 | 19.96 / 17.96 | 19.84 / 10.85 |
+| Ideogram scene 6043 | 341.76 / 340.36 | 310.29 / 317.76 | 18.77 / 17.96 | 19.85 / 10.86 |
+
+Median sample intervals were 30–35 ms per job. Gaps reached 3.64 s,
+so short spikes can be missed. The maximum reported lifetime physical
+footprint of a Qwen generation worker fell from 27.417 to 16.988 GiB.
+The corresponding Ideogram decoder maximum fell from 19.659 to
+10.644 GiB. Tracked Metal allocation peaks fell from 26.511 to 16.371
+and from 19.607 to 10.595 GiB respectively. Worker counters span the
+worker lifetime. They are separate from the sampled process-tree totals.
+
+Every final FP32 latent, conditioning payload and PNG matched byte for
+byte in all eight pairs and against earlier controls. All 48 Qwen step
+pairs matched. Ideogram recorded step timings and final latents only.
+Separate Ideogram replays of the layout latent matched in float RGB and
+PNG with both ordinary and implicit MMA convolutions.
+
+Mean Qwen decode fell from 20.197 to 19.271 s while Studio time rose
+from 330.895 to 340.439 s. Denoise alone rose by 13.522 s on average.
+Ideogram decode fell from 19.843 to 18.027 s and Studio time from
+346.443 to 335.285 s. With one pair per prompt and variation before
+decode, these timings do not establish an end-to-end speedup. Keep the
+setting opt-in. Repeat after changes to GC, hardware, Metal dispatch,
+geometry, checkpoints or worker lifetime. Local evidence is under
+`generation-quality/warm-vae-s4HpGd/` in `RESULTS.md`, `timings.csv`,
+`audit.json`, `challenge.log` and the per-request logs.
+
 ## Overlapping cold VAE reads on December 16
 
 On `ffcf1af1` the first decoder load traversed a file mapped with

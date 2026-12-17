@@ -33,6 +33,17 @@ require "../src/ml/models/qwen_image21/metal/vae_decode"
   end
 
   describe "Qwen Image decoder overlap" do
+    it "reclaims cached decoder scratch only for an opted-in warm M2 Max square" do
+      vae = ML::QwenImage21::Metal::VaeDecode
+      vae.reclaim_cached_scratch?(true, "Apple M2 Max", 64, 64, "1").should be_true
+      vae.reclaim_cached_scratch?(false, "Apple M2 Max", 64, 64, "1").should be_false
+      vae.reclaim_cached_scratch?(true, "Apple M2 Max", 64, 64, nil).should be_false
+      vae.reclaim_cached_scratch?(true, "Apple M2 Max", 64, 64, "0").should be_false
+      vae.reclaim_cached_scratch?(true, "Apple M2 Max", 32, 32, "1").should be_false
+      vae.reclaim_cached_scratch?(true, "Apple M2 Max", 64, 32, "1").should be_false
+      vae.reclaim_cached_scratch?(true, "Apple M2", 64, 64, "1").should be_false
+    end
+
     it "only opts in for a cold 1024-square request on M2 Max" do
       OverlapVae.enabled?(false, "Apple M2 Max", 64, 64, "1").should be_true
       OverlapVae.enabled?(true, "Apple M2 Max", 64, 64, "1").should be_false

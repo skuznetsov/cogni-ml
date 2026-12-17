@@ -328,7 +328,8 @@ private def decode_resident_rgba(model_dir : String, output_path : String,
                                  latents : ML::MetalBuffer, height : Int32, width : Int32,
                                  decoder : ML::QwenImage21::Metal::VaeDecode::Decoder?,
                                  preload : ML::QwenImage21::Metal::VaeDecode::DecoderPreload? = nil,
-                                 denoised_at : Time::Instant = Time.instant) : ML::QwenImage21::Metal::VaeDecode::Decoder
+                                 denoised_at : Time::Instant = Time.instant,
+                                 *, reclaim_cached_scratch : Bool = false) : ML::QwenImage21::Metal::VaeDecode::Decoder
   {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
     result = decoder
     ML::Metal::AutoreleasePool.with_pool do
@@ -337,8 +338,9 @@ private def decode_resident_rgba(model_dir : String, output_path : String,
       preload.try { |task| task.finish(denoised_at, ENV["QWEN_IMAGE21_STEP_TIMING"]? == "1") }
       active_decoder = (result || ML::QwenImage21::Metal::VaeDecode::Decoder.new(model_dir)).not_nil!
       decode_started = Time.instant
-      pixels = active_decoder.decode_rgba_f32(latents, height, width, reclaim_scratch: !preload.nil?)
+      pixels = active_decoder.decode_rgba_f32(latents, height, width, reclaim_scratch: !preload.nil? || reclaim_cached_scratch)
       png_started = Time.instant
+      puts "vae_reclaim_scratch=1" if reclaim_cached_scratch && ENV["QWEN_IMAGE21_STEP_TIMING"]? == "1"
       image_height = height * ML::QwenImage21::Metal::VaeDecode::SPATIAL_SCALE
       image_width = width * ML::QwenImage21::Metal::VaeDecode::SPATIAL_SCALE
       rgba = ML::QwenImage21::Metal::VaeDecode::Pixels.rgba8(pixels, image_height, image_width)
@@ -551,8 +553,12 @@ private def run_direct_generation(
              "denoise_ms=#{(denoised_at - loaded_at).total_milliseconds.round(3)} " \
              "dit_release_ms=#{(released_at - denoised_at).total_milliseconds.round(3)}"
 
+        reclaim = ML::QwenImage21::Metal::VaeDecode.reclaim_cached_scratch?(
+          cache_hit, ML::Metal::Device.instance.name, conditioning.latent_height, conditioning.latent_width,
+        )
         decoder = decode_resident_rgba(model_dir, image_path, result.buffer,
-          conditioning.latent_height, conditioning.latent_width, decoder, preload, denoised_at)
+          conditioning.latent_height, conditioning.latent_width, decoder, preload, denoised_at,
+          reclaim_cached_scratch: reclaim)
         if ENV["COGNI_IMAGE_DUMP_GPU_LATENTS"]? == "1"
           dump_started = Time.instant
           write_latent_bundle(output_dir, conditioning, result.read_latents, steps,

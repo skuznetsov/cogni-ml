@@ -41996,3 +41996,20 @@ Refresh after source/toolchain/device/model/workload changes.
 - Recheck after device, storage, driver, model, geometry, command
   grouping, GC or pressure changes. See `docs/metal-kernel-audit-m2-max.md`
   and local `generation-quality/qwen-vae-reclaim-34Pgif/panel/RESULTS.md`.
+
+## Warm Studio decoder scratch on M2 Max (2026-12-16)
+
+- On top of `ff8f0f85`, `COGNI_IMAGE_VAE_RECLAIM=1` collects after
+  the last spatial upsample on Qwen single direct VAE cache hits and
+  at four completed high-resolution boundaries in Ideogram's unmasked
+  file decoder. Scope is 1024×1024. Ideogram retained the text worker
+  and started a new decoder each time.
+- Four warmed Studio pairs per model at 12 steps reduced the maximum
+  sampled tree footprint from 27.587 to 17.135 GiB for Qwen and 19.89 to
+  10.86 GiB for Ideogram. All eight conditioning payloads, final latent
+  pairs and PNG pairs matched, as did 48 Qwen step pairs. No worker
+  fallback occurred. Mean wall time moved +2.88% and −3.22% with
+  substantial pre-decode variation. Keep this memory option off by default.
+- Recheck on changes to allocator, synchronization, device, model,
+  geometry or worker lifetime. See `docs/metal-kernel-audit-m2-max.md`
+  and local `generation-quality/warm-vae-s4HpGd/RESULTS.md`.

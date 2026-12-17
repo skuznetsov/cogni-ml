@@ -18,6 +18,11 @@ module ML::Ideogram46::Metal::VaeDecode
   REF_GRID        = OUTPUT_WIDTH // (8 * REF_PATCH_SIZE)
   REF_FEATURES    = REF_PATCH_SIZE * REF_PATCH_SIZE * LATENT_CHANNELS
 
+  def self.reclaim_scratch?(masked : Bool, device : String, height : Int32, width : Int32,
+                            setting : String? = ENV["COGNI_IMAGE_VAE_RECLAIM"]?) : Bool
+    !masked && setting == "1" && device == "Apple M2 Max" && height == 1024 && width == 1024
+  end
+
   # Pinned from ideogram4.latent_norm.get_latent_norm() at upstream 8d4685de.
   private LATENT_SHIFT = [
     0.01984364_f32, 0.10149707_f32, 0.29689495_f32, 0.27188619_f32,
@@ -705,12 +710,13 @@ module ML::Ideogram46::Metal::VaeDecode
         end
       end
 
-      def decode_rgb_f32(token_major_latents : Array(Float32), grid_height : Int32 = TOKEN_GRID, grid_width : Int32 = TOKEN_GRID) : Array(Float32)
+      def decode_rgb_f32(token_major_latents : Array(Float32), grid_height : Int32 = TOKEN_GRID, grid_width : Int32 = TOKEN_GRID,
+                         *, reclaim_scratch : Bool = false) : Array(Float32)
         unpacked = Latent.unpack(token_major_latents, grid_height, grid_width)
         height = grid_height * PATCH_SIZE
         width = grid_width * PATCH_SIZE
         activation = ML::Tensor.from_array(unpacked, ML::Shape.new(1, height, width, LATENT_CHANNELS)).to_gpu
-        decode_activation(activation, height, width)
+        decode_activation(activation, height, width, reclaim_scratch: reclaim_scratch)
       end
 
       def decode_rgb_f32(token_major_latents : ML::MetalBuffer) : Array(Float32)
@@ -724,7 +730,8 @@ module ML::Ideogram46::Metal::VaeDecode
         decode_activation(activation, TOKEN_GRID * PATCH_SIZE, TOKEN_GRID * PATCH_SIZE)
       end
 
-      private def decode_activation(activation : ML::Tensor, latent_height : Int32, latent_width : Int32) : Array(Float32)
+      private def decode_activation(activation : ML::Tensor, latent_height : Int32, latent_width : Int32,
+                                    *, reclaim_scratch : Bool = false) : Array(Float32)
         # Keep individual large convolutions below the command watchdog budget.
         rows = latent_height > TOKEN_GRID * PATCH_SIZE || latent_width > TOKEN_GRID * PATCH_SIZE ? 16 : nil
         activation = @post_quant.forward(activation, rows_per_command: rows)
@@ -738,17 +745,17 @@ module ML::Ideogram46::Metal::VaeDecode
         3.downto(0) do |level|
           @up_blocks[level].each do |block|
             activation = block.forward(activation, rows_per_command: rows)
+            # Dispatches complete synchronously. At the final resolution the
+            # previous residual block's intermediates are no longer needed.
+            GC.collect if reclaim_scratch && level == 0
           end
           expected_height = latent_height << (3 - level)
           expected_width = latent_width << (3 - level)
           assert_shape!(activation, expected_height, expected_width, expected_channels[level], "up block #{3 - level}")
           if level > 0
-            height = activation.shape[1]
-            width = activation.shape[2]
-            channels = activation.shape[3]
-            upsampled = ML::Tensor.new(1, height * 2, width * 2, channels, device: ML::Tensor::Device::GPU)
-            ML::NN::GPUOps.upsample_nearest_2x(activation, upsampled)
-            activation = @up_convolutions[level].forward(upsampled, rows_per_command: rows)
+            activation = upsample(activation, level, rows)
+            # The upsampled tensor has been consumed by the convolution.
+            GC.collect if reclaim_scratch && level == 1
           end
         end
 
@@ -758,6 +765,15 @@ module ML::Ideogram46::Metal::VaeDecode
         assert_shape!(activation, latent_height * 8, latent_width * 8, OUTPUT_CHANNELS, "output")
         activation.to_cpu!
         activation.cpu_data.not_nil!.dup
+      end
+
+      private def upsample(input : ML::Tensor, level : Int32, rows : Int32?) : ML::Tensor
+        height = input.shape[1]
+        width = input.shape[2]
+        channels = input.shape[3]
+        upsampled = ML::Tensor.new(1, height * 2, width * 2, channels, device: ML::Tensor::Device::GPU)
+        ML::NN::GPUOps.upsample_nearest_2x(input, upsampled)
+        @up_convolutions[level].forward(upsampled, rows_per_command: rows)
       end
 
       def decode(token_major_latents : Array(Float32)) : Array(UInt8)
