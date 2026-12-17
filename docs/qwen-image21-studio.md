@@ -133,22 +133,21 @@ On the same cold path, the worker runs one collection after the last
 spatial upsample. This lets the runtime reclaim earlier GPU activations
 before allocating the last full-resolution residual block. The current
 activation and decoder weights stay live. The cost is included in
-`vae_decode_ms`. Subsequent cache hits retain their usual allocation
-schedule by default.
-
-Set `COGNI_IMAGE_VAE_RECLAIM=1` before starting Studio to reclaim
-temporary Metal buffers on 1024×1024 Apple M2 Max decodes. Restart
-Studio after changing the setting. Unset it or use `0` to disable it.
+`vae_decode_ms`. On Apple M2 Max, eligible 1024×1024 decodes also
+reclaim temporary Metal buffers by default. Set
+`COGNI_IMAGE_VAE_RECLAIM=0` before starting Studio to disable this
+behavior. Unset the variable or use `1` to enable it again. Restart
+Studio after a change. This setting leaves cold prefetch unchanged.
 
 - Qwen single-image direct generation runs one collection at the same
   upsample boundary on a decoder cache hit. It keeps the cached weights.
-  This option is independent of cold prefetch and leaves paired jobs,
+  This leaves paired jobs,
   checkpoints and reference edits alone. Step timing logs
   `vae_reclaim_scratch=1` after an eligible decode.
 - Ideogram's unmasked file decoder runs a collection after the final
   upsample convolution and after each full-resolution residual block.
-  At this size the decoder is a separate process per image. With the
-  variable set, its log includes `ideogram_vae_reclaim` and
+  At this size the decoder is a separate process per image. When the
+  collection runs or the variable is set, its log includes `ideogram_vae_reclaim` and
   `ideogram_buffer_peak_bytes`.
 
 The [Studio measurements](metal-kernel-audit-m2-max.md) show lower peak

@@ -42013,3 +42013,14 @@ Refresh after source/toolchain/device/model/workload changes.
 - Recheck on changes to allocator, synchronization, device, model,
   geometry or worker lifetime. See `docs/metal-kernel-audit-m2-max.md`
   and local `generation-quality/warm-vae-s4HpGd/RESULTS.md`.
+
+## M2 Max VAE memory default (2026-12-16)
+
+- Supersedes the opt-in decision above for warm single Qwen direct and
+  unmasked Ideogram file decodes at 1024×1024. Set
+  `COGNI_IMAGE_VAE_RECLAIM=0` to disable it. Cold preload is independent.
+- Replaying four frozen Studio latents per model preserved all FP32 pixel
+  and PNG bytes. Peak decoder footprint fell by 10.14 and 9.01 GiB.
+  Mean decode rose by 77 and 11 ms respectively. Recheck on changes to
+  GC, worker lifetime, model, geometry, hardware or command scheduling.
+  See `docs/metal-kernel-audit-m2-max.md` for the matched replay.

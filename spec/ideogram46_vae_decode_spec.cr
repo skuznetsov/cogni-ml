@@ -3,11 +3,15 @@ require "../src/ml/models/ideogram46/metal/vae_decode"
 require "../src/ml/metal/process_lease"
 
 describe ML::Ideogram46::Metal::VaeDecode do
-  it "restricts scratch reclamation to opted-in unmasked 1024-square M2 Max decodes" do
+  it "restricts scratch reclamation to unmasked 1024-square M2 Max decodes" do
     vae = ML::Ideogram46::Metal::VaeDecode
     vae.reclaim_scratch?(false, "Apple M2 Max", 1024, 1024, "1").should be_true
     vae.reclaim_scratch?(true, "Apple M2 Max", 1024, 1024, "1").should be_false
-    vae.reclaim_scratch?(false, "Apple M2 Max", 1024, 1024, nil).should be_false
+    vae.reclaim_scratch?(false, "Apple M2 Max", 1024, 1024, nil).should be_true
+    vae.reclaim_scratch?(false, "Apple M2 Max", 1024, 1024, "unknown").should be_false
+    vae.reclaim_scratch?(true, "Apple M2 Max", 1024, 1024, nil).should be_false
+    vae.reclaim_scratch?(false, "Apple M2 Pro", 1024, 1024, nil).should be_false
+    vae.reclaim_scratch?(false, "Apple M2 Max", 512, 2048, nil).should be_false
     vae.reclaim_scratch?(false, "Apple M2 Max", 1024, 1024, "0").should be_false
     vae.reclaim_scratch?(false, "Apple M2 Pro", 1024, 1024, "1").should be_false
     vae.reclaim_scratch?(false, "Apple M2 Max", 512, 512, "1").should be_false

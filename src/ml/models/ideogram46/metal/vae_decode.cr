@@ -20,7 +20,7 @@ module ML::Ideogram46::Metal::VaeDecode
 
   def self.reclaim_scratch?(masked : Bool, device : String, height : Int32, width : Int32,
                             setting : String? = ENV["COGNI_IMAGE_VAE_RECLAIM"]?) : Bool
-    !masked && setting == "1" && device == "Apple M2 Max" && height == 1024 && width == 1024
+    !masked && (setting.nil? || setting == "1") && device == "Apple M2 Max" && height == 1024 && width == 1024
   end
 
   # Pinned from ideogram4.latent_norm.get_latent_norm() at upstream 8d4685de.

@@ -1,11 +1,31 @@
 # Metal kernel audit on M2 Max
 
+## Default VAE scratch reclamation on December 16
+
+The follow-up on `6e5ed1b6` compared explicit `COGNI_IMAGE_VAE_RECLAIM=0`
+with an unset variable using the same release decoder in each arm.
+It replayed the four frozen 1024×1024 final latents per model from the
+12-step Studio panel below. Qwen reused a decoder after a 512×512 warm-up.
+Ideogram started one file decoder per image. The run order was control
+then default for type and layout, reversed for materials and scene.
+
+| Model | Mean decode s, off / default | Maximum decoder process footprint GiB, off / default |
+|---|---:|---:|
+| Qwen Image 2.1 | 15.539 / 15.616 | 26.307 / 16.164 |
+| Ideogram 4.6 Dev | 17.693 / 17.704 | 19.658 / 10.646 |
+
+All eight FP32 pixel pairs and PNG pairs matched byte for byte, including
+PNG comparisons with Studio. The default trades a small decode cost for
+lower peak memory on these paths. This replay measures the decoder alone.
+See `generation-quality/dit-warm-w1ivje/replays/data.csv` and
+[scope and rollback](qwen-image21-studio.md).
+
 ## Warm Studio VAE scratch on December 16
 
 The cold Qwen path on `ff8f0f85` already reclaimed scratch during
 prefetched decodes. A cache hit skipped that collection. In the warm
 control, decoder loading rounded to zero while process footprint still
-peaked during decode. The [opt-in setting](qwen-image21-studio.md)
+peaked during decode. The [reclamation setting](qwen-image21-studio.md)
 reuses the existing collection after the fourth upsample. Ideogram
 collects after the last upsample convolution and each of three
 full-resolution residual blocks. Only completed synchronous operations
@@ -55,8 +75,7 @@ Mean Qwen decode fell from 20.197 to 19.271 s while Studio time rose
 from 330.895 to 340.439 s. Denoise alone rose by 13.522 s on average.
 Ideogram decode fell from 19.843 to 18.027 s and Studio time from
 346.443 to 335.285 s. With one pair per prompt and variation before
-decode, these timings do not establish an end-to-end speedup. Keep the
-setting opt-in. Repeat after changes to GC, hardware, Metal dispatch,
+decode, these timings do not establish an end-to-end speedup. The initial trial used an explicit opt-in. Repeat after changes to GC, hardware, Metal dispatch,
 geometry, checkpoints or worker lifetime. Local evidence is under
 `generation-quality/warm-vae-s4HpGd/` in `RESULTS.md`, `timings.csv`,
 `audit.json`, `challenge.log` and the per-request logs.
