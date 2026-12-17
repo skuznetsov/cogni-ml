@@ -1,0 +1,24 @@
+{
+  "cases": [
+    {
+      "id": "type",
+      "prompt": "Design a 1970s Swiss-modernist theater poster, a flat print on a solid pale cream background. Exactly three lines of printed text, each horizontal, centered, and entirely within the frame. The large black headline is \"MOON ARCHIVE\". The smaller dark red line below is \"OPEN AFTER DARK\". The small black line at the bottom is \"27 OCTOBER\". Use a single large orange circle behind the text as the only graphic, with ample negative space. No other characters, logos, frames or mockup effects.",
+      "seed": 1729
+    },
+    {
+      "id": "layout",
+      "prompt": "A square, perfectly straight overhead photograph of six objects on a light-gray tabletop. Top row, left to right: one small red cube, one yellow tennis ball, one blue ceramic mug. Bottom row, left to right: one silver key, one green pear, one pair of purple scissors. The objects are aligned in a clearly separated two-row, three-column grid, with equal spacing, no overlapping, no other objects, and no lettering.",
+      "seed": 2917
+    },
+    {
+      "id": "materials",
+      "prompt": "Photoreal high-end close-up product photograph. One clear cylindrical tumbler containing an ice sphere and a short sprig of rosemary, with colorless water halfway up the glass. The tumbler stands on a charcoal slate surface. One small thin slice of blood orange lies flat to the left of the glass. Directional warm side light comes from upper left, with soft shadows falling right. Capture believable clear-glass refraction, fine condensation droplets and rough slate texture. Neutral dark background, no text or logos.",
+      "seed": 4231
+    },
+    {
+      "id": "scene",
+      "prompt": "A natural cinematic documentary photograph at blue hour in a narrow rainy city street. A bicycle mechanic in a mustard-yellow rain jacket kneels on the right and uses both hands on the front wheel of one red bicycle. The bicycle, partly under a small repair-shop awning, is centered and seen from the side. A single open dark-green umbrella leans against a brick wall on the left. A warm window illuminates the scene, with cool blue rain and amber reflections in the wet pavement. Full-body composition, realistic hands and habitable street scale, no readable text.",
+      "seed": 6043
+    }
+  ]
+}

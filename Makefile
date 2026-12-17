@@ -1026,7 +1026,12 @@ drama3_studio: $(BRIDGE_OBJ) | $(BUILD_SENTINEL)
 
 QWEN_IMAGE21_STAGES := qwen_image21_prepare_native_conditioning qwen_image21_prepare_native_edit qwen_image21_generate_latents qwen_image21_decode_latent
 
-.PHONY: qwen_image21_studio ideogram46_native
+.PHONY: qwen_image21_studio qwen_image21_studio_bench ideogram46_native
+qwen_image21_studio_bench: $(BRIDGE_OBJ) | $(BUILD_SENTINEL)
+	@test "$(IS_DARWIN)" = Darwin || (echo "Image Studio requires macOS Metal"; exit 1)
+	$(CRYSTAL) build --release benchmarks/image_studio/capture.cr -o $(BUILD_DIR)/$@ \
+		--link-flags="-fuse-ld=/usr/bin/ld $(abspath $(BRIDGE_OBJ)) $(LINK_FLAGS)"
+
 qwen_image21_studio: $(BRIDGE_OBJ) | $(BUILD_SENTINEL)
 	@test "$(IS_DARWIN)" = Darwin || (echo "Image Studio requires macOS Metal"; exit 1)
 	@set -e; for stage in $(QWEN_IMAGE21_STAGES); do \

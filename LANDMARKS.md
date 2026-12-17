@@ -6,6 +6,17 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Image Studio warmed energy panel, 2026-12-17]
+
+At native revision `b388c04f`, paired staged/direct 1024-square 12-step
+Studio jobs on M2 Max matched at every latent and PNG. Ideogram direct
+saved 6.33% wall time across all four prompts. Qwen direct took 1.18%
+longer on average with mixed pair outcomes. Neither panel establishes a
+repeatable energy saving. Keep the existing gates. See the
+[energy audit](docs/metal-kernel-audit-m2-max.md#warmed-studio-energy-and-throughput-repeat-on-december-17)
+for the evidence and retest scope, and the
+[benchmark](benchmarks/image_studio/README.md) for reproduction.
+
 ### [LM-QWEN-IMAGE21-MASKED-F32-FLASH-2026-12-12] Require trajectory parity for masked attention
 
 - The width-128 masked tiled FP32 attention prototype used the global

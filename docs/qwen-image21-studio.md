@@ -6,6 +6,11 @@ executables load local checkpoints and emit PNGs. Qwen Studio reuses a
 native VAE decoder process for generation and editing. The studio's
 data directory holds the document and revision history.
 
+The [warmed Studio benchmark](../benchmarks/image_studio/README.md)
+compares both attention paths on the same four prompts, checks every
+latent and PNG, and reports seconds per frame, GPU joules per frame and
+back-to-back throughput.
+
 ## Build and run
 
 From the repository root:

@@ -1,5 +1,51 @@
 # Metal kernel audit on M2 Max
 
+## Warmed Studio energy and throughput repeat on December 17
+
+The [paired benchmark](../benchmarks/image_studio/README.md) repeated
+staged (A) and direct (B) K/V reads on M2 Max with the native paths at
+`b388c04f`. Each of eight fresh Studio instances ran a full warm-up,
+then two timed requests. All 24 renders used 1024×1024 and 12 steps.
+The type and layout pair ran A then B for Qwen and B then A for Ideogram.
+The materials and scene pair reversed the order. Each model used four
+distinct prompts per arm. The rates below exclude warm-ups and include
+the short gap between consecutive measured requests.
+
+| Model and route | Wall s/frame | GPU J/frame | Frames/h | GPU W | Denoise s | Peak GiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen Image 2.1 Q4 A | 293.997 | 10869.1 | 12.245 | 36.98 | 273.567 | 17.540 |
+| Qwen Image 2.1 Q4 B | 297.464 | 10503.6 | 12.101 | 35.32 | 277.276 | 17.675 |
+| Ideogram 4.6 Dev NF4 A | 328.712 | 10436.5 | 10.950 | 31.76 | 306.282 | 10.881 |
+| Ideogram 4.6 Dev NF4 B | 307.904 | 10382.0 | 11.690 | 33.72 | 284.739 | 10.875 |
+
+Qwen B took 1.18% longer while using 3.36% less GPU energy on average.
+It was slower and used fewer joules on type and layout. Both signs
+reversed on materials and scene. The mean of the frame active frequencies
+fell from 1247 to 1172 MHz. Clock and order effects limit attribution.
+Keep Qwen direct reads opt-in.
+
+Ideogram B cut elapsed time by 5.78–6.78% on every prompt and improved
+throughput by 6.75%. Mean active frequency fell from 1235 to 1203 MHz.
+Mean GPU power rose by 6.20% and GPU energy per frame changed by −0.52%.
+The previous panel measured +1.61% energy. These runs support the existing
+direct path inside the ordered gate. A repeatable energy saving remains
+unproven.
+
+All eight measured pairs matched byte for byte on conditioning, 96 step
+latents, eight final latents and eight served PNGs. All 24 native and
+served PNG pairs matched. Worker and Metal traces confirmed the expected
+routes without fallback. Peak memory is the maximum sampled process-tree
+footprint across the four measured frames. GPU energy is device-wide.
+Measured coverage was at least 99.977%. A separate interval sweep over
+7,522 samples reproduced the totals within 0.000001 J. Moving both edges
+by up to one second changed the energy deltas by under 0.03 percentage
+points. This tests integration sensitivity, not hardware accuracy.
+
+The local evidence is under `generation-quality/studio-energy-kob7ur/`
+in `report/`, `final-audit.json` and `final-metal.json`. Recheck after
+changes to power sampling, hardware, solver, shape, worker residency or
+kernel selection. A two-frame block does not establish thermal equilibrium.
+
 ## Qwen Image 2.1 direct attention experiment on December 17
 
 The [Ideogram comparison](#ideogram-46-dev-direct-attention-on-december-17)
