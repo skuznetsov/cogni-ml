@@ -1,5 +1,65 @@
 # Metal kernel audit on M2 Max
 
+## Ideogram 4.6 Dev direct attention on December 17
+
+On M2 Max the existing `IDEOGRAM46_ATTENTION_LONG_ORDERED=1` path
+now reads K/V directly for 1024×1024 text-only requests with 4,097
+through 4,608 joint rows. The original attention mode must be selected.
+The kernel groups consecutive query pairs by head, eliminates threadgroup
+staging and barriers, and broadcasts the two online softmax updates from
+lanes 0 and 1. It preserves key order and all eight reductions per score.
+Set `IDEOGRAM46_ATTENTION_LONG_DIRECT=0` to restore staged querypair16.
+The outer ordered mode remains opt-in.
+
+The release comparison used `2176503c` plus local
+`generation-quality/denoise-both-81u8jP/measured.patch` with SHA-256
+`abb9b213af17970909e1db631d36caf7bcf31d83a4adbbbe5ceb3bad29e0c287`.
+Both arms used the same binaries, VAE reclaim defaults, NF4 long
+projections, W64 and fused gate/up. Each block started a new Studio,
+warmed up at 512×512, then ran two 1024×1024 images at 12 Euler steps.
+Type 1729 and layout 2917 ran staged then direct. Materials 4231 and
+scene 6043 ran in reverse. Only the direct flag changed between arms.
+The conditioning worker stayed warm. Denoising and decoding ran in
+separate processes.
+
+| Ideogram metric | Staged | Direct | Change |
+|---|---:|---:|---:|
+| Mean denoise GPU commands, s | 355.396 | 319.599 | −10.07% |
+| Mean native denoise, s | 356.284 | 320.492 | −10.05% |
+| Mean enqueue to terminal, s | 382.566 | 346.557 | −9.41% |
+| Max sampled tree footprint, GiB | 10.879 | 10.897 | +0.018 GiB |
+| Estimated GPU energy per frame, Wh | 2.552 | 2.593 | +1.61% |
+
+Each prompt finished sooner, but materials saved only 0.35 s. There
+was one measurement per arm per prompt. None of the four pairs passed
+every thermal matching tolerance. The mean active GPU clock was 1,070 MHz
+in both arms. Mean PMU die temperature fell from 64.8 to 63.6 °C while
+mean GPU power during denoising rose from 24.13 to 27.07 W. These are
+device-wide estimates. They do not establish an energy saving.
+
+To control for drift, a second test replayed the same first-step layer
+inputs from type. Each pair of layers ran ABBA or BAAB. Only the staged
+output advanced to the next pair. All 17 boundaries had identical hidden
+bytes and lower mean GPU time for direct reads. The sum fell from 28.381
+to 26.347 s (−7.17%) at 1,101 versus 1,075 MHz. This test excludes
+conditioning, decoder and PNG work.
+
+The Studio audit compared conditioning, all 48 step pairs, final FP32
+latents, native PNGs and served PNGs byte for byte. All matched with
+no fallback. GPU intervals cover 17 command buffers per step and are
+included in denoise time. Footprint sums use complete simultaneous
+samples and may miss short peaks. See the local run directory above
+for `runner/baseline-env.json`, `RESULTS.md`, `METAL.md`, `audit.json`,
+`replay/REPLAY.md`, `THERMAL.md` and `ENERGY.md`. Recheck performance
+and parity on other devices, drivers, weights, shapes or schedules.
+
+After the default changed, the rebuilt worker ran without the direct
+flag. The 512×512 warm-up skipped the new shader. The 1024×1024 type
+job selected it. Both jobs matched both arms on every step, final
+latent, conditioning and PNG. This extra type run took 299.42 s and
+had no paired control. It is excluded from the means above. See
+`promoted/check.json` and `promoted/final.patch` in the same directory.
+
 ## Default VAE scratch reclamation on December 16
 
 The follow-up on `6e5ed1b6` compared explicit `COGNI_IMAGE_VAE_RECLAIM=0`

@@ -214,13 +214,18 @@
           # Bound command duration on both attention paths at this resolution.
           command_layers = long_square ? LONG_COMMAND_LAYERS : COMMAND_LAYERS
           boundary_work = DenoiserBoundary::Workspace.new(text_tokens, image_tokens, reference_tokens)
+          profile = ENV["IDEOGRAM46_STEP_TIMING"]? == "1"
+          step_directory = ENV["IDEOGRAM46_STEP_LATENT_DIR"]?
+          # A pre-existing directory could mix requests or overwrite a trace.
+          Dir.mkdir(step_directory, 0o700) if step_directory
           (start_step...stop_after).each do |step|
             timestep = schedule.timesteps[step]
             started = Time.instant
             first = 0
+            gpu_seconds = 0.0
             while first < @layers.size
               limit = Math.min(first + command_layers, @layers.size)
-              command_batch do |encoder|
+              gpu_seconds += command_batch(profile) do |encoder|
                 if first == 0
                   @boundary.encode_input(encoder, View.new(text), View.new(latent), timestep,
                     View.new(hidden_a), View.new(adaln), boundary_work, reference.try { |buffer| View.new(buffer) })
@@ -244,6 +249,16 @@
               first = limit
             end
             observe.call(step, (Time.instant - started).total_seconds)
+            if profile
+              count = (@layers.size + command_layers - 1) // command_layers
+              puts "ideogram_step_gpu index=#{step} command_buffers=#{count} gpu_seconds=#{gpu_seconds}"
+            end
+            if directory = step_directory
+              # Euler has completed in the last synchronous command. Read the
+              # shared buffer here, before another step can write to it.
+              payload = Bytes.new(latent.contents.as(UInt8*), image_tokens * LATENT_CHANNELS * sizeof(Float32))
+              File.write(File.join(directory, "step-#{step.to_s.rjust(3, '0')}.bin"), payload)
+            end
           end
           if resident_output
             buffers.delete(latent)
@@ -267,7 +282,7 @@
         end
       end
 
-      private def command_batch(& : ML::Metal::ComputeEncoder ->) : Nil
+      private def command_batch(profile : Bool, & : ML::Metal::ComputeEncoder ->) : Float64
         command = ML::Metal::CommandBuffer.new
         begin
           encoder = ML::Metal::ComputeEncoder.new(command)
@@ -276,7 +291,12 @@
           ensure
             encoder.end_encoding
           end
-          command.commit_and_wait
+          if profile
+            command.commit_and_wait_gpu_elapsed_seconds
+          else
+            command.commit_and_wait
+            0.0
+          end
         ensure
           command.discard unless command.committed?
         end

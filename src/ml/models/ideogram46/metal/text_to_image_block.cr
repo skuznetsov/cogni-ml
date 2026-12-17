@@ -16,6 +16,7 @@
 
       private QUERY_TILED_ATTENTION_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/ideogram46/attention_query_tiled.metal") }}
       private ORDERED_LONG_ATTENTION_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/ideogram46/attention_querypair16.metal") }}
+      private DIRECT_LONG_ATTENTION_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/ideogram46/attention_querypair16_direct.metal") }}
 
       private alias DType = ML::GGUF::SafeTensorDType
       private alias Checkpoint = ML::Video::CheckpointFile
@@ -29,6 +30,7 @@
         getter tokens : Int32
         getter? query_tiled_attention : Bool
         getter? ordered_long_attention : Bool
+        getter? direct_long_attention : Bool
         getter? fused_gate_up : Bool
         getter? long_projections : Bool
         getter modulation : ML::MetalBuffer
@@ -43,6 +45,10 @@
         getter activated : ML::MetalBuffer
         @buffers = [] of ML::MetalBuffer
 
+        def self.use_direct_attention?(ordered_long : Bool, setting : String? = ENV["IDEOGRAM46_ATTENTION_LONG_DIRECT"]?) : Bool
+          ordered_long && (setting.nil? || setting == "1")
+        end
+
         def initialize(@tokens : Int32, *, long_text_to_image : Bool = false)
           unless tokens > 0 && tokens <= Int32::MAX // (3 * HIDDEN)
             raise ArgumentError.new("Invalid Ideogram block token count")
@@ -53,6 +59,7 @@
           @ordered_long_attention = long_text_to_image && (4097..4608).includes?(tokens) &&
                                     ENV["IDEOGRAM46_ATTENTION_LONG_ORDERED"]? == "1" &&
                                     ML::Metal::Device.instance.name == "Apple M2 Max"
+          @direct_long_attention = Workspace.use_direct_attention?(@ordered_long_attention)
           # long_text_to_image is supplied only for 1024x1024 without reference
           # images, so the image portion contains exactly 4096 rows.
           @long_projections = @ordered_long_attention &&
@@ -202,7 +209,9 @@
       end
 
       private def encode_query_tiled_attention(encoder : ML::Metal::ComputeEncoder, work : Workspace) : Nil
-        name, source, rows_per_group = if work.ordered_long_attention?
+        name, source, rows_per_group = if work.direct_long_attention?
+                                         {"ideogram46_attention_querypair16_direct_f32", DIRECT_LONG_ATTENTION_SOURCE, 16}
+                                       elsif work.ordered_long_attention?
                                          {"ideogram46_attention_querypair16_f32", ORDERED_LONG_ATTENTION_SOURCE, 16}
                                        elsif ENV["IDEOGRAM46_ATTENTION_QUERY8"]? == "1"
                                          {"ideogram46_attention_query_tiled_query8_f32",

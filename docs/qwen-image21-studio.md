@@ -38,6 +38,19 @@ For Ideogram generation, choose 512×512 or 1024×1024 in **Output size**.
 Both sizes use the 12-step schedule. API clients can read the available
 square sizes from `generation_sizes` in `GET /api/status`.
 
+On M2 Max, set `IDEOGRAM46_ATTENTION_LONG_ORDERED=1` with
+`IDEOGRAM46_ATTENTION=original` to enable ordered attention for
+1024×1024 generation without references and 4,097–4,608 joint rows.
+This mode now reads K/V directly by default. For the staged kernel,
+set `IDEOGRAM46_ATTENTION_LONG_DIRECT=0` and restart Studio.
+
+For diagnostics, `IDEOGRAM46_STEP_TIMING=1` logs GPU seconds and
+command counts for each denoising step. `IDEOGRAM46_STEP_LATENT_DIR`
+writes one FP32 latent per completed Euler update. Give each run a
+new path under an existing directory. The worker refuses to overwrite
+an existing directory. Move the trace before the next request or
+unset the variable for normal use.
+
 Set `COGNI_IMAGE_STUDIO_RESIDENT_CONDITIONING=1` to keep a native text
 worker between generation jobs for the active model. When the existing
 M2 Max BF16 Metal projection path is active, the worker also keeps the

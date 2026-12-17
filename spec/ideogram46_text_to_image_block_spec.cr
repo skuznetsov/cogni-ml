@@ -25,6 +25,55 @@ require "../src/ml/models/ideogram46/metal/text_to_image_block"
   end
 
   describe IdeogramBlock do
+    it "defaults to direct attention only inside the ordered long path and allows rollback" do
+      {nil, "1", "0", "invalid"}.each do |setting|
+        IdeogramBlock::Workspace.use_direct_attention?(false, setting).should be_false
+        IdeogramBlock::Workspace.use_direct_attention?(true, setting).should eq(setting.nil? || setting == "1")
+      end
+    end
+
+    it "preserves ordered attention with direct head scheduling and partial groups" do
+      ordered = {{ read_file("#{__DIR__}/../src/ml/metal/kernels/ideogram46/attention_querypair16.metal") }}
+      direct = {{ read_file("#{__DIR__}/../src/ml/metal/kernels/ideogram46/attention_querypair16_direct.metal") }}
+      nq, nk, heads, dim = 33, 19, 2, 256
+      ML::Metal::Device.init!
+      buffers = [] of ML::MetalBuffer
+      begin
+        q = ML::MetalBuffer.from_array(Array.new(nq * heads * dim) { |i| ((i * 13 + i // 29) % 37 - 18).to_f32 / 32 })
+        k = ML::MetalBuffer.from_array(Array.new(nk * heads * dim) { |i| ((i * 7 + i // 13) % 41 - 20).to_f32 / 32 })
+        v = ML::MetalBuffer.from_array(Array.new(nk * heads * dim) { |i| ((i * 11 + i // 17) % 43 - 21).to_f32 / 16 })
+        buffers.concat([q, k, v])
+        bytes = nq.to_i64 * heads * dim * sizeof(Float32)
+        results = [] of Bytes
+        { {"ideogram46_attention_querypair16_f32", ordered},
+          {"ideogram46_attention_querypair16_direct_f32", direct} }.each do |name, source|
+          pipeline = ML::Metal::PipelineCache.get_or_compile(name, source)
+          pipeline.thread_execution_width.should eq(32)
+          pipeline.max_total_threads_per_threadgroup.should be >= 256
+          output = ML::MetalBuffer.new(bytes)
+          buffers << output
+          values = Slice(Float32).new(output.contents.as(Float32*), nq * heads * dim)
+          values.fill(Float32::NAN)
+          command = ML::Metal::CommandBuffer.new
+          encoder = ML::Metal::ComputeEncoder.new(command)
+          encoder.set_pipeline(pipeline)
+          encoder.set_buffer(q, 0).set_buffer(k, 1).set_buffer(v, 2)
+          encoder.set_buffer(output, 3, ML::Metal::BufferAccess::Write)
+          encoder.set_value(nq.to_u32, 4).set_value(nk.to_u32, 5)
+          encoder.set_value(heads.to_u32, 6).set_value(dim.to_u32, 7)
+          encoder.set_value(1.0_f32 / Math.sqrt(dim.to_f32), 8)
+          encoder.dispatch_threadgroups({((nq + 15) // 16) * heads, 1, 1}, {256, 1, 1})
+          encoder.end_encoding
+          command.commit_and_wait
+          values.all?(&.finite?).should be_true
+          results << Slice(UInt8).new(output.contents.as(UInt8*), bytes.to_i32).dup
+        end
+        results[0].should eq(results[1])
+      ensure
+        buffers.each(&.release)
+      end
+    end
+
     if (model = ENV["IDEOGRAM46_BLOCK_MODEL"]?) && (probe = ENV["IDEOGRAM46_BLOCK_PROBE"]?)
       it "matches the official quantized block within BF16 error bounds" do
         manifest = JSON.parse(File.read(File.join(probe, "manifest.json")))

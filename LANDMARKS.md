@@ -42024,3 +42024,17 @@ Refresh after source/toolchain/device/model/workload changes.
   Mean decode rose by 77 and 11 ms respectively. Recheck on changes to
   GC, worker lifetime, model, geometry, hardware or command scheduling.
   See `docs/metal-kernel-audit-m2-max.md` for the matched replay.
+
+## Ideogram direct ordered attention on M2 Max (2026-12-17)
+
+- Under `IDEOGRAM46_ATTENTION_LONG_ORDERED=1`, text-only 1024×1024
+  denoise with 4,097–4,608 rows uses direct K/V reads by default.
+  Set `IDEOGRAM46_ATTENTION_LONG_DIRECT=0` to restore staged K/V.
+- Four NF4 Studio pairs at 12 steps on `2176503c` plus the measured
+  patch saved 10.05% denoise and 9.41% end to end. All 48 step pairs,
+  final latents and PNGs matched. The layer replay saved 7.17% with
+  identical bytes at every two-layer boundary. Estimated GPU energy
+  per image rose 1.61%. Thermal conditions varied within the panel.
+- Recheck after model, shape, device, driver or scheduling changes.
+  See `docs/metal-kernel-audit-m2-max.md` and the local
+  `generation-quality/denoise-both-81u8jP/` reports.
