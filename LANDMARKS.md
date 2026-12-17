@@ -42038,3 +42038,17 @@ Refresh after source/toolchain/device/model/workload changes.
 - Recheck after model, shape, device, driver or scheduling changes.
   See `docs/metal-kernel-audit-m2-max.md` and the local
   `generation-quality/denoise-both-81u8jP/` reports.
+
+## Qwen Image 2.1 direct attention remains experimental (2026-12-17)
+
+- `QWEN_IMAGE21_ATTENTION_DIRECT=1` opts eligible 4096-row single-image
+  splits and uniform cache hits into direct K/V reads on M2 Max.
+  Unset it to retain staged attention.
+- Four paired 1024×1024 Studio prompts at 12 steps preserved all 48
+  step latent pairs, final latents and PNGs. Direct reads reduced
+  isolated attention time by 8–9%, but mean denoise rose 0.74% and
+  Studio wall rose 0.67%. The interleaved step-7 replay saved 0.79%.
+  Only one adjacent pair met the thermal screen. Keep the default.
+- Recheck if device, driver, model, geometry or scheduling changes.
+  See `docs/metal-kernel-audit-m2-max.md` and the local
+  `generation-quality/denoise-both-81u8jP/replay/REPLAY.md`.

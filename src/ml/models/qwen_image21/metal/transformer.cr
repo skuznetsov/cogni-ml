@@ -915,6 +915,7 @@ module ML::GGUF
     DENSE_SUFFIX_KERNEL             = "qi21_block_causal_attention_tiled_vector_query8_dense_suffix"
     DENSE_SUFFIX_QUERY16_KERNEL     = "qi21_block_causal_attention_tiled_vector_query16_dense_suffix"
     DENSE_SUFFIX_QUERY16_K16_KERNEL = "qi21_block_causal_attention_tiled_vector_query16_k16_dense_suffix"
+    DIRECT_KERNEL                   = "qi21_block_causal_attention_direct"
     CACHED_UNIFORM_KERNEL           = "qi21_block_causal_attention_cached_uniform"
     BF16_STAGED_KERNEL              = "qi21_block_causal_attention_bf16_staged"
     BF16_STAGED_TOKENS              = 1254
@@ -956,6 +957,8 @@ module ML::GGUF
                                query_tokens : Int32, query_offset : Int32, dense_suffix : Bool,
                                setting : String? = ENV["QWEN_IMAGE21_ATTENTION_LONG_ORDERED"]?,
                                *, cached_shape : StaticArray(Int32, 3)? = nil,
+                               split_shape : StaticArray(Int32, 3)? = nil,
+                               direct : String? = ENV["QWEN_IMAGE21_ATTENTION_DIRECT"]?,
                                uniform : String? = ENV["QWEN_IMAGE21_ATTENTION_CACHED_UNIFORM"]?) : String?
       return unless setting.nil? || setting == "1"
       return unless device == "Apple M2 Max" && heads == 32
@@ -964,10 +967,13 @@ module ML::GGUF
       if query_offset == 0 && (query_tokens == total_tokens || (query_tokens == prefix_tokens && prefix_tokens >= 4))
         VECTOR_TILED_KERNEL
       elsif dense_suffix && query_tokens == LONG_IMAGE_TOKENS && query_offset == prefix_tokens
-        # Only a resident text-to-image cache hit supplies the shape. The first
-        # step and paired requests can also dispatch 4096 fully visible queries.
+        # Only the validated single-image split and cache-hit paths supply
+        # shapes. A paired suffix can have the same number of queries.
         if cached_shape == StaticArray[1, 64, 64] && (uniform.nil? || uniform == "1")
-          return CACHED_UNIFORM_KERNEL
+          return direct == "1" ? DIRECT_KERNEL : CACHED_UNIFORM_KERNEL
+        end
+        if direct == "1" && split_shape == StaticArray[1, 64, 64] && prefix_tokens >= 4
+          return DIRECT_KERNEL
         end
         DENSE_SUFFIX_QUERY16_K16_KERNEL
       end
@@ -2322,6 +2328,7 @@ module ML::GGUF
               encode_attention(
                 encoder, q_buf, k_buf, v_buf, image_ids_buf, key_valid_buf,
                 attended_buf, token_count, token_count - prefix, prefix, config, true,
+                split_shape: resident_input.try(&.single_image_shape),
                 q_token_offset: prefix, output_token_offset: prefix,
               )
             end
@@ -2705,6 +2712,8 @@ module ML::GGUF
       private def self.pipeline(name : String) : ML::Metal::ComputePipeline
         ML::Metal::PipelineCache.get(name) {
           source = case name
+                   when QwenImage21MetalAttentionPolicy::DIRECT_KERNEL
+                     "#define QI21_ATTENTION_DIRECT 1\n" + ATTENTION_QUERY16_SOURCE
                    when QwenImage21MetalAttentionPolicy::CACHED_UNIFORM_KERNEL
                      "#define QI21_ATTENTION_CACHED_UNIFORM 1\n" + ATTENTION_QUERY16_SOURCE
                    when QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_QUERY16_K16_KERNEL
@@ -2775,6 +2784,7 @@ module ML::GGUF
         query_tokens : Int32, query_offset : Int32,
         config : QwenImage21BlockConfig, dense_suffix : Bool = false,
         *, fast_mma : Bool = false, cached_shape : StaticArray(Int32, 3)? = nil,
+        split_shape : StaticArray(Int32, 3)? = nil,
         q_token_offset : Int32 = 0, k_token_offset : Int32 = 0,
         v_token_offset : Int32 = 0,
         output_token_offset : Int32 = 0,
@@ -2797,7 +2807,7 @@ module ML::GGUF
           device = ML::Metal::Device.instance.name
           long_kernel = QwenImage21MetalAttentionPolicy.long_tiled_kernel(
             device, config.heads, total_tokens, query_tokens, query_offset, dense_suffix,
-            cached_shape: cached_shape,
+            cached_shape: cached_shape, split_shape: split_shape,
           )
           if long_kernel
             kernel_name = long_kernel
@@ -2816,7 +2826,8 @@ module ML::GGUF
         end
         query16 = kernel_name.in?(QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_QUERY16_KERNEL,
           QwenImage21MetalAttentionPolicy::DENSE_SUFFIX_QUERY16_K16_KERNEL,
-          QwenImage21MetalAttentionPolicy::CACHED_UNIFORM_KERNEL)
+          QwenImage21MetalAttentionPolicy::CACHED_UNIFORM_KERNEL,
+          QwenImage21MetalAttentionPolicy::DIRECT_KERNEL)
         rows_per_group = query16 ? 16 : (query8 ? 8 : 4)
         threads = if tiled
                     query16 ? 256 : rows_per_group * 32

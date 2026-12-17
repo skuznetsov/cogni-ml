@@ -1,5 +1,41 @@
 # Metal kernel audit on M2 Max
 
+## Qwen Image 2.1 direct attention experiment on December 17
+
+The [Ideogram comparison](#ideogram-46-dev-direct-attention-on-december-17)
+also ran the four prompts through Qwen with the same release patch, block
+order, sizes, seeds and steps. The resident worker reused its VAE. With
+the split first pass and uniform cache hits enabled, the control traced
+32 masked text, 32 dense and 352 cached image launches per job.
+`QWEN_IMAGE21_ATTENTION_DIRECT=1` kept the 32 text launches and used
+384 direct image launches. The latter visit each real key in order,
+using the existing softmax recurrence without staging K/V.
+
+| Qwen metric | Staged | Direct | Change |
+|---|---:|---:|---:|
+| Mean denoise GPU commands, s | 296.095 | 298.663 | +0.87% |
+| Mean native denoise, s | 298.179 | 300.395 | +0.74% |
+| Mean enqueue to terminal, s | 319.913 | 322.071 | +0.67% |
+| Max sampled tree footprint, GiB | 17.324 | 17.244 | −0.080 GiB |
+
+The isolated attention probe saved 8–9% on type and layout. In Studio
+only layout and materials finished sooner. Type and scene lost time.
+All conditioning, 48 step latent pairs, final FP32 latents and both
+native and served PNGs matched byte for byte without fallback.
+The longest sample gap was 1.485 s. The main panel lacks paired Qwen
+power telemetry. A separate type repeat used 7.31% more GPU energy
+with direct reads, under different thermal conditions.
+
+A step-7 replay of type started each trial from the saved step-6 state.
+The ABBA then BAAB runs preserved the flow, the 65 prefix buffers and
+the step-7 latent. Mean GPU time fell from 22.097 to 21.923 s (−0.79%).
+Only one of four neighboring pairs met the thermal screen. It saved
+3.85%. This small sample does not establish a full-render gain. Keep
+direct reads opt-in and recheck on changes to device, model, driver,
+shape or command scheduling. See `generation-quality/denoise-both-81u8jP/`
+for `attention/q-screen.log`, `metal-steps.csv`, `denoise.csv`,
+`repeat-check.log` and `replay/REPLAY.md`.
+
 ## Ideogram 4.6 Dev direct attention on December 17
 
 On M2 Max the existing `IDEOGRAM46_ATTENTION_LONG_ORDERED=1` path

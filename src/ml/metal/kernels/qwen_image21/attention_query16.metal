@@ -1,7 +1,10 @@
 #include <metal_stdlib>
 using namespace metal;
 
-#ifdef QI21_ATTENTION_CACHED_UNIFORM
+#ifdef QI21_ATTENTION_DIRECT
+#define QI21_ATTENTION_CACHED_UNIFORM 1
+#define QI21_ATTENTION_QUERY16_NAME qi21_block_causal_attention_direct
+#elif defined(QI21_ATTENTION_CACHED_UNIFORM)
 #define QI21_ATTENTION_QUERY16_K16 1
 #define QI21_ATTENTION_QUERY16_NAME qi21_block_causal_attention_cached_uniform
 #define QI21_ATTENTION_TILE_KEYS 16
@@ -54,9 +57,11 @@ kernel void QI21_ATTENTION_QUERY16_NAME(
     const uint qbase_a = (query_local_a * heads + head) * head_dim;
     const uint qbase_b = (query_local_b * heads + head) * head_dim;
 
+#ifndef QI21_ATTENTION_DIRECT
     alignas(16) threadgroup float staged_k[QI21_ATTENTION_TILE_KEYS * QI21_ATTENTION_TILE_DIM];
     alignas(16) threadgroup float staged_v[QI21_ATTENTION_TILE_KEYS * QI21_ATTENTION_TILE_DIM];
 
+#endif
     const uint d0 = lane;
     const uint d1 = lane + 32;
     const uint d2 = lane + 64;
@@ -100,6 +105,23 @@ kernel void QI21_ATTENTION_QUERY16_NAME(
     float running_sum_b = 0.0f;
 #endif
 
+#ifdef QI21_ATTENTION_DIRECT
+    // The dense grid is head-major. Neighboring query pairs read the same
+    // K/V lines directly. Visit only real keys, in the original order.
+    for (uint key_token = 0; key_token < total_tokens; ++key_token) {
+            constexpr bool key_in_range = true;
+            constexpr bool allowed_a = true;
+            constexpr bool allowed_b = true;
+            const uint base = (key_token * heads + head) * head_dim;
+            const float k0 = k[base + d0];
+            const float k1 = k[base + d1];
+            const float k2 = k[base + d2];
+            const float k3 = k[base + d3];
+            const float v0 = v[base + d0];
+            const float v1 = v[base + d1];
+            const float v2 = v[base + d2];
+            const float v3 = v[base + d3];
+#else
 #ifdef QI21_ATTENTION_QUERY16_K16
     // Match the baseline's eight-key tail, including its masked updates.
     const uint padded_tokens = (total_tokens + 7u) & ~7u;
@@ -151,6 +173,7 @@ kernel void QI21_ATTENTION_QUERY16_NAME(
             const float v1 = staged_v[tile_base + d1];
             const float v2 = staged_v[tile_base + d2];
             const float v3 = staged_v[tile_base + d3];
+#endif
             const float pa0 = simd_sum(allowed_a ? qa0 * k0 : 0.0f);
             const float pa1 = simd_sum(allowed_a ? qa1 * k1 : 0.0f);
             const float pa2 = simd_sum(allowed_a ? qa2 * k2 : 0.0f);
@@ -221,10 +244,12 @@ kernel void QI21_ATTENTION_QUERY16_NAME(
             accum_b1 = accum_b1 * correction_b + probability_b * v1;
             accum_b2 = accum_b2 * correction_b + probability_b * v2;
             accum_b3 = accum_b3 * correction_b + probability_b * v3;
+#ifndef QI21_ATTENTION_DIRECT
         }
         // All SIMDgroups must finish consuming this tile before any of them
         // overwrite its staged K/V values, including padded query groups.
         threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
     }
 
 #ifdef QI21_ATTENTION_CACHED_UNIFORM

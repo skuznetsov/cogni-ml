@@ -201,6 +201,14 @@ enabled, the route trace should show 32 masked prefix launches, 32
 ordinary dense launches and 352 uniform launches. With a joint first
 step the first 64 launches are replaced by 32 joint launches.
 
+To test direct K/V reads on the eligible single-image split or
+uniform cache hits, set `QWEN_IMAGE21_ATTENTION_DIRECT=1`. With both
+enabled, a 12-step job should trace 32 masked text launches and 384
+direct image launches. Disabling uniform cache hits keeps the staged
+cache path. The [timing comparison](metal-kernel-audit-m2-max.md)
+found no consistent improvement for full requests. Leave the flag
+unset for the normal staged kernels.
+
 For parity checks, also set `COGNI_IMAGE_DUMP_GPU_LATENTS=1` to write
 the usual final latent file after decode. Leave this flag unset for
 normal generation. With Studio timing enabled, `resident_path=1`

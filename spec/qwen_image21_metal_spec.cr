@@ -146,7 +146,7 @@ describe ML::GGUF::QwenImage21MetalAttentionPolicy do
       tokens = prefix + 4096
       {nil, "1", "0", "invalid"}.each do |setting|
         actual = policy.long_tiled_kernel(device, 32, tokens, 4096, prefix, true, "1",
-          cached_shape: shape, uniform: setting)
+          cached_shape: shape, direct: nil, uniform: setting)
         actual.should eq(setting.nil? || setting == "1" ? uniform : original)
       end
       # A split first step or a paired suffix can have exactly the same geometry.
@@ -155,6 +155,29 @@ describe ML::GGUF::QwenImage21MetalAttentionPolicy do
       policy.long_tiled_kernel(device, 32, tokens, 4096, prefix, true, "0", cached_shape: shape).should be_nil
       {StaticArray[1, 32, 128], StaticArray[2, 64, 32]}.each do |other|
         policy.long_tiled_kernel(device, 32, tokens, 4096, prefix, true, "1", cached_shape: other).should eq(original)
+      end
+    end
+  end
+
+  it "requires a certified single-image cache hit or split for direct attention" do
+    policy = ML::GGUF::QwenImage21MetalAttentionPolicy
+    device = "Apple M2 Max"
+    shape = StaticArray[1, 64, 64]
+    direct = "qi21_block_causal_attention_direct"
+    {4, 98, 115, 120, 121, 512}.each do |prefix|
+      total = 4096 + prefix
+      policy.long_tiled_kernel(device, 32, total, 4096, prefix, true, "1",
+        cached_shape: shape, uniform: "1", direct: "1").should eq(direct)
+      policy.long_tiled_kernel(device, 32, total, 4096, prefix, true, "1",
+        split_shape: shape, direct: "1").should eq(direct)
+      policy.long_tiled_kernel(device, 32, total, 4096, prefix, true, "1", direct: "1").should_not eq(direct)
+      policy.long_tiled_kernel(device, 32, total, 4096, prefix, true, "1",
+        cached_shape: shape, uniform: "0", direct: "1").should_not eq(direct)
+      policy.long_tiled_kernel(device, 32, total, 4096, prefix, true, "1",
+        split_shape: StaticArray[1, 32, 128], direct: "1").should_not eq(direct)
+      {nil, "0", "invalid"}.each do |disabled|
+        policy.long_tiled_kernel(device, 32, total, 4096, prefix, true, "1",
+          split_shape: shape, direct: disabled).should_not eq(direct)
       end
     end
   end
@@ -177,6 +200,8 @@ describe ML::GGUF::QwenImage21MetalAttentionPolicy do
           "#define QI21_ATTENTION_QUERY16_K16 1\n" + source),
         ML::Metal::ComputePipeline.new(ML::GGUF::QwenImage21MetalAttentionPolicy::CACHED_UNIFORM_KERNEL,
           "#define QI21_ATTENTION_CACHED_UNIFORM 1\n" + source),
+        ML::Metal::ComputePipeline.new(ML::GGUF::QwenImage21MetalAttentionPolicy::DIRECT_KERNEL,
+          "#define QI21_ATTENTION_DIRECT 1\n" + source),
       ]
       random = Random::PCG32.new(1729_u64)
       3.times do
