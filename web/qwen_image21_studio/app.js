@@ -647,7 +647,7 @@
     globalThis.StudioDrag.open({
       w: width, h: height, src: readImagePixels(sourceImage, width, height), mask, cached,
       maxPoints: MAX_SEGMENTATION_POINTS,
-      segment: segmentationAvailable ? (points, signal) => segmentPixels(context, points, signal) : null,
+      segment: segmentationAvailable ? points => segmentPixels(context, points) : null,
       async save(blob, shifted) {
         if (requestBusy || isRunning() || documentState?.id !== documentId ||
             documentState.revision !== revision || documentState.epoch !== epoch) {

@@ -115,3 +115,25 @@ and summed RSS separately. Short peaks can be missed and RSS can count shared
 pages multiple times. The helper lifetime peak is the largest individual
 child high-water mark. The final footprint is sampled 200 ms after the
 last click, while the resident model is still loaded.
+
+### Mouse hover to visible mask
+
+Start Studio with the resident helper and open a document with no paint mask.
+Use Node with Playwright and local Google Chrome. The default points alternate
+between the apple, ball, cube and mug in the 512×512 tabletop test image.
+For another image, supply interior points on distinct objects that contrast
+with the green tint. Each target must require a fresh selection.
+
+```sh
+url='http://127.0.0.1:8795/?document=YOUR_DOCUMENT_ID'
+node benchmarks/image_studio/sam3_hover.cjs "$url" 40 > hover.json
+node benchmarks/image_studio/sam3_hover.cjs "$url" 24 '[[245,352],[224,163],[83,176],[391,156]]' 8 > sweep.json
+```
+
+The first hover is reported separately. Check the Studio log for model load
+and embedding hits. A fresh browser does not restart the native worker.
+The final argument sets mouse steps between targets. Both intervals start
+at the final pointer event at the target. `canvas_ms` ends after the overlay
+write. `frame_ms` ends at the first captured Chrome frame with the expected
+tint at that pixel. Frame capture can add overhead or skip frames. It measures
+browser output and excludes physical mouse and monitor latency.

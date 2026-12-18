@@ -504,9 +504,15 @@ to rotate it. Auto uses the grip, direction and mask geometry. Switch to
 **Set pivot** or Shift-click before pulling to anchor a joint. Additional
 drags adjust the draft against the same original pixels.
 
-- With no paint mask, SAM 3 selects the object at the first pointer
-  position. Release while it runs. A click alone previews the outline.
-  If SAM selects only a handle, choose **+ Include** and click the body
+- With **Find objects with SAM 3** checked and no paint mask, hover the
+  mouse over an object to see its outline. Move within the highlight
+  to choose a grip without another SAM request. Drag to use that mask
+  or click to lock it for refinement. **Reset** returns to hover selection.
+  Leaving the canvas clears an uncommitted highlight. Hover alone never
+  edits the image or history.
+- You can also press and drag immediately, including on a touchscreen.
+  Release while SAM runs. Studio keeps the gesture and ignores superseded
+  previews. If SAM selects only a handle, choose **+ Include** and click the body
   on the original. **− Exclude** removes unwanted areas. Studio replays
   the gesture on each updated selection.
 - A painted or imported mask takes priority. Without a mask or SAM,
@@ -531,7 +537,7 @@ on that revision. New point queries use the native SAM 3 embedding cache when av
 Run the geometry and history checks from the repository root.
 
 ```sh
-node web/qwen_image21_studio/drag_warp.test.js
+node --test web/qwen_image21_studio/drag_{warp,hover}.test.js
 crystal spec -Dcpu_only spec/qwen_image21_studio_store_spec.cr spec/qwen_image21_studio_http_spec.cr
 ```
 

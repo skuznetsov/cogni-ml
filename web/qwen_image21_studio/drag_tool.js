@@ -7,10 +7,14 @@
   const buttons = Array.from(dialog.querySelectorAll("[data-drag-mode]"));
   const warp = globalThis.DragWarp;
   let session = null;
+  // Aborting fetch does not release Studio's native job slot. Drain the
+  // previous response even after a reset or reopen, then run only the latest.
+  let querying = false;
 
   function message(value, error = false) {
-    get("status").textContent = value;
-    get("status").classList.toggle("is-error", error);
+    const status = get("status");
+    if (status.textContent !== value) status.textContent = value;
+    status.classList.toggle("is-error", error);
   }
 
   function controls(s) {
@@ -58,12 +62,18 @@
       ink.strokeStyle = "white";
       ink.stroke();
     }
-    if (s.mask && (!s.changed || s.refine != null) && !s.down) {
+    const mask = s.hover?.mask || s.mask;
+    if (mask && (!s.changed || s.refine != null) && !s.down) {
       const data = ink.createImageData(s.w, s.h);
-      for (let i = 0; i < s.mask.length; i++) {
-        if (!s.mask[i]) continue;
-        const edge = !s.mask[i - 1] || !s.mask[i + 1] || !s.mask[i - s.w] || !s.mask[i + s.w];
-        data.data.set([109, 239, 181, edge ? 245 : 32], 4 * i);
+      for (let i = 0; i < mask.length; i++) {
+        if (!mask[i]) continue;
+        const edge = i % s.w === 0 || (i + 1) % s.w === 0 ||
+          !mask[i - 1] || !mask[i + 1] || !mask[i - s.w] || !mask[i + s.w];
+        const offset = 4 * i;
+        data.data[offset] = 109;
+        data.data[offset + 1] = 239;
+        data.data[offset + 2] = 181;
+        data.data[offset + 3] = edge ? 245 : s.hover ? 56 : 32;
       }
       ink.putImageData(data, 0, 0);
     }
@@ -96,18 +106,21 @@
   }
 
   function reset(s) {
-    s.request?.abort();
     if (s.down && overlay.hasPointerCapture(s.pointer)) overlay.releasePointerCapture(s.pointer);
-    Object.assign(s, { down: false, pending: false, request: null, changed: false, pin: null, placing: false,
+    Object.assign(s, { down: false, pending: false, query: null, hover: null, changed: false, pin: null, placing: false,
       gesture: null, op: null, state: null, mask: s.initial || (get("sam").checked ? s.cached : null), points: [], refine: null, mode: "auto" });
     show(s, s.src);
     mark(s);
     controls(s);
-    message(s.mask ? "The current selection is ready to move." : "Drag anywhere to begin.");
+    idleMessage(s);
+  }
+
+  function idleMessage(s) {
+    message(s.mask ? "The current selection is ready to move." :
+      get("sam").checked ? "Hover to preview or drag to select." : "Drag anywhere to begin.");
   }
 
   function close(s) {
-    s.request?.abort();
     session = null;
     dialog.close();
     photo.width = overlay.width = 1;
@@ -125,20 +138,50 @@
   function usable(mask, s, x, y) {
     if (!mask || mask.length !== s.w * s.h || !mask[y * s.w + x]) return false;
     let count = 0;
-    for (const pixel of mask) if (pixel) count++;
+    for (let i = 0; i < mask.length; i++) if (mask[i]) count++;
     return count >= 12 && count < mask.length * 0.88;
   }
 
-  async function identify(s, points) {
-    const request = new AbortController();
-    s.pending = true;
-    s.request = request;
-    controls(s);
-    message("SAM 3 is finding the object. You can release the pointer.");
+  function samePoint(a, b) {
+    return a && a.x === b.x && a.y === b.y;
+  }
+
+  function identify(s, points, hover = false) {
+    if (s.query?.hover && points.length === 1 && samePoint(s.query.points[0], points[0])) {
+      // A press can claim an in-flight preview without waiting for another encode.
+      s.query.hover = hover;
+    } else {
+      s.query = { points, hover };
+    }
+    if (!hover) {
+      s.pending = true;
+      controls(s);
+      message("SAM 3 is finding the object. You can release the pointer.");
+    } else {
+      message("Finding the object…");
+    }
+    if (!querying) void runQuery(s);
+  }
+
+  async function runQuery(s) {
+    querying = true;
+    const query = s.query;
+    const { points } = query;
     try {
-      const mask = await s.segment(points, request.signal);
-      if (session !== s || request.signal.aborted) return;
-      if (!usable(mask, s, s.gesture.x, s.gesture.y)) throw new Error("No distinct object found. Refine the mask or turn off SAM 3.");
+      const mask = await s.segment(points);
+      if (session !== s || query !== s.query) return;
+      const grip = query.hover ? points[0] : s.gesture;
+      if (!usable(mask, s, grip.x, grip.y)) {
+        if (!query.hover) throw new Error("No distinct object found. Refine the mask or turn off SAM 3.");
+        message("Try pointing closer to the center of an object.");
+        return;
+      }
+      if (query.hover) {
+        s.hover = { mask, points };
+        mark(s);
+        message("Drag the highlight or click to refine.");
+        return;
+      }
       s.state = warp.prepare(s.src, s.w, s.h, mask);
       s.mask = mask;
       s.points = points;
@@ -146,26 +189,60 @@
       s.pending = false;
       render(s);
     } catch (error) {
-      if (session !== s || request.signal.aborted) return;
-      if (s.refine == null) reset(s);
-      else {
-        s.refine = null;
-        s.pending = false;
-        render(s);
+      if (session !== s || query !== s.query) return;
+      if (!query.hover) {
+        if (s.refine == null) reset(s);
+        else {
+          s.refine = null;
+          s.pending = false;
+          render(s);
+        }
       }
       message(error.message, true);
+    } finally {
+      if (s.query === query) s.query = null;
+      querying = false;
+      if (session?.query) void runQuery(session);
     }
   }
+
+  function clearHover(s) {
+    if (!s || (!s.hover && !s.query?.hover)) return;
+    if (s.query?.hover) s.query = null;
+    if (s.hover) {
+      s.hover = null;
+      mark(s);
+    }
+    idleMessage(s);
+  }
+
+  overlay.addEventListener("pointermove", (e) => {
+    const s = session;
+    if (!s || s.down || s.pending || s.saving || s.changed || s.placing || s.refine != null ||
+        s.initial || s.points.length || !s.segment || !get("sam").checked || e.pointerType !== "mouse" || !e.isPrimary) return;
+    if (e.buttons || e.shiftKey) return clearHover(s);
+    const p = point(e, s);
+    const i = p.y * s.w + p.x;
+    if (s.hover?.mask[i] || samePoint(s.query?.points[0], p)) return;
+    if (s.mask?.[i]) return clearHover(s);
+    if (s.hover) {
+      s.hover = null;
+      mark(s);
+    }
+    identify(s, [{ ...p, label: 1 }], true);
+  });
+  overlay.addEventListener("pointerleave", () => clearHover(session));
 
   overlay.addEventListener("pointerdown", (e) => {
     const s = session;
     if (!s || s.down || s.pending || s.saving || e.button !== 0 || !e.isPrimary) return;
     const { x, y } = point(e, s);
     if (s.refine != null) {
-      void identify(s, [...s.points, { x, y, label: s.refine }]);
+      identify(s, [...s.points, { x, y, label: s.refine }]);
       return;
     }
     if (!s.changed && (s.placing || e.shiftKey)) {
+      clearHover(s);
       s.pin = { x, y };
       s.placing = false;
       mark(s);
@@ -183,7 +260,15 @@
     } else {
       s.offset = { x: 0, y: 0 };
       s.gesture = { x, y, dx: 0, dy: 0 };
-      if (!s.mask?.[y * s.w + x]) {
+      if (s.hover?.mask[y * s.w + x]) {
+        s.mask = s.hover.mask;
+        s.points = s.hover.points;
+        s.state = null;
+      }
+      s.hover = null;
+      if (s.mask?.[y * s.w + x]) {
+        s.query = null;
+      } else {
         if (s.initial) {
           s.down = false;
           overlay.releasePointerCapture(e.pointerId);
@@ -192,7 +277,7 @@
         }
         s.mask = s.state = null;
         s.points = [];
-        if (get("sam").checked) void identify(s, [{ x, y, label: 1 }]);
+        if (get("sam").checked) identify(s, [{ x, y, label: 1 }]);
       }
       if (!s.pending && !s.state) s.state = warp.prepare(s.src, s.w, s.h, s.mask);
     }
@@ -234,6 +319,7 @@
   }
   get("pin").addEventListener("click", () => {
     const s = session;
+    clearHover(s);
     s.placing = !s.placing && !s.pin;
     s.pin = null;
     controls(s);
@@ -270,7 +356,7 @@
       get("sam").checked = Boolean(segment && !mask);
       get("clean").checked = Boolean(segment && !mask);
       get("help").textContent = mask ? "The active mask defines the moving area. Applying clears the paint mask." :
-        segment ? "Click to inspect a selection or drag in one gesture. Turn off SAM 3 for a local bend." :
+        segment ? "Hover to highlight an object. Click to refine it or drag right away. Turn off SAM 3 for a local bend." :
           "SAM 3 is offline. Paint a mask first to move an object, or drag to bend locally.";
       dialog.showModal();
       reset(session);
