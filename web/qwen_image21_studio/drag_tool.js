@@ -38,6 +38,8 @@
     get("reset").disabled = Boolean(s.saving);
     get("cancel").disabled = Boolean(s.saving);
     get("radius").disabled = get("clean").disabled = Boolean(waiting);
+    get("shadow").disabled = Boolean(waiting || !get("clean").checked ||
+      (!s.mask && !get("sam").checked) || (s.changed ? s.op.mode !== "move" : ["rotate", "bend"].includes(s.mode)));
     get("sam").disabled = Boolean(s.initial || !s.segment || waiting || s.changed);
     get("distance").textContent = radius(s) + " px";
   }
@@ -87,7 +89,8 @@
     if (s.pending || !s.gesture || !s.state) return;
     const g = s.gesture;
     const pin = s.pin;
-    s.op = warp.suggest(s.state, { ...g, mode: s.mode, pin, radius: radius(s), clean: get("clean").checked });
+    s.op = warp.suggest(s.state, { ...g, mode: s.mode, pin, radius: radius(s),
+      clean: get("clean").checked, shadow: get("shadow").checked });
     s.changed = Math.hypot(g.dx, g.dy) >= 2 && (s.op.mode !== "rotate" || Math.abs(s.op.angle) > 0.0001);
     const result = s.changed ? warp.render(s.state, s.op) : s.src;
     if (!s.down && s.changed) s.changed = result.some((value, i) => value !== s.src[i]);
@@ -97,8 +100,10 @@
     if (s.refine != null) {
       message(s.refine ? "Click the missing part on the original." : "Click a part to leave out on the original.");
     } else if (s.changed) {
+      const shadow = s.op.mode === "move" && s.op.clean && s.op.shadow
+        ? (s.state.shadow ? " · soft shadow" : " · no clear shadow") : "";
       message(description[s.op.mode] + " · " +
-        (s.mask ? "selection" : "local area") + " · " + g.dx + ", " + g.dy + " px");
+        (s.mask ? "selection" : "local area") + " · " + g.dx + ", " + g.dy + " px" + shadow);
     } else {
       message(s.mask ? "Selection ready. Drag inside the outline." : "Drag to preview a local change.");
     }
@@ -307,7 +312,8 @@
     render(session);
   });
   get("radius").addEventListener("input", () => { controls(session); render(session); });
-  get("clean").addEventListener("change", () => render(session));
+  get("clean").addEventListener("change", () => { controls(session); render(session); });
+  get("shadow").addEventListener("change", () => render(session));
   get("sam").addEventListener("change", () => reset(session));
   for (const [name, label] of [["include", 1], ["exclude", 0]]) {
     get(name).addEventListener("click", () => {
@@ -354,7 +360,7 @@
       photo.height = overlay.height = h;
       session = { src, w, h, initial: mask, cached, maxPoints, segment, save };
       get("sam").checked = Boolean(segment && !mask);
-      get("clean").checked = Boolean(segment && !mask);
+      get("clean").checked = get("shadow").checked = Boolean(segment && !mask);
       get("help").textContent = mask ? "The active mask defines the moving area. Applying clears the paint mask." :
         segment ? "Hover to highlight an object. Click to refine it or drag right away. Turn off SAM 3 for a local bend." :
           "SAM 3 is offline. Paint a mask first to move an object, or drag to bend locally.";

@@ -106,6 +106,181 @@
     return state;
   }
 
+  // Estimate the unoccluded surface from a ring outside the contact shadow.
+  // Trim outliers on each fit so nearby objects do not set the lighting slope.
+  function fitSurface(s, box, reach) {
+    const { w, src, exterior } = s;
+    const [l, t, r, b] = box, samples = [];
+    const stride = Math.max(1, Math.floor(Math.sqrt((r-l+1)*(b-t+1)/5000)));
+    for (let y=t; y<=b; y+=stride) for (let x=l; x<=r; x+=stride) {
+      const i = y*w+x;
+      if (exterior[i] >= 0.65*reach && exterior[i] <= reach && src[4*i+3] === 255) samples.push(i);
+    }
+    if (samples.length < 40) return null;
+    // Start near the dominant color. Otherwise a single saturated neighbor
+    // can tilt the first fit enough to discard most of the actual surface.
+    const medians = [0,1,2].map(c =>
+      samples.map(i => src[4*i+c]).sort((a,b) => a-b)[samples.length >> 1]);
+    let keep = samples.filter(i => medians.every((v,c) => Math.abs(src[4*i+c]-v) <= 24));
+    if (keep.length < samples.length*0.60) return null;
+    let planes;
+    for (const limit of [20, 10, 6, 0]) {
+      let x0=0, y0=0, xx=0, xy=0, yy=0;
+      for (const i of keep) { x0 += i%w; y0 += Math.floor(i/w); }
+      x0 /= keep.length;
+      y0 /= keep.length;
+      for (const i of keep) {
+        const x=i%w-x0, y=Math.floor(i/w)-y0;
+        xx += x*x; xy += x*y; yy += y*y;
+      }
+      const det = xx*yy-xy*xy;
+      if (det <= 0) return null;
+      const n = keep.length;
+      planes = [0,1,2].map(c => {
+        let sum=0, vx=0, vy=0;
+        for (const i of keep) {
+          const value = src[4*i+c];
+          sum += value;
+          vx += value*(i%w-x0);
+          vy += value*(Math.floor(i/w)-y0);
+        }
+        const ax=(vx*yy-vy*xy)/det, ay=(vy*xx-vx*xy)/det;
+        return (x,y) => sum/n + ax*(x-x0) + ay*(y-y0);
+      });
+      if (!limit) break;
+      keep = samples.filter(i => planes.every((plane,c) =>
+        Math.abs(plane(i%w, Math.floor(i/w)) - src[4*i+c]) <= limit));
+      if (keep.length < samples.length*0.60) return null;
+      // Include well-lit patches closer to the object for the final fit.
+      // They are often less affected by the shadows of neighboring objects.
+      if (limit === 6) {
+        for (let y=t; y<=b; y+=stride) for (let x=l; x<=r; x+=stride) {
+          const i=y*w+x;
+          if (exterior[i] < 0.25*reach || exterior[i] >= 0.65*reach || src[4*i+3] !== 255) continue;
+          if (planes.every((plane,c) => {
+            const diff=src[4*i+c]-plane(x,y);
+            return diff >= -1 && diff <= 8;
+          })) keep.push(i);
+        }
+      }
+    }
+    return planes;
+  }
+
+  // Infer a soft attenuation mask only for smooth, opaque surfaces. Keep the
+  // foreground separate: the shadow must darken the new surface, not paste it.
+  function separateShadow(s) {
+    const { src, mask, exterior, w, h, bounds, area } = s;
+    if (area < 60 || area > w*h*0.4) return null;
+    const reach = clamp(Math.round(Math.sqrt(area)*0.7), 24, 160);
+    const l=Math.max(0,bounds[0]-reach), t=Math.max(0,bounds[1]-reach);
+    const r=Math.min(w-1,bounds[2]+reach), b=Math.min(h-1,bounds[3]+reach);
+    const width=r-l+1, length=width*(b-t+1);
+    if (length > 2000000) return null;
+    const planes = fitSurface(s, [l,t,r,b], reach);
+    if (!planes) return null;
+    const [red,green,blue] = planes;
+    const strength = new Float32Array(length);
+    const queue = new Int32Array(length), seen = new Uint8Array(length);
+    const seeds = [];
+    let support=0, boundary=0;
+    for (let y=t; y<=b; y++) for (let x=l; x<=r; x++) {
+      const i=y*w+x, j=(y-t)*width+x-l, d=exterior[i], p=4*i;
+      if (d > reach) continue;
+      if ((mask[i] && mask[i] !== 255) || (d <= 3 && src[p+3] !== 255)) return null;
+      if (!d || src[p+3] !== 255) continue;
+      if (d === 3) boundary++;
+      const R=red(x,y), G=green(x,y), B=blue(x,y), sum=R+G+B;
+      if (sum < 120 || Math.min(R,G,B) < 0 || Math.max(R,G,B) > 260) continue;
+      const ratio = (src[p]+src[p+1]+src[p+2])/sum;
+      if (ratio < 0.45 || ratio > 1.06 || Math.max(Math.abs(src[p]-ratio*R),
+          Math.abs(src[p+1]-ratio*G), Math.abs(src[p+2]-ratio*B)) > 9) continue;
+      if (d === 3) support++;
+      // Subtract a small noise floor continuously so the outer edge of
+      // the reconstructed surface does not develop a dark contour.
+      const loss = (1-ratio)*sum/3, noise = 1.5;
+      if (loss <= noise) continue;
+      strength[j] = (loss-noise)*3/sum*smooth(clamp((reach-d)/(0.32*reach),0,1));
+      if (d >= 2 && d <= 5 && loss > 13) seeds.push(j);
+    }
+    if (!boundary || support < 0.7*boundary || seeds.length < Math.max(6, boundary*0.04)) return null;
+    // A gray object can also match the surface chromaticity. Require a
+    // connected fade into the lit surface before accepting each component.
+    let accepted=0;
+    for (const seed of seeds) {
+      if (seen[seed]) continue;
+      let head=0, tail=0, soft=0;
+      seen[seed]=1;
+      queue[tail++]=seed;
+      while (head < tail) {
+        const j=queue[head++], x=j%width, y=Math.floor(j/width);
+        const d=exterior[(t+y)*w+l+x];
+        if (d > 2 && d < 0.68*reach && strength[j] < 0.05) soft++;
+        for (const k of [x ? j-1 : -1, x+1 < width ? j+1 : -1, j-width, j+width]) {
+          if (!seen[k] && strength[k] > 0 && Math.abs(strength[k]-strength[j]) < 0.075) {
+            seen[k]=1;
+            queue[tail++]=k;
+          }
+        }
+      }
+      if (soft < Math.max(4, tail*0.03)) continue;
+      for (let k=0; k<tail; k++) seen[queue[k]]=2;
+      accepted+=tail;
+    }
+    if (accepted < Math.max(12, boundary*0.1)) return null;
+    // Count the union once to bound the cached layer even for large masks.
+    let count=0;
+    for (let j=0; j<length; j++) {
+      if (seen[j] === 2 || exterior[(t+Math.floor(j/width))*w+l+j%width] <= 2) count++;
+    }
+    const indices = new Int32Array(count), opacity = new Float32Array(count);
+    const plate = new Uint8ClampedArray(3*count);
+    let offset=0;
+    for (let y=t; y<=b; y++) for (let x=l; x<=r; x++) {
+      const i=y*w+x, j=(y-t)*width+x-l, d=exterior[i];
+      if (d > 2 && seen[j] !== 2) continue;
+      let alpha = seen[j] === 2 ? strength[j] : 0;
+      // The one-pixel fringe can contain foreground color. Borrow the
+      // adjacent shadow there instead of turning the fringe into a dark line.
+      if (d === 1) {
+        let weight=0, sum=0;
+        for (let v=Math.max(t,y-2); v<=Math.min(b,y+2); v++)
+          for (let u=Math.max(l,x-2); u<=Math.min(r,x+2); u++) {
+            const k=(v-t)*width+u-l;
+            if (exterior[v*w+u] === 2) { weight++; if (seen[k] === 2) sum+=strength[k]; }
+          }
+        if (weight) alpha=sum/weight;
+      }
+      indices[offset]=i;
+      opacity[offset]=alpha;
+      for (let c=0; c<3; c++) plate[3*offset+c] = d <= 2 ? planes[c](x,y) : src[4*i+c]/(1-alpha);
+      offset++;
+    }
+    return { indices, opacity, plate, planes };
+  }
+
+  function moveShadow(s, out, dx, dy) {
+    const { w, h } = s;
+    const { indices, opacity, plate, planes } = s.shadow;
+    // Restore first so overlapping footprints cannot compound the old shadow.
+    for (let j=0; j<indices.length; j++) {
+      const p=4*indices[j];
+      for (let c=0; c<3; c++) out[p+c]=plate[3*j+c];
+    }
+    for (let j=0; j<indices.length; j++) {
+      if (!opacity[j]) continue;
+      const i=indices[j], x=i%w+dx, y=Math.floor(i/w)+dy;
+      if (x<0 || x>=w || y<0 || y>=h) continue;
+      const p=4*(y*w+x);
+      if (out[p+3] !== 255) continue;
+      const dr=out[p]-planes[0](x,y), dg=out[p+1]-planes[1](x,y), db=out[p+2]-planes[2](x,y);
+      if (Math.max(dr,dg,db)-Math.min(dr,dg,db) > 16) continue;
+      const delta = Math.max(Math.abs(dr), Math.abs(dg), Math.abs(db));
+      const transmission = 1-opacity[j]*smooth(clamp((30-delta)/16,0,1));
+      for (let c=0;c<3;c++) out[p+c]*=transmission;
+    }
+  }
+
   function render(s, opts = {}) {
     const { src, w, h, mask, background, bounds, distance } = s;
     const out = new Uint8ClampedArray(src);
@@ -141,12 +316,18 @@
         minX = Math.min(minX,nx); maxX = Math.max(maxX,nx);
         minY = Math.min(minY,ny); maxY = Math.max(maxY,ny);
       }
-      // Replace the old foreground with the prepared background.
-      const pad=opts.clean?Math.min(3,Math.floor(Math.min(w,h)/110)):0;
-      for (let yy = Math.max(0,t-pad); yy <= Math.min(h-1,bottom+pad); yy++)
-        for (let xx = Math.max(0,l-pad); xx <= Math.min(w-1,right+pad); xx++) {
-        const i = yy*w+xx;
-        if (mask[i] || s.exterior[i]<=pad) for (let c=0;c<4;c++) out[4*i+c] = background[4*i+c];
+      const transfer = mode === 'move' && opts.clean && opts.shadow && Number.isInteger(dx) && Number.isInteger(dy);
+      if (transfer && s.shadow === undefined) s.shadow = separateShadow(s);
+      if (transfer && s.shadow) {
+        moveShadow(s, out, dx, dy);
+      } else {
+        // Replace the old foreground with the prepared background.
+        const pad=opts.clean?Math.min(3,Math.floor(Math.min(w,h)/110)):0;
+        for (let yy = Math.max(0,t-pad); yy <= Math.min(h-1,bottom+pad); yy++)
+          for (let xx = Math.max(0,l-pad); xx <= Math.min(w-1,right+pad); xx++) {
+            const i = yy*w+xx;
+            if (mask[i] || s.exterior[i]<=pad) for (let c=0;c<4;c++) out[4*i+c] = background[4*i+c];
+          }
       }
       // Bilinear premultiplied foreground sampling and source-over compositing.
       for (let yy = Math.max(0,Math.floor(minY)); yy <= Math.min(h-1,Math.ceil(maxY)); yy++)
@@ -209,7 +390,7 @@
 
   function suggest(s, options = {}) {
     const { x = 0, y = 0, dx = 0, dy = 0, mode = 'auto',
-      pin = null, radius = 80, clean = false } = options;
+      pin = null, radius = 80, clean = false, shadow = false } = options;
     if (!['auto', 'move', 'rotate', 'bend'].includes(mode)) throw new RangeError('Unknown warp mode');
     const center = s.center;
     const pivot = pin || center;
@@ -241,7 +422,7 @@
     const angle = selected === 'rotate'
       ? Math.atan2(ux * dy - vy * dx, ux * (ux + dx) + vy * (vy + dy)) : 0;
     const brushRadius = selected === 'rotate' && !center ? Math.max(radius, 1.8 * Math.hypot(x - cx, y - cy)) : radius;
-    return { mode: selected, x, y, dx, dy, cx, cy, angle, pin, radius: brushRadius, clean,
+    return { mode: selected, x, y, dx, dy, cx, cy, angle, pin, radius: brushRadius, clean, shadow,
       connected: !!(clean && pin) };
   }
 

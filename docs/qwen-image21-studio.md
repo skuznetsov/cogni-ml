@@ -523,6 +523,17 @@ drags adjust the draft against the same original pixels.
   selection and off for a paint mask. The browser estimates exposed
   pixels from nearby colors. Inspect shadows, fine hair and textured
   backgrounds before applying.
+- **Move soft shadows** is on by default for automatic selections. It
+  requires **Blend nearby background** and a move. Toggle it to compare
+  the same draft before applying. On a smooth opaque surface, Studio
+  estimates the lighting around the selection, restores the exposed
+  background and moves the connected soft shadow as a separate layer
+  of attenuation. This can change pixels outside the selection at both
+  locations. The shadow stays out of the object's selection mask.
+  **No clear shadow** means Studio used the usual background fill.
+  Check the preview on textured surfaces, near other objects and when
+  changing surfaces. This estimate cannot reconstruct hidden texture
+  or predict new lighting. Rotations and bends keep their usual behavior.
 
 **Cancel** or Escape discards the draft. **Apply to history** writes one
 PNG revision and clears the paint mask. The server checks the source
@@ -537,7 +548,7 @@ on that revision. New point queries use the native SAM 3 embedding cache when av
 Run the geometry and history checks from the repository root.
 
 ```sh
-node --test web/qwen_image21_studio/drag_{warp,hover}.test.js
+node --test web/qwen_image21_studio/drag_{warp,hover,shadow}.test.js
 crystal spec -Dcpu_only spec/qwen_image21_studio_store_spec.cr spec/qwen_image21_studio_http_spec.cr
 ```
 
