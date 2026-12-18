@@ -220,6 +220,50 @@ module ML::QwenImage21::Studio
       move_history(id, expected_revision, -1)
     end
 
+    # Publish a locally computed image only against the exact head it used.
+    def commit_drag(id : String, revision : String, epoch : Int64, png : Bytes,
+                    width : Int32, height : Int32) : JSON::Any
+      validate_id!(id, "document id")
+      validate_id!(revision, "revision")
+      raise ArgumentError.new("PNG file is too large") if png.size > MAX_SNAPSHOT_BYTES
+      @mutex.synchronize do
+        ensure_idle!
+        doc = document!(id)
+        unless current_revision(doc) == revision && doc["epoch"].as_i64 == epoch
+          raise ConflictError.new("document revision conflict")
+        end
+        raise ConflictError.new("document revision epoch exhausted") if epoch == Int64::MAX
+        snapshot = doc["snapshots"][revision]
+        unless {width, height} == {snapshot["width"].as_i, snapshot["height"].as_i}
+          raise ArgumentError.new("drag dimensions must match the current image")
+        end
+        raise CapacityError.new("document snapshot limit reached") if doc["snapshots"].as_h.size >= MAX_SNAPSHOTS
+        ensure_capacity!(png.size.to_i64)
+        next_revision = new_id
+        updated = copy(doc)
+        history = updated["history"].as_a
+        cursor = updated["cursor"].as_i
+        while history.size > cursor + 1
+          history.pop
+        end
+        history << JSON::Any.new(next_revision)
+        updated.as_h["cursor"] = JSON::Any.new(history.size - 1)
+        updated.as_h["epoch"] = JSON::Any.new(epoch + 1)
+        updated["snapshots"].as_h[next_revision] = snapshot_record(next_revision, width, height, "local", "drag")
+        destination = snapshot_path(id, next_revision)
+        write_snapshot!(destination, png)
+        begin
+          persist_document!(updated)
+        rescue ex
+          File.delete(destination) if File.exists?(destination)
+          raise ex
+        end
+        @documents[id] = updated
+        @stored_bytes += png.size
+        state_unlocked(updated)
+      end
+    end
+
     def redo(id : String, expected_revision : String) : JSON::Any
       move_history(id, expected_revision, 1)
     end
@@ -517,6 +561,7 @@ module ML::QwenImage21::Studio
       JSON.parse({
         "id"        => doc["id"].as_s,
         "revision"  => revision,
+        "epoch"     => doc["epoch"].as_i64,
         "image_url" => revision ? "/api/documents/#{doc["id"].as_s}/revisions/#{revision}.png" : nil,
         "width"     => snapshot ? snapshot["width"].as_i : 0,
         "height"    => snapshot ? snapshot["height"].as_i : 0,

@@ -22,6 +22,55 @@ private def qwen_studio_finish(store : ML::QwenImage21::Studio::Store,
 end
 
 describe ML::QwenImage21::Studio::Store do
+  it "keeps a resumable checkpoint bound to its original revision across a drag" do
+    root = File.tempname("qwen-image21-studio-drag-preview")
+    store = ML::QwenImage21::Studio::Store.new(root)
+    path = File.join(root, "tmp", "preview.png")
+    png = qwen_studio_png(path, 62_u8)
+    stage = File.join(root, "tmp", "checkpoint")
+    FileUtils.mkdir_p(File.join(stage, "latents"))
+    File.write(File.join(stage, "latents", "checkpoint.f32"), "step six")
+    token = store.create_generation("qwen-image21", "preview", 4, 4, 17_i64, 12)
+    store.finish_job(token, path, 4, 4, stage).should be_true
+    preview = store.document(token.document_id)
+    preview["preview"]["can_resume"].as_bool.should be_true
+    dragged = store.commit_drag(token.document_id, preview["revision"].as_s, preview["epoch"].as_i64, png, 4, 4)
+    dragged["preview"].raw.should be_nil
+    expect_raises(ML::QwenImage21::Studio::Store::ConflictError) do
+      store.start_resume(token.document_id, dragged["revision"].as_s)
+    end
+    undone = store.undo(token.document_id, dragged["revision"].as_s)
+    undone["preview"]["can_resume"].as_bool.should be_true
+    store.start_resume(token.document_id, undone["revision"].as_s)
+  ensure
+    FileUtils.rm_rf(root) if root && File.exists?(root)
+  end
+
+  it "publishes a drag as immutable history and rejects stale epochs, dimensions and busy slots" do
+    root = File.tempname("qwen-image21-studio-drag")
+    store = ML::QwenImage21::Studio::Store.new(root)
+    original = qwen_studio_document(store)
+    id = original["id"].as_s
+    revision = original["revision"].as_s
+    epoch = original["epoch"].as_i64
+    bytes = qwen_studio_png(File.join(root, "tmp", "drag.png"), 120_u8)
+    original_bytes = File.read(store.revision_path(id, revision))
+    expect_raises(ArgumentError, "dimensions") { store.commit_drag(id, revision, epoch, bytes, 3, 4) }
+    job = store.start_edit(id, revision, "qwen-image21", "busy", 1_i64, 4, "full")
+    expect_raises(ML::QwenImage21::Studio::Store::BusyError) { store.commit_drag(id, revision, epoch, bytes, 4, 4) }
+    store.fail_job(job, "cancelled")
+    dragged = store.commit_drag(id, revision, epoch, bytes, 4, 4)
+    next_revision = dragged["revision"].as_s
+    next_revision.should_not eq(revision)
+    File.read(store.revision_path(id, next_revision)).to_slice.should eq(bytes)
+    File.read(store.revision_path(id, revision)).should eq(original_bytes)
+    store.undo(id, next_revision)["revision"].as_s.should eq(revision)
+    expect_raises(ML::QwenImage21::Studio::Store::ConflictError) { store.commit_drag(id, revision, epoch, bytes, 4, 4) }
+    store.redo(id, revision)["revision"].as_s.should eq(next_revision)
+  ensure
+    FileUtils.rm_rf(root) if root && File.exists?(root)
+  end
+
   it "preserves an unconsumed preview after a failed or interrupted resume" do
     root = File.tempname("qwen-image21-studio-resume-restart")
     store = ML::QwenImage21::Studio::Store.new(root)

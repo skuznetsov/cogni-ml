@@ -10,6 +10,8 @@
     <link rel="stylesheet" href="/qwen_image21_studio/styles.css">
     <script src="/qwen_image21_studio/mask_refinement.js" defer></script>
     <script src="/qwen_image21_studio/hair_matting.js" defer></script>
+    <script src="/qwen_image21_studio/drag_warp.js" defer></script>
+    <script src="/qwen_image21_studio/drag_tool.js" defer></script>
     <script src="/qwen_image21_studio/app.js" defer></script>
   </head>
   <body>
@@ -167,6 +169,7 @@
 
             <section class="inspector-section edit-section" id="edit-section" hidden>
               <div class="section-heading"><div><h2>Refine the image</h2></div></div>
+              <button class="button button-light button-small sam-mode-button" id="drag-open" type="button" disabled>↗ Drag a detail</button>
               <button class="button button-light button-small sam-mode-button" id="sam-mode-button" type="button" aria-pressed="false" hidden><span aria-hidden="true">✣</span> <span id="sam-mode-label">Select with SAM 3</span></button>
               <div class="sam-panel" id="sam-panel" hidden>
                 <div class="sam-panel-heading"><strong>Click to guide the selection</strong></div>
@@ -274,5 +277,44 @@
       </main>
       <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
     </div>
+    <dialog id="drag-dialog" aria-labelledby="drag-title">
+      <div class="drag-header">
+        <div><p class="eyebrow">DIRECT MANIPULATION · PREVIEW</p><h2 id="drag-title">Drag a detail</h2></div>
+        <button class="button button-light button-small" id="drag-cancel" type="button">Cancel</button>
+      </div>
+      <div class="drag-workspace">
+        <div class="drag-board">
+          <div class="drag-frame">
+            <canvas id="drag-photo" aria-label="Current revision"></canvas>
+            <canvas id="drag-overlay" aria-label="Drag an object or Shift-click to set a pivot"></canvas>
+          </div>
+        </div>
+        <div class="drag-options">
+          <p class="eyebrow">MOTION</p>
+          <div class="sam-point-tools" role="group" aria-label="Motion">
+            <button type="button" class="sam-point-button" data-drag-mode="auto">Auto</button>
+            <button type="button" class="sam-point-button" data-drag-mode="move">Move</button>
+            <button type="button" class="sam-point-button" data-drag-mode="rotate">Rotate</button>
+            <button type="button" class="sam-point-button" data-drag-mode="bend">Bend</button>
+          </div>
+          <p class="sam-copy">Pull the center to move an object or sweep its edge to turn it. Switch modes to retry the same gesture.</p>
+          <div class="sam-actions">
+            <button class="button button-light" type="button" id="drag-pin" aria-pressed="false">Set pivot</button>
+            <button class="button button-light" type="button" id="drag-reset">Reset</button>
+          </div>
+          <label class="field-label" for="drag-radius">Bend radius <output id="drag-distance"></output></label>
+          <input class="range-input" id="drag-radius" type="range" min="5" max="60" step="1" value="24">
+          <label class="sam-edge-toggle"><input type="checkbox" id="drag-sam"> Find objects with SAM 3</label>
+          <div class="sam-actions" id="drag-refine" hidden>
+            <button class="button button-light" id="drag-include" type="button" aria-pressed="false">+ Include</button>
+            <button class="button button-light" id="drag-exclude" type="button" aria-pressed="false">− Exclude</button>
+          </div>
+          <label class="sam-edge-toggle"><input type="checkbox" id="drag-clean"> Blend nearby background</label>
+          <p class="sam-copy" id="drag-help"></p>
+          <div id="drag-status" class="sam-selection-status" role="status" aria-live="polite"></div>
+          <button class="button button-primary button-wide" id="drag-apply" type="button" disabled>Apply to history</button>
+        </div>
+      </div>
+    </dialog>
   </body>
 </html>

@@ -345,3 +345,30 @@ textarea::placeholder, input::placeholder { color: #acb1a7; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
+
+/* Direct manipulation is a draft until the user applies it. */
+#drag-dialog { width: min(1120px, 96vw); max-width: 96vw; max-height: 96dvh; padding: 0; border: 0; border-radius: 16px; color: var(--ink); background: var(--paper-light); box-shadow: var(--shadow); }
+#drag-dialog::backdrop { background: rgba(15, 22, 19, .65); }
+.drag-header { display: flex; align-items: center; justify-content: space-between; padding: 16px 20px; border-bottom: 1px solid var(--line); }
+.drag-header h2 { margin: 2px 0 0; font-size: 21px; letter-spacing: -.6px; }
+.drag-workspace { display: grid; grid-template-columns: minmax(0, 1fr) 270px; }
+.drag-board { display: grid; place-items: center; padding: 18px; min-width: 0; background-color: #212824; background-image: radial-gradient(#39403b 1px, transparent 1px); background-size: 14px 14px; }
+.drag-frame { position: relative; max-width: 100%; min-width: 0; line-height: 0; }
+#drag-photo { display: block; max-width: 100%; max-height: 73dvh; height: auto; width: auto; }
+#drag-overlay { width: 100%; height: 100%; position: absolute; inset: 0; cursor: grab; touch-action: none; }
+#drag-overlay:active { cursor: grabbing; }
+.drag-options { padding: 20px; align-self: center; }
+.drag-options .field-label { margin-top: 18px; }
+.drag-options .sam-edge-toggle { margin-top: 10px; }
+#drag-status { min-height: 36px; margin: 14px 0 8px; font-weight: 600; }
+.drag-options .button[aria-pressed="true"] { background: var(--green-wash); border-color: var(--green); }
+@media (max-width: 720px) {
+  .drag-workspace { grid-template-columns: minmax(0, 1fr); }
+  .drag-board { padding: 9px; }
+  .drag-header { padding: 10px 14px; }
+  #drag-photo { max-height: 37dvh; }
+  .drag-options .field-label { margin-top: 8px; }
+  #drag-status { margin: 8px 0; min-height: 20px; }
+  .drag-options { padding: 14px; }
+  .drag-options .sam-point-tools { grid-template-columns: repeat(4, 1fr); }
+}

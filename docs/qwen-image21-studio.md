@@ -480,6 +480,46 @@ history after restarting the server. The mask and context selection stay
 in the current browser tab when switching models. Re-import the mask after
 reopening the document in a new tab.
 
+## Drag a detail
+
+Open the latest image and choose **Refine the image → Drag a detail**.
+Drag from the middle of an object to move it or sweep its edge sideways
+to rotate it. Auto uses the grip, direction and mask geometry. Switch to
+**Move**, **Rotate** or **Bend** to reinterpret the same gesture. Use
+**Set pivot** or Shift-click before pulling to anchor a joint. Additional
+drags adjust the draft against the same original pixels.
+
+- With no paint mask, SAM 3 selects the object at the first pointer
+  position. Release while it runs. A click alone previews the outline.
+  If SAM selects only a handle, choose **+ Include** and click the body
+  on the original. **− Exclude** removes unwanted areas. Studio replays
+  the gesture on each updated selection.
+- A painted or imported mask takes priority. Without a mask or SAM,
+  the brush bends a local region. Adjust **Bend radius** to set its reach.
+- A move or rotation affects the source and destination. **Blend nearby
+  background** also touches surrounding pixels, including a wider area
+  for small rotations around a fixed pivot. It defaults on for automatic
+  selection and off for a paint mask. The browser estimates exposed
+  pixels from nearby colors. Inspect shadows, fine hair and textured
+  backgrounds before applying.
+
+**Cancel** or Escape discards the draft. **Apply to history** writes one
+PNG revision and clears the paint mask. The server checks the source
+revision and history epoch, including a change followed by Undo in
+another tab. Undo and Redo restore saved PNGs. A generation checkpoint
+can resume only on its original revision, which Undo can restore.
+
+This is a local 2D pixel edit. It uses no denoising, pose model or latent
+reconstruction. A moved selection is cached in the tab for another grip
+on that revision. New SAM point queries still invoke the native helper.
+
+Run the geometry and history checks from the repository root.
+
+```sh
+node web/qwen_image21_studio/drag_warp.test.js
+crystal spec -Dcpu_only spec/qwen_image21_studio_store_spec.cr spec/qwen_image21_studio_http_spec.cr
+```
+
 ## Verify a masked edit
 
 ### Click selection boundary

@@ -100,6 +100,8 @@ module ML::QwenImage21::Studio
         json(context, @store.document(match[1]))
       elsif method == "POST" && (match = path.match(/\A\/api\/documents\/([^\/]+)\/edit\z/))
         edit_document(context, match[1])
+      elsif method == "POST" && (match = path.match(/\A\/api\/documents\/([^\/]+)\/drag\z/))
+        drag_document(context, match[1])
       elsif method == "POST" && (match = path.match(/\A\/api\/documents\/([^\/]+)\/resume\z/))
         resume_document(context, match[1])
       elsif method == "POST" && (match = path.match(/\A\/api\/documents\/([^\/]+)\/segment\z/))
@@ -117,6 +119,8 @@ module ML::QwenImage21::Studio
       when "/qwen_image21_studio/app.js"             then {"text/javascript; charset=utf-8", File.join(STATIC_ROOT, "app.js")}
       when "/qwen_image21_studio/mask_refinement.js" then {"text/javascript; charset=utf-8", File.join(STATIC_ROOT, "mask_refinement.js")}
       when "/qwen_image21_studio/hair_matting.js"    then {"text/javascript; charset=utf-8", File.join(STATIC_ROOT, "hair_matting.js")}
+      when "/qwen_image21_studio/drag_warp.js"       then {"text/javascript; charset=utf-8", File.join(STATIC_ROOT, "drag_warp.js")}
+      when "/qwen_image21_studio/drag_tool.js"       then {"text/javascript; charset=utf-8", File.join(STATIC_ROOT, "drag_tool.js")}
       when "/qwen_image21_studio/styles.css"         then {"text/css; charset=utf-8", File.join(STATIC_ROOT, "styles.css")}
       else                                                nil
       end
@@ -412,6 +416,28 @@ module ML::QwenImage21::Studio
       revision = required_string(fields, "revision")
       state = action == "undo" ? @store.undo(id, revision) : @store.redo(id, revision)
       json(context, state)
+    end
+
+    private def drag_document(context : HTTP::Server::Context, id : String) : Nil
+      require_media_type!(context, "image/png")
+      query = context.request.query_params
+      revisions = query.fetch_all("revision")
+      epochs = query.fetch_all("epoch")
+      raise ArgumentError.new("revision and epoch are required") unless revisions.size == 1 && epochs.size == 1
+      epoch = epochs[0].to_i64?
+      raise ArgumentError.new("epoch must be a nonnegative integer") unless epoch && epoch >= 0
+      png = read_bounded(context, Store::MAX_SNAPSHOT_BYTES)
+      temporary = File.join(@store.root, "tmp", "#{UUID.random}.drag.png")
+      File.write(temporary, png)
+      begin
+        image = ML::PNG.read_rgba(temporary, max_side: 4096)
+      rescue ex : IO::Error | Compress::Zlib::Error
+        raise ArgumentError.new("invalid drag PNG")
+      end
+      state = @store.commit_drag(id, revisions[0], epoch, png, image[:width], image[:height])
+      json(context, state)
+    ensure
+      File.delete(temporary) if temporary && File.exists?(temporary)
     end
 
     private def segment_document(context : HTTP::Server::Context, id : String) : Nil

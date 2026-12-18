@@ -227,6 +227,46 @@ private class QwenImage21StudioHTTPServer
 end
 
 describe ML::QwenImage21::Studio::App do
+  it "validates and publishes a PNG drag against the current revision and epoch" do
+    server = QwenImage21StudioHTTPServer.new
+    document = server.upload_segmentation_fixture
+    path = "/api/documents/#{document["id"].as_s}/drag"
+    revision = document["revision"].as_s
+    epoch = document["epoch"].as_i64
+    query = "?revision=#{revision}&epoch=#{epoch}"
+    png = File.read(File.join(server.root, "segmentation-source.png"))
+    server.request("POST", path + query, png).status_code.should eq(400)
+    server.request("POST", path, png, "image/png").status_code.should eq(400)
+    server.request("POST", path + query, "invalid PNG", "image/png").status_code.should eq(400)
+    server.request("POST", path + query, png[0, 10], "image/png").status_code.should eq(400)
+    server.request("POST", path + query + "&epoch=0", png, "image/png").status_code.should eq(400)
+    server.request("POST", path + "?revision=#{revision}&epoch=-1", png, "image/png").status_code.should eq(400)
+    server.request("POST", path + "?revision=#{revision}&epoch=#{epoch + 1}", png, "image/png").status_code.should eq(409)
+    other = File.join(server.root, "wrong-size.png")
+    ML::PNG.write(other, Array(UInt8).new(4 * 4 * 4, 1_u8), 4, 4, alpha: true)
+    server.request("POST", path + query, File.read(other), "image/png").status_code.should eq(400)
+    foreign = HTTP::Client.exec("POST", server.base + path + query,
+      HTTP::Headers{"Origin" => "http://example.com", "Content-Type" => "image/png"}, png)
+    foreign.status_code.should eq(403)
+    response = server.request("POST", path + query, png, "image/png")
+    response.status_code.should eq(200)
+    dragged = JSON.parse(response.body)
+    dragged["revision"].as_s.should_not eq(revision)
+    dragged["epoch"].as_i64.should eq(epoch + 1)
+    dragged["can_undo"].as_bool.should be_true
+    server.request("GET", dragged["image_url"].as_s).body.should eq(png)
+    server.request("POST", path + query, png, "image/png").status_code.should eq(409)
+    undone = server.request("POST", "/api/documents/#{document["id"].as_s}/undo",
+      {revision: dragged["revision"].as_s}.to_json)
+    undone.status_code.should eq(200)
+    server.request("POST", path + query, png, "image/png").status_code.should eq(409)
+    %w[drag_warp.js drag_tool.js].each do |asset|
+      server.request("GET", "/qwen_image21_studio/#{asset}").status_code.should eq(200)
+    end
+  ensure
+    server.try(&.close)
+  end
+
   it "keeps prompt enhancement optional and validates the requested image geometry" do
     server = QwenImage21StudioHTTPServer.new
     path = "/api/enhance-prompt"

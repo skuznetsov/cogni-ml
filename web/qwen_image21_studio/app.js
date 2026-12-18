@@ -619,6 +619,61 @@
     return blob;
   }
 
+  // A moved selection is useful for a second gesture. It is deliberately
+  // distinct from the paint mask and only valid on its own immutable image.
+  let dragSelection = null;
+
+  async function segmentPixels(context, points, signal) {
+    const response = await fetch(`/api/documents/${encodeURIComponent(context.documentId)}/segment`, {
+      method: "POST", cache: "no-store", credentials: "same-origin",
+      headers: { "Content-Type": "application/json", Accept: "image/png" },
+      body: JSON.stringify({ base_revision_id: context.revision, points }), signal
+    });
+    const decoded = await decodeGrayscalePng(await readSamResponseBlob(response));
+    if (decoded.width !== context.width || decoded.height !== context.height) {
+      throw new Error(`SAM 3 preview must match the source image (${context.width} × ${context.height}).`);
+    }
+    return decoded.pixels;
+  }
+
+  function openDrag() {
+    const context = segmentationContext();
+    if (!context || byId("drag-open").disabled || !sourceImage) return;
+    const { documentId, revision, width, height } = context;
+    const { epoch } = documentState;
+    const key = documentId + "/" + revision;
+    const mask = hasPaintedMask() ? maskPixels.slice() : null;
+    const cached = dragSelection?.key === key ? dragSelection.mask : null;
+    globalThis.StudioDrag.open({
+      w: width, h: height, src: readImagePixels(sourceImage, width, height), mask, cached,
+      maxPoints: MAX_SEGMENTATION_POINTS,
+      segment: segmentationAvailable ? (points, signal) => segmentPixels(context, points, signal) : null,
+      async save(blob, shifted) {
+        if (requestBusy || isRunning() || documentState?.id !== documentId ||
+            documentState.revision !== revision || documentState.epoch !== epoch) {
+          throw new Error("The document changed. Reopen the tool on the latest revision.");
+        }
+        requestBusy = true;
+        updateUi();
+        try {
+          const query = new URLSearchParams({ revision, epoch: String(epoch) });
+          const payload = await requestJson(`/api/documents/${encodeURIComponent(documentId)}/drag?${query}`, {
+            method: "POST", headers: { "Content-Type": "image/png", Accept: "application/json" }, body: blob
+          });
+          pendingInputUrl = null;
+          compareImage = null;
+          resetMask(width, height);
+          dragSelection = shifted ? { key: documentId + "/" + payload.revision, mask: shifted } : null;
+          await applyDocumentState(payload, "drag");
+          showNote("Movement saved. Undo restores the previous image.", "success");
+        } finally {
+          requestBusy = false;
+          updateUi();
+        }
+      }
+    });
+  }
+
   async function previewSamSelection() {
     const context = segmentationContext();
     const hasIncludePoint = samPoints.some((point) => point.label === 1);
@@ -634,28 +689,15 @@
     renderSamOverlay();
     updateUi();
     try {
-      const response = await fetch(`/api/documents/${encodeURIComponent(context.documentId)}/segment`, {
-        method: "POST",
-        cache: "no-store",
-        credentials: "same-origin",
-        headers: { "Content-Type": "application/json", Accept: "image/png" },
-        body: JSON.stringify({ base_revision_id: context.revision, points }),
-        signal: controller.signal
-      });
-      const blob = await readSamResponseBlob(response);
-      if (sequence !== samRequestSequence || !isCurrentSegmentationContext(context)) return;
-      const decoded = await decodeGrayscalePng(blob);
-      if (decoded.width !== context.width || decoded.height !== context.height) {
-        throw new Error(`SAM 3 preview must match the source image (${context.width} × ${context.height}).`);
-      }
+      const pixels = await segmentPixels(context, points, controller.signal);
       let selected = 0;
-      for (let index = 0; index < decoded.pixels.length; index += 1) if (decoded.pixels[index] > 0) selected += 1;
+      for (let index = 0; index < pixels.length; index += 1) if (pixels[index] > 0) selected += 1;
       if (sequence !== samRequestSequence || !isCurrentSegmentationContext(context)) return;
       if (!selected) {
         samPreviewEmpty = true;
         setSamStatus("No area was found. Add or move points, then preview again.", false);
       } else {
-        samPreviewPixels = decoded.pixels;
+        samPreviewPixels = pixels;
         setSamStatus(`Preview ready · ${selected.toLocaleString()} selected pixels. Apply it or refine the points.`, false);
       }
       renderSamOverlay();
@@ -1428,6 +1470,11 @@
     ui.fringeApply.hidden = !fringePreview;
     ui.fringeApply.disabled = !canPreviewFringe || !fringePreview;
     ui.fringeCancel.hidden = !fringePreview;
+    const viewingOldInput = currentView === "input" && compareImage;
+    byId("drag-open").disabled = !imageAvailable || !globalThis.StudioDrag || !Number.isSafeInteger(state?.epoch) ||
+      !sourceImage || sourceImage.src !== imageUrlFromState(state) || requestBusy || running || samMode ||
+      Boolean(fringePreview) || Boolean(viewingOldInput) || ui.maskOverlay.dataset.drawing === "true";
+    byId("drag-open").title = viewingOldInput ? "Switch to Result to move the current image." : "Move, rotate or bend the current image";
     ui.samModeButton.hidden = !segmentationAvailable;
     ui.samModeButton.disabled = !imageAvailable || !segmentationContext() || requestBusy || running;
     ui.samModeButton.classList.toggle("is-active", samMode);
@@ -1616,6 +1663,7 @@
   }
 
   async function handleImageFile(file) {
+    if (byId("drag-dialog").open || requestBusy || isRunning()) return;
     if (!file) return;
     if (!/\.png$/i.test(file.name) && file.type !== "image/png") {
       showToast("Choose a PNG image.", "error");
@@ -2180,6 +2228,7 @@
   }
 
   function onKeyDown(event) {
+    if (byId("drag-dialog").open) return;
     const typing = isTextEntry(event.target);
     if ((event.metaKey || event.ctrlKey) && !event.altKey && !typing && event.key.toLowerCase() === "z") {
       event.preventDefault();
@@ -2203,6 +2252,7 @@
   }
 
   function bindEvents() {
+    byId("drag-open").addEventListener("click", openDrag);
     ui.newImage.addEventListener("click", startNewImage);
     byId("empty-create-button").addEventListener("click", () => ui.generationPrompt.focus());
     byId("empty-upload-button").addEventListener("click", () => ui.imageFile.click());
