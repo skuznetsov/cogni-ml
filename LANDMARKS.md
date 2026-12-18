@@ -6,6 +6,16 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Qwen Image Q5_K MM128 component costs, 2026-12-17]
+
+On M2 Max, changing the number of MMA updates by ±50% moved projection
+time by roughly ±35% on six frozen gate/up inputs. These diagnostic
+outputs differ by design. Keep the input-first K32 schedule and middle
+SIMD barrier. The [component replay](docs/metal-kernel-audit-m2-max.md#qwen-image-q5_k-mm128-component-replay-on-december-17)
+matched all 864 exact outputs. Delaying FP32 widening until SwiGLU halved
+the intermediate to 192 MiB and saved 0.10% across two short runs. Verify
+resident lifetime, peak and trajectory parity before any serving change.
+
 ### [Qwen Image Q5_K staging replay, 2026-12-17]
 
 Keep the stock input-first MM128 gate/up path on M2 Max. The

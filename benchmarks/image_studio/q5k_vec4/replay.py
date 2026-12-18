@@ -46,7 +46,12 @@ def shaders(out, loaders):
 
 def build(out, loaders):
     shaders(out, loaders)
-    shutil.copyfile(HERE / "probe.cr", out / "probe.cr")
+    compile_probe(out, HERE / "probe.cr")
+
+
+def compile_probe(out, probe):
+    shutil.copyfile(probe, out / "probe.cr")
+    shutil.copyfile(HERE / "common.cr", out / "common.cr")
     env = os.environ.copy()
     paths = subprocess.check_output(["crystal", "env", "CRYSTAL_PATH"], text=True).strip()
     env["CRYSTAL_PATH"] = str(ROOT) + os.pathsep + paths
@@ -110,15 +115,20 @@ def summarize(log):
                 compared=completed[0], layers=layers)
 
 
-def measure(out, weights, fixture, index):
-    case = out / f"case-{index:02}"
-    case.mkdir()
+def safe_env():
     env = {k: os.environ[k] for k in ("PATH", "TMPDIR", "LANG", "HOME", "USER", "LOGNAME")
            if k in os.environ}
     options = json.loads((HERE.parent / "baseline-env.json").read_text())
     env.update({k: v for k, v in options.items() if k.startswith(("COGNI_RUN_SAFE_", "RUN_SAFE_"))
                 or k in ("OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")})
     env["COGNI_METAL_PIPELINE_PROFILE"] = "1"
+    return env
+
+
+def measure(out, weights, fixture, index):
+    case = out / f"case-{index:02}"
+    case.mkdir()
+    env = safe_env()
     log = case / "measure.log"
     with log.open("x") as stream:
         subprocess.run([ROOT / "scripts/run_safe.sh", out / "probe", "240", "22000",

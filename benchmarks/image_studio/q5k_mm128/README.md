@@ -1,0 +1,82 @@
+# Qwen Image Q5_K MM128 component replay
+
+This M2 Max benchmark changes one part of the input-first gate/up projection
+at a time. The [saved Q5_K fixtures](../q5k_vec4/README.md#running-the-replay)
+use 4,096 image rows, K = 4,096 and 24,576 outputs. The shared driver loads
+the GGUF weights and checks the input and reference hashes. Each threadgroup
+has 256 threads and 24 KiB of shared memory. Weight decoding stays local.
+The runner pins the production shader hash. No variant is selectable in Studio.
+
+Set `PANEL` to the capture directory and `QWEN_IMAGE21_GGUF` to the matching
+checkpoint. Run the panels serially from the repository root, using a
+new directory per invocation.
+
+```sh
+make build/bridge.o
+runner=benchmarks/image_studio/q5k_mm128/run.py
+out=$(mktemp -d "$HOME/q5k-mm128-XXXXXX")
+python3 -B "$runner" --panel components "$QWEN_IMAGE21_GGUF" "$out/components" \
+  "$PANEL/scene-12/fixture" "$PANEL/type-07/fixture"
+python3 -B "$runner" --panel schedule "$QWEN_IMAGE21_GGUF" "$out/timing" \
+  "$PANEL/type-07/fixture" "$PANEL/scene-12/fixture"
+python3 -B "$runner" --panel handoff --rounds 4 "$QWEN_IMAGE21_GGUF" "$out/handoff" \
+  "$PANEL/type-07/fixture" "$PANEL/scene-12/fixture"
+```
+
+The original capture directory is `generation-quality/qwen-q5k-vec4-CgxEiw`.
+Fixtures, generated shaders, binaries and logs stay outside Git.
+
+## What each comparison measures
+
+The first four named diagnostics intentionally change the output. They measure how
+sensitive the full projection is to an intervention. They cannot give
+additive latency shares. Occupancy, overlap, memory traffic and register
+lifetimes can all change.
+
+| Probe | Intervention |
+|---|---|
+| `mma_half`, `mma_extra` | Skip or repeat updates to alternating 8×8 fragments, yielding 8 or 24 MMA updates per K8 instead of 16. Every operand fragment still feeds retained outputs. |
+| `raw_bytes` | Use a scaled difference of the same two byte streams. Drop metadata, bit extraction and affine decoding. Preserve panel writes and MMA. |
+| `reuse_two` | Fill the first two weight panels, then reuse them for the remaining 126 K32 positions. Keep all activation loads, barriers and MMA. |
+| `control` | Run the same stock pipeline in both slots to estimate local variation. |
+| `no_first`, `no_middle`, `no_last`, `no_simd` | Remove individual or all SIMD-only scheduling barriers before weight loads, between loads or before the MMA. |
+| `extra_tg` | Add one threadgroup barrier per K32 before filling the alternate buffer. This tests the marginal cost of more synchronization. |
+| `interleave`, `bits` | Alternate lower and upper accumulators, or reconstruct the five-bit code before scaling. |
+| `early_x`, `early_w`, `early_both` | Fill the alternate activation, weight or both panels before the current MMA loop. Keep the cursor updates and cross-group fences in place. |
+| `by_weight`, `middle_only` | Visit independent accumulators by weight fragment, or retain only the middle SIMD barrier. |
+
+## Gate/up to SwiGLU
+
+The optional handoff panel measures the two dispatches together. The stock
+projection already writes `float(half(value))`. The candidate stores that
+same half, then converts it back to FP32 at the SwiGLU load. This changes
+the intermediate from 384 to 192 MiB. The consumer keeps the stock FP32
+expression. Both pipeline pairs run in one serial encoder per sample.
+For validation only, a separate command widens the candidate buffer back
+to FP32. Each sample checks the complete projection against the saved file
+and the 192 MiB activation against the warmed stock chain. Both intermediate
+buffers are allocated in the probe, so the size difference is no measure
+of process peak memory.
+
+## Checks and interpretation
+
+Every layer warms stock and each variant. The default two rounds give one
+ABBA and one BAAB group per variant and layer. Use `--rounds 4` to repeat
+both orders. The driver rotates variant order by layer and reverses it
+on scene. A and B alternate within the same process. The elapsed GPU
+timestamps cover one projection or the handoff pair. Common activation
+conversion, validation and warm-ups are excluded.
+
+The probe poisons all 384 MiB of output before every dispatch. Exact paths
+must match the reference byte for byte. Each diagnostic must differ, stay
+finite and nonzero, and match its own warm-up on every repeat. The two MMA
+diagnostics also check every retained 8×8 fragment against stock and verify
+the skipped or repeated region. Diagnostic outputs never count toward
+stock parity.
+
+Each case stores `measure.log` and `summary.json` with matched group times.
+The top-level summary compares the two arithmetic means across balanced
+groups. Positive deltas mean longer GPU times. Median paired changes and
+A/A variation help distinguish drift from large effects. Check the
+[measured results](../../../docs/metal-kernel-audit-m2-max.md#qwen-image-q5_k-mm128-component-replay-on-december-17)
+before drawing conclusions about this shape.

@@ -1,5 +1,63 @@
 # Metal kernel audit on M2 Max
 
+## Qwen Image Q5_K MM128 component replay on December 17
+
+The [component probe](../benchmarks/image_studio/q5k_mm128/README.md)
+used the input-first MM128 shader from `685a5b88` on M2 Max. It replayed
+Q4 checkpoint gate/up inputs from type step 7 and scene step 12 at
+1024×1024, layers 0, 15 and 31. Each comparison covers 12 balanced
+ABBA/BAAB groups. Times are means of GPU milliseconds per projection.
+Positive deltas mean longer execution.
+
+| Intervention | Stock ms | Test ms | Change | Faster groups |
+|---|---:|---:|---:|---:|
+| Diagnostic, 8 MMA updates per K8 instead of 16 | 82.913 | 53.877 | −35.02% | 12/12 |
+| Diagnostic, 24 MMA updates per K8 | 84.612 | 113.187 | +33.77% | 0/12 |
+| Diagnostic, simplified decode using both byte streams | 82.966 | 80.286 | −3.23% | 11/12 |
+| Diagnostic, reuse two weight panels throughout K | 84.548 | 73.884 | −12.61% | 12/12 |
+| Omit first SIMD barrier | 82.940 | 82.919 | −0.03% | 7/12 |
+| Omit middle SIMD barrier | 82.982 | 85.911 | +3.53% | 0/12 |
+| Omit last SIMD barrier | 82.903 | 82.824 | −0.09% | 9/12 |
+| Omit all three SIMD barriers | 83.026 | 85.990 | +3.57% | 0/12 |
+| Add one threadgroup barrier per K32 | 82.975 | 91.696 | +10.51% | 0/12 |
+| Interleave lower and upper MMA updates | 82.931 | 83.722 | +0.95% | 0/12 |
+| Reconstruct five-bit code before scaling | 82.890 | 83.158 | +0.32% | 1/12 |
+| Stage activations early | 85.602 | 88.664 | +3.58% | 0/12 |
+| Stage weights early | 85.469 | 86.470 | +1.17% | 0/12 |
+| Stage both panels early | 85.446 | 88.452 | +3.52% | 0/12 |
+| Visit accumulators by weight fragment | 84.431 | 84.561 | +0.15% | 7/12 |
+| Keep only the middle SIMD barrier | 84.041 | 83.983 | −0.07% | 7/12 |
+
+The four diagnostic variants intentionally change results. The two MMA
+tests preserve every other 8×8 output fragment. The raw-byte test also
+removes metadata reads. The panel reuse test skips almost all weight
+reads, decode and staging. Their effects overlap and cannot establish
+an additive breakdown or an achievable time reduction. The extra fence
+measures the cost of additional synchronization. The shared panels and
+output scratch retain their required cross-group barriers.
+
+All 864 exact outputs matched the six saved FP32 references. Another
+120 diagnostic outputs passed their separate checks. The two panels
+had median absolute A/A changes of 0.20% and 0.25%. Keep the current
+K32 schedule. No exact change inside the projection showed an improvement
+beyond that variation.
+
+The separate gate/up plus SwiGLU trial kept the existing FP16 rounding
+and delayed widening to FP32 until the consumer load. The intermediate
+occupied 192 MiB instead of 384 MiB. The forward and swapped-label runs
+took 0.12% and 0.08% less time. Across both runs the pair fell from
+84.482 to 84.401 ms, winning 44 of 48 groups. The A/A median absolute
+change was 0.049%. All 420 chains matched both the saved projection
+and the warmed stock activation, including 108 half-buffer chains.
+This is a memory candidate. The benchmark allocated both buffers and
+cannot establish a worker peak or frame-time reduction.
+
+Local evidence in `generation-quality/qwen-q5k-mm128-i5FlY4/` includes
+`REPORT.md`, `groups.csv`, `handoff_both.csv`, `reverse.py` and source
+hashes. The parser rejected two exploratory panels after detecting an
+in-place reversal of the arm list. Both were rerun with a nonmutating
+reversal. Recheck after compiler, schedule, shape, rounding or device changes.
+
 ## Qwen Image Q5_K four-channel replay on December 17
 
 The [Q5_K replay](../benchmarks/image_studio/q5k_vec4/README.md) used
