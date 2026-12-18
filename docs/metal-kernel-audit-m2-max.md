@@ -1,5 +1,47 @@
 # Metal kernel audit on M2 Max
 
+## Qwen Image reverse Q5_K crossover and cold peaks on December 18
+
+The same release binaries and test selector as the December 17 crossover
+ran on M2 Max at `2db3f185` (documentation only since `a026016d`).
+A is 32×32 and B is 64×16 for cached Q5_K gate/up. After type B and A
+warmups, one resident Studio session reversed every original pair.
+Both paths used the Q4 GGUF, Q8 Vec4, 1024×1024 and 12 Euler steps.
+
+| Prompt (seed) | Order | Wall A → B (s) | Denoise A → B (s) | Active MHz A → B |
+|---|---|---:|---:|---:|
+| type (1729) | BA | 287.290 → 290.818 | 268.912 → 272.325 | 1188.2 → 1166.1 |
+| layout (2917) | AB | 287.385 → 287.650 | 269.011 → 269.454 | 1184.2 → 1175.5 |
+| materials (4231) | BA | 286.190 → 284.270 | 267.712 → 265.726 | 1193.0 → 1194.3 |
+| scene (6043) | AB | 288.276 → 287.624 | 269.726 → 268.886 | 1185.5 → 1180.8 |
+
+Warm mean wall was 287.285 → 287.590 s (+0.11%). All four pairs met
+the prior 3% active frequency and 1 °C PMU die bounds. Warm physical
+peaks were 17.187 → 17.226 GiB. Across both orders B used 2.50% less
+wall time at 1.63% higher mean clocks. Across the six of eight pairs
+within bounds B saved 1.744 s per frame (0.59%). Summed GPU seconds ×
+active MHz changed by −0.88% on steps 2–12 and +0.03% on step 1 across
+both orders. This clock sensitivity check supports a small cached
+benefit. Full-request gains varied by order. Keep 32×32 as default.
+
+Four fresh process groups ran type in BA then AB order. The fourth
+cold start doubled as the first warmup. OS caches were untouched.
+Peak physical footprint across Studio and its two workers reached
+27.3514, 27.1662, 27.3895 and 27.3267 GiB in order.
+The B minus A difference was +189.6 then −64.2 MiB. All peaks fell
+31.7–33.6 s after the final latent write. At 15 ms median spacing each
+sampled generation peak was within 1.9 MiB of its OS high-water mark.
+Tracked Metal buffers peaked at
+28,257,170,000 bytes every time. The earlier 0.46 GiB rise did not recur.
+
+All 13 jobs matched frozen `q-A1` and the prior crossover byte for byte,
+including 156 step latents, conditioning, final latents and both PNGs.
+Every job selected the intended Q5_K pipeline 352 times without fallback.
+Local evidence in `generation-quality/qwen-q5-reverse-cold-SG4MAd/`
+includes `REPORT.md`, `frames.csv`, `steps.csv`, `warm-both.csv`,
+`cold-pairs.csv` and `verify/audit.json`. Recheck after changes to
+the driver, worker, shader, checkpoint or geometry.
+
 ## Qwen Image warm Q5_K crossover on December 17
 
 At `a026016d` a benchmark-only selector set the existing Q5_K flag
@@ -35,7 +77,7 @@ bundles and both PNGs per pair, also against frozen `q-A1`.
 Local evidence in `generation-quality/qwen-warm-q5-crossover-DYQvjK/`
 includes `PLAN.md`, `selector.diff`, `REPORT.md`, `frames.csv`, `steps.csv`
 and `verify/audit.json`. Repeat after worker, shader, driver, shape or
-checkpoint changes. Reverse the order for each prompt on a repeat.
+checkpoint changes. The December 18 run above reversed every pair.
 
 ## Qwen Image resident Q5_K C64T16 on December 17
 

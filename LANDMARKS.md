@@ -13,13 +13,14 @@ Keep `QWEN_IMAGE21_MM128_Q5_C64T16=1` opt-in for single text-only
 confirmed 352 selections per frame, 48/48 step latents and all final
 latents and PNGs byte-exact. Matched gate/up took 5.14% less GPU time.
 Warm wall fell 1.72% in one ordered pair, with drift on unchanged step 1.
-Three-process peak rose 0.46 GiB despite identical Metal buffer peaks.
-The [warm crossover](docs/metal-kernel-audit-m2-max.md#qwen-image-warm-q5_k-crossover-on-december-17)
-matched 48/48 step latents and all PNGs. The 64×16 runs took less time
-in all four pairs (−4.86% overall) at higher clocks. Both close-clock
-pairs ran 32×32 first (−1.88%). Warm peaks were 17.543 → 17.531 GiB. Reverse
-each prompt's order and recheck cold peaks before promotion. Revalidate
-after driver, shader, worker or geometry changes.
+The [reverse crossover and cold starts](docs/metal-kernel-audit-m2-max.md#qwen-image-reverse-q5_k-crossover-and-cold-peaks-on-december-18)
+matched 156/156 step latents and all PNGs. Wall time changed by −4.86%
+in the first crossover and +0.11% in reverse. The six pairs within
+clock and temperature bounds averaged −0.59%. Cold physical peaks for
+64×16 relative to 32×32 differed by +189.6 and −64.2 MiB. Metal buffer
+peaks were identical across all four cold starts. The prior
+0.46 GiB increase did not repeat. Keep 32×32 as default. Revalidate
+after driver, shader, worker, checkpoint or geometry changes.
 
 ### [Qwen Image Q5_K MM128 component costs, 2026-12-17]
 
