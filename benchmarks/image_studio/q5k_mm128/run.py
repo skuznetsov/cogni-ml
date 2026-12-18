@@ -12,6 +12,7 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+from q5k_mm128 import geometry
 from q5k_vec4 import replay
 
 DIAGNOSTICS = ("mma_half", "mma_extra", "raw_bytes", "reuse_two")
@@ -19,7 +20,8 @@ REMOVE = {"no_first": {0}, "no_middle": {1}, "no_last": {2}, "no_simd": {0, 1, 2
 ARMS = ("control", *DIAGNOSTICS, *REMOVE, "extra_tg", "interleave", "bits")
 FOLLOWUP = ("control", "early_x", "early_w", "early_both", "by_weight", "middle_only")
 HANDOFF = ("control", "half_output")
-PANELS = {"components": ARMS, "schedule": FOLLOWUP, "handoff": HANDOFF}
+PANELS = {"components": ARMS, "schedule": FOLLOWUP, "handoff": HANDOFF,
+          "geometry": ("control", *geometry.LAYOUTS)}
 SWIGLU_SHA = "3c4d0bfe41199ddec9a3c28306be507d1519fa2a5381ae1fb67c6cdecf73ae88"
 SIMD = "            simdgroup_barrier(mem_flags::mem_none);\n"
 GROUP = "threadgroup_barrier(mem_flags::mem_threadgroup);"
@@ -37,7 +39,9 @@ def variant(src, name):
     start = src.index("kernel void MM_F32OUT_Q5_KERNEL(")
     end = src.index("kernel void MM_F32OUT_Q6_KERNEL(", start)
     prefix, q5 = src[:start], src[start:end]
-    if name == "half_output":
+    if name in geometry.LAYOUTS:
+        q5 = geometry.reshape(q5, name)
+    elif name == "half_output":
         q5 = once(q5, "device       float*   output", "device       half*    output")
         store = "float(half(temp[j * MM_NR0 + i]))"
         if q5.count(store) != 2:

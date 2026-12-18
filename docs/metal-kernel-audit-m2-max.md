@@ -1,5 +1,41 @@
 # Metal kernel audit on M2 Max
 
+## Qwen Image Q5_K MM128 accumulator geometry on December 17
+
+The [geometry replay](../benchmarks/image_studio/q5k_mm128/README.md#accumulator-geometry)
+used the M2 Max input-first kernel at `c7707b90`. The Q4 checkpoint
+provided Q5_K gate/up weights. The six saved inputs cover layers 0, 15
+and 31 on type step 7 and scene step 12 at 1024×1024. Shapes below
+count channels × tokens per SIMD group across both 64-token waves.
+Each comparison uses its own matched stock 32×32 timings.
+
+| Assignment | Operand fragments per K8 | Stock ms | Test ms | Time change | Faster groups |
+|---|---:|---:|---:|---:|---:|
+| 64×16 | 8 + 2 | 83.006 | 79.303 | −4.46% | 24/24 |
+| 16×64 | 2 + 8 | 83.028 | 81.695 | −1.61% | 24/24 |
+| 8×128 | 1 + 16 | 82.835 | 87.987 | +6.22% | 0/12 |
+| 32×32, token index varies first | 4 + 4 | 82.892 | 82.949 | +0.07% | 1/12 |
+| 32×32, striped channels | 4 + 4 | 82.799 | 82.864 | +0.08% | 7/12 |
+| 32×32, striped tokens | 4 + 4 | 82.898 | 83.670 | +0.93% | 0/12 |
+| 32×32, stock A/A | 4 + 4 | 83.147 | 83.181 | +0.04% | 13/24 |
+
+Each arm ran ABBA and BAAB on every input. A second pass retested the
+two fastest variants and A/A with scene first and the stock slot swapped.
+The 64×16 projection took 4.48% less GPU time initially and 4.44% less
+on confirmation. The median absolute A/A change was 0.22% combined.
+The winner loads eight weight fragments and two activation fragments.
+It uses the same 16 MMA updates per K8 as stock. The tests cannot
+separate register allocation, scheduling and shared-memory effects.
+
+All 552 projections matched the 384 MiB FP32 references byte for byte,
+including 240 candidate dispatches and 312 stock dispatches. A separate
+fault injection shifted the upper wave's weight operand. The checker
+rejected byte 6,291,457 in row 64. Local `generation-quality/qwen-q5k-geometry-X0H7Ku/`
+contains the group CSV, raw logs, swapped-slot driver and audit.
+Advance 64×16 to a guarded resident test. The replay covers full tiles
+only. Recheck after changes to the GPU, compiler, staging or shape and
+verify the full trajectory, PNG and worker peak before changing defaults.
+
 ## Qwen Image Q5_K MM128 component replay on December 17
 
 The [component probe](../benchmarks/image_studio/q5k_mm128/README.md)

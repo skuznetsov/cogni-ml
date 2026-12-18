@@ -19,6 +19,8 @@ python3 -B "$runner" --panel components "$QWEN_IMAGE21_GGUF" "$out/components" \
   "$PANEL/scene-12/fixture" "$PANEL/type-07/fixture"
 python3 -B "$runner" --panel schedule "$QWEN_IMAGE21_GGUF" "$out/timing" \
   "$PANEL/type-07/fixture" "$PANEL/scene-12/fixture"
+python3 -B "$runner" --panel geometry "$QWEN_IMAGE21_GGUF" "$out/geometry" \
+  "$PANEL/type-07/fixture" "$PANEL/scene-12/fixture"
 python3 -B "$runner" --panel handoff --rounds 4 "$QWEN_IMAGE21_GGUF" "$out/handoff" \
   "$PANEL/type-07/fixture" "$PANEL/scene-12/fixture"
 ```
@@ -44,6 +46,30 @@ lifetimes can all change.
 | `interleave`, `bits` | Alternate lower and upper accumulators, or reconstruct the five-bit code before scaling. |
 | `early_x`, `early_w`, `early_both` | Fill the alternate activation, weight or both panels before the current MMA loop. Keep the cursor updates and cross-group fences in place. |
 | `by_weight`, `middle_only` | Visit independent accumulators by weight fragment, or retain only the middle SIMD barrier. |
+
+## Accumulator geometry
+
+The geometry panel keeps eight SIMD groups, the 64-channel × 128-token
+threadgroup tile and both 64-token store waves. Each SIMD group holds
+16 independent FP32 8×8 accumulators. It updates each one in the same
+128 ascending K32 panels and four ascending K8 slices per panel.
+The local Q5_K decoder, input staging, fences and final rounding stay
+in their stock positions.
+
+Names give channels × total tokens per SIMD group. For example, `c64_t16`
+assigns all 64 channels and eight tokens in each wave to a group.
+Group `s` handles rows `8*s..8*s+7` and `64+8*s..64+8*s+7`. The
+`c16_t64` and `c8_t128` variants trade channels for tokens. The other
+three arms retain the stock 32×32 shape. `token_first` changes the
+group numbering, while `stripe_c` and `stripe_t` alternate ownership
+of channel or token fragments across groups.
+
+[geometry.py](geometry.py) enumerates the 64 scratch fragments in one
+wave before compilation. It rejects gaps or overlapping writers. The
+second wave uses the same scratch coordinates after the stock fence,
+with a fixed offset of eight token fragments in the activation panel.
+All arms must pass the full saved-output comparison. See the
+[paired measurements](../../../docs/metal-kernel-audit-m2-max.md#qwen-image-q5_k-mm128-accumulator-geometry-on-december-17).
 
 ## Gate/up to SwiGLU
 

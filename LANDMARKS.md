@@ -6,6 +6,15 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Qwen Image Q5_K MM128 geometry, 2026-12-17]
+
+Test 64 channels × 16 tokens per SIMD group next in the resident worker.
+The [M2 Max replay](docs/metal-kernel-audit-m2-max.md#qwen-image-q5_k-mm128-accumulator-geometry-on-december-17)
+reduced mean gate/up GPU time by 4.46% across 24 matched groups, winning
+all 24 with the stock K32 order. All 60 winner outputs matched the six
+saved tensors. The serving path remains unchanged. Recheck selection,
+step latents, PNG, time and peak before promotion.
+
 ### [Qwen Image Q5_K MM128 component costs, 2026-12-17]
 
 On M2 Max, changing the number of MMA updates by ±50% moved projection
