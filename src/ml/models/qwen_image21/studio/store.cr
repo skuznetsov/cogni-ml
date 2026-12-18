@@ -163,6 +163,18 @@ module ML::QwenImage21::Studio
       end
     end
 
+    # Prompt proposals share the GPU slot without creating an image or revision.
+    def with_prompt_preview(&)
+      lease = new_id
+      @mutex.synchronize do
+        ensure_idle!
+        @active_job_id = lease
+      end
+      yield
+    ensure
+      @mutex.synchronize { @active_job_id = nil if lease && @active_job_id == lease }
+    end
+
     def revision_path(id : String, revision : String) : String
       validate_id!(id, "document id")
       validate_id!(revision, "revision")

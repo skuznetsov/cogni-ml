@@ -82,6 +82,17 @@
   const contextPreviewRecords = { generation: null, edit: null };
   const contextPreviewMessages = { generation: "", edit: "" };
   const contextPreviewMessageKeys = { generation: null, edit: null };
+  const enhancerUi = {
+    button: byId("enhance-prompt-button"), restore: byId("restore-prompt-button"),
+    status: byId("enhancer-status"), panel: byId("enhancer-draft"), draft: byId("enhanced-prompt"),
+    use: byId("use-prompt-button"), discard: byId("discard-prompt-button")
+  };
+  let enhancerPending = null;
+  let enhancerDraft = null;
+  let enhancerRestore = null;
+  let enhancerMessage = "";
+  let enhancerError = false;
+  let enhancerEpoch = 0;
 
   const safeStorage = {
     get(key) { try { return localStorage.getItem(key); } catch (_) { return null; } },
@@ -1051,6 +1062,119 @@
     };
   }
 
+  function enhancerKey() {
+    return JSON.stringify([
+      enhancerEpoch, documentState?.id ?? null, documentState?.revision ?? null,
+      selectedModelId, ui.generationPrompt.value, ui.generationWidth.value,
+      ui.generationHeight.value, ui.generationSize.value
+    ]);
+  }
+
+  function draftPrompt() {
+    const text = enhancerUi.draft.value.trim();
+    if (!enhancerDraft?.caption) return text;
+    try {
+      const caption = JSON.parse(text);
+      if (!caption?.high_level_description || !Array.isArray(caption.compositional_deconstruction?.elements)) return null;
+      return JSON.stringify(caption);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function refreshEnhancer() {
+    const key = enhancerKey();
+    const available = statusPayload?.prompt_enhancer?.available === true;
+    const model = selectedModel();
+    if (enhancerPending && enhancerPending.key !== key) enhancerPending.stale = true;
+    if (enhancerDraft && enhancerDraft.key !== key) enhancerDraft.stale = true;
+    if (enhancerRestore && (enhancerRestore.epoch !== enhancerEpoch ||
+        enhancerRestore.documentId !== (documentState?.id ?? null))) enhancerRestore = null;
+    enhancerUi.button.disabled = !available || !model || model.available === false || !model.can_generate ||
+      !ui.generationPrompt.value.trim() || requestBusy || isRunning() || Boolean(enhancerPending || enhancerDraft || contextPreviewPending);
+    enhancerUi.panel.hidden = !enhancerDraft;
+    const draft = draftPrompt();
+    enhancerUi.use.disabled = !enhancerDraft || enhancerDraft.stale || !draft || requestBusy || isRunning();
+    enhancerUi.restore.hidden = !enhancerRestore;
+    enhancerUi.restore.disabled = Boolean(enhancerDraft || enhancerPending || requestBusy || isRunning());
+    const message = enhancerPending ? "Enhancing locally… You can keep editing." :
+      enhancerDraft?.stale ? "Inputs changed. Discard this suggestion and enhance again." :
+      draft === null ? "Check the caption JSON, including the scene description and elements." :
+      !available ? "Local enhancement unavailable." : enhancerMessage;
+    enhancerUi.status.textContent = message;
+    enhancerUi.status.classList.toggle("is-error", (enhancerError || draft === null) && !enhancerPending && available);
+    enhancerUi.status.hidden = !message;
+  }
+
+  async function enhancePrompt() {
+    const model = selectedModel();
+    const input = generationContextInput(model);
+    if (enhancerUi.button.disabled || !input || !model || requestBusy || isRunning()) return;
+    const pending = { key: enhancerKey(), stale: false };
+    enhancerPending = pending;
+    enhancerMessage = "";
+    enhancerError = false;
+    // Keep other local model operations disabled until the request settles.
+    requestBusy = true;
+    updateUi();
+    try {
+      const result = await requestJson("/api/enhance-prompt", jsonOptions("POST", { model: model.id, ...input }));
+      if (pending.stale || pending.key !== enhancerKey()) {
+        enhancerMessage = "Inputs changed. Enhance again for a new suggestion.";
+      } else {
+        if (typeof result.prompt !== "string" || !result.prompt.trim()) throw new Error("The enhancer returned an empty prompt.");
+        const caption = model.id === "ideogram46";
+        enhancerUi.draft.value = caption ? JSON.stringify(JSON.parse(result.prompt), null, 2) : result.prompt;
+        enhancerUi.draft.rows = caption ? 15 : 8;
+        enhancerDraft = { key: pending.key, stale: false, caption };
+        const elapsed = typeof result.elapsed_ms === "number" && Number.isFinite(result.elapsed_ms)
+          ? ` (${(result.elapsed_ms / 1000).toFixed(1)} s)` : "";
+        enhancerMessage = `Review and edit the suggestion before using it${elapsed}.`;
+      }
+    } catch (error) {
+      enhancerMessage = `Enhancement failed: ${escapeError(error)}`;
+      enhancerError = true;
+    } finally {
+      enhancerPending = null;
+      requestBusy = false;
+      updateUi();
+    }
+  }
+
+  function useEnhancedPrompt() {
+    const draft = draftPrompt();
+    if (!enhancerDraft || enhancerDraft.stale || enhancerDraft.key !== enhancerKey() ||
+        !draft || requestBusy || isRunning()) return;
+    if (!enhancerRestore) enhancerRestore = {
+      original: ui.generationPrompt.value, epoch: enhancerEpoch, documentId: documentState?.id ?? null
+    };
+    ui.generationPrompt.value = draft;
+    enhancerDraft = null;
+    enhancerUi.draft.value = "";
+    enhancerMessage = "Suggestion applied. Restore the original at any time.";
+    enhancerError = false;
+    updateUi();
+    ui.generationPrompt.focus();
+  }
+
+  function restoreOriginalPrompt() {
+    if (!enhancerRestore || enhancerDraft || enhancerPending || requestBusy || isRunning()) return;
+    const current = ui.generationPrompt.value;
+    ui.generationPrompt.value = enhancerRestore.original;
+    enhancerRestore = null;
+    // Keep any edits made after applying available for recovery.
+    if (current !== ui.generationPrompt.value) {
+      enhancerDraft = { key: enhancerKey(), stale: false };
+      enhancerUi.draft.value = current;
+      enhancerMessage = "Original restored. The previous prompt is available below.";
+    } else {
+      enhancerMessage = "Original restored.";
+    }
+    enhancerError = false;
+    updateUi();
+    ui.generationPrompt.focus();
+  }
+
   function editContextInput(model, maskReady = hasPaintedMask()) {
     const state = documentState;
     const prompt = ui.editPrompt.value.trim();
@@ -1236,6 +1360,7 @@
     const editPromptReady = ui.editPrompt.value.trim().length > 0;
     const maskReady = hasPaintedMask();
     const contextKeys = refreshContextPreviewState(model, maskReady);
+    refreshEnhancer();
 
     ui.emptyStage.hidden = imageAvailable || running;
     ui.imageStage.hidden = !imageAvailable;
@@ -2019,6 +2144,12 @@
   }
 
   function startNewImage() {
+    enhancerEpoch += 1;
+    enhancerDraft = null;
+    enhancerRestore = null;
+    enhancerMessage = "";
+    enhancerError = false;
+    enhancerUi.draft.value = "";
     if (pollTimer) window.clearTimeout(pollTimer);
     pollTimer = null;
     safeStorage.remove(DOCUMENT_KEY);
@@ -2119,6 +2250,17 @@
     byId("random-seed-button").addEventListener("click", () => { ui.generationSeed.value = String(Math.floor(Math.random() * 2147483647)); });
     ui.generationSteps.addEventListener("input", () => { ui.generationStepsValue.value = ui.generationSteps.value; });
     ui.generationPrompt.addEventListener("input", updateUi);
+    enhancerUi.button.addEventListener("click", () => void enhancePrompt());
+    enhancerUi.use.addEventListener("click", useEnhancedPrompt);
+    enhancerUi.restore.addEventListener("click", restoreOriginalPrompt);
+    enhancerUi.draft.addEventListener("input", updateUi);
+    enhancerUi.discard.addEventListener("click", () => {
+      enhancerDraft = null;
+      enhancerUi.draft.value = "";
+      enhancerMessage = "Suggestion discarded.";
+      enhancerError = false;
+      updateUi();
+    });
     [ui.generationWidth, ui.generationHeight, ui.generationSize].forEach((input) => input.addEventListener("input", updateUi));
     ui.editPrompt.addEventListener("input", updateUi);
     ui.modelSelect.addEventListener("change", () => {

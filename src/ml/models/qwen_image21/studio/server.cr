@@ -88,6 +88,8 @@ module ML::QwenImage21::Studio
         upload_document(context)
       elsif method == "POST" && path == "/api/generations"
         create_generation(context)
+      elsif method == "POST" && path == "/api/enhance-prompt"
+        enhance_prompt(context)
       elsif method == "POST" && path == "/api/context-preview"
         preview_context(context)
       elsif method == "GET" && path == "/api/segmentation"
@@ -131,6 +133,20 @@ module ML::QwenImage21::Studio
       json(context, state)
     ensure
       File.delete(temporary) if temporary && File.exists?(temporary)
+    end
+
+    private def enhance_prompt(context : HTTP::Server::Context) : Nil
+      fields = json_body(context, GENERATION_JSON_LIMIT).as_h
+      model = required_string(fields, "model")
+      prompt = required_prompt(fields, model)
+      width = required_int(fields, "width", 1, 4096)
+      height = required_int(fields, "height", 1, 4096)
+      @backend.ensure_generation_geometry!(model, width, height)
+      started = Time.instant
+      draft = @store.with_prompt_preview do
+        @backend.enhance_prompt(model, prompt, width, height)
+      end
+      json(context, {prompt: draft, elapsed_ms: (Time.instant - started).total_milliseconds.round.to_i64})
     end
 
     private def create_generation(context : HTTP::Server::Context) : Nil

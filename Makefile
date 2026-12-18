@@ -1024,7 +1024,7 @@ drama3_studio: $(BRIDGE_OBJ) | $(BUILD_SENTINEL)
 		-o $(BUILD_DIR)/drama3_studio \
 		--link-flags="$(abspath $(BRIDGE_OBJ)) $(LINK_FLAGS) -framework MetalPerformanceShaders -fuse-ld=/usr/bin/ld"
 
-QWEN_IMAGE21_STAGES := qwen_image21_prepare_native_conditioning qwen_image21_prepare_native_edit qwen_image21_generate_latents qwen_image21_decode_latent
+QWEN_IMAGE21_STAGES := qwen_image21_prepare_native_conditioning qwen_image21_prepare_native_edit qwen_image21_generate_latents qwen_image21_decode_latent qwen4_scene_prompt
 
 .PHONY: qwen_image21_studio qwen_image21_studio_bench ideogram46_native
 qwen_image21_studio_bench: $(BRIDGE_OBJ) | $(BUILD_SENTINEL)

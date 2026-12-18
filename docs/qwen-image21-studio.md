@@ -43,6 +43,41 @@ For Ideogram generation, choose 512×512 or 1024×1024 in **Output size**.
 Both sizes use the 12-step schedule. API clients can read the available
 square sizes from `generation_sizes` in `GET /api/status`.
 
+### Optional local Qwen 4 prompt suggestions
+
+`make qwen_image21_studio` also builds `qwen4_scene_prompt`. To enable it,
+set both paths before starting Studio. These examples use the two local
+Qwen4-35B-A3B UD-IQ4_XS GGUF shards.
+
+```sh
+export COGNI_IMAGE_STUDIO_QWEN4_MODEL=/absolute/path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+export COGNI_IMAGE_STUDIO_QWEN4_PLE=/absolute/path/to/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf
+```
+
+Choose a model and output size, enter a scene and click **Enhance with
+Qwen 4**. Review the suggested text, edit it and choose **Use prompt** or
+**Discard**. **Restore original** brings back the initial text in the
+current form. Generation still requires a separate click. Drafts are
+temporary and do not create image revisions.
+
+Qwen Image gets an English visual description. For Ideogram, a second pass
+adds style and spatial layout using a subset of the
+[Ideogram caption schema](https://github.com/ideogram-oss/ideogram4.6/blob/main/docs/prompting.md#json-caption-schema).
+The original wording of inscriptions in double quotes or guillemets is
+checked before the suggestion is shown. Review counts, positions and
+lettering before rendering. This feature is for text-to-image only.
+Both image models continue to use their existing text encoders.
+
+`GET /api/status` exposes `prompt_enhancer.available`. Send a JSON object
+with `model`, `prompt`, `width` and `height` to `POST /api/enhance-prompt`
+to receive `prompt` and `elapsed_ms`. The one-shot Metal worker runs
+locally in the Studio job slot, with an 8192-token context and a 180-second
+deadline. Studio unloads resident image workers first to limit peak memory,
+so the next render can incur a cold start. A failed suggestion leaves the
+source text intact.
+
+### Runtime options
+
 On M2 Max, set `IDEOGRAM46_ATTENTION_LONG_ORDERED=1` with
 `IDEOGRAM46_ATTENTION=original` to enable ordered attention for
 1024×1024 generation without references and 4,097–4,608 joint rows.

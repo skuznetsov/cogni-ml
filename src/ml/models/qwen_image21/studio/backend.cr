@@ -43,6 +43,8 @@ module ML::QwenImage21::Studio
     @gguf : String
     @repo_root : String
     @qwen_bin_dir : String
+    @enhancer_model : String?
+    @enhancer_ple : String?
     @ideogram_bin_dir : String
     @ideogram_bf16 : String?
     @ideogram_packed : String?
@@ -61,6 +63,8 @@ module ML::QwenImage21::Studio
       @process = nil.as(Process?)
       @closed = false
       @qwen_bin_dir = expand_repo_path(ENV["QWEN_IMAGE21_BIN_DIR"]? || File.join(@repo_root, "build"))
+      @enhancer_model = ENV["COGNI_IMAGE_STUDIO_QWEN4_MODEL"]?.try(&.presence).try { |path| expand_repo_path(path) }
+      @enhancer_ple = ENV["COGNI_IMAGE_STUDIO_QWEN4_PLE"]?.try(&.presence).try { |path| expand_repo_path(path) }
       @resident_generation = ResidentGeneration.new(
         File.join(@qwen_bin_dir, "qwen_image21_generate_latents"), @gguf, @model_dir, @repo_root)
       unless ENV["QWEN_IMAGE21_STUDIO_RESIDENT_VAE"]? == "0"
@@ -82,9 +86,10 @@ module ML::QwenImage21::Studio
       ideogram_available = ideogram_ready?
       ideogram_edit = ideogram_available && ENV["IDEOGRAM46_ENABLE_EDIT"]? == "1"
       JSON.parse({
-        "status"        => "ok",
-        "default_model" => QWEN_MODEL,
-        "models"        => [
+        "status"          => "ok",
+        "default_model"   => QWEN_MODEL,
+        "prompt_enhancer" => {available: enhancer_available?},
+        "models"          => [
           {
             "id"                  => QWEN_MODEL,
             "label"               => "Qwen Image 2.1",
@@ -376,6 +381,73 @@ module ML::QwenImage21::Studio
       JobOutput.new(image, raster[:width], raster[:height], checkpoint)
     ensure
       File.delete(log_path) if log_path && File.exists?(log_path)
+    end
+
+    private def enhancer_executable : String
+      File.join(@qwen_bin_dir, "qwen4_scene_prompt")
+    end
+
+    private def enhancer_available? : Bool
+      backbone = @enhancer_model || return false
+      ple = @enhancer_ple || return false
+      File.file?(backbone) && File.file?(ple) && File.file?(enhancer_executable) &&
+        File::Info.executable?(enhancer_executable)
+    end
+
+    # Called under the same Store lease as rendering and segmentation. A resident
+    # image worker can hold tens of GiB even when its Metal queue is idle.
+    def enhance_prompt(model : String, prompt : String, width : Int32, height : Int32) : String
+      raise UnavailableError.new("Local Qwen 4 is unavailable") unless enhancer_available?
+      @resident_generation.try(&.unload)
+      @resident_vae.try(&.unload)
+      @resident_conditioning.try(&.switch_to("qwen4"))
+      request = {model: model, prompt: prompt, width: width, height: height}.to_json
+      output = IO::Memory.new
+      process = @process_mutex.synchronize do
+        raise UnavailableError.new("Studio is shutting down") if @closed
+        @process = Process.new(enhancer_executable, [@enhancer_model.not_nil!, @enhancer_ple.not_nil!],
+          input: IO::Memory.new(request), output: output, error: STDERR, chdir: @repo_root)
+      end
+      status = wait_for_enhancer(process)
+      case status.exit_code?
+      when 0
+        draft = JSON.parse(output.to_s)["prompt"].as_s
+        if draft.strip.empty? || draft.bytesize > 8192 || !draft.valid_encoding? || draft.includes?('\0')
+          raise UnavailableError.new("Qwen 4 returned an invalid prompt")
+        end
+        draft
+      when 2 then raise UnavailableError.new("Qwen 4 could not produce a complete, valid suggestion. Try a simpler description.")
+      when 3 then raise ArgumentError.new("The scene exceeds the Qwen 4 context. Shorten the prompt before enhancing.")
+      when 4 then raise Store::BusyError.new("Metal is busy. Try again when the other model finishes.")
+      else        raise UnavailableError.new("Qwen 4 prompt preparation failed")
+      end
+    rescue IO::Error | JSON::ParseException | TypeCastError | KeyError
+      raise UnavailableError.new("Invalid response from the local Qwen 4 worker")
+    ensure
+      @process_mutex.synchronize { @process = nil if @process == process }
+    end
+
+    private def wait_for_enhancer(process : Process) : Process::Status
+      result = Channel(Process::Status | Exception).new(1)
+      spawn do
+        begin
+          result.send(process.wait)
+        rescue ex
+          result.send(ex)
+        end
+      end
+      select
+      when status = result.receive
+        raise status if status.is_a?(Exception)
+        status
+      when timeout(180.seconds)
+        begin
+          process.signal(Signal::KILL)
+        rescue IO::Error
+        end
+        result.receive
+        raise UnavailableError.new("Qwen 4 prompt preparation timed out")
+      end
     end
 
     def close : Nil

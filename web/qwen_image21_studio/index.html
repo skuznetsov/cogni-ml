@@ -120,6 +120,21 @@
               <div class="section-heading"><div><h2>Describe the scene</h2></div></div>
               <label class="field-label" for="generation-prompt">Prompt <span class="required-mark">*</span></label>
               <textarea id="generation-prompt" rows="5" placeholder="A quiet greenhouse at blue hour, rain beading on the glass…"></textarea>
+              <div class="prompt-enhancer" id="prompt-enhancer">
+                <div class="enhancer-actions">
+                  <button class="button button-light button-small" id="enhance-prompt-button" type="button" disabled><span aria-hidden="true">✧</span> Enhance with Qwen 4</button>
+                  <button class="text-button" id="restore-prompt-button" type="button" hidden>Restore original</button>
+                </div>
+                <p class="enhancer-status" id="enhancer-status" role="status" aria-live="polite">Local enhancement unavailable.</p>
+                <div class="enhancer-draft" id="enhancer-draft" hidden>
+                  <label class="field-label" for="enhanced-prompt">Suggested prompt</label>
+                  <textarea id="enhanced-prompt" rows="8"></textarea>
+                  <div class="enhancer-actions">
+                    <button class="button button-primary button-small" id="use-prompt-button" type="button">Use prompt</button>
+                    <button class="text-button" id="discard-prompt-button" type="button">Discard</button>
+                  </div>
+                </div>
+              </div>
               <div class="context-preview-panel" id="generation-context-preview" hidden>
                 <button class="button button-light button-small" id="preview-generation-context" type="button">Check Qwen context</button>
                 <p class="context-preview-status" id="generation-context-status" role="status" aria-live="polite">Add a prompt to preview context.</p>

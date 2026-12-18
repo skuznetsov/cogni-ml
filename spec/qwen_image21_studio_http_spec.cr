@@ -14,7 +14,8 @@ private class QwenImage21StudioHTTPServer
   @environment : Hash(String, String?)
   getter root : String
 
-  def initialize(fail_launcher : Bool = false, sam3 : String? = nil, ideogram_edit : Bool = false)
+  def initialize(fail_launcher : Bool = false, sam3 : String? = nil, ideogram_edit : Bool = false,
+                 enhancer : Bool = false)
     @root = File.tempname("qwen-image21-studio-http")
     FileUtils.mkdir_p(@root)
     bf16 = File.join(@root, "bf16")
@@ -112,16 +113,41 @@ private class QwenImage21StudioHTTPServer
       File.chmod(sam3_executable, 0o755)
     end
 
+    if enhancer
+      worker = File.join(bin, "qwen4_scene_prompt")
+      File.write(worker, <<-'SH')
+        #!/bin/sh
+        set -eu
+        test "$#" = 2
+        cat > "$1.tmp"
+        mv "$1.tmp" "$1.request"
+        i=0
+        until test -f "$1.continue"; do
+          i=$((i + 1))
+          test "$i" -le 500 || exit 1
+          sleep 0.01
+        done
+        if test -f "$1.signal"; then kill -TERM "$$"; fi
+        if test -f "$1.fail"; then exit 1; fi
+        printf '%s' '{"prompt":"Evening light in the courtyard."}'
+        SH
+      File.chmod(worker, 0o755)
+      File.touch(File.join(@root, "qwen4.gguf"))
+      File.touch(File.join(@root, "ple.gguf"))
+    end
     @environment = {} of String => String?
     {
-      "IDEOGRAM46_BF16_MODEL_DIR"   => bf16,
-      "IDEOGRAM46_PACKED_MODEL_DIR" => packed,
-      "IDEOGRAM46_BIN_DIR"          => bin,
-      "IDEOGRAM46_NATIVE_LAUNCHER"  => launcher,
-      "IDEOGRAM46_ENABLE_EDIT"      => ideogram_edit ? "1" : nil,
-      "QWEN_STUDIO_SMOKE_PNG"       => template,
-      "SAM3_CLICK_BIN"              => sam3 ? sam3_executable : nil,
-      "SAM3_MODEL_BUNDLE"           => sam3 ? sam3_model : nil,
+      "QWEN_IMAGE21_BIN_DIR"           => bin,
+      "COGNI_IMAGE_STUDIO_QWEN4_MODEL" => enhancer ? File.join(@root, "qwen4.gguf") : nil,
+      "COGNI_IMAGE_STUDIO_QWEN4_PLE"   => enhancer ? File.join(@root, "ple.gguf") : nil,
+      "IDEOGRAM46_BF16_MODEL_DIR"      => bf16,
+      "IDEOGRAM46_PACKED_MODEL_DIR"    => packed,
+      "IDEOGRAM46_BIN_DIR"             => bin,
+      "IDEOGRAM46_NATIVE_LAUNCHER"     => launcher,
+      "IDEOGRAM46_ENABLE_EDIT"         => ideogram_edit ? "1" : nil,
+      "QWEN_STUDIO_SMOKE_PNG"          => template,
+      "SAM3_CLICK_BIN"                 => sam3 ? sam3_executable : nil,
+      "SAM3_MODEL_BUNDLE"              => sam3 ? sam3_model : nil,
     }.each do |key, value|
       @environment[key] = ENV[key]?
       if value
@@ -201,6 +227,51 @@ private class QwenImage21StudioHTTPServer
 end
 
 describe ML::QwenImage21::Studio::App do
+  it "keeps prompt enhancement optional and validates the requested image geometry" do
+    server = QwenImage21StudioHTTPServer.new
+    path = "/api/enhance-prompt"
+    status = JSON.parse(server.request("GET", "/api/status").body)
+    status["prompt_enhancer"]["available"].as_bool.should be_false
+    input = {model: "ideogram46", prompt: "courtyard", width: 512, height: 512}
+    server.request("POST", path, input.to_json).status_code.should eq(503)
+    server.request("POST", path, input.merge(width: 320).to_json).status_code.should eq(400)
+    server.request("POST", path, input.merge(model: "other").to_json).status_code.should eq(400)
+    server.request("POST", path, input.merge(prompt: " ").to_json).status_code.should eq(400)
+  ensure
+    server.try(&.close)
+  end
+
+  it "serializes local Qwen 4 previews with image jobs and releases the slot on failure" do
+    server = QwenImage21StudioHTTPServer.new(enhancer: true)
+    path = "/api/enhance-prompt"
+    status = JSON.parse(server.request("GET", "/api/status").body)
+    status["prompt_enhancer"]["available"].as_bool.should be_true
+    input = {model: "qwen-image21", prompt: "двор вечером", width: 768, height: 512}
+    ready = Channel(HTTP::Client::Response).new(1)
+    spawn { ready.send(server.request("POST", path, input.to_json)) }
+    handoff = File.join(server.root, "qwen4.gguf.request")
+    200.times do
+      break if File.exists?(handoff)
+      sleep 5.milliseconds
+    end
+    JSON.parse(File.read(handoff)).should eq(JSON.parse(input.to_json))
+    server.request("POST", path, input.to_json).status_code.should eq(409)
+    generation = input.merge(model: "ideogram46", width: 512, steps: 12, seed: 7)
+    server.request("POST", "/api/generations", generation.to_json).status_code.should eq(409)
+    File.touch(File.join(server.root, "qwen4.gguf.continue"))
+    result = ready.receive
+    result.status_code.should eq(200)
+    JSON.parse(result.body)["prompt"].as_s.should eq("Evening light in the courtyard.")
+    File.touch(File.join(server.root, "qwen4.gguf.fail"))
+    server.request("POST", path, generation.to_json).status_code.should eq(503)
+    File.touch(File.join(server.root, "qwen4.gguf.signal"))
+    server.request("POST", path, generation.to_json).status_code.should eq(503)
+    JSON.parse(server.request("GET", "/api/status").body)["active_job"].as_bool.should be_false
+    Dir.children(File.join(server.root, "data", "documents")).should be_empty
+  ensure
+    server.try(&.close)
+  end
+
   it "advertises tokenizer preview capability and rejects stale or malformed preview inputs" do
     server = QwenImage21StudioHTTPServer.new
     status = JSON.parse(server.request("GET", "/api/status").body)
