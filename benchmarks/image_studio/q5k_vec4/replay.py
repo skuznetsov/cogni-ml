@@ -16,7 +16,7 @@ ROOT = HERE.parents[2]
 KERNELS = ROOT / "src/ml/metal/kernels"
 SOURCE = KERNELS / "shared/gemm_mm.metal"
 # Re-audit the loader boundary, thread geometry and order before changing this pin.
-SOURCE_SHA = "b0128d8346c30500af18f289f2c5514c1b84265984ba6bf1e4c34f2b7099b6ba"
+SOURCE_SHA = "483118d4020ca462b83caa146c8aeb6cdde26faa48485f5d14a408cb29e2c3dd"
 FLAGS = "#define MM_Q56_F32OUT_128 1\n#define MM_Q5_MM128_INPUT_FIRST 1\n"
 LAYERS = ("layer-00", "layer-15", "layer-31")
 

@@ -247,6 +247,40 @@ Q, K and attention output). The control has no such dispatch record.
 The [projection replay](../benchmarks/image_studio/q8_vec4/README.md)
 also supports isolated comparison on captured inputs.
 
+### Q5_K accumulator geometry on cached steps
+
+To try 64 channels × 16 tokens per SIMD group, start a fresh resident
+generation worker with the [benchmark profile](../benchmarks/image_studio/baseline-env.json)
+and set `QWEN_IMAGE21_MM128_Q5_C64T16=1`. The example includes the
+required projection flags from that profile.
+
+```sh
+export QWEN_IMAGE21_ATTENTION_DENSE_SUFFIX=1
+export QWEN_IMAGE21_LONG_ORDERED_PROJECTIONS=1
+export QWEN_IMAGE21_Q56_WIDE=1
+export QWEN_IMAGE21_Q56_WIDE_128=1
+export QWEN_IMAGE21_MM128_Q5_INPUT_FIRST=1
+export QWEN_IMAGE21_MM128_Q5_C64T16=1
+```
+
+Leave Q5_K batch GEMM enabled. Remove the last switch or set it to
+`0` and restart the worker to restore 32×32. The Q8 layout is independent.
+
+The specialization applies to Q5_K gate/up on a dense cached suffix
+of one text-only 1024×1024 generation on M2 Max. Each group computes
+two bands of eight tokens using the same 64 channels. The threadgroup
+still covers 64 channels × 128 tokens with 24 KiB of shared memory.
+The K32 panels, K8 update order, local dequantization and final rounding
+are unchanged. Step 1, edits, paired requests, other shapes and Q6_K
+keep their existing routes.
+
+With `QWEN_IMAGE21_ATTENTION_ROUTE_TRACE=1`, the 12-step Q4 panel logs
+`qwen_image21_q5_mm128_dispatches stock=0 c64t16=352` per request
+(11 cache hits × 32 layers). The same profile with the switch off
+logs `stock=352 c64t16=0`. The counters cover input-first Q5_K MM128
+commands after encoding. The [projection replay](../benchmarks/image_studio/q5k_mm128/README.md#accumulator-geometry)
+also exercises this pipeline on saved inputs.
+
 ### Resident handoff verification and paired requests
 
 For parity checks, also set `COGNI_IMAGE_DUMP_GPU_LATENTS=1` to write

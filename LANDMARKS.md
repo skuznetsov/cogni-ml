@@ -8,12 +8,14 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ### [Qwen Image Q5_K MM128 geometry, 2026-12-17]
 
-Test 64 channels × 16 tokens per SIMD group next in the resident worker.
-The [M2 Max replay](docs/metal-kernel-audit-m2-max.md#qwen-image-q5_k-mm128-accumulator-geometry-on-december-17)
-reduced mean gate/up GPU time by 4.46% across 24 matched groups, winning
-all 24 with the stock K32 order. All 60 winner outputs matched the six
-saved tensors. The serving path remains unchanged. Recheck selection,
-step latents, PNG, time and peak before promotion.
+Keep `QWEN_IMAGE21_MM128_Q5_C64T16=1` opt-in for single text-only
+1024² cached gate/up on M2 Max. The [resident panel](docs/metal-kernel-audit-m2-max.md#qwen-image-resident-q5_k-c64t16-on-december-17)
+confirmed 352 selections per frame, 48/48 step latents and all final
+latents and PNGs byte-exact. Matched gate/up took 5.14% less GPU time.
+Warm wall fell 1.72% in one ordered pair, with drift on unchanged step 1.
+Three-process peak rose 0.46 GiB despite identical Metal buffer peaks.
+Recheck with interleaved warm requests and repeated cold peaks before
+promotion or after driver, shader or geometry changes.
 
 ### [Qwen Image Q5_K MM128 component costs, 2026-12-17]
 

@@ -65,7 +65,8 @@ raise "invalid replay schedule" unless rounds > 0 && rounds.even? && names.uniq 
 lease = start_metal
 a = Pipeline.new(KERNEL, File.read(File.join(__DIR__, "stock.metal")))
 variants = names.to_h do |name|
-  {name, name == "control" ? a : Pipeline.new(KERNEL, File.read(File.join(__DIR__, name + ".metal")))}
+  kernel = name == "c64_t16" ? KERNEL + "_c64t16" : KERNEL
+  {name, name == "control" ? a : Pipeline.new(kernel, File.read(File.join(__DIR__, name + ".metal")))}
 end
 converter = Pipeline.new("qwen35_f32_to_f16", File.read(File.join(__DIR__, "convert.metal")))
 (variants.values + [converter]).each do |p|

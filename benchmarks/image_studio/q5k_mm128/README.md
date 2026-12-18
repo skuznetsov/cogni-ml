@@ -5,7 +5,9 @@ at a time. The [saved Q5_K fixtures](../q5k_vec4/README.md#running-the-replay)
 use 4,096 image rows, K = 4,096 and 24,576 outputs. The shared driver loads
 the GGUF weights and checks the input and reference hashes. Each threadgroup
 has 256 threads and 24 KiB of shared memory. Weight decoding stays local.
-The runner pins the production shader hash. No variant is selectable in Studio.
+The runner pins the production shader hash. The `c64_t16` arm compiles
+the [resident worker specialization](../../../docs/qwen-image21-studio.md#q5_k-accumulator-geometry-on-cached-steps)
+under its own pipeline name. The remaining alternatives are replay-only.
 
 Set `PANEL` to the capture directory and `QWEN_IMAGE21_GGUF` to the matching
 checkpoint. Run the panels serially from the repository root, using a

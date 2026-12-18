@@ -403,8 +403,13 @@ kernel void simd_mm_q6k(
 
 // The wide variant shares the same weight tile across twice as many input
 // rows. The first 128 threads load weights and all threads stage inputs.
+#if defined(MM_Q5_MM128_C64T16) && (!defined(MM_Q56_F32OUT_128) || !defined(MM_Q5_MM128_INPUT_FIRST))
+#error "C64T16 requires the input-first Q5_K MM128 pipeline"
+#endif
 #if defined(MM_Q56_F32OUT_128)
-#if defined(MM_Q5_MM128_INPUT_FIRST)
+#if defined(MM_Q5_MM128_C64T16)
+#define MM_F32OUT_Q5_KERNEL simd_mm_q5k_f32out_wide128_input_first_c64t16
+#elif defined(MM_Q5_MM128_INPUT_FIRST)
 #define MM_F32OUT_Q5_KERNEL simd_mm_q5k_f32out_wide128_input_first
 #else
 #define MM_F32OUT_Q5_KERNEL simd_mm_q5k_f32out_wide128
@@ -482,12 +487,23 @@ kernel void MM_F32OUT_Q5_KERNEL(
     device const half * y_upper = x + (r1 + upper_row) * in_dim + iy;
 #endif
 
-    simdgroup_half8x8 ma[4];
-    simdgroup_half8x8 mb[2];
+    // Each SIMD group owns eight 8x8 products per store wave. C64T16
+    // spans all channels and handles eight rows in each 64-row band.
+#if defined(MM_Q5_MM128_C64T16)
+    constexpr short channel_frags = 8;
+    constexpr short token_frags = 1;
+#else
+    constexpr short channel_frags = 4;
+    constexpr short token_frags = 2;
+#endif
+    const short channel0 = channel_frags * (sgitg % (8 / channel_frags));
+    const short token0 = token_frags * (sgitg / (8 / channel_frags));
+    simdgroup_half8x8 ma[channel_frags];
+    simdgroup_half8x8 mb[token_frags];
     simdgroup_float8x8 mc[8];
     for (short i = 0; i < 8; i++) mc[i] = make_filled_simdgroup_matrix<float, 8>(0.f);
 #if defined(MM_Q56_F32OUT_128)
-    simdgroup_half8x8 mb_upper[2];
+    simdgroup_half8x8 mb_upper[token_frags];
     simdgroup_float8x8 mc_upper[8];
     FOR_UNROLL for (short i = 0; i < 8; i++) mc_upper[i] = make_filled_simdgroup_matrix<float, 8>(0.f);
 #endif
@@ -520,24 +536,24 @@ kernel void MM_F32OUT_Q5_KERNEL(
         const short nxt = 1 - cur;
         threadgroup half * sa = sa_buf[cur];
         threadgroup half * sb = sb_buf[cur];
-        threadgroup const half * lsma = sa + 4*64*(sgitg % 2);
-        threadgroup const half * lsmb = sb + 2*64*(sgitg / 2);
+        threadgroup const half * lsma = sa + 64*channel0;
+        threadgroup const half * lsmb = sb + 64*token0;
 #if defined(MM_Q56_F32OUT_128)
         threadgroup const half * lsmb_upper = lsmb + 8*64;
 #endif
         FOR_UNROLL for (short ik = 0; ik < MM_NK/8; ik++) {
             simdgroup_barrier(mem_flags::mem_none);
-            FOR_UNROLL for (short i = 0; i < 4; i++) simdgroup_load(ma[i], lsma + 64*i, 8, 0, false);
+            FOR_UNROLL for (short i = 0; i < channel_frags; i++) simdgroup_load(ma[i], lsma + 64*i, 8, 0, false);
             simdgroup_barrier(mem_flags::mem_none);
-            FOR_UNROLL for (short i = 0; i < 2; i++) simdgroup_load(mb[i], lsmb + 64*i, 8, 0, false);
+            FOR_UNROLL for (short i = 0; i < token_frags; i++) simdgroup_load(mb[i], lsmb + 64*i, 8, 0, false);
 #if defined(MM_Q56_F32OUT_128)
-            FOR_UNROLL for (short i = 0; i < 2; i++) simdgroup_load(mb_upper[i], lsmb_upper + 64*i, 8, 0, false);
+            FOR_UNROLL for (short i = 0; i < token_frags; i++) simdgroup_load(mb_upper[i], lsmb_upper + 64*i, 8, 0, false);
 #endif
             simdgroup_barrier(mem_flags::mem_none);
-            FOR_UNROLL for (short i = 0; i < 8; i++) simdgroup_multiply_accumulate(mc[i], mb[i/4], ma[i%4], mc[i]);
+            FOR_UNROLL for (short i = 0; i < 8; i++) simdgroup_multiply_accumulate(mc[i], mb[i/channel_frags], ma[i%channel_frags], mc[i]);
 #if defined(MM_Q56_F32OUT_128)
             FOR_UNROLL for (short i = 0; i < 8; i++) {
-                simdgroup_multiply_accumulate(mc_upper[i], mb_upper[i/4], ma[i%4], mc_upper[i]);
+                simdgroup_multiply_accumulate(mc_upper[i], mb_upper[i/channel_frags], ma[i%channel_frags], mc_upper[i]);
             }
             lsmb_upper += MM_F32OUT_INPUT_FRAGMENTS*64;
 #endif
@@ -573,9 +589,9 @@ kernel void MM_F32OUT_Q5_KERNEL(
 
     threadgroup float * temp = (threadgroup float *)shmem;
     {
-        threadgroup float * sg_out = temp + 32*(sgitg & 1) + 16*(sgitg >> 1)*MM_NR0;
+        threadgroup float * sg_out = temp + 8*channel0 + 8*token0*MM_NR0;
         for (short i = 0; i < 8; i++) {
-            simdgroup_store(mc[i], sg_out + 8*(i%4) + 8*MM_NR0*(i/4), MM_NR0, 0, false);
+            simdgroup_store(mc[i], sg_out + 8*(i%channel_frags) + 8*MM_NR0*(i/channel_frags), MM_NR0, 0, false);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -596,9 +612,9 @@ kernel void MM_F32OUT_Q5_KERNEL(
         // The two 64-row bands reuse the same 16 KiB of FP32 store scratch.
         // Finish every lower-band read before the upper band overwrites it.
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        threadgroup float * sg_out = temp + 32*(sgitg & 1) + 16*(sgitg >> 1)*MM_NR0;
+        threadgroup float * sg_out = temp + 8*channel0 + 8*token0*MM_NR0;
         FOR_UNROLL for (short i = 0; i < 8; i++) {
-            simdgroup_store(mc_upper[i], sg_out + 8*(i%4) + 8*MM_NR0*(i/4), MM_NR0, 0, false);
+            simdgroup_store(mc_upper[i], sg_out + 8*(i%channel_frags) + 8*MM_NR0*(i/channel_frags), MM_NR0, 0, false);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const int upper_out = nr0 * (nr1 - 64);

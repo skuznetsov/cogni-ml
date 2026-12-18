@@ -55,25 +55,21 @@ def check_ownership(c, t):
 def reshape(q5, name):
     c, t = LAYOUTS[name]
     check_ownership(c, t)
-    # Only the fragment loads, independent product selection and matching
-    # scratch stores change. Keep the K strides and both K loops intact.
+    # Use the production specialization for C64T16. Other shapes only
+    # change the stock fragment counts, origin and matching strides.
+    if name == "c64_t16":
+        return q5
     edits = [
-        ("sa + 4*64*(sgitg % 2)", f"sa + 64*{c.origin}", 1),
-        ("sb + 2*64*(sgitg / 2)", f"sb + 64*{t.origin}", 1),
-        ("temp + 32*(sgitg & 1) + 16*(sgitg >> 1)*MM_NR0",
-         f"temp + 8*{c.origin} + 8*{t.origin}*MM_NR0", 2),
-        ("sg_out + 8*(i%4) + 8*MM_NR0*(i/4)",
-         f"sg_out + {8*c.stride}*(i%{c.count}) + {8*t.stride}*MM_NR0*(i/{c.count})", 2),
-        ("ma[i%4]", f"ma[i%{c.count}]", 2),
+        ("channel_frags = 4;", f"channel_frags = {c.count};", 1),
+        ("token_frags = 2;", f"token_frags = {t.count};", 1),
+        ("channel_frags * (sgitg % (8 / channel_frags))", c.origin, 1),
+        ("token_frags * (sgitg / (8 / channel_frags))", t.origin, 1),
+        ("lsma + 64*i", f"lsma + {64*c.stride}*i", 1),
+        ("lsmb + 64*i", f"lsmb + {64*t.stride}*i", 1),
+        ("lsmb_upper + 64*i", f"lsmb_upper + {64*t.stride}*i", 1),
+        ("sg_out + 8*(i%channel_frags) + 8*MM_NR0*(i/channel_frags)",
+         f"sg_out + {8*c.stride}*(i%channel_frags) + {8*t.stride}*MM_NR0*(i/channel_frags)", 2),
     ]
-    for var, old, axis in (("ma", 4, c), ("mb", 2, t), ("mb_upper", 2, t)):
-        edits.append((f"simdgroup_half8x8 {var}[{old}];",
-                      f"simdgroup_half8x8 {var}[{axis.count}];", 1))
-        load = f"i < {old}; i++) simdgroup_load({var}[i], ls{var} + 64*i,"
-        edits.append((load, f"i < {axis.count}; i++) simdgroup_load({var}[i], "
-                            f"ls{var} + {64*axis.stride}*i,", 1))
-        if var != "ma":
-            edits.append((f"{var}[i/4]", f"{var}[i/{c.count}]", 1))
     for old, new, count in edits:
         if q5.count(old) != count:
             raise ValueError("Unexpected MM128 geometry near " + old)

@@ -1,5 +1,56 @@
 # Metal kernel audit on M2 Max
 
+## Qwen Image resident Q5_K C64T16 on December 17
+
+The [opt-in worker path](qwen-image21-studio.md#q5_k-accumulator-geometry-on-cached-steps)
+uses a distinct Metal pipeline for the input-first MM128 Q5_K gate/up
+projection. The shared shader SHA-256 starts with `483118d4020ca462`.
+One release worker built from `f770f9ca` plus this change ran both Studio
+panels on M2 Max. The 64×16 panel ran first, then 32×32 in fresh
+processes. Both used Q8 Vec4, the Q4 GGUF, 1024×1024 text generation
+and 12 Euler steps. Times are seconds from submission to completion,
+including step capture. Each pair lists stock → candidate.
+
+| Prompt (seed) | Full request | Denoise | Steps 2–12 | VAE decode |
+|---|---:|---:|---:|---:|
+| type (1729, cold) | 326.885 → 290.051 | 270.874 → 232.375 | 239.440 → 206.970 | 19.551 → 20.286 |
+| layout (2917) | 301.750 → 299.247 | 277.981 → 274.331 | 245.766 → 243.476 | 17.225 → 17.212 |
+| materials (4231) | 305.627 → 303.462 | 286.395 → 284.536 | 253.036 → 251.538 | 16.565 → 16.216 |
+| scene (6043) | 310.131 → 299.052 | 290.856 → 279.958 | 258.649 → 248.565 | 16.572 → 16.395 |
+
+Full wall time fell from 1244.393 to 1191.812 s (−4.23%). Warm means
+were 305.836 and 300.587 s (−1.72%). Even the unchanged first step
+used 31.22 versus 24.64 GPU seconds on the cold request. One fixed
+panel order leaves temperature and clock drift uncontrolled. Keep the
+switch off by default.
+
+The [balanced projection replay](../benchmarks/image_studio/q5k_mm128/README.md#accumulator-geometry)
+used the worker specialization on the six saved inputs. Gate/up fell from
+98.098 to 93.051 ms (−5.14%, 12/12 faster, A/A +0.16%). All 30 candidate
+outputs matched the 384 MiB references. The difference extrapolates to
+1.78 s over 352 calls at that replay rate.
+
+The sampled peak across Studio, conditioning and generation rose from
+26.811 to 27.274 GiB at 50 ms intervals. Both peaks occurred within
+two seconds of finishing the cold request. The generation process
+physical high-water mark rose from 26.650 to 27.110 GiB. Peak tracked
+Metal buffers were identical at 28,257,170,000 bytes. No new staging
+buffer was introduced. The physical difference remains unexplained.
+
+Each request encoded 352 projections on the selected Q5_K path and
+1,056 Q8 Vec4 projections. Both sets of workers stayed resident with
+three warm VAE hits each and no fallback. Direct byte comparisons
+between arms and against frozen `q-A1` matched all 48 step latents,
+four final latents, four conditioning bundles and both PNG outputs
+per prompt. The model-backed spec also switches pipelines in one
+process and checks that a 129-row call stays on stock.
+
+Local evidence in `generation-quality/qwen-resident-c64t16-MNfjIj/`
+includes `REPORT.md`, `frames.csv`, `steps.csv`, `verify/audit.json`,
+`replay/summary.json` and `release.sha256`. Repeat after GPU, worker,
+shader, shape or checkpoint changes. Check interleaved warm requests
+and cold memory peaks before changing the default.
+
 ## Qwen Image Q5_K MM128 accumulator geometry on December 17
 
 The [geometry replay](../benchmarks/image_studio/q5k_mm128/README.md#accumulator-geometry)
@@ -32,9 +83,8 @@ including 240 candidate dispatches and 312 stock dispatches. A separate
 fault injection shifted the upper wave's weight operand. The checker
 rejected byte 6,291,457 in row 64. Local `generation-quality/qwen-q5k-geometry-X0H7Ku/`
 contains the group CSV, raw logs, swapped-slot driver and audit.
-Advance 64×16 to a guarded resident test. The replay covers full tiles
-only. Recheck after changes to the GPU, compiler, staging or shape and
-verify the full trajectory, PNG and worker peak before changing defaults.
+The replay covers full tiles only. The [resident test](#qwen-image-resident-q5_k-c64t16-on-december-17)
+checks the corresponding worker route and full trajectory.
 
 ## Qwen Image Q5_K MM128 component replay on December 17
 

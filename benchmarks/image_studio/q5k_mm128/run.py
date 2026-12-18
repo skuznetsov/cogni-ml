@@ -41,6 +41,8 @@ def variant(src, name):
     prefix, q5 = src[:start], src[start:end]
     if name in geometry.LAYOUTS:
         q5 = geometry.reshape(q5, name)
+        if name == "c64_t16":
+            prefix = "#define MM_Q5_MM128_C64T16 1\n" + prefix
     elif name == "half_output":
         q5 = once(q5, "device       float*   output", "device       half*    output")
         store = "float(half(temp[j * MM_NR0 + i]))"
@@ -68,7 +70,7 @@ def variant(src, name):
         # Visit independent accumulators in column-major order. Keep
         # the K loop and each accumulator's update order unchanged.
         for bank in ("", "_upper"):
-            op = f"simdgroup_multiply_accumulate(mc{bank}[i], mb{bank}[i/4], ma[i%4], mc{bank}[i]);"
+            op = f"simdgroup_multiply_accumulate(mc{bank}[i], mb{bank}[i/channel_frags], ma[i%channel_frags], mc{bank}[i]);"
             q5 = once(q5, op, "{ short j = 4*(i%2) + i/2; " + op.replace("[i", "[j") + " }")
     elif name in REMOVE or name == "middle_only":
         omit = {0, 2} if name == "middle_only" else REMOVE[name]
@@ -87,7 +89,7 @@ def variant(src, name):
             raise ValueError("Unexpected panel calls")
         q5 = q5.replace(call, "if (iter == 0) " + call)
     elif name in ("mma_half", "mma_extra", "interleave"):
-        lo = "simdgroup_multiply_accumulate(mc[i], mb[i/4], ma[i%4], mc[i]);"
+        lo = "simdgroup_multiply_accumulate(mc[i], mb[i/channel_frags], ma[i%channel_frags], mc[i]);"
         hi = lo.replace("mc[", "mc_upper[").replace("mb[", "mb_upper[")
         if name == "interleave":
             line = "            FOR_UNROLL for (short i = 0; i < 8; i++) " + lo + "\n"
@@ -166,7 +168,9 @@ def read_groups(log, arms, rounds, step):
         raise ValueError("Incomplete replay")
     builds = Counter(e["function"] for e in events if e["event"] == "metal_pipeline_profile"
                      and e["stage"] == "pipeline" and e["success"])
-    if builds["simd_mm_q5k_f32out_wide128_input_first"] != len(arms):
+    kernel = "simd_mm_q5k_f32out_wide128_input_first"
+    c64 = int("c64_t16" in arms)
+    if builds[kernel] != len(arms) - c64 or builds[kernel + "_c64t16"] != c64:
         raise ValueError("Unexpected stock/variant pipeline count")
     if arms == HANDOFF and builds["qi21_swiglu"] != 2:
         raise ValueError("Missing SwiGLU pipelines")

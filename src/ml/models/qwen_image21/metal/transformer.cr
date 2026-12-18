@@ -1061,6 +1061,12 @@ module ML::GGUF
       (0...prefix_tokens).all? { |index| image_ids[index] < 0 }
     end
 
+    # long_tiles already requires M2 Max and a dense, text-only cache hit.
+    def self.q5_c64t16_enabled?(long_tiles : Bool, shape : StaticArray(Int32, 3)?,
+                                setting : String? = ENV["QWEN_IMAGE21_MM128_Q5_C64T16"]?) : Bool
+      setting == "1" && long_tiles && shape == StaticArray[1, 64, 64]
+    end
+
     # The caller has already established a dense suffix and the M2 Max vector route.
     def self.dense_suffix_kernel(query_tokens : Int32, heads : Int32,
                                  setting : String? = ENV["QWEN_IMAGE21_ATTENTION_QUERY16"]?) : String
@@ -1116,6 +1122,19 @@ module ML::GGUF
       @fast_q8_dispatches = 0_i64
       @vec4_dispatches = 0_i64
       @vec4_allocations = 0_i64
+      @q5_stock = 0_i64
+      @q5_c64t16 = 0_i64
+    end
+
+    def record_q5_mm128(c64t16 : Bool) : Nil
+      return unless @enabled
+      @mutex.synchronize do
+        if c64t16
+          @q5_c64t16 += 1_i64
+        else
+          @q5_stock += 1_i64
+        end
+      end
     end
 
     def record_vec4_q8 : Nil
@@ -1159,7 +1178,12 @@ module ML::GGUF
         if @vec4_dispatches > 0 || @vec4_allocations > 0
           lines << "qwen_image21_q8_vec4_dispatches count=#{@vec4_dispatches} allocations=#{@vec4_allocations} scratch_bytes=#{QwenImage21MetalQ8::VEC4_BYTES}"
         end
+        if @q5_stock > 0 || @q5_c64t16 > 0
+          lines << "qwen_image21_q5_mm128_dispatches stock=#{@q5_stock} c64t16=#{@q5_c64t16}"
+        end
         if reset
+          @q5_stock = 0_i64
+          @q5_c64t16 = 0_i64
           @dispatches.clear
           @fast_q8_dispatches = 0_i64
           @vec4_dispatches = 0_i64
@@ -1174,6 +1198,8 @@ module ML::GGUF
     TRACE = QwenImage21MetalAttentionRouteTrace.new(
       ENV["QWEN_IMAGE21_ATTENTION_ROUTE_TRACE"]? == "1"
     )
+
+    Q5_TRACE = ->(c64t16 : Bool) { TRACE.record_q5_mm128(c64t16) }
 
     def self.record_selected(
       kernel_name : String, head_dim : Int32, total_tokens : Int32,
@@ -1366,6 +1392,7 @@ module ML::GGUF
         encoder : ML::Metal::ComputeEncoder, weight : QuantWeight,
         input : ML::MetalBuffer, output : ML::MetalBuffer, batch : Int32,
         *, route_batch : Int32? = nil, long_projection_tiles : Bool = false,
+        q5_c64t16 : Bool = false,
       ) : Bool
         selection_batch = route_batch || batch
         wide_shape = if weight.type.q5_k?
@@ -1387,6 +1414,8 @@ module ML::GGUF
         Qwen35Metal.encode_matmul_to_buffer(encoder, weight, input, output, batch,
           q56_wide: wide, q56_wide_128: wide_128,
           q5_mm128_input_first: wide_128 && ENV["QWEN_IMAGE21_MM128_Q5_INPUT_FIRST"]? != "0",
+          q5_mm128_c64t16: long_single && q5_c64t16,
+          q5_mm128_trace: QwenImage21MetalAttentionRouteDiagnostics::Q5_TRACE,
           route_batch: selection_batch)
       end
 
@@ -2020,6 +2049,7 @@ module ML::GGUF
         long_projection_tiles = !!resident_input && QwenImage21MetalAttentionPolicy.long_cached_projection_tiles?(
           ML::Metal::Device.instance.name, config.heads, config.head_dim, image_ids, prefix_tokens, dense_attention,
         )
+        q5_c64t16 = QwenImage21MetalAttentionPolicy.q5_c64t16_enabled?(long_projection_tiles, cached_shape)
         vec4 = cache.q8_workspace if QwenImage21MetalQ8.vec4_enabled?(long_projection_tiles, cached_shape)
         fast_q8, fast_attention = if resident_input && config.head_dim == 128 && config.heads == 32
                                     QwenImage21MetalFastMmaPolicy.routes(
@@ -2163,7 +2193,7 @@ module ML::GGUF
             command, encoder = phase_boundary(probe, command, encoder, "norm_gate")
             unless encode_shared_projection(
                      encoder, weights.gate_up, norm2_buf, fused_buf, active_tokens,
-                     long_projection_tiles: long_projection_tiles,
+                     long_projection_tiles: long_projection_tiles, q5_c64t16: q5_c64t16,
                    )
               raise ArgumentError.new("no resident Metal route for gate/up projection")
             end
