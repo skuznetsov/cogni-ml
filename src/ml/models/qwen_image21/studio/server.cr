@@ -148,6 +148,7 @@ module ML::QwenImage21::Studio
       @backend.ensure_generation_geometry!(model, width, height)
       started = Time.instant
       draft = @store.with_prompt_preview do
+        @sam3.release
         @backend.enhance_prompt(model, prompt, width, height)
       end
       json(context, {prompt: draft, elapsed_ms: (Time.instant - started).total_milliseconds.round.to_i64})
@@ -476,6 +477,7 @@ module ML::QwenImage21::Studio
         raise Store::BusyError.new("studio server is closing") if @closed
         spawn do
           begin
+            @sam3.release
             stage = input.checkpoint_dir ? "loading denoise checkpoint" : "conditioning"
             @store.update_job_stage(token, stage, steps: input.steps)
             output = @backend.run(input, output_dir) do |stage, step|

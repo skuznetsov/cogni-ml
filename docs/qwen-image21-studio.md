@@ -352,6 +352,21 @@ the current set of clicks. It runs through `sam3rs` on Apple Silicon
 Metal with macOS 26.1 or newer. Preview requests share the Studio's
 image job slot.
 
+With a current helper, the first click loads SAM 3 and encodes the image.
+Further clicks on the same revision reuse the embedding and decode all
+current positive and negative points. The worker keeps one embedding.
+Switching to a different revision or document replaces it on the next
+query. Undo can therefore require another encode. The model stays in
+memory until two minutes of inactivity, a generation or prompt enhancement,
+a change to the helper or bundle detected on the next request, or shutdown.
+
+Studio detects worker support automatically and uses single calls with
+older helpers. Set `SAM3_RESIDENT=0` to force a fresh process for each query,
+or `SAM3_RESIDENT=1` to require worker mode. A timeout, mismatched reply or
+invalid mask ends that worker and fails the preview. The next click starts
+a fresh worker. See the [click benchmark](../benchmarks/image_studio/README.md#sam-3-clicks)
+for timing, memory and byte comparisons.
+
 ## Preview and continue a generation
 
 Choose **Make a resumable preview**, then generate. For Ideogram this
@@ -511,7 +526,7 @@ can resume only on its original revision, which Undo can restore.
 
 This is a local 2D pixel edit. It uses no denoising, pose model or latent
 reconstruction. A moved selection is cached in the tab for another grip
-on that revision. New SAM point queries still invoke the native helper.
+on that revision. New point queries use the native SAM 3 embedding cache when available.
 
 Run the geometry and history checks from the repository root.
 

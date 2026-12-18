@@ -13,3 +13,5 @@ clap = { version = "4", features = ["derive"] }
 eyre = "0.6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp"] }
 sam3rs = { version = "=0.4.0", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

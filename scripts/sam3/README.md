@@ -31,4 +31,24 @@ sam3-click \
   --output /path/to/mask.png
 ```
 
-Coordinates are decoded source-image pixels with a top-left origin. Pass all positive and negative clicks on every call; the image is encoded once per process invocation and the native tracker returns one refined mask. The output is an 8-bit grayscale PNG at source dimensions (`0` outside, `255` inside). Use `--precision bf16` to run the vision trunk in BF16; default `fp32` is the reference mode. Transparent input pixels are composited over neutral gray before encoding, so hidden RGB under zero alpha does not affect segmentation.
+Coordinates are decoded source-image pixels with a top-left origin. Pass all positive and negative clicks on every call. In single-call mode the helper encodes the image once and returns one refined mask. The output is an 8-bit grayscale PNG at source dimensions (`0` outside, `255` inside). Use `--precision bf16` to run the vision trunk in BF16; default `fp32` is the reference mode. Transparent input pixels are composited over neutral gray before encoding, so hidden RGB under zero alpha does not affect segmentation.
+
+## Resident worker
+
+Start `sam3-click --model /path/to/bundle --worker`. Write one JSON object per
+line to stdin and read one JSON object per line from stdout. There is no startup
+handshake. A request looks like this.
+
+```json
+{"id":"request-uuid","image":"/path/to/revision.png","output":"/path/to/unique-mask.png","points":["+120,90","-310,140"]}
+```
+
+The image must be an absolute path to an immutable document revision. The worker
+retains only the most recent embedding, keyed by that path. Use a new path for
+each revision and a fresh output path for each request. The worker refuses to
+overwrite existing outputs. A successful response contains `id`, `ok`, `hit`, and
+`load_us`, `encode_us`, `decode_us` in microseconds. Load time is reported
+on the first request and encode time is zero on a hit. Encoding time includes
+reading and compositing the image. Decoding time excludes writing the PNG.
+Failures return `{"id":"request-uuid","ok":false}` and details on stderr.
+Closing stdin terminates the worker.

@@ -82,3 +82,36 @@ reflect frequency, thermal state or unrelated system load.
 python3 -B benchmarks/image_studio/report.py "$out"
 python3 -B -m unittest discover -s spec -p 'image_studio_*_test.py'
 ```
+
+## SAM 3 clicks
+
+Use a local Studio build and the [native SAM 3 helper](../../scripts/sam3/README.md).
+Set `QWEN_IMAGE21_MODEL_DIR`, `QWEN_IMAGE21_GGUF`, `SAM3_CLICK_BIN` and
+`SAM3_MODEL_BUNDLE`. The sample plan expects two 512×512 PNGs named
+`table.png` and `person.png`. To exercise your own images, edit a copy of
+`sam3_cases.json`. Each entry pairs an image stem with the full list of
+signed point coordinates for that click. Use identical files in both runs.
+
+```sh
+studio=/path/to/qwen_image21_studio
+assets=/path/to/images
+plan=benchmarks/image_studio/sam3_cases.json
+out=$(mktemp -d)
+SAM3_RESIDENT=0 python3 -B benchmarks/image_studio/sam3.py "$studio" "$assets" "$plan" "$out/once"
+SAM3_RESIDENT=1 python3 -B benchmarks/image_studio/sam3.py "$studio" "$assets" "$plan" "$out/resident" --reference "$out/once"
+```
+
+Each run starts a fresh loopback Studio and uploads the images before timing.
+Latency covers the HTTP request through the last response byte, excluding
+browser rendering. The first click includes model load. A switch is the first
+click on a different document. A repeat may use entirely different points.
+The resident run checks load and encode events against that sequence and
+compares every PNG byte with the reference. Filesystem caches can affect
+first-click times. Repeat in the opposite order to check for this effect.
+
+`results.json` reports milliseconds and bytes. The macOS sampler polls Studio
+and its descendants every 5 ms and tracks peak summed physical footprint
+and summed RSS separately. Short peaks can be missed and RSS can count shared
+pages multiple times. The helper lifetime peak is the largest individual
+child high-water mark. The final footprint is sampled 200 ms after the
+last click, while the resident model is still loaded.

@@ -151,6 +151,8 @@ dependencies = [
  "eyre",
  "image",
  "sam3rs",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
