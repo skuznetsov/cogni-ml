@@ -214,6 +214,41 @@ cache path. The [timing comparison](metal-kernel-audit-m2-max.md)
 found no consistent improvement for full requests. Leave the flag
 unset for the normal staged kernels.
 
+### Interleaved Q8 projections on cached steps
+
+Enable the existing 4×8 static path and four-channel weights in the
+resident generation worker's environment before launch. The
+[benchmark profile](../benchmarks/image_studio/baseline-env.json)
+already sets the first four switches.
+
+```sh
+export QWEN_IMAGE21_LONG_ORDERED_PROJECTIONS=1
+export QWEN_IMAGE21_Q8_REGISTER4=1
+export QWEN_IMAGE21_Q8_STATIC_SLOTS=1
+export QWEN_IMAGE21_Q8_STATIC_8_ROWS=1
+export QWEN_IMAGE21_Q8_VEC4=1
+```
+
+Leave Q8 batching and register reuse enabled. Unset the last switch or
+set it to `0` for the original layout.
+
+The route requires an M2 Max, a single 1024×1024 target with a text-only
+prefix, the dense cached suffix and 4096×4096 Q8_0 weights. The first
+step, references, paired requests, other sizes and other quantizations
+keep their existing routes. The worker packs four output channels at
+a time into one private 17 MiB buffer owned by the prefix cache. Each
+projection consumes its weights before the next pack in the serial
+Metal encoder. The buffer is released when the cache closes.
+
+With `QWEN_IMAGE21_ATTENTION_ROUTE_TRACE=1`, a 12-step run of the Q4
+checkpoint should record `qwen_image21_q8_vec4_dispatches count=1056
+allocations=1 scratch_bytes=17825792` (11 cached steps × 32 layers ×
+Q, K and attention output). The control has no such dispatch record.
+The [projection replay](../benchmarks/image_studio/q8_vec4/README.md)
+also supports isolated comparison on captured inputs.
+
+### Resident handoff verification and paired requests
+
 For parity checks, also set `COGNI_IMAGE_DUMP_GPU_LATENTS=1` to write
 the usual final latent file after decode. Leave this flag unset for
 normal generation. With Studio timing enabled, `resident_path=1`

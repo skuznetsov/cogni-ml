@@ -51,6 +51,7 @@ before dispatch and checked byte by byte after completion, including the
 warm-ups and duplicate controls. The runner also checks each saved B output
 with `cmp`. Pack time is separate and excludes weight verification.
 
-Review the load transformation when the source helper changes. An isolated
-replay cannot establish performance or byte parity across a full render.
+The replay now compiles both specializations of the serving shader and uses
+the worker's packer. It times packing and projection separately. Only a
+resident run exercises scratch reuse in the same encoder across projections.
 See the [measured results](../../../docs/metal-kernel-audit-m2-max.md).

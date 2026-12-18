@@ -854,18 +854,32 @@ kernel void qi21_q8_0_register_reuse4x4_matmul(
 #endif
 
     const uint blocks_per_row = in_dim / 32;
+#ifdef QI21_Q8_VEC4
+    const uint base = (first_output_row / 4) * blocks_per_row;
+    device const char4* quants = reinterpret_cast<device const char4*>(weights);
+    device const half4* scales = reinterpret_cast<device const half4*>(weights + in_dim * out_dim);
+#else
     const uint bytes_per_row = blocks_per_row * 34;
     device const qi21_q8_0_block* weight_row0 =
         (device const qi21_q8_0_block*)(weights + first_output_row * bytes_per_row);
     device const qi21_q8_0_block* weight_row1 = weight_row0 + blocks_per_row;
     device const qi21_q8_0_block* weight_row2 = weight_row1 + blocks_per_row;
     device const qi21_q8_0_block* weight_row3 = weight_row2 + blocks_per_row;
+#endif
     float sums0[SlotCount] = {0.0f};
     float sums1[SlotCount] = {0.0f};
     float sums2[SlotCount] = {0.0f};
     float sums3[SlotCount] = {0.0f};
 
     for (uint block = 0; block < blocks_per_row; ++block) {
+#ifdef QI21_Q8_VEC4
+        const float4 scale = float4(scales[base + block]);
+        const float4 quant = float4(quants[(base + block) * 32 + lane]);
+        const float scale0 = scale.x, quant0 = quant.x;
+        const float scale1 = scale.y, quant1 = quant.y;
+        const float scale2 = scale.z, quant2 = quant.z;
+        const float scale3 = scale.w, quant3 = quant.w;
+#else
         const float scale0 = (float)weight_row0[block].scale;
         const float quant0 = (float)weight_row0[block].values[lane];
         const float scale1 = (float)weight_row1[block].scale;
@@ -874,6 +888,7 @@ kernel void qi21_q8_0_register_reuse4x4_matmul(
         const float quant2 = (float)weight_row2[block].values[lane];
         const float scale3 = (float)weight_row3[block].scale;
         const float quant3 = (float)weight_row3[block].values[lane];
+#endif
         const uint column = block * 32 + lane;
 #ifdef QI21_Q8_STATIC_SLOTS
         #pragma unroll

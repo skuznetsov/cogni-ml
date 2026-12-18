@@ -266,6 +266,59 @@ describe ML::GGUF::QwenImage21MetalBlock do
       end
     end
 
+    it "reuses one Q8 packing buffer for distinct projections in a serial encoder" do
+      pending!("Metal is unavailable") unless ML::GGUF::QwenImage21MetalBlock.available?
+      pending!("M2 Max only") unless ML::Metal::Device.instance.name == "Apple M2 Max"
+      flags = %w(QWEN_IMAGE21_Q8_REGISTER_REUSE QWEN_IMAGE21_Q8_REGISTER4 QWEN_IMAGE21_Q8_STATIC_SLOTS QWEN_IMAGE21_Q8_STATIC_8_ROWS)
+      prior = flags.map { |key| ENV[key]? }
+      workspace = ML::GGUF::QwenImage21MetalQ8::Vec4Workspace.new
+      width = 4096
+      weights = Array.new(2) { qwen_image21_resident_q8_weight(width, width) }
+      # Make the very next write to the scratch buffer observably different.
+      (width * width // 32).times { |block| weights[1].raw[block * 34 + 2] ^= 0x55_u8 }
+      input = ML::MetalBuffer.from_array(qwen_image21_resident_matrix(width, width, 3))
+      outputs = Array.new(4) { ML::MetalBuffer.new(input.size) }
+      begin
+        flags.each { |key| ENV[key] = "1" }
+        command = ML::Metal::CommandBuffer.new
+        encoder = ML::Metal::ComputeEncoder.new(command)
+        # Exercise both pipeline cache keys in the same process and issue
+        # both packed projections back-to-back without a host wait.
+        [nil, workspace].each_with_index do |scratch, route|
+          weights.each_with_index do |weight, i|
+            ML::GGUF::QwenImage21MetalQ8.encode_matmul_to_buffer(
+              encoder, weight, input, outputs[2 * route + i], width,
+              long_projection_tiles: true, vec4: scratch,
+            ).should be_true
+          end
+        end
+        encoder.end_encoding
+        command.commit
+        command.wait
+        packed = workspace.@buffer.not_nil!
+        packed.size.should eq(17_i64 * 1024 * 1024)
+        packed.storage_mode.private?.should be_true
+        output = outputs.map { |buf| Bytes.new(buf.contents.as(UInt8*), buf.size.to_i32) }
+        (output[0] == output[1]).should be_false
+        (output[0] == output[2]).should be_true
+        (output[1] == output[3]).should be_true
+        workspace.close
+        packed.valid?.should be_false
+      ensure
+        workspace.close
+        outputs.each(&.release)
+        input.release
+        weights.each { |weight| weight.fallback_metal_buffer.release }
+        flags.zip(prior).each do |key, value|
+          if value
+            ENV[key] = value
+          else
+            ENV.delete(key)
+          end
+        end
+      end
+    end
+
     it "preserves Q8_0 NaN propagation across paired output channels" do
       pending!("Metal is unavailable") unless ML::GGUF::QwenImage21MetalBlock.available?
       batch = 9

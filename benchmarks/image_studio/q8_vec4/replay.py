@@ -1,6 +1,5 @@
 """Replay frozen Qwen Image Q8 projections without touching the serving shaders."""
 import argparse
-import hashlib
 import json
 import math
 import os
@@ -13,38 +12,17 @@ import subprocess
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 SHADER = ROOT / "src/ml/metal/kernels/qwen_image21/qwen_image21.metal"
-HELPER_SHA = "0747c20533f2aa50ea9a0dd2cdd75a2ec079aa4c25e433ac3930a4014f393548"
 DEFINES = "#define QI21_Q8_STATIC_SLOTS 1\n#define QI21_Q8_STATIC_8_ROWS 1\n"
-
-
-def interleave(source):
-    """Replace only the four row pointers and loads in the existing 4x8 kernel."""
-    fn = source.index("static inline void qi21_q8_0_register_reuse4_slots(")
-    end = source.index("\n}", fn) + 2
-    if hashlib.sha256(source[fn:end].encode()).hexdigest() != HELPER_SHA:
-        raise ValueError("Q8 helper changed. Review the load regions before replay.")
-    pointers = source.index("    const uint bytes_per_row =", fn)
-    sums = source.index("    float sums0[SlotCount]", pointers)
-    loads = source.index("        const float scale0 =", sums)
-    column = source.index("        const uint column =", loads)
-    return (source[:pointers] + """    const uint base = (first_output_row / 4) * blocks_per_row;
-    device const char4* quants = reinterpret_cast<device const char4*>(weights);
-    device const half4* scales = reinterpret_cast<device const half4*>(weights + in_dim * out_dim);
-""" + source[sums:loads] + """        const float4 scale = float4(scales[base + block]);
-        const float4 quant = float4(quants[(base + block) * 32 + lane]);
-        const float scale0 = scale.x, quant0 = quant.x;
-        const float scale1 = scale.y, quant1 = quant.y;
-        const float scale2 = scale.z, quant2 = quant.z;
-        const float scale3 = scale.w, quant3 = quant.w;
-""" + source[column:])
 
 
 def build(out):
     source = SHADER.read_text()
-    (out / "vec4.metal").write_text(DEFINES + interleave(source))
+    if "#ifdef QI21_Q8_VEC4" not in source:
+        raise ValueError("Missing Qwen Q8 four-channel specialization")
+    (out / "vec4.metal").write_text(DEFINES + "#define QI21_Q8_VEC4 1\n" + source)
     (out / "baseline.metal").write_text(DEFINES + source)
-    for name in ("probe.cr", "pack.metal"):
-        shutil.copyfile(HERE / name, out / name)
+    shutil.copyfile(HERE / "probe.cr", out / "probe.cr")
+    shutil.copyfile(SHADER.with_name("q8_pack.metal"), out / "pack.metal")
     env = os.environ.copy()
     paths = subprocess.check_output(["crystal", "env", "CRYSTAL_PATH"], text=True).strip()
     env["CRYSTAL_PATH"] = str(ROOT) + os.pathsep + paths

@@ -242,6 +242,32 @@ module ML::GGUF
   # Experimental Q8_0 batch projection kept local to Qwen-Image. The general
   # Qwen 3.5 quantized route and all non-Q8_0 weights remain unchanged.
   module QwenImage21MetalQ8
+    VEC4_BYTES = 4096_i64 * (4096 // 32) * 34
+
+    def self.vec4_enabled?(long_tiles : Bool, shape : StaticArray(Int32, 3)?,
+                           setting : String? = ENV["QWEN_IMAGE21_Q8_VEC4"]?) : Bool
+      setting == "1" && long_tiles && shape == StaticArray[1, 64, 64]
+    end
+
+    # The prefix owner serializes cached steps and drains each stack before
+    # invalidation. Only the first eligible projection allocates GPU storage.
+    class Vec4Workspace
+      @buffer : ML::MetalBuffer?
+
+      def buffer : ML::MetalBuffer
+        @buffer ||= begin
+          scratch = ML::MetalBuffer.new(VEC4_BYTES, ML::StorageMode::Private)
+          QwenImage21MetalAttentionRouteDiagnostics::TRACE.record_vec4_allocation
+          scratch
+        end
+      end
+
+      def close : Nil
+        @buffer.try(&.release)
+        @buffer = nil
+      end
+    end
+
     def self.register_reuse_enabled?(device_name : String, batch : Int32, override : String?) : Bool
       case override
       when "0"
@@ -264,6 +290,7 @@ module ML::GGUF
         encoder : ML::Metal::ComputeEncoder, weight : QuantWeight,
         input : ML::MetalBuffer, output : ML::MetalBuffer, batch : Int32,
         *, fast_mma : Bool = false, route_batch : Int32? = nil, long_projection_tiles : Bool = false,
+        vec4 : QwenImage21MetalQ8::Vec4Workspace? = nil,
       ) : Bool
         false
       end
@@ -272,11 +299,14 @@ module ML::GGUF
       REGISTER4_KERNEL             = "qi21_q8_0_register_reuse4x4_matmul"
       STATIC_REGISTER4_KERNEL      = "qi21_q8_0_register_reuse4x4_static_matmul"
       STATIC_REGISTER8_ROWS_KERNEL = "qi21_q8_0_register_reuse4x8_static_matmul"
+      PACK_KERNEL = "qi21_pack_q8_channels4"
+      PACK_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen_image21/q8_pack.metal") }}
 
       def self.encode_matmul_to_buffer(
         encoder : ML::Metal::ComputeEncoder, weight : QuantWeight,
         input : ML::MetalBuffer, output : ML::MetalBuffer, batch : Int32,
         *, fast_mma : Bool = false, route_batch : Int32? = nil, long_projection_tiles : Bool = false,
+        vec4 : QwenImage21MetalQ8::Vec4Workspace? = nil,
       ) : Bool
         return false unless weight.type.q8_0? && batch > 0 && weight.out_dim > 0 && weight.in_dim > 0 && weight.in_dim % 32 == 0
         return false unless weight.raw.size.to_i64 == weight.out_dim.to_i64 * (weight.in_dim // 32) * 34_i64
@@ -313,7 +343,24 @@ module ML::GGUF
             end
           end
         {% end %}
-        encoder.set_pipeline(pipeline(name))
+        interleaved = false
+        if vec4 && long_projection_tiles && batch == 4096 && selection_batch == 4096 &&
+           name == STATIC_REGISTER8_ROWS_KERNEL && weight_offset.even?
+          # The resident encoder is serial. Encode pack, consume and the next
+          # overwrite in order, with no extra command buffer or CPU wait.
+          scratch = vec4.buffer
+          packer = ML::Metal::PipelineCache.get(PACK_KERNEL) do
+            ML::Metal::ComputePipeline.new(PACK_KERNEL, PACK_SOURCE)
+          end
+          encoder.set_pipeline(packer)
+          encoder.set_buffer(weight_buffer, 0, offset: weight_offset)
+          encoder.set_buffer(scratch, 1, ML::Metal::BufferAccess::Write)
+          encoder.dispatch_threadgroups({4096 * 4096 // (4 * 128), 1, 1}, {128, 1, 1})
+          weight_buffer = scratch
+          weight_offset = 0_i64
+          interleaved = true
+        end
+        encoder.set_pipeline(pipeline(name, interleaved))
         encoder.set_buffer(weight_buffer, 0, offset: weight_offset)
         encoder.set_buffer(input, 1)
         encoder.set_buffer(output, 2, ML::Metal::BufferAccess::Write)
@@ -322,6 +369,7 @@ module ML::GGUF
         encoder.set_value(batch.to_u32, 5)
         if name == STATIC_REGISTER8_ROWS_KERNEL
           encoder.dispatch_threadgroups({weight.out_dim // 16, (batch + 7) // 8, 1}, {128, 1, 1})
+          QwenImage21MetalAttentionRouteDiagnostics::TRACE.record_vec4_q8 if interleaved
         elsif name == REGISTER4_KERNEL || name == STATIC_REGISTER4_KERNEL
           encoder.dispatch_threadgroups({weight.out_dim // 16, (batch + 3) // 4, 1}, {128, 1, 1})
         elsif name == "qi21_q8_0_register_reuse_matmul"
@@ -332,13 +380,16 @@ module ML::GGUF
         true
       end
 
-      private def self.pipeline(name : String) : ML::Metal::ComputePipeline
-        ML::Metal::PipelineCache.get(name) do
+      private def self.pipeline(name : String, interleaved : Bool) : ML::Metal::ComputePipeline
+        # A shared entry point with different weight ABIs must never alias.
+        ML::Metal::PipelineCache.get(interleaved ? "#{name}_vec4" : name) do
           source = case name
                    when STATIC_REGISTER4_KERNEL
                      "#define QI21_Q8_STATIC_SLOTS 1\n" + SOURCE
                    when STATIC_REGISTER8_ROWS_KERNEL
-                     "#define QI21_Q8_STATIC_SLOTS 1\n#define QI21_Q8_STATIC_8_ROWS 1\n" + SOURCE
+                     flags = "#define QI21_Q8_STATIC_SLOTS 1\n#define QI21_Q8_STATIC_8_ROWS 1\n"
+                     flags += "#define QI21_Q8_VEC4 1\n" if interleaved
+                     flags + SOURCE
                    else
                      SOURCE
                    end
@@ -793,6 +844,7 @@ module ML::GGUF
     getter prefix_output_buffer : ML::MetalBuffer
     property prefix_output : Array(Float32)
     property raw_certificate : QwenImage21MetalRawPrefixCertificate?
+    getter q8_workspace = QwenImage21MetalQ8::Vec4Workspace.new
 
     @closed = false
 
@@ -880,6 +932,7 @@ module ML::GGUF
       @k_buffers.each(&.release)
       @v_buffers.each(&.release)
       @prefix_output_buffer.release
+      @q8_workspace.close
       @k_buffers.clear
       @v_buffers.clear
     end
@@ -1061,6 +1114,18 @@ module ML::GGUF
       @dispatches = Hash(Dispatch, Int64).new(0_i64)
       @mutex = Mutex.new
       @fast_q8_dispatches = 0_i64
+      @vec4_dispatches = 0_i64
+      @vec4_allocations = 0_i64
+    end
+
+    def record_vec4_q8 : Nil
+      return unless @enabled
+      @mutex.synchronize { @vec4_dispatches += 1_i64 }
+    end
+
+    def record_vec4_allocation : Nil
+      return unless @enabled
+      @mutex.synchronize { @vec4_allocations += 1_i64 }
     end
 
     def record_selected(
@@ -1091,9 +1156,14 @@ module ML::GGUF
           "query_tokens=#{dispatch[:query_tokens]} dispatches=#{count}"
         end.sort
         lines << "qwen_image21_fast_mma_q8_dispatches count=#{@fast_q8_dispatches}" if @fast_q8_dispatches > 0
+        if @vec4_dispatches > 0 || @vec4_allocations > 0
+          lines << "qwen_image21_q8_vec4_dispatches count=#{@vec4_dispatches} allocations=#{@vec4_allocations} scratch_bytes=#{QwenImage21MetalQ8::VEC4_BYTES}"
+        end
         if reset
           @dispatches.clear
           @fast_q8_dispatches = 0_i64
+          @vec4_dispatches = 0_i64
+          @vec4_allocations = 0_i64
         end
         lines
       end
@@ -1324,11 +1394,12 @@ module ML::GGUF
         encoder : ML::Metal::ComputeEncoder, weight : QuantWeight,
         input : ML::MetalBuffer, output : ML::MetalBuffer, batch : Int32,
         *, fast_mma : Bool = false, route_batch : Int32? = nil, long_projection_tiles : Bool = false,
+        vec4 : QwenImage21MetalQ8::Vec4Workspace? = nil,
       ) : Bool
         if (fast_mma || q8_batch_enabled?(batch, route_batch)) && weight.type.q8_0?
           return true if QwenImage21MetalQ8.encode_matmul_to_buffer(
             encoder, weight, input, output, batch,
-            fast_mma: fast_mma, route_batch: route_batch, long_projection_tiles: long_projection_tiles,
+            fast_mma: fast_mma, route_batch: route_batch, long_projection_tiles: long_projection_tiles, vec4: vec4,
           )
         end
         encode_shared_projection(encoder, weight, input, output, batch,
@@ -1339,6 +1410,7 @@ module ML::GGUF
         encoder : ML::Metal::ComputeEncoder, weight : QuantWeight,
         input : ML::MetalBuffer, output : ML::MetalBuffer, batch : Int32,
         *, fast_mma : Bool = false, route_batch : Int32? = nil, long_projection_tiles : Bool = false,
+        vec4 : QwenImage21MetalQ8::Vec4Workspace? = nil,
       ) : Bool
         if weight.type.bf16?
           return QwenImage21MetalBF16.encode_matmul_to_buffer(
@@ -1347,7 +1419,7 @@ module ML::GGUF
         end
         encode_quant_projection(
           encoder, weight, input, output, batch,
-          fast_mma: fast_mma, route_batch: route_batch, long_projection_tiles: long_projection_tiles,
+          fast_mma: fast_mma, route_batch: route_batch, long_projection_tiles: long_projection_tiles, vec4: vec4,
         )
       end
 
@@ -1356,20 +1428,21 @@ module ML::GGUF
         input : ML::MetalBuffer, q : ML::MetalBuffer, k : ML::MetalBuffer,
         v : ML::MetalBuffer, batch : Int32,
         *, fast_mma : Bool = false, route_batch : Int32? = nil, long_projection_tiles : Bool = false,
+        vec4 : QwenImage21MetalQ8::Vec4Workspace? = nil,
       ) : Bool
         has_bf16 = weights.to_q.type.bf16? || weights.to_k.type.bf16? || weights.to_v.type.bf16?
         if has_bf16 || fast_mma || q8_batch_enabled?(batch, route_batch)
           return encode_qkv_projection(
                    encoder, weights.to_q, input, q, batch,
-                   fast_mma: fast_mma, route_batch: route_batch, long_projection_tiles: long_projection_tiles,
+                   fast_mma: fast_mma, route_batch: route_batch, long_projection_tiles: long_projection_tiles, vec4: vec4,
                  ) &&
                  encode_qkv_projection(
                    encoder, weights.to_k, input, k, batch,
-                   fast_mma: fast_mma, route_batch: route_batch, long_projection_tiles: long_projection_tiles,
+                   fast_mma: fast_mma, route_batch: route_batch, long_projection_tiles: long_projection_tiles, vec4: vec4,
                  ) &&
                  encode_qkv_projection(
                    encoder, weights.to_v, input, v, batch,
-                   fast_mma: fast_mma, route_batch: route_batch, long_projection_tiles: long_projection_tiles,
+                   fast_mma: fast_mma, route_batch: route_batch, long_projection_tiles: long_projection_tiles, vec4: vec4,
                  )
         end
         Qwen35Metal.encode_matmul_many_to_buffers(
@@ -1947,6 +2020,7 @@ module ML::GGUF
         long_projection_tiles = !!resident_input && QwenImage21MetalAttentionPolicy.long_cached_projection_tiles?(
           ML::Metal::Device.instance.name, config.heads, config.head_dim, image_ids, prefix_tokens, dense_attention,
         )
+        vec4 = cache.q8_workspace if QwenImage21MetalQ8.vec4_enabled?(long_projection_tiles, cached_shape)
         fast_q8, fast_attention = if resident_input && config.head_dim == 128 && config.heads == 32
                                     QwenImage21MetalFastMmaPolicy.routes(
                                       ML::Metal::Device.instance.name, image_ids, valid, prefix_tokens,
@@ -2038,7 +2112,7 @@ module ML::GGUF
                 {weights.to_v, active_v_buf, "v_projection"} }.each do |weight, output, phase|
                 unless encode_qkv_projection(
                          encoder, weight, norm1_buf, output, active_tokens,
-                         fast_mma: fast_q8, long_projection_tiles: long_projection_tiles,
+                         fast_mma: fast_q8, long_projection_tiles: long_projection_tiles, vec4: vec4,
                        )
                   raise ArgumentError.new("no resident Metal route for #{phase}")
                 end
@@ -2047,7 +2121,7 @@ module ML::GGUF
             else
               unless encode_qkv(
                        encoder, weights, norm1_buf, q_buf, active_k_buf, active_v_buf, active_tokens,
-                       fast_mma: fast_q8, long_projection_tiles: long_projection_tiles,
+                       fast_mma: fast_q8, long_projection_tiles: long_projection_tiles, vec4: vec4,
                      )
                 raise ArgumentError.new("no resident Metal route for Q/K/V projections")
               end
@@ -2077,7 +2151,7 @@ module ML::GGUF
             command, encoder = phase_boundary(probe, command, encoder, "attention")
             unless encode_quant_projection(
                      encoder, weights.to_out, attended_buf, projected_buf, active_tokens,
-                     fast_mma: fast_q8, long_projection_tiles: long_projection_tiles,
+                     fast_mma: fast_q8, long_projection_tiles: long_projection_tiles, vec4: vec4,
                    )
               raise ArgumentError.new("no resident Metal route for attention output projection")
             end

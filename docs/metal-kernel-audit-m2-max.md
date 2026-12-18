@@ -1,5 +1,57 @@
 # Metal kernel audit on M2 Max
 
+## Resident Qwen Image Q8 on December 17
+
+A single release build based on `0cccc1dd` ran the four
+[Studio prompts](../benchmarks/image_studio/cases.json) on M2 Max at
+1024×1024 and 12 steps with staged attention and the Q4 checkpoint.
+The [interleaved route](qwen-image21-studio.md#interleaved-q8-projections-on-cached-steps)
+ran first (B), followed by a fresh Studio process with the original layout
+(A). The only changed compute setting was `QWEN_IMAGE21_Q8_VEC4`. Each
+process kept its conditioning and generation workers through all four
+requests. The first request was cold. All three subsequent VAE loads
+hit the cache.
+
+| Prompt | A wall s | B wall s | A denoise s | B denoise s | A steps 2–12 s | B steps 2–12 s |
+|---|---:|---:|---:|---:|---:|---:|
+| type | 360.377 | 295.317 | 302.377 | 233.332 | 270.656 | 207.326 |
+| layout | 347.906 | 307.640 | 322.987 | 283.347 | 291.096 | 251.897 |
+| materials | 340.771 | 311.840 | 321.445 | 292.205 | 286.393 | 258.973 |
+| scene | 339.415 | 306.911 | 319.548 | 287.588 | 286.808 | 254.647 |
+
+Wall time fell from 1388.470 to 1221.707 seconds (12.01%). The cold
+request exaggerates the difference. Its unchanged first step took
+31.638 seconds on A and 25.726 on B. Across the three warm requests,
+wall time fell 9.89%, the first step fell 2.08% and cached steps fell
+11.43%, including all packing. Each of the 44 cached steps was faster
+on B. These measurements share one run order and GPU conditions can
+drift. Keep the route opt-in pending a reversed-order replication.
+
+Each B job recorded 1,056 packed projections (11 steps × 32 layers ×
+three projections) and one 17 MiB private Metal allocation. A recorded
+none. Both generation workers reached the same lifetime Metal buffer
+high-water mark of 28,257,170,000 bytes. The peak simultaneous physical
+footprint of Studio, conditioning and generation sampled at about 20 Hz
+was 27.305 GiB on A and 27.152 GiB on B. Sampling began after worker
+startup and joined B during the first denoise. Darwin's generation-only
+lifetime peaks were 27.142 and 26.989 GiB. Treat the small footprint
+difference as measurement variation. A half-second process-tree sampler
+missed the brief cold peak.
+
+Byte comparisons passed for conditioning, all 48 step latents, four
+final latents and all native and served PNGs, both between arms and
+against the saved q-A1 controls. No fallback occurred. The serial encoder
+test also alternated two distinct matrices and checked both results
+against the original pipeline. The updated projection replay on type
+step 7 matched 234 outputs across nine inputs, with 36 of 36 balanced
+groups favoring the interleaved reads (−23.75% excluding packing).
+
+Local evidence in `generation-quality/qwen-resident-vec4-H8ASu1/`
+includes `release.sha256`, `REPORT.md`, `frames.csv`, `steps.csv`,
+`verify/audit.json`, the driver and the replay. Recheck byte equality
+and memory after shader, cache lifetime, command scheduling, model,
+geometry or device changes.
+
 ## Qwen Image 2.1 four-channel Q8 replay on December 17
 
 The [replay](../benchmarks/image_studio/q8_vec4/README.md) isolates the Q8_0
@@ -33,11 +85,8 @@ quant, a scale and the final output byte.
 
 The packer took 0.329 ms per 17 MiB matrix on the first panel (median of
 warm medians, timed separately). It never expands weights to floating
-point. Try one reusable buffer on the resident 4096-row cache hit before
-considering a persistent 96-matrix copy (1.594 GiB). Verify the GPU
-dependency between each read and the next overwrite, full-step bytes
-and memory first. This experiment leaves Studio unchanged. The candidate
-has no end-to-end latent, PNG or wall-time result yet.
+point. The resident experiment above tests a single reusable buffer.
+Retaining 96 packed matrices would cost 1.594 GiB.
 
 Local evidence under `generation-quality/qwen-q8-vec4-q82Qhv/` includes
 `REPORT.md`, `loads.diff`, `audit.json`, `groups.csv`, `bytes.csv`, the capture

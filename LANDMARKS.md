@@ -6,6 +6,16 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Qwen Image resident Q8 packing, 2026-12-17]
+
+On M2 Max, `QWEN_IMAGE21_Q8_VEC4=1` specializes the cached 4×8 Q8 path
+for one 1024-square target. The prefix cache owns one 17 MiB private
+buffer. Serial pack and consume ordering must survive any encoder changes.
+All 48 step latents and four PNG pairs matched in the
+[resident panel](docs/metal-kernel-audit-m2-max.md#resident-qwen-image-q8-on-december-17).
+Warm wall time fell 9.89% in one B-then-A run. Keep opt-in until replicated
+in the opposite order. Recheck reuse if command scheduling changes.
+
 ### [Image Studio warmed energy panel, 2026-12-17]
 
 At native revision `b388c04f`, paired staged/direct 1024-square 12-step
