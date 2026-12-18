@@ -6,6 +6,15 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Qwen Image Q5_K staging replay, 2026-12-17]
+
+Keep the stock input-first MM128 gate/up path on M2 Max. The
+[four-channel replay](docs/metal-kernel-audit-m2-max.md#qwen-image-q5_k-four-channel-replay-on-december-17)
+matched six FP32 tensors in 630 dispatches. None of 72 prepacked or
+36 pack-inclusive groups improved. The best variant used 128 loaders
+and took 0.44% longer even with packing excluded. Reopen for a changed
+tile, staging algorithm, geometry or device. The Q8 decision is separate.
+
 ### [Qwen Image resident Q8 packing, 2026-12-17]
 
 On M2 Max, `QWEN_IMAGE21_Q8_VEC4=1` specializes the cached 4×8 Q8 path

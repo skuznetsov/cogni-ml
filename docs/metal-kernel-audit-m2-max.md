@@ -1,5 +1,35 @@
 # Metal kernel audit on M2 Max
 
+## Qwen Image Q5_K four-channel replay on December 17
+
+The [Q5_K replay](../benchmarks/image_studio/q5k_vec4/README.md) used
+the Q4 checkpoint and the input-first MM128 shader from `71f174c6` on
+M2 Max. The saved 1024×1024 inputs cover type step 7 and scene step 12
+of 12, layers 0, 15 and 31. Stock captures matched the saved Studio
+latents at the first and selected steps. Only the weight staging changed.
+The 66 MiB packed matrix stays compressed until the threadgroup loads
+each K32 panel. The original K8 MMA sequence and stores are unchanged.
+
+| Loaders | Stock ms | Prepacked ms | Change | Matched stock ms | Pack + project ms | Change | A/A median absolute change |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 64 | 84.040 | 86.063 | +2.41% | 83.535 | 86.467 | +3.51% | 0.19% |
+| 128 | 82.809 | 83.176 | +0.44% | 82.828 | 84.430 | +1.93% | 0.09% |
+| 256 | 83.222 | 88.947 | +6.88% | 82.905 | 90.184 | +8.78% | 0.14% |
+
+Each cell reports mean GPU time per projection against controls in the
+same balanced groups. The prepacked route won 0 of 72 groups. Including
+packing in the same command buffer won 0 of 36. All 630 outputs matched
+the six saved FP32 tensors byte for byte, including 252 candidate outputs,
+controls and warm-ups. Eighteen of those candidate checks started from
+poisoned packed weights. The 18 saved candidate files also passed `cmp`.
+
+Keep the existing Q5_K path. The stock kernel already shares a decoded
+panel across 128 rows. This experiment cannot isolate the cost of the
+remaining MMA and staging work or predict whole-frame timing. Revisit
+if the tile, staging algorithm, device or projection shape changes.
+Local evidence in `generation-quality/qwen-q5k-vec4-CgxEiw/` includes
+`REPORT.md`, `audit.json`, `groups.csv` and the six cases in `final/`.
+
 ## Resident Qwen Image Q8 on December 17
 
 A single release build based on `0cccc1dd` ran the four
