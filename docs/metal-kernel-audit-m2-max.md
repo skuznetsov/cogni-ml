@@ -1,5 +1,42 @@
 # Metal kernel audit on M2 Max
 
+## Qwen Image warm Q5_K crossover on December 17
+
+At `a026016d` a benchmark-only selector set the existing Q5_K flag
+before each serial Studio request. The same three processes handled
+two excluded type warmups (A, B) and all eight measured frames on
+M2 Max. A used 32×32 and B used 64×16 for cached gate/up. Both used
+the Q4 GGUF, Q8 Vec4, 1024×1024, 12 Euler steps and latent capture.
+
+| Prompt (seed) | Order | Wall A → B (s) | Denoise A → B (s) | Active MHz A → B |
+|---|---|---:|---:|---:|
+| type (1729) | AB | 304.290 → 297.114 | 285.454 → 278.503 | 1127.5 → 1144.4 |
+| layout (2917) | BA | 305.391 → 281.348 | 285.869 → 263.331 | 1118.4 → 1202.9 |
+| materials (4231) | AB | 316.182 → 311.676 | 296.406 → 292.306 | 1087.3 → 1091.7 |
+| scene (6043) | BA | 341.321 → 315.459 | 320.487 → 295.364 | 1005.1 → 1082.0 |
+
+Mean wall fell from 316.796 to 301.399 s (−4.86%). GPU energy per
+frame rose from 8.480 to 8.750 kJ (+3.19%). Both pairs within 3%
+active frequency and 1 °C PMU die were A-first (−1.88% wall).
+The two B-first pairs averaged +7.59% frequency and −7.72% wall.
+The unchanged first step also used 3.94% less GPU time in B.
+An exploratory sum of per-step GPU seconds × active MHz changed
+by +0.05% on step 1 and −1.02% on steps 2–12. Device-wide clocks
+cannot isolate the tile effect. Keep B opt-in.
+
+Sampled peak physical footprint across the three processes was
+17.543 → 17.531 GiB. Both maxima were brief scene samples at ~50 ms
+cadence. The shared session cannot resolve cold peak differences.
+All eight warm requests hit the VAE cache without fallback and
+selected the expected path 352 times each. Direct byte checks
+matched 48/48 step latents, four final latents, four conditioning
+bundles and both PNGs per pair, also against frozen `q-A1`.
+
+Local evidence in `generation-quality/qwen-warm-q5-crossover-DYQvjK/`
+includes `PLAN.md`, `selector.diff`, `REPORT.md`, `frames.csv`, `steps.csv`
+and `verify/audit.json`. Repeat after worker, shader, driver, shape or
+checkpoint changes. Reverse the order for each prompt on a repeat.
+
 ## Qwen Image resident Q5_K C64T16 on December 17
 
 The [opt-in worker path](qwen-image21-studio.md#q5_k-accumulator-geometry-on-cached-steps)
@@ -48,8 +85,8 @@ process and checks that a 129-row call stays on stock.
 Local evidence in `generation-quality/qwen-resident-c64t16-MNfjIj/`
 includes `REPORT.md`, `frames.csv`, `steps.csv`, `verify/audit.json`,
 `replay/summary.json` and `release.sha256`. Repeat after GPU, worker,
-shader, shape or checkpoint changes. Check interleaved warm requests
-and cold memory peaks before changing the default.
+shader, shape or checkpoint changes. The warm crossover above leaves
+the cold peak comparison open.
 
 ## Qwen Image Q5_K MM128 accumulator geometry on December 17
 
