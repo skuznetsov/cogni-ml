@@ -534,6 +534,17 @@ drags adjust the draft against the same original pixels.
   Check the preview on textured surfaces, near other objects and when
   changing surfaces. This estimate cannot reconstruct hidden texture
   or predict new lighting. Rotations and bends keep their usual behavior.
+- **Restore surface texture** uses the same move and background-blending
+  controls. It starts on for automatic selections and off for painted or
+  imported masks. Toggle it to compare the same gesture. **Pattern**
+  continues a repeating design by matching samples on opposite sides
+  of the hole. **Grain** borrows fine detail from nearby patches with
+  similar color and contrast, keeping the fill's lighting. With a detected
+  soft shadow, the grain is applied before the shadow is cast again.
+  The preview caches these samples for the current selection. They do
+  not recover the exact hidden image. **No texture match** keeps the
+  previous fill, including for transparent or feathered selections and
+  regions too large for the local search. Inspect seams before applying.
 
 **Cancel** or Escape discards the draft. **Apply to history** writes one
 PNG revision and clears the paint mask. The server checks the source
@@ -548,7 +559,7 @@ on that revision. New point queries use the native SAM 3 embedding cache when av
 Run the geometry and history checks from the repository root.
 
 ```sh
-node --test web/qwen_image21_studio/drag_{warp,hover,shadow}.test.js
+node --test web/qwen_image21_studio/drag_{warp,hover,shadow,texture}.test.js
 crystal spec -Dcpu_only spec/qwen_image21_studio_store_spec.cr spec/qwen_image21_studio_http_spec.cr
 ```
 

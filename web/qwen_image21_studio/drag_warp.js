@@ -259,13 +259,181 @@
     return { indices, opacity, plate, planes };
   }
 
-  function moveShadow(s, out, dx, dy) {
+  // Look for a repeat in the visible collar, discounting a constant lighting
+  // change over a period. Require agreement across RGB, not just luminance.
+  function texturePeriod(s, ring, pad) {
+    const { w, h, src, exterior } = s;
+    // Bound the search even for a ragged outline with many holes.
+    if (ring.length > 2048) ring=Array.from({length:2048},(_,k)=>ring[Math.floor(k*ring.length/2048)]);
+    let best = null, error = Infinity;
+    for (const axis of [1, w]) for (let period=2; period<=32; period++) {
+      const step = period*axis;
+      let n=0, rr=0, gg=0, bb=0, square=0;
+      for (const i of ring) {
+        if (axis === 1 ? i%w+period >= w : i+step >= w*h) continue;
+        const j=i+step;
+        if (exterior[j] <= pad || src[4*j+3] !== 255) continue;
+        const p=4*i, q=4*j, r=src[p]-src[q], g=src[p+1]-src[q+1], b=src[p+2]-src[q+2];
+        rr+=r; gg+=g; bb+=b; square+=r*r+g*g+b*b;
+        n++;
+      }
+      if (n < ring.length*0.5) continue;
+      const mse=(square-(rr*rr+gg*gg+bb*bb)/n)/(3*n);
+      if (mse < 1 && mse < error) {
+        error=mse;
+        best={ axis, period, drift: [rr/n,gg/n,bb/n] };
+      }
+    }
+    return best;
+  }
+
+  // Interpolate between two visible samples in the same phase of the
+  // pattern. Neither side may wrap, hit transparency or use the foreground.
+  function repeatTexture(s, indices, pad, { axis, period, drift }) {
+    const { w, h, src, exterior, bounds } = s;
+    const rgb = new Uint8ClampedArray(3*indices.length);
+    const lo = (axis === 1 ? bounds[0] : bounds[1])-pad;
+    const hi = (axis === 1 ? bounds[2] : bounds[3])+pad;
+    const limit = axis === 1 ? w : h;
+    for (let k=0; k<indices.length; k++) {
+      const i=indices[k], z=axis === 1 ? i%w : Math.floor(i/w);
+      const a=period*(1+Math.floor((z-lo)/period)), b=period*(1+Math.floor((hi-z)/period));
+      if (z-a < 0 || z+b >= limit) return null;
+      const left=i-axis*a, right=i+axis*b;
+      if (exterior[left] <= pad || exterior[right] <= pad ||
+          src[4*left+3] !== 255 || src[4*right+3] !== 255) return null;
+      for (let c=0;c<3;c++) {
+        const low=src[4*left+c], high=src[4*right+c];
+        if (Math.abs(low-high-drift[c]*(a+b)/period) > 6) return null;
+        rgb[3*k+c]=(b*low+a*high)/(a+b);
+      }
+    }
+    return { indices, rgb, kind: 'pattern' };
+  }
+
+  // Borrow only high-frequency detail from nearby, similarly lit patches.
+  // The existing fill owns the lighting. Never transfer a donor's RGB base.
+  function grainTexture(s, indices, base, mean, contrast, pad, planes) {
+    const { w, h, bounds, src, exterior, area } = s;
+    const size=clamp(Math.round(Math.sqrt(area)/3),12,32);
+    const reach=clamp(Math.round(Math.sqrt(area)),40,160);
+    const [l,t,r,b]=bounds, tiles=[];
+    const tolerance=Math.max(12,Math.min(50,contrast*4));
+    const step=Math.max(6,Math.floor(size/2));
+    for (let y=Math.max(2,t-reach); y<=Math.min(h-size-2,b+reach); y+=step)
+      for (let x=Math.max(2,l-reach); x<=Math.min(w-size-2,r+reach); x+=step) {
+        let square=0, count=0, valid=true, bias=0;
+        for (let v=-2; v<size+2 && valid; v++) for (let u=-2; u<size+2; u++) {
+          const i=(y+v)*w+x+u, p=4*i;
+          if (exterior[i] <= pad || src[p+3] !== 255) { valid=false; break; }
+          const dr=src[p]-mean[0], dg=src[p+1]-mean[1], db=src[p+2]-mean[2];
+          if (Math.max(Math.abs(dr),Math.abs(dg),Math.abs(db)) > tolerance ||
+              Math.max(dr,dg,db)-Math.min(dr,dg,db) > 16) { valid=false; break; }
+          if (u<0 || v<0 || u>=size || v>=size) continue;
+          const dx=src[p+1]-src[p+5], dy=src[p+1]-src[p+4*w+1];
+          square+=dx*dx+dy*dy;
+          bias+=dg;
+          count++;
+        }
+        if (!valid) continue;
+        const rms=Math.sqrt(square/(2*count));
+        if (rms < 0.4*contrast || rms > 1.8*contrast) continue;
+        const score=Math.abs(rms/contrast-1)+Math.abs(bias/count)/tolerance;
+        tiles.push({ x, y, score });
+      }
+    if (tiles.length < 2) return null;
+    tiles.sort((a,b)=>a.score-b.score);
+    // Remove each patch's local color and illumination with a 5x5 box
+    // filter. Overlap adjacent patches to avoid copying a grid of seams.
+    const patches=tiles.slice(0,16).map(tile => {
+      const detail=new Float32Array(3*size*size);
+      for (let y=0;y<size;y++) for (let x=0;x<size;x++) {
+        const i=(tile.y+y)*w+tile.x+x;
+        for (let c=0;c<3;c++) {
+          let sum=0;
+          for (let v=-2;v<=2;v++) for (let u=-2;u<=2;u++) sum+=src[4*(i+v*w+u)+c];
+          detail[3*(y*size+x)+c]=src[4*i+c]-sum/25;
+        }
+      }
+      return detail;
+    });
+    const rgb=new Uint8ClampedArray(3*indices.length);
+    const overlap=4, stride=size-overlap;
+    for (let k=0;k<indices.length;k++) {
+      const i=indices[k], x=i%w-l+stride, y=Math.floor(i/w)-t+stride;
+      const col=Math.floor(x/stride), row=Math.floor(y/stride);
+      const u=x%stride, v=y%stride;
+      const fx=smooth(Math.min(1,(u+0.5)/overlap)), fy=smooth(Math.min(1,(v+0.5)/overlap));
+      let red=0, green=0, blue=0, power=0;
+      for (let dy=0;dy<=(v<overlap ? 1 : 0);dy++) for (let dx=0;dx<=(u<overlap ? 1 : 0);dx++) {
+        const tile=patches[((col-dx)*17+(row-dy)*31)%patches.length];
+        const weight=(dx ? 1-fx : fx)*(dy ? 1-fy : fy);
+        const j=3*((v+dy*stride)*size+u+dx*stride);
+        red+=weight*tile[j]; green+=weight*tile[j+1]; blue+=weight*tile[j+2];
+        power+=weight*weight;
+      }
+      // Preserve grain contrast where independent samples overlap.
+      const scale=1/Math.sqrt(power);
+      const px=i%w, py=Math.floor(i/w);
+      rgb[3*k]=(planes ? planes[0](px,py) : base[4*i])+red*scale;
+      rgb[3*k+1]=(planes ? planes[1](px,py) : base[4*i+1])+green*scale;
+      rgb[3*k+2]=(planes ? planes[2](px,py) : base[4*i+2])+blue*scale;
+    }
+    return { indices, rgb, kind: 'grain' };
+  }
+
+  function surfaceTexture(s, base, shadow, pad) {
+    const { w, h, src, mask, bounds, exterior, area } = s;
+    const [l,t,r,b]=bounds;
+    if (area<60 || area>w*h*0.4 || (r-l+1)*(b-t+1)>300000 || r-l>1024 || b-t>1024 ||
+        l<=pad || t<=pad || r>=w-pad-1 || b>=h-pad-1) return null;
+    const indices=[], ring=[], mean=[0,0,0];
+    let square=0, n=0;
+    for (let y=Math.max(1,t-pad-10);y<=Math.min(h-2,b+pad+10);y++)
+      for (let x=Math.max(1,l-pad-10);x<=Math.min(w-2,r+pad+10);x++) {
+        const i=y*w+x, p=4*i, d=exterior[i];
+        if (d>pad+10) continue;
+        if (src[p+3]!==255 || (mask[i] && mask[i]!==255)) return null;
+        if (d<=pad) { indices.push(i); continue; }
+        ring.push(i);
+        for (let c=0;c<3;c++) mean[c]+=base[p+c];
+        if (d>pad+1) {
+          const dx=src[p+1]-src[p+5], dy=src[p+1]-src[p+4*w+1];
+          square+=dx*dx+dy*dy;
+          n++;
+        }
+      }
+    if (n<40) return null;
+    for (let c=0;c<3;c++) mean[c]/=ring.length;
+    const contrast=Math.sqrt(square/(2*n));
+    if (!shadow && contrast>1.5) {
+      const repeat=texturePeriod(s,ring,pad);
+      if (repeat) return repeatTexture(s,indices,pad,repeat);
+    }
+    if (contrast<0.35 || contrast>18) return null;
+    return grainTexture(s,shadow ? indices.filter(i=>mask[i]) : indices,base,mean,contrast,pad,shadow ? s.shadow.planes : null);
+  }
+
+  function applyTexture(out, layer) {
+    if (!layer) return;
+    const { indices, rgb }=layer;
+    for (let k=0;k<indices.length;k++) {
+      const p=4*indices[k];
+      for (let c=0;c<3;c++) out[p+c]=rgb[3*k+c];
+    }
+  }
+
+  function moveShadow(s, out, dx, dy, texture) {
     const { w, h } = s;
     const { indices, opacity, plate, planes } = s.shadow;
     // Restore first so overlapping footprints cannot compound the old shadow.
     for (let j=0; j<indices.length; j++) {
       const p=4*indices[j];
       for (let c=0; c<3; c++) out[p+c]=plate[3*j+c];
+    }
+    if (texture) {
+      if (s.shadow.texture === undefined) s.shadow.texture=surfaceTexture(s,out,true,2);
+      applyTexture(out,s.shadow.texture);
     }
     for (let j=0; j<indices.length; j++) {
       if (!opacity[j]) continue;
@@ -319,7 +487,7 @@
       const transfer = mode === 'move' && opts.clean && opts.shadow && Number.isInteger(dx) && Number.isInteger(dy);
       if (transfer && s.shadow === undefined) s.shadow = separateShadow(s);
       if (transfer && s.shadow) {
-        moveShadow(s, out, dx, dy);
+        moveShadow(s, out, dx, dy, opts.texture);
       } else {
         // Replace the old foreground with the prepared background.
         const pad=opts.clean?Math.min(3,Math.floor(Math.min(w,h)/110)):0;
@@ -328,6 +496,10 @@
             const i = yy*w+xx;
             if (mask[i] || s.exterior[i]<=pad) for (let c=0;c<4;c++) out[4*i+c] = background[4*i+c];
           }
+        if (mode === 'move' && opts.clean && opts.texture) {
+          if (s.texture === undefined) s.texture=surfaceTexture(s,out,false,pad);
+          applyTexture(out,s.texture);
+        }
       }
       // Bilinear premultiplied foreground sampling and source-over compositing.
       for (let yy = Math.max(0,Math.floor(minY)); yy <= Math.min(h-1,Math.ceil(maxY)); yy++)
@@ -390,7 +562,7 @@
 
   function suggest(s, options = {}) {
     const { x = 0, y = 0, dx = 0, dy = 0, mode = 'auto',
-      pin = null, radius = 80, clean = false, shadow = false } = options;
+      pin = null, radius = 80, clean = false, shadow = false, texture = false } = options;
     if (!['auto', 'move', 'rotate', 'bend'].includes(mode)) throw new RangeError('Unknown warp mode');
     const center = s.center;
     const pivot = pin || center;
@@ -422,7 +594,7 @@
     const angle = selected === 'rotate'
       ? Math.atan2(ux * dy - vy * dx, ux * (ux + dx) + vy * (vy + dy)) : 0;
     const brushRadius = selected === 'rotate' && !center ? Math.max(radius, 1.8 * Math.hypot(x - cx, y - cy)) : radius;
-    return { mode: selected, x, y, dx, dy, cx, cy, angle, pin, radius: brushRadius, clean, shadow,
+    return { mode: selected, x, y, dx, dy, cx, cy, angle, pin, radius: brushRadius, clean, shadow, texture,
       connected: !!(clean && pin) };
   }
 
