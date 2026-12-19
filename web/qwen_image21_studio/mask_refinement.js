@@ -287,7 +287,131 @@
     return { additions, count };
   }
 
-  const api = Object.freeze({ refine, proposeFringe });
+  // A soft cast shadow can cross a tight object mask. Offer a wider transition
+  // on a neutral backdrop, without modifying the selection until acceptance.
+  function proposeSurroundings({ rgba, mask, width, height, bounds = null }) {
+    validateBuffers(rgba, mask, width, height, 1);
+    const { x: left, y: top, width: w, height: h } = bounds ?? { x: 0, y: 0, width, height };
+    const right = left + w, bottom = top + h;
+    if (![left, top, w, h].every(Number.isSafeInteger) || left < 0 || top < 0 ||
+        w < 1 || h < 1 || right > width || bottom > height) {
+      throw new RangeError("Surroundings preview must fit within the image.");
+    }
+    const additions = new Uint8Array(width * height);
+    const queue = new Uint32Array(w * h);
+    const wall = new Uint8Array(width * height);
+    let end = 0;
+    function visitWall(i, previous) {
+      if (wall[i] || mask[i] === 255) return;
+      const p = i * 4;
+      const lo = Math.min(rgba[p], rgba[p + 1], rgba[p + 2]);
+      const hi = Math.max(rgba[p], rgba[p + 1], rgba[p + 2]);
+      // A feathered strand can tint the wall inside an existing selection.
+      const chromaLimit = Math.max(24, hi * (mask[i] ? 0.30 : 0.20));
+      if (rgba[p + 3] !== 255 || lo < 36 || hi - lo > chromaLimit ||
+          Math.abs(rgba[p + 1] - rgba[previous * 4 + 1]) > 55) return;
+      wall[i] = 1;
+      queue[end++] = i;
+    }
+    function neighbors(i, visit) {
+      const x = i % width;
+      if (x > left) visit(i - 1, i);
+      if (x + 1 < right) visit(i + 1, i);
+      if (i >= (top + 1) * width) visit(i - width, i);
+      if (i < (bottom - 1) * width) visit(i + width, i);
+    }
+    // First find the exterior. Do not fill holes such as the space inside
+    // a handle or an explicitly excluded patch enclosed by the selection.
+    for (let y = top; y < bottom; y++) {
+      const a = y * width + left, b = y * width + right - 1;
+      visitWall(a, a);
+      visitWall(b, b);
+    }
+    for (let x = left; x < right; x++) {
+      const a = top * width + x, b = (bottom - 1) * width + x;
+      visitWall(a, a);
+      visitWall(b, b);
+    }
+    for (let i = 0; i < end; i++) neighbors(queue[i], visitWall);
+
+    // Grow only from fully selected pixels. Cover stray fine strands before
+    // tapering into the original wall, including across an old feathered rim.
+    end = 0;
+    function enqueue(i) {
+      if (!wall[i]) return;
+      wall[i] = 0;
+      queue[end++] = i;
+    }
+    let seeds = 0;
+    for (let y = top; y < bottom; y++) {
+      for (let i = y * width + left; i < y * width + right; i++) {
+        if (mask[i] === 255 && rgba[i * 4 + 3] === 255) {
+          seeds++;
+          neighbors(i, enqueue);
+        }
+      }
+    }
+    const radius = Math.max(4, Math.min(128, Math.round(Math.min(width, height) / 6),
+      Math.round(Math.sqrt(seeds) * 0.5)));
+    const core = Math.round(radius * 0.4);
+    let first = 0, count = 0;
+    for (let d = 1; d < radius && first < end; d++) {
+      const t = Math.max(0, (d - core) / (radius - core));
+      const coverage = Math.round(255 * (1 - t * t * (3 - 2 * t)));
+      const stop = end;
+      while (first < stop) {
+        const i = queue[first++];
+        let value = coverage;
+        if (bounds) {
+          // A crop boundary must not become a second hard seam.
+          const x = i % width, y = (i - x) / width;
+          const inset = Math.min(left > 0 ? x - left : radius, right < width ? right - 1 - x : radius,
+            top > 0 ? y - top : radius, bottom < height ? bottom - 1 - y : radius);
+          const u = Math.min(1, inset / (radius - core));
+          value = Math.round(coverage * u * u * (3 - 2 * u));
+        }
+        if (value > mask[i]) {
+          additions[i] = value;
+          count++;
+        }
+        neighbors(i, enqueue);
+      }
+    }
+    if (!count) return { additions, count };
+
+    // A nearby object can truncate the long fade. Limit new coverage near
+    // connected exclusions, leaving isolated specks and the old mask alone.
+    // Reuse the wall map for a capped two-pass distance transform.
+    const fade = 6;
+    const excluded = (i) => !mask[i] && !additions[i];
+    for (let y = top; y < bottom; y++) {
+      for (let x = left, i = y * width + left; x < right; x++, i++) {
+        const barrier = excluded(i) && ((x > left && excluded(i - 1)) ||
+          (x + 1 < right && excluded(i + 1)) || (y > top && excluded(i - width)) ||
+          (y + 1 < bottom && excluded(i + width)));
+        wall[i] = barrier ? 0 : Math.min(x > left ? wall[i - 1] + 1 : fade,
+          y > top ? wall[i - width] + 1 : fade, fade);
+      }
+    }
+    for (let y = bottom - 1; y >= top; y--) {
+      for (let x = right - 1, i = y * width + x; x >= left; x--, i--) {
+        wall[i] = Math.min(wall[i], x + 1 < right ? wall[i + 1] + 1 : fade,
+          y + 1 < bottom ? wall[i + width] + 1 : fade);
+        if (!additions[i] || wall[i] === fade) continue;
+        const u = wall[i] / fade;
+        const cap = Math.round(255 * u * u * (3 - 2 * u));
+        if (cap <= mask[i]) {
+          additions[i] = 0;
+          count--;
+        } else {
+          additions[i] = Math.min(additions[i], cap);
+        }
+      }
+    }
+    return { additions, count };
+  }
+
+  const api = Object.freeze({ refine, proposeFringe, proposeSurroundings });
   root.StudioMaskRefinement = api;
   if (typeof module === "object" && module && module.exports) module.exports = api;
 })(globalThis);

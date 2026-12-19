@@ -230,6 +230,7 @@ textarea::placeholder, input::placeholder { color: #acb1a7; }
 .brush-row { margin-top: 12px; }
 .brush-row .field-label { display: flex; justify-content: space-between; gap: 8px; margin: 0; }
 .mask-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 12px; }
+.mask-actions.mask-refinement-actions { flex-wrap: wrap; justify-content: flex-start; }
 .mask-legend { display: inline-flex; align-items: center; gap: 4px; color: #93998f; font-size: 7px; white-space: nowrap; }
 .mask-legend i { width: 8px; height: 8px; border: 1px solid #b8a59c; border-radius: 3px; background: #fff; }
 .mask-legend b { color: #c4c8c0; font-weight: 500; }

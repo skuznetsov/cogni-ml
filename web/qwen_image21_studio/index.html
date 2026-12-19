@@ -207,11 +207,13 @@
                 <button class="button button-light button-small" id="import-mask-button" type="button"><span aria-hidden="true">▧</span> Import grayscale mask</button>
                 <span class="mask-legend"><i></i> White edits <b>·</b> black keeps</span>
               </div>
-              <div class="mask-actions" aria-label="Mask fringe">
+              <div class="mask-actions mask-refinement-actions" role="group" aria-label="Mask refinement">
                 <button class="button button-light button-small" id="fringe-preview-button" type="button" disabled>Preview fringe</button>
+                <button class="button button-light button-small" id="surroundings-preview-button" type="button" aria-describedby="surroundings-hint" disabled>Blend surroundings</button>
                 <button class="button button-light button-small" id="fringe-apply-button" type="button" hidden>Expand mask</button>
                 <button class="text-button" id="fringe-cancel-button" type="button" hidden>Cancel</button>
               </div>
+              <p class="section-hint" id="surroundings-hint">Blend softly into neutral walls and shadows. Check nearby objects in the preview. Keep “Use model pixels” off for soft edges.</p>
               <p class="section-hint" id="fringe-status" role="status" hidden></p>
               <label class="sam-edge-toggle model-pixels-toggle"><input id="use-model-pixels" type="checkbox" aria-describedby="mask-hint"> Use model pixels inside mask</label>
               <p class="section-hint" id="mask-hint">Paint over the area you want the model to regenerate. The mask is aligned to the original pixels.</p>
