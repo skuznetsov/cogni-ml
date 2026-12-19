@@ -148,8 +148,8 @@ tokens in MLX and native Metal gave mean stripe differences of .00098
 and .00204, small compared with the observed stripe errors.
 
 Both native target round trips resolve the pattern on this scene.
-A next test is to teach a single-pass predictor from source-aligned
-corrections with a separate constraint on motion outside the silhouette.
+The [one-pass student experiment](latent_phase_student.md) tests whether
+a predictor can learn the source-aligned corrections within the same support.
 Require fractional stripe recovery and stable near-field error on new
 objects before using this in an editor.
 
