@@ -163,7 +163,7 @@ private class QwenImage21StudioHTTPServer
     @server = HTTP::Server.new { |context| app.not_nil!.call(context) }
     address = @server.bind_unused_port("127.0.0.1")
     @base = "http://127.0.0.1:#{address.port}"
-    @app = app = ML::QwenImage21::Studio::App.new(@store, backend, address.port)
+    @app = app = ML::QwenImage21::Studio::App.new(@store, backend, address.port, scene_adapter_dir: nil)
     spawn { @server.listen }
   end
 
@@ -227,6 +227,36 @@ private class QwenImage21StudioHTTPServer
 end
 
 describe ML::QwenImage21::Studio::App do
+  it "serves isolated scene previews and validates scene input before projection" do
+    server = QwenImage21StudioHTTPServer.new
+    server.request("GET", "/scene-lab").body.should contain("scene-canvas")
+    %w[js css].each do |ext|
+      server.request("GET", "/qwen_image21_studio/scene_lab.#{ext}").status_code.should eq(200)
+    end
+    pose = {x: 52, y: 88, z: 78, azimuth: 12, elevation: 45.0}
+    path = "/api/scene-lab/preview"
+    response = server.request("POST", path, pose.to_json)
+    response.status_code.should eq(200)
+    response.headers["Content-Type"].should eq("application/octet-stream")
+    response.headers["X-Scene-Ms"].to_f.should be >= 0
+    response.body.bytesize.should eq(512 * 512 * 4)
+    expected = ML::QwenImage21::Studio::SceneGraph.new.rgba(512)
+    response.body.to_slice.should eq(Bytes.new(expected.to_unsafe, expected.size))
+    server.request("POST", path, "{}").status_code.should eq(400)
+    server.request("POST", path, pose.merge(z: 20).to_json).status_code.should eq(400)
+    server.request("POST", path, pose.merge(x: "52").to_json).status_code.should eq(400)
+    server.request("POST", path, pose.merge(extra: 0).to_json).status_code.should eq(400)
+    server.request("POST", path, " " * 1025 + pose.to_json).status_code.should eq(400)
+    server.request("POST", path, pose.to_json, "text/plain").status_code.should eq(400)
+    foreign = HTTP::Client.exec("POST", server.base + path,
+      HTTP::Headers{"Origin" => "http://example.com", "Content-Type" => "application/json"}, pose.to_json)
+    foreign.status_code.should eq(403)
+    server.request("POST", "/api/scene-lab/latent/other", pose.to_json).status_code.should eq(404)
+    server.request("POST", "/api/scene-lab/latent/qwen", pose.to_json).status_code.should eq(503)
+  ensure
+    server.try(&.close)
+  end
+
   it "validates and publishes a PNG drag against the current revision and epoch" do
     server = QwenImage21StudioHTTPServer.new
     document = server.upload_segmentation_fixture

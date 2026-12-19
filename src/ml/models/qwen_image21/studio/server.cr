@@ -9,6 +9,8 @@ require "../../qwen3vl/vision"
 require "./store"
 require "./backend"
 require "./sam3_backend"
+require "./scene_graph"
+require "./scene_adapter"
 
 module ML::QwenImage21::Studio
   class App
@@ -21,7 +23,20 @@ module ML::QwenImage21::Studio
     QWEN_PROMPT_LIMIT     = 64 * 1024
     STATIC_ROOT           = File.expand_path("../../../../../web/qwen_image21_studio", __DIR__)
 
-    def initialize(@store : Store, @backend : NativeBackend, @port : Int32)
+    @scene_adapters = {} of String => SceneAdapter
+
+    def initialize(@store : Store, @backend : NativeBackend, @port : Int32,
+                   scene_adapter_dir : String? = ENV["COGNI_IMAGE_SCENE_ADAPTER_DIR"]?)
+      if directory = scene_adapter_dir.presence
+        %w[qwen ideogram].each do |codec|
+          next unless File.file?(File.join(directory, "scene_adapter_#{codec}.bin"))
+          begin
+            @scene_adapters[codec] = SceneAdapter.load(directory, codec)
+          rescue ex : ArgumentError | IO::Error
+            STDERR.puts "Scene Lab disabled #{codec} export: #{ex.message}"
+          end
+        end
+      end
       @closed = false
       @thread_mutex = Mutex.new
       @preview_tokenizer_mutex = Mutex.new
@@ -80,6 +95,10 @@ module ML::QwenImage21::Studio
         raise ArgumentError.new("studio interface asset is too large") if File.size(file) > 2 * 1024 * 1024
         context.response.content_type = mime
         context.response.print(File.read(file))
+      elsif method == "POST" && path == "/api/scene-lab/preview"
+        scene_render(context)
+      elsif method == "POST" && (match = path.match(/\A\/api\/scene-lab\/latent\/(qwen|ideogram)\z/))
+        scene_render(context, match[1])
       elsif method == "GET" && path == "/api/status"
         status = JSON.parse(@backend.status.to_json)
         status.as_h["active_job"] = JSON::Any.new(@store.status["active_job"].as_bool)
@@ -115,6 +134,9 @@ module ML::QwenImage21::Studio
 
     private def static_asset(path : String) : {String, String}?
       case path
+      when "/scene-lab"                              then {"text/html; charset=utf-8", File.join(STATIC_ROOT, "scene_lab.html")}
+      when "/qwen_image21_studio/scene_lab.js"       then {"text/javascript; charset=utf-8", File.join(STATIC_ROOT, "scene_lab.js")}
+      when "/qwen_image21_studio/scene_lab.css"      then {"text/css; charset=utf-8", File.join(STATIC_ROOT, "scene_lab.css")}
       when "/"                                       then {"text/html; charset=utf-8", File.join(STATIC_ROOT, "index.html")}
       when "/qwen_image21_studio/app.js"             then {"text/javascript; charset=utf-8", File.join(STATIC_ROOT, "app.js")}
       when "/qwen_image21_studio/mask_refinement.js" then {"text/javascript; charset=utf-8", File.join(STATIC_ROOT, "mask_refinement.js")}
@@ -124,6 +146,41 @@ module ML::QwenImage21::Studio
       when "/qwen_image21_studio/styles.css"         then {"text/css; charset=utf-8", File.join(STATIC_ROOT, "styles.css")}
       else                                                nil
       end
+    end
+
+    # Stateless lab requests never acquire a document revision or a generation worker.
+    private def scene_render(context : HTTP::Server::Context, codec : String? = nil) : Nil
+      fields = json_body(context, 1024).as_h
+      names = %w[x y z azimuth elevation]
+      unless fields.size == names.size && names.all? { |name| fields.has_key?(name) }
+        raise ArgumentError.new("expected x, y, z, azimuth and elevation")
+      end
+      args = names.map do |name|
+        case value = fields[name].raw
+        when Float64, Int64 then value.to_f
+        else                     raise ArgumentError.new("#{name} must be a number")
+        end
+      end
+      start = Time.instant
+      scene = SceneGraph.new(args[0], args[1], args[2], args[3], args[4])
+      if codec
+        adapter = @scene_adapters[codec]?
+        return error(context, 503, "scene projection is unavailable") unless adapter
+        values = adapter.predict(scene.features)
+        # The on-disk codec uses little-endian float32 tokens.
+        data = IO::Memory.new(values.size * 4)
+        values.each { |v| data.write_bytes(v, IO::ByteFormat::LittleEndian) }
+        bytes = data.to_slice
+      else
+        rgba = scene.rgba(512)
+        bytes = Bytes.new(rgba.to_unsafe, rgba.size)
+      end
+      response = context.response
+      response.headers["X-Scene-Ms"] = (Time.instant - start).total_milliseconds.round(3).to_s
+      response.headers["X-Scene-Codecs"] = @scene_adapters.keys.join(",")
+      response.content_type = "application/octet-stream"
+      response.content_length = bytes.size
+      response.write(bytes)
     end
 
     private def upload_document(context : HTTP::Server::Context) : Nil

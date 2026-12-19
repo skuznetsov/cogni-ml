@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Scene Lab · Cogni Image Studio</title>
+  <link rel="stylesheet" href="/qwen_image21_studio/scene_lab.css">
+  <script src="/qwen_image21_studio/scene_lab.js" defer></script>
+</head>
+<body>
+  <header class="bar">
+    <a class="brand" href="/"><span class="mark" aria-hidden="true">◈</span><span><strong>COGNI / IMAGE</strong><small>Local Studio</small></span></a>
+    <span class="local"><i></i> Local workspace</span>
+    <a class="back" href="/">← Image Studio</a>
+  </header>
+  <main class="layout">
+    <section class="workspace" aria-labelledby="title">
+      <div class="heading">
+        <div><p class="eyebrow">STUDIO / GEOMETRY</p><h1 id="title">Scene Lab</h1></div>
+        <div class="history" role="group" aria-label="Scene history">
+          <button id="undo" type="button" title="Undo (Ctrl or Command Z)" disabled>↶ <span>Undo</span></button>
+          <button id="redo" type="button" title="Redo (Ctrl or Command Shift Z)" disabled>↷ <span>Redo</span></button>
+        </div>
+      </div>
+      <div class="stage">
+        <div class="stage-head"><span><i></i> Procedural preview</span><span>512 × 512</span></div>
+        <div class="canvas-wrap">
+          <canvas id="scene-canvas" width="512" height="512" tabindex="0" aria-label="Scene preview. Drag the sphere to move it, or use arrow keys when focused."></canvas>
+        </div>
+        <div class="stage-foot"><span><b aria-hidden="true">✥</b> Drag the sphere to move it</span><span id="latency" role="status">Loading preview…</span></div>
+      </div>
+      <p class="note">The preview is rendered from scene geometry. Bookmark the URL to save this pose. Undo history lasts until reload.</p>
+    </section>
+    <aside class="panel" aria-label="Scene controls">
+      <div class="panel-head"><div><p class="eyebrow">SCENE SETTINGS</p><h2>Object &amp; light</h2></div><button id="reset" type="button">Reset</button></div>
+      <section class="group">
+        <h3>Sphere position</h3>
+        <p>Move on the ground plane, then adjust the height.</p>
+        <div class="range-row"><label for="x">Horizontal X</label><output id="x-value" for="x"></output></div>
+        <input id="x" type="range" min="18" max="174" step="1">
+        <div class="range-row"><label for="y">Vertical Y</label><output id="y-value" for="y"></output></div>
+        <input id="y" type="range" min="18" max="174" step="1">
+        <div class="range-row"><label for="z">Height Z</label><output id="z-value" for="z"></output></div>
+        <input id="z" type="range" min="40" max="105" step="1">
+      </section>
+      <section class="group">
+        <h3>Light direction</h3>
+        <p>Azimuth follows the direction the shadow travels.</p>
+        <div class="range-row"><label for="azimuth">Azimuth</label><output id="azimuth-value" for="azimuth"></output></div>
+        <input id="azimuth" type="range" min="-180" max="180" step="1">
+        <div class="range-row"><label for="elevation">Elevation</label><output id="elevation-value" for="elevation"></output></div>
+        <input id="elevation" type="range" min="30" max="80" step="1">
+      </section>
+      <section class="group">
+        <h3>Surface crossings</h3>
+        <p>Try positions near the raised slab to see the shadow cross its edges.</p>
+        <div class="presets">
+          <button type="button" data-preset="edge">Split shadow</button>
+          <button type="button" data-preset="across">On slab</button>
+          <button type="button" data-preset="table">Open table</button>
+        </div>
+      </section>
+      <section class="group export">
+        <h3>Experimental VAE export</h3>
+        <p>Download a raw float32 latent when a local projection is available. Export quality may differ from the preview.</p>
+        <div class="presets">
+          <button id="export-qwen" type="button" disabled>↓ Qwen</button>
+          <button id="export-ideogram" type="button" disabled>↓ Ideogram</button>
+        </div>
+        <p id="export-status" role="status">Waiting for preview capabilities.</p>
+      </section>
+    </aside>
+  </main>
+</body>
+</html>
