@@ -50,6 +50,8 @@ METHODS = (
     "carry_luma",
     "carry_rgb",
     "deep_rgb",
+    "fold_rgb",
+    "fold_features",
 )
 EPS = 1e-8
 REL_PHASE_FLOOR = 0.001

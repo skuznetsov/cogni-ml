@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Audit one-pass phase corrections without model execution.
 
-Static/carry methods check the recorded parent support and bypass only.
+Static, carry and fold methods check the recorded parent support and bypass only.
 Guided metrics compare against the original 32-step refined Teacher for
 reference only, since the guided objective differs.
 """
@@ -14,7 +14,15 @@ import re
 import numpy as np
 
 CHANNELS = {"qwen": 64, "ideogram": 128}
-SUPPORT_ONLY = ("static_luma", "static_rgb", "carry_luma", "carry_rgb", "deep_rgb")
+SUPPORT_ONLY = (
+    "static_luma",
+    "static_rgb",
+    "carry_luma",
+    "carry_rgb",
+    "deep_rgb",
+    "fold_rgb",
+    "fold_features",
+)
 METHODS = (
     "student",
     "visual",

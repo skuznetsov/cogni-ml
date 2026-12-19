@@ -11,11 +11,13 @@ import mlx.optimizers as optim
 import numpy as np
 
 from qwen_image21_phase_carry import shift
+from qwen_image21_phase_fold import FoldStudent
 from qwen_image21_phase_fit import CHANNELS, load_predictor, read_z
 from qwen_image21_phase_multi import load_multi
 from qwen_image21_phase_student import Source, digest, move, physical
 
 ARMS = ("static_luma", "static_rgb", "carry_luma", "carry_rgb")
+FOLD_ARMS = ("fold_rgb", "fold_features")
 PREVIOUS = {"qwen": "guided", "ideogram": "spectral"}
 
 
@@ -134,6 +136,14 @@ def archive(dest, model, codec, cache, previous, **info):
     return data
 
 
+def network(codec, method):
+    if method in ("fold", *FOLD_ARMS):
+        return FoldStudent(codec)
+    if method in ("carry", "static", *ARMS):
+        return LocalStudent(codec)
+    raise ValueError("Unknown residual method")
+
+
 def load(root, codec, cache, previous, method):
     path = root / method / codec
     info = json.loads((path / "fit.json").read_text())
@@ -147,7 +157,7 @@ def load(root, codec, cache, previous, method):
         != digest(previous / PREVIOUS[codec] / codec / "student.safetensors")
     ):
         raise ValueError("Mismatched residual, cache or previous Student")
-    net = LocalStudent(codec)
+    net = network(codec, method)
     net.load_weights(str(weights))
     mx.eval(net.parameters())
     return net, info
@@ -164,13 +174,15 @@ def pretrain(cal, cache, parent, previous, dest, codec, method, epochs=40):
     if not all((r["split"] == "train") == (i < ntrain) for i, r in enumerate(eligible)):
         raise ValueError("Unexpected train/validation order")
     system = frozen(parent, previous, codec)
-    x, q, target, mask, _ = examples(cal, cache, codec, system, rows, method == "carry")
+    x, q, target, mask, _ = examples(
+        cal, cache, codec, system, rows, method in ("carry", "fold")
+    )
     if len(x) != len(eligible):
         raise ValueError("Unexpected data size")
     seed = 913
     mx.random.seed(seed)
     rng = np.random.default_rng(seed)
-    net = LocalStudent(codec)
+    net = network(codec, method)
     batch = 16
     steps = (ntrain + batch - 1) // batch
     opt = optim.AdamW(
@@ -230,6 +242,6 @@ if __name__ == "__main__":
     for name in ("cal", "cache", "parent", "previous", "dest"):
         p.add_argument(name, type=Path)
     p.add_argument("codec", choices=CHANNELS)
-    p.add_argument("method", choices=("carry", "static"))
+    p.add_argument("method", choices=("carry", "static", "fold"))
     args = p.parse_args()
     pretrain(**vars(args))

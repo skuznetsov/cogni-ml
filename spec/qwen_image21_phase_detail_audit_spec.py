@@ -130,13 +130,22 @@ def test_opt_in_method_lists_preserve_defaults():
     from qwen_image21_phase_multi_audit import ARMS, SUPPORTED
     from qwen_image21_phase_student_audit import METHODS as STUDENTS
 
-    new = {"static_luma", "static_rgb", "carry_luma", "carry_rgb", "deep_rgb"}
+    new = {
+        "static_luma",
+        "static_rgb",
+        "carry_luma",
+        "carry_rgb",
+        "deep_rgb",
+        "fold_rgb",
+        "fold_features",
+    }
     assert new <= set(METHODS) & set(SUPPORTED) & set(STUDENTS)
     assert not new.intersection(DEFAULT_METHODS)
     assert not new.intersection(ARMS)
 
 
-def test_student_support_only_guards(tmp_path):
+@pytest.mark.parametrize("method", ["carry_rgb", "fold_rgb", "fold_features"])
+def test_student_support_only_guards(tmp_path, method):
     from qwen_image21_phase_student_audit import (
         CHANNELS,
         CONTROL_KEYS,
@@ -164,31 +173,33 @@ def test_student_support_only_guards(tmp_path):
         if not bypass:
             base[0, 0, 0] = 1
         src.tofile(z / f"{key}_a.f32")
-        for method in ("gated", "refined", "carry_rgb"):
-            base.tofile(out / f"{key}_{method}.f32")
-            (png / f"{key}_{method}.png").write_bytes(b"same")
+        for name in ("gated", "refined", method):
+            base.tofile(out / f"{key}_{name}.f32")
+            (png / f"{key}_{name}.png").write_bytes(b"same")
         rows.append(dict(key=key, dx=dx, dy=dy))
         logs.append(dict(key=key, **({"bypass": True} if bypass else {"tokens": 1})))
     (tmp_path / "rows.json").write_text(json.dumps(rows))
     (tmp_path / "refine-qwen.log").write_text("\n".join(map(json.dumps, logs)))
-    result = audit(tmp_path, codec, "carry_rgb")
+    with pytest.raises(ValueError, match="Localization requires"):
+        audit(tmp_path, codec, method, localize=True)
+    result = audit(tmp_path, codec, method)
     assert result["groups"]["pooled"]["outside_support_student_tokens"] == 0
     assert "normalized_squared_error" not in result["groups"]["pooled"]
 
     # Inject into a token outside the parent support.
-    path = out / "p01x_carry_rgb.f32"
+    path = out / f"p01x_{method}.f32"
     changed = np.fromfile(path, dtype="<f4").reshape(12, 12, -1)
     changed[1, 1, 0] = 1
     changed.tofile(path)
     with pytest.raises(ValueError, match="outside parent support"):
-        audit(tmp_path, codec, "carry_rgb")
+        audit(tmp_path, codec, method)
     base = np.fromfile(out / "p01x_gated.f32", dtype="<f4")
     base.tofile(path)
-    bypass = out / "zero_carry_rgb.f32"
+    bypass = out / f"zero_{method}.f32"
     changed = np.fromfile(bypass, dtype="<f4")
     changed[0] = 1
     changed.tofile(bypass)
     with pytest.raises(ValueError, match="Stride bypass latent differs"):
-        audit(tmp_path, codec, "carry_rgb")
+        audit(tmp_path, codec, method)
     with pytest.raises(ValueError, match="Qwen only"):
         audit(tmp_path, "ideogram", "guided")
