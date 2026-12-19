@@ -124,8 +124,8 @@ controlled upper bounds with supplied shadows. Accurate base prediction,
 coherent context and detail support each matter. Widening support alone
 with a predicted base fails. A one-cell halo is a promising bound for
 this fixture, with no guarantee for real photographs or local decoding.
-Keep this out of Studio defaults. Next test feature-space supervision
-through frozen decoders, especially stripe phase and boundary behavior.
+Keep this out of Studio defaults. The [decoder-supervision follow-up](latent_phase_decoder.md)
+measures the gap between validation loss and visible stripe recovery.
 Repeat on changes to codecs, weights, geometry, sampling or thresholds.
 
 ## Reproduction
