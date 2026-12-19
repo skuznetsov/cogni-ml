@@ -51,3 +51,24 @@ kernel void studio_preview_project(
         rgba[pixel] = uchar4(rint(clamp((sum + 1.0f) * 127.5f, 0.0f, 255.0f)));
     }
 }
+
+// The residual map is HWC with two contiguous channel vectors per pixel.
+kernel void studio_preview_features_residual(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* scratch [[buffer(2)]],
+    constant float& t [[buffer(3)]],
+    constant uint& channels [[buffer(4)]],
+    device const float* delta [[buffer(5)]],
+    constant uint& interval [[buffer(6)]],
+    uint i [[thread_position_in_grid]]) {
+    if (i >= 512u * 512u * channels) return;
+    float x = mix(a[i], b[i], t);
+    if (t > 0.0f && t < 1.0f) {
+        uint pixel = i / channels, channel = i % channels;
+        x += (4.0f * t * (1.0f - t)) * delta[(pixel * 2u + interval) * channels + channel];
+    }
+    const float e = exp(-abs(x));
+    const float sigmoid = (x >= 0.0f ? 1.0f : e) / (1.0f + e);
+    scratch[i] = channels == 128 ? preview_bf16(x * preview_bf16(sigmoid)) : x * sigmoid;
+}

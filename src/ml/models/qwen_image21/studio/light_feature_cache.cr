@@ -1,5 +1,6 @@
 require "../../../core/tensor"
 require "../../../metal/dispatch"
+require "./light_feature_residual"
 
 module ML::QwenImage21::Studio
   # Three equally spaced anchors on a single light path. Create a new cache
@@ -9,8 +10,9 @@ module ML::QwenImage21::Studio
     @scratch : ML::MetalBuffer
     @weights : ML::MetalBuffer
     @output : ML::MetalBuffer
+    @residual : LightFeatureResidual?
 
-    def initialize(@anchors : Array(ML::Tensor), @channels : Int32, parameters : {Array(Float32), Array(Float32)})
+    def initialize(@anchors : Array(ML::Tensor), @channels : Int32, parameters : {Array(Float32), Array(Float32)}, residual_dir : String? = nil)
       unless {128, 144}.includes?(@channels) && @anchors.size == 3 &&
              @anchors.all? { |a| a.on_gpu? && a.dtype.f32? && a.buffer && a.shape == ML::Shape.new(1, 512, 512, @channels) }
         raise ArgumentError.new("invalid lighting feature anchors")
@@ -34,13 +36,15 @@ module ML::QwenImage21::Studio
       @weights.write(packed)
       @scratch = ML::MetalBuffer.new(512_i64 * 512 * @channels * 4)
       @output = ML::MetalBuffer.new(512_i64 * 512 * 4)
+      @residual = residual_dir.try { |dir| LightFeatureResidual.new(dir, @anchors, @channels) }
     end
 
     def preview(position : Float32) : Bytes
       raise ArgumentError.new("invalid light position") unless position.finite? && (0_f32..1_f32).includes?(position)
       index = position < 0.5_f32 ? 0 : 1
       fraction = position * 2 - index
-      interpolate = ML::Metal::PipelineCache.get_or_compile("studio_preview_features", SOURCE)
+      residual = @residual
+      interpolate = ML::Metal::PipelineCache.get_or_compile(residual ? "studio_preview_features_residual" : "studio_preview_features", SOURCE)
       projection = ML::Metal::PipelineCache.get_or_compile("studio_preview_project", SOURCE)
       unless projection.thread_execution_width == 32 && projection.max_total_threads_per_threadgroup >= 256
         raise "unsupported preview SIMD geometry"
@@ -51,6 +55,10 @@ module ML::QwenImage21::Studio
         encoder.set_buffer(@scratch, 2, ML::Metal::BufferAccess::Write)
         encoder.set_value(fraction, 3)
         encoder.set_value(@channels.to_u32, 4)
+        if residual
+          encoder.set_buffer(residual.deltas, 5)
+          encoder.set_value(index.to_u32, 6)
+        end
         encoder.dispatch_1d(512 * 512 * @channels, 256)
       end
       ML::Metal::Dispatch.execute(projection) do |encoder|

@@ -75,3 +75,64 @@ at 25% and 75%, neither of which is an anchor. Verify committed latents and
 PNG bytes separately. `window.previewStats` records input to the first
 animation-frame callback after the canvas write. It cannot measure physical
 display scan-out. Only samples still current at that callback are recorded.
+
+## Optional learned feature correction
+
+Supply a final predictor directory after the port to enable the experiment.
+Omit it to recover the linear preview. Neither mode changes the exact decoder,
+the source latent, or history. The model is specific to the native VAE,
+lighting head and 512-square path used to collect its examples. Refit after
+changing these. The loader checks codec, shape and finite weights. It cannot
+detect a different checkpoint of the same shape.
+
+For each spatial location, let A, B and C be the normalized pre-SiLU vectors
+at 0%, 50% and 100%. A two-layer network predicts two corrections, one
+for each interval. During fitting, a fixed shortcut adds (2B - A - C) / 8
+to each prediction. This is the midpoint correction from fitting a single
+quadratic through all three anchors. A 96-unit ReLU layer learns the remaining
+error. Export folds normalization into layer one and implements the shortcut
+with paired positive and negative ReLUs. The optional control exports the
+shortcut alone. Use it to measure how much the trained part contributes.
+
+The native lab runs the network once per scene in 1024-row Accelerate
+batches. The two Float32 maps add 288 MiB for Qwen and 256 MiB for Ideogram.
+During a drag, the Metal kernel adds the interval's correction multiplied by
+4u(1-u) to the interpolated vector before SiLU, where u is the local fraction.
+The correction vanishes at all three anchors. A general lighting response can
+be asymmetric between the anchors. The preview can differ from exact output
+and does not establish physically correct illumination.
+
+### Offline reproduction
+
+Build the teacher with the same link flags as the lab. Use a fresh output
+directory for one codec and one frozen lighting head. Each source must have
+a unique basename. This example uses shell brace expansion.
+
+```sh
+crystal build --release examples/qwen_image21_light_feature_targets.cr -o /tmp/feature-targets \
+  --link-flags="-fuse-ld=/usr/bin/ld $PWD/build/bridge.o -framework Metal -framework Foundation -lc++"
+/tmp/feature-targets qwen HEAD_DIR VAE_DIR data/qwen \
+  z/qwen/{a0-0,b0-4,c0-0,d0-4,f0-0,g0-4,h0-0,i0-4,j0-0,k0-4}.f32
+python3 spec/qwen_image21_feature_residual_spec.py
+python3 scripts/qwen_image21_train_feature_residual.py data/qwen qwen models/qwen \
+  --control control/qwen --train a0-0 b0-4 c0-0 d0-4 f0-0 g0-4 h0-0 i0-4 --valid j0-0 k0-4
+/tmp/light-preview qwen HEAD_DIR SOURCE.f32 VAE_DIR 18871 models/qwen
+```
+
+Repeat with ideogram and matching paths. The teacher exports five Float32
+arrays per scene (720 MiB for Qwen, 640 MiB for Ideogram) plus the frozen
+projection and bias. Keep identities disjoint across splits. The trainer
+rejects shared names and byte-identical initial features. It cannot detect
+two different photographs of one person. It samples uniform 8×8 patches,
+uses the 25% and 75% features as targets and combines normalized feature
+error with bright-weighted RGB error through a differentiable approximation
+of the frozen projection. Selection uses only validation patches. The
+export includes metrics, split identifiers and source hashes in selection.json.
+
+Evaluate all three previews on an independent portrait with full native
+decodes at 12.5%, 25%, 37.5%, 62.5%, 75% and 87.5%. Compare both eye regions
+and their brightest 5% of reference pixels separately from whole-frame error.
+Bright pixels in a rectangle may include skin and sclera. Check extra bright
+pixels outside the selected set as well. Time startup separately from
+interleaved warm previews, then check browser frame callbacks and exact
+commit, undo and redo bytes with and without the optional directory.

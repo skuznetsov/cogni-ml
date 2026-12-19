@@ -40,7 +40,7 @@ module StudioLightLab
     end
   end
 
-  private def prepare(codec, head, source, weights)
+  private def prepare(codec, head, source, weights, residual_dir : String?)
     channels = codec == "qwen" ? 64 : 128
     raise ArgumentError.new("expected 32x32 HWC float32 source") unless File.size(source) == 1024 * channels * 4
     z = Array.new(1024 * channels, 0_f32)
@@ -56,7 +56,7 @@ module StudioLightLab
         GC.collect
         features
       end
-      cache = Studio::LightFeatureCache.new(anchors, codec == "qwen" ? 144 : 128, decoder.preview_parameters)
+      cache = Studio::LightFeatureCache.new(anchors, codec == "qwen" ? 144 : 128, decoder.preview_parameters, residual_dir)
       cache.preview(0_f32) # Compile the draft kernels before accepting input.
       draft = ->(t : Float32) { with_gpu { cache.preview(t) } }
       exact = ->(values : Array(Float32)) do
@@ -113,13 +113,13 @@ module StudioLightLab
   end
 
   def run(args)
-    abort "Usage: light_preview qwen|ideogram HEAD_DIR SOURCE.f32 VAE_DIR PORT" unless args.size == 5 && args[0].in?("qwen", "ideogram")
+    abort "Usage: light_preview qwen|ideogram HEAD_DIR SOURCE.f32 VAE_DIR PORT [RESIDUAL_DIR]" unless (5..6).includes?(args.size) && args[0].in?("qwen", "ideogram")
     codec, head, source, weights, port_string = args
     port = port_string.to_i
     abort "Invalid port" unless (1024..65535).includes?(port)
     host = "127.0.0.1:#{port}"
     started = Time.instant
-    session = prepare(codec, head, source, weights)
+    session = prepare(codec, head, source, weights, args[5]?)
     lock = Mutex.new
     server = HTTP::Server.new { |ctx| lock.synchronize { respond(ctx, session, codec, host) } }
     server.bind_tcp("127.0.0.1", port)
