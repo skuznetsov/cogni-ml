@@ -26,6 +26,8 @@ SUPPORT_ONLY = (
     "ch32",
     "ch64",
     "chfull",
+    "feature8",
+    "feature32",
 )
 METHODS = (
     "student",

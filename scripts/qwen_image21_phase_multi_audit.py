@@ -40,6 +40,8 @@ SUPPORTED = (
     "ch32",
     "ch64",
     "chfull",
+    "feature8",
+    "feature32",
 )
 STRIDES = {"qwen": 16, "ideogram": 8}
 SWEEP = {f"p{i:02d}{axis}" for i in range(1, 16) for axis in ("x", "y")}

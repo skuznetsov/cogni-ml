@@ -56,6 +56,8 @@ METHODS = (
     "ch32",
     "ch64",
     "chfull",
+    "feature8",
+    "feature32",
 )
 EPS = 1e-8
 REL_PHASE_FLOOR = 0.001
