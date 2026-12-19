@@ -98,7 +98,7 @@ module MarkedScenes
 
   # The RGB reference uses a decorative face. Its silhouette and illumination
   # are known, its engraving, jewel colors and positions are withheld.
-  def render(c : Case, p : Pose, rgb : Bool, marked : Bool)
+  def render(c : Case, p : Pose, rgb : Bool, marked : Bool, flat = false)
     feature = Array(Float32).new(96*96*6, 0_f32)
     caster = Array(Float32).new(96*96*2, 0_f32)
     image = Array(UInt8).new(SIDE*SIDE*3, 0_u8)
@@ -115,14 +115,18 @@ module MarkedScenes
       SIDE.times do |i|
         x, y = i + 0.5, j + 0.5
         u, v = x - p.x, y - p.y
-        slab = x >= 85 && x < 166 && y >= 28 && y < 158
+        slab = !flat && x >= 85 && x < 166 && y >= 28 && y < 158
         level = slab ? 20.0 : 0.0
-        bar = fixed?(x, y)
+        bar = !flat && fixed?(x, y)
         d = outline(u, v, c.shape)
         alpha = bar ? 0.0 : (0.5 - d).clamp(0.0, 1.0)
         bevel = (2.0 + d).clamp(0.0, 1.0)*alpha
         available = cast = face_cast = 0
         rays.each do |ray|
+          if flat
+            available += 1
+            next
+          end
           dx, dy = ray
           if alpha > 0 && fixed?(x - dx*(109 - p.z), y - dy*(109 - p.z))
             face_cast += 1
@@ -150,7 +154,9 @@ module MarkedScenes
         mask[idx + 2] = byte(alpha*255)
         fixed[idx] = 255_u8 if bar
         fixed[idx + 1] = 255_u8 if slab
-        if slab
+        if flat
+          color = {178.0, 122.0, 83.0}
+        elsif slab
           grain = 2.1*Math.sin(x*2.13 + y*1.61) + 1.6*Math.cos(y*3.48 - x*0.93)
           edge = Math.min(Math.min(x - 85, 166 - x), Math.min(y - 28, 158 - y))
           m = 1.0 - 0.13*(1.0 - edge*0.5).clamp(0.0, 1.0)
@@ -241,7 +247,97 @@ module MarkedScenes
       end
     end
   end
+
+  # Isolate phase transport from occlusion, shadow, and background synthesis.
+  def phase_cases
+    rows = [] of Case
+    source = Pose.new(85, 86, 70)
+    add = ->(key : String, group : String, a : Pose, dx : Int32, dy : Int32, color : Int32) do
+      b = Pose.new(a.x + dx, a.y + dy, a.z)
+      rows << Case.new(key, "test", group, a, b, 0.79, 0.06, 4, color)
+    end
+    (1..15).each do |d|
+      add.call("p%02dx" % d, "x", source, d, 0, 0)
+      add.call("p%02dy" % d, "y", source, 0, d, 0)
+    end
+    add.call("zero", "other", source, 0, 0, 0)
+    add.call("whole_x", "other", source, 16, 0, 0)
+    add.call("whole_y", "other", source, 0, 16, 0)
+    add.call("old_00", "other", Pose.new(39, 50, 70), 0, 80, 0)
+    add.call("old_12", "other", Pose.new(40, 46, 75), 0, 80, 0)
+    add.call("swap_x", "other", source, 8, 0, 1)
+    add.call("swap_y", "other", source, 0, 8, 2)
+    add.call("minus_x", "other", Pose.new(112, 98, 70), -7, 0, 0)
+    add.call("minus_y", "other", Pose.new(112, 98, 70), 0, -11, 0)
+    rows
+  end
+
+  # Diagnostic upper bound. The scene and the blank plate are available at
+  # both poses, including their shadows. No color inlays or engraving.
+  def generate_bases(root, flat)
+    Dir.mkdir(root)
+    if flat
+      phase_cases.each do |c|
+        png("#{root}/#{c.key}_a.png", render(c, c.a, true, false, flat: true)[1])
+        png("#{root}/#{c.key}_b.png", render(c, c.b, true, false, flat: true)[1])
+      end
+      return
+    end
+    (cases(false) + cases(true)).each do |c|
+      next unless c.group == "aligned"
+      png("#{root}/#{c.key}_a.png", render(c, c.a, true, false)[1])
+      png("#{root}/#{c.key}_b.png", render(c, c.b, true, false)[1])
+    end
+  end
+
+  def color_checks
+    rows = [] of Case
+    source = Pose.new(103, 107, 70)
+    [{"east", 5, 0}, {"north", 0, -11}].each do |name, dx, dy|
+      2.times do |phase|
+        b = Pose.new(source.x + dx, source.y + dy, source.z)
+        rows << Case.new("#{name}#{phase}", "test", "other", source, b, 0.79, 0.06, 4, phase)
+      end
+    end
+    rows
+  end
+
+  def generate_phase(root, oracle, check)
+    rows = check ? color_checks : phase_cases
+    if oracle
+      %w(oracle masks).each { |dir| Dir.mkdir(File.join(root, dir)) }
+    else
+      Dir.mkdir(root)
+      Dir.mkdir(File.join(root, "frames"))
+      metadata = rows.map do |c|
+        r = c.row
+        {key: r[:key], split: r[:split], group: r[:group], dx: r[:dx], dy: r[:dy], a: r[:a], b: r[:b]}
+      end
+      File.write(File.join(root, "rows.json"), metadata.to_pretty_json)
+    end
+    rows.each do |c|
+      key = c.key
+      data = render(c, oracle ? c.b : c.a, true, true, flat: true)
+      if oracle
+        png("#{root}/oracle/#{key}_b.png", data[1])
+        png("#{root}/masks/#{key}_b.png", data[3])
+        png("#{root}/masks/#{key}_marks.png", data[4])
+        png("#{root}/masks/#{key}_fixed.png", data[5])
+      else
+        png("#{root}/frames/#{key}_a.png", data[1])
+      end
+    end
+  end
 end
 
-abort "usage: marked_scenes inputs|oracle ROOT [--followup]" unless (ARGV.size == 2 || (ARGV.size == 3 && ARGV[2] == "--followup")) && ARGV.first.in?("inputs", "oracle")
-MarkedScenes.generate(File.expand_path(ARGV[1]), ARGV.first == "oracle", ARGV.size == 3)
+if (ARGV.size == 2 || (ARGV.size == 3 && ARGV[2] == "--phase")) && ARGV.first == "bases"
+  MarkedScenes.generate_bases(File.expand_path(ARGV[1]), ARGV.size == 3)
+  exit
+end
+
+abort "usage: marked_scenes inputs|oracle ROOT [--followup|--phase|--color-check] or bases ROOT [--phase]" unless (ARGV.size == 2 || (ARGV.size == 3 && ARGV[2].in?("--followup", "--phase", "--color-check"))) && ARGV.first.in?("inputs", "oracle")
+if ARGV[2]?.in?("--phase", "--color-check")
+  MarkedScenes.generate_phase(File.expand_path(ARGV[1]), ARGV.first == "oracle", ARGV[2] == "--color-check")
+else
+  MarkedScenes.generate(File.expand_path(ARGV[1]), ARGV.first == "oracle", ARGV.size == 3)
+end

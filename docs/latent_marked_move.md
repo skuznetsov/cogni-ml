@@ -99,10 +99,8 @@ context vs 0.933 for the B round trip. Qwen averaged 0.308 vs 0.739.
 On the two new fractional moves both context gains were near zero.
 These are contrast measurements, not exact reconstruction.
 
-Do not enable this path by default. Next isolate subcell displacement on
-fixed-light, shadow-free controls and test phase-aware transport against
-bilinear interpolation. Keep Qwen's grid-aligned artifacts as a separate
-counterexample. Refresh the measurements on changes to fixture geometry,
+Do not enable this path by default. The [subtoken follow-up](latent_subtoken_transport.md)
+isolates fractional motion and examines Qwen’s grid-aligned artifacts. Refresh the measurements on changes to fixture geometry,
 transport, evaluator, calibration, weights or codec implementation.
 
 ## Reproduce
