@@ -507,3 +507,165 @@ linear luminance in x intervals [240,248) and [264,272), subtracting
 The eyes darkened and the skin changed visibly. Keep this experiment
 offline. Recheck these findings if the split, source lights, loss, crop,
 VAE weights, training schedule or inference backend changes.
+
+## Learning a shared face code from all 30 lights
+
+Train one 256-channel model per frozen VAE, with eight residual convolutions
+on each side of a 12×12 spatial code. The code has as many channels as the
+codec. Each update uses one person's 30 views. A shuffled cyclic schedule
+pairs each source with every other target exactly twice over 1,624 updates
+(48,720 transfers per codec). The 28/4/6 split above is unchanged.
+
+Supervise each single-view code against the mean of all 30 standardized
+latents of that training person. Supervise the renderer against the actual
+target and the difference from that mean. The mean is a lighting-dependent
+reference. It has no interpretation as measured albedo. A separate head
+estimates source angles before projection to the code. No views are pooled
+in the single-image inference path. The sweater is never a training input.
+
+Use the same frozen parameters for both readouts. With input x, code c,
+renderer R, requested light t and estimated original light s, the direct
+output is R(c,t). The difference output is x + R(c,t) − R(c,s). Only the
+latter guarantees zero change at s. Log direct drift explicitly. Select
+on direct validation error alone, including for the difference readout.
+
+### Reproduction
+
+Use the previously prepared ROOT, codec executable, environment and portrait
+latents above, and a fresh absolute GROUP directory. The learning rate starts
+at 0.00005 with cosine decay. Seed 8461 controls initialization and scheduling.
+The optional 24-view controls reuse the decoded direct test references.
+
+```bash
+set -eu
+export COGNI_IMAGE_VAE_IMPLICIT_MMA_32X32=1
+for a in direct delta; do
+  mkdir -p "$GROUP/$a"
+  ln -s "$ROOT/input" "$GROUP/$a/input"
+  ln -s "$ROOT/z" "$GROUP/$a/z"
+done
+for m in qwen ideogram; do
+  if [ "$m" = qwen ]; then weights="$QWEN"; else weights="$IDEOGRAM"; fi
+  python3 scripts/qwen_image21_yale_canonical.py "$GROUP/direct" "$m"
+  python3 scripts/qwen_image21_yale_code_probe.py "$GROUP/direct" "$m" --controls \
+    > "$GROUP/code-$m.json"
+  python3 - "$GROUP" "$m" <<'PY'
+from pathlib import Path
+import json, sys
+root, codec = sys.argv[1:]
+src, dst = (Path(root, a, "runs", codec) for a in ("direct", "delta"))
+dst.mkdir(parents=True)
+for name in ("net.safetensors", "stats.npz"):
+    (dst / name).symlink_to(src / name)
+meta = json.loads((src / "selection.json").read_text())
+(dst / "selection.json").write_text(json.dumps(dict(meta, readout="delta")))
+PY
+  for a in direct delta; do
+    d="$GROUP/$a"
+    out="$d/runs/$m"
+    python3 scripts/qwen_image21_apply_yale_relight.py "$d" "$m" \
+      --sweater "$ROOT/control/$m/person.f32"
+    python3 scripts/qwen_image21_yale_consistency.py "$d" "$m" > "$out/consistency.json"
+    "$ROOT/codec" decode "$m" "$weights" 512 "$out/girl" "$out"/girl-z/*.f32
+    "$EVAL_PY" scripts/qwen_image21_yale_portrait.py \
+      "$out"/girl/{base,reverse,neutral,opposite}.png > "$out/portrait.json"
+    sets=test
+    if [ "$a" = direct ]; then sets="test pool24 mean24"; fi
+    for k in $sets; do
+      prefix="$k-"
+      if [ "$k" = test ]; then prefix=""; fi
+      "$ROOT/codec" decode "$m" "$weights" 192 "$out/$k" "$out/$k-z/"*.f32
+      manifest="$out/${prefix}manifest.json"
+      "$EVAL_PY" scripts/qwen_image21_evaluate_yale_relight.py "$manifest" "$out/${prefix}scores.json"
+      "$EVAL_PY" scripts/qwen_image21_score_yale_shape.py "$manifest" > "$out/${prefix}shape-scores.json"
+      "$EVAL_PY" scripts/qwen_image21_yale_shadow_motion.py "$manifest" > "$out/${prefix}shadow.json"
+    done
+  done
+done
+```
+
+### Does the code discard illumination?
+
+Compute within-person RMS across all 30 lights and between-person RMS of
+the six test means, in training-standardized units. Fit a separate linear
+ridge regressor on training identities, selecting regularization on validation
+identities. Report held-out errors in degrees. A constant predictor gives
+24.27° azimuth and 14.83° elevation MAE.
+
+| Codec | Within, input → code | Between, input → code | Code azimuth / elevation MAE | Joint R² |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen | .488 → .140 | .284 → .154 | 7.46° / 6.90° | .882 |
+| Ideogram | .605 → .193 | .416 → .235 | 8.55° / 8.46° | .838 |
+
+Both codes retain recoverable illumination. Both also attenuate differences
+between people. Replacing the other 29 views of a batch left the first
+code unchanged. Changing from batch 30 to batch one moved no component
+by more than 0.000013 in a spot check on the first test subject.
+
+### Decoded checks and counterexamples
+
+Direct validation selected step 1,064 for Qwen and 1,624 for Ideogram.
+The earlier triple results are historical context. The objective, schedule
+and number of predictions changed. Columns below refer to the 36 transfers
+and the same 47 eligible eye regions as before. Face MAE uses a 0–255 scale.
+The eye score tests location of a strong local peak, with no physical label
+for a specular reflection.
+
+| Codec | Readout | Relative latent RMSE | Face MAE | Nose px | Peaks / 47 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Qwen | Previous agreement | .539 | 16.47 | .942 | 14 |
+| Qwen | Direct | .485 | 18.22 | .766 | 4 |
+| Qwen | Difference | .575 | 19.98 | 1.368 | 9 |
+| Qwen | Average 24 predicted codes | .458 | 16.47 | .734 | 4 |
+| Qwen | Average 24 input latents | .411 | 12.99 | .744 | 17 |
+| Ideogram | Previous agreement | .732 | 15.89 | .576 | 24 |
+| Ideogram | Direct | .677 | 18.84 | .577 | 14 |
+| Ideogram | Difference | .817 | 19.56 | .760 | 14 |
+| Ideogram | Average 24 predicted codes | .645 | 18.47 | .612 | 13 |
+| Ideogram | Average 24 input latents | .594 | 13.26 | .568 | 21 |
+
+For each new single-view readout all 36 eligible predicted darkness
+centroids crossed x=95.5 to the real target side. The previous agreement
+model did too. A correct side can coexist with a poor shape or face.
+Direct same-light standardized RMS drift was .3525 and .5578. Difference
+was exactly zero for both. All 448 primary latent files, including controls,
+replayed byte for byte using only held-out Yale latents and the portrait.
+All 12 edited portrait latents preserved every byte outside the 10×10 token
+region. This does not guarantee unchanged decoded pixels.
+
+The post-hoc multi-view controls exclude all six test directions and
+their opposites from the reference panel. For each person, average the
+24 remaining predicted codes (pool24) or standardized VAE inputs (mean24).
+Pass this shared grid and each target angle to the same frozen renderer.
+Both controls have additional input. Their relative errors use the same
+single-source denominator as before. The gap indicates a limitation in
+the learned representation even with multiple views. The 144 control
+predictions reproduced byte for byte. No such references exist for the
+sweater portrait.
+
+### Unpaired color portrait
+
+Use the cheek-adjusted contrast above, positive for a darker right side
+in image coordinates. The unedited control is +3.86 stops. For each eye,
+check the original 3×3 core, its local contrast, brightest 2×2 patch and
+clipping against the codec reconstruction. Require at least .35 stops
+and 65% of original contrast, at most .75 stops of dimming, at most 2.5 px
+peak displacement and at most one additional clipped core pixel per
+threshold. This exploratory rule measures retention of the old glints.
+It cannot establish physically correct reflections at the requested angle.
+
+| Codec | Readout | (−35°, 15°) | (0°, 0°) | (+35°, 15°) | Retained eyes / 6 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Qwen | Direct | +1.62 | +2.12 | +3.04 | 0 |
+| Qwen | Difference | +3.39 | +3.78 | +5.05 | 5 |
+| Ideogram | Direct | +.25 | +.94 | +2.24 | 1 |
+| Ideogram | Difference | +1.94 | +3.24 | +4.94 | 6 |
+
+For direct Ideogram at −35° the raw nose difference was −.23 stops.
+After compensating for cheek illumination it stayed positive for all 25
+integer translations of the measurement boxes within ±2 px, ranging from
++.16 to +.31. There is no robust reversal on this portrait. Direct outputs
+also lose color and facial detail. Difference retains texture and much of
+the old shading. This is a grayscale-to-color transfer on a single fixed
+crop without a paired target. Leave Studio unchanged. Repeat before extending
+the result to different faces, data, lighting, VAE versions or crop geometry.

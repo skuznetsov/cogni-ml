@@ -87,6 +87,8 @@ class Relight(nn.Module):
             return cls(channels, width=128, depth=5)
         if architecture == "large":
             return cls(channels, width=256, depth=8)
+        if architecture == "canonical":
+            return CanonicalRelight(channels, readout=meta["readout"])
         raise ValueError("Unknown Yale architecture")
 
     def __init__(self, channels, width=64, depth=3):
@@ -116,6 +118,38 @@ class Relight(nn.Module):
     def __call__(self, x, target):
         h, source = self.analyze(x)
         return self.response(h, target) - self.response(h, source), source
+
+
+class CanonicalRelight(Relight):
+    """One view to a spatial code, then the code and a light to a target.
+
+    The direct renderer has no access to the original view or its angle.
+    Delta is a separate readout of the same parameters, for the identity
+    control and to measure how much source illumination a skip retains.
+    """
+
+    def __init__(self, channels, width=256, depth=8, readout="direct"):
+        if readout not in ("direct", "delta"):
+            raise ValueError("Unknown canonical readout")
+        super().__init__(channels, width=width, depth=depth)
+        self.readout = readout
+        self.code = nn.Linear(width, channels)
+        self.material = nn.Linear(channels + 2, width)
+
+    def analyze(self, x):
+        h, angle = super().analyze(x)
+        return self.code(h), angle
+
+    def render(self, code, angle):
+        xy = mx.broadcast_to(coordinates(), (*code.shape[:3], 2))
+        h = nn.silu(self.material(mx.concatenate([code, xy], axis=-1)))
+        return code + self.response(h, angle)
+
+    def __call__(self, x, target):
+        code, source = self.analyze(x)
+        predicted = self.render(code, target)
+        anchor = x if self.readout == "direct" else self.render(code, source)
+        return predicted - anchor, source
 
 
 def agreement(pred, weight):

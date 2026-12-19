@@ -8,7 +8,7 @@ import mlx.core as mx
 import numpy as np
 
 from qwen_image21_yale_relight import (
-    CHANNELS, SCALE, SPLITS, TARGETS, Relight, hashes, indices, latent, load, manifest, pairs,
+    CHANNELS, SCALE, SPLITS, TARGETS, CanonicalRelight, Relight, hashes, indices, latent, load, manifest, pairs,
 )
 
 
@@ -25,13 +25,20 @@ def resize_grid(z, size):
     return a[:, lo] * (1 - w[None, :, None]) + a[:, hi] * w[None, :, None]
 
 
-def infer(model, stats, source, target):
+def infer(model, stats, source, target, audit=None):
     x = mx.array((source - stats["mean"]) / stats["std"])
     delta, direction = model(x, mx.array(np.asarray(target, np.float32) / SCALE))
     # Verify the same-coordinate control on the actual input batch.
     anchor, _ = model(x, direction)
-    if np.count_nonzero(np.asarray(anchor)):
+    anchor = np.asarray(anchor)
+    if not np.isfinite(anchor).all():
+        raise ValueError("Nonfinite same-light prediction")
+    nonzero = int(np.count_nonzero(anchor))
+    if nonzero and not (isinstance(model, CanonicalRelight) and model.readout == "direct"):
         raise ValueError("Same-light identity failed")
+    if audit is not None:
+        audit.update(same_angle_nonzero=nonzero, same_angle_standardized_rmse=float(
+            np.sqrt(np.mean(np.square(anchor, dtype=np.float64)))))
     pred = np.asarray(delta) * stats["std"]
     if not (np.isfinite(pred).all() and np.isfinite(np.asarray(direction)).all()):
         raise ValueError("Nonfinite model prediction")
@@ -52,7 +59,9 @@ def portrait(model, stats, original, out):
     region = np.s_[11:21, 11:21]
     z = resize_grid(original[region], 12)
     edits = {"neutral": (0, 0), "reverse": (-35, 15)}
-    delta, src = infer(model, stats, np.stack([z, z]), list(edits.values()))
+    if isinstance(model, CanonicalRelight):
+        edits["opposite"] = (35, 15)
+    delta, src = infer(model, stats, np.stack([z] * len(edits)), list(edits.values()))
     folder = out / "girl-z"
     folder.mkdir(exist_ok=True)
     save(folder / "base.f32", original)
@@ -83,7 +92,8 @@ def apply(root, codec, person):
     source, target = pairs(heldout, angles)
     roster = sorted(SPLITS["test"])
     requested = np.tile(np.asarray(TARGETS, np.float32), (len(roster), 1))
-    delta, estimated = infer(model, stats, source, requested)
+    audit = {}
+    delta, estimated = infer(model, stats, source, requested, audit)
     pred = source + delta
     i, j = indices(angles)
     population = stats["population"]
@@ -109,7 +119,7 @@ def apply(root, codec, person):
     (out / "manifest.json").write_text(json.dumps(rows, indent=2) + "\n")
     (out / "mean-manifest.json").write_text(json.dumps([dict(r, pred=r["mean"]) for r in rows], indent=2) + "\n")
     result = dict(test_people=roster, transfers=len(rows), model_rrmse=relative(pred),
-                  known_light_mean_rrmse=relative(control), same_angle_nonzero=0,
+                  known_light_mean_rrmse=relative(control), **audit,
                   source_angle_mae=np.abs(estimated - requested * [-1, 1]).mean(0).tolist())
     if person:
         result["portrait"] = portrait(model, stats, latent(person, CHANNELS[codec], side=32), out)
