@@ -121,6 +121,17 @@ original MMA tile. Set `COGNI_IMAGE_VAE_IMPLICIT_MMA=0` to use scalar HWIO
 convolution or `COGNI_IMAGE_VAE_CONV_CONTIGUOUS=0` to use OIHW convolution.
 Ideogram 4.6 enables the wider tile with all three flags set to `1`.
 
+For an experimental 32-pixel by 32-channel VAE tile on M2 Max, set
+`COGNI_IMAGE_VAE_IMPLICIT_MMA_32X32=1` before starting a freshly built
+worker. This path requires HWIO packing and implicit MMA. For a matched
+comparison on both codecs, leave all three flags above at `1` and vary
+only the new flag. The 32×32 tile takes precedence for 3×3 convolutions
+with stride and padding one and input and output channel counts divisible
+by 16. Other shapes keep their existing dispatch. Unset the new flag or
+set it to `0` to restore the existing selection. Run
+`spec/vae_mma_32x32_parity_spec.cr` on the target hardware to check
+channel tails, partial rows, bias and fallback shapes.
+
 To pass denoised latents directly to the VAE on Metal, set
 `COGNI_IMAGE_GPU_RESIDENT_LATENTS=1` when starting Studio or either
 native generation script. Qwen supports uninterrupted FP32 Euler

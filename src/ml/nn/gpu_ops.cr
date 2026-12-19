@@ -10,6 +10,7 @@ module ML
     # Load nn.metal kernel source at compile time
     NN_KERNEL_SOURCE = {{ read_file("#{__DIR__}/../metal/kernels/nn/nn.metal") }}
     VAE_IMPLICIT_MMA_SOURCE = {{ read_file("#{__DIR__}/../metal/kernels/nn/vae_implicit_mma.metal") }}
+    VAE_MMA_32X32_SOURCE = {{ read_file("#{__DIR__}/../metal/kernels/nn/vae_implicit_mma_32x32.metal") }}
 
     # GPU operations module
     module GPUOps
@@ -566,6 +567,12 @@ module ML
         {Tensor.from_array(packed, Shape.new(kernel_h, kernel_w, in_channels, out_channels)).to_gpu, true}
       end
 
+      # The caller already checks M2 Max, HWIO layout, batch one and a 3x3 kernel.
+      def image_vae_mma_32x32?(stride : Int32, padding : Int32, cin : Int32, cout : Int32) : Bool
+        stride == 1 && padding == 1 && cin > 0 && cout > 0 &&
+          cin % 16 == 0 && cout % 16 == 0 && ENV["COGNI_IMAGE_VAE_IMPLICIT_MMA_32X32"]? == "1"
+      end
+
       # Conv2D forward: output = conv2d(input, weight) + bias
       # input: [batch, H, W, in_channels] (NHWC format)
       # weight: [out_channels, in_channels, kH, kW], or [kH, kW, in_channels, out_channels] with channel_contiguous
@@ -618,7 +625,11 @@ module ML
                       else
                         "conv2d_forward"
                       end
-        pipeline = if wide_implicit_mma
+        tile32 = implicit_mma && image_vae_mma_32x32?(stride, padding, in_channels, out_channels)
+        pipeline = if tile32
+                     name = "conv2d_channel_contiguous_implicit_mma_32x32"
+                     @@pipelines[name] ||= Metal::ComputePipeline.new(name, VAE_MMA_32X32_SOURCE, name)
+                   elsif wide_implicit_mma
                      name = "conv2d_channel_contiguous_implicit_mma_wide"
                      @@pipelines[name] ||= Metal::ComputePipeline.new(
                        name, "#define COGNI_VAE_IMPLICIT_MMA_WIDE 1\n" + VAE_IMPLICIT_MMA_SOURCE, name)
@@ -655,9 +666,10 @@ module ML
             encoder.set_value(first_row.to_u32, 14)
             if implicit_mma
               encoder.set_value(row_count.to_u32, 15)
-              channels_per_group = wide_implicit_mma ? 32 : 16
+              channels_per_group = (tile32 || wide_implicit_mma) ? 32 : 16
+              pixels_per_group = tile32 ? 32 : 16
               encoder.dispatch_threadgroups({(out_channels + channels_per_group - 1) // channels_per_group,
-                                             (row_count * out_w + 15) // 16, 1}, {128, 1, 1})
+                                             (row_count * out_w + pixels_per_group - 1) // pixels_per_group, 1}, {128, 1, 1})
             elsif channel_contiguous
               encoder.dispatch_3d(out_channels, out_w, row_count, {32, 4, 1})
             else
