@@ -45,10 +45,18 @@ class SpatialMix(nn.Module):
 class FoldStudent(nn.Module):
     """Fold the source field through two paths and fuse it with the frozen proposal."""
 
-    def __init__(self, codec):
+    def __init__(self, codec, input_channels=12):
         super().__init__()
         if codec not in ("ideogram", "qwen"):
             raise ValueError("Unknown codec")
+        if type(input_channels) is not int or input_channels not in (
+            12,
+            32,
+            64,
+            144 if codec == "qwen" else 128,
+        ):
+            raise ValueError("Unsupported decoder field width")
+        self.input_channels = input_channels
         self.stride = 16 if codec == "qwen" else 8
         self.channels = 64 if codec == "qwen" else 32
         widths = [12, 48, 80, 128] + ([192] if codec == "qwen" else [])
@@ -64,9 +72,21 @@ class FoldStudent(nn.Module):
         self.out = nn.Linear(192, self.channels)
         self.out.weight = mx.zeros_like(self.out.weight)
         self.out.bias = mx.zeros_like(self.out.bias)
+        # Preserve the v7 seed, all common tensors and the initial function.
+        # Interleave zeros separately at every spatial phase of each input map.
+        if input_channels != 12:
+            for layer in (self.levels[0], self.direct):
+                w = layer.weight
+                phases = w.reshape(w.shape[0], -1, 12)
+                zeros = mx.zeros(
+                    (*phases.shape[:2], input_channels - 12), dtype=w.dtype
+                )
+                layer.weight = mx.concatenate([phases, zeros], axis=-1).reshape(
+                    w.shape[0], -1
+                )
 
     def __call__(self, field, proposal):
-        if field.ndim != 4 or field.shape[-1] != 12:
+        if field.ndim != 4 or field.shape[-1] != self.input_channels:
             raise ValueError("Expected a projected NHWC field")
         b, h, w, _ = field.shape
         s = self.stride

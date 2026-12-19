@@ -22,6 +22,10 @@ SUPPORT_ONLY = (
     "deep_rgb",
     "fold_rgb",
     "fold_features",
+    "ch12",
+    "ch32",
+    "ch64",
+    "chfull",
 )
 METHODS = (
     "student",

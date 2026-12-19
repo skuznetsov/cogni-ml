@@ -54,10 +54,44 @@ def proposal(z, dx, dy):
     return np.concatenate([h, offset], axis=-1)
 
 
+def input_width(cache, codec):
+    with np.load(cache / codec / "basis.npz") as data:
+        n = 144 if codec == "qwen" else 128
+        basis = data["basis"]
+        if (
+            basis.ndim != 2
+            or basis.shape[0] != n
+            or basis.shape[1] not in (12, 32, 64, n)
+        ):
+            raise ValueError("Unexpected projection shape")
+        return basis.shape[1]
+
+
+class ShiftedFields:
+    """Gather only the requested minibatch, avoiding a 13 GB expanded field."""
+
+    def __init__(self, fields, moves):
+        b, h, w, c = fields.shape
+        self.fields = fields.reshape(-1, c)
+        y, x = np.ogrid[:h, :w]
+        indices = np.empty((len(moves), h, w), dtype=np.int32)
+        for j, (i, dx, dy) in enumerate(moves):
+            if not 0 <= i < b or (dx and dy) or abs(dx) >= w or abs(dy) >= h:
+                raise ValueError("Unexpected source or displacement")
+            indices[j] = (i * h + (y - dy).clip(0, h - 1)) * w + (x - dx).clip(0, w - 1)
+        self.indices = mx.array(indices)
+
+    def __len__(self):
+        return len(self.indices)
+
+    def __getitem__(self, idx):
+        return mx.take(self.fields, self.indices[idx], axis=0)
+
+
 def load_cache(cal, cache, codec):
     root = cache / codec
     fields = np.load(root / "fields.npy", mmap_mode="r")
-    if fields.shape != (80, 192, 192, 12):
+    if fields.shape != (80, 192, 192, input_width(cache, codec)):
         raise ValueError("Invalid calibration cache")
     with np.load(root / "basis.npz") as n:
         field = (mx.array(fields) - mx.array(n["mean"])) / mx.array(n["std"])
@@ -86,6 +120,7 @@ def examples(cal, cache, codec, system, rows, carry, *, bank=None):
     """Gather inputs once. A paired target enters only after the v5 prediction."""
     sources, fields = load_cache(cal, cache, codec)
     records, shifted = [], []
+    lazy = carry and fields.shape[-1] != 12
     stride = 16 if codec == "qwen" else 8
     for row in rows:
         i = row["identity"]
@@ -111,14 +146,16 @@ def examples(cal, cache, codec, system, rows, carry, *, bank=None):
         if stride == 8:
             support = support.repeat(2, 0).repeat(2, 1)
         field = fields[i : i + 1]
-        shifted.append(shift(field, dx, dy) if carry else field)
+        shifted.append(
+            (i, dx, dy) if lazy else shift(field, dx, dy) if carry else field
+        )
         records.append(
             (proposal(old, dx, dy), physical(target - old), support[..., None], old)
         )
-    x = mx.concatenate(shifted)
-    result = [x] + [mx.array(np.stack(items)) for items in zip(*records)]
-    mx.eval(result)
-    return result
+    x = ShiftedFields(fields, shifted) if lazy else mx.concatenate(shifted)
+    result = [mx.array(np.stack(items)) for items in zip(*records)]
+    mx.eval(result, x.indices if lazy else x)
+    return [x, *result]
 
 
 def archive(dest, model, codec, cache, previous, **info):
@@ -136,10 +173,10 @@ def archive(dest, model, codec, cache, previous, **info):
     return data
 
 
-def network(codec, method):
+def network(codec, method, width=12):
     if method in ("fold", *FOLD_ARMS):
-        return FoldStudent(codec)
-    if method in ("carry", "static", *ARMS):
+        return FoldStudent(codec, width)
+    if width == 12 and method in ("carry", "static", *ARMS):
         return LocalStudent(codec)
     raise ValueError("Unknown residual method")
 
@@ -157,7 +194,7 @@ def load(root, codec, cache, previous, method):
         != digest(previous / PREVIOUS[codec] / codec / "student.safetensors")
     ):
         raise ValueError("Mismatched residual, cache or previous Student")
-    net = network(codec, method)
+    net = network(codec, method, input_width(cache, codec))
     net.load_weights(str(weights))
     mx.eval(net.parameters())
     return net, info
@@ -182,7 +219,7 @@ def pretrain(cal, cache, parent, previous, dest, codec, method, epochs=40):
     seed = 913
     mx.random.seed(seed)
     rng = np.random.default_rng(seed)
-    net = network(codec, method)
+    net = network(codec, method, input_width(cache, codec))
     batch = 16
     steps = (ntrain + batch - 1) // batch
     opt = optim.AdamW(

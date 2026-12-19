@@ -36,6 +36,10 @@ SUPPORTED = (
     "deep_rgb",
     "fold_rgb",
     "fold_features",
+    "ch12",
+    "ch32",
+    "ch64",
+    "chfull",
 )
 STRIDES = {"qwen": 16, "ideogram": 8}
 SWEEP = {f"p{i:02d}{axis}" for i in range(1, 16) for axis in ("x", "y")}

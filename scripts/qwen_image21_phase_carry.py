@@ -63,7 +63,12 @@ def prepare(z, decode, basis, *, verify=False):
         if plain.tobytes() != np.asarray(image).tobytes():
             raise ValueError("Decoder tap changed the source")
     field = act @ mx.array(basis)
-    if field.shape != (1, 192, 192, 12):
+    if field.shape != (1, 192, 192, basis.shape[1]) or basis.shape[1] not in (
+        12,
+        32,
+        64,
+        act.shape[-1],
+    ):
         raise ValueError("Unexpected feature geometry")
     rgb = mx.clip(image[..., :3], 0, 1)
     _, y, u, _ = np.nonzero(np.asarray(contrast(rgb)) > 0.10)

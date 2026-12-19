@@ -138,13 +138,20 @@ def test_opt_in_method_lists_preserve_defaults():
         "deep_rgb",
         "fold_rgb",
         "fold_features",
+        "ch12",
+        "ch32",
+        "ch64",
+        "chfull",
     }
     assert new <= set(METHODS) & set(SUPPORTED) & set(STUDENTS)
     assert not new.intersection(DEFAULT_METHODS)
     assert not new.intersection(ARMS)
 
 
-@pytest.mark.parametrize("method", ["carry_rgb", "fold_rgb", "fold_features"])
+@pytest.mark.parametrize(
+    "method",
+    ["carry_rgb", "fold_rgb", "fold_features", "ch12", "ch32", "ch64", "chfull"],
+)
 def test_student_support_only_guards(tmp_path, method):
     from qwen_image21_phase_student_audit import (
         CHANNELS,

@@ -52,6 +52,10 @@ METHODS = (
     "deep_rgb",
     "fold_rgb",
     "fold_features",
+    "ch12",
+    "ch32",
+    "ch64",
+    "chfull",
 )
 EPS = 1e-8
 REL_PHASE_FLOOR = 0.001
