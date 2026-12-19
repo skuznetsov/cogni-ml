@@ -9,7 +9,7 @@ import re
 import numpy as np
 
 CHANNELS = {"qwen": 64, "ideogram": 128}
-METHODS = ("student", "visual", "multi", "regional")
+METHODS = ("student", "visual", "multi", "regional", "continued", "spectral", "guided")
 STRIDES = {"qwen": 16, "ideogram": 8}
 SWEEP_KEYS = {f"p{i:02d}{axis}" for i in range(1, 16) for axis in ("x", "y")}
 CONTROL_KEYS = {

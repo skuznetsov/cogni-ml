@@ -22,6 +22,7 @@ except ModuleNotFoundError:
     from scripts.qwen_image21_marked_score import LUMA, read_rgb
 
 ARMS = ("student", "multi", "regional", "refined", "b", "gated")
+SUPPORTED = (*ARMS, "continued", "spectral", "guided", "teacher", "extra")
 STRIDES = {"qwen": 16, "ideogram": 8}
 SWEEP = {f"p{i:02d}{axis}" for i in range(1, 16) for axis in ("x", "y")}
 SQUARE = np.ones((5, 5), dtype=bool)
@@ -108,7 +109,13 @@ def summarize(cases):
     )
 
 
-def run(root, codec, controls=False):
+def run(root, codec, controls=False, methods=ARMS):
+    if (
+        not methods
+        or len(set(methods)) != len(methods)
+        or not set(methods) <= set(SUPPORTED)
+    ):
+        raise ValueError("Expected unique supported methods")
     rows = json.loads((root / "rows.json").read_text())
     rows = [r for r in rows if r["split"] == "test"]
     keys = [r["key"] for r in rows]
@@ -138,14 +145,14 @@ def run(root, codec, controls=False):
         cases[key] = {}
         if key in SWEEP:
             engraving[key] = {}
-        for arm in ARMS:
+        for arm in methods:
             candidate = read_rgb(root / "png" / codec / f"{key}_{arm}.png")
             cases[key][arm] = measure(candidate, target, masks)
             if key in SWEEP:
                 engraving[key][arm] = engraving_amplitude(candidate, target, row["b"])
 
     def aggregate(selected):
-        return {arm: summarize([cases[k][arm] for k in selected]) for arm in ARMS}
+        return {arm: summarize([cases[k][arm] for k in selected]) for arm in methods}
 
     return dict(
         codec=codec,
@@ -166,8 +173,13 @@ def main():
     parser.add_argument("root", type=Path)
     parser.add_argument("codec", choices=STRIDES)
     parser.add_argument("--controls", action="store_true")
+    parser.add_argument("--methods", nargs="+", choices=SUPPORTED, default=ARMS)
     args = parser.parse_args()
-    print(json.dumps(run(args.root, args.codec, args.controls), allow_nan=False))
+    print(
+        json.dumps(
+            run(args.root, args.codec, args.controls, args.methods), allow_nan=False
+        )
+    )
 
 
 if __name__ == "__main__":

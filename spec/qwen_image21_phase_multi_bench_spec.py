@@ -10,6 +10,7 @@ from unittest.mock import patch
 import numpy as np
 
 import qwen_image21_phase_multi_bench as bench
+import qwen_image21_phase_detail_bench as detail
 
 
 class Worker:
@@ -124,6 +125,114 @@ class MultiBenchSpec(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaisesRegex(ValueError, "Nonrepeatable"):
                 self.run_bench(Path(tmp), unstable=True)
+
+
+class DetailBenchSpec(unittest.TestCase):
+    def fixtures(self, root, codec):
+        methods = detail.methods_for(codec)
+        paths = {m: root / m for m in methods}
+        for i, method in enumerate(methods):
+            folder = paths[method] / codec
+            folder.mkdir(parents=True)
+            info = dict(method=method, codec=codec, sha256=str(i + 1) * 64)
+            if i:
+                before = dict(
+                    object=1,
+                    contour=2,
+                    background=3,
+                    global_=4,
+                    amplitude=1,
+                    phase=1,
+                    latent=5,
+                )
+                before["global"] = before.pop("global_")
+                if method == "guided":
+                    before["latent"] = 6
+                info.update(
+                    initial="1" * 64,
+                    seed=719,
+                    epochs=4,
+                    before=before,
+                    teacher_sha256=("b" if method == "guided" else "a") * 64,
+                )
+            (folder / "fit.json").write_text(json.dumps(info))
+        return paths
+
+    def test_metadata_rejects_unmatched_and_duplicate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = self.fixtures(root, "qwen")
+            self.assertEqual(len(detail.metadata_for(paths, "qwen")), 4)
+            path = paths["spectral"] / "qwen" / "fit.json"
+            original = json.loads(path.read_text())
+            for key, value in (
+                ("initial", "0" * 64),
+                ("seed", 1),
+                ("epochs", 3),
+                ("sha256", "2" * 64),
+                ("teacher_sha256", "c" * 64),
+                ("before", dict(original["before"], object=9)),
+                ("method", "continued"),
+                ("codec", "ideogram"),
+            ):
+                with self.subTest(key=key):
+                    path.write_text(json.dumps(dict(original, **{key: value})))
+                    with self.assertRaises(ValueError):
+                        detail.metadata_for(paths, "qwen")
+            path.write_text(json.dumps(original))
+            guided = paths["guided"] / "qwen" / "fit.json"
+            info = json.loads(guided.read_text())
+            info["teacher_sha256"] = "a" * 64
+            guided.write_text(json.dumps(info))
+            with self.assertRaises(ValueError):
+                detail.metadata_for(paths, "qwen")
+
+    def test_codec_schedules_and_delivery(self):
+        for codec, channels in (("qwen", 64), ("ideogram", 128)):
+            with self.subTest(codec=codec), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self.fixtures(root, codec)
+                methods = detail.methods_for(codec)
+                n = len(methods)
+                for i in range(n):
+                    self.assertEqual(
+                        [bench.rotate(methods, i, r)[0] for r in range(n)],
+                        list(methods[i:] + methods[:i]),
+                    )
+                (root / "rows.json").write_text(
+                    json.dumps([dict(key=f"p{i}", dx=3, dy=0) for i in range(n)])
+                )
+                zdir = root / "z" / codec
+                zdir.mkdir(parents=True)
+                for i in range(n):
+                    np.zeros((12, 12, channels), "f").tofile(zdir / f"p{i}_a.f32")
+                calls = []
+
+                def fake_move(state, dx, dy, parent, net, stats):
+                    calls.append(net)
+                    return state.copy(), state + np.float32(1)
+
+                with (
+                    patch.object(detail, "load_predictor", return_value=None),
+                    patch.object(
+                        detail, "load_multi", side_effect=lambda p, d, c: (d.name, None)
+                    ),
+                    patch.object(bench, "decoder_for", return_value=None),
+                    patch.object(bench, "prepare", side_effect=lambda src, dec: src),
+                    patch.object(bench, "move", side_effect=fake_move),
+                    patch.object(bench, "render", return_value=1.0),
+                    patch.object(bench.subprocess, "Popen", return_value=Worker()),
+                ):
+                    report = detail.bench(
+                        root, root, root / "regional", root, codec, root, root, 2
+                    )
+                self.assertEqual(len(report["delivered"]), n * n)
+                self.assertEqual(len(report["synchronized"]), 2 * n * n)
+                self.assertEqual(
+                    calls[4 * n : 4 * n + n * n],
+                    [m for i in range(n) for m in bench.rotate(methods, i)],
+                )
+                self.assertEqual(set(report["checkpoints"]), set(methods))
 
 
 if __name__ == "__main__":

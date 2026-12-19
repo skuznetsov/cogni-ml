@@ -1,6 +1,7 @@
 """Compare global and regional supervision of the same frozen-decoder student."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import time
@@ -14,6 +15,7 @@ import numpy as np
 from qwen_image21_finetune_yale import decoder_for
 from qwen_image21_phase_distill import reorder
 from qwen_image21_phase_fit import CHANNELS, read_z
+from qwen_image21_phase_frequency import bands, errors
 from qwen_image21_phase_multi import load_multi
 from qwen_image21_phase_student import (
     correction_loss,
@@ -22,6 +24,9 @@ from qwen_image21_phase_student import (
     training_data,
 )
 from qwen_image21_phase_tune import smooth
+
+
+CONTINUATIONS = ("continued", "spectral", "guided")
 
 
 def shifted_label(image, dx, dy):
@@ -60,11 +65,26 @@ def visible_errors(rendered, target, masks):
 def objective(relative, latent, method):
     if method == "multi":
         visible = mx.mean(relative[:, 3])
-    elif method == "regional":
+    elif method == "regional" or method in CONTINUATIONS:
         visible = mx.mean(relative[:, :3] @ mx.array([0.50, 0.35, 0.15]))
     else:
         raise ValueError("Unknown supervision")
+    if method in ("spectral", "guided"):
+        visible = visible + mx.mean(relative[:, 4:6] @ mx.array([0.35, 0.45]))
     return visible + 0.15 * latent
+
+
+def teacher_id(bank, codec, method):
+    """Bind the intervention to the actual ordered latent labels."""
+    logs = [json.loads(s) for s in (bank / "teacher.log").read_text().splitlines()]
+    if method == "guided" and codec != "qwen":
+        raise ValueError("Only Qwen has a second Teacher")
+    h = hashlib.sha256()
+    for row in logs:
+        if row.get("detail", False) != (method == "guided"):
+            raise ValueError("Unexpected Teacher objective")
+        h.update((bank / "out" / codec / (row["key"] + "_refined.f32")).read_bytes())
+    return h.hexdigest()
 
 
 def calibration(cal, bank, codec):
@@ -86,13 +106,26 @@ def train(bank, cal, parent, initial, dest, codec, weights, method):
     net, stats = load_multi(parent, initial, codec)
     # Check source identities and recorded Teacher support before opening RGB labels.
     train_set, val_set = training_data(bank, codec, stats)
+    continuation = method in CONTINUATIONS
+    if (
+        continuation
+        and json.loads((initial / codec / "fit.json").read_text()).get("method")
+        != "regional"
+    ):
+        raise ValueError("Expected regional starting weights")
+    teacher = teacher_id(bank, codec, method)
     base, labels, masks = calibration(cal, bank, codec)
     decode = decoder_for(codec, weights)
     output = dest / codec
     output.mkdir(parents=True, exist_ok=False)
 
     def render(z, label, region):
-        return visible_errors(decode(z)[..., :3], label, region)
+        rgb = decode(z)[..., :3]
+        color = visible_errors(rgb, label, region)
+        if not continuation:
+            return color
+        # The continued arm records the same diagnostics but ignores them in the loss.
+        return mx.concatenate([color, errors(bands(rgb), bands(label))], axis=1)
 
     scales = []
     for i in range(0, 48, 2):
@@ -129,11 +162,10 @@ def train(bank, cal, parent, initial, dest, codec, weights, method):
         result = np.mean(values, axis=0)
         if not np.isfinite(result).all():
             raise ValueError("Invalid validation error")
-        return dict(
-            zip(
-                ("object", "contour", "background", "global", "latent"), result.tolist()
-            )
-        )
+        fields = ["object", "contour", "background", "global"]
+        if continuation:
+            fields.extend(["amplitude", "phase"])
+        return dict(zip([*fields, "latent"], result.tolist(), strict=True))
 
     def loss(model, *args):
         return objective(*measure(model, *args), method)
@@ -142,8 +174,9 @@ def train(bank, cal, parent, initial, dest, codec, weights, method):
     before = validate()
     print(codec, method, "initial", before, flush=True)
     grad = nn.value_and_grad(net, loss)
+    start_lr, end_lr = (0.00035, 0.00004) if continuation else (0.00055, 0.00005)
     opt = optim.AdamW(
-        learning_rate=optim.cosine_decay(0.00055, epochs * 20, end=0.00005),
+        learning_rate=optim.cosine_decay(start_lr, epochs * 20, end=end_lr),
         weight_decay=0.002,
     )
     rng = np.random.default_rng(seed)
@@ -175,6 +208,7 @@ def train(bank, cal, parent, initial, dest, codec, weights, method):
         seed=seed,
         epochs=epochs,
         method=method,
+        teacher_sha256=teacher,
         parent=parent_hashes(parent, codec),
         initial=digest(initial / codec / "student.safetensors"),
         before=before,
@@ -199,6 +233,6 @@ if __name__ == "__main__":
         p.add_argument(name, type=Path)
     p.add_argument("codec", choices=CHANNELS)
     p.add_argument("weights", type=Path)
-    p.add_argument("method", choices=("multi", "regional"))
+    p.add_argument("method", choices=("multi", "regional", *CONTINUATIONS))
     a = p.parse_args()
     train(a.bank, a.cal, a.parent, a.initial, a.dest, a.codec, a.weights, a.method)

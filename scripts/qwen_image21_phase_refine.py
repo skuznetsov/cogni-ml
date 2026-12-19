@@ -43,7 +43,7 @@ def support(rgb, dx, dy):
     return mx.array(halo[None, ..., None])
 
 
-def refine(decode, source, prediction, dx, dy, steps, lr):
+def refine(decode, source, prediction, dx, dy, steps, lr, *, detail=False):
     """Optimize tokens once per move. No RGB is written or fed to an encoder."""
     if not (steps > 0 and np.isfinite(lr) and lr > 0):
         raise ValueError("Invalid optimization budget")
@@ -52,6 +52,12 @@ def refine(decode, source, prediction, dx, dy, steps, lr):
     initial = mx.where(mask, prediction, source)
     weight = 0.1 + mx.minimum(contrast(reference) * 4.0, 1.0)
     weight = aligned(weight, weight, dx, dy)[0]
+
+    if detail:
+        from qwen_image21_phase_frequency import bands, errors
+
+        fixed = mx.stop_gradient(bands(aligned(reference, reference, dx, dy)[0]))
+        mx.eval(fixed)
 
     def objective(z):
         target, rendered = aligned(reference, decode(z)[..., :3], dx, dy)
@@ -62,7 +68,11 @@ def refine(decode, source, prediction, dx, dy, steps, lr):
         slopes = mx.mean(smooth(dx_error) * weight[:, :, 1:]) + mx.mean(
             smooth(dy_error) * weight[:, 1:]
         )
-        return (color + 0.35 * slopes) / mx.mean(weight)
+        loss = (color + 0.35 * slopes) / mx.mean(weight)
+        if detail:
+            spectrum = errors(bands(rendered), fixed)
+            loss = loss + mx.mean(spectrum @ mx.array([0.30, 0.25]))
+        return loss
 
     grad = mx.value_and_grad(objective)
     z = initial

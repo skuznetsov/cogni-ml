@@ -20,19 +20,15 @@ METHODS = ("student", "multi", "regional")
 
 def order(case_index, repeat=0):
     """Rotate the first arm across cases and repetitions."""
-    offset = (case_index + repeat) % len(METHODS)
-    return METHODS[offset:] + METHODS[:offset]
+    return rotate(METHODS, case_index, repeat)
+
+
+def rotate(methods, case_index, repeat=0):
+    offset = (case_index + repeat) % len(methods)
+    return methods[offset:] + methods[:offset]
 
 
 def bench(root, parent, previous, multiscale, regional, codec, weights, exe, repeat):
-    if repeat < 1:
-        raise ValueError("Expected a positive repeat count")
-    rows = json.loads((root / "rows.json").read_text())
-    if not rows or len({r["key"] for r in rows}) != len(rows):
-        raise ValueError("Expected unique moves")
-    if any(not re.fullmatch(r"[a-zA-Z0-9_]+", r["key"]) for r in rows):
-        raise ValueError("Invalid case key")
-
     start = time.perf_counter()
     metadata = [
         json.loads((d / codec / "fit.json").read_text()) for d in (multiscale, regional)
@@ -53,6 +49,22 @@ def bench(root, parent, previous, multiscale, regional, codec, weights, exe, rep
         "multi": load_multi(parent, multiscale, codec),
         "regional": load_multi(parent, regional, codec),
     }
+    return run_arms(
+        root, codec, weights, exe, repeat, METHODS, arms, predict, metadata, start
+    )
+
+
+def run_arms(
+    root, codec, weights, exe, repeat, methods, arms, predict, metadata, start
+):
+    """Deliver and repeat predictions with the same inputs and rotated arm order."""
+    if repeat < 1:
+        raise ValueError("Expected a positive repeat count")
+    rows = json.loads((root / "rows.json").read_text())
+    if not rows or len({r["key"] for r in rows}) != len(rows):
+        raise ValueError("Expected unique moves")
+    if any(not re.fullmatch(r"[a-zA-Z0-9_]+", r["key"]) for r in rows):
+        raise ValueError("Invalid case key")
     decode = decoder_for(codec, weights)
     png = root / "png" / codec
     out = root / "out" / codec
@@ -84,12 +96,12 @@ def bench(root, parent, previous, multiscale, regional, codec, weights, exe, rep
             t = time.perf_counter()
             for _ in range(2):
                 for dx, dy in ((3, 0), (0, 3)):
-                    for method in METHODS:
+                    for method in methods:
                         _, z = move(cases[0][1], dx, dy, predict, *arms[method])
                         render(worker, "warmup", z)
             warmup = elapsed(t)
             for i, (key, state, dx, dy) in enumerate(cases):
-                for method in order(i):
+                for method in rotate(methods, i):
                     start = time.perf_counter()
                     base, z = move(state, dx, dy, predict, *arms[method])
                     prediction = elapsed(start)
@@ -122,7 +134,7 @@ def bench(root, parent, previous, multiscale, regional, codec, weights, exe, rep
         indices = range(len(cases)) if r % 2 == 0 else reversed(range(len(cases)))
         for i in indices:
             key, state, dx, dy = cases[i]
-            for method in order(i, r + 1):
+            for method in rotate(methods, i, r + 1):
                 start = time.perf_counter()
                 base, z = move(state, dx, dy, predict, *arms[method])
                 dt = elapsed(start)
