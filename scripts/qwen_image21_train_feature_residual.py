@@ -5,6 +5,8 @@ are visible at inference. Inputs are NHWC float32, one 512-square map per file.
 Training is offline. Export folds input normalization and the fixed quadratic
 skip into one two-layer ReLU network for the Crystal preview. With --spatial,
 eight depthwise taps mix neighboring hidden features before the ReLU.
+--multiscale adds a second ring, four pixels away. --detail-loss adds
+separate luminance objectives for local glints and wider shadow contrast.
 """
 import argparse
 import hashlib
@@ -19,6 +21,7 @@ import numpy as np
 
 CHANNELS = {"qwen": 144, "ideogram": 128}
 TILE = 8
+DILATIONS = (1, 4)
 
 
 def read_scenes(root, names, c, tiles, rng, seen, halo=0):
@@ -86,7 +89,9 @@ def export_weights(net, stats, c):
 
 def spatial_kernel(net):
     taps = np.asarray(net.neighbors)
-    return np.insert(taps, 4, 0., axis=0).reshape(3, 3, -1)
+    rings = taps.reshape(-1, 8, taps.shape[-1])
+    kernel = np.insert(rings, 4, 0., axis=1).reshape(len(rings), 3, 3, -1)
+    return kernel[0] if len(rings) == 1 else kernel
 
 
 def load_pointwise(args, sources):
@@ -118,7 +123,7 @@ def load_pointwise(args, sources):
 def export_adapter(packed, kernel):
     # h + sum(k * (neighbor - h)) = g * h + sum(k * neighbor).
     # Fold g into the first affine map to keep the same native unit-center ABI.
-    gain = 1 - kernel.sum(axis=(0, 1))
+    gain = 1 - kernel.reshape(-1, kernel.shape[-1]).sum(axis=0)
     if np.any(np.abs(gain) < 1.e-4):
         raise ValueError("unstable spatial center gain")
     w1, b1, w2, b2 = packed
@@ -132,9 +137,14 @@ def predict_export(anchors, packed, kernel=None):
     h = anchors @ w1 + b1
     if kernel is not None:
         width = kernel.shape[-1]
-        center = h[:, 1:-1, 1:-1].copy()
-        for y, x in np.ndindex(3, 3):
-            center[..., -width:] += kernel[y, x] * h[:, y:y+center.shape[1], x:x+center.shape[2], -width:]
+        rings = kernel.reshape(-1, 3, 3, width)
+        halo = DILATIONS[len(rings)-1]
+        center = h[:, halo:-halo, halo:-halo].copy()
+        for ring, radius in zip(rings, DILATIONS):
+            for y, x in np.ndindex(3, 3):
+                i, j = halo + (y-1)*radius, halo + (x-1)*radius
+                neighbor = h[:, i:i+center.shape[1], j:j+center.shape[2], -width:]
+                center[..., -width:] += ring[y, x] * neighbor
         h = center
     return np.maximum(h, 0) @ w2 + b2
 
@@ -146,9 +156,13 @@ def save(path, codec, arrays, kernel=None):
     weights = dict(zip(("w1", "b1", "w2", "b2"), arrays))
     if kernel is not None:
         width = meta["hidden"] - 2*meta["channels"]
-        if width < 1 or kernel.shape != (3, 3, width) or kernel[1, 1].any():
+        if width < 1 or kernel.shape not in ((3, 3, width), (len(DILATIONS), 3, 3, width)):
             raise ValueError("invalid spatial tap layout")
+        if kernel[..., 1, 1, :].any():
+            raise ValueError("invalid spatial center")
         meta.update(version=2, spatial="depthwise3x3_clamp", context_channels=width)
+        if kernel.ndim == 4:
+            meta.update(version=3, spatial="depthwise3x3_multiscale_clamp", dilations=list(DILATIONS))
         weights["spatial"] = kernel
     for name, values in weights.items():
         if not np.isfinite(values).all():
@@ -158,15 +172,15 @@ def save(path, codec, arrays, kernel=None):
 
 
 class Predictor(nn.Module):
-    def __init__(self, c, width, spatial=False):
+    def __init__(self, c, width, spatial=False, multiscale=False):
         super().__init__()
         self.hidden = nn.Linear(3*c, width)
         self.delta = nn.Linear(width, 2*c)
         self.delta.weight = self.delta.weight * .02
         self.delta.bias = mx.zeros((2*c,))
         self.differences = False
-        if spatial:
-            self.neighbors = mx.zeros((8, width))
+        if spatial or multiscale:
+            self.neighbors = mx.zeros((8 * (len(DILATIONS) if multiscale else 1), width))
 
     def freeze_pointwise(self, packed):
         w1, b1, w2, b2 = packed
@@ -184,16 +198,41 @@ class Predictor(nn.Module):
         if "neighbors" in self:
             # Valid depthwise cross-correlation with fixed center coefficient 1.
             # Explicit offsets avoid exposing the quadratic shortcut to mixing.
-            height, width = h.shape[1]-2, h.shape[2]-2
-            local = h[:, 1:-1, 1:-1]
-            for i, offset in enumerate((0, 1, 2, 3, 5, 6, 7, 8)):
-                y, x0 = divmod(offset, 3)
-                neighbor = h[:, y:y+height, x0:x0+width]
-                if self.differences:
-                    neighbor = neighbor - h[:, 1:-1, 1:-1]
-                local = local + self.neighbors[i] * neighbor
+            radii = DILATIONS[:self.neighbors.shape[0]//8]
+            halo = radii[-1]
+            center = h[:, halo:-halo, halo:-halo]
+            local = center
+            for ring, radius in enumerate(radii):
+                for i, offset in enumerate((0, 1, 2, 3, 5, 6, 7, 8)):
+                    dy, dx = divmod(offset, 3)
+                    y, x0 = halo + (dy-1)*radius, halo + (dx-1)*radius
+                    neighbor = h[:, y:y+center.shape[1], x0:x0+center.shape[2]]
+                    if self.differences:
+                        neighbor = neighbor - center
+                    local = local + self.neighbors[8*ring+i] * neighbor
             h = local
         return self.delta(nn.relu(h))
+
+
+def light_losses(pred, target):
+    """Two luma errors on projected RGB in [-1, 1], reported in 8-bit units."""
+    def luma(rgb):
+        return .2126*rgb[..., 0] + .7152*rgb[..., 1] + .0722*rgb[..., 2]
+
+    y = luma(target)
+    err = luma(pred) - y
+    # Weight bright local peaks more than equally bright, uniform surfaces.
+    # The target alone sets the weights, so dimming a prediction cannot hide it.
+    center = y[:, 1:-1, 1:-1]
+    around = .25*(y[:, 2:, 1:-1] + y[:, :-2, 1:-1] + y[:, 1:-1, 2:] + y[:, 1:-1, :-2])
+    weight = .02 + (.5*center + .5)**6 * (1 + 8*mx.maximum(center-around, 0.))
+    highlight = mx.mean(weight * mx.abs(err[:, 1:-1, 1:-1])) / mx.mean(weight)
+    # Signed contrast of two 2x2 means, four pixels apart. A uniform exposure
+    # change cancels. Reversing the sides of a shadow does not.
+    pooled = .25*(err[:, 1:, 1:] + err[:, :-1, 1:] + err[:, 1:, :-1] + err[:, :-1, :-1])
+    shadow = .5*(mx.mean(mx.abs(pooled[:, 4:] - pooled[:, :-4])) +
+                 mx.mean(mx.abs(pooled[:, :, 4:] - pooled[:, :, :-4])))
+    return highlight*127.5, shadow*127.5
 
 
 def train(args):
@@ -203,7 +242,7 @@ def train(args):
     if len(set(args.train + args.valid)) != len(args.train + args.valid):
         raise ValueError("duplicate or shared scene")
     sources = {}
-    halo = int(args.spatial)
+    halo = DILATIONS[-1] if args.multiscale else int(args.spatial)
     train_data = read_scenes(args.data, args.train, c, args.tiles, rng, sources, halo)
     valid_data = read_scenes(args.data, args.valid, c, 256, rng, sources, halo)
     stats = normalization(train_data[:, halo:halo+TILE, halo:halo+TILE], c)
@@ -215,7 +254,7 @@ def train(args):
     kernel = np.fromfile(args.data / "projection.f32", "<f4").reshape(outputs, c, 3, 3)
     weights = mx.array(kernel[:3].transpose(0, 2, 3, 1).copy())
     bias = mx.array(np.fromfile(args.data / "bias.f32", "<f4").reshape(outputs)[:3])
-    net = Predictor(c, args.width, args.spatial)
+    net = Predictor(c, args.width, args.spatial, args.multiscale)
     output_scale = scale
     if args.refine:
         frozen = load_pointwise(args, sources)
@@ -227,7 +266,7 @@ def train(args):
         # A frozen export already incorporates normalization and output scale.
         x = batch[..., :3*c] if args.refine else (mx.concatenate([a-b, b, d-b], axis=-1) - mu) / std
         if args.spatial:
-            a, b, d, y1, y2 = (v[:, 1:-1, 1:-1] for v in (a, b, d, y1, y2))
+            a, b, d, y1, y2 = (v[:, halo:-halo, halo:-halo] for v in (a, b, d, y1, y2))
         linear = mx.concatenate([(a+b)*.5, (b+d)*.5], axis=-1)
         q = (2*b-a-d)*.125
         return x, linear, mx.concatenate([q, q], axis=-1), mx.concatenate([y1, y2], axis=-1)
@@ -240,17 +279,25 @@ def train(args):
 
     def metrics(pred, target):
         rgb = project(target)
-        err = mx.abs(project(pred)-rgb)
+        projected = project(pred)
+        err = mx.abs(projected-rgb)
         # Increase the cost of missed bright details without using face labels.
         light = mx.maximum(mx.mean(rgb, axis=-1, keepdims=True), 0.)
         detail = mx.mean(err * (1. + 2. * light**2))
-        return mx.stack([mx.mean(err)*127.5, detail*127.5,
-                         mx.mean(mx.abs(pred-target)), mx.mean(mx.abs(pred-target)/scale)])
+        values = [mx.mean(err)*127.5, detail*127.5,
+                  mx.mean(mx.abs(pred-target)), mx.mean(mx.abs(pred-target)/scale)]
+        if args.detail_loss:
+            values.extend(light_losses(projected, rgb))
+        return mx.stack(values)
+
+    def objective(m):
+        value = m[1] + .9*m[3]
+        return value + .4*(m[4]+m[5]) if args.detail_loss else value
 
     def loss(model, batch):
         x, base, q, y = components(batch)
         m = metrics(base + q + model(x)*output_scale, y)
-        return m[1] + .9*m[3]
+        return objective(m)
 
     def validation(mode):
         rows = []
@@ -281,7 +328,7 @@ def train(args):
         if step % 100 and step != args.steps and step != 1:
             continue
         result = validation("learned")
-        criterion = result[1] + .9*result[3]
+        criterion = objective(result)
         print(f"{args.codec} step={step} train={value.item():.4f} valid={result} "
               f"sec={time.monotonic()-start:.2f}", flush=True)
         if not np.isfinite(criterion):
@@ -305,6 +352,11 @@ def train(args):
                     train=args.train, valid=args.valid, source_sha256=sources,
                     metrics=["rgb_mae", "bright_weighted_mae", "feature_mae", "scaled_feature_mae"],
                     **baseline, learned=result, export_max_abs=float(abs(actual-expected).max()))
+        if args.multiscale:
+            info["dilations"] = list(DILATIONS)
+        if args.detail_loss:
+            info["metrics"].extend(["highlight_mae", "shadow_contrast_mae"])
+            info["detail_weights"] = {"highlight": .4, "shadow_contrast": .4}
         (args.output / "selection.json").write_text(json.dumps(info, indent=2) + "\n")
 
 
@@ -315,6 +367,8 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--control", type=Path, help="export quadratic-only control")
     parser.add_argument("--spatial", action="store_true", help="learn depthwise neighbor taps before ReLU")
+    parser.add_argument("--multiscale", action="store_true", help="learn two rings with dilation 1 and 4")
+    parser.add_argument("--detail-loss", action="store_true", help="penalize glint and shadow contrast errors")
     parser.add_argument("--refine", type=Path, help="freeze a pointwise export and fit only neighbor differences")
     parser.add_argument("--train", nargs="+", required=True)
     parser.add_argument("--valid", nargs="+", required=True)
@@ -324,8 +378,9 @@ if __name__ == "__main__":
     parser.add_argument("--tiles", type=int, default=768)
     parser.add_argument("--seed", type=int, default=1931)
     args = parser.parse_args()
-    if args.refine:
+    if args.refine or args.multiscale:
         args.spatial = True
+    if args.refine:
         if args.refine.resolve() in (args.output.resolve(), args.control and args.control.resolve()):
             parser.error("keep the frozen pointwise export separate from both outputs")
     if min(args.steps, args.width, args.tiles, args.batch) < 1 or args.width + 2*CHANNELS[args.codec] > 1024:

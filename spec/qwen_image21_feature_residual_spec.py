@@ -39,6 +39,11 @@ class FeatureResidualTest(unittest.TestCase):
             self.assertEqual(halo[0, 0, 0, 0], grid[0, 0])
             self.assertEqual(halo[1, -1, -1, 0], grid[-1, -1])
             self.assertEqual(halo[2, 0, -1, 0], grid[31, 53])
+            wide = trainer.read_scenes(Path(folder), ["a"], 1, 3, Fixed(), {}, halo=4)
+            np.testing.assert_array_equal(plain, wide[:, 4:-4, 4:-4])
+            self.assertEqual(wide[2, 0, -1, 0], grid[28, 56])
+            np.testing.assert_array_equal(wide[0, :5, :5, 0], np.zeros((5, 5)))
+            np.testing.assert_array_equal(wide[1, -5:, -5:, 0], np.full((5, 5), grid[-1, -1]))
 
     def test_depthwise_orientation_before_relu_and_export(self):
         # An asymmetric filter distinguishes cross-correlation from convolution.
@@ -133,6 +138,66 @@ class FeatureResidualTest(unittest.TestCase):
                 f.write(b"x")
             with self.assertRaisesRegex(ValueError, "weight size"):
                 trainer.load_pointwise(args, sources)
+
+    def test_two_scale_frozen_export_matches_direct_neighborhood_for_both_codecs(self):
+        rng = np.random.default_rng(451)
+        mx.random.seed(872)
+        for codec, c in trainer.CHANNELS.items():
+            width = 6
+            raw = rng.normal(size=(2, 16, 17, 3*c)).astype("f")
+            net = trainer.Predictor(c, width, multiscale=True)
+            base = trainer.Predictor(c, width)
+            packed = trainer.export_weights(base, trainer.normalization(raw, c), c)
+            net.freeze_pointwise(packed)
+            taps = np.zeros((16, width), "f")
+            taps[2, :] = .13
+            taps[8 + 6, :] = -.37
+            net.neighbors = mx.array(taps)
+            w1, b1, w2, b2 = packed
+            h = raw @ w1 + b1
+            center = h[:, 4:-4, 4:-4].copy()
+            expected = center.copy()
+            expected[..., -width:] += (
+                .13 * (h[:, 3:-5, 5:-3] - center)
+                - .37 * (h[:, 8:, 4:-4] - center))[..., -width:]
+            expected = np.maximum(expected, 0) @ w2 + b2
+            a, b, d = np.split(raw[:, 4:-4, 4:-4], 3, axis=-1)
+            q = (2*b-a-d)/8
+            direct = np.concatenate([q, q], axis=-1) + np.asarray(net(mx.array(raw)))
+            np.testing.assert_allclose(direct, expected, atol=2.e-6)
+            folded, kernel = trainer.export_adapter(packed, trainer.spatial_kernel(net))
+            np.testing.assert_allclose(trainer.predict_export(raw, folded, kernel), expected, atol=2.e-6)
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder)
+                trainer.save(path, codec, folded, kernel)
+                meta = json.loads((path / "meta.json").read_text())
+                self.assertEqual((meta["version"], meta["dilations"]), (3, [1, 4]))
+                self.assertEqual(meta["spatial"], "depthwise3x3_multiscale_clamp")
+                np.testing.assert_array_equal(np.fromfile(path / "spatial.f32", "<f4"), kernel.ravel())
+                kernel[1, 1, 1, 0] = 1
+                with self.assertRaises(ValueError):
+                    trainer.save(path, codec, folded, kernel)
+
+    def test_light_losses_detect_highlight_damage_and_signed_shadow_reversal(self):
+        # Same RGB error at a bright peak and in flat shade must score differently.
+        target = np.full((1, 6, 6, 3), -.5, "f")
+        target[:, 2, 3] = .96
+        def scores(p, t):
+            return np.array([v.item() for v in trainer.light_losses(mx.array(p), mx.array(t))])
+        np.testing.assert_array_equal(scores(target, target), [0., 0.])
+        dim = target.copy()
+        dim[:, 2, 3] -= .2
+        flat = target.copy()
+        flat[:, 3, 1] -= .2
+        self.assertGreater(scores(dim, target)[0], 2 * scores(flat, target)[0])
+        shadow = np.full_like(target, -.25)
+        shadow[:, :, 3:] = .25
+        self.assertAlmostEqual(scores(shadow + .125, shadow)[1], 0, places=4)
+        self.assertGreater(scores(-shadow, shadow)[1], 50)
+        self.assertAlmostEqual(scores(-shadow, shadow)[1], scores(-shadow.transpose(0, 2, 1, 3),
+                               shadow.transpose(0, 2, 1, 3))[1], places=4)
+        for plane in (-1., 1.):
+            self.assertTrue(np.isfinite(scores(target, np.full_like(target, plane))).all())
 
     def test_quadratic_control_reconstructs_both_intervals(self):
         rng = np.random.default_rng(42)

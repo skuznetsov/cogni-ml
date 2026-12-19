@@ -77,6 +77,87 @@ describe ML::QwenImage21::Studio::LightFeatureResidual do
     residual.spatial_activate(halo, output, zero, 3, 3, 2, 1)
     output.should eq(pre[0, 9].map { |v| Math.max(0_f32, v) })
   end
+
+  it "validates multiscale metadata and rejects incompatible dilation order" do
+    dir = File.join(Dir.tempdir, "light-multiscale-#{Process.pid}-#{Random.rand(1_000_000_000)}")
+    Dir.mkdir(dir)
+    path = File.join(dir, "meta.json")
+    begin
+      residual = ML::QwenImage21::Studio::LightFeatureResidual
+      meta = %({"version":3,"codec":"qwen","channels":144,"hidden":384,"activation":"relu","spatial":"depthwise3x3_multiscale_clamp","context_channels":96,"dilations":[1,4]})
+      File.write(path, meta)
+      residual.model_shape(dir, 144).should eq({384, 96})
+      [meta.sub("[1,4]", "[4,1]"), meta.sub("[1,4]", "[1]"),
+       meta.sub("multiscale_clamp", "clamp"), meta.sub(%("context_channels":96), %("context_channels":95)),
+       meta.sub(%(,"dilations":[1,4]), "")].each do |invalid|
+        File.write(path, invalid)
+        expect_raises(ArgumentError) { residual.model_shape(dir, 144) }
+      end
+    ensure
+      File.delete?(path)
+      Dir.delete(dir)
+    end
+  end
+
+  it "uses both multiscale kernels with one center and true clamped stripe halos" do
+    residual = ML::QwenImage21::Studio::LightFeatureResidual
+    width = 5
+    height = 6
+    pre = Array(Float32).new
+    (width * height).times { |p| pre.concat([-2_f32, (p + 1).to_f32]) }
+    kernel = Array.new(18, 0_f32)
+    kernel[0] = 2_f32
+    kernel[9 + 5] = -0.5_f32
+    run = ->(stripe : Int32) do
+      result = Array.new(width * height * 2, 0_f32)
+      (0...height).step(stripe) do |start|
+        count = Math.min(stripe, height - start)
+        halo = Array(Float32).new
+        (-4...count + 4).each do |dy|
+          y = residual.clamp_row(start + dy, height)
+          halo.concat(pre[y * width * 2, width * 2])
+        end
+        output = Array.new(count * width * 2, 0_f32)
+        residual.spatial_activate(halo, output, kernel, width, 2, 1, 1, multiscale: true)
+        result[start * width * 2, count * width * 2] = output
+      end
+      result
+    end
+    actual = run.call(1)
+    actual.should eq(run.call(3))
+    actual.should eq(run.call(height))
+    height.times do |y|
+      width.times do |x|
+        ul = (Math.max(y - 1, 0) * width + Math.max(x - 1, 0) + 1).to_f32
+        right = (y * width + Math.min(x + 4, width - 1) + 1).to_f32
+        center = (y * width + x + 1).to_f32
+        actual[(y * width + x) * 2].should eq(0_f32)
+        actual[(y * width + x) * 2 + 1].should eq(Math.max(0_f32, center + 2_f32 * ul - 0.5_f32 * right))
+      end
+    end
+    expect_raises(ArgumentError) { residual.spatial_activate(pre, pre, kernel, width, 2, 1, 1, multiscale: true) }
+    # Keep the stripe shape valid while checking both rejected center taps.
+    padded = Array.new(9 * width * 2, 0_f32)
+    residual.spatial_activate(padded, Array.new(10, 0_f32), kernel, width, 2, 1, 1, multiscale: true)
+    kernel[4] = 1_f32
+    expect_raises(ArgumentError) { residual.spatial_activate(padded, Array.new(10, 0_f32), kernel, width, 2, 1, 1, multiscale: true) }
+    kernel[4] = 0_f32
+    kernel[13] = 1_f32
+    expect_raises(ArgumentError) { residual.spatial_activate(padded, Array.new(10, 0_f32), kernel, width, 2, 1, 1, multiscale: true) }
+  end
+
+  it "keeps spatial weights independent across contextual channels" do
+    residual = ML::QwenImage21::Studio::LightFeatureResidual
+    # One output pixel with a clamped halo, two contextual channels.
+    pre = Array.new(9 * 2, 0_f32)
+    9.times { |i| pre[i * 2] = 2_f32; pre[i * 2 + 1] = 3_f32 }
+    kernel = Array.new(36, 0_f32)
+    kernel[0] = 4_f32
+    kernel[18 + 1] = -0.5_f32
+    output = Array.new(2, 0_f32)
+    residual.spatial_activate(pre, output, kernel, 1, 2, 0, 2, multiscale: true)
+    output.should eq([10_f32, 1.5_f32])
+  end
 end
 
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}

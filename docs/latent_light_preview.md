@@ -183,3 +183,65 @@ on both sides. On one held-out portrait the frozen trial reduced gradient
 error for both codecs but increased contrast error. Lower mean feature
 error alone is insufficient to select a default. Full decodes measure
 preview fidelity and cannot validate the physical lighting of the scene.
+
+### Multiscale features and separate lighting losses
+
+Use the same pointwise checkpoint, scene split and 8×8 targets as above.
+The two new switches are independent. The following example fits the
+combined adapter. Run it for each codec using its own teacher and weights.
+
+```sh
+python3 scripts/qwen_image21_train_feature_residual.py data/qwen qwen detail/qwen \
+  --refine models/qwen --multiscale --detail-loss \
+  --train a0-0 b0-4 c0-0 d0-4 f0-0 g0-4 h0-0 i0-4 --valid j0-0 k0-4
+/tmp/light-preview qwen HEAD_DIR SOURCE.f32 VAE_DIR 18871 detail/qwen
+```
+
+For a controlled comparison, keep `--refine` and change only the two new
+switches. Always write each run to a fresh directory.
+
+| Extra switches | Context | Objective |
+| --- | --- | --- |
+| Neither | 3×3 | Original |
+| `--detail-loss` | 3×3 | Original plus both lighting terms |
+| `--multiscale` | Two rings | Original |
+| Both | Two rings | Original plus both lighting terms |
+
+The two rings sample eight neighbors each at dilations 1 and 4. Sixteen
+taps per learned channel cover a sparse 9×9 footprint with a single center.
+The 96-unit adapter trains 1,536 parameters. It reads 16×16 inputs with
+real context around the same 8×8 centers. Replication occurs only at the
+image boundary. Version 3 adds `dilations: [1, 4]` and sets `spatial` to
+`depthwise3x3_multiscale_clamp`. The weight layout is [2, 3, 3, width]
+with both stored center entries zero. The frozen export folds the center
+gain over all sixteen taps. Native cache construction uses 32 scanlines
+plus four halo rows per side. Temporary storage grows during setup. The
+persistent correction maps and Metal preview operations are unchanged.
+
+The original objective is bright-weighted RGB MAE plus 0.9 times scaled
+feature MAE. With `--detail-loss`, training and checkpoint selection add
+0.4 times each of two errors on the 6×6 projected tiles, in 8-bit luma units.
+
+- The highlight term weights interior luma errors by target brightness
+  and positive contrast with the four immediate neighbors. A small floor
+  keeps the denominator positive, even on black inputs.
+- The shadow term compares signed differences of 2×2 luma averages spaced
+  four pixels apart horizontally and vertically. It ignores a uniform
+  exposure offset. The original objective still penalizes that offset.
+
+Both terms apply across all patches. Neither requires face locations.
+A specular eye reflection, a white garment and a sharp texture can all
+produce bright peaks. Likewise, four-pixel contrast is a local signal
+and does not directly constrain the entire cheek-to-nose difference.
+Check both effects on the same held-out portrait and report light positions
+other than 25% and 75% separately. Compare timing after the cache is built
+and verify exact history against independent full decodes.
+
+In the 512×512 trial with seed 1931, both codecs improved the validation
+contrast objective on J and K. Across six light positions on one separate
+portrait, mean iris error against full decode fell from 3.05 to 2.54 for
+Ideogram and rose from 3.10 to 3.48 for Qwen relative to the frozen 3×3
+adapter. Nose edge error increased for both. Median input-to-animation-callback latency
+remained 16.6–16.7 ms in headless Chromium on an M2 Max. These checks
+support opt-in evaluation only. Repeat them after changing the portrait,
+codec, lighting head, feature layout or preview timing boundary.
