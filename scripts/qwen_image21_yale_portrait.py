@@ -39,6 +39,29 @@ def nose_score(lum):
             "residual": (nl - nr) - (24 / 66) * (cl - cr)}
 
 
+def wall_score(lum):
+    """Test the visible wall on either side of this particular head.
+
+    Contrast the near band with the edge and subtract the same contrast
+    above the head. Positive values mean extra darkness near the subject.
+    Curved lighting gradients and changes in the wall itself can confound it.
+    """
+    def contrast(field, dx, dy):
+        def band(y0, y1):
+            y = slice(y0 + dy, y1 + dy)
+            outer = field[y, 486 + dx:502 + dx].mean()
+            near = field[y, 432 + dx:468 + dx].mean()
+            return outer - near
+        return float(band(160, 280) - band(20, 52))
+
+    result = {}
+    for side, field in (("image_left", lum[:, ::-1]), ("image_right", lum)):
+        values = [contrast(field, dx, dy) for dx in (-4, 0, 4) for dy in (-4, 0, 4)]
+        result[side] = dict(darkening_stops=contrast(field, 0, 0),
+                            shift_range=[min(values), max(values)])
+    return result
+
+
 def eye_score(rgba, lum, definition):
     cx, cy = definition["center"]
     x0, y0, x1, y1 = definition["core"]
@@ -92,7 +115,7 @@ def score_frames(frames):
     result = {}
     for name, rgba in frames.items():
         lum = log_luminance(rgba)
-        result[name] = {"nose": nose_score(lum),
+        result[name] = {"nose": nose_score(lum), "wall": wall_score(lum),
                         "eyes": {side: eye_score(rgba, lum, definition)
                                  for side, definition in EYES.items()},
                         "nonopaque_pixels": int((rgba[..., 3] != 255).sum())}

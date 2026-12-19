@@ -56,6 +56,21 @@ class PortraitDiagnosticsTest(unittest.TestCase):
         gradient = np.broadcast_to(np.arange(512) * 0.01, (512, 512))
         self.assertAlmostEqual(portrait.nose_score(gradient)["residual"], 0)
 
+    def test_wall_metric_rejects_gradient_and_separates_sides(self):
+        y, x = np.mgrid[:512, :512]
+        gradient = -5.0 + x * 0.003 + y * 0.001
+        score = portrait.wall_score(gradient)
+        for side in ("image_left", "image_right"):
+            self.assertAlmostEqual(score[side]["darkening_stops"], 0)
+        gradient[150:290, 420:470] -= 1.0
+        score = portrait.wall_score(gradient)
+        self.assertAlmostEqual(score["image_right"]["darkening_stops"], 1.0)
+        self.assertAlmostEqual(score["image_left"]["darkening_stops"], 0)
+        self.assertGreater(score["image_right"]["shift_range"][0], 0.9)
+        flipped = portrait.wall_score(gradient[:, ::-1])
+        self.assertAlmostEqual(flipped["image_left"]["darkening_stops"], 1.0)
+        self.assertAlmostEqual(flipped["image_right"]["darkening_stops"], 0)
+
     def test_both_eyes_are_scored_independently(self):
         frames = dict.fromkeys(("base", "reverse", "neutral", "opposite"), self.rgba)
         result = portrait.score_frames(frames)["frames"]

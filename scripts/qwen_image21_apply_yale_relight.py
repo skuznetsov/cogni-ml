@@ -51,13 +51,13 @@ def save(path, values):
     np.asarray(values, dtype="<f4").tofile(path)
 
 
-def portrait(model, stats, original, out):
+def portrait(model, stats, original, out, *, whole_frame=False):
     # The fixture is a known 512px frontal portrait. Do not use this locator
     # for other inputs. Only the head's delta is resampled and tapered.
     if original.shape[:2] != (32, 32):
         raise ValueError("Expected the 512px portrait")
     region = np.s_[11:21, 11:21]
-    z = resize_grid(original[region], 12)
+    z = original if whole_frame else resize_grid(original[region], 12)
     edits = {"neutral": (0, 0), "reverse": (-35, 15)}
     if isinstance(model, CanonicalRelight):
         edits["opposite"] = (35, 15)
@@ -65,6 +65,12 @@ def portrait(model, stats, original, out):
     folder = out / "girl-z"
     folder.mkdir(exist_ok=True)
     save(folder / "base.f32", original)
+    if whole_frame:
+        # Extrapolation control for a model trained on tight face crops.
+        # One source direction and one requested light for the entire frame.
+        for name, d in zip(edits, delta):
+            save(folder / f"{name}.f32", original + d)
+        return dict(estimated_source=src[0].tolist(), targets=edits, roi_xyxy_tokens=[0, 0, 32, 32])
     edge = np.minimum(np.arange(10), np.arange(9, -1, -1))
     window = np.sin(0.5 * np.pi * np.minimum((edge + 0.5) / 2.5, 1)) ** 2
     weight = np.outer(window, window).astype(np.float32)
@@ -75,7 +81,7 @@ def portrait(model, stats, original, out):
     return dict(estimated_source=src[0].tolist(), targets=edits, roi_xyxy_tokens=[11, 11, 21, 21])
 
 
-def apply(root, codec, person):
+def apply(root, codec, person, *, whole_frame=False):
     groups, angles = manifest(root)
     out = root / "runs" / codec
     meta = json.loads((out / "selection.json").read_text())
@@ -122,7 +128,8 @@ def apply(root, codec, person):
                   known_light_mean_rrmse=relative(control), **audit,
                   source_angle_mae=np.abs(estimated - requested * [-1, 1]).mean(0).tolist())
     if person:
-        result["portrait"] = portrait(model, stats, latent(person, CHANNELS[codec], side=32), out)
+        result["portrait"] = portrait(model, stats, latent(person, CHANNELS[codec], side=32),
+                                      out, whole_frame=whole_frame)
     print(json.dumps(result, indent=2))
     (out / "test.json").write_text(json.dumps(result, indent=2) + "\n")
 
@@ -132,5 +139,9 @@ if __name__ == "__main__":
     p.add_argument("root", type=Path)
     p.add_argument("codec", choices=CHANNELS)
     p.add_argument("--sweater", type=Path, help="512px original portrait in decoder packing")
+    p.add_argument("--whole-frame", action="store_true",
+                   help="Test the frozen head on all portrait tokens in a separate run directory")
     args = p.parse_args()
-    apply(args.root, args.codec, args.sweater)
+    if args.whole_frame and not args.sweater:
+        p.error("--whole-frame requires --sweater")
+    apply(args.root, args.codec, args.sweater, whole_frame=args.whole_frame)

@@ -669,3 +669,136 @@ also lose color and facial detail. Difference retains texture and much of
 the old shading. This is a grayscale-to-color transfer on a single fixed
 crop without a paired target. Leave Studio unchanged. Repeat before extending
 the result to different faces, data, lighting, VAE versions or crop geometry.
+
+## Multi-view teacher and single-view student
+
+The one-view encoder above still retained source illumination. Test whether
+a learned representation of a whole lighting panel gives a better training
+target. Use the same 1,140 frontal grayscale Yale crops, split by identity
+(28 training, four validation, six test), frozen VAE latents and seed 8461.
+This is a single run on previously used evaluation subjects.
+
+The teacher pools the mean, standard deviation and two light cross-moments
+on the 12×12 grid. A learned residual corrects the mean. Alternate all
+30 views with random 24-view subsets for 32 epochs (896 updates), predicting
+all 30 targets and anchoring the code to the mean. At validation and test
+time exclude **all six** bilateral evaluation directions from the input
+panel. Replacing those six standardized views with 5,000 changed none of
+the 72 teacher predictions across the two codecs.
+
+Cache training-only teacher codes, projected material features and rendered
+targets. Freeze the selected teacher renderer in a new single-view network.
+The student matches these three signals, fits real targets and source angles,
+and penalizes code variation projected onto the five centered linear and
+quadratic light terms. Use the same 1,624 updates and 48,720 ordered examples
+as the grouped baseline. Select by validation relative RMSE on the direct
+output. Teacher and student selection use their own predictions. The teacher
+uses extra views. Only the student can process an unpaired portrait.
+
+### Reproduction
+
+Use a new absolute GROUP and the earlier ROOT, QWEN, IDEOGRAM and EVAL_PY.
+The separate scene directory keeps full-frame outputs apart from crop results.
+
+```bash
+set -eu
+export COGNI_IMAGE_VAE_IMPLICIT_MMA_32X32=1
+for a in teacher direct delta scene; do
+  mkdir -p "$GROUP/$a"
+  ln -s "$ROOT/input" "$GROUP/$a/input"
+  ln -s "$ROOT/z" "$GROUP/$a/z"
+done
+for m in qwen ideogram; do
+  if [ "$m" = qwen ]; then weights="$QWEN"; else weights="$IDEOGRAM"; fi
+  python3 scripts/qwen_image21_yale_teacher.py "$GROUP/teacher" "$m"
+  python3 scripts/qwen_image21_yale_distill.py "$GROUP/direct" "$m" --teacher "$GROUP/teacher"
+  python3 scripts/qwen_image21_yale_teacher.py "$GROUP/teacher" "$m" --evaluate
+  python3 scripts/qwen_image21_yale_code_probe.py "$GROUP/direct" "$m" > "$GROUP/code-$m.json"
+  for a in teacher direct delta scene; do
+    d="$GROUP/$a"
+    out="$d/runs/$m"
+    if [ "$a" = delta ] || [ "$a" = scene ]; then
+      mkdir -p "$out"
+      src="$GROUP/direct/runs/$m"
+      for f in stats.npz net.safetensors; do ln -s "$src/$f" "$out/$f"; done
+      python3 -c 'import json, sys; print(json.dumps(dict(json.load(open(sys.argv[1])), readout="delta")))' \
+        "$src/selection.json" > "$out/selection.json"
+    fi
+    if [ "$a" != teacher ]; then
+      extra=()
+      if [ "$a" = scene ]; then extra=(--whole-frame); fi
+      python3 scripts/qwen_image21_apply_yale_relight.py "$d" "$m" \
+        --sweater "$ROOT/control/$m/person.f32" "${extra[@]}"
+      "$ROOT/codec" decode "$m" "$weights" 512 "$out/girl" "$out"/girl-z/*.f32
+      "$EVAL_PY" scripts/qwen_image21_yale_portrait.py \
+        "$out"/girl/{base,reverse,neutral,opposite}.png > "$out/portrait.json"
+      if [ "$a" = scene ]; then diff -qr "$GROUP/delta/runs/$m/test-z" "$out/test-z"; continue; fi
+    fi
+    "$ROOT/codec" decode "$m" "$weights" 192 "$out/test" "$out"/test-z/*.f32
+    "$EVAL_PY" scripts/qwen_image21_evaluate_yale_relight.py "$out/manifest.json" "$out/scores.json"
+    "$EVAL_PY" scripts/qwen_image21_score_yale_shape.py "$out/manifest.json" > "$out/shape-scores.json"
+    "$EVAL_PY" scripts/qwen_image21_yale_shadow_motion.py "$out/manifest.json" > "$out/shadow.json"
+  done
+done
+```
+
+### Held-out results
+
+Selected teacher updates were 840 and 896, student updates 952 and 1,512
+(Qwen and Ideogram respectively). The selected renderer hashes matched
+after distillation. All 448 student latent files, including controls,
+replayed byte for byte. Metrics use the same definitions as above.
+
+| Codec | Readout | Relative latent RMSE | Face MAE | Nose px | Peaks / 47 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Qwen | Teacher, 24 views | .410 | 13.03 | .709 | 13 |
+| Qwen | Student, direct | .490 | 18.89 | .747 | 2 |
+| Qwen | Student, difference | .581 | 20.43 | 1.189 | 7 |
+| Ideogram | Teacher, 24 views | .594 | 13.74 | .569 | 22 |
+| Ideogram | Student, direct | .682 | 19.82 | .595 | 10 |
+| Ideogram | Student, difference | .826 | 20.45 | .818 | 14 |
+
+All six rows put 36/36 darkness centroids on the target side. The teacher
+barely changed latent error against the earlier mean of 24 inputs. Neither
+student improved relative error over the corresponding grouped readout.
+A linear probe still recovered source angles from student codes with joint
+R² of .877 and .829. In a follow-up check, supplying the true source angles
+to the difference readout gave .583 and .825 relative RMSE. Better source
+angle estimation alone did little for these transfers.
+
+### Sweater portrait and whole-frame counterexample
+
+The original right-side nose contrast is +3.86 stops. Compare identical
+student weights and fixed target angles. Each eye is tested at three
+angles against its original highlight. The exploratory whole-frame path
+takes a single 32×32 grid with normalized coordinates and a shared source
+estimate. It applies no crop, resampling or taper. This changes the scale,
+context and inferred source of a model trained on face crops.
+
+| Codec | Readout | −35° | 0° | +35° | Retained eyes / 6 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Qwen | Direct crop | +1.31 | +1.99 | +2.79 | 0 |
+| Qwen | Difference crop | +2.86 | +3.49 | +4.56 | 5 |
+| Qwen | Difference whole frame | +2.82 | +3.88 | +4.84 | 3 |
+| Ideogram | Direct crop | +.17 | +.84 | +1.90 | 1 |
+| Ideogram | Difference crop | +1.93 | +3.30 | +4.79 | 6 |
+| Ideogram | Difference whole frame | +1.84 | +3.59 | +5.34 | 5 |
+
+All adjusted nose contrasts stayed positive across 25 translations within
+±2 px. Both direct crops lost facial detail and color. All six whole-frame
+edits changed every token, yet the dark band beside the head remained on
+the right. The wall probe compares two side bands, subtracting the same
+contrast above the head. Right-side darkening started at 1.01 stops. At
+−35° and +35° it reached 1.24 and .78 for Qwen, 1.01 and 1.76 for Ideogram.
+On the left it never exceeded .18 at the nominal positions. The sides
+remained ordered across nine translations within ±4 px. Uneven materials
+and nonlinear gradients can affect this measurement.
+
+At fixed source and target angles, eight 3×3 encoder and eight 3×3 renderer
+layers give a radius of 16 tokens in the relighter. On these inputs, zeroing
+standardized columns 0–7 affected nearby columns 8–10 but left columns
+28–31 exactly unchanged before VAE decoding. Allowing the two inferred
+source angles to change did affect those far columns. This shared estimate
+does not encode where a distant object blocks the light. A scene test needs
+paired full frames with moving cast shadows and multiple occluders. No
+paired target exists for the sweater. Keep this experiment outside Studio.

@@ -69,9 +69,12 @@ def load(root, codec, groups, angles, split, seen):
     return np.stack([[load_one(groups[i][a]) for a in angles] for i in sorted(SPLITS[split])])
 
 
-def coordinates():
-    y, x = np.mgrid[:12, :12].astype(np.float32)
-    return mx.array(np.stack([(x - 5.5) / 6, (y - 5.5) / 6], axis=-1)[None])
+def coordinates(height=12, width=12):
+    """Normalized token centers. The training grid is always 12 by 12."""
+    y, x = np.mgrid[:height, :width].astype(np.float32)
+    u = (x - (width - 1) / 2) / (width / 2)
+    v = (y - (height - 1) / 2) / (height / 2)
+    return mx.array(np.stack([u, v], axis=-1)[None])
 
 
 class Relight(nn.Module):
@@ -101,7 +104,7 @@ class Relight(nn.Module):
         self.output = nn.Linear(width, channels, bias=False)
 
     def analyze(self, x):
-        xy = mx.broadcast_to(coordinates(), (*x.shape[:3], 2))
+        xy = mx.broadcast_to(coordinates(*x.shape[1:3]), (*x.shape[:3], 2))
         f = nn.silu(self.stem(mx.concatenate([x, xy], axis=-1)))
         for layer in self.body:
             f = f + nn.silu(layer(f))
@@ -141,7 +144,7 @@ class CanonicalRelight(Relight):
         return self.code(h), angle
 
     def render(self, code, angle):
-        xy = mx.broadcast_to(coordinates(), (*code.shape[:3], 2))
+        xy = mx.broadcast_to(coordinates(*code.shape[1:3]), (*code.shape[:3], 2))
         h = nn.silu(self.material(mx.concatenate([code, xy], axis=-1)))
         return code + self.response(h, angle)
 
