@@ -1,4 +1,6 @@
 """Guard subject separation, direction pairing, latent math and no-op behavior."""
+import contextlib
+import io
 import json
 from pathlib import Path
 import sys
@@ -9,13 +11,30 @@ import mlx.core as mx
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from qwen_image21_yale_relight import CHANNELS, SPLITS, TARGETS, Relight, indices, latent, load, manifest
+from qwen_image21_yale_relight import (
+    CHANNELS, SPLITS, TARGETS, Relight, agreement, indices, latent, load, manifest, objective,
+    parse_args, training_schedule,
+)
 from qwen_image21_apply_yale_relight import infer, portrait, resize_grid
 
 
 class YaleSpec(unittest.TestCase):
+    def test_cli_preserves_existing_rates_and_requires_paired_targets(self):
+        args = ["/unused", "qwen"]
+        self.assertEqual(parse_args(args).learning_rate, 0.001)
+        self.assertEqual(parse_args(args + ["--architecture", "wide"]).learning_rate, 0.001)
+        large = args + ["--architecture", "large"]
+        self.assertEqual(parse_args(large).learning_rate, 0.00005)
+        self.assertEqual(parse_args(large + ["--learning-rate", "0.0001"]).learning_rate, 0.0001)
+        for invalid in (["--consistency", "0.25"], ["--triples", "--batch", "7"],
+                        ["--triples", "--consistency", "nan"]):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                parse_args(args + invalid)
+
     def test_capacity_checkpoint_and_identity(self):
-        for meta, width, depth in [({}, 64, 3), ({"architecture": "wide"}, 128, 5)]:
+        variants = [({}, 64, 3), ({"architecture": "wide"}, 128, 5),
+                    ({"architecture": "large"}, 256, 8)]
+        for meta, width, depth in variants:
             net = Relight.from_metadata(64, meta)
             self.assertEqual(net.stem.weight.shape[0], width)
             self.assertEqual([len(net.body), len(net.layers)], [depth] * 2)
@@ -24,6 +43,65 @@ class YaleSpec(unittest.TestCase):
             np.testing.assert_array_equal(np.asarray(net(x, angle)[0]), 0)
         with self.assertRaises(ValueError):
             Relight.from_metadata(64, {"architecture": "unknown"})
+
+    def test_triplet_schedule_uses_two_lights_and_never_the_target(self):
+        angles = TARGETS + [(v, 10) for v in range(24)]
+        schedule, digest = training_schedule(23, 40, 24, 28, angles, True)
+        self.assertEqual(len(schedule), 40)
+        self.assertEqual(digest, training_schedule(23, 40, 24, 28, angles, True)[1])
+        self.assertNotEqual(digest, training_schedule(24, 40, 24, 28, angles, True)[1])
+        for people, source, target in schedule:
+            self.assertEqual(people.size, 24)
+            np.testing.assert_array_equal(people[:12], people[12:])
+            np.testing.assert_array_equal(target[:12], target[12:])
+            self.assertTrue(np.all(source[:12] != source[12:]))
+            self.assertTrue(np.all(source != target))
+            self.assertTrue(np.all((source >= 0) & (source < len(angles))))
+            self.assertTrue(np.all((people >= 0) & (people < 28)))
+            for i, j in zip(source[:8], target[:8]):
+                a, e = angles[i]
+                self.assertIn(angles[j], TARGETS)
+                self.assertEqual(angles[j], (-a, e))
+        with self.assertRaises(ValueError):
+            training_schedule(1, 1, 7, 28, angles, True)
+
+    def test_consistency_compares_outputs_instead_of_deltas(self):
+        x = mx.array([1., 2., 3., 4.]).reshape(4, 1, 1, 1)
+        target = mx.array([3., 8., 3., 8.]).reshape(x.shape)
+        weight = mx.ones((1, 1, 1, 1))
+        self.assertEqual(agreement(x + (target - x), weight).item(), 0)
+        self.assertEqual(agreement(x, weight).item(), 4)
+        grad = mx.grad(lambda z: agreement(z, weight))(x)
+        np.testing.assert_array_equal(np.asarray(grad).ravel(), [-2., -2., 2., 2.])
+
+    def test_objective_keeps_supervision_when_sources_agree(self):
+        x = mx.array([1., 2., 3., 4.]).reshape(4, 1, 1, 1)
+        target = mx.zeros_like(x)
+        light = mx.zeros((4, 2))
+        weight = mx.ones((1, 1, 1, 1))
+
+        def loss(pred, strength):
+            def frozen(noisy, requested):
+                return pred - x, light
+            return objective(frozen, x, target, light, light, weight, strength).item()
+
+        self.assertAlmostEqual(loss(x, 0.25) - loss(x, 0), 1.0, places=5)
+        self.assertAlmostEqual(loss(target, 0.25), loss(target, 0))
+        self.assertGreater(loss(target + 1, 0.25), loss(target, 0.25))
+
+    def test_preexisting_pair_schedule_is_unchanged(self):
+        angles = TARGETS + [(v, 10) for v in range(24)]
+        schedule, _ = training_schedule(8461, 3, 7, 28, angles, False)
+        rng = np.random.default_rng(8461)
+        src, dst = np.array(indices(angles), dtype=np.int32)
+        # Reference order of draws from the original pair-only trainer.
+        for row in schedule:
+            person = rng.integers(28, size=7, dtype=np.int32)
+            s = rng.integers(len(angles), size=7, dtype=np.int32)
+            t = (s + rng.integers(1, len(angles), size=7, dtype=np.int32)) % len(angles)
+            pick = rng.integers(len(src), size=7 // 3)
+            s[:len(pick)], t[:len(pick)] = src[pick], dst[pick]
+            np.testing.assert_array_equal(row, np.stack([person, s, t]))
 
     def test_loading_and_pairing(self):
         with tempfile.TemporaryDirectory() as tmp:

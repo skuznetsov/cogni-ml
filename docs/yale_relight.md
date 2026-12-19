@@ -345,3 +345,165 @@ No paired photograph exists for this portrait. Only the 10×10 latent
 region changed, which does not imply identical decoded pixels outside it.
 Keep the new options experimental. Recheck these results after changes
 to the split, codec, loss weights, crop, schedule or precision.
+
+## Two source lights and one target
+
+The offline trainer also supports `--architecture large` (256 channels,
+8 residual layers in each stage, 9,476,866 parameters on Qwen and 9,509,634
+on Ideogram). Existing checkpoints still default to the original network
+when the architecture field is absent.
+
+For a triple, pick one person, two distinct source lights and a third
+target light. Both branches use the same weights and each branch predicts
+the target from one source. The network still receives only one source at
+inference. The default batch stays at 24 predictions per step. In triples
+mode that means 12 targets, with 8 of the first 12 predictions forced to
+the opposite-side stress pairs. The other source is uniform among the
+remaining 28 lights. Noise is applied to network inputs only.
+
+Let p = z + delta denote the predicted target in training-standardized
+latent coordinates. Each prediction keeps its original latent reconstruction
+and direction losses. The optional term is the mean of
+`consistency * region_weight * (p1 - p2)^2`. Matching deltas would penalize
+the very corrections required to cancel different source lighting. With
+`--triples --consistency 0` the draws and compute budget match the regularized
+case. Only the agreement term is disabled. Checkpoint metadata records a
+SHA-256 of the full int32 [step, person/source/target, prediction] schedule.
+The best step is still chosen using only validation relative latent RMSE.
+
+### Matched experiment
+
+Use the prepared ROOT including the optional sweater controls, model paths,
+native codec and EVAL_PY above. Set TRIAL to a new absolute directory.
+A 100-step Qwen large pilot had
+validation relative RMSE 1.4914 at 0.0002 and 0.5960 at 0.00005. All four
+new arms therefore use 0.00005, 1,800 updates, batch 24 and seed 8461.
+The new large architecture defaults to 0.00005. Base and wide retain
+the previous CLI default. Compare separately to the earlier 128-channel
+pair checkpoint trained at 0.0002. A matched low learning rate can
+disadvantage the smaller model.
+
+```bash
+set -eu
+export COGNI_IMAGE_VAE_CONV_CONTIGUOUS=1 COGNI_IMAGE_VAE_IMPLICIT_MMA=1
+export COGNI_IMAGE_VAE_IMPLICIT_MMA_WIDE=1 COGNI_IMAGE_VAE_IMPLICIT_MMA_32X32=1
+for arm in wide pair shared consistent; do
+  d="$TRIAL/$arm"
+  mkdir -p "$d"
+  for k in input z control; do ln -s "$ROOT/$k" "$d/$k"; done
+  case "$arm" in
+    wide)       options=(--architecture wide) ;;
+    pair)       options=(--architecture large) ;;
+    shared)     options=(--architecture large --triples) ;;
+    consistent) options=(--architecture large --triples --consistency 0.25) ;;
+  esac
+  for m in qwen ideogram; do
+    if [ "$m" = qwen ]; then weights="$QWEN"; else weights="$IDEOGRAM"; fi
+    out="$d/runs/$m"
+    python3 scripts/qwen_image21_yale_relight.py "$d" "$m" --learning-rate 0.00005 "${options[@]}"
+    python3 scripts/qwen_image21_apply_yale_relight.py "$d" "$m" --sweater "$ROOT/control/$m/person.f32"
+    python3 scripts/qwen_image21_yale_consistency.py "$d" "$m" --examples "$out/examples-z" > "$out/consistency.json"
+    "$ROOT/codec" decode "$m" "$weights" 192 "$out/examples" "$out"/examples-z/*.f32
+    "$ROOT/codec" decode "$m" "$weights" 192 "$out/test" "$out"/test-z/*.f32
+    "$ROOT/codec" decode "$m" "$weights" 512 "$out/girl" "$out"/girl-z/*.f32
+    "$EVAL_PY" scripts/qwen_image21_evaluate_yale_relight.py "$out/manifest.json" "$out/scores.json"
+    "$EVAL_PY" scripts/qwen_image21_score_yale_shape.py "$out/manifest.json" > "$out/shape-scores.json"
+    "$EVAL_PY" scripts/qwen_image21_yale_shadow_motion.py "$out/manifest.json" > "$out/shadow.json"
+  done
+done
+python3 spec/qwen_image21_yale_relight_spec.py
+python3 spec/qwen_image21_yale_consistency_spec.py
+```
+
+The diagnostic crosses the six historical target lights with six other
+source lights for each held-out person. The source angles in degrees are
+(−60, −20), (−20, 10), (0, −20), (5, −10), (20, −10), and (60, 20).
+The optional examples export a pair of extreme sources relit to (−35, 15)
+for each person. The 216 predictions per checkpoint are correlated.
+
+- Source dispersion is the RMS distance from the six-source mean for
+  each fixed person and target. A constant output gets zero.
+- Target RMSE compares every prediction to its true target. Both RMS
+  measures use the codec's own standardized latent units. Compare
+  variants within a codec.
+- Response gain projects the source-averaged prediction onto the real
+  light response after centering both across targets per person. An
+  output independent of the requested light scores zero. Perfect
+  predictions score one. Also check response error, since gain alone
+  cannot expose orthogonal distortions.
+- The original 36 opposite-side tests use raw latents and a different
+  denominator. Their relative RMSE values are not interchangeable with
+  standardized target RMSE.
+
+### Results on M2 Max
+
+Each row uses one validation-selected checkpoint. The previous networks
+used a higher learning rate and are shown for context. Dispersion,
+target RMSE and gain use the six-by-six light grid. The last three
+columns use the 36 opposite-side transfers, with face luminance on a
+0–255 scale, nose centroid error in pixels and strongest eye peak
+matches within three pixels. Peaks are proxies for catchlights.
+
+| Codec | Training | Dispersion | Target RMSE | Gain | Face MAE | Nose px | Peaks / 47 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen | 128 previous | 0.3227 | 0.5011 | 0.599 | 16.18 | 1.119 | 18 |
+| Qwen | 128 pairs | 0.3344 | 0.5153 | 0.560 | 17.82 | 1.305 | 11 |
+| Qwen | 256 pairs | 0.3241 | 0.5031 | 0.593 | 16.12 | 1.058 | 18 |
+| Qwen | 256 triples | 0.3162 | 0.4961 | 0.589 | 15.90 | 0.998 | 16 |
+| Qwen | 256 triples + agreement | 0.3119 | 0.4982 | 0.574 | 16.47 | 0.942 | 14 |
+| Ideogram | 128 previous | 0.5046 | 0.7901 | 0.253 | 15.63 | 0.824 | 23 |
+| Ideogram | 128 pairs | 0.5275 | 0.8127 | 0.225 | 17.92 | 0.660 | 18 |
+| Ideogram | 256 pairs | 0.5212 | 0.8051 | 0.240 | 17.34 | 0.727 | 21 |
+| Ideogram | 256 triples | 0.4956 | 0.7853 | 0.259 | 15.79 | 0.788 | 22 |
+| Ideogram | 256 triples + agreement | 0.3911 | 0.7289 | 0.244 | 15.89 | 0.576 | 24 |
+
+The training runs used a single seed and the same six held-out people
+as earlier comparisons. The two 256-channel triple schedules matched
+exactly. All eight new networks reproduced all 888 saved latent files
+(including controls) byte for byte when applied with access to test
+latents only. Both requested portrait edits left the latent grid
+outside the selected 10×10 rectangle unchanged. The decoder can still
+affect pixels beyond the rectangle.
+
+For timing, alternate the four new heads and reverse their order on
+each round. For a single prepared 12×12 portrait input, evaluate both
+outputs and synchronize MLX. Discard eight warm-ups and measure 60 calls
+per checkpoint. Times exclude loading, crop preparation, VAE and UI.
+
+| Codec | 128 pairs median / p90 (ms) | 256 pairs | 256 triples | 256 triples + agreement |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen | 1.81 / 1.88 | 6.96 / 6.98 | 6.98 / 6.99 | 6.96 / 6.99 |
+| Ideogram | 1.86 / 1.93 | 6.98 / 7.08 | 7.00 / 7.11 | 6.99 / 7.16 |
+
+At the matched rate, increasing capacity lowered target RMSE for both
+codecs on all six subjects. The older 128-channel pair runs at 0.0002
+still beat the new 256-channel pair runs on that metric. Larger models
+alone did not reliably improve decoded shadows or eye details.
+
+With the same triple schedule, agreement reduced dispersion on all six
+people for both codecs. Target RMSE fell for six people on Ideogram and
+one on Qwen. In both cases the error of the six-source mean increased
+slightly. Its MSE equals target MSE minus dispersion squared. Ideogram's
+gain came from reduced variation across sources. Its response to changes
+in target light remained weak. Unmatched eye peaks fell from 187 to 112
+for Ideogram and rose from 205 to 207 for Qwen. On Qwen, the improved
+pooled shadow centroid concealed worse profile MAE for all six people.
+
+In a post-hoc control on the 36 transfers, retain the source features
+and requested response but subtract the response at the labeled source
+angle instead of the estimated one. Relative latent RMSE changed by less
+than .004 for every checkpoint. A model trained on its own estimates can
+compensate for their errors. This intervention tests that substitution
+only, with no implication for angle accuracy on other portraits.
+
+For the unpaired sweater portrait, repeat the edit at (+35, 15) instead
+of (0, 0) alongside the original (−35, 15). The latter's latents matched
+byte for byte. For the agreement runs, the cheek-adjusted left-minus-right
+nose contrast was +3.64 and +5.78 stops for Qwen at −35 and +35 degrees,
+and +2.32 and +3.54 for Ideogram, from +3.86 unedited. Compute mean log2
+linear luminance in x intervals [240,248) and [264,272), subtracting
+24/66 of the difference between [216,230) and [282,296), all at y in
+[238,255). The right side stayed darker at both azimuths in every run.
+The eyes darkened and the skin changed visibly. Keep this experiment
+offline. Recheck these findings if the split, source lights, loss, crop,
+VAE weights, training schedule or inference backend changes.

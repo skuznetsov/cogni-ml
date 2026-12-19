@@ -5,6 +5,7 @@ The input directory contains input/rows.json, input/frames/<key>.png and
 z/<codec>/<key>.f32 (12x12 HWC decoder latents). See docs/yale_relight.md.
 """
 import argparse
+from functools import partial
 import hashlib
 import json
 from pathlib import Path
@@ -84,6 +85,8 @@ class Relight(nn.Module):
             return cls(channels)
         if architecture == "wide":
             return cls(channels, width=128, depth=5)
+        if architecture == "large":
+            return cls(channels, width=256, depth=8)
         raise ValueError("Unknown Yale architecture")
 
     def __init__(self, channels, width=64, depth=3):
@@ -115,15 +118,49 @@ class Relight(nn.Module):
         return self.response(h, target) - self.response(h, source), source
 
 
-def objective(net, x, y, angle, target, weight):
+def agreement(pred, weight):
+    """Both halves predict the same targets from different source lights."""
+    first, second = mx.split(pred, 2, axis=0)
+    return mx.mean(weight * (first - second) ** 2)
+
+
+def objective(net, x, y, angle, target, weight, consistency=0.0):
     delta, angle_pred = net(x + 0.025 * mx.random.normal(x.shape), target)
-    err = x + delta - y
-    return (mx.mean(weight * (mx.sqrt(err * err + 0.01) + 0.25 * err * err))
+    pred = x + delta
+    err = pred - y
+    loss = (mx.mean(weight * (mx.sqrt(err * err + 0.01) + 0.25 * err * err))
             + 0.5 * mx.mean((angle_pred - angle) ** 2))
+    return loss + consistency * agreement(pred, weight) if consistency else loss
 
 
 def indices(angles):
     return ([angles.index((-a, e)) for a, e in TARGETS], [angles.index(t) for t in TARGETS])
+
+
+def training_schedule(seed, steps, batch, identities, angles, triples):
+    """Keep batch measured in predictions and preserve the original pair stream."""
+    if triples and batch % 2:
+        raise ValueError("Triples require an even number of predictions")
+    rng = np.random.default_rng(seed)
+    src, dst = np.array(indices(angles), dtype=np.int32)
+    size = batch // 2 if triples else batch
+    n = len(angles)
+    schedule = np.empty((steps, 3, batch), dtype=np.int32)
+    for row in schedule:
+        person = rng.integers(identities, size=size, dtype=np.int32)
+        s = rng.integers(n, size=size, dtype=np.int32)
+        t = (s + rng.integers(1, n, size=size, dtype=np.int32)) % n
+        # Retain the same quota of forced opposite-side transfers.
+        pick = rng.integers(len(src), size=batch // 3)
+        s[:len(pick)], t[:len(pick)] = src[pick], dst[pick]
+        row[:, :size] = person, s, t
+        if triples:
+            # Uniformly sample from all indices except the first light and target.
+            other = rng.integers(n - 2, size=size, dtype=np.int32)
+            other += other >= np.minimum(s, t)
+            other += other >= np.maximum(s, t)
+            row[:, size:] = person, other, t
+    return schedule, hashlib.sha256(schedule.astype("<i4", copy=False)).hexdigest()
 
 
 def pairs(data, angles):
@@ -143,7 +180,6 @@ def evaluate(net, val, angles, mean, std):
 
 def fit(args):
     mx.random.seed(args.seed)
-    rng = np.random.default_rng(args.seed)
     groups, angles = manifest(args.root)
     seen = {}
     train, val = [load(args.root, args.codec, groups, angles, split, seen) for split in ("train", "val")]
@@ -157,22 +193,16 @@ def fit(args):
     w[2:4, 7:10] += 0.9
     weight = mx.array((w / w.mean())[None, :, :, None])
     model = Relight.from_metadata(CHANNELS[args.codec], {"architecture": args.architecture})
-    step_grad = nn.value_and_grad(model, objective)
+    step_grad = nn.value_and_grad(model, partial(objective, consistency=args.consistency))
     schedule = optim.cosine_decay(args.learning_rate, args.steps, end=0.07 * args.learning_rate)
     opt = optim.AdamW(learning_rate=schedule, weight_decay=0.002)
     out = args.root / "runs" / args.codec
     out.mkdir(parents=True, exist_ok=True)
     best = float("inf")
-    # Use both general transfers and the same-angle, opposite-side stress case.
-    src, dst = np.array(indices(angles), dtype=np.int32)
-    for step in range(1, args.steps+1):
-        b = args.batch
-        person = mx.array(rng.integers(len(train), size=b, dtype=np.int32))
-        s = rng.integers(len(angles), size=b, dtype=np.int32)
-        t = (s + rng.integers(1, len(angles), size=b, dtype=np.int32)) % len(angles)
-        pick = rng.integers(len(src), size=b//3)
-        s[:len(pick)], t[:len(pick)] = src[pick], dst[pick]
-        i, j = mx.array(s), mx.array(t)
+    batches, digest = training_schedule(args.seed, args.steps, args.batch, len(train),
+                                        angles, args.triples)
+    for step, row in enumerate(batches, 1):
+        person, i, j = map(mx.array, row)
         loss, grads = step_grad(model, z[person, i], z[person, j], lights[i], lights[j], weight)
         opt.update(model, grads)
         mx.eval(model.parameters(), opt.state, loss)
@@ -189,7 +219,8 @@ def fit(args):
                 record = dict(codec=args.codec, architecture=args.architecture, step=step,
                               val_rrmse=score, source_angle_mae=angle_error,
                               seed=args.seed, steps=args.steps, batch=args.batch, angles=angles,
-                              learning_rate=args.learning_rate,
+                              learning_rate=args.learning_rate, triples=args.triples,
+                              consistency=args.consistency, schedule_sha256=digest,
                               train=sorted(SPLITS["train"]), val=sorted(SPLITS["val"]),
                               digests=seen, hashes=hashes(out))
                 (out / "selection.json").write_text(json.dumps(record, indent=2) + "\n")
@@ -200,21 +231,36 @@ def hashes(out):
             for f in ("net.safetensors", "stats.npz")}
 
 
-def main():
+def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("root", type=Path)
     p.add_argument("codec", choices=CHANNELS)
-    p.add_argument("--architecture", choices=("base", "wide"), default="base")
-    p.add_argument("--learning-rate", type=float, default=0.001)
+    p.add_argument("--architecture", choices=("base", "wide", "large"), default="base")
+    p.add_argument("--learning-rate", type=float,
+                   help="Initial rate (default 0.00005 for large, 0.001 otherwise)")
     p.add_argument("--steps", type=int, default=1800)
     p.add_argument("--batch", type=int, default=24)
     p.add_argument("--seed", type=int, default=8461)
-    args = p.parse_args()
+    p.add_argument("--triples", action="store_true",
+                   help="Use two sources per target, keeping batch in predictions")
+    p.add_argument("--consistency", type=float, default=0.0,
+                   help="Weight of agreement between predicted target latents in --triples")
+    args = p.parse_args(argv)
+    if args.learning_rate is None:
+        args.learning_rate = 0.00005 if args.architecture == "large" else 0.001
     if not 0 < args.learning_rate < float("inf"):
         p.error("Expected finite positive learning rate")
     if args.steps < 1 or args.batch < 3:
         p.error("Need positive steps and a batch of at least three")
-    fit(args)
+    if not 0 <= args.consistency < float("inf") or (args.consistency and not args.triples):
+        p.error("Consistency must be finite and nonnegative and requires --triples when positive")
+    if args.triples and args.batch % 2:
+        p.error("Triples require an even batch")
+    return args
+
+
+def main():
+    fit(parse_args())
 
 
 if __name__ == "__main__":
