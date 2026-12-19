@@ -147,13 +147,12 @@ done
 
 ## Next experiments and stopping conditions
 
-1. **Preserve known detail.** Start with an already shadowed A. Use a marked,
-   asymmetric object and an independent occluder. Bind measured detail to the
-   object and support surfaces. Move to B without supplying clean B. Compare
-   screen translation, geometric reprojection and learned latent residuals on
-   the same held-out shapes and lights. Score the old shadow, new footprint
-   on each receiver, exact mark count and texture on unchanged surfaces.
-   Keep geometry alone if the residual loses known detail or gives no gain.
+1. **Preserve known detail.** The [marked pendant experiment](latent_marked_move.md)
+   found that context helps Ideogram on grid-aligned moves. Qwen still distorts
+   the face and neither codec retained fine detail on fractional moves. Keep
+   these cases as regression probes. Isolate subcell motion at fixed lighting
+   before adding more learned shadow corrections. Require preserved mark count,
+   engraving and texture as well as correct shadows on both receivers.
 2. **Separate observations from completions.** Track per-surface provenance
    (observed, inferred, generated or unknown), pose, camera and light
    visibility. Evaluate known geometry first, then estimates from one view

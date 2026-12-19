@@ -49,6 +49,11 @@ module ML::QwenImage21::Studio
       @baseline = arrays[6]
     end
 
+    # Offline geometry controls use the training-set median without the network.
+    def baseline_copy : Array(Float32)
+      @baseline.dup
+    end
+
     private def silu(x : Float32) : Float32
       x / (1_f32 + Math.exp(-x))
     end

@@ -1,0 +1,53 @@
+# Predict all variants from a shadowed source, known geometry and an unmarked
+# calibration set. Do not load any RGBs, evaluation masks or target latents.
+require "json"
+require "../src/ml/models/qwen_image21/studio/marked_transport"
+require "../src/ml/models/qwen_image21/studio/scene_adapter"
+
+alias Transport = ML::QwenImage21::Studio::MarkedTransport
+
+def read_floats(path : String, n : Int32)
+  raise ArgumentError.new("Invalid tensor size: #{path}") unless File.size(path) == n*4
+  File.open(path, "rb") do |f|
+    Array(Float32).new(n) do
+      v = f.read_bytes(Float32, IO::ByteFormat::LittleEndian)
+      raise ArgumentError.new("Nonfinite input: #{path}") unless v.finite?
+      v
+    end
+  end
+end
+
+abort "usage: marked_move ROOT qwen|ideogram ADAPTER_DIR" unless ARGV.size == 3
+root, codec, weights = ARGV
+adapter = ML::QwenImage21::Studio::SceneAdapter.load(weights, codec)
+baseline = adapter.baseline_copy
+dir = File.join(root, "out", codec)
+Dir.mkdir_p(dir)
+seen = Set(String).new
+JSON.parse(File.read(File.join(root, "rows.json"))).as_a.each do |row|
+  next unless row["split"].as_s == "test"
+  key = row["key"].as_s
+  raise ArgumentError.new("Invalid scene id") unless key.matches?(/\At[0-9]{2}\z/) && seen.add?(key)
+  source = read_floats("#{root}/z/#{codec}/#{key}_a.f32", baseline.size)
+  fields = {"a", "b"}.map do |phase|
+    name = "#{key}_#{phase}.f32"
+    features = read_floats("#{root}/features/#{name}", 96*96*6)
+    visibility = read_floats("#{root}/visibility/#{name}", 96*96*2)
+    {features, Transport::Support.pool(features, visibility)}
+  end
+  dx, dy, dz = row["dx"].as_i, row["dy"].as_i, row["dz"].as_i
+  movement = Transport.new(fields[0][1], fields[1][1], dx, dy, dx + row["sx"].as_f*dz, dy + row["sy"].as_f*dz)
+  start = Time.instant
+  pred_a, pred_b = fields.map { |pair| adapter.predict(pair[0]) }
+  projection = Time.instant
+  variants = movement.predict(source, baseline, pred_a, pred_b)
+  finish = Time.instant
+  variants.each do |method, z|
+    File.open(File.join(dir, "#{key}_#{method}.f32"), "wb") do |f|
+      z.each { |v| f.write_bytes(v, IO::ByteFormat::LittleEndian) }
+    end
+  end
+  puts({key: key, codec: codec, projection_ms: (projection - start).total_milliseconds,
+        transport_ms: (finish - projection).total_milliseconds}.to_json)
+end
+abort "No test cases" if seen.empty?
