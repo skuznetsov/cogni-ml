@@ -542,6 +542,13 @@ module ML::Ideogram46::Metal::VaeDecode
         @bias = ML::Tensor.from_array(bias_values, ML::Shape.new([@output_channels])).to_gpu
       end
 
+      def preview_parameters : {Array(Float32), Array(Float32)}
+        unless !@channel_contiguous && @kernel_height == 3 && @kernel_width == 3
+          raise ArgumentError.new("expected OIHW preview projection")
+        end
+        {@weight.buffer.not_nil!.read(@weight.numel), @bias.buffer.not_nil!.read(@bias.numel)}
+      end
+
       def forward(input : ML::Tensor, *, stride : Int32 = 1, padding : Int32 = @kernel_height // 2,
                   rows_per_command : Int32? = nil) : ML::Tensor
         unless input.shape[0] == 1 && input.shape[3] == @input_channels
@@ -730,8 +737,33 @@ module ML::Ideogram46::Metal::VaeDecode
         decode_activation(activation, TOKEN_GRID * PATCH_SIZE, TOKEN_GRID * PATCH_SIZE)
       end
 
+      # Consume decoder-packed latents. Reference packing has a different order.
+      def preview_anchor(values : Array(Float32)) : {ML::Tensor, Array(Float32)}
+        unpacked = Latent.unpack(values, TOKEN_GRID, TOKEN_GRID)
+        side = TOKEN_GRID * PATCH_SIZE
+        input = ML::Tensor.from_array(unpacked, ML::Shape.new(1, side, side, LATENT_CHANNELS)).to_gpu
+        features = normalized_features(input, side, side)
+        # The exact tail applies SiLU in place. Keep the unmodified features
+        # on the GPU for later previews and finish the anchor exactly once.
+        frozen = ML::Tensor.new(features.shape, device: ML::Tensor::Device::GPU)
+        ML::Metal::Dispatch.execute_blit do |blit|
+          blit.copy_buffer(features.buffer.not_nil!, 0, frozen.buffer.not_nil!, 0, features.numel * sizeof(Float32))
+        end
+        {frozen, project!(features, side, side)}
+      end
+
+      def preview_parameters : {Array(Float32), Array(Float32)}
+        @conv_out.preview_parameters
+      end
+
       private def decode_activation(activation : ML::Tensor, latent_height : Int32, latent_width : Int32,
                                     *, reclaim_scratch : Bool = false) : Array(Float32)
+        features = normalized_features(activation, latent_height, latent_width, reclaim_scratch: reclaim_scratch)
+        project!(features, latent_height, latent_width)
+      end
+
+      private def normalized_features(activation : ML::Tensor, latent_height : Int32, latent_width : Int32,
+                                    *, reclaim_scratch : Bool = false) : ML::Tensor
         # Keep individual large convolutions below the command watchdog budget.
         rows = latent_height > TOKEN_GRID * PATCH_SIZE || latent_width > TOKEN_GRID * PATCH_SIZE ? 16 : nil
         activation = @post_quant.forward(activation, rows_per_command: rows)
@@ -759,7 +791,11 @@ module ML::Ideogram46::Metal::VaeDecode
           end
         end
 
-        activation = @norm_out.forward(activation)
+        @norm_out.forward(activation)
+      end
+
+      private def project!(activation : ML::Tensor, latent_height : Int32, latent_width : Int32) : Array(Float32)
+        rows = latent_height > TOKEN_GRID * PATCH_SIZE || latent_width > TOKEN_GRID * PATCH_SIZE ? 16 : nil
         Kernels.silu(activation)
         activation = @conv_out.forward(activation, rows_per_command: rows)
         assert_shape!(activation, latent_height * 8, latent_width * 8, OUTPUT_CHANNELS, "output")

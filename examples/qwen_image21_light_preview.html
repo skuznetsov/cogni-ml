@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Studio Lighting Lab</title>
+<style>
+:root{color-scheme:dark;--bg:#12141a;--panel:#1b1e26;--line:#30343f;--text:#f0f1f5;--muted:#a3a9b8;--accent:#a8baff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,sans-serif}
+main{max-width:min(580px,calc(100vh - 290px));min-width:min(100%,400px);margin:0 auto;padding:18px 20px 24px}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px}
+h1{font-size:clamp(23px,4vw,32px);letter-spacing:-.04em;line-height:1.15;margin:0}
+.eyebrow{color:var(--muted);font-size:11px;letter-spacing:.14em;text-transform:uppercase;margin:0 0 5px}
+#codec{border:1px solid var(--line);border-radius:20px;padding:5px 12px;color:var(--muted);font-size:12px;white-space:nowrap}
+figure{margin:0;border:1px solid var(--line);border-radius:16px;overflow:hidden;background:#0c0e13}
+canvas{display:block;width:100%;height:auto;aspect-ratio:1}
+figcaption{display:flex;justify-content:space-between;align-items:center;padding:10px 15px;gap:8px;background:var(--panel);font-size:13px;color:var(--muted)}
+#status{display:flex;align-items:center;gap:8px;color:var(--text)}
+#status:before{content:"";width:8px;height:8px;border-radius:50%;background:#81d6a4}
+#status[data-mode="draft"]:before,#status[data-mode="rendering"]:before{background:#e8ba70}
+#status[data-mode="error"]:before{background:#ff8585}
+.controls{margin-top:16px;padding:18px;background:var(--panel);border:1px solid var(--line);border-radius:16px}
+.label,.ends,.actions{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.label{font-weight:600}
+output{font-variant-numeric:tabular-nums;color:var(--accent)}
+input[type=range]{display:block;width:100%;margin:16px 0 5px;accent-color:var(--accent);cursor:pointer}
+.ends,.hint{font-size:12px;color:var(--muted)}
+.actions{justify-content:flex-start;flex-wrap:wrap;margin-top:18px}
+button{font:inherit;font-size:13px;font-weight:550;color:var(--text);background:#252934;border:1px solid #3a4050;border-radius:9px;padding:8px 14px;cursor:pointer}
+button:hover:not(:disabled),button[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}
+button:disabled,input:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+#compare{margin-left:auto}
+.hint{margin:12px 0 0}
+#error{color:#ff9d9d;margin:10px 0 0;font-size:13px;overflow-wrap:anywhere}
+[hidden]{display:none!important}
+@media(max-width:440px){main{padding:18px 12px 28px}.controls{padding:14px}button{padding:8px 10px}#compare{margin-left:0}}
+</style>
+</head>
+<body>
+<main>
+<header><div><p class="eyebrow">Developer lab · Studio</p><h1>Lighting preview</h1></div><span id="codec">Connecting</span></header>
+<figure>
+<canvas id="frame" width="512" height="512" aria-label="Studio lighting image preview"></canvas>
+<figcaption><span id="status" role="status" data-mode="rendering">Loading</span><span id="compute"></span></figcaption>
+</figure>
+<section class="controls" aria-label="Lighting controls">
+<div class="label"><label for="light">Light direction</label><output id="value" for="light">0%</output></div>
+<input id="light" type="range" min="0" max="100" step="1" value="0" disabled>
+<div class="ends"><span>Original</span><span>Reversed</span></div>
+<div class="actions">
+<button id="undo" disabled>Undo</button><button id="redo" disabled>Redo</button>
+<button id="compare" aria-pressed="false" disabled>Show original</button>
+<button id="retry" hidden>Reconnect</button>
+</div>
+<p class="hint">Drag for a live draft. Release to render the exact image.</p>
+<p id="error" role="alert" hidden></p>
+</section>
+</main>
+<script>
+(() => {
+'use strict';
+const $ = id => document.getElementById(id);
+const canvas = $('frame'), ctx = canvas.getContext('2d');
+const slider = $('light'), undo = $('undo'), redo = $('redo'), compare = $('compare');
+const stats = window.previewStats = [];
+let state = null, exact = null, original = null, displayed = null;
+let revision = 0, desired = 0, pending = null, busy = false, operation = null;
+let comparing = false, ready = false, settling = null, pointerDrag = false;
+const status = (mode, label, ms) => {
+  $('status').dataset.mode = mode;
+  $('status').textContent = label;
+  $('compute').textContent = Number.isFinite(ms) ? Math.round(ms) + ' ms compute' : '';
+};
+function controls() {
+  slider.disabled = !ready || !!operation;
+  undo.disabled = !ready || busy || !!pending || !state?.can_undo || desired !== state.position;
+  redo.disabled = !ready || busy || !!pending || !state?.can_redo || desired !== state.position;
+  compare.disabled = !ready || !original || !!operation;
+}
+function paint(frame) {
+  if (!frame) return;
+  ctx.putImageData(frame.image, 0, 0);
+  displayed = frame;
+}
+function fault(error) {
+  $('error').textContent = error.message || String(error);
+  $('error').hidden = false;
+  $('retry').hidden = false;
+  status('error', 'Request failed');
+}
+function clearFault() { $('error').hidden = true; $('retry').hidden = true; }
+async function request(path, post = false) {
+  const response = await fetch(path, {
+    method: post ? 'POST' : 'GET', cache: 'no-store',
+    headers: post ? {'X-Studio-Preview':'1'} : {}
+  });
+  if (!response.ok) throw new Error(path.split('?')[0] + ' returned HTTP ' + response.status);
+  return response;
+}
+async function frameRequest(path, post = false) {
+  const response = await request(path, post);
+  const bytes = new Uint8ClampedArray(await response.arrayBuffer());
+  if (bytes.length !== 512 * 512 * 4) throw new Error('Unexpected frame size');
+  const header = response.headers.get('X-Compute-Ms');
+  return {image: new ImageData(bytes,512,512), ms: header === null ? NaN : Number(header)};
+}
+async function readState() {
+  const s = await (await request('/state')).json();
+  if (!['qwen','ideogram'].includes(s.codec) || !Number.isFinite(s.position) || s.position < 0 || s.position > 1)
+    throw new Error('Invalid server state');
+  return s;
+}
+function adopt(s, f) {
+  state = s; exact = f; desired = s.position;
+  slider.value = String(Math.round(desired * 100));
+  $('value').textContent = Math.round(desired * 100) + '%';
+  $('codec').textContent = s.codec === 'qwen' ? 'Qwen' : 'Ideogram';
+  if (s.position === 0) original = f;
+  paint(comparing && original ? original : f);
+  status('exact', comparing ? 'Original' : 'Exact', f.ms);
+}
+async function init() {
+  if (busy) return;
+  busy = true; ready = false; operation = 'init'; pending = null; revision++;
+  clearFault(); controls(); status('rendering','Loading');
+  try {
+    const s = await readState();
+    const f = await frameRequest('/frame');
+    original = s.position === 0 ? f : await frameRequest('/original');
+    comparing = false; compare.setAttribute('aria-pressed','false'); compare.textContent = 'Show original';
+    adopt(s,f); ready = true;
+  } catch (e) { fault(e); }
+  finally { busy = false; operation = null; controls(); }
+}
+function nextPaint(job, f) {
+  // Requests are serial. While dragging, an in-flight frame can still be
+  // useful even if a newer sample is queued. Never cross a commit or reset.
+  if (job.rev !== revision || comparing || operation) return;
+  paint(f); status('draft','Live draft',f.ms);
+  requestAnimationFrame(() => {
+    if (job.rev !== revision || displayed !== f) return;
+    stats.push({t:job.t,serverMs:f.ms,paintMs:performance.now()-job.time});
+    if (stats.length > 600) stats.splice(0,stats.length-600);
+  });
+}
+// One request at a time; the single pending slot always holds the newest intent.
+async function pump() {
+  if (busy || !ready || !pending) return;
+  const job = pending; pending = null; busy = true; controls();
+  try {
+    if (job.kind === 'preview') {
+      const f = await frameRequest('/preview?t=' + encodeURIComponent(job.t),true);
+      if (job.rev === revision) nextPaint(job,f);
+    } else {
+      operation = job.kind; controls(); status('rendering','Rendering exact');
+      const path = job.kind === 'commit' ? '/commit?t=' + encodeURIComponent(job.t) : '/' + job.kind;
+      const f = await frameRequest(path,true);
+      const s = await readState();
+      adopt(s,f);
+    }
+  } catch (e) {
+    if (job.kind !== 'preview') {
+      pending = null; revision++; ready = false; fault(e);
+    } else if (job.rev === revision) {
+      fault(e);
+    }
+  } finally {
+    busy = false; operation = null; controls();
+    if (pending) pump();
+  }
+}
+function schedulePreview() {
+  clearFault();
+  comparing = false; compare.setAttribute('aria-pressed','false'); compare.textContent = 'Show original';
+  desired = Number(slider.value) / 100;
+  $('value').textContent = slider.value + '%';
+  const job = {kind:'preview',t:desired,rev:revision,time:performance.now()};
+  pending = job; status('rendering','Updating draft'); pump();
+}
+slider.addEventListener('pointerdown', () => { pointerDrag = true; });
+slider.addEventListener('keydown', () => { pointerDrag = false; });
+slider.addEventListener('input', () => {
+  if (!ready || operation) return;
+  clearTimeout(settling); schedulePreview();
+});
+slider.addEventListener('change', () => {
+  if (!ready || operation) return;
+  clearTimeout(settling);
+  // Keyboard repeats produce change events per key; settle after the last one.
+  settling = setTimeout(() => {
+    if (!ready || operation || comparing) return;
+    ++revision;
+    if (desired === state.position) {
+      pending = null; paint(exact); status('exact','Exact',exact.ms); controls(); return;
+    }
+    pending = {kind:'commit',t:desired,rev:revision};
+    // Lock immediately even if a preview is still in flight.
+    operation = 'commit'; controls(); status('rendering','Rendering exact');
+    if (!busy) pump();
+  },pointerDrag ? 0 : 220);
+  pointerDrag = false;
+});
+function historyAction(kind) {
+  if (busy || operation || !ready) return;
+  clearTimeout(settling); ++revision; clearFault();
+  comparing = false; compare.setAttribute('aria-pressed','false'); compare.textContent = 'Show original';
+  pending = {kind}; operation = kind; status('rendering','Loading history'); controls(); pump();
+}
+undo.addEventListener('click', () => historyAction('undo'));
+redo.addEventListener('click', () => historyAction('redo'));
+compare.addEventListener('click', () => {
+  if (!original || !ready || operation) return;
+  comparing = !comparing;
+  compare.setAttribute('aria-pressed',String(comparing));
+  compare.textContent = comparing ? 'Return to edit' : 'Show original';
+  if (comparing) {
+    clearTimeout(settling); ++revision; pending = null;
+    desired = state.position; slider.value = String(Math.round(desired*100));
+    $('value').textContent = Math.round(desired*100) + '%';
+    paint(original); status('exact','Original',original.ms);
+  } else {
+    paint(exact); status('exact','Exact',exact.ms);
+  }
+  controls();
+});
+$('retry').addEventListener('click', init);
+init();
+})();
+</script>
+</body>
+</html>
