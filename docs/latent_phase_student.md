@@ -4,6 +4,9 @@ This offline experiment starts from the [decoder-tuned heads and registration
 solver](latent_phase_decoder.md) at `757308f6`. It uses the same frozen VAEs
 and 192 × 192 synthetic pendant. No Studio defaults change.
 
+The [multiscale follow-up](latent_phase_multiscale.md) isolates the effect of
+separate interior, contour and background losses.
+
 ## Experiment
 
 The [teacher](../scripts/qwen_image21_phase_refine.py) takes 32 Adam steps

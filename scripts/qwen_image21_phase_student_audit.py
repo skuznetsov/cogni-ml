@@ -9,6 +9,7 @@ import re
 import numpy as np
 
 CHANNELS = {"qwen": 64, "ideogram": 128}
+METHODS = ("student", "visual", "multi", "regional")
 STRIDES = {"qwen": 16, "ideogram": 8}
 SWEEP_KEYS = {f"p{i:02d}{axis}" for i in range(1, 16) for axis in ("x", "y")}
 CONTROL_KEYS = {
@@ -98,7 +99,7 @@ def split_cells(selected, stationary):
 
 
 def run(root, codec, method="student", localize=False):
-    if method not in ("student", "visual"):
+    if method not in METHODS:
         raise ValueError("Unknown student method")
     rows = unique_records(json.loads((root / "rows.json").read_text()))
     logs = unique_records(
@@ -201,7 +202,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("codec", choices=CHANNELS)
-    parser.add_argument("--method", choices=("student", "visual"), default="student")
+    parser.add_argument("--method", choices=METHODS, default="student")
     parser.add_argument(
         "--localize",
         action="store_true",

@@ -205,7 +205,7 @@ def training_data(bank, codec, stats):
     )
 
 
-def fit(bank, parent, dest, codec, epochs=120, seed=719):
+def fit(bank, parent, dest, codec, epochs=120, seed=719, network=Student):
     start = time.monotonic()
     stats = norm(parent, codec)
     train, val = training_data(bank, codec, stats)
@@ -214,7 +214,7 @@ def fit(bank, parent, dest, codec, epochs=120, seed=719):
     weights = dest / "student.safetensors"
     mx.random.seed(seed)
     rng = np.random.default_rng(seed)
-    net = Student(len(stats[0]))
+    net = network(len(stats[0]))
     batch = 8
     opt = optim.AdamW(
         learning_rate=optim.cosine_decay(0.002, epochs * 5, end=0.0001),
@@ -257,6 +257,7 @@ def fit(bank, parent, dest, codec, epochs=120, seed=719):
     info = dict(
         codec=codec,
         parent=parent_hashes(parent, codec),
+        network=network.__name__,
         seed=seed,
         epochs=epochs,
         validation=history,
@@ -270,17 +271,18 @@ def fit(bank, parent, dest, codec, epochs=120, seed=719):
     return info
 
 
-def load_student(parent, dest, codec):
+def load_student(parent, dest, codec, network=Student):
     info = json.loads((dest / codec / "fit.json").read_text())
     f = dest / codec / "student.safetensors"
     if (
-        info["codec"] != codec
+        info.get("network", "Student") != network.__name__
+        or info["codec"] != codec
         or info["parent"] != parent_hashes(parent, codec)
         or digest(f) != info["sha256"]
     ):
         raise ValueError("Student or parent mismatch")
     stats = norm(parent, codec)
-    net = Student(len(stats[0]))
+    net = network(len(stats[0]))
     net.load_weights(str(f))
     mx.eval(net.parameters())
     return net, stats
