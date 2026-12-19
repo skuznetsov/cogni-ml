@@ -34,7 +34,23 @@ except ModuleNotFoundError:
     from scripts.qwen_image21_marked_score import LUMA, read_rgb
     from scripts.qwen_image21_phase_multi_audit import STRIDES, SWEEP
 
-METHODS = ("regional", "continued", "spectral", "guided", "refined", "teacher", "extra")
+DEFAULT_METHODS = (
+    "regional",
+    "continued",
+    "spectral",
+    "guided",
+    "refined",
+    "teacher",
+    "extra",
+)
+METHODS = (
+    *DEFAULT_METHODS,
+    "static_luma",
+    "static_rgb",
+    "carry_luma",
+    "carry_rgb",
+    "deep_rgb",
+)
 EPS = 1e-8
 REL_PHASE_FLOOR = 0.001
 U = np.arange(-13, 13)
@@ -111,7 +127,7 @@ def summarize(items):
 def run(root, codec, methods=None):
     if methods is None:
         methods = (
-            METHODS
+            DEFAULT_METHODS
             if codec == "qwen"
             else ("regional", "continued", "spectral", "refined")
         )

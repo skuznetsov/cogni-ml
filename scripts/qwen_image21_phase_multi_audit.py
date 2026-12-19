@@ -22,7 +22,19 @@ except ModuleNotFoundError:
     from scripts.qwen_image21_marked_score import LUMA, read_rgb
 
 ARMS = ("student", "multi", "regional", "refined", "b", "gated")
-SUPPORTED = (*ARMS, "continued", "spectral", "guided", "teacher", "extra")
+SUPPORTED = (
+    *ARMS,
+    "continued",
+    "spectral",
+    "guided",
+    "teacher",
+    "extra",
+    "static_luma",
+    "static_rgb",
+    "carry_luma",
+    "carry_rgb",
+    "deep_rgb",
+)
 STRIDES = {"qwen": 16, "ideogram": 8}
 SWEEP = {f"p{i:02d}{axis}" for i in range(1, 16) for axis in ("x", "y")}
 SQUARE = np.ones((5, 5), dtype=bool)

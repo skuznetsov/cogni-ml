@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Audit one-pass phase corrections against recorded teachers without model execution."""
+"""Audit one-pass phase corrections without model execution.
+
+Static/carry methods check the recorded parent support and bypass only.
+Guided metrics compare against the original 32-step refined Teacher for
+reference only, since the guided objective differs.
+"""
 
 import argparse
 import json
@@ -9,7 +14,17 @@ import re
 import numpy as np
 
 CHANNELS = {"qwen": 64, "ideogram": 128}
-METHODS = ("student", "visual", "multi", "regional", "continued", "spectral", "guided")
+SUPPORT_ONLY = ("static_luma", "static_rgb", "carry_luma", "carry_rgb", "deep_rgb")
+METHODS = (
+    "student",
+    "visual",
+    "multi",
+    "regional",
+    "continued",
+    "spectral",
+    "guided",
+    *SUPPORT_ONLY,
+)
 STRIDES = {"qwen": 16, "ideogram": 8}
 SWEEP_KEYS = {f"p{i:02d}{axis}" for i in range(1, 16) for axis in ("x", "y")}
 CONTROL_KEYS = {
@@ -101,6 +116,10 @@ def split_cells(selected, stationary):
 def run(root, codec, method="student", localize=False):
     if method not in METHODS:
         raise ValueError("Unknown student method")
+    if method == "guided" and codec != "qwen":
+        raise ValueError("Guided Teacher is Qwen only")
+    if method in SUPPORT_ONLY and localize:
+        raise ValueError("Localization requires a matching Teacher objective")
     rows = unique_records(json.loads((root / "rows.json").read_text()))
     logs = unique_records(
         json.loads(line)
@@ -168,8 +187,17 @@ def run(root, codec, method="student", localize=False):
                     (refined.view("<u4") != gated.view("<u4")).any(axis=-1) & ~selected
                 ).sum()
             ),
-            sums=sums(gated, refined, student),
+            **(
+                {}
+                if method in SUPPORT_ONLY
+                else dict(sums=sums(gated, refined, student))
+            ),
         )
+        if method in SUPPORT_ONLY and (
+            item["outside_support_student_tokens"]
+            or item["outside_support_teacher_tokens"]
+        ):
+            raise ValueError(f"Correction outside parent support: {key}")
         cases[key] = item
         # Calibration controls can also be fractional. Only the named sweep is pooled.
         match = re.fullmatch(r"p(\d{2})([xy])", key)
@@ -192,7 +220,29 @@ def run(root, codec, method="student", localize=False):
     return dict(
         codec=codec,
         method=method,
-        groups={k: summarize(v) for k, v in groups.items()},
+        **(
+            {
+                "reference_note": "Original 32-step refined Teacher, comparison only; guided uses a different objective."
+            }
+            if method == "guided"
+            else {}
+        ),
+        groups={
+            k: (
+                dict(
+                    n=len(v),
+                    outside_support_student_tokens=sum(
+                        i["outside_support_student_tokens"] for i in v
+                    ),
+                    outside_support_teacher_tokens=sum(
+                        i["outside_support_teacher_tokens"] for i in v
+                    ),
+                )
+                if method in SUPPORT_ONLY
+                else summarize(v)
+            )
+            for k, v in groups.items()
+        },
         cases=cases,
         regions={name: energy(values) for name, values in parts.items()},
     )

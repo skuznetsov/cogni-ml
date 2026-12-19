@@ -133,7 +133,7 @@ class Decoder:
         y = mx.fast.scaled_dot_product_attention(q, k, v, scale=c ** -0.5)
         return x + self.conv(y.reshape(b, h, w, c), p + ".to_out.0")
 
-    def __call__(self, z):
+    def __call__(self, z, *, return_features=False):
         if z.ndim != 4 or z.shape[-1] != 128:
             raise ValueError("Expected packed NHWC latents with 128 channels")
         b, h, w, _ = z.shape
@@ -151,5 +151,7 @@ class Decoder:
             if level < 3:
                 x = mx.repeat(mx.repeat(x, 2, axis=1), 2, axis=2)
                 x = self.conv(x, p + ".upsamplers.0.conv")
-        x = self.conv(self.silu(self.norm(x, "decoder.conv_norm_out")), "decoder.conv_out")
-        return (x + 1.0) * 0.5
+        features = self.silu(self.norm(x, "decoder.conv_norm_out"))
+        x = self.conv(features, "decoder.conv_out")
+        image = (x + 1.0) * 0.5
+        return (image, features) if return_features else image

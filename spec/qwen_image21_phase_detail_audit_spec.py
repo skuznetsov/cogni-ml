@@ -123,3 +123,72 @@ def test_chroma_drift_can_leave_carrier_unchanged():
     assert result["blue_mae"] == pytest.approx(0.1)
     assert result["red_mae"] == pytest.approx(0.1 * 0.0722 / 0.2126)
     assert result["green_mae"] == 0
+
+
+def test_opt_in_method_lists_preserve_defaults():
+    from qwen_image21_phase_detail_audit import DEFAULT_METHODS, METHODS
+    from qwen_image21_phase_multi_audit import ARMS, SUPPORTED
+    from qwen_image21_phase_student_audit import METHODS as STUDENTS
+
+    new = {"static_luma", "static_rgb", "carry_luma", "carry_rgb", "deep_rgb"}
+    assert new <= set(METHODS) & set(SUPPORTED) & set(STUDENTS)
+    assert not new.intersection(DEFAULT_METHODS)
+    assert not new.intersection(ARMS)
+
+
+def test_student_support_only_guards(tmp_path):
+    from qwen_image21_phase_student_audit import (
+        CHANNELS,
+        CONTROL_KEYS,
+        SWEEP_KEYS,
+        run as audit,
+    )
+
+    codec = "qwen"
+    out = tmp_path / "out" / codec
+    png = tmp_path / "png" / codec
+    z = tmp_path / "z" / codec
+    for directory in (out, png, z):
+        directory.mkdir(parents=True)
+    rows = []
+    logs = []
+    for key in sorted(SWEEP_KEYS | CONTROL_KEYS):
+        if key in SWEEP_KEYS:
+            distance = int(key[1:3])
+            dx, dy = (distance, 0) if key.endswith("x") else (0, distance)
+        else:
+            dx = dy = 0
+        bypass = (dx or dy) % 16 == 0
+        src = np.zeros((12, 12, CHANNELS[codec]), dtype="<f4")
+        base = src.copy()
+        if not bypass:
+            base[0, 0, 0] = 1
+        src.tofile(z / f"{key}_a.f32")
+        for method in ("gated", "refined", "carry_rgb"):
+            base.tofile(out / f"{key}_{method}.f32")
+            (png / f"{key}_{method}.png").write_bytes(b"same")
+        rows.append(dict(key=key, dx=dx, dy=dy))
+        logs.append(dict(key=key, **({"bypass": True} if bypass else {"tokens": 1})))
+    (tmp_path / "rows.json").write_text(json.dumps(rows))
+    (tmp_path / "refine-qwen.log").write_text("\n".join(map(json.dumps, logs)))
+    result = audit(tmp_path, codec, "carry_rgb")
+    assert result["groups"]["pooled"]["outside_support_student_tokens"] == 0
+    assert "normalized_squared_error" not in result["groups"]["pooled"]
+
+    # Inject into a token outside the parent support.
+    path = out / "p01x_carry_rgb.f32"
+    changed = np.fromfile(path, dtype="<f4").reshape(12, 12, -1)
+    changed[1, 1, 0] = 1
+    changed.tofile(path)
+    with pytest.raises(ValueError, match="outside parent support"):
+        audit(tmp_path, codec, "carry_rgb")
+    base = np.fromfile(out / "p01x_gated.f32", dtype="<f4")
+    base.tofile(path)
+    bypass = out / "zero_carry_rgb.f32"
+    changed = np.fromfile(bypass, dtype="<f4")
+    changed[0] = 1
+    changed.tofile(bypass)
+    with pytest.raises(ValueError, match="Stride bypass latent differs"):
+        audit(tmp_path, codec, "carry_rgb")
+    with pytest.raises(ValueError, match="Qwen only"):
+        audit(tmp_path, "ideogram", "guided")

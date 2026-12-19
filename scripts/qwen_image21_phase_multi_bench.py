@@ -55,9 +55,23 @@ def bench(root, parent, previous, multiscale, regional, codec, weights, exe, rep
 
 
 def run_arms(
-    root, codec, weights, exe, repeat, methods, arms, predict, metadata, start
+    root,
+    codec,
+    weights,
+    exe,
+    repeat,
+    methods,
+    arms,
+    predict,
+    metadata,
+    start,
+    *,
+    prepare_fn=None,
+    move_fn=None,
 ):
     """Deliver and repeat predictions with the same inputs and rotated arm order."""
+    prepare_fn = prepare if prepare_fn is None else prepare_fn
+    move_fn = move if move_fn is None else move_fn
     if repeat < 1:
         raise ValueError("Expected a positive repeat count")
     rows = json.loads((root / "rows.json").read_text())
@@ -78,7 +92,7 @@ def run_arms(
         digest = hashlib.sha256(src.tobytes()).digest()
         if digest not in sources:
             t = time.perf_counter()
-            sources[digest] = (prepare(src, decode), elapsed(t))
+            sources[digest] = (prepare_fn(src, decode), elapsed(t))
         cases.append((key, sources[digest][0], row["dx"], row["dy"]))
     setup = elapsed(start)
     delivered = []
@@ -97,13 +111,13 @@ def run_arms(
             for _ in range(2):
                 for dx, dy in ((3, 0), (0, 3)):
                     for method in methods:
-                        _, z = move(cases[0][1], dx, dy, predict, *arms[method])
+                        _, z = move_fn(cases[0][1], dx, dy, predict, *arms[method])
                         render(worker, "warmup", z)
             warmup = elapsed(t)
             for i, (key, state, dx, dy) in enumerate(cases):
                 for method in rotate(methods, i):
                     start = time.perf_counter()
-                    base, z = move(state, dx, dy, predict, *arms[method])
+                    base, z = move_fn(state, dx, dy, predict, *arms[method])
                     prediction = elapsed(start)
                     native = render(worker, key + "_" + method, z)
                     wall = elapsed(start)
@@ -136,7 +150,7 @@ def run_arms(
             key, state, dx, dy = cases[i]
             for method in rotate(methods, i, r + 1):
                 start = time.perf_counter()
-                base, z = move(state, dx, dy, predict, *arms[method])
+                base, z = move_fn(state, dx, dy, predict, *arms[method])
                 dt = elapsed(start)
                 if (
                     base.astype("<f4", copy=False).tobytes() != bases[key]

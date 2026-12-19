@@ -89,7 +89,7 @@ class Decoder:
         expanded = expanded[:, :, :, :, temporal - 1, :, :]
         return expanded.transpose(0, 1, 4, 2, 5, 3).reshape(b, h * 2, w * 2, channels)
 
-    def __call__(self, z):
+    def __call__(self, z, *, return_features=False):
         if z.ndim != 4 or z.shape[-1] != 64:
             raise ValueError("Expected NHWC latent with 64 channels")
         x = self.conv(z.astype(mx.float32) * self.std + self.mean, "post_quant_conv")
@@ -106,5 +106,7 @@ class Decoder:
                 x = mx.repeat(mx.repeat(x, 2, axis=1), 2, axis=2)
                 x = self.conv(x, name + ".upsampler.resample.1")
                 x = x + self.duplicate(incoming, channels, 2 if i < 3 else 1)
-        x = self.conv(self.silu(self.norm(x, "decoder.norm_out")), "decoder.conv_out")
-        return x * 0.5 + 0.5
+        features = self.silu(self.norm(x, "decoder.norm_out"))
+        x = self.conv(features, "decoder.conv_out")
+        image = x * 0.5 + 0.5
+        return (image, features) if return_features else image
