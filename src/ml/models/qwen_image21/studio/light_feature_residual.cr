@@ -18,7 +18,7 @@ module ML::QwenImage21::Studio
     getter deltas : ML::MetalBuffer
 
     def initialize(dir : String, anchors : Array(ML::Tensor), channels : Int32)
-      hidden = self.class.hidden_size(dir, channels)
+      hidden, context = self.class.model_shape(dir, channels)
       unless anchors.size == 3 && anchors.all? { |a| a.on_gpu? && a.dtype.f32? && a.buffer && a.shape == ML::Shape.new(1, 512, 512, channels) }
         raise ArgumentError.new("invalid lighting residual anchors")
       end
@@ -26,26 +26,46 @@ module ML::QwenImage21::Studio
       b1 = load_weights(dir, "b1.f32", hidden)
       w2 = load_weights(dir, "w2.f32", hidden * 2 * channels)
       b2 = load_weights(dir, "b2.f32", 2 * channels)
+      spatial = context > 0 ? load_weights(dir, "spatial.f32", 9 * context) : nil
+      if spatial && context.times.any? { |c| spatial[4 * context + c] != 0_f32 }
+        raise ArgumentError.new("invalid lighting residual spatial center")
+      end
       @deltas = ML::MetalBuffer.new(512_i64 * 512 * 2 * channels * 4)
       # Shared buffers are read only after the anchor decoder has completed.
       sources = anchors.map { |a| a.buffer.not_nil!.contents.as(Float32*) }
       dst = @deltas.contents.as(Float32*)
-      rows = 1024
-      input = Array(Float32).new(rows * 3 * channels, 0_f32)
-      mid = Array(Float32).new(rows * hidden, 0_f32)
+      # Eight scanlines amortize the two extra context rows per SGEMM.
+      rows = spatial ? 4096 : 1024
+      input_rows = spatial ? rows + 2 * 512 : rows
+      input = Array(Float32).new(input_rows * 3 * channels, 0_f32)
+      mid = Array(Float32).new(input_rows * hidden, 0_f32)
+      activated = spatial ? Array(Float32).new(rows * hidden, 0_f32) : mid
       output = Array(Float32).new(rows * 2 * channels, 0_f32)
       (512 * 512 // rows).times do |chunk|
-        rows.times do |r|
+        input_rows.times do |r|
+          pixel = if spatial
+                    y = self.class.clamp_row(chunk * (rows // 512) + r // 512 - 1, 512)
+                    y * 512 + r % 512
+                  else
+                    chunk * rows + r
+                  end
           3.times do |a|
-            (input.to_unsafe + (r * 3 + a) * channels).copy_from(sources[a] + (chunk * rows + r) * channels, channels)
+            (input.to_unsafe + (r * 3 + a) * channels).copy_from(sources[a] + pixel * channels, channels)
           end
         end
         {% if flag?(:darwin) %}
-          LibLightResidualAccelerate.cblas_sgemm(101, 111, 111, rows, hidden, 3 * channels, 1_f32,
+          LibLightResidualAccelerate.cblas_sgemm(101, 111, 111, input_rows, hidden, 3 * channels, 1_f32,
             input.to_unsafe, 3 * channels, w1.to_unsafe, hidden, 0_f32, mid.to_unsafe, hidden)
-          mid.size.times { |i| mid[i] = Math.max(0_f32, mid[i] + b1[i % hidden]) }
+          mid.size.times do |i|
+            value = mid[i] + b1[i % hidden]
+            raise ArgumentError.new("nonfinite lighting residual") unless value.finite?
+            mid[i] = spatial ? value : Math.max(0_f32, value)
+          end
+          if spatial
+            self.class.spatial_activate(mid, activated, spatial, 512, hidden, 2 * channels, context)
+          end
           LibLightResidualAccelerate.cblas_sgemm(101, 111, 111, rows, 2 * channels, hidden, 1_f32,
-            mid.to_unsafe, hidden, w2.to_unsafe, 2 * channels, 0_f32, output.to_unsafe, 2 * channels)
+            activated.to_unsafe, hidden, w2.to_unsafe, 2 * channels, 0_f32, output.to_unsafe, 2 * channels)
         {% else %}
           raise NotImplementedError.new("lighting residual requires macOS Accelerate")
         {% end %}
@@ -58,18 +78,72 @@ module ML::QwenImage21::Studio
     end
 
     def self.hidden_size(dir : String, channels : Int32) : Int32
+      model_shape(dir, channels)[0]
+    end
+
+    def self.model_shape(dir : String, channels : Int32) : {Int32, Int32}
       meta = JSON.parse(File.read(File.join(dir, "meta.json")))
       codec = meta["codec"].as_s
       hidden = meta["hidden"].as_i
-      unless meta["version"].as_i == 1 && meta["activation"].as_s == "relu" &&
+      version = meta["version"].as_i
+      unless {1, 2}.includes?(version) && meta["activation"].as_s == "relu" &&
              meta["channels"].as_i == channels &&
              ((codec == "qwen" && channels == 144) || (codec == "ideogram" && channels == 128)) &&
              (1..1024).includes?(hidden)
         raise ArgumentError.new("invalid lighting residual metadata")
       end
-      hidden
+      context = 0
+      if version == 2
+        context = meta["context_channels"].as_i
+        unless meta["spatial"].as_s == "depthwise3x3_clamp" &&
+               context >= 1 && context == hidden - 2 * channels
+          raise ArgumentError.new("invalid lighting residual metadata")
+        end
+      end
+      {hidden, context}
     rescue ex : KeyError | TypeCastError | JSON::ParseException | OverflowError
       raise ArgumentError.new("invalid lighting residual metadata")
+    end
+
+    def self.clamp_row(y : Int32, height : Int32) : Int32
+      Math.max(0, Math.min(y, height - 1))
+    end
+
+    # The input includes one clamped halo row on each side of the output stripe.
+    def self.spatial_activate(pre : Array(Float32), output : Array(Float32), spatial : Array(Float32),
+                              width : Int32, hidden : Int32, prefix : Int32, context : Int32) : Nil
+      unless width > 0 && hidden > 0 && context > 0 && prefix >= 0 && prefix == hidden - context &&
+             output.size > 0 && output.size % (width.to_i64 * hidden) == 0 &&
+             pre.size == output.size + 2_i64 * width * hidden && spatial.size == 9_i64 * context &&
+             !output.same?(pre) && !output.same?(spatial)
+        raise ArgumentError.new("invalid spatial activation buffers")
+      end
+      height = output.size // (width * hidden)
+      p = pre.to_unsafe
+      dst = output.to_unsafe
+      kernel = spatial.to_unsafe
+      height.times do |y|
+        width.times do |x|
+          center = p + ((y + 1) * width + x) * hidden
+          target = dst + (y * width + x) * hidden
+          prefix.times { |c| target[c] = Math.max(0_f32, center[c]) }
+          context.times { |c| target[prefix + c] = center[prefix + c] }
+          3.times do |ky|
+            3.times do |kx|
+              next if ky == 1 && kx == 1
+              nx = Math.max(0, Math.min(x + kx - 1, width - 1))
+              neighbor = p + ((y + ky) * width + nx) * hidden + prefix
+              weights = kernel + (ky * 3 + kx) * context
+              context.times { |c| target[prefix + c] += weights[c] * neighbor[c] }
+            end
+          end
+          context.times do |c|
+            value = target[prefix + c]
+            raise ArgumentError.new("nonfinite lighting residual") unless value.finite?
+            target[prefix + c] = Math.max(0_f32, value)
+          end
+        end
+      end
     end
 
     private def load_weights(dir : String, name : String, count : Int32) : Array(Float32)

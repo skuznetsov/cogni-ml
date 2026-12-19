@@ -136,3 +136,50 @@ Bright pixels in a rectangle may include skin and sclera. Check extra bright
 pixels outside the selected set as well. Time startup separately from
 interleaved warm previews, then check browser frame callbacks and exact
 commit, undo and redo bytes with and without the optional directory.
+
+### Optional spatial context
+
+The pointwise predictor sees only one feature vector at a time. To test
+whether neighboring vectors help with thin highlights and shadow edges,
+reuse the teacher maps above. Use separate directories for the two trials.
+
+```sh
+python3 scripts/qwen_image21_train_feature_residual.py data/qwen qwen spatial/qwen \
+  --spatial --train a0-0 b0-4 c0-0 d0-4 f0-0 g0-4 h0-0 i0-4 --valid j0-0 k0-4
+python3 scripts/qwen_image21_train_feature_residual.py data/qwen qwen refined/qwen \
+  --refine models/qwen --train a0-0 b0-4 c0-0 d0-4 f0-0 g0-4 h0-0 i0-4 --valid j0-0 k0-4
+/tmp/light-preview qwen HEAD_DIR SOURCE.f32 VAE_DIR 18871 refined/qwen
+```
+
+Repeat with the Ideogram codec and its own teacher, pointwise export and
+output paths. The first trial trains all layers jointly. The second freezes
+a version 1 pointwise export and fits only eight differences per hidden unit.
+It requires the original width, ordered split and hashes of the initial
+features. Use the same lighting head and VAE throughout. Initial hashes
+alone cannot detect a change to the other target maps.
+
+Both trials use the same 8×8 targets as the pointwise run. The input adds
+one row or column of real context on every side, clamping at image edges.
+Only the learned channels mix spatially, immediately before ReLU. With
+96 units the filter adds 768 trainable coefficients. In the frozen trial
+the update is `h + sum(k_i * (neighbor_i - h))`, preserving constant fields.
+Export multiplies the first affine map by `g = 1 - sum(k_i)` and stores
+`k_i / g` as the neighbor taps. Near-zero gain aborts export.
+
+Version 2 metadata sets `spatial` to `depthwise3x3_clamp` and records
+`context_channels`. The extra file `spatial.f32` is row-major Float32 in
+[3, 3, context_channels] order. The stored center must be zero as the
+runtime adds the center once. Native inference uses eight scanlines per
+stripe plus two halo rows during cache construction. Both versions keep
+the same two correction maps and run the same Metal kernel while dragging.
+Omitting the predictor still selects linear interpolation.
+
+Compare both exports with the pointwise control. Also replace each neighbor
+by the center to test whether an apparent gain survives without spatial
+information. Keep the full native references fixed. Measure the five
+brightest reference pixels in each iris region and separate the error in
+the horizontal shadow gradient from the error in cheek-to-bridge contrast
+on both sides. On one held-out portrait the frozen trial reduced gradient
+error for both codecs but increased contrast error. Lower mean feature
+error alone is insufficient to select a default. Full decodes measure
+preview fidelity and cannot validate the physical lighting of the scene.

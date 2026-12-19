@@ -2,6 +2,83 @@ require "spec"
 require "../src/ml/models/qwen_image21/studio/light_feature_cache"
 require "../src/ml/metal/process_lease"
 
+describe ML::QwenImage21::Studio::LightFeatureResidual do
+  it "validates both predictor versions and their channel counts" do
+    dir = File.join(Dir.tempdir, "light-metadata-#{Process.pid}-#{Random.rand(1_000_000_000)}")
+    Dir.mkdir(dir)
+    begin
+      path = File.join(dir, "meta.json")
+      residual = ML::QwenImage21::Studio::LightFeatureResidual
+      [{"qwen", 144}, {"ideogram", 128}].each do |codec, channels|
+        File.write(path, %({"version":1,"codec":"#{codec}","channels":#{channels},"hidden":1,"activation":"relu"}))
+        residual.model_shape(dir, channels).should eq({1, 0})
+        hidden = 2 * channels + 3
+        meta = %({"version":2,"codec":"#{codec}","channels":#{channels},"hidden":#{hidden},"activation":"relu","spatial":"depthwise3x3_clamp","context_channels":3})
+        File.write(path, meta)
+        residual.model_shape(dir, channels).should eq({hidden, 3})
+        File.write(path, meta.sub(%("context_channels":3), %("context_channels":2)))
+        expect_raises(ArgumentError) { residual.model_shape(dir, channels) }
+        File.write(path, meta.sub("depthwise3x3_clamp", "depthwise3x3_wrap"))
+        expect_raises(ArgumentError) { residual.model_shape(dir, channels) }
+        File.write(path, meta.sub(%("version":2), %("version":3)))
+        expect_raises(ArgumentError) { residual.model_shape(dir, channels) }
+        File.write(path, meta.sub(%(,"context_channels":3), ""))
+        expect_raises(ArgumentError) { residual.model_shape(dir, channels) }
+      end
+    ensure
+      File.delete?(File.join(dir, "meta.json"))
+      Dir.delete(dir)
+    end
+  end
+
+  it "activates spatial context with clamped borders and stripe halos before ReLU" do
+    residual = ML::QwenImage21::Studio::LightFeatureResidual
+    # Two pointwise channels and one contextual channel on a 3 by 3 image.
+    pre = Array.new(27, 0_f32)
+    9.times do |p|
+      pre[p * 3] = -1_f32
+      pre[p * 3 + 1] = 2_f32
+      pre[p * 3 + 2] = (p - 4).to_f32
+    end
+    kernel = Array.new(9, 0_f32)
+    kernel[0] = 2_f32  # upper left
+    kernel[5] = -1_f32 # right
+    run = ->(stripe : Int32) do
+      result = Array.new(27, 0_f32)
+      (0...3).step(stripe) do |start|
+        count = Math.min(stripe, 3 - start)
+        halo = Array(Float32).new
+        (-1..count).each do |dy|
+          y = residual.clamp_row(start + dy, 3)
+          halo.concat(pre[y * 9, 9])
+        end
+        output = Array.new(count * 9, 0_f32)
+        residual.spatial_activate(halo, output, kernel, 3, 3, 2, 1)
+        count.times { |y| result[(start + y) * 9, 9] = output[y * 9, 9] }
+      end
+      result
+    end
+    expect_raises(ArgumentError) { residual.spatial_activate(pre, pre, kernel, 3, 3, 2, 1) }
+    expect_raises(ArgumentError) { residual.spatial_activate(pre, Array.new(9, 0_f32), kernel[0, 8], 3, 3, 2, 1) }
+    actual = run.call(1)
+    actual.should eq(run.call(2))
+    actual.should eq(run.call(3))
+    9.times do |p|
+      y, x = p // 3, p % 3
+      upper_left = (Math.max(y - 1, 0) * 3 + Math.max(x - 1, 0) - 4).to_f32
+      right = (y * 3 + Math.min(x + 1, 2) - 4).to_f32
+      actual[p * 3].should eq(0_f32)
+      actual[p * 3 + 1].should eq(2_f32)
+      actual[p * 3 + 2].should eq(Math.max(0_f32, pre[p * 3 + 2] + 2_f32 * upper_left - right))
+    end
+    zero = Array.new(9, 0_f32)
+    halo = [pre[0, 9], pre[0, 9], pre[9, 9]].flatten
+    output = Array.new(9, 0_f32)
+    residual.spatial_activate(halo, output, zero, 3, 3, 2, 1)
+    output.should eq(pre[0, 9].map { |v| Math.max(0_f32, v) })
+  end
+end
+
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   describe ML::QwenImage21::Studio::LightFeatureCache do
     it "applies the two signed ReLU residuals only between anchors" do
