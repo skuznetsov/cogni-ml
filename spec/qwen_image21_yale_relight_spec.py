@@ -14,6 +14,17 @@ from qwen_image21_apply_yale_relight import infer, portrait, resize_grid
 
 
 class YaleSpec(unittest.TestCase):
+    def test_capacity_checkpoint_and_identity(self):
+        for meta, width, depth in [({}, 64, 3), ({"architecture": "wide"}, 128, 5)]:
+            net = Relight.from_metadata(64, meta)
+            self.assertEqual(net.stem.weight.shape[0], width)
+            self.assertEqual([len(net.body), len(net.layers)], [depth] * 2)
+            x = mx.ones((1, 12, 12, 64))
+            _, angle = net.analyze(x)
+            np.testing.assert_array_equal(np.asarray(net(x, angle)[0]), 0)
+        with self.assertRaises(ValueError):
+            Relight.from_metadata(64, {"architecture": "unknown"})
+
     def test_loading_and_pairing(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

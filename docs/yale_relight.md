@@ -227,3 +227,121 @@ The sweater portrait retained its original nose shadow with both heads.
 These results support a modest shape improvement on aligned grayscale
 faces. They do not establish natural shadow placement or realistic eye
 reflections on other portraits. Keep both checkpoints experimental.
+
+## Network capacity and spatial supervision
+
+The target reconstruction already carries the requested light. In the 36
+test pairs, encoding and decoding the real target gave face luminance MAE
+of 1.54 and 1.29 on a 0–255 scale for Qwen and Ideogram, respectively.
+Only 24.3% and 26.6% of the grayscale values in the unpadded face crop were
+identical. This reference isolates codec loss. It cannot supply the target
+latents from a source under different lighting.
+
+Two comparisons address different questions.
+
+* **Capacity.** Change 64 hidden channels and two stacks of three residual
+  convolutions to 128 channels and two stacks of five. This changes both
+  width and depth. Qwen grows from 230,466 to 1,493,634 parameters and
+  Ideogram from 238,658 to 1,510,018. The original starting learning rate
+  of 0.001 was unstable for the larger networks. Run both architectures
+  at 0.0002 with the same data, NumPy pair schedule, seed 8461, batch 24,
+  1,800 updates and validation selection rule. Initialization and MLX
+  noise streams need not agree across shapes. For the values below both
+  sets of predictions used the same frozen FP32 MLX decoder per codec,
+  with batches of two Yale frames, rounding clipped RGB to 8 bits.
+* **Spatial supervision.** Start at the original selected 64-channel
+  checkpoint for both continuations. Compare the earlier decoder objective
+  with the same objective plus row-wise cumulative darkness differences,
+  eye peak marginal distributions, contrast and peak strength. The
+  cumulative costs penalize displacement even without overlap. Marginals
+  can miss joint errors. No alignment or detection is learned. The
+  128-channel spatial experiment starts at its own 0.0002 checkpoint.
+  Comparing those two final sizes also changes the pretraining schedule.
+  All post-feedback predictions use the native decoder for reporting.
+
+### Reproduce the comparisons
+
+Use the original ROOT and FT above and an empty absolute directory EXTRA.
+The architecture defaults to base for existing checkpoints. Keep each
+training run in its own directory. Apply and decode each run as above.
+Using native decodes throughout may slightly change the capacity metrics.
+
+```bash
+set -eu
+for d in small big spatial big-ft; do
+  mkdir -p "$EXTRA/$d"
+  for data in input z control; do
+    ln -s "$ROOT/$data" "$EXTRA/$d/$data"
+  done
+done
+for m in qwen ideogram; do
+  if [ "$m" = qwen ]; then weights="$QWEN"; else weights="$IDEOGRAM"; fi
+  python3 scripts/qwen_image21_yale_relight.py "$EXTRA/small" "$m" --learning-rate 0.0002
+  python3 scripts/qwen_image21_yale_relight.py "$EXTRA/big" "$m" --architecture wide --learning-rate 0.0002
+  python3 scripts/qwen_image21_finetune_yale.py "$ROOT" "$EXTRA/spatial" "$m" --weights "$weights" --spatial
+  python3 scripts/qwen_image21_finetune_yale.py "$EXTRA/big" "$EXTRA/big-ft" "$m" --weights "$weights" --spatial
+  for d in small big spatial big-ft; do
+    out="$EXTRA/$d/runs/$m"
+    python3 scripts/qwen_image21_apply_yale_relight.py "$EXTRA/$d" "$m" --sweater "$ROOT/control/$m/person.f32"
+    "$ROOT/codec" decode "$m" "$weights" 512 "$out/girl" "$out"/girl-z/*.f32
+    "$ROOT/codec" decode "$m" "$weights" 192 "$out/test" "$out"/test-z/*.f32
+    "$EVAL_PY" scripts/qwen_image21_evaluate_yale_relight.py "$out/manifest.json" "$out/scores.json"
+    "$EVAL_PY" scripts/qwen_image21_score_yale_shape.py "$out/manifest.json" > "$out/shape-scores.json"
+    "$EVAL_PY" scripts/qwen_image21_yale_shadow_motion.py "$out/manifest.json" > "$out/shadow.json"
+  done
+  "$EVAL_PY" scripts/qwen_image21_yale_shadow_motion.py "$FT/runs/$m/manifest.json" > "$FT/runs/$m/shadow.json"
+done
+python3 spec/qwen_image21_yale_relight_spec.py
+python3 spec/qwen_image21_finetune_yale_spec.py
+"$EVAL_PY" spec/qwen_image21_yale_shadow_motion_spec.py
+```
+
+The new diagnostic compares the horizontal centroid of below-row-mean
+luminance in a fixed 40×34 nose region after Gaussian smoothing. All 36
+pairs qualified for both models. A low-contrast prediction incurs a
+40-pixel penalty. Report profile error and contrast as well. The optional
+projections onto decreases and increases in darkness can distinguish
+erasing from casting a shadow. Even a correct centroid and projections
+near one can coexist with a visible outline. Inspect actual images.
+
+### Results on the six previously held-out identities
+
+Each cell gives the small and large networks before decoder feedback.
+
+| Metric | Qwen Image 2.1 | Ideogram 4.6 Dev |
+| --- | ---: | ---: |
+| Training relative latent RMSE | .5302 / .4353 | .7688 / .6742 |
+| Test relative latent RMSE | .5570 / .5413 | .8018 / .7831 |
+| Face luminance MAE | .06788 / .06346 | .06580 / .06125 |
+| Nose shape MAE | .05970 / .05237 | .05421 / .05194 |
+| Nose centroid error in pixels | 1.376 / 1.119 | .639 / .825 |
+| Strongest peak hits out of 47 | 11 / 18 | 19 / 23 |
+
+The larger model improved average placement on four of six people for
+Qwen and two of six for Ideogram. The large training gain overstates
+the test gain. These single-seed runs do not isolate width from depth.
+
+Each cell below gives the previous decoder loss on the original model,
+the added spatial loss on that same parent, and the spatial loss on the
+larger model. The parent weights, VAE weights and pair schedules were
+checked against the saved hashes. Applying the four new heads per codec
+again with access to only test latents reproduced all 888 latent files,
+including controls, byte for byte.
+
+| Metric | Qwen Image 2.1 | Ideogram 4.6 Dev |
+| --- | ---: | ---: |
+| Face luminance MAE | .06673 / .06827 / .06479 | .06592 / .06784 / .06278 |
+| Nose shape MAE | .05130 / .05143 / .05094 | .05125 / .05311 / .04811 |
+| Nose centroid error in pixels | 1.050 / .966 / 1.029 | .679 / .608 / .632 |
+| Strongest peak hits out of 47 | 18 / 11 / 9 | 20 / 19 / 16 |
+| Unmatched peaks | 128 / 237 / 233 | 87 / 214 / 197 |
+
+The spatial term improved average centroid placement on five and six of
+six identities respectively. Unmatched peaks increased despite the gain
+in placement. The larger combined model gave a smaller face error but
+fewer strongest-peak hits than the previous decoder objective. On the
+sweater portrait the original shadow remained visible for both codecs.
+No paired photograph exists for this portrait. Only the 10×10 latent
+region changed, which does not imply identical decoded pixels outside it.
+Keep the new options experimental. Recheck these results after changes
+to the split, codec, loss weights, crop, schedule or precision.

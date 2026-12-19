@@ -74,7 +74,7 @@ def apply(root, codec, person):
             or meta["angles"] != [list(v) for v in angles]
             or meta["train"] != sorted(SPLITS["train"]) or meta["val"] != sorted(SPLITS["val"])):
         raise ValueError("Checkpoint, codec, roster or angle mismatch")
-    model = Relight(CHANNELS[codec])
+    model = Relight.from_metadata(CHANNELS[codec], meta)
     model.load_weights(str(out / "net.safetensors"))
     model.eval()
     with np.load(out / "stats.npz", allow_pickle=False) as data:

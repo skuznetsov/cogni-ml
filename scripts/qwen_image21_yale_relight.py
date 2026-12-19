@@ -75,13 +75,24 @@ def coordinates():
 
 class Relight(nn.Module):
     """Predict an additive response relative to an inferred source direction."""
-    def __init__(self, channels, width=64):
+
+    @classmethod
+    def from_metadata(cls, channels, meta):
+        # The original checkpoints predate the architecture field.
+        architecture = meta.get("architecture", "base")
+        if architecture == "base":
+            return cls(channels)
+        if architecture == "wide":
+            return cls(channels, width=128, depth=5)
+        raise ValueError("Unknown Yale architecture")
+
+    def __init__(self, channels, width=64, depth=3):
         super().__init__()
         self.stem = nn.Linear(channels + 2, width)
-        self.body = [nn.Conv2d(width, width, 3, padding=1) for _ in range(3)]
+        self.body = [nn.Conv2d(width, width, 3, padding=1) for _ in range(depth)]
         self.direction = nn.Linear(width, 2)
         self.cond = nn.Linear(5, width)
-        self.layers = [nn.Conv2d(width, width, 3, padding=1) for _ in range(3)]
+        self.layers = [nn.Conv2d(width, width, 3, padding=1) for _ in range(depth)]
         self.output = nn.Linear(width, channels, bias=False)
 
     def analyze(self, x):
@@ -145,10 +156,10 @@ def fit(args):
     w[2:4, 2:5] += 0.9
     w[2:4, 7:10] += 0.9
     weight = mx.array((w / w.mean())[None, :, :, None])
-    model = Relight(CHANNELS[args.codec])
+    model = Relight.from_metadata(CHANNELS[args.codec], {"architecture": args.architecture})
     step_grad = nn.value_and_grad(model, objective)
-    opt = optim.AdamW(learning_rate=optim.cosine_decay(0.001, args.steps, end=0.00007),
-                      weight_decay=0.002)
+    schedule = optim.cosine_decay(args.learning_rate, args.steps, end=0.07 * args.learning_rate)
+    opt = optim.AdamW(learning_rate=schedule, weight_decay=0.002)
     out = args.root / "runs" / args.codec
     out.mkdir(parents=True, exist_ok=True)
     best = float("inf")
@@ -175,8 +186,10 @@ def fit(args):
                 best = score
                 model.save_weights(str(out / "net.safetensors"))
                 np.savez(out / "stats.npz", mean=mu, std=std, population=train.mean(axis=0))
-                record = dict(codec=args.codec, step=step, val_rrmse=score, source_angle_mae=angle_error,
+                record = dict(codec=args.codec, architecture=args.architecture, step=step,
+                              val_rrmse=score, source_angle_mae=angle_error,
                               seed=args.seed, steps=args.steps, batch=args.batch, angles=angles,
+                              learning_rate=args.learning_rate,
                               train=sorted(SPLITS["train"]), val=sorted(SPLITS["val"]),
                               digests=seen, hashes=hashes(out))
                 (out / "selection.json").write_text(json.dumps(record, indent=2) + "\n")
@@ -191,10 +204,14 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("root", type=Path)
     p.add_argument("codec", choices=CHANNELS)
+    p.add_argument("--architecture", choices=("base", "wide"), default="base")
+    p.add_argument("--learning-rate", type=float, default=0.001)
     p.add_argument("--steps", type=int, default=1800)
     p.add_argument("--batch", type=int, default=24)
     p.add_argument("--seed", type=int, default=8461)
     args = p.parse_args()
+    if not 0 < args.learning_rate < float("inf"):
+        p.error("Expected finite positive learning rate")
     if args.steps < 1 or args.batch < 3:
         p.error("Need positive steps and a batch of at least three")
     fit(args)

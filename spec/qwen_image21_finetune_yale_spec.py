@@ -7,7 +7,7 @@ import mlx.core as mx
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from qwen_image21_finetune_yale import image_loss, pairing, preflight, TARGETS
+from qwen_image21_finetune_yale import fit, image_loss, pairing, preflight, spatial_loss, TARGETS
 
 
 class FeedbackSpec(unittest.TestCase):
@@ -37,6 +37,25 @@ class FeedbackSpec(unittest.TestCase):
             self.assertGreater(cost(bad), 1e-4)
         alpha = np.ones_like(target)
         self.assertGreater(cost(np.concatenate([rgb, alpha * 0.8], axis=3)), 0.02)
+
+    def test_spatial_loss_rejects_missing_and_moved_signals(self):
+        flat = np.full((1, 192, 192, 1), 0.5, np.float32)
+        for ys, xs, value in [(slice(44, 47), slice(54, 57), 0.95),
+                              (slice(81, 111), slice(78, 90), 0.1)]:
+            target = flat.copy()
+            target[:, ys, xs] = value
+            def cost(data):
+                return spatial_loss(mx.array(data), mx.array(target)).item()
+            self.assertAlmostEqual(cost(target), 0, places=5)
+            self.assertGreater(cost(flat), 1e-4)
+            self.assertGreater(cost(np.roll(target, 12, axis=2)), cost(np.roll(target, 2, axis=2)))
+            grad = mx.grad(lambda x: spatial_loss(x, mx.array(target)))(mx.array(flat))
+            self.assertTrue(np.isfinite(np.asarray(grad)).all())
+            self.assertLess(cost(flat - 1e-3 * np.asarray(grad)), cost(flat))
+
+    def test_spatial_training_requires_decoder(self):
+        with self.assertRaisesRegex(ValueError, "requires decoder weights"):
+            fit(Path("."), Path("."), "qwen", None, spatial=True)
 
     def test_highlight_gradient_survives_saturation(self):
         target = mx.full((1, 192, 192, 1), 0.3)
