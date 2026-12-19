@@ -124,3 +124,106 @@ delta is resized back and tapered at the border. This single portrait has
 no measured new-light target. Both networks retained the original nose
 shadow at the requested opposite light. Neither is suitable as a default
 color relighter. Review the actual decoded controls alongside the scores.
+
+## Frozen-decoder feedback
+
+Use the same trained parents and real target frames. We keep the latent
+objective and backpropagate a second error through the actual frozen decoder
+to the latent prediction. Only the small lighting head enters the optimizer.
+Both training decoders use FP32 MLX operations and the local VAE checkpoints.
+The inference path is unchanged. Final images and scores use the native
+Crystal and Metal decoders. No output image is corrected in RGB.
+
+The additional term compares unclipped RGB to the real grayscale target
+with a smooth absolute cost. It also compares local nose contrast and slopes
+at one and five pixels, eye luminance and highlight-weighted high-frequency
+responses. Qwen includes an opacity penalty. This is paired reconstruction
+of the same person under known target light. There is no separate face
+recognition model. All region coordinates are fixed for the Yale framing.
+
+The experiment uses two matched continuations of each parent. Each has
+420 AdamW updates, two transfers per batch and a cosine learning rate from
+5e-5 to 8e-6. Seed 4081 controls pair order, source sampling and noise.
+All 840 training photographs serve once each as targets. For the six paired
+directions the source is the opposite side, otherwise another direction is
+sampled from the same person's photos. The control omits decoder feedback.
+The two arms use the same last step without selecting on evaluation results.
+These are repeat evaluations on the same six test identities as before.
+
+### Running both arms
+
+First reproduce the preceding experiment. Use a new absolute directory FT
+outside the parent run. The fine-tuning script uses OpenCV to read lossless
+PNG files, in addition to the previous MLX requirements. For each codec
+prepare an unedited native reconstruction of the same frontal training
+frame for the preflight check. The input latent gradient must be finite,
+move the true training objective downhill and agree with a centered finite
+difference. A detached decoder or a mismatched reference must fail.
+
+```bash
+set -eu
+for dest in "$FT" "$FT/control-arm"; do
+  mkdir -p "$dest"
+  ln -s "$ROOT/input" "$dest/input"
+  ln -s "$ROOT/z" "$dest/z"
+done
+for m in qwen ideogram; do
+  if [ "$m" = qwen ]; then weights="$QWEN"; else weights="$IDEOGRAM"; fi
+  "$ROOT/codec" decode "$m" "$weights" 192 "$ROOT/control/$m" \
+    "$ROOT/z/$m/yaleB01_P00Ap000Ep00.f32"
+  python3 scripts/qwen_image21_finetune_yale.py "$ROOT" "$FT/control-arm" "$m"
+  python3 scripts/qwen_image21_finetune_yale.py "$ROOT" "$FT" "$m" --weights "$weights"
+  for dest in "$FT/control-arm" "$FT"; do
+    out="$dest/runs/$m"
+    python3 scripts/qwen_image21_apply_yale_relight.py "$dest" "$m" \
+      --sweater "$ROOT/control/$m/person.f32"
+    "$ROOT/codec" decode "$m" "$weights" 512 "$out/girl" "$out"/girl-z/*.f32
+    "$ROOT/codec" decode "$m" "$weights" 192 "$out/test" "$out"/test-z/*.f32
+    "$EVAL_PY" scripts/qwen_image21_evaluate_yale_relight.py "$out/manifest.json" "$out/scores.json"
+    "$EVAL_PY" scripts/qwen_image21_score_yale_shape.py "$out/manifest.json" > "$out/shape-scores.json"
+  done
+done
+python3 spec/qwen_image21_finetune_yale_spec.py
+```
+
+For a Yale-only run omit the sweater argument and the 512px decode. Check
+that parent hashes and schedule digests match between arms, and that the
+two output head hashes differ. In the measured run we reused unchanged
+native control PNGs after checking the corresponding latent files byte for
+byte. We decoded all new predictions. Check the validation result and
+gradient probe in each selection.json, the frozen predictions in test.json
+and the per-pair diagnostics in shape-scores.json. Repeat the decoder and
+gradient checks after changes to weights, packing, precision or backend.
+
+### Results of one matched pass on M2 Max
+
+The columns show the parent, another 420 latent-only updates, then 420
+updates including decoder feedback. Errors use real target photographs.
+
+| Metric | Qwen Image 2.1 | Ideogram 4.6 Dev |
+| --- | ---: | ---: |
+| Relative latent RMSE | .5468 / .5483 / .5528 | .7960 / .7950 / .7994 |
+| Face MAE | .06734 / .06819 / .06673 | .06830 / .07029 / .06592 |
+| Nose shape MAE | .05600 / .05692 / .05130 | .05530 / .05605 / .05125 |
+| Nose edge MAE | .01934 / .01956 / .01724 | .01771 / .01800 / .01584 |
+| Strongest peak hits out of 47 | 17 / 14 / 18 | 19 / 18 / 20 |
+| Any peak hits out of 47 | 25 / 24 / 24 | 24 / 25 / 23 |
+
+Nose shape error fell relative to the parent on 35/36 and 30/36 transfers,
+respectively, and on average for all six people for each codec. Edge MAE
+fell in all 36 transfers for both codecs. A post-hoc smoothing control
+exposed a weakness of edge MAE. For each codec we blurred parent luminance
+with one Gaussian radius chosen to match the mean absolute nose gradient
+of the new predictions across the set. The target was excluded from radius
+selection. Apply the filter before cropping and plane removal, then use
+the same horizontal and vertical first differences as the edge metric.
+At sigma .792 and .840 px, the smoothed parents scored .01680 and .01562
+on edge MAE, beating the new heads. Shape error remained lower for the
+new heads by 5.5% and 4.8%. This comparison is for evaluation only.
+
+The actual target latents reproduced 47 and 45 of 47 strongest eye peaks.
+Predicted latents gained only one hit per codec relative to the parent.
+The sweater portrait retained its original nose shadow with both heads.
+These results support a modest shape improvement on aligned grayscale
+faces. They do not establish natural shadow placement or realistic eye
+reflections on other portraits. Keep both checkpoints experimental.
