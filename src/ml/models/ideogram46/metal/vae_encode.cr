@@ -49,6 +49,21 @@ require "./vae_decode"
           raise ArgumentError.new("Native Ideogram reference crop must be 512×512 RGBA8")
         end
 
+        reference = Latent.pack_reference(encode_moments(rgba, width, height))
+        raise "Ideogram VAE returned non-finite reference latents" unless reference.all?(&.finite?)
+        reference
+      end
+
+      # Image reconstruction uses decoder packing, not the 512px reference layout.
+      def encode_for_decode(rgba : Bytes, width : Int32, height : Int32) : Array(Float32)
+        gh, gw = Geometry.grid_for_size(width, height)
+        raise ArgumentError.new("Expected RGBA8 pixels") unless rgba.size == width * height * 4
+        values = Latent.pack_decoder(encode_moments(rgba, width, height), gh, gw)
+        raise "Ideogram VAE returned non-finite latents" unless values.all?(&.finite?)
+        values
+      end
+
+      private def encode_moments(rgba : Bytes, width : Int32, height : Int32) : Array(Float32)
         rgb = Array(Float32).new(width * height * OUTPUT_CHANNELS) do |index|
           pixel, channel = index.divmod(OUTPUT_CHANNELS)
           Latent.bf16(rgba[pixel * 4 + channel].to_f32 / 127.5_f32 - 1.0_f32)
@@ -70,9 +85,7 @@ require "./vae_decode"
         Kernels.silu(activation)
         activation = @conv_out.forward(activation, rows_per_command: ROWS_PER_COMMAND)
         moments = @quant.forward(activation).to_cpu!
-        reference = Latent.pack_reference(moments.cpu_data.not_nil!)
-        raise "Ideogram VAE returned non-finite reference latents" unless reference.all?(&.finite?)
-        reference
+        moments.cpu_data.not_nil!
       end
     end
   end

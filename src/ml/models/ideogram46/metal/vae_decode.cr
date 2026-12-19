@@ -169,6 +169,21 @@ module ML::Ideogram46::Metal::VaeDecode
       end
     end
 
+    # Produce the 2x2 decoder lattice directly from an NHWC encoder posterior.
+    def pack_decoder(moments : Array(Float32), grid_height : Int32, grid_width : Int32) : Array(Float32)
+      Geometry.validate_grid!(grid_height, grid_width)
+      size = grid_height * grid_width * LATENT_FEATURES
+      raise ArgumentError.new("Unexpected encoder moments") unless moments.size == size * 2
+      Array(Float32).new(size) do |index|
+        token, slot = index.divmod(LATENT_FEATURES)
+        patch, channel = slot.divmod(LATENT_CHANNELS)
+        y = (token // grid_width) * PATCH_SIZE + patch // PATCH_SIZE
+        x = (token % grid_width) * PATCH_SIZE + patch % PATCH_SIZE
+        mean = moments[(y * grid_width * PATCH_SIZE + x) * LATENT_CHANNELS * 2 + channel]
+        (mean - LATENT_SHIFT[slot]) / LATENT_SCALE[slot]
+      end
+    end
+
     # Undo the official patch-major token packing and per-feature latent norm.
     # Output is NHWC to match the repository's Metal convolution kernels.
     def unpack(values : Array(Float32), grid_height : Int32 = TOKEN_GRID, grid_width : Int32 = TOKEN_GRID) : Array(Float32)
