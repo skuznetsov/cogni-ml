@@ -396,6 +396,82 @@ Open `comparison.html` and select an angle and view. Click a detail to
 center all crops at that position. See `score.json` for counts and
 `assessment.json` for per-pose diagnostics and candidate locations.
 
+### Learned local bend residuals
+
+This offline experiment asks whether a small model can repair the sleeve and
+the old hand after the [same final-tap warp](#sleeve-bend-depth). The moved
+hand is explicitly protected. The warp carries it as part of the forearm
+and has no wrist joint. A successful palm tracking test says nothing about
+wrist anatomy. Studio is unchanged.
+
+Run from the repository root with the Metal bridge, weights and environment
+above, plus CPU PyTorch, NumPy, SciPy, Pillow and safetensors. Use the same
+CONNECTIVITY cache, the preceding bend-depth output as BEND and a fresh OUT.
+
+```sh
+PYTHONPATH=scripts python3 -m unittest discover -s spec -p 'qwen_image21_scene_bend*_spec.py'
+PYTHON=python3 bash benchmarks/image_studio/scene_bend_residual.sh "$CONNECTIVITY" "$BEND" "$OUT"
+```
+
+The [trainer](../scripts/qwen_image21_scene_bend_residual.py) fits four
+2,426-parameter models, one per codec and test video, with AdamW for 850
+updates. All 20 evaluation views are excluded from every fit. Test video
+21 uses 30 train and 6 validation views from 22. Test video 22 uses 25
+and 5 from 21. These are views of the same rigid toy. The 45°, 90° and
+120° test bends are absent from the training angle list. We inspected
+the poses while refining the support around the thumb, so these results
+are exploratory.
+
+* The crease head learns a synthetic compressed strip at other angles.
+  It controls shading along a sleeve feature direction estimated from the
+  training views. Simulated shading RMS fell from 8.22–9.19 to 0.81–0.98.
+  There is no observed fabric deformation in these videos.
+* The fill head learns a gate from artificial holes in visible background
+  patches, where clean targets are known. Validation feature and brightness
+  loss ranged from 28.71–55.91 without repair, 9.48–31.46 with the donor
+  alone and 2.95–8.40 with the gate. Behind the real palm the background
+  is unknown. The donor control uses the same extended support and fade,
+  a fully open gate and no crease head.
+
+The [native replay](../examples/qwen_image21_scene_bend_residual.cr)
+first reproduces each prior final-tap PNG byte for byte. It then adds
+sparse vectors to the warped 192 × 192 post-SiLU features (144 channels
+for Qwen, 128 for Ideogram) and runs the frozen 3 × 3 output projection
+on Metal. There is no denoising or RGB blending. The
+[scorer](../scripts/qwen_image21_scene_bend_residual_score.py) checks
+the zero-angle PNG, shoulder and torso disks, destination palm, and
+locality relative to the uncorrected warp. Changed rows must be within
+17 px of the elbow or 30 px of the old palm. Output changes may extend
+one pixel past the rows. Qwen alpha can change inside this support.
+
+| 19 primary views × 3 angles | Qwen | Ideogram |
+| --- | ---: | ---: |
+| New faint line at 45° / 90° / 120° (each of 19) | 15 / 14 / 12 | 17 / 16 / 12 |
+| New strict line / 57 | 0 | 0 |
+| Palm tracked / 57 | 56 | 57 |
+| Both anchor disks exact / 57 | 57 | 57 |
+| Poses with a dark cluster, warp / donor / learned | 33 / 19 / 19 | 30 / 19 / 19 |
+| Old tip pixels retaining ≥65% contrast, warp / donor / learned | 189 / 128 / 58 | 201 / 123 / 59 |
+
+Open `comparison.html` and toggle the donor control. See `score.json` and
+`assessment.json` for the split and per-pose measurements. Two full runs
+on M2 Max matched across all 320 rendered PNGs, 640 sparse data files and
+all arrays of the four checkpoints. Repeat after changing the data, pose
+maps, tap, projection, support, training recipe or diagnostics.
+
+**Limits.** No donor-only pose triggered a new line. The learned shading
+often looks striped. Median fine-detail correlation with the warped sleeve
+was 0.368 and 0.336 on eligible poses. Physically plausible folds remain
+unproven. The [dark-cluster test](../scripts/qwen_image21_scene_bend_ghost.py)
+counts at least four connected dark pixels in the vacated palm region.
+The wider support accounts for the drop in affected poses. The gate
+reduces total retained tip pixels but can leave a pale outline or damage
+texture. Inspect `ninja21_048` and `ninja21_058` at 90° for the desk and
+box respectively. On the separate cropped `ninja22_072` stress view the
+cluster test misses the old tip, with retained contrast 0.834 for Qwen
+and 0.174 for Ideogram at 120°. For both codecs the palm misses its
+target there. Neither test establishes recovery of the hidden surface.
+
 ### Transfer and occlusion results
 
 The control uses the old rectangular context on the **same** plate and

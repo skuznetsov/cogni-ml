@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scene bend · Residual study</title>
+<style>
+:root{color-scheme:dark;--bg:#10151d;--panel:#19222d;--line:#344454;--text:#e6edf4;--muted:#a4b3c3;--accent:#68d9d0;--amber:#ffc37b}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,sans-serif}main{max-width:1260px;margin:auto;padding:22px 26px}h1,h2,h3,p{margin:0}h1{font-size:clamp(28px,4vw,40px);letter-spacing:-.045em;line-height:1.15;margin:4px 0 8px}h2{font-size:20px}h3{font-size:14px}p,.muted{color:var(--muted)}.eyebrow{color:var(--accent);font-size:11px;font-weight:700;letter-spacing:.14em;text-transform:uppercase}header{border-bottom:1px solid var(--line);padding-bottom:15px}.toolbar,.group,.heading,.legend{display:flex;align-items:center;gap:9px;flex-wrap:wrap}.toolbar{padding:14px 0;gap:14px}.group{gap:5px}.spacer{flex:1}button,select,input{font:inherit}button,select{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:7px;padding:6px 10px}button{cursor:pointer}button:hover,select:hover{border-color:var(--accent)}button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}button:disabled{opacity:.4;cursor:default}button[aria-pressed=true]{border-color:var(--accent);color:var(--accent);background:#203c3e}input{accent-color:var(--accent)}.note{border-left:3px solid var(--amber);background:#25242a;color:var(--muted);border-radius:4px;padding:8px 12px;margin-bottom:14px;font-size:13px}.legend{font-size:12px;color:var(--muted);margin-bottom:10px}.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:4px}.model{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:14px}.heading{justify-content:space-between;margin-bottom:10px}.heading span,.caption{color:var(--muted);font-size:12px}.stages{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}.stage{min-width:0}.stage h3{margin-bottom:5px}.stage h3 small{color:var(--muted);font-weight:400}.picture,.crop{position:relative;aspect-ratio:1;background:#0b1118;border:1px solid var(--line);border-radius:6px;overflow:hidden}.picture img,.picture svg,.crop svg{position:absolute;inset:0;width:100%;height:100%}.picture svg,.crop svg{pointer-events:none}.crop img{position:absolute;max-width:none}.details{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-top:7px}.details figure{margin:0;min-width:0}.details figcaption{font-size:11px;color:var(--muted);margin:0 0 4px}.stats{margin-top:8px;border-top:1px solid var(--line);padding-top:6px;font-size:12px;font-variant-numeric:tabular-nums}.stat{display:flex;justify-content:space-between;gap:6px}.stat span{color:var(--muted)}.accent{color:var(--accent)}[hidden]{display:none!important}
+@media(max-width:720px){main{padding:12px}.model{padding:9px}.stages{grid-template-columns:1fr}.stage{display:grid;grid-template-columns:1fr 1fr;gap:6px;align-items:start}.stage h3,.stage .stats{grid-column:1/-1}.details{margin-top:0;grid-template-columns:1fr;gap:5px}.spacer{display:none}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div class="eyebrow">Offline experiment · Scene response</div>
+<h1>Scene bend residual study</h1>
+<p>Compare the rest image, geometric VAE transport, and learned correction. Matched detail crops show the elbow and the vacated hand location together.</p>
+</header>
+<div class="toolbar">
+<div class="group"><label for="view">View</label><button id="prev" aria-label="Previous view">←</button><select id="view"></select><button id="next" aria-label="Next view">→</button></div>
+<div class="group" id="presets"></div>
+<div class="group"><span class="muted">Bend</span><div class="group" id="angles"></div></div>
+<div class="spacer"></div>
+<label class="group"><input type="checkbox" id="donor"> Show donor instead of rest</label>
+<label class="group"><input type="checkbox" id="geometry"> Geometry</label>
+<label class="group">Crop <select id="size"><option value="24">24 px</option><option value="48" selected>48 px</option><option value="96">96 px</option></select></label>
+</div>
+<div class="legend" id="legend" hidden><span><i class="dot" style="background:#fbbf24"></i>Elbow</span><span><i class="dot" style="background:#67e8f9"></i>Rest palm</span><span><i class="dot" style="background:#fb7185"></i>Target palm</span><span><i class="dot" style="background:#c4b5fd"></i>Shoulder</span><span><i class="dot" style="background:#86efac"></i>Body</span></div>
+<div class="note">The rigid toy provides no real crease targets. The network learned synthetic shading. Thin lines can be stripes. Dark fragments can include the box. Look for pale outlines on the desk too. <span id="stress" hidden>In view 072 the hand target conflicts with the shoulder at 120°.</span></div>
+<div id="models"></div>
+<p class="caption">Crops share coordinates and size across all stages and models. Arrow keys move between views when no control is focused. The address bar preserves the current selection.</p>
+</main>
+<script>
+const report = /*REPORT*/null;
+const $=id=>document.getElementById(id);
+const models=['qwen','ideogram'],angles=['45','90','120'];
+const names={qwen:'Qwen Image 2.1',ideogram:'Ideogram 4.6 Dev'};
+const ids=report?.ids||[];
+let view=ids[0],angle='90';
+const ns='http://www.w3.org/2000/svg';
+function el(tag,cls,txt){const n=document.createElement(tag);if(cls)n.className=cls;if(txt!==undefined)n.textContent=txt;return n}
+function valid(p){return Array.isArray(p)&&p.length>=2&&p.slice(0,2).every(Number.isFinite)}
+function rig(){return report?.rigs?.[view]||{}}
+function overlay(box){
+ const svg=document.createElementNS(ns,'svg');svg.setAttribute('viewBox',box);
+ if(!$('geometry').checked)return svg;
+ const r=rig(),points=[[r.elbow,'#fbbf24'],[r.palm,'#67e8f9'],[r.targets?.[angle],'#fb7185'],[r.shoulder,'#c4b5fd'],[r.body,'#86efac']];
+ for(const [p,color] of points)if(valid(p)){
+  const c=document.createElementNS(ns,'circle');
+  for(const [k,v] of Object.entries({cx:p[0]+0.5,cy:p[1]+0.5,r:2.7,fill:color,stroke:'#10151d','stroke-width':1}))c.setAttribute(k,v);
+  svg.append(c);
+ }
+ return svg;
+}
+function path(model,stage){
+ const id=encodeURIComponent(view);
+ if(stage==='rest')return 'baseline/'+model+'/direct/'+id+'.png';
+ if(stage==='baseline')return 'baseline/'+model+'/final/'+id+'-'+angle+'.png';
+ return stage+'/'+model+'/'+id+'-'+angle+'.png';
+}
+function image(src,alt){const n=el('img');n.src=src;n.alt=alt;return n}
+function picture(src,alt){const n=el('div','picture');n.append(image(src,alt),overlay('0 0 192 192'));return n}
+function crop(src,alt,point){
+ const size=Number($('size').value),p=valid(point)?point:[96,96];
+ const x=Math.max(0,Math.min(192-size,p[0]-size/2)),y=Math.max(0,Math.min(192-size,p[1]-size/2));
+ const n=el('div','crop'),img=image(src,alt);
+ Object.assign(img.style,{width:192/size*100+'%',height:192/size*100+'%',left:-x/size*100+'%',top:-y/size*100+'%'});
+ n.append(img,overlay([x,y,size,size].join(' ')));return n;
+}
+function stat(root,key,value,cls=''){const line=el('div','stat');line.append(el('span','',key),el('b',cls,String(value)));root.append(line)}
+function render(){
+ const root=$('models');root.replaceChildren();
+ if(!view){root.append(el('p','','No report data embedded.'));return}
+ for(const model of models){
+  const card=el('section','model'),head=el('div','heading');
+  head.append(el('h2','',names[model]),el('span','',view+' · '+angle+'°'));card.append(head);
+  const grid=el('div','stages');
+  const first=$('donor').checked?['donor','Donor only','no network']:['rest','Rest','direct'];
+  for(const [stage,title,sub] of [first,['baseline','Geometric transport','VAE'],['corrected','Learned correction','residual']]){
+   const cell=el('article','stage'),h=el('h3','',title+' · ');h.append(el('small','',sub));cell.append(h);
+   const src=path(model,stage),alt=names[model]+' '+stage+' '+view;
+   cell.append(picture(src,alt));
+   const details=el('div','details'),r=rig();
+   for(const [label,point] of [['Elbow',r.elbow],['Vacated hand',r.palm]]){
+    const fig=el('figure');fig.append(el('figcaption','',label),crop(src,alt+' · '+label,point));details.append(fig);
+   }
+   cell.append(details);
+   const stats=el('div','stats'),result=report?.results?.[view]?.[model]?.[angle]?.[stage];
+   if(stage==='rest')stat(stats,'Reference','Direct decode','accent');
+   else if(result){
+    stat(stats,'Palm tracker',result.tracked?'Pass':'No pass');
+    stat(stats,'Shoulder Δ px',result.shoulder??'—');stat(stats,'Body Δ px',result.body??'—');
+    stat(stats,'New lines · faint / strict',result.folds+' / '+result.strict.length);
+    stat(stats,'Tip contrast retained',result.ghost==null?'—':Number(result.ghost).toFixed(3));
+    stat(stats,'Largest dark fragment · px',result.traces.wide_largest);
+   }else stat(stats,'Metrics','Unavailable');
+   cell.append(stats);grid.append(cell);
+  }
+  card.append(grid);root.append(card);
+ }
+}
+function writeHash(){
+ const p=new URLSearchParams();if(view)p.set('view',view);p.set('angle',angle);
+ if($('donor').checked)p.set('donor','1');if($('geometry').checked)p.set('geometry','1');if($('size').value!=='48')p.set('size',$('size').value);
+ location.replace('#'+p.toString());
+}
+function refresh(write=true){
+ $('stress').hidden=view!=='ninja22_072';
+ $('view').value=view||'';const i=ids.indexOf(view);
+ $('prev').disabled=i<=0;$('next').disabled=i<0||i>=ids.length-1;
+ for(const b of $('angles').children)b.setAttribute('aria-pressed',String(b.dataset.angle===angle));
+ $('legend').hidden=!$('geometry').checked;render();if(write)writeHash();
+}
+function select(i){if(i<0||i>=ids.length)return;view=ids[i];refresh()}
+for(const id of ids){const o=el('option','',id);o.value=id;$('view').append(o)}
+for(const a of angles){const b=el('button','',a+'°');b.dataset.angle=a;b.onclick=()=>{angle=a;refresh()};$('angles').append(b)}
+for(const id of ['ninja21_048','ninja22_058','ninja22_072'])if(ids.includes(id)){
+ const b=el('button','',id);b.onclick=()=>select(ids.indexOf(id));$('presets').append(b);
+}
+$('view').onchange=()=>select(ids.indexOf($('view').value));
+$('prev').onclick=()=>select(ids.indexOf(view)-1);$('next').onclick=()=>select(ids.indexOf(view)+1);
+for(const id of ['geometry','size','donor'])$(id).onchange=()=>refresh();
+function readHash(){
+ const p=new URLSearchParams(location.hash.slice(1));
+ view=ids.includes(p.get('view'))?p.get('view'):(ids.includes('ninja21_048')?'ninja21_048':ids[0]);
+ angle=angles.includes(p.get('angle'))?p.get('angle'):'90';
+ $('donor').checked=p.get('donor')==='1';
+ $('geometry').checked=p.get('geometry')==='1';$('size').value=['24','48','96'].includes(p.get('size'))?p.get('size'):'48';
+ refresh(false);
+}
+window.addEventListener('hashchange',readHash);
+document.addEventListener('keydown',e=>{
+ if(['INPUT','SELECT','BUTTON','TEXTAREA'].includes(document.activeElement?.tagName))return;
+ if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();select(ids.indexOf(view)+(e.key==='ArrowRight'?1:-1))}
+});
+readHash();
+</script>
+</body>
+</html>

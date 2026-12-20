@@ -6,6 +6,17 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab local bend residuals, 2026-12-20]
+
+[Training, native replay, controls and limits](docs/latent_scene_memory.md#learned-local-bend-residuals).
+The protected palm moves with the forearm. The residual cannot articulate
+the wrist. On 57 primary poses per VAE, faint new lines appeared on 41
+Qwen and 45 Ideogram poses, strict lines on zero. The wider donor alone
+reduced dark-cluster counts to 19 poses each. Learned gating improved the
+narrow tip measure but left visible artifacts. Both anchor disks stayed
+exact. Keep offline. Recheck after changing pose maps, training data,
+support, feature taps or measures, including the cropped 072 failure.
+
 ### [Scene Lab sleeve bend depth, 2026-12-20]
 
 [Native replay, geometry control and limitations](docs/latent_scene_memory.md#sleeve-bend-depth).
