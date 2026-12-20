@@ -6,6 +6,17 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab wrist denoising and directional FFN probe, 2026-12-20]
+
+[Native experiment, cache boundaries and counterexamples](docs/latent_scene_memory.md#local-wrist-denoising-and-ffn-interventions).
+On one Qwen toy view the warm compact 64-token target reduced median
+one-step denoise plus decode to 0.80 s from 1.79 s. Small noise preserved
+the wrist kink. A local student lost to the unchanged-latent control.
+Swapping four first-step FFN residuals between opposing commands moved
+four-step latents 37–42% along their contrast. Even hold redrew fingers,
+the angle check rejected all three directives and sign inversion failed.
+Keep offline. Retest on unseen motions before reusing these layer choices.
+
 ### [Scene Lab local bend residuals, 2026-12-20]
 
 [Training, native replay, controls and limits](docs/latent_scene_memory.md#learned-local-bend-residuals).

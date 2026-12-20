@@ -472,6 +472,114 @@ cluster test misses the old tip, with retained contrast 0.834 for Qwen
 and 0.174 for Ideogram at 120°. For both codecs the palm misses its
 target there. Neither test establishes recovery of the hidden surface.
 
+### Local wrist denoising and FFN interventions
+
+This Qwen Image 2.1 Q4 experiment runs offline on M2 Max. Start from the
+[previous bend residual](#learned-local-bend-residuals) output. Set
+`QWEN_IMAGE21_BIN_DIR` for the native edit preparer, `QWEN_IMAGE21_MODEL_DIR`
+for the frozen decoder and `QWEN_IMAGE21_GGUF` for the transformer. Build
+`build/bridge.o` first. The Python interpreter needs NumPy, Pillow and OpenCV.
+
+```sh
+PYTHON=python3 benchmarks/image_studio/scene_wrist.sh "$BEND_RESIDUAL" "$NEW_RUN"
+python3 scripts/qwen_image21_scene_wrist_score.py "$NEW_RUN" --complete
+python3 scripts/qwen_image21_scene_wrist_trace.py "$NEW_RUN"
+```
+
+The [fixture](../examples/qwen_image21_scene_wrist_inputs.cr) resamples
+84 × 84 pixels from the previous Qwen PNGs of ninja21_048 to 256 × 256.
+Its three ellipses are calibrated to this view at 45°, 90° and 120°.
+This is a new VAE encode of an existing feature warp. The original detail
+is limited by the 192 px toy crop. Seed 1729, one reference and the same
+repair prompt across angles. The [solver](../benchmarks/image_studio/scene_wrist_flow.cr)
+starts at (1 − σ)z + σε and takes 1–4 equal Euler steps to zero for each
+of σ = 0.25 and 0.55. This short linear schedule is experimental.
+
+The [native driver](../examples/qwen_image21_scene_wrist.cr) compares
+unrestricted updates, restoring the forward-noised source after each step
+outside the 30–32 touched cells, and performing this restoration within a
+centered 8 × 8 target. The compact target keeps all 256 reference tokens
+and the same centered RoPE coordinates. Dropping outer target keys changes
+bidirectional attention. Separate prefix caches isolate poses and layouts.
+The main timing is the median across six pose/strength pairs per cell,
+including host Euler work. The sum includes VAE decode and RGBA conversion.
+It excludes input preparation, cache creation, composition and file I/O.
+
+| Warm method | One step | One + decode | Four steps | Four + decode |
+| --- | ---: | ---: | ---: | ---: |
+| Free 256 | 1.396 s | 1.784 s | 5.786 s | 6.249 s |
+| Clamp 256 | 1.412 s | 1.790 s | 5.726 s | 6.107 s |
+| Clamp 64 | 0.427 s | 0.796 s | 1.694 s | 2.073 s |
+
+Fresh prepare processes took 13.62–44.70 s. The first dense step including
+prefix build took 13.60 s. Compact prefix build plus step took 1.81–2.10 s
+after the dense prime. Reusing these times for a changed image would be
+misleading. All 72 composites preserved source RGBA outside support and
+all 48 constrained latent outputs preserved untargeted FP32 bytes.
+Six cold/hit first steps matched exactly. Free and clamp first steps
+also agreed within support. At four steps, median raw outside RGB MAE
+against the decoded reference was 1.50, 0.15 and 0.27 respectively on
+a 0–255 scale. Exact presentation uses the separate pixel composite.
+
+The 19-run 90° probe includes a smaller centered 6 × 6 target and a
+full-noise stress test. Three consecutive runs per size at σ = 0.55 gave
+median warm denoise times of 2.43, 0.71 and 0.46 s at 256, 64 and 36
+tokens under profiling. Host speed varied. Inside MAE rose from 1.75 to
+3.14 and 5.07. Small σ mainly copied the kink. Full noise with the
+reference wrist tokens cleared left a gap or artificial cuff even after
+four steps. The vision encoder still saw the old wrist. Inspect
+`comparison.html` and `score.json` before treating speed as useful.
+
+The [student](../scripts/qwen_image21_scene_wrist_student.py) fits a ridge
+readout over local features plus 32 fixed tanh projections. Each fold
+holds out one angle, with the other two angles at both strengths used to
+learn the four-step clamp delta. Median CPU prediction including features
+and scatter took 0.193 ms over six cases, 31 timed repetitions each.
+Median masked latent RMSE was 0.120 for the student, 0.109 for no change
+and 0.056 for one full step. Student raw RGB MAE vs teacher was 2.20,
+against 1.75 from unchanged latents. This baseline has no requested motion
+input. One view and one noise realization cannot establish transfer.
+
+#### Direction contrast
+
+The [FFN tap](../benchmarks/image_studio/scene_wrist_trace.cr) is linked
+only into this benchmark. The separate direction experiment uses the
+45° source, full noise, all 256 editable tokens and raw decodes. The
+up 30°, down 30° and hold 00° conditions have identical 127-slot layouts,
+reference latents and noise. Capture gate and projected FFN values on the
+cached t = 1 pass. Rank the 32 layers by RMS of the difference in gated
+residuals across the two directional commands. Transplant four layers in
+either direction using the original fused add, keeping the receiver's
+attention state. Subsequent steps use the receiver normally. Capture
+replay and an all-layer self-transplant matched the original latents.
+Two runs reproduced all 23 shared files including the self-control PNG.
+
+| First-step intervention | First output projection | Four-step projection |
+| --- | ---: | ---: |
+| Up into down, layers 30, 29, 28, 15 | 47.4% | 42.3% |
+| Down into up, same layers | 42.0% | 36.9% |
+| Up into down, layers 0, 2, 1, 4 | −8.8% | −6.1% |
+| Down into up, same control | 8.2% | 9.7% |
+
+The [assessment](../scripts/qwen_image21_scene_wrist_trace.py) projects
+the final latent change onto donor minus receiver, divided by the squared
+norm of that difference. The four-step top patches moved the dark
+silhouette centroid 3.6 and 3.9 px toward the donor in a fixed distal
+hand box. The direction persisted at thresholds 70, 90 and 110. At 90,
+source / up / hold / down y was 99.3 / 108.2 / 116.9 / 123.5 px.
+Even hold redrew fingers. Polar edge matching rejected all three angle
+estimates. A sign-flipped delta about hold increased full latent L2 error
+by 51% and 31% vs hold alone. See `trace/result/comparison.html` and
+`trace/result/assessment.json`.
+
+This establishes sensitivity to the command on one example. Layer selection
+and testing used the same pair. The residual includes attention history
+and appearance changes. Keep Studio unchanged. Next test a pose-conditioned
+student on held-out views with known transforms, zero-motion identity,
+visible anchor checks and direct geometric supervision. Re-evaluate after
+changing the seed, pose, prompts, schedule, geometry, checkpoints, layer
+order, prefix route or measurements.
+
 ### Transfer and occlusion results
 
 The control uses the old rectangular context on the **same** plate and
