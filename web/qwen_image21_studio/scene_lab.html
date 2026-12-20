@@ -17,20 +17,32 @@
   <main class="layout">
     <section class="workspace" aria-labelledby="title">
       <div class="heading">
-        <div><p class="eyebrow">STUDIO / GEOMETRY</p><h1 id="title">Scene Lab</h1></div>
+        <div><p class="eyebrow">STUDIO / LATENTS</p><h1 id="title">Scene Lab</h1></div>
         <div class="history" role="group" aria-label="Scene history">
           <button id="undo" type="button" title="Undo (Ctrl or Command Z)" disabled>↶ <span>Undo</span></button>
           <button id="redo" type="button" title="Redo (Ctrl or Command Shift Z)" disabled>↷ <span>Redo</span></button>
         </div>
       </div>
       <div class="stage">
-        <div class="stage-head"><span><i></i> Procedural preview</span><span>512 × 512</span></div>
+        <div class="stage-head">
+          <div class="stage-source"><strong><i></i><span id="stage-mode">Procedural preview</span></strong><span id="stage-resolution">512 × 512</span></div>
+          <div class="inspection-controls" role="group" aria-label="Latent inspection">
+            <label for="preview-mode">View</label>
+            <select id="preview-mode">
+              <option value="geometry">Geometry</option>
+              <option value="qwen" disabled>Qwen</option>
+              <option value="ideogram" disabled>Ideogram</option>
+            </select>
+            <button id="inspect-latent" type="button" disabled>Decode preview</button>
+          </div>
+          <p id="native-status" role="status">Waiting for decoder availability.</p>
+        </div>
         <div class="canvas-wrap">
           <canvas id="scene-canvas" width="512" height="512" tabindex="0" aria-label="Scene preview. Drag the sphere to move it, or use arrow keys when focused."></canvas>
         </div>
         <div class="stage-foot"><span><b aria-hidden="true">✥</b> Drag the sphere to move it</span><span id="latency" role="status">Loading preview…</span></div>
       </div>
-      <p class="note">The preview is rendered from scene geometry. Bookmark the URL to save this pose. Undo history lasts until reload.</p>
+      <p class="note">Geometry updates as you edit. Bookmark the URL to save this pose. Undo history lasts until reload.</p>
     </section>
     <aside class="panel" aria-label="Scene controls">
       <div class="panel-head"><div><p class="eyebrow">SCENE SETTINGS</p><h2>Object &amp; light</h2></div><button id="reset" type="button">Reset</button></div>
@@ -63,7 +75,7 @@
       </section>
       <section class="group export">
         <h3>Experimental VAE export</h3>
-        <p>Download a raw float32 latent when a local projection is available. Export quality may differ from the preview.</p>
+        <p>Download a raw float32 latent when a local projection is available. Use Decode preview to inspect the same projection.</p>
         <div class="presets">
           <button id="export-qwen" type="button" disabled>↓ Qwen</button>
           <button id="export-ideogram" type="button" disabled>↓ Ideogram</button>

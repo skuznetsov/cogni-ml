@@ -10,7 +10,7 @@
 }
 * { box-sizing: border-box; }
 body { margin: 0; }
-button, input { font: inherit; }
+button, input, select { font: inherit; }
 button, a { -webkit-tap-highlight-color: transparent; }
 button { color: var(--ink); background: #fffef8; border: 1px solid #cdd0c4; border-radius: 9px; padding: .55rem .85rem; cursor: pointer; font-weight: 600; }
 button:hover:not(:disabled) { background: #e5eadc; border-color: #9eac95; }
@@ -39,14 +39,21 @@ h3 { font-size: 1rem; margin-bottom: 6px; letter-spacing: -.015em; }
 .history button { font-size: .83rem; }
 .stage { border: 1px solid #cfd2c5; border-radius: 18px; overflow: hidden; background: #e6e7dc; box-shadow: 0 8px 24px #30392b0b; }
 .stage-head, .stage-foot { background: #fbfaf3; padding: 12px 16px; font-size: .78rem; color: var(--muted); }
-.stage-head { border-bottom: 1px solid var(--line); }
-.stage-head span:first-child { color: var(--ink); font-weight: 600; }
+.stage-head { border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.stage-source { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; }
+.stage-source strong { color: var(--ink); font-weight: 600; }
 .stage-foot { border-top: 1px solid var(--line); flex-wrap: wrap; }
 .stage-foot b { color: var(--accent); font-size: 1.1rem; margin-right: 5px; }
 .canvas-wrap { display: grid; place-items: center; padding: clamp(10px, 2vw, 26px); background: radial-gradient(ellipse at center, #f1f0e6, #d9dccf); }
 canvas { width: min(100%, 690px); height: auto; aspect-ratio: 1; display: block; border-radius: 5px; background: #d4d7cb; box-shadow: 0 7px 18px #28352724; touch-action: none; cursor: crosshair; }
 canvas.dragging { cursor: grabbing; }
 .note { margin: 12px 2px; color: var(--muted); font-size: .84rem; line-height: 1.5; }
+.inspection-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.inspection-controls select { background: #fffef8; color: var(--ink); border: 1px solid #cdd0c4; border-radius: 9px; padding: .45rem .65rem; }
+.inspection-controls button { font-size: .82rem; }
+.inspection-controls button:enabled { color: #fffef8; background: var(--accent); }
+.inspection-controls button:hover:enabled { background: #354b30; }
+#native-status { flex-basis: 100%; line-height: 1.4; margin: 0; }
 .panel { background: #fbfaf3; border: 1px solid var(--line); border-radius: 18px; padding: 20px; box-shadow: 0 8px 24px #30392b08; }
 .panel-head { margin-bottom: 18px; }
 .panel-head button { font-size: .78rem; }

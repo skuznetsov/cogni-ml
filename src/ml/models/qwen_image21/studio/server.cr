@@ -11,6 +11,7 @@ require "./backend"
 require "./sam3_backend"
 require "./scene_graph"
 require "./scene_adapter"
+require "./scene_decode"
 
 module ML::QwenImage21::Studio
   class App
@@ -43,6 +44,7 @@ module ML::QwenImage21::Studio
       @preview_tokenizer = nil.as(ML::GGUF::Qwen35Tokenizer?)
       @sam3 = SAM3Backend.new
       FileUtils.mkdir_p(File.join(@store.root, "tmp"))
+      @scene_decode = SceneDecode.new(File.join(@store.root, "tmp"))
     end
 
     def close : Nil
@@ -71,6 +73,10 @@ module ML::QwenImage21::Studio
       error(context, 409, ex.message || "revision conflict")
     rescue ex : Store::BusyError
       error(context, 409, ex.message || "another image job is running")
+    rescue ex : SceneDecode::BusyError
+      error(context, 409, ex.message || "another scene decode is running")
+    rescue ex : SceneDecode::UnavailableError
+      error(context, 503, ex.message || "scene decoder is unavailable")
     rescue ex : Store::CapacityError
       error(context, 507, ex.message || "studio storage limit reached")
     rescue ex : NativeBackend::UnavailableError | SAM3Backend::UnavailableError
@@ -99,6 +105,8 @@ module ML::QwenImage21::Studio
         scene_render(context)
       elsif method == "POST" && (match = path.match(/\A\/api\/scene-lab\/latent\/(qwen|ideogram)\z/))
         scene_render(context, match[1])
+      elsif method == "POST" && (match = path.match(/\A\/api\/scene-lab\/decode\/(qwen|ideogram)\z/))
+        scene_render(context, match[1], decode: true)
       elsif method == "GET" && path == "/api/status"
         status = JSON.parse(@backend.status.to_json)
         status.as_h["active_job"] = JSON::Any.new(@store.status["active_job"].as_bool)
@@ -149,7 +157,7 @@ module ML::QwenImage21::Studio
     end
 
     # Stateless lab requests never acquire a document revision or a generation worker.
-    private def scene_render(context : HTTP::Server::Context, codec : String? = nil) : Nil
+    private def scene_render(context : HTTP::Server::Context, codec : String? = nil, decode : Bool = false) : Nil
       fields = json_body(context, 1024).as_h
       names = %w[x y z azimuth elevation]
       unless fields.size == names.size && names.all? { |name| fields.has_key?(name) }
@@ -164,6 +172,7 @@ module ML::QwenImage21::Studio
       start = Time.instant
       scene = SceneGraph.new(args[0], args[1], args[2], args[3], args[4])
       if codec
+        raise SceneDecode::UnavailableError.new("scene decoder is unavailable") if decode && !@scene_decode.available?(codec)
         adapter = @scene_adapters[codec]?
         return error(context, 503, "scene projection is unavailable") unless adapter
         values = adapter.predict(scene.features)
@@ -171,6 +180,7 @@ module ML::QwenImage21::Studio
         data = IO::Memory.new(values.size * 4)
         values.each { |v| data.write_bytes(v, IO::ByteFormat::LittleEndian) }
         bytes = data.to_slice
+        bytes = @scene_decode.decode(codec, bytes) if decode
       else
         rgba = scene.rgba(512)
         bytes = Bytes.new(rgba.to_unsafe, rgba.size)
@@ -178,7 +188,10 @@ module ML::QwenImage21::Studio
       response = context.response
       response.headers["X-Scene-Ms"] = (Time.instant - start).total_milliseconds.round(3).to_s
       response.headers["X-Scene-Codecs"] = @scene_adapters.keys.join(",")
-      response.content_type = "application/octet-stream"
+      if !codec
+        response.headers["X-Scene-Decoders"] = %w[qwen ideogram].select { |name| @scene_adapters.has_key?(name) && @scene_decode.available?(name) }.join(",")
+      end
+      response.content_type = decode ? "image/png" : "application/octet-stream"
       response.content_length = bytes.size
       response.write(bytes)
     end

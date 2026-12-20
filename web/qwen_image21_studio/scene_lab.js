@@ -18,6 +18,17 @@
     return Object.fromEntries(keys.map((k, i) => [k, values[i]]));
   }
 
+  // Every selection or edit invalidates outstanding decode results, including
+  // image decoding that finishes after the network request.
+  function createDecodeGuard() {
+    let generation = 0;
+    return {
+      invalidate() { generation++; },
+      start() { return ++generation; },
+      current(ticket) { return ticket === generation; }
+    };
+  }
+
   // One request at a time. Changes made while it runs replace the pending scene.
   function createPreviewQueue({request, paint, progress, fail, schedule}) {
     let revision = 0, active = false, scheduled = false, latest, gesture;
@@ -52,7 +63,7 @@
     }};
   }
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = {defaults, bounds, clamp, equal, createPreviewQueue, poseHash, readPose};
+    module.exports = {defaults, bounds, clamp, equal, createPreviewQueue, createDecodeGuard, poseHash, readPose};
   }
   if (typeof document === "undefined") return;
 
@@ -61,7 +72,93 @@
   const undo = el("undo"), redo = el("redo"), reset = el("reset");
   const history = [], future = [];
   let scene = readPose(location.hash), drag = null, rangeStart = null, available = new Set(), exporting = false;
+  let decoders = new Set(), geometryFrame = null, nativeVisible = false, decoding = false;
+  const decodeGuard = createDecodeGuard();
+  // At most one 192-square bitmap per codec, valid only until the next edit.
+  const decoded = new Map();
+  const previewMode = el("preview-mode"), inspect = el("inspect-latent");
+  const codecNames = {qwen: "Qwen", ideogram: "Ideogram"};
   const exportButtons = {qwen: el("export-qwen"), ideogram: el("export-ideogram")};
+  function updateInspection() {
+    for (const option of previewMode.options) {
+      if (option.value !== "geometry") option.disabled = !decoders.has(option.value);
+    }
+    inspect.textContent = decoding ? "Decoding…" : "Decode preview";
+    inspect.disabled = decoding || !decoders.has(previewMode.value) || decoded.has(previewMode.value);
+  }
+  function stageGeometry() {
+    if (nativeVisible && geometryFrame) ctx.putImageData(geometryFrame, 0, 0);
+    nativeVisible = false;
+    el("latency").hidden = false;
+    el("stage-mode").textContent = "Procedural preview";
+    el("stage-resolution").textContent = "512 × 512";
+    canvas.setAttribute("aria-label", "Scene preview. Drag the sphere to move it, or use arrow keys when focused.");
+  }
+  function showDecode(codec, bitmap, detail) {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    nativeVisible = true;
+    el("latency").hidden = true;
+    el("stage-mode").textContent = codecNames[codec] + " latent decode";
+    el("stage-resolution").textContent = "192 × 192 native";
+    canvas.setAttribute("aria-label", codecNames[codec] + " decoded latent preview, 192 by 192 pixels.");
+    el("native-status").textContent = codecNames[codec] + " · 192 × 192 · " + detail;
+  }
+  function resetInspection() {
+    decodeGuard.invalidate();
+    decoding = false;
+    previewMode.value = "geometry";
+    stageGeometry();
+    updateInspection();
+  }
+  function decoderStatus() {
+    el("native-status").textContent = decoders.size
+      ? "Select a decoder to inspect its 192 × 192 output. Editing returns to geometry."
+      : "No local latent decoders available.";
+  }
+  previewMode.addEventListener("change", () => {
+    decodeGuard.invalidate();
+    decoding = false;
+    stageGeometry();
+    updateInspection();
+    if (previewMode.value === "geometry") decoderStatus();
+    else if (decoded.has(previewMode.value)) showDecode(previewMode.value, decoded.get(previewMode.value), "Cached for this pose");
+    else el("native-status").textContent = codecNames[previewMode.value] + " selected. Decode to inspect this pose.";
+  });
+  inspect.addEventListener("click", async () => {
+    const codec = previewMode.value;
+    if (decoding || !decoders.has(codec) || decoded.has(codec)) return;
+    const ticket = decodeGuard.start();
+    const snapshot = {...scene};
+    decoding = true;
+    updateInspection();
+    el("native-status").textContent = "Decoding " + codecNames[codec] + "…";
+    let bitmap;
+    try {
+      const response = await fetch("/api/scene-lab/decode/" + codec, {
+        method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(snapshot)
+      });
+      if (!response.ok) {
+        await response.text();
+        throw new Error(response.status === 409 ? "Another preview is decoding. Retry shortly." : "Decode failed (" + response.status + ")");
+      }
+      bitmap = await createImageBitmap(await response.blob());
+      if (bitmap.width !== 192 || bitmap.height !== 192) throw new Error("Unexpected decoded image size");
+      if (!decodeGuard.current(ticket)) return;
+      const ms = response.headers.get("X-Scene-Ms");
+      showDecode(codec, bitmap, ms && Number.isFinite(Number(ms)) ? Math.round(Number(ms)) + " ms" : "Decoded");
+      decoded.set(codec, bitmap);
+      bitmap = null;
+    } catch (error) {
+      if (decodeGuard.current(ticket)) {
+        stageGeometry();
+        el("native-status").textContent = error.message || "Decode failed.";
+      }
+    } finally {
+      if (bitmap) bitmap.close();
+      if (decodeGuard.current(ticket)) { decoding = false; updateInspection(); }
+    }
+  });
   function updateExport() {
     for (const codec of Object.keys(exportButtons)) {
       exportButtons[codec].disabled = exporting || !available.has(codec);
@@ -77,6 +174,12 @@
     reset.disabled = equal(scene, defaults);
   }
   function changed() {
+    for (const bitmap of decoded.values()) bitmap.close();
+    decoded.clear();
+    resetInspection();
+    decoders.clear();
+    updateInspection();
+    el("native-status").textContent = "Waiting for decoder availability.";
     available.clear();
     updateExport();
     el("latency").textContent = "Updating…";
@@ -124,16 +227,22 @@
       if (pixels.length !== 512 * 512 * 4) throw new Error("Unexpected preview size");
       return {
         pixels, ms: response.headers.get("X-Scene-Ms"),
-        codecs: (response.headers.get("X-Scene-Codecs") || "").split(",").map(s => s.trim().toLowerCase())
+        codecs: (response.headers.get("X-Scene-Codecs") || "").split(",").map(s => s.trim().toLowerCase()),
+        decoders: (response.headers.get("X-Scene-Decoders") || "").split(",").map(s => s.trim().toLowerCase()).filter(s => s in codecNames)
       };
     },
     progress(result, owner) {
       if (owner === drag || owner === rangeStart) {
-        ctx.putImageData(new ImageData(result.pixels, 512, 512), 0, 0);
+        geometryFrame = new ImageData(result.pixels, 512, 512);
+        ctx.putImageData(geometryFrame, 0, 0);
       }
     },
     paint(result) {
-      ctx.putImageData(new ImageData(result.pixels, 512, 512), 0, 0);
+      geometryFrame = new ImageData(result.pixels, 512, 512);
+      ctx.putImageData(geometryFrame, 0, 0);
+      decoders = new Set(result.decoders);
+      updateInspection();
+      decoderStatus();
       available = new Set(result.codecs);
       updateExport();
       el("latency").textContent = result.ms && Number.isFinite(Number(result.ms))
@@ -144,6 +253,7 @@
     fail(error) {
       el("latency").textContent = error.message || "Preview failed";
       el("export-status").textContent = "Export unavailable until preview succeeds.";
+      el("native-status").textContent = "Decoder availability could not be checked.";
     }
   });
 
@@ -189,6 +299,7 @@
     if (drag || event.button !== 0) return;
     const p = point(event);
     if (Math.hypot(p.x - scene.x, p.y - scene.y) > 20) return;
+    if (nativeVisible || decoding) { resetInspection(); decoderStatus(); }
     finishRange();
     drag = {id: event.pointerId, before: {...scene}, dx: p.x - scene.x, dy: p.y - scene.y};
     canvas.setPointerCapture(event.pointerId);

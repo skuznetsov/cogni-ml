@@ -22,8 +22,8 @@ A drag edits XY. Sliders control XYZ and the light. The URL fragment
 Up to 100 undo operations live in the tab until reload. The editor rebuilds
 from absolute state on every request. The browser coalesces pending poses,
 shows intermediate frames only within their owning gesture and enables
-downloads only for a completed current pose. No document revision, user PNG,
-Metal worker or denoiser is needed by this route.
+downloads only for a completed current pose. Editing geometry needs no Metal
+worker. The lab never updates a Studio document or invokes a denoiser.
 
 The two output paths have distinct jobs.
 
@@ -41,8 +41,39 @@ The two output paths have distinct jobs.
   shadow visibility. The network learns to encode the result.
 * The export is a headerless little-endian float32 tensor for a 192² decode.
   Qwen Image 2.1 uses 12 × 12 × 64 and Ideogram 4.6 Dev uses 12 × 12 × 128.
-  The live canvas deliberately identifies its procedural source. Full VAE
-  decoding and evaluation run offline. Neither model's weights are changed.
+  The same projection and serialization feed both download and inspection.
+  Neither model's weights are changed.
+
+## Inspect a projected latent in Studio
+
+In the toolbar above the canvas, select Qwen or Ideogram and click **Decode
+preview**. The [native decoder](../src/ml/models/qwen_image21/studio/scene_decode.cr)
+runs once on the server for that request. Studio validates the 192 × 192 PNG
+and scales it for display. The geometric view remains available. The browser
+keeps one image per codec for the current pose, so switching back to an
+already decoded view requires no further request. Editing position or light,
+Undo and Redo release both images and return to geometry. Late results from
+another view or pose cannot replace the canvas. Undo restores the five pose
+values and recomputes the preview, with no reverse warp.
+
+A configured projection enables raw export. Inspection additionally requires
+an absolute path to the trusted codec executable and a local component
+directory for that model. The server accepts only a pose and a fixed codec
+name, creates a temporary directory per job and rejects overlapping decodes
+with 409. An unavailable decoder returns 503. Changing views does not kill
+an in-flight process. Model load time is included in the server timing.
+This is a fixed synthetic scene. Both projections can distort boundaries,
+highlights and texture. They do not encode an arbitrary imported photograph.
+
+On 2026-12-20, on the M2 Max, the default and Split shadow poses gave four
+PNG files byte-identical to separate native decodes of the corresponding
+downloaded tensors. The default-pose browser check exercised both cached
+views, discarded a deliberately late image after Redo and preserved geometry
+on a simulated 503. The first Qwen request took 13.63 s. With warm file
+caches one subsequent browser run measured 1.32 s Qwen and 0.48 s Ideogram,
+each still using a new process. Geometry measured 17.1 ms p95 over 24 slider
+edits to the next animation frame. These samples are not throughput bounds.
+Repeat after changing adapters, VAE weights, codec, browser or GPU settings.
 
 ## Evidence from the first run
 
@@ -127,6 +158,8 @@ for m in qwen ideogram; do
   python3 scripts/qwen_image21_scene_adapter.py train --root "$d" --codec "$m" --output "$LAB/models" --epochs 260
   python3 scripts/qwen_image21_scene_adapter.py predict --root "$d" --codec "$m" --weights "$LAB/models" --output "$d/mlx/$m" --split test
 done
+export COGNI_IMAGE_SCENE_CODEC="$LAB/codec"
+export COGNI_IMAGE_SCENE_QWEN_DIR="$QWEN" IDEOGRAM46_BF16_MODEL_DIR="$IDEOGRAM"
 COGNI_IMAGE_SCENE_ADAPTER_DIR="$LAB/models" "$LAB/studio" "$QWEN" "$GGUF" "$LAB/library" 18974
 ```
 
@@ -136,9 +169,12 @@ Metal settings. Missing adapters leave the procedural preview available.
 ```sh
 d="$LAB/data"
 node benchmarks/image_studio/scene_lab.cjs http://127.0.0.1:18974 "$LAB"
+node benchmarks/image_studio/scene_lab_decode.cjs http://127.0.0.1:18974 "$LAB"
 for m in qwen ideogram; do
   model="$QWEN"
   if [ "$m" = ideogram ]; then model="$IDEOGRAM"; fi
+  "$LAB/codec" decode "$m" "$model" 192 "$LAB/replay" "$LAB/export-$m.f32"
+  cmp "$LAB/replay/export-$m.png" "$LAB/native-$m.png"
   python3 scripts/qwen_image21_scene_verify.py "$d" "$m" --port 18974
   "$LAB/codec" decode "$m" "$model" 192 "$d/png/$m" "$d/z/$m"/test*.f32 "$d/native/$m"/*_pred.f32
   python3 scripts/qwen_image21_scene_score.py "$d" "$m" > "$LAB/score-$m.json"

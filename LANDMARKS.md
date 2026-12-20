@@ -6,6 +6,17 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab native VAE inspection, 2026-12-20]
+
+[Setup, behavior and checks](docs/latent_scene_graph.md#inspect-a-projected-latent-in-studio).
+Geometry stays interactive. Inspect either projected latent on demand.
+Two poses × two codecs matched direct native PNG replay byte for byte.
+The browser reused both current-pose images, invalidated them on an edit
+and discarded an old decode after Redo. The fixed 192² projections still
+distort contours, especially Qwen on these poses. No general photo import,
+learned geometry recovery or real-time full VAE claim. Recheck after a
+codec, adapter, camera or fixture change.
+
 ### [Tabletop reconstruction parked for editor work, 2026-12-20]
 
 [Withheld-detail protocol and resume point](docs/latent_restoration.md).

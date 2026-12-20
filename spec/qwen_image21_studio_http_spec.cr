@@ -239,6 +239,7 @@ describe ML::QwenImage21::Studio::App do
     response.status_code.should eq(200)
     response.headers["Content-Type"].should eq("application/octet-stream")
     response.headers["X-Scene-Ms"].to_f.should be >= 0
+    response.headers["X-Scene-Decoders"].should eq("")
     response.body.bytesize.should eq(512 * 512 * 4)
     expected = ML::QwenImage21::Studio::SceneGraph.new.rgba(512)
     response.body.to_slice.should eq(Bytes.new(expected.to_unsafe, expected.size))
@@ -253,6 +254,9 @@ describe ML::QwenImage21::Studio::App do
     foreign.status_code.should eq(403)
     server.request("POST", "/api/scene-lab/latent/other", pose.to_json).status_code.should eq(404)
     server.request("POST", "/api/scene-lab/latent/qwen", pose.to_json).status_code.should eq(503)
+    server.request("POST", "/api/scene-lab/decode/qwen", pose.to_json).status_code.should eq(503)
+    server.request("POST", "/api/scene-lab/decode/ideogram", "{}").status_code.should eq(400)
+    server.request("POST", "/api/scene-lab/decode/other", pose.to_json).status_code.should eq(404)
   ensure
     server.try(&.close)
   end

@@ -1,8 +1,17 @@
 "use strict";
 const assert = require("node:assert/strict");
-const {defaults, clamp, createPreviewQueue, poseHash, readPose} = require("./scene_lab.js");
+const {defaults, clamp, createPreviewQueue, createDecodeGuard, poseHash, readPose} = require("./scene_lab.js");
 
 async function main() {
+  const guard = createDecodeGuard();
+  const firstDecode = guard.start();
+  assert.equal(guard.current(firstDecode), true);
+  guard.invalidate(); // Edit, undo, redo, or return to geometry.
+  assert.equal(guard.current(firstDecode), false);
+  const secondDecode = guard.start();
+  const thirdDecode = guard.start();
+  assert.equal(guard.current(secondDecode), false, "superseded decode must not paint");
+  assert.equal(guard.current(thirdDecode), true);
   const pose = {...defaults, x: 18, azimuth: -135};
   assert.deepEqual(readPose(poseHash(pose)), pose);
   for (const bad of ["#v1/52/88/39/12/45", "#v1/0/0/0/0/0", "#v1/52/88/78/12/45/6", "#other"]) {
