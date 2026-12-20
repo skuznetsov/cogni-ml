@@ -33,7 +33,7 @@ module CompositionPairs
 
   # Local x increases toward A's facing edge and away from B's facing edge.
   # Both silhouettes include a straight contact edge and a pierced aperture.
-  def object(setting : Int32, a : Bool, left : Int32, cy : Int32, family : String = "legacy", move_b : Bool = false, plain : Bool = false)
+  def object(setting : Int32, a : Bool, left : Int32, cy : Int32, family : String = "legacy", move_b : Bool = false, plain : Bool = false, aperture : Bool = false)
     pixels = Array(UInt8).new(SIDE * SIDE * 4, 255_u8)
     mask = Array(Bool).new(SIDE * SIDE, false)
     face = a ? {25.0 + setting * 3, 85.0 + setting * 2, 125.0} : {143.0, 44.0 + setting * 3, 65.0 + setting * 2}
@@ -92,6 +92,11 @@ module CompositionPairs
         elsif plain && !a && family == "novel"
           diamond = (u - 32).abs + (v - 3).abs <= 6
           mark = !diamond && u >= 24 && u <= 27 && v.abs <= 17 && (v + setting) % 4 == 0
+        end
+        if aperture && !a
+          diamond = (u - 32).abs + (v - 3).abs <= 6
+          stripe = u >= 25 && u <= 27 && v.abs <= 13 && (v + setting) % 5 < 2
+          mark = plain ? (stripe && !diamond) : (diamond || stripe)
         end
         3.times do |ch|
           color = mark ? gem[ch] : rim ? metal[ch] : face[ch] + grain
@@ -190,6 +195,71 @@ module CompositionPairs
     File.write(File.join(root, "rows.json"), rows.to_pretty_json)
   end
 
+  def mixed_images(frames : String, masks : String, key : String, s : Int32,
+                   ax : Int32, ay : Int32, bx : Int32, by : Int32,
+                   dx : Int32, dy : Int32, bg : Array(UInt8), family : String, aperture : Bool)
+    start_x, start_y = bx - dx, by - dy
+    raise "Insufficient source gap" unless start_x - (ax + 48) >= 15
+    a = object(s, true, ax, ay, family)
+    b = object(s, false, bx, by, family, false, false, aperture)
+    bp = object(s, false, bx, by, family, false, true, aperture)
+    b0 = object(s, false, start_x, start_y, family, false, false, aperture)
+    b0p = object(s, false, start_x, start_y, family, false, true, aperture)
+    if aperture
+      # Both pierced holes must remain visible in either stacking order.
+      [{ax, ay, true, b.mask}, {bx, by, false, a.mask}].each do |(left, center, is_a, other)|
+        count = 0
+        (-5..5).each do |v|
+          (-5..5).each do |du|
+            next unless du * du + v * v < 25
+            u = (family == "novel" ? 13 : 15) + du
+            x = left + (is_a ? u : 47 - u)
+            y = center + v + (family == "novel" ? 6 : 0)
+            raise "Hole covered by partner" if other[y * SIDE + x]
+            count += 1
+          end
+        end
+        raise "Unexpected hole size" unless count == 69
+      end
+    end
+    mark = Array(Bool).new(SIDE * SIDE, false)
+    (-34..34).each do |v|
+      (0..47).each do |local_x|
+        u = 47 - local_x
+        next unless (u - 32).abs + (v - 3).abs <= 6
+        p = (by + v) * SIDE + bx + local_x
+        raise "Diamond outside B or exposed in A-front" unless b.mask[p] && a.mask[p]
+        mark[p] = true
+      end
+    end
+    raise "Unexpected diamond size" unless mark.count(true) == 85
+    b.mask.each_index do |p|
+      different = (0...3).any? { |ch| b.pixels[p * 4 + ch] != bp.pixels[p * 4 + ch] }
+      raise "Unexpected plain difference" unless different == mark[p]
+      next unless b.mask[p]
+      x, y = p % SIDE - dx, p // SIDE - dy
+      raise "Translation clipped" unless 0 <= x < SIDE && 0 <= y < SIDE
+      q = y * SIDE + x
+      raise "Source overlaps A or lacks translated B" unless !a.mask[q] && b0.mask[q] && b0p.mask[q]
+      3.times do |ch|
+        raise "Translation changed material" unless b.pixels[p * 4 + ch] == b0.pixels[q * 4 + ch] &&
+                                                    bp.pixels[p * 4 + ch] == b0p.pixels[q * 4 + ch]
+      end
+    end
+    ab = composite(bg, b, a)
+    raise "A-front changed" unless ab == composite(bg, bp, a)
+    images = {
+      "bg" => bg, "a" => composite(bg, nil, a),
+      "b0" => composite(bg, nil, b0), "b0plain" => composite(bg, nil, b0p),
+      "ab" => ab, "ba" => composite(bg, a, b),
+      "baplain" => composite(bg, a, bp), "start" => composite(bg, a, b0),
+    }
+    images.each { |name, pixels| write("#{frames}/#{key}_#{name}.png", pixels) }
+    {"a" => a.mask, "b0" => b0.mask, "mark" => mark}.each do |name, mask|
+      write("#{masks}/#{key}_#{name}.png", mask_pixels(mask))
+    end
+  end
+
   def generate_mixed_test(root : String)
     raise "Output already exists: #{root}" if File.exists?(root)
     frames = File.join(root, "frames")
@@ -206,51 +276,63 @@ module CompositionPairs
       by = ay + (i % 2 == 0 ? -1 : 1) * (4 + i % 3)
       dx = i < 4 ? -48 : -80
       dy = i % 4 < 2 ? -16 : 16
-      start_x, start_y = bx - dx, by - dy
-      raise "Insufficient source gap" unless start_x - (ax + 48) >= 15
-      bg = background(s, "novel")
-      a = object(s, true, ax, ay, "novel")
-      b = object(s, false, bx, by, "novel")
-      bp = object(s, false, bx, by, "novel", false, true)
-      b0 = object(s, false, start_x, start_y, "novel")
-      b0p = object(s, false, start_x, start_y, "novel", false, true)
-      mark = Array(Bool).new(SIDE * SIDE, false)
-      (-34..34).each do |v|
-        (0..47).each do |local_x|
-          u = 47 - local_x
-          next unless (u - 32).abs + (v - 3).abs <= 6
-          p = (by + v) * SIDE + bx + local_x
-          raise "Diamond outside B or exposed in A-front" unless b.mask[p] && a.mask[p]
-          mark[p] = true
-        end
-      end
-      raise "Unexpected diamond size" unless mark.count(true) == 85
-      b.mask.each_index do |p|
-        different = (0...3).any? { |ch| b.pixels[p * 4 + ch] != bp.pixels[p * 4 + ch] }
-        raise "Unexpected plain difference" unless different == mark[p]
-        next unless b.mask[p]
-        x, y = p % SIDE - dx, p // SIDE - dy
-        raise "Translation clipped" unless 0 <= x < SIDE && 0 <= y < SIDE
-        q = y * SIDE + x
-        raise "Source overlaps A or lacks translated B" unless !a.mask[q] && b0.mask[q] && b0p.mask[q]
-        3.times do |ch|
-          raise "Translation changed material" unless b.pixels[p * 4 + ch] == b0.pixels[q * 4 + ch] &&
-                                                      bp.pixels[p * 4 + ch] == b0p.pixels[q * 4 + ch]
-        end
-      end
-      ab = composite(bg, b, a)
-      raise "A-front changed" unless ab == composite(bg, bp, a)
-      images = {
-        "bg" => bg, "a" => composite(bg, nil, a),
-        "b0" => composite(bg, nil, b0), "b0plain" => composite(bg, nil, b0p),
-        "ab" => ab, "ba" => composite(bg, a, b),
-        "baplain" => composite(bg, a, bp), "start" => composite(bg, a, b0),
-      }
-      images.each { |name, pixels| write("#{frames}/#{key}_#{name}.png", pixels) }
-      {"a" => a.mask, "b0" => b0.mask, "mark" => mark}.each do |name, mask|
-        write("#{masks}/#{key}_#{name}.png", mask_pixels(mask))
-      end
+      mixed_images(frames, masks, key, s, ax, ay, bx, by, dx, dy, background(s, "novel"), "novel", false)
       rows << {key: key, ax: ax, ay: ay, bx: bx, by: by, background: i % 2 == 0 ? "flat" : "texture", dx: dx, dy: dy}
+    end
+    File.write(File.join(root, "rows.json"), rows.to_pretty_json)
+  end
+
+  def aperture_background(setting : Int32, kind : String)
+    pixels = Array(UInt8).new(SIDE * SIDE * 4, 255_u8)
+    base = case kind
+           when "dark"  then {34.0 + setting % 9, 43.0 + setting % 7, 56.0 + setting % 8}
+           when "light" then {201.0 + setting % 8, 211.0 + setting % 7, 222.0 + setting % 6}
+           else              {99.0 + setting % 13, 114.0 + setting % 9, 127.0 + setting % 11}
+           end
+    SIDE.times do |y|
+      SIDE.times do |x|
+        texture = if kind == "pattern"
+                    20.0 * Math.sin(x * 0.13 + y * 0.21 + setting * 0.71) +
+                      12.0 * Math.cos(x * 0.31 - y * 0.09 + setting)
+                  else
+                    2.0 * Math.sin(x * 0.09 + y * 0.12 + setting)
+                  end
+        3.times do |ch|
+          pixels[(y * SIDE + x) * 4 + ch] = byte(base[ch] + texture)
+        end
+      end
+    end
+    pixels
+  end
+
+  def generate_aperture(root : String, train : Bool)
+    raise "Output already exists: #{root}" if File.exists?(root)
+    frames = File.join(root, "frames")
+    masks = File.join(root, "masks")
+    Dir.mkdir_p(frames)
+    Dir.mkdir_p(masks)
+    rows = [] of NamedTuple(key: String, ax: Int32, ay: Int32, bx: Int32, by: Int32, background: String, dx: Int32, dy: Int32)
+    (train ? 32 : 4).times do |design|
+      s = train ? 100 + design : 200 + design
+      family = train && design % 2 == 0 ? "fit" : "novel"
+      ax = train ? 8 + design % 8 * 2 : 27 + design
+      ay = train ? 75 + design * 11 % 43 : 83 + design * 7
+      bx = ax + 20 + design * 3 % 6
+      by = ay + (design % 2 == 0 ? -1 : 1) * (3 + design % 4)
+      dx = design % 4 < 2 ? -48 : -80
+      dy = design % 2 == 0 ? (train ? -16 : -32) : (train ? 16 : 32)
+      kinds = if train
+                design % 3 == 0 ? ["dark", "light"] : design % 3 == 1 ? ["dark", "pattern"] : ["light", "pattern"]
+              else
+                ["dark", "light", "pattern"]
+              end
+      kinds.each_with_index do |kind, j|
+        index = design * kinds.size + j
+        key = train ? "r%02d" % index : "h%02d" % index
+        bg = aperture_background(s + j * 17, kind)
+        mixed_images(frames, masks, key, s, ax, ay, bx, by, dx, dy, bg, family, true)
+        rows << {key: key, ax: ax, ay: ay, bx: bx, by: by, background: kind, dx: dx, dy: dy}
+      end
     end
     File.write(File.join(root, "rows.json"), rows.to_pretty_json)
   end
@@ -302,8 +384,10 @@ module CompositionPairs
   end
 end
 
-abort "usage: composition_pairs fixture|aligned|fit|novel|shifted|move_train|move_test|mixed_test NEW_DIRECTORY" unless ARGV.size == 2 && ARGV[0].in?("fixture", "aligned", "fit", "novel", "shifted", "move_train", "move_test", "mixed_test")
-if ARGV[0] == "mixed_test"
+abort "usage: composition_pairs fixture|aligned|fit|novel|shifted|move_train|move_test|mixed_test|aperture_train|aperture_test NEW_DIRECTORY" unless ARGV.size == 2 && ARGV[0].in?("fixture", "aligned", "fit", "novel", "shifted", "move_train", "move_test", "mixed_test", "aperture_train", "aperture_test")
+if ARGV[0].in?("aperture_train", "aperture_test")
+  CompositionPairs.generate_aperture(File.expand_path(ARGV[1]), ARGV[0] == "aperture_train")
+elsif ARGV[0] == "mixed_test"
   CompositionPairs.generate_mixed_test(File.expand_path(ARGV[1]))
 elsif ARGV[0].in?("move_train", "move_test")
   CompositionPairs.generate_move(File.expand_path(ARGV[1]), ARGV[0] == "move_train")

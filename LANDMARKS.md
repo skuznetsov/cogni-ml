@@ -6,6 +6,21 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Layer visibility and exposed pendant holes, 2026-12-20]
+
+[Explicit backing and rim supervision](docs/latent_aperture.md) reduced
+median hole MAE from 26.69 to 15.19 for Qwen and 25.20 to 6.01 for
+Ideogram on four unseen diagonal placements × three backings × two orders.
+On m05, overly bright pixels fell from 67 to 9 and 69 to 0 out of 69.
+Only 0/12 and 3/12 new A-front cases passed both aperture and hidden
+mark screens. Qwen hidden response rose from 3.96% with geometry alone
+to 14.19% after the latent fit and 12.72% after decoder fitting.
+Both recovered visible contrast in 12/12 reversed cases. Keep out of
+Studio. Next constrain the rear signal under full occlusion and vary
+mark position. Recheck on codec, backing, silhouette or placement changes.
+Evidence under scene-response/phase-v19/{train,test,probes,replay}.
+Source-only replay reproduced 288 main predictions.
+
 ### [Mixed cells under diagonal pendant motion, 2026-12-20]
 
 [Frozen-decoder mixer](docs/latent_mixed_cells.md) trained on horizontal
