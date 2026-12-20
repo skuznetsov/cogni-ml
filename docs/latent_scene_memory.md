@@ -694,6 +694,125 @@ independent real articulations before interpreting this as anatomy or
 promoting a change. Recheck after changing crops, labels, maps, model,
 layer order, teacher projection, precision, runtime or measurement.
 
+### Wrist localization from Qwen queries
+
+Run the [offline benchmark](../benchmarks/image_studio/scene_pivot.sh)
+with the preceding draft experiment's cache, output, model settings and
+dependencies. Allow about 5 GiB for the float32 attention captures alone.
+
+```sh
+PYTHONPATH=scripts python3 -m unittest discover -s spec -p 'qwen_image21_scene_*_spec.py'
+PYTHON=python3 benchmarks/image_studio/scene_pivot.sh "$CONNECTIVITY" "$PRIOR_DRAFT" "$NEW_RUN"
+```
+
+Open `pivot-gallery.html` next to the generated folders. Select a command
+in either row, change the final column, toggle markers or inspect the
+direction control below. The initial pair shows median edge improvement
+on IMG_6321 and median regression on IMG_6322 among cases of each sign.
+The full measurements are in `results.json`, `direction_scores.json`
+and `vae_control.json`.
+
+**Question.** Can a query vector localize a wrist accurately enough to
+rotate a hand? The [source crops](../scripts/qwen_image21_scene_pivot.py)
+are centered at the rounded midpoint of a registered elbow and palm.
+Seven rightward arms from IMG_6321 supply wrist labels. No held-out
+wrist position, requested angle or turned image goes into the detector.
+We use the same 5 + 12 held-out views and 20 + 48 synthetic rotations
+as the previous experiment. Count a wrist once per view. These are
+correlated observations of one rigid toy, with no ground truth for real
+articulation or individual fingers.
+
+**Capture and search.** A [benchmark-only Metal hook](../benchmarks/image_studio/scene_pivot_qk.cr)
+captures Q and K immediately before and after RMS normalization and RoPE
+in zero-based blocks 3, 10, 18 and 28. The [exporter](../examples/qwen_image21_scene_pivot_qk.cr)
+uses neutral text, a 64 px source crop sampled at 256 px, σ = 0.05 and
+seed 123 with a spatial permutation of noise per view. The first input
+of every group is captured twice and checked byte for byte. The
+[readouts](../scripts/qwen_image21_scene_pivot_query.py) operate on 8 × 8
+candidate cells inside each 16 × 16 token grid, spaced 4 source pixels
+apart. We compare a centered mean wrist Q to Q and K, an average of
+per-head Q→K spatial softmaxes, and a ridge fit on Q or K with Gaussian
+training labels. The spatial softmax excludes text and other tokens.
+Pre-RoPE probes use unit vectors per head. Standardize scores within the
+window and average the four layers equally, then refine the peak over
+its immediate neighbors. Pre-RoPE features can still contain position
+information from earlier layers.
+
+**Results.** Median Euclidean wrist error is in pixels of the 192 px
+source. Hits use the previous ±5° criterion with ±1 px translation.
+The last column is mean distal gradient similarity at the requested
+position on IMG_6322. The alignment and equal blend are exploratory
+follow-ups after seeing errors on leftward arms.
+
+| Method | IMG_6321 error | Hits / 20 | IMG_6322 error | Hits / 48 | Edges |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Midpoint | 8.32 | 8 | 4.76 | 37 | 0.716 |
+| Decoder feature heatmap CNN | 9.27 | 8 | 7.90 | 23 | 0.546 |
+| Mean Q→Q before RoPE | 4.39 | 19 | 10.08 | 14 | 0.521 |
+| Mean Q→K after RoPE | 2.48 | 20 | 6.46 | 31 | 0.622 |
+| Per-head spatial Q→K | 3.22 | 20 | 5.59 | 38 | 0.671 |
+| Learned Q before RoPE | 3.01 | 20 | 6.05 | 29 | 0.612 |
+| Learned K before RoPE | 3.29 | 20 | 5.46 | 31 | 0.623 |
+| Learned Q with leftward crops reflected | 3.01 | 20 | 5.73 | 32 | 0.625 |
+| Equal blend of aligned Q and midpoint | 4.41 | 20 | 4.35 | 38 | 0.690 |
+
+The blend's mean IMG_6322 error rose to 5.09 px from 4.85 px. Its one
+extra hit hides weaker edge placement. The learned Q alone recovered
+48/48 orientations when allowed ±8 px translation, consistent with a
+pivot placement error. K is competitive. These data do not single out
+Q as a unique carrier of joint identity.
+
+**Counterexamples.** Shift the crop by 8 px along each axis while keeping
+the candidate centers fixed in the source. Median drift on IMG_6321 /
+IMG_6322 was 9.33 / 15.11 px for centered post-RoPE Q→K and 0.42 / 2.53 px
+for learned Q. This changes scene context and noise alignment as well
+as position. It does not isolate the causal effect of RoPE.
+
+Train a second linear probe with the label moved 8 px right, toward the
+palm in training. Test the displacement between the two predicted peaks
+on unreflected views. Horizontal sign agreed on 17/17, but only 16/17
+had positive projection on the elbow-to-palm axis. The
+[follow-up](../scripts/qwen_image21_scene_pivot_direction.py) uses every
+clear arm from frames outside the original 24, including nearly vertical
+arms. Of 19 arms in 14 frames, only 8 pointed toward the palm and 4
+were within 45°. These additional views have no wrist labels. Applying
+the same ridge procedure to flattened 4 × 4 patches of cached final VAE
+features gave 17/19 and 12/19, yet the median wrist error on the original
+IMG_6322 split was 11.78 px. Direction cannot certify pivot accuracy.
+
+**Local correction.** The [heatmap CNN](../scripts/qwen_image21_scene_pivot_net.py)
+averages predictions from three seeds on arm-aligned patches. At that
+same predicted pivot the [local draft](../scripts/qwen_image21_scene_pivot_joint.py)
+can only change the inverse flow in an 18 px strip around the hinge.
+Training compares smooth and abrupt hinges at identical labelled pivots.
+The FFN teacher uses the previous layers and noise settings with this
+new contrast. In a radius-9 disk at the predicted pivot, mean absolute
+RGB error against analytic smoothing fell from 3.97 to 2.03 on IMG_6322
+with flow supervision alone. It was 2.21 with FFN and 2.33 with shuffled
+FFN (one matched seed, 1729). Against the labelled turn all three still
+had about 12.7 RGB error at the actual cuff, versus 4.24 at the midpoint.
+A better transition cannot repair the misplaced joint. Only the flow
+is restricted to the strip. Final convolution can affect adjacent pixels.
+
+**Cost and scope.** On M2 Max the median instrumented Qwen forward was
+1.13 s per crop excluding model loading, VAE encoding and disk export.
+With the point cached, the median warm 192 px feature transport and
+projection took 13.9 ms for learned Q, 14.3 ms for the midpoint and
+15.4 ms for the local FFN variant, excluding PNG output and browser
+display. The radius-3 body and shoulder disks were unchanged throughout.
+Zero motion after alternating edits restored all 17 source PNGs exactly.
+
+A repeat with fresh native captures, resumed after a Metal lease timeout,
+matched all 1,264 Q/K arrays, 172 FFN maps and 952 newly rendered PNGs
+byte for byte. All six checkpoint tensor sets and non-timing scores
+matched. The repeated warm Q preview median was 14.8 ms. The gallery
+also includes 272 reused reference and baseline PNGs.
+
+Keep this offline. Try scoring candidates along a registered arm with
+a geometry prior and reject ambiguous matches. Retest on independent
+articulated motion before using automatic selection in Studio. Recheck
+after changing registration, views, weights, taps, precision or scoring.
+
 ### Transfer and occlusion results
 
 The control uses the old rectangular context on the **same** plate and

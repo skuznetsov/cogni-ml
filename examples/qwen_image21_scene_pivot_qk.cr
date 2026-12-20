@@ -1,0 +1,112 @@
+# Offline target Q/K exporter. Input is a JSON array of {id, pose}.
+require "json"
+require "../src/ml/gguf/qwen_image21_conditioning_bundle"
+require "../src/ml/gguf/qwen_image21_metal"
+require "../src/ml/gguf/qwen_image21_weights"
+require "../src/ml/models/qwen_image21/metal/vae_encode"
+require "../src/ml/core/png"
+require "../src/ml/core/png_decode"
+require "../src/ml/metal/autorelease_pool"
+require "../src/ml/metal/process_lease"
+require "../benchmarks/image_studio/scene_pivot_qk"
+
+alias Q = ML::GGUF
+alias VAE = ML::QwenImage21::Metal::VaeEncode
+
+struct PivotInput
+  include JSON::Serializable
+  getter id : String
+  getter pose : String
+  getter mirror : Bool = false
+  getter noise_number : Int32?
+end
+
+def encode(vae, input)
+  image = ML::PNG.read_rgba(input.pose, max_side: 256)
+  raise "expected 256x256 PNG" unless image[:width] == 256 && image[:height] == 256
+  pixels = image[:pixels].to_a
+  if input.mirror
+    # Canonicalize the source direction before VAE encoding, retaining RGBA order.
+    pixels = Array(UInt8).new(pixels.size) { |i| pixels[i ^ (255*4)] }
+  end
+  vae.encode_rgba8(pixels, 256, 256).values
+end
+
+def forward(z, c, model, stack)
+  Q::QwenImage21TransformerCPU.forward(
+    z, c.encoder_hidden_states, 0.05_f32, [StaticArray[1, 16, 16]],
+    c.encoder_img_mask + Array.new(64, true),
+    model.transformer_weights, model.transformer_config,
+    encoder_hidden_states_mask: c.encoder_hidden_states_mask,
+    backend: Q::QwenImage21MetalProjectionBackend.new(strict: true),
+    layer_stack_backend: stack).output
+end
+
+def noisy(latent, noise, number)
+  raise "latent shape mismatch" unless latent.size == 256 * 64 && noise.size == latent.size
+  # Shift whole spatial positions, preserving the 64 channels at each position.
+  dx = (number * 5) % 16
+  dy = (number // 16 + number * 7) % 16
+  Array(Float32).new(latent.size) do |i|
+    pos, channel = i.divmod(64)
+    y, x = pos.divmod(16)
+    j = (((y + dy) % 16) * 16 + (x + dx) % 16) * 64 + channel
+    0.95_f32 * latent[i] + 0.05_f32 * noise[j]
+  end
+end
+
+abort "usage: qk_export NEUTRAL_BUNDLE_DIR INPUT_JSON OUT_DIR" unless ARGV.size == 3
+c = Q::QwenImage21ConditioningBundle.load(File.join(ARGV[0], "qwen_image21_conditioning.json"))
+raise "expected text-only 256px bundle" unless c.img_shapes == [StaticArray[1, 16, 16]] && c.encoder_img_mask.none? && c.initial_target_latents.size == 256 * 64
+inputs = Array(PivotInput).from_json(File.read(ARGV[1]))
+raise "invalid IDs" unless !inputs.empty? && inputs.map(&.id).uniq.size == inputs.size && inputs.all? { |v| v.id.matches?(/\A[a-zA-Z0-9_-]+\z/) }
+Dir.mkdir_p(ARGV[2])
+lease = ML::Metal::ProcessLease.acquire
+begin
+  raise "Metal unavailable" unless ML::Metal::Device.init!
+  vae = VAE::Encoder.new(ENV["QWEN_IMAGE21_MODEL_DIR"])
+  model = Q::QwenImage21Weights.from_gguf(ENV["QWEN_IMAGE21_GGUF"])
+  stack = Q::QwenImage21MetalLayerStackBackend.new
+  begin
+    inputs.each_with_index do |input, index|
+      ML::Metal::AutoreleasePool.with_pool do
+        number = input.noise_number || index // 2
+        z = noisy(encode(vae, input), c.initial_target_latents, number)
+        forward(z, c, model, stack) if stack.prefix_cache_builds == 0
+        capture = PivotQK.new
+        begin
+          start = Time.instant
+          capture.capture { forward(z, c, model, stack) }
+          ms = (Time.instant - start).total_milliseconds
+          raise "target prefix cache not used" unless stack.prefix_cache_hits > 0
+          PivotQK::LAYERS.each do |layer|
+            {"q", "k", "qr", "kr"}.each do |name|
+              File.write(File.join(ARGV[2], "#{input.id}.layer#{layer}.#{name}.f32"), capture.data(layer, name))
+            end
+          end
+          if index == 0
+            duplicate = PivotQK.new
+            begin
+              duplicate.capture { forward(z, c, model, stack) }
+              PivotQK::LAYERS.each do |layer|
+                {"q", "k", "qr", "kr"}.each do |name|
+                  raise "duplicate changed #{layer} #{name}" unless capture.data(layer, name) == duplicate.data(layer, name)
+                end
+              end
+            ensure
+              duplicate.close
+            end
+          end
+          puts({id: input.id, ms: ms, noise_number: number, duplicate_checked: index == 0}.to_json)
+        ensure
+          capture.close
+        end
+      end
+    end
+  ensure
+    stack.close
+    model.close
+  end
+ensure
+  lease.close
+end

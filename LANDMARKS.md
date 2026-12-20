@@ -6,6 +6,17 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab wrist query probe, 2026-12-20]
+
+[Q/K captures, same-window controls and held-out rotations](docs/latent_scene_memory.md#wrist-localization-from-qwen-queries).
+A linear readout on Q before RoPE placed 20/20 synthetic turns within 5°
+on new IMG_6321 frames but 29/48 on IMG_6322 vs 37/48 for the midpoint.
+Post-RoPE Q→K drifted 15.11 px after a crop shift on IMG_6322. Two Q
+readouts inferred the palm direction on just 8/19 additional arms.
+VAE features reached 17/19 but localized the wrist poorly. Keep the
+registered geometry baseline. Treat Q as a candidate signal only and
+recheck on real articulation or changes to registration, weights or taps.
+
 ### [Scene Lab multiscale wrist draft, 2026-12-20]
 
 [Training, matched controls and two-clip replay](docs/latent_scene_memory.md#multiscale-wrist-draft-with-ffn-supervision).
