@@ -10,6 +10,7 @@ require "../src/ml/metal/autorelease_pool"
 require "../src/ml/metal/process_lease"
 require "../benchmarks/image_studio/scene_pivot_qk"
 require "../benchmarks/image_studio/scene_search_readout"
+require "../benchmarks/image_studio/scene_search_student"
 
 alias Q = ML::GGUF
 alias VAE = ML::QwenImage21::Metal::VaeEncode
@@ -142,12 +143,13 @@ def search_frames(inputs, vae, c, model, stack, readout_path, out_dir)
   end
   readout = readout_path.try { |path| SceneSearchReadout.new(path) }
   reference = ENV["QWEN_PIVOT_REFERENCE_TAPS"]?
-  raise "cannot verify while exporting isolated queries" if reference && !readout
+  raise "cannot verify while exporting queries" if reference && !readout
   inputs.each_with_index do |input, index|
     ML::Metal::AutoreleasePool.with_pool do
       start = Time.instant
       latent = encode(vae, input)
-      z = noisy(latent, c.initial_target_latents, input.noise_number || index // 2)
+      number = input.noise_number || index // 2
+      z = noisy(latent, c.initial_target_latents, number)
       encoded = Time.instant
       forward(z, c, model, stack, weights) if index == 0
       capture = PivotQK.new([blocks - 1], blocks, query_only: true)
@@ -169,7 +171,7 @@ def search_frames(inputs, vae, c, model, stack, readout_path, out_dir)
         if ENV["QWEN_PIVOT_DUMP_LATENTS"]? == "1"
           File.write(File.join(out_dir, "#{input.id}.latent.f32"), Bytes.new(latent.to_unsafe.as(UInt8*), latent.size*4))
         end
-        puts({id: input.id, layer: layer, isolated: !!isolated, points: points, parity_checked: !!reference,
+        puts({id: input.id, layer: layer, noise_number: number, isolated: !!isolated, points: points, parity_checked: !!reference,
               encode_ms: (encoded - start).total_milliseconds, prefix_ms: (ready - t).total_milliseconds,
               readout_ms: (finish - ready).total_milliseconds, total_ms: (finish - start).total_milliseconds}.to_json)
       ensure
@@ -177,6 +179,36 @@ def search_frames(inputs, vae, c, model, stack, readout_path, out_dir)
       end
     end
   end
+end
+
+# PNG timing for the distilled probe, without loading transformer weights.
+if ARGV.first? == "--student"
+  abort "usage: qk_export --student WEIGHTS INPUT_JSON LATENT_REFERENCE_DIR" unless ARGV.size == 4
+  student = SceneSearchStudent.new(ARGV[1])
+  inputs = Array(PivotInput).from_json(File.read(ARGV[2]))
+  raise "invalid IDs" unless !inputs.empty? && inputs.map(&.id).uniq.size == inputs.size && inputs.all? { |v| v.id.matches?(/\A[a-zA-Z0-9_-]+\z/) }
+  lease = ML::Metal::ProcessLease.acquire
+  begin
+    raise "Metal unavailable" unless ML::Metal::Device.init!
+    vae = VAE::Encoder.new(ENV["QWEN_IMAGE21_MODEL_DIR"])
+    inputs.each do |input|
+      ML::Metal::AutoreleasePool.with_pool do
+        start = Time.instant
+        latent = encode(vae, input)
+        encoded = Time.instant
+        data = Bytes.new(latent.to_unsafe.as(UInt8*), latent.size * 4)
+        points = SceneSearchStudent.points(student.predict(data))
+        finish = Time.instant
+        path = File.join(ARGV[3], "#{input.id}.latent.f32")
+        raise "latent mismatch #{input.id}" unless data == File.read(path).to_slice
+        puts({id: input.id, points: points, parity_checked: true, encode_ms: (encoded - start).total_milliseconds,
+              student_ms: (finish - encoded).total_milliseconds, total_ms: (finish - start).total_milliseconds}.to_json)
+      end
+    end
+  ensure
+    lease.close
+  end
+  exit
 end
 
 abort "usage: qk_export NEUTRAL_BUNDLE_DIR INPUT_JSON OUT_DIR" unless ARGV.size == 3
@@ -192,7 +224,7 @@ begin
   model = Q::QwenImage21Weights.from_gguf(ENV["QWEN_IMAGE21_GGUF"])
   stack = Q::QwenImage21MetalLayerStackBackend.new
   begin
-    if ENV["QWEN_PIVOT_READOUT"]? || ENV["QWEN_PIVOT_ISOLATED_LAYER"]?
+    if ENV["QWEN_PIVOT_READOUT"]? || ENV["QWEN_PIVOT_ISOLATED_LAYER"]? || ENV["QWEN_PIVOT_EXPORT_QUERY"]? == "1"
       search_frames(inputs, vae, c, model, stack, ENV["QWEN_PIVOT_READOUT"]?, ARGV[2])
     elsif ENV["QWEN_PIVOT_PREFIX_BENCH"]? == "1"
       raise "need at least four frames" unless inputs.size >= 4

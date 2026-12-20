@@ -944,6 +944,93 @@ check only. A future drag test should condition on which palm the user
 actually grabbed, preserve the midpoint fallback, and evaluate on new
 objects with real joint motion before changing the editor.
 
+### Distilling Q3 part search into a latent student
+
+Run the [distillation benchmark](../benchmarks/image_studio/scene_search_student.sh)
+on the previous full search output and the same neutral conditioning bundle.
+In addition to the search dependencies, training needs CPU PyTorch and Pillow.
+
+~~~sh
+PYTHON=python3 benchmarks/image_studio/scene_search_student.sh "$NEW_RUN" "$PRIOR_DRAFT/teacher/neutral" "$STUDENT_RUN"
+~~~
+
+**Scope.** Predict the four landmark maps of the preceding experiment.
+The [Crystal student](../benchmarks/image_studio/scene_search_student.cr)
+takes the clean 16 × 16 × 64 Qwen VAE code from a 256² crop. It scales
+each token to norm 8, applies a 64→32 pointwise convolution, two residual
+3 × 3 convolutions with ReLU, and a 32→4 pointwise readout. It shares
+the teacher's peak refinement. The Q3S1 export contains 20,708 parameters
+in little-endian float32, 82,836 bytes including the four-byte header.
+One serial worker owns the reusable convolution buffers. Inference uses
+Crystal and Accelerate on CPU. No text, transformer or registration is
+needed once the code is available.
+
+**Controls.** Seven training frames from IMG_6321 yielded 70 views with
+four shifts, the unchanged view, and a reflection of each. Encode each
+view again before extracting pre-RoPE Q3. The seven unchanged latents
+and queries had to match the full run byte for byte. The teacher's
+linear readout and the centered, whitened 32-component PCA basis both
+fit those seven originals only. Train all five variants with identical
+initializations and schedules for seeds 17, 29, 43, 61 and 83. Use
+180 AdamW steps of 14 examples. Compare labels alone, a 50/50 average
+of standardized label and teacher maps, and an auxiliary prediction of
+the PCA targets with MSE weight 0.35. Discard that auxiliary head at
+export. The shuffled control permutes the PCA targets spatially per view
+while retaining the teacher maps. Export seed 17 before scoring.
+
+**Results.** Each entry is a mean hit count across seeds on 31 held-out
+views. Mirrors are a paired stress test. Joint hits require palm and
+elbow on the same clear arm within 12 px each on the 192² source grid.
+The rows below use raw peaks without the optional length prior.
+
+| Input or supervision | Palm | Elbow | Joint | Mirrored joint | Joint on IMG_6322 / 25 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Linear VAE | 23 | 18 | 12 | 14 | 7 |
+| Teacher Q3 | 27 | 18 | 14 | 21 | 8 |
+| Labels, originals only | 18.2 | 11.0 | 8.6 | 7.2 | 3.2 |
+| Labels, 70 views | 26.0 | 13.0 | 12.0 | 12.0 | 6.0 |
+| Labels and teacher maps | 26.4 | 19.2 | 15.0 | 17.2 | 9.4 |
+| Maps and features | 26.6 | 20.0 | 15.8 | 17.6 | 10.0 |
+| Maps and shuffled features | 25.4 | 18.8 | 14.2 | 16.0 | 8.6 |
+
+Augmentation explains most of the palm gain. The teacher maps helped
+associate the elbow. The incremental advantage of aligned features
+over maps alone was small and the mirrored joint score trailed Q3.
+All views show the same rigid toy. The second clip includes 25 views
+of this object, and nearby frames are correlated. This split was used in
+earlier probes and cannot establish generalization to a new object.
+
+The exported features student reached 27/31 palms on each orientation,
+21/25 on IMG_6322, and the same labelled palm on both views in 26/31.
+Q3 matched those counts with different misses. The student hit 15/31
+jointly on originals and 16/31 on mirrors. The length prior made that
+20/31 on each orientation. Shoulders reached only 2/31 on originals.
+In the default gallery, the mirror of ninja22_048 moved the selected
+peak to the sword side, 120.7 px from the labelled palm while Q3 was
+4.5 px away. Keep this offline until a user-selected hand can be followed
+through distractors. These tests establish neither wrist angles nor
+complete pose recovery.
+
+**Timing and repeatability.** Two runs with reversed route order on
+M2 Max used the same 69 inputs. The cached student took 0.252–0.264 ms
+median and 0.274–0.280 ms p95 over 50 warm calls per input including
+normalization and four peak refinements. The teacher took 136.2–136.4 ms
+median from the start of the transformer through the readout. PNG to
+points took 152–154 ms for the student and 240–251 ms for Q3 excluding
+the first call, with different VAE medians (152–154 vs 104–114 ms).
+One student run overlapped host tests. The reversed run was separate.
+Measure the full path directly whenever an encode is needed.
+
+With fresh convolution allocations the student immediately after VAE
+had a p95 of 8.63 ms. Reusing buffers brought the observed p95 to
+0.31–0.53 ms with byte-identical score maps. Training twice reproduced
+all five seed-17 exports byte for byte. The native student differed
+from PyTorch by at most 0.000011 in raw scores and 0.00005 px in points
+with identical hit decisions. The benchmark checks fresh VAE codes and
+teacher taps against the originals. Inspect search-gallery.html,
+seeds.json and timing.json in the run directory. Recheck on changes to
+the encoder, readout, precision, preprocessing, split or hardware.
+
 ### Transfer and occlusion results
 
 The control uses the old rectangular context on the **same** plate and

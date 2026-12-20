@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab Q3 student, 2026-12-20]
+
+[Distillation, shuffled controls and native timing](docs/latent_scene_memory.md#distilling-q3-part-search-into-a-latent-student).
+On the same toy, a 20,708-parameter student found 27/31 palms like Q3
+in 0.25–0.26 ms from cached VAE tokens or 152–154 ms from PNG. Across
+five seeds, augmentation accounted for most palm gains. Q3 maps improved
+joint palm and elbow hits from 12 to 15/31 on originals. With features
+the average was 15.8/31 but mirrored joint hits trailed Q3. The mirror
+of ninja22_048 jumped to the sword side. Keep offline and next test
+selection of a specific hand near a distractor. Refresh on changes to
+crops, VAE, feature taps, training, readout or hardware.
+
 ### [Scene Lab partial Qwen search, 2026-12-20]
 
 [Native stops, isolated projections and wrist transfer](docs/latent_scene_memory.md#finding-parts-with-a-qwen-prefix).

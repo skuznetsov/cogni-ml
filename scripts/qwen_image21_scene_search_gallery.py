@@ -73,6 +73,7 @@ figure{margin:0;min-width:0}
 .unclear{width:17px;height:17px;border:2px dashed #fff;box-shadow:0 0 0 1px #342500}
 .pred{width:10px;height:10px;background:#48ecd7;border:1px solid #18332e;box-shadow:0 1px 3px #0008}
 .prior{width:9px;height:9px;background:#ff8bb0;border:1px solid #462333}
+.distilled .prior{width:22px;height:22px;background:none;border:2px solid #ff8bb0;box-shadow:0 0 0 1px #462333}
 .unmarked .pin{display:none}
 figcaption{padding:7px 2px;font-weight:650}
 small,.muted{color:#435b54;font-size:13px;font-weight:400}
@@ -97,7 +98,7 @@ footer{font-size:13px;color:#486058;padding:12px 0}
 </div>
 <div class="legend"><span><i class="pin ref" style="position:static;transform:none"></i>Scored target</span><span><i class="pin unclear" style="position:static;transform:none;background:#697a75"></i>Unclear arm · excluded</span>
 <span><i class="pin pred" style="position:static;transform:none"></i>Selected peak</span>
-<span><i class="pin prior" style="position:static;transform:none"></i>Position prior</span></div>
+<span><i class="pin prior" style="position:static;transform:none"></i><span id="baseline">Position prior</span></span></div>
 <div class="pair">
 <section><div class="bar"><h2 id="main-title">Selected frame</h2><span class="muted" id="main-delta"></span></div><div class="views" id="main-views"></div></section>
 <section><div class="bar"><h2>Comparison</h2><select id="other" aria-label="Comparison case"></select></div><div class="views" id="other-views"></div></section></div>
@@ -118,6 +119,18 @@ for(const n of [3,10,18,28]) {
 }
 names.kall='K · all';
 for(const k of ['vae','iso0','iso3','iso10']) names['linked_'+k]=names[k]+' + length';
+const student=data.student, base=student?'q3':'prior', baseLabel=student?'Q3':'prior';
+if(student){
+ document.querySelector('main').classList.add('distilled');
+ document.title=document.querySelector('h1').textContent='Q3 and the latent student';
+ document.querySelector('header small').textContent='31 held-out views · 7 training frames · '+student.views+' transforms including originals · seed '+student.seed;
+ $('baseline').textContent='Q3 teacher';
+ document.querySelector('footer').textContent='The student predicts four maps from cached VAE tokens. Labels only uses the same transforms. Maps adds Q3 landmark targets. Features adds 32 Q3 components during training. Shuffled breaks their spatial correspondence. Linked reranks the elbow by forearm length. Both videos show the same toy.';
+ const methods={features:'Student · features',maps:'Student · maps',labels:'Labels only',labels7:'Labels · 7 originals',shuffled:'Shuffled features'};
+ for(const k of Object.keys(names))delete names[k];
+ Object.assign(names,methods,{q3:'Q3 teacher',vae:'Linear VAE',prior:'Position prior'});
+ for(const k of [...Object.keys(methods),'q3','vae'])names['linked_'+k]=names[k]+' + length';
+}
 const parts=[...new Set(data.rows.flatMap(r=>Object.keys(r.targets)))];
 const methods=[...new Set(data.rows.flatMap(r=>Object.values(r.pred).flatMap(p=>Object.keys(p))))];
 const order=Object.keys(names).filter(m=>methods.includes(m)).concat(methods.filter(m=>!(m in names)));
@@ -126,7 +139,7 @@ const label=m=>names[m]||m;
 for(const p of parts)$('part').add(new Option(p,p));
 if(parts.includes('palm'))$('part').value='palm';
 for(const m of order)$('method').add(new Option(label(m),m));
-if(order.includes('q3'))$('method').value='q3';
+if(order.includes('q3'))$('method').value=student?.primary||'q3';
 for(const id of ids){$('frame').add(new Option(id,id));$('other').add(new Option(id,id))}
 function error(r,p,m){
  const xy=r.pred[p]?.[m], targets=r.targets[p];
@@ -135,7 +148,7 @@ function error(r,p,m){
 }
 const rowsFor=id=>data.rows.filter(r=>r.id===id);
 function delta(id,p,m){
- const ds=rowsFor(id).map(r=>[error(r,p,'prior'),error(r,p,m)])
+ const ds=rowsFor(id).map(r=>[error(r,p,base),error(r,p,m)])
  .filter(([a,b])=>a!=null&&b!=null).map(([a,b])=>a-b);
  return ds.length?ds.reduce((a,b)=>a+b,0)/ds.length:null;
 }
@@ -166,19 +179,19 @@ function views(id,box){
    }
    for(const t of r.excluded[p]||[])pin(t,'unclear');
    for(const t of r.targets[p]||[])pin(t,'ref');
-   pin(r.pred[p]?.prior,'prior');pin(r.pred[p]?.[m],'pred');
+   pin(r.pred[p]?.[base],'prior');pin(r.pred[p]?.[m],'pred');
   }
   fig.append(frame);
   const cap=document.createElement('figcaption');cap.textContent=flip?'Mirrored':'Normal';
   const small=document.createElement('small');
-  small.textContent=r?'Error '+fmt(error(r,p,m))+' px · prior '+fmt(error(r,p,'prior'))+' px':'View unavailable';
+  small.textContent=r?'Error '+fmt(error(r,p,m))+' px · '+baseLabel+' '+fmt(error(r,p,base))+' px':'View unavailable';
   cap.append(small);fig.append(cap);container.append(fig);
  }
 }
 function update(){
  const p=$('part').value,m=$('method').value,id=$('frame').value,d=delta(id,p,m);
  $('main-title').textContent=id;
- $('main-delta').textContent='Mean gain vs prior '+(d==null?'—':(d>=0?'+':'')+d.toFixed(1)+' px');
+ $('main-delta').textContent='Mean gain vs '+baseLabel+' '+(d==null?'—':(d>=0?'+':'')+d.toFixed(1)+' px');
  views(id,'main-views');views($('other').value,'other-views');
  $('metric').textContent=p[0].toUpperCase()+p.slice(1)+' within 12 px';
  const body=$('counts');body.replaceChildren();

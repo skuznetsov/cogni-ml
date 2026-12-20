@@ -41,14 +41,16 @@ class SceneSearchReadout
       end
       OUTPUTS.times { |o| scores[o][token] = sums[o] }
     end
-    scores.map { |map| peak(map) }
+    scores.map { |map| SceneSearchReadout.peak(map) }
   end
 
   private def decode(bytes : Bytes, offset : Int32) : Float32
     IO::ByteFormat::LittleEndian.decode(Float32, bytes[offset, 4])
   end
 
-  private def peak(scores : Array(Float64)) : Array(Float64)
+  # Standardize one row-major score map in place and refine its maximum.
+  def self.peak(scores : Array(Float64)) : Array(Float64)
+    raise ArgumentError.new("invalid search map") unless scores.size == TOKENS
     mean = scores.sum / TOKENS
     variance = scores.sum { |v| (v - mean) ** 2 } / TOKENS
     std = Math.sqrt(variance)
