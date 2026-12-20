@@ -325,6 +325,11 @@ describe ML::QwenImage21::Studio::App do
     {"qwen" => 64, "ideogram" => 128}.each do |codec, channels|
       base = "/api/scene-lab/memory/#{codec}"
       server.request("GET", "#{base}/background.png").headers["X-Scene-Affine"].should eq("1")
+      server.request("GET", "#{base}/background.png").headers["X-Scene-Arm"].should eq("1")
+      raised = pose.merge(ninja: pose[:ninja].merge(bend: -45))
+      server.request("POST", "#{base}/cutout-latent", raised.to_json).body.byte_slice(0, 4).should eq("SLM2")
+      bad_arm = pose.merge(box: pose[:box].merge(bend: 10))
+      server.request("POST", "#{base}/cutout-decode", bad_arm.to_json).status_code.should eq(400)
       transformed = pose.merge(ninja: {x: 1.25, y: 3, z: 2, scale: 1.25, angle: -45})
       affine = server.request("POST", "#{base}/cutout-latent", transformed.to_json)
       affine.status_code.should eq(200)

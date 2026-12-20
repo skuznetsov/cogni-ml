@@ -6,6 +6,19 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab registered arm bend, 2026-12-20]
+
+[Control, limits and reproduction](docs/latent_scene_memory.md#ninja-arm-control).
+The observed ninja palm follows a manually registered elbow arc in
+cached decoder features. Apply local inverse mapping after undoing global
+placement, preserve the knee and use the existing SLM2 replay format.
+For 91 angles per VAE, peak distal centroid errors were 0.45/0.52 px
+and exterior pixels stayed identical beyond the projection halo.
+Minimum silhouette IoU at −40° was 0.873/0.875 for Qwen/Ideogram.
+Forty native PNG replays matched exactly. This covers one observed 2D
+view only. Recheck after registration, bank, mask, pose, packet, decoder
+or measurement changes and before transferring to another observation.
+
 ### [Scene Lab affine decoder features, 2026-12-20]
 
 [Method, tradeoffs and replay](docs/latent_scene_memory.md#affine-cutouts).

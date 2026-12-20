@@ -137,3 +137,55 @@ test("a fully covered crop has no clickable or visible half-pixel edge", () => {
   assert.equal(m.cutoutHit(s, a, 224.5, 170.5), null);
   assert.equal(m.cutoutHit(s, a, 151, 101), "box");
 });
+
+test("arm map preserves the elbow radius and maps the palm through the bend", () => {
+  for (const bend of [-55, -20, 0, 35]) {
+    const p = m.bendPoint(m.PALM.x, m.PALM.y, bend, false);
+    assert.ok(Math.abs(Math.hypot(p.x - 150, p.y - 100) - Math.hypot(29, -4)) < 1e-8);
+    const q = m.bendPoint(p.x, p.y, bend);
+    assert.ok(Math.abs(q.x - 179) < 1e-8 && Math.abs(q.y - 96) < 1e-8);
+    const angle = Math.atan2(p.y - 100, p.x - 150) * 180 / Math.PI;
+    assert.ok(Math.abs(angle - Math.atan2(-4, 29) * 180 / Math.PI - bend) < 1e-8);
+  }
+  assert.equal(m.bendValue(-100), -55);
+  assert.equal(m.bendValue(100), 35);
+  assert.equal(m.bendValue(2.7), 3);
+});
+
+test("arm map leaves the body, knee, sword and outer radius unchanged", () => {
+  for (const [x, y] of [[120, 95], [155, 125], [190, 20], [140, 50]]) {
+    assert.deepEqual(m.bendPoint(x, y, 35), {x, y});
+  }
+  // A destination in the arm corridor can map outside its source boundary.
+  let clipped = false;
+  for (let y = 0; y < 122; y++) for (let x = 132; x < 192; x++) {
+    if (m.bendPoint(x + .5, y + .5, -55) === null) clipped = true;
+  }
+  assert.ok(clipped);
+});
+
+test("bent cutout hit and visibility use the warped mask in global coordinates", () => {
+  const a = masks();
+  for (let y = 94; y <= 98; y++) for (let x = 177; x <= 181; x++) a.ninja[y * 192 + x] = 255;
+  const s = {ninja: {x: 2, y: 3, z: 2, angle: 38, scale: 1.2, bend: 35},
+    box: {x: 18, y: 15, z: 1}, cover: "none"};
+  const warped = m.warpedMask(a.ninja, 35);
+  assert.equal(m.warpedMask(a.ninja, 35), warped);
+  const i = warped.findIndex(v => v > 0);
+  assert.ok(i >= 0);
+  const p = m.world(m.transform(s.ninja), i % 192 + .5, Math.floor(i / 192) + .5);
+  assert.equal(m.cutoutHit(s, a, p.x, p.y), "ninja");
+  assert.equal(m.cutoutHit({...s, cover: "ninja"}, a, p.x, p.y), null);
+  assert.ok(m.cutoutVisibility(s, a, "ninja") > 0);
+  assert.equal(a.ninja[96 * 192 + 179], 255);
+});
+
+test("bend is retained only in affine cutout payloads and omitted at zero", () => {
+  const s = {...m.clone(m.DEFAULT), background: "slate", cover: "none"};
+  s.ninja.bend = -42;
+  assert.equal(m.cutoutPose(s, true).ninja.bend, -42);
+  assert.equal(m.cutoutPose(s, false).ninja.bend, undefined);
+  assert.equal(m.legacyPose(s).ninja.bend, undefined);
+  s.ninja.bend = 0;
+  assert.equal(m.cutoutPose(s, true).ninja.bend, undefined);
+});

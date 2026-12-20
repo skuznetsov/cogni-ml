@@ -4,6 +4,14 @@
 .memory-frame canvas { width: 100%; }
 #memory-outline { position: absolute; pointer-events: none; border: 2px dashed #fff; box-shadow: 0 0 0 1px #283527; border-radius: 2px; transform-origin: center; }
 #memory-outline[hidden] { display: none; }
+#palm-handle { position: absolute; width: 44px; height: 44px; padding: 0; border: 0; background: transparent; transform: translate(-50%, -50%); display: grid; place-items: center; cursor: grab; touch-action: none; z-index: 2; }
+#palm-handle span { display: block; width: 19px; height: 19px; border: 2px solid white; border-radius: 50%; box-shadow: 0 0 0 1px #283527, inset 0 0 0 1px #283527; }
+#palm-handle:hover span { width: 22px; height: 22px; }
+#palm-handle.active span { width: 26px; height: 26px; }
+#palm-handle.active { cursor: grabbing; }
+#palm-handle:focus-visible span { outline: 3px solid #e6b444; outline-offset: 3px; }
+#arm-controls { margin-top: 16px; }
+#reset-bend { width: 100%; font-size: .8rem; margin-top: 8px; }
 .badge { background: #e6ebdd; color: #43573c; padding: 4px 9px; border-radius: 12px; font-weight: 600; }
 .memory-list { grid-template-columns: repeat(2, minmax(0,1fr)); margin-bottom: 10px; }
 .memory-list button { padding: 9px; }

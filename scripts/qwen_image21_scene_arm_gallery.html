@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arm study · Scene Lab</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #f5f4ed; color: #232f2b; font: 15px/1.5 system-ui, sans-serif; }
+  main { width: min(1060px, 94%); margin: clamp(16px, 4vw, 48px) auto; }
+  header, .tools, .panels, figcaption { display: flex; justify-content: space-between; gap: 14px; align-items: center; }
+  header, .tools { flex-wrap: wrap; }
+  small { font-size: 12px; font-weight: 700; color: #516746; text-transform: uppercase; letter-spacing: .12em; }
+  h1 { font: 500 clamp(28px, 4vw, 48px)/1.15 Georgia, serif; margin: 6px 0; letter-spacing: -.035em; }
+  .tools { padding: 12px 0; margin: 12px 0; border-block: 1px solid #d7d9cc; }
+  output { min-width: 5ch; text-align: center; font-weight: 650; font-size: 22px; font-variant-numeric: tabular-nums; }
+  input { flex: 1; min-width: 120px; height: 32px; accent-color: #476a4d; cursor: ew-resize; }
+  button, select { color: inherit; font: inherit; background: #fffef9; border: 1px solid #cad1c1; border-radius: 9px; padding: 8px 12px; cursor: pointer; }
+  button[aria-pressed=true] { color: #fff; background: #374f3d; }
+  figure { margin: 0; flex: 1; min-width: 0; }
+  figcaption { font-size: 17px; font-weight: 650; margin: 0 0 8px; }
+  a { font-size: 13px; color: #435f46; font-weight: 500; }
+  .view { position: relative; aspect-ratio: 1; overflow: hidden; border-radius: 14px; }
+  img { display: block; position: absolute; width: 100%; }
+  /* Each viewport displays the same unmodified 512 px native file. */
+  [data-view=ninja] img { width: 266.6667%; left: -27.0833%; top: -22.9167%; }
+  [data-view=hand] img { width: 533.3333%; left: -146.875%; top: -83.3333%; }
+  p { color: #57645b; max-width: 86ch; font-size: 14px; }
+  @media(max-width: 620px) {
+    .panels { display: grid; grid-template-columns: minmax(0, 1fr); }
+    .tools { gap: 6px; }
+    .presets { width: 100%; display: flex; gap: 6px; }
+    button { flex: 1; }
+  }
+</style>
+<main>
+  <header>
+    <div><small>Scene Lab · IMG_6322 / 072</small><h1>One elbow, two decoders</h1></div>
+    <select id="zoom" aria-label="View">
+      <option value="ninja">Ninja</option><option value="hand">Hand detail</option><option value="full">Full scene</option>
+    </select>
+  </header>
+  <div class="tools">
+    <output for="angle" id="reading">−40°</output>
+    <input type="range" id="angle" min="-55" max="35" value="-40" aria-label="Clockwise bend in degrees">
+    <div class="presets">
+      <button data-angle="-55">Lift</button>
+      <button data-angle="0">Original</button>
+      <button data-angle="35">Lower</button>
+    </div>
+  </div>
+  <div class="panels" data-view="ninja">
+    <figure>
+      <figcaption>Qwen Image 2.1 <a href="sweep/qwen/-40.png">Open PNG ↗</a></figcaption>
+      <div class="view"><img data-model="qwen" src="sweep/qwen/-40.png" alt="Qwen native view of the ninja"></div>
+    </figure>
+    <figure>
+      <figcaption>Ideogram 4.6 Dev <a href="sweep/ideogram/-40.png">Open PNG ↗</a></figcaption>
+      <div class="view"><img data-model="ideogram" src="sweep/ideogram/-40.png" alt="Ideogram native view of the ninja"></div>
+    </figure>
+  </div>
+  <p>Drag the slider or use the arrow keys to compare 91 saved poses. Each 512 × 512 frame uses the same observed arm and a manually placed elbow. The decoders reuse cached features without denoising. Hidden surfaces and new shadows are outside this study.</p>
+</main>
+<script>
+  const slider = document.querySelector("#angle"), zoom = document.querySelector("#zoom");
+  const presets = document.querySelectorAll("[data-angle]");
+  function update() {
+    const angle = slider.value;
+    document.querySelector("#reading").value = angle.replace("-", "−") + "°";
+    for (const b of presets) b.setAttribute("aria-pressed", b.dataset.angle === angle);
+    for (const img of document.images) {
+      img.src = "sweep/" + img.dataset.model + "/" + angle + ".png";
+      img.closest("figure").querySelector("a").href = img.src;
+    }
+  }
+  for (const b of presets) b.onclick = () => { slider.value = b.dataset.angle; update(); };
+  slider.oninput = update;
+  zoom.onchange = () => { document.querySelector(".panels").dataset.view = zoom.value; };
+  zoom.onchange();
+  update();
+</script>
+</html>

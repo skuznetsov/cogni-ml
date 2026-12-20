@@ -130,3 +130,49 @@ describe CutoutBank::Pose do
     end
   end
 end
+
+describe "Ninja arm pose" do
+  %w[qwen ideogram].each do |model|
+    it "bends only the registered arm in #{model} and keeps the original code and shutter" do
+      cutout_fixture(model) do |root, _, channels|
+        bank = CutoutBank.load(root, model)
+        pose = cutout_pose(15)
+        original = bank.compose(pose)
+        arm = pose["ninja"].as_h
+        arm["bend"] = JSON::Any.new(0_i64)
+        bank.compose(pose).should eq(original)
+        arm["bend"] = JSON::Any.new(-45_i64)
+        packet = CutoutBank::Packet.new(bank.compose(pose), channels)
+        packet.affine?.should be_true
+        packet.layer(1).should eq(CutoutBank::Packet.new(original, channels).layer(1))
+        offset = CutoutBank::AREA + 16*512 + 240
+        # The point (170.5,79.5) samples a radius of 20.5 sqrt(2) along +x.
+        hand = packet.index[offset + 79*512 + 170]
+        (hand >> 30).should eq(1)
+        (hand & 8191).should eq(((149.5 + 20.5*Math.sqrt(2))*32).round.to_u32)
+        ((hand >> 13) & 8191).should eq(99.5*32)
+        [{125, 94}, {177, 150}, {67, 50}, {141, 98}].each do |x, y|
+          fixed = packet.index[offset + y*512 + x]
+          (fixed & 8191).should eq(32*x)
+          ((fixed >> 13) & 8191).should eq(32*y)
+        end
+        pose["cover"] = JSON::Any.new("ninja")
+        hidden = bank.compose(pose)
+        CutoutBank::Packet.new(hidden, channels).layer(1).all?(&.zero?).should be_true
+        arm["bend"] = JSON::Any.new(35_i64)
+        bank.compose(pose).should eq(hidden)
+        pose["cover"] = JSON::Any.new("none")
+        arm["bend"] = JSON::Any.new(-55_i64)
+        bank.compose(pose).should_not eq(original)
+        ["-55.1", "35.1", "null", "true", %("15")].each do |bad|
+          arm["bend"] = JSON.parse(bad)
+          expect_raises(ArgumentError) { bank.compose(pose) }
+        end
+        arm.delete("bend")
+        bank.compose(pose).should eq(original)
+        pose["box"].as_h["bend"] = JSON::Any.new(0_i64)
+        expect_raises(ArgumentError) { bank.compose(pose) }
+      end
+    end
+  end
+end

@@ -113,6 +113,53 @@ shutter reproduced both packet and PNG. A quarter-turned rear square and
 a smaller enclosed square left no rear addresses or code. All 80 earlier
 grid files (40 packets and 40 PNGs) matched the saved fixtures.
 
+### Ninja arm control
+
+Select **Ninja** in **Separate cutouts**. Drag the ring over the visible
+palm, focus it and press an arrow key, or use the **Palm bend** slider.
+One gesture makes one history entry. **Reset arm** keeps the object's
+placement. **Decode scene** renders the current pose from cached features.
+The ring disappears when the palm is behind another layer. The slider
+can still pose the hidden arm and **Reveal** shows the new pose.
+
+Studio advertises `X-Scene-Arm: 1` with the registered cutout bank.
+Only `ninja` accepts optional numeric `bend`, from −55° to +35° clockwise.
+Zero retains the previous packet path. A bend uses the existing SLM2
+addresses and coverage, so the native replay reader needs no new fields.
+The elbow (150, 100) and palm (179, 96) are hand-placed in the 192²
+observation, with the top left corner at (0, 0). Invert the whole-object
+transform first. In the forearm sector, rotate the central ±32° rigidly
+and taper the angle to zero at ±115°, preserving radius. Both angular
+intervals stay monotone throughout the allowed range. Limit the effect
+to a 44 px disk with x ≥ 132 and y < 122 to exclude the body and knee.
+The same inverse map locates silhouette and decoder samples. The browser
+uses a nearest-neighbor proxy. Native rendering reads the original
+post-SiLU features and runs the final projection without denoising.
+
+| 512² on M2 Max, 91 poses at 1° intervals | Qwen | Ideogram |
+| --- | ---: | ---: |
+| First scene decode after loading codec | 2.74 s | 1.44 s |
+| Warm median including PNG | 57.85 ms | 36.92 ms |
+| Warm p95 including PNG | 60.38 ms | 38.34 ms |
+| Maximum hand centroid error | 0.45 px | 0.52 px |
+| Median hand silhouette IoU | 0.925 | 0.920 |
+| Minimum IoU, both at −40° | 0.873 | 0.875 |
+
+The timing excludes network and browser work. For each native frame on
+Slate, compare the distal silhouette to the rotated 0° observation.
+The detector uses summed RGB below 65% of the clean plate within a
+24–44 px annulus around the elbow, excluding the knee and upper arm.
+The reference has only 159/161 foreground pixels. This checks movement
+and gross shape. Individual finger fidelity, unobserved surfaces and new
+shadows remain unverified. No automatic landmark detector is involved.
+
+All 182 sweep frames matched the resting RGBA values outside the allowed
+region plus the one-pixel projection halo. Forty pose packets passed
+ownership checks and replayed byte-exact PNGs, including rotated and
+scaled poses, partial overlap, complete cover and reveal. The browser test
+also compared the original and bent packets and native PNGs across Undo
+and Redo. The prior 100 affine and 80 grid files matched byte for byte.
+
 ### Transfer and occlusion results
 
 The control uses the old rectangular context on the **same** plate and
@@ -296,7 +343,30 @@ done
 ```
 
 Inspect `comparison.html`, `affine-score.json`, `timings.json` and
-`verified-maps.json` in AFFINE. The older rectangular study uses a separate
+`verified-maps.json` in AFFINE. To exercise the arm control, reuse the
+same bank and inspect `comparison.html`, `arm-score.json`, `arm-timings.json`
+and `sweep-timings.json` in ARM. Add `--verify-only` to recheck saved
+outputs offline. For cold timing start with a fresh Studio process.
+
+```sh
+set -e
+ARM="$OUT/arm-study"
+mkdir "$ARM"
+for part in bank layers source; do ln -s "$OUT/$part" "$ARM/$part"; done
+python3 scripts/qwen_image21_scene_arm_verify.py "$ARM" --url "$URL" --sweep
+node benchmarks/image_studio/scene_lab_arm.cjs "$URL"
+for m in qwen ideogram; do
+  weights="$QWEN"
+  if [ "$m" = ideogram ]; then weights="$IDEOGRAM"; fi
+  dest="$ARM/replay/$m"
+  "$OUT/replay-cli" "$m" "$weights" "$dest" "$ARM/arm/$m/"*.slm
+  for f in "$ARM/arm/$m/"*.png; do
+    cmp "$f" "$dest/$(basename "$f")"
+  done
+done
+```
+
+The older rectangular study uses a separate
 output directory to avoid overwriting the report. For that study omit the cutout import
 and run the original checks after preparing and serving the original bank.
 

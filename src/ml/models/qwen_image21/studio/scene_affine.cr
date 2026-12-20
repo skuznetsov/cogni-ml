@@ -1,8 +1,8 @@
 module ML::QwenImage21::Studio
   class SceneCutout
-    record Pose, x : Float64, y : Float64, z : Int32, angle : Float64, scale : Float64 do
+    record Pose, x : Float64, y : Float64, z : Int32, angle : Float64, scale : Float64, bend : Float64 = 0.0 do
       def grid?
-        x == x.floor && y == y.floor && angle.zero? && scale == 1.0
+        x == x.floor && y == y.floor && angle.zero? && scale == 1.0 && bend.zero?
       end
 
       # Transform the rear square's center and half-extents into the
@@ -27,15 +27,40 @@ module ML::QwenImage21::Studio
         value.to_f64
       end
 
-      def self.parse(obj)
-        unless obj && obj.keys.all? { |key| {"x", "y", "z", "angle", "scale"}.includes?(key) }
+      def self.parse(obj, id)
+        unless obj && obj.keys.all? { |key| {"x", "y", "z", "angle", "scale"}.includes?(key) || (key == "bend" && id == "ninja") }
           raise ArgumentError.new("invalid transform")
         end
         z = obj["z"]?.try(&.as_i64?)
         raise ArgumentError.new("invalid object z") unless z && 1 <= z <= 2
         new(number(obj, "x", 0, 20), number(obj, "y", 0, 20), z.to_i,
-          number(obj, "angle", -180, 180, 0.0), number(obj, "scale", 0.5, 1.5, 1.0))
+          number(obj, "angle", -180, 180, 0.0), number(obj, "scale", 0.5, 1.5, 1.0),
+          number(obj, "bend", -55, 35, 0.0))
       end
+    end
+
+    # Inverse of the registered ninja arm's angular warp. Pixel centers
+    # are at half-integers in the observation. The central sector rotates
+    # rigidly. Two monotone sectors taper into the pinned upper sleeve.
+    # The crop below the forearm belongs to the knee, even on an upswing.
+    private def arm_source(u, v, bend)
+      return {u, v} if u < 131.5 || v >= 121.5
+      dx, dy = u - 149.5, v - 99.5
+      return {u, v} if dx*dx + dy*dy > 44*44
+      theta = Math.atan2(dy, dx)*180/Math::PI
+      return {u, v} if theta.abs >= 115
+      weight = if theta < bend - 32
+                 (theta + 115)/(83 + bend)
+               elsif theta > bend + 32
+                 (115 - theta)/(83 - bend)
+               else
+                 1.0
+               end
+      delta = -bend*weight*Math::PI/180
+      c, s = Math.cos(delta), Math.sin(delta)
+      x, y = 149.5 + dx*c - dy*s, 99.5 + dx*s + dy*c
+      return nil if x < 131.5 || y >= 121.5
+      {x, y}
     end
 
     private def coverage(mask, u, v)
@@ -49,6 +74,7 @@ module ML::QwenImage21::Studio
     # coordinates themselves clamp to the patch to avoid reading another row.
     private def paint_affine(index, slot, pose)
       mask = @masks[LAYERS[slot]]
+      flex = slot == 0 && !pose.bend.zero?
       cx, cy = pose.x*16 + 96, pose.y*16 + 96
       theta = pose.angle*Math::PI/180
       cos, sin = Math.cos(theta), Math.sin(theta)
@@ -64,6 +90,12 @@ module ML::QwenImage21::Studio
           u = a*dx + b*dy + 95.5
           v = a*dy - b*dx + 95.5
           next unless -1 < u < TILE && -1 < v < TILE
+          if flex
+            source = arm_source(u, v, pose.bend)
+            next unless source
+            u, v = source
+            next unless -1 < u < TILE && -1 < v < TILE
+          end
           x, y = u.floor.to_i, v.floor.to_i
           tx, ty = u - x, v - y
           top = (1 - tx)*coverage(mask, x, y) + tx*coverage(mask, x + 1, y)

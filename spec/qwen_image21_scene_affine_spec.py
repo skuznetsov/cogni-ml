@@ -4,7 +4,9 @@ import unittest
 
 import numpy as np
 
+import qwen_image21_scene_affine_packet as packet
 import qwen_image21_scene_affine_score as score
+import qwen_image21_scene_arm_verify as arm
 
 
 class AffineScoreSpec(unittest.TestCase):
@@ -70,6 +72,121 @@ class AffineScoreSpec(unittest.TestCase):
         for pose in (dict(x=0, y=0, scale=0), dict(x=0, y=0, angle=float("nan"))):
             with self.assertRaises(ValueError):
                 score.parameters(pose)
+
+
+class BentPacketSpec(unittest.TestCase):
+    @staticmethod
+    def fixture():
+        pose = dict(
+            ninja=dict(x=2, y=2, z=2, bend=25),
+            box=dict(x=9, y=5, z=1),
+            background="plate",
+            cover="none",
+        )
+        names = ("plate", *packet.LAYERS)
+        codes = {
+            name: np.full((1024 if i == 0 else 144) * 64, i + 1, dtype="<u4")
+            for i, name in enumerate(names)
+        }
+        y, x = np.indices((192, 192))
+        masks = {
+            "ninja-cutout": ((x > 40) & (y > 40) & (y < 150)).astype(int),
+            "box-cutout": np.ones((192, 192)),
+            "shutter": np.ones((192, 192)),
+        }
+        return pose, codes, masks
+
+    @staticmethod
+    def encode(pose, codes, masks):
+        # Construct a synthetic packet, then mutate individual fields in tests.
+        front = 0 if pose["ninja"]["z"] > pose["box"]["z"] else 1
+        upper = (
+            front if pose["cover"] == "none" else ("ninja", "box").index(pose["cover"])
+        )
+        top_slot = front if pose["cover"] == "none" else 2
+        poses = (pose["ninja"], pose["box"])
+        maps = []
+        for index, slot in ((upper, top_slot), (1 - upper, 1 - upper)):
+            bend = pose["ninja"].get("bend", 0) if slot == 0 else 0
+            u, v, alpha = packet._project(
+                poses[index], masks[packet.LAYERS[slot]], bend
+            )
+            quant = np.floor(alpha + 0.5).astype("<u4")
+            words = ((slot + 1) << 30) | (quant << 26)
+            words |= np.floor(u.clip(0, 191) * 32 + 0.5).astype("<u4")
+            words |= np.floor(v.clip(0, 191) * 32 + 0.5).astype("<u4") << 13
+            words[quant == 0] = 0
+            if maps:
+                words[((maps[0] >> 26) & 15) == 15] = 0
+                if top_slot != 0 and packet._encloses(poses[upper], poses[1 - upper]):
+                    words[:] = 0
+            maps.append(words)
+        visible = {
+            slot + 1
+            for slot in range(3)
+            if any(np.any(w >> 30 == slot + 1) for w in maps)
+        }
+        raw = b"SLM2" + (64).to_bytes(4, "little")
+        for i, name in enumerate(("plate", *packet.LAYERS)):
+            raw += (
+                codes[name].tobytes() if i == 0 or i in visible else bytes(144 * 64 * 4)
+            )
+        return raw + b"".join(w.astype("<u4").tobytes() for w in reversed(maps))
+
+    def test_pinned_pixel_guard(self):
+        fixed = arm.fixed_pixels(arm.cases()["rest"])
+        rest = np.zeros((512, 512, 4), dtype=np.uint8)
+        changed = rest.copy()
+        changed[128, 211, 0] = 1  # Palm
+        self.assertEqual(arm.compare(changed, rest, fixed), 1)
+        for x, y in [(154, 125), (180, 165), (318, 350)]:  # Shoulder, knee, panel
+            altered = changed.copy()
+            altered[y, x, 3] = 1
+            with self.assertRaisesRegex(ValueError, "pinned region"):
+                arm.compare(altered, rest, fixed)
+
+    def test_inverse_angle_and_bounds(self):
+        u = np.array([179.5, 130.5, 149.5, 194.5])
+        v = np.array([99.5, 99.5, 145.5, 99.5])
+        a, b, valid = packet._bend_indices(u.copy(), v.copy(), 25)
+        self.assertAlmostEqual(a[0], 149.5 + 30 * np.cos(np.radians(25)))
+        self.assertAlmostEqual(b[0], 99.5 - 30 * np.sin(np.radians(25)))
+        np.testing.assert_array_equal(a[1:], u[1:])
+        np.testing.assert_array_equal(b[1:], v[1:])
+        self.assertTrue(valid.all())
+
+    def test_packet_rejects_straight_tampered_and_wrong_slot(self):
+        pose, codes, masks = self.fixture()
+        raw = self.encode(pose, codes, masks)
+        packet.validate(raw, codes, masks, pose, 64)
+        straight = dict(pose, ninja=dict(pose["ninja"], bend=0))
+        with self.assertRaises(ValueError):
+            packet.validate(self.encode(straight, codes, masks), codes, masks, pose, 64)
+        offset = len(raw) - 2 * packet.AREA * 4
+        words = np.frombuffer(raw, dtype="<u4", offset=offset).copy()
+        index = np.flatnonzero(words)[0]
+        for change in (1 << 13, 3 << 30):
+            modified = words.copy()
+            modified[index] ^= change
+            with self.assertRaises(ValueError):
+                packet.validate(
+                    raw[:offset] + modified.tobytes(), codes, masks, pose, 64
+                )
+
+    def test_bend_validation_and_shutter(self):
+        pose, codes, masks = self.fixture()
+        for bend in (True, None, "2", float("nan"), float("inf"), -56, 36):
+            bad = dict(pose, ninja=dict(pose["ninja"], bend=bend))
+            with self.assertRaises(ValueError):
+                packet.validate(self.encode(pose, codes, masks), codes, masks, bad, 64)
+        bad = dict(pose, box=dict(pose["box"], bend=0))
+        with self.assertRaises(ValueError):
+            packet.validate(self.encode(pose, codes, masks), codes, masks, bad, 64)
+        covered = dict(pose, cover="ninja")
+        raw = self.encode(covered, codes, masks)
+        packet.validate(raw, codes, masks, covered, 64)
+        straight = dict(covered, ninja=dict(covered["ninja"], bend=0))
+        self.assertEqual(raw, self.encode(straight, codes, masks))
 
 
 if __name__ == "__main__":

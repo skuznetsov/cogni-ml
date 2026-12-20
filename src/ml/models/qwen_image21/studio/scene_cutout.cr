@@ -127,7 +127,7 @@ module ML::QwenImage21::Studio
         return legacy.compose(fields, plate: background)
       end
       raise ArgumentError.new("expected both observed objects") unless fields.size == 2
-      poses = SceneMemory::IDS.map { |id| Pose.parse(fields[id]?.try(&.as_h?)) }
+      poses = SceneMemory::IDS.map { |id| Pose.parse(fields[id]?.try(&.as_h?), id) }
       affine = !poses.all?(&.grid?)
       bytes = Bytes.new(Packet.size(@channels, affine))
       bytes[0, 4].copy_from((affine ? "SLM2" : "SLM1").to_slice)
