@@ -761,12 +761,34 @@ module ML::Ideogram46::Metal::VaeDecode
         normalized_features(input, side, side)
       end
 
-      # Consume fresh scratch only. SiLU modifies its input in place.
+      # Compatibility entry point for callers holding normalized scratch.
       def project_scene!(features : ML::Tensor) : Array(Float32)
+        validate_scene_features(features)
+        Kernels.silu(features)
+        project_scene_activations(features)
+      end
+
+      # Activate once in object coordinates. The scene renderer never mutates
+      # this cache after publication, including during subpixel resampling.
+      def scene_activations(values : Array(Float32), grid : Int32) : ML::Tensor
+        features = scene_features(values, grid)
+        Kernels.silu(features)
+        features
+      end
+
+      private def validate_scene_features(features : ML::Tensor) : Nil
         unless features.on_gpu? && features.dtype.f32? && features.shape == ML::Shape.new(1, 512, 512, 128)
           raise ArgumentError.new("invalid scene feature grid")
         end
-        project!(features, TOKEN_GRID * PATCH_SIZE, TOKEN_GRID * PATCH_SIZE)
+      end
+
+      def project_scene_activations(features : ML::Tensor) : Array(Float32)
+        validate_scene_features(features)
+        project_activated(features, TOKEN_GRID * PATCH_SIZE, TOKEN_GRID * PATCH_SIZE)
+      end
+
+      def round_scene_projection!(output : ML::Tensor) : Nil
+        Kernels.round_bf16(output)
       end
 
       def preview_anchor(values : Array(Float32)) : {ML::Tensor, Array(Float32)}
@@ -824,8 +846,12 @@ module ML::Ideogram46::Metal::VaeDecode
       end
 
       private def project!(activation : ML::Tensor, latent_height : Int32, latent_width : Int32) : Array(Float32)
-        rows = latent_height > TOKEN_GRID * PATCH_SIZE || latent_width > TOKEN_GRID * PATCH_SIZE ? 16 : nil
         Kernels.silu(activation)
+        project_activated(activation, latent_height, latent_width)
+      end
+
+      private def project_activated(activation : ML::Tensor, latent_height : Int32, latent_width : Int32) : Array(Float32)
+        rows = latent_height > TOKEN_GRID * PATCH_SIZE || latent_width > TOKEN_GRID * PATCH_SIZE ? 16 : nil
         activation = @conv_out.forward(activation, rows_per_command: rows)
         assert_shape!(activation, latent_height * 8, latent_width * 8, OUTPUT_CHANNELS, "output")
         activation.to_cpu!

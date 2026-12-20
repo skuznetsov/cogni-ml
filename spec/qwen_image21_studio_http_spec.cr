@@ -324,6 +324,12 @@ describe ML::QwenImage21::Studio::App do
     pose = {ninja: {x: 2, y: 3, z: 1}, box: {x: 17, y: 4, z: 2}, background: "slate", cover: "box"}
     {"qwen" => 64, "ideogram" => 128}.each do |codec, channels|
       base = "/api/scene-lab/memory/#{codec}"
+      server.request("GET", "#{base}/background.png").headers["X-Scene-Affine"].should eq("1")
+      transformed = pose.merge(ninja: {x: 1.25, y: 3, z: 2, scale: 1.25, angle: -45})
+      affine = server.request("POST", "#{base}/cutout-latent", transformed.to_json)
+      affine.status_code.should eq(200)
+      affine.body.byte_slice(0, 4).should eq("SLM2")
+      server.request("POST", "#{base}/plate-decode", transformed.merge(cover: "none").to_json).status_code.should eq(400)
       server.request("GET", "#{base}/background.png").headers["X-Scene-Cutout"].should eq("1")
       server.request("GET", "#{base}/sand.f32").body.bytesize.should eq(1024 * channels * 4)
       server.request("GET", "#{base}/ninja-cutout.png").headers["Content-Type"].should eq("image/png")

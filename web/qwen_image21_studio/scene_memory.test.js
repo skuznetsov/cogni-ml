@@ -80,3 +80,60 @@ test("scene snapshots preserve background and shutter without sharing poses", ()
   assert.equal(s.background, "sand"); assert.equal(s.cover, "ninja");
   assert.notEqual(next.ninja.x, s.ninja.x);
 });
+
+test("affine coordinates rotate clockwise around the crop center and invert", () => {
+  const t = m.transform({x: 2.25, y: 3.5, angle: 90, scale: 1.5});
+  const center = m.world(t, 96, 96), right = m.world(t, 112, 96);
+  assert.deepEqual(center, {x: 132, y: 152});
+  assert.ok(Math.abs(right.x - 132) < 1e-9);
+  assert.ok(Math.abs(right.y - 176) < 1e-9);
+  const p = m.local(t, right.x, right.y);
+  assert.ok(Math.abs(p.x - 112) < 1e-9 && Math.abs(p.y - 96) < 1e-9);
+});
+
+test("affine hit testing and shutter follow the same pose", () => {
+  const a = masks(), s = {ninja: {x: 2.25, y: 3.5, z: 2, angle: 90, scale: 0.5},
+    box: {x: 18, y: 15, z: 1}, cover: "none"};
+  a.ninja[96 * 192 + 112] = 255;
+  const p = m.world(m.transform(s.ninja), 112.5, 96.5);
+  assert.equal(m.cutoutHit(s, a, p.x, p.y), "ninja");
+  assert.equal(m.cutoutHit({...s, cover: "ninja"}, a, p.x, p.y), null);
+  assert.equal(m.cutoutHit(s, a, -1, 0), null);
+});
+
+test("cutout visibility accounts for clipping and transformed shutter", () => {
+  const a = masks(); a.ninja.fill(255);
+  const s = {ninja: {x: 20, y: 20, z: 2, scale: 1.5, angle: 0},
+    box: {x: 0, y: 0, z: 1}, cover: "none"};
+  const v = m.cutoutVisibility(s, a, "ninja");
+  assert.ok(v > 0 && v < 1);
+  assert.equal(m.cutoutVisibility({...s, cover: "ninja"}, a, "ninja"), 0);
+});
+
+test("affine payload omits defaults; legacy payload rounds without mutating the scene", () => {
+  const s = {...m.clone(m.DEFAULT), background: "sand", cover: "box"};
+  s.ninja = {...s.ninja, x: 2 + 1 / 64, angle: 0, scale: 1};
+  s.box = {...s.box, angle: -45, scale: 1.25};
+  assert.equal(m.fine(2 + 0.01), 2 + 1 / 64);
+  assert.deepEqual(m.cutoutPose(s, true).ninja, {x: 2 + 1 / 64, y: 4, z: 1});
+  assert.deepEqual(m.cutoutPose(s, true).box, s.box);
+  assert.deepEqual(m.cutoutPose(s, false).ninja, {x: 2, y: 4, z: 1});
+  assert.deepEqual(m.legacyPose(s).box, {x: 18, y: 15, z: 2});
+  assert.equal(s.box.angle, -45);
+});
+
+test("an opaque square hides the rear crop across quarter turns and fractional edges", () => {
+  const front = {x: 2.015625, y: 2.5, angle: 21, scale: 0.93};
+  assert(m.encloses(front, {...front, angle: 111}));
+  assert(m.encloses(front, {...front, angle: -5, scale: 0.6}));
+  assert(!m.encloses(front, {...front, angle: 111, x: 2.03125}));
+});
+
+test("a fully covered crop has no clickable or visible half-pixel edge", () => {
+  const a = masks(); a.ninja.fill(255); a.box.fill(255);
+  const box = {x: 2.03125, y: 2.03125, angle: 0, z: 2};
+  const s = {box, ninja: {...box, angle: 90, z: 1}, cover: "none"};
+  assert.equal(m.cutoutVisibility(s, a, "ninja"), 0);
+  assert.equal(m.cutoutHit(s, a, 224.5, 170.5), null);
+  assert.equal(m.cutoutHit(s, a, 151, 101), "box");
+});

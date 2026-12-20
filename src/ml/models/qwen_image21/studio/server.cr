@@ -215,6 +215,7 @@ module ML::QwenImage21::Studio
       end
       response = context.response
       response.headers["X-Scene-Cutout"] = "1" if layers
+      response.headers["X-Scene-Affine"] = "1" if layers
       response.headers["X-Scene-Ms"] = (Time.instant - start).total_milliseconds.round(3).to_s
       response.content_type = decode || action.ends_with?(".png") ? "image/png" : "application/octet-stream"
       response.content_length = bytes.size

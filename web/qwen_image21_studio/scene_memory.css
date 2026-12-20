@@ -1,14 +1,16 @@
 .memory-layout { max-width: 1190px; grid-template-columns: minmax(0, 1fr) minmax(280px, 330px); }
 .memory-layout .canvas-wrap { padding: clamp(12px, 2vw, 24px); }
-.memory-frame { width: min(100%, 570px); position: relative; }
+.memory-frame { width: min(100%, 570px); position: relative; overflow: hidden; }
 .memory-frame canvas { width: 100%; }
-#memory-outline { position: absolute; pointer-events: none; border: 2px dashed #fff; box-shadow: 0 0 0 1px #283527; border-radius: 2px; }
+#memory-outline { position: absolute; pointer-events: none; border: 2px dashed #fff; box-shadow: 0 0 0 1px #283527; border-radius: 2px; transform-origin: center; }
 #memory-outline[hidden] { display: none; }
 .badge { background: #e6ebdd; color: #43573c; padding: 4px 9px; border-radius: 12px; font-weight: 600; }
 .memory-list { grid-template-columns: repeat(2, minmax(0,1fr)); margin-bottom: 10px; }
 .memory-list button { padding: 9px; }
 .visibility { background: #e8ebdf; border-radius: 9px; padding: 10px; margin: 0 0 17px; font-size: .8rem; line-height: 1.45; }
 #front { font-size: .8rem; margin-top: 8px; width: 100%; }
+#reset-transform { font-size: .8rem; width: 100%; margin-top: 8px; }
+#position-hint { margin: 8px 0; font-size: .75rem; }
 .native-stage { margin-top: 22px; }
 .native-stage .stage-head button, #decode { background: #53694b; color: #fffef8; font-size: .82rem; }
 .native-placeholder { padding: 22px 16px; text-align: center; color: var(--muted); font-size: .85rem; }

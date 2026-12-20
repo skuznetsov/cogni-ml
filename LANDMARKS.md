@@ -6,6 +6,19 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab affine decoder features, 2026-12-20]
+
+[Method, tradeoffs and replay](docs/latent_scene_memory.md#affine-cutouts).
+Cache immutable post-SiLU layers. Keep the last convolution's nine taps
+in object coordinates inside opaque regions and mix features at seams.
+Rotating the grid alone raised panel MAE at 90° to 7.67/6.16 for
+Qwen/Ideogram. Local taps gave zero interior error for the observed
+handle and panel at ±90° and a 1 px shift. Fractional transforms still
+lost up to 3/10 and 2/10 source OCR words. Check full enclosure before
+rasterization to prevent rear codes leaking through coincident edges.
+50 native PNG replays and 80 legacy files matched byte for byte. Recheck
+after bank, mask, pose, packet, VAE, Metal or OCR changes and on new views.
+
 ### [Scene Lab separate cutouts, 2026-12-20]
 
 [Method and replay](docs/latent_scene_memory.md#separate-cutouts).

@@ -10,7 +10,8 @@ lease = ML::Metal::ProcessLease.acquire
 begin
   decoder = Renderer.new(model, weights)
   ARGV.each do |file|
-    abort "invalid SLM file size" unless File.size(file) == Layers::Packet.size(model == "qwen" ? 64 : 128)
+    channels = model == "qwen" ? 64 : 128
+    abort "invalid SLM file size" unless File.size(file).in?({Layers::Packet.size(channels), Layers::Packet.size(channels, true)})
     pixels = decoder.render(File.read(file).to_slice)
     ML::PNG.write(File.join(dest, File.basename(file, ".slm") + ".png"), pixels, 512, 512, alpha: true)
   end

@@ -1,4 +1,5 @@
 require "./scene_memory"
+require "./scene_affine"
 
 module ML::QwenImage21::Studio
   # Keep separate VAE inputs until the last decoder block. The visibility map
@@ -18,17 +19,41 @@ module ML::QwenImage21::Studio
       getter bytes : Bytes
       getter channels : Int32
 
-      def self.size(channels)
-        8 + (1024 + 3*144)*channels*4 + AREA*4
+      getter? affine : Bool
+
+      def self.size(channels, affine = false)
+        8 + (1024 + 3*144)*channels*4 + AREA*(affine ? 8 : 4)
       end
 
       def initialize(@bytes : Bytes, @channels : Int32)
-        unless @channels.in?({64, 128}) && @bytes.size == Packet.size(@channels) &&
-               @bytes[0, 4] == "SLM1".to_slice && IO::ByteFormat::LittleEndian.decode(UInt32, @bytes[4, 4]) == @channels
-          raise ArgumentError.new("invalid SLM1 header or size")
+        @affine = @bytes.size >= 4 && @bytes[0, 4] == "SLM2".to_slice
+        unless @channels.in?({64, 128}) && @bytes.size == Packet.size(@channels, @affine) &&
+               (@affine || @bytes[0, 4] == "SLM1".to_slice) && IO::ByteFormat::LittleEndian.decode(UInt32, @bytes[4, 4]) == @channels
+          raise ArgumentError.new("invalid scene header or size")
         end
-        @index = Slice(UInt32).new(@bytes.to_unsafe.+(@bytes.size - AREA*4).as(UInt32*), AREA)
-        raise ArgumentError.new("invalid feature address") if @index.any? { |v| v >= AREA + 3*PATCH }
+        count = @affine ? 2*AREA : AREA
+        @index = Slice(UInt32).new(@bytes.to_unsafe.+(@bytes.size - count*4).as(UInt32*), count)
+        if @affine
+          @index.each do |v|
+            next if v.zero?
+            if (v >> 30).zero? || ((v >> 26) & 15).zero? || (v & 8191) > 6112 || ((v >> 13) & 8191) > 6112
+              raise ArgumentError.new("invalid affine address")
+            end
+          end
+        elsif @index.any? { |v| v >= AREA + 3*PATCH }
+          raise ArgumentError.new("invalid feature address")
+        end
+      end
+
+      def used_slots
+        used = StaticArray(Bool, 4).new(false)
+        used[0] = true
+        if @affine
+          @index.each { |v| used[v >> 30] = true }
+        else
+          @index.each { |v| used[1 + (v.to_i - AREA)//PATCH] = true if v >= AREA }
+        end
+        used
       end
 
       def layer(i : Int32) : Bytes
@@ -82,7 +107,7 @@ module ML::QwenImage21::Studio
     private def paint(index, slot, pose)
       mask = @masks[LAYERS[slot]]
       TILE.times do |row|
-        offset = (pose.y*16 + row)*SIDE + pose.x*16
+        offset = (pose.y.to_i*16 + row)*SIDE + pose.x.to_i*16
         TILE.times do |col|
           src = row*TILE + col
           index[offset + col] = (AREA + slot*PATCH + src).to_u32 if mask[src] == 255
@@ -96,27 +121,32 @@ module ML::QwenImage21::Studio
       cover = fields.delete("cover").try(&.as_s?)
       raise ArgumentError.new("invalid plate") unless PLATES.includes?(plate)
       raise ArgumentError.new("invalid shutter") unless {"none", "ninja", "box"}.includes?(cover)
-      poses = SceneMemory.placements(fields)
       background = @assets["#{plate}.f32"]
       if legacy
         raise ArgumentError.new("legacy control does not support shutters") unless cover == "none"
         return legacy.compose(fields, plate: background)
       end
-      bytes = Bytes.new(Packet.size(@channels))
-      bytes[0, 4].copy_from("SLM1".to_slice)
+      raise ArgumentError.new("expected both observed objects") unless fields.size == 2
+      poses = SceneMemory::IDS.map { |id| Pose.parse(fields[id]?.try(&.as_h?)) }
+      affine = !poses.all?(&.grid?)
+      bytes = Bytes.new(Packet.size(@channels, affine))
+      bytes[0, 4].copy_from((affine ? "SLM2" : "SLM1").to_slice)
       IO::ByteFormat::LittleEndian.encode(@channels.to_u32, bytes[4, 4])
       packet = Packet.new(bytes, @channels)
       packet.layer(0).copy_from(background)
       index = packet.index
-      AREA.times { |i| index[i] = i.to_u32 }
       front = poses[0].z > poses[1].z ? 0 : 1
-      paint(index, 1 - front, poses[1 - front])
-      paint(index, front, poses[front])
-      paint(index, 2, poses[cover == "ninja" ? 0 : 1]) unless cover == "none"
-      visible = StaticArray(Bool, 3).new(false)
-      index.each { |v| visible[(v.to_i - AREA)//PATCH] = true if v >= AREA }
+      if affine
+        affine_maps(index, poses, front, cover)
+      else
+        AREA.times { |i| index[i] = i.to_u32 }
+        paint(index, 1 - front, poses[1 - front])
+        paint(index, front, poses[front])
+        paint(index, 2, poses[cover == "ninja" ? 0 : 1]) unless cover == "none"
+      end
+      visible = packet.used_slots
       LAYERS.each_with_index do |id, slot|
-        packet.layer(slot + 1).copy_from(@assets[id + ".f32"]) if visible[slot]
+        packet.layer(slot + 1).copy_from(@assets[id + ".f32"]) if visible[slot + 1]
       end
       bytes
     end

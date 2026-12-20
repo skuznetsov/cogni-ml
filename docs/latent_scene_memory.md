@@ -1,7 +1,7 @@
 # Object memory in Scene Lab
 
 Open **Object memory** from Scene Lab or go to `/scene-lab/memory`. Select
-Ninja or Box, drag by whole 16 px tokens, cover the selection, then reveal it
+Ninja or Box, drag it, cover the selection, then reveal it
 or undo the move. The list keeps a fully hidden object selectable. Undo
 and Redo restore poses, background and shutter in the current tab. Only
 the bank survives a page reload. **Layout proxy** uses 2D images for
@@ -29,9 +29,9 @@ code per object, its coverage and a separate 32² code per background.
 The destination never enters the stored object code.
 
 The decoder keeps each layer's spatial context through its last
-normalization. A Metal kernel gathers visible feature vectors into fresh
-512² scratch (144 channels for Qwen, 128 for Ideogram). Only then does
-the original SiLU and 3 × 3 output convolution run. No denoising or RGB
+normalization and SiLU activation. A Metal kernel gathers visible feature
+vectors into fresh 512² scratch (144 channels for Qwen, 128 for Ideogram).
+The last 3 × 3 convolution projects the scene once. No denoising or RGB
 compositing follows. The resident renderer caches one codec, one plate
 and three foreground slots by exact input bytes. Moving a layer reuses
 its immutable features. Switching codec releases the previous renderer.
@@ -39,13 +39,79 @@ The box wins depth ties. A shutter covers the selected square in full,
 including holes. This allows the panel to be hidden in its entirety.
 
 **Object** exports the selected float32 array. Coverage stays in the bank.
-**Scene** exports a replayable visible frame. Its `SLM1` format consists
+**Scene** exports a replayable visible frame. For poses on the original
+16 px grid with no rotation or scaling, the `SLM1` format consists
 of four magic bytes, a little-endian uint32 channel count (64 or 128),
 HWC float32 arrays for the background, ninja, panel and shutter in that
 order, then 512² little-endian uint32 indices into the concatenated
 feature planes. Fully hidden slots are zeroed. A partially visible slot
 contains its entire code. Keep the bank to edit or reveal a hidden layer.
 The exported frame alone cannot restore zeroed slots.
+
+### Affine cutouts
+
+In **Separate cutouts**, drag or use the sliders in 0.25 px increments.
+Arrow keys on the canvas move the selection by 1 px, Shift + arrow by
+0.25 px. Rotation is clockwise from −180° to 180° and scale ranges from
+50% to 150%. Both use the center of the 192² observation. The canvas
+clips transformed corners. Each pose reads the original cached features
+so a sequence of resamplings cannot accumulate blur. The proxy is immediate.
+Use **Decode scene** for the native result. Older servers and rectangular
+modes retain 16 px grid placement.
+
+The server advertises `X-Scene-Affine: 1`. Pose x and y stay in token units
+and allow fractions. Optional angle and scale default to 0 and 1.
+Off-grid or transformed scenes use `SLM2` with the same latent slots as
+`SLM1` and two 512² little-endian uint32 maps, back then front. Zero
+leaves the previous layer in place. Nonzero entries encode
+`(slot << 30) | (coverage << 26) | (v << 13) | u`. Slots 1–3 select
+ninja, panel and shutter. Coverage is 1–15, and u and v are clamped
+1/32 px coordinates from 0 to 6112. Test complete enclosure by an opaque
+square before rasterization. Otherwise coincident antialiased boundaries
+can expose a hidden slot, even when one square is rotated by 90°.
+
+Rotating only the feature grid turns the decoder's directional filters
+relative to the object. At 90° this gave interior panel RGB MAE of
+7.67 for Qwen and 6.16 for Ideogram. The renderer now samples all nine
+projection taps in object coordinates in opaque interiors. It uses
+Catmull–Rom interpolation of cached activations, falling back to bilinear
+at the edge of the stored patch. At seams it blends bilinear feature
+samples and uses the scene-space convolution. On the first 11 transformed
+poses, cubic sampling reduced mean panel MAE after inverse registration
+from 4.76 to 3.70 for Qwen and 5.44 to 4.32 for Ideogram versus object-space
+bilinear sampling. Mean handle edge F1 fell from 0.996 to 0.986 and from
+0.998 to 0.991 respectively. The choice favors small text.
+
+Results below include three additional poses. The numeric reference is
+an independently transformed isolated native decode, with a 4 px erosion
+of opaque interiors. OCR counts distinct words from the observed panel
+after registering the output back to the original orientation. This adds
+a second sampling step. The report includes a resampling control.
+
+| 512² on M2 Max | Qwen | Ideogram |
+| --- | ---: | ---: |
+| First decode after loading codec | 2.76 s | 1.53 s |
+| Warm median, 14 transformed decodes | 66.5 ms | 44.2 ms |
+| Median packet assembly alone | 1.04 ms | 1.05 ms |
+| Mean handle edge F1 within 2 px | 0.989 | 0.993 |
+| Panel words at 1 px and ±90° | 10/10 | 10/10 |
+| Panel words at 45° | 8/10 | 10/10 |
+| Panel words at 75% scale | 8/10 | 8/10 |
+
+Server decode times include PNG encoding and exclude the browser and
+network. The 1 px and ±90° cases had zero interior RGB error on the
+handle and panel. Other transforms retained 7–10 and 8–10 words
+respectively. These results cover the observed handle and panel only.
+They give no guarantee for arbitrary small text or new viewpoints.
+
+Across 15 poses and 10 guard states per codec, all 50 packets passed
+independent map and slot checks and all 50 PNGs replayed byte for byte.
+All RGBA samples outside nonzero coverage plus the 3 × 3 projection
+footprint matched the clean plate. A 50% silhouette alone can exclude
+blended edge pixels. Returning to the original pose and removing the
+shutter reproduced both packet and PNG. A quarter-turned rear square and
+a smaller enclosed square left no rear addresses or code. All 80 earlier
+grid files (40 packets and 40 PNGs) matched the saved fixtures.
 
 ### Transfer and occlusion results
 
@@ -205,8 +271,33 @@ done
 ```
 
 Inspect `comparison.html`, `cutout-score.json`, `proof/verified.json` and
-`switch-while-covered.json` in OUT. The older rectangular study uses a separate output directory
-to avoid overwriting the report. For that study omit the cutout import
+`switch-while-covered.json` in OUT. For the affine study use a new report
+directory and the same bank. The verifier also needs SciPy. To check
+backward compatibility across versions, point PREVIOUS to the saved
+cutout run from the previous build with the same bank and weights.
+
+```sh
+set -e
+AFFINE="$OUT/affine-study"
+mkdir "$AFFINE"
+for part in bank layers source; do ln -s "$OUT/$part" "$AFFINE/$part"; done
+python3 scripts/qwen_image21_scene_affine_verify.py "$AFFINE" --url "$URL" --previous "${PREVIOUS:-$OUT}"
+python3 scripts/qwen_image21_scene_affine_score.py "$AFFINE" --ocr "$OUT/ocr"
+node benchmarks/image_studio/scene_lab_affine.cjs "$URL"
+for m in qwen ideogram; do
+  weights="$QWEN"
+  if [ "$m" = ideogram ]; then weights="$IDEOGRAM"; fi
+  dest="$AFFINE/replay/$m"
+  "$OUT/replay-cli" "$m" "$weights" "$dest" "$AFFINE/affine/$m/"*.slm "$AFFINE/guards/$m/"*.slm
+  for f in "$AFFINE/affine/$m/"*.png "$AFFINE/guards/$m/"*.png; do
+    cmp "$f" "$dest/$(basename "$f")"
+  done
+done
+```
+
+Inspect `comparison.html`, `affine-score.json`, `timings.json` and
+`verified-maps.json` in AFFINE. The older rectangular study uses a separate
+output directory to avoid overwriting the report. For that study omit the cutout import
 and run the original checks after preparing and serving the original bank.
 
 ```sh

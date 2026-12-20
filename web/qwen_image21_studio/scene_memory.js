@@ -4,6 +4,50 @@
   const DEFAULT = {ninja: {x: 2, y: 4, z: 1}, box: {x: 18, y: 15, z: 2}};
   const clone = s => ({...s, ...Object.fromEntries(IDS.map(id => [id, {...s[id]}]))});
   const clamp = n => Math.max(0, Math.min(MAX, Math.round(n)));
+  const fine = n => Math.max(0, Math.min(MAX, Math.round(n * 64) / 64));
+  function transform(p) {
+    const radians = (p.angle || 0) * Math.PI / 180, scale = p.scale ?? 1;
+    const c = Math.cos(radians), s = Math.sin(radians);
+    return {cx: p.x * STEP + 96, cy: p.y * STEP + 96, c, s, scale};
+  }
+  function local(t, x, y) {
+    const dx = (x - t.cx) / t.scale, dy = (y - t.cy) / t.scale;
+    return {x: 96 + t.c * dx + t.s * dy, y: 96 - t.s * dx + t.c * dy};
+  }
+  function world(t, x, y) {
+    const dx = (x - 96) * t.scale, dy = (y - 96) * t.scale;
+    return {x: t.cx + t.c * dx - t.s * dy, y: t.cy + t.s * dx + t.c * dy};
+  }
+  function inside(p) { return p.x >= 0 && p.y >= 0 && p.x < 192 && p.y < 192; }
+  function sample(t, mask, x, y) {
+    const dx = (x - t.cx) / t.scale, dy = (y - t.cy) / t.scale;
+    return alphaAt(mask, 96 + t.c * dx + t.s * dy, 96 - t.s * dx + t.c * dy);
+  }
+  function contains(t, x, y) {
+    const dx = (x - t.cx) / t.scale, dy = (y - t.cy) / t.scale;
+    const u = t.c * dx + t.s * dy, v = -t.s * dx + t.c * dy;
+    return u >= -96 && v >= -96 && u < 96 && v < 96;
+  }
+  function encloses(front, back) {
+    const a = transform(front), b = transform(back);
+    return [[0, 0], [0, 192], [192, 0], [192, 192]].every(([x, y]) => {
+      const p = world(b, x, y), q = local(a, p.x, p.y);
+      return Math.abs(q.x - 96) <= 96 + 1e-9 && Math.abs(q.y - 96) <= 96 + 1e-9;
+    });
+  }
+  const maskTotals = new WeakMap();
+  function legacyPose(s) {
+    return Object.fromEntries(IDS.map(id => [id, {x: clamp(s[id].x), y: clamp(s[id].y), z: s[id].z}]));
+  }
+  function cutoutPose(s, affine) {
+    if (!affine) return {...legacyPose(s), background: s.background, cover: s.cover};
+    const n = clone(s);
+    for (const id of IDS) {
+      if (!n[id].angle) delete n[id].angle;
+      if (!n[id].scale || n[id].scale === 1) delete n[id].scale;
+    }
+    return n;
+  }
   const other = id => id === "ninja" ? "box" : "ninja";
   function overlap(a, b) {
     return Math.max(0, SIZE - Math.abs(a.x - b.x)) * Math.max(0, SIZE - Math.abs(a.y - b.y));
@@ -51,47 +95,63 @@
     return !mask || x < 0 || y < 0 || x >= 192 || y >= 192 ? 0 : mask[y * 192 + x] / 255;
   }
   function pixelAlpha(s, masks, id, x, y) {
-    return alphaAt(masks[id], x - s[id].x * STEP, y - s[id].y * STEP);
+    const p = local(transform(s[id]), x, y);
+    return alphaAt(masks[id], p.x, p.y);
+  }
+  function maskArea(mask) {
+    if (!maskTotals.has(mask)) {
+      let total = 0;
+      for (const a of mask) total += a / 255;
+      maskTotals.set(mask, total);
+    }
+    return maskTotals.get(mask);
+  }
+  function fullyHidden(s, masks, id) {
+    if (s.cover && s.cover !== "none") return s.cover === id || encloses(s[s.cover], s[id]);
+    const top = front(s);
+    return top !== id && maskArea(masks[top]) === 192 * 192 && encloses(s[top], s[id]);
   }
   function cutoutHit(s, masks, x, y) {
+    if (x < 0 || y < 0 || x >= 512 || y >= 512) return null;
     if (s.cover && s.cover !== "none") {
-      const p = s[s.cover], dx = x - p.x * STEP, dy = y - p.y * STEP;
-      if (dx >= 0 && dy >= 0 && dx < 192 && dy < 192) return null;
+      if (inside(local(transform(s[s.cover]), x, y))) return null;
     }
     const top = front(s);
-    return [top, other(top)].find(id => pixelAlpha(s, masks, id, x, y) > 0) || null;
+    return [top, other(top)].find(id => !fullyHidden(s, masks, id) && pixelAlpha(s, masks, id, x, y) > 0) || null;
   }
   function cutoutVisibility(s, masks, id) {
-    const p = s[id], top = front(s), above = other(id);
-    let total = 0, visible = 0;
-    for (let y = 0; y < 192; y++) for (let x = 0; x < 192; x++) {
-      const a = alphaAt(masks[id], x, y);
-      if (!a) continue;
-      total += a;
-      const gx = x + p.x * STEP, gy = y + p.y * STEP;
-      if (s.cover && s.cover !== "none") {
-        const c = s[s.cover];
-        if (gx >= c.x * STEP && gy >= c.y * STEP &&
-            gx < c.x * STEP + 192 && gy < c.y * STEP + 192) continue;
+    const t = transform(s[id]), top = front(s), above = other(id);
+    const upper = transform(s[above]), shutter = s.cover && s.cover !== "none" ? transform(s[s.cover]) : null;
+    if (fullyHidden(s, masks, id)) return 0;
+    const total = maskArea(masks[id]) * t.scale ** 2;
+    let visible = 0;
+    const radius = 96 * t.scale * (Math.abs(t.c) + Math.abs(t.s));
+    // Sample scene pixel centers so clipped parts and transformed occluders count.
+    for (let y = Math.max(0, Math.floor(t.cy - radius)); y < Math.min(512, Math.ceil(t.cy + radius)); y++) {
+      for (let x = Math.max(0, Math.floor(t.cx - radius)); x < Math.min(512, Math.ceil(t.cx + radius)); x++) {
+        const a = sample(t, masks[id], x + 0.5, y + 0.5);
+        if (!a || (shutter && contains(shutter, x + 0.5, y + 0.5))) continue;
+        visible += a * (top === id ? 1 : 1 - sample(upper, masks[above], x + 0.5, y + 0.5));
       }
-      visible += a * (top === id ? 1 : 1 - pixelAlpha(s, masks, above, gx, gy));
     }
-    return total ? visible / total : 0;
+    return total ? Math.min(1, visible / total) : 0;
   }
-  const api = {alphaAt, pixelAlpha, cutoutHit, cutoutVisibility, IDS, SIZE, MAX, STEP, DEFAULT, clone, clamp, other, overlap, front, visibility, bringFront, cover, reveal};
+  const api = {encloses, alphaAt, pixelAlpha, cutoutHit, cutoutVisibility, transform, local, world, fine, legacyPose, cutoutPose, IDS, SIZE, MAX, STEP, DEFAULT, clone, clamp, other, overlap, front, visibility, bringFront, cover, reveal};
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   if (!root.document) return;
   const $ = id => root.document.getElementById(id);
   const canvas = $("memory-canvas"), ctx = canvas.getContext("2d");
   const buttons = [...root.document.querySelectorAll("[data-object]")];
   let scene = {...clone(DEFAULT), background: "slate", cover: "none"}, selected = "ninja", undo = [], redo = [], drag = null;
-  let images = null, cutouts = null, masks = null, capability = false, initialized = false, assetsReady = false, assetSeq = 0, revision = 0, nativeSeq = 0, nativeUrl = null, decoding = false;
+  let images = null, cutouts = null, masks = null, capability = false, affine = false, initialized = false, assetsReady = false, assetSeq = 0, revision = 0, nativeSeq = 0, nativeUrl = null, decoding = false;
   const codec = () => $("codec").value;
   const base = () => "/api/scene-lab/memory/" + codec() + "/";
   const isCutout = () => $("assembly").value === "cutout" && capability;
   const mode = () => isCutout() ? "cutout-" : $("assembly").value === "raw" ? "raw-" : "";
-  const payload = () => isCutout() ? clone(scene) : Object.fromEntries(IDS.map(id => [id, {...scene[id]}]));
-  const currentVisibility = id => isCutout() && masks ? cutoutVisibility(scene, masks, id) : visibility(scene, id);
+  const hasAffine = () => isCutout() && affine;
+  const displayScene = () => hasAffine() ? scene : isCutout() ? cutoutPose(scene, false) : legacyPose(scene);
+  const payload = () => isCutout() ? cutoutPose(scene, affine) : legacyPose(scene);
+  const currentVisibility = id => isCutout() && masks ? cutoutVisibility(displayScene(), masks, id) : visibility(displayScene(), id);
   const name = id => id === "ninja" ? "Ninja" : "Box";
   const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   function invalidate() {
@@ -102,42 +162,52 @@
     $("native-status").textContent = "Scene changed. Decode to inspect the current pose.";
   }
   function render() {
+    const shown = displayScene();
     ctx.clearRect(0, 0, 512, 512);
     if (images) {
       const active = isCutout() && cutouts ? cutouts : images;
       ctx.drawImage(isCutout() && cutouts ? cutouts[scene.background] : images.background, 0, 0, 512, 512);
-      const top = front(scene);
+      const top = front(shown);
       for (const id of [other(top), top]) {
-        const p = scene[id];
-        ctx.drawImage(active[id], p.x * STEP, p.y * STEP);
+        if (isCutout() && masks && fullyHidden(shown, masks, id)) continue;
+        drawPose(active[id], shown[id]);
       }
       if (isCutout() && cutouts && scene.cover !== "none") {
-        const p = scene[scene.cover];
-        ctx.drawImage(cutouts.shutter, p.x * STEP, p.y * STEP);
+        drawPose(cutouts.shutter, shown[scene.cover]);
       }
     }
     const stored = $("stored-crop").getContext("2d");
     stored.clearRect(0, 0, 192, 192);
     if (images) stored.drawImage(isCutout() && cutouts ? cutouts[selected] : images[selected], 0, 0);
     $("source-frame").textContent = selected === "ninja" ? "IMG_6322 · 072" : "IMG_6321 · 044";
-    const p = scene[selected], outline = $("memory-outline");
+    const p = shown[selected], outline = $("memory-outline");
     outline.style.left = (p.x / 32 * 100) + "%";
     outline.style.top = (p.y / 32 * 100) + "%";
     outline.style.width = outline.style.height = (SIZE / 32 * 100) + "%";
+    outline.style.transform = "rotate(" + (p.angle || 0) + "deg) scale(" + (p.scale ?? 1) + ")";
     for (const b of buttons) {
       b.setAttribute("aria-pressed", String(b.dataset.object === selected));
       const v = currentVisibility(b.dataset.object);
       b.textContent = name(b.dataset.object) + (v === 0 ? " · hidden" : "");
     }
     for (const axis of ["x", "y"]) {
+      $(axis).step = hasAffine() ? String(1 / 64) : "1";
       $(axis).value = p[axis]; $(axis + "-value").textContent = p[axis];
     }
+    $("grid-hint").textContent = hasAffine() ? "512 × 512 · ¼ px steps" : "512 × 512 · 16 px grid";
+    $("transform-controls").hidden = !hasAffine();
+    $("angle").value = p.angle || 0; $("angle-value").textContent = (p.angle || 0) + "°";
+    $("scale").value = p.scale ?? 1; $("scale-value").textContent = Math.round((p.scale ?? 1) * 100) + "%";
+    $("reset-transform").disabled = !(p.angle || (p.scale ?? 1) !== 1);
+    $("position-hint").textContent = hasAffine()
+      ? "Drag freely. Arrows move 1 pixel. Shift + arrows move ¼ pixel."
+      : "This mode uses whole grid cells (16 pixels). Cutout transforms are retained when switching modes.";
     $("z-value").textContent = p.z === 2 ? "Front" : "Back";
     const v = currentVisibility(selected);
     $("visibility").textContent = name(selected) + " · " + (v === 0 ? "Fully occluded" : v === 1 ? "Fully visible" : Math.round(v * 100) + "% visible") + (images ? " · Memory retained" : "");
     $("undo").disabled = !undo.length; $("redo").disabled = !redo.length;
     $("front").disabled = front(scene) === selected;
-    $("reveal").disabled = isCutout() ? scene.cover === "none" : overlap(scene.ninja, scene.box) === 0;
+    $("reveal").disabled = isCutout() ? scene.cover === "none" : overlap(shown.ninja, shown.box) === 0;
     $("cover").disabled = isCutout() && scene.cover === selected;
     $("background-controls").hidden = !isCutout();
     $("background").value = scene.background;
@@ -151,13 +221,18 @@
       ? "The box uses its entire rectified face. The ninja uses a fixed silhouette inferred at import. The shutter masks a square region."
       : "Each square includes the original surroundings. Four rings of neutral padding are encoded once with each crop and blended only on empty background cells.";
     $("export-note").textContent = isCutout()
-      ? "Object saves a 12 × 12 float32 code. The mask stays in Studio. Scene saves a portable .slm package with the background, visible codes and feature index map. Fully hidden layers have zeroed slots."
+      ? "Object saves a 12 × 12 float32 code. The mask stays in Studio. Scene saves a portable .slm package with the background, visible codes and feature maps for replay. Fully hidden layers have zeroed slots."
       : "Save the original 12 × 12 observation, the 20 × 20 observation with context, or the current 32 × 32 scene as float32.";
     $("export-context").hidden = isCutout();
     $("export-title").textContent = isCutout() ? "Memory exports" : "Raw latent exports";
     $("native-hint").textContent = isCutout()
       ? "The first decode prepares the feature cache and may take longer. Native output can differ from the layout proxy."
       : "Decode the assembled latent grid to inspect the codec output.";
+  }
+  function drawPose(image, p) {
+    const t = transform(p);
+    ctx.save(); ctx.translate(t.cx, t.cy); ctx.rotate((p.angle || 0) * Math.PI / 180);
+    ctx.scale(t.scale, t.scale); ctx.drawImage(image, -96, -96); ctx.restore();
   }
   function record(next) {
     if (equal(scene, next)) return;
@@ -179,12 +254,13 @@
   async function loadAssets() {
     const seq = ++assetSeq, path = base(); images = cutouts = masks = null; assetsReady = false;
     $("decode").disabled = true;
-    capability = false; render();
+    capability = affine = false; render();
     $("layout-status").textContent = "Loading memories…";
     try {
       const response = await fetch(path + "background.png");
       if (!response.ok) throw failure(response);
       const available = response.headers.get("X-Scene-Cutout") === "1";
+      const supportsAffine = response.headers.get("X-Scene-Affine") === "1";
       const backgroundBlob = await response.blob();
       if (seq !== assetSeq) return;
       const option = $("assembly").querySelector('[value="cutout"]');
@@ -211,7 +287,7 @@
           if (seq !== assetSeq) return;
           cutouts = {slate, sand, ninja, box, shutter};
           masks = {ninja: maskFromImage(ninja), box: maskFromImage(box)};
-          capability = true;
+          capability = true; affine = supportsAffine;
         } catch (e) {
           if (seq !== assetSeq) return;
           $("assembly").value = "context"; option.hidden = option.disabled = true;
@@ -245,24 +321,42 @@
     let before = null;
     $(axis).addEventListener("input", () => {
       if (!before) before = clone(scene);
-      scene[selected][axis] = clamp(Number($(axis).value)); invalidate(); render();
+      scene[selected][axis] = (hasAffine() ? fine : clamp)(Number($(axis).value)); invalidate(); render();
     });
     $(axis).addEventListener("change", () => {
       if (before && !equal(before, scene)) { undo.push(before); redo = []; }
       before = null; render();
     });
   }
+  for (const key of ["angle", "scale"]) {
+    let before = null;
+    $(key).addEventListener("input", () => {
+      if (!hasAffine()) return;
+      if (!before) before = clone(scene);
+      const value = Number($(key).value), fallback = key === "angle" ? 0 : 1;
+      if (value === fallback) delete scene[selected][key];
+      else scene[selected][key] = value;
+      invalidate(); render();
+    });
+    $(key).addEventListener("change", () => {
+      if (before && !equal(before, scene)) { undo.push(before); redo = []; }
+      before = null; render();
+    });
+  }
+  $("reset-transform").addEventListener("click", () => {
+    const n = clone(scene); delete n[selected].angle; delete n[selected].scale; record(n);
+  });
   function point(e) {
     const r = canvas.getBoundingClientRect();
     return {x: (e.clientX - r.left) * 32 / r.width, y: (e.clientY - r.top) * 32 / r.height};
   }
   function hit(p, id) {
-    const a = scene[id]; return p.x >= a.x && p.y >= a.y && p.x < a.x + SIZE && p.y < a.y + SIZE;
+    const a = displayScene()[id]; return p.x >= a.x && p.y >= a.y && p.x < a.x + SIZE && p.y < a.y + SIZE;
   }
   canvas.addEventListener("pointerdown", e => {
     if (e.button !== 0 || drag) return;
     const p = point(e), top = front(scene);
-    const id = isCutout() && masks ? cutoutHit(scene, masks, p.x * STEP, p.y * STEP)
+    const id = isCutout() && masks ? cutoutHit(displayScene(), masks, p.x * STEP, p.y * STEP)
       : hit(p, top) ? top : hit(p, other(top)) ? other(top) : null;
     if (!id) return;
     choose(id); drag = {id, pointer: e.pointerId, p, before: clone(scene)};
@@ -271,7 +365,9 @@
   canvas.addEventListener("pointermove", e => {
     if (!drag || drag.pointer !== e.pointerId) return;
     const p = point(e), old = drag.before[drag.id];
-    const x = clamp(old.x + p.x - drag.p.x), y = clamp(old.y + p.y - drag.p.y);
+    const snap = hasAffine() ? fine : clamp;
+    const origin = hasAffine() ? old : {x: clamp(old.x), y: clamp(old.y)};
+    const x = snap(origin.x + p.x - drag.p.x), y = snap(origin.y + p.y - drag.p.y);
     if (scene[drag.id].x !== x || scene[drag.id].y !== y) {
       scene[drag.id].x = x; scene[drag.id].y = y; invalidate(); render();
     }
@@ -289,7 +385,9 @@
     const dirs = {ArrowLeft: ["x", -1], ArrowRight: ["x", 1], ArrowUp: ["y", -1], ArrowDown: ["y", 1]};
     if (!dirs[e.key]) return;
     e.preventDefault(); const [axis, d] = dirs[e.key], n = clone(scene);
-    n[selected][axis] = clamp(n[selected][axis] + d); record(n);
+    const start = hasAffine() ? n[selected][axis] : clamp(n[selected][axis]);
+    n[selected][axis] = hasAffine() ? fine(start + d * (e.shiftKey ? 1 / 64 : 1 / 16)) : clamp(start + d);
+    record(n);
   });
   root.document.addEventListener("keydown", e => {
     if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "z" || /INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;

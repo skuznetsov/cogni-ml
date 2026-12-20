@@ -27,7 +27,7 @@
       </div>
       <div class="stage">
         <div class="stage-head">
-          <div class="stage-source"><strong><i></i>Layout proxy</strong><span>512 × 512 · 16 px grid</span></div>
+          <div class="stage-source"><strong><i></i>Layout proxy</strong><span id="grid-hint">512 × 512 · 16 px grid</span></div>
           <span class="badge">Interactive</span>
         </div>
         <div class="assembly" id="background-controls" hidden>
@@ -36,7 +36,7 @@
         </div>
         <div class="canvas-wrap">
           <div class="memory-frame">
-            <canvas id="memory-canvas" width="512" height="512" tabindex="0" aria-label="Layout proxy. Drag an object or use arrow keys to move the selected object."></canvas>
+            <canvas id="memory-canvas" width="512" height="512" tabindex="0" aria-label="Layout proxy. Drag an object or use arrow keys to move the selected object. Hold Shift for finer movement in cutout mode."></canvas>
             <div id="memory-outline" aria-hidden="true"></div>
           </div>
         </div>
@@ -77,6 +77,15 @@
         <input id="x" type="range" min="0" max="20" step="1">
         <div class="range-row"><label for="y">Y · grid row</label><output id="y-value" for="y"></output></div>
         <input id="y" type="range" min="0" max="20" step="1">
+        <div id="transform-controls" hidden>
+          <h3>Transform</h3>
+          <div class="range-row"><label for="angle">Rotation · clockwise</label><output id="angle-value" for="angle"></output></div>
+          <input id="angle" type="range" min="-180" max="180" step="1" value="0">
+          <div class="range-row"><label for="scale">Scale</label><output id="scale-value" for="scale"></output></div>
+          <input id="scale" type="range" min="0.5" max="1.5" step="0.01" value="1">
+          <button id="reset-transform" type="button">Reset transform</button>
+        </div>
+        <p id="position-hint"></p>
         <div class="range-row"><span>Layer</span><output id="z-value"></output></div>
         <button id="front" type="button">Bring selected to front</button>
       </section>
@@ -101,7 +110,7 @@
       <section class="group">
         <h3>Source &amp; limits</h3>
         <p id="source-note">Each square includes the original surroundings. Four rings of neutral padding are encoded once with each crop and blended only on empty background cells.</p>
-        <p>These 2D views have fixed angles and lighting. The front layer wins overlaps. Ties favor the box.</p>
+        <p>Source viewpoints and lighting are fixed. Rotation turns the flat cutout. The front layer wins overlaps. Ties favor the box.</p>
       </section>
     </aside>
   </main>

@@ -961,12 +961,30 @@ module ML::QwenImage21::Metal::VaeDecode
         normalized_features(input, grid, grid)
       end
 
-      # Consume fresh scratch only. SiLU modifies its input in place.
+      # Compatibility entry point for callers holding normalized scratch.
       def project_scene!(features : ML::Tensor) : Array(Float32)
+        validate_scene_features(features)
+        Kernels.silu(features)
+        project_scene_activations(features)
+      end
+
+      # Activate once in object coordinates. The scene renderer never mutates
+      # this cache after publication, including during subpixel resampling.
+      def scene_activations(values : Array(Float32), grid : Int32) : ML::Tensor
+        features = scene_features(values, grid)
+        Kernels.silu(features)
+        features
+      end
+
+      private def validate_scene_features(features : ML::Tensor) : Nil
         unless features.on_gpu? && features.dtype.f32? && features.shape == ML::Shape.new(1, 512, 512, 144)
           raise ArgumentError.new("invalid scene feature grid")
         end
-        project!(features, 32, 32)
+      end
+
+      def project_scene_activations(features : ML::Tensor) : Array(Float32)
+        validate_scene_features(features)
+        project_activated(features, 32, 32)
       end
 
       def preview_anchor(values : Array(Float32)) : {ML::Tensor, Array(Float32)}
@@ -1012,6 +1030,10 @@ module ML::QwenImage21::Metal::VaeDecode
 
       private def project!(activation : ML::Tensor, height : Int32, width : Int32) : Array(Float32)
         Kernels.silu(activation)
+        project_activated(activation, height, width)
+      end
+
+      private def project_activated(activation : ML::Tensor, height : Int32, width : Int32) : Array(Float32)
         activation = @conv_out.forward(activation)
         output_height = height * SPATIAL_SCALE
         output_width = width * SPATIAL_SCALE

@@ -71,3 +71,62 @@ describe CutoutBank do
     end
   end
 end
+
+describe CutoutBank::Pose do
+  %w[qwen ideogram].each do |model|
+    it "preserves #{model} grid packets and samples fractional and clockwise poses at pixel centers" do
+      cutout_fixture(model) do |root, _, channels|
+        bank = CutoutBank.load(root, model)
+        pose = cutout_pose(15)
+        canonical = bank.compose(pose)
+        pose["ninja"] = JSON.parse(%({"x":15.0,"y":1.0,"z":2,"angle":0,"scale":1.0}))
+        bank.compose(pose).should eq(canonical)
+        pose["ninja"] = JSON.parse(%({"x":15.015625,"y":1,"z":2}))
+        bytes = bank.compose(pose)
+        packet = CutoutBank::Packet.new(bytes, channels)
+        packet.affine?.should be_true
+        at = CutoutBank::AREA + 16*512 + 240
+        packet.index[at].should eq(0) # corner is transparent
+        packet.index[at + 1].should eq((1_u32 << 30) | (11_u32 << 26) | 24_u32)
+        packet.index[at + 2].should eq((1_u32 << 30) | (15_u32 << 26) | 56_u32)
+        pose["ninja"] = JSON.parse(%({"x":15,"y":1,"z":2,"angle":90}))
+        rotated = CutoutBank::Packet.new(bank.compose(pose), channels)
+        rotated.index[at + 191].should eq(0)
+        rotated.index[at].should eq((1_u32 << 30) | (15_u32 << 26) | (6112_u32 << 13))
+        (rotated.index[at + 512] & 8191).should eq(32) # first source column moves down
+        rotated.layer(1).should eq(packet.layer(1))
+        pose["cover"] = JSON::Any.new("ninja")
+        hidden = CutoutBank::Packet.new(bank.compose(pose), channels)
+        hidden.layer(1).all?(&.zero?).should be_true
+        (hidden.index[at + 191] >> 30).should eq(3)
+        bank.compose(cutout_pose(15)).should eq(canonical)
+        [1_u32, 1_u32 << 30, 0x7c0017e1_u32, 0x7c000000_u32 | (6113_u32 << 13)].each do |invalid|
+          packet.index[at] = invalid
+          expect_raises(ArgumentError, "invalid affine address") { CutoutBank::Packet.new(bytes, channels) }
+        end
+        expect_raises(ArgumentError) { CutoutBank::Packet.new(bytes[0...-1], channels) }
+      end
+    end
+
+    it "omits #{model} hidden observations even at coincident fractional edges" do
+      cutout_fixture(model) do |root, dir, channels|
+        bank = CutoutBank.load(root, model)
+        pose = cutout_pose
+        pose["ninja"] = pose["box"] = JSON.parse(%({"x":2.5,"y":0,"z":1,"angle":37,"scale":1.5}))
+        before = bank.compose(pose)
+        CutoutBank::Packet.new(before, channels).layer(1).all?(&.zero?).should be_true
+        pose["ninja"] = JSON.parse(%({"x":2.5,"y":0,"z":1,"angle":127,"scale":1.5}))
+        bank.compose(pose).should eq(before)
+        pose["ninja"].as_h["x"] = JSON::Any.new(2.625)
+        bank.compose(pose).should_not eq(before)
+        pose["ninja"].as_h["x"] = JSON::Any.new(2.5)
+        File.write(File.join(dir, "ninja-cutout.f32"), Bytes.new(144*channels*4, 7_u8))
+        CutoutBank.load(root, model).compose(pose).should eq(before)
+        %w[{"x":0,"y":1,"z":1,"angle":181} {"x":0,"y":1,"z":1,"scale":0.49} {"x":0,"y":1,"z":1,"scale":1.501} {"x":0,"y":1,"z":1,"angle":null} {"x":0,"y":1,"z":1,"tilt":1} {"x":0,"y":1,"z":1.5}].each do |bad|
+          pose["box"] = JSON.parse(bad)
+          expect_raises(ArgumentError) { bank.compose(pose) }
+        end
+      end
+    end
+  end
+end
