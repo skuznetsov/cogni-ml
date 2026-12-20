@@ -6,6 +6,19 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Sparse tabletop geometry and source views, 2026-12-20]
+
+[Two-clip landmark test](docs/latent_landmarks.md) fits five figurine
+anchors from coincident initialization and eight constrained carton corners.
+Training poses use manual observations. On 36 + 19 primary holdouts, blind
+3D median errors 29.2/22.9 px trail 2D 27.8/22.0. With other anchors on
+the same view, 3D wins 37/52 figurine turn points (12.5 vs 22.0 px).
+With supplied front order the proxies detect 14/41 and 52/78 hidden
+points. No metric depth, autonomous masking or VAE geometry claim. Keep
+actual observations separate from inferred pose and generated texture.
+Next test visibility with an independent occluder mask and compare real
+source views against inpainting on withheld detail.
+
 ### [Cross-clip object memory, 2026-12-20]
 
 [Two-way video experiment](docs/latent_video_memory.md) on 150 registered
