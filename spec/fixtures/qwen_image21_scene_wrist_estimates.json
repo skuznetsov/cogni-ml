@@ -1,0 +1,21 @@
+{
+  "ninja21_051_arm1": [{"xy": [113, 134], "confidence": "medium"}, {"xy": [107, 140], "confidence": "medium"}],
+  "ninja22_030_arm0": [{"xy": [125, 133], "confidence": "low"}, {"xy": [130, 130], "confidence": "low"}],
+  "ninja22_042_arm0": [{"xy": [132, 116], "confidence": "low"}, {"xy": [91, 123], "confidence": "low"}],
+  "ninja22_042_arm1": [{"xy": [139, 133], "confidence": "medium"}, {"xy": [140, 142], "confidence": "medium"}],
+  "ninja22_044_arm0": [{"xy": [130, 115], "confidence": "low"}, {"xy": [91, 126], "confidence": "low"}],
+  "ninja22_046_arm1": [{"xy": [135, 150], "confidence": "medium"}, {"xy": [137, 144], "confidence": "medium"}],
+  "ninja22_048_arm1": [{"xy": [135, 146], "confidence": "medium"}, {"xy": [134, 142], "confidence": "medium"}],
+  "ninja22_062_arm0": [{"xy": [153, 145], "confidence": "medium"}, {"xy": [151, 149], "confidence": "medium"}],
+  "ninja22_062_arm1": [{"xy": [136, 128], "confidence": "medium"}, {"xy": [145, 128], "confidence": "medium"}],
+  "ninja22_064_arm0": [{"xy": [211, 159], "confidence": "low"}, {"xy": [220, 162], "confidence": "low"}],
+  "ninja22_064_arm1": [{"xy": [131, 122], "confidence": "medium"}, {"xy": [145, 130], "confidence": "medium"}],
+  "ninja22_076_arm0": [{"xy": [151, 139], "confidence": "medium"}, {"xy": [166, 140], "confidence": "high"}],
+  "ninja22_078_arm0": [{"xy": [104, 130], "confidence": "medium"}, {"xy": [103, 129], "confidence": "medium"}],
+  "ninja22_078_arm1": [{"xy": [147, 117], "confidence": "medium"}, {"xy": [146, 122], "confidence": "medium"}],
+  "ninja22_088_arm0": [{"xy": [111, 145], "confidence": "medium"}, {"xy": [115, 147], "confidence": "medium"}],
+  "ninja22_088_arm1": [{"xy": [117, 133], "confidence": "low"}, {"xy": [133, 128], "confidence": "low"}],
+  "ninja22_094_arm0": [{"xy": [116, 133], "confidence": "low"}, {"xy": [109, 145], "confidence": "medium"}],
+  "ninja22_096_arm0": [{"xy": [112, 134], "confidence": "medium"}, {"xy": [108, 145], "confidence": "medium"}],
+  "ninja22_098_arm0": [{"xy": [131, 137], "confidence": "low"}, {"xy": [111, 144], "confidence": "medium"}]
+}

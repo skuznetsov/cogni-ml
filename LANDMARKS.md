@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab partial Qwen search, 2026-12-20]
+
+[Native stops, isolated projections and wrist transfer](docs/latent_scene_memory.md#finding-parts-with-a-qwen-prefix).
+On 31 held-out toy crops, Q3 found a labelled palm within 12 px on
+27/31 in 244–269 ms warm including encode. Q10 matched that count.
+Stopping at the projection retained exact Q bytes on 69 inputs.
+Skipping all preceding blocks and refitting reached 22/31 vs 23/31
+from packed VAE latents alone. With registered arms the local Q10
+pivot reached 30/48 synthetic turns on the second clip vs 37/48
+for geometry. Keep offline. Test a user-selected hand and new objects
+before adopting. Recheck on changes to taps, cache, weights or labels.
+
 ### [Scene Lab wrist query probe, 2026-12-20]
 
 [Q/K captures, same-window controls and held-out rotations](docs/latent_scene_memory.md#wrist-localization-from-qwen-queries).

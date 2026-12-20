@@ -22,7 +22,8 @@ export COGNI_IMAGE_VAE_IMPLICIT_MMA_WIDE=1 COGNI_IMAGE_VAE_IMPLICIT_MMA_32X32=1
 export QWEN_IMAGE21_FAST_MMA=1 QWEN_IMAGE21_FAST_MMA_DENSE_ATTENTION=1
 export QWEN_IMAGE21_MM128_Q5_INPUT_FIRST=1 QWEN_IMAGE21_FAST_MMA_SHARED_K=0
 export QWEN_IMAGE21_ATTENTION_TILE=1 QWEN_IMAGE21_ATTENTION_BF16_STAGES=0
-unset QWEN_IMAGE21_PROFILE
+unset QWEN_IMAGE21_PROFILE QWEN_PIVOT_ISOLATED_LAYER QWEN_PIVOT_STOP_BLOCKS
+unset QWEN_PIVOT_READOUT QWEN_PIVOT_REFERENCE_TAPS QWEN_PIVOT_PREFIX_BENCH QWEN_PIVOT_DUMP_LATENTS
 link="-fuse-ld=/usr/bin/ld $PWD/build/bridge.o -framework Metal -framework Foundation -lc++"
 crystal build --release examples/qwen_image21_scene_draft_render.cr --link-flags="$link" -o "$root/render"
 crystal build examples/qwen_image21_scene_draft_ffn.cr --link-flags="$link" -o "$root/teacher_export"

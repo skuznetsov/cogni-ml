@@ -813,6 +813,137 @@ a geometry prior and reject ambiguous matches. Retest on independent
 articulated motion before using automatic selection in Studio. Recheck
 after changing registration, views, weights, taps, precision or scoring.
 
+### Finding parts with a Qwen prefix
+
+The [offline component benchmark](../benchmarks/image_studio/scene_search.sh)
+uses the same Q4 GGUF, VAE, Metal bridge and neutral conditioning as
+the wrist probe. It leaves the Studio arm detector unchanged. Allow
+about 5.2 GiB per run for intermediate tensors. Use a fresh output
+directory. The optional local control reuses the earlier wrist experiment.
+
+```sh
+PYTHON=python3 benchmarks/image_studio/scene_search.sh "$CONNECTIVITY" "$PRIOR_DRAFT/teacher/neutral" "$NEW_RUN"
+ln -s "$PRIOR_PIVOT/render" "$NEW_RUN/render"
+python3 scripts/qwen_image21_scene_search_wrist.py "$PRIOR_PIVOT" "$NEW_RUN" \
+  --turns "$CONNECTIVITY" "$PRIOR_DRAFT" "$QWEN_IMAGE21_MODEL_DIR"
+PYTHONPATH=scripts python3 -m unittest discover -s spec -p 'qwen_image21_scene_*_spec.py'
+crystal spec spec/qwen_image21_scene_search_readout_spec.cr
+```
+
+Open `search-gallery.html` next to `frames/`. It starts with the median
+and largest worst-view error on IMG_6322 for the selected method. Gold
+rings mark eligible targets. Dashed rings mark excluded arms. See
+`search.json`, `timing.json`, `prefix.log` and `wrist.json` for the scores.
+
+**Whole crop.** We used all 38 registered 192 × 192 toy crops with at
+least one clear arm. Seven IMG_6321 crops train the readout. Six more
+from that clip and 25 from IMG_6322 test it. Mirroring each test input
+before VAE encoding adds a paired control, with the same spatial noise
+offset. No test palm, elbow, side, silhouette or cuff coordinate enters
+the full-crop search. These are correlated views of one figurine. The
+experiment excludes frames with no clear arm and cannot measure false
+positives on empty scenes or detection of unrelated objects.
+
+[Fit](../scripts/qwen_image21_scene_search.py) four centered ridge probes
+on 256 image tokens from each 256 px input. The targets average Gaussian
+maps over eligible points of the same part. Normalize Q and K per head
+before fitting. The spatial attention control uses training prototype Qs
+and test Ks after RMS and RoPE, with a softmax over the 256 image keys
+per head. This omits text keys and differs from the model's full attention.
+The VAE control uses clean packed latents, whereas the transformer sees
+the neutral bundle at σ = 0.05. Refine one maximum per part over its
+3 × 3 neighborhood. A hit is within 12 source pixels of any eligible
+point. A joint hit requires the palm and elbow of the same arm.
+
+| Features | Palm | Mirrored palm | Elbow | Same arm | Mirrored same arm |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Training position prior | 4 | 6 | 4 | 2 | 6 |
+| VAE alone | 23 | 24 | 18 | 12 | 14 |
+| Isolated Q3, refitted | 22 | 24 | 15 | 9 | 13 |
+| Isolated Q10, refitted | 22 | 21 | 13 | 7 | 9 |
+| Q3 with preceding blocks | 27 | 27 | 18 | 14 | 21 |
+| Q10 with preceding blocks | 27 | 27 | 22 | 16 | 18 |
+| Q10 and Q18 averaged | 26 | 26 | 19 | 14 | 19 |
+| Q3, Q10, Q18 and Q28 averaged | 27 | 25 | 16 | 11 | 19 |
+| Spatial Q→K at layer 10 | 22 | 20 | 13 | 10 | 6 |
+| VAE with length prior | 23 | 24 | 21 | 17 | 17 |
+| Q3 with length prior | 27 | 27 | 20 | 18 | 23 |
+| Q10 with length prior | 27 | 27 | 23 | 20 | 21 |
+
+Every count is out of 31. The exploratory length prior keeps the palm
+and reranks the elbow using the median and scaled median absolute deviation
+of training forearm lengths, with a 6 px width floor. Q3 chose the same
+nearest labelled palm in 26 of 27 double hits, Q10 in 23 of 27. On
+`ninja22_044`, Q3 missed the scored palm by 96.1 px yet landed 2.6 px
+from an excluded one. Q10 hit the shoulder in 8/31 and torso pin in
+1/31. These peaks alone cannot safely choose the arm for a drag.
+
+**What can be skipped.** The [native readout](../benchmarks/image_studio/scene_search_readout.cr)
+uses a 64 KiB matrix and emits four points. The benchmark retains access
+to the GGUF and builds the text cache separately for each route. It can
+stop in the terminal block immediately after the fused QKV projection,
+before RMS, RoPE, attention and FFN. It copies Q to shared storage and
+fences the Metal command before leaving the stack. A second mode feeds
+the projected image directly into the selected block, skipping every
+earlier block. The resulting distribution changes. Reusing the original
+Q3 and Q10 probes on isolated blocks found just 0 and 7 palms. Refitting
+helps, but neither isolated route beat the clean VAE on this metric.
+
+Two M2 Max runs gave these ranges of warm medians in ms, excluding model
+load and the first cache-building frame. The total spans PNG read, VAE,
+noise, transformer and Crystal readout. File comparisons and logging are
+outside the timer. Some replay samples overlapped host tests.
+
+| Route | Transformer through Q | Readout | Total |
+| --- | ---: | ---: | ---: |
+| Isolated Q10 | 23.2–23.3 | 5.6 | 141–142 |
+| First 4 blocks through Q3 | 130–142 | 5.5–5.6 | 244–269 |
+| First 11 blocks through Q10 | 376–456 | 5.6 | 497–589 |
+
+The first pass with loaded weights and a cold cache took about 1.0 s for
+Q3 and 1.5 s for Q10. In a separate four-input test retaining Q/K before
+and after RoPE, median times for 4, 11, 19 and all 32 blocks were
+132–137, 376–381, 656–668 and 1129–1144 ms respectively. Captured bytes
+matched the full stack at every retained tap. On all 69 inputs Q3 and
+Q10 matched the full run byte for byte. Isolated routes matched their
+own exports. The two runs reproduced all 1,311 feature tensors and 69
+VAE codes exactly. Native and offline coordinates differed by less than
+0.00005 px on the 62 evaluated inputs with identical hit decisions.
+Recheck after changes to the cached route, block order, weights, noise,
+crop sampling or readout.
+
+**Cuff transfer.** The [local follow-up](../scripts/qwen_image21_scene_search_wrist.py)
+uses registered elbow and palm positions from the previous experiment.
+It tests the component choice separately from full-crop detection.
+The hybrid averages Q and K maps from 10 and 18, penalizes displacement
+from the midpoint with widths of 8 px along and 4 px across the arm,
+and falls back to the midpoint if the VAE decoder probe predicts the
+wrong direction. All 17 labelled test arms passed this direction check.
+The gate could not remove any misplaced endpoints on those arms.
+
+| Local pivot | Median error 6321 / 6322, px | Turns within 5° 6321 / 6322 | Placed edges 6322 |
+| --- | ---: | ---: | ---: |
+| Midpoint | 8.32 / 4.76 | 8/20 · 37/48 | 0.716 |
+| Q3 | 2.84 / 5.26 | 20/20 · 26/48 | 0.605 |
+| Q10 | 3.12 / 3.62 | 20/20 · 30/48 | 0.646 |
+| Hybrid | 2.22 / 4.46 | 19/20 · 33/48 | 0.663 |
+
+Mean Q10 error on IMG_6322 rose to 8.01 px vs 4.85 for the midpoint.
+Its median drift on shifted windows was 1.48 px vs 4.45 for Q3 and
+15.15 for the layer 10 spatial softmax. The 68 midpoint controls
+reproduced the previous PNGs exactly. Angles and edges measure placement
+against synthetic turns on a rigid toy. They cannot certify finger anatomy.
+
+For the other 19 arms from 14 views, two same-family model reviewers
+marked the visible cuff in each source crop without detector outputs.
+Their [estimates](../spec/fixtures/qwen_image21_scene_wrist_estimates.json)
+disagreed by a median 2.26 source pixels and share potential biases.
+Against their mean the median distances were 4.93 px for the midpoint,
+7.49 for Q10 and 5.99 for the hybrid. Treat these as a sensitivity
+check only. A future drag test should condition on which palm the user
+actually grabbed, preserve the midpoint fallback, and evaluate on new
+objects with real joint motion before changing the editor.
+
 ### Transfer and occlusion results
 
 The control uses the old rectangular context on the **same** plate and
