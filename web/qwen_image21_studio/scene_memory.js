@@ -2,7 +2,7 @@
   "use strict";
   const IDS = ["ninja", "box"], SIZE = 12, MAX = 20, STEP = 16;
   const DEFAULT = {ninja: {x: 2, y: 4, z: 1}, box: {x: 18, y: 15, z: 2}};
-  const clone = s => Object.fromEntries(IDS.map(id => [id, {...s[id]}]));
+  const clone = s => ({...s, ...Object.fromEntries(IDS.map(id => [id, {...s[id]}]))});
   const clamp = n => Math.max(0, Math.min(MAX, Math.round(n)));
   const other = id => id === "ninja" ? "box" : "ninja";
   function overlap(a, b) {
@@ -45,17 +45,53 @@
     }
     return n;
   }
-  const api = {IDS, SIZE, MAX, STEP, DEFAULT, clone, clamp, other, overlap, front, visibility, bringFront, cover, reveal};
+  // Alpha masks are in image pixels, independent of the token-grid pose.
+  function alphaAt(mask, x, y) {
+    x = Math.floor(x); y = Math.floor(y);
+    return !mask || x < 0 || y < 0 || x >= 192 || y >= 192 ? 0 : mask[y * 192 + x] / 255;
+  }
+  function pixelAlpha(s, masks, id, x, y) {
+    return alphaAt(masks[id], x - s[id].x * STEP, y - s[id].y * STEP);
+  }
+  function cutoutHit(s, masks, x, y) {
+    if (s.cover && s.cover !== "none") {
+      const p = s[s.cover], dx = x - p.x * STEP, dy = y - p.y * STEP;
+      if (dx >= 0 && dy >= 0 && dx < 192 && dy < 192) return null;
+    }
+    const top = front(s);
+    return [top, other(top)].find(id => pixelAlpha(s, masks, id, x, y) > 0) || null;
+  }
+  function cutoutVisibility(s, masks, id) {
+    const p = s[id], top = front(s), above = other(id);
+    let total = 0, visible = 0;
+    for (let y = 0; y < 192; y++) for (let x = 0; x < 192; x++) {
+      const a = alphaAt(masks[id], x, y);
+      if (!a) continue;
+      total += a;
+      const gx = x + p.x * STEP, gy = y + p.y * STEP;
+      if (s.cover && s.cover !== "none") {
+        const c = s[s.cover];
+        if (gx >= c.x * STEP && gy >= c.y * STEP &&
+            gx < c.x * STEP + 192 && gy < c.y * STEP + 192) continue;
+      }
+      visible += a * (top === id ? 1 : 1 - pixelAlpha(s, masks, above, gx, gy));
+    }
+    return total ? visible / total : 0;
+  }
+  const api = {alphaAt, pixelAlpha, cutoutHit, cutoutVisibility, IDS, SIZE, MAX, STEP, DEFAULT, clone, clamp, other, overlap, front, visibility, bringFront, cover, reveal};
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   if (!root.document) return;
   const $ = id => root.document.getElementById(id);
   const canvas = $("memory-canvas"), ctx = canvas.getContext("2d");
   const buttons = [...root.document.querySelectorAll("[data-object]")];
-  let scene = clone(DEFAULT), selected = "ninja", undo = [], redo = [], drag = null;
-  let images = null, assetSeq = 0, revision = 0, nativeSeq = 0, nativeUrl = null, decoding = false;
+  let scene = {...clone(DEFAULT), background: "slate", cover: "none"}, selected = "ninja", undo = [], redo = [], drag = null;
+  let images = null, cutouts = null, masks = null, capability = false, initialized = false, assetsReady = false, assetSeq = 0, revision = 0, nativeSeq = 0, nativeUrl = null, decoding = false;
   const codec = () => $("codec").value;
   const base = () => "/api/scene-lab/memory/" + codec() + "/";
-  const mode = () => $("assembly").value === "raw" ? "raw-" : "";
+  const isCutout = () => $("assembly").value === "cutout" && capability;
+  const mode = () => isCutout() ? "cutout-" : $("assembly").value === "raw" ? "raw-" : "";
+  const payload = () => isCutout() ? clone(scene) : Object.fromEntries(IDS.map(id => [id, {...scene[id]}]));
+  const currentVisibility = id => isCutout() && masks ? cutoutVisibility(scene, masks, id) : visibility(scene, id);
   const name = id => id === "ninja" ? "Ninja" : "Box";
   const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   function invalidate() {
@@ -68,16 +104,21 @@
   function render() {
     ctx.clearRect(0, 0, 512, 512);
     if (images) {
-      ctx.drawImage(images.background, 0, 0, 512, 512);
+      const active = isCutout() && cutouts ? cutouts : images;
+      ctx.drawImage(isCutout() && cutouts ? cutouts[scene.background] : images.background, 0, 0, 512, 512);
       const top = front(scene);
       for (const id of [other(top), top]) {
-        const p = scene[id], im = images[id];
-        ctx.drawImage(im, p.x * STEP, p.y * STEP);
+        const p = scene[id];
+        ctx.drawImage(active[id], p.x * STEP, p.y * STEP);
+      }
+      if (isCutout() && cutouts && scene.cover !== "none") {
+        const p = scene[scene.cover];
+        ctx.drawImage(cutouts.shutter, p.x * STEP, p.y * STEP);
       }
     }
     const stored = $("stored-crop").getContext("2d");
     stored.clearRect(0, 0, 192, 192);
-    if (images) stored.drawImage(images[selected], 0, 0);
+    if (images) stored.drawImage(isCutout() && cutouts ? cutouts[selected] : images[selected], 0, 0);
     $("source-frame").textContent = selected === "ninja" ? "IMG_6322 · 072" : "IMG_6321 · 044";
     const p = scene[selected], outline = $("memory-outline");
     outline.style.left = (p.x / 32 * 100) + "%";
@@ -85,18 +126,38 @@
     outline.style.width = outline.style.height = (SIZE / 32 * 100) + "%";
     for (const b of buttons) {
       b.setAttribute("aria-pressed", String(b.dataset.object === selected));
-      const v = visibility(scene, b.dataset.object);
+      const v = currentVisibility(b.dataset.object);
       b.textContent = name(b.dataset.object) + (v === 0 ? " · hidden" : "");
     }
     for (const axis of ["x", "y"]) {
       $(axis).value = p[axis]; $(axis + "-value").textContent = p[axis];
     }
     $("z-value").textContent = p.z === 2 ? "Front" : "Back";
-    const v = visibility(scene, selected);
+    const v = currentVisibility(selected);
     $("visibility").textContent = name(selected) + " · " + (v === 0 ? "Fully occluded" : v === 1 ? "Fully visible" : Math.round(v * 100) + "% visible") + (images ? " · Memory retained" : "");
     $("undo").disabled = !undo.length; $("redo").disabled = !redo.length;
     $("front").disabled = front(scene) === selected;
-    $("reveal").disabled = overlap(scene.ninja, scene.box) === 0;
+    $("reveal").disabled = isCutout() ? scene.cover === "none" : overlap(scene.ninja, scene.box) === 0;
+    $("cover").disabled = isCutout() && scene.cover === selected;
+    $("background-controls").hidden = !isCutout();
+    $("background").value = scene.background;
+    $("proxy-note").textContent = isCutout()
+      ? "The proxy composites 2D cutouts and an optional shutter. The native view selects independently decoded features before the final VAE projection."
+      : "The layout proxy places decoded 2D crops over a background for immediate interaction. The native view below decodes one assembled latent grid.";
+    $("cover-note").textContent = isCutout()
+      ? "Place an opaque shutter over the selected object. Reveal removes the shutter without moving either object."
+      : "Cover the selected object with the other memory. Reveal separates the objects while keeping both stored.";
+    $("source-note").textContent = isCutout()
+      ? "The box uses its entire rectified face. The ninja uses a fixed silhouette inferred at import. The shutter masks a square region."
+      : "Each square includes the original surroundings. Four rings of neutral padding are encoded once with each crop and blended only on empty background cells.";
+    $("export-note").textContent = isCutout()
+      ? "Object saves a 12 × 12 float32 code. The mask stays in Studio. Scene saves a portable .slm package with the background, visible codes and feature index map. Fully hidden layers have zeroed slots."
+      : "Save the original 12 × 12 observation, the 20 × 20 observation with context, or the current 32 × 32 scene as float32.";
+    $("export-context").hidden = isCutout();
+    $("export-title").textContent = isCutout() ? "Memory exports" : "Raw latent exports";
+    $("native-hint").textContent = isCutout()
+      ? "The first decode prepares the feature cache and may take longer. Native output can differ from the layout proxy."
+      : "Decode the assembled latent grid to inspect the codec output.";
   }
   function record(next) {
     if (equal(scene, next)) return;
@@ -108,14 +169,59 @@
       im.onerror = () => reject(new Error("Memory preview unavailable")); im.src = url;
     });
   }
+  function maskFromImage(im) {
+    const c = root.document.createElement("canvas"); c.width = c.height = 192;
+    const context = c.getContext("2d", {willReadFrequently: true});
+    context.drawImage(im, 0, 0);
+    const rgba = context.getImageData(0, 0, 192, 192).data;
+    return Uint8Array.from({length: 192 * 192}, (_, i) => rgba[i * 4 + 3]);
+  }
   async function loadAssets() {
-    const seq = ++assetSeq, path = base(); images = null; render();
+    const seq = ++assetSeq, path = base(); images = cutouts = masks = null; assetsReady = false;
+    $("decode").disabled = true;
+    capability = false; render();
     $("layout-status").textContent = "Loading memories…";
     try {
-      const [background, ninja, box] = await Promise.all(["background", ...IDS].map(id => loadImage(path + id + ".png")));
+      const response = await fetch(path + "background.png");
+      if (!response.ok) throw failure(response);
+      const available = response.headers.get("X-Scene-Cutout") === "1";
+      const backgroundBlob = await response.blob();
       if (seq !== assetSeq) return;
-      images = {background, ninja, box}; render();
-      $("layout-status").textContent = "Decoded crop proxy · Ready";
+      const option = $("assembly").querySelector('[value="cutout"]');
+      option.hidden = !available; option.disabled = !available;
+      if (!available && $("assembly").value === "cutout") $("assembly").value = "context";
+      if (available && !initialized) {
+        $("assembly").value = "cutout"; initialized = true; invalidate();
+      }
+      const url = URL.createObjectURL(backgroundBlob);
+      let legacy;
+      try {
+        const [background, ninja, box] = await Promise.all([
+          loadImage(url), ...IDS.map(id => loadImage(path + id + ".png"))
+        ]);
+        legacy = {background, ninja, box};
+      } finally { URL.revokeObjectURL(url); }
+      if (seq !== assetSeq) return;
+      images = legacy;
+      if (available) {
+        try {
+          const [slate, sand, ninja, box, shutter] = await Promise.all(
+            ["slate", "sand", "ninja-cutout", "box-cutout", "shutter"].map(id => loadImage(path + id + ".png"))
+          );
+          if (seq !== assetSeq) return;
+          cutouts = {slate, sand, ninja, box, shutter};
+          masks = {ninja: maskFromImage(ninja), box: maskFromImage(box)};
+          capability = true;
+        } catch (e) {
+          if (seq !== assetSeq) return;
+          $("assembly").value = "context"; option.hidden = option.disabled = true;
+          $("layout-status").textContent = "Cutouts unavailable · Legacy crops ready";
+          assetsReady = true; $("decode").disabled = decoding; render(); return;
+        }
+      }
+      if (seq !== assetSeq) return;
+      assetsReady = true; render(); $("decode").disabled = decoding;
+      $("layout-status").textContent = capability ? "Cutout proxy · Ready" : "Decoded crop proxy · Ready";
     } catch (e) {
       if (seq === assetSeq) $("layout-status").textContent = e.message + ". Change codec to retry.";
     }
@@ -130,10 +236,11 @@
     if (!redo.length) return;
     undo.push(clone(scene)); scene = redo.pop(); invalidate(); render();
   });
-  $("reset").addEventListener("click", () => record(clone(DEFAULT)));
+  $("reset").addEventListener("click", () => record({...clone(DEFAULT), background: "slate", cover: "none"}));
   $("front").addEventListener("click", () => record(bringFront(scene, selected)));
-  $("cover").addEventListener("click", () => record(cover(scene, selected)));
-  $("reveal").addEventListener("click", () => record(reveal(scene, selected)));
+  $("cover").addEventListener("click", () => record(isCutout() ? {...clone(scene), cover: selected} : cover(scene, selected)));
+  $("reveal").addEventListener("click", () => record(isCutout() ? {...clone(scene), cover: "none"} : reveal(scene, selected)));
+  $("background").addEventListener("change", () => record({...clone(scene), background: $("background").value}));
   for (const axis of ["x", "y"]) {
     let before = null;
     $(axis).addEventListener("input", () => {
@@ -155,7 +262,8 @@
   canvas.addEventListener("pointerdown", e => {
     if (e.button !== 0 || drag) return;
     const p = point(e), top = front(scene);
-    const id = hit(p, top) ? top : hit(p, other(top)) ? other(top) : null;
+    const id = isCutout() && masks ? cutoutHit(scene, masks, p.x * STEP, p.y * STEP)
+      : hit(p, top) ? top : hit(p, other(top)) ? other(top) : null;
     if (!id) return;
     choose(id); drag = {id, pointer: e.pointerId, p, before: clone(scene)};
     canvas.setPointerCapture(e.pointerId); canvas.classList.add("dragging");
@@ -187,7 +295,7 @@
     if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "z" || /INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
     e.preventDefault(); $(e.shiftKey ? "redo" : "undo").click();
   });
-  $("assembly").addEventListener("change", invalidate);
+  $("assembly").addEventListener("change", () => { invalidate(); render(); });
   $("codec").addEventListener("change", () => { invalidate(); loadAssets(); });
   function failure(r) {
     return new Error(r.status === 409 ? "Decoder busy. Retry shortly." :
@@ -195,8 +303,9 @@
   }
   $("decode").addEventListener("click", async () => {
     if (decoding) return;
-    const seq = ++nativeSeq, rev = revision, path = base(), pose = clone(scene);
-    decoding = true; $("decode").disabled = true; $("native-status").textContent = "Decoding native scene…";
+    const seq = ++nativeSeq, rev = revision, path = base(), pose = payload();
+    decoding = true; $("decode").disabled = true;
+    $("native-status").textContent = isCutout() ? "Preparing features and decoding native scene…" : "Decoding native scene…";
     try {
       const r = await fetch(path + mode() + "decode", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(pose)});
       if (!r.ok) throw failure(r);
@@ -207,19 +316,22 @@
       $("native-image").hidden = false; $("native-placeholder").hidden = true;
       $("native-status").textContent = "Native " + codec() + " decode · Current pose";
     } catch (e) { if (seq === nativeSeq) $("native-status").textContent = e.message; }
-    finally { decoding = false; $("decode").disabled = false; }
+    finally { decoding = false; $("decode").disabled = !assetsReady; }
   });
   async function download(object, contextual = false) {
-    const id = selected, c = codec(), pose = clone(scene);
+    const id = selected, c = codec(), pose = payload(), rev = revision;
     const status = $("export-status");
-    const key = object ? id + (contextual ? "-context" : "") : mode() + "scene";
+    const layered = isCutout() && !object;
+    const key = object ? id + (isCutout() ? "-cutout" : contextual ? "-context" : "") : mode() + "scene";
     status.textContent = "Preparing export…";
     try {
       const r = await fetch("/api/scene-lab/memory/" + c + "/" + (object ? key + ".f32" : mode() + "latent"),
         object ? {} : {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(pose)});
       if (!r.ok) throw failure(r);
-      const url = URL.createObjectURL(await r.blob()), a = root.document.createElement("a");
-      a.href = url; a.download = c + "-" + key + ".f32"; a.click();
+      const blob = await r.blob();
+      if (rev !== revision) { status.textContent = "Scene changed. Export again."; return; }
+      const url = URL.createObjectURL(blob), a = root.document.createElement("a");
+      a.href = url; a.download = c + "-" + key + (layered ? ".slm" : ".f32"); a.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       status.textContent = "Exported " + c + " " + key + ".";
     } catch (e) { status.textContent = e.message; }

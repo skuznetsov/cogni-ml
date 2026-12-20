@@ -50,3 +50,33 @@ test("partial occlusion measures overlap on the token grid", () => {
   assert.equal(m.overlap(s.ninja, s.box), 36);
   assert.equal(m.visibility(s, "ninja"), 0.75);
 });
+
+function masks() {
+  return {ninja: new Uint8Array(192 * 192), box: new Uint8Array(192 * 192)};
+}
+test("cutout hit testing follows alpha gaps and depth", () => {
+  const a = masks(), s = {ninja: {x: 0, y: 0, z: 1}, box: {x: 0, y: 0, z: 2}, cover: "none"};
+  a.ninja[10] = 255; a.ninja[11] = 255; a.box[11] = 255;
+  assert.equal(m.cutoutHit(s, a, 10, 0), "ninja");
+  assert.equal(m.cutoutHit(s, a, 11, 0), "box");
+  assert.equal(m.cutoutHit(m.bringFront(s, "ninja"), a, 11, 0), "ninja");
+  assert.equal(m.cutoutHit(s, a, 12, 0), null);
+  assert.equal(m.cutoutHit({...s, cover: "box"}, a, 10, 0), null);
+});
+test("cutout visibility accounts for alpha, shutter and moving objects", () => {
+  const a = masks(), s = {ninja: {x: 0, y: 0, z: 1}, box: {x: 0, y: 0, z: 2}, cover: "none"};
+  a.ninja[10] = 255; a.ninja[11] = 255; a.box[11] = 255;
+  assert.equal(m.cutoutVisibility(s, a, "ninja"), 0.5);
+  assert.equal(m.cutoutVisibility(s, a, "box"), 1);
+  assert.equal(m.cutoutVisibility({...s, cover: "ninja"}, a, "ninja"), 0);
+  assert.equal(m.cutoutVisibility({...s, cover: "ninja"}, a, "box"), 0);
+  const moved = m.clone(s); moved.box.x = 1;
+  assert.equal(m.cutoutVisibility(moved, a, "ninja"), 1);
+  assert.equal(s.box.x, 0);
+});
+test("scene snapshots preserve background and shutter without sharing poses", () => {
+  const s = {...m.clone(m.DEFAULT), background: "sand", cover: "ninja"};
+  const next = m.clone(s); next.ninja.x++; next.background = "slate"; next.cover = "none";
+  assert.equal(s.background, "sand"); assert.equal(s.cover, "ninja");
+  assert.notEqual(next.ninja.x, s.ninja.x);
+});

@@ -27,3 +27,6 @@
 #stored-crop { width: 80px; height: 80px; border-radius: 5px; }
 .memory-layout .export .presets { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .memory-layout .export .presets button { padding-inline: 3px; }
+
+.assembly[hidden], [hidden] { display: none !important; }
+#stored-crop { background: repeating-conic-gradient(#e1e2dc 0% 25%, #f5f4eb 0% 50%) 50% / 12px 12px; }

@@ -1,0 +1,124 @@
+require "./scene_memory"
+
+module ML::QwenImage21::Studio
+  # Keep separate VAE inputs until the last decoder block. The visibility map
+  # addresses normalized hidden vectors, never colors or decoded pixel data.
+  class SceneCutout
+    PLATES = {"slate", "sand"}
+    LAYERS = {"ninja-cutout", "box-cutout", "shutter"}
+    SIDE   = 512
+    TILE   = 192
+    AREA   = SIDE*SIDE
+    PATCH  = TILE*TILE
+
+    # SLM1 consists of a channel count, four fixed HWC latent slots and an
+    # index into the concatenated feature planes. On Metal all words are LE.
+    struct Packet
+      getter index : Slice(UInt32)
+      getter bytes : Bytes
+      getter channels : Int32
+
+      def self.size(channels)
+        8 + (1024 + 3*144)*channels*4 + AREA*4
+      end
+
+      def initialize(@bytes : Bytes, @channels : Int32)
+        unless @channels.in?({64, 128}) && @bytes.size == Packet.size(@channels) &&
+               @bytes[0, 4] == "SLM1".to_slice && IO::ByteFormat::LittleEndian.decode(UInt32, @bytes[4, 4]) == @channels
+          raise ArgumentError.new("invalid SLM1 header or size")
+        end
+        @index = Slice(UInt32).new(@bytes.to_unsafe.+(@bytes.size - AREA*4).as(UInt32*), AREA)
+        raise ArgumentError.new("invalid feature address") if @index.any? { |v| v >= AREA + 3*PATCH }
+      end
+
+      def layer(i : Int32) : Bytes
+        raise ArgumentError.new("invalid feature slot") unless i.in?(0..3)
+        step = @channels*4
+        i == 0 ? @bytes[8, 1024*step] : @bytes[8 + (1024 + (i - 1)*144)*step, 144*step]
+      end
+    end
+
+    def self.load(directory : String, codec : String)
+      channels = case codec
+                 when "qwen"     then 64
+                 when "ideogram" then 128
+                 else                 raise ArgumentError.new("unknown layer codec")
+                 end
+      assets = {} of String => Bytes
+      masks = {} of String => Bytes
+      (PLATES.to_a + LAYERS.to_a).each do |id|
+        side = PLATES.includes?(id) ? SIDE : TILE
+        base = File.join(directory, codec, id)
+        assets[id + ".f32"] = SceneMemory.read_latent(base + ".f32", (side//16)**2 * channels * 4)
+        raise ArgumentError.new("layer preview too large") if File.size(base + ".png") > 4*1024*1024
+        image = ML::PNG.read_rgba(base + ".png", max_side: side)
+        raise ArgumentError.new("invalid layer dimensions") unless image[:width] == side && image[:height] == side
+        assets[id + ".png"] = File.read(base + ".png").to_slice.dup
+        next if side == SIDE
+        mask = Bytes.new(PATCH) { |i| image[:pixels][4*i + 3] }
+        unless mask.includes?(255_u8) && mask.all? { |v| v == 255 || (id == "ninja-cutout" && v == 0) }
+          raise ArgumentError.new("invalid layer coverage")
+        end
+        if id == "ninja-cutout" && !mask.includes?(0_u8)
+          raise ArgumentError.new("missing ninja silhouette")
+        end
+        masks[id] = mask
+      end
+      new(channels, assets, masks)
+    end
+
+    private def initialize(@channels : Int32, @assets : Hash(String, Bytes), @masks : Hash(String, Bytes))
+    end
+
+    def self.asset?(key : String) : Bool
+      id = key.partition('.').first
+      LAYERS.includes?(id) || PLATES.includes?(id)
+    end
+
+    def asset(key : String)
+      @assets[key].dup
+    end
+
+    private def paint(index, slot, pose)
+      mask = @masks[LAYERS[slot]]
+      TILE.times do |row|
+        offset = (pose.y*16 + row)*SIDE + pose.x*16
+        TILE.times do |col|
+          src = row*TILE + col
+          index[offset + col] = (AREA + slot*PATCH + src).to_u32 if mask[src] == 255
+        end
+      end
+    end
+
+    def compose(input : Hash(String, JSON::Any), legacy : SceneMemory? = nil) : Bytes
+      fields = input.dup
+      plate = fields.delete("background").try(&.as_s?)
+      cover = fields.delete("cover").try(&.as_s?)
+      raise ArgumentError.new("invalid plate") unless PLATES.includes?(plate)
+      raise ArgumentError.new("invalid shutter") unless {"none", "ninja", "box"}.includes?(cover)
+      poses = SceneMemory.placements(fields)
+      background = @assets["#{plate}.f32"]
+      if legacy
+        raise ArgumentError.new("legacy control does not support shutters") unless cover == "none"
+        return legacy.compose(fields, plate: background)
+      end
+      bytes = Bytes.new(Packet.size(@channels))
+      bytes[0, 4].copy_from("SLM1".to_slice)
+      IO::ByteFormat::LittleEndian.encode(@channels.to_u32, bytes[4, 4])
+      packet = Packet.new(bytes, @channels)
+      packet.layer(0).copy_from(background)
+      index = packet.index
+      AREA.times { |i| index[i] = i.to_u32 }
+      front = poses[0].z > poses[1].z ? 0 : 1
+      paint(index, 1 - front, poses[1 - front])
+      paint(index, front, poses[front])
+      paint(index, 2, poses[cover == "ninja" ? 0 : 1]) unless cover == "none"
+      visible = StaticArray(Bool, 3).new(false)
+      index.each { |v| visible[(v.to_i - AREA)//PATCH] = true if v >= AREA }
+      LAYERS.each_with_index do |id, slot|
+        packet.layer(slot + 1).copy_from(@assets[id + ".f32"]) if visible[slot]
+      end
+      bytes
+    end
+  end
+end

@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab separate cutouts, 2026-12-20]
+
+[Method and replay](docs/latent_scene_memory.md#separate-cutouts).
+Keep local VAE codes and context through normalization, gather by visible
+owner on Metal, then project once. On two new plates the registered ninja
+handle scored 1.000/0.950 edge F1 for Qwen/Ideogram and the panel kept
+10/10 source OCR words. All 40 replays matched native PNGs and all eight
+full shutter cycles returned exact packets and PNGs. Only the one-pixel
+boundary on each side can mix neighboring layers in the final 3 × 3
+projection. Fixed silhouette and rectified panel only. Recheck after any
+mask, bank, codec, rendering or OCR change and before extending to new views.
+
 ### [Scene Lab object memory, 2026-12-20]
 
 [Protocol and replay](docs/latent_scene_memory.md). Keep observed codes in

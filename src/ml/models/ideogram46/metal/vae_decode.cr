@@ -753,11 +753,25 @@ module ML::Ideogram46::Metal::VaeDecode
       end
 
       # Consume decoder-packed latents. Reference packing has a different order.
-      def preview_anchor(values : Array(Float32)) : {ML::Tensor, Array(Float32)}
-        unpacked = Latent.unpack(values, TOKEN_GRID, TOKEN_GRID)
-        side = TOKEN_GRID * PATCH_SIZE
+      def scene_features(values : Array(Float32), grid : Int32) : ML::Tensor
+        raise ArgumentError.new("invalid scene grid") unless grid.in?({12, 32})
+        unpacked = Latent.unpack(values, grid, grid)
+        side = grid * PATCH_SIZE
         input = ML::Tensor.from_array(unpacked, ML::Shape.new(1, side, side, LATENT_CHANNELS)).to_gpu
-        features = normalized_features(input, side, side)
+        normalized_features(input, side, side)
+      end
+
+      # Consume fresh scratch only. SiLU modifies its input in place.
+      def project_scene!(features : ML::Tensor) : Array(Float32)
+        unless features.on_gpu? && features.dtype.f32? && features.shape == ML::Shape.new(1, 512, 512, 128)
+          raise ArgumentError.new("invalid scene feature grid")
+        end
+        project!(features, TOKEN_GRID * PATCH_SIZE, TOKEN_GRID * PATCH_SIZE)
+      end
+
+      def preview_anchor(values : Array(Float32)) : {ML::Tensor, Array(Float32)}
+        side = TOKEN_GRID * PATCH_SIZE
+        features = scene_features(values, 32)
         # The exact tail applies SiLU in place. Keep the unmodified features
         # on the GPU for later previews and finish the anchor exactly once.
         frozen = ML::Tensor.new(features.shape, device: ML::Tensor::Device::GPU)

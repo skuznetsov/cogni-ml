@@ -26,6 +26,7 @@ module ML::QwenImage21::Studio
     QWEN_PROMPT_LIMIT     = 64 * 1024
     STATIC_ROOT           = File.expand_path("../../../../../web/qwen_image21_studio", __DIR__)
 
+    @cutouts = {} of String => SceneCutout
     @memories = {} of String => SceneMemory
     @scene_adapters = {} of String => SceneAdapter
     @object_adapters = {} of String => SceneAdapter
@@ -39,6 +40,14 @@ module ML::QwenImage21::Studio
         rescue ex : ArgumentError | IO::Error
           @memories.clear
           STDERR.puts "Scene Lab object memory disabled: #{ex.message}"
+        end
+        if !@memories.empty? && File.file?(File.join(directory, "qwen", "ninja-cutout.f32"))
+          begin
+            %w[qwen ideogram].each { |codec| @cutouts[codec] = SceneCutout.load(directory, codec) }
+          rescue ex : ArgumentError | IO::Error
+            @cutouts.clear
+            STDERR.puts "Scene Lab layered memory disabled: #{ex.message}"
+          end
         end
       end
       if directory = scene_adapter_dir.presence
@@ -118,9 +127,9 @@ module ML::QwenImage21::Studio
         raise ArgumentError.new("studio interface asset is too large") if File.size(file) > 2 * 1024 * 1024
         context.response.content_type = mime
         context.response.print(File.read(file))
-      elsif method == "GET" && (match = path.match(/\A\/api\/scene-lab\/memory\/(qwen|ideogram)\/((?:ninja|box|background)\.(?:png|f32)|(?:ninja|box)-context\.f32)\z/))
+      elsif method == "GET" && (match = path.match(/\A\/api\/scene-lab\/memory\/(qwen|ideogram)\/((?:ninja|box|background|ninja-cutout|box-cutout|shutter|slate|sand)\.(?:png|f32)|(?:ninja|box)-context\.f32)\z/))
         memory_render(context, match[1], match[2])
-      elsif method == "POST" && (match = path.match(/\A\/api\/scene-lab\/memory\/(qwen|ideogram)\/((?:raw-)?(?:latent|decode))\z/))
+      elsif method == "POST" && (match = path.match(/\A\/api\/scene-lab\/memory\/(qwen|ideogram)\/((?:raw-|cutout-)?(?:latent|decode)|plate-decode)\z/))
         memory_render(context, match[1], match[2])
       elsif method == "POST" && path == "/api/scene-lab/preview"
         scene_render(context)
@@ -185,13 +194,27 @@ module ML::QwenImage21::Studio
       return error(context, 503, "object memory is unavailable") unless bank
       start = Time.instant
       decode = action.ends_with?("decode")
-      if decode || action.ends_with?("latent")
+      layers = @cutouts[codec]?
+      if action.starts_with?("cutout-") || action == "plate-decode"
+        return error(context, 503, "layered object memory is unavailable") unless layers
+        fields = json_body(context, 1024).as_h
+        if action == "plate-decode"
+          bytes = @scene_decode.decode(codec, layers.compose(fields, bank), SceneMemory::SIDE)
+        else
+          bytes = layers.compose(fields)
+          bytes = @scene_decode.decode_cutout(codec, bytes) if decode
+        end
+      elsif decode || action.ends_with?("latent")
         bytes = bank.compose(json_body(context, 1024).as_h, contextual: !action.starts_with?("raw-"))
         bytes = @scene_decode.decode(codec, bytes, SceneMemory::SIDE) if decode
+      elsif SceneCutout.asset?(action)
+        return error(context, 503, "layered object memory is unavailable") unless layers
+        bytes = layers.asset(action)
       else
         bytes = bank.asset(action)
       end
       response = context.response
+      response.headers["X-Scene-Cutout"] = "1" if layers
       response.headers["X-Scene-Ms"] = (Time.instant - start).total_milliseconds.round(3).to_s
       response.content_type = decode || action.ends_with?(".png") ? "image/png" : "application/octet-stream"
       response.content_length = bytes.size

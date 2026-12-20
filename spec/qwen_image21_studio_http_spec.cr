@@ -15,7 +15,7 @@ private class QwenImage21StudioHTTPServer
   getter root : String
 
   def initialize(fail_launcher : Bool = false, sam3 : String? = nil, ideogram_edit : Bool = false,
-                 enhancer : Bool = false, memory : Bool = false)
+                 enhancer : Bool = false, memory : Bool = false, cutout : Bool = false)
     @root = File.tempname("qwen-image21-studio-http")
     FileUtils.mkdir_p(@root)
     bf16 = File.join(@root, "bf16")
@@ -168,6 +168,15 @@ private class QwenImage21StudioHTTPServer
         folder = File.join(@root, codec)
         Dir.mkdir(folder)
         stride = codec == "qwen" ? 256 : 512
+        if cutout
+          %w[ninja-cutout box-cutout shutter slate sand].each do |asset|
+            grid = asset.in?({"slate", "sand"}) ? 32 : 12
+            File.write(File.join(folder, "#{asset}.f32"), Bytes.new(grid * grid * stride, 2_u8))
+            preview = Array(UInt8).new(grid * grid * 256 * 4, 255_u8)
+            preview[3] = 0_u8 if asset == "ninja-cutout"
+            ML::PNG.write(File.join(folder, "#{asset}.png"), preview, grid * 16, grid * 16, alpha: true)
+          end
+        end
         %w[ninja box background].each_with_index do |id, idx|
           grid = id == "background" ? 32 : 12
           File.write(File.join(folder, "#{id}.f32"), Bytes.new(grid * grid * stride, idx.to_u8))
@@ -290,6 +299,9 @@ describe ML::QwenImage21::Studio::App do
     server.request("GET", "#{base}/qwen/ninja.f32").body.bytesize.should eq(144 * 256)
     server.request("GET", "#{base}/ideogram/ninja-context.f32").body.bytesize.should eq(400 * 512)
     server.request("GET", "#{base}/qwen/background.png").headers["Content-Type"].should eq("image/png")
+    server.request("GET", "#{base}/qwen/background.png").headers["X-Scene-Cutout"]?.should be_nil
+    server.request("GET", "#{base}/qwen/slate.png").status_code.should eq(503)
+    server.request("POST", "#{base}/qwen/cutout-latent", pose.to_json).status_code.should eq(503)
     server.request("GET", "#{base}/qwen/unknown.f32").status_code.should eq(404)
     server.request("GET", "#{base}/other/ninja.f32").status_code.should eq(404)
     projected = server.request("POST", "#{base}/qwen/latent", pose.to_json)
@@ -303,6 +315,29 @@ describe ML::QwenImage21::Studio::App do
     server.request("POST", "#{base}/qwen/latent", "{}").status_code.should eq(400)
     foreign = HTTP::Client.exec("GET", server.base + "#{base}/qwen/box.png", HTTP::Headers{"Origin" => "http://example.com"})
     foreign.status_code.should eq(403)
+  ensure
+    server.try(&.close)
+  end
+
+  it "negotiates layered scenes and rejects unregistered plates before a GPU call" do
+    server = QwenImage21StudioHTTPServer.new(memory: true, cutout: true)
+    pose = {ninja: {x: 2, y: 3, z: 1}, box: {x: 17, y: 4, z: 2}, background: "slate", cover: "box"}
+    {"qwen" => 64, "ideogram" => 128}.each do |codec, channels|
+      base = "/api/scene-lab/memory/#{codec}"
+      server.request("GET", "#{base}/background.png").headers["X-Scene-Cutout"].should eq("1")
+      server.request("GET", "#{base}/sand.f32").body.bytesize.should eq(1024 * channels * 4)
+      server.request("GET", "#{base}/ninja-cutout.png").headers["Content-Type"].should eq("image/png")
+      server.request("GET", "#{base}/unknown.png").status_code.should eq(404)
+      packet = server.request("POST", "#{base}/cutout-latent", pose.to_json)
+      packet.status_code.should eq(200)
+      layer = ML::QwenImage21::Studio::SceneCutout::Packet.new(packet.body.to_slice, channels)
+      layer.layer(1).first.should eq(2)
+      layer.layer(2).all?(&.zero?).should be_true
+      layer.layer(3).first.should eq(2)
+      server.request("POST", "#{base}/cutout-decode", pose.merge(background: "../path").to_json).status_code.should eq(400)
+      server.request("POST", "#{base}/plate-decode", pose.to_json).status_code.should eq(400)
+      server.request("POST", "#{base}/cutout-latent", pose.merge(other: 1).to_json).status_code.should eq(400)
+    end
   ensure
     server.try(&.close)
   end

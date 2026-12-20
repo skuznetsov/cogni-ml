@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
+  <link rel="icon" href="data:,">
   <title>Object memory · Cogni Image Studio</title>
   <link rel="stylesheet" href="/qwen_image21_studio/scene_lab.css">
   <link rel="stylesheet" href="/qwen_image21_studio/scene_memory.css">
@@ -29,6 +30,10 @@
           <div class="stage-source"><strong><i></i>Layout proxy</strong><span>512 × 512 · 16 px grid</span></div>
           <span class="badge">Interactive</span>
         </div>
+        <div class="assembly" id="background-controls" hidden>
+          <label for="background">Scene background</label>
+          <select id="background"><option value="slate">Slate</option><option value="sand">Sand</option></select>
+        </div>
         <div class="canvas-wrap">
           <div class="memory-frame">
             <canvas id="memory-canvas" width="512" height="512" tabindex="0" aria-label="Layout proxy. Drag an object or use arrow keys to move the selected object."></canvas>
@@ -37,17 +42,18 @@
         </div>
         <div class="stage-foot"><span><b aria-hidden="true">✥</b> Drag to move · Arrow keys to nudge</span><span id="layout-status" role="status">Loading memories…</span></div>
       </div>
-      <p class="note">The layout proxy places decoded 2D crops over a background for immediate interaction. The native view below decodes one assembled latent grid.</p>
+      <p class="note" id="proxy-note">The layout proxy places decoded 2D crops over a background for immediate interaction. The native view below decodes one assembled latent grid.</p>
       <section class="stage native-stage" aria-labelledby="native-title">
         <div class="stage-head">
           <div class="stage-source"><strong id="native-title"><i></i>Native VAE view</strong><span>512 × 512</span></div>
           <button id="decode" type="button">Decode scene</button>
         </div>
         <div class="assembly"><label for="assembly">Scene assembly</label>
-          <select id="assembly"><option value="context">With surrounding tokens</option><option value="raw">Direct token copy</option></select>
+          <select id="assembly"><option value="cutout" hidden>Separate cutouts</option><option value="context">With surrounding tokens</option><option value="raw">Direct token copy</option></select>
         </div>
         <div id="native-placeholder" class="native-placeholder">Decode the current scene to inspect the codec output.</div>
-        <img id="native-image" alt="Native decode of the assembled scene latent" hidden>
+        <img id="native-image" alt="Native VAE decode of the current scene" hidden>
+        <p id="native-hint" class="native-status">Decode the assembled latent grid to inspect the codec output.</p>
         <p id="native-status" class="native-status" role="status">No native decode requested.</p>
       </section>
     </section>
@@ -63,7 +69,7 @@
         </div>
         <div id="visibility" class="visibility" role="status"></div>
         <div class="observation">
-          <canvas id="stored-crop" width="192" height="192" role="img" aria-label="Isolated native decode of the selected memory"></canvas>
+          <canvas id="stored-crop" width="192" height="192" role="img" aria-label="Stored preview of the selected object"></canvas>
           <p><strong id="source-frame"></strong><br>Stored view · 192 × 192<br>Visible even under cover</p>
         </div>
         <h3>Position</h3>
@@ -76,15 +82,15 @@
       </section>
       <section class="group">
         <h3>Occlusion</h3>
-        <p>Cover the selected object with the other memory. Reveal separates the objects while keeping both stored.</p>
+        <p id="cover-note">Cover the selected object with the other memory. Reveal separates the objects while keeping both stored.</p>
         <div class="presets">
           <button id="cover" type="button">Cover selected</button>
           <button id="reveal" type="button">Reveal</button>
         </div>
       </section>
       <section class="group export">
-        <h3>Raw latent exports</h3>
-        <p>Save the original 12 × 12 observation, the 20 × 20 observation with context, or the current 32 × 32 scene as float32.</p>
+        <h3 id="export-title">Raw latent exports</h3>
+        <p id="export-note">Save the original 12 × 12 observation, the 20 × 20 observation with context, or the current 32 × 32 scene as float32.</p>
         <div class="presets">
           <button id="export-object" type="button">↓ Object</button>
           <button id="export-context" type="button">↓ Context</button>
@@ -94,7 +100,7 @@
       </section>
       <section class="group">
         <h3>Source &amp; limits</h3>
-        <p>Each square includes the original surroundings. Four rings of neutral padding are encoded once with each crop and blended only on empty background cells.</p>
+        <p id="source-note">Each square includes the original surroundings. Four rings of neutral padding are encoded once with each crop and blended only on empty background cells.</p>
         <p>These 2D views have fixed angles and lighting. The front layer wins overlaps. Ties favor the box.</p>
       </section>
     </aside>

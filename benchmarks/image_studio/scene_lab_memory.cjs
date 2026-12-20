@@ -95,6 +95,11 @@ async function main() {
     await page.goto(new URL('/scene-lab', url).href);
     await page.click('#memory-link');
     await ready();
+    // A cutout-capable bank defaults to cutouts. This benchmark exercises the
+    // legacy contextual assembly and its original cover semantics.
+    if (await page.locator('#assembly option[value="cutout"]').count()) {
+      await page.selectOption('#assembly', 'context');
+    }
     assert.deepEqual(await object('ninja'), {x: 2, y: 4, z: 1});
     assert.deepEqual(await object('box'), {x: 18, y: 15, z: 2});
     await select('ninja');

@@ -954,10 +954,23 @@ module ML::QwenImage21::Metal::VaeDecode
       end
 
       # Normalized pre-SiLU features are reusable only for this decoder and scene.
+      def scene_features(values : Array(Float32), grid : Int32) : ML::Tensor
+        raise ArgumentError.new("invalid scene grid") unless grid.in?({12, 32})
+        normalized = Latent.prepare(values, grid, grid, @latent_means, @latent_stds)
+        input = ML::Tensor.from_array(normalized, ML::Shape.new(1, grid, grid, CHANNELS)).to_gpu
+        normalized_features(input, grid, grid)
+      end
+
+      # Consume fresh scratch only. SiLU modifies its input in place.
+      def project_scene!(features : ML::Tensor) : Array(Float32)
+        unless features.on_gpu? && features.dtype.f32? && features.shape == ML::Shape.new(1, 512, 512, 144)
+          raise ArgumentError.new("invalid scene feature grid")
+        end
+        project!(features, 32, 32)
+      end
+
       def preview_anchor(values : Array(Float32)) : {ML::Tensor, Array(Float32)}
-        normalized = Latent.prepare(values, 32, 32, @latent_means, @latent_stds)
-        input = ML::Tensor.from_array(normalized, ML::Shape.new(1, 32, 32, CHANNELS)).to_gpu
-        features = normalized_features(input, 32, 32)
+        features = scene_features(values, 32)
         # The exact tail applies SiLU in place. Keep the unmodified features
         # on the GPU for later previews and finish the anchor exactly once.
         frozen = ML::Tensor.new(features.shape, device: ML::Tensor::Device::GPU)

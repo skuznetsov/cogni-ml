@@ -13,7 +13,7 @@ module ML::QwenImage21::Studio
     CONTEXT = PATCH + 2 * MARGIN
     IDS     = {"ninja", "box"}
 
-    private record Placement, id : String, x : Int32, y : Int32, z : Int32 do
+    record Placement, id : String, x : Int32, y : Int32, z : Int32 do
       def distance(cx, cy)
         {x - cx, cx - x - PATCH + 1, y - cy, cy - y - PATCH + 1}.max
       end
@@ -48,7 +48,7 @@ module ML::QwenImage21::Studio
       new(assets, stride)
     end
 
-    private def self.read_latent(path, length)
+    def self.read_latent(path, length)
       raise ArgumentError.new("invalid observation size") unless File.size(path) == length
       raw = Bytes.new(length)
       File.open(path, "rb") { |io| io.read_fully(raw) }
@@ -66,20 +66,24 @@ module ML::QwenImage21::Studio
       @assets[name].dup
     end
 
-    private def coordinate(fields, key, min, max) : Int32
+    private def self.coordinate(fields, key, min, max) : Int32
       value = fields[key]?.try(&.raw)
       raise ArgumentError.new("invalid object #{key}") unless value.is_a?(Int64) && min <= value <= max
       value.to_i
     end
 
-    def compose(fields : Hash(String, JSON::Any), *, contextual : Bool = true) : Bytes
+    def self.placements(fields : Hash(String, JSON::Any))
       raise ArgumentError.new("expected both observed objects") unless fields.size == IDS.size
-      placements = IDS.map do |id|
+      IDS.map do |id|
         pose = fields[id]?.try(&.as_h?)
         raise ArgumentError.new("expected #{id} x, y, z") unless pose && pose.size == 3
         Placement.new(id, coordinate(pose, "x", 0, GRID - PATCH), coordinate(pose, "y", 0, GRID - PATCH),
           coordinate(pose, "z", 1, 2))
       end
+    end
+
+    def compose(fields : Hash(String, JSON::Any), *, contextual : Bool = true, plate : Bytes? = nil) : Bytes
+      placements = SceneMemory.placements(fields)
       # Box wins ties. A fully hidden memory must contribute no context either.
       back, front = placements
       back, front = front, back if back.z > front.z
@@ -88,7 +92,8 @@ module ML::QwenImage21::Studio
       suffix = contextual ? "-context.f32" : ".f32"
       top = @assets[front.id + suffix]
       bottom = @assets[back.id + suffix]
-      scene = asset("background.f32")
+      scene = plate.try(&.dup) || asset("background.f32")
+      raise ArgumentError.new("invalid plate size") unless scene.size == GRID * GRID * @stride
       GRID.times do |y|
         GRID.times do |x|
           a = front.distance(x, y)
