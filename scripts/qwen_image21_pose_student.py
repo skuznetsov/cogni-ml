@@ -215,12 +215,13 @@ def load(path, codec):
     return net, stats
 
 
-def build(root, codec, aff):
+def build(root, codec, aff, *, direct_keys=None):
     from PIL import Image
 
     rows = checked_rows(root, False)
     items = defaultdict(list)
     frames = []
+    by_name = {}
 
     def add(i, name, pose, angle, kind):
         path = root / "z" / codec / (name + ".f32")
@@ -231,6 +232,7 @@ def build(root, codec, aff):
         target = (
             rgb[16 * y : 16 * y + SIZE, 16 * x : 16 * x + SIZE] - [178.0, 122.0, 83.0]
         ) / 128.0
+        by_name[name] = len(frames)
         items[i].append(len(frames))
         frames.append((z, pose, angle, target.astype("f")))
 
@@ -262,7 +264,38 @@ def build(root, codec, aff):
                     )
         return mx.array(src), mx.array(dst), mx.array(np.stack(maps))
 
-    return stats, z, labels, pairs(range(64), True), pairs(range(64, 72), False)
+    if direct_keys is None:
+        train_pairs = pairs(range(64), True)
+    else:
+        allowed = {r["key"]: r for r in rows if r["split"] == "train"}
+        if (
+            not direct_keys
+            or len(set(direct_keys)) != len(direct_keys)
+            or not set(direct_keys) <= allowed.keys()
+        ):
+            raise ValueError("Invalid direct training subset")
+        selected = [allowed[k] for k in direct_keys]
+        train_pairs = (
+            mx.array([by_name[r["source"] + "_a"] for r in selected]),
+            mx.array([by_name[r["key"] + "_b"] for r in selected]),
+            mx.array(
+                np.stack(
+                    [
+                        field_indices(local(r["a"]), local(r["b"]), r["rotation"])
+                        for r in selected
+                    ]
+                )
+            ),
+        )
+    return stats, z, labels, train_pairs, pairs(range(64, 72), False)
+
+
+def paired_loss(model, x, target, index, rgb):
+    # RGB is auxiliary supervision only. No decoded pixels enter the predictor.
+    pred, h = model(x, index)
+    err = mx.square(model.aux(h) - rgb)
+    weight = 1 + 3 * (mx.max(mx.abs(rgb), axis=-1, keepdims=True) > 0.15)
+    return mx.mean(mx.square(pred - target)) + 0.75 * mx.mean(weight * err)
 
 
 def fit(root, dest, codec, aff, epochs=40, seed=193):
@@ -284,13 +317,7 @@ def fit(root, dest, codec, aff, epochs=40, seed=193):
     )
 
     def loss(model, a, b, index):
-        pred, h = model(z[a], index)
-        # RGB is auxiliary supervision only. No decoded pixels enter the predictor.
-        rgb = labels[b]
-        est = model.aux(h)
-        err = mx.square(est - rgb)
-        weight = 1 + 3 * (mx.max(mx.abs(rgb), axis=-1, keepdims=True) > 0.15)
-        return mx.mean(mx.square(pred - z[b])) + 0.75 * mx.mean(weight * err)
+        return paired_loss(model, z[a], z[b], index, labels[b])
 
     grad = nn.value_and_grad(net, loss)
     path = dest / "student.safetensors"

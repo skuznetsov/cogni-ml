@@ -121,10 +121,12 @@ independently encoded B patches, before decoding. The scales differ.
 | Ideogram | .791 | .667 | .179 | .117 |
 
 These are means over two twin pairs and four poses per pair. The native
-source retains measurable contrast. The predicted difference already has
-little projection onto the required latent difference. This localizes a
-failure in the learned transfer without quantifying total information
-content. No version qualifies for faithful product editing. A useful next
+source retains measurable contrast. The predicted difference has little
+projection onto the independently encoded target difference. A later
+[Qwen intervention](latent_pose_optimizer.md#counterexample-to-a-latent-alignment-diagnostic)
+showed that even orthogonal changes can recover the engraved contrast.
+Judge fidelity by decoded responses. No version qualifies for faithful
+product editing. A useful next
 experiment is to supervise paired contrast differences during training
 and withhold entire patterns and strip locations for evaluation.
 

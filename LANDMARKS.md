@@ -6,13 +6,27 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Qwen latent and weight optimization, 2026-12-19]
+
+[Matched optimizer and distillation runs](docs/latent_pose_optimizer.md)
+separate solving a latent for each pose from fitting shared weights.
+With 40 gradient evaluations, AdamW, L-BFGS and the 32-label distillation
+all passed engraving 0/64 on two schedules of the same synthetic designs.
+The source-only L-BFGS Teacher passed strict marks 8/8 and engraving 7/8
+on a subset, but opacity only 4/8. In two engraving twin pairs removing
+the component parallel to the encoded target difference preserved the
+decoded contrast. Low projection alone cannot certify loss of detail.
+Next test paired decoded differences on unseen patterns with opening,
+opacity and background controls. Recheck after codec, pose, training or
+scoring changes. Local evidence lives under scene-response/phase-v14.
+
 ### [Direct latent pose Student, 2026-12-19]
 
 [Native held-out evaluation](docs/latent_pose_student.md) found sub-ms
 median warm latent prediction on M2 Max. Across two 32-pose schedules
 Ideogram retained all three marks without extras in 64/64 cases and
 Qwen in 0/64. Neither tuned Student passed the engraving test. Matched
-twins lost signed contrast before decode. Keep this offline and retest
+twins showed weak signed contrast after decode. Keep this offline and retest
 with fresh geometries and patterns after changing the model, codec or
 scoring. Native decode and PNG output still take hundreds of milliseconds.
 

@@ -71,6 +71,7 @@ def minimize(objective, start, active, budget, initial):
     history = deque(maxlen=10)
     x = base[active].astype(float).ravel()
     value, g, residual = evaluate(x)
+    initial_loss = value
     best, chosen, at, deficits = pick(value, residual), x, calls, residual
     while calls < budget and np.linalg.norm(g) > 1e-12:
         r = direction(g, history, initial)
@@ -96,6 +97,7 @@ def minimize(objective, start, active, budget, initial):
     base[active] = chosen.reshape(-1, base.shape[-1])
     return base, dict(
         loss=best[1],
+        initial_loss=initial_loss,
         calls=calls,
         updates=updates,
         selected=at,
