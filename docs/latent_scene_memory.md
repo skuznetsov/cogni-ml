@@ -1031,6 +1031,112 @@ teacher taps against the originals. Inspect search-gallery.html,
 seeds.json and timing.json in the run directory. Recheck on changes to
 the encoder, readout, precision, preprocessing, split or hardware.
 
+### Palm-conditioned arm selection
+
+The [offline field benchmark](../benchmarks/image_studio/scene_click_field.sh)
+uses the previous search and student output directories. It additionally needs
+OpenCV for training views. Set QWEN_IMAGE21_MODEL_DIR to the same components
+as in the student run. The optional browser check needs Playwright with Chromium.
+
+~~~sh
+PYTHON=python3 benchmarks/image_studio/scene_click_field.sh "$NEW_RUN" "$STUDENT_RUN" "$CLICK_RUN"
+node benchmarks/image_studio/scene_click_field.cjs "$CLICK_RUN"
+~~~
+
+Open click-gallery.html at the root for the global student comparison or
+in calibration/ for the paired two-view experiment. Click a palm, drag the
+pointer, use arrow keys or select an exact example with a hand button.
+References can be hidden. The initial point and buttons simulate labelled
+palm clicks. Scoring follows the nearest labelled palm within 24 px in the
+gallery. The benchmark always scores the originally requested hand, including
+perturbed clicks. The prototype suggests joints only. It does not manipulate
+pixels, rotate the limb or update the Studio rig.
+
+**Design.** The global peak readout can return a single prediction on
+a frame with two hands. The [Crystal field](../benchmarks/image_studio/scene_click_field.cr)
+maps normalized clean Qwen VAE tokens and four unscaled frozen student
+scores to six offsets per token. A pointwise 68→32 convolution feeds
+three residual 3 × 3 convolutions with dilations 1, 2 and 4 and a 32→6
+linear head. QCF1 stores 30,150 little-endian float32 parameters in
+PyTorch order after four magic bytes. One worker owns the scratch space.
+Keep the 16 × 16 × 6 field for an unchanged frame and weights. Reading
+a different palm only requires bilinear sampling, multiplication by 48
+and addition to the pointer on a 192² grid. A new crop, orientation, VAE,
+student or field checkpoint requires a new field.
+
+**Experiment.** Fit seven IMG_6321 frames with nine clear arms and seven
+registered cuffs. Use 70 translated and mirrored views plus 224 additional
+rotated, scaled and translated views, each encoded by the VAE. Assign
+each token within 24 px of a labelled palm to the nearest training palm.
+Regress displacements with Gaussian weights (sigma 10 px), normalized per
+arm and joint. Omit absent cuffs. Use 320 AdamW steps at batch 16, cosine
+decay from 0.002 to 0.00015, seeds 17, 29, 43, 61 and 83. Export seed 17
+without selecting on test performance. The underlying Q3S1 student is fixed
+throughout. Report originals separately from reflections and jitter.
+
+Evaluate 47 clear arms on 31 frames, including 40 arms from IMG_6322.
+An elbow or shoulder hit requires distance ≤12 px to that particular arm.
+Wrist hits use ≤6 px on 17 registered cuffs. Another 19 provisional estimates
+are scored separately and 11 unlabelled wrists are omitted. The free and
+length-based controls approximate cuffs by midpoints. The geometry control
+uses median training offsets with the horizontal direction chosen from the
+click's half of the frame. The two rightmost columns require both clicks on
+each of the 16 two-hand frames to pass. Selection means the predicted elbow
+is closer to its requested elbow than the other one. Distance additionally
+has its own strict count, independent of selection.
+
+| Original view | Elbow / 47 | Shoulder / 47 | Wrist / 17 | Both selected / 16 | Both elbows within 12 / 16 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Global peaks | 17 | 2 | 5 | 0 | 0 |
+| Click and length prior | 21 | 2 | 5 | 6 | 1 |
+| Click and median offsets | 19 | 9 | 5 | 14 | 1 |
+| Field, seed 17 | 25 | 5 | 12 | 16 | 2 |
+| Field, five-seed mean | 25.2 | 5.4 | 10.2 | 15.8 | 2.6 |
+| VAE only, five-seed mean | 25.0 | 5.8 | 10.6 | 16.0 | 2.0 |
+| Translations only, five-seed mean | 24.4 | 7.8 | 10.2 | 14.6 | 2.8 |
+
+The field uses the image. Replacing it with each other original in the
+same clip at the unchanged click reduced five-seed elbow hits from 25.2
+to 14.8 on average, weighting each target arm equally. The frozen student's
+four scores had no clear benefit over VAE tokens alone. Geometry by itself
+already chose the nearer elbow for both hands on 14/16 frames. The strict
+distance test remains essential. The field's wrist head also failed to beat
+its own click-to-elbow midpoint consistently (10.2 vs 10.6/17 on average).
+Seed 17 hit 25 elbows and 13 registered cuffs on mirrored views. On the
+mirror of ninja22_048, the old palm peak was on the sword. With the click
+supplied, elbow error fell from 16.9 to 5.3 px, shoulder error was still
+19.3 px and the provisional wrist error was 3.4 px. With eight offsets per
+palm on originals, seed 17 hit 198/376 elbows at radius 6 and 179/376 at
+radius 12. The respective registered cuff counts were 79/136 and 66/136.
+Mirrors, adjacent frames and offsets are correlated observations.
+
+**Exploratory calibration.** The primary seed missed all 40 shoulders in
+the other clip. In a separate experiment add only the first and middle
+clear frames of IMG_6322 (018 and 058) to the training set, with their
+registered cuffs and no provisional estimates. Train from scratch. Exclude
+both anchors and all views within four frame indices of either. On the
+same remaining 26 arms in 18 frames, mean elbow hits rose from 12.4 to
+15.4, shoulder hits from 1.0 to 7.0, and joint hits from 0.8 to 6.8.
+For seed 17, elbows regressed from 12 to 11 and shoulders rose from 0 to 5.
+These are same-toy, within-clip diagnostics. The data do not establish
+transfer to different figures. Keep the experiment offline. Test a separate
+torso anchor and a local joint refinement before using the predictions to
+bend a limb.
+
+**Verification.** On M2 Max, 69 fresh PNG encodes had byte-identical latent
+buffers to the search run. On the 62 held-out orientations in the first
+run, PNG to latent took 150.1 ms median. Given cached latents, both networks
+together took 0.576 ms median and 0.621 ms p95 over 30 warm calls per view.
+Per-click arithmetic and allocation averaged 0.094 microseconds at the
+median of batch means. These timings exclude UI events and painting.
+Crystal vs PyTorch differed by less than 0.00005 px per coordinate, with
+no changed distance decisions. Chromium reproduced Crystal's coordinates
+on 1,598 primary and 884 calibration queries. A clean second run reproduced
+all 20 field checkpoints, all 98 native fields and both sets of metrics
+byte for byte. Its primary field median was 0.585 ms. Inspect metrics.json,
+center.json and verified.json under each output directory. Recompute after
+weights, labels, preprocessing, splits, numerical paths or hardware change.
+
 ### Transfer and occlusion results
 
 The control uses the old rectangular context on the **same** plate and

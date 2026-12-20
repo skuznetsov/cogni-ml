@@ -182,11 +182,17 @@ def search_frames(inputs, vae, c, model, stack, readout_path, out_dir)
 end
 
 # PNG timing for the distilled probe, without loading transformer weights.
-if ARGV.first? == "--student"
-  abort "usage: qk_export --student WEIGHTS INPUT_JSON LATENT_REFERENCE_DIR" unless ARGV.size == 4
-  student = SceneSearchStudent.new(ARGV[1])
-  inputs = Array(PivotInput).from_json(File.read(ARGV[2]))
+if ARGV.first?.in?({"--student", "--latents"})
+  student = if ARGV.first == "--student"
+              abort "usage: qk_export --student WEIGHTS INPUT_JSON LATENT_REFERENCE_DIR" unless ARGV.size == 4
+              SceneSearchStudent.new(ARGV[1])
+            else
+              abort "usage: qk_export --latents INPUT_JSON NEW_DIR" unless ARGV.size == 3
+              nil
+            end
+  inputs = Array(PivotInput).from_json(File.read(ARGV[-2]))
   raise "invalid IDs" unless !inputs.empty? && inputs.map(&.id).uniq.size == inputs.size && inputs.all? { |v| v.id.matches?(/\A[a-zA-Z0-9_-]+\z/) }
+  Dir.mkdir(ARGV[-1]) unless student
   lease = ML::Metal::ProcessLease.acquire
   begin
     raise "Metal unavailable" unless ML::Metal::Device.init!
@@ -197,6 +203,11 @@ if ARGV.first? == "--student"
         latent = encode(vae, input)
         encoded = Time.instant
         data = Bytes.new(latent.to_unsafe.as(UInt8*), latent.size * 4)
+        unless student
+          File.write(File.join(ARGV[-1], "#{input.id}.latent.f32"), data)
+          puts({id: input.id, encode_ms: (encoded - start).total_milliseconds}.to_json)
+          next
+        end
         points = SceneSearchStudent.points(student.predict(data))
         finish = Time.instant
         path = File.join(ARGV[3], "#{input.id}.latent.f32")

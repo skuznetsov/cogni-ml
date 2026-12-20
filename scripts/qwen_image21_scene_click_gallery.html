@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Scene Lab · Click to trace</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f3ed;color:#203735;font:15px/1.45 system-ui,sans-serif}
+main{max-width:1120px;margin:auto;padding:28px 24px}header,.tools,.legend,.bar{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{justify-content:space-between;border-bottom:2px solid #29413d;padding-bottom:16px}
+.eyebrow{font-size:11px;letter-spacing:.16em;text-transform:uppercase;color:#487068;font-weight:700}
+h1{font:normal clamp(28px,4vw,38px)/1.1 Georgia,serif;margin:6px 0}h2{font:600 22px Georgia,serif;margin:0}
+.tools{padding:16px 0;align-items:end}label{display:grid;gap:4px;font-size:12px;font-weight:650;color:#435b54}
+button,select{font:inherit;color:#203735;background:#fffef9;border:1px solid #b9c6bd;border-radius:8px;padding:8px 12px;cursor:pointer}
+button[aria-pressed=true]{background:#214e44;color:white}button:focus-visible,select:focus-visible,.stage:focus-visible{outline:3px solid #397eaa;outline-offset:2px}
+.legend{font-size:13px;color:#435b54;padding:8px 0 16px}.legend span{display:flex;align-items:center;gap:6px}
+.swatch{width:15px;height:15px;display:inline-block;border-radius:50%;border:2px solid #233a33}
+.pred{background:#46e4cd}.free{background:#fa87ad}.ref{border:2px solid #ffcf52;background:#34453b}.estimate{border:2px dashed #ffcf52;background:#34453b}
+.panels{display:grid;grid-template-columns:1fr 1fr;gap:24px}section{border-top:1px solid #b9c6bd;padding:14px 0;min-width:0}
+.bar{justify-content:space-between;margin-bottom:10px}.stage{position:relative;aspect-ratio:1;background:#d9dfd6;border-radius:12px;overflow:hidden}
+.stage img,.stage svg{position:absolute;inset:0;width:100%;height:100%;display:block}.stage img{pointer-events:none}.stage svg{pointer-events:none}
+#interactive{cursor:crosshair;touch-action:none}.muted,p{color:#435b54}.muted{font-size:13px}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}td,th{text-align:left;border-bottom:1px solid #cbd3c9;padding:8px}th{font-size:12px;color:#435b54}
+.note{background:#e4ebe1;border-radius:9px;padding:10px 14px;margin:12px 0}.presets{display:flex;gap:7px;flex-wrap:wrap}
+footer{border-top:1px solid #b9c6bd;padding:14px 0;font-size:13px;color:#435b54}
+@media(max-width:720px){main{padding:16px}.panels{grid-template-columns:1fr;gap:4px}}
+</style>
+<main>
+<header><div><div class="eyebrow">Scene Lab / Qwen Image 2.1</div><h1>Click to trace an arm</h1><div class="muted">Offline prototype · approximate predictions on a 192 × 192 grid</div></div></header>
+<div class="tools">
+<label>Frame<select id="frame"></select></label>
+<label>Orientation<select id="orientation"><option value="normal">Original</option><option value="flip">Mirrored</option></select></label>
+<button id="marks" aria-pressed="true">Show references</button><button id="reset">Reset click</button>
+</div>
+<div class="legend"><span><i class="swatch pred"></i>Click-conditioned prediction</span><span><i class="swatch free"></i><span id="other">Unconditioned prediction</span></span><span><i class="swatch ref"></i>Label</span><span><i class="swatch estimate"></i>Estimated wrist</span></div>
+<div class="panels">
+<section><div class="bar"><h2 id="heading">Interactive trace</h2><span class="muted" id="xy"></span></div>
+<div class="stage" id="interactive" tabindex="0" aria-label="Click or drag to move the palm point"><img id="photo" alt="Selected scene"><svg id="overlay" viewBox="-0.5 -0.5 192 192"></svg></div>
+<p class="muted">Click or drag on a palm. Use the arrow keys for small adjustments.</p>
+<div class="presets" id="presets"></div></section>
+<section><div class="bar"><h2 id="comparison">Global student</h2><span class="muted" id="input">No click input</span></div>
+<div class="stage"><img id="globalPhoto" alt="Same scene for global prediction"><svg id="global" viewBox="-0.5 -0.5 192 192"></svg></div>
+<p class="muted" id="hint">The global prediction stays fixed as the click moves.</p></section>
+</div>
+<section><div class="bar"><h2>Distance to reference</h2><span class="muted" id="scope"></span></div>
+<table><thead><tr><th>Part</th><th>Click trace</th><th id="column">Global</th><th>Reference</th></tr></thead><tbody id="errors"></tbody></table>
+<div class="note muted">Scoring uses the closest labelled palm within 24 grid pixels. Distant clicks are out of scope. Hand buttons simulate exact palm clicks. The model sees no reference joints. Wrist references may be estimates.</div></section>
+<footer>Field values are bilinearly interpolated at the pointer. Lines connect the clicked palm, predicted wrist, elbow and shoulder. The yellow rings show the reference points. <span id="about">The global student supplies a single arm prediction. Its wrist is the midpoint between palm and elbow.</span></footer>
+</main>
+<script>
+const data=__DATA__;
+const $=id=>document.getElementById(id);
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+window.predictArm=function(field,xy){
+ const x=clamp((xy[0]-5.5)/12,0,15), y=clamp((xy[1]-5.5)/12,0,15);
+ const x0=Math.floor(x),y0=Math.floor(y),x1=Math.min(15,x0+1),y1=Math.min(15,y0+1),tx=x-x0,ty=y-y0;
+ const v=Array.from({length:6},(_,k)=>
+  (1-ty)*((1-tx)*field[y0*16+x0][k]+tx*field[y0*16+x1][k])+
+  ty*((1-tx)*field[y1*16+x0][k]+tx*field[y1*16+x1][k]));
+ return [0,2,4].map(k=>[clamp(xy[0]+48*v[k],0,191),clamp(xy[1]+48*v[k+1],0,191)]);
+};
+const rows=data.rows;
+if(rows[0].before){
+ $('heading').textContent='After two extra views';
+ $('comparison').textContent='Before calibration';
+ $('input').textContent='Same click';
+ $('other').textContent='Before calibration';
+ $('hint').textContent='Both panels use the same click. Try Hand 2, then switch to Hand 1.';
+ $('about').textContent='Extra training views 018 and 058 and neighbours within four frame indices are excluded here. All examples show the same toy.';
+ $('column').textContent='Before';
+}
+const base=id=>id.replace(/_flip$/,'');
+const ids=[...new Set(rows.map(r=>base(r.id)))].sort();
+for(const id of ids)$('frame').add(new Option(id,id));
+let row,point=[96,96],marks=true,drag=false;
+const dist=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1]);
+function selectRow(){
+ const id=$('frame').value+($('orientation').value==='flip'?'_flip':'');
+ row=rows.find(r=>r.id===id);
+ if(!row){row=rows.find(r=>base(r.id)===$('frame').value);$('orientation').value=row.id.endsWith('_flip')?'flip':'normal'}
+ const src='frames/'+encodeURIComponent(base(row.id))+'.png';
+ for(const img of [$('photo'),$('globalPhoto')]){img.src=src;img.style.transform=row.id.endsWith('_flip')?'scaleX(-1)':''}
+ const arm=row.arms[0];point=arm?[...arm.palm]:[96,96];
+ $('presets').replaceChildren();
+ for(const a of row.arms){
+  const b=document.createElement('button');b.textContent='Hand '+(a.index+1);b.onclick=()=>{point=[...a.palm];render()};$('presets').append(b);
+ }
+ render();
+}
+const NS='http://www.w3.org/2000/svg';
+function shape(svg,tag,attrs,text){
+ const e=document.createElementNS(NS,tag);for(const [k,v] of Object.entries(attrs))e.setAttribute(k,v);
+ if(text!=null)e.textContent=text;svg.append(e);
+}
+function line(svg,pts,color){
+ if(pts.some(p=>!p))return;
+ const points=pts.map(p=>p.join(',')).join(' ');
+ for(const [stroke,width] of [['#263730',2.6],[color,1.3]])
+  shape(svg,'polyline',{points,fill:'none',stroke,'stroke-width':width,'stroke-linejoin':'round'});
+}
+function dot(svg,p,color,label,reference=false,estimated=false){
+ if(!p)return;
+ shape(svg,'circle',{cx:p[0],cy:p[1],r:reference?4:2.8,fill:reference?'none':color,stroke:reference?color:'#263730','stroke-width':1.2,...(estimated?{'stroke-dasharray':'2 1'}:{})});
+ if(label&&!reference)shape(svg,'text',{x:clamp(p[0]+4,2,181),y:clamp(p[1]-4,7,189),fill:color,stroke:'#263730','stroke-width':2,'paint-order':'stroke','font-size':6,'font-weight':700},label);
+}
+function trace(svg,pts,color){
+ const [p,e,s,w]=pts;line(svg,[p,w,e,s],color);
+ [p,e,s,w].forEach((v,i)=>dot(svg,v,color,['P','E','S','W'][i]));
+}
+function refs(svg){
+ if(!marks)return;
+ for(const a of row.arms)for(const [k,l] of [['palm','P'],['elbow','E'],['shoulder','S'],['wrist','W']]){
+  if(k==='wrist'&&a.reference==='none')continue;
+  dot(svg,a[k],'#ffcf52',l+(a.index+1),true,k==='wrist'&&a.reference==='estimate');
+ }
+}
+function render(){
+ const [e,s,w]=window.predictArm(row.field,point), pred=[point,e,s,w];
+ for(const id of ['overlay','global'])$(id).replaceChildren();
+ const other=row.before?[point,...window.predictArm(row.before,point)]:row.free;
+ trace($('overlay'),pred,'#46e4cd');trace($('global'),other,'#fa87ad');refs($('overlay'));refs($('global'));
+ $('xy').textContent='P '+point.map(v=>v.toFixed(1)).join(', ');
+ const nearest=[...row.arms].sort((a,b)=>dist(a.palm,point)-dist(b.palm,point))[0];
+ const arm=nearest&&dist(nearest.palm,point)<=24?nearest:null;
+ $('scope').textContent=arm?'Hand '+(arm.index+1)+' · grid px':'Out of scope';
+ $('errors').replaceChildren();
+ ['palm','elbow','shoulder','wrist'].forEach((k,i)=>{
+  const target=arm&&(k!=='wrist'||arm.reference!=='none')?arm[k]:null;
+  const fmt=p=>target&&p?dist(p,target).toFixed(1)+' px':'—';
+  const tr=document.createElement('tr');
+  for(const value of [k[0].toUpperCase()+k.slice(1),fmt(pred[i]),fmt(other[i]),target?(k==='wrist'&&arm.reference==='estimate'?'Estimated':'Labelled'):'—']){
+   const td=document.createElement('td');td.textContent=value;tr.append(td)
+  }$('errors').append(tr);
+ });
+}
+function move(ev){
+ const r=$('interactive').getBoundingClientRect();
+ point=[clamp((ev.clientX-r.left)/r.width*192-.5,0,191),clamp((ev.clientY-r.top)/r.height*192-.5,0,191)];render();
+}
+$('interactive').onpointerdown=e=>{drag=true;$('interactive').setPointerCapture(e.pointerId);move(e)};
+$('interactive').onpointermove=e=>{if(drag)move(e)};
+$('interactive').onpointerup=$('interactive').onpointercancel=()=>{drag=false};
+$('interactive').onkeydown=e=>{
+ const d={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[e.key];
+ if(d){e.preventDefault();point=point.map((v,i)=>clamp(v+d[i]*(e.shiftKey?5:1),0,191));render()}
+};
+$('frame').onchange=$('orientation').onchange=selectRow;
+$('reset').onclick=()=>{point=row.arms[0]?[...row.arms[0].palm]:[96,96];render()};
+$('marks').onclick=()=>{marks=!marks;$('marks').setAttribute('aria-pressed',String(marks));render()};
+$('frame').value=ids.includes('ninja22_052')?'ninja22_052':ids[0];selectRow();
+</script></html>

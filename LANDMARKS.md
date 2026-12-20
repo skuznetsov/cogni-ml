@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab palm-conditioned field, 2026-12-20]
+
+[Specific-arm selection and calibration](docs/latent_scene_memory.md#palm-conditioned-arm-selection).
+A click plus cached Qwen latents let seed 17 select the nearer elbow on
+both hands in 16/16 frames, but both were within 12 px in only 2/16.
+Median geometry alone selected both in 14/16. Q3 student maps gave no
+clear advantage over VAE tokens. Two extra labelled views raised mean
+shoulder hits from 1 to 7/26 on a separate same-clip comparison. Keep
+offline. Next test anchoring the torso and refining joints locally, with
+a new figure for transfer. Repeat on changes to labels, crops, model,
+readout, calibration split or hardware.
+
 ### [Scene Lab Q3 student, 2026-12-20]
 
 [Distillation, shuffled controls and native timing](docs/latent_scene_memory.md#distilling-q3-part-search-into-a-latent-student).
