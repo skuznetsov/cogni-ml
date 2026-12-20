@@ -190,6 +190,71 @@ module CompositionPairs
     File.write(File.join(root, "rows.json"), rows.to_pretty_json)
   end
 
+  def generate_mixed_test(root : String)
+    raise "Output already exists: #{root}" if File.exists?(root)
+    frames = File.join(root, "frames")
+    masks = File.join(root, "masks")
+    Dir.mkdir_p(frames)
+    Dir.mkdir_p(masks)
+    rows = [] of NamedTuple(key: String, ax: Int32, ay: Int32, bx: Int32, by: Int32, background: String, dx: Int32, dy: Int32)
+    8.times do |i|
+      s = 40 + i
+      key = "m%02d" % i
+      ax = 12 + i * 7 % 16
+      ay = 76 + i * 13 % 45
+      bx = ax + 20 + i * 3 % 6
+      by = ay + (i % 2 == 0 ? -1 : 1) * (4 + i % 3)
+      dx = i < 4 ? -48 : -80
+      dy = i % 4 < 2 ? -16 : 16
+      start_x, start_y = bx - dx, by - dy
+      raise "Insufficient source gap" unless start_x - (ax + 48) >= 15
+      bg = background(s, "novel")
+      a = object(s, true, ax, ay, "novel")
+      b = object(s, false, bx, by, "novel")
+      bp = object(s, false, bx, by, "novel", false, true)
+      b0 = object(s, false, start_x, start_y, "novel")
+      b0p = object(s, false, start_x, start_y, "novel", false, true)
+      mark = Array(Bool).new(SIDE * SIDE, false)
+      (-34..34).each do |v|
+        (0..47).each do |local_x|
+          u = 47 - local_x
+          next unless (u - 32).abs + (v - 3).abs <= 6
+          p = (by + v) * SIDE + bx + local_x
+          raise "Diamond outside B or exposed in A-front" unless b.mask[p] && a.mask[p]
+          mark[p] = true
+        end
+      end
+      raise "Unexpected diamond size" unless mark.count(true) == 85
+      b.mask.each_index do |p|
+        different = (0...3).any? { |ch| b.pixels[p * 4 + ch] != bp.pixels[p * 4 + ch] }
+        raise "Unexpected plain difference" unless different == mark[p]
+        next unless b.mask[p]
+        x, y = p % SIDE - dx, p // SIDE - dy
+        raise "Translation clipped" unless 0 <= x < SIDE && 0 <= y < SIDE
+        q = y * SIDE + x
+        raise "Source overlaps A or lacks translated B" unless !a.mask[q] && b0.mask[q] && b0p.mask[q]
+        3.times do |ch|
+          raise "Translation changed material" unless b.pixels[p * 4 + ch] == b0.pixels[q * 4 + ch] &&
+                                                      bp.pixels[p * 4 + ch] == b0p.pixels[q * 4 + ch]
+        end
+      end
+      ab = composite(bg, b, a)
+      raise "A-front changed" unless ab == composite(bg, bp, a)
+      images = {
+        "bg" => bg, "a" => composite(bg, nil, a),
+        "b0" => composite(bg, nil, b0), "b0plain" => composite(bg, nil, b0p),
+        "ab" => ab, "ba" => composite(bg, a, b),
+        "baplain" => composite(bg, a, bp), "start" => composite(bg, a, b0),
+      }
+      images.each { |name, pixels| write("#{frames}/#{key}_#{name}.png", pixels) }
+      {"a" => a.mask, "b0" => b0.mask, "mark" => mark}.each do |name, mask|
+        write("#{masks}/#{key}_#{name}.png", mask_pixels(mask))
+      end
+      rows << {key: key, ax: ax, ay: ay, bx: bx, by: by, background: i % 2 == 0 ? "flat" : "texture", dx: dx, dy: dy}
+    end
+    File.write(File.join(root, "rows.json"), rows.to_pretty_json)
+  end
+
   def generate(root : String, mode : String)
     raise "Output already exists: #{root}" if File.exists?(root)
     Dir.mkdir_p(File.join(root, "frames"))
@@ -237,8 +302,10 @@ module CompositionPairs
   end
 end
 
-abort "usage: composition_pairs fixture|aligned|fit|novel|shifted|move_train|move_test NEW_DIRECTORY" unless ARGV.size == 2 && ARGV[0].in?("fixture", "aligned", "fit", "novel", "shifted", "move_train", "move_test")
-if ARGV[0].in?("move_train", "move_test")
+abort "usage: composition_pairs fixture|aligned|fit|novel|shifted|move_train|move_test|mixed_test NEW_DIRECTORY" unless ARGV.size == 2 && ARGV[0].in?("fixture", "aligned", "fit", "novel", "shifted", "move_train", "move_test", "mixed_test")
+if ARGV[0] == "mixed_test"
+  CompositionPairs.generate_mixed_test(File.expand_path(ARGV[1]))
+elsif ARGV[0].in?("move_train", "move_test")
   CompositionPairs.generate_move(File.expand_path(ARGV[1]), ARGV[0] == "move_train")
 else
   CompositionPairs.generate(File.expand_path(ARGV[1]), ARGV[0])

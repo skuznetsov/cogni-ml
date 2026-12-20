@@ -32,6 +32,12 @@ def translate(x, dx):
     return result
 
 
+def shift(x, dx, dy):
+    """Apply a zero-padded translation to the two spatial axes."""
+    x = translate(x, dx)
+    return translate(x.swapaxes(0, 1), dy).swapaxes(0, 1) if dy else x
+
+
 def window(center):
     y, x = center
     if not (0 <= y < 12 and 0 <= x < 12):
@@ -105,10 +111,11 @@ def mask(root, key, arm):
 
 def geometry(root, row):
     a, b0 = (mask(root, row["key"], s) for s in ("a", "b0"))
-    b = translate(b0, row["dx"])
-    if b.sum() != b0.sum() or (b0 & a).any() or row["dx"] % 16:
+    dy = row.get("dy", 0)
+    b = shift(b0, row["dx"], dy)
+    if b.sum() != b0.sum() or (b0 & a).any() or row["dx"] % 16 or dy % 16:
         raise ValueError("Clipped, unaligned or initially overlapping move")
-    comp.zones(a, b, -22)
+    comp.zones(a, b, row["bx"] - row["ax"] - 48 if "dy" in row else -22)
     return a, b0, b
 
 
@@ -120,7 +127,7 @@ def source(root, model, row, order, plain, variant="hard"):
         comp.read_z(root / model / "z" / f"{row['key']}_{s}.f32", model)
         for s in ("bg", "a", "b0plain" if plain else "b0")
     )
-    da, db = za - bg, translate(zb - bg, row["dx"] // 16)
+    da, db = za - bg, shift(zb - bg, row["dx"] // 16, row.get("dy", 0) // 16)
     summed = za + db
     depth = bg + weights[0, ..., None] * da + weights[1, ..., None] * db
     centers = [(row[k + "y"] // 16, (row[k + "x"] + 24) // 16) for k in "ab"] + [None]
@@ -138,12 +145,11 @@ def source(root, model, row, order, plain, variant="hard"):
     return summed, depth, [(c, own, features(c)) for c, own in zip(centers, owners)]
 
 
-def fit(base, model, variant="hard"):
-    root = base / "train"
+def fit_arrays(root, model, rows, variant):
     arrays, report = {}, {"variant": variant}
     for order in ORDERS:
         xs, ys = [[] for _ in RANKS], [[] for _ in RANKS]
-        for row in schedule(root):
+        for row in rows:
             for plain in (False, True):
                 _, depth, parts = source(root, model, row, order, plain, variant)
                 arm = "baplain" if order == "ba" and plain else order
@@ -168,6 +174,12 @@ def fit(base, model, variant="hard"):
             report[name] = dict(
                 rank=rank, energy=float(energy[rank - 1]), sources=svd.fingerprints(x)
             )
+    return report, arrays
+
+
+def fit(base, model, variant="hard"):
+    root = base / "train"
+    report, arrays = fit_arrays(root, model, schedule(root), variant)
     with (root / model / "move.npz").open("xb") as f:
         np.savez(f, **arrays)
     comp.save_json(root / model / "fit.json", report)

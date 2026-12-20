@@ -6,6 +6,20 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Mixed cells under diagonal pendant motion, 2026-12-20]
+
+[Frozen-decoder mixer](docs/latent_mixed_cells.md) trained on horizontal
+moves with four design-disjoint SVD folds. On eight new diagonal poses
+per order it lowered median object MAE vs priority SVD by 5.73% for
+Qwen and 8.96% for Ideogram. Reversed-depth contrast passed 16/16.
+The joint hidden response and color screen remained 0/8 and 8/8,
+respectively. No background was byte-exact. Median error inside B's
+aperture was 28.25 and 25.16 despite overall background MAE below one.
+Keep experimental. Test separate rim, rear surface and exposed backing
+on fresh layouts. Recheck if codec, separated layers, grid alignment
+or masks change. Evidence under scene-response/phase-v18/crossfit and
+phase-v18/replay. Source-only replay reproduced 384 latent files.
+
 ### [One moving pendant and explicit depth, 2026-12-20]
 
 [Single-object SVD](docs/latent_pendant_move.md) moved only red B by
