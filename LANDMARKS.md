@@ -6,6 +6,17 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab object memory, 2026-12-20]
+
+[Protocol and replay](docs/latent_scene_memory.md). Keep observed codes in
+object coordinates, independent of the visible grid. Two registered video
+crops, both VAEs and two assembly modes gave 8/8 exact latent and PNG
+returns after full cover. Direct token copy preserved bytes but lost text
+on placement. A second neutral-padded encode with four context rings raised
+moved-panel OCR from 1 to 8 of 10 words for Qwen and 9 to 10 for Ideogram.
+A further position gave 7 and 10. No segmentation or unseen-view inference.
+Recheck on new observations and after bank, codec, placement or OCR changes.
+
 ### [Three-object Scene Lab, 2026-12-20]
 
 [Interaction, projection and verification](docs/latent_scene_graph.md#three-objects-in-scene-lab).

@@ -317,6 +317,7 @@
       const pixels = new Uint8ClampedArray(await response.arrayBuffer());
       if (pixels.length !== 512 * 512 * 4) throw new Error("Unexpected preview size");
       return {
+        memory: response.headers.get("X-Scene-Memory") === "1",
         pixels, ms: response.headers.get("X-Scene-Ms"),
         codecs: (response.headers.get("X-Scene-Codecs") || "").split(",").map(s => s.trim().toLowerCase()),
         decoders: (response.headers.get("X-Scene-Decoders") || "").split(",").map(s => s.trim().toLowerCase()).filter(s => s in codecNames)
@@ -329,6 +330,7 @@
       }
     },
     paint(result) {
+      el("memory-link").hidden = !result.memory;
       geometryFrame = new ImageData(result.pixels, 512, 512);
       ctx.putImageData(geometryFrame, 0, 0);
       decoders = new Set(result.decoders);

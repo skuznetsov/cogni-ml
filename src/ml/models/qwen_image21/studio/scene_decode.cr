@@ -28,7 +28,8 @@ module ML::QwenImage21::Studio
         File::Info.executable?(executable) && model && model.starts_with?("/") && File.directory?(model))
     end
 
-    def decode(codec : String, latent : Bytes) : Bytes
+    def decode(codec : String, latent : Bytes, side : Int32 = 192) : Bytes
+      raise ArgumentError.new("invalid scene dimensions") unless side.in?({192, 512})
       raise UnavailableError.new("scene decoder is unavailable") unless available?(codec)
       acquired = @mutex.synchronize do
         if @busy
@@ -44,15 +45,15 @@ module ML::QwenImage21::Studio
         Dir.mkdir(directory)
         input = File.join(directory, "scene.f32")
         File.write(input, latent)
-        process = Process.new(@executable.not_nil!, ["decode", codec, @models[codec].not_nil!, "192", directory, input],
+        process = Process.new(@executable.not_nil!, ["decode", codec, @models[codec].not_nil!, side.to_s, directory, input],
           output: Process::Redirect::Close, error: Process::Redirect::Close)
         raise UnavailableError.new("scene decoder failed") unless process.wait.success?
         output = File.join(directory, "scene.png")
         unless File.file?(output) && File.size(output) <= 4 * 1024 * 1024
           raise UnavailableError.new("scene decoder output is missing or too large")
         end
-        image = ML::PNG.read_rgba(output, max_side: 192)
-        unless image[:width] == 192 && image[:height] == 192
+        image = ML::PNG.read_rgba(output, max_side: side)
+        unless image[:width] == side && image[:height] == side
           raise UnavailableError.new("scene decoder returned invalid dimensions")
         end
         File.read(output).to_slice.dup

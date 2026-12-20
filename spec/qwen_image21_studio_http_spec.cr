@@ -15,7 +15,7 @@ private class QwenImage21StudioHTTPServer
   getter root : String
 
   def initialize(fail_launcher : Bool = false, sam3 : String? = nil, ideogram_edit : Bool = false,
-                 enhancer : Bool = false)
+                 enhancer : Bool = false, memory : Bool = false)
     @root = File.tempname("qwen-image21-studio-http")
     FileUtils.mkdir_p(@root)
     bf16 = File.join(@root, "bf16")
@@ -163,7 +163,22 @@ private class QwenImage21StudioHTTPServer
     @server = HTTP::Server.new { |context| app.not_nil!.call(context) }
     address = @server.bind_unused_port("127.0.0.1")
     @base = "http://127.0.0.1:#{address.port}"
-    @app = app = ML::QwenImage21::Studio::App.new(@store, backend, address.port, scene_adapter_dir: nil)
+    if memory
+      %w[qwen ideogram].each do |codec|
+        folder = File.join(@root, codec)
+        Dir.mkdir(folder)
+        stride = codec == "qwen" ? 256 : 512
+        %w[ninja box background].each_with_index do |id, idx|
+          grid = id == "background" ? 32 : 12
+          File.write(File.join(folder, "#{id}.f32"), Bytes.new(grid * grid * stride, idx.to_u8))
+          if grid == 12
+            File.write(File.join(folder, "#{id}-context.f32"), Bytes.new(400 * stride, (idx + 4).to_u8))
+          end
+          ML::PNG.write(File.join(folder, "#{id}.png"), Array(UInt8).new(grid * grid * 16 * 16 * 3, 96_u8), grid * 16, grid * 16)
+        end
+      end
+    end
+    @app = app = ML::QwenImage21::Studio::App.new(@store, backend, address.port, scene_adapter_dir: nil, scene_memory_dir: memory ? @root : nil)
     spawn { @server.listen }
   end
 
@@ -241,6 +256,8 @@ describe ML::QwenImage21::Studio::App do
     response.headers["X-Scene-Ms"].to_f.should be >= 0
     response.headers["X-Scene-Decoders"].should eq("")
     response.headers["X-Scene-Objects"].should eq("2")
+    response.headers["X-Scene-Memory"]?.should be_nil
+    server.request("GET", "/api/scene-lab/memory/qwen/ninja.f32").status_code.should eq(503)
     response.body.bytesize.should eq(512 * 512 * 4)
     expected = ML::QwenImage21::Studio::SceneGraph.new.rgba(512)
     response.body.to_slice.should eq(Bytes.new(expected.to_unsafe, expected.size))
@@ -258,6 +275,34 @@ describe ML::QwenImage21::Studio::App do
     server.request("POST", "/api/scene-lab/decode/qwen", pose.to_json).status_code.should eq(503)
     server.request("POST", "/api/scene-lab/decode/ideogram", "{}").status_code.should eq(400)
     server.request("POST", "/api/scene-lab/decode/other", pose.to_json).status_code.should eq(404)
+  ensure
+    server.try(&.close)
+  end
+
+  it "exposes only configured observations and bounded poses, independent of document state" do
+    server = QwenImage21StudioHTTPServer.new(memory: true)
+    server.request("GET", "/scene-lab/memory").body.should contain("memory-canvas")
+    %w[js css].each do |ext|
+      server.request("GET", "/qwen_image21_studio/scene_memory.#{ext}").status_code.should eq(200)
+    end
+    base = "/api/scene-lab/memory"
+    pose = {ninja: {x: 1, y: 2, z: 1}, box: {x: 1, y: 2, z: 2}}
+    server.request("GET", "#{base}/qwen/ninja.f32").body.bytesize.should eq(144 * 256)
+    server.request("GET", "#{base}/ideogram/ninja-context.f32").body.bytesize.should eq(400 * 512)
+    server.request("GET", "#{base}/qwen/background.png").headers["Content-Type"].should eq("image/png")
+    server.request("GET", "#{base}/qwen/unknown.f32").status_code.should eq(404)
+    server.request("GET", "#{base}/other/ninja.f32").status_code.should eq(404)
+    projected = server.request("POST", "#{base}/qwen/latent", pose.to_json)
+    projected.status_code.should eq(200)
+    projected.body.bytesize.should eq(1024 * 256)
+    projected.body.to_slice[65 * 256].should eq(5)
+    server.request("POST", "#{base}/qwen/raw-latent", pose.to_json).body.to_slice[65 * 256].should eq(1)
+    server.request("POST", "#{base}/qwen/latent", pose.merge(path: "invalid").to_json).status_code.should eq(400)
+    server.request("POST", "#{base}/qwen/decode", pose.to_json, "text/plain").status_code.should eq(400)
+    server.request("POST", "#{base}/ideogram/latent", " " * 1025 + pose.to_json).status_code.should eq(400)
+    server.request("POST", "#{base}/qwen/latent", "{}").status_code.should eq(400)
+    foreign = HTTP::Client.exec("GET", server.base + "#{base}/qwen/box.png", HTTP::Headers{"Origin" => "http://example.com"})
+    foreign.status_code.should eq(403)
   ensure
     server.try(&.close)
   end

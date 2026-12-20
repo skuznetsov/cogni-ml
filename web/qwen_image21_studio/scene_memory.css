@@ -1,0 +1,29 @@
+.memory-layout { max-width: 1190px; grid-template-columns: minmax(0, 1fr) minmax(280px, 330px); }
+.memory-layout .canvas-wrap { padding: clamp(12px, 2vw, 24px); }
+.memory-frame { width: min(100%, 570px); position: relative; }
+.memory-frame canvas { width: 100%; }
+#memory-outline { position: absolute; pointer-events: none; border: 2px dashed #fff; box-shadow: 0 0 0 1px #283527; border-radius: 2px; }
+#memory-outline[hidden] { display: none; }
+.badge { background: #e6ebdd; color: #43573c; padding: 4px 9px; border-radius: 12px; font-weight: 600; }
+.memory-list { grid-template-columns: repeat(2, minmax(0,1fr)); margin-bottom: 10px; }
+.memory-list button { padding: 9px; }
+.visibility { background: #e8ebdf; border-radius: 9px; padding: 10px; margin: 0 0 17px; font-size: .8rem; line-height: 1.45; }
+#front { font-size: .8rem; margin-top: 8px; width: 100%; }
+.native-stage { margin-top: 22px; }
+.native-stage .stage-head button, #decode { background: #53694b; color: #fffef8; font-size: .82rem; }
+.native-placeholder { padding: 22px 16px; text-align: center; color: var(--muted); font-size: .85rem; }
+#native-image { display: block; width: min(100%, 512px); height: auto; margin: 16px auto; }
+#native-image[hidden] { display: none; }
+.native-status { margin: 0; background: #fbfaf3; padding: 10px 16px; font-size: .78rem; color: var(--muted); }
+@media (max-width: 760px) {
+  .memory-layout { grid-template-columns: minmax(0, 1fr); }
+}
+.assembly, .observation { display: flex; gap: 12px; align-items: center; font-size: .84rem; }
+.assembly { padding: 12px 16px; justify-content: space-between; flex-wrap: wrap; border-bottom: 1px solid var(--line); }
+.assembly select { max-width: 100%; }
+.observation { margin-bottom: 14px; }
+.observation p { margin: 0; line-height: 1.55; }
+.observation strong { color: var(--ink); }
+#stored-crop { width: 80px; height: 80px; border-radius: 5px; }
+.memory-layout .export .presets { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.memory-layout .export .presets button { padding-inline: 3px; }

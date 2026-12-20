@@ -13,6 +13,7 @@ require "./scene_graph"
 require "./scene_objects"
 require "./scene_adapter"
 require "./scene_decode"
+require "./scene_memory"
 
 module ML::QwenImage21::Studio
   class App
@@ -25,11 +26,21 @@ module ML::QwenImage21::Studio
     QWEN_PROMPT_LIMIT     = 64 * 1024
     STATIC_ROOT           = File.expand_path("../../../../../web/qwen_image21_studio", __DIR__)
 
+    @memories = {} of String => SceneMemory
     @scene_adapters = {} of String => SceneAdapter
     @object_adapters = {} of String => SceneAdapter
 
     def initialize(@store : Store, @backend : NativeBackend, @port : Int32,
-                   scene_adapter_dir : String? = ENV["COGNI_IMAGE_SCENE_ADAPTER_DIR"]?)
+                   scene_adapter_dir : String? = ENV["COGNI_IMAGE_SCENE_ADAPTER_DIR"]?,
+                   scene_memory_dir : String? = ENV["COGNI_IMAGE_SCENE_MEMORY_DIR"]?)
+      if directory = scene_memory_dir.presence
+        begin
+          %w[qwen ideogram].each { |codec| @memories[codec] = SceneMemory.load(directory, codec) }
+        rescue ex : ArgumentError | IO::Error
+          @memories.clear
+          STDERR.puts "Scene Lab object memory disabled: #{ex.message}"
+        end
+      end
       if directory = scene_adapter_dir.presence
         %w[qwen ideogram].each do |codec|
           {false, true}.each do |objects|
@@ -107,6 +118,10 @@ module ML::QwenImage21::Studio
         raise ArgumentError.new("studio interface asset is too large") if File.size(file) > 2 * 1024 * 1024
         context.response.content_type = mime
         context.response.print(File.read(file))
+      elsif method == "GET" && (match = path.match(/\A\/api\/scene-lab\/memory\/(qwen|ideogram)\/((?:ninja|box|background)\.(?:png|f32)|(?:ninja|box)-context\.f32)\z/))
+        memory_render(context, match[1], match[2])
+      elsif method == "POST" && (match = path.match(/\A\/api\/scene-lab\/memory\/(qwen|ideogram)\/((?:raw-)?(?:latent|decode))\z/))
+        memory_render(context, match[1], match[2])
       elsif method == "POST" && path == "/api/scene-lab/preview"
         scene_render(context)
       elsif method == "POST" && (match = path.match(/\A\/api\/scene-lab\/latent\/(qwen|ideogram)\z/))
@@ -148,6 +163,9 @@ module ML::QwenImage21::Studio
 
     private def static_asset(path : String) : {String, String}?
       case path
+      when "/scene-lab/memory"                       then {"text/html; charset=utf-8", File.join(STATIC_ROOT, "scene_memory.html")}
+      when "/qwen_image21_studio/scene_memory.js"    then {"text/javascript; charset=utf-8", File.join(STATIC_ROOT, "scene_memory.js")}
+      when "/qwen_image21_studio/scene_memory.css"   then {"text/css; charset=utf-8", File.join(STATIC_ROOT, "scene_memory.css")}
       when "/scene-lab"                              then {"text/html; charset=utf-8", File.join(STATIC_ROOT, "scene_lab.html")}
       when "/qwen_image21_studio/scene_lab.js"       then {"text/javascript; charset=utf-8", File.join(STATIC_ROOT, "scene_lab.js")}
       when "/qwen_image21_studio/scene_lab.css"      then {"text/css; charset=utf-8", File.join(STATIC_ROOT, "scene_lab.css")}
@@ -160,6 +178,24 @@ module ML::QwenImage21::Studio
       when "/qwen_image21_studio/styles.css"         then {"text/css; charset=utf-8", File.join(STATIC_ROOT, "styles.css")}
       else                                                nil
       end
+    end
+
+    private def memory_render(context : HTTP::Server::Context, codec : String, action : String) : Nil
+      bank = @memories[codec]?
+      return error(context, 503, "object memory is unavailable") unless bank
+      start = Time.instant
+      decode = action.ends_with?("decode")
+      if decode || action.ends_with?("latent")
+        bytes = bank.compose(json_body(context, 1024).as_h, contextual: !action.starts_with?("raw-"))
+        bytes = @scene_decode.decode(codec, bytes, SceneMemory::SIDE) if decode
+      else
+        bytes = bank.asset(action)
+      end
+      response = context.response
+      response.headers["X-Scene-Ms"] = (Time.instant - start).total_milliseconds.round(3).to_s
+      response.content_type = decode || action.ends_with?(".png") ? "image/png" : "application/octet-stream"
+      response.content_length = bytes.size
+      response.write(bytes)
     end
 
     private def scene_keys(fields, names)
@@ -216,6 +252,7 @@ module ML::QwenImage21::Studio
       response.headers["X-Scene-Ms"] = (Time.instant - start).total_milliseconds.round(3).to_s
       response.headers["X-Scene-Codecs"] = adapters.keys.join(",")
       if !codec
+        response.headers["X-Scene-Memory"] = "1" unless @memories.empty?
         response.headers["X-Scene-Objects"] = "2"
         response.headers["X-Scene-Decoders"] = %w[qwen ideogram].select { |name| adapters.has_key?(name) && @scene_decode.available?(name) }.join(",")
       end

@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Object memory · Cogni Image Studio</title>
+  <link rel="stylesheet" href="/qwen_image21_studio/scene_lab.css">
+  <link rel="stylesheet" href="/qwen_image21_studio/scene_memory.css">
+  <script src="/qwen_image21_studio/scene_memory.js" defer></script>
+</head>
+<body>
+  <header class="bar">
+    <a class="brand" href="/"><span class="mark" aria-hidden="true">◈</span><span><strong>COGNI / IMAGE</strong><small>Local Studio</small></span></a>
+    <span class="local"><i></i> Local workspace</span>
+    <a class="back" href="/scene-lab">← Scene Lab</a>
+  </header>
+  <main class="layout memory-layout">
+    <section class="workspace" aria-labelledby="title">
+      <div class="heading">
+        <div><p class="eyebrow">SCENE LAB / LATENT MEMORY</p><h1 id="title">Object memory</h1></div>
+        <div class="history" role="group" aria-label="Scene history">
+          <button id="undo" type="button" title="Undo (Ctrl or Command Z)" disabled>↶ Undo</button>
+          <button id="redo" type="button" title="Redo (Ctrl or Command Shift Z)" disabled>↷ Redo</button>
+        </div>
+      </div>
+      <div class="stage">
+        <div class="stage-head">
+          <div class="stage-source"><strong><i></i>Layout proxy</strong><span>512 × 512 · 16 px grid</span></div>
+          <span class="badge">Interactive</span>
+        </div>
+        <div class="canvas-wrap">
+          <div class="memory-frame">
+            <canvas id="memory-canvas" width="512" height="512" tabindex="0" aria-label="Layout proxy. Drag an object or use arrow keys to move the selected object."></canvas>
+            <div id="memory-outline" aria-hidden="true"></div>
+          </div>
+        </div>
+        <div class="stage-foot"><span><b aria-hidden="true">✥</b> Drag to move · Arrow keys to nudge</span><span id="layout-status" role="status">Loading memories…</span></div>
+      </div>
+      <p class="note">The layout proxy places decoded 2D crops over a background for immediate interaction. The native view below decodes one assembled latent grid.</p>
+      <section class="stage native-stage" aria-labelledby="native-title">
+        <div class="stage-head">
+          <div class="stage-source"><strong id="native-title"><i></i>Native VAE view</strong><span>512 × 512</span></div>
+          <button id="decode" type="button">Decode scene</button>
+        </div>
+        <div class="assembly"><label for="assembly">Scene assembly</label>
+          <select id="assembly"><option value="context">With surrounding tokens</option><option value="raw">Direct token copy</option></select>
+        </div>
+        <div id="native-placeholder" class="native-placeholder">Decode the current scene to inspect the codec output.</div>
+        <img id="native-image" alt="Native decode of the assembled scene latent" hidden>
+        <p id="native-status" class="native-status" role="status">No native decode requested.</p>
+      </section>
+    </section>
+    <aside class="panel" aria-label="Object memory controls">
+      <div class="panel-head"><div><p class="eyebrow">MEMORY BANK</p><h2>Scene controls</h2></div><button id="reset" type="button">Reset</button></div>
+      <section class="group">
+        <div class="version-row"><label for="codec">VAE codec</label><select id="codec"><option value="qwen">Qwen</option><option value="ideogram">Ideogram</option></select></div>
+        <h3>Stored objects</h3>
+        <p>Select a memory even when it is fully hidden.</p>
+        <div class="object-list memory-list" role="group" aria-label="Select stored object">
+          <button type="button" data-object="ninja" aria-pressed="true">Ninja</button>
+          <button type="button" data-object="box" aria-pressed="false">Box</button>
+        </div>
+        <div id="visibility" class="visibility" role="status"></div>
+        <div class="observation">
+          <canvas id="stored-crop" width="192" height="192" role="img" aria-label="Isolated native decode of the selected memory"></canvas>
+          <p><strong id="source-frame"></strong><br>Stored view · 192 × 192<br>Visible even under cover</p>
+        </div>
+        <h3>Position</h3>
+        <div class="range-row"><label for="x">X · grid column</label><output id="x-value" for="x"></output></div>
+        <input id="x" type="range" min="0" max="20" step="1">
+        <div class="range-row"><label for="y">Y · grid row</label><output id="y-value" for="y"></output></div>
+        <input id="y" type="range" min="0" max="20" step="1">
+        <div class="range-row"><span>Layer</span><output id="z-value"></output></div>
+        <button id="front" type="button">Bring selected to front</button>
+      </section>
+      <section class="group">
+        <h3>Occlusion</h3>
+        <p>Cover the selected object with the other memory. Reveal separates the objects while keeping both stored.</p>
+        <div class="presets">
+          <button id="cover" type="button">Cover selected</button>
+          <button id="reveal" type="button">Reveal</button>
+        </div>
+      </section>
+      <section class="group export">
+        <h3>Raw latent exports</h3>
+        <p>Save the original 12 × 12 observation, the 20 × 20 observation with context, or the current 32 × 32 scene as float32.</p>
+        <div class="presets">
+          <button id="export-object" type="button">↓ Object</button>
+          <button id="export-context" type="button">↓ Context</button>
+          <button id="export-scene" type="button">↓ Scene</button>
+        </div>
+        <p id="export-status" role="status">Exports use the selected codec.</p>
+      </section>
+      <section class="group">
+        <h3>Source &amp; limits</h3>
+        <p>Each square includes the original surroundings. Four rings of neutral padding are encoded once with each crop and blended only on empty background cells.</p>
+        <p>These 2D views have fixed angles and lighting. The front layer wins overlaps. Ties favor the box.</p>
+      </section>
+    </aside>
+  </main>
+</body>
+</html>

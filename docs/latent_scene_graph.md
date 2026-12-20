@@ -7,6 +7,9 @@ while a light casts two different shadows. Height and light visibility must
 therefore survive between edits. A score on the raised surface alone misses
 the continuation of the shadow on the table.
 
+For the two real video observations, see [Object memory](latent_scene_memory.md).
+This separate Scene Lab mode preserves each observation across full cover.
+
 ## Three objects in Scene Lab
 
 Open **Three objects** at `/scene-lab`. Click the nearest visible surface or

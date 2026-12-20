@@ -1,0 +1,231 @@
+(function (root) {
+  "use strict";
+  const IDS = ["ninja", "box"], SIZE = 12, MAX = 20, STEP = 16;
+  const DEFAULT = {ninja: {x: 2, y: 4, z: 1}, box: {x: 18, y: 15, z: 2}};
+  const clone = s => Object.fromEntries(IDS.map(id => [id, {...s[id]}]));
+  const clamp = n => Math.max(0, Math.min(MAX, Math.round(n)));
+  const other = id => id === "ninja" ? "box" : "ninja";
+  function overlap(a, b) {
+    return Math.max(0, SIZE - Math.abs(a.x - b.x)) * Math.max(0, SIZE - Math.abs(a.y - b.y));
+  }
+  function front(s) { return s.ninja.z > s.box.z ? "ninja" : "box"; }
+  function visibility(s, id) {
+    return front(s) === id ? 1 : 1 - overlap(s[id], s[other(id)]) / (SIZE * SIZE);
+  }
+  function bringFront(s, id) {
+    const n = clone(s); n[id].z = 2; n[other(id)].z = 1; return n;
+  }
+  function cover(s, id) {
+    const n = bringFront(s, other(id));
+    n[other(id)].x = n[id].x; n[other(id)].y = n[id].y; return n;
+  }
+  function reveal(s, id) {
+    if (!overlap(s[id], s[other(id)])) return clone(s);
+    const n = clone(s), p = s[id], obstacle = s[other(id)];
+    let best = Infinity;
+    for (let y = 0; y <= MAX; y++) for (let x = 0; x <= MAX; x++) {
+      if (overlap({x, y}, obstacle)) continue;
+      const distance = (x - p.x) ** 2 + (y - p.y) ** 2;
+      if (distance < best) { best = distance; n[id].x = x; n[id].y = y; }
+    }
+    // A central obstacle can leave no room for a second square. Move both
+    // memories the shortest combined distance in that case.
+    if (best === Infinity) {
+      for (let oy = 0; oy <= MAX; oy++) for (let ox = 0; ox <= MAX; ox++) {
+        for (let y = 0; y <= MAX; y++) for (let x = 0; x <= MAX; x++) {
+          if (overlap({x, y}, {x: ox, y: oy})) continue;
+          const distance = (x - p.x) ** 2 + (y - p.y) ** 2 +
+            (ox - obstacle.x) ** 2 + (oy - obstacle.y) ** 2;
+          if (distance < best) {
+            best = distance; n[id].x = x; n[id].y = y;
+            n[other(id)].x = ox; n[other(id)].y = oy;
+          }
+        }
+      }
+    }
+    return n;
+  }
+  const api = {IDS, SIZE, MAX, STEP, DEFAULT, clone, clamp, other, overlap, front, visibility, bringFront, cover, reveal};
+  if (typeof module !== "undefined" && module.exports) module.exports = api;
+  if (!root.document) return;
+  const $ = id => root.document.getElementById(id);
+  const canvas = $("memory-canvas"), ctx = canvas.getContext("2d");
+  const buttons = [...root.document.querySelectorAll("[data-object]")];
+  let scene = clone(DEFAULT), selected = "ninja", undo = [], redo = [], drag = null;
+  let images = null, assetSeq = 0, revision = 0, nativeSeq = 0, nativeUrl = null, decoding = false;
+  const codec = () => $("codec").value;
+  const base = () => "/api/scene-lab/memory/" + codec() + "/";
+  const mode = () => $("assembly").value === "raw" ? "raw-" : "";
+  const name = id => id === "ninja" ? "Ninja" : "Box";
+  const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  function invalidate() {
+    revision++; nativeSeq++;
+    if (nativeUrl) { URL.revokeObjectURL(nativeUrl); nativeUrl = null; }
+    $("native-image").hidden = true; $("native-image").removeAttribute("src");
+    $("native-placeholder").hidden = false;
+    $("native-status").textContent = "Scene changed. Decode to inspect the current pose.";
+  }
+  function render() {
+    ctx.clearRect(0, 0, 512, 512);
+    if (images) {
+      ctx.drawImage(images.background, 0, 0, 512, 512);
+      const top = front(scene);
+      for (const id of [other(top), top]) {
+        const p = scene[id], im = images[id];
+        ctx.drawImage(im, p.x * STEP, p.y * STEP);
+      }
+    }
+    const stored = $("stored-crop").getContext("2d");
+    stored.clearRect(0, 0, 192, 192);
+    if (images) stored.drawImage(images[selected], 0, 0);
+    $("source-frame").textContent = selected === "ninja" ? "IMG_6322 · 072" : "IMG_6321 · 044";
+    const p = scene[selected], outline = $("memory-outline");
+    outline.style.left = (p.x / 32 * 100) + "%";
+    outline.style.top = (p.y / 32 * 100) + "%";
+    outline.style.width = outline.style.height = (SIZE / 32 * 100) + "%";
+    for (const b of buttons) {
+      b.setAttribute("aria-pressed", String(b.dataset.object === selected));
+      const v = visibility(scene, b.dataset.object);
+      b.textContent = name(b.dataset.object) + (v === 0 ? " · hidden" : "");
+    }
+    for (const axis of ["x", "y"]) {
+      $(axis).value = p[axis]; $(axis + "-value").textContent = p[axis];
+    }
+    $("z-value").textContent = p.z === 2 ? "Front" : "Back";
+    const v = visibility(scene, selected);
+    $("visibility").textContent = name(selected) + " · " + (v === 0 ? "Fully occluded" : v === 1 ? "Fully visible" : Math.round(v * 100) + "% visible") + (images ? " · Memory retained" : "");
+    $("undo").disabled = !undo.length; $("redo").disabled = !redo.length;
+    $("front").disabled = front(scene) === selected;
+    $("reveal").disabled = overlap(scene.ninja, scene.box) === 0;
+  }
+  function record(next) {
+    if (equal(scene, next)) return;
+    undo.push(clone(scene)); redo = []; scene = clone(next); invalidate(); render();
+  }
+  function loadImage(url) {
+    return new Promise((resolve, reject) => {
+      const im = new Image(); im.onload = () => resolve(im);
+      im.onerror = () => reject(new Error("Memory preview unavailable")); im.src = url;
+    });
+  }
+  async function loadAssets() {
+    const seq = ++assetSeq, path = base(); images = null; render();
+    $("layout-status").textContent = "Loading memories…";
+    try {
+      const [background, ninja, box] = await Promise.all(["background", ...IDS].map(id => loadImage(path + id + ".png")));
+      if (seq !== assetSeq) return;
+      images = {background, ninja, box}; render();
+      $("layout-status").textContent = "Decoded crop proxy · Ready";
+    } catch (e) {
+      if (seq === assetSeq) $("layout-status").textContent = e.message + ". Change codec to retry.";
+    }
+  }
+  function choose(id) { selected = id; render(); }
+  buttons.forEach(b => b.addEventListener("click", () => choose(b.dataset.object)));
+  $("undo").addEventListener("click", () => {
+    if (!undo.length) return;
+    redo.push(clone(scene)); scene = undo.pop(); invalidate(); render();
+  });
+  $("redo").addEventListener("click", () => {
+    if (!redo.length) return;
+    undo.push(clone(scene)); scene = redo.pop(); invalidate(); render();
+  });
+  $("reset").addEventListener("click", () => record(clone(DEFAULT)));
+  $("front").addEventListener("click", () => record(bringFront(scene, selected)));
+  $("cover").addEventListener("click", () => record(cover(scene, selected)));
+  $("reveal").addEventListener("click", () => record(reveal(scene, selected)));
+  for (const axis of ["x", "y"]) {
+    let before = null;
+    $(axis).addEventListener("input", () => {
+      if (!before) before = clone(scene);
+      scene[selected][axis] = clamp(Number($(axis).value)); invalidate(); render();
+    });
+    $(axis).addEventListener("change", () => {
+      if (before && !equal(before, scene)) { undo.push(before); redo = []; }
+      before = null; render();
+    });
+  }
+  function point(e) {
+    const r = canvas.getBoundingClientRect();
+    return {x: (e.clientX - r.left) * 32 / r.width, y: (e.clientY - r.top) * 32 / r.height};
+  }
+  function hit(p, id) {
+    const a = scene[id]; return p.x >= a.x && p.y >= a.y && p.x < a.x + SIZE && p.y < a.y + SIZE;
+  }
+  canvas.addEventListener("pointerdown", e => {
+    if (e.button !== 0 || drag) return;
+    const p = point(e), top = front(scene);
+    const id = hit(p, top) ? top : hit(p, other(top)) ? other(top) : null;
+    if (!id) return;
+    choose(id); drag = {id, pointer: e.pointerId, p, before: clone(scene)};
+    canvas.setPointerCapture(e.pointerId); canvas.classList.add("dragging");
+  });
+  canvas.addEventListener("pointermove", e => {
+    if (!drag || drag.pointer !== e.pointerId) return;
+    const p = point(e), old = drag.before[drag.id];
+    const x = clamp(old.x + p.x - drag.p.x), y = clamp(old.y + p.y - drag.p.y);
+    if (scene[drag.id].x !== x || scene[drag.id].y !== y) {
+      scene[drag.id].x = x; scene[drag.id].y = y; invalidate(); render();
+    }
+  });
+  function endDrag(e, cancel) {
+    if (!drag || drag.pointer !== e.pointerId) return;
+    if (cancel) { scene = drag.before; invalidate(); }
+    else if (!equal(drag.before, scene)) { undo.push(drag.before); redo = []; }
+    drag = null; canvas.classList.remove("dragging"); render();
+  }
+  canvas.addEventListener("pointerup", e => endDrag(e, false));
+  canvas.addEventListener("pointercancel", e => endDrag(e, true));
+  canvas.addEventListener("lostpointercapture", e => endDrag(e, false));
+  canvas.addEventListener("keydown", e => {
+    const dirs = {ArrowLeft: ["x", -1], ArrowRight: ["x", 1], ArrowUp: ["y", -1], ArrowDown: ["y", 1]};
+    if (!dirs[e.key]) return;
+    e.preventDefault(); const [axis, d] = dirs[e.key], n = clone(scene);
+    n[selected][axis] = clamp(n[selected][axis] + d); record(n);
+  });
+  root.document.addEventListener("keydown", e => {
+    if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "z" || /INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
+    e.preventDefault(); $(e.shiftKey ? "redo" : "undo").click();
+  });
+  $("assembly").addEventListener("change", invalidate);
+  $("codec").addEventListener("change", () => { invalidate(); loadAssets(); });
+  function failure(r) {
+    return new Error(r.status === 409 ? "Decoder busy. Retry shortly." :
+      r.status === 503 ? "Codec unavailable." : "Request failed (" + r.status + ").");
+  }
+  $("decode").addEventListener("click", async () => {
+    if (decoding) return;
+    const seq = ++nativeSeq, rev = revision, path = base(), pose = clone(scene);
+    decoding = true; $("decode").disabled = true; $("native-status").textContent = "Decoding native scene…";
+    try {
+      const r = await fetch(path + mode() + "decode", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(pose)});
+      if (!r.ok) throw failure(r);
+      const blob = await r.blob();
+      if (seq !== nativeSeq || rev !== revision) return;
+      if (nativeUrl) URL.revokeObjectURL(nativeUrl);
+      nativeUrl = URL.createObjectURL(blob); $("native-image").src = nativeUrl;
+      $("native-image").hidden = false; $("native-placeholder").hidden = true;
+      $("native-status").textContent = "Native " + codec() + " decode · Current pose";
+    } catch (e) { if (seq === nativeSeq) $("native-status").textContent = e.message; }
+    finally { decoding = false; $("decode").disabled = false; }
+  });
+  async function download(object, contextual = false) {
+    const id = selected, c = codec(), pose = clone(scene);
+    const status = $("export-status");
+    const key = object ? id + (contextual ? "-context" : "") : mode() + "scene";
+    status.textContent = "Preparing export…";
+    try {
+      const r = await fetch("/api/scene-lab/memory/" + c + "/" + (object ? key + ".f32" : mode() + "latent"),
+        object ? {} : {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(pose)});
+      if (!r.ok) throw failure(r);
+      const url = URL.createObjectURL(await r.blob()), a = root.document.createElement("a");
+      a.href = url; a.download = c + "-" + key + ".f32"; a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      status.textContent = "Exported " + c + " " + key + ".";
+    } catch (e) { status.textContent = e.message; }
+  }
+  $("export-object").addEventListener("click", () => download(true));
+  $("export-context").addEventListener("click", () => download(true, true));
+  $("export-scene").addEventListener("click", () => download(false));
+  render(); loadAssets();
+})(typeof window !== "undefined" ? window : globalThis);
