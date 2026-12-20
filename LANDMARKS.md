@@ -6,6 +6,15 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Tabletop reconstruction parked for editor work, 2026-12-20]
+
+[Withheld-detail protocol and resume point](docs/latent_restoration.md).
+Two Qwen grip renders finished, ten other jobs remain. Hybrid reduced
+whole-mask MAE from 18.62 to 16.78 but missed the cap and did not improve
+the shared fill area. No Ideogram conclusion. Preserve pose, uncertainty,
+evidence provenance and exact undo in the editor. Defer this research
+until the editor is finished.
+
 ### [Sparse tabletop geometry and source views, 2026-12-20]
 
 [Two-clip landmark test](docs/latent_landmarks.md) fits five figurine
