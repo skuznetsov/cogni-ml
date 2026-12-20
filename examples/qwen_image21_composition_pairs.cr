@@ -33,7 +33,7 @@ module CompositionPairs
 
   # Local x increases toward A's facing edge and away from B's facing edge.
   # Both silhouettes include a straight contact edge and a pierced aperture.
-  def object(setting : Int32, a : Bool, left : Int32, cy : Int32, family : String = "legacy")
+  def object(setting : Int32, a : Bool, left : Int32, cy : Int32, family : String = "legacy", move_b : Bool = false, plain : Bool = false)
     pixels = Array(UInt8).new(SIDE * SIDE * 4, 255_u8)
     mask = Array(Bool).new(SIDE * SIDE, false)
     face = a ? {25.0 + setting * 3, 85.0 + setting * 2, 125.0} : {143.0, 44.0 + setting * 3, 65.0 + setting * 2}
@@ -42,6 +42,7 @@ module CompositionPairs
       face = a ? {25.0 + tint * 3, 85.0 + tint * 2, 115.0 + (setting % 4) * 5} : {138.0 + (setting % 4) * 4, 44.0 + tint * 3, 65.0 + tint * 2}
     end
     metal = a ? {228.0, 180.0, 65.0} : {232.0, 190.0, 139.0}
+    metal = {228.0 + setting % 4, 187.0 + setting % 5, 136.0 + setting % 3} if move_b
     gem = a ? {54.0, 231.0, 156.0} : {91.0, 111.0, 246.0}
     (-34..34).each do |dy|
       (0..47).each do |dx|
@@ -84,6 +85,14 @@ module CompositionPairs
                  ((u - 34)**2 + (v - 8 + setting % 4)**2 <= 16) ||
                  (u >= 25 && u <= 27 && v.abs <= 13 && (v + setting) % 5 < 2)
         end
+        if move_b
+          diamond = (u - 31 - setting % 3).abs + (v - setting % 6).abs <= 5
+          stripe = u >= 25 && u <= 27 && v.abs <= 13 && (v + setting) % 5 < 2
+          mark = plain ? (stripe && !diamond) : (diamond || stripe)
+        elsif plain && !a && family == "novel"
+          diamond = (u - 32).abs + (v - 3).abs <= 6
+          mark = !diamond && u >= 24 && u <= 27 && v.abs <= 17 && (v + setting) % 4 == 0
+        end
         3.times do |ch|
           color = mark ? gem[ch] : rim ? metal[ch] : face[ch] + grain
           pixels[i + ch] = byte(color)
@@ -114,6 +123,71 @@ module CompositionPairs
 
   def write(path : String, pixels : Array(UInt8))
     ML::PNG.write(path, pixels, SIDE, SIDE, alpha: true)
+  end
+
+  def generate_move(root : String, train : Bool)
+    raise "Output already exists: #{root}" if File.exists?(root)
+    frames = File.join(root, "frames")
+    masks = File.join(root, "masks")
+    Dir.mkdir_p(frames)
+    Dir.mkdir_p(masks)
+    rows = [] of NamedTuple(key: String, ax: Int32, ay: Int32, bx: Int32, by: Int32, dx: Int32, background: String)
+    (train ? 64 : 8).times do |i|
+      s = train ? i % 32 : i % 4
+      shifted = i >= (train ? 32 : 4)
+      family = train ? "fit" : "novel"
+      key = train ? "f%02d" % i : (shifted ? "t%02d" : "n%02d") % s
+      ax = 12 + s * 7 % 19
+      ay = 91 + s * 11 % 25 - 12 + (shifted ? (train ? 32 : 48) : 0)
+      by = ay + s * 5 % 15 - 7
+      bx = ax + 26
+      dx = -64
+      start_x = bx - dx
+      bg = background(s, family)
+      a = object(s, true, ax, ay, family)
+      b = object(s, false, bx, by, family, train)
+      bp = object(s, false, bx, by, family, train, true)
+      b0 = object(s, false, start_x, by, family, train)
+      b0p = object(s, false, start_x, by, family, train, true)
+      mark = Array(Bool).new(SIDE * SIDE, false)
+      (-34..34).each do |v|
+        (0..47).each do |local_x|
+          u = 47 - local_x
+          diamond = train ? (u - 31 - s % 3).abs + (v - s % 6).abs <= 5 : (u - 32).abs + (v - 3).abs <= 6
+          next unless diamond
+          p = (by + v) * SIDE + bx + local_x
+          raise "Diamond outside B" unless b.mask[p]
+          mark[p] = true
+          raise "Diamond exposed in A-front" unless a.mask[p]
+        end
+      end
+      raise "Unexpected diamond size" unless mark.count(true) == (train ? 61 : 85)
+      differences = 0
+      b.mask.each_index do |p|
+        different = (0...3).any? { |ch| b.pixels[p * 4 + ch] != bp.pixels[p * 4 + ch] }
+        raise "Unexpected plain difference at #{p % SIDE},#{p // SIDE}: #{different} != #{mark[p]}" unless different == mark[p]
+        differences += 1 if different
+        next unless b.mask[p]
+        q = p + 64
+        raise "Translation clipped" unless p % SIDE + 64 < SIDE && b0.mask[q]
+        3.times { |ch| raise "Translation changed material" unless b.pixels[p * 4 + ch] == b0.pixels[q * 4 + ch] }
+      end
+      raise "Unexpected difference count" unless differences == mark.count(true)
+      ab = composite(bg, b, a)
+      raise "A-front changed" unless ab == composite(bg, bp, a)
+      images = {
+        "bg" => bg, "a" => composite(bg, nil, a),
+        "b0" => composite(bg, nil, b0), "b0plain" => composite(bg, nil, b0p),
+        "ab" => ab, "ba" => composite(bg, a, b),
+        "baplain" => composite(bg, a, bp), "start" => composite(bg, a, b0),
+      }
+      images.each { |name, pixels| write("#{frames}/#{key}_#{name}.png", pixels) }
+      {"a" => a.mask, "b0" => b0.mask, "mark" => mark}.each do |name, mask|
+        write("#{masks}/#{key}_#{name}.png", mask_pixels(mask))
+      end
+      rows << {key: key, ax: ax, ay: ay, bx: bx, by: by, dx: dx, background: s % 2 == 0 ? "flat" : "texture"}
+    end
+    File.write(File.join(root, "rows.json"), rows.to_pretty_json)
   end
 
   def generate(root : String, mode : String)
@@ -163,5 +237,9 @@ module CompositionPairs
   end
 end
 
-abort "usage: composition_pairs fixture|aligned|fit|novel|shifted NEW_DIRECTORY" unless ARGV.size == 2 && ARGV[0].in?("fixture", "aligned", "fit", "novel", "shifted")
-CompositionPairs.generate(File.expand_path(ARGV[1]), ARGV[0])
+abort "usage: composition_pairs fixture|aligned|fit|novel|shifted|move_train|move_test NEW_DIRECTORY" unless ARGV.size == 2 && ARGV[0].in?("fixture", "aligned", "fit", "novel", "shifted", "move_train", "move_test")
+if ARGV[0].in?("move_train", "move_test")
+  CompositionPairs.generate_move(File.expand_path(ARGV[1]), ARGV[0] == "move_train")
+else
+  CompositionPairs.generate(File.expand_path(ARGV[1]), ARGV[0])
+end

@@ -6,6 +6,20 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [One moving pendant and explicit depth, 2026-12-20]
+
+[Single-object SVD](docs/latent_pendant_move.md) moved only red B by
+−64 px from isolated layers on a known plane. Two 32-mode object
+corrections and 16 remote modes with foreground priority reduced median
+hidden diamond response to 4.51% for Qwen and 1.15% for Ideogram.
+Reversing depth retained the mark in all 16 cases. The joint leakage
+and front-color screen passed 2/8 and 8/8 respectively. Global correction
+improved background MAE in 32/32 cases. No full background matched
+exactly. Peak errors were adjacent to silhouettes. Test mixed cells,
+edge and opacity losses through frozen decoders on fresh offsets next.
+These exploratory results depend on the codecs, known 192² layers,
+paired designs and depth masks. Evidence under scene-response/phase-v17.
+
 ### [Shared VAE correction basis and placement transfer, 2026-12-19]
 
 [Shared composition SVD](docs/latent_composition_svd.md) on 96 training
