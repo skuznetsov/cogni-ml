@@ -580,6 +580,120 @@ visible anchor checks and direct geometric supervision. Re-evaluate after
 changing the seed, pose, prompts, schedule, geometry, checkpoints, layer
 order, prefix route or measurements.
 
+### Multiscale wrist draft with FFN supervision
+
+The [offline runner](../benchmarks/image_studio/scene_draft.sh) uses the
+[feature connectivity](#decoder-feature-connectivity) cache, including its
+Qwen control PNGs. Set `QWEN_IMAGE21_MODEL_DIR` and `QWEN_IMAGE21_GGUF`
+as above. Build `build/bridge.o` and the native conditioning tool
+`build/qwen_image21_prepare_native_conditioning` (override with
+`QWEN_CONDITIONER`). Python needs CPU PyTorch, safetensors, NumPy,
+SciPy, Pillow and OpenCV. Choose a new output directory.
+
+```sh
+PYTHONPATH=scripts python3 -m unittest discover -s spec -p 'qwen_image21_scene_draft*_spec.py'
+PYTHON=python3 benchmarks/image_studio/scene_draft.sh "$CONNECTIVITY" "$NEW_RUN"
+```
+
+Open `comparison.html` alongside the resulting directories. The page
+uses the saved PNGs and embeds the measurements from `report.json`.
+`score.json` and `near/score.json` include negative controls. Inspect
+`nets/*.json` for training losses and `timing.json` for individual requests.
+
+**What the test predicts.** The toy has a fixed wrist. We constructed
+[known in-plane rotations](../scripts/qwen_image21_scene_draft.py)
+on seven IMG_6321 views at ±15°, ±30° and ±45°. We tested ±20° and
+±34° on twelve IMG_6322 views, then on five other IMG_6321 views as a
+follow-up with frozen weights. These are correlated views of one object.
+Source palm and elbow coordinates come from the arm fixture. A source
+feature component selects the hand. Five views use a manual limit at the
+carton edge. Labelled cuff centers set training targets and evaluation
+references. The held-out cuff is excluded from the preview inputs.
+All methods use the same tapered rotation, foreground support and nearest
+background donor. Real articulations, separate finger motion, revealed
+surfaces and reliable background reconstruction remain untested. Some
+references have small cuff notches, background fragments or clipping.
+
+**Teacher.** The [native exporter](../examples/qwen_image21_scene_draft_ffn.cr)
+encodes each resting and rotated 64 px patch at 256 px. Both use the
+same noise (seed 123), σ = 0.35 and neutral text “A simple image.”
+The [benchmark-only tap](../benchmarks/image_studio/scene_draft_ffn.cr)
+subtracts the gated FFN output at rest from the gated output in the
+known pose, before residual addition at layers 15, 28, 29 and 30.
+Each 16 × 16 map contains 64 signed means of 64 adjacent hidden channels.
+All four identical-input maps were zero. Among the 42 training pairs,
+cosine nearest-neighbour retrieval excluding the same view recovered
+the sign 39, 41, 42 and 42 times respectively, and the exact command
+33, 30, 31 and 31 times. This measures responses to already rendered
+turns. It cannot show whether a layer can generate a requested pose.
+
+**Draft.** The [three-scale network](../scripts/qwen_image21_scene_draft_train.py)
+has 32, 16 and 8 px stages, skip connections and 27,942 inference
+parameters. It reads four local feature components, support, coordinates,
+coarse flow and angle. It predicts a bounded inverse flow correction on
+top of rotation about the elbow–palm midpoint. A zero gesture suppresses
+the correction exactly. Smooth L1 weights the foreground. The optional
+16 px head predicts RMS-normalized teacher maps with MSE weight 0.35.
+We matched initialization, batches and AdamW schedules for 360 updates
+with seeds 1729, 2903 and 4211. The shuffled control deranges the six
+commands within each view. The auxiliary head is discarded at preview.
+Even on all training pairs the final normalized teacher MSE was
+0.968–0.975 vs 1.000 for a zero prediction and 0.969–0.973 with shuffled
+targets. This particular head learned little of the FFN maps.
+
+**Results.** The [scorer](../scripts/qwen_image21_scene_draft_score.py)
+fits source gradients to the emitted PNG over −64° to +64° in 2° steps.
+The primary fit allows ±1 px per axis. The independent orientation fit
+uses rotated templates and allows ±8 px. Counts include weak, ambiguous
+and search-boundary rejections as misses. Slash-separated counts in a cell
+follow seed order. The last two columns give mean similarity of gradient
+magnitudes over the distal hand against the synthetic target, first at
+the intended position and then after only translation (±8 px per axis).
+Values near 1 indicate agreement. Neither check counts individual fingers.
+
+| Method | IMG_6322 within 5° of 48 | With realignment of 48 | IMG_6321 follow-up within 5° of 20 | Edges on 6322 | Aligned edges |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Known turn | 48 | 48 | 20 | 1.000 | 1.000 |
+| Midpoint geometry | 37 | 48 | 8 | 0.716 | 0.911 |
+| Mean training offset | 29 | 48 | 18 | 0.566 | 0.895 |
+| Flow only | 20 / 25 / 22 | 46 / 43 / 45 | 19 / 19 / 16 | 0.518–0.552 | 0.852–0.855 |
+| Flow + FFN | 22 / 20 / 20 | 44 / 44 / 45 | 19 / 19 / 16 | 0.521–0.540 | 0.847–0.863 |
+| Flow + shuffled FFN | 20 / 22 / 21 | 44 / 42 / 45 | 20 / 20 / 16 | 0.523–0.550 | 0.843–0.867 |
+
+On IMG_6322, the unchanged, erased and opposite controls scored 0/48
+at position. A blurred reference still scored 48/48 yet its aligned
+edge score fell to 0.740. The separate contour F1 failed to distinguish
+blur consistently, so it is excluded from the decision. Median best
+edge displacement grew from 2 px with geometry to 3.6–4.1 px with FFN.
+For example, on 052 at −34° the first FFN draft fit −42° at position
+and −34° after a (−1, +4) px search shift. Both leftward and rightward
+arms lost accuracy across clips. The two radius-3 shoulder and body
+disks were exact throughout. The area outside the hand also includes
+the cuff and is not pixel-exact. Zero-command replay after alternating
+poses recovered all 17 held-out source PNGs byte for byte.
+
+**Latency.** The [preview harness](../scripts/qwen_image21_scene_draft_preview.py)
+times a registered source already resident in the
+[native renderer](../examples/qwen_image21_scene_draft_render.cr).
+It alternates 48 geometry and 48 seed-1729 FFN drafts per primary run.
+On M2 Max the two runs gave wall medians 14.92 and 15.07 ms, p95 18.88
+and 19.63 ms. Geometry medians were 13.68 and 13.44 ms. The CPU network
+plus upsampling took 0.66–0.67 ms. Native feature transport, upload,
+final Metal projection and RGBA readback took about 13.1 ms. Wall time
+includes map interchange and excludes PNG writing, browser display,
+source encoding, full decoder execution and denoising. The first frame
+of a new renderer using precomputed features took 954–964 ms. The next
+view loads with first projection had medians 34–37 ms.
+
+A fresh run matched all 172 FFN maps, tensors of nine checkpoints, 884
+test PNGs (including controls and sources) and both score files byte for
+byte. Keep this offline. The same-clip gains can largely be obtained with
+a constant training offset. Next separate pivot estimation from rigid
+finger transport and restrict learned deformation to the cuff. Retest on
+independent real articulations before interpreting this as anatomy or
+promoting a change. Recheck after changing crops, labels, maps, model,
+layer order, teacher projection, precision, runtime or measurement.
+
 ### Transfer and occlusion results
 
 The control uses the old rectangular context on the **same** plate and

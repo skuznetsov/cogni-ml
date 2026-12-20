@@ -6,6 +6,17 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab multiscale wrist draft, 2026-12-20]
+
+[Training, matched controls and two-clip replay](docs/latent_scene_memory.md#multiscale-wrist-draft-with-ffn-supervision).
+Qwen layers 29 and 30 exposed the sign of known synthetic edits on 42/42
+training examples across views. Auxiliary supervision barely fit the maps.
+At the intended wrist, cross-clip FFN drafts hit ±5° on 20–22/48 vs
+37/48 with midpoint geometry. Free alignment recovered 44–45/48, with
+weaker finger edges. The cached 192 px preview took about 15 ms on M2 Max.
+Keep offline. Prefer explicit pivot prediction and rigid finger transport
+for the next test. Revisit on real motion or changed maps, taps or scoring.
+
 ### [Scene Lab wrist denoising and directional FFN probe, 2026-12-20]
 
 [Native experiment, cache boundaries and counterexamples](docs/latent_scene_memory.md#local-wrist-denoising-and-ffn-interventions).
