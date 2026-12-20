@@ -6,6 +6,19 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Two-object VAE composition, 2026-12-19]
+
+[Native latent addition](docs/latent_composition.md) failed even for two
+opaque, disjoint pendants on a shared plane at 192². At 56 px separation,
+17.62% of Qwen and 33.50% of Ideogram squared latent error lay beyond
+both silhouettes plus a one-cell ring. At 22 px overlap, more than 99.5%
+of squared RGB error lay near the intersection, yet distant latent errors
+alone still changed both objects as a group. Exact interface plus ring
+patches worsened all six Qwen contact decodes and improved all six in
+Ideogram. Qwen sums also lost opacity. Test visibility, local correction
+and global context together. Retest on new shapes, codecs and sizes.
+Evidence under scene-response/phase-v15/replay.
+
 ### [Qwen latent and weight optimization, 2026-12-19]
 
 [Matched optimizer and distillation runs](docs/latent_pose_optimizer.md)
