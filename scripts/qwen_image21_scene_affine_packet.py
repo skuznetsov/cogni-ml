@@ -49,10 +49,36 @@ def _bend(p):
     return value
 
 
-def _bend_indices(u, v, bend):
+def _rig(rig):
+    """Check the geometry received from the scene asset metadata."""
+    if not isinstance(rig, dict) or rig.get("side") not in (-1, 1):
+        raise ValueError("Invalid arm rig")
+    try:
+        values = [rig[k] for k in ("radius", "limit_y", "root_x")]
+        for key in ("elbow", "palm", "shoulder", "body"):
+            values.extend(rig[key][axis] for axis in ("x", "y"))
+        if not all(
+            isinstance(v, (int, float))
+            and not isinstance(v, bool)
+            and math.isfinite(v)
+            and 0 <= v <= TILE
+            for v in values
+        ):
+            raise ValueError("Invalid arm rig coordinates")
+        if rig["radius"] <= 0 or isinstance(rig["side"], bool):
+            raise ValueError("Invalid arm rig bounds")
+    except (KeyError, TypeError) as exc:
+        raise ValueError("Invalid arm rig") from exc
+    return rig
+
+
+def _bend_indices(u, v, bend, rig):
     """Inverse angular map in local pixel-boundary coordinates."""
+    rig = _rig(rig)
+    ex, ey = rig["elbow"]["x"], rig["elbow"]["y"]
+    side, root, limit = rig["side"], rig["root_x"], rig["limit_y"]
     x, y = u + 0.5, v + 0.5
-    dx, dy = x - 150, y - 100
+    dx, dy = side * (x - ex), y - ey
     radius = np.hypot(dx, dy)
     theta = np.degrees(np.arctan2(dy, dx))
     active = (
@@ -60,23 +86,23 @@ def _bend_indices(u, v, bend):
         & (u < TILE)
         & (v > -1)
         & (v < TILE)
-        & (x >= 132)
-        & (y < 122)
-        & (radius <= 44)
+        & (side * (x - root) >= 0)
+        & (y < limit)
+        & (radius <= rig["radius"])
         & (np.abs(theta) <= 115)
     )
     source_theta = np.interp(
         theta[active], [-115, -32 + bend, 32 + bend, 115], [-115, -32, 32, 115]
     )
-    sx = 150 + radius[active] * np.cos(np.radians(source_theta))
-    sy = 100 + radius[active] * np.sin(np.radians(source_theta))
+    sx = ex + side * radius[active] * np.cos(np.radians(source_theta))
+    sy = ey + radius[active] * np.sin(np.radians(source_theta))
     u[active], v[active] = sx - 0.5, sy - 0.5
     valid = np.ones(u.shape, dtype=bool)
-    valid[active] = (sx >= 132) & (sy < 122)
+    valid[active] = (side * (sx - root) >= 0) & (sy < limit)
     return u, v, valid
 
 
-def _project(p, mask, bend=0):
+def _project(p, mask, bend=0, rig=None):
     """Return continuous source pixel indices and coverage in scene coordinates."""
     x, y, angle, scale = _pose(p)
     theta = math.radians(angle)
@@ -89,7 +115,7 @@ def _project(p, mask, bend=0):
     u, v = (inv + 95.5).reshape(2, SIDE, SIDE)
     bend_valid = True
     if bend:
-        u, v, bend_valid = _bend_indices(u, v, bend)
+        u, v, bend_valid = _bend_indices(u, v, bend, rig)
     i, j = np.floor(u).astype(np.int64), np.floor(v).astype(np.int64)
     du, dv = u - i, v - j
     mask = np.asarray(mask).reshape(TILE, TILE) != 0
@@ -128,7 +154,7 @@ def _check_map(words, slot, projection, eligible):
             raise ValueError("Incorrect affine source address")
 
 
-def validate(raw, codes, masks, pose, channels):
+def validate(raw, codes, masks, pose, channels, rig=None):
     """Check complete packet, returning visible pixel counts per layer."""
     if channels not in (64, 128):
         raise ValueError("Invalid channel count")
@@ -162,15 +188,19 @@ def validate(raw, codes, masks, pose, channels):
     for p in poses:
         _pose(p)
     bend = _bend(poses[0])
+    if bend and rig is None:
+        raise ValueError("Nonzero bend requires an arm rig")
     if "bend" in poses[1]:
         raise ValueError("Bend is only supported for ninja")
-    top = _project(poses[upper], masks[LAYERS[top_slot]], bend if top_slot == 0 else 0)
+    top = _project(
+        poses[upper], masks[LAYERS[top_slot]], bend if top_slot == 0 else 0, rig
+    )
     _check_map(maps[1], top_slot, top, np.ones((SIDE, SIDE), dtype=bool))
     # Use the validated actual top alpha for suppression, including half ties.
     eligible = ((maps[1] >> 26) & 15) != 15
     if top_slot != 0 and _encloses(poses[upper], poses[below]):
         eligible[:] = False
-    lower = _project(poses[below], masks[LAYERS[below]], bend if below == 0 else 0)
+    lower = _project(poses[below], masks[LAYERS[below]], bend if below == 0 else 0, rig)
     _check_map(maps[0], below, lower, eligible)
     counts = {
         name: int(np.count_nonzero((maps >> 30) == slot + 1))

@@ -4,6 +4,51 @@
 const {chromium} = require('playwright-core');
 const assert = require('node:assert/strict');
 
+// An arm flag alone must never activate a rig. Exercise the real fetch path
+// with the rig header removed, malformed, and structurally invalid.
+async function checkInvalidRigs(browser, url, codec) {
+  for (const mode of ['missing', 'malformed', 'invalid']) {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(15000);
+    let intercepted = 0;
+    try {
+      await page.route(/\/api\/scene-lab\/memory\/[^/]+\/background\.png(?:\?|$)/, async route => {
+        const response = await route.fetch({timeout: 180000});
+        const headers = {...response.headers()};
+        assert.equal(headers['x-scene-arm'], '1');
+        assert(headers['x-scene-arm-rig'], 'upstream rig header');
+        if (mode === 'missing') delete headers['x-scene-arm-rig'];
+        if (mode === 'malformed') headers['x-scene-arm-rig'] = '{';
+        if (mode === 'invalid') {
+          const rig = JSON.parse(headers['x-scene-arm-rig']);
+          rig.side = 0;
+          headers['x-scene-arm-rig'] = JSON.stringify(rig);
+        }
+        intercepted++;
+        await route.fulfill({response, headers});
+      });
+      await page.goto(new URL('/scene-lab/memory', url).href);
+      const ready = () => page.waitForFunction(() => document.querySelector('#layout-status').textContent.endsWith('Ready'));
+      await ready();
+      await page.selectOption('#codec', codec);
+      await ready();
+      await page.selectOption('#assembly', 'cutout');
+      await page.click('[data-object="ninja"]');
+      assert(intercepted > 0, mode + ' header intercepted');
+      assert(await page.locator('#palm-handle').isHidden(), mode + ' palm disabled');
+      assert(await page.locator('#arm-controls').isHidden(), mode + ' arm controls disabled');
+      assert(await page.locator('#arm-landmarks').isHidden(), mode + ' landmarks disabled');
+      assert(await page.locator('#transform-controls').isVisible(), mode + ' ordinary controls available');
+      await page.locator('#x').evaluate(el => {
+        el.value = String(Number(el.value) + 1);
+        el.dispatchEvent(new Event('input', {bubbles: true}));
+        el.dispatchEvent(new Event('change', {bubbles: true}));
+      });
+      assert(await page.locator('#undo').isEnabled(), mode + ' ordinary movement remains usable');
+    } finally { await page.close(); }
+  }
+}
+
 async function main() {
   const url = process.argv[2];
   assert(url && ['localhost', '127.0.0.1'].includes(new URL(url).hostname), 'local Studio URL required');
@@ -61,31 +106,47 @@ async function main() {
         }, value);
         assert.equal(Number(await page.locator('#' + id).inputValue()), value, id);
       };
-      // Map the palm around its elbow in local image coordinates, then
-      // through the object pose into the actual canvas viewport.
-      const palm = (p, bend) => {
-        const b = bend * Math.PI / 180, a = (p.angle || 0) * Math.PI / 180;
-        const lx = 150 + 29 * Math.cos(b) + 4 * Math.sin(b);
-        const ly = 100 + 29 * Math.sin(b) - 4 * Math.cos(b);
-        const dx = (lx - 96) * (p.scale || 1), dy = (ly - 96) * (p.scale || 1);
+      let rig;
+      // Project measured image landmarks through the object's pose.
+      const project = (p, q) => {
+        const a = (p.angle || 0) * Math.PI / 180;
+        const dx = (q.x - 96) * (p.scale ?? 1), dy = (q.y - 96) * (p.scale ?? 1);
         return {x: p.x * 16 + 96 + dx * Math.cos(a) - dy * Math.sin(a),
           y: p.y * 16 + 96 + dx * Math.sin(a) + dy * Math.cos(a)};
       };
+      const palm = (p, bend) => {
+        const a = bend * rig.side * Math.PI / 180;
+        const dx = rig.palm.x - rig.elbow.x, dy = rig.palm.y - rig.elbow.y;
+        return project(p, {x: rig.elbow.x + dx * Math.cos(a) - dy * Math.sin(a),
+          y: rig.elbow.y + dx * Math.sin(a) + dy * Math.cos(a)});
+      };
       const viewportPoint = (rect, p) => ({x: rect.x + rect.width * p.x / 512, y: rect.y + rect.height * p.y / 512});
+      const checkCenter = async (selector, point) => {
+        const rect = await page.locator('#memory-canvas').boundingBox();
+        const expected = viewportPoint(rect, point);
+        const hit = await page.locator(selector).boundingBox();
+        assert(hit && Math.abs(hit.x + hit.width / 2 - expected.x) < 3 &&
+          Math.abs(hit.y + hit.height / 2 - expected.y) < 3, selector + ' follows measured landmark');
+        return hit;
+      };
+      const checkPins = async pose => {
+        for (const name of ['elbow', 'shoulder', 'body']) {
+          await checkCenter('#arm-landmarks [data-landmark="' + name + '"]', project(pose, rig[name]));
+        }
+      };
       const dragPalm = async (pose, from, to) => {
-        const handle = page.locator('#palm-handle');
-        await handle.scrollIntoViewIfNeeded();
-        const canvas = page.locator('#memory-canvas');
-        const rect = await canvas.boundingBox();
+        await page.locator('#palm-handle').scrollIntoViewIfNeeded();
+        const rect = await page.locator('#memory-canvas').boundingBox();
         const start = viewportPoint(rect, palm(pose, from));
         const end = viewportPoint(rect, palm(pose, to));
-        const hit = await handle.boundingBox();
-        assert(hit && Math.abs(hit.x + hit.width / 2 - start.x) < 3 &&
-          Math.abs(hit.y + hit.height / 2 - start.y) < 3, 'handle follows transformed palm');
+        await checkCenter('#palm-handle', palm(pose, from));
+        await checkPins(pose);
         await page.mouse.move(start.x, start.y);
         await page.mouse.down();
         await page.mouse.move(end.x, end.y, {steps: 12});
         await page.mouse.up();
+        await checkCenter('#palm-handle', palm(pose, to));
+        await checkPins(pose);
       };
       const frame = () => page.locator('#memory-canvas').evaluate(c => c.toDataURL());
       try {
@@ -99,6 +160,13 @@ async function main() {
         await page.click('[data-object="ninja"]');
         const header = await page.request.get(new URL(base + 'background.png', url).href);
         assert.equal(header.headers()['x-scene-arm'], '1');
+        rig = JSON.parse(header.headers()['x-scene-arm-rig'] || 'null');
+        assert(rig && [1, -1].includes(rig.side), 'measured arm rig');
+        for (const name of ['elbow', 'palm', 'shoulder', 'body']) {
+          assert(rig[name] && ['x', 'y'].every(axis => Number.isFinite(rig[name][axis]) &&
+            rig[name][axis] >= 0 && rig[name][axis] < 192), 'valid ' + name);
+        }
+        assert(['radius', 'limit_y', 'root_x'].every(k => Number.isFinite(rig[k])));
         assert.equal(header.headers()['x-scene-affine'], '1');
         assert.equal(header.headers()['x-scene-cutout'], '1');
         const initial = await scene(), originalFrame = await frame();
@@ -181,6 +249,7 @@ async function main() {
         assert.deepEqual(errors, []);
         console.log('Arm Studio verified:', codec);
       } finally { await page.close(); }
+      await checkInvalidRigs(browser, url, codec);
     }
   } finally { await browser.close(); }
 }

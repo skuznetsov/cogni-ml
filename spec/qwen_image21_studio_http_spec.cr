@@ -1,3 +1,4 @@
+require "./support/qwen_image21_arm_fixture"
 require "./spec_helper"
 require "base64"
 require "http/client"
@@ -173,7 +174,7 @@ private class QwenImage21StudioHTTPServer
             grid = asset.in?({"slate", "sand"}) ? 32 : 12
             File.write(File.join(folder, "#{asset}.f32"), Bytes.new(grid * grid * stride, 2_u8))
             preview = Array(UInt8).new(grid * grid * 256 * 4, 255_u8)
-            preview[3] = 0_u8 if asset == "ninja-cutout"
+            ArmFixture.apply(preview) if asset == "ninja-cutout"
             ML::PNG.write(File.join(folder, "#{asset}.png"), preview, grid * 16, grid * 16, alpha: true)
           end
         end
@@ -325,7 +326,13 @@ describe ML::QwenImage21::Studio::App do
     {"qwen" => 64, "ideogram" => 128}.each do |codec, channels|
       base = "/api/scene-lab/memory/#{codec}"
       server.request("GET", "#{base}/background.png").headers["X-Scene-Affine"].should eq("1")
-      server.request("GET", "#{base}/background.png").headers["X-Scene-Arm"].should eq("1")
+      headers = server.request("GET", "#{base}/background.png").headers
+      headers["X-Scene-Arm"].should eq("1")
+      rig = JSON.parse(headers["X-Scene-Arm-Rig"])
+      rig["elbow"]["x"].as_f.should be_close(118, 4)
+      rig["palm"]["x"].as_f.should be > rig["elbow"]["x"].as_f
+      supplied = pose.merge(ninja: pose[:ninja].merge(elbow: {x: 10, y: 20}))
+      server.request("POST", "#{base}/cutout-latent", supplied.to_json).status_code.should eq(400)
       raised = pose.merge(ninja: pose[:ninja].merge(bend: -45))
       server.request("POST", "#{base}/cutout-latent", raised.to_json).body.byte_slice(0, 4).should eq("SLM2")
       bad_arm = pose.merge(box: pose[:box].merge(bend: 10))

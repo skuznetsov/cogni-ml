@@ -138,46 +138,59 @@ test("a fully covered crop has no clickable or visible half-pixel edge", () => {
   assert.equal(m.cutoutHit(s, a, 151, 101), "box");
 });
 
-test("arm map preserves the elbow radius and maps the palm through the bend", () => {
-  for (const bend of [-55, -20, 0, 35]) {
-    const p = m.bendPoint(m.PALM.x, m.PALM.y, bend, false);
-    assert.ok(Math.abs(Math.hypot(p.x - 150, p.y - 100) - Math.hypot(29, -4)) < 1e-8);
-    const q = m.bendPoint(p.x, p.y, bend);
-    assert.ok(Math.abs(q.x - 179) < 1e-8 && Math.abs(q.y - 96) < 1e-8);
-    const angle = Math.atan2(p.y - 100, p.x - 150) * 180 / Math.PI;
-    assert.ok(Math.abs(angle - Math.atan2(-4, 29) * 180 / Math.PI - bend) < 1e-8);
+function rig(side = 1) {
+  const mirror = x => side === 1 ? x : 192 - x;
+  return m.parseRig({elbow: {x: mirror(150), y: 100}, palm: {x: mirror(179), y: 96},
+    shoulder: {x: mirror(130), y: 100}, body: {x: mirror(110), y: 110},
+    side, radius: 44, limit_y: 122, root_x: mirror(132)});
+}
+test("rig metadata is required and malformed metadata fails closed", () => {
+  const r = rig();
+  assert.ok(r);
+  assert.deepEqual(m.parseRig(JSON.stringify(r)), r);
+  for (const value of [null, "", "{", {}, {...r, side: 0}, {...r, radius: NaN},
+    {...r, radius: 1}, {...r, palm: {x: 200, y: 10}}, {...r, body: null},
+    {...r, limit_y: 0}, {...r, root_x: 190}, {...r, shoulder: r.palm}, {...r, body: r.elbow},
+    {...r, side: -1}, {...r, palm: {x: 192, y: 98}}]) assert.equal(m.parseRig(value), null);
+  assert.deepEqual(m.bendPoint(179, 96, 35, null), {x: 179, y: 96});
+  const a = masks(); a.ninja[96 * 192 + 179] = 255;
+  assert.equal(m.warpedMask(a.ninja, 35, null), a.ninja);
+});
+
+test("mirrored rigs preserve elbow radius and negative bends raise the palm", () => {
+  for (const side of [1, -1]) for (const bend of [-55, -20, 0, 35]) {
+    const r = rig(side), p = m.bendPoint(r.palm.x, r.palm.y, bend, r, false);
+    assert.ok(Math.abs(Math.hypot(p.x - r.elbow.x, p.y - r.elbow.y) -
+      Math.hypot(r.palm.x - r.elbow.x, r.palm.y - r.elbow.y)) < 1e-8);
+    const q = m.bendPoint(p.x, p.y, bend, r);
+    assert.ok(Math.abs(q.x - r.palm.x) < 1e-8 && Math.abs(q.y - r.palm.y) < 1e-8);
+    if (bend < 0) assert.ok(p.y < r.palm.y);
+    if (bend > 0) assert.ok(p.y > r.palm.y);
+    const fixed = [r.body, r.shoulder, {x: r.elbow.x, y: 125}];
+    for (const point of fixed) assert.deepEqual(m.bendPoint(point.x, point.y, bend, r), point);
   }
   assert.equal(m.bendValue(-100), -55);
   assert.equal(m.bendValue(100), 35);
   assert.equal(m.bendValue(2.7), 3);
 });
 
-test("arm map leaves the body, knee, sword and outer radius unchanged", () => {
-  for (const [x, y] of [[120, 95], [155, 125], [190, 20], [140, 50]]) {
-    assert.deepEqual(m.bendPoint(x, y, 35), {x, y});
-  }
-  // A destination in the arm corridor can map outside its source boundary.
-  let clipped = false;
-  for (let y = 0; y < 122; y++) for (let x = 132; x < 192; x++) {
-    if (m.bendPoint(x + .5, y + .5, -55) === null) clipped = true;
-  }
-  assert.ok(clipped);
-});
-
 test("bent cutout hit and visibility use the warped mask in global coordinates", () => {
-  const a = masks();
-  for (let y = 94; y <= 98; y++) for (let x = 177; x <= 181; x++) a.ninja[y * 192 + x] = 255;
-  const s = {ninja: {x: 2, y: 3, z: 2, angle: 38, scale: 1.2, bend: 35},
-    box: {x: 18, y: 15, z: 1}, cover: "none"};
-  const warped = m.warpedMask(a.ninja, 35);
-  assert.equal(m.warpedMask(a.ninja, 35), warped);
-  const i = warped.findIndex(v => v > 0);
-  assert.ok(i >= 0);
-  const p = m.world(m.transform(s.ninja), i % 192 + .5, Math.floor(i / 192) + .5);
-  assert.equal(m.cutoutHit(s, a, p.x, p.y), "ninja");
-  assert.equal(m.cutoutHit({...s, cover: "ninja"}, a, p.x, p.y), null);
-  assert.ok(m.cutoutVisibility(s, a, "ninja") > 0);
-  assert.equal(a.ninja[96 * 192 + 179], 255);
+  for (const side of [1, -1]) {
+    const r = rig(side), a = masks();
+    for (let y = 94; y <= 98; y++) for (let x = r.palm.x - 2; x <= r.palm.x + 2; x++)
+      a.ninja[y * 192 + x] = 255;
+    const s = {ninja: {x: 2, y: 3, z: 2, angle: 38, scale: 1.2, bend: 35},
+      box: {x: 18, y: 15, z: 1}, cover: "none"};
+    const warped = m.warpedMask(a.ninja, 35, r);
+    assert.equal(m.warpedMask(a.ninja, 35, r), warped);
+    const i = warped.findIndex(v => v > 0);
+    assert.ok(i >= 0);
+    const p = m.world(m.transform(s.ninja), i % 192 + .5, Math.floor(i / 192) + .5);
+    assert.equal(m.cutoutHit(s, a, p.x, p.y, r), "ninja");
+    assert.equal(m.cutoutHit({...s, cover: "ninja"}, a, p.x, p.y, r), null);
+    assert.ok(m.cutoutVisibility(s, a, "ninja", r) > 0);
+    assert.equal(a.ninja[96 * 192 + r.palm.x], 255);
+  }
 });
 
 test("bend is retained only in affine cutout payloads and omitted at zero", () => {

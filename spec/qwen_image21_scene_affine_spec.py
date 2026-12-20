@@ -76,6 +76,19 @@ class AffineScoreSpec(unittest.TestCase):
 
 class BentPacketSpec(unittest.TestCase):
     @staticmethod
+    def rig():
+        return dict(
+            elbow=dict(x=150, y=100),
+            palm=dict(x=180, y=100),
+            shoulder=dict(x=115, y=88),
+            body=dict(x=95, y=135),
+            side=1,
+            radius=44,
+            limit_y=122,
+            root_x=132,
+        )
+
+    @staticmethod
     def fixture():
         pose = dict(
             ninja=dict(x=2, y=2, z=2, bend=25),
@@ -109,7 +122,7 @@ class BentPacketSpec(unittest.TestCase):
         for index, slot in ((upper, top_slot), (1 - upper, 1 - upper)):
             bend = pose["ninja"].get("bend", 0) if slot == 0 else 0
             u, v, alpha = packet._project(
-                poses[index], masks[packet.LAYERS[slot]], bend
+                poses[index], masks[packet.LAYERS[slot]], bend, BentPacketSpec.rig()
             )
             quant = np.floor(alpha + 0.5).astype("<u4")
             words = ((slot + 1) << 30) | (quant << 26)
@@ -134,7 +147,7 @@ class BentPacketSpec(unittest.TestCase):
         return raw + b"".join(w.astype("<u4").tobytes() for w in reversed(maps))
 
     def test_pinned_pixel_guard(self):
-        fixed = arm.fixed_pixels(arm.cases()["rest"])
+        fixed = arm.fixed_pixels(arm.cases()["rest"], self.rig())
         rest = np.zeros((512, 512, 4), dtype=np.uint8)
         changed = rest.copy()
         changed[128, 211, 0] = 1  # Palm
@@ -148,7 +161,7 @@ class BentPacketSpec(unittest.TestCase):
     def test_inverse_angle_and_bounds(self):
         u = np.array([179.5, 130.5, 149.5, 194.5])
         v = np.array([99.5, 99.5, 145.5, 99.5])
-        a, b, valid = packet._bend_indices(u.copy(), v.copy(), 25)
+        a, b, valid = packet._bend_indices(u.copy(), v.copy(), 25, self.rig())
         self.assertAlmostEqual(a[0], 149.5 + 30 * np.cos(np.radians(25)))
         self.assertAlmostEqual(b[0], 99.5 - 30 * np.sin(np.radians(25)))
         np.testing.assert_array_equal(a[1:], u[1:])
@@ -158,10 +171,12 @@ class BentPacketSpec(unittest.TestCase):
     def test_packet_rejects_straight_tampered_and_wrong_slot(self):
         pose, codes, masks = self.fixture()
         raw = self.encode(pose, codes, masks)
-        packet.validate(raw, codes, masks, pose, 64)
+        packet.validate(raw, codes, masks, pose, 64, self.rig())
         straight = dict(pose, ninja=dict(pose["ninja"], bend=0))
         with self.assertRaises(ValueError):
-            packet.validate(self.encode(straight, codes, masks), codes, masks, pose, 64)
+            packet.validate(
+                self.encode(straight, codes, masks), codes, masks, pose, 64, self.rig()
+            )
         offset = len(raw) - 2 * packet.AREA * 4
         words = np.frombuffer(raw, dtype="<u4", offset=offset).copy()
         index = np.flatnonzero(words)[0]
@@ -170,21 +185,67 @@ class BentPacketSpec(unittest.TestCase):
             modified[index] ^= change
             with self.assertRaises(ValueError):
                 packet.validate(
-                    raw[:offset] + modified.tobytes(), codes, masks, pose, 64
+                    raw[:offset] + modified.tobytes(),
+                    codes,
+                    masks,
+                    pose,
+                    64,
+                    self.rig(),
                 )
+
+    def test_missing_rig_and_mirrored_inverse(self):
+        pose, codes, masks = self.fixture()
+        raw = self.encode(pose, codes, masks)
+        with self.assertRaisesRegex(ValueError, "requires an arm rig"):
+            packet.validate(raw, codes, masks, pose, 64)
+        rig = self.rig()
+        rig["side"] = -1
+        rig["elbow"]["x"] = 42
+        rig["root_x"] = 60
+        u, v = np.array([11.5]), np.array([99.5])
+        a, b, valid = packet._bend_indices(u, v, 25, rig)
+        self.assertTrue(valid.all())
+        self.assertAlmostEqual(a[0], 41.5 - 30 * np.cos(np.radians(25)))
+        self.assertAlmostEqual(b[0], 99.5 - 30 * np.sin(np.radians(25)))
+
+    def test_inverse_source_guard_and_unbent_without_rig(self):
+        rig = self.rig()
+        # The output lies below the limit but its inverse rotation crosses it.
+        x = np.array([174.5])
+        y = np.array([116.5])
+        _, _, valid = packet._bend_indices(x, y, -55, rig)
+        self.assertFalse(valid[0])
+        pose, codes, masks = self.fixture()
+        straight = dict(pose, ninja=dict(pose["ninja"], bend=0))
+        packet.validate(self.encode(straight, codes, masks), codes, masks, straight, 64)
+
+    def test_invalid_rig_rejected(self):
+        for change in (
+            dict(side=0),
+            dict(side=True),
+            dict(radius=0),
+            dict(limit_y=float("nan")),
+            dict(elbow={}),
+        ):
+            with self.assertRaises(ValueError):
+                packet._rig(dict(self.rig(), **change))
 
     def test_bend_validation_and_shutter(self):
         pose, codes, masks = self.fixture()
         for bend in (True, None, "2", float("nan"), float("inf"), -56, 36):
             bad = dict(pose, ninja=dict(pose["ninja"], bend=bend))
             with self.assertRaises(ValueError):
-                packet.validate(self.encode(pose, codes, masks), codes, masks, bad, 64)
+                packet.validate(
+                    self.encode(pose, codes, masks), codes, masks, bad, 64, self.rig()
+                )
         bad = dict(pose, box=dict(pose["box"], bend=0))
         with self.assertRaises(ValueError):
-            packet.validate(self.encode(pose, codes, masks), codes, masks, bad, 64)
+            packet.validate(
+                self.encode(pose, codes, masks), codes, masks, bad, 64, self.rig()
+            )
         covered = dict(pose, cover="ninja")
         raw = self.encode(covered, codes, masks)
-        packet.validate(raw, codes, masks, covered, 64)
+        packet.validate(raw, codes, masks, covered, 64, self.rig())
         straight = dict(covered, ninja=dict(covered["ninja"], bend=0))
         self.assertEqual(raw, self.encode(straight, codes, masks))
 

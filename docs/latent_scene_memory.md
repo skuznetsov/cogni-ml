@@ -19,8 +19,10 @@ One is a backlit, cropped upper body with an exposed sword handle
 We do not infer a blade, a complete box, other viewpoints, cast shadows
 or new lighting.
 
-At import, a connected dark component seeded on the torso supplies the
-binary ninja silhouette (14,743 of 36,864 positions). The importer
+At import, the largest 8-connected dark component supplies the binary
+ninja silhouette (14,743 of 36,864 positions). This removes the manual
+torso seed. The resulting mask, neutral input and both object codes
+matched the previous import byte for byte. The importer
 discards the window and furniture outside it, fills that area with a
 constant neutral color and encodes the 192² input once per VAE. The panel
 uses its entire area and its code must match the archive. This mask is
@@ -122,43 +124,78 @@ placement. **Decode scene** renders the current pose from cached features.
 The ring disappears when the palm is behind another layer. The slider
 can still pose the hidden arm and **Reveal** shows the new pose.
 
-Studio advertises `X-Scene-Arm: 1` with the registered cutout bank.
-Only `ninja` accepts optional numeric `bend`, from −55° to +35° clockwise.
-Zero retains the previous packet path. A bend uses the existing SLM2
-addresses and coverage, so the native replay reader needs no new fields.
-The elbow (150, 100) and palm (179, 96) are hand-placed in the 192²
-observation, with the top left corner at (0, 0). Invert the whole-object
-transform first. In the forearm sector, rotate the central ±32° rigidly
-and taper the angle to zero at ±115°, preserving radius. Both angular
-intervals stay monotone throughout the allowed range. Limit the effect
-to a 44 px disk with x ≥ 132 and y < 122 to exclude the body and knee.
-The same inverse map locates silhouette and decoder samples. The browser
-uses a nearest-neighbor proxy. Native rendering reads the original
-post-SiLU features and runs the final projection without denoising.
+The ring marks the estimated palm. **E** marks the elbow, **S** and
+**B** are fixed points at the shoulder and on the body. Studio estimates
+these points at bank load from the ninja silhouette. The two VAE banks
+use identical masks, so the geometry is shared. Each codec supplies its own
+features and final projection.
+
+[SceneArm](../src/ml/models/qwen_image21/studio/scene_arm.cr) traces
+overlapping vertical foreground runs inward from either side. It requires
+a single exposed, roughly horizontal arm with a broad torso attachment.
+A peak of the smoothed lower sleeve contour estimates the elbow. The
+centroid after sustained narrowing estimates the palm. The torso runs
+supply two pins and a boundary that keeps both outside the warp. A
+separate lobe below the arm limits motion near the knee. The pins label
+the stationary side of the boundary. No skeleton or 3D pose is inferred.
+
+When detection succeeds, the background response includes
+`X-Scene-Arm: 1` and `X-Scene-Arm-Rig` with points, side, radius, root x
+and lower cutoff in the 192² observation. The browser hides bend controls
+if this metadata is missing or invalid. An unsupported bank rejects
+nonzero bend and retains whole-object transforms. There is no manual
+coordinate fallback. Only `ninja` accepts numeric `bend` from −55° (lift)
+to +35° (lower), mirrored for a left-facing arm. Zero retains the old
+packet path. A bend uses existing SLM2 addresses and coverage.
+
+Invert the object transform first. Rotate the central ±32° of the forearm
+rigidly, tapering to zero at ±115°. Both intervals stay monotone. The
+same inverse map locates coverage and decoder samples. The browser uses
+a nearest-neighbor proxy. Native rendering reads cached post-SiLU features
+and projects them without denoising or touching up the output RGB.
+
+On `ninja22_072` the detected elbow was (150.50, 99.50), the palm
+(179.06, 95.35), shoulder (118.50, 93.00) and body (94.50, 114.50).
+The elbow and palm were 0.71 and 0.65 px from the earlier hand placement.
+The earlier hand placement is only a reference for this view. The median
+of 101 release-build detections on a preloaded mask was about 0.1 ms.
+All four points followed translation and reflection within 1e−6 px.
+At eight smaller mask scales from 50% to 98%, the largest deviations
+from the scaled elbow and palm were 1.94 and 0.66 px respectively.
+
+**Coverage limit.** Applying the same backlit importer and arm detector
+to 86 available ninja crops enabled bending only on `ninja22_072`.
+These include clipped and overlapping arms and changes in illumination.
+This is coverage on the archive, without independent landmark labels.
+Testing transformed copies of one silhouette cannot establish transfer
+to a new pose.
 
 | 512² on M2 Max, 91 poses at 1° intervals | Qwen | Ideogram |
 | --- | ---: | ---: |
-| First scene decode after loading codec | 2.74 s | 1.44 s |
-| Warm median including PNG | 57.85 ms | 36.92 ms |
-| Warm p95 including PNG | 60.38 ms | 38.34 ms |
-| Maximum hand centroid error | 0.45 px | 0.52 px |
-| Median hand silhouette IoU | 0.925 | 0.920 |
-| Minimum IoU, both at −40° | 0.873 | 0.875 |
+| First scene decode in this run | 15.31 s | 1.64 s |
+| Warm median including PNG | 58.46 ms | 35.97 ms |
+| Warm p95 including PNG | 61.58 ms | 37.78 ms |
+| Maximum hand centroid error | 0.22 px | 0.26 px |
+| Median hand silhouette IoU | 0.930 | 0.924 |
+| Minimum IoU, both at −43° | 0.883 | 0.885 |
 
-The timing excludes network and browser work. For each native frame on
-Slate, compare the distal silhouette to the rotated 0° observation.
-The detector uses summed RGB below 65% of the clean plate within a
-24–44 px annulus around the elbow, excluding the knee and upper arm.
-The reference has only 159/161 foreground pixels. This checks movement
-and gross shape. Individual finger fidelity, unobserved surfaces and new
-shadows remain unverified. No automatic landmark detector is involved.
+Timings exclude the browser and network. First decodes include setup
+and are single observations. For each native Slate frame, compare the
+hand to the rotated 0° silhouette using the previous 24–44 px annulus
+around the estimated hinge and summed RGB below 65% of the clean plate.
+The starting hand contained 157/159 foreground pixels. Including the
+deforming sleeve down to 55% of the palm radius gave a 1.45 px error
+for Qwen at −55°. The rigid arc test applies only to the distal hand.
+It cannot certify individual fingers, hidden surfaces or new shadows.
 
-All 182 sweep frames matched the resting RGBA values outside the allowed
-region plus the one-pixel projection halo. Forty pose packets passed
-ownership checks and replayed byte-exact PNGs, including rotated and
-scaled poses, partial overlap, complete cover and reveal. The browser test
-also compared the original and bent packets and native PNGs across Undo
-and Redo. The prior 100 affine and 80 grid files matched byte for byte.
+All 182 sweep frames matched resting RGBA outside the allowed region
+plus the one-pixel projection halo. Independent guards on the shoulder,
+torso and knee also matched exactly. Forty scene packets passed map and
+ownership checks and replayed byte-exact PNGs, including transformed poses,
+partial overlap, complete cover and reveal. Sixteen unbent packet and PNG
+files matched the previous study. Browser drags exercised both codecs,
+including rotated and scaled poses. Undo and Redo reproduced packets
+and native PNGs byte for byte.
 
 ### Transfer and occlusion results
 
@@ -354,6 +391,7 @@ ARM="$OUT/arm-study"
 mkdir "$ARM"
 for part in bank layers source; do ln -s "$OUT/$part" "$ARM/$part"; done
 python3 scripts/qwen_image21_scene_arm_verify.py "$ARM" --url "$URL" --sweep
+crystal run --release examples/qwen_image21_scene_arm_probe.cr -- "$ARM" "$VIDEO/crops" > "$ARM/landmarks.json"
 node benchmarks/image_studio/scene_lab_arm.cjs "$URL"
 for m in qwen ideogram; do
   weights="$QWEN"

@@ -6,38 +6,57 @@
   const clamp = n => Math.max(0, Math.min(MAX, Math.round(n)));
   const fine = n => Math.max(0, Math.min(MAX, Math.round(n * 64) / 64));
   const bendValue = n => Math.max(-55, Math.min(35, Math.round(n)));
-  const ELBOW = {x: 150, y: 100}, PALM = {x: 179, y: 96};
   const degrees = 180 / Math.PI;
-  function bendPoint(x, y, bend, inverse = true) {
-    if (!bend || x < 132 || y >= 122) return {x, y};
-    const dx = x - ELBOW.x, dy = y - ELBOW.y, r = Math.hypot(dx, dy);
+  function parseRig(raw) {
+    try {
+      const r = typeof raw === "string" ? JSON.parse(raw) : raw;
+      const point = p => p && Number.isFinite(p.x) && Number.isFinite(p.y) &&
+        p.x >= 0 && p.x < 192 && p.y >= 0 && p.y < 192;
+      if (!r || !["elbow", "palm", "shoulder", "body"].every(k => point(r[k])) ||
+          ![1, -1].includes(r.side) || !Number.isFinite(r.radius) || r.radius <= 0 || r.radius > 272 ||
+          !Number.isFinite(r.limit_y) || r.limit_y <= 0 || r.limit_y > 192 ||
+          !Number.isFinite(r.root_x) || r.root_x < 0 || r.root_x > 192) return null;
+      const dx = r.side * (r.palm.x - r.elbow.x), dy = r.palm.y - r.elbow.y;
+      if (dx <= 0 || Math.abs(dy) > 0.6 * dx || Math.hypot(dx, dy) > r.radius ||
+          r.side * (r.elbow.x - r.root_x) <= 0 || Math.max(r.elbow.y, r.palm.y) >= r.limit_y ||
+          [r.shoulder, r.body].some(p => r.side * (p.x - r.root_x) >= 0)) return null;
+      return r;
+    } catch { return null; }
+  }
+  function bendPoint(x, y, bend, rig, inverse = true) {
+    if (!bend || !rig) return {x, y};
+    const inCorridor = (x, y) => rig.side * (x - rig.root_x) >= 0 && y < rig.limit_y;
+    if (!inCorridor(x, y)) return {x, y};
+    const dx = rig.side * (x - rig.elbow.x), dy = y - rig.elbow.y, r = Math.hypot(dx, dy);
     const theta = Math.atan2(dy, dx) * degrees;
-    if (r > 44 || Math.abs(theta) > 115) return {x, y};
+    if (r > rig.radius || Math.abs(theta) > 115) return {x, y};
     const dest = [-115, -32 + bend, 32 + bend, 115], src = [-115, -32, 32, 115];
     const from = inverse ? dest : src, to = inverse ? src : dest;
     let i = 0;
     while (i < 2 && theta > from[i + 1]) i++;
     const a = (to[i] + (theta - from[i]) * (to[i + 1] - to[i]) / (from[i + 1] - from[i])) / degrees;
-    const q = {x: ELBOW.x + r * Math.cos(a), y: ELBOW.y + r * Math.sin(a)};
-    return inverse && (q.x < 132 || q.y >= 122) ? null : q;
+    const q = {x: rig.elbow.x + rig.side * r * Math.cos(a), y: rig.elbow.y + r * Math.sin(a)};
+    return inverse && !inCorridor(q.x, q.y) ? null : q;
   }
   const warpedMasks = new WeakMap();
-  function warpedMask(mask, bend) {
-    if (!mask || !bend) return mask;
-    let cache = warpedMasks.get(mask);
-    if (!cache) { cache = new Map(); warpedMasks.set(mask, cache); }
+  function warpedMask(mask, bend, rig) {
+    if (!mask || !bend || !rig) return mask;
+    let byRig = warpedMasks.get(mask);
+    if (!byRig) { byRig = new WeakMap(); warpedMasks.set(mask, byRig); }
+    let cache = byRig.get(rig);
+    if (!cache) { cache = new Map(); byRig.set(rig, cache); }
     if (!cache.has(bend)) {
       const out = new Uint8Array(192 * 192);
       for (let y = 0; y < 192; y++) for (let x = 0; x < 192; x++) {
-        const q = bendPoint(x + 0.5, y + 0.5, bend);
+        const q = bendPoint(x + 0.5, y + 0.5, bend, rig);
         if (q && inside(q)) out[y * 192 + x] = mask[Math.floor(q.y) * 192 + Math.floor(q.x)];
       }
       cache.set(bend, out);
     }
     return cache.get(bend);
   }
-  function poseMasks(s, masks) {
-    return {...masks, ninja: warpedMask(masks.ninja, s.ninja.bend)};
+  function poseMasks(s, masks, rig) {
+    return {...masks, ninja: warpedMask(masks.ninja, s.ninja.bend, rig)};
   }
   function transform(p) {
     const radians = (p.angle || 0) * Math.PI / 180, scale = p.scale ?? 1;
@@ -146,8 +165,8 @@
     const top = front(s);
     return top !== id && maskArea(masks[top]) === 192 * 192 && encloses(s[top], s[id]);
   }
-  function cutoutHit(s, masks, x, y) {
-    masks = poseMasks(s, masks);
+  function cutoutHit(s, masks, x, y, rig) {
+    masks = poseMasks(s, masks, rig);
     if (x < 0 || y < 0 || x >= 512 || y >= 512) return null;
     if (s.cover && s.cover !== "none") {
       if (inside(local(transform(s[s.cover]), x, y))) return null;
@@ -155,8 +174,8 @@
     const top = front(s);
     return [top, other(top)].find(id => !fullyHidden(s, masks, id) && pixelAlpha(s, masks, id, x, y) > 0) || null;
   }
-  function cutoutVisibility(s, masks, id) {
-    masks = poseMasks(s, masks);
+  function cutoutVisibility(s, masks, id, rig) {
+    masks = poseMasks(s, masks, rig);
     const t = transform(s[id]), top = front(s), above = other(id);
     const upper = transform(s[above]), shutter = s.cover && s.cover !== "none" ? transform(s[s.cover]) : null;
     if (fullyHidden(s, masks, id)) return 0;
@@ -173,20 +192,20 @@
     }
     return total ? Math.min(1, visible / total) : 0;
   }
-  const api = {bendPoint, bendValue, warpedMask, ELBOW, PALM, encloses, alphaAt, pixelAlpha, cutoutHit, cutoutVisibility, transform, local, world, fine, legacyPose, cutoutPose, IDS, SIZE, MAX, STEP, DEFAULT, clone, clamp, other, overlap, front, visibility, bringFront, cover, reveal};
+  const api = {bendPoint, bendValue, warpedMask, parseRig, encloses, alphaAt, pixelAlpha, cutoutHit, cutoutVisibility, transform, local, world, fine, legacyPose, cutoutPose, IDS, SIZE, MAX, STEP, DEFAULT, clone, clamp, other, overlap, front, visibility, bringFront, cover, reveal};
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   if (!root.document) return;
   const $ = id => root.document.getElementById(id);
   const canvas = $("memory-canvas"), ctx = canvas.getContext("2d");
   const buttons = [...root.document.querySelectorAll("[data-object]")];
   let scene = {...clone(DEFAULT), background: "slate", cover: "none"}, selected = "ninja", undo = [], redo = [], drag = null;
-  let images = null, cutouts = null, masks = null, capability = false, affine = false, arm = false, initialized = false, assetsReady = false, assetSeq = 0, revision = 0, nativeSeq = 0, nativeUrl = null, decoding = false;
+  let images = null, cutouts = null, masks = null, capability = false, affine = false, arm = null, initialized = false, assetsReady = false, assetSeq = 0, revision = 0, nativeSeq = 0, nativeUrl = null, decoding = false;
   const codec = () => $("codec").value;
   const base = () => "/api/scene-lab/memory/" + codec() + "/";
   const isCutout = () => $("assembly").value === "cutout" && capability;
   const mode = () => isCutout() ? "cutout-" : $("assembly").value === "raw" ? "raw-" : "";
   const hasAffine = () => isCutout() && affine;
-  const hasArm = () => hasAffine() && arm;
+  const hasArm = () => hasAffine() && !!arm;
   const displayScene = () => hasAffine() ? (hasArm() ? scene : cutoutPose({...scene, ninja: {...scene.ninja, bend: 0}}, true))
     : isCutout() ? cutoutPose(scene, false) : legacyPose(scene);
   const payload = () => {
@@ -195,7 +214,7 @@
     if (!hasArm()) delete p.ninja.bend;
     return p;
   };
-  const currentVisibility = id => isCutout() && masks ? cutoutVisibility(displayScene(), masks, id) : visibility(displayScene(), id);
+  const currentVisibility = id => isCutout() && masks ? cutoutVisibility(displayScene(), masks, id, arm) : visibility(displayScene(), id);
   const name = id => id === "ninja" ? "Ninja" : "Box";
   const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   function invalidate() {
@@ -215,7 +234,7 @@
       for (const id of [other(top), top]) {
         if (isCutout() && masks && fullyHidden(shown, masks, id)) continue;
         const image = id === "ninja" && hasArm() && shown.ninja.bend
-          ? bentImage(active[id], shown.ninja.bend) : active[id];
+          ? bentImage(active[id], shown.ninja.bend, arm) : active[id];
         drawPose(image, shown[id]);
       }
       if (isCutout() && cutouts && scene.cover !== "none") {
@@ -250,13 +269,27 @@
     $("bend-value").textContent = (scene.ninja.bend || 0) + "°";
     $("reset-bend").disabled = !scene.ninja.bend;
     const handle = $("palm-handle");
-    const palm = bendPoint(PALM.x, PALM.y, shown.ninja.bend || 0, false);
-    const hp = world(transform(shown.ninja), palm.x, palm.y);
-    handle.hidden = !hasArm() || selected !== "ninja" || !masks ||
-      cutoutHit(shown, masks, hp.x, hp.y) !== "ninja";
+    const palm = hasArm() ? bendPoint(arm.palm.x, arm.palm.y, shown.ninja.bend || 0, arm, false) : null;
+    const hp = palm ? world(transform(shown.ninja), palm.x, palm.y) : null;
+    const visiblePoint = p => !!p && !!masks && cutoutHit(shown, masks, p.x, p.y, arm) === "ninja";
+    const showLandmarks = hasArm() && selected === "ninja";
+    handle.hidden = !showLandmarks || (!visiblePoint(hp) && !(drag && drag.kind === "bend"));
+    $("arm-landmarks").hidden = !showLandmarks;
+    $("arm-key").hidden = !showLandmarks;
+    for (const marker of root.document.querySelectorAll("[data-landmark]")) {
+      const k = marker.dataset.landmark;
+      const p = showLandmarks ? world(transform(shown.ninja), arm[k].x, arm[k].y) : null;
+      marker.hidden = !visiblePoint(p);
+      if (p) {
+        marker.style.left = p.x / 512 * 100 + "%";
+        marker.style.top = p.y / 512 * 100 + "%";
+      }
+    }
     $("layout-badge").textContent = handle.hidden ? "Interactive" : "Drag ring to bend arm";
-    handle.style.left = hp.x / 512 * 100 + "%";
-    handle.style.top = hp.y / 512 * 100 + "%";
+    if (hp) {
+      handle.style.left = hp.x / 512 * 100 + "%";
+      handle.style.top = hp.y / 512 * 100 + "%";
+    }
     handle.classList.toggle("active", !!drag && drag.kind === "bend");
     $("position-hint").textContent = hasAffine()
       ? "Drag freely. Arrows move 1 pixel. Shift + arrows move ¼ pixel."
@@ -294,7 +327,7 @@
     ctx.scale(t.scale, t.scale); ctx.drawImage(image, -96, -96); ctx.restore();
   }
   const bentImages = new WeakMap();
-  function bentImage(image, bend) {
+  function bentImage(image, bend, rig) {
     let cache = bentImages.get(image);
     if (!cache) {
       const source = root.document.createElement("canvas"); source.width = source.height = 192;
@@ -307,7 +340,7 @@
     const out = root.document.createElement("canvas"); out.width = out.height = 192;
     const c = out.getContext("2d"), data = c.createImageData(192, 192);
     for (let y = 0; y < 192; y++) for (let x = 0; x < 192; x++) {
-      const q = bendPoint(x + 0.5, y + 0.5, bend);
+      const q = bendPoint(x + 0.5, y + 0.5, bend, rig);
       if (!q || !inside(q)) continue;
       const src = (Math.floor(q.y) * 192 + Math.floor(q.x)) * 4, dst = (y * 192 + x) * 4;
       for (let k = 0; k < 4; k++) data.data[dst + k] = cache.rgba[src + k];
@@ -338,14 +371,15 @@
   async function loadAssets() {
     const seq = ++assetSeq, path = base(); images = cutouts = masks = null; assetsReady = false;
     $("decode").disabled = true;
-    capability = affine = arm = false; render();
+    capability = affine = false; arm = null; render();
     $("layout-status").textContent = "Loading memories…";
     try {
       const response = await fetch(path + "background.png");
       if (!response.ok) throw failure(response);
       const available = response.headers.get("X-Scene-Cutout") === "1";
       const supportsAffine = response.headers.get("X-Scene-Affine") === "1";
-      const supportsArm = response.headers.get("X-Scene-Arm") === "1";
+      const supportsArm = response.headers.get("X-Scene-Arm") === "1"
+        ? parseRig(response.headers.get("X-Scene-Arm-Rig")) : null;
       const backgroundBlob = await response.blob();
       if (seq !== assetSeq) return;
       const option = $("assembly").querySelector('[value="cutout"]');
@@ -456,7 +490,7 @@
   }
   function palmAngle(e) {
     const p = point(e), q = local(transform(scene.ninja), p.x * STEP, p.y * STEP);
-    return Math.atan2(q.y - ELBOW.y, q.x - ELBOW.x) * degrees;
+    return Math.atan2(q.y - arm.elbow.y, arm.side * (q.x - arm.elbow.x)) * degrees;
   }
   const handle = $("palm-handle");
   handle.addEventListener("pointerdown", e => {
@@ -492,7 +526,7 @@
   canvas.addEventListener("pointerdown", e => {
     if (e.button !== 0 || drag) return;
     const p = point(e), top = front(scene);
-    const id = isCutout() && masks ? cutoutHit(displayScene(), masks, p.x * STEP, p.y * STEP)
+    const id = isCutout() && masks ? cutoutHit(displayScene(), masks, p.x * STEP, p.y * STEP, arm)
       : hit(p, top) ? top : hit(p, other(top)) ? other(top) : null;
     if (!id) return;
     choose(id); drag = {id, pointer: e.pointerId, p, before: clone(scene)};

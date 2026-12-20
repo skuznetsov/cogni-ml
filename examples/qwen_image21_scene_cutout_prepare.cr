@@ -1,6 +1,7 @@
 # Offline import for the two registered tabletop views. All future poses use
 # the same object codes. No destination texture enters an object encode.
 require "../src/ml/core/png_decode"
+require "../src/ml/models/qwen_image21/studio/scene_arm"
 require "file_utils"
 
 module CutoutImport
@@ -24,35 +25,13 @@ module CutoutImport
     pixels
   end
 
-  # This backlit view has one connected dark silhouette. Seed on the
-  # torso so the dark window frame and furniture are never selected.
+  # This registered backlit view has a dominant dark silhouette.
   def silhouette!(rgba : Bytes)
-    dark = Bytes.new(SIZE * SIZE) do |i|
-      y = i // SIZE
-      luma = (rgba[i*4].to_i + 2 * rgba[i*4 + 1].to_i + rgba[i*4 + 2].to_i) // 4
-      (luma < (y < 96 ? 104 : 126) ? 1 : 0).to_u8
-    end
-    queue = [92 * SIZE + 95]
-    dark[queue.first] = 2_u8
-    head = 0
-    while head < queue.size
-      at = queue[head]
-      head += 1
-      x, y = at % SIZE, at // SIZE
-      {-1, 0, 1}.each do |dy|
-        {-1, 0, 1}.each do |dx|
-          next unless (x + dx).in?(0...SIZE) && (y + dy).in?(0...SIZE)
-          i = at + dy*SIZE + dx
-          if dark[i] == 1
-            dark[i] = 2_u8
-            queue << i
-          end
-        end
-      end
-    end
-    abort "unexpected registered silhouette" unless queue.size.in?(11000..21000) && dark[31*SIZE + 44] == 2 && dark[7*SIZE + 4] != 2
-    dark.each_with_index { |v, i| rgba[i*4, 4].fill(0_u8) if v != 2 }
-    puts "ninja foreground pixels: #{queue.size} / #{SIZE*SIZE}"
+    mask = ML::QwenImage21::Studio::SceneArm.foreground(rgba)
+    count = mask.count(255_u8)
+    abort "unexpected registered silhouette" unless count.in?(11000..21000)
+    mask.each_with_index { |v, i| rgba[i*4, 4].fill(0_u8) if v.zero? }
+    puts "ninja foreground pixels: #{count} / #{SIZE*SIZE}"
   end
 
   def inputs(root)

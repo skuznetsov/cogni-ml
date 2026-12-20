@@ -1,3 +1,4 @@
+require "./scene_arm"
 require "./scene_memory"
 require "./scene_affine"
 
@@ -92,7 +93,10 @@ module ML::QwenImage21::Studio
       new(channels, assets, masks)
     end
 
+    getter arm : SceneArm?
+
     private def initialize(@channels : Int32, @assets : Hash(String, Bytes), @masks : Hash(String, Bytes))
+      @arm = SceneArm.detect(@masks["ninja-cutout"])
     end
 
     def self.asset?(key : String) : Bool
@@ -128,6 +132,7 @@ module ML::QwenImage21::Studio
       end
       raise ArgumentError.new("expected both observed objects") unless fields.size == 2
       poses = SceneMemory::IDS.map { |id| Pose.parse(fields[id]?.try(&.as_h?), id) }
+      raise ArgumentError.new("arm landmarks unavailable") if !poses[0].bend.zero? && !@arm
       affine = !poses.all?(&.grid?)
       bytes = Bytes.new(Packet.size(@channels, affine))
       bytes[0, 4].copy_from((affine ? "SLM2" : "SLM1").to_slice)

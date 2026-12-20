@@ -40,3 +40,9 @@
 
 .assembly[hidden], [hidden] { display: none !important; }
 #stored-crop { background: repeating-conic-gradient(#e1e2dc 0% 25%, #f5f4eb 0% 50%) 50% / 12px 12px; }
+
+#arm-landmarks { position: absolute; inset: 0; pointer-events: none; z-index: 1; }
+#arm-landmarks[hidden], #arm-landmarks span[hidden] { display: none; }
+#arm-landmarks span { position: absolute; transform: translate(-50%, -50%); display: grid; place-items: center; width: 15px; height: 15px; border: 1px solid #fff; border-radius: 50%; background: #26382d; color: white; font: 600 9px/1 sans-serif; box-shadow: 0 0 0 1px #26382d; }
+#arm-landmarks [data-landmark="shoulder"], #arm-landmarks [data-landmark="body"] { border-radius: 3px; }
+#arm-key { padding: 8px 12px; font-size: .8rem; color: #42513f; text-align: center; background: #e6ebdd; }

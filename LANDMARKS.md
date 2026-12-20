@@ -6,7 +6,20 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
-### [Scene Lab registered arm bend, 2026-12-20]
+### [Scene Lab automatic arm landmarks, 2026-12-20]
+
+[Detection, limits and reproduction](docs/latent_scene_memory.md#ninja-arm-control).
+[SceneArm](src/ml/models/qwen_image21/studio/scene_arm.cr) replaces the
+manual seed and fixed hinge for the ninja cutout. Reimport preserved both
+VAE codes. Translate and reflect the mask to challenge the detected
+landmarks. On frame 072 all 182 native poses kept the shoulder, torso
+and knee byte-exact. Peak distal centroid errors were 0.22/0.26 px for
+Qwen/Ideogram. A wider measurement includes the deforming sleeve and
+fails the rigid-arc criterion. The detector enabled controls on only
+1 of 86 archive crops. Do not extrapolate to arbitrary poses. Recheck
+on changes to the mask, detector, pose map, codec, packet or measurement.
+
+### [Scene Lab manually registered arm bend, superseded, 2026-12-20]
 
 [Control, limits and reproduction](docs/latent_scene_memory.md#ninja-arm-control).
 The observed ninja palm follows a manually registered elbow arc in

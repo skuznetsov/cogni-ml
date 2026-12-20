@@ -216,7 +216,10 @@ module ML::QwenImage21::Studio
       response = context.response
       response.headers["X-Scene-Cutout"] = "1" if layers
       response.headers["X-Scene-Affine"] = "1" if layers
-      response.headers["X-Scene-Arm"] = "1" if layers
+      if arm = layers.try(&.arm)
+        response.headers["X-Scene-Arm"] = "1"
+        response.headers["X-Scene-Arm-Rig"] = arm.to_json if action == "background.png"
+      end
       response.headers["X-Scene-Ms"] = (Time.instant - start).total_milliseconds.round(3).to_s
       response.content_type = decode || action.ends_with?(".png") ? "image/png" : "application/octet-stream"
       response.content_length = bytes.size

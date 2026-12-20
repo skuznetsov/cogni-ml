@@ -2,16 +2,16 @@
 
 import argparse
 import json
-import shutil
 from pathlib import Path
 from statistics import median
 from urllib.parse import urlparse
+from urllib.request import urlopen
 
 import numpy as np
 from PIL import Image
 from scipy.ndimage import map_coordinates, maximum_filter
 
-from qwen_image21_scene_affine_packet import validate
+from qwen_image21_scene_affine_packet import _rig, validate
 from qwen_image21_scene_affine_verify import capture
 from qwen_image21_scene_cutout_verify import (
     check,
@@ -75,6 +75,13 @@ def collect(root, url):
     timings = {}
     for model in MODELS:
         endpoint = f"{url}/api/scene-lab/memory/{model}/"
+        with urlopen(endpoint + "background.png", timeout=180) as response:
+            response.read()
+            check(response.headers.get("X-Scene-Arm") == "1", "Missing arm metadata")
+            rig = _rig(json.loads(response.headers["X-Scene-Arm-Rig"]))
+        dest = root / "arm" / model
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "rig.json").write_text(json.dumps(rig, indent=2) + "\n")
         rows = {
             k: capture(endpoint, v, root / "arm" / model / k)
             for k, v in cases().items()
@@ -117,17 +124,41 @@ def rgba(path):
         return np.array(im.convert("RGBA"))
 
 
-def fixed_pixels(pose):
-    """Independent geometric bound on the changed region, including final 3x3 taps."""
+def local_coordinates(pose):
+    """Map scene pixel centers into the unposed ninja tile."""
     p = pose["ninja"]
     y, x = np.indices((512, 512)) + 0.5
     dx = (x - p["x"] * 16 - 96) / p.get("scale", 1)
     dy = (y - p["y"] * 16 - 96) / p.get("scale", 1)
     a = np.radians(p.get("angle", 0))
-    u = 96 + dx * np.cos(a) + dy * np.sin(a)
-    v = 96 - dx * np.sin(a) + dy * np.cos(a)
-    movable = (u >= 132) & (u <= 192.5) & (v < 122) & (np.hypot(u - 150, v - 100) <= 44)
-    return ~maximum_filter(movable, size=3)
+    return 96 + dx * np.cos(a) + dy * np.sin(a), 96 - dx * np.sin(a) + dy * np.cos(a)
+
+
+def fixed_pixels(pose, rig):
+    """Bound the movable area and independently pin known parts of this asset."""
+    _rig(rig)
+    u, v = local_coordinates(pose)
+    ex, ey = rig["elbow"]["x"], rig["elbow"]["y"]
+    movable = (
+        (u >= -0.5)
+        & (u <= 192.5)
+        & (v >= -0.5)
+        & (v <= 192.5)
+        & (rig["side"] * (u - rig["root_x"]) >= 0)
+        & (v < rig["limit_y"])
+        & (np.hypot(u - ex, v - ey) <= rig["radius"])
+    )
+    fixed = ~maximum_filter(movable, size=3)
+    # Fixed shoulder and torso landmarks in the original ninja image.
+    # These rectangles are independent of the predicted rig.
+    pins = ((u >= 103) & (u < 119) & (v >= 79) & (v < 96)) | (
+        (u >= 75) & (u < 115) & (v >= 120) & (v < 155)
+    )
+    if pose["ninja"].get("angle", 0) == 0 and pose["ninja"].get("scale", 1) == 1:
+        # Independent full-height guard on the original 192 px observation.
+        # Include the knee and everything on the torso side of the sleeve.
+        pins |= (u < 131) | (v >= 126)
+    return fixed | pins
 
 
 def compare(current, baseline, fixed):
@@ -138,6 +169,7 @@ def compare(current, baseline, fixed):
 
 def verify(root, model, channels):
     src = root / "arm" / model
+    rig = _rig(json.loads((src / "rig.json").read_text()))
     codes, masks, _ = load_bank(root, model, channels)
     results = {}
     for key, pose in cases().items():
@@ -149,7 +181,7 @@ def verify(root, model, channels):
                 np.frombuffer(raw, dtype="<u4")[-(512**2) :].reshape(512, 512) >= 512**2
             )
         else:
-            counts = validate(raw, codes, masks, pose, channels)
+            counts = validate(raw, codes, masks, pose, channels, rig)
             support = np.any(
                 np.frombuffer(raw, dtype="<u4")[-2 * 512**2 :].reshape(2, 512, 512)
                 != 0,
@@ -175,7 +207,7 @@ def verify(root, model, channels):
         )
         if baseline:
             changed = compare(
-                current, rgba(src / f"{baseline}.png"), fixed_pixels(pose)
+                current, rgba(src / f"{baseline}.png"), fixed_pixels(pose, rig)
             )
             check(changed > 0, f"No motion at {key}")
             entry["changed_pixels"] = changed
@@ -199,10 +231,17 @@ def track(root, model):
     src = root / "arm" / model
     rest = rgba(src / "rest.png")
     plate = rgba(root / "layers" / model / "slate.png")
-    fixed = fixed_pixels(cases()["rest"])
+    rig = _rig(json.loads((src / "rig.json").read_text()))
+    fixed = fixed_pixels(cases()["rest"], rig)
     y, x = np.indices((512, 512)) + 0.5
-    dx, dy = x - 182, y - 132
+    # Rest pose is translated by 32 pixels in both axes.
+    ex = 32 + rig["elbow"]["x"]
+    ey = 32 + rig["elbow"]["y"]
+    side = rig["side"]
+    dx, dy = side * (x - ex), y - ey
     radius = np.hypot(dx, dy)
+    # Keep the registered hand measurement from the manual-control study.
+    # Sampling into the tapered sleeve confounds hand motion with deformation.
     region = (dx >= -4) & (dy < 22) & (radius >= 24) & (radius <= 44)
     limit = plate[region, :3].sum(axis=1) * 0.65
 
@@ -214,10 +253,10 @@ def track(root, model):
         )
         return center, foreground
 
+    rx, ry = dx[region], dy[region]
     start, silhouette = hand(rest)
     reference = np.zeros(region.shape, dtype=float)
     reference[region] = silhouette
-    rx, ry = dx[region], dy[region]
     scores = {}
     for deg in range(-55, 36):
         path = root / "sweep" / model / f"{deg}.png"
@@ -230,8 +269,8 @@ def track(root, model):
         a = np.radians(deg)
         # A centroid alone could miss a lost fingertip. Compare to the rigidly
         # rotated rest silhouette, without consulting the feature coordinates.
-        sx = rx * np.cos(a) + ry * np.sin(a) + 181.5
-        sy = ry * np.cos(a) - rx * np.sin(a) + 131.5
+        sx = ex + side * (rx * np.cos(a) + ry * np.sin(a)) - 0.5
+        sy = ey + ry * np.cos(a) - rx * np.sin(a) - 0.5
         projected = map_coordinates(reference, [sy, sx], order=1) >= 0.5
         iou = (visible & projected).sum() / (visible | projected).sum()
         target = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]]) @ start
@@ -256,7 +295,8 @@ def track(root, model):
 def report(root, with_sweep):
     saved = {}
     for model, channels in MODELS.items():
-        entry = saved[model] = {"frames": verify(root, model, channels)}
+        rig = _rig(json.loads((root / "arm" / model / "rig.json").read_text()))
+        entry = saved[model] = {"rig": rig, "frames": verify(root, model, channels)}
         if with_sweep:
             scores = entry["angles"] = track(root, model)
             print(
@@ -269,9 +309,12 @@ def report(root, with_sweep):
     (root / "arm-score.json").write_text(json.dumps(saved, indent=2) + "\n")
 
     if with_sweep:
-        shutil.copyfile(
-            Path(__file__).with_name("qwen_image21_scene_arm_gallery.html"),
-            root / "comparison.html",
+        template = (
+            Path(__file__).with_name("qwen_image21_scene_arm_gallery.html").read_text()
+        )
+        rigs = json.dumps({k: row["rig"] for k, row in saved.items()}, allow_nan=False)
+        (root / "comparison.html").write_text(
+            template.replace("/*RIGS*/null", rigs.replace("<", r"\u003c"))
         )
 
 

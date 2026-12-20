@@ -20,10 +20,17 @@
   figcaption { font-size: 17px; font-weight: 650; margin: 0 0 8px; }
   a { font-size: 13px; color: #435f46; font-weight: 500; }
   .view { position: relative; aspect-ratio: 1; overflow: hidden; border-radius: 14px; }
-  img { display: block; position: absolute; width: 100%; }
+  .view > * { display: block; position: absolute; width: 100%; aspect-ratio: 1; top: 0; left: 0; }
+  .markers { pointer-events: none; }
+  .markers span { position: absolute; display: grid; place-items: center; transform: translate(-50%, -50%); width: 18px; height: 18px; background: #26382d; box-shadow: 0 0 0 1px #26382d; border: 1px solid white; border-radius: 4px; color: white; font: 650 11px system-ui; }
+  .markers .elbow, .markers .palm { border-radius: 50%; }
+  .markers .palm { background: transparent; width: 22px; height: 22px; border: 2px solid white; }
+  .panels[data-marks=off] .markers { display: none; }
+  .legend { display: flex; gap: 10px 18px; flex-wrap: wrap; align-items: center; padding: 14px 0 4px; color: #40523e; font-size: 14px; }
+  .legend button { font-weight: 600; padding: 6px 12px; }
   /* Each viewport displays the same unmodified 512 px native file. */
-  [data-view=ninja] img { width: 266.6667%; left: -27.0833%; top: -22.9167%; }
-  [data-view=hand] img { width: 533.3333%; left: -146.875%; top: -83.3333%; }
+  [data-view=ninja] .view > * { width: 266.6667%; left: -27.0833%; top: -22.9167%; }
+  [data-view=hand] .view > * { width: 533.3333%; left: -146.875%; top: -83.3333%; }
   p { color: #57645b; max-width: 86ch; font-size: 14px; }
   @media(max-width: 620px) {
     .panels { display: grid; grid-template-columns: minmax(0, 1fr); }
@@ -34,14 +41,14 @@
 </style>
 <main>
   <header>
-    <div><small>Scene Lab · IMG_6322 / 072</small><h1>One elbow, two decoders</h1></div>
+    <div><small>Scene Lab · IMG_6322 / 072</small><h1>Automatic arm controls</h1></div>
     <select id="zoom" aria-label="View">
       <option value="ninja">Ninja</option><option value="hand">Hand detail</option><option value="full">Full scene</option>
     </select>
   </header>
   <div class="tools">
-    <output for="angle" id="reading">−40°</output>
-    <input type="range" id="angle" min="-55" max="35" value="-40" aria-label="Clockwise bend in degrees">
+    <output for="angle" id="reading">−43°</output>
+    <input type="range" id="angle" min="-55" max="35" value="-43" aria-label="Clockwise bend in degrees">
     <div class="presets">
       <button data-angle="-55">Lift</button>
       <button data-angle="0">Original</button>
@@ -50,24 +57,59 @@
   </div>
   <div class="panels" data-view="ninja">
     <figure>
-      <figcaption>Qwen Image 2.1 <a href="sweep/qwen/-40.png">Open PNG ↗</a></figcaption>
-      <div class="view"><img data-model="qwen" src="sweep/qwen/-40.png" alt="Qwen native view of the ninja"></div>
+      <figcaption>Qwen Image 2.1 <a href="sweep/qwen/-43.png">Open PNG ↗</a></figcaption>
+      <div class="view"><img data-model="qwen" src="sweep/qwen/-43.png" alt="Qwen native view of the ninja"></div>
     </figure>
     <figure>
-      <figcaption>Ideogram 4.6 Dev <a href="sweep/ideogram/-40.png">Open PNG ↗</a></figcaption>
-      <div class="view"><img data-model="ideogram" src="sweep/ideogram/-40.png" alt="Ideogram native view of the ninja"></div>
+      <figcaption>Ideogram 4.6 Dev <a href="sweep/ideogram/-43.png">Open PNG ↗</a></figcaption>
+      <div class="view"><img data-model="ideogram" src="sweep/ideogram/-43.png" alt="Ideogram native view of the ninja"></div>
     </figure>
   </div>
-  <p>Drag the slider or use the arrow keys to compare 91 saved poses. Each 512 × 512 frame uses the same observed arm and a manually placed elbow. The decoders reuse cached features without denoising. Hidden surfaces and new shadows are outside this study.</p>
+  <div class="legend">
+    <button id="markers" aria-pressed="true">Show landmarks</button>
+    <span>○ Palm · E Elbow · S Shoulder pin · B Body pin</span>
+  </div>
+  <p>Compare 91 native poses with the slider or arrow keys. Studio locates the arm once from the silhouette. Both decoders use the same observed features for each pose within their own cache. The overlay is separate from the PNGs. This view does not predict hidden surfaces or new shadows.</p>
 </main>
 <script>
   const slider = document.querySelector("#angle"), zoom = document.querySelector("#zoom");
   const presets = document.querySelectorAll("[data-angle]");
+  const rigs = /*RIGS*/null;
+  const toggle = document.querySelector("#markers");
+  toggle.onclick = () => {
+    const show = toggle.getAttribute("aria-pressed") !== "true";
+    toggle.setAttribute("aria-pressed", String(show));
+    document.querySelector(".panels").dataset.marks = show ? "on" : "off";
+  };
+  function landmarks(img, angle) {
+    const r = rigs[img.dataset.model], a = angle * r.side * Math.PI / 180;
+    const dx = r.palm.x - r.elbow.x, dy = r.palm.y - r.elbow.y;
+    const palm = {x: r.elbow.x + dx * Math.cos(a) - dy * Math.sin(a),
+                  y: r.elbow.y + dx * Math.sin(a) + dy * Math.cos(a)};
+    let layer = img.parentNode.querySelector(".markers");
+    if (!layer) {
+      layer = document.createElement("div");
+      layer.className = "markers";
+      layer.setAttribute("aria-hidden", "true");
+      img.after(layer);
+    }
+    layer.replaceChildren();
+    for (const [key, label] of Object.entries({body:"B", shoulder:"S", elbow:"E", palm:""})) {
+      const point = key === "palm" ? palm : r[key];
+      const dot = document.createElement("span");
+      dot.className = key;
+      dot.textContent = label;
+      dot.style.left = (32 + point.x) / 512 * 100 + "%";
+      dot.style.top = (32 + point.y) / 512 * 100 + "%";
+      layer.append(dot);
+    }
+  }
   function update() {
     const angle = slider.value;
     document.querySelector("#reading").value = angle.replace("-", "−") + "°";
     for (const b of presets) b.setAttribute("aria-pressed", b.dataset.angle === angle);
     for (const img of document.images) {
+      if (rigs) landmarks(img, Number(angle));
       img.src = "sweep/" + img.dataset.model + "/" + angle + ".png";
       img.closest("figure").querySelector("a").href = img.src;
     }

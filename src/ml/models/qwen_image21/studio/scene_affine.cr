@@ -39,14 +39,15 @@ module ML::QwenImage21::Studio
       end
     end
 
-    # Inverse of the registered ninja arm's angular warp. Pixel centers
+    # Inverse of the detected arm's angular warp. Pixel centers
     # are at half-integers in the observation. The central sector rotates
     # rigidly. Two monotone sectors taper into the pinned upper sleeve.
     # The crop below the forearm belongs to the knee, even on an upswing.
-    private def arm_source(u, v, bend)
-      return {u, v} if u < 131.5 || v >= 121.5
-      dx, dy = u - 149.5, v - 99.5
-      return {u, v} if dx*dx + dy*dy > 44*44
+    private def arm_source(u, v, bend, arm)
+      return {u, v} if arm.side*(u + 0.5 - arm.root_x) < 0 || v + 0.5 >= arm.limit_y
+      dx = arm.side*(u + 0.5 - arm.elbow.x)
+      dy = v + 0.5 - arm.elbow.y
+      return {u, v} if dx*dx + dy*dy > arm.radius*arm.radius
       theta = Math.atan2(dy, dx)*180/Math::PI
       return {u, v} if theta.abs >= 115
       weight = if theta < bend - 32
@@ -58,9 +59,10 @@ module ML::QwenImage21::Studio
                end
       delta = -bend*weight*Math::PI/180
       c, s = Math.cos(delta), Math.sin(delta)
-      x, y = 149.5 + dx*c - dy*s, 99.5 + dx*s + dy*c
-      return nil if x < 131.5 || y >= 121.5
-      {x, y}
+      x = arm.elbow.x + arm.side*(dx*c - dy*s)
+      y = arm.elbow.y + dx*s + dy*c
+      return nil if arm.side*(x - arm.root_x) < 0 || y >= arm.limit_y
+      {x - 0.5, y - 0.5}
     end
 
     private def coverage(mask, u, v)
@@ -74,7 +76,7 @@ module ML::QwenImage21::Studio
     # coordinates themselves clamp to the patch to avoid reading another row.
     private def paint_affine(index, slot, pose)
       mask = @masks[LAYERS[slot]]
-      flex = slot == 0 && !pose.bend.zero?
+      flex = @arm if slot == 0 && !pose.bend.zero?
       cx, cy = pose.x*16 + 96, pose.y*16 + 96
       theta = pose.angle*Math::PI/180
       cos, sin = Math.cos(theta), Math.sin(theta)
@@ -91,7 +93,7 @@ module ML::QwenImage21::Studio
           v = a*dy - b*dx + 95.5
           next unless -1 < u < TILE && -1 < v < TILE
           if flex
-            source = arm_source(u, v, pose.bend)
+            source = arm_source(u, v, pose.bend, flex)
             next unless source
             u, v = source
             next unless -1 < u < TILE && -1 < v < TILE

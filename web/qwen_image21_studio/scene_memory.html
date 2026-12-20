@@ -38,9 +38,15 @@
           <div class="memory-frame">
             <canvas id="memory-canvas" width="512" height="512" tabindex="0" aria-label="Layout proxy. Drag an object or use arrow keys to move the selected object. Hold Shift for finer movement in cutout mode."></canvas>
             <div id="memory-outline" aria-hidden="true"></div>
+            <div id="arm-landmarks" aria-hidden="true" hidden>
+              <span data-landmark="elbow" title="Elbow">E</span>
+              <span data-landmark="shoulder" title="Shoulder pin">S</span>
+              <span data-landmark="body" title="Body pin">B</span>
+            </div>
             <button id="palm-handle" type="button" aria-label="Drag ninja palm to bend arm" title="Drag to bend arm" hidden><span aria-hidden="true"></span></button>
           </div>
         </div>
+        <div id="arm-key" hidden>Detected elbow <b>E</b> · Fixed shoulder <b>S</b> and body <b>B</b></div>
         <div class="stage-foot"><span><b aria-hidden="true">✥</b> Drag to move · Arrow keys to nudge</span><span id="layout-status" role="status">Loading memories…</span></div>
       </div>
       <p class="note" id="proxy-note">The layout proxy places decoded 2D crops over a background for immediate interaction. The native view below decodes one assembled latent grid.</p>
@@ -91,7 +97,7 @@
           <div class="range-row"><label for="bend">Palm bend · clockwise</label><output id="bend-value" for="bend"></output></div>
           <input id="bend" type="range" min="-55" max="35" step="1" value="0">
           <button id="reset-bend" type="button">Reset arm</button>
-          <p>Drag the palm on the layout or use the slider. The shoulder and body stay still.</p>
+          <p>Drag the palm ring or use the slider. Reset arm keeps the placement of the figure.</p>
         </div>
         <p id="position-hint"></p>
         <div class="range-row"><span>Layer</span><output id="z-value"></output></div>

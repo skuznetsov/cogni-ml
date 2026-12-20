@@ -1,3 +1,4 @@
+require "./support/qwen_image21_arm_fixture"
 require "spec"
 require "file_utils"
 require "../src/ml/models/qwen_image21/studio/scene_cutout"
@@ -133,9 +134,25 @@ end
 
 describe "Ninja arm pose" do
   %w[qwen ideogram].each do |model|
-    it "bends only the registered arm in #{model} and keeps the original code and shutter" do
+    it "rejects a bend without a detected arm but retains other cutout controls for #{model}" do
       cutout_fixture(model) do |root, _, channels|
         bank = CutoutBank.load(root, model)
+        bank.arm.should be_nil
+        pose = cutout_pose(15)
+        pose["ninja"].as_h["angle"] = JSON::Any.new(30_i64)
+        CutoutBank::Packet.new(bank.compose(pose), channels).affine?.should be_true
+        pose["ninja"].as_h["bend"] = JSON::Any.new(-15_i64)
+        expect_raises(ArgumentError, "arm landmarks unavailable") { bank.compose(pose) }
+      end
+    end
+
+    it "bends the detected arm in #{model} and keeps the original code and shutter" do
+      cutout_fixture(model) do |root, dir, channels|
+        pixels = Array(UInt8).new(192*192*4, 255_u8)
+        ArmFixture.apply(pixels)
+        ML::PNG.write(File.join(dir, "ninja-cutout.png"), pixels, 192, 192, alpha: true)
+        bank = CutoutBank.load(root, model)
+        rig = bank.arm.not_nil!
         pose = cutout_pose(15)
         original = bank.compose(pose)
         arm = pose["ninja"].as_h
@@ -146,13 +163,20 @@ describe "Ninja arm pose" do
         packet.affine?.should be_true
         packet.layer(1).should eq(CutoutBank::Packet.new(original, channels).layer(1))
         offset = CutoutBank::AREA + 16*512 + 240
-        # The point (170.5,79.5) samples a radius of 20.5 sqrt(2) along +x.
-        hand = packet.index[offset + 79*512 + 170]
+        # Rotate the detected palm forward, then inspect the actual
+        # inverse lookup at its nearest pixel center in the packet.
+        dx = rig.palm.x - rig.elbow.x
+        dy = rig.palm.y - rig.elbow.y
+        px = (rig.elbow.x + (dx + dy)/Math.sqrt(2)).floor.to_i
+        py = (rig.elbow.y + (dy - dx)/Math.sqrt(2)).floor.to_i
+        hand = packet.index[offset + py*512 + px]
         (hand >> 30).should eq(1)
-        (hand & 8191).should eq(((149.5 + 20.5*Math.sqrt(2))*32).round.to_u32)
-        ((hand >> 13) & 8191).should eq(99.5*32)
-        [{125, 94}, {177, 150}, {67, 50}, {141, 98}].each do |x, y|
+        ((hand & 8191)/32.0 + 0.5).should be_close(rig.palm.x, 0.75)
+        (((hand >> 13) & 8191)/32.0 + 0.5).should be_close(rig.palm.y, 0.75)
+        {rig.shoulder, rig.body, ML::QwenImage21::Studio::SceneArm::Point.new(108.5, 130.5)}.each do |pin|
+          x, y = pin.x.floor.to_i, pin.y.floor.to_i
           fixed = packet.index[offset + y*512 + x]
+          (fixed >> 30).should eq(1)
           (fixed & 8191).should eq(32*x)
           ((fixed >> 13) & 8191).should eq(32*y)
         end
