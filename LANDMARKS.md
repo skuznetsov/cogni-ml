@@ -6,6 +6,16 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Direct latent pose Student, 2026-12-19]
+
+[Native held-out evaluation](docs/latent_pose_student.md) found sub-ms
+median warm latent prediction on M2 Max. Across two 32-pose schedules
+Ideogram retained all three marks without extras in 64/64 cases and
+Qwen in 0/64. Neither tuned Student passed the engraving test. Matched
+twins lost signed contrast before decode. Keep this offline and retest
+with fresh geometries and patterns after changing the model, codec or
+scoring. Native decode and PNG output still take hundreds of milliseconds.
+
 ### [Qwen Image Q5_K MM128 geometry, 2026-12-17]
 
 Keep `QWEN_IMAGE21_MM128_Q5_C64T16=1` opt-in for single text-only
