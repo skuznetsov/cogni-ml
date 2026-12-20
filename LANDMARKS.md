@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab sleeve bend depth, 2026-12-20]
+
+[Native replay, geometry control and limitations](docs/latent_scene_memory.md#sleeve-bend-depth).
+On 19 selected ninja views × 45°/90°/120°, final post-SiLU transport kept
+both anchor disks exact on 57/57 poses per codec. Palm tracking passed
+56/57 Qwen and 57/57 Ideogram. Middle taps passed both checks 5/57 and
+0/57, input taps 0/57 each. Matched RGB controls explain much of the
+visible texture. Dark-line detection had weak sensitivity on the toy.
+No physical fold synthesis established. The cropped 072 stress case
+has incompatible hand and shoulder constraints at 120°. Leave Studio
+unchanged. Retest on changed pose labels, maps, model taps or metrics.
+
 ### [Scene Lab feature graph arm probe, 2026-12-20]
 
 [Protocol, matched controls and replay](docs/latent_scene_memory.md#decoder-feature-connectivity).

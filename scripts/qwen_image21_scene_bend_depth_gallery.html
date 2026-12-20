@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ninja arm · Bend depth study</title>
+<style>
+:root{color-scheme:dark;--bg:#10151d;--panel:#19222d;--line:#31404e;--text:#e6edf4;--muted:#a3b2c1;--accent:#68d9d0;--warn:#ffc37b}
+[hidden]{display:none!important}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,sans-serif}main{max-width:1460px;margin:auto;padding:22px 26px}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(26px,4vw,40px);letter-spacing:-.045em;line-height:1.15;margin:4px 0 8px}h2{font-size:21px}h3{font-size:16px}p,.muted{color:var(--muted)}.eyebrow{color:var(--accent);font-size:11px;font-weight:700;letter-spacing:.14em;text-transform:uppercase}
+header{padding-bottom:16px;border-bottom:1px solid var(--line)}button,select,input{font:inherit}button,select{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:7px;padding:7px 10px}button{cursor:pointer}button:hover,select:hover{border-color:var(--accent)}button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}button:disabled{opacity:.4;cursor:default}input{accent-color:var(--accent)}
+.toolbar,.group,.legend,.rowhead{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.toolbar{padding:15px 0}.group{gap:6px}.toolbar label,.legend{color:var(--muted)}.spacer{flex:1}.angles{display:flex;gap:3px}.angles button[aria-pressed=true]{border-color:var(--accent);color:var(--accent);background:#203c3e}.legend{font-size:12px;margin-top:8px;gap:12px}.legend i{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:4px}
+.model{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:14px;min-width:0}.rowhead{justify-content:space-between;margin-bottom:10px}.rowhead span{color:var(--muted);font-size:12px}.stages{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px}.stage{min-width:0}.stage h4{font-size:13px;margin:0 0 5px}.stage h4 small{font-weight:400;color:var(--muted)}.picture,.crop{position:relative;aspect-ratio:1;background:#0b1118;border:1px solid #344454;border-radius:6px;overflow:hidden}.picture img,.picture svg{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}.picture svg,.crop svg{pointer-events:none}.crop{margin-top:7px;background-repeat:no-repeat}.crop svg{position:absolute;inset:0;width:100%;height:100%}.crop img{position:absolute;max-width:none}.caption{font-size:12px;color:var(--muted);margin-top:5px}.stats{margin-top:7px;border-top:1px solid var(--line);padding-top:6px;font-size:12px;font-variant-numeric:tabular-nums}.stat{display:flex;justify-content:space-between;gap:5px}.stat span{color:var(--muted)}.good{color:var(--accent)}.warn{color:var(--warn)}.note{border-left:3px solid var(--warn);padding:8px 12px;background:#25242a;border-radius:4px;color:var(--muted);font-size:13px;margin:0 0 14px}.note b{color:var(--warn)}.pin{color:var(--accent)}.crop-label{font-size:11px;color:var(--muted);margin-top:6px}.picture button{position:absolute;right:5px;bottom:5px;font-size:11px;padding:3px 6px;background:#10151ddd}.picture button[aria-pressed=true]{border-color:var(--accent)}
+@media(max-width:720px){main{padding:14px}.stages{grid-template-columns:repeat(2,minmax(0,1fr))}.model{padding:10px}.spacer{display:none}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div class="eyebrow">Offline experiment · Scene bend depth</div>
+<h1>Ninja arm study</h1>
+<p>Compare the same bend applied at the original latent, middle VAE activation, and final VAE activation. Each image is paired with a synchronized sleeve and elbow crop.</p>
+</header>
+<div class="toolbar">
+<div class="group"><label for="view">View</label><button id="prev" aria-label="Previous view">←</button><select id="view"></select><button id="next" aria-label="Next view">→</button></div>
+<div class="group"><span class="muted">Bend</span><div class="angles" id="angles"></div></div>
+<div class="spacer"></div>
+<label class="group"><input type="checkbox" id="geometry"> Geometry dots</label>
+<label class="group">Detail focus <select id="focusMode"><option value="elbow">Elbow</option><option value="shoulder">Shoulder pin</option><option value="body">Body pin</option><option value="custom">Custom location</option></select></label>
+<label class="group">Crop size <select id="cropSize"><option value="24">24 px</option><option value="48" selected>48 px</option><option value="96">96 px</option></select></label>
+</div>
+<div class="legend" id="legend" hidden>
+<span><i style="background:#67e8f9"></i>Reference palm</span><span><i style="background:#fbbf24"></i>Elbow</span><span><i style="background:#c4b5fd"></i>Shoulder</span><span><i style="background:#86efac"></i>Body</span><span><i style="background:#fb7185"></i>Palm target</span>
+</div>
+<div class="note"><b>Look for new folds against the geometry control.</b> It shows the same motion applied to decoded RGB. The three VAE columns use internal tensors only. A line can be a seam, texture or artifact. Counts show strict and faint line proposals. Texture correlation compares fine detail to the control, with a dash for too little movement or reference texture. Pin drift counts changed pixels inside the shoulder and body disks versus rest.</div>
+<div class="note" id="stress" hidden><b>Stress case outside the primary set.</b> The hand is close to the frame edge. At 120° the requested palm center enters the protected shoulder disk. Neither VAE can reach the target with this map.</div>
+<div id="models"></div>
+<p class="caption">Crops use the same image coordinates across both models and all stages. Select any image’s sleeve location to move the shared crop. Use Detail focus to inspect either pin directly. Latent grids are Qwen 12 × 12 and Ideogram 24 × 24 unpacked. Middle grids are 48 × 48 and final grids 192 × 192.</p>
+</main>
+<script>
+const report = /*REPORT*/null;
+const $=id=>document.getElementById(id);
+const models=['qwen','ideogram'], stages=['latent','mid','final'], angles=['0','45','90','120'];
+const names={qwen:'Qwen Image 2.1',ideogram:'Ideogram 4.6 Dev',control:'Geometry · RGB',latent:'Original latent',mid:'Middle VAE',final:'Final VAE'};
+const colors={palm:'#67e8f9',elbow:'#fbbf24',shoulder:'#c4b5fd',body:'#86efac',target:'#fb7185'};
+const ids=report?.ids||[];
+let view=ids[0], angle='90', focus=null;
+const ns='http://www.w3.org/2000/svg';
+function el(tag,cls,txt){const n=document.createElement(tag);if(cls)n.className=cls;if(txt!==undefined)n.textContent=txt;return n}
+function valid(p){return Array.isArray(p)&&p.length>=2&&p.slice(0,2).every(Number.isFinite)}
+function rig(){return report?.rigs?.[view]||{}}
+function center(){const mode=$('focusMode').value,point=mode==='custom'?focus:rig()[mode];return valid(point)?point:[96,96]}
+function overlay(box){
+  const svg=document.createElementNS(ns,'svg');svg.setAttribute('viewBox',box);
+  if(!$('geometry').checked)return svg;
+  const r=rig(),points={palm:r.palm,elbow:r.elbow,shoulder:r.shoulder,body:r.body,target:r.targets?.[angle]};
+  for(const [key,p] of Object.entries(points))if(valid(p)){
+    const dot=document.createElementNS(ns,'circle');
+    for(const [k,v] of Object.entries({cx:p[0]+0.5,cy:p[1]+0.5,r:2.7,fill:colors[key],stroke:'#10151d','stroke-width':1}))dot.setAttribute(k,v);
+    svg.append(dot);
+  }
+  return svg;
+}
+function imagePath(model,stage){
+  const id=encodeURIComponent(view);
+  return stage==='rest' ? model+'/direct/'+id+'.png' : model+'/'+stage+'/'+id+'-'+angle+'.png';
+}
+function updateFocus(e,box){
+  const r=box.getBoundingClientRect();
+  focus=[Math.max(0,Math.min(191,(e.clientX-r.left)/r.width*192-0.5)),Math.max(0,Math.min(191,(e.clientY-r.top)/r.height*192-0.5))];
+  $('focusMode').value='custom';refresh();
+}
+function picture(path,alt){
+  const box=el('div','picture'),img=el('img');img.src=path;img.alt=alt;box.append(img,overlay('0 0 192 192'));
+  box.addEventListener('click',e=>updateFocus(e,box));return box;
+}
+function crop(path,alt){
+  const size=Number($('cropSize').value),c=center(),x=Math.max(0,Math.min(192-size,c[0]-size/2)),y=Math.max(0,Math.min(192-size,c[1]-size/2));
+  const box=el('div','crop'),img=el('img');img.src=path;img.alt=alt+' detail';
+  img.style.width=(192/size*100)+'%';img.style.height=(192/size*100)+'%';
+  img.style.left=(-x/size*100)+'%';img.style.top=(-y/size*100)+'%';
+  box.append(img,overlay([x,y,size,size].join(' ')));return box;
+}
+function stat(root,key,value,cls=''){
+  const line=el('div','stat');line.append(el('span','',key),el('b',cls,value));root.append(line);
+}
+function render(){
+  const root=$('models');root.replaceChildren();if(!view){root.append(el('p','','No report data embedded.'));return}
+  for(const model of models){
+    const card=el('section','model'),head=el('div','rowhead');
+    head.append(el('h2','',names[model]),el('span','',view+' · '+angle+'°'));card.append(head);
+    const grid=el('div','stages');
+    for(const stage of ['rest','control',...stages]){
+      const cell=el('article','stage'),title=el('h4','',stage==='rest'?'Rest · direct':names[stage]);
+      cell.append(title);
+      const path=imagePath(model,stage),alt=names[model]+' '+stage+' '+view;
+      cell.append(picture(path,alt),el('div','crop-label',$('focusMode').value==='custom'?'Custom detail · '+$('cropSize').value+' px':$('focusMode').value[0].toUpperCase()+$('focusMode').value.slice(1)+' detail · '+$('cropSize').value+' px'),crop(path,alt));
+      const stats=el('div','stats'),result=report?.results?.[view]?.[model]?.[angle]?.[stage];
+      if(stage==='rest'){stat(stats,'Reference','Rest','pin');}
+      else if(stage==='control'){stat(stats,'Reference','Warp only','pin');}
+      else if(result){
+        stat(stats,'Shoulder Δ px',result.shoulder??'—',result.shoulder>0?'warn':'good');
+        stat(stats,'Body Δ px',result.body??'—',result.body>0?'warn':'good');
+        stat(stats,'Palm tracker',angle==='0'?'N/A':result.tracked?'Pass':'No pass',angle==='0'?'':result.tracked?'good':'warn');
+        stat(stats,'Elbow MAE',result.mae==null?'—':Number(result.mae).toFixed(2));
+        stat(stats,'Texture correlation',result.detail==null?'—':result.detail.toFixed(2));
+        stat(stats,'Lines · strict / faint',result.fold.candidates.length+' / '+result.soft.candidates.length);
+      }else stat(stats,'Metrics','Unavailable');
+      cell.append(stats);grid.append(cell);
+    }
+    card.append(grid);root.append(card);
+  }
+}
+function hash(){
+  const params=new URLSearchParams();params.set('view',view||'');params.set('angle',angle);
+  if($('geometry').checked)params.set('geometry','1');
+  if($('cropSize').value!=='48')params.set('size',$('cropSize').value);
+  if($('focusMode').value!=='elbow')params.set('focus', $('focusMode').value);
+  if($('focusMode').value==='custom'&&focus)params.set('crop',focus.map(n=>Math.round(n)).join(','));
+  history.replaceState(null,'','#'+params.toString());
+}
+function refresh(write=true){
+  $('view').value=view||'';
+  const i=ids.indexOf(view);$('prev').disabled=i<=0;$('next').disabled=i<0||i>=ids.length-1;
+  for(const b of $('angles').children)b.setAttribute('aria-pressed',String(b.dataset.angle===angle));
+  $('stress').hidden=view!=='ninja22_072';$('legend').hidden=!$('geometry').checked;render();if(write)hash();
+}
+function select(i){if(i<0||i>=ids.length)return;view=ids[i];focus=null;refresh()}
+for(const id of ids){const opt=el('option','',id);opt.value=id;$('view').append(opt)}
+for(const a of angles){const b=el('button','',a+'°');b.dataset.angle=a;b.addEventListener('click',()=>{angle=a;refresh()});$('angles').append(b)}
+$('view').addEventListener('change',()=>select(ids.indexOf($('view').value)));
+$('prev').addEventListener('click',()=>select(ids.indexOf(view)-1));
+$('next').addEventListener('click',()=>select(ids.indexOf(view)+1));
+for(const id of ['geometry','focusMode','cropSize'])$(id).addEventListener('change',()=>{if(id==='focusMode'&&!focus&&$('focusMode').value==='custom')focus=center();refresh()});
+function readHash(){
+  const p=new URLSearchParams(location.hash.slice(1));
+  view=ids.includes(p.get('view'))?p.get('view'):ids[0];
+  angle=angles.includes(p.get('angle'))?p.get('angle'):'90';
+  $('cropSize').value=['24','48','96'].includes(p.get('size'))?p.get('size'):'48';
+  $('geometry').checked=p.get('geometry')==='1';$('focusMode').value=['elbow','shoulder','body','custom'].includes(p.get('focus'))?p.get('focus'):'elbow';
+  const c=(p.get('crop')||'').split(',').map(Number);
+  focus=c.length===2&&c.every(n=>Number.isFinite(n)&&n>=0&&n<=191)?c:null;
+  refresh(false);
+}
+window.addEventListener('hashchange',readHash);
+document.addEventListener('keydown',e=>{
+  if(['INPUT','SELECT','BUTTON','TEXTAREA'].includes(document.activeElement?.tagName))return;
+  if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();select(ids.indexOf(view)+(e.key==='ArrowRight'?1:-1))}
+});
+readHash();
+</script>
+</body>
+</html>

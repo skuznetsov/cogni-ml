@@ -303,6 +303,99 @@ contains all six variants. Check `score.json`, `assessment.json`,
 Re-evaluate after changes to crops, visual labels, weights, activation
 layout, geometry, warp, native projection or scoring thresholds.
 
+### Sleeve bend depth
+
+This offline ablation separates the location of a deformation inside a
+frozen VAE from the choice of joint and the geometric warp. It uses 19
+clear 192 × 192 views where the previous feature-cut probe tracked the
+same labelled arm for both codecs, plus one **separate** cropped stress
+case (`ninja22_072`). These are correlated development views from two
+videos of a rigid toy. They contain no ground truth for new cloth folds.
+The angles are additional in-plane forearm rotations about the marked
+elbow, not absolute anatomical angles. No denoiser or training is involved.
+
+[Registration and verification](../scripts/qwen_image21_scene_bend_depth.py)
+use the same annotated landmarks and union of both foreground estimates
+for every depth. An inverse field rotates the hand, eases the transition
+at the elbow, protects two anchor disks and borrows nearby background
+vectors where the sleeve used to be. Every grid samples that rule at its
+own cell centers. The 192-grid map picks up the palm within 0.25 px except
+for 072 at 120°, where the target falls inside the protected shoulder disk.
+The [native probe](../examples/qwen_image21_scene_bend_depth.cr) applies
+one bilinear resampling across all channels and resumes the frozen decoder.
+
+| Tap | Qwen Image 2.1 | Ideogram 4.6 Dev |
+| --- | --- | --- |
+| Input to post-quant convolution | 12² × 64 after latent preparation | 24² × 32 after unpacking 12² × 128 |
+| Intermediate | 48² × 1152 after up block 1 | 48² × 512 after level 3 upsampling |
+| Final | 192² × 144 after SiLU | 192² × 128 after SiLU |
+
+The final tap has only the 3 × 3 projection left. All images at zero
+rotation must match direct decode as PNG bytes. Direct decode must match
+the earlier control in decoded channels. The scoring pass regenerates and
+compares every map and mask. At the final tap it also rejects changes
+outside the warp plus a one-pixel halo. A **tracked** palm passes the
+11 × 11 gradient test above. **Fixed** means both disks (7 px shoulder,
+12 px torso) are byte-identical to rest, including Qwen alpha. It does
+not establish rigidity of the entire figure. A one-level intensity change
+can fail this check without measurable geometric motion.
+
+| Codec and tap | Palm tracked at 45° / 90° / 120° (each of 19) | Fixed / 57 | Both / 57 | Median elbow RGB MAE vs geometry (0–255) |
+| --- | --- | ---: | ---: | ---: |
+| Qwen input | 0 / 0 / 0 | 0 | 0 | 23.86 |
+| Qwen middle | 12 / 5 / 3 | 8 | 5 | 6.60 |
+| Qwen final | 19 / 19 / 18 | 57 | 56 | 2.28 |
+| Ideogram input | 4 / 3 / 1 | 0 | 0 | 12.00 |
+| Ideogram middle | 10 / 8 / 3 | 0 | 0 | 7.78 |
+| Ideogram final | 19 / 19 / 19 | 57 | 57 | 2.42 |
+
+The old hand can leave a visible trace, and displaced background samples
+can cut a notch into the elbow. Some intermediate taps produce streaks.
+Qwen input warps produced alpha below 128 on 29/57 views and poses.
+Worst absolute channel drift on either disk at the middle tap was 7 for
+Qwen and 5 for Ideogram. At 120° on `ninja21_048`, Qwen final missed the
+palm margin (0.669 moved vs 0.609 stationary). Ideogram final passed that
+margin but the elbow texture correlation was −0.009. Both final taps kept
+the pins on 072, where only the 45° and 90° palm tests passed.
+
+**Folds.** The RGB geometry control applies the field to direct decode for
+comparison only. The [diagnostics](../scripts/qwen_image21_scene_bend_folds.py)
+compare the transported foreground within 17 px of the elbow. Dark-line
+proposals require two brighter flanks, tangential continuity and a gain
+over nearby lines in the control. Neither strict nor faint settings
+found a new line in the final tap. Both also missed existing low-contrast
+structure on the primary controls, so a negative count alone is weak.
+The single strict proposal (Qwen input, `ninja21_050`, 90°) coincided with
+a corrupted hand. A faint Ideogram middle proposal on the same view at
+45° is too small to establish a new fold.
+
+A second diagnostic compares band-pass luminance (Gaussian σ 0.65 minus
+1.35 px) on a three-pixel inset with displacement ≥ 2 px. It requires
+at least 24 samples and control standard deviation ≥ 0.4 on the 0–255
+scale. Median correlations with geometry on the same usable poses were
+0.003 / 0.124 / 0.868 for Qwen (45/57) and 0.004 / 0.104 / 0.857 for
+Ideogram (41/57) in input / middle / final order. Visual comparison
+of the synchronized crops supports transport and smoothing of existing
+detail. It does not demonstrate generation of physically plausible folds.
+Keep Studio unchanged. For a stronger test use real articulated cloth at
+matched poses, ideally with a known pattern and controlled lighting.
+
+Use the registered VIDEO archive and the unclicked CONNECTIVITY output
+from the preceding section, a fresh OUT and the same native environment.
+Two runs matched on 520 native PNGs including 120 zero-rotation controls,
+160 geometry controls, 320 maps, 20 masks, JSON reports and the gallery.
+Recheck after changes to the inputs, registration, warp, decoder taps,
+weights, rendering settings or metrics.
+
+```sh
+PYTHONPATH=scripts python3 -m unittest discover -s spec -p 'qwen_image21_scene_bend*_spec.py'
+PYTHON=python3 bash benchmarks/image_studio/scene_bend_depth.sh "$VIDEO" "$CONNECTIVITY" "$OUT"
+```
+
+Open `comparison.html` and select an angle and view. Click a detail to
+center all crops at that position. See `score.json` for counts and
+`assessment.json` for per-pose diagnostics and candidate locations.
+
 ### Transfer and occlusion results
 
 The control uses the old rectangular context on the **same** plate and
