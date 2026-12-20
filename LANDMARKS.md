@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Cross-clip object memory, 2026-12-20]
+
+[Two-way video experiment](docs/latent_video_memory.md) on 150 registered
+crops, four independent fits, 13 queries. Isolated retraining matched
+parameters and all 60 two-input prediction arrays replayed byte for byte.
+Both networks ghosted the occluder and missed the rear sword geometry.
+They retained the Drug Facts heading on 2/6 Qwen and 3/6 Ideogram views.
+Selecting a past panel by latent readability preserved 6/6 for both and
+36/51 and 38/51 recognized smaller word/crop pairs. Registration and view
+cues were supplied. Same objects only, no recovered depth. Test projected
+landmarks and visibility before attempting novel-view texture synthesis.
+
 ### [Layer visibility and exposed pendant holes, 2026-12-20]
 
 [Explicit backing and rim supervision](docs/latent_aperture.md) reduced
