@@ -58,6 +58,9 @@ METHODS = (
     "chfull",
     "feature8",
     "feature32",
+    "rgb48",
+    "hybrid40",
+    "hybrid48",
 )
 EPS = 1e-8
 REL_PHASE_FLOOR = 0.001

@@ -28,6 +28,9 @@ SUPPORT_ONLY = (
     "chfull",
     "feature8",
     "feature32",
+    "rgb48",
+    "hybrid40",
+    "hybrid48",
 )
 METHODS = (
     "student",

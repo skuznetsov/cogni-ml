@@ -24,6 +24,7 @@ except ModuleNotFoundError:
 ARMS = ("student", "multi", "regional", "refined", "b", "gated")
 SUPPORTED = (
     *ARMS,
+    "raw",
     "continued",
     "spectral",
     "guided",
@@ -42,6 +43,9 @@ SUPPORTED = (
     "chfull",
     "feature8",
     "feature32",
+    "rgb48",
+    "hybrid40",
+    "hybrid48",
 )
 STRIDES = {"qwen": 16, "ideogram": 8}
 SWEEP = {f"p{i:02d}{axis}" for i in range(1, 16) for axis in ("x", "y")}

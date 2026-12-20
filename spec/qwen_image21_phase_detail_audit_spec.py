@@ -144,6 +144,9 @@ def test_opt_in_method_lists_preserve_defaults():
         "chfull",
         "feature8",
         "feature32",
+        "rgb48",
+        "hybrid40",
+        "hybrid48",
     }
     assert new <= set(METHODS) & set(SUPPORTED) & set(STUDENTS)
     assert not new.intersection(DEFAULT_METHODS)
@@ -162,6 +165,9 @@ def test_opt_in_method_lists_preserve_defaults():
         "chfull",
         "feature8",
         "feature32",
+        "rgb48",
+        "hybrid40",
+        "hybrid48",
     ],
 )
 def test_student_support_only_guards(tmp_path, method):

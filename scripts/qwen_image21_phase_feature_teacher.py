@@ -61,13 +61,15 @@ def field_loss(source, dest, weight, dx, dy):
     return (values + 0.35 * slopes) / mx.mean(w)
 
 
-def optimize(loss, source, prediction, mask):
+def optimize(loss, source, prediction, mask, *, steps=32, lr=0.12):
     """Match the RGB teacher's Adam schedule. Keep an intermediate iterate."""
+    if type(steps) is not int or steps <= 8 or not np.isfinite(lr) or lr <= 0:
+        raise ValueError("Expected a positive rate and a run beyond checkpoint 8")
     start = time.perf_counter()
     grad = mx.value_and_grad(loss)
     initial = z = mx.where(mask, prediction, source)
     first = second = 0.0
-    for i in range(1, 33):
+    for i in range(1, steps + 1):
         value, g = grad(z)
         if i == 1:
             before = float(value)
@@ -75,7 +77,7 @@ def optimize(loss, source, prediction, mask):
             at8 = value
         first = 0.9 * first + 0.1 * g
         second = 0.999 * second + 0.001 * g * g
-        rate = 0.12 * (0.05 + 0.95 * np.cos(0.5 * np.pi * (i - 1) / 32) ** 2)
+        rate = lr * (0.05 + 0.95 * np.cos(0.5 * np.pi * (i - 1) / steps) ** 2)
         delta = (first / (1 - 0.9**i)) / (mx.sqrt(second / (1 - 0.999**i)) + 1e-8)
         z = mx.where(mask, z - float(rate) * delta, source)
         mx.eval(z, first, second)
