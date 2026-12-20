@@ -38,23 +38,36 @@
           <p id="native-status" role="status">Waiting for decoder availability.</p>
         </div>
         <div class="canvas-wrap">
-          <canvas id="scene-canvas" width="512" height="512" tabindex="0" aria-label="Scene preview. Drag the sphere to move it, or use arrow keys when focused."></canvas>
+          <div class="canvas-frame">
+            <canvas id="scene-canvas" width="512" height="512" tabindex="0" aria-label="Scene preview. Select and drag an object, or use arrow keys when focused."></canvas>
+            <div id="selection-marker" aria-hidden="true"></div>
+          </div>
         </div>
-        <div class="stage-foot"><span><b aria-hidden="true">✥</b> Drag the sphere to move it</span><span id="latency" role="status">Loading preview…</span></div>
+        <div class="stage-foot"><span><b aria-hidden="true">✥</b> Select and drag an object</span><span id="latency" role="status">Loading preview…</span></div>
       </div>
       <p class="note">Geometry updates as you edit. Bookmark the URL to save this pose. Undo history lasts until reload.</p>
     </section>
     <aside class="panel" aria-label="Scene controls">
       <div class="panel-head"><div><p class="eyebrow">SCENE SETTINGS</p><h2>Object &amp; light</h2></div><button id="reset" type="button">Reset</button></div>
       <section class="group">
-        <h3>Sphere position</h3>
-        <p>Move on the ground plane, then adjust the height.</p>
+        <div class="version-row"><label for="scene-version">Scene format</label><select id="scene-version"><option value="v2">Three objects</option><option value="v1">Classic sphere</option></select></div>
+        <h3>Objects</h3>
+        <p>Select a surface on the canvas or choose an object here, including hidden objects.</p>
+        <div class="object-list" role="group" aria-label="Select object">
+          <button type="button" data-object="jade"><i></i>Jade</button>
+          <button type="button" data-object="amber"><i></i>Amber</button>
+          <button type="button" data-object="violet"><i></i>Violet</button>
+        </div>
+        <h3>Object position</h3>
+        <p>Raise Z to bring the object closer to you. Rotation is clockwise.</p>
         <div class="range-row"><label for="x">Horizontal X</label><output id="x-value" for="x"></output></div>
-        <input id="x" type="range" min="18" max="174" step="1">
+        <input id="x" type="range" min="24" max="168" step="1">
         <div class="range-row"><label for="y">Vertical Y</label><output id="y-value" for="y"></output></div>
-        <input id="y" type="range" min="18" max="174" step="1">
-        <div class="range-row"><label for="z">Height Z</label><output id="z-value" for="z"></output></div>
+        <input id="y" type="range" min="24" max="168" step="1">
+        <div class="range-row"><label for="z">Depth Z</label><output id="z-value" for="z"></output></div>
         <input id="z" type="range" min="40" max="105" step="1">
+        <div class="range-row"><label for="angle">Rotation</label><output id="angle-value" for="angle"></output></div>
+        <input id="angle" type="range" min="-180" max="180" step="1">
       </section>
       <section class="group">
         <h3>Light direction</h3>
@@ -65,9 +78,11 @@
         <input id="elevation" type="range" min="30" max="80" step="1">
       </section>
       <section class="group">
-        <h3>Surface crossings</h3>
-        <p>Try positions near the raised slab to see the shadow cross its edges.</p>
+        <h3>Scene presets</h3>
+        <p>Explore overlapping surfaces, cast shadows and slab crossings.</p>
         <div class="presets">
+          <button type="button" data-preset="overlap">Overlap</button>
+          <button type="button" data-preset="cast">Cast shadow</button>
           <button type="button" data-preset="edge">Split shadow</button>
           <button type="button" data-preset="across">On slab</button>
           <button type="button" data-preset="table">Open table</button>

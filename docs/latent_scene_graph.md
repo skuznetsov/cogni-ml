@@ -7,7 +7,95 @@ while a light casts two different shadows. Height and light visibility must
 therefore survive between edits. A score on the raised surface alone misses
 the continuation of the shadow on the table.
 
-## What runs today
+## Three objects in Scene Lab
+
+Open **Three objects** at `/scene-lab`. Click the nearest visible surface or
+choose Jade, Amber or Violet in the list, even when fully hidden. Drag in XY,
+use the arrow keys (Shift for five units), rotate clockwise in the image plane
+and raise Depth Z toward the orthographic camera. A dashed selection outline
+is separate from the canvas, downloads and native inspection. Try these cases.
+
+* **Cast shadow** puts Jade above Amber along the direction of the light.
+  Move Jade down to Y = 142 while Amber stays at (99, 88, 40). Look for
+  light returning to Amber and a new shadow lower on the slab.
+* **Overlap** hides Amber. Select Amber in the list and change Z from 50
+  to 105. Jade and Amber now exchange depth order at fixed centers.
+  Undo and Redo restore absolute object poses and light direction.
+
+A drag or slider gesture creates one entry, Escape cancels a drag, and an
+edit after Undo discards the redo branch. The URL saves X, Y, Z and rotation
+in Jade/Amber/Violet order followed by azimuth and elevation in `#v2/...`.
+Selection and up to 100 edits stay in the tab. Reload starts a new history.
+Classic poses retain `#v1`. A classic server without the capability header
+continues to serve the single sphere.
+
+The [scene graph](../src/ml/models/qwen_image21/studio/scene_objects.cr)
+stores three marked ellipsoids with fixed shapes and materials. For each ray
+the nearest surface owns the sample, with ties broken in object-list order.
+Thirteen rays test visibility of the light from the table, slab and movable
+surfaces. The scene permits intersections, has no collision solver and does
+not model indirect light. Every edit recomputes visibility. These are known
+objects, with no imported photos or inferred hidden surfaces. The
+[video results](latent_video_memory.md) motivated keeping an occluded object
+independent of its current appearance. No video-trained weights run here.
+
+The 512² procedural preview is independent of the VAE. For each native
+export an adapter receives a 96² field of visible diffuse object RGB,
+specular strength, direct light visibility and normalized surface height.
+This bypasses the preview image and requires no denoise. A 128-wide residual
+projection outputs the same 12² latent layouts as classic mode. The API
+accepts one to three unique IDs, with XY in 24–168, Z in 40–105 and rotation
+in −180° to 180°. The UI and evaluation use all three. Each model uses
+`scene_objects_<codec>.bin` with header `SCNOBJ02`. Classic `SCNADP01`
+weights cannot substitute for them. Missing projections leave geometry usable.
+
+### Measured on the M2 Max, 2026-12-20
+
+The [generator](../examples/qwen_image21_scene_objects_dataset.cr) produced
+512 training and 32 validation poses with fixed materials and camera, seed
+1247206. Every fourth sample puts Amber near Jade. Adam trained for 225
+epochs, batch 16, seed 42. The minimum validation latent MSE selected epochs
+176 and 219 respectively. Ten separate, correlated intervention poses were
+held out. Each control encodes and decodes the geometric image through the
+same native VAE. The [scorer](../scripts/qwen_image21_scene_objects_score.py)
+measures projected decodes in RGB byte units. Stale means retaining the
+previous projection when the target pose changes.
+
+| Measured effect | Qwen Image 2.1 | Ideogram 4.6 Dev |
+| --- | ---: | ---: |
+| Amber pixels brighter after moving Jade | 592/594 | 593/594 |
+| Mean RGB increase on Amber, projection / control | 54.8 / 48.9 | 40.7 / 49.2 |
+| Slab pixels brighter at old shadow, darker at new | 108/108, 720/720 | 108/108, 720/720 |
+| Rotated shadow change, weighted sign agreement | 99.1% | 99.1% |
+| Rotation silhouette MAE, new / stale | 22.6 / 67.0 | 16.6 / 75.5 |
+| Depth swap MAE at coincident centers, new / stale | 23.4 / 105.7 | 16.7 / 120.8 |
+| Depth swap MAE at offset centers, new / stale | 26.3 / 94.8 | 28.2 / 116.4 |
+| Split shadow soft IoU on slab / table | .630 / .502 | .654 / .676 |
+| Unmoved Violet drift after moving Jade, MAE | 4.65 | 3.20 |
+| Median projection / inspection including model load | 29.8 ms / 1.34 s | 30.9 ms / 0.47 s |
+
+For the motion test, geometric attenuation changes by at least 160/255
+and the footprint loses a one-pixel border. For rotation, weight the sign
+by absolute attenuation change across slab interiors. The depth masks
+contain 640 and 294 pixels switching owner after one-pixel erosion. A
+deliberately stale move failed the test for both codecs. Split shadow IoU
+includes stray darkening relative to a matched control with movable shadows
+disabled. VAE round trips alone reach .935/.920 and .926/.915 respectively.
+Qwen has visibly broken edges and texture drift. Both projections lose
+small highlights. A correct direction does not imply correct appearance.
+
+All 20 exports replayed byte for byte in reverse request order. Maximum
+absolute Crystal versus MLX error was 2.75e-6 / 6.44e-6 or less. All 20
+inspection PNGs matched an independent native decode of the downloaded
+tensors byte for byte. The [Chromium check](../benchmarks/image_studio/scene_lab_objects.cjs)
+compared the canvas and both raw latent exports across drag, rotation,
+depth Undo/Redo and reload. It also compared native PNG bytes across depth
+Undo/Redo. Two warmed 24-edit runs took 25 ms median and 26.0–26.7 ms p95 to
+the first animation frame after writing the preview. This excludes physical
+scanout. Refresh measurements when the browser, hardware, fixtures, feature
+schema, weights, camera, or codec changes.
+
+## Classic sphere
 
 The [scene](../src/ml/models/qwen_image21/studio/scene_graph.cr) has one
 movable sphere, one raised slab, a table, a directional light with finite
@@ -53,7 +141,7 @@ and scales it for display. The geometric view remains available. The browser
 keeps one image per codec for the current pose, so switching back to an
 already decoded view requires no further request. Editing position or light,
 Undo and Redo release both images and return to geometry. Late results from
-another view or pose cannot replace the canvas. Undo restores the five pose
+another view or pose cannot replace the canvas. Undo restores the saved pose
 values and recomputes the preview, with no reverse warp.
 
 A configured projection enables raw export. Inspection additionally requires
@@ -178,6 +266,43 @@ for m in qwen ideogram; do
   python3 scripts/qwen_image21_scene_verify.py "$d" "$m" --port 18974
   "$LAB/codec" decode "$m" "$model" 192 "$d/png/$m" "$d/z/$m"/test*.f32 "$d/native/$m"/*_pred.f32
   python3 scripts/qwen_image21_scene_score.py "$d" "$m" > "$LAB/score-$m.json"
+done
+```
+
+### Reproduce the three-object run
+
+Use the same builds, model variables and Metal settings as above. Run
+this training block before launching Studio so it loads both adapter sets.
+The training and probe roots must be new directories.
+
+```sh
+crystal build --release examples/qwen_image21_scene_objects_dataset.cr -o "$LAB/objects"
+d="$LAB/objects-data"
+p="$LAB/objects-probes"
+"$LAB/objects" "$d"
+"$LAB/objects" "$p" --probes
+for m in qwen ideogram; do
+  model="$QWEN"
+  if [ "$m" = ideogram ]; then model="$IDEOGRAM"; fi
+  "$LAB/codec" encode "$m" "$model" 192 "$d/z/$m" "$d"/frames/*.png
+  python3 scripts/qwen_image21_scene_adapter.py train --root "$d" --codec "$m" --output "$LAB/models" --epochs 225 --batch 16
+  python3 scripts/qwen_image21_scene_adapter.py predict --root "$p" --codec "$m" --weights "$LAB/models" --output "$p/mlx/$m"
+  "$LAB/codec" encode "$m" "$model" 192 "$p/z/$m" "$p"/frames/*.png
+  "$LAB/codec" decode "$m" "$model" 192 "$p/round/$m" "$p/z/$m"/*.f32
+done
+```
+
+With Studio running on port 18974, generate the gallery and compare PNGs.
+
+```sh
+p="$LAB/objects-probes"
+node benchmarks/image_studio/scene_lab_objects.cjs http://127.0.0.1:18974 "$LAB/browser" --decode
+python3 scripts/qwen_image21_scene_objects_score.py "$p" --port 18974
+for m in qwen ideogram; do
+  model="$QWEN"
+  if [ "$m" = ideogram ]; then model="$IDEOGRAM"; fi
+  "$LAB/codec" decode "$m" "$model" 192 "$p/direct/$m" "$p/native/$m"/*.f32
+  diff -rq "$p/direct/$m" "$p/pred/$m"
 done
 ```
 

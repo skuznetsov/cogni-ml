@@ -38,7 +38,7 @@ async function main() {
         return decode.call(this, source, ...args);
       };
     });
-    await page.goto(new URL('/scene-lab', url).href);
+    await page.goto(new URL('/scene-lab#v1/52/88/78/12/45', url).href);
     await ready();
     const initial = await frame();
     for (const codec of ['qwen', 'ideogram']) {

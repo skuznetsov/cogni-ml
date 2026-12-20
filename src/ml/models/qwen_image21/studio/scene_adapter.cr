@@ -9,24 +9,26 @@ module ML::QwenImage21::Studio
     @bo : Array(Float32)
     @baseline : Array(Float32)
 
-    HIDDEN        = 64
+    HIDDEN        =  64
+    OBJECT_HIDDEN = 128
     FEATURE_COUNT = 96 * 96 * 6
 
-    def self.load(directory : String, codec : String) : self
+    def self.load(directory : String, codec : String, *, objects = false) : self
       id = case codec
            when "qwen"     then 0_u32
            when "ideogram" then 1_u32
            else                 raise ArgumentError.new("Unknown scene codec")
            end
       channels = id == 0 ? 64 : 128
-      counts = [HIDDEN * 384, HIDDEN, HIDDEN * 3 * 3 * HIDDEN, HIDDEN,
-                channels * HIDDEN, channels, 12 * 12 * channels]
-      path = File.join(directory, "scene_adapter_#{codec}.bin")
+      width = objects ? OBJECT_HIDDEN : HIDDEN
+      counts = [width * 384, width, width * 3 * 3 * width, width,
+                channels * width, channels, 12 * 12 * channels]
+      path = File.join(directory, objects ? "scene_objects_#{codec}.bin" : "scene_adapter_#{codec}.bin")
       raise ArgumentError.new("Invalid scene weight size") unless File.size(path) == 12 + counts.sum * 4
       File.open(path, "rb") do |io|
         magic = Bytes.new(8)
         io.read_fully(magic)
-        raise ArgumentError.new("Invalid scene weight header") unless String.new(magic) == "SCNADP01"
+        raise ArgumentError.new("Invalid scene weight header") unless String.new(magic) == (objects ? "SCNOBJ02" : "SCNADP01")
         raise ArgumentError.new("Invalid scene codec") unless io.read_bytes(UInt32, IO::ByteFormat::LittleEndian) == id
         arrays = counts.map do |count|
           Array(Float32).new(count) do
@@ -60,11 +62,12 @@ module ML::QwenImage21::Studio
 
     def predict(features : Array(Float32)) : Array(Float32)
       raise ArgumentError.new("Invalid scene features") unless features.size == FEATURE_COUNT && features.all?(&.finite?)
-      h = Array(Float32).new(12 * 12 * HIDDEN, 0_f32)
+      width = @b1.size
+      h = Array(Float32).new(12 * 12 * width, 0_f32)
       12.times do |y|
         12.times do |x|
-          pos = (y * 12 + x) * HIDDEN
-          HIDDEN.times do |out_idx|
+          pos = (y * 12 + x) * width
+          width.times do |out_idx|
             sum = @b1[out_idx]
             8.times do |dy|
               8.times do |dx|
@@ -81,8 +84,8 @@ module ML::QwenImage21::Studio
       result = Array(Float32).new(12 * 12 * @channels, 0_f32)
       12.times do |y|
         12.times do |x|
-          pos = (y * 12 + x) * HIDDEN
-          hidden = Array(Float32).new(HIDDEN) do |out_idx|
+          pos = (y * 12 + x) * width
+          hidden = Array(Float32).new(width) do |out_idx|
             sum = @b3[out_idx]
             3.times do |dy|
               sy = y + dy - 1
@@ -90,16 +93,16 @@ module ML::QwenImage21::Studio
               3.times do |dx|
                 sx = x + dx - 1
                 next unless 0 <= sx < 12
-                src = (sy * 12 + sx) * HIDDEN
-                weight = ((out_idx * 3 + dy) * 3 + dx) * HIDDEN
-                HIDDEN.times { |c| sum += activated[src + c] * @w3[weight + c] }
+                src = (sy * 12 + sx) * width
+                weight = ((out_idx * 3 + dy) * 3 + dx) * width
+                width.times { |c| sum += activated[src + c] * @w3[weight + c] }
               end
             end
             silu(h[pos + out_idx] + sum)
           end
           @channels.times do |out_idx|
             sum = @bo[out_idx]
-            HIDDEN.times { |c| sum += hidden[c] * @wo[out_idx * HIDDEN + c] }
+            width.times { |c| sum += hidden[c] * @wo[out_idx * width + c] }
             i = (y * 12 + x) * @channels + out_idx
             result[i] = sum + @baseline[i]
           end

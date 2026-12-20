@@ -11,6 +11,24 @@ import numpy as np
 CHANNELS = {"qwen": 64, "ideogram": 128}
 HIDDEN = 64
 MAGIC = b"SCNADP01"
+OBJECT_HIDDEN = 128
+OBJECT_MAGIC = b"SCNOBJ02"
+
+
+def object_schema(root):
+    marker = root / "schema"
+    if not marker.exists():
+        return False  # Original sphere datasets predate schema markers.
+    if marker.read_text().strip() != "objects-v2":
+        raise ValueError("Unknown scene feature schema")
+    return True
+
+
+def adapter_path(directory, codec, objects):
+    if codec not in CHANNELS:
+        raise ValueError("Unknown codec")
+    prefix = "scene_objects" if objects else "scene_adapter"
+    return Path(directory) / f"{prefix}_{codec}.bin"
 
 
 def read_tensor(path, shape):
@@ -64,34 +82,32 @@ def forward(x, weights, baseline):
     return h @ wo.T + bo + baseline
 
 
-def shapes(codec):
+def shapes(codec, *, objects=False):
     c = CHANNELS[codec]
-    return [(HIDDEN, 384), (HIDDEN,), (HIDDEN, 3, 3, HIDDEN), (HIDDEN,),
-            (c, HIDDEN), (c,), (12, 12, c)]
+    h = OBJECT_HIDDEN if objects else HIDDEN
+    return [(h, 384), (h,), (h, 3, 3, h), (h,), (c, h), (c,), (12, 12, c)]
 
 
-def export(directory, codec, weights, baseline):
+def export(directory, codec, weights, baseline, *, objects=False):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     arrays = [np.asarray(a, dtype="<f4") for a in [*weights, baseline]]
-    if [a.shape for a in arrays] != shapes(codec) or not all(np.isfinite(a).all() for a in arrays):
+    if [a.shape for a in arrays] != shapes(codec, objects=objects) or not all(np.isfinite(a).all() for a in arrays):
         raise ValueError("Invalid weights")
-    with (directory / f"scene_adapter_{codec}.bin").open("wb") as f:
-        f.write(MAGIC)
+    with adapter_path(directory, codec, objects).open("wb") as f:
+        f.write(OBJECT_MAGIC if objects else MAGIC)
         f.write(struct.pack("<I", list(CHANNELS).index(codec)))
         for a in arrays:
             f.write(a.tobytes(order="C"))
 
 
-def load(directory, codec):
+def load(directory, codec, *, objects=False):
     import mlx.core as mx
-    if codec not in CHANNELS:
-        raise ValueError("Unknown codec")
-    data = (Path(directory) / f"scene_adapter_{codec}.bin").read_bytes()
-    layout = shapes(codec)
+    data = adapter_path(directory, codec, objects).read_bytes()
+    layout = shapes(codec, objects=objects)
     if len(data) != 12 + 4 * sum(int(np.prod(s)) for s in layout):
         raise ValueError("Invalid weight size")
-    if data[:8] != MAGIC or struct.unpack_from("<I", data, 8)[0] != list(CHANNELS).index(codec):
+    if data[:8] != (OBJECT_MAGIC if objects else MAGIC) or struct.unpack_from("<I", data, 8)[0] != list(CHANNELS).index(codec):
         raise ValueError("Invalid weight header")
     arrays, offset = [], 12
     for shape in layout:
@@ -120,10 +136,12 @@ def train(args):
     vy = mx.array(targets(root, val_keys, args.codec))
     baseline = mx.mean(y, axis=0)
     c = CHANNELS[args.codec]
+    objects = object_schema(root)
+    h = OBJECT_HIDDEN if objects else HIDDEN
     weights = [
-        mx.random.normal((HIDDEN, 384)) * (384 ** -0.5), mx.zeros((HIDDEN,)),
-        mx.random.normal((HIDDEN, 3, 3, HIDDEN)) * ((9 * HIDDEN) ** -0.5), mx.zeros((HIDDEN,)),
-        mx.random.normal((c, HIDDEN)) * 0.01, mx.zeros((c,)),
+        mx.random.normal((h, 384)) * (384 ** -0.5), mx.zeros((h,)),
+        mx.random.normal((h, 3, 3, h)) * ((9 * h) ** -0.5), mx.zeros((h,)),
+        mx.random.normal((c, h)) * 0.01, mx.zeros((c,)),
     ]
     def loss(w, a, b):
         return mx.mean(mx.square(forward(a, w, baseline) - b))
@@ -144,14 +162,14 @@ def train(args):
         print(f"epoch={epoch + 1} val_mse={score:.8g}", flush=True)
         if score < best:
             best = score
-            export(args.output, args.codec, weights, baseline)
+            export(args.output, args.codec, weights, baseline, objects=objects)
 
 
 def predict(args):
     import mlx.core as mx
     root = Path(args.root)
     keys = rows_for(root, args.split)
-    weights, baseline = load(args.weights, args.codec)
+    weights, baseline = load(args.weights, args.codec, objects=object_schema(root))
     out = Path(args.output)
     out.mkdir(parents=True, exist_ok=True)
     for key in keys:

@@ -27,7 +27,7 @@ async function main() {
     });
     await page.goto(url);
     assert.equal(await page.locator('a[href="/scene-lab"]').count(), 1);
-    await page.goto(new URL('/scene-lab', url).href);
+    await page.goto(new URL('/scene-lab#v1/52/88/78/12/45', url).href);
     const ready = () => page.waitForFunction(() => document.querySelector('#latency').textContent.startsWith('Rendered'));
     const frame = async () => {
       await ready();

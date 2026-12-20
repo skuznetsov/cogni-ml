@@ -18,6 +18,67 @@
     return Object.fromEntries(keys.map((k, i) => [k, values[i]]));
   }
 
+  const ids = ["jade", "amber", "violet"];
+  const radii = {jade: [22, 14, 10], amber: [20, 12, 9], violet: [17, 15, 8]};
+  const multiDefaults = {
+    objects: [
+      {id: "jade", x: 52, y: 88, z: 78, angle: 0},
+      {id: "amber", x: 119, y: 96, z: 48, angle: 30},
+      {id: "violet", x: 101, y: 48, z: 70, angle: -35}
+    ],
+    azimuth: 12,
+    elevation: 45
+  };
+  const clone = (value) => structuredClone(value);
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const multiBounds = {
+    x: [24, 168],
+    y: [24, 168],
+    z: [40, 105],
+    angle: [-180, 180],
+    azimuth: [-180, 180],
+    elevation: [30, 80]
+  };
+  const bounded = (key, n) => Math.max(multiBounds[key][0], Math.min(multiBounds[key][1], Math.round(n)));
+  function multiHash(scene) {
+    return (
+      "#v2/" + [...scene.objects.flatMap((o) => [o.x, o.y, o.z, o.angle]), scene.azimuth, scene.elevation].join("/")
+    );
+  }
+  function readMulti(hash) {
+    if (!/^#v2\/(?:-?\d{1,3}\/){13}-?\d{1,3}$/.test(hash)) return null;
+    const v = hash.split("/").slice(1).map(Number);
+    const objects = ids.map((id, i) => ({id, x: v[i * 4], y: v[i * 4 + 1], z: v[i * 4 + 2], angle: v[i * 4 + 3]}));
+    if (
+      !objects.every((o) => ["x", "y", "z", "angle"].every((k) => bounded(k, o[k]) === o[k])) ||
+      bounded("azimuth", v[12]) !== v[12] ||
+      bounded("elevation", v[13]) !== v[13]
+    )
+      return null;
+    return {objects, azimuth: v[12], elevation: v[13]};
+  }
+  function hitObject(scene, x, y) {
+    if (!scene.objects) return Math.hypot(x - scene.x, y - scene.y) <= 20 ? "jade" : null;
+    let winner = null,
+      depth = -Infinity;
+    for (const o of scene.objects) {
+      const [rx, ry, rz] = radii[o.id],
+        a = (o.angle * Math.PI) / 180;
+      const dx = x - o.x,
+        dy = y - o.y,
+        u = dx * Math.cos(a) + dy * Math.sin(a),
+        v = dy * Math.cos(a) - dx * Math.sin(a);
+      const q = 1 - (u / rx) ** 2 - (v / ry) ** 2;
+      if (q < 0) continue;
+      const z = o.z + rz * Math.sqrt(q);
+      if (z > depth) {
+        depth = z;
+        winner = o.id;
+      }
+    }
+    return winner;
+  }
+
   // Every selection or edit invalidates outstanding decode results, including
   // image decoding that finishes after the network request.
   function createDecodeGuard() {
@@ -56,14 +117,14 @@
       }
     }
     return {update(scene, owner = null) {
-      latest = {...scene};
+      latest = clone(scene);
       gesture = owner;
       revision++;
       enqueue();
     }};
   }
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = {defaults, bounds, clamp, equal, createPreviewQueue, createDecodeGuard, poseHash, readPose};
+    module.exports = {defaults, bounds, clamp, equal, createPreviewQueue, createDecodeGuard, poseHash, readPose, multiDefaults, multiHash, readMulti, hitObject, bounded};
   }
   if (typeof document === "undefined") return;
 
@@ -71,7 +132,9 @@
   const canvas = el("scene-canvas"), ctx = canvas.getContext("2d");
   const undo = el("undo"), redo = el("redo"), reset = el("reset");
   const history = [], future = [];
-  let scene = readPose(location.hash), drag = null, rangeStart = null, available = new Set(), exporting = false;
+  const initialMulti = readMulti(location.hash);
+  let scene = initialMulti || (location.hash.startsWith("#v1/") ? readPose(location.hash) : clone(multiDefaults));
+  let active = "jade", drag = null, rangeStart = null, available = new Set(), exporting = false;
   let decoders = new Set(), geometryFrame = null, nativeVisible = false, decoding = false;
   const decodeGuard = createDecodeGuard();
   // At most one 192-square bitmap per codec, valid only until the next edit.
@@ -89,15 +152,17 @@
   function stageGeometry() {
     if (nativeVisible && geometryFrame) ctx.putImageData(geometryFrame, 0, 0);
     nativeVisible = false;
+    marker();
     el("latency").hidden = false;
     el("stage-mode").textContent = "Procedural preview";
     el("stage-resolution").textContent = "512 × 512";
-    canvas.setAttribute("aria-label", "Scene preview. Drag the sphere to move it, or use arrow keys when focused.");
+    canvas.setAttribute("aria-label", "Scene preview. Select and drag an object, or use arrow keys when focused.");
   }
   function showDecode(codec, bitmap, detail) {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
     nativeVisible = true;
+    el("selection-marker").hidden = true;
     el("latency").hidden = true;
     el("stage-mode").textContent = codecNames[codec] + " latent decode";
     el("stage-resolution").textContent = "192 × 192 native";
@@ -129,7 +194,7 @@
     const codec = previewMode.value;
     if (decoding || !decoders.has(codec) || decoded.has(codec)) return;
     const ticket = decodeGuard.start();
-    const snapshot = {...scene};
+    const snapshot = clone(scene);
     decoding = true;
     updateInspection();
     el("native-status").textContent = "Decoding " + codecNames[codec] + "…";
@@ -164,14 +229,39 @@
       exportButtons[codec].disabled = exporting || !available.has(codec);
     }
   }
+  const selected = () => scene.objects ? scene.objects.find(o => o.id === active) : scene;
+  const snapshotState = () => ({scene:clone(scene),active});
+  function marker() {
+    const o = selected(), m = el("selection-marker");
+    m.style.left = (o.x / 192 * 100) + "%";
+    m.style.top = (o.y / 192 * 100) + "%";
+    const [rx, ry] = scene.objects ? radii[active] : [18, 18];
+    m.style.width = (rx * 2 / 192 * 100) + "%";
+    m.style.height = (ry * 2 / 192 * 100) + "%";
+    m.style.transform = "translate(-50%, -50%) rotate(" + (o.angle || 0) + "deg)";
+    m.hidden = nativeVisible;
+  }
   function sync() {
-    for (const key of keys) {
-      el(key).value = scene[key];
-      el(key + "-value").value = scene[key] + (key === "azimuth" || key === "elevation" ? "°" : "");
+    for (const key of ["x","y"]) {
+      el(key).min = scene.objects ? 24 : 18;
+      el(key).max = scene.objects ? 168 : 174;
     }
+    const o = selected();
+    for (const key of ["x","y","z","angle","azimuth","elevation"]) {
+      const value = key === "azimuth" || key === "elevation" ? scene[key] : o[key] || 0;
+      el(key).value = value;
+      el(key + "-value").value = value + (["angle","azimuth","elevation"].includes(key) ? "°" : "");
+    }
+    el("angle").disabled = !scene.objects;
+    el("scene-version").value = scene.objects ? "v2" : "v1";
+    document.querySelectorAll("button[data-object]").forEach(b => {
+      b.disabled = !scene.objects && b.dataset.object !== "jade";
+      b.setAttribute("aria-pressed", String(b.dataset.object === active));
+    });
+    marker();
     undo.disabled = !history.length;
     redo.disabled = !future.length;
-    reset.disabled = equal(scene, defaults);
+    reset.disabled = same(scene, scene.objects ? multiDefaults : defaults);
   }
   function changed() {
     for (const bitmap of decoded.values()) bitmap.close();
@@ -197,24 +287,25 @@
     pendingHash = null;
   }
   function savePose() {
-    pendingHash = poseHash(scene);
+    pendingHash = scene.objects ? multiHash(scene) : poseHash(scene);
     clearTimeout(saveTimer);
     saveTimer = setTimeout(flushPose, 160);
   }
   window.addEventListener("pagehide", flushPose);
   function commit(before) {
-    if (!equal(before, scene)) {
-      history.push({...before});
+    if (!same(before.scene,scene)) {
+      history.push(before);
       if (history.length > 100) history.shift();
       future.length = 0;
       savePose();
     }
     sync();
   }
-  function apply(next) {
-    const before = {...scene};
-    scene = {...next};
-    if (!equal(before, scene)) { commit(before); changed(); }
+  function apply(next, nextActive = active) {
+    const before = snapshotState();
+    if (same(scene,next)) { active = nextActive; sync(); return; }
+    scene = clone(next); active = nextActive;
+    commit(before); changed();
   }
   const queue = createPreviewQueue({
     schedule: callback => queueMicrotask(callback),
@@ -257,60 +348,145 @@
     }
   });
 
-  for (const key of keys) {
+  function setField(key, value) {
+    const next = clone(scene);
+    const o = next.objects ? next.objects.find((o) => o.id === active) : next;
+    const v = scene.objects ? bounded(key, value) : clamp(key, value);
+    if (key === "azimuth" || key === "elevation") next[key] = v;
+    else o[key] = v;
+    return next;
+  }
+  for (const key of ["x", "y", "z", "angle", "azimuth", "elevation"]) {
     const input = el(key);
     input.addEventListener("input", () => {
-      if (!rangeStart) rangeStart = {...scene};
-      const value = clamp(key, Number(input.value));
-      if (scene[key] !== value) { scene = {...scene, [key]: value}; changed(); }
+      if (!rangeStart) rangeStart = snapshotState();
+      const next = setField(key, Number(input.value));
+      if (!same(next, scene)) {
+        scene = next;
+        changed();
+      }
     });
-    const finish = () => { if (rangeStart) { commit(rangeStart); rangeStart = null; } };
-    input.addEventListener("change", finish);
-    input.addEventListener("blur", finish);
+    input.addEventListener("change", finishRange);
+    input.addEventListener("blur", finishRange);
   }
   function finishRange() {
-    if (rangeStart) { commit(rangeStart); rangeStart = null; }
+    if (rangeStart) {
+      commit(rangeStart);
+      rangeStart = null;
+    }
   }
   function moveHistory(from, to) {
     finishRange();
     if (drag || !from.length) return;
-    to.push({...scene});
-    scene = from.pop();
+    to.push(snapshotState());
+    const state = from.pop();
+    scene = state.scene;
+    active = state.active;
     savePose();
     changed();
   }
   undo.addEventListener("click", () => moveHistory(history, future));
   redo.addEventListener("click", () => moveHistory(future, history));
-  reset.addEventListener("click", () => { finishRange(); apply(defaults); });
-  const presets = {
+  reset.addEventListener("click", () => {
+    finishRange();
+    apply(scene.objects ? multiDefaults : defaults, "jade");
+  });
+  document.querySelectorAll("button[data-object]").forEach((b) =>
+    b.addEventListener("click", () => {
+      finishRange();
+      active = b.dataset.object;
+      sync();
+    })
+  );
+  el("scene-version").addEventListener("change", (event) => {
+    finishRange();
+    apply(event.target.value === "v1" ? defaults : multiDefaults, "jade");
+  });
+  const legacyPresets = {
     edge: {x: 151, y: 90, z: 80, azimuth: 180, elevation: 45},
     across: {x: 40, y: 94, z: 102, azimuth: 0, elevation: 45},
     table: {x: 45, y: 144, z: 65, azimuth: -75, elevation: 52}
   };
-  document.querySelectorAll("[data-preset]").forEach(button => {
-    button.addEventListener("click", () => { finishRange(); apply(presets[button.dataset.preset]); });
+  function preset(name) {
+    const next = clone(multiDefaults);
+    if (name === "overlap") {
+      Object.assign(next.objects[0], {x: 96, y: 96, z: 84, angle: 0});
+      Object.assign(next.objects[1], {x: 96, y: 96, z: 50, angle: 0});
+      Object.assign(next.objects[2], {x: 145, y: 45, z: 69, angle: -35});
+      next.azimuth = 0;
+      next.elevation = 55;
+    } else {
+      Object.assign(next.objects[0], {x: 48, y: 88, z: 88, angle: 0});
+      Object.assign(next.objects[1], {x: 99, y: 88, z: 40, angle: 0});
+      Object.assign(next.objects[2], {x: 145, y: 45, z: 69, angle: -35});
+      next.azimuth = 0;
+      next.elevation = 38;
+      if (name === "edge") {
+        Object.assign(next.objects[0], {x: 45, y: 95, z: 72, angle: -30});
+        next.azimuth = -25;
+        next.elevation = 56;
+      }
+    }
+    return next;
+  }
+  document.querySelectorAll("[data-preset]").forEach((button) => {
+    button.addEventListener("click", () => {
+      finishRange();
+      const name = button.dataset.preset;
+      if (scene.objects && name === "edge") apply(preset(name), "jade");
+      else if (legacyPresets[name] && scene.objects) {
+        const next = clone(scene),
+          o = next.objects.find((o) => o.id === active);
+        Object.assign(o, {
+          x: bounded("x", legacyPresets[name].x),
+          y: bounded("y", legacyPresets[name].y),
+          z: legacyPresets[name].z,
+          angle: 0
+        });
+        next.azimuth = legacyPresets[name].azimuth;
+        next.elevation = legacyPresets[name].elevation;
+        apply(next);
+      } else if (legacyPresets[name]) apply(legacyPresets[name], "jade");
+      else apply(preset(name), "jade");
+    });
   });
   function point(event) {
     const rect = canvas.getBoundingClientRect();
-    return {x: (event.clientX - rect.left) * 192 / rect.width,
-      y: (event.clientY - rect.top) * 192 / rect.height};
+    return {
+      x: ((event.clientX - rect.left) * 192) / rect.width,
+      y: ((event.clientY - rect.top) * 192) / rect.height
+    };
   }
-  canvas.addEventListener("pointerdown", event => {
+  canvas.addEventListener("pointerdown", (event) => {
     if (drag || event.button !== 0) return;
-    const p = point(event);
-    if (Math.hypot(p.x - scene.x, p.y - scene.y) > 20) return;
-    if (nativeVisible || decoding) { resetInspection(); decoderStatus(); }
+    const p = point(event),
+      hit = hitObject(scene, p.x, p.y);
+    if (!hit) return;
+    if (nativeVisible || decoding) {
+      resetInspection();
+      decoderStatus();
+    }
     finishRange();
-    drag = {id: event.pointerId, before: {...scene}, dx: p.x - scene.x, dy: p.y - scene.y};
+    active = hit;
+    sync();
+    const o = selected();
+    drag = {id: event.pointerId, before: snapshotState(), dx: p.x - o.x, dy: p.y - o.y};
     canvas.setPointerCapture(event.pointerId);
     canvas.classList.add("dragging");
     event.preventDefault();
   });
-  canvas.addEventListener("pointermove", event => {
+  canvas.addEventListener("pointermove", (event) => {
     if (!drag || event.pointerId !== drag.id) return;
-    const p = point(event);
-    const next = {...scene, x: clamp("x", p.x - drag.dx), y: clamp("y", p.y - drag.dy)};
-    if (!equal(next, scene)) { scene = next; changed(); }
+    const p = point(event),
+      next = clone(scene),
+      o = next.objects ? next.objects.find((o) => o.id === active) : next;
+    const limit = scene.objects ? bounded : clamp;
+    o.x = limit("x", p.x - drag.dx);
+    o.y = limit("y", p.y - drag.dy);
+    if (!same(next, scene)) {
+      scene = next;
+      changed();
+    }
   });
   function endDrag(event, cancel) {
     if (!drag || event.pointerId !== drag.id) return;
@@ -318,22 +494,48 @@
     drag = null;
     canvas.classList.remove("dragging");
     if (cancel) {
-      if (!equal(before, scene)) { scene = before; changed(); }
+      if (!same(before.scene, scene)) {
+        scene = before.scene;
+        active = before.active;
+        changed();
+      }
     } else commit(before);
   }
-  canvas.addEventListener("pointerup", event => endDrag(event, false));
-  canvas.addEventListener("pointercancel", event => endDrag(event, true));
-  canvas.addEventListener("lostpointercapture", event => endDrag(event, true));
-  canvas.addEventListener("keydown", event => {
-    const delta = {ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1]}[event.key];
-    if (!delta || drag) return;
+  canvas.addEventListener("pointerup", (event) => endDrag(event, false));
+  canvas.addEventListener("pointercancel", (event) => endDrag(event, true));
+  canvas.addEventListener("lostpointercapture", (event) => endDrag(event, true));
+  canvas.addEventListener("keydown", (event) => {
+    const d = {ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1]}[event.key];
+    if (!d || drag) return;
     event.preventDefault();
-    const step = event.shiftKey ? 5 : 1;
-    apply({...scene, x: clamp("x", scene.x + delta[0] * step), y: clamp("y", scene.y + delta[1] * step)});
+    finishRange();
+    const next = clone(scene),
+      o = next.objects ? next.objects.find((o) => o.id === active) : next;
+    const limit = scene.objects ? bounded : clamp,
+      step = event.shiftKey ? 5 : 1;
+    o.x = limit("x", o.x + d[0] * step);
+    o.y = limit("y", o.y + d[1] * step);
+    apply(next);
   });
-  document.addEventListener("keydown", event => {
-    if (!(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== "z") return;
-    if (drag) return;
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && drag) {
+      const id = drag.id;
+      endDrag({pointerId: id}, true);
+      if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+      return;
+    }
+    if (event.key === "Escape" && rangeStart) {
+      const before = rangeStart;
+      rangeStart = null;
+      if (!same(before.scene, scene)) {
+        scene = before.scene;
+        active = before.active;
+        changed();
+      }
+      event.preventDefault();
+      return;
+    }
+    if (!(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== "z" || drag) return;
     event.preventDefault();
     if (event.shiftKey) moveHistory(future, history);
     else moveHistory(history, future);
@@ -341,7 +543,7 @@
   for (const [codec, button] of Object.entries(exportButtons)) {
     button.addEventListener("click", async () => {
       if (exporting || !available.has(codec)) return;
-      const snapshot = {...scene};
+      const snapshot = clone(scene);
       exporting = true;
       updateExport();
       el("export-status").textContent = "Preparing " + codec + " export…";
@@ -355,7 +557,10 @@
         const url = URL.createObjectURL(data);
         const link = document.createElement("a");
         link.href = url;
-        link.download = "scene-" + codec + "-" + keys.map(k => snapshot[k]).join("_") + ".f32";
+        const fields = snapshot.objects
+          ? snapshot.objects.flatMap(o => [o.id, o.x, o.y, o.z, o.angle]).concat(snapshot.azimuth, snapshot.elevation)
+          : keys.map(k => snapshot[k]);
+        link.download = "scene-" + codec + "-" + fields.join("_") + ".f32";
         document.body.appendChild(link);
         link.click();
         link.remove();
@@ -366,6 +571,31 @@
       } finally { exporting = false; updateExport(); }
     });
   }
-  sync();
-  changed();
+  // Probe with a classic pose so older Studio servers can still render it.
+  async function start() {
+    let supportsObjects = true;
+    try {
+      const response = await fetch("/api/scene-lab/preview", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(defaults)
+      });
+      if (response.ok) supportsObjects = response.headers.get("X-Scene-Objects") === "2";
+      await response.arrayBuffer();
+    } catch (_) {
+      /* The regular preview request reports connectivity failures. */
+    }
+    if (!supportsObjects) {
+      if (scene.objects) {
+        const jade = scene.objects[0];
+        scene = {x: jade.x, y: jade.y, z: jade.z, azimuth: scene.azimuth, elevation: scene.elevation};
+      }
+      el("scene-version").querySelector('[value="v2"]').disabled = true;
+      document
+        .querySelectorAll('[data-preset="overlap"], [data-preset="cast"]')
+        .forEach((b) => (b.disabled = true));
+    }
+    changed();
+  }
+  start();
 })();

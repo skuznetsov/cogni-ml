@@ -76,3 +76,16 @@ input[type=range] { display: block; width: 100%; margin: 6px 0 12px; accent-colo
   .history span { display: none; }
   .stage-head, .stage-foot { padding: 9px; }
 }
+/* The selection overlay stays outside the rendered image. */
+.canvas-frame { position: relative; width: min(100%, 690px); }
+.canvas-frame canvas { width: 100%; }
+#selection-marker { position: absolute; pointer-events: none; border-radius: 50%; outline: 1.5px dashed #fffef8; outline-offset: 4px; filter: drop-shadow(0 1px 1px #19271bd9); }
+#selection-marker[hidden] { display: none; }
+.version-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 18px; color: var(--muted); font-size: .78rem; }
+.version-row select { min-width: 0; border: 1px solid var(--line); border-radius: 8px; background: #fffef8; color: var(--ink); padding: 6px 8px; }
+.object-list { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 5px; margin: 10px 0 20px; }
+.object-list button { padding: 8px 3px; font-size: .77rem; display: flex; align-items: center; justify-content: center; gap: 5px; }
+.object-list i { width: 10px; height: 10px; border-radius: 50%; background: #448367; }
+.object-list [data-object="amber"] i { background: #c68a2c; }
+.object-list [data-object="violet"] i { background: #8363af; }
+.object-list button[aria-pressed="true"] { border-color: #53694b; background: #e4ebdb; box-shadow: inset 0 0 0 1px #53694b; }

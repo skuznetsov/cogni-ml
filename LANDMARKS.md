@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Three-object Scene Lab, 2026-12-20]
+
+[Interaction, projection and verification](docs/latent_scene_graph.md#three-objects-in-scene-lab).
+Keep independent poses through occlusion. Compute visibility on all receivers
+before the two learned projections. In ten synthetic probes per codec all
+20 native PNGs matched direct replay. Moving Jade brightened 592/594 Qwen
+and 593/594 Ideogram pixels on Amber. Undo/Redo restored the projected
+latents and depth-swap PNG bytes. Untouched Violet still drifted by 4.65
+and 3.20 RGB MAE. Check contour, marking and distant-object drift before
+extending to photos. Fixed camera and shapes, no video weights. Recheck
+after scene, adapter, codec or browser changes.
+
 ### [Scene Lab native VAE inspection, 2026-12-20]
 
 [Setup, behavior and checks](docs/latent_scene_graph.md#inspect-a-projected-latent-in-studio).

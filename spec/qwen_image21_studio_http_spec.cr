@@ -240,6 +240,7 @@ describe ML::QwenImage21::Studio::App do
     response.headers["Content-Type"].should eq("application/octet-stream")
     response.headers["X-Scene-Ms"].to_f.should be >= 0
     response.headers["X-Scene-Decoders"].should eq("")
+    response.headers["X-Scene-Objects"].should eq("2")
     response.body.bytesize.should eq(512 * 512 * 4)
     expected = ML::QwenImage21::Studio::SceneGraph.new.rgba(512)
     response.body.to_slice.should eq(Bytes.new(expected.to_unsafe, expected.size))
@@ -257,6 +258,32 @@ describe ML::QwenImage21::Studio::App do
     server.request("POST", "/api/scene-lab/decode/qwen", pose.to_json).status_code.should eq(503)
     server.request("POST", "/api/scene-lab/decode/ideogram", "{}").status_code.should eq(400)
     server.request("POST", "/api/scene-lab/decode/other", pose.to_json).status_code.should eq(404)
+  ensure
+    server.try(&.close)
+  end
+
+  it "renders independent poses and rejects ambiguous object graphs before dispatch" do
+    server = QwenImage21StudioHTTPServer.new
+    path = "/api/scene-lab/preview"
+    jade = {id: "jade", x: 96, y: 96, z: 84, angle: 0}
+    amber = {id: "amber", x: 96, y: 96, z: 50, angle: 0}
+    pose = {objects: [jade, amber], azimuth: 0, elevation: 55}
+    preview = server.request("POST", path, pose.to_json)
+    preview.status_code.should eq(200)
+    preview.headers["X-Scene-Objects"].should eq("2")
+    preview.headers["X-Scene-Codecs"].should eq("")
+    preview.body.bytesize.should eq(512 * 512 * 4)
+    server.request("POST", path, pose.merge(objects: [amber, jade]).to_json).body.should eq(preview.body)
+    server.request("POST", path, pose.merge(objects: [jade, amber.merge(z: 105)]).to_json).body.should_not eq(preview.body)
+    server.request("POST", "/api/scene-lab/latent/qwen", pose.to_json).status_code.should eq(503)
+    [pose.merge(objects: [] of String), pose.merge(objects: [jade, jade]),
+     pose.merge(objects: [amber.merge(angle: 181)]), pose.merge(objects: [jade.merge(id: "other")]),
+     pose.merge(objects: [jade.merge(x: "12")]), pose.merge(objects: [jade.merge(extra: 1)]),
+     pose.merge(objects: [jade.merge(z: 39)]), pose.merge(objects: [jade.merge(x: 23)]),
+     pose.merge(active: "jade"), pose.merge(objects: [1]), pose.merge(objects: [jade, amber, amber, amber]),
+     pose.merge(objects: [{id: "jade", x: 52}])].each do |invalid|
+      server.request("POST", path, invalid.to_json).status_code.should eq(400)
+    end
   ensure
     server.try(&.close)
   end

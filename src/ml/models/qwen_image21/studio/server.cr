@@ -10,6 +10,7 @@ require "./store"
 require "./backend"
 require "./sam3_backend"
 require "./scene_graph"
+require "./scene_objects"
 require "./scene_adapter"
 require "./scene_decode"
 
@@ -25,16 +26,21 @@ module ML::QwenImage21::Studio
     STATIC_ROOT           = File.expand_path("../../../../../web/qwen_image21_studio", __DIR__)
 
     @scene_adapters = {} of String => SceneAdapter
+    @object_adapters = {} of String => SceneAdapter
 
     def initialize(@store : Store, @backend : NativeBackend, @port : Int32,
                    scene_adapter_dir : String? = ENV["COGNI_IMAGE_SCENE_ADAPTER_DIR"]?)
       if directory = scene_adapter_dir.presence
         %w[qwen ideogram].each do |codec|
-          next unless File.file?(File.join(directory, "scene_adapter_#{codec}.bin"))
-          begin
-            @scene_adapters[codec] = SceneAdapter.load(directory, codec)
-          rescue ex : ArgumentError | IO::Error
-            STDERR.puts "Scene Lab disabled #{codec} export: #{ex.message}"
+          {false, true}.each do |objects|
+            name = objects ? "scene_objects_#{codec}.bin" : "scene_adapter_#{codec}.bin"
+            next unless File.file?(File.join(directory, name))
+            begin
+              adapters = objects ? @object_adapters : @scene_adapters
+              adapters[codec] = SceneAdapter.load(directory, codec, objects: objects)
+            rescue ex : ArgumentError | IO::Error
+              STDERR.puts "Scene Lab disabled #{name}: #{ex.message}"
+            end
           end
         end
       end
@@ -156,24 +162,45 @@ module ML::QwenImage21::Studio
       end
     end
 
+    private def scene_keys(fields, names)
+      unless fields.size == names.size && names.all? { |name| fields.has_key?(name) }
+        raise ArgumentError.new("expected scene fields #{names.join(", ")}")
+      end
+    end
+
+    private def scene_number(fields, name) : Float64
+      case value = fields[name].raw
+      when Float64, Int64 then value.to_f
+      else                     raise ArgumentError.new("#{name} must be a number")
+      end
+    end
+
+    private def scene_graph(fields)
+      if fields.has_key?("objects")
+        scene_keys(fields, %w[objects azimuth elevation])
+        poses = fields["objects"].as_a.map do |entry|
+          item = entry.as_h
+          scene_keys(item, %w[id x y z angle])
+          SceneObjects::Pose.new(item["id"].as_s, scene_number(item, "x"), scene_number(item, "y"),
+            scene_number(item, "z"), scene_number(item, "angle"))
+        end
+        SceneObjects.new(poses, scene_number(fields, "azimuth"), scene_number(fields, "elevation"))
+      else
+        scene_keys(fields, %w[x y z azimuth elevation])
+        SceneGraph.new(scene_number(fields, "x"), scene_number(fields, "y"), scene_number(fields, "z"),
+          scene_number(fields, "azimuth"), scene_number(fields, "elevation"))
+      end
+    end
+
     # Stateless lab requests never acquire a document revision or a generation worker.
     private def scene_render(context : HTTP::Server::Context, codec : String? = nil, decode : Bool = false) : Nil
       fields = json_body(context, 1024).as_h
-      names = %w[x y z azimuth elevation]
-      unless fields.size == names.size && names.all? { |name| fields.has_key?(name) }
-        raise ArgumentError.new("expected x, y, z, azimuth and elevation")
-      end
-      args = names.map do |name|
-        case value = fields[name].raw
-        when Float64, Int64 then value.to_f
-        else                     raise ArgumentError.new("#{name} must be a number")
-        end
-      end
       start = Time.instant
-      scene = SceneGraph.new(args[0], args[1], args[2], args[3], args[4])
+      scene = scene_graph(fields)
+      adapters = scene.is_a?(SceneObjects) ? @object_adapters : @scene_adapters
       if codec
         raise SceneDecode::UnavailableError.new("scene decoder is unavailable") if decode && !@scene_decode.available?(codec)
-        adapter = @scene_adapters[codec]?
+        adapter = adapters[codec]?
         return error(context, 503, "scene projection is unavailable") unless adapter
         values = adapter.predict(scene.features)
         # The on-disk codec uses little-endian float32 tokens.
@@ -187,9 +214,10 @@ module ML::QwenImage21::Studio
       end
       response = context.response
       response.headers["X-Scene-Ms"] = (Time.instant - start).total_milliseconds.round(3).to_s
-      response.headers["X-Scene-Codecs"] = @scene_adapters.keys.join(",")
+      response.headers["X-Scene-Codecs"] = adapters.keys.join(",")
       if !codec
-        response.headers["X-Scene-Decoders"] = %w[qwen ideogram].select { |name| @scene_adapters.has_key?(name) && @scene_decode.available?(name) }.join(",")
+        response.headers["X-Scene-Objects"] = "2"
+        response.headers["X-Scene-Decoders"] = %w[qwen ideogram].select { |name| adapters.has_key?(name) && @scene_decode.available?(name) }.join(",")
       end
       response.content_type = decode ? "image/png" : "application/octet-stream"
       response.content_length = bytes.size
