@@ -6,6 +6,19 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Shared VAE correction basis and placement transfer, 2026-12-19]
+
+[Shared composition SVD](docs/latent_composition_svd.md) on 96 training
+scenes passed the remote diagnostic on 60/60 primary cases with 16
+predicted scalars **and exact inner cells**. Full source-only prediction
+at 32 reduced object MAE on all 60 cases. A matched 48 px downward move
+broke the fixed basis. Carrying the previous correction beat predicting
+it at the new position in 24/24 object and frame comparisons, yet Qwen
+remote MAE exceeded the sum in 9/12 and both models leaked a hidden mark.
+Keep scene and object corrections separate in the next test, with explicit
+visibility and one moving object. Retest beyond these 192² shapes,
+placements, codecs and depth order. Evidence under scene-response/phase-v16.
+
 ### [Two-object VAE composition, 2026-12-19]
 
 [Native latent addition](docs/latent_composition.md) failed even for two

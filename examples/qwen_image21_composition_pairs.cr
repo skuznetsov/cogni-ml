@@ -11,12 +11,13 @@ module CompositionPairs
     x.round.clamp(0, 255).to_u8
   end
 
-  def background(setting : Int32)
+  def background(setting : Int32, family : String = "legacy")
     pixels = Array(UInt8).new(SIDE * SIDE * 4, 255_u8)
+    flat = family == "legacy" ? setting < 3 : setting % 2 == 0
     SIDE.times do |y|
       SIDE.times do |x|
         i = 4 * (y * SIDE + x)
-        grain = if setting < 3
+        grain = if flat
                   0.0
                 else
                   7.0 * Math.sin(x * 0.19 + y * 0.11 + setting) +
@@ -32,10 +33,14 @@ module CompositionPairs
 
   # Local x increases toward A's facing edge and away from B's facing edge.
   # Both silhouettes include a straight contact edge and a pierced aperture.
-  def object(setting : Int32, a : Bool, left : Int32, cy : Int32)
+  def object(setting : Int32, a : Bool, left : Int32, cy : Int32, family : String = "legacy")
     pixels = Array(UInt8).new(SIDE * SIDE * 4, 255_u8)
     mask = Array(Bool).new(SIDE * SIDE, false)
     face = a ? {25.0 + setting * 3, 85.0 + setting * 2, 125.0} : {143.0, 44.0 + setting * 3, 65.0 + setting * 2}
+    if family != "legacy"
+      tint = setting % 7
+      face = a ? {25.0 + tint * 3, 85.0 + tint * 2, 115.0 + (setting % 4) * 5} : {138.0 + (setting % 4) * 4, 44.0 + tint * 3, 65.0 + tint * 2}
+    end
     metal = a ? {228.0, 180.0, 65.0} : {232.0, 190.0, 139.0}
     gem = a ? {54.0, 231.0, 156.0} : {91.0, 111.0, 246.0}
     (-34..34).each do |dy|
@@ -45,21 +50,40 @@ module CompositionPairs
         # Reflect the pendant so its long, straight side faces its partner.
         u = a ? dx : 47 - dx
         v = dy
-        outer = ((u - 25.0) / 25.0)**2 + (v / 34.0)**2
+        outer = if family == "novel"
+                  ((u - 24.0) / 24.0).abs**3 + (v / 33.0).abs**3
+                elsif family == "fit"
+                  ((u - 25.0) / (25.0 + (setting % 3) * 0.35))**2 + (v / 34.0)**2
+                else
+                  ((u - 25.0) / 25.0)**2 + (v / 34.0)**2
+                end
         inside = outer <= 1.0 || (u >= 30 && v.abs <= 20)
         next unless inside
-        hole = (u - 15)**2 + v**2
+        hole = if family == "novel"
+                 (u - 13)**2 + (v - 6)**2
+               else
+                 (u - 15)**2 + v**2
+               end
         next if hole < 25
         idx = y * SIDE + x
         mask[idx] = true
         i = idx * 4
         rim = outer > 0.84 || hole < 49 || u == 47
         phase = setting * 0.81 + (a ? 0.2 : 1.7)
+        phase += 0.37 * (setting % 7) if family != "legacy"
         grain = 7 * Math.sin(u * 0.72 + v * 0.31 + phase) +
                 4 * Math.cos(v * 0.91 - u * 0.23 + phase)
         mark = ((u - 33).abs + (v + 10).abs <= 5) ||
                ((u - 34)**2 + (v - 8)**2 <= 16) ||
                (u >= 25 && u <= 27 && v.abs <= 13 && (v + setting) % 5 < 2)
+        if family == "novel"
+          mark = ((u - 32).abs + (v - 3).abs <= 6) ||
+                 (u >= 24 && u <= 27 && v.abs <= 17 && (v + setting) % 4 == 0)
+        elsif family == "fit"
+          mark = ((u - 32 - setting % 3).abs + (v + 10 - setting % 5).abs <= 5) ||
+                 ((u - 34)**2 + (v - 8 + setting % 4)**2 <= 16) ||
+                 (u >= 25 && u <= 27 && v.abs <= 13 && (v + setting) % 5 < 2)
+        end
         3.times do |ch|
           color = mark ? gem[ch] : rim ? metal[ch] : face[ch] + grain
           pixels[i + ch] = byte(color)
@@ -92,21 +116,30 @@ module CompositionPairs
     ML::PNG.write(path, pixels, SIDE, SIDE, alpha: true)
   end
 
-  def generate(root : String, aligned : Bool)
+  def generate(root : String, mode : String)
     raise "Output already exists: #{root}" if File.exists?(root)
     Dir.mkdir_p(File.join(root, "frames"))
     Dir.mkdir_p(File.join(root, "masks"))
     rows = [] of NamedTuple(key: String, setting: Int32, regime: String, background: String, gap: Int32)
-    6.times do |s|
-      bg = background(s)
-      ax = 20 + s % 3
-      ay = 92 + (s * 7 % 13) - 6
-      by = ay + (s * 3 % 9) - 4
-      a = object(s, true, ax, ay)
-      gaps = aligned ? [{"far", 48}, {"touch", 0}, {"overlap", -16}] : [{"far", 56}, {"touch", 0}, {"overlap", -22}]
+    family = mode == "shifted" ? "novel" : mode.in?("fit", "novel") ? mode : "legacy"
+    count = family == "fit" ? 32 : family == "novel" ? 4 : 6
+    count.times do |s|
+      bg = background(s, family)
+      ax = family == "legacy" ? 20 + s % 3 : 12 + (s * 7 % 19)
+      ay = family == "legacy" ? 92 + (s * 7 % 13) - 6 : 91 + (s * 11 % 25) - 12
+      ay += 48 if mode == "shifted"
+      by = family == "legacy" ? ay + (s * 3 % 9) - 4 : ay + (s * 5 % 15) - 7
+      a = object(s, true, ax, ay, family)
+      gaps = mode == "aligned" ? [{"far", 48}, {"touch", 0}, {"overlap", -16}] : [{"far", 56}, {"touch", 0}, {"overlap", -22}]
       gaps.each do |(regime, gap)|
-        key = "s#{s}_#{regime}"
-        b = object(s, false, ax + 48 + gap, by)
+        prefix = case mode
+                 when "fit"     then "f%02d" % s
+                 when "novel"   then "n%02d" % s
+                 when "shifted" then "t%02d" % s
+                 else                "s#{s}"
+                 end
+        key = "#{prefix}_#{regime}"
+        b = object(s, false, ax + 48 + gap, by, family)
         shared = a.mask.each_index.count { |p| a.mask[p] && b.mask[p] }
         raise "Unexpected intersection" unless gap < 0 ? shared > 0 : shared == 0
         frames = File.join(root, "frames")
@@ -115,19 +148,20 @@ module CompositionPairs
         write("#{frames}/#{key}_a.png", composite(bg, nil, a))
         write("#{frames}/#{key}_b.png", composite(bg, nil, b))
         write("#{frames}/#{key}_ab.png", composite(bg, b, a))
-        if gap < 0
+        if gap < 0 && family == "legacy"
           write("#{frames}/#{key}_ba.png", composite(bg, a, b))
           write("#{frames}/#{key}_bcut.png", composite(bg, nil, b, a))
           write("#{frames}/#{key}_acut.png", composite(bg, nil, a, b))
         end
         write("#{masks}/#{key}_a.png", mask_pixels(a.mask))
         write("#{masks}/#{key}_b.png", mask_pixels(b.mask))
-        rows << {key: key, setting: s, regime: regime, background: s < 3 ? "flat" : "texture", gap: gap}
+        flat = family == "legacy" ? s < 3 : s % 2 == 0
+        rows << {key: key, setting: s, regime: regime, background: flat ? "flat" : "texture", gap: gap}
       end
     end
     File.write(File.join(root, "rows.json"), rows.to_pretty_json)
   end
 end
 
-abort "usage: composition_pairs fixture|aligned NEW_DIRECTORY" unless ARGV.size == 2 && ARGV[0].in?("fixture", "aligned")
-CompositionPairs.generate(File.expand_path(ARGV[1]), ARGV[0] == "aligned")
+abort "usage: composition_pairs fixture|aligned|fit|novel|shifted NEW_DIRECTORY" unless ARGV.size == 2 && ARGV[0].in?("fixture", "aligned", "fit", "novel", "shifted")
+CompositionPairs.generate(File.expand_path(ARGV[1]), ARGV[0])
