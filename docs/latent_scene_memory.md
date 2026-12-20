@@ -197,6 +197,112 @@ files matched the previous study. Browser drags exercised both codecs,
 including rotated and scaled poses. Undo and Redo reproduced packets
 and native PNGs byte for byte.
 
+### Decoder feature connectivity
+
+This offline probe asks whether the last decoder features locate a bend
+and its anchors. The native Scene Lab detector above remains unchanged.
+The inputs are the same 86 registered 192 × 192 crops from IMG_6321
+(37) and IMG_6322 (49). The automatic detector reads only the frozen
+decoder activations from each stored code, one view at a time.
+The two clips were visually annotated from the source crops before
+scoring, one reviewer per clip. The approximate landmarks in
+[the fixture](../spec/fixtures/qwen_image21_scene_arms.json) are for
+evaluation. These are development views. The mask and edge guards were
+refined after inspecting failures. There is no held-out accuracy estimate.
+
+[The native probe](../examples/qwen_image21_scene_connectivity.cr)
+extracts 144 Qwen or 128 Ideogram post-SiLU channels before the final
+3 × 3 projection. [The detector](../scripts/qwen_image21_scene_connectivity.py)
+pools 2 × 2 blocks, isolates a central foreground component and searches
+a graph with eight neighbours. It prefers thick paths from a central
+body pin, rejects diagonal corner crossings and assumes a lateral arm.
+The shoulder is the transition from a plausible sleeve to thicker support.
+An upward 24° bend resamples only the connected distal region and its
+destination in the full-resolution feature tile. Native Metal projects
+both resting and warped tiles. There is no RGB retouching or denoise.
+
+The **weak section** variant tries each station from 30% to 70% of
+the palm-to-shoulder path. It sums inverse edge costs crossing a local
+plane perpendicular to the chord, with a soft preference for the middle.
+The **fixed** control uses 48% of the same path. Each is tested with
+feature distances, geometry alone and a deterministic permutation of
+foreground vectors. All three keep the same VAE-derived foreground.
+This isolates the contribution of internal edges. It cannot establish
+the contribution of the VAE to foreground extraction.
+
+[The verifier](../scripts/qwen_image21_scene_connectivity_verify.py)
+requires a single clear reference arm within 14/20/22 px of the predicted
+palm/elbow/shoulder. Both the proposed and annotated palms must track
+the rotation of an 11 × 11 gradient patch by at least 3 px, with
+correlation ≥ 0.55 and a margin ≥ 0.12 over leaving the patch still.
+The decoded bytes must match rest on all proposed and annotated shoulder
+and torso disks (radii 7 and 12 px), and outside the actual map plus
+the one-pixel projection halo. Rest is compared to direct native decode
+with opaque alpha normalized. Abstention must reproduce the identity map
+and unchanged pixels. A pass certifies these local checks only. It cannot
+establish a physical joint, unchanged anatomy everywhere or clean fill
+behind a moved hand.
+
+There are 38 views with a clear arm, 41 with only ambiguous arms and
+seven with no identifiable arm. Automatic passes can use either clear
+arm. The separate grab test supplies only a synthetic pointer on the
+first clear palm offset by (+4, −3) px. It counts only that specific arm.
+Neither test supplies elbow or anchor coordinates to the detector.
+
+| Hinge and edges | Qwen auto | Ideogram auto | Qwen grab | Ideogram grab |
+| --- | ---: | ---: | ---: | ---: |
+| Weak section, feature | 20/38 | 21/38 | 13/38 | 15/38 |
+| Weak section, geometry | 23/38 | 23/38 | 13/38 | 14/38 |
+| Weak section, shuffled | 20/38 | 22/38 | 14/38 | 14/38 |
+| Fixed, feature | 21/38 | 21/38 | 14/38 | 14/38 |
+| Fixed, geometry | 23/38 | 23/38 | 15/38 | 15/38 |
+| Fixed, shuffled | 20/38 | 21/38 | 15/38 | 14/38 |
+
+With the feature-weighted weak section, both decoders passed on the same
+19 automatic views and 12 simulated grabs. Scoring automatic selection
+against just the first clear arm gives 12/38 and 13/38 respectively.
+On automatic proposals with identical endpoints near a clear reference
+arm, median elbow errors increased from 6.11 to 9.12 px for Qwen (20
+pairs) and 7.38 to 10.61 px for Ideogram (21 pairs). Pair selection
+does not use the elbow or the output image. A synthetic moving seam in
+a fixed silhouette does move the estimated cut. A feature boundary is
+an unreliable proxy for the physical pivot in this archive.
+
+Across all 86 views the weighted weak section proposed 64/66 motions,
+including three on the seven no-arm views for each decoder. In 9/6
+views at least one anchor patch changed. No change was measured beyond
+map support and the projection halo. In the grab test 24/26 motions were
+proposed with zero anchor changes, including unsuccessful tracks.
+Inspect these counterexamples in the gallery before reusing the detector.
+
+- On `ninja22_072` both decoders track the hand without anchor changes.
+  Its crop-edge reference is ambiguous and excluded from the pass count.
+- On `ninja21_076` automatic proposals change 83/80 anchor pixels.
+- On `ninja22_052` the palm passes but the fingertips stretch toward
+  the box. On `ninja22_086` a fringe remains beside the moving hand.
+
+Keep this as a diagnostic. A next test could estimate the pivot from
+relative motion of tracked regions on articulated examples and reserve
+unseen poses for scoring. A camera orbit around a rigid toy supplies
+view changes but does not demonstrate joint motion.
+
+Run from the checkout with the native Metal bridge built and QWEN
+and IDEOGRAM exported as in the reproduction section. VIDEO must contain
+the registered `crops/ninja*.png` and corresponding `{qwen,ideogram}/z/ninja*.f32`.
+Choose a fresh OUT with space for the feature cache and renders.
+The Python environment needs NumPy, SciPy, OpenCV and Pillow.
+
+```sh
+PYTHONPATH=scripts python3 -m unittest discover -s spec -p 'qwen_image21_scene_connectivity*_spec.py'
+PYTHON=python3 bash benchmarks/image_studio/scene_connectivity.sh "$VIDEO" "$OUT"
+```
+
+Open `comparison.html` in OUT and in its `clicked` subdirectory. Each
+contains all six variants. Check `score.json`, `assessment.json`,
+`predictions.json` and both sets of maps and PNGs on a clean repeat.
+Re-evaluate after changes to crops, visual labels, weights, activation
+layout, geometry, warp, native projection or scoring thresholds.
+
 ### Transfer and occlusion results
 
 The control uses the old rectangular context on the **same** plate and

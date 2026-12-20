@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scene connectivity · Ninja arm study</title>
+<style>
+:root{color-scheme:dark;--bg:#10151d;--panel:#19222d;--line:#31404e;--text:#e6edf4;--muted:#9eafbf;--accent:#68d9d0;--warn:#ffc37b}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,sans-serif}button,select,input{font:inherit}button,select{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:7px;padding:7px 11px}button{cursor:pointer}button:hover,select:hover{border-color:var(--accent)}button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}button:disabled{opacity:.4;cursor:default}
+main{max-width:1440px;margin:auto;padding:24px 28px}header{border-bottom:1px solid var(--line);padding-bottom:18px}.eyebrow{color:var(--accent);font-size:11px;font-weight:700;letter-spacing:.14em;text-transform:uppercase}h1{font-size:clamp(25px,3vw,40px);letter-spacing:-.045em;margin:3px 0 6px;line-height:1.15}p{margin:0;color:var(--muted)}.metrics{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px}.metric{border:1px solid var(--line);background:var(--panel);padding:9px 13px;border-radius:9px;min-width:115px}.metric b{font-size:21px;display:block;line-height:1.2}.metric span{color:var(--muted);font-size:12px}
+.toolbar{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:18px 0}.toolbar label{display:flex;gap:7px;align-items:center;color:var(--muted)}input{accent-color:var(--accent)}.spacer{flex:1}.nav{display:flex;align-items:center;gap:8px}.nav strong{font-variant-numeric:tabular-nums}
+.workspace{display:grid;grid-template-columns:210px minmax(0,1fr);gap:18px}.rail,.stage,.sourcecard,.model{border:1px solid var(--line);border-radius:12px;background:var(--panel)}.rail{min-width:0;padding:10px;align-self:start}.railhead{display:flex;justify-content:space-between;color:var(--muted);font-size:12px;padding:3px 3px 9px}.frames{max-height:70vh;overflow:auto;display:grid;gap:5px}.frame{display:flex;align-items:center;gap:8px;text-align:left;padding:5px 7px;min-width:0}.frame img{width:35px;height:35px;object-fit:contain;background:#0c1118;border-radius:4px}.frame .name{font-size:12px;overflow:hidden;text-overflow:ellipsis}.frame[aria-current=true]{border-color:var(--accent);background:#213b40}.dots{display:flex;gap:4px;margin-top:3px}.dot{height:7px;width:7px;border-radius:50%;background:var(--muted)}.dot.ok{background:var(--accent)}.dot.fail{background:var(--warn)}
+.stage{padding:17px;min-width:0;background:#141c26}.stagehead{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:13px}.stagehead h2{margin:0;font-size:20px}.stagehead span{color:var(--muted);font-size:12px}.compare{display:grid;grid-template-columns:minmax(120px,.72fr) repeat(2,minmax(0,1fr));gap:10px;align-items:start}.sourcecard,.model{padding:10px;min-width:0}.sourcecard h3,.model h3{margin:0 0 8px;font-size:15px}.modelhead{display:flex;justify-content:space-between;gap:5px;align-items:baseline;flex-wrap:wrap}.badge{font-size:11px;border-radius:20px;padding:2px 7px;background:#303c48;color:var(--muted);white-space:nowrap}.badge.ok{color:var(--accent);background:#203c3e}.badge.fail{color:var(--warn);background:#423529}
+.views{display:grid;grid-template-columns:1fr 1fr;gap:6px}.view{min-width:0}.picture{position:relative;aspect-ratio:1;background:#0b1118;border-radius:6px;overflow:hidden;border:1px solid #344454}.picture img,.picture svg{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}.picture svg{pointer-events:none}.caption{color:var(--muted);font-size:11px;margin-top:4px}.reason{font-size:12px;color:var(--muted);margin-top:9px;overflow-wrap:anywhere;min-height:1.5em}.controls{margin-top:14px;padding-top:12px;border-top:1px solid var(--line);display:flex;align-items:center;gap:10px;flex-wrap:wrap;color:var(--muted)}.controls input[type=range]{width:130px}.legend{display:flex;gap:9px;flex-wrap:wrap;font-size:11px;margin-top:10px;color:var(--muted)}.legend i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:4px}.empty{padding:30px;text-align:center;color:var(--muted)}[hidden]{display:none!important}
+@media(max-width:1050px){.compare{grid-template-columns:1fr 1fr}.sourcecard{grid-column:1/-1;display:flex;align-items:center;gap:12px}.sourcecard .picture{width:100px;flex:none}.sourcecard h3{margin:0}}
+@media(max-width:720px){main{padding:15px}.workspace{grid-template-columns:minmax(0,1fr)}.frames{display:flex;max-height:none;overflow-x:auto}.frame{flex:none}.rail{padding:7px}.compare{grid-template-columns:1fr}.sourcecard{grid-column:auto}.stage{padding:10px}.spacer{display:none}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div class="eyebrow">Offline experiment · Scene connectivity</div>
+<h1>Ninja arm study</h1>
+<p>Native 192 × 192 decoder outputs · 24° bend · no denoise. A pass requires a clear reference arm, tracked palm motion and unchanged anchor patches. Approximate visual labels. Check edges and exposed background separately.</p>
+<p id="protocol"></p>
+<div class="metrics" id="metrics"></div>
+</header>
+<div class="toolbar">
+<label>Graph <select id="mode"><optgroup label="Weak cross section"><option value="feature-cut">Cut · Feature weights</option><option value="flat-cut">Cut · Geometry only</option><option value="shuffled-cut">Cut · Shuffled features</option></optgroup><optgroup label="Fixed 48% hinge"><option value="feature">48% · Feature weights</option><option value="flat">48% · Geometry only</option><option value="shuffled">48% · Shuffled features</option></optgroup></select></label>
+<label>Filter <select id="filter"><option value="all">All frames</option><option value="both">Both passed</option><option value="qwen">Qwen passed</option><option value="ideogram">Ideogram passed</option><option value="disagree">Only one passed</option><option value="abstain">Any abstention</option><option value="fail">Any unverified proposal</option></select></label>
+<div class="spacer"></div>
+<div class="nav"><button id="prev" aria-label="Previous frame">←</button><strong id="position"></strong><button id="next" aria-label="Next frame">→</button></div>
+</div>
+<div class="workspace">
+<aside class="rail"><div class="railhead"><span>Frames</span><span>↑ ↓ / ← →</span></div><div class="frames" id="frames"></div></aside>
+<section class="stage">
+<div class="stagehead"><h2 id="frameTitle">Frame</h2><span>Rest / bent</span></div>
+<div class="compare" id="compare"></div>
+<div class="controls">
+<label><input type="checkbox" id="overlay"> Show geometry</label>
+<label>Handle preview <input type="range" id="movement" min="0" max="100" value="0" disabled><output id="amount">0%</output></label>
+</div>
+<div class="legend" id="legend" hidden>
+<span><i style="background:#67e8f9"></i>Palm</span><span><i style="background:#fbbf24"></i>Elbow</span><span><i style="background:#c4b5fd"></i>Shoulder</span><span><i style="background:#86efac"></i>Body</span><span><i style="background:#fb7185"></i>Target</span><span>The slider moves only the handle on the rest view. Bent overlay uses the target palm and original joints.</span>
+</div>
+</section>
+</div>
+</main>
+<script>
+const report = /*REPORT*/null;
+let data = report['feature-cut'];
+const $ = id => document.getElementById(id);
+const models = ['qwen','ideogram'];
+const label = {qwen:'Qwen',ideogram:'Ideogram'};
+let visible = [], selected = 0;
+function el(tag, cls, text) {
+  const n = document.createElement(tag);
+  if(cls) n.className=cls;
+  if(text !== undefined) n.textContent=text;
+  return n;
+}
+function state(a){return a == null ? 'abstain' : a.ok ? 'ok' : 'fail'}
+function imageAt(path,alt){const img=el('img');img.src=path;img.alt=alt;return img}
+function metric(n,name){const m=el('div','metric');m.append(el('b','',n),el('span','',name));return m}
+function metrics(){
+  const root=$('metrics');root.replaceChildren(metric(data.length,'Camera views'));
+  for(const m of models){
+    const success=data.filter(f=>state(f[m])==='ok').length;
+    const abstain=data.filter(f=>state(f[m])==='abstain').length;
+    root.append(metric(success+'/'+report.eligible,label[m]+' · clear views passed'),metric(abstain,label[m]+' abstained'));
+  }
+}
+function matches(f,filter){
+  const a=state(f.qwen),b=state(f.ideogram);
+  if(filter==='both')return a==='ok'&&b==='ok';
+  if(filter==='qwen'||filter==='ideogram')return state(f[filter])==='ok';
+  if(filter==='disagree')return (a==='ok')!==(b==='ok');
+  if(filter==='abstain'||filter==='fail')return a===filter||b===filter;
+  return true;
+}
+const ns='http://www.w3.org/2000/svg';
+function valid(p){return Array.isArray(p)&&p.length>=2&&p.slice(0,2).every(Number.isFinite)}
+function geometry(a,bent){
+  const svg=document.createElementNS(ns,'svg');svg.setAttribute('viewBox','0 0 192 192');
+  if(!$('overlay').checked||!a)return svg;
+  const points={palm:a.palm,elbow:a.elbow,shoulder:a.shoulder,body:a.body,target:a.target};
+  if(!bent&&valid(a.palm)&&valid(a.target)){
+    const t=Number($('movement').value)/100;
+    points.palm=a.palm.map((v,i)=>v+(a.target[i]-v)*t);
+  }
+  if(bent&&valid(a.target)) points.palm=a.target;
+  function shape(tag,attrs){const n=document.createElementNS(ns,tag);for(const [k,v] of Object.entries(attrs))n.setAttribute(k,v);svg.append(n)}
+  for(const [u,v] of [['body','shoulder'],['shoulder','elbow'],['elbow','palm']]){
+    if(valid(points[u])&&valid(points[v])) shape('line',{x1:points[u][0],y1:points[u][1],x2:points[v][0],y2:points[v][1],stroke:'#fff','stroke-width':1.5,'stroke-dasharray':bent?'3 2':'none'});
+  }
+  const colors={palm:'#67e8f9',elbow:'#fbbf24',shoulder:'#c4b5fd',body:'#86efac',target:'#fb7185'};
+  for(const [k,p] of Object.entries(points)) if(valid(p))shape('circle',{cx:p[0],cy:p[1],r:3.1,fill:colors[k],stroke:'#10151d','stroke-width':1});
+  return svg;
+}
+function picture(path,alt,a,bent){
+  const pic=el('div','picture');pic.append(imageAt(path,alt));
+  if(a!==undefined)pic.append(geometry(a,bent));
+  return pic;
+}
+function renderStage(){
+  const root=$('compare');root.replaceChildren();
+  const f=visible[selected];
+  $('frameTitle').textContent=f?f.id:'No matching frames';
+  if(!f){root.append(el('div','empty','Change the filter to see frames.'));return}
+  const id=encodeURIComponent(f.id);
+  const src=el('article','sourcecard');src.append(el('h3','','Original crop'),picture('source/'+id+'.png','Original crop '+f.id));root.append(src);
+  for(const m of models){
+    const a=f[m], s=state(a), card=el('article','model'), head=el('div','modelhead');
+    head.append(el('h3','',label[m]),el('span','badge '+s,s==='ok'?'Passed':s==='fail'?'Unverified':'Abstained'));card.append(head);
+    const views=el('div','views');
+    for(const pose of ['rest','bent']){
+      const v=el('div','view');
+      v.append(picture(($('mode').value==='feature'?'':$('mode').value+'/')+m+'/'+id+'-'+pose+'.png',label[m]+' '+pose,a,pose==='bent'),el('div','caption',pose==='rest'?'Rest':'Bent'));views.append(v);
+    }
+    card.append(views,el('p','reason',a?.reason || (a?'No assessment note.':'No accepted geometry.')));root.append(card);
+  }
+}
+function renderRail(){
+  const rail=$('frames');rail.replaceChildren();
+  visible.forEach((f,i)=>{
+    const b=el('button','frame');b.type='button';b.setAttribute('aria-current',String(i===selected));
+    b.append(imageAt('source/'+encodeURIComponent(f.id)+'.png',''));
+    const info=el('div');info.append(el('div','name',f.id));const dots=el('div','dots');
+    for(const m of models){const d=el('span','dot '+state(f[m]));d.title=label[m]+': '+state(f[m]);dots.append(d)}
+    info.append(dots);b.append(info);b.addEventListener('click',()=>select(i));rail.append(b);
+  });
+}
+function select(i){
+  if(i<0||i>=visible.length)return;
+  selected=i;
+  for(const [j,b] of Array.from($('frames').children).entries())b.setAttribute('aria-current',String(i===j));
+  const active=$('frames').children[i];
+  if(active){const rail=$('frames');const ar=active.getBoundingClientRect(),rr=rail.getBoundingClientRect();if(ar.top<rr.top||ar.bottom>rr.bottom)rail.scrollTop+=ar.top-rr.top;if(ar.left<rr.left||ar.right>rr.right)rail.scrollLeft+=ar.left-rr.left}
+  $('position').textContent=visible.length?(i+1)+' / '+visible.length:'0 / 0';
+  $('prev').disabled=i<=0;$('next').disabled=i>=visible.length-1;
+  renderStage();
+}
+function filterFrames(){
+  const old=visible[selected]?.id;
+  visible=data.filter(f=>matches(f,$('filter').value));
+  selected=Math.max(0,visible.findIndex(f=>f.id===old));
+  renderRail();if(visible.length)select(selected);else{
+    $('position').textContent='0 / 0';$('prev').disabled=$('next').disabled=true;renderStage();
+  }
+}
+$('filter').addEventListener('change',filterFrames);
+$('prev').addEventListener('click',()=>select(selected-1));
+$('next').addEventListener('click',()=>select(selected+1));
+$('overlay').addEventListener('change',()=>{
+  const on=$('overlay').checked;$('movement').disabled=!on;$('legend').hidden=!on;renderStage();
+});
+$('movement').addEventListener('input',()=>{$('amount').textContent=$('movement').value+'%';renderStage()});
+document.addEventListener('keydown',e=>{
+  if(['INPUT','SELECT','TEXTAREA'].includes(document.activeElement?.tagName))return;
+  if(['ArrowRight','ArrowDown','ArrowLeft','ArrowUp'].includes(e.key)){
+    e.preventDefault();select(selected+(['ArrowRight','ArrowDown'].includes(e.key)?1:-1));
+  }
+});
+$('mode').addEventListener('change',()=>{
+  data=report[$('mode').value];metrics();filterFrames();
+});
+$('protocol').textContent=report.clicked
+  ? 'Simulated grab on the first clear palm, offset by 5 px. No joint coordinates supplied.'
+  : 'Automatic search. The detector sees only the decoder features. Passes count any clear arm. Ambiguous or missing arms are excluded from the pass denominator.';
+metrics();filterFrames();
+const requested=visible.findIndex(f=>f.id===location.hash.slice(1));
+select(requested>=0?requested:visible.findIndex(f=>matches(f,'both')));
+</script>
+</body>
+</html>

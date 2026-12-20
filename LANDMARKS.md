@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab feature graph arm probe, 2026-12-20]
+
+[Protocol, matched controls and replay](docs/latent_scene_memory.md#decoder-feature-connectivity).
+The last decoder features support branch proposals on the 86 ninja crops.
+Searching for weak feature cross sections gave 20/38 and 21/38 automatic
+passes on clear views for Qwen and Ideogram. Geometry on the same masks
+gave 23/38 for both. Synthetic single-palm grabs gave 13/38 and 15/38
+with feature cuts. An internal seam can move the cut without indicating a
+real joint. Leave automatic Studio controls unchanged. Patch invariance
+does not exclude finger distortion or background fringes. Recheck on
+different views, labels, decoder taps, graph, warp or scoring changes.
+
 ### [Scene Lab automatic arm landmarks, 2026-12-20]
 
 [Detection, limits and reproduction](docs/latent_scene_memory.md#ninja-arm-control).
