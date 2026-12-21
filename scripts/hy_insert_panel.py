@@ -13,12 +13,12 @@ from hy_pivot_inputs import query
 GROUPS = ("reference", "new", "cap", "finish", "insert", "hidden")
 
 
-def render(group, layout, hinge):
+def render(group, layout, hinge, *, seed_offset=0):
     """Return an RGB test fixture and five measurement sites in image coordinates."""
     if group not in GROUPS or layout not in range(8):
         raise ValueError("Unknown fixture")
     ref = group == "reference"
-    rng = np.random.default_rng(50219 + layout + 100 * ref)
+    rng = np.random.default_rng(50219 + layout + 100 * ref + seed_offset)
     cx, cy = map(int, rng.integers([116, 98], [141, 122]))
     angle = np.deg2rad((-29, -20, -13, -4, 5, 12, 21, 28)[layout] + rng.uniform(-3, 3))
     c, s = np.cos(angle), np.sin(angle)

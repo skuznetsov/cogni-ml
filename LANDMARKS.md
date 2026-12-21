@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab misleading joint trim, 2026-12-21]
+
+[Crossed trim and replication](docs/hy_decoy_joints.md). Center Q and
+K each classified 15/16 plain stills using four other plain layouts
+as references, then called all 32 decorated stills hinges. Reading the
+two bar and two base sites instead gave 13/16 misleading signs and
+5/8 complete pairs. On eight fresh misleading pairs the same outer
+readouts gave 12/16 signs, 4/8 complete and 8/8 ordered. Aligned RGB
+got 16/16. Keep automatic assignment off. Vary housing independently
+of contact geometry next. This evidence is scoped to these schematic
+fixtures, known sites, checkpoint, time and reference banks.
+
 ### [Scene Lab interchangeable joint inserts, 2026-12-21]
 
 [Matched insert measurements](docs/hy_insert_relations.md). On eight
