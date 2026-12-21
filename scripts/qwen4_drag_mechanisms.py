@@ -31,10 +31,12 @@ def _solve_two_link(joints, target):
     return np.array([root, new_elbow, root + reach * direction])
 
 
-def make_mechanism(category, index):
+def make_mechanism(category, index, *, pivot_x=None):
     """Return a deterministic four-gesture held-out scene and raster part IDs."""
     if category not in MECHANISMS or index < 0:
         raise ValueError("invalid mechanism or index")
+    if pivot_x is not None and (category != "seesaw" or not -70 <= pivot_x <= 70):
+        raise ValueError("Pivot overrides require a seesaw and an interior location")
     rng = np.random.default_rng(
         np.random.SeedSequence([91831, MECHANISMS.index(category), index])
     )
@@ -95,6 +97,8 @@ def make_mechanism(category, index):
 
     if category == "seesaw":
         pivot = np.array([rng.uniform(-25, 25), 0.0])
+        if pivot_x is not None:
+            pivot[0] = pivot_x
         polygon([(-145, -19), (145, -19), (145, 19), (-145, 19)], 1, color)
         disk([-125, 0], 27, 1, color)
         disk([125, 0], 27, 1, color)

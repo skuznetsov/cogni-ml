@@ -6,6 +6,19 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab frozen response, 2026-12-21]
+
+[Method, controls and replay checks](docs/scene_frozen_response.md).
+On 32 gestures the positive clean far-end gain on eight seesaws was
+1/8 for Qwen, 1/8 for Ideogram and 2/8 for HyNomas (5/8 in a second
+slot of repeated stills). Ideogram velocity matched both regions on
+8/8 exploratory and 6/8 new scenes. Moving only the support refuted
+the pivot interpretation for this readout. Neither image model switched
+the center sign on any of eight pairs. Cheap appearance controls often
+won on the hypothetical ninja/carton drags. Keep offline. Test ranking
+matched candidate motions with real temporal history next. Recheck on
+changes to fixtures, weights, conditioning, cache path, sigma or readout.
+
 ### [Scene Lab predicted planar constraints, 2026-12-20]
 
 [Readout, analytic solver and controls](docs/qwen4_drag_kinematics.md)
