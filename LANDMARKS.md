@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab released joint and neighbor, 2026-12-21]
+
+[54-block HyNomas traces and controls](docs/hy_box_release.md).
+The reduced one-still sampler lost B on 12/12 full-noise neutrals.
+Two soft steps retained both B sites on 12/12 neutrals. With a wide
+release, B stayed at its neutral token offsets on 36/36 edits despite
+a block-25 peak and block-44 dip. Direct B shifts tracked on 24/24.
+In one decoded appearance A stretched or split and its pin stayed put.
+No mechanical inference or automatic coupling. Next drive A with its
+own pin, check width and both marks, then compare contact and rigid
+short pulls. Refresh on model, input, mask, sampler or tracker changes.
+
 ### [Scene Lab single-still push and pull, 2026-12-21]
 
 [Two-box probe and controls](docs/hy_box_motion.md). The free future

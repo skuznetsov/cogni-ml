@@ -1,6 +1,7 @@
 """Drive a small part of a future HyNomas slot from a single still."""
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
@@ -159,17 +160,6 @@ def sample(root, stage="sample"):
     folder.mkdir(exist_ok=False)
     np.savez(folder / "inputs.npz", eps=eps, mask=mask, target=target, z=z)
     device = torch.device("mps")
-    helpers = scene.ref._install_upstream_modules(scene.UPSTREAM)
-    cos, sin = helpers[-1].get_nd_rotary_pos_embed(
-        [16, 56, 56], (2, 16, 16), theta=256, use_real=True, device=device
-    )
-    ropes = [(c.reshape(2, 256, -1)) for c in (cos, sin)]
-    past, future = [tuple(c[i] for c in ropes) for i in (0, 1)]
-    w = scene.weight("img_in.proj.weight", device).reshape(2048, 32)
-    b = scene.weight("img_in.proj.bias", device)
-    h = F.linear(torch.from_numpy(z).to(device).reshape(-1, 256, 32), w, b)
-    ht = torch.zeros((len(z), 1, 2048), device=device)
-    vec0 = time_vector(0, device).expand(len(z), -1)
     eps, mask, target = [
         torch.from_numpy(v).reshape(len(v), 256, -1).to(device)
         for v in (eps, mask, target)
@@ -184,13 +174,8 @@ def sample(root, stage="sample"):
         x = 0.65 * initial + 0.35 * eps
     else:
         x = eps
-    adapter = SegmentAttention()
-    old = scene.block_adapter
-    scene.block_adapter = adapter
-    blocks, memories = [], []
-    start = time.monotonic()
     sigmas = [0.35, 0.0] if anchored else schedule()
-    try:
+    with denoiser(z, keep=not anchored) as predict:
         for step, (s, s2) in enumerate(zip(sigmas, sigmas[1:])):
             first = step == 0
             # All four commands have identical input at sigma=1.
@@ -198,69 +183,7 @@ def sample(root, stage="sample"):
             shared = first and not anchored
             if shared:
                 xt = xt[:: len(MOVES)].contiguous()
-            f = F.linear(xt, w, b)
-            ft = torch.zeros((len(f), 1, 2048), device=device)
-            vec = time_vector(s * 1000, device)
-            for index in range(54):
-                if first:
-                    block = scene.make_block(index, helpers, device).bfloat16()
-                    if not anchored:
-                        blocks.append(block)
-                else:
-                    block = blocks[index]
-                # Only block parameters are stored rounded. Compute in FP32.
-                weights = {name: p.float() for name, p in block.named_parameters()}
-                if first:
-                    adapter.read_history = False
-                    h, ht = torch.func.functional_call(
-                        block,
-                        weights,
-                        (h, ht, vec0, vec0),
-                        dict(freqs_cis=past, text_mask=None),
-                    )
-                    memories.append(adapter.history)
-                adapter.read_history = True
-                pieces = []
-                for off in range(0, len(f), 12):
-                    sl = slice(off, off + 12)
-                    adapter.history = (
-                        memories[index]
-                        if shared
-                        else tuple(
-                            v.index_select(0, owners[sl]) for v in memories[index]
-                        )
-                    )
-                    time_emb = vec.expand(len(f[sl]), -1)
-                    pieces.append(
-                        torch.func.functional_call(
-                            block,
-                            weights,
-                            (f[sl], ft[sl], time_emb, time_emb),
-                            dict(freqs_cis=future, text_mask=None),
-                        )
-                    )
-                f, ft = [torch.cat(part, dim=0) for part in zip(*pieces)]
-                adapter.history = None
-                del pieces, weights
-                if index % 9 == 8 or index == 0:
-                    torch.mps.synchronize()
-                    print(
-                        step + 1,
-                        index + 1,
-                        round(time.monotonic() - start, 2),
-                        round(torch.mps.driver_allocated_memory() / 2**30, 2),
-                        flush=True,
-                    )
-            shift, scale = scene.linear(
-                F.silu(vec), "final_layer.adaLN_modulation.1", device
-            ).chunk(2, -1)
-            norm = F.layer_norm(f, (2048,), eps=1e-6)
-            v = scene.linear(
-                norm * (1 + scale[:, None]) + shift[:, None],
-                "final_layer.linear",
-                device,
-            )
-            x = xt + (s2 - s) * v
+            x = predict(xt, None if shared else owners, s, s2)
             if shared:
                 x = x.index_select(0, owners)
             arr = x.reshape(-1, *SHAPE).cpu().numpy()
@@ -268,6 +191,115 @@ def sample(root, stage="sample"):
                 raise ValueError("Nonfinite ODE result")
             np.save(folder / f"step-{step + 1}.npy", arr)
             print("step", step + 1, s, s2, float(arr.std()), digest(arr), flush=True)
+
+
+@contextmanager
+def denoiser(z, *, keep):
+    """Share one frozen history across calls. An observer sees only the future."""
+    device = torch.device("mps")
+    helpers = scene.ref._install_upstream_modules(scene.UPSTREAM)
+    cos, sin = helpers[-1].get_nd_rotary_pos_embed(
+        [16, 56, 56], (2, 16, 16), theta=256, use_real=True, device=device
+    )
+    ropes = [(c.reshape(2, 256, -1)) for c in (cos, sin)]
+    past, future = [tuple(c[i] for c in ropes) for i in (0, 1)]
+    w = scene.weight("img_in.proj.weight", device).reshape(2048, 32)
+    b = scene.weight("img_in.proj.bias", device)
+    h = F.linear(torch.from_numpy(z).to(device).reshape(-1, 256, 32), w, b)
+    ht = torch.zeros((len(z), 1, 2048), device=device)
+    vec0 = time_vector(0, device).expand(len(z), -1)
+    adapter = SegmentAttention()
+    old = scene.block_adapter
+    scene.block_adapter = adapter
+    blocks, memories = [], []
+    start = time.monotonic()
+
+    def predict(xt, owners, s, s2, observe=None, *, patch=None):
+        nonlocal h, ht
+        first = not memories
+        if not first and not keep:
+            raise RuntimeError("This denoiser was created for one evaluation")
+        step = predict.count
+        predict.count += 1
+        f = F.linear(xt, w, b)
+        ft = torch.zeros((len(f), 1, 2048), device=device)
+        vec = time_vector(s * 1000, device)
+        for index in range(54):
+            if patch is not None:
+                f = patch(f)
+            if first:
+                block = scene.make_block(index, helpers, device).bfloat16()
+                if keep:
+                    blocks.append(block)
+            else:
+                block = blocks[index]
+            # Only block parameters are stored rounded. Compute in FP32.
+            weights = {name: p.float() for name, p in block.named_parameters()}
+            if first:
+                adapter.read_history = False
+                h, ht = torch.func.functional_call(
+                    block,
+                    weights,
+                    (h, ht, vec0, vec0),
+                    dict(freqs_cis=past, text_mask=None),
+                )
+                memories.append(adapter.history)
+            adapter.read_history = True
+            pieces = []
+            middle = []
+
+            def tap(module, args):
+                middle.append(args[0])
+
+            handle = block.img_norm2.register_forward_pre_hook(tap) if observe else None
+            for off in range(0, len(f), 12):
+                sl = slice(off, off + 12)
+                adapter.history = (
+                    memories[index]
+                    if owners is None
+                    else tuple(v.index_select(0, owners[sl]) for v in memories[index])
+                )
+                time_emb = vec.expand(len(f[sl]), -1)
+                pieces.append(
+                    torch.func.functional_call(
+                        block,
+                        weights,
+                        (f[sl], ft[sl], time_emb, time_emb),
+                        dict(freqs_cis=future, text_mask=None),
+                    )
+                )
+            if handle:
+                handle.remove()
+                if len(middle) != len(pieces):
+                    raise ValueError("Residual hook count mismatch")
+                observe(index, f, torch.cat(middle), torch.cat([a for a, _ in pieces]))
+            f, ft = [torch.cat(part, dim=0) for part in zip(*pieces)]
+            adapter.history = None
+            del pieces, weights
+            if index % 9 == 8 or index == 0:
+                torch.mps.synchronize()
+                print(
+                    step + 1,
+                    index + 1,
+                    round(time.monotonic() - start, 2),
+                    round(torch.mps.driver_allocated_memory() / 2**30, 2),
+                    flush=True,
+                )
+        shift, scale = scene.linear(
+            F.silu(vec), "final_layer.adaLN_modulation.1", device
+        ).chunk(2, -1)
+        norm = F.layer_norm(f, (2048,), eps=1e-6)
+        v = scene.linear(
+            norm * (1 + scale[:, None]) + shift[:, None],
+            "final_layer.linear",
+            device,
+        )
+        x = xt + (s2 - s) * v
+        return x
+
+    predict.count = 0
+    try:
+        yield predict
     finally:
         scene.block_adapter = old
 
