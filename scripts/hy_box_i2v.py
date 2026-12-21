@@ -234,6 +234,10 @@ def run(root, seeds, *, output=None, probe=None):
 
         with torch.autocast(device_type=DEVICE, dtype=DTYPE, cache_enabled=False):
             forward(history, texts[0], CACHE_SIGMA, True)
+            prepare = getattr(probe, "prepare", None)
+            if prepare is not None:
+                # Explore T1 with a read-only T0 cache before running the arms.
+                prepare(forward, captions, initial)
             for name, caption in (plan or {k: k for k in captions}).items():
                 txt = captions[caption]
                 x = initial.clone()

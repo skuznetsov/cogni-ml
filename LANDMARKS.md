@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab HyNomas motion components, 2026-12-21]
+
+[Paired first-step interventions in blocks 24–39](docs/hy_box_i2v_sparse.md).
+156 block/head pairs, FFNs 28–29 and 1,013 pair-ranked visual tokens
+gave 0.95 / 24.82 / 28.20 px horizontal path RMSE on 9017 / 35161 /
+52489. Only 9017 was used to prune. Whole-state transfer after 39 gave
+0.33 / 4.41 / 0.30 px and also moved the 52489 table by 4.34 px.
+The first-step distance admitted a 26.92 px pilot failure. Require
+decoded tracks and separate scene checks. Test a fixed camera with
+different recipient and donor markings before claiming isolated motion.
+Refresh for new weights, prompt pairs, schedules, grid or tracker.
+
 ### [Scene Lab HyNomas trajectory transfer, 2026-12-21]
 
 [Fixed-photo layer traces and splice controls](docs/hy_box_i2v_layers.md).
