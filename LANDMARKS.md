@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab token graph and mechanics, 2026-12-20]
+
+[Graph readout and controls](docs/qwen4_drag_graph.md), frozen block 5.
+On 288 novel mechanism drags, local balanced accuracy was 94.1% but
+only 10/52 moving-link cuts were detected. Across three seeds A lost to
+its self-only control (33.35 vs 32.12 px). The slider's known axis cut
+error from 51.45 to 25.61 px in a privileged diagnostic. Studio transfers
+remain hypothetical. B component motion leaked 30.40 px onto ninja
+backgrounds. Keep offline. Test predicted axes and pivots with neighbor
+drift and opposite-direction controls. Recheck after source, label,
+encoder, readout or split changes.
+
 ### [Scene Lab click-conditioned drag fields, 2026-12-20]
 
 [Two shared motion readouts](docs/qwen4_drag_fields.md) used frozen

@@ -375,5 +375,6 @@ def make_scene(category: str, split: str, index: int, gestures: int = 4) -> dict
         "flow": np.asarray(flows, np.float32),
         "object_mask": object_mask,
         "anchor_mask": anchor_mask,
+        "part_ids": sample,
         "template": template,
     }
