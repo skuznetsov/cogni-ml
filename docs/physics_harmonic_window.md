@@ -10,8 +10,9 @@ list of `HarmonicWindow::Angle.new(a, b, c, rest_rad, k)` and `torsions:`
 as a list of `HarmonicWindow::Torsion.new(a, b, c, d, n, phase_rad, k)`.
 For direct interactions pass one `Particle.new(charge, sigma_nm, epsilon)`
 per atom as `nonbonded:`, plus any `PairException.new(a, b, charge_product,
-sigma_nm, epsilon)` records as `exceptions:`. At least one bond, angle,
-torsion or nonbonded pair is required. Each `run` supplies fresh flat
+sigma_nm, epsilon)` records as `exceptions:`. For implicit solvent, pass
+the finalized `obc2:` sites below. Supply at least one force channel
+besides the optional tether. Each `run` supplies fresh flat
 Float64 xyz positions (nm), velocities (nm/ps), standard-normal innovations
 (step, atom, xyz), and optionally one tether to a fixed point. Empty noise
 requests just the force and energy. Close the window in an `ensure` block.
@@ -19,11 +20,12 @@ See [the matched example](../spec/physics_harmonic_window_spec.cr) for usage.
 
 Two compiled graphs share the same buffers:
 
-- Evaluate bonds, angles, periodic torsions, direct nonbonded interactions and
+- Evaluate bonds, angles, periodic torsions, direct interactions, OBC2 and
   the tether from one snapshot into disjoint ranges of a private Metal
   scratch page. Each bond or unordered nonbonded pair has one
   signed slot, each angle three endpoint slots and each torsion four.
-  Only the first site carries energy. Gather contributions in fixed order
+  Only the first site carries energy for those terms. OBC2 has one slot
+  per atom, splitting pair energy equally. Gather contributions in fixed order
   without atomics on forces. Absent bonded channels dispatch no kernel.
 - Kick, drift, thermostat, drift, reevaluate the force channels and kick.
   The GPU advances the noise index. The host encodes this graph once per
@@ -33,8 +35,8 @@ Two compiled graphs share the same buffers:
 
 The workspace is fixed at construction. No model-specific pool, per-step
 Metal buffer allocation, or CPU force fallback. Only the final state is
-returned. This is not a force-field replacement: no implicit solvent,
-constraints, or growth. Before using another
+returned. This is not a force-field replacement: no constraints or
+growth, and only the OBC2 variant below. Before using another
 term in a trajectory, compare its isolated forces and energy at fixed
 coordinates. Measure speed only against an equivalent model and output policy.
 
@@ -81,8 +83,8 @@ recheck when the kernel, packing, precision or force-field export changes.
 
 ## Direct nonbonded extension: verification contract
 
-Fixed nonperiodic NoCutoff topology only: no switching, parameter offsets,
-GB solvent or long-range corrections. Once at construction, mix ordinary
+Fixed nonperiodic NoCutoff topology only: no switching, parameter offsets
+or long-range corrections. Solvent is a separate channel. At construction, mix ordinary
 charges (e) by product, sigma (nm) by arithmetic mean and epsilon (kJ/mol)
 by geometric mean. Exceptions **replace** these three values, including
 the charge product (e²); supply all exclusions and scaled pairs explicitly.
@@ -100,12 +102,35 @@ max errors 0.00026153 kJ/mol and 0.00177941 kJ/mol/nm, component RMSE
 checks also passed. This covers fixed capped SA/SAS coordinates only;
 rerun after changes to the export, kernel, precision or scratch layout.
 
+## OBC2 solvent: verification contract
+
+Pass one `OBC2Particle.new(charge, offset_radius_nm, scaled_radius_nm)`
+per atom as `obc2:`. These are finalized CustomGBForce values: charge in e,
+radius minus 0.009 nm, and that offset radius times the screening factor.
+This implements the AG-2L OBC2 + ACE potential only (solute/solvent
+dielectrics 1/78.5, zero salt, nonperiodic NoCutoff). All distinct pairs
+participate, including pairs excluded or scaled in the direct channel.
+
+Three Metal passes recompute Born radii, evaluate energy and its explicit
+and radius derivatives, then propagate both directed shielding derivatives
+into each atom's force. This takes O(N²) work and O(N) extra scratch per
+evaluation, without intermediate host readback. Coincident sites invalidate
+the window. The [tests](../spec/physics_obc2_spec.cr) cover neutral ACE,
+charged and nested sites, rejected geometry and 12 mixed resident steps.
+
+On Apple M2 Max vs OpenMM 8.6.1 Reference, `--channel obc2` passed the
+angle limits on 16,008 saved AG-2L frames: absolute errors at most
+0.00051381 kJ/mol and 0.00051080 kJ/mol/nm, component RMSE below
+0.00005349 kJ/mol/nm. Rerun after changing the model, archive, packing,
+kernel or precision. This is not a trajectory or throughput benchmark.
+
 ## Check on Apple Silicon
 
 ```sh
 make build/bridge.o
 crystal spec spec/physics_harmonic_window_spec.cr spec/physics_periodic_torsion_spec.cr \
-  spec/physics_nonbonded_spec.cr spec/compute_graph_spec.cr spec/compute_graph_schedule_spec.cr \
+  spec/physics_nonbonded_spec.cr spec/physics_obc2_spec.cr \
+  spec/compute_graph_spec.cr spec/compute_graph_schedule_spec.cr \
   --link-flags="$PWD/build/bridge.o -framework Metal -framework Foundation -lc++ -fuse-ld=/usr/bin/ld"
 ```
 

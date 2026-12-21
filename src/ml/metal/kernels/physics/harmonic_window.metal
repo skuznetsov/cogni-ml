@@ -117,6 +117,107 @@ kernel void physics_nonbonded(device const packed_float3 *x [[buffer(0)]],
     out[i] = float4(d * radial, coulomb + lj6 * (s6 - 1.0f));
 }
 
+// AG-2L CustomGBForce (OBC2, ACE, zero salt). Each lane owns one site.
+// I_ij is directed: shielding by j uses i's offset and j's scaled radius.
+// Return (I_ij, dI_ij/dr). The upper-limit terms in the derivative cancel;
+// the lower-limit term survives only for a site fully inside its neighbour.
+inline float2 obc2_integral(float r, float offset, float scaled) {
+    float upper = r + scaled;
+    if (upper <= offset) return float2(0.0f);
+    float lower = max(offset, abs(r - scaled));
+    float a = 1.0f / lower, b = 1.0f / upper;
+    float diff = b*b - a*a;
+    float t = scaled / r;
+    float log_term = log(lower / upper) / r;
+    float value = 0.5f * (a - b + 0.25f * (r - scaled*t) * diff + 0.5f * log_term);
+    float deriv = 0.125f * (1.0f + t*t) * diff - 0.25f * log_term / r;
+    if (scaled - r > offset) deriv += a*a;
+    return float2(value, deriv);
+}
+
+kernel void physics_obc2_radii(device const packed_float3 *x [[buffer(0)]],
+                               device const packed_float3 *sites [[buffer(1)]],
+                               device float2 *born [[buffer(2)]],
+                               device atomic_uint *singular [[buffer(3)]],
+                               uint i [[thread_position_in_grid]],
+                               uint n [[threads_per_grid]]) {
+    float offset = sites[i].y;
+    float I = 0.0f;
+    for (uint j = 0; j < n; ++j) {
+        if (i == j) continue;
+        float r = length(float3(x[j]) - float3(x[i]));
+        if (!(r > 0.0f)) {
+            atomic_store_explicit(singular, 1u, memory_order_relaxed);
+            continue;
+        }
+        I += obc2_integral(r, offset, sites[j].z).x;
+    }
+    float psi = I * offset;
+    float radius = offset + 0.009f;
+    float t = tanh(psi * (1.0f + psi * (-0.8f + 4.85f*psi)));
+    float invB = 1.0f / offset - t / radius;
+    if (!(invB > 0.0f)) atomic_store_explicit(singular, 1u, memory_order_relaxed);
+    float B = 1.0f / invB;
+    float dB = B*B * (1.0f - t*t) * offset/radius * (1.0f + psi * (-1.6f + 14.55f*psi));
+    born[i] = float2(B, dB);
+}
+
+// Compute the explicit radial forces at fixed B and the complete dE/dI.
+// Pair energy is split between endpoints, but each local derivative is full.
+kernel void physics_obc2_energy(device const packed_float3 *x [[buffer(0)]],
+                                device const packed_float3 *sites [[buffer(1)]],
+                                device const float2 *born [[buffer(2)]],
+                                device float *chain [[buffer(3)]],
+                                device float4 *out [[buffer(4)]],
+                                uint i [[thread_position_in_grid]],
+                                uint n [[threads_per_grid]]) {
+    // CustomGB uses its own literal, distinct from the direct Coulomb term.
+    const float prefactor = 138.935485f * (1.0f - 1.0f/78.5f);
+    float q = sites[i].x, B = born[i].x, radius = sites[i].y + 0.009f;
+    float self_energy = -0.5f * prefactor * q*q / B;
+    float ratio = radius / B;
+    float cube = ratio * ratio * ratio;
+    float surface = 28.3919551f * (radius + 0.14f) * (radius + 0.14f) * cube * cube;
+    float energy = self_energy + surface;
+    float dEdB = -(self_energy + 6.0f * surface) / B;
+    float3 force = 0.0f;
+    for (uint j = 0; j < n; ++j) {
+        if (i == j) continue;
+        float3 d = float3(x[j]) - float3(x[i]);
+        float r2 = dot(d, d), product = B * born[j].x;
+        float u = 0.25f * r2 / product, atten = exp(-u);
+        float f2 = r2 + product * atten;
+        float pair = prefactor * q * sites[j].x * rsqrt(f2);
+        float grad = pair / f2;
+        energy -= 0.5f * pair;
+        force += d * (grad * (1.0f - 0.25f * atten));
+        dEdB += 0.5f * grad * born[j].x * atten * (1.0f + u);
+    }
+    chain[i] = dEdB * born[i].y;
+    out[i] = float4(force, energy);
+}
+
+// Both directed shielding integrals change when a pair moves. Unlike the
+// direct nonbonded channel, this pass has no topological exclusions.
+kernel void physics_obc2_chain(device const packed_float3 *x [[buffer(0)]],
+                               device const packed_float3 *sites [[buffer(1)]],
+                               device const float *chain [[buffer(2)]],
+                               device float4 *out [[buffer(3)]],
+                               uint i [[thread_position_in_grid]],
+                               uint n [[threads_per_grid]]) {
+    float3 force = 0.0f;
+    for (uint j = 0; j < n; ++j) {
+        if (i == j) continue;
+        float3 d = float3(x[j]) - float3(x[i]);
+        float r = length(d);
+        if (!(r > 0.0f)) continue; // already flagged in the radii pass
+        float ij = obc2_integral(r, sites[i].y, sites[j].z).y;
+        float ji = obc2_integral(r, sites[j].y, sites[i].z).y;
+        force += d * ((chain[i]*ij + chain[j]*ji) / r);
+    }
+    out[i] += float4(force, 0.0f);
+}
+
 kernel void physics_tether(device const packed_float3 *x [[buffer(0)]],
                            constant float4 &target [[buffer(1)]],
                            constant uint &atom [[buffer(2)]],

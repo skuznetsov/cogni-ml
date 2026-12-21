@@ -19,6 +19,9 @@ module ML::Physics
     # replaces the mixed parameters; its first coefficient is already in e².
     record Particle, charge : Float64, sigma_nm : Float64, epsilon : Float64
     record PairException, a : Int32, b : Int32, charge_product : Float64, sigma_nm : Float64, epsilon : Float64
+    # Finalized CustomGBForce values: e, radius minus 0.009 nm, and that
+    # offset radius multiplied by the atomic screening factor.
+    record OBC2Particle, charge : Float64, offset_radius_nm : Float64, scaled_radius_nm : Float64
     private COULOMB = 138.93545764438198 # OpenMM ONE_4PI_EPS0, kJ nm/(mol e²)
     record Tether, atom : Int32, target_nm : Tuple(Float64, Float64, Float64), k : Float64
     record State, positions : Array(Float32), velocities : Array(Float32),
@@ -36,6 +39,9 @@ module ML::Physics
     class SingularPair < Exception
     end
 
+    class SingularOBC2 < Exception
+    end
+
     private SOURCE = {{ read_file("#{__DIR__}/../metal/kernels/physics/harmonic_window.metal") }}
     @buffers = {} of Symbol => MetalBuffer
     {% unless flag?(:cpu_only) %}
@@ -50,8 +56,12 @@ module ML::Physics
     def initialize(masses : Array(Float64), bonds : Array(Bond), @max_steps : Int32,
                    dt_ps : Float64, gamma_per_ps : Float64, kt : Float64,
                    *, angles : Array(Angle) = [] of Angle, torsions : Array(Torsion) = [] of Torsion,
-                   nonbonded : Array(Particle) = [] of Particle, exceptions : Array(PairException) = [] of PairException)
+                   nonbonded : Array(Particle) = [] of Particle, exceptions : Array(PairException) = [] of PairException,
+                   obc2 : Array(OBC2Particle) = [] of OBC2Particle)
       @atoms = masses.size
+      unless obc2.empty? || obc2.size == @atoms
+        raise ArgumentError.new("invalid OBC2 particle roster")
+      end
       unless (nonbonded.empty? && exceptions.empty?) || (nonbonded.size == @atoms && @atoms >= 2)
         raise ArgumentError.new("invalid nonbonded particle roster")
       end
@@ -63,8 +73,10 @@ module ML::Physics
       torsion_start = torsions.empty? ? angle_end : (angle_end + 15) & ~15_i64
       torsion_end = torsion_start + 4_i64 * torsions.size
       pair_start = pairs == 0 ? torsion_end : (torsion_end + 15) & ~15_i64
-      slots = pair_start + pairs
-      incidence_count = 2_i64 * (bonds.size + pairs) + 3_i64 * angles.size + 4_i64 * torsions.size
+      pair_end = pair_start + pairs
+      solvent_start = obc2.empty? ? pair_end : (pair_end + 15) & ~15_i64
+      slots = solvent_start + obc2.size
+      incidence_count = 2_i64 * (bonds.size + pairs) + 3_i64 * angles.size + 4_i64 * torsions.size + obc2.size
       unless @atoms > 0 && @max_steps > 0 && 3_i64 * @atoms * @max_steps <= Int32::MAX &&
              3_i64 * pairs <= Int32::MAX &&
              0 < slots <= Int32::MAX && incidence_count <= Int32::MAX
@@ -123,6 +135,16 @@ module ML::Physics
         end
       end
       pair_ends, pair_params = pack_pairs(nonbonded, exceptions, incidence, pair_start.to_i)
+      solvent_params = [] of Float32
+      obc2.each_with_index do |site, i|
+        radius = scalar(site.offset_radius_nm)
+        scaled = scalar(site.scaled_radius_nm)
+        unless radius > 0 && scaled > 0
+          raise ArgumentError.new("invalid OBC2 radii")
+        end
+        solvent_params << scalar(site.charge) << radius << scaled
+        incidence[i] << solvent_start.to_i + i + 1
+      end
       offsets = [0]
       incidence.each { |row| offsets << offsets.last + row.size }
 
@@ -151,6 +173,10 @@ module ML::Physics
             upload(:pair_params, pair_params)
             reserve(:singular_pair, 1)
           end
+          unless obc2.empty?
+            upload(:obc2, solvent_params)
+            reserve(:singular_obc2, 1)
+          end
           upload(:offsets, offsets)
           upload(:ids, incidence.flatten)
           upload(:coeff, coeff)
@@ -163,10 +189,15 @@ module ML::Physics
           reserve(:cursor, 1)
           # CogniGraph tracks byte ranges of one private scratch page.
           external_offset = (16_i64 * slots + 255) & ~255_i64
-          reserve(:scratch, external_offset // 4 + 4_i64 * @atoms, StorageMode::Private)
+          scratch_bytes = external_offset + 16_i64 * @atoms
+          born_offset = (scratch_bytes + 255) & ~255_i64
+          chain_offset = (born_offset + 8_i64 * @atoms + 255) & ~255_i64
+          scratch_bytes = chain_offset + 4_i64 * @atoms unless obc2.empty?
+          reserve(:scratch, scratch_bytes // 4, StorageMode::Private)
           layout = {edges: bonds.size, angles: angles.size, angle_start: angle_start,
                     torsions: torsions.size, torsion_start: torsion_start, pairs: pairs.to_i,
-                    pair_start: pair_start, slots: slots, offset: external_offset}
+                    pair_start: pair_start, slots: slots, offset: external_offset,
+                    solvent: 16_i64 * solvent_start, born: born_offset, chain: chain_offset}
           add_forces(@initial, layout)
           @initial.compile!
           add_drift(half_dt, decay.to_f32)
@@ -220,16 +251,19 @@ module ML::Physics
           angle_error = @buffers[:singular_angle]?
           torsion_error = @buffers[:singular_torsion]?
           pair_error = @buffers[:singular_pair]?
+          solvent_error = @buffers[:singular_obc2]?
           bond_error.contents.as(Int32*).value = 0 if bond_error
           angle_error.contents.as(Int32*).value = 0 if angle_error
           torsion_error.contents.as(Int32*).value = 0 if torsion_error
           pair_error.contents.as(Int32*).value = 0 if pair_error
+          solvent_error.contents.as(Int32*).value = 0 if solvent_error
 
           submit(steps)
           raise SingularBond.new("coincident bond endpoints") if bond_error && bond_error.contents.as(Int32*).value != 0
           raise SingularAngle.new("degenerate angle plane") if angle_error && angle_error.contents.as(Int32*).value != 0
           raise SingularTorsion.new("degenerate torsion plane") if torsion_error && torsion_error.contents.as(Int32*).value != 0
           raise SingularPair.new("coincident nonbonded endpoints") if pair_error && pair_error.contents.as(Int32*).value != 0
+          raise SingularOBC2.new("invalid OBC2 separation or Born radius") if solvent_error && solvent_error.contents.as(Int32*).value != 0
           observed = @buffers[:cursor].contents.as(Int32*).value
           raise "incomplete harmonic window" unless observed == steps
           x = @buffers[:x].read(width)
@@ -357,6 +391,7 @@ module ML::Physics
           op.dispatch_1d(layout[:pairs], 64)
         end
       end
+      add_obc2(graph, layout) if @buffers.has_key?(:obc2)
       graph.add_op(pipeline("physics_tether")) do |op|
         op.buffer(@buffers[:x], 0).buffer(@buffers[:target], 1).buffer(@buffers[:atom], 2)
         op.buffer(@buffers[:scratch], 3, Access::Write, offset, 16_i64 * @atoms)
@@ -367,6 +402,31 @@ module ML::Physics
         op.buffer(@buffers[:scratch], 1, Access::Read, offset, 16_i64 * @atoms)
         op.buffer(@buffers[:offsets], 2).buffer(@buffers[:ids], 3)
         op.buffer(@buffers[:forces], 4, Access::Write)
+        op.dispatch_1d(@atoms, 64)
+      end
+    end
+
+    # The three dispatches share the same coordinates. Scratch dependencies
+    # order the two chain-rule passes before the usual force gather.
+    private def add_obc2(graph, layout)
+      scratch = @buffers[:scratch]
+      graph.add_op(pipeline("physics_obc2_radii")) do |op|
+        op.buffer(@buffers[:x], 0).buffer(@buffers[:obc2], 1)
+        op.buffer(scratch, 2, Access::Write, layout[:born], 8_i64 * @atoms)
+        op.buffer(@buffers[:singular_obc2], 3, Access::ReadWrite)
+        op.dispatch_1d(@atoms, 64)
+      end
+      graph.add_op(pipeline("physics_obc2_energy")) do |op|
+        op.buffer(@buffers[:x], 0).buffer(@buffers[:obc2], 1)
+        op.buffer(scratch, 2, Access::Read, layout[:born], 8_i64 * @atoms)
+        op.buffer(scratch, 3, Access::Write, layout[:chain], 4_i64 * @atoms)
+        op.buffer(scratch, 4, Access::Write, layout[:solvent], 16_i64 * @atoms)
+        op.dispatch_1d(@atoms, 64)
+      end
+      graph.add_op(pipeline("physics_obc2_chain")) do |op|
+        op.buffer(@buffers[:x], 0).buffer(@buffers[:obc2], 1)
+        op.buffer(scratch, 2, Access::Read, layout[:chain], 4_i64 * @atoms)
+        op.buffer(scratch, 3, Access::ReadWrite, layout[:solvent], 16_i64 * @atoms)
         op.dispatch_1d(@atoms, 64)
       end
     end
