@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab whole plate and pin, 2026-12-21]
+
+[HyNomas pose controls and directions in blocks 22–31](docs/hy_box_pose.md).
+A matched its clean pose on 36/36 edits and B its stationary pose on
+36/36. Direct B controls matched 36/36 commands. On the decoded pulls
+the A ring moved but the link detached and prints changed. Contact
+and bar short-pull responses had cosine 0.9876. A small history-only
+bar advantage fell from 4/4 to 2/4 after noise reassignment. Keep
+coupling off. Next move the link endpoint with the pin, check joint
+continuity and compare against a broken lookalike. Refresh on driver,
+sampler, source, model, layer window or readout changes.
+
 ### [Scene Lab released joint and neighbor, 2026-12-21]
 
 [54-block HyNomas traces and controls](docs/hy_box_release.md).

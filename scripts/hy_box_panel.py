@@ -62,7 +62,13 @@ def _pin(image, x, y):
     cv2.line(image, (x - 2, y + 1), (x + 2, y - 1), (205, 210, 208), 1, cv2.LINE_AA)
 
 
-def render(layout: int, joint: str) -> np.ndarray:
+def render(layout: int, joint: str, *, actuator=None, dx=0) -> np.ndarray:
+    """An optional isolated plate pose supplies a driver, never a link solution."""
+    if actuator is not None:
+        if actuator not in ("a", "b") or joint != "contact" or not -96 <= dx <= 96:
+            raise ValueError("Only an in-frame isolated plate may be driven")
+    elif dx:
+        raise ValueError("No actuator")
     if layout not in range(4) or joint not in JOINTS:
         raise ValueError("Expected layout 0..3 and contact, rigid or chain")
     rng = np.random.default_rng(4919 + layout * 7919)
@@ -73,16 +79,18 @@ def render(layout: int, joint: str) -> np.ndarray:
         ((107, 104, 89), (119, 81, 133), (67, 129, 124), -17),
     )[layout]
     image = _surface(rng, 512, 512, bg, light)
+    if actuator:
+        table = image.copy()
     for x, color in ((96, a), (256, b)):
         plate = _surface(rng, 160, 160, color, light * 1.4)
         # Fine random scratches are clipped to each plate.
         for _ in range(44):
             px, py = rng.integers(2, 158, 2)
-            dx, dy = rng.integers(-9, 10, 2)
+            step_x, step_y = rng.integers(-9, 10, 2)
             cv2.line(
                 plate,
                 (int(px), int(py)),
-                (int(np.clip(px + dx, 1, 158)), int(np.clip(py + dy, 1, 158))),
+                (int(np.clip(px + step_x, 1, 158)), int(np.clip(py + step_y, 1, 158))),
                 tuple(
                     int(v)
                     for v in np.clip(np.array(color) + rng.integers(-24, 25), 0, 255)
@@ -96,6 +104,18 @@ def render(layout: int, joint: str) -> np.ndarray:
     for i, x in enumerate((144, 208, 304, 368)):
         _marker(image, x, 272, 173 + layout * 53 + i * 991)
         _marker(image, x, 222, 329 + layout * 71 + i * 557)
+    if actuator:
+        # Reuse exactly the original random plate textures. A foreground
+        # plate can hide the other pin; the other plate never translates.
+        active = int(actuator == "b")
+        for k in (1 - active, active):
+            shift = dx if k == active else 0
+            x = (96, 256)[k]
+            table[176:336, x + shift : x + shift + 160] = image[176:336, x : x + 160]
+            pin, y = PINS[k]
+            if k == active or pin != PINS[active][0] + dx:
+                _pin(table, pin + shift, y)
+        return table
     if joint == "rigid":
         cv2.line(image, PINS[0], PINS[1], (34, 40, 43), 12, cv2.LINE_AA)
         cv2.line(image, PINS[0], PINS[1], (151, 163, 166), 8, cv2.LINE_AA)
