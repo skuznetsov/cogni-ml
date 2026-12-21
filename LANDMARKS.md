@@ -6,6 +6,16 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab click-conditioned drag fields, 2026-12-20]
+
+[Two shared motion readouts](docs/qwen4_drag_fields.md) used frozen
+Qwen 4 Vision block 5 without joint names. A scored 9.96 px on 384 new
+synthetic gestures. Five-link chains lost to Gaussian falloff even with
+an exact gate. On 328 hypothetical visible-region drags of Studio cutouts,
+A and B scored 55.87 and 46.41 px against Gaussian 39.67. Keep offline.
+Test the support and response separately on new materials and independently
+moving links. Repeat after encoder, teacher, split or representation changes.
+
 ### [Scene Lab torso-guided joints, 2026-12-20]
 
 [Torso-guided placement](docs/latent_scene_memory.md#torso-guided-shoulder-and-elbow-placement).
