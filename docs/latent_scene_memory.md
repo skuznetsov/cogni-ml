@@ -1335,6 +1335,122 @@ proposal scores, readout.json for fitted estimates, and influence.html
 for both frames. Each map shows raw values on hover. The outlined source
 is excluded from the shared color scale for the selected layer.
 
+### Reading arm links from one Qwen pass
+
+The [seven-block capture](../examples/qwen_image21_scene_heads.cr) uses the
+same Q4 model, cached neutral prefix, noise offsets and 76 encoded inputs
+as the intervention experiment. It saves raw Q/K, post-RMS/RoPE Q/K,
+valid prefix keys and actual per-head attention outputs before the output
+projection. One capture serves every click on that image. The extra passes
+below are diagnostics only. No Studio inference path changes.
+
+**Head selection.** Use zero-based blocks 3 and 6 and 32 heads per block.
+The [offline readout](../scripts/qwen_image21_scene_heads.py) reconstructs
+float32 reference log probabilities including all 12 valid text keys.
+These scores need not reproduce Metal MMA rounding. For each annotated
+palm–elbow and elbow–shoulder link, average the log probabilities in both
+directions. Standardize against other tokens at the same distance (±6 px),
+clip at ±3 and subtract the score at the same positions in the other
+training views. Average over 18 links in nine arms on seven IMG_6321
+frames. Select the top two heads per block and match each to an unused
+head in that block by training RMS of its attention output.
+
+| Selected | Selected in leave-one-frame-out fits | Matched |
+|---|---:|---|
+| B3 H27 | 6/7 | B3 H26 |
+| B3 H05 | 4/7 | B3 H24 |
+| B6 H07 | 4/7 | B6 H16 |
+| B6 H18 | 5/7 | B6 H28 |
+
+Given both candidate positions on 16 two-arm test frames, these four
+heads chose 31/32 elbows from the palm and 23/32 shoulders from the
+elbow. The matched heads got 28 and 14, the mean of all 64 got 28 and
+17, and a different view at the same coordinates got 19 and 16.
+Distance **between token centers** got 26 and 25. This test supplies
+the joints and cannot establish localization.
+
+**Finding unseen coordinates.** Center raw Q, K and aggregated values
+over the image, then unit-normalize each kind and head independently.
+Project the resulting 1,536 features onto the first eight right singular
+vectors of 27 training contrasts (palm, elbow and shoulder against a
+24–48 px annulus). They explain 88.6% of the training contrast energy.
+Fit the previous geometry ridge with incoming/outgoing click edges,
+projected features and their products with the clicked features.
+An exploratory paired decoder additionally scores all 256² joint pairs
+using the training distribution of shoulder offsets from the elbow,
+mirrored according to the candidate forearm. This favors extended arms.
+It was introduced after seeing the large shoulder miss on 078.
+
+| Input | E ≤12 /47 | S ≤12 /47 | Both /47 | Both and closer to own joints /32 |
+|---|---:|---:|---:|---:|
+| Geometry | 24 | 10 | 9 | 6 |
+| Geometry + selected attention | 28 | 14 | 13 | 9 |
+| Geometry + eight features | 28 | 13 | 11 | 7 |
+| Selected attention + rank 8 with geometry | 30 | 12 | 11 | 8 |
+| Same model with another image at the same click | 17 | 9 | 3 | 2 |
+| Random eight axes in place of the learned eight | 27 | 10 | 9 | 5 |
+| Axes 9–16 in place of the first eight | 29 | 16 | 15 | 10 |
+| Paired geometry | 22 | 15 | 14 | 8 |
+| Paired selected + rank 8 | 29 | 15 | 14 | 7 |
+| Paired matched + rank 8 | 31 | 15 | 14 | 7 |
+| Paired selected + rank 8 with another image | 14 | 10 | 5 | 1 |
+
+The final column uses only the 32 arms with two clear annotations.
+On 062 the paired readout missed the lower elbow and shoulder by
+14.5 and 38.3 px. Upper errors were 9.1 and 6.8 px. On 078 the
+upper errors were 11.8 and 9.7 px, down from 11.8 and 54.8 px without
+the pair prior. Lower errors were 1.1 and 10.7 px, but that shoulder
+prediction was closer to the opposite shoulder. Only two of four chains
+passed both tests. Matched heads and other axes remain competitive.
+The readout uses image content, but these measurements do not identify a
+unique connectivity subspace. All 31 test frames show the same figurine,
+and the two hard views were previously inspected.
+
+**Path intervention.** In a [separate diagnostic](../examples/qwen_image21_scene_heads_patch.cr)
+repeat the earlier ±10% H3 changes, restoring the selected heads' value
+aggregates at all image positions before the output projection to their
+unperturbed values. Check the restored and untouched lanes bitwise,
+including a zero-change control. For directions 17 and 29, the number
+of correct H7 chains among known candidates changed from 30 and 26 to
+31 and 26. Matched restoration left both counts unchanged. The own
+elbow response decreased by 3.0% and 1.7%, the opposite elbow by 8.9%
+and 10.2% (geometric mean over 32 arms). Cells at corresponding distances
+decreased by 2.2% and 1.2% versus 5.8% and 7.3%. Location explains part
+of this contrast. The selected heads carry signals to distractors as well.
+Their necessity for arm binding has not been established.
+
+**Replay.** Use the previous intervention directory as PREV with its
+requests, latents and traces. Use the same flags, bundle and resized
+frames. On M2 Max, capture across 38 primary inputs took 275 ms median
+and 315 ms p90 with taps and prefix reuse, excluding startup, VAE and
+file output. Once attention maps and projections were already in memory,
+the Python readout took about 0.19 ms median per click and 0.52 ms
+with pairing. These timings exclude loading and preparing the maps.
+Recompute after any changes to model, preprocessing, taps, labels or split.
+
+~~~sh
+set -e
+mkdir -p "$RUN"
+probe=scripts/qwen_image21_scene_heads.py
+crystal build --release examples/qwen_image21_scene_heads.cr --link-flags="$link" -o "$RUN/heads"
+"$RUN/heads" "$NEUTRAL" "$PREV/vae" "$PREV/images.json" "$RUN/taps" > "$RUN/capture.jsonl"
+"$py" "$probe" select "$PREV" "$RUN"
+"$py" "$probe" evaluate "$PREV" "$RUN"
+"$py" "$probe" click "$RUN" ninja22_078 54 86 --paired
+"$py" scripts/qwen_image21_scene_heads_gallery.py "$RUN/examples.json" "$FRAMES" "$RUN/heads.html"
+crystal build --release examples/qwen_image21_scene_heads_patch.cr --link-flags="$link" -o "$RUN/patch"
+for group in selected control; do
+  for seed in 17 29; do
+    suffix=""
+    if [ "$seed" = 29 ]; then suffix="-29"; fi
+    "$RUN/patch" "$NEUTRAL" "$PREV/vae" "$RUN/patch-requests.json" "$seed" 0.1 \
+      "$RUN/$group-heads.json" > "$RUN/patch-$group$suffix.jsonl"
+  done
+done
+"$py" "$probe" patch "$PREV" "$RUN"
+PYTHONPATH=scripts "$py" -m unittest discover -s spec -p 'qwen_image21_scene_heads_spec.py'
+~~~
+
 ### Transfer and occlusion results
 
 The control uses the old rectangular context on the **same** plate and
