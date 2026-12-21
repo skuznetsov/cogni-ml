@@ -139,11 +139,12 @@ kernel void physics_obc2_radii(device const packed_float3 *x [[buffer(0)]],
                                device const packed_float3 *sites [[buffer(1)]],
                                device float2 *born [[buffer(2)]],
                                device atomic_uint *singular [[buffer(3)]],
-                               uint i [[thread_position_in_grid]],
-                               uint n [[threads_per_grid]]) {
+                               constant uint &width [[buffer(4)]],
+                               uint i [[thread_position_in_grid]]) {
     float offset = sites[i].y;
     float I = 0.0f;
-    for (uint j = 0; j < n; ++j) {
+    uint start = (i / width) * width;
+    for (uint j = start; j < start + width; ++j) {
         if (i == j) continue;
         float r = length(float3(x[j]) - float3(x[i]));
         if (!(r > 0.0f)) {
@@ -169,8 +170,8 @@ kernel void physics_obc2_energy(device const packed_float3 *x [[buffer(0)]],
                                 device const float2 *born [[buffer(2)]],
                                 device float *chain [[buffer(3)]],
                                 device float4 *out [[buffer(4)]],
-                                uint i [[thread_position_in_grid]],
-                                uint n [[threads_per_grid]]) {
+                                constant uint &width [[buffer(5)]],
+                                uint i [[thread_position_in_grid]]) {
     // CustomGB uses its own literal, distinct from the direct Coulomb term.
     const float prefactor = 138.935485f * (1.0f - 1.0f/78.5f);
     float q = sites[i].x, B = born[i].x, radius = sites[i].y + 0.009f;
@@ -181,7 +182,8 @@ kernel void physics_obc2_energy(device const packed_float3 *x [[buffer(0)]],
     float energy = self_energy + surface;
     float dEdB = -(self_energy + 6.0f * surface) / B;
     float3 force = 0.0f;
-    for (uint j = 0; j < n; ++j) {
+    uint start = (i / width) * width;
+    for (uint j = start; j < start + width; ++j) {
         if (i == j) continue;
         float3 d = float3(x[j]) - float3(x[i]);
         float r2 = dot(d, d), product = B * born[j].x;
@@ -203,10 +205,11 @@ kernel void physics_obc2_chain(device const packed_float3 *x [[buffer(0)]],
                                device const packed_float3 *sites [[buffer(1)]],
                                device const float *chain [[buffer(2)]],
                                device float4 *out [[buffer(3)]],
-                               uint i [[thread_position_in_grid]],
-                               uint n [[threads_per_grid]]) {
+                               constant uint &width [[buffer(4)]],
+                               uint i [[thread_position_in_grid]]) {
     float3 force = 0.0f;
-    for (uint j = 0; j < n; ++j) {
+    uint start = (i / width) * width;
+    for (uint j = start; j < start + width; ++j) {
         if (i == j) continue;
         float3 d = float3(x[j]) - float3(x[i]);
         float r = length(d);
@@ -222,8 +225,9 @@ kernel void physics_tether(device const packed_float3 *x [[buffer(0)]],
                            constant float4 &target [[buffer(1)]],
                            constant uint &atom [[buffer(2)]],
                            device float4 *external [[buffer(3)]],
+                           constant uint &width [[buffer(4)]],
                            uint i [[thread_position_in_grid]]) {
-    float3 d = i == atom ? target.xyz - float3(x[i]) : float3(0.0f);
+    float3 d = i % width == atom ? target.xyz - float3(x[i]) : float3(0.0f);
     external[i] = float4(target.w * d, 0.5f * target.w * dot(d, d));
 }
 
