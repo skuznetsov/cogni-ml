@@ -1459,14 +1459,13 @@ Qwen3-VL patch preparation, position interpolation and spatial RoPE, with
 the Qwen 4 patch layout, 27 bidirectional blocks and 2048-wide merger.
 Crystal handles PNG preparation and the [click readout](../benchmarks/image_studio/qwen4_vision_click.cr).
 Metal runs the patch projection, transformer and merger. The MLP uses
-16 zero channels after 4304 to keep the second projection on the K32
-path. K and V reuse the two temporary buffers after QKV projection.
+48 zero channels after 4304 so both projections use blocked BF16 matrices
+with the same K32 reduction order for the learned channels.
 This is a standalone tower for a single already-sized image, without a
 language model, video input or a change to Studio's default rig.
 
 Dimensions must be multiples of 32 with 65,536 to 1,048,576 pixels in
-total. At 4096 patches the attention score row uses 16 KiB of threadgroup
-memory. Qwen3-VL retains its previous edit limit. The trained probe is
+total. Qwen3-VL retains its previous edit limit. The trained probe is
 specific to 256 × 256 inputs and palm coordinates on the original 192 ×
 192 crop. A tap is the residual stream **after** a block, before spatial
 merging, in 2 × 2 group order. These experiments do not isolate Q vectors
@@ -1509,7 +1508,7 @@ The unpaired readout sometimes maps both palms to the same joint.
 Test joint assignment across both arms on fresh views before choosing
 a block for automatic manipulation.
 
-Direct and cached Crystal inference agreed exactly on 47 clicks, with
+At `2bc3445a`, direct and cached Crystal inference agreed on 47 clicks, with
 maximum coordinate deviation below 5e-7 px from the offline readout.
 Across 30 warm frames the median from PNG read through prediction was
 59.9 ms, including 50.5 ms GPU and 3.9 ms for projection and readout
@@ -1518,6 +1517,66 @@ file caches. Peak process RSS was 2.02 GiB. Reusing a projected frame
 took 0.088 ms median per click over 940 calls, excluding UI and I/O.
 The separate 1024 × 1024 pattern took 16.65 s GPU in capture mode.
 Do not extrapolate the small-crop latency to full-resolution frames.
+
+**Ordered attention and prefixes.** An isolated five-block profile of
+the original tower at 4096 patches measured 627 ms per attention block
+against 18 ms for QKV, output and both MLP projections combined. At
+256 patches the MLP cost more than attention.
+
+The [vision kernels](../src/ml/metal/kernels/qwen4/vision.metal) reuse
+K/V across queries as in [Qwen 4](../src/ml/metal/kernels/qwen4/attention_flash.metal)
+and separate packed score calculation from ordered value accumulation
+as in [Inkling 2](../src/ml/metal/kernels/inkling2/inkling2_prefill_ordered.metal).
+Each of 16 bidirectional heads has 72 channels. RoPE packs Q/K by channel
+and V by patch. Eight queries share each read of four keys. Softmax keeps
+the original 128-thread reduction and each output accumulates all values
+in ascending patch order. An incomplete tile duplicates four queries
+and discards those outputs. The key span is always the real patch count.
+No causal mask, FP16 cache or online softmax is used. A 2048-query panel
+needs at most 32 MiB inside the existing QKV/MLP scratch allocation.
+Resident Metal allocation grew from 850.6 to 854.0 MiB with MLP padding.
+
+On M2 Max, byte comparisons against the prior native implementation passed
+for all 2204 tensors on 76 Scene Lab inputs and 261 tensors in a separate
+nine-input sweep (including 062 and 078 again, a 34 × 34 patch grid and
+the maximum grid). The five stored CPU reference cases passed all 145
+comparisons with maximum relative RMS 1.80e-5. A synthetic 18 × 18 grid
+passed the Metal API and shader validation test. Recheck after changes
+to the checkpoint, kernel compiler, tile geometry or buffer lifetimes.
+
+**Full tower latency on M2 Max.** Run the old and new release executables
+in ABBA then BAAB order. Each process encoded the same 31 crops and
+four 512, two 768 and one 1024 square patterns, without taps or readout.
+Discard the first four crops and take the median per size, then the median
+of four runs per version. All merged outputs matched. Times in ms exclude
+model loading and file writes. Wall time includes PNG input and encoding.
+
+| Side | GPU before | GPU after | GPU speedup | Wall before | Wall after |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 | 63.9 | 42.2 | 1.51× | 70.0 | 47.8 |
+| 512 | 621.3 | 208.8 | 2.98× | 640.0 | 225.3 |
+| 768 | 2835.6 | 823.7 | 3.44× | 2876.8 | 864.1 |
+| 1024 | 18135.1 | 2357.4 | 7.69× | 18223.6 | 2421.5 |
+
+Concurrent host work varied. The four 1024 GPU times spanned 18.07–18.36 s
+before and 1.46–2.59 s after. These are observed ranges on a shared host.
+Maximum process RSS across these runs was 2.05 GiB before and 2.08 GiB
+after. Median model load was 850 and 858 ms respectively, with a
+12.3 s outlier on the new build. There is no cold-start speedup claim.
+
+`encode_until` and `--stop-at N` return the hidden state after zero-based
+block N without running later blocks or the merger. Use an exact matching
+readout. A block-5 prefix cannot feed a predictor fitted on block 22.
+Blocks 0, 5, 22 and 26 matched the corresponding full captures byte for
+byte. All 47 block-22 predictions matched the full tower. This shortens
+the work on a new frame. A cached click on an unchanged frame still
+requires only the readout.
+
+In a separate forward/reverse pass over the same 31 crops, the median
+PNG-to-prediction time after four warmups was 80.6 ms originally, 62.5 ms
+for the new full tower and 50.2 ms stopping at block 22. Stopping at
+block 5 took 15.0 ms from PNG to features alone (9.8 ms GPU). These
+timings exclude model load, disk output and UI latency.
 
 **Replay.** Set MODEL to the MLX directory, PREV to the earlier
 intervention directory containing images.json and requests, FRAMES to
@@ -1541,6 +1600,10 @@ done
 VECLIB_MAXIMUM_THREADS=1 OPENBLAS_NUM_THREADS=1 "$py" scripts/qwen4_vision_scene_probe.py \
   --taps "$RUN/taps" --images "$PREV/images.json" --requests "$PREV/requests" --output "$RUN"
 "$RUN/vision" "$MODEL" "$RUN/palms.json" "$RUN/direct" --readout "$RUN/readout.json" > "$RUN/direct.jsonl"
+"$RUN/vision" "$MODEL" "$RUN/palms.json" "$RUN/early" --stop-at 22 --readout "$RUN/readout.json" > "$RUN/early.jsonl"
+for file in "$RUN"/early/*.layer22.f32; do cmp "$file" "$RUN/taps/${file##*/}"; done
+crystal build --release spec/qwen4_vision_metal_spec.cr --link-flags="$link" -o "$RUN/metal_spec"
+QWEN4_VISION_MODEL="$MODEL" MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 "$RUN/metal_spec"
 "$RUN/click" "$RUN/readout.json" "$RUN/taps" "$RUN/clicks.json" > "$RUN/cached.json"
 "$py" scripts/qwen_image21_scene_heads_gallery.py "$RUN/examples.json" "$FRAMES" "$RUN/vision.html"
 crystal spec spec/qwen4_vision_click_spec.cr spec/qwen4_vision_weights_spec.cr spec/qwen3vl_vision_spec.cr

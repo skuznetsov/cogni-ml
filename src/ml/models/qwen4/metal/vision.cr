@@ -15,18 +15,21 @@ module ML::GGUF::Qwen4::Metal
     alias Processor = ML::GGUF::Qwen3VLVision
     record Result, merged_features : Array(Float32), grid_height : Int32,
       grid_width : Int32, taps : Hash(Int32, Array(Float32)), gpu_ms : Float64?
+    record PrefixResult, hidden : Array(Float32), grid_height : Int32,
+      grid_width : Int32, gpu_ms : Float64?
     private record Pair, weight : Buffer, bias : Buffer
     private record Block, norm1 : Pair, qkv : Pair, proj : Pair, norm2 : Pair, fc1 : Pair, fc2 : Pair
     private record Merger, norm : Pair, fc1 : Pair, fc2 : Pair
 
     private SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen4/vision.metal") }}
-    # Reserve at most 16 KiB per attention row (4096 patches). The
-    # standalone vision tower does not need a slot for a text token.
+    # Preserve the standalone tower's validated 4096-patch input limit.
     private MAX_IMAGE_SLOTS = 1024_i64
     private H = Weights::HIDDEN_SIZE
-    # The MLP width is 4304. Zero padding the 16 missing columns keeps FC2
-    # on the same K32 BF16 matrix kernel without changing the learned weights.
-    private FF = ((Weights::INTERMEDIATE_SIZE + 31) // 32) * 32
+    # Rounding 4304 up to a multiple of 64 channels gives FC1 and FC2
+    # the same blocked BF16 path. Only zero columns enter the added K32 step.
+    private FF = ((Weights::INTERMEDIATE_SIZE + 63) // 64) * 64
+    # At most 32 MiB at 4096 patches, within the existing rows x FF buffer.
+    private QUERY_PANEL = 2048
     private M = Weights::MERGED_SIZE
     private D = Weights::OUTPUT_SIZE
     private PATCH = Qwen3VLVisionWeights::PATCH_INPUT_SIZE
@@ -122,14 +125,26 @@ module ML::GGUF::Qwen4::Metal
     end
 
     def encode(rgba : Bytes, width : Int32, height : Int32, *, capture : Bool = false, tap_layer : Int32? = nil) : Result
+      run(rgba, width, height, capture, tap_layer, nil).as(Result)
+    end
+
+    # Stop immediately after the requested block's residual update. A prefix
+    # carries no merged representation and cannot be used as an LLM input.
+    def encode_until(rgba : Bytes, width : Int32, height : Int32, block : Int32) : PrefixResult
+      run(rgba, width, height, false, nil, block).as(PrefixResult)
+    end
+
+    private def run(rgba : Bytes, width : Int32, height : Int32,
+                    capture : Bool, tap_layer : Int32?, stop_at : Int32?) : Result | PrefixResult
       @guard.synchronize do
         raise "Qwen4 Vision is closed" if @closed
-        if tap_layer && !tap_layer.in?(0...Weights::NUM_LAYERS)
+        layer = stop_at || tap_layer
+        if layer && !layer.in?(0...Weights::NUM_LAYERS)
           raise ArgumentError.new("vision tap outside block range")
         end
         scratch = Buffers.new
         begin
-          forward(Processor.prepare_rgba(rgba, width, height, max_image_slots: MAX_IMAGE_SLOTS), scratch, capture, tap_layer)
+          forward(Processor.prepare_rgba(rgba, width, height, max_image_slots: MAX_IMAGE_SLOTS), scratch, capture, tap_layer, stop_at)
         ensure
           scratch.close
         end
@@ -150,8 +165,8 @@ module ML::GGUF::Qwen4::Metal
 
     private def linear(e : Encoder, x : Buffer, pair : Pair, dest : Buffer, rows : Int32,
                        k : Int32, n : Int32, mode = Finish::Bias, skip : Buffer? = nil)
-      # Only token-independent projections may be chunked. Attention always
-      # sees the complete sequence, including keys across a chunk boundary.
+      # Projection chunks are independent. The attention panels below
+      # always see the complete sequence of keys across chunk boundaries.
       (0...rows).step(BatchProjection::MAX_TOKENS) do |start|
         count = Math.min(rows - start, BatchProjection::MAX_TOKENS)
         unless BatchProjection.encode(e, TensorType::BF16, View.new(pair.weight),
@@ -165,13 +180,34 @@ module ML::GGUF::Qwen4::Metal
         .set_value(n, 3).set_value(mode.value, 4).dispatch_1d(rows * n)
     end
 
+    # Like Inkling's ordered prefill, reuse K/V across a panel of queries
+    # while preserving all three reduction orders. Each query sees every key.
+    private def attention(e : Encoder, query : Buffer, keys : Buffer, values : Buffer,
+                          attended : Buffer, rows : Int32, scores : Buffer, denoms : Buffer)
+      # Every head starts on an eight-query boundary, even for e.g. 34x34.
+      query_count = 16 * ((rows + 7) // 8 * 8)
+      (0...query_count).step(QUERY_PANEL) do |base|
+        count = Math.min(query_count - base, QUERY_PANEL)
+        e.set_pipeline(pipeline("q4v_scores")).set_buffer(query, 0).set_buffer(keys, 1)
+          .set_buffer(scores, 2, Access::Write).set_value(rows, 3).set_value(base, 4)
+          .dispatch_2d(rows // 4, count // 8, {64, 1})
+        e.set_pipeline(pipeline("q4v_softmax")).set_buffer(scores, 0, Access::ReadWrite)
+          .set_buffer(denoms, 1, Access::Write).set_value(rows, 2)
+          .dispatch_threadgroups({count, 1, 1}, {128, 1, 1})
+        e.set_pipeline(pipeline("q4v_mix")).set_buffer(scores, 0).set_buffer(denoms, 1)
+          .set_buffer(values, 2).set_buffer(attended, 3, Access::Write).set_value(rows, 4)
+          .set_value(base, 5).dispatch_2d(72, count // 8, {72, 1})
+      end
+    end
+
     private def read(buf : Buffer, count : Int32) : Array(Float32)
       data = Array(Float32).new(count, 0_f32)
       data.to_unsafe.copy_from(buf.contents.as(Float32*), count)
       data
     end
 
-    private def forward(pixels : Qwen3VLVisionPixels, mem : Buffers, capture : Bool, tap_layer : Int32?) : Result
+    private def forward(pixels : Qwen3VLVisionPixels, mem : Buffers, capture : Bool,
+                        tap_layer : Int32?, stop_at : Int32?) : Result | PrefixResult
       rows = pixels.spatial_positions.size
       slots = rows // 4
       input = mem.upload(pixels.patches)
@@ -183,9 +219,9 @@ module ML::GGUF::Qwen4::Metal
       tmp = mem.allocate(rows * H)
       normalized = mem.allocate(rows * H)
       attended = mem.allocate(rows * H)
-      # QKV, expanded MLP and merger FC1 have disjoint lifetimes.
+      # QKV, attention scores, expanded MLP and merger FC1 have disjoint lifetimes.
       wide = mem.allocate(rows * FF)
-      merged = mem.allocate(slots * D)
+      merged = mem.allocate(slots * D) unless stop_at
       taps = {} of Int32 => Buffer
       command = ML::Metal::CommandBuffer.new
       begin
@@ -196,15 +232,13 @@ module ML::GGUF::Qwen4::Metal
           @blocks.each_with_index do |b, layer|
             norm(e, hidden, b.norm1, normalized, rows)
             linear(e, normalized, b.qkv, wide, rows, H, 3 * H)
-            # The input normalization is consumed and the residual has not
-            # yet been written. Reuse their storage for packed keys and values.
-            e.set_pipeline(pipeline("q4v_rope")).set_buffer(wide, 0, Access::ReadWrite)
+            # The embedding and input norm are consumed. Pack Q, K and V
+            # into three reusable buffers, freeing wide for the score panel.
+            e.set_pipeline(pipeline("q4v_rope")).set_buffer(wide, 0)
               .set_buffer(cs, 1).set_buffer(sn, 2).set_buffer(normalized, 3, Access::Write)
-              .set_buffer(tmp, 4, Access::Write).set_value(rows, 5).dispatch_1d(rows * (H // 2))
-            e.set_pipeline(pipeline("q4v_attention")).set_buffer(wide, 0)
-              .set_buffer(attended, 1, Access::Write).set_value(rows, 2)
-              .set_buffer(normalized, 3).set_buffer(tmp, 4)
-              .set_threadgroup_memory(rows * 4, 0).dispatch_threadgroups({16, rows, 1}, {128, 1, 1})
+              .set_buffer(tmp, 4, Access::Write).set_value(rows, 5)
+              .set_buffer(positions, 6, Access::Write).dispatch_1d(rows * (H // 2))
+            attention(e, positions, normalized, tmp, attended, rows, wide, input)
             linear(e, attended, b.proj, tmp, rows, H, H, Finish::Residual, hidden)
             norm(e, tmp, b.norm2, normalized, rows)
             linear(e, normalized, b.fc1, wide, rows, H, FF, Finish::TanhGelu)
@@ -213,18 +247,25 @@ module ML::GGUF::Qwen4::Metal
             hidden = mem.allocate(rows * H) if capture || tap_layer == layer - 1
             linear(e, wide, b.fc2, hidden, rows, FF, H, Finish::Residual, tmp)
             taps[layer] = hidden if capture || tap_layer == layer
+            break if layer == stop_at
           end
-          norm(e, hidden, @merger.norm, normalized, rows)
-          # Four consecutive patch vectors already form one 4608-wide row.
-          linear(e, normalized, @merger.fc1, wide, slots, M, M, Finish::ErfGelu)
-          linear(e, wide, @merger.fc2, merged, slots, M, D)
+          if merged
+            norm(e, hidden, @merger.norm, normalized, rows)
+            # Four consecutive patch vectors already form one 4608-wide row.
+            linear(e, normalized, @merger.fc1, wide, slots, M, M, Finish::ErfGelu)
+            linear(e, wide, @merger.fc2, merged, slots, M, D)
+          end
         ensure
           e.end_encoding
         end
         command.commit
         gpu_ms = command.wait_gpu_elapsed_seconds?.try { |t| t * 1000.0 }
-        Result.new(read(merged, slots * D), pixels.grid_height, pixels.grid_width,
-          taps.transform_values { |buf| read(buf, rows * H) }, gpu_ms)
+        if merged
+          Result.new(read(merged, slots * D), pixels.grid_height, pixels.grid_width,
+            taps.transform_values { |buf| read(buf, rows * H) }, gpu_ms)
+        else
+          PrefixResult.new(read(hidden, rows * H), pixels.grid_height, pixels.grid_width, gpu_ms)
+        end
       ensure
         command.discard unless command.committed?
       end
