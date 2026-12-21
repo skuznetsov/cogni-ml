@@ -6,6 +6,19 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab contact × drag interaction, 2026-12-21]
+
+[One-still protocol, maps and controls](docs/hy_drag_interaction.md).
+Across 54 frozen HyNomas blocks, the remote drag change divided by
+the channel control picked 1/8 painted and 0/8 plain pairs in both
+streams, 0/2 mounted ninja and 1/2 mounted carton pairs. Changing
+paint alone with fixed vectors flipped 4–5 of 16 choices. On ordinary
+bars the control changed the response about as much as the cut.
+Keep automatic pivot selection off. Test signed motion consistent with
+rotation around each candidate against the same controls before using
+this signal. Recheck on changes to model, encoding, edit, geometry or
+readout. Original clip labels reflect later motion only.
+
 ### [Scene Lab single-still virtual contacts, 2026-12-21]
 
 [Matched intervention, decoder and paint controls](docs/hy_contact_intervention.md).

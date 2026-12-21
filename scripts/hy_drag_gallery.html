@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
+<title>HyNomas · Paired virtual drags</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#10151d;color:#e6edf5;font:15px/1.5 system-ui,sans-serif}
+main{max-width:1160px;margin:auto;padding:24px}h1,h2,h3,p{margin:0}h1{font-size:32px;letter-spacing:-1px}h2{font-size:21px}h3{font-size:16px}
+header,section{background:#19222d;border:1px solid #303c4b;border-radius:14px;padding:18px;margin-bottom:16px}
+.eyebrow{font-size:11px;letter-spacing:1.7px;text-transform:uppercase;color:#80c9e9;font-weight:700}
+.muted,small{color:#aab9c9}.row,nav{display:flex;align-items:center;gap:9px;flex-wrap:wrap}nav{margin-top:14px}
+button,select{font:inherit;color:inherit;background:#243244;border:1px solid #425369;border-radius:8px;padding:7px 11px;cursor:pointer}
+button:disabled{opacity:.4;cursor:default}button:focus-visible,select:focus-visible{outline:2px solid #80c9e9;outline-offset:2px}
+button[aria-pressed=true]{background:#294c60;border-color:#80c9e9}
+.layout{display:grid;grid-template-columns:minmax(270px, .85fr) minmax(390px,1.15fr);gap:16px}
+.visual{width:100%;max-width:360px;display:block;margin:12px auto;border-radius:8px;overflow:hidden}
+.maps{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:8px}
+.map{display:block;width:100%;max-width:210px;border-radius:6px;overflow:hidden}
+.metric{margin-top:16px}.legend{display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:#aab9c9;margin:10px 0}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:4px}
+.scale{height:7px;border-radius:4px;background:linear-gradient(90deg,#18263b,#216e98,#50c8c3,#f9dc74);margin:7px 0 3px}
+.good{color:#85e5b5}.bad{color:#ffab9e}.badge{display:inline-block;border-radius:20px;background:#28384a;padding:3px 10px;font-size:12px;margin:5px 4px 5px 0}
+table{border-collapse:collapse;width:100%;font-size:13px;margin-top:8px}td,th{text-align:left;padding:7px;border-bottom:1px solid #303c4b}th{color:#aab9c9}
+.profiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(390px,100%),1fr));gap:18px;margin:15px 0 12px}
+.profiles svg{display:block;width:100%;margin-top:4px}
+.scroll{overflow-x:auto}.variants{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:8px}.variants img{width:100%;border-radius:6px}
+@media(max-width:760px){main{padding:10px}.layout{grid-template-columns:1fr}header,section{padding:12px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div class="eyebrow">HyNomas / scene response</div>
+<h1>Paired virtual drags</h1>
+<p class="muted">One still per view. We vary the latent contrast at A and B separately and probe the same horizontal and vertical drag at the cross.</p>
+<nav aria-label="Case navigation">
+<select id="group" aria-label="Group"></select><select id="case" aria-label="Case"></select>
+<button id="prev">← Previous</button><button id="next">Next →</button>
+<button id="paired">Paired view</button><button id="paint">Paint / plain</button>
+</nav>
+</header>
+<div class="layout">
+<section>
+<div class="eyebrow">01 / source</div><h2 id="title"></h2><p class="muted" id="subtitle"></p>
+<svg id="source" class="visual" viewBox="0 0 256 256" role="img" aria-label="Source with candidate supports and grab"></svg>
+<div class="row"><button data-cut="0">Cut A</button><button data-cut="1">Cut B</button></div>
+<div class="legend"><span><i class="dot" style="background:#6de1ff"></i>A</span><span><i class="dot" style="background:#ffab70"></i>B</span><span><i class="dot" style="background:#ec91ff"></i>Grab</span></div>
+<p class="muted" id="edited"></p>
+<div id="variants"></div>
+</section>
+<section>
+<div class="eyebrow">02 / response</div><h2>Raw drag interaction</h2>
+<p class="muted">Each cell shows the change in signed drag response relative to clean remote RMS, averaged over 54 blocks. Both edited supports and the injected grab are hatched and excluded from the remote scale. Each pair of maps shares a scale within this view.</p>
+<div id="metrics"></div>
+</section>
+</div>
+<section>
+<div class="eyebrow">03 / decision</div><h2>Candidate scores</h2><div id="verdict"></div>
+<div class="profiles" id="profiles"></div>
+<p class="muted">Interaction by block, relative to the clean drag. A is blue and B is orange. Solid lines show the cuts and dashed lines show the channel controls. Hover over a block to inspect its values.</p>
+<div class="scroll" id="scores"></div>
+<p class="muted">The primary score divides the mean remote interaction for each cut by its matched control. This control rotates latent channels by 13 positions at the same strength. Higher ratio wins. The raw comparison also uses higher as the winning direction. Ties fail.</p>
+</section>
+<section>
+<div class="eyebrow">04 / overview</div><h2>Group results</h2>
+<p class="muted">Both views must be correct for a pair to count. Only complete two-view pairs within each group enter pair counts. Original crops use later motion only as a proxy. Synthetic mounts and hidden-label controls are reported separately.</p>
+<div class="scroll" id="aggregate"></div>
+<h3 style="margin-top:16px">Paint versus plain</h3><p class="muted">Matched poses and views only. A flip means the winning candidate changes between paint and plain. Ties are reported separately.</p>
+<div id="flips" class="scroll"></div>
+<div id="diagnostic" hidden>
+<h3 style="margin-top:16px">What changes the choice?</h3>
+<p class="muted">Each column counts flips across the same 16 matched views. First change only the image, using the same vectors for both colors. Then hold the image fixed and change only the source of the vectors. This diagnostic needs both images.</p>
+<div id="cross" class="scroll"></div>
+</div>
+</section>
+</main>
+<script id="data" type="application/json">__DATA__</script>
+<script>
+const cases=JSON.parse(document.getElementById("data").textContent);
+const $=id=>document.getElementById(id), colors=["#6de1ff","#ffab70"];
+const metrics=["attention","ffn"], names={attention:"Attention",ffn:"Feed-forward network",attention_raw:"Attention · raw",ffn_raw:"FFN · raw",attention_sham:"Attention · sham",ffn_sham:"FFN · sham"};
+const svg=(tag,attrs={},txt)=>{let e=document.createElementNS("http://www.w3.org/2000/svg",tag);for(let [k,v] of Object.entries(attrs))e.setAttribute(k,v);if(txt!==undefined)e.textContent=txt;return e};
+function option(s,v,t){let e=document.createElement("option");e.value=v;e.textContent=t;s.append(e)}
+function winner(v){return v[0]===v[1]?"Tie":v[0]>v[1]?"A":"B"}
+function answer(c){return c.answer===0?"A":"B"}
+function correct(c,m){return winner(c.scores[m])===answer(c)}
+function table(target,headers,rows){
+ let t=document.createElement("table");
+ for(let [i,row] of [headers,...rows].entries()){
+  let tr=document.createElement("tr");
+  for(let v of row){let cell=document.createElement(i?"td":"th");cell.textContent=v;tr.append(cell)}t.append(tr)
+ }$(target).replaceChildren(t)
+}
+function pairRows(rows){
+ let groups=new Map();
+ for(let c of rows){if(!c.pair)continue;if(!groups.has(c.pair))groups.set(c.pair,[]);groups.get(c.pair).push(c)}
+ return [...groups.values()].filter(p=>p.length===2&&p[0].answer!==p[1].answer)
+}
+const groups=[...new Set(cases.map(c=>c.group))];
+let index=Math.max(0,cases.findIndex(c=>c.id===(location.hash.slice(1)||"paint-03-0"))),cut=0,visible=[];
+function selectGroup(){
+ let g=$("group").value;visible=cases.map((_,i)=>i).filter(i=>g==="all"||cases[i].group===g);
+ $("case").replaceChildren();for(let i of visible)option($("case"),i,cases[i].id);
+ if(!visible.includes(index))index=visible[0]??0;render()
+}
+function source(c){
+ let s=$("source");s.replaceChildren(svg("image",{href:c.image,width:256,height:256}));
+ for(let i of c.cells[cut])s.append(svg("rect",{x:i%8*32,y:Math.floor(i/8)*32,width:32,height:32,fill:colors[cut],"fill-opacity":.25,stroke:colors[cut],"stroke-width":1.5}));
+ c.points.forEach(([x,y],i)=>{
+  s.append(svg("circle",{cx:x,cy:y,r:6,fill:"none",stroke:colors[i],"stroke-width":2}),
+   svg("text",{x:Math.min(242,x+8),y:Math.max(12,y-7),fill:colors[i],stroke:"#10151d","stroke-width":3,"paint-order":"stroke","font-size":12,"font-weight":700},i?"B":"A"))
+ });
+ let [x,y]=c.grab;s.append(svg("path",{d:`M ${x-6} ${y} h12 M ${x} ${y-6} v12`,stroke:"#ec91ff","stroke-width":2}))
+}
+function excluded(c){
+ let [x,y]=c.grab;let gx=Math.max(0,Math.min(7,Math.floor(x/32))),gy=Math.max(0,Math.min(7,Math.floor(y/32)));
+ return new Set([...c.cells.flat(),gy*8+gx])
+}
+const palette=[[24,38,59],[33,110,152],[80,200,195],[249,220,116]];
+function heat(t){t=Math.max(0,Math.min(1,t))*3;let k=Math.min(2,Math.floor(t)),f=t-k;return "rgb("+palette[k].map((v,i)=>Math.round(v*(1-f)+palette[k+1][i]*f)).join(",")+")"}
+function mapSvg(c,m,k,max,ex){
+ let s=svg("svg",{viewBox:"0 0 256 256",class:"map",role:"img","aria-label":names[m]+" cut "+(k?"B":"A")});
+ c.maps[m][k].forEach((v,i)=>{
+  let x=i%8*32,y=Math.floor(i/8)*32;
+  s.append(svg("rect",{x,y,width:32,height:32,fill:ex.has(i)?"#384352":heat(max?v/max:0),stroke:"#10151d","stroke-width":1}));
+  if(ex.has(i))for(let d=0;d<32;d+=8)s.append(svg("path",{d:`M ${x+d} ${y} l ${32-d} ${32-d} M ${x} ${y+d} l ${32-d} ${32-d}`,stroke:"#8996a5","stroke-width":1}))
+ });
+ let [gx,gy]=c.grab;s.append(svg("rect",{x:Math.max(0,Math.min(7,Math.floor(gx/32)))*32+2,y:Math.max(0,Math.min(7,Math.floor(gy/32)))*32+2,width:28,height:28,fill:"none",stroke:"#ec91ff","stroke-width":3}));return s
+}
+function paintMate(c){
+ if(!["paint","plain"].includes(c.group))return null;
+ let other=c.group==="paint"?"plain":"paint";
+ return cases.find(d=>d.id===c.id.replace(c.group,other))??null
+}
+function trace(c,m,ceiling){
+ let wrap=document.createElement("div"),head=document.createElement("h3");
+ head.textContent=names[m];wrap.append(head);
+ let plot=svg("svg",{viewBox:"0 0 480 178",role:"img","aria-label":names[m]+" interaction across all 54 blocks"});
+ let lines=c.profile[m],x=i=>47+i*418/53,y=v=>150-137*v/ceiling;
+ for(let v of [0,ceiling/2,ceiling]){
+  plot.append(svg("line",{x1:47,x2:465,y1:y(v),y2:y(v),stroke:"#394d62"}),
+    svg("text",{x:40,y:y(v)+4,"text-anchor":"end",fill:"#aab9c9","font-size":11},v.toFixed(2)))
+ }
+ for(let i of [0,9,17,26,35,44,53]){
+  plot.append(svg("text",{x:x(i),y:169,"text-anchor":"middle",fill:"#aab9c9","font-size":11},i+1))
+ }
+ for(let t of [2,3,0,1]){
+  plot.append(svg("polyline",{points:lines[t].map((v,i)=>x(i)+","+y(v)).join(" "),
+   fill:"none",stroke:colors[t%2],"stroke-width":t<2?1.9:1.5,"stroke-dasharray":t<2?"none":"5 4",opacity:t<2?1:.72}))
+ }
+ for(let i=0;i<54;i++){
+  let mark=svg("rect",{x:x(i)-4,y:10,width:8,height:141,fill:"transparent"});
+  mark.append(svg("title",{},"Block "+(i+1)+" · "+lines.map((a,k)=>["A","B","Sham A","Sham B"][k]+" "+a[i].toFixed(4)).join(" · ")));
+  plot.append(mark)
+ }
+ wrap.append(plot);return wrap
+}
+function render(){
+ let c=cases[index];if(!c){$("title").textContent="No cases";return}
+ $("case").value=index;$("title").textContent=c.id;
+ $("subtitle").textContent=c.group==="real"?"Original clip crop · later motion provides the reference only.":c.group.endsWith("_mount")?"Synthetic mount · photo cutout with simulated brackets.":["hidden","ninja","carton"].includes(c.group)?"Identical still · opposite hidden labels.": ["paint","plain"].includes(c.group)?"Synthetic support · matched paint and plain geometry.":"Synthetic scene · paired support assignments.";
+ let p=visible.indexOf(index);$("prev").disabled=p<=0;$("next").disabled=p>=visible.length-1;
+ let paired=cases.findIndex((d,i)=>i!==index&&d.group===c.group&&c.pair&&d.pair===c.pair);
+ $("paired").disabled=paired<0;$("paint").hidden=!paintMate(c);
+ document.querySelectorAll("[data-cut]").forEach(b=>b.setAttribute("aria-pressed",Number(b.dataset.cut)===cut));
+ source(c);$("edited").textContent="Cut "+(cut?"B":"A")+" · "+c.cells[cut].length+" edited cells";
+ let v=$("variants");v.replaceChildren();let mate=paintMate(c);
+ if(mate){
+  let h=document.createElement("h3");h.textContent="Same pose · paint comparison";v.append(h);
+  let grid=document.createElement("div");grid.className="variants";
+  for(let d of [c,mate].sort((a,b)=>a.group.localeCompare(b.group))){
+   let box=document.createElement("div"),im=document.createElement("img"),cap=document.createElement("small");
+   cap.textContent=d.group+" · attention "+winner(d.scores.attention)+" · FFN "+winner(d.scores.ffn);im.src=d.image;im.alt=d.group+" variant";box.append(cap,im);grid.append(box)
+  }v.append(grid)
+  if(c.crossed && mate.crossed){
+   let t=document.createElement("div");t.id="fixed";t.className="scroll";v.append(t);
+   let [a,b]=c.group==="paint"?[c,mate]:[mate,c];
+   table("fixed",["Same vectors","Painted","Plain"],metrics.flatMap(m=>[
+    [m+" · from paint",winner(a.scores[m]),winner(b.crossed[m])],
+    [m+" · from plain",winner(a.crossed[m]),winner(b.scores[m])]
+   ]))
+  }
+ }
+ $("metrics").replaceChildren();let ex=excluded(c);
+ for(let m of metrics){
+  let box=document.createElement("div");box.className="metric";let h=document.createElement("h3");h.textContent=names[m];box.append(h);
+  let max=Math.max(0,...c.maps[m].flatMap(r=>r.filter((_,i)=>!ex.has(i))));
+  let grid=document.createElement("div");grid.className="maps";
+  for(let k=0;k<2;k++){let b=document.createElement("div"),cap=document.createElement("small");cap.textContent="Cut "+(k?"B":"A");b.append(cap,mapSvg(c,m,k,max,ex));grid.append(b)}
+  let scale=document.createElement("div");scale.className="scale";let tick=document.createElement("small");tick.textContent="0 → "+max.toPrecision(3)+" · shared scale";box.append(grid,scale,tick);$("metrics").append(box)
+ }
+ let ceiling=Math.max(1e-6,...metrics.flatMap(m=>c.profile[m].flat()));
+ $("profiles").replaceChildren(...metrics.map(m=>trace(c,m,ceiling)));
+ $("verdict").replaceChildren();
+ for(let m of metrics){let b=document.createElement("span");b.className="badge "+(correct(c,m)?"good":"bad");b.textContent=names[m]+" · "+winner(c.scores[m]);$("verdict").append(b)}
+ let a=document.createElement("span");a.className="badge";a.textContent=(c.group==="real"?"Later-motion proxy":"Assigned label")+" · "+answer(c);$("verdict").prepend(a);
+ table("scores",["Score","A","B","Higher"],Object.keys(names).map(m=>[names[m],...c.scores[m].map(v=>v.toPrecision(5)),winner(c.scores[m])]))
+}
+$("group").onchange=selectGroup;$("case").onchange=e=>{index=Number(e.target.value);render()};
+$("prev").onclick=()=>{index=visible[visible.indexOf(index)-1];render()};
+$("next").onclick=()=>{index=visible[visible.indexOf(index)+1];render()};
+$("paired").onclick=()=>{let c=cases[index];let j=cases.findIndex((d,i)=>i!==index&&d.group===c.group&&d.pair===c.pair);if(j>=0){index=j;render()}};
+$("paint").onclick=()=>{let d=paintMate(cases[index]);if(d){index=cases.indexOf(d);$("group").value=d.group;selectGroup()}};
+document.querySelectorAll("[data-cut]").forEach(b=>b.onclick=()=>{cut=Number(b.dataset.cut);render()});
+function aggregate(){
+ let ms=["attention","ffn","attention_raw","ffn_raw"];
+ table("aggregate",["Group","Views","Complete pairs",...ms.map(m=>names[m]+" both correct")],groups.map(g=>{
+  let rows=cases.filter(c=>c.group===g),pairs=pairRows(rows);
+  if(!pairs.length)return [g,rows.length,"—",...ms.map(m=>rows.filter(c=>correct(c,m)).length+" / "+rows.length+" views")];
+  return [g,rows.length,pairs.length,...ms.map(m=>pairs.filter(p=>p.every(c=>correct(c,m))).length+" / "+pairs.length)]
+ }));
+ let matched=cases.filter(c=>c.group==="paint").map(c=>[c,paintMate(c)]).filter(p=>p[1]);
+ table("flips",["Metric","Matched views","Winner flips","Ties in either"],ms.map(m=>{
+  let comparable=matched.filter(([a,b])=>winner(a.scores[m])!=="Tie"&&winner(b.scores[m])!=="Tie");
+  return [names[m],matched.length,comparable.filter(([a,b])=>winner(a.scores[m])!==winner(b.scores[m])).length,matched.length-comparable.length]
+ }))
+ if(matched.length&&matched.every(([a,b])=>a.crossed&&b.crossed)){
+  $("diagnostic").hidden=false;
+  table("cross",["Metric","Paint vectors held","Plain vectors held","Painted image held","Plain image held"],metrics.map(m=>{
+   let flips=[0,0,0,0];
+   for(let [a,b] of matched){
+    let [aa,ab,ba,bb]=[a.scores[m],a.crossed[m],b.crossed[m],b.scores[m]].map(winner);
+    [[aa,ba],[ab,bb],[aa,ab],[ba,bb]].forEach(([l,r],i)=>{if(l!==r&&l!=="Tie"&&r!=="Tie")flips[i]++})
+   }
+   return [names[m],...flips]
+  }))
+ }
+}
+option($("group"),"all","All groups");for(let g of groups)option($("group"),g,g);
+aggregate();selectGroup();
+</script>
+</body>
+</html>
