@@ -1558,6 +1558,24 @@ model loading and file writes. Wall time includes PNG input and encoding.
 | 768 | 2835.6 | 823.7 | 3.44× | 2876.8 | 864.1 |
 | 1024 | 18135.1 | 2357.4 | 7.69× | 18223.6 | 2421.5 |
 
+For the lowest observed latency, compare the fastest individual warm
+frame on each build in these same eight runs. Keep both sample counts
+equal within each row. The medians above describe typical shared-host
+performance. The minima below are observations, not hardware limits.
+
+| Side | Frames per build | Best GPU before (ms) | Best GPU after (ms) | Speedup |
+| ---: | ---: | ---: | ---: | ---: |
+| 256 | 108 | 49.68 | 40.13 | 1.24× |
+| 512 | 16 | 443.60 | 174.47 | 2.54× |
+| 768 | 8 | 2310.53 | 552.83 | 4.18× |
+| 1024 | 4 | 18070.04 | 1456.91 | 12.40× |
+
+The two 256 minima came from different crops. Comparing each crop's
+best of four against its own baseline gave a median 1.29× speedup
+(range 1.23–1.48× across 27 crops). Larger sizes repeat a single pattern
+per size. The runs lack synchronized GPU frequency, temperature and
+per-process utilization traces, so the cause of individual stalls is open.
+
 Concurrent host work varied. The four 1024 GPU times spanned 18.07–18.36 s
 before and 1.46–2.59 s after. These are observed ranges on a shared host.
 Maximum process RSS across these runs was 2.05 GiB before and 2.08 GiB
