@@ -8,7 +8,10 @@ bonds (equilibrium distance in nm, stiffness in kJ/mol/nm²), maximum steps,
 dt in ps, friction in ps⁻¹ and kT in kJ/mol. Pass `angles:` as an optional
 list of `HarmonicWindow::Angle.new(a, b, c, rest_rad, k)` and `torsions:`
 as a list of `HarmonicWindow::Torsion.new(a, b, c, d, n, phase_rad, k)`.
-At least one bond, angle or torsion is required. Each `run` supplies fresh flat
+For direct interactions pass one `Particle.new(charge, sigma_nm, epsilon)`
+per atom as `nonbonded:`, plus any `PairException.new(a, b, charge_product,
+sigma_nm, epsilon)` records as `exceptions:`. At least one bond, angle,
+torsion or nonbonded pair is required. Each `run` supplies fresh flat
 Float64 xyz positions (nm), velocities (nm/ps), standard-normal innovations
 (step, atom, xyz), and optionally one tether to a fixed point. Empty noise
 requests just the force and energy. Close the window in an `ensure` block.
@@ -16,8 +19,9 @@ See [the matched example](../spec/physics_harmonic_window_spec.cr) for usage.
 
 Two compiled graphs share the same buffers:
 
-- Evaluate bonds, angles, periodic torsions and the tether from one snapshot into
-  disjoint ranges of a private Metal scratch page. Each bond has one
+- Evaluate bonds, angles, periodic torsions, direct nonbonded interactions and
+  the tether from one snapshot into disjoint ranges of a private Metal
+  scratch page. Each bond or unordered nonbonded pair has one
   signed slot, each angle three endpoint slots and each torsion four.
   Only the first site carries energy. Gather contributions in fixed order
   without atomics on forces. Absent bonded channels dispatch no kernel.
@@ -29,8 +33,8 @@ Two compiled graphs share the same buffers:
 
 The workspace is fixed at construction. No model-specific pool, per-step
 Metal buffer allocation, or CPU force fallback. Only the final state is
-returned. This is not a force-field replacement: no nonbonded interactions,
-solvent, constraints, or growth. Before using another
+returned. This is not a force-field replacement: no implicit solvent,
+constraints, or growth. Before using another
 term in a trajectory, compare its isolated forces and energy at fixed
 coordinates. Measure speed only against an equivalent model and output policy.
 
@@ -75,12 +79,33 @@ were 0.00010850 kJ/mol and 0.005105 kJ/mol/nm, with component RMSE
 replays also passed. This covers the nonperiodic capped SA/SAS panel only;
 recheck when the kernel, packing, precision or force-field export changes.
 
+## Direct nonbonded extension: verification contract
+
+Fixed nonperiodic NoCutoff topology only: no switching, parameter offsets,
+GB solvent or long-range corrections. Once at construction, mix ordinary
+charges (e) by product, sigma (nm) by arithmetic mean and epsilon (kJ/mol)
+by geometric mean. Exceptions **replace** these three values, including
+the charge product (e²); supply all exclusions and scaled pairs explicitly.
+The device evaluates 138.93545764438198 q/r + 4 epsilon [(sigma/r)¹² −
+(sigma/r)⁶] and its analytic force. Zero charge product and zero epsilon
+skip the pair before division. A coincident active pair invalidates the
+whole window (`SingularPair`). Pair tables and scratch are O(N²).
+
+The [tests](../spec/physics_nonbonded_spec.cr) cover signs, exclusions,
+partial overrides, singular pairs and a mixed 12-step resident window.
+On Apple M2 Max vs OpenMM 8.6.1 Reference, the sibling AG-2L replay
+(`--channel nonbonded`) passed the angle limits on all 16,008 frames:
+max errors 0.00026153 kJ/mol and 0.00177941 kJ/mol/nm, component RMSE
+0.00008337 kJ/mol/nm (rounded up). Separate Coulomb and Lennard-Jones
+checks also passed. This covers fixed capped SA/SAS coordinates only;
+rerun after changes to the export, kernel, precision or scratch layout.
+
 ## Check on Apple Silicon
 
 ```sh
 make build/bridge.o
 crystal spec spec/physics_harmonic_window_spec.cr spec/physics_periodic_torsion_spec.cr \
-  spec/compute_graph_spec.cr spec/compute_graph_schedule_spec.cr \
+  spec/physics_nonbonded_spec.cr spec/compute_graph_spec.cr spec/compute_graph_schedule_spec.cr \
   --link-flags="$PWD/build/bridge.o -framework Metal -framework Foundation -lc++ -fuse-ld=/usr/bin/ld"
 ```
 

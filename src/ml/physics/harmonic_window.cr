@@ -15,6 +15,11 @@ module ML::Physics
     # One ordered Fourier term, including repeated quartets and impropers.
     record Torsion, a : Int32, b : Int32, c : Int32, d : Int32,
       periodicity : Int32, phase_rad : Float64, k : Float64
+    # Nonperiodic NoCutoff parameters: e, nm and kJ/mol. A pair exception
+    # replaces the mixed parameters; its first coefficient is already in e².
+    record Particle, charge : Float64, sigma_nm : Float64, epsilon : Float64
+    record PairException, a : Int32, b : Int32, charge_product : Float64, sigma_nm : Float64, epsilon : Float64
+    private COULOMB = 138.93545764438198 # OpenMM ONE_4PI_EPS0, kJ nm/(mol e²)
     record Tether, atom : Int32, target_nm : Tuple(Float64, Float64, Float64), k : Float64
     record State, positions : Array(Float32), velocities : Array(Float32),
       forces : Array(Float32), energy : Float64, steps : Int32
@@ -26,6 +31,9 @@ module ML::Physics
     end
 
     class SingularTorsion < Exception
+    end
+
+    class SingularPair < Exception
     end
 
     private SOURCE = {{ read_file("#{__DIR__}/../metal/kernels/physics/harmonic_window.metal") }}
@@ -41,16 +49,24 @@ module ML::Physics
 
     def initialize(masses : Array(Float64), bonds : Array(Bond), @max_steps : Int32,
                    dt_ps : Float64, gamma_per_ps : Float64, kt : Float64,
-                   *, angles : Array(Angle) = [] of Angle, torsions : Array(Torsion) = [] of Torsion)
+                   *, angles : Array(Angle) = [] of Angle, torsions : Array(Torsion) = [] of Torsion,
+                   nonbonded : Array(Particle) = [] of Particle, exceptions : Array(PairException) = [] of PairException)
       @atoms = masses.size
-      # One signed slot per bond, one slot per site for angles and torsions.
+      unless (nonbonded.empty? && exceptions.empty?) || (nonbonded.size == @atoms && @atoms >= 2)
+        raise ArgumentError.new("invalid nonbonded particle roster")
+      end
+      pairs = nonbonded.size.to_i64 * (nonbonded.size - 1) // 2
+      # One signed slot per pair, one slot per site for angles and torsions.
       # Align the start of each nonempty float4 producer view to 256 bytes.
       angle_start = angles.empty? ? bonds.size.to_i64 : (bonds.size.to_i64 + 15) & ~15_i64
       angle_end = angle_start + 3_i64 * angles.size
       torsion_start = torsions.empty? ? angle_end : (angle_end + 15) & ~15_i64
-      slots = torsion_start + 4_i64 * torsions.size
-      incidence_count = 2_i64 * bonds.size + 3_i64 * angles.size + 4_i64 * torsions.size
+      torsion_end = torsion_start + 4_i64 * torsions.size
+      pair_start = pairs == 0 ? torsion_end : (torsion_end + 15) & ~15_i64
+      slots = pair_start + pairs
+      incidence_count = 2_i64 * (bonds.size + pairs) + 3_i64 * angles.size + 4_i64 * torsions.size
       unless @atoms > 0 && @max_steps > 0 && 3_i64 * @atoms * @max_steps <= Int32::MAX &&
+             3_i64 * pairs <= Int32::MAX &&
              0 < slots <= Int32::MAX && incidence_count <= Int32::MAX
         raise ArgumentError.new("invalid harmonic window dimensions")
       end
@@ -106,6 +122,7 @@ module ML::Physics
           incidence[atom] << base + j + 1
         end
       end
+      pair_ends, pair_params = pack_pairs(nonbonded, exceptions, incidence, pair_start.to_i)
       offsets = [0]
       incidence.each { |row| offsets << offsets.last + row.size }
 
@@ -129,6 +146,11 @@ module ML::Physics
             upload(:torsion_params, torsion_params)
             reserve(:singular_torsion, 1)
           end
+          if pairs > 0
+            upload(:pair_ends, pair_ends)
+            upload(:pair_params, pair_params)
+            reserve(:singular_pair, 1)
+          end
           upload(:offsets, offsets)
           upload(:ids, incidence.flatten)
           upload(:coeff, coeff)
@@ -143,7 +165,8 @@ module ML::Physics
           external_offset = (16_i64 * slots + 255) & ~255_i64
           reserve(:scratch, external_offset // 4 + 4_i64 * @atoms, StorageMode::Private)
           layout = {edges: bonds.size, angles: angles.size, angle_start: angle_start,
-                    torsions: torsions.size, torsion_start: torsion_start, slots: slots, offset: external_offset}
+                    torsions: torsions.size, torsion_start: torsion_start, pairs: pairs.to_i,
+                    pair_start: pair_start, slots: slots, offset: external_offset}
           add_forces(@initial, layout)
           @initial.compile!
           add_drift(half_dt, decay.to_f32)
@@ -196,14 +219,17 @@ module ML::Physics
           bond_error = @buffers[:singular]?
           angle_error = @buffers[:singular_angle]?
           torsion_error = @buffers[:singular_torsion]?
+          pair_error = @buffers[:singular_pair]?
           bond_error.contents.as(Int32*).value = 0 if bond_error
           angle_error.contents.as(Int32*).value = 0 if angle_error
           torsion_error.contents.as(Int32*).value = 0 if torsion_error
+          pair_error.contents.as(Int32*).value = 0 if pair_error
 
           submit(steps)
           raise SingularBond.new("coincident bond endpoints") if bond_error && bond_error.contents.as(Int32*).value != 0
           raise SingularAngle.new("degenerate angle plane") if angle_error && angle_error.contents.as(Int32*).value != 0
           raise SingularTorsion.new("degenerate torsion plane") if torsion_error && torsion_error.contents.as(Int32*).value != 0
+          raise SingularPair.new("coincident nonbonded endpoints") if pair_error && pair_error.contents.as(Int32*).value != 0
           observed = @buffers[:cursor].contents.as(Int32*).value
           raise "incomplete harmonic window" unless observed == steps
           x = @buffers[:x].read(width)
@@ -217,6 +243,50 @@ module ML::Physics
           State.new(x, v, forces, energy, observed)
         end
       {% end %}
+    end
+
+    # Topology and mixing are constant for the entire window. The device
+    # evaluates each radial interaction once and gather mirrors its force.
+    private def pack_pairs(particles, exceptions, incidence, slot)
+      overrides = {} of Tuple(Int32, Int32) => PairException
+      particles.each do |p|
+        check_pair_params(p.charge, p.sigma_nm, p.epsilon)
+      end
+      exceptions.each do |ex|
+        a, b = ex.a, ex.b
+        a, b = b, a if a > b
+        unless valid_atom?(a) && valid_atom?(b) && a != b && !overrides.has_key?({a, b})
+          raise ArgumentError.new("invalid or duplicate pair exception")
+        end
+        check_pair_params(ex.charge_product, ex.sigma_nm, ex.epsilon)
+        overrides[{a, b}] = ex
+      end
+      ends = [] of Int32
+      params = [] of Float32
+      particles.each_with_index do |p, a|
+        (a + 1...particles.size).each do |b|
+          if ex = overrides[{a, b}]?
+            product, sigma, epsilon = ex.charge_product, ex.sigma_nm, ex.epsilon
+          else
+            q = particles[b]
+            product = p.charge * q.charge
+            sigma = 0.5 * (p.sigma_nm + q.sigma_nm)
+            epsilon = Math.sqrt(p.epsilon * q.epsilon)
+          end
+          ends << a << b
+          params << scalar(COULOMB * product) << scalar(sigma) << scalar(4.0 * epsilon)
+          slot += 1
+          incidence[a] << slot
+          incidence[b] << -slot
+        end
+      end
+      {ends, params}
+    end
+
+    private def check_pair_params(charge, sigma, epsilon)
+      unless charge.finite? && sigma.finite? && epsilon.finite? && sigma >= 0 && epsilon >= 0
+        raise ArgumentError.new("invalid nonbonded parameters")
+      end
     end
 
     private def submit(steps)
@@ -277,6 +347,14 @@ module ML::Physics
           op.buffer(@buffers[:scratch], 3, Access::Write, 16_i64 * layout[:torsion_start], 64_i64 * torsions)
           op.buffer(@buffers[:singular_torsion], 4, Access::ReadWrite)
           op.dispatch_1d(torsions, 64)
+        end
+      end
+      if layout[:pairs] > 0
+        graph.add_op(pipeline("physics_nonbonded")) do |op|
+          op.buffer(@buffers[:x], 0).buffer(@buffers[:pair_ends], 1).buffer(@buffers[:pair_params], 2)
+          op.buffer(@buffers[:scratch], 3, Access::Write, 16_i64 * layout[:pair_start], 16_i64 * layout[:pairs])
+          op.buffer(@buffers[:singular_pair], 4, Access::ReadWrite)
+          op.dispatch_1d(layout[:pairs], 64)
         end
       end
       graph.add_op(pipeline("physics_tether")) do |op|

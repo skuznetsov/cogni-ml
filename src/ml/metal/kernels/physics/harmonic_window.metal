@@ -88,6 +88,35 @@ kernel void physics_torsions(device const packed_float3 *x [[buffer(0)]],
     out[j+3] = float4(fd, 0.0f);
 }
 
+// NoCutoff. One entry per unordered pair, with exceptions already substituted.
+// d points from a to b, so F_a = d * (dU/dr) / r. Never soften overlaps.
+kernel void physics_nonbonded(device const packed_float3 *x [[buffer(0)]],
+                              device const uint2 *ends [[buffer(1)]],
+                              device const packed_float3 *params [[buffer(2)]],
+                              device float4 *out [[buffer(3)]],
+                              device atomic_uint *singular [[buffer(4)]],
+                              uint i [[thread_position_in_grid]]) {
+    float3 t = float3(params[i]); // Coulomb coefficient, sigma, 4 epsilon
+    if (t.x == 0.0f && t.z == 0.0f) {
+        out[i] = 0.0f;
+        return;
+    }
+    uint2 pair = ends[i];
+    float3 d = float3(x[pair.y]) - float3(x[pair.x]);
+    float r2 = dot(d, d);
+    if (!(r2 > 0.0f)) {
+        atomic_store_explicit(singular, 1u, memory_order_relaxed);
+        out[i] = 0.0f;
+        return;
+    }
+    float coulomb = t.x * rsqrt(r2);
+    float s2 = t.z == 0.0f ? 0.0f : t.y * t.y / r2;
+    float s6 = s2 * s2 * s2;
+    float lj6 = t.z * s6;
+    float radial = (6.0f * lj6 * (1.0f - 2.0f * s6) - coulomb) / r2;
+    out[i] = float4(d * radial, coulomb + lj6 * (s6 - 1.0f));
+}
+
 kernel void physics_tether(device const packed_float3 *x [[buffer(0)]],
                            constant float4 &target [[buffer(1)]],
                            constant uint &atom [[buffer(2)]],
@@ -97,7 +126,7 @@ kernel void physics_tether(device const packed_float3 *x [[buffer(0)]],
     external[i] = float4(target.w * d, 0.5f * target.w * dot(d, d));
 }
 
-// Signed one-based incidence IDs. Only bonds mirror a slot (negative ID).
+// Signed one-based incidence IDs. Both kinds of pairs mirror a slot (negative ID).
 // Only the first positive slot of each interaction carries energy.
 kernel void physics_gather(device const float4 *edge [[buffer(0)]],
                            device const float4 *external [[buffer(1)]],
