@@ -92,11 +92,11 @@ kernel void physics_torsions(device const packed_float3 *x [[buffer(0)]],
 // d points from a to b, so F_a = d * (dU/dr) / r. Never soften overlaps.
 kernel void physics_nonbonded(device const packed_float3 *x [[buffer(0)]],
                               device const uint2 *ends [[buffer(1)]],
-                              device const packed_float3 *params [[buffer(2)]],
+                              device const float4 *params [[buffer(2)]],
                               device float4 *out [[buffer(3)]],
                               device atomic_uint *singular [[buffer(4)]],
                               uint i [[thread_position_in_grid]]) {
-    float3 t = float3(params[i]); // Coulomb coefficient, sigma, 4 epsilon
+    float4 t = params[i]; // Coulomb high, sigma, 4 epsilon, Coulomb low
     if (t.x == 0.0f && t.z == 0.0f) {
         out[i] = 0.0f;
         return;
@@ -114,7 +114,18 @@ kernel void physics_nonbonded(device const packed_float3 *x [[buffer(0)]],
     float s6 = s2 * s2 * s2;
     float lj6 = t.z * s6;
     float radial = (6.0f * lj6 * (1.0f - 2.0f * s6) - coulomb) / r2;
-    out[i] = float4(d * radial, coulomb + lj6 * (s6 - 1.0f));
+    // Keep the trajectory arithmetic intact; recover coefficient bits only
+    // for the observable. Fuse before rounding the product to one float.
+    float inv_r = rsqrt(r2);
+    float electrostatic = fma(t.x, inv_r, t.w * inv_r);
+    out[i] = float4(d * radial, electrostatic + lj6 * (s6 - 1.0f));
+}
+
+inline void add_energy(thread float &sum, thread float &loss, float term) {
+    float y = term - loss;
+    float next = sum + y;
+    loss = (next - sum) - y;
+    sum = next;
 }
 
 // AG-2L CustomGBForce (OBC2, ACE, zero salt). Each lane owns one site.
@@ -179,7 +190,9 @@ kernel void physics_obc2_energy(device const packed_float3 *x [[buffer(0)]],
     float ratio = radius / B;
     float cube = ratio * ratio * ratio;
     float surface = 28.3919551f * (radius + 0.14f) * (radius + 0.14f) * cube * cube;
-    float energy = self_energy + surface;
+    // Factor the common dielectric and site charge out of the energy
+    // sum. The diagonal is the same screened potential at r = 0.
+    float potential = q / B, loss = 0.0f;
     float dEdB = -(self_energy + 6.0f * surface) / B;
     float3 force = 0.0f;
     uint start = (i / width) * width;
@@ -191,12 +204,12 @@ kernel void physics_obc2_energy(device const packed_float3 *x [[buffer(0)]],
         float f2 = r2 + product * atten;
         float pair = prefactor * q * sites[j].x * rsqrt(f2);
         float grad = pair / f2;
-        energy -= 0.5f * pair;
+        add_energy(potential, loss, sites[j].x * rsqrt(f2));
         force += d * (grad * (1.0f - 0.25f * atten));
         dEdB += 0.5f * grad * born[j].x * atten * (1.0f + u);
     }
     chain[i] = dEdB * born[i].y;
-    out[i] = float4(force, energy);
+    out[i] = float4(force, surface - 0.5f * prefactor * q * potential);
 }
 
 // Both directed shielding integrals change when a pair moves. Unlike the
@@ -239,13 +252,15 @@ kernel void physics_gather(device const float4 *edge [[buffer(0)]],
                            device const int *ids [[buffer(3)]],
                            device float4 *result [[buffer(4)]],
                            uint i [[thread_position_in_grid]]) {
-    float4 sum = external[i];
+    float3 force = external[i].xyz;
+    float energy = external[i].w, loss = 0.0f;
     for (uint j = offset[i]; j < offset[i+1]; ++j) {
         int id = ids[j];
         float4 term = edge[abs(id) - 1];
-        sum += id > 0 ? term : float4(-term.xyz, 0.0f);
+        force += id > 0 ? term.xyz : -term.xyz;
+        if (id > 0) add_energy(energy, loss, term.w);
     }
-    result[i] = sum;
+    result[i] = float4(force, energy);
 }
 
 // B-A-O-A; coeff = (half step / mass, thermal noise scale).

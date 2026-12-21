@@ -46,6 +46,27 @@ describe "Direct Coulomb and Lennard-Jones on CogniGraph" do
   end
 
   {% unless flag?(:cpu_only) %}
+    it "retains small energies between cancelling exceptions at one site" do
+      pending!("no Metal device") unless ML::Metal::Device.init!
+      # At 1 nm all energies are binary fractions. Each small term is
+      # below half an ulp of the first; a naive Float32 sum loses it.
+      small = 1.0 / 32768
+      terms = [1024.0] + Array.new(64, small) + [-1024.0]
+      n = terms.size + 1
+      pairs = terms.map_with_index { |u, i| NPair.new(0, i + 1, u / 138.93545764438198, 0.0, 0.0) }
+      particles = Array.new(n, NParticle.new(0.0, 0.0, 0.0))
+      w = NW.new(Array.new(n, 12.0), [] of NW::Bond, 1, 0.00025, 0.0, 0.0,
+        nonbonded: particles, exceptions: pairs)
+      begin
+        x = Array.new(n * 3) { |i| i > 0 && i % 3 == 0 ? 1.0 : 0.0 }
+        state = w.run(x, Array.new(n * 3, 0.0), [] of Float64)
+        state.energy.should eq(64 * small)
+        terms.each_with_index { |u, i| state.forces[3 * (i + 1)].should eq(u) }
+      ensure
+        w.close
+      end
+    end
+
     it "skips excluded coincidences but rejects active ones and resets the error per window" do
       pending!("no Metal device") unless ML::Metal::Device.init!
       zero = Array.new(6, 0.0)

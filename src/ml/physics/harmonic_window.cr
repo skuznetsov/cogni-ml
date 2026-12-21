@@ -83,7 +83,7 @@ module ML::Physics
       lane_pairs = nonbonded.size.to_i64 * (nonbonded.size - 1) // 2
       # Bound every producer and incidence before allocating replicated arrays.
       limit = Int32::MAX.to_i64 // replicas
-      unless lane_pairs <= limit // 3 &&
+      unless lane_pairs <= limit // 4 &&
              bonds.size.to_i64 + 3_i64 * angles.size + 4_i64 * torsions.size + lane_pairs + obc2.size + 45 <= limit &&
              2_i64 * (bonds.size + lane_pairs) + 3_i64 * angles.size + 4_i64 * torsions.size + obc2.size <= limit
         raise ArgumentError.new("invalid harmonic window topology dimensions")
@@ -116,7 +116,7 @@ module ML::Physics
       slots = solvent_start + obc2.size
       incidence_count = 2_i64 * (bonds.size + pairs) + 3_i64 * angles.size + 4_i64 * torsions.size + obc2.size
       unless @atoms > 0 && @max_steps > 0 && 3_i64 * @atoms * @max_steps <= Int32::MAX &&
-             3_i64 * pairs <= Int32::MAX &&
+             4_i64 * pairs <= Int32::MAX &&
              0 < slots <= Int32::MAX && incidence_count <= Int32::MAX
         raise ArgumentError.new("invalid harmonic window dimensions")
       end
@@ -377,7 +377,11 @@ module ML::Physics
               epsilon = Math.sqrt(p.epsilon * q.epsilon)
             end
             ends << a + shift << b + shift
-            params << scalar(COULOMB * product) << scalar(sigma) << scalar(4.0 * epsilon)
+            # Repeating one rounded coefficient across many instances of a
+            # charge pair biases the energy even with perfect summation.
+            coefficient = COULOMB * product
+            hi = scalar(coefficient)
+            params << hi << scalar(sigma) << scalar(4.0 * epsilon) << scalar(coefficient - hi.to_f64)
             slot += 1
             incidence[a + shift] << slot
             incidence[b + shift] << -slot
