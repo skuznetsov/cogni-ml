@@ -1451,6 +1451,102 @@ done
 PYTHONPATH=scripts "$py" -m unittest discover -s spec -p 'qwen_image21_scene_heads_spec.py'
 ~~~
 
+### Native Qwen 4 Vision and palm-conditioned localization
+
+The [native encoder](../src/ml/models/qwen4/metal/vision.cr) reads 333 BF16
+vision tensors from the indexed MLX Qwen4-35B-A3B checkpoint. It reuses
+Qwen3-VL patch preparation, position interpolation and spatial RoPE, with
+the Qwen 4 patch layout, 27 bidirectional blocks and 2048-wide merger.
+Crystal handles PNG preparation and the [click readout](../benchmarks/image_studio/qwen4_vision_click.cr).
+Metal runs the patch projection, transformer and merger. The MLP uses
+16 zero channels after 4304 to keep the second projection on the K32
+path. K and V reuse the two temporary buffers after QKV projection.
+This is a standalone tower for a single already-sized image, without a
+language model, video input or a change to Studio's default rig.
+
+Dimensions must be multiples of 32 with 65,536 to 1,048,576 pixels in
+total. At 4096 patches the attention score row uses 16 KiB of threadgroup
+memory. Qwen3-VL retains its previous edit limit. The trained probe is
+specific to 256 × 256 inputs and palm coordinates on the original 192 ×
+192 crop. A tap is the residual stream **after** a block, before spatial
+merging, in 2 × 2 group order. These experiments do not isolate Q vectors
+or establish the causal role of any attention head.
+
+**Checks on Apple M2 Max.** The [offline CPU FP32 reference](../scripts/qwen4_vision_reference.py)
+uses the MLX convolution layout directly. On 062, 078 and three RGBA
+patterns (288 × 320, 736 × 768 and 1024 × 1024) all 145 comparisons
+of embedding, blocks 0–26 and merger passed at relative RMS ≤ 5e-5.
+The maximum was 1.80e-5. Deliberately interpreting the packed 062 input
+as row-major gave 0.74. This is numerical agreement with a separate
+mathematical implementation. It does not claim bitwise parity with an
+external BF16 runtime. Changing the K/V layout preserved all 2204
+captured tensors on 76 primary and control inputs byte for byte.
+
+**Readout.** Fit rank-eight spatial contrasts and a ridge predictor of
+two score maps separately per block. Select by leave-one-frame-out mean
+joint error on seven training frames (nine arms), refitting both stages
+in every fold. Block 22 scored 10.048 px and block 5 scored 10.063 px.
+Evaluate on 31 other frames of the same figurine. A strict hit requires
+both joints within 12 px and each closer to the selected arm than to the
+other arm. Only 32 of 47 arms have both sides annotated. The donor
+control replaces the image while retaining the palm coordinates.
+
+| Inputs | Elbow ≤12 / 47 | Shoulder ≤12 / 47 | Both ≤12 / 47 | Strict / 32 |
+| --- | ---: | ---: | ---: | ---: |
+| Click geometry | 24 | 10 | 9 | 6 |
+| Block 22 and click | 32 | 11 | 9 | 6 |
+| Block 22 and donor | 23 | 7 | 5 | 2 |
+| Geometry with segment prior | 22 | 15 | 14 | 8 |
+| Block 22 with segment prior | 30 | 13 | 11 | 6 |
+
+Block 22 found the upper arm on 062 (9.2 and 5.3 px errors). The lower
+arm missed by 14.8 and 40.8 px. On 078 the upper errors were 26.9 and
+26.7 px. The lower errors were 1.6 and 11.0 px but the predicted shoulder
+was closer to the opposite one. Inspecting the test sweep afterwards,
+blocks 2–6 each found the upper arm on 062 and the lower arm on 078.
+No single tested block with either readout solved more than two of four.
+The unpaired readout sometimes maps both palms to the same joint.
+Test joint assignment across both arms on fresh views before choosing
+a block for automatic manipulation.
+
+Direct and cached Crystal inference agreed exactly on 47 clicks, with
+maximum coordinate deviation below 5e-7 px from the offline readout.
+Across 30 warm frames the median from PNG read through prediction was
+59.9 ms, including 50.5 ms GPU and 3.9 ms for projection and readout
+(component medians). Loading resident weights took 865 ms with warm
+file caches. Peak process RSS was 2.02 GiB. Reusing a projected frame
+took 0.088 ms median per click over 940 calls, excluding UI and I/O.
+The separate 1024 × 1024 pattern took 16.65 s GPU in capture mode.
+Do not extrapolate the small-crop latency to full-resolution frames.
+
+**Replay.** Set MODEL to the MLX directory, PREV to the earlier
+intervention directory containing images.json and requests, FRAMES to
+the resized PNG directory, RUN to a fresh output directory and py to a
+Python with NumPy, SciPy, Pillow and PyTorch. The reference and fitting stages
+are offline. The native executables need no Python at runtime. Repeat
+after changes to weights, preprocessing, kernels, split or annotations.
+
+~~~sh
+set -e
+mkdir -p "$RUN"
+link="-fuse-ld=/usr/bin/ld $PWD/build/bridge.o -framework Metal -framework Foundation -lc++"
+crystal build --release examples/qwen4_vision.cr --link-flags="$link" -o "$RUN/vision"
+crystal build --release examples/qwen4_vision_click.cr -o "$RUN/click"
+"$RUN/vision" "$MODEL" "$PREV/images.json" "$RUN/taps" --capture > "$RUN/capture.jsonl"
+ref=scripts/qwen4_vision_reference.py
+"$py" "$ref" encode --model "$MODEL" --out "$RUN/ref" "$FRAMES/ninja22_062.png" "$FRAMES/ninja22_078.png"
+for id in ninja22_062 ninja22_078; do
+  "$py" "$ref" compare --reference "$RUN/ref" --native "$RUN/taps" --stem "$id"
+done
+VECLIB_MAXIMUM_THREADS=1 OPENBLAS_NUM_THREADS=1 "$py" scripts/qwen4_vision_scene_probe.py \
+  --taps "$RUN/taps" --images "$PREV/images.json" --requests "$PREV/requests" --output "$RUN"
+"$RUN/vision" "$MODEL" "$RUN/palms.json" "$RUN/direct" --readout "$RUN/readout.json" > "$RUN/direct.jsonl"
+"$RUN/click" "$RUN/readout.json" "$RUN/taps" "$RUN/clicks.json" > "$RUN/cached.json"
+"$py" scripts/qwen_image21_scene_heads_gallery.py "$RUN/examples.json" "$FRAMES" "$RUN/vision.html"
+crystal spec spec/qwen4_vision_click_spec.cr spec/qwen4_vision_weights_spec.cr spec/qwen3vl_vision_spec.cr
+PYTHONPATH=scripts "$py" -m unittest discover -s spec -p 'qwen4_vision_scene_probe_spec.py'
+~~~
+
 ### Transfer and occlusion results
 
 The control uses the old rectangular context on the **same** plate and

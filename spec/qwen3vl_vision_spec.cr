@@ -6,6 +6,9 @@ describe ML::GGUF::Qwen3VLVision do
     vision = ML::GGUF::Qwen3VLVision
     vision.grid_for_geometry(512, 512).should eq({32, 32, 256})
     vision.grid_for_geometry(512, 256).should eq({16, 32, 128})
+    expect_raises(ArgumentError, /row limit/) { vision.grid_for_geometry(1024, 1024) }
+    vision.grid_for_geometry(1024, 1024, max_image_slots: 1024_i64).should eq({64, 64, 1024})
+    expect_raises(ArgumentError, /row limit/) { vision.grid_for_geometry(1056, 1024, max_image_slots: 1024_i64) }
     expect_raises(ArgumentError, /32-aligned/) { vision.grid_for_geometry(513, 512) }
     expect_raises(ArgumentError, /row limit/) { vision.grid_for_geometry(2048, 2048) }
   end

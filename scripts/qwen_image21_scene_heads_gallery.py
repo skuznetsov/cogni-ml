@@ -36,6 +36,10 @@ canvas{display:block;width:100%;aspect-ratio:1;background:#0b1017;image-renderin
 .good{color:#62e6ad}.bad{color:#ff997c}.note{color:#a5b2c3;font-size:12px;margin-top:14px}
 .cross{color:#ff7891}.warning{color:#ff7891;font-size:11px;font-weight:650}
 @media(max-width:680px){main{padding:18px 10px}.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.original{grid-column:1/-1;max-width:220px}.frame{padding:10px}}
+.sweep{display:grid;grid-template-columns:repeat(auto-fit,minmax(29px,1fr));gap:4px;margin:8px 0 15px}
+.sweep button{border:1px solid #3b4c5e;border-radius:5px;background:#18212c;color:#d4dfeb;font:12px/1.5 system-ui;cursor:pointer;padding:3px}
+.sweep button[aria-pressed=true]{border-color:#80c9ff;box-shadow:0 0 0 1px #80c9ff}
+.sweep strong{display:block;border-radius:3px;color:#e8f6ff;font-variant-numeric:tabular-nums}
 </style></head><body><main>
 <div class="kicker">Qwen Image · one-pass analysis</div><h1>Joint prediction gallery</h1>
 <p class="sub">Compare both arms against the annotated joints. Errors are measured in original image pixels.</p>
@@ -47,6 +51,7 @@ canvas{display:block;width:100%;aspect-ratio:1;background:#0b1017;image-renderin
 <label><input id="pred" type="checkbox" checked>Predictions</label>
 <label><input id="click" type="checkbox" checked>Palm clicks</label>
 </div>
+<div id="blocks" hidden><div id="score" class="muted"></div><div class="sweep"></div></div>
 <div class="legend">
 <span><i class="swatch truth ring"></i>Annotation</span>
 <span><i class="swatch pred diamond"></i>Prediction</span>
@@ -62,12 +67,18 @@ canvas{display:block;width:100%;aspect-ratio:1;background:#0b1017;image-renderin
 <script>
 const data=JSON.parse(document.getElementById('data').textContent);
 const byId=id=>document.getElementById(id);
+if(data.title){
+ document.title=data.title+' · Joint predictions';
+ document.querySelector('.kicker').textContent=data.title+' · one-pass analysis';
+}
+if(data.subtitle)document.querySelector('.sub').textContent=data.subtitle;
 if(data.heads?.length)byId('heads').textContent='Selected heads · '+data.heads.join('  /  ');
 else byId('heads').hidden=true;
 const methods=[...new Set(data.frames.flatMap(f=>f.arms.flatMap(a=>Object.keys(a.methods||{}))))];
 const select=byId('method');
 for(const name of methods){const opt=document.createElement('option');opt.textContent=name;select.append(opt)}
-if(methods.includes('Paired rank 8'))select.value='Paired rank 8';
+if(methods.includes(data.preferred))select.value=data.preferred;
+else if(methods.includes('Paired rank 8'))select.value='Paired rank 8';
 const colors={truth:'#62e6ad',pred:'#ffcf63',click:'#f58ce4'};
 const images=new Map();
 function el(tag,cls,txt){const e=document.createElement(tag);if(cls)e.className=cls;if(txt!==undefined)e.textContent=txt;return e}
@@ -113,7 +124,35 @@ function crossArm(arm,method,joint,others){
  return own!==null&&others.some(a=>{const d=distance(method?.[joint],a[joint]);return d!==null&&d<own});
 }
 function canvas(){const c=el('canvas');c.width=c.height=576;return c}
+function layerSweep(){
+ if(!data.blocks?.length)return;
+ const root=byId('blocks'),list=root.querySelector('.sweep');
+ root.hidden=false;list.replaceChildren();
+ const prefix=select.value.startsWith('Paired ')?'Paired ':'Block ';
+ for(const n of data.blocks){
+  const name=prefix+n,button=el('button','',String(n));
+  let hits=0,count=0;
+  for(const frame of data.frames)for(const arm of frame.arms){
+   const pred=arm.methods[name];
+   if(!pred)continue;
+   count++;
+   if(['elbow','shoulder'].every(j=>{
+    const d=distance(pred[j],arm[j]);
+    return d!==null&&d<=12&&frame.arms.every(other=>other===arm||d<distance(pred[j],other[j]));
+   }))hits++;
+  }
+  const value=el('strong','',String(hits));
+  value.style.background='rgba(35,160,125,'+(hits/Math.max(1,count))+')';
+  button.append(value);button.title=name+' · '+hits+' / '+count+' arms';
+  button.setAttribute('aria-label',button.title);
+  button.setAttribute('aria-pressed',String(name===select.value));
+  button.onclick=()=>{select.value=name;render()};
+  list.append(button);
+  if(name===select.value)byId('score').textContent='Strict hits on displayed arms · '+hits+' / '+count+'   •   Top row shows block index, bottom row shows hits';
+ }
+}
 function render(){
+ layerSweep();
  const root=byId('gallery');root.replaceChildren();
  for(const f of data.frames){
   let img=images.get(f.id);

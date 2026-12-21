@@ -69,13 +69,20 @@ module ML::GGUF
     @mmap : Pointer(UInt8)?
     @mmap_size : UInt64 = 0_u64
 
-    def initialize(@path : String)
+    # Mixed checkpoints may contain unrelated packed or integer tensors.
+    # Only selected names are exposed. The default remains strict over the full file.
+    def initialize(@path : String, *, tensor_prefix : String? = nil)
       @metadata = {} of String => String
       @tensors = [] of SafeTensorInfo
       @data_offset = 0_i64
       @io = File.new(@path, "rb")
-      parse_header
-      setup_mmap
+      begin
+        parse_header(tensor_prefix)
+        setup_mmap
+      rescue error
+        @io.close
+        raise error
+      end
     end
 
     def close
@@ -126,7 +133,7 @@ module ML::GGUF
       end
     end
 
-    private def parse_header : Nil
+    private def parse_header(tensor_prefix : String?) : Nil
       len_buf = Bytes.new(8)
       @io.read_fully(len_buf)
       header_len = IO::ByteFormat::LittleEndian.decode(UInt64, len_buf).to_i64
@@ -144,6 +151,7 @@ module ML::GGUF
           next
         end
 
+        next if tensor_prefix && !name.starts_with?(tensor_prefix)
         h = value.as_h
         dtype = SafeTensorDType.parse(h["dtype"].as_s)
         shape = h["shape"].as_a.map(&.as_i64)

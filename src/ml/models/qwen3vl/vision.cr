@@ -54,7 +54,7 @@ module ML::GGUF
 
     # Validate the pinned processor geometry without constructing the large
     # normalized patch and spatial-position arrays used by actual inference.
-    def self.grid_for_geometry(width : Int32, height : Int32) : Tuple(Int32, Int32, Int32)
+    def self.grid_for_geometry(width : Int32, height : Int32, *, max_image_slots : Int64 = MAX_IMAGE_SLOTS) : Tuple(Int32, Int32, Int32)
       raise ArgumentError.new("image dimensions must be positive") unless width > 0 && height > 0
       pixel_count = width.to_i64 * height.to_i64
       unless width.divisible_by?(32) && height.divisible_by?(32) &&
@@ -64,18 +64,18 @@ module ML::GGUF
       grid_height = height // PATCH_SIZE
       grid_width = width // PATCH_SIZE
       image_slots = grid_height.to_i64 * grid_width // (MERGE_SIZE * MERGE_SIZE)
-      if image_slots > MAX_IMAGE_SLOTS
-        raise ArgumentError.new("Qwen3-VL image exceeds the native encoder row limit")
+      if image_slots > max_image_slots
+        raise ArgumentError.new("image exceeds the native encoder row limit")
       end
       {grid_height, grid_width, image_slots.to_i32}
     end
 
-    def self.prepare_rgba(rgba : Bytes, width : Int32, height : Int32) : Qwen3VLVisionPixels
+    def self.prepare_rgba(rgba : Bytes, width : Int32, height : Int32, *, max_image_slots : Int64 = MAX_IMAGE_SLOTS) : Qwen3VLVisionPixels
       expected_bytes = width.to_i64 * height.to_i64 * 4_i64
       unless expected_bytes == rgba.size.to_i64
         raise ArgumentError.new("RGBA byte length does not match image dimensions")
       end
-      grid_height, grid_width, image_slots = grid_for_geometry(width, height)
+      grid_height, grid_width, image_slots = grid_for_geometry(width, height, max_image_slots: max_image_slots)
       rgb = composite_over_white(rgba, width, height)
       patch_count = grid_height.to_i64 * grid_width.to_i64
 
@@ -186,9 +186,10 @@ module ML::GGUF
         patch[:weight], patch[:bias])
     end
 
-    private def self.interpolate_position_embeddings(table : Array(Float32),
-                                                     positions : Array(Tuple(Int32, Int32)),
-                                                     grid_height : Int32, grid_width : Int32) : Array(Float32)
+    def self.interpolate_position_embeddings(table : Array(Float32),
+                                             positions : Array(Tuple(Int32, Int32)),
+                                             grid_height : Int32, grid_width : Int32, *, round_bf16 : Bool = true) : Array(Float32)
+      raise ArgumentError.new("expected a 48x48 vision position table") unless table.size == 48 * 48 * HIDDEN_SIZE
       output = Array(Float32).new(positions.size * HIDDEN_SIZE, 0.0_f32)
       positions.each_with_index do |(row, column), token|
         # The processor emits patch rows in block-major order. The coordinates
@@ -217,13 +218,13 @@ module ML::GGUF
           value += table[index01 + channel] * weights[1]
           value += table[index10 + channel] * weights[2]
           value += table[index11 + channel] * weights[3]
-          output[offset + channel] = bf16(value)
+          output[offset + channel] = round_bf16 ? bf16(value) : value
         end
       end
       output
     end
 
-    private def self.vision_rope_embeddings(positions : Array(Tuple(Int32, Int32))) : Tuple(Array(Float32), Array(Float32))
+    def self.vision_rope_embeddings(positions : Array(Tuple(Int32, Int32))) : Tuple(Array(Float32), Array(Float32))
       cos = Array(Float32).new(positions.size * HEAD_DIM, 0.0_f32)
       sin = Array(Float32).new(positions.size * HEAD_DIM, 0.0_f32)
       positions.each_with_index do |(height, width), token|
