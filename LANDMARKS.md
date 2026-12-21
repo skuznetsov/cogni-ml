@@ -6,6 +6,19 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab free HyNomas sequence, 2026-12-21]
+
+[Prompt to 30 latent slots and visual-state swaps](docs/hy_box_film.md).
+Across seeds 9017 and 35161 the final head barely read the prompt
+contrast at zero-based block 31 on the first step. Yet swapping the
+whole visual state there projected 0.767 and 0.974 onto the final
+donor contrast. Only 35161 has a depth sweep. Only 9017 has decoded
+movies. Both commands moved red right on screen and the gap shrank.
+Keep mechanical coupling off. First verify direction under native
+first-frame conditioning on a single cube, then compare intact and
+broken rods with matched driver motion. Refresh on changes to weights,
+conditioning, sampling, grid, decoder, prompts, seeds or readout.
+
 ### [Scene Lab whole plate and pin, 2026-12-21]
 
 [HyNomas pose controls and directions in blocks 22–31](docs/hy_box_pose.md).
