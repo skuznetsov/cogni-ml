@@ -22,7 +22,16 @@ private def with_window(&)
 end
 
 # Float64 edge scatter, independent of the GPU incidence gather and scratch packing.
-private def reference_forces(x, load)
+private def reference_angle_energy(x, angles)
+  angles.sum(0.0) do |angle|
+    u = Array.new(3) { |d| x[3 * angle.a + d] - x[3 * angle.b + d] }
+    v = Array.new(3) { |d| x[3 * angle.c + d] - x[3 * angle.b + d] }
+    cosine = u.zip(v).sum { |a, b| a * b } / Math.sqrt(u.sum(&.abs2) * v.sum(&.abs2))
+    0.5 * angle.k * (Math.acos(cosine) - angle.rest_rad)**2
+  end
+end
+
+private def reference_forces(x, load, angles = [] of Window::Angle)
   f = Array.new(x.size, 0.0)
   energy = 0.0
   EDGES.each do |bond|
@@ -43,12 +52,23 @@ private def reference_forces(x, load)
       energy += 0.5 * load.k * delta**2
     end
   end
+  unless angles.empty?
+    # Differentiate the scalar Float64 energy, not the Metal force formula.
+    h = 1e-6
+    f.size.times do |i|
+      plus, minus = x.dup, x.dup
+      plus[i] += h
+      minus[i] -= h
+      f[i] -= (reference_angle_energy(plus, angles) - reference_angle_energy(minus, angles)) / (2 * h)
+    end
+    energy += reference_angle_energy(x, angles)
+  end
   {f, energy}
 end
 
-private def reference_window(noise, load)
+private def reference_window(noise, load, angles = [] of Window::Angle)
   x, v = START.dup, SPEED.dup
-  f, e = reference_forces(x, load)
+  f, e = reference_forces(x, load, angles)
   dt = 0.00025
   decay = Math.exp(-10.0 * dt)
   noise.each_slice(x.size) do |draw|
@@ -59,13 +79,25 @@ private def reference_window(noise, load)
       v[i] = decay * v[i] + Math.sqrt((1.0 - decay**2) * 2.494 / m) * draw[i]
       x[i] += 0.5 * dt * v[i]
     end
-    f, e = reference_forces(x, load)
+    f, e = reference_forces(x, load, angles)
     v.size.times { |i| v[i] += 0.5 * dt * f[i] / MASSES[i // 3] }
   end
   {x, v, f, e}
 end
 
 describe Window do
+  it "rejects invalid angle triplets, units and stiffness before dispatch" do
+    [
+      Window::Angle.new(0, 1, 0, 1.2, 4.0),
+      Window::Angle.new(0, 2, 3, 1.2, 4.0),
+      Window::Angle.new(0, 1, 2, 90.0, 4.0),
+      Window::Angle.new(0, 1, 2, 1.2, -1.0),
+      Window::Angle.new(0, 1, 2, Float64::NAN, 1.0),
+    ].each do |bad|
+      expect_raises(ArgumentError) { Window.new(MASSES, EDGES, 1, 0.001, 0.0, 0.0, angles: [bad]) }
+    end
+  end
+
   it "rejects invalid endpoints and masses before dispatch" do
     expect_raises(ArgumentError) { Window.new([1.0], EDGES, 2, 0.1, 1.0, 1.0) }
     expect_raises(ArgumentError) { Window.new([1.0, 0.0, 1.0], EDGES, 2, 0.1, 1.0, 1.0) }
@@ -78,6 +110,48 @@ describe Window do
       end
     end
   {% else %}
+    it "isolates an angle in radians, counts its energy once and rejects a singular plane" do
+      pending!("no Metal device") unless ML::Metal::Device.init!
+      [{0, 2}, {2, 0}].each do |a, c|
+        angle = Window::Angle.new(a, 1, c, Math::PI / 2 - 0.3, 3.0)
+        w = Window.new(MASSES, [] of Window::Bond, 1, 0.001, 0.0, 0.0, angles: [angle])
+        begin
+          line = [0.0, 0.0, 0.0, 0.1, 0.0, 0.0, 0.2, 0.0, 0.0]
+          expect_raises(Window::SingularAngle) { w.run(line, SPEED, Array.new(9, 0.0)) }
+          expect_raises(Window::SingularAngle) { w.run(Array.new(9, 0.0), SPEED, [] of Float64) }
+          s = w.run(START, SPEED, [] of Float64)
+          s.energy.should be_close(0.135, 1e-6)
+          s.forces.zip([0, 6, 0, 10, -6, 0, -10, 0, 0]) { |f, want| f.should be_close(want.to_f64, 2e-5) }
+        ensure
+          w.close
+        end
+      end
+    end
+
+    it "regathers overlapping angles, bonds and tether on every resident step" do
+      pending!("no Metal device") unless ML::Metal::Device.init!
+      angles = [Window::Angle.new(0, 1, 2, 1.8, 25.0), Window::Angle.new(1, 2, 0, 0.9, 12.0)]
+      w = Window.new(MASSES, EDGES, 100, 0.00025, 10.0, 2.494, angles: angles)
+      begin
+        w.force_stats.n_waves.should eq(2)
+        w.force_stats.max_wave_width.should eq(3)
+        rng = Random.new(734)
+        tape = Array.new(100 * START.size) { rng.rand * 2.0 - 1.0 }
+        [0, 1, 100].each do |n|
+          noise = tape.first(n * START.size)
+          x, v, f, e = reference_window(noise, LOAD, angles)
+          state = w.run(START, SPEED, noise, LOAD)
+          state.steps.should eq(n)
+          state.positions.zip(x) { |a, b| a.should be_close(b, 2e-6) }
+          state.velocities.zip(v) { |a, b| a.should be_close(b, 2e-5) }
+          state.forces.zip(f) { |a, b| a.should be_close(b, 0.003) }
+          state.energy.should be_close(e, 5e-5)
+        end
+      ensure
+        w.close
+      end
+    end
+
     it "fans in separate scratch contributions, with the tether acting only on its atom" do
       pending!("no Metal device") unless ML::Metal::Device.init!
       with_window do |w|

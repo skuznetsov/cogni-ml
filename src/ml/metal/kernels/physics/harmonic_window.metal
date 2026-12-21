@@ -22,6 +22,37 @@ kernel void physics_bonds(device const packed_float3 *x [[buffer(0)]],
     edge[i] = float4(d * (tension / r), 0.5f * tension * excess);
 }
 
+// For a-b-c the angle is between u = a-b and v = c-b. Scatter into
+// private slots, not atom accumulators; shared vertices need no atomics.
+kernel void physics_angles(device const packed_float3 *x [[buffer(0)]],
+                           device const uint *triplets [[buffer(1)]],
+                           device const float2 *params [[buffer(2)]],
+                           device float4 *out [[buffer(3)]],
+                           device atomic_uint *singular [[buffer(4)]],
+                           uint i [[thread_position_in_grid]]) {
+    uint j = 3 * i;
+    float3 b = float3(x[triplets[j+1]]);
+    float3 u = float3(x[triplets[j]]) - b;
+    float3 v = float3(x[triplets[j+2]]) - b;
+    float3 normal = cross(u, v);
+    float uu = dot(u, u), vv = dot(v, v), nn = dot(normal, normal);
+    // No regularization of the potential: reject an undefined plane.
+    if (!(uu > 0.0f && vv > 0.0f && nn > 1e-12f * uu * vv)) {
+        atomic_store_explicit(singular, 1u, memory_order_relaxed);
+        out[j] = out[j+1] = out[j+2] = float4(0.0f);
+        return;
+    }
+    float area = sqrt(nn);
+    float excess = atan2(area, dot(u, v)) - params[i].x;
+    float torque = params[i].y * excess;
+    float3 axis = normal / area;
+    float3 fa = cross(axis, u) * (torque / uu);
+    float3 fc = cross(v, axis) * (torque / vv);
+    out[j]   = float4(fa, 0.5f * torque * excess);
+    out[j+1] = float4(-(fa + fc), 0.0f);
+    out[j+2] = float4(fc, 0.0f);
+}
+
 kernel void physics_tether(device const packed_float3 *x [[buffer(0)]],
                            constant float4 &target [[buffer(1)]],
                            constant uint &atom [[buffer(2)]],
@@ -31,7 +62,8 @@ kernel void physics_tether(device const packed_float3 *x [[buffer(0)]],
     external[i] = float4(target.w * d, 0.5f * target.w * dot(d, d));
 }
 
-// Signed one-based incidence IDs. Count each bond energy exactly once.
+// Signed one-based incidence IDs. Only bonds mirror a slot (negative ID).
+// Of each angle's three positive slots only the first carries energy.
 kernel void physics_gather(device const float4 *edge [[buffer(0)]],
                            device const float4 *external [[buffer(1)]],
                            device const uint *offset [[buffer(2)]],

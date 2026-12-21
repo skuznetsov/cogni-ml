@@ -10,11 +10,16 @@ module ML::Physics
   # unit-normal tape are flat xyz triples in atom order, then time order.
   class HarmonicWindow
     record Bond, a : Int32, b : Int32, rest_nm : Float64, k : Float64
+    # Vertex b; radians and kJ/mol/rad².
+    record Angle, a : Int32, b : Int32, c : Int32, rest_rad : Float64, k : Float64
     record Tether, atom : Int32, target_nm : Tuple(Float64, Float64, Float64), k : Float64
     record State, positions : Array(Float32), velocities : Array(Float32),
       forces : Array(Float32), energy : Float64, steps : Int32
 
     class SingularBond < Exception
+    end
+
+    class SingularAngle < Exception
     end
 
     private SOURCE = {{ read_file("#{__DIR__}/../metal/kernels/physics/harmonic_window.metal") }}
@@ -29,10 +34,15 @@ module ML::Physics
     @atoms : Int32
 
     def initialize(masses : Array(Float64), bonds : Array(Bond), @max_steps : Int32,
-                   dt_ps : Float64, gamma_per_ps : Float64, kt : Float64)
+                   dt_ps : Float64, gamma_per_ps : Float64, kt : Float64,
+                   *, angles : Array(Angle) = [] of Angle)
       @atoms = masses.size
+      # Float4 slots: a signed pair slot per bond, three distinct endpoint
+      # slots per angle. Keep producer views aligned to 256 bytes.
+      angle_start = angles.empty? ? bonds.size.to_i64 : (bonds.size.to_i64 + 15) & ~15_i64
+      slots = angle_start + 3_i64 * angles.size
       unless @atoms > 0 && @max_steps > 0 && 3_i64 * @atoms * @max_steps <= Int32::MAX &&
-             !bonds.empty? && bonds.size <= Int32::MAX // 2
+             0 < slots <= Int32::MAX && 2_i64 * bonds.size + 3_i64 * angles.size <= Int32::MAX
         raise ArgumentError.new("invalid harmonic window dimensions")
       end
       half_dt = scalar(dt_ps * 0.5)
@@ -57,6 +67,21 @@ module ML::Physics
         incidence[bond.a] << i + 1
         incidence[bond.b] << -(i + 1)
       end
+      triplets = [] of Int32
+      angle_params = [] of Float32
+      angles.each_with_index do |angle, i|
+        a, b, c = angle.a, angle.b, angle.c
+        unless valid_atom?(a) && valid_atom?(b) && valid_atom?(c) && a != b && b != c && a != c &&
+               0.0 <= angle.rest_rad <= Math::PI && scalar(angle.k) > 0
+          raise ArgumentError.new("invalid harmonic angle")
+        end
+        triplets << a << b << c
+        angle_params << angle.rest_rad.to_f32 << angle.k.to_f32
+        base = angle_start.to_i + 3 * i
+        incidence[a] << base + 1
+        incidence[b] << base + 2
+        incidence[c] << base + 3
+      end
       offsets = [0]
       incidence.each { |row| offsets << offsets.last + row.size }
 
@@ -65,8 +90,16 @@ module ML::Physics
       {% else %}
         raise "Metal unavailable" unless Metal::Device.init!
         begin
-          upload(:ends, ends)
-          upload(:params, params)
+          unless bonds.empty?
+            upload(:ends, ends)
+            upload(:params, params)
+            reserve(:singular, 1)
+          end
+          unless angles.empty?
+            upload(:triplets, triplets)
+            upload(:angle_params, angle_params)
+            reserve(:singular_angle, 1)
+          end
           upload(:offsets, offsets)
           upload(:ids, incidence.flatten)
           upload(:coeff, coeff)
@@ -77,15 +110,13 @@ module ML::Physics
           reserve(:target, 4)
           reserve(:atom, 1)
           reserve(:cursor, 1)
-          reserve(:singular, 1)
-          # Two disjoint live views of a single private scratch page. Their exact
-          # byte ranges are also the dependency evidence consumed by CogniGraph.
-          external_offset = (16_i64 * bonds.size + 255) & ~255_i64
+          # CogniGraph tracks byte ranges of one private scratch page.
+          external_offset = (16_i64 * slots + 255) & ~255_i64
           reserve(:scratch, external_offset // 4 + 4_i64 * @atoms, StorageMode::Private)
-          add_forces(@initial, bonds.size, external_offset)
+          add_forces(@initial, bonds.size, angles.size, angle_start, slots, external_offset)
           @initial.compile!
           add_drift(half_dt, decay.to_f32)
-          add_forces(@step, bonds.size, external_offset)
+          add_forces(@step, bonds.size, angles.size, angle_start, slots, external_offset)
           add_finish
           @step.compile!
         rescue ex
@@ -131,10 +162,14 @@ module ML::Physics
           @buffers[:v].write(velocities.map { |v| scalar(v) })
           @buffers[:noise].write(noise.map { |v| scalar(v) }) unless noise.empty?
           @buffers[:cursor].contents.as(Int32*).value = 0
-          @buffers[:singular].contents.as(Int32*).value = 0
+          bond_error = @buffers[:singular]?
+          angle_error = @buffers[:singular_angle]?
+          bond_error.contents.as(Int32*).value = 0 if bond_error
+          angle_error.contents.as(Int32*).value = 0 if angle_error
 
           submit(steps)
-          raise SingularBond.new("coincident bond endpoints") unless @buffers[:singular].contents.as(Int32*).value == 0
+          raise SingularBond.new("coincident bond endpoints") if bond_error && bond_error.contents.as(Int32*).value != 0
+          raise SingularAngle.new("degenerate angle plane") if angle_error && angle_error.contents.as(Int32*).value != 0
           observed = @buffers[:cursor].contents.as(Int32*).value
           raise "incomplete harmonic window" unless observed == steps
           x = @buffers[:x].read(width)
@@ -183,12 +218,22 @@ module ML::Physics
       Metal::PipelineCache.get_or_compile(name, SOURCE)
     end
 
-    private def add_forces(graph, edges, offset)
-      graph.add_op(pipeline("physics_bonds")) do |op|
-        op.buffer(@buffers[:x], 0).buffer(@buffers[:ends], 1).buffer(@buffers[:params], 2)
-        op.buffer(@buffers[:scratch], 3, Access::Write, 0_i64, 16_i64 * edges)
-        op.buffer(@buffers[:singular], 4, Access::ReadWrite)
-        op.dispatch_1d(edges, 64)
+    private def add_forces(graph, edges, angles, angle_start, slots, offset)
+      if edges > 0
+        graph.add_op(pipeline("physics_bonds")) do |op|
+          op.buffer(@buffers[:x], 0).buffer(@buffers[:ends], 1).buffer(@buffers[:params], 2)
+          op.buffer(@buffers[:scratch], 3, Access::Write, 0_i64, 16_i64 * edges)
+          op.buffer(@buffers[:singular], 4, Access::ReadWrite)
+          op.dispatch_1d(edges, 64)
+        end
+      end
+      if angles > 0
+        graph.add_op(pipeline("physics_angles")) do |op|
+          op.buffer(@buffers[:x], 0).buffer(@buffers[:triplets], 1).buffer(@buffers[:angle_params], 2)
+          op.buffer(@buffers[:scratch], 3, Access::Write, 16_i64 * angle_start, 48_i64 * angles)
+          op.buffer(@buffers[:singular_angle], 4, Access::ReadWrite)
+          op.dispatch_1d(angles, 64)
+        end
       end
       graph.add_op(pipeline("physics_tether")) do |op|
         op.buffer(@buffers[:x], 0).buffer(@buffers[:target], 1).buffer(@buffers[:atom], 2)
@@ -196,7 +241,7 @@ module ML::Physics
         op.dispatch_1d(@atoms, 64)
       end
       graph.add_op(pipeline("physics_gather")) do |op|
-        op.buffer(@buffers[:scratch], 0, Access::Read, 0_i64, 16_i64 * edges)
+        op.buffer(@buffers[:scratch], 0, Access::Read, 0_i64, 16_i64 * slots)
         op.buffer(@buffers[:scratch], 1, Access::Read, offset, 16_i64 * @atoms)
         op.buffer(@buffers[:offsets], 2).buffer(@buffers[:ids], 3)
         op.buffer(@buffers[:forces], 4, Access::Write)
