@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab joint evidence in HyNomas Q and K, 2026-12-21]
+
+[Readouts and transfer checks](docs/hy_qk_connections.md). Given
+known sites and reference images, Q and K each selected the intact
+post on 32/32 paired schematics. Visible width tied them, and dropping
+the pin sample retained 32/32. Both classified all three arm roles on
+22/24 same-renderer arms and 0/12 alternate-renderer arms. On the
+alternate renderer the family readout mislabeled 7/12 sliders for Q
+and 6/12 for K. Keep automatic joint assignment off. Cross joint type
+and appearance on a common chassis next. Retest on changes to weights,
+time, sites, rendering, references or scoring.
+
 ### [Scene Lab signed rotation readout, 2026-12-21]
 
 [Single-still directions and translation controls](docs/hy_rotation_response.md).
