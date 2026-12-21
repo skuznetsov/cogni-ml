@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab fixed-image HyNomas steering, 2026-12-21]
+
+[Paired single-cube continuations and replay](docs/hy_box_i2v.md).
+At 512 × 288 on MPS/Metal, an action alone yielded zero direct slides
+in six clips. Adding motion to the scene description yielded three.
+Only 9017 passed both directions. On 35161/right the cube first went
+119 px left. Both 52489 arms reversed. The original 52489/right grew
+a second cube. Require tabletop registration, two edges and a trajectory
+check before inferring steering. Refresh for other prompts, resolutions
+or model paths. Test an explicit destination and final hold on unused
+seeds before attributing any response to two-object coupling.
+
 ### [Scene Lab free HyNomas sequence, 2026-12-21]
 
 [Prompt to 30 latent slots and visual-state swaps](docs/hy_box_film.md).
