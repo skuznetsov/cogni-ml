@@ -24,7 +24,7 @@ def unit(a):
     return a / np.maximum(np.linalg.norm(a, axis=-1, keepdims=True), 1e-12)
 
 
-def layers(root, data, types):
+def layers(root, data, types, *, inserts=False):
     sig = [signature(*r) for r in data]
     folder = root / "maps"
     paths = [folder / f"{b:02d}.npz" for b in range(BLOCKS)]
@@ -32,22 +32,28 @@ def layers(root, data, types):
         raise ValueError("Missing or extra block")
     z = np.stack([w @ (x.astype(float) - x.mean(0, dtype=float)) for _, x, w in data])
     yield -1, {"z": unit(z[:, :, None, :])}
-    n, points = len(data), 4 if types else 2 * STATIONS + 1
+    n = len(data)
+    if inserts:
+        points, extra = 5, {"logits": (n, 5, 5, HEADS)}
+    elif types:
+        points, extra = 4, {}
+    else:
+        points, extra = 2 * STATIONS + 1, {"edges": (n, 2, 2, HEADS)}
     for b, path in enumerate(paths):
         with np.load(path) as f:
             if f["block"].item() != b or not np.array_equal(sig, f["signature"]):
                 raise ValueError("Stale or reordered measurements")
             obs = {}
-            for k in ("q", "k", "h") if types else ("q", "k", "h", "edges"):
+            for k in ("q", "k", "h", *extra):
                 a = f[k]
-                shape = (n, 2, 2, HEADS) if k == "edges" else (n, points, HEADS * DEPTH)
+                shape = extra.get(k, (n, points, HEADS * DEPTH))
                 if (
                     a.dtype != np.float32
                     or a.shape != shape
                     or not np.isfinite(a).all()
                 ):
                     raise ValueError(f"Invalid block {b} observation {k}")
-                if k == "edges":
+                if k in extra:
                     obs[k] = a.astype(float)
                 else:
                     obs[k] = unit(

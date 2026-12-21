@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab interchangeable joint inserts, 2026-12-21]
+
+[Matched insert measurements](docs/hy_insert_relations.md). On eight
+held-out layouts per variant, centered Q-to-K relations ordered every
+visible pair correctly but classified both views independently on only
+4/8 new, 1/8 cap, 5/8 finish and 0/8 redesigned pairs. Local K gave
+8, 4, 8 and 1. A diagnostic threshold from four other matched layouts
+raised the last result to 8/8 for Q and K. Aligned RGB got all visible
+pairs without that step. Keep automatic joint assignment off. Cross
+misleading trim with visible guiding surfaces on unseen designs next.
+Recheck after changes to fixtures, weights, sites, time or scoring.
+
 ### [Scene Lab joint evidence in HyNomas Q and K, 2026-12-21]
 
 [Readouts and transfer checks](docs/hy_qk_connections.md). Given

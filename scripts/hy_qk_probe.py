@@ -31,8 +31,10 @@ def locations(job):
     return weights(np.vstack((sites, job["grab"])))
 
 
-def records(root, types):
-    if not types:
+def records(root, types, *, inserts=False):
+    if types and inserts:
+        raise ValueError("Conflicting site contracts")
+    if not (types or inserts):
         for key, job, (v, _, _) in inputs(root):
             yield key, v[0], locations(job)
         return
@@ -45,6 +47,11 @@ def records(root, types):
         z = np.load(path)
         if z.shape != (8, 8, 32) or z.dtype != np.float32 or not np.isfinite(z).all():
             raise ValueError("Expected a single finite DCAE-V slot")
+        if inserts:
+            if np.shape(sites[key]) != (5, 2) or sites[key][0] != job["grab"]:
+                raise ValueError("Expected five insert sites starting at the grab")
+            yield key, z.reshape(64, 32), weights(sites[key])
+            continue
         if np.shape(sites[key]) != (2, 2):
             raise ValueError("Expected two extra points")
         yield (
@@ -75,6 +82,15 @@ def directional(q, k, w):
         torch.stack(((q[:, 2:] * k[:, :2]).sum(-1), (k[:, 2:] * q[:, :2]).sum(-1)), 1)
         / DEPTH**0.5
     )
+
+
+def joint_logits(q, k, w):
+    """Interpolate uncentered image logits at all ordered pairs of insert sites."""
+
+    def pick(x):
+        return (w @ x.flatten(2)).reshape(len(x), w.shape[1], HEADS, DEPTH)
+
+    return (pick(q)[:, :, None] * pick(k)[:, None, :]).sum(-1) / DEPTH**0.5
 
 
 class ReadQK(Tap):
@@ -108,6 +124,8 @@ class ReadQK(Tap):
         obs = {k: sample(getattr(self, k), w) for k in ("q", "k", "h")}
         if w.shape[1] == 2 * STATIONS + 1:
             obs["edges"] = directional(self.qpos, self.kpos, w)
+        elif w.shape[1] == 5:
+            obs["logits"] = joint_logits(self.qpos, self.kpos, w)
         return obs, torch.stack(errors).max()
 
 
@@ -120,8 +138,8 @@ def verify(arrays, n, error):
 
 
 @torch.inference_mode()
-def run(root, device, types=False, smoke=False, batch=16):
-    data = list(records(root, types))
+def run(root, device, types=False, smoke=False, batch=16, *, inserts=False):
+    data = list(records(root, types, inserts=inserts))
     if smoke:
         data = data[:batch]
     folder = root / ("smoke" if smoke else "maps")
@@ -196,7 +214,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("--device", default="mps")
-    parser.add_argument("--types", action="store_true")
+    panel = parser.add_mutually_exclusive_group()
+    panel.add_argument("--types", action="store_true")
+    panel.add_argument("--inserts", action="store_true")
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
-    run(args.root, torch.device(args.device), args.types, args.smoke)
+    run(
+        args.root,
+        torch.device(args.device),
+        args.types,
+        args.smoke,
+        inserts=args.inserts,
+    )
