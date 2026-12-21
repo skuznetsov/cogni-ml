@@ -1,0 +1,225 @@
+require "../core/buffer"
+require "../metal/device"
+{% unless flag?(:cpu_only) %}
+  require "../metal/compute_graph"
+{% end %}
+
+module ML::Physics
+  # A fixed-topology, synchronous BAOAB window. One owner, one Metal submission
+  # per run. Coordinates (nm), velocities (nm/ps), and the externally supplied
+  # unit-normal tape are flat xyz triples in atom order, then time order.
+  class HarmonicWindow
+    record Bond, a : Int32, b : Int32, rest_nm : Float64, k : Float64
+    record Tether, atom : Int32, target_nm : Tuple(Float64, Float64, Float64), k : Float64
+    record State, positions : Array(Float32), velocities : Array(Float32),
+      forces : Array(Float32), energy : Float64, steps : Int32
+
+    class SingularBond < Exception
+    end
+
+    private SOURCE = {{ read_file("#{__DIR__}/../metal/kernels/physics/harmonic_window.metal") }}
+    @buffers = {} of Symbol => MetalBuffer
+    {% unless flag?(:cpu_only) %}
+      private alias Access = Metal::BufferAccess
+      @initial = Metal::ComputeGraph.new
+      @step = Metal::ComputeGraph.new
+    {% end %}
+    @lock = Mutex.new
+    @closed = false
+    @atoms : Int32
+
+    def initialize(masses : Array(Float64), bonds : Array(Bond), @max_steps : Int32,
+                   dt_ps : Float64, gamma_per_ps : Float64, kt : Float64)
+      @atoms = masses.size
+      unless @atoms > 0 && @max_steps > 0 && 3_i64 * @atoms * @max_steps <= Int32::MAX &&
+             !bonds.empty? && bonds.size <= Int32::MAX // 2
+        raise ArgumentError.new("invalid harmonic window dimensions")
+      end
+      half_dt = scalar(dt_ps * 0.5)
+      unless half_dt > 0 && gamma_per_ps.finite? && gamma_per_ps >= 0 && kt.finite? && kt >= 0
+        raise ArgumentError.new("invalid time step, friction or thermal energy")
+      end
+      decay = Math.exp(-gamma_per_ps * dt_ps)
+      coeff = masses.flat_map do |mass|
+        raise ArgumentError.new("invalid mass") unless mass.finite? && mass > 0
+        [scalar(dt_ps * 0.5 / mass), scalar(Math.sqrt((1.0 - decay**2) * kt / mass))]
+      end
+      ends = [] of Int32
+      params = [] of Float32
+      incidence = Array.new(@atoms) { [] of Int32 }
+      bonds.each_with_index do |bond, i|
+        unless valid_atom?(bond.a) && valid_atom?(bond.b) && bond.a != bond.b &&
+               scalar(bond.rest_nm) > 0 && scalar(bond.k) > 0
+          raise ArgumentError.new("invalid harmonic bond")
+        end
+        ends << bond.a << bond.b
+        params << bond.rest_nm.to_f32 << bond.k.to_f32
+        incidence[bond.a] << i + 1
+        incidence[bond.b] << -(i + 1)
+      end
+      offsets = [0]
+      incidence.each { |row| offsets << offsets.last + row.size }
+
+      {% if flag?(:cpu_only) %}
+        raise "Metal disabled (cpu_only)"
+      {% else %}
+        raise "Metal unavailable" unless Metal::Device.init!
+        begin
+          upload(:ends, ends)
+          upload(:params, params)
+          upload(:offsets, offsets)
+          upload(:ids, incidence.flatten)
+          upload(:coeff, coeff)
+          reserve(:x, 3_i64 * @atoms)
+          reserve(:v, 3_i64 * @atoms)
+          reserve(:forces, 4_i64 * @atoms)
+          reserve(:noise, 3_i64 * @atoms * @max_steps)
+          reserve(:target, 4)
+          reserve(:atom, 1)
+          reserve(:cursor, 1)
+          reserve(:singular, 1)
+          # Two disjoint live views of a single private scratch page. Their exact
+          # byte ranges are also the dependency evidence consumed by CogniGraph.
+          external_offset = (16_i64 * bonds.size + 255) & ~255_i64
+          reserve(:scratch, external_offset // 4 + 4_i64 * @atoms, StorageMode::Private)
+          add_forces(@initial, bonds.size, external_offset)
+          @initial.compile!
+          add_drift(half_dt, decay.to_f32)
+          add_forces(@step, bonds.size, external_offset)
+          add_finish
+          @step.compile!
+        rescue ex
+          close
+          raise ex
+        end
+      {% end %}
+    end
+
+    def force_stats
+      {% if flag?(:cpu_only) %}
+        raise "Metal disabled (cpu_only)"
+      {% else %}
+        @initial.stats
+      {% end %}
+    end
+
+    def close : Nil
+      @lock.synchronize do
+        @closed = true
+        @buffers.each_value(&.release)
+        @buffers.clear
+      end
+    end
+
+    def run(positions : Array(Float64), velocities : Array(Float64), noise : Array(Float64),
+            tether : Tether? = nil) : State
+      {% if flag?(:cpu_only) %}
+        raise "Metal disabled (cpu_only)"
+      {% else %}
+        @lock.synchronize do
+          raise "harmonic window closed" if @closed
+          width = 3 * @atoms
+          steps, tail = noise.size.divmod(width)
+          unless positions.size == width && velocities.size == width && tail == 0 && steps <= @max_steps
+            raise ArgumentError.new("invalid state or noise dimensions")
+          end
+          load = tether || Tether.new(0, {0.0, 0.0, 0.0}, 0.0)
+          raise ArgumentError.new("invalid tether") unless valid_atom?(load.atom) && load.k >= 0
+          @buffers[:atom].contents.as(Int32*).value = load.atom
+          @buffers[:target].write(load.target_nm.to_a.map { |v| scalar(v) } << scalar(load.k))
+          @buffers[:x].write(positions.map { |v| scalar(v) })
+          @buffers[:v].write(velocities.map { |v| scalar(v) })
+          @buffers[:noise].write(noise.map { |v| scalar(v) }) unless noise.empty?
+          @buffers[:cursor].contents.as(Int32*).value = 0
+          @buffers[:singular].contents.as(Int32*).value = 0
+
+          submit(steps)
+          raise SingularBond.new("coincident bond endpoints") unless @buffers[:singular].contents.as(Int32*).value == 0
+          observed = @buffers[:cursor].contents.as(Int32*).value
+          raise "incomplete harmonic window" unless observed == steps
+          x = @buffers[:x].read(width)
+          v = @buffers[:v].read(width)
+          packed = @buffers[:forces].read(4 * @atoms)
+          unless x.all?(&.finite?) && v.all?(&.finite?) && packed.all?(&.finite?)
+            raise "non-finite harmonic state"
+          end
+          forces = Array.new(width) { |i| packed[i + i // 3] }
+          energy = @atoms.times.sum(0.0) { |i| packed[4 * i + 3].to_f64 }
+          State.new(x, v, forces, energy, observed)
+        end
+      {% end %}
+    end
+
+    private def submit(steps)
+      cmd = Metal::CommandBuffer.new
+      begin
+        @initial.encode(cmd)
+        steps.times { @step.encode(cmd) }
+        cmd.commit_and_wait
+      ensure
+        cmd.discard unless cmd.committed?
+      end
+    end
+
+    private def valid_atom?(i)
+      0 <= i < @atoms
+    end
+
+    private def scalar(v)
+      value = v.to_f32
+      raise ArgumentError.new("expected a finite Float32") unless value.finite?
+      value
+    end
+
+    private def reserve(name, words, mode = StorageMode::Shared)
+      @buffers[name] = MetalBuffer.new(4_i64 * words, mode)
+    end
+
+    private def upload(name, data : Array(Int32) | Array(Float32))
+      reserve(name, data.size).write_bytes(data.to_unsafe.as(UInt8*), 4_i64 * data.size)
+    end
+
+    private def pipeline(name)
+      Metal::PipelineCache.get_or_compile(name, SOURCE)
+    end
+
+    private def add_forces(graph, edges, offset)
+      graph.add_op(pipeline("physics_bonds")) do |op|
+        op.buffer(@buffers[:x], 0).buffer(@buffers[:ends], 1).buffer(@buffers[:params], 2)
+        op.buffer(@buffers[:scratch], 3, Access::Write, 0_i64, 16_i64 * edges)
+        op.buffer(@buffers[:singular], 4, Access::ReadWrite)
+        op.dispatch_1d(edges, 64)
+      end
+      graph.add_op(pipeline("physics_tether")) do |op|
+        op.buffer(@buffers[:x], 0).buffer(@buffers[:target], 1).buffer(@buffers[:atom], 2)
+        op.buffer(@buffers[:scratch], 3, Access::Write, offset, 16_i64 * @atoms)
+        op.dispatch_1d(@atoms, 64)
+      end
+      graph.add_op(pipeline("physics_gather")) do |op|
+        op.buffer(@buffers[:scratch], 0, Access::Read, 0_i64, 16_i64 * edges)
+        op.buffer(@buffers[:scratch], 1, Access::Read, offset, 16_i64 * @atoms)
+        op.buffer(@buffers[:offsets], 2).buffer(@buffers[:ids], 3)
+        op.buffer(@buffers[:forces], 4, Access::Write)
+        op.dispatch_1d(@atoms, 64)
+      end
+    end
+
+    private def add_drift(half_dt, decay)
+      @step.add_op(pipeline("physics_baoa")) do |op|
+        op.buffer(@buffers[:x], 0, Access::ReadWrite).buffer(@buffers[:v], 1, Access::ReadWrite)
+        op.buffer(@buffers[:forces], 2).buffer(@buffers[:coeff], 3)
+        op.buffer(@buffers[:noise], 4).buffer(@buffers[:cursor], 5)
+        op.value(half_dt, 6).value(decay, 7)
+        op.dispatch_1d(@atoms, 64)
+      end
+    end
+
+    private def add_finish
+      @step.add_op(pipeline("physics_finish")) do |op|
+        op.buffer(@buffers[:v], 0, Access::ReadWrite).buffer(@buffers[:forces], 1)
+        op.buffer(@buffers[:coeff], 2).buffer(@buffers[:cursor], 3, Access::ReadWrite)
+        op.dispatch_1d(@atoms, 64)
+      end
+    end
+  end
+end
