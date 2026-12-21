@@ -289,6 +289,66 @@ module ML::Physics
       {% end %}
     end
 
+    # Checkpoint-major, then replica-major. No initial state is included.
+    # All snapshots stay on the device until the single final wait.
+    def run_batch_checkpoints(positions : Array(Array(Float64)), velocities : Array(Array(Float64)),
+                              noise : Array(Array(Float64)), every : Int32,
+                              tether : Tether? = nil) : Array(Array(State))
+      {% if flag?(:cpu_only) %}
+        raise "Metal disabled (cpu_only)"
+      {% else %}
+        @lock.synchronize do
+          steps = prepare_batch(positions, velocities, noise, tether)
+          unless every > 0 && steps > 0 && steps % every == 0
+            raise ArgumentError.new("invalid checkpoint cadence")
+          end
+          count = steps // every
+          words = 4_i64 * @atoms * count
+          raise ArgumentError.new("checkpoint dimensions too large") if words > Int32::MAX
+          # Local ownership makes allocation and command failure cleanup independent
+          # of the reusable window buffers.
+          outputs = [] of MetalBuffer
+          begin
+            outputs << MetalBuffer.new(3_i64 * @atoms * count * 4)
+            outputs << MetalBuffer.new(3_i64 * @atoms * count * 4)
+            outputs << MetalBuffer.new(words * 4)
+            snapshot = Metal::ComputeGraph.new
+            snapshot.add_op(pipeline("physics_window_checkpoint")) do |op|
+              op.buffer(@buffers[:x], 0).buffer(@buffers[:v], 1).buffer(@buffers[:forces], 2)
+              op.buffer(outputs[0], 3, Access::Write).buffer(outputs[1], 4, Access::Write)
+              op.buffer(outputs[2], 5, Access::Write).buffer(@buffers[:cursor], 6)
+              op.value(every.to_u32, 7)
+              op.dispatch_1d(@atoms, 64)
+            end
+            snapshot.compile!
+            cmd = Metal::CommandBuffer.new
+            begin
+              @initial.encode(cmd)
+              count.times do
+                every.times { @step.encode(cmd) }
+                snapshot.encode(cmd)
+              end
+              cmd.commit_and_wait
+            ensure
+              cmd.discard unless cmd.committed?
+            end
+            check_completed(steps)
+            xs = outputs[0].read((3_i64 * @atoms * count).to_i)
+            vs = outputs[1].read((3_i64 * @atoms * count).to_i)
+            fs = outputs[2].read(words.to_i)
+            unless xs.all?(&.finite?) && vs.all?(&.finite?) && fs.all?(&.finite?)
+              raise "non-finite harmonic checkpoint"
+            end
+            Array.new(count) do |i|
+              unpack_arrays(xs, vs, fs, (i + 1) * every, i * 3 * @atoms, i * 4 * @atoms)
+            end
+          ensure
+            outputs.each(&.release)
+          end
+        end
+      {% end %}
+    end
+
     # Shared by fixed windows and resident topology transitions. The caller
     # holds this window's lock from upload until the last readback.
     private def prepare_batch(positions, velocities, noise, tether)
@@ -331,6 +391,11 @@ module ML::Physics
     end
 
     private def read_final(steps)
+      check_completed(steps)
+      unpack_state(:x, :v, :forces, steps)
+    end
+
+    private def check_completed(steps)
       bond_error = @buffers[:singular]?
       angle_error = @buffers[:singular_angle]?
       torsion_error = @buffers[:singular_torsion]?
@@ -343,25 +408,28 @@ module ML::Physics
       raise SingularOBC2.new("invalid OBC2 separation or Born radius") if solvent_error && solvent_error.contents.as(Int32*).value != 0
       observed = @buffers[:cursor].contents.as(Int32*).value
       raise "incomplete harmonic window" unless observed == steps
-      unpack_state(:x, :v, :forces, observed)
     end
 
     private def unpack_state(x_key, v_key, f_key, observed)
-      width = 3 * @lane_atoms
       x = @buffers[x_key].read(3 * @atoms)
       v = @buffers[v_key].read(3 * @atoms)
       packed = @buffers[f_key].read(4 * @atoms)
       unless x.all?(&.finite?) && v.all?(&.finite?) && packed.all?(&.finite?)
         raise "non-finite harmonic state"
       end
+      unpack_arrays(x, v, packed, observed, 0, 0)
+    end
+
+    private def unpack_arrays(x, v, packed, observed, xyz_offset, force_offset)
+      width = 3 * @lane_atoms
       Array.new(@replicas) do |lane|
         start = lane * width
         forces = Array.new(width) do |i|
           global = start + i
-          packed[global + global // 3]
+          packed[force_offset + global + global // 3]
         end
-        energy = @lane_atoms.times.sum(0.0) { |i| packed[4 * (lane * @lane_atoms + i) + 3].to_f64 }
-        State.new(x[start, width], v[start, width], forces, energy, observed)
+        energy = @lane_atoms.times.sum(0.0) { |i| packed[force_offset + 4 * (lane * @lane_atoms + i) + 3].to_f64 }
+        State.new(x[xyz_offset + start, width], v[xyz_offset + start, width], forces, energy, observed)
       end
     end
 

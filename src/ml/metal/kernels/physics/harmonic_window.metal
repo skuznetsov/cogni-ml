@@ -289,3 +289,21 @@ kernel void physics_finish(device packed_float3 *v [[buffer(0)]],
     v[i] = float3(v[i]) + coeff[i].x * force[i].xyz;
     if (i == 0) ++step[0];
 }
+
+// Snapshot only after the final B. The cursor is the completed step count.
+kernel void physics_window_checkpoint(device const packed_float3 *x [[buffer(0)]],
+                                      device const packed_float3 *v [[buffer(1)]],
+                                      device const float4 *f [[buffer(2)]],
+                                      device packed_float3 *xs [[buffer(3)]],
+                                      device packed_float3 *vs [[buffer(4)]],
+                                      device float4 *fs [[buffer(5)]],
+                                      device const uint *step [[buffer(6)]],
+                                      constant uint &every [[buffer(7)]],
+                                      uint i [[thread_position_in_grid]],
+                                      uint n [[threads_per_grid]]) {
+    uint slot = step[0] / every - 1;
+    uint index = slot * n + i;
+    xs[index] = x[i];
+    vs[index] = v[i];
+    fs[index] = f[i];
+}
