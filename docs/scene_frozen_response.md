@@ -279,6 +279,9 @@ while static landmarks and the neighboring object stay fixed. Require a
 new paired set and a texture-only control before promotion. Such a ranking
 would still leave generation of the candidate paths to the editor.
 
+The [follow-up ranking experiment](scene_frozen_ranking.md) tests both
+rotations, translation and bending, including a history-only intervention.
+
 ### Verification and limits
 
 - Repeated the first measured input at the end of each native series.

@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab frozen motion ranking, 2026-12-21]
+
+[Paired test, history intervention and replay checks](docs/scene_frozen_ranking.md).
+With known proposals, correct near/far switches were 1/8 for Qwen Image,
+5/8 for Ideogram and 2/8 for HyNomas. Four-way wins were 4/16, 3/16 and
+2/16. A fresh rotation-only Ideogram test gave 3/8 pairs, 11/16 views.
+Changing history alone flipped 6/16 HyNomas rotation choices. Rigid mask
+registration got 16/16 and 32/32 more on flat-color bars with a visible
+pin gap. Keep offline. Test real attachment versus a painted decoy at
+balanced motion amplitude. Recheck on fixture, model, history, noise or
+score changes. No inference about real ninja or carton drags.
+
 ### [Scene Lab frozen response, 2026-12-21]
 
 [Method, controls and replay checks](docs/scene_frozen_response.md).

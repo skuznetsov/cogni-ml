@@ -31,12 +31,8 @@ def _solve_two_link(joints, target):
     return np.array([root, new_elbow, root + reach * direction])
 
 
-def make_mechanism(category, index, *, pivot_x=None):
-    """Return a deterministic four-gesture held-out scene and raster part IDs."""
-    if category not in MECHANISMS or index < 0:
-        raise ValueError("invalid mechanism or index")
-    if pivot_x is not None and (category != "seesaw" or not -70 <= pivot_x <= 70):
-        raise ValueError("Pivot overrides require a seesaw and an interior location")
+def mechanism_surface(category, index):
+    """Share the exact seeded background, camera transform and paint with motion trials."""
     rng = np.random.default_rng(
         np.random.SeedSequence([91831, MECHANISMS.index(category), index])
     )
@@ -58,6 +54,16 @@ def make_mechanism(category, index, *, pivot_x=None):
         )
         image[m > 0] = np.clip(bg + rng.integers(18, 42), 0, 255)
     color = rng.integers(110, 231, 3)
+    return rng, world, scale, image, color, angle
+
+
+def make_mechanism(category, index, *, pivot_x=None):
+    """Return a deterministic four-gesture held-out scene and raster part IDs."""
+    if category not in MECHANISMS or index < 0:
+        raise ValueError("invalid mechanism or index")
+    if pivot_x is not None and (category != "seesaw" or not -70 <= pivot_x <= 70):
+        raise ValueError("Pivot overrides require a seesaw and an interior location")
+    rng, world, scale, image, color, angle = mechanism_surface(category, index)
     support = np.maximum(65, color * 0.58).astype(np.uint8)
     owner = np.zeros((512, 512), np.int32)
 
