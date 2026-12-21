@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab single-still virtual contacts, 2026-12-21]
+
+[Matched intervention, decoder and paint controls](docs/hy_contact_intervention.md).
+Frozen HyNomas gated attention and FFN at the grab chose 7/32 and
+6/32 complete bar pairs, each 2/4 mounted photo pairs. Decoded
+contrast fell on 20/20 sampled edits. The exploratory FFN retention
+rule got 6/8 fresh painted pairs but 2/8 on identical shapes without
+paint. Five of 16 choices flipped. Width got 8/8 on both schematic
+sets. Keep offline. Test the interaction of a drag with weakening
+at a fixed dose across paints and misleading widths. Recheck if the
+model, conditioning, edit, fixtures or readout change.
+
 ### [Scene Lab still-image attachment, 2026-12-21]
 
 [One-slot HyNomas, paired identification and fresh seeds](docs/hy_pivot_still.md).

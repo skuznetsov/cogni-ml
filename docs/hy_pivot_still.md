@@ -128,6 +128,8 @@ mechanical gap and an intact joint with a cosmetic stripe. Discard the
 mechanical interpretation if choices follow paint. Keep an editable,
 reversible proposal when the attachment is visually ambiguous.
 
+Follow-up with [matched virtual contact edits and paint controls](hy_contact_intervention.md).
+
 ## Reproduction
 
 Use the pinned local [HyNomas weights and upstream sources](../scripts/hy_nomas_scene_response.py)

@@ -1,0 +1,652 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <title>HyNomas · Virtual cuts</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: #10151d;
+        color: #e6edf5;
+        font:
+          15px/1.5 system-ui,
+          sans-serif;
+      }
+      main {
+        max-width: 1060px;
+        margin: auto;
+        padding: 26px;
+      }
+      h1,
+      h2,
+      h3,
+      p {
+        margin: 0;
+      }
+      h1 {
+        font-size: 30px;
+        letter-spacing: -1px;
+      }
+      h2 {
+        font-size: 21px;
+      }
+      h3 {
+        font-size: 15px;
+      }
+      .muted,
+      small {
+        color: #a3b1c2;
+      }
+      .eyebrow {
+        color: #80c9e9;
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 2px;
+        text-transform: uppercase;
+      }
+      header,
+      section,
+      .panel {
+        border: 1px solid #303c4b;
+        background: #19222d;
+        border-radius: 14px;
+        padding: 18px;
+      }
+      header {
+        margin-bottom: 16px;
+      }
+      nav,
+      .row {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+      nav {
+        margin-top: 16px;
+      }
+      button,
+      select {
+        font: inherit;
+        color: inherit;
+        background: #243244;
+        border: 1px solid #425369;
+        border-radius: 8px;
+        padding: 7px 12px;
+        cursor: pointer;
+      }
+      button:focus-visible,
+      select:focus-visible {
+        outline: 2px solid #8cdbff;
+        outline-offset: 2px;
+      }
+      button[aria-pressed="true"] {
+        background: #294c60;
+        border-color: #80c9e9;
+      }
+      button:disabled {
+        opacity: 0.4;
+        cursor: default;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: minmax(260px, 1fr) minmax(340px, 1fr);
+        gap: 16px;
+      }
+      .visual {
+        width: 100%;
+        max-width: 306px;
+        display: block;
+        border-radius: 9px;
+        margin: 12px auto;
+        background: #10151d;
+        overflow: hidden;
+      }
+      .maps {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 202px));
+        gap: 10px;
+        margin-top: 10px;
+      }
+      .map {
+        width: 100%;
+        max-width: 202px;
+        display: block;
+        border-radius: 6px;
+        overflow: hidden;
+      }
+      .metric {
+        margin-top: 15px;
+      }
+      .legend {
+        display: flex;
+        gap: 12px;
+        flex-wrap: wrap;
+        font-size: 12px;
+        color: #bbc8d5;
+        margin-top: 10px;
+      }
+      .dot {
+        display: inline-block;
+        width: 10px;
+        height: 10px;
+        border-radius: 50%;
+        margin-right: 4px;
+      }
+      .scale {
+        max-width: 414px;
+        height: 7px;
+        border-radius: 4px;
+        background: linear-gradient(90deg, #18263b, #216e98, #50c8c3, #f9dc74);
+        margin: 7px 0 3px;
+      }
+      .badge {
+        display: inline-block;
+        border-radius: 20px;
+        padding: 3px 10px;
+        background: #28384a;
+        font-size: 12px;
+      }
+      .good {
+        color: #85e5b5;
+      }
+      .bad {
+        color: #ffab9e;
+      }
+      section {
+        overflow-x: auto;
+      }
+      select {
+        max-width: 100%;
+      }
+      #summary {
+        margin-top: 16px;
+      }
+      table {
+        border-collapse: collapse;
+        width: 100%;
+        font-size: 13px;
+        margin-top: 8px;
+      }
+      td,
+      th {
+        text-align: left;
+        padding: 7px;
+        border-bottom: 1px solid #303c4b;
+      }
+      th {
+        color: #a3b1c2;
+      }
+      @media (max-width: 730px) {
+        main {
+          padding: 12px;
+        }
+        .grid {
+          grid-template-columns: 1fr;
+        }
+        header,
+        section,
+        .panel {
+          padding: 13px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div class="eyebrow">HyNomas / contact study</div>
+        <h1>Virtual cuts</h1>
+        <p class="muted">
+          One still · 54 frozen blocks · two proposed supports. A cut weakens local latent contrast. The decoder can
+          leave the post visible.
+        </p>
+        <nav aria-label="Case navigation">
+          <select id="group" aria-label="Group"></select
+          ><select id="case" aria-label="Case"></select>
+          <button id="prev">← Previous</button><button id="next">Next →</button
+          ><button id="paired">Paired case</button><button id="paint" hidden>Toggle paint</button>
+        </nav>
+      </header>
+      <div class="grid">
+        <section>
+          <div class="eyebrow">01 / source</div>
+          <h2 id="title"></h2>
+          <p class="muted" id="subtitle"></p>
+          <svg
+            class="visual"
+            id="source"
+            viewBox="0 0 256 256"
+            role="img"
+            aria-label="Source still with candidates and grab"
+          ></svg>
+          <div class="row" id="cuts"><button data-cut="0">Cut A</button><button data-cut="1">Cut B</button></div>
+          <div class="legend">
+            <span><i class="dot" style="background: #6de1ff"></i>A</span
+            ><span><i class="dot" style="background: #ffab70"></i>B</span
+            ><span><i class="dot" style="background: #ec91ff"></i>Grab</span>
+          </div>
+          <p class="muted" id="edited" style="margin-top: 9px"></p>
+          <div id="decoded"></div>
+        </section>
+        <section>
+          <div class="eyebrow">02 / response</div>
+          <h2>Remote response</h2>
+          <p class="muted">
+            Raw changes for each cut. Pink marks the grab. Hatching excludes both edit sites from the shared scale.
+          </p>
+          <div id="metrics"></div>
+        </section>
+      </div>
+      <section id="summary">
+        <div class="eyebrow">03 / decision</div>
+        <h2>Candidate scores</h2>
+        <div id="verdict"></div>
+        <div id="table"></div>
+        <p class="muted" style="margin-top: 9px">
+          Attention and FFN divide the raw change at the grab by a control with equal latent magnitude and permuted
+          channels. TV measures the change in attention probabilities with the same correction. Higher wins. Path
+          FFN measures coherence along a post. Retention is the change in coherence after weakening it. Its
+          direction was chosen on the first decoys. Width is a geometric control.
+        </p>
+      </section>
+      <section id="overview" style="margin-top: 16px">
+        <div class="eyebrow">04 / overview</div>
+        <h2>Group summary</h2>
+        <p class="muted">
+          Both views must be correct to win a pair. Ties fail. The last five columns count complete pairs. Real
+          clips only test which point later moved less. Paint and plain share geometry. Use Toggle paint to compare
+          them.
+        </p>
+        <div id="aggregate"></div>
+      </section>
+    </main>
+    <script id="data" type="application/json">
+      __DATA__
+    </script>
+    <script>
+      const cases = JSON.parse(document.getElementById("data").textContent),
+        $ = (id) => document.getElementById(id);
+      const colors = ["#6de1ff", "#ffab70"];
+      let index = Math.max(
+          0,
+          cases.findIndex((c) => c.id === location.hash.slice(1)),
+        ),
+        cut = 0,
+        visible = [];
+      const el = (tag, attrs = {}, text) => {
+        let e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+        for (let [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+        if (text !== undefined) e.textContent = text;
+        return e;
+      };
+      function option(select, value, label) {
+        let o = document.createElement("option");
+        o.value = value;
+        o.textContent = label;
+        select.append(o);
+      }
+      function selectGroup() {
+        let g = $("group").value;
+        visible = cases.map((c, i) => i).filter((i) => g === "all" || cases[i].group === g);
+        $("case").replaceChildren();
+        for (let i of visible) option($("case"), i, cases[i].id);
+        if (!visible.includes(index)) index = visible[0] ?? 0;
+        render();
+      }
+      function label(s) {
+        return s === 0 || s === "0" || s === "A" || s === "a"
+          ? "A"
+          : s === 1 || s === "1" || s === "B" || s === "b"
+            ? "B"
+            : String(s);
+      }
+      function drawSource(c) {
+        let s = $("source");
+        s.replaceChildren(el("image", { href: c.image, width: 256, height: 256 }));
+        for (let i of c.cells[cut]) {
+          s.append(
+            el("rect", {
+              x: (i % 8) * 32,
+              y: Math.floor(i / 8) * 32,
+              width: 32,
+              height: 32,
+              fill: colors[cut],
+              "fill-opacity": 0.28,
+              stroke: colors[cut],
+              "stroke-width": 1.5,
+            }),
+          );
+        }
+        c.points.forEach(([x, y], i) => {
+          s.append(
+            el("circle", { cx: x, cy: y, r: 6, fill: "none", stroke: colors[i], "stroke-width": 2 }),
+            el(
+              "text",
+              {
+                x: x + 8,
+                y: y - 7,
+                fill: colors[i],
+                stroke: "#10151d",
+                "stroke-width": 3,
+                "paint-order": "stroke",
+                "font-size": 12,
+                "font-weight": 700,
+              },
+              i ? "B" : "A",
+            ),
+          );
+        });
+        let [x, y] = c.grab;
+        s.append(
+          el("path", { d: `M ${x - 6} ${y} h12 M ${x} ${y - 6} v12`, stroke: "#ec91ff", "stroke-width": 2 }),
+          el(
+            "text",
+            {
+              x: x + 8,
+              y: y + 12,
+              fill: "#ec91ff",
+              stroke: "#10151d",
+              "stroke-width": 3,
+              "paint-order": "stroke",
+              "font-size": 10,
+            },
+            "Grab",
+          ),
+        );
+      }
+      const palette = [
+        [24, 38, 59],
+        [33, 110, 152],
+        [80, 200, 195],
+        [249, 220, 116],
+      ];
+      function heat(t) {
+        t = Math.max(0, Math.min(1, t)) * 3;
+        let k = Math.min(2, Math.floor(t)),
+          f = t - k;
+        return "rgb(" + palette[k].map((v, i) => Math.round(v * (1 - f) + palette[k + 1][i] * f)).join(",") + ")";
+      }
+      function mapSvg(c, metric, k, max, excluded) {
+        let svg = el("svg", {
+          viewBox: "0 0 256 256",
+          class: "map",
+          role: "img",
+          "aria-label": metric + " cut " + (k ? "B" : "A"),
+        });
+        c.maps[metric][k].forEach((v, i) => {
+          let x = (i % 8) * 32,
+            y = Math.floor(i / 8) * 32;
+          svg.append(
+            el("rect", {
+              x,
+              y,
+              width: 32,
+              height: 32,
+              fill: excluded.has(i) ? "#384352" : heat(max ? v / max : 0),
+              stroke: "#10151d",
+              "stroke-width": 1,
+            }),
+          );
+          if (excluded.has(i))
+            for (let d = 0; d < 32; d += 8)
+              svg.append(
+                el("path", {
+                  d: `M ${x + d} ${y} l ${32 - d} ${32 - d} M ${x} ${y + d} l ${32 - d} ${32 - d}`,
+                  stroke: "#8996a5",
+                  "stroke-width": 1,
+                  opacity: 0.7,
+                }),
+              );
+        });
+        let [gx, gy] = c.grab;
+        svg.append(
+          el("rect", {
+            x: Math.floor(gx / 32) * 32 + 2,
+            y: Math.floor(gy / 32) * 32 + 2,
+            width: 28,
+            height: 28,
+            stroke: "#ec91ff",
+            fill: "none",
+            "stroke-width": 3,
+          }),
+        );
+        return svg;
+      }
+      function render() {
+        let c = cases[index];
+        if (!c) {
+          $("title").textContent = "No cases";
+          return;
+        }
+        $("case").value = index;
+        $("title").textContent = c.pair;
+        let info =
+          c.group === "real"
+            ? "Original clip crop · A is carton print, B is the hand. Reference is later motion only."
+            : c.group.endsWith("_mount")
+              ? "Photo cutout with simulated brackets"
+              : ["hidden", "ninja", "carton"].includes(c.group)
+                ? "Identical still, opposite hidden attachments"
+                : c.group === "plain"
+                  ? "Plain intact post vs. a thin filament spanning the gap"
+                  : ["decoy", "paint"].includes(c.group)
+                    ? "Painted intact post vs. a thin filament spanning the gap"
+                    : "One intact post and one interrupted post";
+        $("subtitle").textContent = info;
+        let decoded = $("decoded");
+        decoded.replaceChildren();
+        if (["paint", "plain"].includes(c.group)) {
+          const h = document.createElement("h3");
+          h.textContent = "Same support, different paint";
+          h.style.marginTop = "18px";
+          const grid = document.createElement("div");
+          grid.className = "maps";
+          for (const group of ["paint", "plain"]) {
+            const other = cases.find((d) => d.id === c.id.replace(c.group, group));
+            const [a, b] = other.scores.retention_ffn;
+            const box = document.createElement("div"),
+              im = document.createElement("img"),
+              caption = document.createElement("small");
+            caption.textContent =
+              (group === "paint" ? "Painted" : "Plain") +
+              " · FFN retention " +
+              (a === b ? "tie" : a > b ? "A" : "B");
+            im.alt = group + " variant with the same geometry";
+            im.src = other.image;
+            im.className = "map";
+            box.append(caption, im);
+            grid.append(box);
+          }
+          decoded.append(h, grid);
+        }
+        if (c.decoded.length) {
+          let h = document.createElement("h3");
+          h.textContent = "DCAE reconstructions";
+          h.style.marginTop = "18px";
+          decoded.append(h);
+          let grid = document.createElement("div");
+          grid.className = "maps";
+          for (let k of [0, cut + 1]) {
+            let box = document.createElement("div"),
+              im = document.createElement("img"),
+              caption = document.createElement("small");
+            caption.textContent = k ? "Cut " + (cut ? "B" : "A") : "Clean";
+            im.alt = caption.textContent + " reconstruction";
+            im.src = c.decoded[k];
+            im.className = "map";
+            box.append(caption, im);
+            grid.append(box);
+          }
+          decoded.append(grid);
+        }
+        let pos = visible.indexOf(index);
+        $("prev").disabled = pos <= 0;
+        $("next").disabled = pos >= visible.length - 1;
+        $("paint").hidden = !["paint", "plain"].includes(c.group);
+        $("paired").disabled = !c.pair || !cases.some((d, i) => i !== index && d.pair === c.pair);
+        document
+          .querySelectorAll("[data-cut]")
+          .forEach((b) => b.setAttribute("aria-pressed", Number(b.dataset.cut) === cut));
+        drawSource(c);
+        $("edited").textContent = "Cut " + (cut ? "B" : "A") + " · " + c.cells[cut].length + " edited grid cells";
+        $("metrics").replaceChildren();
+        let excluded = new Set(c.cells.flat());
+        for (let metric of ["attention", "ffn"]) {
+          let box = document.createElement("div");
+          box.className = "metric";
+          let h = document.createElement("h3");
+          h.textContent = metric === "ffn" ? "Feed-forward network" : "Attention";
+          box.append(h);
+          let max = Math.max(0, ...c.maps[metric].flatMap((row) => row.filter((_, i) => !excluded.has(i))));
+          let maps = document.createElement("div");
+          maps.className = "maps";
+          for (let k = 0; k < 2; k++) {
+            let cell = document.createElement("div"),
+              caption = document.createElement("small");
+            caption.textContent = "Cut " + (k ? "B" : "A");
+            cell.append(caption, mapSvg(c, metric, k, max, excluded));
+            maps.append(cell);
+          }
+          box.append(maps);
+          let scale = document.createElement("div");
+          scale.className = "scale";
+          let ticks = document.createElement("small");
+          ticks.textContent = "0 → " + max.toPrecision(3) + " · shared scale";
+          box.append(scale, ticks);
+          $("metrics").append(box);
+        }
+        let answer = label(c.answer),
+          table = document.createElement("table"),
+          head = document.createElement("tr");
+        for (let t of ["Metric", "A", "B", "Preference"]) {
+          let th = document.createElement("th");
+          th.textContent = t;
+          head.append(th);
+        }
+        table.append(head);
+        let results = [];
+        for (let [metric, values] of Object.entries(c.scores)) {
+          let pref = values[0] === values[1] ? "Tie" : values[0] > values[1] ? "A" : "B";
+          results.push([metric, pref]);
+          let tr = document.createElement("tr");
+          for (let t of [metric, values[0].toPrecision(4), values[1].toPrecision(4), pref]) {
+            let td = document.createElement("td");
+            td.textContent = t;
+            tr.append(td);
+          }
+          table.append(tr);
+        }
+        $("table").replaceChildren(table);
+        $("verdict").replaceChildren();
+        let p = document.createElement("p");
+        p.className = "badge";
+        p.textContent = (c.group === "real" ? "Less motion · " : "Assigned · ") + answer;
+        $("verdict").append(p);
+        for (let [metric, pref] of results.slice(0, 2)) {
+          let badge = document.createElement("span");
+          badge.className = "badge " + (pref === answer ? "good" : "bad");
+          badge.textContent = metric + " · " + (pref === "Tie" ? "Tie" : pref === answer ? "Match" : "Mismatch");
+          $("verdict").append(" ", badge);
+        }
+      }
+      $("group").addEventListener("change", selectGroup);
+      $("case").addEventListener("change", (e) => {
+        index = Number(e.target.value);
+        render();
+      });
+      $("prev").onclick = () => {
+        index = visible[visible.indexOf(index) - 1];
+        render();
+      };
+      $("next").onclick = () => {
+        index = visible[visible.indexOf(index) + 1];
+        render();
+      };
+      $("paint").onclick = () => {
+        let c = cases[index],
+          group = c.group === "paint" ? "plain" : "paint";
+        let j = cases.findIndex((d) => d.id === c.id.replace(c.group, group));
+        if (j < 0) return;
+        index = j;
+        $("group").value = group;
+        selectGroup();
+      };
+      $("paired").onclick = () => {
+        let c = cases[index],
+          j = cases.findIndex((d, i) => i !== index && d.pair === c.pair);
+        if (j < 0) return;
+        index = j;
+        render();
+      };
+      document.querySelectorAll("[data-cut]").forEach(
+        (b) =>
+          (b.onclick = () => {
+            cut = Number(b.dataset.cut);
+            render();
+          }),
+      );
+      function aggregate() {
+        let table = document.createElement("table"),
+          head = document.createElement("tr");
+        for (let t of [
+          "Group",
+          "Views",
+          "Attn. views",
+          "FFN views",
+          "Attn. pairs",
+          "FFN pairs",
+          "FFN path",
+          "FFN retention",
+          "Width",
+        ]) {
+          let th = document.createElement("th");
+          th.textContent = t;
+          head.append(th);
+        }
+        table.append(head);
+        for (let group of new Set(cases.map((c) => c.group))) {
+          let rows = cases.filter((c) => c.group === group),
+            tr = document.createElement("tr");
+          let counts = ["attention", "ffn"].map(
+            (m) =>
+              rows.filter((c) => {
+                let v = c.scores[m];
+                return v && v[0] !== v[1] && (v[0] > v[1] ? "A" : "B") === label(c.answer);
+              }).length +
+              " / " +
+              rows.length,
+          );
+          let pairs = [...new Set(rows.map((c) => c.pair))];
+          let complete = ["attention", "ffn", "path_ffn", "retention_ffn", "width"].map((m) =>
+            group === "real" || !(m in rows[0].scores)
+              ? "—"
+              : pairs.filter((pair) =>
+                  rows
+                    .filter((c) => c.pair === pair)
+                    .every((c) => c.scores[m][c.answer] > c.scores[m][1 - c.answer]),
+                ).length +
+                " / " +
+                pairs.length,
+          );
+          for (let t of [group, rows.length, ...counts, ...complete]) {
+            let td = document.createElement("td");
+            td.textContent = t;
+            tr.append(td);
+          }
+          table.append(tr);
+        }
+        $("aggregate").append(table);
+      }
+      aggregate();
+      option($("group"), "all", "All groups");
+      for (let g of new Set(cases.map((c) => c.group))) option($("group"), g, g);
+      selectGroup();
+    </script>
+  </body>
+</html>
