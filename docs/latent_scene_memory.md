@@ -1137,6 +1137,87 @@ byte for byte. Its primary field median was 0.585 ms. Inspect metrics.json,
 center.json and verified.json under each output directory. Recompute after
 weights, labels, preprocessing, splits, numerical paths or hardware change.
 
+### Torso-guided shoulder and elbow placement
+
+Reuse the three unchanged search, student and click runs above. Supply a
+fresh output directory on macOS with Accelerate. The optional browser
+checks need Playwright and Chromium.
+
+~~~sh
+PYTHON=python3 benchmarks/image_studio/scene_torso.sh "$NEW_RUN" "$STUDENT_RUN" "$CLICK_RUN" "$TORSO_RUN"
+node benchmarks/image_studio/scene_torso.cjs "$TORSO_RUN"
+node benchmarks/image_studio/scene_torso.cjs "$TORSO_RUN/calibration"
+~~~
+
+Open torso-gallery.html and choose **Both hands** to compare the two
+supplied palm clicks on one frame. The [offline prototype](../benchmarks/image_studio/scene_torso.cr)
+predicts joint overlays only. The original Studio rig and pixels are unchanged.
+
+**Method.** Fit a torso heatmap to the same 294 transformed views of seven
+training frames. A 64→16 projection of normalized Qwen tokens feeds two
+residual 3 × 3 convolutions and a one-channel head (5,697 parameters).
+Train for 320 AdamW steps, batch 16, cosine decay from 0.003 to 0.00015,
+using spatial cross-entropy against a Gaussian with sigma 9 px. QTB1–3
+record the second convolution's dilation, followed by little-endian float32
+weights in PyTorch order and three geometry values. Average the 3 × 3
+neighborhood of the peak using softmax weights. Propose shoulders at
+(±28, −33) relative to that center. Choose the proposal nearest the old
+field's shoulder. Blend 75% of the shoulder-to-click midpoint shifted
+down 3 px with 25% of the old elbow. Keep the wrist. The offsets are
+medians from the original nine clear training arms, fixed across runs.
+Recompute both cached predictions on a new frame, crop, orientation,
+VAE or model checkpoint. Reuse them across clicks.
+
+**Matched results.** Keep the previous 192² grid, 12 px threshold, 47
+clear arms on 31 originals and five paired training seeds. A complete
+pair requires both shoulders and both elbows to pass on the same frame.
+The dilation comparison used these same views and is exploratory.
+
+| Readout | Elbows / 47 | Shoulders / 47 | Both elbows / 16 | Complete pairs / 16 | Both selected / 16 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Field, seed 17 | 25 | 5 | 2 | 0 | 16 |
+| Guided, dilation 3, seed 17 | 38 | 13 | 9 | 2 | 15 |
+| Field, five-seed mean | 25.2 | 5.4 | 2.6 | 0 | 15.8 |
+| Guided, dilation 1, mean | 30.4 | 4.6 | 5.0 | 0 | 14.6 |
+| Guided, dilation 2, mean | 32.2 | 10.8 | 6.2 | 1.2 | 14.4 |
+| Guided, dilation 3, mean | 33.2 | 10.8 | 6.4 | 1.2 | 14.4 |
+
+For seed 17, median elbow error fell from 11.72 to 8.26 px and shoulder
+error from 26.05 to 18.58 px. Hand 1 went from 9 to 18 elbows and 0 to 8
+shoulders out of 24. Hand 2 went from 16 to 20 elbows and stayed at 5
+shoulders out of 23. Hand numbers follow fixture order. In IMG_6322 alone
+the totals rose from 19 to 31 elbows and 0 to 9 shoulders out of 40.
+Mirrors gave 25 to 33 elbows. Offsetting each click in eight directions
+gave 198 to 273 elbows at radius 6 and 179 to 230 at radius 12 out of
+376 each. On the separate two-view calibration split, mean elbow hits
+rose from 15.4 to 19.0 and shoulders from 7.0 to 11.4 out of 26.
+These correlated views all show the same figure.
+
+**Controls and failure.** The torso itself hit only 6/31 for both detectors.
+Refining elbows with the old shoulders still hit 25/47. Using the old
+body detector with the new geometry hit 33 elbows and 9 shoulders. Giving
+the true shoulder as an oracle yielded 46 elbows. Both chains passed on
+ninja22_018 and 082. On 062 both hands chose the same shoulder. The
+gallery warns about a shared proposal or an old shoulder within 6 px
+horizontally of the predicted torso. Falling back on the latter condition
+restored selection on 16/16 but cut dual elbow hits to 7/16. Keep the
+warning advisory. Test view-dependent shoulder locations and local
+arm-to-shoulder evidence before automatic bending. In 078 both labelled
+shoulders project onto the same side of the torso.
+
+**Replay.** Two runs matched all 20 torso checkpoints and 196 native
+field and logit arrays byte for byte. Crystal and PyTorch agreed within
+0.000028 px on the primary split. Chromium matched all 1,598 primary
+and 884 calibration queries exactly. On M2 Max, 30 paired warm calls
+per orientation gave median preparation of 0.575 vs 0.713 ms from cached
+latents (p95 0.612 vs 0.764 ms). Median batch means for a click were
+0.096 vs 0.154 microseconds. On 052 in headless Chromium, 80 paired
+events after 16 warmups took 0.40 vs 0.45 ms to update the DOM and
+16.6 ms each to the next animation callback. These exclude image encoding,
+denoising and display latency. Inspect verified.json, center.json and
+browser.json. Repeat after changes to the inputs, split, implementation
+or hardware.
+
 ### Transfer and occlusion results
 
 The control uses the old rectangular context on the **same** plate and

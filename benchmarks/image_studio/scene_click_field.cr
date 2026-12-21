@@ -1,4 +1,4 @@
-require "./scene_search_student"
+require "./scene_convolution"
 
 # Offline CPU implementation of the QCF1 dense click field.
 class SceneClickField
@@ -88,38 +88,6 @@ class SceneClickField
   end
 
   private def conv(input : Array(Float32), ic : Int32, oc : Int32, k : Int32, layer : Int32, dilation : Int32, output : Array(Float32)) : Array(Float32)
-    weights, bias = @layers[layer]
-    width = ic * k * k
-    columns = input
-    if k == 3
-      columns = @columns
-      columns.fill(0_f32)
-      TOKENS.times do |t|
-        y, x = t // 16, t % 16
-        3.times do |ky|
-          sy = y + (ky - 1) * dilation
-          next unless 0 <= sy < 16
-          3.times do |kx|
-            sx = x + (kx - 1) * dilation
-            next unless 0 <= sx < 16
-            ic.times do |c|
-              columns[t * width + c * 9 + ky * 3 + kx] = input[(sy * 16 + sx) * ic + c]
-            end
-          end
-        end
-      end
-    end
-    {% if flag?(:darwin) %}
-      LibSceneStudentAccelerate.cblas_sgemm(101, 111, 112, TOKENS, oc, width, 1_f32,
-        columns.to_unsafe, width, weights.to_unsafe, width, 0_f32, output.to_unsafe, oc)
-    {% else %}
-      raise NotImplementedError.new("scene field requires macOS Accelerate")
-    {% end %}
-    output.size.times do |i|
-      v = output[i] + bias[i % oc]
-      raise ArgumentError.new("non-finite field convolution") unless v.finite?
-      output[i] = v
-    end
-    output
+    SceneConvolution.conv(input, ic, oc, k, @layers[layer], dilation, output, @columns)
   end
 end

@@ -274,7 +274,8 @@ def checked_views(prior, root, labels):
     return extra
 
 
-def inputs(prior, student, root, labels, adapt=False):
+def training_views(prior, student, root, labels, adapt=False):
+    """Return the same validated cached views for palm and torso training."""
     records = validate_training(prior, student, list(labels))
     extra = checked_views(prior, root, labels)
     for v in records:
@@ -296,16 +297,20 @@ def inputs(prior, student, root, labels, adapt=False):
             for folder, group in groups
         ]
     )
+    return z, [v for _, views in groups for v in views], labels, len(records)
+
+
+def inputs(prior, student, root, labels, adapt=False):
+    z, views, labels, n = training_views(prior, student, root, labels, adapt)
     y = torch.from_numpy(
         np.stack(
             [
                 supervise(transformed(labels[v["source"]], v["matrix"], v["mirror"]))
-                for _, views in groups
                 for v in views
             ]
         )
     )
-    return features(load_prior(student), z), y, len(records)
+    return features(load_prior(student), z), y, n
 
 
 def fit(x, y, n, method, seed, steps=320):

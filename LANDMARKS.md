@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab torso-guided joints, 2026-12-20]
+
+[Torso-guided placement](docs/latent_scene_memory.md#torso-guided-shoulder-and-elbow-placement).
+On the same ninja, guiding the shoulder from the torso and refining the
+elbow raised mean dual elbow hits from 2.6 to 6.4/16 across five seeds.
+Only 1.2/16 had all four joints within 12 px. Seed 17 hit 38/47 elbows,
+46 with reference shoulders, but assigned both hands to one shoulder
+on 062. Keep the offline warning and test view-dependent shoulder
+proposals with arm association. Require improved complete pairs without
+selection loss on new views. Recheck after crop, label, split, VAE, field
+or hardware changes. Cached preparation took 0.713 ms median on M2 Max.
+
 ### [Scene Lab palm-conditioned field, 2026-12-20]
 
 [Specific-arm selection and calibration](docs/latent_scene_memory.md#palm-conditioned-arm-selection).
