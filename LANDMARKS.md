@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab still-image attachment, 2026-12-21]
+
+[One-slot HyNomas, paired identification and fresh seeds](docs/hy_pivot_still.md).
+No past frames at first drag. Mean direct attention and FFN each chose
+both pins correctly on 0/32 visible switches. Given both post endpoints,
+the FFN continuity margin followed the swap 32/32 times. Unit FFN chose
+both correctly 19/32 times, including 9/16 on fresh pairs against unit
+RGB 13/16. Four mounted photo pairs gave 1/4 for unit FFN. Identical
+stills with different hidden attachments cannot resolve this ambiguity.
+Keep offline. Test single-image virtual contact interventions with
+painted decoys. Recheck on model, input, readout or fixture changes.
+
 ### [Scene Lab frozen motion ranking, 2026-12-21]
 
 [Paired test, history intervention and replay checks](docs/scene_frozen_ranking.md).

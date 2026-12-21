@@ -197,6 +197,9 @@ real photographs, the ninja or the carton.
 
 ## Decision for Scene Lab
 
+The [single-still follow-up](hy_pivot_still.md) removes motion history,
+checks attention and gated FFN directly and repeats on fresh fixture seeds.
+
 None of the three frozen scores passed the 6/8 screen. Keep the test
 offline. It supplies the candidate axes and the trajectories and only
 asks the model to choose. It gives no evidence that one of these scores
