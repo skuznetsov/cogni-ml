@@ -176,7 +176,16 @@ def make_mechanism(category, index):
         points.append(click)
         drags.append(drag)
         flows.append(flow)
+    # Exposed only for post-inference scoring and the solver oracle.
+    geometry = np.zeros((3, 2), dtype=np.float64)
+    if category == "seesaw":
+        geometry[0] = world(pivot)
+    elif category == "slider":
+        geometry[:] = world([[-111, 0], [111, 0], [pos, 0]])
+    else:
+        geometry[:] = joints
     return dict(
+        joints=geometry,
         image=image,
         point=np.asarray(points, np.float32),
         drag=np.asarray(drags, np.float32),

@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab predicted planar constraints, 2026-12-20]
+
+[Readout, analytic solver and controls](docs/qwen4_drag_kinematics.md)
+used frozen block 5. With two training seeds the GNN reduced mean mobile
+error from 32.57 to 3.89/3.68 px on 288 mechanism drags. Without graph
+messages the solver reached 2.91/2.86 px and also won on 288 extra drags.
+Median GNN click/update was 2.273/0.056 ms with the frame cached.
+On 328 hypothetical Studio commands neighbor drift was 5.03/5.35 px.
+Ninja error swung from 29.78 to 0.76 px. Keep offline. Test ownership
+at contact and ambiguous attachments next. Recheck after changes to
+renderer, split, labels, encoder, training, solver or timing boundary.
+
 ### [Scene Lab token graph and mechanics, 2026-12-20]
 
 [Graph readout and controls](docs/qwen4_drag_graph.md), frozen block 5.
