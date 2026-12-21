@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab signed rotation readout, 2026-12-21]
+
+[Single-still directions and translation controls](docs/hy_rotation_response.md).
+The imposed center was recoverable in 260/260 trials from input latents
+alone and from each gated stream. Local drags chose the assigned pivot
+on both views in only 1/16 paint and plain pairs per stream and 0/4
+photo-mount pairs. Analytic translation beat both rotations on all 32
+paint and plain views. The two calibrated clip matches concern relative
+motion only. Keep pivot selection reversible. Retest on changes to
+weights, encoding, time, drag, region or readout. Next vary the grab
+on a fixed object and require a consistent center across grabs.
+
 ### [Scene Lab contact × drag interaction, 2026-12-21]
 
 [One-still protocol, maps and controls](docs/hy_drag_interaction.md).
