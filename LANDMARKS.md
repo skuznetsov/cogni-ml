@@ -6,6 +6,20 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab HyNomas trajectory transfer, 2026-12-21]
+
+[Fixed-photo layer traces and splice controls](docs/hy_box_i2v_layers.md).
+All 48 replay step hashes and six final latent files matched. On all
+three seeds, swapping opposite-caption visual states at step one moved
+the output toward the donor between cuts 23 and 31, before strong
+final-head alignment. On 9017 a block 39 splice with left text reproduced
+the right donor's slide and hold (0.33 px displacement RMSE over 120
+frames). Block 31 gave a return trip. Cross-seed paired contrasts and
+half-time resampling at 31 failed to isolate direction or speed. Retest
+the whole-state cut on unused seeds and separate motion from appearance
+before applying it to the editor. Refresh for a new prompt, noise path,
+architecture, scheduler or tracker.
+
 ### [Scene Lab fixed-image HyNomas steering, 2026-12-21]
 
 [Paired single-cube continuations and replay](docs/hy_box_i2v.md).

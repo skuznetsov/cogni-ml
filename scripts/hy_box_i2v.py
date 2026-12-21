@@ -139,7 +139,7 @@ def tensor_hash(t):
 
 
 @torch.inference_mode()
-def run(root, seeds):
+def run(root, seeds, *, output=None, probe=None):
     ref, texts, first, changed = inputs(root)
     print(
         "valid T0/T1, action start, direction token",
@@ -160,7 +160,7 @@ def run(root, seeds):
     blocks = []
     t0 = time.monotonic()
     for seed in seeds:
-        dest = root / f"seed{seed}"
+        dest = (output or root) / f"seed{seed}"
         dest.mkdir()
         cache = [{} for _ in range(54)]
         noisy, noise = noise_pair(seed, ref)
@@ -180,6 +180,9 @@ def run(root, seeds):
             arms={},
         )
 
+        plan = probe.start(seed, dest, receipt) if probe is not None else None
+        captions = dict(zip(("left", "right"), texts[1:], strict=True))
+
         def forward(x, caption, sigma, write):
             t = torch.full(
                 (1,), float(sigma * 1000), device=DEVICE, dtype=torch.float32
@@ -192,15 +195,9 @@ def run(root, seeds):
             )
             img = patch.forward_flat(x)
             n = img.shape[1]
-            for i in range(54):
-                if i == len(blocks):
-                    block = scene.make_block(i, helpers, torch.device(DEVICE)).to(DTYPE)
-                    # Each extracted upstream class has a private namespace.
-                    block.forward_with_cache.__globals__[
-                        "causal_attention_with_cache_mp"
-                    ] = cache_attention
-                    blocks.append(block)
-                img, txt = blocks[i].forward_with_cache(
+
+            def advance(i, img, txt):
+                return blocks[i].forward_with_cache(
                     img,
                     txt,
                     vec,
@@ -213,6 +210,20 @@ def run(root, seeds):
                     intra_seg_vid_windows=None,
                     intra_seg_tokens_per_frame=GRID[1] * GRID[2],
                 )
+
+            for i in range(54):
+                if i == len(blocks):
+                    block = scene.make_block(i, helpers, torch.device(DEVICE)).to(DTYPE)
+                    # Each extracted upstream class has a private namespace.
+                    block.forward_with_cache.__globals__[
+                        "causal_attention_with_cache_mp"
+                    ] = cache_attention
+                    blocks.append(block)
+                if not write and probe is not None:
+                    probe.before(blocks[i])
+                img, txt = advance(i, img, txt)
+                if not write and probe is not None:
+                    img = probe.after(i, img, vec, head, txt, advance)
                 if write and i in (0, 17, 35, 53):
                     torch.mps.synchronize()
                     print(
@@ -223,7 +234,8 @@ def run(root, seeds):
 
         with torch.autocast(device_type=DEVICE, dtype=DTYPE, cache_enabled=False):
             forward(history, texts[0], CACHE_SIGMA, True)
-            for name, txt in zip(("left", "right"), texts[1:], strict=True):
+            for name, caption in (plan or {k: k for k in captions}).items():
+                txt = captions[caption]
                 x = initial.clone()
                 arm = dict(noise=tensor_hash(x), steps=[])
                 if arm["noise"] != receipt["noise"]:
@@ -232,11 +244,15 @@ def run(root, seeds):
                     zip(schedule[:-1], schedule[1:], strict=True), 1
                 ):
                     tic = time.monotonic()
+                    if probe is not None:
+                        probe.begin(name, step, x, float(s))
                     velocity = forward(x, txt, s, False)
                     x = (x.float() + float(end - s) * velocity).to(DTYPE)
                     torch.mps.synchronize()
                     elapsed = time.monotonic() - tic
                     arm["steps"].append(dict(seconds=elapsed, sha256=tensor_hash(x)))
+                    if probe is not None:
+                        probe.end(velocity, arm["steps"][-1]["sha256"])
                     print(
                         seed,
                         name,
