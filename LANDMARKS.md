@@ -6,6 +6,19 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab motion hypotheses, 2026-12-21]
+
+[Retrospective controls and next test](docs/scene_motion_hypotheses.md).
+Using the same four supplied outer sites and v37 plain references, Q
+before the first attention scored 12/16 and 13/16 on the two misleading
+panels. Full Q and K each scored 13/16 and 12/16. Z got 10/16 twice.
+These known panels show a visual cue before attention. They cannot
+locate a learned physical law. Next test a frozen conditional future
+with only grip motion supplied and remote motion withheld. Require
+transfer to new grips, contact changes and unseen mechanisms. Keep
+ambiguous edits reversible and automatic assignment off. Refresh on
+changes to capture, geometry, checkpoint or scoring.
+
 ### [Scene Lab misleading joint trim, 2026-12-21]
 
 [Crossed trim and replication](docs/hy_decoy_joints.md). Center Q and
