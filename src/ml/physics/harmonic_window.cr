@@ -12,6 +12,9 @@ module ML::Physics
     record Bond, a : Int32, b : Int32, rest_nm : Float64, k : Float64
     # Vertex b; radians and kJ/mol/rad².
     record Angle, a : Int32, b : Int32, c : Int32, rest_rad : Float64, k : Float64
+    # One ordered Fourier term, including repeated quartets and impropers.
+    record Torsion, a : Int32, b : Int32, c : Int32, d : Int32,
+      periodicity : Int32, phase_rad : Float64, k : Float64
     record Tether, atom : Int32, target_nm : Tuple(Float64, Float64, Float64), k : Float64
     record State, positions : Array(Float32), velocities : Array(Float32),
       forces : Array(Float32), energy : Float64, steps : Int32
@@ -20,6 +23,9 @@ module ML::Physics
     end
 
     class SingularAngle < Exception
+    end
+
+    class SingularTorsion < Exception
     end
 
     private SOURCE = {{ read_file("#{__DIR__}/../metal/kernels/physics/harmonic_window.metal") }}
@@ -35,14 +41,17 @@ module ML::Physics
 
     def initialize(masses : Array(Float64), bonds : Array(Bond), @max_steps : Int32,
                    dt_ps : Float64, gamma_per_ps : Float64, kt : Float64,
-                   *, angles : Array(Angle) = [] of Angle)
+                   *, angles : Array(Angle) = [] of Angle, torsions : Array(Torsion) = [] of Torsion)
       @atoms = masses.size
-      # Float4 slots: a signed pair slot per bond, three distinct endpoint
-      # slots per angle. Keep producer views aligned to 256 bytes.
+      # One signed slot per bond, one slot per site for angles and torsions.
+      # Align the start of each nonempty float4 producer view to 256 bytes.
       angle_start = angles.empty? ? bonds.size.to_i64 : (bonds.size.to_i64 + 15) & ~15_i64
-      slots = angle_start + 3_i64 * angles.size
+      angle_end = angle_start + 3_i64 * angles.size
+      torsion_start = torsions.empty? ? angle_end : (angle_end + 15) & ~15_i64
+      slots = torsion_start + 4_i64 * torsions.size
+      incidence_count = 2_i64 * bonds.size + 3_i64 * angles.size + 4_i64 * torsions.size
       unless @atoms > 0 && @max_steps > 0 && 3_i64 * @atoms * @max_steps <= Int32::MAX &&
-             0 < slots <= Int32::MAX && 2_i64 * bonds.size + 3_i64 * angles.size <= Int32::MAX
+             0 < slots <= Int32::MAX && incidence_count <= Int32::MAX
         raise ArgumentError.new("invalid harmonic window dimensions")
       end
       half_dt = scalar(dt_ps * 0.5)
@@ -82,6 +91,21 @@ module ML::Physics
         incidence[b] << base + 2
         incidence[c] << base + 3
       end
+      quartets = [] of Int32
+      torsion_params = [] of Float32
+      torsions.each_with_index do |term, i|
+        atoms = {term.a, term.b, term.c, term.d}
+        unless atoms.all? { |a| valid_atom?(a) } && atoms.to_a.uniq.size == 4 &&
+               1 <= term.periodicity <= (1 << 24)
+          raise ArgumentError.new("invalid periodic torsion")
+        end
+        torsion_params << term.periodicity.to_f32 << scalar(term.phase_rad) << scalar(term.k)
+        base = torsion_start.to_i + 4 * i
+        atoms.each_with_index do |atom, j|
+          quartets << atom
+          incidence[atom] << base + j + 1
+        end
+      end
       offsets = [0]
       incidence.each { |row| offsets << offsets.last + row.size }
 
@@ -100,6 +124,11 @@ module ML::Physics
             upload(:angle_params, angle_params)
             reserve(:singular_angle, 1)
           end
+          unless torsions.empty?
+            upload(:quartets, quartets)
+            upload(:torsion_params, torsion_params)
+            reserve(:singular_torsion, 1)
+          end
           upload(:offsets, offsets)
           upload(:ids, incidence.flatten)
           upload(:coeff, coeff)
@@ -113,10 +142,12 @@ module ML::Physics
           # CogniGraph tracks byte ranges of one private scratch page.
           external_offset = (16_i64 * slots + 255) & ~255_i64
           reserve(:scratch, external_offset // 4 + 4_i64 * @atoms, StorageMode::Private)
-          add_forces(@initial, bonds.size, angles.size, angle_start, slots, external_offset)
+          layout = {edges: bonds.size, angles: angles.size, angle_start: angle_start,
+                    torsions: torsions.size, torsion_start: torsion_start, slots: slots, offset: external_offset}
+          add_forces(@initial, layout)
           @initial.compile!
           add_drift(half_dt, decay.to_f32)
-          add_forces(@step, bonds.size, angles.size, angle_start, slots, external_offset)
+          add_forces(@step, layout)
           add_finish
           @step.compile!
         rescue ex
@@ -164,12 +195,15 @@ module ML::Physics
           @buffers[:cursor].contents.as(Int32*).value = 0
           bond_error = @buffers[:singular]?
           angle_error = @buffers[:singular_angle]?
+          torsion_error = @buffers[:singular_torsion]?
           bond_error.contents.as(Int32*).value = 0 if bond_error
           angle_error.contents.as(Int32*).value = 0 if angle_error
+          torsion_error.contents.as(Int32*).value = 0 if torsion_error
 
           submit(steps)
           raise SingularBond.new("coincident bond endpoints") if bond_error && bond_error.contents.as(Int32*).value != 0
           raise SingularAngle.new("degenerate angle plane") if angle_error && angle_error.contents.as(Int32*).value != 0
+          raise SingularTorsion.new("degenerate torsion plane") if torsion_error && torsion_error.contents.as(Int32*).value != 0
           observed = @buffers[:cursor].contents.as(Int32*).value
           raise "incomplete harmonic window" unless observed == steps
           x = @buffers[:x].read(width)
@@ -218,7 +252,9 @@ module ML::Physics
       Metal::PipelineCache.get_or_compile(name, SOURCE)
     end
 
-    private def add_forces(graph, edges, angles, angle_start, slots, offset)
+    private def add_forces(graph, layout)
+      edges, angles, torsions = layout[:edges], layout[:angles], layout[:torsions]
+      angle_start, slots, offset = layout[:angle_start], layout[:slots], layout[:offset]
       if edges > 0
         graph.add_op(pipeline("physics_bonds")) do |op|
           op.buffer(@buffers[:x], 0).buffer(@buffers[:ends], 1).buffer(@buffers[:params], 2)
@@ -233,6 +269,14 @@ module ML::Physics
           op.buffer(@buffers[:scratch], 3, Access::Write, 16_i64 * angle_start, 48_i64 * angles)
           op.buffer(@buffers[:singular_angle], 4, Access::ReadWrite)
           op.dispatch_1d(angles, 64)
+        end
+      end
+      if torsions > 0
+        graph.add_op(pipeline("physics_torsions")) do |op|
+          op.buffer(@buffers[:x], 0).buffer(@buffers[:quartets], 1).buffer(@buffers[:torsion_params], 2)
+          op.buffer(@buffers[:scratch], 3, Access::Write, 16_i64 * layout[:torsion_start], 64_i64 * torsions)
+          op.buffer(@buffers[:singular_torsion], 4, Access::ReadWrite)
+          op.dispatch_1d(torsions, 64)
         end
       end
       graph.add_op(pipeline("physics_tether")) do |op|

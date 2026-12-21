@@ -53,6 +53,41 @@ kernel void physics_angles(device const packed_float3 *x [[buffer(0)]],
     out[j+2] = float4(fc, 0.0f);
 }
 
+// Ordered periodic torsion: cis is zero. Keep each Fourier term separate
+// even when several terms share the same quartet.
+kernel void physics_torsions(device const packed_float3 *x [[buffer(0)]],
+                             device const uint4 *quartets [[buffer(1)]],
+                             device const packed_float3 *params [[buffer(2)]],
+                             device float4 *out [[buffer(3)]],
+                             device atomic_uint *singular [[buffer(4)]],
+                             uint i [[thread_position_in_grid]]) {
+    uint4 ids = quartets[i];
+    float3 u = float3(x[ids.y]) - float3(x[ids.x]);
+    float3 v = float3(x[ids.z]) - float3(x[ids.y]);
+    float3 w = float3(x[ids.w]) - float3(x[ids.z]);
+    float3 p = cross(u, v), q = cross(v, w);
+    float vv = dot(v, v), pp = dot(p, p), qq = dot(q, q);
+    uint j = 4 * i;
+    if (!(vv > 0.0f && pp > 1e-12f * vv * dot(u, u) && qq > 1e-12f * vv * dot(w, w))) {
+        atomic_store_explicit(singular, 1u, memory_order_relaxed);
+        out[j] = out[j+1] = out[j+2] = out[j+3] = float4(0.0f);
+        return;
+    }
+    float length_v = sqrt(vv);
+    float theta = atan2(length_v * dot(p, w), dot(p, q));
+    float3 t = float3(params[i]); // periodicity, phase in radians, k in kJ/mol
+    float arg = t.x * theta - t.y;
+    float torque = t.x * t.z * sin(arg); // -dU/dtheta
+    float3 fa = p * (-length_v * torque / pp);
+    float3 fd = q * (length_v * torque / qq);
+    // Motion of the shared axis contributes opposite forces to b and c.
+    float3 transfer = (dot(u, v) * fa - dot(w, v) * fd) / vv;
+    out[j]   = float4(fa, t.z * (1.0f + cos(arg)));
+    out[j+1] = float4(-fa - transfer, 0.0f);
+    out[j+2] = float4(transfer - fd, 0.0f);
+    out[j+3] = float4(fd, 0.0f);
+}
+
 kernel void physics_tether(device const packed_float3 *x [[buffer(0)]],
                            constant float4 &target [[buffer(1)]],
                            constant uint &atom [[buffer(2)]],
@@ -63,7 +98,7 @@ kernel void physics_tether(device const packed_float3 *x [[buffer(0)]],
 }
 
 // Signed one-based incidence IDs. Only bonds mirror a slot (negative ID).
-// Of each angle's three positive slots only the first carries energy.
+// Only the first positive slot of each interaction carries energy.
 kernel void physics_gather(device const float4 *edge [[buffer(0)]],
                            device const float4 *external [[buffer(1)]],
                            device const uint *offset [[buffer(2)]],
