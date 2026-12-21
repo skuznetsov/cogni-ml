@@ -56,6 +56,8 @@ module ML::Physics
     @atoms : Int32
     @lane_atoms : Int32
     @replicas : Int32
+    @masses : Array(Float64)
+    @integrator : Tuple(Float64, Float64, Float64)
 
     def initialize(masses : Array(Float64), bonds : Array(Bond), @max_steps : Int32,
                    dt_ps : Float64, gamma_per_ps : Float64, kt : Float64,
@@ -63,6 +65,8 @@ module ML::Physics
                    nonbonded : Array(Particle) = [] of Particle, exceptions : Array(PairException) = [] of PairException,
                    obc2 : Array(OBC2Particle) = [] of OBC2Particle, replicas : Int32 = 1)
       @lane_atoms = masses.size
+      @masses = masses.dup
+      @integrator = {dt_ps, gamma_per_ps, kt}
       @replicas = replicas
       unless @lane_atoms > 0 && replicas > 0 && @lane_atoms.to_i64 * replicas <= Int32::MAX // 3 &&
              @max_steps > 0 && @lane_atoms.to_i64 * replicas <= Int32::MAX // 3 // @max_steps
@@ -278,72 +282,87 @@ module ML::Physics
         raise "Metal disabled (cpu_only)"
       {% else %}
         @lock.synchronize do
-          raise "harmonic window closed" if @closed
-          width = 3 * @lane_atoms
-          unless positions.size == @replicas && velocities.size == @replicas && noise.size == @replicas
-            raise ArgumentError.new("invalid replica count")
-          end
-          steps, tail = noise[0].size.divmod(width)
-          unless positions.all? { |p| p.size == width } && velocities.all? { |v| v.size == width } &&
-                 noise.all? { |n| n.size == noise[0].size } && tail == 0 && steps <= @max_steps
-            raise ArgumentError.new("invalid state or noise dimensions")
-          end
-          load = tether || Tether.new(0, {0.0, 0.0, 0.0}, 0.0)
-          raise ArgumentError.new("invalid tether") unless lane_atom?(load.atom) && load.k >= 0
-          @buffers[:atom].contents.as(Int32*).value = load.atom
-          @buffers[:target].write(load.target_nm.to_a.map { |v| scalar(v) } << scalar(load.k))
-          @buffers[:x].write(positions.flatten.map { |v| scalar(v) })
-          @buffers[:v].write(velocities.flatten.map { |v| scalar(v) })
-          unless steps == 0
-            # Interleave directly into the preallocated shared Metal buffer:
-            # step, replica, atom, component. No extra full-size host copy.
-            buffer = @buffers[:noise]
-            tape = Slice.new(buffer.contents.as(Float32*), buffer.element_count)
-            steps.times do |step|
-              @replicas.times do |lane|
-                base = (step * @replicas + lane) * width
-                src = noise[lane]
-                width.times { |i| tape[base + i] = scalar(src[step * width + i]) }
-              end
-            end
-          end
-          @buffers[:cursor].contents.as(Int32*).value = 0
-          bond_error = @buffers[:singular]?
-          angle_error = @buffers[:singular_angle]?
-          torsion_error = @buffers[:singular_torsion]?
-          pair_error = @buffers[:singular_pair]?
-          solvent_error = @buffers[:singular_obc2]?
-          bond_error.contents.as(Int32*).value = 0 if bond_error
-          angle_error.contents.as(Int32*).value = 0 if angle_error
-          torsion_error.contents.as(Int32*).value = 0 if torsion_error
-          pair_error.contents.as(Int32*).value = 0 if pair_error
-          solvent_error.contents.as(Int32*).value = 0 if solvent_error
-
+          steps = prepare_batch(positions, velocities, noise, tether)
           submit(steps)
-          raise SingularBond.new("coincident bond endpoints") if bond_error && bond_error.contents.as(Int32*).value != 0
-          raise SingularAngle.new("degenerate angle plane") if angle_error && angle_error.contents.as(Int32*).value != 0
-          raise SingularTorsion.new("degenerate torsion plane") if torsion_error && torsion_error.contents.as(Int32*).value != 0
-          raise SingularPair.new("coincident nonbonded endpoints") if pair_error && pair_error.contents.as(Int32*).value != 0
-          raise SingularOBC2.new("invalid OBC2 separation or Born radius") if solvent_error && solvent_error.contents.as(Int32*).value != 0
-          observed = @buffers[:cursor].contents.as(Int32*).value
-          raise "incomplete harmonic window" unless observed == steps
-          x = @buffers[:x].read(3 * @atoms)
-          v = @buffers[:v].read(3 * @atoms)
-          packed = @buffers[:forces].read(4 * @atoms)
-          unless x.all?(&.finite?) && v.all?(&.finite?) && packed.all?(&.finite?)
-            raise "non-finite harmonic state"
-          end
-          Array.new(@replicas) do |lane|
-            start = lane * width
-            forces = Array.new(width) do |i|
-              global = start + i
-              packed[global + global // 3]
-            end
-            energy = @lane_atoms.times.sum(0.0) { |i| packed[4 * (lane * @lane_atoms + i) + 3].to_f64 }
-            State.new(x[start, width], v[start, width], forces, energy, observed)
-          end
+          read_final(steps)
         end
       {% end %}
+    end
+
+    # Shared by fixed windows and resident topology transitions. The caller
+    # holds this window's lock from upload until the last readback.
+    private def prepare_batch(positions, velocities, noise, tether)
+      raise "harmonic window closed" if @closed
+      width = 3 * @lane_atoms
+      unless positions.size == @replicas && velocities.size == @replicas && noise.size == @replicas
+        raise ArgumentError.new("invalid replica count")
+      end
+      steps, tail = noise[0].size.divmod(width)
+      unless positions.all? { |p| p.size == width } && velocities.all? { |v| v.size == width } &&
+             noise.all? { |n| n.size == noise[0].size } && tail == 0 && steps <= @max_steps
+        raise ArgumentError.new("invalid state or noise dimensions")
+      end
+      load = tether || Tether.new(0, {0.0, 0.0, 0.0}, 0.0)
+      raise ArgumentError.new("invalid tether") unless lane_atom?(load.atom) && load.k >= 0
+      @buffers[:atom].contents.as(Int32*).value = load.atom
+      @buffers[:target].write(load.target_nm.to_a.map { |v| scalar(v) } << scalar(load.k))
+      @buffers[:x].write(positions.flatten.map { |v| scalar(v) })
+      @buffers[:v].write(velocities.flatten.map { |v| scalar(v) })
+      unless steps == 0
+        # Interleave directly into the preallocated shared Metal buffer:
+        # step, replica, atom, component. No extra full-size host copy.
+        buffer = @buffers[:noise]
+        tape = Slice.new(buffer.contents.as(Float32*), buffer.element_count)
+        steps.times do |step|
+          @replicas.times do |lane|
+            base = (step * @replicas + lane) * width
+            src = noise[lane]
+            width.times { |i| tape[base + i] = scalar(src[step * width + i]) }
+          end
+        end
+      end
+      @buffers[:cursor].contents.as(Int32*).value = 0
+      {:singular, :singular_angle, :singular_torsion, :singular_pair, :singular_obc2}.each do |key|
+        if flag = @buffers[key]?
+          flag.contents.as(Int32*).value = 0
+        end
+      end
+      steps
+    end
+
+    private def read_final(steps)
+      bond_error = @buffers[:singular]?
+      angle_error = @buffers[:singular_angle]?
+      torsion_error = @buffers[:singular_torsion]?
+      pair_error = @buffers[:singular_pair]?
+      solvent_error = @buffers[:singular_obc2]?
+      raise SingularBond.new("coincident bond endpoints") if bond_error && bond_error.contents.as(Int32*).value != 0
+      raise SingularAngle.new("degenerate angle plane") if angle_error && angle_error.contents.as(Int32*).value != 0
+      raise SingularTorsion.new("degenerate torsion plane") if torsion_error && torsion_error.contents.as(Int32*).value != 0
+      raise SingularPair.new("coincident nonbonded endpoints") if pair_error && pair_error.contents.as(Int32*).value != 0
+      raise SingularOBC2.new("invalid OBC2 separation or Born radius") if solvent_error && solvent_error.contents.as(Int32*).value != 0
+      observed = @buffers[:cursor].contents.as(Int32*).value
+      raise "incomplete harmonic window" unless observed == steps
+      unpack_state(:x, :v, :forces, observed)
+    end
+
+    private def unpack_state(x_key, v_key, f_key, observed)
+      width = 3 * @lane_atoms
+      x = @buffers[x_key].read(3 * @atoms)
+      v = @buffers[v_key].read(3 * @atoms)
+      packed = @buffers[f_key].read(4 * @atoms)
+      unless x.all?(&.finite?) && v.all?(&.finite?) && packed.all?(&.finite?)
+        raise "non-finite harmonic state"
+      end
+      Array.new(@replicas) do |lane|
+        start = lane * width
+        forces = Array.new(width) do |i|
+          global = start + i
+          packed[global + global // 3]
+        end
+        energy = @lane_atoms.times.sum(0.0) { |i| packed[4 * (lane * @lane_atoms + i) + 3].to_f64 }
+        State.new(x[start, width], v[start, width], forces, energy, observed)
+      end
     end
 
     # Topology and mixing are constant for the entire window. The device
