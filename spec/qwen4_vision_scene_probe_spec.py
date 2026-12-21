@@ -48,6 +48,14 @@ class VisionProbeTests(unittest.TestCase):
         for i in train:
             np.testing.assert_allclose(z[i], zz[i])
 
+    def test_rejects_invalid_block_subsets_before_loading_images(self):
+        for blocks in ([], [2, 2], [-1], [27]):
+            with (
+                self.subTest(blocks=blocks),
+                self.assertRaisesRegex(ValueError, "blocks"),
+            ):
+                probe.run(None, None, None, blocks=blocks)
+
     def test_full_run_with_synthetic_features(self):
         subjects, train, test = probe.fixtures()
         with tempfile.TemporaryDirectory() as tmp:
@@ -74,6 +82,17 @@ class VisionProbeTests(unittest.TestCase):
                 patch.object(probe, "load_tap", synthetic),
             ):
                 probe.run(root, requests, root / "out", manifest)
+                probe.run(root, requests, root / "subset", manifest, blocks=[1, 0])
+            selected = json.loads((root / "subset/readout.json").read_text())
+            self.assertEqual(
+                selected, json.loads((root / "out/readout.json").read_text())
+            )
+            for block in [1, 0]:
+                saved = json.loads((root / f"subset/readout-{block}.json").read_text())
+                self.assertEqual(saved["block"], block)
+                if block == selected["block"]:
+                    self.assertEqual(saved, selected)
+            self.assertFalse((root / "out/readout-0.json").exists())
             palms = json.loads((root / "out/palms.json").read_text())
             self.assertEqual([p["id"] for p in palms], test)
             self.assertEqual(sum(len(p["palms"]) for p in palms), 47)

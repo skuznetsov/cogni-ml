@@ -1596,6 +1596,42 @@ for the new full tower and 50.2 ms stopping at block 22. Stopping at
 block 5 took 15.0 ms from PNG to features alone (9.8 ms GPU). These
 timings exclude model load, disk output and UI latency.
 
+**One palm per prefix.** Refit the same rank-eight predictor separately
+on blocks 2–6 and 22. Block 5 led the early blocks on the seven training
+folds. The previous sweep already examined these 47 test clicks, so this
+is a paired replay on one figurine. Distances are in the original 192 × 192
+coordinates. Each joint must be within 12 px. Strict hits also require
+correct arm assignment on the 16 frames with two labelled arms.
+
+| Block | Elbow / 47 | Shoulder / 47 | Both / 47 | Strict / 32 | Mean joint error (px) | Frame min / median (ms) | Cached min / median (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 28 | 13 | 13 | 9 | 19.81 | 14.84 / 16.37 | 0.079 / 0.090 |
+| 3 | 27 | 13 | 12 | 8 | 20.63 | 14.22 / 16.07 | 0.079 / 0.090 |
+| 4 | 25 | 13 | 12 | 9 | 21.11 | 15.62 / 16.78 | 0.080 / 0.091 |
+| 5 | 27 | 14 | 14 | 9 | 18.05 | 16.93 / 17.69 | 0.079 / 0.092 |
+| 6 | 27 | 14 | 13 | 8 | 19.76 | 18.56 / 19.23 | 0.079 / 0.093 |
+| 22 | 32 | 11 | 9 | 6 | 17.53 | 41.93 / 42.98 | 0.079 / 0.090 |
+
+Each M2 Max series used a resident tower, four extra warmups, then 47
+single-palm requests with fresh 256 × 256 encodes. Pool four series in
+forward, reverse, rotated and reverse-rotated order (188 samples per
+block). Frame time covers PNG read through native coordinates, excluding
+model load, tap writes and UI. Cache hits include lookup and localization
+after projection (20 × 47 calls per block). Host load was uncontrolled.
+Comparing the fastest of four for each matched click, block 5 was
+2.37–2.51× faster than 22. All 1,224 prefix tensors including warmups
+matched the full captures byte for byte. Direct and cached predictions
+agreed exactly, within 4.25e-7 px of the offline scores' coordinates.
+
+Block 5 gained six strict hits and lost three against 22. Replacing the
+image with its donor reduced its strict hits to 3/32. At 062 the lower
+palm still selected the wrong shoulder (40.7 px error). At 078 its lower
+palm found the correct elbow and shoulder (1.4 and 6.9 px). The upper
+palm missed both (18.8 and 20.3 px). No tested single block solved both
+arms on the same frame. On 13 of 32 clicks block 5 put the shoulder
+closer to the opposite annotation. Keep automatic rigging unchanged
+and test joint assignment across both palms on new views.
+
 **Replay.** Set MODEL to the MLX directory, PREV to the earlier
 intervention directory containing images.json and requests, FRAMES to
 the resized PNG directory, RUN to a fresh output directory and py to a
@@ -1625,7 +1661,13 @@ QWEN4_VISION_MODEL="$MODEL" MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 "$RUN/meta
 "$RUN/click" "$RUN/readout.json" "$RUN/taps" "$RUN/clicks.json" > "$RUN/cached.json"
 "$py" scripts/qwen_image21_scene_heads_gallery.py "$RUN/examples.json" "$FRAMES" "$RUN/vision.html"
 crystal spec spec/qwen4_vision_click_spec.cr spec/qwen4_vision_weights_spec.cr spec/qwen3vl_vision_spec.cr
-PYTHONPATH=scripts "$py" -m unittest discover -s spec -p 'qwen4_vision_scene_probe_spec.py'
+VECLIB_MAXIMUM_THREADS=1 OPENBLAS_NUM_THREADS=1 "$py" scripts/qwen4_vision_scene_probe.py \
+  --taps "$RUN/taps" --images "$PREV/images.json" --requests "$PREV/requests" \
+  --blocks 2 3 4 5 6 22 --output "$RUN/fit"
+"$py" scripts/qwen4_vision_prefix_bench.py --vision "$RUN/vision" --click "$RUN/click" \
+  --model "$MODEL" --fit "$RUN/fit" --taps "$RUN/taps" --output "$RUN/replay"
+"$py" scripts/qwen_image21_scene_heads_gallery.py "$RUN/fit/examples.json" "$FRAMES" "$RUN/prefixes.html"
+PYTHONPATH=scripts "$py" -m unittest discover -s spec -p 'qwen4_vision*_spec.py'
 ~~~
 
 ### Transfer and occlusion results

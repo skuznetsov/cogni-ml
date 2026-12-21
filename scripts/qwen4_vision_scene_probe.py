@@ -110,7 +110,25 @@ def geometry_probe(subjects, train, test):
     return metrics([localize(model, a["palm"])[0] for _, a in te], te)
 
 
-def run(taps, requests, output, images=None):
+def encode_readout(block, model, axes):
+    mean, scale, weights = model
+    return dict(
+        block=block,
+        axes=axes.tolist(),
+        mean=mean.tolist(),
+        scale=scale.tolist(),
+        weights=weights.tolist(),
+    )
+
+
+def run(taps, requests, output, images=None, *, blocks=None):
+    sweep = BLOCKS if blocks is None else tuple(blocks)
+    if (
+        not sweep
+        or len(set(sweep)) != len(sweep)
+        or any(b not in BLOCKS for b in sweep)
+    ):
+        raise ValueError("blocks must be distinct indices in 0..26")
     subjects, train, test = fixtures()
     mapping = donors(requests)
     if set(mapping) != set(train + test):
@@ -146,7 +164,8 @@ def run(taps, requests, output, images=None):
         if i in examples:
             examples[i].append({**{k: a[k] for k in ("palm", *JOINTS)}, "methods": {}})
     selection = {}
-    for block in BLOCKS:
+    best = None
+    for block in sweep:
         f = {i: load_tap(taps, i, block) for i in train + test + list(mapping.values())}
         folds = []
         for held in train:
@@ -163,6 +182,14 @@ def run(taps, requests, output, images=None):
             "mean": float(np.mean(folds)),
         }
         model, z, singular, axes = fit_probe(f, subjects, train)
+        readout = encode_readout(block, model, axes)
+        if blocks is not None:
+            (output / f"readout-{block}.json").write_text(
+                json.dumps(readout, allow_nan=False) + "\n"
+            )
+        key = (selection[str(block)]["mean"], block)
+        if best is None or key < best[0]:
+            best = (key, readout)
         pred = infer(model, z, test_rows)
         wrong = infer(model, z, test_rows, mapping)
         paired = infer(model, z, test_rows, prior=prior)
@@ -209,19 +236,10 @@ def run(taps, requests, output, images=None):
         print(
             f"block {block} train CV {selection[str(block)]['mean']:.2f}px", flush=True
         )
-    chosen = min(BLOCKS, key=lambda b: (selection[str(b)]["mean"], b))
+    # The chosen readout is the training-only fit evaluated above.
+    _, readout = best
+    chosen = readout["block"]
     results["selected_block"] = chosen
-    # Refit only on training frames for the selected block's exported readout.
-    train_features = {i: load_tap(taps, i, chosen) for i in train}
-    model, _, _, axes = fit_probe(train_features, subjects, train)
-    mean, scale, weights = model
-    readout = dict(
-        block=chosen,
-        axes=axes.tolist(),
-        mean=mean.tolist(),
-        scale=scale.tolist(),
-        weights=weights.tolist(),
-    )
     for name, data in (
         ("readout.json", readout),
         ("clicks.json", [{"id": i, "palm": a["palm"]} for i, a in test_rows]),
@@ -239,7 +257,7 @@ def run(taps, requests, output, images=None):
                     "Paired adds a learned elbow-to-shoulder offset. "
                     "A hit requires both joints within 12 px and closer to the selected arm."
                 ),
-                "blocks": list(BLOCKS),
+                "blocks": list(sweep),
             },
         ),
     ):
@@ -256,8 +274,15 @@ def main():
         type=Path,
         help="Capture manifest for exporting native palm requests",
     )
+    parser.add_argument(
+        "--blocks",
+        type=int,
+        nargs="+",
+        metavar="N",
+        help="Fit only these blocks and export a native readout-N.json for each",
+    )
     args = parser.parse_args()
-    run(args.taps, args.requests, args.output, args.images)
+    run(args.taps, args.requests, args.output, args.images, blocks=args.blocks)
 
 
 if __name__ == "__main__":
