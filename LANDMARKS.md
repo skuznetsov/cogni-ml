@@ -6,6 +6,19 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab single-still push and pull, 2026-12-21]
+
+[Two-box probe and controls](docs/hy_box_motion.md). The free future
+lost the neutral scene. A one-step anchored grip moved both A marks in
+0/36 edits. Driving the contour shifted A by one token on 12/12 short
+pulls while B kept its nearest location even with the rigid bar. In one
+decoded appearance, B prints moved under 0.14 px horizontally against
+matched neutrals. Original print tracking failed even on neutrals. The
+driver can split links, clip pushes and bias B toward staying still.
+Keep automatic coupling off. Validate a neutral and a positive motion
+control before releasing B and testing the link again. Refresh with
+changes to conditioning, sampling, fixtures, model or measurement.
+
 ### [Scene Lab motion hypotheses, 2026-12-21]
 
 [Retrospective controls and next test](docs/scene_motion_hypotheses.md).
