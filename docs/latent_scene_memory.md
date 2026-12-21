@@ -1218,6 +1218,123 @@ denoising and display latency. Inspect verified.json, center.json and
 browser.json. Repeat after changes to the inputs, split, implementation
 or hardware.
 
+### Intervening on one palm token
+
+The [offline Metal probe](../examples/qwen_image21_scene_influence.cr)
+measures a directed response to one change in the Qwen Image 2.1 Q4
+transformer. It does not change Studio. Use a neutral 256² text bundle
+("A simple image.", seed 123), the same 192² crops resized to 256² and
+the earlier 95% VAE / 5% shifted noise mix. Each of 16 × 16 packed tokens
+covers a step of 12 source pixels. All frames show the same figurine.
+The two hard frames were selected after earlier experiments.
+
+**Intervention.** Keep the text prefix, noise and input fixed. Just before
+normalization in block index 3, add and subtract a fixed random sign
+vector times 10% of the source row RMS. This perturbs the shared residual
+stream H3, including the inputs to Q, K and V. At each destination take the
+RMS difference over 4,096 channels divided by twice that amplitude. A3 is
+the attention output projection before gating. H4, H7 and H11 are residual
+states after 4, 7 and 11 blocks. These are sampled rows of a directed
+sensitivity matrix. Neither arm movement nor the full 256 × 256 matrix
+was measured.
+
+**Finding points.** Give only a labelled palm click at prediction time.
+Use a 12 px hit radius. Outside 18 px of the click take the two strongest
+H11 responses separated by more than 18 px, assigning the nearer peak to
+the elbow. This found 5/47 elbows and 0/47 shoulders, including no hits
+on 062 or 078. Fit a separate [linear readout](../scripts/qwen_image21_scene_influence_readout.py)
+on nine clear arms in seven other frames. Use palm geometry alone or add
+source-masked normalized response and its 3 × 3 mean. Test all 47 clear
+arms on 31 frames. The maps in the viewer show these estimates as diamonds.
+
+| Input | Elbows | Shoulders |
+|---|---:|---:|
+| Geometry | 24 | 10 |
+| Geometry + H11 | 22 | 10 |
+| Geometry + H11 of another image at the same coordinates | 24 | 10 |
+| Geometry + H7 | 22 | 12 |
+| Geometry + H7 of another image at the same coordinates | 24 | 9 |
+
+H7 errors (elbow, shoulder) in px were (26.1, 32.6) and (7.6, 20.9)
+on 062, (11.3, 11.0) and (11.7, 26.8) on 078. Arm 1 is the lower
+palm in both views. Geometry alone passed the same four of eight points.
+Propose two peaks per joint from the existing Q3 ridge method before
+looking at the click. H7 and distance both scored 20 elbows and 2
+shoulders. Even picking the better candidate using the labels would give
+only 25 and 8. This particular proposal method limits the result.
+
+**Choosing between two known joints.** On the 16 frames with both arms
+clear, independently score both annotated candidate positions for each
+source. Count ties as failures. H11 chose 30/32 elbows. H7 looked more
+promising, so the additional direction and elbow interventions below are
+exploratory. A successful chain requires both links on the same arm.
+
+| Method | Palm → elbow | Palm → shoulder | Elbow → shoulder | Whole chain |
+|---|---:|---:|---:|---:|
+| Distance | 27 | 24 | 25 | 25 |
+| H7 on a different view at identical source and target coordinates | 26 | 21 | 24 | 22 |
+| H7, direction seed 17 | 32 | 21 | 30 | 30 |
+| H7, direction seed 29 | 31 | 20 | 27 | 26 |
+
+On 062 the lower palm is closer to the opposite elbow, yet its own
+elbow responded 1.36 times as strongly on H7. On 078 the two shoulders
+are 13 px apart. For the lower hand, the ratio of own to opposite
+shoulder response rose from 0.80 at the palm to 1.07 at the elbow,
+then fell to 0.63 at the elbow with the second direction. Both chains
+passed on 062 for either direction. H7 reciprocal geometric means for
+the two hard frames gave 4/4 elbow and 3/4 shoulder choices from the
+palms. Joint annotations only enter these oracle diagnostics and training
+labels, never the test-time coordinate estimator. Given *all six* points
+and a one-to-one constraint, minimizing total Euclidean length already
+resolved both chains in 16/16 frames. The evidence supports testing a
+link score with better proposals and crossed limbs, not automatic rigging.
+
+**Checks.** The exporter checks prefix reuse, a byte-identical no-op at
+all five taps on the first frame of each invocation and exact isolation
+of the H3 edit on every branch. The 12 repeated hard-case probes matched
+all numeric maps. Across their 255 non-source cells the median H7
+Spearman correlation was 0.993 at half amplitude and 0.942 for the
+alternate direction. Re-encoding all 76 inputs reproduced the cached
+latents byte for byte. On M2 Max the 64 primary pairs took median 944 ms
+(p95 1,034 ms) each, including both instrumented forwards, snapshot
+copies and map reduction. This excludes startup, encoding, the base
+forward and JSON output. Keep this out of the drag loop.
+
+**Replay.** Use the environment and link flags of
+[scene_search.sh](../benchmarks/image_studio/scene_search.sh), the
+existing Q/K exporter, a fresh output directory, and the directory of
+all 86 resized, registered crops including the donor pool. Recompute
+after changing the data, fixture order, weights, bundle, taps or kernels.
+
+~~~sh
+set -e
+py="${PYTHON:-python3}"
+probe=scripts/qwen_image21_scene_influence.py
+"$py" "$probe" prepare "$OUT" "$FRAMES"
+crystal build --release examples/qwen_image21_scene_influence.cr --link-flags="$link" -o "$OUT/influence"
+"$QK_EXPORT" --latents "$OUT/images.json" "$OUT/vae" > "$OUT/vae.log"
+QWEN_PIVOT_STOP_BLOCKS=4 "$QK_EXPORT" "$NEUTRAL" "$OUT/queries.json" "$OUT/taps" > "$OUT/queries.jsonl"
+capture_influence() {
+  "$OUT/influence" "$NEUTRAL" "$OUT/vae" "$OUT/requests/$2.json" "$3" "$4" > "$OUT/$1.jsonl"
+}
+capture_influence primary primary 17 0.1
+capture_influence half hard 17 0.05
+capture_influence other hard 29 0.1
+capture_influence control control 17 0.1
+capture_influence repeat hard 17 0.1
+capture_influence elbows elbows 17 0.1
+capture_influence donors donors 17 0.1
+capture_influence second second 29 0.1
+"$py" "$probe" analyze "$OUT"
+"$py" scripts/qwen_image21_scene_influence_gallery.py "$OUT/examples.json" "$FRAMES" "$OUT/influence.html"
+PYTHONPATH=scripts "$py" -m unittest discover -s spec -p 'qwen_image21_scene_influence*_spec.py'
+~~~
+
+Inspect results.json for direct and reverse response, control and
+proposal scores, readout.json for fitted estimates, and influence.html
+for both frames. Each map shows raw values on hover. The outlined source
+is excluded from the shared color scale for the selected layer.
+
 ### Transfer and occlusion results
 
 The control uses the old rectangular context on the **same** plate and
