@@ -132,10 +132,19 @@ def test_second_swap_must_match_even_if_the_euler_digest_matches(monkeypatch, tm
 
 
 @pytest.mark.parametrize(
-    "op,alpha", [("frac25", 0.25), ("frac50", 0.5), ("frac75", 0.75)]
+    "op,alpha",
+    [
+        ("frac25", 0.25),
+        ("frac50", 0.5),
+        ("frac75", 0.75),
+        ("frac8125", 13 / 16),
+        ("frac8750", 14 / 16),
+        ("frac9375", 15 / 16),
+    ],
 )
 def test_third_step_strength_and_replay(monkeypatch, tmp_path, op, alpha):
-    probe, original = fixture(monkeypatch, tmp_path, trials.Fraction)
+    cls = trials.UpperFraction if alpha > 0.75 else trials.Fraction
+    probe, original = fixture(monkeypatch, tmp_path, cls)
     probe.second = {op: "three"}
     for step in range(1, 9):
         live = original.clone()

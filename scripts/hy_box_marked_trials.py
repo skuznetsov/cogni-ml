@@ -8,6 +8,7 @@ import torch
 
 import hy_box_marked_transfer as transfer
 from hy_box_marked_contrast import paired
+from hy_box_marked_doses import FRACTIONS, UPPER_FRACTIONS
 from hy_box_marked_replace import replace
 from hy_box_marked_transfer import BLOCK, SHAPE, model, read, read_state, write
 from hy_box_motion_trace import KEYS, save_state
@@ -253,7 +254,7 @@ class Timing(Trials):
 class Fraction(Timing):
     """Vary only the third projected update between two replayed endpoints."""
 
-    third_strengths = {"frac25": 0.25, "frac50": 0.5, "frac75": 0.75}
+    third_strengths = FRACTIONS
     injections = dict.fromkeys(third_strengths, (1, 2, 3))
 
     def __init__(self, root, previous, out, timing=None):
@@ -268,7 +269,7 @@ class Fraction(Timing):
         edits = record["injections"]
         if (
             record["basis"] != self.control["basis"]
-            or tuple(zero["commands"]) != plan["frac25"]
+            or any(tuple(zero["commands"]) != commands for commands in plan.values())
             or set(edits) != {"1", "2"}
             or any(e["donor"] != "donor" for e in edits.values())
             or edits["1"]["injected_sha256"] != self.control["injected_sha256"]
@@ -281,7 +282,23 @@ class Fraction(Timing):
         return plan
 
 
-def run(root, previous, out, seeds, *, timing_reference=None, fraction_reference=None):
+class UpperFraction(Fraction):
+    """Subdivide the interval between an intact 75% edit and the full swap."""
+
+    third_strengths = UPPER_FRACTIONS
+    injections = dict.fromkeys(third_strengths, (1, 2, 3))
+
+
+def run(
+    root,
+    previous,
+    out,
+    seeds,
+    *,
+    timing_reference=None,
+    fraction_reference=None,
+    upper_reference=None,
+):
     for key in ("reference", "left", "right", "head"):
         path = f"{key}.text.npy"
         if (root / "red" / path).read_bytes() != (root / "blue" / path).read_bytes():
@@ -291,7 +308,8 @@ def run(root, previous, out, seeds, *, timing_reference=None, fraction_reference
     results = out / "trials"
     results.mkdir()
     if fraction_reference is not None:
-        probe = Fraction(root, previous, timing_reference, fraction_reference)
+        cls = UpperFraction if upper_reference is not None else Fraction
+        probe = cls(root, previous, timing_reference, fraction_reference)
     elif timing_reference is not None:
         probe = Timing(root, previous, timing_reference)
     else:
@@ -310,6 +328,10 @@ def run(root, previous, out, seeds, *, timing_reference=None, fraction_reference
         if fraction_reference is not None:
             (case / "step12").symlink_to(
                 fraction_reference / case.name / "step12", target_is_directory=True
+            )
+        if upper_reference is not None:
+            (case / "frac75").symlink_to(
+                upper_reference / case.name / "frac75", target_is_directory=True
             )
         transfer.publish_run(
             results / case.name,
@@ -338,6 +360,11 @@ if __name__ == "__main__":
         help="Prior timing run with the two-swap control",
     )
     parser.add_argument(
+        "--upper-reference",
+        type=Path,
+        help="Use the previous 75%% run as control and test 13, 14 and 15 sixteenths",
+    )
+    parser.add_argument(
         "--seeds", type=int, choices=model.SEEDS, nargs="+", default=model.SEEDS
     )
     args = parser.parse_args()
@@ -345,6 +372,8 @@ if __name__ == "__main__":
         parser.error("Provide --timing-reference exactly for timing and fraction")
     if (args.phase == "fraction") != (args.fraction_reference is not None):
         parser.error("Provide --fraction-reference exactly for the fraction phase")
+    if args.upper_reference is not None and args.phase != "fraction":
+        parser.error("--upper-reference requires the fraction phase")
     if len(args.seeds) != len(set(args.seeds)):
         parser.error("Expected distinct seeds")
     args.output.mkdir(parents=True, exist_ok=True)
@@ -363,6 +392,11 @@ if __name__ == "__main__":
             fraction_reference=(
                 args.fraction_reference.resolve(strict=True)
                 if args.fraction_reference
+                else None
+            ),
+            upper_reference=(
+                args.upper_reference.resolve(strict=True)
+                if args.upper_reference
                 else None
             ),
         )

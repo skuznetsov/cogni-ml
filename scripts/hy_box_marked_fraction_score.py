@@ -9,38 +9,55 @@ import numpy as np
 
 import hy_box_marked_score as base
 import hy_box_marked_timing_score as timing
-
-FRACTIONS = {"frac25": 0.25, "frac50": 0.5, "frac75": 0.75}
-OPS = ("donor", "recipient", "replace", "step12", "repeat3", *FRACTIONS)
-EDITS = ("replace", "step12", "repeat3", *FRACTIONS)
-DOSE = ("step12", *FRACTIONS, "repeat3")
+from hy_box_marked_doses import FRACTIONS, UPPER_FRACTIONS
 
 
-def check_pairing(seed, cases, decoder_inputs):
+def dose_layout(upper=False):
+    """Return the selected fractions and operation lists without changing globals."""
+    fractions = (
+        {"frac75": FRACTIONS["frac75"], **UPPER_FRACTIONS} if upper else dict(FRACTIONS)
+    )
+    ops = ("donor", "recipient", "replace", "step12", "repeat3", *fractions)
+    edits = ("replace", "step12", "repeat3", *fractions)
+    dose = ("step12", *fractions, "repeat3")
+    return fractions, ops, edits, dose
+
+
+_, OPS, EDITS, DOSE = dose_layout()
+
+
+def check_pairing(seed, cases, decoder_inputs, fractions=FRACTIONS):
     schedules = {"step12": [1, 2], "repeat3": [1, 2, 3]}
-    schedules.update({op: [1, 2, 3] for op in FRACTIONS})
+    schedules.update({op: [1, 2, 3] for op in fractions})
     timing.check_schedules(seed, cases, decoder_inputs, schedules)
     for op, case in cases.items():
-        if case.get("third_strength") != FRACTIONS.get(op):
+        if case.get("third_strength") != fractions.get(op):
             raise ValueError(f"Invalid third strength: {op}")
 
 
-def check_trial_receipts(root, seed):
+def check_trial_receipts(root, seed, fractions=FRACTIONS):
     """Check the producer's per-step receipts before interpreting fractions."""
 
-    def control(op):
+    def receipt(op):
+        # Reused arms may point to a previous experiment. Read their own receipts.
         path = (root / f"seed{seed}" / op).resolve(strict=True).parent.parent
         return json.loads((path / "trials" / f"seed{seed}" / f"{op}.json").read_text())
 
-    full, zero = control("repeat3"), control("step12")
+    full, zero = receipt("repeat3"), receipt("step12")
     if full["basis"] != zero["basis"]:
         raise ValueError("Inconsistent control basis")
+    for name, record, steps in (
+        ("repeat3", full, {"1", "2", "3"}),
+        ("step12", zero, {"1", "2"}),
+    ):
+        if set(record["injections"]) != steps or any(
+            entry.get("donor") != "donor" for entry in record["injections"].values()
+        ):
+            raise ValueError(f"Invalid control schedule: {name}")
     third_input = None
     swaps = set()
-    for op, strength in FRACTIONS.items():
-        record = json.loads(
-            (root / "trials" / f"seed{seed}" / f"{op}.json").read_text()
-        )
+    for op, strength in fractions.items():
+        record = receipt(op)
         injections = record["injections"]
         if record["basis"] != full["basis"] or set(injections) != {"1", "2", "3"}:
             raise ValueError(f"Invalid receipt schedule: {op}")
@@ -48,6 +65,9 @@ def check_trial_receipts(root, seed):
             entry = injections[step]
             if entry.get("strength") != expected or entry.get("donor") != "donor":
                 raise ValueError(f"Invalid receipt strength or donor: {op} step {step}")
+            error = entry.get("relative_coordinate_error")
+            if not isinstance(error, (int, float)) or not 0 <= error <= 0.05:
+                raise ValueError(f"Invalid coordinate error: {op} step {step}")
         for step in ("1", "2"):
             digest = injections[step]["injected_sha256"]
             if (
@@ -62,7 +82,10 @@ def check_trial_receipts(root, seed):
             raise ValueError(f"Unmatched third input: {op}")
         third_input = third["input_sha256"]
         swaps.add(third["injected_sha256"])
-    if len(swaps | {third_input, full["injections"]["3"]["injected_sha256"]}) != 5:
+    if (
+        len(swaps | {third_input, full["injections"]["3"]["injected_sha256"]})
+        != len(fractions) + 2
+    ):
         raise ValueError("Third-step interventions are not distinct")
 
 
@@ -145,9 +168,27 @@ def extra_patches(frames):
     )
 
 
-def latent_response(samples):
+def print_holes(frames):
+    """Largest hole inside a single white print, in native pixels per frame."""
+    areas = []
+    for frame in frames:
+        marks = base.print_regions(frame)
+        if len(marks) != 1:
+            areas.append(None)
+            continue
+        _, mask, _ = marks[0]
+        # Fill from outside the bounding box so open grooves do not count.
+        holes = np.pad((~mask).astype(np.uint8), 1, constant_values=1)
+        cv2.floodFill(holes, None, (0, 0), 0, flags=4)
+        _, _, stats, _ = cv2.connectedComponentsWithStats(holes, connectivity=4)
+        areas.append(int(max(stats[1:, cv2.CC_STAT_AREA], default=0)))
+    return areas
+
+
+def latent_response(samples, fractions=FRACTIONS):
     """Measure distance from linear interpolation of the final Euler latents."""
-    arrays = {op: np.asarray(samples[op], dtype=np.float64) for op in DOSE}
+    dose = ("step12", *fractions, "repeat3")
+    arrays = {op: np.asarray(samples[op], dtype=np.float64) for op in dose}
     if len({x.shape for x in arrays.values()}) != 1:
         raise ValueError("Mismatched final latent shapes")
     start = arrays["step12"]
@@ -156,7 +197,7 @@ def latent_response(samples):
     if not energy > 0:
         raise ValueError("Degenerate latent controls")
     result = {}
-    for op, strength in FRACTIONS.items():
+    for op, strength in fractions.items():
         observed = arrays[op] - start
         result[op] = dict(
             projection=float(np.sum(observed * delta) / energy),
@@ -167,29 +208,48 @@ def latent_response(samples):
     return result
 
 
-def score_seed(root, seed, sources, records):
-    check_trial_receipts(root, seed)
+def score_seed(root, seed, sources, records, *, upper=False):
+    fractions, ops, edits, dose = dose_layout(upper)
+    check_trial_receipts(root, seed, fractions)
+
+    def validate(seed, cases, inputs):
+        check_pairing(seed, cases, inputs, fractions)
+
     report, tracks, frames = timing.measure_schedules(
-        root, seed, sources, records, OPS, EDITS, check_pairing, DOSE
+        root, seed, sources, records, ops, edits, validate, dose
     )
     silhouettes = {
         op: data["silhouette"]["frames"] for op, data in report["operations"].items()
     }
-    comparisons = {"all_doses": common_motion(tracks, silhouettes)}
+    comparisons = {"all_doses": common_motion(tracks, silhouettes, dose)}
     comparisons.update(
         {
             f"step12_vs_{op}": common_motion(tracks, silhouettes, ("step12", op))
-            for op in (*FRACTIONS, "repeat3")
+            for op in (*fractions, "repeat3")
         }
     )
+    if upper:
+        report["print_hole_px"] = {op: print_holes(frames[op]) for op in ops}
+        comparisons.update(
+            {
+                f"frac75_vs_{op}": common_motion(tracks, silhouettes, ("frac75", op))
+                for op in UPPER_FRACTIONS
+            }
+        )
+        # The 100% control may lose its silhouette. Keep the candidate comparison
+        # on shared frames that do not depend on that control.
+        comparisons["candidates_vs_frac75_and_step12"] = common_motion(
+            tracks, silhouettes, ("step12", *fractions)
+        )
     report["matched_motion"] = comparisons
     report["latent_response"] = latent_response(
         {
             op: np.load(root / f"seed{seed}" / op / "sample.npy", allow_pickle=False)
-            for op in DOSE
-        }
+            for op in dose
+        },
+        fractions,
     )
-    report["extra_patches"] = {op: extra_patches(frames[op]) for op in OPS}
+    report["extra_patches"] = {op: extra_patches(frames[op]) for op in ops}
     return report
 
 
@@ -197,21 +257,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("--seeds", nargs="+", required=True, type=int)
+    parser.add_argument(
+        "--upper", action="store_true", help="Score the upper-range experiment"
+    )
     args = parser.parse_args()
     if len(set(args.seeds)) != len(args.seeds) or not set(args.seeds) <= set(
         timing.SEEDS
     ):
         parser.error("Expected distinct supported seeds")
     sources, records = base.read_sources(args.root)
+    _, ops, _, _ = dose_layout(args.upper)
     for seed in args.seeds:
-        report = score_seed(args.root, seed, sources, records)
+        report = score_seed(args.root, seed, sources, records, upper=args.upper)
         path = args.root / f"seed{seed}" / "fraction_measurements.json"
         path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
         print(
             json.dumps(
                 dict(
                     seed=seed,
-                    summaries={op: report["operations"][op]["summary"] for op in OPS},
+                    summaries={op: report["operations"][op]["summary"] for op in ops},
                     matched_motion=report["matched_motion"],
                 ),
                 allow_nan=False,

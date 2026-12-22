@@ -173,6 +173,134 @@ remaining gap before the plus changes shape between 75% and 100%.
 Keep 9017 and 35161 as appearance and timing checks. Reject any
 speed gain that relies on losing the box, its paint or its mark.
 
+## Upper range results
+
+Hold the first two swaps at 100% and test 13/16, 14/16 and 15/16
+on step 3. Compare each with the same seed's 75% run. The question
+is whether an endpoint error below 10 px on 52489 can coexist with
+the original white plus throughout the clip. A correct final frame
+can conceal a broken mark in the middle. Keep 9017 as the only stop
+test and 35161 as an exit test.
+
+All nine runs reproduced the first two injections and Euler outputs
+bit for bit. The input to the third swap matched 75% and reconstructing
+its full-strength alternative matched the 100% control. The relative
+coordinate error at step 3 was 0.202–0.256% after BF16 rounding.
+The projections of the final latent change onto the 0-to-100% difference
+were 0.522/0.742/0.888 on 52489, 0.004/0.040/0.421 on 35161 and
+0.417/0.797/0.947 on 9017. A different response on each seed makes
+linear prediction of the final edit unreliable.
+
+### 52489 — moving left
+
+The donor ended at −137.37 px and was still moving at −42.92 px/s.
+The table uses the full silhouette track (120 positions, 108 velocity
+windows) because inspection showed a single box even when the mark
+broke into two pieces. The endpoint is the median of the last eight
+positions relative to the start. The final column counts frames with
+exactly one detected print classified as a plus by normalized shape.
+
+| Step 3 | Path RMSE px | Speed RMSE px/s | Shortfall px | Final speed px/s | Single plus |
+|---|---:|---:|---:|---:|---:|
+| 75% | 7.65 | 9.80 | 11.61 | −22.88 | 120/120 |
+| 81.25% | 6.22 | 7.48 | 7.29 | −29.89 | 63/120 |
+| 87.5% | 5.39 | 6.14 | 4.54 | −35.93 | 63/120 |
+| 93.75% | 5.07 | 5.21 | 2.73 | −35.92 | 51/120 |
+
+The conservative comparison excludes all multi-print frames and
+all velocity windows crossing them. On the same 113 positions and
+56 windows, speed RMSE still fell from 8.30 to 6.67, 5.74 and
+4.85 px/s respectively. All three gains failed the appearance test.
+
+- At 81.25% the mark faded and deformed, especially on frames 55–97.
+  A recognizable plus returned on frames 101–119.
+- At 87.5% it split on frames 44–46. A hollow square-like mark
+  matched the ring template on 62–77 and 88–103. The plus returned
+  on 105–119.
+- At 93.75% the plus disappeared after frame 50. The broken outline
+  still resembled the donor ring at the end.
+
+The largest second connected saturated region reached at most 8.4%
+of the initial paint area across these three clips. It reached 96.0%
+on the known single-swap split. The box stayed red with no detected
+blue region. The print fragments were at most 30 px apart, compared
+with 263 px in the split control. No single diagnostic proves object
+count. In particular, `print_hole_px` counts the largest four-connected
+hole inside a single measurable white region. A faded or fragmented
+mark can have no measurable hole. Inspect missing detections as well.
+
+### 35161 — exit through the left edge
+
+All strengths share 87 positions and 75 velocity windows. The donor
+touched the edge on frame 87 and its largest saturated region fell
+below 50 px on frame 114. None of the new boxes returned. The strict
+match is sensitive to position within the silhouette. The shape check
+also observes the mark on partially clipped boxes.
+
+| Step 3 | Path RMSE px | Speed RMSE px/s | Touch / below 50 px | Plus through frame | Strict match |
+|---|---:|---:|---:|---:|---:|
+| 75% | 6.87 | 6.90 | 88 / 111 | 91 | 87/88 |
+| 81.25% | 6.65 | 6.74 | 88 / 110 | 91 | 87/88 |
+| 87.5% | 5.99 | 6.45 | 88 / 110 | 91 | 86/88 |
+| 93.75% | 5.65 | 6.85 | 87 / 109 | 90 | 75/87 |
+
+87.5% had the lowest speed error, including against 0% (6.72 px/s).
+93.75% matched the first edge contact but disappeared five frames
+early. Each new clip retained the recognizable plus until clipping,
+with no second badge at the three thresholds or on inspection of
+the exit. The old 100% case displayed an extra side mark.
+
+### 9017 — stop and competing position estimates
+
+All four strengths shared 120 positions and 108 velocity windows.
+The donor silhouette reached its own terminal band on frame 105.
+Follow the symbol center separately using the same ±5 px rule and a
+saturation cutoff of 40. With that estimator the donor arrived on
+frame 107. Each estimator has its own reference and starting position.
+
+| Step 3 | Path RMSE px | Speed RMSE px/s | Overshoot px | Band from frame | Mark speed RMSE px/s | Mark overshoot px | Mark band from frame |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 75% | 17.79 | 20.78 | 9.03 | 94 | 21.58 | 6.96 | 94 |
+| 81.25% | 16.90 | 22.03 | 9.01 | 94 | 23.03 | 7.20 | 94 |
+| 87.5% | 16.89 | 22.07 | 6.93 | 101 | 19.00 | 6.61 | 94 |
+| 93.75% | 16.36 | 22.16 | 6.75 | 102 | 19.89 | 6.75 | 94 |
+
+At 87.5% and 93.75% a second offset edge appeared on the right.
+The silhouette's later entry into its own terminal band did not
+survive the change of tracker. At saturation cutoffs 35, 40 and 45
+all four symbols entered on frame 94, versus 106–107 for the donor.
+The symbol's speed error improved at 87.5% and 93.75%, while the
+silhouette's worsened. The apparent timing gain is unreliable.
+
+At 81.25% the red body and plus stayed intact. At 87.5% the box
+remained red but its shape changed. At 93.75% the front faded to
+beige. Its final median RGB around the print was (165, 124.5, 104)
+versus (181, 41, 25) at 75%. The white plus remained visible even
+when its colored border failed detection after frame 102.
+
+As a post-hoc contour check, measure the deepest upper-right
+convexity defect on the largest painted component on frames 60–95.
+Threshold R−B for red and B−R for blue at 30, 40 and 50, open with
+a 3 × 3 kernel and keep defect points in the right half of the top
+35% of the bounding box. Median depths were 1.7–1.9 px for the donor,
+0%, 75% and 81.25%, 4.5 px for 87.5% and 5.6–5.8 px for 93.75%.
+This corroborates the visible step in the outline. It cannot count
+overlapping boxes. Saturation alone gave false defects on the donor.
+
+### Upper range decision
+
+The nine new clips and 18 reused controls covered 3,240 frames.
+Recomputed control measurements agreed with the previous run. No new
+clip showed two clearly separated boxes. Partial duplication of the
+outline, fading paint and broken marks still disqualify individual
+edits. Only 35161 passed the joint appearance, path and exit screen
+at the new strengths. Keep the 1+2 baseline. For a further test,
+hold the strength fixed and remove directions associated with the
+donor's appearance using matched-motion, different-mark controls.
+Retest the mid-clip failure on 52489 and both position estimates on
+9017. The results concern only the three selected seeds. Refresh
+them if the fixture, model, basis, schedule, decoder or scoring changes.
+
 ## Reproduction
 
 Keep D, E, F and G from the [preceding runs](hy_box_i2v_timing.md#reproduction).
@@ -196,3 +324,25 @@ Use `trials/seed*/run.json` and `frac*.json` for Euler and intervention
 receipts. In `seed*/fraction_measurements.json`, inspect
 `matched_motion`, `operations`, `print_shapes`, `extra_patches`,
 `paint_area`, `latent_response` and the 9017 `fade_diagnostic`.
+
+For the upper range, keep H as the measured 75% reference and write to
+a new directory K. This reuses the same donor prefix and 0% and 100%
+controls. The scorer checks the 75% reference against the new runs,
+including the BF16 input to the third intervention.
+
+```sh
+"$TP" scripts/hy_box_marked_trials.py "$D" "$E" "$K" --phase fraction \
+  --timing-reference "$F" --fraction-reference "$G" --upper-reference "$H" \
+  --seeds 52489 35161 9017
+for seed in 52489 35161 9017; do
+  "$EP" scripts/hy_box_marked_decode.py "$K" \
+    "$K/seed$seed/frac8125" "$K/seed$seed/frac8750" "$K/seed$seed/frac9375" \
+    --decoder build/hy_box_i2v_decode
+  "$EP" scripts/hy_box_marked_fraction_score.py "$K" --upper --seeds "$seed"
+done
+```
+
+Inside `matched_motion`, use `frac75_vs_frac*` to compare each new
+strength with 75% on identical frames. Use `candidates_vs_frac75_and_step12`
+for the shared track without the fading 100% control. Inspect
+`frame_indices` and `velocity_start_indices` before comparing errors.

@@ -6,6 +6,19 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab HyNomas block 39 upper fractions, 2026-12-22]
+
+[Nine matched continuations and 18 controls](docs/hy_box_i2v_fraction.md#upper-range-results).
+After full swaps on 1+2, 81.25/87.5/93.75% on step 3 reduced
+52489's shortfall from 11.61 px at 75% to 7.29/4.54/2.73 px.
+All damaged the plus mid-clip. On 9017 the silhouette suggested
+later stops at 87.5/93.75%, but the outline developed a step and
+the mark still arrived on frame 94 versus donor 106–107. Only
+35161 kept the mark and met the motion screen at all three strengths.
+Keep 1+2. Test appearance rejection at fixed strength and track
+both outline and symbol. Refresh on fixture, weights, basis, schedule,
+decoder or measurement changes.
+
 ### [Scene Lab HyNomas block 39 fractional third swap, 2026-12-22]
 
 [Matched five-strength comparison](docs/hy_box_i2v_fraction.md#decoded-results).

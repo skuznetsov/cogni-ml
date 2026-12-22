@@ -75,18 +75,21 @@ def test_receipts(tmp_path):
                 {
                     "basis": "basis",
                     "injections": {
-                        str(i): {"injected_sha256": str(i)} for i in range(1, steps + 1)
+                        str(i): {"injected_sha256": str(i), "donor": "donor"}
+                        for i in range(1, steps + 1)
                     },
                 }
             )
         )
     for op, strength in score.FRACTIONS.items():
+        (seed / op).mkdir()
         record = {
             "basis": "basis",
             "injections": {
                 str(step): {
                     "strength": value,
                     "donor": "donor",
+                    "relative_coordinate_error": 0.001,
                     "injected_sha256": op if step == 3 else str(step),
                     "full_sha256": "3",
                     "input_sha256": "input",
@@ -163,3 +166,164 @@ def test_final_latent_fraction_separates_progress_from_off_axis_change():
     assert stats["frac50"]["interpolation_error"] == 1
     with pytest.raises(ValueError, match="control"):
         score.latent_response(dict(samples, repeat3=samples["step12"]))
+
+
+def test_print_holes_distinguish_a_ring_from_an_open_mark_and_a_lost_print():
+    ring = np.full((288, 512, 3), [200, 25, 25], dtype=np.uint8)
+    ring[120:160, 200:240] = 245
+    ring[130:150, 210:230] = [200, 25, 25]
+    opened = ring.copy()
+    opened[137:143, 225:240] = [200, 25, 25]
+    pair = ring.copy()
+    pair[:, 300:340] = pair[:, 200:240]
+    assert score.print_holes([ring, opened, pair, np.zeros_like(ring)]) == [
+        400,
+        0,
+        None,
+        None,
+    ]
+
+
+def test_upper_pairing_and_latents():
+    fractions, ops, edits, dose = score.dose_layout(upper=True)
+    assert fractions == {
+        "frac75": 0.75,
+        "frac8125": 0.8125,
+        "frac8750": 0.875,
+        "frac9375": 0.9375,
+    }
+    assert set(dose) == {"step12", "repeat3", *fractions}
+    assert score.dose_layout()[1] == score.OPS
+    c = cases(9017)
+    for op in score.FRACTIONS:
+        del c[op]
+    for op, strength in fractions.items():
+        c[op] = dict(c["repeat3"], op=op, third_strength=strength)
+    inputs = dict.fromkeys(ops, ("noise", "cos", "sin"))
+    score.check_pairing(9017, c, inputs, fractions)
+    for key, value in (
+        ("third_strength", 0.875),
+        ("injections", [1, 3]),
+        ("noise", "other"),
+    ):
+        with pytest.raises(ValueError):
+            score.check_pairing(
+                9017,
+                dict(c, frac8125=dict(c["frac8125"], **{key: value})),
+                inputs,
+                fractions,
+            )
+    samples = {"step12": np.array([0.0, 0.0]), "repeat3": np.array([1.0, 0.0])}
+    samples.update(
+        {op: np.array([strength, 0.0]) for op, strength in fractions.items()}
+    )
+    stats = score.latent_response(samples, fractions)
+    assert stats["frac9375"] == {"projection": 0.9375, "interpolation_error": 0.0}
+
+
+def test_upper_receipts_resolve_reused_fraction(tmp_path):
+    fractions, _, _, _ = score.dose_layout(upper=True)
+    old = tmp_path / "old"
+    new = tmp_path / "new"
+    seed = 9017
+    for root in (old, new):
+        (root / f"seed{seed}").mkdir(parents=True)
+        (root / "trials" / f"seed{seed}").mkdir(parents=True)
+
+    def write_receipt(root, op, record):
+        path = root / "trials" / f"seed{seed}" / f"{op}.json"
+        path.write_text(json.dumps(record))
+        return path
+
+    for op, steps in (("step12", 2), ("repeat3", 3)):
+        (old / f"seed{seed}" / op).mkdir()
+        write_receipt(
+            old,
+            op,
+            dict(
+                basis="basis",
+                injections={
+                    str(i): dict(donor="donor", injected_sha256=str(i))
+                    for i in range(1, steps + 1)
+                },
+            ),
+        )
+        (new / f"seed{seed}" / op).symlink_to(
+            old / f"seed{seed}" / op, target_is_directory=True
+        )
+    for op, strength in fractions.items():
+        root = old if op == "frac75" else new
+        (root / f"seed{seed}" / op).mkdir()
+        if root == old:
+            (new / f"seed{seed}" / op).symlink_to(
+                old / f"seed{seed}" / op, target_is_directory=True
+            )
+        write_receipt(
+            root,
+            op,
+            dict(
+                basis="basis",
+                injections={
+                    str(i): dict(
+                        donor="donor",
+                        strength=s,
+                        relative_coordinate_error=0.001,
+                        injected_sha256=op if i == 3 else str(i),
+                        full_sha256="3",
+                        input_sha256="input",
+                    )
+                    for i, s in ((1, 1.0), (2, 1.0), (3, strength))
+                },
+            ),
+        )
+    score.check_trial_receipts(new, seed, fractions)
+    path = old / "trials" / f"seed{seed}" / "frac75.json"
+    record = json.loads(path.read_text())
+    record["injections"]["3"]["input_sha256"] = "different"
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="third input"):
+        score.check_trial_receipts(new, seed, fractions)
+    record["injections"]["3"]["input_sha256"] = "input"
+    record["injections"]["3"]["relative_coordinate_error"] = float("nan")
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="coordinate error"):
+        score.check_trial_receipts(new, seed, fractions)
+
+
+def test_upper_matched_support_excludes_failed_full_control(tmp_path, monkeypatch):
+    fractions, ops, _, dose = score.dose_layout(True)
+    tracks = {op: [{"table_xy": [float(i), 0]} for i in range(30)] for op in ops}
+    tracks["repeat3"][10:] = [None] * 20
+    silhouettes = {op: [{"prints_xy": [1]} for _ in range(30)] for op in ops}
+
+    def measure(
+        root, seed, sources, records, selected_ops, edits, validate, selected_dose
+    ):
+        assert selected_ops == ops and selected_dose == dose
+        return (
+            {
+                "operations": {
+                    op: {"silhouette": {"frames": silhouettes[op]}} for op in ops
+                }
+            },
+            tracks,
+            dict.fromkeys(ops, []),
+        )
+
+    monkeypatch.setattr(score.timing, "measure_schedules", measure)
+    monkeypatch.setattr(score, "check_trial_receipts", lambda *args: None)
+    monkeypatch.setattr(score, "extra_patches", lambda frames: {})
+    seed_dir = tmp_path / "seed9017"
+    for op in dose:
+        (seed_dir / op).mkdir(parents=True)
+        np.save(
+            seed_dir / op / "sample.npy",
+            np.array([float(fractions.get(op, op == "repeat3"))]),
+        )
+    report = score.score_seed(tmp_path, 9017, {}, {}, upper=True)
+    motion = report["matched_motion"]
+    assert motion["all_doses"]["common_frames"] == 10
+    assert motion["candidates_vs_frac75_and_step12"]["common_frames"] == 30
+    for op in score.UPPER_FRACTIONS:
+        assert motion[f"frac75_vs_{op}"]["common_frames"] == 30
+        assert motion[f"step12_vs_{op}"]["common_frames"] == 30
