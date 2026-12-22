@@ -76,6 +76,8 @@ def check_match(stats, old):
 
 
 class Measured(context.Recipient):
+    arm = "measured"
+
     def __init__(self, root, basis_root, previous):
         super().__init__(root, basis_root)
         self.previous = previous
@@ -96,7 +98,7 @@ class Measured(context.Recipient):
             meta,
             blue["arms"]["donor"],
             record,
-            ("measured",),
+            (self.arm,),
         )
         if self.sigma != 0.9375 or any(
             self.stats[k] != self.old[k]
@@ -111,7 +113,7 @@ class Measured(context.Recipient):
             ):
                 raise ValueError("Unpaired red controls")
         self.truth = None
-        return {"measured": (self.original,) * 8}
+        return {self.arm: (self.original,) * 8}
 
     def prepare(self, forward, captions, initial):
         self.name, self.step = "target", 3
@@ -126,7 +128,7 @@ class Measured(context.Recipient):
             return img
         if self.name == "target" or self.step < 3:
             result = super().after(i, img, vec, head, txt, advance)
-            if self.name == "measured" and any(
+            if self.name == self.arm and any(
                 self.edits[self.name][self.step]
                 != self.old["injections"][op][str(self.step)]
                 for op in context.ARMS
@@ -142,14 +144,17 @@ class Measured(context.Recipient):
             for op in context.ARMS
         ):
             raise ValueError("Different live red input to the swap")
-        edited, stats = measured_swap(live, self.donors[3], self.truth, self.u)
+        edited, stats = self.swap(live)
         check_match(stats, self.old)
         self.stats["norm_match"] = stats
         self.edits[self.name][3] = dict(
             input_sha256=digest, injected_sha256=model.tensor_hash(edited)
         )
-        print(self.seed, "matched measured update", stats, flush=True)
+        print(self.seed, "matched", self.arm, "update", stats, flush=True)
         return edited.unsqueeze(0).to(img.device)
+
+    def swap(self, live):
+        return measured_swap(live, self.donors[3], self.truth, self.u)
 
     def end(self, velocity, digest):
         super().end(velocity, digest)

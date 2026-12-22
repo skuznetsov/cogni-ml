@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab HyNomas live red target, 2026-12-22]
+
+[Live block-39 query after two paired Euler updates](docs/hy_box_i2v_live.md).
+At matched BF16 norm, horizontal velocity RMSE rose from 19.47 to
+22.69, 35.12 to 36.48 and 7.61 to 8.86 px/s on 9017, 35161 and 52489.
+The red front plus survived on 329/329 tracked frames. The extra side
+plus returned on 52489 (54 flags versus zero). The live contrast was
+33–35% of the fixed contrast before scaling and needed 2.50–2.68× gain.
+Keep this variant experimental. Compare no third edit with unit gain and
+matched gain after identical steps 1–2. Recheck if the shifted fixture,
+weights, conditioning, basis, sampling, decoder or tracking changes.
+
 ### [Scene Lab HyNomas measured red coordinates, 2026-12-22]
 
 [Matched block-39 substitution and four-arm decoded comparisons](docs/hy_box_i2v_measured.md).
