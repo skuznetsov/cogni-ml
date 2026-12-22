@@ -1,3 +1,6 @@
+{% if flag?(:scene_pivot_trace) %}
+  require "../../../../../scripts/scene_pivot_tap"
+{% end %}
 require "../transformer"
 require "../../qwen35/metal/engine"
 require "../../qwen4/metal/batch_projection"
@@ -2129,6 +2132,12 @@ module ML::GGUF
             input_encode_ms = (Time.instant - input_start.not_nil!).total_milliseconds if profile
             command, encoder = phase_boundary(probe, command, encoder, "input")
           end
+          {% if flag?(:scene_pivot_trace) %}
+            if tap = ScenePivotTap.active
+              raise "scene tap requires 1024 targets" unless active_tokens == 1024
+              tap.capture(encoder, current_hidden_buf, 0, 0, dim)
+            end
+          {% end %}
           prefix_values = prefix_tokens * dim
           layers.each_with_index do |weights, layer_index|
             encode_layernorm_modulate_gate(
@@ -2186,11 +2195,20 @@ module ML::GGUF
               raise ArgumentError.new("no resident Metal route for attention output projection")
             end
             command, encoder = phase_boundary(probe, command, encoder, "out_projection")
+            {% if flag?(:scene_pivot_trace) %}
+              if tap = ScenePivotTap.active
+                tap.branch(encoder, projected_buf, 0, layer_index, "attn", dim)
+                tap.capture(encoder, projected_buf, 0, 1 + 4 * layer_index, dim)
+              end
+            {% end %}
             encode_residual_layernorm_modulate_gate(
               encoder, current_hidden_buf, projected_buf, gate1_buf, modulation_buf,
               state_buf, norm2_buf, gate2_buf, active_tokens, dim, config.eps,
             )
             command, encoder = phase_boundary(probe, command, encoder, "norm_gate")
+            {% if flag?(:scene_pivot_trace) %}
+              ScenePivotTap.active.try(&.capture(encoder, state_buf, 0, 2 + 4 * layer_index, dim))
+            {% end %}
             unless encode_shared_projection(
                      encoder, weights.gate_up, norm2_buf, fused_buf, active_tokens,
                      long_projection_tiles: long_projection_tiles, q5_c64t16: q5_c64t16,
@@ -2207,11 +2225,20 @@ module ML::GGUF
               raise ArgumentError.new("no resident Metal route for MLP output projection")
             end
             command, encoder = phase_boundary(probe, command, encoder, "ffn_out_projection")
+            {% if flag?(:scene_pivot_trace) %}
+              if tap = ScenePivotTap.active
+                tap.branch(encoder, mlp_buf, 0, layer_index, "ffn", dim)
+                tap.capture(encoder, mlp_buf, 0, 3 + 4 * layer_index, dim)
+              end
+            {% end %}
             encode_residual_gate_add(
               encoder, state_buf, gate2_buf, mlp_buf, next_hidden_buf, active_count
             )
             command, encoder = phase_boundary(probe, command, encoder, "residual")
 
+            {% if flag?(:scene_pivot_trace) %}
+              ScenePivotTap.active.try(&.capture(encoder, next_hidden_buf, 0, 4 + 4 * layer_index, dim))
+            {% end %}
             previous_hidden_buf = current_hidden_buf
             current_hidden_buf = next_hidden_buf
             next_hidden_buf = previous_hidden_buf

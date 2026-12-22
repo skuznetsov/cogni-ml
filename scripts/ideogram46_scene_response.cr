@@ -4,6 +4,10 @@ require "../src/ml/models/ideogram46/metal/vae_encode"
 require "../src/ml/core/png_decode"
 require "../src/ml/metal/process_lease"
 
+{% if flag?(:scene_pivot_trace) %}
+  require "./scene_pivot_tap"
+{% end %}
+
 alias ID = ML::Ideogram46::Metal
 
 module ML::Ideogram46::Metal
@@ -31,15 +35,21 @@ module ML::Ideogram46::Metal
         block_work = TextToImageBlock::Workspace.new(tokens, long_text_to_image: false)
         boundary_work = DenoiserBoundary::Workspace.new(text_tokens, image_tokens)
         first = 0
+        # Bound GPU occupancy per submission during long interactive trace sweeps.
+        group_size = {% if flag?(:scene_pivot_trace) %} 2 {% else %} 8 {% end %}
         while first < @layers.size
-          limit = Math.min(first + 8, @layers.size)
+          limit = Math.min(first + group_size, @layers.size)
           command_batch(false) do |encoder|
             if first == 0
               @boundary.encode_input(encoder, View.new(text_buffer), View.new(latent), timestep,
                 View.new(a), View.new(adaln), boundary_work.not_nil!)
             end
             (first...limit).each do |index|
-              @layers[index].encode(encoder, a, adaln, positions, b, block_work.not_nil!, tiled_attention: false)
+              {% if flag?(:scene_pivot_trace) %}
+                @layers[index].encode(encoder, a, adaln, positions, b, block_work.not_nil!, tiled_attention: false, scene_layer: index)
+              {% else %}
+                @layers[index].encode(encoder, a, adaln, positions, b, block_work.not_nil!, tiled_attention: false)
+              {% end %}
               a, b = b, a
             end
             if limit == @layers.size
@@ -110,7 +120,16 @@ begin
         output = job["output"].as_s
         sample = read_f32(input)
         start = Time.instant
-        velocity = model.scene_velocity(text, tokens, sample, t)
+        velocity = begin
+          {% if flag?(:scene_pivot_trace) %}
+            ScenePivotTap.requested?(job) ? ScenePivotTap.run(job, 4608, 34) {
+              model.scene_velocity(text, tokens, sample, t)
+            } : model.scene_velocity(text, tokens, sample, t)
+          {% else %}
+            raise "scene tap requires -Dscene_pivot_trace" if {"trace", "patch", "rows", "layer", "branch"}.any? { |key| job[key]? }
+            model.scene_velocity(text, tokens, sample, t)
+          {% end %}
+        end
         clean = Array(Float32).new(sample.size) { |i| sample[i] - t * velocity[i] }
         write_f32(output, clean)
         puts "output=#{output} seconds=#{(Time.instant - start).total_seconds}"

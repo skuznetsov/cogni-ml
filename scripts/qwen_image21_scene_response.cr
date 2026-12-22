@@ -9,6 +9,10 @@ require "../src/ml/core/png_decode"
 require "../src/ml/metal/autorelease_pool"
 require "../src/ml/metal/process_lease"
 
+{% if flag?(:scene_pivot_trace) %}
+  require "./scene_pivot_tap"
+{% end %}
+
 module QwenResponse
   extend self
   alias Q = ML::GGUF
@@ -39,6 +43,7 @@ module QwenResponse
     model = Q::QwenImage21Weights.from_gguf(ENV["QWEN_IMAGE21_GGUF"])
     stack = Q::QwenImage21MetalLayerStackBackend.new
     backend = Q::QwenImage21MetalProjectionBackend.new(strict: true)
+    extra_warmup = false
     begin
       rows.each_with_index do |row, index|
         ML::Metal::AutoreleasePool.with_pool do
@@ -50,11 +55,26 @@ module QwenResponse
           t = row["sigma"].as_f.to_f32
           raise "invalid inputs" unless x.all?(&.finite?) && 0 < t < 1
           start = Time.instant
-          result = Q::QwenImage21TransformerCPU.forward(
-            x, c.encoder_hidden_states, t, c.img_shapes, mask,
-            model.transformer_weights, model.transformer_config,
-            encoder_hidden_states_mask: c.encoder_hidden_states_mask, backend: backend, layer_stack_backend: stack)
-          raise "unexpected prefix path" unless stack.prefix_cache_builds == 1 && stack.prefix_cache_hits == index
+          forward = -> do
+            Q::QwenImage21TransformerCPU.forward(
+              x, c.encoder_hidden_states, t, c.img_shapes, mask,
+              model.transformer_weights, model.transformer_config,
+              encoder_hidden_states_mask: c.encoder_hidden_states_mask, backend: backend, layer_stack_backend: stack)
+          end
+          result = begin
+            {% if flag?(:scene_pivot_trace) %}
+              requested = ScenePivotTap.requested?(row)
+              if index == 0 && requested
+                forward.call
+                extra_warmup = true
+              end
+              requested ? ScenePivotTap.run(row, 4096, model.layers.size) { forward.call } : forward.call
+            {% else %}
+              raise "scene tap requires -Dscene_pivot_trace" if {"trace", "patch", "rows", "layer", "branch"}.any? { |key| row[key]? }
+              forward.call
+            {% end %}
+          end
+          raise "unexpected prefix path" unless stack.prefix_cache_builds == 1 && stack.prefix_cache_hits == index + (extra_warmup ? 1 : 0)
           # The full projection includes text rows. The flow scheduler consumes
           # only the contiguous target suffix, including on prefix cache hits.
           layout = result.layout

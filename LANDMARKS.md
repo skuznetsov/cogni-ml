@@ -6,6 +6,19 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab lever branch tracing, 2026-12-22]
+
+[Per-block readouts, signed transplants and detached stands](docs/scene_pivot_layers.md).
+On pairs 016–023, Qwen attention 21 ordered 8/8 attached pairs. Signs
+reversed on 5/8 with T4 and 2/8 with T16. Swapping only the gesture
+component there shifted the immediate readout as expected in 16/16
+attached vs 6/16 detached views under both readouts. Only 3/8 held-out
+T4 shifts remained aligned at the output. Ideogram attention 7 gave
+8/16 vs 8/16 immediately. Neither model changed a final sign at either
+selected branch. Test equal resting center latents before attributing
+the effect to joint connectivity. Keep out of Studio. Recheck if the
+scenes, native route, input, timestep, noise, sites or readout change.
+
 ### [Scene Lab single-frame finite VAE grips, 2026-12-22]
 
 [Paired support intervention and direction controls](docs/scene_pivot_intervention.md).

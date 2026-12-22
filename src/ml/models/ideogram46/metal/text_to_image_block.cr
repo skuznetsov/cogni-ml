@@ -1,3 +1,6 @@
+{% if flag?(:scene_pivot_trace) %}
+  require "../../../../../scripts/scene_pivot_tap"
+{% end %}
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   require "./attention_preprocess"
   require "./block_ops"
@@ -145,8 +148,14 @@
 
       def encode(encoder : ML::Metal::ComputeEncoder, input : ML::MetalBuffer,
                  adaln : ML::MetalBuffer, positions : ML::MetalBuffer,
-                 output : ML::MetalBuffer, work : Workspace, *, tiled_attention : Bool = false) : Nil
+                 output : ML::MetalBuffer, work : Workspace, *, tiled_attention : Bool = false,
+                 scene_layer : Int32 = -1) : Nil
         tokens = work.tokens
+        {% if flag?(:scene_pivot_trace) %}
+          if ScenePivotTap.active && scene_layer == 0
+            ScenePivotTap.active.not_nil!.capture(encoder, input, tokens - 1024, 0, HIDDEN)
+          end
+        {% end %}
         long_projections = work.long_projections? && !tiled_attention
         qkv, out, w1, w2, w3 = @quantized
         mod_bias, norm_q, norm_k, attn_norm1, attn_norm2, ffn_norm1, ffn_norm2 = @dense
@@ -179,9 +188,18 @@
         BlockOps.round_activation(encoder, scratch, tokens * HIDDEN)
         attention_output = View.new(work.q)
         out.encode(encoder, scratch, attention_output, tokens, long_projections: long_projections)
+        {% if flag?(:scene_pivot_trace) %}
+          if tap = ScenePivotTap.active
+            tap.branch(encoder, work.q, tokens - 1024, scene_layer, "attn", HIDDEN)
+            tap.capture(encoder, work.q, tokens - 1024, 1 + 4 * scene_layer, HIDDEN)
+          end
+        {% end %}
         BlockOps.normalize_residual(encoder, attention_output, View.new(attn_norm2), modulation(work, 1),
           View.new(input), residual, tokens, HIDDEN)
 
+        {% if flag?(:scene_pivot_trace) %}
+          ScenePivotTap.active.try(&.capture(encoder, work.residual, tokens - 1024, 2 + 4 * scene_layer, HIDDEN))
+        {% end %}
         BlockOps.normalize_scale(encoder, residual, View.new(ffn_norm1), modulation(work, 2), scratch, tokens, HIDDEN)
         activated = View.new(work.activated)
         unless work.fused_gate_up? && w1.encode_fused_gate_up(encoder, w3, scratch, activated, tokens,
@@ -192,8 +210,17 @@
           BlockOps.swiglu(encoder, gate, up, activated, tokens * MLP_DIM)
         end
         w2.encode(encoder, activated, scratch, tokens, long_projections: long_projections)
+        {% if flag?(:scene_pivot_trace) %}
+          if tap = ScenePivotTap.active
+            tap.branch(encoder, work.temporary, tokens - 1024, scene_layer, "ffn", HIDDEN)
+            tap.capture(encoder, work.temporary, tokens - 1024, 3 + 4 * scene_layer, HIDDEN)
+          end
+        {% end %}
         BlockOps.normalize_residual(encoder, scratch, View.new(ffn_norm2), modulation(work, 3), residual,
           View.new(output), tokens, HIDDEN)
+        {% if flag?(:scene_pivot_trace) %}
+          ScenePivotTap.active.try(&.capture(encoder, output, tokens - 1024, 4 + 4 * scene_layer, HIDDEN))
+        {% end %}
       end
 
       def release : Nil
