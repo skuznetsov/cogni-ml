@@ -1,0 +1,226 @@
+require "./harmonic_window"
+
+module ML::Physics
+  # Standalone nonperiodic Coulomb evaluator (nm, e, kJ/mol). Theta zero
+  # enumerates all sources; positive theta uses a signed quadrupole tree.
+  # Exception endpoints are always opened, never approximated or subtracted.
+  class TreeCoulomb
+    record Result, forces : Array(Float32), energy : Float64, gpu_seconds : Float64?,
+      direct_interactions : Int64, accepted_cells : Int64, represented_interactions : Int64,
+      command_buffers : Int32
+
+    private SOURCE = {{ read_file("#{__DIR__}/../metal/kernels/physics/tree_coulomb.metal") }}
+    private SCANS  = {{ read_file("#{__DIR__}/../metal/kernels/physics/spatial_index.metal") }}
+    # Bound each dispatch on display GPUs. A batch changes only the target
+    # range; every source stays visible, including across command boundaries.
+    private TARGET_BATCH = 8192
+    @lock = Mutex.new
+    @buffers = {} of Symbol => MetalBuffer
+    @closed = false
+    @n : Int32
+    {% unless flag?(:cpu_only) %}
+      private alias Access = Metal::BufferAccess
+      @graphs = [] of Metal::ComputeGraph
+    {% end %}
+
+    def initialize(charges : Array(Float32), *, @theta : Float64 = 0.35, @depth : Int32 = 5,
+                   exceptions : Array(HarmonicWindow::PairException) = [] of HarmonicWindow::PairException)
+      @n = charges.size
+      unless 0 < @n <= Int32::MAX // 4 && charges.all?(&.finite?) &&
+             0 <= @theta <= 0.5 && 2 <= @depth <= 6 && exceptions.size <= Int32::MAX // 4
+        raise ArgumentError.new("invalid Coulomb topology, charges or tree parameters")
+      end
+      offsets = Array.new(@n + 1, 0)
+      seen = Set(Tuple(Int32, Int32)).new
+      exceptions.each do |ex|
+        a, b = Math.min(ex.a, ex.b), Math.max(ex.a, ex.b)
+        unless 0 <= a < b < @n && ex.charge_product.to_f32.finite? &&
+               (ex.charge_product.zero? || !ex.charge_product.to_f32.zero?) && seen.add?({a, b})
+          raise ArgumentError.new("invalid or duplicate Coulomb exception")
+        end
+        offsets[a + 1] += 1
+        offsets[b + 1] += 1
+      end
+      {% if flag?(:cpu_only) %}
+        raise "Metal disabled (cpu_only)"
+      {% else %}
+        raise "Metal unavailable" unless Metal::Device.init!
+        begin
+          @n.times { |i| offsets[i + 1] += offsets[i] }
+          reserve(:offsets, @n + 1).write_bytes(offsets.to_unsafe.as(UInt8*), 4_i64 * offsets.size)
+          partners = reserve(:exceptions, Math.max(2, exceptions.size*4)).contents.as(UInt32*)
+          exceptions.each do |ex|
+            2.times do |orientation|
+              i, j = orientation.zero? ? {ex.a, ex.b} : {ex.b, ex.a}
+              at = 2 * offsets[i]
+              partners[at] = j.to_u32
+              partners[at + 1] = ex.charge_product.to_f32.unsafe_as(UInt32)
+              offsets[i] += 1
+            end
+          end
+          reserve(:x, 3*@n)
+          reserve(:q, @n).write(charges)
+          reserve(:out, 4*@n)
+          reserve(:counts, 4*@n)
+          0.step(to: @n - 1, by: TARGET_BATCH) do |base|
+            graph = Metal::ComputeGraph.new
+            build_tree(graph) if base == 0 && !@theta.zero?
+            add_evaluation(graph, base, Math.min(TARGET_BATCH, @n - base))
+            graph.compile!
+            @graphs << graph
+          end
+        rescue ex
+          close
+          raise ex
+        end
+      {% end %}
+    end
+
+    def close : Nil
+      @lock.synchronize do
+        @closed = true
+        @buffers.each_value(&.release)
+        @buffers.clear
+      end
+    end
+
+    def evaluate(xyz : Array(Float32), *, profile_gpu : Bool = false) : Result
+      {% if flag?(:cpu_only) %}
+        raise "Metal disabled (cpu_only)"
+      {% else %}
+        @lock.synchronize do
+          raise "Coulomb evaluator closed" if @closed
+          raise ArgumentError.new("expected packed xyz per charge") unless xyz.size == 3*@n
+          lo = StaticArray(Float32, 3).new(Float32::INFINITY)
+          hi = StaticArray(Float32, 3).new(-Float32::INFINITY)
+          xyz.each_with_index do |v, k|
+            raise ArgumentError.new("invalid Coulomb coordinates") unless v.abs <= 1e6_f32
+            axis = k % 3
+            lo[axis] = Math.min(lo[axis], v)
+            hi[axis] = Math.max(hi[axis], v)
+          end
+          unless @theta.zero?
+            width = 3.times.max_of { |i| hi[i] - lo[i] }
+            @buffers[:box].write([lo[0], lo[1], lo[2], Math.max(width * 1.00001_f32, 1e-6_f32)])
+          end
+          @buffers[:x].write(xyz)
+          gpu_seconds = 0.0
+          @graphs.each do |graph|
+            cmd = Metal::CommandBuffer.new
+            begin
+              graph.encode(cmd)
+              if profile_gpu
+                gpu_seconds += cmd.commit_and_wait_gpu_elapsed_seconds
+              else
+                cmd.commit_and_wait
+              end
+            ensure
+              cmd.discard unless cmd.committed?
+            end
+          end
+          read_result(profile_gpu ? gpu_seconds : nil)
+        end
+      {% end %}
+    end
+
+    {% unless flag?(:cpu_only) %}
+      private def read_result(gpu_seconds)
+        counts = @buffers[:counts].contents.as(UInt32*)
+        output = @buffers[:out].contents.as(Float32*)
+        pairs = cells = represented = 0_i64
+        energy = 0.0
+        forces = Array(Float32).new(@n*3)
+        @n.times do |i|
+          k = i*4
+          if counts[k + 3] != 0
+            raise HarmonicWindow::SingularPair.new("coincident Coulomb endpoints")
+          end
+          unless counts[k + 2] == @n - 1 && counts[k].to_i64 + counts[k + 1] <= @n - 1
+            raise "incomplete Coulomb traversal"
+          end
+          pairs += counts[k]
+          cells += counts[k + 1]
+          represented += counts[k + 2]
+          4.times { |j| raise "nonfinite Coulomb result" unless output[k + j].finite? }
+          forces << output[k] << output[k + 1] << output[k + 2]
+          energy += output[k + 3].to_f64
+        end
+        Result.new(forces, energy*0.5, gpu_seconds, pairs, cells, represented, @graphs.size)
+      end
+
+      private def reserve(key, words, mode = StorageMode::Shared)
+        @buffers[key] = MetalBuffer.new(4_i64 * words, mode)
+      end
+
+      private def pipeline(name)
+        Metal::PipelineCache.get_or_compile("tc_#{name}", SOURCE)
+      end
+
+      private def spatial(name)
+        Metal::PipelineCache.get_or_compile("spatial_#{name}", SCANS)
+      end
+
+      private def build_tree(graph)
+        leaves = 1 << (3*@depth)
+        reserve(:box, 4)
+        # Reuse SpatialIndex's block scan, always rebuilding (status[0] = 1).
+        status = reserve(:status, 4).contents.as(UInt32*)
+        4.times { |i| status[i] = i.zero? ? 1_u32 : 0_u32 }
+        reserve(:bins, leaves, StorageMode::Private)
+        reserve(:blocks, leaves // 64, StorageMode::Private)
+        [:keys, :ids, :ranks].each { |key| reserve(key, @n, StorageMode::Private) }
+        reserve(:nodes, 16 * (leaves + (leaves - 1)//7), StorageMode::Private)
+        b = @buffers
+        graph.add_op(spatial("clear")) do |op|
+          op.buffer(b[:bins], 0, Access::Write).buffer(b[:status], 1, Access::ReadWrite)
+          op.dispatch_1d(leaves)
+        end
+        graph.add_op(pipeline("histogram")) do |op|
+          op.buffer(b[:x], 0).buffer(b[:box], 1).buffer(b[:bins], 2, Access::ReadWrite)
+          op.buffer(b[:keys], 3, Access::Write).value(@depth.to_u32, 4)
+          op.dispatch_1d(@n)
+        end
+        graph.add_op(spatial("scan")) do |op|
+          op.buffer(b[:bins], 0, Access::ReadWrite).buffer(b[:blocks], 1, Access::Write).buffer(b[:status], 2)
+          op.dispatch_1d(leaves // 64)
+        end
+        graph.add_op(spatial("scan_blocks")) do |op|
+          op.buffer(b[:blocks], 0, Access::ReadWrite).buffer(b[:status], 1)
+          op.value((leaves // 64).to_u32, 2)
+          op.dispatch_1d(1)
+        end
+        graph.add_op(pipeline("scatter")) do |op|
+          op.buffer(b[:keys], 0).buffer(b[:bins], 1, Access::ReadWrite).buffer(b[:blocks], 2)
+          op.buffer(b[:ids], 3, Access::Write).buffer(b[:ranks], 4, Access::Write)
+          op.dispatch_1d(@n)
+        end
+        @depth.downto(0) do |level|
+          graph.add_op(pipeline("moments")) do |op|
+            op.buffer(b[:x], 0).buffer(b[:q], 1).buffer(b[:box], 2)
+            op.buffer(b[:bins], 3).buffer(b[:blocks], 4).buffer(b[:ids], 5)
+            op.buffer(b[:nodes], 6, Access::ReadWrite).value(level.to_u32, 7).value(@depth.to_u32, 8)
+            op.dispatch_1d(1 << (3*level))
+          end
+        end
+      end
+
+      private def add_evaluation(graph, base, count)
+        b = @buffers
+        kernel = pipeline(@theta.zero? ? "direct" : "walk")
+        graph.add_op(kernel) do |op|
+          op.buffer(b[:x], 0).buffer(b[:q], 1).buffer(b[:offsets], 2).buffer(b[:exceptions], 3)
+          op.buffer(b[:out], 4, Access::Write).buffer(b[:counts], 5, Access::Write)
+          if @theta.zero?
+            op.value(@n.to_u32, 6).value(base.to_u32, 7)
+            op.dispatch_threadgroups({count, 1, 1}, {kernel.thread_execution_width, 1, 1})
+          else
+            op.buffer(b[:ids], 6).buffer(b[:ranks], 7).buffer(b[:nodes], 8)
+            op.value((((1 << (3*@depth)) - 1)//7).to_u32, 9).value((@theta*@theta).to_f32, 10)
+            op.value(base.to_u32, 11)
+            op.dispatch_1d(count)
+          end
+        end
+      end
+    {% end %}
+  end
+end
