@@ -133,6 +133,12 @@ def stop_exit(track, edges):
             settled = start
     return dict(
         settled_from_frame=settled,
+        # At 24 fps a drifting object can still stay within the final band.
+        last_half_second_px_s=(
+            float((relative[-1] - relative[-13]) * 2)
+            if len(relative) >= 13 and np.isfinite(relative[-13:]).all()
+            else None
+        ),
         last_valid_frame=(
             int(np.flatnonzero(np.isfinite(x))[-1]) if np.isfinite(x).any() else None
         ),
@@ -173,12 +179,12 @@ def neutral_symbol(frame, matrix, saturation):
     )
 
 
-def fade_diagnostic(frames, operations):
+def fade_diagnostic(frames, operations, edit="repeat3"):
     """Compare symbol centers only, independently of the main endpoint test."""
     results = {}
     for threshold in (35, 40, 45):
         tracks, summaries = {}, {}
-        for op in ("donor", "repeat3"):
+        for op in ("donor", edit):
             rows = operations[op]["silhouette"]["frames"]
             track = [
                 neutral_symbol(frame, row["table_matrix"], threshold)
@@ -192,7 +198,7 @@ def fade_diagnostic(frames, operations):
             )
         results[threshold] = dict(
             operations=summaries,
-            motion=base.motion_compare(tracks["repeat3"], tracks["donor"]),
+            motion=base.motion_compare(tracks[edit], tracks["donor"]),
         )
     return results
 

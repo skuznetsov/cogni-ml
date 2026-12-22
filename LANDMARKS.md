@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab HyNomas block 39 second-swap timing, 2026-12-21]
+
+[Timing comparison and latent interaction](docs/hy_box_i2v_timing.md#decoded-results).
+Six new clips and 12 controls. On matched frames 1+2 beat 1+3 in
+horizontal path RMSE on all three seeds. Only 1+2 on 35161 passed
+the joint screen. It also kept one red plus on 9017 and 52489 for
+120/120 frames each, but arrived 11 frames early on 9017 and fell
+14.27 px short on 52489. With 1+3 the latter split for 64 frames.
+The third swap's effect on final latents depended strongly on step 2.
+Test fractional third swaps after 1+2. Refresh for changed fixtures,
+weights, captions, basis, schedule, decoder or measurements.
+
 ### [Scene Lab HyNomas block 39 donor, caption and timing, 2026-12-21]
 
 [Paired motion and appearance trials](docs/hy_box_i2v_trials.md#decoded-results).

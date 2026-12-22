@@ -27,8 +27,8 @@ def test_caption_schedule_and_truncation_guards():
         trials.model.run(None, [], prefix_steps=3)
 
 
-def fixture(monkeypatch, tmp_path):
-    probe = trials.Trials(tmp_path, tmp_path, tmp_path)
+def fixture(monkeypatch, tmp_path, cls=trials.Trials):
+    probe = cls(tmp_path, tmp_path, tmp_path)
     probe.dest = tmp_path
     img = torch.tensor([[[1, 2], [3, 4]]], dtype=torch.bfloat16)
     monkeypatch.setattr(trials, "SHAPE", tuple(img.shape))
@@ -94,3 +94,38 @@ def test_bad_first_latent_and_prefix_are_rejected(monkeypatch, tmp_path):
     donor.steps = [{"sha256": "s1"}, {"sha256": "s2"}]
     with pytest.raises(ValueError, match="Blue replay"):
         donor.end(None, "s1")
+
+
+@pytest.mark.parametrize("op,steps", [("step12", (1, 2)), ("step13", (1, 3))])
+def test_timing_reuses_euler_prefix_and_matching_donor(
+    monkeypatch, tmp_path, op, steps
+):
+    probe, original = fixture(monkeypatch, tmp_path, trials.Timing)
+    probe.second = {"step12": "three", "step13": "single"}
+    edited = original.float()
+    edited[..., 0] += 2
+    probe.second_swap = trials.model.tensor_hash(edited.bfloat16())
+    for step in range(1, 9):
+        probe.begin(op, step, None, 0)
+        result = probe.after(39, original, None, None, None, None)
+        expected = original.clone()
+        if step in steps:
+            expected[..., 0] += step
+        assert torch.equal(result, expected)
+        if step <= 2:
+            with pytest.raises(ValueError, match="prefix"):
+                probe.end(None, "wrong")
+        probe.end(None, "swapped" if step == 1 else probe.second[op])
+    record = trials.read(tmp_path / f"{op}.json")
+    assert tuple(map(int, record["injections"])) == steps
+
+
+def test_second_swap_must_match_even_if_the_euler_digest_matches(monkeypatch, tmp_path):
+    probe, original = fixture(monkeypatch, tmp_path, trials.Timing)
+    probe.second = {"step12": "three"}
+    probe.second_swap = "wrong"
+    for step in (1, 2):
+        probe.begin("step12", step, None, 0)
+        probe.after(39, original, None, None, None, None)
+    with pytest.raises(ValueError, match="Second injection"):
+        probe.end(None, "three")

@@ -102,6 +102,8 @@ def blue_states(prefix, blue, expected):
 
 
 class Trials:
+    injections = INJECTIONS
+
     def __init__(self, root, previous, out):
         self.root, self.previous, self.out = root, previous, out
 
@@ -143,7 +145,7 @@ class Trials:
             words = img.cpu().contiguous().view(torch.int16).numpy()
             if model.digest(words.tobytes()) != self.red[key]:
                 raise ValueError("Unmatched first-step input")
-        if self.step not in INJECTIONS[self.name]:
+        if self.step not in self.injections[self.name]:
             return img
         same = self.name == "same_red"
         donor = self.oracle if same else self.blue[self.step]
@@ -176,7 +178,7 @@ class Trials:
             if expected and digest != self.control[expected]:
                 raise ValueError("First Euler latent differs from the paired control")
         if self.step == 8:
-            if tuple(self.edits) != INJECTIONS[self.name]:
+            if tuple(self.edits) != self.injections[self.name]:
                 raise ValueError("Wrong injection schedule")
             write(
                 self.dest / f"{self.name}.json",
@@ -184,7 +186,50 @@ class Trials:
             )
 
 
-def run(root, previous, out, seeds):
+class Timing(Trials):
+    """Keep the first swap and the entire text schedule fixed. Vary only the second swap."""
+
+    injections = {"step12": (1, 2), "step13": (1, 3)}
+
+    def start(self, seed, dest, receipt):
+        commands = super().start(seed, dest, receipt)["repeat3"]
+        old = self.previous / "replacement" / dest.name
+        one = matched(old, receipt)["replace"]
+        previous = self.out / "trials" / dest.name
+        three = matched(previous, receipt)["repeat3"]
+        record = read(previous / "repeat3.json")
+        edits = record["injections"]
+        if (
+            record["basis"] != self.control["basis"]
+            or tuple(three["commands"]) != commands
+            or set(edits) != {"1", "2", "3"}
+            or any(e["donor"] != "donor" for e in edits.values())
+            or edits["1"]["injected_sha256"] != self.control["injected_sha256"]
+            or three["steps"][0]["sha256"] != self.control["first_step"]
+        ):
+            raise ValueError("Wrong three-swap control")
+        self.second_swap = edits["2"]["injected_sha256"]
+        self.second = {
+            "step12": three["steps"][1]["sha256"],
+            "step13": one["steps"][1]["sha256"],
+        }
+        return dict.fromkeys(self.injections, commands)
+
+    def end(self, velocity, digest):
+        super().end(velocity, digest)
+        if self.step == 1 and digest != self.control["first_step"]:
+            raise ValueError("First Euler prefix mismatch")
+        if self.step == 2:
+            if digest != self.second[self.name]:
+                raise ValueError("Second Euler prefix mismatch")
+            if (
+                self.name == "step12"
+                and self.edits[2]["injected_sha256"] != self.second_swap
+            ):
+                raise ValueError("Second injection differs from the three-swap control")
+
+
+def run(root, previous, out, seeds, *, timing_reference=None):
     for key in ("reference", "left", "right", "head"):
         path = f"{key}.text.npy"
         if (root / "red" / path).read_bytes() != (root / "blue" / path).read_bytes():
@@ -193,15 +238,24 @@ def run(root, previous, out, seeds):
         (out / color).symlink_to(root / color, target_is_directory=True)
     results = out / "trials"
     results.mkdir()
-    model.run(root / "red", seeds, output=results, probe=Trials(root, previous, out))
+    probe = (
+        Trials(root, previous, out)
+        if timing_reference is None
+        else Timing(root, previous, timing_reference)
+    )
+    model.run(root / "red", seeds, output=results, probe=probe)
     for seed in seeds:
         case = out / f"seed{seed}"
         case.mkdir()
         for op in ("recipient", "donor", "replace"):
             source = previous if op == "replace" else root
             (case / op).symlink_to(source / case.name / op, target_is_directory=True)
+        if timing_reference is not None:
+            (case / "repeat3").symlink_to(
+                timing_reference / case.name / "repeat3", target_is_directory=True
+            )
         transfer.publish_run(
-            results / case.name, case, seed, "red", injections=INJECTIONS
+            results / case.name, case, seed, "red", injections=probe.injections
         )
 
 
@@ -210,11 +264,18 @@ if __name__ == "__main__":
     parser.add_argument("baseline", type=Path)
     parser.add_argument("previous", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--phase", choices=("capture", "trials"), required=True)
+    parser.add_argument(
+        "--phase", choices=("capture", "trials", "timing"), required=True
+    )
+    parser.add_argument(
+        "--timing-reference", type=Path, help="Prior donor prefix and three-swap run"
+    )
     parser.add_argument(
         "--seeds", type=int, choices=model.SEEDS, nargs="+", default=model.SEEDS
     )
     args = parser.parse_args()
+    if (args.phase == "timing") != (args.timing_reference is not None):
+        parser.error("Provide --timing-reference exactly for the timing phase")
     if len(args.seeds) != len(set(args.seeds)):
         parser.error("Expected distinct seeds")
     args.output.mkdir(parents=True, exist_ok=True)
@@ -223,4 +284,11 @@ if __name__ == "__main__":
     if args.phase == "capture":
         capture(root, out, args.seeds)
     else:
-        run(root, args.previous.resolve(strict=True), out, args.seeds)
+        prior = args.timing_reference
+        run(
+            root,
+            args.previous.resolve(strict=True),
+            out,
+            args.seeds,
+            timing_reference=prior.resolve(strict=True) if prior else None,
+        )
