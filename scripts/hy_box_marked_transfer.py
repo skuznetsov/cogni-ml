@@ -303,7 +303,7 @@ def publish(root, seed):
         publish_run(path, dest, seed, color)
 
 
-def publish_run(path, dest, seed, color, *, injections=None):
+def publish_run(path, dest, seed, color, *, injections=None, third_strengths=None):
     run = read(path / "run.json")
     if run["seed"] != seed:
         raise ValueError("Unexpected seed")
@@ -326,6 +326,8 @@ def publish_run(path, dest, seed, color, *, injections=None):
             commands = model.caption_schedule(arm["commands"], len(arm["steps"]))
             command = commands[0]
             metadata.update(commands=commands, injections=injections[op])
+        if third_strengths is not None:
+            metadata["third_strength"] = third_strengths[op]
         write(
             case / "case.json",
             dict(

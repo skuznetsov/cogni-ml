@@ -103,6 +103,7 @@ def blue_states(prefix, blue, expected):
 
 class Trials:
     injections = INJECTIONS
+    third_strengths = None
 
     def __init__(self, root, previous, out):
         self.root, self.previous, self.out = root, previous, out
@@ -150,12 +151,30 @@ class Trials:
         same = self.name == "same_red"
         donor = self.oracle if same else self.blue[self.step]
         live = img.float().cpu().numpy()
-        edited = torch.from_numpy(replace(live, donor, self.basis)).bfloat16()
+        metadata = {}
+        strength = 1.0
+        if self.third_strengths is not None:
+            if self.step == 3:
+                strength = self.third_strengths[self.name]
+            metadata["strength"] = strength
+        if strength == 1.0:
+            edited = torch.from_numpy(replace(live, donor, self.basis)).bfloat16()
+            residual = (edited.float().numpy() - donor) @ self.basis
+        else:
+            delta = transfer.subspace(donor - live, self.basis)
+            full = torch.from_numpy(live + delta).bfloat16()
+            metadata["full_sha256"] = model.tensor_hash(full)
+            if metadata["full_sha256"] != self.third_swap:
+                raise ValueError("Third injection does not reproduce the full swap")
+            metadata["input_sha256"] = model.tensor_hash(img.cpu())
+            target = live + np.float32(strength) * delta
+            edited = torch.from_numpy(target).bfloat16()
+            residual = (edited.float().numpy() - live) @ self.basis
+            residual -= np.float32(strength) * ((donor - live) @ self.basis)
         digest = model.tensor_hash(edited)
         if not same and self.step == 1 and digest != self.control["injected_sha256"]:
             raise ValueError("First swap differs from the previous replacement")
-        residual = (edited.float().numpy() - donor) @ self.basis
-        norm = np.linalg.norm((donor - live) @ self.basis)
+        norm = np.linalg.norm((donor - live) @ self.basis) * strength
         error = float(np.linalg.norm(residual) / norm) if norm > 0 else float("inf")
         if not np.isfinite(error) or error > 0.05:
             raise ValueError("Donor coefficients were not transferred")
@@ -163,6 +182,7 @@ class Trials:
             donor="red_target" if same else "donor",
             injected_sha256=digest,
             relative_coordinate_error=error,
+            **metadata,
         )
         return edited.to(img.device)
 
@@ -209,6 +229,7 @@ class Timing(Trials):
         ):
             raise ValueError("Wrong three-swap control")
         self.second_swap = edits["2"]["injected_sha256"]
+        self.third_swap = edits["3"]["injected_sha256"]
         self.second = {
             "step12": three["steps"][1]["sha256"],
             "step13": one["steps"][1]["sha256"],
@@ -223,13 +244,44 @@ class Timing(Trials):
             if digest != self.second[self.name]:
                 raise ValueError("Second Euler prefix mismatch")
             if (
-                self.name == "step12"
+                2 in self.injections[self.name]
                 and self.edits[2]["injected_sha256"] != self.second_swap
             ):
                 raise ValueError("Second injection differs from the three-swap control")
 
 
-def run(root, previous, out, seeds, *, timing_reference=None):
+class Fraction(Timing):
+    """Vary only the third projected update between two replayed endpoints."""
+
+    third_strengths = {"frac25": 0.25, "frac50": 0.5, "frac75": 0.75}
+    injections = dict.fromkeys(third_strengths, (1, 2, 3))
+
+    def __init__(self, root, previous, out, timing=None):
+        super().__init__(root, previous, out)
+        self.timing = timing
+
+    def start(self, seed, dest, receipt):
+        plan = super().start(seed, dest, receipt)
+        path = self.timing / "trials" / dest.name
+        zero = matched(path, receipt)["step12"]
+        record = read(path / "step12.json")
+        edits = record["injections"]
+        if (
+            record["basis"] != self.control["basis"]
+            or tuple(zero["commands"]) != plan["frac25"]
+            or set(edits) != {"1", "2"}
+            or any(e["donor"] != "donor" for e in edits.values())
+            or edits["1"]["injected_sha256"] != self.control["injected_sha256"]
+            or edits["2"]["injected_sha256"] != self.second_swap
+            or zero["steps"][0]["sha256"] != self.control["first_step"]
+            or zero["steps"][1]["sha256"] != self.second["step12"]
+        ):
+            raise ValueError("Wrong two-swap control")
+        self.second = dict.fromkeys(plan, self.second["step12"])
+        return plan
+
+
+def run(root, previous, out, seeds, *, timing_reference=None, fraction_reference=None):
     for key in ("reference", "left", "right", "head"):
         path = f"{key}.text.npy"
         if (root / "red" / path).read_bytes() != (root / "blue" / path).read_bytes():
@@ -238,11 +290,12 @@ def run(root, previous, out, seeds, *, timing_reference=None):
         (out / color).symlink_to(root / color, target_is_directory=True)
     results = out / "trials"
     results.mkdir()
-    probe = (
-        Trials(root, previous, out)
-        if timing_reference is None
-        else Timing(root, previous, timing_reference)
-    )
+    if fraction_reference is not None:
+        probe = Fraction(root, previous, timing_reference, fraction_reference)
+    elif timing_reference is not None:
+        probe = Timing(root, previous, timing_reference)
+    else:
+        probe = Trials(root, previous, out)
     model.run(root / "red", seeds, output=results, probe=probe)
     for seed in seeds:
         case = out / f"seed{seed}"
@@ -254,8 +307,17 @@ def run(root, previous, out, seeds, *, timing_reference=None):
             (case / "repeat3").symlink_to(
                 timing_reference / case.name / "repeat3", target_is_directory=True
             )
+        if fraction_reference is not None:
+            (case / "step12").symlink_to(
+                fraction_reference / case.name / "step12", target_is_directory=True
+            )
         transfer.publish_run(
-            results / case.name, case, seed, "red", injections=probe.injections
+            results / case.name,
+            case,
+            seed,
+            "red",
+            injections=probe.injections,
+            third_strengths=probe.third_strengths,
         )
 
 
@@ -265,17 +327,24 @@ if __name__ == "__main__":
     parser.add_argument("previous", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument(
-        "--phase", choices=("capture", "trials", "timing"), required=True
+        "--phase", choices=("capture", "trials", "timing", "fraction"), required=True
     )
     parser.add_argument(
         "--timing-reference", type=Path, help="Prior donor prefix and three-swap run"
     )
     parser.add_argument(
+        "--fraction-reference",
+        type=Path,
+        help="Prior timing run with the two-swap control",
+    )
+    parser.add_argument(
         "--seeds", type=int, choices=model.SEEDS, nargs="+", default=model.SEEDS
     )
     args = parser.parse_args()
-    if (args.phase == "timing") != (args.timing_reference is not None):
-        parser.error("Provide --timing-reference exactly for the timing phase")
+    if (args.phase in ("timing", "fraction")) != (args.timing_reference is not None):
+        parser.error("Provide --timing-reference exactly for timing and fraction")
+    if (args.phase == "fraction") != (args.fraction_reference is not None):
+        parser.error("Provide --fraction-reference exactly for the fraction phase")
     if len(args.seeds) != len(set(args.seeds)):
         parser.error("Expected distinct seeds")
     args.output.mkdir(parents=True, exist_ok=True)
@@ -291,4 +360,9 @@ if __name__ == "__main__":
             out,
             args.seeds,
             timing_reference=prior.resolve(strict=True) if prior else None,
+            fraction_reference=(
+                args.fraction_reference.resolve(strict=True)
+                if args.fraction_reference
+                else None
+            ),
         )

@@ -129,3 +129,50 @@ def test_second_swap_must_match_even_if_the_euler_digest_matches(monkeypatch, tm
         probe.after(39, original, None, None, None, None)
     with pytest.raises(ValueError, match="Second injection"):
         probe.end(None, "three")
+
+
+@pytest.mark.parametrize(
+    "op,alpha", [("frac25", 0.25), ("frac50", 0.5), ("frac75", 0.75)]
+)
+def test_third_step_strength_and_replay(monkeypatch, tmp_path, op, alpha):
+    probe, original = fixture(monkeypatch, tmp_path, trials.Fraction)
+    probe.second = {op: "three"}
+    for step in range(1, 9):
+        live = original.clone()
+        live[..., 1] += step - 1
+        expected = live.clone()
+        if step <= 3:
+            expected[..., 0] += step
+        if step == 2:
+            probe.second_swap = trials.model.tensor_hash(expected)
+        if step == 3:
+            probe.third_swap = trials.model.tensor_hash(expected)
+            expected[..., 0] = live[..., 0] + step * alpha
+        probe.begin(op, step, None, 0)
+        result = probe.after(39, live, None, None, None, None)
+        assert torch.equal(result, expected)
+        probe.end(None, "swapped" if step == 1 else "three")
+    edits = trials.read(tmp_path / f"{op}.json")["injections"]
+    assert [e["strength"] for e in edits.values()] == [1, 1, alpha]
+    assert edits["3"]["full_sha256"] == probe.third_swap
+    assert edits["3"]["relative_coordinate_error"] == 0
+    probe.begin(op, 3, None, 0)
+    with pytest.raises(ValueError, match="Third injection"):
+        probe.after(39, original, None, None, None, None)
+
+
+def test_fraction_scales_projection_before_bfloat_rounding(monkeypatch, tmp_path):
+    probe, live = fixture(monkeypatch, tmp_path, trials.Fraction)
+    probe.basis = np.array([[0.8], [0.6]], dtype=np.float32)
+    probe.blue[3] = live.float().numpy() + 1
+    probe.edits = {}
+    # Projecting (1, 1) onto (0.8, 0.6) gives (1.12, 0.84).
+    delta = torch.tensor([1.12, 0.84])
+    full = (live.float() + delta).bfloat16()
+    probe.third_swap = trials.model.tensor_hash(full)
+    probe.begin("frac25", 3, None, 0)
+    actual = probe.after(39, live, None, None, None, None)
+    expected = (live.float() + delta / 4).bfloat16()
+    twice_rounded = (live.float() + (full.float() - live.float()) / 4).bfloat16()
+    assert torch.equal(actual, expected)
+    assert not torch.equal(actual, twice_rounded)

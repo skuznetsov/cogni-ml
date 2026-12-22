@@ -6,6 +6,20 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab HyNomas block 39 fractional third swap, 2026-12-22]
+
+[Matched five-strength comparison](docs/hy_box_i2v_fraction.md#decoded-results).
+After full swaps on steps 1 and 2, 25/50/75% on step 3 preserved
+one red box and its visible plus on the three known seeds. At 75%,
+speed RMSE fell from 24.47 to 20.78 px/s on 9017 and from 11.05
+to 9.80 on 52489. The former still arrived 11 frames early, the
+latter ended 11.61 px short and was still moving. On 35161 the
+exit remained close but speed error increased. Keep 1+2 as baseline.
+Test whether 52489 reaches a 10 px endpoint error before the plus
+turns into a ring between 75 and 100%. Recheck timing and appearance
+on all seeds if fixtures, weights, text, basis, schedule, decoder
+or measurement rules change.
+
 ### [Scene Lab HyNomas block 39 second-swap timing, 2026-12-21]
 
 [Timing comparison and latent interaction](docs/hy_box_i2v_timing.md#decoded-results).

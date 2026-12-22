@@ -15,8 +15,14 @@ SEEDS = (52489, 35161, 9017)
 
 
 def check_pairing(seed, cases, decoder_inputs):
-    if set(cases) != set(OPS) or set(decoder_inputs) != set(OPS):
-        raise ValueError("Incomplete timing set")
+    schedules = {"repeat3": [1, 2, 3], "step12": [1, 2], "step13": [1, 3]}
+    check_schedules(seed, cases, decoder_inputs, schedules)
+
+
+def check_schedules(seed, cases, decoder_inputs, schedules):
+    ops = {"donor", "recipient", "replace", *schedules}
+    if set(cases) != ops or set(decoder_inputs) != ops:
+        raise ValueError("Incomplete schedule set")
     if len(set(decoder_inputs.values())) != 1:
         raise ValueError("Inconsistent decoder inputs")
     recipient, donor = cases["recipient"], cases["donor"]
@@ -28,7 +34,6 @@ def check_pairing(seed, cases, decoder_inputs):
         raise ValueError("Invalid donor pairing")
     if len({c["noise"] for c in cases.values()}) != 1:
         raise ValueError("Inconsistent noise")
-    schedules = {"repeat3": [1, 2, 3], "step12": [1, 2], "step13": [1, 3]}
     for op, case in cases.items():
         ref = donor if op == "donor" else recipient
         if (
@@ -97,13 +102,13 @@ def latent_interaction(samples):
     )
 
 
-def score_seed(root, seed, sources, records):
-    colors = {op: "blue" if op == "donor" else "red" for op in OPS}
+def measure_schedules(root, seed, sources, records, ops, edits, validate, fade_ops):
+    colors = {op: "blue" if op == "donor" else "red" for op in ops}
     cases, frames, measured, geometry, neutral, tracks = base.measure_cases(
-        root, seed, sources, records, colors, check_pairing
+        root, seed, sources, records, colors, validate
     )
     result = {}
-    for op in OPS:
+    for op in ops:
         pairs = base.appearance_pairs(
             sources["red"],
             frames["recipient"],
@@ -128,40 +133,43 @@ def score_seed(root, seed, sources, records):
             paired_frames=pairs["frames"],
             edge_observations=edges,
         )
-    # The old single-swap control splits on 52489. Do not let that truncate
-    # the direct timing comparison if both new clips retain one object.
-    comparisons = {
-        "step12_vs_step13": common_motion(tracks, ("step12", "step13")),
-        "all_edits": common_motion(tracks),
-    }
     report = dict(
         seed=seed,
         operations=result,
-        matched_motion=comparisons,
-        latent_interaction=latent_interaction(
-            {
-                op: np.load(
-                    root / f"seed{seed}" / op / "sample.npy", allow_pickle=False
-                )
-                for op in EDITS
-            }
-        ),
-        paint_area={op: base.paint_area(frames[op]) for op in OPS},
-        print_shapes={op: base.print_shapes(sources, frames[op]) for op in OPS},
+        paint_area={op: base.paint_area(frames[op]) for op in ops},
+        print_shapes={op: base.print_shapes(sources, frames[op]) for op in ops},
         paired_prints={
             op: base.paired_prints(
                 neutral["donor"]["frames"],
                 neutral["recipient"]["frames"],
                 neutral[op]["frames"],
             )
-            for op in EDITS
+            for op in edits
         },
     )
     if seed == 9017:
         report["fade_diagnostic"] = {
-            op: trials.fade_diagnostic(frames, result, op)
-            for op in ("step12", "step13")
+            op: trials.fade_diagnostic(frames, result, op) for op in fade_ops
         }
+    return report, tracks, frames
+
+
+def score_seed(root, seed, sources, records):
+    report, tracks, _ = measure_schedules(
+        root, seed, sources, records, OPS, EDITS, check_pairing, ("step12", "step13")
+    )
+    # The old single-swap control splits on 52489. Do not let that truncate
+    # the direct timing comparison if both new clips retain one object.
+    report["matched_motion"] = {
+        "step12_vs_step13": common_motion(tracks, ("step12", "step13")),
+        "all_edits": common_motion(tracks),
+    }
+    report["latent_interaction"] = latent_interaction(
+        {
+            op: np.load(root / f"seed{seed}" / op / "sample.npy", allow_pickle=False)
+            for op in EDITS
+        }
+    )
     return report
 
 
