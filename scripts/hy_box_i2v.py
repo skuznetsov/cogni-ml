@@ -138,8 +138,18 @@ def tensor_hash(t):
     return digest(t.float().cpu().numpy().tobytes())
 
 
+def caption_schedule(caption, steps):
+    if isinstance(caption, str):
+        caption = (caption,) * steps
+    if len(caption) != steps or any(c not in ("left", "right") for c in caption):
+        raise ValueError("Expected one direction per Euler step")
+    return tuple(caption)
+
+
 @torch.inference_mode()
-def run(root, seeds, *, output=None, probe=None):
+def run(root, seeds, *, output=None, probe=None, prefix_steps=None):
+    if prefix_steps is not None and (probe is None or not 1 <= prefix_steps < 8):
+        raise ValueError("A prefix is only for partial probe replays")
     ref, texts, first, changed = inputs(root)
     print(
         "valid T0/T1, action start, direction token",
@@ -239,15 +249,18 @@ def run(root, seeds, *, output=None, probe=None):
                 # Explore T1 with a read-only T0 cache before running the arms.
                 prepare(forward, captions, initial)
             for name, caption in (plan or {k: k for k in captions}).items():
-                txt = captions[caption]
+                commands = caption_schedule(caption, len(schedule) - 1)
                 x = initial.clone()
                 arm = dict(noise=tensor_hash(x), steps=[])
+                if not isinstance(caption, str):
+                    arm["commands"] = commands
                 if arm["noise"] != receipt["noise"]:
                     raise ValueError("Paired noise mismatch")
                 for step, (s, end) in enumerate(
                     zip(schedule[:-1], schedule[1:], strict=True), 1
                 ):
                     tic = time.monotonic()
+                    txt = captions[commands[step - 1]]
                     if probe is not None:
                         probe.begin(name, step, x, float(s))
                     velocity = forward(x, txt, s, False)
@@ -265,7 +278,14 @@ def run(root, seeds, *, output=None, probe=None):
                         round(time.monotonic() - t0, 2),
                         flush=True,
                     )
-                arm["sha256"] = film.write_array(dest / f"{name}.npy", x.reshape(SHAPE))
+                    if step == prefix_steps:
+                        break
+                if prefix_steps is None:
+                    arm["sha256"] = film.write_array(
+                        dest / f"{name}.npy", x.reshape(SHAPE)
+                    )
+                else:
+                    arm["prefix_steps"] = prefix_steps
                 receipt["arms"][name] = arm
         # Identical outputs are a legitimate negative result. Keep both arms.
         (dest / "run.json").write_text(json.dumps(receipt, indent=2) + "\n")

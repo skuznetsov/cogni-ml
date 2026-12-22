@@ -455,20 +455,30 @@ def check_pairing(seed, cases, decoder_inputs):
             raise ValueError(f"Seed {seed} has inconsistent {color} history or command")
 
 
-def score_seed(root, seed, sources, records, ops=OPS):
+def measure_cases(root, seed, sources, records, colors, validate):
+    """Use one measurement path, with a pairing check specific to the experiment."""
+    ops = tuple(colors)
     cases, frames, decoder_inputs = {}, {}, {}
     for op in ops:
         folder = root / f"seed{seed}" / op
-        cases[op], frames[op] = read_case(folder, COLORS[op], records)
+        cases[op], frames[op] = read_case(folder, colors[op], records)
         hashes = json.loads((folder / "decoded/hashes.json").read_text())["hashes"]
         decoder_inputs[op] = tuple(hashes[key] for key in ("noise", "cos", "sin"))
-    check_pairing(seed, cases, decoder_inputs)
+    validate(seed, cases, decoder_inputs)
     measured, geometry, neutral, tracks = {}, {}, {}, {}
     for op in ops:
         measured[op], geometry[op] = measure_with_leakage(
-            sources, frames[op], COLORS[op]
+            sources, frames[op], colors[op]
         )
-        neutral[op], tracks[op] = silhouette(sources, frames[op], COLORS[op])
+        neutral[op], tracks[op] = silhouette(sources, frames[op], colors[op])
+    return cases, frames, measured, geometry, neutral, tracks
+
+
+def score_seed(root, seed, sources, records, ops=OPS):
+    colors = {op: COLORS[op] for op in ops}
+    cases, frames, measured, geometry, neutral, tracks = measure_cases(
+        root, seed, sources, records, colors, check_pairing
+    )
     result = {}
     for op in ops:
         pairs = appearance_pairs(

@@ -6,6 +6,19 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab HyNomas block 39 donor, caption and timing, 2026-12-21]
+
+[Paired motion and appearance trials](docs/hy_box_i2v_trials.md#decoded-results).
+Fifteen new clips plus nine controls. On 52489 a same-photo swap
+still doubled the box for 63 frames. Aligning the caption removed
+the split but followed the red return path. Three blue swaps gave
+4.63 px path RMSE and a ring replacing the plus for 64 frames.
+On 35161 they matched the left exit closely but added a side badge.
+On 9017 the face faded and the print reached its final band 12–13
+frames early. None passed motion and appearance together. Compare
+steps 1+2 vs 1+3 next. Refresh for changed fixtures, weights, captions,
+projection, schedule, decoder or tracking.
+
 ### [Scene Lab HyNomas block 39 coefficient replacement, 2026-12-21]
 
 [Replace vs add on marked boxes](docs/hy_box_i2v_replacement.md#decoded-results).

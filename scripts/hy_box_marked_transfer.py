@@ -35,8 +35,8 @@ def write(path, data):
         f.write("\n")
 
 
-def read_state(folder, expected):
-    words = np.load(folder / "s1-b39.npy", allow_pickle=False)
+def read_state(folder, expected, step=1):
+    words = np.load(folder / f"s{step}-b{BLOCK}.npy", allow_pickle=False)
     if (
         words.dtype != np.int16
         or words.shape != SHAPE
@@ -303,7 +303,7 @@ def publish(root, seed):
         publish_run(path, dest, seed, color)
 
 
-def publish_run(path, dest, seed, color):
+def publish_run(path, dest, seed, color, *, injections=None):
     run = read(path / "run.json")
     if run["seed"] != seed:
         raise ValueError("Unexpected seed")
@@ -320,6 +320,12 @@ def publish_run(path, dest, seed, color):
         case = dest / op
         case.mkdir()
         (case / "sample.npy").hardlink_to(source)
+        metadata = {}
+        command = directions(seed)[color == "blue"]
+        if injections is not None:
+            commands = model.caption_schedule(arm["commands"], len(arm["steps"]))
+            command = commands[0]
+            metadata.update(commands=commands, injections=injections[op])
         write(
             case / "case.json",
             dict(
@@ -330,7 +336,8 @@ def publish_run(path, dest, seed, color):
                 history=run["history"],
                 noise=run["noise"],
                 sha256=arm["sha256"],
-                command=directions(seed)[color == "blue"],
+                command=command,
+                **metadata,
             ),
         )
 
