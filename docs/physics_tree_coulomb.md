@@ -207,6 +207,69 @@ partition and one hit, not a momentum-drift study or a complete MD step.
 The force approximation may change discontinuously on rebuild. Measure
 again for different motion, skin, geometry, charge topology or hardware.
 
+## Resident dynamics: comparison contract
+
+Opt in on a reciprocal solver with a positive skin. Use velocity Verlet
+(half kick, drift, new force, half kick), Float32 nm, ps and Da, no
+thermostat. A window starts with a fresh build, encodes all force batches
+and integration into one Metal command buffer, and publishes the initial
+and subsequent states only after the final wait. Recompute bounds, motion,
+moments and validity on device. Reject the entire window on any failed
+frame; never carry a window's cache into the next request. No other force
+terms, softening, or changes to the stepwise API.
+
+Before timing, check command and host access boundaries, intermediate
+singularities, exceptions, per-frame forces against Float64 and a skin
+crossing. On the same synthetic 7ST6 input as above, use 12 Da per site,
+PCG64 seed 20261207 component velocities uniform in [-0.3,0.3] nm/ps,
+skin 0.005 nm, depth 5, theta 0.35, three steps of 0.0001 ps (four force
+evaluations). Warm both modes, alternate six timed pairs against stepwise
+host Verlet using the same GPU tree, include initial builds and state
+publication. Compare the last pair frame by frame against direct GPU
+forces at the actual positions, measure endpoint state error, net force,
+momentum drift and two-group action/reaction on the first hit. A shorter
+wait count alone is not a speedup. This is not an all-term simulation.
+
+### Resident results on Apple M2 Max
+
+`TreeCoulomb#run_resident(x, v, masses, steps, dt_ps, profile_gpu: true)`
+records the graphs on the host before submission. The device advances
+the state and keeps the trace; host copies and Float64 energy reductions
+occur only after completion. Trace storage is 40 bytes/site/frame
+(22.58 MiB here), capped at 256 MiB and 256 steps. These limits do not
+guarantee that a command will fit the device execution time limit.
+
+Two runs of the same release benchmark on 147,982 sites, six alternating
+pairs each. Times are medians in ms for the entire three-step window.
+GPU time sums command intervals, not isolated kernel time.
+
+| Run | Host wall / GPU | Resident wall / GPU | Median paired wall ratio | Resident faster |
+|---|---:|---:|---:|---:|
+| 1 | 978.59 / 945.18 | 895.57 / 892.16 | 1.101x | 4/6 |
+| 2 | 1159.40 / 1118.78 | 894.58 / 890.42 | 1.283x | 6/6 |
+
+Each window used one build and three hits (35,667 cell replays, no
+rewalks). Synchronous waits fell from 76 to one. The median of all 12
+paired ratios was 1.199x (range 0.883–1.548x). GPU utilization outside
+the benchmark was 95–99%; this does not establish idle-device throughput.
+
+Across the two final pairs, endpoint component RMS differences were at
+most 2.87e-9 nm and 8.24e-9 nm/ps. Relative force L2 differences between
+integrators never exceeded 1.58e-7. Against direct Float32 at each
+path's own coordinates, both modes stayed below 0.02171% in force L2
+and 0.00762% in net energy. For 32 evenly spaced final-frame targets
+against all sources in Float64, relative force L2 was below 1.93e-4
+for the tree and 1.15e-7 for direct.
+
+Resident net force divided by the sum of force norms stayed below
+3.61e-10; momentum drift divided by the initial sum of momentum norms
+was below 2.12e-10. First-hit two-group action/reaction residuals were
+3.13e-6 / 1.80e-6 (resident), 2.21e-6 / 9.73e-6 (host), and 2.71e-6
+(direct). The two group force vectors still differed from direct by
+about 0.81% in relative L2. This tests aggregate balance, not exact
+pairwise cancellation. The 0.3 fs synthetic window does not establish
+long-time stability or ribosome dynamics.
+
 ## Earlier directed benchmark on Apple M2 Max
 
 Seven focused tests passed on Metal. Across two frames of 210 mixed sites,
@@ -265,4 +328,12 @@ the same scratch wrapper with:
 ```sh
 crystal build scripts/bench_physics_tree_reuse.cr --release --no-debug --link-flags="$flags" -o "$TMPDIR/tree"
 python3 -B scripts/bench_physics_tree_reuse.py "$1" --binary "$TMPDIR/tree"
+```
+
+For the resident comparison use these lines instead:
+
+```sh
+crystal spec spec/physics_tree_dynamics_spec.cr --link-flags="$flags"
+crystal build scripts/bench_physics_tree_dynamics.cr --release --no-debug --link-flags="$flags" -o "$TMPDIR/tree"
+python3 -B scripts/bench_physics_tree_dynamics.py "$1" --binary "$TMPDIR/tree"
 ```

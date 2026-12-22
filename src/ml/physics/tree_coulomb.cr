@@ -1,4 +1,5 @@
 require "./harmonic_window"
+require "./tree_dynamics"
 
 module ML::Physics
   # Standalone nonperiodic Coulomb evaluator (nm, e, kJ/mol). Theta zero
