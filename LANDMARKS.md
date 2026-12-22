@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab HyNomas third-step gain, 2026-12-22]
+
+[Zero, unit and matched gains after two identical swaps](docs/hy_box_i2v_gain.md).
+With the live block-39 direction, removing the third edit left the
+16-frame early stop on 9017, 25-frame delay to 10 px on 35161 and
+extra side plus on 52489. Red and the front plus survived on 329/329
+tracked frames per gain. The earlier fixed direction kept the side
+clean on 52489 at similar norm. Keep gain changes experimental.
+Compare neither early swap, each alone and both with step 3 off.
+Recheck if the scene, commands, basis, weights, schedule, decoder or
+tracking changes.
+
 ### [Scene Lab HyNomas live red target, 2026-12-22]
 
 [Live block-39 query after two paired Euler updates](docs/hy_box_i2v_live.md).
