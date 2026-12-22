@@ -6,6 +6,20 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab HyNomas shifted block 39 inversion, 2026-12-22]
+
+[Contextual inversion, matched BF16 norm and decoded trajectories](docs/hy_box_i2v_context.md).
+At a start shifted by about 53 px, the two early Euler outputs and the
+third-step input matched across edits. The largest update norm gap was
+0.00072%. Velocity RMSE dropped only 0.18–0.72 px/s. On 9017 the
+right-caption donor went left and the edited box stopped 20 frames
+early. On 35161 the exit times masked a delayed start. On 52489 the
+front plus survived but a new side mark appeared only with context.
+The front-print score misses this failure. Keep the experiment out of
+default inference. Next compare against the measured red target at
+fixed x3 and test both directions at multiple starts. Recheck on changes
+to fixture, captions, basis, training, weights, schedule or decoder.
+
 ### [Scene Lab HyNomas block 39 appearance rejection, 2026-12-22]
 
 [Crossed photo and caption states, SVD, inverse probes and decoded edits](docs/hy_box_i2v_rejection.md).

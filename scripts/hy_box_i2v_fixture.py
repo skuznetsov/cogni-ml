@@ -1,4 +1,4 @@
-"""Render a single static, centered cube for paired I2V tests with Blender."""
+"""Render a single static cube for paired I2V tests with Blender."""
 
 import math
 from pathlib import Path
@@ -97,7 +97,7 @@ def emblem(cube, kind):
     ink.data.materials.append(material("White ink", (0.94, 0.94, 0.94)))
 
 
-def render(path, marked=None, symbol=None):
+def render(path, marked=None, symbol=None, offset_x=0.0):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     s = bpy.context.scene
     s.render.engine = "CYCLES"
@@ -117,7 +117,7 @@ def render(path, marked=None, symbol=None):
         if marked == "blue"
         else material("Vermilion", (0.64, 0.011, 0.005))
     )
-    cube = box((0, 0, 0.55), (1.1,) * 3, paint, 0.033)
+    cube = box((offset_x, 0, 0.55), (1.1,) * 3, paint, 0.033)
     cube.rotation_euler.z = math.radians(-10)
     if marked:
         emblem(cube, symbol or ("plus" if marked == "red" else "ring"))
@@ -141,10 +141,13 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--marked", choices=["red", "blue"])
     parser.add_argument("--symbol", choices=["plus", "ring"])
+    parser.add_argument("--offset-x", type=float, default=0.0, help="World-space X")
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1 :])
+    if not -1.5 <= args.offset_x <= 1.5:
+        parser.error("--offset-x must be finite and within [-1.5, 1.5]")
     if args.symbol and not args.marked:
         parser.error("--symbol requires --marked")
     target = args.output.resolve()
     if target.exists():
         raise FileExistsError(target)
-    render(target, args.marked, args.symbol)
+    render(target, args.marked, args.symbol, args.offset_x)
