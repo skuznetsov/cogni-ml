@@ -77,8 +77,8 @@ def prepare(root):
     (root / "cases.json").write_text(json.dumps(rows, indent=2) + "\n")
 
 
-def center_score(z, response, center, drag, scale):
-    h, w = z.shape[:2]
+def center_mask(shape, center, drag, scale):
+    h, w = shape[:2]
     y, x = np.indices((h, w))
     xy = np.stack(((x + 0.5) * 512 / w - 0.5, (y + 0.5) * 512 / h - 0.5), -1)
     u = drag / np.linalg.norm(drag)
@@ -87,6 +87,13 @@ def center_score(z, response, center, drag, scale):
     )
     if not mask.any():
         raise ValueError("No common center cells")
+    return mask
+
+
+def center_score(z, response, center, drag, scale):
+    h, w = z.shape[:2]
+    mask = center_mask(z.shape, center, drag, scale)
+    u = drag / np.linalg.norm(drag)
     gy, gx = np.gradient(z.astype(float), 512 / h, 512 / w, axis=(0, 1))
 
     def cosine(direction):

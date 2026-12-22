@@ -24,6 +24,15 @@ def requests(path):
     return rows
 
 
+def gesture_window(shape, point):
+    h, w = shape[:2]
+    p = np.asarray(point, float)
+    y, x = np.mgrid[:h, :w]
+    r = np.hypot((x + 0.5) * 512 / w - 0.5 - p[0], (y + 0.5) * 512 / h - 0.5 - p[1])
+    # Flat inner disk and smooth cutoff. The scorer must exclude the entire disk.
+    return 0.5 + 0.5 * np.cos(np.pi * np.clip((r - 20) / 20, 0, 1))
+
+
 def injection(source, point, drag):
     """Odd part of a small translation in 512px coordinates with compact support."""
     z = np.asarray(source, np.float32)
@@ -40,10 +49,7 @@ def injection(source, point, drag):
     ):
         raise ValueError("Expected finite HWC source and a nonzero xy gesture")
     h, w = z.shape[:2]
-    y, x = np.mgrid[:h, :w]
-    r = np.hypot((x + 0.5) * 512 / w - 0.5 - p[0], (y + 0.5) * 512 / h - 0.5 - p[1])
-    # Flat inner disk and smooth cutoff. The scorer must exclude the entire disk.
-    weight = 0.5 + 0.5 * np.cos(np.pi * np.clip((r - 20) / 20, 0, 1))
+    weight = gesture_window(z.shape, p)
     dx, dy = 12 * d / np.linalg.norm(d)
     gy, gx = np.gradient(z, 512 / h, 512 / w, axis=(0, 1))
     delta = (-weight[:, :, None] * (dx * gx + dy * gy)).astype(np.float32)

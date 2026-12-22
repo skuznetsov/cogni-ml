@@ -6,6 +6,19 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab single-frame finite VAE grips, 2026-12-22]
+
+[Paired support intervention and direction controls](docs/scene_pivot_intervention.md).
+On eight reused lever pairs, both native image denoisers scored 0/8
+correct reversals with the grid grip and a shared norm-matched VAE
+translation. Known rotations scored 8/8 for both template banks.
+With the symmetric ±4 px readout Qwen preferred near on every view,
+Ideogram far on every view. Ideogram's far preference weakened as the
+pin moved away in 8/8 pairs. Test a disconnected stand before inferring
+joint sensitivity. Recheck after any fixture, noise, model, encoder,
+intervention or readout change. Keep HyNomas steps 1 and 2 as a separate
+[open comparison](docs/hy_box_i2v_gain.md).
+
 ### [Scene Lab HyNomas third-step gain, 2026-12-22]
 
 [Zero, unit and matched gains after two identical swaps](docs/hy_box_i2v_gain.md).
