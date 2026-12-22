@@ -5,7 +5,7 @@ direct Coulomb term only (nm, e, kJ/mol). No softening, cutoff, screening,
 periodic images or changes to HarmonicWindow, Lennard-Jones or OBC2. A
 literal exception replaces the pair charge product, including zero.
 
-Rebuild a Morton octree per frame, using fixed geometric cell centers
+By default rebuild a Morton octree per frame, using fixed geometric cell centers
 and signed moments through second order. At theta = 0 run full GPU
 enumeration. At theta = 0.35, only approximate cells narrower than
 theta times center distance, opening any cell containing the target or
@@ -131,6 +131,82 @@ pairs excluded, imbalance fell from 1.24e-3 to 3.74e-8. On the two mixed
 lattice frames, mutual force error vs the Float64 pair polynomial was
 below 1.8e-7; vs exact Coulomb it was below 0.00336.
 
+## Moving-frame reuse: comparison contract
+
+Only the positive-theta mutual solver may opt into a
+positive displacement skin (nm). Freeze the build box, ranks, membership
+and near/far lists, not the moments, fields, forces or energy. Pad each
+cell width by twice the skin in the opening test. GPU displacement from
+the last successful build, not from the last frame, must force a rebuild
+at the skin; also rebuild on demand and after errors. A full cache must
+fall back to traversal, never truncate a list. No change to the pair law,
+exceptions, or the default evaluator.
+
+Before timing, test a moving hit across a leaf face, cumulative drift,
+forced refresh, singularity recovery, exceptions and reciprocal force.
+Compare on the same 12 synthetic 7ST6 frames (0.0008 nm maximum motion per
+frame, 0.005 nm skin, initial build and another at frame 7, zero-based).
+Alternate warmed evaluation order and include all rebuilds in the total.
+Report wall and GPU times, hit counts, force and energy errors vs fresh
+mutual and direct, and action/reaction on a hit. A zero-hit run, missing
+pairs, or stale moments disqualify reuse; do not infer MD speed or fidelity.
+
+### Reuse on Apple M2 Max
+
+Keep one solver per trajectory with `mutual: true, reuse_skin_nm: 0.005`.
+Call `evaluate(xyz)` in order; `force_rebuild: true` resets the reference
+on that call. The default skin is zero. Each frame still crosses the host
+API. Metal decides whether to rebuild inside the first graph, without
+an extra readback, using an inward-rounded squared displacement limit.
+On a hit the leaf membership can differ from a newly binned frame. Each
+offset component remains bounded by half the build width plus the skin.
+Both cells use this expanded bound; exceptions still open both directions.
+
+Private buffers retain Morton ranks, near ranges and far lists. Each far
+word selects up to 16 nodes with a block index and a bit mask. The first
+prototype stored contiguous runs; about 21% of populated target cells
+needed a fresh walk and GPU time did not improve. Masks eliminated far
+rewalks on this input. The cap is 512 words per target and 80 MiB for
+far words overall. On hits, `replayed_cells` and `rewalked_cells` count
+occupied target cells across levels 2 through depth, including cells with
+no far partners. Neither counter measures the separate near-range overflow.
+Both overflow paths are exercised by the Metal specs.
+
+Two warmed runs, identical 147,982 sites, signed synthetic charges (seed
+20261205) and synthetic per-site linear motion (seed 20261206), no
+exceptions. As above, depth 5 and theta 0.35. Compare the ordinary rebuild
+and reuse in alternating order, then force a rebuild with the same skin
+as a control, then evaluate every pair directly on the GPU for each frame.
+Each mode covered 21,898,524,342 directed interactions per frame. Reuse
+rebuilt on frames 0 and 7 only, replaying 11,889 then 11,884 occupied cell
+lists on the ten hits. Padding increases the initial direct count from
+1,211,986,422 to 1,279,233,810; it does not change the Coulomb law.
+
+| mode | wall total, ms (A / B) | GPU total, ms (A / B) | max force rel. L2 | max energy rel. | max net / sum of norms |
+|---|---:|---:|---:|---:|---:|
+| rebuild | 859.21 / 722.44 | 719.03 / 617.55 | 0.02346% | 0.03464% | 6.17e-10 |
+| padded rebuild | 880.05 / 745.99 | 750.52 / 645.73 | 0.02175% | 0.03439% | 5.83e-10 |
+| reuse | 693.80 / 598.79 | 583.78 / 500.21 | 0.02170% | 0.02189% | 6.62e-10 |
+| direct | untimed | untimed | reference | reference | 3.13e-10 |
+
+Errors are maxima across both runs vs the same-frame Float32 direct
+result. Summing all 12 calls including both builds gives 1.24x / 1.21x
+wall and 1.23x / 1.23x GPU vs ordinary rebuild. Relative to ordinary
+rebuild, reuse differed by at most 0.01064% in forces and 0.01836% in
+energy; vs padded rebuild, 0.00609% and 0.01668%. On rebuild frames the
+two padded modes agreed to 1.1e-7 relative force L2. Do not attribute
+the smaller worst-case error vs direct solely to caching.
+
+On frame 1 the same two-group charge-mask test gave relative action/reaction
+residuals of 2.40e-6 / 1.59e-6 (ordinary), 4.85e-6 / 3.62e-6 (padded),
+4.01e-6 / 1.95e-6 (reuse), and 3.93e-6 (direct). The isolated two-cell
+test gave 3.74e-8 with and without reuse. **Balance is not accuracy**:
+the relative L2 error of the two group vectors vs direct increased from
+about 0.723% to 0.798% with reuse (padded rebuild: 0.736%). This is one
+partition and one hit, not a momentum-drift study or a complete MD step.
+The force approximation may change discontinuously on rebuild. Measure
+again for different motion, skin, geometry, charge topology or hardware.
+
 ## Earlier directed benchmark on Apple M2 Max
 
 Seven focused tests passed on Metal. Across two frames of 210 mixed sites,
@@ -182,3 +258,11 @@ sh ../folding/scripts/with_folding_scratch.sh sh -ec '
 ```
 
 Omit `--mutual` for the original two-mode comparison.
+
+For the moving-frame comparison replace the two benchmark lines inside
+the same scratch wrapper with:
+
+```sh
+crystal build scripts/bench_physics_tree_reuse.cr --release --no-debug --link-flags="$flags" -o "$TMPDIR/tree"
+python3 -B scripts/bench_physics_tree_reuse.py "$1" --binary "$TMPDIR/tree"
+```

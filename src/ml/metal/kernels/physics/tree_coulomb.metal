@@ -24,12 +24,37 @@ inline uint tc_key(float3 x, float4 box, uint depth) {
     return h;
 }
 
+// A hit keeps the entire last build partition, including its extrema. Test
+// every displacement before any thread may replace the reference or box.
+kernel void tc_check_motion(device const packed_float3 *x [[buffer(0)]],
+                            device const packed_float3 *reference [[buffer(1)]],
+                            device atomic_uint *status [[buffer(2)]],
+                            constant float &skin2 [[buffer(3)]],
+                            uint i [[thread_position_in_grid]]) {
+    if (atomic_load_explicit(status, memory_order_relaxed)) return;
+    float3 d = float3(x[i]) - float3(reference[i]);
+    if (dot(d,d) >= skin2) atomic_store_explicit(status, 1u, memory_order_relaxed);
+}
+
+kernel void tc_save_build(constant float4 &candidate [[buffer(0)]],
+                          device float4 *box [[buffer(1)]],
+                          device const uint *status [[buffer(2)]],
+                          device const packed_float3 *x [[buffer(3)]],
+                          device packed_float3 *reference [[buffer(4)]],
+                          uint i [[thread_position_in_grid]]) {
+    if (!status[0]) return;
+    if (!i) box[0] = candidate;
+    reference[i] = x[i];
+}
+
 kernel void tc_histogram(device const packed_float3 *x [[buffer(0)]],
                          constant float4 &box [[buffer(1)]],
                          device atomic_uint *bins [[buffer(2)]],
                          device uint *keys [[buffer(3)]],
                          constant uint &depth [[buffer(4)]],
+                         device const uint *status [[buffer(5)]],
                          uint i [[thread_position_in_grid]]) {
+    if (!status[0]) return;
     uint key = tc_key(x[i], box, depth);
     keys[i] = key;
     atomic_fetch_add_explicit(bins + key, 1u, memory_order_relaxed);
@@ -40,7 +65,9 @@ kernel void tc_scatter(device const uint *keys [[buffer(0)]],
                        device const uint *blocks [[buffer(2)]],
                        device uint *ids [[buffer(3)]],
                        device uint *ranks [[buffer(4)]],
+                       device const uint *status [[buffer(5)]],
                        uint i [[thread_position_in_grid]]) {
+    if (!status[0]) return;
     uint h = keys[i];
     uint rank = blocks[h >> 6] + atomic_fetch_add_explicit(bins + h, 1u, memory_order_relaxed);
     ids[rank] = i;
@@ -60,6 +87,7 @@ kernel void tc_moments(device const packed_float3 *x [[buffer(0)]],
                        device TCNode *nodes [[buffer(6)]],
                        constant uint &level [[buffer(7)]],
                        constant uint &depth [[buffer(8)]],
+                       constant float &padding [[buffer(9)]],
                        uint h [[thread_position_in_grid]]) {
     uint node = ((1u << (3*level)) - 1u)/7u + h;
     uint3 p = 0;
@@ -102,7 +130,7 @@ kernel void tc_moments(device const packed_float3 *x [[buffer(0)]],
         }
     }
     nodes[node] = TCNode{float4(center,q), packed_float3(dip), lo, packed_float3(diag),
-                         hi, packed_float3(off), width*width};
+                         hi, packed_float3(off), (width+padding)*(width+padding)};
 }
 
 // xyz = electric field, w = potential, through second order in source offset.
@@ -338,6 +366,10 @@ inline float4 tc_local_field(TCLocal t, float3 a) {
                   t.field_phi.w - dot(a,t.field_phi.xyz + 0.5f*linear + (2.0f/3.0f)*h));
 }
 
+// Each word holds the absolute block number and a 16-bit occupancy
+// mask. Even the last node at depth 6 fits in 15 block bits. Holes
+// cost no extra words; replay set bits in the original Morton order.
+
 kernel void tc_cell_fields(device const TCNode *nodes [[buffer(0)]],
                            device const uint *ids [[buffer(1)]],
                            device const uint *ranks [[buffer(2)]],
@@ -349,6 +381,11 @@ kernel void tc_cell_fields(device const TCNode *nodes [[buffer(0)]],
                            constant uint &depth [[buffer(8)]],
                            constant float &theta2 [[buffer(9)]],
                            constant uint &capacity [[buffer(10)]],
+                           device uint *far_blocks [[buffer(11)]],
+                           device uint *far_counts [[buffer(12)]],
+                           device atomic_uint *status [[buffer(13)]],
+                           constant uint &far_capacity [[buffer(14)]],
+                           constant uint &level_offset [[buffer(15)]],
                            uint key [[thread_position_in_grid]]) {
     uint a = tc_first(level)+key;
     if (nodes[a].lo == nodes[a].hi) return;
@@ -356,12 +393,43 @@ kernel void tc_cell_fields(device const TCNode *nodes [[buffer(0)]],
     // Both the Morton key and first rank strictly increase over occupied
     // leaves, so their minimum indexes a unique slot below min(n,leaves).
     uint base = min(key,nodes[a].lo)*capacity;
+    uint slot = level_offset + min(key,nodes[a].lo);
+    uint start = slot*far_capacity;
+    bool build = atomic_load_explicit(status, memory_order_relaxed) != 0;
+    if (!build) {
+        uint n = far_counts[slot];
+        if (n <= far_capacity) {
+            t.near_count = fields[a].near_count;
+            for (uint i = 0; i < n; ++i) {
+                uint word = far_blocks[start+i], mask = word & 0xffffu;
+                while (mask) {
+                    uint b = ((word >> 16) << 4) + ctz(mask);
+                    tc_translate(t,nodes[b],nodes[a].center_q.xyz - nodes[b].center_q.xyz);
+                    mask &= mask-1;
+                }
+            }
+            fields[a] = t;
+            atomic_fetch_add_explicit(status+3, 1u, memory_order_relaxed);
+            return;
+        }
+        // Overflow is local to one target. Repeat its exact padded walk.
+        atomic_fetch_add_explicit(status+1, 1u, memory_order_relaxed);
+    }
+    uint blocks = 0, word = 0;
     TCWalk walk = {1,1};
     bool far_pair = false;
     uint2 span = 0;
     while (uint b = tc_next(walk,key,level,theta2,nodes,ids,ranks,offsets,exceptions,far_pair)) {
         if (far_pair) {
             tc_translate(t,nodes[b],nodes[a].center_q.xyz - nodes[b].center_q.xyz);
+            if (far_capacity && build && blocks <= far_capacity) {
+                if (!blocks || (b >> 4) != (word >> 16)) {
+                    if (blocks) far_blocks[start+blocks-1] = word;
+                    word = (b >> 4) << 16;
+                    ++blocks;
+                }
+                word |= 1u << (b & 15);
+            }
         } else if (level == depth) {
             // Morton neighbors often occupy consecutive ranks. Empty
             // cells do not split a range; an intervening far cell must.
@@ -376,6 +444,10 @@ kernel void tc_cell_fields(device const TCNode *nodes [[buffer(0)]],
         }
     }
     if (t.near_count && t.near_count <= capacity) ranges[base+t.near_count-1] = span;
+    if (far_capacity && build) {
+        if (blocks && blocks <= far_capacity) far_blocks[start+blocks-1] = word;
+        far_counts[slot] = blocks;
+    }
     fields[a] = t;
 }
 

@@ -7,7 +7,8 @@ module ML::Physics
   class TreeCoulomb
     record Result, forces : Array(Float32), energy : Float64, gpu_seconds : Float64?,
       direct_interactions : Int64, accepted_cells : Int64, represented_interactions : Int64,
-      command_buffers : Int32
+      command_buffers : Int32, rebuilt : Bool = false, replayed_cells : Int64 = 0_i64,
+      rewalked_cells : Int64 = 0_i64
 
     private SOURCE = {{ read_file("#{__DIR__}/../metal/kernels/physics/tree_coulomb.metal") }}
     private SCANS  = {{ read_file("#{__DIR__}/../metal/kernels/physics/spatial_index.metal") }}
@@ -16,8 +17,10 @@ module ML::Physics
     private TARGET_BATCH = 8192
     # A bounded cache, not a cutoff. On overflow the site kernel walks
     # the same tree again to recover every unresolved leaf.
-    private NEAR_RANGES = 160
-    private MAX_RANGES  = 5 * 1024 * 1024 # 40 MiB of uint2, even at depth 6
+    private NEAR_RANGES   = 160
+    private MAX_RANGES    = 5 * 1024 * 1024  # 40 MiB of uint2, even at depth 6
+    private MAX_FAR_WORDS = 20 * 1024 * 1024 # 80 MiB across all levels
+    @cache_valid = false
     @lock = Mutex.new
     @buffers = {} of Symbol => MetalBuffer
     @closed = false
@@ -28,9 +31,12 @@ module ML::Physics
     {% end %}
 
     def initialize(charges : Array(Float32), *, @theta : Float64 = 0.35, @depth : Int32 = 5,
-                   @mutual : Bool = false,
+                   @mutual : Bool = false, @reuse_skin_nm : Float64 = 0.0,
                    exceptions : Array(HarmonicWindow::PairException) = [] of HarmonicWindow::PairException)
       @n = charges.size
+      unless @reuse_skin_nm.zero? || (@mutual && @theta > 0 && 1e-15 <= @reuse_skin_nm <= 1e6)
+        raise ArgumentError.new("reuse requires a positive mutual opening and finite displacement skin in nm")
+      end
       unless 0 < @n <= Int32::MAX // 4 && charges.all?(&.finite?) &&
              0 <= @theta <= 0.5 && 2 <= @depth <= 6 && exceptions.size <= Int32::MAX // 4
         raise ArgumentError.new("invalid Coulomb topology, charges or tree parameters")
@@ -89,12 +95,15 @@ module ML::Physics
       end
     end
 
-    def evaluate(xyz : Array(Float32), *, profile_gpu : Bool = false) : Result
+    def evaluate(xyz : Array(Float32), *, profile_gpu : Bool = false, force_rebuild : Bool = false) : Result
       {% if flag?(:cpu_only) %}
         raise "Metal disabled (cpu_only)"
       {% else %}
         @lock.synchronize do
           raise "Coulomb evaluator closed" if @closed
+          # Publish the cache only after every batch and output check succeeds.
+          previous = @cache_valid
+          @cache_valid = false
           raise ArgumentError.new("expected packed xyz per charge") unless xyz.size == 3*@n
           lo = StaticArray(Float32, 3).new(Float32::INFINITY)
           hi = StaticArray(Float32, 3).new(-Float32::INFINITY)
@@ -106,7 +115,11 @@ module ML::Physics
           end
           unless @theta.zero?
             width = 3.times.max_of { |i| hi[i] - lo[i] }
-            @buffers[:box].write([lo[0], lo[1], lo[2], Math.max(width * 1.00001_f32, 1e-6_f32)])
+            candidate = @buffers[@reuse_skin_nm.zero? ? :box : :candidate_box]
+            candidate.write([lo[0], lo[1], lo[2], Math.max(width * 1.00001_f32, 1e-6_f32)])
+            status = @buffers[:status].contents.as(UInt32*)
+            status[0] = (force_rebuild || !previous) ? 1_u32 : 0_u32
+            status[1] = status[2] = status[3] = 0_u32
           end
           @buffers[:x].write(xyz)
           gpu_seconds = 0.0
@@ -123,7 +136,9 @@ module ML::Physics
               cmd.discard unless cmd.committed?
             end
           end
-          read_result(profile_gpu ? gpu_seconds : nil)
+          result = read_result(profile_gpu ? gpu_seconds : nil)
+          @cache_valid = !@reuse_skin_nm.zero?
+          result
         end
       {% end %}
     end
@@ -150,7 +165,9 @@ module ML::Physics
           forces << output[k] << output[k + 1] << output[k + 2]
           energy += output[k + 3].to_f64
         end
-        Result.new(forces, energy*0.5, gpu_seconds, pairs, cells, represented, @graphs.size)
+        status = @buffers[:status]?.try(&.contents.as(UInt32*))
+        Result.new(forces, energy*0.5, gpu_seconds, pairs, cells, represented, @graphs.size,
+          status ? status[0] != 0 : false, status ? status[3].to_i64 : 0_i64, status ? status[1].to_i64 : 0_i64)
       end
 
       private def reserve(key, words, mode = StorageMode::Shared)
@@ -168,14 +185,29 @@ module ML::Physics
       private def build_tree(graph)
         leaves = 1 << (3*@depth)
         reserve(:box, 4)
-        # Reuse SpatialIndex's block scan, always rebuilding (status[0] = 1).
-        status = reserve(:status, 4).contents.as(UInt32*)
-        4.times { |i| status[i] = i.zero? ? 1_u32 : 0_u32 }
+        # The spatial scans already honor status[0] (rebuild).
+        reserve(:status, 4)
         reserve(:bins, leaves, StorageMode::Private)
         reserve(:blocks, leaves // 64, StorageMode::Private)
         [:keys, :ids, :ranks].each { |key| reserve(key, @n, StorageMode::Private) }
         reserve(:nodes, 16 * (leaves + (leaves - 1)//7), StorageMode::Private)
         b = @buffers
+        reuse = !@reuse_skin_nm.zero?
+        if reuse
+          reserve(:candidate_box, 4)
+          reserve(:reference, 3*@n, StorageMode::Private)
+          graph.add_op(pipeline("check_motion")) do |op|
+            op.buffer(b[:x], 0).buffer(b[:reference], 1).buffer(b[:status], 2, Access::ReadWrite)
+            # Round the threshold inward for Float32 squared distances.
+            op.value((@reuse_skin_nm**2 * 0.999999).to_f32, 3)
+            op.dispatch_1d(@n)
+          end
+          graph.add_op(pipeline("save_build")) do |op|
+            op.buffer(b[:candidate_box], 0).buffer(b[:box], 1, Access::ReadWrite).buffer(b[:status], 2)
+            op.buffer(b[:x], 3).buffer(b[:reference], 4, Access::Write)
+            op.dispatch_1d(@n)
+          end
+        end
         graph.add_op(spatial("clear")) do |op|
           op.buffer(b[:bins], 0, Access::Write).buffer(b[:status], 1, Access::ReadWrite)
           op.dispatch_1d(leaves)
@@ -183,6 +215,7 @@ module ML::Physics
         graph.add_op(pipeline("histogram")) do |op|
           op.buffer(b[:x], 0).buffer(b[:box], 1).buffer(b[:bins], 2, Access::ReadWrite)
           op.buffer(b[:keys], 3, Access::Write).value(@depth.to_u32, 4)
+          op.buffer(b[:status], 5)
           op.dispatch_1d(@n)
         end
         graph.add_op(spatial("scan")) do |op|
@@ -197,6 +230,7 @@ module ML::Physics
         graph.add_op(pipeline("scatter")) do |op|
           op.buffer(b[:keys], 0).buffer(b[:bins], 1, Access::ReadWrite).buffer(b[:blocks], 2)
           op.buffer(b[:ids], 3, Access::Write).buffer(b[:ranks], 4, Access::Write)
+          op.buffer(b[:status], 5)
           op.dispatch_1d(@n)
         end
         @depth.downto(0) do |level|
@@ -204,6 +238,7 @@ module ML::Physics
             op.buffer(b[:x], 0).buffer(b[:q], 1).buffer(b[:box], 2)
             op.buffer(b[:bins], 3).buffer(b[:blocks], 4).buffer(b[:ids], 5)
             op.buffer(b[:nodes], 6, Access::ReadWrite).value(level.to_u32, 7).value(@depth.to_u32, 8)
+            op.value((2*@reuse_skin_nm).to_f32, 9)
             op.dispatch_1d(1 << (3*level))
           end
         end
@@ -220,16 +255,26 @@ module ML::Physics
         reserve(:fields, 24 * (leaves + (leaves - 1)//7), StorageMode::Private)
         reserve(:near, 2 * near_capacity * Math.min(leaves, @n), StorageMode::Private)
         b = @buffers
+        # Per-level slots use the smaller of a cell's Morton key and first
+        # occupied rank. Only occupied cells read or write these slots.
+        slots = (2..@depth).sum { |l| Math.min(@n, 1 << (3*l)) }
+        capacity = @reuse_skin_nm.zero? ? 0 : Math.min(512, MAX_FAR_WORDS // slots)
+        reserve(:far, Math.max(1, slots * capacity), StorageMode::Private)
+        reserve(:far_counts, capacity.zero? ? 1 : slots, StorageMode::Private)
+        offset = 0
         # Same-level centers at level one cannot satisfy theta <= 0.5.
         2.upto(@depth) do |level|
           graph.add_op(pipeline("cell_fields")) do |op|
             op.buffer(b[:nodes], 0).buffer(b[:ids], 1).buffer(b[:ranks], 2)
             op.buffer(b[:offsets], 3).buffer(b[:exceptions], 4)
-            op.buffer(b[:fields], 5, Access::Write).buffer(b[:near], 6, Access::Write)
+            op.buffer(b[:fields], 5, Access::ReadWrite).buffer(b[:near], 6, Access::Write)
             op.value(level.to_u32, 7).value(@depth.to_u32, 8).value((@theta*@theta).to_f32, 9)
             op.value(near_capacity.to_u32, 10)
+            op.buffer(b[:far], 11, Access::ReadWrite).buffer(b[:far_counts], 12, Access::ReadWrite)
+            op.buffer(b[:status], 13, Access::ReadWrite).value(capacity.to_u32, 14).value(offset.to_u32, 15)
             op.dispatch_1d(1 << (3*level))
           end
+          offset += Math.min(@n, 1 << (3*level))
         end
       end
 

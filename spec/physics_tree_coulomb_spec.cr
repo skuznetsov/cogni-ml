@@ -45,14 +45,14 @@ end
 # Independent pair polynomial, no traversal, moments or field tensors.
 # Evaluate each unordered pair once, including exceptions in other rows
 # that force these same cells to split.
-private def ct_polynomial(x, q, exceptions, theta, depth)
-  lo = Array.new(3) { |k| q.size.times.min_of { |i| x[3*i + k] } }
-  box = 3.times.max_of { |k| q.size.times.max_of { |i| x[3*i + k] } - lo[k] } * 1.00001_f32
+private def ct_polynomial(x, q, exceptions, theta, depth, anchor = x, skin = 0.0)
+  lo = Array.new(3) { |k| q.size.times.min_of { |i| anchor[3*i + k] } }
+  box = 3.times.max_of { |k| q.size.times.max_of { |i| anchor[3*i + k] } - lo[k] } * 1.00001_f32
   centers = (2..depth).map do |level|
     width = box.to_f64 / (1 << level)
     positions = Array.new(q.size) do |i|
       StaticArray(Float64, 3).new do |k|
-        lo[k].to_f64 + (((x[3*i + k].to_f64 - lo[k])/width).floor + 0.5)*width
+        lo[k].to_f64 + (((anchor[3*i + k].to_f64 - lo[k])/width).floor + 0.5)*width
       end
     end
     {width, positions}
@@ -67,7 +67,7 @@ private def ct_polynomial(x, q, exceptions, theta, depth)
       r = d
       centers.each do |width, c|
         delta = StaticArray(Float64, 3).new { |k| c[i][k] - c[j][k] }
-        next unless 2*width < theta*ct_norm(delta)
+        next unless 2*(width + 2*skin) < theta*ct_norm(delta)
         next if exceptions.any? do |e|
                   (c[e.a] == c[i] && c[e.b] == c[j]) || (c[e.a] == c[j] && c[e.b] == c[i])
                 end
@@ -98,6 +98,11 @@ describe ML::Physics::TreeCoulomb do
     expect_raises(ArgumentError) { CT.new(q, theta: -0.1) }
     expect_raises(ArgumentError) { CT.new(q, theta: 1.0) }
     expect_raises(ArgumentError) { CT.new(q, depth: 7) }
+    expect_raises(ArgumentError) { CT.new(q, reuse_skin_nm: 0.005) }
+    expect_raises(ArgumentError) { CT.new(q, mutual: true, theta: 0.0, reuse_skin_nm: 0.005) }
+    [-0.1, Float64::NAN, Float64::INFINITY, 1e-40].each do |skin|
+      expect_raises(ArgumentError) { CT.new(q, mutual: true, reuse_skin_nm: skin) }
+    end
     [[CTPair.new(0, 0, 0.0, 0.0, 0.0)], [CTPair.new(0, 2, 0.0, 0.0, 0.0)],
      [CTPair.new(0, 1, 0.0, 0.0, 0.0), CTPair.new(1, 0, 0.1, 0.0, 0.0)],
      [CTPair.new(1, 0, Float64::NAN, 0.0, 0.0)]].each do |bad|
@@ -106,6 +111,126 @@ describe ML::Physics::TreeCoulomb do
   end
 
   {% unless flag?(:cpu_only) %}
+    it "reuses the build partition across a face but refits the current charge distribution" do
+      pending!("no Metal device") unless ML::Metal::Device.init!
+      x = [0, 0, 0, 1.96875, 0.35, 1.1, 0.5, 1.2, 0.8,
+           16, 16, 16, 15, 14.75, 15.5, 14.2, 15, 15, 15, 15, 14.6].map(&.to_f32)
+      q = [1, -0.25, 0.625, -1.5, 0.375, -1, 0.5].map(&.to_f32)
+      pairs = [CTPair.new(0, 3, 0.0, 0.0, 0.0), CTPair.new(4, 2, -0.4, 0.0, 0.0)]
+      skin = 0.125
+      solver = CT.new(q, mutual: true, reuse_skin_nm: skin, exceptions: pairs)
+      begin
+        initial = solver.evaluate(x)
+        initial.rebuilt.should be_true
+        initial.replayed_cells.should eq(0)
+        initial.accepted_cells.should be > 0
+        # An interior atom crosses a cell face and the minimum moves.
+        y = x.dup
+        y[0] -= 0.03125_f32
+        y[3] += 0.0625_f32
+        y[13] += 0.09375_f32
+        hit = solver.evaluate(y)
+        hit.rebuilt.should be_false
+        hit.replayed_cells.should be > 0
+        hit.accepted_cells.should eq(initial.accepted_cells)
+        hit.represented_interactions.should eq(42)
+        ref, energy = ct_polynomial(y, q, pairs, 0.35, 5, x, skin)
+        ct_error(hit.forces, ref).should be < 2e-6
+        hit.energy.should be_close(energy, 0.0002)
+        ct_norm(ct_group_force(hit.forces, 0...7)).should be < 0.0001
+        # A second individually safe increment exhausts the build skin.
+        y[3] += 0.0625_f32
+        rebuilt = solver.evaluate(y)
+        rebuilt.rebuilt.should be_true
+        rebuilt.replayed_cells.should eq(0)
+        current, _ = ct_polynomial(y, q, pairs, 0.35, 5, y, skin)
+        ct_error(rebuilt.forces, current).should be < 2e-6
+        solver.evaluate(y).rebuilt.should be_false
+        solver.evaluate(y, force_rebuild: true).rebuilt.should be_true
+        expect_raises(ArgumentError) { solver.evaluate([Float32::NAN]) }
+        solver.evaluate(y).rebuilt.should be_true
+      ensure
+        solver.close
+      end
+    end
+
+    it "keeps a borderline cell pair direct throughout the displacement allowance" do
+      pending!("no Metal device") unless ML::Metal::Device.init!
+      # Leaf centers separated by sqrt(33) widths pass the unpadded
+      # opening at theta=0.35 but not the two expanded widths.
+      x = [0, 0, 0, 32, 32, 32, 8.25, 8.75, 8.25, 13.75, 10.1, 10.25].map(&.to_f32)
+      q = [0_f32, 0_f32, 1_f32, -1_f32]
+      plain = CT.new(q, mutual: true)
+      cached = CT.new(q, mutual: true, reuse_skin_nm: 0.005)
+      begin
+        baseline = plain.evaluate(x)
+        first = cached.evaluate(x)
+        first.direct_interactions.should eq(baseline.direct_interactions + 2)
+        x[6] += 0.004_f32
+        x[9] -= 0.004_f32
+        hit = cached.evaluate(x)
+        hit.rebuilt.should be_false
+        hit.direct_interactions.should eq(first.direct_interactions)
+        f, e, _ = ct_oracle(x, q)
+        ct_error(hit.forces, f).should be < 2e-6
+        hit.energy.should be_close(e, 2e-5)
+      ensure
+        plain.close
+        cached.close
+      end
+    end
+
+    it "rewalks only overflowing far lists, including high Morton keys at depth six" do
+      pending!("no Metal device") unless ML::Metal::Device.init!
+      # Around the central site, sample at most one leaf per 16-key
+      # block. The shell opens the parents but accepts >512 leaf blocks.
+      x = [0, 0, 0, 64, 64, 64, 48.5, 48.5, 48.5].map(&.to_f32)
+      (-14).step(to: 14, by: 4) do |i|
+        (-15).step(to: 15, by: 2) do |j|
+          (-15).step(to: 15, by: 2) do |k|
+            next unless 121 <= i*i + j*j + k*k < 324
+            x.concat([i, j, k].map { |d| 48.5_f32 + d })
+          end
+        end
+      end
+      q = Array.new(x.size // 3) { |i| i.even? ? 0.5_f32 : -0.25_f32 }
+      solver = CT.new(q, theta: 0.2, depth: 6, mutual: true, reuse_skin_nm: 0.005)
+      begin
+        first = solver.evaluate(x)
+        hit = solver.evaluate(x)
+        hit.rebuilt.should be_false
+        hit.rewalked_cells.should be > 0
+        hit.replayed_cells.should be > 0
+        hit.accepted_cells.should eq(first.accepted_cells)
+        hit.direct_interactions.should eq(first.direct_interactions)
+        hit.represented_interactions.should eq(q.size.to_i64 * (q.size - 1))
+        ct_error(hit.forces, first.forces).should be < 2e-6
+        hit.energy.should be_close(first.energy, first.energy.abs*2e-6)
+      ensure
+        solver.close
+      end
+    end
+
+    it "invalidates the whole cache after a singular hit, including later batches" do
+      pending!("no Metal device") unless ML::Metal::Device.init!
+      n = 8193
+      q = Array.new(n, 0_f32)
+      q[-1] = q[-2] = 1_f32
+      x = (0...n).flat_map { |i| [i % 32, (i // 32) % 32, i // 1024].map(&.to_f32) }
+      x[-6, 6] = [32_f32, 32_f32, 32_f32, 32.0625_f32, 32_f32, 32_f32]
+      solver = CT.new(q, mutual: true, reuse_skin_nm: 0.125)
+      begin
+        solver.evaluate(x).rebuilt.should be_true
+        x[-3] = 32_f32
+        expect_raises(ML::Physics::HarmonicWindow::SingularPair) { solver.evaluate(x) }
+        x[-3] = 32.0625_f32
+        solver.evaluate(x).rebuilt.should be_true
+        solver.evaluate(x).rebuilt.should be_false
+      ensure
+        solver.close
+      end
+    end
+
     it "balances two unlike cells without internal forces and differentiates their shared energy" do
       pending!("no Metal device") unless ML::Metal::Device.init!
       # The extrema fix the box. Every interaction within either group is
@@ -119,15 +244,19 @@ describe ML::Physics::TreeCoulomb do
           pairs << CTPair.new(i, j, 0.0, 0.0, 0.0) if (i < 3) == (j < 3)
         end
       end
-      [false, true].each do |mutual|
-        solver = CT.new(q, mutual: mutual, exceptions: pairs)
+      [{false, 0.0}, {true, 0.0}, {true, 0.0625}].each do |mutual, skin|
+        solver = CT.new(q, mutual: mutual, exceptions: pairs, reuse_skin_nm: skin)
         begin
           r = solver.evaluate(x)
+          if skin > 0
+            r = solver.evaluate(x)
+            r.rebuilt.should be_false
+          end
           a = ct_group_force(r.forces, 0...3)
           b = ct_group_force(r.forces, 3...7)
           balance = ct_norm(a.zip(b).map { |u, v| u + v })/(ct_norm(a) + ct_norm(b))
           if ENV["COGNI_TREE_METRICS"]? == "1"
-            puts "mutual=#{mutual} isolated_cell_imbalance=#{balance}"
+            puts "mutual=#{mutual} skin=#{skin} isolated_cell_imbalance=#{balance}"
           end
           unless mutual
             balance.should be > 1e-5 # Negative control: the old walk is not symmetric.
@@ -246,9 +375,11 @@ describe ML::Physics::TreeCoulomb do
         d = ct_norm(p.map(&.to_f64))
         3.times { |k| expected[k] -= 138.93545764438198 * 0.25 * p[k] / (d*d*d) }
       end
-      solver = CT.new(Array.new(513, 0_f32), mutual: true, exceptions: pairs)
+      solver = CT.new(Array.new(513, 0_f32), mutual: true, exceptions: pairs, reuse_skin_nm: 0.005)
       begin
+        solver.evaluate(x).rebuilt.should be_true
         r = solver.evaluate(x)
+        r.rebuilt.should be_false
         r.accepted_cells.should be > 0
         r.represented_interactions.should eq(513*512)
         ct_error(r.forces, expected).should be < 2e-5
