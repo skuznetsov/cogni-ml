@@ -6,6 +6,20 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab HyNomas block 39 appearance rejection, 2026-12-22]
+
+[Crossed photo and caption states, SVD, inverse probes and decoded edits](docs/hy_box_i2v_rejection.md).
+At 87.5% on step 3, removing eight appearance-sensitive axes kept
+the plus on 52489 for 120/120 frames (previously 63) but increased
+the shortfall from 4.54 to 17.78 px. On 9017 the stepped outline
+cleared but the mark arrived 11–12 frames early. The update norm also
+fell. Keep the 1+2 baseline. Balanced SVD improved the small network's
+joint color and print error reduction from 5.47% to 11.08% on held-out
+seeds of one scene. This predicts states only. A center prior nearly
+matched spatial print selection. Next test off-center starts, paired
+token context and a norm-matched control with decoded motion checks.
+Refresh on fixture, model, basis, schedule, decoder or scoring changes.
+
 ### [Scene Lab HyNomas block 39 upper fractions, 2026-12-22]
 
 [Nine matched continuations and 18 controls](docs/hy_box_i2v_fraction.md#upper-range-results).

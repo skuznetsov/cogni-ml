@@ -287,6 +287,19 @@ def run(root, seeds, *, output=None, probe=None, prefix_steps=None):
                 else:
                     arm["prefix_steps"] = prefix_steps
                 receipt["arms"][name] = arm
+            # A diagnostic may now replace T0 without affecting any sampled arm.
+            # Each new history must fill a completely empty cache.
+            after_arms = getattr(probe, "after_arms", None)
+            if after_arms is not None:
+
+                def query(x, command, sigma, new_history=None):
+                    if new_history is not None:
+                        for entry in cache:
+                            entry.clear()
+                        forward(new_history.to(DEVICE), texts[0], CACHE_SIGMA, True)
+                    forward(x, captions[command], sigma, False)
+
+                after_arms(query)
         # Identical outputs are a legitimate negative result. Keep both arms.
         (dest / "run.json").write_text(json.dumps(receipt, indent=2) + "\n")
 
