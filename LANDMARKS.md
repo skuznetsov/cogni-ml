@@ -6,6 +6,19 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab HyNomas block 39 coefficient replacement, 2026-12-21]
+
+[Replace vs add on marked boxes](docs/hy_box_i2v_replacement.md#decoded-results).
+Six new clips and 12 reused controls, first-step replay hashes matched.
+Ordinary rank-128 replacement moved 9017 right past the stop and let
+35161 exit left without returning (14.99 px path RMSE). On 52489 the
+double-print count rose from 42 to 77 frames. Appearance-penalized
+replacement left 47 double-print frames there, introduced 15 on 9017
+and changed the plus to an X after re-entry on 35161. None met the
+joint criterion. Next isolate donor appearance using the opposite red
+command at the same splice. Refresh for new fixtures, model, basis,
+schedule, decoder or tracker.
+
 ### [Scene Lab HyNomas marked-box motion, 2026-12-21]
 
 [Cross-color block 39 test](docs/hy_box_i2v_subspace.md#results-on-the-marked-fixtures).

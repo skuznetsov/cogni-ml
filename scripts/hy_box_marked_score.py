@@ -5,20 +5,35 @@ import hashlib
 import json
 from pathlib import Path
 
+import cv2
 import numpy as np
 from PIL import Image
 
 from hy_box_marked_measure import (
     _candidate,
+    _color,
+    _iou,
     _mask_box,
     compare_clips,
     enclosed_prints,
     measure_clip,
+    print_regions,
 )
 
 OPS = ("donor", "recipient", "full39", "delta", "projected")
 EXTENDED = (*OPS, "contrastive")
-COLORS = {"donor": "blue", **{op: "red" for op in EXTENDED if op != "donor"}}
+REPLACEMENT = (
+    "donor",
+    "recipient",
+    "projected",
+    "replace",
+    "contrastive",
+    "replace_contrast",
+)
+COLORS = {
+    "donor": "blue",
+    **{op: "red" for op in (*EXTENDED, *REPLACEMENT) if op != "donor"},
+}
 FRAMES = 120
 
 
@@ -197,6 +212,130 @@ def trajectory_summary(geometry):
     )
 
 
+def paint_area(frames):
+    """Flag a possible second footprint even without a second legible print.
+
+    A close-up or a large rotation can also increase the saturated area.
+    This is a prompt for inspection on the fixed table, not a box count.
+    """
+    area = np.array([int(_color(frame, "saturated").sum()) for frame in frames])
+    if np.count_nonzero(area[:8]) < 4:
+        return None
+    reference = float(np.median(area[:8]))
+    if reference <= 0:
+        return None
+    relative = area / reference
+    return dict(
+        initial_area_px=reference,
+        relative=relative.tolist(),
+        large_frames=np.flatnonzero(relative > 1.5).tolist(),
+    )
+
+
+def print_shapes(sources, frames):
+    """Secondary check for recognizable prints on split or rotated objects.
+
+    Normalize each white component to its own bounding box. This loses
+    aspect ratio and placement, so retain the stricter silhouette metrics.
+    """
+
+    def normalized(mask):
+        return cv2.resize(
+            mask.astype(np.uint8), (64, 64), interpolation=cv2.INTER_NEAREST
+        ).astype(bool)
+
+    ((_, red, _),) = print_regions(sources["red"])
+    ((_, blue, _),) = print_regions(sources["blue"])
+    plus, ring = normalized(red), normalized(blue)
+    rows = []
+    for frame in frames:
+        marks = []
+        for xy, mask, border in print_regions(frame):
+            region = normalized(mask)
+            a, b = _iou(region, plus), _iou(region, ring)
+            shape = "unknown"
+            if max(a, b) >= 0.55 and abs(a - b) >= 0.10:
+                shape = "plus" if a > b else "ring"
+            rb = border[:, 0].astype(np.int16) - border[:, 2]
+            marks.append(
+                dict(
+                    xy=xy,
+                    shape=shape,
+                    plus_iou=a,
+                    ring_iou=b,
+                    red_minus_blue=float(np.median(rb)),
+                )
+            )
+        rows.append(marks)
+    return rows
+
+
+def paired_prints(donor, recipient, edited):
+    """Best possible per-frame assignment to both controls along the table x axis.
+
+    Sort the two displacements in each frame. This permits free identity
+    swaps, so a large error rules out even the optimistic two-path fit.
+    """
+
+    def registered(row):
+        if row["table_matrix"] is None or not row["prints_xy"]:
+            return np.empty(0)
+        inv = cv2.invertAffineTransform(np.asarray(row["table_matrix"], dtype=float))
+        return np.asarray(row["prints_xy"]) @ inv[0, :2] + inv[0, 2]
+
+    points = [[registered(row) for row in rows] for rows in (donor, recipient, edited)]
+    initial, double = [], []
+    for f, (a, b, c) in enumerate(zip(*points, strict=True)):
+        if len(a) == len(b) == 1:
+            if len(c) == 1 and f < 8:
+                initial.append([a[0], b[0], c[0]])
+            if len(c) == 2:
+                double.append(f)
+    if len(initial) < 4 or not double:
+        return None
+    origin = np.median(initial, axis=0)
+    controls = np.sort(
+        np.array([[points[0][f][0], points[1][f][0]] for f in double]) - origin[:2],
+        axis=1,
+    )
+    copies = np.sort([points[2][f] - origin[2] for f in double], axis=1)
+    return dict(
+        frames=double,
+        pair_rmse_px=float(np.sqrt(np.mean((copies - controls) ** 2))),
+        separation_px=(copies[:, 1] - copies[:, 0]).tolist(),
+        control_separation_px=(controls[:, 1] - controls[:, 0]).tolist(),
+    )
+
+
+def matched_motion(donor, additive, replacement):
+    """Compare both edits to the donor on the same hue-independent observations."""
+    if not (len(donor) == len(additive) == len(replacement)):
+        raise ValueError("Matched tracks must have equal lengths")
+    tracks = []
+    for geometry in (donor, additive, replacement):
+        tracks.append(
+            np.array([np.nan if g is None else g["table_xy"][0] for g in geometry])
+        )
+    values = np.array(tracks)
+    common = np.isfinite(values).all(axis=0)
+    initial = common.copy()
+    initial[8:] = False
+    result = dict(
+        common_frames=int(common.sum()),
+        initial_common_frames=int(initial.sum()),
+        additive_vs_donor_rmse_px=None,
+        replacement_vs_donor_rmse_px=None,
+    )
+    if initial.sum() < 4:
+        return result
+    centered = values[:, common] - np.median(values[:, initial], axis=1)[:, None]
+    for index, key in ((1, "additive"), (2, "replacement")):
+        result[f"{key}_vs_donor_rmse_px"] = float(
+            np.sqrt(np.mean((centered[index] - centered[0]) ** 2))
+        )
+    return result
+
+
 def appearance_pairs(source, recipient_frames, frames, recipient, measured, geometry):
     # Background and drift remain measurable when the paint changes.
     merged = {
@@ -365,20 +504,48 @@ def score_seed(root, seed, sources, records, ops=OPS):
             paired_frames=pairs["frames"],
             silhouette=neutral[op],
         )
-    return dict(seed=seed, operations=result)
+    report = dict(seed=seed, operations=result)
+    if ops == REPLACEMENT:
+        report["paint_area"] = {op: paint_area(frames[op]) for op in ops}
+        report["print_shapes"] = {op: print_shapes(sources, frames[op]) for op in ops}
+        report["paired_prints"] = {
+            op: paired_prints(
+                neutral["donor"]["frames"],
+                neutral["recipient"]["frames"],
+                neutral[op]["frames"],
+            )
+            for op in ops
+            if op not in ("recipient", "donor")
+        }
+        report["matched_motion"] = {
+            f"{additive}_vs_{replacement}": matched_motion(
+                tracks["donor"], tracks[additive], tracks[replacement]
+            )
+            for additive, replacement in (
+                ("projected", "replace"),
+                ("contrastive", "replace_contrast"),
+            )
+        }
+    return report
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("root", type=Path)
     p.add_argument("--seeds", type=int, nargs="+", required=True)
-    p.add_argument(
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument(
         "--contrastive",
         action="store_true",
         help="Include the sixth, appearance-penalized arm",
     )
+    modes.add_argument(
+        "--replacement",
+        action="store_true",
+        help="Score matched additive and replacement edits",
+    )
     args = p.parse_args()
-    ops = EXTENDED if args.contrastive else OPS
+    ops = REPLACEMENT if args.replacement else EXTENDED if args.contrastive else OPS
     if len(set(args.seeds)) != len(args.seeds):
         p.error("Duplicate seeds")
     sources, records = read_sources(args.root)
@@ -391,6 +558,11 @@ def main():
                 dict(
                     seed=seed,
                     summaries={op: result["operations"][op]["summary"] for op in ops},
+                    **(
+                        {"matched_motion": result["matched_motion"]}
+                        if args.replacement
+                        else {}
+                    ),
                 ),
                 allow_nan=False,
             ),

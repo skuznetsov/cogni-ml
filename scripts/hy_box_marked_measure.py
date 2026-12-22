@@ -76,8 +76,8 @@ def _white(im):
     return (hsv[..., 1] < 65) & (hsv[..., 2] > 105)
 
 
-def enclosed_prints(im):
-    """Count symbol-sized white regions even in rejected or merged silhouettes.
+def print_regions(im):
+    """Locate symbol-sized white regions even in rejected or merged silhouettes.
 
     These size limits apply to this fixture at native resolution. This flags
     possible duplicates for inspection without assigning object identities.
@@ -97,8 +97,12 @@ def enclosed_prints(im):
         dilated = cv2.dilate(inside.astype(np.uint8), np.ones((5, 5), np.uint8))
         border = (dilated > 0) & ~inside
         if (hsv[crop][..., 1][border] > 90).mean() >= 0.75:
-            result.append(centers[j].tolist())
-    return sorted(result)
+            result.append((centers[j].tolist(), inside[2:-2, 2:-2], im[crop][border]))
+    return sorted(result, key=lambda item: item[0])
+
+
+def enclosed_prints(im):
+    return [xy for xy, _, _ in print_regions(im)]
 
 
 def _canonical(im, box, refbox):

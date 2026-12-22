@@ -28,6 +28,48 @@ def test_motion_uses_common_frames_and_initial_median():
     assert missing["velocity_pairs"] == 0
 
 
+def test_matched_motion_uses_identical_hue_independent_support():
+    def geometry(xs):
+        return [None if x is None else {"table_xy": [x, 0]} for x in xs]
+
+    donor = geometry([0] * 8 + [10, 20, 30, 40])
+    additive = geometry([100] * 8 + [110, None, 130, 999])
+    replacement = geometry([200] * 8 + [None, 220, 235, None])
+    result = score.matched_motion(donor, additive, replacement)
+    assert result["common_frames"] == 9
+    assert result["initial_common_frames"] == 8
+    assert result["additive_vs_donor_rmse_px"] == pytest.approx(0)
+    assert result["replacement_vs_donor_rmse_px"] == pytest.approx(5 / 3)
+
+
+def test_matched_motion_rejects_missing_baseline_and_unequal_tracks():
+    track = [{"table_xy": [0, 0]}] * 12
+    missing = [None] * 5 + track[5:]
+    result = score.matched_motion(track, track, missing)
+    assert result["common_frames"] == 7
+    assert result["initial_common_frames"] == 3
+    assert result["additive_vs_donor_rmse_px"] is None
+    assert result["replacement_vs_donor_rmse_px"] is None
+    assert score.matched_motion(track, track, [None] * 12)["common_frames"] == 0
+    with pytest.raises(ValueError, match="equal lengths"):
+        score.matched_motion(track, track, track[:-1])
+
+
+def test_paint_area_detects_unmarked_copy_and_merged_footprints():
+    single = scene()
+    two = scene(dx=-95)
+    two[:, 253:] = scene(dx=95, mark="none")[:, 253:]
+    merged = scene(dx=-55)
+    merged[:, 253:] = scene(dx=55, mark="none")[:, 253:]
+    assert len(score.enclosed_prints(two)) == 1
+    empty = np.full_like(single, 128)
+    result = score.paint_area([single] * 8 + [empty, two, merged])
+    assert result["large_frames"] == [9, 10]
+    assert result["relative"][8] == 0
+    assert result["relative"][-1] > 1.9
+    assert score.paint_area([empty] * 8 + [two]) is None
+
+
 def test_opposite_paint_tracks_motion_without_recipient_appearance():
     red, blue = scene(), scene("blue", "ring")
     frames = [red, scene("blue", "ring", dx=20), scene(dx=30)]
@@ -102,6 +144,41 @@ def test_case_hash_and_provenance(tmp_path, monkeypatch):
     receipt.write_text(json.dumps(dict(case=case, hashes=hashes)))
     with pytest.raises(ValueError, match="raw hash"):
         score.read_case(folder, "red", {"red": {"reference_sha256": "source"}})
+
+
+def test_print_shapes_are_separate_from_their_surrounding_paint():
+    sources = {"red": scene(), "blue": scene("blue", "ring")}
+    mixed = scene("blue", "plus", dx=-55)
+    mixed[:, 253:] = scene("red", "ring", dx=55)[:, 253:]
+    rows = score.print_shapes(sources, [mixed, scene(mark="none")])
+    assert rows[1] == []
+    a, b = rows[0]
+    assert a["shape"] == "plus" and a["red_minus_blue"] < -80
+    assert b["shape"] == "ring" and b["red_minus_blue"] > 80
+
+
+def test_two_marks_need_two_reference_trajectories_and_table_alignment():
+    def rows(points):
+        return [
+            dict(
+                table_matrix=[[1, 0, i], [0, 1, 0]],
+                prints_xy=[[x + i, 1] for x in xs],
+            )
+            for i, xs in enumerate(points)
+        ]
+
+    a = rows([[10]] * 8 + [[0], [-20], [-21]])
+    b = rows([[100]] * 8 + [[110], [130], [131]])
+    c = rows([[70]] * 8 + [[80, 60], [42, 98], [55, 66]])
+    b[-1]["table_matrix"] = None
+    result = score.paired_prints(a, b, c)
+    assert result["frames"] == [8, 9]
+    assert result["pair_rmse_px"] == pytest.approx(2**0.5)
+    assert result["separation_px"] == pytest.approx([20, 56])
+    assert result["control_separation_px"] == pytest.approx([20, 60])
+    assert score.paired_prints(a, b, a) is None
+    c[:5] = c[-1:] * 5
+    assert score.paired_prints(a, b, c) is None
 
 
 def test_outer_table_keeps_frames_with_lost_geometry():
