@@ -24,6 +24,34 @@ times separately on 7ST6, depth 5, theta 0.35 vs 0. Use synthetic signed
 charges on all deposited sites: a computational load, not a parameterized
 ribosome. No accuracy or speed guarantee for another input.
 
+## Mutual mode: comparison contract
+
+Opt in with `mutual: true`; keep the directed evaluator as the default and
+theta zero as the independent direct path. At each level split both cells
+unless the sum of widths is below theta times center separation and no
+exception crosses the pair. Use the same Taylor polynomial in the relative offsets in both
+directions: energy through degree three, force through degree two. Gather
+cell fields on Metal rather than scattering floating-point atomics. No
+subtraction of the mean force. The energy derivative holds at fixed cell
+centers, membership and opening decisions. Even moving a box extremum
+without changing membership can move the centers.
+
+Before timing, require the existing mixed-lattice error limits, exact
+coverage, and a nontrivial isolated cell pair with opposite group forces
+(residual < 1e-6 of the sum of group norms). Check an energy derivative
+without crossing a cell boundary, a distant exception, and a new frame.
+Compare all three modes on the same 7ST6 sites and charges at depth 5,
+theta 0.35, with ten timed samples per tree and five direct after warm-up.
+Report net force relative to the sum of site force norms separately from
+the error vs direct. Neither timing nor accuracy is a promotion gate.
+
+The initial single-width opening rule failed on the first mixed lattice:
+3.011% force error, reproduced by an independent Float64 pair polynomial
+(GPU vs polynomial relative L2 2.1e-7). Unlike a point and a source cell,
+the relative offset spans two cells. The sum-of-widths rule predicted
+0.309% on the same lattice before the 7ST6 comparison. The numeric theta
+is the same for both trees; the opening tests and work are not.
+
 ## Use and limits
 
 Require `src/ml/physics/tree_coulomb`. Construct
@@ -31,19 +59,79 @@ Require `src/ml/physics/tree_coulomb`. Construct
 once for a fixed topology; call `evaluate(packed_xyz, profile_gpu: true)` for
 each frame, then `close` in an ensure block. Use Float32 arrays and zero-based
 `HarmonicWindow::PairException` endpoints; only the charge product is used.
+Add `mutual: true` to the constructor for the cell-pair evaluator.
 Theta is in [0, 0.5], depth in 2..6. Use molecular-scale inputs; absolute
 coordinates above 1e6 nm and nonfinite results are rejected. This is not a
 periodic or screened electrostatics solver.
 
 The host validates the frame and bounds its cube. Metal bins and scatters
 sites using SpatialIndex's block scans, reduces signed moments from leaves to
-root, then traverses in Morton order. Singletons and unresolved leaf pairs
-are exact. Atomic scatter permits roundoff-level run-to-run variation.
+root, then traverses in Morton order. The directed walk evaluates singletons
+exactly; both trees evaluate unresolved leaf pairs exactly. Atomic scatter
+permits roundoff-level run-to-run variation.
 The host reads site forces and half-sums the directed energies in Float64.
 Storage is linear in sites and exceptions plus the dense tree (8^depth
 leaves); a very crowded leaf can still require quadratic work.
 
-## Measured on Apple M2 Max
+### What is symmetric
+
+For each accepted pair use center separation R and relative atom offset
+u = a - b. Exchanging cells negates both vectors. With s = R·u/R² and
+t = u·u/R² the energy polynomial, apart from the Coulomb prefactor, is
+`(1 - s + (3s² - t + 3st - 5s³)/2)/|R|`. Its negative gradient in u is
+odd under the exchange. The GPU gathers both orientations separately
+without races, not a single atomic update of both cells. Float32 sums
+need not cancel bit for bit.
+
+Each occupied target cell stores the constant field and potential, six
+linear and ten quadratic field coefficients. The reciprocal energy
+half-sum replaces the missing pure source cubic by doubling the pure
+target cubic. The independent Float64 test instead evaluates the scalar
+polynomial and its gradient once per unordered pair. Near ranges cache
+consecutive Morton ranks (up to 160 per occupied leaf, 40 MiB total cap);
+overflow replays the full near walk. One SIMD group sums each site's
+direct interactions. With exceptions, crossing checks can scan the smaller
+cell's sites and their adjacency lists; the timings below exclude that cost.
+
+## Mutual comparison on Apple M2 Max
+
+Same pinned 7ST6 geometry, synthetic charges, no exceptions, depth 5,
+theta 0.35 for both trees. One warm-up per mode; sequential directed,
+direct, mutual. Times in ms, errors vs the same direct GPU result. Wall
+includes tree rebuild, submission, waits and readback. GPU time sums
+19 command intervals per evaluation. Accuracy and net force use the last
+output per mode. Force units are kJ/(mol nm).
+
+| mode | runs | wall median [p10, p90] | GPU median | force rel. L2 | energy rel. | norm of net force |
+|---|---:|---:|---:|---:|---:|---:|
+| directed | 10 | 137.27 [136.54, 137.87] | 129.52 | 0.09355% | 0.18907% | 1202.61 |
+| direct | 5 | 436.07 [377.90, 478.64] | 428.89 | reference | reference | 0.05854 |
+| mutual | 10 | 67.93 [65.42, 72.12] | 61.04 | 0.02343% | 0.00341% | 0.16726 |
+
+All represented 21,898,524,342 directed contributions. Mutual evaluated
+1,211,986,422 directly and used 504,804,939 site-to-cell contributions
+from shared fields (not that many distinct cell translations). The net
+force divided by the sum of site force norms was 2.64e-6 directed,
+1.29e-10 direct and 3.68e-10 mutual. On 32 independent Float64 rows,
+relative force L2 errors were 8.65e-4, 1.42e-7 and 1.92e-4 respectively.
+A second timing observation with the same final kernels gave 146.23,
+391.08 and 72.87 ms respectively. Compare modes within runs, not across
+host loads. This is an isolated Coulomb benchmark, not a trajectory.
+
+Action/reaction check: split at the bounding box x midpoint (86,234 and
+61,748 sites). After timing, evaluate two extra charge masks per mode
+keeping all coordinates and sites. Subtract each half's internal force
+from its full force. The norm of the sum of the two cross forces divided
+by the sum of their norms was **5.52e-3 directed, 3.19e-6 direct,
+3.66e-6 mutual**. Subtracting separate Float32 runs also measures roundoff.
+The stacked cross-force vectors still differed from direct by 1.49%
+directed and 0.81% mutual in relative L2. Balance is not a guarantee of
+collective-mode accuracy. On the isolated two-cell test with internal
+pairs excluded, imbalance fell from 1.24e-3 to 3.74e-8. On the two mixed
+lattice frames, mutual force error vs the Float64 pair polynomial was
+below 1.8e-7; vs exact Coulomb it was below 0.00336.
+
+## Earlier directed benchmark on Apple M2 Max
 
 Seven focused tests passed on Metal. Across two frames of 210 mixed sites,
 the largest force L2 error vs Float64 was 0.001799 or less for the tree
@@ -89,8 +177,8 @@ sh ../folding/scripts/with_folding_scratch.sh sh -ec '
   flags="$PWD/build/bridge.o -framework Metal -framework Foundation -lc++ -fuse-ld=/usr/bin/ld"
   COGNI_TREE_METRICS=1 crystal spec spec/physics_tree_coulomb_spec.cr --link-flags="$flags"
   crystal build scripts/bench_physics_tree_coulomb.cr --release --no-debug --link-flags="$flags" -o "$TMPDIR/tree"
-  for theta in 0.35 0.20; do
-    python3 -B scripts/bench_physics_tree_coulomb.py "$1" --binary "$TMPDIR/tree" --theta "$theta" --tree-iterations 10 --direct-iterations 5
-  done
+  python3 -B scripts/bench_physics_tree_coulomb.py "$1" --binary "$TMPDIR/tree" --mutual --theta 0.35 --tree-iterations 10 --direct-iterations 5
 ' sh /path/to/7ST6.cif.gz
 ```
+
+Omit `--mutual` for the original two-mode comparison.

@@ -234,3 +234,211 @@ kernel void tc_walk(device const packed_float3 *x [[buffer(0)]],
     out[i] = tc_k*sum;
     counts[i] = uint4(pairs,cells,represented,error);
 }
+
+// Mutual tree. Each occupied target cell gathers one polynomial from its
+// same-level partners. Both orientations use the same acceptance decision
+// and expansion in a-b (atom offsets relative to the two cell centers).
+// There is one writer per cell, then one per site. No force atomics.
+struct TCLocal {
+    float4 field_phi;
+    packed_float3 linear_diag, linear_off;
+    packed_float3 xxx, xxy, xxz; // cyclic triples: xxy/yyz/zzx, xxz/yyx/zzy
+    float xyz;
+    uint cells, represented, near_count;
+};
+static_assert(sizeof(TCLocal) == 96, "TCLocal host stride");
+
+inline uint tc_first(uint level) {
+    return ((1u << (3*level)) - 1u)/7u;
+}
+
+// Exceptions are stored in both orientations. Open a whole pair of cells
+// if even one replacement crosses it, not just the two endpoint walks.
+inline bool tc_crosses(uint2 a, uint2 b, device const uint *ids,
+                       device const uint *ranks, device const uint *offsets,
+                       device const uint2 *exceptions) {
+    if (b.y-b.x < a.y-a.x) { uint2 t = a; a = b; b = t; }
+    for (uint p = a.x; p < a.y; ++p) {
+        uint i = ids[p];
+        for (uint k = offsets[i]; k < offsets[i+1]; ++k) {
+            uint j = ranks[exceptions[k].x];
+            if (j >= b.x && j < b.y) return true;
+        }
+    }
+    return false;
+}
+
+struct TCWalk { uint node, level; };
+
+// Return the next nonempty source at the requested level whose ancestors
+// were all opened. The target descends in lockstep along its Morton path.
+inline uint tc_next(thread TCWalk &walk, uint key, uint level, float theta2,
+                    device const TCNode *nodes, device const uint *ids,
+                    device const uint *ranks, device const uint *offsets,
+                    device const uint2 *exceptions, thread bool &far_pair) {
+    while (walk.node) {
+        uint k = walk.node, l = walk.level;
+        uint lo = nodes[k].lo, hi = nodes[k].hi;
+        if (lo != hi) {
+            uint a = tc_first(l) + (key >> (3*(level-l)));
+            float3 d = nodes[a].center_q.xyz - nodes[k].center_q.xyz;
+            // Both offsets vary: the support of a-b spans twice the
+            // width of one cell. The old point-cell test is too loose.
+            far_pair = 4*nodes[k].width2 < theta2*dot(d,d);
+            if (far_pair && offsets[nodes[0].hi] != 0) {
+                far_pair = !tc_crosses(uint2(nodes[a].lo,nodes[a].hi), uint2(lo,hi),
+                                       ids,ranks,offsets,exceptions);
+            }
+            if (!far_pair && l < level) {
+                walk = TCWalk{8*k+1,l+1};
+                continue;
+            }
+        }
+        while (walk.node && (walk.node & 7u) == 0u) {
+            walk.node = (walk.node-1) >> 3;
+            --walk.level;
+        }
+        if (walk.node) ++walk.node;
+        if (lo != hi && l == level) return k;
+    }
+    return 0;
+}
+
+// Expand F(R+a-b) to total degree two. The constant term includes all
+// signed source moments, the linear term Q and P, the quadratic only Q.
+// L is symmetric; H = (1/2) Hessian(F) is fully symmetric (10 entries).
+inline void tc_translate(thread TCLocal &t, TCNode source, float3 r) {
+    float r2 = dot(r,r), v = rsqrt(r2), v2 = v*v, v3 = v2*v;
+    float q = source.center_q.w;
+    float3 p = source.dipole;
+    float s = dot(r,p)*v2;
+    float c = 3*v2*v3, w = c*(q+5*s);
+    t.field_phi += tc_field(source,r,r2);
+    t.linear_diag = float3(t.linear_diag) + (q+3*s)*v3 + (2*c*p-w*r)*r;
+    t.linear_off = float3(t.linear_off) + c*(tc_outer(r,p)+tc_outer(p,r)) - w*tc_outer(r,r);
+    float z = -0.5f*q*c;
+    float3 m = 5*v2*r*r;
+    t.xxx = float3(t.xxx) + z*(3-m)*r;
+    t.xxy = float3(t.xxy) + z*(1-m)*r.yzx;
+    t.xxz = float3(t.xxz) + z*(1-m)*r.zxy;
+    t.xyz -= z*5*v2*r.x*r.y*r.z;
+    t.cells++;
+    t.represented += source.hi-source.lo;
+}
+
+inline float4 tc_local_field(TCLocal t, float3 a) {
+    float3 off = t.linear_off, b = t.xxy, c = t.xxz;
+    float3 linear = float3(t.linear_diag)*a + off.xxy*a.yxx + off.yzz*a.zzy;
+    float3 h = float3(t.xxx)*a*a + 2*a*(b*a.yzx+c*a.zxy)
+             + b.zxy*a.zxy*a.zxy + c.yzx*a.yzx*a.yzx + 2*t.xyz*a.yzx*a.zxy;
+    // A directed site potential omits the pure source cubic. Double the
+    // pure target cubic instead: the reciprocal half-sum contains each
+    // cubic exactly once, including mixed terms, without third moments.
+    return float4(t.field_phi.xyz + linear + h,
+                  t.field_phi.w - dot(a,t.field_phi.xyz + 0.5f*linear + (2.0f/3.0f)*h));
+}
+
+kernel void tc_cell_fields(device const TCNode *nodes [[buffer(0)]],
+                           device const uint *ids [[buffer(1)]],
+                           device const uint *ranks [[buffer(2)]],
+                           device const uint *offsets [[buffer(3)]],
+                           device const uint2 *exceptions [[buffer(4)]],
+                           device TCLocal *fields [[buffer(5)]],
+                           device uint2 *ranges [[buffer(6)]],
+                           constant uint &level [[buffer(7)]],
+                           constant uint &depth [[buffer(8)]],
+                           constant float &theta2 [[buffer(9)]],
+                           constant uint &capacity [[buffer(10)]],
+                           uint key [[thread_position_in_grid]]) {
+    uint a = tc_first(level)+key;
+    if (nodes[a].lo == nodes[a].hi) return;
+    TCLocal t = {};
+    // Both the Morton key and first rank strictly increase over occupied
+    // leaves, so their minimum indexes a unique slot below min(n,leaves).
+    uint base = min(key,nodes[a].lo)*capacity;
+    TCWalk walk = {1,1};
+    bool far_pair = false;
+    uint2 span = 0;
+    while (uint b = tc_next(walk,key,level,theta2,nodes,ids,ranks,offsets,exceptions,far_pair)) {
+        if (far_pair) {
+            tc_translate(t,nodes[b],nodes[a].center_q.xyz - nodes[b].center_q.xyz);
+        } else if (level == depth) {
+            // Morton neighbors often occupy consecutive ranks. Empty
+            // cells do not split a range; an intervening far cell must.
+            if (t.near_count && span.y == nodes[b].lo) {
+                span.y = nodes[b].hi;
+            } else {
+                if (t.near_count && t.near_count <= capacity)
+                    ranges[base+t.near_count-1] = span;
+                span = uint2(nodes[b].lo,nodes[b].hi);
+                ++t.near_count;
+            }
+        }
+    }
+    if (t.near_count && t.near_count <= capacity) ranges[base+t.near_count-1] = span;
+    fields[a] = t;
+}
+
+kernel void tc_mutual(device const packed_float3 *x [[buffer(0)]],
+                      device const float *q [[buffer(1)]],
+                      device const uint *offsets [[buffer(2)]],
+                      device const uint2 *exceptions [[buffer(3)]],
+                      device float4 *out [[buffer(4)]],
+                      device uint4 *counts [[buffer(5)]],
+                      device const uint *ids [[buffer(6)]],
+                      device const uint *ranks [[buffer(7)]],
+                      device const TCNode *nodes [[buffer(8)]],
+                      constant uint &depth [[buffer(9)]],
+                      constant float &theta2 [[buffer(10)]],
+                      constant uint &base [[buffer(11)]],
+                      device const uint *keys [[buffer(12)]],
+                      device const TCLocal *fields [[buffer(13)]],
+                      device const uint2 *ranges [[buffer(14)]],
+                      constant uint &capacity [[buffer(15)]],
+                      uint local_id [[threadgroup_position_in_grid]],
+                      uint lane [[thread_index_in_simdgroup]],
+                      uint lanes [[threads_per_simdgroup]]) {
+    uint i = ids[base+local_id], key = keys[i], leaf = tc_first(depth)+key;
+    float3 target = x[i];
+    float4 sum = 0, correction = 0;
+    uint pairs = 0, cells = 0, represented = 0, error = 0;
+    uint count = fields[leaf].near_count, start = min(key,nodes[leaf].lo)*capacity;
+    TCWalk walk = {1,1};
+    for (uint p = 0; ; ++p) {
+        uint2 span;
+        if (count <= capacity) {
+            if (p == count) break;
+            span = ranges[start+p];
+        } else {
+            // Replay only geometry, not the far sums. Never truncate a list.
+            uint b;
+            bool far_pair = false;
+            do {
+                b = tc_next(walk,key,depth,theta2,nodes,ids,ranks,offsets,exceptions,far_pair);
+            } while (b && far_pair);
+            if (!b) break;
+            span = uint2(nodes[b].lo,nodes[b].hi);
+        }
+        for (uint k = span.x+lane; k < span.y; k += lanes) {
+            uint j = ids[k];
+            if (i == j) continue;
+            tc_add(sum,correction,tc_pair(target-float3(x[j]),q[i]*q[j],j,
+                                         offsets[i],offsets[i+1],exceptions,error));
+            ++pairs;
+        }
+    }
+    sum = simd_sum(sum);
+    pairs = simd_sum(pairs);
+    error = simd_max(error);
+    if (lane == 0) {
+        correction = 0;
+        for (uint k = leaf; k >= tc_first(2); k = (k-1) >> 3) {
+            TCLocal t = fields[k];
+            tc_add(sum,correction,q[i]*tc_local_field(t,target-nodes[k].center_q.xyz));
+            cells += t.cells;
+            represented += t.represented;
+        }
+        out[i] = tc_k*sum;
+        counts[i] = uint4(pairs,cells,represented+pairs,error);
+    }
+}

@@ -14,6 +14,10 @@ module ML::Physics
     # Bound each dispatch on display GPUs. A batch changes only the target
     # range; every source stays visible, including across command boundaries.
     private TARGET_BATCH = 8192
+    # A bounded cache, not a cutoff. On overflow the site kernel walks
+    # the same tree again to recover every unresolved leaf.
+    private NEAR_RANGES = 160
+    private MAX_RANGES  = 5 * 1024 * 1024 # 40 MiB of uint2, even at depth 6
     @lock = Mutex.new
     @buffers = {} of Symbol => MetalBuffer
     @closed = false
@@ -24,6 +28,7 @@ module ML::Physics
     {% end %}
 
     def initialize(charges : Array(Float32), *, @theta : Float64 = 0.35, @depth : Int32 = 5,
+                   @mutual : Bool = false,
                    exceptions : Array(HarmonicWindow::PairException) = [] of HarmonicWindow::PairException)
       @n = charges.size
       unless 0 < @n <= Int32::MAX // 4 && charges.all?(&.finite?) &&
@@ -202,11 +207,35 @@ module ML::Physics
             op.dispatch_1d(1 << (3*level))
           end
         end
+        build_local_fields(graph, leaves) if @mutual
+      end
+
+      private def near_capacity
+        Math.min(NEAR_RANGES, MAX_RANGES // Math.min(@n, 1 << (3*@depth)))
+      end
+
+      private def build_local_fields(graph, leaves)
+        # 20 coefficients, two coverage counters and one near count;
+        # the Metal record is padded to a multiple of four words.
+        reserve(:fields, 24 * (leaves + (leaves - 1)//7), StorageMode::Private)
+        reserve(:near, 2 * near_capacity * Math.min(leaves, @n), StorageMode::Private)
+        b = @buffers
+        # Same-level centers at level one cannot satisfy theta <= 0.5.
+        2.upto(@depth) do |level|
+          graph.add_op(pipeline("cell_fields")) do |op|
+            op.buffer(b[:nodes], 0).buffer(b[:ids], 1).buffer(b[:ranks], 2)
+            op.buffer(b[:offsets], 3).buffer(b[:exceptions], 4)
+            op.buffer(b[:fields], 5, Access::Write).buffer(b[:near], 6, Access::Write)
+            op.value(level.to_u32, 7).value(@depth.to_u32, 8).value((@theta*@theta).to_f32, 9)
+            op.value(near_capacity.to_u32, 10)
+            op.dispatch_1d(1 << (3*level))
+          end
+        end
       end
 
       private def add_evaluation(graph, base, count)
         b = @buffers
-        kernel = pipeline(@theta.zero? ? "direct" : "walk")
+        kernel = pipeline(@theta.zero? ? "direct" : (@mutual ? "mutual" : "walk"))
         graph.add_op(kernel) do |op|
           op.buffer(b[:x], 0).buffer(b[:q], 1).buffer(b[:offsets], 2).buffer(b[:exceptions], 3)
           op.buffer(b[:out], 4, Access::Write).buffer(b[:counts], 5, Access::Write)
@@ -215,9 +244,19 @@ module ML::Physics
             op.dispatch_threadgroups({count, 1, 1}, {kernel.thread_execution_width, 1, 1})
           else
             op.buffer(b[:ids], 6).buffer(b[:ranks], 7).buffer(b[:nodes], 8)
-            op.value((((1 << (3*@depth)) - 1)//7).to_u32, 9).value((@theta*@theta).to_f32, 10)
+            if @mutual
+              op.value(@depth.to_u32, 9).buffer(b[:keys], 12).buffer(b[:fields], 13)
+              op.buffer(b[:near], 14).value(near_capacity.to_u32, 15)
+            else
+              op.value((((1 << (3*@depth)) - 1)//7).to_u32, 9)
+            end
+            op.value((@theta*@theta).to_f32, 10)
             op.value(base.to_u32, 11)
-            op.dispatch_1d(count)
+            if @mutual
+              op.dispatch_threadgroups({count, 1, 1}, {kernel.thread_execution_width, 1, 1})
+            else
+              op.dispatch_1d(count)
+            end
           end
         end
       end

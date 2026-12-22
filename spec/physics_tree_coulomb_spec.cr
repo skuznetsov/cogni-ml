@@ -34,6 +34,62 @@ private def ct_error(actual, reference)
   Math.sqrt(reference.each_with_index.sum { |v, k| (v - actual[k])**2 } / reference.sum { |v| v*v })
 end
 
+private def ct_group_force(f, sites)
+  Array.new(3) { |k| sites.sum { |i| f[3*i + k].to_f64 } }
+end
+
+private def ct_norm(v)
+  Math.sqrt(v.sum { |a| a*a })
+end
+
+# Independent pair polynomial, no traversal, moments or field tensors.
+# Evaluate each unordered pair once, including exceptions in other rows
+# that force these same cells to split.
+private def ct_polynomial(x, q, exceptions, theta, depth)
+  lo = Array.new(3) { |k| q.size.times.min_of { |i| x[3*i + k] } }
+  box = 3.times.max_of { |k| q.size.times.max_of { |i| x[3*i + k] } - lo[k] } * 1.00001_f32
+  centers = (2..depth).map do |level|
+    width = box.to_f64 / (1 << level)
+    positions = Array.new(q.size) do |i|
+      StaticArray(Float64, 3).new do |k|
+        lo[k].to_f64 + (((x[3*i + k].to_f64 - lo[k])/width).floor + 0.5)*width
+      end
+    end
+    {width, positions}
+  end
+  f = Array.new(x.size, 0.0)
+  energy = 0.0
+  q.size.times do |i|
+    i.times do |j|
+      pair = exceptions.find { |e| {e.a, e.b} == {i, j} || {e.b, e.a} == {i, j} }
+      product = pair ? pair.charge_product : q[i].to_f64*q[j]
+      d = StaticArray(Float64, 3).new { |k| x[3*i + k].to_f64 - x[3*j + k] }
+      r = d
+      centers.each do |width, c|
+        delta = StaticArray(Float64, 3).new { |k| c[i][k] - c[j][k] }
+        next unless 2*width < theta*ct_norm(delta)
+        next if exceptions.any? do |e|
+                  (c[e.a] == c[i] && c[e.b] == c[j]) || (c[e.a] == c[j] && c[e.b] == c[i])
+                end
+        r = delta
+        break
+      end
+      u = StaticArray(Float64, 3).new { |k| d[k] - r[k] }
+      r2 = r.sum { |v| v*v }
+      s = 3.times.sum { |k| u[k]*r[k] }/r2
+      t = u.sum { |v| v*v }/r2
+      e = 138.93545764438198*product/Math.sqrt(r2)
+      energy += e*(1 - s + (3*s*s - t + 3*s*t - 5*s*s*s)/2)
+      3.times do |k|
+        g = e/r2 * ((1 - 3*s + 7.5*s*s - 1.5*t)*r[k] + (1 - 3*s)*u[k])
+        f[3*i + k] += g
+        f[3*j + k] -= g
+      end
+    end
+  end
+  {f, energy}
+end
+
 describe ML::Physics::TreeCoulomb do
   it "rejects invalid topology, ambiguous replacements and unsafe opening parameters" do
     q = [0.5_f32, -0.5_f32]
@@ -50,6 +106,53 @@ describe ML::Physics::TreeCoulomb do
   end
 
   {% unless flag?(:cpu_only) %}
+    it "balances two unlike cells without internal forces and differentiates their shared energy" do
+      pending!("no Metal device") unless ML::Metal::Device.init!
+      # The extrema fix the box. Every interaction within either group is
+      # excluded, leaving a single reciprocal pair of level-three cells.
+      x = [0, 0, 0, 0.2, 0.35, 1.1, 0.5, 1.2, 0.8,
+           16, 16, 16, 15, 14.75, 15.5, 14.2, 15, 15, 15, 15, 14.6].map(&.to_f32)
+      q = [1, -0.25, 0.625, -1.5, 0.375, -1, 0.5].map(&.to_f32)
+      pairs = [] of CTPair
+      q.size.times do |i|
+        i.times do |j|
+          pairs << CTPair.new(i, j, 0.0, 0.0, 0.0) if (i < 3) == (j < 3)
+        end
+      end
+      [false, true].each do |mutual|
+        solver = CT.new(q, mutual: mutual, exceptions: pairs)
+        begin
+          r = solver.evaluate(x)
+          a = ct_group_force(r.forces, 0...3)
+          b = ct_group_force(r.forces, 3...7)
+          balance = ct_norm(a.zip(b).map { |u, v| u + v })/(ct_norm(a) + ct_norm(b))
+          if ENV["COGNI_TREE_METRICS"]? == "1"
+            puts "mutual=#{mutual} isolated_cell_imbalance=#{balance}"
+          end
+          unless mutual
+            balance.should be > 1e-5 # Negative control: the old walk is not symmetric.
+            next
+          end
+          balance.should be < 1e-6
+          ct_norm(a).should be > 0.1
+          r.accepted_cells.should eq(7)
+          r.direct_interactions.should eq(3*2 + 4*3)
+          r.represented_interactions.should eq(7*6)
+          # Displace off-center atoms in both cells without moving the box.
+          [3, 7, 14, 15, 19].each do |k|
+            h = 0.03125_f32
+            plus, minus = x.dup, x.dup
+            plus[k] += h
+            minus[k] -= h
+            fd = (solver.evaluate(minus).energy - solver.evaluate(plus).energy)/(2*h)
+            r.forces[k].should be_close(fd, 0.0002)
+          end
+        ensure
+          solver.close
+        end
+      end
+    end
+
     it "covers every source and matches the Float64 sum across changing frames" do
       pending!("no Metal device") unless ML::Metal::Device.init!
       rng = Random.new(209)
@@ -58,8 +161,8 @@ describe ML::Physics::TreeCoulomb do
         [i % 7, (i // 7) % 6, i // 42].map { |v| (v * 0.125 + 0.025 * rng.rand).to_f32 }
       end
       pairs = [CTPair.new(0, 1, 0.0, 0.0, 0.0), CTPair.new(209, 0, -0.2, 0.0, 0.0)]
-      [0.0, 0.35].each do |theta|
-        solver = CT.new(q, theta: theta, exceptions: pairs)
+      [{0.0, false}, {0.35, false}, {0.35, true}].each do |theta, mutual|
+        solver = CT.new(q, theta: theta, mutual: mutual, exceptions: pairs)
         begin
           [x, x.reverse.map { |v| v*1.75_f32 - 2.0_f32 }].each do |xyz|
             f, energy, scale = ct_oracle(xyz, q, pairs)
@@ -76,7 +179,18 @@ describe ML::Physics::TreeCoulomb do
             force_error = ct_error(result.forces, f)
             energy_error = (result.energy - energy).abs / scale
             if ENV["COGNI_TREE_METRICS"]? == "1"
-              puts "theta=#{theta} force_l2=#{force_error} energy_over_absolute_sum=#{energy_error}"
+              puts "theta=#{theta} mutual=#{mutual} force_l2=#{force_error} energy_over_absolute_sum=#{energy_error}"
+            end
+            if mutual
+              approx, potential = ct_polynomial(xyz, q, pairs, theta, 5)
+              if ENV["COGNI_TREE_METRICS"]? == "1"
+                puts "gpu_vs_polynomial=#{ct_error(result.forces, approx)} polynomial_vs_direct=#{ct_error(approx, f)}"
+              end
+              ct_error(result.forces, approx).should be < 2e-5
+              ((result.energy - potential).abs/scale).should be < 2e-5
+              net = ct_norm(ct_group_force(result.forces, 0...q.size))
+              scale_f = q.size.times.sum { |i| ct_norm(ct_group_force(result.forces, i..i)) }
+              (net/scale_f).should be < 1e-6
             end
             force_error.should be < limit
             energy_error.should be < limit
@@ -100,8 +214,8 @@ describe ML::Physics::TreeCoulomb do
         nonbonded: particles, exceptions: pairs)
       begin
         reference = window.run(x.map(&.to_f64), Array.new(x.size, 0.0), [] of Float64)
-        [2, 6].each do |depth|
-          solver = CT.new(q, theta: 1e-6, depth: depth, exceptions: pairs)
+        [{2, false}, {6, false}, {2, true}, {6, true}].each do |depth, mutual|
+          solver = CT.new(q, theta: 1e-6, depth: depth, mutual: mutual, exceptions: pairs)
           begin
             result = solver.evaluate(x)
             result.accepted_cells.should eq(0)
@@ -117,6 +231,33 @@ describe ML::Physics::TreeCoulomb do
       end
     end
 
+    it "replays every near range on overflow, including literal exceptions beyond the cache" do
+      pending!("no Metal device") unless ML::Metal::Device.init!
+      # At depth 5, alternate far and forced-open leaves in Morton order.
+      # Origin has 256 disjoint single-leaf exception spans plus itself.
+      x = [0_f32, 0_f32, 0_f32]
+      pairs = [] of CTPair
+      expected = Array.new(3, 0.0)
+      512.times do |i|
+        p = [i % 8, (i // 8) % 8, i // 64].map { |v| i == 511 ? 32_f32 : 24.5_f32 + v }
+        x.concat(p)
+        next if i.odd?
+        pairs << CTPair.new(i + 1, 0, 0.25, 0.0, 0.0)
+        d = ct_norm(p.map(&.to_f64))
+        3.times { |k| expected[k] -= 138.93545764438198 * 0.25 * p[k] / (d*d*d) }
+      end
+      solver = CT.new(Array.new(513, 0_f32), mutual: true, exceptions: pairs)
+      begin
+        r = solver.evaluate(x)
+        r.accepted_cells.should be > 0
+        r.represented_interactions.should eq(513*512)
+        ct_error(r.forces, expected).should be < 2e-5
+        ct_norm(ct_group_force(r.forces, 0...513)).should be < 1e-5
+      ensure
+        solver.close
+      end
+    end
+
     it "publishes every row across command boundaries, including a one-row tail" do
       pending!("no Metal device") unless ML::Metal::Device.init!
       n = 8193
@@ -124,8 +265,8 @@ describe ML::Physics::TreeCoulomb do
       q[0], q[-1] = 1_f32, -1_f32
       x = (0...n).flat_map { |i| [i % 32, (i // 32) % 32, i // 1024].map(&.to_f32) }
       exception = CTPair.new(n - 1, 0, -0.5, 0.0, 0.0)
-      [0.0, 0.35].each do |theta|
-        solver = CT.new(q, theta: theta, exceptions: [exception])
+      [{0.0, false}, {0.35, false}, {0.35, true}].each do |theta, mutual|
+        solver = CT.new(q, theta: theta, mutual: mutual, exceptions: [exception])
         begin
           result = solver.evaluate(x, profile_gpu: true)
           result.command_buffers.should eq(2)
@@ -169,25 +310,27 @@ describe ML::Physics::TreeCoulomb do
       x = [0, 0, 0, 9.875, 10, 10, 10.125, 10, 10, 16, 16, 16].map(&.to_f32)
       q = [1, 2, 0, 0].map(&.to_f32)
       pairs = [CTPair.new(1, 0, 0.0, 0.0, 0.0), CTPair.new(0, 2, -0.4, 0.0, 0.0)]
-      solver = CT.new(q, exceptions: pairs)
-      begin
-        f, e, _ = ct_oracle(x, q, pairs)
-        result = solver.evaluate(x)
-        result.energy.should be_close(e, 2e-5)
-        ct_error(result.forces, f).should be < 2e-5
-      ensure
-        solver.close
+      [false, true].each do |mutual|
+        solver = CT.new(q, exceptions: pairs, mutual: mutual)
+        begin
+          f, e, _ = ct_oracle(x, q, pairs)
+          result = solver.evaluate(x)
+          result.energy.should be_close(e, 2e-5)
+          ct_error(result.forces, f).should be < 2e-5
+        ensure
+          solver.close
+        end
       end
     end
 
     it "rejects active coincidences and bad input, but not exclusions or a single site" do
       pending!("no Metal device") unless ML::Metal::Device.init!
-      [0.0, 0.35].each do |theta|
+      [{0.0, false}, {0.35, false}, {0.35, true}, {0.0, true}].each do |theta, mutual|
         q = [1_f32, -1_f32]
         x = Array.new(6, 0_f32)
-        solver = CT.new(q, theta: theta, depth: 2)
-        excluded = CT.new(q, theta: theta, exceptions: [CTPair.new(0, 1, 0.0, 0.0, 0.0)])
-        single = CT.new(q.first(1), theta: theta)
+        solver = CT.new(q, theta: theta, depth: 2, mutual: mutual)
+        excluded = CT.new(q, theta: theta, mutual: mutual, exceptions: [CTPair.new(0, 1, 0.0, 0.0, 0.0)])
+        single = CT.new(q.first(1), theta: theta, mutual: mutual)
         begin
           expect_raises(ArgumentError) { solver.evaluate(x.first(3)) }
           expect_raises(ArgumentError) { solver.evaluate(x.map { Float32::NAN }) }
