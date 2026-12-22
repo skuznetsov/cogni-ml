@@ -78,7 +78,9 @@ def test_paired_noise_and_reference_do_not_alias():
     assert not torch.equal(c, a) and torch.equal(d, b)
 
 
-@pytest.mark.parametrize("filename", ["prompts.json", "motion-first.json"])
+@pytest.mark.parametrize(
+    "filename", ["prompts.json", "motion-first.json", "marked.json"]
+)
 def test_fixture_is_one_full_action_with_direction_as_only_change(filename):
     captions = json.loads(
         (Path(__file__).parent / "fixtures/hy_box_i2v" / filename).read_text()

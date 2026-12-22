@@ -81,7 +81,7 @@ def inputs(root):
     fixtures = Path(__file__).resolve().parents[1] / "spec/fixtures/hy_box_i2v"
     if not any(
         captions == json.loads((fixtures / name).read_text())
-        for name in ("prompts.json", "motion-first.json")
+        for name in ("prompts.json", "motion-first.json", "marked.json")
     ):
         raise ValueError("This probe only supports the fixed single-action fixtures")
     pair, changed = film.read_text(root)

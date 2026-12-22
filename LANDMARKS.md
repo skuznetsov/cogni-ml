@@ -6,6 +6,19 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab HyNomas marked-box motion, 2026-12-21]
+
+[Cross-color block 39 test](docs/hy_box_i2v_subspace.md#results-on-the-marked-fixtures).
+In 18 decoded clips, rank-128 direction deltas steered the first step
+more strongly than a norm-matched random projection. On 9017 the red
+box turned, on 35161 it returned, and on 52489 two plus signs persisted
+for 42 frames despite a first-step projection coefficient of 0.981.
+Penalizing appearance contrast left 53 double-print frames. Whole-state
+transfer turned the paint blue on 35161 while retaining the plus.
+Test coefficient replacement against addition and track object count,
+paint, print and full trajectories separately. Refresh for new fixtures,
+weights, schedule, decoder or tracker.
+
 ### [Scene Lab HyNomas motion components, 2026-12-21]
 
 [Paired first-step interventions in blocks 24–39](docs/hy_box_i2v_sparse.md).

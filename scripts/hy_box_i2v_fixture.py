@@ -62,7 +62,42 @@ def aim(o, height):
     )
 
 
-def render(path):
+def emblem(cube, kind):
+    """Opaque white ink on the front, in cube-local coordinates."""
+    if kind == "red":
+        a, b = 0.31, 0.094
+        points = [
+            (-b, -a),
+            (b, -a),
+            (b, -b),
+            (a, -b),
+            (a, b),
+            (b, b),
+            (b, a),
+            (-b, a),
+            (-b, b),
+            (-a, b),
+            (-a, -b),
+            (-b, -b),
+        ]
+        faces = [tuple(range(len(points)))]
+    else:
+        n = 96
+        points = [
+            (r * math.cos(t * math.tau / n), r * math.sin(t * math.tau / n))
+            for r in (0.31, 0.17)
+            for t in range(n)
+        ]
+        faces = [(i, (i + 1) % n, n + (i + 1) % n, n + i) for i in range(n)]
+    mesh = bpy.data.meshes.new("Printed mark")
+    mesh.from_pydata([(x, -0.551, z) for x, z in points], [], faces)
+    ink = bpy.data.objects.new("Plus" if kind == "red" else "Ring", mesh)
+    bpy.context.scene.collection.objects.link(ink)
+    ink.parent = cube
+    ink.data.materials.append(material("White ink", (0.94, 0.94, 0.94)))
+
+
+def render(path, marked=None):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     s = bpy.context.scene
     s.render.engine = "CYCLES"
@@ -77,10 +112,15 @@ def render(path):
     s.world.color = (0.38, 0.4, 0.45)
     for i in range(-5, 12):
         box((0, 0.93 * i, -0.09), (15, 0.928, 0.18), oak(i), 0.007)
-    cube = box(
-        (0, 0, 0.55), (1.1,) * 3, material("Vermilion", (0.64, 0.011, 0.005)), 0.033
+    paint = (
+        material("Cobalt", (0.005, 0.072, 0.72))
+        if marked == "blue"
+        else material("Vermilion", (0.64, 0.011, 0.005))
     )
+    cube = box((0, 0, 0.55), (1.1,) * 3, paint, 0.033)
     cube.rotation_euler.z = math.radians(-10)
+    if marked:
+        emblem(cube, marked)
     bpy.ops.object.camera_add(location=(0, -7.3, 3.8))
     s.camera = bpy.context.object
     s.camera.data.lens = 48
@@ -95,7 +135,13 @@ def render(path):
 
 
 if __name__ == "__main__":
-    target = Path(sys.argv[sys.argv.index("--") + 1]).resolve()
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--marked", choices=["red", "blue"])
+    args = parser.parse_args(sys.argv[sys.argv.index("--") + 1 :])
+    target = args.output.resolve()
     if target.exists():
         raise FileExistsError(target)
-    render(target)
+    render(target, args.marked)
