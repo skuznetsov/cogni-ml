@@ -201,14 +201,14 @@ def mark_track(rows, symbol):
     return centers
 
 
-def matched_motion(rows_by_op, lag=12):
+def matched_motion(rows_by_op, lag=12, ops=OPS):
     arrays = np.array(
         [
             [
                 r["table_xy"][0] if r["table_xy"] is not None else np.nan
                 for r in rows_by_op[op]
             ]
-            for op in OPS
+            for op in ops
         ]
     )
     common = np.isfinite(arrays).all(axis=0)
@@ -228,7 +228,7 @@ def matched_motion(rows_by_op, lag=12):
     velocity = np.array(
         [(arrays[:, i] - arrays[:, i - lag]) * 24 / lag for i in windows]
     ).T
-    for j, op in enumerate(OPS):
+    for j, op in enumerate(ops):
         err = centered[j, common] - centered[0, common]
         ve = velocity[j] - velocity[0] if windows else np.array([])
         out["operations"][op] = dict(
@@ -268,13 +268,13 @@ def background(source, frames, rows, refbox):
     return values
 
 
-def paired_background(frames, rows, refboxes):
+def paired_background(frames, rows, refboxes, ops=OPS):
     """Compare all arms on the same registered background pixels per frame."""
     outside = np.logical_and.reduce([_mask_box(b).astype(bool) for b in refboxes])
     result = []
     for i in range(len(rows["donor"])):
         aligned, masks = {}, [outside]
-        for op in OPS:
+        for op in ops:
             row = rows[op][i]
             if (
                 row["duplicate_component"]
@@ -288,7 +288,7 @@ def paired_background(frames, rows, refboxes):
             aligned[op] = image
             masks.append(support)
         keep = np.logical_and.reduce(masks)
-        if len(aligned) != len(OPS) or keep.mean() < 0.25:
+        if len(aligned) != len(ops) or keep.mean() < 0.25:
             result.append(None)
             continue
         donor = aligned["donor"][keep].astype(np.float32)
@@ -299,7 +299,7 @@ def paired_background(frames, rows, refboxes):
                     op: float(
                         np.abs(aligned[op][keep].astype(np.float32) - donor).mean()
                     )
-                    for op in ("plain", "context")
+                    for op in ops[1:]
                 },
             )
         )
@@ -387,8 +387,18 @@ def score_seed(root, seed, sources, records, shapes):
         json.loads((folder / "run.json").read_text()),
         cases,
     )
+    return dict(
+        seed=seed,
+        norm_match=norm,
+        state_diagnostics=probe["shifted"],
+        **compare(cases, frames, sources, shapes),
+    )
+
+
+def compare(cases, frames, sources, shapes, ops=OPS):
+    """Use the same detectors and common time windows for every arm."""
     operations, all_rows, centers, refboxes = {}, {}, {}, []
-    for op in OPS:
+    for op in ops:
         color = "blue" if op == "donor" else "red"
         rows, refbox = measure(sources[color], frames[op], shapes, color)
         refboxes.append(refbox)
@@ -456,13 +466,10 @@ def score_seed(root, seed, sources, records, shapes):
             background=bg,
         )
     return dict(
-        seed=seed,
-        norm_match=norm,
-        state_diagnostics=probe["shifted"],
         operations=operations,
-        matched_motion=matched_motion(all_rows),
-        matched_print_motion=matched_motion(centers),
-        paired_background=paired_background(frames, all_rows, refboxes),
+        matched_motion=matched_motion(all_rows, ops=ops),
+        matched_print_motion=matched_motion(centers, ops=ops),
+        paired_background=paired_background(frames, all_rows, refboxes, ops=ops),
     )
 
 

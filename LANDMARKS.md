@@ -6,6 +6,19 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab HyNomas measured red coordinates, 2026-12-22]
+
+[Matched block-39 substitution and four-arm decoded comparisons](docs/hy_box_i2v_measured.md).
+The measured red target at fixed blue x3 reproduced the earlier blind
+hash on all three shifted seeds. BF16 update norms agreed within
+0.00105%. The extra side mark on 52489 cleared (73 to zero flagged
+frames). The fragmented side mark on 35161, its 24-frame delay to
+10 px of travel and the 21-frame early stop on 9017 remained.
+The measured clips retained red and the front plus on 329/329 tracked
+frames. Prediction error alone cannot explain these timing failures.
+Next read the same target at live red x3. Recheck if the fixture,
+conditioning, basis, weights, sampling, decoder or metrics change.
+
 ### [Scene Lab HyNomas shifted block 39 inversion, 2026-12-22]
 
 [Contextual inversion, matched BF16 norm and decoded trajectories](docs/hy_box_i2v_context.md).

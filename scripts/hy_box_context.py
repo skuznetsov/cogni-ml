@@ -143,6 +143,10 @@ class Recipient:
             name: net.load_predictor(self.root / "nets", seed, self.u, kind=name)
             for name in ("context", "pointwise")
         }
+        self.load_states(source, meta, arm, record, ARMS)
+        return dict.fromkeys(ARMS, (self.original,) * 8)
+
+    def load_states(self, source, meta, arm, record, arms):
         self.donors = {
             s: transfer.read_state(source, meta["states"][str(s)], s)[0]
             for s in range(1, 4)
@@ -157,15 +161,14 @@ class Recipient:
             raise ValueError("Unmatched donor latent")
         self.x3 = torch.from_numpy(x).to(model.DEVICE, model.DTYPE)
         self.x_hash = arm["steps"][1]["sha256"]
-        self.prefix, self.edits = {}, {k: {} for k in ARMS}
+        self.prefix, self.edits = {}, {k: {} for k in arms}
         self.stats = dict(
-            seed=seed,
+            seed=self.seed,
             basis=record["sha256"],
             x3=self.x_hash,
             donor_states=meta["states"],
             injections=self.edits,
         )
-        return dict.fromkeys(ARMS, (self.original,) * 8)
 
     def prepare(self, forward, captions, initial):
         self.name, self.step = "anchor", 3
