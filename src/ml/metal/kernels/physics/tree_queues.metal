@@ -110,6 +110,9 @@ kernel void tc_queued_simd(device const float4 *sources [[buffer(0)]],
                          constant uint &minimum [[buffer(20)]],
                          device const uint4 *heads [[buffer(21)]],
                          device const uint2 *entries [[buffer(22)]],
+#ifdef TC_DENSE_ADAPTIVE
+                         device uint *active_parts [[buffer(23)]],
+#endif
                          uint group [[threadgroup_position_in_grid]],
                          uint lane [[thread_index_in_simdgroup]]) {
     uint part = group % TC_DENSE_GROUPS;
@@ -122,7 +125,16 @@ kernel void tc_queued_simd(device const float4 *sources [[buffer(0)]],
     uint4 head = heads[slot];
     bool queued = head.x != ~0u;
     // An overflow recovers the full original list once, not once per part.
+    uint stride = TC_DENSE_GROUPS;
+#ifdef TC_DENSE_ADAPTIVE
+    // One group per 32 source tiles, rounded up. Each eligible leaf has
+    // at least 16 ranks, so the flags never overlap a neighboring leaf.
+    stride = queued ? min(stride, (head.z+31u)/32u) : 1u;
+    if (lane == 0) active_parts[first+part] = uint(part < stride);
+    if (part >= stride) return;
+#else
     if (queued ? part >= head.z : part != 0) return;
+#endif
     uint count = queued ? head.z : fields[leaf].near_count;
     uint start = queued ? head.x+head.y : slot*capacity;
     bool rewalk = !queued && count > capacity;
@@ -143,7 +155,7 @@ kernel void tc_queued_simd(device const float4 *sources [[buffer(0)]],
     float4 x = sources[safe], sum = 0, correction = 0;
     uint pairs = 0, error = 0;
     TCWalk walk = {1,1};
-    for (uint p = part; rewalk || p < count; p += queued ? TC_DENSE_GROUPS : 1u) {
+    for (uint p = part; rewalk || p < count; p += queued ? stride : 1u) {
         uint2 span;
         if (rewalk) {
             span = tc_rewalk_near(walk,key,depth,theta2,nodes,ids,ranks,offsets,exceptions,crossings,indexed);

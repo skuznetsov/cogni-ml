@@ -157,13 +157,16 @@ end
 
 symmetric = ARGV == ["--crosses", "--index", "--symmetric"]
 simd_mode = case ARGV
-            when ["--crosses", "--index", "--queued-simd"]  then :queued_simd
-            when ["--crosses", "--index", "--queued-simd2"] then :queued_simd2
-            when ["--crosses", "--index", "--queued-simd4"] then :queued_simd4
+            when ["--crosses", "--index", "--queued-simd"]     then :queued_simd
+            when ["--crosses", "--index", "--queued-simd2"]    then :queued_simd2
+            when ["--crosses", "--index", "--queued-simd4"]    then :queued_simd4
+            when ["--crosses", "--index", "--queued-simd8"]    then :queued_simd8
+            when ["--crosses", "--index", "--queued-simd16"]   then :queued_simd16
+            when ["--crosses", "--index", "--queued-adaptive"] then :queued_adaptive
             end
 queued = !simd_mode.nil? || ARGV == ["--crosses", "--index", "--queued"]
 hybrid = queued || ARGV == ["--crosses", "--index", "--hybrid"]
-raise "Usage: profile [--crosses [--index [--symmetric|--hybrid|--queued|--queued-simd[2|4]]]]" unless ARGV.empty? || ARGV == ["--crosses"] || ARGV == ["--crosses", "--index"] || symmetric || hybrid
+raise "Usage: profile [--crosses [--index [--symmetric|--hybrid|--queued|--queued-simd[2|4|8|16]|--queued-adaptive]]]" unless ARGV.empty? || ARGV == ["--crosses"] || ARGV == ["--crosses", "--index"] || symmetric || hybrid
 indexed = ARGV.includes?("--index")
 packed = !ARGV.empty?
 charges = unpack(SITES)

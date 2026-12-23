@@ -42,11 +42,19 @@ module ML::Physics
 
     private def dense_groups
       case @near_mode
-      when :queued_simd  then 1
-      when :queued_simd2 then 2
-      when :queued_simd4 then 4
-      else                    0
+      when :queued_simd                     then 1
+      when :queued_simd2                    then 2
+      when :queued_simd4                    then 4
+      when :queued_simd8                    then 8
+      when :queued_simd16, :queued_adaptive then 16
+      else                                       0
       end
+    end
+
+    # Stripe zero belongs to the sparse pass. No two dense groups share
+    # a floating-point destination, including on short queues.
+    private def near_stripes
+      Math.max(STRIPES, 1 + dense_groups)
     end
 
     private def queued_near?
@@ -74,7 +82,7 @@ module ML::Physics
       unless @near_mode == :baseline || (@mutual && @theta > 0 && (@near_mode.in?(:morton, :threadgroup) || striped_near? || GROUPED_MODES.has_key?(@near_mode)))
         raise ArgumentError.new("unknown near mode or packed mode without a positive mutual opening")
       end
-      if striped_near? && @n > Int32::MAX // (4*STRIPES)
+      if striped_near? && @n > Int32::MAX // (4*near_stripes)
         raise ArgumentError.new("symmetric Coulomb scratch too large")
       end
       if group_targets && !(GROUPED_MODES.has_key?(@near_mode) && group_targets.in?(2, 4, 8, 16))
@@ -231,8 +239,9 @@ module ML::Physics
 
       private def pipeline(name)
         source = case
-                 when name.in?("queued_simd2", "queued_simd4")
-                   "#define TC_DENSE_GROUPS #{dense_groups}\n#define tc_queued_simd tc_#{name}\n" + QUEUED
+                 when dense_groups > 1 && name == @near_mode.to_s
+                   adaptive = @near_mode == :queued_adaptive ? "#define TC_DENSE_ADAPTIVE 1\n" : ""
+                   adaptive + "#define TC_DENSE_GROUPS #{dense_groups}\n#define tc_queued_simd tc_#{name}\n" + QUEUED
                  when name.starts_with?("queue")     then QUEUED
                  when name.starts_with?("hybrid")    then HYBRID
                  when name.starts_with?("symmetric") then SYMMETRIC
@@ -367,12 +376,13 @@ module ML::Physics
       # Scratch is shared across all rank batches in a frame. Clear once,
       # then publish forces only after the last cross-batch reaction.
       private def clear_symmetric(graph)
-        scratch = reserve(:partial, 4*STRIPES*@n, StorageMode::Private)
+        scratch = reserve(:partial, 4*near_stripes*@n, StorageMode::Private)
+        reserve(:adaptive_widths, @n) if @near_mode == :queued_adaptive
         tallies = reserve(:tallies, 4*@n)
         hybrid = split_near?
         graph.add_op(pipeline(queued_near? ? "queued_clear" : "#{@near_mode}_clear")) do |op|
           op.buffer(scratch, 0, Access::Write).buffer(tallies, 1, Access::Write)
-          op.value(STRIPES.to_u32, 2)
+          op.value(near_stripes.to_u32, 2)
           if hybrid
             op.buffer(@buffers[:keys], 3).buffer(@buffers[:ids], 4).buffer(@buffers[:nodes], 5)
             op.value(@depth.to_u32, 6).value(HYBRID_MIN.to_u32, 7)
@@ -410,12 +420,12 @@ module ML::Physics
       private def finish_symmetric(graph)
         b = @buffers
         kernel = pipeline("symmetric_finish")
-        raise "unsupported symmetric reduction width" if kernel.thread_execution_width < STRIPES
+        raise "unsupported symmetric reduction width" if kernel.thread_execution_width < near_stripes
         graph.add_op(kernel) do |op|
           op.buffer(b[:partial], 0).buffer(b[:tallies], 1).buffer(b[:sources], 2)
           op.buffer(b[:ids], 3).buffer(b[:keys], 4).buffer(b[:nodes], 5).buffer(b[:fields], 6)
           op.buffer(b[:out], 7, Access::Write).buffer(b[:counts], 8, Access::Write)
-          op.value(@depth.to_u32, 9).value(STRIPES.to_u32, 10)
+          op.value(@depth.to_u32, 9).value(near_stripes.to_u32, 10)
           op.dispatch_threadgroups({@n, 1, 1}, {kernel.thread_execution_width, 1, 1})
         end
       end
@@ -461,13 +471,14 @@ module ML::Physics
             op.value((@theta*@theta).to_f32, 10)
             op.value(base.to_u32, 11)
             if symmetric
-              op.value(STRIPES.to_u32, 16)
+              op.value(near_stripes.to_u32, 16)
               op.buffer(b[:dense], 19) if hybrid
               if queued_near?
                 op.buffer(b[:queue_heads], 21).buffer(b[:queue_entries], 22)
               end
               if dense
                 op.value(HYBRID_MIN.to_u32, 20)
+                op.buffer(b[:adaptive_widths], 23, Access::Write) if @near_mode == :queued_adaptive
                 op.threadgroup_memory(128 * 16) if groups.zero?
                 blocks = (count + HYBRID_MIN - 1) // HYBRID_MIN
                 op.dispatch_threadgroups({blocks * Math.max(1, groups), 1, 1}, {dense_threads, 1, 1})

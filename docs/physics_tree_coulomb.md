@@ -914,6 +914,87 @@ Research only; the dense-pass gain did not win the whole comparison.
 Recheck with other workloads or devices. Run `python3 RUN/verify.py RUN`
 from this checkout to check the raw profiles, counters and timing ledger.
 
+## Wider directed queues: final scheduling check
+
+Run tag: `7st6-tree-simd-wide-551668b5-20261223T0348Z`. Opt-in only:
+compare indexed2 and the four-group control with 8, 16 and adaptive
+independent SIMD groups per dense leaf (`--queued-wide`). Adaptive
+launches 16 groups, enabling ceil(dense tiles / 32), capped at 16;
+inactive groups return. Overflow still recovers the unsplit list once.
+Reserve stripe 0 for sparse contributions and a distinct stripe per
+group. Include clear, reduction and adaptive activity recording in the
+window. Test uneven tails, reuse, overflow, exclusions, per-rank ownership
+and the active mask against original ranges. No potential or tree change.
+
+Repeat the split benchmark's two processes per roster and ten balanced
+orders per process, one build plus three hits, with the same numerical
+checks, direct oracle and force-balance diagnostics. Require lower median
+whole-window GPU and wall times than indexed2 on both rosters, reproduced
+in both processes, with comparable accuracy and balance. Otherwise keep
+indexed2 for subsequent experiments and stop tuning this path.
+
+### Wide results on Apple M2 Max
+
+Keep indexed2 for subsequent work and pause queue tuning. Every new
+variant beat four groups in all 40 paired GPU windows but lost all 40
+to indexed2. Indexed2 won on both GPU and wall medians in each process.
+No library default or potential changed. The test used 147,982 7ST6
+positions with synthetic charges, not a parameterized ribosome.
+
+Release `--queued-wide`, with and without `--bonded`. Median GPU / wall
+ms per four-frame window, 20 windows per cell (200 total), non-exclusive
+GPU. Each process used one warm-up per mode, then the balanced orders
+above. Profiling and direct comparisons were outside the timers.
+
+| Mode | No exclusions | 160,968 exclusions |
+|---|---:|---:|
+| Indexed2 | 106.31 / 110.14 | 114.91 / 118.50 |
+| 4 groups | 180.23 / 184.24 | 185.77 / 189.81 |
+| 8 groups | 166.11 / 170.07 | 171.05 / 174.94 |
+| 16 groups | 160.12 / 163.98 | 165.30 / 168.95 |
+| Adaptive | 163.37 / 167.22 | 168.48 / 172.36 |
+
+The adaptive pass used all widths from 1 to 16 (42,477 active groups
+across 4,593 eligible leaves, mean 9.25). Per-leaf activity matched a
+separate reconstruction from the original near ranges. Every queue mode
+covered the same 1,287,161 dense tiles without fallback, with 677,052,146
+dense and 602,181,664 sparse directed visits on the final frame.
+
+Maximum relative errors vs direct on the retained final frames and
+maximum normalized force imbalance (all four retained frames per
+process; masked two-group check on the first reuse frame):
+
+| Roster / mode | Force L2 | Energy | Net / sum of norms | Masked group imbalance |
+|---|---:|---:|---:|---:|
+| Plain / indexed2 | 2.170e-4 | 6.719e-5 | 5.75e-10 | 5.32e-6 |
+| Plain / 8 | 2.170e-4 | 6.506e-5 | 5.00e-10 | 5.27e-6 |
+| Plain / 16 | 2.170e-4 | 6.554e-5 | 5.84e-10 | 3.45e-6 |
+| Plain / adaptive | 2.170e-4 | 6.588e-5 | 5.69e-10 | 4.85e-6 |
+| Bonded / indexed2 | 3.828e-4 | 2.593e-5 | 8.04e-10 | 4.95e-6 |
+| Bonded / 8 | 3.828e-4 | 2.601e-5 | 6.94e-10 | 4.30e-6 |
+| Bonded / 16 | 3.828e-4 | 2.610e-5 | 6.88e-10 | 4.23e-6 |
+| Bonded / adaptive | 3.828e-4 | 2.621e-5 | 7.01e-10 | 2.46e-6 |
+
+Relative frame deltas vs indexed2 stayed below 2.51e-6. Force error vs
+32 Float64 rows was below 3.91e-4. Masked group force error vs direct
+reached 0.952% despite the small imbalance. In a separate 65-leaf test,
+15 isolated pairs per new mode (including exclusions and replacements)
+gave exactly opposing endpoint forces and zero spectator forces. This
+does not imply exact pairwise cancellation across the approximate tree.
+
+With exclusions, separate Metal profiles (six sampled windows per
+variant) put the dense pass at 74.82 / 68.83 / 71.86 ms for 8 / 16 /
+adaptive groups. Sparse work still took 45.79–45.84 ms and the field
+pass 36.39–36.49 ms. The two near passes alone took 114.60 ms together
+at 16 groups, about as long as the entire indexed2 window. This is a
+workload-specific scheduling result, not a general GPU limit.
+
+The run directory under `/opt/biodata_ssd/folding/artifacts/workspace-main/autoresearch_folding`
+contains the commands and source hashes in `report.json`, timings in
+`results.tsv`, raw counters in `profiles.json` and the isolated pair
+probe. Run `python3 RUN/verify.py RUN` from the measured checkout with
+the same bridge object to recheck the saved results.
+
 ## Earlier directed benchmark on Apple M2 Max
 
 Seven focused tests passed on Metal. Across two frames of 210 mixed sites,

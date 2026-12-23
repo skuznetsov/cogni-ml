@@ -16,6 +16,10 @@ private alias QueuePair = ML::Physics::HarmonicWindow::PairException
     def queued_spec_tallies
       @buffers[:tallies].contents.as(UInt32*).to_slice(4*@n).to_a
     end
+
+    def queued_spec_adaptive_widths
+      @buffers[:adaptive_widths].contents.as(UInt32*).to_slice(@n).to_a
+    end
   end
 {% end %}
 
@@ -70,7 +74,41 @@ describe "queued mutual Coulomb near pairs" do
   end
 
   {% unless flag?(:cpu_only) %}
-    [:queued, :queued_simd, :queued_simd2, :queued_simd4].each do |mode|
+    it "selects adaptive widths at dense tile boundaries, including a partial final stripe" do
+      pending!("no Metal device") unless ML::Metal::Device.init!
+      [17, 32, 33, 65, 481].each do |leaves|
+        # Opposite corners fix the root box; the remaining cells are distinct.
+        cells = [0, 511] + (1...512).map { |i| (73*i) % 512 }.reject { |c| c == 511 }.first(leaves - 2)
+        x = cells.flat_map do |cell|
+          (0...16).flat_map do |i|
+            [(cell % 8).to_f32 + i*0.0005_f32, ((cell // 8) % 8).to_f32, (cell // 64).to_f32]
+          end
+        end
+        q = Array.new(16*leaves) { |i| i.even? ? 0.1_f32 : -0.15_f32 }
+        queued = QueueTree.new(q, mutual: true, theta: 0.00001, depth: 3, near_mode: :queued_adaptive)
+        direct = QueueTree.new(q, theta: 0.0)
+        begin
+          result = queued.evaluate(x)
+          queued_compare(result, direct.evaluate(x))
+          stats = queued.queued_spec_stats
+          stats[5].should eq(0)
+          stats[6].should eq(leaves)
+          widths = queued.queued_spec_adaptive_widths
+          active = (leaves + 31) // 32
+          # Every leaf has 16 targets, so its first rank is a multiple of 16.
+          (0...leaves).each do |leaf|
+            (0...16).each do |part|
+              widths[16*leaf + part].should eq(part < active ? 1_u32 : 0_u32)
+            end
+          end
+        ensure
+          queued.close
+          direct.close
+        end
+      end
+    end
+
+    [:queued, :queued_simd, :queued_simd2, :queued_simd4, :queued_simd8, :queued_simd16, :queued_adaptive].each do |mode|
       it "routes only leaves with 16 through 32 sites in #{mode}" do
         pending!("no Metal device") unless ML::Metal::Device.init!
         [15, 16, 32, 33].each do |size|

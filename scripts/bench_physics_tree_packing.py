@@ -3,7 +3,7 @@
 
 The vs_baseline fields and ratios use grouped4 for --sweep and short2 for --fusion,
 and fused2 for --index, or indexed2 for --symmetric, --hybrid, --queued,
---queued-simd and --queued-split.
+--queued-simd, --queued-split and --queued-wide.
 """
 
 import argparse
@@ -47,11 +47,17 @@ SIMD_ORDERS = tuple(itertools.permutations(SIMD_MODES)) * 2
 SPLIT_MODES = ("indexed2", "queued", "queued_simd", "queued_simd2", "queued_simd4")
 SPLIT_ROTATIONS = tuple(tuple(SPLIT_MODES[(i + r) % 5] for i in (0, 1, 4, 2, 3)) for r in range(5))
 SPLIT_ORDERS = SPLIT_ROTATIONS + tuple(order[::-1] for order in SPLIT_ROTATIONS)
+WIDE_MODES = ("indexed2", "queued_simd4", "queued_simd8", "queued_simd16", "queued_adaptive")
+WIDE_ROTATIONS = tuple(tuple(WIDE_MODES[(i + r) % 5] for i in (0, 1, 4, 2, 3)) for r in range(5))
+WIDE_ORDERS = WIDE_ROTATIONS + tuple(order[::-1] for order in WIDE_ROTATIONS)
+WIDE_DIRECTED = WIDE_MODES[1:]
 DIRECTED_MODES = ("queued_simd", "queued_simd2", "queued_simd4")
 QUEUE_MODES = ("queued",) + DIRECTED_MODES
 
 
-def protocol(sweep, fusion, index=False, symmetric=False, hybrid=False, queued=False, queued_simd=False, queued_split=False):
+def protocol(sweep, fusion, index=False, symmetric=False, hybrid=False, queued=False, queued_simd=False, queued_split=False, queued_wide=False):
+    if queued_wide:
+        return WIDE_MODES, WIDE_ORDERS, "indexed2"
     if queued_split:
         return SPLIT_MODES, SPLIT_ORDERS, "indexed2"
     if queued_simd:
@@ -69,9 +75,9 @@ def protocol(sweep, fusion, index=False, symmetric=False, hybrid=False, queued=F
     return (SWEEP_MODES, SWEEP_ORDERS, "grouped4") if sweep else (MODES, ORDERS, "baseline")
 
 
-def read_report(output, xyz, velocity, charges, sweep=False, fusion=False, exclusions=(), index=False, symmetric=False, hybrid=False, queued=False, queued_simd=False, queued_split=False):
-    modes, orders, reference = protocol(sweep, fusion, index, symmetric, hybrid, queued, queued_simd, queued_split)
-    packed_pairs = fusion or index or symmetric or hybrid or queued or queued_simd or queued_split
+def read_report(output, xyz, velocity, charges, sweep=False, fusion=False, exclusions=(), index=False, symmetric=False, hybrid=False, queued=False, queued_simd=False, queued_split=False, queued_wide=False):
+    modes, orders, reference = protocol(sweep, fusion, index, symmetric, hybrid, queued, queued_simd, queued_split, queued_wide)
+    packed_pairs = fusion or index or symmetric or hybrid or queued or queued_simd or queued_split or queued_wide
     offset = 0
 
     def line():
@@ -106,10 +112,15 @@ def read_report(output, xyz, velocity, charges, sweep=False, fusion=False, exclu
                     or s["builds"] != 1 or s["hits"] != STEPS
                     or s["replayed_cells"] < 1 or s["rewalked_cells"] != 0):
                 raise ValueError(f"Invalid resident sample: {s}")
-            if mode in QUEUE_MODES:
+            if mode in QUEUE_MODES + WIDE_DIRECTED:
                 validate_queue(s["queue"], builds=1, hits=STEPS)
             samples[mode].append(s)
 
+    if queued_wide:
+        for window in range(len(orders)):
+            if any(samples[mode][window]["queue"] != samples[WIDE_DIRECTED[0]][window]["queue"]
+                   for mode in WIDE_DIRECTED[1:]):
+                raise ValueError("Wide timed queue coverage mismatch")
     if queued_split:
         for window in range(len(orders)):
             if any(samples[mode][window]["queue"] != samples["queued_simd"][window]["queue"]
@@ -125,6 +136,8 @@ def read_report(output, xyz, velocity, charges, sweep=False, fusion=False, exclu
     mixed = {}
     queue = {}
     simd_queue = {}
+    wide_queues = {}
+    adaptive_groups = None
     represented = ATOM_COUNT * (ATOM_COUNT - 1)
     for mode in modes:
         row = line()
@@ -142,11 +155,13 @@ def read_report(output, xyz, velocity, charges, sweep=False, fusion=False, exclu
                         "strategy": {"ranked2": 3, "fused2": 4, "indexed2": 4}.get(mode, 2 if mode.startswith("short") else 0)}
             if mode == "symmetric":
                 expected = {"threads": work["lanes"], "groups": 8192, "scratch": 0, "strategy": 5}
-            if mode in ("hybrid",) + QUEUE_MODES:
-                groups = {"queued_simd": 1, "queued_simd2": 2, "queued_simd4": 4}.get(mode, 0)
+            if mode in ("hybrid",) + QUEUE_MODES + WIDE_DIRECTED:
+                groups = {"queued_simd": 1, "queued_simd2": 2, "queued_simd4": 4,
+                          "queued_simd8": 8, "queued_simd16": 16, "queued_adaptive": 16}.get(mode, 0)
                 expected = {"threads": 32 if groups else 128, "groups": 512 * (groups or 1),
                             "scratch": 0 if groups else 2048,
-                            "strategy": {"hybrid": 6, "queued": 7, "queued_simd": 8, "queued_simd2": 9, "queued_simd4": 10}[mode],
+                            "strategy": {"hybrid": 6, "queued": 7, "queued_simd": 8, "queued_simd2": 9, "queued_simd4": 10,
+                                         "queued_simd8": 11, "queued_simd16": 12, "queued_adaptive": 13}[mode],
                             "direct_threads": work["lanes"], "direct_groups": 8192, "direct_scratch": 0}
             if row["launch"] != expected:
                 raise ValueError(f"Unexpected packed dispatch: {row['launch']}")
@@ -158,24 +173,35 @@ def read_report(output, xyz, velocity, charges, sweep=False, fusion=False, exclu
                     or counts["owned_pairs"] * 2 != pairs or counts["incoming_pairs"] * 2 != pairs):
                 raise ValueError(f"Symmetric pair ownership mismatch: {counts}")
             symmetry[mode] = counts
-        if mode in ("hybrid",) + QUEUE_MODES:
+        if mode in ("hybrid",) + QUEUE_MODES + WIDE_DIRECTED:
             counts = row["hybrid"]
             if set(counts) != {"dense_owned_pairs", "dense_incoming_pairs", "sparse_directed_pairs", "errors",
                                "expected_dense_directed_pairs", "expected_sparse_directed_pairs"}:
                 raise ValueError(f"Unexpected hybrid counters: {counts}")
             dense, sparse = counts["expected_dense_directed_pairs"], counts["expected_sparse_directed_pairs"]
             if (dense <= 0 or sparse <= 0 or dense % 2 or dense + sparse != sum(work["direct_pairs"])
-                    or counts["dense_owned_pairs"] * (1 if mode in DIRECTED_MODES else 2) != dense
-                    or counts["dense_incoming_pairs"] * 2 != (0 if mode in DIRECTED_MODES else dense)
+                    or counts["dense_owned_pairs"] * (1 if mode in DIRECTED_MODES + WIDE_DIRECTED else 2) != dense
+                    or counts["dense_incoming_pairs"] * 2 != (0 if mode in DIRECTED_MODES + WIDE_DIRECTED else dense)
                     or counts["sparse_directed_pairs"] != sparse or counts["errors"] != 0):
                 raise ValueError(f"Hybrid ownership mismatch: {counts}")
             mixed[mode] = counts
-        if mode in QUEUE_MODES:
+        if mode in QUEUE_MODES + WIDE_DIRECTED:
             current_queue = row["queue"]
             validate_queue(current_queue, builds=1 + len(samples[mode]), hits=STEPS * (1 + len(samples[mode])))
             if any(current_queue[k] != samples[mode][-1]["queue"][k] for k in current_queue if k not in ("builds", "hits")):
                 raise ValueError("Final queue state differs from last timed window")
-            if mode == "queued":
+            if queued_wide:
+                if wide_queues and (current_queue != wide_queues[WIDE_DIRECTED[0]] or mixed[mode] != mixed[WIDE_DIRECTED[0]]):
+                    raise ValueError("Wide directed queue coverage mismatch")
+                wide_queues[mode] = current_queue
+                if mode == "queued_adaptive":
+                    adaptive_groups = row["adaptive_groups"]
+                    if (not isinstance(adaptive_groups, list) or len(adaptive_groups) != 16
+                            or any(type(v) is not int or v < 0 for v in adaptive_groups)
+                            or sum(adaptive_groups) != current_queue["queued_dense_leaves"]
+                            or sum(v > 0 for v in adaptive_groups) < 2):
+                        raise ValueError("Invalid adaptive width histogram")
+            elif mode == "queued":
                 queue = current_queue
             elif mode == "queued_simd":
                 simd_queue = current_queue
@@ -255,7 +281,8 @@ def read_report(output, xyz, velocity, charges, sweep=False, fusion=False, exclu
     paired = {mode: {key: [b[key] / s[key] for b, s in zip(samples[reference], samples[mode])]
                      for key in ("wall_ms", "gpu_ms")} for mode in modes if mode != reference}
     return {"launches": launches, **({"symmetry": symmetry} if symmetric or hybrid else {}),
-            **({"hybrid": mixed} if hybrid or queued or queued_simd or queued_split else {}),
+            **({"hybrid": mixed} if hybrid or queued or queued_simd or queued_split or queued_wide else {}),
+            **({"wide_queue_lifetimes": wide_queues, "adaptive_groups": adaptive_groups} if queued_wide else {}),
             **({"queue_lifetime": queue} if queued or queued_simd or queued_split else {}),
             **({"simd_queue_lifetime": simd_queue} if queued_simd or queued_split else {}),
             **({"simd2_queue_lifetime": simd2_queue, "simd4_queue_lifetime": simd4_queue} if queued_split else {}),
@@ -287,11 +314,12 @@ def main():
     parser.add_argument("--queued", action="store_true", help="Compare indexed2, hybrid and queued near-field evaluation")
     parser.add_argument("--queued-simd", action="store_true", help="Compare indexed2, queued and queued SIMD near-field evaluation")
     parser.add_argument("--queued-split", action="store_true", help="Compare one, two and four independent SIMD groups with indexed2 and queued")
+    parser.add_argument("--queued-wide", action="store_true", help="Compare four, eight, sixteen and adaptive SIMD groups with indexed2")
     parser.add_argument("--bonded", action="store_true", help="Exclude direct bonded pairs for packing comparisons")
     args = parser.parse_args()
-    if sum([args.sweep, args.fusion, args.index, args.symmetric, args.hybrid, args.queued, args.queued_simd, args.queued_split]) > 1 or (args.bonded and not (args.fusion or args.index or args.symmetric or args.hybrid or args.queued or args.queued_simd or args.queued_split)):
+    if sum([args.sweep, args.fusion, args.index, args.symmetric, args.hybrid, args.queued, args.queued_simd, args.queued_split, args.queued_wide]) > 1 or (args.bonded and not (args.fusion or args.index or args.symmetric or args.hybrid or args.queued or args.queued_simd or args.queued_split or args.queued_wide)):
         parser.error("choose one benchmark; --bonded requires a packing comparison")
-    _, orders, reference = protocol(args.sweep, args.fusion, args.index, args.symmetric, args.hybrid, args.queued, args.queued_simd, args.queued_split)
+    _, orders, reference = protocol(args.sweep, args.fusion, args.index, args.symmetric, args.hybrid, args.queued, args.queued_simd, args.queued_split, args.queued_wide)
     xyz = (load_coordinates(args.cif_gz) * np.float32(0.1)).astype("<f4")
     if not np.isfinite(xyz).all() or len(np.unique(xyz, axis=0)) != ATOM_COUNT:
         raise ValueError("Nonfinite or coincident Float32 sites")
@@ -311,11 +339,11 @@ def main():
               "exclusions": metadata, "exclusion_sha256": hashlib.sha256(exclusions.tobytes()).hexdigest(),
               "potential": "unchanged nonperiodic Coulomb", "timing": "resident end-to-end incl packing; GPU elapsed"}
     if args.binary:
-        command = [args.binary] + [f"--{key.replace('_', '-')}" for key in ("fusion", "sweep", "index", "symmetric", "hybrid", "queued", "queued_simd", "queued_split") if getattr(args, key)]
-        payload = struct.pack("<I", len(exclusions)) + exclusions.tobytes() if args.fusion or args.index or args.symmetric or args.hybrid or args.queued or args.queued_simd or args.queued_split else b""
+        command = [args.binary] + [f"--{key.replace('_', '-')}" for key in ("fusion", "sweep", "index", "symmetric", "hybrid", "queued", "queued_simd", "queued_split", "queued_wide") if getattr(args, key)]
+        payload = struct.pack("<I", len(exclusions)) + exclusions.tobytes() if args.fusion or args.index or args.symmetric or args.hybrid or args.queued or args.queued_simd or args.queued_split or args.queued_wide else b""
         proc = subprocess.run(command, input=charges.tobytes() + xyz.tobytes() + velocity.tobytes() + payload,
                               stdout=subprocess.PIPE, check=True)
-        report.update(read_report(proc.stdout, xyz, velocity, charges, args.sweep, args.fusion, exclusions, args.index, args.symmetric, args.hybrid, args.queued, args.queued_simd, args.queued_split))
+        report.update(read_report(proc.stdout, xyz, velocity, charges, args.sweep, args.fusion, exclusions, args.index, args.symmetric, args.hybrid, args.queued, args.queued_simd, args.queued_split, args.queued_wide))
     print(json.dumps(report, separators=(",", ":"), allow_nan=False))
 
 

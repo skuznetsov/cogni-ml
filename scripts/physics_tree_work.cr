@@ -17,21 +17,27 @@ class ML::Metal::ComputeGraph
     builds = @ops.count { |op| op.pipeline.name == "tc_exception_index" }
     raise "Unexpected exception-index build schedule" unless builds == (active && first ? 1 : 0)
     @ops.each do |op|
-      next unless op.pipeline.name.in?("tc_cell_fields", "tc_mutual_packed", "tc_symmetric", "tc_hybrid_direct", "tc_hybrid", "tc_queued_direct", "tc_queued", "tc_queued_simd", "tc_queued_simd2", "tc_queued_simd4")
+      next unless op.pipeline.name.in?("tc_cell_fields", "tc_mutual_packed", "tc_symmetric", "tc_hybrid_direct", "tc_hybrid", "tc_queued_direct", "tc_queued", "tc_queued_simd", "tc_queued_simd2", "tc_queued_simd4", "tc_queued_simd8", "tc_queued_simd16", "tc_queued_adaptive")
       value = op.values.find { |v| v.index == 18 }.not_nil!
       raise "Unexpected crossing lookup" unless IO::ByteFormat::LittleEndian.decode(UInt32, value.data) == (active ? 1 : 0)
     end
   end
 
-  def hybrid_launch(first, last, count, lanes, queued = false, simd_groups = 0)
+  def hybrid_launch(first, last, count, lanes, queued = false, simd_groups = 0, adaptive = false)
     names = @ops.map(&.pipeline.name)
     clear = queued ? "tc_queued_clear" : "tc_hybrid_clear"
     direct_name = queued ? "tc_queued_direct" : "tc_hybrid_direct"
-    dense_name = case simd_groups
-                 when 1 then "tc_queued_simd"
-                 when 2 then "tc_queued_simd2"
-                 when 4 then "tc_queued_simd4"
-                 else        queued ? "tc_queued" : "tc_hybrid"
+    dense_name = if adaptive
+                   "tc_queued_adaptive"
+                 else
+                   case simd_groups
+                   when  1 then "tc_queued_simd"
+                   when  2 then "tc_queued_simd2"
+                   when  4 then "tc_queued_simd4"
+                   when  8 then "tc_queued_simd8"
+                   when 16 then "tc_queued_simd16"
+                   else         queued ? "tc_queued" : "tc_hybrid"
+                   end
                  end
     raise "Unexpected hybrid clear" unless names.count(clear) == (first ? 1 : 0)
     raise "Unexpected queue build" unless names.count("tc_queue_build") == (queued && first ? 1 : 0)
@@ -63,16 +69,27 @@ class ML::Metal::ComputeGraph
     end
     [direct, dense].each do |op|
       stripes = op.values.find { |v| v.index == 16 }.not_nil!
-      raise "Unexpected hybrid stripes" unless IO::ByteFormat::LittleEndian.decode(UInt32, stripes.data) == 8
+      expected_stripes = simd_groups == 8 ? 9 : (simd_groups == 16 ? 17 : 8)
+      raise "Unexpected hybrid stripes" unless IO::ByteFormat::LittleEndian.decode(UInt32, stripes.data) == expected_stripes
     end
     d, h = direct.dispatch.not_nil!, dense.dispatch.not_nil!
     raise "Unexpected hybrid direct dispatch" unless d.tg_size[0] == lanes && d.grid[0] == count && direct.tg_memory == 0
-    raise "Unexpected hybrid dense dispatch" unless h.tg_size[0] == (simd_groups > 0 ? 32 : 128) && h.grid[0] == (count + 15)//16 * Math.max(simd_groups, 1) && dense.tg_memory == (simd_groups > 0 ? 0 : 2048)
-    strategy = case simd_groups
-               when 1 then 8
-               when 2 then 9
-               when 4 then 10
-               else        queued ? 7 : 6
+    multiplier = Math.max(simd_groups, 1)
+    raise "Unexpected hybrid dense dispatch" unless h.tg_size[0] == (simd_groups > 0 ? 32 : 128) && h.grid[0] == (count + 15)//16 * multiplier && dense.tg_memory == (simd_groups > 0 ? 0 : 2048)
+    if adaptive
+      raise "Missing adaptive width binding" unless dense.buffers.any? { |b| b.index == 23 }
+    end
+    strategy = if adaptive
+                 13
+               else
+                 case simd_groups
+                 when  1 then 8
+                 when  2 then 9
+                 when  4 then 10
+                 when  8 then 11
+                 when 16 then 12
+                 else         queued ? 7 : 6
+                 end
                end
     {threads: h.tg_size[0], groups: h.grid[0], scratch: dense.tg_memory, strategy: strategy,
      direct_threads: d.tg_size[0], direct_groups: d.grid[0], direct_scratch: direct.tg_memory}
@@ -119,19 +136,76 @@ class ML::Physics::TreeCoulomb
      incoming_pairs: @n.times.sum(0_u64) { |i| t[4*i + 1].to_u64 }}
   end
 
+  # Reconstruct active SIMD widths from the original near ranges, not queue heads.
+  def profile_adaptive_groups
+    copies = {} of Symbol => ML::MetalBuffer
+    begin
+      [:nodes, :fields, :near].each do |key|
+        copies[key] = ML::MetalBuffer.new(@buffers[key].size, ML::StorageMode::Shared)
+      end
+      ML::Metal::Dispatch.execute_blit do |enc|
+        copies.each { |k, dst| enc.copy_buffer(@buffers[k], 0, dst, 0, dst.size.to_i32) }
+      end
+      nodes = copies[:nodes].contents.as(UInt32*)
+      fields = copies[:fields].contents.as(UInt32*)
+      ranges = copies[:near].contents.as(UInt32*)
+      flags = @buffers[:adaptive_widths].contents.as(UInt32*)
+      length = 1 << (3*@depth)
+      first = (length - 1)//7
+      prefix = Array.new(@n + 1, 0)
+      cursor = 0
+      length.times do |key|
+        leaf = first + key
+        lo, hi = nodes[16*leaf + 7].to_i, nodes[16*leaf + 11].to_i
+        raise "Invalid adaptive partition" unless lo == cursor && lo <= hi <= @n
+        (lo...hi).each { |rank| prefix[rank + 1] = prefix[rank] + ((16..32).includes?(hi - lo) && rank == lo ? 1 : 0) }
+        cursor = hi
+      end
+      raise "Incomplete adaptive partition" unless cursor == @n
+      histogram = Array.new(16, 0)
+      length.times do |key|
+        leaf = first + key
+        lo, hi = nodes[16*leaf + 7].to_i, nodes[16*leaf + 11].to_i
+        next unless (16..32).includes?(hi - lo)
+        nr = fields[24*leaf + 22].to_i
+        raise "Adaptive validation requires cached near ranges" if nr > near_capacity
+        sources = 0
+        nr.times do |r|
+          at = 2*(Math.min(key, lo)*near_capacity + r)
+          a, b = ranges[at].to_i, ranges[at + 1].to_i
+          raise "Invalid adaptive span" unless 0 <= a < b <= @n
+          sources += prefix[b] - prefix[a]
+        end
+        width = Math.min(16, (sources + 31)//32)
+        raise "Invalid adaptive width" unless width > 0
+        16.times do |part|
+          raise "Adaptive part mismatch" unless flags[lo + part] == (part < width ? 1 : 0)
+        end
+        histogram[width - 1] += 1
+      end
+      raise "Adaptive histogram mismatch" unless histogram.sum == profile_queue[:queued_dense_leaves]
+      histogram
+    ensure
+      copies.each_value(&.release)
+    end
+  end
+
   def profile_grouping(index_active = false)
     lanes = pipeline("mutual_packed").thread_execution_width
     @graphs.map_with_index do |graph, i|
       graph.verify_crossing_lookup(index_active, i.zero?)
       count = Math.min(TARGET_BATCH, @n - i*TARGET_BATCH)
-      if @near_mode.in?(:hybrid, :queued, :queued_simd, :queued_simd2, :queued_simd4)
+      if @near_mode.in?(:hybrid, :queued, :queued_simd, :queued_simd2, :queued_simd4, :queued_simd8, :queued_simd16, :queued_adaptive)
         simd_groups = case @near_mode
-                      when :queued_simd  then 1
-                      when :queued_simd2 then 2
-                      when :queued_simd4 then 4
-                      else                    0
+                      when :queued_simd     then 1
+                      when :queued_simd2    then 2
+                      when :queued_simd4    then 4
+                      when :queued_simd8    then 8
+                      when :queued_simd16   then 16
+                      when :queued_adaptive then 16
+                      else                       0
                       end
-        next graph.hybrid_launch(i.zero?, i == @graphs.size - 1, count, lanes, @near_mode != :hybrid, simd_groups)
+        next graph.hybrid_launch(i.zero?, i == @graphs.size - 1, count, lanes, @near_mode != :hybrid, simd_groups, @near_mode == :queued_adaptive)
       end
       if @near_mode == :symmetric
         launch = graph.symmetric_launch(i.zero?, i == @graphs.size - 1, STRIPES)
@@ -175,7 +249,7 @@ class ML::Physics::TreeCoulomb
       end
       raise "Incomplete hybrid partition" unless cursor == @n
       dense = 0_i64
-      dense_by_rank = Array.new(@n, 0_u32) if @near_mode.in?(:queued_simd, :queued_simd2, :queued_simd4)
+      dense_by_rank = Array.new(@n, 0_u32) if @near_mode.in?(:queued_simd, :queued_simd2, :queued_simd4, :queued_simd8, :queued_simd16, :queued_adaptive)
       length.times do |key|
         leaf = first + key
         lo, hi = nodes[16*leaf + 7].to_i, nodes[16*leaf + 11].to_i
@@ -204,7 +278,7 @@ class ML::Physics::TreeCoulomb
       incoming = @n.times.sum(0_u64) { |i| t[4*i + 1].to_u64 }
       errors = @n.times.count { |i| t[4*i + 2] != 0 }
       directed = @n.times.sum(0_u64) { |i| t[4*i + 3].to_u64 }
-      directed_dense = @near_mode.in?(:queued_simd, :queued_simd2, :queued_simd4)
+      directed_dense = @near_mode.in?(:queued_simd, :queued_simd2, :queued_simd4, :queued_simd8, :queued_simd16, :queued_adaptive)
       if expected = dense_by_rank
         raise "Directed dense per-rank mismatch" unless @n.times.all? { |i| t[4*i] == expected[i] && t[4*i + 1] == 0 }
       end

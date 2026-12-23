@@ -60,7 +60,7 @@ def summarize(rows, work, layout=LAYOUT):
     fields_time = times[:, :, names == "tc_cell_fields"]
     near_time = times[:, :, np.isin(names, ["tc_mutual", "tc_mutual_packed", "tc_symmetric"])]
     hybrid = "tc_queued" if "tc_queued_direct" in layout else "tc_hybrid"
-    dense = next((name for name in layout if name.startswith("tc_queued_simd")), hybrid)
+    dense = next((name for name in layout if name.startswith("tc_queued_simd") or name == "tc_queued_adaptive"), hybrid)
     if dense in layout:
         # Each rank batch issues both passes. Their counts are different;
         # combine elapsed times, not the numbers of pair evaluations.
@@ -121,9 +121,9 @@ def main():
     policy.add_argument("--symmetric", action="store_true", help="Compute each near pair once")
     policy.add_argument("--hybrid", action="store_true", help="Separate sparse and dense near passes")
     policy.add_argument("--queued", action="store_true", help="Reuse compact hybrid queues on skin hits")
-    for key in ("queued-simd", "queued-simd2", "queued-simd4"):
+    for key in ("queued-simd", "queued-simd2", "queued-simd4", "queued-simd8", "queued-simd16", "queued-adaptive"):
         policy.add_argument("--" + key, dest="directed", action="store_const", const=key,
-                            help="Use target-owned dense SIMD queues with 1, 2 or 4 groups per leaf")
+                            help="Use target-owned dense SIMD queues with fixed or adaptive groups per leaf")
     args = parser.parse_args()
     queued = args.queued or args.directed is not None
     if (args.symmetric or args.hybrid or queued) and not args.index:
