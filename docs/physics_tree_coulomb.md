@@ -270,6 +270,52 @@ about 0.81% in relative L2. This tests aggregate balance, not exact
 pairwise cancellation. The 0.3 fs synthetic window does not establish
 long-time stability or ribosome dynamics.
 
+### Stage profile on Apple M2 Max
+
+Same resident comparison input and potential (production revision `36dbea88`).
+The standalone profiler attaches [Metal stage timestamps](https://developer.apple.com/documentation/metal/sampling-gpu-data-into-counter-sample-buffers)
+to one compute pass per dispatch and [calibrates the clock](https://developer.apple.com/documentation/metal/converting-gpu-timestamps-into-cpu-time)
+across the command. It changes pass boundaries, not shader code, launch
+sizes or the single submission/wait. It reads the lists separately **after**
+timing. Compare against the original encoder in-process, not against the
+earlier busy-device measurements.
+
+Two processes, each with one warm-up of each mode and six alternating
+pairs. Ten pre-run utilization readings per process were 0–1%; the first
+post-run reading was 97% both times, then 0–1%. No exclusive GPU claim.
+Medians over 12 windows of four force evaluations, with one build and
+three hits. GPU: 167.40 ms plain, 167.96 ms sampled (median paired
+overhead 0.41%). Stage coverage 99.55%. Maximum sampled vs plain
+relative L2 differences across all frames: positions 1.46e-10, velocities
+4.56e-8, forces 1.57e-7; relative energy difference at most 2.05e-6.
+These are instrumentation checks, not errors vs direct summation.
+
+| Dispatch group | GPU ms/window | Share of sampled GPU |
+|---|---:|---:|
+| `tc_mutual`: direct near pairs, reduction and field evaluation | 127.98 | 76.24% |
+| `tc_cell_fields`: tree walk/list construction or replay, plus translations | 33.68 | 20.04% |
+| `tc_window_bounds` | 4.79 | 2.86% |
+| `tc_moments`: six levels per frame | 0.30 | 0.18% |
+| Motion check, reference and spatial index | 0.22 | 0.13% |
+| `tc_window_advance` | 0.10 | 0.06% |
+
+Independent medians need not add. Fields took 18.84 ms on the initial
+build vs 5.00 ms per hit. The median within-window build minus mean hit
+was 13.88 ms: an incremental cost **including** list writes instead of
+replay, not a pure traversal timer. Level 5 accounted for 23,492,758 of
+25,155,480 directed cell translations on the final frame. No far or near
+overflow rewalks; the largest near list had 150 of 160 ranges.
+
+The final frame in each run had 1,279,233,810 directed direct interactions
+out of 21,898,524,342 represented. Their share of SIMD slots rounded up
+per range was 85.32% (a loop-packing estimate, not hardware occupancy).
+Across 18 full 8,192-target batches, Pearson r between direct pair count
+and median `tc_mutual` duration was 0.996 in both runs. Exclude the last
+526 targets from that correlation. First experiment to try: stage sources
+in Morton order for coalesced reads, retaining the same ranges, exceptions
+and accumulation order. Measure packing cost and the whole window before
+claiming a gain. Recheck on other geometries and hardware.
+
 ## Earlier directed benchmark on Apple M2 Max
 
 Seven focused tests passed on Metal. Across two frames of 210 mixed sites,
@@ -337,3 +383,16 @@ crystal spec spec/physics_tree_dynamics_spec.cr --link-flags="$flags"
 crystal build scripts/bench_physics_tree_dynamics.cr --release --no-debug --link-flags="$flags" -o "$TMPDIR/tree"
 python3 -B scripts/bench_physics_tree_dynamics.py "$1" --binary "$TMPDIR/tree"
 ```
+
+For the stage profile replace the last two resident benchmark lines with:
+
+```sh
+xcrun clang++ -std=c++17 -fobjc-arc -O2 -c scripts/profile_physics_tree.mm -o "$TMPDIR/counters.o"
+crystal build scripts/profile_physics_tree.cr --release --no-debug --link-flags="\"$TMPDIR/counters.o\" $flags" -o "$TMPDIR/tree"
+python3 -B scripts/profile_physics_tree.py "$1" --binary "$TMPDIR/tree"
+```
+
+The JSON includes all pass timings in frame-major order, the name layout
+for one frame, per-batch counts and per-frame numerical deltas. A missing
+counter, incompatible schedule, overlapping timestamps, stage coverage
+outside 95–100.1% or a relative difference above 1e-5 rejects the profile.
