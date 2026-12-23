@@ -6,6 +6,20 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab clicked object and fabric attributes, 2026-12-23]
+
+[Blind captions and native interventions](docs/scene_fabric_probe.md).
+On one generated dress, independent SAM clicks yielded 2/8 complete
+descriptions. Enclosing grid proposals reached 8/8 with three distinct
+masks. The reader also misidentified the wall. The noisy VAE input
+retained enough information for 4/4 control readouts. Spatial
+swaps point to exploratory Qwen attention 18 for color and print, Ideogram
+attention 0 for color and a weak print effect at attention 5. Pooled
+directions gave no convincing visible edit. Recheck on new silhouettes.
+The historical Ideogram lever probe reversed the flow clock for a clean
+endpoint. Recheck dependent interpretations before reuse. The new
+noise-fraction mode reduced latent error on all 13 images. Studio unchanged.
+
 ### [Scene Lab support and context at matched strength, 2026-12-23]
 
 [Complementary latent inputs and fixed branch norms](docs/scene_pivot_split.md).

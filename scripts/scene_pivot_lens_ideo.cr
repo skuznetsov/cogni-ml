@@ -33,7 +33,9 @@ module ML::Ideogram46::Metal
   end
 end
 
-abort "usage: ideo-lens INPUT OUTPUT" unless ARGV.size == 2
+abort "usage: ideo-lens INPUT OUTPUT [MODEL_TIME]" unless ARGV.size.in?(2, 3)
+model_time = ARGV[2]?.try(&.to_f32) || 0.35_f32
+abort "invalid model time" unless model_time.finite? && 0 < model_time < 1
 lease = ML::Metal::ProcessLease.acquire
 begin
   raise "Metal unavailable" unless ML::Metal::Device.init!
@@ -41,7 +43,7 @@ begin
   begin
     ScenePivotLensIO.run(ARGV[0], ARGV[1], ML::Ideogram46::Metal::DenoiserBoundary::HIDDEN,
       ML::Ideogram46::Metal::DenoiserBoundary::LATENT_DIM) do |hidden|
-      boundary.scene_pivot_project(hidden, 0.35_f32)
+      boundary.scene_pivot_project(hidden, model_time)
     end
   ensure
     boundary.release

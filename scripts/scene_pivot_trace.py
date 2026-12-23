@@ -99,7 +99,7 @@ def activations(path, kind, rows):
     return np.memmap(path, mode="r", dtype="<f4", shape=shape)
 
 
-def forward(base, work, kind, runner, jobs):
+def forward(base, work, kind, runner, jobs, *, ideogram_noise_fraction=False):
     manifest = work / "jobs.json"
     save(manifest, jobs)
     if kind == "qwen":
@@ -110,7 +110,7 @@ def forward(base, work, kind, runner, jobs):
         (work / "text.f32").write_bytes(text)
         command = [
             runner,
-            "forward",
+            "forward-noise-fraction" if ideogram_noise_fraction else "forward",
             os.environ["NF4"],
             work / "text.f32",
             str(tokens),

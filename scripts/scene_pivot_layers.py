@@ -75,7 +75,7 @@ def select(gaps):
     }
 
 
-def project(work, kind, runner, *, expected_ids=None):
+def project(work, kind, runner, *, expected_ids=None, ideogram_time=None):
     """Only pass residual states through the output head. Never mix token rows."""
     runs = [j for j in read(work / "jobs.json") if "trace" in j]
     stamps = read(work / "hashes.json")
@@ -105,7 +105,12 @@ def project(work, kind, runner, *, expected_ids=None):
                     raise ValueError("Modified trace or sample")
                 a = activations(Path(j["trace"]), kind, j["rows"])
                 a[::2].tofile(out)
-        subprocess.run([runner, source, dest], check=True)
+        command = [runner, source, dest]
+        if ideogram_time is not None:
+            if kind != "ideo" or not 0 < ideogram_time < 1:
+                raise ValueError("Unexpected Ideogram model time")
+            command.append(str(float(ideogram_time)))
+        subprocess.run(command, check=True)
         out = np.fromfile(dest, dtype="<f4").reshape(-1, 64 if kind == "qwen" else 128)
         if not np.isfinite(out).all():
             raise ValueError("Nonfinite lens")

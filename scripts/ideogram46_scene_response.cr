@@ -83,7 +83,7 @@ private def write_f32(path : String, data : Array(Float32))
   File.write(path, Bytes.new(data.to_unsafe.as(UInt8*), data.size * 4))
 end
 
-abort "usage: encode MODEL PNG OUTPUT | forward MODEL TEXT.f32 TEXT_TOKENS T INPUT_LIST_JSON" unless ARGV.size >= 1
+abort "usage: encode MODEL PNG OUTPUT | encode-batch MODEL JOBS_JSON | forward|forward-noise-fraction MODEL TEXT.f32 TEXT_TOKENS T INPUT_LIST_JSON" unless ARGV.size >= 1
 lease = ML::Metal::ProcessLease.acquire
 begin
   case ARGV[0]
@@ -104,12 +104,17 @@ begin
       puts "encoded=#{job["output"].as_s}"
       STDOUT.flush
     end
-  when "forward"
-    abort "forward MODEL TEXT.f32 TEXT_TOKENS T INPUT_LIST_JSON" unless ARGV.size == 6
+  when "forward", "forward-noise-fraction"
+    abort "#{ARGV[0]} MODEL TEXT.f32 TEXT_TOKENS T INPUT_LIST_JSON" unless ARGV.size == 6
     text = read_f32(ARGV[2])
     tokens = ARGV[3].to_i
     t = ARGV[4].to_f32
     raise "invalid timestep" unless t.finite? && t > 0 && t < 1
+    # The production flow runs from t=0 (noise) to t=1 (image).
+    # Preserve the original "forward" convention for historical replay.
+    noise_fraction = ARGV[0] == "forward-noise-fraction"
+    delta = noise_fraction ? t : -t
+    t = 1.0_f32 - t if noise_fraction
     jobs = JSON.parse(File.read(ARGV[5])).as_a
     started = Time.instant
     model = ID::Denoiser.load(ARGV[1])
@@ -130,7 +135,7 @@ begin
             model.scene_velocity(text, tokens, sample, t)
           {% end %}
         end
-        clean = Array(Float32).new(sample.size) { |i| sample[i] - t * velocity[i] }
+        clean = Array(Float32).new(sample.size) { |i| sample[i] + delta * velocity[i] }
         write_f32(output, clean)
         puts "output=#{output} seconds=#{(Time.instant - start).total_seconds}"
         STDOUT.flush
