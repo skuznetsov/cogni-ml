@@ -6,6 +6,19 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab partial objects and dot controls, 2026-12-23]
+
+[Equal-histogram readouts and reverse edits](docs/scene_dot_probe.md).
+On the prior scene, mean exterior fill plus an explicit pattern-color
+question retained three distinct dress masks, recognized the clipped
+bag and hanger, and skipped the background by geometry. Recheck before
+generalizing. All tested attention sites ordered eight matched pairs by
+size and density. The rank-32 local VAE edit beat a uniform shift on
+two unseen analytical silhouettes, but the density edit erased dots
+and created almost none at the new positions. The distant bag changed
+despite disjoint latent cells. Preserve the spatial and exterior checks
+when testing a position-aware edit. Studio unchanged.
+
 ### [Scene Lab clicked object and fabric attributes, 2026-12-23]
 
 [Blind captions and native interventions](docs/scene_fabric_probe.md).
