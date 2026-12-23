@@ -156,9 +156,10 @@ ensure
 end
 
 symmetric = ARGV == ["--crosses", "--index", "--symmetric"]
-queued = ARGV == ["--crosses", "--index", "--queued"]
+simd = ARGV == ["--crosses", "--index", "--queued-simd"]
+queued = simd || ARGV == ["--crosses", "--index", "--queued"]
 hybrid = queued || ARGV == ["--crosses", "--index", "--hybrid"]
-raise "Usage: profile [--crosses [--index [--symmetric|--hybrid|--queued]]]" unless ARGV.empty? || ARGV == ["--crosses"] || ARGV == ["--crosses", "--index"] || symmetric || hybrid
+raise "Usage: profile [--crosses [--index [--symmetric|--hybrid|--queued|--queued-simd]]]" unless ARGV.empty? || ARGV == ["--crosses"] || ARGV == ["--crosses", "--index"] || symmetric || hybrid
 indexed = ARGV.includes?("--index")
 packed = !ARGV.empty?
 charges = unpack(SITES)
@@ -167,7 +168,7 @@ exceptions = packed ? read_direct_exclusions(SITES) : [] of ML::Physics::Harmoni
 raise "Unexpected trailing input" if STDIN.read_byte
 masses = Array.new(SITES, 12_f32)
 solver = ML::Physics::TreeCoulomb.new(charges, mutual: true, theta: 0.35, depth: 5, reuse_skin_nm: 0.005,
-  near_mode: hybrid ? (queued ? :queued : :hybrid) : (symmetric ? :symmetric : (packed ? :morton_fused : :baseline)),
+  near_mode: simd ? :queued_simd : (hybrid ? (queued ? :queued : :hybrid) : (symmetric ? :symmetric : (packed ? :morton_fused : :baseline))),
   group_targets: packed && !symmetric && !hybrid ? 2 : nil, exceptions: exceptions, index_exceptions: indexed)
 begin
   solver.profile_grouping(indexed && !exceptions.empty?) if packed

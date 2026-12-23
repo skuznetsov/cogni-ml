@@ -757,6 +757,80 @@ GPU access was not exclusive. Recheck on new devices or workloads;
 run `python3 RUN/verify.py RUN` from the repository root with the
 tagged report, TSV, profiles and original benchmark build.
 
+## Directed dense queues
+
+Run tag: `7st6-tree-queued-simd-5da72154-20261223T0318Z`. Test opt-in
+`:queued_simd` against `:queued` and indexed2 on the same 7ST6
+four-frame workload above, with and without the 160,968 replacements.
+Keep the radial law, tree, exceptions, 16..32 routing, overflow fallback
+and sparse pass fixed. Queue both orientations of distinct dense leaves
+and each self tile once. Each SIMD lane owns a target, sums in registers
+and reads source lanes by broadcast. No opposite-force deposit.
+
+Require all expected dense visits, no incoming deposits, matching sparse
+counts, one build plus three hits, frame deltas <=1e-5 vs indexed2 and
+no missing or double-counted pairs on fallback. Time the entire window
+in two release processes per roster, all six orders twice each. Compare
+retained final forces and energy vs direct, 32 independent Float64 rows,
+net force and masked cross-group residuals. No default change; a faster
+dense kernel alone does not establish an end-to-end speedup.
+
+### Directed queue results on Apple M2 Max
+
+Use `--queued-simd` on the release packing benchmark, with and without
+`--bonded`. Median GPU / wall ms per four-frame window (24 samples per
+cell, 144 windows; one command buffer, one wait, one build, three hits):
+
+| Exclusions | Indexed2 | Symmetric queue | Directed SIMD queue |
+|---|---:|---:|---:|
+| None | 106.22 / 109.76 | 206.42 / 210.18 | 262.78 / 266.59 |
+| 160,968 | 114.74 / 118.42 | 237.12 / 241.17 | 268.11 / 272.01 |
+
+All 4,593 dense leaves fit without fallback in both modes. Directed
+queues kept 676,665 sparse runs but grew from 645,877 to 1,287,161 dense
+tiles (twice the tiles minus the diagonal). Total entries used 14.98
+instead of 10.09 MiB in the same arena. Each retained final frame had
+602,181,664 sparse visits and 677,052,146 dense visits instead of
+338,526,073 dense evaluations plus reactions. The CPU reconstructed
+expected directed counts for each target from the unsplit near ranges.
+
+Worst retained errors (same-position final direct comparison; net ratio
+over retained frames; masked group ratio on the first hit):
+
+| Exclusions / mode | Force rel. L2 | Energy rel. | Net force ratio | Cross-group residual |
+|---|---:|---:|---:|---:|
+| None / indexed2 | 2.170e-4 | 6.625e-5 | 5.50e-10 | 3.08e-6 |
+| None / queued | 2.170e-4 | 6.544e-5 | 5.28e-10 | 9.40e-6 |
+| None / queued_simd | 2.170e-4 | 6.570e-5 | 5.25e-10 | 6.41e-6 |
+| Bonded / indexed2 | 3.828e-4 | 2.587e-5 | 6.29e-10 | 4.01e-6 |
+| Bonded / queued | 3.828e-4 | 2.551e-5 | 7.98e-10 | 3.71e-6 |
+| Bonded / queued_simd | 3.828e-4 | 2.606e-5 | 7.02e-10 | 3.58e-6 |
+
+All timed frame deltas vs indexed2 were below 3.39e-6. For directed
+queues, force error vs 32 Float64 rows stayed below 3.91e-4; masked
+group vector error vs direct reached 0.952%. These are aggregate
+action/reaction checks, not a guarantee of exact pairwise cancellation.
+
+Separate profiles (`--crosses --index` plus `--queued` or `--queued-simd`,
+six sampled windows per combination) locate the loss in the dense pass.
+GPU ms per four frames, except the last two columns in ms per frame:
+
+| Exclusions / mode | Dense | Sparse | Queue build | Queue hit |
+|---|---:|---:|---:|---:|
+| None / queued | 115.78 | 44.64 | 5.27 | 0.0039 |
+| None / queued_simd | 170.88 | 44.67 | 5.31 | 0.0038 |
+| Bonded / queued | 142.12 | 45.75 | 5.26 | 0.0039 |
+| Bonded / queued_simd | 170.60 | 45.78 | 5.31 | 0.0040 |
+
+One 32-lane group per dense target leaf removes the 2 KiB threadgroup
+reduction but serializes the source loop per target and visits both
+directions. This comparison does not isolate those effects. Directed
+queues lost all 48 paired windows to both alternatives, taking 27.3%
+and 13.1% more GPU time than symmetric queues and 2.47x and 2.34x
+the indexed2 time. Research only. The GPU was not exclusive. Recheck
+for other devices, partitions or workloads. Replay the evidence checks
+with `python3 RUN/verify.py RUN` as above.
+
 ## Earlier directed benchmark on Apple M2 Max
 
 Seven focused tests passed on Metal. Across two frames of 210 mixed sites,

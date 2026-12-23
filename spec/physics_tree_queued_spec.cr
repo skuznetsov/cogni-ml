@@ -36,6 +36,22 @@ private def queued_fixture
 end
 
 describe "queued mutual Coulomb near pairs" do
+  it "accepts queued SIMD only with mutual positive opening" do
+    q = [1_f32, -1_f32]
+    expect_raises(ArgumentError) { QueueTree.new(q, near_mode: :queued_simd) }
+    expect_raises(ArgumentError) { QueueTree.new(q, mutual: true, theta: 0.0, near_mode: :queued_simd) }
+    expect_raises(ArgumentError) { QueueTree.new(q, mutual: true, near_mode: :queued_simd, group_targets: 4) }
+    {% unless flag?(:cpu_only) %}
+      pending!("no Metal device") unless ML::Metal::Device.init!
+      solver = QueueTree.new(q, mutual: true, theta: 0.01, depth: 2, near_mode: :queued_simd)
+      begin
+        solver.evaluate([0_f32, 0_f32, 0_f32, 1_f32, 0_f32, 0_f32]).energy.should be_close(-138.93545764438198, 1e-4)
+      ensure
+        solver.close
+      end
+    {% end %}
+  end
+
   it "accepts queued mode with mutual opening only" do
     q = [1_f32, -1_f32]
     expect_raises(ArgumentError) { QueueTree.new(q, near_mode: :queued) }
@@ -54,163 +70,183 @@ describe "queued mutual Coulomb near pairs" do
   end
 
   {% unless flag?(:cpu_only) %}
-    it "routes only leaves with 16 through 32 sites" do
-      pending!("no Metal device") unless ML::Metal::Device.init!
-      [15, 16, 32, 33].each do |size|
-        # An uncharged outlier fixes the box so all tested sites share one leaf.
-        x = (0...size).flat_map { |i| [i*0.01_f32, 0_f32, 0_f32] }
-        x.concat([10_f32, 0_f32, 0_f32])
-        q = Array.new(size) { |i| i.even? ? 0.1_f32 : -0.15_f32 } + [0_f32]
-        queued = QueueTree.new(q, mutual: true, theta: 0.01, depth: 2, near_mode: :queued)
+    [:queued, :queued_simd].each do |mode|
+      it "routes only leaves with 16 through 32 sites in #{mode}" do
+        pending!("no Metal device") unless ML::Metal::Device.init!
+        [15, 16, 32, 33].each do |size|
+          # An uncharged outlier fixes the box so all tested sites share one leaf.
+          x = (0...size).flat_map { |i| [i*0.01_f32, 0_f32, 0_f32] }
+          x.concat([10_f32, 0_f32, 0_f32])
+          q = Array.new(size) { |i| i.even? ? 0.1_f32 : -0.15_f32 } + [0_f32]
+          queued = QueueTree.new(q, mutual: true, theta: 0.01, depth: 2, near_mode: mode)
+          direct = QueueTree.new(q, theta: 0.0)
+          begin
+            result = queued.evaluate(x)
+            result.direct_interactions.should eq(size * (size + 1))
+            queued_compare(result, direct.evaluate(x))
+            stats = queued.queued_spec_stats
+            stats[5].should eq(0)
+            stats[6].should eq(size.in?(16, 32) ? 1 : 0)
+            if size.in?(16, 32)
+              stats[2].should be > 0
+              stats[3].should be > 0
+              stats[4].should eq(1)
+            end
+          ensure
+            queued.close
+            direct.close
+          end
+        end
+      end
+
+      it "reuses only the partition, rebuilding after occupancy changes or explicit force in #{mode}" do
+        pending!("no Metal device") unless ML::Metal::Device.init!
+        x, q = queued_fixture
+        pairs = [QueuePair.new(1, 0, 0.25, 0.0, 0.0),
+                 QueuePair.new(15, 16, 0.0, 0.0, 0.0),
+                 QueuePair.new(15, 17, 0.125, 0.0, 0.0),
+                 QueuePair.new(15, 18, -0.25, 0.0, 0.0),
+                 QueuePair.new(15, 19, 0.0, 0.0, 0.0),
+                 QueuePair.new(15, 20, 0.375, 0.0, 0.0),
+                 QueuePair.new(15, 21, 0.0, 0.0, 0.0),
+                 QueuePair.new(31, 15, -0.125, 0.0, 0.0),
+                 QueuePair.new(95, 0, 0.375, 0.0, 0.0)]
+        queued = QueueTree.new(q, mutual: true, theta: 0.01, depth: 2, near_mode: mode,
+          exceptions: pairs, index_exceptions: true, reuse_skin_nm: 0.001)
+        direct = QueueTree.new(q, theta: 0.0, exceptions: pairs)
+        begin
+          first = queued.evaluate(x)
+          first.rebuilt.should be_true
+          queued_compare(first, direct.evaluate(x))
+          initial = queued.queued_spec_stats
+          initial[6].should eq(2)
+          initial[4].should eq(mode == :queued_simd ? 4 : 3)
+          tally = queued.queued_spec_tallies
+          if mode == :queued_simd
+            # The two dense leaves have 48 sites; each must visit all other
+            # dense sites exactly once, with no reciprocal deposits.
+            (0...q.size).each do |i|
+              tally[4*i].should eq(i >= 15 && i < 63 ? 47 : 0)
+              tally[4*i + 1].should eq(0)
+              tally[4*i + 2].should eq(0)
+            end
+            sparse = (0...q.size).sum { |i| tally[4*i + 3].to_i64 }
+            sparse.should be > 0
+            first.direct_interactions.should eq(2256 + sparse)
+          else
+            (0...q.size).sum { |i| tally[4*i].to_i64 }.should eq(1128)
+            (0...q.size).sum { |i| tally[4*i + 1].to_i64 }.should eq(1128)
+          end
+          x[3] += 0.0002_f32
+          hit = queued.evaluate(x)
+          hit.rebuilt.should be_false
+          queued_compare(hit, direct.evaluate(x))
+          (hit.energy - first.energy).abs.should be > 0.001
+          stats = queued.queued_spec_stats
+          stats[0].should eq(initial[0])
+          stats[1].should eq(initial[1] + 1)
+          forced = queued.evaluate(x, force_rebuild: true)
+          forced.rebuilt.should be_true
+          queued_compare(forced, direct.evaluate(x))
+          queued.queued_spec_stats[0].should eq(initial[0] + 1)
+          # Move one site from the 16-site leaf to the 33-site leaf.
+          x[45] = 3.34_f32
+          moved = queued.evaluate(x)
+          moved.rebuilt.should be_true
+          queued_compare(moved, direct.evaluate(x))
+          queued.queued_spec_stats[6].should eq(1)
+        ensure
+          queued.close
+          direct.close
+        end
+      end
+
+      it "starts each resident window fresh and updates forces on skin hits in #{mode}" do
+        pending!("no Metal device") unless ML::Metal::Device.init!
+        x, q = queued_fixture
+        queued = QueueTree.new(q, mutual: true, theta: 0.01, depth: 2, near_mode: mode, reuse_skin_nm: 0.001)
+        reference = QueueTree.new(q, mutual: true, theta: 0.01, depth: 2, near_mode: :hybrid, reuse_skin_nm: 0.001)
+        begin
+          v = Array.new(x.size, 0_f32)
+          v[0] = 0.2_f32
+          masses = Array.new(q.size, 1e8_f32)
+          2.times do
+            actual = queued.run_resident(x, v, masses, 8, 0.001)
+            expected = reference.run_resident(x, v, masses, 8, 0.001)
+            actual.frames.first.rebuilt.should be_true
+            actual.frames.any? { |f| !f.rebuilt }.should be_true
+            actual.frames.count(&.rebuilt).should be > 1
+            actual.frames.each_with_index do |frame, i|
+              other = expected.frames[i]
+              frame.rebuilt.should eq(other.rebuilt)
+              queued_compare(frame, other)
+              frame.positions.each_with_index { |value, k| value.should be_close(other.positions[k], 2e-5) }
+            end
+          end
+        ensure
+          queued.close
+          reference.close
+        end
+      end
+
+      it "keeps all endpoints when queued and fallback tiles cross rank batches in #{mode}" do
+        pending!("no Metal device") unless ML::Metal::Device.init!
+        # Alternating 16/1 occupancy in Morton order needs 512*512 runs
+        # plus at least 512*513/2 tiles, exceeding 32*8704 entries. The near list
+        # itself is one continuous span, and the batch ends at rank 8192.
+        x = [] of Float32
+        1024.times do |cell|
+          (cell.even? ? 16 : 1).times do |k|
+            x.concat([(cell % 16).to_f32 + k*0.002_f32, ((cell // 16) % 8).to_f32, (cell // 128).to_f32])
+          end
+        end
+        q = Array.new(8704) { |i| i.even? ? 0.1_f32 : -0.15_f32 }
+        queued = QueueTree.new(q, mutual: true, theta: 0.01, depth: 4, near_mode: mode, reuse_skin_nm: 0.001)
         direct = QueueTree.new(q, theta: 0.0)
         begin
-          result = queued.evaluate(x)
-          result.direct_interactions.should eq(size * (size + 1))
-          queued_compare(result, direct.evaluate(x))
-          stats = queued.queued_spec_stats
-          stats[5].should eq(0)
-          stats[6].should eq(size.in?(16, 32) ? 1 : 0)
-          if size.in?(16, 32)
-            stats[2].should be > 0
-            stats[3].should be > 0
-            stats[4].should eq(1)
+          2.times do |i|
+            result = queued.evaluate(x)
+            result.rebuilt.should eq(i.zero?)
+            queued_compare(result, direct.evaluate(x))
+            stats = queued.queued_spec_stats
+            stats[2].should eq(stats[3] + stats[4])
+            stats[2].should be <= 32*q.size
+            stats[5].should be > 0
+            stats[6].should be > 0
+            (stats[5] + stats[6]).should eq(512)
+            x[0] += 0.0001_f32
           end
         ensure
           queued.close
           direct.close
         end
       end
-    end
 
-    it "reuses only the partition, rebuilding after occupancy changes or explicit force" do
-      pending!("no Metal device") unless ML::Metal::Device.init!
-      x, q = queued_fixture
-      pairs = [QueuePair.new(1, 0, 0.25, 0.0, 0.0),
-               QueuePair.new(15, 16, 0.0, 0.0, 0.0),
-               QueuePair.new(31, 15, -0.125, 0.0, 0.0),
-               QueuePair.new(95, 0, 0.375, 0.0, 0.0)]
-      queued = QueueTree.new(q, mutual: true, theta: 0.01, depth: 2, near_mode: :queued,
-        exceptions: pairs, index_exceptions: true, reuse_skin_nm: 0.001)
-      direct = QueueTree.new(q, theta: 0.0, exceptions: pairs)
-      begin
-        first = queued.evaluate(x)
-        first.rebuilt.should be_true
-        queued_compare(first, direct.evaluate(x))
-        initial = queued.queued_spec_stats
-        initial[6].should eq(2)
-        initial[4].should eq(3)
-        tally = queued.queued_spec_tallies
-        (0...q.size).sum { |i| tally[4*i].to_i64 }.should eq(1128)
-        (0...q.size).sum { |i| tally[4*i + 1].to_i64 }.should eq(1128)
-        x[3] += 0.0002_f32
-        hit = queued.evaluate(x)
-        hit.rebuilt.should be_false
-        queued_compare(hit, direct.evaluate(x))
-        (hit.energy - first.energy).abs.should be > 0.001
-        stats = queued.queued_spec_stats
-        stats[0].should eq(initial[0])
-        stats[1].should eq(initial[1] + 1)
-        forced = queued.evaluate(x, force_rebuild: true)
-        forced.rebuilt.should be_true
-        queued_compare(forced, direct.evaluate(x))
-        queued.queued_spec_stats[0].should eq(initial[0] + 1)
-        # Move one site from the 16-site leaf to the 33-site leaf.
-        x[45] = 3.34_f32
-        moved = queued.evaluate(x)
-        moved.rebuilt.should be_true
-        queued_compare(moved, direct.evaluate(x))
-        queued.queued_spec_stats[6].should eq(1)
-      ensure
-        queued.close
-        direct.close
-      end
-    end
-
-    it "starts each resident window fresh and updates forces on skin hits" do
-      pending!("no Metal device") unless ML::Metal::Device.init!
-      x, q = queued_fixture
-      queued = QueueTree.new(q, mutual: true, theta: 0.01, depth: 2, near_mode: :queued, reuse_skin_nm: 0.001)
-      reference = QueueTree.new(q, mutual: true, theta: 0.01, depth: 2, near_mode: :hybrid, reuse_skin_nm: 0.001)
-      begin
-        v = Array.new(x.size, 0_f32)
-        v[0] = 0.2_f32
-        masses = Array.new(q.size, 1e8_f32)
-        2.times do
-          actual = queued.run_resident(x, v, masses, 8, 0.001)
-          expected = reference.run_resident(x, v, masses, 8, 0.001)
-          actual.frames.first.rebuilt.should be_true
-          actual.frames.any? { |f| !f.rebuilt }.should be_true
-          actual.frames.count(&.rebuilt).should be > 1
-          actual.frames.each_with_index do |frame, i|
-            other = expected.frames[i]
-            frame.rebuilt.should eq(other.rebuilt)
-            queued_compare(frame, other)
-            frame.positions.each_with_index { |value, k| value.should be_close(other.positions[k], 2e-5) }
+      it "rewalks overflowing near ranges without losing exception pairs in #{mode}" do
+        pending!("no Metal device") unless ML::Metal::Device.init!
+        x = (0...16).flat_map { |i| [i*0.001_f32, 0_f32, 0_f32] }
+        pairs = [] of QueuePair
+        512.times do |i|
+          x.concat([i % 8, (i // 8) % 8, i // 64].map { |v| 24.5_f32 + v })
+          pairs << QueuePair.new(0, i + 16, 0.25, 0.0, 0.0) if i.even? || i < 32
+        end
+        x.concat([32_f32, 32_f32, 32_f32])
+        q = Array.new(529, 0_f32)
+        queued = QueueTree.new(q, mutual: true, near_mode: mode, exceptions: pairs,
+          index_exceptions: true, reuse_skin_nm: 0.005)
+        direct = QueueTree.new(q, theta: 0.0, exceptions: pairs)
+        begin
+          expected = direct.evaluate(x)
+          2.times do |i|
+            result = queued.evaluate(x)
+            result.rebuilt.should eq(i.zero?)
+            queued_compare(result, expected)
+            queued.queued_spec_stats[5].should eq(1)
           end
+        ensure
+          queued.close
+          direct.close
         end
-      ensure
-        queued.close
-        reference.close
-      end
-    end
-
-    it "keeps both endpoints when queued and fallback tiles cross rank batches" do
-      pending!("no Metal device") unless ML::Metal::Device.init!
-      # Alternating 16/1 occupancy in Morton order needs 512*512 runs
-      # plus 512*513/2 tiles, exceeding 32*8704 entries. The near list
-      # itself is one continuous span, and the batch ends at rank 8192.
-      x = [] of Float32
-      1024.times do |cell|
-        (cell.even? ? 16 : 1).times do |k|
-          x.concat([(cell % 16).to_f32 + k*0.002_f32, ((cell // 16) % 8).to_f32, (cell // 128).to_f32])
-        end
-      end
-      q = Array.new(8704) { |i| i.even? ? 0.1_f32 : -0.15_f32 }
-      queued = QueueTree.new(q, mutual: true, theta: 0.01, depth: 4, near_mode: :queued, reuse_skin_nm: 0.001)
-      direct = QueueTree.new(q, theta: 0.0)
-      begin
-        2.times do |i|
-          result = queued.evaluate(x)
-          result.rebuilt.should eq(i.zero?)
-          queued_compare(result, direct.evaluate(x))
-          stats = queued.queued_spec_stats
-          stats[2].should eq(stats[3] + stats[4])
-          stats[2].should be <= 32*q.size
-          stats[5].should be > 0
-          stats[6].should be > 0
-          (stats[5] + stats[6]).should eq(512)
-          x[0] += 0.0001_f32
-        end
-      ensure
-        queued.close
-        direct.close
-      end
-    end
-
-    it "rewalks overflowing near ranges without losing exception pairs" do
-      pending!("no Metal device") unless ML::Metal::Device.init!
-      x = (0...16).flat_map { |i| [i*0.001_f32, 0_f32, 0_f32] }
-      pairs = [] of QueuePair
-      512.times do |i|
-        x.concat([i % 8, (i // 8) % 8, i // 64].map { |v| 24.5_f32 + v })
-        pairs << QueuePair.new(0, i + 16, 0.25, 0.0, 0.0) if i.even? || i < 32
-      end
-      x.concat([32_f32, 32_f32, 32_f32])
-      q = Array.new(529, 0_f32)
-      queued = QueueTree.new(q, mutual: true, near_mode: :queued, exceptions: pairs,
-        index_exceptions: true, reuse_skin_nm: 0.005)
-      direct = QueueTree.new(q, theta: 0.0, exceptions: pairs)
-      begin
-        expected = direct.evaluate(x)
-        2.times do |i|
-          result = queued.evaluate(x)
-          result.rebuilt.should eq(i.zero?)
-          queued_compare(result, expected)
-          queued.queued_spec_stats[5].should eq(1)
-        end
-      ensure
-        queued.close
-        direct.close
       end
     end
   {% end %}

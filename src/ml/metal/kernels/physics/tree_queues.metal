@@ -1,11 +1,12 @@
 
 // Sparse targets retain their original near spans. For dense targets,
-// write directed runs followed by upper-triangle tiles including self.
+// write sparse runs followed by dense tiles. Symmetric evaluation needs
+// the upper triangle; target-owned SIMD sums need both orientations.
 template<bool Write>
 inline uint2 tc_split_queue(device const uint *keys, device const uint *ids,
                             device const TCNode *nodes, device const uint *dense,
                             device const uint2 *ranges, device uint2 *entries,
-                            uint level_base, uint first, uint count, uint tiles) {
+                            uint level_base, uint lower, uint count, uint tiles) {
     uint runs = 0, pairs = 0;
     for (uint p = 0; p < count; ++p) {
         uint2 span = ranges[p];
@@ -18,7 +19,7 @@ inline uint2 tc_split_queue(device const uint *keys, device const uint *ids,
                     ++runs;
                 }
                 begin = next;
-                if (b >= first) {
+                if (b >= lower) {
                     if (Write) entries[tiles+pairs] = uint2(b,next);
                     ++pairs;
                 }
@@ -46,6 +47,7 @@ kernel void tc_queue_build(device const uint *status [[buffer(0)]],
                            constant uint &depth [[buffer(10)]],
                            constant uint &capacity [[buffer(11)]],
                            constant uint &limit [[buffer(12)]],
+                           constant uint &directed [[buffer(13)]],
                            uint key [[thread_position_in_grid]]) {
     if (!status[0]) return;
     uint base = tc_first(depth), leaf = base+key, first = nodes[leaf].lo;
@@ -53,13 +55,14 @@ kernel void tc_queue_build(device const uint *status [[buffer(0)]],
     uint count = fields[leaf].near_count, slot = min(key,first);
     if (count <= capacity) {
         device const uint2 *input = ranges+slot*capacity;
-        uint2 size = tc_split_queue<false>(keys,ids,nodes,dense,input,entries,base,first,count,0);
+        uint lower = directed ? 0 : first;
+        uint2 size = tc_split_queue<false>(keys,ids,nodes,dense,input,entries,base,lower,count,0);
         uint total = size.x+size.y;
         uint offset = atomic_load_explicit(stats+2,memory_order_relaxed);
         while (total <= limit-offset) {
             if (atomic_compare_exchange_weak_explicit(stats+2,&offset,offset+total,
                                                       memory_order_relaxed,memory_order_relaxed)) {
-                tc_split_queue<true>(keys,ids,nodes,dense,input,entries+offset,base,first,count,size.x);
+                tc_split_queue<true>(keys,ids,nodes,dense,input,entries+offset,base,lower,count,size.x);
                 heads[slot] = uint4(offset,size,0);
                 atomic_fetch_add_explicit(stats+3,size.x,memory_order_relaxed);
                 atomic_fetch_add_explicit(stats+4,size.y,memory_order_relaxed);
@@ -68,10 +71,98 @@ kernel void tc_queue_build(device const uint *status [[buffer(0)]],
             }
         }
     }
-    // Never publish a partial queue. Both consumers retain the original
-    // hybrid traversal (including its uncached walk for range overflow).
+    // Never publish a partial queue. Both consumers can split the original
+    // ranges themselves (including an uncached walk for range overflow).
     heads[slot] = uint4(~0u,0,0,0);
     atomic_fetch_add_explicit(stats+5,1u,memory_order_relaxed);
+}
+
+// One SIMD group owns a dense leaf. Even lanes without a target must
+// broadcast sources: the other leaf can be wider. No reaction or atomics.
+kernel void tc_queued_simd(device const float4 *sources [[buffer(0)]],
+                         constant uint &end_rank [[buffer(1)]],
+                         device const uint *offsets [[buffer(2)]],
+                         device const uint2 *exceptions [[buffer(3)]],
+                         device float4 *partial [[buffer(4)]],
+                         device uint *tallies [[buffer(5)]],
+                         device const uint *ids [[buffer(6)]],
+                         device const uint *ranks [[buffer(7)]],
+                         device const TCNode *nodes [[buffer(8)]],
+                         constant uint &depth [[buffer(9)]],
+                         constant float &theta2 [[buffer(10)]],
+                         constant uint &base [[buffer(11)]],
+                         device const uint *keys [[buffer(12)]],
+                         device const TCLocal *fields [[buffer(13)]],
+                         device const uint2 *ranges [[buffer(14)]],
+                         constant uint &capacity [[buffer(15)]],
+                         constant uint &stripes [[buffer(16)]],
+                         device const uint4 *crossings [[buffer(17)]],
+                         constant uint &indexed [[buffer(18)]],
+                         device const uint *dense [[buffer(19)]],
+                         constant uint &minimum [[buffer(20)]],
+                         device const uint4 *heads [[buffer(21)]],
+                         device const uint2 *entries [[buffer(22)]],
+                         uint group [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    uint block = base+group*minimum, last = min(block+minimum,end_rank)-1;
+    if (!dense[last]) return;
+    uint key = keys[ids[last]], level = tc_first(depth), leaf = level+key;
+    uint first = nodes[leaf].lo, width = nodes[leaf].hi-first;
+    if (first < block) return;
+    uint slot = min(key,first);
+    uint4 head = heads[slot];
+    bool queued = head.x != ~0u;
+    uint count = queued ? head.z : fields[leaf].near_count;
+    uint start = queued ? head.x+head.y : slot*capacity;
+    bool rewalk = !queued && count > capacity;
+    if (queued) ranges = entries;
+
+    uint rank = first+lane, safe = first+min(lane,width-1);
+    uint i = ids[safe], lo = offsets[i], hi = offsets[i+1];
+    uint4 excluded = uint4(~0u);
+    bool simple = hi-lo <= 4;
+    if (simple) {
+        for (uint e = lo; e < hi; ++e) {
+            uint2 ex = exceptions[e];
+            simple = simple && as_type<float>(ex.y) == 0.0f;
+            excluded[e-lo] = ranks[ex.x];
+        }
+    }
+    bool fast = simd_all(simple), has_exclusions = simd_any(lo != hi);
+    float4 x = sources[safe], sum = 0, correction = 0;
+    uint pairs = 0, error = 0;
+    TCWalk walk = {1,1};
+    for (uint p = 0; rewalk || p < count; ++p) {
+        uint2 span;
+        if (rewalk) {
+            span = tc_rewalk_near(walk,key,depth,theta2,nodes,ids,ranks,offsets,exceptions,crossings,indexed);
+            if (!span.y) break;
+        } else span = ranges[start+p];
+        // On overflow the unsplit list may also contain sparse leaves.
+        for (uint b = span.x; b < span.y; ) {
+            uint next = queued ? span.y : nodes[level+keys[ids[b]]].hi;
+            if (queued || dense[b]) {
+                uint n = next-b;
+                float4 source = lane < n ? sources[b+lane] : float4(0);
+                uint id = !fast && lane < n ? ids[b+lane] : 0;
+                for (uint t = 0; t < n; ++t) {
+                    float4 y = simd_broadcast(source,ushort(t));
+                    uint j = fast ? 0 : simd_broadcast(id,ushort(t));
+                    uint k = b+t;
+                    if (lane >= width || k == rank) continue;
+                    float product = fast && has_exclusions && any(uint4(k) == excluded) ? 0.0f : x.w*y.w;
+                    tc_add(sum,correction,tc_pair(x.xyz-y.xyz,product,j,lo,fast ? lo : hi,exceptions,error));
+                    ++pairs;
+                }
+            }
+            b = next;
+        }
+    }
+    if (lane < width) {
+        partial[rank*stripes+1] = sum;
+        tallies[4*rank] = pairs;
+        if (error) tallies[4*rank+2] = error;
+    }
 }
 
 // Compile a second specialization of the same evaluation and reduction.

@@ -40,6 +40,18 @@ module ML::Physics
       @graphs = [] of Metal::ComputeGraph
     {% end %}
 
+    private def queued_near?
+      @near_mode.in?(:queued, :queued_simd)
+    end
+
+    private def split_near?
+      @near_mode == :hybrid || queued_near?
+    end
+
+    private def striped_near?
+      @near_mode == :symmetric || split_near?
+    end
+
     def initialize(charges : Array(Float32), *, @theta : Float64 = 0.35, @depth : Int32 = 5,
                    @mutual : Bool = false, @reuse_skin_nm : Float64 = 0.0,
                    @near_mode : Symbol = :baseline, group_targets : Int32? = nil,
@@ -50,10 +62,10 @@ module ML::Physics
         raise ArgumentError.new("exception index requires a positive mutual opening")
       end
       @index_exceptions = index_exceptions && !exceptions.empty?
-      unless @near_mode == :baseline || (@mutual && @theta > 0 && (@near_mode.in?(:morton, :threadgroup, :symmetric, :hybrid, :queued) || GROUPED_MODES.has_key?(@near_mode)))
+      unless @near_mode == :baseline || (@mutual && @theta > 0 && (@near_mode.in?(:morton, :threadgroup) || striped_near? || GROUPED_MODES.has_key?(@near_mode)))
         raise ArgumentError.new("unknown near mode or packed mode without a positive mutual opening")
       end
-      if @near_mode.in?(:symmetric, :hybrid, :queued) && @n > Int32::MAX // (4*STRIPES)
+      if striped_near? && @n > Int32::MAX // (4*STRIPES)
         raise ArgumentError.new("symmetric Coulomb scratch too large")
       end
       if group_targets && !(GROUPED_MODES.has_key?(@near_mode) && group_targets.in?(2, 4, 8, 16))
@@ -103,14 +115,14 @@ module ML::Physics
             graph = Metal::ComputeGraph.new
             clear_symmetric(graph) if base.zero? && @near_mode == :symmetric
             build_tree(graph) if base == 0 && !@theta.zero?
-            if base.zero? && @near_mode.in?(:hybrid, :queued)
+            if base.zero? && split_near?
               clear_symmetric(graph)
-              build_queues(graph) if @near_mode == :queued
+              build_queues(graph) if queued_near?
             end
             count = Math.min(TARGET_BATCH, @n - base)
             add_evaluation(graph, base, count)
-            add_evaluation(graph, base, count, dense: true) if @near_mode.in?(:hybrid, :queued)
-            finish_symmetric(graph) if base + TARGET_BATCH >= @n && @near_mode.in?(:symmetric, :hybrid, :queued)
+            add_evaluation(graph, base, count, dense: true) if split_near?
+            finish_symmetric(graph) if base + TARGET_BATCH >= @n && striped_near?
             graph.compile!
             @graphs << graph
           end
@@ -346,14 +358,14 @@ module ML::Physics
       private def clear_symmetric(graph)
         scratch = reserve(:partial, 4*STRIPES*@n, StorageMode::Private)
         tallies = reserve(:tallies, 4*@n)
-        hybrid = @near_mode.in?(:hybrid, :queued)
-        graph.add_op(pipeline("#{@near_mode}_clear")) do |op|
+        hybrid = split_near?
+        graph.add_op(pipeline(queued_near? ? "queued_clear" : "#{@near_mode}_clear")) do |op|
           op.buffer(scratch, 0, Access::Write).buffer(tallies, 1, Access::Write)
           op.value(STRIPES.to_u32, 2)
           if hybrid
             op.buffer(@buffers[:keys], 3).buffer(@buffers[:ids], 4).buffer(@buffers[:nodes], 5)
             op.value(@depth.to_u32, 6).value(HYBRID_MIN.to_u32, 7)
-            queued = @near_mode == :queued
+            queued = queued_near?
             op.buffer(reserve(:dense, @n, StorageMode::Private), 8, queued ? Access::ReadWrite : Access::Write)
             if queued
               # Lifetime builds/hits, current entries/runs/tiles/fallback/queued leaves.
@@ -379,6 +391,7 @@ module ML::Physics
           op.buffer(reserve(:queue_entries, 2*limit, StorageMode::Private), 8, Access::ReadWrite)
           op.buffer(b[:queue_stats], 9, Access::ReadWrite)
           op.value(@depth.to_u32, 10).value(near_capacity.to_u32, 11).value(limit.to_u32, 12)
+          op.value(@near_mode == :queued_simd ? 1_u32 : 0_u32, 13)
           op.dispatch_1d(leaves)
         end
       end
@@ -400,11 +413,12 @@ module ML::Physics
         b = @buffers
         packed = @near_mode != :baseline
         name = @theta.zero? ? "direct" : (@mutual ? "mutual" : "walk")
-        hybrid = @near_mode.in?(:hybrid, :queued)
-        symmetric = @near_mode == :symmetric || hybrid
+        hybrid = split_near?
+        symmetric = striped_near?
+        dense_threads = @near_mode == :queued_simd ? 32 : 128
         if hybrid
-          kernel = pipeline(dense ? @near_mode.to_s : "#{@near_mode}_direct")
-          raise "hybrid requires four 32-lane SIMD groups" unless kernel.thread_execution_width == 32 && (!dense || kernel.max_total_threads_per_threadgroup >= 128)
+          kernel = pipeline(dense ? @near_mode.to_s : (queued_near? ? "queued_direct" : "hybrid_direct"))
+          raise "unsupported hybrid SIMD layout" unless kernel.thread_execution_width == 32 && (!dense || kernel.max_total_threads_per_threadgroup >= dense_threads)
         else
           kernel = pipeline(symmetric ? "symmetric" : (packed ? "mutual_packed" : name))
         end
@@ -437,13 +451,13 @@ module ML::Physics
             if symmetric
               op.value(STRIPES.to_u32, 16)
               op.buffer(b[:dense], 19) if hybrid
-              if @near_mode == :queued
+              if queued_near?
                 op.buffer(b[:queue_heads], 21).buffer(b[:queue_entries], 22)
               end
               if dense
                 op.value(HYBRID_MIN.to_u32, 20)
-                op.threadgroup_memory(128 * 16)
-                op.dispatch_threadgroups({(count + HYBRID_MIN - 1) // HYBRID_MIN, 1, 1}, {128, 1, 1})
+                op.threadgroup_memory(128 * 16) unless @near_mode == :queued_simd
+                op.dispatch_threadgroups({(count + HYBRID_MIN - 1) // HYBRID_MIN, 1, 1}, {dense_threads, 1, 1})
               else
                 op.dispatch_threadgroups({count, 1, 1}, {kernel.thread_execution_width, 1, 1})
               end
