@@ -1,7 +1,28 @@
 require "../src/ml/physics/tree_coulomb"
 
+def read_direct_exclusions(sites)
+  n = STDIN.read_bytes(UInt32, IO::ByteFormat::LittleEndian)
+  raise "Invalid bonded pair count" if n > 4 * sites
+  Array.new(n.to_i) do
+    a = STDIN.read_bytes(UInt32, IO::ByteFormat::LittleEndian).to_i
+    b = STDIN.read_bytes(UInt32, IO::ByteFormat::LittleEndian).to_i
+    raise "Invalid bonded endpoints" unless 0 <= a < b < sites
+    ML::Physics::HarmonicWindow::PairException.new(a, b, 0.0, 0.0, 0.0)
+  end
+end
+
 # Inspect encoded launch parameters, not just the requested mode label.
 class ML::Metal::ComputeGraph
+  def verify_crossing_lookup(active, first)
+    builds = @ops.count { |op| op.pipeline.name == "tc_exception_index" }
+    raise "Unexpected exception-index build schedule" unless builds == (active && first ? 1 : 0)
+    @ops.each do |op|
+      next unless op.pipeline.name.in?("tc_cell_fields", "tc_mutual_packed")
+      value = op.values.find { |v| v.index == 18 }.not_nil!
+      raise "Unexpected crossing lookup" unless IO::ByteFormat::LittleEndian.decode(UInt32, value.data) == (active ? 1 : 0)
+    end
+  end
+
   def packed_near_launch
     op = @ops.last
     raise "Unexpected final kernel" unless op.pipeline.name == "tc_mutual_packed"
@@ -16,9 +37,10 @@ end
 # No replay of forces. Read only populated TCNode/TCLocal entries, then
 # cross-check the raw word offsets against the solver's own site counters.
 class ML::Physics::TreeCoulomb
-  def profile_grouping
+  def profile_grouping(index_active = false)
     lanes = pipeline("mutual_packed").thread_execution_width
     @graphs.map_with_index do |graph, i|
+      graph.verify_crossing_lookup(index_active, i.zero?)
       launch = graph.packed_near_launch
       count = Math.min(TARGET_BATCH, @n - i*TARGET_BATCH)
       raise "Unexpected group grid" unless launch[:groups] == (count + @group_targets - 1)//@group_targets

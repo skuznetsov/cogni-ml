@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Compare mutual near-field packing modes on pinned 7ST6 (synthetic dynamics).
 
-The vs_baseline fields and ratios use grouped4 for --sweep and short2 for --fusion.
+The vs_baseline fields and ratios use grouped4 for --sweep and short2 for --fusion,
+and fused2 for --index.
 """
 
 import argparse
@@ -32,14 +33,21 @@ FUSION_MODES = ("short2", "ranked2", "fused2")
 FUSION_ORDERS = tuple(itertools.permutations(FUSION_MODES)) * 2
 
 
-def protocol(sweep, fusion):
+INDEX_MODES = ("fused2", "indexed2")
+INDEX_ORDERS = tuple(itertools.permutations(INDEX_MODES)) * 6
+
+
+def protocol(sweep, fusion, index=False):
+    if index:
+        return INDEX_MODES, INDEX_ORDERS, "fused2"
     if fusion:
         return FUSION_MODES, FUSION_ORDERS, "short2"
     return (SWEEP_MODES, SWEEP_ORDERS, "grouped4") if sweep else (MODES, ORDERS, "baseline")
 
 
-def read_report(output, xyz, velocity, charges, sweep=False, fusion=False, exclusions=()):
-    modes, orders, reference = protocol(sweep, fusion)
+def read_report(output, xyz, velocity, charges, sweep=False, fusion=False, exclusions=(), index=False):
+    modes, orders, reference = protocol(sweep, fusion, index)
+    packed_pairs = fusion or index
     offset = 0
 
     def line():
@@ -91,18 +99,18 @@ def read_report(output, xyz, velocity, charges, sweep=False, fusion=False, exclu
                 or not 0 < work["eligible_source_slots"] <= work["source_slots"]
                 or any(s["replayed_cells"] != hits for s in samples[mode])):
             raise ValueError(f"Resident work mismatch: {row}")
-        if sweep or fusion:
-            width = 2 if fusion else int(mode.removeprefix("grouped").removeprefix("short"))
+        if sweep or packed_pairs:
+            width = 2 if packed_pairs else int(mode.removeprefix("grouped").removeprefix("short"))
             threads = width * work["lanes"]
             expected = {"threads": threads, "groups": 8192 // width, "scratch": 16 * threads,
-                        "strategy": {"ranked2": 3, "fused2": 4}.get(mode, 2 if mode.startswith("short") else 0)}
+                        "strategy": {"ranked2": 3, "fused2": 4, "indexed2": 4}.get(mode, 2 if mode.startswith("short") else 0)}
             if row["launch"] != expected:
                 raise ValueError(f"Unexpected packed dispatch: {row['launch']}")
             launches[mode] = row["launch"]
         coverage[mode] = work
     if any(work != coverage[reference] for work in coverage.values()):
         raise ValueError("Resident work differs from reference")
-    if fusion:
+    if packed_pairs:
         degree = np.bincount(np.asarray(exclusions, dtype=np.int64).ravel(), minlength=ATOM_COUNT)
         if (work["near_rewalk_sites"] or work["fusion_eligible_targets"] != np.count_nonzero(degree <= 4)
                 or not work["source_slots"] <= work["fused_slots"] < sum(work["padded_slots"])):
@@ -136,7 +144,7 @@ def read_report(output, xyz, velocity, charges, sweep=False, fusion=False, exclu
                                      "direct_force_balance": force_balance(direct),
                                      "tree_vs_float64_32": errors(force[targets], oracle),
                                      "direct_vs_float64_32": errors(direct[targets], oracle)}
-                if fusion and item["vs_direct"]["direct_vs_float64_32"]["relative_l2"] > 2e-5:
+                if packed_pairs and item["vs_direct"]["direct_vs_float64_32"]["relative_l2"] > 2e-5:
                     raise ValueError("Direct calculation differs from independent excluded-pair sum")
             report["modes"][mode] = item
         frames.append(report)
@@ -171,11 +179,12 @@ def main():
     parser.add_argument("--binary", help="Compiled Crystal benchmark; omit for input checks")
     parser.add_argument("--sweep", action="store_true", help="Sweep grouped/short target sizes; grouped4 is the reference")
     parser.add_argument("--fusion", action="store_true", help="Compare short2, ranked2 and fused2")
-    parser.add_argument("--bonded", action="store_true", help="Exclude direct bonded pairs in the fusion comparison")
+    parser.add_argument("--index", action="store_true", help="Compare fused2 with and without the exception index")
+    parser.add_argument("--bonded", action="store_true", help="Exclude direct bonded pairs for --fusion or --index")
     args = parser.parse_args()
-    if (args.sweep and args.fusion) or (args.bonded and not args.fusion):
-        parser.error("--fusion is incompatible with --sweep and required for --bonded")
-    _, orders, reference = protocol(args.sweep, args.fusion)
+    if sum([args.sweep, args.fusion, args.index]) > 1 or (args.bonded and not (args.fusion or args.index)):
+        parser.error("choose one benchmark; --bonded requires --fusion or --index")
+    _, orders, reference = protocol(args.sweep, args.fusion, args.index)
     xyz = (load_coordinates(args.cif_gz) * np.float32(0.1)).astype("<f4")
     if not np.isfinite(xyz).all() or len(np.unique(xyz, axis=0)) != ATOM_COUNT:
         raise ValueError("Nonfinite or coincident Float32 sites")
@@ -195,11 +204,11 @@ def main():
               "exclusions": metadata, "exclusion_sha256": hashlib.sha256(exclusions.tobytes()).hexdigest(),
               "potential": "unchanged nonperiodic Coulomb", "timing": "resident end-to-end incl packing; GPU elapsed"}
     if args.binary:
-        command = [args.binary] + (["--fusion"] if args.fusion else (["--sweep"] if args.sweep else []))
-        payload = struct.pack("<I", len(exclusions)) + exclusions.tobytes() if args.fusion else b""
+        command = [args.binary] + [f"--{key}" for key in ("fusion", "sweep", "index") if getattr(args, key)]
+        payload = struct.pack("<I", len(exclusions)) + exclusions.tobytes() if args.fusion or args.index else b""
         proc = subprocess.run(command, input=charges.tobytes() + xyz.tobytes() + velocity.tobytes() + payload,
                               stdout=subprocess.PIPE, check=True)
-        report.update(read_report(proc.stdout, xyz, velocity, charges, args.sweep, args.fusion, exclusions))
+        report.update(read_report(proc.stdout, xyz, velocity, charges, args.sweep, args.fusion, exclusions, args.index))
     print(json.dumps(report, separators=(",", ":"), allow_nan=False))
 
 

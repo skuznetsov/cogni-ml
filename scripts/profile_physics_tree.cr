@@ -86,8 +86,8 @@ def unpack(count)
   values
 end
 
-def measure(solver, x, v, masses, sampled)
-  trace = TreeTrace.new(PASSES) if sampled
+def measure(solver, x, v, masses, sampled, passes)
+  trace = TreeTrace.new(passes) if sampled
   TreeTrace.active = trace
   start = Time.instant
   window = solver.run_resident(x, v, masses, STEPS, 0.0001, profile_gpu: true)
@@ -106,16 +106,23 @@ ensure
   trace.try(&.close)
 end
 
+raise "Usage: profile [--crosses [--index]]" unless ARGV.empty? || ARGV == ["--crosses"] || ARGV == ["--crosses", "--index"]
+indexed = ARGV.includes?("--index")
+packed = !ARGV.empty?
 charges = unpack(SITES)
 x, v = unpack(3*SITES), unpack(3*SITES)
+exceptions = packed ? read_direct_exclusions(SITES) : [] of ML::Physics::HarmonicWindow::PairException
 raise "Unexpected trailing input" if STDIN.read_byte
 masses = Array.new(SITES, 12_f32)
-solver = ML::Physics::TreeCoulomb.new(charges, mutual: true, theta: 0.35, depth: 5, reuse_skin_nm: 0.005)
+solver = ML::Physics::TreeCoulomb.new(charges, mutual: true, theta: 0.35, depth: 5, reuse_skin_nm: 0.005,
+  near_mode: packed ? :morton_fused : :baseline, group_targets: packed ? 2 : nil, exceptions: exceptions, index_exceptions: indexed)
 begin
-  [false, true].each { |mode| measure(solver, x, v, masses, mode) }
+  solver.profile_grouping(indexed && !exceptions.empty?) if packed
+  passes = PASSES + (STEPS + 1) * ((packed ? 1 : 0) + (indexed && !exceptions.empty? ? 1 : 0))
+  [false, true].each { |mode| measure(solver, x, v, masses, mode, passes) }
   PAIRS.times do |i|
     order = i.even? ? [false, true] : [true, false]
-    runs = order.to_h { |mode| {mode, measure(solver, x, v, masses, mode)} }
+    runs = order.to_h { |mode| {mode, measure(solver, x, v, masses, mode, passes)} }
     plain, sampled = runs[false], runs[true]
     errors = compare_frames(sampled[0], plain[0])
     raise "Profile diverged from uninstrumented path: #{errors}" unless errors.all? { |e| e.values.all? { |d| d <= 1e-5 } }

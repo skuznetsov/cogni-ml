@@ -482,6 +482,69 @@ test measures aggregate action/reaction, not exact pairwise symmetry.
 Research only: one geometry and device, no full force-field speed claim.
 Run tag: `7st6-tree-fusion-c8286944-20261223T0111Z`.
 
+## Cross-cell exception lookup
+
+Compare fused2 rank scans with an opt-in GPU exception-cell index on the
+same pinned 7ST6 synthetic Coulomb window above (depth 5, theta 0.35,
+skin 0.005 nm, one build and three hits). Profile the cell-field dispatches
+with and without 160,968 direct exclusions, then with the indexed lookup
+under the same exclusions. Include index construction and hit costs.
+Pass times are not individual function timers. Use two release processes
+per roster, 12 AB/BA pairs per process, no stage counters in timed comparisons.
+Reject mismatched work or relative differences above 1e-5 in any timed
+frame. Compare final full direct and 32 Float64 rows, net force and masked
+intergroup action/reaction as above. Keep the opening rule, potential and
+defaults unchanged. Run tag: `7st6-tree-index-a76fa21e-20261223T0123Z`.
+
+### Exception index results on Apple M2 Max
+
+`index_exceptions: true` is opt-in for positive-opening mutual trees.
+On a tree build, one SIMD group per node maps the symmetric exception
+roster to same-level Morton partners passing the identical geometric far
+test. The row holds four distinct IDs; a fifth selects the exact old
+`tc_crosses` scan, never a truncated set. Both zero and nonzero replacements
+force opening. The private index (599,184 bytes at depth 5) follows the
+tree's rebuild flag, including skin misses. Cached far lists normally
+bypass the lookup; overflow walks still use it. An empty roster skips the
+dispatch. Disable the flag to restore rank scans.
+
+Use the release profiler with `--crosses`, then `--crosses --bonded`,
+then `--crosses --bonded --index`. Six counter windows per profile:
+the build-frame cell-field median went from 18.90 ms without exclusions
+to 564.12 ms with exclusions (202.36 and 325.33 ms at levels 4 and 5).
+With the same exclusions, indexed fields took 21.40 ms; building the
+index took 0.89 ms. The median combined pass was 22.29 ms (25.3x).
+The hit-frame index dispatch returned early in 0.077 ms; cell fields took
+4.90 vs 5.01 ms. This isolates the cost of checking crossings by changing
+the lookup, not by timing the inlined function. Near work still took
+72.10 ms per indexed window, 62% of sampled GPU time.
+
+Run the release packing benchmark with `--index`, with and without
+`--bonded`. Both paths use `:morton_fused` with two targets. Uninstrumented
+medians in ms per complete window; speed is the median paired GPU ratio.
+
+| Direct exclusions | Scan GPU | Index GPU | Scan wall | Index wall | Speed | Index wins |
+|---|---:|---:|---:|---:|---:|---:|
+| None | 106.21 | 106.18 | 109.32 | 109.39 | 1.000x | 13/24 |
+| 160,968 | 658.34 | 114.71 | 662.32 | 118.61 | 5.741x | 24/24 |
+
+All 96 windows (384 frames) passed the matched comparisons. With
+exclusions, maximum relative force L2 and energy differences against
+scan were 1.04e-7 and 8.02e-7. Final work matched, with 35,667 cell
+replays and no rewalks per window. Worst retained checks with exclusions:
+
+| Lookup | Force rel. L2 vs direct | Energy rel. vs direct | Net force ratio | Cross-group residual | Cross-force rel. L2 |
+|---|---:|---:|---:|---:|---:|
+| Scan | 3.828e-4 | 2.588e-5 | 7.50e-10 | 5.99e-6 | 0.952% |
+| Index | 3.828e-4 | 2.609e-5 | 6.41e-10 | 4.09e-6 | 0.952% |
+
+Direct checks use each retained final state; Float32 direct vs 32
+Float64 rows was within 1.27e-7 relative force L2. Net covers retained
+frames; masked first-hit residuals test aggregate, not bit-exact pairwise
+action/reaction. Research only: one device, synthetic Coulomb on one
+geometry, other GPU clients present. Larger exception fan-out can fall
+back to scans; longer reuse intervals amortize the original rebuild cost.
+
 ## Earlier directed benchmark on Apple M2 Max
 
 Seven focused tests passed on Metal. Across two frames of 210 mixed sites,

@@ -37,8 +37,13 @@ module ML::Physics
     def initialize(charges : Array(Float32), *, @theta : Float64 = 0.35, @depth : Int32 = 5,
                    @mutual : Bool = false, @reuse_skin_nm : Float64 = 0.0,
                    @near_mode : Symbol = :baseline, group_targets : Int32? = nil,
-                   exceptions : Array(HarmonicWindow::PairException) = [] of HarmonicWindow::PairException)
+                   exceptions : Array(HarmonicWindow::PairException) = [] of HarmonicWindow::PairException,
+                   index_exceptions : Bool = false)
       @n = charges.size
+      if index_exceptions && !(@mutual && @theta > 0)
+        raise ArgumentError.new("exception index requires a positive mutual opening")
+      end
+      @index_exceptions = index_exceptions && !exceptions.empty?
       unless @near_mode == :baseline || (@mutual && @theta > 0 && (@near_mode.in?(:morton, :threadgroup) || GROUPED_MODES.has_key?(@near_mode)))
         raise ArgumentError.new("unknown near mode or packed mode without a positive mutual opening")
       end
@@ -281,6 +286,20 @@ module ML::Physics
         capacity = @reuse_skin_nm.zero? ? 0 : Math.min(512, MAX_FAR_WORDS // slots)
         reserve(:far, Math.max(1, slots * capacity), StorageMode::Private)
         reserve(:far_counts, capacity.zero? ? 1 : slots, StorageMode::Private)
+        # Index the same immutable partition as the near and far lists. A
+        # skin hit keeps all three; an empty roster has no build dispatch.
+        records = @index_exceptions ? leaves + (leaves - 1)//7 : 1
+        reserve(:crossings, 4 * records, StorageMode::Private)
+        if @index_exceptions
+          kernel = pipeline("exception_index")
+          graph.add_op(kernel) do |op|
+            op.buffer(b[:nodes], 0).buffer(b[:keys], 1).buffer(b[:ids], 2)
+            op.buffer(b[:offsets], 3).buffer(b[:exceptions], 4)
+            op.buffer(b[:crossings], 5, Access::ReadWrite).buffer(b[:status], 6)
+            op.value(@depth.to_u32, 7).value((@theta*@theta).to_f32, 8)
+            op.dispatch_threadgroups({records, 1, 1}, {kernel.thread_execution_width, 1, 1})
+          end
+        end
         offset = 0
         # Same-level centers at level one cannot satisfy theta <= 0.5.
         2.upto(@depth) do |level|
@@ -292,6 +311,7 @@ module ML::Physics
             op.value(near_capacity.to_u32, 10)
             op.buffer(b[:far], 11, Access::ReadWrite).buffer(b[:far_counts], 12, Access::ReadWrite)
             op.buffer(b[:status], 13, Access::ReadWrite).value(capacity.to_u32, 14).value(offset.to_u32, 15)
+            op.buffer(b[:crossings], 17).value(@index_exceptions ? 1_u32 : 0_u32, 18)
             op.dispatch_1d(1 << (3*level))
           end
           offset += Math.min(@n, 1 << (3*level))
@@ -319,6 +339,7 @@ module ML::Physics
             if @mutual
               op.value(@depth.to_u32, 9).buffer(b[:keys], 12).buffer(b[:fields], 13)
               op.buffer(b[:near], 14).value(near_capacity.to_u32, 15)
+              op.buffer(b[:crossings], 17).value(@index_exceptions ? 1_u32 : 0_u32, 18)
             else
               op.value((((1 << (3*@depth)) - 1)//7).to_u32, 9)
             end

@@ -10,6 +10,7 @@ MASS          = 12_f32
 DEFAULT_MODES = [:baseline, :morton, :morton_grouped, :threadgroup]
 SWEEP_MODES   = [:grouped2, :grouped4, :grouped8, :grouped16, :short2, :short4, :short8, :short16]
 FUSION_MODES  = [:short2, :ranked2, :fused2]
+INDEX_MODES   = [:fused2, :indexed2]
 WILLIAMS      = [0, 1, 7, 2, 6, 3, 5, 4]
 
 {% unless flag?(:aarch64) && flag?(:darwin) %}
@@ -45,16 +46,16 @@ end
 
 def solver_for(charges, mode, grouped, exceptions, direct = false)
   near_mode = case mode
-              when :ranked2 then :morton_ranked
-              when :fused2  then :morton_fused
+              when :ranked2           then :morton_ranked
+              when :fused2, :indexed2 then :morton_fused
               else
                 grouped ? (mode.to_s.starts_with?("grouped") ? :morton_grouped : :morton_short) : mode
               end
-  group = grouped ? {:ranked2 => 2, :fused2 => 2, :grouped2 => 2, :grouped4 => 4, :grouped8 => 8, :grouped16 => 16,
+  group = grouped ? {:ranked2 => 2, :fused2 => 2, :indexed2 => 2, :grouped2 => 2, :grouped4 => 4, :grouped8 => 8, :grouped16 => 16,
                      :short2 => 2, :short4 => 4, :short8 => 8, :short16 => 16}[mode] : nil
   Solver.new(charges, theta: direct ? 0.0 : 0.35, mutual: !direct,
     reuse_skin_nm: direct ? 0.0 : SKIN, near_mode: direct ? :baseline : near_mode,
-    group_targets: direct ? nil : group, exceptions: exceptions)
+    group_targets: direct ? nil : group, exceptions: exceptions, index_exceptions: !direct && mode == :indexed2)
 end
 
 # Subtract masked within-group forces from the full force on each group.
@@ -82,13 +83,23 @@ def cross_forces(charges, first, hit, forces, split, mode, grouped, exceptions, 
   end
 end
 
-raise "Usage: benchmark [--sweep|--fusion]" unless ARGV.empty? || ARGV == ["--sweep"] || ARGV == ["--fusion"]
+raise "Usage: benchmark [--sweep|--fusion|--index]" unless ARGV.empty? || ARGV == ["--sweep"] || ARGV == ["--fusion"] || ARGV == ["--index"]
 sweep = ARGV == ["--sweep"]
 fusion = ARGV == ["--fusion"]
-grouped = sweep || fusion
-modes = fusion ? FUSION_MODES : (sweep ? SWEEP_MODES : DEFAULT_MODES)
-reference = fusion ? :short2 : (sweep ? :grouped4 : :baseline)
-orders = if fusion
+index = ARGV == ["--index"]
+grouped = sweep || fusion || index
+modes, reference = if index
+                     {INDEX_MODES, :fused2}
+                   elsif fusion
+                     {FUSION_MODES, :short2}
+                   elsif sweep
+                     {SWEEP_MODES, :grouped4}
+                   else
+                     {DEFAULT_MODES, :baseline}
+                   end
+orders = if index
+           modes.permutations * 6
+         elsif fusion
            modes.permutations * 2
          elsif sweep
            # Modular label shifts form a Williams square; repeat for 16 windows.
@@ -99,17 +110,7 @@ orders = if fusion
 charges = read_floats(ATOM_COUNT)
 x = read_floats(3 * ATOM_COUNT)
 v = read_floats(3 * ATOM_COUNT)
-exceptions = [] of ML::Physics::HarmonicWindow::PairException
-if fusion
-  n = STDIN.read_bytes(UInt32, IO::ByteFormat::LittleEndian)
-  raise "Invalid bonded pair count" if n > 4 * ATOM_COUNT
-  n.times do
-    a = STDIN.read_bytes(UInt32, IO::ByteFormat::LittleEndian).to_i
-    b = STDIN.read_bytes(UInt32, IO::ByteFormat::LittleEndian).to_i
-    raise "Invalid bonded endpoints" unless 0 <= a < b < ATOM_COUNT
-    exceptions << ML::Physics::HarmonicWindow::PairException.new(a, b, 0.0, 0.0, 0.0)
-  end
-end
+exceptions = (fusion || index) ? read_direct_exclusions(ATOM_COUNT) : [] of ML::Physics::HarmonicWindow::PairException
 raise "Unexpected trailing input" if STDIN.read_byte
 masses = Array.new(ATOM_COUNT, MASS)
 solvers = {} of Symbol => Solver
@@ -145,7 +146,7 @@ begin
   # resident kernel also checks each site's coverage at every step.
   modes.each do |mode|
     work = solvers[mode].profile_work(last[mode].frames.last.replayed_cells)
-    launch = grouped ? solvers[mode].profile_grouping : nil
+    launch = grouped ? solvers[mode].profile_grouping(mode == :indexed2 && !exceptions.empty?) : nil
     puts({coverage: mode, work: work, launch: launch}.to_json)
   end
 

@@ -290,6 +290,63 @@ inline uint tc_first(uint level) {
     return ((1u << (3*level)) - 1u)/7u;
 }
 
+// Both offsets vary: the support of a-b spans twice the cell width.
+// The padded geometry, unlike the moments, is invariant across skin hits.
+inline bool tc_far(device const TCNode *nodes, uint a, uint b, float theta2) {
+    float3 d = nodes[a].center_q.xyz - nodes[b].center_q.xyz;
+    return 4*nodes[b].width2 < theta2*dot(d,d);
+}
+
+// One SIMD group per cell. Record only same-level partners that could
+// be accepted as far. Zero is never a walk destination. A fifth distinct
+// destination marks the row for the original exact scan, not truncation.
+kernel void tc_exception_index(device const TCNode *nodes [[buffer(0)]],
+                               device const uint *keys [[buffer(1)]],
+                               device const uint *ids [[buffer(2)]],
+                               device const uint *offsets [[buffer(3)]],
+                               device const uint2 *exceptions [[buffer(4)]],
+                               device uint4 *crossings [[buffer(5)]],
+                               device const uint *status [[buffer(6)]],
+                               constant uint &depth [[buffer(7)]],
+                               constant float &theta2 [[buffer(8)]],
+                               uint a [[threadgroup_position_in_grid]],
+                               uint lane [[thread_index_in_simdgroup]],
+                               uint lanes [[threads_per_simdgroup]]) {
+    if (!status[0] || !a) return;
+    // tc_first(l) <= a < tc_first(l+1).
+    uint level = (31u - clz(7u*a + 1u)) / 3u;
+    uint first = tc_first(level), shift = 3u*(depth-level);
+    uint4 row = 0;
+    uint count = 0;
+    for (uint p = nodes[a].lo + lane; p < nodes[a].hi && count <= 4; p += lanes) {
+        uint i = ids[p];
+        for (uint k = offsets[i]; k < offsets[i+1]; ++k) {
+            uint b = first + (keys[exceptions[k].x] >> shift);
+            if (a == b || !tc_far(nodes,a,b,theta2) || any(row == b)) continue;
+            if (count == 4) {
+                row = uint4(~0u);
+                ++count;
+                break;
+            }
+            row[count++] = b;
+        }
+    }
+    // Merge the lane-local sets, largest key first. Zero terminates
+    // the common empty case after just one reduction.
+    uint4 merged = 0;
+    for (uint n = 0; n <= 4; ++n) {
+        uint b = simd_max(max(max(row.x,row.y),max(row.z,row.w)));
+        if (!b) break;
+        if (n == 4 || b == ~0u) {
+            merged = uint4(~0u);
+            break;
+        }
+        merged[n] = b;
+        row = select(row, uint4(0), row == b);
+    }
+    if (!lane) crossings[a] = merged;
+}
+
 // Exceptions are stored in both orientations. Open a whole pair of cells
 // if even one replacement crosses it, not just the two endpoint walks.
 inline bool tc_crosses(uint2 a, uint2 b, device const uint *ids,
@@ -313,19 +370,19 @@ struct TCWalk { uint node, level; };
 inline uint tc_next(thread TCWalk &walk, uint key, uint level, float theta2,
                     device const TCNode *nodes, device const uint *ids,
                     device const uint *ranks, device const uint *offsets,
-                    device const uint2 *exceptions, thread bool &far_pair) {
+                    device const uint2 *exceptions, device const uint4 *crossings,
+                    uint indexed, thread bool &far_pair) {
     while (walk.node) {
         uint k = walk.node, l = walk.level;
         uint lo = nodes[k].lo, hi = nodes[k].hi;
         if (lo != hi) {
             uint a = tc_first(l) + (key >> (3*(level-l)));
-            float3 d = nodes[a].center_q.xyz - nodes[k].center_q.xyz;
-            // Both offsets vary: the support of a-b spans twice the
-            // width of one cell. The old point-cell test is too loose.
-            far_pair = 4*nodes[k].width2 < theta2*dot(d,d);
+            far_pair = tc_far(nodes,a,k,theta2);
             if (far_pair && offsets[nodes[0].hi] != 0) {
-                far_pair = !tc_crosses(uint2(nodes[a].lo,nodes[a].hi), uint2(lo,hi),
-                                       ids,ranks,offsets,exceptions);
+                uint4 row = indexed ? crossings[a] : uint4(~0u);
+                far_pair = row.x != ~0u ? !any(row == k)
+                    : !tc_crosses(uint2(nodes[a].lo,nodes[a].hi), uint2(lo,hi),
+                                  ids,ranks,offsets,exceptions);
             }
             if (!far_pair && l < level) {
                 walk = TCWalk{8*k+1,l+1};
@@ -396,6 +453,8 @@ kernel void tc_cell_fields(device const TCNode *nodes [[buffer(0)]],
                            device atomic_uint *status [[buffer(13)]],
                            constant uint &far_capacity [[buffer(14)]],
                            constant uint &level_offset [[buffer(15)]],
+                           device const uint4 *crossings [[buffer(17)]],
+                           constant uint &indexed [[buffer(18)]],
                            uint key [[thread_position_in_grid]]) {
     uint a = tc_first(level)+key;
     if (nodes[a].lo == nodes[a].hi) return;
@@ -429,7 +488,7 @@ kernel void tc_cell_fields(device const TCNode *nodes [[buffer(0)]],
     TCWalk walk = {1,1};
     bool far_pair = false;
     uint2 span = 0;
-    while (uint b = tc_next(walk,key,level,theta2,nodes,ids,ranks,offsets,exceptions,far_pair)) {
+    while (uint b = tc_next(walk,key,level,theta2,nodes,ids,ranks,offsets,exceptions,crossings,indexed,far_pair)) {
         if (far_pair) {
             tc_translate(t,nodes[b],nodes[a].center_q.xyz - nodes[b].center_q.xyz);
             if (far_capacity && build && blocks <= far_capacity) {
@@ -465,11 +524,11 @@ kernel void tc_cell_fields(device const TCNode *nodes [[buffer(0)]],
 inline uint2 tc_rewalk_near(thread TCWalk &walk, uint key, uint depth, float theta2,
                             device const TCNode *nodes, device const uint *ids,
                             device const uint *ranks, device const uint *offsets,
-                            device const uint2 *exceptions) {
+                            device const uint2 *exceptions, device const uint4 *crossings, uint indexed) {
     bool far_pair = false;
     uint b;
     do {
-        b = tc_next(walk,key,depth,theta2,nodes,ids,ranks,offsets,exceptions,far_pair);
+        b = tc_next(walk,key,depth,theta2,nodes,ids,ranks,offsets,exceptions,crossings,indexed,far_pair);
     } while (b && far_pair);
     return b ? uint2(nodes[b].lo,nodes[b].hi) : uint2(0);
 }
@@ -511,6 +570,8 @@ kernel void tc_mutual(device const packed_float3 *x [[buffer(0)]],
                       device const TCLocal *fields [[buffer(13)]],
                       device const uint2 *ranges [[buffer(14)]],
                       constant uint &capacity [[buffer(15)]],
+                      device const uint4 *crossings [[buffer(17)]],
+                      constant uint &indexed [[buffer(18)]],
                       uint local_id [[threadgroup_position_in_grid]],
                       uint lane [[thread_index_in_simdgroup]],
                       uint lanes [[threads_per_simdgroup]]) {
@@ -526,7 +587,7 @@ kernel void tc_mutual(device const packed_float3 *x [[buffer(0)]],
             if (p == count) break;
             span = ranges[start+p];
         } else {
-            span = tc_rewalk_near(walk,key,depth,theta2,nodes,ids,ranks,offsets,exceptions);
+            span = tc_rewalk_near(walk,key,depth,theta2,nodes,ids,ranks,offsets,exceptions,crossings,indexed);
             if (!span.y) break;
         }
         for (uint k = span.x+lane; k < span.y; k += lanes) {
@@ -610,6 +671,8 @@ kernel void tc_mutual_packed(device const float4 *sources [[buffer(0)]],
                              device const uint2 *ranges [[buffer(14)]],
                              constant uint &capacity [[buffer(15)]],
                              constant uint &strategy [[buffer(16)]],
+                             device const uint4 *crossings [[buffer(17)]],
+                             constant uint &indexed [[buffer(18)]],
                              threadgroup float4 *tile [[threadgroup(0)]],
                              uint group [[threadgroup_position_in_grid]],
                              uint threads [[threads_per_threadgroup]],
@@ -679,7 +742,7 @@ kernel void tc_mutual_packed(device const float4 *sources [[buffer(0)]],
             if (p == count) break;
             span = ranges[start+p];
         } else {
-            span = tc_rewalk_near(walk,key,depth,theta2,nodes,ids,ranks,offsets,exceptions);
+            span = tc_rewalk_near(walk,key,depth,theta2,nodes,ids,ranks,offsets,exceptions,crossings,indexed);
             if (!span.y) break;
         }
         // Only stage complete tiles. Stride is a multiple of SIMD width,

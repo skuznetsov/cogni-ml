@@ -6,7 +6,9 @@ against the original encoding in the same process. The charge/velocity probes
 are synthetic, not a ribosome force field.
 """
 import argparse
+import hashlib
 import json
+import struct
 import subprocess
 
 import numpy as np
@@ -25,14 +27,14 @@ LAYOUT = (
 )
 
 
-def summarize(rows, work):
+def summarize(rows, work, layout=LAYOUT):
     if len(rows) != WINDOWS or (STEPS, DT_PS, MASS_DA, SKIN_NM) != (3, 0.0001, 12, 0.005):
         raise ValueError("Unexpected window count or resident configuration")
     replayed = sum(level["occupied"] for level in work["levels"])
     for i, row in enumerate(rows):
         trace = row["sampled"]["trace"]
         if (row["pair"] != i or row["sampled_first"] != bool(i % 2)
-                or row["plain"]["trace"] is not None or trace["names"] != LAYOUT * (STEPS + 1)
+                or row["plain"]["trace"] is not None or trace["names"] != layout * (STEPS + 1)
                 or len(trace["ms"]) != len(trace["names"])
                 or not all(row[mode]["replayed"] == [0] + [replayed] * STEPS
                            for mode in ("plain", "sampled"))):
@@ -51,14 +53,20 @@ def summarize(rows, work):
     if not np.all((coverage >= 0.95) & (coverage <= 1.001)):
         raise ValueError("Counters inconsistent with independent Metal command time")
 
+    names = np.asarray(layout)
+    fields_time = times[:, :, names == "tc_cell_fields"]
+    near_time = times[:, :, np.isin(names, ["tc_mutual", "tc_mutual_packed"])]
     stages = {
         "bounds": times[:, :, 0],
         "motion_and_index": times[:, :, 1:8].sum(axis=2),
-        "moments": times[:, :, 8:14].sum(axis=2),
-        "cell_fields": times[:, :, 14:18].sum(axis=2),
-        "mutual": times[:, :, 18:37].sum(axis=2),
-        "advance": times[:, :, 37],
+        "moments": times[:, :, names == "tc_moments"].sum(axis=2),
+        "cell_fields": fields_time.sum(axis=2),
+        "mutual": near_time.sum(axis=2),
+        "advance": times[:, :, -1],
     }
+    for kernel in ("tc_pack", "tc_exception_index"):
+        if kernel in layout:
+            stages[kernel] = times[:, :, names == kernel].sum(axis=2)
     summary = {}
     for name, per_frame in stages.items():
         total = per_frame.sum(axis=1)
@@ -69,7 +77,7 @@ def summarize(rows, work):
             "hit_frame_ms": float(np.median(per_frame[:, 1:])),
         }
     # Exclude the short last batch from correlation: it has only 526 targets.
-    batches = np.median(times[:, :, 18:37], axis=(0, 1))
+    batches = np.median(near_time, axis=(0, 1))
     pairs = np.array(work["direct_pairs"], dtype=np.int64)
     if (pairs.shape != batches.shape or pairs.min() < 0
             or work["represented"] != ATOM_COUNT * (ATOM_COUNT - 1)):
@@ -80,8 +88,8 @@ def summarize(rows, work):
         "paired_sampled_over_plain": distribution(sampled / plain),
         "sampled_coverage": distribution(coverage), "stages": summary,
         "field_build_minus_mean_hit_ms": distribution(fields[:, 0] - fields[:, 1:].mean(axis=1)),
-        "field_level_2_to_5_build_ms": np.median(times[:, 0, 14:18], axis=0).tolist(),
-        "field_level_2_to_5_hit_ms": np.median(times[:, 1:, 14:18], axis=(0, 1)).tolist(),
+        "field_level_2_to_5_build_ms": np.median(fields_time[:, 0], axis=0).tolist(),
+        "field_level_2_to_5_hit_ms": np.median(fields_time[:, 1:], axis=(0, 1)).tolist(),
         "batch_median_ms": batches.tolist(),
         "full_batch_pair_time_pearson": float(np.corrcoef(pairs[:-1], batches[:-1])[0, 1]),
         "max_relative_error": {k: max(e[k] for row in rows for e in row["errors"])
@@ -93,23 +101,45 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cif_gz", help="Pinned deposited 7ST6.cif.gz")
     parser.add_argument("--binary", required=True, help="Compiled profile_physics_tree.cr")
+    parser.add_argument("--crosses", action="store_true", help="Profile fused2 cell-pair scans")
+    parser.add_argument("--bonded", action="store_true", help="Include the pinned direct bonds")
+    parser.add_argument("--index", action="store_true", help="Index rather than scan cell exceptions")
     args = parser.parse_args()
+    if (args.bonded or args.index) and not args.crosses:
+        parser.error("--bonded and --index require --crosses")
     xyz = (load_coordinates(args.cif_gz) * np.float32(0.1)).astype("<f4")
     if not np.isfinite(xyz).all() or len(np.unique(xyz, axis=0)) != ATOM_COUNT:
         raise ValueError("Invalid Float32 sites")
     rng = np.random.Generator(np.random.PCG64(VELOCITY_SEED))
     velocity = rng.uniform(-0.3, 0.3, size=xyz.shape).astype("<f4")
     data = synthetic_charges(ATOM_COUNT).tobytes() + xyz.tobytes() + velocity.tobytes()
-    proc = subprocess.run([args.binary], input=data, stdout=subprocess.PIPE, check=True)
+    command, layout = [args.binary], LAYOUT.copy()
+    exclusions = np.empty((0, 2), dtype="<u4")
+    if args.crosses:
+        command.append("--crosses")
+        layout[8:8] = ["tc_pack"]
+        layout = ["tc_mutual_packed" if name == "tc_mutual" else name for name in layout]
+        if args.bonded:
+            from physics_tree_bonds import bonded_pairs
+            exclusions, metadata = bonded_pairs(args.cif_gz, xyz)
+            if len(exclusions) != 160968 or metadata["covered_sites"] != ATOM_COUNT:
+                raise ValueError("Unexpected 7ST6 direct-bond roster")
+        if args.index:
+            command.append("--index")
+            if len(exclusions):
+                layout.insert(layout.index("tc_cell_fields"), "tc_exception_index")
+        data += struct.pack("<I", len(exclusions)) + exclusions.tobytes()
+    proc = subprocess.run(command, input=data, stdout=subprocess.PIPE, check=True)
     *rows, work = [json.loads(line) for line in proc.stdout.splitlines()]
-    summary = summarize(rows, work)
+    summary = summarize(rows, work, layout)
     for row in rows:
         del row["sampled"]["trace"]["names"]
     print(json.dumps({
         "sha256": SHA256, "sites": ATOM_COUNT, "steps": STEPS, "dt_ps": DT_PS,
         "mass_da": MASS_DA, "charge_seed": 20261205, "velocity_seed": VELOCITY_SEED,
         "depth": 5, "theta": 0.35, "skin_nm": SKIN_NM, "potential": "nonperiodic Coulomb",
-        "layout_per_frame": LAYOUT, "work_last_frame": work, "summary": summary, "samples": rows,
+        "index_requested": args.index, "exclusions": len(exclusions), "exclusion_sha256": hashlib.sha256(exclusions.tobytes()).hexdigest(),
+        "layout_per_frame": layout, "work_last_frame": work, "summary": summary, "samples": rows,
     }, allow_nan=False))
 
 
