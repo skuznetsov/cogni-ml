@@ -6,6 +6,17 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab occluded connections, 2026-12-23]
+
+[Opaque panels and unmatched tops](docs/scene_print_occluded.md).
+At fixed anchors with 256 clamped tokens and three noise seeds, a supervised
+cross-cut probe of hidden attention/FFN similarities recovered 11/36 Qwen
+and 22/36 Ideogram partial assignments. Widening the same cover and
+subtracting visible-edge attention scores gave 14/36 and 29/36, with
+19/36 and 30/36 correct lone tops. Full cover collapses six assignments
+per cut to one input. Directional swap responses also occur in VAE inputs.
+Replicate on unseen curves before using the exploratory two-pass result.
+
 ### [Scene Lab three-way ownership, 2026-12-23]
 
 [Shifted anchors and missing partners](docs/scene_print_trio.md).
