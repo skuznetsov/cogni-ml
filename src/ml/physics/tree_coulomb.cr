@@ -11,10 +11,12 @@ module ML::Physics
       command_buffers : Int32, rebuilt : Bool = false, replayed_cells : Int64 = 0_i64,
       rewalked_cells : Int64 = 0_i64
 
-    private SOURCE    = {{ read_file("#{__DIR__}/../metal/kernels/physics/tree_coulomb.metal") }}
-    private SYMMETRIC = SOURCE + {{ read_file("#{__DIR__}/../metal/kernels/physics/tree_symmetric.metal") }}
-    private STRIPES   = 8
-    private SCANS     = {{ read_file("#{__DIR__}/../metal/kernels/physics/spatial_index.metal") }}
+    private SOURCE     = {{ read_file("#{__DIR__}/../metal/kernels/physics/tree_coulomb.metal") }}
+    private SYMMETRIC  = SOURCE + {{ read_file("#{__DIR__}/../metal/kernels/physics/tree_symmetric.metal") }}
+    private HYBRID     = SYMMETRIC + {{ read_file("#{__DIR__}/../metal/kernels/physics/tree_hybrid.metal") }}
+    private HYBRID_MIN = 16
+    private STRIPES    =  8
+    private SCANS      = {{ read_file("#{__DIR__}/../metal/kernels/physics/spatial_index.metal") }}
     # Bound each dispatch on display GPUs. A batch changes only the target
     # range; every source stays visible, including across command boundaries.
     private TARGET_BATCH   = 8192
@@ -46,10 +48,10 @@ module ML::Physics
         raise ArgumentError.new("exception index requires a positive mutual opening")
       end
       @index_exceptions = index_exceptions && !exceptions.empty?
-      unless @near_mode == :baseline || (@mutual && @theta > 0 && (@near_mode.in?(:morton, :threadgroup, :symmetric) || GROUPED_MODES.has_key?(@near_mode)))
+      unless @near_mode == :baseline || (@mutual && @theta > 0 && (@near_mode.in?(:morton, :threadgroup, :symmetric, :hybrid) || GROUPED_MODES.has_key?(@near_mode)))
         raise ArgumentError.new("unknown near mode or packed mode without a positive mutual opening")
       end
-      if @near_mode == :symmetric && @n > Int32::MAX // (4*STRIPES)
+      if @near_mode.in?(:symmetric, :hybrid) && @n > Int32::MAX // (4*STRIPES)
         raise ArgumentError.new("symmetric Coulomb scratch too large")
       end
       if group_targets && !(GROUPED_MODES.has_key?(@near_mode) && group_targets.in?(2, 4, 8, 16))
@@ -99,8 +101,11 @@ module ML::Physics
             graph = Metal::ComputeGraph.new
             clear_symmetric(graph) if base.zero? && @near_mode == :symmetric
             build_tree(graph) if base == 0 && !@theta.zero?
-            add_evaluation(graph, base, Math.min(TARGET_BATCH, @n - base))
-            finish_symmetric(graph) if base + TARGET_BATCH >= @n && @near_mode == :symmetric
+            clear_symmetric(graph) if base.zero? && @near_mode == :hybrid
+            count = Math.min(TARGET_BATCH, @n - base)
+            add_evaluation(graph, base, count)
+            add_evaluation(graph, base, count, dense: true) if @near_mode == :hybrid
+            finish_symmetric(graph) if base + TARGET_BATCH >= @n && @near_mode.in?(:symmetric, :hybrid)
             graph.compile!
             @graphs << graph
           end
@@ -199,7 +204,8 @@ module ML::Physics
       end
 
       private def pipeline(name)
-        Metal::PipelineCache.get_or_compile("tc_#{name}", name.starts_with?("symmetric") ? SYMMETRIC : SOURCE)
+        source = name.starts_with?("hybrid") ? HYBRID : (name.starts_with?("symmetric") ? SYMMETRIC : SOURCE)
+        Metal::PipelineCache.get_or_compile("tc_#{name}", source)
       end
 
       private def spatial(name)
@@ -330,9 +336,15 @@ module ML::Physics
       private def clear_symmetric(graph)
         scratch = reserve(:partial, 4*STRIPES*@n, StorageMode::Private)
         tallies = reserve(:tallies, 4*@n)
-        graph.add_op(pipeline("symmetric_clear")) do |op|
+        hybrid = @near_mode == :hybrid
+        graph.add_op(pipeline(hybrid ? "hybrid_clear" : "symmetric_clear")) do |op|
           op.buffer(scratch, 0, Access::Write).buffer(tallies, 1, Access::Write)
           op.value(STRIPES.to_u32, 2)
+          if hybrid
+            op.buffer(@buffers[:keys], 3).buffer(@buffers[:ids], 4).buffer(@buffers[:nodes], 5)
+            op.value(@depth.to_u32, 6).value(HYBRID_MIN.to_u32, 7)
+            op.buffer(reserve(:dense, @n, StorageMode::Private), 8, Access::Write)
+          end
           op.dispatch_1d(@n)
         end
       end
@@ -350,12 +362,18 @@ module ML::Physics
         end
       end
 
-      private def add_evaluation(graph, base, count)
+      private def add_evaluation(graph, base, count, dense = false)
         b = @buffers
         packed = @near_mode != :baseline
         name = @theta.zero? ? "direct" : (@mutual ? "mutual" : "walk")
-        symmetric = @near_mode == :symmetric
-        kernel = pipeline(symmetric ? "symmetric" : (packed ? "mutual_packed" : name))
+        hybrid = @near_mode == :hybrid
+        symmetric = @near_mode == :symmetric || hybrid
+        if hybrid
+          kernel = pipeline(dense ? "hybrid" : "hybrid_direct")
+          raise "hybrid requires four 32-lane SIMD groups" unless kernel.thread_execution_width == 32 && (!dense || kernel.max_total_threads_per_threadgroup >= 128)
+        else
+          kernel = pipeline(symmetric ? "symmetric" : (packed ? "mutual_packed" : name))
+        end
         graph.add_op(kernel) do |op|
           if packed
             op.buffer(b[:sources], 0).value((base + count).to_u32, 1)
@@ -384,7 +402,14 @@ module ML::Physics
             op.value(base.to_u32, 11)
             if symmetric
               op.value(STRIPES.to_u32, 16)
-              op.dispatch_threadgroups({count, 1, 1}, {kernel.thread_execution_width, 1, 1})
+              op.buffer(b[:dense], 19) if hybrid
+              if dense
+                op.value(HYBRID_MIN.to_u32, 20)
+                op.threadgroup_memory(128 * 16)
+                op.dispatch_threadgroups({(count + HYBRID_MIN - 1) // HYBRID_MIN, 1, 1}, {128, 1, 1})
+              else
+                op.dispatch_threadgroups({count, 1, 1}, {kernel.thread_execution_width, 1, 1})
+              end
             elsif packed
               targets = @near_mode == :morton ? 1 : @group_targets
               threads = targets * kernel.thread_execution_width

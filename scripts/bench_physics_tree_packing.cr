@@ -12,6 +12,7 @@ SWEEP_MODES     = [:grouped2, :grouped4, :grouped8, :grouped16, :short2, :short4
 FUSION_MODES    = [:short2, :ranked2, :fused2]
 INDEX_MODES     = [:fused2, :indexed2]
 SYMMETRIC_MODES = [:indexed2, :symmetric]
+HYBRID_MODES    = [:indexed2, :symmetric, :hybrid]
 WILLIAMS        = [0, 1, 7, 2, 6, 3, 5, 4]
 
 {% unless flag?(:aarch64) && flag?(:darwin) %}
@@ -50,14 +51,15 @@ def solver_for(charges, mode, grouped, exceptions, direct = false)
               when :ranked2           then :morton_ranked
               when :fused2, :indexed2 then :morton_fused
               when :symmetric         then :symmetric
+              when :hybrid            then :hybrid
               else
                 grouped ? (mode.to_s.starts_with?("grouped") ? :morton_grouped : :morton_short) : mode
               end
-  group = grouped && mode != :symmetric ? {:ranked2 => 2, :fused2 => 2, :indexed2 => 2, :grouped2 => 2, :grouped4 => 4, :grouped8 => 8, :grouped16 => 16,
-                                           :short2 => 2, :short4 => 4, :short8 => 8, :short16 => 16}[mode] : nil
+  group = grouped && !mode.in?(:symmetric, :hybrid) ? {:ranked2 => 2, :fused2 => 2, :indexed2 => 2, :grouped2 => 2, :grouped4 => 4, :grouped8 => 8, :grouped16 => 16,
+                                                       :short2 => 2, :short4 => 4, :short8 => 8, :short16 => 16}[mode] : nil
   Solver.new(charges, theta: direct ? 0.0 : 0.35, mutual: !direct,
     reuse_skin_nm: direct ? 0.0 : SKIN, near_mode: direct ? :baseline : near_mode,
-    group_targets: direct ? nil : group, exceptions: exceptions, index_exceptions: !direct && mode.in?(:indexed2, :symmetric))
+    group_targets: direct ? nil : group, exceptions: exceptions, index_exceptions: !direct && mode.in?(:indexed2, :symmetric, :hybrid))
 end
 
 # Subtract masked within-group forces from the full force on each group.
@@ -85,13 +87,16 @@ def cross_forces(charges, first, hit, forces, split, mode, grouped, exceptions, 
   end
 end
 
-raise "Usage: benchmark [--sweep|--fusion|--index|--symmetric]" unless ARGV.empty? || ARGV == ["--sweep"] || ARGV == ["--fusion"] || ARGV == ["--index"] || ARGV == ["--symmetric"]
+raise "Usage: benchmark [--sweep|--fusion|--index|--symmetric|--hybrid]" unless ARGV.empty? || ARGV == ["--sweep"] || ARGV == ["--fusion"] || ARGV == ["--index"] || ARGV == ["--symmetric"] || ARGV == ["--hybrid"]
 sweep = ARGV == ["--sweep"]
 fusion = ARGV == ["--fusion"]
 index = ARGV == ["--index"]
 symmetric = ARGV == ["--symmetric"]
-grouped = sweep || fusion || index || symmetric
-modes, reference = if symmetric
+hybrid = ARGV == ["--hybrid"]
+grouped = sweep || fusion || index || symmetric || hybrid
+modes, reference = if hybrid
+                     {HYBRID_MODES, :indexed2}
+                   elsif symmetric
                      {SYMMETRIC_MODES, :indexed2}
                    elsif index
                      {INDEX_MODES, :fused2}
@@ -102,7 +107,9 @@ modes, reference = if symmetric
                    else
                      {DEFAULT_MODES, :baseline}
                    end
-orders = if index || symmetric
+orders = if hybrid
+           modes.permutations * 2
+         elsif index || symmetric
            modes.permutations * 6
          elsif fusion
            modes.permutations * 2
@@ -115,7 +122,7 @@ orders = if index || symmetric
 charges = read_floats(ATOM_COUNT)
 x = read_floats(3 * ATOM_COUNT)
 v = read_floats(3 * ATOM_COUNT)
-exceptions = (fusion || index || symmetric) ? read_direct_exclusions(ATOM_COUNT) : [] of ML::Physics::HarmonicWindow::PairException
+exceptions = (fusion || index || symmetric || hybrid) ? read_direct_exclusions(ATOM_COUNT) : [] of ML::Physics::HarmonicWindow::PairException
 raise "Unexpected trailing input" if STDIN.read_byte
 masses = Array.new(ATOM_COUNT, MASS)
 solvers = {} of Symbol => Solver
@@ -151,13 +158,16 @@ begin
   # resident kernel also checks each site's coverage at every step.
   modes.each do |mode|
     work = solvers[mode].profile_work(last[mode].frames.last.replayed_cells)
-    launch = grouped ? solvers[mode].profile_grouping(mode.in?(:indexed2, :symmetric) && !exceptions.empty?) : nil
+    launch = grouped ? solvers[mode].profile_grouping(mode.in?(:indexed2, :symmetric, :hybrid) && !exceptions.empty?) : nil
     symmetry = mode == :symmetric ? solvers[mode].profile_symmetry : nil
     if symmetry
       pairs = work[:direct_pairs].sum
       raise "Symmetric ownership count mismatch" unless symmetry[:owned_pairs] * 2 == pairs && symmetry[:incoming_pairs] * 2 == pairs
     end
-    if symmetry
+    if mode == :hybrid
+      mixed = solvers[mode].profile_hybrid(work[:direct_pairs].sum)
+      puts({coverage: mode, work: work, launch: launch, hybrid: mixed}.to_json)
+    elsif symmetry
       puts({coverage: mode, work: work, launch: launch, symmetry: symmetry}.to_json)
     else
       puts({coverage: mode, work: work, launch: launch}.to_json)

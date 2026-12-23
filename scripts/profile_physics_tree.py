@@ -50,7 +50,7 @@ def summarize(rows, work, layout=LAYOUT):
         if not np.isfinite(data).all() or data.min() <= 0:
             raise ValueError("Invalid GPU interval")
     overlap = np.array([r["sampled"]["trace"]["overlap_ms"] for r in rows])
-    if not np.all((overlap >= 0) & (overlap <= times[:, :, np.asarray(layout) == "tc_symmetric_clear"].sum(axis=(1, 2)))):
+    if not np.all((overlap >= 0) & (overlap <= times[:, :, np.isin(layout, ["tc_symmetric_clear", "tc_hybrid_clear"])].sum(axis=(1, 2)))):
         raise ValueError("Invalid independent clear overlap")
     coverage = (times.sum(axis=(1, 2)) - overlap) / sampled
     if not np.all((coverage >= 0.95) & (coverage <= 1.001)):
@@ -59,6 +59,10 @@ def summarize(rows, work, layout=LAYOUT):
     names = np.asarray(layout)
     fields_time = times[:, :, names == "tc_cell_fields"]
     near_time = times[:, :, np.isin(names, ["tc_mutual", "tc_mutual_packed", "tc_symmetric"])]
+    if "tc_hybrid" in layout:
+        # Each rank batch issues both passes. Their counts are different;
+        # combine elapsed times, not the numbers of pair evaluations.
+        near_time = times[:, :, names == "tc_hybrid_direct"] + times[:, :, names == "tc_hybrid"]
     stages = {
         "bounds": times[:, :, 0],
         "motion_and_index": times[:, :, np.isin(names, LAYOUT[1:8])].sum(axis=2),
@@ -67,7 +71,8 @@ def summarize(rows, work, layout=LAYOUT):
         "mutual": near_time.sum(axis=2),
         "advance": times[:, :, -1],
     }
-    for kernel in ("tc_pack", "tc_exception_index", "tc_symmetric_clear", "tc_symmetric_finish"):
+    for kernel in ("tc_pack", "tc_exception_index", "tc_symmetric_clear", "tc_symmetric_finish",
+                   "tc_hybrid_clear", "tc_hybrid_direct", "tc_hybrid"):
         if kernel in layout:
             stages[kernel] = times[:, :, names == kernel].sum(axis=2)
     summary = {}
@@ -96,7 +101,7 @@ def summarize(rows, work, layout=LAYOUT):
         "field_level_2_to_5_hit_ms": np.median(fields_time[:, 1:], axis=(0, 1)).tolist(),
         "batch_median_ms": batches.tolist(),
         # Endpoint counts are not owner work per dispatch in symmetric mode.
-        "full_batch_pair_time_pearson": (None if "tc_symmetric" in layout else
+        "full_batch_pair_time_pearson": (None if "tc_symmetric" in layout or "tc_hybrid" in layout else
                                          float(np.corrcoef(pairs[:-1], batches[:-1])[0, 1])),
         "max_relative_error": {k: max(e[k] for row in rows for e in row["errors"])
                                for k in ("x", "v", "force", "energy")},
@@ -110,10 +115,12 @@ def main():
     parser.add_argument("--crosses", action="store_true", help="Profile fused2 cell-pair scans")
     parser.add_argument("--bonded", action="store_true", help="Include the pinned direct bonds")
     parser.add_argument("--index", action="store_true", help="Index rather than scan cell exceptions")
-    parser.add_argument("--symmetric", action="store_true", help="Compute each near pair once")
+    policy = parser.add_mutually_exclusive_group()
+    policy.add_argument("--symmetric", action="store_true", help="Compute each near pair once")
+    policy.add_argument("--hybrid", action="store_true", help="Separate sparse and dense near passes")
     args = parser.parse_args()
-    if args.symmetric and not args.index:
-        parser.error("--symmetric requires --crosses --index")
+    if (args.symmetric or args.hybrid) and not args.index:
+        parser.error("--symmetric/--hybrid require --crosses --index")
     if (args.bonded or args.index) and not args.crosses:
         parser.error("--bonded and --index require --crosses")
     xyz = (load_coordinates(args.cif_gz) * np.float32(0.1)).astype("<f4")
@@ -142,9 +149,20 @@ def main():
             layout.insert(1, "tc_symmetric_clear")
             layout.insert(-1, "tc_symmetric_finish")
             layout = ["tc_symmetric" if name == "tc_mutual_packed" else name for name in layout]
+        if args.hybrid:
+            command.append("--hybrid")
+            layout.insert(-1, "tc_symmetric_finish")
+            layout = [part for name in layout for part in
+                      (["tc_hybrid_direct", "tc_hybrid"] if name == "tc_mutual_packed" else [name])]
         data += struct.pack("<I", len(exclusions)) + exclusions.tobytes()
     proc = subprocess.run(command, input=data, stdout=subprocess.PIPE, check=True)
     *rows, work = [json.loads(line) for line in proc.stdout.splitlines()]
+    if args.hybrid:
+        # The clear can share a wave with field/index construction.
+        clear = rows[0]["sampled"]["trace"]["names"].index("tc_hybrid_clear")
+        if not max(i for i, n in enumerate(layout) if n == "tc_moments") < clear <= layout.index("tc_hybrid_direct"):
+            raise ValueError("Hybrid clear outside its dependency window")
+        layout.insert(clear, "tc_hybrid_clear")
     summary = summarize(rows, work, layout)
     for row in rows:
         del row["sampled"]["trace"]["names"]

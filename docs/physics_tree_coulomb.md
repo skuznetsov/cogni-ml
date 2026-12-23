@@ -612,6 +612,69 @@ The run directory contains `results.tsv`, `report.json`, `profiles.json`
 and `verify.py`; rerun the checker from the repository root with the
 run directory argument. Recheck after layout, kernel or device changes.
 
+## Hybrid leaf-pair contract
+
+Run tag: `7st6-tree-hybrid-c7f92c04-20261223T0206Z`. Fix the routing before timing:
+if both complete Morton leaves contain 16 to 32 sites inclusive, compute
+the unordered near pair once, reducing reactions in threadgroup memory.
+This covers at least half a SIMD row without spilling into another tile.
+Use directed evaluation otherwise. Never use batch-truncated occupancies.
+Do not change the potential, far field, exception products or defaults.
+
+Compare indexed2, symmetric and hybrid on the same synthetic 7ST6
+four-frame resident window (depth 5, theta 0.35, skin 0.005 nm), with
+and without bonded exclusions. Two release processes per roster, each
+running all six orders twice. Include routing, barriers and publication.
+Require matched work, both routes active, correct reciprocal counts and
+relative deltas <=1e-5 on every timed frame. Check retained final forces
+and energy against direct, 32 Float64 rows, net force and cross-group
+balance. This is a single-device research comparison.
+
+### Hybrid results on Apple M2 Max
+
+Use `near_mode: :hybrid` with positive mutual opening. A four-SIMD
+threadgroup reduces the opposite forces through 2 KiB of local memory
+before striped atomic publication. Directed work has its own stripe.
+The per-site scratch including the routing flag is 148 bytes. Run the
+release packing benchmark with `--hybrid`, then add `--bonded`.
+Medians below are GPU / wall ms per window (24 samples per cell, one
+build and three hits, one command and wait, 147,982 synthetic charges).
+
+| Exclusions | Indexed2 | Symmetric | Hybrid | Hybrid GPU wins vs indexed2 |
+|---|---:|---:|---:|---:|
+| None | 106.21 / 109.85 | 166.48 / 170.00 | 251.48 / 255.17 | 0/24 |
+| 160,968 | 114.77 / 118.32 | 208.12 / 211.79 | 283.65 / 287.25 | 0/24 |
+
+On each retained final frame, 338,526,073 dense owners had exactly as
+many reactions, plus 602,181,664 directed visits. This saves 26.46% of
+1,279,233,810 near evaluations, counting zero replacements. All timed
+frame deltas were below 2.44e-6. Worst retained errors and residuals:
+
+| Exclusions / mode | Force rel. L2 vs direct | Energy rel. vs direct | Net force ratio | Cross-group residual |
+|---|---:|---:|---:|---:|
+| None / indexed2 | 2.170e-4 | 6.667e-5 | 3.85e-10 | 5.22e-6 |
+| None / symmetric | 2.170e-4 | 6.664e-5 | 5.53e-10 | 6.22e-6 |
+| None / hybrid | 2.170e-4 | 6.647e-5 | 4.45e-10 | 5.96e-6 |
+| Bonded / indexed2 | 3.828e-4 | 2.601e-5 | 7.09e-10 | 4.65e-6 |
+| Bonded / symmetric | 3.828e-4 | 2.576e-5 | 7.29e-10 | 4.94e-6 |
+| Bonded / hybrid | 3.828e-4 | 2.563e-5 | 8.58e-10 | 5.04e-6 |
+
+Net force is normalized by summed force norms. First-hit masked group
+forces balance, but their combined vector error vs direct reaches 0.952%
+for hybrid. This is not exact conservation or a Newton improvement.
+Hybrid vs 32 Float64 rows stayed below 3.91e-4 relative force L2.
+
+Separate profiler, `--crosses --index --hybrid` with and without
+`--bonded`, six sampled windows each: median dense / directed times
+118.10 / 89.29 ms without exclusions and 145.77 / 90.15 ms with them.
+Classification and final reduction took about 0.20 and 1.95 ms. The
+dense dispatch alone exceeded the full indexed2 window. Both passes
+scan near ranges; these timings do not isolate barriers or atomics.
+Keep this split opt-in, not a speedup. GPU access was not exclusive.
+From the repository root run `python3 RUN/verify.py RUN` against the
+tagged report, TSV, profiles and benchmark build. Recheck on other
+devices, workloads or kernel changes.
+
 ## Earlier directed benchmark on Apple M2 Max
 
 Seven focused tests passed on Metal. Across two frames of 210 mixed sites,

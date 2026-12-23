@@ -106,5 +106,5 @@ kernel void tc_symmetric_finish(device const float4 *partial [[buffer(0)]],
     uint4 t = tallies[rank];
     float4 x = sources[rank];
     float4 value = lane < stripes ? partial[rank*stripes+lane] : float4(0);
-    tc_finish_mutual(value,lane == 0 ? t.x+t.y : 0,t.z,lane,i,leaf,x.xyz,x.w,nodes,fields,out,counts);
+    tc_finish_mutual(value,lane == 0 ? t.x+t.y+t.w : 0,t.z,lane,i,leaf,x.xyz,x.w,nodes,fields,out,counts);
 }

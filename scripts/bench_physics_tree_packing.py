@@ -2,7 +2,7 @@
 """Compare mutual near-field packing modes on pinned 7ST6 (synthetic dynamics).
 
 The vs_baseline fields and ratios use grouped4 for --sweep and short2 for --fusion,
-and fused2 for --index, or indexed2 for --symmetric.
+and fused2 for --index, or indexed2 for --symmetric and --hybrid.
 """
 
 import argparse
@@ -37,9 +37,13 @@ INDEX_MODES = ("fused2", "indexed2")
 INDEX_ORDERS = tuple(itertools.permutations(INDEX_MODES)) * 6
 SYMMETRIC_MODES = ("indexed2", "symmetric")
 SYMMETRIC_ORDERS = tuple(itertools.permutations(SYMMETRIC_MODES)) * 6
+HYBRID_MODES = ("indexed2", "symmetric", "hybrid")
+HYBRID_ORDERS = tuple(itertools.permutations(HYBRID_MODES)) * 2
 
 
-def protocol(sweep, fusion, index=False, symmetric=False):
+def protocol(sweep, fusion, index=False, symmetric=False, hybrid=False):
+    if hybrid:
+        return HYBRID_MODES, HYBRID_ORDERS, "indexed2"
     if symmetric:
         return SYMMETRIC_MODES, SYMMETRIC_ORDERS, "indexed2"
     if index:
@@ -49,9 +53,9 @@ def protocol(sweep, fusion, index=False, symmetric=False):
     return (SWEEP_MODES, SWEEP_ORDERS, "grouped4") if sweep else (MODES, ORDERS, "baseline")
 
 
-def read_report(output, xyz, velocity, charges, sweep=False, fusion=False, exclusions=(), index=False, symmetric=False):
-    modes, orders, reference = protocol(sweep, fusion, index, symmetric)
-    packed_pairs = fusion or index or symmetric
+def read_report(output, xyz, velocity, charges, sweep=False, fusion=False, exclusions=(), index=False, symmetric=False, hybrid=False):
+    modes, orders, reference = protocol(sweep, fusion, index, symmetric, hybrid)
+    packed_pairs = fusion or index or symmetric or hybrid
     offset = 0
 
     def line():
@@ -94,6 +98,7 @@ def read_report(output, xyz, velocity, charges, sweep=False, fusion=False, exclu
     coverage = {}
     launches = {}
     symmetry = {}
+    mixed = {}
     represented = ATOM_COUNT * (ATOM_COUNT - 1)
     for mode in modes:
         row = line()
@@ -111,6 +116,9 @@ def read_report(output, xyz, velocity, charges, sweep=False, fusion=False, exclu
                         "strategy": {"ranked2": 3, "fused2": 4, "indexed2": 4}.get(mode, 2 if mode.startswith("short") else 0)}
             if mode == "symmetric":
                 expected = {"threads": work["lanes"], "groups": 8192, "scratch": 0, "strategy": 5}
+            if mode == "hybrid":
+                expected = {"threads": 128, "groups": 512, "scratch": 2048, "strategy": 6,
+                            "direct_threads": work["lanes"], "direct_groups": 8192, "direct_scratch": 0}
             if row["launch"] != expected:
                 raise ValueError(f"Unexpected packed dispatch: {row['launch']}")
             launches[mode] = row["launch"]
@@ -121,6 +129,17 @@ def read_report(output, xyz, velocity, charges, sweep=False, fusion=False, exclu
                     or counts["owned_pairs"] * 2 != pairs or counts["incoming_pairs"] * 2 != pairs):
                 raise ValueError(f"Symmetric pair ownership mismatch: {counts}")
             symmetry[mode] = counts
+        if mode == "hybrid":
+            counts = row["hybrid"]
+            if set(counts) != {"dense_owned_pairs", "dense_incoming_pairs", "sparse_directed_pairs", "errors",
+                               "expected_dense_directed_pairs", "expected_sparse_directed_pairs"}:
+                raise ValueError(f"Unexpected hybrid counters: {counts}")
+            dense, sparse = counts["expected_dense_directed_pairs"], counts["expected_sparse_directed_pairs"]
+            if (dense <= 0 or sparse <= 0 or dense % 2 or dense + sparse != sum(work["direct_pairs"])
+                    or counts["dense_owned_pairs"] * 2 != dense or counts["dense_incoming_pairs"] * 2 != dense
+                    or counts["sparse_directed_pairs"] != sparse or counts["errors"] != 0):
+                raise ValueError(f"Hybrid ownership mismatch: {counts}")
+            mixed[mode] = counts
         coverage[mode] = work
     if any(work != coverage[reference] for work in coverage.values()):
         raise ValueError("Resident work differs from reference")
@@ -182,7 +201,8 @@ def read_report(output, xyz, velocity, charges, sweep=False, fusion=False, exclu
               for mode in modes}
     paired = {mode: {key: [b[key] / s[key] for b, s in zip(samples[reference], samples[mode])]
                      for key in ("wall_ms", "gpu_ms")} for mode in modes if mode != reference}
-    return {"launches": launches, **({"symmetry": symmetry} if symmetric else {}),
+    return {"launches": launches, **({"symmetry": symmetry} if symmetric or hybrid else {}),
+            **({"hybrid": mixed} if hybrid else {}),
             "timing_ms": timing, "samples": samples, "baseline_over_mode_ratios": paired,
             "matched_final_work": coverage[reference], "frames": frames, "max_relative_vs_baseline": maxima,
             "partition": {"frame": 1, "split_x_nm": split, "sites": [left, ATOM_COUNT - left], "cross": cross}}
@@ -196,11 +216,12 @@ def main():
     parser.add_argument("--fusion", action="store_true", help="Compare short2, ranked2 and fused2")
     parser.add_argument("--index", action="store_true", help="Compare fused2 with and without the exception index")
     parser.add_argument("--symmetric", action="store_true", help="Compare indexed2 with symmetric near-field evaluation")
-    parser.add_argument("--bonded", action="store_true", help="Exclude direct bonded pairs for --fusion, --index or --symmetric")
+    parser.add_argument("--hybrid", action="store_true", help="Compare indexed2, symmetric and hybrid near-field evaluation")
+    parser.add_argument("--bonded", action="store_true", help="Exclude direct bonded pairs for --fusion, --index, --symmetric or --hybrid")
     args = parser.parse_args()
-    if sum([args.sweep, args.fusion, args.index, args.symmetric]) > 1 or (args.bonded and not (args.fusion or args.index or args.symmetric)):
-        parser.error("choose one benchmark; --bonded requires --fusion, --index or --symmetric")
-    _, orders, reference = protocol(args.sweep, args.fusion, args.index, args.symmetric)
+    if sum([args.sweep, args.fusion, args.index, args.symmetric, args.hybrid]) > 1 or (args.bonded and not (args.fusion or args.index or args.symmetric or args.hybrid)):
+        parser.error("choose one benchmark; --bonded requires --fusion, --index, --symmetric or --hybrid")
+    _, orders, reference = protocol(args.sweep, args.fusion, args.index, args.symmetric, args.hybrid)
     xyz = (load_coordinates(args.cif_gz) * np.float32(0.1)).astype("<f4")
     if not np.isfinite(xyz).all() or len(np.unique(xyz, axis=0)) != ATOM_COUNT:
         raise ValueError("Nonfinite or coincident Float32 sites")
@@ -220,11 +241,11 @@ def main():
               "exclusions": metadata, "exclusion_sha256": hashlib.sha256(exclusions.tobytes()).hexdigest(),
               "potential": "unchanged nonperiodic Coulomb", "timing": "resident end-to-end incl packing; GPU elapsed"}
     if args.binary:
-        command = [args.binary] + [f"--{key}" for key in ("fusion", "sweep", "index", "symmetric") if getattr(args, key)]
-        payload = struct.pack("<I", len(exclusions)) + exclusions.tobytes() if args.fusion or args.index or args.symmetric else b""
+        command = [args.binary] + [f"--{key}" for key in ("fusion", "sweep", "index", "symmetric", "hybrid") if getattr(args, key)]
+        payload = struct.pack("<I", len(exclusions)) + exclusions.tobytes() if args.fusion or args.index or args.symmetric or args.hybrid else b""
         proc = subprocess.run(command, input=charges.tobytes() + xyz.tobytes() + velocity.tobytes() + payload,
                               stdout=subprocess.PIPE, check=True)
-        report.update(read_report(proc.stdout, xyz, velocity, charges, args.sweep, args.fusion, exclusions, args.index, args.symmetric))
+        report.update(read_report(proc.stdout, xyz, velocity, charges, args.sweep, args.fusion, exclusions, args.index, args.symmetric, args.hybrid))
     print(json.dumps(report, separators=(",", ":"), allow_nan=False))
 
 

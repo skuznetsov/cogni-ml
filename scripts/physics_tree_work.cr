@@ -17,10 +17,30 @@ class ML::Metal::ComputeGraph
     builds = @ops.count { |op| op.pipeline.name == "tc_exception_index" }
     raise "Unexpected exception-index build schedule" unless builds == (active && first ? 1 : 0)
     @ops.each do |op|
-      next unless op.pipeline.name.in?("tc_cell_fields", "tc_mutual_packed", "tc_symmetric")
+      next unless op.pipeline.name.in?("tc_cell_fields", "tc_mutual_packed", "tc_symmetric", "tc_hybrid_direct", "tc_hybrid")
       value = op.values.find { |v| v.index == 18 }.not_nil!
       raise "Unexpected crossing lookup" unless IO::ByteFormat::LittleEndian.decode(UInt32, value.data) == (active ? 1 : 0)
     end
+  end
+
+  def hybrid_launch(first, last, count, lanes)
+    names = @ops.map(&.pipeline.name)
+    raise "Unexpected hybrid clear" unless names.count("tc_hybrid_clear") == (first ? 1 : 0)
+    raise "Unexpected hybrid finish" unless names.count("tc_symmetric_finish") == (last ? 1 : 0)
+    raise "Unexpected hybrid batch" unless names.count("tc_hybrid_direct") == 1 && names.count("tc_hybrid") == 1
+    raise "Missing final reduction" if last && names.last != "tc_symmetric_finish"
+    direct = @ops[last ? -3 : -2]
+    dense = @ops[last ? -2 : -1]
+    raise "Unexpected hybrid order" unless direct.pipeline.name == "tc_hybrid_direct" && dense.pipeline.name == "tc_hybrid"
+    [direct, dense].each do |op|
+      stripes = op.values.find { |v| v.index == 16 }.not_nil!
+      raise "Unexpected hybrid stripes" unless IO::ByteFormat::LittleEndian.decode(UInt32, stripes.data) == 8
+    end
+    d, h = direct.dispatch.not_nil!, dense.dispatch.not_nil!
+    raise "Unexpected hybrid direct dispatch" unless d.tg_size[0] == lanes && d.grid[0] == count && direct.tg_memory == 0
+    raise "Unexpected hybrid dense dispatch" unless h.tg_size[0] == 128 && h.grid[0] == (count + 15)//16 && dense.tg_memory == 2048
+    {threads: h.tg_size[0], groups: h.grid[0], scratch: dense.tg_memory, strategy: 6,
+     direct_threads: d.tg_size[0], direct_groups: d.grid[0], direct_scratch: direct.tg_memory}
   end
 
   def symmetric_launch(first, last, stripes)
@@ -62,6 +82,9 @@ class ML::Physics::TreeCoulomb
     @graphs.map_with_index do |graph, i|
       graph.verify_crossing_lookup(index_active, i.zero?)
       count = Math.min(TARGET_BATCH, @n - i*TARGET_BATCH)
+      if @near_mode == :hybrid
+        next graph.hybrid_launch(i.zero?, i == @graphs.size - 1, count, lanes)
+      end
       if @near_mode == :symmetric
         launch = graph.symmetric_launch(i.zero?, i == @graphs.size - 1, STRIPES)
         raise "Unexpected symmetric grid" unless launch[:groups] == count && launch[:threads] == lanes && launch[:scratch].zero?
@@ -74,6 +97,68 @@ class ML::Physics::TreeCoulomb
       raise "Unexpected dispatch strategy" unless launch[:strategy] == GROUPED_MODES[@near_mode]
       launch
     end.first
+  end
+
+  # Independent CPU reconstruction from the final leaf partition and near
+  # ranges. Counts include excluded pairs, just as the resident work counters do.
+  def profile_hybrid(direct_pairs : Int64)
+    copies = {} of Symbol => ML::MetalBuffer
+    begin
+      [:nodes, :fields, :near].each do |key|
+        copies[key] = ML::MetalBuffer.new(@buffers[key].size, ML::StorageMode::Shared)
+      end
+      ML::Metal::Dispatch.execute_blit do |enc|
+        copies.each { |k, dst| enc.copy_buffer(@buffers[k], 0, dst, 0, dst.size.to_i32) }
+      end
+      nodes = copies[:nodes].contents.as(UInt32*)
+      fields = copies[:fields].contents.as(UInt32*)
+      ranges = copies[:near].contents.as(UInt32*)
+      length = 1 << (3*@depth)
+      first = (length - 1)//7
+      prefix = Array.new(@n + 1, 0)
+      cursor = 0
+      length.times do |key|
+        leaf = first + key
+        lo, hi = nodes[16*leaf + 7].to_i, nodes[16*leaf + 11].to_i
+        raise "Invalid hybrid leaf partition" unless lo == cursor && lo <= hi <= @n
+        eligible = (16..32).includes?(hi - lo)
+        (lo...hi).each { |rank| prefix[rank + 1] = prefix[rank] + (eligible ? 1 : 0) }
+        cursor = hi
+      end
+      raise "Incomplete hybrid partition" unless cursor == @n
+      dense = 0_i64
+      length.times do |key|
+        leaf = first + key
+        lo, hi = nodes[16*leaf + 7].to_i, nodes[16*leaf + 11].to_i
+        next if lo == hi
+        nr = fields[24*leaf + 22].to_i
+        raise "Hybrid validation requires cached near ranges" if nr > near_capacity
+        next unless (16..32).includes?(hi - lo)
+        sources = 0_i64
+        self_seen = false
+        nr.times do |r|
+          at = 2*(Math.min(key, lo)*near_capacity + r)
+          a, b = ranges[at].to_i, ranges[at + 1].to_i
+          raise "Invalid hybrid span" unless 0 <= a < b <= @n
+          sources += prefix[b] - prefix[a]
+          self_seen ||= a <= lo && hi <= b
+        end
+        raise "Missing hybrid self leaf" unless self_seen
+        dense += (hi - lo).to_i64 * (sources - 1)
+      end
+      sparse = direct_pairs - dense
+      t = @buffers[:tallies].contents.as(UInt32*)
+      owned = @n.times.sum(0_u64) { |i| t[4*i].to_u64 }
+      incoming = @n.times.sum(0_u64) { |i| t[4*i + 1].to_u64 }
+      errors = @n.times.count { |i| t[4*i + 2] != 0 }
+      directed = @n.times.sum(0_u64) { |i| t[4*i + 3].to_u64 }
+      raise "Hybrid ownership mismatch" unless dense > 0 && dense.even? && sparse > 0 &&
+                                               owned == dense//2 && incoming == dense//2 && directed == sparse && errors.zero?
+      {dense_owned_pairs: owned, dense_incoming_pairs: incoming, sparse_directed_pairs: directed,
+       errors: errors, expected_dense_directed_pairs: dense, expected_sparse_directed_pairs: sparse}
+    ensure
+      copies.each_value(&.release)
+    end
   end
 
   def profile_work(replayed : Int64)
