@@ -1,0 +1,149 @@
+require "json"
+require "./physics_tree_work"
+
+# Packed input/output follows bench_physics_tree_dynamics.cr.
+ATOM_COUNT = 147982
+STEPS      =      3
+DT         = 0.0001
+SKIN       =  0.005
+MASS       = 12_f32
+MODES      = [:baseline, :morton, :morton_grouped, :threadgroup]
+
+{% unless flag?(:aarch64) && flag?(:darwin) %}
+  {% raise "This benchmark requires little-endian Apple Silicon Metal" %}
+{% end %}
+
+alias Solver = ML::Physics::TreeCoulomb
+
+def read_floats(count : Int32) : Array(Float32)
+  bytes = Bytes.new(count * sizeof(Float32))
+  STDIN.read_fully(bytes)
+  bytes.to_unsafe.as(Float32*).to_slice(count).to_a
+end
+
+def write_floats(values : Array(Float32))
+  STDOUT.write(values.to_unsafe.as(UInt8*).to_slice(values.size * sizeof(Float32)))
+end
+
+def timed(solver, x, v, masses)
+  start = Time.instant
+  run = solver.run_resident(x, v, masses, STEPS, DT, profile_gpu: true)
+  wall = (Time.instant - start).total_milliseconds
+  gpu = run.gpu_seconds.not_nil! * 1000
+  frames = run.frames
+  raise "Invalid resident window" unless wall > 0 && gpu.finite? && gpu > 0 &&
+                                         run.command_buffers == 1 && frames.size == STEPS + 1 && frames[0].rebuilt
+  raise "No replay on first step" if frames[1].rebuilt || frames[1].replayed_cells.zero?
+  builds = frames.count(&.rebuilt)
+  {run, {wall_ms: wall, gpu_ms: gpu, command_buffers: run.command_buffers,
+         waits: run.command_buffers, builds: builds, hits: frames.size - builds,
+         replayed_cells: frames.sum(&.replayed_cells), rewalked_cells: frames.sum(&.rewalked_cells)}}
+end
+
+# Subtract masked within-group forces from the full force on each group.
+# The seed and probe match the resident cache corridor used at frame one.
+def cross_forces(charges, first, hit, forces, split, mode, direct = false)
+  [true, false].map do |left|
+    subset = Array.new(charges.size) { |i| (first[3*i].to_f64 < split) == left ? charges[i] : 0_f32 }
+    solver = Solver.new(subset, theta: direct ? 0.0 : 0.35, mutual: !direct,
+      reuse_skin_nm: direct ? 0.0 : SKIN, near_mode: mode)
+    begin
+      unless direct
+        seed = solver.evaluate(first, force_rebuild: true)
+        raise "Masked seed did not rebuild" unless seed.rebuilt
+      end
+      internal = solver.evaluate(hit)
+      raise "Masked probe did not reuse" if !direct && internal.rebuilt
+      Array.new(3) do |axis|
+        charges.size.times.sum do |i|
+          k = 3*i + axis
+          (first[3*i].to_f64 < split) == left ? forces[k].to_f64 - internal.forces[k].to_f64 : 0.0
+        end
+      end
+    ensure
+      solver.close
+    end
+  end
+end
+
+charges = read_floats(ATOM_COUNT)
+x = read_floats(3 * ATOM_COUNT)
+v = read_floats(3 * ATOM_COUNT)
+raise "Unexpected trailing input" if STDIN.read_byte
+masses = Array.new(ATOM_COUNT, MASS)
+solvers = {} of Symbol => Solver
+direct = nil.as(Solver?)
+begin
+  MODES.each { |mode| solvers[mode] = Solver.new(charges, mutual: true, reuse_skin_nm: SKIN, near_mode: mode) }
+  direct = Solver.new(charges, theta: 0.0)
+  orders = MODES.permutations
+  puts({steps: STEPS, dt_ps: DT, mass_da: MASS, skin_nm: SKIN, theta: 0.35, depth: 5,
+        orders: orders.size}.to_json)
+  MODES.each { |mode| timed(solvers[mode], x, v, masses) }
+  last = {} of Symbol => Solver::Window
+  maxima = {} of Symbol => Float64
+  orders.each_with_index do |order, window|
+    order.each do |mode|
+      run, sample = timed(solvers[mode], x, v, masses)
+      last[mode] = run
+      puts({window: window, mode: mode, sample: sample}.to_json)
+      STDOUT.flush
+    end
+    # Compare every frame after the four timers stop, not only the last set.
+    MODES.skip(1).each do |mode|
+      compare_frames(last[mode].frames, last[:baseline].frames).each do |errors|
+        errors.each do |key, value|
+          raise "Diverging #{mode} #{key}: #{value}" unless 0 <= value <= 1e-5
+          maxima[key] = Math.max(maxima.fetch(key, 0.0), value)
+        end
+      end
+    end
+  end
+  puts maxima.to_json
+
+  # Inspect the last real resident lists, outside the timed windows. The
+  # resident kernel also checks each site's coverage at every step.
+  MODES.each do |mode|
+    work = solvers[mode].profile_work(last[mode].frames.last.replayed_cells)
+    puts({coverage: mode, work: work}.to_json)
+  end
+
+  final_refs = {} of Symbol => Solver::Result
+  MODES.each_with_index do |mode, index|
+    pos = last[mode].frames.last.positions
+    same = MODES[0...index].find { |other| last[other].frames.last.positions == pos }
+    result = same ? final_refs[same] : direct.not_nil!.evaluate(pos)
+    raise "Incomplete direct traversal" unless result.accepted_cells == 0 &&
+                                               result.direct_interactions == ATOM_COUNT.to_i64 * (ATOM_COUNT - 1)
+    final_refs[mode] = result
+  end
+  (STEPS + 1).times do |i|
+    MODES.each do |mode|
+      frame = last[mode].frames[i]
+      puts({frame: i, mode: mode, energy: frame.energy,
+            direct_energy: i == STEPS ? final_refs[mode].energy : nil}.to_json)
+      write_floats(frame.positions)
+      write_floats(frame.velocities)
+      write_floats(frame.forces)
+      write_floats(final_refs[mode].forces) if i == STEPS
+    end
+  end
+  STDOUT.flush
+
+  lo, hi = ATOM_COUNT.times.minmax_of { |i| x[3*i].to_f64 }
+  split = (lo + hi) / 2
+  cross = {} of Symbol => Array(Array(Float64))
+  exact = {} of Symbol => Array(Array(Float64))
+  MODES.each_with_index do |mode, index|
+    frame = last[mode].frames[1]
+    cross[mode] = cross_forces(charges, x, frame.positions, frame.forces, split, mode)
+    same = MODES[0...index].find { |other| last[other].frames[1].positions == frame.positions &&
+      last[other].frames[1].forces == frame.forces }
+    exact[mode] = same ? exact[same] : cross_forces(charges, x, frame.positions,
+      direct.not_nil!.evaluate(frame.positions).forces, split, :baseline, true)
+  end
+  puts({probe_frame: 1, split_x_nm: split, cross: cross, direct_cross: exact}.to_json)
+ensure
+  solvers.each_value(&.close)
+  direct.try(&.close)
+end

@@ -74,6 +74,16 @@ kernel void tc_scatter(device const uint *keys [[buffer(0)]],
     ranks[i] = rank;
 }
 
+// Refresh even on a list hit: only the permutation is cached, not the state.
+kernel void tc_pack(device const packed_float3 *x [[buffer(0)]],
+                    device const float *q [[buffer(1)]],
+                    device const uint *ids [[buffer(2)]],
+                    device float4 *sources [[buffer(3)]],
+                    uint rank [[thread_position_in_grid]]) {
+    uint i = ids[rank];
+    sources[rank] = float4(float3(x[i]),q[i]);
+}
+
 inline float3 tc_outer(float3 a, float3 b) {
     return a.xxy * b.yzz;
 }
@@ -451,6 +461,40 @@ kernel void tc_cell_fields(device const TCNode *nodes [[buffer(0)]],
     fields[a] = t;
 }
 
+// Overflow replays only geometry, not the far sums. Never truncate a list.
+inline uint2 tc_rewalk_near(thread TCWalk &walk, uint key, uint depth, float theta2,
+                            device const TCNode *nodes, device const uint *ids,
+                            device const uint *ranks, device const uint *offsets,
+                            device const uint2 *exceptions) {
+    bool far_pair = false;
+    uint b;
+    do {
+        b = tc_next(walk,key,depth,theta2,nodes,ids,ranks,offsets,exceptions,far_pair);
+    } while (b && far_pair);
+    return b ? uint2(nodes[b].lo,nodes[b].hi) : uint2(0);
+}
+
+inline void tc_finish_mutual(float4 sum, uint pairs, uint error, uint lane,
+                             uint i, uint leaf, float3 target, float charge,
+                             device const TCNode *nodes, device const TCLocal *fields,
+                             device float4 *out, device uint4 *counts) {
+    sum = simd_sum(sum);
+    pairs = simd_sum(pairs);
+    error = simd_max(error);
+    if (lane == 0) {
+        float4 correction = 0;
+        uint cells = 0, represented = 0;
+        for (uint k = leaf; k >= tc_first(2); k = (k-1) >> 3) {
+            TCLocal t = fields[k];
+            tc_add(sum,correction,charge*tc_local_field(t,target-nodes[k].center_q.xyz));
+            cells += t.cells;
+            represented += t.represented;
+        }
+        out[i] = tc_k*sum;
+        counts[i] = uint4(pairs,cells,represented+pairs,error);
+    }
+}
+
 kernel void tc_mutual(device const packed_float3 *x [[buffer(0)]],
                       device const float *q [[buffer(1)]],
                       device const uint *offsets [[buffer(2)]],
@@ -473,7 +517,7 @@ kernel void tc_mutual(device const packed_float3 *x [[buffer(0)]],
     uint i = ids[base+local_id], key = keys[i], leaf = tc_first(depth)+key;
     float3 target = x[i];
     float4 sum = 0, correction = 0;
-    uint pairs = 0, cells = 0, represented = 0, error = 0;
+    uint pairs = 0, error = 0;
     uint count = fields[leaf].near_count, start = min(key,nodes[leaf].lo)*capacity;
     TCWalk walk = {1,1};
     for (uint p = 0; ; ++p) {
@@ -482,14 +526,8 @@ kernel void tc_mutual(device const packed_float3 *x [[buffer(0)]],
             if (p == count) break;
             span = ranges[start+p];
         } else {
-            // Replay only geometry, not the far sums. Never truncate a list.
-            uint b;
-            bool far_pair = false;
-            do {
-                b = tc_next(walk,key,depth,theta2,nodes,ids,ranks,offsets,exceptions,far_pair);
-            } while (b && far_pair);
-            if (!b) break;
-            span = uint2(nodes[b].lo,nodes[b].hi);
+            span = tc_rewalk_near(walk,key,depth,theta2,nodes,ids,ranks,offsets,exceptions);
+            if (!span.y) break;
         }
         for (uint k = span.x+lane; k < span.y; k += lanes) {
             uint j = ids[k];
@@ -499,18 +537,82 @@ kernel void tc_mutual(device const packed_float3 *x [[buffer(0)]],
             ++pairs;
         }
     }
-    sum = simd_sum(sum);
-    pairs = simd_sum(pairs);
-    error = simd_max(error);
-    if (lane == 0) {
-        correction = 0;
-        for (uint k = leaf; k >= tc_first(2); k = (k-1) >> 3) {
-            TCLocal t = fields[k];
-            tc_add(sum,correction,q[i]*tc_local_field(t,target-nodes[k].center_q.xyz));
-            cells += t.cells;
-            represented += t.represented;
+    tc_finish_mutual(sum,pairs,error,lane,i,leaf,target,q[i],nodes,fields,out,counts);
+}
+
+// One SIMD group per target. A full group of co-leaf targets can load a
+// source tile once; unlike the Morton rank, exception IDs never move.
+kernel void tc_mutual_packed(device const float4 *sources [[buffer(0)]],
+                             constant uint &end_rank [[buffer(1)]],
+                             device const uint *offsets [[buffer(2)]],
+                             device const uint2 *exceptions [[buffer(3)]],
+                             device float4 *out [[buffer(4)]],
+                             device uint4 *counts [[buffer(5)]],
+                             device const uint *ids [[buffer(6)]],
+                             device const uint *ranks [[buffer(7)]],
+                             device const TCNode *nodes [[buffer(8)]],
+                             constant uint &depth [[buffer(9)]],
+                             constant float &theta2 [[buffer(10)]],
+                             constant uint &base [[buffer(11)]],
+                             device const uint *keys [[buffer(12)]],
+                             device const TCLocal *fields [[buffer(13)]],
+                             device const uint2 *ranges [[buffer(14)]],
+                             constant uint &capacity [[buffer(15)]],
+                             constant uint &stage_tiles [[buffer(16)]],
+                             threadgroup float4 *tile [[threadgroup(0)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             uint threads [[threads_per_threadgroup]],
+                             uint tid [[thread_index_in_threadgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]],
+                             uint lanes [[threads_per_simdgroup]]) {
+    uint targets = threads/lanes, first = base + group*targets, rank = first+sg;
+    // Decide sharing from the FIRST rank only. No partial or mixed group,
+    // nor any overflow walk, can reach a threadgroup barrier.
+    uint first_leaf = tc_first(depth)+keys[ids[first]];
+    bool share = stage_tiles && targets > 1 && first+targets <= end_rank &&
+                 first+targets <= nodes[first_leaf].hi && fields[first_leaf].near_count <= capacity;
+    if (rank >= end_rank) return;
+    uint i = ids[rank], key = keys[i], leaf = tc_first(depth)+key;
+    uint lo = offsets[i], hi = offsets[i+1];
+    float4 target = sources[rank], sum = 0, correction = 0;
+    uint pairs = 0, error = 0;
+    uint count = fields[leaf].near_count, start = min(key,nodes[leaf].lo)*capacity;
+    TCWalk walk = {1,1};
+    for (uint p = 0; ; ++p) {
+        uint2 span;
+        if (count <= capacity) {
+            if (p == count) break;
+            span = ranges[start+p];
+        } else {
+            span = tc_rewalk_near(walk,key,depth,theta2,nodes,ids,ranks,offsets,exceptions);
+            if (!span.y) break;
         }
-        out[i] = tc_k*sum;
-        counts[i] = uint4(pairs,cells,represented+pairs,error);
+        // Only stage complete tiles. Stride is a multiple of SIMD width,
+        // preserving each lane's original summation order through the tail.
+        if (share) {
+            while (span.y-span.x >= threads) {
+                tile[tid] = sources[span.x+tid];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint k = lane; k < threads; k += lanes) {
+                    uint j = span.x+k;
+                    if (rank == j) continue;
+                    float4 s = tile[k];
+                    tc_add(sum,correction,tc_pair(target.xyz-s.xyz,target.w*s.w,
+                                                  lo == hi ? 0u : ids[j],lo,hi,exceptions,error));
+                    ++pairs;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                span.x += threads;
+            }
+        }
+        for (uint k = span.x+lane; k < span.y; k += lanes) {
+            if (rank == k) continue;
+            float4 s = sources[k];
+            tc_add(sum,correction,tc_pair(target.xyz-s.xyz,target.w*s.w,
+                                          lo == hi ? 0u : ids[k],lo,hi,exceptions,error));
+            ++pairs;
+        }
     }
+    tc_finish_mutual(sum,pairs,error,lane,i,leaf,target.xyz,target.w,nodes,fields,out,counts);
 }

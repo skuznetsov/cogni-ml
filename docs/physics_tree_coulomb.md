@@ -316,6 +316,55 @@ in Morton order for coalesced reads, retaining the same ranges, exceptions
 and accumulation order. Measure packing cost and the whole window before
 claiming a gain. Recheck on other geometries and hardware.
 
+### Morton near-field comparison on Apple M2 Max
+
+Use `mutual: true, near_mode: :morton_grouped` to opt in. The default
+`:baseline` keeps the original gathers. All three packed modes refresh
+a private 16-byte (position, charge) record per site in Morton rank order
+**every frame**, including list hits. Results and exception lookups use
+original site IDs. The opening rule, moments, near spans, per-lane order,
+pair law and integrator are unchanged. Mixed/partial groups, overflow
+rewalks and short tails use direct packed reads, never a partial barrier.
+
+7ST6, 147,982 sites, synthetic charges and velocities as above. Two release
+processes, one warm-up per mode per process, then all 24 permutations of
+the four modes in each. Each window starts from the same state, with four
+force evaluations (one build, three hits), one command buffer and one wait.
+Times are whole-window medians including packing, not isolated kernel
+times. Speed is the median paired baseline/mode GPU time ratio. Pre-run
+GPU utilization was 0–4%; other GPU clients were present, not exclusive.
+
+| Near mode | GPU ms | Wall ms | Speed | Force rel. L2 | Energy rel. | Net force ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| `:baseline` | 168.23 | 171.35 | 1.000x | 2.170e-4 | 6.617e-5 | 4.74e-10 |
+| `:morton`, one target | 145.95 | 148.89 | 1.152x | 2.170e-4 | 6.599e-5 | 4.40e-10 |
+| `:morton_grouped`, four targets | 136.40 | 139.52 | 1.233x | 2.170e-4 | 6.582e-5 | 4.26e-10 |
+| `:threadgroup`, four targets + tiles | 141.11 | 144.24 | 1.192x | 2.170e-4 | 6.555e-5 | 5.74e-10 |
+
+Both four-target variants use the same pipeline, 128 threads and 2 KiB
+of threadgroup memory. Explicitly staging 128-source tiles with two
+barriers per tile lost to grouped loads in 48/48 comparisons (+3.45%
+by median times). Only 51.27% of source slots were eligible for staging
+on the final frame (geometry estimate before skipping self, not measured
+memory traffic). The benchmark does not isolate barrier cost from caching.
+
+All timed frames passed the 1e-5 comparison with the original tree;
+maximum relative differences were 1.77e-7 for forces and 2.46e-6 for
+energy. Table accuracy columns use the last window of each process:
+worst final-frame errors vs full Float32 enumeration at each mode's own
+positions, and maximum norm of total force divided by the sum of site
+force norms over all four frames. All final lists matched in work:
+1,279,233,810 near pairs of 21,898,524,342 directed interactions, no overflow.
+
+A separate first-hit check split the sites at the initial x midrange
+and subtracted masked within-group forces. The normalized action/reaction
+residual for grouped loads was 3.17e-6 and 6.39e-6 (baseline 4.73e-6 and
+4.06e-6; staged 4.52e-6 and 8.17e-6). The grouped cross-force vectors
+differed from direct by 0.807% relative L2. Masked sums have their own
+roundoff; this checks aggregate balance, not exact pairwise equality.
+Research only: no default change or extrapolation to a full force field.
+Run tag: `7st6-tree-packing-5e1f444b-20261223T0043Z`.
+
 ## Earlier directed benchmark on Apple M2 Max
 
 Seven focused tests passed on Metal. Across two frames of 210 mixed sites,
@@ -382,6 +431,14 @@ For the resident comparison use these lines instead:
 crystal spec spec/physics_tree_dynamics_spec.cr --link-flags="$flags"
 crystal build scripts/bench_physics_tree_dynamics.cr --release --no-debug --link-flags="$flags" -o "$TMPDIR/tree"
 python3 -B scripts/bench_physics_tree_dynamics.py "$1" --binary "$TMPDIR/tree"
+```
+
+For the four-way near-field comparison use:
+
+```sh
+crystal spec spec/physics_tree_packing_spec.cr --link-flags="$flags"
+crystal build scripts/bench_physics_tree_packing.cr --release --no-debug --link-flags="$flags" -o "$TMPDIR/tree"
+python3 -B scripts/bench_physics_tree_packing.py "$1" --binary "$TMPDIR/tree"
 ```
 
 For the stage profile replace the last two resident benchmark lines with:

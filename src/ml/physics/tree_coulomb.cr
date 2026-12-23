@@ -15,7 +15,8 @@ module ML::Physics
     private SCANS  = {{ read_file("#{__DIR__}/../metal/kernels/physics/spatial_index.metal") }}
     # Bound each dispatch on display GPUs. A batch changes only the target
     # range; every source stays visible, including across command boundaries.
-    private TARGET_BATCH = 8192
+    private TARGET_BATCH   = 8192
+    private SHARED_TARGETS =    4
     # A bounded cache, not a cutoff. On overflow the site kernel walks
     # the same tree again to recover every unresolved leaf.
     private NEAR_RANGES   = 160
@@ -33,8 +34,12 @@ module ML::Physics
 
     def initialize(charges : Array(Float32), *, @theta : Float64 = 0.35, @depth : Int32 = 5,
                    @mutual : Bool = false, @reuse_skin_nm : Float64 = 0.0,
+                   @near_mode : Symbol = :baseline,
                    exceptions : Array(HarmonicWindow::PairException) = [] of HarmonicWindow::PairException)
       @n = charges.size
+      unless @near_mode == :baseline || (@mutual && @theta > 0 && @near_mode.in?(:morton, :morton_grouped, :threadgroup))
+        raise ArgumentError.new("unknown near mode or packed mode without a positive mutual opening")
+      end
       unless @reuse_skin_nm.zero? || (@mutual && @theta > 0 && 1e-15 <= @reuse_skin_nm <= 1e6)
         raise ArgumentError.new("reuse requires a positive mutual opening and finite displacement skin in nm")
       end
@@ -234,6 +239,14 @@ module ML::Physics
           op.buffer(b[:status], 5)
           op.dispatch_1d(@n)
         end
+        # The partition survives a skin hit; the coordinates never do.
+        unless @near_mode == :baseline
+          reserve(:sources, 4*@n, StorageMode::Private)
+          graph.add_op(pipeline("pack")) do |op|
+            op.buffer(b[:x], 0).buffer(b[:q], 1).buffer(b[:ids], 2).buffer(b[:sources], 3, Access::Write)
+            op.dispatch_1d(@n)
+          end
+        end
         @depth.downto(0) do |level|
           graph.add_op(pipeline("moments")) do |op|
             op.buffer(b[:x], 0).buffer(b[:q], 1).buffer(b[:box], 2)
@@ -281,9 +294,16 @@ module ML::Physics
 
       private def add_evaluation(graph, base, count)
         b = @buffers
-        kernel = pipeline(@theta.zero? ? "direct" : (@mutual ? "mutual" : "walk"))
+        packed = @near_mode != :baseline
+        name = @theta.zero? ? "direct" : (@mutual ? "mutual" : "walk")
+        kernel = pipeline(packed ? "mutual_packed" : name)
         graph.add_op(kernel) do |op|
-          op.buffer(b[:x], 0).buffer(b[:q], 1).buffer(b[:offsets], 2).buffer(b[:exceptions], 3)
+          if packed
+            op.buffer(b[:sources], 0).value((base + count).to_u32, 1)
+          else
+            op.buffer(b[:x], 0).buffer(b[:q], 1)
+          end
+          op.buffer(b[:offsets], 2).buffer(b[:exceptions], 3)
           op.buffer(b[:out], 4, Access::Write).buffer(b[:counts], 5, Access::Write)
           if @theta.zero?
             op.value(@n.to_u32, 6).value(base.to_u32, 7)
@@ -298,7 +318,16 @@ module ML::Physics
             end
             op.value((@theta*@theta).to_f32, 10)
             op.value(base.to_u32, 11)
-            if @mutual
+            if packed
+              targets = @near_mode == :morton ? 1 : SHARED_TARGETS
+              threads = targets * kernel.thread_execution_width
+              raise "unsupported packed near group size" if threads > kernel.max_total_threads_per_threadgroup
+              # Match launch geometry and scratch reservation in the grouped
+              # control; toggle only cooperative tile loading and barriers.
+              op.value(@near_mode == :threadgroup ? 1_u32 : 0_u32, 16)
+              op.threadgroup_memory(targets > 1 ? 16 * threads : 16)
+              op.dispatch_threadgroups({(count + targets - 1) // targets, 1, 1}, {threads, 1, 1})
+            elsif @mutual
               op.dispatch_threadgroups({count, 1, 1}, {kernel.thread_execution_width, 1, 1})
             else
               op.dispatch_1d(count)
