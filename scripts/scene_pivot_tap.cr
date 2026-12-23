@@ -31,6 +31,8 @@
       @donor : ML::MetalBuffer?
       @indices : ML::MetalBuffer
       @events = 0
+      @qk_only : Bool
+      @slots : Int32
       @patched = 0
       @layer : Int32?
       @branch : String?
@@ -39,6 +41,9 @@
       def initialize(job : JSON::Any, @dim : Int32, @layers : Int32)
         @path = job["trace"]?.try(&.as_s)
         patch = job["patch"]?.try(&.as_s)
+        @qk_only = job["qk_only"]?.try(&.as_bool) || false
+        raise "Q/K capture requires a trace without a patch" if @qk_only && (!@path || patch)
+        @slots = @qk_only ? 2 * @layers : 1 + 4 * @layers
         raise "trace or patch required" unless @path || patch
         raise "trace path must be absolute" if @path.try { |p| !p.starts_with?("/") }
         @rows = job["rows"].as_a.map(&.as_i)
@@ -52,11 +57,11 @@
           raise "patch site without patch" if @layer || @branch
         end
         count = @rows.size.to_i64 * @dim
-        raise "trace too large" if @path && count * (1 + 4 * @layers) * sizeof(Float32) > Int32::MAX
+        raise "trace too large" if @path && count * @slots * sizeof(Float32) > Int32::MAX
         @indices = alloc(@rows.size.to_i64 * 4)
         indices = @rows.map(&.to_u32)
         @indices.write_bytes(indices.to_unsafe.as(UInt8*), indices.size * 4)
-        @trace = alloc(count * (1 + 4 * @layers) * 4) if @path
+        @trace = alloc(count * @slots * 4) if @path
         if patch
           raise "invalid donor size" unless File.size(patch) == count * 4
           data = Array(Float32).new(count.to_i, 0_f32)
@@ -88,10 +93,24 @@
       # slot 0 is the input; each layer has four slots in execution order.
       def capture(encoder : ML::Metal::ComputeEncoder, buf : ML::MetalBuffer,
                   target_start : Int32, slot : Int32, dim : Int32) : Nil
+        return if @qk_only
+        gather(encoder, buf, target_start, slot, dim)
+      end
+
+      # Read normalized, rotated Q and K before attention reuses their buffers.
+      def qk(encoder : ML::Metal::ComputeEncoder, q : ML::MetalBuffer, k : ML::MetalBuffer,
+             start : Int32, layer : Int32, dim : Int32) : Nil
+        return unless @qk_only
+        gather(encoder, q, start, 2 * layer, dim)
+        gather(encoder, k, start, 2 * layer + 1, dim)
+      end
+
+      private def gather(encoder : ML::Metal::ComputeEncoder, buf : ML::MetalBuffer,
+                         target_start : Int32, slot : Int32, dim : Int32) : Nil
         raise "invalid tap dimensions" unless dim == @dim && target_start >= 0 &&
                                               (target_start.to_i64 + 1024) * dim * 4 <= buf.size
         if trace = @trace
-          raise "unexpected trace order" unless slot == @events
+          raise "unexpected trace order" unless slot == @events && slot < @slots
           copy(encoder, buf, trace, target_start.to_i64 * dim * 4,
             slot.to_i64 * @rows.size * dim * 4, false)
           @events += 1
@@ -111,10 +130,10 @@
 
       # Called only after the model has waited for all its command buffers.
       def finish : Nil
-        raise "trace hook not reached" if @trace && @events != 1 + 4 * @layers
+        raise "trace hook not reached" if @trace && @events != @slots
         raise "patch hook not reached" if @donor && @patched != 1
         if trace = @trace
-          count = (1 + 4 * @layers) * @rows.size * @dim
+          count = @slots * @rows.size * @dim
           values = trace.read(count)
           raise "nonfinite trace" unless values.all?(&.finite?)
           File.open(@path.not_nil!, "wb") do |f|
@@ -145,7 +164,7 @@
     end
 
     def requested?(job : JSON::Any) : Bool
-      !!(job["trace"]? || job["patch"]? || job["rows"]? || job["layer"]? || job["branch"]?)
+      !!(job["trace"]? || job["qk_only"]? || job["patch"]? || job["rows"]? || job["layer"]? || job["branch"]?)
     end
   end
 {% end %}

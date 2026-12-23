@@ -70,7 +70,7 @@ module QwenResponse
               end
               requested ? ScenePivotTap.run(row, 4096, model.layers.size) { forward.call } : forward.call
             {% else %}
-              raise "scene tap requires -Dscene_pivot_trace" if {"trace", "patch", "rows", "layer", "branch"}.any? { |key| row[key]? }
+              raise "scene tap requires -Dscene_pivot_trace" if {"trace", "patch", "rows", "layer", "branch", "qk_only"}.any? { |key| row[key]? }
               forward.call
             {% end %}
           end

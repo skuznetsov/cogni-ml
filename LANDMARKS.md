@@ -6,6 +6,21 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab spatial print and ownership, 2026-12-23]
+
+[Spatial edits and fixed-endpoint Q/K controls](docs/scene_print_probe.md).
+With supplied outlines, a curved print field raised new-dot F1 from .639
+to .802 on two analytical silhouettes for both VAEs. Local feature transfer
+under two inferred masks changed zero exterior RGBA pixels in 24 comparisons
+against native unedited decodes. Packed edits still reached the bag. The
+single decoder mask leaked near the neckline. Recheck on new outlines.
+A skirt-versus-swatch head failed on twins. All-head scores solved 8/8 twins
+but tracked layout when endpoints were fixed. On the same six routes with
+fresh noise, joint assignment dropped from 6 to 4 for Qwen's selected eight.
+Ideogram minus wall stayed at 6 with joint matching and 0 for two independent
+correct clicks. Test moved anchors and missing partners before using these
+scores for ownership. Offline only. Revalidate after model or fixture changes.
+
 ### [Scene Lab partial objects and dot controls, 2026-12-23]
 
 [Equal-histogram readouts and reverse edits](docs/scene_dot_probe.md).

@@ -177,6 +177,9 @@
                  positions, F32View.new(work.q), F32View.new(work.k), F32View.new(work.v), tokens)
           raise "Ideogram attention preprocessing requires Apple SIMD groups"
         end
+        {% if flag?(:scene_pivot_trace) %}
+          ScenePivotTap.active.try(&.qk(encoder, work.q, work.k, tokens - 1024, scene_layer, HIDDEN))
+        {% end %}
         # A single unpadded sample has one segment ID, so all keys are visible.
         if tiled_attention
           ops.attention_tiled(encoder, work.q, work.k, work.v, work.temporary, tokens, tokens, HEADS, HEAD_DIM)

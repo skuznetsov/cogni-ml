@@ -2170,6 +2170,9 @@ module ML::GGUF
               q_norm_weight_bufs[layer_index], k_norm_weight_bufs[layer_index],
               positions_buf, active_tokens, config,
             )
+            {% if flag?(:scene_pivot_trace) %}
+              ScenePivotTap.active.try(&.qk(encoder, q_buf, active_k_buf, 0, layer_index, dim))
+            {% end %}
             command, encoder = phase_boundary(probe, command, encoder, "rope")
             encode_copy_f32(encoder, cache.k_buffers[layer_index], full_k_buf, prefix_values)
             encode_copy_f32(encoder, cache.v_buffers[layer_index], full_v_buf, prefix_values)
