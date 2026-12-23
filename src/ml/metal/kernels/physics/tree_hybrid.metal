@@ -1,7 +1,7 @@
 
 // One routing decision per unordered pair of whole Morton leaves. A flag
-// survives a batch boundary, but not a frame: reload it from the same
-// partition (including skin hits) used to build the current near lists.
+// is valid only for the same partition as the near lists. The queued
+// specialization can retain it across skin hits.
 kernel void tc_hybrid_clear(device float4 *partial [[buffer(0)]],
                             device uint4 *tallies [[buffer(1)]],
                             constant uint &stripes [[buffer(2)]],
@@ -11,9 +11,20 @@ kernel void tc_hybrid_clear(device float4 *partial [[buffer(0)]],
                             constant uint &depth [[buffer(6)]],
                             constant uint &minimum [[buffer(7)]],
                             device uint *dense [[buffer(8)]],
+#ifdef TC_QUEUED
+                            device const uint *status [[buffer(9)]],
+                            device uint *stats [[buffer(10)]],
+#endif
                             uint rank [[thread_position_in_grid]]) {
     for (uint s = 0; s < stripes; ++s) partial[rank*stripes+s] = 0;
     tallies[rank] = 0;
+#ifdef TC_QUEUED
+    if (!rank) {
+        ++stats[status[0] ? 0 : 1];
+        if (status[0]) for (uint j = 2; j < 7; ++j) stats[j] = 0;
+    }
+    if (!status[0]) return;
+#endif
     uint leaf = tc_first(depth)+keys[ids[rank]];
     uint size = nodes[leaf].hi-nodes[leaf].lo;
     dense[rank] = size >= minimum && size <= 32;
@@ -42,6 +53,10 @@ kernel void tc_hybrid_direct(device const float4 *sources [[buffer(0)]],
                          device const uint4 *crossings [[buffer(17)]],
                          constant uint &indexed [[buffer(18)]],
                          device const uint *dense [[buffer(19)]],
+#ifdef TC_QUEUED
+                         device const uint4 *heads [[buffer(21)]],
+                         device const uint2 *entries [[buffer(22)]],
+#endif
                          uint group [[threadgroup_position_in_grid]],
                          uint lane [[thread_index_in_simdgroup]]) {
     uint rank = base+group, i = ids[rank], key = keys[i], leaf = tc_first(depth)+key;
@@ -49,6 +64,18 @@ kernel void tc_hybrid_direct(device const float4 *sources [[buffer(0)]],
     uint lo = offsets[i], hi = offsets[i+1], pairs = 0, error = 0;
     float4 target = sources[rank], sum = 0, correction = 0;
     bool filter_dense = dense[rank] != 0;
+    bool rewalk = count > capacity;
+#ifdef TC_QUEUED
+    if (filter_dense) {
+        uint4 head = heads[min(key,nodes[leaf].lo)];
+        if (head.x != ~0u) {
+            ranges = entries;
+            start = head.x;
+            count = head.y;
+            filter_dense = false;
+        }
+    }
+#endif
     uint4 excluded = uint4(~0u);
     bool simple = hi-lo <= 4;
     if (simple) {
@@ -58,7 +85,7 @@ kernel void tc_hybrid_direct(device const float4 *sources [[buffer(0)]],
             excluded[e-lo] = ranks[ex.x];
         }
     }
-    if (!filter_dense && simple && count <= capacity) {
+    if (!filter_dense && simple && !rewalk) {
         if (lo == hi)
             tc_span_packets<false>(4,start,count,lane,32,rank,excluded,target,
                                    ranges,sources,exceptions,sum,correction,pairs,error);
@@ -67,9 +94,9 @@ kernel void tc_hybrid_direct(device const float4 *sources [[buffer(0)]],
                                   ranges,sources,exceptions,sum,correction,pairs,error);
     } else {
         TCWalk walk = {1,1};
-        for (uint p = 0; count > capacity || p < count; ++p) {
+        for (uint p = 0; rewalk || p < count; ++p) {
             uint2 span;
-            if (count > capacity) {
+            if (rewalk) {
                 span = tc_rewalk_near(walk,key,depth,theta2,nodes,ids,ranks,offsets,exceptions,crossings,indexed);
                 if (!span.y) break;
             } else span = ranges[start+p];
@@ -122,6 +149,10 @@ kernel void tc_hybrid(device const float4 *sources [[buffer(0)]],
                          constant uint &indexed [[buffer(18)]],
                          device const uint *dense [[buffer(19)]],
                          constant uint &minimum [[buffer(20)]],
+#ifdef TC_QUEUED
+                         device const uint4 *heads [[buffer(21)]],
+                         device const uint2 *entries [[buffer(22)]],
+#endif
                          threadgroup float4 *columns [[threadgroup(0)]],
                          uint group [[threadgroup_position_in_grid]],
                          uint tid [[thread_index_in_threadgroup]],
@@ -133,21 +164,31 @@ kernel void tc_hybrid(device const float4 *sources [[buffer(0)]],
     if (first < block) return;
     uint width = nodes[leaf].hi-first;
     uint count = fields[leaf].near_count, start = min(key,first)*capacity;
+    bool rewalk = count > capacity, queued = false;
+#ifdef TC_QUEUED
+    uint4 head = heads[min(key,first)];
+    if (head.x != ~0u) {
+        ranges = entries;
+        start = head.x+head.y;
+        count = head.z;
+        queued = true;
+    }
+#endif
     uint i = ids[first+min(lane,width-1)], error = 0, owned_count = 0;
     uint2 csr = uint2(offsets[i],offsets[i+1]);
     float4 x = sources[first+min(lane,width-1)], owned = 0, compensation = 0;
     TCWalk walk = {1,1};
-    for (uint p = 0; count > capacity || p < count; ++p) {
+    for (uint p = 0; rewalk || p < count; ++p) {
         uint2 span;
-        if (count > capacity) {
+        if (rewalk) {
             span = tc_rewalk_near(walk,key,depth,theta2,nodes,ids,ranks,offsets,exceptions,crossings,indexed);
             if (!span.y) break;
         } else span = ranges[start+p];
         // Cached spans merge consecutive leaves; split them at their
         // original boundaries, keeping only the upper triangle.
         for (uint b = max(span.x,first); b < span.y; ) {
-            uint next = nodes[tc_first(depth)+keys[ids[b]]].hi;
-            if (dense[b]) {
+            uint next = queued ? span.y : nodes[tc_first(depth)+keys[ids[b]]].hi;
+            if (queued || dense[b]) {
                 uint n = next-b, k = b+lane;
                 uint j = lane < n ? ids[k] : 0;
                 float4 y = lane < n ? sources[k] : float4(0);

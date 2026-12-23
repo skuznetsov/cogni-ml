@@ -17,21 +17,43 @@ class ML::Metal::ComputeGraph
     builds = @ops.count { |op| op.pipeline.name == "tc_exception_index" }
     raise "Unexpected exception-index build schedule" unless builds == (active && first ? 1 : 0)
     @ops.each do |op|
-      next unless op.pipeline.name.in?("tc_cell_fields", "tc_mutual_packed", "tc_symmetric", "tc_hybrid_direct", "tc_hybrid")
+      next unless op.pipeline.name.in?("tc_cell_fields", "tc_mutual_packed", "tc_symmetric", "tc_hybrid_direct", "tc_hybrid", "tc_queued_direct", "tc_queued")
       value = op.values.find { |v| v.index == 18 }.not_nil!
       raise "Unexpected crossing lookup" unless IO::ByteFormat::LittleEndian.decode(UInt32, value.data) == (active ? 1 : 0)
     end
   end
 
-  def hybrid_launch(first, last, count, lanes)
+  def hybrid_launch(first, last, count, lanes, queued = false)
     names = @ops.map(&.pipeline.name)
-    raise "Unexpected hybrid clear" unless names.count("tc_hybrid_clear") == (first ? 1 : 0)
+    clear = queued ? "tc_queued_clear" : "tc_hybrid_clear"
+    direct_name = queued ? "tc_queued_direct" : "tc_hybrid_direct"
+    dense_name = queued ? "tc_queued" : "tc_hybrid"
+    raise "Unexpected hybrid clear" unless names.count(clear) == (first ? 1 : 0)
+    raise "Unexpected queue build" unless names.count("tc_queue_build") == (queued && first ? 1 : 0)
     raise "Unexpected hybrid finish" unless names.count("tc_symmetric_finish") == (last ? 1 : 0)
-    raise "Unexpected hybrid batch" unless names.count("tc_hybrid_direct") == 1 && names.count("tc_hybrid") == 1
+    raise "Unexpected hybrid batch" unless names.count(direct_name) == 1 && names.count(dense_name) == 1
     raise "Missing final reduction" if last && names.last != "tc_symmetric_finish"
     direct = @ops[last ? -3 : -2]
     dense = @ops[last ? -2 : -1]
-    raise "Unexpected hybrid order" unless direct.pipeline.name == "tc_hybrid_direct" && dense.pipeline.name == "tc_hybrid"
+    raise "Unexpected hybrid order" unless direct.pipeline.name == direct_name && dense.pipeline.name == dense_name
+    if queued && first
+      raise "Unexpected queue build order" unless names.index(clear).not_nil! < names.index("tc_queue_build").not_nil! &&
+                                                  names.index("tc_queue_build").not_nil! < names.index(direct_name).not_nil!
+      clear_op = @ops[names.index(clear).not_nil!]
+      build_op = @ops[names.index("tc_queue_build").not_nil!]
+      binding_id = ->(op : ML::Metal::ComputeGraph::Op, index : Int32) { op.buffers.find { |b| b.index == index }.not_nil!.buffer_id }
+      raise "Queue status binding mismatch" unless binding_id.call(clear_op, 10) == binding_id.call(build_op, 9)
+      [direct, dense].each do |op|
+        raise "Queue work binding mismatch" unless binding_id.call(op, 21) == binding_id.call(build_op, 7) &&
+                                                   binding_id.call(op, 22) == binding_id.call(build_op, 8)
+      end
+    elsif queued
+      [21, 22].each do |index|
+        d = direct.buffers.find { |b| b.index == index }.not_nil!
+        h = dense.buffers.find { |b| b.index == index }.not_nil!
+        raise "Queue work binding mismatch" unless d.buffer_id == h.buffer_id
+      end
+    end
     [direct, dense].each do |op|
       stripes = op.values.find { |v| v.index == 16 }.not_nil!
       raise "Unexpected hybrid stripes" unless IO::ByteFormat::LittleEndian.decode(UInt32, stripes.data) == 8
@@ -39,7 +61,7 @@ class ML::Metal::ComputeGraph
     d, h = direct.dispatch.not_nil!, dense.dispatch.not_nil!
     raise "Unexpected hybrid direct dispatch" unless d.tg_size[0] == lanes && d.grid[0] == count && direct.tg_memory == 0
     raise "Unexpected hybrid dense dispatch" unless h.tg_size[0] == 128 && h.grid[0] == (count + 15)//16 && dense.tg_memory == 2048
-    {threads: h.tg_size[0], groups: h.grid[0], scratch: dense.tg_memory, strategy: 6,
+    {threads: h.tg_size[0], groups: h.grid[0], scratch: dense.tg_memory, strategy: queued ? 7 : 6,
      direct_threads: d.tg_size[0], direct_groups: d.grid[0], direct_scratch: direct.tg_memory}
   end
 
@@ -71,6 +93,13 @@ end
 # No replay of forces. Read only populated TCNode/TCLocal entries, then
 # cross-check the raw word offsets against the solver's own site counters.
 class ML::Physics::TreeCoulomb
+  # Shared device counters are read only after the previous command has finished.
+  def profile_queue
+    q = @buffers[:queue_stats].contents.as(UInt32*)
+    {builds: q[0], hits: q[1], used_entries: q[2], directed_spans: q[3],
+     dense_tiles: q[4], fallback_dense_leaves: q[5], queued_dense_leaves: q[6]}
+  end
+
   def profile_symmetry
     t = @buffers[:tallies].contents.as(UInt32*)
     {owned_pairs:    @n.times.sum(0_u64) { |i| t[4*i].to_u64 },
@@ -82,8 +111,8 @@ class ML::Physics::TreeCoulomb
     @graphs.map_with_index do |graph, i|
       graph.verify_crossing_lookup(index_active, i.zero?)
       count = Math.min(TARGET_BATCH, @n - i*TARGET_BATCH)
-      if @near_mode == :hybrid
-        next graph.hybrid_launch(i.zero?, i == @graphs.size - 1, count, lanes)
+      if @near_mode.in?(:hybrid, :queued)
+        next graph.hybrid_launch(i.zero?, i == @graphs.size - 1, count, lanes, @near_mode == :queued)
       end
       if @near_mode == :symmetric
         launch = graph.symmetric_launch(i.zero?, i == @graphs.size - 1, STRIPES)

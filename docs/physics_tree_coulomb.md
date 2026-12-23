@@ -675,6 +675,88 @@ From the repository root run `python3 RUN/verify.py RUN` against the
 tagged report, TSV, profiles and benchmark build. Recheck on other
 devices, workloads or kernel changes.
 
+## Reusable near-pair queues
+
+Run tag: `7st6-tree-queued-57eb9086-20261223T0219Z`. Test opt-in `:queued` against
+`:hybrid` and indexed2 on the same four-frame synthetic 7ST6 window,
+with and without bonded exclusions. Keep the hybrid 16..32 occupancy
+rule, potential, exception products, opening and skin unchanged. Build
+disjoint directed spans and dense upper-triangle tile queues on device
+when the tree is rebuilt. Reuse only the work description, never forces.
+Sparse targets already have directed spans. Overflow must use the complete
+original traversal. No host scheduling between frames or default change.
+
+Use the same two release processes per roster and six orders twice per
+process. Count construction, replay, synchronization and reduction in
+GPU and wall time. Require one build and three hits, actual queue use,
+unchanged reciprocal work and <=1e-5 relative frame deltas. Compare
+retained final forces and energy vs direct, 32 independent Float64 rows,
+net force and first-hit masked group balance. Reject a speedup claim if
+the full window loses, regardless of reduced routing work.
+
+Use `near_mode: :queued` with positive mutual opening. The first graph
+checks the same GPU rebuild flag as the Morton partition. On a miss,
+each dense target leaf counts its runs and tiles, reserves an exact slice
+of a shared arena and emits the two lists in Morton order. Each 16-byte
+header indexes an offset, directed run count and dense tile count. An
+8-byte entry is a half-open interval of source ranks. The directed pass
+can now pack sparse sources without filtering out dense sites. The dense
+pass reads whole tiles without splitting merged ranges. Neither pass
+caches positions, moments, charges or force contributions in the queues.
+
+The arena reserves at most 32 entries per site, capped at 64 MiB.
+An overfull near list or failed reservation leaves a sentinel, not a
+partial list. Both passes then use the existing hybrid route for that
+target leaf. No CPU readback is needed to choose or size dispatches.
+The Metal specs exercise both overflow paths, including an 8,704-site
+case with mixed cached/fallback work across the 8,192-rank batch boundary.
+
+### Queue results on Apple M2 Max
+
+Release packing benchmark with `--queued`, repeated with `--bonded`.
+147,982 synthetic charges on 7ST6 coordinates, depth 5, theta 0.35,
+0.005 nm skin, three 0.0001 ps advances. Each window used one command
+buffer, one wait, one build and three hits. Medians are GPU / wall ms
+per four-frame window, 24 samples per cell (144 windows overall).
+
+| Exclusions | Indexed2 | Hybrid | Queued | Queued GPU wins vs hybrid / indexed2 |
+|---|---:|---:|---:|---:|
+| None | 106.23 / 109.74 | 251.55 / 255.54 | 206.39 / 209.97 | 24/24 / 0/24 |
+| 160,968 | 114.71 / 118.31 | 283.60 / 287.56 | 236.80 / 240.44 | 24/24 / 0/24 |
+
+All 4,593 dense leaves fit: 676,665 directed runs and 645,877 dense
+tiles (10.09 MiB used of 36.13 MiB reserved, plus 0.50 MiB headers).
+No fallback. Retained final frames matched hybrid: 338,526,073 dense
+owners and as many reactions, plus 602,181,664 directed visits. All
+timed relative frame deltas vs indexed2 were below 2.10e-6. Worst
+retained errors and residuals on this run:
+
+| Exclusions / mode | Force rel. L2 vs direct | Energy rel. vs direct | Net force ratio | Cross-group residual |
+|---|---:|---:|---:|---:|
+| None / indexed2 | 2.170e-4 | 6.625e-5 | 5.99e-10 | 5.07e-6 |
+| None / hybrid | 2.170e-4 | 6.479e-5 | 4.23e-10 | 5.77e-6 |
+| None / queued | 2.170e-4 | 6.553e-5 | 5.50e-10 | 7.52e-6 |
+| Bonded / indexed2 | 3.828e-4 | 2.585e-5 | 6.98e-10 | 3.40e-6 |
+| Bonded / hybrid | 3.828e-4 | 2.574e-5 | 7.78e-10 | 4.06e-6 |
+| Bonded / queued | 3.828e-4 | 2.589e-5 | 7.57e-10 | 2.61e-6 |
+
+Net force ratio is the norm of summed forces divided by summed norms.
+The same ratio for the two masked group forces at the first hit is
+small but not zero. Their combined vector error vs direct reached
+0.952% for queued. Queued force error vs 32 Float64 rows stayed below
+3.91e-4. No claim of exact conservation or improved accuracy.
+
+Separate `--crosses --index --queued` profiles (six sampled windows
+per roster): the queue builder took 5.27 / 5.29 ms on rebuild and
+0.0038 ms on hits (guarded dispatch only). Dense / directed passes
+took 115.86 / 44.54 ms per window without exclusions and 141.76 /
+45.77 ms with them. The dense pass alone still exceeded the full
+indexed2 time. Queuing cut hybrid GPU time by 18.0% / 16.5% but took
+1.94x / 2.06x the indexed2 time. Keep it opt-in, research only.
+GPU access was not exclusive. Recheck on new devices or workloads;
+run `python3 RUN/verify.py RUN` from the repository root with the
+tagged report, TSV, profiles and original benchmark build.
+
 ## Earlier directed benchmark on Apple M2 Max
 
 Seven focused tests passed on Metal. Across two frames of 210 mixed sites,

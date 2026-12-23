@@ -44,14 +44,14 @@ class TreeTrace
     overlap = 0_u64
     times = @names.map_with_index do |name, i|
       first, last = ticks[2*i], ticks[2*i + 1]
-      if name.in?("tc_symmetric_clear", "tc_hybrid_clear")
+      if name.in?("tc_symmetric_clear", "tc_hybrid_clear", "tc_queued_clear")
         raise "Overlapping clears" if first < last_clear
         last_clear = last
         @names.each_with_index do |other, j|
           next if j == i
           lo, hi = Math.max(first, ticks[2*j]), Math.min(last, ticks[2*j + 1])
           next if hi <= lo
-          if name == "tc_hybrid_clear"
+          if name.in?("tc_hybrid_clear", "tc_queued_clear")
             raise "Overlapping hybrid dependency" unless other.in?("tc_exception_index", "tc_cell_fields")
           elsif other.starts_with?("tc_symmetric")
             raise "Overlapping dependent pass"
@@ -156,8 +156,9 @@ ensure
 end
 
 symmetric = ARGV == ["--crosses", "--index", "--symmetric"]
-hybrid = ARGV == ["--crosses", "--index", "--hybrid"]
-raise "Usage: profile [--crosses [--index [--symmetric|--hybrid]]]" unless ARGV.empty? || ARGV == ["--crosses"] || ARGV == ["--crosses", "--index"] || symmetric || hybrid
+queued = ARGV == ["--crosses", "--index", "--queued"]
+hybrid = queued || ARGV == ["--crosses", "--index", "--hybrid"]
+raise "Usage: profile [--crosses [--index [--symmetric|--hybrid|--queued]]]" unless ARGV.empty? || ARGV == ["--crosses"] || ARGV == ["--crosses", "--index"] || symmetric || hybrid
 indexed = ARGV.includes?("--index")
 packed = !ARGV.empty?
 charges = unpack(SITES)
@@ -166,11 +167,11 @@ exceptions = packed ? read_direct_exclusions(SITES) : [] of ML::Physics::Harmoni
 raise "Unexpected trailing input" if STDIN.read_byte
 masses = Array.new(SITES, 12_f32)
 solver = ML::Physics::TreeCoulomb.new(charges, mutual: true, theta: 0.35, depth: 5, reuse_skin_nm: 0.005,
-  near_mode: hybrid ? :hybrid : (symmetric ? :symmetric : (packed ? :morton_fused : :baseline)),
+  near_mode: hybrid ? (queued ? :queued : :hybrid) : (symmetric ? :symmetric : (packed ? :morton_fused : :baseline)),
   group_targets: packed && !symmetric && !hybrid ? 2 : nil, exceptions: exceptions, index_exceptions: indexed)
 begin
   solver.profile_grouping(indexed && !exceptions.empty?) if packed
-  passes = PASSES + (STEPS + 1) * ((packed ? 1 : 0) + (indexed && !exceptions.empty? ? 1 : 0) + (hybrid ? 19 + 2 : (symmetric ? 2 : 0)))
+  passes = PASSES + (STEPS + 1) * ((packed ? 1 : 0) + (indexed && !exceptions.empty? ? 1 : 0) + (hybrid ? 19 + 2 : (symmetric ? 2 : 0)) + (queued ? 1 : 0))
   [false, true].each { |mode| measure(solver, x, v, masses, mode, passes) }
   PAIRS.times do |i|
     order = i.even? ? [false, true] : [true, false]

@@ -13,6 +13,7 @@ FUSION_MODES    = [:short2, :ranked2, :fused2]
 INDEX_MODES     = [:fused2, :indexed2]
 SYMMETRIC_MODES = [:indexed2, :symmetric]
 HYBRID_MODES    = [:indexed2, :symmetric, :hybrid]
+QUEUED_MODES    = [:indexed2, :hybrid, :queued]
 WILLIAMS        = [0, 1, 7, 2, 6, 3, 5, 4]
 
 {% unless flag?(:aarch64) && flag?(:darwin) %}
@@ -31,7 +32,8 @@ def write_floats(values : Array(Float32))
   STDOUT.write(values.to_unsafe.as(UInt8*).to_slice(values.size * sizeof(Float32)))
 end
 
-def timed(solver, x, v, masses)
+def timed(solver, x, v, masses, queued = false)
+  before = solver.profile_queue if queued
   start = Time.instant
   run = solver.run_resident(x, v, masses, STEPS, DT, profile_gpu: true)
   wall = (Time.instant - start).total_milliseconds
@@ -41,9 +43,19 @@ def timed(solver, x, v, masses)
                                          run.command_buffers == 1 && frames.size == STEPS + 1 && frames[0].rebuilt
   raise "No replay on first step" if frames[1].rebuilt || frames[1].replayed_cells.zero?
   builds = frames.count(&.rebuilt)
-  {run, {wall_ms: wall, gpu_ms: gpu, command_buffers: run.command_buffers,
-         waits: run.command_buffers, builds: builds, hits: frames.size - builds,
-         replayed_cells: frames.sum(&.replayed_cells), rewalked_cells: frames.sum(&.rewalked_cells)}}
+  sample = {wall_ms: wall, gpu_ms: gpu, command_buffers: run.command_buffers,
+            waits: run.command_buffers, builds: builds, hits: frames.size - builds,
+            replayed_cells: frames.sum(&.replayed_cells), rewalked_cells: frames.sum(&.rewalked_cells)}
+  if queued
+    after = solver.profile_queue
+    queue_builds = after[:builds].to_i64 - before.not_nil![:builds].to_i64
+    queue_hits = after[:hits].to_i64 - before.not_nil![:hits].to_i64
+    raise "Unexpected queue reuse" unless queue_builds == 1 && queue_hits == STEPS &&
+                                          after[:fallback_dense_leaves] == 0 && after[:queued_dense_leaves] > 0 &&
+                                          after[:used_entries] == after[:directed_spans] + after[:dense_tiles]
+    return {run, sample.merge({queue: after.merge({builds: queue_builds, hits: queue_hits})})}
+  end
+  {run, sample}
 end
 
 def solver_for(charges, mode, grouped, exceptions, direct = false)
@@ -52,14 +64,15 @@ def solver_for(charges, mode, grouped, exceptions, direct = false)
               when :fused2, :indexed2 then :morton_fused
               when :symmetric         then :symmetric
               when :hybrid            then :hybrid
+              when :queued            then :queued
               else
                 grouped ? (mode.to_s.starts_with?("grouped") ? :morton_grouped : :morton_short) : mode
               end
-  group = grouped && !mode.in?(:symmetric, :hybrid) ? {:ranked2 => 2, :fused2 => 2, :indexed2 => 2, :grouped2 => 2, :grouped4 => 4, :grouped8 => 8, :grouped16 => 16,
-                                                       :short2 => 2, :short4 => 4, :short8 => 8, :short16 => 16}[mode] : nil
+  group = grouped && !mode.in?(:symmetric, :hybrid, :queued) ? {:ranked2 => 2, :fused2 => 2, :indexed2 => 2, :grouped2 => 2, :grouped4 => 4, :grouped8 => 8, :grouped16 => 16,
+                                                                :short2 => 2, :short4 => 4, :short8 => 8, :short16 => 16}[mode] : nil
   Solver.new(charges, theta: direct ? 0.0 : 0.35, mutual: !direct,
     reuse_skin_nm: direct ? 0.0 : SKIN, near_mode: direct ? :baseline : near_mode,
-    group_targets: direct ? nil : group, exceptions: exceptions, index_exceptions: !direct && mode.in?(:indexed2, :symmetric, :hybrid))
+    group_targets: direct ? nil : group, exceptions: exceptions, index_exceptions: !direct && mode.in?(:indexed2, :symmetric, :hybrid, :queued))
 end
 
 # Subtract masked within-group forces from the full force on each group.
@@ -87,14 +100,17 @@ def cross_forces(charges, first, hit, forces, split, mode, grouped, exceptions, 
   end
 end
 
-raise "Usage: benchmark [--sweep|--fusion|--index|--symmetric|--hybrid]" unless ARGV.empty? || ARGV == ["--sweep"] || ARGV == ["--fusion"] || ARGV == ["--index"] || ARGV == ["--symmetric"] || ARGV == ["--hybrid"]
+raise "Usage: benchmark [--sweep|--fusion|--index|--symmetric|--hybrid|--queued]" unless ARGV.empty? || ARGV == ["--sweep"] || ARGV == ["--fusion"] || ARGV == ["--index"] || ARGV == ["--symmetric"] || ARGV == ["--hybrid"] || ARGV == ["--queued"]
 sweep = ARGV == ["--sweep"]
 fusion = ARGV == ["--fusion"]
 index = ARGV == ["--index"]
 symmetric = ARGV == ["--symmetric"]
 hybrid = ARGV == ["--hybrid"]
-grouped = sweep || fusion || index || symmetric || hybrid
-modes, reference = if hybrid
+queued = ARGV == ["--queued"]
+grouped = sweep || fusion || index || symmetric || hybrid || queued
+modes, reference = if queued
+                     {QUEUED_MODES, :indexed2}
+                   elsif hybrid
                      {HYBRID_MODES, :indexed2}
                    elsif symmetric
                      {SYMMETRIC_MODES, :indexed2}
@@ -107,7 +123,7 @@ modes, reference = if hybrid
                    else
                      {DEFAULT_MODES, :baseline}
                    end
-orders = if hybrid
+orders = if hybrid || queued
            modes.permutations * 2
          elsif index || symmetric
            modes.permutations * 6
@@ -122,7 +138,7 @@ orders = if hybrid
 charges = read_floats(ATOM_COUNT)
 x = read_floats(3 * ATOM_COUNT)
 v = read_floats(3 * ATOM_COUNT)
-exceptions = (fusion || index || symmetric || hybrid) ? read_direct_exclusions(ATOM_COUNT) : [] of ML::Physics::HarmonicWindow::PairException
+exceptions = (fusion || index || symmetric || hybrid || queued) ? read_direct_exclusions(ATOM_COUNT) : [] of ML::Physics::HarmonicWindow::PairException
 raise "Unexpected trailing input" if STDIN.read_byte
 masses = Array.new(ATOM_COUNT, MASS)
 solvers = {} of Symbol => Solver
@@ -132,12 +148,12 @@ begin
   direct = Solver.new(charges, theta: 0.0, exceptions: exceptions)
   puts({steps: STEPS, dt_ps: DT, mass_da: MASS, skin_nm: SKIN, theta: 0.35, depth: 5,
         orders: orders.size, reference_mode: reference, exclusions: exceptions.size}.to_json)
-  modes.each { |mode| timed(solvers[mode], x, v, masses) }
+  modes.each { |mode| timed(solvers[mode], x, v, masses, mode == :queued) }
   last = {} of Symbol => Solver::Window
   maxima = {} of Symbol => Float64
   orders.each_with_index do |order, window|
     order.each do |mode|
-      run, sample = timed(solvers[mode], x, v, masses)
+      run, sample = timed(solvers[mode], x, v, masses, mode == :queued)
       last[mode] = run
       puts({window: window, mode: mode, sample: sample}.to_json)
       STDOUT.flush
@@ -158,13 +174,16 @@ begin
   # resident kernel also checks each site's coverage at every step.
   modes.each do |mode|
     work = solvers[mode].profile_work(last[mode].frames.last.replayed_cells)
-    launch = grouped ? solvers[mode].profile_grouping(mode.in?(:indexed2, :symmetric, :hybrid) && !exceptions.empty?) : nil
+    launch = grouped ? solvers[mode].profile_grouping(mode.in?(:indexed2, :symmetric, :hybrid, :queued) && !exceptions.empty?) : nil
     symmetry = mode == :symmetric ? solvers[mode].profile_symmetry : nil
     if symmetry
       pairs = work[:direct_pairs].sum
       raise "Symmetric ownership count mismatch" unless symmetry[:owned_pairs] * 2 == pairs && symmetry[:incoming_pairs] * 2 == pairs
     end
-    if mode == :hybrid
+    if mode == :queued
+      mixed = solvers[mode].profile_hybrid(work[:direct_pairs].sum)
+      puts({coverage: mode, work: work, launch: launch, hybrid: mixed, queue: solvers[mode].profile_queue}.to_json)
+    elsif mode == :hybrid
       mixed = solvers[mode].profile_hybrid(work[:direct_pairs].sum)
       puts({coverage: mode, work: work, launch: launch, hybrid: mixed}.to_json)
     elsif symmetry
