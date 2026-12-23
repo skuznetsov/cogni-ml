@@ -49,22 +49,25 @@ def summarize(rows, work, layout=LAYOUT):
     for data in (plain, sampled, times):
         if not np.isfinite(data).all() or data.min() <= 0:
             raise ValueError("Invalid GPU interval")
-    coverage = times.sum(axis=(1, 2)) / sampled
+    overlap = np.array([r["sampled"]["trace"]["overlap_ms"] for r in rows])
+    if not np.all((overlap >= 0) & (overlap <= times[:, :, np.asarray(layout) == "tc_symmetric_clear"].sum(axis=(1, 2)))):
+        raise ValueError("Invalid independent clear overlap")
+    coverage = (times.sum(axis=(1, 2)) - overlap) / sampled
     if not np.all((coverage >= 0.95) & (coverage <= 1.001)):
         raise ValueError("Counters inconsistent with independent Metal command time")
 
     names = np.asarray(layout)
     fields_time = times[:, :, names == "tc_cell_fields"]
-    near_time = times[:, :, np.isin(names, ["tc_mutual", "tc_mutual_packed"])]
+    near_time = times[:, :, np.isin(names, ["tc_mutual", "tc_mutual_packed", "tc_symmetric"])]
     stages = {
         "bounds": times[:, :, 0],
-        "motion_and_index": times[:, :, 1:8].sum(axis=2),
+        "motion_and_index": times[:, :, np.isin(names, LAYOUT[1:8])].sum(axis=2),
         "moments": times[:, :, names == "tc_moments"].sum(axis=2),
         "cell_fields": fields_time.sum(axis=2),
         "mutual": near_time.sum(axis=2),
         "advance": times[:, :, -1],
     }
-    for kernel in ("tc_pack", "tc_exception_index"):
+    for kernel in ("tc_pack", "tc_exception_index", "tc_symmetric_clear", "tc_symmetric_finish"):
         if kernel in layout:
             stages[kernel] = times[:, :, names == kernel].sum(axis=2)
     summary = {}
@@ -87,11 +90,14 @@ def summarize(rows, work, layout=LAYOUT):
         "plain_gpu_ms": distribution(plain), "sampled_gpu_ms": distribution(sampled),
         "paired_sampled_over_plain": distribution(sampled / plain),
         "sampled_coverage": distribution(coverage), "stages": summary,
+        "clear_overlap_ms": distribution(overlap),
         "field_build_minus_mean_hit_ms": distribution(fields[:, 0] - fields[:, 1:].mean(axis=1)),
         "field_level_2_to_5_build_ms": np.median(fields_time[:, 0], axis=0).tolist(),
         "field_level_2_to_5_hit_ms": np.median(fields_time[:, 1:], axis=(0, 1)).tolist(),
         "batch_median_ms": batches.tolist(),
-        "full_batch_pair_time_pearson": float(np.corrcoef(pairs[:-1], batches[:-1])[0, 1]),
+        # Endpoint counts are not owner work per dispatch in symmetric mode.
+        "full_batch_pair_time_pearson": (None if "tc_symmetric" in layout else
+                                         float(np.corrcoef(pairs[:-1], batches[:-1])[0, 1])),
         "max_relative_error": {k: max(e[k] for row in rows for e in row["errors"])
                                for k in ("x", "v", "force", "energy")},
     }
@@ -104,7 +110,10 @@ def main():
     parser.add_argument("--crosses", action="store_true", help="Profile fused2 cell-pair scans")
     parser.add_argument("--bonded", action="store_true", help="Include the pinned direct bonds")
     parser.add_argument("--index", action="store_true", help="Index rather than scan cell exceptions")
+    parser.add_argument("--symmetric", action="store_true", help="Compute each near pair once")
     args = parser.parse_args()
+    if args.symmetric and not args.index:
+        parser.error("--symmetric requires --crosses --index")
     if (args.bonded or args.index) and not args.crosses:
         parser.error("--bonded and --index require --crosses")
     xyz = (load_coordinates(args.cif_gz) * np.float32(0.1)).astype("<f4")
@@ -128,6 +137,11 @@ def main():
             command.append("--index")
             if len(exclusions):
                 layout.insert(layout.index("tc_cell_fields"), "tc_exception_index")
+        if args.symmetric:
+            command.append("--symmetric")
+            layout.insert(1, "tc_symmetric_clear")
+            layout.insert(-1, "tc_symmetric_finish")
+            layout = ["tc_symmetric" if name == "tc_mutual_packed" else name for name in layout]
         data += struct.pack("<I", len(exclusions)) + exclusions.tobytes()
     proc = subprocess.run(command, input=data, stdout=subprocess.PIPE, check=True)
     *rows, work = [json.loads(line) for line in proc.stdout.splitlines()]

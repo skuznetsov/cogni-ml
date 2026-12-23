@@ -2,16 +2,17 @@ require "json"
 require "./physics_tree_work"
 
 # Packed input/output follows bench_physics_tree_dynamics.cr.
-ATOM_COUNT    = 147982
-STEPS         =      3
-DT            = 0.0001
-SKIN          =  0.005
-MASS          = 12_f32
-DEFAULT_MODES = [:baseline, :morton, :morton_grouped, :threadgroup]
-SWEEP_MODES   = [:grouped2, :grouped4, :grouped8, :grouped16, :short2, :short4, :short8, :short16]
-FUSION_MODES  = [:short2, :ranked2, :fused2]
-INDEX_MODES   = [:fused2, :indexed2]
-WILLIAMS      = [0, 1, 7, 2, 6, 3, 5, 4]
+ATOM_COUNT      = 147982
+STEPS           =      3
+DT              = 0.0001
+SKIN            =  0.005
+MASS            = 12_f32
+DEFAULT_MODES   = [:baseline, :morton, :morton_grouped, :threadgroup]
+SWEEP_MODES     = [:grouped2, :grouped4, :grouped8, :grouped16, :short2, :short4, :short8, :short16]
+FUSION_MODES    = [:short2, :ranked2, :fused2]
+INDEX_MODES     = [:fused2, :indexed2]
+SYMMETRIC_MODES = [:indexed2, :symmetric]
+WILLIAMS        = [0, 1, 7, 2, 6, 3, 5, 4]
 
 {% unless flag?(:aarch64) && flag?(:darwin) %}
   {% raise "This benchmark requires little-endian Apple Silicon Metal" %}
@@ -48,14 +49,15 @@ def solver_for(charges, mode, grouped, exceptions, direct = false)
   near_mode = case mode
               when :ranked2           then :morton_ranked
               when :fused2, :indexed2 then :morton_fused
+              when :symmetric         then :symmetric
               else
                 grouped ? (mode.to_s.starts_with?("grouped") ? :morton_grouped : :morton_short) : mode
               end
-  group = grouped ? {:ranked2 => 2, :fused2 => 2, :indexed2 => 2, :grouped2 => 2, :grouped4 => 4, :grouped8 => 8, :grouped16 => 16,
-                     :short2 => 2, :short4 => 4, :short8 => 8, :short16 => 16}[mode] : nil
+  group = grouped && mode != :symmetric ? {:ranked2 => 2, :fused2 => 2, :indexed2 => 2, :grouped2 => 2, :grouped4 => 4, :grouped8 => 8, :grouped16 => 16,
+                                           :short2 => 2, :short4 => 4, :short8 => 8, :short16 => 16}[mode] : nil
   Solver.new(charges, theta: direct ? 0.0 : 0.35, mutual: !direct,
     reuse_skin_nm: direct ? 0.0 : SKIN, near_mode: direct ? :baseline : near_mode,
-    group_targets: direct ? nil : group, exceptions: exceptions, index_exceptions: !direct && mode == :indexed2)
+    group_targets: direct ? nil : group, exceptions: exceptions, index_exceptions: !direct && mode.in?(:indexed2, :symmetric))
 end
 
 # Subtract masked within-group forces from the full force on each group.
@@ -83,12 +85,15 @@ def cross_forces(charges, first, hit, forces, split, mode, grouped, exceptions, 
   end
 end
 
-raise "Usage: benchmark [--sweep|--fusion|--index]" unless ARGV.empty? || ARGV == ["--sweep"] || ARGV == ["--fusion"] || ARGV == ["--index"]
+raise "Usage: benchmark [--sweep|--fusion|--index|--symmetric]" unless ARGV.empty? || ARGV == ["--sweep"] || ARGV == ["--fusion"] || ARGV == ["--index"] || ARGV == ["--symmetric"]
 sweep = ARGV == ["--sweep"]
 fusion = ARGV == ["--fusion"]
 index = ARGV == ["--index"]
-grouped = sweep || fusion || index
-modes, reference = if index
+symmetric = ARGV == ["--symmetric"]
+grouped = sweep || fusion || index || symmetric
+modes, reference = if symmetric
+                     {SYMMETRIC_MODES, :indexed2}
+                   elsif index
                      {INDEX_MODES, :fused2}
                    elsif fusion
                      {FUSION_MODES, :short2}
@@ -97,7 +102,7 @@ modes, reference = if index
                    else
                      {DEFAULT_MODES, :baseline}
                    end
-orders = if index
+orders = if index || symmetric
            modes.permutations * 6
          elsif fusion
            modes.permutations * 2
@@ -110,7 +115,7 @@ orders = if index
 charges = read_floats(ATOM_COUNT)
 x = read_floats(3 * ATOM_COUNT)
 v = read_floats(3 * ATOM_COUNT)
-exceptions = (fusion || index) ? read_direct_exclusions(ATOM_COUNT) : [] of ML::Physics::HarmonicWindow::PairException
+exceptions = (fusion || index || symmetric) ? read_direct_exclusions(ATOM_COUNT) : [] of ML::Physics::HarmonicWindow::PairException
 raise "Unexpected trailing input" if STDIN.read_byte
 masses = Array.new(ATOM_COUNT, MASS)
 solvers = {} of Symbol => Solver
@@ -146,8 +151,17 @@ begin
   # resident kernel also checks each site's coverage at every step.
   modes.each do |mode|
     work = solvers[mode].profile_work(last[mode].frames.last.replayed_cells)
-    launch = grouped ? solvers[mode].profile_grouping(mode == :indexed2 && !exceptions.empty?) : nil
-    puts({coverage: mode, work: work, launch: launch}.to_json)
+    launch = grouped ? solvers[mode].profile_grouping(mode.in?(:indexed2, :symmetric) && !exceptions.empty?) : nil
+    symmetry = mode == :symmetric ? solvers[mode].profile_symmetry : nil
+    if symmetry
+      pairs = work[:direct_pairs].sum
+      raise "Symmetric ownership count mismatch" unless symmetry[:owned_pairs] * 2 == pairs && symmetry[:incoming_pairs] * 2 == pairs
+    end
+    if symmetry
+      puts({coverage: mode, work: work, launch: launch, symmetry: symmetry}.to_json)
+    else
+      puts({coverage: mode, work: work, launch: launch}.to_json)
+    end
   end
 
   final_refs = {} of Symbol => Solver::Result

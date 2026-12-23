@@ -6,7 +6,7 @@ require "./physics_tree_work"
 lib TreeCounter
   fun create = tree_samples_new(command : Void*, passes : UInt32) : Void*
   fun encoder = tree_sample_encoder(trace : Void*, command : Void*, index : UInt32) : Void*
-  fun resolve = tree_sample_times(trace : Void*, times : Float64*, count : UInt32) : Float64
+  fun resolve = tree_sample_times(trace : Void*, ticks : UInt64*, count : UInt32) : Float64
   fun release = tree_samples_delete(trace : Void*)
 end
 
@@ -34,11 +34,38 @@ class TreeTrace
 
   def resolve(gpu_ms)
     raise "Incomplete dispatch trace" unless @names.size == @passes
-    times = Array.new(@passes, 0.0)
-    ns = TreeCounter.resolve(@handle, times.to_unsafe, @passes.to_u32)
-    raise "Invalid Metal timestamps" unless ns.finite? && ns > 0 && times.all? { |ms| ms.finite? && ms > 0 }
-    raise "Stage counters disagree with command GPU time" unless 0.95 <= times.sum / gpu_ms <= 1.001
-    {ns_per_tick: ns, names: @names, ms: times}
+    ticks = Array.new(2 * @passes, 0_u64)
+    ns = TreeCounter.resolve(@handle, ticks.to_unsafe, @passes.to_u32)
+    raise "Invalid Metal timestamps" unless ns.finite? && ns > 0
+    # Only the per-frame clear is independent of the serial tree build.
+    # Count its overlap once, without forcing extra GPU synchronization.
+    previous = 0_u64
+    last_clear = 0_u64
+    overlap = 0_u64
+    times = @names.map_with_index do |name, i|
+      first, last = ticks[2*i], ticks[2*i + 1]
+      if name == "tc_symmetric_clear"
+        raise "Overlapping clears" if first < last_clear
+        last_clear = last
+        @names.each_with_index do |other, j|
+          next if j == i
+          lo, hi = Math.max(first, ticks[2*j]), Math.min(last, ticks[2*j + 1])
+          next if hi <= lo
+          raise "Overlapping dependent pass" if other.starts_with?("tc_symmetric")
+          overlap += hi - lo
+        end
+      else
+        raise "Overlapping sequential passes" if first < previous
+        previous = last
+      end
+      (last - first) * ns * 1e-6
+    end
+    overlap_ms = overlap * ns * 1e-6
+    covered_ms = times.sum - overlap_ms
+    unless 0.95 <= covered_ms / gpu_ms <= 1.001
+      raise "Stage counters disagree with command GPU time: #{covered_ms} of #{gpu_ms} ms (#{ns} ns/tick)"
+    end
+    {ns_per_tick: ns, names: @names, ms: times, ticks: ticks, overlap_ms: overlap_ms}
   end
 
   def close
@@ -80,6 +107,24 @@ STEPS  =      3
 PAIRS  =      6
 PASSES = (STEPS + 1) * (2 + 7 + 6 + 4 + 19)
 
+class ML::Physics::TreeCoulomb
+  # Untimed final frame only. A rank batch owns work for both endpoints;
+  # its directed count alone is not a fair denominator for hybrid screening.
+  def near_ownership(directed)
+    return unless @near_mode == :symmetric
+    tally = @buffers[:tallies].contents.as(UInt32*).to_slice(4*@n)
+    owners = directed.map_with_index do |count, batch|
+      ranks = (batch*TARGET_BATCH...Math.min(@n, (batch + 1)*TARGET_BATCH))
+      owned = ranks.sum(0_i64) { |i| tally[4*i].to_i64 }
+      incoming = ranks.sum(0_i64) { |i| tally[4*i + 1].to_i64 }
+      raise "Mismatched near endpoints" unless count == owned + incoming
+      owned
+    end
+    raise "Unbalanced pair ownership" unless 2*owners.sum == directed.sum
+    owners
+  end
+end
+
 def unpack(count)
   values = Array.new(count, 0_f32)
   STDIN.read_fully(values.to_unsafe.as(UInt8*).to_slice(count*4))
@@ -106,7 +151,8 @@ ensure
   trace.try(&.close)
 end
 
-raise "Usage: profile [--crosses [--index]]" unless ARGV.empty? || ARGV == ["--crosses"] || ARGV == ["--crosses", "--index"]
+symmetric = ARGV == ["--crosses", "--index", "--symmetric"]
+raise "Usage: profile [--crosses [--index [--symmetric]]]" unless ARGV.empty? || ARGV == ["--crosses"] || ARGV == ["--crosses", "--index"] || symmetric
 indexed = ARGV.includes?("--index")
 packed = !ARGV.empty?
 charges = unpack(SITES)
@@ -115,10 +161,10 @@ exceptions = packed ? read_direct_exclusions(SITES) : [] of ML::Physics::Harmoni
 raise "Unexpected trailing input" if STDIN.read_byte
 masses = Array.new(SITES, 12_f32)
 solver = ML::Physics::TreeCoulomb.new(charges, mutual: true, theta: 0.35, depth: 5, reuse_skin_nm: 0.005,
-  near_mode: packed ? :morton_fused : :baseline, group_targets: packed ? 2 : nil, exceptions: exceptions, index_exceptions: indexed)
+  near_mode: symmetric ? :symmetric : (packed ? :morton_fused : :baseline), group_targets: packed && !symmetric ? 2 : nil, exceptions: exceptions, index_exceptions: indexed)
 begin
   solver.profile_grouping(indexed && !exceptions.empty?) if packed
-  passes = PASSES + (STEPS + 1) * ((packed ? 1 : 0) + (indexed && !exceptions.empty? ? 1 : 0))
+  passes = PASSES + (STEPS + 1) * ((packed ? 1 : 0) + (indexed && !exceptions.empty? ? 1 : 0) + (symmetric ? 2 : 0))
   [false, true].each { |mode| measure(solver, x, v, masses, mode, passes) }
   PAIRS.times do |i|
     order = i.even? ? [false, true] : [true, false]
@@ -127,7 +173,10 @@ begin
     errors = compare_frames(sampled[0], plain[0])
     raise "Profile diverged from uninstrumented path: #{errors}" unless errors.all? { |e| e.values.all? { |d| d <= 1e-5 } }
     puts({pair: i, sampled_first: order.first, plain: plain[1], sampled: sampled[1], errors: errors}.to_json)
-    puts(solver.profile_work(sampled[0].last.replayed_cells).to_json) if i == PAIRS - 1
+    if i == PAIRS - 1
+      work = solver.profile_work(sampled[0].last.replayed_cells)
+      puts(work.merge(owned_pairs: solver.near_ownership(work[:direct_pairs])).to_json)
+    end
   end
 ensure
   solver.close

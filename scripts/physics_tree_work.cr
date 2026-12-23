@@ -17,10 +17,24 @@ class ML::Metal::ComputeGraph
     builds = @ops.count { |op| op.pipeline.name == "tc_exception_index" }
     raise "Unexpected exception-index build schedule" unless builds == (active && first ? 1 : 0)
     @ops.each do |op|
-      next unless op.pipeline.name.in?("tc_cell_fields", "tc_mutual_packed")
+      next unless op.pipeline.name.in?("tc_cell_fields", "tc_mutual_packed", "tc_symmetric")
       value = op.values.find { |v| v.index == 18 }.not_nil!
       raise "Unexpected crossing lookup" unless IO::ByteFormat::LittleEndian.decode(UInt32, value.data) == (active ? 1 : 0)
     end
+  end
+
+  def symmetric_launch(first, last, stripes)
+    names = @ops.map(&.pipeline.name)
+    raise "Unexpected symmetric clear" unless names.count("tc_symmetric_clear") == (first ? 1 : 0)
+    raise "Unexpected symmetric finish" unless names.count("tc_symmetric_finish") == (last ? 1 : 0)
+    raise "Unexpected symmetric batches" unless names.count("tc_symmetric") == 1
+    raise "Missing final reduction" if last && names.last != "tc_symmetric_finish"
+    op = @ops[last ? -2 : -1]
+    value = op.values.find { |v| v.index == 16 }.not_nil!
+    raise "Unexpected stripe count" unless op.pipeline.name == "tc_symmetric" &&
+                                           IO::ByteFormat::LittleEndian.decode(UInt32, value.data) == stripes
+    dispatch = op.dispatch.not_nil!
+    {threads: dispatch.tg_size[0], groups: dispatch.grid[0], scratch: op.tg_memory, strategy: 5_u32}
   end
 
   def packed_near_launch
@@ -37,12 +51,23 @@ end
 # No replay of forces. Read only populated TCNode/TCLocal entries, then
 # cross-check the raw word offsets against the solver's own site counters.
 class ML::Physics::TreeCoulomb
+  def profile_symmetry
+    t = @buffers[:tallies].contents.as(UInt32*)
+    {owned_pairs:    @n.times.sum(0_u64) { |i| t[4*i].to_u64 },
+     incoming_pairs: @n.times.sum(0_u64) { |i| t[4*i + 1].to_u64 }}
+  end
+
   def profile_grouping(index_active = false)
     lanes = pipeline("mutual_packed").thread_execution_width
     @graphs.map_with_index do |graph, i|
       graph.verify_crossing_lookup(index_active, i.zero?)
-      launch = graph.packed_near_launch
       count = Math.min(TARGET_BATCH, @n - i*TARGET_BATCH)
+      if @near_mode == :symmetric
+        launch = graph.symmetric_launch(i.zero?, i == @graphs.size - 1, STRIPES)
+        raise "Unexpected symmetric grid" unless launch[:groups] == count && launch[:threads] == lanes && launch[:scratch].zero?
+        next launch
+      end
+      launch = graph.packed_near_launch
       raise "Unexpected group grid" unless launch[:groups] == (count + @group_targets - 1)//@group_targets
       raise "Unexpected group size" unless launch[:threads] == @group_targets * lanes
       raise "Unexpected scratch" unless launch[:scratch] == 16 * launch[:threads]

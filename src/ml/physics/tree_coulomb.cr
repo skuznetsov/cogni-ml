@@ -11,8 +11,10 @@ module ML::Physics
       command_buffers : Int32, rebuilt : Bool = false, replayed_cells : Int64 = 0_i64,
       rewalked_cells : Int64 = 0_i64
 
-    private SOURCE = {{ read_file("#{__DIR__}/../metal/kernels/physics/tree_coulomb.metal") }}
-    private SCANS  = {{ read_file("#{__DIR__}/../metal/kernels/physics/spatial_index.metal") }}
+    private SOURCE    = {{ read_file("#{__DIR__}/../metal/kernels/physics/tree_coulomb.metal") }}
+    private SYMMETRIC = SOURCE + {{ read_file("#{__DIR__}/../metal/kernels/physics/tree_symmetric.metal") }}
+    private STRIPES   = 8
+    private SCANS     = {{ read_file("#{__DIR__}/../metal/kernels/physics/spatial_index.metal") }}
     # Bound each dispatch on display GPUs. A batch changes only the target
     # range; every source stays visible, including across command boundaries.
     private TARGET_BATCH   = 8192
@@ -44,8 +46,11 @@ module ML::Physics
         raise ArgumentError.new("exception index requires a positive mutual opening")
       end
       @index_exceptions = index_exceptions && !exceptions.empty?
-      unless @near_mode == :baseline || (@mutual && @theta > 0 && (@near_mode.in?(:morton, :threadgroup) || GROUPED_MODES.has_key?(@near_mode)))
+      unless @near_mode == :baseline || (@mutual && @theta > 0 && (@near_mode.in?(:morton, :threadgroup, :symmetric) || GROUPED_MODES.has_key?(@near_mode)))
         raise ArgumentError.new("unknown near mode or packed mode without a positive mutual opening")
+      end
+      if @near_mode == :symmetric && @n > Int32::MAX // (4*STRIPES)
+        raise ArgumentError.new("symmetric Coulomb scratch too large")
       end
       if group_targets && !(GROUPED_MODES.has_key?(@near_mode) && group_targets.in?(2, 4, 8, 16))
         raise ArgumentError.new("group_targets requires grouped Morton loads and 2, 4, 8 or 16 targets")
@@ -92,8 +97,10 @@ module ML::Physics
           reserve(:counts, 4*@n)
           0.step(to: @n - 1, by: TARGET_BATCH) do |base|
             graph = Metal::ComputeGraph.new
+            clear_symmetric(graph) if base.zero? && @near_mode == :symmetric
             build_tree(graph) if base == 0 && !@theta.zero?
             add_evaluation(graph, base, Math.min(TARGET_BATCH, @n - base))
+            finish_symmetric(graph) if base + TARGET_BATCH >= @n && @near_mode == :symmetric
             graph.compile!
             @graphs << graph
           end
@@ -192,7 +199,7 @@ module ML::Physics
       end
 
       private def pipeline(name)
-        Metal::PipelineCache.get_or_compile("tc_#{name}", SOURCE)
+        Metal::PipelineCache.get_or_compile("tc_#{name}", name.starts_with?("symmetric") ? SYMMETRIC : SOURCE)
       end
 
       private def spatial(name)
@@ -318,11 +325,37 @@ module ML::Physics
         end
       end
 
+      # Scratch is shared across all rank batches in a frame. Clear once,
+      # then publish forces only after the last cross-batch reaction.
+      private def clear_symmetric(graph)
+        scratch = reserve(:partial, 4*STRIPES*@n, StorageMode::Private)
+        tallies = reserve(:tallies, 4*@n)
+        graph.add_op(pipeline("symmetric_clear")) do |op|
+          op.buffer(scratch, 0, Access::Write).buffer(tallies, 1, Access::Write)
+          op.value(STRIPES.to_u32, 2)
+          op.dispatch_1d(@n)
+        end
+      end
+
+      private def finish_symmetric(graph)
+        b = @buffers
+        kernel = pipeline("symmetric_finish")
+        raise "unsupported symmetric reduction width" if kernel.thread_execution_width < STRIPES
+        graph.add_op(kernel) do |op|
+          op.buffer(b[:partial], 0).buffer(b[:tallies], 1).buffer(b[:sources], 2)
+          op.buffer(b[:ids], 3).buffer(b[:keys], 4).buffer(b[:nodes], 5).buffer(b[:fields], 6)
+          op.buffer(b[:out], 7, Access::Write).buffer(b[:counts], 8, Access::Write)
+          op.value(@depth.to_u32, 9).value(STRIPES.to_u32, 10)
+          op.dispatch_threadgroups({@n, 1, 1}, {kernel.thread_execution_width, 1, 1})
+        end
+      end
+
       private def add_evaluation(graph, base, count)
         b = @buffers
         packed = @near_mode != :baseline
         name = @theta.zero? ? "direct" : (@mutual ? "mutual" : "walk")
-        kernel = pipeline(packed ? "mutual_packed" : name)
+        symmetric = @near_mode == :symmetric
+        kernel = pipeline(symmetric ? "symmetric" : (packed ? "mutual_packed" : name))
         graph.add_op(kernel) do |op|
           if packed
             op.buffer(b[:sources], 0).value((base + count).to_u32, 1)
@@ -330,7 +363,11 @@ module ML::Physics
             op.buffer(b[:x], 0).buffer(b[:q], 1)
           end
           op.buffer(b[:offsets], 2).buffer(b[:exceptions], 3)
-          op.buffer(b[:out], 4, Access::Write).buffer(b[:counts], 5, Access::Write)
+          if symmetric
+            op.buffer(b[:partial], 4, Access::ReadWrite).buffer(b[:tallies], 5, Access::ReadWrite)
+          else
+            op.buffer(b[:out], 4, Access::Write).buffer(b[:counts], 5, Access::Write)
+          end
           if @theta.zero?
             op.value(@n.to_u32, 6).value(base.to_u32, 7)
             op.dispatch_threadgroups({count, 1, 1}, {kernel.thread_execution_width, 1, 1})
@@ -345,7 +382,10 @@ module ML::Physics
             end
             op.value((@theta*@theta).to_f32, 10)
             op.value(base.to_u32, 11)
-            if packed
+            if symmetric
+              op.value(STRIPES.to_u32, 16)
+              op.dispatch_threadgroups({count, 1, 1}, {kernel.thread_execution_width, 1, 1})
+            elsif packed
               targets = @near_mode == :morton ? 1 : @group_targets
               threads = targets * kernel.thread_execution_width
               raise "unsupported packed near group size" if threads > kernel.max_total_threads_per_threadgroup

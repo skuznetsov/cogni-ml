@@ -48,7 +48,7 @@ extern "C" void *tree_sample_encoder(TreeSamples *trace, void *command, uint32_t
 }
 
 // Calibrate over the entire command, never synchronize between dispatches.
-extern "C" double tree_sample_times(TreeSamples *trace, double *milliseconds, uint32_t count) {
+extern "C" double tree_sample_times(TreeSamples *trace, uint64_t *ticks, uint32_t count) {
     @autoreleasepool {
         if (!trace || count != trace->capacity) return 0;
         MTLTimestamp cpu, gpu;
@@ -62,8 +62,10 @@ extern "C" double tree_sample_times(TreeSamples *trace, double *milliseconds, ui
         for (uint32_t i = 0; i < count; ++i) {
             auto begin = stamps[2*i].timestamp, end = stamps[2*i+1].timestamp;
             if (!begin || end == MTLCounterErrorValue || end <= begin) return 0;
-            if (i && begin < stamps[2*i-1].timestamp) return 0;
-            milliseconds[i] = double(end - begin) * ns * 1e-6;
+            // Preserve intervals: zeroing symmetric scratch can overlap the
+            // independent motion check. The named-pass validator checks order.
+            ticks[2*i] = begin;
+            ticks[2*i+1] = end;
         }
         return ns;
     }

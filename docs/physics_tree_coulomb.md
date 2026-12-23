@@ -545,6 +545,73 @@ action/reaction. Research only: one device, synthetic Coulomb on one
 geometry, other GPU clients present. Larger exception fan-out can fall
 back to scans; longer reuse intervals amortize the original rebuild cost.
 
+## Single-evaluation near pairs
+
+Run tag: `7st6-tree-symmetric-61823f14-20261223T0141Z`. Compare opt-in
+`:symmetric` against indexed fused2 on the identical synthetic 7ST6
+four-frame window above, with and without the 160,968 exclusions. Keep
+the opening rule, reuse, exception products, far field and Coulomb law.
+Use two release processes per roster, 12 AB/BA pairs per process. Include
+initialization, shared updates and reduction in the resident GPU and wall
+times; profile dispatches separately on the bonded workload. Require
+equal directed work, one owner and one reaction per unordered near pair,
+and <=1e-5 matched relative deltas on every timed frame. Compare retained
+final states with direct and 32 Float64 rows; check net force and masked
+cross-group action/reaction. No default change or physical charge claim.
+
+The lower Morton rank owns the pair, including across the 8,192-target
+batch boundary. SIMD tiles reduce rows locally and deposit opposite column
+forces and the same pair energy via striped Float32 atomics. Keep the
+existing half-sum for energy. Clear once per frame and publish after all
+19 batches, with 8 float4 stripes and one uint4 tally per site (21,309,408
+extra bytes). The resident window still has one command and one host wait;
+this is not the standalone batch API. Atomic addition order is not fixed.
+
+Apple M2 Max, 147,982 sites. Use the release packing benchmark with
+`--symmetric`, then add `--bonded`. Uninstrumented medians in ms per
+window, including all synchronization; wall also includes host work.
+
+| Exclusions | Indexed2 GPU | Symmetric GPU | Indexed2 wall | Symmetric wall | Symmetric wins |
+|---|---:|---:|---:|---:|---:|
+| None | 106.34 | 166.91 | 109.38 | 170.56 | 0/24 |
+| 160,968 | 114.89 | 208.77 | 118.05 | 212.28 | 0/24 |
+
+All 192 matched frame comparisons passed; maximum relative force L2
+and energy deltas were 1.66e-7 and 2.94e-6. Each retained final frame
+counted 639,616,905 unordered near visits and as many reactions versus
+1,279,233,810 directed visits (including zero replacements). Worst retained
+errors below; direct vs 32 Float64 rows stayed within 1.27e-7 force L2.
+
+| Exclusions / mode | Force rel. L2 vs direct | Energy rel. vs direct | Net force ratio | Cross-group residual |
+|---|---:|---:|---:|---:|
+| None / indexed2 | 2.170e-4 | 6.497e-5 | 5.00e-10 | 8.45e-6 |
+| None / symmetric | 2.170e-4 | 6.746e-5 | 5.38e-10 | 9.23e-6 |
+| Bonded / indexed2 | 3.828e-4 | 2.586e-5 | 6.06e-10 | 3.29e-6 |
+| Bonded / symmetric | 3.828e-4 | 2.606e-5 | 5.97e-10 | 3.94e-6 |
+
+The masked first-hit probe tests aggregate action/reaction, not bitwise
+conservation. No consistent improvement in Newton balance. Profile with
+`--crosses --index --bonded` with and without `--symmetric`. In six
+sampled windows per mode the near kernels took 72.05 vs 163.48 ms.
+The clear took 0.191 ms (0.047 ms overlapping other work) and the
+reduction 1.959 ms. Coverage uses interval union, not the sum of concurrent
+stages. The near time includes atomic updates, counters, load imbalance
+and generic exception scans instead of fused2's short exclusion fast
+path. It does not isolate the cost of atomics.
+
+Exploratory hybrid screen: on separate profiles with and without bonds,
+divide indexed2 median batch time by directed visits. For each symmetric
+owner batch, price each pair at its own directed rate plus the **highest**
+directed rate of any same-or-later batch, ignoring clear, finalization
+and routing. Even this favorable linear estimate gave no winning batch
+(best symmetric/cost ratio 1.37 bonded, 1.12 without exclusions, 19 batches
+each). This does not time a hybrid or rule out individual dense tiles.
+A mixed scheme must choose one policy for both endpoints of a cell pair.
+Research only: single geometry/device with other GPU clients present.
+The run directory contains `results.tsv`, `report.json`, `profiles.json`
+and `verify.py`; rerun the checker from the repository root with the
+run directory argument. Recheck after layout, kernel or device changes.
+
 ## Earlier directed benchmark on Apple M2 Max
 
 Seven focused tests passed on Metal. Across two frames of 210 mixed sites,
