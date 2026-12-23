@@ -319,7 +319,7 @@ claiming a gain. Recheck on other geometries and hardware.
 ### Morton near-field comparison on Apple M2 Max
 
 Use `mutual: true, near_mode: :morton_grouped` to opt in. The default
-`:baseline` keeps the original gathers. All three packed modes refresh
+`:baseline` keeps the original gathers. The packed modes refresh
 a private 16-byte (position, charge) record per site in Morton rank order
 **every frame**, including list hits. Results and exception lookups use
 original site IDs. The opening rule, moments, near spans, per-lane order,
@@ -364,6 +364,52 @@ differed from direct by 0.807% relative L2. Masked sums have their own
 roundoff; this checks aggregate balance, not exact pairwise equality.
 Research only: no default change or extrapolation to a full force field.
 Run tag: `7st6-tree-packing-5e1f444b-20261223T0043Z`.
+
+### Target width and batched near spans on Apple M2 Max
+
+For positive-opening mutual trees, `:morton_grouped` and `:morton_short`
+accept `group_targets: 2`, `4` (implicit), `8` or `16`. Each target
+uses one SIMD group. The short-list path loads up to 32 cached range
+descriptors together, then broadcasts them in order; it skips the
+exception search only for targets with no exceptions. It handles long
+spans too. Overflow or target-specific exceptions retain the original
+path. No change to the pair law, opening, lane accumulation order or
+runtime default. The experiment measures both optimizations together.
+
+Same 7ST6 synthetic setup, no exceptions, depth 5, theta 0.35, skin
+0.005 nm. Each of two release processes warmed all eight variants once,
+then ran two balanced eight-order Williams squares (32 samples per
+variant overall). Pre-run GPU utilization was 0–2%, not exclusive.
+Whole-window medians in ms include packing, one build and three hits.
+Speed is the median paired GPU ratio within each width.
+
+| Targets | Grouped GPU | Short GPU | Grouped wall | Short wall | Speed |
+|---:|---:|---:|---:|---:|---:|
+| 2 | 136.33 | 106.59 | 139.54 | 109.98 | 1.279x |
+| 4 | 136.09 | 107.03 | 139.46 | 110.56 | 1.271x |
+| 8 | 136.38 | 107.70 | 139.62 | 111.38 | 1.266x |
+| 16 | 139.07 | 109.94 | 142.57 | 113.33 | 1.265x |
+
+The short path won all 128 matched pairs. Two targets beat four in
+32/32 short-path comparisons but saved only 0.44 ms by medians.
+Launches were checked for every batch (64–512 threads, 1–8 KiB scratch).
+The report's `launches` records actual first-batch settings;
+`matched_final_work.group_targets` is the fixed four-target tile estimate
+from the previous experiment. Of 874,169 cached ranges, 57.07% had at
+most 32 sources (10.04% of source slots including self). The 13,659,546
+target-range visits fit in 500,676 descriptor batches, not a measurement
+of memory traffic. Final work and coverage matched, with zero overflow.
+
+Across all timed windows vs grouped four, maximum relative differences
+were 1.58e-7 or less for forces and 2.46e-6 or less for energy. Using
+the same last-window checks as above, worst final errors across modes
+vs direct were 2.171e-4 (relative force L2) and 6.65e-5 (relative energy).
+Peak normalized net force was 5.71e-10 or less. At two targets the short
+path's two cross-group residuals were 4.55e-6 and 4.63e-6, vs 5.07e-6
+and 3.15e-6 for grouped four. Cross-force vector error remained about
+0.807% vs direct; small net force does not imply exact pairwise symmetry.
+Research only: performance with many exceptions or other geometries
+is unmeasured. Run tag: `7st6-tree-span-sweep-50695d57-20261223T0053Z`.
 
 ## Earlier directed benchmark on Apple M2 Max
 
@@ -440,6 +486,9 @@ crystal spec spec/physics_tree_packing_spec.cr --link-flags="$flags"
 crystal build scripts/bench_physics_tree_packing.cr --release --no-debug --link-flags="$flags" -o "$TMPDIR/tree"
 python3 -B scripts/bench_physics_tree_packing.py "$1" --binary "$TMPDIR/tree"
 ```
+
+For the eight-way target-width comparison, append `--sweep` to the
+Python packing command. Its `reference_mode` is `grouped4`.
 
 For the stage profile replace the last two resident benchmark lines with:
 

@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Compare mutual near-field packing modes on pinned 7ST6 (synthetic dynamics)."""
+"""Compare mutual near-field packing modes on pinned 7ST6 (synthetic dynamics).
+
+In sweep reports, baseline means grouped4 for all vs_baseline fields and ratios.
+"""
 
 import argparse
 import itertools
@@ -18,9 +21,13 @@ from bench_physics_tree_dynamics import (
 
 MODES = ("baseline", "morton", "morton_grouped", "threadgroup")
 ORDERS = tuple(itertools.permutations(MODES))
+SWEEP_MODES = ("grouped2", "grouped4", "grouped8", "grouped16", "short2", "short4", "short8", "short16")
+WILLIAMS = (0, 1, 7, 2, 6, 3, 5, 4)
+SWEEP_ORDERS = tuple(tuple(SWEEP_MODES[(i + rotation) % 8] for i in WILLIAMS) for rotation in range(16))
 
 
-def read_report(output, xyz, velocity, charges):
+def read_report(output, xyz, velocity, charges, sweep=False):
+    modes, orders, reference = (SWEEP_MODES, SWEEP_ORDERS, "grouped4") if sweep else (MODES, ORDERS, "baseline")
     offset = 0
 
     def line():
@@ -40,10 +47,10 @@ def read_report(output, xyz, velocity, charges):
         return value
 
     if line() != {"steps": STEPS, "dt_ps": DT_PS, "mass_da": MASS_DA, "skin_nm": SKIN_NM,
-                  "theta": 0.35, "depth": 5, "orders": len(ORDERS)}:
+                  "theta": 0.35, "depth": 5, "orders": len(orders), "reference_mode": reference}:
         raise ValueError("Crystal/Python packing settings disagree")
-    samples = {mode: [] for mode in MODES}
-    for window, order in enumerate(ORDERS):
+    samples = {mode: [] for mode in modes}
+    for window, order in enumerate(orders):
         for mode in order:
             row = line()
             if (row["window"], row["mode"]) != (window, mode):
@@ -61,23 +68,33 @@ def read_report(output, xyz, velocity, charges):
     if set(maxima) != {"x", "v", "force", "energy"} or not all(0 <= v <= 1e-5 for v in maxima.values()):
         raise ValueError("Invalid all-window relative errors")
     coverage = {}
+    launches = {}
     represented = ATOM_COUNT * (ATOM_COUNT - 1)
-    for mode in MODES:
+    for mode in modes:
         row = line()
         work = row["work"]
         hits = STEPS * sum(level["occupied"] for level in work["levels"])
         if (row["coverage"] != mode or work["represented"] != represented
                 or not 0 < sum(work["direct_pairs"]) < represented or work["weighted_cells"] <= 0
                 or not 0 < work["eligible_source_slots"] <= work["source_slots"]
-                or any(s["replayed_cells"] != hits for s in samples[mode])
-                or (mode != "baseline" and work != coverage["baseline"])):
+                or any(s["replayed_cells"] != hits for s in samples[mode])):
             raise ValueError(f"Resident work mismatch: {row}")
+        if sweep:
+            width = int(mode.removeprefix("grouped").removeprefix("short"))
+            threads = width * work["lanes"]
+            expected = {"threads": threads, "groups": 8192 // width, "scratch": 16 * threads,
+                        "strategy": 2 if mode.startswith("short") else 0}
+            if row["launch"] != expected:
+                raise ValueError(f"Unexpected packed dispatch: {row['launch']}")
+            launches[mode] = row["launch"]
         coverage[mode] = work
+    if any(work != coverage[reference] for work in coverage.values()):
+        raise ValueError("Resident work differs from reference")
 
     frames = []
     for i in range(STEPS + 1):
         states = {}
-        for mode in MODES:
+        for mode in modes:
             row = line()
             if ((row["frame"], row["mode"]) != (i, mode) or not np.isfinite(row["energy"])
                     or (i < STEPS and row["direct_energy"] is not None)
@@ -88,7 +105,7 @@ def read_report(output, xyz, velocity, charges):
                 raise ValueError(f"{mode} changed initial state")
             direct = floats() if i == STEPS else None
             states[mode] = (pos, vel, force, row["energy"], direct, row["direct_energy"])
-        bp, bv, bf, be, _, _ = states["baseline"]
+        bp, bv, bf, be, _, _ = states[reference]
         report = {"frame": i, "modes": {}}
         for mode, (pos, vel, force, energy, direct, direct_energy) in states.items():
             item = {"vs_baseline": {"position_rms_nm": rms_difference(pos, bp),
@@ -97,11 +114,11 @@ def read_report(output, xyz, velocity, charges):
                     "force_balance": force_balance(force), "momentum_drift": momentum_drift(vel, velocity)}
             if i == STEPS:
                 targets = np.linspace(0, ATOM_COUNT - 1, 32, dtype=np.int64)
-                reference = oracle_rows(pos, charges, targets)
+                oracle = oracle_rows(pos, charges, targets)
                 item["vs_direct"] = {"force": errors(force, direct), "energy": energy_error(energy, direct_energy),
                                      "direct_force_balance": force_balance(direct),
-                                     "tree_vs_float64_32": errors(force[targets], reference),
-                                     "direct_vs_float64_32": errors(direct[targets], reference)}
+                                     "tree_vs_float64_32": errors(force[targets], oracle),
+                                     "direct_vs_float64_32": errors(direct[targets], oracle)}
             report["modes"][mode] = item
         frames.append(report)
 
@@ -111,7 +128,7 @@ def read_report(output, xyz, velocity, charges):
     if offset != len(output) or probe["probe_frame"] != 1 or probe["split_x_nm"] != split or not 0 < left < ATOM_COUNT:
         raise ValueError("Invalid partition probe or trailing output")
     cross = {}
-    for mode in MODES:
+    for mode in modes:
         actual = np.asarray(probe["cross"][mode], dtype=np.float64)
         direct = np.asarray(probe["direct_cross"][mode], dtype=np.float64)
         if any(a.shape != (2, 3) or not np.isfinite(a).all() or np.any(np.linalg.norm(a, axis=1) == 0)
@@ -121,11 +138,11 @@ def read_report(output, xyz, velocity, charges):
                        "direct_balance": force_balance(direct), "vs_direct": errors(actual, direct),
                        "group_relative_l2": [errors(a, b)["relative_l2"] for a, b in zip(actual, direct)]}
     timing = {mode: {key: distribution([s[key] for s in samples[mode]]) for key in ("wall_ms", "gpu_ms")}
-              for mode in MODES}
-    paired = {mode: {key: [b[key] / s[key] for b, s in zip(samples["baseline"], samples[mode])]
-                     for key in ("wall_ms", "gpu_ms")} for mode in MODES[1:]}
-    return {"timing_ms": timing, "samples": samples, "baseline_over_mode_ratios": paired,
-            "matched_final_work": coverage["baseline"], "frames": frames, "max_relative_vs_baseline": maxima,
+              for mode in modes}
+    paired = {mode: {key: [b[key] / s[key] for b, s in zip(samples[reference], samples[mode])]
+                     for key in ("wall_ms", "gpu_ms")} for mode in modes if mode != reference}
+    return {"launches": launches, "timing_ms": timing, "samples": samples, "baseline_over_mode_ratios": paired,
+            "matched_final_work": coverage[reference], "frames": frames, "max_relative_vs_baseline": maxima,
             "partition": {"frame": 1, "split_x_nm": split, "sites": [left, ATOM_COUNT - left], "cross": cross}}
 
 
@@ -133,7 +150,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cif_gz", help="Pinned deposited 7ST6.cif.gz")
     parser.add_argument("--binary", help="Compiled Crystal benchmark; omit for input checks")
+    parser.add_argument("--sweep", action="store_true", help="Sweep grouped/short target sizes; grouped4 is the reference")
     args = parser.parse_args()
+    orders, reference = (SWEEP_ORDERS, "grouped4") if args.sweep else (ORDERS, "baseline")
     xyz = (load_coordinates(args.cif_gz) * np.float32(0.1)).astype("<f4")
     if not np.isfinite(xyz).all() or len(np.unique(xyz, axis=0)) != ATOM_COUNT:
         raise ValueError("Nonfinite or coincident Float32 sites")
@@ -142,12 +161,13 @@ def main():
     velocity = rng.uniform(-0.3, 0.3, size=xyz.shape).astype("<f4")
     report = {"sha256": SHA256, "sites": ATOM_COUNT, "steps": STEPS, "dt_ps": DT_PS, "mass_da": MASS_DA,
               "charge_seed": 20261205, "velocity_seed": VELOCITY_SEED, "velocity_nm_ps": [-0.3, 0.3],
-              "skin_nm": SKIN_NM, "theta": 0.35, "depth": 5, "orders": ORDERS,
+              "skin_nm": SKIN_NM, "theta": 0.35, "depth": 5, "orders": orders, "reference_mode": reference,
               "potential": "unchanged nonperiodic Coulomb", "timing": "resident end-to-end incl packing; GPU elapsed"}
     if args.binary:
-        proc = subprocess.run([args.binary], input=charges.tobytes() + xyz.tobytes() + velocity.tobytes(),
+        command = [args.binary] + (["--sweep"] if args.sweep else [])
+        proc = subprocess.run(command, input=charges.tobytes() + xyz.tobytes() + velocity.tobytes(),
                               stdout=subprocess.PIPE, check=True)
-        report.update(read_report(proc.stdout, xyz, velocity, charges))
+        report.update(read_report(proc.stdout, xyz, velocity, charges, args.sweep))
     print(json.dumps(report, separators=(",", ":"), allow_nan=False))
 
 

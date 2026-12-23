@@ -34,12 +34,16 @@ module ML::Physics
 
     def initialize(charges : Array(Float32), *, @theta : Float64 = 0.35, @depth : Int32 = 5,
                    @mutual : Bool = false, @reuse_skin_nm : Float64 = 0.0,
-                   @near_mode : Symbol = :baseline,
+                   @near_mode : Symbol = :baseline, group_targets : Int32? = nil,
                    exceptions : Array(HarmonicWindow::PairException) = [] of HarmonicWindow::PairException)
       @n = charges.size
-      unless @near_mode == :baseline || (@mutual && @theta > 0 && @near_mode.in?(:morton, :morton_grouped, :threadgroup))
+      unless @near_mode == :baseline || (@mutual && @theta > 0 && @near_mode.in?(:morton, :morton_grouped, :morton_short, :threadgroup))
         raise ArgumentError.new("unknown near mode or packed mode without a positive mutual opening")
       end
+      if group_targets && !(@near_mode.in?(:morton_grouped, :morton_short) && group_targets.in?(2, 4, 8, 16))
+        raise ArgumentError.new("group_targets requires grouped Morton loads and 2, 4, 8 or 16 targets")
+      end
+      @group_targets = group_targets || SHARED_TARGETS
       unless @reuse_skin_nm.zero? || (@mutual && @theta > 0 && 1e-15 <= @reuse_skin_nm <= 1e6)
         raise ArgumentError.new("reuse requires a positive mutual opening and finite displacement skin in nm")
       end
@@ -319,12 +323,13 @@ module ML::Physics
             op.value((@theta*@theta).to_f32, 10)
             op.value(base.to_u32, 11)
             if packed
-              targets = @near_mode == :morton ? 1 : SHARED_TARGETS
+              targets = @near_mode == :morton ? 1 : @group_targets
               threads = targets * kernel.thread_execution_width
               raise "unsupported packed near group size" if threads > kernel.max_total_threads_per_threadgroup
-              # Match launch geometry and scratch reservation in the grouped
-              # control; toggle only cooperative tile loading and barriers.
-              op.value(@near_mode == :threadgroup ? 1_u32 : 0_u32, 16)
+              # Use identical launch geometry and scratch at each width.
+              # 0 = packed reads, 1 = shared source tiles, 2 = SIMD span batches.
+              strategy = @near_mode == :threadgroup ? 1_u32 : (@near_mode == :morton_short ? 2_u32 : 0_u32)
+              op.value(strategy, 16)
               op.threadgroup_memory(targets > 1 ? 16 * threads : 16)
               op.dispatch_threadgroups({(count + targets - 1) // targets, 1, 1}, {threads, 1, 1})
             elsif @mutual

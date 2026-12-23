@@ -6,7 +6,38 @@ require "../src/ml/physics/tree_coulomb"
 
 private alias PackingTree = ML::Physics::TreeCoulomb
 private alias PackingPair = ML::Physics::HarmonicWindow::PairException
-private PACKED_TREE_MODES = [:morton, :morton_grouped, :threadgroup]
+private PACKED_TREE_MODES  = [:morton, :morton_grouped, :threadgroup]
+private GROUPED_TREE_MODES = [:morton_grouped, :morton_short]
+private GROUP_TARGETS      = [2, 4, 8, 16]
+
+private def each_packing_solver(q, *, reuse_skin_nm = 0.0, exceptions = [] of PackingPair, &)
+  PACKED_TREE_MODES.each do |mode|
+    solver = PackingTree.new(q, mutual: true, near_mode: mode, reuse_skin_nm: reuse_skin_nm, exceptions: exceptions)
+    begin
+      yield solver
+    ensure
+      solver.close
+    end
+  end
+  GROUPED_TREE_MODES.each do |mode|
+    GROUP_TARGETS.each do |width|
+      solver = PackingTree.new(q, mutual: true, near_mode: mode, group_targets: width,
+        reuse_skin_nm: reuse_skin_nm, exceptions: exceptions)
+      begin
+        yield solver
+      ensure
+        solver.close
+      end
+    end
+  end
+  solver = PackingTree.new(q, mutual: true, near_mode: :morton_short,
+    reuse_skin_nm: reuse_skin_nm, exceptions: exceptions)
+  begin
+    yield solver
+  ensure
+    solver.close
+  end
+end
 
 # Original IDs deliberately alternate between spatially coherent clusters.
 # The odd total exercises a partial four-target group and a partial tile.
@@ -55,11 +86,25 @@ end
 describe ML::Physics::TreeCoulomb do
   it "rejects packed near modes outside the mutual positive-opening contract" do
     q = [0.5_f32, -0.5_f32]
-    PACKED_TREE_MODES.each do |mode|
+    (PACKED_TREE_MODES + [:morton_short]).each do |mode|
       expect_raises(ArgumentError) { PackingTree.new(q, near_mode: mode) }
       expect_raises(ArgumentError) { PackingTree.new(q, mutual: true, theta: 0.0, near_mode: mode) }
     end
     expect_raises(ArgumentError) { PackingTree.new(q, mutual: true, near_mode: :invalid) }
+  end
+
+  it "rejects invalid or irrelevant explicit target widths before device setup" do
+    q = [0.5_f32, -0.5_f32]
+    GROUPED_TREE_MODES.each do |mode|
+      [0, 1, 3, 32].each do |width|
+        expect_raises(ArgumentError) do
+          PackingTree.new(q, mutual: true, near_mode: mode, group_targets: width)
+        end
+      end
+    end
+    [:baseline, :morton, :threadgroup].each do |mode|
+      expect_raises(ArgumentError) { PackingTree.new(q, mutual: true, near_mode: mode, group_targets: 4) }
+    end
   end
 
   {% unless flag?(:cpu_only) %}
@@ -67,20 +112,11 @@ describe ML::Physics::TreeCoulomb do
       pending!("no Metal device") unless ML::Metal::Device.init!
       x, q, _ = packing_fixture
       x[3*17, 3] = x[0, 3]
-      PACKED_TREE_MODES.each do |mode|
-        plain = PackingTree.new(q, mutual: true, near_mode: mode)
-        begin
-          expect_raises(ML::Physics::HarmonicWindow::SingularPair) { plain.evaluate(x) }
-        ensure
-          plain.close
-        end
-        excluded = PackingTree.new(q, mutual: true, near_mode: mode,
-          exceptions: [PackingPair.new(17, 0, 0.0, 0.0, 0.0)])
-        begin
-          excluded.evaluate(x).energy.finite?.should be_true
-        ensure
-          excluded.close
-        end
+      each_packing_solver(q) do |plain|
+        expect_raises(ML::Physics::HarmonicWindow::SingularPair) { plain.evaluate(x) }
+      end
+      each_packing_solver(q, exceptions: [PackingPair.new(17, 0, 0.0, 0.0, 0.0)]) do |excluded|
+        excluded.evaluate(x).energy.finite?.should be_true
       end
     end
 
@@ -99,38 +135,33 @@ describe ML::Physics::TreeCoulomb do
         expected[0].accepted_cells.should be > 0
         expected[0].direct_interactions.should be > 0
         expected[1].replayed_cells.should be > 0
-        PACKED_TREE_MODES.each do |mode|
-          solver = PackingTree.new(q, mutual: true, near_mode: mode, reuse_skin_nm: 0.005, exceptions: pairs)
-          begin
-            [x, moved, rebuilt].each_with_index do |positions, i|
-              packing_results_close(solver.evaluate(positions), expected[i])
-            end
-            packing_results_close(solver.evaluate(rebuilt, force_rebuild: true), baseline.evaluate(rebuilt, force_rebuild: true))
-          ensure
-            solver.close
+        each_packing_solver(q, reuse_skin_nm: 0.005, exceptions: pairs) do |solver|
+          [x, moved, rebuilt].each_with_index do |positions, i|
+            packing_results_close(solver.evaluate(positions), expected[i])
           end
+          packing_results_close(solver.evaluate(rebuilt, force_rebuild: true), baseline.evaluate(rebuilt, force_rebuild: true))
         end
       ensure
         baseline.close
       end
     end
 
-    it "keeps resident frames consistent with standalone packed evaluation" do
+    it "keeps resident frames consistent with baseline evaluation" do
       pending!("no Metal device") unless ML::Metal::Device.init!
       x, q, pairs = packing_fixture
       v = Array.new(x.size) { |k| ((k % 7) - 3) * 0.01_f32 }
-      PACKED_TREE_MODES.each do |mode|
-        solver = PackingTree.new(q, mutual: true, near_mode: mode, reuse_skin_nm: 0.005, exceptions: pairs)
-        begin
+      baseline = PackingTree.new(q, mutual: true, reuse_skin_nm: 0.005, exceptions: pairs)
+      begin
+        each_packing_solver(q, reuse_skin_nm: 0.005, exceptions: pairs) do |solver|
           window = solver.run_resident(x, v, Array.new(q.size, 12_f32), 2, 0.0001)
           window.frames.each do |frame|
-            result = solver.evaluate(frame.positions, force_rebuild: true)
+            result = baseline.evaluate(frame.positions, force_rebuild: true)
             packing_forces_close(frame.forces, result.forces)
             frame.energy.should be_close(result.energy, Math.max(1e-4, result.energy.abs * 5e-6))
           end
-        ensure
-          solver.close
         end
+      ensure
+        baseline.close
       end
     end
 
@@ -148,14 +179,9 @@ describe ML::Physics::TreeCoulomb do
         first = baseline.evaluate(x)
         hit = baseline.evaluate(x)
         first.accepted_cells.should be > 0
-        PACKED_TREE_MODES.each do |mode|
-          solver = PackingTree.new(q, mutual: true, near_mode: mode, exceptions: pairs, reuse_skin_nm: 0.005)
-          begin
-            packing_results_close(solver.evaluate(x), first)
-            packing_results_close(solver.evaluate(x), hit)
-          ensure
-            solver.close
-          end
+        each_packing_solver(q, exceptions: pairs, reuse_skin_nm: 0.005) do |solver|
+          packing_results_close(solver.evaluate(x), first)
+          packing_results_close(solver.evaluate(x), hit)
         end
       ensure
         baseline.close

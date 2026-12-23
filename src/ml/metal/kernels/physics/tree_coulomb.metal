@@ -558,7 +558,7 @@ kernel void tc_mutual_packed(device const float4 *sources [[buffer(0)]],
                              device const TCLocal *fields [[buffer(13)]],
                              device const uint2 *ranges [[buffer(14)]],
                              constant uint &capacity [[buffer(15)]],
-                             constant uint &stage_tiles [[buffer(16)]],
+                             constant uint &strategy [[buffer(16)]],
                              threadgroup float4 *tile [[threadgroup(0)]],
                              uint group [[threadgroup_position_in_grid]],
                              uint threads [[threads_per_threadgroup]],
@@ -570,7 +570,7 @@ kernel void tc_mutual_packed(device const float4 *sources [[buffer(0)]],
     // Decide sharing from the FIRST rank only. No partial or mixed group,
     // nor any overflow walk, can reach a threadgroup barrier.
     uint first_leaf = tc_first(depth)+keys[ids[first]];
-    bool share = stage_tiles && targets > 1 && first+targets <= end_rank &&
+    bool share = strategy == 1 && targets > 1 && first+targets <= end_rank &&
                  first+targets <= nodes[first_leaf].hi && fields[first_leaf].near_count <= capacity;
     if (rank >= end_rank) return;
     uint i = ids[rank], key = keys[i], leaf = tc_first(depth)+key;
@@ -578,6 +578,28 @@ kernel void tc_mutual_packed(device const float4 *sources [[buffer(0)]],
     float4 target = sources[rank], sum = 0, correction = 0;
     uint pairs = 0, error = 0;
     uint count = fields[leaf].near_count, start = min(key,nodes[leaf].lo)*capacity;
+    // Fetch a block of span descriptors coalesced, one per lane. Broadcast
+    // each span in the original order, without a separate device load per
+    // short run. No cross-SIMD barriers: all lanes of one target agree on
+    // count, strategy and exception range. Keep the original overflow walk.
+    if (strategy == 2 && count <= capacity && lo == hi) {
+        for (uint p = 0; p < count; p += lanes) {
+            uint valid = min(lanes,count-p);
+            uint2 owned = lane < valid ? ranges[start+p+lane] : uint2(0);
+            for (uint r = 0; r < valid; ++r) {
+                uint2 span = simd_broadcast(owned,ushort(r));
+                for (uint k = span.x+lane; k < span.y; k += lanes) {
+                    if (rank == k) continue;
+                    float4 s = sources[k];
+                    tc_add(sum,correction,tc_pair(target.xyz-s.xyz,target.w*s.w,
+                                                  0,0,0,exceptions,error));
+                    ++pairs;
+                }
+            }
+        }
+        tc_finish_mutual(sum,pairs,error,lane,i,leaf,target.xyz,target.w,nodes,fields,out,counts);
+        return;
+    }
     TCWalk walk = {1,1};
     for (uint p = 0; ; ++p) {
         uint2 span;

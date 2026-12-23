@@ -2,12 +2,14 @@ require "json"
 require "./physics_tree_work"
 
 # Packed input/output follows bench_physics_tree_dynamics.cr.
-ATOM_COUNT = 147982
-STEPS      =      3
-DT         = 0.0001
-SKIN       =  0.005
-MASS       = 12_f32
-MODES      = [:baseline, :morton, :morton_grouped, :threadgroup]
+ATOM_COUNT    = 147982
+STEPS         =      3
+DT            = 0.0001
+SKIN          =  0.005
+MASS          = 12_f32
+DEFAULT_MODES = [:baseline, :morton, :morton_grouped, :threadgroup]
+SWEEP_MODES   = [:grouped2, :grouped4, :grouped8, :grouped16, :short2, :short4, :short8, :short16]
+WILLIAMS      = [0, 1, 7, 2, 6, 3, 5, 4]
 
 {% unless flag?(:aarch64) && flag?(:darwin) %}
   {% raise "This benchmark requires little-endian Apple Silicon Metal" %}
@@ -40,13 +42,21 @@ def timed(solver, x, v, masses)
          replayed_cells: frames.sum(&.replayed_cells), rewalked_cells: frames.sum(&.rewalked_cells)}}
 end
 
+def solver_for(charges, mode, sweep, direct = false)
+  near_mode = sweep ? (mode.to_s.starts_with?("grouped") ? :morton_grouped : :morton_short) : mode
+  group = sweep ? {:grouped2 => 2, :grouped4 => 4, :grouped8 => 8, :grouped16 => 16,
+                   :short2 => 2, :short4 => 4, :short8 => 8, :short16 => 16}[mode] : nil
+  Solver.new(charges, theta: direct ? 0.0 : 0.35, mutual: !direct,
+    reuse_skin_nm: direct ? 0.0 : SKIN, near_mode: direct ? :baseline : near_mode,
+    group_targets: direct ? nil : group)
+end
+
 # Subtract masked within-group forces from the full force on each group.
 # The seed and probe match the resident cache corridor used at frame one.
-def cross_forces(charges, first, hit, forces, split, mode, direct = false)
+def cross_forces(charges, first, hit, forces, split, mode, sweep, direct = false)
   [true, false].map do |left|
     subset = Array.new(charges.size) { |i| (first[3*i].to_f64 < split) == left ? charges[i] : 0_f32 }
-    solver = Solver.new(subset, theta: direct ? 0.0 : 0.35, mutual: !direct,
-      reuse_skin_nm: direct ? 0.0 : SKIN, near_mode: mode)
+    solver = solver_for(subset, mode, sweep, direct)
     begin
       unless direct
         seed = solver.evaluate(first, force_rebuild: true)
@@ -66,6 +76,16 @@ def cross_forces(charges, first, hit, forces, split, mode, direct = false)
   end
 end
 
+raise "Usage: benchmark [--sweep]" unless ARGV.empty? || ARGV == ["--sweep"]
+sweep = ARGV == ["--sweep"]
+modes = sweep ? SWEEP_MODES : DEFAULT_MODES
+reference = sweep ? :grouped4 : :baseline
+orders = if sweep
+           # Modular label shifts form a Williams square; repeat for 16 windows.
+           Array.new(16) { |rotation| WILLIAMS.map { |i| modes[(i + rotation) % 8] } }
+         else
+           modes.permutations
+         end
 charges = read_floats(ATOM_COUNT)
 x = read_floats(3 * ATOM_COUNT)
 v = read_floats(3 * ATOM_COUNT)
@@ -74,12 +94,11 @@ masses = Array.new(ATOM_COUNT, MASS)
 solvers = {} of Symbol => Solver
 direct = nil.as(Solver?)
 begin
-  MODES.each { |mode| solvers[mode] = Solver.new(charges, mutual: true, reuse_skin_nm: SKIN, near_mode: mode) }
+  modes.each { |mode| solvers[mode] = solver_for(charges, mode, sweep) }
   direct = Solver.new(charges, theta: 0.0)
-  orders = MODES.permutations
   puts({steps: STEPS, dt_ps: DT, mass_da: MASS, skin_nm: SKIN, theta: 0.35, depth: 5,
-        orders: orders.size}.to_json)
-  MODES.each { |mode| timed(solvers[mode], x, v, masses) }
+        orders: orders.size, reference_mode: reference}.to_json)
+  modes.each { |mode| timed(solvers[mode], x, v, masses) }
   last = {} of Symbol => Solver::Window
   maxima = {} of Symbol => Float64
   orders.each_with_index do |order, window|
@@ -89,9 +108,9 @@ begin
       puts({window: window, mode: mode, sample: sample}.to_json)
       STDOUT.flush
     end
-    # Compare every frame after the four timers stop, not only the last set.
-    MODES.skip(1).each do |mode|
-      compare_frames(last[mode].frames, last[:baseline].frames).each do |errors|
+    # Compare every frame only after all timers stop.
+    modes.reject { |mode| mode == reference }.each do |mode|
+      compare_frames(last[mode].frames, last[reference].frames).each do |errors|
         errors.each do |key, value|
           raise "Diverging #{mode} #{key}: #{value}" unless 0 <= value <= 1e-5
           maxima[key] = Math.max(maxima.fetch(key, 0.0), value)
@@ -103,22 +122,23 @@ begin
 
   # Inspect the last real resident lists, outside the timed windows. The
   # resident kernel also checks each site's coverage at every step.
-  MODES.each do |mode|
+  modes.each do |mode|
     work = solvers[mode].profile_work(last[mode].frames.last.replayed_cells)
-    puts({coverage: mode, work: work}.to_json)
+    launch = sweep ? solvers[mode].profile_grouping : nil
+    puts({coverage: mode, work: work, launch: launch}.to_json)
   end
 
   final_refs = {} of Symbol => Solver::Result
-  MODES.each_with_index do |mode, index|
+  modes.each_with_index do |mode, index|
     pos = last[mode].frames.last.positions
-    same = MODES[0...index].find { |other| last[other].frames.last.positions == pos }
+    same = modes[0...index].find { |other| last[other].frames.last.positions == pos }
     result = same ? final_refs[same] : direct.not_nil!.evaluate(pos)
     raise "Incomplete direct traversal" unless result.accepted_cells == 0 &&
                                                result.direct_interactions == ATOM_COUNT.to_i64 * (ATOM_COUNT - 1)
     final_refs[mode] = result
   end
   (STEPS + 1).times do |i|
-    MODES.each do |mode|
+    modes.each do |mode|
       frame = last[mode].frames[i]
       puts({frame: i, mode: mode, energy: frame.energy,
             direct_energy: i == STEPS ? final_refs[mode].energy : nil}.to_json)
@@ -134,13 +154,13 @@ begin
   split = (lo + hi) / 2
   cross = {} of Symbol => Array(Array(Float64))
   exact = {} of Symbol => Array(Array(Float64))
-  MODES.each_with_index do |mode, index|
+  modes.each_with_index do |mode, index|
     frame = last[mode].frames[1]
-    cross[mode] = cross_forces(charges, x, frame.positions, frame.forces, split, mode)
-    same = MODES[0...index].find { |other| last[other].frames[1].positions == frame.positions &&
+    cross[mode] = cross_forces(charges, x, frame.positions, frame.forces, split, mode, sweep)
+    same = modes[0...index].find { |other| last[other].frames[1].positions == frame.positions &&
       last[other].frames[1].forces == frame.forces }
     exact[mode] = same ? exact[same] : cross_forces(charges, x, frame.positions,
-      direct.not_nil!.evaluate(frame.positions).forces, split, :baseline, true)
+      direct.not_nil!.evaluate(frame.positions).forces, split, mode, sweep, true)
   end
   puts({probe_frame: 1, split_x_nm: split, cross: cross, direct_cross: exact}.to_json)
 ensure

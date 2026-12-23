@@ -1,9 +1,34 @@
 require "../src/ml/physics/tree_coulomb"
 
+# Inspect encoded launch parameters, not just the requested mode label.
+class ML::Metal::ComputeGraph
+  def packed_near_launch
+    op = @ops.last
+    raise "Unexpected final kernel" unless op.pipeline.name == "tc_mutual_packed"
+    dispatch = op.dispatch.not_nil!
+    strategy = op.values.find { |v| v.index == 16 }.not_nil!
+    {threads: dispatch.tg_size[0], groups: dispatch.grid[0], scratch: op.tg_memory,
+     strategy: IO::ByteFormat::LittleEndian.decode(UInt32, strategy.data)}
+  end
+end
+
 # Untimed: inspect the actual lists retained by the last resident window.
 # No replay of forces. Read only populated TCNode/TCLocal entries, then
 # cross-check the raw word offsets against the solver's own site counters.
 class ML::Physics::TreeCoulomb
+  def profile_grouping
+    lanes = pipeline("mutual_packed").thread_execution_width
+    @graphs.map_with_index do |graph, i|
+      launch = graph.packed_near_launch
+      count = Math.min(TARGET_BATCH, @n - i*TARGET_BATCH)
+      raise "Unexpected group grid" unless launch[:groups] == (count + @group_targets - 1)//@group_targets
+      raise "Unexpected group size" unless launch[:threads] == @group_targets * lanes
+      raise "Unexpected scratch" unless launch[:scratch] == 16 * launch[:threads]
+      raise "Unexpected dispatch strategy" unless launch[:strategy] == (@near_mode == :morton_short ? 2 : 0)
+      launch
+    end.first
+  end
+
   def profile_work(replayed : Int64)
     copies = {} of Symbol => ML::MetalBuffer
     begin
@@ -24,6 +49,7 @@ class ML::Physics::TreeCoulomb
       group = SHARED_TARGETS
       tile = group * lanes
       eligible = 0_i64
+      short_ranges = short_sources = visits = batches = 0_i64
       pairs = Array.new(@graphs.size, 0_i64)
       slots = Array.new(@graphs.size, 0_i64)
       weighted = overflow = range_count = 0_i64
@@ -50,11 +76,17 @@ class ML::Physics::TreeCoulomb
             overflow += hi - lo
           else
             range_count += nr
+            visits += (hi - lo).to_i64 * nr
+            batches += (hi - lo).to_i64 * ((nr + lanes - 1)//lanes)
             nr.times do |r|
               at = 2*(Math.min(key, lo)*near_capacity + r)
               a, b = ranges[at].to_i, ranges[at + 1].to_i
               raise "Invalid near span" unless 0 <= a < b <= @n
               sources += b - a
+              if b - a <= lanes
+                short_ranges += 1
+                short_sources += (hi - lo).to_i64 * (b - a)
+              end
               padded += ((b - a + lanes - 1)//lanes)*lanes
               staged += (b - a)//tile * tile
             end
@@ -78,6 +110,7 @@ class ML::Physics::TreeCoulomb
       {levels: levels, lanes: lanes, max_ranges: max_ranges, near_capacity: near_capacity,
        cached_ranges: range_count, near_rewalk_sites: overflow, direct_pairs: pairs,
        padded_slots: overflow.zero? ? slots : nil, weighted_cells: weighted,
+       short_ranges: short_ranges, short_source_slots: short_sources, range_visits: visits, simd_batches: batches,
        represented: measured.represented_interactions, group_targets: group, tile_sources: tile,
        eligible_source_slots: eligible, source_slots: pairs.sum + @n}
     ensure
