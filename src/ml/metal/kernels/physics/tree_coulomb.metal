@@ -540,6 +540,57 @@ kernel void tc_mutual(device const packed_float3 *x [[buffer(0)]],
     tc_finish_mutual(sum,pairs,error,lane,i,leaf,target,q[i],nodes,fields,out,counts);
 }
 
+// Excluded pairs still count towards coverage. A zero product contributes
+// exactly zero, including at coincident sites; never evaluate its distance.
+template<bool Filter>
+inline void tc_rank_pair(uint k, uint rank, uint4 excluded, float4 target,
+                         device const float4 *sources, device const uint2 *exceptions,
+                         thread float4 &sum, thread float4 &correction,
+                         thread uint &pairs, thread uint &error) {
+    if (k == rank) return;
+    ++pairs;
+    float4 s = sources[k];
+    float product = Filter && any(uint4(k) == excluded) ? 0.0f : target.w*s.w;
+    tc_add(sum,correction,tc_pair(target.xyz-s.xyz,product,0,0,0,exceptions,error));
+}
+
+// Compile out the four rank comparisons on targets without overrides.
+template<bool Filter>
+inline void tc_span_packets(uint strategy, uint start, uint count, uint lane, uint lanes,
+                            uint rank, uint4 excluded, float4 target,
+                            device const uint2 *ranges, device const float4 *sources,
+                            device const uint2 *exceptions,
+                            thread float4 &sum, thread float4 &correction,
+                            thread uint &pairs, thread uint &error) {
+    uint pending = 0, held = 0;
+    for (uint p = 0; p < count; p += lanes) {
+        uint valid = min(lanes,count-p);
+        uint2 owned = lane < valid ? ranges[start+p+lane] : uint2(0);
+        for (uint r = 0; r < valid; ++r) {
+            uint2 span = simd_broadcast(owned,ushort(r));
+            if (strategy == 3) {
+                for (uint k = span.x+lane; k < span.y; k += lanes)
+                    tc_rank_pair<Filter>(k,rank,excluded,target,sources,exceptions,sum,correction,pairs,error);
+                continue;
+            }
+            // The low pending lanes retain one source rank each.
+            // Append this span, drain full packets, keep the tail.
+            // Disjoint ranges never imply processing the gap.
+            uint total = pending + (span.y-span.x);
+            uint full = total - total%lanes;
+            uint u = lane;
+            for (; u < full; u += lanes) {
+                uint k = u < pending ? held : span.x + (u-pending);
+                tc_rank_pair<Filter>(k,rank,excluded,target,sources,exceptions,sum,correction,pairs,error);
+            }
+            if (u >= pending) held = span.x + (u-pending);
+            pending = total-full;
+        }
+    }
+    if (lane < pending)
+        tc_rank_pair<Filter>(held,rank,excluded,target,sources,exceptions,sum,correction,pairs,error);
+}
+
 // One SIMD group per target. A full group of co-leaf targets can load a
 // source tile once; unlike the Morton rank, exception IDs never move.
 kernel void tc_mutual_packed(device const float4 *sources [[buffer(0)]],
@@ -578,6 +629,27 @@ kernel void tc_mutual_packed(device const float4 *sources [[buffer(0)]],
     float4 target = sources[rank], sum = 0, correction = 0;
     uint pairs = 0, error = 0;
     uint count = fields[leaf].near_count, start = min(key,nodes[leaf].lo)*capacity;
+    // Rank lookup is valid for the lifetime of this Morton permutation.
+    // Larger exception sets and any nonzero override use the literal walk.
+    if (strategy >= 3 && count <= capacity && hi-lo <= 4) {
+        uint4 excluded = uint4(~0u);
+        bool zero_only = true;
+        for (uint e = lo; e < hi; ++e) {
+            uint2 ex = exceptions[e];
+            zero_only = zero_only && as_type<float>(ex.y) == 0.0f;
+            excluded[e-lo] = ranks[ex.x];
+        }
+        if (zero_only) {
+            if (lo == hi)
+                tc_span_packets<false>(strategy,start,count,lane,lanes,rank,excluded,target,
+                                       ranges,sources,exceptions,sum,correction,pairs,error);
+            else
+                tc_span_packets<true>(strategy,start,count,lane,lanes,rank,excluded,target,
+                                      ranges,sources,exceptions,sum,correction,pairs,error);
+            tc_finish_mutual(sum,pairs,error,lane,i,leaf,target.xyz,target.w,nodes,fields,out,counts);
+            return;
+        }
+    }
     // Fetch a block of span descriptors coalesced, one per lane. Broadcast
     // each span in the original order, without a separate device load per
     // short run. No cross-SIMD barriers: all lanes of one target agree on

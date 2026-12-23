@@ -24,7 +24,7 @@ class ML::Physics::TreeCoulomb
       raise "Unexpected group grid" unless launch[:groups] == (count + @group_targets - 1)//@group_targets
       raise "Unexpected group size" unless launch[:threads] == @group_targets * lanes
       raise "Unexpected scratch" unless launch[:scratch] == 16 * launch[:threads]
-      raise "Unexpected dispatch strategy" unless launch[:strategy] == (@near_mode == :morton_short ? 2 : 0)
+      raise "Unexpected dispatch strategy" unless launch[:strategy] == GROUPED_MODES[@near_mode]
       launch
     end.first
   end
@@ -42,6 +42,8 @@ class ML::Physics::TreeCoulomb
       fields = copies[:fields].contents.as(UInt32*).to_slice(copies[:fields].size.to_i // 4)
       ranges = copies[:near].contents.as(UInt32*).to_slice(copies[:near].size.to_i // 4)
       ids = copies[:ids].contents.as(UInt32*).to_slice(@n)
+      offsets = @buffers[:offsets].contents.as(UInt32*)
+      overrides = @buffers[:exceptions].contents.as(UInt32*)
       counts = @buffers[:counts].contents.as(UInt32*).to_slice(4*@n)
       lanes = pipeline(@near_mode == :baseline ? "mutual" : "mutual_packed").thread_execution_width
       # Eligible target-source slots, including self before the rank check.
@@ -50,6 +52,7 @@ class ML::Physics::TreeCoulomb
       tile = group * lanes
       eligible = 0_i64
       short_ranges = short_sources = visits = batches = 0_i64
+      fusion_targets = fusion_slots = 0_i64
       pairs = Array.new(@graphs.size, 0_i64)
       slots = Array.new(@graphs.size, 0_i64)
       weighted = overflow = range_count = 0_i64
@@ -94,7 +97,16 @@ class ML::Physics::TreeCoulomb
           whole_groups = Math.max(0, hi//group - (lo + group - 1)//group)
           eligible += whole_groups.to_i64 * group * staged
           (lo...hi).each do |rank|
-            direct = counts[4*ids[rank].to_i].to_i64
+            id = ids[rank].to_i
+            direct = counts[4*id].to_i64
+            from_idx, until_idx = offsets[id].to_i, offsets[id + 1].to_i
+            if nr <= near_capacity && until_idx - from_idx <= 4 &&
+               (from_idx...until_idx).all? { |e| overrides[2*e + 1].unsafe_as(Float32).zero? }
+              fusion_targets += 1
+              fusion_slots += ((sources + lanes - 1)//lanes)*lanes
+            else
+              fusion_slots += padded
+            end
             raise "Near list/count mismatch" if nr <= near_capacity && sources != direct + 1
             pairs[rank//TARGET_BATCH] += direct
             slots[rank//TARGET_BATCH] += padded
@@ -111,6 +123,7 @@ class ML::Physics::TreeCoulomb
        cached_ranges: range_count, near_rewalk_sites: overflow, direct_pairs: pairs,
        padded_slots: overflow.zero? ? slots : nil, weighted_cells: weighted,
        short_ranges: short_ranges, short_source_slots: short_sources, range_visits: visits, simd_batches: batches,
+       fusion_eligible_targets: fusion_targets, fused_slots: overflow.zero? ? fusion_slots : nil,
        represented: measured.represented_interactions, group_targets: group, tile_sources: tile,
        eligible_source_slots: eligible, source_slots: pairs.sum + @n}
     ensure

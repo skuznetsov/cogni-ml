@@ -411,6 +411,77 @@ and 3.15e-6 for grouped four. Cross-force vector error remained about
 Research only: performance with many exceptions or other geometries
 is unmeasured. Run tag: `7st6-tree-span-sweep-50695d57-20261223T0053Z`.
 
+### SIMD near-list fusion: measurement contract
+
+Compare the two-target `:morton_short` control with a rank-filtered
+control and `:morton_fused` (the same filter plus filling SIMD packets
+across disjoint spans). Keep the same resident window and 7ST6 synthetic
+inputs as above. Test both the empty exception set and zero products on
+declared direct bonds. All paths within a panel must use the same pair
+list, including direct enumeration and masked group checks. No change to
+the potential, opening test, cache policy or default. Reject any skipped
+coverage, singularity or exception mismatch, or relative drift above
+1e-5 vs short on any timed frame. Compare whole windows at matched
+width, final direct and Float64 row errors, total and two-group balance.
+A smaller padding estimate alone is not evidence of faster execution.
+
+Use `mutual: true, near_mode: :morton_fused, group_targets: 2` to opt in.
+One SIMD group still owns a single target. Low lanes keep pending Morton
+ranks across span boundaries; each new span fills the packet before
+starting another. Only the last partial packet needs padding. Gaps between
+spans are never visited. This changes lane summation order, not the pair
+law. `:morton_ranked` is the unmerged control. Both translate up to four
+zero-product partners to current Morton ranks once per target, specialize
+away the filter for empty sets and use the original walk on overflow,
+larger sets or nonzero overrides.
+
+Run the release packing benchmark via
+`python3 -B scripts/bench_physics_tree_packing.py <7ST6.cif.gz> --binary <binary> --fusion`
+with and without `--bonded`. Gemmi site order is checked against Float32
+coordinates in nm. The bonded panel sets the Coulomb product to zero on
+160,968 unique direct pairs from observed component bonds, 10,474 standard
+polymer links and one explicit covalent link. All sites have 1–4 partners;
+this is not a complete force-field topology, 1–3 or scaled 1–4 treatment.
+These two panels test different exception rosters, not two potentials
+within a timing comparison.
+
+### SIMD fusion results on Apple M2 Max
+
+Two release processes per panel, each warming the three modes once and
+running every order twice. GPU medians (ms) include the full three-step
+window. Ratios are medians of paired GPU times; wins compare with short.
+Pre-run device utilization was 0–9%; other GPU clients were active.
+The always-filtering pilot lost without exceptions (110.49 vs 106.75 ms);
+it is separate from these measurements of the specialized kernel.
+
+| Direct exclusions | Short | Ranked | Fused | Short/fused | Ranked/fused | Fused wins |
+|---|---:|---:|---:|---:|---:|---:|
+| None | 106.33 | 110.91 | 105.63 | 1.007x | 1.050x | 23/24 |
+| 160,968 | 723.13 | 663.14 | 661.08 | 1.096x | 1.004x | 24/24 |
+
+Fused wall medians: 108.97 and 667.13 ms. With exclusions, the ranked
+control already gets 1.091x vs short. Fusion beat ranked only 15/24 times
+there, too small a margin to count on independently. Identical final
+work, all targets eligible: 1,499,262,592 padded lane slots become
+1,281,666,176 (−14.51%, modeled, not a traffic counter). The cost of
+checking for exceptions between cells is outside this optimization.
+
+All 576 timed frames passed the short comparison (maximum relative force
+L2 1.78e-7, energy 2.08e-6, rounded up). As above, direct checks use each
+mode's own final positions in the last window per process. Full Float32
+enumeration agreed with 32 independent Float64 rows within 1.27e-7
+relative force L2. Worst fused results over both processes:
+
+| Direct exclusions | Force rel. L2 | Energy rel. | Net force ratio | Cross-group residual | Cross-force rel. L2 |
+|---|---:|---:|---:|---:|---:|
+| None | 2.170e-4 | 6.576e-5 | 4.25e-10 | 5.79e-6 | 0.808% |
+| 160,968 | 3.828e-4 | 2.612e-5 | 7.27e-10 | 4.12e-6 | 0.952% |
+
+Net ratios cover four retained frames per process; the masked first-hit
+test measures aggregate action/reaction, not exact pairwise symmetry.
+Research only: one geometry and device, no full force-field speed claim.
+Run tag: `7st6-tree-fusion-c8286944-20261223T0111Z`.
+
 ## Earlier directed benchmark on Apple M2 Max
 
 Seven focused tests passed on Metal. Across two frames of 210 mixed sites,

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Compare mutual near-field packing modes on pinned 7ST6 (synthetic dynamics).
 
-In sweep reports, baseline means grouped4 for all vs_baseline fields and ratios.
+The vs_baseline fields and ratios use grouped4 for --sweep and short2 for --fusion.
 """
 
 import argparse
+import hashlib
 import itertools
 import json
+import struct
 import subprocess
 
 import numpy as np
@@ -26,8 +28,18 @@ WILLIAMS = (0, 1, 7, 2, 6, 3, 5, 4)
 SWEEP_ORDERS = tuple(tuple(SWEEP_MODES[(i + rotation) % 8] for i in WILLIAMS) for rotation in range(16))
 
 
-def read_report(output, xyz, velocity, charges, sweep=False):
-    modes, orders, reference = (SWEEP_MODES, SWEEP_ORDERS, "grouped4") if sweep else (MODES, ORDERS, "baseline")
+FUSION_MODES = ("short2", "ranked2", "fused2")
+FUSION_ORDERS = tuple(itertools.permutations(FUSION_MODES)) * 2
+
+
+def protocol(sweep, fusion):
+    if fusion:
+        return FUSION_MODES, FUSION_ORDERS, "short2"
+    return (SWEEP_MODES, SWEEP_ORDERS, "grouped4") if sweep else (MODES, ORDERS, "baseline")
+
+
+def read_report(output, xyz, velocity, charges, sweep=False, fusion=False, exclusions=()):
+    modes, orders, reference = protocol(sweep, fusion)
     offset = 0
 
     def line():
@@ -47,7 +59,7 @@ def read_report(output, xyz, velocity, charges, sweep=False):
         return value
 
     if line() != {"steps": STEPS, "dt_ps": DT_PS, "mass_da": MASS_DA, "skin_nm": SKIN_NM,
-                  "theta": 0.35, "depth": 5, "orders": len(orders), "reference_mode": reference}:
+                  "theta": 0.35, "depth": 5, "orders": len(orders), "reference_mode": reference, "exclusions": len(exclusions)}:
         raise ValueError("Crystal/Python packing settings disagree")
     samples = {mode: [] for mode in modes}
     for window, order in enumerate(orders):
@@ -79,17 +91,22 @@ def read_report(output, xyz, velocity, charges, sweep=False):
                 or not 0 < work["eligible_source_slots"] <= work["source_slots"]
                 or any(s["replayed_cells"] != hits for s in samples[mode])):
             raise ValueError(f"Resident work mismatch: {row}")
-        if sweep:
-            width = int(mode.removeprefix("grouped").removeprefix("short"))
+        if sweep or fusion:
+            width = 2 if fusion else int(mode.removeprefix("grouped").removeprefix("short"))
             threads = width * work["lanes"]
             expected = {"threads": threads, "groups": 8192 // width, "scratch": 16 * threads,
-                        "strategy": 2 if mode.startswith("short") else 0}
+                        "strategy": {"ranked2": 3, "fused2": 4}.get(mode, 2 if mode.startswith("short") else 0)}
             if row["launch"] != expected:
                 raise ValueError(f"Unexpected packed dispatch: {row['launch']}")
             launches[mode] = row["launch"]
         coverage[mode] = work
     if any(work != coverage[reference] for work in coverage.values()):
         raise ValueError("Resident work differs from reference")
+    if fusion:
+        degree = np.bincount(np.asarray(exclusions, dtype=np.int64).ravel(), minlength=ATOM_COUNT)
+        if (work["near_rewalk_sites"] or work["fusion_eligible_targets"] != np.count_nonzero(degree <= 4)
+                or not work["source_slots"] <= work["fused_slots"] < sum(work["padded_slots"])):
+            raise ValueError("Unexpected packing eligibility or padding")
 
     frames = []
     for i in range(STEPS + 1):
@@ -114,11 +131,13 @@ def read_report(output, xyz, velocity, charges, sweep=False):
                     "force_balance": force_balance(force), "momentum_drift": momentum_drift(vel, velocity)}
             if i == STEPS:
                 targets = np.linspace(0, ATOM_COUNT - 1, 32, dtype=np.int64)
-                oracle = oracle_rows(pos, charges, targets)
+                oracle = oracle_rows(pos, charges, targets, exclusions)
                 item["vs_direct"] = {"force": errors(force, direct), "energy": energy_error(energy, direct_energy),
                                      "direct_force_balance": force_balance(direct),
                                      "tree_vs_float64_32": errors(force[targets], oracle),
                                      "direct_vs_float64_32": errors(direct[targets], oracle)}
+                if fusion and item["vs_direct"]["direct_vs_float64_32"]["relative_l2"] > 2e-5:
+                    raise ValueError("Direct calculation differs from independent excluded-pair sum")
             report["modes"][mode] = item
         frames.append(report)
 
@@ -151,23 +170,36 @@ def main():
     parser.add_argument("cif_gz", help="Pinned deposited 7ST6.cif.gz")
     parser.add_argument("--binary", help="Compiled Crystal benchmark; omit for input checks")
     parser.add_argument("--sweep", action="store_true", help="Sweep grouped/short target sizes; grouped4 is the reference")
+    parser.add_argument("--fusion", action="store_true", help="Compare short2, ranked2 and fused2")
+    parser.add_argument("--bonded", action="store_true", help="Exclude direct bonded pairs in the fusion comparison")
     args = parser.parse_args()
-    orders, reference = (SWEEP_ORDERS, "grouped4") if args.sweep else (ORDERS, "baseline")
+    if (args.sweep and args.fusion) or (args.bonded and not args.fusion):
+        parser.error("--fusion is incompatible with --sweep and required for --bonded")
+    _, orders, reference = protocol(args.sweep, args.fusion)
     xyz = (load_coordinates(args.cif_gz) * np.float32(0.1)).astype("<f4")
     if not np.isfinite(xyz).all() or len(np.unique(xyz, axis=0)) != ATOM_COUNT:
         raise ValueError("Nonfinite or coincident Float32 sites")
+    exclusions = np.empty((0, 2), dtype="<u4")
+    metadata = {"pair_count": 0}
+    if args.bonded:
+        from physics_tree_bonds import bonded_pairs
+        exclusions, metadata = bonded_pairs(args.cif_gz, xyz)
+        if len(exclusions) != 160968 or metadata["covered_sites"] != ATOM_COUNT:
+            raise ValueError("Unexpected 7ST6 direct-bond roster")
     charges = synthetic_charges(ATOM_COUNT)
     rng = np.random.Generator(np.random.PCG64(VELOCITY_SEED))
     velocity = rng.uniform(-0.3, 0.3, size=xyz.shape).astype("<f4")
     report = {"sha256": SHA256, "sites": ATOM_COUNT, "steps": STEPS, "dt_ps": DT_PS, "mass_da": MASS_DA,
               "charge_seed": 20261205, "velocity_seed": VELOCITY_SEED, "velocity_nm_ps": [-0.3, 0.3],
               "skin_nm": SKIN_NM, "theta": 0.35, "depth": 5, "orders": orders, "reference_mode": reference,
+              "exclusions": metadata, "exclusion_sha256": hashlib.sha256(exclusions.tobytes()).hexdigest(),
               "potential": "unchanged nonperiodic Coulomb", "timing": "resident end-to-end incl packing; GPU elapsed"}
     if args.binary:
-        command = [args.binary] + (["--sweep"] if args.sweep else [])
-        proc = subprocess.run(command, input=charges.tobytes() + xyz.tobytes() + velocity.tobytes(),
+        command = [args.binary] + (["--fusion"] if args.fusion else (["--sweep"] if args.sweep else []))
+        payload = struct.pack("<I", len(exclusions)) + exclusions.tobytes() if args.fusion else b""
+        proc = subprocess.run(command, input=charges.tobytes() + xyz.tobytes() + velocity.tobytes() + payload,
                               stdout=subprocess.PIPE, check=True)
-        report.update(read_report(proc.stdout, xyz, velocity, charges, args.sweep))
+        report.update(read_report(proc.stdout, xyz, velocity, charges, args.sweep, args.fusion, exclusions))
     print(json.dumps(report, separators=(",", ":"), allow_nan=False))
 
 

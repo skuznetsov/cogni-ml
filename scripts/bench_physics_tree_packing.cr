@@ -9,6 +9,7 @@ SKIN          =  0.005
 MASS          = 12_f32
 DEFAULT_MODES = [:baseline, :morton, :morton_grouped, :threadgroup]
 SWEEP_MODES   = [:grouped2, :grouped4, :grouped8, :grouped16, :short2, :short4, :short8, :short16]
+FUSION_MODES  = [:short2, :ranked2, :fused2]
 WILLIAMS      = [0, 1, 7, 2, 6, 3, 5, 4]
 
 {% unless flag?(:aarch64) && flag?(:darwin) %}
@@ -42,21 +43,26 @@ def timed(solver, x, v, masses)
          replayed_cells: frames.sum(&.replayed_cells), rewalked_cells: frames.sum(&.rewalked_cells)}}
 end
 
-def solver_for(charges, mode, sweep, direct = false)
-  near_mode = sweep ? (mode.to_s.starts_with?("grouped") ? :morton_grouped : :morton_short) : mode
-  group = sweep ? {:grouped2 => 2, :grouped4 => 4, :grouped8 => 8, :grouped16 => 16,
-                   :short2 => 2, :short4 => 4, :short8 => 8, :short16 => 16}[mode] : nil
+def solver_for(charges, mode, grouped, exceptions, direct = false)
+  near_mode = case mode
+              when :ranked2 then :morton_ranked
+              when :fused2  then :morton_fused
+              else
+                grouped ? (mode.to_s.starts_with?("grouped") ? :morton_grouped : :morton_short) : mode
+              end
+  group = grouped ? {:ranked2 => 2, :fused2 => 2, :grouped2 => 2, :grouped4 => 4, :grouped8 => 8, :grouped16 => 16,
+                     :short2 => 2, :short4 => 4, :short8 => 8, :short16 => 16}[mode] : nil
   Solver.new(charges, theta: direct ? 0.0 : 0.35, mutual: !direct,
     reuse_skin_nm: direct ? 0.0 : SKIN, near_mode: direct ? :baseline : near_mode,
-    group_targets: direct ? nil : group)
+    group_targets: direct ? nil : group, exceptions: exceptions)
 end
 
 # Subtract masked within-group forces from the full force on each group.
 # The seed and probe match the resident cache corridor used at frame one.
-def cross_forces(charges, first, hit, forces, split, mode, sweep, direct = false)
+def cross_forces(charges, first, hit, forces, split, mode, grouped, exceptions, direct = false)
   [true, false].map do |left|
     subset = Array.new(charges.size) { |i| (first[3*i].to_f64 < split) == left ? charges[i] : 0_f32 }
-    solver = solver_for(subset, mode, sweep, direct)
+    solver = solver_for(subset, mode, grouped, exceptions, direct)
     begin
       unless direct
         seed = solver.evaluate(first, force_rebuild: true)
@@ -76,11 +82,15 @@ def cross_forces(charges, first, hit, forces, split, mode, sweep, direct = false
   end
 end
 
-raise "Usage: benchmark [--sweep]" unless ARGV.empty? || ARGV == ["--sweep"]
+raise "Usage: benchmark [--sweep|--fusion]" unless ARGV.empty? || ARGV == ["--sweep"] || ARGV == ["--fusion"]
 sweep = ARGV == ["--sweep"]
-modes = sweep ? SWEEP_MODES : DEFAULT_MODES
-reference = sweep ? :grouped4 : :baseline
-orders = if sweep
+fusion = ARGV == ["--fusion"]
+grouped = sweep || fusion
+modes = fusion ? FUSION_MODES : (sweep ? SWEEP_MODES : DEFAULT_MODES)
+reference = fusion ? :short2 : (sweep ? :grouped4 : :baseline)
+orders = if fusion
+           modes.permutations * 2
+         elsif sweep
            # Modular label shifts form a Williams square; repeat for 16 windows.
            Array.new(16) { |rotation| WILLIAMS.map { |i| modes[(i + rotation) % 8] } }
          else
@@ -89,15 +99,26 @@ orders = if sweep
 charges = read_floats(ATOM_COUNT)
 x = read_floats(3 * ATOM_COUNT)
 v = read_floats(3 * ATOM_COUNT)
+exceptions = [] of ML::Physics::HarmonicWindow::PairException
+if fusion
+  n = STDIN.read_bytes(UInt32, IO::ByteFormat::LittleEndian)
+  raise "Invalid bonded pair count" if n > 4 * ATOM_COUNT
+  n.times do
+    a = STDIN.read_bytes(UInt32, IO::ByteFormat::LittleEndian).to_i
+    b = STDIN.read_bytes(UInt32, IO::ByteFormat::LittleEndian).to_i
+    raise "Invalid bonded endpoints" unless 0 <= a < b < ATOM_COUNT
+    exceptions << ML::Physics::HarmonicWindow::PairException.new(a, b, 0.0, 0.0, 0.0)
+  end
+end
 raise "Unexpected trailing input" if STDIN.read_byte
 masses = Array.new(ATOM_COUNT, MASS)
 solvers = {} of Symbol => Solver
 direct = nil.as(Solver?)
 begin
-  modes.each { |mode| solvers[mode] = solver_for(charges, mode, sweep) }
-  direct = Solver.new(charges, theta: 0.0)
+  modes.each { |mode| solvers[mode] = solver_for(charges, mode, grouped, exceptions) }
+  direct = Solver.new(charges, theta: 0.0, exceptions: exceptions)
   puts({steps: STEPS, dt_ps: DT, mass_da: MASS, skin_nm: SKIN, theta: 0.35, depth: 5,
-        orders: orders.size, reference_mode: reference}.to_json)
+        orders: orders.size, reference_mode: reference, exclusions: exceptions.size}.to_json)
   modes.each { |mode| timed(solvers[mode], x, v, masses) }
   last = {} of Symbol => Solver::Window
   maxima = {} of Symbol => Float64
@@ -124,7 +145,7 @@ begin
   # resident kernel also checks each site's coverage at every step.
   modes.each do |mode|
     work = solvers[mode].profile_work(last[mode].frames.last.replayed_cells)
-    launch = sweep ? solvers[mode].profile_grouping : nil
+    launch = grouped ? solvers[mode].profile_grouping : nil
     puts({coverage: mode, work: work, launch: launch}.to_json)
   end
 
@@ -156,11 +177,11 @@ begin
   exact = {} of Symbol => Array(Array(Float64))
   modes.each_with_index do |mode, index|
     frame = last[mode].frames[1]
-    cross[mode] = cross_forces(charges, x, frame.positions, frame.forces, split, mode, sweep)
+    cross[mode] = cross_forces(charges, x, frame.positions, frame.forces, split, mode, grouped, exceptions)
     same = modes[0...index].find { |other| last[other].frames[1].positions == frame.positions &&
       last[other].frames[1].forces == frame.forces }
     exact[mode] = same ? exact[same] : cross_forces(charges, x, frame.positions,
-      direct.not_nil!.evaluate(frame.positions).forces, split, mode, sweep, true)
+      direct.not_nil!.evaluate(frame.positions).forces, split, mode, grouped, exceptions, true)
   end
   puts({probe_frame: 1, split_x_nm: split, cross: cross, direct_cross: exact}.to_json)
 ensure

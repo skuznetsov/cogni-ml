@@ -17,6 +17,8 @@ module ML::Physics
     # range; every source stays visible, including across command boundaries.
     private TARGET_BATCH   = 8192
     private SHARED_TARGETS =    4
+    private GROUPED_MODES  = {:morton_grouped => 0_u32, :morton_short => 2_u32,
+                              :morton_ranked => 3_u32, :morton_fused => 4_u32}
     # A bounded cache, not a cutoff. On overflow the site kernel walks
     # the same tree again to recover every unresolved leaf.
     private NEAR_RANGES   = 160
@@ -37,10 +39,10 @@ module ML::Physics
                    @near_mode : Symbol = :baseline, group_targets : Int32? = nil,
                    exceptions : Array(HarmonicWindow::PairException) = [] of HarmonicWindow::PairException)
       @n = charges.size
-      unless @near_mode == :baseline || (@mutual && @theta > 0 && @near_mode.in?(:morton, :morton_grouped, :morton_short, :threadgroup))
+      unless @near_mode == :baseline || (@mutual && @theta > 0 && (@near_mode.in?(:morton, :threadgroup) || GROUPED_MODES.has_key?(@near_mode)))
         raise ArgumentError.new("unknown near mode or packed mode without a positive mutual opening")
       end
-      if group_targets && !(@near_mode.in?(:morton_grouped, :morton_short) && group_targets.in?(2, 4, 8, 16))
+      if group_targets && !(GROUPED_MODES.has_key?(@near_mode) && group_targets.in?(2, 4, 8, 16))
         raise ArgumentError.new("group_targets requires grouped Morton loads and 2, 4, 8 or 16 targets")
       end
       @group_targets = group_targets || SHARED_TARGETS
@@ -327,8 +329,7 @@ module ML::Physics
               threads = targets * kernel.thread_execution_width
               raise "unsupported packed near group size" if threads > kernel.max_total_threads_per_threadgroup
               # Use identical launch geometry and scratch at each width.
-              # 0 = packed reads, 1 = shared source tiles, 2 = SIMD span batches.
-              strategy = @near_mode == :threadgroup ? 1_u32 : (@near_mode == :morton_short ? 2_u32 : 0_u32)
+              strategy = @near_mode == :threadgroup ? 1_u32 : GROUPED_MODES.fetch(@near_mode, 0_u32)
               op.value(strategy, 16)
               op.threadgroup_memory(targets > 1 ? 16 * threads : 16)
               op.dispatch_threadgroups({(count + targets - 1) // targets, 1, 1}, {threads, 1, 1})

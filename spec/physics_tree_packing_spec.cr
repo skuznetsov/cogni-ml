@@ -7,7 +7,7 @@ require "../src/ml/physics/tree_coulomb"
 private alias PackingTree = ML::Physics::TreeCoulomb
 private alias PackingPair = ML::Physics::HarmonicWindow::PairException
 private PACKED_TREE_MODES  = [:morton, :morton_grouped, :threadgroup]
-private GROUPED_TREE_MODES = [:morton_grouped, :morton_short]
+private GROUPED_TREE_MODES = [:morton_grouped, :morton_short, :morton_ranked, :morton_fused]
 private GROUP_TARGETS      = [2, 4, 8, 16]
 
 private def each_packing_solver(q, *, reuse_skin_nm = 0.0, exceptions = [] of PackingPair, &)
@@ -72,6 +72,39 @@ private def packing_forces_close(actual, expected)
   Math.sqrt(error / norm).should be < 5e-6
 end
 
+# One dense leaf and many sparse leaves, interleaved in original-ID order.
+# Exceptions open alternating distant leaves for the dense target, creating
+# short, noncontiguous cached ranges alongside the long dense range.
+private def packing_mixed_spans_fixture
+  n = 257
+  ids = Array.new(n, 0)
+  x = Array(Float32).new(3*n)
+  q = Array(Float32).new(n)
+  n.times do |i|
+    p = (i*137) % n
+    ids[p] = i
+    if p < 80
+      x << (0.08 + 0.012*(p % 5)).to_f32
+      x << (0.08 + 0.012*((p // 5) % 4)).to_f32
+      x << (0.08 + 0.012*(p // 20)).to_f32
+    else
+      cluster = (p - 80) // 3 + 1
+      lane = (p - 80) % 3
+      x << (0.08 + 0.75*(cluster % 4) + 0.009*lane).to_f32
+      x << (0.08 + 0.75*((cluster // 4) % 4) + 0.006*lane).to_f32
+      x << (0.08 + 0.75*(cluster // 16) + 0.003*lane).to_f32
+    end
+    q << (i.even? ? 0.5_f32 : -0.375_f32)
+  end
+  pairs = [PackingPair.new(ids[0], ids[79], 0.0, 0.0, 0.0),
+           PackingPair.new(ids[82], ids[84], -0.25, 0.0, 0.0)]
+  1.step(to: 59, by: 2) do |cluster|
+    p = 80 + 3*(cluster - 1)
+    pairs << PackingPair.new(ids[p], ids[0], cluster % 4 == 1 ? 0.0 : 0.25, 0.0, 0.0)
+  end
+  {x, q, pairs}
+end
+
 private def packing_results_close(actual, expected)
   actual.direct_interactions.should eq(expected.direct_interactions)
   actual.accepted_cells.should eq(expected.accepted_cells)
@@ -86,7 +119,7 @@ end
 describe ML::Physics::TreeCoulomb do
   it "rejects packed near modes outside the mutual positive-opening contract" do
     q = [0.5_f32, -0.5_f32]
-    (PACKED_TREE_MODES + [:morton_short]).each do |mode|
+    (PACKED_TREE_MODES + [:morton_short, :morton_ranked, :morton_fused]).each do |mode|
       expect_raises(ArgumentError) { PackingTree.new(q, near_mode: mode) }
       expect_raises(ArgumentError) { PackingTree.new(q, mutual: true, theta: 0.0, near_mode: mode) }
     end
@@ -108,6 +141,43 @@ describe ML::Physics::TreeCoulomb do
   end
 
   {% unless flag?(:cpu_only) %}
+    it "accepts ranked and fused Morton groups at each supported width" do
+      pending!("no Metal device") unless ML::Metal::Device.init!
+      [:morton_ranked, :morton_fused].each do |mode|
+        GROUP_TARGETS.each do |width|
+          solver = PackingTree.new([0.5_f32, -0.5_f32], mutual: true,
+            near_mode: mode, group_targets: width)
+          solver.close
+        end
+      end
+    end
+
+    it "matches short, ranked and fused loads across mixed cached span tails" do
+      pending!("no Metal device") unless ML::Metal::Device.init!
+      x, q, pairs = packing_mixed_spans_fixture
+      [pairs, pairs.select { |pair| pair.charge_product.zero? }].each do |exceptions|
+        baseline = PackingTree.new(q, mutual: true, reuse_skin_nm: 0.005, exceptions: exceptions)
+        begin
+          expected = [baseline.evaluate(x), baseline.evaluate(x)]
+          expected[0].forces.any? { |v| !v.zero? }.should be_true
+          expected[1].rebuilt.should be_false
+          [:morton_short, :morton_ranked, :morton_fused].each do |mode|
+            GROUP_TARGETS.each do |width|
+              solver = PackingTree.new(q, mutual: true, near_mode: mode, group_targets: width,
+                reuse_skin_nm: 0.005, exceptions: exceptions)
+              begin
+                expected.each { |result| packing_results_close(solver.evaluate(x), result) }
+              ensure
+                solver.close
+              end
+            end
+          end
+        ensure
+          baseline.close
+        end
+      end
+    end
+
     it "distinguishes an excluded coincidence from a singular pair in a dense leaf" do
       pending!("no Metal device") unless ML::Metal::Device.init!
       x, q, _ = packing_fixture

@@ -25,7 +25,7 @@ def synthetic_charges(n):
     return values[rng.integers(0, len(values), size=n)]
 
 
-def oracle_rows(xyz, charges, targets):
+def oracle_rows(xyz, charges, targets, exclusions=()):
     """Unsoftened Coulomb force K sum_j qi*qj*(ri-rj)/|ri-rj|^3, j != i."""
     positions = xyz.astype(np.float64)
     q = charges.astype(np.float64)
@@ -34,6 +34,10 @@ def oracle_rows(xyz, charges, targets):
         delta = positions[i] - positions
         r2 = np.einsum("ij,ij->i", delta, delta)
         r2[i] = np.inf
+        if len(exclusions):
+            # Remove both orientations directly in the independent Float64 sum.
+            r2[exclusions[exclusions[:, 0] == i, 1]] = np.inf
+            r2[exclusions[exclusions[:, 1] == i, 0]] = np.inf
         if np.any(r2 == 0):
             raise ValueError("Coincident sites make unsoftened Coulomb singular")
         result.append(COULOMB_K * np.sum(delta * (q[i] * q / (r2 * np.sqrt(r2)))[:, None], axis=0))
