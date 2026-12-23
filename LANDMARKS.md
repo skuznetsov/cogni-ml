@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab three-way ownership, 2026-12-23]
+
+[Shifted anchors and missing partners](docs/scene_print_trio.md).
+At three noise seeds on 12 partial scenes the prior Qwen and Ideogram
+Q/K readouts identified the unmatched top 12/36 each with occupied
+slots supplied. Centered wall queries were informative in Ideogram.
+An independent VAE cloth-path score with given anchors and unknown
+occupancy solved 33/36 and 36/36 partial scenes. On the extra 40 px
+bend Qwen fell to 30/36, Ideogram falsely dropped a connected skirt
+in 2/18 full controls. Recheck at ambiguous occlusions and new cuts.
+Synthetic geometry only. Studio unchanged.
+
 ### [Scene Lab spatial print and ownership, 2026-12-23]
 
 [Spatial edits and fixed-endpoint Q/K controls](docs/scene_print_probe.md).
