@@ -6,6 +6,20 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab matched lever centers, 2026-12-22]
+
+[Byte-matched center tokens and frozen branch swaps](docs/scene_pivot_equal.md).
+Across 016–023, the Qwen attention 21 immediate effect survived matching
+the complete input rows across all views and grip signs. T4 gave 16/16
+aligned shifts attached vs 6/16 detached, T16 and fixed normalization
+each gave 16/16 vs 8/16. Only 1/16 attached T4 scores crossed zero
+immediately and none at the output. Ideogram attention 7 gave 10/16 vs
+7/16 immediately. No final sign changed at any of the four tested sites.
+Exterior context suffices here. Test support-only vs context-only differences
+and equal edit norms before attributing this to joint connectivity. Keep
+experimental. Recheck after changes to the original fixtures, model path,
+noise, grip, clamp, sites or readout.
+
 ### [Scene Lab lever branch tracing, 2026-12-22]
 
 [Per-block readouts, signed transplants and detached stands](docs/scene_pivot_layers.md).

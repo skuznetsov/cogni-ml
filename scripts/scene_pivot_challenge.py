@@ -3,7 +3,12 @@
 import argparse
 from pathlib import Path
 
+import cv2
 import numpy as np
+
+from scene_pivot_decoy import decoy_pair
+from scene_response_pivot import pair
+from scene_pivot_trace import SIGNS, name
 
 from scene_pivot_intervention import (
     contrast,
@@ -36,6 +41,66 @@ def fixed_effect(delta, axis, near_recipient, reference_norm):
     change = delta.reshape(len(delta), -1) / reference_norm
     signed = change @ axis.ravel() * (-1 if near_recipient else 1)
     return np.column_stack((signed, np.linalg.norm(change, axis=1)))
+
+
+def neighbor_energy(a, b, images, rows):
+    """Fraction of exterior sample difference in RGB-identical adjacent tiles."""
+    changed = (images[0] != images[1]).reshape(32, 16, 32, 16, 3).any((1, 3, 4))
+    center = np.zeros((32, 32), dtype=np.uint8)
+    center.flat[rows] = 1
+    ring = cv2.dilate(center, np.ones((3, 3), np.uint8)) > center
+    energy = np.sum((a.astype(float) - b).reshape(32, 32, -1) ** 2, axis=-1)
+    if not np.isfinite(energy).all() or energy.sum() == 0 or np.any(energy[center > 0]):
+        raise ValueError("Expected differences only outside the shared center")
+    if changed[center > 0].any():
+        raise ValueError("The clamp overlaps different pixels")
+    return float(energy[ring & ~changed].sum() / energy.sum())
+
+
+def exterior(work):
+    report = read(work / "centers.json")
+    values = {arm: [] for arm in ARMS}
+    for case in report["pairs"]:
+        i = case["pair"]
+        for arm in ARMS:
+            images = (
+                [v["image"] for v in pair(i)[0]] if arm == "real" else decoy_pair(i)
+            )
+            a, b = [
+                np.fromfile(
+                    work / "trace" / (name(arm, i, v, "plus") + ".sample"), "<f4"
+                )
+                for v in SUPPORTS
+            ]
+            values[arm].append(neighbor_energy(a, b, images, case["rows"]))
+    return values
+
+
+def patch_norms(work, branch, arm):
+    """Recover the applied half-difference of grip responses from packed patches.
+
+    The two signed patches share the local midpoint and carry the other
+    view's grip difference. Subtract signs, then subtract views. This
+    avoids requiring multi-GiB raw traces for later rescoring.
+    """
+    stamps = read(work / "patch/hashes.json")
+    norms = []
+    for i in PAIRS:
+        signed = []
+        for view in SUPPORTS:
+            signs = []
+            for sign in SIGNS:
+                stem = branch + "-" + name(arm, i, view, sign)
+                path = work / "patch" / (stem + ".patch")
+                if digest(path) != stamps[stem]["patch"]:
+                    raise ValueError("Changed transplant")
+                signs.append(np.fromfile(path, "<f4").astype(float))
+            signed.append(signs[0] - signs[1])
+        length = float(np.linalg.norm(signed[0] - signed[1]) / 2)
+        if not np.isfinite(length) or length <= 0:
+            raise ValueError("Invalid transplant magnitude")
+        norms.append(length)
+    return norms
 
 
 def challenge(root, base, previous, rank, kind):
@@ -127,9 +192,19 @@ def challenge(root, base, previous, rank, kind):
             result[branch] = {
                 "alternate_immediate": swap_metrics(*np.moveaxis(early, 2, 0)),
                 "alternate_final": swap_metrics(*np.moveaxis(final, 1, 0)),
+                "fixed_immediate_signed": by_depth[:, slot, 0].reshape(-1, 2).tolist(),
                 "held_fixed_signed_and_l2": by_depth[2 * SPLIT :].mean(axis=0).tolist(),
             }
-    report["median_control_ratio"] = float(
+    # Equalized probes still use the archived originals for T16 references.
+    # Their pre-clamp ratio is not a measure of the altered model input.
+    key = "median_control_ratio"
+    if (work / "centers.json").exists():
+        key = "original_median_control_ratio"
+        report["unchanged_neighbor_fraction"] = exterior(work)
+        for arm, branches in report["arms"].items():
+            for branch, record in branches.items():
+                record["transplant_l2"] = patch_norms(work, branch, arm)
+    report[key] = float(
         np.median([baseline["decoy", i] / baseline["real", i] for i in PAIRS])
     )
     save(work / "challenge.json", report)

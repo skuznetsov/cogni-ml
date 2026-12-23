@@ -115,7 +115,7 @@ def project(work, kind, runner):
             raise ValueError("Incomplete velocity stream")
 
 
-def measure(base, previous, root, kind):
+def measure(base, previous, root, kind, *, fixed_sites=None):
     work = root / kind / "trace"
     prev = previous / kind
     hashes = read(prev / "fields.json")
@@ -170,7 +170,7 @@ def measure(base, previous, root, kind):
     if max(errors) > 0.001:
         raise ValueError("Check final output head before selecting layers")
     real = np.array([[v["gaps"] for v in r["views"]] for r in data["real"]])
-    sites = select(real)
+    sites = select(real) if fixed_sites is None else fixed_sites
     save(root / kind / "profiles.json", dict(sites=sites, arms=data))
     print(kind, sites)
     for arm, cases in data.items():
