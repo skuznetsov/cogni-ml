@@ -218,7 +218,28 @@ def transplant(recipient, donor):
     return np.stack([mid + half, mid - half]).astype("<f4")
 
 
-def patch(base, previous, root, kind, runner):
+def signed_step(recipient, donor):
+    r, d = (np.asarray(x, dtype=np.float64) for x in (recipient, donor))
+    if r.shape != d.shape or len(r) != 2 or not np.isfinite([r, d]).all():
+        raise ValueError("Expected two matched finite sign pairs")
+    return 0.5 * ((d[0] - d[1]) - (r[0] - r[1]))
+
+
+def balanced_transplant(recipient, donor, target):
+    """Match the L2 displacement of each sign while keeping the local midpoint."""
+    r = np.asarray(recipient, dtype=np.float64)
+    diff = signed_step(r, donor)
+    norm = float(np.linalg.norm(diff))
+    if not np.isfinite(target) or not 0 < target <= norm:
+        raise ValueError("Degenerate or amplified intervention")
+    step = (target / norm) * diff
+    out = np.stack([r[0] + step, r[1] - step]).astype("<f4")
+    if any(abs(np.linalg.norm(x) / target - 1) > 1e-5 for x in out - r):
+        raise ValueError("Intervention lost precision in FP32")
+    return out
+
+
+def patch(base, previous, root, kind, runner, *, targets=None):
     work = root / kind / "patch"
     work.mkdir()
     ref = work.parent / "trace"
@@ -254,7 +275,11 @@ def patch(base, previous, root, kind, runner):
                 for view, other in zip(SUPPORTS, reversed(SUPPORTS)):
                     local = np.stack([x[slot] for x in inputs[view]])
                     donor = np.stack([x[slot] for x in inputs[other]])
-                    swapped = transplant(local, donor)
+                    swapped = (
+                        transplant(local, donor)
+                        if targets is None
+                        else balanced_transplant(local, donor, targets[branch][str(i)])
+                    )
                     if np.array_equal(swapped, local):
                         raise ValueError(f"Empty intervention for {arm} {i} {branch}")
                     for k, sign in enumerate(SIGNS):
@@ -308,6 +333,7 @@ def patch(base, previous, root, kind, runner):
             checks=[s for s, *_ in checks],
             self_swaps=len(sites),
             profiles=digest(work.parent / "profiles.json"),
+            **({"targets": targets} if targets is not None else {}),
         ),
     )
     print(

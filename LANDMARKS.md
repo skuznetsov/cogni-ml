@@ -6,6 +6,20 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab support and context at matched strength, 2026-12-23]
+
+[Complementary latent inputs and fixed branch norms](docs/scene_pivot_split.md).
+Qwen attention 21 on 016–023 retained 16/16 immediate T4 shifts on the
+unsplit attached input at reduced strength. Support-only gave 14/16 vs
+4/16 detached, context-only 10/16 vs 8/16. Both misses on 018 disappear
+under T16. On 020–023 support gave 8/8 vs context 2/8 attached.
+Ideogram FFN 26 shifted opposite the predicted direction in 15/16
+attached support-only cases. No final T4 signs flipped. Spatial masks
+leave contextual information in both partitions. Test adjacent rings
+against distant controls at fixed dose before attributing a unique
+mechanism. Recheck on changes to fixtures, weights, packing, midpoint,
+noise, grip, sites, scaling or readout. Keep experimental.
+
 ### [Scene Lab matched lever centers, 2026-12-22]
 
 [Byte-matched center tokens and frozen branch swaps](docs/scene_pivot_equal.md).

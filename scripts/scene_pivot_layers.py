@@ -75,7 +75,7 @@ def select(gaps):
     }
 
 
-def project(work, kind, runner):
+def project(work, kind, runner, *, expected_ids=None):
     """Only pass residual states through the output head. Never mix token rows."""
     runs = [j for j in read(work / "jobs.json") if "trace" in j]
     stamps = read(work / "hashes.json")
@@ -87,7 +87,10 @@ def project(work, kind, runner):
         for s in SIGNS
     ]
     actual = [j["id"] for j in runs]
-    if work.name == "patch":
+    if expected_ids is not None:
+        if actual != expected_ids or len(set(actual)) != len(actual) or not actual:
+            raise ValueError("Unexpected projection subset")
+    elif work.name == "patch":
         if sorted(actual) != sorted(
             b + "-" + stem for stem in base_ids for b in BRANCHES
         ):

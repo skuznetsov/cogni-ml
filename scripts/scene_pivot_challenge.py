@@ -201,9 +201,13 @@ def challenge(root, base, previous, rank, kind):
     if (work / "centers.json").exists():
         key = "original_median_control_ratio"
         report["unchanged_neighbor_fraction"] = exterior(work)
+        doses = read(work / "patch/verified.json").get("targets")
         for arm, branches in report["arms"].items():
             for branch, record in branches.items():
-                record["transplant_l2"] = patch_norms(work, branch, arm)
+                if doses is None:
+                    record["transplant_l2"] = patch_norms(work, branch, arm)
+                else:
+                    record["target_l2"] = [doses[branch][str(i)] for i in PAIRS]
     report[key] = float(
         np.median([baseline["decoy", i] / baseline["real", i] for i in PAIRS])
     )
