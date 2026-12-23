@@ -77,14 +77,22 @@ kernel void tc_queue_build(device const uint *status [[buffer(0)]],
     atomic_fetch_add_explicit(stats+5,1u,memory_order_relaxed);
 }
 
-// One SIMD group owns a dense leaf. Even lanes without a target must
-// broadcast sources: the other leaf can be wider. No reaction or atomics.
+// Independent groups stride through one dense leaf's source tiles. Each
+// owns a separate force/energy stripe; only integer diagnostics are shared.
+// Even lanes without a target broadcast sources from wider leaves.
+#ifndef TC_DENSE_GROUPS
+#define TC_DENSE_GROUPS 1
+#endif
 kernel void tc_queued_simd(device const float4 *sources [[buffer(0)]],
                          constant uint &end_rank [[buffer(1)]],
                          device const uint *offsets [[buffer(2)]],
                          device const uint2 *exceptions [[buffer(3)]],
                          device float4 *partial [[buffer(4)]],
+#if TC_DENSE_GROUPS == 1
                          device uint *tallies [[buffer(5)]],
+#else
+                         device atomic_uint *tallies [[buffer(5)]],
+#endif
                          device const uint *ids [[buffer(6)]],
                          device const uint *ranks [[buffer(7)]],
                          device const TCNode *nodes [[buffer(8)]],
@@ -104,7 +112,8 @@ kernel void tc_queued_simd(device const float4 *sources [[buffer(0)]],
                          device const uint2 *entries [[buffer(22)]],
                          uint group [[threadgroup_position_in_grid]],
                          uint lane [[thread_index_in_simdgroup]]) {
-    uint block = base+group*minimum, last = min(block+minimum,end_rank)-1;
+    uint part = group % TC_DENSE_GROUPS;
+    uint block = base+(group/TC_DENSE_GROUPS)*minimum, last = min(block+minimum,end_rank)-1;
     if (!dense[last]) return;
     uint key = keys[ids[last]], level = tc_first(depth), leaf = level+key;
     uint first = nodes[leaf].lo, width = nodes[leaf].hi-first;
@@ -112,6 +121,8 @@ kernel void tc_queued_simd(device const float4 *sources [[buffer(0)]],
     uint slot = min(key,first);
     uint4 head = heads[slot];
     bool queued = head.x != ~0u;
+    // An overflow recovers the full original list once, not once per part.
+    if (queued ? part >= head.z : part != 0) return;
     uint count = queued ? head.z : fields[leaf].near_count;
     uint start = queued ? head.x+head.y : slot*capacity;
     bool rewalk = !queued && count > capacity;
@@ -132,7 +143,7 @@ kernel void tc_queued_simd(device const float4 *sources [[buffer(0)]],
     float4 x = sources[safe], sum = 0, correction = 0;
     uint pairs = 0, error = 0;
     TCWalk walk = {1,1};
-    for (uint p = 0; rewalk || p < count; ++p) {
+    for (uint p = part; rewalk || p < count; p += queued ? TC_DENSE_GROUPS : 1u) {
         uint2 span;
         if (rewalk) {
             span = tc_rewalk_near(walk,key,depth,theta2,nodes,ids,ranks,offsets,exceptions,crossings,indexed);
@@ -159,9 +170,14 @@ kernel void tc_queued_simd(device const float4 *sources [[buffer(0)]],
         }
     }
     if (lane < width) {
-        partial[rank*stripes+1] = sum;
+        partial[rank*stripes+1+part] = sum;
+#if TC_DENSE_GROUPS == 1
         tallies[4*rank] = pairs;
         if (error) tallies[4*rank+2] = error;
+#else
+        atomic_fetch_add_explicit(tallies+4*rank,pairs,memory_order_relaxed);
+        if (error) atomic_store_explicit(tallies+4*rank+2,error,memory_order_relaxed);
+#endif
     }
 }
 

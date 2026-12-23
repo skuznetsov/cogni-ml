@@ -70,7 +70,7 @@ describe "queued mutual Coulomb near pairs" do
   end
 
   {% unless flag?(:cpu_only) %}
-    [:queued, :queued_simd].each do |mode|
+    [:queued, :queued_simd, :queued_simd2, :queued_simd4].each do |mode|
       it "routes only leaves with 16 through 32 sites in #{mode}" do
         pending!("no Metal device") unless ML::Metal::Device.init!
         [15, 16, 32, 33].each do |size|
@@ -120,9 +120,9 @@ describe "queued mutual Coulomb near pairs" do
           queued_compare(first, direct.evaluate(x))
           initial = queued.queued_spec_stats
           initial[6].should eq(2)
-          initial[4].should eq(mode == :queued_simd ? 4 : 3)
+          initial[4].should eq(mode == :queued ? 3 : 4)
           tally = queued.queued_spec_tallies
-          if mode == :queued_simd
+          if mode != :queued
             # The two dense leaves have 48 sites; each must visit all other
             # dense sites exactly once, with no reciprocal deposits.
             (0...q.size).each do |i|
@@ -186,6 +186,51 @@ describe "queued mutual Coulomb near pairs" do
         ensure
           queued.close
           reference.close
+        end
+      end
+
+      it "covers unequal dense leaves and sparse exclusions exactly once in #{mode}" do
+        pending!("no Metal device") unless ML::Metal::Device.init!
+        # Each octant has its own leaf. The dense leaves have different widths
+        # and tile counts, including incomplete tiles and empty partitions.
+        sizes = [16, 17, 21, 27, 32, 1, 7, 15]
+        x = sizes.each_with_index.flat_map do |size, octant|
+          (0...size).flat_map do |i|
+            [(octant & 1).to_f32 * 2 + i*0.006_f32,
+             ((octant >> 1) & 1).to_f32 * 2, ((octant >> 2) & 1).to_f32 * 2]
+          end
+        end.to_a
+        q = Array.new(sizes.sum) { |i| i.even? ? 0.1_f32 : -0.15_f32 }
+        pairs = [QueuePair.new(0, 16, 0.0, 0.0, 0.0),
+                 QueuePair.new(4, 55, 0.0, 0.0, 0.0),
+                 QueuePair.new(33, 113, 0.0, 0.0, 0.0),
+                 QueuePair.new(114, 130, 0.0, 0.0, 0.0),
+                 QueuePair.new(8, 120, 0.125, 0.0, 0.0)]
+        queued = QueueTree.new(q, mutual: true, theta: 0.01, depth: 2, near_mode: mode,
+          exceptions: pairs, index_exceptions: true)
+        direct = QueueTree.new(q, theta: 0.0, exceptions: pairs)
+        begin
+          result = queued.evaluate(x)
+          queued_compare(result, direct.evaluate(x))
+          stats = queued.queued_spec_stats
+          stats[5].should eq(0)
+          stats[6].should eq(5)
+          if mode != :queued
+            tally = queued.queued_spec_tallies
+            dense = sizes.select { |size| 16 <= size <= 32 }.sum
+            (0...q.size).count { |i| tally[4*i] == dense - 1 }.should eq(dense)
+            (0...q.size).each do |i|
+              tally[4*i].in?(0, dense - 1).should be_true
+              tally[4*i + 1].should eq(0)
+              tally[4*i + 2].should eq(0)
+            end
+            sparse = (0...q.size).sum { |i| tally[4*i + 3].to_i64 }
+            sparse.should be > 0
+            result.direct_interactions.should eq(dense.to_i64 * (dense - 1) + sparse)
+          end
+        ensure
+          queued.close
+          direct.close
         end
       end
 

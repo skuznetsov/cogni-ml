@@ -60,7 +60,7 @@ def summarize(rows, work, layout=LAYOUT):
     fields_time = times[:, :, names == "tc_cell_fields"]
     near_time = times[:, :, np.isin(names, ["tc_mutual", "tc_mutual_packed", "tc_symmetric"])]
     hybrid = "tc_queued" if "tc_queued_direct" in layout else "tc_hybrid"
-    dense = "tc_queued_simd" if "tc_queued_simd" in layout else hybrid
+    dense = next((name for name in layout if name.startswith("tc_queued_simd")), hybrid)
     if dense in layout:
         # Each rank batch issues both passes. Their counts are different;
         # combine elapsed times, not the numbers of pair evaluations.
@@ -121,11 +121,13 @@ def main():
     policy.add_argument("--symmetric", action="store_true", help="Compute each near pair once")
     policy.add_argument("--hybrid", action="store_true", help="Separate sparse and dense near passes")
     policy.add_argument("--queued", action="store_true", help="Reuse compact hybrid queues on skin hits")
-    policy.add_argument("--queued-simd", action="store_true", help="Use target-owned dense SIMD queues")
+    for key in ("queued-simd", "queued-simd2", "queued-simd4"):
+        policy.add_argument("--" + key, dest="directed", action="store_const", const=key,
+                            help="Use target-owned dense SIMD queues with 1, 2 or 4 groups per leaf")
     args = parser.parse_args()
-    queued = args.queued or args.queued_simd
+    queued = args.queued or args.directed is not None
     if (args.symmetric or args.hybrid or queued) and not args.index:
-        parser.error("--symmetric/--hybrid/--queued/--queued-simd require --crosses --index")
+        parser.error("near-pair policies require --crosses --index")
     if (args.bonded or args.index) and not args.crosses:
         parser.error("--bonded and --index require --crosses")
     xyz = (load_coordinates(args.cif_gz) * np.float32(0.1)).astype("<f4")
@@ -155,9 +157,9 @@ def main():
             layout.insert(-1, "tc_symmetric_finish")
             layout = ["tc_symmetric" if name == "tc_mutual_packed" else name for name in layout]
         if args.hybrid or queued:
-            command.append("--queued-simd" if args.queued_simd else ("--queued" if queued else "--hybrid"))
+            command.append("--" + args.directed if args.directed else ("--queued" if queued else "--hybrid"))
             prefix = "tc_queued" if queued else "tc_hybrid"
-            dense = "tc_queued_simd" if args.queued_simd else prefix
+            dense = "tc_" + args.directed.replace("-", "_") if args.directed else prefix
             if queued:
                 layout.insert(layout.index("tc_mutual_packed"), "tc_queue_build")
             layout.insert(-1, "tc_symmetric_finish")

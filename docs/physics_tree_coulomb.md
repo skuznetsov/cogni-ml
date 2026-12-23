@@ -831,6 +831,89 @@ the indexed2 time. Research only. The GPU was not exclusive. Recheck
 for other devices, partitions or workloads. Replay the evidence checks
 with `python3 RUN/verify.py RUN` as above.
 
+## Independent SIMD groups per dense leaf
+
+Run tag: `7st6-tree-simd-split-71466fa9-20261223T0332Z`. Compare indexed2,
+symmetric `:queued`, and directed queues with one, two and four
+independent 32-lane groups per leaf (`:queued_simd`, `:queued_simd2`,
+`:queued_simd4`). Keep sparse work, tree, charges, exclusions, potential,
+steps, and the 7ST6 workload above fixed. Split the source tiles, never
+the force law. Each partial has its own stripe. Require full coverage
+even with uneven tiles, empty partitions and both overflow paths.
+
+Predeclare two release processes per roster (zero or 160,968 exclusions),
+ten orders per process: five rotations of 0,1,4,2,3 and their reversals.
+One build and three hits per window. Check <=1e-5 relative frame deltas
+vs indexed2, per-rank dense counts, direct final forces and energy,
+32 Float64 rows, net force and masked group balance. Time whole windows
+including reduction, then profile separately. No default changes.
+
+### Split results on Apple M2 Max
+
+`--queued-split` on the release packing benchmark, with and without
+`--bonded`. Median GPU / wall ms per four-frame window; 20 windows per
+cell, 200 total. The GPU was not exclusive. Same 147,982 positions and
+synthetic charges as above, not a physical ribosome parameterization.
+
+| Mode | No exclusions | 160,968 exclusions |
+|---|---:|---:|
+| Indexed2 | 106.29 / 110.78 | 114.78 / 118.85 |
+| Symmetric queue | 205.96 / 210.31 | 236.62 / 241.39 |
+| Directed, 1 group | 262.98 / 266.89 | 267.66 / 271.82 |
+| Directed, 2 groups | 200.68 / 204.56 | 205.77 / 210.31 |
+| Directed, 4 groups | 180.37 / 185.07 | 185.36 / 189.82 |
+
+The two new modes stride through the same 1,287,161 dense tiles across
+4,593 dense leaves. No extra floating-point atomics or dispatches: the
+existing final pass combines stripes 1 through 2 or 4 with sparse stripe
+0. Only integer counts and error flags are shared. On overflow, group
+zero alone recovers the original list. No fallback on this workload.
+Each directed variant retained 677,052,146 dense and 602,181,664 sparse
+visits per final frame, with dense counts checked per target.
+
+Worst retained errors: relative force L2 and relative energy vs direct
+on each mode's final positions, net force divided by the sum of force
+norms over all retained frames, and the same ratio between two masked
+groups on the first hit (86,234 vs 61,748 sites).
+
+| Exclusions / mode | Force | Energy | Net | Group |
+|---|---:|---:|---:|---:|
+| None / indexed2 | 2.170e-4 | 6.476e-5 | 5.91e-10 | 4.48e-6 |
+| None / symmetric | 2.170e-4 | 6.583e-5 | 4.80e-10 | 4.34e-6 |
+| None / 1 group | 2.170e-4 | 6.648e-5 | 3.80e-10 | 3.28e-6 |
+| None / 2 groups | 2.170e-4 | 6.506e-5 | 3.13e-10 | 3.14e-6 |
+| None / 4 groups | 2.170e-4 | 6.577e-5 | 3.99e-10 | 5.02e-6 |
+| Bonded / indexed2 | 3.828e-4 | 2.559e-5 | 6.83e-10 | 4.51e-6 |
+| Bonded / symmetric | 3.828e-4 | 2.572e-5 | 7.85e-10 | 4.16e-6 |
+| Bonded / 1 group | 3.828e-4 | 2.613e-5 | 6.31e-10 | 5.69e-6 |
+| Bonded / 2 groups | 3.828e-4 | 2.600e-5 | 5.03e-10 | 3.85e-6 |
+| Bonded / 4 groups | 3.828e-4 | 2.596e-5 | 7.14e-10 | 5.52e-6 |
+
+All timed frame deltas vs indexed2 stayed below 2.72e-6. Relative L2
+against 32 independent Float64 rows stayed below 3.91e-4. Small group
+imbalance does not imply an exact group force: the masked vector error
+vs direct still reached 0.952%. Nor does a small net imply pairwise
+cancellation throughout the approximate tree.
+
+For a separate pairwise check, `RUN/pair_probe.cr` isolated one pair
+at a time among five dense leaves, including the diagonal, zero
+exclusions and nonzero replacements. All 15 cases per split mode had
+exactly opposing endpoint forces and zero spectator forces; maximum
+energy/component error divided by max(1, abs(reference)) was 9.29e-8
+or less vs the analytic Coulomb result. See `RUN/pair_probe.json`.
+
+Separate Metal profiles (`--crosses --index --queued-simd`, or suffix
+`2` / `4`, six sampled windows each) measured the dense pass at
+170.96 / 109.49 / 88.50 ms without exclusions and 171.05 / 109.27 /
+89.04 ms with them. Sparse times stayed at 44.50–44.61 and 45.69–45.82
+ms respectively; final reduction took 1.95–1.98 ms per window.
+
+Four groups beat symmetric queues in all 40 paired GPU windows and lost
+all 40 to indexed2. Median elapsed times were 1.70x and 1.61x indexed2.
+Research only; the dense-pass gain did not win the whole comparison.
+Recheck with other workloads or devices. Run `python3 RUN/verify.py RUN`
+from this checkout to check the raw profiles, counters and timing ledger.
+
 ## Earlier directed benchmark on Apple M2 Max
 
 Seven focused tests passed on Metal. Across two frames of 210 mixed sites,

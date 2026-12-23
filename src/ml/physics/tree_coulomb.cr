@@ -40,8 +40,17 @@ module ML::Physics
       @graphs = [] of Metal::ComputeGraph
     {% end %}
 
+    private def dense_groups
+      case @near_mode
+      when :queued_simd  then 1
+      when :queued_simd2 then 2
+      when :queued_simd4 then 4
+      else                    0
+      end
+    end
+
     private def queued_near?
-      @near_mode.in?(:queued, :queued_simd)
+      @near_mode == :queued || dense_groups > 0
     end
 
     private def split_near?
@@ -222,6 +231,8 @@ module ML::Physics
 
       private def pipeline(name)
         source = case
+                 when name.in?("queued_simd2", "queued_simd4")
+                   "#define TC_DENSE_GROUPS #{dense_groups}\n#define tc_queued_simd tc_#{name}\n" + QUEUED
                  when name.starts_with?("queue")     then QUEUED
                  when name.starts_with?("hybrid")    then HYBRID
                  when name.starts_with?("symmetric") then SYMMETRIC
@@ -391,7 +402,7 @@ module ML::Physics
           op.buffer(reserve(:queue_entries, 2*limit, StorageMode::Private), 8, Access::ReadWrite)
           op.buffer(b[:queue_stats], 9, Access::ReadWrite)
           op.value(@depth.to_u32, 10).value(near_capacity.to_u32, 11).value(limit.to_u32, 12)
-          op.value(@near_mode == :queued_simd ? 1_u32 : 0_u32, 13)
+          op.value(dense_groups > 0 ? 1_u32 : 0_u32, 13)
           op.dispatch_1d(leaves)
         end
       end
@@ -415,7 +426,8 @@ module ML::Physics
         name = @theta.zero? ? "direct" : (@mutual ? "mutual" : "walk")
         hybrid = split_near?
         symmetric = striped_near?
-        dense_threads = @near_mode == :queued_simd ? 32 : 128
+        groups = dense_groups
+        dense_threads = groups > 0 ? 32 : 128
         if hybrid
           kernel = pipeline(dense ? @near_mode.to_s : (queued_near? ? "queued_direct" : "hybrid_direct"))
           raise "unsupported hybrid SIMD layout" unless kernel.thread_execution_width == 32 && (!dense || kernel.max_total_threads_per_threadgroup >= dense_threads)
@@ -456,8 +468,9 @@ module ML::Physics
               end
               if dense
                 op.value(HYBRID_MIN.to_u32, 20)
-                op.threadgroup_memory(128 * 16) unless @near_mode == :queued_simd
-                op.dispatch_threadgroups({(count + HYBRID_MIN - 1) // HYBRID_MIN, 1, 1}, {dense_threads, 1, 1})
+                op.threadgroup_memory(128 * 16) if groups.zero?
+                blocks = (count + HYBRID_MIN - 1) // HYBRID_MIN
+                op.dispatch_threadgroups({blocks * Math.max(1, groups), 1, 1}, {dense_threads, 1, 1})
               else
                 op.dispatch_threadgroups({count, 1, 1}, {kernel.thread_execution_width, 1, 1})
               end
