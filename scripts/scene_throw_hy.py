@@ -37,6 +37,18 @@ ACTION = (
     "a small splash. Natural light, forest in the background, fixed camera."
 )
 
+SKIP_SEEDS = (9017, 35161, 52489)
+SKIP_ACTION = (
+    "A continuous documentary shot of a shirtless man wearing sunglasses "
+    "standing waist-deep in a wooded lake, skipping stones. He immediately "
+    "flicks a single small flat dark stone from his fingertips to the right "
+    "with a low sidearm throw. The same stone skims just above the lake, "
+    "touches the surface, bounces back into the air and skips repeatedly "
+    "across the water. Each time it touches down a tiny splash trails behind "
+    "it. The stone stays visible between the splashes. Natural light, forest "
+    "in the background, fixed camera, slow motion."
+)
+
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
@@ -69,9 +81,11 @@ def save_array(path, value):
     return sha(value.tobytes())
 
 
-def prepare(root, source, phases):
+def prepare(root, source, phases, *, skip_seed=None):
     from PIL import Image
 
+    if skip_seed is not None and skip_seed not in SKIP_SEEDS:
+        raise ValueError("Invalid skip seed")
     captions = read_json(phases)
     if set(captions) != set(KEYS) or not all(
         isinstance(captions[k], str) and captions[k].strip() for k in KEYS
@@ -86,7 +100,13 @@ def prepare(root, source, phases):
             raise FileExistsError(root / name)
     shutil.copyfile(source, root / "source.png")
     write_json(root / "phase-prompts.json", captions)
-    write_json(root / "prompts.json", {"reference": captions["held"], "action": ACTION})
+    write_json(
+        root / "prompts.json",
+        {
+            "reference": captions["held"],
+            "action": ACTION if skip_seed is None else SKIP_ACTION,
+        },
+    )
     write_json(
         root / "input.json",
         {
@@ -94,7 +114,7 @@ def prepare(root, source, phases):
             "source_sha256": file_sha(root / "source.png"),
             "phase_prompts_sha256": file_sha(root / "phase-prompts.json"),
             "prompts_sha256": file_sha(root / "prompts.json"),
-            "seed": SEED,
+            "seed": SEED if skip_seed is None else skip_seed,
             "latent_grid": GRID,
             "output_pixels": [PIXELS, PIXELS],
             "frames": 120,
@@ -113,7 +133,12 @@ def check_input(root):
     ):
         if file_sha(root / name) != record[key]:
             raise ValueError(f"Input changed: {name}")
-    if record["seed"] != SEED or record["latent_grid"] != list(GRID):
+    prompts = read_json(root / "prompts.json")
+    skip = prompts["action"] == SKIP_ACTION
+    if not skip and prompts["action"] != ACTION:
+        raise ValueError("Unknown action")
+    allowed_seeds = SKIP_SEEDS if skip else (SEED,)
+    if record["seed"] not in allowed_seeds or record["latent_grid"] != list(GRID):
         raise ValueError("Unexpected seed or grid")
     return record
 
@@ -266,11 +291,11 @@ def read_conditioning(root):
         or record["source_sha256"] != meta["image_sha256"]
     ):
         raise ValueError("Invalid image conditioning")
-    return torch.from_numpy(ref), texts
+    return torch.from_numpy(ref), texts, record["seed"]
 
 
-def noise_pair(torch, reference):
-    g = torch.Generator(device="cpu").manual_seed(SEED)
+def noise_pair(torch, reference, seed=SEED):
+    g = torch.Generator(device="cpu").manual_seed(seed)
     bank = torch.randn((1, 32, 720, *GRID[1:]), generator=g, dtype=torch.bfloat16)
     eps = torch.randn((1, 32, *GRID), generator=g, dtype=torch.bfloat16)
     clean = reference.permute(3, 0, 1, 2).unsqueeze(0)
@@ -291,8 +316,8 @@ def sample(root):
 
     if (root / "sample.npy").exists() or (root / "run.json").exists():
         raise FileExistsError("Refusing to overwrite sample")
-    reference, texts = read_conditioning(root)
-    history, noise = noise_pair(torch, reference)
+    reference, texts, seed = read_conditioning(root)
+    history, noise = noise_pair(torch, reference, seed)
     helpers, _, refiner, time_in, patch_layer, head = film.prelude()
     rope0 = helpers[-1].get_nd_rotary_pos_embed(
         [16, 56, 56], GRID, theta=256, use_real=True, device="mps"
@@ -361,7 +386,7 @@ def sample(root):
     write_json(
         root / "run.json",
         {
-            "seed": SEED,
+            "seed": seed,
             "reference_sha256": tensor_hash(reference),
             "history_sha256": tensor_hash(history),
             "noise_sha256": tensor_hash(noise),
@@ -489,7 +514,9 @@ def render(raw, target):
 
 
 def decode(root):
-    check_input(root)
+    record = check_input(root)
+    if read_json(root / "run.json")["seed"] != record["seed"]:
+        raise ValueError("Sample seed does not match the prepared input")
     native = root / "native"
     binary = native / "decode"
     if file_sha(binary) != read_json(native / "build.json")["binary_sha256"]:
@@ -534,14 +561,22 @@ def main():
     )
     p.add_argument("root", type=Path)
     p.add_argument("--source", type=Path)
+    p.add_argument(
+        "--skip-seed",
+        type=int,
+        choices=SKIP_SEEDS,
+        help="Prepare a skipping-stones trial",
+    )
     p.add_argument("--phases", type=Path)
     p.add_argument("--allow-gpu", action="store_true")
     args = p.parse_args()
     root = args.root.resolve()
+    if args.skip_seed is not None and args.stage != "prepare":
+        p.error("--skip-seed applies to prepare only")
     if args.stage == "prepare":
         if args.source is None or args.phases is None:
             p.error("prepare requires --source and --phases")
-        prepare(root, args.source, args.phases)
+        prepare(root, args.source, args.phases, skip_seed=args.skip_seed)
     elif args.stage == "build-decoder":
         build_decoder(root)
     else:

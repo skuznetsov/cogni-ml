@@ -144,6 +144,69 @@ such regions. Skin and reflections can pass, and small or blurred rocks
 can fail. Optional `review.json` bookmarks in the gallery are tied to
 the exact MP4 hashes and are never input to a model.
 
+## Low sidearm throw with repeated skips
+
+A separate three-seed I2V trial uses the same frame 25 square, the same
+cached image latents and the same reference caption as the high-arc trial.
+Only the action caption changes for seed 9017. It asks for one dark stone,
+an immediate low sidearm throw to the right, repeated skips with visible
+flight between splashes and a fixed camera in slow motion. Neither caption
+has numeric launch parameters. This changes the intended action and pacing
+as well as removing speed values, so it cannot isolate the effect of digits.
+The other two seeds resample both the history noise and the future noise.
+PixelUMM noise is fixed across decodes. Each clip has 120 generated frames
+at 24 fps and 416 × 416, after discarding 20 decoder overlap frames. The
+eight-step schedule and cache sigma are unchanged. Future footage, masks,
+tracks and frame-specific prompts are excluded from conditioning.
+
+**Test.** Follow one identifiable stone from the fingers through at least
+two water contacts, with renewed airborne motion after each. Count an exit
+from the frame separately from losing a candidate inside the frame. A splash
+alone, or two disconnected dark spots, cannot establish a skip. Inspect every
+frame of the final MP4 in order. The four bookmarks per run illustrate the
+review and use zero-based indices. They are not a tracker.
+
+**Framing control.** In the real
+[recording by TonyRaccoon](https://commons.wikimedia.org/wiki/File:Rock_skipping_in_slow_motion2.webm)
+([CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)), the source
+image is frame 25 cropped to `x=[687,987), y=[289,589)` and upscaled to
+512 × 512. Measured relative to frame 25, the stone is visibly separate by
++6, passes the fixed right crop edge around +62–64 and contacts water
+around +74 and +135 (2.47 s and 4.50 s at 30000/1001 fps). Both contacts
+are outside the square. The camera pans and brings spray back into view
+while the stone is farther right. These positions belong only to the
+held-out recording. The model can produce a different path and has no
+required time alignment with the real footage.
+
+**Observed.** We checked all 360 frames of the generated MP4s. The
+following are visual observations, not ground-truth object identities.
+
+| Seed | Review frames | What can be followed |
+| --- | --- | --- |
+| 9017 | 104, 107, 115, 119 | Separation around frame 106, then a steep rise. The small object blurs at 111–112. Spray forms near the palm with a candidate still high above it. No descent to the lake. |
+| 35161 | 2, 68, 99, 119 | A separate spinning disc is already visible on the right at frame 2. It travels left towards the hand, which still holds a dark shape. The disc approaches disturbed water at the end. No visible launch from the fingers or subsequent rise. |
+| 52489 | 2, 63, 94, 119 | A dark disc flickers above the hand on frames 2–6, then vanishes. Around frame 62 a disc appears at the water, rises past the hand and falls back along nearly the same line. Its incoming path is missing. |
+
+None of the three clips establishes a continuous track from the fingers
+through two skips. Only 9017 shows a clear release. The crop limits how
+much of the real flight fits in view, but fails to explain the launch
+errors inside the square. All twelve gallery stills matched their indexed
+MP4 frames pixel for pixel after sequential decoding.
+
+For 35161 the approximate disc centres in 416 × 416 pixels are (360, 204),
+(140, 300) and (75, 334) at 68, 99 and 119. These are local measurements on
+the reviewed object, using the light face at 68 and the dark face later.
+They establish the direction of that candidate only.
+
+For 9017 the history and input noise hashes match the high-arc control.
+The first denoising update already differs. Across successive temporal
+thirds of the saved latent grids (10 of 30 time planes per third), the RMS
+differences between prompts are 0.0457, 0.6152 and 0.8368. The
+mean absolute differences in the decoded MP4s (40 frames per third,
+all 8-bit channels) are 1.218, 8.862 and 15.685. The early similarity
+is present before decoding. Neither metric identifies the stone or
+isolates the cause of the delay.
+
 ## Reproduction
 
 Use this worktree on Apple Silicon with the existing native objects,
@@ -196,3 +259,43 @@ The report stage can be rerun after deleting the large raw branch streams,
 single-site patch tensors and scratch binaries. It checks the retained
 conditioning, source, clean predictions and decoded controls. Regenerating
 the fields or replaying interventions requires fresh raw traces.
+
+### Replaying the skipping-stones trial
+
+Use the same environment as above. Keep `A` pointed at the previous run and
+set `V` to an empty output directory on the same filesystem for all seeds.
+Reuse only the old clean image tensor and its receipt. Regenerate both
+caption embeddings, share them across seeds, and build the decoder once.
+The sampler checks each text embedding against its prompt and the image
+tensor against the source hash. If the old image cache is unavailable,
+run the full `encode` stage for 9017 instead of the image copy and
+`hy_box_prompt_encode.py` invocation.
+
+```sh
+for seed in 9017 35161 52489; do
+  "$py" scripts/scene_throw_hy.py prepare "$V/$seed" --skip-seed "$seed" \
+    --source "$P/frames/skip25.png" --phases "$A/prompts.json" || exit 1
+done
+cp "$A/hy/reference.npy" "$A/hy/reference.json" "$V/9017/"
+scripts/run_safe.sh "$TP" 600 54000 scripts/hy_box_prompt_encode.py "$V/9017" || exit 1
+"$TP" scripts/scene_throw_hy.py build-decoder "$V/9017" || exit 1
+for seed in 35161 52489; do
+  cp "$V/9017/reference.npy" "$V/9017/reference.json" "$V/9017/"*.text.* "$V/$seed/"
+  mkdir "$V/$seed/native"
+  ln "$V/9017/native/decode" "$V/$seed/native/decode"
+  cp "$V/9017/native/build.json" "$V/$seed/native/"
+done
+for seed in 9017 35161 52489; do
+  for stage in sample decode; do
+    scripts/run_safe.sh "$TP" 1800 56000 scripts/scene_throw_hy.py "$stage" "$V/$seed" --allow-gpu || exit 1
+  done
+done
+"$py" scripts/scene_skip_gallery.py "$V"
+```
+
+Open `$V/gallery/index.html` locally. For reviewed stills add an optional
+`$V/review.json` and rebuild the gallery. It maps each reviewed seed string
+to an object with `sha256` (the MP4 digest), `frames` (four strictly increasing
+`[zero_based_index, label]` pairs), and `note` (manual observations). The
+gallery checks timestamps and video hashes, then extracts the PNGs by
+sequential decoding. Review data never enters the sampler.
