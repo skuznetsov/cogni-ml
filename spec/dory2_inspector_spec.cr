@@ -120,6 +120,7 @@ private def write_dory_fixture(path : String, fault : Symbol = :none) : Nil
   specs = ML::Dory2::Inspector.expected_tensors(config).to_a.sort_by(&.[0])
   metadata["general.alignment"] = 3_u32 if fault == :alignment
   metadata["dory2.num_loops"] = 0_u32 if fault == :metadata
+  metadata["general.description"] = "" if fault == :window_boundary
   specs.pop if fault == :missing
   if fault == :extra
     specs << {"extra.weight", ML::Dory2::TensorSpec.new([1_i64], ML::GGUF::TensorType::F32)}
@@ -132,7 +133,11 @@ private def write_dory_fixture(path : String, fault : Symbol = :none) : Nil
   io.write_bytes((metadata.size + (fault == :duplicate_key ? 1 : 0)).to_u64, IO::ByteFormat::LittleEndian)
   metadata.each do |key, value|
     write_dory_string(io, key)
-    if fault == :bad_value_type && key == "general.architecture"
+    if fault == :window_boundary && key == "general.description"
+      # Put the first tensor's eight-byte name length across the read window.
+      padding = 64 * 1024 - 3 - io.size - 4 - 8
+      write_dory_value(io, ("x" * padding).as(ML::GGUF::Value))
+    elsif fault == :bad_value_type && key == "general.architecture"
       io.write_bytes(99_u32, IO::ByteFormat::LittleEndian)
     elsif fault == :huge_array && key == "tokenizer.ggml.tokens"
       io.write_bytes(9_u32, IO::ByteFormat::LittleEndian)
@@ -192,6 +197,18 @@ private def write_dory_fixture(path : String, fault : Symbol = :none) : Nil
 end
 
 describe ML::Dory2::Inspector do
+  it "reads descriptor fields across the bounded header window" do
+    File.tempfile("dory2-window", ".gguf") do |file|
+      write_dory_fixture(file.path, :window_boundary)
+      inspector = ML::Dory2::Inspector.new(file.path)
+      begin
+        inspector.tensors.size.should eq(ML::Dory2::Inspector.expected_tensors(inspector.config).size)
+      ensure
+        inspector.close
+      end
+    end
+  end
+
   it "validates a complete synthetic inventory without materializing weights" do
     File.tempfile("dory2-inspector", ".gguf") do |file|
       write_dory_fixture(file.path)

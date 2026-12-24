@@ -10,33 +10,72 @@ module ML::Dory2
   end
 
   # Bound the existing GGUF reader's allocations before it parses untrusted
-  # counts. Tensor payloads are never read by this pass.
+  # counts. A fixed-size window may read ahead into the tensor data.
   private class HeaderGuard
     MAX_HEADER = 256_i64 * 1024 * 1024
     MAX_STRING = 16_u64 * 1024 * 1024
     MAX_ARRAY  = 2_000_000_u64
 
+    # Keep file position in memory. Tokenizer vocabularies contain hundreds of
+    # thousands of strings, so seeking for each skipped string is expensive.
+    private class Cursor
+      getter pos = 0_i64
+      @limit : Int64
+
+      def initialize(@io : File)
+        @limit = Math.min(@io.size.to_i64, MAX_HEADER)
+        @buffer = Bytes.new(64 * 1024)
+        @buffer_start = 0_i64
+        @buffer_length = 0_i32
+      end
+
+      def skip(length : UInt64) : Nil
+        if length > (@limit - @pos).to_u64
+          raise ArgumentError.new("Invalid or oversized GGUF header")
+        end
+        @pos += length.to_i64
+      end
+
+      def read_u32 : UInt32
+        IO::ByteFormat::LittleEndian.decode(UInt32, take(4))
+      end
+
+      def read_u64 : UInt64
+        IO::ByteFormat::LittleEndian.decode(UInt64, take(8))
+      end
+
+      def read_name(length : Int32) : String
+        String.new(take(length))
+      end
+
+      private def take(length : Int32) : Bytes
+        raise IO::EOFError.new if length > @limit - @pos
+        offset = @pos - @buffer_start
+        if offset < 0 || offset + length > @buffer_length
+          @io.seek(@pos)
+          @buffer_start = @pos
+          @buffer_length = Math.min(@buffer.size.to_i64, @limit - @pos).to_i32
+          @io.read_fully(@buffer[0, @buffer_length])
+          offset = 0_i64
+        end
+        @pos += length
+        @buffer[offset.to_i32, length]
+      end
+    end
+
     def self.check(path : String) : Nil
       File.open(path, "rb") do |io|
-        size = io.size
-        read_u32 = -> { io.read_bytes(UInt32, IO::ByteFormat::LittleEndian) }
-        read_u64 = -> { io.read_bytes(UInt64, IO::ByteFormat::LittleEndian) }
-        skip = ->(length : UInt64) do
-          limit = Math.min(size, MAX_HEADER)
-          if io.pos > limit || length > (limit - io.pos).to_u64
-            raise ArgumentError.new("Invalid or oversized GGUF header")
-          end
-          io.seek(length.to_i64, IO::Seek::Current)
-        end
+        cursor = Cursor.new(io)
+        read_u32 = -> { cursor.read_u32 }
+        read_u64 = -> { cursor.read_u64 }
+        skip = ->(length : UInt64) { cursor.skip(length) }
         read_string = ->(name : Bool) do
           length = read_u64.call
           max = name ? 4096_u64 : MAX_STRING
           raise ArgumentError.new("Oversized GGUF string") if length > max
           if name
             raise ArgumentError.new("Empty GGUF name") if length == 0
-            bytes = Bytes.new(length.to_i32)
-            io.read_fully(bytes)
-            value = String.new(bytes)
+            value = cursor.read_name(length.to_i32)
             raise ArgumentError.new("Invalid GGUF name") unless value.valid_encoding?
             value
           else
@@ -91,7 +130,7 @@ module ML::Dory2
           else
             skip_value.call(type)
           end
-          raise ArgumentError.new("Oversized GGUF header") if io.pos > MAX_HEADER
+          raise ArgumentError.new("Oversized GGUF header") if cursor.pos > MAX_HEADER
         end
         names = Set(String).new
         tensor_count.times do
@@ -111,7 +150,7 @@ module ML::Dory2
           raise ArgumentError.new("Unsupported Dory tensor type #{type} for #{name}") unless type == 0 || type == 30
           offset = read_u64.call
           raise ArgumentError.new("Invalid tensor offset for #{name}") if offset > Int64::MAX.to_u64
-          raise ArgumentError.new("Oversized GGUF header") if io.pos > MAX_HEADER
+          raise ArgumentError.new("Oversized GGUF header") if cursor.pos > MAX_HEADER
         end
       end
     rescue ex : IO::EOFError
