@@ -1,0 +1,127 @@
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+// One group: 32 query rows for one head; four SIMD groups each own 8 rows.
+// Cache is the dory2_kv_append layout, with 512 half4s per position.
+// Q is FP32 and packed with stride 11264; output is packed with stride 3072.
+kernel void dory2_attention_prefill(device const float *q [[buffer(0)]],
+                                   device const half4 *cache [[buffer(1)]],
+                                   device float *out [[buffer(2)]],
+                                   constant uint &pos [[buffer(3)]],
+                                   constant uint &rows [[buffer(4)]],
+                                   uint2 group [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]],
+                                   uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint h = group.x, q0 = group.y * 32u;
+    // Uniform guard, before any threadgroup barriers.
+    if (h >= 24u || q0 >= rows) return;
+    const uint fm = ((lane / 4u) & 4u) + ((lane / 2u) % 4u);
+    const uint fn = ((lane / 4u) & 2u) * 2u + (lane % 2u) * 2u;
+    const uint row = q0 + sg * 8u + fm;
+    // Replicate the last real query for tail SIMD elements; never write it.
+    const uint safe_row = min(row, rows - 1u);
+    const uint position = pos + safe_row;
+    const uint key_end = pos + min(q0 + 32u, rows);
+
+    using Matrix = simdgroup_matrix<float, 8, 8>;
+    Matrix query[16], output[16];
+    #pragma clang loop unroll(full)
+    for (uint db = 0; db < 16u; ++db) {
+        const uint qi = safe_row * 11264u + h * 128u + db * 8u + fn;
+        query[db].thread_elements()[0] = q[qi];
+        query[db].thread_elements()[1] = q[qi + 1u];
+        output[db] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    }
+    threadgroup float key_stage[128u * 16u];
+    threadgroup float value_stage[16u * 128u];
+    float maximum = -INFINITY, denominator = 0.0f;
+    const float scale = 0.08838834764831845f;
+    for (uint key0 = 0; key0 < key_end; key0 += 16u) {
+        // Each thread loads contiguous half4s. Transpose K for Q*K^T.
+        for (uint item = tid; item < 16u * 32u; item += 128u) {
+            const uint k = key0 + item / 32u;
+            const uint channel4 = item % 32u;
+            half4 kh = half4(0.0h), vh = half4(0.0h);
+            if (k < key_end) {
+                const uint base = k * 512u + (h / 3u) * 32u + channel4;
+                kh = cache[base];
+                vh = cache[base + 256u];
+            }
+            const uint d = channel4 * 4u, col = item / 32u;
+            key_stage[(d + 0u) * 16u + col] = float(kh.x);
+            key_stage[(d + 1u) * 16u + col] = float(kh.y);
+            key_stage[(d + 2u) * 16u + col] = float(kh.z);
+            key_stage[(d + 3u) * 16u + col] = float(kh.w);
+            const uint vi = col * 128u + d;
+            value_stage[vi + 0u] = float(vh.x);
+            value_stage[vi + 1u] = float(vh.y);
+            value_stage[vi + 2u] = float(vh.z);
+            value_stage[vi + 3u] = float(vh.w);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        Matrix score[2];
+        #pragma clang loop unroll(full)
+        for (uint kb = 0; kb < 2u; ++kb) {
+            score[kb] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+            #pragma clang loop unroll(full)
+            for (uint db = 0; db < 16u; ++db) {
+                Matrix key;
+                simdgroup_load(key, key_stage + db * 8u * 16u + kb * 8u, 16u);
+                simdgroup_multiply_accumulate(score[kb], query[db], key, score[kb]);
+            }
+        }
+        float row_max = -INFINITY;
+        #pragma clang loop unroll(full)
+        for (uint kb = 0; kb < 2u; ++kb) {
+            #pragma clang loop unroll(full)
+            for (uint e = 0; e < 2u; ++e) {
+                const uint key = key0 + kb * 8u + fn + e;
+                const float s = key <= position ? score[kb].thread_elements()[e] * scale : -INFINITY;
+                score[kb].thread_elements()[e] = s;
+                row_max = max(row_max, s);
+            }
+        }
+        // The two lanes in each pair and their xor-8 partners own the same row.
+        row_max = max(row_max, simd_shuffle_xor(row_max, 1u));
+        row_max = max(row_max, simd_shuffle_xor(row_max, 8u));
+        const float next = max(maximum, row_max);
+        const float rescale = precise::exp(maximum - next);
+        float tile_sum = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint kb = 0; kb < 2u; ++kb) {
+            #pragma clang loop unroll(full)
+            for (uint e = 0; e < 2u; ++e) {
+                const float prob = precise::exp(score[kb].thread_elements()[e] - next);
+                score[kb].thread_elements()[e] = prob;
+                tile_sum += prob;
+            }
+        }
+        tile_sum += simd_shuffle_xor(tile_sum, 1u);
+        tile_sum += simd_shuffle_xor(tile_sum, 8u);
+        denominator = denominator * rescale + tile_sum;
+        maximum = next;
+        #pragma clang loop unroll(full)
+        for (uint db = 0; db < 16u; ++db) {
+            output[db].thread_elements()[0] *= rescale;
+            output[db].thread_elements()[1] *= rescale;
+            #pragma clang loop unroll(full)
+            for (uint kb = 0; kb < 2u; ++kb) {
+                Matrix value;
+                simdgroup_load(value, value_stage + kb * 8u * 128u + db * 8u, 128u);
+                simdgroup_multiply_accumulate(output[db], score[kb], value, output[db]);
+            }
+        }
+        // Protect both stages from overwrite by the next key tile.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (row < rows) {
+        #pragma clang loop unroll(full)
+        for (uint db = 0; db < 16u; ++db) {
+            const uint oi = row * 3072u + h * 128u + db * 8u + fn;
+            out[oi] = output[db].thread_elements()[0] / denominator;
+            out[oi + 1u] = output[db].thread_elements()[1] / denominator;
+        }
+    }
+}

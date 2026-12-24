@@ -146,6 +146,10 @@ RUN_SAFE_PASSTHROUGH_STDIO=1 scripts/run_safe.sh "$REF" 600 32768 \
 Run GPU jobs serially. Record the exact input, loop count, flash setting,
 device, memory pressure and background load when interpreting timings.
 This harness does not measure a 256K context or free-running generation.
+Use `--reference-flash` with `bench_prefill.py` or `check_chats.sh` to
+select the optimized reference for the [tiled prefill comparison](dory2.md#tiled-causal-attention-for-prefill).
+Both tools check that the pinned binary confirms Flash Attention in its log.
+Without this flag they keep the original non-flash reference.
 
 ## Recorded verification
 

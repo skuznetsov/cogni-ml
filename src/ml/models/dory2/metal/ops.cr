@@ -34,6 +34,7 @@ module ML::Dory2::Metal
   struct Ops
     private SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/decoder.metal") }}
     private BF16   = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/projection.metal") }}
+    private FLASH  = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_prefill.metal") }}
     private MATRIX = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/prefill.metal") }}
     getter encoder : ML::Metal::ComputeEncoder
 
@@ -248,6 +249,18 @@ module ML::Dory2::Metal
         partials.bind(@encoder, 0)
         output.storage.bind(@encoder, 1, ML::Metal::BufferAccess::Write)
         @encoder.dispatch_threadgroups({24, 1, 1}, {32, 1, 1})
+      elsif !@strict_prefill && n >= 32
+        pipeline = ML::Metal::PipelineCache.get_or_compile("dory2_attention_prefill", FLASH)
+        unless pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= 128
+          raise "Unsupported SIMD layout for dory2_attention_prefill"
+        end
+        @encoder.set_pipeline(pipeline)
+        q.storage.bind(@encoder, 0)
+        cache.bind(@encoder, 1)
+        output.storage.bind(@encoder, 2, ML::Metal::BufferAccess::Write)
+        @encoder.set_value(pos.to_u32, 3)
+        @encoder.set_value(n.to_u32, 4)
+        @encoder.dispatch_threadgroups({24, (n + 31) // 32, 1}, {128, 1, 1})
       else
         kernel("dory2_attention", q.storage, cache, output.storage)
         @encoder.set_value(pos.to_u32, 3)

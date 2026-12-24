@@ -129,12 +129,12 @@ require "spec"
 
           # Compare the optimized path and a subsequent decode against
           # strict execution. Include a one-row tail and a long attention prefix.
-          strict = DorySession.new(weights, 2, 825, strict_prefill: true)
+          strict = DorySession.new(weights, 2, 2049, strict_prefill: true)
           begin
-            fast = DorySession.new(weights, 2, 825)
+            fast = DorySession.new(weights, 2, 2049)
             begin
-              stream = Array(Int32).new(824) { |i| (i * 137 + 1) % 131072 }
-              [2, 5, 8, 9, 16, 17, 28, 32, 33, 48, 49, 64, 95, 96, 128, 255, 256, 257, 512, 824].each do |n|
+              stream = Array(Int32).new(2048) { |i| (i * 137 + 1) % 131072 }
+              [2, 5, 8, 9, 16, 17, 28, 32, 33, 48, 49, 64, 95, 96, 128, 255, 256, 257, 512, 824, 2048].each do |n|
                 ids = stream.first(n)
                 strict.reset
                 fast.reset

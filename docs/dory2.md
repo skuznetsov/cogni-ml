@@ -258,6 +258,103 @@ following token met the same numeric and greedy requirements as GEMM.
 All 39 free-running IDs still matched. The known batched reference mismatch
 at history index 21 remained the only failed trace.
 
+## Tiled causal attention for prefill
+
+The [Metal implementation](../src/ml/metal/kernels/dory2/attention_prefill.metal)
+adapts the FP32 fragment layout in
+[Inkling 2 Mini](../src/ml/metal/kernels/inkling2/inkling2_prefill_flash.metal).
+A group of 128 threads processes 32 queries for one head, sharing 16 keys
+and values per tile. It expands the FP16 cache into 16 KiB of threadgroup
+memory. Matrix products, queries, probabilities and streaming softmax
+statistics stay in FP32. Each row masks its own future positions. This
+path runs on chunks of at least 32 tokens. Shorter multirow chunks keep
+the original kernel. Single-row appends follow the decode rules above.
+Use `--strict-prefill` to disable both attention optimizations and GEMM.
+
+The GPU/reference suite passed 28 examples and CPU-only passed 19.
+The shader test compares the original and tiled attention at nonzero
+offsets with nonuniform inputs, poisoned future rows, extreme logits,
+tail groups and an append ending at position 4095. The full checkpoint
+test includes a 2048-token prompt, a follow-up token and replay after
+reset. The optimized path matched all 224 greedy predictions and ordered
+top-five lists against strict execution with maximum absolute error
+0.001845 and maximum per-row relative L2 0.0001382. The same lone
+history mismatch with the batched, non-flash reference remained.
+
+For a performance comparison with both engines using tiled attention,
+enable Flash Attention in the pinned reference explicitly. The scripts
+reject a run if the reference log does not confirm activation. The original
+non-flash traces remain the fixed numeric control.
+
+```sh
+python3 scripts/dory2_reference/bench_prefill.py "$DORY2_GGUF" "$REF" \
+  --reference-flash --lengths 32 2048 824 256 512 --repeat 3
+scripts/dory2_reference/check_chats.sh "$DORY2_GGUF" "$REF" --reference-flash
+```
+
+On the same M2 Max, one warmup and three timed repetitions with the
+repeated Unicode IDs gave these median rates. The process order alternated
+between lengths. System memory was 91% free before and after the run.
+The highest observed background CPU usage at these endpoints was 6.8%.
+
+| Tokens | Native prefill tok/s | llama.cpp prefill tok/s | Native decode tok/s | llama.cpp decode tok/s |
+|---:|---:|---:|---:|---:|
+| 32 | 397.58 | 269.51 | 25.26 | 28.15 |
+| 256 | 666.64 | 614.59 | 25.75 | 27.47 |
+| 512 | 667.75 | 655.32 | 25.29 | 27.91 |
+| 824 | 644.34 | 667.24 | 25.12 | 27.94 |
+| 2048 | 618.06 | 583.00 | 24.72 | 27.20 |
+
+An earlier 2048-token run slowed down in both engines, to 426.33 native
+and 393.03 tok/s with reference flash disabled. The unchanged non-flash
+reference had reached 662.81 tok/s in the quantization probe below.
+The cause of the slowdown was not established. The long-prompt ranking
+is sensitive to run conditions.
+
+### Held-out code prompt
+
+Take the first 2048 Dory token IDs of the Crystal code fixture from
+the [macOS benchmark](../benchmarks/macos/runner.cr). The compact JSON
+array of IDs has SHA-256
+`a110a21f9e306a26da97d50722f478a53b2464a3fd0274ccc16415ddcd004878`.
+Use a warm resident session reset to position zero.
+
+```sh
+export FIXTURE_IDS="$(mktemp)"
+fixture="$(git show b3bb0b5c:benchmarks/macos/runner.cr | sed -n '/^private def fixtures /,/^end$/p')"
+scripts/run_safe.sh "$(command -v crystal)" 90 8192 eval -Dcpu_only "
+require \"./src/ml/models/dory2/tokenizer\"
+$fixture
+gguf = ML::GGUF::GGUFFile.new(ENV[\"DORY2_GGUF\"], mmap_tensors: false)
+ids = ML::Dory2::Tokenizer.new(gguf).encode(fixtures[\"code\"]).first(2048)
+File.write(ENV[\"FIXTURE_IDS\"], ids.join(\",\"))
+"
+python3 scripts/dory2_reference/bench_prefill.py "$DORY2_GGUF" "$REF" \
+  --reference-flash --ids-file "$FIXTURE_IDS" --lengths 2048 --repeat 3
+rm "$FIXTURE_IDS"
+```
+
+The same one-warmup, three-sample run on code gave the following times
+and rates. The native engine and flash-enabled BF16 reference ran first. Subsequent
+controls used the same token IDs and model settings. System memory was
+91% free at the endpoints. The eight steps after prefill used forced IDs.
+
+| Engine and weights | Prefill min / median ms | Prefill tok/s | Decode tok/s |
+|---|---:|---:|---:|
+| Native BF16 with tiled attention | 3418.85 / 3470.80 | 590.07 | 24.35 |
+| llama.cpp BF16, flash enabled | 3574.22 / 3736.58 | 548.09 | 27.09 |
+| llama.cpp BF16, flash disabled | 3708.62 / 3710.33 | 551.97 | 26.06 |
+| Native BF16 before tiled attention, `b3bb0b5c` | 3405.02 / 3657.65 | 559.92 | 24.56 |
+| Native BF16 with tiled attention, repeat | 3363.26 / 3544.03 | 577.87 | 24.53 |
+| llama.cpp Q4_K_M, flash enabled | 3591.44 / 3613.06 | 566.83 | 48.66 |
+
+In a separate greedy run, all 32 continuation IDs agreed between native
+BF16 and both flash-enabled reference files. Native BF16 also matched
+39/39 generated IDs in seven chats with reference flash enabled and with
+it disabled. The code sample is repetitive and the test suite is small.
+The differences in prompt throughput and greedy agreement do not establish
+a general ranking across tasks or precision settings.
+
 ## Throughput targets and a Q4_K_M reference probe
 
 For L=2 the 52 physical layers execute 76 times. Count the matrix work

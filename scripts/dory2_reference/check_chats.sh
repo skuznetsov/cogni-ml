@@ -1,8 +1,11 @@
 #!/bin/bash
 # Offline check. The reference receives the tokenized prompt only.
 set -euo pipefail
-if [ "$#" -ne 2 ]; then
-  echo "Usage: $0 MODEL.gguf PATH_TO_DORY2_REFERENCE" >&2
+reference_flash=0
+if [[ $# == 3 && $3 == --reference-flash ]]; then
+  reference_flash=1
+elif [[ $# != 2 ]]; then
+  echo "Usage: $0 MODEL.gguf PATH_TO_DORY2_REFERENCE [--reference-flash]" >&2
   exit 2
 fi
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -27,10 +30,14 @@ check_chat() {
   actual="${line##* generated_ids=}"
   [[ "$prompt" =~ ^prompt_ids=[0-9]+(,[0-9]+)*$ && "$actual" =~ ^[0-9]+(,[0-9]+)*$ ]] || return 1
   "$safe" "$ref" 120 16384 --model "$model" --loops 2 --ids "${prompt#prompt_ids=}" \
-    --greedy 32 > "$work/reference" 2>&1 || {
+    --flash "$reference_flash" --greedy 32 > "$work/reference" 2>&1 || {
       tail -10 "$work/reference" >&2
       return 1
     }
+  if [[ "$reference_flash" == 1 ]] && ! LC_ALL=C grep -Eq '^llama_context: flash_attn[[:space:]]+=[[:space:]]+enabled$' "$work/reference"; then
+    echo "The reference did not confirm Flash Attention" >&2
+    return 1
+  fi
   expected="$(LC_ALL=C sed -n 's/^generated_ids=//p' "$work/reference")"
   [[ "$expected" =~ ^[0-9]+(,[0-9]+)*$ ]] || return 1
   IFS=, read -r -a a <<< "$actual"
