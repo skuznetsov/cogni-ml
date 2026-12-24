@@ -270,7 +270,120 @@ end
     end
   end
 
+  # Run an entire command chain with identical inputs for each GPU variant.
+  # All returned arrays are copied before the GPU resources are released.
+  private def gdp_gpu_variant(c : GDPConfig, f : GDPFixture, history : Array(Float32),
+                              state : Array(Float32), count : Int32, fused : Bool, traced : Bool)
+    buffers = [] of ML::MetalBuffer
+    block = nil.as(GDPMetal?)
+    begin
+      gpu = fused ? GDPMetal.new(c, fused: true) : GDPMetal.new(c)
+      block = gpu
+      gpu.fused?.should eq(fused)
+      gdp_restore(gpu, history, state)
+      mixed = [] of Float32
+      z = [] of Float32
+      alpha = [] of Float32
+      beta = [] of Float32
+      count.times do |t|
+        m, zz, aa, bb = f.input(t)
+        mixed.concat(m)
+        z.concat(zz)
+        alpha.concat(aa)
+        beta.concat(bb)
+      end
+      upload = ->(values : Array(Float32)) do
+        buf = ML::MetalBuffer.from_array(values)
+        buffers << buf
+        buf
+      end
+      m_buf = upload.call(mixed)
+      z_buf = upload.call(z)
+      a_buf = upload.call(alpha)
+      b_buf = upload.call(beta)
+      conv_buf = upload.call(f.conv)
+      bias_buf = upload.call(f.bias)
+      ssm_buf = upload.call(f.a)
+      norm_buf = upload.call(f.norm)
+      workspace = ML::MetalBuffer.new(gpu.workspace_bytes)
+      output = ML::MetalBuffer.new(count.to_i64 * c.value_dim * 4)
+      buffers.concat([workspace, output])
+      trace_buf = traced ? ML::MetalBuffer.new(count.to_i64 * gpu.trace_bytes) : nil
+      buffers << trace_buf if trace_buf
+      trace_floats = (gpu.trace_bytes // 4).to_i32
+      start = 0
+      ([1, 3, 4, 5, 31, 32, 33, 127, 128, 129].select { |n| n < count } + [count]).each do |finish|
+        command = ML::Metal::CommandBuffer.new
+        encoder = ML::Metal::ComputeEncoder.new(command, concurrent: true)
+        begin
+          (start...finish).each do |t|
+            trace_view = trace_buf.try { |buf| GDPView.new(buf).slice(t * trace_floats, trace_floats) }
+            gpu.encode_core(encoder,
+              GDPView.new(m_buf).slice(t * c.mixed_dim, c.mixed_dim),
+              GDPView.new(z_buf).slice(t * c.value_dim, c.value_dim),
+              GDPView.new(a_buf).slice(t * c.value_heads, c.value_heads),
+              GDPView.new(b_buf).slice(t * c.steps * c.value_heads, c.steps * c.value_heads),
+              GDPView.new(conv_buf), GDPView.new(bias_buf), GDPView.new(ssm_buf), GDPView.new(norm_buf),
+              GDPView.new(output).slice(t * c.value_dim, c.value_dim), GDPView.new(workspace), trace_view)
+          end
+        ensure
+          encoder.end_encoding
+        end
+        command.commit_and_wait
+        start = finish
+      end
+      {
+        output.read(count * c.value_dim),
+        trace_buf.try { |buf| buf.read(count * trace_floats) } || [] of Float32,
+        gdp_private_read(gpu.history),
+        gdp_private_read(gpu.state),
+      }
+    ensure
+      block.try &.close
+      buffers.reverse_each &.release
+    end
+  end
+
   describe ML::Dory2::Metal::GDPBlock do
+    it "checks fused updates against baseline GPU at SIMD and model boundaries" do
+      pending!("Set DORY2_GPU_TESTS=1 to run the Metal A/B differential") unless ENV["DORY2_GPU_TESTS"]? == "1"
+      lease = ML::Metal::ProcessLease.acquire
+      begin
+        pending!("Metal device unavailable") unless ML::Metal::Device.init!
+        expect_raises(ArgumentError) { GDPMetal.new(GDPConfig.new(65, 1, 2, 2), fused: true) }
+        expect_raises(ArgumentError) { GDPMetal.new(GDPConfig.new(64, 1, 2, 2, 2), fused: true) }
+        configs = [1, 31, 32, 33, 63, 64].map { |k| GDPConfig.new(k, 2, 3, 6) }
+        configs << GDPConfig.new
+        max_output = 0.0_f32
+        max_trace = 0.0_f32
+        configs.each do |c|
+          f = GDPFixture.new(c)
+          history, initial = gdp_seed(c)
+          count = c.value_heads == 96 ? 3 : (c.key_size == 33 ? 129 : 5)
+          baseline = gdp_gpu_variant(c, f, history, initial, count, false, true)
+          fused = gdp_gpu_variant(c, f, history, initial, count, true, true)
+          quiet = gdp_gpu_variant(c, f, history, initial, count, true, false)
+          {baseline, fused, quiet}.each do |result|
+            {result[0], result[1], result[2], result[3]}.each do |values|
+              values.all?(&.finite?).should be_true
+            end
+          end
+          max_output = Math.max(max_output, gdp_delta(baseline[0], fused[0]))
+          max_output = Math.max(max_output, gdp_delta(fused[0], quiet[0]))
+          max_trace = Math.max(max_trace, gdp_delta(baseline[1], fused[1]))
+          gdp_delta(baseline[2], fused[2]).should eq(0.0_f32)
+          gdp_delta(fused[2], quiet[2]).should eq(0.0_f32)
+          max_trace = Math.max(max_trace, gdp_delta(baseline[3], fused[3]))
+          gdp_delta(fused[3], quiet[3]).should be < 2.0e-6_f32
+        end
+        max_output.should be < 2.0e-5_f32
+        max_trace.should be < 2.0e-5_f32
+        puts "Dory2 GDP Metal A/B: max output error=#{max_output}, max state/trace error=#{max_trace}"
+      ensure
+        lease.close
+      end
+    end
+
     it "matches scalar traces and persistent state through uneven command chunks" do
       pending!("Set DORY2_GPU_TESTS=1 to run the Metal differential") unless ENV["DORY2_GPU_TESTS"]? == "1"
       lease = ML::Metal::ProcessLease.acquire

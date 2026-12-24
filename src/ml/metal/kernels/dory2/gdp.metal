@@ -127,6 +127,73 @@ kernel void dory2_gdp_delta(
     if (trace_enabled) trace[steps * vd * key_size + step * vd + row] = out;
 }
 
+// One 32-lane SIMD group owns a state row. Each lane keeps up to two
+// contiguous-key elements in registers across all three ordered updates.
+// The normal path writes state only after the last update. Trace layout is
+// identical to dory2_gdp_delta, including each intermediate state and output.
+kernel void dory2_gdp_delta_simd(
+    device float *state [[buffer(0)]],
+    device const float *conv [[buffer(1)]],
+    device const float *alpha [[buffer(2)]],
+    device const float *beta [[buffer(3)]],
+    device const float *dt_bias [[buffer(4)]],
+    device const float *ssm_a [[buffer(5)]],
+    device float *core [[buffer(6)]],
+    device float *trace [[buffer(7)]],
+    constant uint &key_size [[buffer(8)]],
+    constant uint &key_heads [[buffer(9)]],
+    constant uint &value_size [[buffer(10)]],
+    constant uint &value_heads [[buffer(11)]],
+    constant uint &steps [[buffer(12)]],
+    constant uint &trace_enabled [[buffer(13)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint row [[threadgroup_position_in_grid]])
+{
+    uint vd = value_size * value_heads;
+    if (row >= vd) return;
+    uint kd = key_size * key_heads;
+    uint head = row / value_size;
+    uint kh = head / (value_heads / key_heads);
+    uint base = row * key_size;
+    uint i0 = lane;
+    uint i1 = lane + 32;
+    bool has0 = i0 < key_size;
+    bool has1 = i1 < key_size;
+    uint q = steps * vd + steps * kd + kh * key_size;
+    float q0 = has0 ? conv[q + i0] : 0.0f;
+    float q1 = has1 ? conv[q + i1] : 0.0f;
+    float decay = exp(dory2_softplus(alpha[head] + dt_bias[head]) * ssm_a[head]);
+    float s0 = has0 ? state[base + i0] * decay : 0.0f;
+    float s1 = has1 ? state[base + i1] * decay : 0.0f;
+    float scale = rsqrt(float(key_size));
+
+    #pragma unroll
+    for (uint step = 0; step < 3; ++step) {
+        uint k = steps * vd + step * kd + kh * key_size;
+        float k0 = has0 ? conv[k + i0] : 0.0f;
+        float k1 = has1 ? conv[k + i1] : 0.0f;
+        float dot = simd_sum(s0 * k0 + s1 * k1);
+        float b = dory2_sigmoid(beta[step * value_heads + head]);
+        float delta = (conv[step * vd + row] - dot) * b;
+        s0 += k0 * delta;
+        s1 += k1 * delta;
+        if (trace_enabled) {
+            uint trace_base = step * vd * key_size + base;
+            if (has0) trace[trace_base + i0] = s0;
+            if (has1) trace[trace_base + i1] = s1;
+        }
+        if (trace_enabled || step == 2) {
+            float out = simd_sum(s0 * q0 + s1 * q1) * scale;
+            if (lane == 0) {
+                if (trace_enabled) trace[steps * vd * key_size + step * vd + row] = out;
+                if (step == 2) core[row] = out;
+            }
+        }
+    }
+    if (has0) state[base + i0] = s0;
+    if (has1) state[base + i1] = s1;
+}
+
 // SiLU output gate precedes RMS normalization over contiguous value-head
 // groups. The learned norm scale is per value channel.
 kernel void dory2_gdp_post(

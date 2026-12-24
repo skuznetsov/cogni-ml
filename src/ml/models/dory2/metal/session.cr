@@ -33,7 +33,7 @@ module ML::Dory2::Metal
       begin
         @argmax = Argmax.new(131072)
         @layout.kv_slots.times { @kv << allocate(1024 * @context) }
-        @layout.state_slots.times { @gdp << GDPBlock.new }
+        @layout.state_slots.times { @gdp << GDPBlock.new(fused: true) }
         # Serial dispatches reuse scratch after each value's last read.
         {:hidden, :input_h, :state, :loop_input, :norm, :delta, :projected, :z, :update}.each do |key|
           @scratch[key] = allocate(3072)

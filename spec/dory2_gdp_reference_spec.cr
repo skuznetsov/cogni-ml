@@ -108,8 +108,9 @@ end
     @conv_trace : ML::MetalBuffer
 
     def initialize(@c : RefConfig, history : Array(Float32), state : Array(Float32),
-                   conv : Array(Float32), bias : Array(Float32), a : Array(Float32), norm : Array(Float32))
-      @block = RefGPU.new(@c)
+                   conv : Array(Float32), bias : Array(Float32), a : Array(Float32), norm : Array(Float32),
+                   fused : Bool = false)
+      @block = RefGPU.new(@c, fused: fused)
       h = upload(history)
       s = upload(state)
       ML::Metal::Dispatch.execute_blit do |blit|
@@ -250,7 +251,9 @@ describe "Dory2 first GDP reference replay" do
         gpu = nil.as(RefMetalReplay?)
         if ENV["DORY2_GPU_TESTS"]? == "1"
           lease = ML::Metal::ProcessLease.acquire
-          gpu = RefMetalReplay.new(c, history, initial_state, conv, bias, a, norm)
+          fused = ENV["DORY2_GDP_FUSED"]? == "1"
+          puts "Dory2 GDP Metal variant=#{fused ? "fused" : "baseline"}"
+          gpu = RefMetalReplay.new(c, history, initial_state, conv, bias, a, norm, fused: fused)
         end
       {% end %}
 
