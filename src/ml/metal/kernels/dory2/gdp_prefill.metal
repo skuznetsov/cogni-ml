@@ -92,10 +92,11 @@ kernel void dory2_gdp_prefill_norm_qk(
     for (uint i = 0; i < key_size; ++i) conv[start + i] *= inv;
 }
 
-// One SIMD group owns a state row through every token and all three steps.
-// The pair of per-lane FP32 registers follows dory2_gdp_delta_simd's arithmetic
-// and SIMD reductions. Only the final state is written to persistent storage.
-kernel void dory2_gdp_prefill_delta_simd(
+// Rows within the same value head share Q, K, decay and beta. Keep two
+// FP32 state elements per row in each lane across the complete chunk.
+// The unrolled reductions keep the order of dory2_gdp_delta_simd.
+template<uint R>
+kernel void dory2_gdp_prefill_delta(
     device float *state [[buffer(0)]],
     device const float *conv [[buffer(1)]],
     device const float *alpha [[buffer(2)]],
@@ -104,7 +105,7 @@ kernel void dory2_gdp_prefill_delta_simd(
     device const float *ssm_a [[buffer(5)]],
     device float *core [[buffer(6)]],
     constant uint &channels [[buffer(7)]],
-    constant uint &key_size [[buffer(8)]],
+    constant uint &key_width [[buffer(8)]],
     constant uint &key_heads [[buffer(9)]],
     constant uint &value_size [[buffer(10)]],
     constant uint &value_heads [[buffer(11)]],
@@ -112,49 +113,76 @@ kernel void dory2_gdp_prefill_delta_simd(
     uint lane [[thread_index_in_simdgroup]],
     uint row [[threadgroup_position_in_grid]])
 {
+    if (R > 1u && (key_width != 64u || value_size % R != 0u)) return;
+    const uint key_size = R > 1u ? 64u : key_width;
     uint vd = value_size * value_heads;
-    if (row >= vd) return;
+    uint first = row * R;
+    if (first >= vd) return;
+
     uint kd = key_size * key_heads;
-    uint head = row / value_size;
+    uint head = first / value_size;
     uint kh = head / (value_heads / key_heads);
-    uint base = row * key_size;
     uint i0 = lane;
     uint i1 = lane + 32;
     bool has0 = i0 < key_size;
     bool has1 = i1 < key_size;
-    float s0 = has0 ? state[base + i0] : 0.0f;
-    float s1 = has1 ? state[base + i1] : 0.0f;
+    float s0[R];
+    float s1[R];
+    #pragma unroll
+    for (uint r = 0; r < R; ++r) {
+        uint base = (first + r) * key_size;
+        s0[r] = has0 ? state[base + i0] : 0.0f;
+        s1[r] = has1 ? state[base + i1] : 0.0f;
+    }
     float scale = rsqrt(float(key_size));
-
     for (uint token = 0; token < count; ++token) {
         uint offset = token * channels;
         uint q = offset + 3 * vd + 3 * kd + kh * key_size;
         float q0 = has0 ? conv[q + i0] : 0.0f;
         float q1 = has1 ? conv[q + i1] : 0.0f;
         float decay = exp(dory2_softplus(alpha[token * value_heads + head] + dt_bias[head]) * ssm_a[head]);
-        // A new single-token dispatch initializes absent lanes to zero.
-        s0 = has0 ? s0 * decay : 0.0f;
-        s1 = has1 ? s1 * decay : 0.0f;
-
+        #pragma unroll
+        for (uint r = 0; r < R; ++r) {
+            s0[r] = has0 ? s0[r] * decay : 0.0f;
+            s1[r] = has1 ? s1[r] * decay : 0.0f;
+        }
         #pragma unroll
         for (uint step = 0; step < 3; ++step) {
             uint k = offset + 3 * vd + step * kd + kh * key_size;
             float k0 = has0 ? conv[k + i0] : 0.0f;
             float k1 = has1 ? conv[k + i1] : 0.0f;
-            float dot = simd_sum(s0 * k0 + s1 * k1);
             float b = dory2_sigmoid(beta[(token * 3 + step) * value_heads + head]);
-            float delta = (conv[offset + step * vd + row] - dot) * b;
-            s0 += k0 * delta;
-            s1 += k1 * delta;
-            if (step == 2) {
-                float out = simd_sum(s0 * q0 + s1 * q1) * scale;
-                if (lane == 0) core[token * vd + row] = out;
+            float dots[R];
+            #pragma unroll
+            for (uint r = 0; r < R; ++r) {
+                dots[r] = simd_sum(s0[r] * k0 + s1[r] * k1);
+            }
+            #pragma unroll
+            for (uint r = 0; r < R; ++r) {
+                float delta = (conv[offset + step * vd + first + r] - dots[r]) * b;
+                s0[r] += k0 * delta;
+                s1[r] += k1 * delta;
+                if (step == 2) {
+                    float out = simd_sum(s0[r] * q0 + s1[r] * q1) * scale;
+                    if (lane == 0) core[token * vd + first + r] = out;
+                }
             }
         }
     }
-    if (has0) state[base + i0] = s0;
-    if (has1) state[base + i1] = s1;
+    #pragma unroll
+    for (uint r = 0; r < R; ++r) {
+        uint base = (first + r) * key_size;
+        if (has0) state[base + i0] = s0[r];
+        if (has1) state[base + i1] = s1[r];
+    }
 }
+
+using Dory2Delta = void(device float*, device const float*, device const float*,
+    device const float*, device const float*, device const float*, device float*,
+    constant uint&, constant uint&, constant uint&, constant uint&, constant uint&,
+    constant uint&, uint, uint);
+template [[host_name("dory2_gdp_prefill_delta_simd")]] kernel Dory2Delta dory2_gdp_prefill_delta<1>;
+template [[host_name("dory2_gdp_prefill_delta_simd8")]] kernel Dory2Delta dory2_gdp_prefill_delta<8>;
 
 // Each threadgroup owns one token's normalization group. The reduction order
 // and learned scale indexing match dory2_gdp_post.

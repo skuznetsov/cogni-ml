@@ -70,7 +70,10 @@ require "./gdp"
         conv_pipeline = prefill_pipeline("dory2_gdp_prefill_conv")
         history_pipeline = prefill_pipeline("dory2_gdp_prefill_history")
         norm_pipeline = prefill_pipeline("dory2_gdp_prefill_norm_qk")
-        delta_pipeline = prefill_pipeline("dory2_gdp_prefill_delta_simd")
+        # Each group shares gates within one value head.
+        wide = c.key_size == 64 && c.value_size % 8 == 0
+        rows_per_simd = wide ? 8 : 1
+        delta_pipeline = prefill_pipeline(wide ? "dory2_gdp_prefill_delta_simd8" : "dory2_gdp_prefill_delta_simd")
         post_pipeline = prefill_pipeline("dory2_gdp_prefill_post")
         if delta_pipeline.thread_execution_width != 32 || delta_pipeline.max_total_threads_per_threadgroup < 32
           raise "Dory2 GDP prefill requires 32-lane SIMD groups"
@@ -126,7 +129,7 @@ require "./gdp"
         encoder.set_value(c.value_size.to_u32, 10)
         encoder.set_value(c.value_heads.to_u32, 11)
         encoder.set_value(count.to_u32, 12)
-        encoder.dispatch_threadgroups({c.value_dim, 1, 1}, {32, 1, 1})
+        encoder.dispatch_threadgroups({c.value_dim // rows_per_simd, 1, 1}, {32, 1, 1})
         encoder.memory_barrier
 
         encoder.set_pipeline(post_pipeline)

@@ -93,8 +93,9 @@ The default and maximum command size is 256 tokens. Use `--chunk N` to
 choose a smaller bound. Embedding, row-wise arithmetic and
 RMSNorm each use a single dispatch per operation. Each attention layer appends
 the chunk to KV together and limits each query to its own position. GDP reads
-the previous convolution history before replacing it. One SIMD group holds a
-state row in FP32 through the three updates of every token in order. Five
+the previous convolution history before replacing it. One SIMD group holds
+eight FP32 state rows of a value head through all three updates of every
+token in order. Other supported shapes can use one row per group. Five
 dispatches cover the chunk, including the history update. The one-token path
 retains the original fused GDP kernel.
 
@@ -592,6 +593,24 @@ prefill rate was 10.8% below the oracle. Absolute rates varied between
 runs. The 1007/59 target remains open on this fixture. Repeat both the full
 comparison and the single-row checks if the shared arithmetic, group sizes,
 projection shapes, compiler, hardware, loop count or weights change.
+
+### Sharing GDP work across state rows
+
+Starting from `740efe00`, the [GDP prefill kernel](../src/ml/metal/kernels/dory2/gdp_prefill.metal)
+shares Q, K, decay and beta across eight rows when keys have 64 elements
+and each value head contains a multiple of eight rows. The single-row
+specialization handles all other supported shapes. Each row keeps its
+original FP32 reduction order. The [differential](../spec/dory2_gdp_prefill_spec.cr)
+compares every bit of outputs, history and state with the fused single-token
+kernel from nonzero state, then decodes one more token. It covers a case
+where the total row count is divisible by eight but individual heads are not.
+
+On M2 Max, two release builds ran the 2048-ID code fixture with L=2,
+Q4_K_M, 256-token commands and eight forced successors. With one warmup
+and three timed repetitions per build, median prefill fell from 3344.46
+to 3136.41 ms (612.36 to 652.98 tok/s). Eight rows also outperformed
+two, four and sixteen in the 256-ID screening run. Remeasure on a
+different GPU or after changes to the compiler or head dimensions.
 
 ## Greedy self-speculation experiment
 

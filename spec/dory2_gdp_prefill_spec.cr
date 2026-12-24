@@ -181,7 +181,12 @@ require "../src/ml/metal/process_lease"
           c = PrefillConfig.new(key_size, 2, 3, 6, conv_width: width)
           prefill_differential(c, [2, 3, 7, 31, 64, 65, 128, 256])
         end
-        prefill_differential(PrefillConfig.new, [2, 3])
+        # The eight-row kernel must not cross value heads. Both fallback
+        # shapes have a total value dimension divisible by eight.
+        prefill_differential(PrefillConfig.new(64, 2, 8, 6), [2, 31, 64, 129, 256])
+        prefill_differential(PrefillConfig.new(63, 2, 8, 6), [3, 17])
+        prefill_differential(PrefillConfig.new(64, 2, 12, 6), [5, 9])
+        prefill_differential(PrefillConfig.new, [2, 3, 65])
       ensure
         lease.close
       end
