@@ -13,6 +13,18 @@ require "spec"
     QR.new(ML::Dory2::View.new(buf, QPREFIX.to_i64 * 4, size), count, width, stride)
   end
 
+  private def qwindow(r : QR, first : Int32, count : Int32) : QR
+    size = (count - 1) * r.stride + r.width
+    QR.new(r.storage.slice(first * r.stride, size), count, r.width, r.stride)
+  end
+
+  private def qnarrow(op, name : String, input : QR, output : QR) : Nil
+    0.step(to: input.count - 1, by: 16) do |first|
+      count = Math.min(16, input.count - first)
+      op.project(name, qwindow(input, first, count), qwindow(output, first, count))
+    end
+  end
+
   private def qcompare(actual : Float32, reference : Float64, label : String) : Nil
     tolerance = 0.0001 + 0.00002 * reference.abs
     unless actual.finite? && reference.finite? && (actual.to_f64 - reference).abs <= tolerance
@@ -150,7 +162,12 @@ require "spec"
               begin
                 op = ML::Dory2::Metal::Ops.new(enc, weights)
                 op.ffn_up(name, input, actual)
-                op.project(name, input, expected)
+                if n == 131
+                  # Compare two full paired tiles and a tail with single-fragment tiles.
+                  qnarrow(op, name, input, expected)
+                else
+                  op.project(name, input, expected)
+                end
                 op.map("dory2_relu2", expected)
               ensure
                 enc.end_encoding
@@ -170,6 +187,53 @@ require "spec"
                 end
               end
               (positive && zero).should be_true
+            ensure
+              buffers.each(&.release)
+            end
+          end
+        ensure
+          weights.close
+        end
+      ensure
+        lease.close
+      end
+    end
+
+    it "matches narrow FFN down projections bit for bit for both K formats" do
+      pending!("Set DORY2_GPU_TESTS=1 and DORY2_Q4_GGUF") unless ENV["DORY2_GPU_TESTS"]? == "1" && ENV["DORY2_Q4_GGUF"]?
+      lease = ML::Metal::ProcessLease.acquire
+      begin
+        weights = ML::Dory2::Metal::Weights.new(ENV["DORY2_Q4_GGUF"])
+        begin
+          n = 2 * 64 + 3
+          {"blk.1.ffn_down.weight", "blk.36.ffn_down.weight"}.each_with_index do |name, index|
+            weights.inspector.tensor(name).type.q6_k?.should eq(index == 0)
+            buffers = [] of ML::MetalBuffer
+            begin
+              data = Array(Float32).new(QPREFIX + n * 12288) { |i| ((i * 73 + i // 19) % 1021 - 510).to_f32 / 511 }
+              buffers << ML::MetalBuffer.from_array(data)
+              input = qrows(buffers.first, n, 12288, 12288)
+              size = 2 * QPREFIX + n * 3072
+              2.times { buffers << ML::MetalBuffer.from_array(Array(Float32).new(size, QGUARD)) }
+              actual, expected = {1, 2}.map { |i| qrows(buffers[i], n, 3072, 3072) }
+              cmd = ML::Metal::CommandBuffer.new
+              enc = ML::Metal::ComputeEncoder.new(cmd)
+              begin
+                op = ML::Dory2::Metal::Ops.new(enc, weights)
+                op.project(name, input, actual)
+                qnarrow(op, name, input, expected)
+              ensure
+                enc.end_encoding
+              end
+              cmd.commit_and_wait
+              reference = buffers[2].read(size)
+              buffers[1].read(size).each_with_index do |v, i|
+                if i < QPREFIX || i >= size - QPREFIX
+                  v.should eq(QGUARD)
+                elsif !v.finite? || v == QGUARD || v.unsafe_as(UInt32) != reference[i].unsafe_as(UInt32)
+                  raise "#{name} FFN down mismatch offset=#{i}"
+                end
+              end
             ensure
               buffers.each(&.release)
             end
@@ -282,7 +346,7 @@ require "spec"
                       0.step(to: n - 1, by: 16) do |first|
                         count = Math.min(16, n - first)
                         window = {input, mixed, z, alpha, beta}.map do |r|
-                          QR.new(r.storage.slice(first * r.stride, count * r.width), count, r.width, r.stride)
+                          qwindow(r, first, count)
                         end
                         op.gdp_projections(prefix, *window)
                       end

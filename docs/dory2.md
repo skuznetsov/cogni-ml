@@ -1042,6 +1042,50 @@ estimate the much smaller incremental gains. Sustained 1007/59 remains
 open. Repeat the matched runs after changing the workload, either engine,
 the GPU or the toolchain.
 
+### Paired K fragments in FFN and GDP prefill
+
+The [64×64 tile](../src/ml/metal/kernels/dory2/quant_prefill.metal)
+uses each 16-wide activation panel for two consecutive matrix operations
+on the same FP32 accumulator. Q4_K keeps the weight fragments live and
+streams activations. Q6_K reverses those roles. Using the Q4_K schedule
+for both formats slowed grouped GDP with a Q6_K V projection by about
+3% at 1024 tokens. The shorter tiles still consume one fragment at a
+time. The packing, shared memory footprint, K order and epilogues are
+unchanged.
+
+On M2 Max a local release harness replaced just the five 64×64 pipelines
+in one process, comparing against `c7d84178`. It alternated the order
+within each pair after warmup and checked all output bits and guards.
+Each timing covers one projection at 1024 tokens, averaged over three
+dispatches in one Metal command buffer. The ratios are medians of the
+12 paired control times divided by candidate times. The two time columns
+are separate medians. The initial GPU readings were 92, 0, 0, 0 percent.
+
+| Projection | Block | Control ms | Paired K ms | Ratio | Faster pairs |
+|:---|---:|---:|---:|---:|---:|
+| FFN up with ReLU² | 1 | 8.717 | 8.591 | 1.0126 | 12/12 |
+| FFN down, Q6_K | 1 | 9.321 | 9.253 | 1.0090 | 12/12 |
+| Grouped GDP, Q4_K V | 7 | 10.639 | 10.420 | 1.0203 | 12/12 |
+| Grouped GDP, Q6_K V | 0 | 10.768 | 10.549 | 1.0215 | 12/12 |
+| GDP output | 0 | 2.267 | 2.247 | 1.0098 | 10/12 |
+
+On the [2048-ID code prompt](#word-unpacking-for-q4_k-and-q6_k-prefill),
+six alternating pairs of full L=2 prefills gave a median paired speedup
+of 1.23%, with five wins. Initial GPU readings were 97, 0, 0, 0 percent.
+Both arms slowed during the series. Candidate throughput ranged from
+705.82 to 801.42 tok/s. All vocabulary logits after prefill and each of
+two forced steps matched bit for bit.
+
+The [projection tests](../spec/dory2_quant_metal_spec.cr) use 16-row
+windows as an independent schedule for 131-row FFN up, both FFN down
+formats and both grouped GDP formats. Reusing the first Q6_K weight
+fragment in the second multiply failed at the first output. The
+[release replay](#word-unpacking-for-q4_k-and-q6_k-prefill) retained all
+228 logit rows. The 3968-ID prompt and its first 128 IDs as forced
+successors retained all 129 rows through position 4096. These results
+apply to the local Q4_K_M model. Repeat after changing the shader, model,
+compiler or GPU.
+
 ## Greedy self-speculation experiment
 
 The separate [decoder](../src/ml/models/dory2/metal/speculative.cr)

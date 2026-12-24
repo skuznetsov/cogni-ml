@@ -113,20 +113,68 @@ static inline void dory2_k_tile(
         *reinterpret_cast<threadgroup packed_float4*>(xs + 4u) = packed_float4(right);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
+        // Pair adjacent K fragments within a 16-wide activation panel.
+        // Each accumulator still visits K in ascending order. Keep one
+        // operand live and stream the other to limit register pressure.
+        constexpr uint parts = input_pitch / 8u;
         #pragma unroll
-        for (uint part = 0; part < step / 8u; ++part) {
-            simdgroup_float8x8 w[wfrags], a[xfrags];
-            const threadgroup float* wsrc = weight_tiles + (part * (C / 8u) + channel_base / 8u) * 64u;
-            const uint k_offset = part * 8u;
-            const threadgroup float* xsrc = input_tiles + (k_offset / input_pitch * T + token_base) * input_pitch
-                                           + k_offset % input_pitch;
-            #pragma unroll
-            for (uint i = 0; i < wfrags; ++i) simdgroup_load(w[i], wsrc + i * 64u, 8);
-            #pragma unroll
-            for (uint i = 0; i < xfrags; ++i) simdgroup_load(a[i], xsrc + i * 8u * input_pitch, input_pitch);
-            #pragma unroll
-            for (uint i = 0; i < xfrags * wfrags; ++i)
-                simdgroup_multiply_accumulate(acc[i], a[i / wfrags], w[i % wfrags], acc[i]);
+        for (uint panel = 0; panel < step / input_pitch; ++panel) {
+            const threadgroup float* wsrc0 = weight_tiles + (panel * parts * (C / 8u) + channel_base / 8u) * 64u;
+            const threadgroup float* xsrc0 = input_tiles + (panel * T + token_base) * input_pitch;
+            if (parts == 1u) {
+                simdgroup_float8x8 w[wfrags], a[xfrags];
+                #pragma unroll
+                for (uint i = 0; i < wfrags; ++i) simdgroup_load(w[i], wsrc0 + i * 64u, 8);
+                #pragma unroll
+                for (uint i = 0; i < xfrags; ++i) simdgroup_load(a[i], xsrc0 + i * 8u * input_pitch, input_pitch);
+                #pragma unroll
+                for (uint i = 0; i < xfrags * wfrags; ++i)
+                    simdgroup_multiply_accumulate(acc[i], a[i / wfrags], w[i % wfrags], acc[i]);
+            } else {
+                const threadgroup float* wsrc1 = wsrc0 + (C / 8u) * 64u;
+                const threadgroup float* xsrc1 = xsrc0 + 8u;
+                // The mixed GDP kernel on M2 Max favors streaming weights
+                // for Q6_K and activations for Q4_K.
+                if (Format == Dory2Q6K) {
+                    simdgroup_float8x8 a0[xfrags], a1[xfrags];
+                    #pragma unroll
+                    for (uint i = 0; i < xfrags; ++i) {
+                        simdgroup_load(a0[i], xsrc0 + i * 8u * input_pitch, input_pitch);
+                        simdgroup_load(a1[i], xsrc1 + i * 8u * input_pitch, input_pitch);
+                    }
+                    #pragma unroll
+                    for (uint j = 0; j < wfrags; ++j) {
+                        simdgroup_float8x8 w0, w1;
+                        simdgroup_load(w0, wsrc0 + j * 64u, 8);
+                        simdgroup_load(w1, wsrc1 + j * 64u, 8);
+                        #pragma unroll
+                        for (uint i = 0; i < xfrags; ++i) {
+                            const uint n = i * wfrags + j;
+                            simdgroup_multiply_accumulate(acc[n], a0[i], w0, acc[n]);
+                            simdgroup_multiply_accumulate(acc[n], a1[i], w1, acc[n]);
+                        }
+                    }
+                } else {
+                    simdgroup_float8x8 w0[wfrags], w1[wfrags];
+                    #pragma unroll
+                    for (uint j = 0; j < wfrags; ++j) {
+                        simdgroup_load(w0[j], wsrc0 + j * 64u, 8);
+                        simdgroup_load(w1[j], wsrc1 + j * 64u, 8);
+                    }
+                    #pragma unroll
+                    for (uint i = 0; i < xfrags; ++i) {
+                        simdgroup_float8x8 a0, a1;
+                        simdgroup_load(a0, xsrc0 + i * 8u * input_pitch, input_pitch);
+                        simdgroup_load(a1, xsrc1 + i * 8u * input_pitch, input_pitch);
+                        #pragma unroll
+                        for (uint j = 0; j < wfrags; ++j) {
+                            const uint n = i * wfrags + j;
+                            simdgroup_multiply_accumulate(acc[n], a0, w0[j], acc[n]);
+                            simdgroup_multiply_accumulate(acc[n], a1, w1[j], acc[n]);
+                        }
+                    }
+                }
+            }
         }
     }
 
