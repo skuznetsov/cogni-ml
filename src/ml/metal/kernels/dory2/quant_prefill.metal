@@ -18,23 +18,22 @@ static inline void dory2_k_decode(device const uchar* row, uint k, uint offset,
         const device uchar* block = row + ulong(k / 256u) * 144ul;
         const uint sub = within / 32u;
         const device uchar* scales = block + 4u;
-        uint s, m;
-        if (sub < 4u) {
-            s = scales[sub] & 63u;
-            m = scales[sub + 4u] & 63u;
-        } else {
-            s = (scales[sub + 4u] & 15u) | ((scales[sub - 4u] >> 6u) << 4u);
-            m = (scales[sub + 4u] >> 4u) | ((scales[sub] >> 6u) << 4u);
-        }
+        // Sub-blocks p and p+4 share these three scale/minimum bytes.
+        const uint p = sub % 4u;
+        const uint ds = scales[p], dm = scales[p + 4u], extra = scales[p + 8u];
+        const uint s = sub < 4u ? (ds & 63u) : ((extra & 15u) | ((ds >> 6u) << 4u));
+        const uint m = sub < 4u ? (dm & 63u) : ((extra >> 4u) | ((dm >> 6u) << 4u));
         const float scale = dory2_k_half(block) * float(s);
         const float minimum = dory2_k_half(block + 2u) * float(m);
-        const device packed_uchar4* codes = reinterpret_cast<device const packed_uchar4*>(
+        // Each 144-byte Q4_K block and code offset is word aligned.
+        // Mask after the shift to discard bits crossing byte boundaries.
+        const device uint* codes = reinterpret_cast<device const uint*>(
             block + 16u + (sub / 2u) * 32u + (within & 31u));
         const uint shift = (sub & 1u) * 4u;
         #pragma unroll
         for (uint v = 0; v < Vectors; ++v) {
-            uint4 q = (uint4(uchar4(codes[v])) >> shift) & 15u;
-            values[v] = scale * float4(q) - minimum;
+            const uint bits = (codes[v] >> shift) & 0x0f0f0f0fu;
+            values[v] = scale * float4(as_type<uchar4>(bits)) - minimum;
         }
     } else {
         const device uchar* block = row + ulong(k / 256u) * 210ul;
@@ -43,15 +42,17 @@ static inline void dory2_k_decode(device const uchar* row, uint k, uint offset,
         const uint lane = within & 31u;
         const device char* scales = reinterpret_cast<device const char*>(block + 192u);
         const float scale = dory2_k_half(block + 208u) * float(scales[within / 16u]);
-        const device packed_uchar4* low = reinterpret_cast<device const packed_uchar4*>(
+        // Odd Q6_K blocks are only two-byte aligned. Assemble the word
+        // in registers before extracting four independent six-bit codes.
+        const device packed_ushort2* low = reinterpret_cast<device const packed_ushort2*>(
             block + half_index * 64u + (quarter & 1u) * 32u + lane);
-        const device packed_uchar4* high = reinterpret_cast<device const packed_uchar4*>(
+        const device packed_ushort2* high = reinterpret_cast<device const packed_ushort2*>(
             block + 128u + half_index * 32u + lane);
         #pragma unroll
         for (uint v = 0; v < Vectors; ++v) {
-            uint4 lo = (uint4(uchar4(low[v])) >> ((quarter / 2u) * 4u)) & 15u;
-            uint4 hi = ((uint4(uchar4(high[v])) >> (quarter * 2u)) & 3u) << 4u;
-            values[v] = scale * float4(int4(lo | hi) - 32);
+            const uint lo = (as_type<uint>(ushort2(low[v])) >> ((quarter / 2u) * 4u)) & 0x0f0f0f0fu;
+            const uint hi = (as_type<uint>(ushort2(high[v])) >> (quarter * 2u)) & 0x03030303u;
+            values[v] = scale * float4(int4(as_type<uchar4>(lo | (hi << 4u))) - 32);
         }
     }
 }

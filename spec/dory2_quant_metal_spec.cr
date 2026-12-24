@@ -64,11 +64,21 @@ require "spec"
               gguf.read_tensor_range(info, row.to_i64 * row_bytes, bytes)
               decoded[row] = ML::GGUF::Dequant.dequantize(bytes, info.type, width)
             end
-            [1, 5, 7, 8, 16, 33, 64, 97, 256].each do |count|
+            counts = [1, 5, 7, 8, 16, 33, 64, 97, 256]
+            # Probe every code in two consecutive blocks, including the
+            # second Q6_K block at a byte offset of 210 from the first.
+            basis_size = 2 * 256
+            counts << basis_size if name.in?({"blk.0.ssm_alpha.weight", "blk.0.attn_v.weight"})
+            counts.each do |count|
               stride = rows + 11
               inp = Array(Float32).new(QPREFIX + count * width + QPREFIX, QGUARD)
-              (count * width).times do |i|
-                inp[QPREFIX + i] = (((i.to_i64 * 73 + (i // 11) * 29) % 1009) - 504).to_f32 / 509.0_f32
+              if count == basis_size
+                inp.fill(0.0_f32, QPREFIX, count * width)
+                count.times { |i| inp[QPREFIX + i * width + i] = 1.0_f32 }
+              else
+                (count * width).times do |i|
+                  inp[QPREFIX + i] = (((i.to_i64 * 73 + (i // 11) * 29) % 1009) - 504).to_f32 / 509.0_f32
+                end
               end
               ib = ML::MetalBuffer.from_array(inp)
               ob = ML::MetalBuffer.from_array(Array(Float32).new(QPREFIX + count * stride + QPREFIX, QGUARD))
@@ -93,6 +103,12 @@ require "spec"
                 end
                 count.times do |t|
                   channels.each do |row|
+                    if count == basis_size
+                      unless actual[QPREFIX + t * stride + row] == decoded[row][t]
+                        raise "#{name} code mismatch channel=#{row} block=#{t // 256} index=#{t % 256}"
+                      end
+                      next
+                    end
                     ref = 0.0
                     width.times { |k| ref += decoded[row][k].to_f64 * inp[QPREFIX + t * width + k].to_f64 }
                     qcompare(actual[QPREFIX + t * stride + row], ref, "#{name} count=#{count} token=#{t} row=#{row}")

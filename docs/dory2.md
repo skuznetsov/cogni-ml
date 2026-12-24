@@ -752,6 +752,99 @@ in 228 vocabulary rows matched the original build bitwise. This compares
 native Q4_K_M implementations. The [BF16 differences](#numerical-checks)
 remain. Remeasure after changes to the kernel, model, toolchain or GPU.
 
+### Word unpacking for Q4_K and Q6_K prefill
+
+The [GEMM shader](../src/ml/metal/kernels/dory2/quant_prefill.metal)
+after `793bbe7e` reads a triplet of scale bytes shared by Q4_K sub-blocks
+`p` and `p+4`. It shifts one 32-bit word and masks all four nibbles before
+expanding them to FP32. The 144-byte Q4_K block preserves word alignment.
+For Q6_K, every second 210-byte block starts two bytes off a word boundary.
+A packed pair of 16-bit values forms each word in registers. The FP32
+scale, minimum, multiply and accumulation order stay the same. This needs
+no repacking or extra weight allocation.
+
+The [real-weight test](../spec/dory2_quant_metal_spec.cr) projects 512
+unit vectors through a Q4_K and a Q6_K matrix. It checks all 512 codes
+on five channels per matrix against the CPU dequantizer, including
+both Q4 nibbles and the misaligned Q6 block. Clearing one high bit in
+one byte of the Q6 mask failed this check. The combined change matched
+the 228 original logit rows above byte for byte. To repeat the comparison
+on the [2048-ID fixture](#held-out-code-prompt), keep `FIXTURE_IDS` and
+use the release link flags from the [tests](#replay-and-regression).
+The [replay tool](../scripts/dory2_reference/replay_logits.cr) hashes
+the concatenated FP32 rows in native byte order. Omit the last argument
+to establish a baseline on another device or compiler.
+
+~~~sh
+scripts/run_safe.sh "$(command -v crystal)" 180 10000 build \
+  scripts/dory2_reference/replay_logits.cr --release --link-flags "$LINK" \
+  -o build/dory2_replay_logits
+scripts/run_safe.sh build/dory2_replay_logits 180 16384 "$DORY2_Q4_GGUF" "$FIXTURE_IDS" \
+  72acf38a75fd585d56b4221652e15296865f89bb51d8335f02331f06986584ea
+~~~
+
+The local pipeline comparison repeated the ABBA test with two timed
+samples per arm at 2048 tokens. Against `0c0f3f50`, both changes together
+raised median throughput from 732.60 to 776.15 tok/s in the first pair
+and from 709.27 to 758.40 tok/s in reverse order (+5.9% and +6.9%).
+Each arm used one warmup and two forced successors. These timings isolate
+the four 64×64 pipelines. Use the following separate CLI measurements to
+compare engines with the full 128-token continuation.
+
+On M2 Max, repeat each length twice in the [matched benchmark](#matched-performance).
+This runs native then llama.cpp, then llama.cpp then native. For the
+second length, generate the code fixture with `.first(3968)` in place
+of `.first(2048)`. Its first 2048 IDs are identical. Its full compact JSON
+SHA-256 is `9cb3ed856ad0183d5ec5b19b00640f8a5ecb233b158e3f7d82046b6f010f4b40`.
+With the 3968-ID file in `FIXTURE_IDS`, run the following commands.
+
+~~~sh
+decode_ids="$(mktemp)"
+cut -d, -f1-128 "$FIXTURE_IDS" > "$decode_ids"
+for n in 2048 3968; do
+  python3 scripts/dory2_reference/bench_prefill.py "$DORY2_Q4_GGUF" "$REF" \
+    --reference-flash --ids-file "$FIXTURE_IDS" --lengths "$n" "$n" \
+    --warmup 1 --repeat 3 --decode-ids-file "$decode_ids"
+done
+rm "$decode_ids"
+~~~
+
+| First engine | Prompt | Native prefill min / median ms | Reference min / median ms | Native / reference prefill tok/s | Native / reference decode tok/s |
+|:---|---:|---:|---:|---:|---:|
+| Native | 2048 | 3364.23 / 3458.65 | 3795.03 / 3828.26 | 592.14 / 534.97 | 54.73 / 51.13 |
+| Reference | 2048 | 3113.41 / 3128.48 | 3624.91 / 3702.93 | 654.63 / 553.08 | 57.09 / 51.23 |
+| Native | 3968 | 5225.56 / 5542.34 | 6634.35 / 7098.34 | 715.94 / 559.00 | 54.71 / 51.44 |
+| Reference | 3968 | 6539.25 / 6557.81 | 7347.09 / 7359.35 | 605.08 / 539.18 | 53.10 / 50.23 |
+
+Native prefill led by 10.7–18.4% at 2048 IDs and 12.2–28.1% at 3968.
+Native decode led by 5.7–11.4%. The long-prompt 1007/59 target remains
+open. Both engines varied between series, especially at 3968. CPU idle
+at the endpoints was 88.48% / 89.42% at 2048 and 90.10% / 88.39% at
+3968. Free memory was 91% in all four samples. GPU clocks and temperature
+were unavailable. This comparison covers these prompts, the pinned
+flash-enabled reference and this M2 Max. Recheck after changing the
+model, loop count, GPU, compiler or either engine.
+
+The [regression suite](#replay-and-regression) passed 35 Metal and reference
+examples and 21 CPU-only examples. Batched llama.cpp traces still matched
+195/195 greedy IDs and 170/195 ordered top fives. Optimized native prefill
+matched 200/200 ordered top fives against strict native execution, with
+max absolute error 0.002098 or less and worst relative L2 below 0.000131.
+All seven free-running chats reproduced all 37 generated and stop IDs from
+the flash-enabled Q4_K_M reference.
+
+A separate release replay compared the real 3968-ID code prefix with
+`0c0f3f50`. It checked the last prefill row and each of the same 128
+forced successors through position 4096. All 16,908,288 finite logits
+matched byte for byte. This is in addition to the synthetic 3968-ID
+case in the replay tool.
+
+Three Q6_K GEMV experiments used packed words, packed input loads or
+four-code masks in a separate four-session replay at 2048 IDs. After
+16 warmup steps, rotating the execution order on each forced token gave
+57.64–57.75 tok/s versus 57.81 for the existing kernel over 128 steps.
+All logits matched bitwise. The single-token kernels remain unchanged.
+
 ## Greedy self-speculation experiment
 
 The separate [decoder](../src/ml/models/dory2/metal/speculative.cr)
