@@ -12,6 +12,31 @@ require "spec"
     Slice.new(row.to_unsafe, row.size).to_unsafe_bytes.dup
   end
 
+  private alias DoryRows = ML::Dory2::Metal::Rows
+
+  describe DoryRows do
+    it "bounds each strided column range even when later rows fit the buffer" do
+      buf = ML::MetalBuffer.new(256_i64)
+      begin
+        view = ML::Dory2::View.new(buf)
+        rows = DoryRows.new(view, 4, 16, 16)
+        part = rows.slice(4, 8).slice(3, 5)
+        part[3].offset.should eq(220)
+        part[3].size.should eq(20)
+        expect_raises(IndexError) { rows[4] }
+        expect_raises(IndexError) { rows[-1] }
+        expect_raises(ArgumentError) { part.slice(1, 5) }
+        expect_raises(ArgumentError) { rows.slice(-1, 1) }
+        expect_raises(ArgumentError) { DoryRows.new(view, 4, 8, 16) }
+        expect_raises(ArgumentError) { DoryRows.new(view, 4, 16, 17) }
+        expect_raises(ArgumentError) { DoryRows.new(view, 4, 17, 16) }
+        expect_raises(ArgumentError) { DoryRows.new(view, 17, 1, 1) }
+      ensure
+        buf.release
+      end
+    end
+  end
+
   describe DorySession do
     it "isolates interleaved requests and replays every logit bit after reset and uneven chunks" do
       pending!("Set DORY2_GPU_TESTS=1 and DORY2_GGUF") unless ENV["DORY2_GPU_TESTS"]? == "1"
@@ -66,6 +91,25 @@ require "spec"
             first.close
           end
           expect_raises(IO::Error) { first.append([1]) }
+
+          # Cross both the eight-token projection tile and the command boundary.
+          long = DorySession.new(weights, 2, 34)
+          begin
+            ids = Array(Int32).new(33) { |i| 137 * i + 1 }
+            long.append(ids, 1)
+            expected = dory_bytes(long)
+            long.append([42])
+            after = dory_bytes(long)
+            [3, 8, 9, 15, 16].each do |chunk|
+              long.reset
+              long.append(ids, chunk)
+              (dory_bytes(long) == expected).should be_true
+              long.append([42])
+              (dory_bytes(long) == after).should be_true
+            end
+          ensure
+            long.close
+          end
         ensure
           weights.close
         end

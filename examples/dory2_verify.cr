@@ -59,6 +59,12 @@ private def top5(row)
   top
 end
 
+private def logit_bytes(session) : Bytes
+  row = session.logits
+  raise "Nonfinite replay logits" unless row.all?(&.finite?)
+  Slice.new(row.to_unsafe, row.size).to_unsafe_bytes.dup
+end
+
 private def verify(weights, dir : String) : Bool
   run = JSON.parse(File.read(File.join(dir, "run.json")))
   unless run["schema"].as_i == 1 && run["llama_commit"].as_s == "c7a2009584dce855eb7dece379010e89f1ceb521" &&
@@ -78,6 +84,11 @@ private def verify(weights, dir : String) : Bool
   loops = run["loops"].as_i
   session = ML::Dory2::Metal::Session.new(weights, loops)
   stats = {} of String => Comparison
+  required = %w(dory_gdp_input-0 dory_gdp_v_proj-0 dory_gdp_k_proj-0 dory_gdp_q_proj-0
+    dory_gdp_gated_norm-0 dory_gdp_out-0 l_out-0 l_out-1 l_out-5 l_out-13 result_norm logits)
+  loops.times do |i|
+    required << "l_out-#{14 + 24 * i}" << "dory_loop_state-#{i}"
+  end
   begin
     first_mismatch = nil.as(Int32?)
     exact_top5 = overlap = 0
@@ -87,6 +98,7 @@ private def verify(weights, dir : String) : Bool
       greedy = session.append([id], trace: true)
       rows = session.trace_values
       rows["logits"] = session.logits
+      required.each { |name| raise "Missing native trace #{name} at #{pos}" unless rows.has_key?(name) }
       rows.each do |name, actual|
         metric = stats[name] ||= Comparison.new(dir, name, manifest[name], ids.size, actual.size)
         reference = metric.add(actual)
@@ -101,14 +113,26 @@ private def verify(weights, dir : String) : Bool
         puts "position=#{pos} reference=#{a.join(',')} native=#{b.join(',')} margin=#{margin} native_margin=#{actual[b[0]] - actual[b[1]]}"
       end
     end
-    ok = first_mismatch.nil?
+    last = logit_bytes(session)
+    if ids.size < session.context
+      session.append([42])
+      after = logit_bytes(session)
+    end
+    session.reset
+    session.append(ids)
+    same = last == logit_bytes(session)
+    if after
+      session.append([42])
+      same = false unless after == logit_bytes(session)
+    end
+    ok = first_mismatch.nil? && same
     stats.each do |name, metric|
       limit = name == "l_out-0" ? 0.005 : 0.03
       pass = metric.relative_l2 <= limit && (name != "logits" || metric.max_abs <= 0.5)
       puts "tensor=#{name} max_abs=#{metric.max_abs} relative_l2=#{metric.relative_l2} pass=#{pass}"
       ok = false unless pass
     end
-    puts "summary=#{File.basename(dir)} exact_top5=#{exact_top5}/#{ids.size} overlap=#{overlap}/#{5 * ids.size} min_margin=#{min_margin} first_greedy_mismatch=#{first_mismatch || "none"} pass=#{ok}"
+    puts "summary=#{File.basename(dir)} prefill_bitwise=#{same} exact_top5=#{exact_top5}/#{ids.size} overlap=#{overlap}/#{5 * ids.size} min_margin=#{min_margin} first_greedy_mismatch=#{first_mismatch || "none"} pass=#{ok}"
     ok
   ensure
     stats.each_value(&.close)

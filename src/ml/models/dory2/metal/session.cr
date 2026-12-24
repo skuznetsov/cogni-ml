@@ -6,6 +6,7 @@ require "../../qwen4/metal/strict_argmax"
 module ML::Dory2::Metal
   # One request per session. Shared weights must outlive the session.
   class Session
+    MAX_CHUNK = Rows::MAX_COUNT
     private alias Argmax = ML::GGUF::Qwen4::Metal::StrictArgmax
     private alias ArgmaxView = ML::GGUF::Qwen4::Metal::ExpertProjection::View
     private record Modulation, gamma : View, beta : View, gate : View, adapter : View
@@ -36,13 +37,13 @@ module ML::Dory2::Metal
         @layout.state_slots.times { @gdp << GDPBlock.new(fused: true) }
         # Serial dispatches reuse scratch after each value's last read.
         {:hidden, :input_h, :state, :loop_input, :norm, :delta, :projected, :z, :update}.each do |key|
-          @scratch[key] = allocate(3072)
+          @scratch[key] = allocate(3072 * MAX_CHUNK)
         end
-        @scratch[:adapter] = allocate(256)
-        @scratch[:ffn] = allocate(12288)
-        @scratch[:mixed] = allocate(11264)
-        @scratch[:alpha] = allocate(96)
-        @scratch[:beta] = allocate(288)
+        @scratch[:adapter] = allocate(256 * MAX_CHUNK)
+        @scratch[:ffn] = allocate(12288 * MAX_CHUNK)
+        @scratch[:mixed] = allocate(11264 * MAX_CHUNK)
+        @scratch[:alpha] = allocate(96 * MAX_CHUNK)
+        @scratch[:beta] = allocate(288 * MAX_CHUNK)
         @scratch[:workspace] = allocate((@gdp.first.workspace_bytes // 4).to_i32)
         @scratch[:logits] = allocate(131072, shared: true)
         command { |op| prepare(op) }
@@ -99,7 +100,7 @@ module ML::Dory2::Metal
     # Each (i,L) has a distinct condition. The exit block uses the final i.
     private def prepare(op : Ops) : Nil
       basis = @scratch[:ffn].slice(0, 512)
-      up = @scratch[:adapter]
+      up = @scratch[:adapter].slice(0, 256)
       cond = @scratch[:delta].slice(0, 256)
       @layout.loops.times do |i|
         op.kernel("dory2_frequencies", basis)
@@ -136,12 +137,21 @@ module ML::Dory2::Metal
       op.map("dory2_copy", dst, value)
     end
 
-    private def gdp(op : Ops, prefix : String, layer : Layer, x : View, output : View, trace : Bool) : Nil
-      mixed = @scratch[:mixed]
+    private def rows(key : Symbol, count : Int32) : Rows
+      storage = @scratch[key]
+      width = (storage.size // (4 * MAX_CHUNK)).to_i32
+      Rows.new(storage.slice(0, width * count), count, width, width)
+    end
+
+    # All projections in a layer share weights across the chunk. GDP and KV
+    # updates remain causal and execute in token order for each logical layer.
+    private def gdp(op : Ops, prefix : String, layer : Layer, x : Rows, output : Rows, trace : Bool) : Nil
+      n = x.count
+      mixed = rows(:mixed, n)
       v = mixed.slice(0, 9216)
       k = mixed.slice(9216, 1536)
       q = mixed.slice(10752, 512)
-      z, alpha, beta = @scratch[:z], @scratch[:alpha], @scratch[:beta]
+      z, alpha, beta = rows(:z, n), rows(:alpha, n), rows(:beta, n)
       op.project(prefix + "attn_v.weight", x, v)
       op.project(prefix + "attn_k.weight", x, k)
       op.project(prefix + "attn_q.weight", x, q)
@@ -149,29 +159,31 @@ module ML::Dory2::Metal
       op.project(prefix + "ssm_alpha.weight", x, alpha)
       op.project(prefix + "ssm_beta.weight", x, beta)
       block = @gdp[layer.state_slot.not_nil!]
-      y = @scratch[:projected]
-      block.encode_core(op.encoder, mixed, z, alpha, beta,
-        @weights[prefix + "ssm_conv1d.weight"], @weights[prefix + "ssm_dt.bias"],
-        @weights[prefix + "ssm_a"], @weights[prefix + "ssm_norm.weight"], y, @scratch[:workspace])
+      y = rows(:projected, n)
+      n.times do |t|
+        block.encode_core(op.encoder, mixed[t], z[t], alpha[t], beta[t],
+          @weights[prefix + "ssm_conv1d.weight"], @weights[prefix + "ssm_dt.bias"],
+          @weights[prefix + "ssm_a"], @weights[prefix + "ssm_norm.weight"], y[t], @scratch[:workspace])
+      end
       op.project(prefix + "ssm_out.weight", y, output)
       if trace && layer.logical == 0
-        capture(op, "dory_gdp_input-0", x)
-        capture(op, "dory_gdp_v_proj-0", v)
-        capture(op, "dory_gdp_k_proj-0", k)
-        capture(op, "dory_gdp_q_proj-0", q)
-        capture(op, "dory_gdp_gated_norm-0", y)
-        capture(op, "dory_gdp_out-0", output)
+        capture(op, "dory_gdp_input-0", x[0])
+        capture(op, "dory_gdp_v_proj-0", v[0])
+        capture(op, "dory_gdp_k_proj-0", k[0])
+        capture(op, "dory_gdp_q_proj-0", q[0])
+        capture(op, "dory_gdp_gated_norm-0", y[0])
+        capture(op, "dory_gdp_out-0", output[0])
       end
     end
 
-    private def layer_step(op : Ops, layer : Layer, pos : Int32, trace : Bool) : Nil
+    private def layer_step(op : Ops, layer : Layer, pos : Int32, n : Int32, trace : Bool) : Nil
       prefix = "blk.#{layer.physical}."
-      hidden, x, delta = @scratch[:hidden], @scratch[:norm], @scratch[:delta]
+      hidden, x, delta = rows(:hidden, n), rows(:norm, n), rows(:delta, n)
       op.norm(hidden, prefix + "attn_norm.weight", x)
       mod = @mods[layer.logical]?
       if mod
         op.map("dory2_modulate", x, mod.gamma, mod.beta)
-        down = @scratch[:adapter]
+        down = rows(:adapter, n)
         op.project(prefix + "loop_adapter_down.weight", x, down)
         op.map("dory2_mul", down, mod.adapter)
         op.project(prefix + "loop_adapter_up.weight", down, delta)
@@ -181,34 +193,40 @@ module ML::Dory2::Metal
       in .gdp?
         gdp(op, prefix, layer, x, delta, trace)
       in .mlp?
-        ff = @scratch[:ffn]
+        ff = rows(:ffn, n)
         op.project(prefix + "ffn_up.weight", x, ff)
         op.map("dory2_relu2", ff)
         op.project(prefix + "ffn_down.weight", ff, delta)
       in .attention?
-        q = @scratch[:mixed].slice(0, 3072)
-        k = @scratch[:mixed].slice(3072, 1024)
-        v = @scratch[:mixed].slice(4096, 1024)
+        q = rows(:mixed, n).slice(0, 3072)
+        k = rows(:mixed, n).slice(3072, 1024)
+        v = rows(:mixed, n).slice(4096, 1024)
         op.project(prefix + "attn_q.weight", x, q)
         op.project(prefix + "attn_k.weight", x, k)
         op.project(prefix + "attn_v.weight", x, v)
-        op.attention(q, k, v, @kv[layer.kv_slot.not_nil!], pos, @scratch[:projected])
-        op.project(prefix + "attn_output.weight", @scratch[:projected], delta)
+        projected = rows(:projected, n)
+        n.times do |t|
+          op.attention(q[t], k[t], v[t], @kv[layer.kv_slot.not_nil!], pos + t, projected[t])
+        end
+        op.project(prefix + "attn_output.weight", rows(:projected, n), delta)
       end
       if mod
         op.map("dory2_residual", hidden, delta, mod.gate)
       else
         op.map("dory2_add", hidden, delta)
       end
-      capture(op, "l_out-#{layer.logical}", hidden) if trace && (layer.logical.in?({0, 1, 5, 13}) || layer.physical == 14)
+      capture(op, "l_out-#{layer.logical}", hidden[0]) if trace && (layer.logical.in?({0, 1, 5, 13}) || layer.physical == 14)
     end
 
-    private def forward(op : Ops, token : Int32, pos : Int32, last : Bool, trace : Bool) : Nil
-      hidden, h, state = @scratch[:hidden], @scratch[:input_h], @scratch[:state]
-      input, update = @scratch[:loop_input], @scratch[:update]
-      op.kernel("dory2_embedding", @weights["token_embd.weight"], hidden)
-      op.encoder.set_value(token.to_u32, 2)
-      op.encoder.dispatch_1d(3072)
+    private def forward(op : Ops, tokens : Array(Int32), pos : Int32, last : Bool, trace : Bool) : Nil
+      n = tokens.size
+      hidden, h, state = rows(:hidden, n), rows(:input_h, n), rows(:state, n)
+      input, update = rows(:loop_input, n), rows(:update, n)
+      tokens.each_with_index do |token, t|
+        op.kernel("dory2_embedding", @weights["token_embd.weight"], hidden[t])
+        op.encoder.set_value(token.to_u32, 2)
+        op.encoder.dispatch_1d(3072)
+      end
       @layout.layers.each do |layer|
         if layer.physical == 14
           i = layer.loop_index.not_nil!
@@ -227,20 +245,22 @@ module ML::Dory2::Metal
             op.map("dory2_copy", hidden, input)
           end
         end
-        layer_step(op, layer, pos, trace)
+        layer_step(op, layer, pos, n, trace)
         if layer.physical == 37
           i = layer.loop_index.not_nil!
           op.linear("state_update", input, update)
-          op.kernel("dory2_loop_exit", state, hidden, update, @weights["state_alpha.weight"], @entries[i].exit_gate)
-          op.encoder.set_value(i.to_u32, 5)
-          op.encoder.dispatch_1d(3072)
-          capture(op, "dory_loop_state-#{i}", state) if trace
+          n.times do |t|
+            op.kernel("dory2_loop_exit", state[t], hidden[t], update[t], @weights["state_alpha.weight"], @entries[i].exit_gate)
+            op.encoder.set_value(i.to_u32, 5)
+            op.encoder.dispatch_1d(3072)
+          end
+          capture(op, "dory_loop_state-#{i}", state[0]) if trace
           op.map("dory2_copy", hidden, state) if i == @layout.loops - 1
         end
       end
       return unless last
-      norm, logits = @scratch[:norm], @scratch[:logits]
-      op.norm(hidden, "output_norm.weight", norm)
+      norm, logits = rows(:norm, n)[n - 1], @scratch[:logits]
+      op.norm(hidden[n - 1], "output_norm.weight", norm)
       capture(op, "result_norm", norm) if trace
       op.project("output.weight", norm, logits)
       @argmax.not_nil!.encode(op.encoder, ArgmaxView.new(logits.buffer, logits.offset, logits.size))
@@ -248,21 +268,18 @@ module ML::Dory2::Metal
 
     # Append a known continuation. Only the final row needs the vocabulary head.
     # The bounded command size keeps long prompts from building an unbounded graph.
-    def append(ids : Array(Int32), chunk : Int32 = 4, *, trace : Bool = false) : Int32
+    def append(ids : Array(Int32), chunk : Int32 = MAX_CHUNK, *, trace : Bool = false) : Int32
       ensure_live!
       raise ArgumentError.new("Empty Dory2 input") if ids.empty?
       raise ArgumentError.new("Dory2 context exceeded") if ids.size > @context - @position
       raise ArgumentError.new("Dory2 token out of range") unless ids.all? { |id| 0 <= id < 131072 }
-      raise ArgumentError.new("Dory2 chunk must be in 1..16") unless chunk.in?(1..16)
+      raise ArgumentError.new("Dory2 chunk must be in 1..#{MAX_CHUNK}") unless chunk.in?(1..MAX_CHUNK)
       raise ArgumentError.new("Trace one token at a time") if trace && ids.size != 1
       begin
         finish = @position + ids.size
         ids.each_slice(chunk) do |slice|
           command do |op|
-            slice.each_with_index do |token, j|
-              pos = @position + j
-              forward(op, token, pos, pos == finish - 1, trace)
-            end
+            forward(op, slice, @position, @position + slice.size == finish, trace)
           end
           @position += slice.size
         end

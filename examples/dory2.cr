@@ -54,7 +54,7 @@ end
 begin
   started = Time.instant
   model = ""
-  loops, context, chunk, limit = 2, 4096, 4, 32
+  loops, context, chunk, limit = 2, 4096, Session::MAX_CHUNK, 32
   warmup, repeat = 1, 3
   bench = chat = show_ids = false
   thinking = true
@@ -69,7 +69,7 @@ begin
     p.on("--ids LIST", "Exact comma-separated input IDs") { |v| ids = parse_ids(v) }
     p.on("--loops L", "Loop count 1..4 (default 2)") { |v| loops = v.to_i }
     p.on("--ctx N", "KV capacity 1..4096 (default 4096)") { |v| context = v.to_i }
-    p.on("--chunk N", "Prefill tokens per command 1..16 (default 4)") { |v| chunk = v.to_i }
+    p.on("--chunk N", "Prefill tokens per command 1..#{Session::MAX_CHUNK} (default #{Session::MAX_CHUNK})") { |v| chunk = v.to_i }
     p.on("--tokens N", "Maximum generated tokens including EOS (default 32)") { |v| limit = v.to_i }
     p.on("--greedy", "Greedy decoding (the only supported mode)") { }
     p.on("--print-ids", "Print prompt and completion IDs to stderr") { show_ids = true }
