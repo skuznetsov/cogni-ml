@@ -6,6 +6,21 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab single-photo vector fields, 2026-12-23]
+
+[Independent token motion](docs/scene_vector_probe.md) tested linear 2 × 2
+responses learned on seven prior real pairs. On four new sequences, Qwen
+and Ideogram mobile errors were 77.61 and 75.40 px, versus 74.90 for
+distance alone. Background drift rose to 20.76 and 22.55 px versus 4.03.
+A grip-only bend beats both at the elbow. Both put the released stone
+behind the wrist in every ±8 px annotation check on one throw. With
+extra measured history a constant-velocity control missed by 37.12 px
+versus 157–158 px from frame 60 alone. Keep Studio unchanged. Next
+compare held and released hypotheses using cursor timing on new real
+scenes with shuffled timing and geometry controls. Recheck on changes
+to images, labels, VAE fields, response or sampling. M2 Max replay
+matched all 12 fields and metrics (SHA-256 prefix 3471efab616d911b).
+
 ### [Scene Lab real photograph drag transfer, 2026-12-23]
 
 [Photo Motion Lab](docs/scene_photo_probe.md) supersedes the next

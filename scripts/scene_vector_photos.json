@@ -1,0 +1,184 @@
+{
+  "originals": {
+    "arm.mp4": {
+      "url": "https://www.cdc.gov/physicalactivity/videos/Biscep_Curls_Mach_d-bell_Ipod-Lg.mp4",
+      "sha256": "d20bc79255a8342fd0b478a8113aeaccbdb6fdd06aca77523207a9c1ad298ad0"
+    },
+    "atlas0.jpg": {
+      "url": "https://raw.githubusercontent.com/yuhonas/free-exercise-db/main/exercises/Atlas_Stones/0.jpg",
+      "sha256": "c651b69747f9183f11ecc5ecae283b1a576c81fd75f29b20464e4d1b10fc0e3d"
+    },
+    "atlas1.jpg": {
+      "url": "https://raw.githubusercontent.com/yuhonas/free-exercise-db/main/exercises/Atlas_Stones/1.jpg",
+      "sha256": "466d681feff8e25736d986b936efcb123f4867796493d4139319b889a469883a"
+    },
+    "224.jpg": {
+      "url": "https://upload.wikimedia.org/wikipedia/commons/8/8d/Herri_kirolak_Santama%C3%B1a_jaietan_(95-224).jpg",
+      "sha256": "c79318ecba027ae164e5e71637b94549877c460a9d07f83544e6320fb519372c"
+    },
+    "223.jpg": {
+      "url": "https://upload.wikimedia.org/wikipedia/commons/a/a8/Herri_kirolak_Santama%C3%B1a_jaietan_(95-223).jpg",
+      "sha256": "330876c67f543041febb1d26b8ef2fe6c2ea115e5d5abf8202eb98f0fc7aa195"
+    },
+    "skip.webm": {
+      "url": "https://upload.wikimedia.org/wikipedia/commons/0/03/Rock_skipping_in_slow_motion2.webm",
+      "sha256": "d738f03026a5ed921159498d22b8be3c11330ab0455ca627c59e57f843f56cdf"
+    }
+  },
+  "frames": {
+    "arm0": "9636631fabd34f36142e4f9952b73f3d544182be40e819d645d970e9bad25a45",
+    "arm1": "c23eca788249604d4512618f5de27edd9b64945f1805ed7bdeafabee1b09413b",
+    "atlas0": "e104a6a53379014f647bc45bb28e4cba6aa917bc2ffad42961a1352559277bd2",
+    "atlas1": "ff14a47bd3a8604a81776075f9330201356e5eb20194e202aaec5a3a94386e8b",
+    "skip0": "bf7255a5e9c76df559e74490ad75ab62cac52d3a2c3aca8f919ba68d7171b0b1",
+    "skip25": "6ebcc253c2390819e89d8222cf401630da65a89b1ce7593ec242bc7e1888e81c",
+    "skip41": "0d033099f9a14d6198a9b6db0b6b6cb524b1dcffcacc989950225ed7c07c4e60",
+    "skip60": "f52f1aeb20e5971437e3a6f23a00a3c14a48d6a1f05b4412af5e35a2b5a58c2c",
+    "skip78": "399b8632518d37ef0839a6ba9dc0a3dd6d0177e52332e806b8d10e366272c77e",
+    "lift0": "34904bb491c7d148a37f6db2e0222bad6c57dd45b591c66649a36e461f10ce1b",
+    "lift1": "20436fba66ce023760f1221e327d4ff6956379d586dcfe3ec11e4c726142465e"
+  },
+  "credits": [
+    {
+      "name": "Muscle Strengthening at the Gym · Bicep Machine (19 s and 23 s)",
+      "author": "Centers for Disease Control and Prevention",
+      "url": "https://www.cdc.gov/physicalactivity/videos/Biscep_Curls_Mach_d-bell_Ipod-Lg.mp4",
+      "license": "Public domain · CDC",
+      "license_url": "https://commons.wikimedia.org/wiki/File:Muscle_Strengthening_at_the_Gym_-_Bicep_Machine.webm"
+    },
+    {
+      "name": "Atlas Stones · Photos 0 and 1 (registered, padded)",
+      "author": "Free Exercise DB contributors",
+      "url": "https://github.com/yuhonas/free-exercise-db/tree/main/exercises/Atlas_Stones",
+      "license": "Dataset and license information",
+      "license_url": "https://github.com/yuhonas/free-exercise-db"
+    },
+    {
+      "name": "Herri kirolak Santamaña jaietan (95-224) · registered crop",
+      "author": "Aiurri",
+      "url": "https://commons.wikimedia.org/wiki/File:Herri_kirolak_Santama%C3%B1a_jaietan_(95-224).jpg",
+      "license": "CC BY-SA 4.0",
+      "license_url": "https://creativecommons.org/licenses/by-sa/4.0/"
+    },
+    {
+      "name": "Herri kirolak Santamaña jaietan (95-223) · registered crop",
+      "author": "Aiurri",
+      "url": "https://commons.wikimedia.org/wiki/File:Herri_kirolak_Santama%C3%B1a_jaietan_(95-223).jpg",
+      "license": "CC BY-SA 4.0",
+      "license_url": "https://creativecommons.org/licenses/by-sa/4.0/"
+    },
+    {
+      "name": "Rock skipping in slow motion2 (registered frames 0, 25, 41, 60, 78)",
+      "author": "TonyRaccoon",
+      "url": "https://commons.wikimedia.org/wiki/File:Rock_skipping_in_slow_motion2.webm",
+      "license": "CC BY 3.0",
+      "license_url": "https://creativecommons.org/licenses/by/3.0/"
+    }
+  ],
+  "marks": {
+    "arm0": {
+      "Wrist": [272, 383],
+      "Elbow": [366, 341],
+      "Shoulder": [459, 226],
+      "Nose": [324, 116],
+      "Far wrist": [88, 362],
+      "Far elbow": [243, 328]
+    },
+    "arm1": {
+      "Wrist": [433, 169],
+      "Elbow": [385, 326],
+      "Shoulder": [462, 224],
+      "Nose": [337, 116],
+      "Far wrist": [262, 177],
+      "Far elbow": [250, 317]
+    },
+    "atlas0": {
+      "Wrist": [291, 442],
+      "Stone": [258, 399],
+      "Elbow": [280, 329],
+      "Shoulder": [310, 214],
+      "Knee": [259, 387],
+      "Hip": [99, 225]
+    },
+    "atlas1": {
+      "Wrist": [325, 278],
+      "Stone": [247, 233],
+      "Elbow": [284, 203],
+      "Shoulder": [249, 112],
+      "Knee": [275, 365],
+      "Hip": [94, 280]
+    },
+    "skip0": {
+      "Wrist": [104, 336],
+      "Stone": [85, 333],
+      "Elbow": [153, 348],
+      "Shoulder": [188, 297],
+      "Glasses": [169, 226],
+      "Far wrist": [360, 281]
+    },
+    "skip25": {
+      "Wrist": [120, 347],
+      "Stone": [88, 350],
+      "Elbow": [180, 346],
+      "Shoulder": [193, 289],
+      "Glasses": [189, 213],
+      "Far wrist": [361, 318]
+    },
+    "skip41": {
+      "Wrist": [248, 315],
+      "Stone": [174, 332],
+      "Elbow": [208, 322],
+      "Shoulder": [197, 283],
+      "Glasses": [198, 204],
+      "Far wrist": [350, 325]
+    },
+    "skip60": {
+      "Wrist": [320, 274],
+      "Stone": [309, 333],
+      "Elbow": [246, 299],
+      "Shoulder": [209, 265],
+      "Glasses": [208, 193],
+      "Far wrist": [340, 327]
+    },
+    "skip78": {
+      "Wrist": [331, 273],
+      "Stone": [472, 346],
+      "Elbow": [261, 297],
+      "Shoulder": [217, 259],
+      "Glasses": [217, 188],
+      "Far wrist": [334, 327]
+    },
+    "lift0": {
+      "Wrist": [165, 304],
+      "Stone": [196, 288],
+      "Elbow": [230, 248],
+      "Shoulder": [257, 175],
+      "Nose": [160, 90],
+      "Shoe": [179, 470]
+    },
+    "lift1": {
+      "Wrist": [247, 87],
+      "Stone": [207, 165],
+      "Elbow": [300, 171],
+      "Shoulder": [336, 177],
+      "Nose": [291, 120],
+      "Shoe": [203, 471]
+    }
+  },
+  "anchors": {
+    "arm": [[54, 84], [75, 174], [235, 40], [125, 222]],
+    "atlas": [[406, 201], [471, 324], [370, 398], [39, 372]],
+    "skip": [[87, 89], [462, 104], [340, 171], [39, 192]],
+    "lift": [[395, 113], [384, 241], [446, 198], [458, 344]]
+  },
+  "trials": [
+    {"id": "arm", "title": "Bend the near arm", "series": "arm", "before": "arm0", "after": "arm1"},
+    {"id": "atlas", "title": "Lift the round stone", "series": "atlas", "before": "atlas0", "after": "atlas1"},
+    {"id": "lift", "title": "Raise and rotate the weight", "series": "lift", "before": "lift0", "after": "lift1"},
+    {"id": "held", "title": "Throw · Wind-up", "series": "skip", "before": "skip0", "after": "skip25"},
+    {"id": "early", "title": "Throw · Just after release", "series": "skip", "before": "skip25", "after": "skip41"},
+    {"id": "flight", "title": "Throw · Crossing the torso", "series": "skip", "before": "skip25", "after": "skip60"},
+    {"id": "late", "title": "Throw · Out in front", "series": "skip", "before": "skip25", "after": "skip78"},
+    {"id": "coast", "title": "Throw · Follow-through", "series": "skip", "before": "skip60", "after": "skip78"}
+  ]
+}
