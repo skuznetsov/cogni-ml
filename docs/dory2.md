@@ -488,6 +488,21 @@ sequence, context 4096, per-loop FP16 KV, one warmup, three timed repetitions
 and the final vocabulary projection. The reference confirms Flash Attention.
 Rates use median phase times.
 
+The [benchmark](../scripts/dory2_reference/bench_prefill.py) reports
+device-wide GPU utilization percentages to stderr before **each** native
+or reference launch. On Apple Silicon it reads `Device Utilization %` from
+the AGX accelerator via `ioreg`. The default is three informational samples
+one second apart, outside the timed phases. A missing reading prints
+`unknown`.
+
+Pass `--max-gpu-pct 30` to require three consecutive readings at or below
+30% in up to six attempts. A missing or high reading resets the streak.
+The first reading can still include the previous process's final decode,
+even after a pause. The script logs all readings and stops before launch
+if no streak qualifies. An incomplete pair produces no timing row.
+Other work can still start during a run. Test the sampler and order with
+`python3 -B scripts/dory2_reference/bench_prefill_test.py`.
+
 ~~~sh
 decode_ids="$(mktemp)"
 cut -d, -f1-128 "$FIXTURE_IDS" > "$decode_ids"
@@ -977,6 +992,55 @@ The flash-enabled oracle and native build agreed on all 37 generated
 and stop IDs across seven free-running chats. These checks measure
 the change within Q4_K_M. The [differences from BF16](#numerical-checks)
 remain.
+
+### GPU load before matched launches
+
+The M2 Max ran the [matched benchmark](#matched-performance) on release
+`0b79f09c` with the [3968-ID code fixture](#word-unpacking-for-q4_k-and-q6_k-prefill),
+the pinned llama.cpp build with Flash Attention and identical Q4_K_M
+weights. Each process ran one warmup and three timed repetitions. The
+rates below use the median wall time for each phase. Decode forces 128
+tokens, reaching position 4096 in the longer case.
+
+~~~sh
+decode_ids="$(mktemp)"
+cut -d, -f1-128 "$FIXTURE_IDS" > "$decode_ids"
+for n in 3968 2048; do
+  python3 scripts/dory2_reference/bench_prefill.py "$DORY2_Q4_GGUF" "$REF" \
+    --reference-flash --ids-file "$FIXTURE_IDS" --lengths "$n" "$n" \
+    --warmup 1 --repeat 3 --decode-ids-file "$decode_ids" --max-gpu-pct 30
+done
+rm "$decode_ids"
+~~~
+
+Each cell lists native first and reference second, regardless of launch
+order. The GPU column includes all readings, even the first busy reading
+after the previous process exited. Only the final three readings determine
+whether the next process may start.
+
+| Prompt | First engine | GPU % before launch | Prefill tok/s | Decode tok/s |
+|---:|:---|:---|---:|---:|
+| 3968 | Native | 3,0,0 / 98,0,0,1 | 741.28 / 570.72 | 55.49 / 52.43 |
+| 3968 | Reference | 99,5,0,0 / 99,0,0,0 | 523.60 / 507.58 | 48.30 / 49.58 |
+| 2048 | Native | 99,0,0,0 / 98,0,0,0 | 500.92 / 359.96 | 50.98 / 40.09 |
+| 2048 | Reference | 99,0,0,0 / 99,0,0,0 | 398.08 / 359.39 | 44.52 / 39.34 |
+
+Native prefill led in these four pairs by 3.2–39.2%. Decode led in three
+pairs and trailed by 2.6% when the reference ran first at 3968. An earlier
+single pair at 2048 with GPU readings of 1,0,0 / 3,0,0 reached 789.92 /
+674.51 tok/s prefill and 59.52 / 53.39 tok/s decode. Its initial sampler
+stopped before the next pair on readings of 97,0,0. The table uses the
+consecutive-reading rule above for both orders and lengths.
+
+The final three GPU readings ranged from 0% to 5% across all eight
+launches in the table. macOS reported a fair thermal state during the
+series. Neither the launch readings nor the thermal state establish the
+cause of the variation. This comparison includes all differences between
+engines. The [isolated FFN](#ffn-projection-and-relu²) and
+[normalization](#modulated-rmsnorm-and-combined-measurements) experiments
+estimate the much smaller incremental gains. Sustained 1007/59 remains
+open. Repeat the matched runs after changing the workload, either engine,
+the GPU or the toolchain.
 
 ## Greedy self-speculation experiment
 

@@ -5,8 +5,12 @@ import argparse
 import math
 import os
 from pathlib import Path
+import plistlib
 import statistics
 import subprocess
+import sys
+import time
+from xml.parsers.expat import ExpatError
 
 ROOT = Path(__file__).resolve().parents[2]
 PROMPT = ("10,25708,1010,11,1010,10,3263,1010,88427,2342,1593,3403,10693,1058,"
@@ -21,13 +25,50 @@ def read_ids(path, parser):
     return ids
 
 
-def measure(exe, args, count, decode, *, flash=False, prompt=None):
+def gpu_utilization():
+    """Read the Apple GPU's device-wide busy percentage, if available."""
+    try:
+        data = subprocess.check_output(
+            ["/usr/sbin/ioreg", "-a", "-r", "-c", "AGXAccelerator", "-d", "1"],
+            stderr=subprocess.DEVNULL, timeout=3)
+        device, = plistlib.loads(data)
+        pct = device["PerformanceStatistics"]["Device Utilization %"]
+    except (OSError, subprocess.SubprocessError, plistlib.InvalidFileException,
+            ExpatError, KeyError, TypeError, ValueError):
+        return None
+    return pct if type(pct) is int and 0 <= pct <= 100 else None
+
+
+def gpu_preflight(engine, count, limit):
+    # The first counter after process exit can still include the preceding
+    # engine's final decode. Require a fresh streak, even after a busy sample.
+    readings = []
+    streak = 0
+    for _ in range(6):
+        if readings:
+            time.sleep(1)
+        pct = gpu_utilization()
+        readings.append(pct)
+        if limit is not None and (pct is None or pct > limit):
+            streak = 0
+        else:
+            streak += 1
+        if streak == 3:
+            break
+    values = ",".join("unknown" if n is None else str(n) for n in readings)
+    print(f"# gpu_before engine={engine} tokens={count} device_pct={values}", file=sys.stderr, flush=True)
+    if streak < 3:
+        raise SystemExit(f"Skipping {engine} launch: expected three GPU readings at or below {limit}%")
+
+
+def measure(exe, args, count, decode, *, engine, flash=False, prompt=None):
     ids = ",".join(prompt[:count] if prompt else (PROMPT[i % len(PROMPT)] for i in range(count)))
     cmd = [ROOT / "scripts/run_safe.sh", exe, "300", "16384", "--model", args.model,
            "--loops", "2", "--ids", ids, "--bench", "--decode-ids", ",".join(decode),
            "--warmup", str(args.warmup), "--repeat", str(args.repeat)]
     if flash:
         cmd.extend(["--flash", "1"])
+    gpu_preflight(engine, count, args.max_gpu_pct)
     # The reference logs raw token bytes alongside ASCII timing rows.
     run = subprocess.run(cmd, env={**os.environ, "RUN_SAFE_PASSTHROUGH_STDIO": "1"},
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
@@ -67,7 +108,11 @@ def main():
     parser.add_argument("--lengths", nargs="+", type=int, default=[16, 28, 32, 64, 128, 256])
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--repeat", type=int, default=5)
+    parser.add_argument("--max-gpu-pct", type=int,
+                        help="Require three consecutive GPU readings at or below this percentage in six attempts")
     args = parser.parse_args()
+    if args.max_gpu_pct is not None and not 0 <= args.max_gpu_pct <= 100:
+        parser.error("--max-gpu-pct must be between 0 and 100")
     decode = read_ids(args.decode_ids_file, parser) if args.decode_ids_file else DECODE.split(",")
     n = len(decode)
     if args.repeat < 1 or args.warmup < 1 or not all(1 <= length <= 4096 - n for length in args.lengths):
@@ -81,11 +126,11 @@ def main():
           f"native_decode{n}_ms ref_decode{n}_ms native_pp_tps ref_pp_tps native_gen_tps ref_gen_tps", flush=True)
     for i, count in enumerate(args.lengths):
         # Alternate process order between lengths. State resets precede timing.
-        engines = [(args.native, False), (args.reference, args.reference_flash)]
+        engines = [("native", args.native, False), ("reference", args.reference, args.reference_flash)]
         if i % 2:
             engines.reverse()
-        results = [measure(exe.resolve(), args, count, decode, flash=flash, prompt=prompt)
-                   for exe, flash in engines]
+        results = [measure(exe.resolve(), args, count, decode, engine=engine, flash=flash, prompt=prompt)
+                   for engine, exe, flash in engines]
         native, ref = reversed(results) if i % 2 else results
         print(f"{count} {native[0]:.3f} {native[1]:.3f} {ref[0]:.3f} {ref[1]:.3f} "
               f"{ref[1] / native[1]:.3f} {native[2]:.3f} {ref[2]:.3f} "
