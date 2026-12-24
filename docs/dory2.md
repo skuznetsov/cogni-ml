@@ -725,6 +725,33 @@ remained at 91% at the endpoints. The reference varied considerably
 within its three samples. This run supports a native improvement while
 leaving the ranking against llama.cpp on long inputs unresolved.
 
+### Paired activation fragments in K-quant GEMM
+
+Starting from `0c0f3f50`, the [64×64 tile](../src/ml/metal/kernels/dory2/quant_prefill.metal)
+stages each 32-element activation slice as two 16-wide panels. Each pair
+of adjacent 8×8 matrix loads shares a panel. Smaller tiles keep pitch 8.
+The 16 KiB threadgroup allocation, FP32 operands, accumulation order and
+single-token path are unchanged. Increasing the weight pitch, doubling
+the K step to 64 to unpack both Q4 nibbles at once, and dividing the
+same output among four SIMD groups all lost on the 256-ID screen.
+
+A local release harness switched only the four 64×64 pipelines in one
+L=2 session. It reset before each 2048-ID code prompt and compared all
+logits after prefill and two forced tokens. All bits matched. With one
+warmup and three timed samples per arm, median prefill on M2 Max went
+from 2793.96 to 2727.38 ms in the first pair and from 2998.89 to 2930.01 ms
+in the reverse pair. Throughput rose 2.4% in each pair despite the drift.
+
+The [GPU test](../spec/dory2_quant_metal_spec.cr) checks all six GDP
+projections at 131 tokens against 16-token windows and a three-token
+tail. Deliberately swapping the two halves of each wide panel failed
+at the first output. The two release builds also repeated the
+[logit replay](#larger-prompt-commands-on-q4_k_m) above, adding prefixes
+of 65, 95, 96, 127, 129 and 193 IDs. All 29,884,416 finite FP32 values
+in 228 vocabulary rows matched the original build bitwise. This compares
+native Q4_K_M implementations. The [BF16 differences](#numerical-checks)
+remain. Remeasure after changes to the kernel, model, toolchain or GPU.
+
 ## Greedy self-speculation experiment
 
 The separate [decoder](../src/ml/models/dory2/metal/speculative.cr)

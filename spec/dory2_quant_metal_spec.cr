@@ -112,7 +112,7 @@ require "spec"
       end
     end
 
-    it "matches all six separate GDP outputs including partial and promoted tiles" do
+    it "matches all six GDP projections across separate dispatches and tile widths" do
       pending!("Set DORY2_GPU_TESTS=1 and DORY2_Q4_GGUF") unless ENV["DORY2_GPU_TESTS"]? == "1" && ENV["DORY2_Q4_GGUF"]?
       lease = ML::Metal::ProcessLease.acquire
       begin
@@ -120,7 +120,8 @@ require "spec"
         begin
           {"blk.0.", "blk.7."}.each_with_index do |prefix, index|
             weights.inspector.tensor(prefix + "attn_v.weight").type.q6_k?.should eq(index == 0)
-            {1, 7, 13, 33, 65, 256}.each do |n|
+            panel_probe = 2 * 64 + 3
+            {1, 7, 13, 33, 65, panel_probe, 256}.each do |n|
               buffers = [] of ML::MetalBuffer
               begin
                 x = Array(Float32).new(QPREFIX + n * 3072) { |i| (i % 103 - 51).to_f32 / 63 }
@@ -138,6 +139,16 @@ require "spec"
                     end
                     if mode == 0
                       op.gdp_projections(prefix, input, mixed, z, alpha, beta)
+                    elsif n == panel_probe
+                      # Compare two full 64-row tiles and a tail against narrow tiles.
+                      # Separate projections at this length would share the wide layout.
+                      0.step(to: n - 1, by: 16) do |first|
+                        count = Math.min(16, n - first)
+                        window = {input, mixed, z, alpha, beta}.map do |r|
+                          QR.new(r.storage.slice(first * r.stride, count * r.width), count, r.width, r.stride)
+                        end
+                        op.gdp_projections(prefix, *window)
+                      end
                     else
                       op.project(prefix + "attn_v.weight", input, mixed.slice(0, 9216))
                       op.project(prefix + "attn_k.weight", input, mixed.slice(9216, 1536))

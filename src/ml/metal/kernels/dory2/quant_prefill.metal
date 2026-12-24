@@ -69,6 +69,9 @@ static inline void dory2_k_tile(
     constexpr uint vectors = weights_per_thread / 4u;
     constexpr uint wfrags = T == 8u ? C / 8u : C / 16u;
     constexpr uint xfrags = T == 8u ? 1u : 2u;
+    // In the 64-token tile, stage adjacent 8-wide K fragments side by side.
+    // Only the scratch pitch changes. The MMA loop still visits K in order.
+    constexpr uint input_pitch = T == 64u ? 16u : 8u;
     static_assert((C == 16u && (T == 8u || T == 16u)) ||
                   ((C == 32u || C == 64u) && T == 32u) || (C == 64u && T == 64u), "Unsupported Dory K tile");
     threadgroup float* input_tiles = weight_tiles + C * step;
@@ -85,7 +88,7 @@ static inline void dory2_k_tile(
     const device uchar* wrow = weights + ulong(min(first_channel + weight_row, rows - 1u)) * row_bytes;
     const device float* xrow = input + ulong(min(first_token + input_row, tokens - 1u)) * width;
     threadgroup float* ws = weight_tiles + (weight_k / 8u * (C / 8u) + weight_row / 8u) * 64u + weight_row % 8u;
-    threadgroup float* xs = input_tiles + (input_k / 8u * (T / 8u) + input_row / 8u) * 64u + input_row % 8u * 8u;
+    threadgroup float* xs = input_tiles + (input_k / input_pitch * T + input_row) * input_pitch + input_k % input_pitch;
 
     simdgroup_float8x8 acc[xfrags * wfrags];
     #pragma unroll
@@ -113,11 +116,13 @@ static inline void dory2_k_tile(
         for (uint part = 0; part < step / 8u; ++part) {
             simdgroup_float8x8 w[wfrags], a[xfrags];
             const threadgroup float* wsrc = weight_tiles + (part * (C / 8u) + channel_base / 8u) * 64u;
-            const threadgroup float* xsrc = input_tiles + (part * (T / 8u) + token_base / 8u) * 64u;
+            const uint k_offset = part * 8u;
+            const threadgroup float* xsrc = input_tiles + (k_offset / input_pitch * T + token_base) * input_pitch
+                                           + k_offset % input_pitch;
             #pragma unroll
             for (uint i = 0; i < wfrags; ++i) simdgroup_load(w[i], wsrc + i * 64u, 8);
             #pragma unroll
-            for (uint i = 0; i < xfrags; ++i) simdgroup_load(a[i], xsrc + i * 64u, 8);
+            for (uint i = 0; i < xfrags; ++i) simdgroup_load(a[i], xsrc + i * 8u * input_pitch, input_pitch);
             #pragma unroll
             for (uint i = 0; i < xfrags * wfrags; ++i)
                 simdgroup_multiply_accumulate(acc[i], a[i / wfrags], w[i % wfrags], acc[i]);
