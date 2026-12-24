@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -19,6 +20,14 @@
 
 namespace fs = std::filesystem;
 using clock_type = std::chrono::steady_clock;
+
+// Share explicit phase boundaries with the external GPU sampler.
+static int64_t benchmark_ns() {
+    timespec stamp{};
+    if (clock_gettime(CLOCK_MONOTONIC_RAW, &stamp) != 0)
+        throw std::runtime_error("clock_gettime failed");
+    return int64_t(stamp.tv_sec) * 1000000000 + stamp.tv_nsec;
+}
 
 struct options {
     std::string model, trace_dir;
@@ -373,15 +382,17 @@ int main(int argc, char ** argv) {
             std::cout << "load_ms=" << milliseconds(load_start, load_end) << "\n";
             for (int r = -o.warmup; r < o.repeat; ++r) {
                 llama_memory_clear(llama_get_memory(ctx), true);
-                auto a = clock_type::now();
+                auto a = benchmark_ns();
                 run_batch(ctx, batch, o.ids, 0, false);
-                auto b = clock_type::now();
+                auto b = benchmark_ns();
                 for (size_t i = 0; i < o.decode_ids.size(); ++i)
                     run_batch(ctx, batch, {o.decode_ids[i]}, static_cast<int>(o.ids.size() + i), false);
-                auto c = clock_type::now();
+                auto c = benchmark_ns();
                 std::cout << (r < 0 ? "warmup" : "sample") << " index=" << r
                           << " prefill_tokens=" << o.ids.size() << " decode_tokens=" << o.decode_ids.size()
-                          << " prefill_ms=" << milliseconds(a,b) << " decode_ms=" << milliseconds(b,c) << "\n";
+                          << std::setprecision(15)
+                          << " prefill_ms=" << (b - a) / 1e6 << " decode_ms=" << (c - b) / 1e6
+                          << " start_ns=" << a << " split_ns=" << b << " end_ns=" << c << "\n";
             }
         } else if (o.greedy) {
             // Match the serving workload without installing trace callbacks.

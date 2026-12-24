@@ -129,7 +129,8 @@ GEMM changes FP32 summation order.
 Compare repeated warm end-to-end prefill latency on the same BF16 file, IDs,
 loop count, KV precision, context and final vocabulary projection. Use the
 28-ID prompt and a 64-ID repetition, then check longer prompts separately.
-Count a speed win only where the native median beats the pinned oracle.
+Compare the fastest measured prefill of each engine at the same repetition
+count and report the active GPU clock for each winner. Check decode separately.
 A faster isolated projection is insufficient. Keep the single-row reduction
 available as a control. Batching alone must preserve every logit bit, including
 a subsequent decode. For a different FP32 matrix reduction, require finite
@@ -486,7 +487,9 @@ longer decode run forces the first 128 IDs of the same fixture in order,
 one step at a time. Both engines use identical Q4_K_M weights, L=2, one
 sequence, context 4096, per-loop FP16 KV, one warmup, three timed repetitions
 and the final vocabulary projection. The reference confirms Flash Attention.
-Rates use median phase times.
+The historical tables in this section use median phase times. The current
+runner reports [best phase rates and active GPU clocks](#best-phase-rates-and-active-gpu-clocks)
+and retains the median times for context.
 
 The [benchmark](../scripts/dory2_reference/bench_prefill.py) reports
 device-wide GPU utilization percentages to stderr before **each** native
@@ -1138,6 +1141,82 @@ The Q6_K FFN down projection alone used 18.25% and 14.86%, respectively.
 These shares describe the instrumented graph. Recheck both the profile
 and ordinary release performance after changing the GPU, toolchain,
 weights or kernels.
+
+### Best phase rates and active GPU clocks
+
+The [matched runner](../scripts/dory2_reference/bench_prefill.py) selects
+the lowest warm wall time for each engine and phase separately. A tie
+selects the first repetition. It excludes warmup and model loading.
+The rates and prefill speedup in the numeric table use those minima.
+Median times are retained as a measure of variability. Each `# best`
+line on stderr identifies the zero-based repetition.
+
+Rebuild both runners before using `--gpu-clock`. The optional
+[observer](../scripts/dory2_reference/gpu_clock.py) requires existing
+noninteractive access to `sudo -n /usr/bin/powermetrics`.
+Only the observer invokes sudo. It requests GPU power samples every
+100 ms. Both benchmark runners use `CLOCK_MONOTONIC_RAW` for all three
+phase boundaries. The observer timestamps delivery of each complete
+plist on the same clock and uses the reported elapsed time for the
+interval. It excludes intervals crossing a boundary or within 25 ms
+of one. MHz is the mean GPU frequency weighted by active time across
+the retained intervals. The measurement is device-wide and delivery
+latency limits precision. `coverage` is the fraction of the phase
+covered by these intervals. Short or sparse phases report `unknown`.
+The winning time always determines which phase to sample.
+
+~~~sh
+decode_ids="$(mktemp)"
+cut -d, -f1-128 "$FIXTURE_IDS" > "$decode_ids"
+python3 -B scripts/dory2_reference/bench_prefill.py "$DORY2_Q4_GGUF" "$REF" \
+  --reference-flash --ids-file "$FIXTURE_IDS" --lengths 2048 3968 3968 2048 \
+  --warmup 1 --repeat 3 --decode-ids-file "$decode_ids" \
+  --max-gpu-pct 30 --gpu-clock
+rm "$decode_ids"
+~~~
+
+The M2 Max ran the two orders in separate invocations with the same
+Q4_K_M weights, L=2, the [code fixture](#word-unpacking-for-q4_k-and-q6_k-prefill)
+and 128 forced tokens. The reference confirmed Flash Attention. Each
+row gives the best of three measured repetitions per engine after one
+warmup. Entries are **tok/s at active MHz**. The GPU column lists
+device utilization before launch, native first, reference second.
+
+| Prompt | First engine | GPU % before launch | Native prefill | llama.cpp prefill | Native decode | llama.cpp decode |
+|---:|:---|:---|---:|---:|---:|---:|
+| 2048 | Native | 0,0,1 / 0,1,0 | 800.51 at 1390.4 | 680.50 at 1382.8 | 61.79 at 1397.9 | 54.72 at 1397.8 |
+| 3968 | Reference | 0,0,0 / 0,14,0 | 749.89 at 1329.8 | 637.43 at 1342.9 | 56.97 at 1397.4 | 53.39 at 1390.1 |
+| 3968 | Native | 0,0,0 / 0,0,5 | 547.37 at 973.1 | 473.79 at 938.9 | 54.48 at 1211.7 | 47.82 at 1089.2 |
+| 2048 | Reference | 5,6,0 / 2,0,0 | 468.72 at 806.7 | 378.62 at 758.3 | 49.65 at 959.2 | 43.36 at 919.6 |
+
+The first native 2048-token prefill won on repetition 1 and decode
+on repetition 0. Their clock intervals covered 96.9% and 94.8% of
+the respective phases. Coverage across the table was 92.5–97.6%.
+GPU utilization reached 100% in both series. macOS reported nominal
+and fair thermal states. The second series ran at lower active clocks
+despite quiet preflight readings. Both engines slowed down. Use the
+recorded frequencies when interpreting these rates. These best times
+include all differences between engines and do not establish sustained
+throughput. Native exceeded 59 tok/s at 2048 tokens. Neither length
+reached 1007 tok/s prefill.
+
+A separate control compared the runtime and kernels at `c7d84178`
+with those at `b992b25b`. Both used the same timestamped CLI. The
+matched runner compared the two native builds at 2048 + 128 tokens,
+three measured repetitions per order after warmup. In this table the
+optimized build is listed first in the GPU column.
+
+| Prompt | First build | GPU % before launch | Optimized prefill | Control prefill | Optimized decode | Control decode |
+|---:|:---|:---|---:|---:|---:|---:|
+| 2048 | Optimized | 0,0,0 / 0,0,0 | 717.53 at 1235.7 | 781.64 at 1371.6 | 59.73 at 1345.3 | 60.41 at 1373.0 |
+| 2048 | Control | 96,0,0,0 / 0,0,0 | 799.13 at 1385.2 | 781.88 at 1372.0 | 60.01 at 1386.3 | 59.47 at 1384.2 |
+
+Across these six timed repetitions per build the fastest optimized
+prefill led by 2.21%. Its best decode trailed by 0.66%, despite the
+gain in the [64-step paired experiment](#packed-q4_k-codes-in-ffn-and-gdp-decode).
+The decode gain did not reproduce consistently in this longer test.
+The frequency difference in the first pair also limits attribution.
+Recheck after changing the GPU, workload, compiler or either engine.
 
 ## Greedy self-speculation experiment
 

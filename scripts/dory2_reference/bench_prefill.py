@@ -2,6 +2,7 @@
 """Compare warm Dory2 prefill on matching GGUF weights and token IDs, one process at a time."""
 
 import argparse
+import contextlib
 import math
 import os
 from pathlib import Path
@@ -61,6 +62,17 @@ def gpu_preflight(engine, count, limit):
         raise SystemExit(f"Skipping {engine} launch: expected three GPU readings at or below {limit}%")
 
 
+def phase_stamps(row, sample):
+    try:
+        ns = tuple(int(row[key]) for key in ("start_ns", "split_ns", "end_ns"))
+    except (KeyError, ValueError) as err:
+        raise ValueError("Missing GPU clock boundaries. Rebuild both benchmark runners.") from err
+    if ns[0] < 0 or any(b <= a or abs((b - a) / 1e6 - ms) > 0.001
+                        for a, b, ms in zip(ns, ns[1:], sample)):
+        raise ValueError("GPU clock boundaries disagree with the reported phase times")
+    return ns
+
+
 def measure(exe, args, count, decode, *, engine, flash=False, prompt=None):
     ids = ",".join(prompt[:count] if prompt else (PROMPT[i % len(PROMPT)] for i in range(count)))
     cmd = [ROOT / "scripts/run_safe.sh", exe, "300", "16384", "--model", args.model,
@@ -69,15 +81,19 @@ def measure(exe, args, count, decode, *, engine, flash=False, prompt=None):
     if flash:
         cmd.extend(["--flash", "1"])
     gpu_preflight(engine, count, args.max_gpu_pct)
-    # The reference logs raw token bytes alongside ASCII timing rows.
-    run = subprocess.run(cmd, env={**os.environ, "RUN_SAFE_PASSTHROUGH_STDIO": "1"},
-                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
+    if args.gpu_clock:
+        import gpu_clock
+    with gpu_clock.observe() if args.gpu_clock else contextlib.nullcontext() as clock:
+        # The reference logs raw token bytes alongside ASCII timing rows.
+        run = subprocess.run(cmd, env={**os.environ, "RUN_SAFE_PASSTHROUGH_STDIO": "1"},
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
     if run.returncode:
         raise SystemExit("\n".join(run.stdout.splitlines()[-15:]))
     if flash and not any(line.split() == ["llama_context:", "flash_attn", "=", "enabled"]
                          for line in run.stdout.splitlines()):
         raise ValueError("The reference did not confirm Flash Attention")
     samples = []
+    stamps = []
     for line in run.stdout.splitlines():
         if not line.startswith("sample "):
             continue
@@ -87,11 +103,29 @@ def measure(exe, args, count, decode, *, engine, flash=False, prompt=None):
         sample = float(row["prefill_ms"]), float(row["decode_ms"])
         if not all(math.isfinite(ms) and ms > 0 for ms in sample):
             raise ValueError(f"Invalid timing from {exe}: {line}")
+        if args.gpu_clock:
+            ns = phase_stamps(row, sample)
+            if stamps and ns[0] < stamps[-1][-1]:
+                raise ValueError("Overlapping GPU clock windows")
+            stamps.append(ns)
         samples.append(sample)
     if len(samples) != args.repeat:
         raise ValueError(f"Expected {args.repeat} samples from {exe}, received {len(samples)}")
-    prefill, decode = zip(*samples)
-    return min(prefill), statistics.median(prefill), statistics.median(decode)
+    for i, (phase, length) in enumerate((("prefill", count), ("decode", len(decode)))):
+        index = min(range(len(samples)), key=lambda k: samples[k][i])
+        ms = samples[index][i]
+        info = f"# best engine={engine} tokens={count} phase={phase} index={index} ms={ms:.3f} tps={1000 * length / ms:.2f}"
+        if args.gpu_clock:
+            start, end = stamps[index][i:i + 2]
+            summary = gpu_clock.summarize(clock, start / 1e6, end / 1e6)
+            if summary is None:
+                info += " gpu_mhz=unknown"
+            else:
+                mhz, intervals, coverage = summary
+                info += f" gpu_mhz={mhz:.1f} intervals={intervals} coverage={coverage:.3f}"
+        print(info, file=sys.stderr, flush=True)
+    prefill, generation = zip(*samples)
+    return min(prefill), statistics.median(prefill), min(generation), statistics.median(generation)
 
 
 def main():
@@ -110,6 +144,8 @@ def main():
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--max-gpu-pct", type=int,
                         help="Require three consecutive GPU readings at or below this percentage in six attempts")
+    parser.add_argument("--gpu-clock", action="store_true",
+                        help="Sample active MHz for the fastest phases via noninteractive sudo powermetrics on macOS")
     args = parser.parse_args()
     if args.max_gpu_pct is not None and not 0 <= args.max_gpu_pct <= 100:
         parser.error("--max-gpu-pct must be between 0 and 100")
@@ -122,8 +158,9 @@ def main():
         parser.error("Too few prompt token IDs for the requested lengths")
     if args.reference_flash:
         print("# llama.cpp reference with Flash Attention enabled", flush=True)
-    print("tokens native_min_ms native_median_ms ref_min_ms ref_median_ms speedup "
-          f"native_decode{n}_ms ref_decode{n}_ms native_pp_tps ref_pp_tps native_gen_tps ref_gen_tps", flush=True)
+    print("tokens native_min_ms native_median_ms ref_min_ms ref_median_ms best_pp_speedup "
+          f"native_decode{n}_min_ms ref_decode{n}_min_ms native_best_pp_tps ref_best_pp_tps "
+          f"native_best_gen_tps ref_best_gen_tps native_decode{n}_median_ms ref_decode{n}_median_ms", flush=True)
     for i, count in enumerate(args.lengths):
         # Alternate process order between lengths. State resets precede timing.
         engines = [("native", args.native, False), ("reference", args.reference, args.reference_flash)]
@@ -133,9 +170,9 @@ def main():
                    for engine, exe, flash in engines]
         native, ref = reversed(results) if i % 2 else results
         print(f"{count} {native[0]:.3f} {native[1]:.3f} {ref[0]:.3f} {ref[1]:.3f} "
-              f"{ref[1] / native[1]:.3f} {native[2]:.3f} {ref[2]:.3f} "
-              f"{count * 1000 / native[1]:.2f} {count * 1000 / ref[1]:.2f} "
-              f"{n * 1000 / native[2]:.2f} {n * 1000 / ref[2]:.2f}", flush=True)
+              f"{ref[0] / native[0]:.3f} {native[2]:.3f} {ref[2]:.3f} "
+              f"{count * 1000 / native[0]:.2f} {count * 1000 / ref[0]:.2f} "
+              f"{n * 1000 / native[2]:.2f} {n * 1000 / ref[2]:.2f} {native[3]:.3f} {ref[3]:.3f}", flush=True)
 
 
 if __name__ == "__main__":

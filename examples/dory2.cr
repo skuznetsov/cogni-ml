@@ -11,20 +11,29 @@ private def parse_ids(text : String) : Array(Int32)
   text.split(',').map(&.strip.to_i)
 end
 
+# Use the same clock as the external GPU sampler and the reference runner.
+private def benchmark_ns : Int64
+  unless LibC.clock_gettime(LibC::CLOCK_MONOTONIC_RAW, out stamp) == 0
+    raise RuntimeError.from_errno("clock_gettime")
+  end
+  stamp.tv_sec.to_i64 * 1_000_000_000 + stamp.tv_nsec
+end
+
 private def benchmark(session : Session, prompt : Array(Int32), continuation : Array(Int32),
                       chunk : Int32, warmup : Int32, repeat : Int32)
   raise ArgumentError.new("Invalid benchmark counts") unless warmup >= 0 && repeat > 0
   raise ArgumentError.new("Benchmark exceeds context") if prompt.size + continuation.size > session.context
   (-warmup...repeat).each do |r|
     session.reset
-    start = Time.instant
+    start = benchmark_ns
     session.append(prompt, chunk)
-    first = Time.instant
+    first = benchmark_ns
     gpu_prefill = session.gpu_seconds
     continuation.each { |id| session.append([id]) }
-    finish = Time.instant
+    finish = benchmark_ns
     puts "#{r < 0 ? "warmup" : "sample"} index=#{r} prefill_tokens=#{prompt.size} decode_tokens=#{continuation.size} " \
-         "prefill_ms=#{(first - start).total_milliseconds} decode_ms=#{(finish - first).total_milliseconds} " \
+         "prefill_ms=#{(first - start) / 1e6} decode_ms=#{(finish - first) / 1e6} " \
+         "start_ns=#{start} split_ns=#{first} end_ns=#{finish} " \
          "gpu_prefill_ms=#{gpu_prefill * 1000} gpu_decode_ms=#{(session.gpu_seconds - gpu_prefill) * 1000}"
   end
 end

@@ -137,6 +137,11 @@ Warmups are reported separately. Timings include synchronous processing and
 exclude model loading, which is reported separately. The benchmark does not
 install the evaluation callback.
 
+Both runners report `start_ns`, `split_ns` and `end_ns` on the shared
+`CLOCK_MONOTONIC_RAW` time base for every benchmark repetition. They
+correspond to prefill start, decode start and decode completion. Rebuild
+both executables before using the [clock sampler](dory2.md#best-phase-rates-and-active-gpu-clocks).
+
 ```sh
 RUN_SAFE_PASSTHROUGH_STDIO=1 scripts/run_safe.sh "$REF" 600 32768 \
   --model "$MODEL" --loops 2 --ids 1,42,123,456,789 \
