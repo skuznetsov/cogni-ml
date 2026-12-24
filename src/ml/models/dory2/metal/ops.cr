@@ -32,10 +32,13 @@ module ML::Dory2::Metal
 
   # All dispatches are serial within the caller's command buffer.
   struct Ops
-    private SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/decoder.metal") }}
-    private BF16   = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/projection.metal") }}
-    private FLASH  = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_prefill.metal") }}
-    private MATRIX = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/prefill.metal") }}
+    private SOURCE   = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/decoder.metal") }}
+    private BF16     = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/projection.metal") }}
+    private Q4_MV    = {{ read_file("#{__DIR__}/../../../metal/kernels/shared/gemm_q4k.metal") }}
+    private Q6_MV    = {{ read_file("#{__DIR__}/../../../metal/kernels/shared/gemm_q56k.metal") }}
+    private QUANT_MM = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/quant_prefill.metal") }}
+    private FLASH    = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_prefill.metal") }}
+    private MATRIX   = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/prefill.metal") }}
     getter encoder : ML::Metal::ComputeEncoder
 
     def initialize(@encoder, @weights : Weights, @strict_prefill : Bool = false)
@@ -90,6 +93,27 @@ module ML::Dory2::Metal
       @encoder.dispatch_threadgroups({1, 1, 1}, {256, 1, 1})
     end
 
+    def embed(tokens : Array(Int32), hidden : Rows) : Nil
+      unless hidden.count == tokens.size && hidden.width == 3072 && hidden.stride == 3072 &&
+             hidden.storage.offset % 16 == 0 && tokens.all? { |id| 0 <= id < 131072 }
+        raise ArgumentError.new("Invalid Dory2 embedding rows")
+      end
+      table = @weights["token_embd.weight"]
+      if @weights.inspector.quantized?
+        set_simd_pipeline("embed_q4k_f32_from_token_ids", Q4_MV, 256)
+        table.bind(@encoder, 0)
+        @encoder.set_bytes(tokens.to_unsafe.as(Void*), tokens.size * sizeof(Int32), 1)
+        hidden.storage.bind(@encoder, 2, ML::Metal::BufferAccess::Write)
+        @encoder.set_value(3072_u32, 3)
+        @encoder.set_value(131072_u32, 4)
+        @encoder.set_value(tokens.size.to_u32, 5)
+      else
+        kernel("dory2_embedding", table, hidden.storage)
+        @encoder.set_bytes(tokens.to_unsafe.as(Void*), tokens.size * sizeof(Int32), 2)
+      end
+      @encoder.dispatch_1d(3072 * tokens.size)
+    end
+
     def project(name : String, input : View, output : View) : Nil
       project_rows(name, input, output, 1, (output.size // 4).to_i32)
     end
@@ -115,9 +139,9 @@ module ML::Dory2::Metal
       end
     end
 
-    private def set_matrix_pipeline(name : String, tile_tokens : Int32) : Nil
-      pipeline = ML::Metal::PipelineCache.get_or_compile(name, MATRIX)
-      unless pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= tile_tokens * 4
+    private def set_simd_pipeline(name : String, source : String, threads : Int32) : Nil
+      pipeline = ML::Metal::PipelineCache.get_or_compile(name, source)
+      unless pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= threads
         raise "Unsupported SIMD layout for #{name}"
       end
       @encoder.set_pipeline(pipeline)
@@ -125,20 +149,42 @@ module ML::Dory2::Metal
 
     private def project_rows(name : String, input : View, output : View, count : Int32, stride : Int32) : Nil
       tensor = @weights.inspector.tensor(name)
-      unless tensor.type.bf16? && tensor.dims.size == 2 &&
+      quant = tensor.type.q4_k? || tensor.type.q6_k?
+      unless (tensor.type.bf16? || quant) && tensor.dims.size == 2 &&
              tensor.dims[0] * count * 4 == input.size && tensor.dims[1] <= stride &&
              (tensor.dims[1] + (count - 1).to_i64 * stride) * 4 == output.size
         raise ArgumentError.new("Dory2 projection shape mismatch for #{name}")
       end
       width, rows = tensor.dims[0].to_i32, tensor.dims[1].to_i32
       weight = @weights[name]
-      unless width % 128 == 0 && rows % 4 == 0 && weight.offset % 8 == 0 && input.offset % 16 == 0
+      unless width % (quant ? 256 : 128) == 0 && rows % 4 == 0 && weight.offset % 16 == 0 &&
+             input.offset % 16 == 0 && output.offset % 4 == 0 && weight.size == tensor.data_bytes
         raise ArgumentError.new("Unaligned Dory2 projection #{name}")
       end
-      mm = !@strict_prefill && count > 1 && (rows >= 1024 || count >= 96)
+      mm = !@strict_prefill && count > 1 && (quant || rows >= 1024 || count >= 96)
       c, t = tile_shape(count, rows)
-      if mm
-        set_matrix_pipeline("dory2_mm_#{c}x#{t}", t)
+      if quant
+        if mm
+          t = 64 if c == 64 && count >= 64
+          dtype = tensor.type.q4_k? ? "q4_k" : "q6_k"
+          set_simd_pipeline("dory2_#{dtype}_mm_#{c}x#{t}", QUANT_MM, t * 4)
+        else
+          # The shared kernels use out_dim as the output pitch and a row
+          # ceiling. Dispatch exactly the physical rows, all full groups.
+          # This also supports disjoint columns of GDP and attention scratch.
+          q4 = tensor.type.q4_k?
+          set_simd_pipeline(q4 ? "simd_mv_q4k_f32" : "simd_mv_q6k_f32", q4 ? Q4_MV : Q6_MV, 64)
+          weight.bind(@encoder, 0)
+          input.bind(@encoder, 1)
+          output.bind(@encoder, 2, ML::Metal::BufferAccess::Write)
+          @encoder.set_value(width.to_u32, 3)
+          @encoder.set_value(stride.to_u32, 4)
+          @encoder.set_value(count.to_u32, 5)
+          @encoder.dispatch_threadgroups({rows // (q4 ? 4 : 2), count, 1}, {64, 1, 1})
+          return
+        end
+      elsif mm
+        set_simd_pipeline("dory2_mm_#{c}x#{t}", MATRIX, t * 4)
       else
         kernel_name = count == 1 ? "dory2_bf16_gemv" : "dory2_bf16_prefill"
         @encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile(kernel_name, BF16))
@@ -148,23 +194,23 @@ module ML::Dory2::Metal
       output.bind(@encoder, 2, ML::Metal::BufferAccess::Write)
       @encoder.set_value(width.to_u32, 3)
       @encoder.set_value(rows.to_u32, 4)
-      if count == 1
-        @encoder.dispatch_threadgroups({rows // 4, 1, 1}, {64, 1, 1})
-      else
+      if count > 1
         @encoder.set_value(count.to_u32, 5)
         @encoder.set_value(stride.to_u32, 6)
-        if mm
-          @encoder.dispatch_threadgroups({(rows + c - 1) // c, (count + t - 1) // t, 1}, {t * 4, 1, 1})
-        else
-          @encoder.dispatch_threadgroups({rows // 2, (count + 7) // 8, 1}, {64, 1, 1})
-        end
+      end
+      if mm
+        @encoder.dispatch_threadgroups({(rows + c - 1) // c, (count + t - 1) // t, 1}, {t * 4, 1, 1})
+      elsif count == 1
+        @encoder.dispatch_threadgroups({rows // 4, count, 1}, {64, 1, 1})
+      else
+        @encoder.dispatch_threadgroups({rows // 2, (count + 7) // 8, 1}, {64, 1, 1})
       end
     end
 
-    # The 4B inspector validates these six BF16 tensors. Each tile uses its
-    # original GGUF view, without materializing concatenated weights.
+    # Grouped BF16 projections require uniform storage. Q4_K_M can mix Q4_K
+    # and Q6_K within this same group, so select each packed view separately.
     def gdp_projections(prefix : String, input : Rows, mixed : Rows, z : Rows, alpha : Rows, beta : Rows) : Nil
-      if @strict_prefill || input.count == 1
+      if @strict_prefill || input.count == 1 || @weights.inspector.quantized?
         project(prefix + "attn_v.weight", input, mixed.slice(0, 9216))
         project(prefix + "attn_k.weight", input, mixed.slice(9216, 1536))
         project(prefix + "attn_q.weight", input, mixed.slice(10752, 512))
@@ -181,7 +227,7 @@ module ML::Dory2::Metal
         end
       end
       c, t = tile_shape(n, 14336)
-      set_matrix_pipeline("dory2_gdp_mm_#{c}x#{t}", t)
+      set_simd_pipeline("dory2_gdp_mm_#{c}x#{t}", MATRIX, t * 4)
       {"attn_v", "attn_k", "attn_q", "attn_gate", "ssm_alpha", "ssm_beta"}.each_with_index do |key, i|
         w = @weights[prefix + key + ".weight"]
         unless w.offset % 8 == 0 && w.size == 3072 * {9216, 1536, 512, 3072, 96, 288}[i] * 2

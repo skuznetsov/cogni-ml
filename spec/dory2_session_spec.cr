@@ -54,6 +54,49 @@ require "spec"
   end
 
   describe DorySession do
+    it "replays strict Q4_K_M chunks bitwise and bounds fast prefill and decode errors" do
+      path = ENV["DORY2_Q4_GGUF"]?
+      pending!("Set DORY2_GPU_TESTS=1 and DORY2_Q4_GGUF") unless path && ENV["DORY2_GPU_TESTS"]? == "1"
+      lease = ML::Metal::ProcessLease.acquire
+      begin
+        weights = ML::Dory2::Metal::Weights.new(path.not_nil!)
+        begin
+          weights.inspector.quantized?.should be_true
+          strict = DorySession.new(weights, 2, 258, strict_prefill: true)
+          begin
+            fast = DorySession.new(weights, 2, 258)
+            begin
+              stream = Array(Int32).new(257) { |i| (i * 137 + 1) % 131072 }
+              strict.append(stream.first(33), 1)
+              serial = dory_bytes(strict)
+              strict.reset
+              strict.append([131071, 0, 42, 42])
+              strict.reset
+              strict.append(stream.first(33), 8)
+              (dory_bytes(strict) == serial).should be_true
+              [2, 7, 8, 9, 16, 17, 28, 31, 32, 33, 63, 64, 65, 96, 128, 257].each do |n|
+                strict.reset
+                fast.reset
+                ids = stream.first(n)
+                fast.append(ids).should eq(strict.append(ids))
+                compare_dory_logits(fast.logits, strict.logits)
+                fast.append([42]).should eq(strict.append([42]))
+                compare_dory_logits(fast.logits, strict.logits)
+              end
+            ensure
+              fast.close
+            end
+          ensure
+            strict.close
+          end
+        ensure
+          weights.close
+        end
+      ensure
+        lease.close
+      end
+    end
+
     it "isolates interleaved requests and replays every logit bit after reset and uneven chunks" do
       pending!("Set DORY2_GPU_TESTS=1 and DORY2_GGUF") unless ENV["DORY2_GPU_TESTS"]? == "1"
       lease = ML::Metal::ProcessLease.acquire

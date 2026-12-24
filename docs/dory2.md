@@ -1,6 +1,6 @@
 # Dory 2.0 4B on Apple Silicon
 
-Experimental, batch one. Target the NVIDIA [BF16 GGUF](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF/tree/a08b6fd522cfca5b2a5d63cb075073da944125c9)
+Experimental, batch one. The quality reference is the NVIDIA [BF16 GGUF](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF/tree/a08b6fd522cfca5b2a5d63cb075073da944125c9)
 (SHA-256 `9cbc59e3100d768affe4372fb0cc5cbc2ed28c3e19529171aadd254f344ccd17`),
 [configuration and tokenizer](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16/tree/d6a003a0790b0bf3b9b03a3b3f9e452b4b50d5be)
 and [reference graph](https://github.com/shan18/llama.cpp/blob/c7a2009584dce855eb7dece379010e89f1ceb521/src/models/dory2.cpp).
@@ -29,8 +29,9 @@ checkpoint or tokenizer change. Roll back by selecting the prior stage commit.
    and warmups. Keep trace copies out of timing. No claim about quality on a
    benchmark or 256K context follows from short traces.
 
-Out of scope for this path are last-loop KV, speculative execution, persistent
-prefix reuse, quantization and batched requests. A change of L starts a new session.
+The standard session uses per-loop KV and one request at a time. A change
+of L starts a new session. See [native Q4_K_M](#native-q4_k_m-on-m2-max)
+for the alternative checkpoint, precision checks and matched benchmarks.
 
 ## Checkpoint inspection
 
@@ -97,7 +98,7 @@ state row in FP32 through the three updates of every token in order. Five
 dispatches cover the chunk, including the history update. The one-token path
 retains the original fused GDP kernel.
 
-The default prefill uses [blocked matrix multiplication](../src/ml/metal/kernels/dory2/prefill.metal).
+BF16 prefill uses [blocked matrix multiplication](../src/ml/metal/kernels/dory2/prefill.metal).
 The layout adapts [Qwen4's BF16 kernel](../src/ml/metal/kernels/qwen4/batch_matrix_blocked.metal).
 Inkling 2 Mini's resident projections informed the use of shared inputs and
 multi-row tiles. All weights stay in the original GGUF. The kernel expands
@@ -381,7 +382,7 @@ llama.cpp library, default `llama_model_quantize` parameters except for
 The local result was 2,693,927,648 bytes, SHA-256
 `d7435ce3eae3b05b642572fb53615e27df3bd66426f65c29dedc7b3f1567dafb`.
 It contained 436 Q4_K, 32 Q6_K and 306 F32 tensors (5.2204 bits per weight
-as reported by the quantizer). The native loader still requires BF16.
+as reported by the quantizer).
 
 Both columns below use the **same pinned llama.cpp binary** on the M2 Max.
 Use the same repeated 28 IDs and eight forced decode IDs as
@@ -406,6 +407,109 @@ mentioned atmospheric scattering. These probes support testing a separate
 quantized decode path. They do not establish equivalent answer quality or
 faster long prefill. Repeat the comparison for any change of quantization
 recipe, checkpoint, loop count, engine, device or workload.
+
+## Native Q4_K_M on M2 Max
+
+Keep the original BF16 checkpoint as the quality reference. The local export
+above is a second, explicit choice of weights. The inspector requires GGUF
+file type 15, quantization version 2 and the exact 4B inventory including
+the Q6_K output head, 14 promoted value projections and 17 promoted MLP
+down projections. It rejects other mixtures and incomplete 256-value blocks.
+
+The [dispatcher](../src/ml/models/dory2/metal/ops.cr) uses the shared
+[Q4_K embedding and GEMV](../src/ml/metal/kernels/shared/gemm_q4k.metal)
+and the same [Q6_K GEMV](../src/ml/metal/kernels/shared/gemm_q56k.metal)
+as Qwen4. The grid covers the physical channels exactly, even when the
+output pitch includes other projections. The [prefill kernel](../src/ml/metal/kernels/dory2/quant_prefill.metal)
+expands K blocks into FP32 tiles directly from read-only mmap windows.
+Activations, matrix fragments and accumulation stay FP32. Large projections
+use eight SIMD groups for a 64×64 tile. Shorter shapes use 16×8, 16×16,
+32×32 or 64×32. Both formats support partial tiles and strided writes.
+No model-sized dequantization buffer or llama.cpp runtime is involved.
+
+~~~sh
+export DORY2_Q4_GGUF=/opt/mldata_ssd/models/dory2/quantized/dory2-local-q4_k_m.gguf
+shasum -a 256 "$DORY2_Q4_GGUF"
+scripts/build_dory2.sh
+scripts/run_safe.sh build/dory2 120 16384 --model "$DORY2_Q4_GGUF" \
+  --loops 2 --chat --no-thinking --greedy --tokens 32 --print-ids \
+  --prompt 'Write one sentence about why the sky looks blue. Use at most 20 words.'
+scripts/dory2_reference/check_chats.sh "$DORY2_Q4_GGUF" "$REF" --reference-flash
+~~~
+
+Keep `DORY2_GGUF` set to BF16 and export both paths for the CPU and GPU
+test commands above. The projection test compares independent GGUF row
+unpacking and FP64 dot products with Metal, including offset guards,
+padding, tails, repeated IDs and the first and last vocabulary rows.
+Use the [trace instructions](dory2_reference.md) with the quantized model
+and fresh directories. Pass those directories to `build/dory2_verify`
+with `--prefixes`. Keep reference traces separate for each checkpoint.
+
+### Numerical checks
+
+These checks use L=2, FP16 per-loop KV and the English, Russian, code,
+Unicode and multi-turn ID streams from the BF16 checks. The native build
+is based on `3ff4f7c9` with the Q4_K_M changes in this section's commit.
+The pinned oracle uses its default non-flash trace mode.
+
+| Comparison | Greedy matches | Ordered top-five matches | Max absolute logit error | Worst relative L2 |
+|---|---:|---:|---:|---:|
+| Native strict vs serial Q4_K_M oracle | 195/195 | 195/195 | 0.001702 | 0.0000350 |
+| Native strict vs batched Q4_K_M oracle | 195/195 | 170/195 | 0.407832 | 0.011123 |
+| Native optimized vs strict, all prefixes plus one continuation each | 200/200 | 200/200 | 0.002098 | 0.000131 |
+
+Cross-engine relative errors are computed per trace, native prefill errors
+per row. The smallest top-two oracle margins were 0.02251 serial and
+0.02495 batched. Strict prefill and continuation reproduced serial native
+logits bitwise. All seven free-running chats matched the flash-enabled
+Q4_K_M oracle, including all 37 generated and stop IDs.
+
+The sky prompt above produced “The sky looks blue because sunlight scatters
+in the atmosphere.” BF16 produced “The sky looks blue because sunlight
+scatters shorter blue wavelengths more effectively.” The difference starts
+at zero-based generated position 9. Matching a quantized oracle does not
+establish BF16 quality. In this fresh-process comparison with cached pages,
+Q4_K_M reported 375 ms initialization, 598 ms to first token and 2,939,977,728
+Metal bytes after initialization. BF16 reported 766 ms, 1,153 ms and
+8,489,762,816 bytes. These readings measure allocations at startup only.
+
+### Matched performance
+
+Use the 2048-ID code fixture above before removing `FIXTURE_IDS`. The
+longer decode run forces the first 128 IDs of the same fixture in order,
+one step at a time. Both engines use identical Q4_K_M weights, L=2, one
+sequence, context 4096, per-loop FP16 KV, one warmup, three timed repetitions
+and the final vocabulary projection. The reference confirms Flash Attention.
+Rates use median phase times.
+
+~~~sh
+decode_ids="$(mktemp)"
+cut -d, -f1-128 "$FIXTURE_IDS" > "$decode_ids"
+python3 scripts/dory2_reference/bench_prefill.py "$DORY2_Q4_GGUF" "$REF" \
+  --reference-flash --ids-file "$FIXTURE_IDS" --lengths 28 256 2048 --repeat 3 \
+  --decode-ids-file "$decode_ids"
+rm "$decode_ids"
+~~~
+
+| Prompt | Native prefill min / median ms | Reference min / median ms | Native / reference prefill tok/s | Native / reference decode tok/s |
+|---:|---:|---:|---:|---:|
+| 28 | 98.74 / 100.16 | 110.40 / 113.03 | 279.54 / 247.73 | 58.42 / 54.72 |
+| 256 | 435.45 / 437.52 | 421.42 / 421.88 | 585.12 / 606.81 | 59.25 / 52.84 |
+| 2048 | 3780.25 / 3880.60 | 3818.98 / 3832.50 | 527.75 / 534.38 | 54.73 / 50.69 |
+
+A separate run with the original eight forced IDs gave 579.66 / 686.06
+prefill and 57.31 / 53.60 decode at 2048. Both engines varied across
+runs. Host idle CPU samples fell from 81–84% to 71% with browser activity.
+GPU clock and temperature were unavailable. The cause of the variation
+is unresolved. Native decode led at these three lengths. Prefill led only
+at 28. The 1007/59 target remains open for the long code prompt.
+
+A four-SIMD-group 64×64 tile regressed on the 256-token probe. Eight
+groups maintained eight FP32 accumulator fragments per SIMD group and
+improved on 64×32 in the initial probe (435 vs 449 ms). In a separate
+32-step decode comparison, shared K-quant kernels took 537 ms vs 646 ms
+for the custom packed implementation. Recheck on a new GPU, OS, compiler,
+workload, model export or kernel revision.
 
 ## Initial measurements on M2 Max (`0c14198f`)
 

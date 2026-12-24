@@ -225,7 +225,7 @@ module ML::Dory2
              @ffn_size == 12288 && @head_count == 24 && @kv_head_count == 8 && @head_dim == 128 &&
              @rms_epsilon == 1e-5_f32 && @conv_kernel == 4 && @key_dim == 64 &&
              @key_heads == 8 && @value_heads == 96 && @value_dim == 32 && @householder_count == 3
-        raise ArgumentError.new("Unsupported Dory 2.0 profile, expected the published 4B BF16 model")
+        raise ArgumentError.new("Unsupported Dory 2.0 profile, expected the published 4B architecture")
       end
     end
   end

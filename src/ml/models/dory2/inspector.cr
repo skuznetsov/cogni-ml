@@ -139,15 +139,24 @@ module ML::Dory2
           rank = read_u32.call
           raise ArgumentError.new("Invalid tensor rank for #{name}") unless 1 <= rank <= 4
           elements = 1_u64
-          rank.times do
+          row_width = 0_u64
+          rank.times do |axis|
             dim = read_u64.call
             if dim == 0 || dim > 1_048_576 || elements > UInt64::MAX // dim
               raise ArgumentError.new("Invalid tensor dimensions for #{name}")
             end
+            row_width = dim if axis == 0
             elements *= dim
           end
           type = read_u32.call
-          raise ArgumentError.new("Unsupported Dory tensor type #{type} for #{name}") unless type == 0 || type == 30
+          unless type == 0 || type == 30 || type == 12 || type == 14
+            raise ArgumentError.new("Unsupported Dory tensor type #{type} for #{name}")
+          end
+          # GGUF K-quants encode complete 256-element blocks in each row.
+          # Total element divisibility alone would accept invalid row strides.
+          if (type == 12 || type == 14) && (rank != 2 || row_width % 256 != 0)
+            raise ArgumentError.new("Invalid quantized tensor row for #{name}")
+          end
           offset = read_u64.call
           raise ArgumentError.new("Invalid tensor offset for #{name}") if offset > Int64::MAX.to_u64
           raise ArgumentError.new("Oversized GGUF header") if cursor.pos > MAX_HEADER
@@ -160,17 +169,33 @@ module ML::Dory2
 
   # Shapes use GGUF order, with the contiguous dimension first.
   class Inspector
+    # Promotion locations in the locally produced Q4_K_M 4B checkpoint.
+    # Other mixtures may use different kernels or represent a different export.
+    Q6_K_ATTN_V          = [0, 2, 4, 9, 14, 19, 25, 30, 35, 41, 44, 46, 48, 50]
+    Q6_K_FFN_DOWN        = [1, 3, 6, 8, 10, 13, 15, 17, 20, 22, 24, 27, 29, 31, 34, 40, 47]
+    Q4_K_M_FILE_TYPE     = 15_u32
+    QUANTIZATION_VERSION =  2_u32
+
     getter gguf : GGUF::GGUFFile
     getter config : Config
     getter tensors : Hash(String, GGUF::TensorInfo)
+    @quantized : Bool
 
     def initialize(path : String, *, mmap_tensors : Bool = false)
       HeaderGuard.check(path)
       @gguf = GGUF::GGUFFile.new(path, mmap_tensors: mmap_tensors)
       @config = self.class.config_for(@gguf)
+      @quantized = @gguf.metadata["general.file_type"]?.as?(UInt32) == Q4_K_M_FILE_TYPE
       @tensors = {} of String => GGUF::TensorInfo
       begin
-        expected = self.class.expected_tensors(@config)
+        if @quantized
+          unless @gguf.metadata["general.quantization_version"]?.as?(UInt32) == QUANTIZATION_VERSION
+            raise ArgumentError.new("Unsupported Dory Q4_K_M quantization version")
+          end
+        elsif @gguf.tensors.any? { |t| t.type.q4_k? || t.type.q6_k? }
+          raise ArgumentError.new("Missing or unsupported Dory Q4_K_M file type")
+        end
+        expected = self.class.expected_tensors(@config, quantized: @quantized)
         ranges = [] of {Int64, Int64, String}
         @gguf.tensors.each do |info|
           if @tensors.has_key?(info.name)
@@ -218,18 +243,34 @@ module ML::Dory2
       @gguf.close
     end
 
+    def quantized? : Bool
+      @quantized
+    end
+
     def tensor(name : String) : GGUF::TensorInfo
       @tensors[name]
     end
 
-    def self.expected_tensors(c : Config) : Hash(String, TensorSpec)
+    def self.expected_tensors(c : Config, *, quantized : Bool = false) : Hash(String, TensorSpec)
+      c.validate_4b! if quantized
       specs = {} of String => TensorSpec
+      q6_names = Set(String).new
+      if quantized
+        q6_names << "output.weight"
+        Q6_K_ATTN_V.each { |i| q6_names << "blk.#{i}.attn_v.weight" }
+        Q6_K_FFN_DOWN.each { |i| q6_names << "blk.#{i}.ffn_down.weight" }
+      end
       vector = ->(name : String, size : Int64) do
         specs[name] = TensorSpec.new([size], GGUF::TensorType::F32)
         nil
       end
       matrix = ->(name : String, input : Int64, output : Int64) do
-        specs[name] = TensorSpec.new([input, output], GGUF::TensorType::BF16)
+        type = if quantized
+                 q6_names.includes?(name) ? GGUF::TensorType::Q6_K : GGUF::TensorType::Q4_K
+               else
+                 GGUF::TensorType::BF16
+               end
+        specs[name] = TensorSpec.new([input, output], type)
         nil
       end
       linear = ->(name : String, input : Int64, output : Int64) do

@@ -1,0 +1,165 @@
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+// GGML K blocks contain 256 values. The mmap view is at least half aligned;
+// in particular the 210-byte Q6_K block stride is not vector aligned.
+static inline float dory2_k_half(device const uchar* p) {
+    return float(*reinterpret_cast<device const half*>(p));
+}
+
+enum Dory2KFormat { Dory2Q4K, Dory2Q6K };
+
+template<Dory2KFormat Format, uint Vectors>
+static inline void dory2_k_decode(device const uchar* row, uint k, uint offset,
+                                  thread float4 (&values)[Vectors]) {
+    const uint within = (k + offset) & 255u;
+    if (Format == Dory2Q4K) {
+        const device uchar* block = row + ulong(k / 256u) * 144ul;
+        const uint sub = within / 32u;
+        const device uchar* scales = block + 4u;
+        uint s, m;
+        if (sub < 4u) {
+            s = scales[sub] & 63u;
+            m = scales[sub + 4u] & 63u;
+        } else {
+            s = (scales[sub + 4u] & 15u) | ((scales[sub - 4u] >> 6u) << 4u);
+            m = (scales[sub + 4u] >> 4u) | ((scales[sub] >> 6u) << 4u);
+        }
+        const float scale = dory2_k_half(block) * float(s);
+        const float minimum = dory2_k_half(block + 2u) * float(m);
+        const device packed_uchar4* codes = reinterpret_cast<device const packed_uchar4*>(
+            block + 16u + (sub / 2u) * 32u + (within & 31u));
+        const uint shift = (sub & 1u) * 4u;
+        #pragma unroll
+        for (uint v = 0; v < Vectors; ++v) {
+            uint4 q = (uint4(uchar4(codes[v])) >> shift) & 15u;
+            values[v] = scale * float4(q) - minimum;
+        }
+    } else {
+        const device uchar* block = row + ulong(k / 256u) * 210ul;
+        const uint half_index = within / 128u;
+        const uint quarter = (within / 32u) & 3u;
+        const uint lane = within & 31u;
+        const device char* scales = reinterpret_cast<device const char*>(block + 192u);
+        const float scale = dory2_k_half(block + 208u) * float(scales[within / 16u]);
+        const device packed_uchar4* low = reinterpret_cast<device const packed_uchar4*>(
+            block + half_index * 64u + (quarter & 1u) * 32u + lane);
+        const device packed_uchar4* high = reinterpret_cast<device const packed_uchar4*>(
+            block + 128u + half_index * 32u + lane);
+        #pragma unroll
+        for (uint v = 0; v < Vectors; ++v) {
+            uint4 lo = (uint4(uchar4(low[v])) >> ((quarter / 2u) * 4u)) & 15u;
+            uint4 hi = ((uint4(uchar4(high[v])) >> (quarter * 2u)) & 3u) << 4u;
+            values[v] = scale * float4(int4(lo | hi) - 32);
+        }
+    }
+}
+
+// Each SIMD group multiplies one part of the C-by-T tile. Operands are
+// staged as transposed weight and row-major activation 8x8 fragments. The
+// multiply and accumulation are FP32; only the compressed source is read.
+template<Dory2KFormat Format, uint C, uint T>
+kernel void dory2_k_project(
+    device const uchar* weights [[buffer(0)]], device const float* input [[buffer(1)]],
+    device float* output [[buffer(2)]], constant uint& width [[buffer(3)]],
+    constant uint& rows [[buffer(4)]], constant uint& tokens [[buffer(5)]],
+    constant uint& stride [[buffer(6)]], uint3 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], ushort simd [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint step = 32u, threads = 4u * T;
+    constexpr uint threads_per_channel = threads / C;
+    constexpr uint weights_per_thread = step / threads_per_channel;
+    constexpr uint vectors = weights_per_thread / 4u;
+    constexpr uint wfrags = T == 8u ? C / 8u : C / 16u;
+    constexpr uint xfrags = T == 8u ? 1u : 2u;
+    static_assert((C == 16u && (T == 8u || T == 16u)) ||
+                  ((C == 32u || C == 64u) && T == 32u) || (C == 64u && T == 64u), "Unsupported Dory K tile");
+    threadgroup float weight_tiles[(C + T) * step];
+    threadgroup float* input_tiles = weight_tiles + C * step;
+
+    const uint first_channel = group.x * C;
+    const uint first_token = group.y * T;
+    const uint weight_row = tid / threads_per_channel;
+    const uint weight_k = (tid % threads_per_channel) * weights_per_thread;
+    const uint input_row = tid / 4u, input_k = (tid % 4u) * 8u;
+    const uint channel_base = (uint(simd) % 2u) * (C / 2u);
+    const uint token_base = (uint(simd) / 2u) * 16u;
+    const ulong row_bytes = ulong(width / 256u) * (Format == Dory2Q4K ? 144ul : 210ul);
+    // Replicate valid rows at tile edges; only valid output cells are stored.
+    const device uchar* wrow = weights + ulong(min(first_channel + weight_row, rows - 1u)) * row_bytes;
+    const device float* xrow = input + ulong(min(first_token + input_row, tokens - 1u)) * width;
+    threadgroup float* ws = weight_tiles + (weight_k / 8u * (C / 8u) + weight_row / 8u) * 64u + weight_row % 8u;
+    threadgroup float* xs = input_tiles + (input_k / 8u * (T / 8u) + input_row / 8u) * 64u + input_row % 8u * 8u;
+
+    simdgroup_float8x8 acc[xfrags * wfrags];
+    #pragma unroll
+    for (uint i = 0; i < xfrags * wfrags; ++i)
+        acc[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+
+    for (uint k = 0; k < width; k += step) {
+        float4 decoded[vectors];
+        dory2_k_decode<Format, vectors>(wrow, k, weight_k, decoded);
+        const device packed_float4* x = reinterpret_cast<device const packed_float4*>(xrow + k + input_k);
+        const float4 left = float4(x[0]), right = float4(x[1]);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint v = 0; v < vectors; ++v) {
+            #pragma unroll
+            for (uint lane = 0; lane < 4u; ++lane)
+                ws[(v / 2u) * (C / 8u) * 64u + (v % 2u * 4u + lane) * 8u] = decoded[v][lane];
+        }
+        *reinterpret_cast<threadgroup packed_float4*>(xs) = packed_float4(left);
+        *reinterpret_cast<threadgroup packed_float4*>(xs + 4u) = packed_float4(right);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint part = 0; part < step / 8u; ++part) {
+            simdgroup_float8x8 w[wfrags], a[xfrags];
+            const threadgroup float* wsrc = weight_tiles + (part * (C / 8u) + channel_base / 8u) * 64u;
+            const threadgroup float* xsrc = input_tiles + (part * (T / 8u) + token_base / 8u) * 64u;
+            simdgroup_barrier(mem_flags::mem_none);
+            #pragma unroll
+            for (uint i = 0; i < wfrags; ++i) simdgroup_load(w[i], wsrc + i * 64u, 8);
+            simdgroup_barrier(mem_flags::mem_none);
+            #pragma unroll
+            for (uint i = 0; i < xfrags; ++i) simdgroup_load(a[i], xsrc + i * 64u, 8);
+            simdgroup_barrier(mem_flags::mem_none);
+            #pragma unroll
+            for (uint i = 0; i < xfrags * wfrags; ++i)
+                simdgroup_multiply_accumulate(acc[i], a[i / wfrags], w[i % wfrags], acc[i]);
+        }
+    }
+
+    if (first_channel + C <= rows && first_token + T <= tokens && (stride & 7u) == 0u) {
+        device float* dest = output + ulong(first_token + token_base) * stride + first_channel + channel_base;
+        #pragma unroll
+        for (uint i = 0; i < xfrags * wfrags; ++i)
+            simdgroup_store(acc[i], dest + ulong(i / wfrags * 8u) * stride + i % wfrags * 8u, stride);
+        return;
+    }
+    // The scratch path also handles strides that do not preserve 8-float
+    // alignment between rows.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint i = 0; i < xfrags * wfrags; ++i)
+        simdgroup_store(acc[i], weight_tiles + (token_base + i / wfrags * 8u) * C + channel_base + i % wfrags * 8u, C);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < C * T; i += threads) {
+        const uint t = first_token + i / C, c = first_channel + i % C;
+        if (t < tokens && c < rows) output[ulong(t) * stride + c] = weight_tiles[i];
+    }
+}
+
+using Dory2KProject = void(device const uchar*, device const float*, device float*,
+    constant uint&, constant uint&, constant uint&, constant uint&, uint3, uint, ushort);
+template [[host_name("dory2_q4_k_mm_16x8")]] kernel Dory2KProject dory2_k_project<Dory2Q4K, 16, 8>;
+template [[host_name("dory2_q4_k_mm_16x16")]] kernel Dory2KProject dory2_k_project<Dory2Q4K, 16, 16>;
+template [[host_name("dory2_q4_k_mm_32x32")]] kernel Dory2KProject dory2_k_project<Dory2Q4K, 32, 32>;
+template [[host_name("dory2_q4_k_mm_64x32")]] kernel Dory2KProject dory2_k_project<Dory2Q4K, 64, 32>;
+template [[host_name("dory2_q6_k_mm_16x8")]] kernel Dory2KProject dory2_k_project<Dory2Q6K, 16, 8>;
+template [[host_name("dory2_q6_k_mm_16x16")]] kernel Dory2KProject dory2_k_project<Dory2Q6K, 16, 16>;
+template [[host_name("dory2_q6_k_mm_32x32")]] kernel Dory2KProject dory2_k_project<Dory2Q6K, 32, 32>;
+template [[host_name("dory2_q6_k_mm_64x32")]] kernel Dory2KProject dory2_k_project<Dory2Q6K, 64, 32>;
+template [[host_name("dory2_q4_k_mm_64x64")]] kernel Dory2KProject dory2_k_project<Dory2Q4K, 64, 64>;
+template [[host_name("dory2_q6_k_mm_64x64")]] kernel Dory2KProject dory2_k_project<Dory2Q6K, 64, 64>;

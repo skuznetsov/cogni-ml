@@ -33,6 +33,35 @@ private def dory_metadata : Hash(String, ML::GGUF::Value)
   } of String => ML::GGUF::Value
 end
 
+# Use the published dimensions with a sparse payload. No model data is copied.
+private def dory_4b_metadata : Hash(String, ML::GGUF::Value)
+  metadata = dory_metadata
+  {
+    "dory2.block_count"                   => 52_u32,
+    "dory2.input_layer_count"             => 14_u32,
+    "dory2.recurrent_layer_count"         => 24_u32,
+    "dory2.output_layer_count"            => 14_u32,
+    "dory2.layer_pattern"                 => "M-M-M*-M-M-M*-M-M-M*-M-M-M*-M-M-M*-M-M-M-M*-M-M-M-M-",
+    "dory2.loop_conditioning.hidden_size" => 256_u32,
+    "dory2.loop_adapter_rank"             => 256_u32,
+    "dory2.embedding_length"              => 3072_u32,
+    "dory2.context_length"                => 262144_u32,
+    "dory2.feed_forward_length"           => 12288_u32,
+    "dory2.attention.head_count"          => 24_u32,
+    "dory2.attention.head_count_kv"       => 8_u32,
+    "dory2.attention.key_length"          => 128_u32,
+    "dory2.attention.value_length"        => 128_u32,
+    "dory2.ssm.inner_size"                => 3072_u32,
+    "dory2.ssm.state_size"                => 64_u32,
+    "dory2.ssm.time_step_rank"            => 96_u32,
+    "dory2.ssm.group_count"               => 8_u32,
+    "general.file_type"                   => 15_u32,
+    "general.quantization_version"        => 2_u32,
+  }.each { |key, value| metadata[key] = value }
+  metadata["tokenizer.ggml.tokens"] = Array(ML::GGUF::Value).new(131072, "token".as(ML::GGUF::Value))
+  metadata
+end
+
 describe ML::Dory2 do
   it "maps physical weights to independent logical states for all loop budgets" do
     config = ML::Dory2::Config.new(dory_metadata)
@@ -114,10 +143,26 @@ private def write_dory_value(io : IO, value : ML::GGUF::Value) : Nil
   end
 end
 
-private def write_dory_fixture(path : String, fault : Symbol = :none) : Nil
-  metadata = dory_metadata
+private def write_dory_fixture(path : String, fault : Symbol = :none, quantized : Bool = false) : Nil
+  metadata = quantized ? dory_4b_metadata : dory_metadata
   config = ML::Dory2::Config.new(metadata)
   specs = ML::Dory2::Inspector.expected_tensors(config).to_a.sort_by(&.[0])
+  if quantized
+    # Independently recorded from the Q4_K_M checkpoint descriptors.
+    value_q6 = [0, 2, 4, 9, 14, 19, 25, 30, 35, 41, 44, 46, 48, 50]
+    down_q6 = [1, 3, 6, 8, 10, 13, 15, 17, 20, 22, 24, 27, 29, 31, 34, 40, 47]
+    specs = specs.map do |name, spec|
+      next {name, spec} unless spec.type.bf16?
+      promoted = name == "output.weight" ||
+                 value_q6.any? { |i| name == "blk.#{i}.attn_v.weight" } ||
+                 down_q6.any? { |i| name == "blk.#{i}.ffn_down.weight" }
+      type = promoted ? ML::GGUF::TensorType::Q6_K : ML::GGUF::TensorType::Q4_K
+      {name, ML::Dory2::TensorSpec.new(spec.dims, type)}
+    end
+    metadata.delete("general.file_type") if fault == :quant_no_marker
+    metadata["general.quantization_version"] = 1_u32 if fault == :quant_version
+    metadata["dory2.num_loops"] = 3_u32 if fault == :quant_profile
+  end
   metadata["general.alignment"] = 3_u32 if fault == :alignment
   metadata["dory2.num_loops"] = 0_u32 if fault == :metadata
   metadata["general.description"] = "" if fault == :window_boundary
@@ -161,7 +206,12 @@ private def write_dory_fixture(path : String, fault : Symbol = :none) : Nil
     name, spec = entry
     name = specs[1][0] if fault == :duplicate_name && i == 0
     dims = fault == :shape && i == 0 ? [7_i64] : spec.dims
+    dims = [255_i64, 256_i64] if fault == :quant_row && i == 0
+    dims = [256_i64] if fault == :quant_rank && i == 0
     type = fault == :dtype && i == 0 ? ML::GGUF::TensorType::F16 : spec.type
+    type = ML::GGUF::TensorType::Q4_K if fault == :quant_promotion && name == "output.weight"
+    type = ML::GGUF::TensorType::Q6_K if fault == :quant_unexpected && name == "token_embd.weight"
+    type = ML::GGUF::TensorType::BF16 if fault == :quant_vector && name == "output_norm.weight"
     dims = [] of Int64 if fault == :rank && i == 0
     write_dory_string(io, name)
     io.write_bytes(dims.size.to_u32, IO::ByteFormat::LittleEndian)
@@ -179,24 +229,58 @@ private def write_dory_fixture(path : String, fault : Symbol = :none) : Nil
                       offset
                     end
     io.write_bytes(tensor_offset, IO::ByteFormat::LittleEndian)
-    size = spec.dims.reduce(1_i64) { |a, b| a * b } * spec.type.block_bytes
+    size = spec.dims.reduce(1_i64) { |a, b| a * b } // spec.type.block_elements * spec.type.block_bytes
     offset = ((offset + size.to_u64 + 31) // 32) * 32
   end
   while io.size % 32 != 0
     io.write_byte(0_u8)
   end
   # Trim the last tensor, not just alignment padding.
-  payload = offset.to_i32
+  payload = offset.to_i64
   if fault == :truncated
     _, last = specs.last
     last_size = last.dims.reduce(1_i64) { |a, b| a * b } * last.type.block_bytes
     payload -= ((32 - last_size % 32) % 32).to_i32 + 1
   end
-  io.write(Bytes.new(payload))
-  File.write(path, io.to_slice)
+  if quantized
+    File.write(path, io.to_slice)
+    File.open(path, "r+") { |file| file.truncate(io.size.to_i64 + payload) }
+  else
+    io.write(Bytes.new(payload.to_i32))
+    File.write(path, io.to_slice)
+  end
 end
 
 describe ML::Dory2::Inspector do
+  it "validates the mixed Q4_K_M inventory and rejects profile changes" do
+    File.tempfile("dory2-quant", ".gguf") do |file|
+      write_dory_fixture(file.path, quantized: true)
+      inspector = ML::Dory2::Inspector.new(file.path)
+      begin
+        inspector.quantized?.should be_true
+        inspector.tensors.values.count { |t| t.type.q4_k? }.should eq(436)
+        inspector.tensors.values.count { |t| t.type.q6_k? }.should eq(32)
+        inspector.tensors.values.count { |t| t.type.f32? }.should eq(306)
+      ensure
+        inspector.close
+      end
+    end
+    {
+      :quant_no_marker  => "Missing or unsupported Dory Q4_K_M file type",
+      :quant_version    => "Unsupported Dory Q4_K_M quantization version",
+      :quant_profile    => "Unsupported Dory 2.0 profile",
+      :quant_row        => "Invalid quantized tensor row",
+      :quant_rank       => "Invalid quantized tensor row",
+      :quant_promotion  => "Wrong dtype",
+      :quant_unexpected => "Wrong dtype",
+      :quant_vector     => "Wrong dtype",
+    }.each do |fault, message|
+      File.tempfile("dory2-quant-invalid", ".gguf") do |file|
+        write_dory_fixture(file.path, fault, quantized: true)
+        expect_raises(ArgumentError, message) { ML::Dory2::Inspector.new(file.path) }
+      end
+    end
+  end
   it "reads descriptor fields across the bounded header window" do
     File.tempfile("dory2-window", ".gguf") do |file|
       write_dory_fixture(file.path, :window_boundary)
@@ -214,6 +298,7 @@ describe ML::Dory2::Inspector do
       write_dory_fixture(file.path)
       inspector = ML::Dory2::Inspector.new(file.path)
       begin
+        inspector.quantized?.should be_false
         inspector.gguf.mmap_region.should be_nil
         inspector.tensor("blk.0.attn_q.weight").dims.should eq([8_i64, 6_i64])
         inspector.tensor("blk.0.ssm_conv1d.weight").dims.should eq([4_i64, 48_i64])
@@ -276,6 +361,27 @@ if path = ENV["DORY2_GGUF"]?
           shared.kv_slots.should eq(6)
           shared.state_slots.should eq(layout.state_slots)
         end
+      ensure
+        inspector.close
+      end
+    end
+  end
+end
+
+if q4_path = ENV["DORY2_Q4_GGUF"]?
+  describe "Local Dory 2.0 4B Q4_K_M GGUF" do
+    it "validates the complete mixed inventory and layout" do
+      inspector = ML::Dory2::Inspector.new(q4_path)
+      begin
+        inspector.quantized?.should be_true
+        inspector.config.validate_4b!
+        inspector.tensors.size.should eq(774)
+        inspector.tensors.values.count { |t| t.type.q4_k? }.should eq(436)
+        inspector.tensors.values.count { |t| t.type.q6_k? }.should eq(32)
+        inspector.tensors.values.count { |t| t.type.f32? }.should eq(306)
+        inspector.tensor("token_embd.weight").type.should eq(ML::GGUF::TensorType::Q4_K)
+        inspector.tensor("output.weight").type.should eq(ML::GGUF::TensorType::Q6_K)
+        (1..4).each { |loops| inspector.config.layout(loops).layers.size.should eq(28 + 24 * loops) }
       ensure
         inspector.close
       end

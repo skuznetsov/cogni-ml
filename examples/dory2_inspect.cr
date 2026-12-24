@@ -8,7 +8,7 @@ show_tensors = false
 
 parser = OptionParser.new do |options|
   options.banner = "Usage: crystal run examples/dory2_inspect.cr -- --model FILE [options]"
-  options.on("--model FILE", "Dory 2.0 BF16 GGUF") { |value| path = value }
+  options.on("--model FILE", "Dory 2.0 BF16 or Q4_K_M GGUF") { |value| path = value }
   options.on("--loops N", "Show one loop budget (default: all budgets)") { |value| loops = value.to_i32 }
   options.on("--cache MODE", "per_loop or last_loop (default: per_loop)") { |value| mode = ML::Dory2::CacheMode.parse(value) }
   options.on("--tensors", "Print the physical tensor inventory") { show_tensors = true }
@@ -22,7 +22,8 @@ begin
   begin
     config = inspector.config
     config.validate_4b!
-    puts "Dory 2.0 4B | physical=#{config.pattern.size} | vocab=#{config.vocab_size} | tensors=#{inspector.tensors.size} | data_offset=#{inspector.gguf.data_offset}"
+    profile = inspector.quantized? ? "Q4_K_M" : "BF16"
+    puts "Dory 2.0 4B | weights=#{profile} | physical=#{config.pattern.size} | vocab=#{config.vocab_size} | tensors=#{inspector.tensors.size} | data_offset=#{inspector.gguf.data_offset}"
     puts "pattern=#{config.pattern} | cache=#{mode} | rms_epsilon=#{config.rms_epsilon}"
     budgets = loops ? [loops.not_nil!] : (1..config.max_loops).to_a
     budgets.each do |budget|

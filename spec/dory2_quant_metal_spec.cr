@@ -1,0 +1,115 @@
+require "spec"
+
+{% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+  require "../src/ml/models/dory2/metal/ops"
+  require "../src/ml/metal/process_lease"
+
+  private alias QR = ML::Dory2::Metal::Rows
+  private QGUARD  = -12345.25_f32
+  private QPREFIX =             8
+
+  private def qrows(buf : ML::MetalBuffer, count : Int32, width : Int32, stride : Int32) : QR
+    size = ((count - 1).to_i64 * stride + width) * 4
+    QR.new(ML::Dory2::View.new(buf, QPREFIX.to_i64 * 4, size), count, width, stride)
+  end
+
+  private def qcompare(actual : Float32, reference : Float64, label : String) : Nil
+    tolerance = 0.0001 + 0.00002 * reference.abs
+    unless actual.finite? && reference.finite? && (actual.to_f64 - reference).abs <= tolerance
+      raise "#{label}: #{actual} != #{reference} (tolerance #{tolerance})"
+    end
+  end
+
+  describe "Dory2 native quantized Metal projections" do
+    it "matches independently dequantized rows on the real GGUF" do
+      pending!("Set DORY2_GPU_TESTS=1 and DORY2_Q4_GGUF") unless ENV["DORY2_GPU_TESTS"]? == "1" && ENV["DORY2_Q4_GGUF"]?
+      lease = ML::Metal::ProcessLease.acquire
+      begin
+        weights = ML::Dory2::Metal::Weights.new(ENV["DORY2_Q4_GGUF"])
+        begin
+          weights.inspector.quantized?.should be_true
+          gguf = weights.inspector.gguf
+          ids = [131071, 0, 42, 131071]
+          emb = ML::MetalBuffer.from_array(Array(Float32).new(QPREFIX + ids.size * 3072 + QPREFIX, QGUARD))
+          begin
+            cmd = ML::Metal::CommandBuffer.new
+            enc = ML::Metal::ComputeEncoder.new(cmd)
+            begin
+              ML::Dory2::Metal::Ops.new(enc, weights).embed(ids, qrows(emb, ids.size, 3072, 3072))
+            ensure
+              enc.end_encoding
+            end
+            cmd.commit_and_wait
+            vals = emb.read(QPREFIX + ids.size * 3072 + QPREFIX)
+            info = weights.inspector.tensor("token_embd.weight")
+            ids.each_with_index do |id, t|
+              packed = Bytes.new((info.data_bytes // info.dims[1]).to_i32)
+              gguf.read_tensor_range(info, id.to_i64 * packed.size, packed)
+              ref = ML::GGUF::Dequant.dequantize(packed, info.type, 3072)
+              ref.each_with_index { |v, i| qcompare(vals[QPREFIX + t * 3072 + i], v.to_f64, "embedding #{id}/#{i}") }
+            end
+            (vals.first(QPREFIX) + vals.last(QPREFIX)).all? { |v| v == QGUARD }.should be_true
+          ensure
+            emb.release
+          end
+
+          ["blk.0.ssm_alpha.weight", "blk.0.attn_v.weight", "blk.1.ffn_down.weight", "blk.14.loop_adapter_up.weight"].each do |name|
+            info = weights.inspector.tensor(name)
+            width, rows = info.dims[0].to_i32, info.dims[1].to_i32
+            row_bytes = (info.data_bytes // rows).to_i32
+            channels = [0, 1, rows // 2, rows - 2, rows - 1].uniq
+            decoded = {} of Int32 => Array(Float32)
+            channels.each do |row|
+              bytes = Bytes.new(row_bytes)
+              gguf.read_tensor_range(info, row.to_i64 * row_bytes, bytes)
+              decoded[row] = ML::GGUF::Dequant.dequantize(bytes, info.type, width)
+            end
+            [1, 5, 8, 16, 33, 97].each do |count|
+              stride = rows + 11
+              inp = Array(Float32).new(QPREFIX + count * width + QPREFIX, QGUARD)
+              (count * width).times do |i|
+                inp[QPREFIX + i] = (((i.to_i64 * 73 + (i // 11) * 29) % 1009) - 504).to_f32 / 509.0_f32
+              end
+              ib = ML::MetalBuffer.from_array(inp)
+              ob = ML::MetalBuffer.from_array(Array(Float32).new(QPREFIX + count * stride + QPREFIX, QGUARD))
+              begin
+                cmd = ML::Metal::CommandBuffer.new
+                enc = ML::Metal::ComputeEncoder.new(cmd)
+                begin
+                  ML::Dory2::Metal::Ops.new(enc, weights, strict_prefill: count <= 5).project(
+                    name, qrows(ib, count, width, width), qrows(ob, count, rows, stride))
+                ensure
+                  enc.end_encoding
+                end
+                cmd.commit_and_wait
+                actual = ob.read(QPREFIX + count * stride + QPREFIX)
+                actual.each_with_index do |v, i|
+                  p = i - QPREFIX
+                  if p < 0 || p >= count * stride || p % stride >= rows
+                    raise "#{name} guard #{i}" unless v == QGUARD
+                  else
+                    raise "#{name} missing or nonfinite output #{i}" unless v.finite? && v != QGUARD
+                  end
+                end
+                count.times do |t|
+                  channels.each do |row|
+                    ref = 0.0
+                    width.times { |k| ref += decoded[row][k].to_f64 * inp[QPREFIX + t * width + k].to_f64 }
+                    qcompare(actual[QPREFIX + t * stride + row], ref, "#{name} count=#{count} token=#{t} row=#{row}")
+                  end
+                end
+              ensure
+                ob.release
+                ib.release
+              end
+            end
+          end
+        ensure
+          weights.close
+        end
+      ensure
+        lease.close
+      end
+    end
+  end
+{% end %}

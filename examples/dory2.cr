@@ -61,7 +61,7 @@ begin
   prompt = ids = continuation = messages = nil
   parser = OptionParser.new do |p|
     p.banner = "Usage: dory2 --model FILE (--prompt TEXT | --messages FILE | --ids ID,ID,...) [options]"
-    p.on("--model FILE", "Dory 2.0 4B BF16 GGUF") { |v| model = v }
+    p.on("--model FILE", "Dory 2.0 4B BF16 or Q4_K_M GGUF") { |v| model = v }
     p.on("--prompt TEXT", "Raw text, or a user turn with --chat") { |v| prompt = v }
     p.on("--chat", "Wrap --prompt in the checkpoint chat template") { chat = true }
     p.on("--messages FILE", "JSON array of text chat messages with role and content") { |v| messages = v }
@@ -93,7 +93,8 @@ begin
     begin
       session = Session.new(weights, loops, context, strict_prefill: strict_prefill)
       begin
-        STDERR.puts "loops=#{loops} context=#{context} chunk=#{chunk} strict_prefill=#{strict_prefill} kv=per_loop/f16 load_ms=#{(Time.instant - started).total_milliseconds} " \
+        format = weights.inspector.quantized? ? "Q4_K_M" : "BF16"
+        STDERR.puts "weights=#{format} loops=#{loops} context=#{context} chunk=#{chunk} strict_prefill=#{strict_prefill} kv=per_loop/f16 load_ms=#{(Time.instant - started).total_milliseconds} " \
                     "metal_allocated_bytes=#{ML::Metal::Device.instance.current_allocated_size}"
         if bench
           benchmark(session, ids.not_nil!, continuation.not_nil!, chunk, warmup, repeat)

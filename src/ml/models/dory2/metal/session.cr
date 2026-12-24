@@ -216,9 +216,7 @@ module ML::Dory2::Metal
       n = tokens.size
       hidden, h, state = rows(:hidden, n), rows(:input_h, n), rows(:state, n)
       input, update = rows(:loop_input, n), rows(:update, n)
-      op.kernel("dory2_embedding", @weights["token_embd.weight"], hidden.storage)
-      op.encoder.set_bytes(tokens.to_unsafe.as(Void*), n * sizeof(Int32), 2)
-      op.encoder.dispatch_1d(3072 * n)
+      op.embed(tokens, hidden)
       @layout.layers.each do |layer|
         if layer.physical == 14
           i = layer.loop_index.not_nil!
