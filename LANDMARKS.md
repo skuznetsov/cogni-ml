@@ -6,6 +6,19 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab joint bend and pull response, 2026-12-23]
+
+[Forward response and inverse controls](docs/scene_forward_probe.md).
+On 48 synthetic scenes repeated across three noise grids, joint search
+moved direction scores from 207 to 269/324 for Qwen and 291 to 283/324
+for Ideogram versus v71. Forced free rankings rose from 28 to 76/108
+and 64 to 79/108. Direct regression on the expanded set got 297 signs
+and 81 free rankings for Ideogram. Joint search got both fixed-edge
+signs in 18 and 36/36 pairs, yet the raw change had relative RMSE
+1.011 and 1.051 against zero. Keep offline. Next test matched
+fixed-edge differences with local appearance context. Recheck after
+renderer, VAE, mask, grid, split, projection or readout changes.
+
 ### [Scene Lab multi-height drape hypotheses, 2026-12-23]
 
 [Eleven zero-pull states and two-row selection](docs/scene_hypothesis_probe.md).
