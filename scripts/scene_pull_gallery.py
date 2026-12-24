@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 from scene_drape_fixtures import pull
-from scene_pivot_trace import read
+from scene_pivot_trace import digest, read
 
 KINDS = ("qwen", "ideo")
 SIGNS = ("neg", "zero", "pos")
@@ -120,11 +120,123 @@ def gallery_data(root, previous, source=None):
     return dict(groups=groups, methods=data["methods"], runs=runs, summary=summary)
 
 
+def hypothesis_gallery_data(root, graph68, graph69, graph70):
+    """Prepare the natural-bend bank comparison without the v70 oracle fields."""
+    data = read(root / "results.json")
+    cases = read(graph68 / "design.json")["cases"]
+    selected = {
+        method: field
+        for method, field in (("multi", "selection"), ("transfer", "transfer_selection"))
+        if method in data["methods"]
+    }
+    if "multi" not in selected:
+        raise ValueError("Missing multi-height selector")
+    if len(data["seeds"]) != 3:
+        raise ValueError("Expected the three shared noise seeds")
+    if not data.get("levels"):
+        raise ValueError("Missing natural-bend hypothesis levels")
+    for name, folder in (("graph-v68", graph68), ("graph-v69", graph69), ("graph-v70", graph70)):
+        expected = data.get("sources", {}).get(name)
+        if expected and digest(folder / "design.json") != expected:
+            raise ValueError(f"Mismatched {name} design")
+    if data.get("baseline") and digest(graph70 / "results.json") != data["baseline"]:
+        raise ValueError("Mismatched v70 baseline")
+
+    table = {
+        key: case
+        for key, case in cases.items()
+        if case["split"] == "test" and case["condition"] == "both"
+    }
+    if len(table) != 48:
+        raise ValueError("Expected 48 combined-condition test cases")
+    seeds = [str(seed) for seed in data["seeds"]]
+    methods = list(data["methods"])
+    summary = {}
+    gallery_cases = []
+    for kind in KINDS:
+        total = {method: 0.0 for method in selected}
+        count = {method: 0 for method in selected}
+        for method, field in selected.items():
+            for seed in seeds:
+                fold = data["diagnostics"][kind]["folds"][seed]
+                values = fold.get(field)
+                if values is None or set(values) != set(table):
+                    raise ValueError(f"Incomplete {method} selections for {kind}/{seed}")
+                for key, drift in values.items():
+                    if len(drift) != 3:
+                        raise ValueError("Natural-bend selections must have three values")
+                    total[method] += sum(
+                        abs(float(a) - float(b))
+                        for a, b in zip(drift, table[key]["drift"], strict=True)
+                    )
+                    count[method] += 3
+        summary[kind] = {method: total[method] / count[method] for method in selected}
+
+    for key, case in table.items():
+        frame = (graph68 / case["frame"]).resolve()
+        frame_root = (graph68 / "frames").resolve()
+        if frame.parent != frame_root or not frame.is_file():
+            raise ValueError("Missing or invalid natural-drape frame")
+        estimates = {kind: {} for kind in KINDS}
+        selections = {kind: {} for kind in KINDS}
+        for kind in KINDS:
+            for method in methods:
+                predictions = data["models"][kind][method]["predictions"]
+                for seed in seeds:
+                    result = predictions[seed][key]
+                    if len(result["values"]) != 3:
+                        raise ValueError("Pull estimates must have three values")
+                    estimates[kind].setdefault(method, {})[seed] = {
+                        field: result[field] for field in ("values", "best", "pred")
+                    }
+                    if method in selected:
+                        values = data["diagnostics"][kind]["folds"][seed][selected[method]][key]
+                        selections[kind].setdefault(method, {})[seed] = values
+        gallery_cases.append(
+            dict(
+                key=key,
+                pair=case["pair"],
+                cut=case["cut"],
+                background=case["background"],
+                frame=Path(os.path.relpath(frame, root.resolve())).as_posix(),
+                drift=case["drift"],
+                free=case["truth"].index(-1) if -1 in case["truth"] else -1,
+                pull=pull(case).tolist(),
+                estimates=estimates,
+                selections=selections,
+            )
+        )
+    links = {
+        name: Path(os.path.relpath(folder / "index.html", root.resolve())).as_posix()
+        for name, folder in (("v68", graph68), ("v69", graph69), ("v70", graph70))
+    }
+    return dict(
+        cases=gallery_cases,
+        methods=methods,
+        seeds=seeds,
+        levels=data["levels"],
+        selection_methods=list(selected),
+        summary=summary,
+        links=links,
+    )
+
+
 def write(root, previous, source=None):
     payload = json.dumps(
         gallery_data(root, previous, source), separators=(",", ":"), allow_nan=False
     )
     (root / "index.html").write_text(HTML.replace("__DATA__", payload.replace("<", "\\u003c")))
+
+
+def write_hypothesis(root, graph68, graph69, graph70):
+    payload = json.dumps(
+        hypothesis_gallery_data(root, graph68, graph69, graph70),
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    (root / "index.html").write_text(
+        HYPOTHESIS_HTML.replace("__DATA__", payload.replace("<", "\\u003c"))
+    )
 
 
 HTML = """<!doctype html>
@@ -239,10 +351,94 @@ setup()
 </script></html>"""
 
 
+HYPOTHESIS_HTML = """<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scene Lab · Natural bend hypotheses</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f5f1;color:#1a3134;font:15px/1.5 system-ui,sans-serif}
+main{width:min(1080px,94%);margin:34px auto 56px}header,.controls,.hero,.drift-row{display:flex;gap:16px;align-items:center}
+header{justify-content:space-between;border-bottom:1px solid #bfc8c2;padding-bottom:14px}
+h1{font:normal clamp(32px,4vw,52px)/1.1 Georgia,serif;letter-spacing:-1.4px;margin:28px 0 10px}
+p{margin:4px 0 18px;color:#475d60}.eyebrow,label{font-size:11px;letter-spacing:1.45px;font-weight:700;text-transform:uppercase}
+.controls{flex-wrap:wrap;align-items:end;margin:24px 0 18px}.controls label{display:grid;gap:5px;flex:1;min-width:170px}
+select,button{font:500 14px system-ui;border:1px solid #bac5c3;padding:9px 11px;border-radius:7px;background:white;color:inherit;cursor:pointer;min-height:40px}
+button:hover,select:hover{border-color:#1e6458}button{width:42px}section{padding:20px;border:1px solid #d7ddd7;background:white;border-radius:14px;margin:12px 0}
+.hero{align-items:flex-start}.hero img{display:block;width:min(38%,380px);height:auto;max-height:420px;object-fit:contain;background:#e6e9e6;border-radius:8px}
+.case-info{flex:1;min-width:0}h2{font-size:20px;margin:0 0 10px}small,.muted{color:#526366;font-size:13px}
+.metric{display:inline-block;margin:4px 7px 4px 0;padding:5px 9px;border:1px solid #d9dfd9;border-radius:20px;background:#fafaf8;font-variant-numeric:tabular-nums}
+.legend{display:flex;gap:14px;flex-wrap:wrap;margin:8px 0 14px}.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px}
+.truth{background:#176b59}.multi{background:#bd5a34}.transfer{background:#6355a6}
+.drift-row{margin:11px 0;gap:12px}.point{width:96px;flex:none;font-weight:650}.scale{position:relative;height:12px;border-radius:7px;background:#eeefea;flex:1;min-width:80px}
+.scale:after{content:"";position:absolute;left:50%;top:0;bottom:0;width:1px;background:#657575}
+.mark{position:absolute;width:4px;height:12px;border-radius:3px;top:0;transform:translateX(-50%)}.mark.truth{z-index:1}.mark.multi{top:2px;height:8px}.mark.transfer{top:4px;height:4px}
+.values{min-width:172px;font-variant-numeric:tabular-nums;font-size:13px;color:#475d60}
+.table-wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:14px}
+th,td{padding:9px 8px;border-bottom:1px solid #e4e8e3;text-align:left;white-space:nowrap}th{font-size:11px;letter-spacing:1px;text-transform:uppercase;color:#526366}
+td.method{font-weight:650}td.v{min-width:74px;padding:6px;border-radius:5px;margin-right:4px;text-align:right;background:#eef2ef}
+td.v.bad{background:#fae8e1;color:#9e4126}.links{display:flex;gap:12px;flex-wrap:wrap;margin-top:16px}.links a{color:#1e6458;text-decoration:none;border-bottom:1px solid #9ab8af}
+@media(max-width:720px){main{width:94%;margin-top:20px}.hero{display:block}.hero img{width:100%;max-width:460px;max-height:none;margin-bottom:14px}section{padding:13px}.drift-row{gap:7px;flex-wrap:wrap}.point{width:92px}.values{width:100%;text-align:right}th,td{padding:7px 5px}}
+</style>
+<main>
+<header><b class="eyebrow">Scene Lab &nbsp; / &nbsp; 71</b><small>Frozen VAEs · Three shared seeds · Held-out natural bends</small></header>
+<h1>Can height differences find the natural drape?</h1>
+<p>Each scene combines a tilted camera with independent fabric bends. The skirt area is hidden. Which bodice, if any, hangs free?</p>
+<div class="controls"><label>VAE<select id="kind"><option value="qwen">Qwen Image 2.1</option><option value="ideo">Ideogram 4.6 Dev</option></select></label>
+<label>Noise seed<select id="seed"></select></label><label>Test case<select id="case"></select></label>
+<button id="prev" aria-label="Previous example">←</button><button id="next" aria-label="Next example">→</button></div>
+<section class="hero"><img id="frame" alt="Held-out generated garment with natural drape"><div class="case-info">
+<h2 id="title"></h2><div id="case-meta" class="muted"></div><div id="summary"></div>
+<p id="pull-truth"></p><small>Negative values point left relative to the garment.</small></div></section>
+<section><h2>Natural bend selected from the bank</h2><small>Each row compares the true bend with two predictions. The mean absolute errors above cover 48 scenes and three seeds.</small>
+<div id="legend" class="legend"></div><div id="drift"></div><small>Bank levels (px) · <span id="levels"></span></small></section>
+<section><h2>Signed pull readout</h2><small>“Closest” picks the waist with the smallest absolute pull. “Gate” can abstain. Red marks a wrong direction or a free waist with more than 2 px of predicted pull.</small>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Left</th><th>Center</th><th>Right</th><th>Closest</th><th>Gate</th></tr></thead><tbody id="predictions"></tbody></table></div>
+<div class="links" id="links"></div></section></main>
+<script>
+const data=__DATA__, $=id=>document.getElementById(id), kind=$('kind'), seed=$('seed'), example=$('case')
+const labels={high:'Upper band',low:'Lower band',multi:'Multi-height',transfer:'Cut holdout',fixed:'Fixed center',reverse_bank:'Reversed bank',upper:'v70 upper reference',offset:'Offset baseline',anchored:'Anchored baseline'}
+const points=['Left waist','Center waist','Right waist'], selected=data.selection_methods
+const fmt=x=>(x>0?'+':'')+Number(x).toFixed(1), point=i=>i<0?'none':points[i]||'none'
+const options=(el,arr)=>el.replaceChildren(...arr.map(([v,t])=>new Option(t,v)))
+options(seed,data.seeds.map(s=>[s,s]));seed.value=data.seeds[0]
+options(example,data.cases.map((c,i)=>[i,c.key]))
+function marker(value,cls){const p=Math.max(0,Math.min(100,50+Number(value)*2.5));return '<i class="mark '+cls+'" style="left:'+p+'%"></i>'}
+function draw(){
+ const item=data.cases[Number(example.value)], model=kind.value, run=seed.value
+ $('frame').src=item.frame;$('title').textContent=item.key
+ $('case-meta').textContent=item.cut+' · '+item.background+' · '+item.pair+' · Free waist — '+point(item.free)
+ $('pull-truth').innerHTML='<b>Natural bend</b> · '+item.drift.map(fmt).join(' / ')+' px<br><b>True pull</b> · '+item.pull.map(fmt).join(' / ')+' px'
+ $('levels').textContent=data.levels.map(fmt).join(', ')
+ $('summary').replaceChildren(...selected.map(method=>{const e=document.createElement('span');e.className='metric';e.textContent=labels[method]+' · bend MAE '+data.summary[model][method].toFixed(1)+' px';return e}))
+ $('legend').replaceChildren(...[['truth','Generated drift'],...selected.map(m=>[m,labels[m]+' choice'])].map(([cls,label])=>{const e=document.createElement('span');e.innerHTML='<i class="dot '+cls+'"></i>'+label;return e}))
+ const picks=selected.map(m=>[m,item.selections[model][m][run]])
+ $('drift').innerHTML=item.drift.map((actual,i)=>'<div class="drift-row"><span class="point">'+points[i]+'</span><div class="scale">'+marker(actual,'truth')+picks.map(([m,v])=>marker(v[i],m)).join('')+'</div><span class="values">'+fmt(actual)+' · '+picks.map(([m,v])=>fmt(v[i])).join(' · ')+'</span></div>').join('')
+ $('predictions').replaceChildren(...data.methods.map(method=>{
+  const result=item.estimates[model][method][run], actual=item.pull
+  const row=document.createElement('tr'), cells=result.values.map((v,i)=>{
+   const bad=actual[i]===0?Math.abs(v)>2:v*actual[i]<=0
+   return '<td class="v '+(bad?'bad':'')+'">'+fmt(v)+'</td>'
+  }).join('')
+  row.innerHTML='<td class="method">'+labels[method]+'</td>'+cells+'<td>'+point(result.best)+'</td><td>'+point(result.pred)+'</td>'
+  return row
+ }))
+}
+kind.onchange=seed.onchange=example.onchange=draw
+for(const [id,step] of [['next',1],['prev',-1]])$(id).onclick=()=>{example.selectedIndex=(example.selectedIndex+step+example.length)%example.length;draw()}
+$('links').replaceChildren(...Object.entries(data.links).map(([version,url])=>{const a=document.createElement('a');a.href=url;a.textContent=version+' gallery';return a}))
+draw()
+</script></html>"""
+
+
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("root", type=Path)
     cli.add_argument("previous", type=Path)
     cli.add_argument("source", type=Path, nargs="?")
+    cli.add_argument("baseline", type=Path, nargs="?")
     args = cli.parse_args()
-    write(args.root, args.previous, args.source)
+    if args.baseline is None:
+        write(args.root, args.previous, args.source)
+    else:
+        if args.source is None:
+            cli.error("v71 gallery needs v68, v69, and v70 folders")
+        write_hypothesis(args.root, args.previous, args.source, args.baseline)

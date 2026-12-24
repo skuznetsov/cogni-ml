@@ -278,7 +278,7 @@ def permute_held(meta, old):
     return meta | {"neutral": after}, sum(v != before[k] for k, v in after.items())
 
 
-def evaluate(root, prior, previous, archive, kind):
+def load_data(root, prior, previous, archive, kind):
     data = read(previous / "design.json")
     challenge = read(previous / "challenge/design.json")
     fresh_data = read(prior / "design.json")
@@ -309,6 +309,13 @@ def evaluate(root, prior, previous, archive, kind):
         != set(meta["upper"].values()) | set(meta["neutral"].values()) | {meta["blank"]}
     ):
         raise ValueError("Context and target inventory mismatch")
+    return fields, isolated, meta, inputs, old, extra, fresh
+
+
+def evaluate(root, prior, previous, archive, kind):
+    fields, isolated, meta, inputs, old, extra, fresh = load_data(
+        root, prior, previous, archive, kind
+    )
     prior_results = read(prior / "results.json")["models"][kind]
     result = {
         m: {k: {} for k in ("predictions", "novel", "reversals", "curve_reversals", "thresholds")}

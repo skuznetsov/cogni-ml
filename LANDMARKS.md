@@ -6,6 +6,19 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab multi-height drape hypotheses, 2026-12-23]
+
+[Eleven zero-pull states and two-row selection](docs/scene_hypothesis_probe.md).
+Compared with one reference, signs changed from 244 to 207/324 Qwen
+and 291 to 291/324 Ideogram. Forced loose choices fell from 54 to 28
+and 80 to 64/108. Selecting the closest candidate using a hidden
+paired reference gave 279 and 299 signs, 84 and 78 loose choices.
+Swapping 45 targets and refitting changed only the paired diagnostics.
+Qwen improved on fixed-edge pairs but overselected extreme drapes.
+Keep offline. Next fit joint drape and pull response on independently
+varied scenes, measure ambiguity on new cuts, and recheck these counts
+after renderer, mask, packing, VAE, grid, projection or split changes.
+
 ### [Scene Lab upstream neutral reference, 2026-12-23]
 
 [Isolated top, predicted and paired zero-pull features](docs/scene_neutral_probe.md).

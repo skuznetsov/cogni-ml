@@ -196,6 +196,174 @@ def paired(cases, models, model, methods, seeds):
     return out
 
 
+def raw_paired(cases, methods, comparisons, seeds):
+    keys = sorted(k for k, c in cases.items() if c["split"] == "test" and c["condition"] == "both")
+    out = {}
+    for left, right in comparisons:
+        check(left in methods and right in methods, f"paired methods missing: {left}/{right}")
+        direction_rows, forced_rows = [], []
+        for seed in seeds:
+            for key in keys:
+                case = cases[key]
+                label = target(case)
+                actual = truth(case)
+                a = methods[left]["predictions"][str(seed)][key]
+                b = methods[right]["predictions"][str(seed)][key]
+                check(len(a["values"]) == len(b["values"]) == len(actual) == 3, "bad pair width")
+                for i, (signal, av, bv) in enumerate(zip(actual, a["values"], b["values"])):
+                    if label < 0 or i != label:
+                        direction_rows.append((signal * av > 0, signal * bv > 0))
+                if label >= 0:
+                    forced_rows.append((a["best"] == label, b["best"] == label))
+
+        def tally(rows):
+            return {
+                "n": len(rows),
+                "wins": sum(a and not b for a, b in rows),
+                "losses": sum(not a and b for a, b in rows),
+                "ties": sum(a == b for a, b in rows),
+                "left_correct": sum(a for a, _ in rows),
+                "right_correct": sum(b for _, b in rows),
+            }
+
+        out[f"{left}_vs_{right}"] = {
+            "assignments": len(keys),
+            "seeds": len(seeds),
+            "direction": tally(direction_rows),
+            "forced": tally(forced_rows),
+        }
+    return out
+
+
+def selection_stats(levels, cases, keys, selected):
+    check(set(selected) == set(keys), "selection case keys mismatch")
+    errors, waist_histograms = [[] for _ in range(3)], [[0] * len(levels) for _ in range(3)]
+    histogram = [0] * len(levels)
+    for key in keys:
+        values, actual = selected[key], cases[key].get("drift")
+        check(
+            isinstance(values, list)
+            and isinstance(actual, list)
+            and len(values) == len(actual) == 3,
+            f"selection/{key}: expected 3 drifts",
+        )
+        for i, (value, expected) in enumerate(zip(values, actual)):
+            check(
+                isinstance(value, (int, float)) and math.isfinite(value),
+                f"selection/{key}/{i}: non-finite drift",
+            )
+            check(
+                isinstance(expected, (int, float)) and math.isfinite(expected),
+                f"truth drift/{key}/{i}: non-finite drift",
+            )
+            winner = next(
+                (j for j, level in enumerate(levels) if math.isclose(value, level, abs_tol=1e-7)),
+                None,
+            )
+            check(winner is not None, f"selection/{key}/{i}: value is not a bank level")
+            errors[i].append(abs(value - expected))
+            histogram[winner] += 1
+            waist_histograms[i][winner] += 1
+    return {
+        "n": len(keys) * 3,
+        "winner_histogram": histogram,
+        "natural_drape_mae_px": sum(sum(row) for row in errors) / (len(keys) * 3),
+        "per_waist": [
+            {
+                "waist": i,
+                "n": len(row),
+                "winner_histogram": {
+                    format(level, "g"): waist_histograms[i][j] for j, level in enumerate(levels)
+                },
+                "natural_drape_mae_px": sum(row) / len(row),
+            }
+            for i, row in enumerate(errors)
+        ],
+    }
+
+
+def pooled_selection_stats(stats, levels):
+    per_waist = []
+    for waist in range(3):
+        rows = [stat["per_waist"][waist] for stat in stats]
+        n = sum(row["n"] for row in rows)
+        per_waist.append(
+            {
+                "waist": waist,
+                "n": n,
+                "winner_histogram": {
+                    format(level, "g"): sum(
+                        row["winner_histogram"][format(level, "g")] for row in rows
+                    )
+                    for level in levels
+                },
+                "natural_drape_mae_px": sum(row["natural_drape_mae_px"] * row["n"] for row in rows)
+                / n,
+            }
+        )
+    n = sum(stat["n"] for stat in stats)
+    return {
+        "n": n,
+        "winner_histogram": [
+            sum(stat["winner_histogram"][i] for stat in stats) for i in range(len(levels))
+        ],
+        "natural_drape_mae_px": sum(stat["natural_drape_mae_px"] * stat["n"] for stat in stats) / n,
+        "per_waist": per_waist,
+    }
+
+
+def audit_selections(result, cases, seeds):
+    levels = result.get("levels")
+    expected_levels = list(range(-20, 21, 4))
+    check(levels == expected_levels, f"expected ordered bank levels {expected_levels}")
+    expected_keys = sorted(
+        k for k, c in cases.items() if c["split"] == "test" and c["condition"] == "both"
+    )
+    check(len(expected_keys) == 48, f"expected 48 combined test cases, found {len(expected_keys)}")
+    eval_seeds = [str(s) for s in seeds] + ["clean"]
+    check("multi" in result["methods"], "v71 is missing the multi method")
+    check(
+        "transfer" not in result["methods"] or "upper" in result["methods"], "transfer needs upper"
+    )
+    out = {}
+    for kind, methods in result["models"].items():
+        folds = result.get("diagnostics", {}).get(kind, {}).get("folds", {})
+        check(set(folds) == set(eval_seeds), f"{kind}: selection fold seeds mismatch")
+        for field in ("selection",) + (("transfer_selection",) if "transfer" in methods else ()):
+            per_seed, method = {}, "multi" if field == "selection" else "transfer"
+            for seed in eval_seeds:
+                check(field in folds[seed], f"{kind}/{seed}: missing {field}")
+                selected = folds[seed][field]
+                raw = selection_stats(levels, cases, expected_keys, selected)
+                score = folds[seed].get("scores", {}).get(method)
+                check(isinstance(score, dict), f"{kind}/{seed}: missing saved {method} score")
+                check(
+                    score.get("histogram") == raw["winner_histogram"],
+                    f"{kind}/{seed}/{method}: histogram mismatch",
+                )
+                saved_mae = score.get("drift_mae")
+                check(
+                    isinstance(saved_mae, (int, float))
+                    and math.isfinite(saved_mae)
+                    and math.isclose(
+                        saved_mae,
+                        raw["natural_drape_mae_px"],
+                        rel_tol=1e-7,
+                        abs_tol=1e-5,
+                    ),
+                    f"{kind}/{seed}/{method}: drift MAE mismatch",
+                )
+                per_seed[seed] = raw
+            out.setdefault(kind, {})[field] = {
+                "noisy": pooled_selection_stats(
+                    [per_seed[seed] for seed in eval_seeds[:-1]], levels
+                ),
+                "clean": per_seed["clean"],
+                "per_seed": per_seed,
+            }
+    return out
+
+
 def audit(y_dir, w_dir, x_dir):
     y, x, w = (
         read(y_dir / "results.json"),
@@ -306,7 +474,7 @@ def audit(y_dir, w_dir, x_dir):
                         )
                 directions[model][method][label] = raw
         paired_out[model] = paired(old, y["models"], model, methods, seeds)
-    return {
+    result = {
         "seeds": y["seeds"],
         "methods": methods,
         "shared_methods": sorted(shared),
@@ -314,6 +482,16 @@ def audit(y_dir, w_dir, x_dir):
         "direction": directions,
         "paired_both": paired_out,
     }
+    if "levels" in y:
+        comparisons = [("multi", method) for method in ("upper", "fixed", "high", "low")]
+        if "transfer" in methods:
+            comparisons.extend((("transfer", "upper"), ("transfer", "multi")))
+        result["selection"] = audit_selections(y, old, seeds)
+        result["raw_paired_both_noisy"] = {
+            model: raw_paired(old, values, comparisons, seeds)
+            for model, values in y["models"].items()
+        }
+    return result
 
 
 def main(argv=None):

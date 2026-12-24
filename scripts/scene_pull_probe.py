@@ -22,7 +22,7 @@ EPOCHS = 160
 SCALE = 10.0
 
 
-def observed(fields, inputs, rows):
+def registered_rows(fields, inputs, rows):
     """Sample each frame independently. Inputs carry only field references and anchors."""
     noise, patches = {}, []
     for seed, key in rows:
@@ -36,7 +36,11 @@ def observed(fields, inputs, rows):
                 z.shape, dtype=np.float32
             )
         patches.append(drape.registered((1 - SIGMA) * z + SIGMA * noise[seed], tops))
-    return features(np.concatenate(patches))
+    return np.concatenate(patches)
+
+
+def observed(fields, inputs, rows):
+    return features(registered_rows(fields, inputs, rows))
 
 
 def split(fresh, old, seed):
