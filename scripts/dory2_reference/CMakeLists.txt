@@ -1,0 +1,21 @@
+cmake_minimum_required(VERSION 3.18)
+project(dory2_reference LANGUAGES C CXX OBJC OBJCXX)
+
+set(DORY_LLAMA_SOURCE "" CACHE PATH "Pinned, instrumented llama.cpp checkout")
+if(NOT EXISTS "${DORY_LLAMA_SOURCE}/src/models/dory2.cpp")
+    message(FATAL_ERROR "Set DORY_LLAMA_SOURCE to the pinned llama.cpp checkout")
+endif()
+
+set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_APP OFF CACHE BOOL "" FORCE)
+set(GGML_METAL ON CACHE BOOL "" FORCE)
+add_subdirectory("${DORY_LLAMA_SOURCE}" llama)
+
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+add_executable(dory2-reference reference.cpp)
+target_compile_features(dory2-reference PRIVATE cxx_std_17)
+target_link_libraries(dory2-reference PRIVATE llama ggml)
