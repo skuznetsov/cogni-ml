@@ -88,6 +88,28 @@ the next command. Trace copies are opt-in, valid only for the last traced
 single-token step. The CLI skips the vocabulary projection on intermediate
 prompt tokens. The context setting is an allocation limit.
 
+The current command bound is 64 tokens. Embedding, row-wise arithmetic and
+RMSNorm each use a single dispatch per operation. Each attention layer appends
+the chunk to KV together and limits each query to its own position. GDP reads
+the previous convolution history before replacing it. One SIMD group holds a
+state row in FP32 through the three updates of every token in order. Five
+dispatches cover the chunk, including the history update. The one-token path
+retains the original fused GDP kernel.
+
+## Prefill acceptance criteria
+
+Compare repeated warm end-to-end prefill latency on the same BF16 file, IDs,
+loop count, KV precision, context and final vocabulary projection. Use the
+28-ID prompt and a 64-ID repetition, then check longer prompts separately.
+Count a speed win only where the native median beats the pinned oracle.
+A faster isolated projection is insufficient. Keep the single-row reduction
+available as a control. Batching alone must preserve every logit bit, including
+a subsequent decode. For a different FP32 matrix reduction, require finite
+logits, identical greedy IDs on replay, maximum absolute logit error at most
+0.02 and per-row relative L2 at most 0.0005 against single-row native execution.
+Report ordered top-five changes and check free-running answers independently.
+The cross-engine tolerances and known schedule disagreement below still apply.
+
 ## Replay and regression
 
 Use the [pinned oracle instructions](dory2_reference.md) to populate
@@ -186,7 +208,7 @@ llama.cpp favors 1010 by 0.037220 and batched llama.cpp favors 7934 by
 0.004622. Preserve the failure when comparing against that specific schedule.
 No tolerance was widened. These samples do not establish broader model quality.
 
-Each verifier run also resets the session and replays the IDs with a default
+The initial verifier also reset the session and replayed the IDs with a
 16-token command bound. The last logits and the logits after appending ID
 42 matched single-step execution bit for bit on all nine distinct streams
 and loop settings. A 33-ID case crossed tile and command boundaries with

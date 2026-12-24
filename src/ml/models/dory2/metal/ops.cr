@@ -4,7 +4,7 @@ module ML::Dory2::Metal
   # A column range shared by every token in a bounded, row-major scratch
   # matrix. Packed GDP and attention projections write disjoint columns.
   struct Rows
-    MAX_COUNT = 16
+    MAX_COUNT = 64
     getter storage : View
     getter count : Int32
     getter width : Int32
@@ -50,14 +50,33 @@ module ML::Dory2::Metal
     end
 
     def map(name : String, dst : Rows, *inputs) : Nil
-      dst.count.times do |i|
-        args = inputs.map { |v| v.is_a?(Rows) ? v[i] : v }
-        map(name, dst[i], *args)
+      raise ArgumentError.new("Expected packed Dory2 rows") unless dst.stride == dst.width
+      args = inputs.map do |value|
+        if value.is_a?(Rows)
+          unless value.width == dst.width && value.stride == dst.width && value.count == dst.count
+            raise ArgumentError.new("Dory2 vector shape mismatch")
+          end
+          value.storage
+        else
+          width = name == "dory2_mul" ? 256 : 3072
+          unless name.in?({"dory2_mul", "dory2_add_bias", "dory2_modulate", "dory2_mix", "dory2_residual"}) &&
+                 dst.width == width && value.size == width * 4
+            raise ArgumentError.new("Dory2 broadcast shape mismatch")
+          end
+          value
+        end
       end
+      kernel(name, dst.storage, *args)
+      @encoder.dispatch_1d(dst.count * dst.width)
     end
 
     def norm(x : Rows, weight : String, dst : Rows) : Nil
-      x.count.times { |i| norm(x[i], weight, dst[i]) }
+      unless x.count == dst.count && x.width == 3072 && x.stride == 3072 &&
+             dst.width == 3072 && dst.stride == 3072 && @weights[weight].size == 3072 * 4
+        raise ArgumentError.new("Invalid Dory2 RMSNorm rows")
+      end
+      kernel("dory2_rms", x.storage, @weights[weight], dst.storage)
+      @encoder.dispatch_threadgroups({x.count, 1, 1}, {256, 1, 1})
     end
 
     def norm(x : View, weight : String, dst : View) : Nil
@@ -109,21 +128,25 @@ module ML::Dory2::Metal
 
     def linear(name : String, input : View | Rows, output : View | Rows) : Nil
       project("#{name}.weight", input, output)
-      map("dory2_add", output, @weights["#{name}.bias"])
+      map(output.is_a?(Rows) ? "dory2_add_bias" : "dory2_add", output, @weights["#{name}.bias"])
     end
 
-    def attention(q : View, k : View, v : View, cache : View, pos : Int32, output : View) : Nil
-      unless q.size == 3072 * 4 && output.size == q.size && k.size == 1024 * 4 && v.size == k.size &&
-             q.offset % 16 == 0 && output.offset % 16 == 0 && cache.offset % 8 == 0
+    def attention(q : Rows, k : Rows, v : Rows, cache : View, pos : Int32, output : Rows) : Nil
+      n = q.count
+      unless k.count == n && v.count == n && output.count == n &&
+             q.width == 3072 && k.width == 1024 && v.width == 1024 &&
+             q.stride == 11264 && k.stride == 11264 && v.stride == 11264 &&
+             output.width == 3072 && output.stride == 3072 &&
+             q.storage.offset % 16 == 0 && output.storage.offset % 16 == 0 && cache.offset % 8 == 0
         raise ArgumentError.new("Invalid Dory2 attention views")
       end
-      raise ArgumentError.new("KV position out of bounds") unless 0 <= pos < cache.size // 4096
-      kernel("dory2_kv_append", k, v, cache)
+      raise ArgumentError.new("KV position out of bounds") unless 0 <= pos <= cache.size // 4096 - n
+      kernel("dory2_kv_append", k.storage, v.storage, cache)
       @encoder.set_value(pos.to_u32, 3)
-      @encoder.dispatch_1d(1024)
-      kernel("dory2_attention", q, cache, output)
+      @encoder.dispatch_1d(1024 * n)
+      kernel("dory2_attention", q.storage, cache, output.storage)
       @encoder.set_value(pos.to_u32, 3)
-      @encoder.dispatch_threadgroups({24, 1, 1}, {32, 1, 1})
+      @encoder.dispatch_threadgroups({24, n, 1}, {32, 1, 1})
     end
   end
 end

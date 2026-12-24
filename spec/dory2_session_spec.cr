@@ -30,7 +30,7 @@ require "spec"
         expect_raises(ArgumentError) { DoryRows.new(view, 4, 8, 16) }
         expect_raises(ArgumentError) { DoryRows.new(view, 4, 16, 17) }
         expect_raises(ArgumentError) { DoryRows.new(view, 4, 17, 16) }
-        expect_raises(ArgumentError) { DoryRows.new(view, 17, 1, 1) }
+        expect_raises(ArgumentError) { DoryRows.new(view, 65, 1, 1) }
       ensure
         buf.release
       end
@@ -54,7 +54,7 @@ require "spec"
             expect_raises(IO::Error) { first.logits }
             expect_raises(ArgumentError) { first.append([1, -1]) }
             expect_raises(ArgumentError) { first.append([131072]) }
-            expect_raises(ArgumentError) { first.append(a, 17) }
+            expect_raises(ArgumentError) { first.append(a, 65) }
             expect_raises(ArgumentError) { first.append(a, trace: true) }
             first.position.should eq(0)
             first.append(a, 5).should eq(1258)
@@ -93,14 +93,14 @@ require "spec"
           expect_raises(IO::Error) { first.append([1]) }
 
           # Cross both the eight-token projection tile and the command boundary.
-          long = DorySession.new(weights, 2, 34)
+          long = DorySession.new(weights, 2, 66)
           begin
-            ids = Array(Int32).new(33) { |i| 137 * i + 1 }
+            ids = Array(Int32).new(65) { |i| 137 * i + 1 }
             long.append(ids, 1)
             expected = dory_bytes(long)
             long.append([42])
             after = dory_bytes(long)
-            [3, 8, 9, 15, 16].each do |chunk|
+            [3, 8, 9, 15, 16, 28, 31, 32, 33, 63, 64].each do |chunk|
               long.reset
               long.append(ids, chunk)
               (dory_bytes(long) == expected).should be_true

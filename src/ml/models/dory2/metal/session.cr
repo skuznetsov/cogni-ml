@@ -1,5 +1,5 @@
 require "./ops"
-require "./gdp"
+require "./gdp_prefill"
 require "../../qwen4/metal/expert_projection"
 require "../../qwen4/metal/strict_argmax"
 
@@ -44,7 +44,7 @@ module ML::Dory2::Metal
         @scratch[:mixed] = allocate(11264 * MAX_CHUNK)
         @scratch[:alpha] = allocate(96 * MAX_CHUNK)
         @scratch[:beta] = allocate(288 * MAX_CHUNK)
-        @scratch[:workspace] = allocate((@gdp.first.workspace_bytes // 4).to_i32)
+        @scratch[:workspace] = allocate((@gdp.first.prefill_workspace_bytes(MAX_CHUNK) // 4).to_i32)
         @scratch[:logits] = allocate(131072, shared: true)
         command { |op| prepare(op) }
       rescue ex
@@ -143,8 +143,8 @@ module ML::Dory2::Metal
       Rows.new(storage.slice(0, width * count), count, width, width)
     end
 
-    # All projections in a layer share weights across the chunk. GDP and KV
-    # updates remain causal and execute in token order for each logical layer.
+    # All projections in a layer share weights across the chunk. GDP state
+    # advances in order and each attention query sees only its causal prefix.
     private def gdp(op : Ops, prefix : String, layer : Layer, x : Rows, output : Rows, trace : Bool) : Nil
       n = x.count
       mixed = rows(:mixed, n)
@@ -160,10 +160,14 @@ module ML::Dory2::Metal
       op.project(prefix + "ssm_beta.weight", x, beta)
       block = @gdp[layer.state_slot.not_nil!]
       y = rows(:projected, n)
-      n.times do |t|
-        block.encode_core(op.encoder, mixed[t], z[t], alpha[t], beta[t],
-          @weights[prefix + "ssm_conv1d.weight"], @weights[prefix + "ssm_dt.bias"],
-          @weights[prefix + "ssm_a"], @weights[prefix + "ssm_norm.weight"], y[t], @scratch[:workspace])
+      conv, bias = @weights[prefix + "ssm_conv1d.weight"], @weights[prefix + "ssm_dt.bias"]
+      a, norm = @weights[prefix + "ssm_a"], @weights[prefix + "ssm_norm.weight"]
+      if n == 1
+        block.encode_core(op.encoder, mixed.storage, z.storage, alpha.storage, beta.storage,
+          conv, bias, a, norm, y.storage, @scratch[:workspace])
+      else
+        block.encode_prefill(op.encoder, mixed.storage, z.storage, alpha.storage, beta.storage,
+          conv, bias, a, norm, y.storage, @scratch[:workspace], n)
       end
       op.project(prefix + "ssm_out.weight", y, output)
       if trace && layer.logical == 0
@@ -205,9 +209,7 @@ module ML::Dory2::Metal
         op.project(prefix + "attn_k.weight", x, k)
         op.project(prefix + "attn_v.weight", x, v)
         projected = rows(:projected, n)
-        n.times do |t|
-          op.attention(q[t], k[t], v[t], @kv[layer.kv_slot.not_nil!], pos + t, projected[t])
-        end
+        op.attention(q, k, v, @kv[layer.kv_slot.not_nil!], pos, projected)
         op.project(prefix + "attn_output.weight", rows(:projected, n), delta)
       end
       if mod
@@ -222,11 +224,9 @@ module ML::Dory2::Metal
       n = tokens.size
       hidden, h, state = rows(:hidden, n), rows(:input_h, n), rows(:state, n)
       input, update = rows(:loop_input, n), rows(:update, n)
-      tokens.each_with_index do |token, t|
-        op.kernel("dory2_embedding", @weights["token_embd.weight"], hidden[t])
-        op.encoder.set_value(token.to_u32, 2)
-        op.encoder.dispatch_1d(3072)
-      end
+      op.kernel("dory2_embedding", @weights["token_embd.weight"], hidden.storage)
+      op.encoder.set_bytes(tokens.to_unsafe.as(Void*), n * sizeof(Int32), 2)
+      op.encoder.dispatch_1d(3072 * n)
       @layout.layers.each do |layer|
         if layer.physical == 14
           i = layer.loop_index.not_nil!
@@ -249,11 +249,9 @@ module ML::Dory2::Metal
         if layer.physical == 37
           i = layer.loop_index.not_nil!
           op.linear("state_update", input, update)
-          n.times do |t|
-            op.kernel("dory2_loop_exit", state[t], hidden[t], update[t], @weights["state_alpha.weight"], @entries[i].exit_gate)
-            op.encoder.set_value(i.to_u32, 5)
-            op.encoder.dispatch_1d(3072)
-          end
+          op.kernel("dory2_loop_exit", state.storage, hidden.storage, update.storage, @weights["state_alpha.weight"], @entries[i].exit_gate)
+          op.encoder.set_value(i.to_u32, 5)
+          op.encoder.dispatch_1d(3072 * n)
           capture(op, "dory_loop_state-#{i}", state[0]) if trace
           op.map("dory2_copy", hidden, state) if i == @layout.loops - 1
         end
