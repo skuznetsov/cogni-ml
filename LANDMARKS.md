@@ -6,6 +6,21 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab real photograph drag transfer, 2026-12-23]
+
+[Photo Motion Lab](docs/scene_photo_probe.md) supersedes the next
+fixed-edge clothing probe. Eight gestures on seven real photo pairs
+gave 71.48 px mean held-out endpoint error for the frozen Vision head,
+59.86 with the grip pinned and 58.34 for distance alone. The Qwen VAE
+graph reached 57.38, but lost the lead without the lift sequence.
+Even per-point optimal bounded scalar weights leave 40.44 px on these
+tracks. After release the stone-to-wrist gap was 138 px versus 27 and
+18 for Qwen and Ideogram propagation. These are readout failures on
+approximate annotations. No claim about intrinsic model physics.
+Stay on real photographs. Next compare vector-valued contact and release
+hypotheses with hard grips on unseen scenes. Recheck after changes to
+photos, markings, feature extraction, sampling, weights or geometry.
+
 ### [Scene Lab joint bend and pull response, 2026-12-23]
 
 [Forward response and inverse controls](docs/scene_forward_probe.md).
