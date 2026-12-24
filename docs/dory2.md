@@ -1671,6 +1671,25 @@ of summed prefill pass ticks, grouped GDP projections for 28.32%,
 GDP recurrence for 6.14% and prefill attention for 1.73%. Recheck these
 shares and rates after a change in GPU, compiler, model or background load.
 
+### Skip unused terminal FFN rows on Metal
+
+The last output layer of Dory 2.0 is a pointwise MLP. Once the session
+has updated every recurrent state and KV cache, intermediate commands
+of a fast Q4_K_M append can omit that layer. For final chunks of at
+least 128 tokens divisible by 64, only the last 64 rows need the FFN
+and residual. Keeping the norm and adapter at full width preserves
+their original tile selection. Strict verification still requests every
+row. BF16, traces, and single-token generation retain the full path.
+
+With the same L=2 code fixture, one warmup and three measured runs of
+2048 + 128 on M2 Max, best prefill increased from 868.22 tokens/s at
+1383.1 MHz on `47142a8c` to 879.46 at 1383.0 MHz. Best forced decode
+was 64.69 at 1397.5 MHz and 63.20 at 1397.7 MHz respectively. All
+phases passed the 1370 MHz clock filter. Both release digests above
+matched. The session spec also compares a 256 + 128 append and its
+next decode against separately materializing both terminal outputs.
+Recheck pruning if a new layer layout introduces a stateful consumer.
+
 ## Greedy self-speculation experiment
 
 The separate [decoder](../src/ml/models/dory2/metal/speculative.cr)

@@ -109,6 +109,19 @@ require "spec"
           session = DorySession.new(weights, 2, 770)
           begin
             ids = Array(Int32).new(769) { |i| (i * 193 + 7) % 131072 }
+            # Materialize both terminal outputs, then request only the last
+            # one. Dropping the first FFN must leave every state slot intact.
+            session.append(ids.first(256))
+            session.append(ids[256, 128])
+            tail = dory_bytes(session)
+            session.append([42])
+            continuation = dory_bytes(session)
+            session.reset
+            session.append(ids.first(384), 256)
+            (dory_bytes(session) == tail).should be_true
+            session.append([42])
+            (dory_bytes(session) == continuation).should be_true
+            session.reset
             session.append(ids, 256)
             before = dory_bytes(session)
             session.append([42])

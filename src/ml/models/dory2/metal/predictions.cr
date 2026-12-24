@@ -46,7 +46,7 @@ module ML::Dory2::Metal
       logits = Rows.new(scores.slice(0, VOCAB * n), n, VOCAB, VOCAB)
       @poisoned = true
       command do |op|
-        forward(op, ids, @position, false, false)
+        forward(op, ids, @position, :all, false)
         norm = rows(:norm, n)
         op.norm(rows(:hidden, n), "output_norm.weight", norm)
         op.project("output.weight", norm, logits)

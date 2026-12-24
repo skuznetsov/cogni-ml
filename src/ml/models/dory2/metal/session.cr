@@ -11,6 +11,12 @@ module ML::Dory2::Metal
     private alias ArgmaxView = ML::GGUF::Qwen4::Metal::ExpertProjection::View
     private record Modulation, gamma : View, beta : View, gate : View, adapter : View
     private record Entry, gamma : View, beta : View, mix : View, exit_gate : View
+    private enum OutputRows
+      None
+      Last
+      All
+    end
+
     getter default_chunk : Int32
     getter position = 0
     getter layout : Layout
@@ -194,7 +200,16 @@ module ML::Dory2::Metal
       end
     end
 
-    private def layer_step(op : Ops, layer : Layer, pos : Int32, n : Int32, trace : Bool) : Nil
+    # Return a packed suffix without copying. The layer scratch is packed.
+    private def tail_rows(value : Rows, count : Int32) : Rows
+      unless count.in?(1..value.count) && value.width == value.stride
+        raise ArgumentError.new("Invalid Dory2 row suffix")
+      end
+      storage = value.storage.slice((value.count - count) * value.stride, count * value.stride)
+      Rows.new(storage, count, value.width, value.stride)
+    end
+
+    private def layer_step(op : Ops, layer : Layer, pos : Int32, n : Int32, trace : Bool, ffn_rows : Int32) : Nil
       prefix = "blk.#{layer.physical}."
       hidden, x, delta = rows(:hidden, n), rows(:norm, n), rows(:delta, n)
       mod = @mods[layer.logical]?
@@ -210,6 +225,14 @@ module ML::Dory2::Metal
       in .gdp?
         gdp(op, prefix, layer, x, delta, trace)
       in .mlp?
+        if ffn_rows < n
+          # Keep the full adapter projection above so its tile shape stays
+          # unchanged. Only the terminal FFN and residual use this suffix.
+          hidden = tail_rows(hidden, ffn_rows)
+          x = tail_rows(x, ffn_rows)
+          delta = tail_rows(delta, ffn_rows)
+          n = ffn_rows
+        end
         ff = rows(:ffn, n)
         op.ffn_up(prefix + "ffn_up.weight", x, ff)
         op.project(prefix + "ffn_down.weight", ff, delta)
@@ -233,7 +256,7 @@ module ML::Dory2::Metal
       capture(op, "l_out-#{layer.logical}", hidden[0]) if trace && (layer.logical.in?({0, 1, 5, 13}) || layer.physical == 14)
     end
 
-    private def forward(op : Ops, tokens : Array(Int32), pos : Int32, last : Bool, trace : Bool) : Nil
+    private def forward(op : Ops, tokens : Array(Int32), pos : Int32, output : OutputRows, trace : Bool) : Nil
       n = tokens.size
       hidden, h, state = rows(:hidden, n), rows(:input_h, n), rows(:state, n)
       input, update = rows(:loop_input, n), rows(:update, n)
@@ -255,7 +278,16 @@ module ML::Dory2::Metal
             op.map("dory2_copy", hidden, input)
           end
         end
-        layer_step(op, layer, pos, n, trace)
+        ffn_rows = n
+        if layer.logical == @layout.layers.size - 1 && layer.section.output? && layer.kind.mlp? &&
+           !output.all? && !trace && !@strict_prefill && @weights.inspector.quantized?
+          # The terminal MLP has no persistent state. Earlier commands have
+          # no output consumer, and the final command consumes its last row.
+          next if output.none?
+          # Preserve the original 64-row GEMM tile and its reduction order.
+          ffn_rows = 64 if n >= 128 && n % 64 == 0
+        end
+        layer_step(op, layer, pos, n, trace, ffn_rows)
         if layer.physical == 37
           i = layer.loop_index.not_nil!
           op.linear("state_update", input, update)
@@ -266,7 +298,7 @@ module ML::Dory2::Metal
           op.map("dory2_copy", hidden, state) if i == @layout.loops - 1
         end
       end
-      return unless last
+      return unless output.last?
       norm, logits = rows(:norm, n)[n - 1], @scratch[:logits]
       op.norm(hidden[n - 1], "output_norm.weight", norm)
       capture(op, "result_norm", norm) if trace
@@ -294,7 +326,8 @@ module ML::Dory2::Metal
           reserve_rows(count)
           slice = ids[offset, count]
           command do |op|
-            forward(op, slice, @position, @position + slice.size == finish, trace)
+            output = @position + slice.size == finish ? OutputRows::Last : OutputRows::None
+            forward(op, slice, @position, output, trace)
           end
           @position += count
           offset += count
