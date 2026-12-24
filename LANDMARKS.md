@@ -6,6 +6,21 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab upstream neutral reference, 2026-12-23]
+
+[Isolated top, predicted and paired zero-pull features](docs/scene_neutral_probe.md).
+On held drape + roll, learned references moved first choices from 48
+to 54/108 Qwen and 74 to 80/108 Ideogram. Signs moved from 263 to
+244/324 and 269 to 291/324. With actual paired zero-pull frames they
+reached 323 and 324/324, with 106 and 108/108 first choices. The same
+isolated top admits opposite natural bends. Permuting 45 held targets
+within identical views drops paired ranks to 48/108 on both encoders
+without changing single-frame predictions. Neither auxiliary estimate
+beat a flat prior. Matched blank and constant controls remain competitive.
+Keep offline. Next compare multiple plausible bends against the observed
+waist at several heights and reject ambiguous assignments. Recheck after
+renderer, mask, VAE, projection, training or noise changes.
+
 ### [Scene Lab single-frame pull, 2026-12-23]
 
 [Matched differences and a neutral anchor](docs/scene_pull_probe.md).

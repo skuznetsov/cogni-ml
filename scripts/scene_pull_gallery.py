@@ -12,11 +12,13 @@ KINDS = ("qwen", "ideo")
 SIGNS = ("neg", "zero", "pos")
 
 
-def gallery_data(root, previous):
+def gallery_data(root, previous, source=None):
+    views = read(root / "design.json") if source is not None else None
+    source = source or root
     data = read(root / "results.json")
     base = read(previous / "design.json")["cases"]
     old = read(previous / "challenge/design.json")["cases"]
-    fresh = read(root / "design.json")["cases"]
+    fresh = read(source / "design.json")["cases"]
     runs = [str(s) for s in data["seeds"]] + ["clean"]
     groups = {k: [] for k in ("reverse", "cancel", "small", "large", "both", "curve")}
 
@@ -25,6 +27,24 @@ def gallery_data(root, previous):
         if not path.is_file() or path.parent != folder / "frames":
             raise ValueError("Missing gallery frame")
         return Path(os.path.relpath(path, root)).as_posix()
+
+    def references(key):
+        if views is None:
+            return {}
+        return {
+            k: frame(root, {"upper": views[k][key]})
+            for k in ("upper", "neutral")
+            if key in views[k]
+        }
+
+    def paired(key):
+        if not views or key not in views["neutral"]:
+            return {}
+        return {
+            f"{kind}/{seed}": data["diagnostics"][kind]["rest"][seed]["oracle"]["predictions"][key]
+            for kind in KINDS
+            for seed in runs
+        }
 
     def values(section, keys, j=None):
         out = {}
@@ -42,7 +62,7 @@ def gallery_data(root, previous):
         return out
 
     for table, directory, section in (
-        (fresh, root, "curve_reversals"),
+        (fresh, source, "curve_reversals"),
         (old, previous / "challenge", "reversals"),
     ):
         for k, c in table.items():
@@ -63,6 +83,7 @@ def gallery_data(root, previous):
                     xy=c["tops"][j],
                     truth=[table[q]["signed"][j] if triple else table[q]["signed"] for q in keys],
                     estimates=values(section, keys, j),
+                    refs=references(keys[0]),
                 )
             )
     for k, c in base.items():
@@ -70,7 +91,7 @@ def gallery_data(root, previous):
             continue
         for mode, folder, case, key, section in (
             ("both", previous, c, k, "predictions"),
-            ("curve", root, fresh["curve-" + k], "curve-" + k, "novel"),
+            ("curve", source, fresh["curve-" + k], "curve-" + k, "novel"),
         ):
             groups[mode].append(
                 dict(
@@ -79,15 +100,30 @@ def gallery_data(root, previous):
                     truth=pull(c).tolist(),
                     loose=c["truth"].index(-1) if -1 in c["truth"] else -1,
                     estimates=values(section, [key]),
+                    refs=references(key),
+                    paired=paired(key),
                 )
             )
     if [len(g) for g in groups.values()] != [12, 12, 12, 12, 48, 48]:
         raise ValueError("Incomplete gallery")
-    return dict(groups=groups, methods=data["methods"], runs=runs)
+    summary = {}
+    if views:
+        for kind in KINDS:
+            for m in data["methods"]:
+                r = data["models"][kind][m]
+                loose = r["metrics"]["noisy"]["both"]
+                summary[f"{kind}/{m}"] = [
+                    r["direction"]["noisy"]["cancel"]["both_signs"],
+                    loose["forced"],
+                    loose["false"],
+                ]
+    return dict(groups=groups, methods=data["methods"], runs=runs, summary=summary)
 
 
-def write(root, previous):
-    payload = json.dumps(gallery_data(root, previous), separators=(",", ":"), allow_nan=False)
+def write(root, previous, source=None):
+    payload = json.dumps(
+        gallery_data(root, previous, source), separators=(",", ":"), allow_nan=False
+    )
     (root / "index.html").write_text(HTML.replace("__DATA__", payload.replace("<", "\\u003c")))
 
 
@@ -111,6 +147,11 @@ h2{font-size:20px;margin:0}b{font-weight:650}.scale{position:relative;height:9px
 .row{margin:12px 0;font-variant-numeric:tabular-nums}.row span{min-width:88px}.row b{min-width:78px;text-align:right}
 .scale{flex:1}.note{padding-top:12px;border-top:1px solid #ddd;font-size:14px}.muted{color:#586b6c}
 @media(max-width:750px){#cards{grid-template-columns:1fr;gap:0}section{padding:12px}nav{gap:7px}header small{display:none}label{max-width:100%}.row{gap:7px}figcaption{font-size:12px}}
+#refs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:16px;margin-top:16px}
+#refs:empty{display:none}#refs figure:only-child{max-width:520px;margin:auto;width:100%}#refs img{width:100%;aspect-ratio:512/220;object-fit:cover;object-position:top;display:block;border-radius:6px}
+#refs figcaption{font-size:13px;color:#475d60;font-weight:500}
+#images.compare{max-width:590px;margin-inline:auto}#totals{display:flex;gap:14px;flex-wrap:wrap}
+#totals div{flex:1;min-width:235px;font-size:14px;font-variant-numeric:tabular-nums}
 </style>
 <main>
 <header><b class="eyebrow">Scene Lab &nbsp; / &nbsp; 69</b><small>Frozen VAE · Single-frame inference · Synthetic fabric</small></header>
@@ -123,17 +164,25 @@ h2{font-size:20px;margin:0}b{font-weight:650}.scale{position:relative;height:9px
 <label>Readout<select id="method"></select></label><label>Noise seed<select id="seed"></select></label>
 <label>Example<select id="case"></select></label>
 <button id="prev" aria-label="Previous example">←</button><button id="next" aria-label="Next example">→</button></nav>
-<section><div class="split"><b id="title"></b><small id="number"></small></div><div id="images"></div></section>
+<div id="totals"></div>
+<section><div class="split"><b id="title"></b><small id="number"></small></div><div id="images"></div><div id="refs"></div></section>
 <div id="cards"></div>
 <small>Minuses indicate leftward pull in garment coordinates. The center line is zero. Bars clip at ±32 px.
 Warm bars mark a wrong sign or a zero estimate outside ±2 px. A correct ordering can still miss the neutral point.</small>
 </main>
 <script>
 const data=__DATA__, $=id=>document.getElementById(id), mode=$('mode'), method=$('method'), seed=$('seed'), example=$('case')
-const labels={previous:'Previous regression',linear:'Linear control',direct:'Direct',pair_only:'Differences only',anchored:'Differences + zero',stable:'With view consistency'}
+const labels={previous:'Previous regression',linear:'Linear control',direct:'Direct',pair_only:'Differences only',anchored:'Differences + zero',stable:'Prior + consistency',offset:'Masked + constant',blank:'Gray control',separate:'Independent noise',upper:'Learned reference',upper_stable:'Reference + consistency'}
 const px=x=>(x>0?'+':'')+x.toFixed(1)+' px', slot=i=>i<0?'none':['left','middle','right'][i]
 const options=(el,arr)=>el.replaceChildren(...arr.map(([v,t])=>new Option(t,v)))
 options(method,data.methods.map(k=>[k,labels[k]]));method.value='anchored'
+const neutral=data.methods.includes('upper')
+if(neutral){
+ method.value='upper';mode.value='both'
+ document.querySelector('.eyebrow').textContent='Scene Lab   /   70'
+ document.querySelector('h1').textContent='What does the fabric look like at rest?'
+ document.querySelector('p').textContent='The network predicts waist features from the isolated top. The zero-pull image is a test target. The totals below combine three noise seeds.'
+}
 options(seed,data.runs.map(s=>[s,s==='clean'?'Clean field':s]))
 function setup(){
  const g=data.groups[mode.value]
@@ -146,6 +195,18 @@ function draw(){
  $('number').textContent=(1+Number(example.value))+' of '+g.length
  $('title').textContent=loose?'Ground truth · loose top: '+slot(item.loose):
  (mode.value==='reverse'||mode.value==='cancel'?'One waist · fixed endpoint':'One waist · fixed drape')
+ $('images').classList.toggle('compare',neutral&&loose)
+ $('refs').replaceChildren(...Object.entries(item.refs).map(([id,url])=>{
+  const fig=document.createElement('figure'),im=new Image(),cap=document.createElement('figcaption')
+  im.src=url;im.alt=id==='upper'?'Isolated upstream fabric':'True reference without pull'
+  cap.textContent=id==='upper'?'Isolated top · deformation masked before encoding':'Zero pull · scoring only, same natural bend'
+  fig.append(im,cap);return fig
+ }))
+ if(neutral)$('totals').replaceChildren(...['qwen','ideo'].map(kind=>{
+    const [signs,rank,falsePos]=data.summary[kind+'/'+method.value],s=document.createElement('div')
+    s.innerHTML='<b>'+(kind==='qwen'?'Qwen':'Ideogram')+'</b> &nbsp; Fixed-edge signs '+signs+'/36 · First choice '+rank+'/108 · False alarms '+falsePos+'/36'
+    return s
+ }))
  $('images').style.gridTemplateColumns='repeat('+item.frames.length+',minmax(0,1fr))'
  $('images').replaceChildren(...item.frames.map((url,i)=>{
   const fig=document.createElement('figure'),canvas=document.createElement('canvas'),cap=document.createElement('figcaption')
@@ -161,6 +222,8 @@ function draw(){
   const signs=v[0]<0&&v.at(-1)>0,ordered=v.every((x,i)=>!i||x>v[i-1])
   let note=loose?'First choice: '+slot(best)+' · After threshold: '+slot(pred):
       (ordered?'Ordered':'Order missed')+' · '+(signs?'Both signs correct':'Sign missed')+(v.length===3?' · Zero error '+Math.abs(v[1]).toFixed(1)+' px':'')
+  const ideal=item.paired?.[kind+'/'+seed.value]
+  if(ideal)note+='<br>With true zero-pull frame: <b>'+slot(ideal.map(Math.abs).indexOf(Math.min(...ideal.map(Math.abs))))+'</b> ('+ideal.map(px).join(', ')+')'
   card.innerHTML='<h2>'+(kind==='qwen'?'Qwen Image 2.1':'Ideogram 4.6 Dev')+'</h2>'+v.map((x,i)=>{
    const bad=t[i]===0?Math.abs(x)>2:x*t[i]<=0,w=Math.min(50,Math.abs(x)*50/32)
    return '<div class="row '+(bad?'bad':'')+'"><span class="muted">'+(loose?slot(i):px(t[i]))+'</span><div class="scale"><div class="bar" style="width:'+w+'%;left:'+(x<0?50-w:50)+'%"></div></div><b>'+px(x)+'</b></div>'
@@ -180,5 +243,6 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("root", type=Path)
     cli.add_argument("previous", type=Path)
+    cli.add_argument("source", type=Path, nargs="?")
     args = cli.parse_args()
-    write(args.root, args.previous)
+    write(args.root, args.previous, args.source)
