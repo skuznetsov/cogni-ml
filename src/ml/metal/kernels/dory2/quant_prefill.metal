@@ -95,9 +95,6 @@ static inline void dory2_k_tile(
     for (uint k = 0; k < width; k += step) {
         float4 decoded[vectors];
         dory2_k_decode<Format, vectors>(wrow, k, weight_k, decoded);
-        const device packed_float4* x = reinterpret_cast<device const packed_float4*>(xrow + k + input_k);
-        const float4 left = float4(x[0]), right = float4(x[1]);
-
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for (uint v = 0; v < vectors; ++v) {
@@ -105,6 +102,9 @@ static inline void dory2_k_tile(
             for (uint lane = 0; lane < 4u; ++lane)
                 ws[(v / 2u) * (C / 8u) * 64u + (v % 2u * 4u + lane) * 8u] = decoded[v][lane];
         }
+        // Stage weights before loading activations to shorten register lifetimes.
+        const device packed_float4* x = reinterpret_cast<device const packed_float4*>(xrow + k + input_k);
+        const float4 left = float4(x[0]), right = float4(x[1]);
         *reinterpret_cast<threadgroup packed_float4*>(xs) = packed_float4(left);
         *reinterpret_cast<threadgroup packed_float4*>(xs + 4u) = packed_float4(right);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -114,13 +114,10 @@ static inline void dory2_k_tile(
             simdgroup_float8x8 w[wfrags], a[xfrags];
             const threadgroup float* wsrc = weight_tiles + (part * (C / 8u) + channel_base / 8u) * 64u;
             const threadgroup float* xsrc = input_tiles + (part * (T / 8u) + token_base / 8u) * 64u;
-            simdgroup_barrier(mem_flags::mem_none);
             #pragma unroll
             for (uint i = 0; i < wfrags; ++i) simdgroup_load(w[i], wsrc + i * 64u, 8);
-            simdgroup_barrier(mem_flags::mem_none);
             #pragma unroll
             for (uint i = 0; i < xfrags; ++i) simdgroup_load(a[i], xsrc + i * 64u, 8);
-            simdgroup_barrier(mem_flags::mem_none);
             #pragma unroll
             for (uint i = 0; i < xfrags * wfrags; ++i)
                 simdgroup_multiply_accumulate(acc[i], a[i / wfrags], w[i % wfrags], acc[i]);

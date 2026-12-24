@@ -64,7 +64,7 @@ require "spec"
               gguf.read_tensor_range(info, row.to_i64 * row_bytes, bytes)
               decoded[row] = ML::GGUF::Dequant.dequantize(bytes, info.type, width)
             end
-            [1, 5, 8, 16, 33, 97].each do |count|
+            [1, 5, 7, 8, 16, 33, 64, 97, 256].each do |count|
               stride = rows + 11
               inp = Array(Float32).new(QPREFIX + count * width + QPREFIX, QGUARD)
               (count * width).times do |i|
@@ -120,7 +120,7 @@ require "spec"
         begin
           {"blk.0.", "blk.7."}.each_with_index do |prefix, index|
             weights.inspector.tensor(prefix + "attn_v.weight").type.q6_k?.should eq(index == 0)
-            {1, 7, 13, 33, 65}.each do |n|
+            {1, 7, 13, 33, 65, 256}.each do |n|
               buffers = [] of ML::MetalBuffer
               begin
                 x = Array(Float32).new(QPREFIX + n * 3072) { |i| (i % 103 - 51).to_f32 / 63 }

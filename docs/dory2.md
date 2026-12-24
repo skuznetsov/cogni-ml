@@ -612,6 +612,25 @@ to 3136.41 ms (612.36 to 652.98 tok/s). Eight rows also outperformed
 two, four and sixteen in the 256-ID screening run. Remeasure on a
 different GPU or after changes to the compiler or head dimensions.
 
+### FP32 staging in K-quant GEMM
+
+The [K-quant tile](../src/ml/metal/kernels/dory2/quant_prefill.metal) now
+loads activations after storing the decoded weights. Both threadgroup
+memory barriers remain. Within a SIMD group the fragment loads feed the
+matrix operations directly, without three extra execution barriers.
+On the same M2 Max and code fixture, an ABBA probe at 256 tokens with
+eight-row GDP took 386.35–386.85 ms before and 380.28–380.97 ms after
+the change (two timed samples per arm per order). All logits matched
+bitwise after prefill and both forced successors. Separate tests check
+strided writes and dequantized dot products through 256 rows.
+
+A trial with both operands rounded to FP16 changed the logit rows by
+up to 0.000701 relative L2 against the prior FP32 tiled path. This alone
+exceeds the 0.0005 error budget used for comparison with serial execution.
+The greedy token stayed the same. That variant was excluded. Two banks
+of threadgroup memory also lost to the single-bank tile at 1024 tokens
+on M2 Max. Repeat the numerical and timing probes after any tile change.
+
 ## Greedy self-speculation experiment
 
 The separate [decoder](../src/ml/models/dory2/metal/speculative.cr)
