@@ -138,7 +138,8 @@ require "../src/ml/metal/process_lease"
           attention_check(pos, false)
           attention_check(pos, true)
         end
-        [{0, 16}, {0, 31}, {29, 32}, {255, 33}, {1024, 65}, {3840, 256}].each do |pos, rows|
+        # End just before, on and after a 16-key tile with a full query group.
+        [{0, 16}, {0, 31}, {15, 32}, {16, 32}, {17, 32}, {29, 32}, {255, 33}, {1024, 65}, {3840, 256}].each do |pos, rows|
           attention_check(pos, false, rows)
           attention_check(pos, true, rows)
         end

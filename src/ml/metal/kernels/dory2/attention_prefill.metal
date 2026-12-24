@@ -2,6 +2,17 @@
 #include <metal_simdgroup_matrix>
 using namespace metal;
 
+// K and V are already half in the cache. Widen each contiguous 8x8
+// tile in registers so both matrix products retain FP32 operands.
+static inline simdgroup_float8x8 dory2_load_kv_tile(const threadgroup half *src) {
+    simdgroup_half8x8 packed;
+    simdgroup_load(packed, src, 8u);
+    simdgroup_float8x8 result;
+    result.thread_elements()[0] = float(packed.thread_elements()[0]);
+    result.thread_elements()[1] = float(packed.thread_elements()[1]);
+    return result;
+}
+
 // One group: 32 query rows for one head; four SIMD groups each own 8 rows.
 // Cache is the dory2_kv_append layout, with 512 half4s per position.
 // Q is FP32 and packed with stride 11264; output is packed with stride 3072.
@@ -34,8 +45,8 @@ kernel void dory2_attention_prefill(device const float *q [[buffer(0)]],
         query[db].thread_elements()[1] = q[qi + 1u];
         output[db] = make_filled_simdgroup_matrix<float, 8>(0.0f);
     }
-    threadgroup float key_stage[128u * 16u];
-    threadgroup float value_stage[16u * 128u];
+    threadgroup half key_stage[128u * 16u];
+    threadgroup half value_stage[16u * 128u];
     float maximum = -INFINITY, denominator = 0.0f;
     const float scale = 0.08838834764831845f;
     for (uint key0 = 0; key0 < key_end; key0 += 16u) {
@@ -50,15 +61,18 @@ kernel void dory2_attention_prefill(device const float *q [[buffer(0)]],
                 vh = cache[base + 256u];
             }
             const uint d = channel4 * 4u, col = item / 32u;
-            key_stage[(d + 0u) * 16u + col] = float(kh.x);
-            key_stage[(d + 1u) * 16u + col] = float(kh.y);
-            key_stage[(d + 2u) * 16u + col] = float(kh.z);
-            key_stage[(d + 3u) * 16u + col] = float(kh.w);
-            const uint vi = col * 128u + d;
-            value_stage[vi + 0u] = float(vh.x);
-            value_stage[vi + 1u] = float(vh.y);
-            value_stage[vi + 2u] = float(vh.z);
-            value_stage[vi + 3u] = float(vh.w);
+            // For Q*K^T, tile K as [dimension block, key block].
+            // Tile V as [key block, dimension block] for softmax(Q*K^T)*V.
+            const uint ki = (d / 8u * 2u + col / 8u) * 64u + d % 8u * 8u + col % 8u;
+            key_stage[ki +  0u] = kh.x;
+            key_stage[ki +  8u] = kh.y;
+            key_stage[ki + 16u] = kh.z;
+            key_stage[ki + 24u] = kh.w;
+            const uint vi = (col / 8u * 16u + d / 8u) * 64u + col % 8u * 8u + d % 8u;
+            value_stage[vi + 0u] = vh.x;
+            value_stage[vi + 1u] = vh.y;
+            value_stage[vi + 2u] = vh.z;
+            value_stage[vi + 3u] = vh.w;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         Matrix score[2];
@@ -67,8 +81,7 @@ kernel void dory2_attention_prefill(device const float *q [[buffer(0)]],
             score[kb] = make_filled_simdgroup_matrix<float, 8>(0.0f);
             #pragma clang loop unroll(full)
             for (uint db = 0; db < 16u; ++db) {
-                Matrix key;
-                simdgroup_load(key, key_stage + db * 8u * 16u + kb * 8u, 16u);
+                Matrix key = dory2_load_kv_tile(key_stage + (db * 2u + kb) * 64u);
                 simdgroup_multiply_accumulate(score[kb], query[db], key, score[kb]);
             }
         }
@@ -108,8 +121,7 @@ kernel void dory2_attention_prefill(device const float *q [[buffer(0)]],
             output[db].thread_elements()[1] *= rescale;
             #pragma clang loop unroll(full)
             for (uint kb = 0; kb < 2u; ++kb) {
-                Matrix value;
-                simdgroup_load(value, value_stage + kb * 8u * 128u + db * 8u, 128u);
+                Matrix value = dory2_load_kv_tile(value_stage + (kb * 16u + db) * 64u);
                 simdgroup_multiply_accumulate(output[db], score[kb], value, output[db]);
             }
         }

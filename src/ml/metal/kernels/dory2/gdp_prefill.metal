@@ -136,29 +136,42 @@ kernel void dory2_gdp_prefill_delta(
         s1[r] = has1 ? state[base + i1] : 0.0f;
     }
     float scale = rsqrt(float(key_size));
+    // Each lane prepares one token's decay and three gates. Only these
+    // input-dependent coefficients run ahead. State advances in token order.
+    float decay_lane = 0.0f;
+    float gate_lanes[3] = {0.0f, 0.0f, 0.0f};
     for (uint token = 0; token < count; ++token) {
+        if (R > 1u && token % 32u == 0u && token + lane < count) {
+            const uint future = token + lane;
+            const float dt = alpha[future * value_heads + head] + dt_bias[head];
+            decay_lane = exp(dory2_softplus(dt) * ssm_a[head]);
+            #pragma unroll
+            for (uint j = 0; j < 3u; ++j)
+                gate_lanes[j] = dory2_sigmoid(beta[(future * 3u + j) * value_heads + head]);
+        }
         uint offset = token * channels;
+        float result = 0.0f;
         uint q = offset + 3 * vd + 3 * kd + kh * key_size;
         float q0 = has0 ? conv[q + i0] : 0.0f;
         float q1 = has1 ? conv[q + i1] : 0.0f;
-        float decay = exp(dory2_softplus(alpha[token * value_heads + head] + dt_bias[head]) * ssm_a[head]);
+        const ushort source_lane = ushort(token % 32u);
+        float decay = R > 1u ? simd_broadcast(decay_lane, source_lane) :
+            exp(dory2_softplus(alpha[token * value_heads + head] + dt_bias[head]) * ssm_a[head]);
         #pragma unroll
         for (uint r = 0; r < R; ++r) {
             s0[r] = has0 ? s0[r] * decay : 0.0f;
             s1[r] = has1 ? s1[r] * decay : 0.0f;
         }
-        // Eight rows x three steps fit in 24 lanes. Load each V once
-        // and compute the three gates in parallel before updating state.
+        // Eight rows x three steps fit in 24 lanes. Load each V once.
         const float value = R > 1u && lane < 3u * R ?
             conv[offset + (lane / R) * vd + first + lane % R] : 0.0f;
-        const float gate = R > 1u && lane < 3u ?
-            dory2_sigmoid(beta[(token * 3 + lane) * value_heads + head]) : 0.0f;
+
         #pragma unroll
         for (uint step = 0; step < 3; ++step) {
             uint k = offset + 3 * vd + step * kd + kh * key_size;
             float k0 = has0 ? conv[k + i0] : 0.0f;
             float k1 = has1 ? conv[k + i1] : 0.0f;
-            float b = R > 1u ? simd_broadcast(gate, ushort(step)) :
+            float b = R > 1u ? simd_broadcast(gate_lanes[step], source_lane) :
                                dory2_sigmoid(beta[(token * 3 + step) * value_heads + head]);
             float dots[R];
             #pragma unroll
@@ -174,10 +187,12 @@ kernel void dory2_gdp_prefill_delta(
                 s1[r] += k1 * delta;
                 if (step == 2) {
                     float out = simd_sum(s0[r] * q0 + s1[r] * q1) * scale;
-                    if (lane == 0) core[token * vd + first + r] = out;
+                    if (lane == r) result = out;
                 }
             }
         }
+        // Write adjacent rows together after the last reduction.
+        if (lane < R) core[token * vd + first + lane] = result;
     }
     #pragma unroll
     for (uint r = 0; r < R; ++r) {

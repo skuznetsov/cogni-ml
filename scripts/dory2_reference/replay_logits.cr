@@ -1,5 +1,5 @@
 # Compare release builds with the same Q4_K_M weights, fixture and device.
-# Stream the full FP32 logits into one digest instead of saving a 114 MiB dump.
+# Stream full FP32 rows into one digest per fixture.
 require "digest/sha256"
 require "../../src/ml/models/dory2/metal/session"
 require "../../src/ml/metal/process_lease"
@@ -9,7 +9,10 @@ private alias DoryMetal = ML::Dory2::Metal
 private def replay(session : DoryMetal::Session, ids : Array(Int32)) : String
   digest = Digest::SHA256.new
   rows = 0
-  {65, 95, 96, 127, 129, 193, 257, 769, 824, 1025, 2048, 3968}.each do |n|
+  # Preserve the short fixture's synthetic tail and its published digest.
+  # The long fixture replays the benchmark prompt through position 4096.
+  lengths = ids.size == 3968 ? [3968] : [65, 95, 96, 127, 129, 193, 257, 769, 824, 1025, 2048, 3968]
+  lengths.each do |n|
     session.reset
     prompt = if n <= ids.size
                ids.first(n)
@@ -17,7 +20,7 @@ private def replay(session : DoryMetal::Session, ids : Array(Int32)) : String
                Array(Int32).new(n) { |i| (5743 * i + 97 + 41 * (i // 29)) % 131072 }
              end
     session.append(prompt)
-    steps = n == 2048 ? 128 : 8
+    steps = n == ids.size ? 128 : 8
     (0..steps).each do |step|
       session.append([ids[step - 1]]) if step > 0
       row = session.logits
@@ -32,9 +35,9 @@ private def replay(session : DoryMetal::Session, ids : Array(Int32)) : String
   digest.hexfinal
 end
 
-abort "Usage: replay_logits MODEL.gguf CODE_2048.ids [EXPECTED_SHA256]" unless ARGV.size.in?(2..3)
+abort "Usage: replay_logits MODEL.gguf CODE.ids [EXPECTED_SHA256]" unless ARGV.size.in?(2..3)
 ids = File.read(ARGV[1]).strip.split(',').map(&.strip.to_i)
-abort "Expected 2048 Dory2 token IDs" unless ids.size == 2048 && ids.all? { |id| id.in?(0...131072) }
+abort "Expected 2048 or 3968 Dory2 token IDs" unless ids.size.in?(2048, 3968) && ids.all? { |id| id.in?(0...131072) }
 
 lease = ML::Metal::ProcessLease.acquire
 begin

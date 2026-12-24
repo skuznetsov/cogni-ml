@@ -1582,6 +1582,95 @@ pass ticks, grouped GDP projections for 27.82% and GDP recurrence for
 7.37%. Split attention used 3.24% of summed decode ticks. These shares
 depend on the model, prompt, MSL compiler, GPU and background load.
 
+### Windowed GDP gates and tiled K/V prefill on M2 Max
+
+The [eight-row GDP kernel](../src/ml/metal/kernels/dory2/gdp_prefill.metal)
+assigns one token to each SIMD lane for the decay and three gates.
+These coefficients depend only on the inputs and are computed in windows
+of 32 tokens before the state updates. Each token reads its coefficients
+by SIMD broadcast. The three updates, reductions and token order stay
+fixed. The first eight lanes write adjacent output rows together.
+A partial window reads only valid tokens. The single-row fallback
+continues to compute coefficients one token at a time.
+
+[Prefill attention](../src/ml/metal/kernels/dory2/attention_prefill.metal)
+keeps K and V in the cache's existing half format in threadgroup memory.
+Staging uses 8 KiB per group, down from 16 KiB. The load transposes K
+and arranges both matrices in contiguous 8×8 tiles. Each tile widens to
+FP32 in registers before the matrix product. Softmax, the causal mask
+and FP32 accumulation order are unchanged.
+
+The isolated probes used 1024 tokens and selected the fastest of three
+measured batches per kernel, rotating order. All winners ran at 1398 MHz.
+
+| Probe | Control | Native | Time saved |
+|:---|---:|---:|---:|
+| GDP recurrence, 400 dispatches including commit and wait | 1059.73 ms | 856.31 ms | 19.20% |
+| Attention, 1024 cached tokens, GPU time per dispatch | 3.750 ms | 3.339 ms | 10.97% |
+| Attention, 3072 cached tokens, GPU time per dispatch | 8.543 ms | 7.554 ms | 11.58% |
+
+The GDP probe compared nonzero state and output bit for bit. Attention
+matched all output bits with 0, 33 and 3072 cached tokens. Separate
+fault injections reused the first window of coefficients, swapped
+adjacent GDP rows or swapped adjacent V tiles. The comparisons rejected
+all three faults.
+
+A separate FFN probe expanded a 3072 × 12288 weight matrix to a 144 MiB
+FP32 tile buffer before timing. Even with expansion excluded, FFN up
+took 8.690 ms at 1397.8 MHz versus 7.981 ms at 1396.7 MHz for packed
+Q4_K. Down took 10.522 ms at 1391.0 MHz versus 8.721 ms at 1397.2 MHz
+for packed Q6_K. Both production paths keep their packed weights.
+
+The [release replay](../scripts/dory2_reference/replay_logits.cr) accepts
+two fixture lengths. The [2048-ID check](#word-unpacking-for-q4_k-and-q6_k-prefill)
+retains its 228 rows, including the synthetic 3968-token case. With the
+[3968-ID code fixture](#word-unpacking-for-q4_k-and-q6_k-prefill), replay
+uses the full prompt and forces its first 128 IDs as a continuation.
+The digest includes the last prompt row and every subsequent row through
+position 4096. Build the replay tool as above, then run
+
+~~~sh
+scripts/run_safe.sh build/dory2_replay_logits 180 16384 "$DORY2_Q4_GGUF" "$FIXTURE_3968_IDS" \
+  52b8f72521a33dac04c896e93a3a112a4a9945af20b2cf8a2984b6b9a65105f2
+~~~
+
+Both Q4_K_M digests matched the previous release across 357 rows
+(46,792,704 FP32 logits). Seven greedy chats matched all 37 generated
+and stop IDs from llama.cpp Flash. BF16 remains the quality reference.
+
+The [matched series](#best-phase-rates-and-active-gpu-clocks) used L=2,
+the same Q4_K_M file, code prompt and 128 forced IDs, with one warmup
+and three measured repetitions per process. The control was `1005a4c4`.
+Each process started after three GPU utilization readings of 0% against
+a 10% ceiling. Utilization reached 100% during both series. Processes
+were separated by 23 seconds at 2048 and 35 seconds at 3968. There
+were no pauses between repetitions.
+
+Each cell gives the best tokens/s, the active GPU MHz for that phase
+and the fraction of runs meeting the 1370 MHz floor and coverage check.
+
+| Prompt | Engine | Prefill at MHz (eligible) | Decode at MHz (eligible) |
+|---:|:---|---:|---:|
+| 2048 | Control | 854.13 at 1383.6 (3/3) | 63.18 at 1397.8 (3/3) |
+| 2048 | Native | 868.48 at 1383.5 (3/3) | 63.50 at 1397.7 (3/3) |
+| 2048 | llama.cpp Flash | 688.07 at 1380.7 (3/3) | 54.02 at 1398.0 (3/3) |
+| 3968 | Native | 847.29 at 1384.7 (3/3) | 62.10 at 1397.8 (3/3) |
+| 3968 | Control | 831.08 at 1383.4 (2/3) | 61.94 at 1397.6 (3/3) |
+| 3968 | llama.cpp Flash | 677.99 at 1382.1 (1/3) | 52.87 at 1398.0 (3/3) |
+
+Native prefill improved 1.68% at 2048 and 1.95% at 3968 over the control,
+saving 40 and 91 ms. The leads over llama.cpp Flash were 26.22% and
+24.97%. Only one llama.cpp prefill qualified at 3968. Decode kernels
+were unchanged, so the small differences against the control may
+reflect run-to-run variation. Reaching 1007 tokens/s requires another
+324 ms (13.8%) off prefill at 2048 and 743 ms (15.9%) at 3968.
+
+The [GPU profile](#whole-graph-gpu-profile) at 2048 + 32 reproduced
+all 33 unsampled rows bit for bit. FFN up and down accounted for 46.00%
+of summed prefill pass ticks, grouped GDP projections for 28.32%,
+GDP recurrence for 6.14% and prefill attention for 1.73%. Recheck these
+shares and rates after a change in GPU, compiler, model or background load.
+
 ## Greedy self-speculation experiment
 
 The separate [decoder](../src/ml/models/dory2/metal/speculative.cr)
