@@ -77,13 +77,24 @@ module ML::Dory2::Metal
       @encoder.dispatch_1d(dst.count * dst.width)
     end
 
-    def norm(x : Rows, weight : String, dst : Rows) : Nil
+    def norm(x : Rows, weight : String, dst : Rows, modulation : Tuple(View, View)? = nil) : Nil
       unless x.count == dst.count && x.width == 3072 && x.stride == 3072 &&
              dst.width == 3072 && dst.stride == 3072 && @weights[weight].size == 3072 * 4
         raise ArgumentError.new("Invalid Dory2 RMSNorm rows")
       end
+      if modulation
+        unless modulation.all? { |v| v.size == 3072 * 4 && v.buffer != dst.storage.buffer }
+          raise ArgumentError.new("Invalid Dory2 RMSNorm modulation")
+        end
+        if !@strict_prefill && @weights.inspector.quantized?
+          kernel("dory2_rms_mod", x.storage, @weights[weight], dst.storage, *modulation)
+          @encoder.dispatch_threadgroups({x.count, 1, 1}, {256, 1, 1})
+          return
+        end
+      end
       kernel("dory2_rms", x.storage, @weights[weight], dst.storage)
       @encoder.dispatch_threadgroups({x.count, 1, 1}, {256, 1, 1})
+      map("dory2_modulate", dst, *modulation) if modulation
     end
 
     def norm(x : View, weight : String, dst : View) : Nil

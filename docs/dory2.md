@@ -924,6 +924,60 @@ both sides at 1, 63, 64, 65, 131 and 256 rows. Removing the square from
 a test build failed at 64 rows. The release [replay](#replay-and-regression)
 matched all 228 vocabulary rows from `25e3199e`.
 
+### Modulated RMSNorm and combined measurements
+
+The [normalization kernel](../src/ml/metal/kernels/dory2/decoder.metal)
+applies the loop's per-channel gamma and beta after multiplying the
+normalized activation by the FP32 weight. Conditioned layers and the
+second loop entry use the same operation. Strict mode and BF16 still run
+two passes. The inverse RMS reduction is shared, including its 256-thread
+order and epsilon. The [test](../spec/dory2_quant_metal_spec.cr) compares
+every output bit on one and 65 rows, checks the output guards and rejects
+a short beta vector. A separate FP64 calculation checks five channels
+on every row, including one with very small activations. Swapping the
+coefficients or multiplying the shared epsilon by ten failed the test.
+
+With both fusions active, the [profiler](#whole-graph-gpu-profile)
+observed 1554 dispatches instead of 1746 at 2048 IDs. That removes 66
+activations and 126 modulations. Each decode step used 804 dispatches
+instead of 867. All 33 sampled vocabulary rows matched the ordinary run.
+FFN projections including the activation still took 45.08% of summed
+prefill pass durations. Grouped GDP input projections took another
+27.89%. Reducing the dispatch count alone has limited impact here.
+
+One warmed, uninstrumented control took 2640.83 ms for 2048 IDs
+and 521.31 ms for 32 decode steps (775.51 and 61.38 tok/s). Background
+GPU utilization was not recorded at launch. This short control cannot
+establish sustained throughput for the 128-step benchmark.
+
+An initial experiment on conditioned layers alternated two L=2 sessions
+at every forced token, discarding the first 16 steps for timing. After
+1024 prompt tokens, the fused kernel won 135/192 pairs and raised the
+aggregate decode rate from 60.34 to 60.87 tok/s. At 3968 it won 79/112
+pairs (54.58 to 55.03 tok/s). Every compared vocabulary row matched.
+Combining the adapter projections with their multiplication and addition
+reduced the 1024-token result to 60.44 tok/s. The adapter remains separate.
+
+The [release replay](#word-unpacking-for-q4_k-and-q6_k-prefill)
+matched the 228-row digest. A separate 3968-ID code prompt with 128
+forced successors also matched the older native build at every output
+through context position 4096 (129 rows, 16,908,288 finite logits).
+At L=1 through L=4, both BF16 and Q4_K_M reproduced their respective
+`25e3199e` outputs bitwise on 48 rows each. This check used prefixes of
+1, 65 and 257 IDs in normal mode and 5 IDs in strict mode, each followed
+by two forced tokens.
+
+The batched llama.cpp Q4_K_M traces agreed on 195/195 greedy IDs and
+170/195 ordered top fives. Across the five traces the worst absolute logit
+difference was 0.40784 or less, the largest relative L2 was 0.01113 or
+less and the smallest reference top-two gap was 0.02495 rounded. Fast
+native versus strict native matched 200/200 ordered top fives, with
+max absolute error below 0.002098 and relative L2 below 0.000131.
+The flash-enabled oracle and native build agreed on all 37 generated
+and stop IDs across seven free-running chats. These checks measure
+the change within Q4_K_M. The [differences from BF16](#numerical-checks)
+remain.
+
 ## Greedy self-speculation experiment
 
 The separate [decoder](../src/ml/models/dory2/metal/speculative.cr)

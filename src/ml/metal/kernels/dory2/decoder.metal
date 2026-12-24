@@ -14,6 +14,16 @@ kernel void dory2_frequencies(device float *out [[buffer(0)]], constant uint &it
     out[i] = (i % 256 < 128) ? precise::cos(angle) : precise::sin(angle);
 }
 
+static inline float dory2_rms_inverse(device const float *x, threadgroup float *sums,
+                                      uint tid, uint lane, uint sg) {
+    float s = 0.0f;
+    for (uint i = tid; i < 3072; i += 256) s += x[i] * x[i];
+    s = simd_sum(s);
+    if (!lane) sums[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return 1.0f / precise::sqrt(simd_sum(lane < 8 ? sums[lane] : 0.0f) / 3072.0f + 1e-5f);
+}
+
 kernel void dory2_rms(device const float *x [[buffer(0)]], device const float *weight [[buffer(1)]],
                       device float *out [[buffer(2)]], uint tid [[thread_index_in_threadgroup]],
                       uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
@@ -21,13 +31,23 @@ kernel void dory2_rms(device const float *x [[buffer(0)]], device const float *w
     x += row * 3072;
     out += row * 3072;
     threadgroup float sums[8];
-    float s = 0.0f;
-    for (uint i = tid; i < 3072; i += 256) s += x[i] * x[i];
-    s = simd_sum(s);
-    if (!lane) sums[sg] = s;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv = 1.0f / precise::sqrt(simd_sum(lane < 8 ? sums[lane] : 0.0f) / 3072.0f + 1e-5f);
+    const float inv = dory2_rms_inverse(x, sums, tid, lane, sg);
     for (uint i = tid; i < 3072; i += 256) out[i] = (x[i] * inv) * weight[i];
+}
+
+kernel void dory2_rms_mod(device const float *x [[buffer(0)]], device const float *weight [[buffer(1)]],
+                          device float *out [[buffer(2)]], device const float *gamma [[buffer(3)]],
+                          device const float *beta [[buffer(4)]], uint tid [[thread_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                          uint row [[threadgroup_position_in_grid]]) {
+    x += row * 3072;
+    out += row * 3072;
+    threadgroup float sums[8];
+    const float inv = dory2_rms_inverse(x, sums, tid, lane, sg);
+    for (uint i = tid; i < 3072; i += 256) {
+        const float normalized = (x[i] * inv) * weight[i];
+        out[i] = normalized * (1.0f + gamma[i]) + beta[i];
+    }
 }
 
 kernel void dory2_add(device float *dst [[buffer(0)]], device const float *x [[buffer(1)]],

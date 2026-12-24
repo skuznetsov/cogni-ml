@@ -182,6 +182,73 @@ require "spec"
       end
     end
 
+    it "matches RMSNorm followed by per-channel modulation on every row" do
+      pending!("Set DORY2_GPU_TESTS=1 and DORY2_Q4_GGUF") unless ENV["DORY2_GPU_TESTS"]? == "1" && ENV["DORY2_Q4_GGUF"]?
+      lease = ML::Metal::ProcessLease.acquire
+      begin
+        weights = ML::Dory2::Metal::Weights.new(ENV["DORY2_Q4_GGUF"])
+        begin
+          name = "blk.14.attn_norm.weight"
+          scale = weights.inspector.gguf.read_tensor_f32(weights.inspector.tensor(name))
+          {1, 65}.each do |n|
+            buffers = [] of ML::MetalBuffer
+            begin
+              size = 2 * QPREFIX + n * 3072
+              x = Array(Float32).new(size) { |i| ((i * 37 + i // 17) % 507 - 253).to_f32 / 257 }
+              # A low-energy row makes a change to epsilon observable.
+              3072.times { |i| x[QPREFIX + i] *= 0.001_f32 } if n > 1
+              buffers << ML::MetalBuffer.from_array(x)
+              input = qrows(buffers[0], n, 3072, 3072)
+              2.times { buffers << ML::MetalBuffer.from_array(Array(Float32).new(size, QGUARD)) }
+              actual, expected = {1, 2}.map { |i| qrows(buffers[i], n, 3072, 3072) }
+              coeff = {31, 53}.map { |k| Array(Float32).new(QPREFIX + 3072) { |i| ((i * k) % 211 - 105).to_f32 / 97 } }
+              gamma, beta = coeff.map do |values|
+                buffers << ML::MetalBuffer.from_array(values)
+                qrows(buffers.last, 1, 3072, 3072).storage
+              end
+              cmd = ML::Metal::CommandBuffer.new
+              enc = ML::Metal::ComputeEncoder.new(cmd)
+              begin
+                op = ML::Dory2::Metal::Ops.new(enc, weights)
+                expect_raises(ArgumentError) { op.norm(input, name, actual, {gamma, beta.slice(0, 3071)}) }
+                op.norm(input, name, actual, {gamma, beta})
+                op.norm(input, name, expected)
+                op.map("dory2_modulate", expected, gamma, beta)
+              ensure
+                enc.end_encoding
+              end
+              cmd.commit_and_wait
+              reference = buffers[2].read(size)
+              buffers[1].read(size).each_with_index do |value, i|
+                if i < QPREFIX || i >= size - QPREFIX
+                  value.should eq(QGUARD)
+                elsif !value.finite? || value == QGUARD || value.unsafe_as(UInt32) != reference[i].unsafe_as(UInt32)
+                  raise "Modulated RMSNorm mismatch n=#{n} offset=#{i}"
+                end
+              end
+              # The Metal paths share their reduction. Check it independently.
+              n.times do |row|
+                start = QPREFIX + row * 3072
+                sum = 3072.times.sum { |j| x[start + j].to_f64 ** 2 }
+                inv = 1.0 / Math.sqrt(sum / 3072 + 1e-5)
+                {0, 1, 1023, 2048, 3071}.each do |j|
+                  norm = x[start + j] * inv * scale[j]
+                  ref = norm * (1.0 + coeff[0][QPREFIX + j]) + coeff[1][QPREFIX + j]
+                  qcompare(reference[start + j], ref, "RMSNorm #{row}/#{j}")
+                end
+              end
+            ensure
+              buffers.each(&.release)
+            end
+          end
+        ensure
+          weights.close
+        end
+      ensure
+        lease.close
+      end
+    end
+
     it "matches all six GDP projections across separate dispatches and tile widths" do
       pending!("Set DORY2_GPU_TESTS=1 and DORY2_Q4_GGUF") unless ENV["DORY2_GPU_TESTS"]? == "1" && ENV["DORY2_Q4_GGUF"]?
       lease = ML::Metal::ProcessLease.acquire

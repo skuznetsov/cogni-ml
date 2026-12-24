@@ -197,10 +197,9 @@ module ML::Dory2::Metal
     private def layer_step(op : Ops, layer : Layer, pos : Int32, n : Int32, trace : Bool) : Nil
       prefix = "blk.#{layer.physical}."
       hidden, x, delta = rows(:hidden, n), rows(:norm, n), rows(:delta, n)
-      op.norm(hidden, prefix + "attn_norm.weight", x)
       mod = @mods[layer.logical]?
+      op.norm(hidden, prefix + "attn_norm.weight", x, mod.try { |m| {m.gamma, m.beta} })
       if mod
-        op.map("dory2_modulate", x, mod.gamma, mod.beta)
         down = rows(:adapter, n)
         op.project(prefix + "loop_adapter_down.weight", x, down)
         op.map("dory2_mul", down, mod.adapter)
@@ -250,8 +249,7 @@ module ML::Dory2::Metal
           op.map("dory2_add", input, h)
           if i > 0
             entry = @entries[i]
-            op.norm(input, "loop_entry_norm.weight", hidden)
-            op.map("dory2_modulate", hidden, entry.gamma, entry.beta)
+            op.norm(input, "loop_entry_norm.weight", hidden, {entry.gamma, entry.beta})
             op.map("dory2_mix", hidden, h, entry.mix)
           else
             op.map("dory2_copy", hidden, input)
