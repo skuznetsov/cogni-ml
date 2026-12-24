@@ -24,7 +24,7 @@ module ML::Dory2::Metal
       super
     end
 
-    def append(ids : Array(Int32), chunk : Int32 = MAX_CHUNK, *, trace : Bool = false) : Int32
+    def append(ids : Array(Int32), chunk : Int32 = @default_chunk, *, trace : Bool = false) : Int32
       @prediction_count = 0
       super
     end

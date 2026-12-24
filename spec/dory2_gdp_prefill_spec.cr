@@ -183,7 +183,7 @@ require "../src/ml/metal/process_lease"
         end
         # The eight-row kernel must not cross value heads. Both fallback
         # shapes have a total value dimension divisible by eight.
-        prefill_differential(PrefillConfig.new(64, 2, 8, 6), [2, 31, 64, 129, 256])
+        prefill_differential(PrefillConfig.new(64, 2, 8, 6), [2, 31, 64, 129, 256, 1024])
         prefill_differential(PrefillConfig.new(63, 2, 8, 6), [3, 17])
         prefill_differential(PrefillConfig.new(64, 2, 12, 6), [5, 9])
         prefill_differential(PrefillConfig.new, [2, 3, 65])
@@ -202,7 +202,7 @@ require "../src/ml/metal/process_lease"
         c = PrefillConfig.new(33, 2, 3, 6)
         gpu = PrefillBlock.new(c, fused: true)
         block = gpu
-        [0, 1, 257].each { |count| expect_raises(ArgumentError) { gpu.prefill_workspace_bytes(count) } }
+        [0, 1, PrefillBlock::MAX_PREFILL + 1].each { |count| expect_raises(ArgumentError) { gpu.prefill_workspace_bytes(count) } }
         gpu.prefill_workspace_bytes(2).should eq(2 * gpu.workspace_bytes)
         gpu.prefill_workspace_bytes(64).should eq(64 * gpu.workspace_bytes)
         size = Math.max(c.mixed_dim.to_i64 * c.conv_width * 4, gpu.prefill_workspace_bytes(2))
@@ -216,7 +216,7 @@ require "../src/ml/metal/process_lease"
         encoder = ML::Metal::ComputeEncoder.new(command)
         begin
           # Count and dimension checks run before any pipeline or state mutation.
-          [0, 1, 257].each do |count|
+          [0, 1, PrefillBlock::MAX_PREFILL + 1].each do |count|
             expect_raises(ArgumentError) do
               gpu.encode_prefill(encoder, view, view, view, view, view, view, view, view, view, view, count)
             end

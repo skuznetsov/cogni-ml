@@ -17,7 +17,7 @@ end
 private def serial_run(session : Session, prompt : Array(Int32), limit : Int32)
   start = Time.instant
   session.reset
-  token = session.append(prompt, Session::MAX_CHUNK)
+  token = session.append(prompt, Session::REFERENCE_CHUNK)
   prefilled = Time.instant
   tokens = [] of Int32
   limit.times do
@@ -31,7 +31,7 @@ end
 
 private def speculative_run(decoder : Decoder, prompt : Array(Int32), limit : Int32)
   start = Time.instant
-  decoder.prime(prompt, Session::MAX_CHUNK)
+  decoder.prime(prompt, Session::REFERENCE_CHUNK)
   prefilled = Time.instant
   tokens = [] of Int32
   proposed = accepted = rounds = 0

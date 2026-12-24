@@ -3,7 +3,8 @@ require "./gdp"
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   module ML::Dory2::Metal
     class GDPBlock
-      MAX_PREFILL = 256
+      # Embedding uses one inline Int32 ID per row (4096 bytes at the limit).
+      MAX_PREFILL = 1024
       private PREFILL_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_prefill.metal") }}
 
       # Scratch contains all token-major convolution rows followed by all

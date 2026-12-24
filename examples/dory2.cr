@@ -54,7 +54,7 @@ end
 begin
   started = Time.instant
   model = ""
-  loops, context, chunk, limit = 2, 4096, Session::MAX_CHUNK, 32
+  loops, context, requested_chunk, limit = 2, 4096, nil, 32
   warmup, repeat = 1, 3
   bench = chat = show_ids = strict_prefill = false
   thinking = true
@@ -70,7 +70,7 @@ begin
     p.on("--loops L", "Loop count 1..4 (default 2)") { |v| loops = v.to_i }
     p.on("--ctx N", "KV capacity 1..4096 (default 4096)") { |v| context = v.to_i }
     p.on("--strict-prefill", "Keep single-token FP32 reductions and serial attention") { strict_prefill = true }
-    p.on("--chunk N", "Prefill tokens per command 1..#{Session::MAX_CHUNK} (default #{Session::MAX_CHUNK})") { |v| chunk = v.to_i }
+    p.on("--chunk N", "Prefill limit 1..#{Session::MAX_CHUNK}, rounded down to whole 256-token blocks above 256 (Q4_K_M #{Session::MAX_CHUNK}, BF16/strict #{Session::REFERENCE_CHUNK})") { |v| requested_chunk = v.to_i }
     p.on("--tokens N", "Maximum generated tokens including EOS (default 32)") { |v| limit = v.to_i }
     p.on("--greedy", "Greedy decoding (the only supported mode)") { }
     p.on("--print-ids", "Print prompt and completion IDs to stderr") { show_ids = true }
@@ -93,6 +93,7 @@ begin
     begin
       session = Session.new(weights, loops, context, strict_prefill: strict_prefill)
       begin
+        chunk = requested_chunk.nil? ? session.default_chunk : requested_chunk.not_nil!
         format = weights.inspector.quantized? ? "Q4_K_M" : "BF16"
         STDERR.puts "weights=#{format} loops=#{loops} context=#{context} chunk=#{chunk} strict_prefill=#{strict_prefill} kv=per_loop/f16 load_ms=#{(Time.instant - started).total_milliseconds} " \
                     "metal_allocated_bytes=#{ML::Metal::Device.instance.current_allocated_size}"

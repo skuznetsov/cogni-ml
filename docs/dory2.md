@@ -89,9 +89,14 @@ the next command. Trace copies are opt-in, valid only for the last traced
 single-token step. The CLI skips the vocabulary projection on intermediate
 prompt tokens. The context setting is an allocation limit.
 
-The default and maximum command size is 256 tokens. Use `--chunk N` to
-choose a smaller bound. Embedding, row-wise arithmetic and
-RMSNorm each use a single dispatch per operation. Each attention layer appends
+The optimized Q4_K_M path combines up to four full 256-token blocks per
+command. A partial block stays separate so it keeps the same attention
+and projection reductions. BF16 and strict mode default to 256 tokens.
+Use `--chunk N` to set a limit from 1 to 1024. Above 256 the effective
+limit rounds down to a multiple of 256, preserving the final partial block
+even for a limit such as 257. Use `--chunk 256` for the earlier schedule.
+Embedding, row-wise arithmetic and RMSNorm each use a single dispatch per
+operation. Each attention layer appends
 the chunk to KV together and limits each query to its own position. GDP reads
 the previous convolution history before replacing it. One SIMD group holds
 eight FP32 state rows of a value head through all three updates of every
@@ -630,6 +635,95 @@ exceeds the 0.0005 error budget used for comparison with serial execution.
 The greedy token stayed the same. That variant was excluded. Two banks
 of threadgroup memory also lost to the single-bank tile at 1024 tokens
 on M2 Max. Repeat the numerical and timing probes after any tile change.
+
+### Larger prompt commands on Q4_K_M
+
+The [session](../src/ml/models/dory2/metal/session.cr) keeps the input
+limit at 4096 tokens including the continuation. A command can now bind
+up to 1024 Int32 IDs (4096 inline bytes). A 2048-ID prompt takes two
+commands instead of eight. The one-token path still uses GEMV. Larger
+commands leave KV indexing, per-loop state and the final vocabulary
+projection unchanged. The [session test](../spec/dory2_session_spec.cr)
+checks the tail, next token, scratch reuse on reset and release on close.
+
+Scratch starts at eight rows and grows to the next power of two when
+needed. A new set is allocated before retiring the previous set, between
+completed commands. Shared logits stay in place for speculative checkpoints.
+Including logits, the scratch sizes are 2.52 MiB at startup, 65.125 MiB at
+256 rows and 259 MiB at 1024. Reset retains the largest allocation until
+the session closes. A release probe reset one L=2 session between code
+prefixes of 256, 512, 1024 and 2048 tokens. Including the mapped weights,
+`ML::MetalBuffer.stats` reported 2.68 GiB live at startup, 2.93 GiB live
+at 2048 and a 3.05 GiB peak during the 512 to 1024 resize. Closing the
+session and weights returned both tracked live counts to zero. Process
+footprint and driver allocations are outside these counters.
+
+Two release builds of a local logit replay harness used the same Q4_K_M
+file, L=2 and context 4096. One used the sources at `740efe00`, the other
+included the GDP, K-quant staging and command changes. Both called
+`Session#append` with its default chunk limit. The following checks matched
+all 22,806,528 finite FP32 values bitwise in 174 full vocabulary rows.
+
+- Use prefixes of 257, 769, 824, 1025 and 2048 IDs of the code fixture.
+  Also use 3968 synthetic IDs, with zero-based ID `i` set to
+  `(5743 * i + 97 + 41 * (i // 29)) % 131072`.
+- Reset before each prompt. Compare the logits immediately after prefill
+  and after each of the first eight code IDs appended individually. For
+  the 2048-ID prompt use 128 forced successors instead of eight.
+
+The real-weight suite passed 35 Metal and reference examples and 21
+CPU-only examples. Both serial and batched oracle traces matched all
+195 greedy IDs. Ordered top-five matches were 195/195 and 170/195,
+respectively. All 200 optimized prefill rows including follow-ups matched
+the ordered top five of the strict native path, with maximum absolute
+error 0.002098 or less and worst relative L2 below 0.000131.
+
+All seven free-running Q4_K_M chats matched the flash-enabled oracle
+and the earlier native build, including all 37 generated and stop IDs.
+The [BF16 comparison](#numerical-checks) still applies.
+
+The [128-step comparison](#matched-performance) ran twice on M2 Max.
+Series A used ascending prompt lengths. Series B reversed the lengths
+after extending the tail guard to nonmultiple manual limits such as
+`--chunk 257`. Both series used the same default schedule. Both ran
+native first at 28 and 2048, and the reference first at 256.
+
+| Run | Prompt | Native prefill min / median ms | Reference min / median ms | Native / reference prefill tok/s | Native / reference decode tok/s |
+|:---|---:|---:|---:|---:|---:|
+| A | 28 | 85.06 / 85.70 | 115.18 / 149.03 | 326.74 / 187.88 | 57.82 / 40.12 |
+| A | 256 | 438.70 / 626.19 | 529.85 / 648.23 | 408.82 / 394.92 | 50.04 / 42.63 |
+| A | 2048 | 3887.70 / 3893.47 | 3972.09 / 4027.57 | 526.01 / 508.50 | 53.05 / 49.31 |
+| B | 2048 | 2990.67 / 3007.87 | 2984.87 / 2985.47 | 680.88 / 685.99 | 57.82 / 53.38 |
+| B | 256 | 380.34 / 380.99 | 407.12 / 407.66 | 671.94 / 627.97 | 62.18 / 53.37 |
+| B | 28 | 83.62 / 83.84 | 111.96 / 113.31 | 333.97 / 247.11 | 60.42 / 53.72 |
+
+At 2048 tokens, native prefill led by 3.4% in A and trailed by 0.7%
+in B. Both engines slowed in A, with substantial spread at 256 tokens.
+CPU idle at the endpoints was 88.67% / 86.10% in A and 86.82% / 87.29%
+in B. Free memory was 91% throughout those samples. GPU clocks and
+temperature were unavailable. The cause of the variation remains open.
+Native decode led in both series. Neither established 1007/59 on the
+long prompt. Repeat after any change to command sizes, kernels, weights,
+loop count, compiler or device.
+
+A separate run compared release builds before and after all three changes
+(`78fa1481`, `248ad4ab` and larger commands). Use the same 2048 prompt IDs
+with the benchmark's default eight forced successors, one warmup and
+three timed samples per process. Run the processes in the order shown.
+
+| Build | Prefill min / median ms | Median tok/s |
+|---|---:|---:|
+| `740efe00` | 3784.30 / 3879.31 | 527.93 |
+| Updated | 3466.64 / 3472.59 | 589.76 |
+| Flash-enabled reference | 3289.44 / 3774.41 | 542.60 |
+| Updated | 3103.49 / 3395.70 | 603.12 |
+| `740efe00` | 3476.11 / 3724.98 | 549.80 |
+
+Native throughput increased 11.7% in the first pair and 9.7% in the
+reverse pair. CPU idle fell from 88.23% to 79.53% and free memory
+remained at 91% at the endpoints. The reference varied considerably
+within its three samples. This run supports a native improvement while
+leaving the ranking against llama.cpp on long inputs unresolved.
 
 ## Greedy self-speculation experiment
 

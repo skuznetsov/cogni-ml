@@ -31,7 +31,8 @@ require "spec"
 
   describe DoryRows do
     it "bounds each strided column range even when later rows fit the buffer" do
-      buf = ML::MetalBuffer.new(257_i64 * 4)
+      too_many = DoryRows::MAX_COUNT + 1
+      buf = ML::MetalBuffer.new(too_many.to_i64 * 4)
       begin
         full = ML::Dory2::View.new(buf)
         view = full.slice(0, 64)
@@ -46,7 +47,7 @@ require "spec"
         expect_raises(ArgumentError) { DoryRows.new(view, 4, 8, 16) }
         expect_raises(ArgumentError) { DoryRows.new(view, 4, 16, 17) }
         expect_raises(ArgumentError) { DoryRows.new(view, 4, 17, 16) }
-        expect_raises(ArgumentError) { DoryRows.new(full, 257, 1, 1) }
+        expect_raises(ArgumentError) { DoryRows.new(full, too_many, 1, 1) }
       ensure
         buf.release
       end
@@ -97,6 +98,52 @@ require "spec"
       end
     end
 
+    it "coalesces long Q4_K_M commands without changing the tail or subsequent decode" do
+      path = ENV["DORY2_Q4_GGUF"]?
+      pending!("Set DORY2_GPU_TESTS=1 and DORY2_Q4_GGUF") unless path && ENV["DORY2_GPU_TESTS"]? == "1"
+      lease = ML::Metal::ProcessLease.acquire
+      begin
+        weights = ML::Dory2::Metal::Weights.new(path.not_nil!)
+        begin
+          baseline = ML::MetalBuffer.stats[:live_bytes]
+          session = DorySession.new(weights, 2, 770)
+          begin
+            ids = Array(Int32).new(769) { |i| (i * 193 + 7) % 131072 }
+            session.append(ids, 256)
+            before = dory_bytes(session)
+            session.append([42])
+            after = dory_bytes(session)
+            small = ML::MetalBuffer.stats[:live_bytes]
+            # A non-multiple limit must keep the final one-token reduction.
+            session.reset
+            session.append(ids, 257)
+            (dory_bytes(session) == before).should be_true
+            session.append([42])
+            (dory_bytes(session) == after).should be_true
+            ML::MetalBuffer.stats[:live_bytes].should eq(small)
+            session.reset
+            session.append(ids)
+            session.position.should eq(ids.size)
+            (dory_bytes(session) == before).should be_true
+            session.append([42])
+            (dory_bytes(session) == after).should be_true
+            large = ML::MetalBuffer.stats[:live_bytes]
+            large.should be > small
+            session.reset
+            session.append(ids.first(32))
+            ML::MetalBuffer.stats[:live_bytes].should eq(large)
+          ensure
+            session.close
+          end
+          ML::MetalBuffer.stats[:live_bytes].should eq(baseline)
+        ensure
+          weights.close
+        end
+      ensure
+        lease.close
+      end
+    end
+
     it "isolates interleaved requests and replays every logit bit after reset and uneven chunks" do
       pending!("Set DORY2_GPU_TESTS=1 and DORY2_GGUF") unless ENV["DORY2_GPU_TESTS"]? == "1"
       lease = ML::Metal::ProcessLease.acquire
@@ -113,7 +160,7 @@ require "spec"
             expect_raises(IO::Error) { first.logits }
             expect_raises(ArgumentError) { first.append([1, -1]) }
             expect_raises(ArgumentError) { first.append([131072]) }
-            expect_raises(ArgumentError) { first.append(a, 257) }
+            expect_raises(ArgumentError) { first.append(a, DorySession::MAX_CHUNK + 1) }
             expect_raises(ArgumentError) { first.append(a, trace: true) }
             first.position.should eq(0)
             first.append(a, 5).should eq(1258)

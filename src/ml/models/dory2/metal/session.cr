@@ -5,11 +5,13 @@ require "../../qwen4/metal/strict_argmax"
 module ML::Dory2::Metal
   # One request per session. Shared weights must outlive the session.
   class Session
-    MAX_CHUNK = Rows::MAX_COUNT
+    MAX_CHUNK       = Rows::MAX_COUNT
+    REFERENCE_CHUNK = 256
     private alias Argmax = ML::GGUF::Qwen4::Metal::StrictArgmax
     private alias ArgmaxView = ML::GGUF::Qwen4::Metal::ExpertProjection::View
     private record Modulation, gamma : View, beta : View, gate : View, adapter : View
     private record Entry, gamma : View, beta : View, mix : View, exit_gate : View
+    getter default_chunk : Int32
     getter position = 0
     getter layout : Layout
     getter context : Int32
@@ -23,28 +25,22 @@ module ML::Dory2::Metal
     @mods = {} of Int32 => Modulation
     @entries = [] of Entry
     @scratch = {} of Symbol => View
+    @scratch_rows = 0
     @trace = {} of String => View
     @argmax : Argmax? = nil
 
     def initialize(@weights : Weights, loops : Int32 = 2, @context : Int32 = 4096, *, @strict_prefill : Bool = false)
       @layout = @weights.inspector.config.layout(loops, CacheMode::PerLoop)
       raise ArgumentError.new("Dory2 context must be in 1..4096") unless @context.in?(1..4096)
+      @default_chunk = !@strict_prefill && @weights.inspector.quantized? ? MAX_CHUNK : REFERENCE_CHUNK
       @weights.acquire_session
       begin
         @argmax = Argmax.new(131072)
         @layout.kv_slots.times { @kv << allocate(1024 * @context) }
         @layout.state_slots.times { @gdp << GDPBlock.new(fused: true) }
-        # Serial dispatches reuse scratch after each value's last read.
-        {:hidden, :input_h, :state, :loop_input, :norm, :delta, :projected, :z, :update}.each do |key|
-          @scratch[key] = allocate(3072 * MAX_CHUNK)
-        end
-        @scratch[:adapter] = allocate(256 * MAX_CHUNK)
-        @scratch[:ffn] = allocate(12288 * MAX_CHUNK)
-        @scratch[:mixed] = allocate(11264 * MAX_CHUNK)
-        @scratch[:alpha] = allocate(96 * MAX_CHUNK)
-        @scratch[:beta] = allocate(288 * MAX_CHUNK)
-        @scratch[:workspace] = allocate((@gdp.first.prefill_workspace_bytes(MAX_CHUNK) // 4).to_i32)
-        @scratch[:logits] = allocate(131072, shared: true)
+        # Eight rows also cover split attention and speculative verification.
+        reserve_rows(8)
+        @scratch[:logits] = View.new(ML::MetalBuffer.new(131072_i64 * 4))
         command { |op| prepare(op) }
       rescue ex
         close
@@ -57,6 +53,8 @@ module ML::Dory2::Metal
       @closed = true
       @argmax.try &.close
       @gdp.each(&.close)
+      @scratch.each_value { |view| view.buffer.release }
+      @scratch.clear
       @buffers.each(&.release)
       @buffers.clear
       @weights.release_session
@@ -77,6 +75,31 @@ module ML::Dory2::Metal
       buffer = ML::MetalBuffer.new(count.to_i64 * 4, shared ? ML::StorageMode::Shared : ML::StorageMode::Private)
       @buffers << buffer
       View.new(buffer)
+    end
+
+    # Grow between completed commands. A failed allocation leaves the prior
+    # scratch intact. The shared logits buffer stays stable across checkpoints.
+    private def reserve_rows(count : Int32) : Nil
+      return if count <= @scratch_rows
+      capacity = count.next_power_of_two
+      widths = {hidden: 3072, input_h: 3072, state: 3072, loop_input: 3072,
+                norm: 3072, delta: 3072, projected: 3072, z: 3072, update: 3072,
+                adapter: 256, ffn: 12288, mixed: 11264, alpha: 96, beta: 288,
+                workspace: @gdp.first.config.workspace_elements}
+      fresh = {} of Symbol => View
+      begin
+        widths.each do |key, width|
+          fresh[key] = View.new(ML::MetalBuffer.new(width.to_i64 * capacity * 4, ML::StorageMode::Private))
+        end
+      rescue ex
+        fresh.each_value { |view| view.buffer.release }
+        raise ex
+      end
+      fresh.each do |key, view|
+        @scratch[key]?.try &.buffer.release
+        @scratch[key] = view
+      end
+      @scratch_rows = capacity
     end
 
     private def command(& : Ops ->) : Nil
@@ -138,7 +161,7 @@ module ML::Dory2::Metal
 
     private def rows(key : Symbol, count : Int32) : Rows
       storage = @scratch[key]
-      width = (storage.size // (4 * MAX_CHUNK)).to_i32
+      width = (storage.size // (4 * @scratch_rows)).to_i32
       Rows.new(storage.slice(0, width * count), count, width, width)
     end
 
@@ -256,7 +279,7 @@ module ML::Dory2::Metal
 
     # Append a known continuation. Only the final row needs the vocabulary head.
     # The bounded command size keeps long prompts from building an unbounded graph.
-    def append(ids : Array(Int32), chunk : Int32 = MAX_CHUNK, *, trace : Bool = false) : Int32
+    def append(ids : Array(Int32), chunk : Int32 = @default_chunk, *, trace : Bool = false) : Int32
       ensure_live!
       raise ArgumentError.new("Empty Dory2 input") if ids.empty?
       raise ArgumentError.new("Dory2 context exceeded") if ids.size > @context - @position
@@ -265,11 +288,19 @@ module ML::Dory2::Metal
       raise ArgumentError.new("Trace one token at a time") if trace && ids.size != 1
       begin
         finish = @position + ids.size
-        ids.each_slice(chunk) do |slice|
+        offset = 0
+        while offset < ids.size
+          count = Math.min(chunk, ids.size - offset)
+          # Merge full 256-row blocks only. A short final block can select
+          # another attention or GEMV reduction and must keep its own command.
+          count -= count % REFERENCE_CHUNK if count > REFERENCE_CHUNK
+          reserve_rows(count)
+          slice = ids[offset, count]
           command do |op|
             forward(op, slice, @position, @position + slice.size == finish, trace)
           end
-          @position += slice.size
+          @position += count
+          offset += count
         end
         @trace_valid = trace
         @argmax.not_nil!.read
