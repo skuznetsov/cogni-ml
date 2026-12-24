@@ -511,6 +511,57 @@ improved on 64×32 in the initial probe (435 vs 449 ms). In a separate
 for the custom packed implementation. Recheck on a new GPU, OS, compiler,
 workload, model export or kernel revision.
 
+## Greedy self-speculation experiment
+
+The separate [decoder](../src/ml/models/dory2/metal/speculative.cr)
+uses one set of weights and two fixed loop budgets. L=1 drafts up to four
+IDs by default. L=4 verifies all candidate rows in one causal chunk with
+a strict vocabulary reduction per row. L=2 is also available as a target.
+The draft and target keep separate modulation vectors, KV, GDP matrices
+and convolution history. Reusing the L=1 state as an intermediate L=4
+state would change the conditioning.
+
+Both sessions save GDP state, history and last logits in private Metal
+buffers. On the first mismatch they restore these buffers, rewind KV by
+position, then run only the accepted prefix and the target correction.
+A known first mismatch, singleton or target stop can skip the checkpoints.
+A failed round requires a new prime. This mode is greedy only and stays
+out of the default CLI.
+
+The [rollback test](../spec/dory2_speculative_spec.cr) checks rejection
+at each index 0–3, full acceptance, every teacher-forced logit including
+rejected suffixes, and the following decode. It also checks natural
+windows 1, 2 and 4. Run it with each checkpoint.
+
+~~~sh
+scripts/build_dory2.sh
+for model in "$DORY2_GGUF" "$DORY2_Q4_GGUF"; do
+  DORY2_GGUF="$model" DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 150 16384 \
+    spec spec/dory2_speculative_spec.cr --link-flags "$LINK"
+done
+ids=10,25708,1010,11,1010,10,3263,1010,88427,2342,1593,3403,10693,1058,35858,119685,1152,1138,30549,11449,11,1010,10,1503,19464,1010,12,13
+scripts/run_safe.sh build/dory2_speculative 240 16384 --model "$DORY2_Q4_GGUF" \
+  --loops 4 --draft-loops 1 --ids "$ids" --tokens 32 --window 4 --warmup 1 --repeat 3
+~~~
+
+On M2 Max with the local Q4_K_M file and the experimental decoder based
+on `b8ace0fb`, all generated IDs and the final FP32 logit bits matched
+strict serial execution. The code prompt uses the first 32 fixture IDs.
+Both modes feed each emitted token back, including a stop ID. Median decode
+time excludes prompt ingestion, which is also slower with two sessions.
+
+| Target | Prompt | Emitted | Accepted / proposed | Serial ms | Speculative ms |
+|---|---|---:|---:|---:|---:|
+| L=4 | Unicode | 9 | 9/9 | 288.53 | 325.57 |
+| L=4 | Code | 32 | 26/38 | 962.84 | 1566.94 |
+| L=2 | Unicode | 9 | 9/9 | 170.50 | 226.57 |
+| L=2 | Code | 32 | 26/37 | 549.10 | 1170.23 |
+
+Even complete acceptance on this short prompt failed to amortize draft
+and verification work. A future verifier needs a cheaper block evaluation
+while retaining serial greedy agreement. Repeat the rejection and throughput
+checks after any change to state ownership, precision or window policy.
+
 ## Initial measurements on M2 Max (`0c14198f`)
 
 These results cover the BF16 checkpoint above on Apple M2 Max with 64 GiB
