@@ -200,7 +200,8 @@ module ML::Dory2::Metal
         op.project(prefix + "attn_k.weight", x, k)
         op.project(prefix + "attn_v.weight", x, v)
         projected = rows(:projected, n)
-        op.attention(q, k, v, @kv[layer.kv_slot.not_nil!], pos, projected)
+        # FFN scratch is unused by attention and may be reused after the merge.
+        op.attention(q, k, v, @kv[layer.kv_slot.not_nil!], pos, projected, @scratch[:ffn])
         op.project(prefix + "attn_output.weight", rows(:projected, n), delta)
       end
       if mod

@@ -69,7 +69,7 @@ begin
     p.on("--ids LIST", "Exact comma-separated input IDs") { |v| ids = parse_ids(v) }
     p.on("--loops L", "Loop count 1..4 (default 2)") { |v| loops = v.to_i }
     p.on("--ctx N", "KV capacity 1..4096 (default 4096)") { |v| context = v.to_i }
-    p.on("--strict-prefill", "Preserve the single-token FP32 reduction order") { strict_prefill = true }
+    p.on("--strict-prefill", "Keep single-token FP32 reductions and serial attention") { strict_prefill = true }
     p.on("--chunk N", "Prefill tokens per command 1..#{Session::MAX_CHUNK} (default #{Session::MAX_CHUNK})") { |v| chunk = v.to_i }
     p.on("--tokens N", "Maximum generated tokens including EOS (default 32)") { |v| limit = v.to_i }
     p.on("--greedy", "Greedy decoding (the only supported mode)") { }

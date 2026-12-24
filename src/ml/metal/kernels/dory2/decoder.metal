@@ -104,3 +104,58 @@ kernel void dory2_attention(device const float4 *q [[buffer(0)]],
     }
     out[row * (3072 / 4) + h * 32 + lane] = acc / denom;
 }
+
+// Single-token decode. Each SIMD group handles one contiguous part of the
+// causal prefix. The 32 float4 numerators and one float4 of statistics form
+// one FP32 partial. Sixteen parts per head are merged with a shared maximum.
+constant uint dory2_attention_parts = 16u;
+constant uint dory2_attention_part_stride = 33u;
+
+kernel void dory2_attention_split(device const float4 *q [[buffer(0)]],
+                                  device const half4 *cache [[buffer(1)]],
+                                  device float4 *partials [[buffer(2)]],
+                                  constant uint &pos [[buffer(3)]],
+                                  uint2 group [[threadgroup_position_in_grid]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    const uint h = group.x, part = group.y;
+    const uint count = pos + 1u;
+    const uint begin = count * part / dory2_attention_parts;
+    const uint end = count * (part + 1u) / dory2_attention_parts;
+    const float4 query = q[h * 32u + lane];
+    float4 acc = 0.0f;
+    float peak = -INFINITY;
+    float denom = 0.0f;
+    for (uint t = begin; t < end; ++t) {
+        const uint base = t * 512u + (h / 3u) * 32u + lane;
+        const float score = simd_sum(dot(query, float4(cache[base]))) * 0.08838834764831845f;
+        const float next = max(peak, score);
+        const float keep = precise::exp(peak - next);
+        const float add = precise::exp(score - next);
+        acc = acc * keep + float4(cache[base + 256u]) * add;
+        denom = denom * keep + add;
+        peak = next;
+    }
+    const uint offset = (h * dory2_attention_parts + part) * dory2_attention_part_stride;
+    partials[offset + lane] = acc;
+    if (lane == 0u) partials[offset + 32u] = float4(peak, denom, 0.0f, 0.0f);
+}
+
+kernel void dory2_attention_merge(device const float4 *partials [[buffer(0)]],
+                                  device float4 *out [[buffer(1)]],
+                                  uint h [[threadgroup_position_in_grid]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float weights[16];
+    const uint base = h * dory2_attention_parts * dory2_attention_part_stride;
+    const bool valid = lane < dory2_attention_parts;
+    const float4 stats = valid ? partials[base + lane * dory2_attention_part_stride + 32u] : float4(-INFINITY, 0.0f, 0.0f, 0.0f);
+    const float peak = simd_max(stats.x);
+    const float weight = valid ? precise::exp(stats.x - peak) : 0.0f;
+    const float denom = simd_sum(weight * stats.y);
+    if (valid) weights[lane] = weight / denom;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    float4 acc = 0.0f;
+    for (uint part = 0u; part < dory2_attention_parts; ++part) {
+        acc += partials[base + part * dory2_attention_part_stride + lane] * weights[part];
+    }
+    out[h * 32u + lane] = acc;
+}

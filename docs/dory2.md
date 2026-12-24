@@ -114,7 +114,8 @@ the [dispatcher](../src/ml/models/dory2/metal/ops.cr). Narrow projections
 can still use the original eight-row reduction. A single token always uses
 GEMV. For bitwise comparisons, pass `--strict-prefill` or construct the
 session with `strict_prefill: true` to keep the single-token reduction
-order. The default GEMM changes FP32 summation order.
+order and serial attention during both prefill and decode. The default
+GEMM changes FP32 summation order.
 
 ## Prefill acceptance criteria
 
@@ -237,6 +238,25 @@ steps (25.45 vs 27.98 tok/s). The GEMM change targets prompt processing.
 With a 256-row limit the session reserves 65.125 MiB of scratch including
 logits. Metal reported 8,489,762,816 allocated bytes at L=2 and context
 4096, about 61.4 MiB more than the initial version below.
+
+## Parallel attention for single-token decode
+
+Starting with 128 tokens already cached, a one-row append divides the
+causal prefix into 16 disjoint contiguous ranges per query head. A second
+kernel merges their FP32 softmax numerators and denominators relative to
+the global maximum. It reuses 202,752 bytes of unused FFN scratch. The
+serial attention kernel remains available with `--strict-prefill`.
+
+On the same M2 Max and BF16 setup, a paired run against `f0d70eaa` used
+one warmup and three timed samples of eight decode steps. Throughput in
+tokens/s went from 24.47 to 25.71 after 128 prompt tokens, 22.64 to 25.31
+after 512, 21.08 to 25.07 after 824 and 16.57 to 25.02 after 2048. The
+28 GPU/reference examples passed, including nonzero buffer offsets,
+guard values, equal maxima across partitions, uneven prefix lengths and
+the last valid KV position 4095. The 824-row full-model replay and the
+following token met the same numeric and greedy requirements as GEMM.
+All 39 free-running IDs still matched. The known batched reference mismatch
+at history index 21 remained the only failed trace.
 
 ## Throughput targets and a Q4_K_M reference probe
 

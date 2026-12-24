@@ -202,7 +202,20 @@ module ML::Dory2::Metal
       map(output.is_a?(Rows) ? "dory2_add_bias" : "dory2_add", output, @weights["#{name}.bias"])
     end
 
-    def attention(q : Rows, k : Rows, v : Rows, cache : View, pos : Int32, output : Rows) : Nil
+    # Sixteen parts, each containing 32 float4 numerators and one float4 of
+    # FP32 softmax statistics. The FFN scratch is free during attention.
+    ATTENTION_PARTIAL_FLOATS = 24 * 16 * 33 * 4
+    ATTENTION_SPLIT_MIN_POS  = 128
+
+    private def set_attention_pipeline(name : String) : Nil
+      pipeline = ML::Metal::PipelineCache.get_or_compile(name, SOURCE)
+      unless pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= 32
+        raise "Unsupported SIMD layout for #{name}"
+      end
+      @encoder.set_pipeline(pipeline)
+    end
+
+    def attention(q : Rows, k : Rows, v : Rows, cache : View, pos : Int32, output : Rows, scratch : View) : Nil
       n = q.count
       unless k.count == n && v.count == n && output.count == n &&
              q.width == 3072 && k.width == 1024 && v.width == 1024 &&
@@ -212,12 +225,34 @@ module ML::Dory2::Metal
         raise ArgumentError.new("Invalid Dory2 attention views")
       end
       raise ArgumentError.new("KV position out of bounds") unless 0 <= pos <= cache.size // 4096 - n
+      split = !@strict_prefill && n == 1 && pos >= ATTENTION_SPLIT_MIN_POS
+      if split
+        live = {q.storage, k.storage, v.storage, cache, output.storage}
+        unless scratch.offset % 16 == 0 && scratch.size >= ATTENTION_PARTIAL_FLOATS * 4 &&
+               live.none? { |view| view.buffer.same?(scratch.buffer) }
+          raise ArgumentError.new("Invalid Dory2 attention partial scratch")
+        end
+      end
       kernel("dory2_kv_append", k.storage, v.storage, cache)
       @encoder.set_value(pos.to_u32, 3)
       @encoder.dispatch_1d(1024 * n)
-      kernel("dory2_attention", q.storage, cache, output.storage)
-      @encoder.set_value(pos.to_u32, 3)
-      @encoder.dispatch_threadgroups({24, n, 1}, {32, 1, 1})
+      if split
+        partials = scratch.slice(0, ATTENTION_PARTIAL_FLOATS)
+        set_attention_pipeline("dory2_attention_split")
+        q.storage.bind(@encoder, 0)
+        cache.bind(@encoder, 1)
+        partials.bind(@encoder, 2, ML::Metal::BufferAccess::Write)
+        @encoder.set_value(pos.to_u32, 3)
+        @encoder.dispatch_threadgroups({24, 16, 1}, {32, 1, 1})
+        set_attention_pipeline("dory2_attention_merge")
+        partials.bind(@encoder, 0)
+        output.storage.bind(@encoder, 1, ML::Metal::BufferAccess::Write)
+        @encoder.dispatch_threadgroups({24, 1, 1}, {32, 1, 1})
+      else
+        kernel("dory2_attention", q.storage, cache, output.storage)
+        @encoder.set_value(pos.to_u32, 3)
+        @encoder.dispatch_threadgroups({24, n, 1}, {32, 1, 1})
+      end
     end
   end
 end
