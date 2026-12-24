@@ -67,10 +67,10 @@ static inline void dory2_k_tile(
     device const uchar* weights, device const float* input, device float* output,
     uint width, uint rows, uint tokens, uint stride, uint3 group,
     uint tid, ushort simd, threadgroup float* weight_tiles) {
-    // The Q6_K down projection can use all 16 KiB for weights. Each
-    // thread decodes one 16-value sub-block with a single signed scale.
-    static_assert(!DirectInput || (Format == Dory2Q6K && C == 64u && T == 64u && !Relu2),
-                  "Direct input requires the 64x64 Q6_K tile");
+    // Direct activation loads leave the whole 16 KiB tile for weights.
+    // Each thread decodes 16 codes within a single scale group.
+    static_assert(!DirectInput || (C == 64u && T == 64u),
+                  "Direct input requires the 64x64 tile");
     constexpr uint step = DirectInput ? 64u : 32u, threads = 4u * T;
     constexpr uint threads_per_channel = threads / C;
     constexpr uint weights_per_thread = step / threads_per_channel;
@@ -143,9 +143,9 @@ static inline void dory2_k_tile(
             } else {
                 const threadgroup float* wsrc1 = wsrc0 + (C / 8u) * 64u;
                 const threadgroup float* xsrc1 = DirectInput ? nullptr : xsrc0 + 8u;
-                // The mixed GDP kernel on M2 Max favors streaming weights
-                // for Q6_K and activations for Q4_K.
-                if (Format == Dory2Q6K) {
+                // Keep the activation pair live for device loads and Q6_K.
+                // Staged Q4_K favors holding the weight pair instead.
+                if (Format == Dory2Q6K || DirectInput) {
                     simdgroup_float8x8 a0[xfrags], a1[xfrags];
                     if (DirectInput) {
                         const device float* xs0 = input + ulong(first_token + token_base) * width
@@ -249,6 +249,13 @@ kernel void dory2_k_project(
                                                    group, tid, simd, scratch);
         return;
     }
+    // FFN up and the 3072-channel GDP output have the same input width.
+    if (Format == Dory2Q4K && C == 64u && T == 64u && width == 3072u &&
+        (Relu2 || rows == 3072u) && (group.y + 1u) * T <= tokens) {
+        dory2_k_tile<Dory2Q4K, 64, 64, Relu2, true>(weights, input, output, 3072u, rows, tokens, stride,
+                                                    group, tid, simd, scratch);
+        return;
+    }
     dory2_k_tile<Format, C, T, Relu2>(weights, input, output, width, rows, tokens, stride,
                                       group, tid, simd, scratch);
 }
@@ -305,7 +312,15 @@ kernel void dory2_gdp_k_project(
         group.x -= b;
         weights = wb; output = beta; rows = 288u; stride = 288u;
     }
-    if (is_v) {
+    if (C == 64u && T == 64u && (group.y + 1u) * T <= tokens) {
+        if (VFormat == Dory2Q6K && is_v) {
+            dory2_k_tile<Dory2Q6K, 64, 64, false, true>(wv, input, mixed, 3072u, 9216u,
+                                                        tokens, 11264u, group, tid, simd, scratch);
+        } else {
+            dory2_k_tile<Dory2Q4K, 64, 64, false, true>(weights, input, output, 3072u, rows,
+                                                        tokens, stride, group, tid, simd, scratch);
+        }
+    } else if (is_v) {
         dory2_k_tile<VFormat, C, T>(weights, input, output, 3072u, rows,
                                    tokens, stride, group, tid, simd, scratch);
     } else {

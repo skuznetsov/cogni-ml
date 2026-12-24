@@ -19,9 +19,14 @@ require "spec"
   end
 
   private def qnarrow(op, name : String, input : QR, output : QR) : Nil
-    0.step(to: input.count - 1, by: 16) do |first|
-      count = Math.min(16, input.count - first)
+    first = 0
+    while first < input.count
+      # A one-row remainder would switch the control to GEMV, whose
+      # reduction order differs from the prefill matrix multiply.
+      remaining = input.count - first
+      count = remaining == 17 ? 15 : Math.min(16, remaining)
       op.project(name, qwindow(input, first, count), qwindow(output, first, count))
+      first += count
     end
   end
 
@@ -65,7 +70,7 @@ require "spec"
             emb.release
           end
 
-          ["blk.0.ssm_alpha.weight", "blk.0.attn_v.weight", "blk.1.ffn_down.weight", "blk.14.loop_adapter_up.weight"].each do |name|
+          ["blk.0.ssm_alpha.weight", "blk.0.attn_v.weight", "blk.0.ssm_out.weight", "blk.1.ffn_down.weight", "blk.14.loop_adapter_up.weight"].each do |name|
             info = weights.inspector.tensor(name)
             width, rows = info.dims[0].to_i32, info.dims[1].to_i32
             row_bytes = (info.data_bytes // rows).to_i32
@@ -77,11 +82,11 @@ require "spec"
               decoded[row] = ML::GGUF::Dequant.dequantize(bytes, info.type, width)
             end
             counts = [1, 5, 7, 8, 16, 33, 64, 97, 256]
-            # Probe two consecutive blocks at both Q6_K alignments. For
-            # FFN down, exercise the last four K panels of the final block.
+            # Probe two consecutive blocks at both Q6_K alignments. For GDP
+            # output and FFN down, include the very last direct-load panel.
             basis_size = 2 * 256
-            basis_start = name == "blk.1.ffn_down.weight" ? width - basis_size : 0
-            counts << basis_size if name.in?({"blk.0.ssm_alpha.weight", "blk.0.attn_v.weight", "blk.1.ffn_down.weight"})
+            basis_start = name.in?({"blk.0.ssm_out.weight", "blk.1.ffn_down.weight"}) ? width - basis_size : 0
+            counts << basis_size if basis_start > 0 || name.in?({"blk.0.ssm_alpha.weight", "blk.0.attn_v.weight"})
             counts.each do |count|
               stride = rows + 11
               inp = Array(Float32).new(QPREFIX + count * width + QPREFIX, QGUARD)
@@ -166,8 +171,8 @@ require "spec"
                 op.ffn_up(name, input, actual)
                 if n == 1
                   ML::Dory2::Metal::Ops.new(enc, weights, strict_prefill: true).project(name, input, expected)
-                elsif n == 131
-                  # Compare two full paired tiles and a tail with single-fragment tiles.
+                elsif n == 64 || n == 131
+                  # Check direct loads and the staged tail against single-fragment tiles.
                   qnarrow(op, name, input, expected)
                 else
                   op.project(name, input, expected)
@@ -203,21 +208,26 @@ require "spec"
       end
     end
 
-    it "matches strict decode and narrow prefill for FFN down bit for bit" do
+    it "matches strict decode and narrow prefill for FFN down and GDP output bit for bit" do
       pending!("Set DORY2_GPU_TESTS=1 and DORY2_Q4_GGUF") unless ENV["DORY2_GPU_TESTS"]? == "1" && ENV["DORY2_Q4_GGUF"]?
       lease = ML::Metal::ProcessLease.acquire
       begin
         weights = ML::Dory2::Metal::Weights.new(ENV["DORY2_Q4_GGUF"])
         begin
           panel_probe = 2 * 64 + 3
-          { {1, 1}, {1, 64}, {1, panel_probe}, {36, panel_probe}, {36, 1} }.each do |block, n|
-            name = "blk.#{block}.ffn_down.weight"
-            weights.inspector.tensor(name).type.q6_k?.should eq(block == 1)
+          cases = [1, 64, panel_probe].map { |n| {"blk.1.ffn_down.weight", n} }
+          cases.concat([1, panel_probe].map { |n| {"blk.36.ffn_down.weight", n} })
+          cases.concat([64, 65, panel_probe].map { |n| {"blk.0.ssm_out.weight", n} })
+          cases.each do |name, n|
+            tensor = weights.inspector.tensor(name)
+            expected_type = name == "blk.1.ffn_down.weight" ? ML::GGUF::TensorType::Q6_K : ML::GGUF::TensorType::Q4_K
+            tensor.type.should eq(expected_type)
+            width = tensor.dims[0].to_i32
             buffers = [] of ML::MetalBuffer
             begin
-              data = Array(Float32).new(QPREFIX + n * 12288) { |i| ((i * 73 + i // 19) % 1021 - 510).to_f32 / 511 }
+              data = Array(Float32).new(QPREFIX + n * width) { |i| ((i * 73 + i // 19) % 1021 - 510).to_f32 / 511 }
               buffers << ML::MetalBuffer.from_array(data)
-              input = qrows(buffers.first, n, 12288, 12288)
+              input = qrows(buffers.first, n, width, width)
               size = 2 * QPREFIX + n * 3072
               2.times { buffers << ML::MetalBuffer.from_array(Array(Float32).new(size, QGUARD)) }
               actual, expected = {1, 2}.map { |i| qrows(buffers[i], n, 3072, 3072) }
@@ -240,7 +250,7 @@ require "spec"
                 if i < QPREFIX || i >= size - QPREFIX
                   v.should eq(QGUARD)
                 elsif !v.finite? || v == QGUARD || v.unsafe_as(UInt32) != reference[i].unsafe_as(UInt32)
-                  raise "#{name} FFN down mismatch n=#{n} offset=#{i}"
+                  raise "#{name} mismatch n=#{n} offset=#{i}"
                 end
               end
             ensure
@@ -331,7 +341,7 @@ require "spec"
           {"blk.0.", "blk.7."}.each_with_index do |prefix, index|
             weights.inspector.tensor(prefix + "attn_v.weight").type.q6_k?.should eq(index == 0)
             panel_probe = 2 * 64 + 3
-            {1, 7, 13, 33, 65, panel_probe, 256}.each do |n|
+            {1, 7, 13, 33, 63, 64, 65, 128, panel_probe, 256}.each do |n|
               buffers = [] of ML::MetalBuffer
               begin
                 x = Array(Float32).new(QPREFIX + n * 3072) { |i| (i % 103 - 51).to_f32 / 63 }
@@ -349,9 +359,8 @@ require "spec"
                     end
                     if mode == 0
                       op.gdp_projections(prefix, input, mixed, z, alpha, beta)
-                    elsif n == panel_probe
-                      # Compare two full 64-row tiles and a tail against narrow tiles.
-                      # Separate projections at this length would share the wide layout.
+                    elsif n == 64 || n == 128 || n == panel_probe
+                      # Check full tiles and a partial final tile against narrow tiles.
                       0.step(to: n - 1, by: 16) do |first|
                         count = Math.min(16, n - first)
                         window = {input, mixed, z, alpha, beta}.map do |r|

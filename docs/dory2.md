@@ -391,6 +391,58 @@ The local result was 2,693,927,648 bytes, SHA-256
 It contained 436 Q4_K, 32 Q6_K and 306 F32 tensors (5.2204 bits per weight
 as reported by the quantizer).
 
+### Q4_K_M throughput estimates on the 38-core M2 Max
+
+Use [Apple's 400 GB/s memory bandwidth](https://support.apple.com/en-us/111838)
+and the [nominal 13.6 TFLOP/s FP32 rate](https://arxiv.org/html/2508.08531v1)
+as separate idealizations for batch one. These estimates use the pinned
+Q4_K_M file above, L=2 and per-loop FP16 KV. The inspector's
+`--loops 2 --tensors` output gives the physical matrix shapes and the
+visit count for each physical layer.
+
+* **Prefill.** Projections alone give 1,449 tokens/s. For a fresh prompt
+  of length N, add `2 × 9 × 3072 × (N + 1)` FLOPs per token for causal
+  QK and AV, and `2 × 402,653,184 / N` for the single final head.
+  The [GDP recurrence](../src/ml/metal/kernels/dory2/gdp_prefill.metal)
+  adds about `34 × 96 × 32 × 64 × 15` FLOPs per token. Each state
+  element sees one decay, three dot products with updates and one
+  final readout. This counts a MAC as two FLOPs.
+* **Decode.** Count the output head every step. Each visit reads one
+  copy of its packed matrix in this model. The 3,223,584,768 Q4_K and
+  1,871,708,160 Q6_K values occupy 3,348,652,032 bytes at 144 and
+  210 bytes per 256 values respectively, giving 119.45 tokens/s for
+  weights alone. At context N, add one read of the visible KV rows
+  (`9 × N × 2 × 1024 × 2` bytes) and one read and write of the GDP
+  state (`34 × 96 × 32 × 64 × 8` bytes).
+
+| N | Ideal prefill, tok/s | Ideal decode at N, tok/s | TFLOP/s for 1007 PP | GB/s for 59 decode |
+|---:|---:|---:|---:|---:|
+| 2048 | 1417 | 115.0 | 9.67 | 205.2 |
+| 3968 | 1401 | 112.7 | 9.77 | 209.4 |
+
+These rates omit unpacking, normalization, softmax, convolution, scratch
+traffic, synchronization and launch overhead. Cache hits and repeated
+loads can change DRAM traffic in either direction. The decode estimate
+describes one position, while the [timed runs](#direct-activation-loads-for-ffn-up-and-gdp-on-m2-max)
+advance 128 positions. The estimates describe arithmetic and logical
+bytes, without measuring sustained hardware rates.
+
+For comparison, [Inkling 2 Mini](inkling2-inference.md) also repeats a
+core. Its release IQ4_NL file has 26.07 billion parameters compared with
+4.12 billion in the Dory file. Three Inkling passes
+give 48 visits with 8 of 128 experts selected per visit. Summing the
+[active projections](../src/ml/models/inkling2/metal/resident.cr) gives
+3.058 billion expert MACs, 1.292 billion attention projection MACs and
+0.071 billion router and controller MACs per prompt token. Controllers
+run on passes two and three. The total of 4.42 billion is close to
+Dory's 4.69 billion despite the difference in file sizes. With the head,
+the corresponding packed matrix reads are about 4.00 GB per Inkling
+decode step, including Q8_0 projections and FP32 controllers. The
+[archived Inkling runs](text-inference-benchmarks.md#inkling-2-mini-on-m2-max-and-m5-max)
+used different prompts, KV precision and timing rules.
+
+### Reference quantization probe
+
 Both columns below use the **same pinned llama.cpp binary** on the M2 Max.
 Use the same repeated 28 IDs and eight forced decode IDs as
 [bench_prefill.py](../scripts/dory2_reference/bench_prefill.py), L=2, batch
@@ -1349,6 +1401,112 @@ accounted for 17.18% of summed prefill pass ticks and 15.14% of decode
 ticks. FFN up took 22.31% of prefill ticks and the two grouped GDP
 projection variants together took 27.89%. The sampled graph separates
 dispatches and serves only to locate costs.
+
+### Direct activation loads for FFN up and GDP on M2 Max
+
+The [quantized prefill kernel](../src/ml/metal/kernels/dory2/quant_prefill.metal)
+extends the 64-wide K step to fused Q4_K FFN up, all six grouped GDP
+projections and standalone Q4_K projections of shape 3072 × 3072. The
+latter include GDP output and matching attention matrices. The grouped
+grid retains the original V/K/Q offsets and supports both Q4_K and Q6_K
+V weights. Decode, strict mode, BF16 and the GGUF layout are unchanged.
+
+For each complete 64-token tile, the SIMD groups keep a pair of FP32
+activation fragments live while streaming the corresponding weight
+fragments from the 16 KiB threadgroup tile. Each thread decodes 16
+consecutive weights within one scale group. Every accumulator visits K
+in the original order. A partial token tile still stages both operands
+and replicates valid rows. The 96- and 288-channel outputs keep their
+masked stores even on full token tiles.
+
+The [projection tests](../spec/dory2_quant_metal_spec.cr) compare full
+tiles and tails with windows of at most 16 tokens. A 17-token remainder
+splits into 15 and 2 so that both windows use GEMM. A 16+1 split would
+switch the last row to GEMV and change the reduction order. The tests
+also check padded GDP output strides against CPU dequantization using
+the last two packed blocks. In a separate fault injection, reading
+the first activation fragment twice caused a mismatch at the first
+output of FFN up, both grouped GDP variants and GDP output on a
+64-token input.
+
+On the [code fixture](#word-unpacking-for-q4_k-and-q6_k-prefill), the
+release replay retained the previous Q4_K_M digest for 228 FP32 logit
+rows. The 3968-token prefix followed by 128 forced steps retained all
+129 rows through position 4096. Seven greedy chats matched all 37
+generated and stop IDs from llama.cpp Flash. These results cover the
+fixed Q4_K_M weights and inputs. BF16 remains the quality reference.
+
+The [matched runner](#best-phase-rates-and-active-gpu-clocks) ran L=2
+with the same weights and 128 forced IDs. The control was rebuilt from
+`6a3f07c5`. Each process ran one warmup and three timed repetitions.
+Each entry gives the fastest qualifying phase in tok/s, its active
+GPU MHz and the number of eligible repetitions at or above 1370 MHz.
+During this series background rendering was active. The launch ceiling
+was 45% and device utilization reached 100% during inference. Compare
+within this series, separately from runs on a quiet GPU.
+
+| Prompt | Engine | GPU % before launch | Prefill at MHz (eligible) | Decode at MHz (eligible) |
+|---:|:---|:---|---:|---:|
+| 2048 | Control | 0,38,35 | 752.60 at 1391.3 (2/3) | 57.79 at 1397.9 (3/3) |
+| 2048 | Native | 36,35,35 | 767.94 at 1384.6 (1/3) | 57.29 at 1391.5 (3/3) |
+| 2048 | llama.cpp Flash | 34,34,35 | 636.07 at 1383.9 (2/3) | 51.57 at 1398.0 (2/3) |
+
+At 2048, prefill rose 2.04% over the control and 20.73% over llama.cpp.
+Decode fell 0.87% against the control and exceeded llama.cpp by 11.09%.
+Only one native prefill qualified. The decode kernels are unchanged.
+
+Two continuous 3968-token series had no qualifying native prefill,
+including one with nominal thermal status. For a separate comparison,
+local copies of all three benchmark runners waited 14 seconds before
+each measured repetition, after warmup and before resetting state.
+The waits fall outside the timer. The launch ceiling was 30% and the
+same 1370 MHz floor applied independently to prefill and decode.
+
+| Prompt | Engine | GPU % before launch | Prefill at MHz (eligible) | Decode at MHz (eligible) |
+|---:|:---|:---|---:|---:|
+| 2048 | Native | 0,18,20 | 799.28 at 1371.6 (3/3) | 59.60 at 1396.7 (3/3) |
+| 2048 | Control | 0,0,18 | 782.73 at 1387.6 (3/3) | 59.52 at 1397.5 (3/3) |
+| 2048 | llama.cpp Flash | 0,21,21 | 669.65 at 1386.6 (3/3) | 52.80 at 1397.9 (3/3) |
+| 3968 | Native | 26,0,22 | 795.81 at 1389.7 (3/3) | 56.70 at 1397.9 (3/3) |
+| 3968 | Control | 0,26,23 | 758.23 at 1385.1 (3/3) | 55.35 at 1397.8 (3/3) |
+| 3968 | llama.cpp Flash | 27,24,27 | 658.83 at 1384.7 (3/3) | 52.85 at 1398.0 (3/3) |
+
+At 2048, native prefill gained 2.11% over the control at a 1.15%
+lower GPU clock. It exceeded llama.cpp by 19.36% for prefill and
+12.88% for decode. At 3968, prefill gained 4.96% over the control at a 0.33%
+higher GPU clock. The native lead over llama.cpp was 20.79% for
+prefill and 7.28% for decode. Differences in decode against the control
+give an indication of run-to-run variation under background load.
+
+A later series used the unmodified release runners with a 10% launch
+ceiling and no waits between repetitions. The same warmup, three
+repetitions, 128 forced IDs and clock filter applied. The launch
+readings include any failed samples before three consecutive passes.
+
+| Prompt | Engine | GPU % before launch | Prefill at MHz (eligible) | Decode at MHz (eligible) |
+|---:|:---|:---|---:|---:|
+| 2048 | Native | 0,0,0 | 837.61 at 1383.1 (3/3) | 62.15 at 1397.5 (3/3) |
+| 2048 | Control | 0,6,12,0,0,0 | 806.42 at 1382.5 (1/3) | 59.93 at 1375.9 (2/3) |
+| 2048 | llama.cpp Flash | 0,0,0 | 684.95 at 1376.8 (3/3) | 54.75 at 1397.8 (3/3) |
+| 3968 | Native | 0,0,0 | 815.14 at 1384.0 (3/3) | 57.07 at 1397.7 (3/3) |
+| 3968 | Control | 0,0,0 | 790.31 at 1385.4 (3/3) | 57.05 at 1397.8 (3/3) |
+| 3968 | llama.cpp Flash | 0,0,0 | 677.83 at 1383.8 (3/3) | 55.89 at 1398.0 (3/3) |
+
+Here the best 2048-token prefill gained 3.87% over the control at
+nearly identical active clocks. Native led llama.cpp by 22.29% for
+prefill and 13.52% for decode. Reaching 1007 tokens/s would require
+cutting the 2445 ms prefill by another 411 ms, or 16.8%.
+
+At 3968 the new projections improved prefill by 3.14% over the
+control. Decode differed by only 0.02 tokens/s. Native led llama.cpp
+by 20.26% for prefill and 2.11% for decode. Hitting 59 tokens/s at
+this length would require saving 0.57 ms per decode step.
+
+The [profiler](#whole-graph-gpu-profile) matched all 33 unsampled rows
+at 2048 + 32. FFN up took 21.56% of summed prefill pass ticks, the two
+grouped GDP variants took 27.49% together and GDP output took 5.47%.
+Recheck these shares and timings after changing the GPU, background
+workload, model, compiler or kernel revision.
 
 ## Greedy self-speculation experiment
 
