@@ -131,7 +131,7 @@ begin
               model.scene_velocity(text, tokens, sample, t)
             } : model.scene_velocity(text, tokens, sample, t)
           {% else %}
-            raise "scene tap requires -Dscene_pivot_trace" if {"trace", "patch", "rows", "layer", "branch", "qk_only"}.any? { |key| job[key]? }
+            raise "scene tap requires -Dscene_pivot_trace" if {"trace", "patch", "rows", "layer", "branch", "qk_only", "branches_only", "branch_stream"}.any? { |key| job[key]? }
             model.scene_velocity(text, tokens, sample, t)
           {% end %}
         end

@@ -29,9 +29,11 @@
       @buffers = [] of ML::MetalBuffer
       @trace : ML::MetalBuffer?
       @donor : ML::MetalBuffer?
+      @stream : ML::MetalBuffer?
       @indices : ML::MetalBuffer
       @events = 0
       @qk_only : Bool
+      @branches_only : Bool
       @slots : Int32
       @patched = 0
       @layer : Int32?
@@ -41,11 +43,18 @@
       def initialize(job : JSON::Any, @dim : Int32, @layers : Int32)
         @path = job["trace"]?.try(&.as_s)
         patch = job["patch"]?.try(&.as_s)
+        stream = job["branch_stream"]?.try(&.as_s)
         @qk_only = job["qk_only"]?.try(&.as_bool) || false
-        raise "Q/K capture requires a trace without a patch" if @qk_only && (!@path || patch)
-        @slots = @qk_only ? 2 * @layers : 1 + 4 * @layers
-        raise "trace or patch required" unless @path || patch
+        @branches_only = job["branches_only"]?.try(&.as_bool) || false
+        raise "invalid model dimensions" unless @dim > 0 && @layers > 0
+        raise "Q/K capture requires a trace without interventions" if @qk_only && (!@path || patch || stream)
+        raise "branch capture requires a trace and cannot be combined with Q/K capture" if @branches_only && (!@path || @qk_only)
+        raise "patch and branch stream are mutually exclusive" if patch && stream
+        @slots = (@qk_only || @branches_only) ? 2 * @layers : 1 + 4 * @layers
+        raise "trace or intervention required" unless @path || patch || stream
         raise "trace path must be absolute" if @path.try { |p| !p.starts_with?("/") }
+        raise "branch stream path must be absolute" if stream.try { |p| !p.starts_with?("/") }
+        raise "trace must differ from intervention input" if @path && (@path == patch || @path == stream)
         @rows = job["rows"].as_a.map(&.as_i)
         raise "invalid target rows" if @rows.empty? || @rows.any? { |r| r < 0 || r >= 1024 } || @rows != @rows.sort.uniq
         @layer = job["layer"]?.try(&.as_i)
@@ -58,17 +67,19 @@
         end
         count = @rows.size.to_i64 * @dim
         raise "trace too large" if @path && count * @slots * sizeof(Float32) > Int32::MAX
+        raise "branch stream too large" if stream && count * 2 * @layers * sizeof(Float32) > Int32::MAX
         @indices = alloc(@rows.size.to_i64 * 4)
-        indices = @rows.map(&.to_u32)
-        @indices.write_bytes(indices.to_unsafe.as(UInt8*), indices.size * 4)
-        @trace = alloc(count * @slots * 4) if @path
-        if patch
-          raise "invalid donor size" unless File.size(patch) == count * 4
-          data = Array(Float32).new(count.to_i, 0_f32)
-          File.open(patch, "rb") { |f| f.read_fully(Bytes.new(data.to_unsafe.as(UInt8*), (count * 4).to_i)) }
-          raise "nonfinite donor" unless data.all?(&.finite?)
-          @donor = alloc(count * 4)
-          @donor.not_nil!.write(data)
+        begin
+          indices = @rows.map(&.to_u32)
+          @indices.write_bytes(indices.to_unsafe.as(UInt8*), indices.size * 4)
+          @trace = alloc(count * @slots * 4) if @path
+          if patch
+            @donor = read_buffer(patch, count * 4, "donor")
+          end
+          @stream = read_buffer(stream, count * 2 * @layers * 4, "branch stream") if stream
+        rescue ex
+          @buffers.each(&.release)
+          raise ex
         end
       end
 
@@ -76,6 +87,17 @@
         b = ML::MetalBuffer.new(size)
         @buffers << b
         b
+      end
+
+      # Shared Metal storage is directly CPU-accessible. Read into it without
+      # creating another stream-sized host allocation.
+      private def read_buffer(path : String, size : Int64, label : String) : ML::MetalBuffer
+        raise "invalid #{label} size" unless size > 0 && size <= Int32::MAX && File.size(path) == size
+        buffer = alloc(size)
+        bytes = Bytes.new(buffer.contents.as(UInt8*), size.to_i)
+        File.open(path, "rb") { |f| f.read_fully(bytes) }
+        raise "nonfinite #{label}" unless Slice.new(buffer.contents.as(Float32*), (size // 4).to_i).all?(&.finite?)
+        buffer
       end
 
       private def copy(encoder : ML::Metal::ComputeEncoder, src : ML::MetalBuffer,
@@ -94,6 +116,11 @@
       def capture(encoder : ML::Metal::ComputeEncoder, buf : ML::MetalBuffer,
                   target_start : Int32, slot : Int32, dim : Int32) : Nil
         return if @qk_only
+        if @branches_only
+          # Existing hooks use 0 for input, then attn/state/ffn/output per layer.
+          return if slot == 0 || slot % 2 == 0
+          slot = (slot - 1) // 2
+        end
         gather(encoder, buf, target_start, slot, dim)
       end
 
@@ -119,22 +146,34 @@
 
       def branch(encoder : ML::Metal::ComputeEncoder, buf : ML::MetalBuffer,
                  target_start : Int32, layer : Int32, name : String, dim : Int32) : Nil
-        if layer == @layer && name == @branch
+        if stream = @stream
+          raise "invalid stream branch" unless (0...@layers).includes?(layer) && name.in?({"attn", "ffn"})
+          slot = 2 * layer + (name == "attn" ? 0 : 1)
+          raise "unexpected stream order" unless slot == @patched
+          validate_patch_dimensions(buf, target_start, dim)
+          copy(encoder, stream, buf, slot.to_i64 * @rows.size * dim * 4, target_start.to_i64 * dim * 4, true)
+          @patched += 1
+        elsif layer == @layer && name == @branch
           raise "duplicate patch" unless @patched == 0
-          raise "invalid patch dimensions" unless dim == @dim && target_start >= 0 &&
-                                                  (target_start.to_i64 + 1024) * dim * 4 <= buf.size
+          validate_patch_dimensions(buf, target_start, dim)
           copy(encoder, @donor.not_nil!, buf, 0_i64, target_start.to_i64 * dim * 4, true)
           @patched += 1
         end
+      end
+
+      private def validate_patch_dimensions(buf : ML::MetalBuffer, target_start : Int32, dim : Int32) : Nil
+        raise "invalid patch dimensions" unless dim == @dim && target_start >= 0 &&
+                                                (target_start.to_i64 + 1024) * dim * 4 <= buf.size
       end
 
       # Called only after the model has waited for all its command buffers.
       def finish : Nil
         raise "trace hook not reached" if @trace && @events != @slots
         raise "patch hook not reached" if @donor && @patched != 1
+        raise "stream hooks not reached" if @stream && @patched != 2 * @layers
         if trace = @trace
           count = @slots * @rows.size * @dim
-          values = trace.read(count)
+          values = Slice.new(trace.contents.as(Float32*), count)
           raise "nonfinite trace" unless values.all?(&.finite?)
           File.open(@path.not_nil!, "wb") do |f|
             f.write(Bytes.new(values.to_unsafe.as(UInt8*), count * 4))
@@ -164,7 +203,8 @@
     end
 
     def requested?(job : JSON::Any) : Bool
-      !!(job["trace"]? || job["qk_only"]? || job["patch"]? || job["rows"]? || job["layer"]? || job["branch"]?)
+      !!(job["trace"]? || job["qk_only"]? || job["branches_only"]? || job["branch_stream"]? ||
+        job["patch"]? || job["rows"]? || job["layer"]? || job["branch"]?)
     end
   end
 {% end %}
