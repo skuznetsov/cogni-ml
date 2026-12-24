@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab single-frame pull, 2026-12-23]
+
+[Matched differences and a neutral anchor](docs/scene_pull_probe.md).
+Fixed-edge ±8 px signs improved from 1 to 11/36 Qwen and 17 to 32/36
+Ideogram, but forced loose ranks went from 70 to 48/108 and 62 to
+74/108. Direct training on the same examples gave 48 and 73. On new
+curves, correct signs plus zero within 2 px fell to 3 and 9/36 for
+the anchored head. An aligned attachment can be byte-identical to a
+free top. Keep offline and separate uncertainty from a zero estimate.
+Test pose-conditioned neutral features on unseen cuts. Recheck after
+renderer, VAE, training or noise changes.
+
 ### [Scene Lab drape separation, 2026-12-23]
 
 [Signed bend and fixed-endpoint reversals](docs/scene_drape_probe.md).

@@ -137,7 +137,7 @@ def upper_shape(cut, local_x, y):
     return body, edge, width
 
 
-def render(cut, background, truth, condition, drift=0, *, route_dx=None):
+def render(cut, background, truth, condition, drift=0, *, route_dx=None, quintic=False):
     """Render only the observed scene. No clear or background-reference image is saved."""
     tops, skirts, _ = CUTS[cut]
     out = background.copy()
@@ -155,7 +155,8 @@ def render(cut, background, truth, condition, drift=0, *, route_dx=None):
             # A bend at the lip can be shared or local. It can relax
             # behind the panel without changing any of the lower endpoints.
             u = np.clip((y - 160) / 31, 0, 1)
-            center += shift * (u * u * (3 - 2 * u))
+            curve = u**3 * (10 + u * (6 * u - 15)) if quintic else u * u * (3 - 2 * u)
+            center += shift * curve
         local = x - center
         body, edge, width = upper_shape(cut, local, y)
         if slot < 0 and condition == "visible":

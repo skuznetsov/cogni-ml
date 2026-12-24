@@ -24,8 +24,16 @@ def pose(tops, angle):
     return (pts @ camera(angle).T + 0.5).tolist()
 
 
-def photograph(cut, bg, truth, drape, angle, late=False, *, route_dx=None):
-    rgb = render(cut, bg, truth, "late" if late else "hidden", tuple(drape), route_dx=route_dx)
+def photograph(cut, bg, truth, drape, angle, late=False, *, route_dx=None, quintic=False):
+    rgb = render(
+        cut,
+        bg,
+        truth,
+        "late" if late else "hidden",
+        tuple(drape),
+        route_dx=route_dx,
+        quintic=quintic,
+    )
     # At 8 degrees the first 256 camera rows sample y < 295.
     # Remove the skirts before the transform as an additional guard.
     if abs(angle) > 8:
