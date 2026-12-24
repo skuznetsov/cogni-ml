@@ -2,6 +2,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -22,7 +23,7 @@ using clock_type = std::chrono::steady_clock;
 struct options {
     std::string model, trace_dir;
     std::vector<llama_token> ids, decode_ids;
-    int loops = 2, warmup = 1, repeat = 3, flash = 0;
+    int loops = 2, warmup = 1, repeat = 3, flash = 0, greedy = 0;
     bool bench = false, steps = false, serial = false;
 };
 
@@ -48,7 +49,7 @@ static std::vector<llama_token> parse_ids(const std::string & s) {
 
 static void usage() {
     std::cout << "dory2-reference --model FILE --loops 1..4 --ids ID,ID,... "
-                 "(--trace-dir EMPTY_DIR [--steps | --serial] | --bench --decode-ids ID,ID,... "
+                 "(--greedy N | --trace-dir EMPTY_DIR [--steps | --serial] | --bench --decode-ids ID,ID,... "
                  "[--warmup N] [--repeat N]) [--flash 0|1]\n";
 }
 
@@ -66,6 +67,10 @@ static options parse(int argc, char ** argv) {
         else if (key == "--decode-ids") o.decode_ids = parse_ids(value());
         else if (key == "--trace-dir") o.trace_dir = value();
         else if (key == "--bench") o.bench = true;
+        else if (key == "--greedy") {
+            o.greedy = parse_int(value());
+            if (o.greedy < 1) throw std::runtime_error("Expected a positive generation limit");
+        }
         else if (key == "--steps") o.steps = true;
         else if (key == "--serial") o.serial = true;
         else if (key == "--warmup") o.warmup = parse_int(value());
@@ -76,8 +81,10 @@ static options parse(int argc, char ** argv) {
     if (o.model.empty() || o.ids.empty() || o.loops < 1 || o.loops > 4 ||
         o.flash < 0 || o.flash > 1 || o.warmup < 0 || o.repeat < 1 ||
         (o.bench && (!o.trace_dir.empty() || o.steps || o.serial || o.decode_ids.empty())) ||
+        (o.greedy && (o.bench || !o.trace_dir.empty() || o.steps || o.serial || !o.decode_ids.empty() ||
+                      o.ids.size() + o.greedy - 1 > 4096)) ||
         (o.serial && o.steps) ||
-        (!o.bench && (o.trace_dir.empty() || !o.decode_ids.empty())) ||
+        (!o.bench && !o.greedy && (o.trace_dir.empty() || !o.decode_ids.empty())) ||
         (o.steps && o.ids.size() > 16) || o.ids.size() + o.decode_ids.size() > 4096) {
         throw std::runtime_error("Invalid arguments; see --help");
     }
@@ -299,7 +306,8 @@ int main(int argc, char ** argv) {
         else unsetenv("DORY2_TRACE_STEPS");
         trace tr{ o.trace_dir, o.loops };
         tr.serial = o.serial;
-        if (!o.bench) {
+        const bool tracing = !o.bench && !o.greedy;
+        if (tracing) {
             fs::create_directories(tr.dir);
             if (!fs::is_empty(tr.dir)) throw std::runtime_error("Trace directory must be empty");
             tr.manifest.open(tr.dir / "manifest.jsonl");
@@ -354,8 +362,8 @@ int main(int argc, char ** argv) {
         cp.offload_kqv = true;
         cp.op_offload = true;
         cp.no_perf = false;
-        cp.cb_eval = o.bench ? nullptr : observe;
-        cp.cb_eval_user_data = o.bench ? nullptr : &tr;
+        cp.cb_eval = tracing ? observe : nullptr;
+        cp.cb_eval_user_data = tracing ? &tr : nullptr;
         llama_context * ctx = llama_init_from_model(model, cp);
         if (!ctx) throw std::runtime_error("Context creation failed");
         auto load_end = clock_type::now();
@@ -375,6 +383,23 @@ int main(int argc, char ** argv) {
                           << " prefill_tokens=" << o.ids.size() << " decode_tokens=" << o.decode_ids.size()
                           << " prefill_ms=" << milliseconds(a,b) << " decode_ms=" << milliseconds(b,c) << "\n";
             }
+        } else if (o.greedy) {
+            // Match the serving workload without installing trace callbacks.
+            run_batch(ctx, batch, o.ids, 0, false);
+            std::ostringstream generated;
+            for (int step = 0; step < o.greedy; ++step) {
+                const float * row = llama_get_logits_ith(ctx, -1);
+                if (!row) throw std::runtime_error("Missing generation logits");
+                llama_token best = 0;
+                for (int id = 0; id < vocab; ++id) {
+                    if (!std::isfinite(row[id])) throw std::runtime_error("Nonfinite generation logits");
+                    if (row[id] > row[best]) best = id;
+                }
+                generated << (step ? "," : "") << best;
+                if (llama_vocab_is_eog(llama_model_get_vocab(model), best) || step + 1 == o.greedy) break;
+                run_batch(ctx, batch, {best}, static_cast<int>(o.ids.size()) + step, false);
+            }
+            std::cout << "generated_ids=" << generated.str() << "\n";
         } else if (o.serial) {
             std::ofstream logits(tr.dir / "logits.f32", std::ios::binary);
             if (!logits) throw std::runtime_error("Cannot create logits.f32");
@@ -416,7 +441,7 @@ int main(int argc, char ** argv) {
             }
             write_logits(ctx, tr.dir, static_cast<int>(o.ids.size()), vocab);
         }
-        if (!o.bench) {
+        if (tracing) {
             tr.manifest << "{\"name\":\"logits\",\"file\":\"logits.f32\",\"dtype\":\"f32le\","
                         << "\"shape\":[" << vocab << "," << o.ids.size() << ",1,1]}\n";
             tr.manifest.close();

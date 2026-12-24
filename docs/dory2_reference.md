@@ -186,3 +186,27 @@ The batched log selects `kernel_mul_mm_bf16_f32`, whose pinned
 uses BF16 tiles for both operands. Native projections keep activations in FP32.
 Use both references when changing projection math. Serial agreement alone
 does not establish equality to batched generation.
+
+## Free-running greedy check
+
+A serial trace forces all input IDs. A regular trace processes prompt and
+completion together. To check the serving workload separately, give the oracle
+only the prompt IDs and let it choose the rest. It processes the full prompt
+once, then one token per call with the live sequence memory. This mode leaves
+the trace callback disabled. The host checks all reference logits for finite
+values and chooses the lowest ID on a tie. This reference-only selection has
+no role in native generation or benchmark timing.
+
+```sh
+scripts/dory2_reference/check_chats.sh "$MODEL" "$REF"
+scripts/run_safe.sh "$REF" 120 16384 --model "$MODEL" --loops 2 \
+  --ids 1,42,123,456,789 --greedy 8
+```
+
+The script uses the separately tested native tokenizer and compares generated
+IDs including the end token. It stops at the first unequal position or
+length. The six exact prompts are in the script. Against native `0c14198f`
+on M2 Max, all 35 predictions matched, including 16 from an additional
+explanation prompt. A negative control changed the second answer ID from
+11 to 12 and failed at index 1. A fresh five-ID L=2 reference trace after
+adding this mode reproduced the original logits byte for byte.
