@@ -4,7 +4,7 @@ module ML::Dory2::Metal
   # All dispatches are serial within the caller's command buffer.
   struct Ops
     private SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/decoder.metal") }}
-    private BF16   = {{ read_file("#{__DIR__}/../../../metal/kernels/qwen35/mtp_qwen35.metal") }}
+    private BF16   = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/projection.metal") }}
     getter encoder : ML::Metal::ComputeEncoder
 
     def initialize(@encoder, @weights : Weights)
@@ -26,7 +26,7 @@ module ML::Dory2::Metal
       @encoder.dispatch_threadgroups({1, 1, 1}, {256, 1, 1})
     end
 
-    # Qwen 3.5's plain BF16 projection, with no model-specific row packing.
+    # Each pair of SIMD groups produces four FP32 results.
     def project(name : String, input : View, output : View) : Nil
       tensor = @weights.inspector.tensor(name)
       unless tensor.type.bf16? && tensor.dims.size == 2 &&
@@ -34,13 +34,17 @@ module ML::Dory2::Metal
         raise ArgumentError.new("Dory2 projection shape mismatch for #{name}")
       end
       width, rows = tensor.dims[0].to_i32, tensor.dims[1].to_i32
-      @encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("qwen35_bf16_gemv_f32", BF16))
-      @weights[name].bind(@encoder, 0)
+      weight = @weights[name]
+      unless width % 128 == 0 && rows % 4 == 0 && weight.offset % 8 == 0 && input.offset % 16 == 0
+        raise ArgumentError.new("Unaligned Dory2 projection #{name}")
+      end
+      @encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile("dory2_bf16_gemv", BF16))
+      weight.bind(@encoder, 0)
       input.bind(@encoder, 1)
       output.bind(@encoder, 2, ML::Metal::BufferAccess::Write)
       @encoder.set_value(width.to_u32, 3)
       @encoder.set_value(rows.to_u32, 4)
-      @encoder.dispatch_threadgroups({(rows + 1) // 2, 1, 1}, {64, 1, 1})
+      @encoder.dispatch_threadgroups({rows // 4, 1, 1}, {64, 1, 1})
     end
 
     def linear(name : String, input : View, output : View) : Nil
