@@ -1163,7 +1163,21 @@ of one. MHz is the mean GPU frequency weighted by active time across
 the retained intervals. The measurement is device-wide and delivery
 latency limits precision. `coverage` is the fraction of the phase
 covered by these intervals. Short or sparse phases report `unknown`.
-The winning time always determines which phase to sample.
+
+For peak comparisons, combine `--gpu-clock` with `--min-gpu-mhz`. The
+runner checks the active-time-weighted MHz of **each phase of each
+repetition** before ranking. A phase with insufficient coverage or a
+clock below the floor is excluded. A good decode can still qualify
+when prefill in the same repetition ran at a lower clock, and vice
+versa. Only eligible times enter the minima, rates, speedup and
+diagnostic medians. Each winner reports `eligible=kept/total`. If any
+phase has no qualifying repetition, the runner exits with an error
+and omits the comparison row for that length. Without a floor, clock
+reporting covers only the fastest phase of each series.
+
+Choose the floor for the GPU under test. The example uses 1370 MHz,
+about 98% of the 1398 MHz maximum observed on this M2 Max. Check
+utilization before launch as well. A quiet device can still be throttled.
 
 ~~~sh
 decode_ids="$(mktemp)"
@@ -1171,9 +1185,13 @@ cut -d, -f1-128 "$FIXTURE_IDS" > "$decode_ids"
 python3 -B scripts/dory2_reference/bench_prefill.py "$DORY2_Q4_GGUF" "$REF" \
   --reference-flash --ids-file "$FIXTURE_IDS" --lengths 2048 3968 3968 2048 \
   --warmup 1 --repeat 3 --decode-ids-file "$decode_ids" \
-  --max-gpu-pct 30 --gpu-clock
+  --max-gpu-pct 30 --gpu-clock --min-gpu-mhz 1370
 rm "$decode_ids"
 ~~~
+
+The next two tables are historical runs without a clock floor. See
+[Q6_K FFN down](#q6_k-ffn-down-on-m2-max) for peak comparisons at
+1370 MHz or above.
 
 The M2 Max ran the two orders in separate invocations with the same
 Q4_K_M weights, L=2, the [code fixture](#word-unpacking-for-q4_k-and-q6_k-prefill)
@@ -1295,6 +1313,28 @@ were 61.55 tok/s at 1398.0 MHz with packed scales and 60.42 tok/s at
 1397.7 MHz with scalar loads. The process-level results do not establish
 a consistent decode improvement. Recheck these measurements after a
 change to the GPU, compiler, weights, prompt or runtime.
+
+The clock-filtered runner repeated the 2048 + 128 comparison on
+`4806c37e` with a 1370 MHz floor. All three native repetitions qualified
+in both phases. Native prefill peaked on repetition 0 at 814.07 tok/s
+and 1388.6 MHz, decode on repetition 2 at 60.50 tok/s and 1397.9 MHz.
+For llama.cpp Flash, two prefill and three decode repetitions qualified.
+Its best rates were 688.91 tok/s at 1387.6 MHz and 53.51 tok/s at
+1398.0 MHz. Utilization readings before launch were 0,0,0 percent for
+native and 97,0,0,0 for the reference. A separate 2000 MHz negative
+control on the same GPU rejected the first prefill series and produced
+no comparison row.
+
+Reversing the 2048 + 128 native comparison put `12ed14c1` first and
+`4806c37e` second, with 20 seconds between processes. Preflight readings
+were 4,0,0 and 0,0,0 percent respectively. For each build one of three
+prefills and all three decodes qualified. At effectively equal clocks
+the new prefill gained 1.52% and decode fell 0.34%.
+
+| Build | Best prefill tok/s at MHz | Best decode tok/s at MHz |
+|:---|---:|---:|
+| Control | 802.01 at 1390.1 | 61.32 at 1397.9 |
+| Native | 814.22 at 1390.0 | 61.11 at 1397.8 |
 
 The [release replay](#word-unpacking-for-q4_k-and-q6_k-prefill) matched
 all 228 FP32 logit rows against the previous native Q4_K_M digest.

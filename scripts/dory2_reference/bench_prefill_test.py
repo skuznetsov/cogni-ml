@@ -101,6 +101,54 @@ class PreflightTest(unittest.TestCase):
         self.assertEqual(self.err.getvalue().count("gpu_mhz=1300.0"), 4)
         self.assertEqual(self.err.getvalue().count("gpu_mhz=unknown"), 4)
 
+    def test_clock_floor_filters_before_ranking_each_phase(self):
+        rows = [
+            "sample index=0 prefill_tokens={n} decode_tokens=8 prefill_ms=1000 decode_ms=2000 "
+            "start_ns=1000000000 split_ns=2000000000 end_ns=4000000000",
+            "sample index=1 prefill_tokens={n} decode_tokens=8 prefill_ms=2000 decode_ms=1000 "
+            "start_ns=5000000000 split_ns=7000000000 end_ns=8000000000",
+            "sample index=2 prefill_tokens={n} decode_tokens=8 prefill_ms=3000 decode_ms=3000 "
+            "start_ns=9000000000 split_ns=12000000000 end_ns=15000000000",
+        ]
+        floor, high, low = (1370.0, 9, 0.9), (1398.0, 9, 0.9), (1369.99, 9, 0.9)
+        # Native loses the fastest prefill to the floor and the fastest
+        # decode to a sampling gap. The reference accepts all phases.
+        native = [low, floor, high, high, None, high]
+        reference = [high] * 6
+        with patch("gpu_clock.observe", side_effect=lambda: contextlib.nullcontext([])), \
+                patch("gpu_clock.summarize", side_effect=native + reference * 2 + native):
+            self.benchmark(iter([0] * 12), "--repeat", "3", "--gpu-clock", "--min-gpu-mhz", "1370", samples=rows)
+        for line in self.out.getvalue().splitlines()[1:]:
+            fields = line.split()
+            self.assertEqual(fields[1:8], ["2000.000", "2500.000", "1000.000", "2000.000", "0.500",
+                                           "2000.000", "1000.000"])
+            self.assertEqual(fields[10:], ["4.00", "8.00", "2500.000", "2000.000"])
+        self.assertIn("engine=native tokens=1 phase=prefill index=1 ms=2000.000 tps=0.50 gpu_mhz=1370.0",
+                      self.err.getvalue())
+        self.assertIn("engine=native tokens=2 phase=decode index=0", self.err.getvalue())
+        self.assertEqual(self.err.getvalue().count("eligible=2/3"), 4)
+        self.assertEqual(self.err.getvalue().count("eligible=3/3"), 4)
+
+    def test_clock_floor_refuses_an_empty_phase(self):
+        row = ("sample index=0 prefill_tokens={n} decode_tokens=8 prefill_ms=1000 decode_ms=2000 "
+               "start_ns=1000000000 split_ns=2000000000 end_ns=4000000000")
+        for rejected in [None, (1369.0, 9, 0.9)]:
+            with patch("gpu_clock.observe", return_value=contextlib.nullcontext([])), \
+                    patch("gpu_clock.summarize", side_effect=[(1398.0, 9, 0.9), rejected]), \
+                    self.assertRaisesRegex(SystemExit, "native.*tokens=1.*phase=decode.*1370"):
+                self.benchmark(iter([0] * 3), "--gpu-clock", "--min-gpu-mhz", "1370", samples=[row])
+            self.assertNotIn("phase=decode", self.err.getvalue())
+            self.assertEqual(len(self.out.getvalue().splitlines()), 1)
+
+    def test_clock_floor_requires_opt_in_and_a_positive_finite_value(self):
+        for options in [("--min-gpu-mhz", "1370")] + [
+                ("--gpu-clock", "--min-gpu-mhz", value) for value in ["nan", "inf", "0", "-1"]]:
+            with self.assertRaises(SystemExit) as error:
+                self.benchmark(iter([]), *options)
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn("--min-gpu-mhz", self.err.getvalue())
+            self.assertEqual(self.events, [])
+
     def test_refuse_stale_or_inconsistent_timestamps(self):
         for stamps in ["", "start_ns=1 split_ns=2 end_ns=3",
                        "start_ns=2000000 split_ns=1000000 end_ns=4000000"]:

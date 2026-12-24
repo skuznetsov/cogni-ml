@@ -111,21 +111,36 @@ def measure(exe, args, count, decode, *, engine, flash=False, prompt=None):
         samples.append(sample)
     if len(samples) != args.repeat:
         raise ValueError(f"Expected {args.repeat} samples from {exe}, received {len(samples)}")
+
+    def phase_clock(index, phase_index):
+        start, end = stamps[index][phase_index:phase_index + 2]
+        return gpu_clock.summarize(clock, start / 1e6, end / 1e6)
+
+    results = []
     for i, (phase, length) in enumerate((("prefill", count), ("decode", len(decode)))):
-        index = min(range(len(samples)), key=lambda k: samples[k][i])
+        eligible = range(len(samples))
+        if args.min_gpu_mhz is not None:
+            clocks = [phase_clock(k, i) for k in eligible]
+            eligible = [k for k, summary in enumerate(clocks)
+                        if summary is not None and summary[0] >= args.min_gpu_mhz]
+            if not eligible:
+                raise SystemExit(f"No eligible repetition for engine={engine} tokens={count} phase={phase} "
+                                 f"at or above {args.min_gpu_mhz:g} MHz")
+        index = min(eligible, key=lambda k: samples[k][i])
         ms = samples[index][i]
+        results.extend((ms, statistics.median(samples[k][i] for k in eligible)))
         info = f"# best engine={engine} tokens={count} phase={phase} index={index} ms={ms:.3f} tps={1000 * length / ms:.2f}"
         if args.gpu_clock:
-            start, end = stamps[index][i:i + 2]
-            summary = gpu_clock.summarize(clock, start / 1e6, end / 1e6)
+            summary = clocks[index] if args.min_gpu_mhz is not None else phase_clock(index, i)
             if summary is None:
                 info += " gpu_mhz=unknown"
             else:
                 mhz, intervals, coverage = summary
                 info += f" gpu_mhz={mhz:.1f} intervals={intervals} coverage={coverage:.3f}"
+            if args.min_gpu_mhz is not None:
+                info += f" eligible={len(eligible)}/{len(samples)} min_gpu_mhz={args.min_gpu_mhz:g}"
         print(info, file=sys.stderr, flush=True)
-    prefill, generation = zip(*samples)
-    return min(prefill), statistics.median(prefill), min(generation), statistics.median(generation)
+    return tuple(results)
 
 
 def main():
@@ -146,9 +161,16 @@ def main():
                         help="Require three consecutive GPU readings at or below this percentage in six attempts")
     parser.add_argument("--gpu-clock", action="store_true",
                         help="Sample active MHz for the fastest phases via noninteractive sudo powermetrics on macOS")
+    parser.add_argument("--min-gpu-mhz", type=float,
+                        help="Exclude phases below this active GPU frequency or without valid coverage (requires --gpu-clock)")
     args = parser.parse_args()
     if args.max_gpu_pct is not None and not 0 <= args.max_gpu_pct <= 100:
         parser.error("--max-gpu-pct must be between 0 and 100")
+    if args.min_gpu_mhz is not None:
+        if not args.gpu_clock:
+            parser.error("--min-gpu-mhz requires --gpu-clock")
+        if not math.isfinite(args.min_gpu_mhz) or args.min_gpu_mhz <= 0:
+            parser.error("--min-gpu-mhz must be positive and finite")
     decode = read_ids(args.decode_ids_file, parser) if args.decode_ids_file else DECODE.split(",")
     n = len(decode)
     if args.repeat < 1 or args.warmup < 1 or not all(1 <= length <= 4096 - n for length in args.lengths):
