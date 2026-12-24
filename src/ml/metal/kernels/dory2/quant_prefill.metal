@@ -10,7 +10,7 @@ static inline float dory2_k_half(device const uchar* p) {
 
 enum Dory2KFormat { Dory2Q4K, Dory2Q6K };
 
-template<Dory2KFormat Format, uint Vectors>
+template<Dory2KFormat Format, uint Vectors, bool FloatOffset = false>
 static inline void dory2_k_decode(device const uchar* row, uint k, uint offset,
                                   thread float4 (&values)[Vectors]) {
     const uint within = (k + offset) & 255u;
@@ -52,26 +52,32 @@ static inline void dory2_k_decode(device const uchar* row, uint k, uint offset,
         for (uint v = 0; v < Vectors; ++v) {
             const uint lo = (as_type<uint>(ushort2(low[v])) >> ((quarter / 2u) * 4u)) & 0x0f0f0f0fu;
             const uint hi = (as_type<uint>(ushort2(high[v])) >> (quarter * 2u)) & 0x03030303u;
-            values[v] = scale * float4(int4(as_type<uchar4>(lo | (hi << 4u))) - 32);
+            const uchar4 codes = as_type<uchar4>(lo | (hi << 4u));
+            // The six-bit codes and the centered values are exact in FP32.
+            if (FloatOffset) values[v] = scale * (float4(codes) - 32.0f);
+            else values[v] = scale * float4(int4(codes) - 32);
         }
     }
 }
 
 // Each SIMD group multiplies one part of the C-by-T tile. All threads
 // in a group must use the same format and reach every barrier together.
-template<Dory2KFormat Format, uint C, uint T, bool Relu2 = false>
+template<Dory2KFormat Format, uint C, uint T, bool Relu2 = false, bool DirectInput = false>
 static inline void dory2_k_tile(
     device const uchar* weights, device const float* input, device float* output,
     uint width, uint rows, uint tokens, uint stride, uint3 group,
     uint tid, ushort simd, threadgroup float* weight_tiles) {
-    constexpr uint step = 32u, threads = 4u * T;
+    // The Q6_K down projection can use all 16 KiB for weights. Each
+    // thread decodes one 16-value sub-block with a single signed scale.
+    static_assert(!DirectInput || (Format == Dory2Q6K && C == 64u && T == 64u && !Relu2),
+                  "Direct input requires the 64x64 Q6_K tile");
+    constexpr uint step = DirectInput ? 64u : 32u, threads = 4u * T;
     constexpr uint threads_per_channel = threads / C;
     constexpr uint weights_per_thread = step / threads_per_channel;
     constexpr uint vectors = weights_per_thread / 4u;
     constexpr uint wfrags = T == 8u ? C / 8u : C / 16u;
     constexpr uint xfrags = T == 8u ? 1u : 2u;
-    // In the 64-token tile, stage adjacent 8-wide K fragments side by side.
-    // Only the scratch pitch changes. The MMA loop still visits K in order.
+    // The 64-token tile consumes adjacent 8-wide K fragments in pairs.
     constexpr uint input_pitch = T == 64u ? 16u : 8u;
     static_assert((C == 16u && (T == 8u || T == 16u)) ||
                   ((C == 32u || C == 64u) && T == 32u) || (C == 64u && T == 64u), "Unsupported Dory K tile");
@@ -89,7 +95,6 @@ static inline void dory2_k_tile(
     const device uchar* wrow = weights + ulong(min(first_channel + weight_row, rows - 1u)) * row_bytes;
     const device float* xrow = input + ulong(min(first_token + input_row, tokens - 1u)) * width;
     threadgroup float* ws = weight_tiles + (weight_k / 8u * (C / 8u) + weight_row / 8u) * 64u + weight_row % 8u;
-    threadgroup float* xs = input_tiles + (input_k / input_pitch * T + input_row) * input_pitch + input_k % input_pitch;
 
     simdgroup_float8x8 acc[xfrags * wfrags];
     #pragma unroll
@@ -98,7 +103,7 @@ static inline void dory2_k_tile(
 
     for (uint k = 0; k < width; k += step) {
         float4 decoded[vectors];
-        dory2_k_decode<Format, vectors>(wrow, k, weight_k, decoded);
+        dory2_k_decode<Format, vectors, DirectInput>(wrow, k, weight_k, decoded);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for (uint v = 0; v < vectors; ++v) {
@@ -106,11 +111,15 @@ static inline void dory2_k_tile(
             for (uint lane = 0; lane < 4u; ++lane)
                 ws[(v / 2u) * (C / 8u) * 64u + (v % 2u * 4u + lane) * 8u] = decoded[v][lane];
         }
-        // Stage weights before loading activations to shorten register lifetimes.
-        const device packed_float4* x = reinterpret_cast<device const packed_float4*>(xrow + k + input_k);
-        const float4 left = float4(x[0]), right = float4(x[1]);
-        *reinterpret_cast<threadgroup packed_float4*>(xs) = packed_float4(left);
-        *reinterpret_cast<threadgroup packed_float4*>(xs + 4u) = packed_float4(right);
+        if (!DirectInput) {
+            threadgroup float* xs = input_tiles + (input_k / input_pitch * T + input_row) * input_pitch
+                                    + input_k % input_pitch;
+            // Stage weights before loading activations to shorten register lifetimes.
+            const device packed_float4* x = reinterpret_cast<device const packed_float4*>(xrow + k + input_k);
+            const float4 left = float4(x[0]), right = float4(x[1]);
+            *reinterpret_cast<threadgroup packed_float4*>(xs) = packed_float4(left);
+            *reinterpret_cast<threadgroup packed_float4*>(xs + 4u) = packed_float4(right);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // Pair adjacent K fragments within a 16-wide activation panel.
@@ -120,7 +129,8 @@ static inline void dory2_k_tile(
         #pragma unroll
         for (uint panel = 0; panel < step / input_pitch; ++panel) {
             const threadgroup float* wsrc0 = weight_tiles + (panel * parts * (C / 8u) + channel_base / 8u) * 64u;
-            const threadgroup float* xsrc0 = input_tiles + (panel * T + token_base) * input_pitch;
+            const threadgroup float* xsrc0 = DirectInput ? nullptr :
+                input_tiles + (panel * T + token_base) * input_pitch;
             if (parts == 1u) {
                 simdgroup_float8x8 w[wfrags], a[xfrags];
                 #pragma unroll
@@ -132,15 +142,26 @@ static inline void dory2_k_tile(
                     simdgroup_multiply_accumulate(acc[i], a[i / wfrags], w[i % wfrags], acc[i]);
             } else {
                 const threadgroup float* wsrc1 = wsrc0 + (C / 8u) * 64u;
-                const threadgroup float* xsrc1 = xsrc0 + 8u;
+                const threadgroup float* xsrc1 = DirectInput ? nullptr : xsrc0 + 8u;
                 // The mixed GDP kernel on M2 Max favors streaming weights
                 // for Q6_K and activations for Q4_K.
                 if (Format == Dory2Q6K) {
                     simdgroup_float8x8 a0[xfrags], a1[xfrags];
-                    #pragma unroll
-                    for (uint i = 0; i < xfrags; ++i) {
-                        simdgroup_load(a0[i], xsrc0 + i * 8u * input_pitch, input_pitch);
-                        simdgroup_load(a1[i], xsrc1 + i * 8u * input_pitch, input_pitch);
+                    if (DirectInput) {
+                        const device float* xs0 = input + ulong(first_token + token_base) * width
+                                                  + k + panel * input_pitch;
+                        const device float* xs1 = xs0 + 8u;
+                        #pragma unroll
+                        for (uint i = 0; i < xfrags; ++i) {
+                            simdgroup_load(a0[i], xs0 + i * 8u * width, width);
+                            simdgroup_load(a1[i], xs1 + i * 8u * width, width);
+                        }
+                    } else {
+                        #pragma unroll
+                        for (uint i = 0; i < xfrags; ++i) {
+                            simdgroup_load(a0[i], xsrc0 + i * 8u * input_pitch, input_pitch);
+                            simdgroup_load(a1[i], xsrc1 + i * 8u * input_pitch, input_pitch);
+                        }
                     }
                     #pragma unroll
                     for (uint j = 0; j < wfrags; ++j) {
@@ -219,6 +240,15 @@ kernel void dory2_k_project(
     constant uint& stride [[buffer(6)]], uint3 group [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]], ushort simd [[simdgroup_index_in_threadgroup]]) {
     threadgroup float scratch[(C + T) * 32u];
+    // Direct matrix loads need eight real rows per fragment. Keep edge
+    // replication in the staged path for a partial final token tile.
+    constexpr uint ffn_width = 12288u;
+    if (Format == Dory2Q6K && !Relu2 && C == 64u && T == 64u &&
+        width == ffn_width && (group.y + 1u) * T <= tokens) {
+        dory2_k_tile<Dory2Q6K, 64, 64, false, true>(weights, input, output, ffn_width, rows, tokens, stride,
+                                                   group, tid, simd, scratch);
+        return;
+    }
     dory2_k_tile<Format, C, T, Relu2>(weights, input, output, width, rows, tokens, stride,
                                       group, tid, simd, scratch);
 }

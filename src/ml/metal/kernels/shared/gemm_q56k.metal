@@ -651,7 +651,8 @@ constant short MV6_NSG = 2;
 constant short MV6_NR0 = 1;
 
 // GEMV for Q6_K. Direct port of llama.cpp kernel_mul_mv_q6_K_f32_impl.
-kernel void simd_mv_q6k_f32(
+template <bool PackedScales>
+kernel void simd_mv_q6k_f32_impl(
     device const uint8_t* w_raw   [[buffer(0)]],
     device const float*   x       [[buffer(1)]],
     device       float*   output  [[buffer(2)]],
@@ -706,7 +707,16 @@ kernel void simd_mv_q6k_f32(
             device const uint8_t * q1 = blk->ql + q_offset_l;
             device const uint8_t * q2 = q1 + 32;
             device const uint8_t * qh = blk->qh + q_offset_h;
-            device const int8_t  * sc = blk->scales + is;
+            char4 sc;
+            if (PackedScales) {
+                // Adjacent 210-byte Q6_K blocks are only halfword aligned.
+                // Select the same byte from each pair of signed sub-block scales.
+                const ushort4 words = ushort4(*reinterpret_cast<device const packed_ushort4*>(blk->scales + 8 * ip));
+                sc = as_type<char4>(uchar4(words >> ushort4((l0 / 16) * 8)));
+            } else {
+                device const int8_t* scales = blk->scales + is;
+                sc = char4(scales[0], scales[2], scales[4], scales[6]);
+            }
             device const half    * dh = &blk->d;
 
             float4 sums = {0.f, 0.f, 0.f, 0.f};
@@ -717,8 +727,8 @@ kernel void simd_mv_q6k_f32(
                 sums[3] += yl[4*l + 3] * ((int8_t)((q2[l]  >> 4) | ((qh[l] & kmask4) >> 2)) - 32);
             }
 
-            sumf[row] += dh[0] * (sums[0] * sc[0] + sums[1] * sc[2] +
-                                  sums[2] * sc[4] + sums[3] * sc[6]);
+            sumf[row] += dh[0] * (sums[0] * sc[0] + sums[1] * sc[1] +
+                                  sums[2] * sc[2] + sums[3] * sc[3]);
         }
     }
 
@@ -729,6 +739,11 @@ kernel void simd_mv_q6k_f32(
         }
     }
 }
+
+using Q6KMatVec = void(device const uint8_t*, device const float*, device float*,
+                       constant uint&, constant uint&, constant uint&, uint3, ushort, ushort);
+template [[host_name("simd_mv_q6k_f32")]] kernel Q6KMatVec simd_mv_q6k_f32_impl<false>;
+template [[host_name("simd_mv_q6k_f32_packed")]] kernel Q6KMatVec simd_mv_q6k_f32_impl<true>;
 
 // Same arithmetic as simd_mv_q6k_f32, but folds the final residual add into
 // the output write. Used by the decode FFN-down path to remove one add kernel.

@@ -77,16 +77,17 @@ require "spec"
               decoded[row] = ML::GGUF::Dequant.dequantize(bytes, info.type, width)
             end
             counts = [1, 5, 7, 8, 16, 33, 64, 97, 256]
-            # Probe every code in two consecutive blocks, including the
-            # second Q6_K block at a byte offset of 210 from the first.
+            # Probe two consecutive blocks at both Q6_K alignments. For
+            # FFN down, exercise the last four K panels of the final block.
             basis_size = 2 * 256
-            counts << basis_size if name.in?({"blk.0.ssm_alpha.weight", "blk.0.attn_v.weight"})
+            basis_start = name == "blk.1.ffn_down.weight" ? width - basis_size : 0
+            counts << basis_size if name.in?({"blk.0.ssm_alpha.weight", "blk.0.attn_v.weight", "blk.1.ffn_down.weight"})
             counts.each do |count|
               stride = rows + 11
               inp = Array(Float32).new(QPREFIX + count * width + QPREFIX, QGUARD)
               if count == basis_size
                 inp.fill(0.0_f32, QPREFIX, count * width)
-                count.times { |i| inp[QPREFIX + i * width + i] = 1.0_f32 }
+                count.times { |i| inp[QPREFIX + i * width + basis_start + i] = 1.0_f32 }
               else
                 (count * width).times do |i|
                   inp[QPREFIX + i] = (((i.to_i64 * 73 + (i // 11) * 29) % 1009) - 504).to_f32 / 509.0_f32
@@ -116,8 +117,9 @@ require "spec"
                 count.times do |t|
                   channels.each do |row|
                     if count == basis_size
-                      unless actual[QPREFIX + t * stride + row] == decoded[row][t]
-                        raise "#{name} code mismatch channel=#{row} block=#{t // 256} index=#{t % 256}"
+                      k = basis_start + t
+                      unless actual[QPREFIX + t * stride + row] == decoded[row][k]
+                        raise "#{name} code mismatch channel=#{row} block=#{k // 256} index=#{k % 256}"
                       end
                       next
                     end
@@ -208,7 +210,7 @@ require "spec"
         weights = ML::Dory2::Metal::Weights.new(ENV["DORY2_Q4_GGUF"])
         begin
           panel_probe = 2 * 64 + 3
-          { {1, panel_probe}, {36, panel_probe}, {36, 1} }.each do |block, n|
+          { {1, 1}, {1, 64}, {1, panel_probe}, {36, panel_probe}, {36, 1} }.each do |block, n|
             name = "blk.#{block}.ffn_down.weight"
             weights.inspector.tensor(name).type.q6_k?.should eq(block == 1)
             buffers = [] of ML::MetalBuffer

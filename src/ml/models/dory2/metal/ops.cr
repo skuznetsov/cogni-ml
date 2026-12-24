@@ -207,6 +207,8 @@ module ML::Dory2::Metal
             set_simd_pipeline("dory2_mv_q4_k_decode", GDP_MV, 64)
           elsif q4
             set_simd_pipeline("simd_mv_q4k_f32", Q4_MV, 64)
+          elsif !@strict_prefill && count == 1 && width == 12288 && rows == 3072
+            set_simd_pipeline("simd_mv_q6k_f32_packed", Q6_MV, 64)
           else
             set_simd_pipeline("simd_mv_q6k_f32", Q6_MV, 64)
           end

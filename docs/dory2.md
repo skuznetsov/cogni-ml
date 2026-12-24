@@ -1218,6 +1218,98 @@ The decode gain did not reproduce consistently in this longer test.
 The frequency difference in the first pair also limits attribution.
 Recheck after changing the GPU, workload, compiler or either engine.
 
+### Q6_K FFN down on M2 Max
+
+The [prefill kernel](../src/ml/metal/kernels/dory2/quant_prefill.metal)
+loads FP32 activation fragments directly from device memory for full
+64-token tiles of the 12288-wide Q6_K projection. That leaves all 16 KiB
+of threadgroup memory for a 64×64 weight panel. Each thread unpacks the
+16 values governed by one signed scale. Centering six-bit codes in FP32
+is exact. The accumulator still visits the same eight-wide K fragments
+in order. A partial final tile uses the original 32-wide step and
+replicates valid input rows. Staging both operands at K=64 and expanding
+the weight panel to K=128 both lost to the original kernel in screening.
+
+For [single-token FFN down](../src/ml/models/dory2/metal/ops.cr), the
+[packed GEMV](../src/ml/metal/kernels/shared/gemm_q56k.metal) loads four
+pairs of signed scales with a two-byte-aligned read. Each lane selects
+the low or high byte of all four pairs. This preserves the 210-byte
+GGUF block stride and the original FP32 reduction. Strict mode keeps
+the scalar scale loads.
+
+A local release harness alternated pipelines in one process against
+`12ed14c1`. Each repetition timed one Metal command buffer. The table
+shows the best mean GPU time per dispatch for each variant, with the
+active MHz measured over that repetition's submit-to-completion window.
+The prefill case used block 1. Decode rotated blocks 1, 3, 6 and 8.
+Both series started at 0,0,0 percent device utilization. The comparisons
+below use only phase winners at or above 1370 MHz, about 98% of the
+observed 1398 MHz maximum on this M2 Max.
+
+| Projection | Dispatches per repeat | Control at MHz | Candidate at MHz | Throughput gain |
+|:---|---:|---:|---:|---:|
+| 1024-token prefill | 105 | 9.1870 ms at 1398.0 | 8.4526 ms at 1397.1 | 8.69% |
+| Single-token decode | 9056 | 99.038 µs at 1398.0 | 98.226 µs at 1394.5 | 0.83% |
+
+The [projection checks](../spec/dory2_quant_metal_spec.cr) compare
+every output bit against narrow prefill or strict decode, including
+64 and 131 tokens. A one-hot probe checks the last two Q6_K blocks
+against CPU dequantization on five channels with a padded output pitch.
+Reusing the first activation fragment in the second multiply failed at
+the first output of the 64-token case. Always selecting the low scale
+byte failed at the first output of the single-token case.
+
+The shared scalar entry point also ran against its previous source on
+the output head and grouped GDP projections. Outputs and guard regions
+matched bit for bit. Best head times were 0.9234 ms at 1393.9 MHz
+versus 0.9253 ms at 1394.0 MHz before the change. Best grouped times
+were 99.948 µs at 1396.0 MHz versus 99.724 µs at 1397.0 MHz.
+
+For the full L=2 graph, the [matched runner](../scripts/dory2_reference/bench_prefill.py)
+measured the same Q4_K_M [code fixture](#word-unpacking-for-q4_k-and-q6_k-prefill)
+with its first 128 IDs as forced continuation. Each engine ran in a
+fresh process with one warmup and three timed repetitions. The control
+was rebuilt from `12ed14c1`. Rows are in launch order, with at least
+20 seconds between processes at 2048 and 30 seconds at 3968. Each rate
+is the best tok/s for its phase followed by the active GPU MHz for that
+repetition. All twelve fastest phases cleared the clock floor. Clock
+samples covered 90.1–97.0% of the winning phase windows. Utilization
+reached 100% during the runs.
+
+| Prompt | Engine | GPU % before launch | Prefill at MHz | Decode at MHz |
+|---:|:---|:---|---:|---:|
+| 2048 | Native | 0,0,0 | 812.25 at 1385.5 | 60.87 at 1397.7 |
+| 2048 | Control | 0,0,0 | 802.32 at 1390.7 | 62.29 at 1397.9 |
+| 2048 | llama.cpp Flash | 0,4,4 | 683.92 at 1379.4 | 54.97 at 1398.0 |
+| 3968 | Control | 0,0,0 | 772.59 at 1374.2 | 56.70 at 1395.9 |
+| 3968 | Native | 0,0,0 | 791.91 at 1388.3 | 56.92 at 1397.1 |
+| 3968 | llama.cpp Flash | 0,0,7 | 677.10 at 1384.0 | 53.54 at 1398.0 |
+
+Native prefill gained 1.24% and 2.50% over the control. The 3968-token
+winner also ran at a 1.03% higher clock. Decode fell 2.28% at 2048 and
+rose 0.39% at 3968. A separate within-process test changed only the
+FFN down GEMV pipeline and used the same 2048-token prefill in both arms.
+It reset state before each run, alternated order and compared the full
+prefill and final decode logit rows bit for bit. The best 128-step rates
+were 61.55 tok/s at 1398.0 MHz with packed scales and 60.42 tok/s at
+1397.7 MHz with scalar loads. The process-level results do not establish
+a consistent decode improvement. Recheck these measurements after a
+change to the GPU, compiler, weights, prompt or runtime.
+
+The [release replay](#word-unpacking-for-q4_k-and-q6_k-prefill) matched
+all 228 FP32 logit rows against the previous native Q4_K_M digest.
+The real 3968-token prefix plus 128 forced steps matched all 129 rows
+through position 4096. The seven free-running chats matched all 37
+generated and stop IDs from llama.cpp Flash. These checks cover a fixed
+quantization and fixture set. BF16 remains the separate quality reference.
+
+The [graph profiler](../scripts/dory2_reference/profile_graph.cr) on
+2048 + 32 tokens matched the unsampled run on all 33 rows. Q6_K FFN down
+accounted for 17.18% of summed prefill pass ticks and 15.14% of decode
+ticks. FFN up took 22.31% of prefill ticks and the two grouped GDP
+projection variants together took 27.89%. The sampled graph separates
+dispatches and serves only to locate costs.
+
 ## Greedy self-speculation experiment
 
 The separate [decoder](../src/ml/models/dory2/metal/speculative.cr)
