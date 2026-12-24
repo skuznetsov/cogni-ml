@@ -120,7 +120,7 @@ require "spec"
         begin
           {"blk.0.", "blk.7."}.each_with_index do |prefix, index|
             weights.inspector.tensor(prefix + "attn_v.weight").type.q6_k?.should eq(index == 0)
-            {7, 13, 33, 65}.each do |n|
+            {1, 7, 13, 33, 65}.each do |n|
               buffers = [] of ML::MetalBuffer
               begin
                 x = Array(Float32).new(QPREFIX + n * 3072) { |i| (i % 103 - 51).to_f32 / 63 }

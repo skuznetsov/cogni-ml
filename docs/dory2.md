@@ -549,6 +549,50 @@ reproduced the initial Q4_K_M results. The Metal and reference suite
 passed all 34 examples. The CPU-only suite passed all 21. Recheck on a
 different export, loop budget, device, compiler or dispatch change.
 
+### Grouped Q4_K_M decode
+
+The follow-up to `46c6e8f9` routes the Q4_K matrices in each GDP layer
+through [one single-token grid](../src/ml/metal/kernels/dory2/gdp_q4_decode.metal).
+Four adjacent output rows belong to each threadgroup. Promoted V uses the
+existing Q6_K GEMV in a separate dispatch. The shared Q4_K GEMV entry point
+and the Dory2 grid call the same inline function. Strict mode retains the
+separate dispatches. The single-row projection test checks every output bit
+on a Q4_K and a mixed GDP layer. Three real Qwen3.5 Q4_K projection checks
+also passed with the shared shader.
+
+~~~sh
+scripts/run_safe.sh "$(command -v crystal)" 180 12000 spec spec/qwen35_metal_spec.cr \
+  -e matmul_q4k --link-flags "$LINK"
+~~~
+
+A local A/B harness toggled only single-token grouping in two L=2
+sessions. It alternated their order each token, forcing the first 272 IDs
+of the code fixture after each prefix. All 544 pairs of FP32 logit rows
+matched bitwise, including 16 warmup steps per prefix. After warmup the
+grouped path won 241/256 wall-time pairs at 28 tokens and 239/256 at
+2048. The upper median of separate / grouped time was 1.050× and 1.047×,
+respectively. The integrated build passed 34 Metal and reference tests
+and 21 CPU-only tests. Replaying the five Q4_K_M traces again matched
+195/195 greedy IDs in both oracle modes, with 195/195 ordered top fives
+for serial and 170/195 for batched. All seven Q4_K_M chats still matched.
+
+The final release build repeated the [128-step comparison](#matched-performance).
+Use the same 2048-ID code fixture, L=2, FP16 per-loop KV, Q4_K_M weights,
+4096 context and flash-enabled oracle. CPU idle was 73.4% and 79.44% at
+the endpoints. System-wide free memory was 91% at both endpoints.
+
+| Prompt | Native prefill min / median ms | Reference min / median ms | Native / reference prefill tok/s | Native / reference decode tok/s |
+|---:|---:|---:|---:|---:|
+| 28 | 87.26 / 87.34 | 113.15 / 113.35 | 320.60 / 247.02 | 59.50 / 52.49 |
+| 256 | 412.47 / 413.42 | 407.85 / 409.17 | 619.22 / 625.65 | 62.42 / 53.66 |
+| 2048 | 3345.22 / 3345.85 | 2984.68 / 2985.00 | 612.10 / 686.10 | 58.50 / 53.17 |
+
+The native build led decode by 10–16% in these tests. At 2048, the native
+prefill rate was 10.8% below the oracle. Absolute rates varied between
+runs. The 1007/59 target remains open on this fixture. Repeat both the full
+comparison and the single-row checks if the shared arithmetic, group sizes,
+projection shapes, compiler, hardware, loop count or weights change.
+
 ## Greedy self-speculation experiment
 
 The separate [decoder](../src/ml/models/dory2/metal/speculative.cr)

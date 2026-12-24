@@ -156,16 +156,11 @@ void dequantize_q4_K_fn(device const block_q4_K *xb, short il, thread half4x4 & 
 constant short MV_NSG = 2;   // simdgroups per threadgroup
 constant short MV_NR0 = 2;   // output rows per simdgroup (amortize y loads)
 
-kernel void simd_mv_q4k_f32(
-    device const uint8_t* w_raw   [[buffer(0)]],
-    device const float*   x       [[buffer(1)]],
-    device       float*   output  [[buffer(2)]],
-    constant     uint&    in_dim  [[buffer(3)]],
-    constant     uint&    out_dim [[buffer(4)]],
-    constant     uint&    batch   [[buffer(5)]],
-    uint3  tgpig [[threadgroup_position_in_grid]],
-    ushort tiisg [[thread_index_in_simdgroup]],
-    ushort sgitg [[simdgroup_index_in_threadgroup]])
+// Also used by single-token grids that route whole threadgroups to
+// disjoint projections. The caller supplies a matrix-local group index.
+static inline void simd_mv_q4k_f32_impl(
+    device const uint8_t* w_raw, device const float* x, device float* output,
+    uint in_dim, uint out_dim, uint batch, uint3 tgpig, ushort tiisg, ushort sgitg)
 {
     constexpr uint16_t kmask1 = 0x3f3f;
     constexpr uint16_t kmask2 = 0x0f0f;
@@ -256,6 +251,20 @@ kernel void simd_mv_q4k_f32(
             output[n * out_dim + first_row + row] = sum;
         }
     }
+}
+
+kernel void simd_mv_q4k_f32(
+    device const uint8_t* w_raw   [[buffer(0)]],
+    device const float*   x       [[buffer(1)]],
+    device       float*   output  [[buffer(2)]],
+    constant     uint&    in_dim  [[buffer(3)]],
+    constant     uint&    out_dim [[buffer(4)]],
+    constant     uint&    batch   [[buffer(5)]],
+    uint3  tgpig [[threadgroup_position_in_grid]],
+    ushort tiisg [[thread_index_in_simdgroup]],
+    ushort sgitg [[simdgroup_index_in_threadgroup]])
+{
+    simd_mv_q4k_f32_impl(w_raw, x, output, in_dim, out_dim, batch, tgpig, tiisg, sgitg);
 }
 
 // Same arithmetic as two simd_mv_q4k_f32 launches over matching Q4_K matrices,

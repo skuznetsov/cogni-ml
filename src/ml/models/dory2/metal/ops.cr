@@ -35,6 +35,7 @@ module ML::Dory2::Metal
     private SOURCE   = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/decoder.metal") }}
     private BF16     = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/projection.metal") }}
     private Q4_MV    = {{ read_file("#{__DIR__}/../../../metal/kernels/shared/gemm_q4k.metal") }}
+    private GDP_MV   = Q4_MV + "\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
     private Q6_MV    = {{ read_file("#{__DIR__}/../../../metal/kernels/shared/gemm_q56k.metal") }}
     private QUANT_MM = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/quant_prefill.metal") }}
     private FLASH    = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_prefill.metal") }}
@@ -207,10 +208,11 @@ module ML::Dory2::Metal
       end
     end
 
-    # One grid writes all six disjoint projections. In the validated K-quant
-    # export only V can be promoted to Q6_K within this group.
+    # Only V can be promoted to Q6_K in this group. The prefill kernel
+    # handles it in place, while decode uses the dedicated Q6_K GEMV.
     def gdp_projections(prefix : String, input : Rows, mixed : Rows, z : Rows, alpha : Rows, beta : Rows) : Nil
-      if @strict_prefill || input.count == 1
+      quant = @weights.inspector.quantized?
+      if @strict_prefill || (input.count == 1 && !quant)
         project(prefix + "attn_v.weight", input, mixed.slice(0, 9216))
         project(prefix + "attn_k.weight", input, mixed.slice(9216, 1536))
         project(prefix + "attn_q.weight", input, mixed.slice(10752, 512))
@@ -227,10 +229,13 @@ module ML::Dory2::Metal
         end
       end
       c, t = tile_shape(n, 14336)
-      quant = @weights.inspector.quantized?
-      if quant
+      v_q6 = quant && @weights.inspector.tensor(prefix + "attn_v.weight").type.q6_k?
+      if n == 1
+        project(prefix + "attn_v.weight", input, mixed.slice(0, 9216)) if v_q6
+        set_simd_pipeline("dory2_gdp_q4_k_decode", GDP_MV, 64)
+      elsif quant
         t = 64 if c == 64 && n >= 64
-        dtype = @weights.inspector.tensor(prefix + "attn_v.weight").type.q6_k? ? "q6_k" : "q4_k"
+        dtype = v_q6 ? "q6_k" : "q4_k"
         set_simd_pipeline("dory2_gdp_#{dtype}_mm_#{c}x#{t}", QUANT_MM, t * 4)
       else
         set_simd_pipeline("dory2_gdp_mm_#{c}x#{t}", MATRIX, t * 4)
@@ -251,9 +256,15 @@ module ML::Dory2::Metal
       {mixed, z, alpha, beta}.each_with_index do |matrix, i|
         matrix.storage.bind(@encoder, 7 + i, ML::Metal::BufferAccess::Write)
       end
-      @encoder.set_value(n.to_u32, 11)
-      groups = 14336 // c + (96 + c - 1) // c + (288 + c - 1) // c
-      @encoder.dispatch_threadgroups({groups, (n + t - 1) // t, 1}, {t * 4, 1, 1})
+      if n == 1
+        @encoder.set_value(v_q6 ? 0_u32 : 1_u32, 11)
+        channels = 14336 + 96 + 288 - (v_q6 ? 9216 : 0)
+        @encoder.dispatch_threadgroups({channels // 4, 1, 1}, {64, 1, 1})
+      else
+        @encoder.set_value(n.to_u32, 11)
+        groups = 14336 // c + (96 + c - 1) // c + (288 + c - 1) // c
+        @encoder.dispatch_threadgroups({groups, (n + t - 1) // t, 1}, {t * 4, 1, 1})
+      end
     end
 
     def linear(name : String, input : View | Rows, output : View | Rows) : Nil
