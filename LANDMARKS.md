@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab drape separation, 2026-12-23]
+
+[Signed bend and fixed-endpoint reversals](docs/scene_drape_probe.md).
+Under independent drape plus in-plane roll, local subtraction ranked
+70/108 Qwen and 62/108 Ideogram loose tops first vs 66 and 70 for
+matched classifier augmentation. With the endpoint held fixed, Ideogram
+ordered 36/36 synthetic reversal pairs but recovered both signs on
+17/36. Qwen reached 14 and 1. Comparative sensitivity is insufficient
+for absolute attachment. Keep offline. Next test zero anchoring and
+paired supervision on unseen profiles. Recheck after changing fixtures,
+VAE fields or readout.
+
 ### [Scene Lab loose bodice readout, 2026-12-23]
 
 [Local VAE patches without a blank frame](docs/scene_bodice_probe.md).
