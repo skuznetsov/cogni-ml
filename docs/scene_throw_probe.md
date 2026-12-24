@@ -207,6 +207,63 @@ all 8-bit channels) are 1.218, 8.862 and 15.685. The early similarity
 is present before decoding. Neither metric identifies the stone or
 isolates the cause of the delay.
 
+## Does an explicit grip in the reference delay release?
+
+A is the skipping-stones trial above. B deletes exactly the sentence
+“The stone is still held firmly in his throwing hand before the throw.”
+from the reference and keeps the action caption byte-identical. The
+reference conditions the initial cache write at all 54 blocks. The
+eight subsequent denoising evaluations read this cache with the same
+action embeddings. The reference changes from 62 to 48 attended rows
+after the template crop. This is a test of deleting the sentence, with
+both its meaning and cache length changing together.
+
+The paired check compares the photo, clean image latent, seed, history
+and initial noise digests, schedule, encoder settings, action embeddings,
+decoder binary and decoder noise/rotary tables. Each saved sample is
+checked against its last step and the decoder input reconstructed from
+the five overlap planes and thirty generated planes. The gallery checks
+MP4 digests, frame counts and timestamps. All observations below use
+zero-based frames at 24 fps. They refer to the generated videos only.
+
+Count release at the first visible gap after contact with a continuous
+candidate over subsequent frames. A stone entering through the right
+edge or appearing in the water gives no release time. Separate the
+initial direction from later drift. A steep upward toss can end to the
+right of the hand without producing a low rightward throw.
+
+| Seed | With grip (A) | Without grip (B) |
+| --- | --- | --- |
+| 9017 | Gap near 106 (4.42 s), steep rise. | Gap near 61 (2.54 s), roughly 45 frames earlier. The disc rises nearly vertically, drifts right, grows and blurs on descent. |
+| 35161 | A separate disc travels right to left. | A disc enters from the right near 70, crosses in front of the man and reaches the water near 104–106. The fingers still contain a dark shape. No observable release. |
+| 52489 | Disconnected appearances above the hand and near the water. | A spot is airborne at frame 1, then disappears. A disc appears below the hand at 67, crosses the fingers at 69–71 and continues upwards. Starting the review at 70 would suggest a false release. |
+
+We reviewed all 360 new frames. Only 9017 has an identifiable release
+in both arms, so its time difference is the only paired timing result.
+No arm establishes a continuous low rightward launch followed by two
+skips. All three pairs match the controlled inputs and diverge after the
+first update and at every subsequent step. That divergence confirms an
+effect on the generation, without localizing it to a particular head
+or separating semantics from length. All twelve B gallery stills matched
+the indexed frames decoded sequentially from the final videos.
+
+For 9017 in B the approximate centres in 416 × 416 pixels are (54, 255)
+at 61, (58, 194) at 75 and (82, 143) at 100. For 35161 in B they are
+(332, 273) at 80 and (110, 309) at 100. These are rounded centroids of
+the dark regions identified during review, with the vertical axis
+increasing downwards. For reproducibility, take the largest 8-connected
+component in each half-open crop of the sequentially decoded OpenCV
+grayscale frame. The respective (x0, y0, x1, y1, gray < threshold)
+tuples are (33,234,86,275,41), (35,163,95,235,45), (35,120,119,201,49),
+(298,238,362,300,34) and (76,289,150,329,39). These local measurements
+check the sign of motion. They supply no information to the generator.
+
+A future length-matched control could replace the sentence with
+“The man wears dark sunglasses and the lake is surrounded by green trees.”
+The pinned HyNomas prompt helper produced the same 62 attended rows and
+identical attention mask as A, with changes limited to token IDs at
+positions 135–146. Only the tokenizer was tested for this control.
+
 ## Reproduction
 
 Use this worktree on Apple Silicon with the existing native objects,
@@ -299,3 +356,35 @@ to an object with `sha256` (the MP4 digest), `frames` (four strictly increasing
 `[zero_based_index, label]` pairs), and `note` (manual observations). The
 gallery checks timestamps and video hashes, then extracts the PNGs by
 sequential decoding. Review data never enters the sampler.
+
+### Replaying the paired grip-caption ablation
+
+Use the completed control `V` above and a new directory name `W`. Retain
+the same decoder executable for both arms. If it was removed, reproduce
+its original build at the original path and verify the binary digest
+against A before decoding. The compiled binary can depend on the build
+path. The prepare command reads the control photo from the seed folders.
+
+```sh
+"$py" scripts/scene_skip_pair.py prepare "$V" "$W" || exit 1
+cp "$V/9017/reference.npy" "$V/9017/reference.json" "$W/9017/" || exit 1
+scripts/run_safe.sh "$TP" 600 54000 scripts/hy_box_prompt_encode.py "$W/9017" || exit 1
+cmp "$V/9017/action.text.npy" "$W/9017/action.text.npy" || exit 1
+for seed in 9017 35161 52489; do
+  if [ "$seed" != 9017 ]; then
+    cp "$W/9017/reference.npy" "$W/9017/reference.json" "$W/9017/"*.text.* "$W/$seed/" || exit 1
+  fi
+  mkdir "$W/$seed/native" || exit 1
+  cp "$V/9017/native/decode" "$V/9017/native/build.json" "$W/$seed/native/" || exit 1
+  for stage in sample decode; do
+    scripts/run_safe.sh "$TP" 1800 56000 scripts/scene_throw_hy.py "$stage" "$W/$seed" --allow-gpu || exit 1
+  done
+done
+"$py" scripts/scene_skip_pair.py check "$V" "$W" || exit 1
+"$py" scripts/scene_skip_gallery.py "$W" --baseline "$V"
+```
+
+Open `$W/gallery/index.html` with both experiment directories in place.
+Both players seek to the same frame when paused. During playback the
+page periodically corrects drift. Use the step buttons for timing. Each
+arm accepts its own optional, video-hash-bound `review.json` as above.
