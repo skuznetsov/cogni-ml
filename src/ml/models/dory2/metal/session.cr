@@ -212,8 +212,7 @@ module ML::Dory2::Metal
         gdp(op, prefix, layer, x, delta, trace)
       in .mlp?
         ff = rows(:ffn, n)
-        op.project(prefix + "ffn_up.weight", x, ff)
-        op.map("dory2_relu2", ff)
+        op.ffn_up(prefix + "ffn_up.weight", x, ff)
         op.project(prefix + "ffn_down.weight", ff, delta)
       in .attention?
         q = rows(:mixed, n).slice(0, 3072)

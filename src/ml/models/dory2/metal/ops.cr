@@ -126,6 +126,19 @@ module ML::Dory2::Metal
       project_rows(name, input.storage, output.storage, input.count, output.stride)
     end
 
+    def ffn_up(name : String, input : Rows, output : Rows) : Nil
+      unless input.count == output.count && input.width == 3072 && input.stride == input.width &&
+             output.width == 12288 && output.stride == output.width && input.storage.buffer != output.storage.buffer
+        raise ArgumentError.new("Invalid Dory2 FFN rows")
+      end
+      if !@strict_prefill && input.count >= 64 && @weights.inspector.tensor(name).type.q4_k?
+        project_rows(name, input.storage, output.storage, input.count, output.stride, relu2: true)
+      else
+        project(name, input, output)
+        map("dory2_relu2", output)
+      end
+    end
+
     # On M2 Max a narrow grid underfills the GPU. Small tiles improve
     # occupancy on short prompts, while wide tiles amortize activation loads.
     private def tile_shape(count : Int32, rows : Int32)
@@ -148,7 +161,7 @@ module ML::Dory2::Metal
       @encoder.set_pipeline(pipeline)
     end
 
-    private def project_rows(name : String, input : View, output : View, count : Int32, stride : Int32) : Nil
+    private def project_rows(name : String, input : View, output : View, count : Int32, stride : Int32, *, relu2 : Bool = false) : Nil
       tensor = @weights.inspector.tensor(name)
       quant = tensor.type.q4_k? || tensor.type.q6_k?
       unless (tensor.type.bf16? || quant) && tensor.dims.size == 2 &&
@@ -167,8 +180,13 @@ module ML::Dory2::Metal
       if quant
         if mm
           t = 64 if c == 64 && count >= 64
-          dtype = tensor.type.q4_k? ? "q4_k" : "q6_k"
-          set_simd_pipeline("dory2_#{dtype}_mm_#{c}x#{t}", QUANT_MM, t * 4)
+          if relu2
+            raise ArgumentError.new("Unsupported Dory2 ReLU squared tile") unless c == 64 && t == 64 && tensor.type.q4_k?
+            set_simd_pipeline("dory2_q4_k_mm_64x64_relu2", QUANT_MM, t * 4)
+          else
+            dtype = tensor.type.q4_k? ? "q4_k" : "q6_k"
+            set_simd_pipeline("dory2_#{dtype}_mm_#{c}x#{t}", QUANT_MM, t * 4)
+          end
         else
           # The shared kernels use out_dim as the output pitch and a row
           # ceiling. Dispatch exactly the physical rows, all full groups.

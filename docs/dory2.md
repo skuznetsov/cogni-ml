@@ -896,6 +896,34 @@ The tool requires serial dispatches, one pipeline selection per dispatch
 and stage counter support. Update the encoder hooks if the graph adds
 binding or dispatch methods. Reprofile after kernel, GPU or model changes.
 
+### FFN projection and ReLU²
+
+On the Q4_K 64×64 prefill path the up projection now writes each FP32
+accumulator tile to the existing threadgroup scratch. After a barrier,
+threads clamp and square four channels at a time during the final store.
+This removes 33 dispatches and a logical 3.09 GiB of device-buffer reads
+and writes per 1024-token L=2 chunk. Actual DRAM traffic depends on the
+cache. Short chunks below 64 tokens, other weight types and strict mode
+retain the separate activation.
+
+An M2 Max experiment alternated the execution order of a control and
+a prototype on the same [code fixture](#held-out-code-prompt), with one
+warmup pair. The median paired wall-time ratio (control over fused) was
+1.0030 at 1024 tokens (6/6 wins) and 1.0035 at 2048 (8/8). The last
+prompt logits and two forced successors matched bitwise in each pair.
+A four-way run with down projection variants was noisier, with a ratio
+of 0.9996 for up alone and 0.9973 for down plus residual. Directly
+modifying SIMD matrix elements lost all ten 1024-token pairs. Combining
+both operations with their respective decode GEMVs also lost time
+(59.83 versus 60.43 tok/s over 160 interleaved steps). These results
+support a small prefill optimization specific to this device.
+
+The [Metal test](../spec/dory2_quant_metal_spec.cr) compares all output
+bits with the separate projection and activation and checks guards on
+both sides at 1, 63, 64, 65, 131 and 256 rows. Removing the square from
+a test build failed at 64 rows. The release [replay](#replay-and-regression)
+matched all 228 vocabulary rows from `25e3199e`.
+
 ## Greedy self-speculation experiment
 
 The separate [decoder](../src/ml/models/dory2/metal/speculative.cr)

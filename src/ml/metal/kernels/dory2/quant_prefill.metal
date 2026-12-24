@@ -59,7 +59,7 @@ static inline void dory2_k_decode(device const uchar* row, uint k, uint offset,
 
 // Each SIMD group multiplies one part of the C-by-T tile. All threads
 // in a group must use the same format and reach every barrier together.
-template<Dory2KFormat Format, uint C, uint T>
+template<Dory2KFormat Format, uint C, uint T, bool Relu2 = false>
 static inline void dory2_k_tile(
     device const uchar* weights, device const float* input, device float* output,
     uint width, uint rows, uint tokens, uint stride, uint3 group,
@@ -130,7 +130,7 @@ static inline void dory2_k_tile(
         }
     }
 
-    if (first_channel + C <= rows && first_token + T <= tokens && (stride & 7u) == 0u) {
+    if (!Relu2 && first_channel + C <= rows && first_token + T <= tokens && (stride & 7u) == 0u) {
         device float* dest = output + ulong(first_token + token_base) * stride + first_channel + channel_base;
         #pragma unroll
         for (uint i = 0; i < xfrags * wfrags; ++i)
@@ -144,13 +144,26 @@ static inline void dory2_k_tile(
     for (uint i = 0; i < xfrags * wfrags; ++i)
         simdgroup_store(acc[i], weight_tiles + (token_base + i / wfrags * 8u) * C + channel_base + i % wfrags * 8u, C);
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Reuse the tile scratch to apply ReLU squared in groups of four.
+    // Modifying the matrix accumulators directly slows down the MMA loop.
+    if (Relu2) {
+        #pragma unroll
+        for (uint i = tid * 4u; i < C * T; i += threads * 4u) {
+            const uint t = first_token + i / C, c = first_channel + i % C;
+            if (t < tokens && c + 4u <= rows) {
+                const float4 v = max(float4(*reinterpret_cast<threadgroup packed_float4*>(weight_tiles + i)), 0.0f);
+                *reinterpret_cast<device packed_float4*>(output + ulong(t) * stride + c) = packed_float4(v * v);
+            }
+        }
+        return;
+    }
     for (uint i = tid; i < C * T; i += threads) {
         const uint t = first_token + i / C, c = first_channel + i % C;
         if (t < tokens && c < rows) output[ulong(t) * stride + c] = weight_tiles[i];
     }
 }
 
-template<Dory2KFormat Format, uint C, uint T>
+template<Dory2KFormat Format, uint C, uint T, bool Relu2 = false>
 kernel void dory2_k_project(
     device const uchar* weights [[buffer(0)]], device const float* input [[buffer(1)]],
     device float* output [[buffer(2)]], constant uint& width [[buffer(3)]],
@@ -158,8 +171,8 @@ kernel void dory2_k_project(
     constant uint& stride [[buffer(6)]], uint3 group [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]], ushort simd [[simdgroup_index_in_threadgroup]]) {
     threadgroup float scratch[(C + T) * 32u];
-    dory2_k_tile<Format, C, T>(weights, input, output, width, rows, tokens, stride,
-                               group, tid, simd, scratch);
+    dory2_k_tile<Format, C, T, Relu2>(weights, input, output, width, rows, tokens, stride,
+                                      group, tid, simd, scratch);
 }
 
 using Dory2KProject = void(device const uchar*, device const float*, device float*,
@@ -173,6 +186,7 @@ template [[host_name("dory2_q6_k_mm_16x16")]] kernel Dory2KProject dory2_k_proje
 template [[host_name("dory2_q6_k_mm_32x32")]] kernel Dory2KProject dory2_k_project<Dory2Q6K, 32, 32>;
 template [[host_name("dory2_q6_k_mm_64x32")]] kernel Dory2KProject dory2_k_project<Dory2Q6K, 64, 32>;
 template [[host_name("dory2_q4_k_mm_64x64")]] kernel Dory2KProject dory2_k_project<Dory2Q4K, 64, 64>;
+template [[host_name("dory2_q4_k_mm_64x64_relu2")]] kernel Dory2KProject dory2_k_project<Dory2Q4K, 64, 64, true>;
 template [[host_name("dory2_q6_k_mm_64x64")]] kernel Dory2KProject dory2_k_project<Dory2Q6K, 64, 64>;
 
 // One dispatch covers the six GDP projections. The first matrix may be Q4_K
