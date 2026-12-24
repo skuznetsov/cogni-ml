@@ -845,6 +845,57 @@ four-code masks in a separate four-session replay at 2048 IDs. After
 57.64–57.75 tok/s versus 57.81 for the existing kernel over 128 steps.
 All logits matched bitwise. The single-token kernels remain unchanged.
 
+### Whole-graph GPU profile
+
+The standalone [profiler](../scripts/dory2_reference/profile_graph.cr)
+uses a small [Metal counter bridge](../scripts/dory2_reference/profile_graph.mm)
+linked only into the diagnostic executable. It runs the L=2 session with
+the [code fixture](#held-out-code-prompt) and forces the first 32 IDs again
+after prefill. It warms up, runs an ordinary control, then repeats the same
+forward pass with [stage timestamps](https://developer.apple.com/documentation/metal/sampling-gpu-data-into-counter-sample-buffers)
+around every dispatch. Each original command still has one completion wait.
+The profiler resolves counters after that wait and checks every vocabulary
+row for finite values and bitwise agreement with the control.
+
+Use the release link flags from [replay and regression](#replay-and-regression).
+
+~~~sh
+xcrun clang++ -std=c++17 -fobjc-arc -O2 -Wall -Wextra -c \
+  scripts/dory2_reference/profile_graph.mm -o build/dory2_counters.o
+scripts/run_safe.sh "$(command -v crystal)" 180 10000 build \
+  scripts/dory2_reference/profile_graph.cr --release \
+  --link-flags "$LINK $PWD/build/dory2_counters.o" -o build/dory2_profile
+scripts/run_safe.sh build/dory2_profile 180 16384 "$DORY2_Q4_GGUF" "$FIXTURE_IDS" 2048 32
+~~~
+
+On M2 Max at `25e3199e`, all 33 rows matched. There were 1746 dispatches
+across two prefill commands and 867 per decode step. The table gives
+percentages of **summed pass durations in GPU ticks**. It groups shared
+matrix kernels by the weight actually bound at slot zero. The grouped
+GDP dispatch includes all its projections, with a separate Q6_K V GEMV
+when required. Attention includes Q/K/V, KV writes and output projection.
+
+| Stage | Prefill 2048 | Decode 32 |
+|:---|---:|---:|
+| FFN up and down projections | 44.68% | 30.61% |
+| ReLU² | 0.68% | 0.75% |
+| GDP input projections | 27.64% | 18.10% |
+| GDP convolution, normalization, updates and postprocessing | 10.32% | 10.99% |
+| GDP output projection | 5.83% | 5.04% |
+| Attention | 6.29% | 11.38% |
+| Loop adapter projections and multiplication | 2.22% | 8.18% |
+| RMSNorm and modulation | 0.50% | 5.92% |
+| Vocabulary projection and argmax | 0.04% | 5.27% |
+| Embedding, residuals and remaining loop operations | 1.80% | 3.77% |
+
+Separate compute passes perturb scheduling and can overlap. Wall time
+rose from 2604.21 to 2682.73 ms for prefill and from 552.98 to 840.87 ms
+for decode. Small dispatches are especially sensitive. Use this breakdown
+to choose experiments and the ordinary release CLI to measure speed.
+The tool requires serial dispatches, one pipeline selection per dispatch
+and stage counter support. Update the encoder hooks if the graph adds
+binding or dispatch methods. Reprofile after kernel, GPU or model changes.
+
 ## Greedy self-speculation experiment
 
 The separate [decoder](../src/ml/models/dory2/metal/speculative.cr)
