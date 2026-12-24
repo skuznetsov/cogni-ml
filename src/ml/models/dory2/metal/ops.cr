@@ -1,10 +1,11 @@
 require "./weights"
+require "./gdp_prefill"
 
 module ML::Dory2::Metal
   # A column range shared by every token in a bounded, row-major scratch
   # matrix. Packed GDP and attention projections write disjoint columns.
   struct Rows
-    MAX_COUNT = 64
+    MAX_COUNT = GDPBlock::MAX_PREFILL
     getter storage : View
     getter count : Int32
     getter width : Int32
@@ -33,9 +34,10 @@ module ML::Dory2::Metal
   struct Ops
     private SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/decoder.metal") }}
     private BF16   = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/projection.metal") }}
+    private MATRIX = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/prefill.metal") }}
     getter encoder : ML::Metal::ComputeEncoder
 
-    def initialize(@encoder, @weights : Weights)
+    def initialize(@encoder, @weights : Weights, @strict_prefill : Bool = false)
     end
 
     def kernel(name : String, *views : View) : Nil
@@ -98,6 +100,28 @@ module ML::Dory2::Metal
       project_rows(name, input.storage, output.storage, input.count, output.stride)
     end
 
+    # On M2 Max a narrow grid underfills the GPU. Small tiles improve
+    # occupancy on short prompts, while wide tiles amortize activation loads.
+    private def tile_shape(count : Int32, rows : Int32)
+      if count <= 8
+        {16, 8}
+      elsif count <= 16
+        {16, 16}
+      elsif count >= 96 || (count >= 49 && rows >= 3072) || rows >= 9216
+        {64, 32}
+      else
+        {32, 32}
+      end
+    end
+
+    private def set_matrix_pipeline(name : String, tile_tokens : Int32) : Nil
+      pipeline = ML::Metal::PipelineCache.get_or_compile(name, MATRIX)
+      unless pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= tile_tokens * 4
+        raise "Unsupported SIMD layout for #{name}"
+      end
+      @encoder.set_pipeline(pipeline)
+    end
+
     private def project_rows(name : String, input : View, output : View, count : Int32, stride : Int32) : Nil
       tensor = @weights.inspector.tensor(name)
       unless tensor.type.bf16? && tensor.dims.size == 2 &&
@@ -110,8 +134,14 @@ module ML::Dory2::Metal
       unless width % 128 == 0 && rows % 4 == 0 && weight.offset % 8 == 0 && input.offset % 16 == 0
         raise ArgumentError.new("Unaligned Dory2 projection #{name}")
       end
-      pipeline = count == 1 ? "dory2_bf16_gemv" : "dory2_bf16_prefill"
-      @encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile(pipeline, BF16))
+      mm = !@strict_prefill && count > 1 && (rows >= 1024 || count >= 96)
+      c, t = tile_shape(count, rows)
+      if mm
+        set_matrix_pipeline("dory2_mm_#{c}x#{t}", t)
+      else
+        kernel_name = count == 1 ? "dory2_bf16_gemv" : "dory2_bf16_prefill"
+        @encoder.set_pipeline(ML::Metal::PipelineCache.get_or_compile(kernel_name, BF16))
+      end
       weight.bind(@encoder, 0)
       input.bind(@encoder, 1)
       output.bind(@encoder, 2, ML::Metal::BufferAccess::Write)
@@ -122,8 +152,49 @@ module ML::Dory2::Metal
       else
         @encoder.set_value(count.to_u32, 5)
         @encoder.set_value(stride.to_u32, 6)
-        @encoder.dispatch_threadgroups({rows // 2, (count + 7) // 8, 1}, {64, 1, 1})
+        if mm
+          @encoder.dispatch_threadgroups({(rows + c - 1) // c, (count + t - 1) // t, 1}, {t * 4, 1, 1})
+        else
+          @encoder.dispatch_threadgroups({rows // 2, (count + 7) // 8, 1}, {64, 1, 1})
+        end
       end
+    end
+
+    # The 4B inspector validates these six BF16 tensors. Each tile uses its
+    # original GGUF view, without materializing concatenated weights.
+    def gdp_projections(prefix : String, input : Rows, mixed : Rows, z : Rows, alpha : Rows, beta : Rows) : Nil
+      if @strict_prefill || input.count == 1
+        project(prefix + "attn_v.weight", input, mixed.slice(0, 9216))
+        project(prefix + "attn_k.weight", input, mixed.slice(9216, 1536))
+        project(prefix + "attn_q.weight", input, mixed.slice(10752, 512))
+        project(prefix + "attn_gate.weight", input, z)
+        project(prefix + "ssm_alpha.weight", input, alpha)
+        project(prefix + "ssm_beta.weight", input, beta)
+        return
+      end
+      n = input.count
+      {input, mixed, z, alpha, beta}.each_with_index do |matrix, i|
+        width = {3072, 11264, 3072, 96, 288}[i]
+        unless matrix.width == width && matrix.stride == width && matrix.count == n && matrix.storage.offset % 16 == 0
+          raise ArgumentError.new("Invalid Dory2 GDP projection rows")
+        end
+      end
+      c, t = tile_shape(n, 14336)
+      set_matrix_pipeline("dory2_gdp_mm_#{c}x#{t}", t)
+      {"attn_v", "attn_k", "attn_q", "attn_gate", "ssm_alpha", "ssm_beta"}.each_with_index do |key, i|
+        w = @weights[prefix + key + ".weight"]
+        unless w.offset % 8 == 0 && w.size == 3072 * {9216, 1536, 512, 3072, 96, 288}[i] * 2
+          raise ArgumentError.new("Invalid Dory2 GDP projection weights")
+        end
+        w.bind(@encoder, i)
+      end
+      input.storage.bind(@encoder, 6)
+      {mixed, z, alpha, beta}.each_with_index do |matrix, i|
+        matrix.storage.bind(@encoder, 7 + i, ML::Metal::BufferAccess::Write)
+      end
+      @encoder.set_value(n.to_u32, 11)
+      groups = 14336 // c + (96 + c - 1) // c + (288 + c - 1) // c
+      @encoder.dispatch_threadgroups({groups, (n + t - 1) // t, 1}, {t * 4, 1, 1})
     end
 
     def linear(name : String, input : View | Rows, output : View | Rows) : Nil

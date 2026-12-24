@@ -12,13 +12,29 @@ require "spec"
     Slice.new(row.to_unsafe, row.size).to_unsafe_bytes.dup
   end
 
+  private def compare_dory_logits(actual : Array(Float32), expected : Array(Float32)) : Nil
+    actual.size.should eq(expected.size)
+    max_abs = delta_sq = ref_sq = 0.0
+    actual.each_with_index do |value, i|
+      ref = expected[i].to_f64
+      raise "Nonfinite Dory2 logit" unless ref.finite? && value.finite?
+      diff = value.to_f64 - ref
+      max_abs = Math.max(max_abs, diff.abs)
+      delta_sq += diff * diff
+      ref_sq += ref * ref
+    end
+    max_abs.should be <= 0.02
+    Math.sqrt(delta_sq / ref_sq).should be <= 0.0005
+  end
+
   private alias DoryRows = ML::Dory2::Metal::Rows
 
   describe DoryRows do
     it "bounds each strided column range even when later rows fit the buffer" do
-      buf = ML::MetalBuffer.new(256_i64)
+      buf = ML::MetalBuffer.new(257_i64 * 4)
       begin
-        view = ML::Dory2::View.new(buf)
+        full = ML::Dory2::View.new(buf)
+        view = full.slice(0, 64)
         rows = DoryRows.new(view, 4, 16, 16)
         part = rows.slice(4, 8).slice(3, 5)
         part[3].offset.should eq(220)
@@ -30,7 +46,7 @@ require "spec"
         expect_raises(ArgumentError) { DoryRows.new(view, 4, 8, 16) }
         expect_raises(ArgumentError) { DoryRows.new(view, 4, 16, 17) }
         expect_raises(ArgumentError) { DoryRows.new(view, 4, 17, 16) }
-        expect_raises(ArgumentError) { DoryRows.new(view, 65, 1, 1) }
+        expect_raises(ArgumentError) { DoryRows.new(full, 257, 1, 1) }
       ensure
         buf.release
       end
@@ -48,13 +64,13 @@ require "spec"
           expect_raises(ArgumentError) { DorySession.new(weights, 2, 4097) }
           a = [1, 42, 123, 456, 789]
           b = [45497, 13745, 1044, 50430, 1033]
-          first = DorySession.new(weights, 2, 5)
+          first = DorySession.new(weights, 2, 5, strict_prefill: true)
           begin
             expect_raises(IO::Error) { weights.close }
             expect_raises(IO::Error) { first.logits }
             expect_raises(ArgumentError) { first.append([1, -1]) }
             expect_raises(ArgumentError) { first.append([131072]) }
-            expect_raises(ArgumentError) { first.append(a, 65) }
+            expect_raises(ArgumentError) { first.append(a, 257) }
             expect_raises(ArgumentError) { first.append(a, trace: true) }
             first.position.should eq(0)
             first.append(a, 5).should eq(1258)
@@ -70,7 +86,7 @@ require "spec"
             first.append(a, 2).should eq(1258)
             dory_bytes(first).should eq(fresh)
             first.reset
-            second = DorySession.new(weights, 2, 5)
+            second = DorySession.new(weights, 2, 5, strict_prefill: true)
             begin
               expected = [1784, 1010, 1063, 11, 1258]
               a.each_with_index do |token, i|
@@ -92,8 +108,8 @@ require "spec"
           end
           expect_raises(IO::Error) { first.append([1]) }
 
-          # Cross both the eight-token projection tile and the command boundary.
-          long = DorySession.new(weights, 2, 66)
+          # Cross projection tiles and user-selected command boundaries.
+          long = DorySession.new(weights, 2, 66, strict_prefill: true)
           begin
             ids = Array(Int32).new(65) { |i| 137 * i + 1 }
             long.append(ids, 1)
@@ -109,6 +125,34 @@ require "spec"
             end
           ensure
             long.close
+          end
+
+          # Compare the optimized path and a subsequent decode against
+          # strict execution. Include a one-row tail and two full chunks.
+          strict = DorySession.new(weights, 2, 513, strict_prefill: true)
+          begin
+            fast = DorySession.new(weights, 2, 513)
+            begin
+              stream = Array(Int32).new(512) { |i| (i * 137 + 1) % 131072 }
+              [2, 5, 8, 9, 16, 17, 28, 32, 33, 48, 49, 64, 95, 96, 128, 255, 256, 257, 512].each do |n|
+                ids = stream.first(n)
+                strict.reset
+                fast.reset
+                fast.append(ids).should eq(strict.append(ids))
+                compare_dory_logits(fast.logits, strict.logits)
+                fast.append([42]).should eq(strict.append([42]))
+                compare_dory_logits(fast.logits, strict.logits)
+              end
+              replay = dory_bytes(fast)
+              fast.reset
+              fast.append(stream)
+              fast.append([42])
+              (dory_bytes(fast) == replay).should be_true
+            ensure
+              fast.close
+            end
+          ensure
+            strict.close
           end
         ensure
           weights.close

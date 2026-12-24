@@ -56,7 +56,7 @@ begin
   model = ""
   loops, context, chunk, limit = 2, 4096, Session::MAX_CHUNK, 32
   warmup, repeat = 1, 3
-  bench = chat = show_ids = false
+  bench = chat = show_ids = strict_prefill = false
   thinking = true
   prompt = ids = continuation = messages = nil
   parser = OptionParser.new do |p|
@@ -69,6 +69,7 @@ begin
     p.on("--ids LIST", "Exact comma-separated input IDs") { |v| ids = parse_ids(v) }
     p.on("--loops L", "Loop count 1..4 (default 2)") { |v| loops = v.to_i }
     p.on("--ctx N", "KV capacity 1..4096 (default 4096)") { |v| context = v.to_i }
+    p.on("--strict-prefill", "Preserve the single-token FP32 reduction order") { strict_prefill = true }
     p.on("--chunk N", "Prefill tokens per command 1..#{Session::MAX_CHUNK} (default #{Session::MAX_CHUNK})") { |v| chunk = v.to_i }
     p.on("--tokens N", "Maximum generated tokens including EOS (default 32)") { |v| limit = v.to_i }
     p.on("--greedy", "Greedy decoding (the only supported mode)") { }
@@ -90,9 +91,9 @@ begin
   begin
     weights = ML::Dory2::Metal::Weights.new(model)
     begin
-      session = Session.new(weights, loops, context)
+      session = Session.new(weights, loops, context, strict_prefill: strict_prefill)
       begin
-        STDERR.puts "loops=#{loops} context=#{context} kv=per_loop/f16 load_ms=#{(Time.instant - started).total_milliseconds} " \
+        STDERR.puts "loops=#{loops} context=#{context} chunk=#{chunk} strict_prefill=#{strict_prefill} kv=per_loop/f16 load_ms=#{(Time.instant - started).total_milliseconds} " \
                     "metal_allocated_bytes=#{ML::Metal::Device.instance.current_allocated_size}"
         if bench
           benchmark(session, ids.not_nil!, continuation.not_nil!, chunk, warmup, repeat)

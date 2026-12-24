@@ -41,7 +41,9 @@ check_chat() {
       return 1
     fi
   done
-  echo "$name matched=${#a[@]} generated_ids=$actual"
+  local -a input_ids
+  IFS=, read -r -a input_ids <<< "${prompt#prompt_ids=}"
+  echo "$name matched=${#a[@]} generated_ids=$actual prompt_tokens=${#input_ids[@]}"
 }
 
 cat > "$work/chat.json" <<'JSON'
@@ -53,3 +55,11 @@ check_chat code --chat --prompt 'What does Python print for print(6 * 7)? Reply 
 check_chat unicode --chat --prompt 'Repeat only this text exactly: café 😊 中文'
 check_chat multi --messages "$work/chat.json"
 check_chat explanation --chat --prompt 'Write one sentence about why the sky looks blue. Use at most 20 words.'
+
+# Retrieve a value from the middle of a prompt spanning multiple GPU commands.
+records=""
+for ((i=0; i<72; ++i)); do
+  printf -v row 'Record %02d has value %03d.\n' "$i" "$(((137 * i + 91) % 997))"
+  records+="$row"
+done
+check_chat lookup --chat --prompt "${records}What is the value of record 37? Reply with the digits only."

@@ -65,7 +65,48 @@ private def logit_bytes(session) : Bytes
   Slice.new(row.to_unsafe, row.size).to_unsafe_bytes.dup
 end
 
-private def verify(weights, dir : String) : Bool
+# Compare normal appends with the original per-token reduction. In addition
+# to short prefix replays, check a live decode from the full prompt state.
+private class PrefillComparison
+  getter count = 0
+  getter exact_top5 = 0
+  getter max_abs = 0.0
+  getter max_relative_l2 = 0.0
+  getter first_mismatch : Int32? = nil
+  getter overlap = 0
+
+  def add(actual : Array(Float32), expected : Array(Float32), greedy : Int32, pos : Int32)
+    raise "Prefill width mismatch" unless actual.size == expected.size
+    delta_sq = ref_sq = 0.0
+    actual.each_with_index do |value, i|
+      ref = expected[i].to_f64
+      raise "Nonfinite prefill logits" unless value.finite? && ref.finite?
+      diff = value.to_f64 - ref
+      delta_sq += diff * diff
+      ref_sq += ref * ref
+      @max_abs = Math.max(@max_abs, diff.abs)
+    end
+    @max_relative_l2 = Math.max(@max_relative_l2, Math.sqrt(delta_sq / ref_sq)) unless delta_sq.zero?
+    a, b = top5(actual), top5(expected)
+    raise "Prefill argmax disagrees with readback at #{pos}" unless a.first == greedy
+    @first_mismatch ||= pos unless a.first == b.first
+    @exact_top5 += 1 if a == b
+    @overlap += (a & b).size
+    @count += 1
+  end
+
+  def pass?
+    @count > 0 && @first_mismatch.nil? && @max_abs <= 0.02 && @max_relative_l2 <= 0.0005
+  end
+
+  def report
+    puts "optimized_prefill_rows=#{count} max_abs=#{max_abs} max_relative_l2=#{max_relative_l2} " \
+         "exact_top5=#{exact_top5}/#{count} overlap=#{overlap}/#{5 * count} " \
+         "first_greedy_mismatch=#{first_mismatch || "none"} pass=#{pass?}"
+  end
+end
+
+private def verify(weights, dir : String, prefixes : Bool) : Bool
   run = JSON.parse(File.read(File.join(dir, "run.json")))
   unless run["schema"].as_i == 1 && run["llama_commit"].as_s == "c7a2009584dce855eb7dece379010e89f1ceb521" &&
          run["kv_mode"].as_s == "per_loop" && run["kv_dtype"].as_s == "f16" &&
@@ -82,7 +123,9 @@ private def verify(weights, dir : String) : Bool
     manifest[name] = entry
   end
   loops = run["loops"].as_i
-  session = ML::Dory2::Metal::Session.new(weights, loops)
+  session = ML::Dory2::Metal::Session.new(weights, loops, strict_prefill: true)
+  fast = nil.as(ML::Dory2::Metal::Session?)
+  prefill = PrefillComparison.new
   stats = {} of String => Comparison
   required = %w(dory_gdp_input-0 dory_gdp_v_proj-0 dory_gdp_k_proj-0 dory_gdp_q_proj-0
     dory_gdp_gated_norm-0 dory_gdp_out-0 l_out-0 l_out-1 l_out-5 l_out-13 result_norm logits)
@@ -90,6 +133,7 @@ private def verify(weights, dir : String) : Bool
     required << "l_out-#{14 + 24 * i}" << "dory_loop_state-#{i}"
   end
   begin
+    fast = ML::Dory2::Metal::Session.new(weights, loops)
     first_mismatch = nil.as(Int32?)
     exact_top5 = overlap = 0
     min_margin = Float64::INFINITY
@@ -98,6 +142,11 @@ private def verify(weights, dir : String) : Bool
       greedy = session.append([id], trace: true)
       rows = session.trace_values
       rows["logits"] = session.logits
+      if prefixes || pos == ids.size - 1
+        fast.reset
+        chosen = fast.append(ids[0..pos])
+        prefill.add(fast.logits, rows["logits"], chosen, pos)
+      end
       required.each { |name| raise "Missing native trace #{name} at #{pos}" unless rows.has_key?(name) }
       rows.each do |name, actual|
         metric = stats[name] ||= Comparison.new(dir, name, manifest[name], ids.size, actual.size)
@@ -117,6 +166,8 @@ private def verify(weights, dir : String) : Bool
     if ids.size < session.context
       session.append([42])
       after = logit_bytes(session)
+      chosen = fast.append([42])
+      prefill.add(fast.logits, session.logits, chosen, ids.size)
     end
     session.reset
     session.append(ids)
@@ -125,27 +176,30 @@ private def verify(weights, dir : String) : Bool
       session.append([42])
       same = false unless after == logit_bytes(session)
     end
-    ok = first_mismatch.nil? && same
+    prefill.report
+    ok = first_mismatch.nil? && same && prefill.pass?
     stats.each do |name, metric|
       limit = name == "l_out-0" ? 0.005 : 0.03
       pass = metric.relative_l2 <= limit && (name != "logits" || metric.max_abs <= 0.5)
       puts "tensor=#{name} max_abs=#{metric.max_abs} relative_l2=#{metric.relative_l2} pass=#{pass}"
       ok = false unless pass
     end
-    puts "summary=#{File.basename(dir)} prefill_bitwise=#{same} exact_top5=#{exact_top5}/#{ids.size} overlap=#{overlap}/#{5 * ids.size} min_margin=#{min_margin} first_greedy_mismatch=#{first_mismatch || "none"} pass=#{ok}"
+    puts "summary=#{File.basename(dir)} strict_prefill_bitwise=#{same} exact_top5=#{exact_top5}/#{ids.size} overlap=#{overlap}/#{5 * ids.size} min_margin=#{min_margin} first_greedy_mismatch=#{first_mismatch || "none"} pass=#{ok}"
     ok
   ensure
     stats.each_value(&.close)
+    fast.try &.close
     session.close
   end
 end
 
-abort "Usage: dory2_verify MODEL.gguf TRACE_DIR [TRACE_DIR ...]" if ARGV.size < 2
+prefixes = !!ARGV.delete("--prefixes")
+abort "Usage: dory2_verify [--prefixes] MODEL.gguf TRACE_DIR [TRACE_DIR ...]" if ARGV.size < 2
 lease = ML::Metal::ProcessLease.acquire
 begin
   weights = ML::Dory2::Metal::Weights.new(ARGV.shift)
   begin
-    passed = ARGV.map { |dir| verify(weights, dir) }.all?
+    passed = ARGV.map { |dir| verify(weights, dir, prefixes) }.all?
   ensure
     weights.close
   end

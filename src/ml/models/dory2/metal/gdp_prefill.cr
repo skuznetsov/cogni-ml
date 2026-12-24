@@ -3,13 +3,14 @@ require "./gdp"
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   module ML::Dory2::Metal
     class GDPBlock
+      MAX_PREFILL = 256
       private PREFILL_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_prefill.metal") }}
 
       # Scratch contains all token-major convolution rows followed by all
       # token-major core rows. It may be reused once this command chain completes.
       def prefill_workspace_bytes(count : Int32) : Int64
-        unless count.in?(2..64)
-          raise ArgumentError.new("Dory2 GDP prefill requires 2..64 tokens")
+        unless count.in?(2..MAX_PREFILL)
+          raise ArgumentError.new("Dory2 GDP prefill requires 2..#{MAX_PREFILL} tokens")
         end
         elements = @config.workspace_elements.to_i64 * count
         if elements > Int32::MAX

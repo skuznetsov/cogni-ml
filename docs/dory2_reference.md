@@ -205,8 +205,9 @@ scripts/run_safe.sh "$REF" 120 16384 --model "$MODEL" --loops 2 \
 
 The script uses the separately tested native tokenizer and compares generated
 IDs including the end token. It stops at the first unequal position or
-length. The six exact prompts are in the script. Against native `0c14198f`
-on M2 Max, all 35 predictions matched, including 16 from an additional
+length. The script now adds a lookup spanning multiple prefill commands.
+For the original six prompts against native `0c14198f` on M2 Max, all
+35 predictions matched, including 16 from an additional
 explanation prompt. A negative control changed the second answer ID from
 11 to 12 and failed at index 1. A fresh five-ID L=2 reference trace after
 adding this mode reproduced the original logits byte for byte.

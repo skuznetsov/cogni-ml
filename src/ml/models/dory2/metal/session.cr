@@ -1,5 +1,4 @@
 require "./ops"
-require "./gdp_prefill"
 require "../../qwen4/metal/expert_projection"
 require "../../qwen4/metal/strict_argmax"
 
@@ -27,7 +26,7 @@ module ML::Dory2::Metal
     @trace = {} of String => View
     @argmax : Argmax? = nil
 
-    def initialize(@weights : Weights, loops : Int32 = 2, @context : Int32 = 4096)
+    def initialize(@weights : Weights, loops : Int32 = 2, @context : Int32 = 4096, *, @strict_prefill : Bool = false)
       @layout = @weights.inspector.config.layout(loops, CacheMode::PerLoop)
       raise ArgumentError.new("Dory2 context must be in 1..4096") unless @context.in?(1..4096)
       @weights.acquire_session
@@ -85,7 +84,7 @@ module ML::Dory2::Metal
       begin
         enc = ML::Metal::ComputeEncoder.new(cmd)
         begin
-          yield Ops.new(enc, @weights)
+          yield Ops.new(enc, @weights, @strict_prefill)
         ensure
           enc.end_encoding
         end
@@ -148,16 +147,8 @@ module ML::Dory2::Metal
     private def gdp(op : Ops, prefix : String, layer : Layer, x : Rows, output : Rows, trace : Bool) : Nil
       n = x.count
       mixed = rows(:mixed, n)
-      v = mixed.slice(0, 9216)
-      k = mixed.slice(9216, 1536)
-      q = mixed.slice(10752, 512)
       z, alpha, beta = rows(:z, n), rows(:alpha, n), rows(:beta, n)
-      op.project(prefix + "attn_v.weight", x, v)
-      op.project(prefix + "attn_k.weight", x, k)
-      op.project(prefix + "attn_q.weight", x, q)
-      op.project(prefix + "attn_gate.weight", x, z)
-      op.project(prefix + "ssm_alpha.weight", x, alpha)
-      op.project(prefix + "ssm_beta.weight", x, beta)
+      op.gdp_projections(prefix, x, mixed, z, alpha, beta)
       block = @gdp[layer.state_slot.not_nil!]
       y = rows(:projected, n)
       conv, bias = @weights[prefix + "ssm_conv1d.weight"], @weights[prefix + "ssm_dt.bias"]
@@ -172,9 +163,9 @@ module ML::Dory2::Metal
       op.project(prefix + "ssm_out.weight", y, output)
       if trace && layer.logical == 0
         capture(op, "dory_gdp_input-0", x[0])
-        capture(op, "dory_gdp_v_proj-0", v[0])
-        capture(op, "dory_gdp_k_proj-0", k[0])
-        capture(op, "dory_gdp_q_proj-0", q[0])
+        capture(op, "dory_gdp_v_proj-0", mixed[0].slice(0, 9216))
+        capture(op, "dory_gdp_k_proj-0", mixed[0].slice(9216, 1536))
+        capture(op, "dory_gdp_q_proj-0", mixed[0].slice(10752, 512))
         capture(op, "dory_gdp_gated_norm-0", y[0])
         capture(op, "dory_gdp_out-0", output[0])
       end

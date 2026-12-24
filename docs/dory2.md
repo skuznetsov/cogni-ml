@@ -88,13 +88,33 @@ the next command. Trace copies are opt-in, valid only for the last traced
 single-token step. The CLI skips the vocabulary projection on intermediate
 prompt tokens. The context setting is an allocation limit.
 
-The current command bound is 64 tokens. Embedding, row-wise arithmetic and
+The default and maximum command size is 256 tokens. Use `--chunk N` to
+choose a smaller bound. Embedding, row-wise arithmetic and
 RMSNorm each use a single dispatch per operation. Each attention layer appends
 the chunk to KV together and limits each query to its own position. GDP reads
 the previous convolution history before replacing it. One SIMD group holds a
 state row in FP32 through the three updates of every token in order. Five
 dispatches cover the chunk, including the history update. The one-token path
 retains the original fused GDP kernel.
+
+The default prefill uses [blocked matrix multiplication](../src/ml/metal/kernels/dory2/prefill.metal).
+The layout adapts [Qwen4's BF16 kernel](../src/ml/metal/kernels/qwen4/batch_matrix_blocked.metal).
+Inkling 2 Mini's resident projections informed the use of shared inputs and
+multi-row tiles. All weights stay in the original GGUF. The kernel expands
+BF16 weights into FP32 registers and keeps FP32 activations and accumulators.
+Each threadgroup stages 32 elements of the reduction dimension as 8×8
+fragments, transposing the weights during staging. Padding lanes read an
+in-bounds row selected before the inner loop. Only valid cells are stored.
+A single dispatch routes groups to the six GDP projections, including the
+96- and 288-channel tails, with no packed copy of the weights.
+
+The tile size in channels × tokens is 16×8 for up to eight tokens and
+16×16 for up to sixteen. Longer prompts use 32×32 or 64×32 according to
+the [dispatcher](../src/ml/models/dory2/metal/ops.cr). Narrow projections
+can still use the original eight-row reduction. A single token always uses
+GEMV. For bitwise comparisons, pass `--strict-prefill` or construct the
+session with `strict_prefill: true` to keep the single-token reduction
+order. The default GEMM changes FP32 summation order.
 
 ## Prefill acceptance criteria
 
@@ -144,7 +164,81 @@ generated IDs except the terminal EOS, and use that exact list in the oracle's
 `prompt_length - 1` predicts the first generated token. An earlier prediction
 during teacher forcing need not equal the next input ID.
 
-## Measured results on M2 Max
+## BF16 GEMM results on M2 Max
+
+The implementation following `101e1751` uses the checkpoint and pinned
+llama.cpp fork above, Crystal 1.22.3, M2 Max and 64 GiB unified memory.
+The GPU/reference suite passed 27 examples, CPU-only passed 19 and the
+reference comparator passed three. The direct shader test uses an independent
+Float64 dot product, nonzero input and output offsets, guards, odd strides,
+partial tiles and a case that fails if activations are rounded to FP16.
+The real checkpoint test compares the final logits and one further step at
+19 lengths from 2 to 512, including 255, 256, 257 and two full chunks.
+
+`dory2_verify` checks the optimized final row and a subsequent ID 42 against
+strict native execution. Add `--prefixes` to restart the fast session at
+every prefix. Strict batched replay stayed bitwise equal to serial execution.
+The optimized replay matched greedy and ordered top five on 224/224 rows
+(20 fixed, 195 chat prefixes and nine follow-ups), with 1,120/1,120 top-five
+overlap. Worst absolute error was 0.001545 and worst per-row relative L2
+was 0.0001382. The separate comparison with batched llama.cpp still exits
+1 at history index 21 in `multi`, as detailed below. Free-running generation
+matched llama.cpp on 39/39 tokens including seven stops. The seventh case
+retrieved `175` from the middle of an 824-token prompt over four commands.
+These short answers and numeric probes cannot certify overall model quality.
+
+Use the same oracle binary and trace directories as in the replay instructions.
+
+```sh
+REF=/private/tmp/dory2-astra/build/bin/dory2-reference
+scripts/run_safe.sh build/dory2_verify 240 16384 --prefixes "$DORY2_GGUF" \
+  "$OUT"/{l1,l2,l3,l4,english-serial,russian-serial,code-serial,unicode-serial,multi-serial}
+scripts/dory2_reference/check_chats.sh "$DORY2_GGUF" "$REF"
+python3 scripts/dory2_reference/bench_prefill.py "$DORY2_GGUF" "$REF" \
+  --lengths 8 16 17 28 32 33 64 128 256 512 824 --repeat 5
+```
+
+The benchmark truncates or repeats the 28-token Unicode prompt and forces
+eight more IDs after prefill. Both processes use L=2, per-loop FP16 KV,
+context 4096, no flash attention, a single sequence and last-row logits.
+The native interval includes GPU argmax and readback. The reference
+synchronizes the logits without sampling. The two engines run serially
+in alternating order by length. Each length gets one warmup, five timed
+runs and a state reset before each timing. Latencies below are warm
+min / median in milliseconds. Speedup is reference median divided by native
+median. Memory pressure reported 89% free at both endpoints. The top CPU
+process at the start was Chrome at 16%. GPU clocks were unavailable.
+
+| Tokens | Native ms | llama.cpp ms | Speedup | Native tok/s | llama.cpp tok/s |
+|---:|---:|---:|---:|---:|---:|
+| 8 | 47.35 / 47.83 | 45.21 / 46.32 | 0.969× | 167.3 | 172.7 |
+| 16 | 51.34 / 51.88 | 53.68 / 54.60 | 1.052× | 308.4 | 293.1 |
+| 17 | 74.08 / 74.54 | 109.14 / 111.38 | 1.494× | 228.1 | 152.6 |
+| 28 | 78.63 / 78.94 | 113.86 / 114.60 | 1.452× | 354.7 | 244.3 |
+| 32 | 79.59 / 79.92 | 116.02 / 116.81 | 1.462× | 400.4 | 273.9 |
+| 33 | 109.06 / 109.07 | 138.44 / 139.38 | 1.278× | 302.6 | 236.8 |
+| 64 | 121.58 / 121.69 | 149.94 / 150.43 | 1.236× | 525.9 | 425.4 |
+| 128 | 213.41 / 213.75 | 235.31 / 235.55 | 1.102× | 598.8 | 543.4 |
+| 256 | 385.31 / 385.65 | 413.42 / 422.18 | 1.095× | 663.8 | 606.4 |
+| 512 | 781.00 / 782.57 | 784.85 / 787.50 | 1.006× | 654.3 | 650.2 |
+| 824 | 1311.24 / 1316.26 | 1242.89 / 1243.38 | 0.945× | 626.0 | 662.7 |
+
+In earlier three-sample runs, the 28/64 medians were 328.91/753.82 ms
+before batching (`4a153262`) and 232.47/492.96 ms with batched state and
+row operations (`101e1751`). The final GEMM path improved the initial
+medians by 4.17× and 6.19×. Moving tail checks out of the inner loop
+reduced 256-token prefill from about 501 to 385 ms during development.
+A 64×64 variant lost to 64×32 on all four 256-token projection probes.
+Treat 512 as parity. An additional test before the SIMD layout guard
+reversed the ranking at this length. The 8- and 824-token cases favor
+llama.cpp. The 28-token run took 314.29 vs 285.95 ms for eight decode
+steps (25.45 vs 27.98 tok/s). The GEMM change targets prompt processing.
+
+With a 256-row limit the session reserves 65.125 MiB of scratch including
+logits. Metal reported 8,489,762,816 allocated bytes at L=2 and context
+4096, about 61.4 MiB more than the initial version below.
+
+## Initial measurements on M2 Max (`0c14198f`)
 
 These results cover the BF16 checkpoint above on Apple M2 Max with 64 GiB
 unified memory and Crystal 1.22.3. The native revision is `0c14198f`, based
@@ -226,7 +320,7 @@ scripts/run_safe.sh build/dory2_verify 200 16384 "$DORY2_GGUF" \
   "$OUT"/{english,russian,code,unicode,multi}
 ```
 
-### Matched performance
+### Initial matched performance
 
 Use one process at a time with the same IDs on both engines. The 28 prompt
 IDs encode the Unicode chat above. The eight decode IDs are its nonterminal
@@ -254,9 +348,7 @@ done
 Median native latency per decode step was 38.93 ms, versus 35.76 ms in the
 reference. Metal command-buffer timestamps accounted for median 327.44 ms
 of prefill and 305.68 ms of decode. Both phases spent over 97% of the
-measured interval on GPU. The largest remaining gap is prefill. A candidate
-for the next test is a matrix-multiply kernel that preserves FP32 activation
-precision. Require fresh numeric and end-to-end measurements before promotion.
+measured interval on GPU. This prefill gap motivated the GEMM work above.
 
 | Native change | Median prefill ms | Median 8-step decode ms |
 |---|---:|---:|
