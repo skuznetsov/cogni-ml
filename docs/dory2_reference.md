@@ -80,6 +80,27 @@ convolution packing follow the pinned graph. A trace may include additional
 intermediates from the instrumentation. Older traces created before
 `dory_gdp_residual_in-0` was added do not include that file.
 
+## Serial traces
+
+Use `--serial` to process one token at a time, synchronizing after each call
+and retaining the same live sequence memory. This mode writes the rowwise
+intermediates captured by the native verifier and one packed logits row per
+input ID. GDP matrix states, convolution history and other non-rowwise tensors
+are omitted. The manifest uses packed aggregate strides for these rows. The
+`run.json` file records `serial: true` and is written after all rows succeed.
+The mode uses the same Metal backend and model settings as a regular trace.
+It cannot be combined with `--steps` or `--bench`.
+
+```sh
+RUN_SAFE_PASSTHROUGH_STDIO=1 scripts/run_safe.sh "$REF" 1800 32768 \
+  --model "$MODEL" --loops 2 --ids 1,42,123,456,789 \
+  --trace-dir "$OUT/l2-serial" --serial
+```
+
+Compare this trace with a regular trace using `compare.py --tensor logits` or
+select a shared rowwise tensor. The two modes can select different execution
+graphs, so their numerical equivalence requires measurement for each input.
+
 ## Individual GDP updates
 
 For a short single-sequence input, add `--steps` and use a fresh directory.
@@ -151,3 +172,17 @@ Run the CPU-only comparison tests from the repository root with
 the recorded loop, KV, context, flash and token scope before comparing files.
 Verify the model digest independently, including for older traces without a
 model filename in their metadata.
+
+## Decomposing a near tie
+
+At L=2 the 60-ID multiturn case in [the native notes](dory2.md)
+changes its next-token prediction at zero-based input index 21 inside
+llama.cpp itself. One prefill batch gives 7934 ahead of 1010 by 0.00462246,
+while 60 synchronized calls give 1010 ahead of 7934 by 0.0372200.
+This is the only greedy difference between those two reference traces.
+The first normalized GDP inputs agree. The V projection already differs.
+The batched log selects `kernel_mul_mm_bf16_f32`, whose pinned
+[Metal specialization](https://github.com/shan18/llama.cpp/blob/c7a2009584dce855eb7dece379010e89f1ceb521/ggml/src/ggml-metal/kernels/mul_mm.metal#L725-L726)
+uses BF16 tiles for both operands. Native projections keep activations in FP32.
+Use both references when changing projection math. Serial agreement alone
+does not establish equality to batched generation.

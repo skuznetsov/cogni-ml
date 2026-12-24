@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -22,7 +23,7 @@ struct options {
     std::string model, trace_dir;
     std::vector<llama_token> ids, decode_ids;
     int loops = 2, warmup = 1, repeat = 3, flash = 0;
-    bool bench = false, steps = false;
+    bool bench = false, steps = false, serial = false;
 };
 
 static int parse_int(const std::string & s) {
@@ -47,7 +48,7 @@ static std::vector<llama_token> parse_ids(const std::string & s) {
 
 static void usage() {
     std::cout << "dory2-reference --model FILE --loops 1..4 --ids ID,ID,... "
-                 "(--trace-dir EMPTY_DIR [--steps] | --bench --decode-ids ID,ID,... "
+                 "(--trace-dir EMPTY_DIR [--steps | --serial] | --bench --decode-ids ID,ID,... "
                  "[--warmup N] [--repeat N]) [--flash 0|1]\n";
 }
 
@@ -66,6 +67,7 @@ static options parse(int argc, char ** argv) {
         else if (key == "--trace-dir") o.trace_dir = value();
         else if (key == "--bench") o.bench = true;
         else if (key == "--steps") o.steps = true;
+        else if (key == "--serial") o.serial = true;
         else if (key == "--warmup") o.warmup = parse_int(value());
         else if (key == "--repeat") o.repeat = parse_int(value());
         else if (key == "--flash") o.flash = parse_int(value());
@@ -73,7 +75,8 @@ static options parse(int argc, char ** argv) {
     }
     if (o.model.empty() || o.ids.empty() || o.loops < 1 || o.loops > 4 ||
         o.flash < 0 || o.flash > 1 || o.warmup < 0 || o.repeat < 1 ||
-        (o.bench && (!o.trace_dir.empty() || o.steps || o.decode_ids.empty())) ||
+        (o.bench && (!o.trace_dir.empty() || o.steps || o.serial || o.decode_ids.empty())) ||
+        (o.serial && o.steps) ||
         (!o.bench && (o.trace_dir.empty() || !o.decode_ids.empty())) ||
         (o.steps && o.ids.size() > 16) || o.ids.size() + o.decode_ids.size() > 4096) {
         throw std::runtime_error("Invalid arguments; see --help");
@@ -97,12 +100,27 @@ static int physical(int il, int loops) {
     return -1;
 }
 
+struct serial_entry {
+    std::ofstream out;
+    ggml_type type;
+    int64_t width;
+    size_t rows = 0;
+
+    serial_entry(const fs::path & path, ggml_type type, int64_t width)
+        : out(path, std::ios::binary), type(type), width(width) {
+        if (!out) throw std::runtime_error("Cannot create trace tensor " + path.string());
+    }
+};
+
 struct trace {
     fs::path dir;
     int loops;
     std::ofstream manifest;
     std::set<std::string> names;
     std::string error;
+    bool serial = false;
+    size_t position = 0;
+    std::map<std::string, serial_entry> serial_entries;
 
     bool wanted(const std::string & name) const {
         if (name == "result_norm") return true;
@@ -110,6 +128,12 @@ struct trace {
         int p = physical(il, loops);
         if (name.rfind("l_out-", 0) == 0)
             return p == 0 || p == 1 || p == 5 || p == 13 || p == 14;
+        if (serial) {
+            return name.rfind("dory_loop_state-", 0) == 0 ||
+                   name == "dory_gdp_input-0" || name == "dory_gdp_v_proj-0" ||
+                   name == "dory_gdp_k_proj-0" || name == "dory_gdp_q_proj-0" ||
+                   name == "dory_gdp_gated_norm-0" || name == "dory_gdp_out-0";
+        }
         if (name.rfind("dory_loop_", 0) == 0) return true;
         if (name.rfind("dory_gdp_", 0) == 0)
             return il == 0 || (p == 14 && (name.rfind("dory_gdp_input-", 0) == 0 ||
@@ -127,8 +151,6 @@ struct trace {
             throw std::runtime_error("Unsupported trace dtype for " + name);
         std::vector<uint8_t> bytes(ggml_nbytes(t));
         ggml_backend_tensor_get(t, bytes.data(), 0, bytes.size());
-        std::ofstream out(dir / (name + ".f32"), std::ios::binary);
-        if (!out) throw std::runtime_error("Cannot create trace tensor " + name);
         std::vector<float> values;
         values.reserve(ggml_nelements(t));
         for (int64_t i3 = 0; i3 < t->ne[3]; ++i3)
@@ -145,6 +167,24 @@ struct trace {
             }
             values.push_back(value);
         }
+        if (serial) {
+            if (t->ne[0] <= 0 || t->ne[1] != 1 || t->ne[2] != 1 || t->ne[3] != 1)
+                throw std::runtime_error("Expected one row for " + name);
+            auto it = serial_entries.find(name);
+            if (it == serial_entries.end()) {
+                if (position != 0) throw std::runtime_error("Unexpected serial tensor " + name);
+                it = serial_entries.try_emplace(name, dir / (name + ".f32"), t->type, t->ne[0]).first;
+            }
+            auto & entry = it->second;
+            if (entry.type != t->type || entry.width != t->ne[0] || entry.rows != position)
+                throw std::runtime_error("Inconsistent serial tensor " + name);
+            entry.out.write(reinterpret_cast<const char *>(values.data()), values.size()*sizeof(float));
+            if (!entry.out) throw std::runtime_error("Failed writing " + name);
+            ++entry.rows;
+            return;
+        }
+        std::ofstream out(dir / (name + ".f32"), std::ios::binary);
+        if (!out) throw std::runtime_error("Cannot create trace tensor " + name);
         out.write(reinterpret_cast<const char *>(values.data()), values.size()*sizeof(float));
         out.close();
         if (!out) throw std::runtime_error("Failed writing " + name);
@@ -154,6 +194,42 @@ struct trace {
                  << t->ne[0] << "," << t->ne[1] << "," << t->ne[2] << "," << t->ne[3]
                  << "],\"strides_bytes\":[" << t->nb[0] << "," << t->nb[1] << ","
                  << t->nb[2] << "," << t->nb[3] << "]}\n";
+        if (!manifest) throw std::runtime_error("Failed writing manifest");
+    }
+
+    void finish_serial_row() {
+        if (!error.empty()) throw std::runtime_error(error);
+        for (const char * required : {"l_out-0", "l_out-1", "l_out-5", "l_out-13", "result_norm",
+                                      "dory_gdp_input-0", "dory_gdp_v_proj-0", "dory_gdp_k_proj-0",
+                                      "dory_gdp_q_proj-0", "dory_gdp_gated_norm-0", "dory_gdp_out-0"}) {
+            if (!names.count(required)) throw std::runtime_error(std::string("Missing trace: ") + required);
+        }
+        for (int k = 0; k < loops; ++k) {
+            for (const auto & name : {"dory_loop_state-" + std::to_string(k),
+                                      "l_out-" + std::to_string(14 + 24*k)}) {
+                if (!names.count(name)) throw std::runtime_error("Missing trace: " + name);
+            }
+        }
+        if (names.size() != serial_entries.size()) throw std::runtime_error("Missing serial trace row");
+        names.clear();
+        ++position;
+    }
+
+    void finish_serial(size_t count) {
+        if (position != count) throw std::runtime_error("Incorrect serial trace length");
+        for (auto & item : serial_entries) {
+            const auto & name = item.first;
+            auto & entry = item.second;
+            if (entry.rows != count) throw std::runtime_error("Incomplete serial tensor " + name);
+            entry.out.close();
+            if (!entry.out) throw std::runtime_error("Failed writing " + name);
+            const int64_t row_bytes = 4 * entry.width;
+            const int64_t all_bytes = row_bytes * static_cast<int64_t>(count);
+            manifest << "{\"name\":\"" << name << "\",\"file\":\"" << name
+                     << ".f32\",\"source_type\":\"" << ggml_type_name(entry.type)
+                     << "\",\"dtype\":\"f32le\",\"shape\":[" << entry.width << "," << count
+                     << ",1,1],\"strides_bytes\":[4," << row_bytes << "," << all_bytes << "," << all_bytes << "]}\n";
+        }
         if (!manifest) throw std::runtime_error("Failed writing manifest");
     }
 };
@@ -222,6 +298,7 @@ int main(int argc, char ** argv) {
         if (o.steps) setenv("DORY2_TRACE_STEPS", "1", 1);
         else unsetenv("DORY2_TRACE_STEPS");
         trace tr{ o.trace_dir, o.loops };
+        tr.serial = o.serial;
         if (!o.bench) {
             fs::create_directories(tr.dir);
             if (!fs::is_empty(tr.dir)) throw std::runtime_error("Trace directory must be empty");
@@ -268,7 +345,7 @@ int main(int argc, char ** argv) {
             for (auto id : list) if (id >= vocab) throw std::runtime_error("Token ID exceeds vocabulary");
         auto cp = llama_context_default_params();
         cp.n_ctx = 4096;
-        cp.n_batch = static_cast<uint32_t>(o.ids.size());
+        cp.n_batch = o.serial ? 1 : static_cast<uint32_t>(o.ids.size());
         cp.n_ubatch = cp.n_batch;
         cp.n_seq_max = 1;
         cp.type_k = GGML_TYPE_F16;
@@ -298,6 +375,21 @@ int main(int argc, char ** argv) {
                           << " prefill_tokens=" << o.ids.size() << " decode_tokens=" << o.decode_ids.size()
                           << " prefill_ms=" << milliseconds(a,b) << " decode_ms=" << milliseconds(b,c) << "\n";
             }
+        } else if (o.serial) {
+            std::ofstream logits(tr.dir / "logits.f32", std::ios::binary);
+            if (!logits) throw std::runtime_error("Cannot create logits.f32");
+            for (size_t i = 0; i < o.ids.size(); ++i) {
+                // Keep the context and its sequence memory alive across calls.
+                run_batch(ctx, batch, {o.ids[i]}, static_cast<int>(i), true);
+                tr.finish_serial_row();
+                const float * p = llama_get_logits_ith(ctx, 0);
+                if (!p) throw std::runtime_error("Missing serial logits");
+                logits.write(reinterpret_cast<const char *>(p), sizeof(float)*vocab);
+                if (!logits) throw std::runtime_error("Failed writing logits.f32");
+            }
+            logits.close();
+            if (!logits) throw std::runtime_error("Failed closing logits.f32");
+            tr.finish_serial(o.ids.size());
         } else {
             run_batch(ctx, batch, o.ids, 0, true);
             if (!tr.error.empty()) throw std::runtime_error(tr.error);
@@ -323,15 +415,19 @@ int main(int argc, char ** argv) {
                 }
             }
             write_logits(ctx, tr.dir, static_cast<int>(o.ids.size()), vocab);
+        }
+        if (!o.bench) {
             tr.manifest << "{\"name\":\"logits\",\"file\":\"logits.f32\",\"dtype\":\"f32le\","
                         << "\"shape\":[" << vocab << "," << o.ids.size() << ",1,1]}\n";
             tr.manifest.close();
+            if (!tr.manifest) throw std::runtime_error("Failed closing manifest");
             std::ofstream meta(tr.dir / "run.json");
             meta << "{\n  \"schema\": 1,\n  \"llama_commit\": \"c7a2009584dce855eb7dece379010e89f1ceb521\",\n"
                  << "  \"loops\": " << o.loops << ",\n  \"kv_mode\": \"per_loop\",\n"
                  << "  \"kv_dtype\": \"f16\",\n  \"context\": 4096,\n  \"batch\": 1,\n"
-                 << "  \"flash\": " << o.flash << ",\n  \"steps\": " << (o.steps ? "true" : "false") << ",\n"
-                 << "  \"device\": " << json_string(metal) << ",\n  \"ids\": [";
+                 << "  \"flash\": " << o.flash << ",\n  \"steps\": " << (o.steps ? "true" : "false") << ",\n";
+            if (o.serial) meta << "  \"serial\": true,\n";
+            meta << "  \"device\": " << json_string(metal) << ",\n  \"ids\": [";
             for (size_t i = 0; i < o.ids.size(); ++i) meta << (i ? "," : "") << o.ids[i];
             meta << "]\n}\n";
             meta.close();
