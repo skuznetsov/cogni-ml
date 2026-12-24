@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab two-pass transfer, 2026-12-23]
+
+[New curves, asymmetric covers and false strips](docs/scene_print_transfer.md).
+The archived edge readout reproduced its original predictions. On the four
+new variants at three seeds, subtracting wide-cover scores lowered partial
+exact from 50 to 26/144 for Qwen and 56 to 38/144 for Ideogram. With all
+three changes both added a false third pair on 36/36 partial cases. Complete
+controls improved from 30 to 36/72 and 26 to 38/72. An exploratory VAE
+presence filter at supplied skirt anchors reduced the partial difference
+to 50 → 51 and 63 → 64. Retest on new cuts, empty slots and backgrounds
+without a matched blank. Keep this offline. Recheck after probe changes.
+
 ### [Scene Lab occluded connections, 2026-12-23]
 
 [Opaque panels and unmatched tops](docs/scene_print_occluded.md).
