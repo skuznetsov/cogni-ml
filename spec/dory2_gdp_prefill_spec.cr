@@ -184,6 +184,9 @@ require "../src/ml/metal/process_lease"
         # The eight-row kernel must not cross value heads. Both fallback
         # shapes have a total value dimension divisible by eight.
         prefill_differential(PrefillConfig.new(64, 2, 8, 6), [2, 31, 64, 129, 256, 1024])
+        # Three SIMD groups per head exercise all 24 broadcast lanes
+        # with nonzero row offsets and distinct step and head strides.
+        prefill_differential(PrefillConfig.new(64, 2, 24, 6), [3, 17, 129])
         prefill_differential(PrefillConfig.new(63, 2, 8, 6), [3, 17])
         prefill_differential(PrefillConfig.new(64, 2, 12, 6), [5, 9])
         prefill_differential(PrefillConfig.new, [2, 3, 65])

@@ -194,6 +194,8 @@ module ML::Dory2::Metal
           if relu2
             raise ArgumentError.new("Unsupported Dory2 ReLU squared tile") unless c == 64 && t == 64 && tensor.type.q4_k?
             set_simd_pipeline("dory2_q4_k_mm_64x64_relu2", QUANT_MM, t * 4)
+          elsif c == 64 && t == 64 && width == 12288 && rows == 3072 && tensor.type.q4_k?
+            set_simd_pipeline("dory2_q4_k_mm_64x64_down", QUANT_MM, t * 4)
           else
             dtype = tensor.type.q4_k? ? "q4_k" : "q6_k"
             set_simd_pipeline("dory2_#{dtype}_mm_#{c}x#{t}", QUANT_MM, t * 4)

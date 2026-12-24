@@ -131,6 +131,19 @@ kernel void dory2_attention(device const float4 *q [[buffer(0)]],
 constant uint dory2_attention_parts = 16u;
 constant uint dory2_attention_part_stride = 33u;
 
+// One of the two softmax factors is exp(0). Compute only the other
+// factor, preserving the serial maximum, numerator and denominator updates.
+static inline void dory2_attention_step(float score, float4 value, thread float &peak,
+                                         thread float &denom, thread float4 &acc) {
+    const bool rises = score > peak;
+    const float factor = precise::exp(-abs(peak - score));
+    const float keep = rises ? factor : 1.0f;
+    const float add = rises ? 1.0f : factor;
+    acc = acc * keep + value * add;
+    denom = denom * keep + add;
+    peak = max(peak, score);
+}
+
 kernel void dory2_attention_split(device const float4 *q [[buffer(0)]],
                                   device const half4 *cache [[buffer(1)]],
                                   device float4 *partials [[buffer(2)]],
@@ -145,15 +158,26 @@ kernel void dory2_attention_split(device const float4 *q [[buffer(0)]],
     float4 acc = 0.0f;
     float peak = -INFINITY;
     float denom = 0.0f;
-    for (uint t = begin; t < end; ++t) {
-        const uint base = t * 512u + (h / 3u) * 32u + lane;
+    // Load four independent K/V pairs ahead of the serial softmax.
+    const uint head = (h / 3u) * 32u + lane;
+    uint t = begin;
+    for (; t + 4u <= end; t += 4u) {
+        float scores[4];
+        float4 values[4];
+        #pragma unroll
+        for (uint i = 0; i < 4u; ++i) {
+            const uint base = (t + i) * 512u + head;
+            scores[i] = simd_sum(dot(query, float4(cache[base]))) * 0.08838834764831845f;
+            values[i] = float4(cache[base + 256u]);
+        }
+        #pragma unroll
+        for (uint i = 0; i < 4u; ++i)
+            dory2_attention_step(scores[i], values[i], peak, denom, acc);
+    }
+    for (; t < end; ++t) {
+        const uint base = t * 512u + head;
         const float score = simd_sum(dot(query, float4(cache[base]))) * 0.08838834764831845f;
-        const float next = max(peak, score);
-        const float keep = precise::exp(peak - next);
-        const float add = precise::exp(score - next);
-        acc = acc * keep + float4(cache[base + 256u]) * add;
-        denom = denom * keep + add;
-        peak = next;
+        dory2_attention_step(score, float4(cache[base + 256u]), peak, denom, acc);
     }
     const uint offset = (h * dory2_attention_parts + part) * dory2_attention_part_stride;
     partials[offset + lane] = acc;

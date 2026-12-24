@@ -113,6 +113,7 @@ kernel void dory2_gdp_prefill_delta(
     uint lane [[thread_index_in_simdgroup]],
     uint row [[threadgroup_position_in_grid]])
 {
+    static_assert(3u * R <= 32u, "All three V steps must fit in one SIMD group");
     if (R > 1u && (key_width != 64u || value_size % R != 0u)) return;
     const uint key_size = R > 1u ? 64u : key_width;
     uint vd = value_size * value_heads;
@@ -146,12 +147,19 @@ kernel void dory2_gdp_prefill_delta(
             s0[r] = has0 ? s0[r] * decay : 0.0f;
             s1[r] = has1 ? s1[r] * decay : 0.0f;
         }
+        // Eight rows x three steps fit in 24 lanes. Load each V once
+        // and compute the three gates in parallel before updating state.
+        const float value = R > 1u && lane < 3u * R ?
+            conv[offset + (lane / R) * vd + first + lane % R] : 0.0f;
+        const float gate = R > 1u && lane < 3u ?
+            dory2_sigmoid(beta[(token * 3 + lane) * value_heads + head]) : 0.0f;
         #pragma unroll
         for (uint step = 0; step < 3; ++step) {
             uint k = offset + 3 * vd + step * kd + kh * key_size;
             float k0 = has0 ? conv[k + i0] : 0.0f;
             float k1 = has1 ? conv[k + i1] : 0.0f;
-            float b = dory2_sigmoid(beta[(token * 3 + step) * value_heads + head]);
+            float b = R > 1u ? simd_broadcast(gate, ushort(step)) :
+                               dory2_sigmoid(beta[(token * 3 + step) * value_heads + head]);
             float dots[R];
             #pragma unroll
             for (uint r = 0; r < R; ++r) {
@@ -159,7 +167,9 @@ kernel void dory2_gdp_prefill_delta(
             }
             #pragma unroll
             for (uint r = 0; r < R; ++r) {
-                float delta = (conv[offset + step * vd + first + r] - dots[r]) * b;
+                float v = R > 1u ? simd_broadcast(value, ushort(step * R + r)) :
+                                   conv[offset + step * vd + first];
+                float delta = (v - dots[r]) * b;
                 s0[r] += k0 * delta;
                 s1[r] += k1 * delta;
                 if (step == 2) {

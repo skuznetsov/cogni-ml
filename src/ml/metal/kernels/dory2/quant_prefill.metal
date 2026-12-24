@@ -232,7 +232,7 @@ static inline void dory2_k_tile(
     }
 }
 
-template<Dory2KFormat Format, uint C, uint T, bool Relu2 = false>
+template<Dory2KFormat Format, uint C, uint T, bool Relu2 = false, bool FfnDown = false>
 kernel void dory2_k_project(
     device const uchar* weights [[buffer(0)]], device const float* input [[buffer(1)]],
     device float* output [[buffer(2)]], constant uint& width [[buffer(3)]],
@@ -242,15 +242,17 @@ kernel void dory2_k_project(
     threadgroup float scratch[(C + T) * 32u];
     // Direct matrix loads need eight real rows per fragment. Keep edge
     // replication in the staged path for a partial final token tile.
+    // Keep the two direct input widths in separate pipelines. Sharing
+    // their hot loops slows the 3072-wide GDP projection on M2 Max.
+    static_assert(!FfnDown || (C == 64u && T == 64u && !Relu2), "Invalid FFN down tile");
     constexpr uint ffn_width = 12288u;
-    if (Format == Dory2Q6K && !Relu2 && C == 64u && T == 64u &&
-        width == ffn_width && (group.y + 1u) * T <= tokens) {
-        dory2_k_tile<Dory2Q6K, 64, 64, false, true>(weights, input, output, ffn_width, rows, tokens, stride,
-                                                   group, tid, simd, scratch);
+    if (FfnDown && width == ffn_width && (group.y + 1u) * T <= tokens) {
+        dory2_k_tile<Format, 64, 64, false, true>(weights, input, output, ffn_width, rows, tokens, stride,
+                                                 group, tid, simd, scratch);
         return;
     }
     // FFN up and the 3072-channel GDP output have the same input width.
-    if (Format == Dory2Q4K && C == 64u && T == 64u && width == 3072u &&
+    if (!FfnDown && Format == Dory2Q4K && C == 64u && T == 64u && width == 3072u &&
         (Relu2 || rows == 3072u) && (group.y + 1u) * T <= tokens) {
         dory2_k_tile<Dory2Q4K, 64, 64, Relu2, true>(weights, input, output, 3072u, rows, tokens, stride,
                                                     group, tid, simd, scratch);
@@ -271,8 +273,9 @@ template [[host_name("dory2_q6_k_mm_16x16")]] kernel Dory2KProject dory2_k_proje
 template [[host_name("dory2_q6_k_mm_32x32")]] kernel Dory2KProject dory2_k_project<Dory2Q6K, 32, 32>;
 template [[host_name("dory2_q6_k_mm_64x32")]] kernel Dory2KProject dory2_k_project<Dory2Q6K, 64, 32>;
 template [[host_name("dory2_q4_k_mm_64x64")]] kernel Dory2KProject dory2_k_project<Dory2Q4K, 64, 64>;
+template [[host_name("dory2_q4_k_mm_64x64_down")]] kernel Dory2KProject dory2_k_project<Dory2Q4K, 64, 64, false, true>;
 template [[host_name("dory2_q4_k_mm_64x64_relu2")]] kernel Dory2KProject dory2_k_project<Dory2Q4K, 64, 64, true>;
-template [[host_name("dory2_q6_k_mm_64x64")]] kernel Dory2KProject dory2_k_project<Dory2Q6K, 64, 64>;
+template [[host_name("dory2_q6_k_mm_64x64")]] kernel Dory2KProject dory2_k_project<Dory2Q6K, 64, 64, false, true>;
 
 // One dispatch covers the six GDP projections. The first matrix may be Q4_K
 // or Q6_K. The other five are Q4_K. Offsets are in floats, pitches in

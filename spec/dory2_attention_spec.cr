@@ -132,7 +132,9 @@ require "../src/ml/metal/process_lease"
       lease = ML::Metal::ProcessLease.acquire
       begin
         pending!("Metal device unavailable") unless ML::Metal::Device.init!
-        [127, 128, 257, 824, 2048, 4095].each do |pos|
+        # 128, 144, 160 and 176 keys give each of the 16 partitions
+        # zero through three remaining keys after groups of four.
+        [127, 128, 143, 159, 175, 257, 824, 2048, 3968, 4095].each do |pos|
           attention_check(pos, false)
           attention_check(pos, true)
         end

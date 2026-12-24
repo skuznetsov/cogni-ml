@@ -216,7 +216,7 @@ require "spec"
         begin
           panel_probe = 2 * 64 + 3
           cases = [1, 64, panel_probe].map { |n| {"blk.1.ffn_down.weight", n} }
-          cases.concat([1, panel_probe].map { |n| {"blk.36.ffn_down.weight", n} })
+          cases.concat([1, 63, 64, 65, 128, panel_probe].map { |n| {"blk.36.ffn_down.weight", n} })
           cases.concat([64, 65, panel_probe].map { |n| {"blk.0.ssm_out.weight", n} })
           cases.each do |name, n|
             tensor = weights.inspector.tensor(name)
