@@ -166,7 +166,7 @@ during teacher forcing need not equal the next input ID.
 
 ## BF16 GEMM results on M2 Max
 
-The implementation following `101e1751` uses the checkpoint and pinned
+The implementation at `f0d70eaa` uses the checkpoint and pinned
 llama.cpp fork above, Crystal 1.22.3, M2 Max and 64 GiB unified memory.
 The GPU/reference suite passed 27 examples, CPU-only passed 19 and the
 reference comparator passed three. The direct shader test uses an independent
@@ -237,6 +237,58 @@ steps (25.45 vs 27.98 tok/s). The GEMM change targets prompt processing.
 With a 256-row limit the session reserves 65.125 MiB of scratch including
 logits. Metal reported 8,489,762,816 allocated bytes at L=2 and context
 4096, about 61.4 MiB more than the initial version below.
+
+## Throughput targets and a Q4_K_M reference probe
+
+For L=2 the 52 physical layers execute 76 times. Count the matrix work
+in [the native graph](../src/ml/models/dory2/metal/session.cr) using the
+pinned checkpoint shapes. Each prompt row takes 34 × 54,657,024 MACs for
+GDP projections, 33 × 75,497,472 for the MLP, 9 × 25,165,824 for attention
+projections, 62 × 1,572,864 for adapters and 2 × 9,437,184 for state updates.
+That totals 4,692,639,744 multiply-accumulates before the final vocabulary
+head. At 1,007 prompt tokens/s these matrices alone require 9.45 TFLOP/s
+counting each MAC as two FLOPs.
+
+The head adds 402,653,184 MACs on every generated token. Streaming every
+visited BF16 matrix once per decode step represents 10.19 GB of logical
+reads per token, or 601 GB/s at 59 tokens/s. This estimate excludes cache
+reuse, activations, conditioning precomputed at session startup and KV
+traffic. It is a workload estimate. Actual DRAM bandwidth was not measured.
+Qwen4-35B-A3B at 1,008 prompt tokens/s used routed experts, UD-IQ4_XS and
+a 2,048-token code prompt (revision `900873c9`). The total parameter
+count alone does not predict Dory throughput.
+
+A separate experiment quantized the BF16 file above with the pinned
+llama.cpp library, default `llama_model_quantize` parameters except for
+`LLAMA_FTYPE_MOSTLY_Q4_K_M` and six threads, without an importance matrix.
+The local result was 2,693,927,648 bytes, SHA-256
+`d7435ce3eae3b05b642572fb53615e27df3bd66426f65c29dedc7b3f1567dafb`.
+It contained 436 Q4_K, 32 Q6_K and 306 F32 tensors (5.2204 bits per weight
+as reported by the quantizer). The native loader still requires BF16.
+
+Both columns below use the **same pinned llama.cpp binary** on the M2 Max.
+Use the same repeated 28 IDs and eight forced decode IDs as
+[bench_prefill.py](../scripts/dory2_reference/bench_prefill.py), L=2, batch
+one, FP16 per-loop KV, context 4096, one warmup and three timed repetitions.
+Numbers are tokens/s computed from median phase times in a separate run.
+
+| Prompt tokens | BF16 prefill | Q4_K_M prefill | BF16 decode | Q4_K_M decode |
+|---:|---:|---:|---:|---:|
+| 28 | 239.41 | 247.20 | 27.74 | 51.59 |
+| 256 | 615.94 | 622.44 | 27.16 | 51.07 |
+| 2048 | 662.81 | 622.92 | 27.82 | 47.83 |
+
+On the five batched teacher-forced chat traces, greedy predictions matched
+BF16 at 165/195 positions including 19/19 answer positions. Ordered top
+five matched at 30/195 positions. Per-trace relative logit L2 ranged from
+0.153 to 0.221. In a separate free-running check, six of the seven answers
+in [check_chats.sh](../scripts/dory2_reference/check_chats.sh) were identical
+to BF16. The sky explanation first differed at generated index 9. BF16
+mentioned preferential scattering of shorter blue wavelengths. Q4_K_M only
+mentioned atmospheric scattering. These probes support testing a separate
+quantized decode path. They do not establish equivalent answer quality or
+faster long prefill. Repeat the comparison for any change of quantization
+recipe, checkpoint, loop count, engine, device or workload.
 
 ## Initial measurements on M2 Max (`0c14198f`)
 
