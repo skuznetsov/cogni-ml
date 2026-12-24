@@ -6,6 +6,21 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab contact and cursor history, 2026-12-23]
+
+[Timed photo replay](docs/scene_gesture_probe.md) kept the previous
+432 prediction components exact. Given a frame-29 release, wrist
+velocity cut stone error at frame 78 from 208.7/204.7 px held to
+57.0/64.5 for Qwen/Ideogram. Image-blind error was 59.4 and unrelated
+photos also worked. One throw supports a cursor-driven continuation,
+with no demonstrated visual inference of release or physics. Five-point
+smoothing reduced sensitivity to wrist jitter. Acceleration overshot.
+The arc diagnostic missed the elbow more than a stationary control.
+The round load and knee share one token with incompatible motions.
+Keep the viewer experimental. Test subtoken ownership on unseen real
+actions before promotion. Recheck after track, timing, source, feature
+or response changes. Replay SHA-256 prefix 1c997dd45e414219 for metrics.
+
 ### [Scene Lab single-photo vector fields, 2026-12-23]
 
 [Independent token motion](docs/scene_vector_probe.md) tested linear 2 × 2
