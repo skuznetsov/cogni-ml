@@ -54,3 +54,75 @@ The inspector can also describe the last-loop layout for planning.
 | 2 | 52 | 76 | 34 | 9 | 144 MiB |
 | 3 | 52 | 100 | 45 | 12 | 192 MiB |
 | 4 | 52 | 124 | 56 | 15 | 240 MiB |
+
+## Native generation
+
+Build on an arm64 Mac with Crystal and Xcode command-line tools.
+The build links the existing Metal bridge, Foundation and libc++. All model
+arithmetic and greedy selection run on Metal. The CPU loads metadata, tokenizes,
+encodes commands and reads the selected IDs. Use one process at a time.
+
+```sh
+scripts/build_dory2.sh
+scripts/run_safe.sh build/dory2 120 16384 --model "$DORY2_GGUF" \
+  --loops 2 --ctx 4096 --greedy --chat --no-thinking --tokens 16 --print-ids \
+  --prompt 'What is the capital of France? Answer in one word.'
+scripts/run_safe.sh build/dory2 120 16384 --model "$DORY2_GGUF" \
+  --loops 1 --ids 1,42,123,456,789 --tokens 5 --print-ids
+```
+
+Use raw `--prompt` for completion, `--chat` for one user turn, or
+`--messages FILE` for a JSON array of text messages with `role` and `content`.
+Thinking is enabled by the template unless `--no-thinking` is passed. The
+tokenizer adds no automatic BOS/EOS. Generation stops on 2 or 11, including
+the stop ID in diagnostics and excluding it from displayed text. A token
+limit may cut a UTF-8 sequence short, so the CLI replaces incomplete bytes on
+display. Full IDs remain available. Sampling and tool calls are unsupported.
+
+Weights are read-only, page-aligned windows of a single mmap, each at most
+1 GiB. Sessions may share weights on one thread. Close sessions before weights.
+One session owns its KV, GDP history and state, scratch and precomputed
+modulation vectors for each (iteration, L). Reset zeros history and GDP and
+hides stale KV rows until they are overwritten. Each chunk synchronizes before
+the next command. Trace copies are opt-in, valid only for the last traced
+single-token step. The CLI skips the vocabulary projection on intermediate
+prompt tokens. The context setting is an allocation limit.
+
+## Replay and regression
+
+Use the [pinned oracle instructions](dory2_reference.md) to populate
+`$OUT/l1` through `$OUT/l4` with the five forced IDs and `$OUT/l2-steps`
+with the separate GDP diagnostic graph. Keep the GGUF in `$DORY2_MODEL_DIR`.
+The tests below include the real file and full GPU replays. Missing opt-in
+variables omit or mark heavy cases pending.
+
+```sh
+export DORY2_MODEL_DIR="$(dirname "$DORY2_GGUF")"
+OUT="$DORY2_MODEL_DIR/reference"
+LINK="$PWD/build/bridge.o -framework Metal -framework Foundation -lc++ -fuse-ld=/usr/bin/ld"
+DORY2_REFERENCE_TESTS=1 DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 240 16384 \
+  spec spec/dory2_*_spec.cr spec/gguf_bf16_spec.cr --link-flags "$LINK"
+scripts/run_safe.sh build/dory2_verify 180 16384 "$DORY2_GGUF" "$OUT"/l{1,2,3,4}
+python3 scripts/dory2_reference/compare_test.py
+```
+
+The verifier checks reference shapes, dtypes, lengths and run settings,
+then compares input projections, GDP output, residuals through GDP, MLP and
+attention, the input block, conditioned layer 14 on each visit, loop states,
+final norm and all logits. It reports every top-five list, top-two margins,
+and exits nonzero on a greedy mismatch, nonfinite value or threshold breach.
+Intermediate relative L2 is screened at 0.03 except for the first GDP residual
+(0.005).
+
+For an additional text replay, copy `prompt_ids` from the CLI, append the
+generated IDs except the terminal EOS, and use that exact list in the oracle's
+`--ids`. Pass the resulting directory to `dory2_verify`. The row at
+`prompt_length - 1` predicts the first generated token. An earlier prediction
+during teacher forcing need not equal the next input ID.
+
+The initial single-row engine matched all 20 greedy and ordered top-five
+predictions for the five-token fixture at L=1..4, worst logit error 0.002283.
+On five additional L=2 chats, the 60-token conversation exposed a discrepancy
+at input index 21. Batched llama.cpp predicted 7934, native predicted 1010,
+reference margin 0.004622. The three answer predictions matched (17 and EOS).
+Keep this case as a regression probe for the effect of projection precision.

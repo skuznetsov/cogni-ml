@@ -1,0 +1,121 @@
+require "option_parser"
+require "json"
+require "../src/ml/metal/process_lease"
+require "../src/ml/models/dory2/tokenizer"
+require "../src/ml/models/dory2/metal/session"
+
+private alias Tokenizer = ML::Dory2::Tokenizer
+private alias Session = ML::Dory2::Metal::Session
+
+private def parse_ids(text : String) : Array(Int32)
+  text.split(',').map(&.strip.to_i)
+end
+
+private def benchmark(session : Session, prompt : Array(Int32), continuation : Array(Int32),
+                      chunk : Int32, warmup : Int32, repeat : Int32)
+  raise ArgumentError.new("Invalid benchmark counts") unless warmup >= 0 && repeat > 0
+  raise ArgumentError.new("Benchmark exceeds context") if prompt.size + continuation.size > session.context
+  (-warmup...repeat).each do |r|
+    session.reset
+    start = Time.instant
+    session.append(prompt, chunk)
+    first = Time.instant
+    gpu_prefill = session.gpu_seconds
+    continuation.each { |id| session.append([id]) }
+    finish = Time.instant
+    puts "#{r < 0 ? "warmup" : "sample"} index=#{r} prefill_tokens=#{prompt.size} decode_tokens=#{continuation.size} " \
+         "prefill_ms=#{(first - start).total_milliseconds} decode_ms=#{(finish - first).total_milliseconds} " \
+         "gpu_prefill_ms=#{gpu_prefill * 1000} gpu_decode_ms=#{(session.gpu_seconds - gpu_prefill) * 1000}"
+  end
+end
+
+private def generate(session : Session, tokenizer : Tokenizer, ids : Array(Int32), chunk : Int32,
+                     limit : Int32, print_ids : Bool, cold_start : Time::Instant)
+  raise ArgumentError.new("Generation requires --tokens >= 1") unless limit > 0
+  raise ArgumentError.new("Prompt and generation exceed context") if limit > session.context - ids.size + 1
+  generated = [] of Int32
+  start = Time.instant
+  token = session.append(ids, chunk)
+  first = Time.instant
+  limit.times do |i|
+    token = session.append([token]) if i > 0
+    generated << token
+    break if token.in?(2, 11)
+  end
+  elapsed = Time.instant - first
+  STDERR.puts "prompt_ids=#{ids.join(',')} generated_ids=#{generated.join(',')}" if print_ids
+  STDERR.puts "prompt_tokens=#{ids.size} generated_tokens=#{generated.size} " \
+              "first_token_ms=#{(first - cold_start).total_milliseconds} prefill_ms=#{(first - start).total_milliseconds} " \
+              "decode_ms=#{elapsed.total_milliseconds} decode_steps=#{generated.size - 1}"
+  generated.pop if generated.last.in?(2, 11)
+  puts tokenizer.decode(generated).scrub
+end
+
+begin
+  started = Time.instant
+  model = ""
+  loops, context, chunk, limit = 2, 4096, 4, 32
+  warmup, repeat = 1, 3
+  bench = chat = show_ids = false
+  thinking = true
+  prompt = ids = continuation = messages = nil
+  parser = OptionParser.new do |p|
+    p.banner = "Usage: dory2 --model FILE (--prompt TEXT | --messages FILE | --ids ID,ID,...) [options]"
+    p.on("--model FILE", "Dory 2.0 4B BF16 GGUF") { |v| model = v }
+    p.on("--prompt TEXT", "Raw text, or a user turn with --chat") { |v| prompt = v }
+    p.on("--chat", "Wrap --prompt in the checkpoint chat template") { chat = true }
+    p.on("--messages FILE", "JSON array of text chat messages with role and content") { |v| messages = v }
+    p.on("--no-thinking", "Close the thinking tag in the chat prompt") { thinking = false }
+    p.on("--ids LIST", "Exact comma-separated input IDs") { |v| ids = parse_ids(v) }
+    p.on("--loops L", "Loop count 1..4 (default 2)") { |v| loops = v.to_i }
+    p.on("--ctx N", "KV capacity 1..4096 (default 4096)") { |v| context = v.to_i }
+    p.on("--chunk N", "Prefill tokens per command 1..16 (default 4)") { |v| chunk = v.to_i }
+    p.on("--tokens N", "Maximum generated tokens including EOS (default 32)") { |v| limit = v.to_i }
+    p.on("--greedy", "Greedy decoding (the only supported mode)") { }
+    p.on("--print-ids", "Print prompt and completion IDs to stderr") { show_ids = true }
+    p.on("--bench", "Time a fixed, teacher-forced ID sequence") { bench = true }
+    p.on("--decode-ids LIST", "Comma-separated IDs to append individually in --bench") { |v| continuation = parse_ids(v) }
+    p.on("--warmup N", "Untimed repetitions before measurements (default 1)") { |v| warmup = v.to_i }
+    p.on("--repeat N", "Measured repetitions (default 3)") { |v| repeat = v.to_i }
+    p.on("-h", "--help", "Show help") { puts p; exit }
+    p.invalid_option { |v| raise ArgumentError.new("Invalid option #{v}") }
+    p.unknown_args { |before, after| raise ArgumentError.new("Unexpected arguments") unless before.empty? && after.empty? }
+  end
+  parser.parse
+  raise ArgumentError.new(parser.to_s) if model.empty? || {prompt, ids, messages}.count { |v| !v.nil? } != 1
+  raise ArgumentError.new("--chat requires --prompt") if chat && !prompt
+  raise ArgumentError.new("--no-thinking requires chat") unless thinking || chat || messages
+  raise ArgumentError.new("Use --bench with --ids and --decode-ids") if bench != !continuation.nil? || (bench && !ids)
+  lease = ML::Metal::ProcessLease.acquire
+  begin
+    weights = ML::Dory2::Metal::Weights.new(model)
+    begin
+      session = Session.new(weights, loops, context)
+      begin
+        STDERR.puts "loops=#{loops} context=#{context} kv=per_loop/f16 load_ms=#{(Time.instant - started).total_milliseconds} " \
+                    "metal_allocated_bytes=#{ML::Metal::Device.instance.current_allocated_size}"
+        if bench
+          benchmark(session, ids.not_nil!, continuation.not_nil!, chunk, warmup, repeat)
+        else
+          tokenizer = Tokenizer.new(weights.inspector.gguf)
+          if file = messages
+            turns = JSON.parse(File.read(file)).as_a.map { |m| {m["role"].as_s, m["content"].as_s} }
+            prompt = Tokenizer.chat(turns, thinking)
+          elsif chat
+            prompt = Tokenizer.chat([{"user", prompt.not_nil!}], thinking)
+          end
+          generate(session, tokenizer, (ids || tokenizer.encode(prompt.not_nil!)).not_nil!, chunk, limit, show_ids, started)
+        end
+      ensure
+        session.close
+      end
+    ensure
+      weights.close
+    end
+  ensure
+    lease.close
+  end
+rescue ex
+  STDERR.puts "dory2: #{ex.message}"
+  exit 1
+end

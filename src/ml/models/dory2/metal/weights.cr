@@ -1,0 +1,99 @@
+require "../view"
+require "../inspector"
+
+module ML::Dory2::Metal
+  private lib WeightPlatform
+    fun gs_max_buffer_length : Int64
+  end
+
+  # Pages stay borrowed through the last synchronous command. Adjacent windows
+  # may share a read-only page, but every tensor has a strict logical extent.
+  class Weights
+    getter inspector : Inspector
+    @base = Pointer(UInt8).null
+    @bytes = 0_i64
+    @sessions = 0
+    @windows = [] of ML::MetalBuffer
+    @views = {} of String => View
+
+    def initialize(path : String)
+      @inspector = Inspector.new(path)
+      begin
+        @inspector.config.validate_4b!
+        raise "Metal is unavailable" unless ML::Metal::Device.init!
+        gguf = @inspector.gguf
+        page = LibC.sysconf(LibC::SC_PAGESIZE).to_i64
+        raise IO::Error.new("Invalid mapping page size") unless page > 0
+        limit = Math.min(WeightPlatform.gs_max_buffer_length, 1_i64 << 30)
+        File.open(path) do |f|
+          info = gguf.file_info
+          unless f.info.same_file?(info) && f.size == info.size
+            raise IO::Error.new("Dory2 file changed before mapping")
+          end
+          @bytes = (f.size + page - 1) // page * page
+          device = ML::Metal::Device.instance
+          if @bytes > device.recommended_working_set_size - device.current_allocated_size
+            raise IO::Error.new("Insufficient Metal working set for Dory2")
+          end
+          ptr = LibC.mmap(Pointer(Void).null, @bytes.to_u64, LibC::PROT_READ,
+            LibC::MAP_PRIVATE, f.fd, 0_i64)
+          raise IO::Error.from_errno("Cannot map Dory2 weights") if ptr == LibC::MAP_FAILED
+          @base = ptr.as(UInt8*)
+        end
+        sorted = gguf.tensors.sort_by(&.offset)
+        i = 0
+        while i < sorted.size
+          start = (gguf.data_offset + sorted[i].offset.to_i64) // page * page
+          finish = start
+          j = i
+          while j < sorted.size
+            t = sorted[j]
+            last = gguf.data_offset + t.offset.to_i64 + t.data_bytes
+            stop = (last + page - 1) // page * page
+            break if stop - start > limit
+            finish = stop
+            j += 1
+          end
+          raise IO::Error.new("Cannot fit Dory2 weight window") if j == i || finish > @bytes
+          buffer = ML::MetalBuffer.wrap_no_copy((@base + start).as(Void*), finish - start)
+          @windows << buffer
+          while i < j
+            t = sorted[i]
+            @views[t.name] = View.new(buffer, gguf.data_offset + t.offset.to_i64 - start, t.data_bytes)
+            i += 1
+          end
+        end
+      rescue ex
+        close
+        raise ex
+      end
+    end
+
+    def [](name : String) : View
+      @views[name]
+    end
+
+    # Like Session, the owner is single-threaded. Keep the mmap alive even
+    # when multiple independent sessions are interleaved on the same thread.
+    def acquire_session : Nil
+      raise IO::Error.new("Closed Dory2 weights") if @base.null?
+      @sessions += 1
+    end
+
+    def release_session : Nil
+      @sessions -= 1
+    end
+
+    def close : Nil
+      raise IO::Error.new("Close Dory2 sessions before weights") unless @sessions == 0
+      @views.clear
+      @windows.each(&.release)
+      @windows.clear
+      unless @base.null?
+        LibC.munmap(@base.as(Void*), @bytes.to_u64)
+        @base = Pointer(UInt8).null
+      end
+      @inspector.close
+    end
+  end
+end

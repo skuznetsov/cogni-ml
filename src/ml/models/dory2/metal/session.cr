@@ -1,0 +1,294 @@
+require "./ops"
+require "./gdp"
+require "../../qwen4/metal/expert_projection"
+require "../../qwen4/metal/strict_argmax"
+
+module ML::Dory2::Metal
+  # One request per session. Shared weights must outlive the session.
+  class Session
+    private alias Argmax = ML::GGUF::Qwen4::Metal::StrictArgmax
+    private alias ArgmaxView = ML::GGUF::Qwen4::Metal::ExpertProjection::View
+    private record Modulation, gamma : View, beta : View, gate : View, adapter : View
+    private record Entry, gamma : View, beta : View, mix : View, exit_gate : View
+    getter position = 0
+    getter layout : Layout
+    getter context : Int32
+    getter gpu_seconds = 0.0
+    getter? closed = false
+    @poisoned = false
+    @trace_valid = false
+    @buffers = [] of ML::MetalBuffer
+    @kv = [] of View
+    @gdp = [] of GDPBlock
+    @mods = {} of Int32 => Modulation
+    @entries = [] of Entry
+    @scratch = {} of Symbol => View
+    @trace = {} of String => View
+    @argmax : Argmax? = nil
+
+    def initialize(@weights : Weights, loops : Int32 = 2, @context : Int32 = 4096)
+      @layout = @weights.inspector.config.layout(loops, CacheMode::PerLoop)
+      raise ArgumentError.new("Dory2 context must be in 1..4096") unless @context.in?(1..4096)
+      @weights.acquire_session
+      begin
+        @argmax = Argmax.new(131072)
+        @layout.kv_slots.times { @kv << allocate(1024 * @context) }
+        @layout.state_slots.times { @gdp << GDPBlock.new }
+        # Serial dispatches reuse scratch after each value's last read.
+        {:hidden, :input_h, :state, :loop_input, :norm, :delta, :projected, :z, :update}.each do |key|
+          @scratch[key] = allocate(3072)
+        end
+        @scratch[:adapter] = allocate(256)
+        @scratch[:ffn] = allocate(12288)
+        @scratch[:mixed] = allocate(11264)
+        @scratch[:alpha] = allocate(96)
+        @scratch[:beta] = allocate(288)
+        @scratch[:workspace] = allocate((@gdp.first.workspace_bytes // 4).to_i32)
+        @scratch[:logits] = allocate(131072, shared: true)
+        command { |op| prepare(op) }
+      rescue ex
+        close
+        raise ex
+      end
+    end
+
+    def close : Nil
+      return if @closed
+      @closed = true
+      @argmax.try &.close
+      @gdp.each(&.close)
+      @buffers.each(&.release)
+      @buffers.clear
+      @weights.release_session
+    end
+
+    def reset : Nil
+      raise IO::Error.new("Closed Dory2 session") if @closed
+      @poisoned = true
+      command { |op| @gdp.each { |block| block.reset(op.encoder) } }
+      # No KV position is visible until it has been overwritten.
+      @position = 0
+      @trace_valid = false
+      @gpu_seconds = 0.0
+      @poisoned = false
+    end
+
+    private def allocate(count : Int32, *, shared : Bool = false) : View
+      buffer = ML::MetalBuffer.new(count.to_i64 * 4, shared ? ML::StorageMode::Shared : ML::StorageMode::Private)
+      @buffers << buffer
+      View.new(buffer)
+    end
+
+    private def command(& : Ops ->) : Nil
+      cmd = ML::Metal::CommandBuffer.new
+      begin
+        enc = ML::Metal::ComputeEncoder.new(cmd)
+        begin
+          yield Ops.new(enc, @weights)
+        ensure
+          enc.end_encoding
+        end
+      rescue ex
+        cmd.discard
+        raise ex
+      end
+      cmd.commit
+      @gpu_seconds += cmd.wait_gpu_elapsed_seconds? || 0.0
+    end
+
+    # Each (i,L) has a distinct condition. The exit block uses the final i.
+    private def prepare(op : Ops) : Nil
+      basis = @scratch[:ffn].slice(0, 512)
+      up = @scratch[:adapter]
+      cond = @scratch[:delta].slice(0, 256)
+      @layout.loops.times do |i|
+        op.kernel("dory2_frequencies", basis)
+        op.encoder.set_value(i.to_u32, 1)
+        op.encoder.set_value(@layout.loops.to_u32, 2)
+        op.encoder.dispatch_1d(512)
+        op.linear("loop_cond_up", basis, up)
+        op.map("dory2_silu", up)
+        op.linear("loop_cond_down", up, cond)
+        entry = Entry.new(allocate(3072), allocate(3072), allocate(3072), allocate(3072))
+        if i > 0
+          op.linear("loop_entry_gamma", cond, entry.gamma)
+          op.linear("loop_entry_beta", cond, entry.beta)
+          op.linear("loop_input_mix", cond, entry.mix)
+        end
+        op.linear("loop_exit_gate", cond, entry.exit_gate)
+        @entries << entry
+        @layout.layers.each do |layer|
+          next unless layer.condition_index == i
+          prefix = "blk.#{layer.physical}.loop_"
+          mod = Modulation.new(allocate(3072), allocate(3072), allocate(3072), allocate(256))
+          op.linear(prefix + "gamma", cond, mod.gamma)
+          op.linear(prefix + "beta", cond, mod.beta)
+          op.linear(prefix + "gate", cond, mod.gate)
+          op.linear(prefix + "adapter_gate", cond, mod.adapter)
+          @mods[layer.logical] = mod
+        end
+      end
+    end
+
+    # Snapshot a boundary before the next layer can reuse its scratch.
+    private def capture(op : Ops, name : String, value : View) : Nil
+      dst = @trace[name] ||= allocate((value.size // 4).to_i32, shared: true)
+      op.map("dory2_copy", dst, value)
+    end
+
+    private def gdp(op : Ops, prefix : String, layer : Layer, x : View, output : View, trace : Bool) : Nil
+      mixed = @scratch[:mixed]
+      v = mixed.slice(0, 9216)
+      k = mixed.slice(9216, 1536)
+      q = mixed.slice(10752, 512)
+      z, alpha, beta = @scratch[:z], @scratch[:alpha], @scratch[:beta]
+      op.project(prefix + "attn_v.weight", x, v)
+      op.project(prefix + "attn_k.weight", x, k)
+      op.project(prefix + "attn_q.weight", x, q)
+      op.project(prefix + "attn_gate.weight", x, z)
+      op.project(prefix + "ssm_alpha.weight", x, alpha)
+      op.project(prefix + "ssm_beta.weight", x, beta)
+      block = @gdp[layer.state_slot.not_nil!]
+      y = @scratch[:projected]
+      block.encode_core(op.encoder, mixed, z, alpha, beta,
+        @weights[prefix + "ssm_conv1d.weight"], @weights[prefix + "ssm_dt.bias"],
+        @weights[prefix + "ssm_a"], @weights[prefix + "ssm_norm.weight"], y, @scratch[:workspace])
+      op.project(prefix + "ssm_out.weight", y, output)
+      if trace && layer.logical == 0
+        capture(op, "dory_gdp_input-0", x)
+        capture(op, "dory_gdp_v_proj-0", v)
+        capture(op, "dory_gdp_k_proj-0", k)
+        capture(op, "dory_gdp_q_proj-0", q)
+        capture(op, "dory_gdp_gated_norm-0", y)
+        capture(op, "dory_gdp_out-0", output)
+      end
+    end
+
+    private def layer_step(op : Ops, layer : Layer, pos : Int32, trace : Bool) : Nil
+      prefix = "blk.#{layer.physical}."
+      hidden, x, delta = @scratch[:hidden], @scratch[:norm], @scratch[:delta]
+      op.norm(hidden, prefix + "attn_norm.weight", x)
+      mod = @mods[layer.logical]?
+      if mod
+        op.map("dory2_modulate", x, mod.gamma, mod.beta)
+        down = @scratch[:adapter]
+        op.project(prefix + "loop_adapter_down.weight", x, down)
+        op.map("dory2_mul", down, mod.adapter)
+        op.project(prefix + "loop_adapter_up.weight", down, delta)
+        op.map("dory2_add", x, delta)
+      end
+      case layer.kind
+      in .gdp?
+        gdp(op, prefix, layer, x, delta, trace)
+      in .mlp?
+        ff = @scratch[:ffn]
+        op.project(prefix + "ffn_up.weight", x, ff)
+        op.map("dory2_relu2", ff)
+        op.project(prefix + "ffn_down.weight", ff, delta)
+      in .attention?
+        q = @scratch[:mixed].slice(0, 3072)
+        k = @scratch[:mixed].slice(3072, 1024)
+        v = @scratch[:mixed].slice(4096, 1024)
+        op.project(prefix + "attn_q.weight", x, q)
+        op.project(prefix + "attn_k.weight", x, k)
+        op.project(prefix + "attn_v.weight", x, v)
+        op.attention(q, k, v, @kv[layer.kv_slot.not_nil!], pos, @scratch[:projected])
+        op.project(prefix + "attn_output.weight", @scratch[:projected], delta)
+      end
+      if mod
+        op.map("dory2_residual", hidden, delta, mod.gate)
+      else
+        op.map("dory2_add", hidden, delta)
+      end
+      capture(op, "l_out-#{layer.logical}", hidden) if trace && (layer.logical.in?({0, 1, 5, 13}) || layer.physical == 14)
+    end
+
+    private def forward(op : Ops, token : Int32, pos : Int32, last : Bool, trace : Bool) : Nil
+      hidden, h, state = @scratch[:hidden], @scratch[:input_h], @scratch[:state]
+      input, update = @scratch[:loop_input], @scratch[:update]
+      op.kernel("dory2_embedding", @weights["token_embd.weight"], hidden)
+      op.encoder.set_value(token.to_u32, 2)
+      op.encoder.dispatch_1d(3072)
+      @layout.layers.each do |layer|
+        if layer.physical == 14
+          i = layer.loop_index.not_nil!
+          if i == 0
+            op.map("dory2_copy", h, hidden)
+            op.map("dory2_copy", state, hidden)
+          end
+          op.map("dory2_copy", input, state)
+          op.map("dory2_add", input, h)
+          if i > 0
+            entry = @entries[i]
+            op.norm(input, "loop_entry_norm.weight", hidden)
+            op.map("dory2_modulate", hidden, entry.gamma, entry.beta)
+            op.map("dory2_mix", hidden, h, entry.mix)
+          else
+            op.map("dory2_copy", hidden, input)
+          end
+        end
+        layer_step(op, layer, pos, trace)
+        if layer.physical == 37
+          i = layer.loop_index.not_nil!
+          op.linear("state_update", input, update)
+          op.kernel("dory2_loop_exit", state, hidden, update, @weights["state_alpha.weight"], @entries[i].exit_gate)
+          op.encoder.set_value(i.to_u32, 5)
+          op.encoder.dispatch_1d(3072)
+          capture(op, "dory_loop_state-#{i}", state) if trace
+          op.map("dory2_copy", hidden, state) if i == @layout.loops - 1
+        end
+      end
+      return unless last
+      norm, logits = @scratch[:norm], @scratch[:logits]
+      op.norm(hidden, "output_norm.weight", norm)
+      capture(op, "result_norm", norm) if trace
+      op.project("output.weight", norm, logits)
+      @argmax.not_nil!.encode(op.encoder, ArgmaxView.new(logits.buffer, logits.offset, logits.size))
+    end
+
+    # Append a known continuation. Only the final row needs the vocabulary head.
+    # The bounded command size keeps long prompts from building an unbounded graph.
+    def append(ids : Array(Int32), chunk : Int32 = 4, *, trace : Bool = false) : Int32
+      ensure_live!
+      raise ArgumentError.new("Empty Dory2 input") if ids.empty?
+      raise ArgumentError.new("Dory2 context exceeded") if ids.size > @context - @position
+      raise ArgumentError.new("Dory2 token out of range") unless ids.all? { |id| 0 <= id < 131072 }
+      raise ArgumentError.new("Dory2 chunk must be in 1..16") unless chunk.in?(1..16)
+      raise ArgumentError.new("Trace one token at a time") if trace && ids.size != 1
+      begin
+        finish = @position + ids.size
+        ids.each_slice(chunk) do |slice|
+          command do |op|
+            slice.each_with_index do |token, j|
+              pos = @position + j
+              forward(op, token, pos, pos == finish - 1, trace)
+            end
+          end
+          @position += slice.size
+        end
+        @trace_valid = trace
+        @argmax.not_nil!.read
+      rescue ex
+        @poisoned = true
+        raise ex
+      end
+    end
+
+    def logits : Array(Float32)
+      ensure_live!
+      raise IO::Error.new("No Dory2 output") if @position == 0
+      @scratch[:logits].buffer.read(131072)
+    end
+
+    def trace_values : Hash(String, Array(Float32))
+      ensure_live!
+      raise IO::Error.new("No current Dory2 trace") unless @trace_valid
+      @trace.transform_values { |v| v.buffer.read((v.size // 4).to_i32) }
+    end
+
+    private def ensure_live! : Nil
+      raise IO::Error.new("Closed Dory2 session") if @closed
+      raise IO::Error.new("Reset Dory2 session after a failed command") if @poisoned
+    end
+  end
+end
