@@ -100,7 +100,9 @@ variables omit or mark heavy cases pending.
 export DORY2_MODEL_DIR="$(dirname "$DORY2_GGUF")"
 OUT="$DORY2_MODEL_DIR/reference"
 LINK="$PWD/build/bridge.o -framework Metal -framework Foundation -lc++ -fuse-ld=/usr/bin/ld"
-DORY2_REFERENCE_TESTS=1 DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 240 16384 \
+DORY2_REFERENCE_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 180 12000 \
+  spec -Dcpu_only spec/dory2_*_spec.cr spec/gguf_bf16_spec.cr
+DORY2_GDP_FUSED=1 DORY2_REFERENCE_TESTS=1 DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 240 16384 \
   spec spec/dory2_*_spec.cr spec/gguf_bf16_spec.cr --link-flags "$LINK"
 scripts/run_safe.sh build/dory2_verify 180 16384 "$DORY2_GGUF" "$OUT"/l{1,2,3,4}
 python3 scripts/dory2_reference/compare_test.py
@@ -120,9 +122,154 @@ generated IDs except the terminal EOS, and use that exact list in the oracle's
 `prompt_length - 1` predicts the first generated token. An earlier prediction
 during teacher forcing need not equal the next input ID.
 
-The initial single-row engine matched all 20 greedy and ordered top-five
-predictions for the five-token fixture at L=1..4, worst logit error 0.002283.
-On five additional L=2 chats, the 60-token conversation exposed a discrepancy
-at input index 21. Batched llama.cpp predicted 7934, native predicted 1010,
-reference margin 0.004622. The three answer predictions matched (17 and EOS).
-Keep this case as a regression probe for the effect of projection precision.
+## Measured results on M2 Max
+
+These results cover the BF16 checkpoint above on Apple M2 Max with 64 GiB
+unified memory and Crystal 1.22.3. The native revision is `0c14198f`, based
+on `db1a734d`. The reference harness at `04cac65e` used the pinned llama.cpp
+graph above. Revision `55f77d15` adds the free-running check. It reproduced
+the original five-row L=2 logits exactly. The native implementation borrows
+Qwen4's strict argmax and follows its bounded mmap approach. Inkling 2's
+resident scratch and ordered command encoding informed the session design.
+Dory has its own projections, attention, conditioning and recurrent kernels.
+
+### Numeric evidence
+
+The GPU and reference suite passed 24 examples. The CPU-only build passed
+19 examples. Both suites included tests on the real checkpoint. Set
+`DORY2_GDP_FUSED=1` for the optimized real GDP replay,
+or omit it for the separate-dispatch implementation. A native session uses
+the optimized variant. The 15 real Metal update states differed from the
+diagnostic reference by at most 2.385e-7. The final convolution history and
+the raw convolution output matched exactly. Synthetic tests use nonzero
+history, different head groups, altered decay and update order, and lengths
+1, 3, 4, 5, 31, 32, 33, 127, 128 and 129.
+
+The fixed IDs are `1,42,123,456,789`. Each row below aggregates the full
+five-by-131072 logits. All 20 greedy IDs and all 20 ordered top fives
+matched. L=2 predicted `1784,1010,1063,11,1258`.
+
+| L | Max absolute error | Relative L2 | Smallest reference top-two gap |
+|--:|--:|--:|--:|
+| 1 | 0.00178230 | 6.714e-5 | 0.028566 |
+| 2 | 0.00188303 | 6.010e-5 | 0.421146 |
+| 3 | 0.00228202 | 6.823e-5 | 0.118031 |
+| 4 | 0.00200033 | 6.408e-5 | 0.031633 |
+
+At L=2 the [chat check](../scripts/dory2_reference/check_chats.sh) supplies
+only prompt IDs to the reference, with thinking closed and greedy selection.
+The six completions matched across 35 generated IDs including all six stops.
+
+| Case | Prompt IDs | Generated IDs including stop | Native output |
+|---|---:|---:|---|
+| English | 28 | 2 | Paris |
+| Russian | 33 | 2 | 4 |
+| Code | 34 | 3 | 42 |
+| Unicode | 28 | 9 | café 😊 中文 |
+| Multi-turn | 58 | 3 | 17 |
+| Additional explanation | 34 | 16 | The sky looks blue because sunlight scatters shorter blue wavelengths more effectively. |
+
+The first five chats also have teacher-forced traces with every prompt ID
+and all nonterminal generated IDs. Each oracle saw the same 195 positions.
+The reported errors are the worst per-trace values. All 19 answer positions
+matched both traces, including stop predictions.
+
+| Reference input schedule | Greedy | Ordered top five | Top-five overlap | Max abs | Relative L2 | Minimum gap |
+|---|---:|---:|---:|---:|---:|---:|
+| One token per call | 195/195 | 195/195 | 975/975 | 0.001730 | 3.522e-5 | 0.003816 |
+| All IDs together | 194/195 | 181/195 | 968/975 | 0.226128 | 0.005076 | 0.0000744 |
+
+The batched check exits 1 at history index 21 in `multi`. The same
+[near tie changes inside llama.cpp](dory2_reference.md#decomposing-a-near-tie)
+when its input schedule changes. Native favors 1010 by 0.037485, serial
+llama.cpp favors 1010 by 0.037220 and batched llama.cpp favors 7934 by
+0.004622. Preserve the failure when comparing against that specific schedule.
+No tolerance was widened. These samples do not establish broader model quality.
+
+Each verifier run also resets the session and replays the IDs with a default
+16-token command bound. The last logits and the logits after appending ID
+42 matched single-step execution bit for bit on all nine distinct streams
+and loop settings. A 33-ID case crossed tile and command boundaries with
+chunks 1, 3, 8, 9, 15 and 16. Separate tests cover A/B/A and two interleaved
+sessions. Negative probes rejected a diagnostic graph, truncated logits and
+a NaN. A changed stop ID failed the free-running comparison.
+
+```sh
+REF=/private/tmp/dory2-astra/build/bin/dory2-reference
+scripts/dory2_reference/check_chats.sh "$DORY2_GGUF" "$REF"
+scripts/run_safe.sh build/dory2_verify 200 16384 "$DORY2_GGUF" \
+  "$OUT"/{english,russian,code,unicode,multi}-serial
+# This returns 1 on the recorded history disagreement.
+scripts/run_safe.sh build/dory2_verify 200 16384 "$DORY2_GGUF" \
+  "$OUT"/{english,russian,code,unicode,multi}
+```
+
+### Matched performance
+
+Use one process at a time with the same IDs on both engines. The 28 prompt
+IDs encode the Unicode chat above. The eight decode IDs are its nonterminal
+answer. Each sample clears state before timing and runs one sequence at
+L=2 with per-loop FP16 KV, context 4096 and no flash attention. The prefill
+computes the last logits. Native timings include the GPU argmax and ID
+readback. The oracle synchronizes after logits with no sampling. There are
+no tensor trace copies in either benchmark.
+
+```sh
+prompt=10,25708,1010,11,1010,10,3263,1010,88427,2342,1593,3403,10693,1058,35858,119685,1152,1138,30549,11449,11,1010,10,1503,19464,1010,12,13
+decode=3173,1102,1337,119685,1152,1138,30549,11449
+for exe in build/dory2 "$REF"; do
+  RUN_SAFE_PASSTHROUGH_STDIO=1 scripts/run_safe.sh /usr/bin/time 180 16384 \
+    -l "$exe" --model "$DORY2_GGUF" --loops 2 --ids "$prompt" \
+    --bench --decode-ids "$decode" --warmup 1 --repeat 3
+done
+```
+
+| Engine | Prefill min / median ms | Prefill tokens/s | 8-step decode min / median ms | Decode tokens/s |
+|---|---:|---:|---:|---:|
+| Crystal + Metal | 334.44 / 334.90 | 83.61 | 310.49 / 311.42 | 25.69 |
+| Pinned llama.cpp | 113.64 / 115.04 | 243.40 | 285.97 / 286.08 | 27.96 |
+
+Median native latency per decode step was 38.93 ms, versus 35.76 ms in the
+reference. Metal command-buffer timestamps accounted for median 327.44 ms
+of prefill and 305.68 ms of decode. Both phases spent over 97% of the
+measured interval on GPU. The largest remaining gap is prefill. A candidate
+for the next test is a matrix-multiply kernel that preserves FP32 activation
+precision. Require fresh numeric and end-to-end measurements before promotion.
+
+| Native change | Median prefill ms | Median 8-step decode ms |
+|---|---:|---:|
+| Initial row-by-row path, `78a687a6` | 1576.17 | 473.41 |
+| Three ordered GDP updates in one SIMD pass, `1899bf65` | 1367.76 | 410.09 |
+| Two projection rows per SIMD group, `7ca31bf8` | 1009.41 | 310.83 |
+| Eight-token tiles, up to 16 per command, `0c14198f` | 334.90 | 311.42 |
+
+Within the tiled build, command bounds of 4, 8 and 16 yielded prefill
+medians of 514.97, 400.24 and 336.97 ms in a separate sweep. Each tile
+reuses the BF16 weights with FP32 activations and the single-token
+accumulation order. GDP and KV still advance in token order within each
+logical visit. Condition vectors are computed once per (iteration, L) and
+session. The GDP shader keeps two state elements per lane across all three
+updates and writes the final row once. Hardware spill counters were
+unavailable. Runtime shader compilation succeeded, but the optional offline
+Metal toolchain was absent. Unprivileged GPU frequency and temperature
+readings were unavailable. The machine reported 90% memory free at both
+benchmark starts. The top background CPU user was a VM at 5.7% and 32.3%
+respectively, with a mail client at 12.8% during the latter snapshot.
+
+Fresh benchmark processes reported 636.72 ms native initialization and
+496.82 ms reference loading. The start points differ slightly. Across
+three new native CLI processes with the Unicode prompt, load time was
+628.43 / 628.97 ms minimum / median. Time to the first selected ID was
+1178.32 / 1182.82 ms including load, tokenization and first-use pipelines.
+The CLI prints complete text at the end. The OS file cache was warm. The
+warm native model-only time to the first ID is the prefill row above.
+
+At L=2 the mapped GGUF is 8,243,634,912 bytes. The session has 144 MiB KV,
+25.5 MiB GDP matrices, 4.38 MiB convolution history, 3.72 MiB scratch
+including logits and 2.33 MiB precomputed modulation/entry vectors before
+allocator padding and argmax storage. Metal reported 8,425,390,080 bytes
+allocated at native initialization. The measured macOS peak process footprint
+was 228.34 MiB native and 315.02 MiB reference. Maximum RSS was 59.47 and
+8208.52 MiB respectively. These process counters account for mapped GPU pages
+differently and cannot be used as total unified-memory peaks or evidence of
+a corresponding memory saving.
