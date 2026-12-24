@@ -6,6 +6,21 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab multiple motions per token, 2026-12-24]
+
+[Layered photo replay](docs/scene_slots_probe.md) retained all 432 prior
+components. Pin, carrier and releasable load coexist at the same pixel.
+Blind routing moved the knee with the hidden round stone for both VAEs.
+Two exposed clicks plus an explicit occlusion assumption gave 164 px
+rise and zero knee drift for all 16 click pairs. Geometry alone also
+passed that test. Across three contours, correct paired sides scored
+112/192 Qwen, 121/192 Ideogram, 153/192 spatially pooled Ideogram and
+27/192 geometry. All reuse one photo. The supplied release preserved
+flight independently of later wrist motion but slightly worsened endpoint
+errors. Keep the overlay experimental. Test ownership and pooled features
+on unseen occlusions before automatic edits. Recheck on changed sources,
+marks, packing, routing or timing. Metrics SHA-256 prefix d2fcfb2afa4d6ea8.
+
 ### [Scene Lab contact and cursor history, 2026-12-23]
 
 [Timed photo replay](docs/scene_gesture_probe.md) kept the previous
