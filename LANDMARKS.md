@@ -6,6 +6,18 @@ Rich landmarks include full State/Relations/Evidence structure.
 
 ## Active Landmarks
 
+### [Scene Lab loose bodice readout, 2026-12-23]
+
+[Local VAE patches without a blank frame](docs/scene_bodice_probe.md).
+With supplied anchors and the skirts excluded before encoding, forced
+choice on new cuts and textures reached 105/108 for Qwen and 108/108
+for Ideogram when the bend remained visible. Allowing all-attached
+answers gave 94 and 84 correct with 14 and 1 false positives per 36
+complete controls. A common 8 px bend cut forced counts to 26 and 15.
+Byte-identical hidden routes gave 36/108 each. Keep this offline. Test
+relative curvature under independent drape and separate ambiguity from
+attachment. Recheck after fixture, encoding or readout changes.
+
 ### [Scene Lab two-pass transfer, 2026-12-23]
 
 [New curves, asymmetric covers and false strips](docs/scene_print_transfer.md).
