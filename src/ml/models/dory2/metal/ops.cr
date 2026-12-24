@@ -203,7 +203,13 @@ module ML::Dory2::Metal
           # ceiling. Dispatch exactly the physical rows, all full groups.
           # This also supports disjoint columns of GDP and attention scratch.
           q4 = tensor.type.q4_k?
-          set_simd_pipeline(q4 ? "simd_mv_q4k_f32" : "simd_mv_q6k_f32", q4 ? Q4_MV : Q6_MV, 64)
+          if q4 && !@strict_prefill
+            set_simd_pipeline("dory2_mv_q4_k_decode", GDP_MV, 64)
+          elsif q4
+            set_simd_pipeline("simd_mv_q4k_f32", Q4_MV, 64)
+          else
+            set_simd_pipeline("simd_mv_q6k_f32", Q6_MV, 64)
+          end
           weight.bind(@encoder, 0)
           input.bind(@encoder, 1)
           output.bind(@encoder, 2, ML::Metal::BufferAccess::Write)

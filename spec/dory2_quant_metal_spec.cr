@@ -162,7 +162,9 @@ require "spec"
               begin
                 op = ML::Dory2::Metal::Ops.new(enc, weights)
                 op.ffn_up(name, input, actual)
-                if n == 131
+                if n == 1
+                  ML::Dory2::Metal::Ops.new(enc, weights, strict_prefill: true).project(name, input, expected)
+                elsif n == 131
                   # Compare two full paired tiles and a tail with single-fragment tiles.
                   qnarrow(op, name, input, expected)
                 else
@@ -199,15 +201,16 @@ require "spec"
       end
     end
 
-    it "matches narrow FFN down projections bit for bit for both K formats" do
+    it "matches strict decode and narrow prefill for FFN down bit for bit" do
       pending!("Set DORY2_GPU_TESTS=1 and DORY2_Q4_GGUF") unless ENV["DORY2_GPU_TESTS"]? == "1" && ENV["DORY2_Q4_GGUF"]?
       lease = ML::Metal::ProcessLease.acquire
       begin
         weights = ML::Dory2::Metal::Weights.new(ENV["DORY2_Q4_GGUF"])
         begin
-          n = 2 * 64 + 3
-          {"blk.1.ffn_down.weight", "blk.36.ffn_down.weight"}.each_with_index do |name, index|
-            weights.inspector.tensor(name).type.q6_k?.should eq(index == 0)
+          panel_probe = 2 * 64 + 3
+          { {1, panel_probe}, {36, panel_probe}, {36, 1} }.each do |block, n|
+            name = "blk.#{block}.ffn_down.weight"
+            weights.inspector.tensor(name).type.q6_k?.should eq(block == 1)
             buffers = [] of ML::MetalBuffer
             begin
               data = Array(Float32).new(QPREFIX + n * 12288) { |i| ((i * 73 + i // 19) % 1021 - 510).to_f32 / 511 }
@@ -221,7 +224,11 @@ require "spec"
               begin
                 op = ML::Dory2::Metal::Ops.new(enc, weights)
                 op.project(name, input, actual)
-                qnarrow(op, name, input, expected)
+                if n == 1
+                  ML::Dory2::Metal::Ops.new(enc, weights, strict_prefill: true).project(name, input, expected)
+                else
+                  qnarrow(op, name, input, expected)
+                end
               ensure
                 enc.end_encoding
               end
@@ -231,7 +238,7 @@ require "spec"
                 if i < QPREFIX || i >= size - QPREFIX
                   v.should eq(QGUARD)
                 elsif !v.finite? || v == QGUARD || v.unsafe_as(UInt32) != reference[i].unsafe_as(UInt32)
-                  raise "#{name} FFN down mismatch offset=#{i}"
+                  raise "#{name} FFN down mismatch n=#{n} offset=#{i}"
                 end
               end
             ensure
@@ -351,12 +358,14 @@ require "spec"
                         op.gdp_projections(prefix, *window)
                       end
                     else
-                      op.project(prefix + "attn_v.weight", input, mixed.slice(0, 9216))
-                      op.project(prefix + "attn_k.weight", input, mixed.slice(9216, 1536))
-                      op.project(prefix + "attn_q.weight", input, mixed.slice(10752, 512))
-                      op.project(prefix + "attn_gate.weight", input, z)
-                      op.project(prefix + "ssm_alpha.weight", input, alpha)
-                      op.project(prefix + "ssm_beta.weight", input, beta)
+                      # Keep the single-token control on the original scalar masks.
+                      control = ML::Dory2::Metal::Ops.new(enc, weights, strict_prefill: n == 1)
+                      control.project(prefix + "attn_v.weight", input, mixed.slice(0, 9216))
+                      control.project(prefix + "attn_k.weight", input, mixed.slice(9216, 1536))
+                      control.project(prefix + "attn_q.weight", input, mixed.slice(10752, 512))
+                      control.project(prefix + "attn_gate.weight", input, z)
+                      control.project(prefix + "ssm_alpha.weight", input, alpha)
+                      control.project(prefix + "ssm_beta.weight", input, beta)
                     end
                   end
                 ensure

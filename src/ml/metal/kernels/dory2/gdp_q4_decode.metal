@@ -1,3 +1,19 @@
+// Dory validates 16-byte weight offsets. The Q4_K row stride and all
+// quant windows preserve the 8-byte alignment needed by the packed loads.
+kernel void dory2_mv_q4_k_decode(
+    device const uint8_t* w_raw   [[buffer(0)]],
+    device const float*   x       [[buffer(1)]],
+    device       float*   output  [[buffer(2)]],
+    constant     uint&    in_dim  [[buffer(3)]],
+    constant     uint&    out_dim [[buffer(4)]],
+    constant     uint&    batch   [[buffer(5)]],
+    uint3  tgpig [[threadgroup_position_in_grid]],
+    ushort tiisg [[thread_index_in_simdgroup]],
+    ushort sgitg [[simdgroup_index_in_threadgroup]])
+{
+    simd_mv_q4k_f32_impl<true>(w_raw, x, output, in_dim, out_dim, batch, tgpig, tiisg, sgitg);
+}
+
 // Compiled with shared/gemm_q4k.metal. A group owns four rows and
 // never straddles two matrices. Q6_K values use their own GEMV.
 kernel void dory2_gdp_q4_k_decode(
@@ -27,5 +43,5 @@ kernel void dory2_gdp_q4_k_decode(
         weights = wb; output = beta; start = 14432u; rows = 288u;
     }
     group.x = (row - start) / 4u;
-    simd_mv_q4k_f32_impl(weights, input, output, 3072u, rows, 1u, group, lane, simd);
+    simd_mv_q4k_f32_impl<true>(weights, input, output, 3072u, rows, 1u, group, lane, simd);
 }

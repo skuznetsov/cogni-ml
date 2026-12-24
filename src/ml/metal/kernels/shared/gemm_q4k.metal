@@ -156,8 +156,28 @@ void dequantize_q4_K_fn(device const block_q4_K *xb, short il, thread half4x4 & 
 constant short MV_NSG = 2;   // simdgroups per threadgroup
 constant short MV_NR0 = 2;   // output rows per simdgroup (amortize y loads)
 
+// Q4_K code windows start at byte 16 of a 144-byte block. For callers
+// with 8-byte-aligned rows, load eight bytes at once and mask two 16-bit
+// words per integer operation. Keep the four FP32 sums in their original
+// order, including the 1/256 and 1/16 compensations in the caller.
+static inline float4 q4k_dot_packed(uint2 bits, thread const float* y) {
+    const ushort4 a = as_type<ushort4>(bits & 0x000f000fu);
+    const ushort4 b = as_type<ushort4>(bits & 0x0f000f00u);
+    const ushort4 c = as_type<ushort4>(bits & 0x00f000f0u);
+    const ushort4 d = as_type<ushort4>(bits & 0xf000f000u);
+    float4 acc = 0.f;
+    FOR_UNROLL for (short i = 0; i < 4; ++i) {
+        acc[0] += y[2*i + 0] * a[i];
+        acc[1] += y[2*i + 1] * b[i];
+        acc[2] += y[2*i + 8] * c[i];
+        acc[3] += y[2*i + 9] * d[i];
+    }
+    return acc;
+}
+
 // Also used by single-token grids that route whole threadgroups to
 // disjoint projections. The caller supplies a matrix-local group index.
+template<bool PackedCodes = false>
 static inline void simd_mv_q4k_f32_impl(
     device const uint8_t* w_raw, device const float* x, device float* output,
     uint in_dim, uint out_dim, uint batch, uint3 tgpig, ushort tiisg, ushort sgitg)
@@ -219,15 +239,20 @@ static inline void simd_mv_q4k_f32_impl(
             float4 acc1 = {0.f, 0.f, 0.f, 0.f};
             float4 acc2 = {0.f, 0.f, 0.f, 0.f};
 
-            FOR_UNROLL for (short i = 0; i < 4; ++i) {
-                acc1[0] += yl[2*i + 0] * (q1[i] & 0x000F);
-                acc1[1] += yl[2*i + 1] * (q1[i] & 0x0F00);
-                acc1[2] += yl[2*i + 8] * (q1[i] & 0x00F0);
-                acc1[3] += yl[2*i + 9] * (q1[i] & 0xF000);
-                acc2[0] += yh[2*i + 0] * (q2[i] & 0x000F);
-                acc2[1] += yh[2*i + 1] * (q2[i] & 0x0F00);
-                acc2[2] += yh[2*i + 8] * (q2[i] & 0x00F0);
-                acc2[3] += yh[2*i + 9] * (q2[i] & 0xF000);
+            if (PackedCodes) {
+                acc1 = q4k_dot_packed(*reinterpret_cast<device const uint2*>(q1), yl);
+                acc2 = q4k_dot_packed(*reinterpret_cast<device const uint2*>(q2), yh);
+            } else {
+                FOR_UNROLL for (short i = 0; i < 4; ++i) {
+                    acc1[0] += yl[2*i + 0] * (q1[i] & 0x000F);
+                    acc1[1] += yl[2*i + 1] * (q1[i] & 0x0F00);
+                    acc1[2] += yl[2*i + 8] * (q1[i] & 0x00F0);
+                    acc1[3] += yl[2*i + 9] * (q1[i] & 0xF000);
+                    acc2[0] += yh[2*i + 0] * (q2[i] & 0x000F);
+                    acc2[1] += yh[2*i + 1] * (q2[i] & 0x0F00);
+                    acc2[2] += yh[2*i + 8] * (q2[i] & 0x00F0);
+                    acc2[3] += yh[2*i + 9] * (q2[i] & 0xF000);
+                }
             }
 
             // Shift compensations: 0x0F00 = 16 << 8 (value × 256 pre-shift,

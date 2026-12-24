@@ -1086,6 +1086,59 @@ successors retained all 129 rows through position 4096. These results
 apply to the local Q4_K_M model. Repeat after changing the shader, model,
 compiler or GPU.
 
+### Packed Q4_K codes in FFN and GDP decode
+
+The [Dory2 entry points](../src/ml/metal/kernels/dory2/gdp_q4_decode.metal)
+select a [packed dot product](../src/ml/metal/kernels/shared/gemm_q4k.metal)
+for standalone and grouped single-token Q4_K projections. Each lane
+reads two eight-byte windows per row and block. Each mask extracts
+fields from two 16-bit words at once. The four FP32 sums, compensation
+factors and SIMD reduction keep their original order. Dory2 checks
+16-byte alignment for each bound weight. The 144-byte block stride,
+16-byte header and offsets `32 * iq + 8 * ir` and `+64` preserve the
+eight-byte alignment of both loads. Strict Dory2 and other models keep
+the original scalar masks. Two packed Q6_K variants lost all ten
+FFN down pairs each, so the Q6_K decode kernel stays unchanged.
+
+On M2 Max a release harness substituted only the Q4_K GEMV pipelines
+in the same process with the same weights as `baaf6094`. Each isolated
+test rotated four layers through 64 dispatches per command buffer.
+The table gives the median control-to-candidate GPU time ratios for
+two series of 12 pairs each. The GDP row with Q6_K V includes a
+separate, unchanged V projection. GDP output varied between series.
+
+| Single-token projection | First series | Second series |
+|:---|---:|---:|
+| FFN up | 1.0192 | 1.0279 |
+| FFN down, Q4_K | 1.0158 | 1.0287 |
+| Grouped GDP, Q4_K V | 1.0488 | 1.0485 |
+| Grouped GDP, Q6_K V | 1.0157 | 1.0171 |
+| GDP output | 0.9950 | 1.0383 |
+
+The full L=2 graph used a 257-token code prefix and then forced IDs
+at zero-based offsets 65 through 128 of the same fixture. After one
+warmup per arm, execution order alternated across eight pairs. The
+candidate won seven pairs with a median paired speedup of 2.94% for
+64 single-token appends, excluding logit readback. All 65 vocabulary
+rows matched bitwise. GPU readings before launch were 88, 0, 0, 2
+percent. This comparison isolates the decode change.
+
+The [projection tests](../spec/dory2_quant_metal_spec.cr) compare
+single-token FFN and grouped GDP outputs against strict scalar masks.
+Clearing one low bit of a packed mask failed at the first FFN down
+output of block 36. The release build retained both replay digests
+above, covering 228 and 129 rows respectively. In seven free-running
+chats all 37 generated and stop IDs matched the flash-enabled Q4_K_M
+reference. These results preserve the [existing BF16 comparison](#numerical-checks).
+
+The [whole-graph profiler](#whole-graph-gpu-profile) verified all 33
+rows at 2048 + 32 tokens. FFN and GDP matrix projections accounted for
+79.18% of summed prefill pass ticks and 53.61% of decode pass ticks.
+The Q6_K FFN down projection alone used 18.25% and 14.86%, respectively.
+These shares describe the instrumented graph. Recheck both the profile
+and ordinary release performance after changing the GPU, toolchain,
+weights or kernels.
+
 ## Greedy self-speculation experiment
 
 The separate [decoder](../src/ml/models/dory2/metal/speculative.cr)
