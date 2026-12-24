@@ -207,10 +207,10 @@ module ML::Dory2::Metal
       end
     end
 
-    # Grouped BF16 projections require uniform storage. Q4_K_M can mix Q4_K
-    # and Q6_K within this same group, so select each packed view separately.
+    # One grid writes all six disjoint projections. In the validated K-quant
+    # export only V can be promoted to Q6_K within this group.
     def gdp_projections(prefix : String, input : Rows, mixed : Rows, z : Rows, alpha : Rows, beta : Rows) : Nil
-      if @strict_prefill || input.count == 1 || @weights.inspector.quantized?
+      if @strict_prefill || input.count == 1
         project(prefix + "attn_v.weight", input, mixed.slice(0, 9216))
         project(prefix + "attn_k.weight", input, mixed.slice(9216, 1536))
         project(prefix + "attn_q.weight", input, mixed.slice(10752, 512))
@@ -227,10 +227,22 @@ module ML::Dory2::Metal
         end
       end
       c, t = tile_shape(n, 14336)
-      set_simd_pipeline("dory2_gdp_mm_#{c}x#{t}", MATRIX, t * 4)
+      quant = @weights.inspector.quantized?
+      if quant
+        t = 64 if c == 64 && n >= 64
+        dtype = @weights.inspector.tensor(prefix + "attn_v.weight").type.q6_k? ? "q6_k" : "q4_k"
+        set_simd_pipeline("dory2_gdp_#{dtype}_mm_#{c}x#{t}", QUANT_MM, t * 4)
+      else
+        set_simd_pipeline("dory2_gdp_mm_#{c}x#{t}", MATRIX, t * 4)
+      end
       {"attn_v", "attn_k", "attn_q", "attn_gate", "ssm_alpha", "ssm_beta"}.each_with_index do |key, i|
-        w = @weights[prefix + key + ".weight"]
-        unless w.offset % 8 == 0 && w.size == 3072 * {9216, 1536, 512, 3072, 96, 288}[i] * 2
+        name = prefix + key + ".weight"
+        w = @weights[name]
+        tensor = @weights.inspector.tensor(name)
+        valid_type = quant ? tensor.type.q4_k? || (i == 0 && tensor.type.q6_k?) : tensor.type.bf16?
+        unless valid_type && tensor.dims.size == 2 && tensor.dims[0] == 3072 &&
+               tensor.dims[1] == {9216, 1536, 512, 3072, 96, 288}[i] &&
+               w.offset % 16 == 0 && w.size == tensor.data_bytes
           raise ArgumentError.new("Invalid Dory2 GDP projection weights")
         end
         w.bind(@encoder, i)

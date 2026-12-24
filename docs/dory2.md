@@ -448,8 +448,8 @@ with `--prefixes`. Keep reference traces separate for each checkpoint.
 ### Numerical checks
 
 These checks use L=2, FP16 per-loop KV and the English, Russian, code,
-Unicode and multi-turn ID streams from the BF16 checks. The native build
-is based on `3ff4f7c9` with the Q4_K_M changes in this section's commit.
+Unicode and multi-turn ID streams from the BF16 checks. The initial native Q4_K_M
+build is `b8ace0fb` based on `3ff4f7c9`.
 The pinned oracle uses its default non-flash trace mode.
 
 | Comparison | Greedy matches | Ordered top-five matches | Max absolute logit error | Worst relative L2 |
@@ -510,6 +510,44 @@ improved on 64×32 in the initial probe (435 vs 449 ms). In a separate
 32-step decode comparison, shared K-quant kernels took 537 ms vs 646 ms
 for the custom packed implementation. Recheck on a new GPU, OS, compiler,
 workload, model export or kernel revision.
+
+### Grouped Q4_K_M prefill
+
+At `b8ace0fb`, each GDP layer submitted six separate matrix operations.
+The follow-up based on `b1668da6` schedules all six in one Metal grid.
+Each threadgroup decodes one matrix tile. Only the value matrix may be
+Q6_K in the supported GDP inventory. All six projections share the same
+FP32 tile implementation as the single-matrix kernel. The [guarded test](../spec/dory2_quant_metal_spec.cr)
+compares every output bit against separate dispatches on blocks 0 and 7,
+including 96- and 288-channel tails, for 7, 13, 33 and 65 inputs.
+
+In an initial alternating-order check on 256 code IDs and four forced
+steps, the separate dispatches took 436.30 and 440.00 ms median prefill
+on the outside runs. The grouped prototype took 417.41 and 417.91 ms on
+the two inside runs. Each run used one warmup and three timed samples.
+
+The integrated build repeated the [128-step comparison](#matched-performance)
+above. CPU idle samples were 80.45% and 80.55% at the endpoints. The OS
+reported 90% memory available at both endpoints. GPU frequency and
+temperature were unavailable.
+
+| Prompt | Native prefill min / median ms | Reference min / median ms | Native / reference prefill tok/s | Native / reference decode tok/s |
+|---:|---:|---:|---:|---:|
+| 28 | 84.83 / 85.64 | 110.88 / 111.98 | 326.96 / 250.04 | 59.01 / 54.91 |
+| 256 | 412.60 / 412.66 | 408.72 / 410.24 | 620.36 / 624.03 | 60.28 / 53.68 |
+| 2048 | 3349.83 / 3366.74 | 3233.71 / 3284.87 | 608.30 / 623.46 | 57.21 / 53.16 |
+
+At 2048, native decode led by 7.6% and prefill trailed by 2.4%. The
+reference also ran faster at 2048 than in the earlier comparison.
+The entire cross-run difference cannot be attributed to grouping. The
+single-token implementation was unchanged. The 1007/59 target remains
+open on the 2048-token code fixture.
+
+The optimized prefill matched all 200 ordered top-five lists against
+the strict path again. The five batched oracle replays and all seven chats
+reproduced the initial Q4_K_M results. The Metal and reference suite
+passed all 34 examples. The CPU-only suite passed all 21. Recheck on a
+different export, loop budget, device, compiler or dispatch change.
 
 ## Greedy self-speculation experiment
 

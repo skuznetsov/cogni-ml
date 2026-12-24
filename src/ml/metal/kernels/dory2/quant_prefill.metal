@@ -56,16 +56,13 @@ static inline void dory2_k_decode(device const uchar* row, uint k, uint offset,
     }
 }
 
-// Each SIMD group multiplies one part of the C-by-T tile. Operands are
-// staged as transposed weight and row-major activation 8x8 fragments. The
-// multiply and accumulation are FP32; only the compressed source is read.
+// Each SIMD group multiplies one part of the C-by-T tile. All threads
+// in a group must use the same format and reach every barrier together.
 template<Dory2KFormat Format, uint C, uint T>
-kernel void dory2_k_project(
-    device const uchar* weights [[buffer(0)]], device const float* input [[buffer(1)]],
-    device float* output [[buffer(2)]], constant uint& width [[buffer(3)]],
-    constant uint& rows [[buffer(4)]], constant uint& tokens [[buffer(5)]],
-    constant uint& stride [[buffer(6)]], uint3 group [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]], ushort simd [[simdgroup_index_in_threadgroup]]) {
+static inline void dory2_k_tile(
+    device const uchar* weights, device const float* input, device float* output,
+    uint width, uint rows, uint tokens, uint stride, uint3 group,
+    uint tid, ushort simd, threadgroup float* weight_tiles) {
     constexpr uint step = 32u, threads = 4u * T;
     constexpr uint threads_per_channel = threads / C;
     constexpr uint weights_per_thread = step / threads_per_channel;
@@ -74,7 +71,6 @@ kernel void dory2_k_project(
     constexpr uint xfrags = T == 8u ? 1u : 2u;
     static_assert((C == 16u && (T == 8u || T == 16u)) ||
                   ((C == 32u || C == 64u) && T == 32u) || (C == 64u && T == 64u), "Unsupported Dory K tile");
-    threadgroup float weight_tiles[(C + T) * step];
     threadgroup float* input_tiles = weight_tiles + C * step;
 
     const uint first_channel = group.x * C;
@@ -151,6 +147,18 @@ kernel void dory2_k_project(
     }
 }
 
+template<Dory2KFormat Format, uint C, uint T>
+kernel void dory2_k_project(
+    device const uchar* weights [[buffer(0)]], device const float* input [[buffer(1)]],
+    device float* output [[buffer(2)]], constant uint& width [[buffer(3)]],
+    constant uint& rows [[buffer(4)]], constant uint& tokens [[buffer(5)]],
+    constant uint& stride [[buffer(6)]], uint3 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], ushort simd [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float scratch[(C + T) * 32u];
+    dory2_k_tile<Format, C, T>(weights, input, output, width, rows, tokens, stride,
+                               group, tid, simd, scratch);
+}
+
 using Dory2KProject = void(device const uchar*, device const float*, device float*,
     constant uint&, constant uint&, constant uint&, constant uint&, uint3, uint, ushort);
 template [[host_name("dory2_q4_k_mm_16x8")]] kernel Dory2KProject dory2_k_project<Dory2Q4K, 16, 8>;
@@ -163,3 +171,63 @@ template [[host_name("dory2_q6_k_mm_32x32")]] kernel Dory2KProject dory2_k_proje
 template [[host_name("dory2_q6_k_mm_64x32")]] kernel Dory2KProject dory2_k_project<Dory2Q6K, 64, 32>;
 template [[host_name("dory2_q4_k_mm_64x64")]] kernel Dory2KProject dory2_k_project<Dory2Q4K, 64, 64>;
 template [[host_name("dory2_q6_k_mm_64x64")]] kernel Dory2KProject dory2_k_project<Dory2Q6K, 64, 64>;
+
+// One dispatch covers the six GDP projections. The first matrix may be Q4_K
+// or Q6_K. The other five are Q4_K. Offsets are in floats, pitches in
+// elements, and each matrix retains its native GGML packed representation.
+template<Dory2KFormat VFormat, uint C, uint T>
+kernel void dory2_gdp_k_project(
+    device const uchar* wv [[buffer(0)]], device const uchar* wk [[buffer(1)]],
+    device const uchar* wq [[buffer(2)]], device const uchar* wz [[buffer(3)]],
+    device const uchar* wa [[buffer(4)]], device const uchar* wb [[buffer(5)]],
+    device const float* input [[buffer(6)]], device float* mixed [[buffer(7)]],
+    device float* z [[buffer(8)]], device float* alpha [[buffer(9)]],
+    device float* beta [[buffer(10)]], constant uint& tokens [[buffer(11)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], ushort simd [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint k = 9216u / C, q = 10752u / C, gate = 11264u / C;
+    constexpr uint a = 14336u / C, b = a + (96u + C - 1u) / C;
+    threadgroup float scratch[(C + T) * 32u];
+    device const uchar* weights;
+    device float* output;
+    uint rows, stride;
+    const bool is_v = group.x < k;
+    if (is_v) {
+        weights = wv; output = mixed; rows = 9216u; stride = 11264u;
+    } else if (group.x < q) {
+        group.x -= k;
+        weights = wk; output = mixed + 9216u; rows = 1536u; stride = 11264u;
+    } else if (group.x < gate) {
+        group.x -= q;
+        weights = wq; output = mixed + 10752u; rows = 512u; stride = 11264u;
+    } else if (group.x < a) {
+        group.x -= gate;
+        weights = wz; output = z; rows = 3072u; stride = 3072u;
+    } else if (group.x < b) {
+        group.x -= a;
+        weights = wa; output = alpha; rows = 96u; stride = 96u;
+    } else {
+        group.x -= b;
+        weights = wb; output = beta; rows = 288u; stride = 288u;
+    }
+    if (is_v) {
+        dory2_k_tile<VFormat, C, T>(weights, input, output, 3072u, rows,
+                                   tokens, stride, group, tid, simd, scratch);
+    } else {
+        dory2_k_tile<Dory2Q4K, C, T>(weights, input, output, 3072u, rows,
+                                    tokens, stride, group, tid, simd, scratch);
+    }
+}
+
+using Dory2GDPKProject = void(device const uchar*, device const uchar*,
+    device const uchar*, device const uchar*, device const uchar*, device const uchar*,
+    device const float*, device float*, device float*, device float*, device float*,
+    constant uint&, uint3, uint, ushort);
+template [[host_name("dory2_gdp_q4_k_mm_16x8")]] kernel Dory2GDPKProject dory2_gdp_k_project<Dory2Q4K, 16, 8>;
+template [[host_name("dory2_gdp_q4_k_mm_16x16")]] kernel Dory2GDPKProject dory2_gdp_k_project<Dory2Q4K, 16, 16>;
+template [[host_name("dory2_gdp_q4_k_mm_64x32")]] kernel Dory2GDPKProject dory2_gdp_k_project<Dory2Q4K, 64, 32>;
+template [[host_name("dory2_gdp_q4_k_mm_64x64")]] kernel Dory2GDPKProject dory2_gdp_k_project<Dory2Q4K, 64, 64>;
+template [[host_name("dory2_gdp_q6_k_mm_16x8")]] kernel Dory2GDPKProject dory2_gdp_k_project<Dory2Q6K, 16, 8>;
+template [[host_name("dory2_gdp_q6_k_mm_16x16")]] kernel Dory2GDPKProject dory2_gdp_k_project<Dory2Q6K, 16, 16>;
+template [[host_name("dory2_gdp_q6_k_mm_64x32")]] kernel Dory2GDPKProject dory2_gdp_k_project<Dory2Q6K, 64, 32>;
+template [[host_name("dory2_gdp_q6_k_mm_64x64")]] kernel Dory2GDPKProject dory2_gdp_k_project<Dory2Q6K, 64, 64>;

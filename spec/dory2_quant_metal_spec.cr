@@ -111,5 +111,69 @@ require "spec"
         lease.close
       end
     end
+
+    it "matches all six separate GDP outputs including partial and promoted tiles" do
+      pending!("Set DORY2_GPU_TESTS=1 and DORY2_Q4_GGUF") unless ENV["DORY2_GPU_TESTS"]? == "1" && ENV["DORY2_Q4_GGUF"]?
+      lease = ML::Metal::ProcessLease.acquire
+      begin
+        weights = ML::Dory2::Metal::Weights.new(ENV["DORY2_Q4_GGUF"])
+        begin
+          {"blk.0.", "blk.7."}.each_with_index do |prefix, index|
+            weights.inspector.tensor(prefix + "attn_v.weight").type.q6_k?.should eq(index == 0)
+            {7, 13, 33, 65}.each do |n|
+              buffers = [] of ML::MetalBuffer
+              begin
+                x = Array(Float32).new(QPREFIX + n * 3072) { |i| (i % 103 - 51).to_f32 / 63 }
+                buffers << ML::MetalBuffer.from_array(x)
+                input = qrows(buffers.first, n, 3072, 3072)
+                cmd = ML::Metal::CommandBuffer.new
+                enc = ML::Metal::ComputeEncoder.new(cmd)
+                begin
+                  op = ML::Dory2::Metal::Ops.new(enc, weights)
+                  2.times do |mode|
+                    mixed, z, alpha, beta = {11264, 3072, 96, 288}.map do |width|
+                      buffer = ML::MetalBuffer.from_array(Array(Float32).new(n * width + 2 * QPREFIX, QGUARD))
+                      buffers << buffer
+                      qrows(buffer, n, width, width)
+                    end
+                    if mode == 0
+                      op.gdp_projections(prefix, input, mixed, z, alpha, beta)
+                    else
+                      op.project(prefix + "attn_v.weight", input, mixed.slice(0, 9216))
+                      op.project(prefix + "attn_k.weight", input, mixed.slice(9216, 1536))
+                      op.project(prefix + "attn_q.weight", input, mixed.slice(10752, 512))
+                      op.project(prefix + "attn_gate.weight", input, z)
+                      op.project(prefix + "ssm_alpha.weight", input, alpha)
+                      op.project(prefix + "ssm_beta.weight", input, beta)
+                    end
+                  end
+                ensure
+                  enc.end_encoding
+                end
+                cmd.commit_and_wait
+                {11264, 3072, 96, 288}.each_with_index do |width, i|
+                  size = n * width + 2 * QPREFIX
+                  actual = buffers[1 + i].read(size)
+                  reference = buffers[5 + i].read(size)
+                  actual.each_with_index do |value, j|
+                    if j < QPREFIX || j >= size - QPREFIX
+                      value.should eq(QGUARD)
+                    elsif !value.finite? || value == QGUARD || value.unsafe_as(UInt32) != reference[j].unsafe_as(UInt32)
+                      raise "#{prefix} GDP mismatch n=#{n} output=#{i} offset=#{j}"
+                    end
+                  end
+                end
+              ensure
+                buffers.each(&.release)
+              end
+            end
+          end
+        ensure
+          weights.close
+        end
+      ensure
+        lease.close
+      end
+    end
   end
 {% end %}
