@@ -13,8 +13,6 @@ module ML::Dory2::Metal
     private alias DraftArgmax = ML::GGUF::Qwen4::Metal::StrictArgmax
     private alias DraftScores = ML::GGUF::Qwen4::Metal::ExpertProjection::View
     @draft_argmax : DraftArgmax?
-    @saved_h : View?
-    @saved_state : View?
     @exit_start : Int32
     @exit_slot : Int32
 
@@ -31,21 +29,22 @@ module ML::Dory2::Metal
       super
     end
 
-    private def save_first_pass(op : Ops, row : Int32, h : View, state : View) : Nil
-      op.map("dory2_copy", h.slice(row * 3072, 3072), rows(:input_h, 1)[0])
-      op.map("dory2_copy", state.slice(row * 3072, 3072), rows(:state, 1)[0])
+    # Leave earlier candidates in place. The provisional exit still needs
+    # this row after GDP recording stops. Verification consumes the full span.
+    private def loop_rows(key : Symbol, count : Int32) : Rows
+      return super if @record_row == 0
+      tail_rows(rows(key, @record_row + count), count)
     end
 
     # Read the next loop's normalized, mixed input through the output stack.
     # The provisional exit owns no retained projections and cannot commit.
-    private def propose(token : Int32, row : Int32, h : View, state : View) : Int32
+    private def propose(token : Int32, row : Int32) : Int32
       if !@strict_prefill && @weights.inspector.quantized?
         head = @draft_argmax ||= DraftArgmax.new(Ops::DRAFT_VOCAB)
       end
       @recording = true
       @record_row = row
       forward_command([token], @position + row, :all, false, RESUME) do |op|
-        save_first_pass(op, row, h, state)
         @recording = false
         enter_loop(op, 1, 1)
         if head
@@ -73,14 +72,12 @@ module ML::Dory2::Metal
              forced[0...-1].none? { |id| id.in?(EOS) }))
         raise ArgumentError.new("Invalid Dory2 first-pass window")
       end
-      h = @saved_h ||= allocate(MAX_PREDICTIONS * 3072)
-      state = @saved_state ||= allocate(MAX_PREDICTIONS * 3072)
       draft = Array(Int32).new(extras)
       save_checkpoint
       begin
         token = pending
         extras.times do |row|
-          guess = propose(token, row, h, state)
+          guess = propose(token, row)
           token = forced ? forced[row] : guess
           break if token.in?(FirstPassSession::EOS)
           draft << token
@@ -98,11 +95,8 @@ module ML::Dory2::Metal
             @record_row = n - 1
             op.embed([token], rows(:hidden, 1))
             forward_layers(op, @position + n - 1, 1, :all, false, 0, RESUME)
-            save_first_pass(op, n - 1, h, state)
           end
           @record_row = 0
-          op.map("dory2_copy", rows(:input_h, n).storage, h.slice(0, n * 3072))
-          op.map("dory2_copy", rows(:state, n).storage, state.slice(0, n * 3072))
           forward_layers(op, @position, n, :all, false, RESUME, @layout.layers.size)
         end
         accepted, next_id = commit_verified(draft, predictions)

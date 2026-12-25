@@ -8,6 +8,12 @@ require "spec"
   private alias FirstPassDecoder = ML::Dory2::Metal::FirstPassDecoder
   private alias FirstPassReference = ML::Dory2::Metal::Session
 
+  private class FirstPassScratchProbe < ML::Dory2::Metal::FirstPassSession
+    def loop_buffers
+      {@scratch[:input_h].buffer, @scratch[:state].buffer}
+    end
+  end
+
   private def expect_first_pass_logits(actual : Array(Float32), expected : Array(Float32), next_id : Int32) : Nil
     actual.size.should eq(expected.size)
     a = actual.to_unsafe.as(UInt32*)
@@ -179,17 +185,21 @@ require "spec"
         begin
           serial = FirstPassReference.new(weights, 2, 144)
           begin
-            verifier = FirstPassSession.new(weights, 2, 144)
+            verifier = FirstPassScratchProbe.new(weights, 2, 144)
             begin
               prefix = Array(Int32).new(124) { |i| (i * 137 + 1) % 131072 }
-              prompt, greedy = first_pass_fixture(serial, prefix, 32, count: 16)
+              # Keep the initial eight-row scratch. The first full window
+              # needs a larger attention workspace while its loop rows live.
+              prompt, greedy = first_pass_fixture(serial, prefix, 8, count: 16)
               serial.reset
-              pending = serial.append(prompt, 32)
-              verifier.append(prompt, 32).should eq(pending)
+              pending = serial.append(prompt, 8)
+              verifier.append(prompt, 8).should eq(pending)
               verifier.position.should eq(125)
+              buffers = verifier.loop_buffers
               draft = greedy[1, 7]
               draft[4] = draft[4] == 42 ? 43 : 42
               check_first_pass_window(serial, verifier, pending, draft, 4)
+              verifier.loop_buffers.should eq(buffers)
 
               # A rejected window leaves speculative KV beyond the frontier.
               # Verify again immediately with different tokens at every stale
@@ -197,8 +207,8 @@ require "spec"
               [0, 4].each do |reject|
                 serial.reset
                 verifier.reset
-                pending = serial.append(prompt, 32)
-                verifier.append(prompt, 32).should eq(pending)
+                pending = serial.append(prompt, 8)
+                verifier.append(prompt, 8).should eq(pending)
                 pending.should eq(greedy[0])
                 stale = Array(Int32).new(7) do |i|
                   i < reject ? greedy[i + 1] : (greedy[i + 1] == 42 ? 43 : 42)

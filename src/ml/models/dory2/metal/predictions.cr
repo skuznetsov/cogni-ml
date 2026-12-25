@@ -46,10 +46,15 @@ module ML::Dory2::Metal
     private def predict_rows(n : Int32, & : Ops ->) : Array(Int32)
       @prediction_count = 0
       if !@strict_prefill && @position + n > Ops::ATTENTION_SPLIT_MIN_POS
-        # A short, scalar-prefilled session may only have two rows of
-        # attention partials in the shared GDP workspace.
-        width = @gdp.first.config.workspace_elements
-        reserve_rows((n * Ops::ATTENTION_PARTIAL_FLOATS + width - 1) // width)
+        # Only attention partials may outgrow the eight-row scratch. The
+        # first-pass verifier already owns live input_h and state rows.
+        workspace = @scratch[:workspace]
+        row_bytes = Ops::ATTENTION_PARTIAL_FLOATS.to_i64 * sizeof(Float32)
+        if workspace.size < n * row_bytes
+          bytes = n.next_power_of_two * row_bytes
+          @scratch[:workspace] = View.new(ML::MetalBuffer.new(bytes, ML::StorageMode::Private))
+          workspace.buffer.release
+        end
       end
       scores = @scores ||= allocate(VOCAB * MAX_PREDICTIONS, shared: true)
       while @heads.size < n

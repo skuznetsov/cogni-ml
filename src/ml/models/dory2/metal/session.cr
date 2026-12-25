@@ -203,6 +203,12 @@ module ML::Dory2::Metal
       Rows.new(storage.slice(0, width * count), count, width, width)
     end
 
+    # Only these activations survive the boundary between loop iterations.
+    # Drafts can direct a scalar prefix to its final verifier row.
+    private def loop_rows(key : Symbol, count : Int32) : Rows
+      rows(key, count)
+    end
+
     # GDP, attention and FFN run in separate layers. Pack the mixed rows
     # into the same allocation as FFN, with their own smaller row pitch.
     private def mixed_rows(count : Int32) : Rows
@@ -311,27 +317,25 @@ module ML::Dory2::Metal
     end
 
     private def enter_loop(op : Ops, n : Int32, i : Int32) : Nil
-      hidden, h, state = rows(:hidden, n), rows(:input_h, n), rows(:state, n)
+      hidden, h, state = rows(:hidden, n), loop_rows(:input_h, n), loop_rows(:state, n)
       input = rows(:loop_input, n)
       if i == 0
-        op.map("dory2_copy", h, hidden)
-        op.map("dory2_copy", state, hidden)
-      end
-      op.map("dory2_copy", input, state)
-      op.map("dory2_add", input, h)
-      if i > 0
+        # Preserve the initial hidden value for both recurrent inputs.
+        op.kernel("dory2_loop_init", hidden.storage, h.storage, state.storage, input.storage)
+        op.encoder.dispatch_1d(3072 * n)
+      else
+        op.kernel("dory2_loop_input", input.storage, state.storage, h.storage)
+        op.encoder.dispatch_1d(3072 * n)
         entry = @entries[i]
         op.norm(input, "loop_entry_norm.weight", hidden, {entry.gamma, entry.beta})
         op.map("dory2_mix", hidden, h, entry.mix)
-      else
-        op.map("dory2_copy", hidden, input)
       end
     end
 
     # At a recurrent boundary only input_h and state cross to the next loop.
     private def forward_layers(op : Ops, pos : Int32, n : Int32, output : OutputRows, trace : Bool,
                                first : Int32, stop : Int32) : Nil
-      hidden, state = rows(:hidden, n), rows(:state, n)
+      hidden, state = rows(:hidden, n), loop_rows(:state, n)
       input = rows(:loop_input, n)
       (first...stop).each do |index|
         layer = @layout.layers[index]
@@ -353,9 +357,9 @@ module ML::Dory2::Metal
           op.linear("state_update", input, update)
           op.kernel("dory2_loop_exit", state.storage, hidden.storage, update.storage, @weights["state_alpha.weight"], @entries[i].exit_gate)
           op.encoder.set_value(i.to_u32, 5)
+          op.encoder.set_value((i == @layout.loops - 1 ? 1_u32 : 0_u32), 6)
           op.encoder.dispatch_1d(3072 * n)
           capture(op, "dory_loop_state-#{i}", state[0]) if trace
-          op.map("dory2_copy", hidden, state) if i == @layout.loops - 1
         end
       end
       return unless output.last?

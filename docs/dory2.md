@@ -2147,8 +2147,9 @@ The default remains ordinary greedy. The CLI rejects combinations with
 The [first-pass session](../src/ml/models/dory2/metal/first_pass.cr) runs
 the input stack and iteration zero with the target's own loop conditioning
 and per-loop caches. An independent L=1 model has different conditioning.
-The session saves the input activation and recurrent state per row in
-private Metal buffers. For a guess it applies the second loop's entry
+The session writes the input activation and recurrent state into the
+verifier's [private scratch rows](#loop-scratch-and-token-handoff-on-m2-max).
+For a guess it applies the second loop's entry
 normalization and input mixing and skips its recurrent blocks. Each guess
 conditions the next one.
 
@@ -2542,6 +2543,69 @@ in either build. The new prose and Russian story runs also failed the
 clock filter. Those runs passed all pairing and logit checks. The absolute
 speeds above do not establish a matched end-to-end gain over that revision
 or reach the 80 t/s target.
+
+### Loop scratch and token handoff on M2 Max
+
+At L=2 the default decoder updates its hidden residual in place. Its
+input activation and loop state cross the recurrent boundary in separate
+private Metal buffers. KV and GDP history stay on the device. The ordinary
+greedy loop reads the strict argmax ID and validity flag after each step.
+The next embedding receives that ID through an inline Metal binding.
+The full vocabulary stays on the device unless the caller asks for logits.
+
+A first-pass proposal now writes the input activation and state straight
+to the candidate's row in those two buffers. The provisional exit reads
+the same row even after GDP recording stops. Verification resumes from
+the contiguous prefix starting at row zero. No extra save or restore is
+needed for those activations. A wider split-attention window can grow the
+shared workspace alone without replacing any live candidate rows.
+
+The initial loop entry now saves the original hidden value and forms
+both copies of the sum in one dispatch. Later entries add the state to
+the saved input directly. The last loop exit writes its computed value
+to both the state and the output stack's input. These changes preserve
+the FP32 expression order and remove six dispatches per ordinary L=2
+step.
+
+Replay the first 16 greedy steps of the prose prompt above with the
+Q4_K_M model, L=2, 512 positions and forced matching drafts. Count
+dispatches with the same per-dispatch Metal timestamps as the graph
+profiler. Resolve the prefix and suffix at the suffix wait. Check all
+IDs, the final position and the final FP32 vocabulary bits against
+ordinary greedy, first uninstrumented and then with timestamps enabled.
+
+| Window | Graph | All dispatches | `dory2_copy` dispatches |
+|---:|:---|---:|---:|
+| 2 | `23550685` | 10,264 | 144 |
+| 2 | Direct verifier rows | 10,216 | 96 |
+| 2 | Direct rows and fused loop boundaries | 10,128 | 8 |
+| 8 | `23550685` | 8,362 | 120 |
+| 8 | Direct verifier rows | 8,326 | 84 |
+| 8 | Direct rows and fused loop boundaries | 8,244 | 2 |
+
+The remaining copy preserves the last verified logit row once per
+window. Metal allocation fell from 2,799,042,560 to 2,798,845,952
+bytes in both runs, exactly the two eight-row FP32 activation buffers
+(192 KiB). Dispatch counts and allocated bytes alone do not establish
+a wall-time gain.
+
+Two release builds compared ordinary greedy before and after these
+changes against `23550685`. On new code, prose and the Russian story,
+all 483 Q4_K_M predictions and 63,307,776 finite FP32 logits matched
+bit for bit, with identical final positions. On prose, the first 17
+BF16 predictions and their full logits also matched the older BF16
+build. These checks compare each format to itself.
+
+A separate Q4_K_M experiment at `23550685` pre-encoded the next
+one-token command while the current one ran. It bound the GPU-selected
+ID directly to the next embedding and waited for the stop check before
+submitting. The best of three eligible 160-step repetitions after one
+warmup reached 69.85 versus 70.21 t/s for ordinary greedy on new code
+and 67.68 versus 67.98 on prose. All four winners ran at 1398.0 MHz
+with 100% reported GPU busy time. Pauses of four seconds per arm were
+outside timing. Both prompts matched IDs, positions and final FP32
+logit bits. The separate early-stop check matched the continuation
+after token 11. This scheduling variant stayed out of the decoder.
 
 ## Initial measurements on M2 Max (`0c14198f`)
 

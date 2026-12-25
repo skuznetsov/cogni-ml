@@ -77,16 +77,35 @@ kernel void dory2_mix(device float *dst [[buffer(0)]], device const float *h [[b
                       device const float *mix [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     dst[i] += h[i] * mix[i % 3072];
 }
-kernel void dory2_loop_exit(device float *state [[buffer(0)]], device const float *cur [[buffer(1)]],
+// Initialize the first loop and retain the exact sum used by state_update.
+kernel void dory2_loop_init(device float *hidden [[buffer(0)]], device float *h [[buffer(1)]],
+                            device float *state [[buffer(2)]], device float *input [[buffer(3)]],
+                            uint i [[thread_position_in_grid]]) {
+    const float x = hidden[i];
+    const float sum = x + x;
+    h[i] = x;
+    state[i] = x;
+    input[i] = sum;
+    hidden[i] = sum;
+}
+
+kernel void dory2_loop_input(device float *input [[buffer(0)]], device const float *state [[buffer(1)]],
+                             device const float *h [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    input[i] = state[i] + h[i];
+}
+
+kernel void dory2_loop_exit(device float *state [[buffer(0)]], device float *cur [[buffer(1)]],
                             device const float *update [[buffer(2)]], device const float *alpha [[buffer(3)]],
                             device const float *exit_gate [[buffer(4)]], constant uint &iteration [[buffer(5)]],
-                            uint i [[thread_position_in_grid]]) {
+                            constant uint &export_state [[buffer(6)]], uint i [[thread_position_in_grid]]) {
     const float a = alpha[i % 3072];
     const float beta = (max(a, 0.0f) + precise::log(1.0f + precise::exp(-abs(a)))) /
                        (1.0f + precise::exp(-update[i]));
     const float s = state[i];
     const float target = s + beta * (cur[i] - s);
-    state[i] = s + (target - s) * (exit_gate[i % 3072] + (iteration == 0 ? 1.0f : 0.0f));
+    const float next = s + (target - s) * (exit_gate[i % 3072] + (iteration == 0 ? 1.0f : 0.0f));
+    state[i] = next;
+    if (export_state != 0u) cur[i] = next;
 }
 
 kernel void dory2_kv_append(device const float *k [[buffer(0)]], device const float *v [[buffer(1)]],
