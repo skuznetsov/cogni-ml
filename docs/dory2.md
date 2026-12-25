@@ -101,7 +101,13 @@ modulation vectors for each (iteration, L). Reset zeros history and GDP and
 hides stale KV rows until they are overwritten. Prefill synchronizes between
 chunks. Trace copies are opt-in, valid only for the last traced
 single-token step. The CLI skips the vocabulary projection on intermediate
-prompt tokens. The context setting is an allocation limit.
+prompt tokens. The Metal session currently accepts at most 4096 tokens
+including the prompt and continuation. The [model configuration](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16/blob/d6a003a0790b0bf3b9b03a3b3f9e452b4b50d5be/config.json)
+specifies 262144 positions. Each full attention query can read all earlier
+keys in the session, including keys from previous prefill commands.
+There is no 2048-key selection budget. At L=2 the nine per-loop KV slots
+use 36 KiB per position in total. At the model limit they would require
+9 GiB for KV alone.
 
 The optimized Q4_K_M path takes up to 2048 tokens per command. Use
 `--chunk N` to set a limit from 1 to 2048. BF16 and strict mode default
@@ -3566,6 +3572,72 @@ bounds on mask opportunities before control overhead and exceptional
 values. They do not predict an equal reduction in execution time.
 Keep the dense path for full tiles. Recheck the distribution for
 short batches or a different checkpoint.
+
+### Sharing FFN up and GDP weight panels across 128 tokens on M2 Max
+
+The previous packed GEMM decoded each 64-channel weight panel again
+for every 64 tokens. A 512-thread group now shares it across 128 tokens.
+Its two halves fill adjacent 64-wide K panels in 32 KiB of threadgroup
+memory. For a 3072-wide reduction over the same 64 × 128 output, this
+halves the number of weight decodes and reduces group barrier encounters
+from 192 (two groups × 48 steps × two barriers) to 48 (one group × 24
+steps × two barriers). Each FP32 accumulator still visits K in order.
+FFN up writes ReLU² through a separate SIMD matrix fragment, eliminating
+two scratch barriers per group. GDP omits the padded 32 channels at the
+end of alpha and beta after the final barrier.
+
+The new kernels require complete 128-token tiles in a command, SIMD
+width 32 and support for 512 threads per group. The existing packing
+thresholds remain 1024 tokens for FFN up and all-Q4_K GDP, and 768 for
+GDP with Q6_K V. Only V is packed in the mixed case. An odd number of
+64-token tiles or an unavailable larger pipeline keeps the whole packed
+command on 64-token tiles. Ineligible workspace and partial 64-token tiles
+retain the raw path. The change leaves decode and FFN down alone.
+
+We compared the kernels from `b9af3445` and this change in one release
+process per length, using Q4_K_M at L=2 and context 4096. The
+[2048-token prompt](#held-out-code-prompt) is the prefix of the
+[3968-token fixture](#word-unpacking-for-q4_k-and-q6_k-prefill).
+The longer prompt used commands of 2048 and 1920.
+Each arm warmed up once. Three timed pairs alternated order. The timer
+covered wall time in `Session#append` through first-token readback.
+Reset and two subsequent forced tokens were outside the interval.
+Before each measured pass, three fresh device utilization readings had
+to be at most 10%. All twelve passes cleared the 1370 MHz floor. The
+table shows the fastest eligible pass per arm, its active GPU clock
+and GPU busy percentage. All four winners were in the first timed pair.
+
+| Prompt tokens | Previous tok/s · MHz · busy | New tok/s · MHz · busy | Change |
+|---:|---:|---:|---:|
+| 2048 | 908.358 · 1386.05 · 99.7% | 922.216 · 1384.11 · 99.4% | +1.53% |
+| 3968 | 897.373 · 1384.19 · 100.0% | 913.208 · 1381.86 · 99.9% | +1.76% |
+
+An isolated 2048-token run included packing and rotated four layers
+over 56 calls per timed command. Each of three timed pairs used the
+same idle and clock filters, with five untimed calls before each arm.
+Both first-pair FFN measurements fell below 1370 MHz and were excluded.
+The table gives the best eligible GPU milliseconds per call and active
+MHz. All six winners recorded 100% GPU busy.
+
+| Projection | Previous ms · MHz | New ms · MHz | Time saved |
+|:---|---:|---:|---:|
+| Q4_K FFN up with ReLU² | 15.674 · 1390.19 | 15.143 · 1394.37 | 3.39% |
+| All-Q4_K GDP | 19.479 · 1395.52 | 18.289 · 1391.47 | 6.11% |
+| GDP with Q6_K V | 18.714 · 1395.68 | 18.265 · 1394.19 | 2.40% |
+
+Separate uninstrumented release builds matched both Q4_K_M
+[replay](../scripts/dory2_reference/replay_logits.cr) digests through
+position 4096, covering 357 rows and 46,792,704 finite FP32 logits.
+Pipeline traces confirmed all three 128-token kernels at 1152 rows and
+their 64-token counterparts at 1216. A negative control that read the
+first packed K panel twice failed the output comparison for each kernel.
+In a separate build with all three new entry points hidden, the long
+replay selected the original packed kernels 64, 34 and 34 times for
+FFN up, all-Q4_K GDP and mixed GDP respectively. All 129 logit rows
+still matched the baseline digest.
+These checks cover the tested quantized paths. BF16 remains the quality
+reference. Recheck after a device, compiler, checkpoint, tile layout or
+scheduling change.
 
 ## Initial measurements on M2 Max (`0c14198f`)
 

@@ -279,6 +279,33 @@ module ML::Dory2::Metal
       @encoder.set_pipeline(pipeline)
     end
 
+    # Share each packed weight panel across twice as many tokens when
+    # every group is full and the pipeline can run sixteen SIMD groups.
+    private def set_packed_projection(count : Int32, standard : String, tall : String) : Int32
+      if count % 128 == 0
+        # Cache the choice so a rejected optional pipeline is tried only
+        # once. The standard pipeline still reports any compilation error.
+        pipeline = ML::Metal::PipelineCache.get("#{tall}_selected") do
+          candidate = begin
+            ML::Metal::PipelineCache.get_or_compile(tall, QUANT_MM)
+          rescue
+            nil
+          end
+          if candidate && candidate.thread_execution_width == 32 && candidate.max_total_threads_per_threadgroup >= 512
+            candidate
+          else
+            ML::Metal::PipelineCache.get_or_compile(standard, QUANT_MM)
+          end
+        end
+        if pipeline.name == tall
+          @encoder.set_pipeline(pipeline)
+          return 128
+        end
+      end
+      set_simd_pipeline(standard, QUANT_MM, 256)
+      64
+    end
+
     # Borrow the idle GDP workspace for one projection. A serial encoder
     # consumes every tile before another projection or the GDP core reuses it.
     # Each 64x64 tile holds 1024 bytes of metadata and 4096 byte codes.
@@ -367,7 +394,7 @@ module ML::Dory2::Metal
             if width == 3072 && rows == 12288 && stride == rows &&
                (tiles = pack_k(weight, width, rows, count, input, output, q4: true))
               weight = tiles
-              set_simd_pipeline("dory2_q4_k_mm_64x64_relu2_tiled", QUANT_MM, t * 4)
+              t = set_packed_projection(count, "dory2_q4_k_mm_64x64_relu2_tiled", "dory2_q4_k_mm_64x128_relu2_tiled")
             else
               set_simd_pipeline("dory2_q4_k_mm_64x64_relu2", QUANT_MM, t * 4)
             end
@@ -474,11 +501,12 @@ module ML::Dory2::Metal
       elsif group_tiles
         t = 64
         set_simd_pipeline("dory2_gdp_q4_k_pack", QUANT_MM, 256)
+      elsif tiles
+        t = set_packed_projection(n, "dory2_gdp_q6_k_mm_64x64_tiled", "dory2_gdp_q6_k_mm_64x128_tiled")
       elsif quant
         t = 64 if c == 64 && n >= 64
         dtype = v_q6 ? "q6_k" : "q4_k"
-        pipeline = tiles ? "dory2_gdp_q6_k_mm_64x64_tiled" : "dory2_gdp_#{dtype}_mm_#{c}x#{t}"
-        set_simd_pipeline(pipeline, QUANT_MM, t * 4)
+        set_simd_pipeline("dory2_gdp_#{dtype}_mm_#{c}x#{t}", QUANT_MM, t * 4)
       else
         set_simd_pipeline("dory2_gdp_mm_#{c}x#{t}", MATRIX, t * 4)
       end
@@ -497,7 +525,7 @@ module ML::Dory2::Metal
       if group_tiles
         group_tiles.bind(@encoder, 6, ML::Metal::BufferAccess::Write)
         @encoder.dispatch_threadgroups({GDP_Q4_GROUPS, 3072 // 64, 1}, {256, 1, 1})
-        set_simd_pipeline("dory2_gdp_q4_k_mm_64x64_tiled", QUANT_MM, 256)
+        t = set_packed_projection(n, "dory2_gdp_q4_k_mm_64x64_tiled", "dory2_gdp_q4_k_mm_64x128_tiled")
         group_tiles.bind(@encoder, 0)
       end
       input.storage.bind(@encoder, 6)

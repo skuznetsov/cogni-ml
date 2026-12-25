@@ -4,6 +4,24 @@ require "spec"
   require "../src/ml/models/dory2/metal/ops"
   require "../src/ml/metal/process_lease"
 
+  # Observe the pipeline chosen by this encode, even if both tile sizes
+  # were already in the process cache before the example started.
+  struct ML::Metal::ComputeEncoder
+    def dory2_spec_pipeline_name : String
+      @pipeline.not_nil!.name
+    end
+  end
+
+  private def qcheck_tile(op : ML::Dory2::Metal::Ops, count : Int32, tall : String) : Nil
+    return unless count.in?(1152, 1216)
+    expected = tall.sub("64x128", "64x64")
+    if count == 1152
+      pipeline = ML::Metal::PipelineCache.get(tall) { raise "Missing #{tall}" }
+      expected = tall if pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= 512
+    end
+    op.encoder.dory2_spec_pipeline_name.should eq(expected)
+  end
+
   private alias QR = ML::Dory2::Metal::Rows
   private QGUARD  = -12345.25_f32
   private QPREFIX =             8
@@ -43,7 +61,7 @@ require "spec"
 
   # Check the first scales and last codes so a silent fallback cannot pass
   # the differential test. A partial tile or undersized view must stay idle.
-  private def qcheck_workspace(scratch : ML::Dory2::View, used : Bool) : Nil
+  private def qcheck_workspace(scratch : ML::Dory2::View, used : Bool, *, q6 : Bool = false) : Nil
     copy = ML::MetalBuffer.new(128_i64)
     begin
       ML::Metal::Dispatch.execute_blit do |b|
@@ -54,7 +72,14 @@ require "spec"
       guard = 0xa5a5a5a5_u32
       (words.first(8) + words.last(8)).all? { |v| v == guard }.should be_true
       words[8, 8].any? { |v| v != guard }.should eq(used)
-      if used
+      if used && q6
+        # Packed V holds centered six-bit codes in signed bytes.
+        words[16, 8].each do |word|
+          4.times do |byte|
+            (word >> (byte * 8)).to_u8!.unsafe_as(Int8).in?(-32..31).should be_true
+          end
+        end
+      elsif used
         words[16, 8].all? { |v| (v & 0xf0f0f0f0_u32) == 0 }.should be_true
       else
         words[16, 8].all? { |v| v == guard }.should be_true
@@ -610,6 +635,8 @@ require "spec"
           weights.inspector.tensor(name).type.q4_k?.should be_true
           cases = [1, 63, 64, 65, 131, 256, 960, 1024, 1025, 1088].map { |n| {n, false} }
           cases << {1, true}
+          # Nine full 128-token tiles, then a separate packed 64-token fallback.
+          cases << {1152, true} << {1216, true}
           cases.each do |n, edges|
             buffers = [] of ML::MetalBuffer
             begin
@@ -624,7 +651,9 @@ require "spec"
               enc = ML::Metal::ComputeEncoder.new(cmd)
               begin
                 op = ML::Dory2::Metal::Ops.new(enc, weights)
-                ML::Dory2::Metal::Ops.new(enc, weights, tile_scratch: scratch).ffn_up(name, input, actual)
+                packed = ML::Dory2::Metal::Ops.new(enc, weights, tile_scratch: scratch)
+                packed.ffn_up(name, input, actual)
+                qcheck_tile(packed, n, "dory2_q4_k_mm_64x128_relu2_tiled")
                 if n == 1
                   ML::Dory2::Metal::Ops.new(enc, weights, strict_prefill: true).project(name, input, expected)
                 elsif n == 64 || n == 131
@@ -638,7 +667,7 @@ require "spec"
                 enc.end_encoding
               end
               cmd.commit_and_wait
-              qcheck_workspace(scratch, n == 1024) if scratch
+              qcheck_workspace(scratch, n.in?(1024, 1152, 1216)) if scratch
               reference = buffers[2].read(size)
               positive = zero = false
               buffers[1].read(size).each_with_index do |value, i|
@@ -972,6 +1001,9 @@ require "spec"
             # The verifier uses row-wise GEMV even for multi-token inputs.
             # Check the pitch of V and all five Q4_K suffixes independently.
             cases = counts.map { |n| {n, false, false} }
+            # Exercise both K halves and the padded alpha/beta outputs
+            # with full 128-token groups and with an odd count of 64s.
+            cases << {1152, false, true} << {1216, false, true}
             cases.concat((1..8).map { |n| {n, true, false} })
             cases << {8, true, true}
             cases.each do |n, verify, edges|
@@ -997,6 +1029,8 @@ require "spec"
                     end
                     if mode == 0
                       op.gdp_projections(prefix, input, mixed, z, alpha, beta)
+                      dtype = index == 0 ? "q6_k" : "q4_k"
+                      qcheck_tile(op, n, "dory2_gdp_#{dtype}_mm_64x128_tiled")
                     elsif n == 64 || n == 128 || n == panel_probe
                       # Check full tiles and a partial final tile against narrow tiles.
                       0.step(to: n - 1, by: 16) do |first|
@@ -1021,7 +1055,10 @@ require "spec"
                   enc.end_encoding
                 end
                 cmd.commit_and_wait
-                qcheck_workspace(scratch, n == 1024) if scratch && index == 1
+                if scratch
+                  used = index == 0 ? n.in?(768, 1152, 1216) : n.in?(1024, 1152, 1216)
+                  qcheck_workspace(scratch, used, q6: index == 0)
+                end
                 {11264, 3072, 96, 288}.each_with_index do |width, i|
                   size = n * width + 2 * QPREFIX
                   actual = buffers[first_output + i].read(size)
