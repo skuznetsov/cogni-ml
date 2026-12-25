@@ -177,7 +177,7 @@ static inline float4 q4k_dot_packed(uint2 bits, thread const float* y) {
 
 // Also used by single-token grids that route whole threadgroups to
 // disjoint projections. The caller supplies a matrix-local group index.
-template<bool PackedCodes = false>
+template<bool PackedCodes = false, bool Relu2 = false>
 static inline void simd_mv_q4k_f32_impl(
     device const uint8_t* w_raw, device const float* x, device float* output,
     uint in_dim, uint out_dim, uint batch, uint3 tgpig, ushort tiisg, ushort sgitg)
@@ -273,6 +273,10 @@ static inline void simd_mv_q4k_f32_impl(
     for (short row = 0; row < MV_NR0 && first_row + row < out_dim; ++row) {
         float sum = simd_sum(sumf[row]);
         if (tiisg == 0) {
+            if (Relu2) {
+                const float v = max(sum, 0.0f);
+                sum = v * v;
+            }
             output[n * out_dim + first_row + row] = sum;
         }
     }

@@ -37,8 +37,8 @@ module ML::Dory2::Metal
     private SOURCE   = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/decoder.metal") }}
     private BF16     = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/projection.metal") }}
     private Q4_MV    = {{ read_file("#{__DIR__}/../../../metal/kernels/shared/gemm_q4k.metal") }}
-    private GDP_MV   = Q4_MV + "\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
     private Q6_MV    = {{ read_file("#{__DIR__}/../../../metal/kernels/shared/gemm_q56k.metal") }}
+    private GDP_MV   = Q4_MV + "\n" + Q6_MV + "\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
     private QUANT_MM = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/quant_prefill.metal") }}
     private FLASH    = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_prefill.metal") }}
     private MATRIX   = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/prefill.metal") }}
@@ -175,12 +175,36 @@ module ML::Dory2::Metal
       project_rows(name, input.storage, output.storage, input.count, output.stride)
     end
 
+    # A single Q6_K row owns one hidden channel after the SIMD reduction.
+    # Other layouts still materialize delta for the ordinary residual pass.
+    def ffn_down_residual?(name : String, input : Rows, hidden : Rows, gate : View) : Bool
+      return false if @strict_prefill || input.count != 1
+      tensor = @weights.inspector.tensor(name)
+      return false unless tensor.type.q6_k?
+      weight = @weights[name]
+      unless input.width == 12288 && input.stride == input.width && hidden.width == 3072 &&
+             hidden.stride == hidden.width && hidden.count == 1 && gate.size == 3072 * 4 &&
+             tensor.dims.size == 2 && tensor.dims[0] == 12288 && tensor.dims[1] == 3072 &&
+             weight.size == tensor.data_bytes && weight.offset % 16 == 0 && input.storage.offset % 16 == 0 &&
+             gate.offset % 4 == 0 && hidden.storage.buffer != input.storage.buffer &&
+             hidden.storage.buffer != gate.buffer && hidden.storage.buffer != weight.buffer
+        raise ArgumentError.new("Invalid Dory2 FFN down residual")
+      end
+      set_simd_pipeline("dory2_q6_k_down_residual", GDP_MV, 64)
+      weight.bind(@encoder, 0)
+      input.storage.bind(@encoder, 1)
+      hidden.storage.bind(@encoder, 2, ML::Metal::BufferAccess::ReadWrite)
+      gate.bind(@encoder, 3)
+      @encoder.dispatch_threadgroups({3072 // 2, 1, 1}, {64, 1, 1})
+      true
+    end
+
     def ffn_up(name : String, input : Rows, output : Rows) : Nil
       unless input.count == output.count && input.width == 3072 && input.stride == input.width &&
              output.width == 12288 && output.stride == output.width && input.storage.buffer != output.storage.buffer
         raise ArgumentError.new("Invalid Dory2 FFN rows")
       end
-      if !@strict_prefill && input.count >= 64 && @weights.inspector.tensor(name).type.q4_k?
+      if !@strict_prefill && (input.count == 1 || input.count >= 64) && @weights.inspector.tensor(name).type.q4_k?
         project_rows(name, input.storage, output.storage, input.count, output.stride, relu2: true)
       else
         project(name, input, output)
@@ -293,10 +317,11 @@ module ML::Dory2::Metal
           # This also supports disjoint columns of GDP and attention scratch.
           q4 = tensor.type.q4_k?
           if q4 && !@strict_prefill
-            set_simd_pipeline("dory2_mv_q4_k_decode", GDP_MV, 64)
+            set_simd_pipeline(relu2 ? "dory2_mv_q4_k_relu2" : "dory2_mv_q4_k_decode", GDP_MV, 64)
           elsif q4
             set_simd_pipeline("simd_mv_q4k_f32", Q4_MV, 64)
-          elsif !@strict_prefill && width == 12288 && rows == 3072
+          elsif !@strict_prefill && ((width == 12288 && rows == 3072) ||
+                (count == 1 && width == 3072 && rows == 131072))
             set_simd_pipeline("simd_mv_q6k_f32_packed", Q6_MV, 64)
           else
             set_simd_pipeline("simd_mv_q6k_f32", Q6_MV, 64)
@@ -338,8 +363,8 @@ module ML::Dory2::Metal
       end
     end
 
-    # Only V can be promoted to Q6_K in this group. The prefill kernel
-    # handles it in place, while decode uses the dedicated Q6_K GEMV.
+    # Only V can be promoted to Q6_K. In decode those threadgroups own
+    # two rows each, followed by four rows per group for the Q4_K suffix.
     def gdp_projections(prefix : String, input : Rows, mixed : Rows, z : Rows, alpha : Rows, beta : Rows) : Nil
       quant = @weights.inspector.quantized?
       # A verifier can finish the last single-token draft prefix on the
@@ -372,8 +397,7 @@ module ML::Dory2::Metal
           input.storage, mixed.storage, z.storage, alpha.storage, beta.storage)
       end
       if n == 1 || small_decode
-        project(prefix + "attn_v.weight", input, mixed.slice(0, 9216)) if v_q6
-        set_simd_pipeline("dory2_gdp_q4_k_decode", GDP_MV, 64)
+        set_simd_pipeline(v_q6 ? "dory2_gdp_q6_k_decode" : "dory2_gdp_q4_k_decode", GDP_MV, 64)
       elsif group_tiles
         t = 64
         set_simd_pipeline("dory2_gdp_q4_k_pack", QUANT_MM, 256)
@@ -408,9 +432,8 @@ module ML::Dory2::Metal
         matrix.storage.bind(@encoder, 7 + i, ML::Metal::BufferAccess::Write)
       end
       if n == 1 || small_decode
-        @encoder.set_value(v_q6 ? 0_u32 : 1_u32, 11)
-        channels = 14336 + 96 + 288 - (v_q6 ? 9216 : 0)
-        @encoder.dispatch_threadgroups({n, channels // 4, 1}, {64, 1, 1})
+        groups = (v_q6 ? 9216 // 2 : 9216 // 4) + (1536 + 512 + 3072 + 96 + 288) // 4
+        @encoder.dispatch_threadgroups({n, groups, 1}, {64, 1, 1})
       else
         @encoder.set_value(n.to_u32, 11)
         groups = 14336 // c + (96 + c - 1) // c + (288 + c - 1) // c

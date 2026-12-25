@@ -2899,6 +2899,85 @@ alone. Both winners reported 100% GPU busy time. The five-step
 epsilon. Hardcoding the default in a temporary parallel kernel failed
 at output channel zero.
 
+### Fused FFN and mixed GDP projections for Q4_K_M decode on M2 Max
+
+The [decoder](../src/ml/models/dory2/metal/session.cr) and the
+[quantized projections](../src/ml/models/dory2/metal/ops.cr) eliminate
+three kinds of separate dispatch on the single-token path.
+
+* The single-row Q4_K FFN up kernel squares the positive part after the
+  existing FP32 SIMD reduction. Multirow GEMM retains its existing tiles.
+* On modulated single-row Q6_K FFN down, the owner of each output channel
+  adds `(1 + gate) * delta` directly to hidden. The output is bound for
+  read and write and must be disjoint from the inputs. Traces, strict
+  execution, unmodulated layers and other weight formats retain the
+  separate residual pass.
+* In [grouped GDP](../src/ml/metal/kernels/dory2/gdp_q4_decode.metal),
+  Q6_K V and the five Q4_K projections share a grid on decode and
+  verifier windows up to eight tokens. Each V group owns two rows.
+  The first four-row K group starts at logical row 9,216. Homogeneous
+  groups use four rows throughout. Each token has its own output offsets.
+
+The full single-row Q6_K language head also uses the existing packed
+scale loads. The reduced draft head keeps its original kernel and prefix
+bound. The full target still evaluates all 131,072 logits.
+
+The [Metal tests](../spec/dory2_quant_metal_spec.cr) compare every
+channel against separate strict projections, including guard regions,
+both V formats and each verifier size from one through eight. Reusing
+the previous token's V input in a temporary kernel failed at the first
+channel of token two. Omitting the additive one in the gated residual
+failed at the first channel of the nonzero hidden fixture.
+
+The [same 24-step profile](#four-key-lookahead-for-short-q4_k_m_attention-on-m2-max)
+recorded 16,440 dispatches, down from 18,120 at `8ea3edd8`. Each step
+avoids 33 activation passes, 20 residual passes and 17 separate V
+projections. Both sampled sessions reported 2,785,689,600 allocated
+bytes. Changing Q6_K FFN down to word-wise code masks raised the time
+for 624 dispatches from 62.68 to 80.16 million sampled ticks. Another
+probe used aligned `float4` loads for Q4_K activations in the intermediate
+GDP build. The 792 FFN up dispatches took 57.96 million ticks instead
+of 54.78 million. The two GDP grids also took more ticks. Neither
+experiment was retained. These diagnostics do not time free generation.
+
+For the [free-running comparison](#four-key-lookahead-for-short-q4_k_m_attention-on-m2-max)
+use the same prompts and the 128-ID continuation described above.
+Compare release builds of `QueuedSession` at `8ea3edd8` and with both
+the parallel post kernel and the projection changes. Use L=2, a
+512-position session and one warmup per process. Time `greedy(161)`
+after prefill, including the drain and excluding the initial prediction
+from the 160-step count. Check IDs, position and final FP32 logits on
+every run. Before each launch require three GPU readings at or below
+10%. Select the fastest of three measured runs per build with active
+GPU clock at least 1370 MHz. All winners reported 100% GPU busy time.
+The table uses unrounded wall times for gains.
+
+| Prompt | Baseline t/s | MHz | Combined t/s | MHz | Gain |
+|:---|---:|---:|---:|---:|---:|
+| New code | 74.68 | 1398.00 | 77.29 | 1398.00 | 3.49% |
+| Prose | 72.94 | 1386.48 | 74.78 | 1397.26 | 2.53% |
+| Russian story | 73.22 | 1398.00 | 74.87 | 1394.13 | 2.25% |
+| Code continuation | 73.23 | 1398.00 | 76.09 | 1398.00 | 3.90% |
+
+Code used 4.2 seconds of rest before each measured reset. The baseline
+ran first, then an intermediate build with just the two GDP changes
+(76.23 t/s at 1398 MHz), then the combined build. Incomplete pairs on
+the other inputs were rerun with 6.7 seconds of rest. Story ran the
+combined build first and the continuation ran it second. Prose
+needed a further rerun with the combined build first and nine seconds
+of rest. Both builds lost one interval below 1370 MHz on that rerun.
+An earlier 77.50 t/s prose run at 1398 MHz lacked a qualifying baseline
+in the same series and is excluded from the paired comparison.
+These are warm, prompt-specific results. Cold shader compilation is
+outside the timers. The measurements do not isolate a speedup from
+either FFN kernel alone.
+
+A separate replay read both logit banks after every two greedy steps.
+All 644 IDs and 84,410,368 finite FP32 logit values matched the earlier
+Q4_K_M build bitwise. The BF16 check separately matched all 17 rows
+against the earlier BF16 build. Repeat both checks and the timing series
+when changing weights, dispatch geometry, compiler or device.
+
 ## Initial measurements on M2 Max (`0c14198f`)
 
 These results cover the BF16 checkpoint above on Apple M2 Max with 64 GiB

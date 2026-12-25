@@ -652,16 +652,10 @@ constant short MV6_NR0 = 1;
 
 // GEMV for Q6_K. Direct port of llama.cpp kernel_mul_mv_q6_K_f32_impl.
 template <bool PackedScales>
-kernel void simd_mv_q6k_f32_impl(
-    device const uint8_t* w_raw   [[buffer(0)]],
-    device const float*   x       [[buffer(1)]],
-    device       float*   output  [[buffer(2)]],
-    constant     uint&    in_dim  [[buffer(3)]],
-    constant     uint&    out_dim [[buffer(4)]],
-    constant     uint&    batch   [[buffer(5)]],
-    uint3  tgpig [[threadgroup_position_in_grid]],
-    ushort tiisg [[thread_index_in_simdgroup]],
-    ushort sgitg [[simdgroup_index_in_threadgroup]])
+static inline void simd_mv_q6k_f32_rows(
+    device const uint8_t* w_raw, device const float* x, device float* output,
+    uint in_dim, uint out_dim, uint batch, uint3 tgpig, ushort tiisg, ushort sgitg,
+    device const float* gate = nullptr)
 {
     constexpr uint8_t kmask1 = 0x03;
     constexpr uint8_t kmask2 = 0x0C;
@@ -735,9 +729,27 @@ kernel void simd_mv_q6k_f32_impl(
     for (short row = 0; row < MV6_NR0 && first_row + row < out_dim; ++row) {
         float tot = simd_sum(sumf[row]);
         if (tiisg == 0) {
-            output[n * out_dim + first_row + row] = tot;
+            const uint dst = n * out_dim + first_row + row;
+            // Only the gated FFN specialization reads the residual in place.
+            if (gate) tot = output[dst] + (1.0f + gate[first_row + row]) * tot;
+            output[dst] = tot;
         }
     }
+}
+
+template <bool PackedScales>
+kernel void simd_mv_q6k_f32_impl(
+    device const uint8_t* w_raw   [[buffer(0)]],
+    device const float*   x       [[buffer(1)]],
+    device       float*   output  [[buffer(2)]],
+    constant     uint&    in_dim  [[buffer(3)]],
+    constant     uint&    out_dim [[buffer(4)]],
+    constant     uint&    batch   [[buffer(5)]],
+    uint3  tgpig [[threadgroup_position_in_grid]],
+    ushort tiisg [[thread_index_in_simdgroup]],
+    ushort sgitg [[simdgroup_index_in_threadgroup]])
+{
+    simd_mv_q6k_f32_rows<PackedScales>(w_raw, x, output, in_dim, out_dim, batch, tgpig, tiisg, sgitg);
 }
 
 using Q6KMatVec = void(device const uint8_t*, device const float*, device float*,

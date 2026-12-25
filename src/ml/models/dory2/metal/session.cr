@@ -288,7 +288,11 @@ module ML::Dory2::Metal
         end
         ff = rows(:ffn, n)
         op.ffn_up(prefix + "ffn_up.weight", x, ff)
-        op.project(prefix + "ffn_down.weight", ff, delta)
+        name = prefix + "ffn_down.weight"
+        # The fused projection has already updated hidden. Traces keep
+        # the separate residual and capture below.
+        return if mod && !trace && op.ffn_down_residual?(name, ff, hidden, mod.gate)
+        op.project(name, ff, delta)
       in .attention?
         mixed = mixed_rows(n)
         q = mixed.slice(0, 3072)

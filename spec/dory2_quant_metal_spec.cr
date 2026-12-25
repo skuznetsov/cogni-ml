@@ -371,6 +371,62 @@ require "spec"
       end
     end
 
+    it "adds gated Q6_K FFN down directly to hidden with the strict result" do
+      pending!("Set DORY2_GPU_TESTS=1 and DORY2_Q4_GGUF") unless ENV["DORY2_GPU_TESTS"]? == "1" && ENV["DORY2_Q4_GGUF"]?
+      lease = ML::Metal::ProcessLease.acquire
+      begin
+        weights = ML::Dory2::Metal::Weights.new(ENV["DORY2_Q4_GGUF"])
+        buffers = [] of ML::MetalBuffer
+        begin
+          name = "blk.1.ffn_down.weight"
+          size = 3072 + 2 * QPREFIX
+          x = Array(Float32).new(12288 + QPREFIX) { |i| ((i * 73 + i // 19) % 1021 - 510).to_f32 / 511 }
+          buffers << ML::MetalBuffer.from_array(x)
+          input = qrows(buffers.first, 1, 12288, 12288)
+          seed = Array(Float32).new(size, QGUARD)
+          3072.times { |i| seed[QPREFIX + i] = ((i * 37) % 503 - 251).to_f32 / 173 }
+          actual, expected, delta = {1, 2, 3}.map do |_|
+            buffers << ML::MetalBuffer.from_array(seed)
+            qrows(buffers.last, 1, 3072, 3072)
+          end
+          scale = Array(Float32).new(size) { |i| ((i * 43) % 257 - 128).to_f32 / 64 }
+          buffers << ML::MetalBuffer.from_array(scale)
+          gate = qrows(buffers.last, 1, 3072, 3072).storage
+          cmd = ML::Metal::CommandBuffer.new
+          enc = ML::Metal::ComputeEncoder.new(cmd)
+          begin
+            op = ML::Dory2::Metal::Ops.new(enc, weights)
+            strict = ML::Dory2::Metal::Ops.new(enc, weights, strict_prefill: true)
+            strict.ffn_down_residual?(name, input, actual, gate).should be_false
+            op.ffn_down_residual?("blk.36.ffn_down.weight", input, actual, gate).should be_false
+            overlap = qrows(buffers.first, 1, 3072, 3072)
+            expect_raises(ArgumentError) { op.ffn_down_residual?(name, input, overlap, gate) }
+            expect_raises(ArgumentError) { op.ffn_down_residual?(name, input, actual, actual.storage) }
+            expect_raises(ArgumentError) { op.ffn_down_residual?(name, input, actual, gate.slice(0, 3071)) }
+            op.ffn_down_residual?(name, input, actual, gate).should be_true
+            strict.project(name, input, delta)
+            strict.map("dory2_residual", expected, delta, gate)
+          ensure
+            enc.end_encoding
+          end
+          cmd.commit_and_wait
+          reference = buffers[2].read(size)
+          buffers[1].read(size).each_with_index do |v, i|
+            if i < QPREFIX || i >= size - QPREFIX
+              v.should eq(QGUARD)
+            elsif !v.finite? || v == QGUARD || v.unsafe_as(UInt32) != reference[i].unsafe_as(UInt32)
+              raise "Gated FFN down mismatch offset=#{i}"
+            end
+          end
+        ensure
+          buffers.each(&.release)
+          weights.close
+        end
+      ensure
+        lease.close
+      end
+    end
+
     it "matches RMSNorm followed by per-channel modulation on every row" do
       pending!("Set DORY2_GPU_TESTS=1 and DORY2_Q4_GGUF") unless ENV["DORY2_GPU_TESTS"]? == "1" && ENV["DORY2_Q4_GGUF"]?
       lease = ML::Metal::ProcessLease.acquire
@@ -454,7 +510,11 @@ require "spec"
             panel_probe = 2 * 64 + 3
             counts = [1, 7, 13, 33, 63, 64, 65, 128, panel_probe, 256]
             counts.concat(index == 0 ? [768, 769] : [960, 1024, 1025, 1088])
-            counts.each do |n|
+            # The verifier uses row-wise GEMV even for multi-token inputs.
+            # Check the pitch of V and all five Q4_K suffixes independently.
+            cases = counts.map { |n| {n, false} }
+            cases.concat((1..8).map { |n| {n, true} })
+            cases.each do |n, verify|
               buffers = [] of ML::MetalBuffer
               begin
                 x = Array(Float32).new(QPREFIX + n * 3072) { |i| (i % 103 - 51).to_f32 / 63 }
@@ -468,7 +528,7 @@ require "spec"
                 cmd = ML::Metal::CommandBuffer.new
                 enc = ML::Metal::ComputeEncoder.new(cmd)
                 begin
-                  op = ML::Dory2::Metal::Ops.new(enc, weights, tile_scratch: scratch)
+                  op = ML::Dory2::Metal::Ops.new(enc, weights, tile_scratch: scratch, decode_rows: verify)
                   2.times do |mode|
                     mixed, z, alpha, beta = {11264, 3072, 96, 288}.map do |width|
                       buffer = ML::MetalBuffer.from_array(Array(Float32).new(n * width + 2 * QPREFIX, QGUARD))
@@ -487,8 +547,8 @@ require "spec"
                         op.gdp_projections(prefix, *window)
                       end
                     else
-                      # Keep the single-token control on the original scalar masks.
-                      control = ML::Dory2::Metal::Ops.new(enc, weights, strict_prefill: n == 1)
+                      # Decode controls keep the original scalar masks.
+                      control = ML::Dory2::Metal::Ops.new(enc, weights, strict_prefill: n == 1 || verify)
                       control.project(prefix + "attn_v.weight", input, mixed.slice(0, 9216))
                       control.project(prefix + "attn_k.weight", input, mixed.slice(9216, 1536))
                       control.project(prefix + "attn_q.weight", input, mixed.slice(10752, 512))
@@ -510,7 +570,7 @@ require "spec"
                     if j < QPREFIX || j >= size - QPREFIX
                       value.should eq(QGUARD)
                     elsif !value.finite? || value == QGUARD || value.unsafe_as(UInt32) != reference[j].unsafe_as(UInt32)
-                      raise "#{prefix} GDP mismatch n=#{n} output=#{i} offset=#{j}"
+                      raise "#{prefix} GDP mismatch n=#{n} verify=#{verify} output=#{i} offset=#{j}"
                     end
                   end
                 end
