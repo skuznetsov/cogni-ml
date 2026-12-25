@@ -151,6 +151,59 @@ kernel void dory2_gdp_delta(
 // contiguous-key elements in registers across all three ordered updates.
 // The normal path writes state only after the last update. Trace layout is
 // identical to dory2_gdp_delta, including each intermediate state and output.
+__attribute__((always_inline)) static inline void dory2_gdp_delta_row(
+    device float *state, device const float *conv, device const float *alpha,
+    device const float *beta, device const float *dt_bias, device const float *ssm_a,
+    device float *core, device const float *previous, device float *trace,
+    uint key_size, uint key_heads, uint value_size, uint value_heads, uint steps,
+    uint mode, uint lane, uint row)
+{
+    uint vd = value_size * value_heads;
+    if (row >= vd) return;
+    uint kd = key_size * key_heads;
+    uint head = row / value_size;
+    uint kh = head / (value_heads / key_heads);
+    uint base = row * key_size;
+    uint i0 = lane;
+    uint i1 = lane + 32;
+    bool has0 = i0 < key_size;
+    bool has1 = i1 < key_size;
+    uint q = steps * vd + steps * kd + kh * key_size;
+    float q0 = has0 ? conv[q + i0] : 0.0f;
+    float q1 = has1 ? conv[q + i1] : 0.0f;
+    float decay = exp(dory2_softplus(alpha[head] + dt_bias[head]) * ssm_a[head]);
+    device const float *prior = mode == DORY2_PREVIOUS ? previous : state;
+    float s0 = has0 ? prior[base + i0] * decay : 0.0f;
+    float s1 = has1 ? prior[base + i1] * decay : 0.0f;
+    float scale = rsqrt(float(key_size));
+
+    #pragma unroll
+    for (uint step = 0; step < 3; ++step) {
+        uint k = steps * vd + step * kd + kh * key_size;
+        float k0 = has0 ? conv[k + i0] : 0.0f;
+        float k1 = has1 ? conv[k + i1] : 0.0f;
+        float dot = simd_sum(s0 * k0 + s1 * k1);
+        float b = dory2_sigmoid(beta[step * value_heads + head]);
+        float delta = (conv[step * vd + row] - dot) * b;
+        s0 += k0 * delta;
+        s1 += k1 * delta;
+        if (mode == DORY2_TRACE) {
+            uint trace_base = step * vd * key_size + base;
+            if (has0) trace[trace_base + i0] = s0;
+            if (has1) trace[trace_base + i1] = s1;
+        }
+        if (mode == DORY2_TRACE || step == 2) {
+            float out = simd_sum(s0 * q0 + s1 * q1) * scale;
+            if (lane == 0) {
+                if (mode == DORY2_TRACE) trace[steps * vd * key_size + step * vd + row] = out;
+                if (step == 2) core[row] = out;
+            }
+        }
+    }
+    if (has0) state[base + i0] = s0;
+    if (has1) state[base + i1] = s1;
+}
+
 kernel void dory2_gdp_delta_simd(
     device float *state [[buffer(0)]],
     device const float *conv [[buffer(1)]],
@@ -169,50 +222,29 @@ kernel void dory2_gdp_delta_simd(
     uint lane [[thread_index_in_simdgroup]],
     uint row [[threadgroup_position_in_grid]])
 {
-    uint vd = value_size * value_heads;
-    if (row >= vd) return;
-    uint kd = key_size * key_heads;
-    uint head = row / value_size;
-    uint kh = head / (value_heads / key_heads);
-    uint base = row * key_size;
-    uint i0 = lane;
-    uint i1 = lane + 32;
-    bool has0 = i0 < key_size;
-    bool has1 = i1 < key_size;
-    uint q = steps * vd + steps * kd + kh * key_size;
-    float q0 = has0 ? conv[q + i0] : 0.0f;
-    float q1 = has1 ? conv[q + i1] : 0.0f;
-    float decay = exp(dory2_softplus(alpha[head] + dt_bias[head]) * ssm_a[head]);
-    device const float *prior = mode == DORY2_PREVIOUS ? aux : state;
-    float s0 = has0 ? prior[base + i0] * decay : 0.0f;
-    float s1 = has1 ? prior[base + i1] * decay : 0.0f;
-    float scale = rsqrt(float(key_size));
+    dory2_gdp_delta_row(state, conv, alpha, beta, dt_bias, ssm_a, core, aux, aux,
+                        key_size, key_heads, value_size, value_heads, steps, mode, lane, row);
+}
 
-    #pragma unroll
-    for (uint step = 0; step < 3; ++step) {
-        uint k = steps * vd + step * kd + kh * key_size;
-        float k0 = has0 ? conv[k + i0] : 0.0f;
-        float k1 = has1 ? conv[k + i1] : 0.0f;
-        float dot = simd_sum(s0 * k0 + s1 * k1);
-        float b = dory2_sigmoid(beta[step * value_heads + head]);
-        float delta = (conv[step * vd + row] - dot) * b;
-        s0 += k0 * delta;
-        s1 += k1 * delta;
-        if (mode == DORY2_TRACE) {
-            uint trace_base = step * vd * key_size + base;
-            if (has0) aux[trace_base + i0] = s0;
-            if (has1) aux[trace_base + i1] = s1;
-        }
-        if (mode == DORY2_TRACE || step == 2) {
-            float out = simd_sum(s0 * q0 + s1 * q1) * scale;
-            if (lane == 0) {
-                if (mode == DORY2_TRACE) aux[steps * vd * key_size + step * vd + row] = out;
-                if (step == 2) core[row] = out;
-            }
-        }
-    }
-    if (has0) state[base + i0] = s0;
-    if (has1) state[base + i1] = s1;
+// Four SIMD groups per threadgroup, one row per SIMD group. The host only
+// dispatches this entry for the exact canonical shape with a distinct prior
+// bank and no trace. Each row writes a disjoint region of the successor.
+kernel void dory2_gdp_delta_previous_64x8x32x96(
+    device float *state [[buffer(0)]],
+    device const float *conv [[buffer(1)]],
+    device const float *alpha [[buffer(2)]],
+    device const float *beta [[buffer(3)]],
+    device const float *dt_bias [[buffer(4)]],
+    device const float *ssm_a [[buffer(5)]],
+    device float *core [[buffer(6)]],
+    device const float *previous [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint group [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]])
+{
+    uint row = group * 4u + simd;
+    dory2_gdp_delta_row(state, conv, alpha, beta, dt_bias, ssm_a, core, previous, nullptr,
+                        64u, 8u, 32u, 96u, 3u, DORY2_PREVIOUS, lane, row);
 }
 
 // SiLU output gate precedes RMS normalization over contiguous value-head

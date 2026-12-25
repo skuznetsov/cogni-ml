@@ -142,7 +142,16 @@ require "../view"
         key_start = c.steps * c.value_dim
         fused_norm = @fused && c.key_size == 64 && key_start % 64 == 0 && conv_pipeline.max_total_threads_per_threadgroup >= 64
         norm_pipeline = pipeline("dory2_gdp_norm_qk") unless fused_norm
-        delta_pipeline = pipeline(@fused ? "dory2_gdp_delta_simd" : "dory2_gdp_delta")
+        # A source bank already implies fused mode and no trace. The
+        # specialized kernel processes four independent state rows.
+        if source && c.key_size == 64 && c.key_heads == 8 && c.value_size == 32 &&
+           c.value_heads == 96 && c.steps == 3
+          candidate = pipeline("dory2_gdp_delta_previous_64x8x32x96")
+          if candidate.thread_execution_width == 32 && candidate.max_total_threads_per_threadgroup >= 128
+            previous_pipeline = candidate
+          end
+        end
+        delta_pipeline = previous_pipeline || pipeline(@fused ? "dory2_gdp_delta_simd" : "dory2_gdp_delta")
         if @fused && (delta_pipeline.thread_execution_width != 32 || delta_pipeline.max_total_threads_per_threadgroup < 32)
           raise "Fused Dory2 GDP requires 32-lane SIMD groups"
         end
@@ -203,18 +212,22 @@ require "../view"
             encoder.set_buffer(trace ? trace.buffer : state_buffer, 7, ::ML::Metal::BufferAccess::Write,
               offset: trace ? trace.offset : 0_i64)
           end
-          encoder.set_value(c.key_size.to_u32, 8)
-          encoder.set_value(c.key_heads.to_u32, 9)
-          encoder.set_value(c.value_size.to_u32, 10)
-          encoder.set_value(c.value_heads.to_u32, 11)
-          encoder.set_value(c.steps.to_u32, 12)
-          if @fused
-            encoder.set_value(source ? 2_u32 : (trace ? 1_u32 : 0_u32), 13)
-            encoder.dispatch_threadgroups({c.value_dim, 1, 1}, {32, 1, 1})
+          if previous_pipeline
+            encoder.dispatch_threadgroups({c.value_dim // 4, 1, 1}, {128, 1, 1})
           else
-            encoder.set_value(step.to_u32, 13)
-            encoder.set_value(trace ? 1_u32 : 0_u32, 14)
-            encoder.dispatch_1d(c.value_dim, 256)
+            encoder.set_value(c.key_size.to_u32, 8)
+            encoder.set_value(c.key_heads.to_u32, 9)
+            encoder.set_value(c.value_size.to_u32, 10)
+            encoder.set_value(c.value_heads.to_u32, 11)
+            encoder.set_value(c.steps.to_u32, 12)
+            if @fused
+              encoder.set_value(source ? 2_u32 : (trace ? 1_u32 : 0_u32), 13)
+              encoder.dispatch_threadgroups({c.value_dim, 1, 1}, {32, 1, 1})
+            else
+              encoder.set_value(step.to_u32, 13)
+              encoder.set_value(trace ? 1_u32 : 0_u32, 14)
+              encoder.dispatch_1d(c.value_dim, 256)
+            end
           end
           encoder.memory_barrier
         end

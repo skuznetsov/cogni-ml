@@ -2778,6 +2778,51 @@ Time below 5% occupancy fell by 3.09–3.31 percentage points per ring.
 These device-wide counters describe a single capture. They do not
 establish sustained memory bandwidth or a maximum generation rate.
 
+### Previous-bank GDP update on M2 Max
+
+[Queued generation](#queued-greedy-on-metal) always has a distinct source
+bank and no trace output. For 64 keys per head, eight key heads, 32 values
+per head, 96 value heads and three updates, the [dispatcher](../src/ml/models/dory2/metal/gdp.cr)
+uses a fixed-shape entry point. The [shader](../src/ml/metal/kernels/dory2/gdp.metal)
+shares the row calculation with the general kernel. It runs four independent
+SIMD groups per threadgroup and reads the prior bank through a const pointer.
+The 3,072 state rows now use 768 threadgroups and eight buffer bindings per
+dispatch. There are no scalar bindings for the dimensions or mode. Other
+shapes, traces and pipelines unable to run 128 threads with 32-lane SIMD
+groups retain the general dispatch.
+
+The [GDP tests](../spec/dory2_gdp_spec.cr) compare every output, the final
+history and the full FP32 state against five ordinary fused updates, starting
+from nonzero state. They check the original bank after the first step and
+exercise two fallback shapes, including a different key-head count at the
+same state size. Replacing grouped head selection with modulo indexing in a
+temporary shader caused the bitwise test to fail.
+
+In separate stage-timestamp replays of the same 24 code steps, the 816
+GDP updates took 15.06 million GPU ticks with one SIMD group per threadgroup,
+11.52 million with four groups alone and 7.51 million with four groups and
+fixed dimensions. Each replay validated the IDs, position and final logits
+and issued 18,120 dispatches. These counters isolate the kernel under
+instrumentation. They exclude normal overlap between queued steps.
+
+Repeat the [four-key experiment](#four-key-lookahead-for-short-q4_k_m-attention-on-m2-max)
+with four seconds of rest, using `4e3766d6` as the control. Each row reports
+the fastest of three 160-step repetitions per build after excluding active
+GPU clocks below 1370 MHz. Time includes the final drain. The control preceded
+the fixed version on code and followed it on prose and story. Each winner
+reported 100% GPU busy time.
+
+| Prompt | Four-key t/s | MHz | Fixed GDP t/s | MHz | Gain |
+|:---|---:|---:|---:|---:|---:|
+| New code | 71.11 | 1398.00 | 74.48 | 1397.71 | 4.7% |
+| Prose | 72.74 | 1386.95 | 74.63 | 1398.00 | 2.6% |
+| Russian story | 72.81 | 1394.16 | 74.08 | 1384.47 | 1.7% |
+
+In a separate replay, both banks matched all 483 IDs and 63,307,776 finite
+FP32 logits from the original Q4_K_M run at `e3e6cfca`. This optimization is
+specific to `--queued` and leaves BF16 and multirow prefill on their existing
+paths.
+
 ## Initial measurements on M2 Max (`0c14198f`)
 
 These results cover the BF16 checkpoint above on Apple M2 Max with 64 GiB

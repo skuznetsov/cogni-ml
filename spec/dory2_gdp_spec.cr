@@ -273,12 +273,15 @@ end
   # Run an entire command chain with identical inputs for each GPU variant.
   # All returned arrays are copied before the GPU resources are released.
   private def gdp_gpu_variant(c : GDPConfig, f : GDPFixture, history : Array(Float32),
-                              state : Array(Float32), count : Int32, fused : Bool, traced : Bool)
+                              state : Array(Float32), count : Int32, fused : Bool, traced : Bool,
+                              *, queued : Bool = false)
     buffers = [] of ML::MetalBuffer
     block = nil.as(GDPMetal?)
+    spare = nil.as(GDPMetal?)
     begin
       gpu = fused ? GDPMetal.new(c, fused: true) : GDPMetal.new(c)
       block = gpu
+      spare = GDPMetal.new(c, fused: true) if queued
       gpu.fused?.should eq(fused)
       gdp_restore(gpu, history, state)
       mixed = [] of Float32
@@ -318,18 +321,29 @@ end
         begin
           (start...finish).each do |t|
             trace_view = trace_buf.try { |buf| GDPView.new(buf).slice(t * trace_floats, trace_floats) }
+            source = nil
+            if spare
+              source = gpu
+              gpu = t.even? ? spare : block
+            end
             gpu.encode_core(encoder,
               GDPView.new(m_buf).slice(t * c.mixed_dim, c.mixed_dim),
               GDPView.new(z_buf).slice(t * c.value_dim, c.value_dim),
               GDPView.new(a_buf).slice(t * c.value_heads, c.value_heads),
               GDPView.new(b_buf).slice(t * c.steps * c.value_heads, c.steps * c.value_heads),
               GDPView.new(conv_buf), GDPView.new(bias_buf), GDPView.new(ssm_buf), GDPView.new(norm_buf),
-              GDPView.new(output).slice(t * c.value_dim, c.value_dim), GDPView.new(workspace), trace_view)
+              GDPView.new(output).slice(t * c.value_dim, c.value_dim), GDPView.new(workspace), trace_view,
+              source: source)
           end
         ensure
           encoder.end_encoding
         end
         command.commit_and_wait
+        if spare && finish == 1
+          # The first step may read the initial bank but must never update it.
+          gdp_same_bits(gdp_private_read(block.history), history)
+          gdp_same_bits(gdp_private_read(block.state), state)
+        end
         start = finish
       end
       {
@@ -339,12 +353,41 @@ end
         gdp_private_read(gpu.state),
       }
     ensure
+      spare.try &.close
       block.try &.close
       buffers.reverse_each &.release
     end
   end
 
+  private def gdp_same_bits(actual : Array(Float32), expected : Array(Float32)) : Nil
+    actual.size.should eq(expected.size)
+    actual.each_with_index do |value, i|
+      unless value.finite? && value.unsafe_as(UInt32) == expected[i].unsafe_as(UInt32)
+        raise "Dory2 queued GDP mismatch at #{i}: #{value} != #{expected[i]}"
+      end
+    end
+  end
+
   describe ML::Dory2::Metal::GDPBlock do
+    it "preserves the prior bank and every recurrent bit for fixed and general queued shapes" do
+      pending!("Set DORY2_GPU_TESTS=1 to run the Metal bank differential") unless ENV["DORY2_GPU_TESTS"]? == "1"
+      lease = ML::Metal::ProcessLease.acquire
+      begin
+        pending!("Metal device unavailable") unless ML::Metal::Device.init!
+        # Equal state dimensions alone cannot select the fixed head mapping.
+        [GDPConfig.new, GDPConfig.new(64, 4, 32, 96), GDPConfig.new(33, 2, 3, 6)].each do |c|
+          f = GDPFixture.new(c)
+          history, state = gdp_seed(c)
+          reference = gdp_gpu_variant(c, f, history, state, 5, true, false)
+          queued = gdp_gpu_variant(c, f, history, state, 5, true, false, queued: true)
+          # All five outputs, final convolution history and full FP32 state.
+          {0, 2, 3}.each { |i| gdp_same_bits(queued[i], reference[i]) }
+        end
+      ensure
+        lease.close
+      end
+    end
+
     it "checks fused updates against baseline GPU at SIMD and model boundaries" do
       pending!("Set DORY2_GPU_TESTS=1 to run the Metal A/B differential") unless ENV["DORY2_GPU_TESTS"]? == "1"
       lease = ML::Metal::ProcessLease.acquire
