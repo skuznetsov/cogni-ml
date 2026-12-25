@@ -13,7 +13,8 @@ require "../src/ml/metal/process_lease"
     (((i * 73 + (i // 11) * 29 + (i // 127) * 17) % 1009) - 504).to_f32 / 509.0_f32
   end
 
-  private def attention_check(pos : Int32, extreme : Bool, rows : Int32 = 1) : Nil
+  private def attention_check(pos : Int32, extreme : Bool, rows : Int32 = 1, *,
+                              short : Bool = false, overflow : Bool = false) : Nil
     # Cache rows contain 1024 half keys followed by 1024 half values.
     # Padding after the causal prefix must never affect the result.
     half_values = {0x3c00_u16, 0xb800_u16, 0x3400_u16, 0xc000_u16, 0x3800_u16, 0xb000_u16, 0x0000_u16}
@@ -37,6 +38,8 @@ require "../src/ml/metal/process_lease"
         query[ATTN_PREFIX + r * 11264 + i] = extreme ? 32.0_f32 : attention_sample(i + r * 3072)
       end
     end
+    # One overflowing dot product must not turn into a finite prediction.
+    128.times { |i| query[ATTN_PREFIX + i] = Float32::MAX } if overflow
     output = Array(Float32).new(ATTN_PREFIX + 3072 * rows + ATTN_PREFIX, ATTN_GUARD)
     partials = Array(Float32).new(ATTN_PREFIX + ATTN_PARTIAL_FLOATS + ATTN_PREFIX, ATTN_GUARD)
     buffers = [] of ML::MetalBuffer
@@ -60,6 +63,7 @@ require "../src/ml/metal/process_lease"
         p
       end
       serial_pipeline = pipeline.call("dory2_attention")
+      short_pipeline = pipeline.call("dory2_attention_short") if short
       split_pipeline = pipeline.call("dory2_attention_split")
       merge_pipeline = pipeline.call("dory2_attention_merge")
       flash_pipeline = ML::Metal::PipelineCache.get_or_compile("dory2_attention_prefill", DORY2_FLASH_SOURCE)
@@ -77,6 +81,15 @@ require "../src/ml/metal/process_lease"
         enc.dispatch_threadgroups({24, rows, 1}, {32, 1, 1})
         2.times do |iteration|
           result = iteration == 0 ? split : replay
+          if short_pipeline
+            enc.set_pipeline(short_pipeline)
+            enc.set_buffer(q, 0, offset: offset)
+            enc.set_buffer(kv, 1, offset: ATTN_PREFIX.to_i64 * sizeof(UInt16))
+            enc.set_buffer(result, 2, ML::Metal::BufferAccess::Write, offset: offset)
+            enc.set_value(pos.to_u32, 3)
+            enc.dispatch_threadgroups({24, rows, 1}, {32, 1, 1})
+            next
+          end
           if rows > 1
             enc.set_pipeline(flash_pipeline)
             enc.set_buffer(q, 0, offset: offset)
@@ -110,6 +123,15 @@ require "../src/ml/metal/process_lease"
           value.unsafe_as(UInt32).should eq(ATTN_GUARD.unsafe_as(UInt32))
         else
           ref = expected[i]
+          if overflow && i < ATTN_PREFIX + 128
+            ref.nan?.should be_true
+            value.nan?.should be_true
+            repeated[i].nan?.should be_true
+            next
+          end
+          if short
+            value.unsafe_as(UInt32).should eq(ref.unsafe_as(UInt32))
+          end
           unless value.finite? && ref.finite? && (value - ref).abs <= 0.00005_f32 + 0.00002_f32 * ref.abs
             raise "Dory2 attention pos=#{pos} rows=#{rows} extreme=#{extreme} element=#{i}: #{value} != #{ref}"
           end
@@ -127,6 +149,23 @@ require "../src/ml/metal/process_lease"
   end
 
   describe "Dory2 causal attention" do
+    it "keeps every serial attention bit for short decode and verifier prefixes" do
+      pending!("Set DORY2_GPU_TESTS=1 to run the Metal attention test") unless ENV["DORY2_GPU_TESTS"]? == "1"
+      lease = ML::Metal::ProcessLease.acquire
+      begin
+        pending!("Metal device unavailable") unless ML::Metal::Device.init!
+        # Exercise every tail length, the first complete group and the
+        # last serial row before the verifier switches to split attention.
+        [{0, 1}, {1, 1}, {2, 1}, {3, 1}, {4, 1}, {63, 1}, {120, 8}, {125, 3}, {127, 1}].each do |pos, rows|
+          attention_check(pos, false, rows, short: true)
+          attention_check(pos, true, rows, short: true)
+        end
+        attention_check(0, true, short: true, overflow: true)
+      ensure
+        lease.close
+      end
+    end
+
     it "matches serial causal attention across boundaries, tails, and extreme logits" do
       pending!("Set DORY2_GPU_TESTS=1 to run the Metal attention test") unless ENV["DORY2_GPU_TESTS"]? == "1"
       lease = ML::Metal::ProcessLease.acquire

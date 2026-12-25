@@ -2705,6 +2705,79 @@ Within each ring, time below 5% occupancy fell by 2.67–2.86 percentage
 points. Compute Occupancy rose by 0.68–0.70 points. External bandwidth
 counters again returned zeros, leaving DRAM utilization unresolved.
 
+### Four-key lookahead for short Q4_K_M attention on M2 Max
+
+Before position 128 each query head still scans one causal prefix. The
+[short kernel](../src/ml/metal/kernels/dory2/decoder.metal) loads four
+K/V pairs ahead, then advances the running maximum, numerator and
+denominator in the original order. It shares this loop with the existing
+16-way split kernel. The short path divides the accumulator directly
+and preserves the serial NaN on a positive-infinite score. There is no
+partition merge for those rows. The [dispatcher](../src/ml/models/dory2/metal/ops.cr)
+selects it for a single quantized row or the serial part of a verification
+window. BF16, strict mode and ordinary multirow prefill keep their previous
+kernels. The cache layout and split threshold are unchanged.
+
+The [attention tests](../spec/dory2_attention_spec.cr) compare all output
+bits with the original serial shader for partial and full groups of four,
+tied maxima and verifier tails up to position 127. They check guard regions,
+repeatability and overflow. Two local mutations repeated the first V of
+each four-key group or removed the infinity check. The tests rejected both.
+
+For a diagnostic profile, use the 50-ID code prompt, L=2 and 512 positions.
+Warm up and advance 24 greedy steps one command at a time with `greedy(2)`
+so a single set of Metal timestamp samples can be reused after each wait.
+Each build issued 18,120 dispatches. The 216 short attention passes fell
+from 4.19% to 1.69% of sampled GPU ticks. This instrumented run excludes
+queue overlap and supplies no throughput numbers.
+
+To choose the lookahead, time 96 successors on the same code prompt,
+with one warmup and two measured repetitions per prototype. Rest 2.8 s
+before each measured reset. At 1398 MHz the best runs reached 68.63 t/s
+with serial reads, 71.03 with four keys and 70.63 with eight. The longer
+comparison below uses the final four-key implementation with the shared
+range helper and overflow check.
+
+For the wall-time comparison use the [same three prompts](#free-running-generation-on-m2-max)
+as the queue experiment. Compare separate release builds of `QueuedSession`
+at `e3e6cfca` and with this change. Reset, append the prompt and time just
+`greedy(161)`, including the final drain. Check the 161 IDs, position and
+last vocabulary bits against the earlier build after every run. Use one
+warmup and three measured repetitions in each process, resting five seconds
+before each measured reset. Run the baseline first on code and story,
+and the candidate first on prose. Select the fastest qualifying 160-step
+interval independently for each build and prompt at 1370 MHz or higher.
+All 18 measured intervals qualified. All six winners reported 100.0%
+GPU busy time.
+
+| Prompt | Previous t/s | MHz | Four-key t/s | MHz | Gain |
+|:---|---:|---:|---:|---:|---:|
+| New code | 70.16 | 1398.0 | 71.76 | 1398.0 | 2.3% |
+| Prose | 69.87 | 1398.0 | 71.40 | 1398.0 | 2.2% |
+| Russian story | 70.41 | 1398.0 | 71.60 | 1398.0 | 1.7% |
+
+Repeat the untimed two-bank comparison above against `e3e6cfca`. All 483
+IDs and 63,307,776 finite Q4_K_M logit values matched bit for bit.
+A separate BF16 prose replay matched all 17 rows from the earlier BF16
+build. These checks compare each checkpoint with itself. The timing
+improvement applies to these short prompts. Prompts already at position
+128 or later bypass the new kernel throughout generation.
+
+For a separate [Metal counter capture](#gpu-occupancy-and-single-row-gdp-on-m2-max),
+warm both attention kernels in the same queued session. Generate 96
+successors of the prose prompt with serial reads first and four-key reads
+second. Both runs matched the IDs, position and final vocabulary bits.
+Coverage exceeded 99.9% on every ring after the 60 ms trim at both ends.
+
+| Queued path | Compute Occupancy | ALU Utilization | Buffer Read Limiter | Time below 5% occupancy |
+|:---|---:|---:|---:|---:|
+| Serial reads | 20.28–21.12% | 36.12–37.81% | 64.03–66.38% | 6.22–9.09% |
+| Four-key reads | 20.97–21.83% | 37.43–39.11% | 66.08–68.54% | 2.99–5.99% |
+
+Time below 5% occupancy fell by 3.09–3.31 percentage points per ring.
+These device-wide counters describe a single capture. They do not
+establish sustained memory bandwidth or a maximum generation rate.
+
 ## Initial measurements on M2 Max (`0c14198f`)
 
 These results cover the BF16 checkpoint above on Apple M2 Max with 64 GiB

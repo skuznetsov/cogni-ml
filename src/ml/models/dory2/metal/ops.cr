@@ -436,6 +436,16 @@ module ML::Dory2::Metal
       @encoder.set_pipeline(pipeline)
     end
 
+    private def serial_attention(q : Rows, cache : View, pos : Int32, output : Rows, count : Int32) : Nil
+      short = !@strict_prefill && (q.count == 1 || @decode_rows) && @weights.inspector.quantized?
+      set_attention_pipeline(short ? "dory2_attention_short" : "dory2_attention")
+      q.storage.bind(@encoder, 0)
+      cache.bind(@encoder, 1)
+      output.storage.bind(@encoder, 2, ML::Metal::BufferAccess::Write)
+      @encoder.set_value(pos.to_u32, 3)
+      @encoder.dispatch_threadgroups({24, count, 1}, {32, 1, 1})
+    end
+
     def attention(q : Rows, k : Rows, v : Rows, cache : View, pos : Int32, output : Rows, scratch : View) : Nil
       n = q.count
       unless k.count == n && v.count == n && output.count == n &&
@@ -461,11 +471,7 @@ module ML::Dory2::Metal
       @encoder.set_value(pos.to_u32, 3)
       @encoder.dispatch_1d(1024 * n)
       if split > 0
-        if serial > 0
-          kernel("dory2_attention", q.storage, cache, output.storage)
-          @encoder.set_value(pos.to_u32, 3)
-          @encoder.dispatch_threadgroups({24, serial, 1}, {32, 1, 1})
-        end
+        serial_attention(q, cache, pos, output, serial) if serial > 0
         partials = scratch.slice(0, ATTENTION_PARTIAL_FLOATS * split)
         set_attention_pipeline("dory2_attention_split")
         q[serial].bind(@encoder, 0)
@@ -490,9 +496,7 @@ module ML::Dory2::Metal
         @encoder.set_value(n.to_u32, 4)
         @encoder.dispatch_threadgroups({24, (n + 31) // 32, 1}, {128, 1, 1})
       else
-        kernel("dory2_attention", q.storage, cache, output.storage)
-        @encoder.set_value(pos.to_u32, 3)
-        @encoder.dispatch_threadgroups({24, n, 1}, {32, 1, 1})
+        serial_attention(q, cache, pos, output, n)
       end
     end
   end

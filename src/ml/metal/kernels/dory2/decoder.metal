@@ -163,22 +163,20 @@ static inline void dory2_attention_step(float score, float4 value, thread float 
     peak = max(peak, score);
 }
 
-kernel void dory2_attention_split(device const float4 *q [[buffer(0)]],
-                                  device const half4 *cache [[buffer(1)]],
-                                  device float4 *partials [[buffer(2)]],
-                                  constant uint &pos [[buffer(3)]],
-                                  uint3 group [[threadgroup_position_in_grid]],
-                                  uint lane [[thread_index_in_simdgroup]]) {
-    const uint h = group.x, part = group.y, row = group.z;
-    const uint count = pos + row + 1u;
-    const uint begin = count * part / dory2_attention_parts;
-    const uint end = count * (part + 1u) / dory2_attention_parts;
-    const float4 query = q[row * (11264u / 4u) + h * 32u + lane];
+struct Dory2AttentionState {
+    float4 acc;
+    float peak;
+    float denom;
+};
+
+// A short prefix is one range. A long prefix keeps its 16 original
+// partitions. Only the K/V reads overlap, the softmax stays in key order.
+static inline Dory2AttentionState dory2_attention_range(float4 query, device const half4 *cache,
+                                                        uint head, uint begin, uint end) {
     float4 acc = 0.0f;
     float peak = -INFINITY;
     float denom = 0.0f;
     // Load four independent K/V pairs ahead of the serial softmax.
-    const uint head = (h / 3u) * 32u + lane;
     uint t = begin;
     for (; t + 4u <= end; t += 4u) {
         float scores[4];
@@ -198,9 +196,38 @@ kernel void dory2_attention_split(device const float4 *q [[buffer(0)]],
         const float score = simd_sum(dot(query, float4(cache[base]))) * 0.08838834764831845f;
         dory2_attention_step(score, float4(cache[base + 256u]), peak, denom, acc);
     }
+    return {acc, peak, denom};
+}
+
+kernel void dory2_attention_short(device const float4 *q [[buffer(0)]],
+                                  device const half4 *cache [[buffer(1)]],
+                                  device float4 *out [[buffer(2)]],
+                                  constant uint &pos [[buffer(3)]],
+                                  uint2 group [[threadgroup_position_in_grid]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    const uint h = group.x, row = group.y;
+    const float4 query = q[row * (11264u / 4u) + h * 32u + lane];
+    const auto state = dory2_attention_range(query, cache, (h / 3u) * 32u + lane, 0u, pos + row + 1u);
+    // The serial reference evaluates exp(+inf - +inf) on overflow.
+    const float denom = state.peak == INFINITY ? NAN : state.denom;
+    out[row * (3072u / 4u) + h * 32u + lane] = state.acc / denom;
+}
+
+kernel void dory2_attention_split(device const float4 *q [[buffer(0)]],
+                                  device const half4 *cache [[buffer(1)]],
+                                  device float4 *partials [[buffer(2)]],
+                                  constant uint &pos [[buffer(3)]],
+                                  uint3 group [[threadgroup_position_in_grid]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    const uint h = group.x, part = group.y, row = group.z;
+    const uint count = pos + row + 1u;
+    const uint begin = count * part / dory2_attention_parts;
+    const uint end = count * (part + 1u) / dory2_attention_parts;
+    const float4 query = q[row * (11264u / 4u) + h * 32u + lane];
+    const auto state = dory2_attention_range(query, cache, (h / 3u) * 32u + lane, begin, end);
     const uint offset = ((row * 24u + h) * dory2_attention_parts + part) * dory2_attention_part_stride;
-    partials[offset + lane] = acc;
-    if (lane == 0u) partials[offset + 32u] = float4(peak, denom, 0.0f, 0.0f);
+    partials[offset + lane] = state.acc;
+    if (lane == 0u) partials[offset + 32u] = float4(state.peak, state.denom, 0.0f, 0.0f);
 }
 
 kernel void dory2_attention_merge(device const float4 *partials [[buffer(0)]],
