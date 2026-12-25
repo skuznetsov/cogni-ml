@@ -79,22 +79,26 @@ module ML::Dory2::Metal
       @views[name]
     end
 
-    # Only the six unmodulated early FFNs have consistently sparse inputs.
+    # The early FFNs and two gated tail layers have sparse input windows.
+    # The intervening loop layers generally need almost all their windows.
     # The original GGUF remains available for prefill and strict projection.
     # Queued sessions sharing this owner also share one immutable allocation.
     def prepare_sparse_down : Nil
       raise IO::Error.new("Closed Dory2 weights") if @base.null?
       return unless @sparse_down.empty? && @inspector.quantized?
-      names = {1, 3, 6, 8, 10, 13}.map { |i| "blk.#{i}.ffn_down.weight" }.select do |name|
+      names = {1, 3, 6, 8, 10, 13, 40, 47}.map { |i| "blk.#{i}.ffn_down.weight" }.select do |name|
         tensor = @inspector.tensor(name)
         tensor.type.q6_k? && tensor.dims == [12288_i64, 3072_i64] &&
           @views[name].size == DOWN_BYTES && @views[name].offset % 16 == 0
       end
       return if names.empty?
-      size = PACKED_BYTES * names.size
       device = ML::Metal::Device.instance
-      return if size > WeightPlatform.gs_max_buffer_length ||
-                size > device.recommended_working_set_size - device.current_allocated_size
+      available = Math.min(WeightPlatform.gs_max_buffer_length,
+        device.recommended_working_set_size - device.current_allocated_size)
+      # Prioritize the earliest, sparsest layers on smaller devices.
+      return if available < PACKED_BYTES
+      names = names.first(Math.min(names.size, available // PACKED_BYTES).to_i32)
+      size = PACKED_BYTES * names.size
       # A working-set estimate does not guarantee allocation. Keep the
       # original dense path if optional Metal resources are unavailable.
       # Once encoding starts, propagate command failures to the session.
@@ -102,8 +106,9 @@ module ML::Dory2::Metal
         pack = ML::Metal::PipelineCache.get_or_compile("dory2_pack_sparse_down", SPARSE_DOWN)
         mask = ML::Metal::PipelineCache.get_or_compile("dory2_sparse_down_mask", SPARSE_DOWN)
         down = ML::Metal::PipelineCache.get_or_compile("dory2_sparse_down", SPARSE_DOWN)
-        return unless {pack, mask, down}.all? { |p| p.thread_execution_width == 32 && p.max_total_threads_per_threadgroup >= 32 } &&
-                      down.max_total_threads_per_threadgroup >= 256
+        gated = ML::Metal::PipelineCache.get_or_compile("dory2_sparse_down_residual", SPARSE_DOWN)
+        return unless {pack, mask, down, gated}.all? { |p| p.thread_execution_width == 32 && p.max_total_threads_per_threadgroup >= 32 } &&
+                      down.max_total_threads_per_threadgroup >= 256 && gated.max_total_threads_per_threadgroup >= 256
         buffer = ML::MetalBuffer.new(size, ML::StorageMode::Private)
       rescue
         return

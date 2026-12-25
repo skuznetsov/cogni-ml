@@ -194,6 +194,7 @@ module ML::Dory2::Metal
              hidden.storage.buffer != gate.buffer && hidden.storage.buffer != weight.buffer
         raise ArgumentError.new("Invalid Dory2 FFN down residual")
       end
+      return true if sparse_down?(name, input.storage, hidden.storage, gate)
       set_simd_pipeline("dory2_q6_k_down_residual", GDP_MV, 128)
       weight.bind(@encoder, 0)
       input.storage.bind(@encoder, 1)
@@ -309,22 +310,25 @@ module ML::Dory2::Metal
 
     # The serial encoder consumes these 32 masks before the GDP workspace
     # can be reused. Leave unrelated or overlapping views on the dense path.
-    private def sparse_down?(name : String, input : View, output : View) : Bool
+    private def sparse_down?(name : String, input : View, output : View, gate : View? = nil) : Bool
       packed = @weights.sparse_down?(name)
       scratch = @tile_scratch
       return false unless packed && scratch && scratch.size >= 32 * 4 && scratch.offset % 16 == 0 &&
                           scratch.buffer.storage_mode == ML::StorageMode::Private
       return false if {input, output, packed, @weights[name]}.any? { |v| v.buffer == scratch.buffer }
+      return false if gate && gate.buffer == scratch.buffer
       return false if output.buffer == input.buffer || output.buffer == packed.buffer
       set_simd_pipeline("dory2_sparse_down_mask", Weights::SPARSE_DOWN, 32)
       input.bind(@encoder, 0)
       scratch.bind(@encoder, 1, ML::Metal::BufferAccess::Write)
       @encoder.dispatch_threadgroups({32, 1, 1}, {32, 1, 1})
-      set_simd_pipeline("dory2_sparse_down", Weights::SPARSE_DOWN, 256)
+      kernel = gate ? "dory2_sparse_down_residual" : "dory2_sparse_down"
+      set_simd_pipeline(kernel, Weights::SPARSE_DOWN, 256)
       packed.bind(@encoder, 0)
       input.bind(@encoder, 1)
-      output.bind(@encoder, 2, ML::Metal::BufferAccess::Write)
+      output.bind(@encoder, 2, gate ? ML::Metal::BufferAccess::ReadWrite : ML::Metal::BufferAccess::Write)
       scratch.bind(@encoder, 3)
+      gate.try &.bind(@encoder, 4)
       @encoder.dispatch_threadgroups({3072 // 32, 1, 1}, {256, 1, 1})
       true
     end

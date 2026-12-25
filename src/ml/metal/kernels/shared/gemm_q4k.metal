@@ -235,10 +235,19 @@ static inline void simd_mv_q4k_f32_impl(
                 (device const block_q4_K *)(w_raw + (first_row + row) * row_bytes) + ib;
 
             device const uint16_t * q1 = (device const uint16_t *)blk->qs + 16 * iq + 4 * ir;
-            device const half     * dh = &blk->d;
-
+            half2 dh;
             ushort a, b, c;
-            if (WordScales) {
+            if (Relu2) {
+                // Dory's fused FFN up checks 16-byte weight alignment.
+                // Each 144-byte block keeps the entire header aligned.
+                const uint4 header = *reinterpret_cast<device const uint4*>(blk);
+                dh = as_type<half2>(header.x);
+                const uint shift = 16u * iq;
+                a = ushort(header.y >> shift);
+                b = ushort(header.z >> shift);
+                c = ushort(header.w >> shift);
+            } else if (WordScales) {
+                dh = half2(blk->d, blk->dmin);
                 // The 12 scale bytes start at offset 4 in each 144-byte
                 // block. Select the same three halfwords as the scalar path.
                 device const uint* words = reinterpret_cast<device const uint*>(blk->scales);
@@ -247,6 +256,7 @@ static inline void simd_mv_q4k_f32_impl(
                 b = ushort(words[1] >> shift);
                 c = ushort(words[2] >> shift);
             } else {
+                dh = half2(blk->d, blk->dmin);
                 device const ushort* sc = reinterpret_cast<device const ushort*>(blk->scales) + iq;
                 a = sc[0];
                 b = sc[2];

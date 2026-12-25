@@ -2637,8 +2637,9 @@ Before the [sparse down cache](#grouped-gdp-and-sparse-q6_k-down-on-m2-max),
 the L=2 CLI with 512 positions reported 2,773,909,504 bytes with the queue and
 2,741,633,024 with ordinary greedy immediately after session creation.
 The second bank cost 30.78 MiB. Short responses ending early may also
-pay for a full unused step. On the pinned Q4_K_M the optional cache adds
-177.19 MiB per weight owner and a one-time packing pass at session setup.
+pay for a full unused step. On the pinned Q4_K_M the optional
+[eight-layer cache](#aligned-ffn-up-and-gated-sparse-down-on-m2-max) adds up to
+236.26 MiB per weight owner and a one-time packing pass at session setup.
 
 ~~~sh
 scripts/build_dory2.sh
@@ -3096,8 +3097,8 @@ layer. Later layers reached over 90%. A trial skipping zeros directly
 in the mapped layout took 15.50 million sampled ticks for the early
 projections, above the original 14.50 million.
 
-The first [queued session](../src/ml/models/dory2/metal/queued.cr)
-prepares an optional [cache](../src/ml/models/dory2/metal/weights.cr)
+At `8073c99f` the first [queued session](../src/ml/models/dory2/metal/queued.cr)
+prepared an optional [cache](../src/ml/models/dory2/metal/weights.cr)
 for physical layers 1, 3, 6, 8, 10 and 13. It transposes the original
 Q6_K bytes across 32 rows without requantizing. One allocation of
 185,799,168 bytes (177.19 MiB) includes per-tile flags for nonfinite
@@ -3190,6 +3191,121 @@ and final logits. A synthetic 15,360 × 3,840 Q6_K GEMV with Qwen
 Hardcoding the default layout in the wrapper broke 2,878 outputs.
 Repeat the comparisons after changes to model, Metal compiler,
 hardware, cache layout or dispatch geometry.
+
+### Aligned FFN up and gated sparse down on M2 Max
+
+The [fused Q4_K FFN up](../src/ml/metal/kernels/shared/gemm_q4k.metal)
+reads each block's two half scales and twelve scale bytes as one
+`uint4`. The [dispatcher](../src/ml/models/dory2/metal/ops.cr) checks
+16-byte weight alignment and the 144-byte block stride preserves it.
+The halfword selection, FP32 accumulation and squared ReLU are unchanged.
+Other GEMV modes retain their narrower scale reads.
+
+In the [16-step trace](#grouped-gdp-and-sparse-q6_k-down-on-m2-max),
+57.0% and 61.1% of the 16-value windows were active in physical
+layers 40 and 47. The Q6_K layers from 15 through 34 used 74.0% to
+93.5% across the two passes. Routing all 20 gated Q6_K calls per
+step through the sparse kernel cost more once mask construction was
+included. Only layers 40 and 47 join the six early cached projections.
+The [gated kernel](../src/ml/metal/kernels/dory2/sparse_down.metal)
+adds `(1 + gate) * delta` directly to hidden after the original SIMD
+reduction. The private mask workspace must also be disjoint from the
+gate buffer. The remaining 18 gated Q6_K calls per step stay dense.
+
+The [weight owner](../src/ml/models/dory2/metal/weights.cr) packs as
+many eligible matrices as the working-set and single-buffer limits
+allow, starting with the early layers. The full allocation takes
+247,732,224 bytes (236.26 MiB), up 59.06 MiB from `8073c99f`.
+A temporary build capped the budget at zero, six and seven matrices
+in separate runs. It issued 0, 144 and 168 mask dispatches over 24 steps.
+All three matched the expected IDs, position and final logit bits.
+
+The [24-step profile](#four-key-lookahead-for-short-q4_k_m-attention-on-m2-max)
+compared a release build of `8073c99f` with the updated build.
+Each build matched the same predictions and final logits with and
+without pass sampling. Splitting encoders changes the schedule.
+
+| Stage | Calls before / after | Baseline M ticks | Updated M ticks |
+|:---|---:|---:|---:|
+| Q4_K FFN up | 792 / 792 | 53.17 | 52.78 |
+| Dense gated Q6_K down | 480 / 432 | 47.30 | 42.47 |
+| Sparse gated Q6_K down | 0 / 48 | 0 | 3.41 |
+| Early sparse Q6_K down | 144 / 144 | 8.02 | 7.98 |
+| All masks | 144 / 192 | 0.64 | 0.98 |
+
+FFN up used 0.73% fewer sampled ticks and all Q6_K FFN down calls
+including masks used 2.01% fewer. Total dispatches rose from 13,608
+to 13,656. Reported allocations rose from 2,970,976,256 to
+3,032,907,776 bytes. A four-row, eight-SIMD-group FFN up variant
+looked faster with isolated pass timestamps, then lost all 14
+comparisons in an unsplit command and took more ticks in the graph.
+The original grid stays in use.
+
+An isolated replay alternated the two gated kernels on 32 real
+squared-ReLU vectors from layers 40 and 47 of the 16-step trace.
+Both used the same deterministic residual and gate inputs. Supply
+private mask scratch for the sparse path and omit it for the dense
+control. After warmup, run four rounds in alternating order, then
+repeat with the initial order reversed. Each measurement sums GPU
+time for 24 serial command buffers of 256 projections apiece. Sparse
+time includes all mask dispatches. Check every FP32 output bit after
+each round, and reject missing clocks or clocks below 1370 MHz.
+
+| Replay | Best dense µs @ MHz | Best sparse µs @ MHz | Time saved |
+|:---|---:|---:|---:|
+| First | 96.413 @ 1397.45 | 66.122 @ 1398.00 | 31.42% |
+| Reversed | 96.923 @ 1397.01 | 65.434 @ 1398.00 | 32.49% |
+
+All outputs matched. Five of 16 measurements lacked sufficient clock
+coverage. Repeating only two matrices changes cache behavior, so these
+per-call savings cannot predict the full graph's speed.
+
+For [free generation](#grouped-gdp-and-sparse-q6_k-down-on-m2-max)
+use Crystal 1.22.3 release builds, Q4_K_M, L=2, context 512 and
+queued greedy without drafting. Require three consecutive GPU readings
+at or below 10% before each launch and monitor the GPU throughout.
+After one warmup, rest 3.3 seconds before each of three measured resets.
+Time 160 steps of `greedy(161)` including the drain, with setup,
+packing, prefill and the first prediction outside the timer. Verify IDs,
+position and final logit bits on every run. Launch the baseline first
+for new code and story in series 1. Reverse all pairs in series 2.
+
+Each cell gives the best t/s and active GPU MHz for that build in that
+series, discarding clocks below 1370 MHz. The last column compares the
+two fastest eligible wall times per prompt, one per build, before rounding.
+
+| Prompt | Base 1 | Updated 1 | Base 2 | Updated 2 | Best vs best |
+|:---|---:|---:|---:|---:|---:|
+| New code | 83.43 @ 1398.00 | 83.30 @ 1398.00 | 82.34 @ 1391.51 | 82.78 @ 1398.00 | −0.15% |
+| Prose | 82.17 @ 1398.00 | 83.67 @ 1398.00 | 82.72 @ 1392.01 | 83.25 @ 1396.01 | +1.14% |
+| Russian story | 82.50 @ 1398.00 | 82.66 @ 1398.00 | 82.80 @ 1398.00 | 82.63 @ 1398.00 | −0.16% |
+| Code continuation | 84.48 @ 1383.26 | 84.73 @ 1384.07 | 84.81 @ 1398.00 | 83.86 @ 1392.02 | −0.10% |
+
+The first continuation pair had no qualifying runs. Both builds ran
+again in the same order after cooling. Of 54 measured repetitions,
+39 qualified and 15 fell below the cutoff. All 16 winners reported
+100% device-wide GPU busy time. This does not measure SIMD occupancy.
+Prose improved in both series. The other three prompts changed sign
+with launch order. The fastest updated continuation was repetition
+two of series 1 at 84.73 t/s. The baseline reached 84.81 t/s on
+repetition three of series 2. The measurements show no consistent
+end-to-end gain across prompts and no run above 90 t/s.
+
+A separate two-bank replay against `8073c99f` matched all 644 IDs and
+84,410,368 finite Q4_K_M FP32 logits bit for bit. BF16 separately
+matched 17 rows from the BF16 build. With the cache prepared, all
+408 traced tensors and 24 predictions matched for L=1 through 4.
+The [Metal tests](../spec/dory2_quant_metal_spec.cr) check both new
+layers against strict projection followed by a separate residual,
+including dense, zero and out-of-range inputs, guarded buffers,
+scratch aliases and fallback. Swapping adjacent gate channels and
+reading the wrong Q4_K scale word in temporary copies failed at
+output offsets 8 and 9 respectively, including the eight-value prefix.
+The [Qwen 3.5 GEMV test](../spec/qwen35_metal_spec.cr) also exercised
+the shared Q4_K kernel on the 9B model's 4096 × 12288 FFN up matrix.
+Maximum absolute error against its CPU reference was 3.28 × 10⁻⁷.
+Repeat the comparisons after changing the checkpoint, GPU, Metal
+compiler, cache layout or projection geometry.
 
 ## Initial measurements on M2 Max (`0c14198f`)
 

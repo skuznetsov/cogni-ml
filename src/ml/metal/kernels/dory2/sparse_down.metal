@@ -68,13 +68,11 @@ kernel void dory2_sparse_down_mask(
     if (lane == 0u) masks[original] = all_blocks ? 0xffffffu : mask;
 }
 
-kernel void dory2_sparse_down(
-    device const uchar *packed [[buffer(0)]], device const float4 *x [[buffer(1)]],
-    device float *output [[buffer(2)]], device const uint *masks [[buffer(3)]],
-    uint tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]])
+static inline void dory2_sparse_down_rows(
+    device const uchar *packed, device const float4 *x, device float *output,
+    device const uint *masks, device const float *gate, threadgroup float *partial,
+    uint tile, uint lane, uint sg)
 {
-    threadgroup float partial[32 * 32];
     const uint2 required = reinterpret_cast<device const uint2*>(packed + 96u * DOWN_TILE_BYTES)[tile];
     // One SIMD group traverses the same active blocks for 32 output rows.
     for (uint original = sg; original < 32u; original += 8u) {
@@ -112,6 +110,30 @@ kernel void dory2_sparse_down(
     // Recover the original lane order before the native FP32 reduction.
     for (uint row = sg; row < 32u; row += 8u) {
         const float total = simd_sum(partial[lane * 32u + row]);
-        if (lane == 0u) output[tile * 32u + row] = total;
+        if (lane == 0u) {
+            const uint dst = tile * 32u + row;
+            output[dst] = gate ? output[dst] + (1.0f + gate[dst]) * total : total;
+        }
     }
+}
+
+kernel void dory2_sparse_down(
+    device const uchar *packed [[buffer(0)]], device const float4 *x [[buffer(1)]],
+    device float *output [[buffer(2)]], device const uint *masks [[buffer(3)]],
+    uint tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float partial[32 * 32];
+    dory2_sparse_down_rows(packed, x, output, masks, nullptr, partial, tile, lane, sg);
+}
+
+kernel void dory2_sparse_down_residual(
+    device const uchar *packed [[buffer(0)]], device const float4 *x [[buffer(1)]],
+    device float *hidden [[buffer(2)]], device const uint *masks [[buffer(3)]],
+    device const float *gate [[buffer(4)]],
+    uint tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float partial[32 * 32];
+    dory2_sparse_down_rows(packed, x, hidden, masks, gate, partial, tile, lane, sg);
 }

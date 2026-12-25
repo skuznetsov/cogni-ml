@@ -109,6 +109,23 @@ require "spec"
     end
   end
 
+  private def qcheck_sparse_masks(scratch : ML::MetalBuffer, data : Array(Float32), used : Bool) : Nil
+    copy = ML::MetalBuffer.new(scratch.size)
+    begin
+      ML::Metal::Dispatch.execute_blit { |b| b.copy_buffer(scratch, 0, copy, 0, copy.size.to_i32) }
+      words = copy.read((copy.size // 4).to_i32).map(&.unsafe_as(UInt32))
+      guard = 0xa5a5a5a5_u32
+      if used
+        words[8, 32].should eq(qsparse_masks(data))
+        (words.first(8) + words.last(8)).all? { |v| v == guard }.should be_true
+      else
+        words.all? { |v| v == guard }.should be_true
+      end
+    ensure
+      copy.release
+    end
+  end
+
   private def qsparse_case(weights, name : String, kind : Symbol, count : Int32, mode : Symbol) : Nil
     buffers = [] of ML::MetalBuffer
     begin
@@ -158,18 +175,89 @@ require "spec"
       upload.read(data.size).each_with_index do |v, i|
         raise "#{name} #{mode} input modified at #{i}" unless v.unsafe_as(UInt32) == data[i].unsafe_as(UInt32)
       end
-      buffers << ML::MetalBuffer.new(scratch_buffer.size)
-      copy = buffers.last
-      ML::Metal::Dispatch.execute_blit { |b| b.copy_buffer(scratch_buffer, 0, copy, 0, copy.size.to_i32) }
-      words = copy.read((copy.size // 4).to_i32).map(&.unsafe_as(UInt32))
-      guard = 0xa5a5a5a5_u32
-      if mode == :normal
-        expected_masks = qsparse_masks(data)
-        words[8, 32].should eq(expected_masks)
-        (words.first(8) + words.last(8)).all? { |v| v == guard }.should be_true
-      else
-        words.all? { |v| v == guard }.should be_true
+      qcheck_sparse_masks(scratch_buffer, data, mode == :normal)
+    ensure
+      buffers.each(&.release)
+    end
+  end
+
+  # Compare the gated sparse path with strict projection followed by the
+  # residual operation. Private views make the alias cases eligible apart
+  # from the overlap itself.
+  private def qsparse_gated_case(weights, name : String, kind : Symbol, mode : Symbol) : Nil
+    buffers = [] of ML::MetalBuffer
+    begin
+      data = qsparse_data(kind, 1)
+      buffers << ML::MetalBuffer.from_array(data)
+      input_upload = buffers.last
+      buffers << ML::MetalBuffer.new(input_upload.size, ML::StorageMode::Private)
+      input_buffer = buffers.last
+      scale = Array(Float32).new(3072 + 2 * QPREFIX, QGUARD)
+      seed = Array(Float32).new(3072 + 2 * QPREFIX, QGUARD)
+      3072.times do |i|
+        scale[QPREFIX + i] = ((i * 43) % 257 - 128).to_f32 / 64
+        seed[QPREFIX + i] = ((i * 37) % 503 - 251).to_f32 / 173
       end
+      buffers << ML::MetalBuffer.from_array(scale)
+      gate_upload = buffers.last
+      buffers << ML::MetalBuffer.new(gate_upload.size, ML::StorageMode::Private)
+      gate_buffer = buffers.last
+      ML::Metal::Dispatch.execute_blit do |b|
+        b.copy_buffer(input_upload, 0, input_buffer, 0, input_upload.size.to_i32)
+        b.copy_buffer(gate_upload, 0, gate_buffer, 0, gate_upload.size.to_i32)
+      end
+      input = qrows(input_buffer, 1, 12288, 12288)
+      gate = qrows(gate_buffer, 1, 3072, 3072).storage
+      3.times { buffers << ML::MetalBuffer.from_array(seed) }
+      actual, expected, delta = {buffers[-3], buffers[-2], buffers[-1]}.map do |buf|
+        qrows(buf, 1, 3072, 3072)
+      end
+      storage = mode == :shared ? ML::StorageMode::Shared : ML::StorageMode::Private
+      buffers << ML::MetalBuffer.new(192_i64, storage)
+      scratch_buffer = buffers.last
+      ML::Metal::Dispatch.execute_blit { |b| b.fill_buffer(scratch_buffer, 0xa5_u8, 0, 192) }
+      scratch = case mode
+                when :none        then nil
+                when :short       then ML::Dory2::View.new(scratch_buffer, 32_i64, 124_i64)
+                when :misaligned  then ML::Dory2::View.new(scratch_buffer, 36_i64, 128_i64)
+                when :alias_gate  then ML::Dory2::View.new(gate_buffer, gate.offset, 128_i64)
+                when :alias_input then ML::Dory2::View.new(input_buffer, input.storage.offset, 128_i64)
+                else                   ML::Dory2::View.new(scratch_buffer, 32_i64, 128_i64)
+                end
+      cmd = ML::Metal::CommandBuffer.new
+      enc = ML::Metal::ComputeEncoder.new(cmd)
+      begin
+        op = ML::Dory2::Metal::Ops.new(enc, weights, strict_prefill: mode == :strict, tile_scratch: scratch)
+        strict = ML::Dory2::Metal::Ops.new(enc, weights, strict_prefill: true)
+        used = op.ffn_down_residual?(name, input, actual, gate)
+        used.should eq(mode != :strict)
+        strict.project(name, input, delta)
+        strict.map("dory2_residual", actual, delta, gate) unless used
+        strict.map("dory2_residual", expected, delta, gate)
+      ensure
+        enc.end_encoding
+      end
+      cmd.commit_and_wait
+      reference = expected.storage.buffer.read(seed.size)
+      actual.storage.buffer.read(seed.size).each_with_index do |v, i|
+        if i < QPREFIX || i >= seed.size - QPREFIX
+          raise "#{name} #{mode} residual guard #{i}" unless v == QGUARD && reference[i] == QGUARD
+        elsif !v.finite? || v.unsafe_as(UInt32) != reference[i].unsafe_as(UInt32)
+          raise "#{name} #{kind}/#{mode} gated residual #{i} differs"
+        end
+      end
+      # Copy back both private inputs, including their guards. A scratch
+      # alias must leave them untouched even when dense fusion is available.
+      ML::Metal::Dispatch.execute_blit do |b|
+        b.copy_buffer(input_buffer, 0, input_upload, 0, input_upload.size.to_i32)
+        b.copy_buffer(gate_buffer, 0, gate_upload, 0, gate_upload.size.to_i32)
+      end
+      { {input_upload, data}, {gate_upload, scale} }.each do |buf, original|
+        buf.read(original.size).each_with_index do |v, i|
+          raise "#{name} #{mode} input/gate guard #{i}" unless v.unsafe_as(UInt32) == original[i].unsafe_as(UInt32)
+        end
+      end
+      qcheck_sparse_masks(scratch_buffer, data, mode == :normal)
     ensure
       buffers.each(&.release)
     end
@@ -254,6 +342,17 @@ require "spec"
           weights.inspector.tensor(unselected).type.q6_k?.should be_true
           weights.sparse_down?(unselected).should be_nil
           qsparse_case(weights, unselected, :sparse, 1, :unselected)
+          # Later selected FFNs include a per-channel residual gate.
+          {40, 47}.each do |layer|
+            name = "blk.#{layer}.ffn_down.weight"
+            weights.inspector.tensor(name).type.q6_k?.should be_true
+            weights.sparse_down?(name).should_not be_nil
+            [:sparse, :zero, :dense, :edge].each { |kind| qsparse_gated_case(weights, name, kind, :normal) }
+          end
+          gated = "blk.40.ffn_down.weight"
+          [:none, :short, :misaligned, :alias_gate, :alias_input, :shared, :strict].each do |mode|
+            qsparse_gated_case(weights, gated, :sparse, mode)
+          end
         ensure
           weights.close
         end
