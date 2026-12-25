@@ -2144,14 +2144,29 @@ the input stack and iteration zero with the target's own loop conditioning
 and per-loop caches. An independent L=1 model has different conditioning.
 The session saves the input activation and recurrent state per row in
 private Metal buffers. For a guess it applies the second loop's entry
-normalization and input mixing, skips its recurrent blocks and runs the
-output stack and vocabulary head. Each guess conditions the next one.
+normalization and input mixing and skips its recurrent blocks. Each guess
+conditions the next one.
+
+For ordinary Q4_K_M inference the provisional exit skips MLPs 0, 7 and 9
+(zero-based within the output stack). It keeps all six GDP blocks, the
+attention block and four MLPs.
+The Q6_K guess projection dispatches only the first 65,536 vocabulary
+rows. A separate argmax reads exactly that prefix. Tokens outside it can
+still be emitted by the target, including as a correction on the first
+row. This shortcut can hurt acceptance on text with many high token IDs.
+BF16 and strict sessions retain the full provisional exit.
 
 The verifier rewinds only the provisional output GDP state and convolution
 history. It resumes the actual target at iteration one on the saved rows,
 including the known pending ID. It runs every remaining loop and the output
-stack with scalar-compatible reductions. Causal writes replace provisional
-KV entries before they can be read. A guess of EOS shortens the draft.
+stack with scalar-compatible reductions and all 131,072 vocabulary rows.
+The same 2–8 row verifier serves n-gram drafts. On the quantized path
+each packed Q4_K group keeps the scalar SIMD reduction. Adjacent groups
+process different tokens at the same weight rows. One dispatch handles
+the Q4_K GDP projections, with a separate GEMV for Q6_K values. Strict
+and BF16 verification keep their original dispatches.
+Causal writes replace provisional KV entries before they can be read.
+A guess of EOS shortens the draft.
 The target still evaluates its input. Only the consecutive matching IDs
 are accepted. The target correction or bonus ID is the next pending token.
 On mismatch the [shared rollback path](../src/ml/models/dory2/metal/draft.cr)
@@ -2182,18 +2197,25 @@ for model in "$DORY2_GGUF" "$DORY2_Q4_GGUF"; do
   DORY2_GGUF="$model" DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 240 16384 \
     spec spec/dory2_first_pass{,_policy}_spec.cr --link-flags "$LINK"
 done
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 240 16384 \
+  spec spec/dory2_{quant_metal,verify_rows}_spec.cr --link-flags "$LINK"
 ~~~
 
 The [Metal tests](../spec/dory2_first_pass_spec.cr) force all seven rejection
-positions and a full hit, both draft stops, a split-attention crossing and
-deeper loop counts. They compare the FP32 bits of each authorized vocabulary
-row, the committed position and a subsequent scalar append. Forced guesses
+positions and a full hit, both draft stops, a split-attention crossing,
+immediate reverification after rejection and deeper loop counts. The
+[row tests](../spec/dory2_verify_rows_spec.cr) cover every width from
+two to eight. The [projection tests](../spec/dory2_quant_metal_spec.cr)
+compare the draft prefix to the ordinary head and check that the rest of
+the buffer is untouched. The tests compare the FP32 bits of each authorized
+vocabulary row, the committed position and a subsequent scalar append. Forced guesses
 are a test hook. The paired free-generation runner never supplies them.
 
 ### First-pass experiments on M2 Max
 
-All measurements in this section use the same local Q4_K_M checkpoint,
-L=2 and the default prompt path. The prose and new-code chat prompts are
+The original full-exit measurements below predate the reduced draft head
+and grouped verifier. They use the local Q4_K_M checkpoint, L=2 and the
+default prompt path. The prose and new-code chat prompts are
 given in [the n-gram experiments](#free-running-generation-on-m2-max).
 For a diagnostic, restore the target frontier before each ordinary append
 and compare a single guess to its greedy successor. Across the first 64
@@ -2271,6 +2293,121 @@ projections alongside any cheaper draft head.
 Recheck these results after changing the exit, verifier, controller,
 prompt, checkpoint or device. Parity is relative to ordinary greedy on
 the same checkpoint.
+
+### Small-window verification and reduced draft head on M2 Max
+
+Use the same checkpoint, L=2, default prefill and frequency filter as
+above. Speed comparisons use the fastest eligible repetition in each
+series independently. Each series rotates or alternates order after one
+warmup and has three measured repetitions.
+
+For a target-only diagnostic, take the first 256 IDs of the Crystal code
+fixture and generate 96 successive greedy inputs. Use a non-strict
+`CheckpointSession` with context 4096. Restore the prefix outside each
+timed interval. Compare `append_predictions` to scalar `append` for every
+vocabulary bit and greedy ID at all 96 positions before timing. Check
+every ID, final logits and position again on timed replays.
+
+| Operation | Before (`a63b7701`) t/s | MHz | Grouped verifier t/s | MHz |
+|:---|---:|---:|---:|---:|
+| Scalar append | 66.64 | 1397.9 | 67.07 | 1395.6 |
+| Verify 2 rows | 89.05 | 1397.3 | 92.53 | 1388.0 |
+| Verify 4 rows | 105.21 | 1390.7 | 105.40 | 1374.5 |
+| Verify 8 rows | 110.24 | 1387.9 | 111.28 | 1394.2 |
+
+The largest observed difference was +3.9% on pairs. The four- and
+eight-row changes were below 1%. These known-input rates exclude drafting,
+checkpointing and rejection. They cannot establish free-generation speed.
+The separate Q6_K grid experiment produced no qualifying paired run, so
+the Q6_K verifier retains its original grid.
+
+To screen draft heads, save the frontier before each of the first 64
+ordinary steps of the prose and new-code prompts. Run the actual first
+iteration and second entry transform once. For each candidate, restore
+output GDP history, evaluate the selected blocks and take the argmax
+over a vocabulary prefix. Restore the original frontier and advance
+only with the target. This estimates single-guess matches on correct
+histories. It does not predict the acceptance of a long chain.
+
+| Output blocks | Vocabulary | Projection weights per guess | Prose matches | New-code matches |
+|:---|---:|---:|---:|---:|
+| Full exit | 131,072 | 894,541,824 B | 39/64 | 40/64 |
+| Skip MLPs 0, 7, 9, 11, 13 | 32,768 | 420,323,328 B | 28/64 | 32/64 |
+| Skip MLPs 0, 7, 9 | 65,536 | 589,602,816 B | 36/64 | 44/64 |
+
+The byte counts sum the selected output-block matrix weights and the
+active rows of the final Q6_K projection. They exclude the common first
+iteration, caches and activations. They are not measured DRAM traffic.
+The nine-block variant cut this sum by 53%, but on 64 freely generated
+prose steps at a fixed two-row window it accepted only 18 guesses in
+45 attempts. It reached 45.15 t/s at 1384.2 MHz. The full exit accepted 23 of 41
+and reached 48.28 t/s at 1385.3 MHz on the same verifier. This motivated
+keeping the last two MLPs and doubling the candidate vocabulary.
+
+Compare the full and selected exits on the same grouped verifier. Hold
+the window at two rows for 64 free decode steps with no cost cutoff.
+Each attempt calls `verify_first_pass` with one extra row and no forced
+guess. Check every generated ID, position and final logit bits against
+ordinary greedy. These rates include verification and rollback, so they
+reflect changes in acceptance as well as the cost of the exit.
+
+| Prompt | Full t/s | MHz | Accepted / attempts | Eleven blocks t/s | MHz | Accepted / attempts |
+|:---|---:|---:|---:|---:|---:|---:|
+| Prose | 48.21 | 1398.0 | 23/41 | 49.80 | 1398.0 | 23/40 |
+| New code | 49.60 | 1398.0 | 24/40 | 57.38 | 1398.0 | 28/36 |
+
+With the selected eleven-block exit, run the paired free-generation
+command above on the same three prompts with `--tokens 161`. The Russian
+story was held out of head selection. In all twelve pairs including
+warmup, every emitted ID, the final position and all final FP32 logit bits
+matched ordinary greedy on the same Q4_K_M model.
+
+| Prompt | Greedy t/s | MHz | Adaptive first-pass t/s | MHz | Accepted / proposed | Rollbacks |
+|:---|---:|---:|---:|---:|---:|---:|
+| Prose | 65.20 | 1398.0 | 64.64 | 1397.9 | 2/4 | 1 |
+| New code | 65.63 | 1398.0 | 65.35 | 1398.0 | 2/3 | 1 |
+| Russian story | 65.27 | 1398.0 | 64.45 | 1398.0 | 1/3 | 2 |
+
+Winning intervals were 100% GPU busy to the reported precision. All
+three winning adaptive runs stopped drafting after three nonempty blocks.
+The cutoff kept the throughput close to ordinary greedy. None reached
+80 t/s. The first-pass mode remains opt-in.
+
+Repeat the 96-step perfect-guess replay above on prose with the grouped
+verifier and eleven-block exit. The real proposal runs before each forced
+guess. All blocks accepted the entire draft and matched the next target
+ID, with matching final position and logit bits.
+
+| Rows | Operation | t/s | MHz |
+|---:|:---|---:|---:|
+| 1 | Ordinary append | 63.99 | 1397.7 |
+| 2 | Perfect guesses | 65.97 | 1398.0 |
+| 4 | Perfect guesses | 67.63 | 1395.5 |
+| 8 | Perfect guesses | 67.67 | 1391.0 |
+
+The fastest perfect-guess replay took 14.78 ms per committed ID. Even
+with all guesses correct, this implementation would need to save another
+2.28 ms per ID to meet the 12.50 ms budget at 80 t/s.
+
+In a separate matched replay, fix the width at eight and rotate three
+exits over the same 96 steps. The full exit calls all 14 output blocks
+and the full projection. The reduced exit calls the production proposal.
+The last control runs only `first_pass` in the proposal command and
+returns a dummy ID that the forced guess replaces. All three keep the
+same sequential prefix, activation saves, checkpoint and grouped target.
+
+| Provisional exit with perfect guesses | t/s | MHz | ms per committed ID |
+|:---|---:|---:|---:|
+| Full | 62.85 | 1392.0 | 15.91 |
+| Eleven blocks | 66.18 | 1391.4 | 15.11 |
+| Removed | 79.28 | 1391.2 | 12.61 |
+
+The reduced exit saved 0.80 ms per committed ID in this comparison.
+Removing it entirely saved a further 2.50 ms. Even this last control
+left no measured margin for a real proposal at 80 t/s. The sequential
+first pass and remaining target work need to get cheaper too. Recheck
+after changing the kernels, exit, controller, prompts, checkpoint or
+device. Exact agreement here is with greedy Q4_K_M on the tested inputs.
 
 ## Initial measurements on M2 Max (`0c14198f`)
 

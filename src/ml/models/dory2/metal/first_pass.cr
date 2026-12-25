@@ -7,6 +7,12 @@ module ML::Dory2::Metal
   class FirstPassSession < DraftSession
     EOS    = {2, 11}
     private RESUME = 14 + 24
+    # Relative output-stack indices. Skip the MLPs at 0, 7 and 9 only
+    # while proposing. Verification still uses all 14 blocks.
+    private DRAFT_LAYERS = {1, 2, 3, 4, 5, 6, 8, 10, 11, 12, 13}
+    private alias DraftArgmax = ML::GGUF::Qwen4::Metal::StrictArgmax
+    private alias DraftScores = ML::GGUF::Qwen4::Metal::ExpertProjection::View
+    @draft_argmax : DraftArgmax?
     @saved_h : View?
     @saved_state : View?
     @exit_start : Int32
@@ -17,6 +23,12 @@ module ML::Dory2::Metal
       super(weights, loops, context, strict_prefill: strict_prefill)
       @exit_start = @layout.layers.size - 14
       @exit_slot = @layout.layers.count { |layer| !layer.section.output? && layer.kind.gdp? }
+    end
+
+    def close : Nil
+      @draft_argmax.try &.close
+      @draft_argmax = nil
+      super
     end
 
     private def first_pass(op : Ops, token : Int32, row : Int32, h : View, state : View) : Nil
@@ -31,13 +43,26 @@ module ML::Dory2::Metal
     # Read the next loop's normalized, mixed input through the output stack.
     # The provisional exit owns no retained projections and cannot commit.
     private def propose(token : Int32, row : Int32, h : View, state : View) : Int32
+      if !@strict_prefill && @weights.inspector.quantized?
+        head = @draft_argmax ||= DraftArgmax.new(Ops::DRAFT_VOCAB)
+      end
       command do |op|
         first_pass(op, token, row, h, state)
         @recording = false
         enter_loop(op, 1, 1)
-        forward_layers(op, @position + row, 1, :last, false, @exit_start, @layout.layers.size)
+        if head
+          DRAFT_LAYERS.each do |index|
+            layer_step(op, @layout.layers[@exit_start + index], @position + row, 1, false, 1)
+          end
+          norm = rows(:norm, 1)[0]
+          op.norm(rows(:hidden, 1)[0], "output_norm.weight", norm)
+          logits = op.draft_logits(norm, @scratch[:logits])
+          head.encode(op.encoder, DraftScores.new(logits.buffer, logits.offset, logits.size))
+        else
+          forward_layers(op, @position + row, 1, :last, false, @exit_start, @layout.layers.size)
+        end
       end
-      @argmax.not_nil!.read
+      (head || @argmax.not_nil!).read
     end
 
     # Only tests supply forced guesses. Still run the real draft exit so that

@@ -179,6 +179,77 @@ require "spec"
       end
     end
 
+    it "projects only the draft vocabulary prefix and preserves full target heads" do
+      pending!("Set DORY2_GPU_TESTS=1 and DORY2_Q4_GGUF") unless ENV["DORY2_GPU_TESTS"]? == "1" && ENV["DORY2_Q4_GGUF"]?
+      lease = ML::Metal::ProcessLease.acquire
+      begin
+        weights = ML::Dory2::Metal::Weights.new(ENV["DORY2_Q4_GGUF"])
+        begin
+          weights.inspector.tensor("output.weight").type.q6_k?.should be_true
+          buffers = [] of ML::MetalBuffer
+          begin
+            x = Array(Float32).new(3072 + 2 * QPREFIX, QGUARD)
+            3072.times { |i| x[QPREFIX + i] = ((i * 73 + i // 19) % 1021 - 510).to_f32 / 511 }
+            buffers << ML::MetalBuffer.from_array(x)
+            input = qrows(buffers.first, 1, 3072, 3072).storage
+            vocab = 131072
+            actual, expected, target, strict = {0, 1, 2, 3}.map do |_|
+              buffers << ML::MetalBuffer.from_array(Array(Float32).new(vocab + 2 * QPREFIX, QGUARD))
+              qrows(buffers.last, 1, vocab, vocab).storage
+            end
+            cmd = ML::Metal::CommandBuffer.new
+            enc = ML::Metal::ComputeEncoder.new(cmd)
+            begin
+              op = ML::Dory2::Metal::Ops.new(enc, weights)
+              target_op = ML::Dory2::Metal::Ops.new(enc, weights, decode_rows: true)
+              strict_op = ML::Dory2::Metal::Ops.new(enc, weights, strict_prefill: true)
+              expect_raises(ArgumentError) { target_op.draft_logits(input, actual) }
+              expect_raises(ArgumentError) { strict_op.draft_logits(input, actual) }
+              expect_raises(ArgumentError) { op.draft_logits(input, actual.slice(0, ML::Dory2::Metal::Ops::DRAFT_VOCAB)) }
+              prefix = op.draft_logits(input, actual)
+              prefix.buffer.same?(actual.buffer).should be_true
+              prefix.offset.should eq(actual.offset)
+              prefix.size.should eq(ML::Dory2::Metal::Ops::DRAFT_VOCAB * 4)
+              op.project("output.weight", input, expected)
+              target_op.project("output.weight", input, target)
+              strict_op.project("output.weight", input, strict)
+            ensure
+              enc.end_encoding
+            end
+            cmd.commit_and_wait
+            size = vocab + 2 * QPREFIX
+            draft = buffers[1].read(size)
+            reference = buffers[2].read(size)
+            target_values = buffers[3].read(size)
+            strict_values = buffers[4].read(size)
+            {draft, reference, target_values, strict_values}.each do |values|
+              (values.first(QPREFIX) + values.last(QPREFIX)).all? { |v| v == QGUARD }.should be_true
+            end
+            vocab.times do |i|
+              j = QPREFIX + i
+              ref = reference[j]
+              unless ref.finite? && ref != QGUARD &&
+                     target_values[j].unsafe_as(UInt32) == ref.unsafe_as(UInt32) &&
+                     strict_values[j].unsafe_as(UInt32) == ref.unsafe_as(UInt32)
+                raise "Full Q6_K output mismatch at #{i}"
+              end
+              if i < ML::Dory2::Metal::Ops::DRAFT_VOCAB
+                raise "Draft Q6_K output mismatch at #{i}" unless draft[j].unsafe_as(UInt32) == ref.unsafe_as(UInt32)
+              else
+                raise "Draft wrote past its prefix at #{i}" unless draft[j] == QGUARD
+              end
+            end
+          ensure
+            buffers.each(&.release)
+          end
+        ensure
+          weights.close
+        end
+      ensure
+        lease.close
+      end
+    end
+
     it "matches separate FFN up and ReLU squared through the last partial tile" do
       pending!("Set DORY2_GPU_TESTS=1 and DORY2_Q4_GGUF") unless ENV["DORY2_GPU_TESTS"]? == "1" && ENV["DORY2_Q4_GGUF"]?
       lease = ML::Metal::ProcessLease.acquire

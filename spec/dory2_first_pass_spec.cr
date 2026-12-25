@@ -21,28 +21,28 @@ require "spec"
     best.should eq(next_id)
   end
 
-  # Find eight consecutive non-EOS target IDs so every rejection position
-  # and the full eight-row accept can be exercised without special tokens.
-  private def first_pass_fixture(serial : FirstPassReference, prefix : Array(Int32), chunk : Int32) : {Array(Int32), Array(Int32)}
+  # Find enough consecutive non-EOS target IDs for the requested windows.
+  private def first_pass_fixture(serial : FirstPassReference, prefix : Array(Int32), chunk : Int32,
+                                 count : Int32 = 8) : {Array(Int32), Array(Int32)}
     16.times do |seed|
       prompt = prefix + [100 + seed]
       serial.reset
       next_id = serial.append(prompt, chunk)
       tokens = [] of Int32
-      8.times do
+      count.times do
         break if next_id.in?({2, 11})
         tokens << next_id
         next_id = serial.append([next_id])
       end
-      return {prompt, tokens} if tokens.size == 8
+      return {prompt, tokens} if tokens.size == count
     end
-    raise "Could not find an eight-token greedy Dory2 fixture without EOS"
+    raise "Could not find a #{count}-token greedy Dory2 fixture without EOS"
   end
 
   # Audit all authorized rows, including the correction or bonus logit row.
   # A rejected suffix must not remain visible through the prediction API.
-  private def check_first_pass_window(serial : FirstPassReference, verifier : FirstPassSession,
-                                      pending : Int32, forced : Array(Int32), matches : Int32) : Nil
+  private def check_first_pass_rows(serial : FirstPassReference, verifier : FirstPassSession,
+                                    pending : Int32, forced : Array(Int32), matches : Int32) : Int32
     proposed, accepted, predicted = verifier.verify_first_pass(pending, forced.size, forced)
     expected = forced.last.in?(2, 11) ? forced[0...-1] : forced
     proposed.should eq(expected)
@@ -57,6 +57,12 @@ require "spec"
     predicted.should eq(next_id)
     verifier.position.should eq(serial.position)
     expect_first_pass_logits(verifier.logits, serial.logits, next_id)
+    next_id
+  end
+
+  private def check_first_pass_window(serial : FirstPassReference, verifier : FirstPassSession,
+                                      pending : Int32, forced : Array(Int32), matches : Int32) : Nil
+    next_id = check_first_pass_rows(serial, verifier, pending, forced, matches)
     following = serial.append([next_id])
     verifier.append([next_id]).should eq(following)
     expect_first_pass_logits(verifier.logits, serial.logits, following)
@@ -165,7 +171,7 @@ require "spec"
       end
     end
 
-    it "preserves the accepted prefix across the attention split at position 128" do
+    it "preserves and reuses the accepted prefix across the attention split at position 128" do
       pending!("Set DORY2_GPU_TESTS=1 and DORY2_GGUF") unless ENV["DORY2_GPU_TESTS"]? == "1"
       lease = ML::Metal::ProcessLease.acquire
       begin
@@ -176,7 +182,7 @@ require "spec"
             verifier = FirstPassSession.new(weights, 2, 144)
             begin
               prefix = Array(Int32).new(124) { |i| (i * 137 + 1) % 131072 }
-              prompt, greedy = first_pass_fixture(serial, prefix, 32)
+              prompt, greedy = first_pass_fixture(serial, prefix, 32, count: 16)
               serial.reset
               pending = serial.append(prompt, 32)
               verifier.append(prompt, 32).should eq(pending)
@@ -184,6 +190,23 @@ require "spec"
               draft = greedy[1, 7]
               draft[4] = draft[4] == 42 ? 43 : 42
               check_first_pass_window(serial, verifier, pending, draft, 4)
+
+              # A rejected window leaves speculative KV beyond the frontier.
+              # Verify again immediately with different tokens at every stale
+              # position, before any ordinary append can overwrite them.
+              [0, 4].each do |reject|
+                serial.reset
+                verifier.reset
+                pending = serial.append(prompt, 32)
+                verifier.append(prompt, 32).should eq(pending)
+                pending.should eq(greedy[0])
+                stale = Array(Int32).new(7) do |i|
+                  i < reject ? greedy[i + 1] : (greedy[i + 1] == 42 ? 43 : 42)
+                end
+                pending = check_first_pass_rows(serial, verifier, pending, stale, reject)
+                pending.should eq(greedy[reject + 1])
+                check_first_pass_window(serial, verifier, pending, greedy[reject + 2, 7], 7)
+              end
             ensure
               verifier.close
             end

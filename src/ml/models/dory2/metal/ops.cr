@@ -145,6 +145,15 @@ module ML::Dory2::Metal
       project_rows(name, input, output, 1, (output.size // 4).to_i32)
     end
 
+    # Only provisional guesses may use a vocabulary prefix. Validate the
+    # full backing views as usual, then launch fewer complete Q6_K groups.
+    DRAFT_VOCAB = 65536
+
+    def draft_logits(input : View, output : View) : View
+      project_rows("output.weight", input, output, 1, 131072, draft: true)
+      output.slice(0, DRAFT_VOCAB)
+    end
+
     def project(name : String, input : Rows, output : Rows) : Nil
       unless input.count == output.count && input.stride == input.width
         raise ArgumentError.new("Expected contiguous Dory2 projection inputs")
@@ -216,7 +225,8 @@ module ML::Dory2::Metal
       scratch
     end
 
-    private def project_rows(name : String, input : View, output : View, count : Int32, stride : Int32, *, relu2 : Bool = false) : Nil
+    private def project_rows(name : String, input : View, output : View, count : Int32, stride : Int32, *,
+                             relu2 : Bool = false, draft : Bool = false) : Nil
       tensor = @weights.inspector.tensor(name)
       quant = tensor.type.q4_k? || tensor.type.q6_k?
       unless (tensor.type.bf16? || quant) && tensor.dims.size == 2 &&
@@ -229,6 +239,13 @@ module ML::Dory2::Metal
       unless width % (quant ? 256 : 128) == 0 && rows % 4 == 0 && weight.offset % 16 == 0 &&
              input.offset % 16 == 0 && output.offset % 4 == 0 && weight.size == tensor.data_bytes
         raise ArgumentError.new("Unaligned Dory2 projection #{name}")
+      end
+      if draft
+        unless !@strict_prefill && !@decode_rows && name == "output.weight" && tensor.type.q6_k? &&
+               count == 1 && width == 3072 && rows == 131072
+          raise ArgumentError.new("Invalid Dory2 draft projection")
+        end
+        rows = DRAFT_VOCAB
       end
       # A verifier must predict the same IDs as consecutive decode steps.
       # Keep each row's GEMV reduction even when several rows share a launch.
@@ -276,7 +293,11 @@ module ML::Dory2::Metal
           @encoder.set_value(width.to_u32, 3)
           @encoder.set_value(stride.to_u32, 4)
           @encoder.set_value(count.to_u32, 5)
-          @encoder.dispatch_threadgroups({rows // (q4 ? 4 : 2), count, 1}, {64, 1, 1})
+          if q4 && !@strict_prefill
+            @encoder.dispatch_threadgroups({count, rows // 4, 1}, {64, 1, 1})
+          else
+            @encoder.dispatch_threadgroups({rows // (q4 ? 4 : 2), count, 1}, {64, 1, 1})
+          end
           return
         end
       elsif mm
@@ -307,7 +328,8 @@ module ML::Dory2::Metal
     # handles it in place, while decode uses the dedicated Q6_K GEMV.
     def gdp_projections(prefix : String, input : Rows, mixed : Rows, z : Rows, alpha : Rows, beta : Rows) : Nil
       quant = @weights.inspector.quantized?
-      if @strict_prefill || @decode_rows || (input.count == 1 && !quant)
+      small_decode = @decode_rows && quant && input.count.in?(2..8)
+      if @strict_prefill || (@decode_rows && !small_decode) || (input.count == 1 && !quant)
         project(prefix + "attn_v.weight", input, mixed.slice(0, 9216))
         project(prefix + "attn_k.weight", input, mixed.slice(9216, 1536))
         project(prefix + "attn_q.weight", input, mixed.slice(10752, 512))
@@ -333,7 +355,7 @@ module ML::Dory2::Metal
         group_tiles = tile_workspace(n, GDP_Q4_GROUPS * (3072 // 64),
           input.storage, mixed.storage, z.storage, alpha.storage, beta.storage)
       end
-      if n == 1
+      if n == 1 || small_decode
         project(prefix + "attn_v.weight", input, mixed.slice(0, 9216)) if v_q6
         set_simd_pipeline("dory2_gdp_q4_k_decode", GDP_MV, 64)
       elsif group_tiles
@@ -369,10 +391,10 @@ module ML::Dory2::Metal
       {mixed, z, alpha, beta}.each_with_index do |matrix, i|
         matrix.storage.bind(@encoder, 7 + i, ML::Metal::BufferAccess::Write)
       end
-      if n == 1
+      if n == 1 || small_decode
         @encoder.set_value(v_q6 ? 0_u32 : 1_u32, 11)
         channels = 14336 + 96 + 288 - (v_q6 ? 9216 : 0)
-        @encoder.dispatch_threadgroups({channels // 4, 1, 1}, {64, 1, 1})
+        @encoder.dispatch_threadgroups({n, channels // 4, 1}, {64, 1, 1})
       else
         @encoder.set_value(n.to_u32, 11)
         groups = 14336 // c + (96 + c - 1) // c + (288 + c - 1) // c
