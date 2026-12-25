@@ -311,3 +311,36 @@ kernel void dory2_gdp_post_384(
         output[pos] = values[i] * inv * norm[pos];
     }
 }
+
+// A queued head has 384 channels. Share the gated values across SIMD
+// groups, then repeat the same ordered 12-term fold and shuffle tree in
+// each group. The barrier precedes every read of another group's values.
+kernel void dory2_gdp_post_384_parallel(
+    device const float *core [[buffer(0)]],
+    device const float *z [[buffer(1)]],
+    device const float *norm [[buffer(2)]],
+    device float *output [[buffer(3)]],
+    constant uint &group_width [[buffer(4)]],
+    constant float &eps [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint group [[threadgroup_position_in_grid]])
+{
+    threadgroup float values[384];
+    const uint pos = group * 384u + tid;
+    const float x = core[pos] * dory2_silu(z[pos]);
+    values[tid] = x;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float sum = 0.0f;
+    #pragma unroll
+    for (uint i = 0; i < 12; ++i) {
+        float v = values[lane + i * 32u];
+        sum += v * v;
+    }
+    for (ushort stride = 16; stride > 0; stride >>= 1) {
+        sum += simd_shuffle_xor(sum, stride);
+    }
+    const float inv = rsqrt(simd_broadcast(sum, 0) / float(group_width) + eps);
+    output[pos] = x * inv * norm[pos];
+}

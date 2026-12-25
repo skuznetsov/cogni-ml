@@ -156,7 +156,13 @@ require "../view"
           raise "Fused Dory2 GDP requires 32-lane SIMD groups"
         end
         fast_post = @fused && c.value_dim // c.key_heads == 384
-        post_pipeline = pipeline(fast_post ? "dory2_gdp_post_384" : "dory2_gdp_post")
+        if previous_pipeline
+          parallel = pipeline("dory2_gdp_post_384_parallel")
+          if parallel.thread_execution_width == 32 && parallel.max_total_threads_per_threadgroup >= 384
+            parallel_post = parallel
+          end
+        end
+        post_pipeline = parallel_post || pipeline(fast_post ? "dory2_gdp_post_384" : "dory2_gdp_post")
         if fast_post && (post_pipeline.thread_execution_width != 32 || post_pipeline.max_total_threads_per_threadgroup < 32)
           raise "Fused Dory2 GDP post requires a 32-lane SIMD group"
         end
@@ -239,7 +245,7 @@ require "../view"
         output.bind(encoder, 3, ::ML::Metal::BufferAccess::Write)
         encoder.set_value((c.value_dim // c.key_heads).to_u32, 4)
         encoder.set_value(c.norm_eps, 5)
-        encoder.dispatch_threadgroups({c.key_heads, 1, 1}, {32, 1, 1})
+        encoder.dispatch_threadgroups({c.key_heads, 1, 1}, {parallel_post ? 384 : 32, 1, 1})
         encoder.memory_barrier
         @initialized = true
       end

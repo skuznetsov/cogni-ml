@@ -2867,6 +2867,38 @@ Both winners reported 100% GPU busy time. A separate two-bank replay
 matched all 161 IDs and 21,102,592 finite logit values bitwise. This case
 tests the GDP and RMSNorm changes together on one continuation.
 
+### Parallel GDP normalization in queued generation on M2 Max
+
+The [Qwen4 GDN kernel](../src/ml/metal/kernels/qwen4/recurrent.metal)
+shares queries, keys and decay across four rows in one SIMD group.
+In the [24-step code replay](#four-key-lookahead-for-short-q4_k_m_attention-on-m2-max)
+the fixed GDP update at `8ea3edd8` accounted for 2.13% of sampled GPU
+ticks. Using two or four rows per SIMD group in temporary builds took
+7.81 or 7.42 million ticks for 816 updates, against 7.80 million for
+the existing one-row implementation. The four-row experiment saved
+about 0.1% of total sampled ticks. The three ordered updates stay as
+they were.
+
+The larger opportunity was the gate and normalization after the update.
+The [queued post kernel](../src/ml/metal/kernels/dory2/gdp.metal) assigns
+one thread to each of 384 channels, so twelve SIMD groups can compute
+the gated values concurrently. After a threadgroup barrier, each SIMD
+group repeats the same ordered twelve-term FP32 sum per lane and the
+same shuffle tree as the original kernel. This preserves the original
+reduction order without a second barrier. The [dispatcher](../src/ml/models/dory2/metal/gdp.cr)
+uses this path only for the fixed previous-bank layout on a pipeline
+with 32-lane SIMD groups and capacity for 384 threads.
+
+A separate profile recorded all 816 post dispatches on the new pipeline.
+Their summed time fell from 10.87 to 3.64 million GPU ticks. Both profiles
+issued 18,120 dispatches. In a free-running 96-step code screen with
+one warmup and two repetitions, the best rates were 72.79 t/s at
+1398 MHz for `8ea3edd8` and 74.45 t/s at 1398 MHz for the post change
+alone. Both winners reported 100% GPU busy time. The five-step
+[bank differential](../spec/dory2_gdp_spec.cr) also runs with a nondefault
+epsilon. Hardcoding the default in a temporary parallel kernel failed
+at output channel zero.
+
 ## Initial measurements on M2 Max (`0c14198f`)
 
 These results cover the BF16 checkpoint above on Apple M2 Max with 64 GiB

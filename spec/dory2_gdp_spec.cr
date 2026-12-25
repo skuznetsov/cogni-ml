@@ -374,8 +374,11 @@ end
       lease = ML::Metal::ProcessLease.acquire
       begin
         pending!("Metal device unavailable") unless ML::Metal::Device.init!
+        # Exercise every channel of the queued post kernel against the
+        # one-SIMD implementation, including an observable non-default epsilon.
         # Equal state dimensions alone cannot select the fixed head mapping.
-        [GDPConfig.new, GDPConfig.new(64, 4, 32, 96), GDPConfig.new(33, 2, 3, 6)].each do |c|
+        [GDPConfig.new, GDPConfig.new(norm_eps: 0.03125_f32),
+         GDPConfig.new(64, 4, 32, 96), GDPConfig.new(33, 2, 3, 6)].each do |c|
           f = GDPFixture.new(c)
           history, state = gdp_seed(c)
           reference = gdp_gpu_variant(c, f, history, state, 5, true, false)
