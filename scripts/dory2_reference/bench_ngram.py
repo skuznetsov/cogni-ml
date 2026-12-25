@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare free-running Dory2 greedy and draft decode at active GPU clocks >= 1370 MHz."""
+"""Compare free-running Dory2 greedy and alternate decoders at active GPU clocks >= 1370 MHz."""
 
 import argparse
 import math
@@ -55,7 +55,7 @@ def samples_from_output(output, args, prompt_size):
             raise ValueError(f"Invalid decode counts or clock boundaries: {line}")
         counts = tuple(int(fields[key]) for key in ("blocks", "proposed", "accepted", "rollbacks"))
         blocks, proposed, accepted, rollbacks = counts
-        if (min(counts) < 0 or (mode == "serial" and any(counts)) or
+        if (min(counts) < 0 or (mode in ("serial", "queued") and any(counts)) or
                 not rollbacks <= blocks <= proposed <= (args.max_rows - 1) * blocks or
                 accepted + blocks > count or accepted + rollbacks > proposed or
                 (accepted == proposed) != (rollbacks == 0)):
@@ -115,7 +115,8 @@ def main():
     ids.add_argument("--ids", type=parse_ids, help="Comma-separated prompt IDs")
     ids.add_argument("--ids-file", type=Path, help="File containing comma-separated prompt IDs")
     parser.add_argument("--loops", type=int, default=2)
-    parser.add_argument("--drafter", choices=("ngram", "first-pass"), default="ngram")
+    parser.add_argument("--drafter", choices=("ngram", "first-pass", "queued"), default="ngram",
+                        help="Decoder to compare against serial greedy")
     parser.add_argument("--fixed-window", action="store_true",
                         help="Disable adaptive window sizing for the first-pass drafter")
     parser.add_argument("--tokens", type=int, default=256, help="Maximum generated tokens including EOS")

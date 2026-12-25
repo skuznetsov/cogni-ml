@@ -25,6 +25,11 @@ kernel void dory2_gdp_zero(
     if (i < count) dst[i] = 0.0f;
 }
 
+// Scalar recurrence uses one auxiliary binding. Mode 1 records a trace.
+// Mode 2 reads the previous bank and writes a complete successor bank.
+constant uint DORY2_TRACE = 1u;
+constant uint DORY2_PREVIOUS = 2u;
+
 // History is [channel, time], with oldest-first time contiguous as in ggml.
 kernel void dory2_gdp_conv(
     device float *history [[buffer(0)]],
@@ -33,15 +38,16 @@ kernel void dory2_gdp_conv(
     device float *conv [[buffer(3)]],
     constant uint &channels [[buffer(4)]],
     constant uint &width [[buffer(5)]],
-    device float *trace [[buffer(6)]],
-    constant uint &trace_enabled [[buffer(7)]],
+    device float *aux [[buffer(6)]],
+    constant uint &mode [[buffer(7)]],
     constant uint &normalize_from [[buffer(8)]],
     uint ch [[thread_position_in_grid]], uint lane [[thread_index_in_threadgroup]])
 {
     if (ch >= channels) return;
+    device const float *prior = mode == DORY2_PREVIOUS ? aux : history;
     float sum = 0.0f;
     for (uint t = 0; t + 1 < width; ++t) {
-        float x = history[ch * (width - 1) + t];
+        float x = prior[ch * (width - 1) + t];
         sum += x * weights[ch * width + t];
         if (t > 0) history[ch * (width - 1) + t - 1] = x;
     }
@@ -62,9 +68,9 @@ kernel void dory2_gdp_conv(
     } else {
         conv[ch] = activated;
     }
-    if (trace_enabled) {
-        trace[ch] = sum;
-        trace[channels + ch] = activated;
+    if (mode == DORY2_TRACE) {
+        aux[ch] = sum;
+        aux[channels + ch] = activated;
     }
 }
 
@@ -153,13 +159,13 @@ kernel void dory2_gdp_delta_simd(
     device const float *dt_bias [[buffer(4)]],
     device const float *ssm_a [[buffer(5)]],
     device float *core [[buffer(6)]],
-    device float *trace [[buffer(7)]],
+    device float *aux [[buffer(7)]],
     constant uint &key_size [[buffer(8)]],
     constant uint &key_heads [[buffer(9)]],
     constant uint &value_size [[buffer(10)]],
     constant uint &value_heads [[buffer(11)]],
     constant uint &steps [[buffer(12)]],
-    constant uint &trace_enabled [[buffer(13)]],
+    constant uint &mode [[buffer(13)]],
     uint lane [[thread_index_in_simdgroup]],
     uint row [[threadgroup_position_in_grid]])
 {
@@ -177,8 +183,9 @@ kernel void dory2_gdp_delta_simd(
     float q0 = has0 ? conv[q + i0] : 0.0f;
     float q1 = has1 ? conv[q + i1] : 0.0f;
     float decay = exp(dory2_softplus(alpha[head] + dt_bias[head]) * ssm_a[head]);
-    float s0 = has0 ? state[base + i0] * decay : 0.0f;
-    float s1 = has1 ? state[base + i1] * decay : 0.0f;
+    device const float *prior = mode == DORY2_PREVIOUS ? aux : state;
+    float s0 = has0 ? prior[base + i0] * decay : 0.0f;
+    float s1 = has1 ? prior[base + i1] * decay : 0.0f;
     float scale = rsqrt(float(key_size));
 
     #pragma unroll
@@ -191,15 +198,15 @@ kernel void dory2_gdp_delta_simd(
         float delta = (conv[step * vd + row] - dot) * b;
         s0 += k0 * delta;
         s1 += k1 * delta;
-        if (trace_enabled) {
+        if (mode == DORY2_TRACE) {
             uint trace_base = step * vd * key_size + base;
-            if (has0) trace[trace_base + i0] = s0;
-            if (has1) trace[trace_base + i1] = s1;
+            if (has0) aux[trace_base + i0] = s0;
+            if (has1) aux[trace_base + i1] = s1;
         }
-        if (trace_enabled || step == 2) {
+        if (mode == DORY2_TRACE || step == 2) {
             float out = simd_sum(s0 * q0 + s1 * q1) * scale;
             if (lane == 0) {
-                if (trace_enabled) trace[steps * vd * key_size + step * vd + row] = out;
+                if (mode == DORY2_TRACE) aux[steps * vd * key_size + step * vd + row] = out;
                 if (step == 2) core[row] = out;
             }
         }

@@ -1,6 +1,4 @@
 require "./ops"
-require "../../qwen4/metal/expert_projection"
-require "../../qwen4/metal/strict_argmax"
 
 module ML::Dory2::Metal
   # One request per session. Shared weights must outlive the session.
@@ -29,6 +27,7 @@ module ML::Dory2::Metal
     @buffers = [] of ML::MetalBuffer
     @kv = [] of View
     @gdp = [] of GDPBlock
+    @prior_gdp : Array(GDPBlock)? = nil
     @mods = {} of Int32 => Modulation
     @entries = [] of Entry
     @scratch = {} of Symbol => View
@@ -228,7 +227,8 @@ module ML::Dory2::Metal
       a, norm = @weights[prefix + "ssm_a"], @weights[prefix + "ssm_norm.weight"]
       if n == 1
         block.encode_core(op.encoder, mixed.storage, z.storage, alpha.storage, beta.storage,
-          conv, bias, a, norm, y.storage, @scratch[:workspace])
+          conv, bias, a, norm, y.storage, @scratch[:workspace],
+          source: @prior_gdp.try { |bank| bank[layer.state_slot.not_nil!] })
       else
         block.encode_prefill(op.encoder, mixed.storage, z.storage, alpha.storage, beta.storage,
           conv, bias, a, norm, y.storage, @scratch[:workspace], n)

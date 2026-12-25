@@ -57,6 +57,14 @@
         encoder.dispatch_threadgroups({1, 1, 1}, {TILE_WIDTH, 1, 1})
       end
 
+      # A later dispatch on the same ordered queue can consume the result
+      # directly. The receiving kernel must check the ID against vocabulary
+      # bounds and the caller must still validate each accepted ID with read.
+      def bind_id(encoder : ML::Metal::ComputeEncoder, index : Int32) : Nil
+        raise IO::Error.new("Qwen4 strict argmax is closed") if @buffers.empty?
+        encoder.set_buffer(@result_id, index)
+      end
+
       def read : Int32
         raise IO::Error.new("Qwen4 strict argmax is closed") if @buffers.empty?
         unless @result_valid.contents.as(UInt32*)[0] == 1_u32

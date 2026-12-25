@@ -80,6 +80,10 @@ the stop ID in diagnostics and excluding it from displayed text. A token
 limit may cut a UTF-8 sequence short, so the CLI replaces incomplete bytes on
 display. Full IDs remain available. Sampling and tool calls are unsupported.
 
+For Q4_K_M, `--queued` enables [queued greedy](#queued-greedy-on-metal).
+The GPU consumes the selected ID directly for the next step while the
+host checks the previous result. This uses an additional state bank.
+
 Use `--ngram` for [adaptive greedy drafting](#adaptive-n-gram-drafting)
 on repetitive completions. It uses the same model, prompt settings and loop
 count as ordinary greedy generation. The CLI reports verification blocks,
@@ -94,8 +98,8 @@ Weights are read-only, page-aligned windows of a single mmap, each at most
 1 GiB. Sessions may share weights on one thread. Close sessions before weights.
 One session owns its KV, GDP history and state, scratch and precomputed
 modulation vectors for each (iteration, L). Reset zeros history and GDP and
-hides stale KV rows until they are overwritten. Each chunk synchronizes before
-the next command. Trace copies are opt-in, valid only for the last traced
+hides stale KV rows until they are overwritten. Prefill synchronizes between
+chunks. Trace copies are opt-in, valid only for the last traced
 single-token step. The CLI skips the vocabulary projection on intermediate
 prompt tokens. The context setting is an allocation limit.
 
@@ -2606,6 +2610,100 @@ with 100% reported GPU busy time. Pauses of four seconds per arm were
 outside timing. Both prompts matched IDs, positions and final FP32
 logit bits. The separate early-stop check matched the continuation
 after token 11. This scheduling variant stayed out of the decoder.
+
+### Queued greedy on Metal
+
+Use `--queued` for free-running Q4_K_M generation. The default is still
+ordinary greedy. The option is exclusive with `--first-pass`, `--ngram`,
+`--strict-prefill` and the teacher-forced `--bench` path.
+
+The [queued session](../src/ml/models/dory2/metal/queued.cr) submits a
+successor before the host validates the previous result. The next embedding
+reads the strict, full-vocabulary argmax ID directly on the same ordered
+Metal queue. Both steps still run the full target. The CPU checks every
+accepted ID and validity flag. There is no separate draft model or acceptance
+heuristic.
+
+Transient activations use the existing private scratch. Only GDP state,
+convolution history, the strict head and logits alternate between two banks.
+The scalar GDP kernels read the previous bank and write a complete successor
+without a state copy. At most one command can run past an EOS. Drain that
+command and select the bank that produced EOS. The discarded KV slot lies
+outside the causal prefix and is overwritten before reuse. As in ordinary
+greedy, the final emitted ID has yet to be appended. An encoding, execution
+or validation error drains outstanding work and requires a session reset.
+
+The L=2 CLI with 512 positions reported 2,773,909,504 bytes with the queue and
+2,741,633,024 with ordinary greedy immediately after session creation.
+The second bank cost 30.78 MiB. Short responses ending early may also
+pay for a full unused step.
+
+~~~sh
+scripts/build_dory2.sh
+scripts/run_safe.sh build/dory2 120 16384 --model "$DORY2_Q4_GGUF" \
+  --queued --chat --no-thinking --tokens 161 --print-ids \
+  --prompt 'Explain how ocean currents affect coastal climates. Give three examples.'
+# Set IDS to the prompt_ids field printed by the CLI.
+python3 -B scripts/dory2_reference/bench_ngram.py "$DORY2_Q4_GGUF" \
+  --ids "$IDS" --drafter queued --tokens 161 --warmup 1 --repeat 3 --rest-ms 6500
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 150 16384 \
+  spec spec/dory2_queued_spec.cr --link-flags "$LINK"
+~~~
+
+The paired benchmark uses `--drafter queued` to select the second decoder.
+All draft counters are zero. It alternates order and checks every generated
+ID, final position and final FP32 logit bit, including warmup. Each timer
+starts after prefill and the initial prediction and includes the drain.
+Use the same [prompt recipes](#free-running-generation-on-m2-max) and the
+48-ID Russian story above. Rank each mode independently under the same
+1370 MHz frequency and sample coverage requirements.
+
+On M2 Max at L=2 all 18 measured intervals qualified. Each had 160
+decode steps. All six winners reported 100.0% GPU busy time. The table
+compares two paths in the same release build based on `38a45e98`,
+using one warmup and three repetitions per mode and prompt. Pauses of
+6.5 seconds before each arm were outside the timers.
+
+| Prompt | Ordinary t/s | MHz | Queued t/s | MHz | Gain |
+|:---|---:|---:|---:|---:|---:|
+| New code | 67.79 | 1398.0 | 70.12 | 1398.0 | 3.4% |
+| Prose | 67.87 | 1398.0 | 70.00 | 1398.0 | 3.1% |
+| Russian story | 68.31 | 1398.0 | 69.44 | 1398.0 | 1.7% |
+
+For an untimed cross-build check, save the predicted ID and full FP32
+vocabulary after prefill and after each of 160 scalar appends at
+`23550685`. In the new build, prefill the same IDs and call `greedy(3)`
+80 times. Each call includes the pending ID and advances two rows. Read
+the older logits from the spare bank and the newer logits from the current
+bank after both commands complete. Across these three prompts all 483 IDs
+and 63,307,776 finite FP32 values matched the Q4_K_M baseline bit for bit.
+An additional 16-step prose check matched ordinary greedy at L=1, 3 and 4.
+
+The [queue tests](../spec/dory2_queued_spec.cr) check EOS at prefill and
+in both banks, append different tokens after stopping, cross position 128
+and exhaust the context. They also inject an encoding failure and a head
+with only NaNs. Both must drain submitted commands and require a reset.
+
+These numbers measure the queue on the tested prompts and hardware.
+They do not establish a speedup over every previous build or reach
+80 t/s. Repeat the paired runs after changing the queue depth, GDP
+kernels, device or checkpoint.
+
+For a separate hardware-counter check, warm both paths, attach Instruments
+and generate 96 successors of the same prose prompt at L=2 and 512
+positions. Run ordinary greedy first, then queued greedy. Check all IDs,
+positions and final logits. Apply the [same counter sampling procedure](#gpu-occupancy-and-single-row-gdp-on-m2-max)
+including the 60 ms trim at each edge. Coverage exceeded 99.9% on each
+of the four rings. This trace is separate from the timed repetitions.
+
+| Path | Compute Occupancy | ALU Utilization | Buffer Read Limiter | Time below 5% occupancy |
+|:---|---:|---:|---:|---:|
+| Ordinary | 19.67–20.50% | 35.14–36.81% | 62.10–64.42% | 8.81–11.62% |
+| Queued | 20.35–21.20% | 36.12–37.86% | 64.13–66.50% | 6.02–8.85% |
+
+Within each ring, time below 5% occupancy fell by 2.67–2.86 percentage
+points. Compute Occupancy rose by 0.68–0.70 points. External bandwidth
+counters again returned zeros, leaving DRAM utilization unresolved.
 
 ## Initial measurements on M2 Max (`0c14198f`)
 

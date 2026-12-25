@@ -4,9 +4,11 @@ require "../src/ml/metal/process_lease"
 require "../src/ml/models/dory2/tokenizer"
 require "../src/ml/models/dory2/metal/ngram"
 require "../src/ml/models/dory2/metal/first_pass"
+require "../src/ml/models/dory2/metal/queued"
 
 private alias Tokenizer = ML::Dory2::Tokenizer
 private alias Session = ML::Dory2::Metal::Session
+private alias QueuedSession = ML::Dory2::Metal::QueuedSession
 private alias NgramDecoder = ML::Dory2::Metal::NgramDecoder
 private alias FirstPassDecoder = ML::Dory2::Metal::FirstPassDecoder
 
@@ -54,11 +56,15 @@ private def generate(session : Session | NgramDecoder | FirstPassDecoder, tokeni
   else
     token = session.append(ids, chunk)
     first = Time.instant
-    generated = [] of Int32
-    limit.times do |i|
-      token = session.append([token]) if i > 0
-      generated << token
-      break if token.in?(2, 11)
+    if session.is_a?(QueuedSession)
+      generated = session.greedy(limit)
+    else
+      generated = [] of Int32
+      limit.times do |i|
+        token = session.append([token]) if i > 0
+        generated << token
+        break if token.in?(2, 11)
+      end
     end
   end
   elapsed = Time.instant - first
@@ -79,7 +85,7 @@ begin
   model = ""
   loops, context, requested_chunk, limit = 2, 4096, nil, 32
   warmup, repeat = 1, 3
-  bench = chat = show_ids = strict_prefill = ngram = first_pass = false
+  bench = chat = show_ids = strict_prefill = ngram = first_pass = queued = false
   thinking = true
   prompt = ids = continuation = messages = nil
   parser = OptionParser.new do |p|
@@ -96,6 +102,7 @@ begin
     p.on("--chunk N", "Prefill limit 1..#{Session::MAX_CHUNK} (Q4_K_M defaults to #{Session::MAX_CHUNK}, BF16/strict to #{Session::REFERENCE_CHUNK} with a 1024 cap)") { |v| requested_chunk = v.to_i }
     p.on("--tokens N", "Maximum generated tokens including EOS (default 32)") { |v| limit = v.to_i }
     p.on("--greedy", "Greedy decoding (the only supported mode)") { }
+    p.on("--queued", "Queue one greedy successor on Metal (Q4_K_M only)") { queued = true }
     p.on("--ngram", "Draft repeated text and verify up to eight rows with the greedy target") { ngram = true }
     p.on("--first-pass", "Draft from the target's first loop and verify with the remaining loops (L=2..4)") { first_pass = true }
     p.on("--print-ids", "Print prompt and completion IDs to stderr") { show_ids = true }
@@ -115,6 +122,9 @@ begin
   raise ArgumentError.new("--ngram requires free-running generation") if bench && ngram
   raise ArgumentError.new("--first-pass requires free-running generation") if bench && first_pass
   raise ArgumentError.new("Choose either --ngram or --first-pass") if ngram && first_pass
+  if queued && (bench || strict_prefill || ngram || first_pass)
+    raise ArgumentError.new("--queued requires free-running Q4_K_M greedy without --strict-prefill or drafting")
+  end
   raise ArgumentError.new("--first-pass requires --loops 2..4") if first_pass && !loops.in?(2..4)
   lease = ML::Metal::ProcessLease.acquire
   begin
@@ -124,6 +134,8 @@ begin
                   FirstPassDecoder.new(weights, loops, context, strict_prefill: strict_prefill)
                 elsif ngram
                   NgramDecoder.new(weights, loops, context, strict_prefill: strict_prefill)
+                elsif queued
+                  QueuedSession.new(weights, loops, context)
                 else
                   Session.new(weights, loops, context, strict_prefill: strict_prefill)
                 end

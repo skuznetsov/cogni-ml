@@ -16,7 +16,7 @@ def output(warmup=1, repeat=2, drafter="ngram"):
         modes = ("serial", drafter) if index % 2 == 0 else (drafter, "serial")
         for mode in modes:
             end = start + 1_000_000_000
-            counts = "blocks=0 proposed=0 accepted=0 rollbacks=0" if mode == "serial" else (
+            counts = "blocks=0 proposed=0 accepted=0 rollbacks=0" if mode in ("serial", "queued") else (
                 "blocks=3 proposed=8 accepted=5 rollbacks=2")
             lines.append(f"{'warmup' if index < 0 else 'sample'} mode={mode} index={index} "
                          f"generated_tokens=9 decode_steps=8 decode_ms=1000 "
@@ -53,6 +53,7 @@ class BenchmarkTest(unittest.TestCase):
 
     def test_invalid_drafter_options_fail_before_gpu_preflight(self):
         for options in (["--fixed-window"], ["--drafter", "first-pass", "--loops", "1"],
+                        ["--drafter", "queued", "--fixed-window"],
                         ["--drafter", "first-pass", "--max-rows", "9"]):
             with self.subTest(options=options), patch.object(bench.sys, "argv", ["bench", "model", "--ids", "1", *options]):
                 with patch.object(bench, "gpu_preflight") as preflight, contextlib.redirect_stderr(io.StringIO()):
@@ -126,6 +127,44 @@ class BenchmarkTest(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaisesRegex(ValueError, "No ngram repetition"):
                     bench.best_samples(samples, [])
+
+    def test_queued_counts_must_be_zero(self):
+        args = argparse.Namespace(warmup=1, repeat=2, tokens=12, drafter="queued", max_rows=8)
+        source = output(drafter="queued")
+        samples = bench.samples_from_output(source, args, 4)
+        self.assertEqual(samples["queued"][0][-1], (0, 0, 0, 0))
+        lines = source.splitlines()
+        queued_row = next(i for i, line in enumerate(lines) if "mode=queued" in line)
+        lines[queued_row] = lines[queued_row].replace(
+            "blocks=0 proposed=0 accepted=0 rollbacks=0", "blocks=1 proposed=1 accepted=1 rollbacks=0")
+        with self.assertRaisesRegex(ValueError, "Invalid queued counts"):
+            bench.samples_from_output("\n".join(lines), args, 4)
+
+    def test_queued_uses_independent_fastest_eligible_repetitions(self):
+        def row(index, ms):
+            return (index, ms, 8, 1_000_000_000, 2_000_000_000, (0, 0, 0, 0))
+
+        samples = {"serial": [row(0, 10), row(1, 5)], "queued": [row(0, 1), row(1, 8)]}
+        high, low = (1370, 8, .9, 99.9), (1369.9, 8, .9, 99.9)
+        with patch.object(bench.gpu_clock, "summarize", side_effect=[high, low, low, high]):
+            with contextlib.redirect_stderr(io.StringIO()):
+                best = bench.best_samples(samples, [])
+        self.assertEqual(best["serial"][0][0], 0)
+        self.assertEqual(best["queued"][0][0], 1)
+
+    def test_queued_cli_and_label(self):
+        argv = ["bench", "model", "--ids", "1,2,3,4", "--drafter", "queued"]
+        with patch.object(bench.sys, "argv", argv), patch.object(bench, "gpu_preflight"), \
+                patch.object(bench.gpu_clock, "observe"), patch.object(bench.subprocess, "run") as run, \
+                patch.object(bench.gpu_clock, "summarize", return_value=(1398, 8, .9, 99.9)), \
+                contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()) as stdout:
+            run.return_value.returncode = 0
+            run.return_value.stdout = output(repeat=3, drafter="queued")
+            bench.main()
+        command = run.call_args.args[0]
+        self.assertEqual(command[command.index("--drafter") + 1], "queued")
+        self.assertIn("best mode=queued index=", stdout.getvalue())
+        self.assertIn("speedup=", stdout.getvalue())
 
     def test_ids_are_bounded_decimal(self):
         self.assertEqual(bench.parse_ids("0, 131071"), ["0", "131071"])

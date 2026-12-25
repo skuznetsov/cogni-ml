@@ -13,7 +13,7 @@ require "../view"
       getter? fused : Bool
       @state : ::ML::MetalBuffer?
       @history : ::ML::MetalBuffer?
-      @initialized = false
+      getter? initialized = false
 
       # The SIMD variant supports three updates and at most 64 key elements.
       # The default remains the baseline GPU implementation.
@@ -97,10 +97,14 @@ require "../view"
                       mixed : View, z : View, alpha : View, beta : View,
                       conv_weights : View, dt_bias : View, ssm_a : View, norm : View,
                       output : View, workspace : View, trace : View? = nil,
-                      convolution_trace : View? = nil) : Nil
+                      convolution_trace : View? = nil, *, source : GDPBlock? = nil) : Nil
         c = @config
         state_buffer = state
         history_buffer = history
+        if source && (!@fused || source.same?(self) || !source.initialized? ||
+                      source.config != c || trace || convolution_trace)
+          raise ArgumentError.new("Invalid Dory2 GDP source bank")
+        end
         reads = [
           {mixed, c.mixed_dim.to_i64 * 4, "mixed"},
           {z, c.value_dim.to_i64 * 4, "z"},
@@ -118,7 +122,8 @@ require "../view"
           unless view.offset % 4 == 0 && view.size >= bytes
             raise ArgumentError.new("Dory2 GDP #{name} requires #{bytes} aligned bytes")
           end
-          if view.buffer.same?(state_buffer) || view.buffer.same?(history_buffer)
+          if view.buffer.same?(state_buffer) || view.buffer.same?(history_buffer) ||
+             (source && (view.buffer.same?(source.state) || view.buffer.same?(source.history)))
             raise ArgumentError.new("Dory2 GDP #{name} aliases persistent state")
           end
         end
@@ -146,7 +151,7 @@ require "../view"
         if fast_post && (post_pipeline.thread_execution_width != 32 || post_pipeline.max_total_threads_per_threadgroup < 32)
           raise "Fused Dory2 GDP post requires a 32-lane SIMD group"
         end
-        reset(encoder) unless @initialized
+        reset(encoder) unless @initialized || source
 
         conv = workspace.slice(0, c.mixed_dim)
         core = workspace.slice(c.mixed_dim, c.value_dim)
@@ -157,9 +162,15 @@ require "../view"
         conv.bind(encoder, 3, ::ML::Metal::BufferAccess::Write)
         encoder.set_value(c.mixed_dim.to_u32, 4)
         encoder.set_value(c.conv_width.to_u32, 5)
-        encoder.set_buffer(convolution_trace ? convolution_trace.buffer : conv.buffer, 6,
-          ::ML::Metal::BufferAccess::Write, offset: convolution_trace ? convolution_trace.offset : conv.offset)
-        encoder.set_value(convolution_trace ? 1_u32 : 0_u32, 7)
+        # The auxiliary binding is either unused, a trace output (1), or
+        # the previous token's read-only state (2). Never use both modes.
+        if source
+          encoder.set_buffer(source.history, 6)
+          encoder.set_value(2_u32, 7)
+        else
+          (convolution_trace || conv).bind(encoder, 6, ::ML::Metal::BufferAccess::Write)
+          encoder.set_value(convolution_trace ? 1_u32 : 0_u32, 7)
+        end
         encoder.set_value((fused_norm ? key_start : c.mixed_dim).to_u32, 8)
         encoder.dispatch_1d(c.mixed_dim, fused_norm ? 64 : 256)
         encoder.memory_barrier
@@ -186,15 +197,19 @@ require "../view"
           ssm_a.bind(encoder, 5)
           core.bind(encoder, 6, ::ML::Metal::BufferAccess::Write)
           # A valid buffer is required even when tracing is disabled.
-          encoder.set_buffer(trace ? trace.buffer : state_buffer, 7, ::ML::Metal::BufferAccess::Write,
-            offset: trace ? trace.offset : 0_i64)
+          if source
+            encoder.set_buffer(source.state, 7)
+          else
+            encoder.set_buffer(trace ? trace.buffer : state_buffer, 7, ::ML::Metal::BufferAccess::Write,
+              offset: trace ? trace.offset : 0_i64)
+          end
           encoder.set_value(c.key_size.to_u32, 8)
           encoder.set_value(c.key_heads.to_u32, 9)
           encoder.set_value(c.value_size.to_u32, 10)
           encoder.set_value(c.value_heads.to_u32, 11)
           encoder.set_value(c.steps.to_u32, 12)
           if @fused
-            encoder.set_value(trace ? 1_u32 : 0_u32, 13)
+            encoder.set_value(source ? 2_u32 : (trace ? 1_u32 : 0_u32), 13)
             encoder.dispatch_threadgroups({c.value_dim, 1, 1}, {32, 1, 1})
           else
             encoder.set_value(step.to_u32, 13)
@@ -213,6 +228,7 @@ require "../view"
         encoder.set_value(c.norm_eps, 5)
         encoder.dispatch_threadgroups({c.key_heads, 1, 1}, {32, 1, 1})
         encoder.memory_barrier
+        @initialized = true
       end
 
       private def overlaps?(a : View, a_bytes : Int64, b : View, b_bytes : Int64) : Bool

@@ -2,9 +2,11 @@ require "option_parser"
 require "../src/ml/metal/process_lease"
 require "../src/ml/models/dory2/metal/ngram"
 require "../src/ml/models/dory2/metal/first_pass"
+require "../src/ml/models/dory2/metal/queued"
 
 private alias Session = ML::Dory2::Metal::Session
-private alias Decoder = ML::Dory2::Metal::NgramDecoder | ML::Dory2::Metal::FirstPassDecoder
+private alias QueuedSession = ML::Dory2::Metal::QueuedSession
+private alias Decoder = ML::Dory2::Metal::NgramDecoder | ML::Dory2::Metal::FirstPassDecoder | QueuedSession
 private alias Weights = ML::Dory2::Metal::Weights
 
 private record Run, ids : Array(Int32), logits : Array(Float32), position : Int32,
@@ -41,6 +43,14 @@ end
 
 private def drafter_run(decoder : Decoder, prompt : Array(Int32), limit : Int32, rest_ms : Int32) : Run
   sleep rest_ms.milliseconds if rest_ms > 0
+  if decoder.is_a?(QueuedSession)
+    decoder.reset
+    decoder.append(prompt)
+    start_ns = clock_ns
+    ids = decoder.greedy(limit)
+    end_ns = clock_ns
+    return Run.new(ids, decoder.logits, decoder.position, start_ns, end_ns, 0, 0, 0, 0)
+  end
   decoder.prime(prompt)
   start_ns = clock_ns
   result = decoder.generate(limit)
@@ -74,7 +84,7 @@ begin
     p.on("--model FILE", "Dory 2.0 GGUF") { |v| model = v }
     p.on("--ids LIST", "Comma-separated prompt token IDs") { |v| prompt = v.split(',').map(&.strip.to_i) }
     p.on("--loops N", "Loop count 1..4 (default 2)") { |v| loops = v.to_i }
-    p.on("--drafter NAME", "ngram or first-pass (default ngram)") { |v| drafter = v }
+    p.on("--drafter NAME", "ngram, first-pass, or queued (default ngram)") { |v| drafter = v }
     p.on("--fixed-window", "Disable adaptive first-pass window sizing") { fixed_window = true }
     p.on("--tokens N", "Maximum generated tokens including EOS (default 256)") { |v| tokens = v.to_i }
     p.on("--ctx N", "KV capacity (default prompt length plus tokens minus one)") { |v| context = v.to_i }
@@ -90,7 +100,7 @@ begin
   raise ArgumentError.new(parser.to_s) if model.empty? || prompt.empty?
   raise ArgumentError.new("Invalid prompt token") unless prompt.all? { |id| 0 <= id < 131072 }
   raise ArgumentError.new("Invalid loop count") unless loops.in?(1..4)
-  raise ArgumentError.new("Invalid drafter") unless drafter.in?("ngram", "first-pass")
+  raise ArgumentError.new("Invalid drafter") unless drafter.in?("ngram", "first-pass", "queued")
   raise ArgumentError.new("First-pass requires at least two loops") if drafter == "first-pass" && loops < 2
   raise ArgumentError.new("Fixed window requires first-pass") if fixed_window && drafter != "first-pass"
   raise ArgumentError.new("Invalid benchmark counts") unless tokens >= 2 && warmup >= 0 && repeat > 0
@@ -106,7 +116,9 @@ begin
     begin
       session = Session.new(weights, loops, capacity)
       begin
-        decoder = if drafter == "first-pass"
+        decoder = if drafter == "queued"
+                    QueuedSession.new(weights, loops, capacity)
+                  elsif drafter == "first-pass"
                     ML::Dory2::Metal::FirstPassDecoder.new(weights, loops, capacity, max_rows: max_rows, adaptive: !fixed_window)
                   else
                     ML::Dory2::Metal::NgramDecoder.new(weights, loops, capacity, max_rows: max_rows)

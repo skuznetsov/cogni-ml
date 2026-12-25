@@ -1,5 +1,7 @@
 require "./weights"
 require "./gdp_prefill"
+require "../../qwen4/metal/expert_projection"
+require "../../qwen4/metal/strict_argmax"
 
 module ML::Dory2::Metal
   # A column range shared by every token in a bounded, row-major scratch
@@ -120,23 +122,35 @@ module ML::Dory2::Metal
       while start < tokens.size
         count = Math.min(INLINE_IDS, tokens.size - start)
         dst = hidden.storage.slice(start * 3072, count * 3072)
-        embed_batch(table, tokens.to_unsafe + start, count, dst)
+        embed_batch(table, count, dst) do |index|
+          @encoder.set_bytes((tokens.to_unsafe + start).as(Void*), count * sizeof(Int32), index)
+        end
         start += count
       end
     end
 
-    private def embed_batch(table : View, ids : Pointer(Int32), count : Int32, dst : View) : Nil
+    # The producing command is earlier on this queue. The Q4_K embedding
+    # bounds-checks even an invalid ID before the host has read the flag.
+    def embed(head : ML::GGUF::Qwen4::Metal::StrictArgmax, hidden : Rows) : Nil
+      unless @weights.inspector.quantized? && hidden.count == 1 && hidden.width == 3072 &&
+             hidden.stride == 3072 && hidden.storage.offset % 16 == 0
+        raise ArgumentError.new("Invalid Dory2 feedback embedding")
+      end
+      embed_batch(@weights["token_embd.weight"], 1, hidden.storage) { |index| head.bind_id(@encoder, index) }
+    end
+
+    private def embed_batch(table : View, count : Int32, dst : View, & : Int32 ->) : Nil
       if @weights.inspector.quantized?
         set_simd_pipeline("embed_q4k_f32_from_token_ids", Q4_MV, 256)
         table.bind(@encoder, 0)
-        @encoder.set_bytes(ids.as(Void*), count * sizeof(Int32), 1)
+        yield 1
         dst.bind(@encoder, 2, ML::Metal::BufferAccess::Write)
         @encoder.set_value(3072_u32, 3)
         @encoder.set_value(131072_u32, 4)
         @encoder.set_value(count.to_u32, 5)
       else
         kernel("dory2_embedding", table, dst)
-        @encoder.set_bytes(ids.as(Void*), count * sizeof(Int32), 2)
+        yield 2
       end
       @encoder.dispatch_1d(3072 * count)
     end
