@@ -364,7 +364,7 @@ cache. The routine replay command above does not save model state to disk.
 
 ### QBit P4 KV quality check
 
-The [replay probe](../scripts/dory2_reference/replay_qbit.cr) uses the
+At its default precision the [replay probe](../scripts/dory2_reference/replay_qbit.cr) uses the
 [Inkling 2 Mini codec](../src/ml/models/inkling2/metal/cold_p4_codec.cr)
 on the cold prefix of all nine KV slots. Each 128-channel vector occupies
 72 bytes in P4 and 256 bytes in FP16. The CPU round trip writes reconstructed
@@ -393,6 +393,107 @@ For both K-only and joint compression the first greedy disagreement
 was at zero-based step 72 (1054 versus 1053). With V alone it was at
 step 80 (2744 versus 54288). This rejects all three tested P4 policies
 for exact generation on this checkpoint. Production keeps FP16 KV.
+
+### QBit P6 and P8 KV quality checks
+
+The same replay accepts a final precision argument. P4 retains the
+Inkling codec and its original half conversion. P6 and P8 use the
+[Qwen Gaussian codec](../src/ml/models/qwen35/qbit/gaussian_codec.cr)
+and round the decoded values to the nearest FP16 value, ties to even.
+Each group of 128 channels has its own Float32 mean and standard
+deviation. With these eight bytes included, a vector takes 104 bytes
+at P6 or 136 at P8. Only the diagnostic reconstructs compressed data.
+The session still allocates and reads the full FP16 cache.
+
+```sh
+for precision in p6 p8; do
+  for mode in kv k v; do
+    scripts/run_safe.sh build/replay_qbit 220 16000 "$DORY2_Q4_GGUF" "$DORY_IDS" \
+      1024 128 0 greedy "$mode" "$precision"
+  done
+done
+```
+
+On the same 3968-ID fixture, the probe encoded rows 0 through 2943
+inclusive in all nine slots, leaving the final 1024 prompt rows exact.
+Each run first verified all 16,777,216 logits against an intact FP16
+checkpoint replay bit for bit. The table shows the effect of changing
+only the specified arrays. Bytes include the untouched prompt rows and
+arrays, excluding any index and staging.
+
+| Precision | Arrays | Hypothetical prompt bytes | Relative logit L2 | Greedy changes |
+|---|---|---:|---:|---:|
+| P6 | K,V | 81,838,080 | 0.50914 | 1/128 |
+| P6 | K | 114,057,216 | 0.49708 | 1/128 |
+| P6 | V | 114,057,216 | 0.08715 | 1/128 |
+| P8 | K,V | 95,404,032 | 0.20271 | 1/128 |
+| P8 | K | 120,840,192 | 0.19342 | 1/128 |
+| P8 | V | 120,840,192 | 0.06794 | 1/128 |
+
+All six policies changed token 2744 to 54288 at zero-based step 80.
+The eight-step P8 control with all prompt rows hot reproduced all
+1,048,576 logits bit for bit. The continuations were forced along the
+intact greedy trajectory, so the mismatch count measures decisions
+at matched histories. A free-running continuation could diverge further.
+None of the six configurations qualifies for exact generation.
+
+For a longer check, cycle the 3968 IDs to a 16,384-token input file.
+Use the same joint K,V command with that file to reconstruct the first
+15,360 rows and leave the last 1024 intact. Both FP16 controls matched
+bit for bit over 128 steps. The intact prompt KV takes 603,979,776 bytes.
+
+| Precision | Hypothetical prompt bytes | Relative logit L2 | Greedy changes | First change (zero-based) |
+|---|---:|---:|---:|---|
+| P6 | 267,780,096 | 0.57300 | 1/128 | Step 38, 1737 to 1058 |
+| P8 | 338,558,976 | 0.43801 | 0/128 | None |
+
+P8 still changed 16,777,213 of 16,777,216 logits in this longer replay.
+The matching greedy choices on this input do not remove the shorter
+counterexample.
+
+A separate CPU check used the first 2944 rows of a saved 4096-token
+capture (the code fixture followed by its first 128 IDs). It examined
+27,131,904 K components and as many V components across nine slots.
+For each 128-channel vector, count values whose absolute standardized
+magnitude exceeds the largest reconstruction level of the codec.
+Divide the squared reconstruction error on that subset by the squared
+error over all components, after FP16 rounding.
+
+| Precision | Maximum level | K outside | Share of K error | V outside | Share of V error |
+|---|---:|---:|---:|---:|---:|
+| P6 | 3.13622 | 1.434% | 97.41% | 0.719% | 70.39% |
+| P8 | 3.93750 | 0.872% | 98.92% | 0.218% | 81.61% |
+
+The optional `p6-tail` and `p8-tail` arguments apply the same codec
+and then restore the original FP16 value for each component outside
+the reconstruction range. Standardization uses the moments stored by
+the codec. The packed byte estimate adds a two-byte count per compressed
+head and three bytes per exception (channel index and FP16 value).
+It excludes padding and lookup tables. The probe simulates these
+exceptions during CPU reconstruction and never allocates a compressed
+GPU cache.
+
+```sh
+for precision in p6-tail p8-tail; do
+  scripts/run_safe.sh build/replay_qbit 220 16000 "$DORY2_Q4_GGUF" "$DORY_IDS" \
+    1024 128 0 greedy kv "$precision"
+done
+```
+
+| Precision | Prompt IDs | Hypothetical prompt bytes | Relative logit L2 | Greedy changes |
+|---|---:|---:|---:|---:|
+| P6-tail | 3,968 | 84,438,603 | 0.020576 | 1/128 |
+| P8-tail | 3,968 | 97,139,103 | 0.012850 | 0/128 |
+| P6-tail | 16,384 | 281,295,705 | 0.015428 | 0/128 |
+| P8-tail | 16,384 | 347,842,530 | 0.008889 | 0/128 |
+
+Keeping those values in FP16 left the P6 disagreement at step 80 on
+the short fixture. P8 with exceptions preserved all 256 decisions across
+these two related replays. At 16,384 tokens its projected prompt KV size
+is 42.4% below FP16, including the hot rows. The FP32 logits still differ.
+Both inputs use the same underlying text. These data establish neither
+general quality parity nor a measured memory or speed gain on Metal.
+Production attention continues to use FP16 throughout.
 
 ## Prefill acceptance criteria
 

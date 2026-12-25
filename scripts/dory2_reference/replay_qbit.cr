@@ -1,13 +1,13 @@
-# Compare a forced Dory2 continuation with FP16 and reconstructed P4 KV.
-# Usage: replay_qbit MODEL.gguf CODE.ids [HOT=1024] [STEPS=128] [SINK=0] [cycle|greedy] [kv|k|v]
+# Compare a forced Dory2 continuation with FP16 and reconstructed QBit KV.
+# Usage: replay_qbit MODEL.gguf CODE.ids [HOT=1024] [STEPS=128] [SINK=0] [cycle|greedy] [kv|k|v] [p4|p6|p8|p6-tail|p8-tail]
 # CODE.ids is a comma-separated prompt. Cycle its first STEPS IDs or
 # replay a greedy continuation collected with intact FP16 KV. The packed-byte estimate covers prompt KV only.
 require "../../src/ml/models/dory2/metal/checkpoint"
-require "../../src/ml/models/inkling2/metal/cold_p4_codec"
+require "./qbit_reconstruction"
 require "../../src/ml/metal/process_lease"
 
 private alias Dory = ML::Dory2::Metal
-private alias Codec = ML::GGUF::Inkling2ColdP4Codec
+private alias Reconstruction = Dory2Reference::QBitReconstruction
 private VOCAB         = 131072
 private KV_HEADS      =      8
 private KV_ROW_BYTES  =   4096
@@ -17,18 +17,16 @@ private STAGING_ROWS  = 32
 # This tool owns the session and changes only the already committed prefix.
 # All session commands and each blit complete before the next CPU access.
 private class ReplayQbitSession < Dory::CheckpointSession
-  def reconstruct_cold!(first : Int32, last : Int32, p4_mode : String) : Nil
+  def reconstruct_cold!(first : Int32, last : Int32, kv_mode : String, precision : Int32, keep_outliers : Bool) : Int64
     unless 0 <= first <= last <= @position
       raise ArgumentError.new("Invalid cold KV interval")
     end
-    return if first == last
+    return 0_i64 if first == last
 
     staging = ML::MetalBuffer.new(STAGING_ROWS.to_i64 * KV_ROW_BYTES)
-    packed = nil.as(ML::MetalBuffer?)
     begin
-      packed = ML::MetalBuffer.new(STAGING_ROWS.to_i64 * HEADS_PER_ROW * Codec::ROW_BYTES)
-      source = staging.contents.as(UInt16*)
-      codes = packed.contents.as(UInt32*)
+      source = Slice.new(staging.contents.as(UInt16*), STAGING_ROWS * KV_ROW_BYTES // sizeof(UInt16))
+      packed_bytes = 0_i64
       @kv.each do |slot|
         unless slot.offset % 4 == 0 && slot.size == @context.to_i64 * KV_ROW_BYTES
           raise "Unexpected Dory2 KV slot layout"
@@ -42,26 +40,17 @@ private class ReplayQbitSession < Dory::CheckpointSession
             blit.copy_buffer(slot.buffer, offset, staging, 0, bytes)
           end
           # Each token contains eight K heads followed by eight V heads.
-          if p4_mode == "kv"
-            heads = rows * HEADS_PER_ROW
-            Codec.encode(source, codes, heads)
-            Codec.decode(codes, source, heads)
-          else
-            half_offset = p4_mode == "v" ? KV_HEADS * Codec::VALUES : 0
-            rows.times do |row|
-              half = source + row * (KV_ROW_BYTES // sizeof(UInt16)) + half_offset
-              Codec.encode(half, codes, KV_HEADS)
-              Codec.decode(codes, half, KV_HEADS)
-            end
-          end
+          first_head = kv_mode == "v" ? KV_HEADS : 0
+          heads_per_row = kv_mode == "kv" ? HEADS_PER_ROW : KV_HEADS
+          packed_bytes += Reconstruction.reconstruct!(source[0, bytes // sizeof(UInt16)], rows, HEADS_PER_ROW, first_head, heads_per_row, precision, keep_outliers: keep_outliers)
           ML::Metal::Dispatch.execute_blit do |blit|
             blit.copy_buffer(staging, 0, slot.buffer, offset, bytes)
           end
           pos += rows
         end
       end
+      packed_bytes
     ensure
-      packed.try &.release
       staging.release
     end
   end
@@ -92,7 +81,7 @@ private def baseline(session : ReplayQbitSession, ids : Array(Int32), steps : In
   rows = [] of Array(Float32)
   greedy = [] of Int32
   # In greedy mode the first input comes from the intact prompt head.
-  # Freeze the subsequent inputs before the P4 pass to compare equal histories.
+  # Freeze the subsequent inputs before the QBit pass to compare equal histories.
   if first
     ids.clear
     ids << first
@@ -120,8 +109,8 @@ private def check_control(session : ReplayQbitSession, ids : Array(Int32), rows 
   end
 end
 
-private def compare_p4(session : ReplayQbitSession, ids : Array(Int32), rows : Array(Array(Float32)),
-                       greedy : Array(Int32)) : Nil
+private def compare_qbit(session : ReplayQbitSession, ids : Array(Int32), rows : Array(Array(Float32)),
+                         greedy : Array(Int32)) : Nil
   bit_mismatches = 0_i64
   greedy_mismatches = 0
   first_bit = nil.as(Tuple(Int32, Int32)?)
@@ -163,13 +152,17 @@ private def argument(index : Int32, default : Int32) : Int32
   ARGV[index].to_i? || raise ArgumentError.new("Invalid integer argument #{index + 1}")
 end
 
-abort "Usage: replay_qbit MODEL.gguf CODE.ids [HOT=1024] [STEPS=128] [SINK=0] [cycle|greedy] [kv|k|v]" unless ARGV.size.in?(2..7)
+abort "Usage: replay_qbit MODEL.gguf CODE.ids [HOT=1024] [STEPS=128] [SINK=0] [cycle|greedy] [kv|k|v] [p4|p6|p8|p6-tail|p8-tail]" unless ARGV.size.in?(2..8)
 
 begin
   mode = ARGV[5]? || "cycle"
   raise ArgumentError.new("Expected cycle or greedy") unless mode.in?("cycle", "greedy")
-  p4_mode = ARGV[6]? || "kv"
-  raise ArgumentError.new("Expected kv, k or v") unless p4_mode.in?("kv", "k", "v")
+  kv_mode = ARGV[6]? || "kv"
+  raise ArgumentError.new("Expected kv, k or v") unless kv_mode.in?("kv", "k", "v")
+  precision_mode = ARGV[7]? || "p4"
+  raise ArgumentError.new("Expected p4, p6, p8, p6-tail or p8-tail") unless precision_mode.in?("p4", "p6", "p8", "p6-tail", "p8-tail")
+  keep_outliers = precision_mode.ends_with?("-tail")
+  precision = precision_mode[1, 1].to_i
   hot = argument(2, 1024)
   steps = argument(3, 128)
   sink = argument(4, 0)
@@ -206,17 +199,20 @@ begin
         check_control(session, continuation, rows, greedy)
         session.restore_checkpoint
         puts "fp16_control=bitwise_equal mode=#{mode} prompt=#{ids.size} steps=#{steps} slots=#{session.slot_count}"
-        session.reconstruct_cold!(cold_first, cold_last, p4_mode)
+        packed_cold_bytes = session.reconstruct_cold!(cold_first, cold_last, kv_mode, precision, keep_outliers)
         fp16_bytes = ids.size.to_i64 * KV_ROW_BYTES * session.slot_count
-        packed_heads = p4_mode == "kv" ? HEADS_PER_ROW : KV_HEADS
-        cold_row_bytes = packed_heads * Codec::ROW_BYTES + KV_ROW_BYTES - packed_heads * Codec::VALUES * sizeof(UInt16)
-        packed_bytes = (cold_rows.to_i64 * cold_row_bytes +
+        packed_heads = kv_mode == "kv" ? HEADS_PER_ROW : KV_HEADS
+        exact_cold_row_bytes = KV_ROW_BYTES - packed_heads * Reconstruction::HEAD_VALUES * sizeof(UInt16)
+        packed_bytes = packed_cold_bytes +
+                       (cold_rows.to_i64 * exact_cold_row_bytes +
                         (ids.size - cold_rows).to_i64 * KV_ROW_BYTES) * session.slot_count
-        puts "p4_mode=#{p4_mode}" unless p4_mode == "kv"
+        puts "qbit_precision=#{precision} kv_mode=#{kv_mode}"
+        puts "keep_outliers=true" if keep_outliers
+        puts "p4_mode=#{kv_mode}" if precision == 4 && kv_mode != "kv"
         puts "cold_interval=[#{cold_first},#{cold_last}) cold_rows=#{cold_rows} " \
              "hot_rows_requested=#{hot} sink_rows=#{sink} hypothetical_packed_prompt_bytes=#{packed_bytes} " \
              "fp16_prompt_bytes=#{fp16_bytes}"
-        compare_p4(session, continuation, rows, greedy)
+        compare_qbit(session, continuation, rows, greedy)
       ensure
         session.close
       end
