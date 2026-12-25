@@ -188,17 +188,26 @@ module ML::Dory2::Metal
 
     # Borrow the idle GDP workspace for one projection. A serial encoder
     # consumes every tile before another projection or the GDP core reuses it.
-    # Each 64x64 tile contains 256 FP32 scales and 4096 centered bytes.
-    private def pack_q6(weight : View, width : Int32, rows : Int32, count : Int32, *live : View) : View?
+    # Each 64x64 tile holds 1024 bytes of metadata and 4096 byte codes.
+    private Q4_PACK_MIN_TOKENS = 1024
+    private GDP_Q4_GROUPS      = 14336 // 64 + 2 + 5 # alpha and beta round up separately
+
+    private def tile_workspace(count : Int32, tiles : Int32, *live : View) : View?
       scratch = @tile_scratch
-      return unless scratch && count >= 768 && count % 64 == 0
-      bytes = (width // 64) * (rows // 64) * 5120_i64
-      return if scratch.size < bytes || scratch.offset % 16 != 0 || scratch.buffer.storage_mode != ML::StorageMode::Private
+      return unless scratch && count % 64 == 0 && scratch.size >= tiles * 5120_i64
+      return if scratch.offset % 16 != 0 || scratch.buffer.storage_mode != ML::StorageMode::Private
       return if live.any? { |view| view.buffer == scratch.buffer }
-      unless weight.offset % 16 == 0 && weight.size == (width // 256) * rows * 210_i64
-        raise ArgumentError.new("Invalid Dory2 Q6_K tile source")
+      scratch
+    end
+
+    private def pack_k(weight : View, width : Int32, rows : Int32, count : Int32, *live : View, q4 : Bool = false) : View?
+      return unless count >= (q4 ? Q4_PACK_MIN_TOKENS : 768) && width % 256 == 0 && rows % 64 == 0
+      scratch = tile_workspace(count, (width // 64) * (rows // 64), weight, *live)
+      return unless scratch
+      unless weight.offset % 16 == 0 && weight.size == (width // 256) * rows * (q4 ? 144_i64 : 210_i64)
+        raise ArgumentError.new("Invalid Dory2 K tile source")
       end
-      set_simd_pipeline("dory2_q6_k_pack", QUANT_MM, 256)
+      set_simd_pipeline(q4 ? "dory2_q4_k_pack" : "dory2_q6_k_pack", QUANT_MM, 256)
       weight.bind(@encoder, 0)
       scratch.bind(@encoder, 1, ML::Metal::BufferAccess::Write)
       @encoder.set_value(width.to_u32, 2)
@@ -227,11 +236,17 @@ module ML::Dory2::Metal
           t = 64 if c == 64 && count >= 64
           if relu2
             raise ArgumentError.new("Unsupported Dory2 ReLU squared tile") unless c == 64 && t == 64 && tensor.type.q4_k?
-            set_simd_pipeline("dory2_q4_k_mm_64x64_relu2", QUANT_MM, t * 4)
+            if width == 3072 && rows == 12288 && stride == rows &&
+               (tiles = pack_k(weight, width, rows, count, input, output, q4: true))
+              weight = tiles
+              set_simd_pipeline("dory2_q4_k_mm_64x64_relu2_tiled", QUANT_MM, t * 4)
+            else
+              set_simd_pipeline("dory2_q4_k_mm_64x64_relu2", QUANT_MM, t * 4)
+            end
           elsif c == 64 && t == 64 && width == 12288 && rows == 3072 && tensor.type.q4_k?
             set_simd_pipeline("dory2_q4_k_mm_64x64_down", QUANT_MM, t * 4)
           elsif tensor.type.q6_k? && width == 12288 && rows == 3072 &&
-                (tiles = pack_q6(weight, width, rows, count, input, output))
+                (tiles = pack_k(weight, width, rows, count, input, output))
             weight = tiles
             set_simd_pipeline("dory2_q6_k_mm_64x64_tiled", QUANT_MM, 256)
           else
@@ -308,12 +323,19 @@ module ML::Dory2::Metal
       c, t = tile_shape(n, 14336)
       v_q6 = quant && @weights.inspector.tensor(prefix + "attn_v.weight").type.q6_k?
       if v_q6 && n >= 768
-        tiles = pack_q6(@weights[prefix + "attn_v.weight"], 3072, 9216, n,
+        tiles = pack_k(@weights[prefix + "attn_v.weight"], 3072, 9216, n,
+          input.storage, mixed.storage, z.storage, alpha.storage, beta.storage)
+      elsif quant && n >= Q4_PACK_MIN_TOKENS
+        # Only homogeneous groups benefit from packing all six matrices.
+        group_tiles = tile_workspace(n, GDP_Q4_GROUPS * (3072 // 64),
           input.storage, mixed.storage, z.storage, alpha.storage, beta.storage)
       end
       if n == 1
         project(prefix + "attn_v.weight", input, mixed.slice(0, 9216)) if v_q6
         set_simd_pipeline("dory2_gdp_q4_k_decode", GDP_MV, 64)
+      elsif group_tiles
+        t = 64
+        set_simd_pipeline("dory2_gdp_q4_k_pack", QUANT_MM, 256)
       elsif quant
         t = 64 if c == 64 && n >= 64
         dtype = v_q6 ? "q6_k" : "q4_k"
@@ -333,6 +355,12 @@ module ML::Dory2::Metal
           raise ArgumentError.new("Invalid Dory2 GDP projection weights")
         end
         (i == 0 && tiles ? tiles : w).bind(@encoder, i)
+      end
+      if group_tiles
+        group_tiles.bind(@encoder, 6, ML::Metal::BufferAccess::Write)
+        @encoder.dispatch_threadgroups({GDP_Q4_GROUPS, 3072 // 64, 1}, {256, 1, 1})
+        set_simd_pipeline("dory2_gdp_q4_k_mm_64x64_tiled", QUANT_MM, 256)
+        group_tiles.bind(@encoder, 0)
       end
       input.storage.bind(@encoder, 6)
       {mixed, z, alpha, beta}.each_with_index do |matrix, i|

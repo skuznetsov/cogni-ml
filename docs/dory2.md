@@ -1841,6 +1841,115 @@ improved again (+1.46%). Decode trailed by 0.69%, so the size of the
 decode cost is uncertain. Keep these series separate and refresh after
 changes to weights, compiler, GPU, load or command scheduling.
 
+### Reuse Q4_K weights in FFN up and grouped GDP prefill
+
+For at least 1024 tokens in complete 64-row tiles, the
+[Metal projections](../src/ml/metal/kernels/dory2/quant_prefill.metal)
+unpack each Q4_K weight once per matrix and command. A 64×64 tile holds
+128 FP32 scale/minimum pairs and 4096 unsigned bytes. Each byte preserves
+one original four-bit code. The consumer reconstructs the FP32 weights
+with the same arithmetic and visits K in the same order as before.
+The GGUF file and the decode representation are unchanged.
+
+The [serial encoder](../src/ml/models/dory2/metal/ops.cr) borrows the
+idle private GDP workspace for one projection at a time. FFN up uses
+45 MiB and all six Q4_K GDP matrices together use 54.14 MiB. Alpha and
+beta each pad their last 32 channels by repeating the last valid row.
+Only valid output channels are stored. Smaller batches, partial token
+tiles and unsuitable workspaces use the original kernels. A mixed GDP
+group still packs only its Q6_K V matrix. In a separate 2048-token
+experiment, packing the other five matrices too increased its best
+time from 18.693 ms at 1395.2 MHz to 19.313 ms at 1394.8 MHz.
+Revisit the workspace lifetimes before introducing concurrent dispatches.
+
+The M2 Max isolated comparison rotated four layers per arm, included
+the pack dispatch in every invocation and checked all output bits and
+guards on the first layer. Three timed repetitions followed a warmup.
+Each cell gives the lowest qualifying GPU milliseconds per invocation
+and its active MHz at 2048 tokens. The cutoff was 1370 MHz.
+
+| Projection | Invocations per repetition | Original | Packed | Time saved |
+|:---|---:|---:|---:|---:|
+| FFN up with ReLU² | 60 | 15.861 at 1397.9 | 15.585 at 1398.0 | 1.74% |
+| Six Q4_K GDP projections | 50 | 19.614 at 1397.1 | 19.467 at 1392.3 | 0.75% |
+
+The [projection tests](../spec/dory2_quant_metal_spec.cr) compare all
+output bits with separate projection and activation calls. They inspect
+both ends of the private workspace and the surrounding guards. The cases
+cover 960 rows, 1024 rows, a 1025-row partial tile and 1088 rows with
+one channel group less storage than required.
+
+At 2048 + 32 the [profile](#whole-graph-gpu-profile) saw 872 prefill
+dispatches, up from 823 at `cd7494be`. The 32 FFN and 17 GDP Q4_K pack
+dispatches took 0.252% and 0.143% of summed prefill ticks. Their matrix
+kernels took 22.36% and 14.73%. The last FFN ran on a short suffix
+without packing. The 17 mixed GDP projections took 14.29%. Decode
+stayed at 25728 dispatches. All 33 sampled logit rows matched ordinary
+execution bit for bit.
+
+Both L=2 release replays matched the previous Q4_K_M build through
+position 4096 (357 rows, 46,792,704 FP32 logits). A separate replay
+with a 33-token prefix matched all 40 rows from seven L=1 and three
+L=4 cases, including three continuation steps per case. Seven greedy
+chats matched all 37 generated and stop IDs from llama.cpp Flash.
+These comparisons test the quantized path on those inputs. BF16
+remains the independent quality reference.
+
+For decode, three separate experiments shared the 3072 input values
+between the two SIMD groups in the Q4_K matrix-vector kernels. The
+fastest variant staged four blocks at a time. On 56 forced steps after
+a 256-token prefix, its best qualifying time was 949.72 ms at 1386.1 MHz
+versus 913.87 ms at 1373.5 MHz for the existing path. This was a short
+two-repetition screen. All three variants were slower and were excluded.
+
+The [full-graph comparison](#best-phase-rates-and-active-gpu-clocks)
+used the same M2 Max, L=2, Q4_K_M file, code prompt prefixes and 128
+forced continuation IDs. Each process ran one warmup and three timed
+repetitions. A short matrix probe ran outside the timing windows. The
+last three device utilization readings before launch were at most 10%
+and utilization reached 100% during the tests. One control launch at
+3968 was deferred for load. The first native series at 2048 had two
+prefill windows below 1370 MHz and one with insufficient coverage.
+The table uses the retry. Each cell reports the best qualifying tokens/s
+for that phase, active GPU MHz and qualifying count at or above 1370 MHz.
+
+| Prompt | Engine | Prefill at MHz (eligible) | Decode at MHz (eligible) |
+|---:|:---|---:|---:|
+| 2048 | Control | 917.02 at 1385.3 (3/3) | 64.29 at 1398.0 (3/3) |
+| 2048 | Native | 920.48 at 1385.7 (3/3) | 65.39 at 1397.9 (3/3) |
+| 2048 | llama.cpp Flash | 686.48 at 1379.9 (3/3) | 54.71 at 1398.0 (3/3) |
+| 3968 | Control | 900.71 at 1383.8 (3/3) | 61.91 at 1397.3 (3/3) |
+| 3968 | Native | 908.13 at 1388.7 (3/3) | 61.17 at 1397.8 (3/3) |
+| 3968 | llama.cpp Flash | 676.92 at 1381.6 (3/3) | 54.21 at 1397.6 (3/3) |
+
+Prefill saved 8.39 ms (+0.38% throughput) and 36.00 ms (+0.82%)
+against `cd7494be`. Decode varied by +1.73% and −1.20% with unchanged
+decode kernels. Relative to llama.cpp Flash, native prefill led by
+34.09% and 34.16%, and decode by 19.53% and 12.84%. Reaching 1007
+tokens/s requires another 191 ms (8.59%) and 429 ms (9.82%) off
+prefill at these lengths.
+
+In an additional 2048-token run, a single process alternated the
+original and packed kernels. The final prompt logits and the next two
+rows matched bit for bit. With three qualifying repetitions per arm,
+the original reached 919.23 tokens/s at 1389.2 MHz and packing reached
+914.38 at 1386.3 MHz (−0.53%). The small gain at 2048 did not repeat.
+Interleaving pairs of channels to use two-wide threadgroup stores also
+lost to the single-channel packing in both isolated projection tests.
+
+A second 3968-token comparison reversed process order. Native reached
+907.02 at 1387.8 MHz (2/3) and 62.85 at 1397.9 MHz (3/3). The control
+reached 881.44 at 1387.4 MHz (3/3) and 61.49 at 1397.8 MHz (3/3).
+The control launch was deferred once for GPU load. A previous attempt
+to run this comparison lacked a qualifying control and was excluded.
+The prefill lead repeated, but the decode difference changed sign.
+Alternating kernels within one process at 3968 also favored packing,
+901.75 tokens/s at 1388.0 MHz (1/3) versus 888.62 at 1387.0 MHz (2/3).
+The final prompt logits and both continuation rows matched. The limited
+number of qualifying runs leaves the size of this gain uncertain.
+Keep the series separate and recheck after changes to the shaders,
+command sizes, checkpoint, compiler, host load or device.
+
 ## Greedy self-speculation experiment
 
 The separate [decoder](../src/ml/models/dory2/metal/speculative.cr)
@@ -1891,6 +2000,37 @@ Even complete acceptance on this short prompt failed to amortize draft
 and verification work. A future verifier needs a cheaper block evaluation
 while retaining serial greedy agreement. Repeat the rejection and throughput
 checks after any change to state ownership, precision or window policy.
+
+### Target-only verification cost
+
+Neither local Dory GGUF contains a separate MTP block. The regular
+timings above use no drafter. Qwen 4's [MTP graph](../src/ml/models/qwen4/metal/mtp/draft.cr)
+requires its own next-token block. Inkling 2's [DSpark drafter](../src/ml/models/inkling2/metal/dspark_weights.cr)
+requires a separate compatible checkpoint.
+
+A diagnostic on the same M2 Max and Q4_K_M file measured the existing
+[strict verifier](../src/ml/models/dory2/metal/predictions.cr) at L=2.
+After a 256-token code prefix, strict serial greedy execution supplied
+64 consecutive IDs. The verifier replayed these known IDs in blocks of
+two and four, checking every logit bit and greedy prediction against
+the serial run before timing. The prefix was restored outside each
+measurement. Three repetitions rotated the order after warmup.
+All repetitions qualified at 1370 MHz or higher.
+
+| Target operation | Best ms for 64 IDs | IDs/s | Active MHz |
+|:---|---:|---:|---:|
+| Serial append | 1217.732 | 52.56 | 1397.5 |
+| Verify two | 806.771 | 79.33 | 1397.7 |
+| Verify four | 659.710 | 97.01 | 1392.1 |
+
+With perfect proposals, each four-ID check took 41.23 ms, leaving
+34.88 ms per block for all other work before matching strict serial
+time. These timings exclude drafting, state snapshots and rejection
+recovery. They do not measure end-to-end generation. Experimental
+Q4_K and Q6_K kernels sharing weights across positions preserved the
+checked bits but took 827.69 ms at 1398.0 MHz for pairs and 1519.35 ms
+at 1397.7 MHz for fours. Keep the existing verifier. Repeat the probe
+if its kernels, strict mode, prefix, device or checkpoint change.
 
 ## Initial measurements on M2 Max (`0c14198f`)
 

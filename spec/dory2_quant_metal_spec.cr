@@ -18,13 +18,36 @@ require "spec"
     QR.new(r.storage.slice(first * r.stride, size), count, r.width, r.stride)
   end
 
-  # The packed workspace has no spare tile. A nonzero base offset also
-  # catches a producer and consumer that disagree about the bound view.
+  # A nonzero offset and guards on both sides catch writes outside the view.
   private def qtile_scratch(buffers, width : Int32, rows : Int32) : ML::Dory2::View
     bytes = width.to_i64 * rows * 5 // 4
-    buffer = ML::MetalBuffer.new(bytes + 32, ML::StorageMode::Private)
+    buffer = ML::MetalBuffer.new(bytes + 64, ML::StorageMode::Private)
     buffers << buffer
+    ML::Metal::Dispatch.execute_blit { |b| b.fill_buffer(buffer, 0xa5_u8, 0, buffer.size.to_i32) }
     ML::Dory2::View.new(buffer, 32_i64, bytes)
+  end
+
+  # Check the first scales and last codes so a silent fallback cannot pass
+  # the differential test. A partial tile or undersized view must stay idle.
+  private def qcheck_workspace(scratch : ML::Dory2::View, used : Bool) : Nil
+    copy = ML::MetalBuffer.new(128_i64)
+    begin
+      ML::Metal::Dispatch.execute_blit do |b|
+        b.copy_buffer(scratch.buffer, 0, copy, 0, 64)
+        b.copy_buffer(scratch.buffer, scratch.size.to_i32, copy, 64, 64)
+      end
+      words = copy.read(32).map(&.unsafe_as(UInt32))
+      guard = 0xa5a5a5a5_u32
+      (words.first(8) + words.last(8)).all? { |v| v == guard }.should be_true
+      words[8, 8].any? { |v| v != guard }.should eq(used)
+      if used
+        words[16, 8].all? { |v| (v & 0xf0f0f0f0_u32) == 0 }.should be_true
+      else
+        words[16, 8].all? { |v| v == guard }.should be_true
+      end
+    ensure
+      copy.release
+    end
   end
 
   private def qnarrow(op, name : String, input : QR, output : QR) : Nil
@@ -164,7 +187,7 @@ require "spec"
         begin
           name = "blk.1.ffn_up.weight"
           weights.inspector.tensor(name).type.q4_k?.should be_true
-          {1, 63, 64, 65, 131, 256}.each do |n|
+          {1, 63, 64, 65, 131, 256, 960, 1024, 1025, 1088}.each do |n|
             buffers = [] of ML::MetalBuffer
             begin
               x = Array(Float32).new(QPREFIX + n * 3072) { |i| ((i * 71 + i // 11) % 503 - 251).to_f32 / 257 }
@@ -173,11 +196,12 @@ require "spec"
               size = 2 * QPREFIX + n * 12288
               2.times { buffers << ML::MetalBuffer.from_array(Array(Float32).new(size, QGUARD)) }
               actual, expected = {1, 2}.map { |i| qrows(buffers[i], n, 12288, 12288) }
+              scratch = qtile_scratch(buffers, 3072, n == 1088 ? 12224 : 12288) if n >= 960
               cmd = ML::Metal::CommandBuffer.new
               enc = ML::Metal::ComputeEncoder.new(cmd)
               begin
                 op = ML::Dory2::Metal::Ops.new(enc, weights)
-                op.ffn_up(name, input, actual)
+                ML::Dory2::Metal::Ops.new(enc, weights, tile_scratch: scratch).ffn_up(name, input, actual)
                 if n == 1
                   ML::Dory2::Metal::Ops.new(enc, weights, strict_prefill: true).project(name, input, expected)
                 elsif n == 64 || n == 131
@@ -191,6 +215,7 @@ require "spec"
                 enc.end_encoding
               end
               cmd.commit_and_wait
+              qcheck_workspace(scratch, n == 1024) if scratch
               reference = buffers[2].read(size)
               positive = zero = false
               buffers[1].read(size).each_with_index do |value, i|
@@ -352,14 +377,17 @@ require "spec"
             weights.inspector.tensor(prefix + "attn_v.weight").type.q6_k?.should eq(index == 0)
             panel_probe = 2 * 64 + 3
             counts = [1, 7, 13, 33, 63, 64, 65, 128, panel_probe, 256]
-            counts.concat([768, 769]) if index == 0
+            counts.concat(index == 0 ? [768, 769] : [960, 1024, 1025, 1088])
             counts.each do |n|
               buffers = [] of ML::MetalBuffer
               begin
                 x = Array(Float32).new(QPREFIX + n * 3072) { |i| (i % 103 - 51).to_f32 / 63 }
                 buffers << ML::MetalBuffer.from_array(x)
                 input = qrows(buffers.first, n, 3072, 3072)
-                scratch = qtile_scratch(buffers, 3072, 9216) if n >= 768
+                # Both 96 and 288 round up to separate 64-row tiles.
+                padded = 14336 + 128 + 320
+                rows = index == 0 ? 9216 : (n == 1088 ? padded - 64 : padded)
+                scratch = qtile_scratch(buffers, 3072, rows) if n >= 768
                 first_output = buffers.size
                 cmd = ML::Metal::CommandBuffer.new
                 enc = ML::Metal::ComputeEncoder.new(cmd)
@@ -397,6 +425,7 @@ require "spec"
                   enc.end_encoding
                 end
                 cmd.commit_and_wait
+                qcheck_workspace(scratch, n == 1024) if scratch && index == 1
                 {11264, 3072, 96, 288}.each_with_index do |width, i|
                   size = n * width + 2 * QPREFIX
                   actual = buffers[first_output + i].read(size)
