@@ -18,6 +18,15 @@ require "spec"
     QR.new(r.storage.slice(first * r.stride, size), count, r.width, r.stride)
   end
 
+  # The packed workspace has no spare tile. A nonzero base offset also
+  # catches a producer and consumer that disagree about the bound view.
+  private def qtile_scratch(buffers, width : Int32, rows : Int32) : ML::Dory2::View
+    bytes = width.to_i64 * rows * 5 // 4
+    buffer = ML::MetalBuffer.new(bytes + 32, ML::StorageMode::Private)
+    buffers << buffer
+    ML::Dory2::View.new(buffer, 32_i64, bytes)
+  end
+
   private def qnarrow(op, name : String, input : QR, output : QR) : Nil
     first = 0
     while first < input.count
@@ -215,7 +224,7 @@ require "spec"
         weights = ML::Dory2::Metal::Weights.new(ENV["DORY2_Q4_GGUF"])
         begin
           panel_probe = 2 * 64 + 3
-          cases = [1, 64, panel_probe].map { |n| {"blk.1.ffn_down.weight", n} }
+          cases = [1, 64, panel_probe, 768, 769].map { |n| {"blk.1.ffn_down.weight", n} }
           cases.concat([1, 63, 64, 65, 128, panel_probe].map { |n| {"blk.36.ffn_down.weight", n} })
           cases.concat([64, 65, panel_probe].map { |n| {"blk.0.ssm_out.weight", n} })
           cases.each do |name, n|
@@ -231,10 +240,11 @@ require "spec"
               size = 2 * QPREFIX + n * 3072
               2.times { buffers << ML::MetalBuffer.from_array(Array(Float32).new(size, QGUARD)) }
               actual, expected = {1, 2}.map { |i| qrows(buffers[i], n, 3072, 3072) }
+              scratch = qtile_scratch(buffers, width, 3072) if n >= 768
               cmd = ML::Metal::CommandBuffer.new
               enc = ML::Metal::ComputeEncoder.new(cmd)
               begin
-                op = ML::Dory2::Metal::Ops.new(enc, weights)
+                op = ML::Dory2::Metal::Ops.new(enc, weights, tile_scratch: scratch)
                 op.project(name, input, actual)
                 if n == 1
                   ML::Dory2::Metal::Ops.new(enc, weights, strict_prefill: true).project(name, input, expected)
@@ -341,16 +351,20 @@ require "spec"
           {"blk.0.", "blk.7."}.each_with_index do |prefix, index|
             weights.inspector.tensor(prefix + "attn_v.weight").type.q6_k?.should eq(index == 0)
             panel_probe = 2 * 64 + 3
-            {1, 7, 13, 33, 63, 64, 65, 128, panel_probe, 256}.each do |n|
+            counts = [1, 7, 13, 33, 63, 64, 65, 128, panel_probe, 256]
+            counts.concat([768, 769]) if index == 0
+            counts.each do |n|
               buffers = [] of ML::MetalBuffer
               begin
                 x = Array(Float32).new(QPREFIX + n * 3072) { |i| (i % 103 - 51).to_f32 / 63 }
                 buffers << ML::MetalBuffer.from_array(x)
                 input = qrows(buffers.first, n, 3072, 3072)
+                scratch = qtile_scratch(buffers, 3072, 9216) if n >= 768
+                first_output = buffers.size
                 cmd = ML::Metal::CommandBuffer.new
                 enc = ML::Metal::ComputeEncoder.new(cmd)
                 begin
-                  op = ML::Dory2::Metal::Ops.new(enc, weights)
+                  op = ML::Dory2::Metal::Ops.new(enc, weights, tile_scratch: scratch)
                   2.times do |mode|
                     mixed, z, alpha, beta = {11264, 3072, 96, 288}.map do |width|
                       buffer = ML::MetalBuffer.from_array(Array(Float32).new(n * width + 2 * QPREFIX, QGUARD))
@@ -385,8 +399,8 @@ require "spec"
                 cmd.commit_and_wait
                 {11264, 3072, 96, 288}.each_with_index do |width, i|
                   size = n * width + 2 * QPREFIX
-                  actual = buffers[1 + i].read(size)
-                  reference = buffers[5 + i].read(size)
+                  actual = buffers[first_output + i].read(size)
+                  reference = buffers[first_output + 4 + i].read(size)
                   actual.each_with_index do |value, j|
                     if j < QPREFIX || j >= size - QPREFIX
                       value.should eq(QGUARD)

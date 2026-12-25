@@ -480,7 +480,9 @@ The [dispatcher](../src/ml/models/dory2/metal/ops.cr) uses the shared
 and the same [Q6_K GEMV](../src/ml/metal/kernels/shared/gemm_q56k.metal)
 as Qwen4. The grid covers the physical channels exactly, even when the
 output pitch includes other projections. The [prefill kernel](../src/ml/metal/kernels/dory2/quant_prefill.metal)
-expands K blocks into FP32 tiles directly from read-only mmap windows.
+reads K blocks from read-only mmap windows. Long FFN down and GDP V
+projections [reuse Q6_K tiles](#reuse-q6_k-tiles-across-long-prefill)
+in the existing GDP workspace. Other projections unpack directly to FP32.
 Activations, matrix fragments and accumulation stay FP32. Large projections
 use eight SIMD groups for a 64×64 tile. Shorter shapes use 16×8, 16×16,
 32×32 or 64×32. Both formats support partial tiles and strided writes.
@@ -1689,6 +1691,68 @@ phases passed the 1370 MHz clock filter. Both release digests above
 matched. The session spec also compares a 256 + 128 append and its
 next decode against separately materializing both terminal outputs.
 Recheck pruning if a new layer layout introduces a stateful consumer.
+
+### Reuse Q6_K tiles across long prefill
+
+The [Metal projection kernels](../src/ml/metal/kernels/dory2/quant_prefill.metal)
+used to extract the same low and high bits and scales for every 64
+prompt rows. For 768 or more rows divisible by 64, FFN down and the
+V matrix of grouped GDP can share that work across the prompt rows
+in one command. Each 64×64 tile holds 256 FP32 scales and 4096
+signed bytes. The centered codes fit exactly in the range −32 to 31.
+The GEMM still multiplies each code by its original scale in FP32
+before the same matrix operations in the same K order.
+
+The [dispatcher](../src/ml/models/dory2/metal/ops.cr) borrows the
+session's 56 MiB private GDP workspace. FFN down needs 45 MiB and GDP
+V needs 33.75 MiB. The serial encoder finishes each consumer before
+the next pack or recurrent operation can overwrite this memory. No
+additional weight allocation survives a projection. The raw GGUF
+path handles short or incomplete tiles, missing or unsuitable scratch,
+strict execution and decode. The quantized Metal specs compare 768 and
+769 rows against narrow or separate projections, with a nonzero scratch
+offset and output guards.
+
+The 2048 + 32 [GPU profile](#whole-graph-gpu-profile) recorded 52 FFN
+and 34 GDP packs, one per tiled GEMM. Together the packs accounted for
+0.77% of summed prefill ticks. FFN up still took 22.31%, and the two
+grouped GDP kernels took 28.27% combined. All 33 sampled rows matched
+ordinary execution bit for bit. Both release digests matched the prior
+Q4_K_M build across 357 full rows (46,792,704 FP32 logits), including
+position 4096. Seven greedy chats matched all 37 generated and stop
+IDs from llama.cpp Flash. These checks cover the same quantized weights.
+BF16 remains the separate quality reference.
+
+The [benchmark](#best-phase-rates-and-active-gpu-clocks) compares the
+combined changes with `47142a8c` and llama.cpp Flash on the same M2 Max,
+L=2, Q4_K_M file, code prompts and 128 forced IDs. Each process ran one
+warmup followed by three consecutive measurements. After initial runs
+fell below the clock floor, a short matrix probe checked active frequency
+before launching each process. The probe ran outside the measurements.
+Every reported process started with three 0% GPU readings. Device use
+reached 100% during the series.
+
+Cells report the fastest qualifying tokens/s for each phase, its active
+GPU MHz and the number of runs passing the 1370 MHz and coverage checks.
+Four processes had no eligible prefill and were rerun after a pause.
+
+| Prompt | Engine | Prefill at MHz (eligible) | Decode at MHz (eligible) |
+|---:|:---|---:|---:|
+| 2048 | Control | 868.51 at 1384.5 (3/3) | 63.13 at 1397.5 (3/3) |
+| 2048 | Native | 890.93 at 1378.8 (3/3) | 63.21 at 1372.5 (3/3) |
+| 2048 | llama.cpp Flash | 687.07 at 1379.4 (3/3) | 53.47 at 1398.0 (3/3) |
+| 3968 | Control | 840.96 at 1374.8 (2/3) | 61.81 at 1381.4 (3/3) |
+| 3968 | Native | 871.74 at 1383.8 (2/3) | 61.41 at 1397.6 (3/3) |
+| 3968 | llama.cpp Flash | 678.73 at 1382.8 (3/3) | 52.82 at 1398.0 (3/3) |
+
+Against llama.cpp Flash the native lead was 29.67% for prefill and
+18.21% for decode at 2048, and 28.44% and 16.26% at 3968. Prefill
+improved 2.58% and 3.66% over the control, saving 59 and
+167 ms at 2048 and 3968 respectively. The changes target prefill.
+Decode changed by +0.12% and −0.64%, with no consistent gain.
+Reaching 1007 tokens/s needs another 265 ms (11.53%) and 611 ms
+(13.43%) off the respective prefill times. Refresh these comparisons
+after a change of model, compiler, GPU, load or command schedule.
 
 ## Greedy self-speculation experiment
 

@@ -10,6 +10,55 @@ static inline float dory2_k_half(device const uchar* p) {
 
 enum Dory2KFormat { Dory2Q4K, Dory2Q6K };
 
+template<uint Vectors>
+static inline float dory2_q6_codes(device const uchar* row, uint k, uint within,
+                                   thread uchar4 (&codes)[Vectors]) {
+    const device uchar* block = row + ulong(k / 256u) * 210ul;
+    const uint half_index = within / 128u;
+    const uint quarter = (within / 32u) & 3u;
+    const uint lane = within & 31u;
+    const device char* scales = reinterpret_cast<device const char*>(block + 192u);
+    const float scale = dory2_k_half(block + 208u) * float(scales[within / 16u]);
+    // Odd Q6_K blocks are only two-byte aligned. Assemble the word
+    // in registers before extracting four independent six-bit codes.
+    const device packed_ushort2* low = reinterpret_cast<device const packed_ushort2*>(
+        block + half_index * 64u + (quarter & 1u) * 32u + lane);
+    const device packed_ushort2* high = reinterpret_cast<device const packed_ushort2*>(
+        block + 128u + half_index * 32u + lane);
+    #pragma unroll
+    for (uint v = 0; v < Vectors; ++v) {
+        const uint lo = (as_type<uint>(ushort2(low[v])) >> ((quarter / 2u) * 4u)) & 0x0f0f0f0fu;
+        const uint hi = (as_type<uint>(ushort2(high[v])) >> (quarter * 2u)) & 0x03030303u;
+        codes[v] = as_type<uchar4>(lo | (hi << 4u));
+    }
+    return scale;
+}
+
+// A 64-channel by 64-K tile has one FP32 scale and 16 signed bytes
+// per worker. The producer runs once per matrix, across all token tiles.
+struct Dory2Q6Tile {
+    float scales[256];
+    uint4 codes[256];
+};
+
+kernel void dory2_q6_k_pack(device const uchar* weights [[buffer(0)]],
+                           device Dory2Q6Tile* tiles [[buffer(1)]],
+                           constant uint& width [[buffer(2)]],
+                           uint2 group [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]]) {
+    const uint channel = group.x * 64u + tid / 4u;
+    const uint k = group.y * 64u + (tid % 4u) * 16u;
+    const device uchar* row = weights + channel * (width / 256u * 210u);
+    device Dory2Q6Tile& tile = tiles[group.x * (width / 64u) + group.y];
+    uchar4 codes[4];
+    tile.scales[tid] = dory2_q6_codes<4>(row, k, k & 255u, codes);
+    uint4 words;
+    #pragma unroll
+    for (uint v = 0; v < 4u; ++v)
+        words[v] = as_type<uint>(char4(int4(codes[v]) - 32));
+    tile.codes[tid] = words;
+}
+
 template<Dory2KFormat Format, uint Vectors, bool FloatOffset = false>
 static inline void dory2_k_decode(device const uchar* row, uint k, uint offset,
                                   thread float4 (&values)[Vectors]) {
@@ -36,33 +85,20 @@ static inline void dory2_k_decode(device const uchar* row, uint k, uint offset,
             values[v] = scale * float4(as_type<uchar4>(bits)) - minimum;
         }
     } else {
-        const device uchar* block = row + ulong(k / 256u) * 210ul;
-        const uint half_index = within / 128u;
-        const uint quarter = (within / 32u) & 3u;
-        const uint lane = within & 31u;
-        const device char* scales = reinterpret_cast<device const char*>(block + 192u);
-        const float scale = dory2_k_half(block + 208u) * float(scales[within / 16u]);
-        // Odd Q6_K blocks are only two-byte aligned. Assemble the word
-        // in registers before extracting four independent six-bit codes.
-        const device packed_ushort2* low = reinterpret_cast<device const packed_ushort2*>(
-            block + half_index * 64u + (quarter & 1u) * 32u + lane);
-        const device packed_ushort2* high = reinterpret_cast<device const packed_ushort2*>(
-            block + 128u + half_index * 32u + lane);
+        uchar4 codes[Vectors];
+        const float scale = dory2_q6_codes<Vectors>(row, k, within, codes);
         #pragma unroll
         for (uint v = 0; v < Vectors; ++v) {
-            const uint lo = (as_type<uint>(ushort2(low[v])) >> ((quarter / 2u) * 4u)) & 0x0f0f0f0fu;
-            const uint hi = (as_type<uint>(ushort2(high[v])) >> (quarter * 2u)) & 0x03030303u;
-            const uchar4 codes = as_type<uchar4>(lo | (hi << 4u));
             // The six-bit codes and the centered values are exact in FP32.
-            if (FloatOffset) values[v] = scale * (float4(codes) - 32.0f);
-            else values[v] = scale * float4(int4(codes) - 32);
+            if (FloatOffset) values[v] = scale * (float4(codes[v]) - 32.0f);
+            else values[v] = scale * float4(int4(codes[v]) - 32);
         }
     }
 }
 
 // Each SIMD group multiplies one part of the C-by-T tile. All threads
 // in a group must use the same format and reach every barrier together.
-template<Dory2KFormat Format, uint C, uint T, bool Relu2 = false, bool DirectInput = false>
+template<Dory2KFormat Format, uint C, uint T, bool Relu2 = false, bool DirectInput = false, bool Tiled = false>
 static inline void dory2_k_tile(
     device const uchar* weights, device const float* input, device float* output,
     uint width, uint rows, uint tokens, uint stride, uint3 group,
@@ -71,6 +107,7 @@ static inline void dory2_k_tile(
     // Each thread decodes 16 codes within a single scale group.
     static_assert(!DirectInput || (C == 64u && T == 64u),
                   "Direct input requires the 64x64 tile");
+    static_assert(!Tiled || (DirectInput && Format == Dory2Q6K), "Invalid packed Q6_K tile");
     constexpr uint step = DirectInput ? 64u : 32u, threads = 4u * T;
     constexpr uint threads_per_channel = threads / C;
     constexpr uint weights_per_thread = step / threads_per_channel;
@@ -103,7 +140,17 @@ static inline void dory2_k_tile(
 
     for (uint k = 0; k < width; k += step) {
         float4 decoded[vectors];
-        dory2_k_decode<Format, vectors, DirectInput>(wrow, k, weight_k, decoded);
+        if (Tiled) {
+            const device Dory2Q6Tile* tiles = reinterpret_cast<const device Dory2Q6Tile*>(weights);
+            const device Dory2Q6Tile& tile = tiles[group.x * (width / 64u) + k / 64u];
+            const float scale = tile.scales[tid];
+            const uint4 codes = tile.codes[tid];
+            #pragma unroll
+            for (uint v = 0; v < vectors; ++v)
+                decoded[v] = scale * float4(as_type<char4>(codes[v]));
+        } else {
+            dory2_k_decode<Format, vectors, DirectInput>(wrow, k, weight_k, decoded);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for (uint v = 0; v < vectors; ++v) {
@@ -232,7 +279,7 @@ static inline void dory2_k_tile(
     }
 }
 
-template<Dory2KFormat Format, uint C, uint T, bool Relu2 = false, bool FfnDown = false>
+template<Dory2KFormat Format, uint C, uint T, bool Relu2 = false, bool FfnDown = false, bool Tiled = false>
 kernel void dory2_k_project(
     device const uchar* weights [[buffer(0)]], device const float* input [[buffer(1)]],
     device float* output [[buffer(2)]], constant uint& width [[buffer(3)]],
@@ -246,6 +293,14 @@ kernel void dory2_k_project(
     // their hot loops slows the 3072-wide GDP projection on M2 Max.
     static_assert(!FfnDown || (C == 64u && T == 64u && !Relu2), "Invalid FFN down tile");
     constexpr uint ffn_width = 12288u;
+    if (Tiled) {
+        // Only dispatched for complete FFN tiles. The generic fallback
+        // below expects raw GGUF blocks and must never see this buffer.
+        static_assert(!Tiled || (FfnDown && Format == Dory2Q6K), "Invalid packed projection");
+        dory2_k_tile<Dory2Q6K, 64, 64, false, true, true>(weights, input, output, ffn_width,
+            rows, tokens, stride, group, tid, simd, scratch);
+        return;
+    }
     if (FfnDown && width == ffn_width && (group.y + 1u) * T <= tokens) {
         dory2_k_tile<Format, 64, 64, false, true>(weights, input, output, ffn_width, rows, tokens, stride,
                                                  group, tid, simd, scratch);
@@ -276,11 +331,12 @@ template [[host_name("dory2_q4_k_mm_64x64")]] kernel Dory2KProject dory2_k_proje
 template [[host_name("dory2_q4_k_mm_64x64_down")]] kernel Dory2KProject dory2_k_project<Dory2Q4K, 64, 64, false, true>;
 template [[host_name("dory2_q4_k_mm_64x64_relu2")]] kernel Dory2KProject dory2_k_project<Dory2Q4K, 64, 64, true>;
 template [[host_name("dory2_q6_k_mm_64x64")]] kernel Dory2KProject dory2_k_project<Dory2Q6K, 64, 64, false, true>;
+template [[host_name("dory2_q6_k_mm_64x64_tiled")]] kernel Dory2KProject dory2_k_project<Dory2Q6K, 64, 64, false, true, true>;
 
 // One dispatch covers the six GDP projections. The first matrix may be Q4_K
 // or Q6_K. The other five are Q4_K. Offsets are in floats, pitches in
-// elements, and each matrix retains its native GGML packed representation.
-template<Dory2KFormat VFormat, uint C, uint T>
+// elements, and only the full-tile Q6_K variant consumes a repacked V.
+template<Dory2KFormat VFormat, uint C, uint T, bool Tiled = false>
 kernel void dory2_gdp_k_project(
     device const uchar* wv [[buffer(0)]], device const uchar* wk [[buffer(1)]],
     device const uchar* wq [[buffer(2)]], device const uchar* wz [[buffer(3)]],
@@ -315,9 +371,10 @@ kernel void dory2_gdp_k_project(
         group.x -= b;
         weights = wb; output = beta; rows = 288u; stride = 288u;
     }
-    if (C == 64u && T == 64u && (group.y + 1u) * T <= tokens) {
+    static_assert(!Tiled || (C == 64u && T == 64u && VFormat == Dory2Q6K), "Invalid packed GDP tile");
+    if (Tiled || (C == 64u && T == 64u && (group.y + 1u) * T <= tokens)) {
         if (VFormat == Dory2Q6K && is_v) {
-            dory2_k_tile<Dory2Q6K, 64, 64, false, true>(wv, input, mixed, 3072u, 9216u,
+            dory2_k_tile<Dory2Q6K, 64, 64, false, true, Tiled>(wv, input, mixed, 3072u, 9216u,
                                                         tokens, 11264u, group, tid, simd, scratch);
         } else {
             dory2_k_tile<Dory2Q4K, 64, 64, false, true>(weights, input, output, 3072u, rows,
@@ -344,3 +401,4 @@ template [[host_name("dory2_gdp_q6_k_mm_16x8")]] kernel Dory2GDPKProject dory2_g
 template [[host_name("dory2_gdp_q6_k_mm_16x16")]] kernel Dory2GDPKProject dory2_gdp_k_project<Dory2Q6K, 16, 16>;
 template [[host_name("dory2_gdp_q6_k_mm_64x32")]] kernel Dory2GDPKProject dory2_gdp_k_project<Dory2Q6K, 64, 32>;
 template [[host_name("dory2_gdp_q6_k_mm_64x64")]] kernel Dory2GDPKProject dory2_gdp_k_project<Dory2Q6K, 64, 64>;
+template [[host_name("dory2_gdp_q6_k_mm_64x64_tiled")]] kernel Dory2GDPKProject dory2_gdp_k_project<Dory2Q6K, 64, 64, true>;

@@ -113,7 +113,7 @@ module ML::Dory2::Metal
       begin
         enc = ML::Metal::ComputeEncoder.new(cmd)
         begin
-          yield Ops.new(enc, @weights, @strict_prefill)
+          yield Ops.new(enc, @weights, @strict_prefill, tile_scratch: @scratch[:workspace])
         ensure
           enc.end_encoding
         end
