@@ -6,6 +6,19 @@ require "spec"
 
   private alias DorySession = ML::Dory2::Metal::Session
 
+  # Test-only control that encodes the same wide append in one command buffer.
+  private class SingleCommandDorySession < DorySession
+    def append_single_command(ids : Array(Int32)) : Nil
+      raise "Expected a wide append past 4096" unless ids.size > 1 && @position + ids.size > 4096
+      reserve_rows(ids.size)
+      command do |op|
+        forward(op, ids, @position, :last, false)
+      end
+      @position += ids.size
+      nil
+    end
+  end
+
   private def dory_bytes(session : DorySession) : Bytes
     row = session.logits
     row.all?(&.finite?).should be_true
@@ -208,6 +221,89 @@ require "spec"
       end
     end
 
+    it "crosses 4096 without changing the prefix or leaking stale KV after reset" do
+      path = ENV["DORY2_Q4_GGUF"]?
+      pending!("Set DORY2_GPU_TESTS=1 and DORY2_Q4_GGUF") unless path && ENV["DORY2_GPU_TESTS"]? == "1"
+      lease = ML::Metal::ProcessLease.acquire
+      begin
+        weights = ML::Dory2::Metal::Weights.new(path.not_nil!)
+        begin
+          before = ML::MetalBuffer.stats[:live_bytes]
+          prefix = Array(Int32).new(4096) { |i| (5743 * i + 97 + 41 * (i // 29)) % 131072 }
+          control = DorySession.new(weights)
+          begin
+            control.context.should eq(4096)
+            control.append(prefix)
+            expected = dory_bytes(control)
+          ensure
+            control.close
+          end
+          long = DorySession.new(weights, 2, 4097)
+          begin
+            long.append(prefix)
+            (dory_bytes(long) == expected).should be_true
+            long.append([42])
+            long.position.should eq(4097)
+            last = dory_bytes(long)
+            expect_raises(ArgumentError, "Dory2 context exceeded") { long.append([17]) }
+            long.position.should eq(4097)
+            (dory_bytes(long) == last).should be_true
+            long.reset
+            long.append(prefix)
+            (dory_bytes(long) == expected).should be_true
+            long.append([42])
+            (dory_bytes(long) == last).should be_true
+          ensure
+            long.close
+          end
+          ML::MetalBuffer.stats[:live_bytes].should eq(before)
+        ensure
+          weights.close
+        end
+      ensure
+        lease.close
+      end
+    end
+
+    it "preserves wide long-context logits across split and single commands" do
+      path = ENV["DORY2_Q4_GGUF"]?
+      pending!("Set DORY2_GPU_TESTS=1 and DORY2_Q4_GGUF") unless path && ENV["DORY2_GPU_TESTS"]? == "1"
+      lease = ML::Metal::ProcessLease.acquire
+      begin
+        weights = ML::Dory2::Metal::Weights.new(path.not_nil!)
+        begin
+          weights.inspector.quantized?.should be_true
+          session = SingleCommandDorySession.new(weights, 2, 4225)
+          begin
+            prefix = Array(Int32).new(4096) { |i| (5743 * i + 97 + 41 * (i // 29)) % 131072 }
+            tail = Array(Int32).new(128) { |i| (193 * i + 7) % 131072 }
+            session.append(prefix)
+            prefix_logits = dory_bytes(session)
+            session.append_single_command(tail)
+            session.position.should eq(4224)
+            tail_logits = dory_bytes(session)
+            next_token = session.append([42])
+            next_logits = dory_bytes(session)
+
+            session.reset
+            session.append(prefix)
+            (dory_bytes(session) == prefix_logits).should be_true
+            session.append(tail)
+            session.position.should eq(4224)
+            (dory_bytes(session) == tail_logits).should be_true
+            session.append([42]).should eq(next_token)
+            (dory_bytes(session) == next_logits).should be_true
+          ensure
+            session.close
+          end
+        ensure
+          weights.close
+        end
+      ensure
+        lease.close
+      end
+    end
+
     it "isolates interleaved requests and replays every logit bit after reset and uneven chunks" do
       pending!("Set DORY2_GPU_TESTS=1 and DORY2_GGUF") unless ENV["DORY2_GPU_TESTS"]? == "1"
       lease = ML::Metal::ProcessLease.acquire
@@ -215,7 +311,8 @@ require "spec"
         weights = ML::Dory2::Metal::Weights.new(ENV["DORY2_GGUF"])
         begin
           expect_raises(ArgumentError) { DorySession.new(weights, 0) }
-          expect_raises(ArgumentError) { DorySession.new(weights, 2, 4097) }
+          expect_raises(ArgumentError) { DorySession.new(weights, 2, 0) }
+          expect_raises(ArgumentError) { DorySession.new(weights, 2, 262145) }
           a = [1, 42, 123, 456, 789]
           b = [45497, 13745, 1044, 50430, 1033]
           first = DorySession.new(weights, 2, 5, strict_prefill: true)

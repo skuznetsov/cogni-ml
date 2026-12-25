@@ -21,7 +21,8 @@ kernel void dory2_attention_prefill(device const float *q [[buffer(0)]],
                                    device float *out [[buffer(2)]],
                                    constant uint &pos [[buffer(3)]],
                                    constant uint &rows [[buffer(4)]],
-                                   uint2 group [[threadgroup_position_in_grid]],
+                                   uint3 group [[threadgroup_position_in_grid]],
+                                   uint3 grid [[threadgroups_per_grid]],
                                    uint tid [[thread_index_in_threadgroup]],
                                    uint lane [[thread_index_in_simdgroup]],
                                    uint sg [[simdgroup_index_in_threadgroup]]) {
@@ -34,22 +35,30 @@ kernel void dory2_attention_prefill(device const float *q [[buffer(0)]],
     // Replicate the last real query for tail SIMD elements; never write it.
     const uint safe_row = min(row, rows - 1u);
     const uint position = pos + safe_row;
-    const uint key_end = pos + min(q0 + 32u, rows);
+    // Split a long prefix into 16 nonempty parts. The first 15 own
+    // aligned, fully visible tiles. Only the last part needs a causal tail.
+    const bool split = grid.z == 16u;
+    const uint span = split ? ((pos + q0) / 256u) * 16u : 0u;
+    const uint key_begin = group.z * span;
+    const uint key_end = split && group.z < 15u ? key_begin + span : pos + min(q0 + 32u, rows);
 
     using Matrix = simdgroup_matrix<float, 8, 8>;
     Matrix query[16], output[16];
+    float2 accumulated[16];
     #pragma clang loop unroll(full)
     for (uint db = 0; db < 16u; ++db) {
         const uint qi = safe_row * 11264u + h * 128u + db * 8u + fn;
         query[db].thread_elements()[0] = q[qi];
         query[db].thread_elements()[1] = q[qi + 1u];
         output[db] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        accumulated[db] = float2(0.0f);
     }
     threadgroup half key_stage[128u * 16u];
     threadgroup half value_stage[16u * 128u];
     float maximum = -INFINITY, denominator = 0.0f;
+    float completed = 0.0f, completed_max = -INFINITY;
     const float scale = 0.08838834764831845f;
-    for (uint key0 = 0; key0 < key_end; key0 += 16u) {
+    for (uint key0 = key_begin; key0 < key_end; key0 += 16u) {
         // Each thread loads contiguous half4s. Transpose K for Q*K^T.
         for (uint item = tid; item < 16u * 32u; item += 128u) {
             const uint k = key0 + item / 32u;
@@ -125,15 +134,42 @@ kernel void dory2_attention_prefill(device const float *q [[buffer(0)]],
                 simdgroup_multiply_accumulate(output[db], score[kb], value, output[db]);
             }
         }
+        // Bound the rounding error in both the weighted values and their
+        // mass. At 256K even a constant half V can drift over 16384 tiles.
+        // Fold each 1024-key block in the current running max domain.
+        if (position >= 4096u && (key0 & 1023u) == 1008u) {
+            const float keep = precise::exp(completed_max - maximum);
+            completed = completed * keep + denominator;
+            completed_max = maximum;
+            denominator = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint db = 0; db < 16u; ++db) {
+                accumulated[db] = accumulated[db] * keep +
+                    float2(output[db].thread_elements()[0], output[db].thread_elements()[1]);
+                output[db] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+            }
+        }
         // Protect both stages from overwrite by the next key tile.
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (row < rows) {
+        const float keep = precise::exp(completed_max - maximum);
+        denominator += completed * keep;
+        // Long tiles share the scalar decoder's 33-float4 partial format.
+        const uint base = split ? ((row * 24u + h) * 16u + group.z) * 132u
+                                : row * 3072u + h * 128u;
+        if (split && fn == 0u) {
+            out[base + 128u] = maximum;
+            out[base + 129u] = denominator;
+            out[base + 130u] = out[base + 131u] = 0.0f;
+        }
         #pragma clang loop unroll(full)
         for (uint db = 0; db < 16u; ++db) {
-            const uint oi = row * 3072u + h * 128u + db * 8u + fn;
-            out[oi] = output[db].thread_elements()[0] / denominator;
-            out[oi + 1u] = output[db].thread_elements()[1] / denominator;
+            const uint oi = base + db * 8u + fn;
+            const float2 value = float2(output[db].thread_elements()[0], output[db].thread_elements()[1])
+                               + accumulated[db] * keep;
+            out[oi] = split ? value.x : value.x / denominator;
+            out[oi + 1u] = split ? value.y : value.y / denominator;
         }
     }
 }

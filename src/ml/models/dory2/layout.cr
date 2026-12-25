@@ -104,6 +104,8 @@ module ML::Dory2
 
   # Dimensions are read from GGUF metadata and checked before allocating plans.
   class Config
+    CONTEXT_4B = 262_144
+
     getter input_layers : Int32
     getter recurrent_layers : Int32
     getter output_layers : Int32
@@ -221,7 +223,7 @@ module ML::Dory2
       unless @input_layers == 14 && @recurrent_layers == 24 && @output_layers == 14 &&
              @default_loops == 4 && @max_loops == 4 && @pattern == expected_pattern &&
              @cache_mode.per_loop? && @condition_size == 256 && @adapter_rank == 256 && @input_mixing &&
-             @hidden_size == 3072 && @vocab_size == 131072 && @context_size == 262144 &&
+             @hidden_size == 3072 && @vocab_size == 131072 && @context_size == CONTEXT_4B &&
              @ffn_size == 12288 && @head_count == 24 && @kv_head_count == 8 && @head_dim == 128 &&
              @rms_epsilon == 1e-5_f32 && @conv_kernel == 4 && @key_dim == 64 &&
              @key_heads == 8 && @value_heads == 96 && @value_dim == 32 && @householder_count == 3

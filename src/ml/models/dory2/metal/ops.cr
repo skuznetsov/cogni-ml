@@ -551,6 +551,13 @@ module ML::Dory2::Metal
     # FP32 softmax statistics. The caller supplies independent scratch.
     ATTENTION_PARTIAL_FLOATS = 24 * 16 * 33 * 4
     ATTENTION_SPLIT_MIN_POS  = 128
+    # Eight heads of 128 FP16 values each for K and V.
+    KV_BYTES_PER_TOKEN = 2 * 8 * 128 * 2
+
+    # Long flash attention reuses a single query tile across 16 key spans.
+    # The strict serial kernel has its own per-dispatch pair budget.
+    FLASH_PARTIAL_ROWS = 32
+    private SERIAL_PAIRS       = 1 * 1024 * 1024
 
     private def set_attention_pipeline(name : String) : Nil
       pipeline = ML::Metal::PipelineCache.get_or_compile(name, SOURCE)
@@ -563,11 +570,17 @@ module ML::Dory2::Metal
     private def serial_attention(q : Rows, cache : View, pos : Int32, output : Rows, count : Int32) : Nil
       short = !@strict_prefill && (q.count == 1 || @decode_rows) && @weights.inspector.quantized?
       set_attention_pipeline(short ? "dory2_attention_short" : "dory2_attention")
-      q.storage.bind(@encoder, 0)
       cache.bind(@encoder, 1)
-      output.storage.bind(@encoder, 2, ML::Metal::BufferAccess::Write)
-      @encoder.set_value(pos.to_u32, 3)
-      @encoder.dispatch_threadgroups({24, count, 1}, {32, 1, 1})
+      limit = pos + count <= 4096 ? count : SERIAL_PAIRS // (pos + count)
+      first = 0
+      while first < count
+        rows = Math.min(limit, count - first)
+        q[first].bind(@encoder, 0)
+        output[first].bind(@encoder, 2, ML::Metal::BufferAccess::Write)
+        @encoder.set_value((pos + first).to_u32, 3)
+        @encoder.dispatch_threadgroups({24, rows, 1}, {32, 1, 1})
+        first += rows
+      end
     end
 
     def attention(q : Rows, k : Rows, v : Rows, cache : View, pos : Int32, output : Rows, scratch : View) : Nil
@@ -579,14 +592,18 @@ module ML::Dory2::Metal
              q.storage.offset % 16 == 0 && output.storage.offset % 16 == 0 && cache.offset % 8 == 0
         raise ArgumentError.new("Invalid Dory2 attention views")
       end
-      raise ArgumentError.new("KV position out of bounds") unless 0 <= pos <= cache.size // 4096 - n
+      capacity = Math.min(cache.size // KV_BYTES_PER_TOKEN, Config::CONTEXT_4B)
+      raise ArgumentError.new("KV position out of bounds") unless 0 <= pos <= capacity - n
       # Verification can straddle the switch from serial to split attention.
       # Use exactly the same reduction as a single append at each position.
-      serial = !@strict_prefill && (n == 1 || @decode_rows) ? (ATTENTION_SPLIT_MIN_POS - pos).clamp(0, n) : n
+      split_decode = !@strict_prefill && (n == 1 || @decode_rows || (n < 32 && pos >= 4096))
+      serial = split_decode ? (ATTENTION_SPLIT_MIN_POS - pos).clamp(0, n) : n
       split = n - serial
-      if split > 0
+      flash_split = !@strict_prefill && split == 0 && n >= 32 && pos >= 4096
+      work_rows = flash_split ? FLASH_PARTIAL_ROWS : split
+      if work_rows > 0
         live = {q.storage, k.storage, v.storage, cache, output.storage}
-        unless scratch.offset % 16 == 0 && scratch.size >= ATTENTION_PARTIAL_FLOATS * split * 4 &&
+        unless scratch.offset % 16 == 0 && scratch.size >= ATTENTION_PARTIAL_FLOATS * work_rows * 4 &&
                live.none? { |view| view.buffer.same?(scratch.buffer) }
           raise ArgumentError.new("Invalid Dory2 attention partial scratch")
         end
@@ -612,13 +629,26 @@ module ML::Dory2::Metal
         unless pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= 128
           raise "Unsupported SIMD layout for dory2_attention_prefill"
         end
-        @encoder.set_pipeline(pipeline)
-        q.storage.bind(@encoder, 0)
-        cache.bind(@encoder, 1)
-        output.storage.bind(@encoder, 2, ML::Metal::BufferAccess::Write)
-        @encoder.set_value(pos.to_u32, 3)
-        @encoder.set_value(n.to_u32, 4)
-        @encoder.dispatch_threadgroups({24, (n + 31) // 32, 1}, {128, 1, 1})
+        # At long positions, divide the key axis across 16 groups and
+        # reuse a single tile of scratch after each serial merge.
+        first = 0
+        while first < n
+          rows = flash_split ? Math.min(FLASH_PARTIAL_ROWS, n - first) : n
+          @encoder.set_pipeline(pipeline)
+          q[first].bind(@encoder, 0)
+          cache.bind(@encoder, 1)
+          (flash_split ? scratch : output[first]).bind(@encoder, 2, ML::Metal::BufferAccess::Write)
+          @encoder.set_value((pos + first).to_u32, 3)
+          @encoder.set_value(rows.to_u32, 4)
+          @encoder.dispatch_threadgroups({24, (rows + 31) // 32, flash_split ? 16 : 1}, {128, 1, 1})
+          if flash_split
+            set_attention_pipeline("dory2_attention_merge")
+            scratch.bind(@encoder, 0)
+            output[first].bind(@encoder, 1, ML::Metal::BufferAccess::Write)
+            @encoder.dispatch_threadgroups({24 * rows, 1, 1}, {32, 1, 1})
+          end
+          first += rows
+        end
       else
         serial_attention(q, cache, pos, output, n)
       end

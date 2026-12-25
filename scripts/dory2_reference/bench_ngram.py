@@ -14,6 +14,7 @@ import gpu_clock
 
 MIN_GPU_MHZ = 1370.0
 TIMEOUT_SECONDS = 300
+MAX_CONTEXT = 262144
 
 
 def parse_ids(value):
@@ -137,8 +138,7 @@ def main():
     context = args.ctx if args.ctx is not None else len(args.ids) + args.tokens - 1
     if not (1 <= args.loops <= 4 and 1 <= args.max_rows <= 8 and args.warmup >= 0 and
             args.repeat > 0 and args.tokens >= 2 and
-            len(args.ids) + args.tokens - 1 <= 4096 and
-            len(args.ids) + args.tokens - 1 <= context <= 4096 and 0 <= args.max_gpu_pct <= 100):
+            len(args.ids) + args.tokens - 1 <= context <= MAX_CONTEXT and 0 <= args.max_gpu_pct <= 100):
         parser.error("Invalid loops, rows, repetitions, tokens, context, or GPU percentage")
     if args.drafter == "first-pass" and args.loops < 2:
         parser.error("The first-pass drafter requires at least two loops")
@@ -147,8 +147,9 @@ def main():
     if args.rest_ms < 0 or 2 * (args.warmup + args.repeat) * args.rest_ms >= TIMEOUT_SECONDS * 1000:
         parser.error("Pauses must be nonnegative and fit within the benchmark timeout")
 
+    prompt = ["--ids-file", args.ids_file] if args.ids_file else ["--ids", ",".join(args.ids)]
     cmd = [ROOT / "scripts/run_safe.sh", args.native.resolve(), str(TIMEOUT_SECONDS), "16384",
-           "--model", args.model, "--ids", ",".join(args.ids), "--loops", str(args.loops),
+           "--model", args.model, *prompt, "--loops", str(args.loops),
            "--tokens", str(args.tokens), "--ctx", str(context), "--max-rows", str(args.max_rows),
            "--drafter", args.drafter, "--warmup", str(args.warmup), "--repeat", str(args.repeat)]
     if args.fixed_window:

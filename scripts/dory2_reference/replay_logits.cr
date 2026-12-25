@@ -35,7 +35,9 @@ private def replay(session : DoryMetal::Session, ids : Array(Int32)) : String
   digest.hexfinal
 end
 
-abort "Usage: replay_logits MODEL.gguf CODE.ids [EXPECTED_SHA256]" unless ARGV.size.in?(2..3)
+abort "Usage: replay_logits MODEL.gguf CODE.ids [EXPECTED_SHA256 [CONTEXT]]" unless ARGV.size.in?(2..4)
+context = ARGV.size == 4 ? ARGV[3].to_i : 4096
+abort "Invalid replay capacity" unless context.in?(4096..DoryMetal::Session::MAX_CONTEXT)
 ids = File.read(ARGV[1]).strip.split(',').map(&.strip.to_i)
 abort "Expected 2048 or 3968 Dory2 token IDs" unless ids.size.in?(2048, 3968) && ids.all? { |id| id.in?(0...131072) }
 
@@ -44,11 +46,11 @@ begin
   weights = DoryMetal::Weights.new(ARGV[0])
   begin
     raise "Expected Dory2 Q4_K_M weights" unless weights.inspector.quantized?
-    session = DoryMetal::Session.new(weights, 2)
+    session = DoryMetal::Session.new(weights, 2, context)
     begin
       actual = replay(session, ids)
       puts "sha256=#{actual}"
-      raise "Logit digest mismatch" if ARGV.size == 3 && ARGV[2] != actual
+      raise "Logit digest mismatch" if ARGV.size >= 3 && ARGV[2] != actual
     ensure
       session.close
     end

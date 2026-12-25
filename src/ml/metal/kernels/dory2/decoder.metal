@@ -170,32 +170,6 @@ kernel void dory2_kv_append(device const float *k [[buffer(0)]], device const fl
     cache[dst + 1024] = half(v[src]);
 }
 
-// One SIMD group per query head. No positional rotation or Q/K normalization.
-// All chunk KV rows are resident. A query can only see its own prefix.
-kernel void dory2_attention(device const float4 *q [[buffer(0)]],
-                            device const half4 *cache [[buffer(1)]],
-                            device float4 *out [[buffer(2)]],
-                            constant uint &pos [[buffer(3)]],
-                            uint2 group [[threadgroup_position_in_grid]],
-                            uint lane [[thread_index_in_simdgroup]]) {
-    const uint h = group.x, row = group.y;
-    const float4 query = q[row * (11264 / 4) + h * 32 + lane];
-    float4 acc = 0.0f;
-    float peak = -INFINITY;
-    float denom = 0.0f;
-    for (uint t = 0; t <= pos + row; ++t) {
-        const uint base = t * 512 + (h / 3) * 32 + lane;
-        const float score = simd_sum(dot(query, float4(cache[base]))) * 0.08838834764831845f;
-        const float next = max(peak, score);
-        const float keep = precise::exp(peak - next);
-        const float add = precise::exp(score - next);
-        acc = acc * keep + float4(cache[base + 256]) * add;
-        denom = denom * keep + add;
-        peak = next;
-    }
-    out[row * (3072 / 4) + h * 32 + lane] = acc / denom;
-}
-
 // Decode and verification. Each SIMD group handles one contiguous part of the
 // causal prefix. The 32 float4 numerators and one float4 of statistics form
 // one FP32 partial. Sixteen parts per head are merged with a shared maximum.
@@ -251,6 +225,56 @@ static inline Dory2AttentionState dory2_attention_range(float4 query, device con
     return {acc, peak, denom};
 }
 
+// A 16-way split can still leave 16384 consecutive additions. A small
+// probability added to a large running denominator can round away on every
+// step. Normalize blocks independently and merge in the same max domain.
+// The original split at <=4096 keys already has at most 256 keys per part.
+static inline Dory2AttentionState dory2_attention_blocks(float4 query, device const half4 *cache,
+                                                         uint head, uint begin, uint end) {
+    auto sum = dory2_attention_range(query, cache, head, begin, min(begin + 256u, end));
+    for (uint t = begin + 256u; t < end; t += 256u) {
+        const auto block = dory2_attention_range(query, cache, head, t, min(t + 256u, end));
+        const float peak = max(sum.peak, block.peak);
+        const float keep = precise::exp(sum.peak - peak);
+        const float add = precise::exp(block.peak - peak);
+        sum.acc = sum.acc * keep + block.acc * add;
+        sum.denom = sum.denom * keep + block.denom * add;
+        sum.peak = peak;
+    }
+    return sum;
+}
+
+// One SIMD group per query head. No positional rotation or Q/K normalization.
+// All chunk KV rows are resident. A query can only see its own prefix.
+kernel void dory2_attention(device const float4 *q [[buffer(0)]],
+                            device const half4 *cache [[buffer(1)]],
+                            device float4 *out [[buffer(2)]],
+                            constant uint &pos [[buffer(3)]],
+                            uint2 group [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    const uint h = group.x, row = group.y;
+    const float4 query = q[row * (11264 / 4) + h * 32 + lane];
+    if (pos + row >= 4096u) {
+        const auto state = dory2_attention_blocks(query, cache, (h / 3u) * 32u + lane, 0u, pos + row + 1u);
+        out[row * (3072u / 4u) + h * 32u + lane] = state.acc / state.denom;
+        return;
+    }
+    float4 acc = 0.0f;
+    float peak = -INFINITY;
+    float denom = 0.0f;
+    for (uint t = 0; t <= pos + row; ++t) {
+        const uint base = t * 512 + (h / 3) * 32 + lane;
+        const float score = simd_sum(dot(query, float4(cache[base]))) * 0.08838834764831845f;
+        const float next = max(peak, score);
+        const float keep = precise::exp(peak - next);
+        const float add = precise::exp(score - next);
+        acc = acc * keep + float4(cache[base + 256]) * add;
+        denom = denom * keep + add;
+        peak = next;
+    }
+    out[row * (3072 / 4) + h * 32 + lane] = acc / denom;
+}
+
 kernel void dory2_attention_short(device const float4 *q [[buffer(0)]],
                                   device const half4 *cache [[buffer(1)]],
                                   device float4 *out [[buffer(2)]],
@@ -276,7 +300,7 @@ kernel void dory2_attention_split(device const float4 *q [[buffer(0)]],
     const uint begin = count * part / dory2_attention_parts;
     const uint end = count * (part + 1u) / dory2_attention_parts;
     const float4 query = q[row * (11264u / 4u) + h * 32u + lane];
-    const auto state = dory2_attention_range(query, cache, (h / 3u) * 32u + lane, begin, end);
+    const auto state = dory2_attention_blocks(query, cache, (h / 3u) * 32u + lane, begin, end);
     const uint offset = ((row * 24u + h) * dory2_attention_parts + part) * dory2_attention_part_stride;
     partials[offset + lane] = state.acc;
     if (lane == 0u) partials[offset + 32u] = float4(state.peak, state.denom, 0.0f, 0.0f);

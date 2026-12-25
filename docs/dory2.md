@@ -74,6 +74,8 @@ scripts/run_safe.sh build/dory2 120 16384 --model "$DORY2_GGUF" \
 
 Use raw `--prompt` for completion, `--chat` for one user turn, or
 `--messages FILE` for a JSON array of text messages with `role` and `content`.
+For long prompts, `--prompt-file FILE` reads text verbatim and `--ids-file FILE`
+reads comma-separated token IDs without passing the contents through argv.
 Thinking is enabled by the template unless `--no-thinking` is passed. The
 tokenizer adds no automatic BOS/EOS. Generation stops on 2 or 11, including
 the stop ID in diagnostics and excluding it from displayed text. A token
@@ -101,20 +103,34 @@ modulation vectors for each (iteration, L). Reset zeros history and GDP and
 hides stale KV rows until they are overwritten. Prefill synchronizes between
 chunks. Trace copies are opt-in, valid only for the last traced
 single-token step. The CLI skips the vocabulary projection on intermediate
-prompt tokens. The Metal session currently accepts at most 4096 tokens
-including the prompt and continuation. The [model configuration](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16/blob/d6a003a0790b0bf3b9b03a3b3f9e452b4b50d5be/config.json)
-specifies 262144 positions. Each full attention query can read all earlier
+prompt tokens. The Metal session defaults to 4096 positions. Set
+`--ctx 262144` for the full [model capacity](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16/blob/d6a003a0790b0bf3b9b03a3b3f9e452b4b50d5be/config.json).
+The budget includes every prompt and continuation token fed to the model.
+Each full attention query can read all earlier
 keys in the session, including keys from previous prefill commands.
 There is no 2048-key selection budget. At L=2 the nine per-loop KV slots
-use 36 KiB per position in total. At the model limit they would require
-9 GiB for KV alone.
+use 36 KiB per position in total. Each slot stores two FP16 vectors
+per KV head (8 heads × 128 channels), or 4096 bytes per token. At 256K
+the cache alone uses 6, 9, 12 or 15 GiB for L=1, 2, 3 or 4. The session
+checks the combined allocation against Metal's remaining recommended
+working set. Budget separately for weights, GDP state and temporary buffers.
 
-The optimized Q4_K_M path takes up to 2048 tokens per command. Use
+The optimized Q4_K_M path takes up to 2048 tokens per chunk. Use
 `--chunk N` to set a limit from 1 to 2048. BF16 and strict mode default
 to 256 and cap commands at 1024. Above 256, commands round down to whole
 256-token blocks. The fast Q4_K_M default can also absorb a final block
-aligned to 64 tokens. Shorter tails retain their original reductions.
-Use `--chunk 1024` for the previous Q4_K_M schedule with less scratch.
+aligned to 64 tokens. These chunk settings apply through position 4096.
+Use `--chunk 1024` for the previous short Q4_K_M schedule with less scratch.
+Beyond 4096 positions, the scheduler limits new chunks to 256 rows and
+halves that limit to bound the number of query/key pairs per head to
+32 Mi (4 Mi in strict mode). Each multi-row prefill attention visit ends
+a command buffer. Starting at offset 4096, each fast prefill grid covers
+at most 32 queries. Sixteen workgroups per head scan contiguous key
+spans and merge FP32 softmax statistics. They reuse a 6.19 MiB slice of
+the GDP workspace. Shorter tails use the split decode kernel. Long strict
+serial dispatches cover at most 1 Mi pairs per head.
+These limits bound work submitted to the display GPU. A query always
+retains its entire causal prefix.
 Each embedding dispatch takes at most 1024 IDs. Row-wise arithmetic and
 RMSNorm each use a single dispatch per operation. Each attention layer appends
 the chunk to KV together and limits each query to its own position. GDP reads
@@ -143,6 +159,152 @@ GEMV. For bitwise comparisons, pass `--strict-prefill` or construct the
 session with `strict_prefill: true` to keep the single-token reduction
 order and serial attention during both prefill and decode. The default
 GEMM changes FP32 summation order.
+
+## Full attention through 256K
+
+The [Metal kernels](../src/ml/metal/kernels/dory2/decoder.metal) combine
+softmax statistics from at most 256 consecutive keys at a time on the long
+serial and split paths. The [prefill kernel](../src/ml/metal/kernels/dory2/attention_prefill.metal)
+folds 64 tiles at a time into FP32 accumulators for both weighted values
+and probability mass, rescaling them to the running maximum. Accumulating
+only the mass in blocks failed a uniform-attention test at 256K. With
+every V equal to 0.50048828125 the maximum error was 0.000457764 before
+the numerator fix and 5.96e-8 afterwards. With the 16-way key split
+the constant case was exact. The
+[long attention spec](../spec/dory2_long_attention_spec.cr) also checks
+distant markers against Float64, causal tails, grouped heads, FP16 writes,
+guard regions and invalid positions. All 850,944 output values met
+`1e-4 + 2e-4 * abs(reference)`, with maximum error 2.09e-5 or less.
+
+Set `DORY2_Q4_GGUF` to the [local checkpoint](#native-q4_k_m-on-m2-max)
+and `DORY_IDS` to the comma-separated
+[3968-ID code fixture](#word-unpacking-for-q4_k-and-q6_k-prefill).
+Its compact JSON SHA-256 is
+`9cb3ed856ad0183d5ec5b19b00640f8a5ecb233b158e3f7d82046b6f010f4b40`. Build the bridge with `scripts/build_dory2.sh`
+first. Keep the diagnostic executables and token files outside git.
+
+```sh
+link="$PWD/build/bridge.o -framework Metal -framework Foundation -lc++ -fuse-ld=/usr/bin/ld"
+for probe in profile_attention replay_context replay_qbit replay_logits; do
+  scripts/run_safe.sh "$(command -v crystal)" 300 10000 build \
+    "scripts/dory2_reference/$probe.cr" --release --link-flags "$link" -o "build/$probe"
+done
+for phase in pp tg; do
+  python3 -B scripts/dory2_reference/bench_attention.py \
+    --binary build/profile_attention --model "$DORY2_Q4_GGUF" \
+    --phase "$phase" --rows 128 --reps 3 --min-mhz 1370 --max-gpu-pct 12
+done
+scripts/run_safe.sh build/replay_context 4200 24000 "$DORY2_Q4_GGUF" "$DORY_IDS" 262144
+for mode in kv k v; do
+  scripts/run_safe.sh build/replay_qbit 180 16000 "$DORY2_Q4_GGUF" "$DORY_IDS" 1024 128 0 greedy "$mode"
+done
+scripts/run_safe.sh build/replay_logits 180 20000 "$DORY2_Q4_GGUF" "$DORY_IDS" \
+  52b8f72521a33dac04c896e93a3a112a4a9945af20b2cf8a2984b6b9a65105f2 262144
+```
+
+The profiler uses deterministic dense inputs and one private FP16 cache.
+Each invocation runs the production KV append and causal attention for
+24 query heads, 8 KV heads and 128 channels, including the split merge
+when applicable. PP evaluates the last 128 queries, TG the final query.
+Each measured command repeats the same operation for roughly one second.
+Setup, compilation, clock sampling overhead on the host, projections,
+GDP, FFN and the vocabulary head are outside the GPU interval.
+The profiler checks guards, finite outputs and a stable output checksum.
+Only the independent numerical checks above establish accuracy.
+
+### Isolated attention profile on M2 Max
+
+The table gives the lowest GPU time per visit from three eligible
+repetitions for each shape. Each repetition required three fresh device
+utilization readings at or below 12% and an active clock of at least
+1370 MHz during measurement. GPU busy time rounded to 100.0% for each
+winner. PP128 denotes 128 queries ending at the listed length. TG1
+denotes one query including its own KV. Times include the KV write
+and any merge. These are isolated measurements on dense synthetic data.
+
+| Positions | PP128 ms | Rep | MHz | TG1 ms | Rep | MHz |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4,096 | 1.440955 | 1 | 1384.5 | 0.095870 | 1 | 1398.0 |
+| 16,384 | 6.336459 | 1 | 1383.8 | 0.393359 | 3 | 1398.0 |
+| 65,536 | 24.280262 | 1 | 1383.1 | 1.548607 | 3 | 1398.0 |
+| 131,072 | 48.836429 | 2 | 1383.2 | 3.088144 | 1 | 1398.0 |
+| 262,144 | 97.537625 | 2 | 1385.6 | 6.139123 | 1 | 1398.0 |
+
+At 262,144 positions the nine attention visits in a two-loop decode
+would cost about 55.25 ms per token if each matched the microprofile.
+This extrapolation excludes other layers and any contention. A busy GPU
+does not establish SIMD occupancy. The continuous context fill below
+ran at variable clocks, so it contributes no throughput samples.
+
+### End-to-end context checks
+
+On the M2 Max the L=2 Q4_K_M session filled all 262,144 positions
+continuously, using the 3968-ID code stream cyclically. The diagnostic
+submitted 256 IDs at a time, pausing 65 ms between appends. It saved the
+incremental FP16 cache and GDP state every 8192 tokens for a separate
+numerical check. No restart was needed. At each boundary below, the
+runner saved the state before the last 32 IDs, appended those IDs in
+one batch, restored the prefix, then fed the same IDs individually.
+It compared all 131,072 final logits against the individual path and
+continued from that path. The acceptance limits were identical top-1,
+maximum absolute error at most 0.02 and relative L2 at most 0.0005.
+
+| Position | Top-1 on both paths | Max absolute error | Relative L2 |
+|---:|---:|---:|---:|
+| 16,384 | 4275 | 3.0041e-5 | 2.4746e-6 |
+| 65,536 | 8851 | 3.1471e-5 | 3.1823e-6 |
+| 131,072 | 1051 | 3.8147e-5 | 2.7966e-6 |
+| 262,144 | 1010 | 3.1233e-5 | 1.5028e-6 |
+
+Every sampled logit was finite and the GPU argmax matched a host scan.
+Appending past 262,144 left position and logits untouched. Reset replayed
+the first 32-token result bit for bit. The two short regression fixtures
+also reproduced all 46,792,704 previous FP32 logits bit for bit across
+357 rows with the capacity set to 262,144. These are consistency checks
+on this checkpoint. Repeated code does not test retrieval in a natural
+256K document or establish BF16 equivalence at that length.
+
+For a separate check on the saved dense KV, replay the last 32 rows of
+slots 0 and 8, using each row's stored K as a surrogate query for its
+three grouped heads. For zero-based query head h, scale K by
+`0.125 + (h % 3) / 32 + floor(h / 3) / 256`. Compare the final 24 × 128
+outputs of both the 32-query and one-query kernels against a two-pass
+Float64 softmax over all 262,144 positions. The largest absolute error
+across the four comparisons was 3.49e-7 or less, and the largest relative
+L2 was below 9.70e-8. The probe used a private diagnostic copy of the
+cache. The routine replay command above does not save model state to disk.
+
+### QBit P4 KV quality check
+
+The [replay probe](../scripts/dory2_reference/replay_qbit.cr) uses the
+[Inkling 2 Mini codec](../src/ml/models/inkling2/metal/cold_p4_codec.cr)
+on the cold prefix of all nine KV slots. Each 128-channel vector occupies
+72 bytes in P4 and 256 bytes in FP16. The CPU round trip writes reconstructed
+FP16 values back into the original KV allocation. It measures the numerical
+effect without claiming any resident memory or speed savings. For the
+3968-token prompt, keeping the last 1024 rows exact would reduce encoded
+prompt KV from 146,276,352 to 68,272,128 bytes before indexing or staging.
+
+Each L=2 run first replays intact FP16 KV from a checkpoint and requires
+bitwise agreement. `cycle` forces the first 128 prompt IDs. `greedy`
+records 128 successive input IDs selected with intact KV, then reuses
+those IDs for the control and P4 passes. The cold interval is fixed at
+the end of the prompt. All subsequent KV writes stay FP16.
+
+| Forced inputs | P4 arrays | First FP16 rows | Last FP16 rows | Relative logit L2 | Greedy changes |
+|---|---|---:|---:|---:|---:|
+| Prompt cycle | K,V | 0 | 1024 | 0.46308 | 0/128 |
+| Prompt cycle | K,V | 256 | 1024 | 0.41678 | 1/128 |
+| Intact greedy trajectory | K,V | 0 | 1024 | 0.52713 | 2/128 |
+| Intact greedy trajectory | K | 0 | 1024 | 0.54028 | 2/128 |
+| Intact greedy trajectory | V | 0 | 1024 | 0.13027 | 1/128 |
+| Intact greedy control | None | 0 | 3968 | 0 | 0/8 |
+
+Packing only K or only V would use 107,274,240 bytes for this prompt.
+For both K-only and joint compression the first greedy disagreement
+was at zero-based step 72 (1054 versus 1053). With V alone it was at
+step 80 (2744 versus 54288). This rejects all three tested P4 policies
+for exact generation on this checkpoint. Production keeps FP16 KV.
 
 ## Prefill acceptance criteria
 

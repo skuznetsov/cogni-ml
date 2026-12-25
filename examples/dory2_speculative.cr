@@ -56,12 +56,13 @@ end
 
 begin
   model = ""
-  ids = [] of Int32
+  raw_ids = ids_file = nil
   loops, draft_loops, tokens, window, warmup, repeat = 4, 1, 32, 4, 1, 3
   parser = OptionParser.new do |p|
-    p.banner = "Usage: dory2_speculative --model FILE --ids LIST [options]"
+    p.banner = "Usage: dory2_speculative --model FILE (--ids LIST | --ids-file FILE) [options]"
     p.on("--model FILE", "Dory 2.0 GGUF") { |v| model = v }
-    p.on("--ids LIST", "Comma separated prompt IDs") { |v| ids = v.split(',').map(&.strip.to_i) }
+    p.on("--ids LIST", "Comma-separated prompt IDs") { |v| raw_ids = v }
+    p.on("--ids-file FILE", "Read comma-separated prompt token IDs") { |v| ids_file = v }
     p.on("--loops N", "Target depth, 2 or 4 (default 4)") { |v| loops = v.to_i }
     p.on("--draft-loops N", "Draft depth, 1 or 2 (default 1)") { |v| draft_loops = v.to_i }
     p.on("--tokens N", "Maximum generated tokens including EOS (default 32)") { |v| tokens = v.to_i }
@@ -73,12 +74,14 @@ begin
     p.unknown_args { |before, after| raise ArgumentError.new("Unexpected arguments") unless before.empty? && after.empty? }
   end
   parser.parse
-  raise ArgumentError.new(parser.to_s) if model.empty? || ids.empty?
+  raise ArgumentError.new(parser.to_s) if model.empty? || raw_ids.nil? == ids_file.nil?
+  ids = (ids_file ? File.read(ids_file.not_nil!) : raw_ids.not_nil!).split(',').map(&.strip.to_i)
+  raise ArgumentError.new("Empty prompt") if ids.empty?
   raise ArgumentError.new("Invalid prompt token") unless ids.all? { |id| 0 <= id < 131072 }
   raise ArgumentError.new("Invalid target or draft depth") unless loops.in?({2, 4}) && draft_loops.in?(1..2) && draft_loops < loops
   raise ArgumentError.new("Invalid speculative window") unless window.in?(1..PredictionSession::MAX_PREDICTIONS)
   raise ArgumentError.new("Invalid benchmark counts") unless warmup >= 0 && repeat > 0
-  raise ArgumentError.new("Prompt and generation must fit in 4096 positions") unless tokens > 0 && ids.size <= 4096 - tokens
+  raise ArgumentError.new("Prompt and generation exceed context") unless tokens > 0 && ids.size <= Session::MAX_CONTEXT - tokens
   context = ids.size + tokens
 
   lease = ML::Metal::ProcessLease.acquire

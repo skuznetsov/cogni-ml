@@ -87,17 +87,19 @@ begin
   warmup, repeat = 1, 3
   bench = chat = show_ids = strict_prefill = ngram = first_pass = queued = false
   thinking = true
-  prompt = ids = continuation = messages = nil
+  prompt = ids = continuation = messages = prompt_file = ids_file = nil
   parser = OptionParser.new do |p|
-    p.banner = "Usage: dory2 --model FILE (--prompt TEXT | --messages FILE | --ids ID,ID,...) [options]"
+    p.banner = "Usage: dory2 --model FILE (--prompt TEXT | --prompt-file FILE | --messages FILE | --ids ID,ID,... | --ids-file FILE) [options]"
     p.on("--model FILE", "Dory 2.0 4B BF16 or Q4_K_M GGUF") { |v| model = v }
     p.on("--prompt TEXT", "Raw text, or a user turn with --chat") { |v| prompt = v }
+    p.on("--prompt-file FILE", "Read prompt text from a file") { |v| prompt_file = v }
     p.on("--chat", "Wrap --prompt in the checkpoint chat template") { chat = true }
     p.on("--messages FILE", "JSON array of text chat messages with role and content") { |v| messages = v }
     p.on("--no-thinking", "Close the thinking tag in the chat prompt") { thinking = false }
     p.on("--ids LIST", "Exact comma-separated input IDs") { |v| ids = parse_ids(v) }
+    p.on("--ids-file FILE", "Read comma-separated input IDs from a file") { |v| ids_file = v }
     p.on("--loops L", "Loop count 1..4 (default 2)") { |v| loops = v.to_i }
-    p.on("--ctx N", "KV capacity 1..4096 (default 4096)") { |v| context = v.to_i }
+    p.on("--ctx N", "KV capacity 1..#{Session::MAX_CONTEXT} (default 4096)") { |v| context = v.to_i }
     p.on("--strict-prefill", "Keep single-token FP32 reductions and serial attention") { strict_prefill = true }
     p.on("--chunk N", "Prefill limit 1..#{Session::MAX_CHUNK} (Q4_K_M defaults to #{Session::MAX_CHUNK}, BF16/strict to #{Session::REFERENCE_CHUNK} with a 1024 cap)") { |v| requested_chunk = v.to_i }
     p.on("--tokens N", "Maximum generated tokens including EOS (default 32)") { |v| limit = v.to_i }
@@ -115,8 +117,15 @@ begin
     p.unknown_args { |before, after| raise ArgumentError.new("Unexpected arguments") unless before.empty? && after.empty? }
   end
   parser.parse
-  raise ArgumentError.new(parser.to_s) if model.empty? || {prompt, ids, messages}.count { |v| !v.nil? } != 1
-  raise ArgumentError.new("--chat requires --prompt") if chat && !prompt
+  raise ArgumentError.new(parser.to_s) if model.empty? || {prompt, prompt_file, ids, ids_file, messages}.count { |v| !v.nil? } != 1
+  raise ArgumentError.new("Dory2 context must be in 1..#{Session::MAX_CONTEXT}") unless context.in?(1..Session::MAX_CONTEXT)
+  if file = prompt_file
+    prompt = File.read(file)
+  end
+  if file = ids_file
+    ids = parse_ids(File.read(file))
+  end
+  raise ArgumentError.new("--chat requires --prompt or --prompt-file") if chat && !prompt
   raise ArgumentError.new("--no-thinking requires chat") unless thinking || chat || messages
   raise ArgumentError.new("Use --bench with --ids and --decode-ids") if bench != !continuation.nil? || (bench && !ids)
   raise ArgumentError.new("--ngram requires free-running generation") if bench && ngram

@@ -73,16 +73,17 @@ end
 
 begin
   model = ""
-  prompt = [] of Int32
+  raw_ids = ids_file = nil
   loops, tokens, warmup, repeat, max_rows = 2, 256, 1, 3, 8
   drafter = "ngram"
   fixed_window = false
   rest_ms = 0
   context = nil.as(Int32?)
   parser = OptionParser.new do |p|
-    p.banner = "Usage: dory2_ngram_bench --model FILE --ids LIST [options]"
+    p.banner = "Usage: dory2_ngram_bench --model FILE (--ids LIST | --ids-file FILE) [options]"
     p.on("--model FILE", "Dory 2.0 GGUF") { |v| model = v }
-    p.on("--ids LIST", "Comma-separated prompt token IDs") { |v| prompt = v.split(',').map(&.strip.to_i) }
+    p.on("--ids LIST", "Comma-separated prompt token IDs") { |v| raw_ids = v }
+    p.on("--ids-file FILE", "Read comma-separated prompt token IDs") { |v| ids_file = v }
     p.on("--loops N", "Loop count 1..4 (default 2)") { |v| loops = v.to_i }
     p.on("--drafter NAME", "ngram, first-pass, or queued (default ngram)") { |v| drafter = v }
     p.on("--fixed-window", "Disable adaptive first-pass window sizing") { fixed_window = true }
@@ -97,7 +98,9 @@ begin
     p.unknown_args { |before, after| raise ArgumentError.new("Unexpected arguments") unless before.empty? && after.empty? }
   end
   parser.parse
-  raise ArgumentError.new(parser.to_s) if model.empty? || prompt.empty?
+  raise ArgumentError.new(parser.to_s) if model.empty? || raw_ids.nil? == ids_file.nil?
+  prompt = (ids_file ? File.read(ids_file.not_nil!) : raw_ids.not_nil!).split(',').map(&.strip.to_i)
+  raise ArgumentError.new("Empty prompt") if prompt.empty?
   raise ArgumentError.new("Invalid prompt token") unless prompt.all? { |id| 0 <= id < 131072 }
   raise ArgumentError.new("Invalid loop count") unless loops.in?(1..4)
   raise ArgumentError.new("Invalid drafter") unless drafter.in?("ngram", "first-pass", "queued")
@@ -106,9 +109,9 @@ begin
   raise ArgumentError.new("Invalid benchmark counts") unless tokens >= 2 && warmup >= 0 && repeat > 0
   raise ArgumentError.new("Invalid rest interval") if rest_ms < 0
   raise ArgumentError.new("Invalid max rows") unless max_rows.in?(1..8)
-  raise ArgumentError.new("Prompt and generation exceed 4096 positions") if tokens > 4096 || prompt.size > 4096 - tokens + 1
+  raise ArgumentError.new("Prompt and generation exceed context") if prompt.size > Session::MAX_CONTEXT - tokens + 1
   capacity = (context || (prompt.size + tokens - 1)).not_nil!
-  raise ArgumentError.new("Invalid context capacity") unless capacity.in?(1..4096) && capacity >= prompt.size + tokens - 1
+  raise ArgumentError.new("Invalid context capacity") unless capacity.in?(1..Session::MAX_CONTEXT) && capacity >= prompt.size + tokens - 1
 
   lease = ML::Metal::ProcessLease.acquire
   begin

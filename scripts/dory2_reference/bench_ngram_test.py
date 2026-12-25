@@ -52,7 +52,8 @@ class BenchmarkTest(unittest.TestCase):
         self.assertEqual(stderr.getvalue(), "")
 
     def test_invalid_drafter_options_fail_before_gpu_preflight(self):
-        for options in (["--fixed-window"], ["--drafter", "first-pass", "--loops", "1"],
+        for options in (["--fixed-window"], ["--ctx", "262145"], ["--tokens", "262145"],
+                        ["--drafter", "first-pass", "--loops", "1"],
                         ["--drafter", "queued", "--fixed-window"],
                         ["--drafter", "first-pass", "--max-rows", "9"]):
             with self.subTest(options=options), patch.object(bench.sys, "argv", ["bench", "model", "--ids", "1", *options]):
@@ -61,6 +62,21 @@ class BenchmarkTest(unittest.TestCase):
                         bench.main()
                 self.assertEqual(error.exception.code, 2)
                 preflight.assert_not_called()
+
+    def test_large_context_keeps_prompt_file_out_of_argv(self):
+        argv = ["bench", "model", "--ids-file", "prompt.ids", "--ctx", "262144"]
+        with patch.object(bench.sys, "argv", argv), patch.object(bench, "gpu_preflight"), \
+                patch.object(bench, "read_ids", return_value=["42"] * 65536), \
+                patch.object(bench.gpu_clock, "observe"), patch.object(bench.subprocess, "run") as run, \
+                patch.object(bench.gpu_clock, "summarize", return_value=(1398, 8, .9, 99.9)), \
+                contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            run.return_value.returncode = 0
+            run.return_value.stdout = output(repeat=3).replace("position=12 ", "position=65544 ")
+            bench.main()
+        command = run.call_args.args[0]
+        self.assertNotIn("--ids", command)
+        self.assertEqual(str(command[command.index("--ids-file") + 1]), "prompt.ids")
+        self.assertEqual(command[command.index("--ctx") + 1], "262144")
 
     def test_rest_budget_and_native_option(self):
         # Four pairs including warmup would spend the entire timeout resting.

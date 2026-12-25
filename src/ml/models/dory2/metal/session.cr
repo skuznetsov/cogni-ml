@@ -3,6 +3,7 @@ require "./ops"
 module ML::Dory2::Metal
   # One request per session. Shared weights must outlive the session.
   class Session
+    MAX_CONTEXT     = Config::CONTEXT_4B
     MAX_CHUNK       = Rows::MAX_COUNT
     REFERENCE_CHUNK =  256
     private REFERENCE_LIMIT = 1024
@@ -37,12 +38,19 @@ module ML::Dory2::Metal
 
     def initialize(@weights : Weights, loops : Int32 = 2, @context : Int32 = 4096, *, @strict_prefill : Bool = false)
       @layout = @weights.inspector.config.layout(loops, CacheMode::PerLoop)
-      raise ArgumentError.new("Dory2 context must be in 1..4096") unless @context.in?(1..4096)
+      raise ArgumentError.new("Dory2 context must be in 1..#{MAX_CONTEXT}") unless @context.in?(1..MAX_CONTEXT)
       @default_chunk = !@strict_prefill && @weights.inspector.quantized? ? MAX_CHUNK : REFERENCE_CHUNK
       @weights.acquire_session
       begin
         @argmax = Argmax.new(131072)
-        @layout.kv_slots.times { @kv << allocate(1024 * @context) }
+        # At 256K each slot occupies 1 GiB. Check the aggregate in 64 bits
+        # before allocating any of the per-loop cache buffers.
+        slot_bytes = @context.to_i64 * Ops::KV_BYTES_PER_TOKEN
+        device = ML::Metal::Device.instance
+        if slot_bytes * @layout.kv_slots > device.recommended_working_set_size - device.current_allocated_size
+          raise IO::Error.new("Insufficient Metal working set for Dory2 KV cache")
+        end
+        @layout.kv_slots.times { @kv << allocate((slot_bytes // sizeof(Float32)).to_i32) }
         @layout.state_slots.times { @gdp << GDPBlock.new(fused: true) }
         # Eight rows also cover split attention and speculative verification.
         reserve_rows(8)
@@ -95,7 +103,11 @@ module ML::Dory2::Metal
       fresh = {} of Symbol => View
       begin
         widths.each do |key, width|
-          fresh[key] = View.new(ML::MetalBuffer.new(width.to_i64 * capacity * 4, ML::StorageMode::Private))
+          count_floats = width.to_i64 * capacity
+          if key == :workspace && @context > 4096
+            count_floats = Math.max(count_floats, Math.min(capacity, Ops::FLASH_PARTIAL_ROWS).to_i64 * Ops::ATTENTION_PARTIAL_FLOATS)
+          end
+          fresh[key] = View.new(ML::MetalBuffer.new(count_floats * 4, ML::StorageMode::Private))
         end
       rescue ex
         fresh.each_value { |view| view.buffer.release }
@@ -136,6 +148,26 @@ module ML::Dory2::Metal
     private def forward_command(tokens : Array(Int32), pos : Int32, output : OutputRows, trace : Bool,
                                 stop : Int32, & : Ops ->) : Nil
       n = tokens.size
+      # A wide prefill over a long prefix can exceed the macOS command
+      # watchdog. Keep the row tiling and the KV prefix intact. Complete
+      # each attention visit before submitting the next group of layers.
+      if n > 1 && pos + n > 4096
+        first = 0
+        stop.times do |index|
+          next unless @layout.layers[index].kind.attention?
+          command do |op|
+            op.embed(tokens, rows(:hidden, n)) if first == 0
+            forward_layers(op, pos, n, :all, trace, first, index + 1)
+          end
+          first = index + 1
+        end
+        command do |op|
+          op.embed(tokens, rows(:hidden, n)) if first == 0
+          forward_layers(op, pos, n, output, trace, first, stop)
+          yield op
+        end
+        return
+      end
       split = 0
       if n == 1 && !trace && !@strict_prefill && @weights.inspector.quantized?
         split = @weights.inspector.config.input_layers
@@ -370,6 +402,19 @@ module ML::Dory2::Metal
       @argmax.not_nil!.encode(op.encoder, ArgmaxView.new(logits.buffer, logits.offset, logits.size))
     end
 
+    # An attention visit occupies a whole command. Bound both its preceding
+    # layer stack and its query/key work, including on an interactive GPU.
+    # Halving keeps wide chunks on the original 64-row GEMM tile boundaries.
+    private def bounded_rows(count : Int32) : Int32
+      return count if @position + count <= 4096
+      limit = 256
+      pairs = @strict_prefill ? 4 * 1024 * 1024 : 32 * 1024 * 1024
+      while limit * (@position + limit) > pairs
+        limit //= 2
+      end
+      Math.min(count, limit)
+    end
+
     # Append a known continuation. Only the final row needs the vocabulary head.
     # The bounded command size keeps long prompts from building an unbounded graph.
     def append(ids : Array(Int32), chunk : Int32 = @default_chunk, *, trace : Bool = false) : Int32
@@ -387,7 +432,7 @@ module ML::Dory2::Metal
         limit = @default_chunk == REFERENCE_CHUNK ? Math.min(chunk, REFERENCE_LIMIT) : chunk
         while offset < ids.size
           remaining = ids.size - offset
-          count = Math.min(limit, remaining)
+          count = bounded_rows(Math.min(limit, remaining))
           # Only the wide quantized path can absorb a final full GEMM tile.
           # Preserve shorter tails that select a different reduction.
           aligned_end = limit == MAX_CHUNK && count == remaining && count % 64 == 0
