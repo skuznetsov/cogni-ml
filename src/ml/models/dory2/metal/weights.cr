@@ -19,8 +19,9 @@ module ML::Dory2::Metal
 
     SPARSE_DOWN = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/sparse_down.metal") }}
     private DOWN_BYTES  = 3072_i64 * 48 * 210
-    # Two 24-bit masks per tile mark nonfinite scales.
-    private PACKED_BYTES = DOWN_BYTES + (3072 // 32) * 8
+    # 64 words of codes and signed scales, one half d per block and
+    # two 24-bit masks per 32-row tile for nonfinite d values.
+    private PACKED_BYTES = 3072_i64 * 48 * 258 + (3072 // 32) * 8
 
     def initialize(path : String)
       @inspector = Inspector.new(path)
@@ -79,14 +80,18 @@ module ML::Dory2::Metal
       @views[name]
     end
 
-    # The early FFNs and two gated tail layers have sparse input windows.
-    # The intervening loop layers generally need almost all their windows.
+    # The kernel transposes one 32-by-32 tile of partial sums per group.
+    SPARSE_THREADS = 32 * 32
+
+    # Pack each physical Q6_K FFN once, including both uses in the loop.
     # The original GGUF remains available for prefill and strict projection.
     # Queued sessions sharing this owner also share one immutable allocation.
     def prepare_sparse_down : Nil
       raise IO::Error.new("Closed Dory2 weights") if @base.null?
       return unless @sparse_down.empty? && @inspector.quantized?
-      names = {1, 3, 6, 8, 10, 13, 40, 47}.map { |i| "blk.#{i}.ffn_down.weight" }.select do |name|
+      # Keep the sparsest windows first when the optional cache is capped.
+      priority = [1, 3, 6, 8, 10, 13, 40, 47, 15, 34]
+      names = (priority | Inspector::Q6_K_FFN_DOWN).map { |i| "blk.#{i}.ffn_down.weight" }.select do |name|
         tensor = @inspector.tensor(name)
         tensor.type.q6_k? && tensor.dims == [12288_i64, 3072_i64] &&
           @views[name].size == DOWN_BYTES && @views[name].offset % 16 == 0
@@ -95,7 +100,6 @@ module ML::Dory2::Metal
       device = ML::Metal::Device.instance
       available = Math.min(WeightPlatform.gs_max_buffer_length,
         device.recommended_working_set_size - device.current_allocated_size)
-      # Prioritize the earliest, sparsest layers on smaller devices.
       return if available < PACKED_BYTES
       names = names.first(Math.min(names.size, available // PACKED_BYTES).to_i32)
       size = PACKED_BYTES * names.size
@@ -108,7 +112,7 @@ module ML::Dory2::Metal
         down = ML::Metal::PipelineCache.get_or_compile("dory2_sparse_down", SPARSE_DOWN)
         gated = ML::Metal::PipelineCache.get_or_compile("dory2_sparse_down_residual", SPARSE_DOWN)
         return unless {pack, mask, down, gated}.all? { |p| p.thread_execution_width == 32 && p.max_total_threads_per_threadgroup >= 32 } &&
-                      down.max_total_threads_per_threadgroup >= 256 && gated.max_total_threads_per_threadgroup >= 256
+                      down.max_total_threads_per_threadgroup >= SPARSE_THREADS && gated.max_total_threads_per_threadgroup >= SPARSE_THREADS
         buffer = ML::MetalBuffer.new(size, ML::StorageMode::Private)
       rescue
         return

@@ -308,12 +308,12 @@ module ML::Dory2::Metal
       scratch
     end
 
-    # The serial encoder consumes these 32 masks before the GDP workspace
+    # The serial encoder consumes all 32 sets of masks before GDP scratch
     # can be reused. Leave unrelated or overlapping views on the dense path.
     private def sparse_down?(name : String, input : View, output : View, gate : View? = nil) : Bool
       packed = @weights.sparse_down?(name)
       scratch = @tile_scratch
-      return false unless packed && scratch && scratch.size >= 32 * 4 && scratch.offset % 16 == 0 &&
+      return false unless packed && scratch && scratch.size >= 32 * 16 && scratch.offset % 16 == 0 &&
                           scratch.buffer.storage_mode == ML::StorageMode::Private
       return false if {input, output, packed, @weights[name]}.any? { |v| v.buffer == scratch.buffer }
       return false if gate && gate.buffer == scratch.buffer
@@ -323,13 +323,13 @@ module ML::Dory2::Metal
       scratch.bind(@encoder, 1, ML::Metal::BufferAccess::Write)
       @encoder.dispatch_threadgroups({32, 1, 1}, {32, 1, 1})
       kernel = gate ? "dory2_sparse_down_residual" : "dory2_sparse_down"
-      set_simd_pipeline(kernel, Weights::SPARSE_DOWN, 256)
+      set_simd_pipeline(kernel, Weights::SPARSE_DOWN, Weights::SPARSE_THREADS)
       packed.bind(@encoder, 0)
       input.bind(@encoder, 1)
       output.bind(@encoder, 2, gate ? ML::Metal::BufferAccess::ReadWrite : ML::Metal::BufferAccess::Write)
       scratch.bind(@encoder, 3)
       gate.try &.bind(@encoder, 4)
-      @encoder.dispatch_threadgroups({3072 // 32, 1, 1}, {256, 1, 1})
+      @encoder.dispatch_threadgroups({3072 // 32, 1, 1}, {Weights::SPARSE_THREADS, 1, 1})
       true
     end
 

@@ -488,6 +488,9 @@ above is a second, explicit choice of weights. The inspector requires GGUF
 file type 15, quantization version 2 and the exact 4B inventory including
 the Q6_K output head, 14 promoted value projections and 17 promoted MLP
 down projections. It rejects other mixtures and incomplete 256-value blocks.
+Queued decode can reuse a [four-code Q6_K cache](#four-code-q6_k-ffn-down-on-m2-max)
+for these down projections. The full cache needs 616.79 MiB of additional
+Metal storage. The original GGUF remains available for dense fallback.
 
 The [dispatcher](../src/ml/models/dory2/metal/ops.cr) uses the shared
 [Q4_K embedding and GEMV](../src/ml/metal/kernels/shared/gemm_q4k.metal)
@@ -3306,6 +3309,137 @@ the shared Q4_K kernel on the 9B model's 4096 × 12288 FFN up matrix.
 Maximum absolute error against its CPU reference was 3.28 × 10⁻⁷.
 Repeat the comparisons after changing the checkpoint, GPU, Metal
 compiler, cache layout or projection geometry.
+
+### Four-code Q6_K FFN down on M2 Max
+
+At `38ee9654` the nine Q6_K down matrices in the repeated stack
+(layers 15, 17, 20, 22, 24, 27, 29, 31 and 34) still ran dense
+twice per L=2 decode step. In the same [16-step trace](#grouped-gdp-and-sparse-q6_k-down-on-m2-max)
+191,065 of 221,184 sixteen-value windows contained a nonzero
+(86.38%). Only 356,390 of their 884,736 four-value groups did
+(40.28%). All 2,506,752 half scales in the 17 Q6_K matrices were finite.
+
+The [packer](../src/ml/metal/kernels/dory2/sparse_down.metal) stores
+four adjacent six-bit codes and their original signed scale in one
+32-bit word. Across 32 output rows, each participating SIMD group
+reads a contiguous 128 bytes per active group. The half scale stays
+unchanged. Replicating the signed scales expands each 210-byte
+block to 258 bytes. There is no requantization. The [mask dispatch](../src/ml/models/dory2/metal/ops.cr)
+borrows 512 bytes of private GDP scratch for four masks per lane.
+Only groups of four positive zeros can be skipped. Negative zero,
+nonfinite activations and nonzero magnitudes outside [2⁻⁶⁴, 2⁶⁴]
+force every block for that lane. A nonfinite block scale forces
+its block across the tile. Each of 32 SIMD groups computes one
+original reduction lane for 32 rows. A threadgroup transpose
+restores the dense order before `simd_sum`.
+
+For the 18 previously dense calls, the original weights occupy
+557.38 MB per step counting each use of a matrix once. On the trace
+the shader requests 273.71 MB of code-and-scale words plus 73.37 MB
+of half scales per step, counting the latter once per active window
+and output row. This gives 347.08 MB even with repeated half reads.
+These are logical weight bytes. The calculation excludes masks,
+activations, cache lines and hardware reuse. Physical DRAM traffic
+was not measured. A new capture matched all 528 squared-ReLU vectors
+from the earlier trace bit for bit.
+
+The [optional cache](../src/ml/models/dory2/metal/weights.cr) now holds
+up to 17 physical matrices in 646,755,072 bytes (616.79 MiB), up
+399,022,848 bytes from the eight-matrix cache. Constrained devices
+prioritize the original eight layers, then 15 and 34. Missing space,
+unsupported 1,024-thread groups or unsuitable scratch leave the
+original GGUF path available. Multirow prefill and strict projection
+use the mapped weights.
+
+For an isolated test, replay all 288 inputs (16 steps × 18 calls)
+with deterministic gates and residuals. Alternate dense and sparse
+as in the [gated replay](#aligned-ffn-up-and-gated-sparse-down-on-m2-max). Each timed
+round sums 27 serial command buffers of 256 calls including masks
+where applicable. Rest 7.5 seconds between rounds. Run one warmup
+and three measured rounds per path, then repeat with the initial
+order reversed. All output bits matched after each round. Two dense
+rounds lacked sufficient frequency coverage in the reversed series.
+
+| Replay | Best dense µs @ MHz | Best sparse µs @ MHz | Time saved |
+|:---|---:|---:|---:|
+| First | 89.234 @ 1392.12 | 79.097 @ 1398.00 | 11.36% |
+| Reversed | 93.193 @ 1392.60 | 79.160 @ 1398.00 | 15.06% |
+
+In a [24-step diagnostic profile](#four-key-lookahead-for-short-q4_k_m-attention-on-m2-max)
+the 432 dense gated dispatches disappeared. The new kernel handled
+480 gated and 144 ungated calls. Mask dispatches rose from 192 to
+624 and total dispatches from 13,656 to 14,088. The Q6_K FFN down
+kernels including their masks consumed 52.19 million sampled ticks
+versus 55.60 million before (−6.13%). Pass boundaries affect these
+counters. The end-to-end measurements below use unsplit commands.
+
+The mixed GDP projection trials used eight sets of six real matrices,
+with 36 serial commands of 192 calls each per measured round. All four
+output buffers matched bit for bit. Increasing Q6_K V from three to
+six rows per SIMD group cost 97.390 µs versus 95.148 µs at 1398 MHz.
+A different trial interleaved two Q6_K blocks in lane order, with a
+separate array of scales and three aligned 128-byte code planes per
+pair. With the idle check before every repetition it took 93.215 µs
+at 1395.58 MHz versus 95.343 µs at 1393.93 MHz. The 13 V matrices
+would require another 301,916,160 bytes of private storage.
+
+In a full graph trial, adding this layout to the new FFN changed
+prose from 84.37 to 84.09 t/s and code continuation from 85.31
+to 85.63 t/s. All four winners ran at 1398 MHz using the generation
+protocol below, one series and opposite launch orders across prompts.
+Given the mixed results and memory cost, GDP retains its original
+layout. No GDP traffic reduction is claimed.
+
+For [free generation](#aligned-ffn-up-and-gated-sparse-down-on-m2-max),
+compare Crystal 1.22.3 release builds against `38ee9654` on the same
+Apple M2 Max with Q4_K_M, L=2 and context 512. Use queued greedy
+without drafting. After one warmup per process, run three measured
+resets. Rest at least five seconds. Require three consecutive GPU
+samples at or below 10% before launching each process and again
+before each timed repetition. Monitor device usage throughout. Time
+160 steps of `greedy(161)` through the drain, excluding preparation,
+prefill and the first prediction. Check every ID, the final position
+and the last logits in every run. Start with the baseline for new code
+and story, and the updated build for the other two prompts. Reverse
+every pair for the second series.
+
+Each cell reports the fastest eligible t/s and its active GPU MHz.
+Reject missing readings and frequencies below 1370 MHz. The final
+column compares the best eligible times per build across both series
+before rounding.
+
+| Prompt | Base 1 | Updated 1 | Base 2 | Updated 2 | Best vs best |
+|:---|---:|---:|---:|---:|---:|
+| New code | 83.14 @ 1398 | 83.74 @ 1398 | 81.92 @ 1398 | 83.92 @ 1398 | +0.93% |
+| Prose | 82.65 @ 1398 | 83.27 @ 1398 | 81.52 @ 1398 | 82.48 @ 1398 | +0.75% |
+| Russian story | 80.40 @ 1398 | 81.52 @ 1398 | 81.68 @ 1398 | 82.23 @ 1398 | +0.67% |
+| Code continuation | 84.81 @ 1398 | 84.99 @ 1398 | 83.67 @ 1398 | 85.19 @ 1398 | +0.45% |
+
+All 48 measured repetitions qualified. One baseline continuation
+launch timed out waiting for idle after warmup, before its first
+measurement. The retry used the same idle threshold with a longer
+wait. All 16 winners reported 100% device-wide GPU busy time, which
+does not establish SIMD occupancy. The updated build won all eight
+pairs. Its fastest run was repetition one of the reversed continuation
+series at 85.19 t/s. The best baseline was repetition three of the
+first continuation series at 84.81 t/s. Gains were below 1% when
+comparing the fastest runs across both series. These measurements
+do not establish a general speedup or 90 t/s.
+
+A separate replay checked both queued output banks and matched
+all 644 IDs and 84,410,368 finite FP32 logits bit for bit against
+the Q4_K_M baseline. BF16 matched its own reference on 17 rows.
+With the cache prepared, the L=1–4 trace matched all 408 tensors and
+24 predictions. The traced path keeps the separate gated residual.
+[Metal tests](../spec/dory2_quant_metal_spec.cr) compare the fused
+path with strict projection and a separate residual for all 11 gated
+matrices. They also check the packed tail, exceptional activation
+masks, nonfinite scale flags, buffer guards and fallback. Injecting
+a corrupt scale or mask into separate builds failed at the first
+output element. Temporary limits of 0, 8 and 10 cached matrices
+produced 0, 192 and 288 mask dispatches in 24 steps, preserving IDs,
+position and final logit bits. Recheck after changing the GPU,
+checkpoint, compiler, packing or dispatch geometry.
 
 ## Initial measurements on M2 Max (`0c14198f`)
 

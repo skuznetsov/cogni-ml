@@ -91,22 +91,22 @@ require "spec"
   end
 
   private def qsparse_masks(data : Array(Float32)) : Array(UInt32)
-    Array(UInt32).new(32) do |lane|
-      mask = 0_u32
-      unsafe = false
-      24.times do |block|
-        4.times do |slot|
-          4.times do |element|
-            bits = data[QPREFIX + qsparse_index(lane, block, slot) + element].unsafe_as(UInt32)
-            magnitude = bits & 0x7fffffff_u32
-            unsafe = true if bits == 0x80000000_u32 || magnitude > 0x5f800000_u32 ||
-                             (magnitude != 0 && magnitude < 0x1f800000_u32)
-            mask |= 1_u32 << block if bits != 0
-          end
-        end
+    # Walk the contiguous input, independently of the shader's gather.
+    masks = Array(UInt32).new(32 * 4, 0_u32)
+    12288.times do |i|
+      bits = data[QPREFIX + i].unsafe_as(UInt32)
+      next if bits == 0
+      block = i // 256
+      lane = (i % 256 // 128) * 16 + (i % 32 // 4) * 2 + block % 2
+      magnitude = bits & 0x7fffffff_u32
+      if magnitude < 0x1f800000_u32 || magnitude > 0x5f800000_u32
+        # Includes negative zero, subnormals and nonfinite inputs.
+        masks.fill(0xffffff_u32, lane * 4, 4)
+      else
+        masks[lane * 4 + i % 128 // 32] |= 1_u32 << (block // 2)
       end
-      unsafe ? 0xffffff_u32 : mask
     end
+    masks
   end
 
   private def qcheck_sparse_masks(scratch : ML::MetalBuffer, data : Array(Float32), used : Bool) : Nil
@@ -116,7 +116,7 @@ require "spec"
       words = copy.read((copy.size // 4).to_i32).map(&.unsafe_as(UInt32))
       guard = 0xa5a5a5a5_u32
       if used
-        words[8, 32].should eq(qsparse_masks(data))
+        words[8, 128].should eq(qsparse_masks(data))
         (words.first(8) + words.last(8)).all? { |v| v == guard }.should be_true
       else
         words.all? { |v| v == guard }.should be_true
@@ -141,15 +141,15 @@ require "spec"
       2.times { buffers << ML::MetalBuffer.from_array(Array(Float32).new(size, QGUARD)) }
       actual, expected = {buffers[-2], buffers[-1]}.map { |buf| qrows(buf, count, 3072, stride) }
       storage = mode == :shared ? ML::StorageMode::Shared : ML::StorageMode::Private
-      buffers << ML::MetalBuffer.new(192_i64, storage)
+      buffers << ML::MetalBuffer.new(576_i64, storage)
       scratch_buffer = buffers.last
-      ML::Metal::Dispatch.execute_blit { |b| b.fill_buffer(scratch_buffer, 0xa5_u8, 0, 192) }
+      ML::Metal::Dispatch.execute_blit { |b| b.fill_buffer(scratch_buffer, 0xa5_u8, 0, 576) }
       masks = case mode
               when :none       then nil
-              when :short      then ML::Dory2::View.new(scratch_buffer, 32_i64, 124_i64)
-              when :misaligned then ML::Dory2::View.new(scratch_buffer, 36_i64, 128_i64)
-              when :alias      then ML::Dory2::View.new(input_buffer, input.storage.offset, 128_i64)
-              else                  ML::Dory2::View.new(scratch_buffer, 32_i64, 128_i64)
+              when :short      then ML::Dory2::View.new(scratch_buffer, 32_i64, 508_i64)
+              when :misaligned then ML::Dory2::View.new(scratch_buffer, 36_i64, 512_i64)
+              when :alias      then ML::Dory2::View.new(input_buffer, input.storage.offset, 512_i64)
+              else                  ML::Dory2::View.new(scratch_buffer, 32_i64, 512_i64)
               end
       cmd = ML::Metal::CommandBuffer.new
       enc = ML::Metal::ComputeEncoder.new(cmd)
@@ -213,16 +213,16 @@ require "spec"
         qrows(buf, 1, 3072, 3072)
       end
       storage = mode == :shared ? ML::StorageMode::Shared : ML::StorageMode::Private
-      buffers << ML::MetalBuffer.new(192_i64, storage)
+      buffers << ML::MetalBuffer.new(576_i64, storage)
       scratch_buffer = buffers.last
-      ML::Metal::Dispatch.execute_blit { |b| b.fill_buffer(scratch_buffer, 0xa5_u8, 0, 192) }
+      ML::Metal::Dispatch.execute_blit { |b| b.fill_buffer(scratch_buffer, 0xa5_u8, 0, 576) }
       scratch = case mode
                 when :none        then nil
-                when :short       then ML::Dory2::View.new(scratch_buffer, 32_i64, 124_i64)
-                when :misaligned  then ML::Dory2::View.new(scratch_buffer, 36_i64, 128_i64)
-                when :alias_gate  then ML::Dory2::View.new(gate_buffer, gate.offset, 128_i64)
-                when :alias_input then ML::Dory2::View.new(input_buffer, input.storage.offset, 128_i64)
-                else                   ML::Dory2::View.new(scratch_buffer, 32_i64, 128_i64)
+                when :short       then ML::Dory2::View.new(scratch_buffer, 32_i64, 508_i64)
+                when :misaligned  then ML::Dory2::View.new(scratch_buffer, 36_i64, 512_i64)
+                when :alias_gate  then ML::Dory2::View.new(gate_buffer, gate.offset, 512_i64)
+                when :alias_input then ML::Dory2::View.new(input_buffer, input.storage.offset, 512_i64)
+                else                   ML::Dory2::View.new(scratch_buffer, 32_i64, 512_i64)
                 end
       cmd = ML::Metal::CommandBuffer.new
       enc = ML::Metal::ComputeEncoder.new(cmd)
@@ -283,14 +283,44 @@ require "spec"
   end
 
   describe "Dory2 native quantized Metal projections" do
-    it "preserves required Q6_K blocks for nonfinite scales across tile boundaries" do
+    it "forces all four Q6_K masks only for lanes with exceptional activations" do
+      pending!("Set DORY2_GPU_TESTS=1") unless ENV["DORY2_GPU_TESTS"]? == "1"
+      lease = ML::Metal::ProcessLease.acquire
+      buffers = [] of ML::MetalBuffer
+      begin
+        data = qsparse_data(:zero, 1)
+        # Infinities, NaN and negative zero each occupy a different slot
+        # and lane. Neighbouring lanes must still skip their zero groups.
+        {0x7f800000_u32, 0xff800000_u32, 0x7fc12345_u32, 0x80000000_u32}.each_with_index do |bits, j|
+          data[QPREFIX + qsparse_index(28 + j, 23, j) + j] = bits.unsafe_as(Float32)
+          data[QPREFIX + qsparse_index(24 + j, 23, j) + j] = 1.0_f32
+        end
+        buffers << ML::MetalBuffer.from_array(data)
+        buffers << ML::MetalBuffer.new(576_i64, ML::StorageMode::Private)
+        input, scratch = buffers
+        ML::Metal::Dispatch.execute_blit { |b| b.fill_buffer(scratch, 0xa5_u8, 0, 576) }
+        mask = ML::Metal::PipelineCache.get_or_compile("dory2_sparse_down_mask", ML::Dory2::Metal::Weights::SPARSE_DOWN)
+        ML::Metal::Dispatch.execute(mask) do |enc|
+          qrows(input, 1, 12288, 12288).storage.bind(enc, 0)
+          ML::Dory2::View.new(scratch, 32_i64, 512_i64).bind(enc, 1, ML::Metal::BufferAccess::Write)
+          enc.dispatch_threadgroups({32, 1, 1}, {32, 1, 1})
+        end
+        qcheck_sparse_masks(scratch, data, true)
+      ensure
+        buffers.each(&.release)
+        lease.close
+      end
+    end
+
+    it "packs four Q6_K codes and a signed scale and preserves exceptional blocks across tiles" do
       pending!("Set DORY2_GPU_TESTS=1") unless ENV["DORY2_GPU_TESTS"]? == "1"
       lease = ML::Metal::ProcessLease.acquire
       buffers = [] of ML::MetalBuffer
       begin
         bytes = 3072_i64 * 48 * 210
+        packed_bytes = 3072_i64 * 48 * 258
         buffers << ML::MetalBuffer.new(bytes)
-        buffers << ML::MetalBuffer.new(bytes + 96 * 8)
+        buffers << ML::MetalBuffer.new(packed_bytes + 96 * 8 + 32)
         raw, packed = buffers
         scales = raw.contents.as(UInt16*)
         scales.clear(bytes // 2)
@@ -298,13 +328,27 @@ require "spec"
          {63, 46, 0x7bff_u16}, {3071, 46, 0xfe01_u16} }.each do |row, block, bits|
           scales[(row * 48 + block) * 105 + 104] = bits
         end
+        # Last row, last block, last four codes. The high nibble of each
+        # low byte and the high pair of each high byte encode 1, 18, 35, 52.
+        last = raw.contents.as(UInt8*) + bytes - 210
+        4.times do |i|
+          last[124 + i] = ((i + 1) << 4).to_u8
+          last[188 + i] = (i << 6).to_u8
+        end
+        last[207] = 0x81_u8
+        guard = Slice.new(packed.contents.as(UInt8*) + packed_bytes + 96 * 8, 32)
+        guard.fill(0xa5_u8)
         pack = ML::Metal::PipelineCache.get_or_compile("dory2_pack_sparse_down", ML::Dory2::Metal::Weights::SPARSE_DOWN)
         ML::Metal::Dispatch.execute(pack) do |enc|
           ML::Dory2::View.new(raw).bind(enc, 0)
           ML::Dory2::View.new(packed).bind(enc, 1, ML::Metal::BufferAccess::Write)
           enc.dispatch_threadgroups({96, 48, 1}, {32, 1, 1})
         end
-        required = Slice.new((packed.contents.as(UInt8*) + bytes).as(UInt32*), 192)
+        tail = packed.contents.as(UInt8*) + packed_bytes
+        (tail - 64 - 4).as(UInt32*).value.should eq(0x81000000_u32 | 1 | (18 << 6) | (35 << 12) | (52 << 18))
+        (tail - 64 - 32 * 258 + 62).as(UInt16*).value.should eq(0xfe01_u16)
+        guard.all? { |v| v == 0xa5_u8 }.should be_true
+        required = Slice.new(tail.as(UInt32*), 192)
         expected = Array(UInt32).new(192, 0_u32)
         expected[0] = expected[3] = 1_u32
         expected[1] = expected[190] = 1_u32 << 23
@@ -321,6 +365,11 @@ require "spec"
       begin
         weights = ML::Dory2::Metal::Weights.new(ENV["DORY2_Q4_GGUF"])
         begin
+          # A session can still use the dense GGUF before any optional packing.
+          uncached = "blk.15.ffn_down.weight"
+          weights.sparse_down?(uncached).should be_nil
+          qsparse_case(weights, uncached, :sparse, 1, :unselected)
+          qsparse_gated_case(weights, uncached, :sparse, :unselected)
           weights.prepare_sparse_down
           names = [1, 3, 6, 8, 10, 13].map { |layer| "blk.#{layer}.ffn_down.weight" }
           first = weights.sparse_down?(names.first).not_nil!
@@ -338,12 +387,8 @@ require "spec"
             qsparse_case(weights, names.first, :sparse, 1, mode)
           end
           qsparse_case(weights, names.first, :sparse, 2, :multi)
-          unselected = "blk.15.ffn_down.weight"
-          weights.inspector.tensor(unselected).type.q6_k?.should be_true
-          weights.sparse_down?(unselected).should be_nil
-          qsparse_case(weights, unselected, :sparse, 1, :unselected)
-          # Later selected FFNs include a per-channel residual gate.
-          {40, 47}.each do |layer|
+          # Every loop and tail Q6_K FFN uses a per-channel residual gate.
+          ML::Dory2::Inspector::Q6_K_FFN_DOWN.select { |i| i > 13 }.each do |layer|
             name = "blk.#{layer}.ffn_down.weight"
             weights.inspector.tensor(name).type.q6_k?.should be_true
             weights.sparse_down?(name).should_not be_nil
