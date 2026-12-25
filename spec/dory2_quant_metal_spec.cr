@@ -379,13 +379,18 @@ require "spec"
         begin
           name = "blk.14.attn_norm.weight"
           scale = weights.inspector.gguf.read_tensor_f32(weights.inspector.tensor(name))
-          {1, 65}.each do |n|
+          {1, 8, 65}.each do |n|
             buffers = [] of ML::MetalBuffer
             begin
               size = 2 * QPREFIX + n * 3072
               x = Array(Float32).new(size) { |i| ((i * 37 + i // 17) % 507 - 253).to_f32 / 257 }
               # A low-energy row makes a change to epsilon observable.
               3072.times { |i| x[QPREFIX + i] *= 0.001_f32 } if n > 1
+              # In a verifier window, let the last of twelve loads per thread
+              # dominate the final row. An omitted tail changes the full norm.
+              if n == 8
+                256.times { |i| x[QPREFIX + n * 3072 - 256 + i] *= 64.0_f32 }
+              end
               buffers << ML::MetalBuffer.from_array(x)
               input = qrows(buffers[0], n, 3072, 3072)
               2.times { buffers << ML::MetalBuffer.from_array(Array(Float32).new(size, QGUARD)) }
