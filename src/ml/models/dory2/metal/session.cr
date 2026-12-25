@@ -109,7 +109,7 @@ module ML::Dory2::Metal
       @scratch_rows = capacity
     end
 
-    private def command(*, decode_rows : Bool = false, & : Ops ->) : Nil
+    private def submit(*, decode_rows : Bool = false, & : Ops ->) : ML::Metal::CommandBuffer
       cmd = ML::Metal::CommandBuffer.new
       begin
         enc = ML::Metal::ComputeEncoder.new(cmd)
@@ -123,7 +123,38 @@ module ML::Dory2::Metal
         raise ex
       end
       cmd.commit
+      cmd
+    end
+
+    private def command(*, decode_rows : Bool = false, & : Ops ->) : Nil
+      cmd = submit(decode_rows: decode_rows) { |op| yield op }
       @gpu_seconds += cmd.wait_gpu_elapsed_seconds? || 0.0
+    end
+
+    # Start the input stack while the CPU encodes the recurrent layers.
+    # Both submissions use the same serial queue. The caller reserves all
+    # scratch before entry and cannot reuse it until both commands finish.
+    private def forward_command(tokens : Array(Int32), pos : Int32, output : OutputRows, trace : Bool,
+                                stop : Int32, & : Ops ->) : Nil
+      n = tokens.size
+      split = 0
+      if n == 1 && !trace && !@strict_prefill && @weights.inspector.quantized?
+        split = @weights.inspector.config.input_layers
+        early = submit do |op|
+          op.embed(tokens, rows(:hidden, 1))
+          forward_layers(op, pos, 1, :all, false, 0, split)
+        end
+      end
+      begin
+        command do |op|
+          op.embed(tokens, rows(:hidden, n)) unless early
+          forward_layers(op, pos, n, output, trace, split, stop)
+          yield op
+        end
+      ensure
+        # Drain the prefix even if encoding or submitting the suffix failed.
+        @gpu_seconds += early.wait_gpu_elapsed_seconds? || 0.0 if early
+      end
     end
 
     # Each (i,L) has a distinct condition. The exit block uses the final i.
@@ -359,10 +390,8 @@ module ML::Dory2::Metal
           count -= count % REFERENCE_CHUNK if count > REFERENCE_CHUNK && !aligned_end
           reserve_rows(count)
           slice = ids[offset, count]
-          command do |op|
-            output = @position + slice.size == finish ? OutputRows::Last : OutputRows::None
-            forward(op, slice, @position, output, trace)
-          end
+          output = @position + slice.size == finish ? OutputRows::Last : OutputRows::None
+          forward_command(slice, @position, output, trace, @layout.layers.size) { }
           @position += count
           offset += count
         end

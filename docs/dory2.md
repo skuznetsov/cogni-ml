@@ -935,9 +935,10 @@ linked only into the diagnostic executable. It runs the L=2 session with
 the [code fixture](#held-out-code-prompt) and forces the first 32 IDs again
 after prefill. It warms up, runs an ordinary control, then repeats the same
 forward pass with [stage timestamps](https://developer.apple.com/documentation/metal/sampling-gpu-data-into-counter-sample-buffers)
-around every dispatch. Each original command still has one completion wait.
-The profiler resolves counters after that wait and checks every vocabulary
-row for finite values and bitwise agreement with the control.
+around every dispatch. The profiler resolves outstanding samples after a
+completion wait. On split decode the suffix wait covers both commands on
+the ordered queue. The subsequent prefix status check has no new samples.
+Every vocabulary row must be finite and bitwise equal to the control.
 
 Use the release link flags from [replay and regression](#replay-and-regression).
 
@@ -2094,7 +2095,11 @@ checkpointing and recovering rejected blocks. The [driver](../scripts/dory2_refe
 requires three consecutive GPU readings at or below 10% before launch.
 It selects the fastest repetition of each mode independently with a measured
 active GPU clock of at least 1370 MHz, at least three complete intervals and
-at least 70% timing coverage. GPU busy time is device-wide.
+at least 70% timing coverage. GPU busy time is device-wide. Use
+`--rest-ms 5000` to pause for five seconds before each mode, including
+warmup, when clocks fall during back-to-back repetitions. The default
+is zero. The pause precedes prefill and lies outside every decode timer.
+It still counts against the driver's 300-second process timeout.
 
 ### Free-running generation on M2 Max
 
@@ -2205,7 +2210,9 @@ The [Metal tests](../spec/dory2_first_pass_spec.cr) force all seven rejection
 positions and a full hit, both draft stops, a split-attention crossing,
 immediate reverification after rejection and deeper loop counts. The
 [row tests](../spec/dory2_verify_rows_spec.cr) cover every width from
-two to eight. The [projection tests](../spec/dory2_quant_metal_spec.cr)
+one to eight. They also inject an error after encoding a suffix, check
+the submitted prefix completed, and require reset before reusing the
+session. The [projection tests](../spec/dory2_quant_metal_spec.cr)
 compare the draft prefix to the ordinary head and check that the rest of
 the buffer is untouched. The tests compare the FP32 bits of each authorized
 vocabulary row, the committed position and a subsequent scalar append. Forced guesses
@@ -2408,6 +2415,133 @@ left no measured margin for a real proposal at 80 t/s. The sequential
 first pass and remaining target work need to get cheaper too. Recheck
 after changing the kernels, exit, controller, prompts, checkpoint or
 device. Exact agreement here is with greedy Q4_K_M on the tested inputs.
+
+### GPU occupancy and single-row GDP on M2 Max
+
+For a hardware counter baseline at `6ce735df`, attach Instruments to the
+warmed L=2 Q4_K_M process with the Metal System Trace template and the
+Metal GPU Counters instrument. Replay the same 96 successive prose inputs
+in each phase. Use a separate untimed prefill and a pause between phases.
+The isolated prefix runs iteration zero and saves its activations. The
+two verifier phases use known inputs with `append_predictions`. The last
+phase runs the real proposal head and substitutes correct guesses for all
+seven candidates. It excludes the cost of rejections.
+
+Export the `gpu-counter-info` and `gpu-counter-value` tables with
+`xctrace export`. Match sample timestamps to each phase using the trace
+start time. Exclude the first and last 60 ms, weight by consecutive
+sample intervals below 100 µs and report the range of the four ring
+means. Coverage was at least 95% in each trimmed interval. The counters
+are device-wide. Profiling perturbs execution, so these intervals supply
+no throughput measurements.
+
+| Phase | Compute Occupancy | ALU Utilization | Buffer Read Limiter | Time below 5% occupancy |
+|:---|---:|---:|---:|---:|
+| Prefix only | 17.1–17.9% | 30.8–32.4% | 55.4–57.7% | 13.6–15.7% |
+| Scalar decode | 18.7–19.5% | 32.2–33.8% | 58.1–60.3% | 11.1–13.4% |
+| Verify 2 rows | 22.9–23.4% | 45.6–47.1% | 73.7–75.2% | 9.2–11.0% |
+| Verify 8 rows | 28.5–28.7% | 57.4–58.2% | 88.4–88.9% | 3.1–3.7% |
+| Full 8-row draft and verify, perfect guesses | 21.5–22.0% | 39.1–40.5% | 65.6–67.2% | 10.6–12.0% |
+
+Compute Occupancy measures concurrent compute SIMD groups relative to
+device capacity. A high GPU busy percentage can coexist with low occupancy.
+The buffer limiter measures attempted loads relative to peak load capacity.
+The external read and write bandwidth counters returned zeros throughout
+these intervals, so the trace cannot establish DRAM saturation.
+
+The scalar GDP path used to dispatch 32 threads for all Q/K heads,
+followed by a barrier. The convolution now normalizes each aligned
+64-element head within its own threadgroup. Repeating the ordered
+sum in each lane preserves the scalar reduction order. For a 384-channel
+post group, one SIMD group caches its twelve SiLU products per lane and
+uses the original lane-zero reduction tree. Other layouts retain the
+separate normalization or the general post kernel as needed.
+
+The final draft token used to issue separate GDP projections because
+it shared a verifier encoder with the target rows. It now gets the same
+grouped Q4_K dispatch as other single-token prefixes, with Q6_K values
+kept separate. In a stage-timestamp replay of 16 prose steps with forced
+correct guesses and the real proposal head, the prefix dispatch count
+fell from 6,552 to 5,664 at width two and from 6,090 to 5,664 at width
+eight. Both widths matched the scalar IDs, final position and final
+FP32 logit bits with and without instrumentation.
+
+For a non-strict, untraced Q4_K_M single token, submit the embedding and
+14 input layers while the CPU encodes the recurrent layers and exit. The
+same split applies to sequential proposals. Both commands use the same
+ordered queue. Wait for both before reading results or reusing storage,
+including when the second command fails to encode. The last pending input
+still shares its command with the batched verifier. BF16, strict mode,
+traced steps and multirow prefill keep the original command boundaries.
+
+Repeat the two scalar phases after both changes with the same inputs,
+counter definitions and 60 ms trim. Time coverage exceeded 99.9% on
+each ring. These rows compare two separate traces. They cannot isolate
+how much of the change came from each optimization.
+
+| Phase after changes | Compute Occupancy | ALU Utilization | Buffer Read Limiter | Time below 5% occupancy |
+|:---|---:|---:|---:|---:|
+| Prefix only | 17.9–18.7% | 33.1–34.7% | 58.1–60.5% | 12.5–14.6% |
+| Scalar decode | 19.8–20.7% | 35.0–36.7% | 62.3–64.6% | 8.5–11.3% |
+
+Time at exactly zero compute occupancy fell from 6.9–10.8% to 4.2–8.5%
+for the prefix and from 5.3–8.6% to 2.3–5.9% for scalar decode. These
+device-wide values include gaps between commands and work by other
+processes. They cannot identify a count of idle physical cores.
+
+For each ablation, save the L=2 state after the first 256 IDs of the code
+fixture. Replay the next 80 greedy inputs in the same session, rotating the
+order after one warmup. Check all predictions and finite FP32 vocabulary
+bits before timing. Select the fastest of three wall-time repetitions
+per arm with a measured active GPU clock of at least 1370 MHz. Pause
+outside the timer for three seconds per arm in the GDP comparison and
+four seconds in the split comparison. Background CPU load varied between
+series. Compare within each series only.
+
+| Scalar replay | Variant | t/s | MHz |
+|:---|:---|---:|---:|
+| GDP | Separate normalization and general post | 60.10 | 1394.2 |
+| GDP | Fused normalization and specialized post | 62.30 | 1396.1 |
+| Submission with both GDP changes | Single command | 67.25 | 1395.5 |
+| Submission with both GDP changes | Split after six layers | 67.86 | 1377.3 |
+| Submission with both GDP changes | Split after 14 layers | 68.59 | 1398.0 |
+
+The same 80-row verifier check rejected changing Q6_K to packed code
+and scale loads. Pairs fell from 81.18 t/s at 1384.1 MHz to 78.54 at
+1390.0 MHz. Eight rows fell from 100.85 at 1384.5 MHz to 95.89 at
+1386.4 MHz. Swapping the grid axes as well did not recover either loss.
+Vectorizing Q4_K activation loads gave 88.05 t/s at 1390.0 MHz on pairs
+versus 86.70 at 1380.5 MHz, with no qualifying eight-row control.
+Neither experiment changes the shared projection kernels.
+
+Against `6ce735df`, a separate release replay checked the initial
+prediction and 160 greedy successors on each of the three prompts above.
+All 483 Q4_K_M IDs and all 63,307,776 finite FP32 logit values matched
+bit for bit, as did the final positions. A separate BF16 comparison with
+the previous BF16 build matched all 17 prose rows. These are within-model
+regression tests. They do not establish equivalence between quantizations.
+
+The [whole-graph profiler](#whole-graph-gpu-profile) with 256 prompt
+tokens and four decode steps matched all five vocabulary rows against
+its uninstrumented control. The new scalar graph issued 770 dispatches
+per step. Q6_K FFN down accounted for 16.67% of sampled decode ticks,
+Q4_K FFN up for 14.33% and the grouped Q4_K GDP projection for 12.69%.
+These shares include instrumentation overhead and exclude CPU work.
+
+For free generation, repeat the paired first-pass benchmark above with
+`--tokens 161 --warmup 1 --repeat 3 --max-rows 8 --rest-ms 5000`.
+The first qualifying new-code series used an equivalent local five-second
+pause before each reset or prime, before the option was added. The winning
+160-step intervals were 100% GPU busy to the reported precision. Greedy
+reached 69.25 t/s at 1397.9 MHz and adaptive drafting reached 67.28 t/s
+at 1396.9 MHz. The latter accepted two of three proposals, rolled back
+once and stopped drafting. All four pairs including warmup matched on
+every generated ID, final position and final vocabulary bits. A later
+back-to-back comparison with `6ce735df` had no qualifying greedy interval
+in either build. The new prose and Russian story runs also failed the
+clock filter. Those runs passed all pairing and logit checks. The absolute
+speeds above do not establish a matched end-to-end gain over that revision
+or reach the 80 t/s target.
 
 ## Initial measurements on M2 Max (`0c14198f`)
 

@@ -328,7 +328,9 @@ module ML::Dory2::Metal
     # handles it in place, while decode uses the dedicated Q6_K GEMV.
     def gdp_projections(prefix : String, input : Rows, mixed : Rows, z : Rows, alpha : Rows, beta : Rows) : Nil
       quant = @weights.inspector.quantized?
-      small_decode = @decode_rows && quant && input.count.in?(2..8)
+      # A verifier can finish the last single-token draft prefix on the
+      # same encoder as the multirow target. Keep its projections grouped.
+      small_decode = @decode_rows && quant && input.count.in?(1..8)
       if @strict_prefill || (@decode_rows && !small_decode) || (input.count == 1 && !quant)
         project(prefix + "attn_v.weight", input, mixed.slice(0, 9216))
         project(prefix + "attn_k.weight", input, mixed.slice(9216, 1536))

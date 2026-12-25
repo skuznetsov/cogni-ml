@@ -132,12 +132,20 @@ require "../view"
 
         # Compile every pipeline before mutating the persistent buffers.
         conv_pipeline = pipeline("dory2_gdp_conv")
-        norm_pipeline = pipeline("dory2_gdp_norm_qk")
+        # The barrier in the convolution must see either a full Q/K head
+        # or no Q/K lanes at all. Keep the separate pass for other layouts.
+        key_start = c.steps * c.value_dim
+        fused_norm = @fused && c.key_size == 64 && key_start % 64 == 0 && conv_pipeline.max_total_threads_per_threadgroup >= 64
+        norm_pipeline = pipeline("dory2_gdp_norm_qk") unless fused_norm
         delta_pipeline = pipeline(@fused ? "dory2_gdp_delta_simd" : "dory2_gdp_delta")
         if @fused && (delta_pipeline.thread_execution_width != 32 || delta_pipeline.max_total_threads_per_threadgroup < 32)
           raise "Fused Dory2 GDP requires 32-lane SIMD groups"
         end
-        post_pipeline = pipeline("dory2_gdp_post")
+        fast_post = @fused && c.value_dim // c.key_heads == 384
+        post_pipeline = pipeline(fast_post ? "dory2_gdp_post_384" : "dory2_gdp_post")
+        if fast_post && (post_pipeline.thread_execution_width != 32 || post_pipeline.max_total_threads_per_threadgroup < 32)
+          raise "Fused Dory2 GDP post requires a 32-lane SIMD group"
+        end
         reset(encoder) unless @initialized
 
         conv = workspace.slice(0, c.mixed_dim)
@@ -152,18 +160,21 @@ require "../view"
         encoder.set_buffer(convolution_trace ? convolution_trace.buffer : conv.buffer, 6,
           ::ML::Metal::BufferAccess::Write, offset: convolution_trace ? convolution_trace.offset : conv.offset)
         encoder.set_value(convolution_trace ? 1_u32 : 0_u32, 7)
-        encoder.dispatch_1d(c.mixed_dim, 256)
+        encoder.set_value((fused_norm ? key_start : c.mixed_dim).to_u32, 8)
+        encoder.dispatch_1d(c.mixed_dim, fused_norm ? 64 : 256)
         encoder.memory_barrier
 
-        encoder.set_pipeline(norm_pipeline)
-        conv.bind(encoder, 0, ::ML::Metal::BufferAccess::ReadWrite)
-        encoder.set_value(c.value_dim.to_u32, 1)
-        encoder.set_value(c.key_dim.to_u32, 2)
-        encoder.set_value(c.key_size.to_u32, 3)
-        encoder.set_value(c.key_heads.to_u32, 4)
-        encoder.set_value(c.steps.to_u32, 5)
-        encoder.dispatch_1d((c.steps + 1) * c.key_heads, 256)
-        encoder.memory_barrier
+        if norm_pipeline
+          encoder.set_pipeline(norm_pipeline)
+          conv.bind(encoder, 0, ::ML::Metal::BufferAccess::ReadWrite)
+          encoder.set_value(c.value_dim.to_u32, 1)
+          encoder.set_value(c.key_dim.to_u32, 2)
+          encoder.set_value(c.key_size.to_u32, 3)
+          encoder.set_value(c.key_heads.to_u32, 4)
+          encoder.set_value(c.steps.to_u32, 5)
+          encoder.dispatch_1d((c.steps + 1) * c.key_heads, 256)
+          encoder.memory_barrier
+        end
 
         (@fused ? 1 : c.steps).times do |step|
           encoder.set_pipeline(delta_pipeline)

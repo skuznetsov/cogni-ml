@@ -13,6 +13,7 @@ import gpu_clock
 
 
 MIN_GPU_MHZ = 1370.0
+TIMEOUT_SECONDS = 300
 
 
 def parse_ids(value):
@@ -122,6 +123,8 @@ def main():
     parser.add_argument("--max-rows", type=int, default=8)
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--repeat", type=int, default=3)
+    parser.add_argument("--rest-ms", type=int, default=0,
+                        help="Untimed pause before each mode, including warmup (default 0)")
     parser.add_argument("--max-gpu-pct", type=int, default=10,
                         help="Require three consecutive preflight GPU readings at or below this percentage")
     args = parser.parse_args()
@@ -140,13 +143,18 @@ def main():
         parser.error("The first-pass drafter requires at least two loops")
     if args.fixed_window and args.drafter != "first-pass":
         parser.error("--fixed-window requires --drafter first-pass")
+    if args.rest_ms < 0 or 2 * (args.warmup + args.repeat) * args.rest_ms >= TIMEOUT_SECONDS * 1000:
+        parser.error("Pauses must be nonnegative and fit within the benchmark timeout")
 
-    cmd = [ROOT / "scripts/run_safe.sh", args.native.resolve(), "300", "16384",
+    cmd = [ROOT / "scripts/run_safe.sh", args.native.resolve(), str(TIMEOUT_SECONDS), "16384",
            "--model", args.model, "--ids", ",".join(args.ids), "--loops", str(args.loops),
            "--tokens", str(args.tokens), "--ctx", str(context), "--max-rows", str(args.max_rows),
            "--drafter", args.drafter, "--warmup", str(args.warmup), "--repeat", str(args.repeat)]
     if args.fixed_window:
         cmd.append("--fixed-window")
+    if args.rest_ms:
+        cmd.extend(["--rest-ms", str(args.rest_ms)])
+        print(f"# rest_ms={args.rest_ms} before each mode including warmup", file=sys.stderr)
     gpu_preflight(f"serial+{args.drafter}", len(args.ids), args.max_gpu_pct)
     with gpu_clock.observe() as clock:
         run = subprocess.run(cmd, env={**os.environ, "RUN_SAFE_PASSTHROUGH_STDIO": "1"},

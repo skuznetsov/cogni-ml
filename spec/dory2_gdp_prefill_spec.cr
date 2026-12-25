@@ -189,6 +189,11 @@ require "../src/ml/metal/process_lease"
         prefill_differential(PrefillConfig.new(64, 2, 24, 6), [3, 17, 31, 32, 33, 63, 64, 65, 129])
         prefill_differential(PrefillConfig.new(63, 2, 8, 6), [3, 17])
         prefill_differential(PrefillConfig.new(64, 2, 12, 6), [5, 9])
+        # Exercise the two scalar specializations independently. The first
+        # layout starts Q/K on a 64-channel boundary. The second has a
+        # 384-channel post group but needs the separate Q/K normalization.
+        prefill_differential(PrefillConfig.new(64, 2, 16, 4), [2, 7])
+        prefill_differential(PrefillConfig.new(63, 2, 32, 24), [3, 8])
         prefill_differential(PrefillConfig.new, [2, 3, 63, 64, 65, 80])
       ensure
         lease.close

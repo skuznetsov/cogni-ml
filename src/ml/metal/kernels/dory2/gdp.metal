@@ -35,7 +35,8 @@ kernel void dory2_gdp_conv(
     constant uint &width [[buffer(5)]],
     device float *trace [[buffer(6)]],
     constant uint &trace_enabled [[buffer(7)]],
-    uint ch [[thread_position_in_grid]])
+    constant uint &normalize_from [[buffer(8)]],
+    uint ch [[thread_position_in_grid]], uint lane [[thread_index_in_threadgroup]])
 {
     if (ch >= channels) return;
     float sum = 0.0f;
@@ -47,7 +48,20 @@ kernel void dory2_gdp_conv(
     sum += mixed[ch] * weights[ch * width + width - 1];
     history[ch * (width - 1) + width - 2] = mixed[ch];
     float activated = dory2_silu(sum);
-    conv[ch] = activated;
+    // Aligned groups in the Q/K suffix each own exactly one head.
+    // Redundant ordered sums preserve the scalar FP32 reduction without a
+    // second grid or a second device-memory pass over the activations.
+    threadgroup float qk[64];
+    if (ch >= normalize_from) {
+        qk[lane] = activated;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float squares = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 64; ++i) squares += qk[i] * qk[i];
+        conv[ch] = activated * rsqrt(squares + 1e-6f);
+    } else {
+        conv[ch] = activated;
+    }
     if (trace_enabled) {
         trace[ch] = sum;
         trace[channels + ch] = activated;
@@ -223,5 +237,38 @@ kernel void dory2_gdp_post(
     for (uint i = lane; i < group_width; i += 32) {
         float x = core[start + i] * dory2_silu(z[start + i]);
         output[start + i] = x * inv * norm[start + i];
+    }
+}
+
+// The default head has twelve values per lane. Cache the SiLU products
+// and reproduce the lane-zero tree of dory2_gdp_post with SIMD shuffles.
+kernel void dory2_gdp_post_384(
+    device const float *core [[buffer(0)]],
+    device const float *z [[buffer(1)]],
+    device const float *norm [[buffer(2)]],
+    device float *output [[buffer(3)]],
+    constant uint &group_width [[buffer(4)]],
+    constant float &eps [[buffer(5)]],
+    uint lane [[thread_index_in_threadgroup]],
+    uint group [[threadgroup_position_in_grid]])
+{
+    uint start = group * 384 + lane;
+    float values[12];
+    float sum = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 12; ++i) {
+        uint pos = start + i * 32;
+        float x = core[pos] * dory2_silu(z[pos]);
+        values[i] = x;
+        sum += x * x;
+    }
+    for (ushort stride = 16; stride > 0; stride >>= 1) {
+        sum += simd_shuffle_xor(sum, stride);
+    }
+    float inv = rsqrt(simd_broadcast(sum, 0) / float(group_width) + eps);
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 12; ++i) {
+        uint pos = start + i * 32;
+        output[pos] = values[i] * inv * norm[pos];
     }
 }

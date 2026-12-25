@@ -24,7 +24,8 @@ private def identical_logits?(a : Array(Float32), b : Array(Float32)) : Bool
   a.size.times.all? { |i| ap[i] == bp[i] }
 end
 
-private def serial_run(session : Session, prompt : Array(Int32), limit : Int32) : Run
+private def serial_run(session : Session, prompt : Array(Int32), limit : Int32, rest_ms : Int32) : Run
+  sleep rest_ms.milliseconds if rest_ms > 0
   session.reset
   token = session.append(prompt)
   ids = [] of Int32
@@ -38,7 +39,8 @@ private def serial_run(session : Session, prompt : Array(Int32), limit : Int32) 
   Run.new(ids, session.logits, session.position, start_ns, end_ns, 0, 0, 0, 0)
 end
 
-private def drafter_run(decoder : Decoder, prompt : Array(Int32), limit : Int32) : Run
+private def drafter_run(decoder : Decoder, prompt : Array(Int32), limit : Int32, rest_ms : Int32) : Run
+  sleep rest_ms.milliseconds if rest_ms > 0
   decoder.prime(prompt)
   start_ns = clock_ns
   result = decoder.generate(limit)
@@ -65,6 +67,7 @@ begin
   loops, tokens, warmup, repeat, max_rows = 2, 256, 1, 3, 8
   drafter = "ngram"
   fixed_window = false
+  rest_ms = 0
   context = nil.as(Int32?)
   parser = OptionParser.new do |p|
     p.banner = "Usage: dory2_ngram_bench --model FILE --ids LIST [options]"
@@ -78,6 +81,7 @@ begin
     p.on("--max-rows N", "Maximum verification rows 1..8 (default 8)") { |v| max_rows = v.to_i }
     p.on("--warmup N", "Warmup repetitions per mode (default 1)") { |v| warmup = v.to_i }
     p.on("--repeat N", "Measured repetitions per mode (default 3)") { |v| repeat = v.to_i }
+    p.on("--rest-ms N", "Untimed pause before each mode including warmup (default 0)") { |v| rest_ms = v.to_i }
     p.on("-h", "--help", "Show help") { puts p; exit }
     p.invalid_option { |v| raise ArgumentError.new("Invalid option #{v}") }
     p.unknown_args { |before, after| raise ArgumentError.new("Unexpected arguments") unless before.empty? && after.empty? }
@@ -90,6 +94,7 @@ begin
   raise ArgumentError.new("First-pass requires at least two loops") if drafter == "first-pass" && loops < 2
   raise ArgumentError.new("Fixed window requires first-pass") if fixed_window && drafter != "first-pass"
   raise ArgumentError.new("Invalid benchmark counts") unless tokens >= 2 && warmup >= 0 && repeat > 0
+  raise ArgumentError.new("Invalid rest interval") if rest_ms < 0
   raise ArgumentError.new("Invalid max rows") unless max_rows.in?(1..8)
   raise ArgumentError.new("Prompt and generation exceed 4096 positions") if tokens > 4096 || prompt.size > 4096 - tokens + 1
   capacity = (context || (prompt.size + tokens - 1)).not_nil!
@@ -112,10 +117,10 @@ begin
             # Alternate order even during warmup. Prime and logit readback
             # are outside the timed decode intervals for both modes.
             serial, drafted = if i.even?
-                                {serial_run(session, prompt, tokens), drafter_run(decoder, prompt, tokens)}
+                                {serial_run(session, prompt, tokens, rest_ms), drafter_run(decoder, prompt, tokens, rest_ms)}
                               else
-                                dr = drafter_run(decoder, prompt, tokens)
-                                {serial_run(session, prompt, tokens), dr}
+                                dr = drafter_run(decoder, prompt, tokens, rest_ms)
+                                {serial_run(session, prompt, tokens, rest_ms), dr}
                               end
             if previous = reference
               raise "Serial token sequence changed" unless serial.ids == previous.ids

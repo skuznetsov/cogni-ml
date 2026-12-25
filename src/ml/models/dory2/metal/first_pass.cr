@@ -31,11 +31,7 @@ module ML::Dory2::Metal
       super
     end
 
-    private def first_pass(op : Ops, token : Int32, row : Int32, h : View, state : View) : Nil
-      @recording = true
-      @record_row = row
-      op.embed([token], rows(:hidden, 1))
-      forward_layers(op, @position + row, 1, :all, false, 0, RESUME)
+    private def save_first_pass(op : Ops, row : Int32, h : View, state : View) : Nil
       op.map("dory2_copy", h.slice(row * 3072, 3072), rows(:input_h, 1)[0])
       op.map("dory2_copy", state.slice(row * 3072, 3072), rows(:state, 1)[0])
     end
@@ -46,8 +42,10 @@ module ML::Dory2::Metal
       if !@strict_prefill && @weights.inspector.quantized?
         head = @draft_argmax ||= DraftArgmax.new(Ops::DRAFT_VOCAB)
       end
-      command do |op|
-        first_pass(op, token, row, h, state)
+      @recording = true
+      @record_row = row
+      forward_command([token], @position + row, :all, false, RESUME) do |op|
+        save_first_pass(op, row, h, state)
         @recording = false
         enter_loop(op, 1, 1)
         if head
@@ -95,8 +93,13 @@ module ML::Dory2::Metal
         predictions = predict_rows(n) do |op|
           # A draft EOS stops proposals before the guessed EOS. Its input
           # has already run, otherwise the final proposal still needs a row.
-          first_pass(op, token, n - 1, h, state) if draft.size == extras
           @recording = true
+          if draft.size == extras
+            @record_row = n - 1
+            op.embed([token], rows(:hidden, 1))
+            forward_layers(op, @position + n - 1, 1, :all, false, 0, RESUME)
+            save_first_pass(op, n - 1, h, state)
+          end
           @record_row = 0
           op.map("dory2_copy", rows(:input_h, n).storage, h.slice(0, n * 3072))
           op.map("dory2_copy", rows(:state, n).storage, state.slice(0, n * 3072))

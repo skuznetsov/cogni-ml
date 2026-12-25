@@ -84,6 +84,9 @@ class DoryProfile
   end
 
   def collect
+    # The suffix wait resolves both submissions on the ordered queue.
+    # The subsequent prefix status check has no outstanding samples.
+    return if @names.empty?
     ticks = Slice(UInt64).new(@names.size)
     unless DoryCounters.resolve(@samples, @names.size.to_u32, ticks.to_unsafe) == 1
       raise "Missing or invalid GPU counter sample"

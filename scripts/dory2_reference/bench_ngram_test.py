@@ -61,6 +61,27 @@ class BenchmarkTest(unittest.TestCase):
                 self.assertEqual(error.exception.code, 2)
                 preflight.assert_not_called()
 
+    def test_rest_budget_and_native_option(self):
+        # Four pairs including warmup would spend the entire timeout resting.
+        for ms in ("-1", "37500"):
+            argv = ["bench", "model", "--ids", "1", "--rest-ms", ms]
+            with self.subTest(ms=ms), patch.object(bench.sys, "argv", argv):
+                with patch.object(bench, "gpu_preflight") as preflight, contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as error:
+                        bench.main()
+                self.assertEqual(error.exception.code, 2)
+                preflight.assert_not_called()
+        argv = ["bench", "model", "--ids", "1,2,3,4", "--rest-ms", "5000"]
+        with patch.object(bench.sys, "argv", argv), patch.object(bench, "gpu_preflight"), \
+                patch.object(bench.gpu_clock, "observe"), patch.object(bench.subprocess, "run") as run, \
+                patch.object(bench.gpu_clock, "summarize", return_value=(1398, 8, .9, 99.9)), \
+                contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            run.return_value.returncode = 0
+            run.return_value.stdout = output(repeat=3)
+            bench.main()
+        command = run.call_args.args[0]
+        self.assertEqual(command[command.index("--rest-ms") + 1], "5000")
+
     def test_alternating_order_including_warmup(self):
         samples = bench.samples_from_output(output(), self.args, 4)
         self.assertEqual([row[0] for row in samples["serial"]], [0, 1])
