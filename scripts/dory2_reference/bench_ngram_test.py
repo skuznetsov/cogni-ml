@@ -1,0 +1,84 @@
+"""Check benchmark parsing and clock-based selection without Metal."""
+
+import argparse
+import contextlib
+import io
+import unittest
+from unittest.mock import patch
+
+import bench_ngram as bench
+
+
+def output(warmup=1, repeat=2):
+    lines = []
+    start = 1_000_000_000
+    for index in range(-warmup, repeat):
+        modes = ("serial", "ngram") if index % 2 == 0 else ("ngram", "serial")
+        for mode in modes:
+            end = start + 1_000_000_000
+            counts = "blocks=0 proposed=0 accepted=0 rollbacks=0" if mode == "serial" else (
+                "blocks=3 proposed=8 accepted=5 rollbacks=2")
+            lines.append(f"{'warmup' if index < 0 else 'sample'} mode={mode} index={index} "
+                         f"generated_tokens=9 decode_steps=8 decode_ms=1000 "
+                         f"start_ns={start} end_ns={end} position=12 {counts}")
+            start = end + 1_000_000
+    return "\n".join(lines)
+
+
+class BenchmarkTest(unittest.TestCase):
+    args = argparse.Namespace(warmup=1, repeat=2, tokens=12)
+
+    def test_alternating_order_including_warmup(self):
+        samples = bench.samples_from_output(output(), self.args, 4)
+        self.assertEqual([row[0] for row in samples["serial"]], [0, 1])
+        self.assertEqual([row[0] for row in samples["ngram"]], [0, 1])
+        self.assertEqual(samples["ngram"][0][-1], (3, 8, 5, 2))
+
+    def test_reject_incomplete_or_inconsistent_output(self):
+        source = output()
+        for altered in [
+                source.rsplit("\n", 1)[0],
+                "\n".join(source.splitlines()[2:]),
+                source.replace("mode=ngram", "mode=serial", 1),
+                source.replace("decode_steps=8", "decode_steps=7", 1),
+                source.replace("position=12", "position=13", 1),
+                source.replace("decode_ms=1000", "decode_ms=999", 1),
+                source.replace("start_ns=1000000000", "start_ns=0", 1),
+                source.replace("accepted=5", "accepted=11", 1),
+                source.replace("rollbacks=2", "rollbacks=0", 1),
+                source.replace("blocks=3", "blocks=4", 1),
+                source.replace("blocks=0", "blocks=1", 1)]:
+            with self.subTest(altered=altered[:100]), self.assertRaises(ValueError):
+                bench.samples_from_output(altered, self.args, 4)
+
+    def test_select_best_only_after_clock_filtering(self):
+        def row(index, ms):
+            return (index, ms, 100, 1_000_000_000, 2_000_000_000, (0, 0, 0, 0))
+
+        samples = {"serial": [row(0, 100), row(1, 120), row(2, 130)],
+                   "ngram": [row(0, 80), row(1, 90), row(2, 100)]}
+        clocks = [(1369.9, 8, .9, 96.0), (1370, 8, .9, 96.0), (1398, 8, .9, 96.0),
+                  None, (1398, 8, .9, 96.0), (1398, 8, .9, 96.0)]
+        with patch.object(bench.gpu_clock, "summarize", side_effect=clocks):
+            with contextlib.redirect_stderr(io.StringIO()):
+                best = bench.best_samples(samples, [])
+        self.assertEqual(best["serial"][0][0], 1)
+        self.assertEqual(best["ngram"][0][0], 1)
+
+    def test_refuse_comparison_without_both_modes_at_floor(self):
+        samples = {"serial": [(0, 100, 8, 1, 2, (0, 0, 0, 0))],
+                   "ngram": [(0, 80, 8, 3, 4, (1, 1, 1, 0))]}
+        with patch.object(bench.gpu_clock, "summarize", side_effect=[(1370, 3, .8, 96.0), None]):
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaisesRegex(ValueError, "No ngram repetition"):
+                    bench.best_samples(samples, [])
+
+    def test_ids_are_bounded_decimal(self):
+        self.assertEqual(bench.parse_ids("0, 131071"), ["0", "131071"])
+        for value in ["", "1,", "-1", "131072", "one", "١"]:
+            with self.subTest(value=value), self.assertRaises(argparse.ArgumentTypeError):
+                bench.parse_ids(value)
+
+
+if __name__ == "__main__":
+    unittest.main()

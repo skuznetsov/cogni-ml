@@ -1,86 +1,6 @@
-require "./predictions"
+require "./checkpoint"
 
 module ML::Dory2::Metal
-  # A checkpoint is local to this session and can only move its frontier back
-  # once. Ordinary appends only write KV beyond the saved frontier. Reset
-  # invalidates the checkpoint before it can overwrite that prefix.
-  private class SpeculativeSession < PredictionSession
-    @checkpoint : ML::MetalBuffer? = nil
-    @checkpoint_buffers = [] of ML::MetalBuffer
-    @saved_position : Int32? = nil
-
-    def initialize(weights : Weights, loops : Int32, context : Int32)
-      super(weights, loops, context, strict_prefill: true)
-      begin
-        @gdp.each do |block|
-          @checkpoint_buffers << block.state << block.history
-        end
-        @checkpoint_buffers << @scratch[:logits].buffer
-        bytes = @checkpoint_buffers.sum(0_i64, &.size)
-        raise ArgumentError.new("Dory2 checkpoint exceeds the Metal blit limit") if bytes > Int32::MAX
-        @checkpoint = ML::MetalBuffer.new(bytes, ML::StorageMode::Private)
-      rescue ex
-        close
-        raise ex
-      end
-    end
-
-    def close : Nil
-      @checkpoint.try &.release
-      @checkpoint = nil
-      @checkpoint_buffers.clear
-      @saved_position = nil
-      super
-    end
-
-    def reset : Nil
-      @saved_position = nil
-      super
-    end
-
-    def save_checkpoint : Nil
-      ensure_live!
-      raise IO::Error.new("Dory2 checkpoint already active") if @saved_position
-      raise IO::Error.new("Dory2 checkpoint requires a nonempty prefix") if @position == 0
-      copy_checkpoint(restore: false)
-      @saved_position = @position
-    end
-
-    def discard_checkpoint : Nil
-      raise IO::Error.new("No Dory2 checkpoint") unless @saved_position
-      @saved_position = nil
-    end
-
-    def restore_checkpoint : Nil
-      ensure_live!
-      position = @saved_position || raise IO::Error.new("No Dory2 checkpoint")
-      raise IO::Error.new("Dory2 checkpoint is beyond the frontier") if position > @position
-      @saved_position = nil
-      @poisoned = true
-      copy_checkpoint(restore: true)
-      @position = position
-      @trace_valid = false
-      @prediction_count = 0
-      @poisoned = false
-    end
-
-    private def copy_checkpoint(*, restore : Bool) : Nil
-      storage = @checkpoint || raise IO::Error.new("Dory2 checkpoint is closed")
-      ML::Metal::Dispatch.execute_blit do |encoder|
-        offset = 0
-        @checkpoint_buffers.each do |buffer|
-          bytes = buffer.size.to_i32
-          if restore
-            encoder.copy_buffer(storage, offset, buffer, 0, bytes)
-          else
-            encoder.copy_buffer(buffer, 0, storage, offset, bytes)
-          end
-          offset += bytes
-        end
-      end
-    end
-  end
-
   record SpeculativeStep, tokens : Array(Int32), proposed : Int32, accepted : Int32,
     verification_logits : Array(Array(Float32))?
 
@@ -89,8 +9,8 @@ module ML::Dory2::Metal
   class SpeculativeDecoder
     EOS = {2, 11}
 
-    @target : SpeculativeSession
-    @draft : SpeculativeSession
+    @target : CheckpointSession
+    @draft : CheckpointSession
     @target_next = 0
     @draft_next = 0
     @ready = false
@@ -109,9 +29,9 @@ module ML::Dory2::Metal
       unless target_loops.in?({2, 4}) && draft_loops.in?(1..2) && draft_loops < target_loops
         raise ArgumentError.new("Dory2 speculation requires target L2 or L4 and a smaller draft L1 or L2")
       end
-      @target = SpeculativeSession.new(weights, target_loops, context)
+      @target = CheckpointSession.new(weights, target_loops, context, strict_prefill: true)
       @draft = begin
-        SpeculativeSession.new(weights, draft_loops, context)
+        CheckpointSession.new(weights, draft_loops, context, strict_prefill: true)
       rescue ex
         @target.close
         raise ex

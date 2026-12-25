@@ -35,6 +35,8 @@ class GPUClockTests(unittest.TestCase):
         self.assertAlmostEqual(mean, expected)
         self.assertEqual(count, 8)
         self.assertAlmostEqual(coverage, 0.8)
+        self.assertEqual(clock.summarize(samples, 1000, 2000, include_utilization=True),
+                         (mean, count, coverage, 75.0))
 
     def test_dvfm_states_cross_check_and_units(self):
         s = record(1100)

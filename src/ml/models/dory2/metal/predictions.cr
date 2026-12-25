@@ -34,18 +34,24 @@ module ML::Dory2::Metal
     def append_predictions(ids : Array(Int32)) : Array(Int32)
       ensure_live!
       n = ids.size
-      unless @strict_prefill && n.in?(1..MAX_PREDICTIONS) && n <= @context - @position &&
+      unless n.in?(1..MAX_PREDICTIONS) && n <= @context - @position &&
              ids.all? { |token| token.in?(0...VOCAB) }
-        raise ArgumentError.new("Invalid Dory2 strict verification window")
+        raise ArgumentError.new("Invalid Dory2 verification window")
       end
       @prediction_count = 0
+      if !@strict_prefill && @position + n > Ops::ATTENTION_SPLIT_MIN_POS
+        # A short, scalar-prefilled session may only have two rows of
+        # attention partials in the shared GDP workspace.
+        width = @gdp.first.config.workspace_elements
+        reserve_rows((n * Ops::ATTENTION_PARTIAL_FLOATS + width - 1) // width)
+      end
       scores = @scores ||= allocate(VOCAB * MAX_PREDICTIONS, shared: true)
       while @heads.size < n
         @heads << Reduction.new(VOCAB)
       end
       logits = Rows.new(scores.slice(0, VOCAB * n), n, VOCAB, VOCAB)
       @poisoned = true
-      command do |op|
+      command(decode_rows: true) do |op|
         forward(op, ids, @position, :all, false)
         norm = rows(:norm, n)
         op.norm(rows(:hidden, n), "output_norm.weight", norm)

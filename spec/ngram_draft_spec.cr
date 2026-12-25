@@ -52,6 +52,26 @@ describe ML::GGUF::NgramDraft do
     span.source_start.should eq(0)
   end
 
+  it "finds the newest two spans at the longest suffix with two prior matches" do
+    suffix = (20..25).to_a
+    history = suffix + [30, 31, 32] + [90] + suffix + [40, 41, 42] + [91] + suffix
+    index = ML::GGUF::NgramDraft::IndexedHistory.new(history, max_ngram: 8, min_ngram: 6)
+    spans = index.consensus_spans(3)
+
+    spans.map(&.match_len).should eq([6, 6])
+    spans.map(&.ids).should eq([[40, 41, 42], [30, 31, 32]])
+    spans[0].ids[0] = 99
+    index.consensus_spans(3)[0].ids.should eq([40, 41, 42])
+    expect_raises(ArgumentError) { index.consensus_spans(0) }
+  end
+
+  it "falls back to the ordinary longest span when only one match exists" do
+    history = [90] + (20..25).to_a + [30, 31, 32] + [91] + (20..25).to_a
+    index = ML::GGUF::NgramDraft::IndexedHistory.new(history, max_ngram: 8, min_ngram: 6)
+    index.consensus_spans(3).should eq([index.candidate_span(3).not_nil!])
+    ML::GGUF::NgramDraft::IndexedHistory.new([20, 21], max_ngram: 8, min_ngram: 6).consensus_spans(3).should be_empty
+  end
+
   it "reports the suffix match length used by the n-gram draft" do
     history = [1, 2, 3, 4, 1, 2]
 

@@ -2,10 +2,11 @@ require "option_parser"
 require "json"
 require "../src/ml/metal/process_lease"
 require "../src/ml/models/dory2/tokenizer"
-require "../src/ml/models/dory2/metal/session"
+require "../src/ml/models/dory2/metal/ngram"
 
 private alias Tokenizer = ML::Dory2::Tokenizer
 private alias Session = ML::Dory2::Metal::Session
+private alias NgramDecoder = ML::Dory2::Metal::NgramDecoder
 
 private def parse_ids(text : String) : Array(Int32)
   text.split(',').map(&.strip.to_i)
@@ -38,20 +39,30 @@ private def benchmark(session : Session, prompt : Array(Int32), continuation : A
   end
 end
 
-private def generate(session : Session, tokenizer : Tokenizer, ids : Array(Int32), chunk : Int32,
+private def generate(session : Session | NgramDecoder, tokenizer : Tokenizer, ids : Array(Int32), chunk : Int32,
                      limit : Int32, print_ids : Bool, cold_start : Time::Instant)
   raise ArgumentError.new("Generation requires --tokens >= 1") unless limit > 0
   raise ArgumentError.new("Prompt and generation exceed context") if limit > session.context - ids.size + 1
-  generated = [] of Int32
   start = Time.instant
-  token = session.append(ids, chunk)
-  first = Time.instant
-  limit.times do |i|
-    token = session.append([token]) if i > 0
-    generated << token
-    break if token.in?(2, 11)
+  if session.is_a?(NgramDecoder)
+    session.prime(ids, chunk)
+    first = Time.instant
+    result = session.generate(limit)
+    generated = result.ids
+  else
+    token = session.append(ids, chunk)
+    first = Time.instant
+    generated = [] of Int32
+    limit.times do |i|
+      token = session.append([token]) if i > 0
+      generated << token
+      break if token.in?(2, 11)
+    end
   end
   elapsed = Time.instant - first
+  if result
+    STDERR.puts "ngram_blocks=#{result.blocks} proposed=#{result.proposed} accepted=#{result.accepted} rollbacks=#{result.rollbacks}"
+  end
   STDERR.puts "prompt_ids=#{ids.join(',')} generated_ids=#{generated.join(',')}" if print_ids
   STDERR.puts "prompt_tokens=#{ids.size} generated_tokens=#{generated.size} " \
               "first_token_ms=#{(first - cold_start).total_milliseconds} prefill_ms=#{(first - start).total_milliseconds} " \
@@ -65,7 +76,7 @@ begin
   model = ""
   loops, context, requested_chunk, limit = 2, 4096, nil, 32
   warmup, repeat = 1, 3
-  bench = chat = show_ids = strict_prefill = false
+  bench = chat = show_ids = strict_prefill = ngram = false
   thinking = true
   prompt = ids = continuation = messages = nil
   parser = OptionParser.new do |p|
@@ -82,6 +93,7 @@ begin
     p.on("--chunk N", "Prefill limit 1..#{Session::MAX_CHUNK} (Q4_K_M defaults to #{Session::MAX_CHUNK}, BF16/strict to #{Session::REFERENCE_CHUNK} with a 1024 cap)") { |v| requested_chunk = v.to_i }
     p.on("--tokens N", "Maximum generated tokens including EOS (default 32)") { |v| limit = v.to_i }
     p.on("--greedy", "Greedy decoding (the only supported mode)") { }
+    p.on("--ngram", "Draft repeated text and verify up to eight rows with the greedy target") { ngram = true }
     p.on("--print-ids", "Print prompt and completion IDs to stderr") { show_ids = true }
     p.on("--bench", "Time a fixed, teacher-forced ID sequence") { bench = true }
     p.on("--decode-ids LIST", "Comma-separated IDs to append individually in --bench") { |v| continuation = parse_ids(v) }
@@ -96,18 +108,23 @@ begin
   raise ArgumentError.new("--chat requires --prompt") if chat && !prompt
   raise ArgumentError.new("--no-thinking requires chat") unless thinking || chat || messages
   raise ArgumentError.new("Use --bench with --ids and --decode-ids") if bench != !continuation.nil? || (bench && !ids)
+  raise ArgumentError.new("--ngram requires free-running generation") if bench && ngram
   lease = ML::Metal::ProcessLease.acquire
   begin
     weights = ML::Dory2::Metal::Weights.new(model)
     begin
-      session = Session.new(weights, loops, context, strict_prefill: strict_prefill)
+      session = if ngram
+                  NgramDecoder.new(weights, loops, context, strict_prefill: strict_prefill)
+                else
+                  Session.new(weights, loops, context, strict_prefill: strict_prefill)
+                end
       begin
         chunk = requested_chunk.nil? ? session.default_chunk : requested_chunk.not_nil!
         format = weights.inspector.quantized? ? "Q4_K_M" : "BF16"
         STDERR.puts "weights=#{format} loops=#{loops} context=#{context} chunk=#{chunk} strict_prefill=#{strict_prefill} kv=per_loop/f16 load_ms=#{(Time.instant - started).total_milliseconds} " \
                     "metal_allocated_bytes=#{ML::Metal::Device.instance.current_allocated_size}"
         if bench
-          benchmark(session, ids.not_nil!, continuation.not_nil!, chunk, warmup, repeat)
+          benchmark(session.as(Session), ids.not_nil!, continuation.not_nil!, chunk, warmup, repeat)
         else
           tokenizer = Tokenizer.new(weights.inspector.gguf)
           if file = messages

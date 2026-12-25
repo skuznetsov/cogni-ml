@@ -125,7 +125,7 @@ kernel void dory2_attention(device const float4 *q [[buffer(0)]],
     out[row * (3072 / 4) + h * 32 + lane] = acc / denom;
 }
 
-// Single-token decode. Each SIMD group handles one contiguous part of the
+// Decode and verification. Each SIMD group handles one contiguous part of the
 // causal prefix. The 32 float4 numerators and one float4 of statistics form
 // one FP32 partial. Sixteen parts per head are merged with a shared maximum.
 constant uint dory2_attention_parts = 16u;
@@ -148,13 +148,13 @@ kernel void dory2_attention_split(device const float4 *q [[buffer(0)]],
                                   device const half4 *cache [[buffer(1)]],
                                   device float4 *partials [[buffer(2)]],
                                   constant uint &pos [[buffer(3)]],
-                                  uint2 group [[threadgroup_position_in_grid]],
+                                  uint3 group [[threadgroup_position_in_grid]],
                                   uint lane [[thread_index_in_simdgroup]]) {
-    const uint h = group.x, part = group.y;
-    const uint count = pos + 1u;
+    const uint h = group.x, part = group.y, row = group.z;
+    const uint count = pos + row + 1u;
     const uint begin = count * part / dory2_attention_parts;
     const uint end = count * (part + 1u) / dory2_attention_parts;
-    const float4 query = q[h * 32u + lane];
+    const float4 query = q[row * (11264u / 4u) + h * 32u + lane];
     float4 acc = 0.0f;
     float peak = -INFINITY;
     float denom = 0.0f;
@@ -179,7 +179,7 @@ kernel void dory2_attention_split(device const float4 *q [[buffer(0)]],
         const float score = simd_sum(dot(query, float4(cache[base]))) * 0.08838834764831845f;
         dory2_attention_step(score, float4(cache[base + 256u]), peak, denom, acc);
     }
-    const uint offset = (h * dory2_attention_parts + part) * dory2_attention_part_stride;
+    const uint offset = ((row * 24u + h) * dory2_attention_parts + part) * dory2_attention_part_stride;
     partials[offset + lane] = acc;
     if (lane == 0u) partials[offset + 32u] = float4(peak, denom, 0.0f, 0.0f);
 }

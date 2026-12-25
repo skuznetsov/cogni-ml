@@ -1,0 +1,141 @@
+require "option_parser"
+require "../src/ml/metal/process_lease"
+require "../src/ml/models/dory2/metal/ngram"
+
+private alias Session = ML::Dory2::Metal::Session
+private alias Decoder = ML::Dory2::Metal::NgramDecoder
+private alias Weights = ML::Dory2::Metal::Weights
+
+private record Run, ids : Array(Int32), logits : Array(Float32), position : Int32,
+  start_ns : Int64, end_ns : Int64, blocks : Int32, proposed : Int32, accepted : Int32, rollbacks : Int32
+
+private def clock_ns : Int64
+  unless LibC.clock_gettime(LibC::CLOCK_MONOTONIC_RAW, out stamp) == 0
+    raise RuntimeError.from_errno("clock_gettime")
+  end
+  stamp.tv_sec.to_i64 * 1_000_000_000 + stamp.tv_nsec
+end
+
+private def identical_logits?(a : Array(Float32), b : Array(Float32)) : Bool
+  return false unless a.size == b.size
+  ap = a.to_unsafe.as(UInt32*)
+  bp = b.to_unsafe.as(UInt32*)
+  a.size.times.all? { |i| ap[i] == bp[i] }
+end
+
+private def serial_run(session : Session, prompt : Array(Int32), limit : Int32) : Run
+  session.reset
+  token = session.append(prompt)
+  ids = [] of Int32
+  start_ns = clock_ns
+  limit.times do |i|
+    token = session.append([token]) if i > 0
+    ids << token
+    break if token.in?(2, 11)
+  end
+  end_ns = clock_ns
+  Run.new(ids, session.logits, session.position, start_ns, end_ns, 0, 0, 0, 0)
+end
+
+private def ngram_run(decoder : Decoder, prompt : Array(Int32), limit : Int32) : Run
+  decoder.prime(prompt)
+  start_ns = clock_ns
+  result = decoder.generate(limit)
+  end_ns = clock_ns
+  Run.new(result.ids, decoder.logits, decoder.position, start_ns, end_ns,
+    result.blocks, result.proposed, result.accepted, result.rollbacks)
+end
+
+private def report(mode : String, index : Int32, run : Run) : Nil
+  steps = run.ids.size - 1
+  raise "No decode steps before EOS" unless steps > 0
+  ms = (run.end_ns - run.start_ns) / 1e6
+  raise "Invalid decode interval" unless ms > 0
+  puts "#{index < 0 ? "warmup" : "sample"} mode=#{mode} index=#{index} " \
+       "generated_tokens=#{run.ids.size} decode_steps=#{steps} decode_ms=#{ms} " \
+       "start_ns=#{run.start_ns} end_ns=#{run.end_ns} position=#{run.position} " \
+       "blocks=#{run.blocks} proposed=#{run.proposed} accepted=#{run.accepted} rollbacks=#{run.rollbacks}"
+  STDOUT.flush
+end
+
+begin
+  model = ""
+  prompt = [] of Int32
+  loops, tokens, warmup, repeat, max_rows = 2, 256, 1, 3, 8
+  context = nil.as(Int32?)
+  parser = OptionParser.new do |p|
+    p.banner = "Usage: dory2_ngram_bench --model FILE --ids LIST [options]"
+    p.on("--model FILE", "Dory 2.0 GGUF") { |v| model = v }
+    p.on("--ids LIST", "Comma-separated prompt token IDs") { |v| prompt = v.split(',').map(&.strip.to_i) }
+    p.on("--loops N", "Loop count 1..4 (default 2)") { |v| loops = v.to_i }
+    p.on("--tokens N", "Maximum generated tokens including EOS (default 256)") { |v| tokens = v.to_i }
+    p.on("--ctx N", "KV capacity (default prompt length plus tokens minus one)") { |v| context = v.to_i }
+    p.on("--max-rows N", "Maximum n-gram verification rows (default 8)") { |v| max_rows = v.to_i }
+    p.on("--warmup N", "Warmup repetitions per mode (default 1)") { |v| warmup = v.to_i }
+    p.on("--repeat N", "Measured repetitions per mode (default 3)") { |v| repeat = v.to_i }
+    p.on("-h", "--help", "Show help") { puts p; exit }
+    p.invalid_option { |v| raise ArgumentError.new("Invalid option #{v}") }
+    p.unknown_args { |before, after| raise ArgumentError.new("Unexpected arguments") unless before.empty? && after.empty? }
+  end
+  parser.parse
+  raise ArgumentError.new(parser.to_s) if model.empty? || prompt.empty?
+  raise ArgumentError.new("Invalid prompt token") unless prompt.all? { |id| 0 <= id < 131072 }
+  raise ArgumentError.new("Invalid loop count") unless loops.in?(1..4)
+  raise ArgumentError.new("Invalid benchmark counts") unless tokens >= 2 && warmup >= 0 && repeat > 0
+  raise ArgumentError.new("Invalid max rows") unless max_rows.in?(1..8)
+  raise ArgumentError.new("Prompt and generation exceed 4096 positions") if tokens > 4096 || prompt.size > 4096 - tokens + 1
+  capacity = (context || (prompt.size + tokens - 1)).not_nil!
+  raise ArgumentError.new("Invalid context capacity") unless capacity.in?(1..4096) && capacity >= prompt.size + tokens - 1
+
+  lease = ML::Metal::ProcessLease.acquire
+  begin
+    weights = Weights.new(model)
+    begin
+      session = Session.new(weights, loops, capacity)
+      begin
+        decoder = Decoder.new(weights, loops, capacity, max_rows: max_rows)
+        begin
+          reference = nil.as(Run?)
+          (-warmup...repeat).each do |i|
+            # Alternate order even during warmup. Prime and logit readback
+            # are outside the timed decode intervals for both modes.
+            serial, ngram = if i.even?
+                              {serial_run(session, prompt, tokens), ngram_run(decoder, prompt, tokens)}
+                            else
+                              nr = ngram_run(decoder, prompt, tokens)
+                              {serial_run(session, prompt, tokens), nr}
+                            end
+            if previous = reference
+              raise "Serial token sequence changed" unless serial.ids == previous.ids
+              raise "Serial final logits changed" unless identical_logits?(serial.logits, previous.logits)
+            else
+              reference = serial
+            end
+            raise "N-gram token sequence differs from serial greedy" unless ngram.ids == serial.ids
+            raise "N-gram final logits differ from serial greedy" unless identical_logits?(ngram.logits, serial.logits)
+            expected_position = prompt.size + serial.ids.size - 1
+            raise "Unexpected final position" unless serial.position == expected_position && ngram.position == expected_position
+            if i.even?
+              report("serial", i, serial)
+              report("ngram", i, ngram)
+            else
+              report("ngram", i, ngram)
+              report("serial", i, serial)
+            end
+          end
+        ensure
+          decoder.close
+        end
+      ensure
+        session.close
+      end
+    ensure
+      weights.close
+    end
+  ensure
+    lease.close
+  end
+rescue ex
+  STDERR.puts "dory2_ngram_bench: #{ex.message}"
+  exit 1
+end

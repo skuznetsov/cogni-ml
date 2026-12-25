@@ -108,6 +108,35 @@ module ML::GGUF
         CandidateSpan.new(ids, first.match_len, first.source_start)
       end
 
+      # Use the longest suffix with two prior occurrences. If none exists,
+      # return the ordinary longest match alone. Spans are newest first.
+      def consensus_spans(gamma : Int32) : Array(CandidateSpan)
+        raise ArgumentError.new("gamma must be positive") unless gamma > 0
+
+        fallback = nil
+        Math.min(@max_ngram, @history.size).downto(@min_ngram) do |n|
+          suffix_start = @history.size - n
+          next if suffix_start <= 0
+          positions = @positions[key_at(suffix_start, n)]?
+          next unless positions
+
+          first = nil
+          positions.reverse_each do |start|
+            next unless start < suffix_start && start + n < @history.size
+            if prior = first
+              return [span_at(gamma, n, prior), span_at(gamma, n, start)]
+            end
+            first = start
+          end
+          fallback ||= {first, n} if first
+        end
+        if match = fallback
+          [span_at(gamma, match[1], match[0])]
+        else
+          [] of CandidateSpan
+        end
+      end
+
       def match_len : Int32
         return 0 if @history.empty?
 
@@ -154,6 +183,12 @@ module ML::GGUF
         end
 
         nil
+      end
+
+      private def span_at(gamma : Int32, n : Int32, start : Int32) : CandidateSpan
+        offset = start + n
+        size = Math.min(gamma, @history.size - offset)
+        CandidateSpan.new(@history[offset, size], n, start)
       end
 
       private def latest_prior_match_start(n : Int32) : Int32?

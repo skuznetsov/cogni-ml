@@ -42,7 +42,8 @@ module ML::Dory2::Metal
     private MATRIX   = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/prefill.metal") }}
     getter encoder : ML::Metal::ComputeEncoder
 
-    def initialize(@encoder, @weights : Weights, @strict_prefill : Bool = false, *, @tile_scratch : View? = nil)
+    def initialize(@encoder, @weights : Weights, @strict_prefill : Bool = false, *, @tile_scratch : View? = nil,
+                   @decode_rows : Bool = false)
     end
 
     def kernel(name : String, *views : View) : Nil
@@ -229,7 +230,9 @@ module ML::Dory2::Metal
              input.offset % 16 == 0 && output.offset % 4 == 0 && weight.size == tensor.data_bytes
         raise ArgumentError.new("Unaligned Dory2 projection #{name}")
       end
-      mm = !@strict_prefill && count > 1 && (quant || rows >= 1024 || count >= 96)
+      # A verifier must predict the same IDs as consecutive decode steps.
+      # Keep each row's GEMV reduction even when several rows share a launch.
+      mm = !@strict_prefill && !@decode_rows && count > 1 && (quant || rows >= 1024 || count >= 96)
       c, t = tile_shape(count, rows)
       if quant
         if mm
@@ -262,7 +265,7 @@ module ML::Dory2::Metal
             set_simd_pipeline("dory2_mv_q4_k_decode", GDP_MV, 64)
           elsif q4
             set_simd_pipeline("simd_mv_q4k_f32", Q4_MV, 64)
-          elsif !@strict_prefill && count == 1 && width == 12288 && rows == 3072
+          elsif !@strict_prefill && width == 12288 && rows == 3072
             set_simd_pipeline("simd_mv_q6k_f32_packed", Q6_MV, 64)
           else
             set_simd_pipeline("simd_mv_q6k_f32", Q6_MV, 64)
@@ -304,7 +307,7 @@ module ML::Dory2::Metal
     # handles it in place, while decode uses the dedicated Q6_K GEMV.
     def gdp_projections(prefix : String, input : Rows, mixed : Rows, z : Rows, alpha : Rows, beta : Rows) : Nil
       quant = @weights.inspector.quantized?
-      if @strict_prefill || (input.count == 1 && !quant)
+      if @strict_prefill || @decode_rows || (input.count == 1 && !quant)
         project(prefix + "attn_v.weight", input, mixed.slice(0, 9216))
         project(prefix + "attn_k.weight", input, mixed.slice(9216, 1536))
         project(prefix + "attn_q.weight", input, mixed.slice(10752, 512))
@@ -405,10 +408,13 @@ module ML::Dory2::Metal
         raise ArgumentError.new("Invalid Dory2 attention views")
       end
       raise ArgumentError.new("KV position out of bounds") unless 0 <= pos <= cache.size // 4096 - n
-      split = !@strict_prefill && n == 1 && pos >= ATTENTION_SPLIT_MIN_POS
-      if split
+      # Verification can straddle the switch from serial to split attention.
+      # Use exactly the same reduction as a single append at each position.
+      serial = !@strict_prefill && (n == 1 || @decode_rows) ? (ATTENTION_SPLIT_MIN_POS - pos).clamp(0, n) : n
+      split = n - serial
+      if split > 0
         live = {q.storage, k.storage, v.storage, cache, output.storage}
-        unless scratch.offset % 16 == 0 && scratch.size >= ATTENTION_PARTIAL_FLOATS * 4 &&
+        unless scratch.offset % 16 == 0 && scratch.size >= ATTENTION_PARTIAL_FLOATS * split * 4 &&
                live.none? { |view| view.buffer.same?(scratch.buffer) }
           raise ArgumentError.new("Invalid Dory2 attention partial scratch")
         end
@@ -416,18 +422,23 @@ module ML::Dory2::Metal
       kernel("dory2_kv_append", k.storage, v.storage, cache)
       @encoder.set_value(pos.to_u32, 3)
       @encoder.dispatch_1d(1024 * n)
-      if split
-        partials = scratch.slice(0, ATTENTION_PARTIAL_FLOATS)
+      if split > 0
+        if serial > 0
+          kernel("dory2_attention", q.storage, cache, output.storage)
+          @encoder.set_value(pos.to_u32, 3)
+          @encoder.dispatch_threadgroups({24, serial, 1}, {32, 1, 1})
+        end
+        partials = scratch.slice(0, ATTENTION_PARTIAL_FLOATS * split)
         set_attention_pipeline("dory2_attention_split")
-        q.storage.bind(@encoder, 0)
+        q[serial].bind(@encoder, 0)
         cache.bind(@encoder, 1)
         partials.bind(@encoder, 2, ML::Metal::BufferAccess::Write)
-        @encoder.set_value(pos.to_u32, 3)
-        @encoder.dispatch_threadgroups({24, 16, 1}, {32, 1, 1})
+        @encoder.set_value((pos + serial).to_u32, 3)
+        @encoder.dispatch_threadgroups({24, 16, split}, {32, 1, 1})
         set_attention_pipeline("dory2_attention_merge")
         partials.bind(@encoder, 0)
-        output.storage.bind(@encoder, 1, ML::Metal::BufferAccess::Write)
-        @encoder.dispatch_threadgroups({24, 1, 1}, {32, 1, 1})
+        output[serial].bind(@encoder, 1, ML::Metal::BufferAccess::Write)
+        @encoder.dispatch_threadgroups({24 * split, 1, 1}, {32, 1, 1})
       elsif !@strict_prefill && n >= 32
         pipeline = ML::Metal::PipelineCache.get_or_compile("dory2_attention_prefill", FLASH)
         unless pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= 128

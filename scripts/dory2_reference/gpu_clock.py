@@ -171,12 +171,13 @@ def observe():
             raise RuntimeError("powermetrics reader failed to stop")
 
 
-def summarize(samples, start_ms, end_ms):
+def summarize(samples, start_ms, end_ms, *, include_utilization=False):
     """Return (active MHz, interval count, coverage) or None if insufficient.
 
     Use only complete interior windows. Delivery gaps or clock anomalies make
     the result unavailable. Coverage is the union of selected sample windows
-    divided by the benchmark duration.
+    divided by the benchmark duration. Optionally append the device's
+    busy percentage over the same complete sample intervals.
     """
     try:
         start, end = _number(start_ms), _number(end_ms)
@@ -216,6 +217,10 @@ def summarize(samples, start_ms, end_ms):
         if coverage < MIN_COVERAGE or active_ms < max(100.0, (end - start) * 0.10):
             return None
         mean = sum(row[2] * row[3] for row in selected) / active_ms
-        return mean, len(selected), min(1.0, coverage)
+        result = mean, len(selected), min(1.0, coverage)
+        if include_utilization:
+            elapsed_ms = sum(right - left for left, right, _, _ in selected)
+            return (*result, 100 * active_ms / elapsed_ms)
+        return result
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
         return None

@@ -80,6 +80,12 @@ the stop ID in diagnostics and excluding it from displayed text. A token
 limit may cut a UTF-8 sequence short, so the CLI replaces incomplete bytes on
 display. Full IDs remain available. Sampling and tool calls are unsupported.
 
+Use `--ngram` for [adaptive greedy drafting](#adaptive-n-gram-drafting)
+on repetitive completions. It uses the same model, prompt settings and loop
+count as ordinary greedy generation. The CLI reports verification blocks,
+proposed and accepted extra IDs, and rollbacks on stderr. This flag is
+incompatible with the teacher-forced `--bench` mode.
+
 Weights are read-only, page-aligned windows of a single mmap, each at most
 1 GiB. Sessions may share weights on one thread. Close sessions before weights.
 One session owns its KV, GDP history and state, scratch and precomputed
@@ -2031,6 +2037,97 @@ Q4_K and Q6_K kernels sharing weights across positions preserved the
 checked bits but took 827.69 ms at 1398.0 MHz for pairs and 1519.35 ms
 at 1397.7 MHz for fours. Keep the existing verifier. Repeat the probe
 if its kernels, strict mode, prefix, device or checkpoint change.
+
+## Adaptive n-gram drafting
+
+The [decoder](../src/ml/models/dory2/metal/ngram.cr) uses one target session.
+It follows Inkling 2 Mini's approach of indexing the prompt and committed
+IDs. The first ID of each block is already known from the target. For the
+remaining rows the [policy](../src/ml/models/dory2/ngram_policy.cr) looks
+for suffixes of six to eight IDs. It takes the common continuation of the
+two most recent matches at the longest length with a pair, falling back to
+the longest single match when no pair exists. It can extend a period of
+up to four IDs. Drafts stop before either EOS and normally need at least
+three extra IDs to justify a block.
+
+The window starts at four rows. Two full-width hits grow it by two rows,
+up to eight. Expensive early rejections reset the window to four and skip
+drafting for 2–16 scalar steps. Only exact greedy matches are accepted.
+The first differing target ID, or the bonus prediction after a full hit,
+becomes the next pending ID. The final emitted token stays unconsumed,
+including EOS. An empty draft takes the ordinary single-token path.
+
+The [verifier](../src/ml/models/dory2/metal/predictions.cr) keeps the
+single-token reduction order for each row, including blocks crossing the
+split-attention threshold at position 128. The prompt retains its normal
+prefill schedule. On rejection the decoder hides the rejected KV suffix,
+restores a GPU checkpoint and advances the GDP state and convolution history
+through the accepted rows using the saved layer projections. Causality lets
+it reuse the accepted KV rows and final logits without rerunning the FFNs.
+The [Metal tests](../spec/dory2_ngram_spec.cr) compare FP32 bits at the
+attention boundary, at every rejection position in an eight-row block,
+on full acceptance and after a further append. Run them on both checkpoints.
+
+~~~sh
+scripts/build_dory2.sh
+for model in "$DORY2_GGUF" "$DORY2_Q4_GGUF"; do
+  DORY2_GGUF="$model" DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 180 16384 \
+    spec spec/dory2_ngram_spec.cr spec/dory2_ngram_policy_spec.cr --link-flags "$LINK"
+done
+# Keep FIXTURE_IDS from the code prompt recipe above.
+ids="$(cut -d, -f1-256 "$FIXTURE_IDS")"
+scripts/run_safe.sh build/dory2 120 16384 --model "$DORY2_Q4_GGUF" \
+  --ngram --ids "$ids" --tokens 161 --print-ids
+python3 -B scripts/dory2_reference/bench_ngram.py "$DORY2_Q4_GGUF" \
+  --ids "$ids" --tokens 161 --warmup 1 --repeat 3 --max-rows 8
+~~~
+
+The [benchmark](../examples/dory2_ngram_bench.cr) runs both generators
+freely, alternating order. It requires the same IDs, final logit bits and
+position on every pair, including warmup. The timer excludes prompt ingestion
+and the first prediction. It includes building the index, proposing, checking,
+checkpointing and recovering rejected blocks. The [driver](../scripts/dory2_reference/bench_ngram.py)
+requires three consecutive GPU readings at or below 10% before launch.
+It selects the fastest repetition of each mode independently with a measured
+active GPU clock of at least 1370 MHz, at least three complete intervals and
+at least 70% timing coverage. GPU busy time is device-wide.
+
+### Free-running generation on M2 Max
+
+These results use the local Q4_K_M at L=2 with the default prompt path,
+one warmup and three measured pairs, each with 160 decode steps after
+the first ID. Code prefixes come from the same [Crystal fixture](#held-out-code-prompt).
+It repeats a function with changing names and constants. The policy was
+developed using this fixture. Different prefix lengths test additional
+positions in the same text.
+
+| Prompt | Greedy t/s | MHz | N-gram t/s | MHz | Accepted / proposed | Rollbacks |
+|:---|---:|---:|---:|---:|---:|---:|
+| Code, 128 IDs | 64.97 | 1397.9 | 93.40 | 1390.2 | 111/116 | 1 |
+| Code, 256 IDs | 65.94 | 1397.9 | 92.09 | 1389.9 | 100/100 | 0 |
+| Code, 512 IDs | 65.38 | 1397.7 | 88.02 | 1389.4 | 98/105 | 1 |
+| Copy source, 365 IDs | 65.17 | 1397.7 | 105.95 | 1385.9 | 134/134 | 0 |
+| New code, 50 IDs | 64.47 | 1397.9 | 63.43 | 1396.6 | 4/9 | 3 |
+| Prose, 30 IDs | 64.63 | 1397.9 | 62.87 | 1397.7 | 1/6 | 2 |
+
+The winning intervals had 99.6–100% GPU busy time. The new-code prompt
+was added after choosing the policy to check performance on a fresh task.
+The chat cases use `--chat --no-thinking`. For the copy case, join
+`Copy the following source code exactly, with no commentary.`, two LF
+characters and lines 1–29 of `src/ml/models/dory2/metal/ops.cr` at
+`e6be3cac`, with no trailing LF. For new code use `Write a Crystal
+implementation of binary search over a sorted Array(Int32). Return the first
+matching index or nil. Include tests for duplicates, empty input and missing
+values.` For prose use `Explain how ocean currents affect coastal climates.
+Give three examples.` Obtain the prompt IDs with
+`--print-ids`, then supply them to the paired benchmark.
+
+Repetitive output can amortize block verification. Sparse matches and
+early rejections can make it slower than greedy, so drafting remains
+opt-in. Equality here compares modes on the same checkpoint. It does
+not establish equivalence between Q4_K_M and BF16. Repeat both timing
+and parity checks after changing the weights, device, reduction order,
+state recovery, policy or prompts.
 
 ## Initial measurements on M2 Max (`0c14198f`)
 

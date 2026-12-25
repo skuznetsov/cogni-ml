@@ -109,12 +109,12 @@ module ML::Dory2::Metal
       @scratch_rows = capacity
     end
 
-    private def command(& : Ops ->) : Nil
+    private def command(*, decode_rows : Bool = false, & : Ops ->) : Nil
       cmd = ML::Metal::CommandBuffer.new
       begin
         enc = ML::Metal::ComputeEncoder.new(cmd)
         begin
-          yield Ops.new(enc, @weights, @strict_prefill, tile_scratch: @scratch[:workspace])
+          yield Ops.new(enc, @weights, @strict_prefill, tile_scratch: @scratch[:workspace], decode_rows: decode_rows)
         ensure
           enc.end_encoding
         end
@@ -178,14 +178,13 @@ module ML::Dory2::Metal
       Rows.new(@scratch[:ffn].slice(0, 11264 * count), count, 11264, 11264)
     end
 
-    # All projections in a layer share weights across the chunk. GDP state
-    # advances in order and each attention query sees only its causal prefix.
-    private def gdp(op : Ops, prefix : String, layer : Layer, x : Rows, output : Rows, trace : Bool) : Nil
-      n = x.count
-      mixed = mixed_rows(n)
+    private def gdp_inputs(layer : Layer, n : Int32, output : Rows)
       # The GDP core consumes the gate before ssm_out writes its result.
-      z, alpha, beta = output, rows(:alpha, n), rows(:beta, n)
-      op.gdp_projections(prefix, x, mixed, z, alpha, beta)
+      {mixed_rows(n), output, rows(:alpha, n), rows(:beta, n)}
+    end
+
+    private def gdp_core(op : Ops, prefix : String, layer : Layer, mixed : Rows, z : Rows, alpha : Rows, beta : Rows) : Rows
+      n = mixed.count
       block = @gdp[layer.state_slot.not_nil!]
       y = rows(:projected, n)
       conv, bias = @weights[prefix + "ssm_conv1d.weight"], @weights[prefix + "ssm_dt.bias"]
@@ -197,6 +196,15 @@ module ML::Dory2::Metal
         block.encode_prefill(op.encoder, mixed.storage, z.storage, alpha.storage, beta.storage,
           conv, bias, a, norm, y.storage, @scratch[:workspace], n)
       end
+      y
+    end
+
+    # All projections in a layer share weights across the chunk. GDP state
+    # advances in order and each attention query sees only its causal prefix.
+    private def gdp(op : Ops, prefix : String, layer : Layer, x : Rows, output : Rows, trace : Bool) : Nil
+      mixed, z, alpha, beta = gdp_inputs(layer, x.count, output)
+      op.gdp_projections(prefix, x, mixed, z, alpha, beta)
+      y = gdp_core(op, prefix, layer, mixed, z, alpha, beta)
       op.project(prefix + "ssm_out.weight", y, output)
       if trace && layer.logical == 0
         capture(op, "dory_gdp_input-0", x[0])
