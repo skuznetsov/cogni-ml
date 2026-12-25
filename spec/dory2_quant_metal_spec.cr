@@ -18,6 +18,20 @@ require "spec"
     QR.new(r.storage.slice(first * r.stride, size), count, r.width, r.stride)
   end
 
+  # Touch opposite ends of every 32-code subgroup across the twelve
+  # blocks of a 3072-wide row. Rotate the subgroup for verifier tokens.
+  private def qdecode_edges(n : Int32)
+    x = Array(Float32).new(QPREFIX + n * 3072, 0.0_f32)
+    n.times do |t|
+      12.times do |block|
+        first = QPREFIX + t * 3072 + block * 256 + ((t + block) % 8) * 32
+        x[first] = (block + 1).to_f32
+        x[first + 31] = -(t + 1).to_f32
+      end
+    end
+    x
+  end
+
   # A nonzero offset and guards on both sides catch writes outside the view.
   private def qtile_scratch(buffers, width : Int32, rows : Int32) : ML::Dory2::View
     bytes = width.to_i64 * rows * 5 // 4
@@ -594,10 +608,12 @@ require "spec"
         begin
           name = "blk.1.ffn_up.weight"
           weights.inspector.tensor(name).type.q4_k?.should be_true
-          {1, 63, 64, 65, 131, 256, 960, 1024, 1025, 1088}.each do |n|
+          cases = [1, 63, 64, 65, 131, 256, 960, 1024, 1025, 1088].map { |n| {n, false} }
+          cases << {1, true}
+          cases.each do |n, edges|
             buffers = [] of ML::MetalBuffer
             begin
-              x = Array(Float32).new(QPREFIX + n * 3072) { |i| ((i * 71 + i // 11) % 503 - 251).to_f32 / 257 }
+              x = edges ? qdecode_edges(n) : Array(Float32).new(QPREFIX + n * 3072) { |i| ((i * 71 + i // 11) % 503 - 251).to_f32 / 257 }
               buffers << ML::MetalBuffer.from_array(x)
               input = qrows(buffers[0], n, 3072, 3072)
               size = 2 * QPREFIX + n * 12288
@@ -630,7 +646,7 @@ require "spec"
                   value.should eq(QGUARD)
                 else
                   unless value.finite? && value >= 0 && value.unsafe_as(UInt32) == reference[i].unsafe_as(UInt32)
-                    raise "FFN ReLU squared mismatch n=#{n} offset=#{i}"
+                    raise "FFN ReLU squared mismatch n=#{n} edges=#{edges} offset=#{i}"
                   end
                   positive ||= value > 0
                   zero ||= value == 0
@@ -955,12 +971,13 @@ require "spec"
             counts.concat(index == 0 ? [768, 769] : [960, 1024, 1025, 1088])
             # The verifier uses row-wise GEMV even for multi-token inputs.
             # Check the pitch of V and all five Q4_K suffixes independently.
-            cases = counts.map { |n| {n, false} }
-            cases.concat((1..8).map { |n| {n, true} })
-            cases.each do |n, verify|
+            cases = counts.map { |n| {n, false, false} }
+            cases.concat((1..8).map { |n| {n, true, false} })
+            cases << {8, true, true}
+            cases.each do |n, verify, edges|
               buffers = [] of ML::MetalBuffer
               begin
-                x = Array(Float32).new(QPREFIX + n * 3072) { |i| (i % 103 - 51).to_f32 / 63 }
+                x = edges ? qdecode_edges(n) : Array(Float32).new(QPREFIX + n * 3072) { |i| (i % 103 - 51).to_f32 / 63 }
                 buffers << ML::MetalBuffer.from_array(x)
                 input = qrows(buffers.first, n, 3072, 3072)
                 # Both 96 and 288 round up to separate 64-row tiles.
@@ -1013,7 +1030,7 @@ require "spec"
                     if j < QPREFIX || j >= size - QPREFIX
                       value.should eq(QGUARD)
                     elsif !value.finite? || value == QGUARD || value.unsafe_as(UInt32) != reference[j].unsafe_as(UInt32)
-                      raise "#{prefix} GDP mismatch n=#{n} verify=#{verify} output=#{i} offset=#{j}"
+                      raise "#{prefix} GDP mismatch n=#{n} verify=#{verify} edges=#{edges} output=#{i} offset=#{j}"
                     end
                   end
                 end

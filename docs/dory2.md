@@ -3441,6 +3441,132 @@ produced 0, 192 and 288 mask dispatches in 24 steps, preserving IDs,
 position and final logit bits. Recheck after changing the GPU,
 checkpoint, compiler, packing or dispatch geometry.
 
+### Fixed-width FFN up and grouped GDP decode on M2 Max
+
+At `71f8912a` a 24-step queued profile at L=2 attributed 17.39% of
+summed GPU ticks to 792 Q4_K FFN up calls. The 408 mixed GDP calls
+took 13.20% and the 408 all-Q4_K GDP calls took 10.42%. The profiler
+splits command encoders, so the timing comparison below uses ordinary
+queued generation.
+
+The [Dory2 shader](../src/ml/metal/kernels/dory2/gdp_q4_decode.metal)
+specializes the 3072-wide Q4_K dot product. Each SIMD group computes
+two output channels. Four sets of eight lanes traverse the twelve
+blocks in three iterations. Each block uses an aligned 16-byte header
+load and two 8-byte code loads per lane. The scale extraction and FP32
+reduction preserve the order of the shared kernel. The weights stay in
+GGUF layout with no extra buffers or dispatches. FFN up uses this path
+for a single row with ReLU². Grouped GDP also uses it for the row-wise
+verifier. The mixed group's Q6_K V projection is unchanged.
+
+The comparison used Crystal 1.22.3 release, Q4_K_M, L=2, context 512
+and greedy generation without drafting. A single queued session held
+both sets of the three affected pipelines. After one warmup per set,
+the harness alternated their order for three pairs per prompt, resetting
+and prefilling each time. It timed 160 decode steps through the final
+drain and checked every generated ID, the final position and the final
+logits against the baseline. Each cell shows the fastest eligible
+tokens/s and its active GPU MHz. The clock floor was 1370 MHz.
+
+Background GPU activity prevented consistent use of the usual 10%
+idle threshold. This separate series required three consecutive
+readings at or below 20% before launch and each timed repetition.
+Compare within each row only.
+
+| Prompt | `71f8912a` | Fixed width | Change |
+|:---|---:|---:|---:|
+| Code continuation | 82.35 at 1398 | 84.50 at 1398 | +2.61% |
+| Prose | 82.04 at 1398 | 83.01 at 1398 | +1.18% |
+| New code | 82.72 at 1398 | 83.05 at 1398 | +0.41% |
+| Russian story | 81.75 at 1398 | 83.16 at 1398 | +1.72% |
+
+All 24 timed repetitions qualified at 1398 MHz with 100% device-wide
+GPU busy time. The fixed-width version won 10 of 12 pairs. These
+results do not measure SIMD occupancy or establish 90 tokens/s.
+
+Separate replays matched both queued output banks against `71f8912a`
+on all 644 IDs and 84,410,368 finite FP32 logits bit for bit. Tracing
+the continuation at L=1–4 matched all 408 tensors and 24 predictions.
+The 24-step profile retained 14,088 dispatches and 3,431,923,712
+bytes of Metal buffers. [GPU tests](../spec/dory2_quant_metal_spec.cr)
+exercise signed inputs at opposite ends of 32-code groups in every
+block, both GDP formats and guarded output views.
+A separate BF16 replay matched its own baseline on 17 rows.
+Projection replays checked eight real layers each for FFN up, all-Q4_K
+GDP and mixed GDP. Replacing ReLU² with ReLU or reading the first
+code window twice failed at the first output element.
+
+Two other decode experiments kept the original 10% idle limit and
+ran separate processes. Fusing residuals into output projections
+removed 1,200 dispatches per 24 steps. Adding a second layout for Q4_K
+FFN up and grouped GDP also cost 826.25 MiB. On code continuation the
+best eligible baseline was 84.93 t/s at 1398 MHz, residual fusion
+reached 84.00 at 1397.97 MHz and the combination reached 84.25 at
+1395.28 MHz. On prose the corresponding results were 84.03 at 1398,
+83.47 at 1375.54 and 83.20 at 1394.28. Neither variant was retained.
+This experiment does not isolate the cost of reordering alone.
+
+#### Transfer to prefill
+
+Multi-row prefill uses [matrix kernels](../src/ml/metal/kernels/dory2/quant_prefill.metal).
+In the [2048-token profile](#reuse-q4_k-weights-in-ffn-up-and-grouped-gdp-prefill),
+FFN up and both GDP matrix paths accounted for 51.38% of summed
+prefill ticks. The two Q4_K packing stages together took 0.395%.
+The main opportunity is how the matrix kernels consume each tile.
+
+A separate probe kept two adjacent four-bit codes per byte and left
+the FP32 scale/minimum pairs intact. That reduced the intermediate
+64×64 tile from 5120 to 3072 bytes. The probe rotated four real layers,
+included packing and checked the first layer's output bits and guards.
+At 2048 rows each repetition ran 60 FFN or 50 all-Q4_K GDP calls.
+Three timed repetitions followed warmup. The preflight limit was 25%
+and the clock floor was 1370 MHz. Cells show the best eligible GPU
+milliseconds per call and active MHz.
+
+| Projection | Current tile | Compact tile |
+|:---|---:|---:|
+| FFN up | 16.207 at 1384.59 | 16.333 at 1384.41 |
+| FFN up, reversed order | 16.184 at 1384.53 | 16.224 at 1376.45 |
+| All-Q4_K GDP, reversed order | 20.151 at 1385.25 | 20.187 at 1380.01 |
+
+The first GDP series lacked an eligible compact run. The smaller tile
+showed no advantage in these isolated tests. Keep the existing prefill
+path. Full prefill throughput was not measured in this experiment.
+Recheck these results after changing compiler, hardware, weights,
+tile layout or scheduling.
+
+#### Can prefill reuse the sparse Q6_K decode masks?
+
+A diagnostic build captured the ReLU² inputs to all 26 Q6_K FFN down
+calls during ordinary L=2 prefill. It used the 128-ID continuation
+and the first 1024 IDs of the [code fixture](#held-out-code-prompt).
+The prediction and all final logits matched an uncaptured run after
+reset on each input. For each projection partition the activation
+matrix into aligned rectangles of T consecutive tokens and K adjacent
+channels. Count a rectangle only if every FP32 bit pattern is positive
+zero. A scalar scan of the first 64 rows of the first projection
+checked the mask counts for each shape.
+
+| Prompt length | Tokens per rectangle | K=4 | K=8 | K=16 | K=64 |
+|---:|---:|---:|---:|---:|---:|
+| 128 | 1 | 62.665% | 42.143% | 22.662% | 3.781% |
+| 128 | 8 | 19.512% | 6.968% | 1.632% | 0.001% |
+| 128 | 16 | 10.108% | 2.614% | 0.355% | 0% |
+| 128 | 64 | 1.355% | 0.118% | 0% | 0% |
+| 1024 | 1 | 61.034% | 40.515% | 22.035% | 4.589% |
+| 1024 | 8 | 19.415% | 7.624% | 2.239% | 0.011% |
+| 1024 | 16 | 10.498% | 3.135% | 0.511% | 0% |
+| 1024 | 64 | 1.855% | 0.178% | 0.005% | 0% |
+
+The packed 64-token kernel reads 16 codes per worker. Only 16 of
+319,488 corresponding rectangles were zero at 1024 tokens, and none
+of 39,936 at 128. Even a four-code load shared by 64 tokens would
+have fewer than 2% zero rectangles here. These fractions are upper
+bounds on mask opportunities before control overhead and exceptional
+values. They do not predict an equal reduction in execution time.
+Keep the dense path for full tiles. Recheck the distribution for
+short batches or a different checkpoint.
+
 ## Initial measurements on M2 Max (`0c14198f`)
 
 These results cover the BF16 checkpoint above on Apple M2 Max with 64 GiB
