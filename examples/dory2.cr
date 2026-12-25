@@ -79,7 +79,7 @@ begin
     p.on("--loops L", "Loop count 1..4 (default 2)") { |v| loops = v.to_i }
     p.on("--ctx N", "KV capacity 1..4096 (default 4096)") { |v| context = v.to_i }
     p.on("--strict-prefill", "Keep single-token FP32 reductions and serial attention") { strict_prefill = true }
-    p.on("--chunk N", "Prefill limit 1..#{Session::MAX_CHUNK}, rounded down to whole 256-token blocks above 256 (Q4_K_M #{Session::MAX_CHUNK}, BF16/strict #{Session::REFERENCE_CHUNK})") { |v| requested_chunk = v.to_i }
+    p.on("--chunk N", "Prefill limit 1..#{Session::MAX_CHUNK} (Q4_K_M defaults to #{Session::MAX_CHUNK}, BF16/strict to #{Session::REFERENCE_CHUNK} with a 1024 cap)") { |v| requested_chunk = v.to_i }
     p.on("--tokens N", "Maximum generated tokens including EOS (default 32)") { |v| limit = v.to_i }
     p.on("--greedy", "Greedy decoding (the only supported mode)") { }
     p.on("--print-ids", "Print prompt and completion IDs to stderr") { show_ids = true }

@@ -189,7 +189,7 @@ require "../src/ml/metal/process_lease"
         prefill_differential(PrefillConfig.new(64, 2, 24, 6), [3, 17, 31, 32, 33, 63, 64, 65, 129])
         prefill_differential(PrefillConfig.new(63, 2, 8, 6), [3, 17])
         prefill_differential(PrefillConfig.new(64, 2, 12, 6), [5, 9])
-        prefill_differential(PrefillConfig.new, [2, 3, 65])
+        prefill_differential(PrefillConfig.new, [2, 3, 63, 64, 65, 80])
       ensure
         lease.close
       end

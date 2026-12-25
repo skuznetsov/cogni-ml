@@ -105,25 +105,39 @@ module ML::Dory2::Metal
       @encoder.dispatch_threadgroups({1, 1, 1}, {256, 1, 1})
     end
 
+    # Each setBytes binding has a 4096-byte limit, independent of the number
+    # of embedding dispatches in the command.
+    private INLINE_IDS = 4096 // sizeof(Int32)
+
     def embed(tokens : Array(Int32), hidden : Rows) : Nil
       unless hidden.count == tokens.size && hidden.width == 3072 && hidden.stride == 3072 &&
              hidden.storage.offset % 16 == 0 && tokens.all? { |id| 0 <= id < 131072 }
         raise ArgumentError.new("Invalid Dory2 embedding rows")
       end
       table = @weights["token_embd.weight"]
+      start = 0
+      while start < tokens.size
+        count = Math.min(INLINE_IDS, tokens.size - start)
+        dst = hidden.storage.slice(start * 3072, count * 3072)
+        embed_batch(table, tokens.to_unsafe + start, count, dst)
+        start += count
+      end
+    end
+
+    private def embed_batch(table : View, ids : Pointer(Int32), count : Int32, dst : View) : Nil
       if @weights.inspector.quantized?
         set_simd_pipeline("embed_q4k_f32_from_token_ids", Q4_MV, 256)
         table.bind(@encoder, 0)
-        @encoder.set_bytes(tokens.to_unsafe.as(Void*), tokens.size * sizeof(Int32), 1)
-        hidden.storage.bind(@encoder, 2, ML::Metal::BufferAccess::Write)
+        @encoder.set_bytes(ids.as(Void*), count * sizeof(Int32), 1)
+        dst.bind(@encoder, 2, ML::Metal::BufferAccess::Write)
         @encoder.set_value(3072_u32, 3)
         @encoder.set_value(131072_u32, 4)
-        @encoder.set_value(tokens.size.to_u32, 5)
+        @encoder.set_value(count.to_u32, 5)
       else
-        kernel("dory2_embedding", table, hidden.storage)
-        @encoder.set_bytes(tokens.to_unsafe.as(Void*), tokens.size * sizeof(Int32), 2)
+        kernel("dory2_embedding", table, dst)
+        @encoder.set_bytes(ids.as(Void*), count * sizeof(Int32), 2)
       end
-      @encoder.dispatch_1d(3072 * tokens.size)
+      @encoder.dispatch_1d(3072 * count)
     end
 
     def project(name : String, input : View, output : View) : Nil
@@ -341,7 +355,7 @@ module ML::Dory2::Metal
     end
 
     # Sixteen parts, each containing 32 float4 numerators and one float4 of
-    # FP32 softmax statistics. The FFN scratch is free during attention.
+    # FP32 softmax statistics. The caller supplies independent scratch.
     ATTENTION_PARTIAL_FLOATS = 24 * 16 * 33 * 4
     ATTENTION_SPLIT_MIN_POS  = 128
 

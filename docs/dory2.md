@@ -89,14 +89,14 @@ the next command. Trace copies are opt-in, valid only for the last traced
 single-token step. The CLI skips the vocabulary projection on intermediate
 prompt tokens. The context setting is an allocation limit.
 
-The optimized Q4_K_M path combines up to four full 256-token blocks per
-command. A partial block stays separate so it keeps the same attention
-and projection reductions. BF16 and strict mode default to 256 tokens.
-Use `--chunk N` to set a limit from 1 to 1024. Above 256 the effective
-limit rounds down to a multiple of 256, preserving the final partial block
-even for a limit such as 257. Use `--chunk 256` for the earlier schedule.
-Embedding, row-wise arithmetic and RMSNorm each use a single dispatch per
-operation. Each attention layer appends
+The optimized Q4_K_M path takes up to 2048 tokens per command. Use
+`--chunk N` to set a limit from 1 to 2048. BF16 and strict mode default
+to 256 and cap commands at 1024. Above 256, commands round down to whole
+256-token blocks. The fast Q4_K_M default can also absorb a final block
+aligned to 64 tokens. Shorter tails retain their original reductions.
+Use `--chunk 1024` for the previous Q4_K_M schedule with less scratch.
+Each embedding dispatch takes at most 1024 IDs. Row-wise arithmetic and
+RMSNorm each use a single dispatch per operation. Each attention layer appends
 the chunk to KV together and limits each query to its own position. GDP reads
 the previous convolution history before replacing it. One SIMD group holds
 eight FP32 state rows of a value head through all three updates of every
@@ -711,8 +711,8 @@ on M2 Max. Repeat the numerical and timing probes after any tile change.
 ### Larger prompt commands on Q4_K_M
 
 The [session](../src/ml/models/dory2/metal/session.cr) keeps the input
-limit at 4096 tokens including the continuation. A command can now bind
-up to 1024 Int32 IDs (4096 inline bytes). A 2048-ID prompt takes two
+limit at 4096 tokens including the continuation. At this stage each command
+bound up to 1024 Int32 IDs (4096 inline bytes). A 2048-ID prompt took two
 commands instead of eight. The one-token path still uses GEMV. Larger
 commands leave KV indexing, per-loop state and the final vocabulary
 projection unchanged. The [session test](../spec/dory2_session_spec.cr)
@@ -1753,6 +1753,93 @@ Decode changed by +0.12% and −0.64%, with no consistent gain.
 Reaching 1007 tokens/s needs another 265 ms (11.53%) and 611 ms
 (13.43%) off the respective prefill times. Refresh these comparisons
 after a change of model, compiler, GPU, load or command schedule.
+
+### Wider Q4_K_M commands and sliding GDP convolution
+
+The [session](../src/ml/models/dory2/metal/session.cr) now processes
+2048 tokens in one command and 3968 in two (2048 + 1920). The old
+1024-row limit came from Metal's 4096-byte inline binding. Only the
+[embedding](../src/ml/models/dory2/metal/ops.cr) needs these IDs.
+Split the binding at 1024 Int32 values, advance the output by the same
+number of rows and keep the rest of the graph together. A final multiple
+of 64 can join the wider command. A one-row tail still runs as decode.
+The context limit remains 4096 including the continuation.
+
+The serial encoder allows GDP and attention to store their packed
+11264-wide projections in the idle 12288-wide FFN allocation. Split
+attention uses the GDP workspace. GDP consumes its gate before the output
+projection overwrites it, and the loop update reuses the normalized
+input after the layer finishes. Recheck these lifetimes before allowing
+concurrent dispatches. At 2048 rows this saves 136 MiB compared with
+simply doubling the former layout. Live session scratch including logits
+measured 381.5 MiB, up from 259 MiB at the old default. The new layout
+uses 191 MiB at 1024. Growth temporarily retains the previous allocation.
+
+For width four, 11264 channels and at least 64 tokens, the
+[GDP convolution](../src/ml/metal/kernels/dory2/gdp_prefill.metal)
+keeps three preceding values and four weights in registers for up to
+16 outputs per thread. The first tile reads persistent history. Later
+tiles start from the preceding three input rows. All tiles finish before
+the history update. A local 1024-row probe timed 2100 dispatches in
+413.73 ms versus 900.56 ms for the generic kernel, both at 1398 MHz.
+The [differential test](../spec/dory2_gdp_prefill_spec.cr) checks output,
+state, history, buffer guards and a subsequent token across full and
+partial tiles. Other shapes keep the generic kernel.
+
+At 2048 + 32 the [profile](#whole-graph-gpu-profile) counted 823 prefill
+dispatches versus 1632 at `ee02d764`, including two embedding dispatches,
+26 FFN and 17 GDP packs and 34 sliding convolutions. Decode stayed at
+25728 dispatches. All 33 sampled rows matched ordinary execution.
+FFN up accounted for 22.84% and grouped GDP projections for 28.99% of
+prefill ticks. Sliding convolution took 0.83%. The dispatch counts and
+tick shares describe this profile only.
+
+Both L=2 release digests matched the previous Q4_K_M build across
+357 rows (46,792,704 FP32 logits) through position 4096. Seven greedy
+chats matched all 37 generated and stop IDs from llama.cpp Flash.
+The [session test](../spec/dory2_session_spec.cr) compares full logit
+rows at 1088, 1344, 1920, 2048 and 2049 tokens after a three-token prefix,
+then checks three continuation rows per case. A separate release replay
+against `ee02d764` with a 33-token prefix matched all 40 rows across seven
+L=1 and three L=4 cases, including a 2049-token prompt. These checks
+establish consistency on the tested quantized inputs. BF16 remains the
+independent quality reference.
+
+The [matched benchmark](#best-phase-rates-and-active-gpu-clocks) used
+the same M2 Max, L=2, local Q4_K_M GGUF, code prompt prefixes and 128
+forced continuation IDs. The control was `ee02d764`. Each process ran
+one warmup and three measured repetitions. Device utilization was at
+most 10% for three readings before launch and reached 100% during the
+series. Both initial native processes had no qualifying prefill after
+the full GPU test suite. The retries followed a pause and a short
+matrix probe outside the timing windows. One native decode window
+at 2048 lacked sufficient clock data.
+
+Each cell gives the fastest eligible tokens/s for that phase, active
+GPU MHz and qualifying runs at or above 1370 MHz with valid coverage.
+
+| Prompt | Engine | Prefill at MHz (eligible) | Decode at MHz (eligible) |
+|---:|:---|---:|---:|
+| 2048 | Control | 896.76 at 1386.6 (3/3) | 63.98 at 1397.5 (3/3) |
+| 2048 | Native | 916.35 at 1383.7 (3/3) | 63.40 at 1397.9 (2/3) |
+| 2048 | llama.cpp Flash | 681.03 at 1373.4 (2/3) | 53.79 at 1380.3 (3/3) |
+| 3968 | Control | 872.64 at 1385.3 (3/3) | 63.52 at 1397.8 (3/3) |
+| 3968 | Native | 900.64 at 1383.4 (3/3) | 61.32 at 1397.7 (3/3) |
+| 3968 | llama.cpp Flash | 672.88 at 1382.0 (2/3) | 53.17 at 1397.9 (3/3) |
+
+Prefill improved 2.19% and 3.21% over the control, saving 49 and
+141 ms. Decode fell 0.89% and 3.45% in this comparison. Against
+llama.cpp Flash, native prefill led by 34.55% and 33.85%, with
+decode ahead by 17.87% and 15.33%. Reaching 1007 tokens/s requires
+cutting another 201 ms (9.00%) and 465 ms (10.56%) from prefill.
+
+A second 3968-token comparison reversed process order with a short
+frequency probe before each launch. The native build reached 886.31
+at 1385.1 MHz (2/3) and 61.96 at 1397.5 MHz (3/3). The control reached
+873.56 at 1387.1 MHz (3/3) and 62.39 at 1397.7 MHz (3/3). Prefill
+improved again (+1.46%). Decode trailed by 0.69%, so the size of the
+decode cost is uncertain. Keep these series separate and refresh after
+changes to weights, compiler, GPU, load or command scheduling.
 
 ## Greedy self-speculation experiment
 

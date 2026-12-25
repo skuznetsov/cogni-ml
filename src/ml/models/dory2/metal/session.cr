@@ -6,7 +6,8 @@ module ML::Dory2::Metal
   # One request per session. Shared weights must outlive the session.
   class Session
     MAX_CHUNK       = Rows::MAX_COUNT
-    REFERENCE_CHUNK = 256
+    REFERENCE_CHUNK =  256
+    private REFERENCE_LIMIT = 1024
     private alias Argmax = ML::GGUF::Qwen4::Metal::StrictArgmax
     private alias ArgmaxView = ML::GGUF::Qwen4::Metal::ExpertProjection::View
     private record Modulation, gamma : View, beta : View, gate : View, adapter : View
@@ -89,8 +90,8 @@ module ML::Dory2::Metal
       return if count <= @scratch_rows
       capacity = count.next_power_of_two
       widths = {hidden: 3072, input_h: 3072, state: 3072, loop_input: 3072,
-                norm: 3072, delta: 3072, projected: 3072, z: 3072, update: 3072,
-                adapter: 256, ffn: 12288, mixed: 11264, alpha: 96, beta: 288,
+                norm: 3072, delta: 3072, projected: 3072,
+                adapter: 256, ffn: 12288, alpha: 96, beta: 288,
                 workspace: @gdp.first.config.workspace_elements}
       fresh = {} of Symbol => View
       begin
@@ -171,12 +172,19 @@ module ML::Dory2::Metal
       Rows.new(storage.slice(0, width * count), count, width, width)
     end
 
+    # GDP, attention and FFN run in separate layers. Pack the mixed rows
+    # into the same allocation as FFN, with their own smaller row pitch.
+    private def mixed_rows(count : Int32) : Rows
+      Rows.new(@scratch[:ffn].slice(0, 11264 * count), count, 11264, 11264)
+    end
+
     # All projections in a layer share weights across the chunk. GDP state
     # advances in order and each attention query sees only its causal prefix.
     private def gdp(op : Ops, prefix : String, layer : Layer, x : Rows, output : Rows, trace : Bool) : Nil
       n = x.count
-      mixed = rows(:mixed, n)
-      z, alpha, beta = rows(:z, n), rows(:alpha, n), rows(:beta, n)
+      mixed = mixed_rows(n)
+      # The GDP core consumes the gate before ssm_out writes its result.
+      z, alpha, beta = output, rows(:alpha, n), rows(:beta, n)
       op.gdp_projections(prefix, x, mixed, z, alpha, beta)
       block = @gdp[layer.state_slot.not_nil!]
       y = rows(:projected, n)
@@ -237,16 +245,17 @@ module ML::Dory2::Metal
         op.ffn_up(prefix + "ffn_up.weight", x, ff)
         op.project(prefix + "ffn_down.weight", ff, delta)
       in .attention?
-        q = rows(:mixed, n).slice(0, 3072)
-        k = rows(:mixed, n).slice(3072, 1024)
-        v = rows(:mixed, n).slice(4096, 1024)
+        mixed = mixed_rows(n)
+        q = mixed.slice(0, 3072)
+        k = mixed.slice(3072, 1024)
+        v = mixed.slice(4096, 1024)
         op.project(prefix + "attn_q.weight", x, q)
         op.project(prefix + "attn_k.weight", x, k)
         op.project(prefix + "attn_v.weight", x, v)
         projected = rows(:projected, n)
-        # FFN scratch is unused by attention and may be reused after the merge.
-        op.attention(q, k, v, @kv[layer.kv_slot.not_nil!], pos, projected, @scratch[:ffn])
-        op.project(prefix + "attn_output.weight", rows(:projected, n), delta)
+        # Split attention runs between projections, outside GDP and weight packing.
+        op.attention(q, k, v, @kv[layer.kv_slot.not_nil!], pos, projected, @scratch[:workspace])
+        op.project(prefix + "attn_output.weight", projected, delta)
       end
       if mod
         op.map("dory2_residual", hidden, delta, mod.gate)
@@ -259,7 +268,7 @@ module ML::Dory2::Metal
     private def forward(op : Ops, tokens : Array(Int32), pos : Int32, output : OutputRows, trace : Bool) : Nil
       n = tokens.size
       hidden, h, state = rows(:hidden, n), rows(:input_h, n), rows(:state, n)
-      input, update = rows(:loop_input, n), rows(:update, n)
+      input = rows(:loop_input, n)
       op.embed(tokens, hidden)
       @layout.layers.each do |layer|
         if layer.physical == 14
@@ -290,6 +299,8 @@ module ML::Dory2::Metal
         layer_step(op, layer, pos, n, trace, ffn_rows)
         if layer.physical == 37
           i = layer.loop_index.not_nil!
+          # The layer has finished reading the normalized input.
+          update = rows(:norm, n)
           op.linear("state_update", input, update)
           op.kernel("dory2_loop_exit", state.storage, hidden.storage, update.storage, @weights["state_alpha.weight"], @entries[i].exit_gate)
           op.encoder.set_value(i.to_u32, 5)
@@ -318,11 +329,16 @@ module ML::Dory2::Metal
       begin
         finish = @position + ids.size
         offset = 0
+        # Keep existing strict and BF16 command boundaries even if a caller
+        # requests the maximum supported chunk.
+        limit = @default_chunk == REFERENCE_CHUNK ? Math.min(chunk, REFERENCE_LIMIT) : chunk
         while offset < ids.size
-          count = Math.min(chunk, ids.size - offset)
-          # Merge full 256-row blocks only. A short final block can select
-          # another attention or GEMV reduction and must keep its own command.
-          count -= count % REFERENCE_CHUNK if count > REFERENCE_CHUNK
+          remaining = ids.size - offset
+          count = Math.min(limit, remaining)
+          # Only the wide quantized path can absorb a final full GEMM tile.
+          # Preserve shorter tails that select a different reduction.
+          aligned_end = limit == MAX_CHUNK && count == remaining && count % 64 == 0
+          count -= count % REFERENCE_CHUNK if count > REFERENCE_CHUNK && !aligned_end
           reserve_rows(count)
           slice = ids[offset, count]
           command do |op|

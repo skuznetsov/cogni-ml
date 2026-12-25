@@ -157,6 +157,57 @@ require "spec"
       end
     end
 
+    it "splits inline token IDs inside wide Q4_K_M commands and preserves all continuation logits" do
+      path = ENV["DORY2_Q4_GGUF"]?
+      pending!("Set DORY2_GPU_TESTS=1 and DORY2_Q4_GGUF") unless path && ENV["DORY2_GPU_TESTS"]? == "1"
+      lease = ML::Metal::ProcessLease.acquire
+      begin
+        weights = ML::Dory2::Metal::Weights.new(path.not_nil!)
+        begin
+          baseline = ML::MetalBuffer.stats[:live_bytes]
+          session = DorySession.new(weights, 2, 2060)
+          begin
+            session.default_chunk.should eq(2048)
+            ids = Array(Int32).new(2049) { |i| (i * 193 + 7) % 131072 }
+            ids[1023], ids[1024] = 131071, 0
+            # Exercise the 64-row GEMM tail, both full inline ID bindings,
+            # and a one-token tail that must keep the decode reduction.
+            [1088, 1344, 1920, 2048, 2049].each do |n|
+              replay = ->(chunk : Int32) {
+                session.reset
+                session.append([1, 42, 17])
+                session.append(ids.first(n), chunk)
+                session.position.should eq(n + 3)
+                rows = [dory_bytes(session)]
+                [921, 42, 131071].each do |id|
+                  session.append([id])
+                  rows << dory_bytes(session)
+                end
+                rows
+              }
+              expected = replay.call(1024)
+              small = ML::MetalBuffer.stats[:live_bytes]
+              (replay.call(session.default_chunk) == expected).should be_true
+              if n == 1088
+                # Crossing 1024 rows must grow the workspace, with no second
+                # allocation for the independent GDP and FFN layer outputs.
+                growth = ML::MetalBuffer.stats[:live_bytes] - small
+                growth.should be > 0
+                growth.should be < 200_i64 * 1024 * 1024
+              end
+            end
+          ensure
+            session.close
+          end
+          ML::MetalBuffer.stats[:live_bytes].should eq(baseline)
+        ensure
+          weights.close
+        end
+      ensure
+        lease.close
+      end
+    end
+
     it "isolates interleaved requests and replays every logit bit after reset and uneven chunks" do
       pending!("Set DORY2_GPU_TESTS=1 and DORY2_GGUF") unless ENV["DORY2_GPU_TESTS"]? == "1"
       lease = ML::Metal::ProcessLease.acquire

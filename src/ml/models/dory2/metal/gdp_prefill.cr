@@ -3,8 +3,8 @@ require "./gdp"
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   module ML::Dory2::Metal
     class GDPBlock
-      # Embedding uses one inline Int32 ID per row (4096 bytes at the limit).
-      MAX_PREFILL = 1024
+      # Bound the token-major scratch independently of inline embedding IDs.
+      MAX_PREFILL = 2048
       private PREFILL_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_prefill.metal") }}
 
       # Scratch contains all token-major convolution rows followed by all
@@ -68,7 +68,8 @@ require "./gdp"
         end
 
         # Compile and validate every pipeline before queuing state mutations.
-        conv_pipeline = prefill_pipeline("dory2_gdp_prefill_conv")
+        slide = c.conv_width == 4 && c.mixed_dim == 11264 && count >= 64
+        conv_pipeline = prefill_pipeline(slide ? "dory2_gdp_prefill_conv_slide16" : "dory2_gdp_prefill_conv")
         history_pipeline = prefill_pipeline("dory2_gdp_prefill_history")
         norm_pipeline = prefill_pipeline("dory2_gdp_prefill_norm_qk")
         # Each group shares gates within one value head.
@@ -92,7 +93,11 @@ require "./gdp"
         encoder.set_value(c.mixed_dim.to_u32, 4)
         encoder.set_value(c.conv_width.to_u32, 5)
         encoder.set_value(count.to_u32, 6)
-        encoder.dispatch_1d(count * c.mixed_dim, 256)
+        if slide
+          encoder.dispatch_threadgroups({c.mixed_dim // 256, (count + 15) // 16, 1}, {256, 1, 1})
+        else
+          encoder.dispatch_1d(count * c.mixed_dim, 256)
+        end
         encoder.memory_barrier
 
         # All convolution threads have finished reading the old history.

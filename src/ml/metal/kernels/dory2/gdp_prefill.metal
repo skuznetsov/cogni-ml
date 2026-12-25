@@ -46,6 +46,48 @@ kernel void dory2_gdp_prefill_conv(
     conv[i] = dory2_silu(sum);
 }
 
+// Fixed Dory2 convolution shape. Each thread advances a short token tile
+// while retaining the three preceding input values in registers.
+kernel void dory2_gdp_prefill_conv_slide16(
+    device const float *history [[buffer(0)]],
+    device const float *mixed [[buffer(1)]],
+    device const float *weights [[buffer(2)]],
+    device float *conv [[buffer(3)]],
+    constant uint &channels [[buffer(4)]],
+    constant uint &width [[buffer(5)]],
+    constant uint &count [[buffer(6)]],
+    uint2 pos [[thread_position_in_grid]])
+{
+    constexpr uint C = 11264u;
+    constexpr uint T = 16u;
+    const uint ch = pos.x;
+    const uint first = pos.y * T;
+    if (channels != C || width != 4u || ch >= C || first >= count) return;
+    const float w0 = weights[ch * 4u];
+    const float w1 = weights[ch * 4u + 1u];
+    const float w2 = weights[ch * 4u + 2u];
+    const float w3 = weights[ch * 4u + 3u];
+    float a = first == 0u ? history[ch * 3u] : mixed[(first - 3u) * C + ch];
+    float b = first == 0u ? history[ch * 3u + 1u] : mixed[(first - 2u) * C + ch];
+    float c = first == 0u ? history[ch * 3u + 2u] : mixed[(first - 1u) * C + ch];
+    #pragma unroll
+    for (uint r = 0u; r < T; ++r) {
+        const uint token = first + r;
+        if (token < count) {
+            float d = mixed[token * C + ch];
+            float sum = 0.0f;
+            sum += a * w0;
+            sum += b * w1;
+            sum += c * w2;
+            sum += d * w3;
+            conv[token * C + ch] = dory2_silu(sum);
+            a = b;
+            b = c;
+            c = d;
+        }
+    }
+}
+
 // Run after convolution has consumed the old history. Within a channel the
 // forward shift reads only later entries, so no thread reads a written entry.
 kernel void dory2_gdp_prefill_history(
