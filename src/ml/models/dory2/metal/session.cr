@@ -268,11 +268,7 @@ module ML::Dory2::Metal
       mod = @mods[layer.logical]?
       op.norm(hidden, prefix + "attn_norm.weight", x, mod.try { |m| {m.gamma, m.beta} })
       if mod
-        down = rows(:adapter, n)
-        op.project(prefix + "loop_adapter_down.weight", x, down)
-        op.map("dory2_mul", down, mod.adapter)
-        op.project(prefix + "loop_adapter_up.weight", down, delta)
-        op.map("dory2_add", x, delta)
+        op.adapter(prefix, x, rows(:adapter, n), mod.adapter, delta)
       end
       case layer.kind
       in .gdp?

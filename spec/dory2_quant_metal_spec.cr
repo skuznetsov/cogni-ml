@@ -322,7 +322,7 @@ require "spec"
           panel_probe = 2 * 64 + 3
           cases = [1, 64, panel_probe, 768, 769].map { |n| {"blk.1.ffn_down.weight", n} }
           cases.concat([1, 63, 64, 65, 128, panel_probe].map { |n| {"blk.36.ffn_down.weight", n} })
-          cases.concat([64, 65, panel_probe].map { |n| {"blk.0.ssm_out.weight", n} })
+          cases.concat([1, 64, 65, panel_probe].map { |n| {"blk.0.ssm_out.weight", n} })
           cases.each do |name, n|
             tensor = weights.inspector.tensor(name)
             expected_type = name == "blk.1.ffn_down.weight" ? ML::GGUF::TensorType::Q6_K : ML::GGUF::TensorType::Q4_K
@@ -361,6 +361,94 @@ require "spec"
               end
             ensure
               buffers.each(&.release)
+            end
+          end
+        ensure
+          weights.close
+        end
+      ensure
+        lease.close
+      end
+    end
+
+    it "matches the strict loop adapter, including gated down and decode rows" do
+      pending!("Set DORY2_GPU_TESTS=1 and DORY2_Q4_GGUF") unless ENV["DORY2_GPU_TESTS"]? == "1" && ENV["DORY2_Q4_GGUF"]?
+      lease = ML::Metal::ProcessLease.acquire
+      begin
+        weights = ML::Dory2::Metal::Weights.new(ENV["DORY2_Q4_GGUF"])
+        begin
+          {"blk.14.", "blk.36."}.each do |prefix|
+            {"loop_adapter_down.weight", "loop_adapter_up.weight"}.each do |suffix|
+              weights.inspector.tensor(prefix + suffix).type.q4_k?.should be_true
+            end
+            # Exercise fused single-token, strict fallback and multirow decode fallback.
+            [{1, false}, {1, true}, {8, false}, {8, true}].each do |n, strict_mode|
+              buffers = [] of ML::MetalBuffer
+              begin
+                xsize = 2 * QPREFIX + n * 3072
+                dsize = 2 * QPREFIX + n * 256
+                gsize = 2 * QPREFIX + 256
+                xseed = Array(Float32).new(xsize, QGUARD)
+                (n * 3072).times do |i|
+                  xseed[QPREFIX + i] = ((i * 73 + i // 19) % 1021 - 510).to_f32 / 511
+                end
+                gseed = Array(Float32).new(gsize, QGUARD)
+                256.times { |i| gseed[QPREFIX + i] = ((i * 43) % 257 - 128).to_f32 / 64 }
+                2.times { buffers << ML::MetalBuffer.from_array(xseed) }
+                2.times { buffers << ML::MetalBuffer.from_array(Array(Float32).new(dsize, QGUARD)) }
+                2.times { buffers << ML::MetalBuffer.from_array(Array(Float32).new(xsize, QGUARD)) }
+                buffers << ML::MetalBuffer.from_array(gseed)
+                x = qrows(buffers[0], n, 3072, 3072)
+                xref = qrows(buffers[1], n, 3072, 3072)
+                down = qrows(buffers[2], n, 256, 256)
+                dref = qrows(buffers[3], n, 256, 256)
+                delta = qrows(buffers[4], n, 3072, 3072)
+                delta_ref = qrows(buffers[5], n, 3072, 3072)
+                gate = qrows(buffers[6], 1, 256, 256).storage
+                cmd = ML::Metal::CommandBuffer.new
+                enc = ML::Metal::ComputeEncoder.new(cmd)
+                begin
+                  op = ML::Dory2::Metal::Ops.new(enc, weights, strict_prefill: strict_mode, decode_rows: true)
+                  strict = ML::Dory2::Metal::Ops.new(enc, weights, strict_prefill: true)
+                  if n == 1 && !strict_mode
+                    overlap = QR.new(x.storage.slice(0, n * 256), n, 256, 256)
+                    expect_raises(ArgumentError) { op.adapter(prefix, x, overlap, gate, delta) }
+                    expect_raises(ArgumentError) { op.adapter(prefix, x, down, gate.slice(0, 255), delta) }
+                  end
+                  op.adapter(prefix, x, down, gate, delta)
+                  strict.project(prefix + "loop_adapter_down.weight", xref, dref)
+                  strict.map("dory2_mul", dref, gate)
+                  strict.project(prefix + "loop_adapter_up.weight", dref, delta_ref)
+                  strict.map("dory2_add", xref, delta_ref)
+                ensure
+                  enc.end_encoding
+                end
+                cmd.commit_and_wait
+                [{0, 1, xsize, "x"}, {2, 3, dsize, "gated down"}].each do |a, r, size, label|
+                  actual = buffers[a].read(size)
+                  reference = buffers[r].read(size)
+                  actual.each_with_index do |v, i|
+                    if i < QPREFIX || i >= size - QPREFIX
+                      raise "#{prefix} #{label} guard #{i}" unless v == QGUARD && reference[i] == QGUARD
+                    elsif !v.finite? || v == QGUARD || v.unsafe_as(UInt32) != reference[i].unsafe_as(UInt32)
+                      raise "#{prefix} #{label} mismatch n=#{n} strict=#{strict_mode} offset=#{i}"
+                    end
+                  end
+                end
+                # Only the fast path leaves the entire delta buffer untouched.
+                if n == 1 && !strict_mode
+                  buffers[4].read(xsize).all? { |v| v == QGUARD }.should be_true
+                else
+                  buffers[4].read(xsize).should eq(buffers[5].read(xsize))
+                end
+                {4, 5}.each do |i|
+                  values = buffers[i].read(xsize)
+                  (values.first(QPREFIX) + values.last(QPREFIX)).all? { |v| v == QGUARD }.should be_true
+                end
+                buffers[6].read(gsize).should eq(gseed)
+              ensure
+                buffers.each(&.release)
+              end
             end
           end
         ensure
@@ -456,18 +544,37 @@ require "spec"
                 buffers << ML::MetalBuffer.from_array(values)
                 qrows(buffers.last, 1, 3072, 3072).storage
               end
+              # Compare both one-row specializations against the original
+              # reduction, including the ordinary head's View overload.
+              3.times { buffers << ML::MetalBuffer.from_array(Array(Float32).new(size, QGUARD)) } if n == 1
               cmd = ML::Metal::CommandBuffer.new
               enc = ML::Metal::ComputeEncoder.new(cmd)
               begin
                 op = ML::Dory2::Metal::Ops.new(enc, weights)
                 expect_raises(ArgumentError) { op.norm(input, name, actual, {gamma, beta.slice(0, 3071)}) }
                 op.norm(input, name, actual, {gamma, beta})
-                op.norm(input, name, expected)
+                strict = ML::Dory2::Metal::Ops.new(enc, weights, strict_prefill: true)
+                strict.norm(input, name, expected)
                 op.map("dory2_modulate", expected, gamma, beta)
+                if n == 1
+                  plain, head, control = {5, 6, 7}.map { |i| qrows(buffers[i], 1, 3072, 3072) }
+                  op.norm(input, name, plain)
+                  op.norm(input[0], name, head[0])
+                  strict.norm(input, name, control)
+                end
               ensure
                 enc.end_encoding
               end
               cmd.commit_and_wait
+              if n == 1
+                control = buffers[7].read(size).map(&.unsafe_as(UInt32))
+                {5, 6}.each do |i|
+                  values = buffers[i].read(size)
+                  (values.first(QPREFIX) + values.last(QPREFIX)).all? { |v| v == QGUARD }.should be_true
+                  values[QPREFIX, 3072].all? { |v| v.finite? && v != QGUARD }.should be_true
+                  values.map(&.unsafe_as(UInt32)).should eq(control)
+                end
+              end
               reference = buffers[2].read(size)
               buffers[1].read(size).each_with_index do |value, i|
                 if i < QPREFIX || i >= size - QPREFIX

@@ -14,7 +14,7 @@ kernel void dory2_mv_q4_k_decode_impl(
 {
     // Adjacent groups use the same weight rows for different tokens.
     // The existing packed GEMV expects (weight group, token).
-    simd_mv_q4k_f32_impl<true, Relu2>(w_raw, x, output, in_dim, out_dim, batch, tgpig.yxz, tiisg, sgitg);
+    simd_mv_q4k_f32_impl<Q4KMatVec::WordScales, Relu2>(w_raw, x, output, in_dim, out_dim, batch, tgpig.yxz, tiisg, sgitg);
 }
 
 using Dory2Q4MatVec = void(device const uint8_t*, device const float*, device float*,
@@ -62,7 +62,7 @@ kernel void dory2_gdp_decode(
         weights = wb; output = beta + token * 288u; start = 14432u; rows = 288u;
     }
     const uint3 local_group = uint3((row - start) / 4u, 0u, 0u);
-    simd_mv_q4k_f32_impl<true>(weights, input, output, 3072u, rows, 1u, local_group, lane, simd);
+    simd_mv_q4k_f32_impl<Q4KMatVec::Packed>(weights, input, output, 3072u, rows, 1u, local_group, lane, simd);
 }
 
 using Dory2GDPDecode = void(device const uchar*, device const uchar*, device const uchar*,
@@ -71,6 +71,23 @@ using Dory2GDPDecode = void(device const uchar*, device const uchar*, device con
                              uint3, ushort, ushort);
 template [[host_name("dory2_gdp_q4_k_decode")]] kernel Dory2GDPDecode dory2_gdp_decode<false>;
 template [[host_name("dory2_gdp_q6_k_decode")]] kernel Dory2GDPDecode dory2_gdp_decode<true>;
+
+kernel void dory2_adapter_down(
+    device const uchar* weights [[buffer(0)]], device const float* x [[buffer(1)]],
+    device float* down [[buffer(2)]], device const float* gate [[buffer(3)]],
+    uint3 group [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],
+    ushort simd [[simdgroup_index_in_threadgroup]])
+{
+    simd_mv_q4k_f32_impl<Q4KMatVec::AdapterDown>(weights, x, down, 3072u, 256u, 1u, group, lane, simd, gate);
+}
+
+kernel void dory2_adapter_up(
+    device const uchar* weights [[buffer(0)]], device const float* down [[buffer(1)]],
+    device float* x [[buffer(2)]], uint3 group [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]], ushort simd [[simdgroup_index_in_threadgroup]])
+{
+    simd_mv_q4k_f32_impl<Q4KMatVec::AdapterUp>(weights, down, x, 256u, 3072u, 1u, group, lane, simd);
+}
 
 kernel void dory2_q6_k_down_residual(
     device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],

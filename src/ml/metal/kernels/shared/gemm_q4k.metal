@@ -175,25 +175,35 @@ static inline float4 q4k_dot_packed(uint2 bits, thread const float* y) {
     return acc;
 }
 
-// Also used by single-token grids that route whole threadgroups to
-// disjoint projections. The caller supplies a matrix-local group index.
-template<bool PackedCodes = false, bool Relu2 = false>
+// Packed modes require an 8-byte-aligned block. Grouped GDP keeps the
+// halfword scale reads. Standalone projections read the full scale words.
+enum class Q4KMatVec { Scalar, Packed, WordScales, AdapterDown, AdapterUp };
+
+template<Q4KMatVec Mode = Q4KMatVec::Scalar, bool Relu2 = false>
 static inline void simd_mv_q4k_f32_impl(
     device const uint8_t* w_raw, device const float* x, device float* output,
-    uint in_dim, uint out_dim, uint batch, uint3 tgpig, ushort tiisg, ushort sgitg)
+    uint in_dim, uint out_dim, uint batch, uint3 tgpig, ushort tiisg, ushort sgitg,
+    device const float* gate = nullptr)
 {
+    constexpr bool AdapterUp = Mode == Q4KMatVec::AdapterUp;
+    constexpr bool AdapterDown = Mode == Q4KMatVec::AdapterDown;
+    constexpr bool WordScales = Mode == Q4KMatVec::WordScales || AdapterUp || AdapterDown;
+    constexpr short Rows = AdapterUp || AdapterDown ? 1 : MV_NR0;
     constexpr uint16_t kmask1 = 0x3f3f;
     constexpr uint16_t kmask2 = 0x0f0f;
     constexpr uint16_t kmask3 = 0xc0c0;
 
-    const short ix = tiisg / 8;   // 0..3  — block stride within simdgroup
+    // Adapter up has just one 256-element block per row. Each octet
+    // processes a different row using the same 256 input values.
+    const short ix = AdapterUp ? 0 : tiisg / 8;
     const short it = tiisg % 8;   // 0..7
     const short iq = it / 4;      // 0 or 1
     const short ir = it % 4;      // 0..3
 
     const uint nb = in_dim / QK_K;
 
-    const uint first_row = (tgpig.x * MV_NSG + sgitg) * MV_NR0;
+    const uint subgroup = tgpig.x * MV_NSG + sgitg;
+    const uint first_row = AdapterUp ? subgroup * 4u + tiisg / 8u : subgroup * Rows;
     const uint n = tgpig.y;
     if (first_row >= out_dim || n >= batch) return;
 
@@ -205,7 +215,7 @@ static inline void simd_mv_q4k_f32_impl(
 
     float yl[16];
     float yh[16];
-    float sumf[MV_NR0] = {0.f};
+    float sumf[Rows] = {0.f};
 
     uint16_t sc16[4];
     thread const uint8_t * sc8 = (thread const uint8_t *)sc16;
@@ -220,26 +230,39 @@ static inline void simd_mv_q4k_f32_impl(
             yh[i+8] = y4[i+160]; sumy[3] += yh[i+8];
         }
 
-        // For each of MV_NR0 rows this simdgroup handles:
-        for (short row = 0; row < MV_NR0; ++row) {
+        for (short row = 0; row < Rows; ++row) {
             device const block_q4_K * blk =
                 (device const block_q4_K *)(w_raw + (first_row + row) * row_bytes) + ib;
 
-            device const uint16_t * sc = (device const uint16_t *)blk->scales + iq;
             device const uint16_t * q1 = (device const uint16_t *)blk->qs + 16 * iq + 4 * ir;
             device const half     * dh = &blk->d;
 
-            sc16[0] = sc[0] & kmask1;
-            sc16[1] = sc[2] & kmask1;
-            sc16[2] = ((sc[4] >> 0) & kmask2) | ((sc[0] & kmask3) >> 2);
-            sc16[3] = ((sc[4] >> 4) & kmask2) | ((sc[2] & kmask3) >> 2);
+            ushort a, b, c;
+            if (WordScales) {
+                // The 12 scale bytes start at offset 4 in each 144-byte
+                // block. Select the same three halfwords as the scalar path.
+                device const uint* words = reinterpret_cast<device const uint*>(blk->scales);
+                const uint shift = 16u * iq;
+                a = ushort(words[0] >> shift);
+                b = ushort(words[1] >> shift);
+                c = ushort(words[2] >> shift);
+            } else {
+                device const ushort* sc = reinterpret_cast<device const ushort*>(blk->scales) + iq;
+                a = sc[0];
+                b = sc[2];
+                c = sc[4];
+            }
+            sc16[0] = a & kmask1;
+            sc16[1] = b & kmask1;
+            sc16[2] = (c & kmask2) | ((a & kmask3) >> 2);
+            sc16[3] = ((c >> 4) & kmask2) | ((b & kmask3) >> 2);
 
             device const uint16_t * q2 = q1 + 32;
 
             float4 acc1 = {0.f, 0.f, 0.f, 0.f};
             float4 acc2 = {0.f, 0.f, 0.f, 0.f};
 
-            if (PackedCodes) {
+            if (Mode != Q4KMatVec::Scalar) {
                 acc1 = q4k_dot_packed(*reinterpret_cast<device const uint2*>(q1), yl);
                 acc2 = q4k_dot_packed(*reinterpret_cast<device const uint2*>(q2), yh);
             } else {
@@ -269,10 +292,20 @@ static inline void simd_mv_q4k_f32_impl(
         y4 += 4 * QK_K;
     }
 
-    // Reduce across 32 threads of this simdgroup, write one output per row.
-    for (short row = 0; row < MV_NR0 && first_row + row < out_dim; ++row) {
-        float sum = simd_sum(sumf[row]);
-        if (tiisg == 0) {
+    for (short row = 0; row < Rows && first_row + row < out_dim; ++row) {
+        float sum = sumf[row];
+        if (AdapterUp) {
+            // Restore the strict GEMV's eight active lanes and 24 zeros
+            // for each row. Keep the native reduction order on every GPU.
+            const float4 parts(sum, simd_shuffle_xor(sum, 8u), simd_shuffle_xor(sum, 16u), simd_shuffle_xor(sum, 24u));
+            const float4 totals = simd_sum(tiisg < 8u ? parts : float4(0.f));
+            sum = totals[tiisg / 8u];
+        } else {
+            sum = simd_sum(sum);
+        }
+        if (AdapterUp ? (tiisg % 8u == 0) : (tiisg == 0)) {
+            if (AdapterDown) sum *= gate[first_row];
+            if (AdapterUp) sum = output[first_row] + sum;
             if (Relu2) {
                 const float v = max(sum, 0.0f);
                 sum = v * v;

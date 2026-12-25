@@ -2978,6 +2978,99 @@ Q4_K_M build bitwise. The BF16 check separately matched all 17 rows
 against the earlier BF16 build. Repeat both checks and the timing series
 when changing weights, dispatch geometry, compiler or device.
 
+### Q4_K scale reads and loop adapters on M2 Max
+
+The [single-token path](../src/ml/models/dory2/metal/ops.cr) still reads
+the mapped GGUF directly. Standalone [Q4_K projections](../src/ml/metal/kernels/shared/gemm_q4k.metal)
+load the 12 scale bytes as three 32-bit words at block offset four.
+Each lane selects its half of each word before unpacking the scales
+and minima. This covers FFN up, Q4_K FFN down and GDP output. Grouped
+GDP keeps the previous halfword reads. The Q6_K layout is unchanged.
+
+The rank-256 loop adapter has one Q4_K block per up-projection row.
+Only eight lanes used to process that block. The [new kernel](../src/ml/metal/kernels/dory2/gdp_q4_decode.metal)
+assigns a separate row to each group of eight lanes. It shuffles each
+row's partial sums into the first eight lanes of a vector reduction,
+leaving the other 24 lanes zero as in the strict GEMV. This avoids
+assuming a particular order of additions inside `simd_sum`. A manual
+shuffle tree with distances 4, 2, 1 changed logit bits in a local test.
+The down projection uses one row per SIMD group and folds in its gate.
+The up projection adds directly to the normalized input. Both the
+multirow path and the strict reference retain separate operations.
+
+For one quantized row the [RMSNorm kernels](../src/ml/metal/kernels/dory2/decoder.metal)
+load weights and any modulation coefficients before the reduction
+barrier. They retain the same twelve FP32 terms per thread. BF16,
+strict mode and multirow normalization keep their original paths.
+
+The [24-step profile](#four-key-lookahead-for-short-q4_k_m_attention-on-m2-max)
+recorded 13,464 dispatches versus 16,440 at `b999d514`. Each of the
+62 adapters per step eliminates a multiply and an add dispatch. Both
+profiles reported 2,785,689,600 allocated bytes. The 792 FFN up calls
+took 53.87 million sampled ticks versus 57.21 million, and the 816 GDP
+output projections took 19.25 million versus 20.71 million. Modulated
+RMSNorm took 8.54 million versus 13.05 million. Grouped GDP and Q6_K
+FFN down still account for 23.18% and 19.59% of the updated profile.
+These instrumented timings do not isolate the wall-time gain of each
+change.
+
+In a separate experiment, splitting Q6_K FFN down into aligned planes
+required another 526,417,920 bytes for 17 matrices. The 624 down projections
+took 66.68 million sampled ticks versus 63.29 million with the original
+weights. Folding the remaining 42 gated Q4_K residuals into their
+projections gave 78.63 versus 78.61 t/s on new code at 1398 MHz in
+an intermediate build. Neither experiment was retained.
+
+For the [free-running comparison](#fused-ffn-and-mixed-gdp-projections-for-q4_k_m-decode-on-m2-max)
+compare release builds at `b999d514` and with all three changes, using
+the same four prompts, L=2 and a 512-position session. Time the 160
+steps in `QueuedSession#greedy(161)` after prefill, including the drain.
+The initial prediction is outside the timer. No speculative decoding
+is involved. Check IDs, position and final logits on every run.
+
+Require three consecutive GPU utilization readings at or below 10%
+before launch. Run one warmup and three measured repetitions per
+process. Select the fastest run for each build and prompt at an active
+GPU clock of at least 1370 MHz. Rerun both arms if either has no
+eligible run. Compute gains from the unrounded wall times.
+
+| Prompt | Baseline t/s | MHz | Updated t/s | MHz | Gain |
+|:---|---:|---:|---:|---:|---:|
+| New code | 76.71 | 1398.00 | 81.54 | 1398.00 | 6.30% |
+
+For the new code prompt, run the baseline first and rest five seconds
+before each measured reset. All six runs qualified. The fastest runs
+were repetition two for the baseline and repetition one for the
+updated build. Both reported 100% GPU busy time. Cold compilation
+and prefill are outside the timed interval.
+
+The updated build reached 81.13 t/s at 1390.86 MHz on prose. The
+baseline had no qualifying run in that series, so that result is
+excluded from the paired comparison. The Russian story and 128-ID
+code continuation also lacked a qualifying pair. Repeating all three
+comparisons with ten seconds of rest between runs still produced no
+qualifying pair under sustained background CPU load. The system
+reported a thermal state of `fair` throughout the repeat.
+
+A separate replay read both logit banks after every two greedy steps.
+All 644 token IDs and 84,410,368 finite FP32 logit values matched the
+Q4_K_M baseline bit for bit. A separate BF16 check matched all 17 rows
+against the BF16 baseline. The Q4_K_M and BF16 checks each compare
+builds using the same weights. For an additional Q4_K_M check with
+`Session`, prefill the first 125 IDs of the continuation and trace the
+last three prompt IDs followed by three generated steps. At L=1, 2,
+3 and 4, all 408 captured tensors including logits and all 24 token
+predictions matched the baseline bitwise.
+
+The [Metal tests](../spec/dory2_quant_metal_spec.cr) check the adapter
+against separate strict operations for two layers, one and eight rows,
+and guard regions around the inputs and outputs. In temporary copies,
+using only the low half of each scale word failed on the first FFN
+down channel. Duplicating an octet failed the adapter comparison.
+Reusing the first 256 gamma values failed at RMSNorm channel 256.
+Repeat correctness and timing checks after changing the weights,
+compiler, GPU or dispatch geometry.
+
 ## Initial measurements on M2 Max (`0c14198f`)
 
 These results cover the BF16 checkpoint above on Apple M2 Max with 64 GiB

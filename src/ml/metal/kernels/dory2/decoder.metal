@@ -61,6 +61,47 @@ kernel void dory2_rms_mod(device const float *x [[buffer(0)]], device const floa
     }
 }
 
+// A decode row has only one threadgroup. Issue the coefficient loads
+// before the reduction barrier and retain the same twelve FP32 terms.
+template<bool Modulated>
+static inline void dory2_rms_one(device const float *x, device const float *weight, device float *out,
+                                  device const float *gamma, device const float *beta,
+                                  threadgroup float *sums, uint tid, uint lane, uint sg) {
+    float values[12], weights[12], gammas[12], betas[12], sum = 0.0f;
+    #pragma unroll
+    for (uint j = 0; j < 12; ++j) {
+        const uint i = tid + j * 256;
+        values[j] = x[i];
+        weights[j] = weight[i];
+        if (Modulated) {
+            gammas[j] = gamma[i];
+            betas[j] = beta[i];
+        }
+        sum += values[j] * values[j];
+    }
+    const float inv = dory2_rms_inverse(sum, sums, lane, sg);
+    #pragma unroll
+    for (uint j = 0; j < 12; ++j) {
+        const float normalized = (values[j] * inv) * weights[j];
+        out[tid + j * 256] = Modulated ? normalized * (1.0f + gammas[j]) + betas[j] : normalized;
+    }
+}
+
+kernel void dory2_rms_decode(device const float *x [[buffer(0)]], device const float *weight [[buffer(1)]],
+                             device float *out [[buffer(2)]], uint tid [[thread_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sums[8];
+    dory2_rms_one<false>(x, weight, out, nullptr, nullptr, sums, tid, lane, sg);
+}
+
+kernel void dory2_rms_mod_decode(device const float *x [[buffer(0)]], device const float *weight [[buffer(1)]],
+                                 device float *out [[buffer(2)]], device const float *gamma [[buffer(3)]],
+                                 device const float *beta [[buffer(4)]], uint tid [[thread_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sums[8];
+    dory2_rms_one<true>(x, weight, out, gamma, beta, sums, tid, lane, sg);
+}
+
 kernel void dory2_add(device float *dst [[buffer(0)]], device const float *x [[buffer(1)]],
                       uint i [[thread_position_in_grid]]) { dst[i] += x[i]; }
 kernel void dory2_add_bias(device float *dst [[buffer(0)]], device const float *x [[buffer(1)]],

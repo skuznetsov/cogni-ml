@@ -80,6 +80,10 @@ module ML::Dory2::Metal
       @encoder.dispatch_1d(dst.count * dst.width)
     end
 
+    private def rms_kernel(count : Int32) : String
+      count == 1 && !@strict_prefill && @weights.inspector.quantized? ? "dory2_rms_decode" : "dory2_rms"
+    end
+
     def norm(x : Rows, weight : String, dst : Rows, modulation : Tuple(View, View)? = nil) : Nil
       unless x.count == dst.count && x.width == 3072 && x.stride == 3072 &&
              dst.width == 3072 && dst.stride == 3072 && @weights[weight].size == 3072 * 4
@@ -90,12 +94,12 @@ module ML::Dory2::Metal
           raise ArgumentError.new("Invalid Dory2 RMSNorm modulation")
         end
         if !@strict_prefill && @weights.inspector.quantized?
-          kernel("dory2_rms_mod", x.storage, @weights[weight], dst.storage, *modulation)
+          kernel(x.count == 1 ? "dory2_rms_mod_decode" : "dory2_rms_mod", x.storage, @weights[weight], dst.storage, *modulation)
           @encoder.dispatch_threadgroups({x.count, 1, 1}, {256, 1, 1})
           return
         end
       end
-      kernel("dory2_rms", x.storage, @weights[weight], dst.storage)
+      kernel(rms_kernel(x.count), x.storage, @weights[weight], dst.storage)
       @encoder.dispatch_threadgroups({x.count, 1, 1}, {256, 1, 1})
       map("dory2_modulate", dst, *modulation) if modulation
     end
@@ -104,7 +108,7 @@ module ML::Dory2::Metal
       unless x.size == 3072 * 4 && dst.size == x.size && @weights[weight].size == x.size
         raise ArgumentError.new("Invalid Dory2 RMSNorm shape")
       end
-      kernel("dory2_rms", x, @weights[weight], dst)
+      kernel(rms_kernel(1), x, @weights[weight], dst)
       @encoder.dispatch_threadgroups({1, 1, 1}, {256, 1, 1})
     end
 
@@ -197,6 +201,46 @@ module ML::Dory2::Metal
       gate.bind(@encoder, 3)
       @encoder.dispatch_threadgroups({3072 // 2, 1, 1}, {64, 1, 1})
       true
+    end
+
+    # For one token the 256-channel bottleneck fits one Q4_K block per
+    # output row. Fuse the gate and the update to x into their projections.
+    def adapter(prefix : String, x : Rows, down : Rows, gate : View, delta : Rows) : Nil
+      dn = prefix + "loop_adapter_down.weight"
+      up = prefix + "loop_adapter_up.weight"
+      if @strict_prefill || x.count != 1 || !@weights.inspector.quantized?
+        project(dn, x, down)
+        map("dory2_mul", down, gate)
+        project(up, down, delta)
+        map("dory2_add", x, delta)
+        return
+      end
+
+      wdn, wup = @weights[dn], @weights[up]
+      unless x.width == 3072 && x.stride == x.width && down.count == 1 && down.width == 256 &&
+             down.stride == down.width && gate.size == 256 * 4 && gate.offset % 4 == 0 &&
+             x.storage.offset % 16 == 0 && down.storage.offset % 16 == 0 &&
+             x.storage.buffer != down.storage.buffer && gate.buffer != down.storage.buffer && gate.buffer != x.storage.buffer
+        raise ArgumentError.new("Invalid Dory2 adapter views")
+      end
+      {wdn, wup}.each do |weight|
+        unless weight.offset % 16 == 0 && weight.size == 3072 * 144 &&
+               weight.buffer != down.storage.buffer && weight.buffer != x.storage.buffer
+          raise ArgumentError.new("Invalid Dory2 adapter weights")
+        end
+      end
+      set_simd_pipeline("dory2_adapter_down", GDP_MV, 64)
+      wdn.bind(@encoder, 0)
+      x.storage.bind(@encoder, 1)
+      down.storage.bind(@encoder, 2, ML::Metal::BufferAccess::Write)
+      gate.bind(@encoder, 3)
+      @encoder.dispatch_threadgroups({256 // 2, 1, 1}, {64, 1, 1})
+
+      set_simd_pipeline("dory2_adapter_up", GDP_MV, 64)
+      wup.bind(@encoder, 0)
+      down.storage.bind(@encoder, 1)
+      x.storage.bind(@encoder, 2, ML::Metal::BufferAccess::ReadWrite)
+      @encoder.dispatch_threadgroups({3072 // 8, 1, 1}, {64, 1, 1})
     end
 
     def ffn_up(name : String, input : Rows, output : Rows) : Nil
