@@ -2633,10 +2633,12 @@ outside the causal prefix and is overwritten before reuse. As in ordinary
 greedy, the final emitted ID has yet to be appended. An encoding, execution
 or validation error drains outstanding work and requires a session reset.
 
-The L=2 CLI with 512 positions reported 2,773,909,504 bytes with the queue and
+Before the [sparse down cache](#grouped-gdp-and-sparse-q6_k-down-on-m2-max),
+the L=2 CLI with 512 positions reported 2,773,909,504 bytes with the queue and
 2,741,633,024 with ordinary greedy immediately after session creation.
 The second bank cost 30.78 MiB. Short responses ending early may also
-pay for a full unused step.
+pay for a full unused step. On the pinned Q4_K_M the optional cache adds
+177.19 MiB per weight owner and a one-time packing pass at session setup.
 
 ~~~sh
 scripts/build_dory2.sh
@@ -3070,6 +3072,124 @@ down channel. Duplicating an octet failed the adapter comparison.
 Reusing the first 256 gamma values failed at RMSNorm channel 256.
 Repeat correctness and timing checks after changing the weights,
 compiler, GPU or dispatch geometry.
+
+### Grouped GDP and sparse Q6_K down on M2 Max
+
+The [mixed GDP grid](../src/ml/metal/kernels/dory2/gdp_q4_decode.metal)
+shares each 3072-wide V input across three Q6_K rows per SIMD group.
+Two groups cover six rows. V uses 1,536 threadgroups and the five
+Q4_K projections start at logical row 9,216. This shrinks the mixed
+grid from 5,984 to 2,912 threadgroups per token. The all-Q4_K grid
+still has 3,680. Gated FFN down uses four SIMD groups per threadgroup,
+with one Q6_K row per group. The [shared GEMV](../src/ml/metal/kernels/shared/gemm_q56k.metal)
+still takes its geometry from `MV6_NSG` and `MV6_NR0` for callers
+that specialize the source.
+
+A 16-step Q4_K_M trace with L=2 sampled 528 squared-ReLU outputs.
+Start with 125 IDs of the code continuation, append the last three
+one at a time, then feed back 13 predictions. Just 8.8% of the values
+were nonzero, yet 99.72% of contiguous 256-value blocks contained a
+nonzero. The dense GEMV splits each block into 16 windows. Each
+window contains four groups of four values, spaced 32 apart. Across
+the first six FFNs, 22.6% to 56.8% of the windows were active by
+layer. Later layers reached over 90%. A trial skipping zeros directly
+in the mapped layout took 15.50 million sampled ticks for the early
+projections, above the original 14.50 million.
+
+The first [queued session](../src/ml/models/dory2/metal/queued.cr)
+prepares an optional [cache](../src/ml/models/dory2/metal/weights.cr)
+for physical layers 1, 3, 6, 8, 10 and 13. It transposes the original
+Q6_K bytes across 32 rows without requantizing. One allocation of
+185,799,168 bytes (177.19 MiB) includes per-tile flags for nonfinite
+scales. All eligible sessions sharing that weight owner can reuse it
+until the weights close. The mapped GGUF remains intact. If the device
+lacks space or the optional pipelines or buffer cannot be created,
+the session keeps the dense path. GPU command failures propagate.
+
+For an unpadded single row the [mask kernel](../src/ml/metal/kernels/dory2/sparse_down.metal)
+borrows 128 bytes of idle GDP scratch. A SIMD group walks the active
+windows in the original block order for 32 output rows. It can skip
+only windows consisting entirely of positive zero. Negative zero,
+nonfinite inputs and nonzero magnitudes outside [2⁻⁶⁴, 2⁶⁴] force
+all blocks for that lane. A nonfinite block scale forces its block
+for the whole tile. The kernel restores the original lane order
+before `simd_sum`. Strict and multirow projections retain the dense
+path, as do calls with unsuitable scratch.
+
+In the 16-step trace, on average about 1,608 of the 4,608 windows per
+step were active across the six selected layers. All 884,736 block
+scales in those matrices were finite. Each active window reads 12
+code bytes for each of 3,072 rows. That gives 59.29 MB of logical
+code reads per step versus 169.87 MB for dense execution. This
+estimate excludes scales, cache-line effects and scratch traffic.
+
+The [24-step GPU profile](#four-key-lookahead-for-short-q4_k_m-attention-on-m2-max)
+compared `20cd3c57` and the updated release build. Each run checked the
+same predictions, position and final FP32 logits with and without
+instrumentation. Splitting encoders for stage timestamps changes overlap.
+
+| Stage | Calls | Baseline M ticks | Updated M ticks |
+|:---|---:|---:|---:|
+| Early Q6_K down, including masks | 144 | 14.46 | 8.46 + 0.63 |
+| Gated Q6_K down | 480 | 47.67 | 49.31 |
+| Mixed GDP | 408 | 41.72 | 41.64 |
+| All-Q4_K GDP | 408 | 31.76 | 32.78 |
+
+Early down used 37.2% fewer sampled ticks including the 144 additional
+mask dispatches. Across all Q6_K FFN down projections the reduction
+was 6.0%. In an earlier replay gated down went from 48.11 to 47.07
+million ticks and mixed GDP from 41.87 to 40.94 million. The variation
+limits claims about the individual grid changes. Total dispatches
+rose from 13,464 to 13,608. Reported allocations increased from
+2,785,165,312 to 2,970,976,256 bytes.
+
+Repeat the [free-running comparison](#fused-ffn-and-mixed-gdp-projections-for-q4_k_m-decode-on-m2-max)
+against `20cd3c57` with L=2, 512 positions and no drafting. Use one
+warmup and three repetitions per process. Rest 3.3 seconds before
+each measured reset. Run the baseline first for new code and story,
+second for prose and continuation. Require three consecutive GPU
+utilization readings at or below 10% before each launch. Time 160
+steps of `QueuedSession#greedy(161)`, including the drain. Setup,
+repacking, prompt ingestion and the first prediction are outside the
+timer. Check IDs, position and final logit bits every time, then take
+the fastest eligible run per arm with active GPU clock at least
+1370 MHz. Compute gains from unrounded wall times. Repeat the same
+four pairs with the launch order reversed.
+
+| Prompt | Base 1 t/s | Updated 1 t/s | Base 2 t/s | Updated 2 t/s | Best vs best |
+|:---|---:|---:|---:|---:|---:|
+| New code | 81.17 | 82.98 | 83.05 | 82.97 | −0.08% |
+| Prose | 82.41 | 82.77 | 83.05 | 84.71 | +2.00% |
+| Russian story | 80.86 | 81.81 | 81.55 | 84.33 | +3.41% |
+| Code continuation | 83.73 | 83.36 | 82.49 | 84.36 | +0.75% |
+
+Both series used Crystal 1.22.3. All 48 measured runs qualified at
+1398.00 MHz. All 16 per-series winners reported 100% device-wide
+GPU busy time. This metric does not measure SIMD occupancy. The last
+column compares each build's best of six for that prompt. The fastest
+updated run, 84.71 t/s on prose, was repetition one of the second
+series. The new-code result is effectively flat, and the continuation
+changed direction between series. No prompt reached 90 t/s.
+
+A separate replay inspected both banks every two steps. All 644 IDs
+and 84,410,368 finite FP32 logits across the four prompts matched
+the Q4_K_M baseline bitwise. The BF16 check separately matched 17
+rows against the BF16 baseline. With the cache prepared, the
+[continuation trace](#q4_k-scale-reads-and-loop-adapters-on-m2-max)
+matched all 408 tensors and 24 predictions at L=1 through 4. These
+checks compare builds at the same precision.
+
+The [Metal tests](../spec/dory2_quant_metal_spec.cr) independently
+rebuild all 32 masks, compare strict FP32 output bits, check scratch
+and buffer guards, and exercise cache reuse and dense fallback.
+Temporary faults dropping mask bit 23 and omitting the last six V
+rows failed at the first FFN output and V row 9,210 respectively.
+A simulated cache allocation failure preserved all 160 prose steps
+and final logits. A synthetic 15,360 × 3,840 Q6_K GEMV with Qwen
+3.5's four-group, two-row layout matched all 3,840 expected values.
+Hardcoding the default layout in the wrapper broke 2,878 outputs.
+Repeat the comparisons after changes to model, Metal compiler,
+hardware, cache layout or dispatch geometry.
 
 ## Initial measurements on M2 Max (`0c14198f`)
 

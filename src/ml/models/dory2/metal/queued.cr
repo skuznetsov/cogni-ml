@@ -17,6 +17,7 @@ module ML::Dory2::Metal
         @layout.state_slots.times { @other_gdp << GDPBlock.new(fused: true) }
         @other_head = Head.new(131072)
         @other_logits = View.new(ML::MetalBuffer.new(131072_i64 * 4))
+        @weights.prepare_sparse_down
       rescue ex
         close
         raise ex

@@ -38,13 +38,14 @@ kernel void dory2_gdp_decode(
     const uint token = group.x;
     input += token * 3072u;
     mixed += token * 11264u;
-    if (VQ6 && group.y < 9216u / 2u) {
-        simd_mv_q6k_f32_rows<false>(wv, input, mixed, 3072u, 9216u, 1u, uint3(group.y, 0, 0), lane, simd);
+    // Two SIMD groups each compute three V rows from the same input.
+    constexpr uint v_groups = VQ6 ? 9216u / 6u : 0u;
+    if (group.y < v_groups) {
+        simd_mv_q6k_f32_rows<false, 3, 2>(wv, input, mixed, 3072u, 9216u, 1u, uint3(group.y, 0, 0), lane, simd);
         return;
     }
-    // A Q6_K prefix takes 4608 groups. Its first Q4_K group must
-    // still start at logical row 9216, the first row of K.
-    const uint row = group.y * 4u - (VQ6 ? 9216u : 0u);
+    // The Q4_K suffix still starts at K after a Q6_K prefix.
+    const uint row = (group.y - v_groups) * 4u + (VQ6 ? 9216u : 0u);
     device const uchar* weights;
     device float* output;
     uint start, rows;
@@ -95,5 +96,5 @@ kernel void dory2_q6_k_down_residual(
     uint3 group [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],
     ushort simd [[simdgroup_index_in_threadgroup]])
 {
-    simd_mv_q6k_f32_rows<true>(w, x, hidden, 12288u, 3072u, 1u, group, lane, simd, gate);
+    simd_mv_q6k_f32_rows<true, 1, 4>(w, x, hidden, 12288u, 3072u, 1u, group, lane, simd, gate);
 }

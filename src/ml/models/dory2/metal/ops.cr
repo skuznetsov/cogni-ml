@@ -194,12 +194,12 @@ module ML::Dory2::Metal
              hidden.storage.buffer != gate.buffer && hidden.storage.buffer != weight.buffer
         raise ArgumentError.new("Invalid Dory2 FFN down residual")
       end
-      set_simd_pipeline("dory2_q6_k_down_residual", GDP_MV, 64)
+      set_simd_pipeline("dory2_q6_k_down_residual", GDP_MV, 128)
       weight.bind(@encoder, 0)
       input.storage.bind(@encoder, 1)
       hidden.storage.bind(@encoder, 2, ML::Metal::BufferAccess::ReadWrite)
       gate.bind(@encoder, 3)
-      @encoder.dispatch_threadgroups({3072 // 2, 1, 1}, {64, 1, 1})
+      @encoder.dispatch_threadgroups({3072 // 4, 1, 1}, {128, 1, 1})
       true
     end
 
@@ -307,6 +307,28 @@ module ML::Dory2::Metal
       scratch
     end
 
+    # The serial encoder consumes these 32 masks before the GDP workspace
+    # can be reused. Leave unrelated or overlapping views on the dense path.
+    private def sparse_down?(name : String, input : View, output : View) : Bool
+      packed = @weights.sparse_down?(name)
+      scratch = @tile_scratch
+      return false unless packed && scratch && scratch.size >= 32 * 4 && scratch.offset % 16 == 0 &&
+                          scratch.buffer.storage_mode == ML::StorageMode::Private
+      return false if {input, output, packed, @weights[name]}.any? { |v| v.buffer == scratch.buffer }
+      return false if output.buffer == input.buffer || output.buffer == packed.buffer
+      set_simd_pipeline("dory2_sparse_down_mask", Weights::SPARSE_DOWN, 32)
+      input.bind(@encoder, 0)
+      scratch.bind(@encoder, 1, ML::Metal::BufferAccess::Write)
+      @encoder.dispatch_threadgroups({32, 1, 1}, {32, 1, 1})
+      set_simd_pipeline("dory2_sparse_down", Weights::SPARSE_DOWN, 256)
+      packed.bind(@encoder, 0)
+      input.bind(@encoder, 1)
+      output.bind(@encoder, 2, ML::Metal::BufferAccess::Write)
+      scratch.bind(@encoder, 3)
+      @encoder.dispatch_threadgroups({3072 // 32, 1, 1}, {256, 1, 1})
+      true
+    end
+
     private def project_rows(name : String, input : View, output : View, count : Int32, stride : Int32, *,
                              relu2 : Bool = false, draft : Bool = false) : Nil
       tensor = @weights.inspector.tensor(name)
@@ -364,6 +386,9 @@ module ML::Dory2::Metal
             set_simd_pipeline(relu2 ? "dory2_mv_q4_k_relu2" : "dory2_mv_q4_k_decode", GDP_MV, 64)
           elsif q4
             set_simd_pipeline("simd_mv_q4k_f32", Q4_MV, 64)
+          elsif !@strict_prefill && count == 1 && width == 12288 && rows == 3072 &&
+                stride == rows && sparse_down?(name, input, output)
+            return
           elsif !@strict_prefill && ((width == 12288 && rows == 3072) ||
                 (count == 1 && width == 3072 && rows == 131072))
             set_simd_pipeline("simd_mv_q6k_f32_packed", Q6_MV, 64)
@@ -408,7 +433,7 @@ module ML::Dory2::Metal
     end
 
     # Only V can be promoted to Q6_K. In decode those threadgroups own
-    # two rows each, followed by four rows per group for the Q4_K suffix.
+    # six rows each, followed by four rows per group for the Q4_K suffix.
     def gdp_projections(prefix : String, input : Rows, mixed : Rows, z : Rows, alpha : Rows, beta : Rows) : Nil
       quant = @weights.inspector.quantized?
       # A verifier can finish the last single-token draft prefix on the
@@ -476,7 +501,7 @@ module ML::Dory2::Metal
         matrix.storage.bind(@encoder, 7 + i, ML::Metal::BufferAccess::Write)
       end
       if n == 1 || small_decode
-        groups = (v_q6 ? 9216 // 2 : 9216 // 4) + (1536 + 512 + 3072 + 96 + 288) // 4
+        groups = (v_q6 ? 9216 // 6 : 9216 // 4) + (1536 + 512 + 3072 + 96 + 288) // 4
         @encoder.dispatch_threadgroups({n, groups, 1}, {64, 1, 1})
       else
         @encoder.set_value(n.to_u32, 11)

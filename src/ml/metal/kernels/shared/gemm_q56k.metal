@@ -645,13 +645,13 @@ kernel void embed_q6k_f32_from_token_ids_scaled(
     output[tid] = scale * float(blk->d) * float(sc) * float(q);
 }
 
-// Q6_K uses one row per simdgroup. On Apple M2 Max this reduces register
-// pressure enough to slightly beat the extra input-load amortization from NR0=2.
+// Default Q6_K geometry. Dory's short V projection shares each input
+// window across several rows, with the same lane reduction for each row.
 constant short MV6_NSG = 2;
 constant short MV6_NR0 = 1;
 
 // GEMV for Q6_K. Direct port of llama.cpp kernel_mul_mv_q6_K_f32_impl.
-template <bool PackedScales>
+template <bool PackedScales, short Rows, short Groups>
 static inline void simd_mv_q6k_f32_rows(
     device const uint8_t* w_raw, device const float* x, device float* output,
     uint in_dim, uint out_dim, uint batch, uint3 tgpig, ushort tiisg, ushort sgitg,
@@ -663,7 +663,7 @@ static inline void simd_mv_q6k_f32_rows(
     constexpr uint8_t kmask4 = 0xC0;
 
     const uint nb = in_dim / Q56K_QK_K;
-    const uint first_row = (tgpig.x * MV6_NSG + sgitg) * MV6_NR0;
+    const uint first_row = (tgpig.x * Groups + sgitg) * Rows;
     const uint n = tgpig.y;
     if (first_row >= out_dim || n >= batch) return;
 
@@ -680,7 +680,7 @@ static inline void simd_mv_q6k_f32_rows(
     const short q_offset_l =  64 * ip + l0;
     const short q_offset_h =  32 * ip + l0;
 
-    float sumf[MV6_NR0] = {0.f};
+    float sumf[Rows] = {0.f};
     float yl[16];
 
     device const float * y_base = x + n * in_dim;
@@ -694,7 +694,7 @@ static inline void simd_mv_q6k_f32_rows(
             yl[4*l + 3] = y[l + 96];
         }
 
-        for (short row = 0; row < MV6_NR0; ++row) {
+        for (short row = 0; row < Rows; ++row) {
             device const block_q6_K_56 * blk =
                 (device const block_q6_K_56 *)(w_raw + (first_row + row) * row_bytes) + i;
 
@@ -726,7 +726,7 @@ static inline void simd_mv_q6k_f32_rows(
         }
     }
 
-    for (short row = 0; row < MV6_NR0 && first_row + row < out_dim; ++row) {
+    for (short row = 0; row < Rows && first_row + row < out_dim; ++row) {
         float tot = simd_sum(sumf[row]);
         if (tiisg == 0) {
             const uint dst = n * out_dim + first_row + row;
@@ -749,7 +749,8 @@ kernel void simd_mv_q6k_f32_impl(
     ushort tiisg [[thread_index_in_simdgroup]],
     ushort sgitg [[simdgroup_index_in_threadgroup]])
 {
-    simd_mv_q6k_f32_rows<PackedScales>(w_raw, x, output, in_dim, out_dim, batch, tgpig, tiisg, sgitg);
+    simd_mv_q6k_f32_rows<PackedScales, MV6_NR0, MV6_NSG>(
+        w_raw, x, output, in_dim, out_dim, batch, tgpig, tiisg, sgitg);
 }
 
 using Q6KMatVec = void(device const uint8_t*, device const float*, device float*,

@@ -15,6 +15,12 @@ module ML::Dory2::Metal
     @sessions = 0
     @windows = [] of ML::MetalBuffer
     @views = {} of String => View
+    @sparse_down = {} of String => View
+
+    SPARSE_DOWN = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/sparse_down.metal") }}
+    private DOWN_BYTES  = 3072_i64 * 48 * 210
+    # Two 24-bit masks per tile mark nonfinite scales.
+    private PACKED_BYTES = DOWN_BYTES + (3072 // 32) * 8
 
     def initialize(path : String)
       @inspector = Inspector.new(path)
@@ -73,6 +79,58 @@ module ML::Dory2::Metal
       @views[name]
     end
 
+    # Only the six unmodulated early FFNs have consistently sparse inputs.
+    # The original GGUF remains available for prefill and strict projection.
+    # Queued sessions sharing this owner also share one immutable allocation.
+    def prepare_sparse_down : Nil
+      raise IO::Error.new("Closed Dory2 weights") if @base.null?
+      return unless @sparse_down.empty? && @inspector.quantized?
+      names = {1, 3, 6, 8, 10, 13}.map { |i| "blk.#{i}.ffn_down.weight" }.select do |name|
+        tensor = @inspector.tensor(name)
+        tensor.type.q6_k? && tensor.dims == [12288_i64, 3072_i64] &&
+          @views[name].size == DOWN_BYTES && @views[name].offset % 16 == 0
+      end
+      return if names.empty?
+      size = PACKED_BYTES * names.size
+      device = ML::Metal::Device.instance
+      return if size > WeightPlatform.gs_max_buffer_length ||
+                size > device.recommended_working_set_size - device.current_allocated_size
+      # A working-set estimate does not guarantee allocation. Keep the
+      # original dense path if optional Metal resources are unavailable.
+      # Once encoding starts, propagate command failures to the session.
+      begin
+        pack = ML::Metal::PipelineCache.get_or_compile("dory2_pack_sparse_down", SPARSE_DOWN)
+        mask = ML::Metal::PipelineCache.get_or_compile("dory2_sparse_down_mask", SPARSE_DOWN)
+        down = ML::Metal::PipelineCache.get_or_compile("dory2_sparse_down", SPARSE_DOWN)
+        return unless {pack, mask, down}.all? { |p| p.thread_execution_width == 32 && p.max_total_threads_per_threadgroup >= 32 } &&
+                      down.max_total_threads_per_threadgroup >= 256
+        buffer = ML::MetalBuffer.new(size, ML::StorageMode::Private)
+      rescue
+        return
+      end
+      begin
+        packed = {} of String => View
+        ML::Metal::Dispatch.execute(pack) do |enc|
+          names.each_with_index do |name, i|
+            dst = View.new(buffer, i * PACKED_BYTES, PACKED_BYTES)
+            @views[name].bind(enc, 0)
+            dst.bind(enc, 1, ML::Metal::BufferAccess::Write)
+            enc.dispatch_threadgroups({3072 // 32, 48, 1}, {32, 1, 1})
+            packed[name] = dst
+          end
+        end
+        @windows << buffer
+        @sparse_down = packed
+      rescue ex
+        buffer.release
+        raise ex
+      end
+    end
+
+    def sparse_down?(name : String) : View?
+      @sparse_down[name]?
+    end
+
     # Like Session, the owner is single-threaded. Keep the mmap alive even
     # when multiple independent sessions are interleaved on the same thread.
     def acquire_session : Nil
@@ -86,6 +144,7 @@ module ML::Dory2::Metal
 
     def close : Nil
       raise IO::Error.new("Close Dory2 sessions before weights") unless @sessions == 0
+      @sparse_down.clear
       @views.clear
       @windows.each(&.release)
       @windows.clear

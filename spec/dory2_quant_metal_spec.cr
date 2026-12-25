@@ -50,6 +50,131 @@ require "spec"
     end
   end
 
+  # Each original SIMD lane visits four 16-byte vectors per Q6_K block.
+  # Reconstruct its mask independently from the shader's scratch output.
+  private def qsparse_index(lane : Int32, block : Int32, slot : Int32) : Int32
+    (lane % 2 + 2 * block) * 256 + (lane // 16) * 128 + ((lane // 2) % 8) * 4 + slot * 32
+  end
+
+  private def qsparse_data(kind : Symbol, count : Int32) : Array(Float32)
+    data = Array(Float32).new(QPREFIX + count * 12288 + QPREFIX, QGUARD)
+    data.fill(0.0_f32, QPREFIX, count * 12288)
+    if kind == :dense
+      (count * 12288).times do |i|
+        data[QPREFIX + i] = ((i % 61 + 1).to_f32 / (i % 2 == 0 ? 67.0_f32 : -67.0_f32))
+      end
+    elsif kind != :zero
+      count.times do |row|
+        32.times do |lane|
+          [0, 1, 7, 13, 23].each do |block|
+            next unless (lane + block + row) % 5 == 0 || (lane == 31 && block == 23)
+            slot = (lane + block) % 4
+            element = (lane + 2 * block + row) % 4
+            data[QPREFIX + row * 12288 + qsparse_index(lane, block, slot) + element] =
+              ((lane * 31 + block * 17 + 1) % 61 + 1).to_f32 / (lane % 2 == 0 ? 67.0_f32 : -67.0_f32)
+          end
+        end
+      end
+      if kind == :edge
+        # Negative zero, values below the supported range, and values just
+        # above the upper bound force the complete mask for their lanes.
+        { {0, 2, 0, 0x80000000_u32}, {1, 3, 1, 0x1f000000_u32},
+         {2, 4, 2, 0x5f800001_u32}, {3, 5, 3, 0xdf800001_u32},
+         {4, 6, 0, 0x1f800000_u32}, {5, 8, 1, 0x5f800000_u32},
+         {6, 9, 2, 0x9f800000_u32}, {7, 10, 3, 0xdf800000_u32},
+         {8, 12, 1, 0x00000001_u32}, {9, 13, 2, 0x807fffff_u32} }.each do |lane, block, slot, bits|
+          data[QPREFIX + qsparse_index(lane, block, slot)] = bits.unsafe_as(Float32)
+        end
+      end
+    end
+    data
+  end
+
+  private def qsparse_masks(data : Array(Float32)) : Array(UInt32)
+    Array(UInt32).new(32) do |lane|
+      mask = 0_u32
+      unsafe = false
+      24.times do |block|
+        4.times do |slot|
+          4.times do |element|
+            bits = data[QPREFIX + qsparse_index(lane, block, slot) + element].unsafe_as(UInt32)
+            magnitude = bits & 0x7fffffff_u32
+            unsafe = true if bits == 0x80000000_u32 || magnitude > 0x5f800000_u32 ||
+                             (magnitude != 0 && magnitude < 0x1f800000_u32)
+            mask |= 1_u32 << block if bits != 0
+          end
+        end
+      end
+      unsafe ? 0xffffff_u32 : mask
+    end
+  end
+
+  private def qsparse_case(weights, name : String, kind : Symbol, count : Int32, mode : Symbol) : Nil
+    buffers = [] of ML::MetalBuffer
+    begin
+      data = qsparse_data(kind, count)
+      buffers << ML::MetalBuffer.from_array(data)
+      upload = buffers.last
+      buffers << ML::MetalBuffer.new(upload.size, ML::StorageMode::Private)
+      input_buffer = buffers.last
+      ML::Metal::Dispatch.execute_blit { |b| b.copy_buffer(upload, 0, input_buffer, 0, upload.size.to_i32) }
+      input = qrows(input_buffer, count, 12288, 12288)
+      stride = count == 1 && mode != :padded ? 3072 : 3072 + 11
+      size = QPREFIX + count * stride + QPREFIX
+      2.times { buffers << ML::MetalBuffer.from_array(Array(Float32).new(size, QGUARD)) }
+      actual, expected = {buffers[-2], buffers[-1]}.map { |buf| qrows(buf, count, 3072, stride) }
+      storage = mode == :shared ? ML::StorageMode::Shared : ML::StorageMode::Private
+      buffers << ML::MetalBuffer.new(192_i64, storage)
+      scratch_buffer = buffers.last
+      ML::Metal::Dispatch.execute_blit { |b| b.fill_buffer(scratch_buffer, 0xa5_u8, 0, 192) }
+      masks = case mode
+              when :none       then nil
+              when :short      then ML::Dory2::View.new(scratch_buffer, 32_i64, 124_i64)
+              when :misaligned then ML::Dory2::View.new(scratch_buffer, 36_i64, 128_i64)
+              when :alias      then ML::Dory2::View.new(input_buffer, input.storage.offset, 128_i64)
+              else                  ML::Dory2::View.new(scratch_buffer, 32_i64, 128_i64)
+              end
+      cmd = ML::Metal::CommandBuffer.new
+      enc = ML::Metal::ComputeEncoder.new(cmd)
+      begin
+        ML::Dory2::Metal::Ops.new(enc, weights, strict_prefill: mode == :strict,
+          tile_scratch: masks, decode_rows: count > 1).project(name, input, actual)
+        ML::Dory2::Metal::Ops.new(enc, weights, strict_prefill: true).project(name, input, expected)
+      ensure
+        enc.end_encoding
+      end
+      cmd.commit_and_wait
+      ref = expected.storage.buffer.read(size)
+      actual.storage.buffer.read(size).each_with_index do |v, i|
+        pos = i - QPREFIX
+        if pos < 0 || pos >= count * stride || pos % stride >= 3072
+          raise "#{name} #{mode} output guard #{i}" unless v == QGUARD && ref[i] == QGUARD
+        elsif !v.finite? || v == QGUARD || v.unsafe_as(UInt32) != ref[i].unsafe_as(UInt32)
+          raise "#{name} #{kind}/#{mode} output #{i} differs"
+        end
+      end
+      # Read back the private input too, including the alias and outer guards.
+      ML::Metal::Dispatch.execute_blit { |b| b.copy_buffer(input_buffer, 0, upload, 0, upload.size.to_i32) }
+      upload.read(data.size).each_with_index do |v, i|
+        raise "#{name} #{mode} input modified at #{i}" unless v.unsafe_as(UInt32) == data[i].unsafe_as(UInt32)
+      end
+      buffers << ML::MetalBuffer.new(scratch_buffer.size)
+      copy = buffers.last
+      ML::Metal::Dispatch.execute_blit { |b| b.copy_buffer(scratch_buffer, 0, copy, 0, copy.size.to_i32) }
+      words = copy.read((copy.size // 4).to_i32).map(&.unsafe_as(UInt32))
+      guard = 0xa5a5a5a5_u32
+      if mode == :normal
+        expected_masks = qsparse_masks(data)
+        words[8, 32].should eq(expected_masks)
+        (words.first(8) + words.last(8)).all? { |v| v == guard }.should be_true
+      else
+        words.all? { |v| v == guard }.should be_true
+      end
+    ensure
+      buffers.each(&.release)
+    end
+  end
+
   private def qnarrow(op, name : String, input : QR, output : QR) : Nil
     first = 0
     while first < input.count
@@ -70,6 +195,73 @@ require "spec"
   end
 
   describe "Dory2 native quantized Metal projections" do
+    it "preserves required Q6_K blocks for nonfinite scales across tile boundaries" do
+      pending!("Set DORY2_GPU_TESTS=1") unless ENV["DORY2_GPU_TESTS"]? == "1"
+      lease = ML::Metal::ProcessLease.acquire
+      buffers = [] of ML::MetalBuffer
+      begin
+        bytes = 3072_i64 * 48 * 210
+        buffers << ML::MetalBuffer.new(bytes)
+        buffers << ML::MetalBuffer.new(bytes + 96 * 8)
+        raw, packed = buffers
+        scales = raw.contents.as(UInt16*)
+        scales.clear(bytes // 2)
+        { {0, 0, 0x7c00_u16}, {31, 47, 0xfc00_u16}, {32, 1, 0x7e00_u16},
+         {63, 46, 0x7bff_u16}, {3071, 46, 0xfe01_u16} }.each do |row, block, bits|
+          scales[(row * 48 + block) * 105 + 104] = bits
+        end
+        pack = ML::Metal::PipelineCache.get_or_compile("dory2_pack_sparse_down", ML::Dory2::Metal::Weights::SPARSE_DOWN)
+        ML::Metal::Dispatch.execute(pack) do |enc|
+          ML::Dory2::View.new(raw).bind(enc, 0)
+          ML::Dory2::View.new(packed).bind(enc, 1, ML::Metal::BufferAccess::Write)
+          enc.dispatch_threadgroups({96, 48, 1}, {32, 1, 1})
+        end
+        required = Slice.new((packed.contents.as(UInt8*) + bytes).as(UInt32*), 192)
+        expected = Array(UInt32).new(192, 0_u32)
+        expected[0] = expected[3] = 1_u32
+        expected[1] = expected[190] = 1_u32 << 23
+        required.to_a.should eq(expected)
+      ensure
+        buffers.each(&.release)
+        lease.close
+      end
+    end
+
+    it "matches strict Q6_K down projections and consumes only eligible sparse scratch" do
+      pending!("Set DORY2_GPU_TESTS=1 and DORY2_Q4_GGUF") unless ENV["DORY2_GPU_TESTS"]? == "1" && ENV["DORY2_Q4_GGUF"]?
+      lease = ML::Metal::ProcessLease.acquire
+      begin
+        weights = ML::Dory2::Metal::Weights.new(ENV["DORY2_Q4_GGUF"])
+        begin
+          weights.prepare_sparse_down
+          names = [1, 3, 6, 8, 10, 13].map { |layer| "blk.#{layer}.ffn_down.weight" }
+          first = weights.sparse_down?(names.first).not_nil!
+          weights.prepare_sparse_down
+          weights.sparse_down?(names.first).should eq(first)
+          names.each do |name|
+            weights.inspector.tensor(name).type.q6_k?.should be_true
+            weights.sparse_down?(name).should_not be_nil
+            qsparse_case(weights, name, :sparse, 1, :normal)
+          end
+          [names.first, names.last].each do |name|
+            [:zero, :dense, :edge].each { |kind| qsparse_case(weights, name, kind, 1, :normal) }
+          end
+          [:none, :short, :misaligned, :alias, :strict, :shared, :padded].each do |mode|
+            qsparse_case(weights, names.first, :sparse, 1, mode)
+          end
+          qsparse_case(weights, names.first, :sparse, 2, :multi)
+          unselected = "blk.15.ffn_down.weight"
+          weights.inspector.tensor(unselected).type.q6_k?.should be_true
+          weights.sparse_down?(unselected).should be_nil
+          qsparse_case(weights, unselected, :sparse, 1, :unselected)
+        ensure
+          weights.close
+        end
+      ensure
+        lease.close
+      end
+    end
+
     it "matches independently dequantized rows on the real GGUF" do
       pending!("Set DORY2_GPU_TESTS=1 and DORY2_Q4_GGUF") unless ENV["DORY2_GPU_TESTS"]? == "1" && ENV["DORY2_Q4_GGUF"]?
       lease = ML::Metal::ProcessLease.acquire
