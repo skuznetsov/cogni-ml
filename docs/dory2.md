@@ -214,8 +214,8 @@ Only the independent numerical checks above establish accuracy.
 
 ### Isolated attention profile on M2 Max
 
-The table gives the lowest GPU time per visit from three eligible
-repetitions for each shape. Each repetition required three fresh device
+The original profile at `74f39099` gives the lowest GPU time per visit
+from three eligible repetitions for each shape. Each repetition required three fresh device
 utilization readings at or below 12% and an active clock of at least
 1370 MHz during measurement. GPU busy time rounded to 100.0% for each
 winner. PP128 denotes 128 queries ending at the listed length. TG1
@@ -236,9 +236,97 @@ This extrapolation excludes other layers and any contention. A busy GPU
 does not establish SIMD occupancy. The continuous context fill below
 ran at variable clocks, so it contributes no throughput samples.
 
+### Shared KV reads for grouped query attention
+
+For a single decode query with at least 16,384 visible keys,
+[the grouped kernel](../src/ml/metal/kernels/dory2/attention_gqa.metal)
+maps one SIMD group to a KV head, a partition and a 256-key block.
+The group loads each half4 of K and V once for three queries. Each query
+retains its own FP32 maximum, denominator and weighted value. The next
+dispatch folds the blocks in their original order within each of the
+16 partitions, then uses the existing 16-way merge. The same workspace
+serves successive layers and prefill. At 256K the 64 block planes plus
+one fold plane use 13,178,880 bytes of scratch per session. The KV cache
+remains FP16. Multi-row verification keeps its original reduction.
+
+For split prefill starting at position 32,768 or later, twelve SIMD
+groups cooperate on the same staged tile of 16 keys and values. Each
+set of four handles 32 queries for one of the three heads. Pipelines
+limited to fewer than 384 threads per group retain the four-group path.
+The key split, causal masks, partial layout and FP32 math are unchanged.
+
+The following comparison uses the same isolated measurement as above
+on M2 Max. For each shape the fastest eligible sample from three
+repetitions wins. The active clock floor is 1370 MHz. Each sample starts
+after three device utilization readings at or below 12%. GPU busy time
+rounded to 100% for all winners. Values are
+GPU milliseconds per attention visit, including the append and merges.
+The 131,072-position control comes from the preceding profile. Other
+controls were measured again with the `74f39099` binary.
+
+| Query rows | Positions | Control ms | Rep | MHz | Grouped ms | Rep | MHz | Speedup |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 16,384 | 0.392558 | 3 | 1398.0 | 0.295692 | 2 | 1398.0 | 1.33× |
+| 1 | 65,536 | 1.543939 | 1 | 1398.0 | 0.942451 | 2 | 1398.0 | 1.64× |
+| 1 | 131,072 | 3.088144 | 1 | 1398.0 | 1.820597 | 1 | 1398.0 | 1.70× |
+| 1 | 262,144 | 6.136128 | 1 | 1398.0 | 3.478862 | 2 | 1398.0 | 1.76× |
+| 128 | 65,536 | 24.079500 | 1 | 1398.0 | 23.227349 | 3 | 1398.0 | 1.04× |
+| 128 | 131,072 | 48.836429 | 2 | 1383.2 | 46.102545 | 2 | 1398.0 | 1.06× |
+| 128 | 262,144 | 96.502500 | 2 | 1398.0 | 90.868875 | 3 | 1398.0 | 1.06× |
+
+Two scratch variants isolate the decode effect at 262,144 positions.
+Sharing K and V with only 16 groups per KV head took 13.214422 ms
+(rep 3, 1398.0 MHz). Distributing 256-key blocks while issuing separate
+loads for every query head took 3.464869 ms (rep 3, 1374.2 MHz).
+This supports parallelism across blocks as the main cause of the speedup.
+It does not establish a separate speed gain from sharing the loads or
+a threefold reduction in DRAM traffic.
+
+A byte comparison against `74f39099` used all 3072 output channels on
+23 single-query lengths and 14 lengths with 128 queries each. All
+matched, including the two dispatch boundaries and 262,144 positions.
+The [long attention test](../spec/dory2_long_attention_spec.cr) also
+compares the 16 folded partials and the final output bit for bit between
+a one-row decode and the first row of a two-row verification at 16,383,
+16,384, 16,385, 16,400, 20,495 and 20,496 keys. A workspace one float
+short of the 256K requirement must fail before KV append.
+
+For a full-model replay, the last argument to
+[`replay_logits`](../scripts/dory2_reference/replay_logits.cr) cycles the
+fixture to the requested prefix length and feeds back 128 greedy tokens.
+Both 16,384 and 33,041 input tokens reproduced the respective control
+digest over all 129 full FP32 rows (16,908,288 logits per prefix),
+including the prompt head. The latter exercises grouped prefill, a
+17-token tail and grouped decode. Omitting the last argument keeps the
+original fixed continuation and its published digest.
+
+```sh
+scripts/run_safe.sh build/replay_logits 220 24000 "$DORY2_Q4_GGUF" "$DORY_IDS" \
+  43e050c503a112b29039b4e85fc76288e78c3d18497c0e80242f3eb6b5907771 262144 16384
+scripts/run_safe.sh build/replay_logits 300 24000 "$DORY2_Q4_GGUF" "$DORY_IDS" \
+  72f4df75f5c79866299da7ed0c0b2b231e009450aa48e575ee24eeaab6eec8ed 262144 33041
+```
+
+For wall time on the same 33,041-token input, save the full-model
+checkpoint at the prompt head, restore it before each repetition and
+call `append([token])` 128 times, feeding back greedy IDs. Check each ID
+against the untimed trajectory. Exclude prefix fill, checkpoint work and
+full logit readback. Use L=2, Q4_K_M, capacity 262,144 and no queuing
+or drafting. Each side had one eligible run out of three at the
+1370 MHz floor. The other four runs were excluded.
+
+| M2 Max, serial decode | Rep | Active MHz | GPU busy | Wall ms/token | Tokens/s |
+|---|---:|---:|---:|---:|---:|
+| `74f39099` | 1 | 1394.5 | 97.7% | 21.08465 | 47.43 |
+| Grouped | 1 | 1386.4 | 96.8% | 19.16454 | 52.18 |
+
+This is a 10.0% throughput gain on this prompt. It gives no full-model
+throughput estimate at 256K. Recheck times and digests when the device,
+model, compiler, kernel, chunking or fixture changes.
+
 ### End-to-end context checks
 
-On the M2 Max the L=2 Q4_K_M session filled all 262,144 positions
+At `74f39099` the M2 Max L=2 Q4_K_M session filled all 262,144 positions
 continuously, using the 3968-ID code stream cyclically. The diagnostic
 submitted 256 IDs at a time, pausing 65 ms between appends. It saved the
 incremental FP16 cache and GDP state every 8192 tokens for a separate

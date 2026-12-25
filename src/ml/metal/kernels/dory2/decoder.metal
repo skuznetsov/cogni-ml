@@ -225,6 +225,16 @@ static inline Dory2AttentionState dory2_attention_range(float4 query, device con
     return {acc, peak, denom};
 }
 
+static inline Dory2AttentionState dory2_attention_merge_block(Dory2AttentionState sum, Dory2AttentionState block) {
+    const float peak = max(sum.peak, block.peak);
+    const float keep = precise::exp(sum.peak - peak);
+    const float add = precise::exp(block.peak - peak);
+    sum.acc = sum.acc * keep + block.acc * add;
+    sum.denom = sum.denom * keep + block.denom * add;
+    sum.peak = peak;
+    return sum;
+}
+
 // A 16-way split can still leave 16384 consecutive additions. A small
 // probability added to a large running denominator can round away on every
 // step. Normalize blocks independently and merge in the same max domain.
@@ -234,12 +244,7 @@ static inline Dory2AttentionState dory2_attention_blocks(float4 query, device co
     auto sum = dory2_attention_range(query, cache, head, begin, min(begin + 256u, end));
     for (uint t = begin + 256u; t < end; t += 256u) {
         const auto block = dory2_attention_range(query, cache, head, t, min(t + 256u, end));
-        const float peak = max(sum.peak, block.peak);
-        const float keep = precise::exp(sum.peak - peak);
-        const float add = precise::exp(block.peak - peak);
-        sum.acc = sum.acc * keep + block.acc * add;
-        sum.denom = sum.denom * keep + block.denom * add;
-        sum.peak = peak;
+        sum = dory2_attention_merge_block(sum, block);
     }
     return sum;
 }

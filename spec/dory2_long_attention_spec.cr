@@ -110,7 +110,9 @@ require "spec"
       output = ML::MetalBuffer.from_array(Array(Float32).new(LONG_PAD * 2 + n * 3072, LONG_GUARD))
       buffers << output
       output_rows = LongRows.new(ML::Dory2::View.new(output, LONG_PAD.to_i64 * 4, n.to_i64 * 3072 * 4), n, 3072, 3072)
-      partials = ML::Dory2::Metal::Ops::ATTENTION_PARTIAL_FLOATS * n
+      # A 256K decode has 64 blocks per partition and one folded plane.
+      planes = n == 1 && !strict ? 65 : n
+      partials = ML::Dory2::Metal::Ops::ATTENTION_PARTIAL_FLOATS * planes
       scratch = ML::MetalBuffer.from_array(Array(Float32).new(LONG_PAD * 2 + partials, LONG_GUARD))
       buffers << scratch
       work = ML::Dory2::View.new(scratch, LONG_PAD.to_i64 * 4, partials.to_i64 * 4)
@@ -128,6 +130,11 @@ require "spec"
           op.attention(q, k, v, kv, -1, output_rows, work)
         end
         if n == 1
+          unless strict
+            expect_raises(ArgumentError, "Invalid Dory2 attention partial scratch") do
+              op.attention(q, k, v, kv, pos, output_rows, work.slice(0, partials - 1))
+            end
+          end
           # A shorter logical view must reject the final physical row.
           truncated = ML::Dory2::View.new(cache, LONG_HALF_PAD.to_i64 * 2, (LONG_CAPACITY - 1).to_i64 * 4096)
           expect_raises(ArgumentError, "KV position out of bounds") do
@@ -157,6 +164,10 @@ require "spec"
         (values.first(LONG_PAD) + values.last(LONG_PAD)).each do |value|
           value.unsafe_as(UInt32).should eq(LONG_GUARD.unsafe_as(UInt32))
         end
+      end
+      if n == 1 && !strict
+        # The last head's last partition must write its final block.
+        scratch_values[LONG_PAD + partials - 3].should be > 0.0_f32
       end
       if n >= 32 && !decode_rows
         # The long flash path reuses at most one 32-row tile.
@@ -217,6 +228,58 @@ require "spec"
     end
   end
 
+  # Verification still uses single-head partitions. Compare its first row
+  # with a one-token append, including the folded FP32 states before merge.
+  private def long_compare_decode(weights : ML::Dory2::Metal::Weights, cache : ML::MetalBuffer) : Nil
+    buffers = [] of ML::MetalBuffer
+    begin
+      lengths = {16383, 16384, 16385, 16400, 20495, 20496}
+      halves = cache.contents.as(UInt16*) + LONG_HALF_PAD
+      values = {0x3c00_u16, 0xb800_u16, 0x3400_u16, 0xc000_u16, 0x3800_u16, 0xb000_u16, 0x0000_u16}
+      lengths.last.times do |t|
+        2048.times { |d| halves[t * 2048 + d] = values[(t * 41 + d * 17 + t // 7 + d // 13) % values.size] }
+      end
+      kv = ML::Dory2::View.new(cache, LONG_HALF_PAD.to_i64 * 2, LONG_CAPACITY.to_i64 * 4096)
+      packed = ML::MetalBuffer.from_array(Array(Float32).new(2 * 11264) { |i| ((i * 73 + i // 11) % 1009 - 504).to_f32 / 509 })
+      buffers << packed
+      output = ML::MetalBuffer.new(3_i64 * 3072 * 4)
+      buffers << output
+      plane = ML::Dory2::Metal::Ops::ATTENTION_PARTIAL_FLOATS
+      # Two verifier rows, followed by up to seven grouped decode planes.
+      scratch = ML::MetalBuffer.new(9_i64 * plane * 4)
+      buffers << scratch
+      lengths.each do |count|
+        cmd = ML::Metal::CommandBuffer.new
+        enc = ML::Metal::ComputeEncoder.new(cmd)
+        begin
+          op = ML::Dory2::Metal::Ops.new(enc, weights, decode_rows: true)
+          {2, 1}.each do |n|
+            base = n == 2 ? 0 : 2
+            columns = ->(offset : Int32, width : Int32) {
+              LongRows.new(ML::Dory2::View.new(packed).slice(offset, (n - 1) * 11264 + width), n, width, 11264)
+            }
+            dst = LongRows.new(ML::Dory2::View.new(output).slice(base * 3072, n * 3072), n, 3072, 3072)
+            planes = n == 2 ? 2 : 1 + ML::Dory2::Metal::Ops.gqa_block_planes(count)
+            work = ML::Dory2::View.new(scratch).slice(base * plane, planes * plane)
+            op.attention(columns.call(0, 3072), columns.call(3072, 1024), columns.call(4096, 1024),
+              kv, count - 1, dst, work)
+          end
+        ensure
+          enc.end_encoding
+        end
+        cmd.commit_and_wait
+        { {output, 3072}, {scratch, plane} }.each do |(buffer, width)|
+          words = buffer.contents.as(UInt32*)
+          width.times do |i|
+            raise "Dory2 decode mismatch at count=#{count} width=#{width} word=#{i}" unless words[i].unsafe_as(Float32).finite? && words[i] == words[2 * width + i]
+          end
+        end
+      end
+    ensure
+      buffers.reverse_each &.release
+    end
+  end
+
   describe "Dory2 native context attention" do
     it "uses distant FP16 keys through the last position in split and causal prefill" do
       path = ENV["DORY2_Q4_GGUF"]?
@@ -252,6 +315,7 @@ require "spec"
         failures += long_attention_run(weights, cache, LONG_CAPACITY - 31, 31, false)
         failures += long_attention_run(weights, cache, LONG_CAPACITY - 32, 32, false)
         failures += long_attention_run(weights, cache, LONG_CAPACITY - 161, 161, false)
+        long_compare_decode(weights, cache)
         # Uniform scores give the exact same constant V at every output.
         # Fill the existing allocation directly without a host-sized copy.
         Slice.new(halves + LONG_HALF_PAD, LONG_CAPACITY * 2048).fill(0_u16)

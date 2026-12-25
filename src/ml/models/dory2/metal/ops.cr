@@ -34,14 +34,15 @@ module ML::Dory2::Metal
 
   # All dispatches are serial within the caller's command buffer.
   struct Ops
-    private SOURCE   = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/decoder.metal") }}
-    private BF16     = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/projection.metal") }}
-    private Q4_MV    = {{ read_file("#{__DIR__}/../../../metal/kernels/shared/gemm_q4k.metal") }}
-    private Q6_MV    = {{ read_file("#{__DIR__}/../../../metal/kernels/shared/gemm_q56k.metal") }}
-    private GDP_MV   = Q4_MV + "\n" + Q6_MV + "\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
-    private QUANT_MM = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/quant_prefill.metal") }}
-    private FLASH    = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_prefill.metal") }}
-    private MATRIX   = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/prefill.metal") }}
+    private SOURCE    = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/decoder.metal") }} + "\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_gqa.metal") }}
+    private BF16      = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/projection.metal") }}
+    private Q4_MV     = {{ read_file("#{__DIR__}/../../../metal/kernels/shared/gemm_q4k.metal") }}
+    private Q6_MV     = {{ read_file("#{__DIR__}/../../../metal/kernels/shared/gemm_q56k.metal") }}
+    private GDP_MV    = Q4_MV + "\n" + Q6_MV + "\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
+    private QUANT_MM  = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/quant_prefill.metal") }}
+    private FLASH     = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_prefill.metal") }}
+    private FLASH_GQA = "#define DORY2_GQA_PREFILL 1\n" + FLASH
+    private MATRIX    = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/prefill.metal") }}
     getter encoder : ML::Metal::ComputeEncoder
 
     def initialize(@encoder, @weights : Weights, @strict_prefill : Bool = false, *, @tile_scratch : View? = nil,
@@ -559,6 +560,19 @@ module ML::Dory2::Metal
     FLASH_PARTIAL_ROWS = 32
     private SERIAL_PAIRS       = 1 * 1024 * 1024
 
+    # Split each of the 16 parts into independent 256-key blocks only
+    # when a single query supplies enough parallel work for grouped decode.
+    def self.gqa_block_planes(keys : Int32) : Int32
+      keys >= 16384 ? (keys + 4095) // 4096 : 0
+    end
+
+    # The same workspace holds either a flash tile or one GQA decode.
+    # Plane zero receives the fold. Each remaining plane holds one block
+    # from every partition and query head, at most 64 planes at 256K.
+    def self.attention_scratch_rows(context : Int32, rows : Int32) : Int32
+      Math.max(Math.min(rows, FLASH_PARTIAL_ROWS), 1 + gqa_block_planes(context))
+    end
+
     private def set_attention_pipeline(name : String) : Nil
       pipeline = ML::Metal::PipelineCache.get_or_compile(name, SOURCE)
       unless pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= 32
@@ -600,7 +614,8 @@ module ML::Dory2::Metal
       serial = split_decode ? (ATTENTION_SPLIT_MIN_POS - pos).clamp(0, n) : n
       split = n - serial
       flash_split = !@strict_prefill && split == 0 && n >= 32 && pos >= 4096
-      work_rows = flash_split ? FLASH_PARTIAL_ROWS : split
+      planes = n == 1 && split == 1 ? Ops.gqa_block_planes(pos + 1) : 0
+      work_rows = flash_split ? FLASH_PARTIAL_ROWS : split + planes
       if work_rows > 0
         live = {q.storage, k.storage, v.storage, cache, output.storage}
         unless scratch.offset % 16 == 0 && scratch.size >= ATTENTION_PARTIAL_FLOATS * work_rows * 4 &&
@@ -614,18 +629,44 @@ module ML::Dory2::Metal
       if split > 0
         serial_attention(q, cache, pos, output, serial) if serial > 0
         partials = scratch.slice(0, ATTENTION_PARTIAL_FLOATS * split)
-        set_attention_pipeline("dory2_attention_split")
-        q[serial].bind(@encoder, 0)
-        cache.bind(@encoder, 1)
-        partials.bind(@encoder, 2, ML::Metal::BufferAccess::Write)
-        @encoder.set_value((pos + serial).to_u32, 3)
-        @encoder.dispatch_threadgroups({24, 16, split}, {32, 1, 1})
+        if planes > 0
+          blocks = scratch.slice(ATTENTION_PARTIAL_FLOATS, ATTENTION_PARTIAL_FLOATS * planes)
+          set_attention_pipeline("dory2_attention_gqa_split")
+          q[0].bind(@encoder, 0)
+          cache.bind(@encoder, 1)
+          blocks.bind(@encoder, 2, ML::Metal::BufferAccess::Write)
+          @encoder.set_value(pos.to_u32, 3)
+          @encoder.dispatch_threadgroups({8, 16, planes}, {32, 1, 1})
+          set_attention_pipeline("dory2_attention_gqa_fold")
+          blocks.bind(@encoder, 0)
+          partials.bind(@encoder, 1, ML::Metal::BufferAccess::Write)
+          @encoder.set_value(pos.to_u32, 2)
+          @encoder.dispatch_threadgroups({24, 16, 1}, {32, 1, 1})
+        else
+          set_attention_pipeline("dory2_attention_split")
+          q[serial].bind(@encoder, 0)
+          cache.bind(@encoder, 1)
+          partials.bind(@encoder, 2, ML::Metal::BufferAccess::Write)
+          @encoder.set_value((pos + serial).to_u32, 3)
+          @encoder.dispatch_threadgroups({24, 16, split}, {32, 1, 1})
+        end
         set_attention_pipeline("dory2_attention_merge")
         partials.bind(@encoder, 0)
         output[serial].bind(@encoder, 1, ML::Metal::BufferAccess::Write)
         @encoder.dispatch_threadgroups({24 * split, 1, 1}, {32, 1, 1})
       elsif !@strict_prefill && n >= 32
-        pipeline = ML::Metal::PipelineCache.get_or_compile("dory2_attention_prefill", FLASH)
+        # Sharing a tile requires twelve SIMD groups. Smaller pipelines
+        # retain the four-group path with the same key boundaries.
+        grouped = flash_split && pos >= 32768
+        pipeline = if grouped
+                     ML::Metal::PipelineCache.get_or_compile("dory2_attention_prefill_gqa", FLASH_GQA)
+                   else
+                     ML::Metal::PipelineCache.get_or_compile("dory2_attention_prefill", FLASH)
+                   end
+        if grouped && (pipeline.thread_execution_width != 32 || pipeline.max_total_threads_per_threadgroup < 384)
+          grouped = false
+          pipeline = ML::Metal::PipelineCache.get_or_compile("dory2_attention_prefill", FLASH)
+        end
         unless pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= 128
           raise "Unsupported SIMD layout for dory2_attention_prefill"
         end
@@ -640,7 +681,8 @@ module ML::Dory2::Metal
           (flash_split ? scratch : output[first]).bind(@encoder, 2, ML::Metal::BufferAccess::Write)
           @encoder.set_value((pos + first).to_u32, 3)
           @encoder.set_value(rows.to_u32, 4)
-          @encoder.dispatch_threadgroups({24, (rows + 31) // 32, flash_split ? 16 : 1}, {128, 1, 1})
+          @encoder.dispatch_threadgroups({grouped ? 8 : 24, (rows + 31) // 32, flash_split ? 16 : 1},
+            {grouped ? 384 : 128, 1, 1})
           if flash_split
             set_attention_pipeline("dory2_attention_merge")
             scratch.bind(@encoder, 0)

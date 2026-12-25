@@ -13,7 +13,15 @@ static inline simdgroup_float8x8 dory2_load_kv_tile(const threadgroup half *src)
     return result;
 }
 
-// One group: 32 query rows for one head; four SIMD groups each own 8 rows.
+// Each set of four SIMD groups owns 32 rows for one query head. The
+// grouped variant shares a staged tile across all three heads of a KV head.
+#ifdef DORY2_GQA_PREFILL
+#define dory2_attention_prefill dory2_attention_prefill_gqa
+constant uint dory2_prefill_heads = 3u;
+#else
+constant uint dory2_prefill_heads = 1u;
+#endif
+
 // Cache is the dory2_kv_append layout, with 512 half4s per position.
 // Q is FP32 and packed with stride 11264; output is packed with stride 3072.
 kernel void dory2_attention_prefill(device const float *q [[buffer(0)]],
@@ -26,12 +34,14 @@ kernel void dory2_attention_prefill(device const float *q [[buffer(0)]],
                                    uint tid [[thread_index_in_threadgroup]],
                                    uint lane [[thread_index_in_simdgroup]],
                                    uint sg [[simdgroup_index_in_threadgroup]]) {
-    const uint h = group.x, q0 = group.y * 32u;
+    const uint q0 = group.y * 32u;
+    const uint first_head = group.x * dory2_prefill_heads;
     // Uniform guard, before any threadgroup barriers.
-    if (h >= 24u || q0 >= rows) return;
+    if (first_head >= 24u || q0 >= rows) return;
+    const uint h = first_head + sg / 4u;
     const uint fm = ((lane / 4u) & 4u) + ((lane / 2u) % 4u);
     const uint fn = ((lane / 4u) & 2u) * 2u + (lane % 2u) * 2u;
-    const uint row = q0 + sg * 8u + fm;
+    const uint row = q0 + (sg % 4u) * 8u + fm;
     // Replicate the last real query for tail SIMD elements; never write it.
     const uint safe_row = min(row, rows - 1u);
     const uint position = pos + safe_row;
@@ -60,12 +70,12 @@ kernel void dory2_attention_prefill(device const float *q [[buffer(0)]],
     const float scale = 0.08838834764831845f;
     for (uint key0 = key_begin; key0 < key_end; key0 += 16u) {
         // Each thread loads contiguous half4s. Transpose K for Q*K^T.
-        for (uint item = tid; item < 16u * 32u; item += 128u) {
+        for (uint item = tid; item < 16u * 32u; item += 128u * dory2_prefill_heads) {
             const uint k = key0 + item / 32u;
             const uint channel4 = item % 32u;
             half4 kh = half4(0.0h), vh = half4(0.0h);
             if (k < key_end) {
-                const uint base = k * 512u + (h / 3u) * 32u + channel4;
+                const uint base = k * 512u + (first_head / 3u) * 32u + channel4;
                 kh = cache[base];
                 vh = cache[base + 256u];
             }

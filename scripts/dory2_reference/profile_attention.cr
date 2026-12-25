@@ -274,7 +274,8 @@ begin
       cache_buffer = ML::MetalBuffer.new(max_size.to_i64 * CACHE_ROW_BYTES, ML::StorageMode::Private)
       begin
         cache = View.new(cache_buffer)
-        scratch_buffer = ML::MetalBuffer.new(Dory::Ops::ATTENTION_PARTIAL_FLOATS.to_i64 * Dory::Ops::FLASH_PARTIAL_ROWS * 4, ML::StorageMode::Private)
+        planes = Dory::Ops.attention_scratch_rows(sizes.max, rows)
+        scratch_buffer = ML::MetalBuffer.new(Dory::Ops::ATTENTION_PARTIAL_FLOATS.to_i64 * planes * 4, ML::StorageMode::Private)
         begin
           scratch = View.new(scratch_buffer)
           puts "setup cache_positions=#{max_size} cache_bytes=#{cache.size} cache=f16/private heads=24 " \

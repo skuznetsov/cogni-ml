@@ -105,7 +105,7 @@ module ML::Dory2::Metal
         widths.each do |key, width|
           count_floats = width.to_i64 * capacity
           if key == :workspace && @context > 4096
-            count_floats = Math.max(count_floats, Math.min(capacity, Ops::FLASH_PARTIAL_ROWS).to_i64 * Ops::ATTENTION_PARTIAL_FLOATS)
+            count_floats = Math.max(count_floats, Ops.attention_scratch_rows(@context, capacity).to_i64 * Ops::ATTENTION_PARTIAL_FLOATS)
           end
           fresh[key] = View.new(ML::MetalBuffer.new(count_floats * 4, ML::StorageMode::Private))
         end
