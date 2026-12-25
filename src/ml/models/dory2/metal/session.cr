@@ -294,6 +294,10 @@ module ML::Dory2::Metal
       Rows.new(storage, count, value.width, value.stride)
     end
 
+    private def attend(op : Ops, slot : Int32, q : Rows, k : Rows, v : Rows, pos : Int32, output : Rows) : Nil
+      op.attention(q, k, v, @kv[slot], pos, output, @scratch[:workspace])
+    end
+
     private def layer_step(op : Ops, layer : Layer, pos : Int32, n : Int32, trace : Bool, ffn_rows : Int32) : Nil
       prefix = "blk.#{layer.physical}."
       hidden, x, delta = rows(:hidden, n), rows(:norm, n), rows(:delta, n)
@@ -331,7 +335,7 @@ module ML::Dory2::Metal
         op.project(prefix + "attn_v.weight", x, v)
         projected = rows(:projected, n)
         # Split attention runs between projections, outside GDP and weight packing.
-        op.attention(q, k, v, @kv[layer.kv_slot.not_nil!], pos, projected, @scratch[:workspace])
+        attend(op, layer.kv_slot.not_nil!, q, k, v, pos, projected)
         op.project(prefix + "attn_output.weight", projected, delta)
       end
       if mod

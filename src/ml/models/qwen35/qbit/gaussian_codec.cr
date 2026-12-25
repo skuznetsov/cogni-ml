@@ -267,7 +267,8 @@ module ML::GGUF
       {mean64.to_f32, Math.sqrt(squared / count).to_f32}
     end
 
-    private def quantize_raw_code(value : Float32) : UInt8
+    # Encode a finite normalized value using the canonical full-precision Gaussian boundaries.
+    def quantize_raw_code(value : Float32) : UInt8
       negative = value.sign_bit < 0
       magnitude = value.abs
       low = 0

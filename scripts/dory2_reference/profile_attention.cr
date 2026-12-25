@@ -1,12 +1,13 @@
 # Standalone full-attention microprofile. The model supplies the production Ops
 # owner. No projection weights or model layers run. One private FP16 KV cache
-# holds at most 262144 positions (1 GiB). Inputs and outputs are synthetic.
+# holds at most 262144 positions (1 GiB). Paired TG adds a packed copy
+# of its cold prefix. Inputs and outputs are synthetic.
 #
 # Build with the same bridge and release flags as scripts/build_dory2.sh.
 # The sample's GPU time includes KV append, attention and any split/merge.
 # Its raw-clock interval brackets command commit through completed GPU wait.
 require "option_parser"
-require "../../src/ml/models/dory2/metal/ops"
+require "../../src/ml/models/dory2/metal/p8_attention"
 require "../../src/ml/metal/process_lease"
 
 private alias Dory = ML::Dory2::Metal
@@ -72,6 +73,7 @@ end
 private class AttentionCase
   getter rows : Int32
   getter pos : Int32
+  getter prefix : Dory::P8Prefix?
   getter q : Dory::Rows
   getter k : Dory::Rows
   getter v : Dory::Rows
@@ -81,7 +83,7 @@ private class AttentionCase
   @output : ML::MetalBuffer
   @witness : ML::MetalBuffer
 
-  def initialize(size : Int32, @rows : Int32)
+  def initialize(size : Int32, @rows : Int32, @prefix : Dory::P8Prefix?)
     @pos = size - @rows
     @input = ML::MetalBuffer.new(@rows.to_i64 * INPUT_STRIDE * 4, ML::StorageMode::Shared)
     output_bytes = @rows.to_i64 * OUTPUT_WIDTH * 4 + 2 * GUARD_BYTES
@@ -154,7 +156,12 @@ private def encode(weights : Dory::Weights, work : AttentionCase, cache : View, 
     enc = ML::Metal::ComputeEncoder.new(cmd)
     begin
       op = Dory::Ops.new(enc, weights)
-      calls.times { op.attention(work.q, work.k, work.v, cache, work.pos, work.out_rows, scratch) }
+      if prefix = work.prefix
+        hot = cache.slice(prefix.rows * 1024, (work.pos + 1 - prefix.rows) * 1024)
+        calls.times { op.attention_p8(work.q, work.k, work.v, hot, prefix, work.pos, work.out_rows, scratch) }
+      else
+        calls.times { op.attention(work.q, work.k, work.v, cache, work.pos, work.out_rows, scratch) }
+      end
     ensure
       enc.end_encoding
     end
@@ -200,8 +207,9 @@ private def calibrate(weights : Dory::Weights, work : AttentionCase, cache : Vie
 end
 
 private def run_case(weights : Dory::Weights, cache : View, scratch : View, phase : String, size : Int32,
-                     rows : Int32, reps : Int32, hook : String?, target_ms : Float64) : Nil
-  work = AttentionCase.new(size, rows)
+                     rows : Int32, reps : Int32, hook : String?, target_ms : Float64,
+                     prefix : Dory::P8Prefix? = nil) : Nil
+  work = AttentionCase.new(size, rows, prefix)
   begin
     calls = calibrate(weights, work, cache, scratch, target_ms)
     # Number of causal query/key pairs per head per invocation.
@@ -236,6 +244,8 @@ model = ""
 sizes = [4096, 16384, 65536, 131072, 262144]
 rows, reps = 128, 3
 phase = "both"
+p8_hot : Int32? = nil
+p8_refine = false
 hook : String? = nil
 target_ms = 1000.0
 parser = OptionParser.new do |p|
@@ -247,6 +257,8 @@ parser = OptionParser.new do |p|
   p.on("--rows N", "PP query rows, multiple of 32 in 32..2048 (default 128)") { |v| rows = v.to_i }
   p.on("--reps N", "Measured repetitions per case (default 3)") { |v| reps = v.to_i }
   p.on("--phase MODE", "pp, tg or both (default both)") { |v| phase = v }
+  p.on("--p8-hot N", "Pair TG with native P8-tail and N prior FP16 rows") { |v| p8_hot = v.to_i }
+  p.on("--p8-refine", "Use spare P8 exception records for large rounding errors") { p8_refine = true }
   p.on("--hook FILE", "Absolute executable path run before each measured sample") { |v| hook = v }
   p.on("--target-ms N", "Calibration target GPU ms (700..1300, default 1000)") { |v| target_ms = v.to_f64 }
   p.on("-h", "--help", "Show help") { puts p; exit }
@@ -266,6 +278,12 @@ begin
     raise ArgumentError.new("Hook must be an absolute executable file") unless path.starts_with?("/") && File.file?(path) && File::Info.executable?(path)
   end
 
+  raise ArgumentError.new("--p8-refine requires --p8-hot") if p8_refine && p8_hot.nil?
+  if hot = p8_hot
+    unless phase == "tg" && hot.in?(0...(sizes.first - 1)) && sizes.first > Dory::Ops::ATTENTION_SPLIT_MIN_POS
+      raise ArgumentError.new("P8 requires TG with a nonempty cold prefix and a valid hot length")
+    end
+  end
   lease = ML::Metal::ProcessLease.acquire
   begin
     weights = Dory::Weights.new(model)
@@ -281,15 +299,30 @@ begin
           puts "setup cache_positions=#{max_size} cache_bytes=#{cache.size} cache=f16/private heads=24 " \
                "timing=command_gpu_elapsed raw_clock=CLOCK_MONOTONIC_RAW"
           fill_cache(cache_buffer, max_size)
+          if hot = p8_hot
+            levels = ML::MetalBuffer.from_array(Dory::P8Codec.levels)
+            cold = ML::MetalBuffer.new((max_size - 1 - hot).to_i64 * Dory::P8Codec::COMPACT_ROW_BYTES)
+            start = Time.instant
+            Dory::P8Prefix.new(View.new(cold), View.new(levels), compact: true).pack_from!(cache, refine: p8_refine)
+            puts "p8_hot=#{hot} packed_bytes=#{cold.size} pack_ms=#{(Time.instant - start).total_milliseconds.round(3)}"
+          end
           sizes.each do |size|
             if phase != "tg"
               run_case(weights, cache, scratch, "pp", size, rows, reps, hook, target_ms)
             end
             if phase != "pp"
               run_case(weights, cache, scratch, "tg", size, 1, reps, hook, target_ms)
+              if hot = p8_hot
+                bytes = (size - 1 - hot).to_i64 * Dory::P8Codec::COMPACT_ROW_BYTES
+                prefix = Dory::P8Prefix.new(View.new(cold.not_nil!, 0_i64, bytes), View.new(levels.not_nil!), compact: true)
+                label = p8_refine ? "tg-p8-refined" : "tg-p8"
+                run_case(weights, cache, scratch, label, size, 1, reps, hook, target_ms, prefix)
+              end
             end
           end
         ensure
+          levels.try &.release
+          cold.try &.release
           scratch_buffer.release
         end
       ensure

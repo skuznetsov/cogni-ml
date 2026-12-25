@@ -573,8 +573,8 @@ module ML::Dory2::Metal
       Math.max(Math.min(rows, FLASH_PARTIAL_ROWS), 1 + gqa_block_planes(context))
     end
 
-    private def set_attention_pipeline(name : String) : Nil
-      pipeline = ML::Metal::PipelineCache.get_or_compile(name, SOURCE)
+    private def set_attention_pipeline(name : String, source : String = SOURCE) : Nil
+      pipeline = ML::Metal::PipelineCache.get_or_compile(name, source)
       unless pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= 32
         raise "Unsupported SIMD layout for #{name}"
       end
@@ -597,7 +597,7 @@ module ML::Dory2::Metal
       end
     end
 
-    def attention(q : Rows, k : Rows, v : Rows, cache : View, pos : Int32, output : Rows, scratch : View) : Nil
+    private def validate_attention(q : Rows, k : Rows, v : Rows, cache : View, pos : Int32, output : Rows) : Nil
       n = q.count
       unless k.count == n && v.count == n && output.count == n &&
              q.width == 3072 && k.width == 1024 && v.width == 1024 &&
@@ -608,6 +608,26 @@ module ML::Dory2::Metal
       end
       capacity = Math.min(cache.size // KV_BYTES_PER_TOKEN, Config::CONTEXT_4B)
       raise ArgumentError.new("KV position out of bounds") unless 0 <= pos <= capacity - n
+    end
+
+    private def fold_attention(blocks : View, partials : View, pos : Int32) : Nil
+      set_attention_pipeline("dory2_attention_gqa_fold")
+      blocks.bind(@encoder, 0)
+      partials.bind(@encoder, 1, ML::Metal::BufferAccess::Write)
+      @encoder.set_value(pos.to_u32, 2)
+      @encoder.dispatch_threadgroups({24, 16, 1}, {32, 1, 1})
+    end
+
+    private def merge_attention(partials : View, output : View, count : Int32) : Nil
+      set_attention_pipeline("dory2_attention_merge")
+      partials.bind(@encoder, 0)
+      output.bind(@encoder, 1, ML::Metal::BufferAccess::Write)
+      @encoder.dispatch_threadgroups({24 * count, 1, 1}, {32, 1, 1})
+    end
+
+    def attention(q : Rows, k : Rows, v : Rows, cache : View, pos : Int32, output : Rows, scratch : View) : Nil
+      validate_attention(q, k, v, cache, pos, output)
+      n = q.count
       # Verification can straddle the switch from serial to split attention.
       # Use exactly the same reduction as a single append at each position.
       split_decode = !@strict_prefill && (n == 1 || @decode_rows || (n < 32 && pos >= 4096))
@@ -637,11 +657,7 @@ module ML::Dory2::Metal
           blocks.bind(@encoder, 2, ML::Metal::BufferAccess::Write)
           @encoder.set_value(pos.to_u32, 3)
           @encoder.dispatch_threadgroups({8, 16, planes}, {32, 1, 1})
-          set_attention_pipeline("dory2_attention_gqa_fold")
-          blocks.bind(@encoder, 0)
-          partials.bind(@encoder, 1, ML::Metal::BufferAccess::Write)
-          @encoder.set_value(pos.to_u32, 2)
-          @encoder.dispatch_threadgroups({24, 16, 1}, {32, 1, 1})
+          fold_attention(blocks, partials, pos)
         else
           set_attention_pipeline("dory2_attention_split")
           q[serial].bind(@encoder, 0)
@@ -650,10 +666,7 @@ module ML::Dory2::Metal
           @encoder.set_value((pos + serial).to_u32, 3)
           @encoder.dispatch_threadgroups({24, 16, split}, {32, 1, 1})
         end
-        set_attention_pipeline("dory2_attention_merge")
-        partials.bind(@encoder, 0)
-        output[serial].bind(@encoder, 1, ML::Metal::BufferAccess::Write)
-        @encoder.dispatch_threadgroups({24 * split, 1, 1}, {32, 1, 1})
+        merge_attention(partials, output[serial], split)
       elsif !@strict_prefill && n >= 32
         # Sharing a tile requires twelve SIMD groups. Smaller pipelines
         # retain the four-group path with the same key boundaries.

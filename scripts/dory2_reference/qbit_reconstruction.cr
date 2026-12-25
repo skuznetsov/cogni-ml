@@ -5,8 +5,32 @@ module Dory2Reference::QBitReconstruction
   extend self
 
   private alias Inkling = ML::GGUF::Inkling2ColdP4Codec
-  HEAD_VALUES = Inkling::VALUES
+  HEAD_VALUES = ML::GGUF::Inkling2ColdP4Codec::VALUES
   private alias Gaussian = ML::GGUF::QwenQBitGaussianCodec
+
+  # Each scored row comes after appending an input, so N next-token
+  # predictions need N + 1 held-out tokens. The prompt stays nonempty.
+  def heldout(ids : Array(Int32), steps : Int32)
+    unless steps > 0 && steps < ids.size - 1
+      raise ArgumentError.new("Held-out replay needs a prompt and STEPS + 1 more IDs")
+    end
+    start = ids.size - steps - 1
+    {ids.first(start), ids[start, steps], ids[start + 1, steps]}
+  end
+
+  def mean_nll(rows : Array(Array(Float32)), labels : Array(Int32)) : Float64
+    raise ArgumentError.new("Invalid held-out rows") if rows.empty? || rows.size != labels.size
+    loss = rows.each_with_index.sum(0.0) do |row, i|
+      label = labels[i]
+      unless label.in?(0...row.size) && row.all?(&.finite?)
+        raise ArgumentError.new("Invalid held-out label or logits")
+      end
+      peak = row.max.to_f64
+      total = row.sum(0.0) { |x| Math.exp(x.to_f64 - peak) }
+      (peak - row[label].to_f64) + Math.log(total)
+    end
+    loss / labels.size
+  end
 
   # Metal's half stores use IEEE round-to-nearest, ties-to-even. Preserve
   # subnormals and signed zero, and reject nonfinite or overflowing results.
@@ -40,12 +64,14 @@ module Dory2Reference::QBitReconstruction
   # Pack each selected head independently, decode the actual payload, and
   # write rounded halves back to the same row-strided staging buffer. Return
   # the packed byte estimate for those heads. The optional exception list
-  # is modeled in memory and contributes its unpadded size only.
+  # is modeled in memory and contributes its unpadded size only. Refinement
+  # reserves up to four exceptions per P8 head, including mandatory outliers.
   def reconstruct!(source : Slice(UInt16), rows : Int32, row_heads : Int32,
                    first_head : Int32, heads_per_row : Int32, precision : Int32,
-                   *, keep_outliers : Bool = false) : Int32
+                   *, keep_outliers : Bool = false, refine : Bool = false) : Int32
     unless rows >= 0 && row_heads > 0 && first_head >= 0 && heads_per_row > 0 &&
-           first_head <= row_heads - heads_per_row && precision.in?(4, 6, 8) && !(keep_outliers && precision == 4)
+           first_head <= row_heads - heads_per_row && precision.in?(4, 6, 8) && !(keep_outliers && precision == 4) &&
+           !(refine && (precision != 8 || !keep_outliers))
       raise ArgumentError.new("Invalid QBit reconstruction shape or precision")
     end
     return 0 if rows == 0
@@ -82,13 +108,40 @@ module Dory2Reference::QBitReconstruction
       (count // HEAD_VALUES).times do |block|
         mean, sigma = Gaussian.tile_moments(encoded, block)
         packed_bytes += sizeof(UInt16) # number of exceptions in this head
-        next if sigma == 0
-        HEAD_VALUES.times do |channel|
-          i = block * HEAD_VALUES + channel
-          next unless ((values[i] - mean) / sigma).abs > limit
-          decoded[i] = values[i]
-          packed_bytes += sizeof(UInt8) + sizeof(UInt16) # channel and original half
+        tails = 0
+        if sigma != 0
+          HEAD_VALUES.times do |channel|
+            i = block * HEAD_VALUES + channel
+            next unless ((values[i] - mean) / sigma).abs > limit
+            decoded[i] = values[i]
+            tails += 1
+          end
         end
+        if refine && tails < 4
+          # Compare the actual FP16 stores. Mandatory tails have zero error
+          # after restoration. Strict comparison breaks ties by channel.
+          errors = StaticArray(Float32, HEAD_VALUES).new do |channel|
+            i = block * HEAD_VALUES + channel
+            stored = Inkling.fp16_to_f32(round_f16(decoded[i]))
+            (values[i] - stored).abs
+          end
+          (4 - tails).times do
+            best = -1
+            largest = 0.0_f32
+            HEAD_VALUES.times do |channel|
+              if errors[channel] > largest
+                best = channel
+                largest = errors[channel]
+              end
+            end
+            break if best < 0
+            i = block * HEAD_VALUES + best
+            decoded[i] = values[i]
+            errors[best] = 0.0_f32
+            tails += 1
+          end
+        end
+        packed_bytes += tails * (sizeof(UInt8) + sizeof(UInt16)) # channel and original half
       end
     end
     decoded.each_with_index do |value, i|

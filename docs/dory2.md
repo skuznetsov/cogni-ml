@@ -402,8 +402,8 @@ Inkling codec and its original half conversion. P6 and P8 use the
 and round the decoded values to the nearest FP16 value, ties to even.
 Each group of 128 channels has its own Float32 mean and standard
 deviation. With these eight bytes included, a vector takes 104 bytes
-at P6 or 136 at P8. Only the diagnostic reconstructs compressed data.
-The session still allocates and reads the full FP16 cache.
+at P6 or 136 at P8. In these CPU reconstruction modes the session
+still allocates and reads the full FP16 cache.
 
 ```sh
 for precision in p6 p8; do
@@ -494,6 +494,228 @@ is 42.4% below FP16, including the hot rows. The FP32 logits still differ.
 Both inputs use the same underlying text. These data establish neither
 general quality parity nor a measured memory or speed gain on Metal.
 Production attention continues to use FP16 throughout.
+
+### Adaptive P8-tail decode on Metal
+
+The optional [P8Session](../src/ml/models/dory2/metal/p8_session.cr)
+uses the [Qwen Gaussian quantizer](../src/ml/models/qwen35/qbit/gaussian_codec.cr)
+and a precision map per logical attention visit. A Dory head has 128
+channels. The Qwen 256-channel P4/P5/BF16/F32 row format cannot be bound
+directly. As in the Inkling cold cache, an immutable prefix precedes an
+FP16 suffix. The [Metal kernel](../src/ml/metal/kernels/dory2/attention_p8.metal)
+unpacks one key and value for three query heads in registers, preserving
+the 16 partitions, 256-key blocks and FP32 merge order. No dense cold
+buffer is materialized during decode.
+
+Build the probes as in [Full attention through 256K](#full-attention-through-256k).
+Use a comma-separated prompt in `DORY_IDS` and at least 128 free positions.
+The last replay argument is the number of entire slots to retain in FP16.
+Add `--p8-refine` to the attention benchmark for the refined variant.
+
+```sh
+for protect in 0 2; do
+  scripts/run_safe.sh build/replay_qbit 420 24000 "$DORY2_Q4_GGUF" "$DORY_IDS" \
+    1024 128 0 greedy kv p8-metal "$protect"
+done
+for mode in greedy heldout; do
+  DORY2_QBIT_BF16_GGUF="$DORY2_GGUF" scripts/run_safe.sh build/replay_qbit 600 24000 \
+    "$DORY2_Q4_GGUF" "$DORY_IDS" 1024 128 0 "$mode" kv p8-metal-refined 2
+done
+python3 -B scripts/dory2_reference/bench_attention.py \
+  --binary build/profile_attention --model "$DORY2_Q4_GGUF" \
+  --phase tg --p8-hot 1024 --sizes 16384,65536,262144 \
+  --reps 3 --min-mhz 1370 --max-gpu-pct 12
+```
+
+After dense prefill, `freeze_p8!(1024, protect: 2)` takes the greedy
+successor of the prompt and measures the next logit vector with each
+slot compressed in isolation. It ranks slots by squared change from the
+FP16 result, restores the checkpoint after each probe and keeps the
+two most sensitive slots intact. This costs ten extra one-step forwards
+at two loops. No later continuation is used to choose the map. The
+selection stays fixed for the request. An explicit `fp16_slots: [1, 8]`
+skips calibration. All future appends use FP16 storage and must contain
+one token. Checkpoint replay is supported. Reset and multi-row verification
+are rejected after conversion.
+
+The CPU packs a completed prefix in 256-row chunks. Conversion temporarily
+owns the original and replacement slots together, so its peak exceeds
+dense prefill. `allocated_kv_bytes` counts live KV buffers including
+unused suffix capacity and one shared lookup table. The separate
+`hypothetical_packed_prompt_bytes` describes the earlier variable-length
+CPU estimate. Neither counter is process RSS.
+
+The initial fixed 160-byte layout used the local Q4_K_M model on M2 Max at two loops,
+nine KV slots, 1024 hot rows and 128 steps. The replay follows the intact
+greedy inputs, repeats the dense control bit for bit and checks native
+P8 against the same slot map materialized through the Gaussian bit-plane
+codec. The two representations share the quantizer. Every P8 logit
+matched that materialized reference across these eight replays. Relative
+L2 below measures the change from **uncompressed FP16 KV** over all logits.
+
+| Prompt | Tokens | Uniform P8 | Protect two | FP16 slots | Greedy changes, uniform / protected |
+|---|---:|---:|---:|---|---|
+| English technical prose | 4,608 | 0.026099 | 0.018714 | 1, 8 | 0 / 0 |
+| Russian UI messages | 4,608 | 0.002312 | 0.001986 | 1, 8 | 0 / 0 |
+| Python | 4,608 | 0.005470 | 0.004460 | 7, 8 | 0 / 0 |
+| C++ | 16,384 | 0.007187 | 0.006266 | 7, 8 | 0 / 0 |
+
+The prompts share no 32-token windows with one another or the 3968-ID
+fixture. The English paragraphs, Python and C++ come from llama.cpp
+`c7a2009584dc` (build and backend docs, `scripts/compare-llama-bench.py`,
+`src/llama-grammar.cpp`). The Russian sample combines localization strings
+from Akaunting `c019cb56ad33` and jsPDF `7403adbffc78`. SHA-256 prefixes of
+the comma-separated ID files with a final newline, in table order, are
+`3a51339a9870ff6e`, `3620bfe80cff892e`, `ce324d74d1dd7de1` and
+`50269386bf1e16ba`.
+
+Protecting two slots uses more memory. It lowered aggregate error on
+these prompts but raised maximum absolute error on English from 1.151 to
+1.570 and on Russian from 0.125 to 0.153. This test does not establish an
+advantage over all fixed maps at the same budget, BF16 parity or unchanged
+free-running quality. Dense FP16 KV remains the default.
+
+#### Packing and memory
+
+Each cold head stores 128 raw Gaussian codes plus a Float32 mean and
+standard deviation. Channels outside the normalized range ±3.9375 keep
+their original FP16 bits. With a compact 144-byte stride, four one-byte
+indices and four high bytes follow the moments. Each exception reuses its
+own code byte for the low byte. A fifth mandatory exception triggers a
+retry of just that KV slot from the intact source with a 160-byte stride,
+eight indices and eight full halves. This keeps indexing uniform within
+a dispatch. Padding indices are 255. Malformed inputs, nonfinite halves
+and non-tail half overflows abort conversion.
+
+A survey of the first 2944 positions of the 3968-ID fixture found
+214835, 145917, 42976, 16968 and 3240 vectors with zero through four
+outliers respectively, out of 423936. A 144-byte head saves 10% versus
+the wide layout and 43.75% versus a 256-byte FP16 head. Other prompts
+did require wide slots. In particular, the protected English replay
+used six compact slots and one wide slot. C++ used five compact and
+two wide slots. Their live KV allocations including the 128 future
+positions were 130,548,736 vs 174,587,904 bytes and 423,887,872 vs
+608,698,368 bytes respectively. In both cases all 16,777,216 logits
+still matched the materialized P8 reference bit for bit.
+
+On a separate 64K layout probe, the cold rows cycled through those
+captured KV vectors with a synthetic query and final append. All three
+prototypes returned the same output checksum. The fastest of three
+eligible GPU times were 2.419 ms at 1398 MHz for wide, 2.518 ms at
+1398 MHz for compact and 2.450 ms at 1391.6 MHz for a 144-byte layout
+with a separate overflow array. The inline layout used the fewest bytes
+and avoided a second allocation at the cost of 4.1% more time than wide
+on this probe.
+
+#### Refinement and comparison to BF16
+
+For accuracy-sensitive P8 experiments use `p8-metal-refined 2` or
+`freeze_p8!(1024, protect: 2, refine: true)`. First preserve every
+mandatory outlier. If fewer than four channels needed that protection,
+use the remaining entries for the largest absolute errors **after**
+rounding the Gaussian reconstruction to FP16. Skip zero errors and
+break ties by lower channel index. A wide head uses the same four-entry
+refinement budget and can still keep up to eight mandatory outliers.
+For a fixed slot map this costs no additional bytes. It minimizes
+squared reconstruction error within the available choices for each head.
+The end-to-end effect on logits also depends on attention and on which
+slots calibration chooses to retain.
+
+The next table uses two protected slots and the same forced greedy inputs
+as the earlier replays. The first error column isolates KV compression
+at fixed Q4_K_M weights. The last three columns use the original BF16
+weights with dense FP16 KV as a separate reference, scoring both Q4_K_M
+variants on identical histories. Each relative L2 aggregates 128 rows of
+131,072 logits. The BF16 run starts after releasing the Q4_K_M weights.
+
+| Prompt | FP16 slots | Refined vs dense Q4 | Dense Q4 vs BF16 | Refined Q4 vs BF16 | Top-1 changes vs BF16, dense / refined |
+|---|---|---:|---:|---:|---:|
+| English | 3, 8 | 0.004301 | 0.158615 | 0.158372 | 0 / 0 |
+| Russian | 1, 8 | 0.000601 | 0.151583 | 0.151601 | 2 / 2 |
+| Python | 3, 8 | 0.000968 | 0.134302 | 0.134295 | 1 / 1 |
+| C++ | 6, 7 | 0.001410 | 0.146790 | 0.146810 | 3 / 3 |
+
+Across these four greedy replays, all 512 top-1 decisions matched dense
+Q4_K_M. All 67,108,864 native logits matched the materialized refined
+reference bit for bit. The compression error relative to dense Q4_K_M
+was 3.3–4.6 times smaller than with the earlier two-slot policy.
+The live KV savings were 25.2% on English and Russian, 24.7% on Python
+and 30.4% on C++. Packing and calibration still took about 4–6 seconds
+at 4,608 tokens and 21.5 seconds at 16,384 in these accuracy runs.
+Those single wall times describe setup cost and are not clock-filtered
+throughput measurements.
+
+On English the maximum absolute logit change against dense Q4_K_M fell
+from 1.5703 to 0.2826 at the same 130,548,736 live KV bytes. Increasing
+the budget to four protected slots took 143,393,792 bytes and gave
+relative L2 of 0.017110 unrefined and 0.004056 refined. Both retained
+all 128 greedy decisions. The smaller logit error at four slots does
+not imply better agreement with BF16 on every metric.
+
+To isolate the change in packing, a crossed replay fixed the English
+map with `fp16_slots:` and switched refinement on and off. The forced
+continuation contained 95 distinct IDs in 128 steps and no EOS. With
+slots 1 and 8, relative L2 fell from 0.018714 to 0.004267. With slots
+3 and 8 it fell from 0.021673 to 0.004301. Both maps used the same
+number of bytes. The one-step selector chose 3 and 8 under refinement,
+slightly worse than 1 and 8 over this longer replay.
+
+In `heldout` mode, the last 129 IDs for a 128-step replay stay out of
+prefill and calibration. Append the first 128 of those IDs one at a
+time and score the last 128 as their next-token labels. The probe
+reports mean negative log likelihood in nats per token using FP64
+log-sum-exp. This checks the model's probability on the supplied text
+even when its highest-ranked token is unchanged.
+
+| Last 129 IDs held out | BF16 NLL | Dense Q4 NLL | Refined Q4 NLL | Top-1 changes vs BF16, dense / refined |
+|---|---:|---:|---:|---:|
+| English | 2.871535 | 2.918018 | 2.918148 | 14 / 14 |
+| Python | 0.081968 | 0.086753 | 0.086763 | 0 / 0 |
+
+With 4,479 prefix IDs, calibration selected slots 7 and 8 on English and
+3 and 8 on Python. Both Q4_K_M variants chose the same token on all 256
+steps. Refinement with compression still increased NLL relative to dense
+Q4_K_M by 0.000130 and 0.000010 respectively. These are two short
+continuations of the same source files, too few to infer a general bound.
+
+A separate free-running check used a non-thinking chat turn with 240
+lines of the form `Depot 014 has delivery code 771486.` and asked for
+only the six digits for depot 014. Number the depots 000 through 239.
+Each other code was `(i * 104729 + 128357) % 900000 + 100000`. Changing
+only the target code from 771486 to 624913 produced two 4,129-token
+prompts. BF16, Q4_K_M with dense KV and Q4_K_M with refined P8 returned
+the correct code and stopped on both. The prompt head supplied the first
+digit before freezing. Subsequent digits and the stop decision used the
+selected cache. P8 protected slots 7 and 8 on both prompts. This small
+retrieval check does not establish general free-running quality parity.
+
+#### Isolated decode cost
+
+On M2 Max, one synthetic TG1 attention visit with 1024 preceding hot
+rows gave the results below. All winners ran at 1398 MHz and 100% GPU
+busy. Each is the fastest of three eligible repetitions after the same
+idle checks and 1370 MHz filter as the dense profiler. This input uses
+bounded synthetic values with no compulsory exceptions. Timings include
+KV append and merge, excluding the one-time conversion and all other
+model operations.
+
+| Positions | Dense FP16, ms | Compact P8, ms |
+|---:|---:|---:|
+| 16,384 | 0.297083 | 0.533473 |
+| 65,536 | 0.940025 | 1.923000 |
+| 262,144 | 3.481406 | 6.293824 |
+
+Two additional 65,536-position series used `--p8-refine`. The best
+eligible refined visits were 2.613446 ms at 1387.7 MHz and 2.607221 ms
+at 1388.1 MHz, each at 100% GPU busy with two eligible repetitions out
+of three. Neither paired dense series cleared 1370 MHz, so there is
+no matched refined-to-dense speed ratio. The table above measures
+unrefined P8 in separate runs.
+
+None of the twelve full-model 16K timing repetitions with the original
+wide experiment met the clock floor. These isolated timings cannot
+establish an end-to-end generation rate. Recheck after changes to the
+model, inputs, Metal compiler, device or packing policy.
 
 ## Prefill acceptance criteria
 
