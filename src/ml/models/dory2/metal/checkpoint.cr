@@ -64,13 +64,19 @@ module ML::Dory2::Metal
       @poisoned = false
     end
 
-    private def copy_checkpoint(*, restore : Bool) : Nil
+    # Each GDP slot owns one state and one convolution history, in layout
+    # order. A speculative exit can rewind just the output stack and logits
+    # while leaving the first loop and the full checkpoint intact.
+    private def copy_checkpoint(*, restore : Bool, first_slot : Int32 = 0) : Nil
       storage = @checkpoint || raise IO::Error.new("Dory2 checkpoint is closed")
       ML::Metal::Dispatch.execute_blit do |encoder|
         offset = 0
-        @checkpoint_buffers.each do |buffer|
+        @checkpoint_buffers.each_with_index do |buffer, index|
           bytes = buffer.size.to_i32
-          if restore
+          if index < 2 * first_slot
+            offset += bytes
+            next
+          elsif restore
             encoder.copy_buffer(storage, offset, buffer, 0, bytes)
           else
             encoder.copy_buffer(buffer, 0, storage, offset, bytes)

@@ -9,11 +9,11 @@ from unittest.mock import patch
 import bench_ngram as bench
 
 
-def output(warmup=1, repeat=2):
+def output(warmup=1, repeat=2, drafter="ngram"):
     lines = []
     start = 1_000_000_000
     for index in range(-warmup, repeat):
-        modes = ("serial", "ngram") if index % 2 == 0 else ("ngram", "serial")
+        modes = ("serial", drafter) if index % 2 == 0 else (drafter, "serial")
         for mode in modes:
             end = start + 1_000_000_000
             counts = "blocks=0 proposed=0 accepted=0 rollbacks=0" if mode == "serial" else (
@@ -26,7 +26,40 @@ def output(warmup=1, repeat=2):
 
 
 class BenchmarkTest(unittest.TestCase):
-    args = argparse.Namespace(warmup=1, repeat=2, tokens=12)
+    args = argparse.Namespace(warmup=1, repeat=2, tokens=12, drafter="ngram", max_rows=8)
+
+    def test_first_pass_reports_inactive_drafts(self):
+        args = argparse.Namespace(warmup=1, repeat=2, tokens=12, drafter="first-pass", max_rows=8)
+        source = output(drafter="first-pass")
+        samples = bench.samples_from_output(source, args, 4)
+        self.assertEqual(samples["first-pass"][0][-1], (3, 8, 5, 2))
+        zero = source.replace("blocks=3 proposed=8 accepted=5 rollbacks=2",
+                              "blocks=0 proposed=0 accepted=0 rollbacks=0")
+        samples = bench.samples_from_output(zero, args, 4)
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            bench.warn_inactive(samples, args)
+        self.assertIn("no nonempty draft", stderr.getvalue())
+
+    def test_one_row_cannot_report_drafts(self):
+        args = argparse.Namespace(warmup=1, repeat=2, tokens=12, drafter="first-pass", max_rows=1)
+        with self.assertRaisesRegex(ValueError, "Invalid first-pass counts"):
+            bench.samples_from_output(output(drafter="first-pass"), args, 4)
+        source = output(drafter="first-pass").replace(
+            "blocks=3 proposed=8 accepted=5 rollbacks=2", "blocks=0 proposed=0 accepted=0 rollbacks=0")
+        samples = bench.samples_from_output(source, args, 4)
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            bench.warn_inactive(samples, args)
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_invalid_drafter_options_fail_before_gpu_preflight(self):
+        for options in (["--fixed-window"], ["--drafter", "first-pass", "--loops", "1"],
+                        ["--drafter", "first-pass", "--max-rows", "9"]):
+            with self.subTest(options=options), patch.object(bench.sys, "argv", ["bench", "model", "--ids", "1", *options]):
+                with patch.object(bench, "gpu_preflight") as preflight, contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as error:
+                        bench.main()
+                self.assertEqual(error.exception.code, 2)
+                preflight.assert_not_called()
 
     def test_alternating_order_including_warmup(self):
         samples = bench.samples_from_output(output(), self.args, 4)

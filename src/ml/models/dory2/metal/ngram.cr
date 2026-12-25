@@ -1,46 +1,10 @@
-require "./checkpoint"
+require "./draft"
 require "../ngram_policy"
 
 module ML::Dory2::Metal
-  class NgramSession < CheckpointSession
-    @recording = false
-    @retained = {} of Int32 => View
+  alias NgramResult = DraftResult
 
-    # Route the verifier's projected inputs directly into per-layer storage.
-    # A rejected suffix can then be removed without re-running any projection.
-    private def gdp_inputs(layer : Layer, n : Int32, output : Rows)
-      return super unless @recording
-      slot = layer.state_slot.not_nil!
-      storage = @retained[slot] ||= allocate(MAX_PREDICTIONS * (11264 + 3072 + 96 + 288))
-      retained_rows(storage, n)
-    end
-
-    private def retained_rows(storage : View, n : Int32)
-      offset = 0
-      {11264, 3072, 96, 288}.map do |width|
-        view = storage.slice(offset, n * width)
-        offset += MAX_PREDICTIONS * width
-        Rows.new(view, n, width, width)
-      end
-    end
-
-    # All prior KV entries and prefix predictions are still valid by
-    # causality. Only the recurrent matrices and convolution history need
-    # advancing from the checkpoint to the end of the accepted prefix.
-    private def retain_prefix(n : Int32) : Nil
-      restore_checkpoint
-      command do |op|
-        @layout.layers.each do |layer|
-          next unless layer.kind.gdp?
-          inputs = retained_rows(@retained[layer.state_slot.not_nil!], n)
-          gdp_core(op, "blk.#{layer.physical}.", layer, *inputs)
-        end
-        op.map("dory2_copy", @scratch[:logits], @scores.not_nil!.slice((n - 1) * 131072, 131072))
-      end
-      @position += n
-      @prediction_count = n
-    end
-
+  class NgramSession < DraftSession
     # The caller already knows pending from the target. Only the extra IDs
     # are guesses. On return the session has consumed pending and exactly the
     # matching prefix of draft. The next greedy ID remains unconsumed.
@@ -55,17 +19,7 @@ module ML::Dory2::Metal
       save_checkpoint
       begin
         @recording = true
-        predictions = append_predictions(ids)
-        accepted = 0
-        while accepted < draft.size && draft[accepted] == predictions[accepted]
-          accepted += 1
-        end
-        if accepted == draft.size
-          discard_checkpoint
-        else
-          retain_prefix(accepted + 1)
-        end
-        {accepted, predictions[accepted]}
+        commit_verified(draft, append_predictions(ids))
       rescue ex
         @poisoned = true
         raise ex
@@ -74,8 +28,6 @@ module ML::Dory2::Metal
       end
     end
   end
-
-  record NgramResult, ids : Array(Int32), blocks : Int32, proposed : Int32, accepted : Int32, rollbacks : Int32
 
   # One completion per prime. The final emitted ID, including EOS, is the
   # prediction of the last committed row, just like ordinary greedy decode.

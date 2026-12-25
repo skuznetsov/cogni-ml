@@ -86,6 +86,10 @@ count as ordinary greedy generation. The CLI reports verification blocks,
 proposed and accepted extra IDs, and rollbacks on stderr. This flag is
 incompatible with the teacher-forced `--bench` mode.
 
+Use `--first-pass` to try [drafting from the first target loop](#first-pass-drafting)
+at L=2..4. It reuses work in the verifier and falls back to ordinary greedy
+when speculation costs too much. This experiment can slow generation.
+
 Weights are read-only, page-aligned windows of a single mmap, each at most
 1 GiB. Sessions may share weights on one thread. Close sessions before weights.
 One session owns its KV, GDP history and state, scratch and precomputed
@@ -2128,6 +2132,145 @@ opt-in. Equality here compares modes on the same checkpoint. It does
 not establish equivalence between Q4_K_M and BF16. Repeat both timing
 and parity checks after changing the weights, device, reduction order,
 state recovery, policy or prompts.
+
+## First-pass drafting
+
+Use `--first-pass` for experimental greedy generation with L=2, 3 or 4.
+The default remains ordinary greedy. The CLI rejects combinations with
+`--bench` or `--ngram`. Both stop IDs, 2 and 11, require a target prediction.
+
+The [first-pass session](../src/ml/models/dory2/metal/first_pass.cr) runs
+the input stack and iteration zero with the target's own loop conditioning
+and per-loop caches. An independent L=1 model has different conditioning.
+The session saves the input activation and recurrent state per row in
+private Metal buffers. For a guess it applies the second loop's entry
+normalization and input mixing, skips its recurrent blocks and runs the
+output stack and vocabulary head. Each guess conditions the next one.
+
+The verifier rewinds only the provisional output GDP state and convolution
+history. It resumes the actual target at iteration one on the saved rows,
+including the known pending ID. It runs every remaining loop and the output
+stack with scalar-compatible reductions. Causal writes replace provisional
+KV entries before they can be read. A guess of EOS shortens the draft.
+The target still evaluates its input. Only the consecutive matching IDs
+are accepted. The target correction or bonus ID is the next pending token.
+On mismatch the [shared rollback path](../src/ml/models/dory2/metal/draft.cr)
+restores the complete checkpoint, replays the accepted GDP inputs and hides
+the rejected KV suffix. The input stack and first iteration run once per
+candidate row even on rejection.
+
+The [policy](../src/ml/models/dory2/first_pass_policy.cr) times the first
+three ordinary decode steps of each completion. It then starts with one
+guess and grows the window after two full hits, up to seven guesses.
+A rejection shrinks the window and triggers 2–16 ordinary steps. After
+at least three draft attempts it compares their cumulative wall time per
+committed token to the ordinary calibration. If this exceeds 105% of the
+baseline, the rest of the completion runs ordinary greedy. The cost includes
+failed guesses and early draft stops. Timing noise can change when drafting
+stops. It cannot change the target acceptance rule. The benchmark option
+`--fixed-window` disables calibration, backoff and the cost cutoff.
+
+~~~sh
+scripts/build_dory2.sh
+scripts/run_safe.sh build/dory2 120 16384 --model "$DORY2_Q4_GGUF" \
+  --first-pass --chat --no-thinking --tokens 161 --print-ids \
+  --prompt 'Explain how ocean currents affect coastal climates. Give three examples.'
+# Use the prompt_ids field from the command above as IDS.
+python3 -B scripts/dory2_reference/bench_ngram.py "$DORY2_Q4_GGUF" \
+  --ids "$IDS" --drafter first-pass --max-rows 8 --tokens 161 --warmup 1 --repeat 3
+for model in "$DORY2_GGUF" "$DORY2_Q4_GGUF"; do
+  DORY2_GGUF="$model" DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 240 16384 \
+    spec spec/dory2_first_pass{,_policy}_spec.cr --link-flags "$LINK"
+done
+~~~
+
+The [Metal tests](../spec/dory2_first_pass_spec.cr) force all seven rejection
+positions and a full hit, both draft stops, a split-attention crossing and
+deeper loop counts. They compare the FP32 bits of each authorized vocabulary
+row, the committed position and a subsequent scalar append. Forced guesses
+are a test hook. The paired free-generation runner never supplies them.
+
+### First-pass experiments on M2 Max
+
+All measurements in this section use the same local Q4_K_M checkpoint,
+L=2 and the default prompt path. The prose and new-code chat prompts are
+given in [the n-gram experiments](#free-running-generation-on-m2-max).
+For a diagnostic, restore the target frontier before each ordinary append
+and compare a single guess to its greedy successor. Across the first 64
+steps of each prompt, applying only the final norm and vocabulary head to
+the first recurrent state gave 0 matches on each. Feeding that state through
+the full output stack gave 13 and 11. Applying the second loop's entry
+transform before the output stack gave 39 and 40. The latter supplies the
+drafts here. Keeping just the last 12 output blocks gave 34 and 38 matches.
+Keeping the last eight gave 19 and 7. These are isolated guesses on correct
+histories. Chaining guesses can reduce the match rate.
+
+In a development run with only hit-based adaptation, the fastest eligible
+free runs took 160 decode steps at 54.21 t/s (1397.9 MHz, 27/52 accepted)
+on prose and 55.00 t/s (1397.5 MHz, 24/47) on new code. Their paired greedy
+runs reached 63.92 (1397.7 MHz) and 63.12 (1397.7 MHz) respectively.
+The measured overhead motivated the cost cutoff.
+
+With the cost cutoff active, the paired benchmark matched every emitted
+ID, final position and final FP32 logit bit on prose, new code and a
+third chat prompt added after tuning. The latter used `--chat --no-thinking`
+and the 48-ID prompt `Напиши короткий рассказ о смотрителе маяка, который услышал в радиоприёмнике собственный голос из будущего.`
+Each timing series has three pairs in alternating order. Select the fastest
+valid run in each mode independently using the same coverage and 1370 MHz
+cutoff as the n-gram benchmark. A series without an eligible pair contributes
+only to the parity checks.
+
+The 160-step run uses the recipe above, including one warmup. The short
+run uses `--tokens 49 --warmup 0 --repeat 3` and its first measured pair
+includes lazy initialization. The first-pass rate includes calibration,
+verification, recovery and ordinary steps following the cost cutoff.
+
+| Prompt | Steps | Greedy t/s | MHz | First-pass t/s | MHz | Accepted / proposed | Rollbacks |
+|:---|---:|---:|---:|---:|---:|---:|---:|
+| Prose | 160 | 64.15 | 1397.7 | 63.26 | 1397.8 | 2/4 | 1 |
+| New code | 160 | 64.12 | 1398.0 | 63.22 | 1397.9 | 1/3 | 2 |
+| Story | 160 | 64.74 | 1398.0 | 64.42 | 1397.8 | 2/3 | 1 |
+| Prose | 48 | 63.69 | 1398.0 | 59.60 | 1388.5 | 2/4 | 1 |
+| New code | 48 | 62.93 | 1397.7 | 59.69 | 1396.5 | 1/3 | 2 |
+| Story | 48 | 62.73 | 1395.9 | 62.09 | 1398.0 | 2/3 | 1 |
+
+GPU busy time was 99.8–100% in the winning 160-step intervals. All six
+winning first-pass runs stopped speculating after three nonempty blocks.
+Those blocks accounted for just four or five of the 160 steps per long run.
+The cutoff limited the overhead. No prompt showed a throughput gain.
+
+A second diagnostic isolated rejection cost. Generate 96 greedy decode
+steps on the prose prompt, then replay the known continuation with
+`verify_first_pass` using the correct next IDs as forced guesses. Keep all
+first-pass, draft-exit, checkpoint and verification work. Check every
+block's accepted count and next ID, final position and final logit bits.
+After warmup, rotate widths 1, 2, 4 and 8 over three repetitions. Width
+one uses ordinary append. With **every** guess correct, the fastest runs
+at widths 2, 4 and 8 reached 62.53, 62.87 and 62.86 t/s at 1397.7, 1395.2
+and 1392.0 MHz. Ordinary append reached 63.12 t/s at 1397.8 MHz. These
+replays isolate the cost of the current implementation. They do not measure
+free generation or establish a hardware limit.
+
+At 80 t/s, each committed ID has a budget of 12.50 ms. The fastest
+perfect-guess replay above took about 15.9 ms per ID. Improving acceptance
+alone cannot close the observed 3.4 ms gap. The provisional exit runs
+14 blocks and the vocabulary projection for each guess and the exact
+target must still evaluate those layers on the verified activations.
+
+As a final diagnostic, repeat the same forced replay with the provisional
+exit removed. In a test subclass, replace `propose` with just the
+`first_pass` command and a dummy return value overridden by the forced ID.
+Keep the sequential prefix, activation saves, checkpoint copies, batched
+verifier and all checks. The fastest eligible runs at widths 2, 4 and 8
+reached 71.16, 77.57 and 79.57 t/s at 1379.1, 1375.7 and 1374.1 MHz.
+Ordinary append reached 63.20 t/s at 1379.2 MHz in that series. Even this
+replay with free, perfect guesses left no measured margin for a real
+drafter at 80 t/s. Profile the sequential prefix and small-batch target
+projections alongside any cheaper draft head.
+
+Recheck these results after changing the exit, verifier, controller,
+prompt, checkpoint or device. Parity is relative to ordinary greedy on
+the same checkpoint.
 
 ## Initial measurements on M2 Max (`0c14198f`)
 

@@ -38,6 +38,12 @@ module ML::Dory2::Metal
              ids.all? { |token| token.in?(0...VOCAB) }
         raise ArgumentError.new("Invalid Dory2 verification window")
       end
+      predict_rows(n) { |op| forward(op, ids, @position, :all, false) }
+    end
+
+    # The first-pass verifier supplies cached loop inputs instead of tokens.
+    # Both paths finish with the same per-row vocabulary reductions.
+    private def predict_rows(n : Int32, & : Ops ->) : Array(Int32)
       @prediction_count = 0
       if !@strict_prefill && @position + n > Ops::ATTENTION_SPLIT_MIN_POS
         # A short, scalar-prefilled session may only have two rows of
@@ -52,7 +58,7 @@ module ML::Dory2::Metal
       logits = Rows.new(scores.slice(0, VOCAB * n), n, VOCAB, VOCAB)
       @poisoned = true
       command(decode_rows: true) do |op|
-        forward(op, ids, @position, :all, false)
+        yield op
         norm = rows(:norm, n)
         op.norm(rows(:hidden, n), "output_norm.weight", norm)
         op.project("output.weight", norm, logits)

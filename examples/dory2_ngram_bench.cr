@@ -1,9 +1,10 @@
 require "option_parser"
 require "../src/ml/metal/process_lease"
 require "../src/ml/models/dory2/metal/ngram"
+require "../src/ml/models/dory2/metal/first_pass"
 
 private alias Session = ML::Dory2::Metal::Session
-private alias Decoder = ML::Dory2::Metal::NgramDecoder
+private alias Decoder = ML::Dory2::Metal::NgramDecoder | ML::Dory2::Metal::FirstPassDecoder
 private alias Weights = ML::Dory2::Metal::Weights
 
 private record Run, ids : Array(Int32), logits : Array(Float32), position : Int32,
@@ -37,7 +38,7 @@ private def serial_run(session : Session, prompt : Array(Int32), limit : Int32) 
   Run.new(ids, session.logits, session.position, start_ns, end_ns, 0, 0, 0, 0)
 end
 
-private def ngram_run(decoder : Decoder, prompt : Array(Int32), limit : Int32) : Run
+private def drafter_run(decoder : Decoder, prompt : Array(Int32), limit : Int32) : Run
   decoder.prime(prompt)
   start_ns = clock_ns
   result = decoder.generate(limit)
@@ -62,15 +63,19 @@ begin
   model = ""
   prompt = [] of Int32
   loops, tokens, warmup, repeat, max_rows = 2, 256, 1, 3, 8
+  drafter = "ngram"
+  fixed_window = false
   context = nil.as(Int32?)
   parser = OptionParser.new do |p|
     p.banner = "Usage: dory2_ngram_bench --model FILE --ids LIST [options]"
     p.on("--model FILE", "Dory 2.0 GGUF") { |v| model = v }
     p.on("--ids LIST", "Comma-separated prompt token IDs") { |v| prompt = v.split(',').map(&.strip.to_i) }
     p.on("--loops N", "Loop count 1..4 (default 2)") { |v| loops = v.to_i }
+    p.on("--drafter NAME", "ngram or first-pass (default ngram)") { |v| drafter = v }
+    p.on("--fixed-window", "Disable adaptive first-pass window sizing") { fixed_window = true }
     p.on("--tokens N", "Maximum generated tokens including EOS (default 256)") { |v| tokens = v.to_i }
     p.on("--ctx N", "KV capacity (default prompt length plus tokens minus one)") { |v| context = v.to_i }
-    p.on("--max-rows N", "Maximum n-gram verification rows (default 8)") { |v| max_rows = v.to_i }
+    p.on("--max-rows N", "Maximum verification rows 1..8 (default 8)") { |v| max_rows = v.to_i }
     p.on("--warmup N", "Warmup repetitions per mode (default 1)") { |v| warmup = v.to_i }
     p.on("--repeat N", "Measured repetitions per mode (default 3)") { |v| repeat = v.to_i }
     p.on("-h", "--help", "Show help") { puts p; exit }
@@ -81,6 +86,9 @@ begin
   raise ArgumentError.new(parser.to_s) if model.empty? || prompt.empty?
   raise ArgumentError.new("Invalid prompt token") unless prompt.all? { |id| 0 <= id < 131072 }
   raise ArgumentError.new("Invalid loop count") unless loops.in?(1..4)
+  raise ArgumentError.new("Invalid drafter") unless drafter.in?("ngram", "first-pass")
+  raise ArgumentError.new("First-pass requires at least two loops") if drafter == "first-pass" && loops < 2
+  raise ArgumentError.new("Fixed window requires first-pass") if fixed_window && drafter != "first-pass"
   raise ArgumentError.new("Invalid benchmark counts") unless tokens >= 2 && warmup >= 0 && repeat > 0
   raise ArgumentError.new("Invalid max rows") unless max_rows.in?(1..8)
   raise ArgumentError.new("Prompt and generation exceed 4096 positions") if tokens > 4096 || prompt.size > 4096 - tokens + 1
@@ -93,33 +101,37 @@ begin
     begin
       session = Session.new(weights, loops, capacity)
       begin
-        decoder = Decoder.new(weights, loops, capacity, max_rows: max_rows)
+        decoder = if drafter == "first-pass"
+                    ML::Dory2::Metal::FirstPassDecoder.new(weights, loops, capacity, max_rows: max_rows, adaptive: !fixed_window)
+                  else
+                    ML::Dory2::Metal::NgramDecoder.new(weights, loops, capacity, max_rows: max_rows)
+                  end
         begin
           reference = nil.as(Run?)
           (-warmup...repeat).each do |i|
             # Alternate order even during warmup. Prime and logit readback
             # are outside the timed decode intervals for both modes.
-            serial, ngram = if i.even?
-                              {serial_run(session, prompt, tokens), ngram_run(decoder, prompt, tokens)}
-                            else
-                              nr = ngram_run(decoder, prompt, tokens)
-                              {serial_run(session, prompt, tokens), nr}
-                            end
+            serial, drafted = if i.even?
+                                {serial_run(session, prompt, tokens), drafter_run(decoder, prompt, tokens)}
+                              else
+                                dr = drafter_run(decoder, prompt, tokens)
+                                {serial_run(session, prompt, tokens), dr}
+                              end
             if previous = reference
               raise "Serial token sequence changed" unless serial.ids == previous.ids
               raise "Serial final logits changed" unless identical_logits?(serial.logits, previous.logits)
             else
               reference = serial
             end
-            raise "N-gram token sequence differs from serial greedy" unless ngram.ids == serial.ids
-            raise "N-gram final logits differ from serial greedy" unless identical_logits?(ngram.logits, serial.logits)
+            raise "#{drafter} token sequence differs from serial greedy" unless drafted.ids == serial.ids
+            raise "#{drafter} final logits differ from serial greedy" unless identical_logits?(drafted.logits, serial.logits)
             expected_position = prompt.size + serial.ids.size - 1
-            raise "Unexpected final position" unless serial.position == expected_position && ngram.position == expected_position
+            raise "Unexpected final position" unless serial.position == expected_position && drafted.position == expected_position
             if i.even?
               report("serial", i, serial)
-              report("ngram", i, ngram)
+              report(drafter, i, drafted)
             else
-              report("ngram", i, ngram)
+              report(drafter, i, drafted)
               report("serial", i, serial)
             end
           end

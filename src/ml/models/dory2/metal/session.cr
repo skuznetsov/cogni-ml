@@ -275,26 +275,36 @@ module ML::Dory2::Metal
 
     private def forward(op : Ops, tokens : Array(Int32), pos : Int32, output : OutputRows, trace : Bool) : Nil
       n = tokens.size
+      op.embed(tokens, rows(:hidden, n))
+      forward_layers(op, pos, n, output, trace, 0, @layout.layers.size)
+    end
+
+    private def enter_loop(op : Ops, n : Int32, i : Int32) : Nil
       hidden, h, state = rows(:hidden, n), rows(:input_h, n), rows(:state, n)
       input = rows(:loop_input, n)
-      op.embed(tokens, hidden)
-      @layout.layers.each do |layer|
-        if layer.physical == 14
-          i = layer.loop_index.not_nil!
-          if i == 0
-            op.map("dory2_copy", h, hidden)
-            op.map("dory2_copy", state, hidden)
-          end
-          op.map("dory2_copy", input, state)
-          op.map("dory2_add", input, h)
-          if i > 0
-            entry = @entries[i]
-            op.norm(input, "loop_entry_norm.weight", hidden, {entry.gamma, entry.beta})
-            op.map("dory2_mix", hidden, h, entry.mix)
-          else
-            op.map("dory2_copy", hidden, input)
-          end
-        end
+      if i == 0
+        op.map("dory2_copy", h, hidden)
+        op.map("dory2_copy", state, hidden)
+      end
+      op.map("dory2_copy", input, state)
+      op.map("dory2_add", input, h)
+      if i > 0
+        entry = @entries[i]
+        op.norm(input, "loop_entry_norm.weight", hidden, {entry.gamma, entry.beta})
+        op.map("dory2_mix", hidden, h, entry.mix)
+      else
+        op.map("dory2_copy", hidden, input)
+      end
+    end
+
+    # At a recurrent boundary only input_h and state cross to the next loop.
+    private def forward_layers(op : Ops, pos : Int32, n : Int32, output : OutputRows, trace : Bool,
+                               first : Int32, stop : Int32) : Nil
+      hidden, state = rows(:hidden, n), rows(:state, n)
+      input = rows(:loop_input, n)
+      (first...stop).each do |index|
+        layer = @layout.layers[index]
+        enter_loop(op, n, layer.loop_index.not_nil!) if layer.physical == 14
         ffn_rows = n
         if layer.logical == @layout.layers.size - 1 && layer.section.output? && layer.kind.mlp? &&
            !output.all? && !trace && !@strict_prefill && @weights.inspector.quantized?

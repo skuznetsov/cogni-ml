@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare free-running Dory2 greedy and n-gram decode at active GPU clocks >= 1370 MHz."""
+"""Compare free-running Dory2 greedy and draft decode at active GPU clocks >= 1370 MHz."""
 
 import argparse
 import math
@@ -24,7 +24,8 @@ def parse_ids(value):
 
 def samples_from_output(output, args, prompt_size):
     """Validate pairing, decode windows, and counts before attributing GPU samples."""
-    samples = {"serial": [], "ngram": []}
+    drafter = args.drafter
+    samples = {"serial": [], drafter: []}
     previous_end = 0
     steps = None
     seen = 0
@@ -36,10 +37,10 @@ def samples_from_output(output, args, prompt_size):
         mode = fields["mode"]
         if mode not in samples or not -args.warmup <= index < args.repeat:
             raise ValueError(f"Unexpected benchmark row: {line}")
-        expected_mode = ("serial" if index % 2 == 0 else "ngram")
+        expected_mode = ("serial" if index % 2 == 0 else drafter)
         expected_index = -args.warmup + seen // 2
         if seen % 2:
-            expected_mode = "ngram" if expected_mode == "serial" else "serial"
+            expected_mode = drafter if expected_mode == "serial" else "serial"
         if index != expected_index or mode != expected_mode or line.startswith("warmup ") != (index < 0):
             raise ValueError(f"Unexpected benchmark order: {line}")
         generated = int(fields["generated_tokens"])
@@ -54,10 +55,10 @@ def samples_from_output(output, args, prompt_size):
         counts = tuple(int(fields[key]) for key in ("blocks", "proposed", "accepted", "rollbacks"))
         blocks, proposed, accepted, rollbacks = counts
         if (min(counts) < 0 or (mode == "serial" and any(counts)) or
-                not rollbacks <= blocks <= proposed <= 7 * blocks or
+                not rollbacks <= blocks <= proposed <= (args.max_rows - 1) * blocks or
                 accepted + blocks > count or accepted + rollbacks > proposed or
                 (accepted == proposed) != (rollbacks == 0)):
-            raise ValueError(f"Invalid n-gram counts: {line}")
+            raise ValueError(f"Invalid {drafter} counts: {line}")
         if steps is not None and count != steps:
             raise ValueError("Generated length changed between repetitions")
         steps = count
@@ -71,6 +72,14 @@ def samples_from_output(output, args, prompt_size):
     if seen != 2 * (args.warmup + args.repeat):
         raise ValueError("Incomplete benchmark output")
     return samples
+
+
+def warn_inactive(samples, args):
+    """A short run or a proposed stop can leave no nonempty draft to verify."""
+    if args.drafter == "first-pass" and args.max_rows > 1:
+        for index, _, count, _, _, (blocks, _, _, _) in samples["first-pass"]:
+            if count >= 2 and blocks == 0:
+                print(f"# warning mode=first-pass index={index} no nonempty draft was verified", file=sys.stderr)
 
 
 def best_samples(samples, clock):
@@ -105,6 +114,9 @@ def main():
     ids.add_argument("--ids", type=parse_ids, help="Comma-separated prompt IDs")
     ids.add_argument("--ids-file", type=Path, help="File containing comma-separated prompt IDs")
     parser.add_argument("--loops", type=int, default=2)
+    parser.add_argument("--drafter", choices=("ngram", "first-pass"), default="ngram")
+    parser.add_argument("--fixed-window", action="store_true",
+                        help="Disable adaptive window sizing for the first-pass drafter")
     parser.add_argument("--tokens", type=int, default=256, help="Maximum generated tokens including EOS")
     parser.add_argument("--ctx", type=int, help="KV capacity, defaults to prompt length plus tokens minus one")
     parser.add_argument("--max-rows", type=int, default=8)
@@ -124,12 +136,18 @@ def main():
             len(args.ids) + args.tokens - 1 <= 4096 and
             len(args.ids) + args.tokens - 1 <= context <= 4096 and 0 <= args.max_gpu_pct <= 100):
         parser.error("Invalid loops, rows, repetitions, tokens, context, or GPU percentage")
+    if args.drafter == "first-pass" and args.loops < 2:
+        parser.error("The first-pass drafter requires at least two loops")
+    if args.fixed_window and args.drafter != "first-pass":
+        parser.error("--fixed-window requires --drafter first-pass")
 
     cmd = [ROOT / "scripts/run_safe.sh", args.native.resolve(), "300", "16384",
            "--model", args.model, "--ids", ",".join(args.ids), "--loops", str(args.loops),
            "--tokens", str(args.tokens), "--ctx", str(context), "--max-rows", str(args.max_rows),
-           "--warmup", str(args.warmup), "--repeat", str(args.repeat)]
-    gpu_preflight("serial+ngram", len(args.ids), args.max_gpu_pct)
+           "--drafter", args.drafter, "--warmup", str(args.warmup), "--repeat", str(args.repeat)]
+    if args.fixed_window:
+        cmd.append("--fixed-window")
+    gpu_preflight(f"serial+{args.drafter}", len(args.ids), args.max_gpu_pct)
     with gpu_clock.observe() as clock:
         run = subprocess.run(cmd, env={**os.environ, "RUN_SAFE_PASSTHROUGH_STDIO": "1"},
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
@@ -137,18 +155,19 @@ def main():
         raise SystemExit("\n".join(run.stdout.splitlines()[-20:]))
     try:
         samples = samples_from_output(run.stdout, args, len(args.ids))
+        warn_inactive(samples, args)
         best = best_samples(samples, clock)
     except (KeyError, TypeError, ValueError) as error:
         raise SystemExit(f"Invalid benchmark result: {error}") from error
 
-    for mode in ("serial", "ngram"):
+    for mode in ("serial", args.drafter):
         row, (mhz, intervals, coverage, busy) = best[mode]
         index, ms, count, _, _, (blocks, proposed, accepted, rollbacks) = row
         print(f"best mode={mode} index={index} decode_ms={ms:.3f} steps={count} "
               f"tok_per_sec={count * 1000 / ms:.2f} gpu_mhz={mhz:.1f} "
               f"busy_pct={busy:.1f} intervals={intervals} coverage={coverage:.3f} blocks={blocks} "
               f"proposed={proposed} accepted={accepted} rollbacks={rollbacks}")
-    print(f"speedup={best['serial'][0][1] / best['ngram'][0][1]:.3f}")
+    print(f"speedup={best['serial'][0][1] / best[args.drafter][0][1]:.3f}")
 
 
 if __name__ == "__main__":
