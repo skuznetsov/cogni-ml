@@ -191,6 +191,7 @@ require "spec"
               destination = pack_guarded_destination(buffers, expected.size, private_storage)
               prefix = PackPrefix.new(destination, PackView.new(levels), compact: compact)
               repaired = prefix.pack_from!(input, refine: refine, gpu: true)
+              prefix.refined?.should eq(refine)
               repaired.should be >= 0
               repaired.should be < source.size // 128
               pack_check_destination(destination, expected)
@@ -198,6 +199,7 @@ require "spec"
                 expect_raises(ArgumentError) { prefix.pack_from!(input, refine: refine, gpu: false) }
               else
                 prefix.pack_from!(input, refine: refine, gpu: false).should eq(0)
+                prefix.refined?.should eq(refine)
                 pack_check_destination(destination, expected)
               end
             end
@@ -260,6 +262,7 @@ require "spec"
           prefix = PackPrefix.pack(input, PackView.new(levels), 8, refine: refine, gpu: true)
           buffers << prefix.packed.buffer
           prefix.compact?.should be_true
+          prefix.refined?.should eq(refine)
           prefix.rows.should eq(8)
           prefix.repaired_heads.should be >= 0
           # Require the native pipeline and leave most heads on the GPU.

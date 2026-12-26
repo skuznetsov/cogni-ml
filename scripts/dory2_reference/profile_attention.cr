@@ -318,7 +318,8 @@ begin
               run_case(weights, cache, scratch, "tg", size, 1, reps, hook, target_ms)
               if hot = p8_hot
                 bytes = (size - 1 - hot).to_i64 * stride
-                prefix = Dory::P8Prefix.new(View.new(cold.not_nil!, 0_i64, bytes), View.new(levels.not_nil!), compact: !p8_wide)
+                prefix = Dory::P8Prefix.new(View.new(cold.not_nil!, 0_i64, bytes), View.new(levels.not_nil!),
+                  compact: !p8_wide, refined: p8_refine)
                 label = p8_wide ? "tg-p8-wide" : "tg-p8"
                 label += "-refined" if p8_refine
                 run_case(weights, cache, scratch, label, size, 1, reps, hook, target_ms, prefix)

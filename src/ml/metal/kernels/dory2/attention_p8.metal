@@ -13,8 +13,13 @@
 #define DORY2_P8_HEAD_BYTES 160u
 #define DORY2_P8_ROW_BYTES 2560u
 #define DORY2_P8_V_OFFSET 1280u
+#if defined(DORY2_P8_SPARSE) && DORY2_P8_SPARSE
+#define DORY2_P8_UNPACK dory2_p8_sparse_unpack
+#define DORY2_P8_SPLIT dory2_attention_p8_sparse_split
+#else
 #define DORY2_P8_UNPACK dory2_p8_unpack
 #define DORY2_P8_SPLIT dory2_attention_p8_split
+#endif
 #endif
 
 // Both entry points dispatch exactly one SIMD32 per threadgroup. Share the
@@ -44,35 +49,43 @@ static inline half4 dory2_p8_unpack_lane(device const uchar *packed, uint word,
     const float4 reconstructed = moments.x + product;
     ushort4 bits = as_type<ushort4>(half4(reconstructed));
 
-    // One SIMD group shares the sorted exception list. A 255 padding byte
-    // cannot match a channel and trailing padding ends the list.
-    if (header.z != 0xffffffffu) {
-        const ushort4 channels = ushort4(lane * 4u) + ushort4(0, 1, 2, 3);
-        const uchar4 indices = as_type<uchar4>(header.z);
+    // Padding indices are 255 and cannot match channels 0..127.
+    const ushort4 channels = ushort4(lane * 4u) + ushort4(0, 1, 2, 3);
+    const uchar4 indices = as_type<uchar4>(header.z);
 #if defined(DORY2_P8_COMPACT) && DORY2_P8_COMPACT
-        // Each lane can own several exceptions. Merge their exact half
-        // bits with fixed channel selects instead of a dynamic half4 write.
+    if (header.z != 0xffffffffu) {
+        // A shifted high byte always ends in zero. The sentinel marks
+        // uncorrected channels even if the original half was signed zero.
         const ushort4 low = ushort4(as_type<uchar4>(word));
         const ushort4 high = ushort4(as_type<uchar4>(header.w)) << 8u;
+        ushort4 chosen = ushort4(0xffffu);
         #pragma unroll
         for (uint i = 0u; i < 4u; ++i)
-            bits = select(bits, low | high[i], channels == ushort(indices[i]));
-#else
-        const ushort4 first = *((device const ushort4 *)(packed + 144u));
-        #pragma unroll
-        for (uint i = 0u; i < 4u; ++i)
-            bits = select(bits, ushort4(first[i]), channels == ushort(indices[i]));
-        // Refinement fills at most four slots. Only additional mandatory
-        // outliers require the second group of original halves.
-        if (header.w != 0xffffffffu) {
-            const uchar4 extra = as_type<uchar4>(header.w);
-            const ushort4 last = *((device const ushort4 *)(packed + 152u));
-            #pragma unroll
-            for (uint i = 0u; i < 4u; ++i)
-                bits = select(bits, ushort4(last[i]), channels == ushort(extra[i]));
-        }
-#endif
+            chosen = select(chosen, ushort4(high[i]), channels == ushort(indices[i]));
+        bits = select(bits, chosen | low, chosen != ushort4(0xffffu));
     }
+#else
+    // Without refinement most heads can skip the whole payload.
+#if defined(DORY2_P8_SPARSE) && DORY2_P8_SPARSE
+    if (header.z == 0xffffffffu) return as_type<half4>(bits);
+#endif
+    // Load all eight original halves together, independently of the
+    // indices. The 16-byte payload ends exactly at the wide head boundary.
+    const uint4 payload = *((device const uint4 *)(packed + 144u));
+    const ushort4 first = as_type<ushort4>(payload.xy);
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i)
+        bits = select(bits, ushort4(first[i]), channels == ushort(indices[i]));
+    // Refinement fills at most four slots. Only additional mandatory
+    // outliers require the second group of original halves.
+    if (header.w != 0xffffffffu) {
+        const uchar4 extra = as_type<uchar4>(header.w);
+        const ushort4 last = as_type<ushort4>(payload.zw);
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i)
+            bits = select(bits, ushort4(last[i]), channels == ushort(extra[i]));
+    }
+#endif
     return as_type<half4>(bits);
 }
 

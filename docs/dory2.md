@@ -1006,6 +1006,117 @@ the separate dense control remained faster than either P8 version on
 this input. P8 remains opt-in. Repeat the measurements after changes
 to the hardware, compiler, model, prompt or KV policy.
 
+#### Gaussian P8 reconstruction inside attention
+
+The [Metal decoder](../src/ml/metal/kernels/dory2/attention_p8.metal)
+now selects the high byte of each compact correction first and combines
+it with the original low byte once per lane. A shifted high byte always
+ends in zero, so `0xffff` can mark an unmatched channel before the merge.
+Refined wide heads load all eight original halves in one aligned 16-byte
+read. Only the second set of four selects depends on the extra indices.
+The [dispatch code](../src/ml/models/dory2/metal/p8_attention.cr) keeps
+the empty-list shortcut for unrefined wide heads. The refinement flag
+only selects a schedule. Both kernels accept the same wide representation.
+The FP32 Gaussian table, separate multiply and add, FP16 rounding,
+outlier selection, hot suffix and reduction order are unchanged.
+
+These M2 Max measurements compare the lookahead decoder at `326fed29`
+with the new reconstruction. Each row measures one TG1 attention visit
+including append, split, fold and merge, with 1,024 prior FP16 rows.
+All winners were 100% busy. All three samples in each series cleared
+1370 MHz after three fresh idle readings at or below 12%. Times are
+the fastest eligible GPU milliseconds per call.
+
+| Positions | Refined layout | Earlier ms (rep, MHz) | New ms (rep, MHz) | Time saved |
+|---:|:---|---:|---:|---:|
+| 65,536 | Compact | 1.259623 (3, 1398.0) | 1.226859 (2, 1398.0) | 2.60% |
+| 65,536 | Forced wide | 1.400266 (3, 1397.8) | 1.320849 (2, 1398.0) | 5.67% |
+| 262,144 | Compact | 4.705352 (2, 1398.0) | 4.589963 (1, 1397.3) | 2.45% |
+| 262,144 | Forced wide | 4.477849 (2, 1393.1) | 4.362309 (2, 1397.4) | 2.58% |
+
+The 64K screen used the synthetic attention inputs above and tested
+each layout separately. Use `--p8-hot 1024 --p8-refine` and add
+`--p8-wide` to force wide heads. Dense FP16 KV took 0.945802 ms
+(rep 1, 1398.0 MHz) in a separate control. The 256K check used both
+changes together and tiled the 2,944 captured rows of slot 1 as above.
+Dense FP16 KV took 3.519721 ms (rep 3, 1397.0 MHz) on that input.
+Even the faster wide layout took 23.94% longer than dense there.
+The P8 checksums were identical across layouts and versions at each
+length (`40a438c01bb5dfc9` and `3489405dcbb199ae`). Skipping corrections
+changed the checksum and still failed to catch the 64K dense control.
+
+The final release build of the native profiler repeated the 64K check.
+Compact took 1.225327 ms (rep 3) with a paired FP16 control of
+0.936542 ms (rep 1). Forced wide took 1.312681 ms (rep 1) with a
+paired control of 0.937195 ms (rep 1). All four series had three
+eligible samples at 1398.0 MHz and 100% busy with unchanged checksums.
+
+The forced-wide synthetic control with refinement off exposed a cost
+when every list was empty. Always loading the payload took 1.322783 ms
+(rep 1, 1392.0 MHz) against 1.273095 ms (rep 1, 1390.2 MHz), with two
+eligible samples per side. With the shortcut restored, the final build
+took 1.275099 ms (rep 2) against 1.266068 ms (rep 3) for `326fed29`.
+All three samples per side were eligible at 1398.0 MHz and 100% busy.
+That leaves a 0.71% time increase on this control. Automatic packing
+would use compact heads for this input.
+
+The [direct unpack test](../spec/dory2_p8_attention_spec.cr) constructs
+bytes without either packer. It checks every exception count, signed
+zero, subnormals, finite extremes, four corrections in one lane and
+nonzero padding payloads through all three kernel variants. Reusing
+the first four wide halves for the final four slots or testing for
+zero instead of `0xffff` in the final compact select caused the test
+to fail.
+
+For the full model, a diagnostic harness retained both caches after
+one prefill of the 32,768-token C++ prompt above. It warmed each path
+for eight steps under separate pipeline names and restored the same
+checkpoint before every 128-step free-running decode. Each timed run
+followed a 14 s pause and three fresh utilization readings at or below
+12%. The nine windows used D B P B P D P D B order, where D is dense
+FP16 KV, B is `326fed29` and P is the new refined P8. The two P8 paths
+shared the packed bytes. The slot map, logical KV bytes, seed and all
+128 outputs matched the 32K entry above. Retaining both caches precludes
+a process-level memory comparison.
+
+Long idle waits exhausted the first clock recording. A second recording
+used the same monotonic clock, sampling interval and validation. Each
+eligible window was covered by one recording alone. In this series the
+best FP16 KV run reached 53.729 tokens/s (rep 3, 1389.2 MHz, 99.22%
+busy, 2/3 eligible). The old and new P8 kernels reached 47.263 (rep 3,
+1396.7 MHz, 100% busy) and 48.576 (rep 3, 1391.1 MHz, 99.65% busy).
+Only one run per P8 version qualified. The 2.78% gain is relative to
+this matched baseline. The previous section's separate 32K lookahead
+result was already 48.563 tokens/s.
+
+A repeat with the final shader used P D B D B P B P D order. It used
+one continuous clock recording and the same 1370 MHz floor. All nine
+windows reproduced the seed and all 128 outputs, with SHA-256 prefix
+`77ac90953cfdc4dc` for the seed and continuation.
+
+| 32K free decode | Best tokens/s | Rep | GPU MHz | Busy | Eligible |
+|:---|---:|---:|---:|---:|---:|
+| Dense FP16 KV | 54.812 | 2 | 1396.0 | 100% | 3/3 |
+| Refined P8 at `326fed29` | 48.962 | 1 | 1395.6 | 100% | 3/3 |
+| New refined P8 | 49.073 | 3 | 1398.0 | 100% | 2/3 |
+
+The two P8 winners differed by 0.23% in throughput and 0.17% in GPU
+frequency. The isolated attention savings did not establish a repeatable
+full-model speedup. New P8 delivered 10.47% fewer tokens/s than dense
+while using 32.17% fewer active KV bytes on this prompt. Keep FP16 KV
+as the default. Rerun the paired profiles after a compiler, hardware,
+model, prompt or cache-policy change.
+
+The final native build reproduced the `326fed29` results for C++ 16K
+greedy replay and Python held-out scoring using `p8-metal-refined 2`.
+All 33,554,432 logits matched separately materialized P8 bit for bit.
+Against dense FP16 KV, relative L2 was 0.001410 and 0.002023 respectively,
+with 256/256 matching top-1 choices. Python also matched the BF16
+teacher's 128 top-1 choices. Its mean NLL was 0.08676305 with P8,
+0.08675290 with dense KV and 0.08196752 with BF16 weights. The change
+preserves P8 reconstruction on these checks. Compression still changes
+logits relative to dense KV.
+
 ## Prefill acceptance criteria
 
 Compare repeated warm end-to-end prefill latency on the same BF16 file, IDs,

@@ -7,12 +7,10 @@ require "../scripts/dory2_reference/qbit_reconstruction"
 
   # Expose the exact library source used by attention_p8 for the unpack probe.
   struct ML::Dory2::Metal::Ops
-    def self.p8_source_for_spec
-      P8_SOURCE
-    end
-
-    def self.p8_compact_source_for_spec
-      P8_COMPACT_SOURCE
+    def self.p8_unpack_for_spec(compact : Bool, sparse : Bool)
+      return {"dory2_p8_compact_unpack", P8_COMPACT_SOURCE} if compact
+      return {"dory2_p8_sparse_unpack", P8_SPARSE_SOURCE} if sparse
+      {"dory2_p8_unpack", P8_SOURCE}
     end
   end
 
@@ -118,7 +116,7 @@ require "../scripts/dory2_reference/qbit_reconstruction"
     buffer
   end
 
-  private def p8_unpack_probe(restored : Array(UInt16), packed : Bytes, compact : Bool) : Nil
+  private def p8_unpack_probe(restored : Array(UInt16), packed : Bytes, compact : Bool, *, sparse : Bool = false) : Nil
     buffers = [] of ML::MetalBuffer
     begin
       input = p8_guarded(packed.size)
@@ -131,8 +129,7 @@ require "../scripts/dory2_reference/qbit_reconstruction"
       cmd = ML::Metal::CommandBuffer.new
       enc = ML::Metal::ComputeEncoder.new(cmd)
       begin
-        name = compact ? "dory2_p8_compact_unpack" : "dory2_p8_unpack"
-        source_code = compact ? ML::Dory2::Metal::Ops.p8_compact_source_for_spec : ML::Dory2::Metal::Ops.p8_source_for_spec
+        name, source_code = ML::Dory2::Metal::Ops.p8_unpack_for_spec(compact, sparse)
         pipe = ML::Metal::PipelineCache.get_or_compile(name, source_code)
         pipe.thread_execution_width.should eq(32)
         enc.set_pipeline(pipe)
@@ -157,7 +154,7 @@ require "../scripts/dory2_reference/qbit_reconstruction"
   # suffix. The dense control uses the independently reconstructed FP16 rows.
   private def p8_attention_probe(weights : ML::Dory2::Metal::Weights, source : Array(UInt16),
                                  restored : Array(UInt16), packed : Bytes, count : Int32, cold : Int32, compact : Bool,
-                                 targeted : Bool = false) : Nil
+                                 *, targeted : Bool = false, refined : Bool = false) : Nil
     buffers = [] of ML::MetalBuffer
     begin
       row_bytes = compact ? P8Codec::COMPACT_ROW_BYTES : P8Codec::ROW_BYTES
@@ -247,7 +244,7 @@ require "../scripts/dory2_reference/qbit_reconstruction"
       hot_view = P8View.new(hot, P8_PAD.to_i64, hot_bytes.to_i64)
       dense_view = P8View.new(dense, P8_PAD.to_i64, (count * 4096).to_i64)
       prefix = ML::Dory2::Metal::P8Prefix.new(
-        P8View.new(packed_buf, P8_PAD.to_i64, packed_bytes.to_i64), P8View.new(levels), compact: compact)
+        P8View.new(packed_buf, P8_PAD.to_i64, packed_bytes.to_i64), P8View.new(levels), compact: compact, refined: refined)
       expect_raises(ArgumentError, "Invalid Dory2 P8 prefix") do
         ML::Dory2::Metal::P8Prefix.new(prefix.packed.slice(0, packed_bytes // 4 - 1), prefix.levels, compact: compact)
       end
@@ -303,6 +300,52 @@ require "../scripts/dory2_reference/qbit_reconstruction"
   end
 
   describe "Dory2 native P8 attention" do
+    it "routes exact half bits through every exception slot and ignores padded payloads" do
+      pending!("Set DORY2_GPU_TESTS=1") unless ENV["DORY2_GPU_TESTS"]? == "1"
+      lease = ML::Metal::ProcessLease.acquire
+      begin
+        pending!("Metal device unavailable") unless ML::Metal::Device.init!
+        # Bypass both packers. Each group of four corrections belongs to one
+        # lane. Include signed zero, subnormals and both finite extremes.
+        payload = {0x8000_u16, 0x0001_u16, 0x7bff_u16, 0xbf5a_u16,
+                   0x0000_u16, 0x83ff_u16, 0xfbff_u16, 0x3c81_u16}
+        levels = P8Codec.levels.map { |level| P8Ref.round_f16(level) }
+        {false, true}.each do |compact|
+          stride = compact ? P8Codec::COMPACT_HEAD_BYTES : P8Codec::HEAD_BYTES
+          capacity = compact ? 4 : 8
+          packed = Bytes.new((capacity + 1) * stride, 0xa5_u8)
+          expected = Array(UInt16).new((capacity + 1) * 128)
+          (0..capacity).each do |count|
+            offset = count * stride
+            128.times do |i|
+              code = ((i * 37 + count * 13) & 255).to_u8
+              packed[offset + i] = code
+              expected << levels[code]
+            end
+            IO::ByteFormat::LittleEndian.encode(0.0_f32, packed[offset + 128, 4])
+            IO::ByteFormat::LittleEndian.encode(1.0_f32, packed[offset + 132, 4])
+            packed[offset + 136, capacity].fill(255_u8)
+            count.times do |slot|
+              channel = slot < 4 ? slot : 120 + slot
+              bits = payload[slot]
+              packed[offset + 136 + slot] = channel.to_u8
+              expected[count * 128 + channel] = bits
+              if compact
+                packed[offset + channel] = (bits & 255).to_u8
+                packed[offset + 140 + slot] = (bits >> 8).to_u8
+              else
+                IO::ByteFormat::LittleEndian.encode(bits, packed[offset + 144 + 2 * slot, 2])
+              end
+            end
+          end
+          p8_unpack_probe(expected, packed, compact)
+          p8_unpack_probe(expected, packed, compact, sparse: true) unless compact
+        end
+      ensure
+        lease.close
+      end
+    end
+
     it "unpacks exact halves and matches dense attention across cold and hot boundaries" do
       path = ENV["DORY2_Q4_GGUF"]?
       pending!("Set DORY2_GPU_TESTS=1 and DORY2_Q4_GGUF") unless ENV["DORY2_GPU_TESTS"]? == "1" && path
@@ -381,7 +424,7 @@ require "../scripts/dory2_reference/qbit_reconstruction"
           end
           extra.should be > 0
           p8_unpack_probe(restored, packed, compact)
-          p8_attention_probe(weights, source, restored, packed, 4111, 4098, compact)
+          p8_attention_probe(weights, source, restored, packed, 4111, 4098, compact, refined: true)
         end
 
         # Exercise the long decode path with a cold/hot transition just
@@ -418,7 +461,7 @@ require "../scripts/dory2_reference/qbit_reconstruction"
           end
           p8_unpack_probe(restored, packed, compact)
           { {16384, 16127}, {16387, 16385}, {16641, 16385} }.each do |(count, cold)|
-            p8_attention_probe(weights, source, restored, packed, count, cold, compact, targeted: true)
+            p8_attention_probe(weights, source, restored, packed, count, cold, compact, targeted: true, refined: true)
           end
 
           # The last split covers ceil(count / 16) rows in 256-row tiles.
@@ -435,7 +478,7 @@ require "../scripts/dory2_reference/qbit_reconstruction"
             {4113, 4112}, {4129, 4128}, {4145, 4144},
             {4640, 4637}, {4640, 4638}, {4640, 4639},
           }.each do |(count, cold)|
-            p8_attention_probe(weights, source, restored, packed, count, cold, compact, targeted: true)
+            p8_attention_probe(weights, source, restored, packed, count, cold, compact, targeted: true, refined: true)
           end
         end
       ensure

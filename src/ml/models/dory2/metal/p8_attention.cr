@@ -8,6 +8,8 @@ module ML::Dory2::Metal
     getter packed : View
     getter levels : View
     getter? compact : Bool
+    # Scheduling hint only. Both wide kernels decode the same packed bytes.
+    getter? refined : Bool
     getter repaired_heads = 0
 
     private def stride : Int32
@@ -18,7 +20,7 @@ module ML::Dory2::Metal
       (packed.size // stride).to_i32
     end
 
-    def initialize(@packed, @levels, *, @compact = false)
+    def initialize(@packed, @levels, *, @compact = false, @refined = false)
       unless @packed.offset % 16 == 0 && @packed.size % stride == 0 &&
              @packed.size < Config::CONTEXT_4B.to_i64 * stride &&
              @levels.offset % 4 == 0 && @levels.size == 256 * 4
@@ -67,6 +69,8 @@ module ML::Dory2::Metal
         pack_cpu!(cache, refine)
         @repaired_heads = 0
       end
+      @refined = refine
+      @repaired_heads
     end
 
     private def pack_cpu!(cache : View, refine : Bool) : Nil
@@ -94,6 +98,7 @@ module ML::Dory2::Metal
     private P8_KERNEL         = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_p8.metal") }}
     private P8_SOURCE         = SOURCE + "\n" + P8_KERNEL
     private P8_COMPACT_SOURCE = SOURCE + "\n#define DORY2_P8_COMPACT 1\n" + P8_KERNEL
+    private P8_SPARSE_SOURCE  = SOURCE + "\n#define DORY2_P8_SPARSE 1\n" + P8_KERNEL
 
     # Only one row is legal. The prefix is read directly by the three
     # queries sharing each KV head. Never materialize dense cold KV.
@@ -120,8 +125,10 @@ module ML::Dory2::Metal
       @encoder.dispatch_1d(1024)
       if prefix.compact?
         set_attention_pipeline("dory2_attention_p8_compact_split", P8_COMPACT_SOURCE)
-      else
+      elsif prefix.refined?
         set_attention_pipeline("dory2_attention_p8_split", P8_SOURCE)
+      else
+        set_attention_pipeline("dory2_attention_p8_sparse_split", P8_SPARSE_SOURCE)
       end
       q[0].bind(@encoder, 0)
       hot.bind(@encoder, 1)
