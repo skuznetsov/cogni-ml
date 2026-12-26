@@ -5515,6 +5515,14 @@ the Q6_K quality check. A follow-up
 kept sensitive blocks in Q6_K. None of the 17 matrices passed selection.
 The default checkpoint is unchanged.
 
+The [group-adaptive FFN up trial](dory2_activation_quant.md#group-adaptive-q4_k-and-gaussian-qbit-p4)
+keeps the Q4_K byte budget and switches selected groups of 32 weights
+to Gaussian QBit P4. On eight prompts the selected 21 matrices raised
+BF16 top-1 agreement from 461 to 464 of 512 positions, with regressions
+on three prompts. The separate Metal kernel reached 69.625 tokens/s
+at 1395.98 MHz against 75.087 at 1383.24 MHz for native Q4_K_M on code.
+Only one run per mode qualified. This remains an opt-in diagnostic.
+
 ### Testing two more sparse FFN down layers on M2 Max
 
 A separate local candidate enabled the existing sparse Q4_K down path

@@ -1,0 +1,219 @@
+# Standalone FFN-up diagnostic. The runtime never imports these hooks.
+require "../../src/ml/models/dory2/metal/queued"
+require "../../src/ml/metal/process_lease"
+require "./activation_quant"
+require "digest/sha256"
+require "json"
+require "set"
+
+module Dory2Reference::G32
+  MATRIX_BYTES = 12288 * 12 * 144
+
+  # A tagged block carries eight independently indexed groups. Untagged
+  # blocks retain the original Q4_K representation.
+  module Header
+    def self.scale_min(raw : Bytes, start : Int32, g : Int32)
+      if g < 4
+        {raw[start + 4 + g] & 63, raw[start + 8 + g] & 63}
+      else
+        {(raw[start + 8 + g] & 15) | ((raw[start + g] >> 6) << 4),
+         (raw[start + 8 + g] >> 4) | ((raw[start + 4 + g] >> 6) << 4)}
+      end
+    end
+
+    def self.validate!(raw : Bytes) : Nil
+      raise "Incomplete G32 block" unless raw.size % 144 == 0
+      (raw.size // 144).times do |i|
+        start = i * 144
+        d = raw[start].to_u16 | (raw[start + 1].to_u16 << 8)
+        dm = raw[start + 2].to_u16 | (raw[start + 3].to_u16 << 8)
+        raise "Nonfinite G32 header" if (d & 0x7c00) == 0x7c00 || (dm & 0x7c00) == 0x7c00
+        next if (d & 0x8000) == 0
+        raise "Zero tagged G32 scale" if (d & 0x7fff) == 0
+        gaussian = false
+        8.times do |g|
+          sc, mn = scale_min(raw, start, g)
+          if sc < 8
+            raise "Zero G32 dictionary index" if sc == 0 && mn == 0
+            gaussian = true
+          end
+        end
+        raise "Tagged G32 block without Gaussian group" unless gaussian
+      end
+    end
+  end
+
+  class Manifest
+    getter base : String
+    getter model : String
+    getter visits = [] of Tuple(Int32, Int32)
+    getter digests = {} of Int32 => String
+    getter selected = Set(Int32).new
+
+    def self.hash!(value : JSON::Any) : String
+      text = value.as_s
+      raise "Invalid G32 SHA-256" unless /\A[0-9a-f]{64}\z/.matches?(text)
+      text
+    end
+
+    def initialize(path : String)
+      data = JSON.parse(File.read(File.join(path, "selection.json")))
+      layout = data["layout"]
+      @base = self.class.hash!(layout["base"])
+      @model = self.class.hash!(layout["model"])
+      layout["visits"].as_a.each do |visit|
+        pair = visit.as_a
+        raise "Invalid G32 visit" unless pair.size == 2
+        @visits << {pair[0].as_i.to_i32, pair[1].as_i.to_i32}
+      end
+      flags = Set(Int32).new
+      data["layers"].as_a.each do |layer|
+        id = layer["physical"].as_i.to_i32
+        raise "Duplicate G32 layer #{id}" if @digests.has_key?(id)
+        @digests[id] = self.class.hash!(layer["digest"])
+        flags << id if layer["selected"].as_bool
+      end
+      data["selected"].as_a.each do |value|
+        id = value.as_i.to_i32
+        raise "Duplicate G32 selection #{id}" unless @selected.add?(id)
+      end
+      raise "Inconsistent G32 selection" unless @selected == flags && @selected.all? { |id| @digests.has_key?(id) }
+      raise "Incomplete G32 manifest" unless @digests.size == 23
+    end
+  end
+end
+
+module ML::Dory2::Metal
+  class Weights
+    @g32_views = {} of String => View
+    @g32_counts = {} of String => Int64
+    @g32_installed = false
+    @g32_attempted = false
+
+    def install_trial(dir : String, mode : String) : Nil
+      raise "Invalid G32 mode" unless mode.in?("linear", "mixed", "linear_all", "mixed_all")
+      raise "G32 requires an unused Q4 owner" unless @inspector.quantized? && @sessions == 0 &&
+                                                     !@base.null? && !@g32_attempted
+      @g32_attempted = true
+      manifest = Dory2Reference::G32::Manifest.new(dir)
+      layers = @inspector.config.layout(2, CacheMode::PerLoop).layers.select(&.kind.mlp?)
+      visits = layers.map { |layer| {layer.physical, layer.logical} }
+      ids = layers.map(&.physical).uniq.sort
+      raise "G32 layout mismatch" unless visits == manifest.visits && ids == manifest.digests.keys.sort && ids.size == 23
+      hash = Digest::SHA256.new
+      size = @inspector.gguf.file_info.size
+      offset = 0_i64
+      while offset < size
+        length = Math.min(size - offset, 1_i64 << 26).to_i32
+        hash.update(Bytes.new(@base + offset, length))
+        offset += length
+      end
+      raise "G32 GGUF mismatch" unless hash.final.hexstring == manifest.base
+      all = mode.ends_with?("_all")
+      mixed = mode.starts_with?("mixed")
+      size = Dory2Reference::G32::MATRIX_BYTES
+      scratch = Bytes.new(size)
+      views = {} of String => View
+      counts = {} of String => Int64
+      ids.each do |id|
+        name = "blk.#{id}.ffn_up.weight"
+        tensor = @inspector.tensor(name)
+        view = self[name]
+        raise "Invalid G32 target #{name}" unless tensor.type.q4_k? && tensor.dims == [3072_i64, 12288_i64] &&
+                                                  view.size == size && view.offset % 16 == 0
+        use = all || manifest.selected.includes?(id)
+        payload = scratch
+        replacement = nil.as(View?)
+        if use && mixed
+          buffer = ML::MetalBuffer.new(size.to_i64)
+          @windows << buffer
+          payload = Bytes.new(buffer.contents.as(UInt8*), size)
+          replacement = View.new(buffer)
+        end
+        File.open(File.join(dir, "#{id}.g32"), "rb") do |file|
+          raise "Invalid G32 payload size #{id}" unless file.size == size
+          file.read_fully(payload)
+        end
+        raise "G32 payload digest mismatch #{id}" unless Digest::SHA256.hexdigest(payload) == manifest.digests[id]
+        Dory2Reference::G32::Header.validate!(payload)
+        # Native blocks and the native groups inside tagged blocks must
+        # come from this exact GGUF tensor. Both half scales remain native.
+        original = Bytes.new(@base + @inspector.gguf.data_offset + tensor.offset.to_i64, size)
+        (size // 144).times do |block|
+          pos = block * 144
+          if (payload[pos + 1] & 0x80) == 0
+            raise "G32 native block mismatch #{id}:#{block}" unless payload[pos, 144] == original[pos, 144]
+          else
+            unless payload[pos] == original[pos] && (payload[pos + 1] & 0x7f) == original[pos + 1] &&
+                   payload[pos + 2, 2] == original[pos + 2, 2]
+              raise "G32 block scale mismatch #{id}:#{block}"
+            end
+            raise "Zero tagged source scale #{id}:#{block}" if (original[pos] == 0 && (original[pos + 1] & 0x7f) == 0)
+            8.times do |group|
+              native_sc, _ = Dory2Reference::G32::Header.scale_min(original, pos, group)
+              raise "Ambiguous tagged source scale #{id}:#{block}:#{group}" if native_sc < 8
+              sc, _ = Dory2Reference::G32::Header.scale_min(payload, pos, group)
+              next if sc < 8
+              unless Dory2Reference::G32::Header.scale_min(payload, pos, group) ==
+                       Dory2Reference::G32::Header.scale_min(original, pos, group)
+                raise "G32 native group scale mismatch #{id}:#{block}:#{group}"
+              end
+              mask = group.even? ? 0x0f : 0xf0
+              32.times do |lane|
+                j = pos + 16 + (group // 2) * 32 + lane
+                raise "G32 native group code mismatch #{id}:#{block}:#{group}" unless (payload[j] & mask) == (original[j] & mask)
+              end
+            end
+          end
+        end
+        if use
+          views[name] = replacement || view
+          counts[name] = 0_i64
+        end
+      end
+      @g32_views = views
+      @g32_counts = counts
+      @g32_installed = true
+    end
+
+    def check_visits!(n : Int32) : Nil
+      return unless @g32_installed
+      visits = @inspector.config.layout(2, CacheMode::PerLoop).layers.select(&.kind.mlp?)
+      @g32_counts.each do |name, count|
+        expected = visits.count { |layer| "blk.#{layer.physical}.ffn_up.weight" == name } * n
+        raise "G32 visit count #{name}: #{count} vs #{expected}" unless count == expected
+        @g32_counts[name] = 0_i64
+      end
+    end
+
+    def g32?(name : String) : View?
+      return unless @g32_installed
+      @g32_views[name]?
+    end
+
+    def count_g32(name : String, rows : Int32) : Nil
+      @g32_counts[name] += rows
+    end
+  end
+
+  struct Ops
+    private G32_SOURCE = {{ read_file("#{__DIR__}/g32_trial.metal") }}
+
+    def ffn_up(name : String, input : Rows, output : Rows) : Nil
+      weight = @weights.g32?(name)
+      return previous_def unless weight
+      unless input.count == output.count && input.width == 3072 && input.stride == 3072 &&
+             output.width == 12288 && output.stride == 12288 &&
+             input.storage.buffer != output.storage.buffer &&
+             weight.buffer != input.storage.buffer && weight.buffer != output.storage.buffer
+        raise "Invalid G32 FFN rows"
+      end
+      @weights.count_g32(name, input.count)
+      set_simd_pipeline("dory2_g32_up", G32_SOURCE, 64)
+      weight.bind(@encoder, 0)
+      input.storage.bind(@encoder, 1)
+      output.storage.bind(@encoder, 2, ML::Metal::BufferAccess::Write)
+      @encoder.dispatch_threadgroups({input.count, 6144, 1}, {64, 1, 1})
+    end
+  end
+end

@@ -15,7 +15,7 @@ import numpy as np
 
 import lut8_down
 from lut8_pack import load_splits, read_matrix
-from lut8_pair import down_layout
+from lut8_pair import projection_layout
 from lut8_select import gate_scores
 
 
@@ -131,18 +131,19 @@ def run(args):
     run_trials(args, fit, half_damped=args.half_damped)
 
 
-def run_trials(args, fit, **metadata):
-    """Stream the 17 Q6_K matrices while bounding in-flight work and split overlap."""
+def run_trials(args, fit, *, projection="down", **metadata):
+    """Stream physical FFNs while bounding in-flight work and checking split overlap."""
     args.output.mkdir(mode=0o700)
-    command = [args.reader, args.bf16, args.base, "--down-layout"]
+    command = [args.reader, args.bf16, args.base, f"--{projection}-layout"]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         try:
             layout = json.loads(proc.stdout.readline())
-            descriptors = down_layout(layout, args.base.stat().st_size)
-            ids = [p for p, d in descriptors.items() if d["kind"] == "Q6_K"]
+            descriptors = projection_layout(layout, args.base.stat().st_size, projection)
+            ids = [p for p, d in descriptors.items() if projection == "up" or d["kind"] == "Q6_K"]
+            n_layers, n_visits = (23, 33) if projection == "up" else (17, 26)
             visits = layout["visits"]
-            if (len(ids) != 17 or len(visits) != 33 or len(set(v for _, v in visits)) != 33
-                    or sum(p in ids for p, _ in visits) != 26):
+            if (len(ids) != n_layers or len(visits) != 33 or len(set(v for _, v in visits)) != 33
+                    or sum(p in ids for p, _ in visits) != n_visits):
                 raise ValueError("expected the two-pass Dory2 4B Q4_K_M layout")
             paths = {k: getattr(args, k) for k in ("train", "select", "audit", "test")}
             # Validate all four partitions for overlap in a single pass.
@@ -183,9 +184,11 @@ def run_trials(args, fit, **metadata):
     print(f'selected={report["selected"]}', flush=True)
 
 
-def trial_parser(description):
+def trial_parser(description, *, library=True):
     parser = argparse.ArgumentParser(description=description)
-    for key in ("reader", "library", "bf16", "base", "output"):
+    if library:
+        parser.add_argument("--library", required=True, type=Path)
+    for key in ("reader", "bf16", "base", "output"):
         parser.add_argument("--"+key, required=True, type=Path)
     for key in ("train", "select", "audit", "test"):
         parser.add_argument("--"+key, nargs="+", required=True, type=Path)

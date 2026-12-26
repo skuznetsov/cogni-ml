@@ -67,6 +67,18 @@ class ScoreTest(unittest.TestCase):
                 self.assertAlmostEqual(result[case][name],
                                        np.linalg.norm(y - ref) / np.linalg.norm(ref), places=12)
 
+    def test_packed_and_decoded_candidates_are_exclusive_and_equivalent(self):
+        packed, up = fixture()
+        down = np.ones((2, 8), dtype="f4")
+        inputs = {("one", 3): np.ones((1, 32), dtype="f4")}
+        weights = dict(up_bf=up, up_q4=up*.8, down_bf=down, down_q4=down*.9)
+        self.assertEqual(score_cases(inputs, **weights, up_lut=packed),
+                         score_cases(inputs, **weights, up_decoded=up))
+        for invalid in ({}, dict(up_lut=packed, up_decoded=up),
+                        dict(up_decoded=up[:2]), dict(up_decoded=np.full_like(up, np.inf))):
+            with self.assertRaises(ValueError):
+                score_cases(inputs, **weights, **invalid)
+
     def test_invalid_values_and_zero_reference_rejected(self):
         packed, _ = fixture()
         args = dict(up_bf=np.zeros((8, 32)), down_bf=np.zeros((5, 8)),

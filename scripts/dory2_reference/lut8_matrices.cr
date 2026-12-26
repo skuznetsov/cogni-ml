@@ -14,7 +14,8 @@ private def fingerprint(reader : Inspector) : String
 end
 
 down_layout = ARGV.size == 3 && ARGV[2] == "--down-layout"
-abort "Usage: lut8_matrices BF16.gguf Q4_K_M.gguf [--down-layout]" unless ARGV.size == 2 || down_layout
+up_layout = ARGV.size == 3 && ARGV[2] == "--up-layout"
+abort "Usage: lut8_matrices BF16.gguf Q4_K_M.gguf [--down-layout|--up-layout]" unless ARGV.size == 2 || down_layout || up_layout
 teacher = Inspector.new(ARGV[0])
 begin
   base = Inspector.new(ARGV[1])
@@ -26,7 +27,16 @@ begin
     visits = layers.map { |l| {l.physical, l.logical} }
     model_hash = fingerprint(teacher)
     base_hash = fingerprint(base)
-    if down_layout
+    if up_layout
+      up = layers.map(&.physical).uniq.sort.map do |physical|
+        tensor = base.tensor("blk.#{physical}.ffn_up.weight")
+        unless tensor.dims == [3072_i64, 12288_i64] && tensor.type.q4_k?
+          raise "Unsupported FFN up tensor #{physical}"
+        end
+        {physical: physical, kind: "Q4_K", offset: base.gguf.data_offset + tensor.offset.to_i64, bytes: tensor.data_bytes}
+      end
+      puts({model: model_hash, base: base_hash, visits: visits, up: up}.to_json)
+    elsif down_layout
       down = layers.map(&.physical).uniq.sort.map do |physical|
         tensor = base.tensor("blk.#{physical}.ffn_down.weight")
         unless tensor.dims == [12288_i64, 3072_i64] && (tensor.type.q4_k? || tensor.type.q6_k?)

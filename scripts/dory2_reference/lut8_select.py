@@ -77,11 +77,13 @@ def _case_key(key):
             and key[1] >= 0)
 
 
-def score_cases(cases, *, up_bf, down_bf, up_q4, down_q4, up_lut, row_batch=256, down_lut=None):
+def score_cases(cases, *, up_bf, down_bf, up_q4, down_q4, up_lut=None, row_batch=256,
+                down_lut=None, up_decoded=None):
     """Score each (prompt, logical visit) on its own exact captured inputs.
 
     up_q4 and down_q4 are dequantized native weights. The native down
     projection can use a different quantization type, such as Q6_K.
+    Pass exactly one candidate, either up_lut bytes or an up_decoded matrix.
     Returns relative L2 errors against the BF16-weight FFN output.
     Float64 accumulation follows the offline full-FFN reference. No residual
     is added. Invalid input or a zero reference norm raises ValueError.
@@ -97,7 +99,14 @@ def score_cases(cases, *, up_bf, down_bf, up_q4, down_q4, up_lut, row_batch=256,
     hidden, width = ub.shape
     if uq.shape != ub.shape or db.shape != dq.shape or dl.shape != db.shape or db.shape[1] != hidden:
         raise ValueError("inconsistent FFN matrix shapes")
-    layout = _layout(up_lut, ub.shape)
+    if (up_lut is None) == (up_decoded is None):
+        raise ValueError("expected exactly one candidate up matrix")
+    if up_decoded is None:
+        layout = _layout(up_lut, ub.shape)
+    else:
+        up_decoded = _matrix(up_decoded, "up_decoded")
+        if up_decoded.shape != ub.shape:
+            raise ValueError("inconsistent decoded up shape")
     keys, xs, spans, offset = [], [], [], 0
     for key, value in cases.items():
         if not _case_key(key):
@@ -119,7 +128,8 @@ def score_cases(cases, *, up_bf, down_bf, up_q4, down_q4, up_lut, row_batch=256,
                 stop = min(start + row_batch, hidden)
                 weights = (_finite_rows(ub[start:stop], "up_bf"),
                            _finite_rows(uq[start:stop], "up_q4"),
-                           _decode_rows(layout, start, stop).astype("f8"))
+                           _decode_rows(layout, start, stop).astype("f8") if up_decoded is None
+                           else _finite_rows(up_decoded[start:stop], "up_decoded"))
                 for act, w in zip(acts, weights):
                     out = x @ w.T
                     np.maximum(out, 0, out=out)

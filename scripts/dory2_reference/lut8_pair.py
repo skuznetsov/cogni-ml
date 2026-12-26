@@ -12,17 +12,24 @@ STRIDE = {"Q4_K": 144, "Q6_K": 210}
 
 
 def down_layout(layout, size):
+    return projection_layout(layout, size, "down")
+
+
+def projection_layout(layout, size, projection):
+    if projection not in ("up", "down"):
+        raise ValueError("unknown FFN projection")
     expected = sorted({p for p, _ in layout["visits"]})
-    tensors = layout["down"]
+    tensors = layout[projection]
     if [d["physical"] for d in tensors] != expected:
-        raise ValueError("missing, duplicate or unexpected FFN down descriptor")
+        raise ValueError(f"missing, duplicate or unexpected FFN {projection} descriptor")
     end = 0
     for d in sorted(tensors, key=lambda t: t["offset"]):
         offset, n = d["offset"], d["bytes"]
         if (type(offset) is not int or type(n) is not int or offset < end
+                or (projection == "up" and d["kind"] != "Q4_K")
                 or d["kind"] not in STRIDE or n != 3072*48*STRIDE[d["kind"]]
                 or offset + n > size):
-            raise ValueError("invalid native FFN down extent")
+            raise ValueError(f"invalid native FFN {projection} extent")
         end = offset + n
     return {d["physical"]: d for d in tensors}
 

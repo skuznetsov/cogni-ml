@@ -957,6 +957,209 @@ using the joint fitting spec list above. Refit and repeat the full-graph
 checks after changing the model, calibration inputs, ranking or layout.
 Remeasure timings on any change of hardware or kernel.
 
+## Group-adaptive Q4_K and Gaussian QBit P4
+
+This opt-in experiment covers **FFN up** in the two-pass Dory2 4B
+Q4_K_M model. All 23 physical up matrices have 12,288 rows of 3,072
+weights. Ten are visited twice. The original quantized down projections,
+including Q6_K, remain in the computation. The runtime and the source
+GGUF are unchanged.
+
+### Inline groups
+
+The [codec](../scripts/dory2_reference/lut8_g32.py) keeps the original
+144-byte stride for 256 weights (4.5 bits per weight including metadata).
+The first 16 bytes retain the two FP16 scales and eight GGML six-bit
+scale/minimum pairs. The remaining 128 bytes still pair even and odd
+groups in the low and high nibbles. There is no separate group index.
+
+* With the sign of `d` clear, decode every group as native Q4_K, including
+  scale codes 0–7. The fitter rejects a signed source `d` and nonfinite
+  headers. A zero `d` or **any** source scale code below eight disqualifies
+  the entire block from conversion.
+* With the sign set, clear it before using `d`. Groups with `sc >= 8`
+  still use `d * sc * q - dmin * mn`. Every other group uses
+  `d * (64 * sc + mn) * centroid[q]` with a multiplier of 1–511.
+  The positive Float32 centroids match
+  [Qwen QBit P4](../src/ml/models/qwen35/qbit/gaussian_codec.cr).
+  Codes 8–15 are their sign-reflected reverse. This is conditioning by
+  a fitted scale, without a mean or an outlier side stream.
+
+The private `.g32` payload must never be interpreted by a stock GGUF
+decoder. The [trial loader](../scripts/dory2_reference/g32_trial.cr)
+checks the base digest, target layout, payload sizes and digests, tags,
+untouched groups and block scales before publishing any replacement.
+The comparator also verifies the BF16 checkpoint digest. Digest checks
+bind the artifacts used here and do not certify a quality threshold.
+A trial keeps the original GGUF resident alongside replacement buffers.
+The 23 payloads total 488,374,272 bytes, exactly the original weight
+size. There is no intrinsic reduction in weight traffic.
+
+### Fitting on both visits
+
+The [fitter](../scripts/dory2_reference/lut8_g32_trial.py) averages
+squared input activations over three training prompts and all visits of
+each physical matrix. Each channel's weight is 0.5 plus half its energy
+divided by the mean channel energy. A Gaussian group starts at weighted
+RMS and retains the lowest weighted squared error among that candidate
+and four least-squares refits, rounding each multiplier before scoring.
+Only a strict improvement over the original Q4_K group can switch its
+format. The fitter decodes the bytes again, checks every retained group
+and rescores every changed group before evaluating the FFN.
+
+Selection and audit each use two separate prompts. Both splits require
+no increase on any prompt or visit and a strict improvement somewhere
+in the split. A case compares 32 captured BF16 inputs for a prompt at
+one logical visit. The score is relative L2 against the complete BF16
+FFN output before the residual, including squared ReLU and down. Six
+additional prompts measure transfer without changing the selection.
+These prompts have appeared in prior experiments, so this is an
+exploratory comparison on correlated inputs.
+
+Of 27,131,904 groups, 2,996,916 (11.05%) switched across all candidates,
+touching 60.42% of blocks. Layers 1 and 36 failed selection. The other
+21 matrices cover 30 visits and switch 2,747,283 of 24,772,608 groups.
+An independent GGUF reader refitted shared layer 27 in 128-row slices
+and reproduced its bytes. The native scores matched the previous
+whole-block experiment on all 330 cases to within 2.8e-17.
+
+| Six test prompts | Native mean L2 | Hybrid mean L2 | Better / worse / tied |
+| --- | ---: | ---: | ---: |
+| Selected matrices | 7.306708% | 7.099943% | 176 / 4 / 0 |
+| Shared selected matrices, first visit | 6.935973% | 6.732128% | 54 / 0 / 0 |
+| Shared selected matrices, second visit | 6.358872% | 6.161021% | 53 / 1 / 0 |
+| Selected policy, all 33 visits | 7.257410% | 7.069443% | 176 / 4 / 18 |
+| Force all 23 matrices | 7.257410% | 7.062692% | 189 / 9 / 0 |
+
+The four selected regressions are one second visit of layer 15 and three
+cases on layer 47. The largest increase was 0.08319 percentage points.
+The local error criterion cannot guarantee unchanged model predictions.
+
+### Metal checks
+
+The [shader](../scripts/dory2_reference/g32_trial.metal) uses one SIMD
+group per output row and fuses squared ReLU. Eight lanes handle a block
+and four blocks share each iteration. If all four are native, a packed
+Q4_K dot product avoids centroid lookup. Otherwise the shader checks
+the block sign and per-group scale. The loader checks the number of rows
+dispatched to each installed matrix, including both visits where shared.
+
+Six real inputs from layer 3, crossed with native, mixed, all-Gaussian
+and synthetic boundary payloads, yielded 294,912 outputs on M2 Max.
+The worst relative L2 against FP64 CPU products of decoded weights was
+3.87e-7. The boundary fixtures include FP16 subnormals, untagged small
+scale codes, and Gaussian multipliers 1 and 511. Deliberately clearing
+the tags while keeping the mixed bytes increased the maximum relative
+L2 to 2.76, correctly failing the 2e-5 tolerance.
+
+A corruption check flipped one native nibble in a tagged block of the
+last layer (51) and updated its payload digest. The loader rejected the
+changed group and exposed no partial replacement. The standalone queued
+generator reproduced all 161 mixed IDs from the timing driver.
+
+### Full-graph comparison
+
+The [comparator](../scripts/dory2_reference/g32_compare.cr) feeds each
+mode the same BF16 continuations for 64 positions per prompt. Top-1 is
+the count of predictions agreeing with BF16. KL is the mean divergence
+from the full BF16 distribution to the candidate in nats. The first six
+prompts reproduce a previous control (four local test inputs, math and
+code). The extra story and prose inputs are outside the 13 FFN captures.
+The matrix selection was fixed before this comparison.
+
+| Mode | Top-1 / 384 | KL, six prompts | Top-1 / 512 | KL, eight prompts |
+| --- | ---: | ---: | ---: | ---: |
+| Native Q4_K_M | 353 | 0.0338260 | 461 | 0.0388489 |
+| Native weights, new kernel on 21 | 353 | 0.0338275 | 461 | 0.0388495 |
+| Selected hybrid on 21 | 356 | 0.0317191 | 464 | 0.0372949 |
+| Native weights, new kernel on 23 | 353 | 0.0338271 | 461 | 0.0388491 |
+| Forced hybrid on 23 | 354 | 0.0320587 | 463 | 0.0375283 |
+
+All six original native control lines matched the archived results.
+Across eight prompts the selected hybrid improved top-1 on three, tied
+on two and regressed on three. Test 4 lost two matches, test 3 and
+story one each. On the two extra prompts it tied at 108/128 while KL
+rose from 0.0539175 to 0.0540223. The mean improvement over all eight
+does not establish lossless quality or transfer to new workloads.
+Keep native inference as the default.
+
+### How often the kernel takes the uniform path
+
+The packed weights determine how often the uniform Q4_K path can run.
+Counting each shared visit, only 30,803 of 1,105,920 four-block SIMD
+iterations per token (2.79%) were entirely native. In 2,677,167 of
+4,423,680 group decisions (60.52%), lanes required both formats. These
+counts describe the packed layout. They do not measure GPU occupancy
+or elapsed time.
+
+### Free generation
+
+The [greedy tool](../scripts/dory2_reference/g32_generate.cr) uses
+the queued two-pass session without drafting. A separate timing driver
+rotated native, selected mixed and a second trial kernel through one
+warmup and three measured runs each. The alternative processed one
+256-weight block per SIMD iteration to give every lane the same format
+decision. It also passed the four device fixtures (worst relative L2
+2.22e-7). Only the first kernel is included in the repository.
+
+On code, all modes reproduced their own 161 IDs and final FP32 logits
+across repetitions. Native also matched the archived control. The two
+hybrid kernels generated identical IDs on this prompt. They shared the
+first 60 IDs with native. Timing covers 160 new steps after prefill.
+
+| Best qualifying code run | Tokens/s | Active MHz | Busy | Clock coverage |
+| --- | ---: | ---: | ---: | ---: |
+| Native Q4_K_M | 75.087 | 1383.24 | 88.9% | 97.0% |
+| Selected hybrid | 69.625 | 1395.98 | 99.6% | 89.9% |
+| Uniform alternative | No qualifying run | — | — | — |
+
+Each timed run required three fresh idle readings at or below 10%
+GPU utilization before launch. Only two of nine measured windows met
+the active-frequency floor of 1370 MHz, at least 70% busy time and
+valid clock coverage of at least 70%. Only the best qualifying run per
+mode is shown. The story series
+did not start because the GPU did not provide three fresh readings at
+or below 10% in five minutes. A single qualifying pair under variable
+host load cannot establish a stable speed ratio. The experiment did
+not demonstrate 90 tokens/s.
+
+### Reproduce the group experiment
+
+Rebuild the matrix reader with the new `--up-layout` option. Use the
+same BF16 captures, model variables and bridge flags as above. The
+output directory must be new. No external GGML encoder is required
+for fitting these groups. Lower `--jobs` to reduce peak host memory.
+
+```sh
+export VECLIB_MAXIMUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+scripts/run_safe.sh "$(command -v crystal)" 300 8500 build --release \
+  scripts/dory2_reference/lut8_matrices.cr -o build/lut8_matrices
+scripts/run_safe.sh "$(command -v python3)" 1200 14500 -B \
+  scripts/dory2_reference/lut8_g32_trial.py --reader "$PWD/build/lut8_matrices" \
+  --bf16 "$DORY2_GGUF" --base "$DORY2_Q4_GGUF" \
+  --train build/captures/train*.ffn --select build/captures/select*.ffn \
+  --audit build/captures/audit*.ffn --test build/held/test*.ffn \
+  --jobs 3 --output build/g32
+for tool in g32_compare g32_generate; do
+  scripts/run_safe.sh "$(command -v crystal)" 300 8500 build --release \
+    "scripts/dory2_reference/$tool.cr" --link-flags "$LINK" -o "build/$tool"
+done
+scripts/run_safe.sh build/g32_compare 540 19600 64 build/g32 \
+  test{4,5,6,3}.ids math.ids newcode.ids story.ids prose.ids
+scripts/run_safe.sh build/g32_generate 180 9300 build/g32 mixed newcode.ids 161
+scripts/run_safe.sh "$(command -v crystal)" 200 7500 spec \
+  scripts/dory2_reference/g32_header_spec.cr --link-flags "$LINK"
+scripts/run_safe.sh "$(command -v python3)" 150 3500 -B \
+  -m unittest discover -s scripts/dory2_reference -p 'lut8*_test.py'
+```
+
+The greedy tool accepts `base`, `linear`, `mixed`, `linear_all` or
+`mixed_all`. The final argument includes the first prediction from
+prefill. Both standalone tools use 512 context positions and two loops.
+Refit after any checkpoint, activation, format or selection change.
+Repeat the CPU, device and graph checks after changing the codec,
+shader or driver. Repeat timings on the target hardware.
+
 ## Checks
 
 ```sh
