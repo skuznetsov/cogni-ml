@@ -93,6 +93,67 @@ using Dory2Q4MatVec = void(device const uint8_t*, device const float*, device fl
                            constant uint&, constant uint&, constant uint&, uint3, ushort, ushort);
 template [[host_name("dory2_mv_q4_k_decode")]] kernel Dory2Q4MatVec dory2_mv_q4_k_decode_impl<false>;
 template [[host_name("dory2_mv_q4_k_relu2")]] kernel Dory2Q4MatVec dory2_mv_q4_k_decode_impl<true>;
+// Four bytes, even in odd 210-byte blocks where uint would be misaligned.
+static inline uint dory2_q6_load4(device const uchar* p) {
+    const ushort2 halves = ushort2(*reinterpret_cast<device const packed_ushort2*>(p));
+    return as_type<uint>(halves);
+}
+
+// V has twelve Q6_K blocks per row. Lanes alternate even and odd blocks,
+// keeping the dot products and reduction in simd_mv_q6k_f32_rows order.
+// Each uint mask operates on four independent byte lanes.
+static inline void dory2_v_q6_packed(
+    device const uchar* weights, device const float* x, device float* output,
+    uint group, ushort lane, ushort simd) {
+    constexpr uint blocks = 3072u / 256u;
+    constexpr uint row_bytes = blocks * 210u;
+    const uint first = (group * 2u + uint(simd)) * 3u;
+    const uint ix = uint(lane) & 1u;
+    const uint ip = uint(lane) / 16u;
+    const uint il = (uint(lane) / 2u) & 7u;
+    const uint yoff = 128u * ip + 4u * il;
+    const uint loff = 64u * ip + 4u * il;
+    const uint hoff = 32u * ip + 4u * il;
+    const uint is = 8u * ip + il / 4u;
+    float acc[3] = {0.f, 0.f, 0.f};
+    float yl[16];
+    for (uint i = ix; i < blocks; i += 2u) {
+        device const float* y = x + i * 256u + yoff;
+        FOR_UNROLL for (short l = 0; l < 4; ++l) {
+            yl[4*l + 0] = y[l + 0];
+            yl[4*l + 1] = y[l + 32];
+            yl[4*l + 2] = y[l + 64];
+            yl[4*l + 3] = y[l + 96];
+        }
+        FOR_UNROLL for (short row = 0; row < 3; ++row) {
+            device const uchar* p = weights + (first + uint(row)) * row_bytes + i * 210u;
+            const uint a = dory2_q6_load4(p + loff);
+            const uint b = dory2_q6_load4(p + loff + 32u);
+            const uint h = dory2_q6_load4(p + 128u + hoff);
+            const uchar4 q0 = as_type<uchar4>((a & 0x0f0f0f0fu) | ((h & 0x03030303u) << 4));
+            const uchar4 q1 = as_type<uchar4>((b & 0x0f0f0f0fu) | ((h & 0x0c0c0c0cu) << 2));
+            const uchar4 q2 = as_type<uchar4>(((a >> 4) & 0x0f0f0f0fu) | (h & 0x30303030u));
+            const uchar4 q3 = as_type<uchar4>(((b >> 4) & 0x0f0f0f0fu) | ((h & 0xc0c0c0c0u) >> 2));
+            const char4 sc = char4(*(device const char*)(p + 192u + is),
+                                   *(device const char*)(p + 194u + is),
+                                   *(device const char*)(p + 196u + is),
+                                   *(device const char*)(p + 198u + is));
+            float4 sums = float4(0.f);
+            FOR_UNROLL for (short l = 0; l < 4; ++l) {
+                sums[0] += yl[4*l + 0] * (int(q0[l]) - 32);
+                sums[1] += yl[4*l + 1] * (int(q1[l]) - 32);
+                sums[2] += yl[4*l + 2] * (int(q2[l]) - 32);
+                sums[3] += yl[4*l + 3] * (int(q3[l]) - 32);
+            }
+            const half d = *reinterpret_cast<device const half*>(p + 208u);
+            acc[row] += d * (sums[0] * sc[0] + sums[1] * sc[1] + sums[2] * sc[2] + sums[3] * sc[3]);
+        }
+    }
+    FOR_UNROLL for (short row = 0; row < 3; ++row) {
+        const float value = simd_sum(acc[row]);
+        if (lane == 0u) output[first + uint(row)] = value;
+    }
+}
 
 // Six disjoint projections share one dispatch. The X coordinate selects
 // the verifier token and Y selects the weight group. V can use Q6_K,
@@ -113,7 +174,7 @@ kernel void dory2_gdp_decode(
     // Two SIMD groups each compute three V rows from the same input.
     constexpr uint v_groups = VQ6 ? 9216u / 6u : 0u;
     if (group.y < v_groups) {
-        simd_mv_q6k_f32_rows<false, 3, 2>(wv, input, mixed, 3072u, 9216u, 1u, uint3(group.y, 0, 0), lane, simd);
+        dory2_v_q6_packed(wv, input, mixed, group.y, lane, simd);
         return;
     }
     // The Q4_K suffix still starts at K after a Q6_K prefix.

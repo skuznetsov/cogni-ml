@@ -50,6 +50,18 @@ require "spec"
     x
   end
 
+  # Isolate one byte of every four-code Q6_K word per token. This covers
+  # both parities of the 210-byte blocks and both halves of each block.
+  private def q6_byte_lanes
+    x = Array(Float32).new(QPREFIX + 4 * 3072, 0.0_f32)
+    4.times do |byte|
+      (3072 // 4).times do |word|
+        x[QPREFIX + byte * 3072 + word * 4 + byte] = ((word * 17 % 101) - 50).to_f32 / 51
+      end
+    end
+    x
+  end
+
   # A nonzero offset and guards on both sides catch writes outside the view.
   private def qtile_scratch(buffers, width : Int32, rows : Int32) : ML::Dory2::View
     bytes = width.to_i64 * rows * 5 // 4
@@ -1133,10 +1145,17 @@ require "spec"
             cases << {1152, false, true} << {1216, false, true}
             cases.concat((1..8).map { |n| {n, true, false} })
             cases << {8, true, true}
+            cases << {4, true, true} if index == 0
             cases.each do |n, verify, edges|
               buffers = [] of ML::MetalBuffer
               begin
-                x = edges ? qdecode_edges(n) : Array(Float32).new(QPREFIX + n * 3072) { |i| (i % 103 - 51).to_f32 / 63 }
+                x = if edges && n == 4
+                      q6_byte_lanes
+                    elsif edges
+                      qdecode_edges(n)
+                    else
+                      Array(Float32).new(QPREFIX + n * 3072) { |i| (i % 103 - 51).to_f32 / 63 }
+                    end
                 buffers << ML::MetalBuffer.from_array(x)
                 input = qrows(buffers.first, n, 3072, 3072)
                 # Both 96 and 288 round up to separate 64-row tiles.
@@ -1157,6 +1176,9 @@ require "spec"
                     if mode == 0
                       op.gdp_projections(prefix, input, mixed, z, alpha, beta)
                       dtype = index == 0 ? "q6_k" : "q4_k"
+                      if n == 1 || verify
+                        op.encoder.dory2_spec_pipeline_name.should eq("dory2_gdp_#{dtype}_decode")
+                      end
                       qcheck_tile(op, n, "dory2_gdp_#{dtype}_mm_64x128_tiled")
                     elsif n == 64 || n == 128 || n == panel_probe
                       # Check full tiles and a partial final tile against narrow tiles.

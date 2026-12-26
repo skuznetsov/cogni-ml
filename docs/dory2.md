@@ -5268,6 +5268,103 @@ DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 360 16384 spec \
   spec/dory2_verify_rows_spec.cr --release --link-flags "$LINK"
 ~~~
 
+### Four-byte Q6_K reads in grouped GDP decode on M2 Max
+
+At `0f397025`, FFN up, mixed GDP and all-Q4_K GDP accounted for
+17.32%, 13.38% and 10.19% of GPU ticks in a 24-step split-encoder
+profile at L=2. The [mixed GDP kernel](../src/ml/metal/kernels/dory2/gdp_q4_decode.metal)
+now unpacks four Q6_K codes at a time in the 3072 × 9216 V projection.
+Each 210-byte block is only guaranteed two-byte alignment, so the
+three four-byte reads use `packed_ushort2`. Masks on the resulting
+words keep the four bytes independent. The lane assignment, signed
+scales, FP32 accumulation order and SIMD reduction are unchanged.
+This changes unpacking work without reducing the weight payload.
+There is no repack, additional dispatch or new scratch buffer.
+
+The screen rotated eight real layers and checked the outputs bit for
+bit, including all six projections in GDP. After warmup, the two
+timed rounds ran the alternatives in opposite orders. Each window
+covered 10,176 calls for mixed GDP and 10,752 for the Q4_K tests.
+The table reports the best GPU µs per call with active MHz, using
+the [projection replay](#replaying-single-token-ffn-up-and-grouped-gdp-projections-on-m2-max)
+thresholds of 1370 MHz, 70% clock coverage and 70% GPU busy time.
+Each launch required three fresh readings at or below 10% GPU busy.
+
+| Projection and experiment | Control µs at MHz | Candidate µs at MHz |
+|:---|---:|---:|
+| Mixed GDP, four-byte reads | 93.313 at 1398 | 91.339 at 1398 |
+| Mixed GDP, repeat | 92.079 at 1398 | 90.652 at 1397.75 |
+| Mixed GDP, applied shader with replay roles reversed | 96.085 at 1387.79 | 93.909 at 1395.66 |
+| FFN up, exchange adjacent 16-byte reads by SIMD shuffle | 60.281 at 1393.39 | 60.785 at 1383.92 |
+| FFN up, transpose input and prepare sums before each call | 62.515 at 1378.50 | 63.810 at 1382.06 |
+| All-Q4_K GDP, redistribute projection groups | 71.046 at 1390.94 | 71.320 at 1390.79 |
+
+On a first try with the repository replay, no run reached 1370 MHz.
+The reversed check used the same 12,288 calls per window and three
+timed rounds per version. The driver called the applied shader `base`
+and the previous implementation `candidate`.
+To repeat this check, build the replay as above and run from the repo root.
+
+~~~sh
+old="$(mktemp)"
+git show 0f397025:src/ml/metal/kernels/dory2/gdp_q4_decode.metal > "$old"
+python3 -B scripts/dory2_reference/bench_projections.py build/dory2_projections q6 "$old"
+~~~
+
+In the second mixed GDP series, repacking V into separate panels
+took 92.428 µs at 1397.75 MHz per projection, even with preparation
+excluded. Keep GGUF weights in place. Both FFN up and all-Q4_K GDP
+retain their previous kernels. The first two mixed GDP differences
+would save only 24–34 µs per token at 17 calls if they transferred
+fully to queued generation.
+
+One L=2 queued session with context 512 alternated precompiled pipelines
+on the same Q4_K_M weights. Each version had one warmup and three
+timed runs per prompt, with a five-second pause before each idle check.
+The timer covered 160 greedy steps through the final drain, excluding
+prompt processing. Drafting was off. The initial run under CPU load
+had one qualifying pair on continuation and no qualifying control on
+new code. All twelve measured runs qualified in the code repeat.
+
+| Prompt | Control tokens/s at MHz | Four-byte reads tokens/s at MHz |
+|:---|---:|---:|
+| Code continuation, initial | 65.740 at 1376.75 | 66.583 at 1372.75 |
+| Code continuation, alternating repeat | 84.795 at 1378.81 | 80.560 at 1383.59 |
+| New code, alternating repeat | 85.295 at 1389.41 | 85.437 at 1384.91 |
+| Code continuation, separate builds | 85.593 at 1381.76 | 86.095 at 1383.91 |
+| Prose, separate builds | 83.526 at 1384.55 | 82.446 at 1386.51 |
+| Prose, alternating repeat | 84.613 at 1384.91 | 85.244 at 1389.84 |
+| Story, alternating | 85.178 at 1388.36 | 85.265 at 1385.33 |
+
+In the code repeat with other CPU jobs active, the new shader lost
+all three continuation pairs and won all three new-code pairs.
+GPU busy time on the fastest continuation runs was 99.6% for the
+control and 96.4% for the new shader. To check the loss, two separate
+release builds ran one warmup and three timed windows each. The new
+build ran first for continuation and second for prose. Idle checks
+followed pauses of 7.5 and 8.2 seconds respectively. On continuation,
+both winners were 100% busy and the slowdown did not repeat. On prose
+both winners were also 100% busy, but the new build was 1.29% slower.
+A repeat with alternating pipelines on prose and a further story prompt
+reversed the prose result. The new shader won all six pairs across the
+two texts. All four winners had 100% GPU busy time.
+
+The isolated mixed GDP gain persisted across all three comparisons.
+Keep the four-byte reads for mixed GDP. The full graph showed no
+consistent gain across workloads. Its best eligible result in these
+series still needs about 504 µs less per token to reach 90 tokens/s.
+
+The queued Q4_K_M replay matched `71f8912a` bit for bit on 644 token
+IDs and 84,410,368 finite FP32 logits across both banks on four prompts.
+L=1–4 traces matched on 408 tensors and 24 predictions. BF16 matched
+its own 17 reference rows. In a negative control, clearing one byte of
+the second high-bit mask produced a mismatch at layer zero, output zero.
+The [Metal spec](../spec/dory2_quant_metal_spec.cr) isolates each byte
+on a separate input row and checks the selected decode pipeline.
+The 24-step profile retained 14,088 dispatches and 3,519,234,048
+bytes of Metal buffers. Repeat the comparisons after changing the
+checkpoint, GPU, compiler or scheduling.
+
 ### Sharing FFN up and GDP weight panels across 128 tokens on M2 Max
 
 The previous packed GEMM decoded each 64-channel weight panel again
