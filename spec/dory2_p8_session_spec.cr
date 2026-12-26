@@ -140,7 +140,7 @@ require "spec"
           end
 
           # The calibration probes must leave the original frontier intact.
-          # Replay the selected map from a fresh session with no calibration.
+          # Replay the selected map with CPU packing and no calibration.
           keep = [] of Int32
           reference = [] of Array(UInt32)
           2.times do |pass|
@@ -152,7 +152,7 @@ require "spec"
                 keep = trial.freeze_p8!(0, protect: 2, refine: true)
                 keep.uniq.size.should eq(2)
               else
-                trial.freeze_p8!(0, fp16_slots: keep, refine: true)
+                trial.freeze_p8!(0, fp16_slots: keep, refine: true, gpu: false)
               end
               trial.position.should eq(prompt.size)
               p8_session_logits(trial).should eq(untouched)

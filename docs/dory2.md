@@ -400,6 +400,10 @@ The same replay accepts a final precision argument. P4 retains the
 Inkling codec and its original half conversion. P6 and P8 use the
 [Qwen Gaussian codec](../src/ml/models/qwen35/qbit/gaussian_codec.cr)
 and round the decoded values to the nearest FP16 value, ties to even.
+P6 reconstructs the conditional mean of the Gaussian interval represented
+by the six retained bits. P8 keeps the full Lloyd–Max code and looks up
+its BF16-rounded level. Both encode with the original Float32 decision
+boundaries.
 Each group of 128 channels has its own Float32 mean and standard
 deviation. With these eight bytes included, a vector takes 104 bytes
 at P6 or 136 at P8. In these CPU reconstruction modes the session
@@ -538,7 +542,10 @@ skips calibration. All future appends use FP16 storage and must contain
 one token. Checkpoint replay is supported. Reset and multi-row verification
 are rejected after conversion.
 
-The CPU packs a completed prefix in 256-row chunks. Conversion temporarily
+By default the optional P8 session packs a completed prefix on Metal.
+Pass `gpu: false` to `freeze_p8!` or set `DORY2_P8_CPU_PACK=1` in
+`replay_qbit` to use the original CPU packer in 256-row chunks.
+Ordinary sessions still keep FP16 KV. Conversion temporarily
 owns the original and replacement slots together, so its peak exceeds
 dense prefill. `allocated_kv_bytes` counts live KV buffers including
 unused suffix capacity and one shared lookup table. The separate
@@ -640,7 +647,7 @@ Q4_K_M. All 67,108,864 native logits matched the materialized refined
 reference bit for bit. The compression error relative to dense Q4_K_M
 was 3.3–4.6 times smaller than with the earlier two-slot policy.
 The live KV savings were 25.2% on English and Russian, 24.7% on Python
-and 30.4% on C++. Packing and calibration still took about 4–6 seconds
+and 30.4% on C++. CPU packing and calibration took about 4–6 seconds
 at 4,608 tokens and 21.5 seconds at 16,384 in these accuracy runs.
 Those single wall times describe setup cost and are not clock-filtered
 throughput measurements.
@@ -688,6 +695,85 @@ the correct code and stopped on both. The prompt head supplied the first
 digit before freezing. Subsequent digits and the stop decision used the
 selected cache. P8 protected slots 7 and 8 on both prompts. This small
 retrieval check does not establish general free-running quality parity.
+
+#### Metal packing and exception selection
+
+The [packer](../src/ml/metal/kernels/dory2/pack_p8.metal) uses one
+32-lane SIMD group per K or V head and four groups per threadgroup.
+It reads the original FP16 bits directly, selects mandatory exceptions
+and optionally fills the remaining budget with the largest positive
+errors after FP16 rounding. Equal errors favor lower channel indices.
+The indices and original exception bits are emitted in channel order.
+The compact retry, packed strides, Gaussian levels and attention kernel
+are unchanged.
+
+The [moment calculation](../src/ml/metal/kernels/dory2/p8_moments.metal)
+uses integers in units of 2⁻²⁴ so that half subnormals and small variances
+survive the parallel reduction. Squared midpoint comparisons determine
+the Float32 standard deviation. For a Gaussian threshold `t`, comparing
+the fused residual `abs(x - mean) - t * sigma` to `sigma * half_ulp(t)`
+reproduces the CPU's rounded Float32 division at the decision boundary.
+The outlier cutoff uses the same comparison with the reconstructed level
+3.9375.
+
+An exact variance can still round differently from the sequential CPU
+Float64 sum of squared deviations. A conservative guard sends those
+heads to the [CPU codec](../src/ml/models/dory2/metal/p8_codec.cr).
+The [dispatcher](../src/ml/models/dory2/metal/p8_gpu_pack.cr) reserves
+eight bytes of status and one four-byte index per head for a single
+slot. It reads back only flagged heads in batches of at most 1,024.
+The repair buffer needs at most 416 KiB. The dense cache stays alive
+until packing, repairs and calibration succeed. `repaired_heads` in
+the replay counts successful slot packs before protection, including
+slots later retained in FP16.
+
+On M2 Max, both refinement settings produced the same 61,046,784 bytes
+as CPU packing over the 423,936 captured heads above, with no repairs.
+On the 16,384-token C++ prompt, all 326,369,280 refined bytes matched
+across nine slots before protection. The two wide slots were 0 and 1.
+One of 2,211,840 heads required a CPU repair. The
+[GPU specs](../spec/dory2_p8_gpu_pack_spec.cr) also exercise 81,920
+threshold comparisons, guarded private and shared storage, and 1,040
+constructed heads where exact and sequential sigma rounding disagree.
+
+For the C++ prompt, a warm sweep of all nine dense source slots took
+**56.158 ms** per sweep at **1379.3 MHz** and 96.8% GPU busy. Repetition
+1 was the only eligible one of three at the 1370 MHz floor. Each
+repetition required three fresh utilization readings at or below 12%,
+then at least 500 ms of identical warmup. The winning 1.853 s wall
+interval covered 33 sweeps. Each sweep called `P8Prefix.pack` with
+`refine: true` for 15,360 cold rows per slot and released each result.
+This includes allocation, synchronization, wide retries and repairs.
+It excludes prefill, hot suffix copies, slot calibration and decode.
+An earlier series without the warmup had no eligible repetitions.
+
+At the 256K capacity boundary, a separate probe tiled the first 2,944
+captured rows of slot 1 to 261,119 cold rows, leaving 1,024 hot rows
+and one append position. Every one of the 601,618,176 compact output
+bytes matched the repeated CPU tile, including the partial last tile.
+No head required repair. With the same warmup and clock rules, the
+fastest of three eligible repetitions was 1 at 1391.4 MHz and 73.9%
+busy, averaging 87.938 ms per pack across 21 calls. This checks one
+slot with repeated data. It does not measure a 256K model prefill.
+
+The English greedy and Python held-out replays above used the same
+two protected slots (3 and 8) with Metal packing. Both reproduced the
+materialized refined P8 reference bit for bit, covering 33,554,432
+logits. All 256 top-1 decisions matched dense Q4_K_M. Python NLL still
+increased by 0.000010 relative to dense Q4_K_M. Both free-running depot
+lookups returned the requested digits and stopped. These checks isolate
+the implementation change. They do not make P8 a lossless KV format.
+
+Run the focused checks on Apple Silicon with the bridge built as above.
+Use the same `p8-metal-refined` replay commands for the per-prompt
+checks. The `freeze_ms` field includes packing, suffix copies, calibration
+and any first-use pipeline compilation.
+
+```sh
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 240 16384 \
+  spec spec/dory2_p8_*_spec.cr spec/dory2_qbit_reconstruction_spec.cr \
+  spec/qwen_qbit_gaussian_codec_spec.cr --release --link-flags "$link"
+```
 
 #### Isolated decode cost
 

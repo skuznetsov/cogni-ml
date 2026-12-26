@@ -267,6 +267,16 @@ module ML::GGUF
       {mean64.to_f32, Math.sqrt(squared / count).to_f32}
     end
 
+    # The Metal encoder needs the original midpoints, before the P8
+    # reconstruction table is rounded to BF16.
+    def raw_code_boundaries : Array(Float32)
+      Array(Float32).new(POSITIVE_LEVELS.size - 1) { |i| raw_code_boundary(i) }
+    end
+
+    private def raw_code_boundary(i : Int32) : Float32
+      (POSITIVE_LEVELS[i] + POSITIVE_LEVELS[i + 1]) * 0.5_f32
+    end
+
     # Encode a finite normalized value using the canonical full-precision Gaussian boundaries.
     def quantize_raw_code(value : Float32) : UInt8
       negative = value.sign_bit < 0
@@ -275,8 +285,7 @@ module ML::GGUF
       high = POSITIVE_LEVELS.size - 1
       while low < high
         mid = (low + high) // 2
-        boundary = (POSITIVE_LEVELS[mid] + POSITIVE_LEVELS[mid + 1]) * 0.5_f32
-        if magnitude <= boundary
+        if magnitude <= raw_code_boundary(mid)
           high = mid
         else
           low = mid + 1

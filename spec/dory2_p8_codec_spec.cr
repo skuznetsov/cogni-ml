@@ -8,6 +8,21 @@ describe ML::Dory2::Metal::P8Codec do
   half = ML::GGUF::Inkling2ColdP4Codec
   reference = Dory2Reference::QBitReconstruction
 
+  it "exports the Gaussian encoder's exact Float32 decision thresholds for Metal" do
+    boundaries = gaussian.raw_code_boundaries
+    boundaries.size.should eq(127)
+    boundaries.each_with_index do |x, i|
+      below = (x.unsafe_as(UInt32) - 1_u32).unsafe_as(Float32)
+      above = (x.unsafe_as(UInt32) + 1_u32).unsafe_as(Float32)
+      gaussian.quantize_raw_code(below).should eq(i)
+      gaussian.quantize_raw_code(x).should eq(i)
+      gaussian.quantize_raw_code(above).should eq(i + 1)
+      gaussian.quantize_raw_code(-below).should eq(255 - i)
+      gaussian.quantize_raw_code(-x).should eq(255 - i)
+      gaussian.quantize_raw_code(-above).should eq(254 - i)
+    end
+  end
+
   it "matches Gaussian codes and moments and the P8-tail reconstruction for each head" do
     heads = 5
     source = Array(UInt16).new(heads * 128) do |i|

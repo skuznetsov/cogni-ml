@@ -1,5 +1,5 @@
 require "./ops"
-require "./p8_codec"
+require "./p8_gpu_pack"
 
 module ML::Dory2::Metal
   # Borrowed views. The packed length defines the absolute origin of the
@@ -8,6 +8,7 @@ module ML::Dory2::Metal
     getter packed : View
     getter levels : View
     getter? compact : Bool
+    getter repaired_heads = 0
 
     private def stride : Int32
       @compact ? P8Codec::COMPACT_ROW_BYTES : P8Codec::ROW_BYTES
@@ -28,7 +29,7 @@ module ML::Dory2::Metal
     # The caller owns the returned packed buffer. A single head with more
     # than four exceptions widens only its logical slot. Retrying from the
     # intact FP16 source keeps both layouts fixed-stride on the GPU.
-    def self.pack(cache : View, levels : View, rows : Int32, *, refine : Bool = false) : self
+    def self.pack(cache : View, levels : View, rows : Int32, *, refine : Bool = false, gpu : Bool = true) : self
       raise ArgumentError.new("Invalid Dory2 P8 row count") unless rows.in?(1...Config::CONTEXT_4B)
       compact = true
       loop do
@@ -36,7 +37,7 @@ module ML::Dory2::Metal
         cold = ML::MetalBuffer.new(rows.to_i64 * stride)
         begin
           prefix = new(View.new(cold), levels, compact: compact)
-          prefix.pack_from!(cache, refine: refine)
+          prefix.pack_from!(cache, refine: refine, gpu: gpu)
           return prefix
         rescue ex : P8Codec::NeedsWide
           cold.release
@@ -49,15 +50,27 @@ module ML::Dory2::Metal
       end
     end
 
-    # Packing is a one-time host operation on a completed prompt. Only
-    # this bounded transfer buffer is CPU-visible in addition to the result.
-    def pack_from!(cache : View, *, refine : Bool = false) : Nil
+    # Only pack a completed prompt. GPU writes cover the entire destination,
+    # apart from the ambiguous heads completed by the CPU before returning.
+    def pack_from!(cache : View, *, refine : Bool = false, gpu : Bool = true) : Int32
       row_bytes = Ops::KV_BYTES_PER_TOKEN
       unless cache.size >= rows.to_i64 * row_bytes && cache.offset <= Int32::MAX - rows.to_i64 * row_bytes &&
-             cache.offset % 8 == 0 && packed.buffer.storage_mode.shared? &&
-             !packed.buffer.same?(cache.buffer) && !packed.buffer.same?(levels.buffer)
+             cache.offset % 8 == 0 && packed.offset <= Int32::MAX - packed.size &&
+             (packed.buffer.storage_mode.shared? || (gpu && packed.buffer.storage_mode.private?)) &&
+             cache.buffer.valid? && packed.buffer.valid? && levels.buffer.valid? &&
+             packed.buffer.handle != cache.buffer.handle && packed.buffer.handle != levels.buffer.handle
         raise ArgumentError.new("Invalid Dory2 P8 packing buffers")
       end
+      if gpu
+        @repaired_heads = pack_gpu!(cache, refine)
+      else
+        pack_cpu!(cache, refine)
+        @repaired_heads = 0
+      end
+    end
+
+    private def pack_cpu!(cache : View, refine : Bool) : Nil
+      row_bytes = Ops::KV_BYTES_PER_TOKEN
       staging = ML::MetalBuffer.new(256_i64 * row_bytes)
       begin
         dest = packed.buffer.contents.as(UInt8*) + packed.offset

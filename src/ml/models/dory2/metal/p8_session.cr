@@ -6,13 +6,15 @@ module ML::Dory2::Metal
   # can overwrite the packed prefix, even through a checkpoint or reset.
   class P8Session < CheckpointSession
     @prefixes = {} of Int32 => P8Prefix
+    # Includes the calibration candidates later kept dense.
+    getter p8_repaired_heads = 0
 
     # Choose either an explicit per-slot map or a prompt-local budget of
     # sensitive slots. The returned logical slot IDs keep their dense KV.
     # Refinement spends any of the four common exception records left
     # after outliers on the largest binary16 reconstruction errors.
     def freeze_p8!(hot_rows : Int32, *, fp16_slots : Array(Int32) = [] of Int32,
-                   protect : Int32 = 0, refine : Bool = false) : Array(Int32)
+                   protect : Int32 = 0, refine : Bool = false, gpu : Bool = true) : Array(Int32)
       ensure_live!
       raise IO::Error.new("Dory2 P8 prefix already frozen") unless @prefixes.empty?
       raise IO::Error.new("Finish checkpoint before freezing Dory2 P8") if @saved_position
@@ -28,12 +30,14 @@ module ML::Dory2::Metal
       cold_bytes = rows.to_i64 * P8Codec::ROW_BYTES
       hot_bytes = (@context - rows).to_i64 * Ops::KV_BYTES_PER_TOKEN
       device = ML::Metal::Device.instance
-      needed = (@kv.size - fp16_slots.size) * (cold_bytes + hot_bytes) + 1024 + 256_i64 * Ops::KV_BYTES_PER_TOKEN
+      workspace = gpu ? P8Prefix.gpu_working_bytes(rows) : 256_i64 * Ops::KV_BYTES_PER_TOKEN
+      needed = (@kv.size - fp16_slots.size) * (cold_bytes + hot_bytes) + 1024 + workspace
       if needed > device.recommended_working_set_size - device.current_allocated_size
         raise IO::Error.new("Insufficient Metal working set for Dory2 P8 conversion")
       end
 
-      # Keep all old slots usable until the last blit and CPU pack succeed.
+      # Keep all old slots usable until packing and calibration succeed.
+      repaired_heads = 0
       fresh = [] of ML::MetalBuffer
       prefixes = {} of Int32 => P8Prefix
       suffixes = @kv.dup
@@ -42,8 +46,9 @@ module ML::Dory2::Metal
         fresh << levels
         @kv.each_with_index do |slot, index|
           next if fp16_slots.includes?(index)
-          prefix = P8Prefix.pack(slot, View.new(levels), rows, refine: refine)
+          prefix = P8Prefix.pack(slot, View.new(levels), rows, refine: refine, gpu: gpu)
           fresh << prefix.packed.buffer
+          repaired_heads += prefix.repaired_heads
           hot = ML::MetalBuffer.new(hot_bytes, ML::StorageMode::Private)
           fresh << hot
           if hot_rows > 0
@@ -71,6 +76,7 @@ module ML::Dory2::Metal
       end
       @kv = suffixes
       @prefixes = prefixes
+      @p8_repaired_heads = repaired_heads
       @buffers = owners
       retired.each(&.release)
       fp16_slots

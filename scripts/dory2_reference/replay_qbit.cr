@@ -6,6 +6,7 @@
 # Native P8 can protect N FP16 slots ranked on one prompt-local decode.
 # Set DORY2_QBIT_BF16_GGUF to compare both native trajectories to the
 # original weights on the same forced inputs, after releasing Q4_K_M.
+# DORY2_P8_CPU_PACK=1 selects the original host packer for comparison.
 require "../../src/ml/models/dory2/metal/p8_session"
 require "./qbit_reconstruction"
 require "../../src/ml/metal/process_lease"
@@ -231,9 +232,11 @@ begin
         if native
           dense_bytes = session.kv_bytes
           start = Time.instant
-          fp16_slots = session.freeze_p8!(hot, protect: protect, refine: refine)
+          gpu_pack = ENV["DORY2_P8_CPU_PACK"]? != "1"
+          fp16_slots = session.freeze_p8!(hot, protect: protect, refine: refine, gpu: gpu_pack)
           elapsed = (Time.instant - start).total_milliseconds
           puts "p8_metal=true refine=#{refine} cold_rows=#{cold_rows} freeze_ms=#{elapsed.round(3)} " \
+               "gpu_pack=#{gpu_pack} repaired_heads=#{session.p8_repaired_heads} " \
                "allocated_kv_bytes=#{session.kv_bytes} dense_kv_bytes=#{dense_bytes} compact_slots=#{session.compact_slots.join(",")} fp16_slots=#{fp16_slots.join(',')}"
           session.save_checkpoint
           packed_rows, packed_ids = baseline(session, continuation, steps, nil)
