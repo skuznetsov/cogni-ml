@@ -1343,6 +1343,81 @@ the first triple, both possible tail lengths, a hot handoff and the
 Compact dispatch boundary. Omitting the middle score from the last
 position's running maximum in a test build failed the bitwise check.
 
+### P8 decode with a single reduction dispatch
+
+The [P8 reducer](../src/ml/metal/kernels/dory2/attention_p8_reduce.metal)
+keeps the split over independent 256-key blocks. A head can span 1,024
+such blocks at 256K. They finish in separate threadgroups before the
+reduction starts. In the second dispatch, one group per query head
+folds 16 partitions in parallel. Four lanes compute rescaling factors
+using the running maximum before each block. All lanes apply the factors
+in the original FP32 order. The first SIMD group then merges the 16
+states in threadgroup memory.
+
+Through 4,096 keys, each partition has only one block and goes straight
+to the original merge. Both paths remove a dispatch and avoid writing
+and rereading a 198 KiB plane per P8 attention visit. This counts logical
+buffer accesses. The scratch reservation stays unchanged for the
+separate fold and merge fallback if the optional pipeline is unavailable
+or cannot run 512 threads at SIMD width 32. Dense KV, prefill, the P8
+format and the layer protection policy are unchanged.
+
+On M2 Max the control was `6283ae9e`. A local Metal microbenchmark
+repeated the reduction on the same synthetic FP32 block states, timing
+pre-encoded command buffers on the GPU. A second harness timed the
+whole attention visit on the tiled slot-1 Wide fixture above, including
+the append and split, with 1,024 previous hot rows. The fastest of
+three eligible repetitions per arm is shown below. Each timed window
+required three fresh idle readings at or below 12%, at least 1370 MHz,
+70% busy and 70% clock coverage. Every winner ran at 100% busy and
+1398 MHz except the new 256K whole visit at 1397.8 MHz.
+
+| Keys | Separate µs | Fused µs | Visits per window | Whole visit before ms | Whole visit after ms | Time saved |
+|---:|---:|---:|---:|---:|---:|---:|
+| 16,384 | 6.3834 | 4.0541 | 3,800 | 0.257139 | 0.253418 | 1.45% |
+| 65,536 | 12.7692 | 7.7956 | 1,000 | 0.801640 | 0.798516 | 0.39% |
+| 262,144 | 43.2111 | 29.3595 | 275 | 2.976345 | 2.963495 | 0.43% |
+
+Repeated reduction alone saved 32–39% of its time. Its cache conditions
+differ from those following a split. The whole-visit differences are
+small and the old and new checksums matched at all three sizes.
+
+For free generation, a paired build of `6283ae9e` switched only the P8
+reduction between separate (S) and fused (F) dispatches. Each C++ prompt
+used one Q4_K_M prefill, 1,024 hot rows, two protected FP16 slots and
+refined Wide for the other seven. The harness restored the same checkpoint
+before each 128-token greedy run in S F F S S F order. It excluded the
+restore, the eight-step audit and all idle waits from wall time. After
+the audit it rested 24 s at 16K and 130 s at 64K, plus 8 s and 12 s
+respectively before each run. All 12 runs passed the host quiet check
+and the GPU filters above. Each winner was 100% GPU busy.
+
+| Prompt | Separate tokens/s (rep, MHz) | Fused tokens/s (rep, MHz) | Change |
+|---:|---:|---:|---:|
+| 16,384 | 63.523 (2, 1398.00) | 63.838 (2, 1397.67) | +0.50% |
+| 65,536 | 47.818 (2, 1397.46) | 48.036 (3, 1395.60) | +0.46% |
+
+Every run reproduced the previous seed and 128 generated IDs for its
+prompt. The eight shared inputs per prompt gave bitwise equal logits.
+These small within-series gains did not exceed the earlier Wide runs
+above. Repeat the paired comparison after compiler or device changes.
+
+The [GPU spec](../spec/dory2_p8_attention_spec.cr) compares 3,072
+output words against separate fold and merge on synthetic block states.
+It covers all four tile widths, changing and tied peaks, NaN padding
+and up to 64 block planes. The integrated check also inspects the
+reserved plane. A scratch build reporting a 256-thread pipeline limit
+used that plane and marked the fused-only check pending. Dropping the
+second lane from the running maximum in another test kernel changed all
+3,072 output words at 65,537 keys on random block states.
+
+The 16K C++ greedy replay and Python held-out replay matched materialized
+P8 bitwise on 33,554,432 logits in total. Top-1 matched FP16 KV on all
+256 rows and BF16 weights on all 128 Python rows. Python NLL stayed at
+0.08676305 for P8, 0.08675290 for FP16 KV and 0.08196752 for BF16.
+These checks bound the change to the reduction on these inputs. P8
+storage still changes logits relative to the dense cache.
+
 ## Prefill acceptance criteria
 
 Compare repeated warm end-to-end prefill latency on the same BF16 file, IDs,

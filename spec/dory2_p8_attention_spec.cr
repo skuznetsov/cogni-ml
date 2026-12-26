@@ -5,12 +5,24 @@ require "../scripts/dory2_reference/qbit_reconstruction"
   require "../src/ml/models/dory2/metal/p8_attention"
   require "../src/ml/metal/process_lease"
 
-  # Expose the exact library source used by attention_p8 for the unpack probe.
+  # Use the production sources and dispatch for the isolated GPU probes.
   struct ML::Dory2::Metal::Ops
     def self.p8_unpack_for_spec(compact : Bool, sparse : Bool)
       return {"dory2_p8_compact_unpack", P8_COMPACT_SOURCE} if compact
       return {"dory2_p8_sparse_unpack", P8_SPARSE_SOURCE} if sparse
       {"dory2_p8_unpack", P8_SOURCE}
+    end
+
+    def self.p8_fusion_selected_for_spec? : Bool
+      pipeline = ML::Metal::PipelineCache.get(P8_REDUCE_KEY) { raise "P8 reduction was never selected" }
+      pipeline.name == P8_FUSED_KERNEL
+    end
+
+    def compare_p8_reduction_for_spec(blocks : ML::Dory2::View, partials : ML::Dory2::View,
+                                      output : ML::Dory2::View, pos : Int32) : Nil
+      reduce_p8(blocks, partials, output.slice(0, 3072), pos)
+      fold_attention(blocks, partials, pos)
+      merge_attention(partials, output.slice(3072, 3072), 1)
     end
   end
 
@@ -117,6 +129,61 @@ require "../scripts/dory2_reference/qbit_reconstruction"
     buffer = ML::MetalBuffer.new((bytes + 2 * P8_PAD).to_i64)
     Slice.new(buffer.contents.as(UInt8*), bytes + 2 * P8_PAD).fill(0xa5_u8)
     buffer
+  end
+
+  # Control each block maximum directly. Repeated KV fixtures can otherwise
+  # hide an incorrect running maximum through dozens of identical blocks.
+  private def p8_reduction_probe(weights : ML::Dory2::Metal::Weights, count : Int32) : Nil
+    plane = ML::Dory2::Metal::Ops::ATTENTION_PARTIAL_FLOATS
+    block_words = plane * ((count + 4095) // 4096)
+    buffers = [] of ML::MetalBuffer
+    begin
+      guarded = ->(words : Int32) {
+        buffer = p8_guarded(words * 4)
+        buffers << buffer
+        P8View.new(buffer, P8_PAD.to_i64, words.to_i64 * 4)
+      }
+      blocks = guarded.call(block_words)
+      partials = guarded.call(plane)
+      output = guarded.call(2 * 3072)
+      data = (blocks.buffer.contents.as(UInt8*) + P8_PAD).as(Float32*)
+      Slice.new(data, block_words).fill(Float32::NAN)
+      16.times do |part|
+        keys = count * (part + 1) // 16 - count * part // 16
+        24.times do |head|
+          ((keys + 255) // 256).times do |block|
+            offset = block * plane + (head * 16 + part) * 132
+            n = Math.min(256, keys - block * 256)
+            denom = (1 + (head * 53 + part * 31 + block * 17) % n).to_f32
+            128.times do |i|
+              data[offset + i] = ((head * 37 + part * 19 + block * 23 + i * 11) % 101 - 50).to_f32 * denom / 16
+            end
+            # Rotate rises, ties and falls across the four lanes. Give
+            # a one-key tail substantial mass even at the 256K boundary.
+            peak = block // 4 + {0, 3, -2, 3}[(block + head) % 4] + part % 3
+            data[offset + 128] = peak.to_f32 * 0.375_f32 + (n == 1 ? 3.5_f32 : 0.0_f32)
+            data[offset + 129] = denom
+          end
+        end
+      end
+      cmd = ML::Metal::CommandBuffer.new
+      enc = ML::Metal::ComputeEncoder.new(cmd)
+      begin
+        op = ML::Dory2::Metal::Ops.new(enc, weights, decode_rows: true)
+        op.compare_p8_reduction_for_spec(blocks, partials, output, count - 1)
+      ensure
+        enc.end_encoding
+      end
+      cmd.commit_and_wait
+      words = (output.buffer.contents.as(UInt8*) + P8_PAD).as(UInt32*)
+      3072.times do |i|
+        words[i + 3072].unsafe_as(Float32).finite?.should be_true
+        words[i].should eq(words[i + 3072])
+      end
+      {blocks, partials, output}.each { |view| p8_guard(view.buffer, view.size.to_i32) }
+    ensure
+      buffers.reverse_each &.release
+    end
   end
 
   # The final merge can hide a bad block if its weight underflows. Compare
@@ -324,6 +391,9 @@ require "../scripts/dory2_reference/qbit_reconstruction"
         enc.end_encoding
       end
       cmd.commit_and_wait
+      bypass = planes == 1 || ML::Dory2::Metal::Ops.p8_fusion_selected_for_spec?
+      first_plane = Slice.new(scratch.contents.as(UInt8*) + P8_PAD, ML::Dory2::Metal::Ops::ATTENTION_PARTIAL_FLOATS * 4)
+      first_plane.all? { |byte| byte == 0xa5_u8 }.should eq(bypass)
       2048.times do |i|
         hot_final[i].should eq(source[final_row * 2048 + i])
         dense_final[i].should eq(source[final_row * 2048 + i])
@@ -345,6 +415,24 @@ require "../scripts/dory2_reference/qbit_reconstruction"
   end
 
   describe "Dory2 native P8 attention" do
+    it "matches separate fold and merge bitwise across partial SIMD tiles and 64 block planes" do
+      path = ENV["DORY2_Q4_GGUF"]?
+      pending!("Set DORY2_GPU_TESTS=1 and DORY2_Q4_GGUF") unless ENV["DORY2_GPU_TESTS"]? == "1" && path
+      lease = ML::Metal::ProcessLease.acquire
+      weights = nil.as(ML::Dory2::Metal::Weights?)
+      begin
+        pending!("Metal device unavailable") unless ML::Metal::Device.init!
+        weights = ML::Dory2::Metal::Weights.new(path)
+        {4096, 4097, 8193, 12289, 16385, 20495, 65537, 262143, 262144}.each do |count|
+          p8_reduction_probe(weights, count)
+        end
+        pending!("Device selected the separate P8 fallback") unless ML::Dory2::Metal::Ops.p8_fusion_selected_for_spec?
+      ensure
+        weights.try &.close
+        lease.close
+      end
+    end
+
     it "routes exact half bits through every exception slot and ignores padded payloads" do
       pending!("Set DORY2_GPU_TESTS=1") unless ENV["DORY2_GPU_TESTS"]? == "1"
       lease = ML::Metal::ProcessLease.acquire
@@ -425,7 +513,7 @@ require "../scripts/dory2_reference/qbit_reconstruction"
             tail_counts.uniq.sort.should eq([0, 1, 2, 3, 4])
           end
           p8_unpack_probe(restored, packed, compact)
-          { {4097, 4089}, {4111, 4098}, {16387, 16375}, {16400, 16385}, {262144, 262137} }.each do |(count, cold)|
+          { {4096, 4089}, {4097, 4089}, {4111, 4098}, {16387, 16375}, {16400, 16385}, {262144, 262137} }.each do |(count, cold)|
             p8_attention_probe(weights, source, restored, packed, count, cold, compact)
           end
         end

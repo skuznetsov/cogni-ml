@@ -102,6 +102,39 @@ module ML::Dory2::Metal
     private P8_COMPACT_SOURCE = SOURCE + "\n#define DORY2_P8_COMPACT 1\n" + P8_KERNEL
     private P8_SINGLE_SOURCE  = SOURCE + "\n#define DORY2_P8_COMPACT 1\n#define DORY2_P8_SINGLE 1\n" + P8_KERNEL
     private P8_SPARSE_SOURCE  = SOURCE + "\n#define DORY2_P8_SPARSE 1\n#define DORY2_P8_SINGLE 1\n" + P8_KERNEL
+    private P8_REDUCE_SOURCE  = SOURCE + "\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_p8_reduce.metal") }}
+    private P8_REDUCE_KEY     = "dory2_p8_reduce_selected"
+    private P8_FUSED_KERNEL   = "dory2_attention_gqa_fold_merge"
+
+    # Keep plane zero available for GPUs that cannot run 16 SIMD groups
+    # together. Cache the choice, including an unavailable optional kernel.
+    private def reduce_p8(blocks : View, partials : View, output : View, pos : Int32) : Nil
+      # With at most 256 keys per partition, the fold would only copy.
+      return merge_attention(blocks, output, 1) if pos < 4096
+
+      pipeline = ML::Metal::PipelineCache.get(P8_REDUCE_KEY) do
+        candidate = begin
+          ML::Metal::PipelineCache.get_or_compile(P8_FUSED_KERNEL, P8_REDUCE_SOURCE)
+        rescue
+          nil
+        end
+        if candidate && candidate.thread_execution_width == 32 && candidate.max_total_threads_per_threadgroup >= 512
+          candidate
+        else
+          ML::Metal::PipelineCache.get_or_compile("dory2_attention_gqa_fold", SOURCE)
+        end
+      end
+      if pipeline.name == P8_FUSED_KERNEL
+        @encoder.set_pipeline(pipeline)
+        blocks.bind(@encoder, 0)
+        output.bind(@encoder, 1, ML::Metal::BufferAccess::Write)
+        @encoder.set_value(pos.to_u32, 2)
+        @encoder.dispatch_threadgroups({24, 1, 1}, {512, 1, 1})
+      else
+        fold_attention(blocks, partials, pos)
+        merge_attention(partials, output, 1)
+      end
+    end
 
     # Only one row is legal. The prefix is read directly by the three
     # queries sharing each KV head. Never materialize dense cold KV.
@@ -145,8 +178,7 @@ module ML::Dory2::Metal
       prefix.levels.bind(@encoder, 5)
       @encoder.set_value(prefix.rows.to_u32, 6)
       @encoder.dispatch_threadgroups({8, 16, planes}, {32, 1, 1})
-      fold_attention(blocks, partials, pos)
-      merge_attention(partials, output[0], 1)
+      reduce_p8(blocks, partials, output[0], pos)
     end
   end
 end
