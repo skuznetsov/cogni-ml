@@ -5124,6 +5124,150 @@ up or mixed GDP caused the replay to fail at the first output element.
 Recheck timings and output bits after changing hardware, compiler,
 scheduling, weights or dispatch geometry.
 
+### Skipping inactive Q4_K FFN down weights on M2 Max
+
+The L=2 Q4_K_M decode graph at `47238a59` visits 3,348,652,032 bytes
+of quantized projection weights per token if every matrix is dense.
+This counts repeated layers on each visit, including adapters, state
+updates and the output head. It excludes the embedding lookup, vector
+parameters, convolutions, precomputed conditioning, KV and scratch.
+The existing sparse Q6_K path already skips a substantial part of that
+total. For the following comparison, count a weight byte once per
+projection visit, even if several SIMD lanes read it. These are distinct
+logical weight addresses. Cache lines, repeated loads and actual DRAM
+traffic can differ.
+
+| Projection family | Dense bytes per token | Calls |
+|:---|---:|---:|
+| FFN down Q6_K | 805,109,760 | 26 |
+| FFN up Q4_K | 700,710,912 | 33 |
+| Six grouped GDP projections, mixed | 556,498,944 | 102 |
+| Six grouped GDP projections, all Q4_K | 432,414,720 | 102 |
+| Output head | 330,301,440 | 1 |
+| GDP output | 180,486,144 | 34 |
+| FFN down Q4_K | 148,635,648 | 7 |
+| Attention Q/K/V/output | 129,024,000 | 36 |
+| Adapter down/up | 54,853,632 | 124 |
+| State update | 10,616,832 | 2 |
+
+The [new shader](../src/ml/metal/kernels/dory2/sparse_q4_down.metal)
+packs four physical matrices (36, 38, 43 and 45). Layer 36 runs twice.
+The packer preserves the GGUF codes and half scales and expands the
+12-byte minimum/scale table to two eight-byte records. A block grows
+from 144 to 148 bytes. With nonfinite flags, these optional views cost
+87,300,096 bytes per weight owner after prioritizing Q6_K. Unsupported
+hardware, an insufficient allocation budget or unsuitable scratch
+leave the dense route available. Strict, ungated and multirow Q4_K
+projections keep using the original weights.
+
+A mask pass borrows 6,656 bytes of private GDP scratch for 32 sets
+of four 12-bit masks and four FP32 sums per lane and wave. Each
+32-bit weight word covers four pairs of activations 32 positions
+apart. Only positive zeros can be skipped. Negative zero, nonfinite
+inputs and nonzero magnitudes outside [2⁻⁶⁴, 2⁶⁴] force all words
+for the original lane. A nonfinite d or dmin forces the corresponding
+block across its 32-row tile. The projection transposes its partial
+sums to preserve the original SIMD reduction order and applies the
+gated residual directly. Mask plus projection replaces projection plus
+residual without adding a dispatch.
+
+On the [16-step trace](#four-code-q6_k-ffn-down-on-m2-max), the
+416 Q6_K calls touch 407,296 four-byte words and 19,896 two-byte
+block scales per output row. For the 80 selected Q4_K calls, the
+corresponding counts are 45,115 four-byte words, 3,840 four-byte
+headers and 7,663 eight-byte records. Multiply by 3,072 rows and
+divide by 16 steps. This excludes the tile flags (1,536 bytes per
+Q4_K visit and 768 per Q6_K visit). The selected Q4_K calls drop
+from 106,168,320 to 49,367,808 bytes per token (−53.50%). Including
+the unchanged projections, the total drops from 2,863,985,664 to
+2,807,185,152 bytes (−1.98%).
+
+Three held-out captures each used the first 16 free decode steps
+after the prompt (528 squared-ReLU vectors per capture). Their
+predictions and logits matched the Q4_K_M archive. Using the same
+layers without retuning saved 51.47 MB/step on prose (1.75% across
+all projections), 48.75 MB on new code (1.66%) and 54.09 MB on the
+story (1.86%). Dense activations could instead cost more than GGUF.
+
+In an initial unfused replay the selected layers took 59.013 µs
+versus 64.315 µs dense, both at 1398 MHz. Layers 49 and 51 together
+took 63.381 µs at 1398 versus 62.636 µs at 1394.39, so stay dense.
+For the fused replay, rotate the same 80 captured inputs with a
+deterministic signed gate and residual. Compare the original decode
+GEMV plus residual with mask plus gated projection. Alternate the
+order across one warmup and three timed rounds. Sum GPU time over
+36 serial command buffers of five passes, 14,400 calls per round,
+excluding encoding and one-time packing. All output bits matched
+after each round. Best time fell from 65.408 to 59.627 µs per call
+(−8.84%) at 1398 MHz and 100% device busy. Applied five times, the
+difference is only 28.9 µs per token.
+
+The wider search also rejected compact Q6_K reads. On 416 captured
+inputs, fetching a half-word for groups with one active code took
+81.402 versus 70.286 µs at 1398 MHz. Keeping 210-byte Q6_K blocks
+took 76.049 µs at 1389.47 versus 70.470 µs at 1398. Sharing Q4_K
+headers via SIMD shuffles on FFN up took 66.975 µs at 1393.34 versus
+60.280 µs at 1392.78. Smaller logical reads alone did not predict
+GPU time.
+
+The split-encoder profile of 24 queued steps retained 14,088
+dispatches. It counted 120 Q4_K masks and 120 fused projections,
+reducing dense Q4_K down calls from 168 to 48 and separate residuals
+from 1,008 to 888. Metal allocated 3,519,234,048 bytes versus
+3,431,923,712 in the control, including allocation rounding.
+
+For free generation, alternate both routes in one queued session
+(L=2, context 512, no drafting). Each arm had one warmup and three
+timed runs per prompt. Time 160 greedy steps including drain after
+reset and prefill. Verify all IDs, final logits and positions, with
+800 fused calls per timed candidate window and zero in the control.
+Wait for three consecutive idle samples at or below 10% before
+starting. Require at least 1370 active MHz, 70% clock coverage and
+70% GPU busy time. Each cell gives the best eligible tokens/s and
+active MHz independently by arm. The reverse series changed the
+prompt order and increased the rest from three to five seconds.
+
+| Prompt | Control | Sparse Q4_K | Control, reverse | Sparse Q4_K, reverse |
+|:---|---:|---:|---:|---:|
+| Code continuation | 84.92 at 1398 | 85.67 at 1397.90 | 87.99 at 1398 | 87.66 at 1398 |
+| Prose | 85.07 at 1398 | 83.32 at 1397.67 | 86.31 at 1398 | 85.89 at 1398 |
+| Story | No eligible run | No eligible run | 85.82 at 1398 | 86.87 at 1393.29 |
+| New code | 86.61 at 1394.25 | 86.93 at 1393.16 | 86.53 at 1398 | 86.89 at 1394.21 |
+
+Separate release binaries without route counters repeated the code
+continuation and prose cases. Use a fresh process with one warmup, three
+timed runs and a six-second rest before each idle check. The control
+ran first for code continuation and second for prose. The same GPU
+thresholds and 160-step output checks applied.
+
+| Prompt | Control tokens/s at MHz | Sparse Q4_K tokens/s at MHz |
+|:---|---:|---:|
+| Code continuation | 86.91 at 1398 | 87.43 at 1398 |
+| Prose | 85.84 at 1398 | 86.51 at 1398 |
+
+The isolated replay was faster. Fewer weight bytes were needed on
+all four traces. End-to-end timing varied in both directions and no
+series reached 90 tokens/s. Recheck layer selection and timing after
+changing the checkpoint, input distribution, loop count, compiler or GPU.
+
+In a separate queued replay both logits banks matched `71f8912a` on
+644 token IDs and 84,410,368 finite FP32 logits, bit for bit. Dropping
+wave 11 from the shader in a temporary build caused a logit mismatch
+on the first decode step. The ordinary L=1–4 trace route matched
+408 tensors and 24 predictions. BF16 matched its own 17 reference
+rows. These are regression checks within each format.
+
+With the [release bridge flags](#replay-and-regression) and
+`DORY2_Q4_GGUF` set, exercise the packer, exceptional masks, guard
+regions, scratch fallbacks, dense parity and queued continuation
+with the following tests.
+
+~~~sh
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 360 16384 spec \
+  spec/dory2_quant_metal_spec.cr spec/dory2_queued_spec.cr \
+  spec/dory2_verify_rows_spec.cr --release --link-flags "$LINK"
+~~~
+
 ### Sharing FFN up and GDP weight panels across 128 tokens on M2 Max
 
 The previous packed GEMM decoded each 64-channel weight panel again

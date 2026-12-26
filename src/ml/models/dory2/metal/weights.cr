@@ -17,11 +17,14 @@ module ML::Dory2::Metal
     @views = {} of String => View
     @sparse_down = {} of String => View
 
-    SPARSE_DOWN = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/sparse_down.metal") }}
-    private DOWN_BYTES  = 3072_i64 * 48 * 210
+    SPARSE_DOWN    = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/sparse_down.metal") }}
+    SPARSE_Q4_DOWN = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/sparse_q4_down.metal") }}
+    # Q4_K retains 128 code bytes, four half-scale bytes and 16 expanded
+    # scale/minimum bytes per block, plus four flags per 32-row tile.
+    private PACKED_Q4_BYTES = 3072_i64 * 48 * 148 + (3072 // 32) * 16
     # 64 words of codes and signed scales, one half d per block and
     # two 24-bit masks per 32-row tile for nonfinite d values.
-    private PACKED_BYTES = 3072_i64 * 48 * 258 + (3072 // 32) * 8
+    private PACKED_Q6_BYTES = 3072_i64 * 48 * 258 + (3072 // 32) * 8
 
     def initialize(path : String)
       @inspector = Inspector.new(path)
@@ -83,36 +86,49 @@ module ML::Dory2::Metal
     # The kernel transposes one 32-by-32 tile of partial sums per group.
     SPARSE_THREADS = 32 * 32
 
-    # Pack each physical Q6_K FFN once, including both uses in the loop.
+    # Pack selected physical FFNs once, including both uses in the loop.
     # The original GGUF remains available for prefill and strict projection.
-    # Queued sessions sharing this owner also share one immutable allocation.
+    # Queued sessions sharing this owner also share the immutable packed views.
     def prepare_sparse_down : Nil
       raise IO::Error.new("Closed Dory2 weights") if @base.null?
       return unless @sparse_down.empty? && @inspector.quantized?
       # Keep the sparsest windows first when the optional cache is capped.
       priority = [1, 3, 6, 8, 10, 13, 40, 47, 15, 34]
-      names = (priority | Inspector::Q6_K_FFN_DOWN).map { |i| "blk.#{i}.ffn_down.weight" }.select do |name|
+      prepare_sparse_group(priority | Inspector::Q6_K_FFN_DOWN, q4: false)
+      # Only these Q4_K layers repaid the mask pass in the decode replay.
+      # Reserve space for Q6_K first when the working set is limited.
+      prepare_sparse_group([36, 38, 43, 45], q4: true)
+    end
+
+    private def prepare_sparse_group(layers : Array(Int32), *, q4 : Bool) : Nil
+      packed_bytes = q4 ? PACKED_Q4_BYTES : PACKED_Q6_BYTES
+      source_bytes = 3072_i64 * 48 * (q4 ? 144 : 210)
+      names = layers.map { |i| "blk.#{i}.ffn_down.weight" }.select do |name|
         tensor = @inspector.tensor(name)
-        tensor.type.q6_k? && tensor.dims == [12288_i64, 3072_i64] &&
-          @views[name].size == DOWN_BYTES && @views[name].offset % 16 == 0
+        (q4 ? tensor.type.q4_k? : tensor.type.q6_k?) && tensor.dims == [12288_i64, 3072_i64] &&
+          @views[name].size == source_bytes && @views[name].offset % 16 == 0
       end
       return if names.empty?
       device = ML::Metal::Device.instance
       available = Math.min(WeightPlatform.gs_max_buffer_length,
         device.recommended_working_set_size - device.current_allocated_size)
-      return if available < PACKED_BYTES
-      names = names.first(Math.min(names.size, available // PACKED_BYTES).to_i32)
-      size = PACKED_BYTES * names.size
+      return if available < packed_bytes
+      names = names.first(Math.min(names.size, available // packed_bytes).to_i32)
+      size = packed_bytes * names.size
       # A working-set estimate does not guarantee allocation. Keep the
       # original dense path if optional Metal resources are unavailable.
       # Once encoding starts, propagate command failures to the session.
       begin
-        pack = ML::Metal::PipelineCache.get_or_compile("dory2_pack_sparse_down", SPARSE_DOWN)
-        mask = ML::Metal::PipelineCache.get_or_compile("dory2_sparse_down_mask", SPARSE_DOWN)
-        down = ML::Metal::PipelineCache.get_or_compile("dory2_sparse_down", SPARSE_DOWN)
-        gated = ML::Metal::PipelineCache.get_or_compile("dory2_sparse_down_residual", SPARSE_DOWN)
-        return unless {pack, mask, down, gated}.all? { |p| p.thread_execution_width == 32 && p.max_total_threads_per_threadgroup >= 32 } &&
-                      down.max_total_threads_per_threadgroup >= SPARSE_THREADS && gated.max_total_threads_per_threadgroup >= SPARSE_THREADS
+        source = q4 ? SPARSE_Q4_DOWN : SPARSE_DOWN
+        pack = ML::Metal::PipelineCache.get_or_compile(q4 ? "dory2_pack_sparse_q4_down" : "dory2_pack_sparse_down", source)
+        mask = ML::Metal::PipelineCache.get_or_compile(q4 ? "dory2_sparse_q4_down_mask" : "dory2_sparse_down_mask", source)
+        gated = ML::Metal::PipelineCache.get_or_compile(q4 ? "dory2_sparse_q4_down_residual" : "dory2_sparse_down_residual", source)
+        return unless {pack, mask}.all? { |p| p.thread_execution_width == 32 && p.max_total_threads_per_threadgroup >= 32 } &&
+                      gated.thread_execution_width == 32 && gated.max_total_threads_per_threadgroup >= SPARSE_THREADS
+        unless q4
+          down = ML::Metal::PipelineCache.get_or_compile("dory2_sparse_down", source)
+          return unless down.thread_execution_width == 32 && down.max_total_threads_per_threadgroup >= SPARSE_THREADS
+        end
         buffer = ML::MetalBuffer.new(size, ML::StorageMode::Private)
       rescue
         return
@@ -121,7 +137,7 @@ module ML::Dory2::Metal
         packed = {} of String => View
         ML::Metal::Dispatch.execute(pack) do |enc|
           names.each_with_index do |name, i|
-            dst = View.new(buffer, i * PACKED_BYTES, PACKED_BYTES)
+            dst = View.new(buffer, i * packed_bytes, packed_bytes)
             @views[name].bind(enc, 0)
             dst.bind(enc, 1, ML::Metal::BufferAccess::Write)
             enc.dispatch_threadgroups({3072 // 32, 48, 1}, {32, 1, 1})
@@ -129,7 +145,7 @@ module ML::Dory2::Metal
           end
         end
         @windows << buffer
-        @sparse_down = packed
+        @sparse_down.merge!(packed)
       rescue ex
         buffer.release
         raise ex

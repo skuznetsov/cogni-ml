@@ -180,12 +180,13 @@ module ML::Dory2::Metal
       project_rows(name, input.storage, output.storage, input.count, output.stride)
     end
 
-    # A single Q6_K row owns one hidden channel after the SIMD reduction.
+    # Each output row owns one hidden channel after the SIMD reduction.
     # Other layouts still materialize delta for the ordinary residual pass.
     def ffn_down_residual?(name : String, input : Rows, hidden : Rows, gate : View) : Bool
       return false if @strict_prefill || input.count != 1
       tensor = @weights.inspector.tensor(name)
-      return false unless tensor.type.q6_k?
+      q4 = tensor.type.q4_k?
+      return false unless tensor.type.q6_k? || (q4 && @weights.sparse_down?(name))
       weight = @weights[name]
       unless input.width == 12288 && input.stride == input.width && hidden.width == 3072 &&
              hidden.stride == hidden.width && hidden.count == 1 && gate.size == 3072 * 4 &&
@@ -195,7 +196,8 @@ module ML::Dory2::Metal
              hidden.storage.buffer != gate.buffer && hidden.storage.buffer != weight.buffer
         raise ArgumentError.new("Invalid Dory2 FFN down residual")
       end
-      return true if sparse_down?(name, input.storage, hidden.storage, gate)
+      return true if sparse_down?(name, input.storage, hidden.storage, gate, q4: q4)
+      return false if q4
       set_simd_pipeline("dory2_q6_k_down_residual", GDP_MV, 128)
       weight.bind(@encoder, 0)
       input.storage.bind(@encoder, 1)
@@ -338,20 +340,25 @@ module ML::Dory2::Metal
 
     # The serial encoder consumes all 32 sets of masks before GDP scratch
     # can be reused. Leave unrelated or overlapping views on the dense path.
-    private def sparse_down?(name : String, input : View, output : View, gate : View? = nil) : Bool
+    private def sparse_down?(name : String, input : View, output : View, gate : View? = nil, *, q4 : Bool = false) : Bool
+      return false if q4 && !gate
       packed = @weights.sparse_down?(name)
       scratch = @tile_scratch
-      return false unless packed && scratch && scratch.size >= 32 * 16 && scratch.offset % 16 == 0 &&
+      # Q4_K also reuses four input sums per lane and wave across all rows.
+      bytes = 32 * 16 + (q4 ? 32 * 12 * 16 : 0)
+      return false unless packed && scratch && scratch.size >= bytes && scratch.offset % 16 == 0 &&
                           scratch.buffer.storage_mode == ML::StorageMode::Private
       return false if {input, output, packed, @weights[name]}.any? { |v| v.buffer == scratch.buffer }
       return false if gate && gate.buffer == scratch.buffer
       return false if output.buffer == input.buffer || output.buffer == packed.buffer
-      set_simd_pipeline("dory2_sparse_down_mask", Weights::SPARSE_DOWN, 32)
+      source = q4 ? Weights::SPARSE_Q4_DOWN : Weights::SPARSE_DOWN
+      set_simd_pipeline(q4 ? "dory2_sparse_q4_down_mask" : "dory2_sparse_down_mask", source, 32)
       input.bind(@encoder, 0)
       scratch.bind(@encoder, 1, ML::Metal::BufferAccess::Write)
       @encoder.dispatch_threadgroups({32, 1, 1}, {32, 1, 1})
       kernel = gate ? "dory2_sparse_down_residual" : "dory2_sparse_down"
-      set_simd_pipeline(kernel, Weights::SPARSE_DOWN, Weights::SPARSE_THREADS)
+      kernel = "dory2_sparse_q4_down_residual" if q4
+      set_simd_pipeline(kernel, source, Weights::SPARSE_THREADS)
       packed.bind(@encoder, 0)
       input.bind(@encoder, 1)
       output.bind(@encoder, 2, gate ? ML::Metal::BufferAccess::ReadWrite : ML::Metal::BufferAccess::Write)
