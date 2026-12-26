@@ -1202,8 +1202,8 @@ mask in original group order. Stable partitioning recovers the IDs.
 Packing two 12-bit descriptors per three bytes and aligning the codes to
 16 bytes yielded 1,744-byte rows. All 23 matrices round-tripped exactly.
 This would reduce the extra logical bytes per token from 53,084,160 to
-5,898,240. The cost of recovering the indices on Metal is unmeasured.
-The measured kernel uses direct IDs.
+5,898,240. The split kernel below uses direct IDs. The follow-up
+[compact trial](#compact-g32-masks-on-metal) measures index recovery on Metal.
 
 An independent inverse reconstructed all 23 input matrices byte for byte.
 All 23 Crystal output digests matched the independent packer. On M2 Max,
@@ -1275,6 +1275,148 @@ scripts/run_safe.sh build/g32_generate 180 9300 build/g32 split newcode.ids 161
 Use `mixed` to replay the original hybrid and `base` for native inference.
 Repeat numerical checks after any packer, shader or graph change and
 rerun timing on the target hardware.
+
+## Compact G32 masks on Metal
+
+The opt-in `compact` mode uses the same 21 selected matrices and 30
+logical visits as `split`. The loader checks every original G32 payload
+against the manifest and the Q4_K_M checkpoint before exposing any views.
+It reuses one split row as scratch. The on-disk weights, group choices
+and production inference path are unchanged.
+
+| Offset | Bytes | Contents of one FFN up row |
+| ---: | ---: | --- |
+| 0 | 48 | Twelve original scale pairs including block tags |
+| 48 | 12 | Bit i marks Gaussian group i in original order, low bit first |
+| 60 | 4 | Linear count followed by three zero bytes |
+| 64 | 144 | Two little-endian 12-bit descriptors per three bytes, in stream order |
+| 208 | 1536 | Sixteen bytes per group, linear stream then Gaussian stream |
+
+Rows shrink from 1,872 to 1,744 bytes, saving 31.5 MiB in replacement
+buffers and 45 MiB of logical weight reads per generated token. The
+original inline row takes 1,728 bytes. Compact still adds 5.625 MiB per
+token over inline. These counts do not measure DRAM bandwidth.
+
+Each lane handles the same bit position in three 32-bit words. For
+original group `i`, let `r` count earlier Gaussian groups using population
+counts. A linear group writes its ID to slot `i - r`. A Gaussian group
+writes to `linear_count + r`. Both sequences increase strictly and their
+ranges are disjoint. Each SIMD group has its own 96-entry table in
+threadgroup memory. A single SIMD barrier publishes it before the dot
+products. Lanes 0 through 11 supply the original half-scale pairs as
+FP32 via SIMD shuffle. Two lanes handle each group, preserving the
+accumulation order and the masked tails of the split kernel.
+
+Of 368,640 rows per token, 358,463 have stream lengths that are not
+multiples of 16. Each such row executes seven iterations instead of six,
+with 16 unused group slots across the two tails. This leaves 13.95% of
+slots unused overall. In 351,968 rows (95.48%) the linear count lies
+between 80 and 95 inclusive, giving five full linear iterations followed
+by at most one more iteration of each codec. These counts do not
+establish a recoverable time fraction.
+
+### Compact kernel measurements
+
+The independent CPU inverse restored all 23 original matrices. The
+Crystal packer matched all 23 compact digests and the four independent
+fixtures. For six layer-3 activations and 12,288 outputs per activation,
+all five compact shader variants kept relative L2 below 2.56e-7 against
+FP64 across native, mixed, Gaussian and boundary-value fixtures.
+Replacing the recovered IDs with stream positions raised the mixed error
+to 7.02. A further shuffled sweep with all 97 counts gave 1.33e-7.
+The model-free Metal spec also checks bitwise agreement with split on
+both signs of a random input and guards against writes past the test rows.
+
+The same M2 Max rotated six buffers and six single-token inputs in
+120-dispatch batches as above. Each series used one warmup and three
+timed windows per variant, with nine seconds of rest between windows.
+These are the best GPU command times per dispatch with active frequency
+at least 1370 MHz, at least 70% busy time and at least 70% clock
+coverage. Five of twelve windows qualified in the first series and all
+twelve in the second.
+
+| Layer 3 variant | First series, µs at MHz | Second series, µs at MHz |
+| --- | ---: | ---: |
+| Split with explicit IDs | 133.280 at 1372.20 | 132.016 at 1384.22 |
+| Select the requested bit in registers | 148.293 at 1370.63 | — |
+| Parallel rank and scatter | 133.212 at 1380.26 | — |
+| Scatter, two-byte descriptor reads and scale shuffles | 118.196 at 1393.13 | 118.765 at 1381.51 |
+| Also shuffle the Gaussian codebook | — | 136.599 at 1397.39 |
+| Also unroll two linear iterations | — | 137.242 at 1390.80 |
+
+The chosen kernel reduced dispatch time by 11.3% and 10.0% relative
+to split. The plain scatter was close to split. These measurements do
+not isolate the individual effects of descriptor reads and scale reuse.
+
+### Compact generation and quality
+
+The queued graph used two loops with no drafting, a 512-position
+context and 160 timed steps after the first prediction from prefill.
+Each mode had one warmup and three timed runs per series. The order
+rotated and was reversed on story and the second code series. Each
+timed run required three fresh GPU utilization readings at or below
+10% after 12 seconds of rest on code and story, 14 seconds on the
+reversed code series and 21 seconds on the last code series.
+The same clock, coverage and busy thresholds apply as above. Entries
+are the best qualifying tokens/s at active MHz. A dash means no run
+qualified for that mode in that series.
+
+| Series | Native Q4_K_M | Split | Compact | Qualified |
+| --- | ---: | ---: | ---: | ---: |
+| Code | 81.972 at 1378.86 | — | 71.447 at 1389.13 | 5/9 |
+| Story | 66.660 at 1375.40 | — | 63.296 at 1374.85 | 2/9 |
+| Code, reversed | — | — | — | 0/9 |
+| Code, longer rest | — | 72.439 at 1393.14 | — | 1/9 |
+
+On code the first series' winning compact run was 98.7% busy with
+92.7% coverage. The native winner was 99.4% busy with 90.9% coverage.
+The only qualifying split run came in the last series at 100% busy
+with 94.4% coverage. No series had eligible runs for both split and
+compact. The isolated kernel improvement therefore has no matched
+end-to-end confirmation. Native was faster where both it and compact
+qualified. No qualifying run reached 90 tokens/s. Keep native Q4_K_M
+as the default.
+
+The two layouts generated identical sequences of 161 IDs on both
+prompts and matched the final FP32 logit bytes. All modes repeated
+their own IDs and final logits. Native matched its archived controls.
+Compact and native shared the first 60 IDs on code and eight on story.
+The standalone compact generator reproduced the code sequence.
+
+On eight BF16 continuations of 64 positions each, compact and split
+matched on the predicted ID and the SHA-256 digest of every complete
+FP32 logit row (67,108,864 logits). Both retained 464/512 BF16
+top-1 predictions with mean KL 0.03729508. Native retained 461/512
+with mean KL 0.03884886. Compact still lost two matches on test4 and
+one each on test3 and story relative to native. Exact preservation
+applies to this repack of split on the tested inputs. These scores do
+not establish general equivalence to BF16.
+
+The pair check rejected a deliberately unequal comparison of inline
+and split logits at the first position. A modified native nibble in
+layer 51 failed validation even with an updated manifest digest.
+The loader exposed no partial trial views.
+
+### Reproduce the compact checks
+
+Rebuild the diagnostic tools using the model and bridge settings in the
+group-adaptive trial above. The first two commands do not need weights.
+The Metal spec requires Apple Silicon. The comparison stops if a predicted
+ID or the SHA-256 digest of any FP32 logit row differs between the two
+layouts. Use `compact_all` with the generator to try all 23 matrices.
+
+```sh
+scripts/run_safe.sh "$(command -v crystal)" 180 7500 spec \
+  scripts/dory2_reference/g32_split_spec.cr scripts/dory2_reference/g32_compact_spec.cr
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 180 7500 spec \
+  scripts/dory2_reference/g32_split_metal_spec.cr --link-flags "$LINK"
+scripts/run_safe.sh build/g32_compare 540 19600 --compact 64 build/g32 \
+  test{4,5,6,3}.ids math.ids newcode.ids story.ids prose.ids
+scripts/run_safe.sh build/g32_generate 180 9300 build/g32 compact newcode.ids 161
+```
+
+Recheck after changing the checkpoint, fitted selection, graph, shader,
+compiler, device or timing instrumentation.
 
 ## Checks
 

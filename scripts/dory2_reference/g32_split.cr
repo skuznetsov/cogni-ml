@@ -1,3 +1,22 @@
+module Dory2Reference::G32
+  # Check both whole slices before either layout writes its first row.
+  def self.check_pack_buffers!(source : Bytes, target : Bytes, row_bytes : Int32, layout : String) : Nil
+    unless source.size > 0 && source.size % Split::SOURCE_ROW == 0 &&
+           target.size % row_bytes == 0 && target.size // row_bytes == source.size // Split::SOURCE_ROW
+      raise ArgumentError.new("Invalid G32 #{layout} buffer sizes")
+    end
+    raise ArgumentError.new("Read-only G32 #{layout} target") if target.read_only?
+    src_address = source.to_unsafe.address
+    dst_address = target.to_unsafe.address
+    overlap = if src_address <= dst_address
+                dst_address - src_address < source.size.to_u64
+              else
+                src_address - dst_address < target.size.to_u64
+              end
+    raise ArgumentError.new("Overlapping G32 #{layout} buffers") if overlap
+  end
+end
+
 # Losslessly rearrange validated G32 rows into uniform linear and Gaussian
 # streams. The caller validates the source headers before invoking pack!.
 module Dory2Reference::G32::Split
@@ -21,19 +40,7 @@ module Dory2Reference::G32::Split
   # twelve original half-scale pairs, followed by IDs, descriptors and
   # packed group nibbles in stable stream order.
   def self.pack!(source : Bytes, target : Bytes) : Nil
-    unless source.size > 0 && source.size % SOURCE_ROW == 0 &&
-           target.size % ROW_BYTES == 0 && target.size // ROW_BYTES == source.size // SOURCE_ROW
-      raise ArgumentError.new("Invalid G32 split buffer sizes")
-    end
-    raise ArgumentError.new("Read-only G32 split target") if target.read_only?
-    src_address = source.to_unsafe.address
-    dst_address = target.to_unsafe.address
-    overlap = if src_address <= dst_address
-                dst_address - src_address < source.size.to_u64
-              else
-                src_address - dst_address < target.size.to_u64
-              end
-    raise ArgumentError.new("Overlapping G32 split buffers") if overlap
+    Dory2Reference::G32.check_pack_buffers!(source, target, ROW_BYTES, "split")
 
     (source.size // SOURCE_ROW).times do |row_index|
       row = source.to_unsafe + row_index * SOURCE_ROW

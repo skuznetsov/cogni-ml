@@ -2,23 +2,22 @@
 require "./g32_trial"
 require "./teacher_comparison"
 
-# --split compares the same selection with only the layout and shader changed.
-split = ARGV.first? == "--split"
-ARGV.shift if split
+# Compare adjacent layouts with the same selection and two-loop graph.
+layout = ARGV.shift if ARGV.first?.in?("--split", "--compact")
 modes = [] of String
 if ARGV.size >= 3
   manifest = Dory2Reference::G32::Manifest.new(ARGV[1])
   teacher = File.open(ENV["DORY2_GGUF"]) { |file| Digest::SHA256.hexdigest(file) }
   abort "G32 teacher mismatch" unless teacher == manifest.model
-  if split
+  if layout
     abort "No selected G32 matrices" if manifest.selected.empty?
-    modes.concat(%w(mixed split))
+    modes.concat(layout == "--compact" ? %w(split compact) : %w(mixed split))
   else
     modes.concat(%w(linear mixed)) unless manifest.selected.empty?
     modes.concat(%w(linear_all mixed_all))
   end
 end
 
-Dory2Reference::DownComparison.run(modes) do |weights, dir, mode|
+Dory2Reference::DownComparison.run(modes, verify_pair: layout == "--compact") do |weights, dir, mode|
   weights.install_trial(dir, mode)
 end

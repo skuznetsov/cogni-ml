@@ -1,10 +1,12 @@
 require "spec"
 require "./g32_split"
+require "./g32_compact"
 require "../../src/ml/metal/dispatch"
 require "../../src/ml/metal/process_lease"
 
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   private G32_TEST_SOURCE = {{ read_file("#{__DIR__}/g32_trial.metal") }} + "\n" + {{ read_file("#{__DIR__}/g32_split.metal") }}
+  private G32_COMPACT_TEST_SOURCE = {{ read_file("#{__DIR__}/g32_trial.metal") }} + "\n" + {{ read_file("#{__DIR__}/g32_compact.metal") }}
   private G32_POSITIVE = StaticArray[
     0x3da18fb8_u32, 0x3e747262_u32, 0x3ecf6cea_u32, 0x3f158a3a_u32,
     0x3f491a06_u32, 0x3f8408fb_u32, 0x3fb45dcf_u32, 0x4007469a_u32,
@@ -51,42 +53,61 @@ require "../../src/ml/metal/process_lease"
     {raw, x + x.map { |v| -v }, dots}
   end
 
-  describe "G32 split Metal FFN up" do
+  describe "G32 regrouped Metal FFN up" do
     it "matches FP64 products at all 97 stream boundaries and preserves output guards" do
-      pending!("Set DORY2_GPU_TESTS=1 to run the G32 split Metal test") unless ENV["DORY2_GPU_TESTS"]? == "1"
+      pending!("Set DORY2_GPU_TESTS=1 to run the G32 Metal test") unless ENV["DORY2_GPU_TESTS"]? == "1"
       lease = ML::Metal::ProcessLease.acquire
       buffers = [] of ML::MetalBuffer
       begin
         pending!("Metal device unavailable") unless ML::Metal::Device.init!
         raw, inputs, dots = g32_fixture
-        weights = ML::MetalBuffer.new(98_i64 * 1872)
-        buffers << weights
-        Dory2Reference::G32::Split.pack!(raw, Bytes.new(weights.contents.as(UInt8*), 98 * 1872))
         input = ML::MetalBuffer.from_array(inputs)
         buffers << input
-        output = ML::MetalBuffer.from_array(Array.new(2 * 12288, -1_f32))
-        buffers << output
-        pipeline = ML::Metal::PipelineCache.get_or_compile("dory2_g32_split_up", G32_TEST_SOURCE)
-        pipeline.thread_execution_width.should eq(32)
-        command = ML::Metal::CommandBuffer.new
-        encoder = ML::Metal::ComputeEncoder.new(command)
-        begin
-          encoder.set_pipeline(pipeline)
-          encoder.set_buffer(weights, 0)
-          encoder.set_buffer(input, 1)
-          encoder.set_buffer(output, 2, ML::Metal::BufferAccess::Write)
-          encoder.dispatch_threadgroups({2, 49, 1}, {64, 1, 1})
-        ensure
-          encoder.end_encoding
-        end
-        command.commit_and_wait
-        output.read(2 * 12288).each_with_index do |value, i|
-          r = i % 12288
-          if r >= dots.size
-            value.should eq(-1_f32)
+        reference = nil.as(Array(Float32)?)
+        layouts = [
+          {"split", Dory2Reference::G32::Split::ROW_BYTES, G32_TEST_SOURCE},
+          {"compact", Dory2Reference::G32::Compact::ROW_BYTES, G32_COMPACT_TEST_SOURCE},
+        ]
+        layouts.each do |layout, stride, source|
+          weights = ML::MetalBuffer.new(98_i64 * stride)
+          buffers << weights
+          view = Bytes.new(weights.contents.as(UInt8*), 98 * stride)
+          if layout == "compact"
+            Dory2Reference::G32::Compact.pack!(raw, view)
           else
-            expected = Math.max(i < 12288 ? dots[r] : -dots[r], 0.0) ** 2
-            value.should be_close(expected, 2e-5 * (1.0 + expected))
+            Dory2Reference::G32::Split.pack!(raw, view)
+          end
+          output = ML::MetalBuffer.from_array(Array.new(2 * 12288, -1_f32))
+          buffers << output
+          pipeline = ML::Metal::PipelineCache.get_or_compile("dory2_g32_#{layout}_up", source)
+          pipeline.thread_execution_width.should eq(32)
+          command = ML::Metal::CommandBuffer.new
+          encoder = ML::Metal::ComputeEncoder.new(command)
+          begin
+            encoder.set_pipeline(pipeline)
+            encoder.set_buffer(weights, 0)
+            encoder.set_buffer(input, 1)
+            encoder.set_buffer(output, 2, ML::Metal::BufferAccess::Write)
+            encoder.dispatch_threadgroups({2, 49, 1}, {64, 1, 1})
+          ensure
+            encoder.end_encoding
+          end
+          command.commit_and_wait
+          actual = output.read(2 * 12288)
+          if previous = reference
+            actual_bytes = Slice.new(actual.to_unsafe, actual.size).to_unsafe_bytes
+            previous_bytes = Slice.new(previous.to_unsafe, previous.size).to_unsafe_bytes
+            (actual_bytes == previous_bytes).should be_true
+          end
+          reference = actual
+          actual.each_with_index do |value, i|
+            r = i % 12288
+            if r >= dots.size
+              value.should eq(-1_f32)
+            else
+              expected = Math.max(i < 12288 ? dots[r] : -dots[r], 0.0) ** 2
+              value.should be_close(expected, 2e-5 * (1.0 + expected))
+            end
           end
         end
       ensure

@@ -5531,6 +5531,17 @@ against 69.795 at 1371.30 MHz for the original hybrid and 83.859 at
 qualified. Both hybrids generated the same 161 IDs on each of two
 prompts. Native Q4_K_M remains the default.
 
+[Compact G32 masks](dory2_activation_quant.md#compact-g32-masks-on-metal)
+replace the 96 group IDs with three 32-bit words. The Metal kernel
+recovers the original indices in parallel and shares the twelve scale
+pairs by SIMD shuffle. Against split, FFN up dispatch time fell by
+11.3% and 10.0% in two layer-3 series. Both layouts matched on all
+512 predicted IDs and FP32 logit row digests in the teacher test.
+The first code series reached 71.447 tokens/s at 1389.13 MHz for
+compact and 81.972 at 1378.86 MHz for native. Split qualified only
+in a separate series at 72.439 tokens/s and 1393.14 MHz. There is no
+matched generation speedup over split. Compact remains opt-in.
+
 ### Testing two more sparse FFN down layers on M2 Max
 
 A separate local candidate enabled the existing sparse Q4_K down path
