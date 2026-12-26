@@ -68,6 +68,58 @@ require "spec"
   end
 
   describe DorySession do
+    it "captures projection inputs on both loop visits without changing BF16 outputs" do
+      path = ENV["DORY2_GGUF"]?
+      pending!("Set DORY2_GPU_TESTS=1 and DORY2_GGUF") unless path && ENV["DORY2_GPU_TESTS"]? == "1"
+      lease = ML::Metal::ProcessLease.acquire
+      begin
+        weights = ML::Dory2::Metal::Weights.new(path.not_nil!)
+        begin
+          base = DorySession.new(weights, 2, 4)
+          begin
+            probe = DorySession.new(weights, 2, 4, trace_projection_inputs: true)
+            begin
+              [10, 25708].each do |token|
+                probe.append([token], trace: true).should eq(base.append([token], trace: true))
+                (dory_bytes(probe) == dory_bytes(base)).should be_true
+                original = base.trace_values
+                actual = probe.trace_values
+                original.each { |name, values| (actual[name] == values).should be_true }
+                (actual["projection-0"] == original["dory_gdp_input-0"]).should be_true
+                (actual["ssm_out-0"] == original["dory_gdp_gated_norm-0"]).should be_true
+                extra = actual.keys - original.keys
+                extra.size.should eq(134)
+                probe.layout.layers.each do |layer|
+                  next if layer.kind.attention?
+                  projection = "projection-#{layer.logical}"
+                  key = layer.kind.gdp? ? "ssm_out" : "ffn_down"
+                  second = "#{key}-#{layer.logical}"
+                  extra.should contain(projection)
+                  extra.should contain(second)
+                  actual[projection].size.should eq(3072)
+                  actual[second].size.should eq(layer.kind.gdp? ? 3072 : 12288)
+                  actual[projection].all?(&.finite?).should be_true
+                  actual[second].all?(&.finite?).should be_true
+                end
+              end
+              probe.reset
+              expect_raises(IO::Error) { probe.trace_values }
+              probe.append([10])
+              expect_raises(IO::Error) { probe.trace_values }
+            ensure
+              probe.close
+            end
+          ensure
+            base.close
+          end
+        ensure
+          weights.close
+        end
+      ensure
+        lease.close
+      end
+    end
+
     it "replays strict Q4_K_M chunks bitwise and bounds fast prefill and decode errors" do
       path = ENV["DORY2_Q4_GGUF"]?
       pending!("Set DORY2_GPU_TESTS=1 and DORY2_Q4_GGUF") unless path && ENV["DORY2_GPU_TESTS"]? == "1"

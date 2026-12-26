@@ -36,7 +36,7 @@ module ML::Dory2::Metal
     @trace = {} of String => View
     @argmax : Argmax? = nil
 
-    def initialize(@weights : Weights, loops : Int32 = 2, @context : Int32 = 4096, *, @strict_prefill : Bool = false)
+    def initialize(@weights : Weights, loops : Int32 = 2, @context : Int32 = 4096, *, @strict_prefill : Bool = false, @trace_projection_inputs : Bool = false)
       @layout = @weights.inspector.config.layout(loops, CacheMode::PerLoop)
       raise ArgumentError.new("Dory2 context must be in 1..#{MAX_CONTEXT}") unless @context.in?(1..MAX_CONTEXT)
       @default_chunk = !@strict_prefill && @weights.inspector.quantized? ? MAX_CHUNK : REFERENCE_CHUNK
@@ -274,6 +274,7 @@ module ML::Dory2::Metal
       mixed, z, alpha, beta = gdp_inputs(layer, x.count, output)
       op.gdp_projections(prefix, x, mixed, z, alpha, beta)
       y = gdp_core(op, prefix, layer, mixed, z, alpha, beta)
+      capture(op, "ssm_out-#{layer.logical}", y[0]) if trace && @trace_projection_inputs
       op.project(prefix + "ssm_out.weight", y, output)
       if trace && layer.logical == 0
         capture(op, "dory_gdp_input-0", x[0])
@@ -306,6 +307,9 @@ module ML::Dory2::Metal
       if mod
         op.adapter(prefix, x, rows(:adapter, n), mod.adapter, delta)
       end
+      if trace && @trace_projection_inputs && !layer.kind.attention?
+        capture(op, "projection-#{layer.logical}", x[0])
+      end
       case layer.kind
       in .gdp?
         gdp(op, prefix, layer, x, delta, trace)
@@ -320,6 +324,7 @@ module ML::Dory2::Metal
         end
         ff = rows(:ffn, n)
         op.ffn_up(prefix + "ffn_up.weight", x, ff)
+        capture(op, "ffn_down-#{layer.logical}", ff[0]) if trace && @trace_projection_inputs
         name = prefix + "ffn_down.weight"
         # The fused projection has already updated hidden. Traces keep
         # the separate residual and capture below.

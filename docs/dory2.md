@@ -5493,6 +5493,16 @@ At the original error target even one byte of overhead per block erases
 the possible gain in every sampled matrix on both splits. Keep the
 current layout. The optional build has no effect on runtime dependencies.
 
+### Activation-aware Q4_K fitting and compact Metal layouts
+
+The [offline fitting and replay guide](dory2_activation_quant.md) covers
+BF16 input collection, per-block selection, the separate GGUF exporter,
+and shared-prefix quality checks. On the local four-prompt pilot the fitted
+checkpoint reduced mean KL to BF16 by 23.25% with the same 236/256 top-1
+matches overall. Code lost three matches. The guide also reports two
+compact table layouts, including the per-visit FFN failures that keep
+them out of the runtime. The default checkpoint is unchanged.
+
 ### Testing two more sparse FFN down layers on M2 Max
 
 A separate local candidate enabled the existing sparse Q4_K down path
