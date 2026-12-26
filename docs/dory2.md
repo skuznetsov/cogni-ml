@@ -5542,6 +5542,17 @@ compact and 81.972 at 1378.86 MHz for native. Split qualified only
 in a separate series at 72.439 tokens/s and 1393.14 MHz. There is no
 matched generation speedup over split. Compact remains opt-in.
 
+[Five linear iterations](dory2_activation_quant.md#five-full-linear-iterations-on-metal)
+specialize compact FFN up for the 95.48% of selected rows containing
+80 to 95 linear groups. The new Metal kernel shuffles one Gaussian
+partial per lane to preserve accumulation order. Layer-3 dispatch
+time fell by 5.47% and 5.48% in two series. Without drafting, the
+best qualifying runs reached 75.795 tokens/s at 1398.00 MHz on code
+and 75.014 at 1389.48 MHz on story, up 1.22% and 1.82% from compact.
+Native reached 85.687 tokens/s at 1395.40 MHz on code and 85.587
+at 1397.93 MHz on story.
+The `five` path remains a diagnostic option.
+
 ### Testing two more sparse FFN down layers on M2 Max
 
 A separate local candidate enabled the existing sparse Q4_K down path

@@ -12,7 +12,7 @@ module Dory2Reference::G32
   MATRIX_BYTES  = 12288 * Split::SOURCE_ROW
   SPLIT_BYTES   = 12288 * Split::ROW_BYTES
   COMPACT_BYTES = 12288 * Compact::ROW_BYTES
-  TRIAL_MODES   = %w(linear mixed split compact linear_all mixed_all split_all compact_all)
+  TRIAL_MODES   = %w(linear mixed split compact five linear_all mixed_all split_all compact_all five_all)
 
   # A tagged block carries eight independently indexed groups. Untagged
   # blocks retain the original Q4_K representation.
@@ -94,6 +94,7 @@ module ML::Dory2::Metal
     @g32_counts = {} of String => Int64
     @g32_installed = false
     @g32_attempted = false
+    getter? g32_five = false
 
     def install_trial(dir : String, mode : String) : Nil
       raise "Invalid G32 mode" unless Dory2Reference::G32::TRIAL_MODES.includes?(mode)
@@ -118,7 +119,8 @@ module ML::Dory2::Metal
       raise "No selected G32 matrices" unless all || !manifest.selected.empty?
       mixed = mode.starts_with?("mixed")
       split = mode.starts_with?("split")
-      compact = mode.starts_with?("compact")
+      five = mode.starts_with?("five")
+      compact = five || mode.starts_with?("compact")
       size = Dory2Reference::G32::MATRIX_BYTES
       scratch = Bytes.new(size)
       views = {} of String => View
@@ -195,6 +197,7 @@ module ML::Dory2::Metal
       end
       @g32_views = views
       @g32_counts = counts
+      @g32_five = five
       @g32_installed = true
     end
 
@@ -225,6 +228,8 @@ module ML::Dory2::Metal
 
     private G32_COMPACT_SOURCE = G32_SOURCE + "\n" + {{ read_file("#{__DIR__}/g32_compact.metal") }}
 
+    private G32_FIVE_SOURCE = G32_COMPACT_SOURCE + "\n" + {{ read_file("#{__DIR__}/g32_five.metal") }}
+
     def ffn_up(name : String, input : Rows, output : Rows) : Nil
       weight = @weights.g32?(name)
       return previous_def unless weight
@@ -243,7 +248,11 @@ module ML::Dory2::Metal
         set_simd_pipeline("dory2_g32_split_up", G32_SPLIT_SOURCE, 64)
       when Dory2Reference::G32::COMPACT_BYTES
         raise "Misaligned G32 compact input" unless input.storage.offset % 16 == 0
-        set_simd_pipeline("dory2_g32_compact_up", G32_COMPACT_SOURCE, 64)
+        if @weights.g32_five?
+          set_simd_pipeline("dory2_g32_five_up", G32_FIVE_SOURCE, 64)
+        else
+          set_simd_pipeline("dory2_g32_compact_up", G32_COMPACT_SOURCE, 64)
+        end
       else
         raise "Unexpected G32 weight size"
       end

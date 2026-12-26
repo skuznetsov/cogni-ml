@@ -1418,6 +1418,131 @@ scripts/run_safe.sh build/g32_generate 180 9300 build/g32 compact newcode.ids 16
 Recheck after changing the checkpoint, fitted selection, graph, shader,
 compiler, device or timing instrumentation.
 
+## Five full linear iterations on Metal
+
+The opt-in `five` kernel uses the same 1,744-byte compact rows and the
+same 21 selected FFN up matrices as `compact`. It handles the 351,968
+rows per token with 80 through 95 linear groups in a dedicated path.
+All other counts, including 96, run the original compact loop. The trial
+does not change the quantizer, scales, fitted group choices or file format.
+
+A 32-lane SIMD group handles 16 groups per iteration, with each lane
+computing half a dot product. Five complete iterations cover groups
+0 through 79. Let `r = linear_count - 80`. Both codec helpers evaluate
+the same physical slot `80 + lane / 2` in the last 16 groups. Only the
+first `r` slots contribute the linear result. A shuffle from lane
+`(lane + 2*r) & 31` brings the Gaussian partial to its original lane
+without moving its payload or descriptor. Only slots below `16 - r`
+consume that result, so wraparound lanes never contribute. The even
+offset preserves the half of the dot product. For `r = 0` there is
+no linear tail addition. For `r = 15` only the first two lanes receive
+a Gaussian partial. This preserves the order of FP32 additions before
+the SIMD reduction. Both decoders execute in the tail, so counting
+slots alone cannot predict the time saved.
+
+### Five-iteration kernel measurements
+
+On M2 Max the layer-3 test rotated six weight buffers and six captured
+single-token inputs. Each variant had a warmup and three measured
+windows of at least 1.05 seconds, in batches of 120 dispatches. Order
+rotated and the second series reversed the rotation. Each window followed
+6.5 seconds of rest and three fresh GPU load readings at or below 10%.
+All 30 windows met the 1370 MHz active clock, 70% busy and 70% coverage
+thresholds. Entries are the best GPU command time per dispatch in each
+series. A dash denotes a variant absent from that series.
+
+| Layer 3 variant | First series, µs at MHz | Second series, µs at MHz |
+| --- | ---: | ---: |
+| Compact control | 117.495 at 1395.03 | 117.517 at 1394.25 |
+| Five unrolled iterations, separate tails | 133.324 at 1398.00 | — |
+| Load one iteration ahead | 118.103 at 1396.20 | — |
+| Shuffle the Gaussian payload and metadata | 130.250 at 1398.00 | — |
+| Five loop iterations, separate tails | — | 125.980 at 1398.00 |
+| Choose a decoder per slot, shuffle the result | — | 111.215 at 1394.88 |
+| Common loop for all counts, specialize the tail | — | 114.317 at 1394.68 |
+| Five loop iterations, shuffle the result (`five`) | 111.069 at 1394.77 | 111.080 at 1393.94 |
+
+The chosen variant reduced dispatch time by 5.47% and 5.48% from
+compact. Both winning pairs ran at 100% GPU busy. The second series
+put the per-slot branch within 0.14 µs of the chosen variant. It would
+duplicate the two dot products in source, with no observed speed benefit.
+
+All seven alternatives matched the compact FP32 bytes across the
+native, fitted mixed, all-Gaussian and boundary-value fixtures and a
+separate shuffled sweep over all 97 linear counts. The worst relative
+L2 against the FP64 references was below 2.56e-7. Removing the last
+Gaussian term at count 95 triggered the bitwise check. The repository
+Metal spec also compares split, compact and five at both input signs
+and checks the unwritten output region.
+
+A separate instrumented build wrote the 32 lane sums before the SIMD
+reduction and activation. All 2,359,296 partials per fixture matched
+bit for bit, including in the sweep over all counts. Shifting the
+Gaussian source by one extra lane caused a mismatch, confirming that
+the test detects misaligned lane pairs.
+
+### Five-iteration generation and quality
+
+For each prompt, the same queued two-pass graph ran one warmup and
+three timed trials per mode. The context capacity was 512 positions.
+Prefill supplied the first prediction, followed by 160 timed greedy
+steps without drafting. The order rotated and was reversed on story.
+Before each measured run, the GPU rested for 10 seconds on code and
+13 seconds on story, followed by the same three idle readings. The
+clock, coverage and busy thresholds above apply. Entries show the best
+qualifying tokens/s at active MHz for each prompt.
+
+| Series | Native Q4_K_M | Compact | Five | Qualified |
+| --- | ---: | ---: | ---: | ---: |
+| Code | 85.687 at 1395.40 | 74.881 at 1398.00 | 75.795 at 1398.00 | 8/9 |
+| Story | 85.587 at 1397.93 | 73.675 at 1396.59 | 75.014 at 1389.48 | 4/9 |
+
+On code all three winners were 100% busy with at least 92.8% clock
+coverage. Five saved 0.161 ms per token against compact, a throughput
+gain of 1.22%. Reaching 90 tokens/s would require saving another
+2.082 ms per token on this run. On story the increase over compact
+was 1.82%. Only one run per hybrid qualified there. All three story
+winners were 100% busy with at least 88.0% coverage. Native remained
+faster on both prompts and stays the default. The small gains over
+compact describe these best runs. More trials are needed to estimate
+their variability.
+
+Both hybrids reproduced the same 161 IDs on each prompt and the same
+final FP32 logit bytes across repeats. Native reproduced its archived
+controls and shared a prefix of 60 IDs on code and eight on story
+with the hybrids. Native and the hybrids follow different token paths.
+
+For the eight 64-position BF16 continuations, compact and five matched
+on all 512 predicted IDs and all 512 SHA-256 digests of complete FP32
+logit rows (67,108,864 logits). Both retained 464/512 BF16 top-1
+predictions with mean KL 0.03729508. Native retained 461/512 with
+mean KL 0.03884886 and led on test4, test3 and story. The exact match
+is between the two compact kernels on these inputs. The comparison
+does not establish equivalence to BF16.
+
+A separate replay evaluated every free-generation step with both kernels.
+It checked all 322 IDs against the archived continuations and compared
+all 322 FP32 logit rows byte for byte. The standalone generator reproduced
+the 161 code IDs. With all 23 matrices enabled, the two kernels also
+matched on 32 greedy predictions for prose.
+
+### Reproduce the five-iteration checks
+
+Rebuild the two diagnostic tools as in the group-adaptive trial. The
+Metal spec above exercises `five` as well. To compare the two kernels
+with the same selected matrices and fail on any difference in the
+predicted ID or full FP32 logit row digest, run
+
+```sh
+scripts/run_safe.sh build/g32_compare 540 19600 --five 64 build/g32 \
+  test{4,5,6,3}.ids math.ids newcode.ids story.ids prose.ids
+scripts/run_safe.sh build/g32_generate 180 9300 build/g32 five newcode.ids 161
+```
+
+Use `five_all` to exercise all 23 FFN up matrices. Remeasure after
+changes to the model, selection, graph, compiler, shader, device or
+clock instrumentation.
+
 ## Checks
 
 ```sh

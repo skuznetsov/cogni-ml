@@ -7,6 +7,7 @@ require "../../src/ml/metal/process_lease"
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   private G32_TEST_SOURCE = {{ read_file("#{__DIR__}/g32_trial.metal") }} + "\n" + {{ read_file("#{__DIR__}/g32_split.metal") }}
   private G32_COMPACT_TEST_SOURCE = {{ read_file("#{__DIR__}/g32_trial.metal") }} + "\n" + {{ read_file("#{__DIR__}/g32_compact.metal") }}
+  private G32_FIVE_TEST_SOURCE = G32_COMPACT_TEST_SOURCE + "\n" + {{ read_file("#{__DIR__}/g32_five.metal") }}
   private G32_POSITIVE = StaticArray[
     0x3da18fb8_u32, 0x3e747262_u32, 0x3ecf6cea_u32, 0x3f158a3a_u32,
     0x3f491a06_u32, 0x3f8408fb_u32, 0x3fb45dcf_u32, 0x4007469a_u32,
@@ -67,12 +68,13 @@ require "../../src/ml/metal/process_lease"
         layouts = [
           {"split", Dory2Reference::G32::Split::ROW_BYTES, G32_TEST_SOURCE},
           {"compact", Dory2Reference::G32::Compact::ROW_BYTES, G32_COMPACT_TEST_SOURCE},
+          {"five", Dory2Reference::G32::Compact::ROW_BYTES, G32_FIVE_TEST_SOURCE},
         ]
         layouts.each do |layout, stride, source|
           weights = ML::MetalBuffer.new(98_i64 * stride)
           buffers << weights
           view = Bytes.new(weights.contents.as(UInt8*), 98 * stride)
-          if layout == "compact"
+          if layout.in?("compact", "five")
             Dory2Reference::G32::Compact.pack!(raw, view)
           else
             Dory2Reference::G32::Split.pack!(raw, view)
