@@ -5510,7 +5510,10 @@ compact table layouts. A subsequent experiment fits LUT8 on full FFN
 outputs and opts in only selected matrices. A separate
 [Q4_K replacement trial](dory2_activation_quant.md#replacing-q6_k-down-with-q4_k-and-shared-corrections)
 tested both visits of shared FFN down matrices. No replacement passed
-the Q6_K quality check. The default checkpoint is unchanged.
+the Q6_K quality check. A follow-up
+[adaptive Q5_K trial](dory2_activation_quant.md#adaptive-q5_k-with-sensitive-q6_k-blocks)
+kept sensitive blocks in Q6_K. None of the 17 matrices passed selection.
+The default checkpoint is unchanged.
 
 ### Testing two more sparse FFN down layers on M2 Max
 

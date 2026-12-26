@@ -1,39 +1,20 @@
-# Standalone diagnostic only. No loader or dispatch changes in the runtime.
-require "../../src/ml/models/dory2/metal/queued"
-require "../../src/ml/metal/process_lease"
-require "./activation_quant"
-require "digest/sha256"
+require "./down_trial"
 
 module ML::Dory2::Metal
-  # Load every candidate, including rejected layers, for forced comparisons.
-  # The original native GGUF stays resident throughout the diagnostic.
   class Weights
     private Q4_BYTES   = 21_233_664
     private RES4_BYTES =  1_179_872
     @trial = {} of String => Tuple(View, View?)
     @table : View?
-    getter counts = {} of String => Int64
 
     def install_trial(path : String, corrected : Bool) : Nil
-      raise "wrong base" unless @inspector.quantized? && @sessions == 0 && @trial.empty?
-      hash = Digest::SHA256.new
-      size = @inspector.gguf.file_info.size
-      offset = 0_i64
-      while offset < size
-        length = Math.min(size - offset, 1_i64 << 26).to_i32
-        hash.update(Bytes.new(@base + offset, length))
-        offset += length
-      end
-      digest = hash.final
+      digest = trial_digest
       if corrected
         buf = ML::MetalBuffer.new(12288_i64 * 4)
         @windows << buf
         @table = View.new(buf)
       end
-      Inspector::Q6_K_FFN_DOWN.each do |id|
-        name = "blk.#{id}.ffn_down.weight"
-        target = @inspector.tensor(name)
-        raise "expected Q6_K" unless target.type.q6_k? && target.dims == [12288_i64, 3072_i64]
+      each_trial_layer do |id, name|
         File.open(File.join(path, "#{id}.q4r")) do |f|
           header = Bytes.new(76)
           f.read_fully(header)
@@ -62,51 +43,21 @@ module ML::Dory2::Metal
             residual = View.new(extra)
           end
           @trial[name] = {View.new(buffer), residual}
-          @counts[name] = 0_i64
         end
       end
     end
 
-    def trial?(name : String)
-      @trial[name]?
-    end
-
     def table : View
       @table.not_nil!
-    end
-
-    def check_visits!(n : Int32)
-      return if @trial.empty?
-      visits = @inspector.config.layout(2, CacheMode::PerLoop).layers.select(&.kind.mlp?)
-      actual = 0_i64
-      @counts.each do |name, count|
-        expected = visits.count { |l| "blk.#{l.physical}.ffn_down.weight" == name } * n
-        raise "dispatch count #{name}: #{count} vs #{expected}" unless count == expected
-        actual += count
-        @counts[name] = 0_i64
-      end
-      raise "missing projection" unless actual == 26_i64*n
     end
   end
 
   struct Ops
     private TRIAL = Q4_MV + "\n" + {{ read_file("#{__DIR__}/res4_trial.metal") }}
 
-    # A sparse or fused down would bypass the substituted weights.
-    def ffn_down_residual?(name : String, input : Rows, hidden : Rows, gate : View) : Bool
-      return false if @weights.trial?(name)
-      previous_def
-    end
-
-    # Measure dense GEMV for each row, even during prompt ingestion.
     # One shared scratch table is safe only with ordered encoder barriers.
-    def project(name : String, input : Rows, output : Rows) : Nil
-      pair = @weights.trial?(name)
-      return previous_def unless pair
+    private def project_trial(pair, input : Rows, output : Rows) : Nil
       weight, blob = pair
-      raise "trial shape" unless input.count == output.count && input.width == 12288 && input.stride == 12288 &&
-                                 output.width == 3072 && output.stride == 3072 && input.storage.offset % 16 == 0
-      @weights.counts[name] += input.count
       input.count.times do |i|
         if blob
           set_simd_pipeline("res4_prepare", TRIAL, 64)

@@ -823,6 +823,140 @@ comparison and timings after changing the model, captures, codec or
 kernel. The local checks passed 45 Python tests with the GGML library
 and 34 Crystal CPU examples using the joint fitting test list above.
 
+## Adaptive Q5_K with sensitive Q6_K blocks
+
+Keep the original Q6_K down projections on this two-pass model. The
+[offline selector](../scripts/dory2_reference/lut8_q56_trial.py) chose
+**0 of 17** physical matrices. Two fits produced identical reports. The
+17 Q5_K streams matched a separate conversion from the BF16 checkpoint.
+All 260 Q6_K scores matched the control in the Q4_K experiment above.
+
+### Sensitivity and layout
+
+For each of the 3,072 output rows, rank its 48 blocks of 256 weights
+using only the three training prompts (96 captured rows per visit).
+GGML converts the BF16 down weights directly to Q5_K. Retain the original
+Q6_K bytes for sensitive blocks. Use the same assignment on every visit
+of a physical matrix. The [ranking code](../scripts/dory2_reference/lut8_q56.py)
+computes native and BF16 squared-ReLU features separately. For each
+visit, let `R` be the native FFN output minus the BF16 reference for this
+row. Let `d` be the change in the native output from swapping just one
+block, `dw` the corresponding weight delta, and `E` the native squared
+feature energy summed over samples and averaged over that block's channels.
+Rank by the worst visit's score, smallest first.
+
+```text
+(2 dot(R,d) + 1.25 dot(d,d) + 0.05 E dot(dw,dw)) / max(dot(reference,reference), 1e-30)
+```
+
+The last term penalizes changes to individually silent channels within
+an active block. A wholly silent block has zero penalty on that visit.
+The score is a heuristic for swapping one block. Interactions between
+swaps are measured by replaying the full FFN with the packed weights.
+For each physical matrix, take the largest tested Q5_K count that never
+regresses on a prompt/visit and improves at least once on each of the
+selection and audit splits. Otherwise retain Q6_K. The six held-out
+prompts play no role in ranking or the decision.
+
+| Q5_K blocks per row | Bytes per matrix | Saved | Selection L2 | Audit L2 | Test L2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native Q6_K | 30,965,760 | 0% | 6.4066% | 6.8410% | 6.5903% |
+| 4 | 30,695,424 | 0.87% | 6.4429% | 6.8511% | 6.6191% |
+| 12 | 29,859,840 | 3.57% | 6.5674% | 6.9559% | 6.7397% |
+| 24 | 28,606,464 | 7.62% | 6.7670% | 7.1469% | 6.9415% |
+| 24 random | 28,606,464 | 7.62% | 6.7893% | 7.2016% | 6.9690% |
+| 36 | 27,353,088 | 11.67% | 6.9473% | 7.3195% | 7.1182% |
+| 48 | 26,099,712 | 15.71% | 7.1590% | 7.5483% | 7.3299% |
+
+These are arithmetic means of pre-residual FFN relative L2 against BF16
+on 52, 52 and 156 cases respectively. For 24 blocks the adaptive choice
+beat the equal-size seeded random control on 135/156 test cases. It
+beat Q6_K on none. Even the four-block variant beat Q6_K on just 7/156.
+On the nine shared matrices, first-visit and second-visit means for
+four blocks were 6.9581% and 6.3765%, versus 6.9360% and 6.3589% for
+native Q6_K (54 cases per visit). These samples do not establish a
+general language-quality difference.
+
+### Forced Metal comparisons
+
+Each `DORYQ561` file has an 80-byte header with magic, base GGUF SHA-256,
+little-endian 32-bit physical layer and Q5_K count, then SHA-256 of
+those last three fields and the payload. Store all Q5_K rows (176 bytes
+per block), then all Q6_K rows (210 bytes), then 48 original column
+indices per row, one byte each. Within both streams the indices increase.
+The table includes index overhead even at 48 blocks and excludes the file
+header. These sizes describe the payload alone. Both the original GGUF
+and the trial buffers remain resident in the diagnostic.
+
+The [loader](../scripts/dory2_reference/q56_trial.cr) checks the binding,
+exact size, digest, finite scales and each permutation before dispatch.
+A duplicate column with a recomputed digest was rejected. The
+[Metal kernel](../scripts/dory2_reference/q56_trial.metal) maps a SIMD
+group to an output row and eight lanes to each block. Both loops advance
+by four blocks, with no per-lane format branch. Layer 24 ran on six real
+inputs spanning both visits. Across the five budgets and the all-Q6_K
+indexed control, the worst relative L2 against independently decoded CPU
+dot products was 2.80e-7 (18,432 outputs per configuration).
+
+The [comparator](../scripts/dory2_reference/q56_compare.cr) deliberately
+forces one budget across all 17 matrices at a time. It verifies each
+layer's dispatch count and 26 visits per input token. The selected
+configuration is the unmodified base. The diagnostic uses a dense GEMV
+per row and a separate residual, while the base retains sparse and fused
+paths. No production loader, weights or dispatch changed. A 64-row
+control reproduced the earlier Q4_K and residual-pool comparison exactly.
+
+The same six 64-position BF16 greedy continuations as in the Q4_K trial
+gave the following agreement on shared prefixes. Each row uses the
+same prefixes, including when the candidate would generate another ID.
+
+| Two-pass graph | BF16 top-1 matches | Mean KL from BF16 |
+| --- | ---: | ---: |
+| Native Q4_K_M | 353/384 | 0.033826 |
+| Force 4 Q5_K blocks | 352/384 | 0.034068 |
+| Force 12 | 349/384 | 0.034769 |
+| Force 24 | 351/384 | 0.035151 |
+| Force 36 | 350/384 | 0.036203 |
+| Force 48 | 350/384 | 0.036847 |
+
+For free generation, compare the native, 4, 24 and 48-block configurations
+with a warmup and three rotated 160-step greedy runs per prompt. The same
+queued two-pass setup, idle check and frequency rule as above apply.
+Each mode reproduced its 161 IDs and final FP32 logits across repetitions.
+The native mode also matched the archived control. On code, the 4, 24 and
+48-block modes shared 2, 19 and 2 initial IDs with native. On story, all
+three shared six. Of 24 timed windows, 12 had insufficient telemetry and
+12 recorded 688.37–1069.75 MHz. None met the 1370 MHz cutoff, so there
+is no speed comparison for this experiment.
+
+### Reproduce the mixed experiment
+
+Use the same captures, matrix reader, model variables and library as in
+the previous experiment. GGML must also expose `dequantize_row_q5_K`.
+The fitter keeps several dense matrix copies in memory per worker.
+Reduce `--jobs` on smaller machines. The output directory must be new.
+
+```sh
+export VECLIB_MAXIMUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+scripts/run_safe.sh "$(command -v python3)" 1550 15000 -B \
+  scripts/dory2_reference/lut8_q56_trial.py --reader "$PWD/build/lut8_matrices" \
+  --library "$GGML_BASE_LIBRARY" --bf16 "$DORY2_GGUF" --base "$DORY2_Q4_GGUF" \
+  --train build/captures/train*.ffn --select build/captures/select*.ffn \
+  --audit build/captures/audit*.ffn --test build/held/test*.ffn \
+  --jobs 3 --output build/q56
+scripts/run_safe.sh "$(command -v crystal)" 300 8500 build --release \
+  scripts/dory2_reference/q56_compare.cr --link-flags "$LINK" -o build/q56_compare
+scripts/run_safe.sh build/q56_compare 420 19600 64 build/q56 \
+  test{4,5,6,3}.ids math.ids newcode.ids
+scripts/run_safe.sh "$(command -v python3)" 150 3500 -B \
+  -m unittest discover -s scripts/dory2_reference -p 'lut8*_test.py'
+```
+
+The CPU suites passed 56 Python tests with GGML and 34 Crystal examples
+using the joint fitting spec list above. Refit and repeat the full-graph
+checks after changing the model, calibration inputs, ranking or layout.
+Remeasure timings on any change of hardware or kernel.
+
 ## Checks
 
 ```sh

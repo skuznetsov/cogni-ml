@@ -43,17 +43,21 @@ def training_energy(inputs, up, *, half_damped=False):
 
 
 def evaluate(cases, up, native_up, teacher, q6, q4, hybrid):
+    return evaluate_down(cases, up, native_up, teacher, dict(q6=q6, q4=q4, hybrid=hybrid))
+
+
+def evaluate_down(cases, up, native_up, teacher, candidates):
     """Accumulate the full pre-residual FFN error at matching BF16 inputs."""
-    if not cases or any(w.shape != teacher.shape for w in (q6, q4, hybrid)):
+    if not cases or not candidates or any(w.shape != teacher.shape for w in candidates.values()):
         raise ValueError("missing cases or inconsistent down shapes")
     x = np.concatenate(list(cases.values())).astype("f8")
     ref_hidden, hidden = _hidden(x, up), _hidden(x, native_up)
-    sums = np.zeros((len(x), 4), dtype="f8")
+    sums = np.zeros((len(x), 1 + len(candidates)), dtype="f8")
     for start in range(0, len(teacher), 256):
         sl = slice(start, start+256)
         ref = ref_hidden @ teacher[sl].astype("f8").T
         sums[:, 0] += np.sum(ref*ref, axis=1)
-        for i, w in enumerate((q6, q4, hybrid), 1):
+        for i, w in enumerate(candidates.values(), 1):
             err = hidden @ w[sl].astype("f8").T - ref
             sums[:, i] += np.sum(err*err, axis=1)
     if not np.isfinite(sums).all():
@@ -63,7 +67,7 @@ def evaluate(cases, up, native_up, teacher, q6, q4, hybrid):
         ref, *errors = sums[start:start+len(rows)].sum(axis=0)
         if ref <= 0:
             raise ValueError("zero BF16 reference norm")
-        result[key] = dict(zip(("q6", "q4", "hybrid"), map(float, np.sqrt(errors/ref))))
+        result[key] = dict(zip(candidates, map(float, np.sqrt(errors/ref))))
         start += len(rows)
     return result
 
@@ -120,6 +124,15 @@ def trial(physical, layout, splits, weights, source, output, half_damped):
 def run(args):
     from lut8_q4_source import Q4Source
     source = Q4Source(args.library)
+
+    def fit(p, layout, splits, weights):
+        return trial(p, layout, splits, weights, source, args.output, args.half_damped)
+
+    run_trials(args, fit, half_damped=args.half_damped)
+
+
+def run_trials(args, fit, **metadata):
+    """Stream the 17 Q6_K matrices while bounding in-flight work and split overlap."""
     args.output.mkdir(mode=0o700)
     command = [args.reader, args.bf16, args.base, "--down-layout"]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
@@ -153,8 +166,7 @@ def run(args):
                     proc.stdin.flush()
                     weights = [read_matrix(proc.stdout, shape) for shape in
                                [(12288, 3072)]*2 + [(3072, 12288)]*2]
-                    pending.append(pool.submit(trial, p, layout, splits, weights, source,
-                                               args.output, args.half_damped))
+                    pending.append(pool.submit(fit, p, layout, splits, weights))
                     del weights
                 proc.stdin.close()
                 while pending:
@@ -164,19 +176,25 @@ def run(args):
         except BaseException:
             proc.kill()
             raise
-    report = dict(layout=layout, half_damped=args.half_damped, layers=records, splits={k: list(v) for k, v in splits.items()},
+    report = dict(layout=layout, **metadata, layers=records,
+                  splits={k: list(v) for k, v in splits.items()},
                   selected=[r["physical"] for r in records if r["selected"]])
     (args.output / "selection.json").write_text(json.dumps(report, indent=2, allow_nan=False)+"\n")
     print(f'selected={report["selected"]}', flush=True)
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+def trial_parser(description):
+    parser = argparse.ArgumentParser(description=description)
     for key in ("reader", "library", "bf16", "base", "output"):
         parser.add_argument("--"+key, required=True, type=Path)
     for key in ("train", "select", "audit", "test"):
         parser.add_argument("--"+key, nargs="+", required=True, type=Path)
+    parser.add_argument("--jobs", type=int, choices=range(1, 5), default=1)
+    return parser
+
+
+if __name__ == "__main__":
+    parser = trial_parser(__doc__)
     parser.add_argument("--half-damped", action="store_true",
                         help="mix activation energy equally with its across-channel mean")
-    parser.add_argument("--jobs", type=int, choices=range(1, 5), default=1)
     run(parser.parse_args())
