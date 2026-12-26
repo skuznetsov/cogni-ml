@@ -246,6 +246,7 @@ rows, reps = 128, 3
 phase = "both"
 p8_hot : Int32? = nil
 p8_refine = false
+p8_wide = false
 hook : String? = nil
 target_ms = 1000.0
 parser = OptionParser.new do |p|
@@ -259,6 +260,7 @@ parser = OptionParser.new do |p|
   p.on("--phase MODE", "pp, tg or both (default both)") { |v| phase = v }
   p.on("--p8-hot N", "Pair TG with native P8-tail and N prior FP16 rows") { |v| p8_hot = v.to_i }
   p.on("--p8-refine", "Use spare P8 exception records for large rounding errors") { p8_refine = true }
+  p.on("--p8-wide", "Force the 160-byte P8 head layout on the same input") { p8_wide = true }
   p.on("--hook FILE", "Absolute executable path run before each measured sample") { |v| hook = v }
   p.on("--target-ms N", "Calibration target GPU ms (700..1300, default 1000)") { |v| target_ms = v.to_f64 }
   p.on("-h", "--help", "Show help") { puts p; exit }
@@ -278,6 +280,7 @@ begin
     raise ArgumentError.new("Hook must be an absolute executable file") unless path.starts_with?("/") && File.file?(path) && File::Info.executable?(path)
   end
 
+  raise ArgumentError.new("--p8-wide requires --p8-hot") if p8_wide && p8_hot.nil?
   raise ArgumentError.new("--p8-refine requires --p8-hot") if p8_refine && p8_hot.nil?
   if hot = p8_hot
     unless phase == "tg" && hot.in?(0...(sizes.first - 1)) && sizes.first > Dory::Ops::ATTENTION_SPLIT_MIN_POS
@@ -299,11 +302,12 @@ begin
           puts "setup cache_positions=#{max_size} cache_bytes=#{cache.size} cache=f16/private heads=24 " \
                "timing=command_gpu_elapsed raw_clock=CLOCK_MONOTONIC_RAW"
           fill_cache(cache_buffer, max_size)
+          stride = p8_wide ? Dory::P8Codec::ROW_BYTES : Dory::P8Codec::COMPACT_ROW_BYTES
           if hot = p8_hot
             levels = ML::MetalBuffer.from_array(Dory::P8Codec.levels)
-            cold = ML::MetalBuffer.new((max_size - 1 - hot).to_i64 * Dory::P8Codec::COMPACT_ROW_BYTES)
+            cold = ML::MetalBuffer.new((max_size - 1 - hot).to_i64 * stride)
             start = Time.instant
-            Dory::P8Prefix.new(View.new(cold), View.new(levels), compact: true).pack_from!(cache, refine: p8_refine)
+            Dory::P8Prefix.new(View.new(cold), View.new(levels), compact: !p8_wide).pack_from!(cache, refine: p8_refine)
             puts "p8_hot=#{hot} packed_bytes=#{cold.size} pack_ms=#{(Time.instant - start).total_milliseconds.round(3)}"
           end
           sizes.each do |size|
@@ -313,9 +317,10 @@ begin
             if phase != "pp"
               run_case(weights, cache, scratch, "tg", size, 1, reps, hook, target_ms)
               if hot = p8_hot
-                bytes = (size - 1 - hot).to_i64 * Dory::P8Codec::COMPACT_ROW_BYTES
-                prefix = Dory::P8Prefix.new(View.new(cold.not_nil!, 0_i64, bytes), View.new(levels.not_nil!), compact: true)
-                label = p8_refine ? "tg-p8-refined" : "tg-p8"
+                bytes = (size - 1 - hot).to_i64 * stride
+                prefix = Dory::P8Prefix.new(View.new(cold.not_nil!, 0_i64, bytes), View.new(levels.not_nil!), compact: !p8_wide)
+                label = p8_wide ? "tg-p8-wide" : "tg-p8"
+                label += "-refined" if p8_refine
                 run_case(weights, cache, scratch, label, size, 1, reps, hook, target_ms, prefix)
               end
             end

@@ -71,6 +71,39 @@ require "../scripts/dory2_reference/qbit_reconstruction"
     end
   end
 
+  # Exercise exception slots on both sides of half4 and SIMD boundaries.
+  # The three final row kinds have distinctive keys in channel zero so a
+  # sparse query gives the cold edge, hot edge and final row measurable mass.
+  private def p8_long_refined_fixture(compact : Bool) : Array(UInt16)
+    exceptions = {1, 3, 4, 31, 63, 64, 95, 127}
+    scales = {0.0001_f32, 0.125_f32, 3.0_f32, 37.0_f32}
+    Array(UInt16).new(7 * 16 * 128) do |i|
+      channel = i % 128
+      head = i // 128
+      row = head // 16
+      key = head % 16 < 8
+      count = compact ? head % 5 : head % 9
+      slot = exceptions.index(channel)
+      value = if key && channel == 0
+                row >= 4 ? (124 + row).to_f32 : 0.0_f32
+              elsif slot && slot < count && !(key && row >= 4 && slot == count - 1)
+                (slot.even? ? 64.0_f32 : -64.0_f32) * scales[head % 4]
+              else
+                noise = ((channel * 37 + head * 19 + (channel * channel * 13 + head * 7) % 31) % 257 - 128).to_f32
+                noise * scales[head % 4] / 128.0_f32
+              end
+      P8Ref.round_f16(value)
+    end
+  end
+
+  private def p8_probe_row(row : Int32, count : Int32, cold : Int32, targeted : Bool) : Int32
+    return row % 7 unless targeted
+    return 4 if row == cold - 1
+    return 5 if row == cold
+    return 6 if row == count - 1
+    row % 4
+  end
+
   private def p8_guard(buffer : ML::MetalBuffer, payload_bytes : Int32) : Nil
     bytes = buffer.contents.as(UInt8*)
     P8_PAD.times do |i|
@@ -85,7 +118,7 @@ require "../scripts/dory2_reference/qbit_reconstruction"
     buffer
   end
 
-  private def p8_unpack_probe(source : Array(UInt16), restored : Array(UInt16), packed : Bytes, compact : Bool) : Nil
+  private def p8_unpack_probe(restored : Array(UInt16), packed : Bytes, compact : Bool) : Nil
     buffers = [] of ML::MetalBuffer
     begin
       input = p8_guarded(packed.size)
@@ -93,7 +126,7 @@ require "../scripts/dory2_reference/qbit_reconstruction"
       (input.contents.as(UInt8*) + P8_PAD).copy_from(packed.to_unsafe, packed.size)
       levels = ML::MetalBuffer.from_array(P8Codec.levels)
       buffers << levels
-      output = p8_guarded(source.size * 2)
+      output = p8_guarded(restored.size * 2)
       buffers << output
       cmd = ML::Metal::CommandBuffer.new
       enc = ML::Metal::ComputeEncoder.new(cmd)
@@ -105,8 +138,8 @@ require "../scripts/dory2_reference/qbit_reconstruction"
         enc.set_pipeline(pipe)
         P8View.new(input, P8_PAD.to_i64, packed.size.to_i64).bind(enc, 0)
         P8View.new(levels).bind(enc, 1)
-        P8View.new(output, P8_PAD.to_i64, (source.size * 2).to_i64).bind(enc, 2, ML::Metal::BufferAccess::Write)
-        enc.dispatch_threadgroups({source.size // 128, 1, 1}, {32, 1, 1})
+        P8View.new(output, P8_PAD.to_i64, (restored.size * 2).to_i64).bind(enc, 2, ML::Metal::BufferAccess::Write)
+        enc.dispatch_threadgroups({restored.size // 128, 1, 1}, {32, 1, 1})
       ensure
         enc.end_encoding
       end
@@ -114,7 +147,7 @@ require "../scripts/dory2_reference/qbit_reconstruction"
       actual = (output.contents.as(UInt8*) + P8_PAD).as(UInt16*)
       restored.size.times { |i| actual[i].should eq(restored[i]) }
       p8_guard(input, packed.size)
-      p8_guard(output, source.size * 2)
+      p8_guard(output, restored.size * 2)
     ensure
       buffers.reverse_each &.release
     end
@@ -123,7 +156,8 @@ require "../scripts/dory2_reference/qbit_reconstruction"
   # Replicate the seven-row fixture across an uneven cold prefix and hot
   # suffix. The dense control uses the independently reconstructed FP16 rows.
   private def p8_attention_probe(weights : ML::Dory2::Metal::Weights, source : Array(UInt16),
-                                 restored : Array(UInt16), packed : Bytes, count : Int32, cold : Int32, compact : Bool) : Nil
+                                 restored : Array(UInt16), packed : Bytes, count : Int32, cold : Int32, compact : Bool,
+                                 targeted : Bool = false) : Nil
     buffers = [] of ML::MetalBuffer
     begin
       row_bytes = compact ? P8Codec::COMPACT_ROW_BYTES : P8Codec::ROW_BYTES
@@ -131,7 +165,10 @@ require "../scripts/dory2_reference/qbit_reconstruction"
       packed_buf = p8_guarded(packed_bytes)
       buffers << packed_buf
       dest = packed_buf.contents.as(UInt8*) + P8_PAD
-      cold.times { |r| (dest + r * row_bytes).copy_from(packed.to_unsafe + (r % 7) * row_bytes, row_bytes) }
+      cold.times do |r|
+        row = p8_probe_row(r, count, cold, targeted)
+        (dest + r * row_bytes).copy_from(packed.to_unsafe + row * row_bytes, row_bytes)
+      end
       levels = ML::MetalBuffer.from_array(P8Codec.levels)
       buffers << levels
       hot_bytes = (count - cold) * 4096
@@ -142,17 +179,52 @@ require "../scripts/dory2_reference/qbit_reconstruction"
       hot_ptr = (hot.contents.as(UInt8*) + P8_PAD).as(UInt16*)
       dense_ptr = (dense.contents.as(UInt8*) + P8_PAD).as(UInt16*)
       count.times do |r|
+        row = p8_probe_row(r, count, cold, targeted)
         dense_src = r < cold ? restored.to_unsafe : source.to_unsafe
-        (dense_ptr + r * 2048).copy_from(dense_src + (r % 7) * 2048, 2048)
+        (dense_ptr + r * 2048).copy_from(dense_src + row * 2048, 2048)
         if r >= cold
-          (hot_ptr + (r - cold) * 2048).copy_from(source.to_unsafe + (r % 7) * 2048, 2048)
+          (hot_ptr + (r - cold) * 2048).copy_from(source.to_unsafe + row * 2048, 2048)
         end
       end
 
       input_values = Array(Float32).new(11264, 0.0_f32)
-      3072.times { |i| input_values[i] = ((i * 73 + i // 11) % 1009 - 504).to_f32 / 509.0_f32 }
+      if targeted
+        24.times do |h|
+          128.times do |d|
+            i = h * 128 + d
+            input_values[i] = ((i * 73 + i // 11) % 1009 - 504).to_f32 * 0.0000002_f32
+          end
+          input_values[h * 128] = 1.0_f32 + (h % 3).to_f32 / 32.0_f32
+        end
+        # Confirm the three edge rows all contribute to the dense oracle.
+        # Evaluate the first query for each KV head against the seven row kinds.
+        8.times do |head|
+          # Repeated rows 0..3 occur in both spans. Only the cold copies
+          # have been quantized, so score both versions independently.
+          scores = [restored, source].map do |data|
+            Array(Float64).new(7) do |row|
+              dot = 0.0_f64
+              128.times do |d|
+                dot += input_values[head * 3 * 128 + d].to_f64 * P8Half.fp16_to_f32(data[row * 2048 + head * 128 + d]).to_f64
+              end
+              Math.exp(dot * 0.08838834764831845)
+            end
+          end
+          weight = ->(r : Int32) {
+            row = p8_probe_row(r, count, cold, true)
+            scores[r < cold ? 0 : 1][row]
+          }
+          mass = count.times.sum { |r| weight.call(r) }
+          {cold - 1, cold, count - 1}.each do |r|
+            (weight.call(r) / mass).should be > 0.1_f64
+          end
+        end
+      else
+        3072.times { |i| input_values[i] = ((i * 73 + i // 11) % 1009 - 504).to_f32 / 509.0_f32 }
+      end
+      final_row = p8_probe_row(count - 1, count, cold, targeted)
       2048.times do |i|
-        input_values[3072 + i] = P8Half.fp16_to_f32(source[((count - 1) % 7) * 2048 + i])
+        input_values[3072 + i] = P8Half.fp16_to_f32(source[final_row * 2048 + i])
       end
       input = ML::MetalBuffer.from_array(input_values)
       buffers << input
@@ -235,6 +307,18 @@ require "../scripts/dory2_reference/qbit_reconstruction"
         pending!("Metal device unavailable") unless ML::Metal::Device.init!
         weights = ML::Dory2::Metal::Weights.new(path)
         {false, true}.each do |compact|
+          # Read all 256 Gaussian levels, including codes not selected by
+          # the fixtures. Unit sigma and zero mean isolate the staged LUT.
+          stride = compact ? P8Codec::COMPACT_HEAD_BYTES : P8Codec::HEAD_BYTES
+          codes = Bytes.new(2 * stride)
+          2.times do |head|
+            offset = head * stride
+            128.times { |i| codes[offset + i] = (head * 128 + i).to_u8 }
+            IO::ByteFormat::LittleEndian.encode(1.0_f32, codes[offset + 132, 4])
+            codes[offset + 136, compact ? 4 : 8].fill(255_u8)
+          end
+          p8_unpack_probe(P8Codec.levels.map { |level| P8Ref.round_f16(level) }, codes, compact)
+
           source = p8_fixture(compact)
           restored = source.dup
           P8Ref.reconstruct!(Slice.new(restored.to_unsafe, restored.size), 7, 16, 0, 16, 8, keep_outliers: true)
@@ -247,7 +331,7 @@ require "../scripts/dory2_reference/qbit_reconstruction"
             end
             tail_counts.uniq.sort.should eq([0, 1, 2, 3, 4])
           end
-          p8_unpack_probe(source, restored, packed, compact)
+          p8_unpack_probe(restored, packed, compact)
           { {4097, 4089}, {4111, 4098}, {16387, 16375}, {16400, 16385}, {262144, 262137} }.each do |(count, cold)|
             p8_attention_probe(weights, source, restored, packed, count, cold, compact)
           end
@@ -291,8 +375,46 @@ require "../scripts/dory2_reference/qbit_reconstruction"
             extra += refined_count - original_count
           end
           extra.should be > 0
-          p8_unpack_probe(source, restored, packed, compact)
+          p8_unpack_probe(restored, packed, compact)
           p8_attention_probe(weights, source, restored, packed, 4111, 4098, compact)
+        end
+
+        # Exercise the long decode path with a cold/hot transition just
+        # before a 256-key block, near the 16K boundary, and with a partial
+        # final block. The selected edge rows carry significant softmax mass.
+        {false, true}.each do |compact|
+          source = p8_long_refined_fixture(compact)
+          plain = source.dup
+          restored = source.dup
+          P8Ref.reconstruct!(Slice.new(plain.to_unsafe, plain.size), 7, 16, 0, 16, 8, keep_outliers: true)
+          P8Ref.reconstruct!(Slice.new(restored.to_unsafe, restored.size), 7, 16, 0, 16, 8,
+            keep_outliers: true, refine: true)
+          head_bytes = compact ? P8Codec::COMPACT_HEAD_BYTES : P8Codec::HEAD_BYTES
+          row_bytes = compact ? P8Codec::COMPACT_ROW_BYTES : P8Codec::ROW_BYTES
+          capacity = compact ? 4 : 8
+          original = Bytes.new(7 * row_bytes)
+          packed = Bytes.new(7 * row_bytes)
+          P8Codec.pack!(Slice.new(source.to_unsafe, source.size), original, compact: compact)
+          P8Codec.pack!(Slice.new(source.to_unsafe, source.size), packed, compact: compact, refine: true)
+          most_tails = 0
+          added = 0
+          (7 * 16).times do |head|
+            offset = head * head_bytes + 136
+            before = (0...capacity).count { |i| original[offset + i] != 255_u8 }
+            after = (0...capacity).count { |i| packed[offset + i] != 255_u8 }
+            after.should be >= before
+            most_tails = Math.max(most_tails, before)
+            added += after - before
+          end
+          most_tails.should eq(capacity)
+          added.should be > 0
+          restored.each_with_index do |bits, i|
+            bits.should eq(source[i]) if bits != plain[i]
+          end
+          p8_unpack_probe(restored, packed, compact)
+          { {16384, 16127}, {16387, 16385}, {16641, 16385} }.each do |(count, cold)|
+            p8_attention_probe(weights, source, restored, packed, count, cold, compact, targeted: true)
+          end
         end
       ensure
         weights.try &.close

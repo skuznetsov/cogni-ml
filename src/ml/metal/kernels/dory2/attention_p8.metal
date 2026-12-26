@@ -16,8 +16,19 @@
 #define DORY2_P8_UNPACK dory2_p8_unpack
 #define DORY2_P8_SPLIT dory2_attention_p8_split
 #endif
+
+// Both entry points dispatch exactly one SIMD32 per threadgroup. Share the
+// full FP32 table across the two vectors of every cold row in this block.
+static inline void dory2_p8_stage_levels(device const float *source,
+                                          threadgroup float *levels, uint lane) {
+    #pragma unroll
+    for (uint i = lane; i < 256u; i += 32u)
+        levels[i] = source[i];
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+}
+
 static inline half4 dory2_p8_unpack_lane(device const uchar *packed,
-                                           device const float *levels, uint lane) {
+                                           threadgroup const float *levels, uint lane) {
     // The CPU reconstructs mean + round_f32(sigma * level), then rounds
     // the sum to binary16. Do not contract the multiply and add.
     #pragma METAL fp contract(off)
@@ -26,45 +37,55 @@ static inline half4 dory2_p8_unpack_lane(device const uchar *packed,
                                 levels[(word >> 8u) & 255u],
                                 levels[(word >> 16u) & 255u],
                                 levels[word >> 24u]);
-    const uint2 moment_bits = *((device const uint2 *)(packed + 128u));
-    const float2 moments = as_type<float2>(moment_bits);
+    // A packed head is 16-byte aligned. Its header contains both moments
+    // and either four compact exceptions or all eight wide indices.
+    const uint4 header = *((device const uint4 *)(packed + 128u));
+    const float2 moments = as_type<float2>(header.xy);
     const float4 product = moments.y * level;
     const float4 reconstructed = moments.x + product;
     ushort4 bits = as_type<ushort4>(half4(reconstructed));
 
+    // One SIMD group shares the sorted exception list. A 255 padding byte
+    // cannot match a channel and trailing padding ends the list.
+    if (header.z != 0xffffffffu) {
+        const ushort4 channels = ushort4(lane * 4u) + ushort4(0, 1, 2, 3);
+        const uchar4 indices = as_type<uchar4>(header.z);
 #if defined(DORY2_P8_COMPACT) && DORY2_P8_COMPACT
-    const uint2 exceptions = *((device const uint2 *)(packed + 136u));
-    for (uint i = 0u; i < 4u; ++i) {
-        const uint channel = (exceptions.x >> (8u * i)) & 255u;
-        if (channel == 255u) break;
-        if ((channel >> 2u) == lane) {
-            const uint low = (word >> (8u * (channel & 3u))) & 255u;
-            const uint high = (exceptions.y >> (8u * i)) & 255u;
-            bits[channel & 3u] = (ushort)((high << 8u) | low);
-        }
-    }
+        // Each lane can own several exceptions. Merge their exact half
+        // bits with fixed channel selects instead of a dynamic half4 write.
+        const ushort4 low = ushort4(as_type<uchar4>(word));
+        const ushort4 high = ushort4(as_type<uchar4>(header.w)) << 8u;
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i)
+            bits = select(bits, low | high[i], channels == ushort(indices[i]));
 #else
-    // Indices are in channel order within this vector. Padding is 255, which
-    // cannot match a lane. Substitute the original bits before any dot product.
-    const uint2 indices = *((device const uint2 *)(packed + 136u));
-    for (uint i = 0u; i < 8u; ++i) {
-        const uint index = (indices[i >> 2u] >> (8u * (i & 3u))) & 255u;
-        if (index == 255u) break;
-        if ((index >> 2u) == lane) {
-            bits[index & 3u] = ((device const ushort *)(packed + 144u))[i];
+        const ushort4 first = *((device const ushort4 *)(packed + 144u));
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i)
+            bits = select(bits, ushort4(first[i]), channels == ushort(indices[i]));
+        // Refinement fills at most four slots. Only additional mandatory
+        // outliers require the second group of original halves.
+        if (header.w != 0xffffffffu) {
+            const uchar4 extra = as_type<uchar4>(header.w);
+            const ushort4 last = *((device const ushort4 *)(packed + 152u));
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i)
+                bits = select(bits, ushort4(last[i]), channels == ushort(extra[i]));
         }
-    }
 #endif
+    }
     return as_type<half4>(bits);
 }
 
 // Diagnostic interface. One SIMD group per packed vector, with
 // 32 consecutive half4 outputs per group.
 kernel void DORY2_P8_UNPACK(device const uchar *packed [[buffer(0)]],
-                            device const float *levels [[buffer(1)]],
+                            device const float *source_levels [[buffer(1)]],
                             device half4 *out [[buffer(2)]],
                             uint group [[threadgroup_position_in_grid]],
                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float levels[256];
+    dory2_p8_stage_levels(source_levels, levels, lane);
     out[(size_t)group * 32u + lane] =
         dory2_p8_unpack_lane(packed + (size_t)group * DORY2_P8_HEAD_BYTES, levels, lane);
 }
@@ -74,7 +95,7 @@ kernel void DORY2_P8_UNPACK(device const uchar *packed [[buffer(0)]],
 template<bool Packed>
 static inline void dory2_p8_load_pair(device const uchar *cold,
                                       device const half4 *hot,
-                                      device const float *levels, uint row,
+                                      threadgroup const float *levels, uint row,
                                       uint cold_rows, uint kv_head, uint lane,
                                       thread float4 &key, thread float4 &value) {
     if (Packed) {
@@ -88,35 +109,16 @@ static inline void dory2_p8_load_pair(device const uchar *cold,
     }
 }
 
-// Preserve the GQA key order and the four-key lookahead within each span.
+// Consume each decoded pair immediately. Looking ahead four keys, as in
+// dense GQA, keeps four sets of values and scores live during unpacking.
 // Packed and hot spans share the same running softmax state.
 template<bool Packed>
 static inline void dory2_p8_attention_span(float4 query0, float4 query1, float4 query2,
                                            device const uchar *cold, device const half4 *hot,
-                                           device const float *levels, uint cold_rows,
+                                           threadgroup const float *levels, uint cold_rows,
                                            uint kv_head, uint lane, uint begin, uint end,
                                            thread Dory2GqaAttentionState &state) {
-    uint t = begin;
-    for (; t + 4u <= end; t += 4u) {
-        float scores0[4], scores1[4], scores2[4];
-        float4 values[4];
-        #pragma unroll
-        for (uint i = 0u; i < 4u; ++i) {
-            float4 key;
-            dory2_p8_load_pair<Packed>(cold, hot, levels, t + i, cold_rows,
-                                       kv_head, lane, key, values[i]);
-            scores0[i] = simd_sum(dot(query0, key)) * 0.08838834764831845f;
-            scores1[i] = simd_sum(dot(query1, key)) * 0.08838834764831845f;
-            scores2[i] = simd_sum(dot(query2, key)) * 0.08838834764831845f;
-        }
-        #pragma unroll
-        for (uint i = 0u; i < 4u; ++i) {
-            dory2_attention_step(scores0[i], values[i], state.head0.peak, state.head0.denom, state.head0.acc);
-            dory2_attention_step(scores1[i], values[i], state.head1.peak, state.head1.denom, state.head1.acc);
-            dory2_attention_step(scores2[i], values[i], state.head2.peak, state.head2.denom, state.head2.acc);
-        }
-    }
-    for (; t < end; ++t) {
+    for (uint t = begin; t < end; ++t) {
         float4 key, value;
         dory2_p8_load_pair<Packed>(cold, hot, levels, t, cold_rows,
                                    kv_head, lane, key, value);
@@ -136,7 +138,7 @@ kernel void DORY2_P8_SPLIT(device const float4 *q [[buffer(0)]],
                                       device float4 *partials [[buffer(2)]],
                                       constant uint &pos [[buffer(3)]],
                                       device const uchar *cold [[buffer(4)]],
-                                      device const float *levels [[buffer(5)]],
+                                      device const float *source_levels [[buffer(5)]],
                                       constant uint &cold_rows [[buffer(6)]],
                                       uint3 group [[threadgroup_position_in_grid]],
                                       uint lane [[thread_index_in_simdgroup]]) {
@@ -145,6 +147,7 @@ kernel void DORY2_P8_SPLIT(device const float4 *q [[buffer(0)]],
     const uint begin = count * part / dory2_attention_parts + block * 256u;
     const uint end = min(begin + 256u, count * (part + 1u) / dory2_attention_parts);
     if (begin >= end) return;
+    threadgroup float levels[256];
     const uint h = kv_head * 3u;
     const uint qbase = h * 32u + lane;
     const float4 query0 = q[qbase], query1 = q[qbase + 32u], query2 = q[qbase + 64u];
@@ -154,9 +157,11 @@ kernel void DORY2_P8_SPLIT(device const float4 *q [[buffer(0)]],
         {float4(0.0f), -INFINITY, 0.0f}
     };
     const uint cold_end = min(end, cold_rows);
-    if (begin < cold_end)
+    if (begin < cold_end) {
+        dory2_p8_stage_levels(source_levels, levels, lane);
         dory2_p8_attention_span<true>(query0, query1, query2, cold, hot, levels,
                                      cold_rows, kv_head, lane, begin, cold_end, state);
+    }
     const uint hot_begin = max(begin, cold_rows);
     if (hot_begin < end)
         dory2_p8_attention_span<false>(query0, query1, query2, cold, hot, levels,

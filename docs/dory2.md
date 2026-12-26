@@ -511,10 +511,22 @@ unpacks one key and value for three query heads in registers, preserving
 the 16 partitions, 256-key blocks and FP32 merge order. No dense cold
 buffer is materialized during decode.
 
+Each SIMD32 group stages the 256 Gaussian levels in 1 KiB of threadgroup
+memory once per block containing cold rows. All lanes read the same
+16-byte header for a head. Four fixed channel comparisons per exception
+restore the original FP16 bits, including multiple exceptions in a lane.
+Wide heads fetch the second set of four halves only when it is populated.
+The kernel consumes each K/V pair before decoding the next one. This
+reduces the number of values and scores kept live across unpacking.
+The FP32 multiply and add remain separate before rounding to FP16.
+
 Build the probes as in [Full attention through 256K](#full-attention-through-256k).
 Use a comma-separated prompt in `DORY_IDS` and at least 128 free positions.
 The last replay argument is the number of entire slots to retain in FP16.
 Add `--p8-refine` to the attention benchmark for the refined variant.
+Add `--p8-wide` to force 160-byte heads on the same input. The default
+benchmark uses 144-byte heads. The production session still chooses the
+layout per slot.
 
 ```sh
 for protect in 0 2; do
@@ -777,10 +789,67 @@ DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 240 16384 \
 
 #### Isolated decode cost
 
-On M2 Max, one synthetic TG1 attention visit with 1024 preceding hot
-rows gave the results below. All winners ran at 1398 MHz and 100% GPU
-busy. Each is the fastest of three eligible repetitions after the same
-idle checks and 1370 MHz filter as the dense profiler. This input uses
+The following M2 Max measurements compare the earlier P8 decoder
+(`54e33ca7`) with the staged LUT, fixed exception selects and single-pair
+loop above. Each row times one full TG1 attention call with 1,024 prior
+FP16 rows and a refined P8 prefix. The deterministic inputs, FP32 levels,
+exception policy, append, split, fold and merge are unchanged. Setup,
+packing and the other model operations are outside the timed command.
+
+| Positions | Layout | Earlier ms (rep, MHz) | New ms (rep, MHz) | Speedup | Eligible earlier / new |
+|---:|:---|---:|---:|---:|---:|
+| 16,384 | Compact | 0.689717 (1, 1398.0) | 0.518695 (3, 1380.3) | 1.33× | 3/3, 3/3 |
+| 65,536 | Compact | 2.581013 (3, 1398.0) | 1.403725 (2, 1389.5) | 1.84× | 3/3, 3/3 |
+| 65,536 | Wide | 3.549318 (3, 1398.0) | 1.583346 (2, 1392.1) | 2.24× | 3/3, 3/3 |
+| 262,144 | Compact | 8.522847 (1, 1398.0) | 5.048740 (3, 1380.3) | 1.69× | 3/3, 1/3 |
+
+Each entry is the fastest eligible sample in a three-repetition series.
+Three fresh device utilization readings at or below 12% preceded each
+sample. All winners were 100% busy and cleared 1370 MHz. The wide 64K
+run and the repeated compact 64K and 256K runs allowed a longer wait for
+the same idle condition. The initial compact 64K series had no eligible sample
+and the initial 256K series failed the idle check. Use `--p8-refine` for
+all four cases and add `--p8-wide` for the wide row. The synthetic input
+has no mandatory outliers. Refinement requests up to four exceptions
+per head. The wide run forces the layout on that same input. For each
+size the P8 output checksum was unchanged across implementations.
+At 64K the paired dense FP16 control still took only 0.963570 ms
+(rep 3, 1385.3 MHz, three eligible) in the new compact run.
+
+Two additional P8-only comparisons used the same clock, idle and timing
+rules. Each timed command used the production attention entry point.
+Both pairs had matching checksums and 100% GPU busy time.
+
+* A separate 256K probe tiled the first 2,944 captured FP16 rows of
+  slot 1 across the cache before packing the compact refined prefix.
+  The query and append remained synthetic. The best of three eligible
+  runs on each side fell from 8.708896 ms (rep 3) to 4.984192 ms (rep 2),
+  both at 1398 MHz. This tests the distribution of real KV values on
+  repeated data. It does not measure a 256K model prefill.
+* Without refinement on the 64K synthetic input, the compact path went
+  from 1.931709 ms (rep 3, 1398 MHz, three eligible) to 1.419340 ms
+  (rep 2, 1393.1 MHz, two eligible). This checks the empty exception path.
+
+The [attention spec](../spec/dory2_p8_attention_spec.cr) checks all 256
+level codes, both layouts, padding and up to eight original halves.
+It compares all 3,072 output words against dense attention over separately
+reconstructed KV up to 262,144 positions. In additional refined cases
+at 16,384, 16,387 and 16,641 positions, the last cold row, first hot row
+and append position each have over 10% of the attention mass for the
+first query of every KV head.
+
+The English, Python and 16K C++ model replays matched all 50,331,648
+materialized P8 logits bit for bit. All 384 greedy choices agreed with
+dense FP16 KV on Q4_K_M weights. The English and Python runs also agreed
+with BF16 on all 256 greedy choices. This round did not repeat the BF16
+comparison for C++. Both free-running depot lookups returned the expected
+digits and stopped. The P8 format itself remains lossy.
+
+Before this optimization one synthetic TG1 attention visit on M2 Max
+with 1,024 preceding hot rows gave the results below. All winners ran
+at 1398 MHz and 100% GPU busy. Each is the fastest of three eligible
+repetitions after the same idle checks and 1370 MHz filter as the dense
+profiler. This input uses
 bounded synthetic values with no compulsory exceptions. Timings include
 KV append and merge, excluding the one-time conversion and all other
 model operations.
@@ -794,9 +863,8 @@ model operations.
 Two additional 65,536-position series used `--p8-refine`. The best
 eligible refined visits were 2.613446 ms at 1387.7 MHz and 2.607221 ms
 at 1388.1 MHz, each at 100% GPU busy with two eligible repetitions out
-of three. Neither paired dense series cleared 1370 MHz, so there is
-no matched refined-to-dense speed ratio. The table above measures
-unrefined P8 in separate runs.
+of three. Neither historical paired dense series cleared 1370 MHz.
+The table immediately above measures unrefined P8 in separate runs.
 
 None of the twelve full-model 16K timing repetitions with the original
 wide experiment met the clock floor. These isolated timings cannot

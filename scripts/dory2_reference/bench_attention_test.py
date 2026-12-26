@@ -117,6 +117,10 @@ class AttentionBenchTests(unittest.TestCase):
         self.assertEqual(bench.phases_for("tg", 129, 0), ("tg", "tg-p8"))
         self.assertEqual(bench.phases_for("tg", 129, 127), ("tg", "tg-p8"))
         self.assertEqual(bench.phases_for("tg", 4096, 1024, True), ("tg", "tg-p8-refined"))
+        self.assertEqual(bench.phases_for("tg", 4096, 1024, wide=True), ("tg", "tg-p8-wide"))
+        self.assertEqual(bench.phases_for("tg", 4096, 1024, True, wide=True), ("tg", "tg-p8-wide-refined"))
+        with self.assertRaises(ValueError):
+            bench.phases_for("tg", 4096, None, wide=True)
         with self.assertRaises(ValueError):
             bench.phases_for("tg", 4096, None, True)
         for phase, size, hot in (("pp", 4096, 0), ("tg", 128, 0), ("tg", 129, -1), ("tg", 129, 128)):
@@ -149,6 +153,9 @@ class AttentionBenchTests(unittest.TestCase):
                 bench.validate_hooks(log, "tg", 129, 12, ("tg", "tg-p8"), 2)
         setup = "p8_hot=127 packed_bytes=2304 pack_ms=1.25"
         bench.validate_p8_setup(setup, 129, 127)
+        bench.validate_p8_setup(setup.replace("2304", "2560"), 129, 127, wide=True)
+        with self.assertRaises(ValueError):
+            bench.validate_p8_setup(setup, 129, 127, wide=True)
         for output in ("", setup + "\n" + setup, setup.replace("127", "126"),
                        setup.replace("2304", "2560"), setup.replace("2304", "4608"), setup.replace("1.25", "nan"),
                        setup.replace("1.25", "1_25"), setup + " extra=1"):
@@ -183,6 +190,7 @@ class AttentionBenchTests(unittest.TestCase):
     def test_cli_rejects_invalid_p8_and_reports_each_phase(self):
         base = ["bench", "--model", "/tmp/model", "--sizes", "129,256"]
         for options in (("--phase", "tg", "--p8-refine"),
+                        ("--phase", "tg", "--p8-wide"),
                         ("--phase", "pp", "--p8-hot", "0"),
                         ("--phase", "tg", "--p8-hot", "128"),
                         ("--phase", "tg", "--p8-hot", "-1"),

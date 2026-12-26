@@ -27,15 +27,18 @@ def decimal_value(value):
     return float(value)
 
 
-def phases_for(phase, size, p8_hot, refine=False):
+def phases_for(phase, size, p8_hot, refine=False, *, wide=False):
     """Return the native series order for one context length."""
     if p8_hot is None:
+        if wide:
+            raise ValueError("--p8-wide requires --p8-hot")
         if refine:
             raise ValueError("--p8-refine requires --p8-hot")
         return (phase,)
     if phase != "tg" or size < 129 or not 0 <= p8_hot <= size - 2:
         raise ValueError("--p8-hot requires --phase tg, a smallest size >=129, and 0 <= N <= smallest size - 2")
-    return ("tg", "tg-p8-refined" if refine else "tg-p8")
+    label = "tg-p8-wide" if wide else "tg-p8"
+    return ("tg", label + "-refined" if refine else label)
 
 
 def parse_series(output, phases, size, rows, reps):
@@ -161,7 +164,7 @@ def validate_hooks(log, phase, size, limit, phases, reps):
     return results
 
 
-def validate_p8_setup(output, size, hot):
+def validate_p8_setup(output, size, hot, *, wide=False):
     """Confirm the native process packed the requested prefix once."""
     lines = [line for line in output.splitlines() if line.lstrip().startswith("p8_hot")]
     if len(lines) != 1:
@@ -173,17 +176,17 @@ def validate_p8_setup(output, size, hot):
             raise ValueError("invalid fields")
         if (not data["p8_hot"].isascii() or not data["p8_hot"].isdecimal() or
                 not data["packed_bytes"].isascii() or not data["packed_bytes"].isdecimal() or
-                int(data["p8_hot"]) != hot or int(data["packed_bytes"]) != (size - 1 - hot) * 2304 or
+                int(data["p8_hot"]) != hot or int(data["packed_bytes"]) != (size - 1 - hot) * (2560 if wide else 2304) or
                 not math.isfinite(decimal_value(data["pack_ms"]))):
             raise ValueError("inconsistent prefix size or packing time")
     except (KeyError, TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"Invalid P8 setup: {lines[0]} ({exc})") from exc
 
 
-def measure_series(binary, model, phase, size, rows, reps, min_mhz, max_gpu_pct, p8_hot=None, *, refine=False):
+def measure_series(binary, model, phase, size, rows, reps, min_mhz, max_gpu_pct, p8_hot=None, *, refine=False, wide=False):
     # Each process owns one context length. The hook requires fresh idle
     # readings before every timed repetition, including both paired phases.
-    phases = phases_for(phase, size, p8_hot, refine)
+    phases = phases_for(phase, size, p8_hot, refine, wide=wide)
     gpu_preflight(f"attention_{phase}", size, max_gpu_pct)
     with tempfile.TemporaryDirectory(prefix="dory2-attention-") as directory:
         hook, log = make_hook(directory, phase, size, max_gpu_pct)
@@ -194,6 +197,8 @@ def measure_series(binary, model, phase, size, rows, reps, min_mhz, max_gpu_pct,
             cmd.extend(["--p8-hot", str(p8_hot)])
         if refine:
             cmd.append("--p8-refine")
+        if wide:
+            cmd.append("--p8-wide")
         with gpu_clock.observe() as clock:
             run = subprocess.run(cmd, env={**os.environ, "RUN_SAFE_PASSTHROUGH_STDIO": "1"},
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -204,7 +209,7 @@ def measure_series(binary, model, phase, size, rows, reps, min_mhz, max_gpu_pct,
                                "\n".join(run.stdout.splitlines()[-20:]))
         hooks = validate_hooks(hook_log, phase, size, max_gpu_pct, phases, reps)
         if p8_hot is not None:
-            validate_p8_setup(run.stdout, size, p8_hot)
+            validate_p8_setup(run.stdout, size, p8_hot, wide=wide)
         samples = parse_series(run.stdout, phases, size, rows if phase == "pp" else 1, reps)
         for label, rep, readings in hooks:
             print(f"# preflight phase={label} size={size} rep={rep} device_pct={readings}",
@@ -227,6 +232,8 @@ def main():
                         help="Pair TG with P8 cold prefix and N preceding FP16 rows")
     parser.add_argument("--p8-refine", action="store_true",
                         help="Use spare P8 exception records for large rounding errors")
+    parser.add_argument("--p8-wide", action="store_true",
+                        help="Force the 160-byte P8 head layout on the same input")
     parser.add_argument("--rows", type=int, default=128, help="PP rows, a multiple of 32 in 32..2048")
     parser.add_argument("--reps", type=int, default=3)
     parser.add_argument("--min-mhz", type=float, default=1370)
@@ -242,7 +249,7 @@ def main():
     if not sizes or sizes != sorted(set(sizes)) or not all(min_size <= n <= 262144 for n in sizes):
         parser.error(f"--sizes must be increasing and in {min_size}..262144")
     try:
-        phases_for(args.phase, sizes[0], args.p8_hot, args.p8_refine)
+        phases_for(args.phase, sizes[0], args.p8_hot, args.p8_refine, wide=args.p8_wide)
     except ValueError as exc:
         parser.error(str(exc))
     if not 1 <= args.reps <= 100 or not 0 <= args.max_gpu_pct <= 100:
@@ -254,7 +261,8 @@ def main():
     for size in sizes:
         try:
             series = measure_series(args.binary.resolve(), args.model.resolve(), args.phase,
-                                    size, args.rows, args.reps, args.min_mhz, args.max_gpu_pct, args.p8_hot, refine=args.p8_refine)
+                                    size, args.rows, args.reps, args.min_mhz, args.max_gpu_pct, args.p8_hot,
+                                    refine=args.p8_refine, wide=args.p8_wide)
         except (OSError, RuntimeError, ValueError) as exc:
             raise SystemExit(str(exc)) from exc
         for phase, ((best, eligible), samples) in series.items():
