@@ -2,7 +2,8 @@
 
 The packed layout is a 1024-byte little-endian half2 table, one selector
 per 32 values, then pairs of 32-value groups packed into low/high nibbles.
-The down projection always uses the original dequantized native weights.
+The control always uses the original native down projection. A candidate
+may supply a separately decoded down matrix.
 """
 from collections.abc import Mapping
 from numbers import Integral, Real
@@ -76,7 +77,7 @@ def _case_key(key):
             and key[1] >= 0)
 
 
-def score_cases(cases, *, up_bf, down_bf, up_q4, down_q4, up_lut, row_batch=256):
+def score_cases(cases, *, up_bf, down_bf, up_q4, down_q4, up_lut, row_batch=256, down_lut=None):
     """Score each (prompt, logical visit) on its own exact captured inputs.
 
     up_q4 and down_q4 are dequantized native weights. The native down
@@ -92,8 +93,9 @@ def score_cases(cases, *, up_bf, down_bf, up_q4, down_q4, up_lut, row_batch=256)
         raise ValueError("row_batch must be positive")
     ub, uq = _matrix(up_bf, "up_bf"), _matrix(up_q4, "up_q4")
     db, dq = _matrix(down_bf, "down_bf"), _matrix(down_q4, "down_q4")
+    dl = dq if down_lut is None else _matrix(down_lut, "down_lut")
     hidden, width = ub.shape
-    if uq.shape != ub.shape or db.shape != dq.shape or db.shape[1] != hidden:
+    if uq.shape != ub.shape or db.shape != dq.shape or dl.shape != db.shape or db.shape[1] != hidden:
         raise ValueError("inconsistent FFN matrix shapes")
     layout = _layout(up_lut, ub.shape)
     keys, xs, spans, offset = [], [], [], 0
@@ -130,7 +132,8 @@ def score_cases(cases, *, up_bf, down_bf, up_q4, down_q4, up_lut, row_batch=256)
                 q = _finite_rows(dq[start:stop], "down_q4")
                 ref = acts[0] @ b.T
                 base = acts[1] @ q.T
-                lut = acts[2] @ q.T
+                d = q if dl is dq else _finite_rows(dl[start:stop], "down_lut")
+                lut = acts[2] @ d.T
                 for i, span in enumerate(spans):
                     r = ref[span]
                     sums[i, 0] += np.sum(r * r)
@@ -196,3 +199,16 @@ def gate_scores(scores, expected_cases):
                 "per_case": per_case}
     except (TypeError, ValueError, OverflowError):
         return reject("invalid gate input")
+
+
+def decision(scores, expected):
+    """Record both gates separately, requiring exact case coverage overall."""
+    result = {}
+    for split, keys in expected.items():
+        subset = {k: scores[k] for k in keys if k in scores}
+        gate = gate_scores(subset, keys)
+        result[split] = dict(accepted=gate["accepted"], reason=gate["reason"],
+                             scores=[dict(prompt=k[0], visit=k[1], **v) for k, v in subset.items()])
+    ok = (set(scores) == set(expected["select"] + expected["audit"])
+          and all(v["accepted"] for v in result.values()))
+    return dict(format="lut8" if ok else "q4_k", **result)

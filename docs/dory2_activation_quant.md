@@ -245,9 +245,9 @@ checkpoints, calibration texts, logical visits, packing, GPU or kernels.
 ## Per-matrix LUT8 selection at the FFN output
 
 The optional `--lut8 FILE` path uses a separate bundle with the original
-Q4_K_M GGUF. Omitting the flag restores the original path. The bundle
-contains only selected FFN up matrices. Every other weight, including
-each Q4_K or Q6_K down projection, stays in its original representation.
+Q4_K_M GGUF. Omitting the flag restores the original path. The first bundle version
+contains only selected FFN up matrices. The [paired version](#joint-lut8-up-and-native-down-fitting)
+also supports native Q4_K and Q6_K down edits.
 Selection happens offline for each physical matrix. Both visits to a
 shared matrix use the same bytes. The current experiment targets L=2.
 
@@ -340,8 +340,8 @@ scripts/run_safe.sh build/dory2 180 12000 --model "$DORY2_Q4_GGUF" \
 
 `selection.json` records the complete decisions. No `weights.lut8` file
 is published if no layer passes. Build the CLI from `examples/dory2.cr`
-as in the [main guide](dory2.md). The comparison prints the native model
-first and the first model with the bundle applied last.
+as in the [main guide](dory2.md). The comparison prints native models first, then the first model with
+each requested bundle in order.
 
 ### Two-pass Dory2 4B pilot on Apple M2 Max
 
@@ -427,6 +427,219 @@ The LUT8 Metal test also passed on the selected layers 3 and 6. It
 compares every output channel to a CPU decoder on three sparse vectors,
 checks a full tile and a one-row tail with FP32 tolerance, and requires
 bitwise agreement with single-row execution for strict and verifier rows.
+
+## Joint LUT8 up and native down fitting
+
+The opt-in `--joint` experiment fits one pair for each physical FFN. Its
+target is the same BF16 pre-residual output as above. All visits to a
+shared matrix contribute to a single proposal. Only training rows enter
+the optimizer. The selection and audit splits both affect publication.
+
+1. Start with the existing LUT8 up fit and the original Q4_K or Q6_K down.
+   Check the raw down bytes against Crystal's decoded matrix element by
+   element before editing. Keep block scales, minima and row strides fixed.
+2. Let `H = ReLU(X Uᵀ)²` and `R = H Dᵀ - Y`. Scale each visit's rows in
+   H and R by the inverse BF16 output norm and the inverse square root
+   of the visit count. Stack visits and solve in sample space. The update
+   direction is `Rᵀ (H Hᵀ + λI)⁻¹ H + 0.05 (D - D_bf)`, where λ is
+   one quarter of the mean Gram diagonal, floored at 1e-30.
+3. Subtract the direction at scales 1, 0.5 and 2. Test rounded native
+   codes with their actual FP32 reconstruction. Keep the lowest mean
+   squared relative FFN error. Refit the LUT8 half-precision scale and
+   minimum table for up to two steps with the new down codes. Keep the
+   pair only if training improves on at least one visit and regresses on none.
+4. Compare every prompt and visit separately against native weights. A
+   deployable up-only alternative is a second mandatory control. Require
+   no regression and a strict win on each split against each applicable
+   control. Otherwise retain up-only when it qualifies, or keep native.
+
+### Shared corrections
+
+`--joint --pool` uses a fixed step of 2, the winner on all 23 training
+searches in this pilot. Each down matrix learns eight shared directions
+of length 16 from 4,096 sampled groups. Normalize BF16 and proposal
+residuals by the native step. Fit signed directions with the mean square
+of each hidden activation as its weight. Every group compares no edit,
+the best two individual code changes, and two shortlisted directions
+rounded onto the native grid. The group objective is a diagonal proxy.
+The complete training output and both held-out gates still apply.
+
+The directory contains a decision manifest and, when any layer qualifies,
+a `DORYLUT2` bundle. Its 44-byte header binds the base GGUF SHA-256 and
+entry count. Each entry uses three little-endian UInt32 fields for the
+physical ID, native block size and number of edits. A SHA-256 over the
+base digest, those fields, the LUT8 up payload and the edits covers both
+matrices together. Each edit stores a UInt32 byte offset and a replacement
+byte. Offsets must increase strictly and address only code bits. A zero
+stride and zero count indicate an up-only entry. The loader still accepts
+`DORYLUT1`.
+
+Metal copies a patched down matrix into a separate shared buffer at load
+time, before optional sparse repacking. The original mapping stays
+read-only. The normal dense, sparse and prefill kernels see native bytes.
+The dictionary introduces no additional lookup during inference. A patched
+Q6_K matrix adds 30,965,760 resident bytes and a Q4_K matrix adds 21,233,664,
+before optional repacks. This variant cannot reduce down bytes per token.
+
+### Reproduction
+
+Use the same reader build, captures and thread limits as above. Use a
+fresh output directory for each run. Omit `--pool` for direct projection.
+
+```sh
+scripts/run_safe.sh "$(command -v python3)" 2400 12800 -B \
+  scripts/dory2_reference/lut8_pack.py --reader "$PWD/build/lut8_matrices" \
+  --bf16 "$DORY2_GGUF" --base "$DORY2_Q4_GGUF" --jobs 3 --joint --pool \
+  --train build/captures/train*.ffn --select build/captures/select*.ffn \
+  --audit build/captures/audit*.ffn --output build/lut8-pool
+scripts/run_safe.sh build/compare_weights 340 19000 "$DORY2_GGUF" test4.ids 64 \
+  "$DORY2_Q4_GGUF" --lut8 build/lut8-run/weights.lut8 --lut8 build/lut8-pool/weights.lut8
+```
+
+The comparison evaluates native Q4_K_M first and then each bundle in
+argument order at the same BF16 greedy prefixes, loading one model at a time.
+
+### Two-pass pilot on M2 Max
+
+With the same checkpoint hashes and splits as the up-only experiment,
+all 23 regenerated up seeds matched their prior digests and scores.
+The two searches reused those seeds. The 17 Q6_K and six Q4_K down
+matrices account for 33 visits and 132 held-out prompt/visit cases.
+Means give each case equal weight. The table shows proposed pairs
+before rejection, including every physical FFN.
+
+| Candidate | Training relative L2 | Held-out relative L2 | Wins vs native | Wins vs up-only |
+| --- | ---: | ---: | ---: | ---: |
+| Native Q4_K_M | — | 7.1705% | — | — |
+| LUT8 up on every FFN | 6.4929% | 7.2408% | 58/132 | — |
+| Joint, direct | 3.9117% | 7.3838% | 33/132 | 14/132 |
+| Joint, shared directions | 3.8906% | 7.3776% | 37/132 | 13/132 |
+
+Both proposals improved all 33 training visits. For the pooled variant
+the Q6_K cases won 32/104 against native, and Q4_K won 5/28. Only layers
+3 and 6 beat native on both splits. Neither beat its accepted up-only
+alternative on every case. Both output bundles were byte-identical,
+containing the two up-only entries and **zero down edits**. Their SHA-256
+was `e97a934b957dff2fa8769cf25e6305cb5872b839f9443caf7755c9124ca2ae86`.
+
+The dictionary won 21,108 of 54,263,808 groups (0.039%). The full direct
+and pooled searches also differ in the sparse projection rule. To isolate
+the dictionary, disable only its directions on layers 3, 6, 34 and 36,
+retaining the same step and two-code alternative. The dictionary improved
+10 cases, tied eight and worsened six. Mean relative L2 moved from 7.3169%
+to 7.3120%. All eight layer 36 cases tied.
+
+### Whole-model check
+
+Use 64 BF16 prefixes per prompt. The diagnostic bundle forces the rejected
+direct pairs at 3 and 6 (890,325 down byte edits). It is excluded from
+publication. The selected bundle reproduced the old up-only top-1 counts,
+mean KL and RMS exactly on every prompt.
+
+| Prompt | Native matches | Selected | Diagnostic | Native KL | Selected KL | Diagnostic KL |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Train schedule | 62 | 62 | 62 | 0.024365 | 0.024212 | 0.024036 |
+| Crystal run lengths | 52 | 54 | 54 | 0.071905 | 0.066950 | 0.066605 |
+| Coastal library | 56 | 57 | 57 | 0.030248 | 0.032059 | 0.032074 |
+| Three fresh prompts | 170/192 | 173/192 | 173/192 | 0.042173 | 0.041073 | 0.040905 |
+| Six prompts including museum, math and code | 353/384 | 355/384 | 355/384 | 0.033826 | 0.033303 | 0.033199 |
+
+The lower average KL of the diagnostic pair coexists with worse KL on
+the library and math prompts than native. The observed disagreements
+preclude a claim of unchanged quality. Keep the feature opt-in.
+
+### Free generation
+
+On the M2 Max, run the two-pass queued session with no drafting. Exclude
+the first token from prefill and time 160 greedy steps. After warmup,
+alternate the two variants for three rounds per prompt. Require three
+fresh idle readings at or below 10% before launch. Use the best window
+per variant and prompt at an active GPU clock of at least 1370 MHz,
+with at least 70% clock coverage and 70% activity. Seven of twelve
+windows qualified in each series. GPU activity was 100% on the winners.
+
+| Series | Prompt | Native t/s @ MHz | Candidate t/s @ MHz |
+| --- | --- | ---: | ---: |
+| Selected up only, layers 3 and 6 | Code | 87.092 @ 1382.31 | 87.588 @ 1391.63 |
+| Selected up only, layers 3 and 6 | Story | 84.747 @ 1398.00 | 86.344 @ 1398.00 |
+| Rejected direct pairs, layers 3 and 6 | Code | 86.169 @ 1383.69 | 86.283 @ 1397.49 |
+| Rejected direct pairs, layers 3 and 6 | Story | 82.914 @ 1395.78 | 82.879 @ 1385.06 |
+
+The native control reproduced the archived 161 IDs and final FP32 logits.
+The selected and native sequences shared 47 initial tokens on code and
+seven on story. These are best observed free runs on different continuations.
+They do not establish a joint speedup or reach 90 t/s.
+
+### Separate residual index experiment
+
+Snapping the dictionary back to integer codes discards small corrections.
+A separate probe kept the fractional part by adding a vector in native
+scale units after decoding each group of 16 down weights. One matrix
+shares seven length-16 FP16 vectors. Selector zero means identity,
+1 through 7 add a vector, 8 through 14 subtract one, and 15 is reserved.
+Two selectors share a byte at a fixed offset. A 3072 by 12288 matrix
+needs 1,179,648 index bytes and a 224-byte table, about 0.25005 extra
+bits per weight. This format is outside DORYLUT2.
+
+Fit the signed dictionary on training data alone, using activation energy
+and 32,768 sampled groups of BF16 minus native weights in step units.
+Use weighted k-means++ initialization and eight rounds. Check complete
+pre-residual FFN outputs against BF16 after decoding the packed bytes.
+With LUT8 up on layers 3, 6, 34 and 36, activation-weighted squared error fell by
+65–81% but output error improved on only 12 of 24 cases versus up-only.
+No layer cleared all controls.
+
+Refitting with native up across all 23 matrices won 84 of 132 cases
+against native. Mean relative L2 fell from 7.17046% to 7.11896%.
+Only layers 24, 29 and 51 beat the deployable controls on every selection
+and audit case (20 of 20). Freeze their packed bytes and evaluate six
+additional disjoint prompts, each with 32 rows of real BF16 activations.
+The repeated layers use the same payload on both visits.
+
+| Down layer | Wins on fresh prompt/visit cases | Native relative L2 | Corrected relative L2 |
+| --- | ---: | ---: | ---: |
+| 24 Q6_K | 12/12 | 6.67676% | 6.64322% |
+| 29 Q6_K | 12/12 | 6.72837% | 6.69777% |
+| 51 Q4_K | 6/6 | 10.09909% | 9.02378% |
+
+The three payloads would add 3,539,616 bytes and be read on five visits.
+These local measurements do not test propagation through the whole model.
+Neither free-generation series above uses these residuals.
+
+### Standalone layer 51 Metal check
+
+Use six real hidden inputs, one from each fresh prompt, and six copies
+of the same 21,233,664-byte Q4_K matrix to reduce cache reuse. Compare
+all 18,432 output elements with CPU references accumulated in FP64
+and stored in FP32. The largest per-vector relative L2 was below
+2.28e-7 across the native, direct and precomputed paths. Each timed
+window sums GPU times for 18,432 matrix-vector products in batches of
+384. Alternate three rounds after warmup and apply the clock and activity
+filters above.
+
+Direct correction evaluates signed vector dot products inside the
+projection. The second kernel computes a 768 by 16 FP32 table once per
+input and looks up two entries per 32 weights. Its timing includes
+the preparation dispatch and buffer barriers. Each series has its
+own native control.
+
+| Series | Native µs @ MHz | Corrected µs @ MHz | Activity, native / corrected |
+| --- | ---: | ---: | ---: |
+| Direct | 71.954 @ 1379.52 | 123.594 @ 1376.24 | 96.3% / 95.2% |
+| Precomputed | 69.917 @ 1371.02 | 115.290 @ 1372.39 | 99.4% / 97.3% |
+
+Precomputation still cost an extra 45.37 µs per dense projection in
+this comparison. This does not measure end-to-end token latency, sparse
+kernels, or the two Q6_K layers. Keep these selectors experimental.
+
+### Joint fitting checks
+
+The test commands in the preceding LUT8 section passed 34 Python tests
+and 34 Crystal CPU examples. The 14 combined Metal examples used a forced
+pair fixture at reused layers 34 (Q6_K down) and 36 (Q4_K down).
+The LUT8 Metal example also passed on the actual selected bundle.
+Rerun the selection and measurements after a checkpoint, kernel, split
+or fitting change.
 
 ## Checks
 

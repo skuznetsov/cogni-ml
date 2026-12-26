@@ -88,7 +88,9 @@ host checks the previous result. This uses an additional state bank.
 
 For an L=2 Q4_K_M checkpoint, `--lut8 FILE` enables an experimental
 [per-matrix FFN bundle](dory2_activation_quant.md#per-matrix-lut8-selection-at-the-ffn-output).
-The file must match the exact base GGUF. Omit the flag for the native path.
+The file must match the exact base GGUF. The loader also accepts
+[joint LUT8 up and Q4_K/Q6_K down corrections](dory2_activation_quant.md#joint-lut8-up-and-native-down-fitting).
+Omit the flag for the native path.
 
 Use `--ngram` for [adaptive greedy drafting](#adaptive-n-gram-drafting)
 on repetitive completions. It uses the same model, prompt settings and loop

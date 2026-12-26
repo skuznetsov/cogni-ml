@@ -170,19 +170,36 @@ module ML::Dory2::Metal
       end
       device = ML::Metal::Device.instance
       File.open(path, "rb") do |file|
-        LUT8Bundle.read(file, hash.final, allowed) do |id, bytes|
+        LUT8Bundle.read_pairs(file, hash.final, allowed) do |id, bytes, patch|
           name = "blk.#{id}.ffn_up.weight"
           tensor = @inspector.tensor(name)
           unless tensor.type.q4_k? && tensor.dims == [3072_i64, 12288_i64]
             raise ArgumentError.new("Unexpected LUT8 target #{name}")
           end
-          if bytes.size > device.recommended_working_set_size - device.current_allocated_size
+          if bytes.size.to_i64 + (patch.try(&.size) || 0) > device.recommended_working_set_size - device.current_allocated_size
             raise IO::Error.new("Insufficient Metal working set for LUT8")
           end
           buffer = ML::MetalBuffer.new(bytes.size.to_i64)
           @windows << buffer
           Bytes.new(buffer.contents.as(UInt8*), bytes.size).copy_from(bytes)
           @lut8[name] = View.new(buffer)
+          if patch
+            # Install the paired native matrix before any sparse repacking.
+            # Keep the original read-only GGUF mapping unchanged.
+            down = "blk.#{id}.ffn_down.weight"
+            tensor = @inspector.tensor(down)
+            unless (tensor.type.q4_k? || tensor.type.q6_k?) &&
+                   tensor.dims == [12288_i64, 3072_i64] && tensor.data_bytes == patch.size
+              raise ArgumentError.new("Unexpected LUT8 down target #{down}")
+            end
+            original = @base + @inspector.gguf.data_offset + tensor.offset.to_i64
+            adjusted = ML::MetalBuffer.new(tensor.data_bytes)
+            @windows << adjusted
+            data = Bytes.new(adjusted.contents.as(UInt8*), patch.size)
+            data.copy_from(Bytes.new(original, patch.size))
+            patch.apply(data)
+            @views[down] = View.new(adjusted)
+          end
         end
       end
     end

@@ -13,7 +13,8 @@ private def fingerprint(reader : Inspector) : String
   end
 end
 
-abort "Usage: lut8_matrices BF16.gguf Q4_K_M.gguf" unless ARGV.size == 2
+down_layout = ARGV.size == 3 && ARGV[2] == "--down-layout"
+abort "Usage: lut8_matrices BF16.gguf Q4_K_M.gguf [--down-layout]" unless ARGV.size == 2 || down_layout
 teacher = Inspector.new(ARGV[0])
 begin
   base = Inspector.new(ARGV[1])
@@ -23,7 +24,21 @@ begin
     base.config.validate_4b!
     layers = base.config.layout(2, ML::Dory2::CacheMode::PerLoop).layers.select(&.kind.mlp?)
     visits = layers.map { |l| {l.physical, l.logical} }
-    puts({model: fingerprint(teacher), base: fingerprint(base), visits: visits}.to_json)
+    model_hash = fingerprint(teacher)
+    base_hash = fingerprint(base)
+    if down_layout
+      down = layers.map(&.physical).uniq.sort.map do |physical|
+        tensor = base.tensor("blk.#{physical}.ffn_down.weight")
+        unless tensor.dims == [12288_i64, 3072_i64] && (tensor.type.q4_k? || tensor.type.q6_k?)
+          raise "Unsupported FFN down tensor #{physical}"
+        end
+        {physical: physical, kind: tensor.type.q4_k? ? "Q4_K" : "Q6_K",
+         offset: base.gguf.data_offset + tensor.offset.to_i64, bytes: tensor.data_bytes}
+      end
+      puts({model: model_hash, base: base_hash, visits: visits, down: down}.to_json)
+    else
+      puts({model: model_hash, base: base_hash, visits: visits}.to_json)
+    end
     STDOUT.flush
     while line = STDIN.gets
       index = line.to_i

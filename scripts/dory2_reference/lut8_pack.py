@@ -1,4 +1,4 @@
-"""Fit Dory2 LUT8 FFN up matrices and publish only cross-visit winners."""
+"""Fit LUT8 up and optional native down codes across both Dory2 visits."""
 import argparse
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -14,7 +14,7 @@ import time
 import numpy as np
 
 from lut8_fit import build_helper, fit
-from lut8_select import gate_scores, score_cases
+from lut8_select import decision, score_cases
 
 
 def load_splits(layout, splits):
@@ -58,19 +58,7 @@ def read_matrix(stream, shape):
     return a
 
 
-def decision(scores, expected):
-    result = {}
-    for split, keys in expected.items():
-        subset = {k: scores[k] for k in keys if k in scores}
-        gate = gate_scores(subset, keys)
-        result[split] = dict(accepted=gate["accepted"], reason=gate["reason"],
-                             scores=[dict(prompt=k[0], visit=k[1], **v) for k, v in subset.items()])
-    ok = (set(scores) == set(expected["select"] + expected["audit"])
-          and all(v["accepted"] for v in result.values()))
-    return dict(format="lut8" if ok else "q4_k", **result)
-
-
-def optimize(physical, visits, splits, weights, library):
+def optimize(physical, visits, splits, weights, library, down_source=None, pool=False):
     up, base, down, downq = weights
     columns = [(i, logical) for i, (p, logical) in enumerate(visits) if physical == p]
     train = np.stack([np.concatenate([x[:, i] for x in splits["train"].values()])
@@ -89,10 +77,13 @@ def optimize(physical, visits, splits, weights, library):
     scores = score_cases(cases, up_bf=up, down_bf=down, up_q4=base, down_q4=downq, up_lut=data)
     record = decision(scores, expected)
     record.update(physical=physical, fit=evidence, sha256=hashlib.sha256(data).hexdigest())
+    if down_source is not None:
+        from lut8_pair import paired_candidate
+        return paired_candidate(weights, train, down_source, cases, expected, data, scores, record, pool=pool)
     return record, data
 
 
-def publish(directory, base, entries):
+def publish(directory, base, entries, *, paired=False):
     if not entries:
         return
     digest = bytes.fromhex(base)
@@ -100,14 +91,24 @@ def publish(directory, base, entries):
         raise ValueError("invalid base digest")
     temporary = directory / "weights.partial"
     with temporary.open("xb") as f:
-        f.write(b"DORYLUT1" + digest + struct.pack("<I", len(entries)))
+        f.write((b"DORYLUT2" if paired else b"DORYLUT1") + digest + struct.pack("<I", len(entries)))
         for physical, data in sorted(entries.items()):
+            key = struct.pack("<I", physical)
+            delta = b""
+            if paired:
+                data, stride, delta = data
+                if len(delta) % 5 or (stride not in (144, 210) if delta else stride != 0):
+                    raise ValueError("invalid down patch")
+                key += struct.pack("<II", stride, len(delta)//5)
             if len(data) != 20_055_040:
                 raise ValueError("invalid LUT8 payload size")
-            key = struct.pack("<I", physical)
             f.write(key)
-            f.write(hashlib.sha256(digest + key + data).digest())
+            checksum = hashlib.sha256(digest + key)
+            checksum.update(data)
+            checksum.update(delta)
+            f.write(checksum.digest())
             f.write(data)
+            f.write(delta)
     os.link(temporary, directory / "weights.lut8")
     temporary.unlink()
 
@@ -116,8 +117,11 @@ def run(args):
     start = time.monotonic()
     args.output.mkdir(mode=0o700)
     records, accepted = [], {}
+    command = [args.reader, args.bf16, args.base]
+    if args.joint:
+        command.append("--down-layout")
     with tempfile.TemporaryDirectory(prefix="lut8-fit-") as tmp, subprocess.Popen(
-            [args.reader, args.bf16, args.base], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         try:
             library = build_helper(Path(tmp) / "fit.dylib")
             layout = json.loads(proc.stdout.readline())
@@ -127,6 +131,10 @@ def run(args):
             if len(ids) != 23 or len(visits) != 33:
                 raise ValueError("expected the two-pass Dory2 4B FFN layout")
 
+            if args.joint:
+                from lut8_pair import down_layout
+                tensors = down_layout(layout, args.base.stat().st_size)
+
             def collect(future):
                 record, data = future.result()
                 p = record["physical"]
@@ -135,6 +143,7 @@ def run(args):
                 records.append(record)
                 print(f'{time.monotonic()-start:.1f}s layer={p} format={record["format"]} '
                       f'select={record["select"]["accepted"]} audit={record["audit"]["accepted"]} '
+                      f'choice={record.get("choice", record["format"])} '
                       f'fit={record["fit"]["final_relative_l2_by_visit"]}', flush=True)
                 with (args.output / "progress.jsonl").open("a") as f:
                     print(json.dumps(record, allow_nan=False), file=f)
@@ -148,7 +157,13 @@ def run(args):
                     proc.stdin.flush()
                     weights = [read_matrix(proc.stdout, shape) for shape in
                                [(12288, 3072)]*2 + [(3072, 12288)]*2]
-                    pending.append(pool.submit(optimize, p, visits, splits, weights, library))
+                    source = None
+                    if args.joint:
+                        desc = tensors[p]
+                        with args.base.open("rb") as f:
+                            f.seek(desc["offset"])
+                            source = (f.read(desc["bytes"]), desc["kind"])
+                    pending.append(pool.submit(optimize, p, visits, splits, weights, library, source, args.pool))
                     del weights
                 proc.stdin.close()
                 while pending:
@@ -161,7 +176,7 @@ def run(args):
     manifest = dict(layout=layout, splits={k: list(v) for k, v in splits.items()},
                     layers=records, selected=sorted(accepted))
     (args.output / "selection.json").write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n")
-    publish(args.output, layout["base"], accepted)
+    publish(args.output, layout["base"], accepted, paired=args.joint)
     print(f"selected={sorted(accepted)}", flush=True)
 
 
@@ -171,5 +186,10 @@ if __name__ == "__main__":
         parser.add_argument("--" + arg, type=Path, required=True)
     for arg in ("train", "select", "audit"):
         parser.add_argument("--" + arg, type=Path, nargs="+", required=True)
+    parser.add_argument("--joint", action="store_true", help="jointly fit native down codes and LUT8 up")
     parser.add_argument("--jobs", type=int, choices=range(1, 5), default=1)
-    run(parser.parse_args())
+    parser.add_argument("--pool", action="store_true", help="use a shared correction dictionary with --joint")
+    args = parser.parse_args()
+    if args.pool and not args.joint:
+        parser.error("--pool requires --joint")
+    run(args)

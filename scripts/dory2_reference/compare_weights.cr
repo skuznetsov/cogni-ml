@@ -22,13 +22,13 @@ private def with_session(path : String, context : Int32, quantized : Bool, lut8_
   end
 end
 
-lut8 = nil
-if ARGV.size >= 6 && ARGV[-2] == "--lut8"
-  lut8 = ARGV.pop
+bundles = [] of String
+while ARGV.size >= 6 && ARGV[-2] == "--lut8"
+  bundles.unshift(ARGV.pop)
   ARGV.pop
 end
 if ARGV.size < 4 || ARGV.includes?("--lut8")
-  abort "Usage: compare_weights BF16.gguf PROMPT.ids ROWS Q4_K_M.gguf [CANDIDATE.gguf ...] [--lut8 FILE]"
+  abort "Usage: compare_weights BF16.gguf PROMPT.ids ROWS Q4_K_M.gguf [CANDIDATE.gguf ...] [--lut8 FILE]..."
 end
 prompt = File.read(ARGV[1]).strip.split(/[\s,]+/).map(&.to_i)
 rows = ARGV[2].to_i
@@ -49,7 +49,7 @@ begin
     end
   end
   models = ARGV[3..].map { |path| {path, nil.as(String?)} }
-  models << {ARGV[3], lut8} if lut8
+  bundles.each { |bundle| models << {ARGV[3], bundle} }
   models.each_with_index do |(path, bundle), i|
     score = AQ::Comparison.new
     with_session(path, context, true, bundle) do |session|

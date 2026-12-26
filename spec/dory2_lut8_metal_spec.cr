@@ -53,6 +53,26 @@ require "spec"
         begin
           names = (0...52).map { |i| "blk.#{i}.ffn_up.weight" }.select { |name| !!weights.lut8?(name) }
           names.empty?.should be_false
+          # Check the complete native down payload independently of both
+          # Metal quantized matmul and the optional sparse repack.
+          base = ENV["DORY2_Q4_GGUF"]
+          digest = File.open(base) { |f| Digest::SHA256.hexdigest(f).hexbytes }
+          File.open(ENV["DORY2_LUT8_PATH"]) do |file|
+            ML::Dory2::LUT8Bundle.read_pairs(file, digest, (0...52).to_a) do |id, _, patch|
+              name = "blk.#{id}.ffn_down.weight"
+              tensor = weights.inspector.tensor(name)
+              expected = Bytes.new(tensor.data_bytes.to_i)
+              File.open(base) do |f|
+                f.seek(weights.inspector.gguf.data_offset + tensor.offset.to_i64)
+                f.read_fully(expected)
+              end
+              patch.try(&.apply(expected))
+              view = weights[name]
+              view.size.should eq(expected.size)
+              actual = Bytes.new(view.buffer.contents.as(UInt8*) + view.offset, expected.size)
+              (actual == expected).should be_true
+            end
+          end
           names.each do |name|
             packed = weights.lut8?(name).not_nil!
             copy = ML::MetalBuffer.new(LUT_BYTES.to_i64)
