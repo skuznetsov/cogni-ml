@@ -165,10 +165,25 @@ static inline float dory2_p8_delta(float3 peak, float3 scores, uint lane) {
     return head == 0u ? delta.x : (head == 1u ? delta.y : delta.z);
 }
 
+static inline float3 dory2_p8_factors(float factor, uint base) {
+    return float3(simd_broadcast(factor, base), simd_broadcast(factor, base + 1u),
+                  simd_broadcast(factor, base + 2u));
+}
+
+// Without a new peak the running sums need no rescaling. Round the
+// value product before adding it, as in the full FP32 update below.
+static inline void dory2_p8_add(float factor, uint base, float4 value, thread Dory2P8State &state) {
+    #pragma METAL fp contract(off)
+    const float3 add = dory2_p8_factors(factor, base);
+    state.denom += add;
+    state.acc0 += value * add.x;
+    state.acc1 += value * add.y;
+    state.acc2 += value * add.z;
+}
+
 static inline void dory2_p8_apply(float3 scores, float factor, uint base, float4 value,
                                    thread Dory2P8State &state) {
-    const float3 factors = float3(simd_broadcast(factor, base), simd_broadcast(factor, base + 1u),
-                                   simd_broadcast(factor, base + 2u));
+    const float3 factors = dory2_p8_factors(factor, base);
     const bool3 rises = scores > state.peak;
     const float3 keep = select(float3(1.0f), factors, rises);
     const float3 add = select(factors, float3(1.0f), rises);
@@ -255,28 +270,40 @@ kernel void DORY2_P8_SPLIT(device const float4 *q [[buffer(0)]],
             const device uchar *row = first + (t - begin) * DORY2_P8_ROW_BYTES;
             const device uchar *r1 = row + DORY2_P8_ROW_BYTES;
             const device uchar *r2 = r1 + DORY2_P8_ROW_BYTES;
-            const uint jump = t + 6u <= cold_end ? 3u * DORY2_P8_ROW_BYTES : 0u;
-            const uint2 next0 = dory2_p8_codes(row + jump, lane);
-            const uint2 next1 = dory2_p8_codes(r1 + jump, lane);
-            const uint2 next2 = dory2_p8_codes(r2 + jump, lane);
+
             const float4 k0 = float4(dory2_p8_unpack_lane(row, c0.x, levels, lane));
             const float4 k1 = float4(dory2_p8_unpack_lane(r1, c1.x, levels, lane));
             const float4 k2 = float4(dory2_p8_unpack_lane(r2, c2.x, levels, lane));
             const float3 s0 = dory2_p8_scores(query0, query1, query2, k0);
             const float3 s1 = dory2_p8_scores(query0, query1, query2, k1);
             const float3 s2 = dory2_p8_scores(query0, query1, query2, k2);
+            // Start reading the next triple after scoring K, before decoding V.
+            const uint jump = t + 6u <= cold_end ? 3u * DORY2_P8_ROW_BYTES : 0u;
+            const uint2 next0 = dory2_p8_codes(row + jump, lane);
+            const uint2 next1 = dory2_p8_codes(r1 + jump, lane);
+            const uint2 next2 = dory2_p8_codes(r2 + jump, lane);
             const float4 v0 = float4(dory2_p8_unpack_lane(row + DORY2_P8_V_OFFSET, c0.y, levels, lane));
             const float4 v1 = float4(dory2_p8_unpack_lane(r1 + DORY2_P8_V_OFFSET, c1.y, levels, lane));
             const float4 v2 = float4(dory2_p8_unpack_lane(r2 + DORY2_P8_V_OFFSET, c2.y, levels, lane));
-            // Each position must see every preceding maximum. Share one
-            // SIMD exp across nine factors, then accumulate in key order.
-            const float d0 = dory2_p8_delta(state.peak, s0, lane);
-            const float d1 = dory2_p8_delta(max(state.peak, s0), s1, lane);
-            const float d2 = dory2_p8_delta(max(max(state.peak, s0), s1), s2, lane);
-            const float factor = precise::exp(lane >= 8u ? d2 : (lane >= 4u ? d1 : d0));
-            dory2_p8_apply(s0, factor, 0u, v0, state);
-            dory2_p8_apply(s1, factor, 4u, v1, state);
-            dory2_p8_apply(s2, factor, 8u, v2, state);
+            // All lanes see the same nine scores. Only skip rescaling
+            // when all three queries keep their peak for the whole triple.
+            if (all(max(max(s0, s1), s2) < state.peak)) {
+                const float3 scores = lane >= 8u ? s2 : (lane >= 4u ? s1 : s0);
+                const float factor = precise::exp(dory2_p8_delta(state.peak, scores, lane));
+                dory2_p8_add(factor, 0u, v0, state);
+                dory2_p8_add(factor, 4u, v1, state);
+                dory2_p8_add(factor, 8u, v2, state);
+            } else {
+                // Each position must see every preceding maximum. Share one
+                // SIMD exp across nine factors, then accumulate in key order.
+                const float d0 = dory2_p8_delta(state.peak, s0, lane);
+                const float d1 = dory2_p8_delta(max(state.peak, s0), s1, lane);
+                const float d2 = dory2_p8_delta(max(max(state.peak, s0), s1), s2, lane);
+                const float factor = precise::exp(lane >= 8u ? d2 : (lane >= 4u ? d1 : d0));
+                dory2_p8_apply(s0, factor, 0u, v0, state);
+                dory2_p8_apply(s1, factor, 4u, v1, state);
+                dory2_p8_apply(s2, factor, 8u, v2, state);
+            }
             c0 = next0;
             c1 = next1;
             c2 = next2;

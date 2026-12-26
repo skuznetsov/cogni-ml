@@ -1418,6 +1418,81 @@ P8 bitwise on 33,554,432 logits in total. Top-1 matched FP16 KV on all
 These checks bound the change to the reduction on these inputs. P8
 storage still changes logits relative to the dense cache.
 
+### Skipping rescaling when all nine P8 scores stay below their peaks
+
+The [P8 split kernel](../src/ml/metal/kernels/dory2/attention_p8.metal)
+scores three cold keys before requesting the codes for the next triple.
+It requests those codes before unpacking the current values. Every lane
+sees the same scores after the SIMD sums. For finite scores, the
+kernel checks whether each query's three scores are strictly below its
+previous maximum. In that case each running sum has a multiplier of
+exactly one. Each lane can select its position before computing the
+exponential. The kernel still adds each weighted value and denominator
+term in key order. A tie or a new maximum on any head takes the
+original recurrence for the whole triple.
+
+The short update disables contraction so the value product rounds to
+FP32 before addition. On M2 Max, letting the compiler contract that
+expression changed the 64K checksum. The correction records, Gaussian
+table, precision, cache policy, single-position kernel and reduction
+are unchanged. This optimization applies to refined Wide and to refined
+Compact from 32,768 cold rows. It does not affect prefill.
+
+On M2 Max the control was `d9f86ed2`. A local harness timed the append,
+split and fused reduction with the tiled slot-1 fixture above, a synthetic
+query and 1,024 prior hot rows. Each timed window followed three fresh
+idle readings at or below 12% and an untimed warmup of one eighth of
+the visit count, rounded down. All three repetitions per series passed
+the 1370 MHz, 70% busy and 70% clock coverage filters. Every winner
+ran at 1398 MHz and 100% GPU busy. Old and new P8 checksums matched
+at each length, including across layouts.
+
+| Keys | Layout | Visits per window | Control ms (rep) | New ms (rep) | Time saved |
+|---:|:---|---:|---:|---:|---:|
+| 16,384 | Wide | 3,850 | 0.251935 (2) | 0.237883 (2) | 5.58% |
+| 65,536 | Wide | 1,130 | 0.794062 (3) | 0.731429 (2) | 7.89% |
+| 65,536 | Compact | 1,130 | 0.871761 (3) | 0.820180 (1) | 5.92% |
+| 262,144 | Wide | 305 | 2.944098 (3) | 2.739416 (2) | 6.95% |
+| 262,144 | Compact | 305 | 3.196643 (2) | 3.004754 (1) | 6.00% |
+
+Dense FP16 KV took 0.934798 ms at 64K (rep 1) and 3.458875 ms at
+256K (rep 3) on the same fixture. The 256K measurements cover one
+attention visit. Full-model timings below stop at 64K.
+
+The [GPU spec](../spec/dory2_p8_attention_spec.cr) uses one-hot queries
+to force a new peak for one head on the last key of the second triple,
+followed by ties and a triple below all three peaks. It compares each block
+against independently reconstructed P8 in the dense kernel. In two
+isolated negative controls on this fixture, ignoring the third score
+in the test for a new maximum changed word 0 of the first block.
+Allowing contraction in the short update changed word 5.
+
+The full Q4_K_M comparison used the same C++ prompts, Wide layout and
+one shared checkpoint per length as the reduction test above. Only
+the split shader changed. Control A and candidate B ran in A B B A A B
+order, with 128 greedy steps per run and no drafting. At 16K the first
+run of each arm failed the CPU quiet check. Both other runs per arm
+qualified. At 64K all six qualified. GPU busy was 100% for the 16K
+winners and 99.96% and 99.45% respectively for the 64K winners.
+
+| Prompt | Control tokens/s (rep, MHz) | New tokens/s (rep, MHz) | Change |
+|---:|---:|---:|---:|
+| 16,384 | 64.613 (3, 1397.51) | 64.817 (3, 1398.00) | +0.32% |
+| 65,536 | 48.487 (1, 1397.92) | 49.319 (1, 1389.35) | +1.72% |
+
+All 12 runs reproduced the previous token IDs. For each prompt a separate
+untimed audit compared all 131,072 logits at each of the 128 steps
+against the control. All 33,554,432 words matched bitwise. The 16K
+timing difference is small relative to run-to-run variation. Recheck
+timing and rounding after a compiler or device change.
+
+The separate 16K C++ greedy and Python held-out replays reproduced the
+reduction test's quality metrics. Metal matched materialized P8 bitwise
+on another 33,554,432 logits. Top-1 matched FP16 KV on 256/256 rows and
+BF16 weights on 128/128 Python rows. Python NLL remained 0.08676305 for
+P8, 0.08675290 for FP16 KV and 0.08196752 for BF16. The cache formats
+still produce different logits.
+
 ## Prefill acceptance criteria
 
 Compare repeated warm end-to-end prefill latency on the same BF16 file, IDs,

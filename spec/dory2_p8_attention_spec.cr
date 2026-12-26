@@ -256,7 +256,7 @@ require "../scripts/dory2_reference/qbit_reconstruction"
   # suffix. The dense control uses the independently reconstructed FP16 rows.
   private def p8_attention_probe(weights : ML::Dory2::Metal::Weights, source : Array(UInt16),
                                  restored : Array(UInt16), packed : Bytes, count : Int32, cold : Int32, compact : Bool,
-                                 *, targeted : Bool = false, refined : Bool = false) : Nil
+                                 *, targeted : Bool = false, refined : Bool = false, one_hot : Bool = false) : Nil
     buffers = [] of ML::MetalBuffer
     begin
       row_bytes = compact ? P8Codec::COMPACT_ROW_BYTES : P8Codec::ROW_BYTES
@@ -290,7 +290,9 @@ require "../scripts/dory2_reference/qbit_reconstruction"
       hot_final = Slice.new(hot_ptr + (count - cold - 1) * 2048, 2048).fill(0x7e01_u16)
       dense_final = Slice.new(dense_ptr + (count - 1) * 2048, 2048).fill(0xfe02_u16)
       input_values = Array(Float32).new(11264, 0.0_f32)
-      if targeted
+      if one_hot
+        24.times { |h| input_values[h * 128 + h % 3] = 1.0_f32 }
+      elsif targeted
         24.times do |h|
           128.times do |d|
             i = h * 128 + d
@@ -558,6 +560,37 @@ require "../scripts/dory2_reference/qbit_reconstruction"
           extra.should be > 0
           p8_unpack_probe(restored, packed, compact)
           p8_attention_probe(weights, source, restored, packed, 4111, 4098, compact, refined: true)
+        end
+
+        # One-hot queries make the first triple set all peaks to 8 times
+        # the score scale. In the second triple only the last key raises
+        # one head, rotating across KV groups. The next triple contains
+        # ties, then rows 2..4 all fall strictly below every peak.
+        source = p8_refined_fixture
+        7.times do |row|
+          8.times do |kv|
+            key = Slice.new(source.to_unsafe + (row * 16 + kv) * 128, 128)
+            key.fill(0_u16)
+            3.times do |head|
+              level = row == 0 ? 8 : (row == 5 && head == kv % 3 ? 12 : row + 1)
+              key[head] = P8Ref.round_f16(level.to_f32)
+            end
+          end
+        end
+        restored = source.dup
+        P8Ref.reconstruct!(Slice.new(restored.to_unsafe, restored.size), 7, 16, 0, 16, 8,
+          keep_outliers: true, refine: true)
+        7.times do |row|
+          8.times do |kv|
+            offset = (row * 16 + kv) * 128
+            restored[offset, 3].should eq(source[offset, 3])
+          end
+        end
+        {false, true}.each do |compact|
+          row_bytes = compact ? P8Codec::COMPACT_ROW_BYTES : P8Codec::ROW_BYTES
+          packed = Bytes.new(7 * row_bytes)
+          P8Codec.pack!(Slice.new(source.to_unsafe, source.size), packed, compact: compact, refine: true)
+          p8_attention_probe(weights, source, restored, packed, 32784, 32768, compact, refined: true, one_hot: true)
         end
 
         # Exercise the long decode path with a cold/hot transition just
