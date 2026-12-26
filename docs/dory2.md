@@ -1117,6 +1117,112 @@ teacher's 128 top-1 choices. Its mean NLL was 0.08676305 with P8,
 preserves P8 reconstruction on these checks. Compression still changes
 logits relative to dense KV.
 
+#### Distributing Gaussian P8 softmax across SIMD lanes
+
+The [P8 split kernel](../src/ml/metal/kernels/dory2/attention_p8.metal)
+used to maintain three copies of the scalar online softmax recurrence
+in every lane. The three scores are SIMD sums. Lanes 0, 1 and 2 can
+therefore track one head each and broadcast its pair of FP32 weights.
+The remaining lanes follow head 2 but never write statistics. All 32
+lanes still accumulate four channels for each of the three queries.
+This uses one SIMD call to `precise::exp` per key instead of three.
+The cold loop points its last lookahead at the current row, so the
+same update handles the last key without reading past the prefix.
+The hot suffix continues the same state. The Gaussian reconstruction,
+exception policy, reduction order, scratch layout and FP16 path are
+unchanged.
+
+The [Metal spec](../spec/dory2_p8_attention_spec.cr) poisons the append
+row in both caches and checks all 2,048 appended halves. Where dense
+attention uses the same 256-key blocks, it compares all 128 numerator
+words, the peak and the denominator of every live head and block with
+separately materialized P8. The targeted final block must have strictly
+increasing peaks within each group of three. This catches errors that
+can disappear during the final reduction. Flipping one bit in the first
+block after GPU completion made the test fail at the expected word.
+
+On M2 Max, each 256K sample timed 270 TG1 visits including append,
+split, fold and merge after 33 untimed visits. As above, the input
+tiles 2,944 captured slot-1 KV rows and uses a synthetic query and
+append with 1,024 prior hot rows. The reference shader is `1b67c935`.
+Each repetition followed three fresh GPU utilization samples at or
+below 12%. All three repetitions per series cleared 1370 MHz. The
+fastest GPU times per visit were all at 1398 MHz and 100% busy.
+
+| 262,144 positions | Earlier ms (rep) | New ms (rep) | Time saved vs FP16 |
+|:---|---:|---:|---:|
+| Dense FP16 KV control | — | 3.469000 (2) | — |
+| Refined compact P8 | 4.563500 (2) | 3.331085 (2) | 3.98% |
+| Refined forced-wide P8 | 4.332893 (3) | 2.990244 (3) | 13.80% |
+
+Both P8 layouts retained checksum `3489405dcbb199ae`. Their times fell
+by 27.01% and 30.99% respectively against the previous P8 shader.
+The dense checksum was `9811055ab04e8b25`. This is an isolated attention
+comparison on tiled KV. It does not measure generation after a 256K
+prefill.
+
+The [release profiler](../scripts/dory2_reference/profile_attention.cr)
+also tested synthetic inputs with `--phase tg --sizes 65536` and
+`--p8-hot 1024 --p8-refine`, then repeated with `--p8-wide`. Each
+layout had its own dense control. All three passes per series qualified
+and every winner ran at 1398 MHz and 100% busy. Compact took 0.907790 ms
+(rep 1) versus 0.943632 ms (rep 1) for dense, a 3.80% time saving.
+Wide took 0.922382 ms (rep 1) versus 0.944280 ms (rep 3), saving 2.32%.
+Both retained the P8 checksum `40a438c01bb5dfc9`. These results do not
+justify forcing a single layout across all lengths and inputs.
+
+For free generation, the three-arm profiler above used one Q4_K_M
+prefill per prompt, restored the checkpoint between runs and timed
+128 consecutive greedy steps through the vocabulary projection.
+It warmed each mode for eight steps and excluded conversion and
+checkpoint work. Both caches stayed resident. D denotes dense FP16 KV,
+B the P8 shader at `1b67c935`, and P the new shader. Both P8 paths
+used the same refined bytes with two protected slots and a hot suffix
+of 1,024 rows. The 32K C++ prompt above used D B P B P D P D B order
+with a 12 s pause before each idle check.
+
+| 32K free decode | Best tokens/s | Rep | GPU MHz | Busy | Eligible |
+|:---|---:|---:|---:|---:|---:|
+| Dense FP16 KV | 54.118 | 2 | 1370.9 | 100% | 2/3 |
+| Earlier P8 | 48.956 | 3 | 1393.1 | 100% | 1/3 |
+| New P8 | 55.582 | 3 | 1385.3 | 99.98% | 1/3 |
+
+All nine runs reproduced seed 10953 and all 128 outputs (digest prefix
+`77ac90953cfdc4dc`). New P8 gained 13.53% over the previous P8 and
+2.71% over dense in this series. Only one sample qualified for each
+P8 shader and the winning clocks differed. Treat the margin over dense
+as specific to this comparison.
+
+For 64K, the input concatenated the 50,219 token IDs of
+`src/llama-context.cpp` with the first 15,317 IDs of
+`src/llama-grammar.cpp` from the same llama.cpp revision. The resulting
+ID file had SHA-256 prefix `f153933e735a81f5`. Slots 3 and 8 stayed in
+FP16, slot 0 used wide P8 and the other six used compact P8. Active
+KV required 1,627,915,264 bytes versus 2,420,637,696 for dense, a
+32.75% reduction. These counts exclude packing scratch and are not
+process memory measurements. The first series used P D B D B P B P D
+order and a 16 s pause. A concurrent CPU build overlapped part of
+this series. No run reached 1370 MHz. All nine still reproduced seed
+1763 and the same 128 tokens (digest prefix `664c38263598ac6d`).
+
+A repeat in D B P B P D P D B order added a 40 s cooling interval
+after warmup, an 18 s rest per run and a bounded wait for CPU load
+to subside before checking GPU utilization. The CPU wait cap was 45 s
+for the first run, 19 s for the next two and 10 s thereafter to fit
+the recording window. All nine continuations matched the first series.
+Eight clock readings were below the cutoff and one was incomplete.
+There is no qualified 64K full-model throughput comparison.
+
+The native replay reproduced every metric in the preceding C++ 16K
+and Python held-out checks. All 33,554,432 logits matched separately
+materialized P8 bit for bit. Top-1 matched dense KV on 256/256 rows
+and BF16 weights on 128/128 Python rows. Python mean NLL remained
+0.08676305 for P8, 0.08675290 for dense KV and 0.08196752 for BF16
+weights. This tests the arithmetic change within P8. Compression still
+perturbs logits relative to FP16 KV. Keep FP16 KV as the default and
+repeat the comparisons for other prompts, cache policies, compilers,
+models or GPUs.
+
 ## Prefill acceptance criteria
 
 Compare repeated warm end-to-end prefill latency on the same BF16 file, IDs,

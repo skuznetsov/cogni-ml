@@ -116,6 +116,38 @@ require "../scripts/dory2_reference/qbit_reconstruction"
     buffer
   end
 
+  # The final merge can hide a bad block if its weight underflows. Compare
+  # the 128 numerator words, peak and denominator before either reduction.
+  private def p8_check_blocks(scratch : ML::MetalBuffer, work_floats : Int32, count : Int32, targeted : Bool) : Nil
+    words = (scratch.contents.as(UInt8*) + P8_PAD).as(UInt32*)
+    packed = words + ML::Dory2::Metal::Ops::ATTENTION_PARTIAL_FLOATS
+    dense = packed + work_floats
+    head_stride = 16 * 33 * 4
+    16.times do |part|
+      rows = count * (part + 1) // 16 - count * part // 16
+      ((rows + 255) // 256).times do |block|
+        24.times do |head|
+          offset = (block * 24 + head) * head_stride + part * 33 * 4
+          peak = dense[offset + 128].unsafe_as(Float32)
+          denom = dense[offset + 129].unsafe_as(Float32)
+          peak.finite?.should be_true
+          denom.finite?.should be_true
+          denom.should be >= 1.0_f32
+          # The targeted append has a large key in channel zero. Its three
+          # query scales must distinguish every owner in the final block.
+          if targeted && part == 15 && block == (rows - 1) // 256 && head % 3 != 0
+            peak.should be > dense[offset - head_stride + 128].unsafe_as(Float32)
+          end
+          130.times do |i|
+            unless packed[offset + i] == dense[offset + i]
+              raise "P8 block mismatch at part=#{part} block=#{block} head=#{head} word=#{i}"
+            end
+          end
+        end
+      end
+    end
+  end
+
   private def p8_unpack_probe(restored : Array(UInt16), packed : Bytes, compact : Bool, *, sparse : Bool = false) : Nil
     buffers = [] of ML::MetalBuffer
     begin
@@ -175,7 +207,7 @@ require "../scripts/dory2_reference/qbit_reconstruction"
       buffers << dense
       hot_ptr = (hot.contents.as(UInt8*) + P8_PAD).as(UInt16*)
       dense_ptr = (dense.contents.as(UInt8*) + P8_PAD).as(UInt16*)
-      count.times do |r|
+      (count - 1).times do |r|
         row = p8_probe_row(r, count, cold, targeted)
         dense_src = r < cold ? restored.to_unsafe : source.to_unsafe
         (dense_ptr + r * 2048).copy_from(dense_src + row * 2048, 2048)
@@ -184,6 +216,9 @@ require "../scripts/dory2_reference/qbit_reconstruction"
         end
       end
 
+      # Neither cache may supply the final row before the kernel appends it.
+      hot_final = Slice.new(hot_ptr + (count - cold - 1) * 2048, 2048).fill(0x7e01_u16)
+      dense_final = Slice.new(dense_ptr + (count - 1) * 2048, 2048).fill(0xfe02_u16)
       input_values = Array(Float32).new(11264, 0.0_f32)
       if targeted
         24.times do |h|
@@ -241,6 +276,8 @@ require "../scripts/dory2_reference/qbit_reconstruction"
       work = P8View.new(scratch, P8_PAD.to_i64, (2 * work_floats * 4).to_i64)
       scratch_p8 = work.slice(0, work_floats)
       scratch_dense = work.slice(work_floats, work_floats)
+      # Make a skipped write observable even if both paths skip the block.
+      Slice.new(scratch.contents.as(UInt8*) + P8_PAD + work_floats * 4, work_floats * 4).fill(0x5a_u8)
       hot_view = P8View.new(hot, P8_PAD.to_i64, hot_bytes.to_i64)
       dense_view = P8View.new(dense, P8_PAD.to_i64, (count * 4096).to_i64)
       prefix = ML::Dory2::Metal::P8Prefix.new(
@@ -284,6 +321,11 @@ require "../scripts/dory2_reference/qbit_reconstruction"
         enc.end_encoding
       end
       cmd.commit_and_wait
+      2048.times do |i|
+        hot_final[i].should eq(source[final_row * 2048 + i])
+        dense_final[i].should eq(source[final_row * 2048 + i])
+      end
+      p8_check_blocks(scratch, work_floats, count, targeted) if ML::Dory2::Metal::Ops.gqa_block_planes(count) > 0
       result = (result_buffer.contents.as(UInt8*) + P8_PAD).as(UInt32*)
       3072.times do |i|
         result[i].unsafe_as(Float32).finite?.should be_true

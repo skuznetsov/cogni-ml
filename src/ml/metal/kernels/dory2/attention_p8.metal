@@ -109,14 +109,36 @@ kernel void DORY2_P8_UNPACK(device const uchar *packed [[buffer(0)]],
         dory2_p8_unpack_lane(src, dory2_p8_word(src, lane), levels, lane);
 }
 
+// The three SIMD sums are uniform. Lanes 0, 1 and 2 each track one
+// head's scalar softmax state, so one precise exp call serves
+// all three heads. Every lane still owns four channels of each numerator.
+struct Dory2P8State {
+    float4 acc0, acc1, acc2;
+    float peak, denom;
+};
+
 static inline void dory2_p8_step(float4 query0, float4 query1, float4 query2,
-                                  float4 key, float4 value, thread Dory2GqaAttentionState &state) {
+                                  float4 key, float4 value, uint lane,
+                                  thread Dory2P8State &state) {
     const float score0 = simd_sum(dot(query0, key)) * 0.08838834764831845f;
     const float score1 = simd_sum(dot(query1, key)) * 0.08838834764831845f;
     const float score2 = simd_sum(dot(query2, key)) * 0.08838834764831845f;
-    dory2_attention_step(score0, value, state.head0.peak, state.head0.denom, state.head0.acc);
-    dory2_attention_step(score1, value, state.head1.peak, state.head1.denom, state.head1.acc);
-    dory2_attention_step(score2, value, state.head2.peak, state.head2.denom, state.head2.acc);
+    // The remaining lanes duplicate head 2 and never publish their stats.
+    // Keep the broadcasts converged and preserve dory2_attention_step order.
+    const float score = lane == 0u ? score0 : (lane == 1u ? score1 : score2);
+    const bool rises = score > state.peak;
+    const float factor = precise::exp(-abs(state.peak - score));
+    const float keep = rises ? factor : 1.0f;
+    const float add = rises ? 1.0f : factor;
+    const float2 weights = float2(keep, add);
+    const float2 w0 = simd_broadcast(weights, 0u);
+    const float2 w1 = simd_broadcast(weights, 1u);
+    const float2 w2 = simd_broadcast(weights, 2u);
+    state.denom = state.denom * keep + add;
+    state.peak = max(state.peak, score);
+    state.acc0 = state.acc0 * w0.x + value * w0.y;
+    state.acc1 = state.acc1 * w1.x + value * w1.y;
+    state.acc2 = state.acc2 * w2.x + value * w2.y;
 }
 
 static inline uint2 dory2_p8_codes(device const uchar *row, uint lane) {
@@ -126,10 +148,10 @@ static inline uint2 dory2_p8_codes(device const uchar *row, uint lane) {
 static inline void dory2_p8_consume(float4 query0, float4 query1, float4 query2,
                                      device const uchar *row, uint2 codes,
                                      threadgroup const float *levels, uint lane,
-                                     thread Dory2GqaAttentionState &state) {
+                                     thread Dory2P8State &state) {
     const float4 key = float4(dory2_p8_unpack_lane(row, codes.x, levels, lane));
     const float4 value = float4(dory2_p8_unpack_lane(row + DORY2_P8_V_OFFSET, codes.y, levels, lane));
-    dory2_p8_step(query0, query1, query2, key, value, state);
+    dory2_p8_step(query0, query1, query2, key, value, lane, state);
 }
 
 // Same 16-part, 256-key-block layout as dory2_attention_gqa_split. The
@@ -152,42 +174,39 @@ kernel void DORY2_P8_SPLIT(device const float4 *q [[buffer(0)]],
     const uint h = kv_head * 3u;
     const uint qbase = h * 32u + lane;
     const float4 query0 = q[qbase], query1 = q[qbase + 32u], query2 = q[qbase + 64u];
-    Dory2GqaAttentionState state = {
-        {float4(0.0f), -INFINITY, 0.0f},
-        {float4(0.0f), -INFINITY, 0.0f},
-        {float4(0.0f), -INFINITY, 0.0f}
+    Dory2P8State state = {
+        float4(0.0f), float4(0.0f), float4(0.0f), -INFINITY, 0.0f
     };
     const uint cold_end = min(end, cold_rows);
     if (begin < cold_end) {
         dory2_p8_stage_levels(source_levels, levels, lane);
-        // Prime once, issue the next two word reads before unpacking
-        // this row, then drain the last row without crossing cold_end.
+        // Keep a single copy of the softmax loop. On the last iteration
+        // point the lookahead at the current row, even for a one-row span.
         const device uchar *row = cold + (size_t)begin * DORY2_P8_ROW_BYTES + kv_head * DORY2_P8_HEAD_BYTES;
         uint2 codes = dory2_p8_codes(row, lane);
-        for (uint t = begin + 1u; t < cold_end; ++t) {
-            const uint2 next = dory2_p8_codes(row + DORY2_P8_ROW_BYTES, lane);
+        for (uint t = begin; t < cold_end; ++t) {
+            const uint advance = t + 1u < cold_end ? DORY2_P8_ROW_BYTES : 0u;
+            const uint2 next = dory2_p8_codes(row + advance, lane);
             dory2_p8_consume(query0, query1, query2, row, codes, levels, lane, state);
             codes = next;
-            row += DORY2_P8_ROW_BYTES;
+            row += advance;
         }
-        dory2_p8_consume(query0, query1, query2, row, codes, levels, lane, state);
     }
     // The hot suffix begins at absolute row cold_rows and continues
     // the same three running softmaxes in ascending position order.
     for (uint t = max(begin, cold_rows); t < end; ++t) {
         const size_t base = (size_t)(t - cold_rows) * 512u + kv_head * 32u + lane;
-        dory2_p8_step(query0, query1, query2, float4(hot[base]), float4(hot[base + 256u]), state);
+        dory2_p8_step(query0, query1, query2, float4(hot[base]), float4(hot[base + 256u]), lane, state);
     }
     const uint offset0 = ((block * 24u + h) * dory2_attention_parts + part) * dory2_attention_part_stride;
     const uint offset1 = offset0 + dory2_attention_parts * dory2_attention_part_stride;
     const uint offset2 = offset1 + dory2_attention_parts * dory2_attention_part_stride;
-    partials[offset0 + lane] = state.head0.acc;
-    partials[offset1 + lane] = state.head1.acc;
-    partials[offset2 + lane] = state.head2.acc;
-    if (lane == 0u) {
-        partials[offset0 + 32u] = float4(state.head0.peak, state.head0.denom, 0.0f, 0.0f);
-        partials[offset1 + 32u] = float4(state.head1.peak, state.head1.denom, 0.0f, 0.0f);
-        partials[offset2 + 32u] = float4(state.head2.peak, state.head2.denom, 0.0f, 0.0f);
+    partials[offset0 + lane] = state.acc0;
+    partials[offset1 + lane] = state.acc1;
+    partials[offset2 + lane] = state.acc2;
+    if (lane < 3u) {
+        const uint stats = offset0 + lane * dory2_attention_parts * dory2_attention_part_stride + 32u;
+        partials[stats] = float4(state.peak, state.denom, 0.0f, 0.0f);
     }
 }
 
