@@ -5365,6 +5365,160 @@ The 24-step profile retained 14,088 dispatches and 3,519,234,048
 bytes of Metal buffers. Repeat the comparisons after changing the
 checkpoint, GPU, compiler or scheduling.
 
+### Can BF16 exceptions make Q4 cheaper than Q6 on Dory2 weights?
+
+The [offline calibrator](../scripts/dory2_reference/calibrate_weights.cr)
+reads original BF16 weights and the matching local Q4_K_M checkpoint. Use
+a pair from the same model revision. Shape and type checks alone cannot
+establish that one file was quantized from the other. The default build visits
+each physical FFN up, FFN down and GDP projection once, even when L=2
+executes a layer twice. It leaves inference and both files unchanged.
+
+```sh
+scripts/run_safe.sh "$(command -v crystal)" 240 7000 build --release \
+  scripts/dory2_reference/calibrate_weights.cr -o build/dory2_calibrate_weights
+for rows in 32 64; do
+  RUN_SAFE_PASSTHROUGH_STDIO=1 scripts/run_safe.sh build/dory2_calibrate_weights \
+    450 5500 "$DORY2_GGUF" "$DORY2_Q4_GGUF" "$rows" > "build/weights-$rows.csv"
+done
+```
+
+Each 256-weight block can use the Qwen Gaussian codec at P4, P5 or P6
+(136, 168 or 200 bytes including two FP32 moments), or raw BF16 at 512
+bytes. Each exception replaces the largest remaining reconstruction
+error with its original BF16 value. It adds one byte for the position
+and two for the value. The base codes and moments stay fixed. Precision,
+exception count and offsets are allowed to vary per block for free.
+
+The [solver](../scripts/dory2_reference/weight_calibration.cr) builds
+the lower convex hull of squared error versus bytes for each block. It
+merges the marginal error reductions per byte across a matrix. A fractional
+last upgrade gives a lower bound on bytes at the native weight error.
+Buying that upgrade in full gives a feasible choice before directory and
+alignment costs. The inverse calculation bounds the error at native
+bytes. The CSV uses relative L2 as a fraction and average bytes per
+256 values. [Tests](../spec/dory2_weight_calibration_spec.cr) compare
+the bounds with exhaustive discrete search on small problems.
+
+On the local Dory2 4B pair at `50382419`, two disjoint samples took the
+midpoints of 32 and 64 equal row strata per matrix (105,984 and 211,968
+blocks). The 177 Q4_K matrices and 30 Q6_K matrices all required more
+bytes to match their current weight error on both samples. The gap
+between the two byte bounds was under 0.077 bytes per block throughout.
+Medians across physical matrices follow.
+
+| Rows | Current format | Bytes | Current relative L2 | Gaussian L2 floor at same bytes | Gaussian byte floor at same error |
+|---:|:---|---:|---:|---:|---:|
+| 32 | Q4_K | 144 | 7.3411% | 10.3027% | 162.74 |
+| 64 | Q4_K | 144 | 7.3417% | 10.2853% | 162.78 |
+| 32 | Q6_K | 210 | 1.8189% | 2.9268% | 255.49 |
+| 64 | Q6_K | 210 | 1.8170% | 2.9274% | 255.51 |
+
+A separate local projection check used the 32-row sample and inputs
+captured for 16 decode steps each on code continuation, prose, new code
+and story, including both visits to repeated layers. None of the 17
+Q6_K FFN down or 13 Q6_K GDP V matrices matched the current projection
+error on all four prompts with P4 plus 24 or P6 plus three exceptions
+per block. For P4 the 24 replacements reduced median relative weight
+error from 14.337% to 6.514%. Q6_K measured 1.819% on those matrices.
+
+A separate Metal replay replaced just those 30 matrices in a BF16 model.
+All three arms materialized their reconstructions as BF16 and ran the
+same BF16 graph on identical BF16 greedy histories. Each row compared
+131,072 logits with the original BF16 model. The 16 code and 32 story
+positions give a sensitivity check. They cannot establish task accuracy
+or packed decode throughput.
+
+| Replacement | Bytes per 256 | BF16 top-1 matches | Logit RMS error | Mean KL(BF16 ‖ candidate) |
+|:---|---:|---:|---:|---:|
+| Q6_K | 210 | 46/48 | 0.06886 | 0.001226 |
+| Gaussian P4 + 24 BF16 | 208 | 45/48 | 0.23563 | 0.010210 |
+| Gaussian P6 + 3 BF16 | 209 | 47/48 | 0.09082 | 0.002178 |
+
+P6 gained one top-1 match but moved the distribution farther from BF16.
+Keep the existing Q4_K_M assignments. Repeat the screen after changing
+the checkpoint, codebook, block geometry or reconstruction rule. A scheme
+that refits scales after removing outliers or optimizes against activations
+needs its own comparison.
+
+#### Retaining GGML K blocks where they help
+
+An optional build links only the offline probe with the pinned GGML
+reference library. Point `REF_BIN` to the absolute `bin` directory from
+the external Dory2 reference build. This mode visits the 30 Q6_K matrices.
+It fits Q4_K and Q5_K directly to BF16 with the GGML reference encoders
+and also allows each block to keep its existing Q6_K or use raw BF16.
+The same BF16 exception rule applies to all three quantized choices.
+
+```sh
+scripts/run_safe.sh "$(command -v crystal)" 240 7000 build --release \
+  -Ddory2_ggml_calibration scripts/dory2_reference/calibrate_weights.cr \
+  --link-flags="$REF_BIN/libggml-base.dylib -Wl,-rpath,$REF_BIN" \
+  -o build/dory2_calibrate_k
+for rows in 32 64; do
+  RUN_SAFE_PASSTHROUGH_STDIO=1 scripts/run_safe.sh build/dory2_calibrate_k \
+    450 5500 "$DORY2_GGUF" "$DORY2_Q4_GGUF" "$rows" 1,1.01,1.05,1.10 \
+    > "build/mixed-k-$rows.csv"
+done
+```
+
+The final argument in either build gives multipliers on each matrix's
+native relative L2 error, defaulting to 1. An independent calculation
+minimized bytes plus a penalty times squared error per block. At the
+original error target, its dual bound agreed with the convex hull within
+0.000001 bytes per block on both samples. Re-encoding the sampled BF16
+blocks as Q6_K with GGML at `c7a2009` reproduced the checkpoint bytes.
+
+With a single Q4_K base, only 22 indexed BF16 exceptions fit in 210
+bytes (144 + 22 × 3). On the 64-row sample, allowing the exception
+count to vary freely across blocks gave a median relative L2 of 5.941%
+at that budget. Q5_K gave 3.304% and the existing Q6_K gave 1.817%.
+Matching Q6_K with a fixed Q4_K base required a median of 143.48
+exceptions per 256 values across matrices.
+
+For the mixed scheme the table sums bytes over the 62,208 sampled
+blocks from the 64-row run. These are savings on the sampled Q6_K
+weights alone, before tags, addressing or alignment. The percentages
+in the first column change the weight error allowance, with no
+assumption about how that change affects language quality.
+
+| Allowed increase in relative L2 | Feasible savings | Optimistic ceiling |
+|---:|---:|---:|
+| 0% | 0.0076% | 0.0096% |
+| 1% | 0.2089% | 0.2130% |
+| 5% | 0.8530% | 0.8566% |
+| 10% | 1.5978% | 1.6030% |
+
+At the original error target even one byte of overhead per block erases
+the possible gain in every sampled matrix on both splits. Keep the
+current layout. The optional build has no effect on runtime dependencies.
+
+### Testing two more sparse FFN down layers on M2 Max
+
+A separate local candidate enabled the existing sparse Q4_K down path
+on layers 49 and 51. On 16-step captures for each of four prompts,
+the estimated logical weight reads fell by 15.18–21.93 MB per token
+(0.53–0.76%). This counts requested weight bytes, without measuring DRAM
+traffic. Resident Metal buffers grew by 43,646,976 bytes. The 24-step
+profile retained 14,088 dispatches. The four queued replays matched
+644 IDs and 84,410,368 FP32 logits bitwise against the archived control.
+All 408 trace tensors at L=1–4 and 17 BF16 reference rows matched.
+
+An L=2, context-512 session alternated both paths for three timed
+160-step greedy generations per prompt after warmup, without drafting.
+Each timing followed three GPU idle samples at or below 10%. The
+fastest qualifying runs at 1370 MHz or higher all recorded 100% GPU
+busy time. Only one timing per path qualified on code continuation.
+Story had three qualifying controls and two qualifying candidates.
+
+| Prompt | Current tokens/s at MHz | Two more sparse layers, tokens/s at MHz |
+|:---|---:|---:|
+| Code continuation | 86.218 at 1388.38 | 85.276 at 1388.57 |
+| Story | 83.999 at 1397.23 | 84.586 at 1384.02 |
+
+The direction changed between prompts. Leave the sparse layer list
+unchanged and remeasure after kernel, GPU or scheduling changes.
+
 ### Sharing FFN up and GDP weight panels across 128 tokens on M2 Max
 
 The previous packed GEMM decoded each 64-channel weight panel again
