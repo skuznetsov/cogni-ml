@@ -27,12 +27,11 @@ static inline void dory2_p8_stage_levels(device const float *source,
     simdgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-static inline half4 dory2_p8_unpack_lane(device const uchar *packed,
+static inline half4 dory2_p8_unpack_lane(device const uchar *packed, uint word,
                                            threadgroup const float *levels, uint lane) {
     // The CPU reconstructs mean + round_f32(sigma * level), then rounds
     // the sum to binary16. Do not contract the multiply and add.
     #pragma METAL fp contract(off)
-    const uint word = ((device const uint *)packed)[lane];
     const float4 level = float4(levels[word & 255u],
                                 levels[(word >> 8u) & 255u],
                                 levels[(word >> 16u) & 255u],
@@ -77,6 +76,12 @@ static inline half4 dory2_p8_unpack_lane(device const uchar *packed,
     return as_type<half4>(bits);
 }
 
+// One lane needs just four code bytes per vector. Leave the aligned
+// moments and exception headers at the point of use.
+static inline uint dory2_p8_word(device const uchar *head, uint lane) {
+    return ((device const uint *)head)[lane];
+}
+
 // Diagnostic interface. One SIMD group per packed vector, with
 // 32 consecutive half4 outputs per group.
 kernel void DORY2_P8_UNPACK(device const uchar *packed [[buffer(0)]],
@@ -86,49 +91,32 @@ kernel void DORY2_P8_UNPACK(device const uchar *packed [[buffer(0)]],
                             uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float levels[256];
     dory2_p8_stage_levels(source_levels, levels, lane);
+    const device uchar *src = packed + (size_t)group * DORY2_P8_HEAD_BYTES;
     out[(size_t)group * 32u + lane] =
-        dory2_p8_unpack_lane(packed + (size_t)group * DORY2_P8_HEAD_BYTES, levels, lane);
+        dory2_p8_unpack_lane(src, dory2_p8_word(src, lane), levels, lane);
 }
 
-// Load one K/V pair in the format of its row. The hot cache begins at
-// absolute row cold_rows and has the same half4 layout as GQA decode.
-template<bool Packed>
-static inline void dory2_p8_load_pair(device const uchar *cold,
-                                      device const half4 *hot,
-                                      threadgroup const float *levels, uint row,
-                                      uint cold_rows, uint kv_head, uint lane,
-                                      thread float4 &key, thread float4 &value) {
-    if (Packed) {
-        const device uchar *base = cold + (size_t)row * DORY2_P8_ROW_BYTES + kv_head * DORY2_P8_HEAD_BYTES;
-        key = float4(dory2_p8_unpack_lane(base, levels, lane));
-        value = float4(dory2_p8_unpack_lane(base + DORY2_P8_V_OFFSET, levels, lane));
-    } else {
-        const size_t base = (size_t)(row - cold_rows) * 512u + kv_head * 32u + lane;
-        key = float4(hot[base]);
-        value = float4(hot[base + 256u]);
-    }
+static inline void dory2_p8_step(float4 query0, float4 query1, float4 query2,
+                                  float4 key, float4 value, thread Dory2GqaAttentionState &state) {
+    const float score0 = simd_sum(dot(query0, key)) * 0.08838834764831845f;
+    const float score1 = simd_sum(dot(query1, key)) * 0.08838834764831845f;
+    const float score2 = simd_sum(dot(query2, key)) * 0.08838834764831845f;
+    dory2_attention_step(score0, value, state.head0.peak, state.head0.denom, state.head0.acc);
+    dory2_attention_step(score1, value, state.head1.peak, state.head1.denom, state.head1.acc);
+    dory2_attention_step(score2, value, state.head2.peak, state.head2.denom, state.head2.acc);
 }
 
-// Consume each decoded pair immediately. Looking ahead four keys, as in
-// dense GQA, keeps four sets of values and scores live during unpacking.
-// Packed and hot spans share the same running softmax state.
-template<bool Packed>
-static inline void dory2_p8_attention_span(float4 query0, float4 query1, float4 query2,
-                                           device const uchar *cold, device const half4 *hot,
-                                           threadgroup const float *levels, uint cold_rows,
-                                           uint kv_head, uint lane, uint begin, uint end,
-                                           thread Dory2GqaAttentionState &state) {
-    for (uint t = begin; t < end; ++t) {
-        float4 key, value;
-        dory2_p8_load_pair<Packed>(cold, hot, levels, t, cold_rows,
-                                   kv_head, lane, key, value);
-        const float score0 = simd_sum(dot(query0, key)) * 0.08838834764831845f;
-        const float score1 = simd_sum(dot(query1, key)) * 0.08838834764831845f;
-        const float score2 = simd_sum(dot(query2, key)) * 0.08838834764831845f;
-        dory2_attention_step(score0, value, state.head0.peak, state.head0.denom, state.head0.acc);
-        dory2_attention_step(score1, value, state.head1.peak, state.head1.denom, state.head1.acc);
-        dory2_attention_step(score2, value, state.head2.peak, state.head2.denom, state.head2.acc);
-    }
+static inline uint2 dory2_p8_codes(device const uchar *row, uint lane) {
+    return uint2(dory2_p8_word(row, lane), dory2_p8_word(row + DORY2_P8_V_OFFSET, lane));
+}
+
+static inline void dory2_p8_consume(float4 query0, float4 query1, float4 query2,
+                                     device const uchar *row, uint2 codes,
+                                     threadgroup const float *levels, uint lane,
+                                     thread Dory2GqaAttentionState &state) {
+    const float4 key = float4(dory2_p8_unpack_lane(row, codes.x, levels, lane));
+    const float4 value = float4(dory2_p8_unpack_lane(row + DORY2_P8_V_OFFSET, codes.y, levels, lane));
+    dory2_p8_step(query0, query1, query2, key, value, state);
 }
 
 // Same 16-part, 256-key-block layout as dory2_attention_gqa_split. The
@@ -159,13 +147,24 @@ kernel void DORY2_P8_SPLIT(device const float4 *q [[buffer(0)]],
     const uint cold_end = min(end, cold_rows);
     if (begin < cold_end) {
         dory2_p8_stage_levels(source_levels, levels, lane);
-        dory2_p8_attention_span<true>(query0, query1, query2, cold, hot, levels,
-                                     cold_rows, kv_head, lane, begin, cold_end, state);
+        // Prime once, issue the next two word reads before unpacking
+        // this row, then drain the last row without crossing cold_end.
+        const device uchar *row = cold + (size_t)begin * DORY2_P8_ROW_BYTES + kv_head * DORY2_P8_HEAD_BYTES;
+        uint2 codes = dory2_p8_codes(row, lane);
+        for (uint t = begin + 1u; t < cold_end; ++t) {
+            const uint2 next = dory2_p8_codes(row + DORY2_P8_ROW_BYTES, lane);
+            dory2_p8_consume(query0, query1, query2, row, codes, levels, lane, state);
+            codes = next;
+            row += DORY2_P8_ROW_BYTES;
+        }
+        dory2_p8_consume(query0, query1, query2, row, codes, levels, lane, state);
     }
-    const uint hot_begin = max(begin, cold_rows);
-    if (hot_begin < end)
-        dory2_p8_attention_span<false>(query0, query1, query2, cold, hot, levels,
-                                      cold_rows, kv_head, lane, hot_begin, end, state);
+    // The hot suffix begins at absolute row cold_rows and continues
+    // the same three running softmaxes in ascending position order.
+    for (uint t = max(begin, cold_rows); t < end; ++t) {
+        const size_t base = (size_t)(t - cold_rows) * 512u + kv_head * 32u + lane;
+        dory2_p8_step(query0, query1, query2, float4(hot[base]), float4(hot[base + 256u]), state);
+    }
     const uint offset0 = ((block * 24u + h) * dory2_attention_parts + part) * dory2_attention_part_stride;
     const uint offset1 = offset0 + dory2_attention_parts * dory2_attention_part_stride;
     const uint offset2 = offset1 + dory2_attention_parts * dory2_attention_part_stride;

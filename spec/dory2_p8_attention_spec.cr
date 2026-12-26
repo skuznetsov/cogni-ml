@@ -272,9 +272,14 @@ require "../scripts/dory2_reference/qbit_reconstruction"
         expect_raises(ArgumentError, "Invalid Dory2 P8 scratch or aliased buffers") do
           op.attention_p8(q, k, v, aliased_hot, prefix, count - 1, actual, scratch_p8)
         end
-        truncated = P8View.new(hot, P8_PAD.to_i64, (hot_bytes - 4096).to_i64)
         expect_raises(ArgumentError, "KV position out of bounds") do
-          op.attention_p8(q, k, v, truncated, prefix, count - 1, actual, scratch_p8)
+          if hot_bytes > 4096
+            truncated = P8View.new(hot, P8_PAD.to_i64, (hot_bytes - 4096).to_i64)
+            op.attention_p8(q, k, v, truncated, prefix, count - 1, actual, scratch_p8)
+          else
+            # Views cannot be empty. Request one row beyond the single hot row.
+            op.attention_p8(q, k, v, hot_view, prefix, count, actual, scratch_p8)
+          end
         end
         op.attention_p8(q, k, v, hot_view, prefix, count - 1, actual, scratch_p8)
         op.attention(q, k, v, dense_view, count - 1, expected, scratch_dense)
@@ -413,6 +418,23 @@ require "../scripts/dory2_reference/qbit_reconstruction"
           end
           p8_unpack_probe(restored, packed, compact)
           { {16384, 16127}, {16387, 16385}, {16641, 16385} }.each do |(count, cold)|
+            p8_attention_probe(weights, source, restored, packed, count, cold, compact, targeted: true)
+          end
+
+          # The last split covers ceil(count / 16) rows in 256-row tiles.
+          # Counts 4096/4097 cross the full-tile boundary. The first three
+          # short suffixes put 1/2/3 hot rows in the final tile; the next
+          # three put 1/2/3 cold rows followed by one hot row in that tile.
+          # Also exercise total lengths 256/257 and cold spans of 31/32/33
+          # rows in a final tile. The targeted fixture gives the boundary and
+          # final rows significant mass in the independently dense oracle.
+          {
+            {256, 255}, {257, 255},
+            {4096, 4095},
+            {4097, 4096}, {4113, 4111}, {4129, 4126},
+            {4113, 4112}, {4129, 4128}, {4145, 4144},
+            {4640, 4637}, {4640, 4638}, {4640, 4639},
+          }.each do |(count, cold)|
             p8_attention_probe(weights, source, restored, packed, count, cold, compact, targeted: true)
           end
         end

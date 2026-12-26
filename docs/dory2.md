@@ -516,9 +516,15 @@ memory once per block containing cold rows. All lanes read the same
 16-byte header for a head. Four fixed channel comparisons per exception
 restore the original FP16 bits, including multiple exceptions in a lane.
 Wide heads fetch the second set of four halves only when it is populated.
-The kernel consumes each K/V pair before decoding the next one. This
-reduces the number of values and scores kept live across unpacking.
-The FP32 multiply and add remain separate before rounding to FP16.
+Each lane reads the next cold row's two 32-bit code words before
+unpacking the current K/V pair and updating the three query heads.
+Moments and exception records stay with the current row. This exposes
+independent loads to the Metal compiler while keeping only one decoded
+pair live. A nonempty cold span primes once and consumes its final pair
+without a further load. An empty span skips both operations. No read
+crosses a partition, 256-key block or cold boundary. The FP32 multiply
+and add remain separate before rounding to FP16. Hot rows continue the
+same three running softmaxes in position order.
 
 Build the probes as in [Full attention through 256K](#full-attention-through-256k).
 Use a comma-separated prompt in `DORY_IDS` and at least 128 free positions.
@@ -789,10 +795,11 @@ DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 240 16384 \
 
 #### Isolated decode cost
 
-The following M2 Max measurements compare the earlier P8 decoder
+These historical M2 Max measurements compare the earlier P8 decoder
 (`54e33ca7`) with the staged LUT, fixed exception selects and single-pair
-loop above. Each row times one full TG1 attention call with 1,024 prior
-FP16 rows and a refined P8 prefix. The deterministic inputs, FP32 levels,
+loop at `ffabd6a5`, before adding the lookahead. Each row times one full
+TG1 attention call with 1,024 prior FP16 rows and a refined P8 prefix.
+The deterministic inputs, FP32 levels,
 exception policy, append, split, fold and merge are unchanged. Setup,
 packing and the other model operations are outside the timed command.
 
@@ -870,6 +877,134 @@ None of the twelve full-model 16K timing repetitions with the original
 wide experiment met the clock floor. These isolated timings cannot
 establish an end-to-end generation rate. Recheck after changes to the
 model, inputs, Metal compiler, device or packing policy.
+
+#### One-row P8 lookahead
+
+The 65,536-position M2 Max comparison used the same synthetic data,
+refined P8, 1,024 prior FP16 rows, append, split, fold and merge as
+the isolated TG1 benchmark above. A P8-only probe selected the shader
+source and layout before each series. Both versions produced checksum
+`40a438c01bb5dfc9`. All reported windows had 100% GPU busy time and
+followed three fresh utilization readings at or below 12%.
+
+| Layout | `ffabd6a5` ms (rep, MHz) | Lookahead ms (rep, MHz) | GPU time saved | Eligible before / after |
+|:---|---:|---:|---:|---:|
+| Compact | 1.385318 (1, 1398.0) | 1.255509 (2, 1398.0) | 9.37% | 3/3, 3/3 |
+| Forced wide | 1.592941 (1, 1383.3) | 1.444562 (1, 1376.5) | 9.31% | 3/3, 2/3 |
+
+Each entry is the fastest eligible call in a three-repetition series.
+The active clock floor was 1370 MHz. Earlier series with and without
+additional warmup had no eligible pair. Timing alone cannot determine
+how the GPU scheduled the independent loads.
+
+At 262,144 positions, a separate compact probe repeated the first
+2,944 captured rows from slot 1, retaining 1,024 prior FP16 rows.
+The query and append were synthetic. The fastest eligible call fell
+from 4.886544 ms (rep 2) to 4.712556 ms (rep 1), saving 3.56%.
+All six windows ran at 1398.0 MHz and 100% GPU busy time with checksum
+`3489405dcbb199ae`. This measures one attention visit at capacity.
+The full-model tests below use real 16K and 32K prompts.
+
+The [boundary tests](../spec/dory2_p8_attention_spec.cr) exercise both
+layouts with one, two or three cold rows in the last block, 31/32/33-row
+cold spans, entirely hot final blocks and a suffix containing only the
+append. For each shape the last cold row, first hot row and append each
+receive more than 10% of the mass for the first query of every KV head.
+The first hot row can itself be the append. The oracle runs dense
+attention over separately reconstructed FP16 rows.
+
+With 1,024 prior hot rows and two protected slots, the refined C++ 16K
+greedy replay and Python held-out replay matched all 33,554,432
+materialized P8 logits bit for bit. The logit errors relative to dense
+Q4_K_M and the 256 greedy choices reproduced the results at `ffabd6a5`.
+Python's 128 decisions also matched BF16. Mean Python NLL was 0.08676305
+with P8, 0.08675290 with dense FP16 KV and 0.08196752 with BF16 weights.
+This checks the arithmetic change on these inputs. The original cache
+quantization error remains.
+
+#### Free-running decode after a long prefill
+
+Build the [native profiler](../scripts/dory2_reference/profile_p8_decode.cr)
+with the bridge and `link` from [Full attention through 256K](#full-attention-through-256k).
+Set `DORY_IDS` to a comma-separated real prompt. The
+[driver](../scripts/dory2_reference/bench_p8_decode.py) runs one cache
+mode per process and reports the fastest eligible wall time. For example,
+use these commands for a 16,384-token prompt.
+
+```sh
+scripts/run_safe.sh "$(command -v crystal)" 300 10000 build \
+  scripts/dory2_reference/profile_p8_decode.cr --release --link-flags "$link" \
+  -o build/dory2_profile_p8_decode
+for mode in dense p8; do
+  python3 -B scripts/dory2_reference/bench_p8_decode.py --model "$DORY2_Q4_GGUF" \
+    --ids-file "$DORY_IDS" --mode "$mode" --steps 128 --reps 3 \
+    --hot 1024 --protect 2 --rest-seconds 9
+done
+```
+
+Both modes use Q4_K_M weights, two loops and capacity equal to the
+prompt plus the requested steps. The dense mode retains FP16 KV. P8
+packs the cold prefix once with GPU refinement and protects two entire
+slots selected from the prompt. Each repetition starts at the same
+checkpoint. A host scan checks the prompt argmax. This seed feeds the
+first call, then each GPU argmax feeds the next call. The timer covers
+128 serial `append([token])` calls through the vocabulary head and
+readback. It excludes prefill, conversion, calibration, checkpoint work,
+cooling and idle checks. No drafting, queued decoding or forced tokens
+are involved.
+
+The driver prints SHA-256 fingerprints for the GGUF file and the prompt
+(decimal CSV with a final newline). It checks the slot map and KV
+allocation, rejects work past EOS and requires the same seed and all
+predicted IDs across repetitions. Its digest covers the seed followed
+by the outputs as comma-separated decimal IDs without a newline.
+Only windows with valid GPU telemetry
+at or above 1370 MHz can win on this M2 Max. Each window follows three
+fresh device utilization readings at or below 12% by default. The
+driver's 300-second limit includes prefill and measurement pauses.
+
+The following two prompts use the first 16,384 IDs of `src/llama-grammar.cpp`
+and the first 32,768 IDs of `src/llama-context.cpp` from llama.cpp
+`c7a2009584dc`. The SHA-256 prefixes of their ID files are
+`50269386bf1e16ba` and `0d57d0a055091852`. The Q4_K_M GGUF SHA-256
+starts with `d7435ce3eae3b05b`. Separate release builds
+embedded the `ffabd6a5` and lookahead kernels. Each ran three repetitions
+per prompt, waiting for three idle readings after a 9 s pause at 16K
+and 15 s at 32K. Both builds produced the same slot maps, seed and
+128 outputs in every repetition. Neither continuation reached EOS.
+
+| Prompt | FP16 slots | Compact slots | P8 session KV bytes | Dense KV bytes | Seed | Distinct outputs | Seed + output SHA-256 prefix |
+|---:|:---|:---|---:|---:|---:|---:|:---|
+| 16,384 | 6, 7 | 2, 3, 4, 5, 8 | 423,887,872 | 608,698,368 | 1044 | 81 | `f0f5ed7b65959c0c` |
+| 32,768 | 6, 8 | 1, 2, 3, 4, 5, 7 | 822,608,896 | 1,212,678,144 | 10953 | 78 | `77ac90953cfdc4dc` |
+
+The remaining slots used wide P8. KV totals include room for all 128
+appends and exclude transient packing allocations. The 32K P8 allocation
+was 32.17% smaller than the dense allocation. Separate dense FP16 KV
+controls also reproduced the seed and all 128 outputs three times per
+prompt. At 32K the fastest dense repetition was 53.387 tokens/s at
+1392.1 MHz and 100.0% busy (rep 2, 2/3 eligible). The separate P8
+builds had no pair of eligible series at either length.
+
+A separate diagnostic ran both shaders under distinct pipeline names
+in one process. After an eight-step warmup per version, it restored the
+same prompt checkpoint before each 128-step decode in A B B A A B order
+(A is `ffabd6a5`). Each window followed a 12 s pause and three fresh
+idle readings. Both 16K and 32K reproduced the table in every window.
+The first series at each length failed the timing filter. Retrying
+after the system returned to a nominal thermal state yielded the
+following fastest eligible repetitions.
+
+| Prefix | `ffabd6a5` tokens/s (rep, MHz, busy) | Lookahead tokens/s (rep, MHz, busy) | Gain | Eligible before / after |
+|---:|---:|---:|---:|---:|
+| 16,384 | 58.050 (2, 1383.0, 99.8%) | 59.910 (2, 1398.0, 100.0%) | 3.20% | 3/3, 3/3 |
+| 32,768 | 47.220 (3, 1397.9, 99.9%) | 48.563 (2, 1398.0, 100.0%) | 2.84% | 3/3, 3/3 |
+
+Rates use unadjusted wall time. The clock floor filters out slow-clock
+windows but the two winners can still have different clocks. At 32K
+the separate dense control remained faster than either P8 version on
+this input. P8 remains opt-in. Repeat the measurements after changes
+to the hardware, compiler, model, prompt or KV policy.
 
 ## Prefill acceptance criteria
 

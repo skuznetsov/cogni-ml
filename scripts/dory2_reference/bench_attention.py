@@ -119,17 +119,18 @@ def select_sample(samples, clock, min_mhz):
     return min(eligible, key=lambda result: result[0]["gpu"] / result[0]["calls"]), len(eligible)
 
 
-def make_hook(directory, phase, size, limit):
+def make_hook(directory, phase, size, limit, *, rest_seconds=0):
     """Create an executable, argument-free launcher for the Crystal Process.run hook."""
     hook = Path(directory) / "preflight"
     log = Path(directory) / "preflight.log"
     module_dir = str(Path(__file__).resolve().parent)
     source = (
         f"#!{sys.executable}\n"
-        "import contextlib, sys\n"
+        "import contextlib, sys, time\n"
         "sys.dont_write_bytecode = True\n"
         f"sys.path.insert(0, {module_dir!r})\n"
         "from bench_prefill import gpu_preflight\n"
+        f"time.sleep({rest_seconds!r})\n"
         f"with open({str(log)!r}, 'a', encoding='utf-8') as log:\n"
         "    with contextlib.redirect_stderr(log):\n"
         f"        gpu_preflight('attention_{phase}', {size}, {limit})\n"
