@@ -36,13 +36,13 @@ require "spec"
     QR.new(r.storage.slice(first * r.stride, size), count, r.width, r.stride)
   end
 
-  # Touch opposite ends of every 32-code subgroup across the twelve
-  # blocks of a 3072-wide row. Rotate the subgroup for verifier tokens.
-  private def qdecode_edges(n : Int32)
-    x = Array(Float32).new(QPREFIX + n * 3072, 0.0_f32)
+  # Touch opposite ends of one 32-code subgroup per block. Rotate the
+  # subgroup across the row and across verifier tokens.
+  private def qdecode_edges(n : Int32, width : Int32 = 3072)
+    x = Array(Float32).new(QPREFIX + n * width, 0.0_f32)
     n.times do |t|
-      12.times do |block|
-        first = QPREFIX + t * 3072 + block * 256 + ((t + block) % 8) * 32
+      (width // 256).times do |block|
+        first = QPREFIX + t * width + block * 256 + ((t + block) % 8) * 32
         x[first] = (block + 1).to_f32
         x[first + 31] = -(t + 1).to_f32
       end
@@ -351,7 +351,7 @@ require "spec"
       end
     end
 
-    it "packs four Q6_K codes and a signed scale and preserves exceptional blocks across tiles" do
+    it "packs Q6_K words in reduction order and preserves exceptional scales across tiles" do
       pending!("Set DORY2_GPU_TESTS=1") unless ENV["DORY2_GPU_TESTS"]? == "1"
       lease = ML::Metal::ProcessLease.acquire
       buffers = [] of ML::MetalBuffer
@@ -367,6 +367,10 @@ require "spec"
          {63, 46, 0x7bff_u16}, {3071, 46, 0xfe01_u16} }.each do |row, block, bits|
           scales[(row * 48 + block) * 105 + 104] = bits
         end
+        # Tile 1, odd block 1 starts the second reduction lane's stream.
+        odd = raw.contents.as(UInt8*) + (32 * 48 + 1) * 210
+        odd[0] = 7_u8
+        odd[192] = 0x82_u8
         # Last row, last block, last four codes. The high nibble of each
         # low byte and the high pair of each high byte encode 1, 18, 35, 52.
         last = raw.contents.as(UInt8*) + bytes - 210
@@ -384,8 +388,11 @@ require "spec"
           enc.dispatch_threadgroups({96, 48, 1}, {32, 1, 1})
         end
         tail = packed.contents.as(UInt8*) + packed_bytes
-        (tail - 64 - 4).as(UInt32*).value.should eq(0x81000000_u32 | 1 | (18 << 6) | (35 << 12) | (52 << 18))
-        (tail - 64 - 32 * 258 + 62).as(UInt16*).value.should eq(0xfe01_u16)
+        tile = packed.contents.as(UInt8*) + packed_bytes // 96
+        tile.as(UInt32*)[24 * 4 * 32].should eq(0x82000007_u32)
+        scale_bytes = 48 * 32 * 2
+        (tail - scale_bytes - 4).as(UInt32*).value.should eq(0x81000000_u32 | 1 | (18 << 6) | (35 << 12) | (52 << 18))
+        (tail - scale_bytes).as(UInt16*)[46 * 32 + 31].should eq(0xfe01_u16)
         guard.all? { |v| v == 0xa5_u8 }.should be_true
         required = Slice.new(tail.as(UInt32*), 192)
         expected = Array(UInt32).new(192, 0_u32)
@@ -704,19 +711,24 @@ require "spec"
           cases = [1, 64, panel_probe, 768, 769].map { |n| {"blk.1.ffn_down.weight", n} }
           cases.concat([1, 63, 64, 65, 128, panel_probe].map { |n| {"blk.36.ffn_down.weight", n} })
           cases.concat([1, 64, 65, panel_probe].map { |n| {"blk.0.ssm_out.weight", n} })
-          cases.each do |name, n|
+          trials = cases.map { |name, n| {name, n, false} }
+          trials << {"blk.36.ffn_down.weight", 1, true}
+          trials << {"blk.0.ssm_out.weight", 1, true}
+          trials.each do |name, n, edges|
             tensor = weights.inspector.tensor(name)
             expected_type = name == "blk.1.ffn_down.weight" ? ML::GGUF::TensorType::Q6_K : ML::GGUF::TensorType::Q4_K
             tensor.type.should eq(expected_type)
             width = tensor.dims[0].to_i32
             buffers = [] of ML::MetalBuffer
             begin
-              data = Array(Float32).new(QPREFIX + n * width) { |i| ((i * 73 + i // 19) % 1021 - 510).to_f32 / 511 }
+              data = edges ? qdecode_edges(n, width) : Array(Float32).new(QPREFIX + n * width) { |i| ((i * 73 + i // 19) % 1021 - 510).to_f32 / 511 }
               buffers << ML::MetalBuffer.from_array(data)
               input = qrows(buffers.first, n, width, width)
               size = 2 * QPREFIX + n * 3072
               2.times { buffers << ML::MetalBuffer.from_array(Array(Float32).new(size, QGUARD)) }
-              actual, expected = {1, 2}.map { |i| qrows(buffers[i], n, 3072, 3072) }
+              # A single token can occupy a view inside a wider scratch row.
+              pitch = edges ? 3072 + 11 : 3072
+              actual, expected = {1, 2}.map { |i| qrows(buffers[i], n, 3072, pitch) }
               scratch = qtile_scratch(buffers, width, 3072) if n >= 768
               cmd = ML::Metal::CommandBuffer.new
               enc = ML::Metal::ComputeEncoder.new(cmd)
@@ -737,7 +749,7 @@ require "spec"
                 if i < QPREFIX || i >= size - QPREFIX
                   v.should eq(QGUARD)
                 elsif !v.finite? || v == QGUARD || v.unsafe_as(UInt32) != reference[i].unsafe_as(UInt32)
-                  raise "#{name} mismatch n=#{n} offset=#{i}"
+                  raise "#{name} mismatch n=#{n} edges=#{edges} offset=#{i}"
                 end
               end
             ensure

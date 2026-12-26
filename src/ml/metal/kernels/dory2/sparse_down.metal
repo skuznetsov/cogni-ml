@@ -3,7 +3,10 @@ using namespace metal;
 
 // Each original Q6_K block becomes 64 words plus the unchanged half d.
 // Bits 0..23 hold four adjacent six-bit codes, bits 24..31 their signed
-// scale. Transpose each word across 32 rows for a contiguous SIMD load.
+// scale. Store 24 blocks per original reduction lane, in traversal order.
+// Each active group of four codes reads 128 contiguous bytes across 32
+// rows. Keeping the half scales in a separate tail aligns every group.
+constant uint DOWN_CODE_BYTES = 48u * 32u * 256u;
 constant uint DOWN_TILE_BYTES = 48u * 32u * 258u;
 
 kernel void dory2_pack_sparse_down(
@@ -12,9 +15,10 @@ kernel void dory2_pack_sparse_down(
 {
     device const uchar *row = src + (group.x * 32u + lane) * 48u * 210u;
     device const uchar *b = row + group.y * 210u;
-    device uchar *p = dst + group.x * DOWN_TILE_BYTES + group.y * 32u * 258u;
+    device uchar *p = dst + group.x * DOWN_TILE_BYTES;
     device uint *words = reinterpret_cast<device uint*>(p);
     for (uint slot = 0; slot < 16u; ++slot) {
+        const uint sg = 2u * slot + (group.y & 1u);
         const uint ip = slot / 8u, off = (slot % 8u) * 4u;
         for (uint j = 0; j < 4u; ++j) {
             const uint scale = b[192u + ip * 8u + off / 16u + 2u * j];
@@ -26,10 +30,10 @@ kernel void dory2_pack_sparse_down(
                 const uint q = ((lo >> (j / 2u * 4u)) & 15u) | (((hi >> (2u * j)) & 3u) << 4u);
                 word |= q << (6u * l);
             }
-            words[(slot * 4u + j) * 32u + lane] = word;
+            words[((sg * 24u + group.y / 2u) * 4u + j) * 32u + lane] = word;
         }
     }
-    reinterpret_cast<device ushort*>(p + 256u * 32u)[lane] =
+    reinterpret_cast<device ushort*>(p + DOWN_CODE_BYTES)[group.y * 32u + lane] =
         *reinterpret_cast<device const ushort*>(b + 208u);
     // A nonfinite d must still multiply zero. Mark that block for the
     // whole tile, even if all four activation masks would skip it.
@@ -82,21 +86,22 @@ static inline void dory2_sparse_down_rows(
     // blocks in ascending order for 32 output channels at once.
     const uint ix = sg & 1u;
     const uint slot = sg / 2u;
+    device const uchar *p = packed + tile * DOWN_TILE_BYTES;
+    device const uint *words = reinterpret_cast<device const uint*>(p) + sg * 24u * 4u * 32u;
+    device const half *scales = reinterpret_cast<device const half*>(p + DOWN_CODE_BYTES);
     float sum = 0.0f;
     const uint4 active_masks = masks[sg] | required[ix];
     uint active = active_masks.x | active_masks.y | active_masks.z | active_masks.w;
     for (; active; active &= active - 1u) {
         const uint k = ctz(active), b = ix + 2u * k, bit = 1u << k;
         device const float4 *v = x + b * 64u + (slot / 8u) * 32u + slot % 8u;
-        device const uchar *p = packed + tile * DOWN_TILE_BYTES + b * 32u * 258u;
-        device const uint *u = reinterpret_cast<device const uint*>(p);
-        const half d = reinterpret_cast<device const half*>(p + 256u * 32u)[lane];
+        const half d = scales[b * 32u + lane];
         float4 sums = 0.0f;
         char4 sc = 0;
         #pragma clang loop unroll(full)
         for (uint j = 0; j < 4u; ++j) {
             if (active_masks[j] & bit) {
-                const uint q = u[(slot * 4u + j) * 32u + lane];
+                const uint q = words[(k * 4u + j) * 32u + lane];
                 const float4 y = v[8u * j];
                 sc[j] = char(q >> 24u);
                 #pragma clang loop unroll(full)

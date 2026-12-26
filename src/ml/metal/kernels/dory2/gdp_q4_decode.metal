@@ -1,21 +1,21 @@
-// Each Q4_K row of the 3072-wide projections has twelve 144-byte blocks. A SIMD group
-// produces two channels. Its four octets visit blocks 0..3, 4..7 and
-// 8..11 in lockstep, keeping the original lane and reduction order.
-// Keep the FP32 expression in sync with simd_mv_q4k_f32_impl in gemm_q4k.metal.
-// The encoder checks 16-byte alignment and dispatches complete groups.
-template<bool Relu2>
-static inline void dory2_q4_3072(
+// Four octets visit four 256-value Q4_K blocks per iteration. Each SIMD
+// group computes two output rows. Keep the reduction and FP32 expression
+// in sync with simd_mv_q4k_f32_impl in gemm_q4k.metal. The host checks
+// 16-byte weight alignment and dispatches complete groups of four rows.
+template<bool Relu2, uint Width>
+static inline void dory2_q4_fixed(
     device const uchar* weights, device const float* x, device float* out,
     uint group, ushort lane, ushort simd) {
+    static_assert(Width % 1024u == 0u, "Q4_K waves require four complete blocks");
     const uint first_row = (group * 2u + uint(simd)) * 2u;
     const uint ix = uint(lane) / 8u;
     const uint iq = (uint(lane) % 8u) / 4u;
     const uint ir = uint(lane) % 4u;
-    constexpr uint row_bytes = 12u * 144u;
+    constexpr uint row_bytes = (Width / 256u) * 144u;
     device const float* y4 = x + ix * 256u + 64u * iq + 8u * ir;
     float yl[16], yh[16];
     float sumf[2] = {0.f, 0.f};
-    for (uint wave = 0u; wave < 3u; ++wave) {
+    for (uint wave = 0u; wave < Width / 1024u; ++wave) {
         float4 sumy = {0.f, 0.f, 0.f, 0.f};
         FOR_UNROLL for (short i = 0; i < 8; ++i) {
             yl[i+0] = y4[i+  0]; sumy[0] += yl[i+0];
@@ -77,8 +77,12 @@ kernel void dory2_mv_q4_k_decode_impl(
     ushort tiisg [[thread_index_in_simdgroup]],
     ushort sgitg [[simdgroup_index_in_threadgroup]])
 {
-    if (Relu2 && in_dim == 3072u && out_dim == 12288u && batch == 1u) {
-        dory2_q4_3072<true>(w_raw, x, output, tgpig.y, tiisg, sgitg);
+    if (batch == 1u && in_dim == 3072u && (!Relu2 || out_dim == 12288u)) {
+        dory2_q4_fixed<Relu2, 3072u>(w_raw, x, output, tgpig.y, tiisg, sgitg);
+        return;
+    }
+    if (!Relu2 && batch == 1u && in_dim == 12288u) {
+        dory2_q4_fixed<false, 12288u>(w_raw, x, output, tgpig.y, tiisg, sgitg);
         return;
     }
     // The general GEMV expects (weight group, token).
@@ -131,7 +135,7 @@ kernel void dory2_gdp_decode(
         weights = wb; output = beta + token * 288u; start = 14432u;
     }
     const uint local_group = (row - start) / 4u;
-    dory2_q4_3072<false>(weights, input, output, local_group, lane, simd);
+    dory2_q4_fixed<false, 3072u>(weights, input, output, local_group, lane, simd);
 }
 
 using Dory2GDPDecode = void(device const uchar*, device const uchar*, device const uchar*,

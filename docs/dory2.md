@@ -4922,6 +4922,94 @@ values. They do not predict an equal reduction in execution time.
 Keep the dense path for full tiles. Recheck the distribution for
 short batches or a different checkpoint.
 
+### Reading FFN down and GDP output weights during decode on M2 Max
+
+At `baf1c367` a 24-step L=2 profile attributed 6.39% of summed GPU
+ticks to GDP output (`ssm_out`), 4.03% to Q4_K FFN down and 15.97%
+to the two sparse Q6_K down kernels. The profile splits encoders.
+The throughput measurements below use ordinary queued generation.
+
+* The [Q4_K shader](../src/ml/metal/kernels/dory2/gdp_q4_decode.metal)
+  now also uses the aligned FFN up loads for single-token GDP and
+  attention projections of width 3072 and FFN down of width 12288.
+  Four octets traverse four blocks per iteration, for three or twelve
+  iterations. One token needs no output pitch adjustment, including
+  views inside wider scratch rows. The host dispatches full groups of
+  four output channels. Multi-token GEMM and strict projection are unchanged.
+* The [Q6_K packer](../src/ml/metal/kernels/dory2/sparse_down.metal)
+  lays out the 24 blocks visited by each reduction lane together.
+  Each four-code group spans 128 bytes across 32 output rows. Moving
+  all 48 sets of half scales to a 3072-byte tail removes the 64-byte
+  misalignment on odd blocks. This changes only the transient cache
+  layout. The 17 matrices still use 646,755,072 bytes, with the same
+  bits, skip conditions and order of FP32 operations. The measurements
+  cover elapsed time only. Physical DRAM traffic remains unknown.
+
+Isolated replays rotated eight real GDP matrices and six Q4_K down
+matrices with signed inputs. The sparse replay used 320 captured FFN
+activations across 11 matrices from the [16-step trace](#four-code-q6_k-ffn-down-on-m2-max),
+including mask dispatch and a deterministic gate and residual. All
+output bits matched after warmup and each timed round. Each cell
+reports the best GPU microseconds per call and active MHz from three
+interleaved rounds, excluding packing and command encoding.
+
+| Projection | Calls per round | `baf1c367` | New | Time saved |
+|:---|---:|---:|---:|---:|
+| GDP output Q4_K | 48,256 | 18.527 at 1397.82 | 17.577 at 1398 | 5.12% |
+| FFN down Q4_K | 14,688 | 67.867 at 1398 | 66.950 at 1398 | 1.35% |
+| Gated sparse FFN down Q6_K | 11,520 | 80.698 at 1398 | 79.761 at 1398 | 1.16% |
+
+Loading both output rows earlier did not retain its initial advantage
+on grouped GDP in a repeat. Changing the placement of the Q4_K nibble
+scaling changed output bits on the first FFN up layer tested. Both
+variants were discarded.
+
+The A/B harness switched precompiled pipelines and repacked the same
+17 buffers before each run. After three fresh GPU busy samples at or
+below 10%, it reset and prefilled the prompt outside the timer. Each
+window timed 160 greedy decode steps through the final drain, Q4_K_M,
+L=2, context 512, without drafting. Each prompt had one warmup per
+version and three pairs with alternating order. The best eligible
+tokens/s per version had to reach 1370 active MHz, 70% clock coverage
+and 70% device busy time.
+
+The first series gave 87.02 to 87.59 tokens/s on code continuation
+and 86.08 to 87.22 on new code, all at 1398 MHz. Only one prose pair
+qualified (84.59 at 1384.96 MHz to 85.30 at 1386.28 MHz). No story
+pair qualified. The new version won all seven eligible pairs. A second
+series reversed prompt order and waited three seconds before each
+idle check. The Russian story completed at 85.44 to 85.93 tokens/s
+at 1398 MHz, with three of three pairs faster. Background GPU work
+then prevented the next idle check. The incomplete prose run is excluded.
+
+A full repeat with the same pauses and reversed prompt order gave
+the following best tokens/s and active MHz. Only the third new prose
+window lacked a usable clock reading. All listed winners had 100%
+device busy time. Compare within rows and series.
+
+| Prompt | `baf1c367` | New | Change | Faster pairs |
+|:---|---:|---:|---:|---:|
+| Russian story | 85.95 at 1398 | 85.57 at 1398 | −0.45% | 0/3 |
+| Prose | 85.33 at 1398 | 85.73 at 1398 | +0.46% | 1/2 |
+| New code | 86.22 at 1398 | 86.87 at 1398 | +0.75% | 2/3 |
+| Code continuation | 87.46 at 1398 | 87.51 at 1384.46 | +0.05% | 2/3 |
+
+The isolated gains did not translate consistently to whole-model
+throughput. In particular, the direction reversed on the story.
+No eligible run reached 90 tokens/s. Every completed window matched
+the reference IDs and final logit bytes, including discarded timings.
+
+Separate two-bank replays of both builds matched the archived
+`71f8912a` reference on all 644 IDs and 84,410,368 finite FP32 logits
+bit for bit. L=1–4 matched on 408 traced tensors and 24 predictions.
+BF16 matched its own 17 reference rows. The 24-step profile retained
+14,088 dispatches and 3,431,923,712 bytes of Metal buffers. The
+[Metal tests](../spec/dory2_quant_metal_spec.cr) check odd and terminal
+blocks, exceptional scales, subgroup boundaries and padded output
+views. In temporary builds, dropping the last four Q4_K blocks or
+swapping adjacent Q6_K streams failed at the first output element.
+Recheck after changing GPU, compiler, checkpoint, layout or scheduling.
+
 ### Sharing FFN up and GDP weight panels across 128 tokens on M2 Max
 
 The previous packed GEMM decoded each 64-channel weight panel again
