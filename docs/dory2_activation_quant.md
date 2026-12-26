@@ -641,6 +641,188 @@ The LUT8 Metal example also passed on the actual selected bundle.
 Rerun the selection and measurements after a checkpoint, kernel, split
 or fitting change.
 
+## Replacing Q6_K down with Q4_K and shared corrections
+
+Keep Q6_K in the deployed checkpoint. Neither fit qualified a single
+replacement on this two-pass 4B model. The experiment below uses the
+same BF16 and Q4_K_M digests as the preceding pilot. There are 17 physical
+Q6_K down matrices and 26 logical visits, including nine matrices used
+twice. All up projections stay native. No LUT8 bundle or drafting is active.
+
+### Fit and controls
+
+The [offline experiment](../scripts/dory2_reference/lut8_replace.py)
+converts each BF16 down matrix directly to plain Q4_K through a local
+[GGML CPU binding](../scripts/dory2_reference/lut8_q4_source.py).
+There is no importance matrix. The independent NumPy decoder agreed
+with GGML on the full matrices. On the layer 51 Q4_K control the encoder
+reproduced all 21,233,664 bytes of the original checkpoint.
+
+The [residual codec](../scripts/dory2_reference/lut8_res4.py) uses the
+seven signed FP16 vectors above. A physical matrix owns one dictionary
+and one selector per 16 weights. The vectors are multiplied by the Q4_K
+group step. Fit them against the BF16 residual using three training
+prompts and the energy of the native squared-ReLU output on all visits.
+The original fit weights each channel by its mean squared activation.
+The second fit mixes this energy equally with its across-channel mean.
+Both use the same sample and initialization seed per matrix. Identity is
+always available. A nonzero selector must improve the group's weighted
+error after FP16 table rounding and FP32 reconstruction.
+
+A dense matrix needs 30,965,760 bytes in Q6_K, 21,233,664 in Q4_K, and
+22,413,536 with the extra 1,179,872 bytes of selectors and table. This
+would save 27.62% of these 17 payloads, or 138.65 MiB overall. The
+diagnostic keeps the original GGUF resident alongside the candidates.
+Peak memory and actual device traffic can differ from payload size.
+
+Score full pre-residual FFN outputs against BF16 on 32 captured positions
+per prompt and visit. The reference includes BF16 up. Each candidate
+uses the same native up. Two prompts form the selection split and two
+more form the audit split. On each split require zero regressions and
+at least one strict improvement against each control, Q6_K and plain
+Q4_K. The six test prompts never participate in selection. The second fit was a
+follow-up after seeing the first results. Its 17 tables and selectors
+matched the hashes from a separate train/select/audit-only run.
+
+| Split | Prompt/visit cases | Native Q6_K | Plain Q4_K | Original pool | Half-damped pool |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Selection | 52 | 6.4066% | 9.4337% | 9.5835% | 8.8881% |
+| Audit | 52 | 6.8410% | 9.7392% | 9.4867% | 9.0202% |
+| Test | 156 | 6.5903% | 9.5867% | 9.5469% | 8.9416% |
+
+Each cell is the arithmetic mean of per-case relative L2. On test the
+original and half-damped pools beat plain Q4_K on 112 and 156 cases
+respectively. Neither beat Q6_K on any of the 260 cases. Even the
+closest test case for the half-damped pool had 21.60% higher relative
+L2 than Q6_K. A reduction in local quantization error alone does not
+establish quality parity.
+
+### Metal diagnostic
+
+The [standalone comparator](../scripts/dory2_reference/res4_compare.cr)
+forces all 17 replacements, bypassing selection. Its
+[trial loader and dispatch](../scripts/dory2_reference/res4_trial.cr)
+exist only in this executable. Each `DORYQ4R1` file contains eight magic
+bytes, the base checkpoint SHA-256, little-endian physical ID (four
+bytes), SHA-256 of the base digest, ID and payload concatenated, then
+Q4_K bytes followed by the residual blob. The loader checks exact length,
+binding, digest, finite scales and table, and selector range. A one-bit
+payload change was rejected. The production loader does not consume
+these files. The comparator checks per-layer dispatch counts, including
+all 26 down projections per token on both candidate paths.
+
+The [Metal kernel](../scripts/dory2_reference/res4_trial.metal) projects
+the seven shared vectors once per group of 16 input values into a
+768 by 16 FP32 table, including zero and negative entries. Each lane reads
+two selectors and two projected values per 32 weights. The layer 24
+microbenchmark used six real hidden inputs alternating visits 24 and 48
+and six copies of the weights. Across all three kernels, the maximum
+per-vector relative L2 against FP64 products stored in FP32 was below
+2.96e-7. Each timed window covered 18,432 dense products including the
+preparation and barrier costs where applicable. All nine windows qualified.
+
+| Layer 24, dense GEMV | Best µs | Active MHz | GPU busy |
+| --- | ---: | ---: | ---: |
+| Q6_K | 100.803 | 1383.80 | 98.0% |
+| Q4_K | 67.992 | 1396.92 | 99.4% |
+| Q4_K with original pool | 113.871 | 1395.69 | 97.7% |
+
+The original pool cost 45.88 µs over Q4_K. The dense Q4_K advantage
+over Q6_K was only 32.81 µs. In the complete graph, the native path
+retains sparse and fused kernels. Both experimental paths use dense
+row-wise projection and a separate residual for the substituted layers.
+These timings describe this implementation. A prefill speed comparison
+would require a batched replacement kernel.
+
+### Whole-model results
+
+Replay 64 identical BF16 greedy prefixes on each of six prompts covering
+schedule reasoning, Crystal code, a coastal library, a museum, math and
+code continuation. On the M2 Max, the standalone comparator reproduced
+all 18 original per-prompt scores exactly. A second run with the smoothed
+table reproduced both controls. The BF16 top-1 count and mean
+`KL(BF16 || candidate)` measure agreement on these prefixes only.
+
+| Two-pass graph | BF16 top-1 matches | Mean KL |
+| --- | ---: | ---: |
+| Native Q4_K_M | 353/384 | 0.033826 |
+| Force plain Q4_K | 347/384 | 0.038867 |
+| Force original pool | 347/384 | 0.040450 |
+| Force half-damped pool | 344/384 | 0.039116 |
+
+The lower local error of the half-damped fit did not transfer to more
+top-1 matches. Both corrected models also had higher KL than plain Q4_K.
+
+### Free generation with forced down replacements
+
+Use a two-pass queued session at context 512. After one warmup, rotate
+three modes over three rounds, reversing the order on story. Time 160
+greedy steps after the first prediction. Verify the native 161 IDs and
+final FP32 logits byte-for-byte against the archived controls and check
+repeatability within each mode. Before each launch wait for three fresh
+GPU idle readings at or below 10%. Take the fastest eligible run for
+each mode and prompt at 1370 MHz or above with at least 70% clock coverage
+and 70% activity. Times include the entire decode graph. Different
+continuations limit the comparison. For instance, the original pool and
+native control shared the first 47 tokens on code and seven on story.
+
+| Pool fit | Prompt | Native t/s @ MHz | Plain Q4_K t/s @ MHz | With pool t/s @ MHz |
+| --- | --- | ---: | ---: | ---: |
+| Original | Code | 84.258 @ 1397.88 | 83.382 @ 1380.13 | 78.348 @ 1398.00 |
+| Original | Story | 83.700 @ 1389.40 | 83.806 @ 1393.68 | 78.110 @ 1384.10 |
+| Half-damped, repeat | Code | 85.781 @ 1390.16 | No qualifying run | 79.992 @ 1384.79 |
+| Half-damped, repeat | Story | 86.029 @ 1395.52 | 88.509 @ 1395.41 | 79.520 @ 1383.97 |
+
+Fourteen of eighteen original windows qualified. GPU activity on the
+winning windows was 99.7–100%. All 18 windows in the first half-damped
+series had insufficient clock data or frequencies below 1370 MHz. After
+two short clock checks, the repeat allowed 6.5 seconds of rest between
+launches instead of 4.5. Three of nine code and four of nine story
+windows qualified. All repeat winners recorded 100% GPU activity.
+The only qualifying plain Q4_K story run in the repeat was fastest,
+but missed the quality gate. Neither pool reached 90 t/s.
+
+At the original code control's 11.868 ms per token, reaching 90 t/s
+through these 26 visits alone would require saving 29.12 µs per visit
+on average. Even if all visits saved the dense layer 24 difference
+of 32.81 µs, only 3.69 µs per visit would remain for corrections. This
+is a budget calculation. Actual native visits include sparse and fused
+projections and can have much less headroom.
+
+### Reproduce the fit and BF16 comparison
+
+Use the existing `lut8_inputs` and `lut8_matrices` builds and the seven
+training, selection and audit captures described above. Set
+`GGML_BASE_LIBRARY` to a compatible local llama.cpp libggml-base with
+`ggml_quantize_chunk` and `dequantize_row_q4_K`. This library is needed
+only for offline conversion and its two integration tests. No new
+dependency is linked into Dory inference.
+
+```sh
+export VECLIB_MAXIMUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+scripts/run_safe.sh build/lut8_inputs 300 19000 "$DORY2_GGUF" build/held 32 \
+  test{1,2,3,4,5,6}.ids
+scripts/run_safe.sh "$(command -v crystal)" 300 8500 build --release \
+  scripts/dory2_reference/res4_compare.cr --link-flags "$LINK" -o build/res4_compare
+scripts/run_safe.sh "$(command -v python3)" 1400 12500 -B \
+  scripts/dory2_reference/lut8_replace.py --reader "$PWD/build/lut8_matrices" \
+  --library "$GGML_BASE_LIBRARY" --bf16 "$DORY2_GGUF" --base "$DORY2_Q4_GGUF" \
+  --train build/captures/train*.ffn --select build/captures/select*.ffn \
+  --audit build/captures/audit*.ffn --test build/held/test*.ffn \
+  --jobs 3 --output build/res4-original
+scripts/run_safe.sh build/res4_compare 420 19600 64 build/res4-original \
+  test{4,5,6,3}.ids math.ids newcode.ids
+scripts/run_safe.sh "$(command -v python3)" 150 3500 -B \
+  -m unittest discover -s scripts/dory2_reference -p 'lut8*_test.py'
+```
+
+Repeat the fitter with `--half-damped` and a fresh output directory for
+the second comparison. The fitter writes diagnostic files even when
+`selection.json` reports an empty list. Rerun the selection, graph
+comparison and timings after changing the model, captures, codec or
+kernel. The local checks passed 45 Python tests with the GGML library
+and 34 Crystal CPU examples using the joint fitting test list above.
+
 ## Checks
 
 ```sh

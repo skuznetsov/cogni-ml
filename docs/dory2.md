@@ -5507,7 +5507,10 @@ and shared-prefix quality checks. On the local four-prompt pilot the fitted
 checkpoint reduced mean KL to BF16 by 23.25% with the same 236/256 top-1
 matches overall. Code lost three matches. The guide also reports two
 compact table layouts. A subsequent experiment fits LUT8 on full FFN
-outputs and opts in only selected matrices. The default checkpoint is unchanged.
+outputs and opts in only selected matrices. A separate
+[Q4_K replacement trial](dory2_activation_quant.md#replacing-q6_k-down-with-q4_k-and-shared-corrections)
+tested both visits of shared FFN down matrices. No replacement passed
+the Q6_K quality check. The default checkpoint is unchanged.
 
 ### Testing two more sparse FFN down layers on M2 Max
 
