@@ -1,5 +1,5 @@
 # Time free greedy Dory2 decode after one real prefill.
-# Usage: profile_p8_decode MODEL.gguf CODE.ids dense|p8 [STEPS=128] [REPS=3] [HOT=1024] [PROTECT=2] [IDLE_HOOK]
+# Usage: profile_p8_decode MODEL.gguf CODE.ids dense|p8 [STEPS=128] [REPS=3] [HOT=1024] [PROTECT=2] [IDLE_HOOK [WIDE_FROM_COLD_ROWS]]
 # CODE.ids contains comma-separated token IDs. The optional executable hook
 # runs before every timed window and must exit successfully. P8 uses refined
 # GPU packing and retains the last HOT prompt rows in FP16.
@@ -68,7 +68,7 @@ private def profile(session : Dory::P8Session, phase : String, seed : Int32,
   end
 end
 
-abort "Usage: profile_p8_decode MODEL.gguf CODE.ids dense|p8 [STEPS=128] [REPS=3] [HOT=1024] [PROTECT=2] [IDLE_HOOK]" unless ARGV.size.in?(3..8)
+abort "Usage: profile_p8_decode MODEL.gguf CODE.ids dense|p8 [STEPS=128] [REPS=3] [HOT=1024] [PROTECT=2] [IDLE_HOOK [WIDE_FROM_COLD_ROWS]]" unless ARGV.size.in?(3..9)
 
 begin
   phase = ARGV[2]
@@ -78,6 +78,10 @@ begin
   hot = argument(5, 1024)
   protect = argument(6, 2)
   hook = ARGV[7]?
+  cutoff = argument(8, 0) if ARGV[8]?
+  if cutoff && (phase != "p8" || !cutoff.in?(1...Dory::Session::MAX_CONTEXT))
+    raise ArgumentError.new("Invalid P8 wide prefix cutoff")
+  end
   if path = hook
     raise ArgumentError.new("Hook must be an absolute executable file") unless path.starts_with?("/") && File.file?(path) && File::Info.executable?(path)
   end
@@ -108,8 +112,10 @@ begin
         if phase == "p8"
           dense_bytes = session.kv_bytes
           started = raw_ms
-          slots = session.freeze_p8!(hot, protect: protect, refine: true, gpu: true)
-          puts "p8_metal=true refined=true gpu_pack=true cold_rows=#{ids.size - hot} freeze_ms=#{raw_ms - started} allocated_kv_bytes=#{session.kv_bytes} dense_kv_bytes=#{dense_bytes} fp16_slots=#{slots.join(',')} compact_slots=#{session.compact_slots.join(',')}"
+          slots = session.freeze_p8!(hot, protect: protect, refine: true, gpu: true, wide_from_cold_rows: cutoff)
+          freeze_ms = raw_ms - started
+          policy = cutoff ? " wide_from_cold_rows=#{cutoff}" : ""
+          puts "p8_metal=true#{policy} refined=true gpu_pack=true cold_rows=#{ids.size - hot} freeze_ms=#{freeze_ms} allocated_kv_bytes=#{session.kv_bytes} dense_kv_bytes=#{dense_bytes} fp16_slots=#{slots.join(',')} compact_slots=#{session.compact_slots.join(',')}"
         end
         puts "prefill_tokens=#{ids.size} phase=#{phase} seed=#{seed} hot=#{hot} protect=#{protect}"
         profile(session, phase, seed, steps, reps, hook)

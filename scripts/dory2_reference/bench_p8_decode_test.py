@@ -111,6 +111,20 @@ class DecodeTests(unittest.TestCase):
             return bench.parse_series(text, "p8", 16384, 2, 2, 1024, 2)
 
         self.assertEqual(parse(plan + trace)[1], [9, 1, 2])
+        # A cutoff counts only packed rows. At equality every converted
+        # slot must actually be wide, with the corresponding byte count.
+        def trial(data, cutoff):
+            return bench.parse_series(data + trace, "p8", 16384, 2, 2, 1024, 2,
+                                      wide_from_cold_rows=cutoff)
+
+        below = plan.replace("p8_metal=true", "p8_metal=true wide_from_cold_rows=15361")
+        at = below.replace("15361", "15360")
+        wide = at.replace("2,3,4,5,8", "").replace("419243008", "438903808")
+        self.assertEqual(trial(below, 15361)[1], [9, 1, 2])
+        self.assertEqual(trial(wide, 15360)[1], [9, 1, 2])
+        for bad in (plan, below, at, wide.replace("438903808", "419243008")):
+            with self.assertRaises(ValueError):
+                trial(bad, 15360)
         with self.assertRaises(ValueError):
             self.parse(plan + series())
         for bad in ["", plan + plan, plan.replace("true", "false"), plan.replace("15360", "0"),

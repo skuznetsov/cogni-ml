@@ -32,15 +32,20 @@ def token(value):
     return int(value)
 
 
-def validate_cache(text, mode, size, steps, hot, protect):
+def validate_cache(text, mode, size, steps, hot, protect, wide_from_cold_rows=None):
+    if wide_from_cold_rows is not None and (mode != "p8" or not 1 <= wide_from_cold_rows < 262144):
+        raise ValueError("Invalid P8 wide prefix cutoff")
     plans = [s for s in text.splitlines() if s.lstrip().startswith("p8_metal")]
     if len(plans) != int(mode == "p8"):
         raise ValueError("Missing or unexpected P8 cache plan")
     if not plans:
         return
-    plan = fields("cache " + plans[0], "cache", {
+    expected = {
         "p8_metal", "refined", "gpu_pack", "cold_rows", "freeze_ms",
-        "allocated_kv_bytes", "dense_kv_bytes", "fp16_slots", "compact_slots"})
+        "allocated_kv_bytes", "dense_kv_bytes", "fp16_slots", "compact_slots"}
+    if wide_from_cold_rows is not None:
+        expected.add("wide_from_cold_rows")
+    plan = fields("cache " + plans[0], "cache", expected)
     frozen = decimal_value(plan["freeze_ms"])
     cold = size - hot
     if (any(plan[key] != "true" for key in ("p8_metal", "refined", "gpu_pack")) or
@@ -48,6 +53,10 @@ def validate_cache(text, mode, size, steps, hot, protect):
         raise ValueError("Unexpected P8 packing mode or prefix")
     dense, compact = (plan[key].split(",") if plan[key] else []
                       for key in ("fp16_slots", "compact_slots"))
+    if wide_from_cold_rows is not None and (
+            plan["wide_from_cold_rows"] != str(wide_from_cold_rows) or
+            (cold >= wide_from_cold_rows and compact)):
+        raise ValueError("P8 storage differs from the requested wide prefix cutoff")
     # Two-loop Dory has nine KV slots. A slot is dense, compact or wide.
     slots = dense + compact
     if (len(dense) != protect or len(set(slots)) != len(slots) or
@@ -61,9 +70,9 @@ def validate_cache(text, mode, size, steps, hot, protect):
         raise ValueError("KV allocation differs from the recorded P8 slot map")
 
 
-def parse_series(text, mode, size, steps, reps, hot, protect):
+def parse_series(text, mode, size, steps, reps, hot, protect, *, wide_from_cold_rows=None):
     """Validate counts, raw-clock boundaries and every generated ID before ranking."""
-    validate_cache(text, mode, size, steps, hot, protect)
+    validate_cache(text, mode, size, steps, hot, protect, wide_from_cold_rows)
     lines = [s for s in text.splitlines() if s.lstrip().startswith(("prefill_tokens", "sample", "output"))]
     if len(lines) != 1 + 2 * reps or not lines[0].startswith("prefill_tokens="):
         raise ValueError("Missing or duplicate decode records")
@@ -121,11 +130,16 @@ def main():
     parser.add_argument("--reps", type=int, default=3)
     parser.add_argument("--hot", type=int, default=1024)
     parser.add_argument("--protect", type=int, default=2)
+    parser.add_argument("--wide-from-cold-rows", type=int,
+                        help="Use wide P8 for every converted slot at or above this frozen prefix length")
     parser.add_argument("--rest-seconds", type=int, default=9, help="Untimed pause before each idle check")
     parser.add_argument("--max-gpu-pct", type=int, default=12)
     args = parser.parse_args()
     prompt = read_ids(args.ids_file, parser)
     size = len(prompt)
+    cutoff = args.wide_from_cold_rows
+    if cutoff is not None and (args.mode != "p8" or not 1 <= cutoff < 262144):
+        parser.error("--wide-from-cold-rows requires P8 and a cutoff in 1..262143")
     if (not 1 <= args.steps <= 262144 - size or not 1 <= args.reps <= 100 or
             not 0 <= args.max_gpu_pct <= 100 or not 0 <= args.rest_seconds <= 60 or
             args.reps * (args.rest_seconds + 2) >= 300 or
@@ -147,6 +161,8 @@ def main():
         cmd = [ROOT / "scripts/run_safe.sh", args.binary.resolve(), "300", "22000", args.model.resolve(),
                ids_file, args.mode, str(args.steps), str(args.reps), str(args.hot),
                str(args.protect), hook]
+        if cutoff is not None:
+            cmd.append(str(cutoff))
         with gpu_clock.observe() as clocks:
             run = subprocess.run(cmd, env={**os.environ, "RUN_SAFE_PASSTHROUGH_STDIO": "1"},
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -155,7 +171,8 @@ def main():
         hooks = validate_hooks(log.read_text(), "decode", size, args.max_gpu_pct, [args.mode], args.reps)
         for mode, rep, readings in hooks:
             print(f"# preflight mode={mode} rep={rep} device_pct={readings}", file=sys.stderr)
-    samples, ids = parse_series(run.stdout, args.mode, size, args.steps, args.reps, args.hot, args.protect)
+    samples, ids = parse_series(run.stdout, args.mode, size, args.steps, args.reps, args.hot, args.protect,
+                                wide_from_cold_rows=cutoff)
     for line in run.stdout.splitlines():
         if line.startswith("p8_metal="):
             print(line)

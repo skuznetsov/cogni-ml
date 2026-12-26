@@ -13,8 +13,12 @@ module ML::Dory2::Metal
     # sensitive slots. The returned logical slot IDs keep their dense KV.
     # Refinement spends any of the four common exception records left
     # after outliers on the largest binary16 reconstruction errors.
+    # An optional inclusive cutoff selects wide storage at freeze time.
+    # Only the immutable prefix counts. Shorter prefixes and the default
+    # still widen individual slots when four exceptions are insufficient.
     def freeze_p8!(hot_rows : Int32, *, fp16_slots : Array(Int32) = [] of Int32,
-                   protect : Int32 = 0, refine : Bool = false, gpu : Bool = true) : Array(Int32)
+                   protect : Int32 = 0, refine : Bool = false, gpu : Bool = true,
+                   wide_from_cold_rows : Int32? = nil) : Array(Int32)
       ensure_live!
       raise IO::Error.new("Dory2 P8 prefix already frozen") unless @prefixes.empty?
       raise IO::Error.new("Finish checkpoint before freezing Dory2 P8") if @saved_position
@@ -27,6 +31,10 @@ module ML::Dory2::Metal
         raise ArgumentError.new("Invalid Dory2 FP16 slot plan")
       end
       rows = @position - hot_rows
+      if wide_from_cold_rows && !wide_from_cold_rows.in?(1...MAX_CONTEXT)
+        raise ArgumentError.new("Invalid Dory2 P8 wide prefix cutoff")
+      end
+      force_wide = wide_from_cold_rows ? rows >= wide_from_cold_rows : false
       cold_bytes = rows.to_i64 * P8Codec::ROW_BYTES
       hot_bytes = (@context - rows).to_i64 * Ops::KV_BYTES_PER_TOKEN
       device = ML::Metal::Device.instance
@@ -46,7 +54,7 @@ module ML::Dory2::Metal
         fresh << levels
         @kv.each_with_index do |slot, index|
           next if fp16_slots.includes?(index)
-          prefix = P8Prefix.pack(slot, View.new(levels), rows, refine: refine, gpu: gpu)
+          prefix = P8Prefix.pack(slot, View.new(levels), rows, refine: refine, gpu: gpu, force_wide: force_wide)
           fresh << prefix.packed.buffer
           repaired_heads += prefix.repaired_heads
           hot = ML::MetalBuffer.new(hot_bytes, ML::StorageMode::Private)

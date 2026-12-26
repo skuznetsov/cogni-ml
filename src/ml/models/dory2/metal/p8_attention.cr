@@ -30,10 +30,12 @@ module ML::Dory2::Metal
 
     # The caller owns the returned packed buffer. A single head with more
     # than four exceptions widens only its logical slot. Retrying from the
-    # intact FP16 source keeps both layouts fixed-stride on the GPU.
-    def self.pack(cache : View, levels : View, rows : Int32, *, refine : Bool = false, gpu : Bool = true) : self
+    # intact FP16 source keeps both layouts fixed-stride on the GPU. Force
+    # wide for layout comparisons without changing the reconstruction.
+    def self.pack(cache : View, levels : View, rows : Int32, *, refine : Bool = false,
+                  gpu : Bool = true, force_wide : Bool = false) : self
       raise ArgumentError.new("Invalid Dory2 P8 row count") unless rows.in?(1...Config::CONTEXT_4B)
-      compact = true
+      compact = !force_wide
       loop do
         stride = compact ? P8Codec::COMPACT_ROW_BYTES : P8Codec::ROW_BYTES
         cold = ML::MetalBuffer.new(rows.to_i64 * stride)
@@ -98,7 +100,8 @@ module ML::Dory2::Metal
     private P8_KERNEL         = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_p8.metal") }}
     private P8_SOURCE         = SOURCE + "\n" + P8_KERNEL
     private P8_COMPACT_SOURCE = SOURCE + "\n#define DORY2_P8_COMPACT 1\n" + P8_KERNEL
-    private P8_SPARSE_SOURCE  = SOURCE + "\n#define DORY2_P8_SPARSE 1\n" + P8_KERNEL
+    private P8_SINGLE_SOURCE  = SOURCE + "\n#define DORY2_P8_COMPACT 1\n#define DORY2_P8_SINGLE 1\n" + P8_KERNEL
+    private P8_SPARSE_SOURCE  = SOURCE + "\n#define DORY2_P8_SPARSE 1\n#define DORY2_P8_SINGLE 1\n" + P8_KERNEL
 
     # Only one row is legal. The prefix is read directly by the three
     # queries sharing each KV head. Never materialize dense cold KV.
@@ -123,7 +126,11 @@ module ML::Dory2::Metal
       kernel("dory2_kv_append", k.storage, v.storage, hot)
       @encoder.set_value(local_pos.to_u32, 3)
       @encoder.dispatch_1d(1024)
-      if prefix.compact?
+      # The grouped schedule lost at 32K Compact on M2 Max. Select on the
+      # immutable prefix so a growing FP16 suffix cannot change pipelines.
+      if prefix.compact? && (!prefix.refined? || prefix.rows < 32_768)
+        set_attention_pipeline("dory2_attention_p8_compact_single_split", P8_SINGLE_SOURCE)
+      elsif prefix.compact?
         set_attention_pipeline("dory2_attention_p8_compact_split", P8_COMPACT_SOURCE)
       elsif prefix.refined?
         set_attention_pipeline("dory2_attention_p8_split", P8_SOURCE)

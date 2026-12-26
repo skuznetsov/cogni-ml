@@ -1223,6 +1223,126 @@ perturbs logits relative to FP16 KV. Keep FP16 KV as the default and
 repeat the comparisons for other prompts, cache policies, compilers,
 models or GPUs.
 
+### Three cold positions per SIMD group and P8 layout selection
+
+The [P8 split kernel](../src/ml/metal/kernels/dory2/attention_p8.metal)
+scores three consecutive cold positions against three queries sharing
+a KV head. Lanes 0–2, 4–6 and 8–10 compute all nine softmax factors
+with one SIMD call to `precise::exp`. Each position sees the maximum
+of all earlier scores, including the earlier positions in this triple.
+The three numerator and denominator updates stay in key order. Lookahead
+never crosses the last cold row. The remaining zero to two keys and the
+FP16 suffix use single-position updates. Prefill is unchanged.
+
+The layout is selected at freeze time and the kernel follows the layout.
+
+* For refined Wide, use triples. For refined Compact, use triples only
+  from 32,768 frozen rows. Shorter Compact prefixes and unrefined P8
+  keep the earlier schedule. The growing suffix cannot switch kernels.
+* By default P8 still tries Compact (2,304 bytes/row) per logical slot
+  and retries Wide (2,560) when four exception records do not suffice.
+  To choose Wide by length, call
+  `freeze_p8!(1024, protect: 2, refine: true, wide_from_cold_rows: 15_360)`
+  or pass `--wide-from-cold-rows 15360` to
+  [bench_p8_decode.py](../scripts/dory2_reference/bench_p8_decode.py).
+  The cutoff is inclusive and counts prompt rows minus the hot suffix.
+  It accepts 1 through 262,143. A cutoff of 1 forces Wide for every
+  converted slot. Omit it to recover the original packing policy.
+  Protected slots stay in FP16. Wide stores exception halves together
+  in a 160-byte head and keeps the same refinement budget. Dense FP16
+  KV remains the session default.
+
+The M2 Max comparison used the tiled slot-1 fixture above, 1,024 prior
+hot rows, a synthetic query and append, and the shader at `ec7cfad9` as
+the single-position reference. Each sample timed append, split, fold
+and merge for 1,510, 985 or 268 visits respectively. Each series had
+three eligible repetitions after an idle check of three readings at
+or below 12%. All winners in this table ran at 1398 MHz and 100% GPU busy.
+Times are GPU milliseconds per attention visit, with repetition in
+parentheses. The reference layout is indicated in each row.
+
+| Positions | Reference layout | Single ms | Triple Compact ms | Triple Wide ms | Common P8 checksum |
+|---:|:---|---:|---:|---:|:---|
+| 32,768 | Compact | 0.492258 (3) | 0.509089 (1) | 0.474206 (2) | `e1fee9f02e8e4fba` |
+| 65,536 | Compact | 0.900602 (3) | 0.876154 (3) | 0.796893 (1) | `8d6ca01b2edf1bf2` |
+| 262,144 | Wide | 2.988295 (1) | 3.205593 (3) | 2.952593 (1) | `3489405dcbb199ae` |
+
+Triples cost 3.42% in the 32K Compact case, which has fewer than 32,768
+cold rows. At 64K they saved 2.71% in Compact. Switching to Wide saved
+a further 9.05% relative to triple Compact. At 256K the same-layout
+gain in Wide was 1.19%. These are isolated attention results. The
+32,768-row scheduling cutoff lies between two measured cold lengths,
+31,743 and 64,511 (each visit includes one append). The exact crossover
+is unknown. Recheck the timings on a new device, compiler or workload.
+
+The [native free-decode driver](#free-running-decode-after-a-long-prefill)
+tested layout selection on the C++ 16K prompt with 1,024 hot rows,
+two protected slots and a 7 s rest. With a cutoff of 15,361, slots
+2, 3, 4, 5 and 8 stayed Compact. At exactly 15,360 cold rows they
+switched to Wide. Slots 6 and 7 stayed in FP16. Active KV rose from
+423,887,872 to 443,548,672 bytes (+18.75 MiB). All six runs qualified
+and reproduced the seed and 128 generated IDs (SHA-256 prefix
+`f0f5ed7b65959c0c`). The fastest runs were both repetition 2.
+The mixed layout reached 62.874 tokens/s at 1395.9 MHz and 99.9%
+GPU busy. Wide reached 64.907 at 1397.6 MHz and 100% busy (+3.23%).
+
+On the first 4,096 IDs of the same prompt, the driver tested forced
+Wide first, then the 15,360 cutoff. The latter kept five slots Compact
+at 3,072 cold rows. Both kept slots 7 and 8 in FP16. All six runs
+qualified and matched (seed and output digest prefix `f5e97d8d44a5df75`).
+Both winners were repetition 1 at 1398 MHz and 100% busy. Wide added
+3.75 MiB for 67.191 versus 66.809 tokens/s (+0.57%). This small
+difference is weak evidence for widening short prompts. The 15,360
+example prioritizes memory there and is independent of the Compact
+kernel cutoff.
+
+For full decode, each series used one Q4_K_M prefill of the same
+65,536 C++ IDs as above. The comparison used the previous P8
+shader (B), triples with the same mixed allocation (T) and triples with
+all converted slots widened (W). To isolate layout, the comparison
+harness expanded the six Compact slots after calibration and checked
+every one of their 6,193,152 heads against the original records.
+Slot 0 was already Wide. Slots 3 and 8 and the 1,024 hot rows stayed
+in FP16. Active KV grew from 1,627,915,264 to 1,727,005,696 bytes
+(+94.5 MiB). Both layouts were resident for timing. The harness
+restored the same checkpoint between 128-token greedy runs and
+excluded prefill, conversion, warmup, idle gates and restore.
+
+The first series used T W B W B T B T W order with 13 s of rest before
+each CPU and GPU check. Only the third T and W repetitions cleared
+1370 MHz. T reached 46.449 tokens/s at 1390.96 MHz and 99.39% busy.
+W reached 48.160 at 1390.10 MHz and 99.36% busy (+3.68%). None of
+the B repetitions qualified.
+
+The repeat used W T B T B W B W T order with a 150 s pause after the
+eight-step warmup and 15 s rest per repetition. All nine samples
+passed the GPU checks (three fresh idle readings at or below 12%,
+at least 1370 MHz, 70% busy and 70% clock coverage during decode).
+The host quiet check timed out on seven runs, including the best B
+and W runs, so CPU contention may affect these wall times.
+
+| 64K free decode | Best tokens/s | Rep | GPU MHz | Busy |
+|:---|---:|---:|---:|---:|
+| B · single, mixed | 45.333 | 2 | 1397.33 | 99.85% |
+| T · triples, mixed | 47.019 | 1 | 1392.15 | 99.73% |
+| W · triples, Wide | 48.099 | 1 | 1390.59 | 99.00% |
+
+Triples gained 3.72% with the layout held fixed. Wide added 2.30%
+for a combined 6.10% in the repeat. All 18 runs across the two
+series reproduced seed 1763 and the same 128 outputs (digest prefix
+`664c38263598ac6d`). On the eight shared warmup inputs per series,
+both candidates matched every bit of the 1,048,576 reference logits.
+These runs compare P8 variants only.
+
+The C++ 16K greedy and Python held-out replays reproduced the earlier
+quality metrics exactly. All 33,554,432 logits matched materialized P8
+bit for bit. Top-1 matched dense KV on 256/256 rows and BF16 weights on all
+128 Python rows. The P8 compression error relative to dense KV remains.
+The block-level Metal tests also cover rising and falling scores in
+the first triple, both possible tail lengths, a hot handoff and the
+Compact dispatch boundary. Omitting the middle score from the last
+position's running maximum in a test build failed the bitwise check.
+
 ## Prefill acceptance criteria
 
 Compare repeated warm end-to-end prefill latency on the same BF16 file, IDs,

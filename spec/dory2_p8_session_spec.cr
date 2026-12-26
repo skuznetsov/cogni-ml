@@ -78,6 +78,9 @@ require "spec"
             before = ML::MetalBuffer.stats[:live_bytes]
             expect_raises(ArgumentError) { session.freeze_p8!(-1) }
             expect_raises(ArgumentError) { session.freeze_p8!(prompt.size) }
+            {0, -1, ML::Dory2::Metal::Session::MAX_CONTEXT}.each do |bad|
+              expect_raises(ArgumentError) { session.freeze_p8!(hot, wide_from_cold_rows: bad) }
+            end
             {[0, 0], [-1], [slots], Array(Int32).new(slots) { |i| i }}.each do |invalid|
               expect_raises(ArgumentError) { session.freeze_p8!(hot, fp16_slots: invalid) }
             end
@@ -90,7 +93,8 @@ require "spec"
             session.position.should eq(prompt.size)
             p8_session_logits(session).should eq(before_logits)
 
-            session.freeze_p8!(hot, fp16_slots: [0, 2])
+            # The cutoff excludes hot rows, even at this prompt length.
+            session.freeze_p8!(hot, fp16_slots: [0, 2], wide_from_cold_rows: prompt.size)
             cold = prompt.size - hot
             compact = session.compact_slots
             compact.should_not be_empty
@@ -140,19 +144,34 @@ require "spec"
           end
 
           # The calibration probes must leave the original frontier intact.
-          # Replay the selected map with CPU packing and no calibration.
+          # Straddle the inclusive cutoff with no pre-existing hot rows.
+          # Wide must preserve both calibration and every decode logit.
+          # Replay the selected map with default CPU packing as a control.
           keep = [] of Int32
           reference = [] of Array(UInt32)
-          2.times do |pass|
+          cold = prompt.size
+          compact_slots = [] of Int32
+          packed_bytes = 0_i64
+          3.times do |pass|
             trial = ML::Dory2::Metal::P8Session.new(weights, 2, context)
             begin
               token = trial.append(prompt)
               untouched = p8_session_logits(trial)
-              if pass == 0
-                keep = trial.freeze_p8!(0, protect: 2, refine: true)
+              case pass
+              when 0
+                keep = trial.freeze_p8!(0, protect: 2, refine: true, wide_from_cold_rows: cold + 1)
                 keep.uniq.size.should eq(2)
+                compact_slots = trial.compact_slots
+                compact_slots.should_not be_empty
+                packed_bytes = trial.kv_bytes
+              when 1
+                trial.freeze_p8!(0, protect: 2, refine: true, wide_from_cold_rows: cold).should eq(keep)
+                trial.compact_slots.should be_empty
+                trial.kv_bytes.should eq(packed_bytes + 256_i64 * cold * compact_slots.size)
               else
-                trial.freeze_p8!(0, fp16_slots: keep, refine: true, gpu: false)
+                trial.freeze_p8!(0, fp16_slots: keep, refine: true, gpu: false).should eq(keep)
+                trial.compact_slots.should eq(compact_slots)
+                trial.kv_bytes.should eq(packed_bytes)
               end
               trial.position.should eq(prompt.size)
               p8_session_logits(trial).should eq(untouched)

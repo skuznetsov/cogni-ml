@@ -212,6 +212,59 @@ describe ML::Dory2::Metal::P8Codec do
     compact[5 * 144 + 140].should eq(0x80_u8)
   end
 
+  it "reconstructs identical FP16 bits from compact and wide heads" do
+    # The first five heads have zero through four mandatory tails. The
+    # last two make negative zero and a subnormal mandatory exceptions.
+    channels = {0, 17, 63, 127}
+    source = Array(UInt16).new(7 * 128) do |i|
+      head = i // 128
+      channel = i % 128
+      if head >= 5
+        channel == 37 ? (head == 5 ? 0x8000_u16 : 0x0001_u16) : 0x3c00_u16
+      elsif (tail = channels.index(channel)) && tail < head
+        reference.round_f16(tail.even? ? 100.125_f32 : -100.25_f32)
+      elsif channel == 37
+        0x8000_u16
+      else
+        reference.round_f16(channel.even? ? 1.0_f32 : -1.0_f32)
+      end
+    end
+    input = Slice.new(source.to_unsafe, source.size)
+    levels = codec.levels
+    [false, true].each do |refine|
+      compact = Bytes.new(7 * 144)
+      wide = Bytes.new(7 * 160)
+      codec.pack!(input, compact, compact: true, refine: refine)
+      codec.pack!(input, wide, refine: refine)
+      7.times do |head|
+        c = compact[head * 144, 144]
+        w = wide[head * 160, 160]
+        c[128, 8].should eq(w[128, 8])
+        (0...4).count { |slot| c[136 + slot] != 255_u8 }.should eq(head < 5 ? head : 1) unless refine
+        (0...4).any? { |slot| c[136 + slot] == 37_u8 }.should be_true if head >= 5
+        mean = IO::ByteFormat::LittleEndian.decode(UInt32, c[128, 4]).unsafe_as(Float32)
+        sigma = IO::ByteFormat::LittleEndian.decode(UInt32, c[132, 4]).unsafe_as(Float32)
+        128.times do |channel|
+          cslot = (0...4).find { |slot| c[136 + slot] == channel }
+          wslot = (0...8).find { |slot| w[136 + slot] == channel }
+          cslot.should eq(wslot)
+          compact_bits = if cslot
+                           (c[140 + cslot].to_u16 << 8) | c[channel].to_u16
+                         else
+                           reference.round_f16(mean + sigma * levels[c[channel]])
+                         end
+          wide_bits = if wslot
+                        IO::ByteFormat::LittleEndian.decode(UInt16, w[144 + 2 * wslot, 2])
+                      else
+                        reference.round_f16(mean + sigma * levels[w[channel]])
+                      end
+          compact_bits.should eq(wide_bits)
+          compact_bits.should eq(source[head * 128 + channel]) if cslot
+        end
+      end
+    end
+  end
+
   it "requests wide storage for five through eight tails and permits wide repacking" do
     (5..8).each do |count|
       source = Array(UInt16).new(128, 0_u16)

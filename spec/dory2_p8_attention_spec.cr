@@ -96,6 +96,9 @@ require "../scripts/dory2_reference/qbit_reconstruction"
 
   private def p8_probe_row(row : Int32, count : Int32, cold : Int32, targeted : Bool) : Int32
     return row % 7 unless targeted
+    # A rise followed by a fall within the very first SIMD triple. All
+    # three have appreciable mass, including the non-record third score.
+    return {4, 6, 5}[row] if row < 3
     return 4 if row == cold - 1
     return 5 if row == cold
     return 6 if row == count - 1
@@ -228,7 +231,7 @@ require "../scripts/dory2_reference/qbit_reconstruction"
           end
           input_values[h * 128] = 1.0_f32 + (h % 3).to_f32 / 32.0_f32
         end
-        # Confirm the three edge rows all contribute to the dense oracle.
+        # Confirm the first triple and three edge rows contribute to the oracle.
         # Evaluate the first query for each KV head against the seven row kinds.
         8.times do |head|
           # Repeated rows 0..3 occur in both spans. Only the cold copies
@@ -247,7 +250,7 @@ require "../scripts/dory2_reference/qbit_reconstruction"
             scores[r < cold ? 0 : 1][row]
           }
           mass = count.times.sum { |r| weight.call(r) }
-          {cold - 1, cold, count - 1}.each do |r|
+          {0, 1, 2, cold - 1, cold, count - 1}.each do |r|
             (weight.call(r) / mass).should be > 0.1_f64
           end
         end
@@ -504,6 +507,21 @@ require "../scripts/dory2_reference/qbit_reconstruction"
           p8_unpack_probe(restored, packed, compact)
           { {16384, 16127}, {16387, 16385}, {16641, 16385} }.each do |(count, cold)|
             p8_attention_probe(weights, source, restored, packed, count, cold, compact, targeted: true, refined: true)
+          end
+          # The final split of 65,664 keys has an eight-row last block.
+          # Exercise exactly one triple, both tail lengths, a second full
+          # triple, and the handoff to hot KV before comparing block words.
+          (3..7).each do |span|
+            p8_attention_probe(weights, source, restored, packed, 65664, 65656 + span, compact,
+              targeted: true, refined: true)
+          end
+          # Check the same arithmetic on both sides of the Compact cutoff
+          # while reusing the pipeline cache in a single process.
+          if compact
+            {32767, 32768}.each do |cold|
+              p8_attention_probe(weights, source, restored, packed, 32771, cold, compact,
+                targeted: true, refined: true)
+            end
           end
 
           # The last split covers ceil(count / 16) rows in 256-row tiles.
