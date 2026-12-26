@@ -5010,6 +5010,120 @@ views. In temporary builds, dropping the last four Q4_K blocks or
 swapping adjacent Q6_K streams failed at the first output element.
 Recheck after changing GPU, compiler, checkpoint, layout or scheduling.
 
+### Replaying single-token FFN up and grouped GDP projections on M2 Max
+
+At `647044e9` a 24-step L=2 queued profile attributed 16.39% of
+summed GPU ticks to FFN up, 12.67% to mixed GDP and 9.76% to all-Q4_K
+GDP. The profile splits encoders. Use the [projection replay](../scripts/dory2_reference/profile_projections.cr)
+to isolate a shader change before measuring ordinary queued generation.
+
+Build with the [release bridge flags](#replay-and-regression) and export
+`DORY2_Q4_GGUF`. Set `CANDIDATE` to a modified `gdp_q4_decode.metal`
+or a replacement `src/ml/metal/kernels` directory if the shared GEMV
+helpers also changed. Keep the same buffer bindings, grid and threadgroup
+geometry. The replay compiles both sources from disk in the same process.
+
+~~~sh
+scripts/run_safe.sh "$(command -v crystal)" 300 11000 build \
+  scripts/dory2_reference/profile_projections.cr --release --threads 2 \
+  --link-flags "$LINK" -o build/dory2_projections
+for mode in up q4 q6; do
+  python3 -B scripts/dory2_reference/bench_projections.py \
+    build/dory2_projections "$mode" "$CANDIDATE"
+done
+~~~
+
+To try an experimental shader patch against the measured baseline
+without modifying the checkout, set `PATCH` to its absolute path and
+run from the repository root at the unchanged kernel revision.
+
+~~~sh
+scratch="$(mktemp -d)"
+git archive 647044e9 src/ml/metal/kernels | tar -x -C "$scratch"
+(cd "$scratch" && git apply --check "$PATCH" && git apply "$PATCH")
+python3 -B scripts/dory2_reference/bench_projections.py \
+  build/dory2_projections q6 "$scratch/src/ml/metal/kernels"
+~~~
+
+Each window rotates eight distinct physical layers on the same signed
+3072-element input. The replay sets every output to NaN before each
+window and compares all final outputs with the finite control bits.
+After one warmup per version, three rounds alternate launch order.
+A timed window sums 32 serial Metal command intervals of 384 projections
+each. Encoding, preflight and output checks are outside these intervals.
+The [driver](../scripts/dory2_reference/bench_projections.py) requires
+three fresh GPU readings at or below 10% before launch and each window.
+It selects the lowest GPU time per call for each arm with at least
+1370 active MHz, 70% clock coverage and 70% device busy time.
+Use these timings only for comparisons within a projection and series.
+
+The following M2 Max replays used Q4_K_M. Each cell shows the best
+GPU microseconds per projection and the corresponding active MHz.
+Every winner had 100% device busy time.
+
+| Projection and change | `647044e9` | Candidate |
+|:---|---:|---:|
+| FFN up, read the four input segments with two float4 loads each | 60.023 at 1392.54 | 59.602 at 1394.13 |
+| FFN up, disable outer loop unrolling | 59.762 at 1393.37 | 59.963 at 1393.55 |
+| All-Q4_K GDP, interleave the two SIMD groups' output rows | 70.434 at 1390.64 | 70.436 at 1392.76 |
+| Mixed GDP, paired Q6_K blocks and float4 inputs | 92.319 at 1395.43 | 92.246 at 1388.49 |
+| Mixed GDP, same change on repeat | 91.987 at 1398 | 91.795 at 1398 |
+| Mixed GDP, reversed runner roles | 91.698 at 1398 | 91.104 at 1398 |
+| Mixed GDP, replay from the applied patch | 93.140 at 1398 | 91.782 at 1398 |
+
+The FFN up vector loads lost in a separate 11,520-call series
+(62.099 µs at 1379.81 MHz to 63.186 at 1379.82). Separating the weight
+headers and codes also slowed FFN up on eight layers, from 60.038 µs
+at 1391.45 MHz to 61.826 at 1390.10, while adding 162 MiB of storage.
+Keep the existing FFN up and all-Q4_K GDP paths.
+
+A 3072-wide V row in mixed GDP has twelve Q6_K blocks.
+[Ops](../src/ml/models/dory2/metal/ops.cr) checks 16-byte activation
+alignment and contiguous rows. The experimental
+[Q6_K loop](../src/ml/metal/kernels/shared/gemm_q56k.metal)
+let each lane visit the even or odd member of six consecutive block
+pairs, keeping the original FP32 reduction order. Four aligned float4
+loads supplied the same sixteen values per lane and iteration. Only
+[the mixed GDP entry point](../src/ml/metal/kernels/dory2/gdp_q4_decode.metal)
+opted in. Other callers and odd block counts retained scalar addressing.
+The candidate won 11 of 12 mixed GDP replay pairs. Even the
+largest difference between best times, 1.358 µs, would save only
+23.1 µs for 17 calls per token if it transferred to the queued graph.
+
+For the end-to-end check, one queued session alternated precompiled
+pipelines on the same weights, L=2 and context 512. After one warmup
+per arm, three pairs timed 160 greedy decode steps through the final
+drain without drafting. Reset and prompt processing were outside the
+timer. Each window had a six-second pause before the idle check.
+The same frequency, coverage and utilization thresholds applied.
+The table gives the fastest eligible tokens/s and active MHz by arm.
+The last column counts wins only when both runs of a pair qualified.
+
+| Prompt | `647044e9` | Paired GDP | Faster pairs |
+|:---|---:|---:|---:|
+| Code continuation | 86.72 at 1390.25 | 86.95 at 1398 | 0 eligible |
+| Code continuation, repeat | 88.07 at 1398 | 88.59 at 1398 | 1/3 |
+| Prose | 87.25 at 1398 | 86.87 at 1398 | 0/3 |
+| New code | 87.66 at 1398 | 87.58 at 1398 | 1/3 |
+
+All winners had 100% device busy time. In the first continuation
+series, one control and two candidate runs qualified in different pairs.
+All 18 timed runs in the last three rows qualified. A separate four-prompt
+series with shorter pauses produced no eligible timings. The mixed GDP
+change won only two of nine eligible end-to-end pairs. Its best result
+on continuation still needs a further 177 µs per token to reach 90
+tokens/s. Keep the existing mixed GDP kernel in production.
+
+Separate queued replays of both versions matched the archived Q4_K_M
+reference at `71f8912a` on 644 IDs and 84,410,368 finite FP32 logits,
+bit for bit across both banks. L=1–4 traces matched on 408 tensors
+and 24 predictions. BF16 matched its own 17 reference rows. The
+24-step profile retained 14,088 dispatches and 3,431,923,712 bytes of
+Metal buffers. Substituting even blocks for odd ones in either FFN
+up or mixed GDP caused the replay to fail at the first output element.
+Recheck timings and output bits after changing hardware, compiler,
+scheduling, weights or dispatch geometry.
+
 ### Sharing FFN up and GDP weight panels across 128 tokens on M2 Max
 
 The previous packed GEMM decoded each 64-channel weight panel again

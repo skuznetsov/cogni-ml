@@ -1,0 +1,198 @@
+# Compare the production projection dispatch with a replacement GDP source.
+# bench_projections.py gates each window on fresh device-wide idle samples.
+# Candidate sources must keep the production bindings and grid geometry.
+require "../../src/ml/models/dory2/metal/queued"
+require "../../src/ml/metal/process_lease"
+
+private alias Dory = ML::Dory2::Metal
+private alias Metal = ML::Metal
+private alias View = ML::Dory2::View
+
+private LAYERS   =  8
+private REPEATS  = 48
+private COMMANDS = 32
+
+private def ns : Int64
+  raise "clock_gettime failed" unless LibC.clock_gettime(LibC::CLOCK_MONOTONIC_RAW, out t) == 0
+  t.tv_sec.to_i64 * 1_000_000_000 + t.tv_nsec
+end
+
+# Match Ops#project_rows and Ops#gdp_projections in their single-token decode
+# branches. Direct pipeline selection permits two sources with the same entry
+# point, while the production Ops uses a name-keyed pipeline cache.
+private def encode(mode : String, arm : String, pipe : Metal::ComputePipeline,
+                   input : View, banks : Array(Array(View)), outputs : Array(Array(View))) : Metal::CommandBuffer
+  raise "wrong pipeline for #{arm}" unless pipe.name == arm
+  cmd = Metal::CommandBuffer.new
+  begin
+    enc = Metal::ComputeEncoder.new(cmd)
+    calls = 0
+    begin
+      REPEATS.times do
+        banks.each_with_index do |weights, i|
+          enc.set_pipeline(pipe)
+          if mode == "up"
+            weights[0].bind(enc, 0)
+            input.bind(enc, 1)
+            outputs[i][0].bind(enc, 2, Metal::BufferAccess::Write)
+            enc.set_value(3072_u32, 3)
+            enc.set_value(12288_u32, 4)
+            enc.set_value(1_u32, 5)
+            enc.dispatch_threadgroups({1, 3072, 1}, {64, 1, 1})
+          else
+            weights.each_with_index { |weight, j| weight.bind(enc, j) }
+            input.bind(enc, 6)
+            outputs[i].each_with_index { |view, j| view.bind(enc, 7 + j, Metal::BufferAccess::Write) }
+            v_groups = mode == "q6" ? 9216 // 6 : 9216 // 4
+            groups = v_groups + (1536 + 512 + 3072 + 96 + 288) // 4
+            enc.dispatch_threadgroups({1, groups, 1}, {64, 1, 1})
+          end
+          calls += 1
+        end
+      end
+      raise "selected pipeline was not dispatched" unless calls == REPEATS * LAYERS
+    ensure
+      enc.end_encoding
+    end
+  rescue ex
+    cmd.discard
+    raise ex
+  end
+  cmd
+end
+
+private def check_outputs(outputs : Array(Array(View)), sizes : Array(Int32),
+                          reference : Array(Array(Array(Float32))), initial : Bool) : Nil
+  outputs.each_with_index do |parts, layer|
+    parts.each_with_index do |view, part|
+      values = view.buffer.read(sizes[part])
+      words = values.to_unsafe.as(UInt32*)
+      if initial
+        values.each_with_index { |v, i| raise "nonfinite layer=#{layer} part=#{part} index=#{i}" unless v.finite? }
+        reference[layer][part] = values
+      else
+        expected = reference[layer][part]
+        bits = expected.to_unsafe.as(UInt32*)
+        values.each_with_index do |v, i|
+          unless v.finite? && expected[i].finite? && words[i] == bits[i]
+            raise "mismatch layer=#{layer} part=#{part} index=#{i}"
+          end
+        end
+      end
+    end
+  end
+end
+
+private def run(mode : String, root : String, candidate : String, weights : Dory::Weights) : Nil
+  up = mode == "up"
+  key = up ? "ffn_up" : "attn_v"
+  layers = weights.inspector.config.layout(2, ML::Dory2::CacheMode::PerLoop).layers
+  physical = if up
+               layers.select(&.kind.mlp?).map(&.physical).uniq
+             else
+               layers.select(&.kind.gdp?).map(&.physical).uniq
+             end
+  physical = physical.select do |id|
+    type = weights.inspector.tensor("blk.#{id}.#{key}.weight").type
+    mode == "q6" ? type.q6_k? : type.q4_k?
+  end.first(LAYERS)
+  raise "need eight distinct physical layers" unless physical.size == LAYERS
+
+  keys = up ? %w(ffn_up) : %w(attn_v attn_k attn_q attn_gate ssm_alpha ssm_beta)
+  rows = up ? [12288] : [9216, 1536, 512, 3072, 96, 288]
+  banks = physical.map do |id|
+    keys.map_with_index do |key_name, j|
+      name = "blk.#{id}.#{key_name}.weight"
+      tensor = weights.inspector.tensor(name)
+      weight = weights[name]
+      valid_type = mode == "q6" && j == 0 ? tensor.type.q6_k? : tensor.type.q4_k?
+      unless valid_type && tensor.dims == [3072_i64, rows[j].to_i64] &&
+             weight.offset % 16 == 0 && weight.size == tensor.data_bytes
+        raise "invalid projection #{name}"
+      end
+      weight
+    end
+  end
+
+  kernel = up ? "dory2_mv_q4_k_relu2" : "dory2_gdp_#{mode}_k_decode"
+  kernels = File.join(root, "src/ml/metal/kernels")
+  paths = ["shared/gemm_q4k.metal", "shared/gemm_q56k.metal", "dory2/gdp_q4_decode.metal"]
+  baseline = paths.map { |p| File.read(File.join(kernels, p)) }
+  # A directory can replace the shared GEMV helpers along with the entry points.
+  replacement = if File.directory?(candidate)
+                  paths.map { |p| File.read(File.join(candidate, p)) }
+                else
+                  baseline[0, 2] + [File.read(candidate)]
+                end
+  raise "candidate equals baseline" if replacement == baseline
+  pipes = {} of String => Metal::ComputePipeline
+  {"base" => baseline, "candidate" => replacement}.each do |arm, sources|
+    pipes[arm] = Metal::ComputePipeline.new(arm, sources.join("\n"), kernel)
+  end
+  pipes.each_value do |pipe|
+    unless pipe.thread_execution_width == 32 && pipe.max_total_threads_per_threadgroup >= 64
+      raise "unsupported SIMD geometry"
+    end
+  end
+
+  sizes = up ? [12288] : [11264, 3072, 96, 288]
+  input = View.new(ML::MetalBuffer.from_array(Array(Float32).new(3072) { |j| ((j * 73 + j // 31) % 1013 - 506).to_f32 / 503 }))
+  outputs = Array.new(LAYERS) { sizes.map { |size| View.new(ML::MetalBuffer.new(size.to_i64 * 4)) } }
+  reference = Array.new(LAYERS) { Array.new(sizes.size) { [] of Float32 } }
+  begin
+    4.times do |round|
+      order = round.even? ? ["base", "candidate"] : ["candidate", "base"]
+      order.each do |arm|
+        # Reset before each window. A missing write remains NaN even if an
+        # earlier window wrote the same value.
+        outputs.each { |parts| parts.each_with_index { |v, j| v.buffer.write(Array(Float32).new(sizes[j], Float32::NAN)) } }
+        commands = Array(Metal::CommandBuffer).new
+        begin
+          (round == 0 ? 1 : COMMANDS).times do
+            commands << encode(mode, arm, pipes[arm], input, banks, outputs)
+          end
+          puts "await_idle round=#{round} arm=#{arm}"
+          STDOUT.flush
+          raise "expected go on stdin" unless (STDIN.gets || "").strip == "go"
+          start = ns
+          gpu = commands.sum(&.commit_and_wait_gpu_elapsed_seconds)
+          finish = ns
+          unless gpu.finite? && gpu > 0 && gpu * 1e9 <= (finish - start) * 1.01
+            raise "invalid GPU timing"
+          end
+          check_outputs(outputs, sizes, reference, round == 0 && arm == "base")
+          calls = commands.size * REPEATS * LAYERS
+          puts "sample round=#{round} arm=#{arm} calls=#{calls} gpu_ms=#{gpu * 1e3} start_ns=#{start} end_ns=#{finish}"
+          STDOUT.flush
+        ensure
+          commands.each { |cmd| cmd.discard unless cmd.committed? }
+        end
+      end
+    end
+    puts "validated"
+    STDOUT.flush
+  ensure
+    outputs.each { |parts| parts.each { |v| v.buffer.release } }
+    input.buffer.release
+  end
+end
+
+begin
+  raise "usage: profile_projections up|q4|q6 REPO_ROOT CANDIDATE" unless ARGV.size == 3 && ARGV[0].in?("up", "q4", "q6")
+  STDOUT.sync = true
+  lease = Metal::ProcessLease.acquire
+  begin
+    weights = Dory::Weights.new(ENV["DORY2_Q4_GGUF"])
+    begin
+      raise "expected quantized weights" unless weights.inspector.quantized?
+      run(ARGV[0], File.expand_path(ARGV[1]), File.expand_path(ARGV[2]), weights)
+    ensure
+      weights.close
+    end
+  ensure
+    lease.close
+  end
+rescue ex
+  STDERR.puts "profile_projections: #{ex.message}"
+  exit 1
+end
