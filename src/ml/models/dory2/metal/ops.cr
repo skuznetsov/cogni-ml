@@ -38,6 +38,7 @@ module ML::Dory2::Metal
     private BF16      = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/projection.metal") }}
     private Q4_MV     = {{ read_file("#{__DIR__}/../../../metal/kernels/shared/gemm_q4k.metal") }}
     private Q6_MV     = {{ read_file("#{__DIR__}/../../../metal/kernels/shared/gemm_q56k.metal") }}
+    private LUT8_MV   = Q4_MV + "\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/lut8_up.metal") }}
     private GDP_MV    = Q4_MV + "\n" + Q6_MV + "\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
     private QUANT_MM  = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/quant_prefill.metal") }}
     private FLASH     = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_prefill.metal") }}
@@ -251,6 +252,35 @@ module ML::Dory2::Metal
       unless input.count == output.count && input.width == 3072 && input.stride == input.width &&
              output.width == 12288 && output.stride == output.width && input.storage.buffer != output.storage.buffer
         raise ArgumentError.new("Invalid Dory2 FFN rows")
+      end
+      # A sidecar selects physical FFN up matrices for every visit. Strict
+      # and verifier calls keep the decode reduction for every token.
+      if (lut = @weights.lut8?(name))
+        tensor = @weights.inspector.tensor(name)
+        unless tensor.type.q4_k? && tensor.dims == [3072_i64, 12288_i64] &&
+               lut.size == LUT8Bundle::MATRIX_BYTES && lut.offset % 8 == 0 &&
+               input.storage.offset % 16 == 0 && output.storage.offset % 4 == 0 &&
+               lut.buffer != input.storage.buffer && lut.buffer != output.storage.buffer
+          raise ArgumentError.new("Invalid Dory2 LUT8 FFN views")
+        end
+        if !@strict_prefill && !@decode_rows && input.count >= 64
+          set_simd_pipeline("dory2_lut8_mm_64x64_relu2", QUANT_MM, 256)
+          lut.bind(@encoder, 0)
+          input.storage.bind(@encoder, 1)
+          output.storage.bind(@encoder, 2, ML::Metal::BufferAccess::Write)
+          @encoder.set_value(3072_u32, 3)
+          @encoder.set_value(12288_u32, 4)
+          @encoder.set_value(input.count.to_u32, 5)
+          @encoder.set_value(output.stride.to_u32, 6)
+          @encoder.dispatch_threadgroups({12288 // 64, (input.count + 63) // 64, 1}, {256, 1, 1})
+        else
+          set_simd_pipeline("dory2_lut8_up_relu2", LUT8_MV, 64)
+          lut.bind(@encoder, 0)
+          input.storage.bind(@encoder, 1)
+          output.storage.bind(@encoder, 2, ML::Metal::BufferAccess::Write)
+          @encoder.dispatch_threadgroups({input.count, 12288 // 4, 1}, {64, 1, 1})
+        end
+        return
       end
       if !@strict_prefill && (input.count == 1 || input.count >= 64) && @weights.inspector.tensor(name).type.q4_k?
         project_rows(name, input.storage, output.storage, input.count, output.stride, relu2: true)

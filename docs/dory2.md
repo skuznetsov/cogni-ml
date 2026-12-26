@@ -86,6 +86,10 @@ For Q4_K_M, `--queued` enables [queued greedy](#queued-greedy-on-metal).
 The GPU consumes the selected ID directly for the next step while the
 host checks the previous result. This uses an additional state bank.
 
+For an L=2 Q4_K_M checkpoint, `--lut8 FILE` enables an experimental
+[per-matrix FFN bundle](dory2_activation_quant.md#per-matrix-lut8-selection-at-the-ffn-output).
+The file must match the exact base GGUF. Omit the flag for the native path.
+
 Use `--ngram` for [adaptive greedy drafting](#adaptive-n-gram-drafting)
 on repetitive completions. It uses the same model, prompt settings and loop
 count as ordinary greedy generation. The CLI reports verification blocks,
@@ -5500,8 +5504,8 @@ BF16 input collection, per-block selection, the separate GGUF exporter,
 and shared-prefix quality checks. On the local four-prompt pilot the fitted
 checkpoint reduced mean KL to BF16 by 23.25% with the same 236/256 top-1
 matches overall. Code lost three matches. The guide also reports two
-compact table layouts, including the per-visit FFN failures that keep
-them out of the runtime. The default checkpoint is unchanged.
+compact table layouts. A subsequent experiment fits LUT8 on full FFN
+outputs and opts in only selected matrices. The default checkpoint is unchanged.
 
 ### Testing two more sparse FFN down layers on M2 Max
 

@@ -8,7 +8,7 @@ static inline float dory2_k_half(device const uchar* p) {
     return float(*reinterpret_cast<device const half*>(p));
 }
 
-enum Dory2KFormat { Dory2Q4K, Dory2Q6K };
+enum Dory2KFormat { Dory2Q4K, Dory2Q6K, Dory2LUT8 };
 
 template<uint Vectors>
 static inline float dory2_q6_codes(device const uchar* row, uint k, uint within,
@@ -196,7 +196,8 @@ static inline void dory2_k_tile(
     const uint input_row = tid / 4u, input_k = (tid % 4u) * 8u;
     const uint channel_base = (uint(simd) % 2u) * (C / 2u);
     const uint token_base = (uint(simd) / 2u) * 16u;
-    const ulong row_bytes = ulong(width / 256u) * (Format == Dory2Q4K ? 144ul : 210ul);
+    const ulong row_bytes = Format == Dory2LUT8 ? 0ul :
+        ulong(width / 256u) * (Format == Dory2Q4K ? 144ul : 210ul);
     // Replicate valid rows at tile edges; only valid output cells are stored.
     const device uchar* wrow = weights + ulong(min(first_channel + weight_row, rows - 1u)) * row_bytes;
     const device float* xrow = input + ulong(min(first_token + input_row, tokens - 1u)) * width;
@@ -209,7 +210,23 @@ static inline void dory2_k_tile(
 
     for (uint k = 0; k < width; k += step) {
         float4 decoded[vectors];
-        if (Tiled && Format == Dory2Q4K) {
+        if (Format == Dory2LUT8) {
+            // The table and selector streams are matrix-wide. Each worker
+            // decodes an aligned vector within one 32-value group.
+            const uint column = k + weight_k;
+            const uint block = min(first_channel + weight_row, rows - 1u) * 12u + column / 256u;
+            const uint sub = (column & 255u) / 32u;
+            const uint selector = weights[1024u + block * 8u + sub];
+            const float2 scales = float2(reinterpret_cast<device const half2*>(weights)[selector]);
+            const device uint* codes = reinterpret_cast<device const uint*>(
+                weights + 1024u + 12288u * 12u * 8u + block * 128u +
+                (sub / 2u) * 32u + (column & 31u));
+            #pragma unroll
+            for (uint v = 0; v < vectors; ++v) {
+                const uint bits = (codes[v] >> ((sub & 1u) * 4u)) & 0x0f0f0f0fu;
+                decoded[v] = scales.x * float4(as_type<uchar4>(bits)) - scales.y;
+            }
+        } else if (Tiled && Format == Dory2Q4K) {
             const device Dory2Q4Tile* tiles = reinterpret_cast<const device Dory2Q4Tile*>(weights);
             const device Dory2Q4Tile& tile = tiles[group.x * (width / 64u) + k / 64u + tid / 256u];
             const float2 scales = tile.scales[worker / 2u];
@@ -409,9 +426,9 @@ kernel void dory2_k_project(
         return;
     }
     // FFN up and the 3072-channel GDP output have the same input width.
-    if (!FfnDown && Format == Dory2Q4K && C == 64u && T == 64u && width == 3072u &&
+    if (!FfnDown && (Format == Dory2Q4K || Format == Dory2LUT8) && C == 64u && T == 64u && width == 3072u &&
         (Relu2 || rows == 3072u) && (group.y + 1u) * T <= tokens) {
-        dory2_k_tile<Dory2Q4K, 64, 64, Relu2, true>(weights, input, output, 3072u, rows, tokens, stride,
+        dory2_k_tile<Format, 64, 64, Relu2, true>(weights, input, output, 3072u, rows, tokens, stride,
                                                     group, tid, simd, scratch);
         return;
     }
@@ -432,6 +449,7 @@ template [[host_name("dory2_q6_k_mm_64x32")]] kernel Dory2KProject dory2_k_proje
 template [[host_name("dory2_q4_k_mm_64x64")]] kernel Dory2KProject dory2_k_project<Dory2Q4K, 64, 64>;
 template [[host_name("dory2_q4_k_mm_64x64_down")]] kernel Dory2KProject dory2_k_project<Dory2Q4K, 64, 64, false, true>;
 template [[host_name("dory2_q4_k_mm_64x64_relu2")]] kernel Dory2KProject dory2_k_project<Dory2Q4K, 64, 64, true>;
+template [[host_name("dory2_lut8_mm_64x64_relu2")]] kernel Dory2KProject dory2_k_project<Dory2LUT8, 64, 64, true>;
 template [[host_name("dory2_q4_k_mm_64x64_relu2_tiled")]] kernel Dory2KProject dory2_k_project<Dory2Q4K, 64, 64, true, false, true>;
 template [[host_name("dory2_q4_k_mm_64x128_relu2_tiled")]] kernel Dory2KProject dory2_k_project<Dory2Q4K, 64, 128, true, false, true>;
 template [[host_name("dory2_q6_k_mm_64x64")]] kernel Dory2KProject dory2_k_project<Dory2Q6K, 64, 64, false, true>;

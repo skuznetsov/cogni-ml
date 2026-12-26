@@ -1,4 +1,5 @@
 require "../view"
+require "../lut8_bundle"
 require "../inspector"
 
 module ML::Dory2::Metal
@@ -15,6 +16,7 @@ module ML::Dory2::Metal
     @sessions = 0
     @windows = [] of ML::MetalBuffer
     @views = {} of String => View
+    @lut8 = {} of String => View
     @sparse_down = {} of String => View
 
     SPARSE_DOWN    = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/sparse_down.metal") }}
@@ -26,7 +28,7 @@ module ML::Dory2::Metal
     # two 24-bit masks per 32-row tile for nonfinite d values.
     private PACKED_Q6_BYTES = 3072_i64 * 48 * 258 + (3072 // 32) * 8
 
-    def initialize(path : String)
+    def initialize(path : String, *, lut8_path : String? = nil)
       @inspector = Inspector.new(path)
       begin
         @inspector.config.validate_4b!
@@ -73,6 +75,7 @@ module ML::Dory2::Metal
             i += 1
           end
         end
+        load_lut8(lut8_path) if lut8_path
       rescue ex
         close
         raise ex
@@ -152,6 +155,43 @@ module ML::Dory2::Metal
       end
     end
 
+    private def load_lut8(path : String) : Nil
+      raise ArgumentError.new("LUT8 requires Q4_K_M weights") unless @inspector.quantized?
+      layers = @inspector.config.layout(2, CacheMode::PerLoop).layers
+      allowed = layers.select(&.kind.mlp?).map(&.physical).uniq
+      # Hash the same mapping that feeds the GPU, excluding page padding.
+      hash = Digest::SHA256.new
+      offset = 0_i64
+      size = @inspector.gguf.file_info.size
+      while offset < size
+        n = Math.min(size - offset, 1_i64 << 26).to_i32
+        hash.update(Bytes.new(@base + offset, n))
+        offset += n
+      end
+      device = ML::Metal::Device.instance
+      File.open(path, "rb") do |file|
+        LUT8Bundle.read(file, hash.final, allowed) do |id, bytes|
+          name = "blk.#{id}.ffn_up.weight"
+          tensor = @inspector.tensor(name)
+          unless tensor.type.q4_k? && tensor.dims == [3072_i64, 12288_i64]
+            raise ArgumentError.new("Unexpected LUT8 target #{name}")
+          end
+          if bytes.size > device.recommended_working_set_size - device.current_allocated_size
+            raise IO::Error.new("Insufficient Metal working set for LUT8")
+          end
+          buffer = ML::MetalBuffer.new(bytes.size.to_i64)
+          @windows << buffer
+          Bytes.new(buffer.contents.as(UInt8*), bytes.size).copy_from(bytes)
+          @lut8[name] = View.new(buffer)
+        end
+      end
+    end
+
+    def lut8?(name : String) : View?
+      return if @lut8.empty?
+      @lut8[name]?
+    end
+
     def sparse_down?(name : String) : View?
       @sparse_down[name]?
     end
@@ -169,6 +209,7 @@ module ML::Dory2::Metal
 
     def close : Nil
       raise IO::Error.new("Close Dory2 sessions before weights") unless @sessions == 0
+      @lut8.clear
       @sparse_down.clear
       @views.clear
       @windows.each(&.release)

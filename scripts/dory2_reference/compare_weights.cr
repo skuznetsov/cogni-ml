@@ -7,8 +7,8 @@ require "./activation_quant"
 private alias AQ = Dory2Reference::ActivationQuant
 private alias Metal = ML::Dory2::Metal
 
-private def with_session(path : String, context : Int32, quantized : Bool, &) : Nil
-  weights = Metal::Weights.new(path)
+private def with_session(path : String, context : Int32, quantized : Bool, lut8_path : String? = nil, &) : Nil
+  weights = Metal::Weights.new(path, lut8_path: lut8_path)
   begin
     raise ArgumentError.new("Unexpected weight format") unless weights.inspector.quantized? == quantized
     session = Metal::Session.new(weights, 2, context)
@@ -22,7 +22,14 @@ private def with_session(path : String, context : Int32, quantized : Bool, &) : 
   end
 end
 
-abort "Usage: compare_weights BF16.gguf PROMPT.ids ROWS Q4_K_M.gguf [CANDIDATE.gguf ...]" if ARGV.size < 4
+lut8 = nil
+if ARGV.size >= 6 && ARGV[-2] == "--lut8"
+  lut8 = ARGV.pop
+  ARGV.pop
+end
+if ARGV.size < 4 || ARGV.includes?("--lut8")
+  abort "Usage: compare_weights BF16.gguf PROMPT.ids ROWS Q4_K_M.gguf [CANDIDATE.gguf ...] [--lut8 FILE]"
+end
 prompt = File.read(ARGV[1]).strip.split(/[\s,]+/).map(&.to_i)
 rows = ARGV[2].to_i
 unless rows.in?(1..1024) && prompt.size.in?(1..(Metal::Session::MAX_CONTEXT - rows + 1)) &&
@@ -41,9 +48,11 @@ begin
       break if token.in?(2, 11)
     end
   end
-  ARGV[3..].each_with_index do |path, i|
+  models = ARGV[3..].map { |path| {path, nil.as(String?)} }
+  models << {ARGV[3], lut8} if lut8
+  models.each_with_index do |(path, bundle), i|
     score = AQ::Comparison.new
-    with_session(path, context, true) do |session|
+    with_session(path, context, true, bundle) do |session|
       teacher.each_with_index do |(token, logits), step|
         prediction = session.append(step == 0 ? prompt : [teacher[step - 1][0]])
         score.add(logits, token, session.logits, prediction)

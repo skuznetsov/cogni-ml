@@ -1,10 +1,9 @@
 # Dory2 activation-aware weight fitting and compact Metal layouts
 
 The offline exporter writes a separate Q4_K_M GGUF. The existing Crystal
-and Metal paths can use it for prefill and decode. No runtime format,
-kernel selection, or default checkpoint changes. The smaller table layouts
-below are experiments with separate buffers and shaders. Their timing does
-not apply to the exported GGUF.
+and Metal paths can use it for prefill and decode. The compact LUT8 experiment
+uses a separate opt-in bundle and Metal kernels. Its measurements apply
+only when the bundle is enabled. The default checkpoint is unchanged.
 
 ## Fitting and replay
 
@@ -87,10 +86,12 @@ all failed before publication.
 
 Each row below uses 64 common teacher prefixes. Code and story had also
 been used for screening candidate rules on captured Q4_K_M inputs. The
-Russian and math sequences were added after selecting the rule. None
-contributed BF16 calibration moments. A separate disk-backed replay agreed
-with the in-memory comparison within 1e-10 for KL and RMS. A short EOS case
-stopped after two predictions and is excluded from the table.
+Russian and math sequences were added after selecting the rule. The
+50-token code prompt matches the start of the 128-token calibration
+sequence, so that row is not independent of calibration. A separate
+disk-backed replay agreed with the in-memory comparison within 1e-10
+for KL and RMS. A short EOS case stopped after two predictions and is
+excluded from the table.
 
 | Prompt | Control matches | Fitted matches | Control KL | Fitted KL |
 | --- | ---: | ---: | ---: | ---: |
@@ -237,12 +238,195 @@ the 2.123 µs saving to all 33 FFN up visits would yield about 70 µs per
 token, well short of the observed gap. This is illustrative arithmetic.
 There is no end-to-end table-format speed result.
 
-Keep both table formats experimental. A useful next test would retain
-the 8-bit index, fit the table against post-activation FFN outputs, and
-fall back per matrix when either visit worsens on separate validation
-inputs. Confirm on fresh BF16 prefixes, task evaluations and both prefill
-and decode before changing defaults. Recheck results after changes to
+Keep both table formats experimental. The next section tests the 8-bit
+index with a full FFN objective. Recheck results after changes to
 checkpoints, calibration texts, logical visits, packing, GPU or kernels.
+
+## Per-matrix LUT8 selection at the FFN output
+
+The optional `--lut8 FILE` path uses a separate bundle with the original
+Q4_K_M GGUF. Omitting the flag restores the original path. The bundle
+contains only selected FFN up matrices. Every other weight, including
+each Q4_K or Q6_K down projection, stays in its original representation.
+Selection happens offline for each physical matrix. Both visits to a
+shared matrix use the same bytes. The current experiment targets L=2.
+
+### What the fitter measures
+
+The [collector](../scripts/dory2_reference/lut8_inputs.cr) runs BF16 with
+a fresh state for each prompt and records the normalized inputs to all
+33 logical FFNs. The prefix sets up the context. The last 32 positions
+are processed individually. The [reader](../scripts/dory2_reference/lut8_matrices.cr)
+uses the Crystal GGUF decoder to stream the BF16 and deployed up/down
+matrix pairs for each of the 23 physical layers. Captures must match the
+BF16 file digest and the ordered two-pass layout. The importer rejects
+reused names, prefix duplicates and shared contiguous sequences of 32
+IDs (shorter for a capture with fewer rows). It cannot detect paraphrases.
+
+For each visit with inputs X the target is
+`Y = ReLU(X U_bfᵀ)² D_bfᵀ` before the residual. For LUT8, use the candidate
+up matrix and the actual decoded down matrix. Fit the mean over visits
+of `||Y_candidate - Y||² / ||Y||²` plus 0.05 times the weighted squared
+up-weight error. The [fitter](../scripts/dory2_reference/lut8_fit.py)
+initializes group scales and minima with a diagonal Gauss–Newton
+approximation. It accounts for the ReLU² derivative, the deployed down
+column norm, and the per-visit target energy. It shrinks this metric
+10% toward a per-neuron prior with damped input-channel energy.
+The [offline helper](../scripts/dory2_reference/lut8_fit.cpp) enumerates
+all 256 scale/minimum pairs per 32 weights. After weight reconstruction,
+the fitter backpropagates the actual output residual through the deployed
+down projection. It tries up to four table updates and one reassignment.
+Accept a rounded FP16 table or a projected code update only if the
+regularized training objective falls and no visit's output loss increases.
+
+The [scorer](../scripts/dory2_reference/lut8_select.py) separately decodes
+the bytes and computes each prompt/visit's relative L2 in FP64. Both the
+selection and confirmation splits must cover all expected visits.
+On **each** split, require no regression on any prompt or visit and at
+least one strict improvement over native Q4_K_M. Missing or invalid cases
+cannot pass. Neither split supplies gradients. Both participate in the
+selection decision, so reserve different prompts for the end-to-end test.
+
+### Storage and inference
+
+Each matrix holds 256 FP16 scale/minimum pairs, one byte per group of
+32 weights and two four-bit codes per byte. A code reconstructs as
+`scale * code - minimum`. Adjacent 32-weight groups share low and high
+nibbles. One matrix occupies 20,055,040 bytes versus 21,233,664 for Q4_K.
+The [bundle reader](../src/ml/models/dory2/lut8_bundle.cr) checks the
+version, SHA-256 of the mapped base GGUF, sorted unique physical layer
+IDs, a digest covering the base hash, ID and payload per entry, finite
+tables, positive scales and exact EOF. These checks detect corruption and
+accidental mismatches. They do not authenticate the producer.
+
+The [decode kernel](../src/ml/metal/kernels/dory2/lut8_up.metal) uses
+two SIMD groups per threadgroup and fuses ReLU². Strict and verifier
+calls keep that reduction for every row. Ordinary prefill at 64 or
+more rows uses [64×64 FP32 tiles](../src/ml/metal/kernels/dory2/quant_prefill.metal)
+with direct input reads for full tiles and staged reads for the tail.
+All kernels consume the same packed buffer. The original GGUF remains
+mapped and each selected matrix adds a shared Metal allocation. Smaller
+logical reads do not imply lower total residency or lower DRAM traffic.
+
+### Reproduction
+
+Use the Metal bridge, checkpoint variables and `LINK` above. The offline
+step needs Python 3, NumPy and clang++ with C++17 support. Each capture
+and output directory must be new. Keep per-prompt files separate. Three
+training prompts provide 96 rows per logical visit in the example.
+
+```sh
+export RUN_SAFE_PASSTHROUGH_STDIO=1
+export VECLIB_MAXIMUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+for tool in lut8_inputs compare_weights; do
+  scripts/run_safe.sh "$(command -v crystal)" 300 8000 build --release --no-debug \
+    "scripts/dory2_reference/$tool.cr" --link-flags "$LINK" -o "build/$tool"
+done
+scripts/run_safe.sh "$(command -v crystal)" 300 8000 build --release --no-debug \
+  scripts/dory2_reference/lut8_matrices.cr -o build/lut8_matrices
+scripts/run_safe.sh build/lut8_inputs 300 19000 "$DORY2_GGUF" build/captures 32 \
+  train{1,2,3}.ids select{1,2}.ids audit{1,2}.ids
+scripts/run_safe.sh "$(command -v python3)" 1200 12800 -B \
+  scripts/dory2_reference/lut8_pack.py --reader "$PWD/build/lut8_matrices" \
+  --bf16 "$DORY2_GGUF" --base "$DORY2_Q4_GGUF" --jobs 3 \
+  --train build/captures/train*.ffn --select build/captures/select*.ffn \
+  --audit build/captures/audit*.ffn --output build/lut8-run
+export DORY2_LUT8_PATH="$PWD/build/lut8-run/weights.lut8"
+scripts/run_safe.sh build/compare_weights 240 19000 "$DORY2_GGUF" test1.ids 64 \
+  "$DORY2_Q4_GGUF" --lut8 "$DORY2_LUT8_PATH"
+scripts/run_safe.sh build/dory2 180 12000 --model "$DORY2_Q4_GGUF" \
+  --lut8 "$DORY2_LUT8_PATH" --queued --loops 2 --ctx 512 --ids-file test2.ids --tokens 24
+```
+
+`selection.json` records the complete decisions. No `weights.lut8` file
+is published if no layer passes. Build the CLI from `examples/dory2.cr`
+as in the [main guide](dory2.md). The comparison prints the native model
+first and the first model with the bundle applied last.
+
+### Two-pass Dory2 4B pilot on Apple M2 Max
+
+The BF16 digest was
+`9cbc59e3100d768affe4372fb0cc5cbc2ed28c3e19529171aadd254f344ccd17`.
+The control was the original Q4_K_M file above. The bundle digest was
+`4d8a27148173eb7cb86999f8776177c3349b04a1ec1c30243fcd95991de26b47`.
+The seven input texts covered English and Russian prose, algorithms,
+code and arithmetic. A separate three-prompt set tested the complete model.
+
+Training relative L2 fell on 33/33 visits, from a mean of 6.789% after
+initialization to 6.493% after output fitting. Against native Q4_K_M
+the resulting LUT8 won 58/132 prompt/visit comparisons on the four
+selection and confirmation texts. Only layers 3, 6 and 8 passed selection.
+Layer 8 failed confirmation. Layer 34 won 7/8 cases. On one prompt
+its relative error rose 1.11% on the first pass and fell 1.70% on
+the second. None of the ten reused matrices passed both splits.
+The final bundle contains layers 3 and 6. Across their eight cases,
+mean FFN relative L2 fell from 6.169% to 5.547%. The two substitutions
+avoid 2,357,248 logical weight bytes per generated token and add
+40,110,080 bytes of Metal payload. The file is 40,110,196 bytes.
+
+To test transfer to the full graph, compare each checkpoint against the
+same 64 BF16 greedy prefixes per prompt. The first three prompts were
+reserved for this comparison. The last four repeat the earlier replay
+and reproduce its control metrics exactly.
+
+| Prompt | Native matches | With LUT8 | Native KL | With LUT8 KL |
+| --- | ---: | ---: | ---: | ---: |
+| Bakery scheduling | 62 | 62 | 0.025820 | 0.024611 |
+| Crystal tree iterator in Russian | 57 | 57 | 0.050973 | 0.049640 |
+| Museum reconstruction | 59 | 58 | 0.037076 | 0.036796 |
+| Code | 62 | 62 | 0.021234 | 0.021089 |
+| Story | 55 | 55 | 0.069603 | 0.069295 |
+| Russian | 57 | 59 | 0.042322 | 0.041569 |
+| Math | 62 | 62 | 0.018128 | 0.018714 |
+| All prefixes | 414/448 | 415/448 | 0.037880 | 0.037388 |
+
+Mean KL fell 1.30% across the seven prompts. On the three fresh prompts
+it fell 2.48% while top-1 agreement fell from 178/192 to 177/192. Math KL
+rose 3.23%. Neither average similarity nor per-FFN acceptance guarantees
+equivalent free-running answers. Keep the feature experimental.
+
+A diagnostic replay with each substitution alone retained 59/64
+museum matches with layer 3 and 58/64 with layer 6. On math, layer 3
+alone gave KL 0.018911 and layer 6 alone gave 0.018225. Both exceeded
+the control's 0.018128. These post-selection diagnostics did not change
+the bundle. A new selection rule needs new independent evaluation texts.
+
+### LUT8 free generation without drafting
+
+The queued L=2 experiment repeated the code and story protocol above
+with 160 timed steps and three alternating windows per model and prompt.
+The control reproduced the saved token IDs and final FP32 logits.
+Each model reproduced its warmup exactly. The two models shared 47
+predictions on code and seven on story before diverging.
+
+No window in either series qualified at the 1370 MHz cutoff.
+Of 12 measured windows, ten had valid active frequencies between
+834.99 and 1057.26 MHz with GPU activity between 77.3% and 100%.
+Two lacked usable clock measurements. Keep all 12 out of speed
+comparisons. GPU activity was at most 10% before each launch, but sustained
+background CPU work coincided with reduced clocks. The 90 tokens/s
+target remains unverified. Rerun at qualifying clocks before drawing
+a performance conclusion. No LUT8 prefill throughput was measured.
+
+### LUT8 checks
+
+```sh
+scripts/run_safe.sh "$(command -v python3)" 150 3500 -B -m unittest discover \
+  -s scripts/dory2_reference -p 'lut8*_test.py'
+scripts/run_safe.sh "$(command -v crystal)" 240 7500 spec \
+  spec/dory2_lut8_bundle_spec.cr spec/dory2_activation_quant_spec.cr \
+  spec/dory2_weight_calibration_spec.cr spec/dory2_qbit_reconstruction_spec.cr \
+  spec/dory2_inspector_spec.cr
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 240 18000 spec \
+  spec/dory2_lut8_metal_spec.cr spec/dory2_quant_metal_spec.cr --link-flags "$LINK"
+```
+
+The run passed 15 Python tests and 32 Crystal CPU examples. A test
+bundle with layers 6 and 17 passed the combined 14 Metal examples.
+The LUT8 Metal test also passed on the selected layers 3 and 6. It
+compares every output channel to a CPU decoder on three sparse vectors,
+checks a full tile and a one-row tail with FP32 tolerance, and requires
+bitwise agreement with single-row execution for strict and verifier rows.
 
 ## Checks
 

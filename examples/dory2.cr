@@ -83,6 +83,7 @@ end
 begin
   started = Time.instant
   model = ""
+  lut8 = nil
   loops, context, requested_chunk, limit = 2, 4096, nil, 32
   warmup, repeat = 1, 3
   bench = chat = show_ids = strict_prefill = ngram = first_pass = queued = false
@@ -91,6 +92,7 @@ begin
   parser = OptionParser.new do |p|
     p.banner = "Usage: dory2 --model FILE (--prompt TEXT | --prompt-file FILE | --messages FILE | --ids ID,ID,... | --ids-file FILE) [options]"
     p.on("--model FILE", "Dory 2.0 4B BF16 or Q4_K_M GGUF") { |v| model = v }
+    p.on("--lut8 FILE", "Experimental per-FFN LUT8 sidecar for this Q4_K_M GGUF (L=2)") { |v| lut8 = v }
     p.on("--prompt TEXT", "Raw text, or a user turn with --chat") { |v| prompt = v }
     p.on("--prompt-file FILE", "Read prompt text from a file") { |v| prompt_file = v }
     p.on("--chat", "Wrap --prompt in the checkpoint chat template") { chat = true }
@@ -135,9 +137,10 @@ begin
     raise ArgumentError.new("--queued requires free-running Q4_K_M greedy without --strict-prefill or drafting")
   end
   raise ArgumentError.new("--first-pass requires --loops 2..4") if first_pass && !loops.in?(2..4)
+  raise ArgumentError.new("--lut8 requires --loops 2") if lut8 && loops != 2
   lease = ML::Metal::ProcessLease.acquire
   begin
-    weights = ML::Dory2::Metal::Weights.new(model)
+    weights = ML::Dory2::Metal::Weights.new(model, lut8_path: lut8)
     begin
       session = if first_pass
                   FirstPassDecoder.new(weights, loops, context, strict_prefill: strict_prefill)
@@ -151,6 +154,7 @@ begin
       begin
         chunk = requested_chunk.nil? ? session.default_chunk : requested_chunk.not_nil!
         format = weights.inspector.quantized? ? "Q4_K_M" : "BF16"
+        format += "+LUT8" if lut8
         STDERR.puts "weights=#{format} loops=#{loops} context=#{context} chunk=#{chunk} strict_prefill=#{strict_prefill} kv=per_loop/f16 load_ms=#{(Time.instant - started).total_milliseconds} " \
                     "metal_allocated_bytes=#{ML::Metal::Device.instance.current_allocated_size}"
         if bench
