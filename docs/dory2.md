@@ -5523,6 +5523,14 @@ on three prompts. The separate Metal kernel reached 69.625 tokens/s
 at 1395.98 MHz against 75.087 at 1383.24 MHz for native Q4_K_M on code.
 Only one run per mode qualified. This remains an opt-in diagnostic.
 
+[SIMD regrouping](dory2_activation_quant.md#simd-regrouping-of-g32-weights)
+separates those groups by codec when loading the trial. On code, the
+best qualifying split run reached 71.812 tokens/s at 1375.59 MHz,
+against 69.795 at 1371.30 MHz for the original hybrid and 83.859 at
+1379.80 MHz for native in the same series. Only one run per mode
+qualified. Both hybrids generated the same 161 IDs on each of two
+prompts. Native Q4_K_M remains the default.
+
 ### Testing two more sparse FFN down layers on M2 Max
 
 A separate local candidate enabled the existing sparse Q4_K down path

@@ -1153,12 +1153,128 @@ scripts/run_safe.sh "$(command -v python3)" 150 3500 -B \
   -m unittest discover -s scripts/dory2_reference -p 'lut8*_test.py'
 ```
 
-The greedy tool accepts `base`, `linear`, `mixed`, `linear_all` or
-`mixed_all`. The final argument includes the first prediction from
-prefill. Both standalone tools use 512 context positions and two loops.
+The greedy tool accepts `base`, `linear`, `mixed`, `split`, `linear_all`,
+`mixed_all` or `split_all`. The suffix forces all 23 matrices. The final
+argument includes the first prediction from prefill. Both standalone
+tools use 512 context positions and two loops.
 Refit after any checkpoint, activation, format or selection change.
 Repeat the CPU, device and graph checks after changing the codec,
 shader or driver. Repeat timings on the target hardware.
+
+## SIMD regrouping of G32 weights
+
+The `split` diagnostic uses the same 21 selected FFN up matrices and
+the same 30 visits across two loops as `mixed`. It changes their memory
+layout and accumulation order. GGUF, the on-disk `.g32` files, group
+selection, FFN down and GDP stay unchanged. The loader validates each
+payload against its digest and the original GGUF before the
+[Crystal packer](../scripts/dory2_reference/g32_split.cr) writes directly
+into a replacement Metal buffer. It publishes the views only when all
+23 matrices pass. The shader trusts these in-memory IDs and counts.
+
+Each row stably partitions the 96 groups of 32 weights into Q4_K followed
+by Gaussian P4. An original group ID identifies both the activation columns
+and the scale pair. No runtime activation permutation is required.
+
+| Byte range | Contents |
+| --- | --- |
+| 0–47 | Twelve original pairs of FP16 scales, including tag bits |
+| 48–143 | Original group IDs in stream order |
+| 144–335 | Little-endian 16-bit descriptors, scale in bits 0–5 and minimum in bits 6–11 |
+| 336–1871 | Sixteen bytes per group, pairing codes j and j+16 in the low and high nibbles |
+
+The high nibbles of descriptors 0 and 1 hold the low and high four bits
+of the linear count. The [kernel](../scripts/dory2_reference/g32_split.metal)
+assigns one output row per SIMD group and two lanes per group of weights.
+All lanes run one codec at a time. Each tail clamps speculative reads to
+a valid group and masks excess contributions. The same dispatch computes
+squared ReLU. Of 35,389,440 groups per generated token on the selected
+visits, 3,904,988 use P4. Rounding each stream to sixteen groups leaves
+13.95% of slots unused. This is a layout count, independent of GPU occupancy.
+
+The row grows from 1,728 to 1,872 bytes (4.5 to 4.875 bits per weight).
+The selected replacement buffers grow by 37,158,912 bytes. Across 30
+visits this adds 53,084,160 logical bytes per token. Actual DRAM traffic
+depends on caching, repeated reads and the device.
+
+A separate CPU-only size probe replaced 96 IDs with a 96-bit Gaussian
+mask in original group order. Stable partitioning recovers the IDs.
+Packing two 12-bit descriptors per three bytes and aligning the codes to
+16 bytes yielded 1,744-byte rows. All 23 matrices round-tripped exactly.
+This would reduce the extra logical bytes per token from 53,084,160 to
+5,898,240. The cost of recovering the indices on Metal is unmeasured.
+The measured kernel uses direct IDs.
+
+An independent inverse reconstructed all 23 input matrices byte for byte.
+All 23 Crystal output digests matched the independent packer. On M2 Max,
+six real activations and four layer-3 fixtures produced 294,912 outputs.
+Maximum relative L2 against FP64 products was 2.56e-7 or less. An
+additional 73,728 outputs with shuffled groups covered all 97 counts.
+Ignoring original IDs raised the mixed error to 7.02 and failed the
+2e-5 threshold. The loader rejected a changed native nibble in layer 51
+even after its digest was updated. No partial replacement was visible.
+
+The same eight BF16 continuations reproduced all 16 native and mixed
+control lines above. Both hybrids scored 464/512 with identical per-prompt
+match counts. Mean KL was 0.03729490 for mixed and 0.03729508 for split,
+versus 0.03884886 for native at 461/512. Both hybrids still lost top-1
+matches against native on three prompts. A direct comparison on the same
+prefixes found identical top-1 predictions between mixed and split at
+all 512 positions. Mean KL from mixed to split was 2.02e-9 and logit
+RMS difference was 8.62e-5. This is limited evidence on eight prompts.
+
+### Kernel and generation timings
+
+A layer-3 probe rotated six buffers and six single-token inputs in
+120-dispatch batches. The first series qualified only one window. With
+nine seconds between windows, 11 of 12 qualified. Best GPU time per
+dispatch was 141.565 µs at 1387.68 MHz for mixed, 161.091 µs at
+1395.24 MHz for eight groups per iteration and 198.355 µs at 1395.83 MHz
+for the four-accumulator variant. Sixteen groups won at 132.426 µs and
+1377.93 MHz. Only that split variant ships in this diagnostic.
+
+The queued generator used two loops, no drafting and a 512-position
+context. Each series rotated the three modes through one warmup and
+three timed runs each. Timing spans 160 additional steps after prefill.
+Before each timed run three fresh GPU utilization samples had to be at
+most 10%. The table uses the best run per mode and prompt at or above
+1370 MHz active-time-weighted frequency, 70% busy time and 70% clock
+coverage. Results on this M2 Max are sensitive to host load.
+
+| Code, final series | Tokens/s | Active MHz | Busy | Coverage |
+| --- | ---: | ---: | ---: | ---: |
+| Native Q4_K_M | 83.859 | 1379.80 | 99.7% | 93.1% |
+| Original mixed | 69.795 | 1371.30 | 100.0% | 91.0% |
+| Split, sixteen groups | 71.812 | 1375.59 | 100.0% | 93.7% |
+
+Only one run per mode qualified on code. The 2.9% lead over mixed needs
+replication. Native remained faster, and no qualifying run reached
+90 tokens/s. In a separate series with the order reversed on story,
+none of nine runs qualified. Each mode repeated its own IDs and final
+FP32 logits, and native reproduced both archived controls. Split and
+mixed generated identical sequences of 161 IDs on both prompts. Their
+common prefix with native was 60 IDs on code and eight on story.
+The standalone split generator also reproduced the code sequence.
+Keep the native default.
+
+### Reproduce the split checks
+
+Use the model paths, bridge flags, rebuilt tools and fitted directory
+from the group experiment above. The first two commands need no model.
+
+```sh
+scripts/run_safe.sh "$(command -v crystal)" 180 7500 spec \
+  scripts/dory2_reference/g32_split_spec.cr
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 180 7500 spec \
+  scripts/dory2_reference/g32_split_metal_spec.cr --link-flags "$LINK"
+scripts/run_safe.sh build/g32_compare 540 19600 --split 64 build/g32 \
+  test{4,5,6,3}.ids math.ids newcode.ids story.ids prose.ids
+scripts/run_safe.sh build/g32_generate 180 9300 build/g32 split newcode.ids 161
+```
+
+Use `mixed` to replay the original hybrid and `base` for native inference.
+Repeat numerical checks after any packer, shader or graph change and
+rerun timing on the target hardware.
 
 ## Checks
 

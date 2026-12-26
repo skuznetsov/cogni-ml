@@ -2,12 +2,15 @@
 require "../../src/ml/models/dory2/metal/queued"
 require "../../src/ml/metal/process_lease"
 require "./activation_quant"
+require "./g32_split"
 require "digest/sha256"
 require "json"
 require "set"
 
 module Dory2Reference::G32
-  MATRIX_BYTES = 12288 * 12 * 144
+  MATRIX_BYTES = 12288 * Split::SOURCE_ROW
+  SPLIT_BYTES  = 12288 * Split::ROW_BYTES
+  TRIAL_MODES  = %w(linear mixed split linear_all mixed_all split_all)
 
   # A tagged block carries eight independently indexed groups. Untagged
   # blocks retain the original Q4_K representation.
@@ -91,7 +94,7 @@ module ML::Dory2::Metal
     @g32_attempted = false
 
     def install_trial(dir : String, mode : String) : Nil
-      raise "Invalid G32 mode" unless mode.in?("linear", "mixed", "linear_all", "mixed_all")
+      raise "Invalid G32 mode" unless Dory2Reference::G32::TRIAL_MODES.includes?(mode)
       raise "G32 requires an unused Q4 owner" unless @inspector.quantized? && @sessions == 0 &&
                                                      !@base.null? && !@g32_attempted
       @g32_attempted = true
@@ -110,7 +113,9 @@ module ML::Dory2::Metal
       end
       raise "G32 GGUF mismatch" unless hash.final.hexstring == manifest.base
       all = mode.ends_with?("_all")
+      raise "No selected G32 matrices" unless all || !manifest.selected.empty?
       mixed = mode.starts_with?("mixed")
+      split = mode.starts_with?("split")
       size = Dory2Reference::G32::MATRIX_BYTES
       scratch = Bytes.new(size)
       views = {} of String => View
@@ -166,6 +171,16 @@ module ML::Dory2::Metal
             end
           end
         end
+        if use && split
+          # Repack only validated bytes. Reuse the input scratch for the next
+          # matrix and keep just the split view in the Metal weight owner.
+          packed_size = Dory2Reference::G32::SPLIT_BYTES
+          buffer = ML::MetalBuffer.new(packed_size.to_i64)
+          @windows << buffer
+          packed = Bytes.new(buffer.contents.as(UInt8*), packed_size)
+          Dory2Reference::G32::Split.pack!(payload, packed)
+          replacement = View.new(buffer)
+        end
         if use
           views[name] = replacement || view
           counts[name] = 0_i64
@@ -199,6 +214,8 @@ module ML::Dory2::Metal
   struct Ops
     private G32_SOURCE = {{ read_file("#{__DIR__}/g32_trial.metal") }}
 
+    private G32_SPLIT_SOURCE = G32_SOURCE + "\n" + {{ read_file("#{__DIR__}/g32_split.metal") }}
+
     def ffn_up(name : String, input : Rows, output : Rows) : Nil
       weight = @weights.g32?(name)
       return previous_def unless weight
@@ -209,7 +226,15 @@ module ML::Dory2::Metal
         raise "Invalid G32 FFN rows"
       end
       @weights.count_g32(name, input.count)
-      set_simd_pipeline("dory2_g32_up", G32_SOURCE, 64)
+      case weight.size
+      when Dory2Reference::G32::MATRIX_BYTES
+        set_simd_pipeline("dory2_g32_up", G32_SOURCE, 64)
+      when Dory2Reference::G32::SPLIT_BYTES
+        raise "Misaligned G32 split input" unless input.storage.offset % 16 == 0
+        set_simd_pipeline("dory2_g32_split_up", G32_SPLIT_SOURCE, 64)
+      else
+        raise "Unexpected G32 weight size"
+      end
       weight.bind(@encoder, 0)
       input.storage.bind(@encoder, 1)
       output.storage.bind(@encoder, 2, ML::Metal::BufferAccess::Write)

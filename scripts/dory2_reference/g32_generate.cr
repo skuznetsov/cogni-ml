@@ -7,13 +7,12 @@ private alias G32Metal = ML::Dory2::Metal
 abort "Usage: g32_generate TRIAL_DIR MODE PROMPT.ids LIMIT" unless ARGV.size == 4
 dir, mode, path = ARGV
 limit = ARGV[3].to_i
-abort "Expected base, linear, mixed, linear_all or mixed_all" unless mode.in?("base", "linear", "mixed", "linear_all", "mixed_all")
+unless mode == "base" || Dory2Reference::G32::TRIAL_MODES.includes?(mode)
+  abort "Expected base or one of #{Dory2Reference::G32::TRIAL_MODES.join(", ")}"
+end
 prompt = File.read(path).strip.split(/[\s,]+/).map(&.to_i)
 abort "Invalid prompt or limit" unless !prompt.empty? && prompt.all?(&.in?(0...131072)) &&
                                        limit.in?(1..(512 - prompt.size + 1))
-if mode.in?("mixed", "linear") && Dory2Reference::G32::Manifest.new(dir).selected.empty?
-  abort "No selected G32 matrices"
-end
 
 lease = ML::Metal::ProcessLease.acquire
 begin
