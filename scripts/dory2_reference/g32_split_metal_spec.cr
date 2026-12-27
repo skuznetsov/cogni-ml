@@ -56,7 +56,7 @@ require "../../src/ml/metal/process_lease"
   end
 
   describe "G32 regrouped Metal FFN up" do
-    [{"u16", G32Sources::U16}, {"shift", G32Sources::SHIFT}].each do |layout, decoder|
+    [{"u16", G32Sources::U16}, {"shift", G32Sources::SHIFT}, {"mantissa", G32Sources::MANTISSA}].each do |layout, decoder|
       it "decodes all 256 packed bytes at every position as exact Gaussian and linear FP32 values in #{layout}" do
         pending!("Set DORY2_GPU_TESTS=1 to run the G32 Metal test") unless ENV["DORY2_GPU_TESTS"]? == "1"
         lease = ML::Metal::ProcessLease.acquire
@@ -189,6 +189,7 @@ require "../../src/ml/metal/process_lease"
           {"wide", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::WIDE},
           {"stream", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::STREAM},
           {"shift", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::SHIFT},
+          {"mantissa", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::MANTISSA},
           {"direct", Dory2Reference::G32::Direct::ROW_BYTES, G32Sources::DIRECT},
         ]
         layouts.each do |layout, stride, body|
@@ -198,7 +199,7 @@ require "../../src/ml/metal/process_lease"
           packed = Bytes.new(weights.contents.as(UInt8*), size)
           if layout == "direct"
             Dory2Reference::G32::Direct.pack!(raw, packed)
-          elsif layout.in?("wide", "stream", "shift")
+          elsif layout.in?("wide", "stream", "shift", "mantissa")
             Dory2Reference::G32::Split.pack!(raw, packed)
           else
             Dory2Reference::G32::Compact.pack!(raw, packed)
@@ -289,6 +290,7 @@ require "../../src/ml/metal/process_lease"
           {"wide", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::WIDE},
           {"stream", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::STREAM},
           {"shift", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::SHIFT},
+          {"mantissa", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::MANTISSA},
           {"direct", Dory2Reference::G32::Direct::ROW_BYTES, G32Sources::DIRECT},
         ]
         layouts.each do |layout, stride, source|

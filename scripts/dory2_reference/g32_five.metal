@@ -120,6 +120,8 @@ static inline float2 dory2_g32_paired_scales(uint header, uint linear_count) {
 
 #ifdef DORY2_G32_DIRECT
 kernel void dory2_g32_direct_up(
+#elif defined(DORY2_G32_MANTISSA)
+kernel void dory2_g32_mantissa_up(
 #elif defined(DORY2_G32_SHIFT)
 kernel void dory2_g32_shift_up(
 #elif defined(DORY2_G32_STREAM)

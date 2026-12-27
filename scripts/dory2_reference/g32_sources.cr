@@ -17,4 +17,5 @@ module Dory2Reference::G32::Sources
   WIDE          = LINEAR_PREFIX + "#define DORY2_G32_WIDE 1\n" + COMPACT_BODY + "\n#define DORY2_G32_PAIRED 1\n" + FIVE_BODY
   STREAM        = "#define DORY2_G32_STREAM 1\n" + WIDE
   SHIFT         = "#define DORY2_G32_SHIFT 1\n" + STREAM
+  MANTISSA      = "#define DORY2_G32_MANTISSA 1\n" + STREAM
 end

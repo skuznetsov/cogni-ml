@@ -5629,6 +5629,17 @@ steps, Shift led Stream with one qualifying attempt each and different
 GPU busy times. Neither long repeat yielded a qualifying comparison.
 The results leave the relative speed of the G32 decoders unresolved.
 
+[Exact binary16 unpack](dory2_activation_quant.md#exact-binary16-unpack-for-g32-stream)
+loads G32 linear nibbles into the mantissa of a half and removes an
+exact bias before the FP32 dot. The opt-in `mantissa` trial matched
+Stream on 512 teacher-forced positions and both 161-prediction
+replays. Its best layer-3 projection took 87.878 µs at 1378.74 MHz.
+At 56 greedy steps without drafting, the only series with all three
+G32 decoders above the frequency floor gave Mantissa 78.153 tokens/s
+at 1381.86 MHz and Shift 77.516 at 1372.09 MHz. With one qualifying
+window each and different clocks, the throughput gain is unresolved.
+Native Q4_K_M remains the default.
+
 ### Testing two more sparse FFN down layers on M2 Max
 
 A separate local candidate enabled the existing sparse Q4_K down path

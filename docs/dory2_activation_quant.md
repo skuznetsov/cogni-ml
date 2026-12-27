@@ -2434,6 +2434,110 @@ BF16 comparison applies to these same fitted weights and executables.
 Neither hybrid reached 90 tokens/s. Keep both opt-in and reassess
 after changes to the graph, kernels, selection, models or hardware.
 
+## Exact binary16 unpack for G32 Stream
+
+The opt-in `mantissa` trial shares the six-wave traversal, 1,872-byte
+Split rows, 64-thread dispatch and fitted weights of Stream and Shift.
+It changes [linear unpack](../scripts/dory2_reference/g32_u16.metal)
+in the full waves and at the Gaussian boundary. The low nibble `n`
+enters a binary16 lane as `0x6400 | n`, the encoding of `1024 + n`.
+The high nibble is already shifted by four. Its encoding
+`0x5400 | (n << 4)` represents `64 + n`. Subtracting the respective
+bias in binary16 recovers every integer from 0 to 15 exactly.
+The existing byte permutation, FP32 dot products, Gaussian table,
+reduction order and squared ReLU stay intact.
+
+### Numerical checks on M2 Max
+
+The [Metal spec](../scripts/dory2_reference/g32_split_metal_spec.cr)
+covers all 256 byte values at each of eight positions and all 97 linear
+group counts. On eight layer-3 fixtures, Mantissa matched Paired on
+18,874,368 FP32 lane partials before reduction. Flipping one bit in
+the high-nibble bias mask changed 2,358,336 of 2,359,296 partials on
+the all-linear fixture and failed the check.
+
+On eight prompts with 64 teacher-forced positions each, Mantissa
+matched Stream's top choices and FP32 logit digests. Both retained
+464/512 BF16 top choices with mean KL 0.0372950814. Native Q4_K_M
+retained 461/512 with mean KL 0.0388488612. Native retained more on
+test4, test3 and story. The small aggregate advantage applies to
+this sample and the frozen selection of 21 matrices. Two greedy
+replays on code and story matched all 322 archived predictions and
+all FP32 logits across Stream, Shift and Mantissa. With all 23 matrices
+enabled, `stream_all` and `mantissa_all` matched 32 prose predictions.
+
+### Projection and generation timings
+
+Each launch required three fresh Device readings at or below 10%.
+There was no CPU gate. We took the fastest of three rotated attempts
+per arm and series after warmup, requiring at least 1370 active MHz,
+70% clock coverage and 70% GPU busy. Projection timings measure
+command-buffer GPU time per invocation. Greedy generation uses two
+passes without drafting, excluding prefill and the first prediction.
+
+The first screen alternated six copies of the fitted layer-3 weights
+with six inputs. The probe named `linhalf` is the Mantissa decoder.
+After preprocessing, the probed and embedded kernels had identical
+tokens under the same entry name.
+
+| Layer 3 | Best µs | Active MHz | GPU busy | Eligible |
+| --- | ---: | ---: | ---: | ---: |
+| Stream | 92.187 | 1381.78 | 92.0% | 2/3 |
+| Shift | 89.937 | 1380.75 | 94.2% | 3/3 |
+| Mantissa | 87.878 | 1378.74 | 81.2% | 3/3 |
+
+Mantissa took 4.67% less GPU time than Stream and 2.29% less than
+Shift in this screen. Busy time differed. A separate screen of
+metadata and unpack alternatives had only two qualifying windows
+out of 33 and no qualifying control. An embedded-source repeat on
+layer 3 confirmed output parity but all 12 windows fell below 1370 MHz.
+
+A second benchmark rotated the 21 selected matrices in the order of
+all 30 FFN-up visits per token, with one captured input per visit
+from the same teacher position. All 368,640 activated FP32 outputs
+matched across the three decoders. A repeat swapped the Stream and
+Mantissa slots. All 18 windows missed the clock floor. The benchmark
+isolates the selected projections and omits the rest of the graph.
+
+The short code test kept all 57 predictions identical across native
+Q4_K_M and all three G32 decoders. The initial 12 windows fell below
+1370 MHz. Reversing the arm order produced one eligible window per G32
+decoder and none for native.
+
+| 56 steps, reversed | Best tokens/s | Active MHz | GPU busy | Clock coverage |
+| --- | ---: | ---: | ---: | ---: |
+| Stream | 57.030 | 1387.67 | 94.4% | 84.4% |
+| Shift | 77.516 | 1372.09 | 100% | 86.0% |
+| Mantissa | 78.153 | 1381.86 | 100% | 72.1% |
+
+The 0.82% throughput difference between Mantissa and Shift is close to
+the 0.71% clock difference. Stream's single qualifying window had lower
+GPU busy time. This series cannot isolate a decoder effect.
+
+Restoring the original order gave only one qualifying window, Shift
+at 56.100 tokens/s, 1380.84 MHz and 76.3% GPU busy. This repeat
+provided no comparison between arms.
+
+At 160 code steps all G32 modes agreed on 161 predictions and the
+final FP32 logits. Native shared the first 60 predictions. All 12
+windows were below the clock floor despite 99–100% GPU busy time.
+Across the four generation series, four of 48 windows qualified.
+The projection result has yet to show a repeatable generation gain.
+No qualifying run reached 90 tokens/s. Keep Mantissa opt-in and
+native Q4_K_M as the default. Repeat the measurements after changing
+the kernel, graph, fitted weights or hardware.
+
+Rebuild the diagnostic binaries with the new sources and reuse the
+frozen trial directory.
+
+```sh
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 180 8500 spec \
+  scripts/dory2_reference/g32_split_metal_spec.cr --link-flags "$LINK"
+scripts/run_safe.sh build/g32_compare 540 19600 --mantissa 64 build/g32 \
+  test{4,5,6,3}.ids math.ids newcode.ids story.ids prose.ids
+scripts/run_safe.sh build/g32_generate 180 9300 build/g32 mantissa newcode.ids 161
+```
+
 ## Checks
 
 ```sh
