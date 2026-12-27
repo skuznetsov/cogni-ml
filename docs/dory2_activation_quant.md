@@ -2074,6 +2074,147 @@ scripts/run_safe.sh build/g32_compare 540 19600 --wide 64 build/g32 \
 scripts/run_safe.sh build/g32_generate 180 9300 build/g32 wide newcode.ids 161
 ```
 
+## Compact direct addressing for G32 FFN up
+
+The diagnostic `direct` mode repacks the same validated sidecars as
+`wide` with [a Crystal packer](../scripts/dory2_reference/g32_direct.cr).
+The [Metal decoder](../scripts/dory2_reference/g32_direct.metal)
+recovers the original input and scale indices in registers. Both paths
+keep the stable linear and Gaussian streams. Neither needs a shared
+index table, a scatter or a barrier.
+
+| Row bytes | Contents |
+| --- | --- |
+| 0–47 | Twelve original half-scale pairs |
+| 48–239 | 96 aligned descriptors, each with two six-bit fields and a spare high nibble |
+| 240–255 | Tail IDs or prefix counts, tagged by bit 7 of the last byte |
+| 256–1791 | Original Split codes in stream order |
+
+For the first 80 linear groups, the original ID minus the stream
+position counts preceding Gaussian groups. This difference never
+decreases, so checking position 79 suffices. If there are at least
+80 linear groups and the last difference fits four bits, the first
+five waves add the descriptor nibble to the position. The last 16
+IDs are literal. Descriptor nibbles 80 and 81 carry the count. At
+count 96 the final wave is entirely linear.
+
+Rows with fewer than 80 linear groups, or a displacement of 16 at
+count 80, use all 96 nibbles for the low four ID bits. Bytes 240–244
+count linear groups before original IDs 16, 32, 48, 64 and 80.
+Subtracting each count from its boundary yields the Gaussian rank.
+Counting boundaries reached by the current stream rank gives the
+upper ID bits, including when a whole interval contains no member of
+that stream. Byte 245 contains the total linear count.
+
+Over 30 selected visits the five-wave path covers 343,449 of
+368,640 rows (93.17%). This includes 120 all-linear rows. Another
+8,639 rows hit displacement 16. The 1,792-byte stride saves 80 bytes
+versus `wide` and costs 48 versus `paired`. The 21 selected replacement
+buffers shrink by 19.6875 MiB versus `wide`. The corresponding logical
+weight volume falls by 28.125 MiB per generated token. Actual DRAM
+traffic depends on reuse and scheduling.
+
+### Decoder selection and quality
+
+For the same 1,792-byte format, a generic index helper inside the loop
+took 112.394 µs at 1384.05 MHz on fitted layer 3. Moving the row choice
+outside all five waves brought this to 90.033 µs at 1382.95 MHz.
+The Wide control took 88.673 µs at 1380.61 MHz in that series.
+
+The next series used Metal sources exported from Crystal. Each window
+rotated six copies of the matrix and six inputs in batches of 120
+projections for at least 1.05 seconds. The table shows the shortest
+GPU time per projection from three measured runs after warmup.
+All winners reported 100% GPU busy to one decimal place.
+
+| Decoder | Row bytes | Time (µs) | Active MHz |
+| --- | ---: | ---: | ---: |
+| Paired | 1,744 | 92.348 | 1385.90 |
+| Wide | 1,872 | 87.369 | 1384.31 |
+| Direct | 1,792 | 90.681 | 1386.42 |
+| Direct with one descriptor of lookahead | 1,792 | 91.872 | 1384.49 |
+| Direct with three loads per lane and SIMD shuffles | 1,792 | 96.621 | 1387.41 |
+
+Direct saved 1.81% of the projection time versus Paired and took 3.79%
+longer than Wide. The additional load schedules stayed outside the graph.
+
+In a separate repeat all 21 trials qualified. Wide took 87.190 µs
+at 1384.02 MHz, Direct 90.789 at 1385.76 MHz and Paired 92.305
+at 1384.91 MHz. Four layouts keeping all 96 literal IDs in a
+1,824-byte row failed to beat Direct. Packing consecutive descriptor
+pairs took 92.104 µs at 1384.06 MHz. Splitting off four high bits
+took 93.566 at 1385.61 MHz. Storing IDs alongside nine descriptor
+bits took 93.079 at 1385.98 MHz with a separate word per eight groups
+and 100.804 at 1388.83 MHz with a separate word per lane pair.
+The first two screening series had no qualifying clocks and were
+excluded from the timing comparison.
+
+A CPU inverse recovered the full Split row for all counts 0–96 across
+three permutations, including explicit cases at offsets 15 and 16.
+It also recovered all 282,624 fitted rows across 23 matrices byte
+for byte. The Metal spec compares the general and specialized paths
+before reduction and checks guarded squared ReLU outputs. A control adding
+one to both Direct results for the same lane at count 95 failed the
+cross-layout comparison as expected. On the large fixtures, all
+2,359,296 FP32 lane partials per fixture matched Paired bit for bit.
+Maximum relative L2 against FP64 products after activation was below
+2.56e-7, including the shuffled count sweep.
+
+Wide and Direct matched every prediction and FP32 row digest at
+512 teacher-forced positions on eight prompts (67,108,864 logits).
+Both retained 464 BF16 top choices with mean KL 0.0372950814.
+Native Q4_K_M retained 461 with mean KL 0.0388488612. The refit
+lost top choices against native on test4, test3 and story. Replaying
+two free continuations matched all 322 archived IDs and every FP32
+logit byte between Wide and Direct. The all-matrix smoke test also
+matched 32 prose predictions for `wide_all` and `direct_all`.
+
+### Greedy generation without drafting
+
+The two-loop graph uses the same 21 matrices for both hybrid modes.
+Each series rotates three modes after warmup and takes the fastest
+eligible run out of three attempts per mode, excluding prompt ingestion.
+Before each timed attempt three GPU readings must be at most 10%.
+The frequency floor is 1370 active MHz with at least 70% coverage
+and 70% GPU busy. The same filters apply to the projection tests.
+
+| Prompt, decode steps | Native Q4_K_M (t/s) | Wide (t/s) | Direct (t/s) | Direct vs Wide |
+| --- | ---: | ---: | ---: | ---: |
+| Code, 56 | 86.823 | 80.974 | 80.609 | −0.45% |
+| Story, 160 | 86.992 | 80.957 | 80.335 | −0.77% |
+| Code, 160 | 88.014 | 82.054 | 81.491 | −0.69% |
+
+All graph winners ran at 1398 MHz and 100% GPU busy on M2 Max.
+Seven of nine short attempts qualified, including one native trial.
+All 18 long attempts qualified. The 56-step run shared all 57
+predictions across all modes. On the long runs Wide and Direct
+remained identical throughout. Native diverged after 60 matching
+predictions on code and eight on story. Its longer runs measure
+throughput on different continuations.
+
+On long code Direct needs to save a further 1.160 ms per token
+to reach 90 tokens/s. For scale, the 3.312 µs gap to Wide in the
+exported projection series would account for about 0.099 ms if
+repeated at all 30 visits. That extrapolation uses one layer.
+The actual graph difference was 0.084 ms on code and 0.096 ms on
+story. Keep Direct opt-in for lower replacement memory. Native
+Q4_K_M remains the default.
+
+Use the same fitted directory and models as the Wide trial. Rebuild
+both diagnostic programs with the Metal bridge flags. Recheck
+equivalence and timing after changing the weights, selection, graph,
+shader, device, compiler or observer.
+
+```sh
+scripts/run_safe.sh "$(command -v crystal)" 240 7900 spec \
+  scripts/dory2_reference/g32_{split,compact,header}_spec.cr
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 180 7500 spec \
+  scripts/dory2_reference/g32_split_metal_spec.cr --link-flags "$LINK"
+scripts/run_safe.sh build/g32_compare 540 19600 --direct 64 build/g32 \
+  test{4,5,6,3}.ids math.ids newcode.ids story.ids prose.ids
+scripts/run_safe.sh build/g32_generate 180 9300 build/g32 direct newcode.ids 161
+```
+
 ## Checks
 
 ```sh

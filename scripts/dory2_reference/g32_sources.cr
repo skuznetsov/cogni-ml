@@ -13,5 +13,6 @@ module Dory2Reference::G32::Sources
   private U16_PREFIX    = LINEAR_PREFIX + COMPACT_BODY + "\n"
   U16           = U16_PREFIX + FIVE_BODY
   PAIRED        = U16_PREFIX + "#define DORY2_G32_PAIRED 1\n" + FIVE_BODY
+  DIRECT        = LINEAR_PREFIX + {{ read_file("#{__DIR__}/g32_direct.metal") }} + "\n" + COMPACT_BODY + "\n#define DORY2_G32_PAIRED 1\n" + FIVE_BODY
   WIDE          = LINEAR_PREFIX + "#define DORY2_G32_WIDE 1\n" + COMPACT_BODY + "\n#define DORY2_G32_PAIRED 1\n" + FIVE_BODY
 end

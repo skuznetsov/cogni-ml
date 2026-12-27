@@ -1,5 +1,6 @@
 require "spec"
 require "./g32_compact"
+require "./g32_direct"
 
 # Encode native Q4_K tables directly, with a shuffled Gaussian group set
 # for each requested linear count. Tag only blocks with at least one Gaussian group.
@@ -158,5 +159,103 @@ describe Dory2Reference::G32::Compact do
     Dory2Reference::G32::Compact.pack!(backing[1744, 1728], backing[0, 1744])
     Dory2Reference::G32::Split.pack!(backing[1744, 1728], expected)
     expand_compact(backing[0, 1744]).should eq(expected)
+  end
+end
+
+# Reconstruct the complete Split ABI independently of the native source.
+private def expand_direct(bytes : Bytes) : Bytes
+  raise ArgumentError.new("Incomplete direct row") unless bytes.size % 1792 == 0
+  result = Bytes.new(bytes.size // 1792 * 1872)
+  (bytes.size // 1792).times do |row|
+    d = row * 1792
+    s = row * 1872
+    result[s, 48].copy_from(bytes[d, 48])
+    upper = Array(Int32).new(96) { |i| bytes[d + 49 + 2*i].to_i >> 4 }
+    hot = (bytes[d + 255] & 128) != 0
+    count = hot ? (upper[80] | (upper[81] << 4)) : bytes[d + 245].to_i
+    raise ArgumentError.new("Invalid count") unless count <= 96
+    prefix = [0] + (0...5).map { |i| bytes[d + 240 + i].to_i } + [count]
+    96.times do |i|
+      id = if hot
+             i < 80 ? i + upper[i] : (bytes[d + 240 + i - 80].to_i & 127)
+           else
+             linear = i < count
+             bucket = (0...6).find do |k|
+               linear ? i < prefix[k + 1] : i - count < (k + 1)*16 - prefix[k + 1]
+             end
+             raise ArgumentError.new("Invalid bucket") unless bucket
+             bucket * 16 + upper[i]
+           end
+      raise ArgumentError.new("Invalid ID") unless id < 96
+      result[s + 48 + i] = id.to_u8
+      result[s + 144 + 2*i] = bytes[d + 48 + 2*i]
+      result[s + 145 + 2*i] = bytes[d + 49 + 2*i] & 15_u8
+    end
+    result[s + 145] |= ((count & 15) << 4).to_u8
+    result[s + 147] |= (count & 240).to_u8
+    result[s + 336, 1536].copy_from(bytes[d + 256, 1536])
+  end
+  result
+end
+
+private def direct_forced(overflow : Bool) : Bytes
+  source = Bytes.new(1728)
+  12.times do |block|
+    b = block * 144
+    source[b + 1] = 0xbc_u8
+    8.times do |g|
+      id = block * 8 + g
+      gaussian = overflow ? id < 16 : (id < 15 || id == 95)
+      sc = gaussian ? 1_u8 : 8_u8
+      if g < 4
+        source[b + 4 + g] = sc
+      else
+        source[b + 12 + g - 4] = sc
+      end
+    end
+    128.times { |i| source[b + 16 + i] = ((block * 37 + i * 11) & 255).to_u8 }
+  end
+  source
+end
+
+describe Dory2Reference::G32::Direct do
+  it "reconstructs Split at every count and several permutations" do
+    [1_u64, 8902_u64, 77401_u64].each do |seed|
+      source = compact_sources((0..96).to_a, seed)
+      original = source.dup
+      direct = Bytes.new(97 * 1792, 0xa5_u8)
+      split = Bytes.new(97 * 1872)
+      Dory2Reference::G32::Direct.pack!(source, direct)
+      Dory2Reference::G32::Split.pack!(source, split)
+      source.should eq(original)
+      expand_direct(direct).should eq(split)
+    end
+  end
+
+  it "covers the 80-linear offset limit and overflow" do
+    [false, true].each do |overflow|
+      source = direct_forced(overflow)
+      direct = Bytes.new(1792)
+      split = Bytes.new(1872)
+      Dory2Reference::G32::Direct.pack!(source, direct)
+      Dory2Reference::G32::Split.pack!(source, split)
+      split[48 + 79].should eq(overflow ? 95 : 94)
+      ((direct[255] & 128) != 0).should eq(!overflow)
+      expand_direct(direct).should eq(split)
+    end
+  end
+
+  it "rejects invalid, read-only and overlapping buffers before writing" do
+    expect_raises(ArgumentError) { Dory2Reference::G32::Direct.pack!(Bytes.empty, Bytes.empty) }
+    expect_raises(ArgumentError) { Dory2Reference::G32::Direct.pack!(Bytes.new(1727), Bytes.new(1792)) }
+    expect_raises(ArgumentError) { Dory2Reference::G32::Direct.pack!(Bytes.new(1728), Bytes.new(1791)) }
+    expect_raises(ArgumentError) { Dory2Reference::G32::Direct.pack!(Bytes.new(1728), Bytes.new(3584)) }
+    backing = Bytes.new(3520, 0x55_u8)
+    snapshot = backing.dup
+    frozen = Bytes.new(backing.to_unsafe, 1792, read_only: true)
+    expect_raises(ArgumentError) { Dory2Reference::G32::Direct.pack!(Bytes.new(1728), frozen) }
+    expect_raises(ArgumentError) { Dory2Reference::G32::Direct.pack!(backing[0, 1728], backing[1727, 1792]) }
+    expect_raises(ArgumentError) { Dory2Reference::G32::Direct.pack!(backing[1791, 1728], backing[0, 1792]) }
+    backing.should eq(snapshot)
   end
 end

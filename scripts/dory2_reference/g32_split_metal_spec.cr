@@ -1,6 +1,7 @@
 require "spec"
 require "./g32_split"
 require "./g32_compact"
+require "./g32_direct"
 require "./g32_sources"
 require "../../src/ml/metal/dispatch"
 require "../../src/ml/metal/process_lease"
@@ -24,7 +25,8 @@ require "../../src/ml/metal/process_lease"
         block = id // 8
         g = id % 8
         pos = r * 1728 + block * 144
-        gaussian = (37 * id + 13) % 96 >= r % 97
+        # Rows 80 and 97 have 80 linear groups with last offsets 16 and 15.
+        gaussian = r == 97 ? (id < 15 || id == 95) : (37 * id + 13) % 96 >= r % 97
         # d = 2^-9 or 2^-10, dmin = 2^-10. sc = 1 or 8, mn = 3.
         raw[pos + 1] |= block.even? ? 0x18_u8 : 0x14_u8
         raw[pos + 1] |= 0x80_u8 if gaussian
@@ -182,13 +184,16 @@ require "../../src/ml/metal/process_lease"
         layouts = [
           {"paired", Dory2Reference::G32::Compact::ROW_BYTES, G32Sources::PAIRED},
           {"wide", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::WIDE},
+          {"direct", Dory2Reference::G32::Direct::ROW_BYTES, G32Sources::DIRECT},
         ]
         layouts.each do |layout, stride, body|
           size = rows * stride
           weights = ML::MetalBuffer.new(size.to_i64)
           buffers << weights
           packed = Bytes.new(weights.contents.as(UInt8*), size)
-          if layout == "wide"
+          if layout == "direct"
+            Dory2Reference::G32::Direct.pack!(raw, packed)
+          elsif layout == "wide"
             Dory2Reference::G32::Split.pack!(raw, packed)
           else
             Dory2Reference::G32::Compact.pack!(raw, packed)
@@ -206,7 +211,10 @@ require "../../src/ml/metal/process_lease"
                 ushort lane [[thread_index_in_simdgroup]]) {
                 device const uchar* row = weights + group.x * #{stride}u;
                 device const float* x = input + group.y * 3072u;
-            #ifdef DORY2_G32_WIDE
+            #ifdef DORY2_G32_DIRECT
+                const Dory2G32IDs ids = dory2_g32_direct_ids(row);
+                const uint count = ids.linear_count;
+            #elif defined(DORY2_G32_WIDE)
                 const uint count = (uint(row[145]) >> 4u) | (uint(row[147]) & 240u);
                 Dory2G32IDs ids = row + 48u;
             #else
@@ -274,12 +282,15 @@ require "../../src/ml/metal/process_lease"
           {"u16", Dory2Reference::G32::Compact::ROW_BYTES, G32Sources::U16},
           {"paired", Dory2Reference::G32::Compact::ROW_BYTES, G32Sources::PAIRED},
           {"wide", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::WIDE},
+          {"direct", Dory2Reference::G32::Direct::ROW_BYTES, G32Sources::DIRECT},
         ]
         layouts.each do |layout, stride, source|
           weights = ML::MetalBuffer.new(98_i64 * stride)
           buffers << weights
           view = Bytes.new(weights.contents.as(UInt8*), 98 * stride)
-          if layout.in?("compact", "five", "table", "u16", "paired")
+          if layout == "direct"
+            Dory2Reference::G32::Direct.pack!(raw, view)
+          elsif layout.in?("compact", "five", "table", "u16", "paired")
             Dory2Reference::G32::Compact.pack!(raw, view)
           else
             Dory2Reference::G32::Split.pack!(raw, view)

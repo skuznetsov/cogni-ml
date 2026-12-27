@@ -4,6 +4,7 @@ require "../../src/ml/metal/process_lease"
 require "./activation_quant"
 require "./g32_split"
 require "./g32_compact"
+require "./g32_direct"
 require "./g32_sources"
 require "digest/sha256"
 require "json"
@@ -13,7 +14,8 @@ module Dory2Reference::G32
   MATRIX_BYTES  = 12288 * Split::SOURCE_ROW
   SPLIT_BYTES   = 12288 * Split::ROW_BYTES
   COMPACT_BYTES = 12288 * Compact::ROW_BYTES
-  TRIAL_MODES   = %w(linear mixed split compact five table u16 paired wide linear_all mixed_all split_all compact_all five_all table_all u16_all paired_all wide_all)
+  DIRECT_BYTES  = 12288 * Direct::ROW_BYTES
+  TRIAL_MODES   = %w(linear mixed split compact five table u16 paired wide direct linear_all mixed_all split_all compact_all five_all table_all u16_all paired_all wide_all direct_all)
 
   # A tagged block carries eight independently indexed groups. Untagged
   # blocks retain the original Q4_K representation.
@@ -100,6 +102,7 @@ module ML::Dory2::Metal
     getter? g32_u16 = false
     getter? g32_paired = false
     getter? g32_wide = false
+    getter? g32_direct = false
 
     def install_trial(dir : String, mode : String) : Nil
       raise "Invalid G32 mode" unless Dory2Reference::G32::TRIAL_MODES.includes?(mode)
@@ -123,6 +126,7 @@ module ML::Dory2::Metal
       all = mode.ends_with?("_all")
       raise "No selected G32 matrices" unless all || !manifest.selected.empty?
       mixed = mode.starts_with?("mixed")
+      direct = mode.starts_with?("direct")
       wide = mode.starts_with?("wide")
       split = wide || mode.starts_with?("split")
       five = mode.starts_with?("five")
@@ -185,14 +189,22 @@ module ML::Dory2::Metal
             end
           end
         end
-        if use && (split || compact)
+        if use && (split || compact || direct)
           # Repack only validated bytes. Reuse the input scratch for the next
           # matrix and keep just the repacked view in the Metal weight owner.
-          packed_size = compact ? Dory2Reference::G32::COMPACT_BYTES : Dory2Reference::G32::SPLIT_BYTES
+          packed_size = if direct
+                          Dory2Reference::G32::DIRECT_BYTES
+                        elsif compact
+                          Dory2Reference::G32::COMPACT_BYTES
+                        else
+                          Dory2Reference::G32::SPLIT_BYTES
+                        end
           buffer = ML::MetalBuffer.new(packed_size.to_i64)
           @windows << buffer
           packed = Bytes.new(buffer.contents.as(UInt8*), packed_size)
-          if compact
+          if direct
+            Dory2Reference::G32::Direct.pack!(payload, packed)
+          elsif compact
             Dory2Reference::G32::Compact.pack!(payload, packed)
           else
             Dory2Reference::G32::Split.pack!(payload, packed)
@@ -211,6 +223,7 @@ module ML::Dory2::Metal
       @g32_u16 = u16
       @g32_paired = paired
       @g32_wide = wide
+      @g32_direct = direct
       @g32_installed = true
     end
 
@@ -257,6 +270,9 @@ module ML::Dory2::Metal
         else
           set_simd_pipeline("dory2_g32_split_up", G32Sources::SPLIT, 64)
         end
+      when Dory2Reference::G32::DIRECT_BYTES
+        raise "Misaligned G32 direct input" unless input.storage.offset % 16 == 0
+        set_simd_pipeline("dory2_g32_direct_up", G32Sources::DIRECT, 64)
       when Dory2Reference::G32::COMPACT_BYTES
         raise "Misaligned G32 compact input" unless input.storage.offset % 16 == 0
         if @weights.g32_paired?

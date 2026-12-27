@@ -5,8 +5,12 @@
 static inline float dory2_g32_tail_slot(
     device const uchar* row, device const float* x, Dory2G32IDs ids,
     uint group, uint part, float2 scales, bool linear) {
-    const uint id = ids[group];
     const uint desc = dory2_g32_compact_desc(row, group);
+#ifdef DORY2_G32_DIRECT
+    const uint id = uint(row[240u + group - 80u]) & 127u;
+#else
+    const uint id = dory2_g32_id(row, ids, group, desc);
+#endif
     const uint sc = desc & 63u, mn = (desc >> 6u) & 63u;
     const float d = simd_shuffle(scales.x, ushort(id >> 3u));
     const float dm = simd_shuffle(scales.y, ushort(id >> 3u));
@@ -34,14 +38,27 @@ static inline float dory2_g32_tail_slot(
 static inline float dory2_g32_five_lane(
     device const uchar* row, device const float* x, Dory2G32IDs ids,
     uint lane, uint linear_count, float2 scales) {
+#ifdef DORY2_G32_DIRECT
+    if (!ids.hot)
+#else
     if (linear_count < 80u || linear_count > 95u)
+#endif
         return dory2_g32_compact_lane(row, x, ids, lane, linear_count, scales);
 
     const uint slot = lane / 2u, part = lane & 1u;
     float sum = 0.f;
     #pragma clang loop unroll(disable)
-    for (uint base = 0u; base < 80u; base += 16u)
+    for (uint base = 0u; base < 80u; base += 16u) {
+#ifdef DORY2_G32_DIRECT
+        // Here every ID fits in the descriptor. Keep the prefix decoder
+        // out of the five full waves, including rows with 96 linear groups.
+        const uint group = base + slot;
+        const uint desc = dory2_g32_compact_desc(row, group);
+        sum += dory2_g32_linear_at(row, x, group, part, scales, desc, group + (desc >> 12u));
+#else
         sum += dory2_g32_compact_linear(row, x, ids, base + slot, part, scales);
+#endif
+    }
 
     // Decode in physical stream order. Move only the completed Gaussian
     // result so that the original lanes still add both terms in order.
@@ -49,6 +66,9 @@ static inline float dory2_g32_five_lane(
     const uint r = linear_count - 80u;
 #ifdef DORY2_G32_PAIRED
     const float value = dory2_g32_tail_slot(row, x, ids, g, part, scales, slot < r);
+#ifdef DORY2_G32_DIRECT
+    if (r == 16u) return sum + value;
+#endif
     const float shifted = simd_shuffle(value, ushort((lane + 2u * r) & 31u));
     if (r != 0u) sum += slot < r ? value : 0.f;
 #else
@@ -73,7 +93,9 @@ static inline float2 dory2_g32_paired_scales(uint header, uint linear_count) {
     return float2(dory2_g32_half(ushort(bits)), dory2_g32_half(ushort(bits >> 16u)));
 }
 
-#ifdef DORY2_G32_WIDE
+#ifdef DORY2_G32_DIRECT
+kernel void dory2_g32_direct_up(
+#elif defined(DORY2_G32_WIDE)
 kernel void dory2_g32_wide_up(
 #else
 kernel void dory2_g32_paired_up(
@@ -92,7 +114,11 @@ kernel void dory2_g32_five_up(
     ushort lane [[thread_index_in_simdgroup]],
     ushort simd [[simdgroup_index_in_threadgroup]]) {
     const uint token = group.x, row_index = group.y * 2u + uint(simd);
-#ifdef DORY2_G32_WIDE
+#ifdef DORY2_G32_DIRECT
+    device const uchar* row = weights + size_t(row_index) * 1792u;
+    const Dory2G32IDs ids = dory2_g32_direct_ids(row);
+    const uint linear_count = ids.linear_count;
+#elif defined(DORY2_G32_WIDE)
     device const uchar* row = weights + size_t(row_index) * 1872u;
     const uint linear_count = (uint(row[145]) >> 4u) | (uint(row[147]) & 240u);
     Dory2G32IDs ids = row + 48u;
@@ -110,7 +136,7 @@ kernel void dory2_g32_five_up(
     const float2 scales = float2(dory2_g32_half(ushort(header & 0x7fffu)),
                                  dory2_g32_half(ushort(header >> 16u)));
 #endif
-#ifndef DORY2_G32_WIDE
+#if !defined(DORY2_G32_WIDE) && !defined(DORY2_G32_DIRECT)
     simdgroup_barrier(mem_flags::mem_threadgroup);
 #endif
     const float partial = dory2_g32_five_lane(

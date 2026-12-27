@@ -5595,6 +5595,16 @@ at 100% GPU busy. The hybrid modes matched across 512 teacher-forced
 positions and 322 free replay rows. Neither 160-step code series had
 a qualifying wide run. Native Q4_K_M remains the default.
 
+[Compact direct addressing](dory2_activation_quant.md#compact-direct-addressing-for-g32-ffn-up)
+reduces the G32 row from 1,872 to 1,792 bytes without a shared index
+table. The selected replacement buffers save 19.6875 MiB. Direct
+matched Wide on 512 teacher-forced positions and 322 free replay
+rows. On 160 greedy steps without drafting, Direct reached 81.491
+tokens/s on code and 80.335 on story. Wide reached 82.054 and
+80.957, and native Q4_K_M reached 88.014 and 86.992. All winners
+ran at 1398 MHz with 100% GPU busy. The native continuations differ.
+The new mode is an opt-in memory tradeoff.
+
 ### Testing two more sparse FFN down layers on M2 Max
 
 A separate local candidate enabled the existing sparse Q4_K down path
