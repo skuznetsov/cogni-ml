@@ -2376,7 +2376,7 @@ window per arm with at least 1370 active MHz, 70% clock coverage and
 None of the 18 generation or 39 projection windows qualified. This
 experiment establishes output parity within the tested scope. It
 leaves the throughput change and the 90 tokens/s target unresolved.
-Keep native Q4_K_M as the default and retest on an idle host.
+Native Q4_K_M remained the default after this first attempt.
 
 Rebuild the same diagnostic binaries and reuse the fitted directory.
 
@@ -2387,6 +2387,52 @@ scripts/run_safe.sh build/g32_compare 540 19600 --shift 64 build/g32 \
   test{4,5,6,3}.ids math.ids newcode.ids story.ids prose.ids
 scripts/run_safe.sh build/g32_generate 180 9300 build/g32 shift newcode.ids 161
 ```
+
+### GPU-idle repeat of Stream and Shift on M2 Max
+
+The repeat used the G32 kernels from `1d1cb259` and the frozen
+21-matrix selection. Only GPU utilization gated each launch. Three
+fresh Device readings had to be at or below 10%.
+Each arm had a warmup and three rotated attempts. The table shows
+the fastest eligible window per arm, with thresholds of 1370 active
+MHz, 70% clock coverage and 70% GPU busy. Frequency is weighted by
+GPU active time within that window. The two-loop graph used greedy
+decoding without drafting. Timing excludes prompt ingestion and
+counts only decode steps after the first prediction.
+
+| Code steps | Mode | Best tokens/s | Active MHz | GPU busy | Coverage | Eligible |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 56 | Native Q4_K_M | 82.784 | 1398.00 | 100% | 76.5% | 3/3 |
+| 56 | Stream | 77.023 | 1396.00 | 100% | 85.3% | 3/3 |
+| 56 | Shift | 76.556 | 1387.22 | 100% | 70.9% | 2/3 |
+| 160 | Native Q4_K_M | 82.059 | 1380.56 | 99.8% | 90.3% | 2/3 |
+| 160 | Stream | 70.194 | 1387.13 | 88.9% | 95.4% | 1/3 |
+| 160 | Shift | 78.331 | 1383.18 | 100% | 91.1% | 1/3 |
+
+On the shared 57 predictions, Shift trailed Stream by 0.61%.
+On 160 code steps, Shift led by 11.59%, with just one eligible
+attempt per hybrid. GPU busy time differed by 11.1 percentage
+points. Stream's fastest raw attempt missed the frequency floor.
+The longer result alone cannot establish a kernel speedup.
+
+In the first round, each timed attempt followed 3.65 seconds of
+rest and an idle check. No story window or isolated layer-3
+projection qualified. The 160-step repeats reversed each prompt's
+arm order and used 10.5 seconds of rest. Neither long repeat had a
+qualifying window.
+The short code repeat reversed the order with the original rest
+interval. All nine windows fell below 1370 MHz. Across both rounds,
+12 of 54 graph windows qualified, 37 missed the frequency floor
+and five lacked usable telemetry. All 12 projection windows were
+below the floor. The rankings above use only the first round.
+
+Both G32 variants reproduced all archived predictions and matched
+each other's final FP32 logits on every continuation. Native shared
+the first 60 predictions on long code and eight on story. Its
+long timings cover different continuations. The earlier 512-position
+BF16 comparison applies to these same fitted weights and executables.
+Neither hybrid reached 90 tokens/s. Keep both opt-in and reassess
+after changes to the graph, kernels, selection, models or hardware.
 
 ## Checks
 

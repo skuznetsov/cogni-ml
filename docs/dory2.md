@@ -5610,15 +5610,24 @@ uses the Wide row format and removes 218,490 padded Gaussian and
 45,990 padded linear group slots per generated token. The opt-in
 `stream` trial matched Wide across 512 teacher-forced positions and
 322 replayed predictions, including every FP32 logit. It retained
-464 of 512 BF16 top choices versus 461 for native Q4_K_M. No Stream
-timing passed the 1370 MHz gate, so a speedup remains unverified.
+464 of 512 BF16 top choices versus 461 for native Q4_K_M. The initial
+Stream timing series had no qualifying window at 1370 MHz.
 
 [Integer high-nibble extraction](dory2_activation_quant.md#integer-high-nibble-extraction-in-g32-stream)
 keeps Stream's weight bytes and replaces the high-code FP32 rescale
 with packed integer shifts. The opt-in `shift` trial matched Stream
 on 512 teacher-forced positions and 322 free-generation predictions,
 including all FP32 logits. Native Q4_K_M remains the default.
-None of the 18 generation or 39 projection windows qualified at 1370 MHz.
+The first 18 generation and 39 projection windows missed the clock
+or telemetry requirements.
+
+A [GPU-idle repeat](dory2_activation_quant.md#gpu-idle-repeat-of-stream-and-shift-on-m2-max)
+admitted 12 of 54 generation windows. On the same 57 predictions,
+Stream reached 77.023 tokens/s at 1396.00 MHz, Shift 76.556 at
+1387.22 MHz and native Q4_K_M 82.784 at 1398.00 MHz. On 160 code
+steps, Shift led Stream with one qualifying attempt each and different
+GPU busy times. Neither long repeat yielded a qualifying comparison.
+The results leave the relative speed of the G32 decoders unresolved.
 
 ### Testing two more sparse FFN down layers on M2 Max
 
