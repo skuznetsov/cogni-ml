@@ -5583,6 +5583,18 @@ code and 80.123 on story, up 0.62% and 0.89% over U16. Native Q4_K_M
 reached 86.659 and 86.933 respectively. All winners ran at 1398 MHz
 with 100% GPU busy. The new mode remains opt-in.
 
+[Direct group IDs](dory2_activation_quant.md#direct-group-ids-for-the-paired-g32-decoder)
+let the paired decoder skip reconstruction of the group index table.
+The `wide` trial saves 5.05% of the layer-3 projection time at a cost
+of 31.5 MiB more storage for the selected matrices. At 56 code steps
+without drafting, `wide` reached 79.305 tokens/s at 1398 MHz, `paired`
+78.139 at 1391.76 MHz and native Q4_K_M 84.241 at 1377.61 MHz.
+At 160 story steps, wide trailed paired by 9.18% with different GPU
+utilization, then led by 1.00% in a two-mode repeat with both winners
+at 100% GPU busy. The hybrid modes matched across 512 teacher-forced
+positions and 322 free replay rows. Neither 160-step code series had
+a qualifying wide run. Native Q4_K_M remains the default.
+
 ### Testing two more sparse FFN down layers on M2 Max
 
 A separate local candidate enabled the existing sparse Q4_K down path

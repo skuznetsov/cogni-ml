@@ -1,15 +1,17 @@
 # Keep diagnostic dispatch and the Metal parity tests on the same source.
 module Dory2Reference::G32::Sources
-  BASE         = {{ read_file("#{__DIR__}/g32_trial.metal") }}
-  SPLIT        = BASE + "\n" + {{ read_file("#{__DIR__}/g32_split.metal") }}
-  private COMPACT_BODY = {{ read_file("#{__DIR__}/g32_compact.metal") }}
-  private FIVE_BODY    = {{ read_file("#{__DIR__}/g32_five.metal") }}
-  private TABLE_BODY   = {{ read_file("#{__DIR__}/g32_table.metal") }}
-  private U16_BODY     = {{ read_file("#{__DIR__}/g32_u16.metal") }}
-  COMPACT      = BASE + "\n" + COMPACT_BODY
-  FIVE         = COMPACT + "\n" + FIVE_BODY
-  TABLE        = BASE + "\n" + TABLE_BODY + "\n" + COMPACT_BODY + "\n" + FIVE_BODY
-  private U16_PREFIX   = BASE + "\n" + TABLE_BODY + "\n" + U16_BODY + "\n" + COMPACT_BODY + "\n"
-  U16          = U16_PREFIX + FIVE_BODY
-  PAIRED       = U16_PREFIX + "#define DORY2_G32_PAIRED 1\n" + FIVE_BODY
+  BASE          = {{ read_file("#{__DIR__}/g32_trial.metal") }}
+  SPLIT         = BASE + "\n" + {{ read_file("#{__DIR__}/g32_split.metal") }}
+  private COMPACT_BODY  = {{ read_file("#{__DIR__}/g32_compact.metal") }}
+  private FIVE_BODY     = {{ read_file("#{__DIR__}/g32_five.metal") }}
+  private TABLE_BODY    = {{ read_file("#{__DIR__}/g32_table.metal") }}
+  private U16_BODY      = {{ read_file("#{__DIR__}/g32_u16.metal") }}
+  COMPACT       = BASE + "\n" + COMPACT_BODY
+  FIVE          = COMPACT + "\n" + FIVE_BODY
+  TABLE         = BASE + "\n" + TABLE_BODY + "\n" + COMPACT_BODY + "\n" + FIVE_BODY
+  private LINEAR_PREFIX = BASE + "\n" + TABLE_BODY + "\n" + U16_BODY + "\n"
+  private U16_PREFIX    = LINEAR_PREFIX + COMPACT_BODY + "\n"
+  U16           = U16_PREFIX + FIVE_BODY
+  PAIRED        = U16_PREFIX + "#define DORY2_G32_PAIRED 1\n" + FIVE_BODY
+  WIDE          = LINEAR_PREFIX + "#define DORY2_G32_WIDE 1\n" + COMPACT_BODY + "\n#define DORY2_G32_PAIRED 1\n" + FIVE_BODY
 end

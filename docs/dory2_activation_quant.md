@@ -1931,6 +1931,149 @@ Use `paired_all` to exercise all 23 matrices. Remeasure after changing
 the model, fitted selection, graph, kernel, hardware, compiler, clock
 observer or competing workload.
 
+## Direct group IDs for the paired G32 decoder
+
+The opt-in `wide` trial tests the cost of rebuilding indices. It reads
+the existing [Split layout](../scripts/dory2_reference/g32_split.cr)
+with the [paired Metal decoder](../scripts/dory2_reference/g32_five.metal).
+No model refit or sidecar conversion is needed. The native Q4_K_M
+runtime and the compact `paired` trial retain their existing formats.
+
+Each SIMD group reads one row. Bytes 0–47 store the half-scale pairs,
+48–143 hold the original group IDs in stable stream order and 144–335
+hold 96 aligned 16-bit descriptors. The high nibble of each of the
+first two descriptors encodes half of the linear count. Masks keep
+these bits out of the two six-bit fields. Quantized codes start at
+byte 336. The shader reads the IDs directly in the five full waves,
+the mixed tail and the general loop.
+This removes population counts, three scattered ID writes per lane
+and the SIMD barrier. Scale conversion, nibble order, Gaussian lookup,
+FP32 accumulation order and squared ReLU match `paired`.
+
+The row grows from 1,744 to 1,872 bytes. For 21 selected matrices
+this costs 31.5 MiB of replacement storage. Over 30 visits, the
+logical weight reads increase by 45 MiB per generated token. The
+actual change in DRAM traffic depends on caching and scheduling.
+
+### Projection timings on M2 Max
+
+Each series rotated six copies of layer 3 and six real inputs in
+batches of 120 single-token projections. The table gives the shortest
+GPU time per projection among three trials after warmup, with active
+MHz in parentheses. Each timed window spanned at least 1.05 seconds.
+Timing required three preceding GPU samples at or below 10% load,
+at least 1370 active MHz, 70% coverage and 70% GPU busy. Only compare
+arms within a row. Other CPU workloads were active during these tests.
+
+| Series | Paired µs (MHz) | Candidate | Candidate µs (MHz) | Time saved |
+| --- | ---: | --- | ---: | ---: |
+| Linear unpack | 92.372 (1380.87) | FP16 bias | 93.772 (1381.04) | −1.52% |
+| Input reuse | 92.834 (1373.57) | GPU sum prepass | 91.629 (1386.01) | 1.30% |
+| Metadata | 92.807 (1380.40) | Four-bit displacement | 90.170 (1384.13) | 2.84% |
+| Combined | 92.935 (1383.18) | Direct IDs | 88.436 (1379.40) | 4.84% |
+| Crystal sources | 92.809 (1381.76) | `wide` | 88.122 (1381.05) | 5.05% |
+
+The 1,792-byte displacement prototype used the high four bits of the
+first 80 descriptors for the original ID minus its stream index. It
+stored the 16 tail IDs literally. Of 368,640 rows per token, 343,329
+fit this route. At count 80, 8,639 rows needed displacement 16 and
+used the compact fallback. Another 1,792-byte prototype stored five
+ID bits and recovered the rest from two block ranks. It took 96.991 µs
+at 1371.46 MHz. Direct IDs had no qualifying run in this first metadata
+series. The combined series had no qualifying displacement-only run.
+Adding the sum prepass to direct IDs took 91.699 µs at 1371.76 MHz.
+Only direct IDs without the extra dispatch entered the graph trial.
+
+In the final projection series, one paired and two wide runs qualified.
+The winners recorded 94.5% and 95.5% GPU busy. Across four fixtures
+and a second set with shuffled counts 0–96, each candidate matched
+the paired FP32 lane partials bitwise before reduction, 2,359,296
+partials per fixture. Maximum relative L2 against FP64 products after
+activation was below 2.56e-7. Omitting the last Gaussian slot in a
+control produced 139,440 mismatched partials on the fitted matrix.
+
+### Direct IDs in queued generation
+
+The two-pass graph ran without drafting at capacity 512. After prefill
+and warmup, each mode ran three times. The table shows the fastest
+eligible wall-clock decode rate with its active MHz.
+The short code run kept all 57 IDs identical across all three modes,
+including the prediction from prefill. Only five of nine trials passed
+the frequency and coverage checks. Two trials qualified in the first
+160-step code series, neither for wide. A repeat with a bounded CPU
+idle check before the GPU guard had no eligible runs in any mode.
+Only the GPU measurements determine eligibility. A dash indicates
+that the series provides no measurement or comparison.
+
+| Prompt and timed steps | Native Q4_K_M t/s (MHz) | Paired t/s (MHz) | Wide t/s (MHz) | Wide vs paired |
+| --- | ---: | ---: | ---: | ---: |
+| Code, 56 | 84.241 (1377.61) | 78.139 (1391.76) | 79.305 (1398.00) | +1.49% |
+| Code, 160 | 84.809 (1395.58) | 78.510 (1394.36) | — | — |
+| Story, 160 | 85.863 (1391.38) | 75.734 (1379.33) | 68.784 (1379.25) | −9.18% |
+| Story, 160, two modes | — | 78.123 (1389.74) | 78.905 (1389.64) | +1.00% |
+
+The code winners recorded 100% GPU busy. Seven of nine story trials
+qualified. Native, paired and wide winners ran at 100%, 99.2% and
+90.4% GPU busy respectively. The best wide run followed two CPU
+samples at 0–1% idle. The result counts under the clock rule, but
+the different utilization makes it hard to attribute the whole gap
+to the shader.
+
+A separate story repeat compared the hybrid modes alone. Four of six
+trials qualified and both winners recorded 100% GPU busy. Direct IDs
+saved 0.1270 ms per token. Each host check exhausted its 36 samples
+without finding two consecutive seconds with 50% idle CPU. The order
+was wide first in the first round and paired first in both qualifying
+rounds. The opposite signs of the two story results leave the effect
+under different system loads unresolved.
+
+The 56-step result saves 0.1882 ms per token. A further 1.4984 ms
+would have to come off the best wide time to reach 90 tokens/s in
+that series. The paired control had only one qualifying trial, so
+the difference needs replication. At 160 steps the two G32 modes
+followed the same sequence on both prompts. Native shared the first
+60 predictions on code and eight on story. Native is a throughput
+control on different continuations at that length.
+
+The 5.05% projection saving does not apply to the entire graph. For
+scale, repeating the measured 4.687 µs difference on every selected
+FFN up visit would save 0.141 ms per token. Other layers and cache
+behavior can change that estimate. Keep `wide` opt-in and leave native
+Q4_K_M as the default.
+
+### Checking the direct layout
+
+The opt-in Metal spec checks both layouts before reduction and after
+activation, including output guards. Flipping the same low bit in both
+wide results at count 95 and lane 17 left the within-layout comparison
+unchanged. The cross-layout lane check failed as intended.
+
+On eight teacher-forced BF16 continuations of 64 positions each,
+`wide` and `paired` matched on every prediction and every FP32 row
+digest, covering 67,108,864 logits. Both retained 464 of 512 BF16 top
+choices with mean KL 0.0372950814. Native Q4_K_M retained 461 with
+mean KL 0.0388488612. These aggregate results vary by prompt. The
+hybrid retained fewer top choices on test4, test3 and story.
+
+Replaying code and story one token at a time matched all 322 archived
+predictions and every FP32 logit byte between the hybrid modes.
+Standalone `wide` also reproduced the 161 code predictions. Enabling
+all 23 matrices produced the same 32 predictions on prose as
+`paired_all`. These checks cover this refit and these prompts.
+
+Rebuild the diagnostic programs and Metal spec with the existing
+bridge flags. Use the same fitted directory and prompt IDs for both
+modes. Recheck after a change to the weights, selection, GPU, shader,
+compiler, graph, observer or concurrent workload.
+
+```sh
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 180 7500 spec \
+  scripts/dory2_reference/g32_split_metal_spec.cr --link-flags "$LINK"
+scripts/run_safe.sh build/g32_compare 540 19600 --wide 64 build/g32 \
+  test{4,5,6,3}.ids math.ids newcode.ids story.ids prose.ids
+scripts/run_safe.sh build/g32_generate 180 9300 build/g32 wide newcode.ids 161
+```
+
 ## Checks
 
 ```sh

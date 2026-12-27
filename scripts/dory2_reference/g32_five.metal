@@ -3,14 +3,14 @@
 #ifdef DORY2_G32_PAIRED
 // Decode one physical tail slot. Scale shuffles execute in all lanes.
 static inline float dory2_g32_tail_slot(
-    device const uchar* row, device const float* x, threadgroup const uint* ids,
+    device const uchar* row, device const float* x, Dory2G32IDs ids,
     uint group, uint part, float2 scales, bool linear) {
     const uint id = ids[group];
     const uint desc = dory2_g32_compact_desc(row, group);
     const uint sc = desc & 63u, mn = (desc >> 6u) & 63u;
     const float d = simd_shuffle(scales.x, ushort(id >> 3u));
     const float dm = simd_shuffle(scales.y, ushort(id >> 3u));
-    const uint2 q = *reinterpret_cast<device const uint2*>(row + 208u + 16u * group + 8u * part);
+    const uint2 q = *reinterpret_cast<device const uint2*>(row + DORY2_G32_CODES + 16u * group + 8u * part);
     device const float* y = x + 32u * id + 8u * part;
     const float4 y0 = *reinterpret_cast<device const float4*>(y);
     const float4 y1 = *reinterpret_cast<device const float4*>(y + 4u);
@@ -32,7 +32,7 @@ static inline float dory2_g32_tail_slot(
 #endif
 
 static inline float dory2_g32_five_lane(
-    device const uchar* row, device const float* x, threadgroup const uint* ids,
+    device const uchar* row, device const float* x, Dory2G32IDs ids,
     uint lane, uint linear_count, float2 scales) {
     if (linear_count < 80u || linear_count > 95u)
         return dory2_g32_compact_lane(row, x, ids, lane, linear_count, scales);
@@ -73,7 +73,11 @@ static inline float2 dory2_g32_paired_scales(uint header, uint linear_count) {
     return float2(dory2_g32_half(ushort(bits)), dory2_g32_half(ushort(bits >> 16u)));
 }
 
+#ifdef DORY2_G32_WIDE
+kernel void dory2_g32_wide_up(
+#else
 kernel void dory2_g32_paired_up(
+#endif
 #elif defined(DORY2_G32_U16)
 kernel void dory2_g32_u16_up(
 #elif defined(DORY2_G32_TABLE)
@@ -87,11 +91,18 @@ kernel void dory2_g32_five_up(
     uint3 group [[threadgroup_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]],
     ushort simd [[simdgroup_index_in_threadgroup]]) {
-    threadgroup uint ids[2][96];
     const uint token = group.x, row_index = group.y * 2u + uint(simd);
+#ifdef DORY2_G32_WIDE
+    device const uchar* row = weights + size_t(row_index) * 1872u;
+    const uint linear_count = (uint(row[145]) >> 4u) | (uint(row[147]) & 240u);
+    Dory2G32IDs ids = row + 48u;
+#else
+    threadgroup uint indices[2][96];
     device const uchar* row = weights + size_t(row_index) * 1744u;
     const uint linear_count = uint(row[60]);
-    dory2_g32_compact_scatter(row, ids[simd], uint(lane), linear_count);
+    dory2_g32_compact_scatter(row, indices[simd], uint(lane), linear_count);
+    Dory2G32IDs ids = indices[simd];
+#endif
     const uint header = reinterpret_cast<device const uint*>(row)[min(uint(lane), 11u)];
 #ifdef DORY2_G32_PAIRED
     const float2 scales = dory2_g32_paired_scales(header, linear_count);
@@ -99,9 +110,11 @@ kernel void dory2_g32_five_up(
     const float2 scales = float2(dory2_g32_half(ushort(header & 0x7fffu)),
                                  dory2_g32_half(ushort(header >> 16u)));
 #endif
+#ifndef DORY2_G32_WIDE
     simdgroup_barrier(mem_flags::mem_threadgroup);
+#endif
     const float partial = dory2_g32_five_lane(
-        row, input + size_t(token) * 3072u, ids[simd], uint(lane), linear_count, scales);
+        row, input + size_t(token) * 3072u, ids, uint(lane), linear_count, scales);
     const float total = simd_sum(partial);
     if (lane == 0u) {
         const float v = max(total, 0.f);

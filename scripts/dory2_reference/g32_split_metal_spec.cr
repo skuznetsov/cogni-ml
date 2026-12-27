@@ -178,54 +178,77 @@ require "../../src/ml/metal/process_lease"
         rows = dots.size
         input = ML::MetalBuffer.from_array(inputs)
         buffers << input
-        size = rows * Dory2Reference::G32::Compact::ROW_BYTES
-        weights = ML::MetalBuffer.new(size.to_i64)
-        buffers << weights
-        Dory2Reference::G32::Compact.pack!(raw, Bytes.new(weights.contents.as(UInt8*), size))
-        # Compare the general two-stream loop to the specialized tail. A
-        # sum over lanes or the activation could hide a routing mistake.
-        source = G32Sources::PAIRED + <<-METAL
+        reference = nil.as(Array(Float32)?)
+        layouts = [
+          {"paired", Dory2Reference::G32::Compact::ROW_BYTES, G32Sources::PAIRED},
+          {"wide", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::WIDE},
+        ]
+        layouts.each do |layout, stride, body|
+          size = rows * stride
+          weights = ML::MetalBuffer.new(size.to_i64)
+          buffers << weights
+          packed = Bytes.new(weights.contents.as(UInt8*), size)
+          if layout == "wide"
+            Dory2Reference::G32::Split.pack!(raw, packed)
+          else
+            Dory2Reference::G32::Compact.pack!(raw, packed)
+          end
+          # Compare the general two-stream loop to the specialized tail. A
+          # sum over lanes or the activation could hide a routing mistake.
+          name = "dory2_g32_#{layout}_lane_test"
+          source = body + <<-METAL
 
-          kernel void dory2_g32_lane_test(device const uchar* weights [[buffer(0)]],
-                                           device const float* input [[buffer(1)]],
-                                           device float2* out [[buffer(2)]],
-                                           uint2 group [[threadgroup_position_in_grid]],
-                                           ushort lane [[thread_index_in_simdgroup]]) {
-              threadgroup uint ids[96];
-              device const uchar* row = weights + group.x * 1744u;
-              device const float* x = input + group.y * 3072u;
-              const uint count = row[60];
-              dory2_g32_compact_scatter(row, ids, lane, count);
-              const uint h = reinterpret_cast<device const uint*>(row)[min(uint(lane), 11u)];
-              const float2 ref = float2(dory2_g32_half(ushort(h & 0x7fffu)), dory2_g32_half(ushort(h >> 16u)));
-              const float2 scales = dory2_g32_paired_scales(h, count);
-              simdgroup_barrier(mem_flags::mem_threadgroup);
-              const float a = dory2_g32_compact_lane(row, x, ids, lane, count, ref);
-              const float b = dory2_g32_five_lane(row, x, ids, lane, count, scales);
-              out[(2u * group.x + group.y) * 32u + lane] = float2(a, b);
-          }
-          METAL
-        floats = rows * 2 * 32 * 2
-        output = ML::MetalBuffer.from_array(Array.new(floats, Float32::NAN))
-        buffers << output
-        pipeline = ML::Metal::PipelineCache.get_or_compile("dory2_g32_lane_test", source)
-        pipeline.thread_execution_width.should eq(32)
-        command = ML::Metal::CommandBuffer.new
-        encoder = ML::Metal::ComputeEncoder.new(command)
-        begin
-          encoder.set_pipeline(pipeline)
-          encoder.set_buffer(weights, 0)
-          encoder.set_buffer(input, 1)
-          encoder.set_buffer(output, 2, ML::Metal::BufferAccess::Write)
-          encoder.dispatch_threadgroups({rows, 2, 1}, {32, 1, 1})
-        ensure
-          encoder.end_encoding
-        end
-        command.commit_and_wait
-        values = output.read(floats)
-        (floats // 2).times do |i|
-          values[2 * i].finite?.should be_true
-          values[2 * i + 1].unsafe_as(UInt32).should eq(values[2 * i].unsafe_as(UInt32))
+            kernel void #{name}(
+                device const uchar* weights [[buffer(0)]],
+                device const float* input [[buffer(1)]],
+                device float2* out [[buffer(2)]],
+                uint2 group [[threadgroup_position_in_grid]],
+                ushort lane [[thread_index_in_simdgroup]]) {
+                device const uchar* row = weights + group.x * #{stride}u;
+                device const float* x = input + group.y * 3072u;
+            #ifdef DORY2_G32_WIDE
+                const uint count = (uint(row[145]) >> 4u) | (uint(row[147]) & 240u);
+                Dory2G32IDs ids = row + 48u;
+            #else
+                threadgroup uint ids[96];
+                const uint count = row[60];
+                dory2_g32_compact_scatter(row, ids, lane, count);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            #endif
+                const uint h = reinterpret_cast<device const uint*>(row)[min(uint(lane), 11u)];
+                const float2 ref = float2(dory2_g32_half(ushort(h & 0x7fffu)), dory2_g32_half(ushort(h >> 16u)));
+                const float2 scales = dory2_g32_paired_scales(h, count);
+                const float a = dory2_g32_compact_lane(row, x, ids, lane, count, ref);
+                const float b = dory2_g32_five_lane(row, x, ids, lane, count, scales);
+                out[(2u * group.x + group.y) * 32u + lane] = float2(a, b);
+            }
+            METAL
+          floats = rows * 2 * 32 * 2
+          output = ML::MetalBuffer.from_array(Array.new(floats, Float32::NAN))
+          buffers << output
+          pipeline = ML::Metal::PipelineCache.get_or_compile(name, source)
+          pipeline.thread_execution_width.should eq(32)
+          command = ML::Metal::CommandBuffer.new
+          encoder = ML::Metal::ComputeEncoder.new(command)
+          begin
+            encoder.set_pipeline(pipeline)
+            encoder.set_buffer(weights, 0)
+            encoder.set_buffer(input, 1)
+            encoder.set_buffer(output, 2, ML::Metal::BufferAccess::Write)
+            encoder.dispatch_threadgroups({rows, 2, 1}, {32, 1, 1})
+          ensure
+            encoder.end_encoding
+          end
+          command.commit_and_wait
+          values = output.read(floats)
+          (floats // 2).times do |i|
+            values[2 * i].finite?.should be_true
+            if expected = reference
+              values[2 * i].unsafe_as(UInt32).should eq(expected[2 * i].unsafe_as(UInt32))
+            end
+            values[2 * i + 1].unsafe_as(UInt32).should eq(values[2 * i].unsafe_as(UInt32))
+          end
+          reference = values
         end
       ensure
         buffers.reverse_each &.release
@@ -250,6 +273,7 @@ require "../../src/ml/metal/process_lease"
           {"table", Dory2Reference::G32::Compact::ROW_BYTES, G32Sources::TABLE},
           {"u16", Dory2Reference::G32::Compact::ROW_BYTES, G32Sources::U16},
           {"paired", Dory2Reference::G32::Compact::ROW_BYTES, G32Sources::PAIRED},
+          {"wide", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::WIDE},
         ]
         layouts.each do |layout, stride, source|
           weights = ML::MetalBuffer.new(98_i64 * stride)

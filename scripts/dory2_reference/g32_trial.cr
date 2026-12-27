@@ -13,7 +13,7 @@ module Dory2Reference::G32
   MATRIX_BYTES  = 12288 * Split::SOURCE_ROW
   SPLIT_BYTES   = 12288 * Split::ROW_BYTES
   COMPACT_BYTES = 12288 * Compact::ROW_BYTES
-  TRIAL_MODES   = %w(linear mixed split compact five table u16 paired linear_all mixed_all split_all compact_all five_all table_all u16_all paired_all)
+  TRIAL_MODES   = %w(linear mixed split compact five table u16 paired wide linear_all mixed_all split_all compact_all five_all table_all u16_all paired_all wide_all)
 
   # A tagged block carries eight independently indexed groups. Untagged
   # blocks retain the original Q4_K representation.
@@ -99,6 +99,7 @@ module ML::Dory2::Metal
     getter? g32_table = false
     getter? g32_u16 = false
     getter? g32_paired = false
+    getter? g32_wide = false
 
     def install_trial(dir : String, mode : String) : Nil
       raise "Invalid G32 mode" unless Dory2Reference::G32::TRIAL_MODES.includes?(mode)
@@ -122,7 +123,8 @@ module ML::Dory2::Metal
       all = mode.ends_with?("_all")
       raise "No selected G32 matrices" unless all || !manifest.selected.empty?
       mixed = mode.starts_with?("mixed")
-      split = mode.starts_with?("split")
+      wide = mode.starts_with?("wide")
+      split = wide || mode.starts_with?("split")
       five = mode.starts_with?("five")
       table = mode.starts_with?("table")
       u16 = mode.starts_with?("u16")
@@ -208,6 +210,7 @@ module ML::Dory2::Metal
       @g32_table = table
       @g32_u16 = u16
       @g32_paired = paired
+      @g32_wide = wide
       @g32_installed = true
     end
 
@@ -249,7 +252,11 @@ module ML::Dory2::Metal
         set_simd_pipeline("dory2_g32_up", G32Sources::BASE, 64)
       when Dory2Reference::G32::SPLIT_BYTES
         raise "Misaligned G32 split input" unless input.storage.offset % 16 == 0
-        set_simd_pipeline("dory2_g32_split_up", G32Sources::SPLIT, 64)
+        if @weights.g32_wide?
+          set_simd_pipeline("dory2_g32_wide_up", G32Sources::WIDE, 64)
+        else
+          set_simd_pipeline("dory2_g32_split_up", G32Sources::SPLIT, 64)
+        end
       when Dory2Reference::G32::COMPACT_BYTES
         raise "Misaligned G32 compact input" unless input.storage.offset % 16 == 0
         if @weights.g32_paired?
