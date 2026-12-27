@@ -1,8 +1,8 @@
 module Dory2Reference::G32
   # Check both whole slices before either layout writes its first row.
-  def self.check_pack_buffers!(source : Bytes, target : Bytes, row_bytes : Int32, layout : String) : Nil
+  def self.check_pack_buffers!(source : Bytes, target : Bytes, row_bytes : Int32, layout : String, prefix_bytes : Int32 = 0) : Nil
     unless source.size > 0 && source.size % Split::SOURCE_ROW == 0 &&
-           target.size % row_bytes == 0 && target.size // row_bytes == source.size // Split::SOURCE_ROW
+           prefix_bytes >= 0 && target.size == prefix_bytes + (source.size // Split::SOURCE_ROW).to_i64 * row_bytes
       raise ArgumentError.new("Invalid G32 #{layout} buffer sizes")
     end
     raise ArgumentError.new("Read-only G32 #{layout} target") if target.read_only?

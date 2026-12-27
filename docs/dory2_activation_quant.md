@@ -3618,6 +3618,117 @@ top choices for G32 and 697/768 for Q4_K_M, with 1.82% higher mean KL
 for G32 on the four additional prompts. No new BF16 evaluation was run.
 Recheck after any source, device, prompt, weight or selection change.
 
+## G32 Palette on FFN up
+
+The opt-in `palette` trial repacks the same verified G32 files as
+[Stripe](#payload-and-numerical-checks). It keeps the two-loop selection,
+weight values, group order and FP32 arithmetic. Use `palette_all` for all
+23 matrices. The default remains native Q4_K_M.
+
+### Packaging and reads
+
+Each matrix starts with two 256-entry banks of little-endian 32-bit
+words. Its 12,288 rows each contain 48 bytes of scale pairs, 16 one-byte
+keys, 16 packed 12-byte records and the original 1,536 bytes of codes.
+Each record carries the six descriptors and low four bits of each group
+ID for one pair of lanes. Bank zero supplies the remaining 18 ID bits
+and the linear count for slot zero. The other slots share bank one and
+get the count by SIMD broadcast. The largest banks observed on the
+selected matrices used 138 and 124 entries. On a 257th distinct word
+in either bank, the loader logs the layer, discards the partial buffer
+and repacks only that matrix as Stripe.
+
+| Stored G32 FFN up bytes | Stripe | Palette |
+| --- | ---: | ---: |
+| Row excluding shared tables | 1,840 | 1,792 |
+| One matrix including tables | 22,609,920 | 22,022,144 |
+| 21 resident matrices | 474,808,320 | 462,465,024 |
+| Sum over 30 matrix visits per decode step | 678,297,600 | 660,664,320 |
+
+The 2.60% reduction applies to the selected buffers. The last row counts
+each complete matrix once per visit. Actual memory traffic depends on
+coalescing and reuse. Across 368,640 visited rows, counting every distinct
+table address once per row gives a mean of 1,828.62 bytes including the
+row body. With one lookup per slot and no reuse between slots the count
+rises to 1,856 bytes. Neither model measures transactions. In separate
+Metal System Traces all four GPU Read Bandwidth rings returned only zeros
+for both layouts. The Stripe trace also missed the 95% coverage threshold.
+The traces cannot establish a reduction in DRAM reads.
+
+### M2 Max measurements and checks
+
+The isolated projection probe used separate processes, a captured
+3,072-element input for each visit, and 12,000 calls per timed repeat.
+The initial Stripe series reached 86.957 µs at 1393.03 MHz. The
+Palette prototype took 88.668 µs at 1395.28 MHz. A 1,744-byte mask
+layout took 164.112 µs at 1397.97 MHz. In a separate confirmation run
+the final Palette source took 90.086 µs at 1389.54 MHz. A deliberately
+damaged decoder failed the warmup FP32 comparison before timing as
+intended.
+
+Each full-graph process ran one mode, one warmup and three repeats of
+160 greedy decode steps on the code prompt. The timer excludes prefill
+and includes queued command completion. No drafting was used. Require
+three fresh GPU readings at or below 10% before launch and each timed
+repeat, active frequency of at least 1370 MHz, clock coverage of at
+least 70% and GPU busy time of at least 70%. Rank by the fastest
+qualifying repeat. CPU load does not gate the launch.
+
+| Mode | Best tokens/s | Active MHz | GPU busy |
+| --- | ---: | ---: | ---: |
+| Q4_K_M | 86.985 | 1398.00 | 100.0% |
+| Stripe | 81.813 | 1398.00 | 100.0% |
+| Palette | 80.982 | 1398.00 | 100.0% |
+
+The Stripe series immediately following Palette peaked at 81.019 tokens/s
+at 1398 MHz. The final pair with 9.8-second pauses admitted one of
+three repeats each, 79.699 tokens/s at 1384.80 MHz for Palette and
+80.429 at 1393.70 MHz for Stripe. One earlier Stripe process was
+excluded entirely because clock samples arrived together during a
+measurement. No measured gain justifies changing the default.
+
+For scale, a proportional 2.60% saving on 30 isolated 86.957 µs projections
+would save about 0.068 ms per step. Stripe needs over 1.11 ms to exceed
+90 tokens/s. This estimate assumes the isolated projection cost carries
+over to the graph.
+
+All 21 resident payloads matched an independent repacker. Palette
+matched Stripe on 322 greedy predictions and 42,205,184 FP32 logits
+across the code and story replays. A scratch build limited each bank
+to 125 entries, forcing only layer 38 back to Stripe. The same replay
+and all 21 buffer comparisons passed with this mixed layout. With all
+23 matrices enabled, the 32 prose IDs matched.
+
+During the BF16 teacher rerun, Stripe and Palette agreed with each
+other on every prediction and full-logit digest. On the
+[same twelve prompts](#payload-and-numerical-checks),
+both retained 702/768 teacher top choices versus 697/768 for Q4_K_M.
+Mean KL fell from 0.03460762 to 0.03373013 overall, but rose 1.82%
+on the four additional prompts. These results support lossless
+repacking on the tested cases. Broader quality superiority remains open.
+
+Rebuild the diagnostic executables after editing the Crystal or Metal
+sources. Repeat on any change to weights, selection, prompt, graph,
+compiler or device. Use the [clock and GPU guard procedure](#repeating-the-command-trace)
+for speed comparisons. The raw executable alone does not qualify clocks.
+
+```sh
+scripts/run_safe.sh "$(command -v crystal)" 175 7900 spec \
+  scripts/dory2_reference/g32_{stripe,split,compact,prime,header,visits}_spec.cr \
+  --link-flags "$LINK"
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 180 8500 spec \
+  scripts/dory2_reference/g32_split_metal_spec.cr --link-flags "$LINK"
+scripts/run_safe.sh build/g32_compare 540 19600 --palette 64 build/g32 \
+  test{4,5,6,3}.ids math.ids newcode.ids story.ids prose.ids \
+  gaps.ids pendulum.ids ferry.ids postcard.ids
+scripts/run_safe.sh build/g32_generate 180 9300 build/g32 palette_all prose.ids 32
+# Raw timelines only. Apply the idle and clock checks above before ranking.
+for mode in base stripe palette; do
+  scripts/run_safe.sh build/profile_g32_commands 590 16384 \
+    build/g32 newcode.ids 160 3 6200 "$mode" forward
+done
+```
+
 ## Checks
 
 ```sh

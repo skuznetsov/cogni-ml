@@ -140,6 +140,8 @@ kernel void dory2_g32_fold_up(
 kernel void dory2_g32_prime_up(
 #elif defined(DORY2_G32_DENSE)
 kernel void dory2_g32_dense_up(
+#elif defined(DORY2_G32_PALETTE)
+kernel void dory2_g32_palette_up(
 #elif defined(DORY2_G32_STRIPE)
 kernel void dory2_g32_stripe_up(
 #elif defined(DORY2_G32_MANTISSA)
@@ -175,6 +177,10 @@ kernel void dory2_g32_five_up(
     device const uchar* row = weights + size_t(row_index) * 1792u;
     const Dory2G32IDs ids = dory2_g32_direct_ids(row);
     const uint linear_count = ids.linear_count;
+#elif defined(DORY2_G32_PALETTE)
+    device const uchar* row = weights + 2048u + size_t(row_index) * 1792u;
+    const Dory2G32IDs ids = dory2_g32_palette_record(weights, row, uint(lane) >> 1u);
+    const uint linear_count = simd_shuffle(ids.w, 0u) >> 18u;
 #elif defined(DORY2_G32_STRIPE)
     device const uchar* row = weights + size_t(row_index) * 1840u;
     const Dory2G32IDs ids = dory2_g32_stripe_record(row, uint(lane) >> 1u);

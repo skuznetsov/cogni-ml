@@ -3,12 +3,24 @@
 // Concatenate after g32_trial.metal for the half and centroid helpers.
 
 #ifdef DORY2_G32_STRIPE
-// One aligned record per pair of lanes, with six waves in register order.
+// One record per pair of lanes, with six waves in register order.
 typedef uint4 Dory2G32IDs;
+#ifdef DORY2_G32_PALETTE
+#define DORY2_G32_CODES 256u
+static inline Dory2G32IDs dory2_g32_palette_record(
+    device const uchar* weights, device const uchar* row, uint slot) {
+    // Slot zero also carries the row count. Other slots share the second
+    // bank, keyed only by the six upper three-bit ID fields.
+    const uint key = uint(row[48u + slot]) + (slot == 0u ? 0u : 256u);
+    const uint3 words = uint3(reinterpret_cast<device const packed_uint3*>(row + 64u)[slot]);
+    return uint4(words, reinterpret_cast<device const uint*>(weights)[key]);
+}
+#else
 #define DORY2_G32_CODES 304u
 static inline Dory2G32IDs dory2_g32_stripe_record(device const uchar* row, uint slot) {
     return reinterpret_cast<device const uint4*>(row + 48u)[slot];
 }
+#endif
 #elif !defined(DORY2_G32_DIRECT) && !defined(DORY2_G32_DENSE)
 // Wide uses the original Split row. IDs and 16-bit descriptors are
 // already in stream order, so the SIMD group needs no shared table.
@@ -139,6 +151,7 @@ static inline float dory2_g32_compact_gaussian(
     return (d * float(64u * sc + mn)) * qdot;
 }
 
+#ifndef DORY2_G32_PALETTE
 static inline float dory2_g32_compact_lane(
     device const uchar* row, device const float* x, Dory2G32IDs ids,
     uint lane, uint linear_count, float2 scales) {
@@ -169,6 +182,7 @@ static inline float dory2_g32_compact_lane(
     }
     return sum;
 }
+#endif
 
 #if !defined(DORY2_G32_WIDE) && !defined(DORY2_G32_DIRECT) && !defined(DORY2_G32_DENSE)
 // Dispatch {N,6144,1} threadgroups of {64,1,1} threads on 32-lane SIMD groups.

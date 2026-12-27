@@ -19,6 +19,7 @@ module Dory2Reference::G32::Sources
   SHIFT         = "#define DORY2_G32_SHIFT 1\n" + STREAM
   MANTISSA      = "#define DORY2_G32_MANTISSA 1\n" + STREAM
   STRIPE        = "#define DORY2_G32_STRIPE 1\n" + MANTISSA
+  PALETTE       = "#define DORY2_G32_PALETTE 1\n" + STRIPE
   private DENSE_PREFIX  = "#define DORY2_G32_MANTISSA 1\n#define DORY2_G32_STREAM 1\n" + LINEAR_PREFIX
   private DENSE_SUFFIX  = "\n" + COMPACT_BODY + "\n#define DORY2_G32_PAIRED 1\n" + FIVE_BODY
   private DENSE_BODY    = {{ read_file("#{__DIR__}/g32_dense.metal") }}

@@ -5,6 +5,7 @@ require "./g32_direct"
 require "./g32_dense"
 require "./g32_prime"
 require "./g32_stripe"
+require "./g32_palette"
 require "./g32_sources"
 require "../../src/ml/metal/dispatch"
 require "../../src/ml/metal/process_lease"
@@ -476,6 +477,7 @@ require "../../src/ml/metal/process_lease"
           {"stream", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::STREAM},
           {"shift", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::SHIFT},
           {"mantissa", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::MANTISSA},
+          {"palette", Dory2Reference::G32::Palette::ROW_BYTES, G32Sources::PALETTE},
           {"stripe", Dory2Reference::G32::Stripe::ROW_BYTES, G32Sources::STRIPE},
           {"dense", Dory2Reference::G32::Dense::ROW_BYTES, G32Sources::DENSE},
           {"fold", Dory2Reference::G32::Dense::ROW_BYTES, G32Sources::FOLD},
@@ -485,11 +487,14 @@ require "../../src/ml/metal/process_lease"
         ]
         layouts.each do |layout, stride, source|
           size = 98 * (layout == "prime" ? Dory2Reference::G32::Prime::STORAGE_PER_ROW : stride)
+          size += Dory2Reference::G32::Palette::TABLE_BYTES if layout == "palette"
           weights = ML::MetalBuffer.new(size.to_i64)
           buffers << weights
           view = Bytes.new(weights.contents.as(UInt8*), size)
           if layout == "direct"
             Dory2Reference::G32::Direct.pack!(raw, view)
+          elsif layout == "palette"
+            Dory2Reference::G32::Palette.pack?(raw, view).should be_true
           elsif layout == "stripe"
             Dory2Reference::G32::Stripe.pack!(raw, view)
           elsif layout == "prime"

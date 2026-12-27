@@ -1,5 +1,6 @@
 require "spec"
 require "./g32_stripe"
+require "./g32_palette"
 
 # Construct native blocks independently of the Split and Stripe packers.
 private def stripe_source(counts : Array(Int32), mixed : Bool = false) : Bytes
@@ -149,5 +150,80 @@ describe Dory2Reference::G32::Stripe do
     backing.should eq(snapshot)
     stripe.pack!(backing[1840, 1728], backing[0, 1840])
     stripe_check(backing[1840, 1728], backing[0, 1840])
+  end
+end
+
+describe Dory2Reference::G32::Palette do
+  it "recovers every Stripe record, including tags, count, codes and all six IDs" do
+    rows = 97
+    raw = stripe_source(Array(Int32).new(rows) { |i| i })
+    original = raw.dup
+    backing = Bytes.new(2 + 2048 + rows * 1792, 0xa5_u8)
+    data = backing[1, backing.size - 2]
+    Dory2Reference::G32::Palette.pack?(raw, data).should be_true
+    raw.should eq(original)
+    backing[0].should eq(0xa5_u8)
+    backing[-1].should eq(0xa5_u8)
+    restored = Bytes.new(rows * 1840)
+    rows.times do |i|
+      packed = data[2048 + i * 1792, 1792]
+      row = restored[i * 1840, 1840]
+      row[0, 48].copy_from(packed[0, 48])
+      row[304, 1536].copy_from(packed[256, 1536])
+      16.times do |slot|
+        record = row[48 + slot * 16, 16]
+        record[0, 12].copy_from(packed[64 + slot * 12, 12])
+        index = (slot == 0 ? 0 : 256) + packed[48 + slot].to_i
+        record[12, 4].copy_from(data[index * 4, 4])
+        if slot > 0
+          (record[14] & 0xfc_u8).should eq(0_u8)
+          record[15].should eq(0_u8)
+          record[14] |= row[62] & 0xfc_u8
+          record[15] = row[63]
+        end
+      end
+    end
+    stripe_check(raw, restored)
+    data.fill(0xff_u8)
+    Dory2Reference::G32::Palette.pack?(raw, data).should be_true
+    # Both banks have fewer than 256 entries on this small fixture.
+    data[1020, 4].should eq(Bytes.new(4))
+    data[2044, 4].should eq(Bytes.new(4))
+  end
+
+  it "signals overflow instead of truncating an index" do
+    # Spread the linear fraction across the full range. Uniform random
+    # six-bit scale codes alone produce mostly linear rows.
+    random = Random.new(2617_u64)
+    raw = Bytes.new(2048 * 1728)
+    2048.times do |row|
+      12.times do |block|
+        at = row * 1728 + block * 144
+        raw[at + 1] = 0x14_u8
+        raw[at + 3] = 0x14_u8
+        8.times do |group|
+          gaussian = random.rand(96) >= row % 97
+          raw[at + 1] |= 0x80_u8 if gaussian
+          raw[at + (group < 4 ? 4 : 8) + group] = gaussian ? 1_u8 : 8_u8
+        end
+      end
+    end
+    target = Bytes.new(2048 + 2048 * 1792)
+    Dory2Reference::G32::Palette.pack?(raw, target).should be_false
+  end
+
+  it "checks the full allocation including the dictionary before writing" do
+    palette = Dory2Reference::G32::Palette
+    size = 2048 + 1792
+    backing = Bytes.new(size + 1728, 0x5a_u8)
+    snapshot = backing.dup
+    expect_raises(ArgumentError) { palette.pack?(Bytes.empty, Bytes.new(2048)) }
+    expect_raises(ArgumentError) { palette.pack?(Bytes.new(1728), Bytes.new(size - 1)) }
+    expect_raises(ArgumentError) { palette.pack?(Bytes.new(1728), Bytes.new(1792)) }
+    expect_raises(ArgumentError) { palette.pack?(backing[0, 1728], backing[0, size]) }
+    expect_raises(ArgumentError) { palette.pack?(backing[size - 1, 1728], backing[0, size]) }
+    frozen = Bytes.new(backing.to_unsafe, size, read_only: true)
+    expect_raises(ArgumentError) { palette.pack?(Bytes.new(1728), frozen) }
+    backing.should eq(snapshot)
   end
 end
