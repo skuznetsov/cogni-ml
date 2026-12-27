@@ -3171,11 +3171,11 @@ against Dense changed sign on reversal. Busy fractions also varied
 substantially within the accepted clock band. The nearly tied Stripe
 and Mantissa projection times cannot explain the graph spread.
 
-The best Stripe result still needs a reduction from 13.204 to below
+The best Stripe result in that series needs a reduction from 13.204 to below
 11.111 ms per token to exceed 90 tokens/s. The confirmed saving over
 Mantissa is storage. Keep Stripe opt-in and native Q4_K_M as the
-default. The next useful comparison would separate GPU command time
-from gaps between commands on the same full-graph runs.
+default. The [command trace](#queued-metal-command-timing-for-g32) below
+separates GPU command time from gaps in the same full-graph run.
 
 Rebuild the opt-in tools after editing Metal sources. Use the same
 frozen trial directory as for Dense. Repeat the checks on changes
@@ -3215,6 +3215,148 @@ terminal cropping or context bound changes.
 scripts/run_safe.sh "$(command -v crystal)" 180 8000 spec \
   scripts/dory2_reference/g32_visits_spec.cr --link-flags "$LINK"
 ```
+
+## Queued Metal command timing for G32
+
+The opt-in `profile_g32_commands` executable measures a complete call
+to `QueuedSession#greedy` on the two-pass graph. It preserves the normal
+one-command lookahead, submission order and completion waits. The
+single-threaded capture is scoped to the timed call. Only the reference
+executable loads the overrides. Production inference, model weights,
+Metal kernels and the Q4_K_M default are unchanged.
+
+Each measured run resets the session and appends the 50-token prompt before
+the timer. The first prediction comes from prefill. The next 56 tokens
+are timed, with no drafting. The driver verifies position and matrix
+visit counts. All 57 IDs and the last 131,072 FP32 logits must match
+the untraced warmup. Stripe, Dense and Mantissa share a reference.
+Native Q4_K_M has its own. `plain` uses the Stripe session with capture
+off. A stop token invalidates the run.
+
+Each JSON row has raw monotonic bounds for the clock sampler and raw
+uptime bounds for Metal's Mach timestamps. Compare durations across
+these clocks, never absolute epochs. After the last wait the driver
+checks the sum against the session counter, merges overlapping GPU
+intervals and splits wall time into the leading interval, GPU union,
+internal gaps and trailing interval. Apple defines
+[GPUStartTime](https://developer.apple.com/documentation/metal/mtlcommandbuffer/gpustarttime)
+as the start of GPU execution. The separate
+[driver scheduling interval](https://developer.apple.com/documentation/metal/mtlcommandbuffer/kernelstarttime)
+can overlap other work. Never add it to the wall-time breakdown.
+Command coverage alone cannot establish shader occupancy or DRAM
+bandwidth.
+
+For a gap after a command, compare the next commit's host bounds to
+the end of all preceding GPU work. If commit already returned, a
+late host submission cannot explain the gap. If commit began later,
+the time up to that call, capped by the gap, gives a lower bound on
+submission delay. Leave straddling calls unclassified. A separate
+eight-step control slept for 90 ms before the third submission. The
+trace recovered 87.206 ms between the second GPU end and the start of
+that commit, with 87.940 ms of internal gaps in all.
+
+### M2 Max full-graph timing
+
+Each series uses one unranked warmup per arm and three timed rotations
+with 10.8 seconds of rest before each measured repeat. A fresh guard
+requires three device-load readings at or below 10% before launch and
+again before each measured trial. Retain the fastest full wall-time
+window per arm and series at unrounded active frequency of at least
+1370 MHz, telemetry coverage of at least 70% and GPU busy time of at
+least 70%. A dash means that no window passed. A preliminary reverse
+series mutated the initial arm list at zero rotation. The order check
+rejected that entire series. The corrected driver reverses a copy.
+
+The first three series kept four independent sets of weights and
+sessions alive. The consecutive series put untraced Stripe immediately before
+traced Stripe on the same session in each measured rotation, with the
+usual rest and guard. The last two series each used a separate process
+with one owner. Parentheses count all admitted attempts in each series.
+The last three columns are in milliseconds.
+
+| Series | Path | Tokens/s | Active MHz | Busy | Lead | GPU union | Gaps |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forward (8/12) | Stripe | 57.122 | 1386.62 | 70.8% | 271.004 | 709.189 | 0.029 |
+| Forward (8/12) | Dense | 55.290 | 1383.04 | 74.9% | 291.662 | 719.847 | 0.029 |
+| Forward (8/12) | Mantissa | 56.632 | 1388.12 | 71.4% | 283.058 | 705.634 | 0.026 |
+| Forward (8/12) | Q4_K_M | 59.801 | 1389.19 | 71.6% | 271.159 | 665.096 | 0.028 |
+| Reverse (5/12) | Stripe | 56.816 | 1384.56 | 75.3% | 276.007 | 709.434 | 0.029 |
+| Reverse (5/12) | Dense | — | — | — | — | — | — |
+| Reverse (5/12) | Mantissa | 56.127 | 1373.17 | 78.0% | 280.809 | 716.768 | 0.032 |
+| Reverse (5/12) | Q4_K_M | 59.039 | 1379.93 | 73.4% | 280.875 | 667.385 | 0.030 |
+| Consecutive Stripe (8/15) | Stripe untraced | 51.496 | 1386.84 | 73.2% | n/a | n/a | n/a |
+| Consecutive Stripe (8/15) | Stripe | 74.856 | 1397.64 | 99.2% | 43.477 | 704.492 | 0.026 |
+| Consecutive Stripe (8/15) | Dense | 58.527 | 1386.59 | 78.3% | 238.962 | 716.469 | 0.027 |
+| Consecutive Stripe (8/15) | Mantissa | 58.302 | 1390.20 | 78.8% | 264.474 | 695.896 | 0.026 |
+| Consecutive Stripe (8/15) | Q4_K_M | 60.662 | 1382.64 | 77.5% | 249.534 | 670.762 | 2.644 |
+| Stripe alone (6/6) | Stripe untraced | 77.829 | 1398.00 | 100.0% | n/a | n/a | n/a |
+| Stripe alone (6/6) | Stripe | 78.036 | 1398.00 | 100.0% | 16.714 | 700.736 | 0.028 |
+| Native alone (3/3) | Q4_K_M | 82.557 | 1398.00 | 100.0% | 16.885 | 661.188 | 0.026 |
+
+In the forward and corrected reverse Stripe winners, all 55 successors
+were committed before the preceding GPU work ended. In reverse, the
+first commit returned 1.265 ms into the call. Another 274.742 ms passed
+before GPU execution, close to 274.209 ms of first-command driver
+scheduling. The trace localizes the delay without identifying its cause.
+Other attempts did have late submissions, including two in one rejected
+window with at least 68 ms of submission delay.
+
+The consecutive Stripe winner started in 43.477 ms with all four
+owners still loaded. The other two same-session repetitions had more
+than 380 ms of lead time and failed the admission filters. Consequently,
+neither the owner count nor immediate reuse determines the start delay.
+This comparison cannot establish a kernel speedup.
+
+With only Stripe loaded, the best trace spent 16.714 ms before the
+first command, including 15.994 ms after commit returned. Scheduling
+took 15.450 ms. The untraced control was within 0.3% in wall throughput.
+The 700.736 ms GPU union alone costs 12.513 ms per token. Even with
+zero overhead outside the commands, GPU time must fall by a further
+1.402 ms per token (11.2%) to reach 90 tokens/s. Profile the commands
+before deepening the queue. Control the set of loaded sessions in
+future comparisons.
+
+Both single-owner winners ran at 1398 MHz. Their leading intervals
+were within 0.2 ms of each other. Stripe took 39.302 ms longer on the
+wall clock, with 39.548 ms more GPU execution over 56 steps. This
+difference is inside the commands, about 0.706 ms per token. These
+separate series do not isolate any particular shader.
+
+Across the five series, 30 of 48 measured calls passed the timing gates.
+The 42 traced calls yielded 2,352 commands. All 715 transitions in the
+traced winners had a successor committed ahead of time.
+
+All timed calls matched the archived prediction IDs. The final FP32
+vector agreed across G32 paths and the untraced control. Native matched
+its separate archived vector. This tests the measurement path on one
+prompt. The earlier teacher-quality limitations still apply.
+
+### Repeating the command trace
+
+Use the same frozen G32 trial directory and `DORY2_Q4_GGUF` as for
+Stripe. Rebuild after changing driver, bridge or Metal sources.
+The executable emits one JSON row per call, including warmup at
+`rep = 0`. For a ranked measurement launch under the GPU guard,
+set `DORY2_G32_GUARD` to a Python script that exits nonzero if three
+fresh idle samples are unavailable, and collect `gpu_clock.observe()`
+over the process. Apply `gpu_clock.summarize` with the monotonic
+bounds converted to milliseconds and `include_utilization=True`.
+Bare driver invocations supply timelines only.
+
+```sh
+scripts/run_safe.sh "$(command -v crystal)" 180 8000 spec \
+  scripts/dory2_reference/g32_command_{capture,spans}_spec.cr --link-flags "$LINK"
+scripts/run_safe.sh "$(command -v crystal)" 240 9000 build --release \
+  scripts/dory2_reference/profile_g32_commands.cr --link-flags "$LINK" \
+  -o build/profile_g32_commands
+scripts/run_safe.sh build/profile_g32_commands 590 16384 \
+  build/g32 newcode.ids 56 3 10800 stripe,dense,mantissa,base reverse
+scripts/run_safe.sh build/profile_g32_commands 590 16384 \
+  build/g32 newcode.ids 56 3 10800 stripe,plain forward
+```
+
+Repeat the controls when the hardware, graph, prompt, layout selection,
+compiler, Metal driver or set of simultaneously loaded sessions changes.
 
 ## Checks
 

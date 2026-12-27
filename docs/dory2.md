@@ -5683,6 +5683,13 @@ drafting, below Q4_K_M at 81.300 and 1393.55 MHz in the same series.
 Its ranking against Dense reversed when the run order changed.
 The `stripe` and `stripe_all` trials remain opt-in.
 
+A [queued command trace](dory2_activation_quant.md#queued-metal-command-timing-for-g32)
+put the largest delay before the first GPU command in the four-session
+Stripe comparison. With only Stripe loaded the best traced run reached
+78.036 tokens/s at 1398 MHz, with 0.028 ms of internal gaps over 56
+steps. GPU execution alone averaged 12.513 ms per step in that run.
+Use the same number of loaded sessions when comparing implementations.
+
 ### Testing two more sparse FFN down layers on M2 Max
 
 A separate local candidate enabled the existing sparse Q4_K down path
