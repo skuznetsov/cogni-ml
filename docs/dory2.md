@@ -5553,6 +5553,16 @@ Native reached 85.687 tokens/s at 1395.40 MHz on code and 85.587
 at 1397.93 MHz on story.
 The `five` path remains a diagnostic option.
 
+[Paired Gaussian centroids](dory2_activation_quant.md#paired-gaussian-p4-centroids-on-metal)
+decode both P4 nibbles of a packed byte with one 2 KiB lookup table.
+In two layer-3 probe series, dispatch time fell by 7.26% and 7.25%
+from Five. The installed `table` mode matched Five on 512 teacher-forced
+predictions and FP32 row digests, plus every byte of 322 free-generation
+logit rows. On 80 decode steps the best qualifying Table run reached
+60.930 tokens/s at 1370.36 MHz against 73.265 at 1396.80 MHz for Five.
+Only one Table run qualified, with 82.4% GPU busy. No 160-step Table
+run met the clock cutoff. Native Q4_K_M stays the default.
+
 ### Testing two more sparse FFN down layers on M2 Max
 
 A separate local candidate enabled the existing sparse Q4_K down path

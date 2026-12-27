@@ -24,7 +24,11 @@ static inline float dory2_g32_five_lane(
     return sum;
 }
 
+#ifdef DORY2_G32_TABLE
+kernel void dory2_g32_table_up(
+#else
 kernel void dory2_g32_five_up(
+#endif
     device const uchar* weights [[buffer(0)]],
     device const float* input [[buffer(1)]],
     device float* output [[buffer(2)]],

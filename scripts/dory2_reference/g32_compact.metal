@@ -60,19 +60,21 @@ static inline float dory2_g32_compact_gaussian(
     const uint sc = desc & 63u, mn = (desc >> 6u) & 63u;
     const float d = simd_shuffle(scales.x, ushort(id >> 3u));
     const uint2 q = *reinterpret_cast<device const uint2*>(row + 208u + 16u * group + 8u * part);
-    const uchar4 lo0 = as_type<uchar4>(q.x & 0x0f0f0f0fu);
-    const uchar4 lo1 = as_type<uchar4>(q.y & 0x0f0f0f0fu);
-    const uchar4 hi0 = as_type<uchar4>((q.x >> 4u) & 0x0f0f0f0fu);
-    const uchar4 hi1 = as_type<uchar4>((q.y >> 4u) & 0x0f0f0f0fu);
+#ifdef DORY2_G32_TABLE
+    float4 lo0, lo1, hi0, hi1;
+    dory2_g32_table_decode(q, lo0, lo1, hi0, hi1);
+#else
+    const float4 lo0 = dory2_g32_four_centroids(as_type<uchar4>(q.x & 0x0f0f0f0fu));
+    const float4 lo1 = dory2_g32_four_centroids(as_type<uchar4>(q.y & 0x0f0f0f0fu));
+    const float4 hi0 = dory2_g32_four_centroids(as_type<uchar4>((q.x >> 4u) & 0x0f0f0f0fu));
+    const float4 hi1 = dory2_g32_four_centroids(as_type<uchar4>((q.y >> 4u) & 0x0f0f0f0fu));
+#endif
     device const float* y = x + 32u * id + 8u * part;
     const float4 y0 = *reinterpret_cast<device const float4*>(y);
     const float4 y1 = *reinterpret_cast<device const float4*>(y + 4u);
     const float4 y2 = *reinterpret_cast<device const float4*>(y + 16u);
     const float4 y3 = *reinterpret_cast<device const float4*>(y + 20u);
-    const float qdot = (dot(dory2_g32_four_centroids(lo0), y0) +
-                        dot(dory2_g32_four_centroids(lo1), y1)) +
-                       (dot(dory2_g32_four_centroids(hi0), y2) +
-                        dot(dory2_g32_four_centroids(hi1), y3));
+    const float qdot = (dot(lo0, y0) + dot(lo1, y1)) + (dot(hi0, y2) + dot(hi1, y3));
     return (d * float(64u * sc + mn)) * qdot;
 }
 

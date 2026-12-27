@@ -1,13 +1,12 @@
 require "spec"
 require "./g32_split"
 require "./g32_compact"
+require "./g32_sources"
 require "../../src/ml/metal/dispatch"
 require "../../src/ml/metal/process_lease"
 
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
-  private G32_TEST_SOURCE = {{ read_file("#{__DIR__}/g32_trial.metal") }} + "\n" + {{ read_file("#{__DIR__}/g32_split.metal") }}
-  private G32_COMPACT_TEST_SOURCE = {{ read_file("#{__DIR__}/g32_trial.metal") }} + "\n" + {{ read_file("#{__DIR__}/g32_compact.metal") }}
-  private G32_FIVE_TEST_SOURCE = G32_COMPACT_TEST_SOURCE + "\n" + {{ read_file("#{__DIR__}/g32_five.metal") }}
+  private alias G32Sources = Dory2Reference::G32::Sources
   private G32_POSITIVE = StaticArray[
     0x3da18fb8_u32, 0x3e747262_u32, 0x3ecf6cea_u32, 0x3f158a3a_u32,
     0x3f491a06_u32, 0x3f8408fb_u32, 0x3fb45dcf_u32, 0x4007469a_u32,
@@ -55,6 +54,58 @@ require "../../src/ml/metal/process_lease"
   end
 
   describe "G32 regrouped Metal FFN up" do
+    it "decodes all 256 packed byte values in every position with the original FP32 bits" do
+      pending!("Set DORY2_GPU_TESTS=1 to run the G32 Metal test") unless ENV["DORY2_GPU_TESTS"]? == "1"
+      lease = ML::Metal::ProcessLease.acquire
+      buffers = [] of ML::MetalBuffer
+      begin
+        pending!("Metal device unavailable") unless ML::Metal::Device.init!
+        source = G32Sources::TABLE + <<-METAL
+
+          kernel void dory2_g32_table_test(device const uint2* in [[buffer(0)]],
+                                           device float4* out [[buffer(1)]],
+                                           uint i [[thread_position_in_grid]]) {
+              float4 lo0, lo1, hi0, hi1;
+              dory2_g32_table_decode(in[i], lo0, lo1, hi0, hi1);
+              out[4*i] = lo0;
+              out[4*i+1] = lo1;
+              out[4*i+2] = hi0;
+              out[4*i+3] = hi1;
+          }
+          METAL
+        input = ML::MetalBuffer.new(256_i64 * 8)
+        buffers << input
+        packed = Bytes.new(input.contents.as(UInt8*), 256 * 8)
+        # Each column is a permutation. Distinct neighbours expose swizzles.
+        256.times do |i|
+          8.times { |j| packed[8 * i + j] = ((i * (2 * j + 1) + 37 * j) & 255).to_u8 }
+        end
+        output = ML::MetalBuffer.from_array(Array.new(256 * 16, 0_f32))
+        buffers << output
+        pipeline = ML::Metal::PipelineCache.get_or_compile("dory2_g32_table_test", source)
+        command = ML::Metal::CommandBuffer.new
+        encoder = ML::Metal::ComputeEncoder.new(command)
+        begin
+          encoder.set_pipeline(pipeline)
+          encoder.set_buffer(input, 0)
+          encoder.set_buffer(output, 1, ML::Metal::BufferAccess::Write)
+          encoder.dispatch_threadgroups({8, 1, 1}, {32, 1, 1})
+        ensure
+          encoder.end_encoding
+        end
+        command.commit_and_wait
+        output.read(256 * 16).each_with_index do |value, i|
+          byte = packed[(i // 16) * 8 + i % 8]
+          code = (i % 16 < 8 ? byte & 15 : byte >> 4).to_i
+          bits = code < 8 ? G32_POSITIVE[code] : G32_POSITIVE[15 - code] | 0x80000000_u32
+          value.unsafe_as(UInt32).should eq(bits)
+        end
+      ensure
+        buffers.reverse_each &.release
+        lease.close
+      end
+    end
+
     it "matches FP64 products at all 97 stream boundaries and preserves output guards" do
       pending!("Set DORY2_GPU_TESTS=1 to run the G32 Metal test") unless ENV["DORY2_GPU_TESTS"]? == "1"
       lease = ML::Metal::ProcessLease.acquire
@@ -66,15 +117,16 @@ require "../../src/ml/metal/process_lease"
         buffers << input
         reference = nil.as(Array(Float32)?)
         layouts = [
-          {"split", Dory2Reference::G32::Split::ROW_BYTES, G32_TEST_SOURCE},
-          {"compact", Dory2Reference::G32::Compact::ROW_BYTES, G32_COMPACT_TEST_SOURCE},
-          {"five", Dory2Reference::G32::Compact::ROW_BYTES, G32_FIVE_TEST_SOURCE},
+          {"split", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::SPLIT},
+          {"compact", Dory2Reference::G32::Compact::ROW_BYTES, G32Sources::COMPACT},
+          {"five", Dory2Reference::G32::Compact::ROW_BYTES, G32Sources::FIVE},
+          {"table", Dory2Reference::G32::Compact::ROW_BYTES, G32Sources::TABLE},
         ]
         layouts.each do |layout, stride, source|
           weights = ML::MetalBuffer.new(98_i64 * stride)
           buffers << weights
           view = Bytes.new(weights.contents.as(UInt8*), 98 * stride)
-          if layout.in?("compact", "five")
+          if layout.in?("compact", "five", "table")
             Dory2Reference::G32::Compact.pack!(raw, view)
           else
             Dory2Reference::G32::Split.pack!(raw, view)

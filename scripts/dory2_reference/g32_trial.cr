@@ -4,6 +4,7 @@ require "../../src/ml/metal/process_lease"
 require "./activation_quant"
 require "./g32_split"
 require "./g32_compact"
+require "./g32_sources"
 require "digest/sha256"
 require "json"
 require "set"
@@ -12,7 +13,7 @@ module Dory2Reference::G32
   MATRIX_BYTES  = 12288 * Split::SOURCE_ROW
   SPLIT_BYTES   = 12288 * Split::ROW_BYTES
   COMPACT_BYTES = 12288 * Compact::ROW_BYTES
-  TRIAL_MODES   = %w(linear mixed split compact five linear_all mixed_all split_all compact_all five_all)
+  TRIAL_MODES   = %w(linear mixed split compact five table linear_all mixed_all split_all compact_all five_all table_all)
 
   # A tagged block carries eight independently indexed groups. Untagged
   # blocks retain the original Q4_K representation.
@@ -95,6 +96,7 @@ module ML::Dory2::Metal
     @g32_installed = false
     @g32_attempted = false
     getter? g32_five = false
+    getter? g32_table = false
 
     def install_trial(dir : String, mode : String) : Nil
       raise "Invalid G32 mode" unless Dory2Reference::G32::TRIAL_MODES.includes?(mode)
@@ -120,7 +122,8 @@ module ML::Dory2::Metal
       mixed = mode.starts_with?("mixed")
       split = mode.starts_with?("split")
       five = mode.starts_with?("five")
-      compact = five || mode.starts_with?("compact")
+      table = mode.starts_with?("table")
+      compact = table || five || mode.starts_with?("compact")
       size = Dory2Reference::G32::MATRIX_BYTES
       scratch = Bytes.new(size)
       views = {} of String => View
@@ -198,6 +201,7 @@ module ML::Dory2::Metal
       @g32_views = views
       @g32_counts = counts
       @g32_five = five
+      @g32_table = table
       @g32_installed = true
     end
 
@@ -222,13 +226,7 @@ module ML::Dory2::Metal
   end
 
   struct Ops
-    private G32_SOURCE = {{ read_file("#{__DIR__}/g32_trial.metal") }}
-
-    private G32_SPLIT_SOURCE = G32_SOURCE + "\n" + {{ read_file("#{__DIR__}/g32_split.metal") }}
-
-    private G32_COMPACT_SOURCE = G32_SOURCE + "\n" + {{ read_file("#{__DIR__}/g32_compact.metal") }}
-
-    private G32_FIVE_SOURCE = G32_COMPACT_SOURCE + "\n" + {{ read_file("#{__DIR__}/g32_five.metal") }}
+    private alias G32Sources = Dory2Reference::G32::Sources
 
     def ffn_up(name : String, input : Rows, output : Rows) : Nil
       weight = @weights.g32?(name)
@@ -242,16 +240,18 @@ module ML::Dory2::Metal
       @weights.count_g32(name, input.count)
       case weight.size
       when Dory2Reference::G32::MATRIX_BYTES
-        set_simd_pipeline("dory2_g32_up", G32_SOURCE, 64)
+        set_simd_pipeline("dory2_g32_up", G32Sources::BASE, 64)
       when Dory2Reference::G32::SPLIT_BYTES
         raise "Misaligned G32 split input" unless input.storage.offset % 16 == 0
-        set_simd_pipeline("dory2_g32_split_up", G32_SPLIT_SOURCE, 64)
+        set_simd_pipeline("dory2_g32_split_up", G32Sources::SPLIT, 64)
       when Dory2Reference::G32::COMPACT_BYTES
         raise "Misaligned G32 compact input" unless input.storage.offset % 16 == 0
-        if @weights.g32_five?
-          set_simd_pipeline("dory2_g32_five_up", G32_FIVE_SOURCE, 64)
+        if @weights.g32_table?
+          set_simd_pipeline("dory2_g32_table_up", G32Sources::TABLE, 64)
+        elsif @weights.g32_five?
+          set_simd_pipeline("dory2_g32_five_up", G32Sources::FIVE, 64)
         else
-          set_simd_pipeline("dory2_g32_compact_up", G32_COMPACT_SOURCE, 64)
+          set_simd_pipeline("dory2_g32_compact_up", G32Sources::COMPACT, 64)
         end
       else
         raise "Unexpected G32 weight size"

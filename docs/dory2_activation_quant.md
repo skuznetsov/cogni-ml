@@ -1543,6 +1543,139 @@ Use `five_all` to exercise all 23 FFN up matrices. Remeasure after
 changes to the model, selection, graph, compiler, shader, device or
 clock instrumentation.
 
+## Paired Gaussian P4 centroids on Metal
+
+The opt-in [table decoder](../scripts/dory2_reference/g32_table.metal)
+uses each packed byte as an index into a 16 by 16 constant array.
+The low nibble selects the first FP32 centroid and the high nibble
+selects the second. Each lane makes eight paired lookups and assembles
+the four vectors in the original dot-product order. The table occupies
+2 KiB per compiled variant. No extra bytes are stored in a weight row.
+The fitted groups, compact masks, 1,744-byte stride, two-pass selection
+and native Q4_K path stay unchanged.
+
+The [shared Metal sources](../scripts/dory2_reference/g32_sources.cr)
+select this decoder at compile time in both the five-iteration path and
+the general loop. Both paths keep the same scales, lane assignments,
+shuffle and FP32 reduction. The table and five pipelines have distinct
+entry points. Only the standalone tools register the new mode.
+
+### Decoder comparison
+
+Two layer-3 series used the six rotating weight buffers and activations
+described above. The rest interval was 5.2 seconds before three GPU idle
+readings at or below 10%. Each mode had one warmup and three measured
+windows. The second series reversed the rotation. The same 1370 MHz,
+70% busy and 70% clock coverage thresholds admitted 15/15 and 14/15
+windows. The missing window had no usable clock reading. Entries are
+the best qualifying GPU times per dispatch, in microseconds at MHz.
+
+| Decoder or tail variant | First series | Second series |
+| --- | ---: | ---: |
+| Five, positive centroids and sign reflection | 111.328 at 1387.13 | 111.831 at 1387.38 |
+| Sixteen signed FP32 centroids | 104.112 at 1394.59 | 104.026 at 1386.15 |
+| Paired centroids, shared Five tail | 103.244 at 1392.19 | 103.726 at 1383.66 |
+| Packed reflection and Boolean polynomial | 133.408 at 1388.30 | — |
+| Byte planes and integer shifts | 136.454 at 1397.28 | — |
+| Paired centroids, branch per tail slot | — | 103.286 at 1377.29 |
+| Paired centroids, select vectors before the dot | — | 103.928 at 1383.66 |
+
+The paired decoder with the existing tail reduced dispatch time by
+7.26% and 7.25% against Five. The per-slot branch led by 0.44 µs in
+one series. That small difference did not justify maintaining a second
+implementation of the tail. Neither integer reconstruction beat Five.
+
+A separate series recompiled the exact Crystal-embedded sources as
+two libraries and used 6.5 seconds of rest. None of those six windows
+reached 1370 MHz. The dispatch percentages above apply to the probes.
+They do not measure an end-to-end speedup.
+
+Across 30 FFN up visits per token, the selected matrices contain 88.97%
+linear groups and 11.03% Gaussian groups. Saving roughly 8 µs on every
+visit would save about 0.24 ms per token if layer 3 were representative.
+This projection leaves the linear-group arithmetic and index recovery
+as separate targets for measurement.
+
+### Exactness checks
+
+The signed-table, pair and two integer probes each matched the scalar
+FP32 oracle on 468,992 packed inputs. The test covered every byte in
+each of eight positions against five backgrounds, plus all adjacent
+byte pairs, including the boundary between the two words. A deliberate
+one-bit error in centroid 15 failed both this test and the check before
+the SIMD reduction. It changed 25,566 lane sums on the mixed count sweep.
+
+The two actual shader sources exported from Crystal were also compiled
+as separate Metal libraries. Table matched all 7,503,872 centroid bit
+patterns. Its FFN up output matched Five byte for byte on the native,
+fitted mixed, all-Gaussian and edge fixtures and the shuffled 97-count
+sweep. Worst relative L2 against the FP64 reference was below 2.56e-7.
+An instrumented version wrote all 2,359,296 lane sums per fixture before
+reduction and ReLU squared. Every sum matched Five, including on negative
+values that the activation would hide.
+
+### Full generation with paired centroids
+
+The same queued two-pass graph used capacity 512, no drafting, one
+prefill prediction and 160 measured greedy steps. Each mode ran once
+for warmup and three times for measurement in rotating order. The
+story series reversed the order. The GPU rested for 10 seconds per run
+on code, 13 on story and 15 on the code repeat, followed by three new
+idle readings at or below 10%. The clock, utilization and coverage
+filters above also apply here.
+
+The initial code series had three qualifying windows out of nine,
+all from the controls. No story trial qualified. Other CPU work was
+active on the host. The GPU often reached high utilization below
+1370 MHz. These series give no matched generation speed comparison.
+
+The code repeat admitted none of nine windows. The three 160-step
+series therefore provide no qualifying Table speed. A separate test
+used the same code prompt, 80 timed steps and 14 seconds of rest,
+with the order reversed and only Five and Table enabled. Both modes
+reproduced the same 81-ID prefix and final FP32 logits.
+
+| Short code series | Best tokens/s | Active MHz | GPU busy | Coverage | Qualified |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Five | 73.265 | 1396.80 | 99.6% | 85.7% | 2/3 |
+| Table | 60.930 | 1370.36 | 82.4% | 87.1% | 1/3 |
+
+Table was 16.84% slower in this comparison. The single qualifying Table
+run and the difference in GPU busy time limit attribution to the kernel.
+The layer-3 gain has not translated into a demonstrated throughput gain.
+Repeat on a quieter host before considering a default change.
+
+Five and Table reproduced every archived Five ID and matched the final
+FP32 logit row in each run. A separate one-step replay checked the
+complete logit rows byte for byte at all 322 positions on code and story.
+Native shared the first 60 IDs on code and eight on story before diverging.
+A standalone Table run reproduced the 161 code IDs. With all 23 matrices
+enabled, both kernels matched on 32 prose predictions.
+
+On eight BF16 continuations of 64 positions each, Five and Table produced
+identical predictions and SHA-256 digests of all 512 FP32 logit rows
+(67,108,864 logits). Both retained 464/512 BF16 top-1 predictions with
+mean KL 0.03729508. Native retained 461/512 with mean KL 0.03884886.
+It led on test4, test3 and story. Bitwise agreement here is with Five
+on these inputs. Equivalence to BF16 and the 90 tokens/s target remain
+unproven. Native Q4_K_M stays the default.
+
+### Reproduce the paired decoder checks
+
+Rebuild the diagnostic tools and run the G32 Metal spec as above.
+The spec checks every byte value in each input position and exercises
+the four kernels at all 97 stream boundaries. To compare Five and Table
+on the selected matrices, run
+
+```sh
+scripts/run_safe.sh build/g32_compare 540 19600 --table 64 build/g32 \
+  test{4,5,6,3}.ids math.ids newcode.ids story.ids prose.ids
+scripts/run_safe.sh build/g32_generate 180 9300 build/g32 table newcode.ids 161
+```
+
+Use `table_all` to exercise all 23 matrices. Remeasure after changing
+the model, selection, graph, kernel, compiler, hardware or clock observer.
+
 ## Checks
 
 ```sh
