@@ -55,7 +55,7 @@ module Dory2Reference::DownComparison
                     end
                   end
                 end
-                weights.check_visits!(prompt.size + targets.size - 1)
+                weights.check_visits!(prompt.size + targets.size - 1, prompt.size)
                 puts "mode=#{mode} prompt=#{File.basename(ARGV[2 + p])} rows=#{score.rows} retained=#{score.retained} mean_kl=#{score.mean_kl} rms=#{score.rms}"
                 if fingerprints && mode == modes.last
                   puts "exact_pair=#{modes.join(",")} prompt=#{File.basename(ARGV[2 + p])} rows=#{score.rows}"

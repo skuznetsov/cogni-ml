@@ -26,7 +26,7 @@ begin
       raise "Incorrect queued position" unless ids.first == first && session.position == prompt.size + ids.size - 1
       # An early stop after the first ID can discard one already queued row.
       extra = ids.size > 1 && ids.size < limit ? 1 : 0
-      weights.check_visits!(session.position + extra)
+      weights.check_visits!(session.position + extra, prompt.size)
       STDERR.puts "mode=#{mode} generated_ids=#{ids.join(',')}"
       ids.pop if ids.last.in?(2, 11)
       puts ML::Dory2::Tokenizer.new(weights.inspector.gguf).decode(ids).scrub

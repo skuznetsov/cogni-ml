@@ -3192,6 +3192,30 @@ scripts/run_safe.sh build/g32_generate 180 9300 build/g32 stripe newcode.ids 161
 scripts/run_safe.sh build/g32_generate 180 9300 build/g32 stripe_all prose.ids 32
 ```
 
+### Terminal FFN visit accounting
+
+The 512-position reference tools use one default quantized append
+followed by single-token steps. Only the last MLP can omit rows. On
+a 128-token prompt followed by one step, Stripe and Mantissa both
+executed 65 rows at layer 51. The old diagnostic expected 129 and
+aborted. The checker now receives the prompt length and subtracts
+only rows that the terminal MLP skips. This covers both a final
+aligned tile and the intermediate command of a split prompt. Other
+layers and queued decode steps retain their original counts.
+
+The two modes matched on the original two-ID generation and on one
+teacher row each for prompt lengths 127, 128, 129, 256, 257, 320,
+384, 511 and 512. Removing one counted row at layer 51 or layer 3
+still triggered an error. Both 161-prediction greedy replays retained
+all FP32 logits. Run the boundary spec with the same link flags as
+the Metal test. Recheck this accounting if the default chunking,
+terminal cropping or context bound changes.
+
+```sh
+scripts/run_safe.sh "$(command -v crystal)" 180 8000 spec \
+  scripts/dory2_reference/g32_visits_spec.cr --link-flags "$LINK"
+```
+
 ## Checks
 
 ```sh

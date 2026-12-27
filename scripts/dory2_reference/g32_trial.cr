@@ -22,6 +22,18 @@ module Dory2Reference::G32
   PRIME_BYTES   = 12288 * Prime::STORAGE_PER_ROW
   TRIAL_MODES   = %w(linear mixed split compact five table u16 paired wide direct stream shift mantissa dense routes fold prime stripe linear_all mixed_all split_all compact_all five_all table_all u16_all paired_all wide_all direct_all stream_all shift_all mantissa_all dense_all routes_all fold_all prime_all stripe_all)
 
+  # Diagnostic sessions append one quantized prompt with the default
+  # chunk size, then issue single-row steps. Session#append can skip an
+  # intermediate terminal MLP or keep only the last aligned output tile.
+  def self.skipped_terminal_rows(n : Int32, prompt_rows : Int32) : Int32
+    unless 1 <= prompt_rows <= n <= 512 && ML::Dory2::Metal::Session::MAX_CHUNK >= 512
+      raise ArgumentError.new("Invalid G32 visit inputs")
+    end
+    return prompt_rows - 64 if prompt_rows >= 128 && prompt_rows % 64 == 0
+    chunk = ML::Dory2::Metal::Session::REFERENCE_CHUNK
+    prompt_rows > chunk ? prompt_rows - prompt_rows % chunk : 0
+  end
+
   # A tagged block carries eight independently indexed groups. Untagged
   # blocks retain the original Q4_K representation.
   module Header
@@ -268,11 +280,18 @@ module ML::Dory2::Metal
       @g32_installed = true
     end
 
-    def check_visits!(n : Int32) : Nil
+    def check_visits!(n : Int32, prompt_rows : Int32) : Nil
       return unless @g32_installed
-      visits = @inspector.config.layout(2, CacheMode::PerLoop).layers.select(&.kind.mlp?)
+      skipped = Dory2Reference::G32.skipped_terminal_rows(n, prompt_rows)
+      layout = @inspector.config.layout(2, CacheMode::PerLoop)
+      terminal = layout.layers.last
+      terminal_name = if terminal.kind.mlp? && terminal.section.output?
+                        "blk.#{terminal.physical}.ffn_up.weight"
+                      end
+      visits = layout.layers.select(&.kind.mlp?)
       @g32_counts.each do |name, count|
         expected = visits.count { |layer| "blk.#{layer.physical}.ffn_up.weight" == name } * n
+        expected -= skipped if name == terminal_name
         raise "G32 visit count #{name}: #{count} vs #{expected}" unless count == expected
         @g32_counts[name] = 0_i64
       end

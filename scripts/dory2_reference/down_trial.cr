@@ -37,7 +37,8 @@ module ML::Dory2::Metal
       @trial[name]?
     end
 
-    def check_visits!(n : Int32)
+    # The selected down projections exclude the terminal MLP.
+    def check_visits!(n : Int32, _prompt_rows : Int32)
       return if @counts.empty?
       visits = @inspector.config.layout(2, CacheMode::PerLoop).layers.select(&.kind.mlp?)
       actual = 0_i64
