@@ -2,6 +2,7 @@
 
 from contextlib import nullcontext
 import io
+from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
@@ -53,3 +54,70 @@ class ProjectionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "validation"):
                 bench.run([], "q6")
             rank.assert_not_called()
+
+
+class IsolatedTests(unittest.TestCase):
+    def test_separate_processes_require_equal_fp32_before_ranking(self):
+        for candidate_digest in ("a" * 64, "b" * 64, "not-a-digest"):
+            with self.subTest(candidate_digest=candidate_digest):
+                def execute(command, **kwargs):
+                    arm = command[-1]
+                    rows = [r for r in series() if f"arm={arm}" in r]
+                    output = "".join(f"await_idle {key}\n{row}\n"
+                                     for key, row in zip(bench.order(arm), rows))
+                    digest = "a" * 64 if arm == "base" else candidate_digest
+                    runner = Mock(stdout=io.StringIO(output + f"validated {digest}\n"), stdin=io.StringIO())
+                    runner.wait.return_value = 0
+                    return nullcontext(runner)
+
+                with patch.object(bench, "gpu_preflight") as guard, \
+                     patch.object(bench.gpu_clock, "observe", side_effect=lambda: nullcontext([])), \
+                     patch.object(bench.subprocess, "Popen", side_effect=execute) as launch, \
+                     patch.object(bench.gpu_clock, "summarize", return_value=(1398, 8, .93, 100)) as clock:
+                    if candidate_digest == "a" * 64:
+                        best = bench.run(["runner"], "q6", isolated=True)
+                        self.assertEqual(guard.call_count, 10)
+                        self.assertEqual(clock.call_count, 6)
+                        self.assertEqual(best["base"][-1], "round=1")
+                        self.assertEqual(best["candidate"][-1], "round=1")
+                    else:
+                        with self.assertRaisesRegex(ValueError, "validation|FP32"):
+                            bench.run(["runner"], "q6", isolated=True)
+                        clock.assert_not_called()
+                    self.assertEqual([c.args[0] for c in launch.call_args_list],
+                                     [["runner", "base"], ["runner", "candidate"]])
+
+    def test_stripe_launch_requires_captures_and_forces_isolation(self):
+        paths = ["--stripe-data", ".", "."]
+        for mode, data in (("stripe", []), ("q4", paths), ("stripe", paths)):
+            args = ["bench", __file__, mode, __file__, *data]
+            with self.subTest(mode=mode, data=data), patch.object(bench.sys, "argv", args), \
+                 patch.object(bench.sys, "stderr", io.StringIO()), \
+                 patch.object(bench, "run", return_value={}) as run:
+                if mode == "stripe" and data:
+                    with self.assertRaisesRegex(SystemExit, "No eligible comparison"):
+                        bench.main()
+                    command, kind, isolated = run.call_args.args
+                    self.assertEqual((kind, isolated), ("stripe", True))
+                    self.assertEqual(command[-2:], [Path.cwd()] * 2)
+                else:
+                    with self.assertRaises(SystemExit) as failure:
+                        bench.main()
+                    self.assertEqual(failure.exception.code, 2)
+                    run.assert_not_called()
+
+    def test_reject_coverage_below_cutoff(self):
+        with patch.object(bench.gpu_clock, "summarize", return_value=(1398, 7, .69999, 99)):
+            self.assertEqual(bench.best_samples(series(), []), {})
+
+    def test_stripe_uses_complete_l2_visit_rings(self):
+        rows = [r.replace("calls=384", "calls=480").replace("calls=12288", "calls=12000")
+                for r in series() if "arm=candidate" in r]
+        with patch.object(bench.gpu_clock, "summarize", return_value=(1398, 7, .90, 99)):
+            best = bench.best_samples(rows, [], "candidate", "stripe")
+            self.assertAlmostEqual(best["candidate"][0], 502000 / 12000)
+            with self.assertRaisesRegex(ValueError, "counts"):
+                bench.best_samples(rows, [], "candidate", "q4")
+            with self.assertRaisesRegex(ValueError, "counts"):
+                bench.best_samples([rows[0].replace("calls=480", "calls=479"), *rows[1:]],
+                                   [], "candidate", "stripe")

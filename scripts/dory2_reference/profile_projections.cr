@@ -1,16 +1,20 @@
-# Compare the production projection dispatch with a replacement GDP source.
+# Replay native projections or the selected G32 Stripe FFN up visits.
 # bench_projections.py gates each window on fresh device-wide idle samples.
 # Candidate sources must keep the production bindings and grid geometry.
-require "../../src/ml/models/dory2/metal/queued"
-require "../../src/ml/metal/process_lease"
+require "./g32_trial"
 
 private alias Dory = ML::Dory2::Metal
 private alias Metal = ML::Metal
 private alias View = ML::Dory2::View
 
-private LAYERS   =  8
-private REPEATS  = 48
-private COMMANDS = 32
+private LAYERS        =  8
+private REPEATS       = 48
+private COMMANDS      = 32
+private STRIPE_VISITS = 30
+# Pre-encode at most 32 buffers. Holding 100 before the first commit
+# blocks commandBuffer allocation on M2 Max. Keep 12,000 timed visits.
+private STRIPE_REPEATS  = 16
+private STRIPE_COMMANDS = 25
 
 private def ns : Int64
   raise "clock_gettime failed" unless LibC.clock_gettime(LibC::CLOCK_MONOTONIC_RAW, out t) == 0
@@ -21,17 +25,22 @@ end
 # branches. Direct pipeline selection permits two sources with the same entry
 # point, while the production Ops uses a name-keyed pipeline cache.
 private def encode(mode : String, arm : String, pipe : Metal::ComputePipeline,
-                   input : View, banks : Array(Array(View)), outputs : Array(Array(View))) : Metal::CommandBuffer
+                   input : View, banks : Array(Array(View)), outputs : Array(Array(View)), repeats : Int32) : Metal::CommandBuffer
   raise "wrong pipeline for #{arm}" unless pipe.name == arm
   cmd = Metal::CommandBuffer.new
   begin
     enc = Metal::ComputeEncoder.new(cmd)
     calls = 0
     begin
-      REPEATS.times do
+      repeats.times do
         banks.each_with_index do |weights, i|
           enc.set_pipeline(pipe)
-          if mode == "up"
+          if mode == "stripe"
+            weights[0].bind(enc, 0)
+            input.slice(i * 3072, 3072).bind(enc, 1)
+            outputs[i][0].bind(enc, 2, Metal::BufferAccess::Write)
+            enc.dispatch_threadgroups({1, 6144, 1}, {64, 1, 1})
+          elsif mode == "up"
             weights[0].bind(enc, 0)
             input.bind(enc, 1)
             outputs[i][0].bind(enc, 2, Metal::BufferAccess::Write)
@@ -50,7 +59,7 @@ private def encode(mode : String, arm : String, pipe : Metal::ComputePipeline,
           calls += 1
         end
       end
-      raise "selected pipeline was not dispatched" unless calls == REPEATS * LAYERS
+      raise "selected pipeline was not dispatched" unless calls == repeats * banks.size
     ensure
       enc.end_encoding
     end
@@ -68,6 +77,7 @@ private def check_outputs(outputs : Array(Array(View)), sizes : Array(Int32),
       values = view.buffer.read(sizes[part])
       words = values.to_unsafe.as(UInt32*)
       if initial
+        raise "constant projection layer=#{layer} part=#{part}" if values.all? { |v| v == values[0] }
         values.each_with_index { |v, i| raise "nonfinite layer=#{layer} part=#{part} index=#{i}" unless v.finite? }
         reference[layer][part] = values
       else
@@ -83,7 +93,7 @@ private def check_outputs(outputs : Array(Array(View)), sizes : Array(Int32),
   end
 end
 
-private def run(mode : String, root : String, candidate : String, weights : Dory::Weights) : Nil
+private def native_projection(mode : String, root : String, candidate : String, weights : Dory::Weights)
   up = mode == "up"
   key = up ? "ffn_up" : "attn_v"
   layers = weights.inspector.config.layout(2, ML::Dory2::CacheMode::PerLoop).layers
@@ -124,10 +134,41 @@ private def run(mode : String, root : String, candidate : String, weights : Dory
                 else
                   baseline[0, 2] + [File.read(candidate)]
                 end
+  sizes = up ? [12288] : [11264, 3072, 96, 288]
+  values = Array(Float32).new(3072) { |j| ((j * 73 + j // 31) % 1013 - 506).to_f32 / 503 }
+  {banks, kernel, baseline.join("\n"), replacement.join("\n"), sizes, values}
+end
+
+# Keep repeated physical matrices in logical L=2 visit order. Each visit
+# uses its own captured input and output, even when the weights are shared.
+private def stripe_projection(trial : String, captures : String, candidate : String, weights : Dory::Weights)
+  weights.install_trial(trial, "stripe")
+  layers = weights.inspector.config.layout(2, ML::Dory2::CacheMode::PerLoop).layers
+  visits = layers.select(&.kind.mlp?).map(&.physical).select { |id| weights.g32?("blk.#{id}.ffn_up.weight") }
+  raise "expected 30 visits to 21 Stripe matrices" unless visits.size == STRIPE_VISITS && visits.uniq.size == 21
+  routes = File.read_lines(File.join(captures, "routes.txt"))
+  raise "wrong Stripe capture order" unless routes == visits.map_with_index { |id, i| "#{id} #{i}" }
+  banks = visits.map do |id|
+    view = weights.g32?("blk.#{id}.ffn_up.weight").not_nil!
+    raise "invalid Stripe view" unless view.size == Dory2Reference::G32::STRIPE_BYTES && view.offset % 16 == 0
+    [view]
+  end
+  values = Array(Float32).new(STRIPE_VISITS * 3072, 0_f32)
+  File.open(File.join(captures, "x.bin")) do |file|
+    file.read_fully(Slice.new(values.to_unsafe, values.size).to_unsafe_bytes)
+    raise "invalid Stripe inputs" if file.read_byte || !values.all?(&.finite?)
+    values.each_slice(3072) { |row| raise "constant Stripe input" if row.all? { |v| v == row[0] } }
+  end
+  {banks, "dory2_g32_stripe_up", Dory2Reference::G32::Sources::STRIPE, File.read(candidate), [12288], values}
+end
+
+private def run(mode : String, projection, single : String?) : Nil
+  banks, kernel, baseline, replacement, sizes, values = projection
   raise "candidate equals baseline" if replacement == baseline
   pipes = {} of String => Metal::ComputePipeline
-  {"base" => baseline, "candidate" => replacement}.each do |arm, sources|
-    pipes[arm] = Metal::ComputePipeline.new(arm, sources.join("\n"), kernel)
+  {"base" => baseline, "candidate" => replacement}.each do |arm, source|
+    next if single && arm != single
+    pipes[arm] = Metal::ComputePipeline.new(arm, source, kernel)
   end
   pipes.each_value do |pipe|
     unless pipe.thread_execution_width == 32 && pipe.max_total_threads_per_threadgroup >= 64
@@ -135,21 +176,23 @@ private def run(mode : String, root : String, candidate : String, weights : Dory
     end
   end
 
-  sizes = up ? [12288] : [11264, 3072, 96, 288]
-  input = View.new(ML::MetalBuffer.from_array(Array(Float32).new(3072) { |j| ((j * 73 + j // 31) % 1013 - 506).to_f32 / 503 }))
-  outputs = Array.new(LAYERS) { sizes.map { |size| View.new(ML::MetalBuffer.new(size.to_i64 * 4)) } }
-  reference = Array.new(LAYERS) { Array.new(sizes.size) { [] of Float32 } }
+  input = View.new(ML::MetalBuffer.from_array(values))
+  command_count = mode == "stripe" ? STRIPE_COMMANDS : COMMANDS
+  repeats = mode == "stripe" ? STRIPE_REPEATS : REPEATS
+  outputs = Array.new(banks.size) { sizes.map { |size| View.new(ML::MetalBuffer.new(size.to_i64 * 4)) } }
+  reference = Array.new(banks.size) { Array.new(sizes.size) { [] of Float32 } }
   begin
     4.times do |round|
       order = round.even? ? ["base", "candidate"] : ["candidate", "base"]
       order.each do |arm|
+        next if single && arm != single
         # Reset before each window. A missing write remains NaN even if an
         # earlier window wrote the same value.
         outputs.each { |parts| parts.each_with_index { |v, j| v.buffer.write(Array(Float32).new(sizes[j], Float32::NAN)) } }
         commands = Array(Metal::CommandBuffer).new
         begin
-          (round == 0 ? 1 : COMMANDS).times do
-            commands << encode(mode, arm, pipes[arm], input, banks, outputs)
+          (round == 0 ? 1 : command_count).times do
+            commands << encode(mode, arm, pipes[arm], input, banks, outputs, repeats)
           end
           puts "await_idle round=#{round} arm=#{arm}"
           STDOUT.flush
@@ -160,8 +203,8 @@ private def run(mode : String, root : String, candidate : String, weights : Dory
           unless gpu.finite? && gpu > 0 && gpu * 1e9 <= (finish - start) * 1.01
             raise "invalid GPU timing"
           end
-          check_outputs(outputs, sizes, reference, round == 0 && arm == "base")
-          calls = commands.size * REPEATS * LAYERS
+          check_outputs(outputs, sizes, reference, round == 0 && (single != nil || arm == "base"))
+          calls = commands.size * repeats * banks.size
           puts "sample round=#{round} arm=#{arm} calls=#{calls} gpu_ms=#{gpu * 1e3} start_ns=#{start} end_ns=#{finish}"
           STDOUT.flush
         ensure
@@ -169,7 +212,18 @@ private def run(mode : String, root : String, candidate : String, weights : Dory
         end
       end
     end
-    puts "validated"
+    if single
+      # Every timed window already matched this process's finite warmup.
+      # Hash the raw bytes of each complete output in layer and binding order.
+      digest = Digest::SHA256.hexdigest do |hash|
+        reference.each do |parts|
+          parts.each { |values| hash.update(Slice.new(values.to_unsafe, values.size).to_unsafe_bytes) }
+        end
+      end
+      puts "validated #{digest}"
+    else
+      puts "validated"
+    end
     STDOUT.flush
   ensure
     outputs.each { |parts| parts.each { |v| v.buffer.release } }
@@ -178,14 +232,30 @@ private def run(mode : String, root : String, candidate : String, weights : Dory
 end
 
 begin
-  raise "usage: profile_projections up|q4|q6 REPO_ROOT CANDIDATE" unless ARGV.size == 3 && ARGV[0].in?("up", "q4", "q6")
+  if ARGV[0]? == "stripe"
+    single = ARGV[5]?
+    unless ARGV.size == 6 && single.in?("base", "candidate")
+      raise "usage: profile_projections stripe REPO_ROOT CANDIDATE TRIAL CAPTURES base|candidate"
+    end
+  else
+    single = ARGV[3]?
+    unless ARGV.size.in?(3, 4) && ARGV[0].in?("up", "q4", "q6") && single.in?(nil, "base", "candidate")
+      raise "usage: profile_projections up|q4|q6 REPO_ROOT CANDIDATE [base|candidate]"
+    end
+  end
   STDOUT.sync = true
   lease = Metal::ProcessLease.acquire
   begin
     weights = Dory::Weights.new(ENV["DORY2_Q4_GGUF"])
     begin
       raise "expected quantized weights" unless weights.inspector.quantized?
-      run(ARGV[0], File.expand_path(ARGV[1]), File.expand_path(ARGV[2]), weights)
+      mode, root, candidate = ARGV[0], File.expand_path(ARGV[1]), File.expand_path(ARGV[2])
+      projection = if mode == "stripe"
+                     stripe_projection(ARGV[3], ARGV[4], candidate, weights)
+                   else
+                     native_projection(mode, root, candidate, weights)
+                   end
+      run(mode, projection, single)
     ensure
       weights.close
     end

@@ -3490,6 +3490,134 @@ in first-use order and dispatch count. Repeat timing and parity after
 changing the prompt, layer selection, loaded owners, sparse cache,
 graph, Metal driver, compiler or hardware.
 
+## Isolated FFN up and GDP input experiments
+
+[bench_projections.py](../scripts/dory2_reference/bench_projections.py)
+can now run each projection in a separate process. In this mode only the
+requested pipeline is compiled. Before ranking, the driver compares a
+SHA-256 digest of every warmup FP32 output in layer and binding order.
+Each process resets the outputs to NaNs before every window and compares
+all subsequent words to its own finite, nonconstant warmup. A missing
+write, truncated series, different digest or failing process invalidates
+the comparison.
+
+Stripe always uses this mode. The runner checks the frozen selection,
+visits all 21 selected matrices in their 30 logical positions, and binds
+a different captured input row for each visit. The capture directory
+contains `routes.txt` with one `physical_id visit_index` pair per line in
+logical order (zero-based) and `x.bin` with exactly 30 contiguous rows of
+3072 FP32 values. The candidate is a complete Metal source exporting
+`dory2_g32_stripe_up` with unchanged bindings and grid. GDP accepts a
+replacement `gdp_q4_decode.metal` or a complete kernels directory.
+The `q6` case uses Q6_K for V and Q4_K for the other five projections.
+
+Use the model and link flags from the [command trace](#repeating-the-command-trace).
+The Python driver obtains the idle samples and clocks. Direct invocation
+of the Crystal executable skips those checks.
+
+```sh
+scripts/run_safe.sh "$(command -v crystal)" 240 9000 build --release \
+  scripts/dory2_reference/profile_projections.cr --link-flags "$LINK" \
+  -o build/dory2_projections
+python3 -B scripts/dory2_reference/bench_projections.py \
+  build/dory2_projections stripe "$UP_SOURCE" --stripe-data build/g32 "$CAPTURES"
+for mode in q4 q6; do
+  python3 -B scripts/dory2_reference/bench_projections.py --isolated \
+    build/dory2_projections "$mode" "$GDP_SOURCE"
+done
+python3 -B -m unittest discover -s scripts/dory2_reference -p bench_projections_test.py
+```
+
+With 100 uncommitted Stripe buffers, a sample of the M2 Max process showed
+a semaphore wait inside Metal command buffer allocation. The runner
+pre-encodes 25 buffers of 480 visits instead, preserving 12,000 calls.
+Native modes retain 32 buffers of 384 calls. Each uses one buffer for
+warmup. Require three fresh GPU readings at or below 10% before each
+launch and window. Rank the fastest of three runs per process with
+active frequency at least 1370 MHz, at least 70% clock coverage and
+70% GPU busy time. There is no CPU load gate.
+
+### Matched kernel measurements
+
+Separate short probes used the same geometries and FP32 references.
+The following series used 4,080 calls for Stripe, 4,608 for all-Q4 GDP
+and 3,840 for mixed GDP. Each row shows the best qualifying time per
+projection at its own active frequency. Compare within a shape and call
+count only.
+
+| Projection | Change | µs | MHz | Eligible |
+| --- | --- | ---: | ---: | ---: |
+| Stripe | Control | 87.883 | 1386.66 | 2/3 |
+| Stripe | Shift descriptor and high ID bits each wave | 87.965 | 1391.21 | 3/3 |
+| Stripe | Consume both halfwords in sequence | 88.640 | 1390.49 | 3/3 |
+| Stripe | Shuffle packed scale pairs with fallback | — | — | 0/3 |
+| GDP Q4 | Control | 72.775 | 1383.42 | 1/3 |
+| GDP Q4 | Paired 16-byte Q4 loads | 72.766 | 1384.32 | 1/3 |
+| GDP mixed | Control | 91.297 | 1381.92 | 1/3 |
+| GDP mixed | Paired 16-byte Q4 suffix loads | 92.452 | 1388.56 | 2/3 |
+| GDP mixed | Packed alternating bytes of Q6 scales | 91.022 | 1398.00 | 3/3 |
+
+The paired reads changed direction on mixed GDP. With 5,760 calls they
+took 93.821 µs at 1397.59 MHz versus 94.652 µs at 1397.47 MHz for the
+control. At 3,840 calls they took 1.155 µs longer. The 0.275 µs lead
+from packing Q6 scales came at a 16.08 MHz higher frequency. Even if
+that lead held for all 17 mixed projections, it would save under 5 µs
+per step. The rolling decoder showed no isolated gain. The paired-wave
+decoder also reduced the compiled threadgroup limit from 832 to 768,
+with the same 64 dispatched threads. This does not measure occupancy.
+
+### Full graph and confirmation runs
+
+All five variants ran individually on the unsplit L=2 graph. Each
+process used one warmup and three timed 160-step greedy decodes of the
+same code prompt, without drafting. The table uses the fastest admitted
+window across processes per implementation and its own clock and GPU
+time. The 25 qualifying windows out of 33 passed all three gates.
+
+| Implementation | Eligible | Tokens/s | MHz | GPU ms/step |
+| --- | ---: | ---: | ---: | ---: |
+| Q4_K_M | 3/3 | 83.162 | 1398.00 | 11.8547 |
+| Stripe | 7/9 | 81.658 | 1398.00 | 12.1864 |
+| Stripe with rolling IDs | 5/6 | 81.764 | 1397.13 | 12.1644 |
+| Stripe with paired waves | 3/3 | 80.300 | 1398.00 | 12.3948 |
+| Stripe with packed scales | 1/3 | 79.333 | 1391.79 | 12.5408 |
+| Stripe with paired GDP Q4 reads | 3/6 | 81.258 | 1389.14 | 12.2278 |
+| Stripe with vector GDP Q6 scales | 3/3 | 81.043 | 1398.00 | 12.2633 |
+
+The three Stripe controls peaked at 78.912, 80.485 and 81.658 tokens/s.
+Their first-command lead varied from 9.41 to 40.07 ms. Rolling IDs beat
+the best control by 0.13% but lost on repetition at 1398 MHz, reaching
+81.343 tokens/s against 81.658. The best experimental window needed
+12.2304 ms per token. Reaching 90 tokens/s requires saving 1.1193 ms,
+including at least 1.0533 ms inside the GPU commands even if all other
+overhead vanished.
+
+The final isolated runner also measured the control and rolling decoder
+at 86.477 and 86.584 µs (1394.72 and 1394.59 MHz). Paired reads took
+71.312 µs at 1393.81 MHz against 70.968 µs at 1389.39 MHz for all-Q4.
+On mixed GDP they took 90.537 µs against 89.901 µs, both at 1398 MHz.
+All 18 repetitions in these three comparisons qualified. The probes
+used row 21 of the first audit capture for Stripe and one deterministic
+input for GDP. They do not reproduce the full graph's cache state.
+
+In a second mixed GDP comparison, vector Q6 scale loads took 90.782 µs
+at 1398 MHz versus 89.730 µs at 1393.94 MHz for scalar loads. This
+reversed their small lead from the shorter probe.
+The packed scale shuffle for Stripe qualified at the longer duration
+and took 95.471 µs at 1393.41 MHz versus 86.811 µs at 1394.71 MHz for
+the control. Keep the existing Stripe and grouped GDP kernels. None
+of these changes showed a repeatable end-to-end improvement.
+
+Each of the five separately built variants matched the original Stripe
+trajectory on both the code and story prompts, including the prediction
+from prefill. Each comparison covered 322 IDs and 42,205,184 FP32 logits
+bit for bit. A deliberately damaged decoder failed on the warmup before
+timing. This checks fidelity to Stripe on those inputs. The prior
+[BF16 comparison](#payload-and-numerical-checks) found 702/768 matching
+top choices for G32 and 697/768 for Q4_K_M, with 1.82% higher mean KL
+for G32 on the four additional prompts. No new BF16 evaluation was run.
+Recheck after any source, device, prompt, weight or selection change.
+
 ## Checks
 
 ```sh
