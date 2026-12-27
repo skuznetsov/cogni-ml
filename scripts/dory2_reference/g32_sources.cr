@@ -21,6 +21,7 @@ module Dory2Reference::G32::Sources
   STRIPE        = "#define DORY2_G32_STRIPE 1\n" + MANTISSA
   READ_AHEAD    = {{ flag?(:dory2_g32_read_ahead) }}
   SIX           = (READ_AHEAD ? "#define DORY2_G32_READ_AHEAD 1\n" : "") + "#define DORY2_G32_SIX 1\n" + STRIPE
+  TRANSITION    = "#define DORY2_G32_TRANSITION 1\n" + SIX
   PALETTE       = "#define DORY2_G32_PALETTE 1\n" + STRIPE
   private DENSE_PREFIX  = "#define DORY2_G32_MANTISSA 1\n#define DORY2_G32_STREAM 1\n" + LINEAR_PREFIX
   private DENSE_SUFFIX  = "\n" + COMPACT_BODY + "\n#define DORY2_G32_PAIRED 1\n" + FIVE_BODY

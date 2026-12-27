@@ -37,12 +37,17 @@ module ML::Dory2::Metal
     GDP_DECODE_THREADS = {{ flag?(:dory2_gdp_quad) ? 128 : 64 }}
     private GDP_PREFIX         = GDP_DECODE_THREADS == 128 ? "#define DORY2_GDP_QUAD 1\n" : ""
 
-    private SOURCE    = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/decoder.metal") }} + "\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_gqa.metal") }}
-    private BF16      = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/projection.metal") }}
-    private Q4_MV     = {{ read_file("#{__DIR__}/../../../metal/kernels/shared/gemm_q4k.metal") }}
-    private Q6_MV     = {{ read_file("#{__DIR__}/../../../metal/kernels/shared/gemm_q56k.metal") }}
-    private LUT8_MV   = Q4_MV + "\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/lut8_up.metal") }}
-    private GDP_MV    = Q4_MV + "\n" + Q6_MV + "\n" + GDP_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
+    private SOURCE  = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/decoder.metal") }} + "\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_gqa.metal") }}
+    private BF16    = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/projection.metal") }}
+    private Q4_MV   = {{ read_file("#{__DIR__}/../../../metal/kernels/shared/gemm_q4k.metal") }}
+    private Q6_MV   = {{ read_file("#{__DIR__}/../../../metal/kernels/shared/gemm_q56k.metal") }}
+    private LUT8_MV = Q4_MV + "\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/lut8_up.metal") }}
+    {% if flag?(:dory2_gdp_compact) %}
+      private GDP_FORMAT = "#define DORY2_GDP_COMPACT 1\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_compact.metal") }} + "\n"
+    {% else %}
+      private GDP_FORMAT = ""
+    {% end %}
+    private GDP_MV    = Q4_MV + "\n" + Q6_MV + "\n" + GDP_PREFIX + GDP_FORMAT + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
     private QUANT_MM  = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/quant_prefill.metal") }}
     private FLASH     = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_prefill.metal") }}
     private FLASH_GQA = "#define DORY2_GQA_PREFILL 1\n" + FLASH
@@ -551,7 +556,7 @@ module ML::Dory2::Metal
       else
         set_simd_pipeline("dory2_gdp_mm_#{c}x#{t}", MATRIX, t * 4)
       end
-      {"attn_v", "attn_k", "attn_q", "attn_gate", "ssm_alpha", "ssm_beta"}.each_with_index do |key, i|
+      Weights::GDP_INPUTS.each_with_index do |key, i|
         name = prefix + key + ".weight"
         w = @weights[name]
         tensor = @weights.inspector.tensor(name)
@@ -561,6 +566,9 @@ module ML::Dory2::Metal
                w.offset % 16 == 0 && w.size == tensor.data_bytes
           raise ArgumentError.new("Invalid Dory2 GDP projection weights")
         end
+        {% if flag?(:dory2_gdp_compact) %}
+          w = @weights.gdp_decode_weight(name) if n == 1 || small_decode
+        {% end %}
         (i == 0 && tiles ? tiles : w).bind(@encoder, i)
       end
       if group_tiles

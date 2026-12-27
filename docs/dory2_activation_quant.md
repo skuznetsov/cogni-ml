@@ -4016,6 +4016,188 @@ to 0.03373013 overall (−2.54%) but rose by 1.82% on the four extra
 prompts. This preserves the measured aggregate advantage on this set.
 It does not establish an advantage on every input.
 
+## Compact G32 and GDP input weights on M2 Max
+
+This experiment separates a lossless layout change from a decision about
+which FFN matrices to replace. All modes are opt-in. The default selector
+and native GDP decoder remain unchanged.
+
+* G32 `transition` keeps Six's order within each of the linear and Gaussian
+  streams. A 1,784-byte row holds 48 scale bytes, 16 twelve-byte records,
+  eight control bytes and 1,536 code bytes. Each 16-bit entry stores a
+  12-bit descriptor and the low nibble of the original group ID. Five
+  cumulative linear counts at IDs 16, 32, 48, 64 and 80 recover the upper
+  bits by rank. Subtracting each count from its boundary gives the Gaussian
+  cut. A sixth byte stores the total linear count. Four comparisons use
+  packed byte arithmetic with a high sentinel bit to prevent borrowing.
+  The original Stripe/Six row uses 1,840 bytes.
+* `-Ddory2_gdp_compact` binds 1,720-byte Q4_K rows instead of 1,728 bytes
+  in grouped GDP decode, including the small verifier path. At width 3,072
+  the codes and scale descriptors use 1,536 and 144 bytes. Two four-bit
+  exponent bases and twelve 26-bit pairs preserve each binary16 scale's
+  ten fraction bits and a three-bit exponent delta. Negative signs,
+  nonfinite scales, a minimum exponent above 15 or a span above seven
+  reject the compact build at load time. All 218,752 Q4_K rows in the
+  125 tensors passed, with maximum span six. The 13 Q6_K V tensors,
+  standalone projections and prefill keep their native views.
+* `lut8_g32_trial.py --min-ffn-gain 0.02` additionally requires at least
+  2% lower FFN output relative L2 on **every** select and audit case
+  for each visit. Replaying the archived scores selects physical layers
+  3, 6, 8, 13, 15, 20, 22 and 34, covering 12 of 33 FFN visits instead
+  of 30. The default threshold of zero reproduces the 21-matrix manifest.
+  This policy changes the model's outputs. The eight new prompts were
+  frozen after the selection and before their BF16 comparison.
+
+### Byte accounting
+
+Both profilers report `decode_payload` from the actual bound views.
+Each unique matrix counts once for storage and once per logical use in
+the step columns. FFN totals include native replacements. GDP totals
+include Q6_K. These are byte extents, without an assumption about cache
+hits, bus transactions or resident pages.
+
+| L=2 decode views | Unique bytes | Bytes per step |
+| --- | ---: | ---: |
+| FFN up, Q4_K_M | 488,374,272 | 700,710,912 |
+| FFN up, Six 21 | 517,275,648 | 741,998,592 |
+| FFN up, Transition 21 | 502,824,960 | 721,354,752 |
+| FFN up, Six 8 | 499,384,320 | 717,225,984 |
+| FFN up, Transition 8 | 493,879,296 | 708,968,448 |
+| GDP input, native | 679,919,616 | 988,913,664 |
+| GDP input, compact | 678,169,600 | 986,163,200 |
+
+With the original selection the two layouts together remove 16,200,704
+unique decode bytes and 23,394,304 bytes per step. The G32 allocation
+falls from 474,808,320 to 460,357,632 bytes. Reducing the selection to
+eight takes this allocation to 180,879,360 for Six or 175,374,336 for
+Transition. **The compact GDP build adds a 376,253,440-byte buffer**
+while retaining the mapped GGUF for prefill. Its smaller grouped input
+does not reduce total allocated memory or the file size.
+
+An offline scan of all 4,062,720 GDP blocks and 3,096,576 selected G32
+blocks found no contiguous five-bit or three-bit window with at most
+seven exceptions per 256 symbols. A separate per-matrix Huffman estimate
+using observed row lengths, 16-byte alignment, offsets and codebooks saved
+13,292,488 GDP bytes and 1,707,148 G32 code bytes. Only three sample rows
+per matrix were round-tripped with that codec. It has no Metal timing.
+
+### Fidelity and selection
+
+The CPU runs passed 54 Crystal examples and 20 Python tests. Each build
+with and without compact GDP passed ten live G32 examples and one
+grouped GDP example covering two V types, decode and prefill. An
+independent packer checked the contents of every selected G32 buffer
+and all 138 GDP inputs. Inverting the packed bytes also recovered all
+24,772,608 high group IDs and 2,625,024 binary16 scale pairs. Under
+both selections the joint build matched its own frozen Stripe reference
+on every FP32 logit for a code and a story trajectory (2 × 161 × 131,072 = 42,205,184 values per selection).
+The all-23 configuration also matched 32 prose predictions. Six and
+Transition with the same 21 matrices matched on the 768 original
+teacher rows, including full-row digests.
+
+| BF16 teacher set | Native Q4_K_M top-1 / mean KL | G32 21 | G32 8 |
+| --- | ---: | ---: | ---: |
+| Previous 12 prompts, 768 rows | 697 / 0.03460762 | 702 / 0.03373013 | 700 / 0.03419694 |
+| New 8 prompts, 512 rows | 471 / 0.03651953 | 476 / 0.03556473 | 471 / 0.03580650 |
+| Combined 20 prompts, 1,280 rows | 1,168 / 0.03537238 | 1,178 / 0.03446397 | 1,171 / 0.03484077 |
+
+The 21-matrix policy reduced mean KL by 2.57% overall and 2.61% on
+the new prompts. With eight matrices the reductions were 1.50% and
+1.95%, with a top-1 tie on the new prompts. Removing any one prompt
+from the combined set kept the KL change negative for both policies
+(21 matrices, −3.30% to −1.92%, eight matrices, −2.39% to −0.67%).
+Only 13/20 and 12/20 prompts respectively improved in KL. On the four
+earlier extra prompts the change was +1.82% and +1.95%. These measures
+are teacher agreement on this corpus and do not establish task accuracy
+or equivalence between the selections.
+
+### Isolated generation
+
+Use the [clock and idle checks](#repeating-the-command-trace) around each
+individual process. Build the same command and stage profilers with and
+without `-Ddory2_gdp_compact`, leaving read-ahead and quad GDP off. Use
+one of `base`, `six` or `transition` per process. For example, with a
+validated trial directory and the Metal bridge in `LINK`:
+
+~~~sh
+scripts/run_safe.sh "$(command -v crystal)" 240 9000 build --release \
+  scripts/dory2_reference/profile_g32_commands.cr -Ddory2_gdp_compact \
+  --link-flags "$LINK" -o build/dory-compact
+scripts/run_safe.sh build/dory-compact 590 16384 build/g32 newcode.ids \
+  160 3 6200 transition forward
+scripts/run_safe.sh "$(command -v crystal)" 240 9000 build --release \
+  scripts/dory2_reference/g32_compare.cr -Ddory2_gdp_compact \
+  --link-flags "$LINK" -o build/dory-compare
+scripts/run_safe.sh build/dory-compare 540 19600 --transition 64 build/g32 prompts/*.ids
+~~~
+
+The ranking uses one warmup, three timed repeats per process, L=2,
+context 512, the 50-token code prompt and 160 queued greedy steps.
+The first prediction and prefill are outside the interval. There is no
+draft model. Launch and each repeat required three fresh GPU samples
+at or below 10%, without a CPU gate. Keep only windows with unrounded
+active-weighted frequency at least 1,370 MHz, at least 70% coverage
+and at least 70% GPU busy. Validate token IDs and the final logit digest
+against each selection's own reference. Per-dispatch profiles are for
+attribution only.
+
+On the prior release, Q4_K_M reached 86.422 t/s and Six reached
+81.269 t/s. In a separate run using the same counter-enabled binary
+for both policies, Six with 21 versus eight matrices reached 81.629
+versus 84.081 t/s and, with the order reversed, 81.460 versus
+84.148 t/s. These six peaks all ran at 1,398 MHz. The reduced selection
+still required 11.8839 ms per step, 0.7728 ms above the 90 t/s budget. Its GPU
+command spans covered 11.8217 ms, leaving only 0.0622 ms outside
+those commands. Their duration alone exceeded the target by 0.7106 ms.
+This is a measurement of that graph and run, not a hardware ceiling.
+
+Before the final host guards and shader source consolidation, the two
+opposite pilot orders gave these eligible peaks at 1,398 MHz:
+
+| 21 matrices | First order, t/s | Reverse order, t/s |
+| --- | ---: | ---: |
+| Six, native GDP | 81.144 | 80.783 |
+| Six, compact GDP | 80.562 | 79.788 |
+| Transition, native GDP | 81.592 | 80.142 |
+| Transition, compact GDP | 78.165 | 78.464 |
+
+The small Transition-only gain reversed sign. Combining both compact
+layouts lost to Six in both orders. With eight matrices the pilot reached
+83.399 t/s at 1,394.16 MHz for Transition and 81.878 at 1,398 MHz for
+both layouts. Its matching Six control had no eligible repeat.
+
+Final release builds, including repeats after frequency exclusions, gave
+the following best eligible wall rates. Counts pool only identical builds,
+selections and modes. A missing clock or an insufficient clock stays out.
+
+| G32 matrices | FFN up | GDP | Eligible | Best t/s | GPU MHz |
+| ---: | --- | --- | ---: | ---: | ---: |
+| 21 | Six | native | 1/6 | 79.884 | 1,387.84 |
+| 21 | Six | compact | 2/6 | 78.525 | 1,386.85 |
+| 21 | Transition | native | 4/6 | 78.765 | 1,386.76 |
+| 21 | Transition | compact | 2/6 | 76.471 | 1,393.51 |
+| 8 | Six | native | 2/6 | 84.056 | 1,392.26 |
+| 8 | Six | compact | 1/3 | 81.198 | 1,388.77 |
+| 8 | Transition | native | 2/3 | 82.554 | 1,385.43 |
+| 8 | Transition | compact | 2/3 | 81.217 | 1,375.74 |
+| 0 | Q4_K_M | native | 2/3 | 85.914 | 1,376.31 |
+
+Separate timestamp profiles of Six/native and Transition/compact
+qualified at 1,397.89 and 1,395.29 MHz. The 30 selected FFN visits rose
+from 90.581 to 96.670 µs each (+0.1827 ms/step), with positive deltas
+in both loops. GDP inputs rose from 3.0521 to 3.2776 ms/step. The 17
+all-Q4_K groups added 0.1491 ms and the 17 mixed groups added 0.0764
+ms. The Q6_K V projection in each mixed group stayed native. The
+profiling commands impose extra overhead and the compact profile had
+only one eligible repeat. These stage deltas describe that pair and
+cannot be subtracted directly from the uninstrumented wall time.
+
+Neither compact layout earns a default switch. The eight-matrix policy
+is a separate speed/quality trade-off. Keep 21 for the stronger aggregate
+BF16 agreement. Repeat the four arms on the same prompts and recheck the
+full logit trajectories, selected IDs and bound sizes after changing the
+weights, policy, compiler, GPU, routing or packing.
+
 ## Checks
 
 ```sh

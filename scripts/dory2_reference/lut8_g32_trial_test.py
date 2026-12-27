@@ -58,6 +58,29 @@ class GroupTrialTest(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual((cases[0]["base"], cases[0]["mixed"]), (.875, .5))
 
+    def test_minimum_gain_applies_to_every_selection_and_audit_visit(self):
+        x = np.array([[[1., 0.], [0., 1.]]], dtype="f4")
+        groups = {s: {s: x.copy()} for s in ("select", "audit", "test")}
+        up = np.ones((1, 2), dtype="f4")
+        down = np.ones((1, 1), dtype="f4")
+        weights = (up, up*0, down, down)
+        visits = [(0, 3), (1, 27)]
+        candidate = np.array([[1., .5]], dtype="f4")
+
+        def accepted(gain):
+            return score(groups, visits, weights, candidate, min_ffn_gain=gain)[0]
+
+        # The second visit reduces relative L2 from 1 to .75.
+        self.assertTrue(accepted(.25))
+        self.assertFalse(accepted(.251))
+        groups["select"]["select"][0, 1] = [1., 0.]
+        self.assertFalse(accepted(.251))
+        groups["audit"]["audit"][0, 1] = [1., 0.]
+        self.assertTrue(accepted(.251))  # The test split cannot veto.
+        for invalid in (-.1, 1., float("nan")):
+            with self.assertRaises(ValueError):
+                accepted(invalid)
+
 
 if __name__ == "__main__":
     unittest.main()

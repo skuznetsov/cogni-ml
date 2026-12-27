@@ -2,7 +2,7 @@
 // group computes two output rows. Keep the reduction and FP32 expression
 // in sync with simd_mv_q4k_f32_impl in gemm_q4k.metal. The host checks
 // 16-byte weight alignment and dispatches complete groups of four rows.
-template<bool Relu2, uint Width>
+template<bool Relu2, uint Width, bool Grouped = false>
 static inline void dory2_q4_fixed(
     device const uchar* weights, device const float* x, device float* out,
     uint group, ushort lane, ushort simd) {
@@ -24,8 +24,21 @@ static inline void dory2_q4_fixed(
             yh[i+8] = y4[i+160]; sumy[3] += yh[i+8];
         }
         for (short row = 0; row < 2; ++row) {
-            device const uchar* p = weights + (first_row + uint(row)) * row_bytes + (wave * 4u + ix) * 144u;
-            const uint4 header = *reinterpret_cast<device const uint4*>(p);
+            const uint block = wave * 4u + ix;
+            device const uchar* codes;
+            uint4 header;
+#ifdef DORY2_GDP_COMPACT
+            if (Grouped) {
+                device const uchar* p = weights + (first_row + uint(row)) * DORY2_GDP_COMPACT_Q4_ROW_BYTES;
+                header = dory2_gdp_compact_q4_header(p, block);
+                codes = dory2_gdp_compact_q4_codes(p, block);
+            } else
+#endif
+            {
+                device const uchar* p = weights + (first_row + uint(row)) * row_bytes + block * 144u;
+                header = *reinterpret_cast<device const uint4*>(p);
+                codes = p + 16u;
+            }
             const half2 dh = as_type<half2>(header.x);
             const uint shift = 16u * iq;
             const ushort a = ushort(header.y >> shift);
@@ -38,8 +51,8 @@ static inline void dory2_q4_fixed(
             sc16[1] = b & kmask1;
             sc16[2] = (c & kmask2) | ((a & kmask3) >> 2);
             sc16[3] = ((c >> 4) & kmask2) | ((b & kmask3) >> 2);
-            const uint2 q1 = *reinterpret_cast<device const uint2*>(p + 16u + (uint(lane) % 8u) * 8u);
-            const uint2 q2 = *reinterpret_cast<device const uint2*>(p + 80u + (uint(lane) % 8u) * 8u);
+            const uint2 q1 = *reinterpret_cast<device const uint2*>(codes + (uint(lane) % 8u) * 8u);
+            const uint2 q2 = *reinterpret_cast<device const uint2*>(codes + 64u + (uint(lane) % 8u) * 8u);
             const float4 acc1 = q4k_dot_packed(q1, yl);
             const float4 acc2 = q4k_dot_packed(q2, yh);
             sumf[row] += dh[0] * ((acc1[0] + (1.f/256.f) * acc1[1]) * sc8[0] +
@@ -202,7 +215,7 @@ kernel void dory2_gdp_decode(
         weights = wb; output = beta + token * 288u; start = 14432u;
     }
     const uint local_group = (row - start) / 4u;
-    dory2_q4_fixed<false, 3072u>(weights, input, output, local_group, lane, simd);
+    dory2_q4_fixed<false, 3072u, true>(weights, input, output, local_group, lane, simd);
 }
 
 using Dory2GDPDecode = void(device const uchar*, device const uchar*, device const uchar*,

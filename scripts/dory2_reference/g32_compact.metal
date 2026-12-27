@@ -5,7 +5,37 @@
 #ifdef DORY2_G32_STRIPE
 // One record per pair of lanes, with six waves in register order.
 typedef uint4 Dory2G32IDs;
-#ifdef DORY2_G32_PALETTE
+#ifdef DORY2_G32_TRANSITION
+#define DORY2_G32_CODES 248u
+// Transition metadata stores cumulative linear IDs at native 16-group
+// boundaries. Five cuts recover each stream group's three high ID bits.
+static inline Dory2G32IDs dory2_g32_stripe_record(
+    device const uchar* row, uint slot) {
+    const uint3 words = uint3(
+        reinterpret_cast<device const packed_uint3*>(row + 48u)[slot]);
+    const uint cuts = *reinterpret_cast<device const uint*>(row + 240u);
+    return uint4(words, cuts);
+}
+
+static inline uint2 dory2_g32_transition_entry(
+    device const uchar* row, Dory2G32IDs ids, uint group) {
+    const uint wave = group >> 4u;
+    const uint pair = wave < 2u ? ids.x : (wave < 4u ? ids.y : ids.z);
+    const uint word = (pair >> (16u * (wave & 1u))) & 65535u;
+    const uint linear_count = uint(row[245u]);
+    const bool linear = group < linear_count;
+    const uint rank = linear ? group : group - linear_count;
+    // In each byte the linear rank and cut are at most 96. A high
+    // sentinel bit prevents inter-byte borrow and survives iff rank >= cut.
+    const uint thresholds = linear ? ids.w : (0x40302010u - ids.w);
+    const uint replicated_rank = rank * 0x01010101u;
+    const uint passed = popcount(((0x80808080u | replicated_rank) - thresholds) & 0x80808080u);
+    const uint fifth_cut = uint(row[244u]);
+    const uint fifth_threshold = linear ? fifth_cut : (80u - fifth_cut);
+    const uint high_id = passed + uint(rank >= fifth_threshold);
+    return uint2(word & 4095u, (high_id << 4u) | (word >> 12u));
+}
+#elif defined(DORY2_G32_PALETTE)
 #define DORY2_G32_CODES 256u
 static inline Dory2G32IDs dory2_g32_palette_record(
     device const uchar* weights, device const uchar* row, uint slot) {
@@ -70,11 +100,15 @@ static inline uint dory2_g32_id(device const uchar* row, Dory2G32IDs ids,
 // keep their own descriptor and ID addressing.
 static inline uint2 dory2_g32_entry(device const uchar* row, Dory2G32IDs ids, uint group) {
 #ifdef DORY2_G32_STRIPE
+#ifdef DORY2_G32_TRANSITION
+    return dory2_g32_transition_entry(row, ids, group);
+#else
     const uint wave = group >> 4u;
     const uint pair = wave < 2u ? ids.x : (wave < 4u ? ids.y : ids.z);
     const uint word = (pair >> (16u * (wave & 1u))) & 65535u;
     const uint id = (word >> 12u) | (((ids.w >> (3u * wave)) & 7u) << 4u);
     return uint2(word & 4095u, id);
+#endif
 #elif defined(DORY2_G32_DENSE)
 #ifdef DORY2_G32_ROUTES
     const uint entry = dory2_g32_route_entry(ids, group);

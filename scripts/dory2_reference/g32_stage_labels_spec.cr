@@ -91,14 +91,19 @@ describe Labels do
     layout = stage_label_layout
     passes = stage_label_passes
     selected = Set{2}
-    expect_raises(ArgumentError) { Labels.validate!(passes, layout, false, selected, six: true) }
+    expect_raises(ArgumentError) { Labels.validate!(passes, layout, false, selected, decoder: "six") }
     passes[8] = passes[8].merge(pipeline: "dory2_g32_stripe_up")
     Labels.validate!(passes, layout, false, selected)
-    expect_raises(ArgumentError) { Labels.validate!(passes, layout, false, selected, six: true) }
+    expect_raises(ArgumentError) { Labels.validate!(passes, layout, false, selected, decoder: "six") }
     passes[8] = passes[8].merge(pipeline: "dory2_g32_six_up")
-    Labels.validate!(passes, layout, false, selected, six: true)
+    Labels.validate!(passes, layout, false, selected, decoder: "six")
     expect_raises(ArgumentError) { Labels.validate!(passes, layout, false, selected) }
-    expect_raises(ArgumentError) { Labels.validate!(passes, layout, false, Set{1}, six: true) }
+    expect_raises(ArgumentError) { Labels.validate!(passes, layout, false, Set{1}, decoder: "six") }
+    expect_raises(ArgumentError) { Labels.validate!(passes, layout, false, selected, decoder: "transition") }
+    passes[8] = passes[8].merge(pipeline: "dory2_g32_transition_up")
+    Labels.validate!(passes, layout, false, selected, decoder: "transition")
+    expect_raises(ArgumentError) { Labels.validate!(passes, layout, false, selected, decoder: "six") }
+    expect_raises(ArgumentError) { Labels.validate!(passes, layout, false, selected, decoder: "other") }
   end
 
   it "rejects mislabeled, zero-time, wrong-layout and merged fine samples" do

@@ -11,7 +11,7 @@ dir, path, step_arg, rep_arg, rest_arg, arms, order = ARGV
 steps, reps, rest = step_arg.to_i, rep_arg.to_i, rest_arg.to_i
 prompt = File.read(path).strip.split(/[\s,]+/).map(&.to_i)
 modes = arms.split(',')
-abort "Invalid modes or order" unless modes.uniq == modes && modes.all?(&.in?("stripe", "six", "palette", "dense", "mantissa", "base", "plain")) &&
+abort "Invalid modes or order" unless modes.uniq == modes && modes.all?(&.in?("stripe", "six", "transition", "palette", "dense", "mantissa", "base", "plain")) &&
                                       order.in?("forward", "reverse")
 abort "Invalid decode inputs" unless steps.in?(1..511) && reps > 0 && rest >= 0 &&
                                      !prompt.empty? && prompt.size + steps <= 512 && prompt.all?(&.in?(0...131072))
@@ -68,8 +68,9 @@ begin
         references[key] = {ids, bytes.dup}
       end
       profile = capture.try { |active| Timing.report(active.timelines, host_start, host_end, steps, gpu) }
-      puts({rep: rep, g32_read_ahead: mode == "six" && Dory2Reference::G32::Sources::READ_AHEAD,
+      puts({rep: rep, g32_read_ahead: mode.in?("six", "transition") && Dory2Reference::G32::Sources::READ_AHEAD,
             gdp_decode_threads: DoryMetal::Ops::GDP_DECODE_THREADS,
+            decode_payload: owners[mode].decode_payload(session.layout),
             arm: arm, steps: steps, start_ns: start, end_ns: stop, uptime_start_ns: host_start,
             uptime_end_ns: host_end, gpu_seconds: gpu, ids: ids, logits_sha256: Digest::SHA256.hexdigest(bytes),
             profile: profile}.to_json)

@@ -1,6 +1,7 @@
 require "../view"
 require "../lut8_bundle"
 require "../inspector"
+require "./gdp_compact"
 
 module ML::Dory2::Metal
   private lib WeightPlatform
@@ -16,6 +17,8 @@ module ML::Dory2::Metal
     @sessions = 0
     @windows = [] of ML::MetalBuffer
     @views = {} of String => View
+    @compact_gdp = {} of String => View
+    GDP_INPUTS = {"attn_v", "attn_k", "attn_q", "attn_gate", "ssm_alpha", "ssm_beta"}
     @lut8 = {} of String => View
     @sparse_down = {} of String => View
 
@@ -76,6 +79,9 @@ module ML::Dory2::Metal
           end
         end
         load_lut8(lut8_path) if lut8_path
+        {% if flag?(:dory2_gdp_compact) %}
+          prepare_compact_gdp if @inspector.quantized?
+        {% end %}
       rescue ex
         close
         raise ex
@@ -84,6 +90,41 @@ module ML::Dory2::Metal
 
     def [](name : String) : View
       @views[name]
+    end
+
+    # The grouped decode shader and binding must agree on the row stride.
+    # Keep the original views for prefill, standalone projections and Q6_K V.
+    def gdp_decode_weight(name : String) : View
+      {% if flag?(:dory2_gdp_compact) %}
+        return @compact_gdp[name] if @inspector.tensor(name).type.q4_k?
+      {% end %}
+      @views[name]
+    end
+
+    private def prepare_compact_gdp : Nil
+      layers = @inspector.config.layout(2, CacheMode::PerLoop).layers.select(&.kind.gdp?)
+      tensors = layers.map(&.physical).uniq.flat_map do |id|
+        GDP_INPUTS.map { |key| @inspector.tensor("blk.#{id}.#{key}.weight") }.to_a
+      end.select(&.type.q4_k?)
+      return if tensors.empty?
+      size = tensors.sum { |t| t.dims[1] * GDPCompact::Q4_ROW_BYTES }
+      device = ML::Metal::Device.instance
+      if size > Math.min(WeightPlatform.gs_max_buffer_length,
+           device.recommended_working_set_size - device.current_allocated_size)
+        raise IO::Error.new("Insufficient Metal working set for compact GDP")
+      end
+      buffer = ML::MetalBuffer.new(size)
+      @windows << buffer
+      offset = 0_i64
+      tensors.each do |t|
+        rows = t.dims[1].to_i
+        bytes = rows.to_i64 * GDPCompact::Q4_ROW_BYTES
+        source = Bytes.new(@base + @inspector.gguf.data_offset + t.offset.to_i64, t.data_bytes.to_i)
+        dest = Bytes.new(buffer.contents.as(UInt8*) + offset, bytes.to_i)
+        GDPCompact.pack_q4_k_matrix!(source, rows, dest)
+        @compact_gdp[t.name] = View.new(buffer, offset, bytes)
+        offset += bytes
+      end
     end
 
     # The kernel transposes one 32-by-32 tile of partial sums per group.
@@ -227,6 +268,7 @@ module ML::Dory2::Metal
     def close : Nil
       raise IO::Error.new("Close Dory2 sessions before weights") unless @sessions == 0
       @lut8.clear
+      @compact_gdp.clear
       @sparse_down.clear
       @views.clear
       @windows.each(&.release)

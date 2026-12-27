@@ -1134,6 +1134,18 @@ require "spec"
         begin
           {"blk.0.", "blk.7."}.each_with_index do |prefix, index|
             weights.inspector.tensor(prefix + "attn_v.weight").type.q6_k?.should eq(index == 0)
+            ML::Dory2::Metal::Weights::GDP_INPUTS.each do |key|
+              name = prefix + key + ".weight"
+              tensor = weights.inspector.tensor(name)
+              weights[name].size.should eq(tensor.data_bytes)
+              decode = weights.gdp_decode_weight(name)
+              if {{ flag?(:dory2_gdp_compact) }} && tensor.type.q4_k?
+                decode.size.should eq(tensor.dims[1] * 1720)
+                decode.buffer.should_not eq(weights[name].buffer)
+              else
+                decode.should eq(weights[name])
+              end
+            end
             panel_probe = 2 * 64 + 3
             counts = [1, 7, 13, 33, 63, 64, 65, 128, panel_probe, 256]
             counts.concat(index == 0 ? [768, 769] : [960, 1024, 1025, 1088])
