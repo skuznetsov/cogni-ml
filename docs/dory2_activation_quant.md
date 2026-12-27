@@ -2647,6 +2647,127 @@ scripts/run_safe.sh build/g32_compare 540 19600 --dense 64 build/g32 \
 scripts/run_safe.sh build/g32_generate 180 9300 build/g32 dense newcode.ids 161
 ```
 
+## Register routing for G32 Dense
+
+The optional `routes` decoder uses the unchanged 1,728-byte Dense row
+and the same FP32 arithmetic. The [Metal kernel](../scripts/dory2_reference/g32_routes.metal)
+replaces the shared ID table and its explicit SIMD barrier with three
+register entries per lane. Three ballots identify the Gaussian groups.
+Lanes 0–11 count linear groups in each block and lanes 12–23 count
+Gaussian groups. One exclusive scan gives their physical starting
+positions. Each quartet packs four end positions into one word.
+
+For each physical group, the kernel counts the ends at or before that
+group. A guard bit per byte prevents borrows across the packed counts.
+The resulting block index and local rank select a native ID from the
+sorted set bits of two four-bit masks. The lane fetches the descriptor
+and retains the pair for the six decoding waves. In an aligned wave,
+all lanes request the same 32-entry plane, so a single scalar shuffle
+suffices. The general two-stream loop can cross a plane boundary. It
+shuffles all three entries before selecting a plane.
+
+On M2 Max, Metal reports zero static threadgroup bytes for Routes and
+768 for Dense. The maximum threadgroup size reported by the pipeline
+drops from 1,024 to 896 threads. Both dispatch 64 threads. These limits
+do not measure occupancy. The register algorithm adds integer operations
+and shuffles to reconstruct the permutation.
+
+### Checks on the frozen weights
+
+A CPU reconstruction matched Wide on all 24,772,608 ID/descriptor pairs
+across 21 selected matrices. The [Metal tests](../scripts/dory2_reference/g32_split_metal_spec.cr)
+cover all 97 linear counts, all 256 block masks, untagged small scales
+and mixed-plane requests. Forcing a scalar shuffle for mixed planes
+failed the raw ID check. Clearing one bit of the index map broke
+294,792 of 2,359,296 lane partials on an all-linear fixture.
+
+Routes matched Paired on 18,874,368 FP32 lane partials and 589,824
+activated outputs across eight fixtures. All 368,640 FFN up outputs
+in the 30-call rotation matched Mantissa. Code and story replays
+matched all 322 archived greedy predictions and every logit across
+Routes, Dense and Mantissa. Enabling all 23 matrices with `routes_all`
+and `dense_all` also gave identical IDs for 32 prose predictions.
+
+On eight 64-position continuations, Routes and Dense matched all FP32
+logit digests and retained 464/512 BF16 top choices (mean KL 0.0372950814).
+Native Q4_K_M retained 461/512 (0.0388488612). Native won on top-1
+agreement for test4, test3 and story. The aggregate result is specific
+to these prompts and the frozen selection.
+
+### Two-pass generation without drafting
+
+Each launch and timed attempt required three fresh GPU utilization
+samples at or below 10%. No CPU gate was used. Only the fastest of
+three repeats per mode and series with unrounded active GPU frequency
+at least 1370 MHz, telemetry coverage at least 70% and GPU busy time
+at least 70% is reported. The timer excludes prefill and the first
+prediction. The first 56-step series had no qualifying attempt.
+Reversing the order gave seven qualifying windows. All four modes
+produced the same 57 predictions.
+
+| Mode | Best of 3, tokens/s | Active MHz | Eligible |
+| --- | ---: | ---: | ---: |
+| Native Q4_K_M | 83.674 | 1392.29 | 2 |
+| Mantissa | 79.231 | 1385.74 | 2 |
+| Dense | 77.158 | 1388.89 | 1 |
+| Routes | 70.597 | 1383.16 | 2 |
+
+All four best attempts were repeat 3 with 100% GPU busy time. Routes
+trailed Dense by 8.50% on this series. Removing the barrier does not
+justify replacing Dense on this workload.
+
+The 160-step run had no qualifying attempts in the first order and
+10 of 12 in reverse order. The three G32 modes shared all 161 IDs and
+the final FP32 logits. Native shared the first 60 IDs, so only the G32
+comparison holds the entire sequence fixed.
+
+| Mode | Best of 3, tokens/s | Active MHz | Eligible |
+| --- | ---: | ---: | ---: |
+| Native Q4_K_M | 74.917 | 1381.40 | 2 |
+| Mantissa | 70.079 | 1380.50 | 3 |
+| Dense | 69.990 | 1373.10 | 2 |
+| Routes | 63.998 | 1378.05 | 3 |
+
+Routes trailed Dense by 8.56% here. Both series leave the 90 tokens/s
+goal open.
+
+### Cost of recovering the permutation
+
+Two screens timed the 30 FFN up calls in graph order with
+captured inputs. A register variant with a byte lookup and explicit
+plane selection took 132.812 µs per projection at 1393.77 MHz, against
+134.541 µs at 1394.00 MHz for Routes and 87.282 µs at 1376.47 MHz
+for Mantissa. Replacing the nibble table and skipping the mask on
+unused lanes recovered little of the gap.
+
+The Fold prototype keeps the shared table and its barrier. Multiplying
+the three packed counts by `0x01010100u` yields four bytes containing
+zero, the first count, the first two counts combined and the total.
+Adding the packed local prefixes gives all three Gaussian ranks.
+No byte can exceed 96. An exhaustive check covered 35,937 count triples.
+The screen including Fold yielded two qualifying windows out of 21.
+Fold took 93.155 µs at 1374.45 MHz and Routes took 134.963 µs at
+1383.30 MHz. Dense missed the clock floor in both screens.
+
+On the 56-step graph Fold matched Dense and Mantissa on all 57 IDs and
+the final FP32 logits. Only one native run qualified out of 12 attempts
+across all four modes. There is no eligible Fold versus Dense throughput
+comparison from this series. A final projection repeat with Mantissa,
+Dense, Fold and Routes yielded zero qualifying windows out of 12.
+Fold was tested in an isolated harness.
+
+Keep Routes as a diagnostic control. Native Q4_K_M remains the default.
+Recheck the timings after changes to the compiler, GPU, graph or weights.
+Rebuild the reference binaries and use the same trial directory as above.
+
+```sh
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 180 8500 spec \
+  scripts/dory2_reference/g32_split_metal_spec.cr --link-flags "$LINK"
+scripts/run_safe.sh build/g32_compare 540 19600 --routes 64 build/g32 \
+  test{4,5,6,3}.ids math.ids newcode.ids story.ids prose.ids
+scripts/run_safe.sh build/g32_generate 180 9300 build/g32 routes newcode.ids 161
+```
+
 ## Checks
 
 ```sh

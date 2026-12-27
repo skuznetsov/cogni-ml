@@ -44,6 +44,11 @@ static inline float dory2_g32_five_lane(
     // a wave boundary. Full linear waves precede one mixed wave, unless
     // the row is entirely linear.
     const uint full = linear_count & ~15u;
+#ifdef DORY2_G32_ROUTES
+    // Each wave stays inside one aligned 16-group span, including
+    // the rotation of the final Gaussian waves.
+    ids.aligned_wave = true;
+#endif
 #else
 #ifdef DORY2_G32_DIRECT
     if (!ids.hot)
@@ -121,6 +126,8 @@ static inline float2 dory2_g32_paired_scales(uint header, uint linear_count) {
 
 #ifdef DORY2_G32_DIRECT
 kernel void dory2_g32_direct_up(
+#elif defined(DORY2_G32_ROUTES)
+kernel void dory2_g32_routes_up(
 #elif defined(DORY2_G32_DENSE)
 kernel void dory2_g32_dense_up(
 #elif defined(DORY2_G32_MANTISSA)
@@ -156,6 +163,10 @@ kernel void dory2_g32_five_up(
     device const uchar* row = weights + size_t(row_index) * 1872u;
     const uint linear_count = (uint(row[145]) >> 4u) | (uint(row[147]) & 240u);
     Dory2G32IDs ids = row + 48u;
+#elif defined(DORY2_G32_ROUTES)
+    device const uchar* row = weights + size_t(row_index) * 1728u;
+    const Dory2G32IDs ids = dory2_g32_dense_routes(row, uint(lane));
+    const uint linear_count = ids.linear_count;
 #elif defined(DORY2_G32_DENSE)
     threadgroup uint entries[2][96];
     device const uchar* row = weights + size_t(row_index) * 1728u;
@@ -175,7 +186,7 @@ kernel void dory2_g32_five_up(
     const float2 scales = float2(dory2_g32_half(ushort(header & 0x7fffu)),
                                  dory2_g32_half(ushort(header >> 16u)));
 #endif
-#if !defined(DORY2_G32_WIDE) && !defined(DORY2_G32_DIRECT)
+#if !defined(DORY2_G32_WIDE) && !defined(DORY2_G32_DIRECT) && !defined(DORY2_G32_ROUTES)
     simdgroup_barrier(mem_flags::mem_threadgroup);
 #endif
     const float partial = dory2_g32_five_lane(

@@ -5648,6 +5648,13 @@ Both retained 464/512 BF16 top choices against 461/512 for native Q4_K_M.
 None of the 36 generation windows qualified at the 1370 MHz threshold
 with valid telemetry. Dense remains opt-in.
 
+[Register routing for G32 Dense](dory2_activation_quant.md#register-routing-for-g32-dense)
+removes the shared ID table and one SIMD barrier per row while retaining
+the same packed weights and logits. On 56 matched greedy steps, Routes
+reached 70.597 tokens/s at 1383.16 MHz and Dense reached 77.158 at
+1388.89 MHz. The `routes` trial is available for diagnostics. Native
+Q4_K_M remains the default.
+
 ### Testing two more sparse FFN down layers on M2 Max
 
 A separate local candidate enabled the existing sparse Q4_K down path

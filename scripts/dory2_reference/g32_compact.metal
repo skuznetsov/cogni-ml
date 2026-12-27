@@ -47,11 +47,15 @@ static inline uint dory2_g32_id(device const uchar* row, Dory2G32IDs ids,
 }
 #endif
 
-// The shared Dense table holds both fields in one word. Other layouts
+// Both Dense decoders pack both fields in one word. Other layouts
 // keep their own descriptor and ID addressing.
 static inline uint2 dory2_g32_entry(device const uchar* row, Dory2G32IDs ids, uint group) {
 #ifdef DORY2_G32_DENSE
+#ifdef DORY2_G32_ROUTES
+    const uint entry = dory2_g32_route_entry(ids, group);
+#else
     const uint entry = ids[group];
+#endif
     return uint2(entry & 4095u, entry >> 12u);
 #else
     const uint desc = dory2_g32_compact_desc(row, group);
