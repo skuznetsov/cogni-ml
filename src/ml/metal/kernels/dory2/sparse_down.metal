@@ -1,13 +1,20 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Each original Q6_K block becomes 64 words plus the unchanged half d.
-// Bits 0..23 hold four adjacent six-bit codes, bits 24..31 their signed
-// scale. Store 24 blocks per original reduction lane, in traversal order.
-// Each active group of four codes reads 128 contiguous bytes across 32
-// rows. Keeping the half scales in a separate tail aligns every group.
-constant uint DOWN_CODE_BYTES = 48u * 32u * 256u;
+// The default layout stores 64 words per original Q6_K block: four
+// six-bit codes plus their signed scale. Compact mode stores the same
+// 64 groups in 96-byte planar payloads (32 low16 values, then 32 high8
+// values) and stores each physical scale once in a transposed plane.
+#ifdef DORY2_COMPACT_SPARSE6
+constant uint DOWN_Q6_CODE_BYTES = 48u * 64u * 96u;
+constant uint DOWN_SCALE_BYTES = 48u * 16u * 32u;
+constant uint DOWN_SCALE_OFFSET = DOWN_Q6_CODE_BYTES;
+constant uint DOWN_D_OFFSET = DOWN_Q6_CODE_BYTES + DOWN_SCALE_BYTES;
+constant uint DOWN_TILE_BYTES = 48u * 32u * 210u;
+#else
+constant uint DOWN_D_OFFSET = 48u * 32u * 256u;
 constant uint DOWN_TILE_BYTES = 48u * 32u * 258u;
+#endif
 
 kernel void dory2_pack_sparse_down(
     device const uchar *src [[buffer(0)]], device uchar *dst [[buffer(1)]],
@@ -16,13 +23,15 @@ kernel void dory2_pack_sparse_down(
     device const uchar *row = src + (group.x * 32u + lane) * 48u * 210u;
     device const uchar *b = row + group.y * 210u;
     device uchar *p = dst + group.x * DOWN_TILE_BYTES;
+#ifndef DORY2_COMPACT_SPARSE6
     device uint *words = reinterpret_cast<device uint*>(p);
+#endif
     for (uint slot = 0; slot < 16u; ++slot) {
         const uint sg = 2u * slot + (group.y & 1u);
         const uint ip = slot / 8u, off = (slot % 8u) * 4u;
         for (uint j = 0; j < 4u; ++j) {
             const uint scale = b[192u + ip * 8u + off / 16u + 2u * j];
-            uint word = scale << 24u;
+            uint word = 0u;
             #pragma clang loop unroll(full)
             for (uint l = 0; l < 4u; ++l) {
                 const uint lo = b[ip * 64u + off + l + (j % 2u) * 32u];
@@ -34,10 +43,24 @@ kernel void dory2_pack_sparse_down(
             // Toggle each six-bit sign bit so signed shifts decode q - 32.
             word ^= 0x00820820u;
 #endif
+#ifdef DORY2_COMPACT_SPARSE6
+            const uint code_group = (sg * 24u + group.y / 2u) * 4u + j;
+            const uint code_base = code_group * 96u;
+            *reinterpret_cast<device ushort*>(p + code_base + lane * 2u) = ushort(word);
+            p[code_base + 64u + lane] = uchar(word >> 16u);
+            // Each scale is shared by the four adjacent slots in one
+            // physical 16-code group, so write it only on the first slot.
+            if ((slot % 4u) == 0u) {
+                const uint scale_index = ip * 8u + off / 16u + 2u * j;
+                p[DOWN_SCALE_OFFSET + (group.y * 16u + scale_index) * 32u + lane] = uchar(scale);
+            }
+#else
+            word |= scale << 24u;
             words[((sg * 24u + group.y / 2u) * 4u + j) * 32u + lane] = word;
+#endif
         }
     }
-    reinterpret_cast<device ushort*>(p + DOWN_CODE_BYTES)[group.y * 32u + lane] =
+    reinterpret_cast<device ushort*>(p + DOWN_D_OFFSET)[group.y * 32u + lane] =
         *reinterpret_cast<device const ushort*>(b + 208u);
     // A nonfinite d must still multiply zero. Mark that block for the
     // whole tile, even if all four activation masks would skip it.
@@ -83,6 +106,9 @@ kernel void dory2_sparse_down_mask(
 static inline void dory2_sparse_down_rows(
     device const uchar *packed, device const float4 *x, device float *output,
     device const uint4 *masks, device const float *gate, threadgroup float *partial,
+#ifdef DORY2_SHARED_SPARSE_D
+    threadgroup ushort *shared_d,
+#endif
     uint tile, uint lane, uint sg)
 {
     const uint2 required = reinterpret_cast<device const uint2*>(packed + 96u * DOWN_TILE_BYTES)[tile];
@@ -91,23 +117,48 @@ static inline void dory2_sparse_down_rows(
     const uint ix = sg & 1u;
     const uint slot = sg / 2u;
     device const uchar *p = packed + tile * DOWN_TILE_BYTES;
+#ifndef DORY2_COMPACT_SPARSE6
     device const uint *words = reinterpret_cast<device const uint*>(p) + sg * 24u * 4u * 32u;
-    device const half *scales = reinterpret_cast<device const half*>(p + DOWN_CODE_BYTES);
+#endif
+#ifdef DORY2_SHARED_SPARSE_D
+    // Share one raw half per block and output row across the reduction
+    // lanes. All 32 SIMD groups reach this barrier, even for empty masks.
+    const uint tid = sg * 32u + lane;
+    device const ushort *d_bits = reinterpret_cast<device const ushort*>(
+        packed + tile * DOWN_TILE_BYTES + DOWN_D_OFFSET);
+    for (uint i = tid; i < 48u * 32u; i += 32u * 32u) shared_d[i] = d_bits[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#else
+    device const half *scales = reinterpret_cast<device const half*>(p + DOWN_D_OFFSET);
+#endif
     float sum = 0.0f;
     const uint4 active_masks = masks[sg] | required[ix];
     uint active = active_masks.x | active_masks.y | active_masks.z | active_masks.w;
     for (; active; active &= active - 1u) {
         const uint k = ctz(active), b = ix + 2u * k, bit = 1u << k;
         device const float4 *v = x + b * 64u + (slot / 8u) * 32u + slot % 8u;
+#ifdef DORY2_SHARED_SPARSE_D
+        const half d = as_type<half>(shared_d[b * 32u + lane]);
+#else
         const half d = scales[b * 32u + lane];
+#endif
         float4 sums = 0.0f;
         char4 sc = 0;
         #pragma clang loop unroll(full)
         for (uint j = 0; j < 4u; ++j) {
             if (active_masks[j] & bit) {
+#ifdef DORY2_COMPACT_SPARSE6
+                const uint code_group = (sg * 24u + k) * 4u + j;
+                const uint code_base = code_group * 96u;
+                const uint q = uint(*reinterpret_cast<device const ushort*>(p + code_base + lane * 2u)) |
+                               (uint(p[code_base + 64u + lane]) << 16u);
+                const uint scale_index = (slot / 8u) * 8u + ((slot % 8u) / 4u) + 2u * j;
+                sc[j] = char(p[DOWN_SCALE_OFFSET + (b * 16u + scale_index) * 32u + lane]);
+#else
                 const uint q = words[(k * 4u + j) * 32u + lane];
-                const float4 y = v[8u * j];
                 sc[j] = char(q >> 24u);
+#endif
+                const float4 y = v[8u * j];
 #ifdef DORY2_SIGNED_SPARSE6
                 const int4 codes = int4(
                     as_type<int>(q << 26u) >> 26,
@@ -144,7 +195,12 @@ kernel void dory2_sparse_down(
     uint sg [[simdgroup_index_in_threadgroup]])
 {
     threadgroup float partial[32 * 32];
+#ifdef DORY2_SHARED_SPARSE_D
+    threadgroup ushort shared_d[48u * 32u];
+    dory2_sparse_down_rows(packed, x, output, masks, nullptr, partial, shared_d, tile, lane, sg);
+#else
     dory2_sparse_down_rows(packed, x, output, masks, nullptr, partial, tile, lane, sg);
+#endif
 }
 
 kernel void dory2_sparse_down_residual(
@@ -155,5 +211,10 @@ kernel void dory2_sparse_down_residual(
     uint sg [[simdgroup_index_in_threadgroup]])
 {
     threadgroup float partial[32 * 32];
+#ifdef DORY2_SHARED_SPARSE_D
+    threadgroup ushort shared_d[48u * 32u];
+    dory2_sparse_down_rows(packed, x, hidden, masks, gate, partial, shared_d, tile, lane, sg);
+#else
     dory2_sparse_down_rows(packed, x, hidden, masks, gate, partial, tile, lane, sg);
+#endif
 }

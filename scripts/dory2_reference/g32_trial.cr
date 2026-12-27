@@ -340,6 +340,8 @@ module ML::Dory2::Metal
     def decode_payload(layout : ML::Dory2::Layout)
       up = {} of String => Int64
       gdp = {} of String => Int64
+      sparse_q6 = {} of String => Int64
+      q6_visits = 0
       up_bytes = gdp_bytes = g32_bytes = 0_i64
       layout.layers.each do |layer|
         prefix = "blk.#{layer.physical}."
@@ -350,6 +352,11 @@ module ML::Dory2::Metal
           up[name] = bytes
           up_bytes += bytes
           g32_bytes += bytes if packed
+          down = prefix + "ffn_down.weight"
+          if @inspector.tensor(down).type.q6_k? && (cache = sparse_down?(down))
+            sparse_q6[down] = cache.size
+            q6_visits += 1
+          end
         elsif layer.kind.gdp?
           GDP_INPUTS.each do |key|
             name = prefix + key + ".weight"
@@ -360,7 +367,8 @@ module ML::Dory2::Metal
         end
       end
       {ffn_up: up.values.sum, ffn_up_per_step: up_bytes, g32: @g32_views.values.sum(&.size),
-       g32_per_step: g32_bytes, gdp_input: gdp.values.sum, gdp_input_per_step: gdp_bytes}
+       g32_per_step: g32_bytes, gdp_input: gdp.values.sum, gdp_input_per_step: gdp_bytes,
+       sparse_q6: sparse_q6.values.sum, sparse_q6_matrices: sparse_q6.size, sparse_q6_visits: q6_visits}
     end
   end
 

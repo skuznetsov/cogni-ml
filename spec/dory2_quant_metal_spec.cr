@@ -12,6 +12,21 @@ require "spec"
     end
   end
 
+  # Reassemble the logical word independently of the shader's pointer arithmetic.
+  private def qsparse_word(tile : Pointer(UInt8), lane : Int32, block : Int32, slot : Int32, part : Int32) : UInt32
+    stream = 2 * slot + block % 2
+    group = (stream * 24 + block // 2) * 4 + part
+    {% if flag?(:dory2_compact_sparse6) %}
+      codes = tile + group * 96
+      scale = (slot // 8) * 8 + (slot % 8) // 4 + 2 * part
+      scales = tile + 48 * 32 * 192
+      codes.as(UInt16*)[lane].to_u32 | (codes[64 + lane].to_u32 << 16) |
+        (scales[(block * 16 + scale) * 32 + lane].to_u32 << 24)
+    {% else %}
+      tile.as(UInt32*)[group * 32 + lane]
+    {% end %}
+  end
+
   private def qcheck_tile(op : ML::Dory2::Metal::Ops, count : Int32, tall : String) : Nil
     return unless count.in?(1152, 1216)
     expected = tall.sub("64x128", "64x64")
@@ -415,7 +430,7 @@ require "spec"
       buffers = [] of ML::MetalBuffer
       begin
         bytes = 3072_i64 * 48 * 210
-        packed_bytes = 3072_i64 * 48 * 258
+        packed_bytes = 3072_i64 * 48 * {{ flag?(:dory2_compact_sparse6) ? 210 : 258 }}
         buffers << ML::MetalBuffer.new(bytes)
         buffers << ML::MetalBuffer.new(packed_bytes + 96 * 8 + 32)
         raw, packed = buffers
@@ -440,6 +455,8 @@ require "spec"
         odd = raw.contents.as(UInt8*) + (32 * 48 + 1) * 210
         odd[0] = 7_u8
         odd[192] = 0x82_u8
+        probe = raw.contents.as(UInt8*) + (53 * 48 + 33) * 210
+        208.times { |i| probe[i] = ((i * 73 + 91) & 255).to_u8 }
         # Last row, last block, last four codes. The high nibble of each
         # low byte and the high pair of each high byte encode 1, 18, 35, 52.
         last = raw.contents.as(UInt8*) + bytes - 210
@@ -460,7 +477,7 @@ require "spec"
         tile = packed.contents.as(UInt8*) + packed_bytes // 96
         signed = {{ flag?(:dory2_signed_sparse6) }}
         64.times do |row|
-          word = (packed.contents.as(UInt8*) + (row // 32) * (packed_bytes // 96)).as(UInt32*)[row % 32]
+          word = qsparse_word(packed.contents.as(UInt8*) + (row // 32) * (packed_bytes // 96), row % 32, 0, 0, 0)
           (word >> 24).should eq(255 - row)
           4.times do |i|
             field = ((word >> (6 * i)) & 63).to_i
@@ -469,10 +486,21 @@ require "spec"
           end
         end
         sign_bits = signed ? 0x00820820_u32 : 0_u32
-        tile.as(UInt32*)[24 * 4 * 32].should eq(0x82000007_u32 ^ sign_bits)
+        qsparse_word(tile, 0, 1, 0, 0).should eq(0x82000007_u32 ^ sign_bits)
+        256.times do |i|
+          half = i // 128
+          section = (i // 32) % 4
+          col = i % 32
+          lo = probe[64 * half + 32 * (section % 2) + col]
+          hi = probe[128 + 32 * half + col]
+          code = ((lo >> (4 * (section // 2))) & 15) | (((hi >> (2 * section)) & 3) << 4)
+          word = qsparse_word(tile, 21, 33, 8 * half + col // 4, section) ^ sign_bits
+          ((word >> (6 * (col % 4))) & 63).should eq(code)
+          (word >> 24).should eq(probe[192 + i // 16])
+        end
         scale_bytes = 48 * 32 * 2
         last_word = 0x81000000_u32 | 1 | (18 << 6) | (35 << 12) | (52 << 18)
-        (tail - scale_bytes - 4).as(UInt32*).value.should eq(last_word ^ sign_bits)
+        qsparse_word(tail - packed_bytes // 96, 31, 47, 15, 3).should eq(last_word ^ sign_bits)
         (tail - scale_bytes).as(UInt16*)[46 * 32 + 31].should eq(0xfe01_u16)
         guard.all? { |v| v == 0xa5_u8 }.should be_true
         required = Slice.new(tail.as(UInt32*), 192)
@@ -569,6 +597,12 @@ require "spec"
           weights.prepare_sparse_down
           names = [1, 3, 6, 8, 10, 13].map { |layer| "blk.#{layer}.ffn_down.weight" }
           first = weights.sparse_down?(names.first).not_nil!
+          block_bytes = {{ flag?(:dory2_compact_sparse6) ? 210 : 258 }}
+          ML::Dory2::Inspector::Q6_K_FFN_DOWN.each do |layer|
+            view = weights.sparse_down?("blk.#{layer}.ffn_down.weight").not_nil!
+            view.size.should eq(3072_i64 * 48 * block_bytes + 96 * 8)
+            (view.offset % 128).should eq(0)
+          end
           weights.prepare_sparse_down
           weights.sparse_down?(names.first).should eq(first)
           names.each do |name|

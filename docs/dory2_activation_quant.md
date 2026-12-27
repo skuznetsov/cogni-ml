@@ -4360,6 +4360,183 @@ Rerun timings after changes to the GPU, compiler, weight selection,
 decode graph or prompt. Recheck logits and teacher agreement after
 any change to the packed representation, model or arithmetic.
 
+## Sparse Q6_K FFN down on both passes
+
+The sparse path is a lossless repack of the Q6_K down tensors already
+present in Q4_K_M. It changes no quantizer or activation thresholds. Two
+independent compile-time switches affect single-token projection and
+gated residual projection. With both omitted, the existing path remains
+the default. Strict projection, GGUF storage and prefill are unchanged.
+
+* `-Ddory2_compact_sparse6` keeps 192 bytes of six-bit codes, 16 signed
+  scales and the original half d per 256 weights. For each logical
+  group the 32 output rows use 64 low bytes and 32 high bytes. A
+  separate scale plane stores a single signed byte for four adjacent
+  slots. The legacy layout embeds a copy in every 32-bit word.
+* `-Ddory2_shared_sparse_d` copies the 1,536 raw half bit patterns per
+  tile to 3 KiB of threadgroup memory before any mask-dependent work.
+  The extra barrier is unconditional. Each of the 32 SIMD groups
+  processes one parity of 48 blocks, so at most 16 groups use each d.
+  Empty masks still pay for the copy. The final 32-by-32 transpose
+  and FP32 accumulation order stay intact.
+
+| Packed Q6_K cache | Default or shared | Compact or both |
+| --- | ---: | ---: |
+| Bytes per block | 258 | 210 |
+| Bytes per 32-row tile | 396,288 | 322,560 |
+| Bytes per matrix including exception masks | 38,044,416 | 30,966,528 |
+| All 17 physical matrices | 646,755,072 | 526,430,976 |
+
+This saves 114.75 MiB of additional Metal buffers. Both representations
+keep the 768-byte nonfinite mask tail per matrix. The loader can cap
+the optional cache under memory pressure. Check the bound byte total,
+17 matrices and 26 logical visits in `decode_payload` before comparing.
+
+### Weight reads and cache lines
+
+On the archived 16-token two-pass Q4_K_M activation trace
+(`92a3b32d…83240bbf`, 416 Q6_K calls), an independent scan found
+407,296 active float4 groups and 231,313 active reduction windows.
+The 288 calls from the repeated stack reproduced the earlier 356,390
+and 191,065 counts. Nonzero inputs were in range and the captured
+model had finite d values. This trace is a traffic model, separate
+from the timed G32 generations.
+
+| Logical weight bytes requested per token | Default | Compact | Shared d | Both |
+| --- | ---: | ---: | ---: | ---: |
+| Codes and signed scales | 312,803,328 | 312,803,328 | 312,803,328 | 312,803,328 |
+| Half d | 88,824,192 | 88,824,192 | 7,667,712 | 7,667,712 |
+| Total | 401,627,520 | 401,627,520 | 320,471,040 | 320,471,040 |
+
+Count 3,072 output rows per call. Each active float4 reads four bytes
+in both formats. The default requests two d bytes per active window.
+Staging requests 48 half values per row per call, including any
+unused blocks. This reduces logical device reads by 20.21% on this
+trace. It adds threadgroup traffic and synchronization. Cache hits
+can already satisfy repeated d reads. No DRAM counter was measured.
+The compact code and scale planes touched 278,933,952 distinct bytes
+per token counting each address once per call, before line rounding.
+
+Two independent mask traversals agreed after accounting for the separate
+code and scale planes. The compact scale addresses start 294,912 bytes
+into the tile. Treating both plane origins as zero incorrectly merges
+unrelated lines. Rounding the touched addresses to hypothetical aligned
+fetch units illustrates why a smaller buffer can still be slower.
+
+| Assumed unit | Default MB/step | Compact MB/step |
+| --- | ---: | ---: |
+| 32 bytes | 320.44 | 286.57 |
+| 64 bytes | 320.44 | 343.82 |
+| 128 bytes | 320.47 | 445.38 |
+
+Count a unit once per call. These figures include d and exclude masks
+and activations. They assume neither a particular hardware line size
+nor a cache lifetime across calls. With 32-byte units, staging alone
+changes this estimate from 320.44 to 320.47 MB despite reducing the
+logical requests. The direct path already touches almost every d.
+
+### Verification and throughput
+
+The compact size assertion first failed on the old 38,044,416-byte
+view. Against the new packer, the checks cover an interior odd block
+including all 256 codes, signed and unsigned fields, tile boundaries,
+exception masks, canaries and gated residuals. All 54 CPU specs passed.
+The 13 Metal specs passed separately on the default, compact, shared,
+combined and combined-with-signed-codes builds. A CPU enumeration
+also checked all 98,304 words of a full tile in both code conventions.
+
+With the safe Metal 4.0 offline compiler for applegpu_g14s, the default
+mask and both projection bodies matched the previous revision byte for
+byte. Moving the scale insertion changed the one-time packer. Plain
+projection code occupied 1,448 bytes by default, 1,848 compact, 1,574
+shared and 1,972 combined. These sizes do not measure execution cost.
+
+Use one isolated release process per build and G32 selection, one
+warmup, then three 160-step greedy continuations of the 50-token code
+prompt. Rest 8.2 seconds outside timing. Use L=2, native GDP and no
+drafting. Require three fresh device-utilization samples at or below
+10% before launch and each repeat. Rank only the best wall rate with
+at least 70% coverage, 70% busy residency and active-time-weighted
+frequency at or above 1,370 MHz before rounding. Reject co-delivered
+clock samples near measurements. Check token IDs and the final FP32
+digest against the frozen reference for each selection. Keep in-command
+timestamp captures separate from the ranking.
+
+All 36 uninstrumented repeats qualified, and all winning windows ran
+at 1,398 MHz. The four main Six 8 variants ran in opposite orders in
+two rounds. The two additional Six 8 trials used a scratch-only XOR
+permutation of the transpose column, preserving the reduction order.
+All 15 process telemetry spans including the three diagnostic profiles
+were disjoint.
+
+| G32 selection | Q6_K down | Eligible | Best t/s | Delta | GPU ms/step |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Six 8 | Default | 6/6 | 83.905 | — | 11.8072 |
+| Six 8 | Compact | 6/6 | 82.981 | −1.10% | 11.9252 |
+| Six 8 | Shared d | 6/6 | 84.678 | +0.92% | 11.6963 |
+| Six 8 | Both | 6/6 | 82.690 | −1.45% | 11.9855 |
+| Six 8 | XOR only | 3/3 | 84.169 | +0.31% | 11.7447 |
+| Six 8 | XOR and shared d | 3/3 | 83.421 | −0.58% | 11.8672 |
+| Six 21 | Default | 3/3 | 79.381 | — | 12.4624 |
+| Six 21 | Shared d | 3/3 | 79.177 | −0.26% | 12.4857 |
+
+Shared d lost the first Six 8 comparison 83.720 to 83.905 and won
+the reverse comparison 84.678 to 83.710. Its best rate matches the
+earlier sparse Q4 experiment to three decimal places. On Six 21 the
+lead reversed. Background renderer activity rose before the Six 21
+runs, so interpret those as a separate comparison. At 11.8095 ms
+per step the fastest Six 8 run still needs a reduction of more than
+0.698 ms to exceed 90 t/s. Keep the original defaults.
+
+### In-command profiles
+
+In separate instrumented captures at 1,398 MHz, all 76 logical layers
+and both attention plans were present. Each step ran 26 mask dispatches
+and 26 sparse Q6_K projections. Values below are sampled milliseconds
+per generated token in the fastest qualified profile of each build.
+
+| Sparse Q6_K work | Default | Shared d | Compact |
+| --- | ---: | ---: | ---: |
+| Masks | 0.1186 | 0.1194 | 0.1176 |
+| 18 projections in the repeated stack | 1.6021 | 1.6118 | 1.7797 |
+| 8 projections outside it | 0.3498 | 0.3674 | 0.3998 |
+| Total | 2.0705 | 2.0986 | 2.2970 |
+
+Staging added 0.0281 ms in this profile. The compact decoder added
+0.2265 ms. The shared variant's best uninstrumented wall rate does
+not establish faster Q6_K kernels. In particular the extra barrier
+and copy are paid even by the sparsest early layers. A future
+candidate should reduce the number of load instructions on active
+groups while retaining alignment. Recheck both projections and the
+complete graph if the layout, sparsity, device or compiler changes.
+
+### Numerical fidelity
+
+For each of compact, shared and combined, both Six 8 and Six 21
+reproduced the archived greedy token IDs and every finite FP32 logit
+on the code and story prompts. Each build and selection compared
+2 × 161 × 131,072 = 42,205,184 values. The two scratch permutations
+also matched on Six 8. The comparison checked the resident G32 bytes
+and the selected layers. The sparse repack preserves the chosen
+weights. Any improvement over Q4_K_M comes from the G32 selection.
+
+The shared-d release build also repeated all 28 teacher-forced prompts
+against BF16. Each of the 84 prompt and policy combinations reproduced
+its archived row count, top-1 agreement, mean KL and RMS exactly.
+The table weights every evaluated position equally.
+
+| Weights | Top-1 matches | Mean KL | KL vs Q4_K_M | Last 8 top-1 | Last 8 mean KL |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q4_K_M | 1,618/1,765 | 0.036711088 | — | 450/485 | 0.040244165 |
+| G32 Six 8 | 1,620/1,765 | 0.035872847 | −2.28% | 449/485 | 0.038596693 |
+| G32 Six 21 | 1,623/1,765 | 0.035529186 | −3.22% | 445/485 | 0.038340481 |
+
+The last eight prompts were held out of the original selection. Both
+G32 policies reduced mean KL there, but they lost one and five top-1
+matches respectively. These results support lower average divergence
+on this set. They do not establish uniformly better predictions or
+higher task accuracy on new prompts.
+
 ## Checks
 
 ```sh
