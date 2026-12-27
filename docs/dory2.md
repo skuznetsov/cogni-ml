@@ -5674,6 +5674,15 @@ graph series passed the timing gates for all its modes. Prime reached
 56.261 at 1372.76 MHz and native Q4_K_M 56.991 at 1372.02 MHz.
 The reversed series provided no qualifying confirmation.
 
+[Stripe on the two-pass graph](dory2_activation_quant.md#g32-stripe-on-the-two-pass-metal-graph)
+reuses six descriptors per lane pair and saves 8,257,536 resident
+bytes across 21 matrices relative to Mantissa. The two layouts
+matched on 768 teacher positions and had nearly identical projection
+times. Stripe peaked at 75.737 tokens/s at 1398.00 MHz without
+drafting, below Q4_K_M at 81.300 and 1393.55 MHz in the same series.
+Its ranking against Dense reversed when the run order changed.
+The `stripe` and `stripe_all` trials remain opt-in.
+
 ### Testing two more sparse FFN down layers on M2 Max
 
 A separate local candidate enabled the existing sparse Q4_K down path

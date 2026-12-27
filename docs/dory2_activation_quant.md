@@ -3010,6 +3010,188 @@ scripts/run_safe.sh build/g32_generate 180 9300 build/g32 prime newcode.ids 161
 scripts/run_safe.sh build/g32_generate 180 9300 build/g32 prime_all prose.ids 32
 ```
 
+## G32 Stripe on the two-pass Metal graph
+
+The reference runner accepts `stripe`, `stripe_all` and `g32_compare --stripe`.
+Stripe repacks the same validated G32 payloads at load time. The default
+selection replaces 21 physical FFN up matrices, visited 30 times across
+the two loops. The all-matrix trial replaces all 23. The stored weights,
+selection and default Q4_K_M inference path are unchanged.
+
+### Addressing and footprint
+
+Each row begins with the original 48-byte scale header. Six waves of
+16 groups follow in the same stable partition used by Mantissa. A pair
+of SIMD lanes owns one slot and processes its two halves. For slot
+`s`, the aligned 16-byte record at `48 + 16s` supplies metadata for
+groups `s + 16w` for waves 0 through 5. The first six little-endian
+16-bit words contain a 12-bit descriptor and the low four bits of the
+original group index. The last 32-bit word holds six 3-bit upper parts
+and the linear count starting at bit 18. The 1,536 code bytes start
+at offset 304. The two SIMD groups of a 64-thread block each read
+their own row, with no shared ID table or barrier.
+
+A Gaussian tail can start partway through a wave. Keeping each lane
+on its physical slot lets it reuse the record for later waves. Shuffle
+the completed term to its original lane before accumulating so that
+the sequence of FP32 additions is preserved.
+
+| Layout | Bytes per row | 21 selected matrices | 30 matrix visits per token |
+| --- | ---: | ---: | ---: |
+| Dense | 1,728 | 445,906,944 | 637,009,920 |
+| Stripe | 1,840 | 474,808,320 | 678,297,600 |
+| Mantissa | 1,872 | 483,065,856 | 690,094,080 |
+
+Stripe saves 8,257,536 resident bytes and 11,796,480 logical bytes
+per generated token relative to Mantissa. Its rows are still 6.48%
+larger than Dense. The totals count weight extents only. Cache hits,
+duplicate lane loads, partial reads and unrelated traffic can all change
+external memory traffic.
+
+### Compute occupancy and dispatch geometry
+
+The projection probe rotated through the 30 selected matrix visits
+using captured inputs. Each arm had to match all 368,640 Mantissa
+outputs byte for byte. Compare only the fastest eligible repeat per
+arm within a series under the Prime timing protocol above.
+
+| SIMD groups per Dense block | Static shared bytes | Best µs per projection | Active MHz |
+| ---: | ---: | ---: | ---: |
+| 1 | 384 | 99.351 | 1387.29 |
+| 2 | 768 | 92.535 | 1384.85 |
+| 4 | 1,536 | 93.184 | 1378.98 |
+| 8 | 3,072 | 93.316 | 1378.60 |
+
+Fourteen of fifteen windows qualified in this series, including
+Mantissa at 88.946 µs and 1379.39 MHz. Keep two SIMD groups per block.
+The small difference between two and four groups does not establish
+a reproducible advantage.
+
+A separate Metal System Trace sampled device-wide counters across
+four rings. After trimming 60 ms from each end, require at least 95%
+coverage per ring, counting adjacent samples less than 250 µs apart.
+Dense at two groups showed 28.90–29.25% Compute Occupancy and
+57.14–57.87% ALU Utilization. Eight groups gave 28.86–29.49% and
+57.16–58.44% respectively. One group lowered occupancy to 23.18–24.73%.
+These counters describe the instrumented projection phases only.
+The indexed Stripe and Mantissa phases fell below the coverage cutoff,
+so the capture cannot establish their relative occupancy. The GPU
+read bandwidth counter returned zeros throughout. No DRAM bandwidth
+or weight-specific traffic claim follows from this trace.
+
+A longer three-mode trace failed the coverage check for every mode.
+A two-mode trace with a final drain captured Mantissa at 98.75%
+minimum coverage, with 29.30–29.66% Compute Occupancy and 54.48–55.39%
+ALU Utilization. Indexed Stripe reached only 85.71% minimum coverage.
+The two repeats leave the occupancy comparison open.
+
+### Metadata load experiments
+
+The installed Stripe kernel reads a full aligned record. Two additional
+projection probes keep only the high ID bits and linear count live,
+loading one 16-bit descriptor on demand. StripeWord uses the original
+record layout. StripePlanes makes the 16 words of a wave contiguous.
+Both increased the pipeline's maximum allowed threads per block from
+832 to 896. This is a compiler limit. The dispatch still uses 64 threads.
+
+None of the 15 repeats with 5.3-second pauses qualified. Reversing the
+rotation with 8.9-second pauses admitted 9 of 15.
+
+| Projection | Best µs | Active MHz | GPU busy |
+| --- | ---: | ---: | ---: |
+| Stripe | 88.209 | 1379.15 | 98.3% |
+| Mantissa | 88.250 | 1381.17 | 100.0% |
+| StripePlanes | 88.826 | 1376.05 | 98.8% |
+| Dense | 92.171 | 1382.72 | 89.2% |
+| StripeWord | 92.606 | 1375.28 | 90.3% |
+
+Stripe used 4.30% less command time than Dense and 0.046% less
+than Mantissa. Treat the latter result as a tie. Keep both narrow-load
+variants out of the graph. A separate pipelined Dense load experiment
+lowered the thread limit to 576 and only one of 15 attempts qualified
+across that series. The earlier direct-index prototype series admitted
+zero of 12. Neither series supports a ranking.
+
+### Payload and numerical checks
+
+The projection probe used a separate packer. Its 474,808,320 bytes
+matched the Crystal packer for every selected matrix. The CPU spec
+decodes descriptors, indices and nibbles against the original native
+blocks for every linear count from 0 to 96. The old Metal fixture had
+forced some Gaussian groups to be linear while testing untagged low
+codes. The fixture now uses blocks that were already linear and checks
+the resulting counts before dispatch. The GPU scatter test covers
+all boundaries and non-sequential entry requests.
+
+On two sets of four projection fixtures, Stripe and both narrow-load
+experiments matched Paired on 18,874,368 FP32 lane partials and 589,824
+outputs per decoder. A deliberately damaged high index bit produced
+2,358,336 mismatches in the first 2,359,296 partials. All 26 layout,
+30 adjacent CPU and 10 Metal test examples passed.
+
+The two-pass full graph matched Dense and Mantissa on every FP32 logit
+of two 161-prediction greedy replays. The 23-matrix modes agreed on
+32 prose IDs. With 21 matrices selected, Stripe and Mantissa also
+matched on every prediction and full-logit fingerprint below.
+
+| BF16 teacher positions | Q4_K_M top-1 | Stripe top-1 | Q4_K_M mean KL | Stripe mean KL |
+| --- | ---: | ---: | ---: | ---: |
+| Eight prompts | 461/512 | 464/512 | 0.03884886 | 0.03729508 |
+| Four additional prompts | 236/256 | 238/256 | 0.02612514 | 0.02660023 |
+
+The additional prompts were already used to check Prime. Both sets
+reproduce the existing G32 scores. Relative to Q4_K_M, top-1 agreement
+improved on both sets while mean KL fell 4.00% on the first and rose
+1.82% on the second. This leaves a broader quality advantage unproven.
+
+### Full-graph comparison on M2 Max
+
+Use the clock, coverage and activity gates described for Prime above.
+Each measured repeat processed 56 greedy decode steps without drafting.
+All four modes returned the same 57 IDs, including the first prediction
+from prefill. Each repeat also checked its final FP32 vector and the
+per-matrix visit counts. Warmup and prefill were outside the timer.
+
+The initial series admitted one of 12 attempts, Mantissa at 56.348
+tokens/s and 1373.10 MHz. The reversed series with seven-second pauses
+admitted zero of 12. The following series used 10.8-second pauses
+with a fresh GPU idle check after each pause.
+
+| Graph mode | Forward, tokens/s | Active MHz | GPU busy | Reversed, tokens/s | Active MHz | GPU busy |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stripe | 75.737 | 1398.00 | 100.0% | 57.483 | 1372.16 | 79.5% |
+| Dense | 57.824 | 1389.67 | 79.5% | 75.027 | 1389.57 | 98.9% |
+| Mantissa | 73.611 | 1372.35 | 97.2% | — | — | — |
+| Q4_K_M | 81.300 | 1393.55 | 100.0% | 59.701 | 1388.64 | 75.5% |
+
+Nine of 12 forward attempts and eight of 12 reversed attempts passed.
+No reversed Mantissa window qualified. Stripe led Mantissa by 2.89% in
+the forward series, where it trailed Q4_K_M by 6.84%. Its ranking
+against Dense changed sign on reversal. Busy fractions also varied
+substantially within the accepted clock band. The nearly tied Stripe
+and Mantissa projection times cannot explain the graph spread.
+
+The best Stripe result still needs a reduction from 13.204 to below
+11.111 ms per token to exceed 90 tokens/s. The confirmed saving over
+Mantissa is storage. Keep Stripe opt-in and native Q4_K_M as the
+default. The next useful comparison would separate GPU command time
+from gaps between commands on the same full-graph runs.
+
+Rebuild the opt-in tools after editing Metal sources. Use the same
+frozen trial directory as for Dense. Repeat the checks on changes
+to the compiler, device, graph, selection or weights.
+
+```sh
+scripts/run_safe.sh "$(command -v crystal)" 240 7900 spec \
+  scripts/dory2_reference/g32_{split,compact,header,prime,stripe}_spec.cr
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 180 8500 spec \
+  scripts/dory2_reference/g32_split_metal_spec.cr --link-flags "$LINK"
+scripts/run_safe.sh build/g32_compare 540 19600 --stripe 64 build/g32 \
+  test{4,5,6,3}.ids math.ids newcode.ids story.ids prose.ids
+scripts/run_safe.sh build/g32_generate 180 9300 build/g32 stripe newcode.ids 161
+scripts/run_safe.sh build/g32_generate 180 9300 build/g32 stripe_all prose.ids 32
+```
+
 ## Checks
 
 ```sh

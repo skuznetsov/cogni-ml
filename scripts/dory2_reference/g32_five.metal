@@ -102,8 +102,14 @@ static inline float dory2_g32_five_lane(
     if (slot + r < 16u) sum += shifted;
     #pragma clang loop unroll(disable)
     for (uint base = full + 16u; base < 96u; base += 16u) {
+#ifdef DORY2_G32_STRIPE
+        // Keep reading the resident slot. Rotate the term back to its rank.
+        const float term = dory2_g32_compact_gaussian(row, x, ids, base + slot, part, scales);
+        sum += simd_shuffle(term, ushort((lane + r * 2u) & 31u));
+#else
         const uint group = base + ((slot + r) & 15u);
         sum += dory2_g32_compact_gaussian(row, x, ids, group, part, scales);
+#endif
     }
     if (slot + r >= 16u) sum += 0.f;
 #else
@@ -134,6 +140,8 @@ kernel void dory2_g32_fold_up(
 kernel void dory2_g32_prime_up(
 #elif defined(DORY2_G32_DENSE)
 kernel void dory2_g32_dense_up(
+#elif defined(DORY2_G32_STRIPE)
+kernel void dory2_g32_stripe_up(
 #elif defined(DORY2_G32_MANTISSA)
 kernel void dory2_g32_mantissa_up(
 #elif defined(DORY2_G32_SHIFT)
@@ -167,6 +175,10 @@ kernel void dory2_g32_five_up(
     device const uchar* row = weights + size_t(row_index) * 1792u;
     const Dory2G32IDs ids = dory2_g32_direct_ids(row);
     const uint linear_count = ids.linear_count;
+#elif defined(DORY2_G32_STRIPE)
+    device const uchar* row = weights + size_t(row_index) * 1840u;
+    const Dory2G32IDs ids = dory2_g32_stripe_record(row, uint(lane) >> 1u);
+    const uint linear_count = ids.w >> 18u;
 #elif defined(DORY2_G32_WIDE)
     device const uchar* row = weights + size_t(row_index) * 1872u;
     const uint linear_count = (uint(row[145]) >> 4u) | (uint(row[147]) & 240u);

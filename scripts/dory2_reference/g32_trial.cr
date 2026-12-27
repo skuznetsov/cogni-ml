@@ -7,6 +7,7 @@ require "./g32_compact"
 require "./g32_direct"
 require "./g32_dense"
 require "./g32_prime"
+require "./g32_stripe"
 require "./g32_sources"
 require "digest/sha256"
 require "json"
@@ -17,8 +18,9 @@ module Dory2Reference::G32
   SPLIT_BYTES   = 12288 * Split::ROW_BYTES
   COMPACT_BYTES = 12288 * Compact::ROW_BYTES
   DIRECT_BYTES  = 12288 * Direct::ROW_BYTES
+  STRIPE_BYTES  = 12288 * Stripe::ROW_BYTES
   PRIME_BYTES   = 12288 * Prime::STORAGE_PER_ROW
-  TRIAL_MODES   = %w(linear mixed split compact five table u16 paired wide direct stream shift mantissa dense routes fold prime linear_all mixed_all split_all compact_all five_all table_all u16_all paired_all wide_all direct_all stream_all shift_all mantissa_all dense_all routes_all fold_all prime_all)
+  TRIAL_MODES   = %w(linear mixed split compact five table u16 paired wide direct stream shift mantissa dense routes fold prime stripe linear_all mixed_all split_all compact_all five_all table_all u16_all paired_all wide_all direct_all stream_all shift_all mantissa_all dense_all routes_all fold_all prime_all stripe_all)
 
   # A tagged block carries eight independently indexed groups. Untagged
   # blocks retain the original Q4_K representation.
@@ -113,6 +115,7 @@ module ML::Dory2::Metal
     getter? g32_routes = false
     getter? g32_fold = false
     getter? g32_prime = false
+    getter? g32_stripe = false
 
     def install_trial(dir : String, mode : String) : Nil
       raise "Invalid G32 mode" unless Dory2Reference::G32::TRIAL_MODES.includes?(mode)
@@ -139,6 +142,7 @@ module ML::Dory2::Metal
       routes = mode.starts_with?("routes")
       fold = mode.starts_with?("fold")
       prime = mode.starts_with?("prime")
+      stripe = mode.starts_with?("stripe")
       dense = routes || fold || mode.starts_with?("dense")
       direct = mode.starts_with?("direct")
       wide = mode.starts_with?("wide")
@@ -206,10 +210,12 @@ module ML::Dory2::Metal
             end
           end
         end
-        if use && (split || compact || direct || dense || prime)
+        if use && (split || compact || direct || dense || prime || stripe)
           # Repack only validated bytes. Reuse the input scratch for the next
           # matrix and keep just the repacked view in the Metal weight owner.
-          packed_size = if prime
+          packed_size = if stripe
+                          Dory2Reference::G32::STRIPE_BYTES
+                        elsif prime
                           Dory2Reference::G32::PRIME_BYTES
                         elsif dense
                           size
@@ -223,7 +229,9 @@ module ML::Dory2::Metal
           buffer = ML::MetalBuffer.new(packed_size.to_i64)
           @windows << buffer
           packed = Bytes.new(buffer.contents.as(UInt8*), packed_size)
-          if prime
+          if stripe
+            Dory2Reference::G32::Stripe.pack!(payload, packed)
+          elsif prime
             Dory2Reference::G32::Prime.pack!(payload, packed)
           elsif dense
             Dory2Reference::G32::Dense.pack!(payload, packed)
@@ -255,6 +263,7 @@ module ML::Dory2::Metal
       @g32_routes = routes
       @g32_fold = fold
       @g32_prime = prime
+      @g32_stripe = stripe
       @g32_direct = direct
       @g32_installed = true
     end
@@ -292,11 +301,15 @@ module ML::Dory2::Metal
         raise "Invalid G32 FFN rows"
       end
       raise "G32 Prime layout mismatch" unless @weights.g32_prime? == (weight.size == Dory2Reference::G32::PRIME_BYTES)
+      raise "G32 Stripe layout mismatch" unless @weights.g32_stripe? == (weight.size == Dory2Reference::G32::STRIPE_BYTES)
       @weights.count_g32(name, input.count)
       case weight.size
       when Dory2Reference::G32::PRIME_BYTES
         raise "Misaligned G32 prime input" unless input.storage.offset % 16 == 0
         set_simd_pipeline("dory2_g32_prime_up", G32Sources::PRIME, 64)
+      when Dory2Reference::G32::STRIPE_BYTES
+        raise "Misaligned G32 stripe input" unless input.storage.offset % 16 == 0
+        set_simd_pipeline("dory2_g32_stripe_up", G32Sources::STRIPE, 64)
       when Dory2Reference::G32::MATRIX_BYTES
         # Dense and native have the same byte length but incompatible rows.
         if @weights.g32_dense?

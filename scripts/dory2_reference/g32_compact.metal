@@ -2,7 +2,14 @@
 // 96 packed 12-bit descriptors, then 96 packed 32-value groups.
 // Concatenate after g32_trial.metal for the half and centroid helpers.
 
-#if !defined(DORY2_G32_DIRECT) && !defined(DORY2_G32_DENSE)
+#ifdef DORY2_G32_STRIPE
+// One aligned record per pair of lanes, with six waves in register order.
+typedef uint4 Dory2G32IDs;
+#define DORY2_G32_CODES 304u
+static inline Dory2G32IDs dory2_g32_stripe_record(device const uchar* row, uint slot) {
+    return reinterpret_cast<device const uint4*>(row + 48u)[slot];
+}
+#elif !defined(DORY2_G32_DIRECT) && !defined(DORY2_G32_DENSE)
 // Wide uses the original Split row. IDs and 16-bit descriptors are
 // already in stream order, so the SIMD group needs no shared table.
 #ifdef DORY2_G32_WIDE
@@ -50,7 +57,13 @@ static inline uint dory2_g32_id(device const uchar* row, Dory2G32IDs ids,
 // Both Dense decoders pack both fields in one word. Other layouts
 // keep their own descriptor and ID addressing.
 static inline uint2 dory2_g32_entry(device const uchar* row, Dory2G32IDs ids, uint group) {
-#ifdef DORY2_G32_DENSE
+#ifdef DORY2_G32_STRIPE
+    const uint wave = group >> 4u;
+    const uint pair = wave < 2u ? ids.x : (wave < 4u ? ids.y : ids.z);
+    const uint word = (pair >> (16u * (wave & 1u))) & 65535u;
+    const uint id = (word >> 12u) | (((ids.w >> (3u * wave)) & 7u) << 4u);
+    return uint2(word & 4095u, id);
+#elif defined(DORY2_G32_DENSE)
 #ifdef DORY2_G32_ROUTES
     const uint entry = dory2_g32_route_entry(ids, group);
 #else
@@ -142,6 +155,10 @@ static inline float dory2_g32_compact_lane(
         sum += index < linear_count ? value : 0.f;
     }
     uint gaussian_base = linear_count;
+#ifdef DORY2_G32_STRIPE
+    // This reference loop consumes Gaussian ranks instead of physical waves.
+    ids = dory2_g32_stripe_record(row, (linear_count + slot) & 15u);
+#endif
     #pragma clang loop unroll(disable)
     for (; gaussian_base + 16u <= 96u; gaussian_base += 16u)
         sum += dory2_g32_compact_gaussian(row, x, ids, gaussian_base + slot, part, scales);
