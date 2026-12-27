@@ -1,5 +1,36 @@
 // Append after g32_trial.metal and g32_compact.metal.
 // The 80..95 case has five full linear waves and at most one tail per codec.
+#ifdef DORY2_G32_PAIRED
+// Decode one physical tail slot. Scale shuffles execute in all lanes.
+static inline float dory2_g32_tail_slot(
+    device const uchar* row, device const float* x, threadgroup const uint* ids,
+    uint group, uint part, float2 scales, bool linear) {
+    const uint id = ids[group];
+    const uint desc = dory2_g32_compact_desc(row, group);
+    const uint sc = desc & 63u, mn = (desc >> 6u) & 63u;
+    const float d = simd_shuffle(scales.x, ushort(id >> 3u));
+    const float dm = simd_shuffle(scales.y, ushort(id >> 3u));
+    const uint2 q = *reinterpret_cast<device const uint2*>(row + 208u + 16u * group + 8u * part);
+    device const float* y = x + 32u * id + 8u * part;
+    const float4 y0 = *reinterpret_cast<device const float4*>(y);
+    const float4 y1 = *reinterpret_cast<device const float4*>(y + 4u);
+    const float4 y2 = *reinterpret_cast<device const float4*>(y + 16u);
+    const float4 y3 = *reinterpret_cast<device const float4*>(y + 20u);
+    float4 lo0, lo1, hi0, hi1;
+    if (linear) {
+        dory2_g32_linear_word(q.x, lo0, hi0);
+        dory2_g32_linear_word(q.y, lo1, hi1);
+    } else {
+        dory2_g32_table_decode(q, lo0, lo1, hi0, hi1);
+    }
+    const float qdot = (dot(lo0, y0) + dot(lo1, y1)) + (dot(hi0, y2) + dot(hi1, y3));
+    if (!linear) return (d * float(64u * sc + mn)) * qdot;
+    const float xsum = (dot(float4(1.f), y0) + dot(float4(1.f), y1)) +
+                       (dot(float4(1.f), y2) + dot(float4(1.f), y3));
+    return (d * float(sc)) * qdot - (dm * float(mn)) * xsum;
+}
+#endif
+
 static inline float dory2_g32_five_lane(
     device const uchar* row, device const float* x, threadgroup const uint* ids,
     uint lane, uint linear_count, float2 scales) {
@@ -16,15 +47,34 @@ static inline float dory2_g32_five_lane(
     // result so that the original lanes still add both terms in order.
     const uint g = 80u + slot;
     const uint r = linear_count - 80u;
+#ifdef DORY2_G32_PAIRED
+    const float value = dory2_g32_tail_slot(row, x, ids, g, part, scales, slot < r);
+    const float shifted = simd_shuffle(value, ushort((lane + 2u * r) & 31u));
+    if (r != 0u) sum += slot < r ? value : 0.f;
+#else
     const float a = dory2_g32_compact_linear(row, x, ids, g, part, scales);
     const float b = dory2_g32_compact_gaussian(row, x, ids, g, part, scales);
     const float shifted = simd_shuffle(b, ushort((lane + 2u * r) & 31u));
     if (r != 0u) sum += slot < r ? a : 0.f;
+#endif
     sum += slot + r < 16u ? shifted : 0.f;
     return sum;
 }
 
-#ifdef DORY2_G32_U16
+#ifdef DORY2_G32_PAIRED
+// Validated half headers are finite. Bit 15 tags a Gaussian block and
+// must be cleared before converting the two scales together. Keep the
+// integer decoder for subnormals and signed zeros in either component.
+static inline float2 dory2_g32_paired_scales(uint header, uint linear_count) {
+    const uint bits = header & 0xffff7fffu;
+    const ushort2 exponents = as_type<ushort2>(bits) & ushort2(0x7c00u);
+    if (linear_count >= 80u && linear_count <= 95u && all(exponents != ushort2(0u)))
+        return float2(as_type<half2>(bits));
+    return float2(dory2_g32_half(ushort(bits)), dory2_g32_half(ushort(bits >> 16u)));
+}
+
+kernel void dory2_g32_paired_up(
+#elif defined(DORY2_G32_U16)
 kernel void dory2_g32_u16_up(
 #elif defined(DORY2_G32_TABLE)
 kernel void dory2_g32_table_up(
@@ -43,8 +93,12 @@ kernel void dory2_g32_five_up(
     const uint linear_count = uint(row[60]);
     dory2_g32_compact_scatter(row, ids[simd], uint(lane), linear_count);
     const uint header = reinterpret_cast<device const uint*>(row)[min(uint(lane), 11u)];
+#ifdef DORY2_G32_PAIRED
+    const float2 scales = dory2_g32_paired_scales(header, linear_count);
+#else
     const float2 scales = float2(dory2_g32_half(ushort(header & 0x7fffu)),
                                  dory2_g32_half(ushort(header >> 16u)));
+#endif
     simdgroup_barrier(mem_flags::mem_threadgroup);
     const float partial = dory2_g32_five_lane(
         row, input + size_t(token) * 3072u, ids[simd], uint(lane), linear_count, scales);

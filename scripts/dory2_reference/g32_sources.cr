@@ -9,5 +9,7 @@ module Dory2Reference::G32::Sources
   COMPACT      = BASE + "\n" + COMPACT_BODY
   FIVE         = COMPACT + "\n" + FIVE_BODY
   TABLE        = BASE + "\n" + TABLE_BODY + "\n" + COMPACT_BODY + "\n" + FIVE_BODY
-  U16          = BASE + "\n" + TABLE_BODY + "\n" + U16_BODY + "\n" + COMPACT_BODY + "\n" + FIVE_BODY
+  private U16_PREFIX   = BASE + "\n" + TABLE_BODY + "\n" + U16_BODY + "\n" + COMPACT_BODY + "\n"
+  U16          = U16_PREFIX + FIVE_BODY
+  PAIRED       = U16_PREFIX + "#define DORY2_G32_PAIRED 1\n" + FIVE_BODY
 end

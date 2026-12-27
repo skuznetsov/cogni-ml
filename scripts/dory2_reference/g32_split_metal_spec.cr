@@ -116,6 +116,123 @@ require "../../src/ml/metal/process_lease"
       end
     end
 
+    it "preserves every finite half bit pattern in both scale positions at counts 80 and 95" do
+      pending!("Set DORY2_GPU_TESTS=1 to run the G32 Metal test") unless ENV["DORY2_GPU_TESTS"]? == "1"
+      lease = ML::Metal::ProcessLease.acquire
+      output = nil.as(ML::MetalBuffer?)
+      begin
+        pending!("Metal device unavailable") unless ML::Metal::Device.init!
+        source = G32Sources::PAIRED + <<-METAL
+
+          kernel void dory2_g32_paired_scale_test(device float4* out [[buffer(0)]],
+                                                  uint i [[thread_position_in_grid]]) {
+              // A normal partner keeps the fast branch reachable. Bit 15
+              // belongs to the tag in the low half and the sign in the high half.
+              if ((i & 0x7c00u) == 0x7c00u) return;
+              const float2 a = dory2_g32_paired_scales(0xb4000000u | i, 80u);
+              const float2 b = dory2_g32_paired_scales((i << 16u) | 0xb800u, 95u);
+              out[i] = float4(a, b);
+          }
+          METAL
+        output = ML::MetalBuffer.from_array(Array.new(65536 * 4, Float32::NAN))
+        pipeline = ML::Metal::PipelineCache.get_or_compile("dory2_g32_paired_scale_test", source)
+        command = ML::Metal::CommandBuffer.new
+        encoder = ML::Metal::ComputeEncoder.new(command)
+        begin
+          encoder.set_pipeline(pipeline)
+          encoder.set_buffer(output, 0, ML::Metal::BufferAccess::Write)
+          encoder.dispatch_threadgroups({2048, 1, 1}, {32, 1, 1})
+        ensure
+          encoder.end_encoding
+        end
+        command.commit_and_wait
+        values = output.read(65536 * 4)
+        65536.times do |bits|
+          exponent = (bits >> 10) & 31
+          next if exponent == 31
+          fraction = bits & 1023
+          magnitude = if exponent == 0
+                        fraction / 16777216_f32
+                      else
+                        ((1024 + fraction) * (2.0 ** (exponent - 25))).to_f32
+                      end
+          signed = bits.bit(15) == 1 ? -magnitude : magnitude
+          values[4 * bits].unsafe_as(UInt32).should eq(magnitude.unsafe_as(UInt32))
+          values[4 * bits + 1].should eq(-0.25_f32)
+          values[4 * bits + 2].should eq(0.5_f32)
+          values[4 * bits + 3].unsafe_as(UInt32).should eq(signed.unsafe_as(UInt32))
+        end
+      ensure
+        output.try &.release
+        lease.close
+      end
+    end
+
+    it "preserves each FP32 lane before reduction and squared ReLU" do
+      pending!("Set DORY2_GPU_TESTS=1 to run the G32 Metal test") unless ENV["DORY2_GPU_TESTS"]? == "1"
+      lease = ML::Metal::ProcessLease.acquire
+      buffers = [] of ML::MetalBuffer
+      begin
+        pending!("Metal device unavailable") unless ML::Metal::Device.init!
+        raw, inputs, dots = g32_fixture
+        rows = dots.size
+        input = ML::MetalBuffer.from_array(inputs)
+        buffers << input
+        size = rows * Dory2Reference::G32::Compact::ROW_BYTES
+        weights = ML::MetalBuffer.new(size.to_i64)
+        buffers << weights
+        Dory2Reference::G32::Compact.pack!(raw, Bytes.new(weights.contents.as(UInt8*), size))
+        # Compare the general two-stream loop to the specialized tail. A
+        # sum over lanes or the activation could hide a routing mistake.
+        source = G32Sources::PAIRED + <<-METAL
+
+          kernel void dory2_g32_lane_test(device const uchar* weights [[buffer(0)]],
+                                           device const float* input [[buffer(1)]],
+                                           device float2* out [[buffer(2)]],
+                                           uint2 group [[threadgroup_position_in_grid]],
+                                           ushort lane [[thread_index_in_simdgroup]]) {
+              threadgroup uint ids[96];
+              device const uchar* row = weights + group.x * 1744u;
+              device const float* x = input + group.y * 3072u;
+              const uint count = row[60];
+              dory2_g32_compact_scatter(row, ids, lane, count);
+              const uint h = reinterpret_cast<device const uint*>(row)[min(uint(lane), 11u)];
+              const float2 ref = float2(dory2_g32_half(ushort(h & 0x7fffu)), dory2_g32_half(ushort(h >> 16u)));
+              const float2 scales = dory2_g32_paired_scales(h, count);
+              simdgroup_barrier(mem_flags::mem_threadgroup);
+              const float a = dory2_g32_compact_lane(row, x, ids, lane, count, ref);
+              const float b = dory2_g32_five_lane(row, x, ids, lane, count, scales);
+              out[(2u * group.x + group.y) * 32u + lane] = float2(a, b);
+          }
+          METAL
+        floats = rows * 2 * 32 * 2
+        output = ML::MetalBuffer.from_array(Array.new(floats, Float32::NAN))
+        buffers << output
+        pipeline = ML::Metal::PipelineCache.get_or_compile("dory2_g32_lane_test", source)
+        pipeline.thread_execution_width.should eq(32)
+        command = ML::Metal::CommandBuffer.new
+        encoder = ML::Metal::ComputeEncoder.new(command)
+        begin
+          encoder.set_pipeline(pipeline)
+          encoder.set_buffer(weights, 0)
+          encoder.set_buffer(input, 1)
+          encoder.set_buffer(output, 2, ML::Metal::BufferAccess::Write)
+          encoder.dispatch_threadgroups({rows, 2, 1}, {32, 1, 1})
+        ensure
+          encoder.end_encoding
+        end
+        command.commit_and_wait
+        values = output.read(floats)
+        (floats // 2).times do |i|
+          values[2 * i].finite?.should be_true
+          values[2 * i + 1].unsafe_as(UInt32).should eq(values[2 * i].unsafe_as(UInt32))
+        end
+      ensure
+        buffers.reverse_each &.release
+        lease.close
+      end
+    end
+
     it "matches FP64 products at all 97 stream boundaries and preserves output guards" do
       pending!("Set DORY2_GPU_TESTS=1 to run the G32 Metal test") unless ENV["DORY2_GPU_TESTS"]? == "1"
       lease = ML::Metal::ProcessLease.acquire
@@ -132,12 +249,13 @@ require "../../src/ml/metal/process_lease"
           {"five", Dory2Reference::G32::Compact::ROW_BYTES, G32Sources::FIVE},
           {"table", Dory2Reference::G32::Compact::ROW_BYTES, G32Sources::TABLE},
           {"u16", Dory2Reference::G32::Compact::ROW_BYTES, G32Sources::U16},
+          {"paired", Dory2Reference::G32::Compact::ROW_BYTES, G32Sources::PAIRED},
         ]
         layouts.each do |layout, stride, source|
           weights = ML::MetalBuffer.new(98_i64 * stride)
           buffers << weights
           view = Bytes.new(weights.contents.as(UInt8*), 98 * stride)
-          if layout.in?("compact", "five", "table", "u16")
+          if layout.in?("compact", "five", "table", "u16", "paired")
             Dory2Reference::G32::Compact.pack!(raw, view)
           else
             Dory2Reference::G32::Split.pack!(raw, view)

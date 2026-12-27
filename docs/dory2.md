@@ -5575,6 +5575,14 @@ steps U16 reached 76.318 tokens/s at 1389.41 MHz, Table 75.716 at
 On the 160-step repeat only native qualified, reaching 85.369 tokens/s
 at 1396.72 MHz. U16 remains a diagnostic mode.
 
+[Paired scale conversion and tail decoding](dory2_activation_quant.md#paired-scales-and-a-single-decoder-per-tail-slot)
+specialize `u16` for the 95.48% of selected rows with 80–95 linear
+groups. Layer 3 FFN up took 3.74% less GPU time. In two 160-step
+greedy series without drafting, `paired` reached 80.588 tokens/s on
+code and 80.123 on story, up 0.62% and 0.89% over U16. Native Q4_K_M
+reached 86.659 and 86.933 respectively. All winners ran at 1398 MHz
+with 100% GPU busy. The new mode remains opt-in.
+
 ### Testing two more sparse FFN down layers on M2 Max
 
 A separate local candidate enabled the existing sparse Q4_K down path

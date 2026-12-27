@@ -1818,6 +1818,119 @@ import these diagnostic hooks. Repeat the measurements after changing
 the model, selection, kernel, compiler, graph, hardware, concurrent
 workload or clock observer.
 
+## Paired scales and a single decoder per tail slot
+
+The diagnostic `paired` mode specializes U16 on the 351,968 of 368,640
+rows (95.48%) with 80–95 linear groups. This counts 30 FFN up visits
+to 21 selected matrices across both passes. The existing U16 kernel
+already handles five full linear waves in this range. Its last wave
+evaluates both decoders before selecting and moving the results.
+
+The new path converts the two normal scales in a header together via
+`half2` after clearing the low half's tag. It preserves the sign of the
+second half. Either zero or a subnormal in the pair selects the integer
+decoder. A digest-checked scan found 114 subnormal values in 86 of
+4,223,616 scale pairs on 26 of these rows, counting visits. For linear
+counts 0–79 and 96, both header conversion and the inner loop keep the
+previous general path.
+
+In the last wave, each pair of lanes reads one physical group and uses
+its position relative to the linear boundary to choose the decoder.
+The scale shuffles execute before the branch. A final shuffle moves the
+Gaussian contributions to their original accumulating lanes. The dot
+products, accumulation order, 1,744-byte rows and 64-thread dispatch
+stay unchanged. No new weights or scratch buffers are needed.
+
+### Isolated FFN up measurements
+
+On M2 Max, each trial rotated six copies of the layer 3 matrix and six
+inputs. Timing used Metal GPU command durations in batches of 120
+projections for at least 1.05 seconds per window. After warmup, three
+trials per mode rotated order. Each timed window followed three fresh
+GPU readings at or below 10%. The clock filter required at least
+1370 MHz active-time-weighted frequency, 70% GPU busy and 70% coverage.
+All 90 projection windows across four series qualified. The table
+compares the best eligible times within each series.
+
+| Series | U16 µs (MHz) | Candidate | µs (MHz) | GPU time saved |
+| --- | ---: | --- | ---: | ---: |
+| Loop scheduling | 95.643 (1387.58) | Six waves in one loop | 101.043 (1394.61) | −5.65% |
+| Scale and tail | 95.730 (1390.05) | Paired scales only | 93.823 (1385.08) | 1.99% |
+| Combinations | 96.094 (1386.22) | Paired scales and a branched tail | 93.092 (1387.18) | 3.12% |
+| Crystal sources | 95.295 (1393.64) | `paired` with a shared dot | 91.727 (1395.47) | 3.74% |
+
+Unrolling the five full waves added 20.31% to U16 time in the first
+series. In the combinations series the two-bank lookup table with
+paired scales took 93.302 µs at 1384.68 MHz. The separate input-sum
+pass with paired scales took 93.793 µs at 1384.63 MHz, including its
+dispatch. Neither justified extra storage or dispatches. The final
+comparison used separate libraries exported from Crystal. Both best
+runs had 100% GPU busy and clock coverage of 88.7% and 78.5% for U16
+and paired respectively.
+
+### Two-pass generation and numerical checks
+
+The queued graph used two passes, capacity 512 and no drafting. For
+each prompt, warmup preceded three rotating trials per mode with
+160 timed decode steps following the prefill prediction. Story reversed
+the order. All 18 trials met the same clock and load criteria as the
+projection test. All six best runs recorded 1398 MHz and 100% GPU busy.
+
+| Prompt | Native Q4_K_M tokens/s | U16 tokens/s | Paired tokens/s | Paired vs U16 | Saved per step |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Code | 86.659 | 80.089 | 80.588 | +0.62% | 0.077 ms |
+| Story | 86.933 | 79.417 | 80.123 | +0.89% | 0.111 ms |
+
+The two hybrid modes produced identical IDs and final FP32 rows.
+Native and hybrid share the first 60 predictions on code and eight on
+story before their sequences diverge. Native serves as a throughput
+control on each prompt. Paired still needs 1.298 ms less per step on
+code and 1.370 ms less on story to reach 90 tokens/s. The small gain
+over U16 on these two prompts leaves native Q4_K_M as the default.
+
+A separate 56-step code control kept all 57 predictions identical across
+the three modes. Under heavier host load only one of nine trials qualified
+(U16 at 1374.49 MHz). This series provides no timing comparison.
+
+The Metal spec checks all 63,488 finite FP16 encodings in each scale
+position with the low tag and the high sign treated separately. It also
+compares six layouts against each other and FP64 reference products at
+all 97 boundaries, with guard values outside the output. Separate probes
+matched U16 on 2,359,296 FP32 lane partials per fixture, across two sets
+of four fixtures including shuffled boundaries. Worst relative L2 after
+activation was below 2.56e-7. Dropping the final Gaussian contribution
+in a negative control caused 24,192 lane mismatches on mixed weights.
+
+The committed lane test also compares the general two-stream loop and
+the new path before reduction. Flipping one bit in lane 17 at count 95
+in a scratch copy failed only this test. The final output test passed
+with the fault present.
+
+For eight 64-position BF16 continuations, U16 and paired agreed on all
+512 predictions and the digests of all 67,108,864 FP32 logits. Both
+retained 464/512 BF16 predictions with mean KL 0.03729508. Native
+Q4_K_M retained 461/512 with mean KL 0.03884886 and led on test4,
+test3 and story. The agreement between U16 and paired applies to the
+tested inputs. Differences from BF16 remain.
+
+Stepwise free replay matched every byte of 322 FP32 rows between
+the hybrid modes and reproduced the archived IDs. Standalone paired
+generation reproduced 161 code IDs. With all 23 matrices enabled, U16
+and paired produced the same 32 predictions on prose.
+
+Rebuild the diagnostic programs and run the Metal spec as for U16.
+Use the fitted selection and the same token files for both modes.
+
+```sh
+scripts/run_safe.sh build/g32_compare 540 19600 --paired 64 build/g32 \
+  test{4,5,6,3}.ids math.ids newcode.ids story.ids prose.ids
+scripts/run_safe.sh build/g32_generate 180 9300 build/g32 paired newcode.ids 161
+```
+
+Use `paired_all` to exercise all 23 matrices. Remeasure after changing
+the model, fitted selection, graph, kernel, hardware, compiler, clock
+observer or competing workload.
+
 ## Checks
 
 ```sh
