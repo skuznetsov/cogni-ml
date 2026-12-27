@@ -69,7 +69,7 @@ begin
       end
       profile = capture.try { |active| Timing.report(active.timelines, host_start, host_end, steps, gpu) }
       puts({rep: rep, g32_read_ahead: mode.in?("six", "transition") && Dory2Reference::G32::Sources::READ_AHEAD,
-            gdp_decode_threads: DoryMetal::Ops::GDP_DECODE_THREADS,
+            unpack: DoryMetal::DecodeUnpack::MODES, gdp_decode_threads: DoryMetal::Ops::GDP_DECODE_THREADS,
             decode_payload: owners[mode].decode_payload(session.layout),
             arm: arm, steps: steps, start_ns: start, end_ns: stop, uptime_start_ns: host_start,
             uptime_end_ns: host_end, gpu_seconds: gpu, ids: ids, logits_sha256: Digest::SHA256.hexdigest(bytes),

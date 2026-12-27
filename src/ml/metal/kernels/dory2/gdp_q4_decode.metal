@@ -47,10 +47,14 @@ static inline void dory2_q4_fixed(
             const ushort kmask1 = 0x3f3f, kmask2 = 0x0f0f, kmask3 = 0xc0c0;
             ushort sc16[4];
             thread const uchar* sc8 = (thread const uchar*)sc16;
+#ifdef DORY2_FAST_Q4
+            q4k_unpack_scales(a, b, c, sc16);
+#else
             sc16[0] = a & kmask1;
             sc16[1] = b & kmask1;
             sc16[2] = (c & kmask2) | ((a & kmask3) >> 2);
             sc16[3] = ((c >> 4) & kmask2) | ((b & kmask3) >> 2);
+#endif
             const uint2 q1 = *reinterpret_cast<device const uint2*>(codes + (uint(lane) % 8u) * 8u);
             const uint2 q2 = *reinterpret_cast<device const uint2*>(codes + 64u + (uint(lane) % 8u) * 8u);
             const float4 acc1 = q4k_dot_packed(q1, yl);
@@ -140,6 +144,16 @@ static inline void dory2_v_q6_packed(
         }
         FOR_UNROLL for (short row = 0; row < 3; ++row) {
             device const uchar* p = weights + (first + uint(row)) * row_bytes + i * 210u;
+#ifdef DORY2_FAST_Q6
+            const Q56KFastCodes4 codes = q56k_fast_unpack4(
+                q56k_fast_load4(p + loff),
+                q56k_fast_load4(p + loff + 32u),
+                q56k_fast_load4(p + 128u + hoff));
+            const char4 q0 = codes.q0;
+            const char4 q1 = codes.q1;
+            const char4 q2 = codes.q2;
+            const char4 q3 = codes.q3;
+#else
             const uint a = dory2_q6_load4(p + loff);
             const uint b = dory2_q6_load4(p + loff + 32u);
             const uint h = dory2_q6_load4(p + 128u + hoff);
@@ -147,16 +161,24 @@ static inline void dory2_v_q6_packed(
             const uchar4 q1 = as_type<uchar4>((b & 0x0f0f0f0fu) | ((h & 0x0c0c0c0cu) << 2));
             const uchar4 q2 = as_type<uchar4>(((a >> 4) & 0x0f0f0f0fu) | (h & 0x30303030u));
             const uchar4 q3 = as_type<uchar4>(((b >> 4) & 0x0f0f0f0fu) | ((h & 0xc0c0c0c0u) >> 2));
+#endif
             const char4 sc = char4(*(device const char*)(p + 192u + is),
                                    *(device const char*)(p + 194u + is),
                                    *(device const char*)(p + 196u + is),
                                    *(device const char*)(p + 198u + is));
             float4 sums = float4(0.f);
             FOR_UNROLL for (short l = 0; l < 4; ++l) {
+#ifdef DORY2_FAST_Q6
+                sums[0] += yl[4*l + 0] * float(q0[l]);
+                sums[1] += yl[4*l + 1] * float(q1[l]);
+                sums[2] += yl[4*l + 2] * float(q2[l]);
+                sums[3] += yl[4*l + 3] * float(q3[l]);
+#else
                 sums[0] += yl[4*l + 0] * (int(q0[l]) - 32);
                 sums[1] += yl[4*l + 1] * (int(q1[l]) - 32);
                 sums[2] += yl[4*l + 2] * (int(q2[l]) - 32);
                 sums[3] += yl[4*l + 3] * (int(q3[l]) - 32);
+#endif
             }
             const half d = *reinterpret_cast<device const half*>(p + 208u);
             acc[row] += d * (sums[0] * sc[0] + sums[1] * sc[1] + sums[2] * sc[2] + sums[3] * sc[3]);

@@ -30,6 +30,10 @@ kernel void dory2_pack_sparse_down(
                 const uint q = ((lo >> (j / 2u * 4u)) & 15u) | (((hi >> (2u * j)) & 3u) << 4u);
                 word |= q << (6u * l);
             }
+#ifdef DORY2_SIGNED_SPARSE6
+            // Toggle each six-bit sign bit so signed shifts decode q - 32.
+            word ^= 0x00820820u;
+#endif
             words[((sg * 24u + group.y / 2u) * 4u + j) * 32u + lane] = word;
         }
     }
@@ -104,9 +108,21 @@ static inline void dory2_sparse_down_rows(
                 const uint q = words[(k * 4u + j) * 32u + lane];
                 const float4 y = v[8u * j];
                 sc[j] = char(q >> 24u);
+#ifdef DORY2_SIGNED_SPARSE6
+                const int4 codes = int4(
+                    as_type<int>(q << 26u) >> 26,
+                    as_type<int>(q << 20u) >> 26,
+                    as_type<int>(q << 14u) >> 26,
+                    as_type<int>(q << 8u) >> 26);
+                sums[j] += y[0] * codes[0];
+                sums[j] += y[1] * codes[1];
+                sums[j] += y[2] * codes[2];
+                sums[j] += y[3] * codes[3];
+#else
                 #pragma clang loop unroll(full)
                 for (uint l = 0; l < 4u; ++l)
                     sums[j] += y[l] * (int((q >> (6u * l)) & 63u) - 32);
+#endif
             }
         }
         sum += d * (sums[0] * sc[0] + sums[1] * sc[1] + sums[2] * sc[2] + sums[3] * sc[3]);

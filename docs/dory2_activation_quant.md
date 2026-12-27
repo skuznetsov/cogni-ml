@@ -4198,6 +4198,168 @@ BF16 agreement. Repeat the four arms on the same prompts and recheck the
 full logit trajectories, selected IDs and bound sizes after changing the
 weights, policy, compiler, GPU, routing or packing.
 
+## Graph-wide Q4_K and Q6_K unpack experiments on M2 Max
+
+Dory decode can select four independent compile-time switches. The
+default, strict reference, prefill GEMMs, quantization policy and GGUF
+bytes are unchanged. The flags do not enable drafting.
+
+| Crystal flag | Affected work |
+| --- | --- |
+| `-Ddory2_fast_q4` | Decode the Q4_K scales and minima in two 32-bit words. Apply to grouped GDP, standalone projections, FFN up and adapters. |
+| `-Ddory2_fast_q6` | Load the two low streams and high bits as packed halfwords and center four vectors of four signed codes before accumulation. Apply to mixed GDP, dense FFN down, attention V and the output head. |
+| `-Ddory2_fast_sparse4` | Expand the two pairs explicitly in the sparse Q4_K down dot product. |
+| `-Ddory2_signed_sparse6` | Flip the four sign bits at pack time, sign-extend the fields at decode and preserve the top scale byte. Use the matching in-memory packer and reader together. |
+
+The original Q4 idea moved the nibble masks across the bitcast.
+Compiling six kernels offline for applegpu_g14s produced byte-identical
+machine code in every case. Exclude that pilot from the speed comparison.
+The replacement pairs two scale halfwords, extracts their low six bits
+per byte, then combines the high bits with a third halfword duplicated
+12 bits apart. Masking clears the overlap at bits 12 through 15.
+The FP32 accumulation and compensation order stay intact. All Q6_K
+loads must support odd blocks at the 210-byte stride. A distinct
+`dory2_mv_q6_k_packed` name isolates the experimental kernel from the
+shared pipeline cache. The strict path retains its original source.
+
+Offline Metal 4.0, safe math, metalfe-32023.922.4, g14s. The inner
+Mach-O text shrank from 5,624 to 5,470 bytes for Q4 FFN up, 2,976 to
+2,898 for all-Q4 GDP, and 1,456 to 1,274 for the Q6 head. The two
+sparse Q6 compute kernels grew by 40 bytes each. These sizes establish
+a code change only. They cannot predict executed instructions or speed.
+
+The CPU checks exercised all 2^24 Q4 scale/minimum byte triples in
+each lane, one million mixed pairs, all 2^24 sparse Q6 code words,
+and odd-stride Q6 windows. A wrong shift and a swapped nibble failed
+the equivalence checks. All 54 CPU specs passed. The 13 Metal specs
+passed separately for default, all four flags, and all four with compact
+GDP. These include every code in each sparse six-bit field, scale and
+tail guards, and the strict and experimental output pipelines.
+
+For timing, run a single release build and weight policy per process,
+one warmup and three repeats. Time 160 greedy decode steps after the
+50-token code prompt and first prediction. Use both passes, native
+GDP, no speculative execution. Check three fresh GPU load samples at
+or below 10% before launch and each timed repeat. Require at least
+70% clock coverage, 70% active residency and 1,370 MHz weighted by
+active time before rounding. Reject co-delivered samples around a
+measurement. After frequent clock exclusions the pause outside the
+timer increased from 2.8 to 8.2 seconds. The table pools qualifying
+maxima for identical binaries, prompts and selections across pauses.
+The GPU column uses the union of command intervals per step. It does
+not measure memory bandwidth or SIMD occupancy. Exactly 39 of 108 timed
+repeats qualified across 36 isolated processes. The best result in
+every row is unchanged when restricted to the 8.2-second pause.
+Three archived reference processes and two diagnostic profiles were
+excluded from this ranking.
+
+| Policy | Unpack | Eligible | Best t/s | GPU MHz | Delta | GPU ms/step | Outside GPU ms/step |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Six 8 | Default | 3/15 | 84.167 | 1385.90 | +0.00% | 11.7637 | 0.1174 |
+| Six 8 | Q4 | 1/15 | 83.878 | 1391.03 | -0.34% | 11.8035 | 0.1185 |
+| Six 8 | Q6 | 5/12 | 83.883 | 1380.70 | -0.34% | 11.7584 | 0.1630 |
+| Six 8 | Signed sparse Q6 | 4/9 | 82.882 | 1398.00 | -1.53% | 11.9490 | 0.1163 |
+| Six 8 | Unrolled sparse Q4 | 6/12 | 84.678 | 1396.15 | +0.61% | 11.6883 | 0.1211 |
+| Six 8 | All four | 3/9 | 83.385 | 1398.00 | -0.93% | 11.8764 | 0.1162 |
+| Six 8 | Q4 + Q6 | 3/6 | 83.736 | 1398.00 | -0.51% | 11.8054 | 0.1369 |
+| Six 21 | Default | 2/6 | 80.212 | 1396.80 | +0.00% | 12.3030 | 0.1640 |
+| Six 21 | Q4 | 2/6 | 81.285 | 1395.63 | +1.34% | 12.1900 | 0.1124 |
+| Six 21 | Q6 | 1/6 | 80.279 | 1383.07 | +0.08% | 12.3183 | 0.1382 |
+| Six 21 | All four | 2/3 | 80.172 | 1387.48 | -0.05% | 12.3123 | 0.1609 |
+| Six 21 | Q4 + Q6 | 2/3 | 80.450 | 1381.75 | +0.30% | 12.2878 | 0.1422 |
+| Q4_K_M | Default | 2/3 | 85.093 | 1384.85 | +0.00% | 11.5898 | 0.1621 |
+| Q4_K_M | All four | 3/3 | 85.689 | 1374.66 | +0.70% | 11.5463 | 0.1238 |
+
+Six 8 and Six 21 use the frozen sets of 8 and 21 G32 FFN up matrices.
+Remaining Q4 and Q6 matrices retain their original quantized bytes.
+Deltas are relative to the fastest qualifying default for the same
+selection. The highest Six 8 sparse Q4 rates were 84.436 and 84.678
+in two separate processes. A later default reached 84.167, well above
+its earlier 81.790. This materially narrows the apparent gain.
+On Six 21, Q4 alone won by 1.34% at nearly the same frequency as the
+control. Adding the Q6 and sparse switches did not improve that peak.
+
+At 84.678 t/s each step takes 11.8094 ms, including 11.6883 ms inside
+GPU commands. Reaching 90 t/s requires saving 0.6983 ms, more than all
+time outside those commands. Keep these variants opt-in. The small
+peak differences, clock exclusions and uneven sample counts do not
+establish a stable speedup across policies. No configuration reached
+90 t/s, including the native Q4_K_M control family.
+
+Separate timestamped captures verified 76 logical layers. Each profile
+had 78 short-attention steps with 587 dispatches and 82 split-attention
+steps with 596. The new Q6 pipeline served attention V at logical indices
+19 and 43 and the output head. In this graph all 26 Q6 down visits used
+the sparse path. Changing only the dense Q6 helper cannot speed them up.
+
+On Six 8 the fastest eligible instrumented windows ran at 1,375.26
+and 1,384.61 MHz respectively. Compare their sampled milliseconds per
+step only as a guide to which kernels to examine.
+
+| Dispatch group | Default | All four |
+| --- | ---: | ---: |
+| GDP input, 17 Q4 and 17 mixed | 2.9961 | 2.9431 |
+| Q4 FFN up, 21 calls | 1.4121 | 1.3800 |
+| G32 FFN up, 12 calls, unchanged | 1.0843 | 1.0712 |
+| Q6 output head | 0.9294 | 0.9044 |
+| Q6 sparse FFN down, including masks | 2.1050 | 2.2266 |
+| Q4 sparse FFN down, including masks | 0.3528 | 0.3482 |
+
+The unchanged G32 bucket moved too. One profile pair cannot separate
+all clock, scheduling and instrumentation effects. Keep these profiles
+out of the wall-rate ranking.
+
+Compare each weight policy to its own archived trajectory before
+comparing the policies to BF16. For code and story, each build checked
+two sets of 161 rows of 131,072 finite FP32 logits, including the first
+prediction, and the greedy token IDs. All rows matched bit for bit for
+Six 8 with each of the four individual switches, the dense pair and all
+four together. Six 21 matched with Q4 alone, Q6 alone, the pair and all
+four. The SHA-256 of each resident 22,609,920-byte G32 buffer matched
+its source. Every timed repeat also checked token IDs and the final
+logit digest. The performance comparison changes only unpacking within
+a policy. The G32 weight selection is what can improve BF16 agreement.
+
+Replay the BF16 teacher for up to 64 positions per prompt, including
+any early stop. The build with all switches reproduced the archived
+per-prompt top-1 counts, mean KL and RMS for all 20 earlier prompts
+and all three policies. Eight additional English and Russian prompts
+were fixed and tokenized before their first comparison. Report the
+number of BF16 top-1 matches and the position-weighted mean KL with
+BF16 as the reference. Lower KL is better.
+
+| Prompts | Q4_K_M | Six 8 | Six 21 |
+| --- | ---: | ---: | ---: |
+| Previous 20 | 1168/1280 · 0.0353724 | 1171/1280 · 0.0348408 | 1178/1280 · 0.0344640 |
+| New 8 | 450/485 · 0.0402442 | 449/485 · 0.0385967 | 445/485 · 0.0383405 |
+| All 28 | 1618/1765 · 0.0367111 | 1620/1765 · 0.0358728 | 1623/1765 · 0.0355292 |
+
+The museum translation stopped at row 37. All policies used exactly
+the same 485 new positions. On these eight prompts, Six 21 reduced
+mean KL by 4.73% and Six 8 by 4.09%, but top-1 agreement fell by five
+and one positions respectively. On the earlier four-prompt group
+(gaps, pendulum, ferry and postcard), both G32 selections had higher
+mean KL than Q4_K_M. Across all 28, Six 21 reduced mean KL by 3.22% and
+improved top-1 agreement by five positions. Six 8 reduced mean KL by
+2.28% and gained two positions. These are comparisons of BF16 agreement on
+this finite suite. They do not establish better task accuracy or a
+uniform improvement on new prompts.
+
+Recheck the packed representation and strict pipeline selection with
+the local GGUF paths and Metal bridge configured as above. Repeat
+without the four flags for the control and add `-Ddory2_gdp_compact`
+to check the compact GDP reader.
+
+```sh
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 380 15400 spec \
+  -Ddory2_fast_q4 -Ddory2_fast_q6 -Ddory2_fast_sparse4 -Ddory2_signed_sparse6 \
+  spec/dory2_quant_metal_spec.cr --link-flags "$LINK"
+```
+
+Rerun timings after changes to the GPU, compiler, weight selection,
+decode graph or prompt. Recheck logits and teacher agreement after
+any change to the packed representation, model or arithmetic.
+
 ## Checks
 
 ```sh

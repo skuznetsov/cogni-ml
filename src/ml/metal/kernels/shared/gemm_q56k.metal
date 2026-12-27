@@ -650,6 +650,32 @@ kernel void embed_q6k_f32_from_token_ids_scaled(
 constant short MV6_NSG = 2;
 constant short MV6_NR0 = 1;
 
+#ifdef DORY2_FAST_Q6
+// The 210-byte Q6_K stride guarantees only two-byte alignment. Read each
+// four-code window as two packed halfwords so the fast path stays valid for
+// odd blocks while doing the bit extraction four bytes at a time.
+struct Q56KFastCodes4 {
+    char4 q0;
+    char4 q1;
+    char4 q2;
+    char4 q3;
+};
+
+static inline uint q56k_fast_load4(device const uint8_t* p) {
+    const ushort2 halves = ushort2(*reinterpret_cast<device const packed_ushort2*>(p));
+    return as_type<uint>(halves);
+}
+
+static inline Q56KFastCodes4 q56k_fast_unpack4(uint a, uint b, uint h) {
+    Q56KFastCodes4 q;
+    q.q0 = as_type<char4>((a & 0x0f0f0f0fu) | ((h & 0x03030303u) << 4)) - char4(32);
+    q.q1 = as_type<char4>((b & 0x0f0f0f0fu) | ((h & 0x0c0c0c0cu) << 2)) - char4(32);
+    q.q2 = as_type<char4>(((a >> 4) & 0x0f0f0f0fu) | (h & 0x30303030u)) - char4(32);
+    q.q3 = as_type<char4>(((b >> 4) & 0x0f0f0f0fu) | ((h & 0xc0c0c0c0u) >> 2)) - char4(32);
+    return q;
+}
+#endif
+
 // GEMV for Q6_K. Direct port of llama.cpp kernel_mul_mv_q6_K_f32_impl.
 template <bool PackedScales, short Rows, short Groups>
 static inline void simd_mv_q6k_f32_rows(
@@ -701,6 +727,10 @@ static inline void simd_mv_q6k_f32_rows(
             device const uint8_t * q1 = blk->ql + q_offset_l;
             device const uint8_t * q2 = q1 + 32;
             device const uint8_t * qh = blk->qh + q_offset_h;
+#ifdef DORY2_FAST_Q6
+            const Q56KFastCodes4 codes = q56k_fast_unpack4(
+                q56k_fast_load4(q1), q56k_fast_load4(q2), q56k_fast_load4(qh));
+#endif
             char4 sc;
             if (PackedScales) {
                 // Adjacent 210-byte Q6_K blocks are only halfword aligned.
@@ -715,10 +745,17 @@ static inline void simd_mv_q6k_f32_rows(
 
             float4 sums = {0.f, 0.f, 0.f, 0.f};
             FOR_UNROLL for (short l = 0; l < 4; ++l) {
+#ifdef DORY2_FAST_Q6
+                sums[0] += yl[4*l + 0] * float(codes.q0[l]);
+                sums[1] += yl[4*l + 1] * float(codes.q1[l]);
+                sums[2] += yl[4*l + 2] * float(codes.q2[l]);
+                sums[3] += yl[4*l + 3] * float(codes.q3[l]);
+#else
                 sums[0] += yl[4*l + 0] * ((int8_t)((q1[l] & 0xF) | ((qh[l] & kmask1) << 4)) - 32);
                 sums[1] += yl[4*l + 1] * ((int8_t)((q2[l] & 0xF) | ((qh[l] & kmask2) << 2)) - 32);
                 sums[2] += yl[4*l + 2] * ((int8_t)((q1[l]  >> 4) | ((qh[l] & kmask3) << 0)) - 32);
                 sums[3] += yl[4*l + 3] * ((int8_t)((q2[l]  >> 4) | ((qh[l] & kmask4) >> 2)) - 32);
+#endif
             }
 
             sumf[row] += dh[0] * (sums[0] * sc[0] + sums[1] * sc[1] +
@@ -755,8 +792,14 @@ kernel void simd_mv_q6k_f32_impl(
 
 using Q6KMatVec = void(device const uint8_t*, device const float*, device float*,
                        constant uint&, constant uint&, constant uint&, uint3, ushort, ushort);
+#ifdef DORY2_FAST_Q6
+// Dory compiles a separate source for the packed path. Do not publish
+// the shared GEMV names from it. The pipeline cache is keyed by name.
+template [[host_name("dory2_mv_q6_k_packed")]] kernel Q6KMatVec simd_mv_q6k_f32_impl<true>;
+#else
 template [[host_name("simd_mv_q6k_f32")]] kernel Q6KMatVec simd_mv_q6k_f32_impl<false>;
 template [[host_name("simd_mv_q6k_f32_packed")]] kernel Q6KMatVec simd_mv_q6k_f32_impl<true>;
+#endif
 
 // Same arithmetic as simd_mv_q6k_f32, but folds the final residual add into
 // the output write. Used by the decode FFN-down path to remove one add kernel.

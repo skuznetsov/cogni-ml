@@ -91,7 +91,7 @@ module Dory2Reference::G32::StageLabels
     # A capped sparse cache legitimately falls back to a dense projection.
     if ML::Dory2::Inspector::Q6_K_FFN_DOWN.includes?(layer.physical)
       if layer.section.input?
-        names == ["simd_mv_q6k_f32_packed"] || names == ["dory2_sparse_down_mask", "dory2_sparse_down"]
+        names == [ML::Dory2::Metal::DecodeUnpack::Q6_MV] || names == ["dory2_sparse_down_mask", "dory2_sparse_down"]
       else
         names == ["dory2_q6_k_down_residual"] || names == ["dory2_sparse_down_mask", "dory2_sparse_down_residual"]
       end

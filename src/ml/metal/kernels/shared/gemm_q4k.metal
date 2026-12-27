@@ -156,6 +156,20 @@ void dequantize_q4_K_fn(device const block_q4_K *xb, short il, thread half4x4 & 
 constant short MV_NSG = 2;   // simdgroups per threadgroup
 constant short MV_NR0 = 2;   // output rows per simdgroup (amortize y loads)
 
+#ifdef DORY2_FAST_Q4
+// Decode two scales and two minima per word. Duplicating c at bit 12
+// places its high nibbles in the upper byte pair. The overlap at bits
+// 12..15 is discarded by the mask. The two high bits come from a and b.
+static inline void q4k_unpack_scales(ushort a, ushort b, ushort c, thread ushort* sc16) {
+    const uint ab = as_type<uint>(ushort2(a, b));
+    const uint lo = ab & 0x3f3f3f3fu;
+    const uint hi = ((uint(c) | (uint(c) << 12u)) & 0x0f0f0f0fu)
+                  | ((ab & 0xc0c0c0c0u) >> 2u);
+    const ushort4 sc = as_type<ushort4>(uint2(lo, hi));
+    FOR_UNROLL for (short i = 0; i < 4; ++i) sc16[i] = sc[i];
+}
+#endif
+
 // Q4_K code windows start at byte 16 of a 144-byte block. For callers
 // with 8-byte-aligned rows, load eight bytes at once and mask two 16-bit
 // words per integer operation. Keep the four FP32 sums in their original
@@ -262,10 +276,14 @@ static inline void simd_mv_q4k_f32_impl(
                 b = sc[2];
                 c = sc[4];
             }
+#ifdef DORY2_FAST_Q4
+            q4k_unpack_scales(a, b, c, sc16);
+#else
             sc16[0] = a & kmask1;
             sc16[1] = b & kmask1;
             sc16[2] = (c & kmask2) | ((a & kmask3) >> 2);
             sc16[3] = ((c >> 4) & kmask2) | ((b & kmask3) >> 2);
+#endif
 
             device const uint16_t * q2 = q1 + 32;
 

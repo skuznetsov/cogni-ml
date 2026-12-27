@@ -425,6 +425,17 @@ require "spec"
          {63, 46, 0x7bff_u16}, {3071, 46, 0xfe01_u16} }.each do |row, block, bits|
           scales[(row * 48 + block) * 105 + 104] = bits
         end
+        # Exercise every code in every six-bit field with nonuniform
+        # neighbours. The signed representation must keep the scale intact.
+        64.times do |row|
+          block = raw.contents.as(UInt8*) + row * 48 * 210
+          4.times do |i|
+            code = (row + 17 * i) % 64
+            block[i] = (code & 15).to_u8
+            block[128 + i] = (code >> 4).to_u8
+          end
+          block[192] = (255 - row).to_u8
+        end
         # Tile 1, odd block 1 starts the second reduction lane's stream.
         odd = raw.contents.as(UInt8*) + (32 * 48 + 1) * 210
         odd[0] = 7_u8
@@ -447,9 +458,21 @@ require "spec"
         end
         tail = packed.contents.as(UInt8*) + packed_bytes
         tile = packed.contents.as(UInt8*) + packed_bytes // 96
-        tile.as(UInt32*)[24 * 4 * 32].should eq(0x82000007_u32)
+        signed = {{ flag?(:dory2_signed_sparse6) }}
+        64.times do |row|
+          word = (packed.contents.as(UInt8*) + (row // 32) * (packed_bytes // 96)).as(UInt32*)[row % 32]
+          (word >> 24).should eq(255 - row)
+          4.times do |i|
+            field = ((word >> (6 * i)) & 63).to_i
+            value = signed ? (field >= 32 ? field - 64 : field) : field - 32
+            value.should eq((row + 17 * i) % 64 - 32)
+          end
+        end
+        sign_bits = signed ? 0x00820820_u32 : 0_u32
+        tile.as(UInt32*)[24 * 4 * 32].should eq(0x82000007_u32 ^ sign_bits)
         scale_bytes = 48 * 32 * 2
-        (tail - scale_bytes - 4).as(UInt32*).value.should eq(0x81000000_u32 | 1 | (18 << 6) | (35 << 12) | (52 << 18))
+        last_word = 0x81000000_u32 | 1 | (18 << 6) | (35 << 12) | (52 << 18)
+        (tail - scale_bytes - 4).as(UInt32*).value.should eq(last_word ^ sign_bits)
         (tail - scale_bytes).as(UInt16*)[46 * 32 + 31].should eq(0xfe01_u16)
         guard.all? { |v| v == 0xa5_u8 }.should be_true
         required = Slice.new(tail.as(UInt32*), 192)
@@ -721,7 +744,10 @@ require "spec"
               prefix.size.should eq(ML::Dory2::Metal::Ops::DRAFT_VOCAB * 4)
               op.project("output.weight", input, expected)
               target_op.project("output.weight", input, target)
+              expected_pipeline = {{ flag?(:dory2_fast_q6) }} ? "dory2_mv_q6_k_packed" : "simd_mv_q6k_f32_packed"
+              target_op.encoder.dory2_spec_pipeline_name.should eq(expected_pipeline)
               strict_op.project("output.weight", input, strict)
+              strict_op.encoder.dory2_spec_pipeline_name.should eq("simd_mv_q6k_f32")
             ensure
               enc.end_encoding
             end

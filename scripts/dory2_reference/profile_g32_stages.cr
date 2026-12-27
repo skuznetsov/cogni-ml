@@ -112,7 +112,7 @@ begin
         stages = stage_report(capture.resolve, commands.timelines, session.layout, grouped, selected, selected ? mode : "stripe", left.not_nil!, right.not_nil!)
       end
       puts({rep: rep, g32_read_ahead: mode.in?("six", "transition") && Dory2Reference::G32::Sources::READ_AHEAD,
-            gdp_decode_threads: DoryMetal::Ops::GDP_DECODE_THREADS,
+            unpack: DoryMetal::DecodeUnpack::MODES, gdp_decode_threads: DoryMetal::Ops::GDP_DECODE_THREADS,
             decode_payload: owner.decode_payload(session.layout),
             arm: mode, granularity: granularity, steps: steps, start_ns: start, end_ns: stop,
             uptime_start_ns: host_start, uptime_end_ns: host_end, gpu_seconds: gpu, ids: ids,

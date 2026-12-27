@@ -97,12 +97,25 @@ static inline float4 dory2_q4_word_acc(
     const ushort2 b = as_type<ushort2>(word & 0x0f000f00u);
     const ushort2 c = as_type<ushort2>(word & 0x00f000f0u);
     const ushort2 d = as_type<ushort2>(word & 0xf000f000u);
+#ifdef DORY2_FAST_SPARSE
+    // Spell out the two packed pairs so this variant has no loop control.
+    // Each accumulator still receives its products in i order.
+    acc[0] += y[0] * a[0];
+    acc[1] += y[1] * b[0];
+    acc[2] += y[32] * c[0];
+    acc[3] += y[33] * d[0];
+    acc[0] += y[2] * a[1];
+    acc[1] += y[3] * b[1];
+    acc[2] += y[34] * c[1];
+    acc[3] += y[35] * d[1];
+#else
     for (uint i = 0u; i < 2u; ++i) {
         acc[0] += y[2u * i] * a[i];
         acc[1] += y[2u * i + 1u] * b[i];
         acc[2] += y[2u * i + 32u] * c[i];
         acc[3] += y[2u * i + 33u] * d[i];
     }
+#endif
     return acc;
 }
 
