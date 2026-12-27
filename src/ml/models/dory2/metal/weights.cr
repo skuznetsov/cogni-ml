@@ -13,7 +13,8 @@ module ML::Dory2::Metal
     SIGNED6  = {{ flag?(:dory2_signed_sparse6) }}
     COMPACT6 = {{ flag?(:dory2_compact_sparse6) }}
     SHARED_D = {{ flag?(:dory2_shared_sparse_d) }}
-    MODES    = {q4: Q4, q6: Q6, sparse4: SPARSE4, signed6: SIGNED6, compact6: COMPACT6, shared_d: SHARED_D}
+    FIRST6   = {{ flag?(:dory2_first_sparse6) }}
+    MODES    = {q4: Q4, q6: Q6, sparse4: SPARSE4, signed6: SIGNED6, compact6: COMPACT6, shared_d: SHARED_D, first6: FIRST6}
     Q6_MV    = Q6 ? "dory2_mv_q6_k_packed" : "simd_mv_q6k_f32_packed"
   end
 
@@ -37,9 +38,10 @@ module ML::Dory2::Metal
 
     private SIGNED6_PREFIX  = DecodeUnpack::SIGNED6 ? "#define DORY2_SIGNED_SPARSE6 1\n" : ""
     private COMPACT6_PREFIX = DecodeUnpack::COMPACT6 ? "#define DORY2_COMPACT_SPARSE6 1\n" : ""
+    private FIRST6_PREFIX   = DecodeUnpack::FIRST6 ? "#define DORY2_FIRST_SPARSE6 1\n" : ""
     private SHARED_D_PREFIX = DecodeUnpack::SHARED_D ? "#define DORY2_SHARED_SPARSE_D 1\n" : ""
     private SPARSE4_PREFIX  = DecodeUnpack::SPARSE4 ? "#define DORY2_FAST_SPARSE 1\n" : ""
-    SPARSE_DOWN     = SIGNED6_PREFIX + COMPACT6_PREFIX + SHARED_D_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/sparse_down.metal") }}
+    SPARSE_DOWN     = SIGNED6_PREFIX + COMPACT6_PREFIX + SHARED_D_PREFIX + FIRST6_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/sparse_down.metal") }}
     SPARSE_Q4_DOWN  = SPARSE4_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/sparse_q4_down.metal") }}
     # Q4_K retains 128 code bytes, four half-scale bytes and 16 expanded
     # scale/minimum bytes per block, plus four flags per 32-row tile.

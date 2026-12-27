@@ -4537,6 +4537,165 @@ matches respectively. These results support lower average divergence
 on this set. They do not establish uniformly better predictions or
 higher task accuracy on new prompts.
 
+## Sparse Q6_K active group loads without another barrier
+
+The sparse decoder reads up to four groups per active window. In the
+saved 16-step activation trace, 416 Q6_K visits covered 319,488 windows.
+Of the 231,313 nonempty windows, 105,406 had one active group, 82,637
+had two, 36,464 had three and 6,806 had all four. Issuing all four
+loads in every nonempty window would raise the logical group count
+from 407,296 to 925,252. These counts describe the access pattern.
+They cannot measure physical DRAM reads.
+
+Build with `-Ddory2_first_sparse6` to select the first active group
+directly. For each original reduction lane, two bit planes encode its
+index for all 24 windows. The loop visits only set bits of the union.
+Slot zero loads the first group unconditionally. Each other slot loads
+its own group only if that group and an earlier one are both present.
+The first product moves across leading zeros only. Later terms retain
+their FP32 accumulation slots. An exceptional input or a required
+scale still forces all four groups. There is no change to the packed
+bytes, scratch allocation, dispatch grid or existing transpose barrier.
+
+The new path removes one source-level group predicate per nonempty
+window, at the cost of mask construction and indirect indexing.
+On the offline g14s target, the plain and residual compute bodies grew
+from 1,448 and 1,518 bytes to 1,480 and 1,550 bytes. The default builds
+retained identical machine code for both projections, the packer and
+the mask kernel. Code size alone cannot predict runtime.
+
+A separate prototype moved **all** active products into consecutive
+slots. The group indices were correct even under mixed masks. The
+second row of the code prompt still differed in the full FP32
+comparison. The new 16-mask test also caught a mismatch on layer 1
+in the plain projection. This candidate was excluded from timing.
+Restoring each product to its physical slot passed the full FP32
+comparison. Matching group order alone is insufficient.
+
+### Full-graph measurement
+
+Each M2 Max release process used the same 50-token code prompt,
+two passes, one warmup and three 160-step greedy decodes without
+drafting. Each launch and timed repeat required three fresh GPU
+readings at or below 10%. Rank the fastest wall rate with an
+active-time-weighted GPU clock of at least 1,370 MHz, at least 70%
+activity and at least 70% sample coverage. Reject co-delivered
+samples near a measurement. Collect per-dispatch timestamps in
+separate processes.
+
+The Six 8 comparisons below include both launch orders.
+Every preflight sample was 0%. Each entry is the best eligible run
+in that process, with GPU time taken from the command intervals.
+The last pair followed the other load-schedule experiments.
+
+| Order | Active group loads | Eligible | Best t/s | GPU MHz | GPU ms/step |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | First active | 3/3 | 85.151 | 1,398.00 | 11.6043 |
+| 2 | Default | 3/3 | 83.737 | 1,398.00 | 11.8141 |
+| 3 | Default | 3/3 | 83.695 | 1,398.00 | 11.8191 |
+| 4 | First active | 2/3 | 85.075 | 1,394.48 | 11.6189 |
+| 5 | Default | 2/3 | 84.580 | 1,397.12 | 11.7175 |
+| 6 | First active | 2/3 | 85.841 | 1,398.00 | 11.5345 |
+
+The best wall rates improved by 1.69%, 1.65% and 1.49% respectively.
+Across all completed Six 8 series, 12 of 21 control runs and seven
+of nine first-group runs qualified. The last pair set both records.
+The fastest wall rate rose from 84.580 to **85.841 t/s** (+1.49%),
+saving 0.1736 ms per generated token.
+
+In separate instrumented processes the fastest qualified windows ran at
+1,398 MHz. One of three control profiles and all three candidate
+profiles qualified. The same 26 masks and 26 projections ran per
+generated token.
+
+| Sampled time in ms/token | Default | First active |
+| --- | ---: | ---: |
+| Masks | 0.1050 | 0.1063 |
+| 18 projections in the repeated stack | 1.6265 | 1.5225 |
+| 8 projections outside the stack | 0.3530 | 0.3279 |
+| Total | 2.0846 | 1.9567 |
+
+All 17 physical matrices spent less time in the combined mask and
+projection dispatches. The projection time fell by 6.52%, or
+6.13% including masks.
+In the first comparison the best wall time fell by 0.1982 ms per
+step. The instrumented runs show a 0.1278 ms reduction in sparse
+Q6_K. These are separate captures, so the entire wall gain cannot
+be attributed to this stage.
+
+On Six 21, first-active reached 81.640 t/s at 1,398.00 MHz
+(1/3 eligible), compared with 80.687 at 1,383.41 MHz (2/3) for
+the default. This is a single comparison with different clocks.
+
+### Other load schedules
+
+Reading the next nonempty block ahead of the current block reached
+80.173 t/s at 1,395.14 MHz. Gathering the active words of the current
+block before decoding them reached 80.279 at 1,392.97 MHz. Enumerating
+the active groups and writing every product back into its original
+slot reached 83.214 at 1,382.36 MHz. These are separate Six 8 series
+with 0% preflight utilization. None beat the default.
+
+A second prototype paired adjacent rows so a lane could share its
+activation and indexing work across two dot products. It used aligned
+`uint2` and `half2` loads on the existing layout, a union of both
+tiles' required masks and 48 workgroups instead of 96. The transpose
+used `float2`, doubling threadgroup scratch from 4 to 8 KiB while
+retaining one barrier. Both the pair and its combination with the
+first-group selector passed all 13 Metal examples and the full
+42,205,184-logit Six 8 comparison.
+
+The single eligible paired-row profile ran at 1,382.68 MHz. Masks
+and projections took 1.9773 ms per step, including 1.5505 ms in the
+repeated stack's projections and 0.3209 ms outside it. This improves
+on the control. The clock difference between the two experimental
+profiles is too large to resolve their small timing difference.
+
+The best eligible paired-row pass was 85.607 t/s at 1,385.45 MHz.
+Its repeat reached 84.688 at 1,376.02 MHz. Three of twelve passes
+qualified in total. The combination reached 85.462 at 1,390.78 MHz
+with two of six eligible. Neither beat the first-group selector.
+Leave both out of the runtime. Only the selector has the complete
+Six 21 and teacher-forced checks.
+
+Keep the first-group selector opt-in. At 11.6495 ms per step its
+best Six 8 run still needs to save about 0.5384 ms to exceed
+90 t/s. Recovering the entire gap from the profiled Q6_K projections
+alone would require a further 29.1% reduction in their time, assuming
+one-for-one transfer. Recheck bitwise equivalence and the full graph
+when the device, compiler, quantization or activation distribution
+changes.
+
+### Numerical checks and scope
+
+The Metal spec distributes all 16 group masks across each of the 24
+windows for both reduction parities. It compares the plain projection
+and gated residual against the strict path. The 13 examples passed
+with default flags, first-active alone and first-active combined with
+signed compact weights. The CPU checks passed 54 examples. Run the
+first-active Metal check with the local model paths and bridge flags
+configured.
+
+```sh
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 380 15400 spec \
+  -Ddory2_first_sparse6 spec/dory2_quant_metal_spec.cr --link-flags "$LINK"
+```
+
+First-active matched every generated ID and all 84,410,368 FP32
+logits bit for bit against the frozen references for Six 8 and
+Six 21 on the code and story prompts. Each comparison checked
+the resident G32 selections before decoding.
+
+The first-active build repeated the 28-prompt BF16 comparison above.
+All 84 per-prompt and policy rows matched the earlier top-1 counts,
+KL and RMS. Across 1,765 positions, Six 8 retained 1,620 BF16 top-1
+predictions and reduced mean KL by 2.28% relative to Q4_K_M
+(1,618 matches). Six 21 retained 1,623 and reduced mean KL by 3.22%.
+On the last eight prompts both policies lowered mean KL but lost one
+and five top-1 matches respectively. The G32 weight selection accounts
+for the measured quality advantage. The load schedule preserved it
+on these inputs. This does not imply higher accuracy on every task.
+
 ## Checks
 
 ```sh

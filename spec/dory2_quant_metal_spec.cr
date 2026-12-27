@@ -129,6 +129,21 @@ require "spec"
       (count * 12288).times do |i|
         data[QPREFIX + i] = ((i % 61 + 1).to_f32 / (i % 2 == 0 ? 67.0_f32 : -67.0_f32))
       end
+    elsif kind == :patterns
+      # Each window sees all 16 masks on both even and odd reduction lanes.
+      # Vary both parity and the live component within each active float4.
+      32.times do |lane|
+        24.times do |block|
+          pattern = (lane // 2 + lane % 2 + 7 * block) % 16
+          4.times do |slot|
+            next if pattern.bit(slot) == 0
+            component = (lane + block + 3 * slot) % 4
+            scale = ((lane + 17 * block + 7 * slot) % 61 + 1).to_f32
+            data[QPREFIX + qsparse_index(lane, block, slot) + component] =
+              scale / ((lane + slot).even? ? 67.0_f32 : -67.0_f32)
+          end
+        end
+      end
     elsif kind != :zero
       count.times do |row|
         32.times do |lane|
@@ -617,6 +632,7 @@ require "spec"
             qsparse_case(weights, names.first, :sparse, 1, mode)
           end
           qsparse_case(weights, names.first, :sparse, 2, :multi)
+          qsparse_case(weights, names.first, :patterns, 1, :normal)
           # Every loop and tail Q6_K FFN uses a per-channel residual gate.
           ML::Dory2::Inspector::Q6_K_FFN_DOWN.select { |i| i > 13 }.each do |layer|
             name = "blk.#{layer}.ffn_down.weight"
@@ -625,6 +641,7 @@ require "spec"
             [:sparse, :zero, :dense, :edge].each { |kind| qsparse_gated_case(weights, name, kind, :normal) }
           end
           gated = "blk.40.ffn_down.weight"
+          qsparse_gated_case(weights, gated, :patterns, :normal)
           [:none, :short, :misaligned, :alias_gate, :alias_input, :shared, :strict].each do |mode|
             qsparse_gated_case(weights, gated, :sparse, mode)
           end

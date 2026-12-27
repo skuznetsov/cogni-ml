@@ -134,6 +134,14 @@ static inline void dory2_sparse_down_rows(
     float sum = 0.0f;
     const uint4 active_masks = masks[sg] | required[ix];
     uint active = active_masks.x | active_masks.y | active_masks.z | active_masks.w;
+#ifdef DORY2_FIRST_SPARSE6
+    // Encode the first set group (x=0, y=1, z=2, w=3) for all 24 windows.
+    // Each bit in later also requires an earlier group in the same window.
+    const uint low = ~active_masks.x & (active_masks.y | ~active_masks.z);
+    const uint high = ~(active_masks.x | active_masks.y);
+    const uint4 later = active_masks & uint4(0u, active_masks.x,
+        active_masks.x | active_masks.y, active_masks.x | active_masks.y | active_masks.z);
+#endif
     for (; active; active &= active - 1u) {
         const uint k = ctz(active), b = ix + 2u * k, bit = 1u << k;
         device const float4 *v = x + b * 64u + (slot / 8u) * 32u + slot % 8u;
@@ -146,19 +154,27 @@ static inline void dory2_sparse_down_rows(
         char4 sc = 0;
         #pragma clang loop unroll(full)
         for (uint j = 0; j < 4u; ++j) {
+#ifdef DORY2_FIRST_SPARSE6
+            // Slot zero always has a load. Skip its original slot and keep
+            // every later contribution in place for the FP32 reduction.
+            if (j == 0u || (later[j] & bit)) {
+                const uint g = j == 0u ? (((low >> k) & 1u) | (((high >> k) & 1u) << 1u)) : j;
+#else
             if (active_masks[j] & bit) {
+                const uint g = j;
+#endif
 #ifdef DORY2_COMPACT_SPARSE6
-                const uint code_group = (sg * 24u + k) * 4u + j;
+                const uint code_group = (sg * 24u + k) * 4u + g;
                 const uint code_base = code_group * 96u;
                 const uint q = uint(*reinterpret_cast<device const ushort*>(p + code_base + lane * 2u)) |
                                (uint(p[code_base + 64u + lane]) << 16u);
-                const uint scale_index = (slot / 8u) * 8u + ((slot % 8u) / 4u) + 2u * j;
+                const uint scale_index = (slot / 8u) * 8u + ((slot % 8u) / 4u) + 2u * g;
                 sc[j] = char(p[DOWN_SCALE_OFFSET + (b * 16u + scale_index) * 32u + lane]);
 #else
-                const uint q = words[(k * 4u + j) * 32u + lane];
+                const uint q = words[(k * 4u + g) * 32u + lane];
                 sc[j] = char(q >> 24u);
 #endif
-                const float4 y = v[8u * j];
+                const float4 y = v[8u * g];
 #ifdef DORY2_SIGNED_SPARSE6
                 const int4 codes = int4(
                     as_type<int>(q << 26u) >> 26,
