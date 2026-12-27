@@ -3,6 +3,7 @@ require "./g32_split"
 require "./g32_compact"
 require "./g32_direct"
 require "./g32_dense"
+require "./g32_prime"
 require "./g32_sources"
 require "../../src/ml/metal/dispatch"
 require "../../src/ml/metal/process_lease"
@@ -28,11 +29,14 @@ require "../../src/ml/metal/process_lease"
         pos = r * 1728 + block * 144
         # Rows 80 and 97 have 80 linear groups with last offsets 16 and 15.
         gaussian = r == 97 ? (id < 15 || id == 95) : (37 * id + 13) % 96 >= r % 97
-        # d = 2^-9 or 2^-10, dmin = 2^-10. sc = 1 or 8, mn = 3.
+        # Untagged blocks can contain low scale codes and remain linear.
+        untagged_low = (r == 0 || r == 17 || r == 42) && block == 0
+        gaussian = false if untagged_low
+        # d = 2^-9 or 2^-10, dmin = 2^-10, mn = 3.
         raw[pos + 1] |= block.even? ? 0x18_u8 : 0x14_u8
         raw[pos + 1] |= 0x80_u8 if gaussian
         raw[pos + 3] = 0x14_u8
-        sc = gaussian ? 1_u8 : 8_u8
+        sc = untagged_low ? (g.even? ? 1_u8 : 7_u8) : (gaussian ? 1_u8 : 8_u8)
         if g < 4
           raw[pos + 4 + g] = sc
           raw[pos + 8 + g] = 3_u8
@@ -47,7 +51,7 @@ require "../../src/ml/metal/process_lease"
                 center = G32_POSITIVE[code < 8 ? code : 15 - code].unsafe_as(Float32)
                 d * 67 * (code < 8 ? center : -center)
               else
-                d * 8 * code - 3.0 / 1024
+                d * sc * code - 3.0 / 1024
               end
           dots[r] += x[32 * id + j] * w
         end
@@ -174,7 +178,7 @@ require "../../src/ml/metal/process_lease"
       end
     end
 
-    it "recovers raw Dense, Fold and Routes entries across masks and stream boundaries" do
+    it "recovers raw Dense, Fold, Prime and Routes entries across masks and stream boundaries" do
       pending!("Set DORY2_GPU_TESTS=1 to run the G32 Metal test") unless ENV["DORY2_GPU_TESTS"]? == "1"
       lease = ML::Metal::ProcessLease.acquire
       buffers = [] of ML::MetalBuffer
@@ -228,10 +232,16 @@ require "../../src/ml/metal/process_lease"
             expected[97 * r + 1 + g] = (id << 12) | desc
           end
         end
-        weights = ML::MetalBuffer.new(raw.size.to_i64)
-        buffers << weights
-        Dory2Reference::G32::Dense.pack!(raw, Bytes.new(weights.contents.as(UInt8*), raw.size))
-        [{"dense", G32Sources::DENSE}, {"fold", G32Sources::FOLD}, {"routes", G32Sources::ROUTES}].each do |layout, body|
+        [{"dense", G32Sources::DENSE}, {"fold", G32Sources::FOLD}, {"prime", G32Sources::PRIME}, {"routes", G32Sources::ROUTES}].each do |layout, body|
+          size = rows * (layout == "prime" ? Dory2Reference::G32::Prime::STORAGE_PER_ROW : Dory2Reference::G32::Dense::ROW_BYTES)
+          weights = ML::MetalBuffer.new(size.to_i64)
+          buffers << weights
+          packed_weights = Bytes.new(weights.contents.as(UInt8*), size)
+          if layout == "prime"
+            Dory2Reference::G32::Prime.pack!(raw, packed_weights)
+          else
+            Dory2Reference::G32::Dense.pack!(raw, packed_weights)
+          end
           output = ML::MetalBuffer.from_array(Array.new(rows * 97, Float32::NAN))
           buffers << output
           name = "dory2_g32_#{layout}_scatter_test"
@@ -241,6 +251,7 @@ require "../../src/ml/metal/process_lease"
               device const uchar* weights [[buffer(0)]],
               device uint* out [[buffer(1)]],
               uint row [[threadgroup_position_in_grid]],
+              uint grid [[threadgroups_per_grid]],
               ushort lane [[thread_index_in_simdgroup]]) {
               device const uchar* packed = weights + row * 1728u;
             #ifdef DORY2_G32_ROUTES
@@ -250,7 +261,12 @@ require "../../src/ml/metal/process_lease"
               threadgroup uint entries[96];
               for (uint i = lane; i < 96u; i += 32u) entries[i] = 0xffffffffu;
               simdgroup_barrier(mem_flags::mem_threadgroup);
-              const uint count = dory2_g32_dense_scatter(packed, entries, lane);
+            #ifdef DORY2_G32_PRIME
+              const uint offsets = dory2_g32_prime_offsets(weights, grid, row);
+            #else
+              const uint offsets = 0u;
+            #endif
+              const uint count = dory2_g32_dense_scatter(packed, entries, lane, offsets);
               simdgroup_barrier(mem_flags::mem_threadgroup);
             #endif
               if (lane == 0u) out[row * 97u] = count;
@@ -308,16 +324,19 @@ require "../../src/ml/metal/process_lease"
           {"mantissa", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::MANTISSA},
           {"dense", Dory2Reference::G32::Dense::ROW_BYTES, G32Sources::DENSE},
           {"fold", Dory2Reference::G32::Dense::ROW_BYTES, G32Sources::FOLD},
+          {"prime", Dory2Reference::G32::Dense::ROW_BYTES, G32Sources::PRIME},
           {"routes", Dory2Reference::G32::Dense::ROW_BYTES, G32Sources::ROUTES},
           {"direct", Dory2Reference::G32::Direct::ROW_BYTES, G32Sources::DIRECT},
         ]
         layouts.each do |layout, stride, body|
-          size = rows * stride
+          size = rows * (layout == "prime" ? Dory2Reference::G32::Prime::STORAGE_PER_ROW : stride)
           weights = ML::MetalBuffer.new(size.to_i64)
           buffers << weights
           packed = Bytes.new(weights.contents.as(UInt8*), size)
           if layout == "direct"
             Dory2Reference::G32::Direct.pack!(raw, packed)
+          elsif layout == "prime"
+            Dory2Reference::G32::Prime.pack!(raw, packed)
           elsif layout.in?("dense", "fold", "routes")
             Dory2Reference::G32::Dense.pack!(raw, packed)
           elsif layout.in?("wide", "stream", "shift", "mantissa")
@@ -335,6 +354,7 @@ require "../../src/ml/metal/process_lease"
                 device const float* input [[buffer(1)]],
                 device float2* out [[buffer(2)]],
                 uint2 group [[threadgroup_position_in_grid]],
+                uint2 grid [[threadgroups_per_grid]],
                 ushort lane [[thread_index_in_simdgroup]]) {
                 device const uchar* row = weights + group.x * #{stride}u;
                 device const float* x = input + group.y * 3072u;
@@ -349,7 +369,12 @@ require "../../src/ml/metal/process_lease"
                 const uint count = ids.linear_count;
             #elif defined(DORY2_G32_DENSE)
                 threadgroup uint ids[96];
-                const uint count = dory2_g32_dense_scatter(row, ids, lane);
+            #ifdef DORY2_G32_PRIME
+                const uint offsets = dory2_g32_prime_offsets(weights, grid.x, group.x);
+            #else
+                const uint offsets = 0u;
+            #endif
+                const uint count = dory2_g32_dense_scatter(row, ids, lane, offsets);
                 simdgroup_barrier(mem_flags::mem_threadgroup);
             #else
                 threadgroup uint ids[96];
@@ -421,15 +446,19 @@ require "../../src/ml/metal/process_lease"
           {"mantissa", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::MANTISSA},
           {"dense", Dory2Reference::G32::Dense::ROW_BYTES, G32Sources::DENSE},
           {"fold", Dory2Reference::G32::Dense::ROW_BYTES, G32Sources::FOLD},
+          {"prime", Dory2Reference::G32::Dense::ROW_BYTES, G32Sources::PRIME},
           {"routes", Dory2Reference::G32::Dense::ROW_BYTES, G32Sources::ROUTES},
           {"direct", Dory2Reference::G32::Direct::ROW_BYTES, G32Sources::DIRECT},
         ]
         layouts.each do |layout, stride, source|
-          weights = ML::MetalBuffer.new(98_i64 * stride)
+          size = 98 * (layout == "prime" ? Dory2Reference::G32::Prime::STORAGE_PER_ROW : stride)
+          weights = ML::MetalBuffer.new(size.to_i64)
           buffers << weights
-          view = Bytes.new(weights.contents.as(UInt8*), 98 * stride)
+          view = Bytes.new(weights.contents.as(UInt8*), size)
           if layout == "direct"
             Dory2Reference::G32::Direct.pack!(raw, view)
+          elsif layout == "prime"
+            Dory2Reference::G32::Prime.pack!(raw, view)
           elsif layout.in?("dense", "fold", "routes")
             Dory2Reference::G32::Dense.pack!(raw, view)
           elsif layout.in?("compact", "five", "table", "u16", "paired")
@@ -466,6 +495,52 @@ require "../../src/ml/metal/process_lease"
               value.should eq(-1_f32)
             else
               expected = Math.max(i < 12288 ? dots[r] : -dots[r], 0.0) ** 2
+              value.should be_close(expected, 2e-5 * (1.0 + expected))
+            end
+          end
+        end
+      ensure
+        buffers.reverse_each &.release
+        lease.close
+      end
+    end
+
+    it "addresses Prime sidecars at the dispatched row width" do
+      pending!("Set DORY2_GPU_TESTS=1 to run the G32 Metal test") unless ENV["DORY2_GPU_TESTS"]? == "1"
+      lease = ML::Metal::ProcessLease.acquire
+      buffers = [] of ML::MetalBuffer
+      begin
+        pending!("Metal device unavailable") unless ML::Metal::Device.init!
+        raw, inputs, dots = g32_fixture
+        input = ML::MetalBuffer.from_array(inputs)
+        buffers << input
+        pipeline = ML::Metal::PipelineCache.get_or_compile("dory2_g32_prime_up", G32Sources::PRIME)
+        pipeline.thread_execution_width.should eq(32)
+        [{2, 1}, {6, 2}, {32, 1}, {98, 2}].each do |width, tokens|
+          size = width * Dory2Reference::G32::Prime::STORAGE_PER_ROW
+          weights = ML::MetalBuffer.new(size.to_i64)
+          buffers << weights
+          Dory2Reference::G32::Prime.pack!(raw[0, width * 1728], Bytes.new(weights.contents.as(UInt8*), size))
+          output = ML::MetalBuffer.from_array(Array.new(2 * 12288 + 8, -1_f32))
+          buffers << output
+          command = ML::Metal::CommandBuffer.new
+          encoder = ML::Metal::ComputeEncoder.new(command)
+          begin
+            encoder.set_pipeline(pipeline)
+            encoder.set_buffer(weights, 0)
+            encoder.set_buffer(input, 1)
+            encoder.set_buffer(output, 2, ML::Metal::BufferAccess::Write)
+            encoder.dispatch_threadgroups({tokens, width // 2, 1}, {64, 1, 1})
+          ensure
+            encoder.end_encoding
+          end
+          command.commit_and_wait
+          output.read(2 * 12288 + 8).each_with_index do |value, i|
+            token, row = i // 12288, i % 12288
+            if token >= tokens || row >= width
+              value.should eq(-1_f32)
+            else
+              expected = Math.max(token == 0 ? dots[row] : -dots[row], 0.0) ** 2
               value.should be_close(expected, 2e-5 * (1.0 + expected))
             end
           end

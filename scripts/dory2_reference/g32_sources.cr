@@ -23,5 +23,6 @@ module Dory2Reference::G32::Sources
   private DENSE_BODY    = {{ read_file("#{__DIR__}/g32_dense.metal") }}
   DENSE         = DENSE_PREFIX + DENSE_BODY + DENSE_SUFFIX
   FOLD          = "#define DORY2_G32_FOLD 1\n" + DENSE
+  PRIME         = "#define DORY2_G32_PRIME 1\n" + DENSE
   ROUTES        = DENSE_PREFIX + {{ read_file("#{__DIR__}/g32_routes.metal") }} + DENSE_SUFFIX
 end

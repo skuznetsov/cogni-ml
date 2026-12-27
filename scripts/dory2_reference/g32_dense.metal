@@ -4,12 +4,37 @@
 #define DORY2_G32_CODES 192u
 typedef threadgroup const uint* Dory2G32IDs;
 
+#ifdef DORY2_G32_PRIME
+// Prime appends one little-endian metadata word per Dense row.
+static inline uint dory2_g32_prime_offsets(
+    device const uchar* weights, size_t rows, uint row_index) {
+    return reinterpret_cast<device const uint*>(weights + rows * 1728u)[row_index];
+}
+#endif
+
 static inline uint dory2_g32_dense_scatter(
-    device const uchar* row, threadgroup uint* entries, uint lane) {
+    device const uchar* row, threadgroup uint* entries, uint lane, uint prime_offsets) {
     const uint bits = reinterpret_cast<device const uint*>(row + 48u)[lane];
     const uint top = (uint(row[176u + (lane >> 1u)]) >> (4u * (lane & 1u))) & 15u;
     const uint d0 = bits & 4095u, d1 = (bits >> 12u) & 4095u, d2 = (bits >> 24u) | (top << 8u);
 
+#ifdef DORY2_G32_PRIME
+    // The low byte marks any untagged low code in the row. Only such rows
+    // need to read the block tags. The other bytes hold cumulative counts.
+    uint f0 = uint((d0 & 56u) == 0u);
+    uint f1 = uint((d1 & 56u) == 0u);
+    uint f2 = uint((d2 & 56u) == 0u);
+    if (prime_offsets & 1u) {
+        const uint b = (lane >> 3u) * 4u;
+        f0 &= uint(row[b + 1u]) >> 7u;
+        f1 &= uint(row[b + 17u]) >> 7u;
+        f2 &= uint(row[b + 33u]) >> 7u;
+    }
+    const uint flags = f0 | (f1 << 8u) | (f2 << 16u);
+    const uint ranks = simd_prefix_exclusive_sum(flags) + (prime_offsets & 0xffffff00u);
+    const uint linear_count = 96u - (prime_offsets >> 24u);
+    const uint r0 = ranks & 255u, r1 = (ranks >> 8u) & 255u, r2 = (ranks >> 16u) & 255u;
+#else
     // A low scale code selects Gaussian only in a tagged block.
     const uint b = (lane >> 3u) * 4u;
     const uint f0 = uint((d0 & 63u) < 8u && (row[b + 1u] & 128u));
@@ -33,6 +58,7 @@ static inline uint dory2_g32_dense_scatter(
     const uint n0 = counts & 255u, n1 = (counts >> 8u) & 255u;
     const uint linear_count = 96u - n0 - n1 - (counts >> 16u);
     const uint r0 = pref & 255u, r1 = n0 + ((pref >> 8u) & 255u), r2 = n0 + n1 + (pref >> 16u);
+#endif
 #endif
 
     // Rank is the number of preceding Gaussian groups. Each lane writes

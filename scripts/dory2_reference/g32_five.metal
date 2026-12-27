@@ -130,6 +130,8 @@ kernel void dory2_g32_direct_up(
 kernel void dory2_g32_routes_up(
 #elif defined(DORY2_G32_FOLD)
 kernel void dory2_g32_fold_up(
+#elif defined(DORY2_G32_PRIME)
+kernel void dory2_g32_prime_up(
 #elif defined(DORY2_G32_DENSE)
 kernel void dory2_g32_dense_up(
 #elif defined(DORY2_G32_MANTISSA)
@@ -155,7 +157,11 @@ kernel void dory2_g32_five_up(
     device float* output [[buffer(2)]],
     uint3 group [[threadgroup_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]],
-    ushort simd [[simdgroup_index_in_threadgroup]]) {
+    ushort simd [[simdgroup_index_in_threadgroup]]
+#ifdef DORY2_G32_PRIME
+    , uint3 grid [[threadgroups_per_grid]]
+#endif
+    ) {
     const uint token = group.x, row_index = group.y * 2u + uint(simd);
 #ifdef DORY2_G32_DIRECT
     device const uchar* row = weights + size_t(row_index) * 1792u;
@@ -172,7 +178,12 @@ kernel void dory2_g32_five_up(
 #elif defined(DORY2_G32_DENSE)
     threadgroup uint entries[2][96];
     device const uchar* row = weights + size_t(row_index) * 1728u;
-    const uint linear_count = dory2_g32_dense_scatter(row, entries[simd], uint(lane));
+#ifdef DORY2_G32_PRIME
+    const uint offsets = dory2_g32_prime_offsets(weights, size_t(grid.y) * 2u, row_index);
+#else
+    const uint offsets = 0u;
+#endif
+    const uint linear_count = dory2_g32_dense_scatter(row, entries[simd], uint(lane), offsets);
     Dory2G32IDs ids = entries[simd];
 #else
     threadgroup uint indices[2][96];

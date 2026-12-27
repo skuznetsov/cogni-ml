@@ -2853,7 +2853,8 @@ fixture sets. Each of the eight fixtures checked 73,728 FP32 results
 and 2,359,296 lane partials per decoder. The eight timed modes also
 matched Mantissa on all 368,640 captured projection outputs. None of
 the 24 timing windows qualified. The highest valid clock was
-1268.79 MHz. These five variants remain outside the reference runner.
+1268.79 MHz. Prime subsequently entered the reference runner below.
+The other four variants remain projection experiments.
 
 Rebuild the reference tools with the current Metal sources. Use the same
 trial directory and input files as in the preceding experiments. Recheck
@@ -2866,6 +2867,147 @@ DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 180 8500 spec \
 scripts/run_safe.sh build/g32_compare 540 19600 --fold 64 build/g32 \
   test{4,5,6,3}.ids math.ids newcode.ids story.ids prose.ids
 scripts/run_safe.sh build/g32_generate 180 9300 build/g32 fold newcode.ids 161
+```
+
+## G32 Prime on the two-pass Metal graph
+
+The reference runner accepts `prime` for the frozen selection and
+`prime_all` for all 23 FFN up matrices. The former installs 21 matrices
+and dispatches Prime 30 times per token across both passes. Other
+projections retain their native weights. The production runtime does
+not import the trial hooks.
+
+### Cost and indexing
+
+Fold obtains the three Gaussian counts from lane 31 of each SIMD group.
+Prime computes cumulative counts at pack time. It keeps Dense's 1,728-byte
+row stride and appends one little-endian word per row **after the entire
+matrix**. The four bytes are an exception flag, the Gaussian count through
+group 31, the count through group 63 and the total through group 95.
+The kernel locates the words using twice the number of threadgroups in
+the row dimension. A dispatch must cover the whole packed row range,
+with two rows per threadgroup. The full graph uses 6,144 such groups.
+
+The prefix scan still counts Gaussian groups preceding each lane within
+each 32-group plane. Adding the upper three metadata bytes supplies the
+plane offsets and the total. No field can exceed 96. Prime drops the
+final-lane shuffle and keeps the SIMD barrier before reading the table.
+For a row with an untagged scale below eight, each lane also inspects
+the original block signs. Omitting those checks would misclassify
+linear groups in 201 of 258,048 selected rows.
+
+| Selected FFN up weights | Dense or Fold | Prime |
+| --- | ---: | ---: |
+| Resident bytes for 21 matrices | 445,906,944 | 446,939,136 |
+| Packed bytes across 30 visits per token | 637,009,920 | 638,484,480 |
+| Static threadgroup bytes | 768 | 768 |
+
+The extra 1,008 KiB of resident data increases packed size by 0.2315%.
+The table counts each visited row once. Cache behavior and repeated
+reads determine actual device traffic.
+
+### Parity checks
+
+An independent CPU decoder checked all 27,131,904 groups of the 23
+matrices against Split, including 204 exception rows. The selected
+matrix bytes and appended words reproduced the projection prototype.
+The Metal tests compared raw table entries on 386 rows, lane partials
+and final outputs. Separate dispatches at widths 2, 6, 32 and 98 tested
+the metadata base address and untouched output guards. Flipping a bit
+of the middle descriptor in a separate Prime build caused a mismatch
+at row 0, entry 21.
+
+Prime, Dense and Fold matched the archived 161 greedy predictions on
+each of code and story. Their full 131,072-element FP32 logit vectors
+were byte-identical at all 322 positions. The all-matrix variants
+also matched all 32 generated IDs on a prose prompt.
+
+On the eight frozen prompts, Prime and Dense matched every predicted
+ID and every FP32 row digest. Their per-prompt scores reproduced the
+prior Fold run. The BF16 teacher supplied 64 positions per prompt.
+The native model matched more top choices on three prompts, tied on
+two and matched fewer on three.
+
+Four additional prompts were written after freezing the selection. They
+cover SQL timestamp gaps, a pendulum, a ferry timetable and a mystery
+opening. Each contributed 64 further BF16 positions with the same chat
+template and thinking disabled. Prime again matched Dense on every
+prediction and full FP32 row digest.
+
+| BF16 reference set | Q4_K_M top-1 | Prime top-1 | Q4_K_M mean KL | Prime mean KL |
+| --- | ---: | ---: | ---: | ---: |
+| Eight frozen prompts | 461/512 | 464/512 | 0.03884886 | 0.03729508 |
+| Four fresh prompts | 236/256 | 238/256 | 0.02612514 | 0.02660023 |
+
+Prime reduced mean KL by 4.00% on the frozen set. On the fresh set,
+mean KL increased by 1.82%. Prime gained one top choice each on the
+ferry and postcard prompts. SQL and the pendulum had unchanged top-1
+counts and higher KL. This supports preservation of Dense's predictions
+on these inputs. A general accuracy gain over Q4_K_M remains unproven.
+
+### Full-graph timing protocol
+
+Each series rotated mode order over three repeats after warmup, using
+an exclusive Metal lease. Before launch and each measured attempt the
+runner required three fresh device readings at or below 10% GPU load.
+CPU load did not gate execution. Rank only the fastest repeat per mode
+and series satisfying all three limits, with no rounding before admission.
+The active clock must reach 1370 MHz, sample coverage 70% and GPU busy
+time 70%. A second calculation from raw frequency-state residency
+checked the clock, coverage and busy time.
+
+The projection harness compared all 368,640 FP32 outputs to Mantissa.
+The graph used greedy decoding without drafting on a code prompt, with
+prefill and the first prediction outside the timer. It checked all 57
+IDs, the final FP32 vector and per-matrix visits for each run. The second
+three-way series reversed the order within each rotation. A third series
+added Q4_K_M and increased the fixed pause to 8.2 seconds. The final
+graph and projection repeats used reversed rotations with the same
+8.2-second pause. Each graph repeat timed 56 decode steps.
+
+| Series | Admitted attempts | Highest valid active MHz | Missing clock windows |
+| --- | ---: | ---: | ---: |
+| Projection prototype | 0/12 | 1229.50 | 0 |
+| Exported projections | 0/12 | 1301.68 | 1 |
+| Prime, Dense, Fold | 0/9 | 1286.85 | 1 |
+| Reversed rotation | 0/9 | 1310.03 | 1 |
+| G32 and Q4_K_M | 4/12 | 1384.70 | 0 |
+| All four graph modes, reversed | 0/12 | 1341.20 | 1 |
+| Exported projections, reversed | 0/12 | 1354.65 | 0 |
+
+The first four-way graph series admitted one repeat per mode. All
+four modes generated the same 57 IDs.
+
+| Graph mode | Best of 3, tokens/s | Active MHz | GPU busy | Repeat |
+| --- | ---: | ---: | ---: | ---: |
+| Q4_K_M | 56.991 | 1372.02 | 77.4% | 2 |
+| Dense | 56.303 | 1384.70 | 91.1% | 2 |
+| Fold | 56.261 | 1372.76 | 73.2% | 3 |
+| Prime | 51.839 | 1374.99 | 78.8% | 3 |
+
+Prime trailed Dense by 7.93% and Fold by 7.86% in this series. The
+1.5295 ms per-token gap to Dense would require an extra 50.98 µs per
+selected projection if it came entirely from FFN up. The graph timer
+also includes the rest of the model and host scheduling.
+
+The reversed series produced no qualifying repeat. None of the 36
+projection runs reached the admission threshold, so these measurements
+cannot attribute the gap to the kernel. No qualifying graph run reached
+90 tokens/s. Keep Prime opt-in and native Q4_K_M as the default.
+
+Rebuild the reference tools after changing the Metal sources. Use the
+same trial directory as for Dense. Recheck parity and repeat the timing
+series after changes to the device, compiler, weights, selection or graph.
+
+```sh
+scripts/run_safe.sh "$(command -v crystal)" 240 7900 spec \
+  scripts/dory2_reference/g32_{split,compact,header,prime}_spec.cr
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 180 8500 spec \
+  scripts/dory2_reference/g32_split_metal_spec.cr --link-flags "$LINK"
+scripts/run_safe.sh build/g32_compare 540 19600 --prime 64 build/g32 \
+  test{4,5,6,3}.ids math.ids newcode.ids story.ids prose.ids
+scripts/run_safe.sh build/g32_generate 180 9300 build/g32 prime newcode.ids 161
+scripts/run_safe.sh build/g32_generate 180 9300 build/g32 prime_all prose.ids 32
 ```
 
 ## Checks

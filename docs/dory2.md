@@ -5662,6 +5662,18 @@ matched Dense on all 512 teacher positions and every FP32 logit in two
 at 1379.00 MHz and 92.450 µs for Dense at 1378.70 MHz. This provides
 no evidence of a speedup. The `fold` and `fold_all` trials remain opt-in.
 
+[Prime on the two-pass graph](dory2_activation_quant.md#g32-prime-on-the-two-pass-metal-graph)
+appends four bytes per Dense row to cache Gaussian counts and flag
+ambiguous scales. The opt-in `prime` and `prime_all` layouts keep
+the same FFN arithmetic. Prime matched Dense on all 768 BF16 teacher
+positions and matched Dense and Fold on every logit in two 161-prediction
+replays. It retained more BF16 top choices than Q4_K_M on both prompt
+sets, but mean KL rose by 1.82% on four fresh prompts. Only one of four
+graph series passed the timing gates for all its modes. Prime reached
+51.839 tokens/s at 1374.99 MHz, Dense 56.303 at 1384.70 MHz, Fold
+56.261 at 1372.76 MHz and native Q4_K_M 56.991 at 1372.02 MHz.
+The reversed series provided no qualifying confirmation.
+
 ### Testing two more sparse FFN down layers on M2 Max
 
 A separate local candidate enabled the existing sparse Q4_K down path
