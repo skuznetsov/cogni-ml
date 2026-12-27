@@ -24,7 +24,9 @@ static inline float dory2_g32_five_lane(
     return sum;
 }
 
-#ifdef DORY2_G32_TABLE
+#ifdef DORY2_G32_U16
+kernel void dory2_g32_u16_up(
+#elif defined(DORY2_G32_TABLE)
 kernel void dory2_g32_table_up(
 #else
 kernel void dory2_g32_five_up(

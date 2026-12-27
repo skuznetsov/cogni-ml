@@ -54,23 +54,29 @@ require "../../src/ml/metal/process_lease"
   end
 
   describe "G32 regrouped Metal FFN up" do
-    it "decodes all 256 packed byte values in every position with the original FP32 bits" do
+    it "decodes all 256 packed bytes at every position as exact Gaussian and linear FP32 values" do
       pending!("Set DORY2_GPU_TESTS=1 to run the G32 Metal test") unless ENV["DORY2_GPU_TESTS"]? == "1"
       lease = ML::Metal::ProcessLease.acquire
       buffers = [] of ML::MetalBuffer
       begin
         pending!("Metal device unavailable") unless ML::Metal::Device.init!
-        source = G32Sources::TABLE + <<-METAL
+        source = G32Sources::U16 + <<-METAL
 
-          kernel void dory2_g32_table_test(device const uint2* in [[buffer(0)]],
-                                           device float4* out [[buffer(1)]],
-                                           uint i [[thread_position_in_grid]]) {
+          kernel void dory2_g32_u16_test(device const uint2* in [[buffer(0)]],
+                                         device float4* out [[buffer(1)]],
+                                         uint i [[thread_position_in_grid]]) {
               float4 lo0, lo1, hi0, hi1;
               dory2_g32_table_decode(in[i], lo0, lo1, hi0, hi1);
-              out[4*i] = lo0;
-              out[4*i+1] = lo1;
-              out[4*i+2] = hi0;
-              out[4*i+3] = hi1;
+              out[8*i] = lo0;
+              out[8*i+1] = lo1;
+              out[8*i+2] = hi0;
+              out[8*i+3] = hi1;
+              dory2_g32_linear_word(in[i].x, lo0, hi0);
+              dory2_g32_linear_word(in[i].y, lo1, hi1);
+              out[8*i+4] = lo0;
+              out[8*i+5] = lo1;
+              out[8*i+6] = hi0;
+              out[8*i+7] = hi1;
           }
           METAL
         input = ML::MetalBuffer.new(256_i64 * 8)
@@ -80,9 +86,9 @@ require "../../src/ml/metal/process_lease"
         256.times do |i|
           8.times { |j| packed[8 * i + j] = ((i * (2 * j + 1) + 37 * j) & 255).to_u8 }
         end
-        output = ML::MetalBuffer.from_array(Array.new(256 * 16, 0_f32))
+        output = ML::MetalBuffer.from_array(Array.new(256 * 32, Float32::NAN))
         buffers << output
-        pipeline = ML::Metal::PipelineCache.get_or_compile("dory2_g32_table_test", source)
+        pipeline = ML::Metal::PipelineCache.get_or_compile("dory2_g32_u16_test", source)
         command = ML::Metal::CommandBuffer.new
         encoder = ML::Metal::ComputeEncoder.new(command)
         begin
@@ -94,10 +100,14 @@ require "../../src/ml/metal/process_lease"
           encoder.end_encoding
         end
         command.commit_and_wait
-        output.read(256 * 16).each_with_index do |value, i|
-          byte = packed[(i // 16) * 8 + i % 8]
+        output.read(256 * 32).each_with_index do |value, i|
+          byte = packed[(i // 32) * 8 + i % 8]
           code = (i % 16 < 8 ? byte & 15 : byte >> 4).to_i
-          bits = code < 8 ? G32_POSITIVE[code] : G32_POSITIVE[15 - code] | 0x80000000_u32
+          bits = if i % 32 >= 16
+                   code.to_f32.unsafe_as(UInt32)
+                 else
+                   code < 8 ? G32_POSITIVE[code] : G32_POSITIVE[15 - code] | 0x80000000_u32
+                 end
           value.unsafe_as(UInt32).should eq(bits)
         end
       ensure
@@ -121,12 +131,13 @@ require "../../src/ml/metal/process_lease"
           {"compact", Dory2Reference::G32::Compact::ROW_BYTES, G32Sources::COMPACT},
           {"five", Dory2Reference::G32::Compact::ROW_BYTES, G32Sources::FIVE},
           {"table", Dory2Reference::G32::Compact::ROW_BYTES, G32Sources::TABLE},
+          {"u16", Dory2Reference::G32::Compact::ROW_BYTES, G32Sources::U16},
         ]
         layouts.each do |layout, stride, source|
           weights = ML::MetalBuffer.new(98_i64 * stride)
           buffers << weights
           view = Bytes.new(weights.contents.as(UInt8*), 98 * stride)
-          if layout.in?("compact", "five", "table")
+          if layout.in?("compact", "five", "table", "u16")
             Dory2Reference::G32::Compact.pack!(raw, view)
           else
             Dory2Reference::G32::Split.pack!(raw, view)

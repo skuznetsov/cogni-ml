@@ -1664,7 +1664,7 @@ unproven. Native Q4_K_M stays the default.
 
 Rebuild the diagnostic tools and run the G32 Metal spec as above.
 The spec checks every byte value in each input position and exercises
-the four kernels at all 97 stream boundaries. To compare Five and Table
+all layouts at all 97 stream boundaries. To compare Five and Table
 on the selected matrices, run
 
 ```sh
@@ -1675,6 +1675,148 @@ scripts/run_safe.sh build/g32_generate 180 9300 build/g32 table newcode.ids 161
 
 Use `table_all` to exercise all 23 matrices. Remeasure after changing
 the model, selection, graph, kernel, compiler, hardware or clock observer.
+
+## Linear Q4_K unpacking with 16-bit integers
+
+Across the 30 selected FFN up visits per token, 88.9657% of the
+32-weight groups use linear Q4_K. The opt-in `u16` kernel changes
+how those codes reach the FP32 dot products. It keeps the paired
+Gaussian decoder, 1,744-byte compact row, 21 selected matrices,
+two-pass schedule and accumulation order from Table. The new mode
+uses the same buffers and one dispatch per projection.
+
+[The decoder](../scripts/dory2_reference/g32_u16.metal) extracts the
+even and odd bytes of a 32-bit word into four unsigned 16-bit lanes
+in order 0, 2, 1, 3. The low mask gives codes 0 through 15. The high
+mask gives multiples of 16 through 240. All of these integers convert
+exactly to FP32. Swizzling the middle lanes restores input order and
+multiplication by 1/16 recovers the high codes exactly. This operation
+precedes the dot products, so it never rescales an activation or a
+partial sum. The U16 name refers to intermediate integers. Weights
+remain packed at four bits per code.
+
+### Isolated linear decode
+
+The layer-3 probe rotated six weight buffers and six captured inputs.
+Each mode had one warmup and three timed windows, each lasting at
+least 1.05 seconds in batches of 120 projections. These are the best
+GPU command times per projection with at least 1370 MHz active GPU
+frequency, 70% busy time and 70% clock coverage. Each trial followed
+a rest and three fresh GPU utilization readings at or below 10%.
+In the first series all 21 windows qualified with 3.8 seconds of rest.
+
+| First probe | µs | MHz | GPU busy |
+| --- | ---: | ---: | ---: |
+| Table control | 101.913 | 1385.50 | 97.3% |
+| U16 unpack | 95.995 | 1384.47 | 99.8% |
+| Reuse 192 input sums per token | 97.602 | 1386.55 | 98.6% |
+| Scatter descriptors with group IDs | 100.119 | 1386.74 | 99.4% |
+| Construct FP32 bits with an integer bias | 100.554 | 1384.68 | 98.2% |
+| Vector shifts in 32-bit lanes | 104.289 | 1386.18 | 98.5% |
+| Select group IDs in SIMD registers | 126.650 | 1389.94 | 99.1% |
+
+U16 reduced time by 5.81% against Table in this series. The sums
+probe included a separate GPU dispatch to compute two sums for each
+of the 96 possible source groups. It reuses them for rows with 80–95
+linear groups. Other rows keep the general loop. A second series
+combined U16 with the prepass, descriptor scatter, precomputed scale
+and bias, and an alternative that kept all nibble shifts until FP32
+conversion. None of its 27 windows reached 1370 MHz. The machine was
+also running CPU-intensive jobs. No speeds from that series enter the
+comparisons.
+
+A separate test compiled the exact Crystal-embedded Table and U16
+sources as separate libraries. It also tested the U16 probe with the
+sums prepass. This time 2/9 windows qualified with 9.5 seconds of rest.
+U16 took 96.794 µs at 1376.73 MHz (90.8% busy, 78.5% coverage) against
+103.453 µs at 1373.80 MHz for Table (98.1% busy, 79.0% coverage).
+That is a 6.44% time reduction with only one eligible window per mode.
+The combined probe had no eligible result. Only the single-dispatch
+decoder is included in the standalone tools.
+
+If the other selected visits saved the same time as layer 3, the
+first and last comparisons would imply savings of 0.178 and 0.200 ms
+per token, respectively. This estimate assumes linear scaling across
+30 visits. It does not account for the rest of the graph.
+
+### Free generation with U16
+
+The queued two-pass tests disabled drafting and used capacity 512.
+Each run timed 160 decode steps after the first prediction from
+prefill. One warmup and three measured trials per mode rotated the
+order on code and reversed the rotation on story. Rest intervals were
+12.5 and 13.5 seconds, respectively. Each mode reproduced its archived
+IDs and matched its final FP32 logits across repeats. Table and U16 also matched
+each other. Native followed a different trajectory after the first
+60 predictions on code and the first eight on story.
+
+None of the 18 runs across the two prompts met the clock cutoff.
+These initial series have no eligible speed comparison.
+
+A separate code series timed 56 steps with the rotation reversed
+and 15.5 seconds of rest. This length was chosen after the long run
+so all three modes could be checked against the same 57-ID prefix.
+All three reproduced that prefix. Seven of nine runs qualified.
+The winning windows each had 100% GPU busy time.
+
+| 56-step code series | Best tokens/s | MHz | Clock coverage | Eligible |
+| --- | ---: | ---: | ---: | ---: |
+| Native Q4_K_M | 82.406 | 1382.69 | 76.8% | 2/3 |
+| Table | 75.716 | 1397.55 | 84.7% | 2/3 |
+| U16 | 76.318 | 1389.41 | 71.1% | 3/3 |
+
+In this short series U16 saved 0.104 ms per step over Table and
+increased throughput by 0.795%. It trailed native by 7.39% and would
+need to remove 1.992 ms per step to reach 90 tokens/s. The difference
+between the hybrid modes is small relative to the limited sample size.
+
+A repeat on 160 code steps with the same 15.5-second rests and
+reversed rotation admitted two native runs and no hybrid runs. The
+best native result was 85.369 tokens/s at 1396.72 MHz, 100% GPU busy
+and 89.1% clock coverage. No comparison between the two hybrid modes
+or against native is available at 160 steps. Native Q4_K_M remains
+the default.
+
+### U16 numerical checks
+
+The Metal spec checks every packed byte value in all eight positions
+against scalar Gaussian and linear values. It also compares five layouts
+on all 97 possible stream boundaries with both signs of a test input
+and checks the output guard. Separate instruments compare individual
+FP32 lane sums before SIMD reduction and the squared ReLU. A one-bit
+change in token 0, row 95, lane 17 triggered exactly one mismatch.
+Each tested decoder matched Table on all 2,359,296 partials per fixture,
+over four fixture types and a second set with a shuffled sweep of stream
+boundaries. The worst relative L2 against reference products after
+activation was below 2.56e-7.
+
+For eight 64-position BF16 continuations, Table and U16 matched every
+top-1 prediction and every FP32 row digest across 67,108,864 logits.
+Both retained 464/512 BF16 predictions with mean KL 0.03729508. Native
+Q4_K_M retained 461/512 with mean KL 0.03884886 and led on test4, test3
+and story. This checks equivalence to Table on these inputs. Differences
+from BF16 remain.
+
+On code and story, stepwise replay reproduced the two archived sequences
+and matched all bytes of 322 FP32 rows between Table and U16. Standalone
+U16 also matched the 161 archived code IDs. With all 23 matrices enabled,
+both variants produced the same 32 predictions on prose.
+
+### Reproduce U16
+
+Rebuild the G32 diagnostic tools and run the Metal spec as above.
+Use the same local selection and prompt IDs for both layouts.
+
+```sh
+scripts/run_safe.sh build/g32_compare 540 19600 --u16 64 build/g32 \
+  test{4,5,6,3}.ids math.ids newcode.ids story.ids prose.ids
+scripts/run_safe.sh build/g32_generate 180 9300 build/g32 u16 newcode.ids 161
+```
+
+Use `u16_all` for all 23 matrices. The production runtime does not
+import these diagnostic hooks. Repeat the measurements after changing
+the model, selection, kernel, compiler, graph, hardware, concurrent
+workload or clock observer.
 
 ## Checks
 

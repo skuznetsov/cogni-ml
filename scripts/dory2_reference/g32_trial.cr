@@ -13,7 +13,7 @@ module Dory2Reference::G32
   MATRIX_BYTES  = 12288 * Split::SOURCE_ROW
   SPLIT_BYTES   = 12288 * Split::ROW_BYTES
   COMPACT_BYTES = 12288 * Compact::ROW_BYTES
-  TRIAL_MODES   = %w(linear mixed split compact five table linear_all mixed_all split_all compact_all five_all table_all)
+  TRIAL_MODES   = %w(linear mixed split compact five table u16 linear_all mixed_all split_all compact_all five_all table_all u16_all)
 
   # A tagged block carries eight independently indexed groups. Untagged
   # blocks retain the original Q4_K representation.
@@ -97,6 +97,7 @@ module ML::Dory2::Metal
     @g32_attempted = false
     getter? g32_five = false
     getter? g32_table = false
+    getter? g32_u16 = false
 
     def install_trial(dir : String, mode : String) : Nil
       raise "Invalid G32 mode" unless Dory2Reference::G32::TRIAL_MODES.includes?(mode)
@@ -123,7 +124,8 @@ module ML::Dory2::Metal
       split = mode.starts_with?("split")
       five = mode.starts_with?("five")
       table = mode.starts_with?("table")
-      compact = table || five || mode.starts_with?("compact")
+      u16 = mode.starts_with?("u16")
+      compact = u16 || table || five || mode.starts_with?("compact")
       size = Dory2Reference::G32::MATRIX_BYTES
       scratch = Bytes.new(size)
       views = {} of String => View
@@ -202,6 +204,7 @@ module ML::Dory2::Metal
       @g32_counts = counts
       @g32_five = five
       @g32_table = table
+      @g32_u16 = u16
       @g32_installed = true
     end
 
@@ -246,7 +249,9 @@ module ML::Dory2::Metal
         set_simd_pipeline("dory2_g32_split_up", G32Sources::SPLIT, 64)
       when Dory2Reference::G32::COMPACT_BYTES
         raise "Misaligned G32 compact input" unless input.storage.offset % 16 == 0
-        if @weights.g32_table?
+        if @weights.g32_u16?
+          set_simd_pipeline("dory2_g32_u16_up", G32Sources::U16, 64)
+        elsif @weights.g32_table?
           set_simd_pipeline("dory2_g32_table_up", G32Sources::TABLE, 64)
         elsif @weights.g32_five?
           set_simd_pipeline("dory2_g32_five_up", G32Sources::FIVE, 64)

@@ -5563,6 +5563,18 @@ logit rows. On 80 decode steps the best qualifying Table run reached
 Only one Table run qualified, with 82.4% GPU busy. No 160-step Table
 run met the clock cutoff. Native Q4_K_M stays the default.
 
+[Linear Q4_K unpacking](dory2_activation_quant.md#linear-q4_k-unpacking-with-16-bit-integers)
+uses unsigned 16-bit intermediates for the 88.97% of selected G32 groups
+with linear codes. The weight layout and FP32 dot products are unchanged.
+Layer-3 GPU time fell by 5.81% in the initial probe and 6.44% for the
+Crystal-embedded `u16` kernel against Table. Only one run per mode qualified
+in the latter comparison. Table and U16 matched at all 512 teacher-forced
+positions and on 322 full logit rows during free replay. Across 56 code
+steps U16 reached 76.318 tokens/s at 1389.41 MHz, Table 75.716 at
+1397.55 MHz and native Q4_K_M 82.406 at 1382.69 MHz.
+On the 160-step repeat only native qualified, reaching 85.369 tokens/s
+at 1396.72 MHz. U16 remains a diagnostic mode.
+
 ### Testing two more sparse FFN down layers on M2 Max
 
 A separate local candidate enabled the existing sparse Q4_K down path

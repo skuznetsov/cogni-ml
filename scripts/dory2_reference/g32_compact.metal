@@ -36,10 +36,16 @@ static inline float dory2_g32_compact_linear(
     const float d = simd_shuffle(scales.x, ushort(id >> 3u));
     const float dm = simd_shuffle(scales.y, ushort(id >> 3u));
     const uint2 q = *reinterpret_cast<device const uint2*>(row + 208u + 16u * group + 8u * part);
+#ifdef DORY2_G32_U16
+    float4 lo0, lo1, hi0, hi1;
+    dory2_g32_linear_word(q.x, lo0, hi0);
+    dory2_g32_linear_word(q.y, lo1, hi1);
+#else
     const uchar4 lo0 = as_type<uchar4>(q.x & 0x0f0f0f0fu);
     const uchar4 lo1 = as_type<uchar4>(q.y & 0x0f0f0f0fu);
     const uchar4 hi0 = as_type<uchar4>((q.x >> 4u) & 0x0f0f0f0fu);
     const uchar4 hi1 = as_type<uchar4>((q.y >> 4u) & 0x0f0f0f0fu);
+#endif
     device const float* y = x + 32u * id + 8u * part;
     const float4 y0 = *reinterpret_cast<device const float4*>(y);
     const float4 y1 = *reinterpret_cast<device const float4*>(y + 4u);
