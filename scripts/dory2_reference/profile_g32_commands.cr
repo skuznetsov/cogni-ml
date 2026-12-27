@@ -68,7 +68,9 @@ begin
         references[key] = {ids, bytes.dup}
       end
       profile = capture.try { |active| Timing.report(active.timelines, host_start, host_end, steps, gpu) }
-      puts({rep: rep, arm: arm, steps: steps, start_ns: start, end_ns: stop, uptime_start_ns: host_start,
+      puts({rep: rep, g32_read_ahead: mode == "six" && Dory2Reference::G32::Sources::READ_AHEAD,
+            gdp_decode_threads: DoryMetal::Ops::GDP_DECODE_THREADS,
+            arm: arm, steps: steps, start_ns: start, end_ns: stop, uptime_start_ns: host_start,
             uptime_end_ns: host_end, gpu_seconds: gpu, ids: ids, logits_sha256: Digest::SHA256.hexdigest(bytes),
             profile: profile}.to_json)
       STDOUT.flush

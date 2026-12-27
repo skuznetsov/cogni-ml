@@ -169,6 +169,12 @@ kernel void dory2_gdp_decode(
     uint3 group [[threadgroup_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]], ushort simd [[simdgroup_index_in_threadgroup]]) {
     const uint token = group.x;
+#ifdef DORY2_GDP_QUAD
+    // Recover the original two-SIMD tile before choosing the matrix.
+    // All six projections contain an even number of tiles in both formats.
+    group.y = group.y * 2u + (uint(simd) >> 1u);
+    simd = simd & 1u;
+#endif
     input += token * 3072u;
     mixed += token * 11264u;
     // Two SIMD groups each compute three V rows from the same input.

@@ -111,7 +111,9 @@ begin
         profile = Timing.report(commands.timelines, host_start, host_end, steps, gpu)
         stages = stage_report(capture.resolve, commands.timelines, session.layout, grouped, selected, mode == "six", left.not_nil!, right.not_nil!)
       end
-      puts({rep: rep, arm: mode, granularity: granularity, steps: steps, start_ns: start, end_ns: stop,
+      puts({rep: rep, g32_read_ahead: mode == "six" && Dory2Reference::G32::Sources::READ_AHEAD,
+            gdp_decode_threads: DoryMetal::Ops::GDP_DECODE_THREADS,
+            arm: mode, granularity: granularity, steps: steps, start_ns: start, end_ns: stop,
             uptime_start_ns: host_start, uptime_end_ns: host_end, gpu_seconds: gpu, ids: ids,
             logits_sha256: Digest::SHA256.hexdigest(bytes), profile: profile, stages: stages}.to_json)
       STDOUT.flush

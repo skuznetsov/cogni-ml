@@ -3879,6 +3879,143 @@ for mode in stripe six; do
 done
 ~~~
 
+## Joint G32 FFN up and GDP input experiment
+
+The two projections belong to different logical layers. Each layer
+consumes the hidden state after its predecessor's residual and a new
+normalization. A common 3072-element input width does not give them a
+shared activation. The experiment changes the two decoders independently
+and runs all four combinations on the same two-pass graph.
+
+* Build with `-Ddory2_g32_read_ahead` to issue the six fixed-offset
+  code reads before resolving group IDs in `six` and `six_all`. Each lane
+  reads six aligned `uint2` values. Across a SIMD group they cover
+  bytes 304 through 1839 of a Stripe row. Only complete linear waves
+  consume the early values. The existing tail can reread codes, including
+  Gaussian codes. The front-end AIR placed the six loads in one basic
+  block instead of six and retained 60 static FP32 vector dot calls.
+  This establishes a scheduling change in AIR. It gives no measurement
+  of device reads or register occupancy.
+* Build with `-Ddory2_gdp_quad` to dispatch four SIMD groups per GDP input
+  threadgroup for single-token and narrow decode. Each pair maps back
+  to the original tile before selecting V, K, Q, Z, alpha or beta. The
+  grid shrinks from 3680 to 1840 groups for all-Q4 input and from 2912
+  to 1456 for Q6 V with a Q4 suffix. Both cover 14720 outputs per token.
+  The grouped prefill GEMM and separate projection paths are unchanged.
+
+Neither switch reduces the distinct weight bytes consumed per token.
+The 30 selected FFN visits address 678,297,600 bytes at 1840 bytes
+per row, 41,287,680 more than the same visits at 1728 bytes per row.
+GDP input adds [432,414,720 all-Q4 and 556,498,944 mixed bytes](dory2.md#skipping-inactive-q4_k-ffn-down-weights-on-m2-max).
+These counts include both passes. Cache hits and repeated loads can
+change physical traffic in either direction.
+
+Both switches default to off. The command and stage profilers emit
+`g32_read_ahead` and `gdp_decode_threads` on every record. Build a separate
+release executable for each arm, retaining neither, either or both
+flags below. Use the same switches for the stage profiler, the quality
+executables and the GPU specs. Use the [clock and idle checks](#repeating-the-command-trace)
+for every process and repeat. The bare profiler command below does not
+qualify timings on its own.
+
+~~~sh
+flags=(-Ddory2_g32_read_ahead -Ddory2_gdp_quad)
+scripts/run_safe.sh "$(command -v crystal)" 240 9000 build --release \
+  scripts/dory2_reference/profile_g32_commands.cr "${flags[@]}" \
+  --link-flags "$LINK" -o build/joint
+scripts/run_safe.sh build/joint 590 16384 build/g32 newcode.ids 160 3 6750 six forward
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 12400 spec \
+  "${flags[@]}" scripts/dory2_reference/g32_split_metal_spec.cr --link-flags "$LINK"
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 12400 spec \
+  "${flags[@]}" spec/dory2_quant_metal_spec.cr -e "matches all six GDP projections" \
+  --link-flags "$LINK"
+~~~
+
+### Projection probes on M2 Max
+
+The first two isolated FFN comparisons favored read-ahead. The fastest
+eligible times in microseconds per call (active MHz in parentheses)
+were 83.279 (1390.31) versus 81.807 (1395.19), then 82.425 (1386.96)
+versus 82.167 (1386.94). A fresh pair emitted from the integrated
+sources gave 83.028 (1386.76) versus 83.164 (1388.13). Each repeat
+cycled 12000 calls through the 30 visits and checked output bits.
+Giving rows with 80–95 linear groups a separate unrolled path took
+120.052 µs at 1388.13 MHz. The reported pipeline thread limit dropped
+from 896 to 448. Specializing only the tail took 84.372 µs at 1391.42 MHz.
+
+Across eight physical layers per V type, the original GDP dispatch
+took 73.137 µs at 1384.33 MHz for Q4 and 91.519 µs at 1397.48 MHz for
+mixed V. Four SIMD groups took 72.221 µs at 1391.06 MHz and 91.019 µs
+at 1398.00 MHz. Repeating in reverse order gave 72.890 µs at 1392.16 MHz
+and 95.157 µs at 1398.00 MHz. The mixed result did not reproduce.
+Moving the activation sums outside the timed region still cost
+85.877 µs for FFN and 72.610/91.414 µs for GDP. Those probes exclude
+the cost of producing the sums and were not integrated.
+
+### Two-pass decode on M2 Max
+
+Each cell is the fastest eligible wall rate from a separate process
+with one warmup and three repeats. Each repeat used 50 prompt tokens
+and 160 timed greedy steps without drafting. Prefill supplied the
+first ID and was outside the timer. Three fresh GPU samples had to be
+at most 10% busy before launch and before each measured repeat. Require
+an unrounded active clock of at least 1370 MHz and at least 70% each
+for clock coverage and GPU busy time during decode.
+
+| Build | First, t/s (MHz) | Reversed, t/s (MHz) | Third, t/s (MHz) | Eligible |
+| --- | ---: | ---: | ---: | ---: |
+| G32 Six | 79.021 (1398.00) | 80.283 (1386.19) | 80.991 (1398.00) | 8/9 |
+| Six + read-ahead | 79.871 (1398.00) | 81.040 (1381.73) | None | 5/9 |
+| Six + four SIMD groups in GDP | 67.155 (1389.48) | 80.745 (1383.08) | 80.114 (1398.00) | 6/9 |
+| Both changes | 78.900 (1383.89) | 79.568 (1385.78) | 80.962 (1398.00) | 9/9 |
+| Native Q4_K_M | 86.091 (1397.76) | 85.568 (1383.56) | — | 6/6 |
+
+The first round ran the four G32 builds in table order, the second
+in reverse and the third in order 4, 1, 3, 2. Native ran separately
+before and after the source changes with both switches off. The first
+GDP winner spent 330.627 ms waiting for its first command to start.
+The third read-ahead process had one slow clock and two invalid clock
+windows. A separate retry qualified 2/3 at best 79.553 t/s (1380.43 MHz),
+bringing read-ahead to 7/12 overall.
+
+At 1398 MHz both changes together took 1976.237 ms versus 1975.538 ms
+for Six over 160 steps. Read-ahead alone beat the Six peak by 0.061%.
+Its 12.3395 ms per step exceeded the 90 t/s budget by 1.2284 ms.
+Even its GPU spans alone took 12.2743 ms per step. Keep both switches
+off by default. Recheck the four builds together after changes to the
+device, toolchain, weights, routing or graph.
+
+Separate per-dispatch profiles at 1373.48 and 1384.85 MHz showed
+91.345 versus 90.047 µs per selected FFN visit and 3.0604 versus
+2.9862 ms per step for GDP input. The three unchanged FFN visits also
+fell from 69.204 to 67.423 µs per visit. An earlier unmodified Six
+profile at 1398 MHz already gave 90.086 µs and 2.9542 ms respectively
+for selected FFN and GDP input. The observed differences cannot be
+reliably attributed to the two changes.
+
+### Joint numerical checks
+
+The two GPU commands ran separately, with and without both switches.
+All ten G32 cases and the GDP case passed in each build. The G32
+fixture covers all linear counts from 0 to 96, pre-reduction FP32
+lanes, opposite input signs and output guards. GDP checks both V
+formats, separate projection references, 1–8 decode rows and prefill
+boundaries. A combined spec invocation with a line filter selected
+zero tests and was discarded. The 47 CPU examples from the Six checks
+above and eight projection benchmark tests passed.
+
+The joint build reproduced the 21 resident Stripe buffers and all
+42,205,184 FP32 logits over two 161-row greedy trajectories (code
+and story) from the frozen reference. With all 23 matrices installed,
+32 prose predictions matched too. Each of the 768 teacher rows
+matched Stripe in ID and logit digest. The 36 per-prompt metric
+reports for Q4_K_M, Stripe and Six matched the earlier build without
+either switch. Relative to BF16, the joint build retained 702/768
+top choices versus 697/768 for Q4_K_M. Mean KL fell from 0.03460762
+to 0.03373013 overall (−2.54%) but rose by 1.82% on the four extra
+prompts. This preserves the measured aggregate advantage on this set.
+It does not establish an advantage on every input.
+
 ## Checks
 
 ```sh

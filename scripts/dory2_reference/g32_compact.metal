@@ -88,13 +88,15 @@ static inline uint2 dory2_g32_entry(device const uchar* row, Dory2G32IDs ids, ui
 #endif
 }
 
-static inline float dory2_g32_linear_at(
-    device const uchar* row, device const float* x,
-    uint group, uint part, float2 scales, uint desc, uint id) {
+static inline uint2 dory2_g32_codes(device const uchar* row, uint group, uint part) {
+    return *reinterpret_cast<device const uint2*>(row + DORY2_G32_CODES + 16u * group + 8u * part);
+}
+
+static inline float dory2_g32_linear_term(
+    uint2 q, device const float* x, uint part, float2 scales, uint desc, uint id) {
     const uint sc = desc & 63u, mn = (desc >> 6u) & 63u;
     const float d = simd_shuffle(scales.x, ushort(id >> 3u));
     const float dm = simd_shuffle(scales.y, ushort(id >> 3u));
-    const uint2 q = *reinterpret_cast<device const uint2*>(row + DORY2_G32_CODES + 16u * group + 8u * part);
 #ifdef DORY2_G32_U16
     float4 lo0, lo1, hi0, hi1;
     dory2_g32_linear_word(q.x, lo0, hi0);
@@ -115,6 +117,12 @@ static inline float dory2_g32_linear_at(
     const float xsum = (dot(float4(1.f), y0) + dot(float4(1.f), y1)) +
                        (dot(float4(1.f), y2) + dot(float4(1.f), y3));
     return (d * float(sc)) * qdot - (dm * float(mn)) * xsum;
+}
+
+static inline float dory2_g32_linear_at(
+    device const uchar* row, device const float* x,
+    uint group, uint part, float2 scales, uint desc, uint id) {
+    return dory2_g32_linear_term(dory2_g32_codes(row, group, part), x, part, scales, desc, id);
 }
 
 static inline float dory2_g32_compact_linear(

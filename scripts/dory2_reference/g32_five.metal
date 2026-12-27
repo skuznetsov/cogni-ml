@@ -67,10 +67,25 @@ static inline float dory2_g32_five_lane(
     // is uniform across the SIMD group. Make the 16-slot bound explicit
     // so even AIR passes without a known SIMD width can fold the wave.
     const uint stripe_slot = slot & 15u;
+#ifdef DORY2_G32_READ_AHEAD
+    // Every Stripe row has six complete physical waves, even when a wave
+    // holds Gaussian codes. These reads need neither the ID nor the codec.
+    uint2 codes[6];
+    #pragma clang loop unroll(full)
+    for (uint wave = 0u; wave < 6u; ++wave) {
+        codes[wave] = dory2_g32_codes(row, wave * 16u + stripe_slot, part);
+    }
+#endif
     #pragma clang loop unroll(full)
     for (uint wave = 0u; wave < 6u; ++wave) {
         if (full >= (wave + 1u) * 16u) {
-            sum += dory2_g32_compact_linear(row, x, ids, wave * 16u + stripe_slot, part, scales);
+            const uint group = wave * 16u + stripe_slot;
+#ifdef DORY2_G32_READ_AHEAD
+            const uint2 entry = dory2_g32_entry(row, ids, group);
+            sum += dory2_g32_linear_term(codes[wave], x, part, scales, entry.x, entry.y);
+#else
+            sum += dory2_g32_compact_linear(row, x, ids, group, part, scales);
+#endif
         }
     }
 #else

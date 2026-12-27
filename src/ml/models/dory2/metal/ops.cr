@@ -34,12 +34,15 @@ module ML::Dory2::Metal
 
   # All dispatches are serial within the caller's command buffer.
   struct Ops
+    GDP_DECODE_THREADS = {{ flag?(:dory2_gdp_quad) ? 128 : 64 }}
+    private GDP_PREFIX         = GDP_DECODE_THREADS == 128 ? "#define DORY2_GDP_QUAD 1\n" : ""
+
     private SOURCE    = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/decoder.metal") }} + "\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_gqa.metal") }}
     private BF16      = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/projection.metal") }}
     private Q4_MV     = {{ read_file("#{__DIR__}/../../../metal/kernels/shared/gemm_q4k.metal") }}
     private Q6_MV     = {{ read_file("#{__DIR__}/../../../metal/kernels/shared/gemm_q56k.metal") }}
     private LUT8_MV   = Q4_MV + "\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/lut8_up.metal") }}
-    private GDP_MV    = Q4_MV + "\n" + Q6_MV + "\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
+    private GDP_MV    = Q4_MV + "\n" + Q6_MV + "\n" + GDP_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
     private QUANT_MM  = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/quant_prefill.metal") }}
     private FLASH     = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_prefill.metal") }}
     private FLASH_GQA = "#define DORY2_GQA_PREFILL 1\n" + FLASH
@@ -501,8 +504,8 @@ module ML::Dory2::Metal
       end
     end
 
-    # Only V can be promoted to Q6_K. In decode those threadgroups own
-    # six rows each, followed by four rows per group for the Q4_K suffix.
+    # Only V can be promoted to Q6_K. Each pair of SIMD groups owns six
+    # Q6_K rows or four Q4_K rows, independent of the threadgroup size.
     def gdp_projections(prefix : String, input : Rows, mixed : Rows, z : Rows, alpha : Rows, beta : Rows) : Nil
       quant = @weights.inspector.quantized?
       # A verifier can finish the last single-token draft prefix on the
@@ -535,7 +538,7 @@ module ML::Dory2::Metal
           input.storage, mixed.storage, z.storage, alpha.storage, beta.storage)
       end
       if n == 1 || small_decode
-        set_simd_pipeline(v_q6 ? "dory2_gdp_q6_k_decode" : "dory2_gdp_q4_k_decode", GDP_MV, 64)
+        set_simd_pipeline(v_q6 ? "dory2_gdp_q6_k_decode" : "dory2_gdp_q4_k_decode", GDP_MV, GDP_DECODE_THREADS)
       elsif group_tiles
         t = 64
         set_simd_pipeline("dory2_gdp_q4_k_pack", QUANT_MM, 256)
@@ -571,8 +574,9 @@ module ML::Dory2::Metal
         matrix.storage.bind(@encoder, 7 + i, ML::Metal::BufferAccess::Write)
       end
       if n == 1 || small_decode
-        groups = (v_q6 ? 9216 // 6 : 9216 // 4) + (1536 + 512 + 3072 + 96 + 288) // 4
-        @encoder.dispatch_threadgroups({n, groups, 1}, {64, 1, 1})
+        pairs = (v_q6 ? 9216 // 6 : 9216 // 4) + (1536 + 512 + 3072 + 96 + 288) // 4
+        groups = pairs // (GDP_DECODE_THREADS // 64)
+        @encoder.dispatch_threadgroups({n, groups, 1}, {GDP_DECODE_THREADS, 1, 1})
       else
         @encoder.set_value(n.to_u32, 11)
         groups = 14336 // c + (96 + c - 1) // c + (288 + c - 1) // c
