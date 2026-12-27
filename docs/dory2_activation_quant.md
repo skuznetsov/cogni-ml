@@ -2768,6 +2768,106 @@ scripts/run_safe.sh build/g32_compare 540 19600 --routes 64 build/g32 \
 scripts/run_safe.sh build/g32_generate 180 9300 build/g32 routes newcode.ids 161
 ```
 
+## Folded ranks for the G32 Dense table
+
+The reference-only `fold` trial uses the 1,728-byte Dense row and
+the same two 96-word tables per threadgroup. Each lane finds the three
+Gaussian flags for native groups `lane + 32*i` and computes one exclusive
+SIMD prefix scan across their packed bytes. The last lane supplies the
+three totals. Fold multiplies them by `0x01010100u` to form the three
+starting offsets and the total in one 32-bit word. The largest possible
+sum in a byte is 96. Each lane then adds its local prefix and writes
+three entries. Dense and Fold keep the same SIMD barrier, FP32 reduction,
+two model passes and weight selection. The pipeline cache keys differ.
+
+The raw-table Metal test compares the count and every ID and descriptor
+against the host Split packer on 386 synthetic rows. It covers the 256
+block masks with varied neighbours, all 97 linear counts, mixed tags and
+untagged low codes. A one-bit descriptor fault in a separate Fold build
+failed at row 0, entry 23. A host check exercised 35,937 count triples
+and 1,832,787 packed prefixes. The 17 G32 CPU, 30 adjacent CPU and nine
+Metal examples passed.
+
+The frozen trial selected 21 of 23 matrices for 30 FFN up projections
+per generated token. On code and story replays Fold, Dense and Mantissa
+agreed on all 322 predictions and every FP32 logit. Selecting all 23
+matrices also gave identical 32-token greedy continuations for Dense
+and Fold on prose. The eight 64-position teacher runs produced identical
+FP32 rows for Dense and Fold. Both matched 464 of 512 BF16 top choices
+with mean KL 0.03729508, against 461 and 0.03884886 for native Q4_K_M.
+These are aggregate results on this set. Native retained more choices
+on three of the eight prompts.
+
+### Matched Metal measurements
+
+Each timed attempt followed three fresh GPU device readings at or below
+10% and ran under the exclusive Metal lease. Only the fastest of three
+attempts per arm with unrounded active frequency at least 1370 MHz,
+coverage at least 70% and GPU busy time at least 70% counts. No CPU load
+gate was used. Projection timings use command buffer GPU time with the
+30 captured inputs in model order. Graph speeds use wall time for greedy
+decoding without drafting, excluding prefill and the first prediction.
+
+The first series used the prototype Fold shader. Preprocessing the
+prototype and exported reference sources gave the same active code for
+all three modes. Five of nine windows qualified.
+
+| Projection | Best of 3, µs | Active MHz | GPU busy |
+| --- | ---: | ---: | ---: |
+| Mantissa | 89.022 | 1379.30 | 99.5% |
+| Dense | 92.450 | 1378.70 | 85.5% |
+| Fold | 92.639 | 1379.00 | 74.0% |
+
+Dense and Fold both recorded their best time on repeat 3. The 0.205%
+increase for Fold is too small to establish a speed difference in this
+series. Both pipelines reported 768 bytes of static threadgroup storage,
+32 lanes and a maximum of 1,024 threads per threadgroup.
+
+The four-arm graph produced the same 57 predictions for all modes.
+Four of twelve timed attempts qualified. Fold reached 54.734 tokens/s
+at 1374.93 MHz, Mantissa 54.404 at 1378.25 MHz and native Q4_K_M
+56.419 at 1375.62 MHz. Dense peaked at 1368.05 MHz. Reversing the
+order produced nine valid windows below the clock floor and three
+unusable windows. Neither series supports a Fold versus Dense graph
+speedup.
+
+Two more graph series isolated Dense and Fold on the same 56 steps,
+alternating the order and then reversing it. All 12 attempts missed
+the admission criteria. Keep Fold as an opt-in reference. The 90
+tokens/s goal remains open and native Q4_K_M stays the default.
+
+### Other ways to fill the table
+
+A projection-only screen also tested an inclusive prefix scan, an
+independent SIMD reduction for the counts, shared scale-header
+shuffles, and a reversed Gaussian table with adjacent native groups
+per lane. A fifth variant, Prime, cached the three cumulative counts
+and an exception bit in four bytes per row after the matrix. It skips
+the final-lane shuffle and most tag loads. A low scale alone is
+ambiguous in 201 of 258,048 selected rows, with 1,308 untagged low
+codes. The exception bit restores the block-tag check there. All
+24,772,608 reconstructed IDs and all row counts matched Wide.
+
+All nine decoders, including the Paired control, matched on both
+fixture sets. Each of the eight fixtures checked 73,728 FP32 results
+and 2,359,296 lane partials per decoder. The eight timed modes also
+matched Mantissa on all 368,640 captured projection outputs. None of
+the 24 timing windows qualified. The highest valid clock was
+1268.79 MHz. These five variants remain outside the reference runner.
+
+Rebuild the reference tools with the current Metal sources. Use the same
+trial directory and input files as in the preceding experiments. Recheck
+both parity and speed when the model, selection, graph, Metal compiler
+or device changes.
+
+```sh
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 180 8500 spec \
+  scripts/dory2_reference/g32_split_metal_spec.cr --link-flags "$LINK"
+scripts/run_safe.sh build/g32_compare 540 19600 --fold 64 build/g32 \
+  test{4,5,6,3}.ids math.ids newcode.ids story.ids prose.ids
+scripts/run_safe.sh build/g32_generate 180 9300 build/g32 fold newcode.ids 161
+```
+
 ## Checks
 
 ```sh

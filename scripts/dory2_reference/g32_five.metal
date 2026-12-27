@@ -128,6 +128,8 @@ static inline float2 dory2_g32_paired_scales(uint header, uint linear_count) {
 kernel void dory2_g32_direct_up(
 #elif defined(DORY2_G32_ROUTES)
 kernel void dory2_g32_routes_up(
+#elif defined(DORY2_G32_FOLD)
+kernel void dory2_g32_fold_up(
 #elif defined(DORY2_G32_DENSE)
 kernel void dory2_g32_dense_up(
 #elif defined(DORY2_G32_MANTISSA)

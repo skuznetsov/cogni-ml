@@ -20,6 +20,8 @@ module Dory2Reference::G32::Sources
   MANTISSA      = "#define DORY2_G32_MANTISSA 1\n" + STREAM
   private DENSE_PREFIX  = "#define DORY2_G32_MANTISSA 1\n#define DORY2_G32_STREAM 1\n" + LINEAR_PREFIX
   private DENSE_SUFFIX  = "\n" + COMPACT_BODY + "\n#define DORY2_G32_PAIRED 1\n" + FIVE_BODY
-  DENSE         = DENSE_PREFIX + {{ read_file("#{__DIR__}/g32_dense.metal") }} + DENSE_SUFFIX
+  private DENSE_BODY    = {{ read_file("#{__DIR__}/g32_dense.metal") }}
+  DENSE         = DENSE_PREFIX + DENSE_BODY + DENSE_SUFFIX
+  FOLD          = "#define DORY2_G32_FOLD 1\n" + DENSE
   ROUTES        = DENSE_PREFIX + {{ read_file("#{__DIR__}/g32_routes.metal") }} + DENSE_SUFFIX
 end

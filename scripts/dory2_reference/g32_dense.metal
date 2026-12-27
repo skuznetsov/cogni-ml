@@ -21,9 +21,19 @@ static inline uint dory2_g32_dense_scatter(
     const uint flags = f0 | (f1 << 8u) | (f2 << 16u);
     const uint pref = simd_prefix_exclusive_sum(flags);
     const uint counts = simd_shuffle(pref + flags, 31u);
+#ifdef DORY2_G32_FOLD
+    // Multiplication shifts and adds the three counts into byte prefixes.
+    // Each byte is at most 96, including after adding the lane prefix,
+    // so neither operation can carry into the next byte.
+    const uint offsets = counts * 0x01010100u;
+    const uint ranks = pref + offsets;
+    const uint linear_count = 96u - (offsets >> 24u);
+    const uint r0 = ranks & 255u, r1 = (ranks >> 8u) & 255u, r2 = (ranks >> 16u) & 255u;
+#else
     const uint n0 = counts & 255u, n1 = (counts >> 8u) & 255u;
     const uint linear_count = 96u - n0 - n1 - (counts >> 16u);
     const uint r0 = pref & 255u, r1 = n0 + ((pref >> 8u) & 255u), r2 = n0 + n1 + (pref >> 16u);
+#endif
 
     // Rank is the number of preceding Gaussian groups. Each lane writes
     // three disjoint entries in the same order as the packed payload.

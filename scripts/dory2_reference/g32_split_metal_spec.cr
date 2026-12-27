@@ -174,74 +174,113 @@ require "../../src/ml/metal/process_lease"
       end
     end
 
-    it "recovers every Dense ID and descriptor across mixed SIMD planes" do
+    it "recovers raw Dense, Fold and Routes entries across masks and stream boundaries" do
       pending!("Set DORY2_GPU_TESTS=1 to run the G32 Metal test") unless ENV["DORY2_GPU_TESTS"]? == "1"
       lease = ML::Metal::ProcessLease.acquire
       buffers = [] of ML::MetalBuffer
       begin
         pending!("Metal device unavailable") unless ML::Metal::Device.init!
-        # Exercise every block mask with different neighbours. The final
-        # row has low scale codes in untagged blocks, all of them linear.
-        rows = 257
+        # Cover every block mask with different neighbours, an untagged
+        # low-scale row, every linear count, and mixed block tags.
+        rows = 386
         raw = Bytes.new(rows * 1728, 0_u8)
         rows.times do |r|
           12.times do |block|
             pos = r * 1728 + block * 144
-            raw[pos + 1] = r == 256 ? 0x18_u8 : 0x98_u8
+            tagged = r != 256 && (r < 354 || ((r * 7 + block * 11) & 3) != 0)
+            raw[pos + 1] = tagged ? 0x98_u8 : 0x18_u8
             raw[pos + 3] = 0x14_u8
-            mask = r == 256 ? 255 : (r + 73 * block) & 255
+            mask = if r < 256
+                     (r + 73 * block) & 255
+                   elsif r == 256
+                     255
+                   elsif r < 354
+                     # Row 257+n has exactly n linear groups.
+                     m = 0
+                     8.times { |g| m |= 1 << g if block * 8 + g >= r - 257 }
+                     m
+                   else
+                     (r * 53 + 73 * block) & 255
+                   end
+            sc = Array(Int32).new(8) do |g|
+              mask.bit(g) == 1 ? (r + block + g) & 7 : 8 + (r * 17 + block * 11 + g * 7) % 56
+            end
+            mn = Array(Int32).new(8) { |g| (r * 29 + block * 17 + g * 13) & 63 }
+            # Encode the native Q4_K scale table, including all six bits.
             4.times do |i|
-              raw[pos + 4 + i] = (i + (mask.bit(i) == 1 ? 1 : 8)).to_u8
-              raw[pos + 8 + i] = ((r + block + i) & 63).to_u8
-              sc = i + (mask.bit(4 + i) == 1 ? 4 : 12)
-              raw[pos + 12 + i] = (sc | (((block + i) & 15) << 4)).to_u8
+              raw[pos + 4 + i] = (sc[i] | ((sc[i + 4] >> 4) << 6)).to_u8
+              raw[pos + 8 + i] = (mn[i] | ((mn[i + 4] >> 4) << 6)).to_u8
+              raw[pos + 12 + i] = ((sc[i + 4] & 15) | ((mn[i + 4] & 15) << 4)).to_u8
             end
           end
         end
         split = Bytes.new(rows * Dory2Reference::G32::Split::ROW_BYTES)
         Dory2Reference::G32::Split.pack!(raw, split)
+        expected = Array(UInt32).new(rows * 97, 0_u32)
+        rows.times do |r|
+          base = r * Dory2Reference::G32::Split::ROW_BYTES
+          count = (split[base + 145].to_i >> 4) | (split[base + 147].to_i & 240)
+          count.should eq(r - 257) if r >= 257 && r < 354
+          expected[97 * r] = count.to_u32
+          96.times do |g|
+            id = split[base + 48 + g].to_u32
+            desc = split[base + 144 + g * 2].to_u32 | ((split[base + 145 + g * 2].to_u32 & 15) << 8)
+            expected[97 * r + 1 + g] = (id << 12) | desc
+          end
+        end
         weights = ML::MetalBuffer.new(raw.size.to_i64)
         buffers << weights
         Dory2Reference::G32::Dense.pack!(raw, Bytes.new(weights.contents.as(UInt8*), raw.size))
-        output = ML::MetalBuffer.from_array(Array.new(rows * 97, Float32::NAN))
-        buffers << output
-        source = G32Sources::ROUTES + <<-METAL
+        [{"dense", G32Sources::DENSE}, {"fold", G32Sources::FOLD}, {"routes", G32Sources::ROUTES}].each do |layout, body|
+          output = ML::MetalBuffer.from_array(Array.new(rows * 97, Float32::NAN))
+          buffers << output
+          name = "dory2_g32_#{layout}_scatter_test"
+          source = body + <<-METAL
 
-          kernel void dory2_g32_routes_id_test(
+            kernel void #{name}(
               device const uchar* weights [[buffer(0)]],
               device uint* out [[buffer(1)]],
               uint row [[threadgroup_position_in_grid]],
               ushort lane [[thread_index_in_simdgroup]]) {
-              const Dory2G32IDs ids = dory2_g32_dense_routes(weights + row * 1728u, lane);
-              if (lane == 0u) out[row * 97u] = ids.linear_count;
+              device const uchar* packed = weights + row * 1728u;
+            #ifdef DORY2_G32_ROUTES
+              const Dory2G32IDs ids = dory2_g32_dense_routes(packed, lane);
+              const uint count = ids.linear_count;
+            #else
+              threadgroup uint entries[96];
+              for (uint i = lane; i < 96u; i += 32u) entries[i] = 0xffffffffu;
+              simdgroup_barrier(mem_flags::mem_threadgroup);
+              const uint count = dory2_g32_dense_scatter(packed, entries, lane);
+              simdgroup_barrier(mem_flags::mem_threadgroup);
+            #endif
+              if (lane == 0u) out[row * 97u] = count;
               // 37 is coprime to 96. Request all three planes at once.
               for (uint i = lane; i < 96u; i += 32u) {
                   const uint group = (37u * i + 11u) % 96u;
+              #ifdef DORY2_G32_ROUTES
                   out[row * 97u + 1u + group] = dory2_g32_route_entry(ids, group);
+              #else
+                  out[row * 97u + 1u + group] = entries[group];
+              #endif
               }
           }
           METAL
-        pipeline = ML::Metal::PipelineCache.get_or_compile("dory2_g32_routes_id_test", source)
-        pipeline.thread_execution_width.should eq(32)
-        command = ML::Metal::CommandBuffer.new
-        encoder = ML::Metal::ComputeEncoder.new(command)
-        begin
-          encoder.set_pipeline(pipeline)
-          encoder.set_buffer(weights, 0)
-          encoder.set_buffer(output, 1, ML::Metal::BufferAccess::Write)
-          encoder.dispatch_threadgroups({rows, 1, 1}, {32, 1, 1})
-        ensure
-          encoder.end_encoding
-        end
-        command.commit_and_wait
-        words = Slice.new(output.contents.as(UInt32*), rows * 97)
-        rows.times do |r|
-          base = r * Dory2Reference::G32::Split::ROW_BYTES
-          words[97 * r].should eq((split[base + 145] >> 4) | (split[base + 147] & 240))
-          96.times do |g|
-            id = split[base + 48 + g].to_u32
-            desc = split[base + 144 + g * 2].to_u32 | ((split[base + 145 + g * 2].to_u32 & 15) << 8)
-            words[97 * r + 1 + g].should eq((id << 12) | desc)
+          pipeline = ML::Metal::PipelineCache.get_or_compile(name, source)
+          pipeline.thread_execution_width.should eq(32)
+          command = ML::Metal::CommandBuffer.new
+          encoder = ML::Metal::ComputeEncoder.new(command)
+          begin
+            encoder.set_pipeline(pipeline)
+            encoder.set_buffer(weights, 0)
+            encoder.set_buffer(output, 1, ML::Metal::BufferAccess::Write)
+            encoder.dispatch_threadgroups({rows, 1, 1}, {32, 1, 1})
+          ensure
+            encoder.end_encoding
+          end
+          command.commit_and_wait
+          words = Slice.new(output.contents.as(UInt32*), rows * 97)
+          words.each_with_index do |word, i|
+            raise "#{layout} scatter row #{i // 97}, entry #{i % 97}: #{word} != #{expected[i]}" unless word == expected[i]
           end
         end
       ensure
@@ -268,6 +307,7 @@ require "../../src/ml/metal/process_lease"
           {"shift", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::SHIFT},
           {"mantissa", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::MANTISSA},
           {"dense", Dory2Reference::G32::Dense::ROW_BYTES, G32Sources::DENSE},
+          {"fold", Dory2Reference::G32::Dense::ROW_BYTES, G32Sources::FOLD},
           {"routes", Dory2Reference::G32::Dense::ROW_BYTES, G32Sources::ROUTES},
           {"direct", Dory2Reference::G32::Direct::ROW_BYTES, G32Sources::DIRECT},
         ]
@@ -278,7 +318,7 @@ require "../../src/ml/metal/process_lease"
           packed = Bytes.new(weights.contents.as(UInt8*), size)
           if layout == "direct"
             Dory2Reference::G32::Direct.pack!(raw, packed)
-          elsif layout.in?("dense", "routes")
+          elsif layout.in?("dense", "fold", "routes")
             Dory2Reference::G32::Dense.pack!(raw, packed)
           elsif layout.in?("wide", "stream", "shift", "mantissa")
             Dory2Reference::G32::Split.pack!(raw, packed)
@@ -380,6 +420,7 @@ require "../../src/ml/metal/process_lease"
           {"shift", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::SHIFT},
           {"mantissa", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::MANTISSA},
           {"dense", Dory2Reference::G32::Dense::ROW_BYTES, G32Sources::DENSE},
+          {"fold", Dory2Reference::G32::Dense::ROW_BYTES, G32Sources::FOLD},
           {"routes", Dory2Reference::G32::Dense::ROW_BYTES, G32Sources::ROUTES},
           {"direct", Dory2Reference::G32::Direct::ROW_BYTES, G32Sources::DIRECT},
         ]
@@ -389,7 +430,7 @@ require "../../src/ml/metal/process_lease"
           view = Bytes.new(weights.contents.as(UInt8*), 98 * stride)
           if layout == "direct"
             Dory2Reference::G32::Direct.pack!(raw, view)
-          elsif layout.in?("dense", "routes")
+          elsif layout.in?("dense", "fold", "routes")
             Dory2Reference::G32::Dense.pack!(raw, view)
           elsif layout.in?("compact", "five", "table", "u16", "paired")
             Dory2Reference::G32::Compact.pack!(raw, view)

@@ -16,7 +16,7 @@ module Dory2Reference::G32
   SPLIT_BYTES   = 12288 * Split::ROW_BYTES
   COMPACT_BYTES = 12288 * Compact::ROW_BYTES
   DIRECT_BYTES  = 12288 * Direct::ROW_BYTES
-  TRIAL_MODES   = %w(linear mixed split compact five table u16 paired wide direct stream shift mantissa dense routes linear_all mixed_all split_all compact_all five_all table_all u16_all paired_all wide_all direct_all stream_all shift_all mantissa_all dense_all routes_all)
+  TRIAL_MODES   = %w(linear mixed split compact five table u16 paired wide direct stream shift mantissa dense routes fold linear_all mixed_all split_all compact_all five_all table_all u16_all paired_all wide_all direct_all stream_all shift_all mantissa_all dense_all routes_all fold_all)
 
   # A tagged block carries eight independently indexed groups. Untagged
   # blocks retain the original Q4_K representation.
@@ -109,6 +109,7 @@ module ML::Dory2::Metal
     getter? g32_mantissa = false
     getter? g32_dense = false
     getter? g32_routes = false
+    getter? g32_fold = false
 
     def install_trial(dir : String, mode : String) : Nil
       raise "Invalid G32 mode" unless Dory2Reference::G32::TRIAL_MODES.includes?(mode)
@@ -133,7 +134,8 @@ module ML::Dory2::Metal
       raise "No selected G32 matrices" unless all || !manifest.selected.empty?
       mixed = mode.starts_with?("mixed")
       routes = mode.starts_with?("routes")
-      dense = routes || mode.starts_with?("dense")
+      fold = mode.starts_with?("fold")
+      dense = routes || fold || mode.starts_with?("dense")
       direct = mode.starts_with?("direct")
       wide = mode.starts_with?("wide")
       stream = mode.starts_with?("stream")
@@ -243,6 +245,7 @@ module ML::Dory2::Metal
       @g32_mantissa = mantissa
       @g32_dense = dense
       @g32_routes = routes
+      @g32_fold = fold
       @g32_direct = direct
       @g32_installed = true
     end
@@ -287,6 +290,8 @@ module ML::Dory2::Metal
           raise "Misaligned G32 dense input" unless input.storage.offset % 16 == 0
           if @weights.g32_routes?
             set_simd_pipeline("dory2_g32_routes_up", G32Sources::ROUTES, 64)
+          elsif @weights.g32_fold?
+            set_simd_pipeline("dory2_g32_fold_up", G32Sources::FOLD, 64)
           else
             set_simd_pipeline("dory2_g32_dense_up", G32Sources::DENSE, 64)
           end

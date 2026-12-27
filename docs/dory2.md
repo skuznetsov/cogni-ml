@@ -5655,6 +5655,13 @@ reached 70.597 tokens/s at 1383.16 MHz and Dense reached 77.158 at
 1388.89 MHz. The `routes` trial is available for diagnostics. Native
 Q4_K_M remains the default.
 
+[Folded ranks for G32 Dense](dory2_activation_quant.md#folded-ranks-for-the-g32-dense-table)
+computes three table offsets with one packed integer multiply. Fold
+matched Dense on all 512 teacher positions and every FP32 logit in two
+161-prediction replays. The best FFN up times were 92.639 µs for Fold
+at 1379.00 MHz and 92.450 µs for Dense at 1378.70 MHz. This provides
+no evidence of a speedup. The `fold` and `fold_all` trials remain opt-in.
+
 ### Testing two more sparse FFN down layers on M2 Max
 
 A separate local candidate enabled the existing sparse Q4_K down path
