@@ -15,7 +15,7 @@ module Dory2Reference::G32
   SPLIT_BYTES   = 12288 * Split::ROW_BYTES
   COMPACT_BYTES = 12288 * Compact::ROW_BYTES
   DIRECT_BYTES  = 12288 * Direct::ROW_BYTES
-  TRIAL_MODES   = %w(linear mixed split compact five table u16 paired wide direct stream linear_all mixed_all split_all compact_all five_all table_all u16_all paired_all wide_all direct_all stream_all)
+  TRIAL_MODES   = %w(linear mixed split compact five table u16 paired wide direct stream shift linear_all mixed_all split_all compact_all five_all table_all u16_all paired_all wide_all direct_all stream_all shift_all)
 
   # A tagged block carries eight independently indexed groups. Untagged
   # blocks retain the original Q4_K representation.
@@ -104,6 +104,7 @@ module ML::Dory2::Metal
     getter? g32_wide = false
     getter? g32_direct = false
     getter? g32_stream = false
+    getter? g32_shift = false
 
     def install_trial(dir : String, mode : String) : Nil
       raise "Invalid G32 mode" unless Dory2Reference::G32::TRIAL_MODES.includes?(mode)
@@ -130,7 +131,8 @@ module ML::Dory2::Metal
       direct = mode.starts_with?("direct")
       wide = mode.starts_with?("wide")
       stream = mode.starts_with?("stream")
-      split = stream || wide || mode.starts_with?("split")
+      shift = mode.starts_with?("shift")
+      split = shift || stream || wide || mode.starts_with?("split")
       five = mode.starts_with?("five")
       table = mode.starts_with?("table")
       u16 = mode.starts_with?("u16")
@@ -226,6 +228,7 @@ module ML::Dory2::Metal
       @g32_paired = paired
       @g32_wide = wide
       @g32_stream = stream
+      @g32_shift = shift
       @g32_direct = direct
       @g32_installed = true
     end
@@ -268,7 +271,9 @@ module ML::Dory2::Metal
         set_simd_pipeline("dory2_g32_up", G32Sources::BASE, 64)
       when Dory2Reference::G32::SPLIT_BYTES
         raise "Misaligned G32 split input" unless input.storage.offset % 16 == 0
-        if @weights.g32_stream?
+        if @weights.g32_shift?
+          set_simd_pipeline("dory2_g32_shift_up", G32Sources::SHIFT, 64)
+        elsif @weights.g32_stream?
           set_simd_pipeline("dory2_g32_stream_up", G32Sources::STREAM, 64)
         elsif @weights.g32_wide?
           set_simd_pipeline("dory2_g32_wide_up", G32Sources::WIDE, 64)

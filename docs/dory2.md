@@ -5613,6 +5613,13 @@ uses the Wide row format and removes 218,490 padded Gaussian and
 464 of 512 BF16 top choices versus 461 for native Q4_K_M. No Stream
 timing passed the 1370 MHz gate, so a speedup remains unverified.
 
+[Integer high-nibble extraction](dory2_activation_quant.md#integer-high-nibble-extraction-in-g32-stream)
+keeps Stream's weight bytes and replaces the high-code FP32 rescale
+with packed integer shifts. The opt-in `shift` trial matched Stream
+on 512 teacher-forced positions and 322 free-generation predictions,
+including all FP32 logits. Native Q4_K_M remains the default.
+None of the 18 generation or 39 projection windows qualified at 1370 MHz.
+
 ### Testing two more sparse FFN down layers on M2 Max
 
 A separate local candidate enabled the existing sparse Q4_K down path

@@ -2311,6 +2311,83 @@ scripts/run_safe.sh build/g32_compare 540 19600 --stream 64 build/g32 \
 scripts/run_safe.sh build/g32_generate 180 9300 build/g32 stream newcode.ids 161
 ```
 
+## Integer high-nibble extraction in G32 Stream
+
+The opt-in `shift` FFN-up trial uses Stream's six waves, 1,872-byte
+Split rows, 64 threads per group and FP32 reduction order. It changes
+only the linear unpack in both full and mixed waves. In the original
+U16 decoder, a high nibble `n` reaches FP32 as `16*n` and is multiplied
+by 1/16. Shift extracts it with right shifts by 4 and 12 and a
+`0x000f000f` mask. The existing `xzyw` swizzle restores byte order.
+Both representations are exact for every code from 0 through 15.
+The Gaussian centroid lookup and fitted weights are unchanged.
+
+The frozen 21-matrix selection has 30 visits per two-pass token.
+Of 35,389,440 visited groups, 31,484,452 are linear. Sixteen high
+codes per linear group account for 503,751,232 scalar rescales in
+the source expression. Shift trades these for packed integer shifts.
+The compiler may fold or reschedule this arithmetic. This count
+does not measure hardware instructions or latency.
+
+The Metal tests exercise all 256 byte values in each of the eight
+word-pair positions and every linear count from 0 to 96. Eight large
+fixtures, including shuffled counts, matched Paired bit for bit on
+2,359,296 FP32 partials per fixture before reduction. The worst
+relative L2 error after squared ReLU against FP64 was below 2.56e-7.
+Dropping the low bit of the first nibble in each linear word changed
+2,357,687 partials on the all-linear fixture. The check rejected it.
+
+On eight prompts with 64 teacher-forced positions each, Shift reproduced
+Stream's predictions and all FP32 logit digests. Agreement with BF16
+was 464/512 for both, versus 461/512 for native Q4_K_M. Mean KL from
+BF16 was 0.0372950814 versus 0.0388488612. This sample favors G32 on
+aggregate. Native matched more BF16 choices on test4, test3 and story.
+Two one-step greedy replays (code and story) matched all 322 archived
+predictions and all FP32 logits between Stream and Shift. The standalone
+Shift generator reproduced 161 code predictions. The separate
+`shift_all` and `stream_all` smoke test enabled all 23 matrices and
+matched 32 prose predictions. Only the frozen selection has the
+quality comparison above.
+
+The M2 Max had sustained background activity during this repeat.
+No launch window met the original three-sample 10% idle check in
+five minutes. In a separate series we required three fresh readings
+at or below 20%, with Renderer and Tiler matching Device above 10%
+(exact for the initial repeat, within one point for later trials).
+Every series held the Metal lease and rotated warmed arms for three
+repetitions. The ranking rule was unchanged. Use only the best
+window per arm with at least 1370 active MHz, 70% clock coverage and
+70% GPU busy. No result from these trials is pooled with earlier runs.
+
+* At 160 no-draft steps on code, Wide and Stream matched all 161
+  predictions and final FP32 logits. The native control matched their
+  first 60 IDs. All nine measured windows lacked reliable clock data.
+* At 56 steps on the same prompt, native Q4_K_M, Stream and Shift
+  matched all 57 predictions. Six measured windows were below the
+  cutoff (highest 1309.28 MHz) and three lacked reliable clock data.
+* The mixed projection screen covered Paired, Wide, Stream and six
+  unpack variants. Of 27 windows, 26 fell below 1370 MHz and one
+  lacked reliable clock data.
+* A separate repeat using the embedded Paired, Wide, Stream and Shift
+  kernels had eleven windows below 1370 MHz and one with insufficient
+  telemetry. The maximum valid active clock was 1228.53 MHz. GPU busy
+  ranged from 84.5% to 96.5% for valid windows.
+
+None of the 18 generation or 39 projection windows qualified. This
+experiment establishes output parity within the tested scope. It
+leaves the throughput change and the 90 tokens/s target unresolved.
+Keep native Q4_K_M as the default and retest on an idle host.
+
+Rebuild the same diagnostic binaries and reuse the fitted directory.
+
+```sh
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 180 8500 spec \
+  scripts/dory2_reference/g32_split_metal_spec.cr --link-flags "$LINK"
+scripts/run_safe.sh build/g32_compare 540 19600 --shift 64 build/g32 \
+  test{4,5,6,3}.ids math.ids newcode.ids story.ids prose.ids
+scripts/run_safe.sh build/g32_generate 180 9300 build/g32 shift newcode.ids 161
+```
+
 ## Checks
 
 ```sh

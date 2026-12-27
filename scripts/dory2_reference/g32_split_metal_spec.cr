@@ -56,65 +56,68 @@ require "../../src/ml/metal/process_lease"
   end
 
   describe "G32 regrouped Metal FFN up" do
-    it "decodes all 256 packed bytes at every position as exact Gaussian and linear FP32 values" do
-      pending!("Set DORY2_GPU_TESTS=1 to run the G32 Metal test") unless ENV["DORY2_GPU_TESTS"]? == "1"
-      lease = ML::Metal::ProcessLease.acquire
-      buffers = [] of ML::MetalBuffer
-      begin
-        pending!("Metal device unavailable") unless ML::Metal::Device.init!
-        source = G32Sources::U16 + <<-METAL
-
-          kernel void dory2_g32_u16_test(device const uint2* in [[buffer(0)]],
-                                         device float4* out [[buffer(1)]],
-                                         uint i [[thread_position_in_grid]]) {
-              float4 lo0, lo1, hi0, hi1;
-              dory2_g32_table_decode(in[i], lo0, lo1, hi0, hi1);
-              out[8*i] = lo0;
-              out[8*i+1] = lo1;
-              out[8*i+2] = hi0;
-              out[8*i+3] = hi1;
-              dory2_g32_linear_word(in[i].x, lo0, hi0);
-              dory2_g32_linear_word(in[i].y, lo1, hi1);
-              out[8*i+4] = lo0;
-              out[8*i+5] = lo1;
-              out[8*i+6] = hi0;
-              out[8*i+7] = hi1;
-          }
-          METAL
-        input = ML::MetalBuffer.new(256_i64 * 8)
-        buffers << input
-        packed = Bytes.new(input.contents.as(UInt8*), 256 * 8)
-        # Each column is a permutation. Distinct neighbours expose swizzles.
-        256.times do |i|
-          8.times { |j| packed[8 * i + j] = ((i * (2 * j + 1) + 37 * j) & 255).to_u8 }
-        end
-        output = ML::MetalBuffer.from_array(Array.new(256 * 32, Float32::NAN))
-        buffers << output
-        pipeline = ML::Metal::PipelineCache.get_or_compile("dory2_g32_u16_test", source)
-        command = ML::Metal::CommandBuffer.new
-        encoder = ML::Metal::ComputeEncoder.new(command)
+    [{"u16", G32Sources::U16}, {"shift", G32Sources::SHIFT}].each do |layout, decoder|
+      it "decodes all 256 packed bytes at every position as exact Gaussian and linear FP32 values in #{layout}" do
+        pending!("Set DORY2_GPU_TESTS=1 to run the G32 Metal test") unless ENV["DORY2_GPU_TESTS"]? == "1"
+        lease = ML::Metal::ProcessLease.acquire
+        buffers = [] of ML::MetalBuffer
         begin
-          encoder.set_pipeline(pipeline)
-          encoder.set_buffer(input, 0)
-          encoder.set_buffer(output, 1, ML::Metal::BufferAccess::Write)
-          encoder.dispatch_threadgroups({8, 1, 1}, {32, 1, 1})
+          pending!("Metal device unavailable") unless ML::Metal::Device.init!
+          name = "dory2_g32_#{layout}_test"
+          source = decoder + <<-METAL
+
+            kernel void #{name}(device const uint2* in [[buffer(0)]],
+                                           device float4* out [[buffer(1)]],
+                                           uint i [[thread_position_in_grid]]) {
+                float4 lo0, lo1, hi0, hi1;
+                dory2_g32_table_decode(in[i], lo0, lo1, hi0, hi1);
+                out[8*i] = lo0;
+                out[8*i+1] = lo1;
+                out[8*i+2] = hi0;
+                out[8*i+3] = hi1;
+                dory2_g32_linear_word(in[i].x, lo0, hi0);
+                dory2_g32_linear_word(in[i].y, lo1, hi1);
+                out[8*i+4] = lo0;
+                out[8*i+5] = lo1;
+                out[8*i+6] = hi0;
+                out[8*i+7] = hi1;
+            }
+            METAL
+          input = ML::MetalBuffer.new(256_i64 * 8)
+          buffers << input
+          packed = Bytes.new(input.contents.as(UInt8*), 256 * 8)
+          # Each column is a permutation. Distinct neighbours expose swizzles.
+          256.times do |i|
+            8.times { |j| packed[8 * i + j] = ((i * (2 * j + 1) + 37 * j) & 255).to_u8 }
+          end
+          output = ML::MetalBuffer.from_array(Array.new(256 * 32, Float32::NAN))
+          buffers << output
+          pipeline = ML::Metal::PipelineCache.get_or_compile(name, source)
+          command = ML::Metal::CommandBuffer.new
+          encoder = ML::Metal::ComputeEncoder.new(command)
+          begin
+            encoder.set_pipeline(pipeline)
+            encoder.set_buffer(input, 0)
+            encoder.set_buffer(output, 1, ML::Metal::BufferAccess::Write)
+            encoder.dispatch_threadgroups({8, 1, 1}, {32, 1, 1})
+          ensure
+            encoder.end_encoding
+          end
+          command.commit_and_wait
+          output.read(256 * 32).each_with_index do |value, i|
+            byte = packed[(i // 32) * 8 + i % 8]
+            code = (i % 16 < 8 ? byte & 15 : byte >> 4).to_i
+            bits = if i % 32 >= 16
+                     code.to_f32.unsafe_as(UInt32)
+                   else
+                     code < 8 ? G32_POSITIVE[code] : G32_POSITIVE[15 - code] | 0x80000000_u32
+                   end
+            value.unsafe_as(UInt32).should eq(bits)
+          end
         ensure
-          encoder.end_encoding
+          buffers.reverse_each &.release
+          lease.close
         end
-        command.commit_and_wait
-        output.read(256 * 32).each_with_index do |value, i|
-          byte = packed[(i // 32) * 8 + i % 8]
-          code = (i % 16 < 8 ? byte & 15 : byte >> 4).to_i
-          bits = if i % 32 >= 16
-                   code.to_f32.unsafe_as(UInt32)
-                 else
-                   code < 8 ? G32_POSITIVE[code] : G32_POSITIVE[15 - code] | 0x80000000_u32
-                 end
-          value.unsafe_as(UInt32).should eq(bits)
-        end
-      ensure
-        buffers.reverse_each &.release
-        lease.close
       end
     end
 
@@ -185,6 +188,7 @@ require "../../src/ml/metal/process_lease"
           {"paired", Dory2Reference::G32::Compact::ROW_BYTES, G32Sources::PAIRED},
           {"wide", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::WIDE},
           {"stream", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::STREAM},
+          {"shift", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::SHIFT},
           {"direct", Dory2Reference::G32::Direct::ROW_BYTES, G32Sources::DIRECT},
         ]
         layouts.each do |layout, stride, body|
@@ -194,7 +198,7 @@ require "../../src/ml/metal/process_lease"
           packed = Bytes.new(weights.contents.as(UInt8*), size)
           if layout == "direct"
             Dory2Reference::G32::Direct.pack!(raw, packed)
-          elsif layout.in?("wide", "stream")
+          elsif layout.in?("wide", "stream", "shift")
             Dory2Reference::G32::Split.pack!(raw, packed)
           else
             Dory2Reference::G32::Compact.pack!(raw, packed)
@@ -284,6 +288,7 @@ require "../../src/ml/metal/process_lease"
           {"paired", Dory2Reference::G32::Compact::ROW_BYTES, G32Sources::PAIRED},
           {"wide", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::WIDE},
           {"stream", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::STREAM},
+          {"shift", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::SHIFT},
           {"direct", Dory2Reference::G32::Direct::ROW_BYTES, G32Sources::DIRECT},
         ]
         layouts.each do |layout, stride, source|
