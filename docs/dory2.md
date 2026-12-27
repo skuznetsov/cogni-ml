@@ -5605,6 +5605,14 @@ tokens/s on code and 80.335 on story. Wide reached 82.054 and
 ran at 1398 MHz with 100% GPU busy. The native continuations differ.
 The new mode is an opt-in memory tradeoff.
 
+[Six-wave G32 decoding](dory2_activation_quant.md#six-wave-g32-decoding-on-metal)
+uses the Wide row format and removes 218,490 padded Gaussian and
+45,990 padded linear group slots per generated token. The opt-in
+`stream` trial matched Wide across 512 teacher-forced positions and
+322 replayed predictions, including every FP32 logit. It retained
+464 of 512 BF16 top choices versus 461 for native Q4_K_M. No Stream
+timing passed the 1370 MHz gate, so a speedup remains unverified.
+
 ### Testing two more sparse FFN down layers on M2 Max
 
 A separate local candidate enabled the existing sparse Q4_K down path

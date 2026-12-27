@@ -184,6 +184,7 @@ require "../../src/ml/metal/process_lease"
         layouts = [
           {"paired", Dory2Reference::G32::Compact::ROW_BYTES, G32Sources::PAIRED},
           {"wide", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::WIDE},
+          {"stream", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::STREAM},
           {"direct", Dory2Reference::G32::Direct::ROW_BYTES, G32Sources::DIRECT},
         ]
         layouts.each do |layout, stride, body|
@@ -193,7 +194,7 @@ require "../../src/ml/metal/process_lease"
           packed = Bytes.new(weights.contents.as(UInt8*), size)
           if layout == "direct"
             Dory2Reference::G32::Direct.pack!(raw, packed)
-          elsif layout == "wide"
+          elsif layout.in?("wide", "stream")
             Dory2Reference::G32::Split.pack!(raw, packed)
           else
             Dory2Reference::G32::Compact.pack!(raw, packed)
@@ -282,6 +283,7 @@ require "../../src/ml/metal/process_lease"
           {"u16", Dory2Reference::G32::Compact::ROW_BYTES, G32Sources::U16},
           {"paired", Dory2Reference::G32::Compact::ROW_BYTES, G32Sources::PAIRED},
           {"wide", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::WIDE},
+          {"stream", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::STREAM},
           {"direct", Dory2Reference::G32::Direct::ROW_BYTES, G32Sources::DIRECT},
         ]
         layouts.each do |layout, stride, source|

@@ -3,7 +3,7 @@ require "./g32_trial"
 require "./teacher_comparison"
 
 # Compare adjacent layouts with the same selection and two-loop graph.
-layout = ARGV.shift if ARGV.first?.in?("--split", "--compact", "--five", "--table", "--u16", "--paired", "--wide", "--direct")
+layout = ARGV.shift if ARGV.first?.in?("--split", "--compact", "--five", "--table", "--u16", "--paired", "--wide", "--direct", "--stream")
 modes = [] of String
 if ARGV.size >= 3
   manifest = Dory2Reference::G32::Manifest.new(ARGV[1])
@@ -12,6 +12,7 @@ if ARGV.size >= 3
   if layout
     abort "No selected G32 matrices" if manifest.selected.empty?
     case layout
+    when "--stream"  then modes.concat(%w(wide stream))
     when "--direct"  then modes.concat(%w(wide direct))
     when "--wide"    then modes.concat(%w(paired wide))
     when "--paired"  then modes.concat(%w(u16 paired))
@@ -27,6 +28,6 @@ if ARGV.size >= 3
   end
 end
 
-Dory2Reference::DownComparison.run(modes, verify_pair: layout.in?("--compact", "--five", "--table", "--u16", "--paired", "--wide", "--direct")) do |weights, dir, mode|
+Dory2Reference::DownComparison.run(modes, verify_pair: layout.in?("--compact", "--five", "--table", "--u16", "--paired", "--wide", "--direct", "--stream")) do |weights, dir, mode|
   weights.install_trial(dir, mode)
 end

@@ -38,17 +38,25 @@ static inline float dory2_g32_tail_slot(
 static inline float dory2_g32_five_lane(
     device const uchar* row, device const float* x, Dory2G32IDs ids,
     uint lane, uint linear_count, float2 scales) {
+#ifdef DORY2_G32_STREAM
+    // Issue exactly six physical waves even when neither codec ends on
+    // a wave boundary. Full linear waves precede one mixed wave, unless
+    // the row is entirely linear.
+    const uint full = linear_count & ~15u;
+#else
 #ifdef DORY2_G32_DIRECT
     if (!ids.hot)
 #else
     if (linear_count < 80u || linear_count > 95u)
 #endif
         return dory2_g32_compact_lane(row, x, ids, lane, linear_count, scales);
+    const uint full = 80u;
+#endif
 
     const uint slot = lane / 2u, part = lane & 1u;
     float sum = 0.f;
     #pragma clang loop unroll(disable)
-    for (uint base = 0u; base < 80u; base += 16u) {
+    for (uint base = 0u; base < full; base += 16u) {
 #ifdef DORY2_G32_DIRECT
         // Here every ID fits in the descriptor. Keep the prefix decoder
         // out of the five full waves, including rows with 96 linear groups.
@@ -62,8 +70,11 @@ static inline float dory2_g32_five_lane(
 
     // Decode in physical stream order. Move only the completed Gaussian
     // result so that the original lanes still add both terms in order.
-    const uint g = 80u + slot;
-    const uint r = linear_count - 80u;
+#ifdef DORY2_G32_STREAM
+    if (full == 96u) return sum;
+#endif
+    const uint g = full + slot;
+    const uint r = linear_count - full;
 #ifdef DORY2_G32_PAIRED
     const float value = dory2_g32_tail_slot(row, x, ids, g, part, scales, slot < r);
 #ifdef DORY2_G32_DIRECT
@@ -77,7 +88,21 @@ static inline float dory2_g32_five_lane(
     const float shifted = simd_shuffle(b, ushort((lane + 2u * r) & 31u));
     if (r != 0u) sum += slot < r ? a : 0.f;
 #endif
+#ifdef DORY2_G32_STREAM
+    // Gaussian rank zero starts at physical slot r. The first 16-r
+    // ranks arrive via shuffle. Every subsequent wave supplies exactly
+    // one term per lane using the same rotation, keeping both parts and
+    // the original addition order. Pad only the final incomplete rank.
+    if (slot + r < 16u) sum += shifted;
+    #pragma clang loop unroll(disable)
+    for (uint base = full + 16u; base < 96u; base += 16u) {
+        const uint group = base + ((slot + r) & 15u);
+        sum += dory2_g32_compact_gaussian(row, x, ids, group, part, scales);
+    }
+    if (slot + r >= 16u) sum += 0.f;
+#else
     sum += slot + r < 16u ? shifted : 0.f;
+#endif
     return sum;
 }
 
@@ -95,6 +120,8 @@ static inline float2 dory2_g32_paired_scales(uint header, uint linear_count) {
 
 #ifdef DORY2_G32_DIRECT
 kernel void dory2_g32_direct_up(
+#elif defined(DORY2_G32_STREAM)
+kernel void dory2_g32_stream_up(
 #elif defined(DORY2_G32_WIDE)
 kernel void dory2_g32_wide_up(
 #else

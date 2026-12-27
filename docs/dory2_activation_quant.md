@@ -2215,6 +2215,102 @@ scripts/run_safe.sh build/g32_compare 540 19600 --direct 64 build/g32 \
 scripts/run_safe.sh build/g32_generate 180 9300 build/g32 direct newcode.ids 161
 ```
 
+## Six-wave G32 decoding on Metal
+
+The opt-in `stream` trial uses the same Split packing as `wide` and the
+same 21 selected FFN up matrices. The two Dory passes visit them 30
+times per token. All counts now take six waves of 16 physical groups.
+The previous specialized path handled rows with 80–95 linear groups.
+Other mixed rows could issue seven waves, with duplicate reads to fill
+both partial waves.
+
+For `n` linear groups, the [Metal kernel](../scripts/dory2_reference/g32_five.metal)
+consumes the largest multiple of 16 first. At 96 it returns immediately.
+Otherwise the boundary wave reads each physical group once and moves
+Gaussian contributions back by `r = n % 16` slots. For each subsequent
+wave, slot `s` reads physical slot `(s + r) % 16`. This preserves the
+two halves of every group and the order of FP32 additions. A lane
+missing the last Gaussian contribution gets the original zero add.
+The 1,872-byte row, paired FP32 centroid table, linear U16 decoder,
+half-scale fallback, squared ReLU, graph dispatch count and fit stay
+unchanged. `stream_all` also covers the two matrices outside the selection.
+
+Across 368,640 rows per token, 16,530 previously needed a seventh
+wave. Stream reduces the source-level wave count from 2,228,370 to
+2,211,840 (−0.742%). The 264,480 redundant group slots include
+218,490 Gaussian and 45,990 linear slots. These are counts from the
+selected row histograms. Actual DRAM traffic depends on caching and
+code generation.
+
+### Accuracy and timing on M2 Max
+
+The [Metal spec](../scripts/dory2_reference/g32_split_metal_spec.cr)
+checks the pre-reduction partials for all 97 counts against the general
+decoder and other layouts. It also checks guarded activated outputs.
+A one-bit change to the first low Gaussian centroid altered 12,028 of
+2,359,296 lane partials on the fitted layer-3 fixture. The all-linear
+fixture remained exact.
+
+At 512 teacher-forced positions on eight prompts, Stream and Wide matched
+all top choices and FP32 row digests (67,108,864 logits). Both retained
+464 BF16 top choices with mean KL 0.0372950814. Native Q4_K_M retained
+461 with mean KL 0.0388488612. The aggregate difference is small and
+prompt dependent. Native retained more top choices on test4, test3
+and story.
+
+Two greedy continuations reproduced all 322 archived Wide predictions.
+Replaying them one step at a time matched every FP32 logit. The
+all-matrix smoke test matched all 32 prose predictions. Injecting
+the same error into both Stream lane results at count 95 and lane 17
+failed the cross-layout test as intended. On eight large fixtures
+including shuffled count boundaries, each of the 2,359,296 lane
+partials per fixture matched Paired. The maximum relative L2 error
+against FP64 products after activation was below 2.56e-7.
+
+The projection benchmark rotates six copies of layer 3 and six
+inputs, with 120 dispatches per command buffer. After warmup, report the
+lowest eligible GPU time per dispatch from three attempts per case.
+Eligibility requires at least 1370 active MHz, 70% clock coverage
+and 70% GPU busy. Each attempt follows three fresh device utilization
+samples of at most 10%.
+
+| Wide control fixture | GPU time | Active MHz | GPU busy |
+| --- | ---: | ---: | ---: |
+| All linear | 89.547 µs | 1387.70 | 97.8% |
+| Fitted mixture | 87.960 µs | 1383.30 | 97.7% |
+| All Gaussian | 131.843 µs | 1388.96 | 92.8% |
+
+Seven of nine control windows qualified. The fixtures use different
+weights. The all-Gaussian stress case also takes a different control
+path. Its cost cannot be extrapolated linearly to the fitted mixture.
+
+The probes covered paired linear and Gaussian lookup banks, signed
+centroids distributed by SIMD shuffle, early mixed-tail loads, linear
+nibble transposition and several six-wave schedules. All passed the
+large fixture checks. The first two screens had no eligible windows
+out of 21 and 18 attempts. The exported Paired, Wide and Stream
+series also had no qualifying windows out of nine. These data establish
+correctness and a smaller decode count. They do not establish lower
+latency.
+
+The 56-step no-draft crossover reproduced the same 57 predictions
+with native Q4_K_M, Wide and Stream. Seven measured windows finished
+before the 390-second wall limit while waiting for idle GPU samples.
+All seven were below 1370 MHz. There is no qualifying generation
+result for Stream. Keep it opt-in and native Q4_K_M as the default.
+
+Rebuild both diagnostic programs against the same Metal bridge and
+reuse the fitted directory, BF16 teacher and Q4_K_M model. Recheck
+equivalence after any changes to packing, selection or Metal arithmetic.
+
+```sh
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 180 8500 spec \
+  scripts/dory2_reference/g32_split_metal_spec.cr --link-flags "$LINK"
+scripts/run_safe.sh build/g32_compare 540 19600 --stream 64 build/g32 \
+  test{4,5,6,3}.ids math.ids newcode.ids story.ids prose.ids
+scripts/run_safe.sh build/g32_generate 180 9300 build/g32 stream newcode.ids 161
+```
+
 ## Checks
 
 ```sh
