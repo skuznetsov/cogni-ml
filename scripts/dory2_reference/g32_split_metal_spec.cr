@@ -350,6 +350,7 @@ require "../../src/ml/metal/process_lease"
           {"shift", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::SHIFT},
           {"mantissa", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::MANTISSA},
           {"stripe", Dory2Reference::G32::Stripe::ROW_BYTES, G32Sources::STRIPE},
+          {"six", Dory2Reference::G32::Stripe::ROW_BYTES, G32Sources::SIX},
           {"dense", Dory2Reference::G32::Dense::ROW_BYTES, G32Sources::DENSE},
           {"fold", Dory2Reference::G32::Dense::ROW_BYTES, G32Sources::FOLD},
           {"prime", Dory2Reference::G32::Dense::ROW_BYTES, G32Sources::PRIME},
@@ -363,7 +364,7 @@ require "../../src/ml/metal/process_lease"
           packed = Bytes.new(weights.contents.as(UInt8*), size)
           if layout == "direct"
             Dory2Reference::G32::Direct.pack!(raw, packed)
-          elsif layout == "stripe"
+          elsif layout.in?("stripe", "six")
             Dory2Reference::G32::Stripe.pack!(raw, packed)
           elsif layout == "prime"
             Dory2Reference::G32::Prime.pack!(raw, packed)
@@ -479,6 +480,7 @@ require "../../src/ml/metal/process_lease"
           {"mantissa", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::MANTISSA},
           {"palette", Dory2Reference::G32::Palette::ROW_BYTES, G32Sources::PALETTE},
           {"stripe", Dory2Reference::G32::Stripe::ROW_BYTES, G32Sources::STRIPE},
+          {"six", Dory2Reference::G32::Stripe::ROW_BYTES, G32Sources::SIX},
           {"dense", Dory2Reference::G32::Dense::ROW_BYTES, G32Sources::DENSE},
           {"fold", Dory2Reference::G32::Dense::ROW_BYTES, G32Sources::FOLD},
           {"prime", Dory2Reference::G32::Dense::ROW_BYTES, G32Sources::PRIME},
@@ -495,7 +497,7 @@ require "../../src/ml/metal/process_lease"
             Dory2Reference::G32::Direct.pack!(raw, view)
           elsif layout == "palette"
             Dory2Reference::G32::Palette.pack?(raw, view).should be_true
-          elsif layout == "stripe"
+          elsif layout.in?("stripe", "six")
             Dory2Reference::G32::Stripe.pack!(raw, view)
           elsif layout == "prime"
             Dory2Reference::G32::Prime.pack!(raw, view)

@@ -22,7 +22,7 @@ module Dory2Reference::G32
   STRIPE_BYTES  = 12288 * Stripe::ROW_BYTES
   PALETTE_BYTES = Palette::TABLE_BYTES + 12288 * Palette::ROW_BYTES
   PRIME_BYTES   = 12288 * Prime::STORAGE_PER_ROW
-  TRIAL_MODES   = %w(linear mixed split compact five table u16 paired wide direct stream shift mantissa dense routes fold prime stripe palette linear_all mixed_all split_all compact_all five_all table_all u16_all paired_all wide_all direct_all stream_all shift_all mantissa_all dense_all routes_all fold_all prime_all stripe_all palette_all)
+  TRIAL_MODES   = %w(linear mixed split compact five table u16 paired wide direct stream shift mantissa dense routes fold prime stripe six palette linear_all mixed_all split_all compact_all five_all table_all u16_all paired_all wide_all direct_all stream_all shift_all mantissa_all dense_all routes_all fold_all prime_all stripe_all six_all palette_all)
 
   # Diagnostic sessions append one quantized prompt with the default
   # chunk size, then issue single-row steps. Session#append can skip an
@@ -130,6 +130,7 @@ module ML::Dory2::Metal
     getter? g32_fold = false
     getter? g32_prime = false
     getter? g32_stripe = false
+    getter? g32_six = false
     getter? g32_palette = false
 
     def install_trial(dir : String, mode : String) : Nil
@@ -157,7 +158,8 @@ module ML::Dory2::Metal
       routes = mode.starts_with?("routes")
       fold = mode.starts_with?("fold")
       prime = mode.starts_with?("prime")
-      stripe = mode.starts_with?("stripe")
+      six = mode.starts_with?("six")
+      stripe = six || mode.starts_with?("stripe")
       palette = mode.starts_with?("palette")
       dense = routes || fold || mode.starts_with?("dense")
       direct = mode.starts_with?("direct")
@@ -292,6 +294,7 @@ module ML::Dory2::Metal
       @g32_fold = fold
       @g32_prime = prime
       @g32_stripe = stripe
+      @g32_six = six
       @g32_palette = palette
       @g32_direct = direct
       @g32_installed = true
@@ -353,7 +356,11 @@ module ML::Dory2::Metal
         set_simd_pipeline("dory2_g32_palette_up", G32Sources::PALETTE, 64)
       when Dory2Reference::G32::STRIPE_BYTES
         raise "Misaligned G32 stripe input" unless input.storage.offset % 16 == 0
-        set_simd_pipeline("dory2_g32_stripe_up", G32Sources::STRIPE, 64)
+        if @weights.g32_six?
+          set_simd_pipeline("dory2_g32_six_up", G32Sources::SIX, 64)
+        else
+          set_simd_pipeline("dory2_g32_stripe_up", G32Sources::STRIPE, 64)
+        end
       when Dory2Reference::G32::MATRIX_BYTES
         # Dense and native have the same byte length but incompatible rows.
         if @weights.g32_dense?

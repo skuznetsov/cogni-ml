@@ -3729,6 +3729,156 @@ for mode in base stripe palette; do
 done
 ```
 
+## Six linear waves on Stripe weights
+
+The diagnostic modes `six` and `six_all` keep Stripe's 1,840-byte row,
+validated packing, group order, two lanes per group and FP32 arithmetic.
+They use a separate pipeline for the six possible waves of 16 groups.
+Each whole linear wave runs under a SIMD-uniform condition. The low four
+bits of the slot make its bound explicit to the compiler. A constant
+wave number then determines the descriptor word and both shifts for
+the group ID. The mixed and Gaussian waves still use the Stripe tail.
+All 96 groups must be consumed exactly once. The control paths and
+native GGUF default are unchanged.
+
+### What the compiler can eliminate
+
+The Metal frontend retained the unroll hint. On the M2 Max toolchain
+(metalfe-32023.922.4), applying the same explicit AIR passes to both
+shaders exposed six specialized bodies. Each still has five loads, two
+scalar shuffles and eight float4 dot products. Two variable right shifts
+and two integer selects per lane in a full wave became zero. This is an
+IR experiment. The installed disassembler could not decode g14s, so we
+have no measured AGX instruction count. The offline kernel text grew
+from 4,312 to 8,364 bytes.
+
+The table counts visited AIR instructions per lane from the merge of
+the scale pair through the all-linear exit check. It includes PHIs,
+loop setup, skipped-wave guards and branches. It excludes the common
+prologue and the mixed and Gaussian tail. Each row is counted once
+per visit over 30 real FFN up inputs.
+
+| Full linear waves | Visited rows | Stripe | Six |
+| ---: | ---: | ---: | ---: |
+| 0 | 0 | 10 | 36 |
+| 1 | 0 | 130 | 130 |
+| 2 | 2 | 239 | 225 |
+| 3 | 59 | 348 | 320 |
+| 4 | 16,491 | 457 | 415 |
+| 5 | 351,968 | 566 | 510 |
+| 6 | 120 | 675 | 605 |
+
+The weighted mean for this region fell from 561.12 to 505.75
+instructions per lane (9.87%). A different mix, especially rows with
+fewer than 16 linear groups, can change that result. The measured
+capture contains no such rows. The Metal tests cover counts 0 through
+96 and compare lane sums before reduction as well as activated outputs.
+
+~~~sh
+"$TOOLBIN/metal" -std=metal3.1 -fmetal-math-mode=safe -O3 -S -emit-llvm \
+  "$SHADER" -o "$IR"
+"$TOOLBIN/air-opt" -S \
+  -passes='function(loop-unroll,instcombine,simplifycfg,early-cse)' \
+  "$IR" -o "$CLEAN_IR"
+~~~
+
+The 30 captured projections contained 29,227,280 groups of 32 weights in
+complete linear waves. Summing the modeled operations across 32 lanes
+and dividing by that group count gives 226.48 for Stripe and 204.13 for
+Six. This normalization includes the guards and counts vector operations
+as single AIR instructions. It does not describe the cost of a Gaussian
+group.
+
+### M2 Max results
+
+Each process ran one variant with a warmup and three repeats. Before
+launch and each timed repeat the GPU had to report at most 10% busy
+three times in a row. Rank only windows with at least 70% clock coverage,
+70% GPU busy time and 1370 MHz active frequency before rounding.
+The tests used no CPU load gate. Two exploratory repacking processes
+were excluded because the sampler delivered multiple records together
+near a measurement.
+
+For each isolated repeat, 12,000 FFN up calls cycled through the 30
+visits. The probe checked 368,640 FP32 outputs against frozen Stripe
+results after warmup and each repeat. Corrupting the decoder failed
+the warmup. The best Stripe GPU time was 87.670 µs at 1387.41 MHz.
+The final Six source took 83.648 µs at 1389.78 MHz, a 4.59% reduction.
+An earlier unroll probe took 83.149 µs at 1386.12 MHz. Its offline
+compute section matched Six byte for byte. The explicitly expanded
+inline variant took 88.668 µs at 1384.31 MHz. The byte-lane decoder took
+96.395 µs at 1392.54 MHz despite its smaller full-wave AIR body.
+
+The two-pass graph ran 160 greedy decode steps after a 50-token code
+prompt. The timer excludes prefill and includes command completion.
+There was no drafting. The table gives the best wall throughput in each
+qualifying series without per-dispatch timestamps. The last column
+counts all attempts. All listed winners had 100% GPU busy time.
+
+| Mode | First series, tokens/s (MHz) | Second series, tokens/s (MHz) | Eligible repeats |
+| --- | ---: | ---: | ---: |
+| Q4_K_M | 85.925 (1398.00) | 85.950 (1398.00) | 6/6 |
+| Stripe | 80.718 (1398.00) | 80.903 (1398.00) | 6/6 |
+| Six | 80.771 (1398.00) | 80.553 (1384.91) | 5/9 |
+
+A separate Six process between the two listed series had no qualifying
+repeat. All three frequencies were below 1370 MHz. The replacement
+used 7.5-second pauses instead of 6.75 seconds.
+
+Six did not win the full graph. Comparing the fastest qualifying
+calls, Six spent 5.19 ms less in GPU commands over 160 steps but waited
+8.30 ms longer before the first command began. All 159 successors in
+each call were committed in advance. The wall difference was 3.22 ms
+over the entire run. This is too small to infer a stable regression
+or a throughput gain. Even removing the time outside Six's commands
+leaves 12.2645 ms per step, 1.1534 ms over the 90 tokens/s budget.
+
+Separate per-dispatch profiles selected Stripe at 1388.28 MHz and Six
+at 1398.00 MHz. The first 78 steps each used 587 dispatches. From
+position 128, nine split/merge attention pairs replaced nine short
+kernels, giving 596 dispatches per step. The validator checked all
+selected and unselected FFN routes and rejected swapped decoders.
+The 30 selected calls averaged 92.165 µs per visit for Stripe and
+89.358 µs for Six, a difference of 0.0842 ms per step. The three
+untouched calls averaged 66.460 and 66.207 µs. Counter overhead and
+the clock difference limit attribution. These profiles are excluded
+from throughput rankings.
+
+Six preserved all 21 resident buffers and matched Stripe on all
+42,205,184 FP32 logits from 322 greedy predictions on code and story.
+The all-layer variant matched 32 prose IDs. In a fresh comparison on
+[the twelve BF16 teacher prompts](#payload-and-numerical-checks),
+all 768 Stripe and Six prediction IDs and logit digests agreed.
+Both matched 702/768 teacher choices versus 697/768 for Q4_K_M.
+Mean KL was 0.03373013 versus 0.03460762, 2.54% lower overall but
+1.82% higher on the four extra prompts. This supports an aggregate
+advantage on this sample. Six stays opt-in.
+
+Rebuild the diagnostic executables for any source change and repeat
+parity and timing after changes to the device, compiler, selection,
+weights or prompts. Use the [GPU and clock checks](#repeating-the-command-trace)
+around each process. These commands alone emit unqualified timings.
+
+~~~sh
+scripts/run_safe.sh "$(command -v crystal)" 175 7900 spec \
+  scripts/dory2_reference/g32_{stripe,split,compact,prime,header,visits,command_capture,command_spans,stage_clock,stage_labels}_spec.cr \
+  --link-flags "$LINK"
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 180 8500 spec \
+  scripts/dory2_reference/g32_split_metal_spec.cr --link-flags "$LINK"
+scripts/run_safe.sh build/g32_compare 540 19600 --six 64 build/g32 \
+  test{4,5,6,3}.ids math.ids newcode.ids story.ids prose.ids \
+  gaps.ids pendulum.ids ferry.ids postcard.ids
+scripts/run_safe.sh build/g32_generate 180 9300 build/g32 six_all prose.ids 32
+for mode in base stripe six; do
+  scripts/run_safe.sh build/profile_g32_commands 590 16384 \
+    build/g32 newcode.ids 160 3 6750 "$mode" forward
+done
+for mode in stripe six; do
+  scripts/run_safe.sh build/profile_g32_stages 590 16384 \
+    build/g32 newcode.ids 160 3 6750 "$mode" fine
+done
+~~~
+
 ## Checks
 
 ```sh

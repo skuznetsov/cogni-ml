@@ -11,7 +11,7 @@ dir, path, step_arg, rep_arg, rest_arg, arms, order = ARGV
 steps, reps, rest = step_arg.to_i, rep_arg.to_i, rest_arg.to_i
 prompt = File.read(path).strip.split(/[\s,]+/).map(&.to_i)
 modes = arms.split(',')
-abort "Invalid modes or order" unless modes.uniq == modes && modes.all?(&.in?("stripe", "palette", "dense", "mantissa", "base", "plain")) &&
+abort "Invalid modes or order" unless modes.uniq == modes && modes.all?(&.in?("stripe", "six", "palette", "dense", "mantissa", "base", "plain")) &&
                                       order.in?("forward", "reverse")
 abort "Invalid decode inputs" unless steps.in?(1..511) && reps > 0 && rest >= 0 &&
                                      !prompt.empty? && prompt.size + steps <= 512 && prompt.all?(&.in?(0...131072))

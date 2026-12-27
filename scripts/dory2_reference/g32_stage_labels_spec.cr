@@ -87,6 +87,20 @@ describe Labels do
     expect_raises(ArgumentError) { Labels.validate!(out_of_order, layout, false) }
   end
 
+  it "requires the requested G32 decoder on selected physical layers only" do
+    layout = stage_label_layout
+    passes = stage_label_passes
+    selected = Set{2}
+    expect_raises(ArgumentError) { Labels.validate!(passes, layout, false, selected, six: true) }
+    passes[8] = passes[8].merge(pipeline: "dory2_g32_stripe_up")
+    Labels.validate!(passes, layout, false, selected)
+    expect_raises(ArgumentError) { Labels.validate!(passes, layout, false, selected, six: true) }
+    passes[8] = passes[8].merge(pipeline: "dory2_g32_six_up")
+    Labels.validate!(passes, layout, false, selected, six: true)
+    expect_raises(ArgumentError) { Labels.validate!(passes, layout, false, selected) }
+    expect_raises(ArgumentError) { Labels.validate!(passes, layout, false, Set{1}, six: true) }
+  end
+
   it "rejects mislabeled, zero-time, wrong-layout and merged fine samples" do
     layout = stage_label_layout
     passes = stage_label_passes

@@ -20,14 +20,14 @@ private def anchor
   StageClock::Anchor.new(cpu, gpu, before, Timing.clock_ns(LibC::CLOCK_UPTIME_RAW))
 end
 
-private def stage_report(rows, commands, layout, grouped, manifest, left, right)
+private def stage_report(rows, commands, layout, grouped, selected, six, left, right)
   scale = StageClock.ns_per_tick(left, right)
   raise "Stage/command count mismatch" unless rows.size == commands.size
   plans = [] of Array(Tuple(String, Int32, String, Int32))
   totals = Hash(String, UInt64).new(0_u64)
   calls = Hash(String, Int64).new(0_i64)
   samples = rows.map_with_index do |passes, i|
-    G32::StageLabels.validate!(passes, layout, grouped, manifest)
+    G32::StageLabels.validate!(passes, layout, grouped, selected, six: six)
     t = commands[i]
     if i > 0 && t.host_after_commit_s > commands[i - 1].host_before_wait_s
       raise "Lost queued decode lookahead"
@@ -53,19 +53,19 @@ private def stage_report(rows, commands, layout, grouped, manifest, left, right)
    ns_per_tick: scale, stage_ticks: totals, summary: summary, plans: plans, samples: samples}
 end
 
-abort "Usage: profile_g32_stages TRIAL_DIR PROMPT.ids STEPS REPS REST_MS base|stripe grouped|fine" unless ARGV.size == 7
+abort "Usage: profile_g32_stages TRIAL_DIR PROMPT.ids STEPS REPS REST_MS base|stripe|six grouped|fine" unless ARGV.size == 7
 dir, path, step_arg, rep_arg, rest_arg, mode, granularity = ARGV
 steps, reps, rest = step_arg.to_i, rep_arg.to_i, rest_arg.to_i
 prompt = File.read(path).strip.split(/[\s,]+/).map(&.to_i)
-abort "Invalid profile variant" unless mode.in?("base", "stripe") && granularity.in?("grouped", "fine")
+abort "Invalid profile variant" unless mode.in?("base", "stripe", "six") && granularity.in?("grouped", "fine")
 abort "Invalid decode inputs" unless steps.in?(1..511) && reps > 0 && rest >= 0 &&
                                      !prompt.empty? && prompt.size + steps <= 512 && prompt.all?(&.in?(0...131072))
 grouped = granularity == "grouped"
-manifest = G32::Manifest.new(dir) if mode == "stripe"
+selected = G32::Manifest.new(dir).selected unless mode == "base"
 lease = ML::Metal::ProcessLease.acquire
 begin
   owner = DoryMetal::Weights.new(ENV["DORY2_Q4_GGUF"])
-  owner.install_trial(dir, mode) if manifest
+  owner.install_trial(dir, mode) if selected
   session = DoryMetal::QueuedSession.new(owner, 2, 512)
   reference = nil
   (0..reps).each do |rep|
@@ -109,7 +109,7 @@ begin
       end
       if capture
         profile = Timing.report(commands.timelines, host_start, host_end, steps, gpu)
-        stages = stage_report(capture.resolve, commands.timelines, session.layout, grouped, manifest, left.not_nil!, right.not_nil!)
+        stages = stage_report(capture.resolve, commands.timelines, session.layout, grouped, selected, mode == "six", left.not_nil!, right.not_nil!)
       end
       puts({rep: rep, arm: mode, granularity: granularity, steps: steps, start_ns: start, end_ns: stop,
             uptime_start_ns: host_start, uptime_end_ns: host_end, gpu_seconds: gpu, ids: ids,

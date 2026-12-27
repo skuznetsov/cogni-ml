@@ -61,6 +61,19 @@ static inline float dory2_g32_five_lane(
 
     const uint slot = lane / 2u, part = lane & 1u;
     float sum = 0.f;
+#ifdef DORY2_G32_SIX
+    // One Stripe record covers six waves. Keep the trip count fixed so
+    // the backend can use constant word offsets and ID shifts. The guard
+    // is uniform across the SIMD group. Make the 16-slot bound explicit
+    // so even AIR passes without a known SIMD width can fold the wave.
+    const uint stripe_slot = slot & 15u;
+    #pragma clang loop unroll(full)
+    for (uint wave = 0u; wave < 6u; ++wave) {
+        if (full >= (wave + 1u) * 16u) {
+            sum += dory2_g32_compact_linear(row, x, ids, wave * 16u + stripe_slot, part, scales);
+        }
+    }
+#else
     #pragma clang loop unroll(disable)
     for (uint base = 0u; base < full; base += 16u) {
 #ifdef DORY2_G32_DIRECT
@@ -73,6 +86,7 @@ static inline float dory2_g32_five_lane(
         sum += dory2_g32_compact_linear(row, x, ids, base + slot, part, scales);
 #endif
     }
+#endif
 
     // Decode in physical stream order. Move only the completed Gaussian
     // result so that the original lanes still add both terms in order.
@@ -142,6 +156,8 @@ kernel void dory2_g32_prime_up(
 kernel void dory2_g32_dense_up(
 #elif defined(DORY2_G32_PALETTE)
 kernel void dory2_g32_palette_up(
+#elif defined(DORY2_G32_SIX)
+kernel void dory2_g32_six_up(
 #elif defined(DORY2_G32_STRIPE)
 kernel void dory2_g32_stripe_up(
 #elif defined(DORY2_G32_MANTISSA)

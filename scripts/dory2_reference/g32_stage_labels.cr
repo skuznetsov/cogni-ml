@@ -32,7 +32,7 @@ module Dory2Reference::G32::StageLabels
 
   # Validate one queued greedy command's complete logical-layer visit sequence.
   def self.validate!(passes : Array(Pass), layout : ML::Dory2::Layout, grouped : Bool,
-                     manifest : Manifest? = nil) : Nil
+                     selected : Set(Int32)? = nil, *, six : Bool = false) : Nil
     raise ArgumentError.new("Empty Dory2 stage capture") if passes.empty?
     layers = layout.layers
     logical = -1
@@ -70,16 +70,19 @@ module Dory2Reference::G32::StageLabels
       route = routes[layer.logical]
       valid = case layer.kind
               in .attention? then route.empty?
-              in .mlp?       then ffn_route?(route, layer, manifest)
+              in .mlp?       then ffn_route?(route, layer, selected, six)
               in .gdp?       then gdp_route?(route)
               end
       raise ArgumentError.new("Incorrect stage sequence at layer #{layer.logical}: #{route}") unless valid
     end
   end
 
-  private def self.ffn_route?(route, layer, manifest) : Bool
-    selected = manifest.try(&.selected.includes?(layer.physical))
-    up = selected ? "dory2_g32_stripe_up" : "dory2_mv_q4_k_relu2"
+  private def self.ffn_route?(route, layer, selected, six) : Bool
+    up = if selected.try(&.includes?(layer.physical))
+           six ? "dory2_g32_six_up" : "dory2_g32_stripe_up"
+         else
+           "dory2_mv_q4_k_relu2"
+         end
     return false unless route.first? == {"ffn_up", up}
     down = route[1..]
     return false unless down.all? { |stage, _| stage == "ffn_down" }
