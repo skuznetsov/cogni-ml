@@ -1,6 +1,12 @@
-// Linked only by the Dory2 graph profiler. Each pair brackets one serial
-// compute pass. The report uses ratios of GPU ticks, independent of units.
+// Linked only by the standalone Dory2 profilers. Each sample pair
+// brackets one serial compute pass.
 #import <Metal/Metal.h>
+
+// Paired clock anchors for converting elapsed GPU ticks to CPU nanoseconds.
+extern "C" void dory_profile_clock(void *device, uint64_t *cpu, uint64_t *gpu) {
+    id<MTLDevice> metal = (__bridge id<MTLDevice>)device;
+    [metal sampleTimestamps:cpu gpuTimestamp:gpu];
+}
 
 extern "C" void *dory_profile_create(void *device, uint32_t capacity) {
     @autoreleasepool {

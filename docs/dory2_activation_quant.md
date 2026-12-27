@@ -3358,6 +3358,138 @@ scripts/run_safe.sh build/profile_g32_commands 590 16384 \
 Repeat the controls when the hardware, graph, prompt, layout selection,
 compiler, Metal driver or set of simultaneously loaded sessions changes.
 
+## FFN and GDP inside queued Metal commands
+
+[profile_g32_stages.cr](../scripts/dory2_reference/profile_g32_stages.cr)
+measures full L=2 greedy decode with one resident model per process. The
+[labels](../scripts/dory2_reference/g32_stage_labels.cr) follow logical
+layers and operations, since the same Q4 projection kernel also runs
+outside GDP. Each measured step retains its normal command buffer,
+GPU argmax and one-successor queue. Only the diagnostic build splits the
+encoder. It records both the pass counters and the parent command timeline.
+
+Allocating a Metal counter buffer for every step failed at 56 steps.
+The [capture](../scripts/dory2_reference/g32_stage_capture.cr) uses two
+slots. Before recycling a slot it checks that the old command's existing
+wait succeeded and resolves its samples into step-specific CPU storage.
+The last slots are read after generation. This adds no command waits.
+The clock scale comes from two [paired Metal timestamps](https://developer.apple.com/documentation/metal/converting-gpu-timestamps-into-cpu-time)
+outside the measured interval. Reject missing samples, invalid layer
+sequences, CPU clock disagreement and serial pass totals that exceed
+their own GPU command duration beyond rounding tolerance.
+
+### Matched stage timings on M2 Max
+
+Each process ran one uninstrumented warmup and three repetitions after
+a 10.8 s rest apiece. The idle guard required three fresh GPU utilization
+samples at or below 10% before launch and each repetition. No CPU gate.
+Rank the fastest complete greedy call with unrounded active GPU frequency
+at least 1370 MHz, clock coverage at least 70% and GPU busy time at least
+70%. Use that one window for every stage. The second series reversed all
+six launches and repeated the routing checks with the final driver.
+
+The machine reported 0–1% GPU load at the idle checks. Of 36 measured
+calls across 12 separate processes, 34 passed the timing gates. The other
+two had insufficient clock data. The 50-token code prompt and 56 timed
+steps were identical in every call. Only the unsplit command traces below
+measure throughput. Neither model used drafting.
+
+| Series | Owner | Tokens/s | Active MHz | Wall ms/step | GPU ms/step |
+| --- | --- | ---: | ---: | ---: | ---: |
+| First | Q4_K_M | 84.668 | 1398 | 11.8108 | 11.5213 |
+| First | Stripe | 79.787 | 1398 | 12.5334 | 12.2194 |
+| Reverse | Q4_K_M | 82.562 | 1398 | 12.1121 | 11.7814 |
+| Reverse | Stripe | 77.791 | 1398 | 12.8549 | 12.3988 |
+
+In the fastest Stripe run, all 55 successors were committed before the
+previous GPU command finished. Reaching 90 tokens/s requires saving
+1.4223 ms per token on the wall clock. Even eliminating all time outside
+the GPU commands leaves 1.1083 ms to save. Matching the native FFN up
+cost alone would still leave work on the common path, particularly the
+34 grouped GDP input projections.
+
+The table gives **sampled milliseconds per generated token**. Grouped
+mode merges contiguous dispatches for the same logical layer and stage
+(291 passes). Fine mode samples each of 587 dispatches separately.
+The last column includes embeddings, the head, attention, adapters,
+normalization, loop transitions and standalone residual updates.
+
+| Series | Sampling | Owner | FFN up | FFN down | GDP inputs | GDP core | GDP output | Other |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| First | Grouped | Q4_K_M | 2.2261 | 2.5912 | 3.0246 | 0.5823 | 0.7816 | 3.0494 |
+| First | Grouped | Stripe | 2.9479 | 2.5954 | 3.0236 | 0.5845 | 0.7802 | 3.0565 |
+| First | Fine | Q4_K_M | 2.2192 | 2.6353 | 3.0163 | 0.6700 | 0.7782 | 3.3176 |
+| First | Fine | Stripe | 2.9514 | 2.6364 | 3.0209 | 0.6744 | 0.7857 | 3.3472 |
+| Reverse | Grouped | Q4_K_M | 2.2054 | 2.5854 | 2.9986 | 0.5797 | 0.7796 | 3.0453 |
+| Reverse | Grouped | Stripe | 2.9418 | 2.5838 | 2.9872 | 0.5788 | 0.7753 | 3.0543 |
+| Reverse | Fine | Q4_K_M | 2.2297 | 2.6354 | 3.0188 | 0.6746 | 0.7818 | 3.3251 |
+| Reverse | Fine | Stripe | 2.9499 | 2.6342 | 3.0130 | 0.6749 | 0.7801 | 3.3358 |
+
+All eight sampled winners ran at 1398 MHz. On the 30 FFN-up visits to
+the 21 converted matrices, Stripe took **23.99–24.53 µs more per visit**
+than Q4_K_M. The three visits to unchanged matrices differed by at most
+0.51 µs per visit. In the reverse grouped run, the two recurrent passes
+contributed 0.2210 and 0.2202 ms to the difference. Across both orders
+and both granularities, FFN up cost an extra 0.720–0.737 ms per step.
+FFN down differed by at most 0.005 ms and total GDP by at most 0.017 ms.
+
+The first fine Stripe window spent 1.697 ms on 17 grouped GDP input
+projections with a Q6_K V and 1.324 ms on the other 17. Each GDP core
+ran convolution with fused Q/K normalization, the previous-bank delta
+kernel and a parallel post step. Of 33 FFN-down visits, all 26 Q6_K
+and five Q4_K visits used a mask then sparse compute. Twenty Q6_K
+visits fused the residual and cost 1.7685 ms in the compute kernel alone.
+Only two Q4_K visits used dense down. Check the actual plan again if
+memory pressure changes the optional sparse cache.
+
+Splitting the encoder increased GPU command time by 13.54–16.46% in
+grouped mode and 33.35–40.03% in fine mode relative to the corresponding
+unsplit winners. In the reverse fine run the sampled Stripe excess was
+0.7226 ms per token, while the GPU command difference was just 0.0371 ms.
+Pass totals omit boundary work and gaps. They locate the extra work in
+the sampled decoder but cannot predict an exact unsplit speedup. Keep
+the raw times and compare future optimizations in unsplit controls.
+
+Each trajectory matched the 57 archived predictions (including the
+prediction from prefill), with identical IDs across owners on this prompt.
+Every variant retained its own warmup's final 131072 FP32 logits byte
+for byte. This is a profiler parity check on one trajectory. The earlier
+[Stripe teacher comparison](#payload-and-numerical-checks) still gives
+702/768 versus 697/768 BF16 top choices, with 1.82% higher mean KL on
+the four additional prompts. No model default changes.
+
+### Repeating the stage profile
+
+Use the same link flags, model, frozen selection, prompt and timing guard
+as the [command trace](#repeating-the-command-trace). Run each invocation
+separately under the GPU monitor. The driver alone has no frequency gate.
+
+```sh
+xcrun clang++ -std=c++17 -fobjc-arc -O2 -Wall -Wextra -c \
+  scripts/dory2_reference/profile_graph.mm -o build/dory2_counters.o
+scripts/run_safe.sh "$(command -v crystal)" 240 9000 build --release \
+  scripts/dory2_reference/profile_g32_stages.cr \
+  --link-flags "$LINK $PWD/build/dory2_counters.o" -o build/profile_g32_stages
+scripts/run_safe.sh "$(command -v crystal)" 170 7800 spec \
+  scripts/dory2_reference/{g32_command_capture,g32_command_spans,g32_stage_clock,g32_stage_labels,g32_visits,g32_stripe}_spec.cr \
+  --link-flags "$LINK"
+for arm in base stripe; do
+  scripts/run_safe.sh build/profile_g32_commands 590 16384 \
+    build/g32 newcode.ids 56 3 10800 "$arm" forward
+  for scope in grouped fine; do
+    scripts/run_safe.sh build/profile_g32_stages 590 16384 \
+      build/g32 newcode.ids 56 3 10800 "$arm" "$scope"
+  done
+done
+```
+
+The JSON report contains raw per-command ticks, plan indices, both clock
+anchors, stage totals, dispatch counts and calibrated milliseconds per
+step. Each plan entry gives stage, logical layer, distinct pipeline names
+in first-use order and dispatch count. Repeat timing and parity after
+changing the prompt, layer selection, loaded owners, sparse cache,
+graph, Metal driver, compiler or hardware.
+
 ## Checks
 
 ```sh

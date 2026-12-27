@@ -1,39 +1,10 @@
 # Standalone two-pass decode profiler. Keep the production queue and waits.
 # "plain" is the same Stripe session with timeline collection disabled.
 require "./g32_trial"
-require "./g32_command_capture"
-require "./g32_command_spans"
+require "./g32_command_report"
 
+private alias Timing = Dory2Reference::G32::CommandReport
 private alias DoryMetal = ML::Dory2::Metal
-
-private def clock_ns(clock : Int32) : Int64
-  raise "Clock unavailable" unless LibC.clock_gettime(clock, out stamp) == 0
-  stamp.tv_sec.to_i64 * 1_000_000_000 + stamp.tv_nsec
-end
-
-private def report(records : Array(ML::Metal::CommandTimeline), start_ns : Int64, stop_ns : Int64,
-                   steps : Int32, gpu_seconds : Float64)
-  spans = records.map do |t|
-    raise "Incomplete command timeline" unless t.completion_status == 0 && t.gpu_timing_valid
-    unless start_ns / 1e9 <= t.host_before_commit_s <= t.host_after_commit_s <= t.host_before_wait_s <= t.host_after_wait_s <= stop_ns / 1e9
-      raise "Invalid command host boundaries"
-    end
-    {start_seconds: t.gpu_start_s, end_seconds: t.gpu_end_s}
-  end
-  stats = G32CommandSpans.summarize(spans, start_ns / 1e9, stop_ns / 1e9, steps)
-  raise "Session GPU counter mismatch" unless (gpu_seconds - stats.sum_seconds).abs < 1e-6
-  # Keep per-command bounds for checking submission lead time offline.
-  commands = records.map do |t|
-    {commit: t.host_before_commit_s, committed: t.host_after_commit_s,
-     start: t.gpu_start_s, end: t.gpu_end_s,
-     wait: t.host_before_wait_s, waited: t.host_after_wait_s,
-     # Driver scheduling has its own bounds. Do not align it to GPU execution.
-     schedule_seconds: t.kernel_timing_valid ? t.kernel_end_s - t.kernel_start_s : nil}
-  end
-  {union: stats.union_seconds, gap: stats.internal_gap_seconds, max_gap: stats.max_gap_seconds,
-   leading: stats.leading_seconds, trailing: stats.trailing_seconds, overlap: stats.overlap_seconds,
-   commands: commands}
-end
 
 abort "Usage: profile_g32_commands TRIAL_DIR PROMPT.ids STEPS REPS REST_MS MODES forward|reverse" unless ARGV.size == 7
 dir, path, step_arg, rep_arg, rest_arg, arms, order = ARGV
@@ -75,11 +46,11 @@ begin
       before = session.gpu_seconds
       # powermetrics uses raw monotonic time. GPU stamps use raw uptime.
       # Bracket greedy in both domains and never subtract their epochs.
-      start = clock_ns(LibC::CLOCK_MONOTONIC_RAW)
-      host_start = clock_ns(LibC::CLOCK_UPTIME_RAW)
+      start = Timing.clock_ns(LibC::CLOCK_MONOTONIC_RAW)
+      host_start = Timing.clock_ns(LibC::CLOCK_UPTIME_RAW)
       ids = capture ? capture.run { session.greedy(steps + 1) } : session.greedy(steps + 1)
-      host_end = clock_ns(LibC::CLOCK_UPTIME_RAW)
-      stop = clock_ns(LibC::CLOCK_MONOTONIC_RAW)
+      host_end = Timing.clock_ns(LibC::CLOCK_UPTIME_RAW)
+      stop = Timing.clock_ns(LibC::CLOCK_MONOTONIC_RAW)
       gpu = session.gpu_seconds - before
       raise "Inconsistent clocks" unless ((stop - start) - (host_end - host_start)).in?(0..100_000)
       raise "Unexpected stop or position" unless ids.size == steps + 1 && ids.first == first &&
@@ -96,7 +67,7 @@ begin
         raise "Missing warmup" unless rep == 0
         references[key] = {ids, bytes.dup}
       end
-      profile = capture.try { |active| report(active.timelines, host_start, host_end, steps, gpu) }
+      profile = capture.try { |active| Timing.report(active.timelines, host_start, host_end, steps, gpu) }
       puts({rep: rep, arm: arm, steps: steps, start_ns: start, end_ns: stop, uptime_start_ns: host_start,
             uptime_end_ns: host_end, gpu_seconds: gpu, ids: ids, logits_sha256: Digest::SHA256.hexdigest(bytes),
             profile: profile}.to_json)

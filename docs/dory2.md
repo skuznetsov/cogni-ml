@@ -2299,7 +2299,7 @@ All logits matched bitwise. The single-token kernels remain unchanged.
 
 The standalone [profiler](../scripts/dory2_reference/profile_graph.cr)
 uses a small [Metal counter bridge](../scripts/dory2_reference/profile_graph.mm)
-linked only into the diagnostic executable. It runs the L=2 session with
+shared by the standalone diagnostics. It runs the L=2 session with
 the [code fixture](#held-out-code-prompt) and forces the first 32 IDs again
 after prefill. It warms up, runs an ordinary control, then repeats the same
 forward pass with [stage timestamps](https://developer.apple.com/documentation/metal/sampling-gpu-data-into-counter-sample-buffers)
@@ -5689,6 +5689,14 @@ Stripe comparison. With only Stripe loaded the best traced run reached
 78.036 tokens/s at 1398 MHz, with 0.028 ms of internal gaps over 56
 steps. GPU execution alone averaged 12.513 ms per step in that run.
 Use the same number of loaded sessions when comparing implementations.
+
+An [in-command profile](dory2_activation_quant.md#ffn-and-gdp-inside-queued-metal-commands)
+found 0.720–0.737 ms of extra FFN up time per token in Stripe across
+two launch orders and two sampling granularities. The difference was
+concentrated in 30 visits to 21 converted matrices. GDP input projections
+took about 3 ms per token on both models. Splitting the encoder perturbs
+GPU time. The fastest unsplit controls reached 79.787 tokens/s for Stripe
+and 84.668 for Q4_K_M, both at 1398 MHz.
 
 ### Testing two more sparse FFN down layers on M2 Max
 
