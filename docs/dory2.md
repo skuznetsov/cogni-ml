@@ -5640,6 +5640,14 @@ at 1381.86 MHz and Shift 77.516 at 1372.09 MHz. With one qualifying
 window each and different clocks, the throughput gain is unresolved.
 Native Q4_K_M remains the default.
 
+[Dense G32 rows](dory2_activation_quant.md#dense-g32-rows-without-stored-group-ids)
+reconstruct group IDs in a SIMD scan. This reduces the packed row from
+1,872 to 1,728 bytes, saving 50.625 MiB of packed data across 30 FFN up
+visits per token. Dense matched Mantissa on every tested FP32 logit row.
+Both retained 464/512 BF16 top choices against 461/512 for native Q4_K_M.
+None of the 36 generation windows qualified at the 1370 MHz threshold
+with valid telemetry. Dense remains opt-in.
+
 ### Testing two more sparse FFN down layers on M2 Max
 
 A separate local candidate enabled the existing sparse Q4_K down path

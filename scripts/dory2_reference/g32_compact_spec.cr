@@ -1,6 +1,7 @@
 require "spec"
 require "./g32_compact"
 require "./g32_direct"
+require "./g32_dense"
 
 # Encode native Q4_K tables directly, with a shuffled Gaussian group set
 # for each requested linear count. Tag only blocks with at least one Gaussian group.
@@ -257,5 +258,101 @@ describe Dory2Reference::G32::Direct do
     expect_raises(ArgumentError) { Dory2Reference::G32::Direct.pack!(backing[0, 1728], backing[1727, 1792]) }
     expect_raises(ArgumentError) { Dory2Reference::G32::Direct.pack!(backing[1791, 1728], backing[0, 1792]) }
     backing.should eq(snapshot)
+  end
+end
+
+# Decode the dense native-order descriptors and recover the complete Split ABI.
+private def expand_dense(bytes : Bytes) : Bytes
+  raise ArgumentError.new("Incomplete dense row") unless bytes.size % 1728 == 0
+  result = Bytes.new(bytes.size // 1728 * 1872)
+  (bytes.size // 1728).times do |row|
+    d = row * 1728
+    s = row * 1872
+    result[s, 48].copy_from(bytes[d, 48])
+    descriptors = StaticArray(Int32, 96).new(0)
+    32.times do |lane|
+      p = d + 48 + 4 * lane
+      b0, b1, b2, b3 = bytes[p].to_i, bytes[p + 1].to_i, bytes[p + 2].to_i, bytes[p + 3].to_i
+      top = (bytes[d + 176 + lane // 2].to_i >> (4 * (lane % 2))) & 15
+      descriptors[lane] = b0 | ((b1 & 15) << 8)
+      descriptors[lane + 32] = (b1 >> 4) | (b2 << 4)
+      descriptors[lane + 64] = b3 | (top << 8)
+    end
+    linear = [] of Int32
+    gaussian = [] of Int32
+    96.times do |id|
+      tagged = (bytes[d + (id // 8) * 4 + 1] & 128) != 0
+      (tagged && (descriptors[id] & 63) < 8 ? gaussian : linear) << id
+    end
+    (linear + gaussian).each_with_index do |id, index|
+      result[s + 48 + index] = id.to_u8
+      descriptor = descriptors[id]
+      descriptor |= (linear.size & 15) << 12 if index == 0
+      descriptor |= (linear.size >> 4) << 12 if index == 1
+      result[s + 144 + 2 * index] = (descriptor & 255).to_u8
+      result[s + 145 + 2 * index] = (descriptor >> 8).to_u8
+    end
+    result[s + 336, 1536].copy_from(bytes[d + 192, 1536])
+  end
+  result
+end
+
+describe Dory2Reference::G32::Dense do
+  it "reconstructs Split for all counts and shuffled native group IDs" do
+    [1_u64, 8902_u64, 77401_u64].each do |seed|
+      source = compact_sources((0..96).to_a, seed)
+      original = source.dup
+      dense = Bytes.new(97 * 1728, 0xa5_u8)
+      split = Bytes.new(97 * 1872)
+      Dory2Reference::G32::Dense.pack!(source, dense)
+      Dory2Reference::G32::Split.pack!(source, split)
+      source.should eq(original)
+      expand_dense(dense).should eq(split)
+    end
+  end
+
+  it "keeps untagged small scale codes linear" do
+    source = Bytes.new(1728)
+    12.times do |block|
+      b = block * 144
+      source[b + 1] = block.even? ? 0x80_u8 : 0_u8
+      source[b + 4, 4].fill(1_u8)
+      source[b + 12, 4].fill(1_u8)
+      128.times { |i| source[b + 16 + i] = ((block * 37 + i * 11) & 255).to_u8 }
+    end
+    dense = Bytes.new(1728)
+    split = Bytes.new(1872)
+    Dory2Reference::G32::Dense.pack!(source, dense)
+    Dory2Reference::G32::Split.pack!(source, split)
+    ((split[145] >> 4) | (split[147] & 0xf0_u8)).should eq(48)
+    expand_dense(dense).should eq(split)
+    expect_raises(ArgumentError) { expand_dense(dense[0, 1727]) }
+  end
+
+  it "rejects malformed and overlapping buffers before writing and accepts unaligned slices" do
+    expect_raises(ArgumentError) { Dory2Reference::G32::Dense.pack!(Bytes.empty, Bytes.empty) }
+    expect_raises(ArgumentError) { Dory2Reference::G32::Dense.pack!(Bytes.new(1727), Bytes.new(1728)) }
+    expect_raises(ArgumentError) { Dory2Reference::G32::Dense.pack!(Bytes.new(1728), Bytes.new(1727)) }
+    expect_raises(ArgumentError) { Dory2Reference::G32::Dense.pack!(Bytes.new(1728), Bytes.new(3456)) }
+    backing = Bytes.new(3461, 0x55_u8)
+    snapshot = backing.dup
+    frozen = Bytes.new(backing.to_unsafe + 1, 1728, read_only: true)
+    expect_raises(ArgumentError) { Dory2Reference::G32::Dense.pack!(Bytes.new(1728), frozen) }
+    expect_raises(ArgumentError) { Dory2Reference::G32::Dense.pack!(backing[1, 1728], backing[1, 1728]) }
+    expect_raises(ArgumentError) { Dory2Reference::G32::Dense.pack!(backing[1, 1728], backing[1728, 1728]) }
+    expect_raises(ArgumentError) { Dory2Reference::G32::Dense.pack!(backing[1728, 1728], backing[1, 1728]) }
+    backing.should eq(snapshot)
+
+    expected = Bytes.new(1872)
+    Dory2Reference::G32::Dense.pack!(backing[1, 1728], backing[1730, 1728])
+    Dory2Reference::G32::Split.pack!(backing[1, 1728], expected)
+    expand_dense(backing[1730, 1728]).should eq(expected)
+    backing[0].should eq(snapshot[0])
+    backing[1729].should eq(snapshot[1729])
+    backing[3458, 3].should eq(snapshot[3458, 3])
+
+    Dory2Reference::G32::Dense.pack!(backing[1730, 1728], backing[1, 1728])
+    Dory2Reference::G32::Split.pack!(backing[1730, 1728], expected)
+    expand_dense(backing[1, 1728]).should eq(expected)
   end
 end

@@ -5,6 +5,7 @@ require "./activation_quant"
 require "./g32_split"
 require "./g32_compact"
 require "./g32_direct"
+require "./g32_dense"
 require "./g32_sources"
 require "digest/sha256"
 require "json"
@@ -15,7 +16,7 @@ module Dory2Reference::G32
   SPLIT_BYTES   = 12288 * Split::ROW_BYTES
   COMPACT_BYTES = 12288 * Compact::ROW_BYTES
   DIRECT_BYTES  = 12288 * Direct::ROW_BYTES
-  TRIAL_MODES   = %w(linear mixed split compact five table u16 paired wide direct stream shift mantissa linear_all mixed_all split_all compact_all five_all table_all u16_all paired_all wide_all direct_all stream_all shift_all mantissa_all)
+  TRIAL_MODES   = %w(linear mixed split compact five table u16 paired wide direct stream shift mantissa dense linear_all mixed_all split_all compact_all five_all table_all u16_all paired_all wide_all direct_all stream_all shift_all mantissa_all dense_all)
 
   # A tagged block carries eight independently indexed groups. Untagged
   # blocks retain the original Q4_K representation.
@@ -106,6 +107,7 @@ module ML::Dory2::Metal
     getter? g32_stream = false
     getter? g32_shift = false
     getter? g32_mantissa = false
+    getter? g32_dense = false
 
     def install_trial(dir : String, mode : String) : Nil
       raise "Invalid G32 mode" unless Dory2Reference::G32::TRIAL_MODES.includes?(mode)
@@ -129,6 +131,7 @@ module ML::Dory2::Metal
       all = mode.ends_with?("_all")
       raise "No selected G32 matrices" unless all || !manifest.selected.empty?
       mixed = mode.starts_with?("mixed")
+      dense = mode.starts_with?("dense")
       direct = mode.starts_with?("direct")
       wide = mode.starts_with?("wide")
       stream = mode.starts_with?("stream")
@@ -195,10 +198,12 @@ module ML::Dory2::Metal
             end
           end
         end
-        if use && (split || compact || direct)
+        if use && (split || compact || direct || dense)
           # Repack only validated bytes. Reuse the input scratch for the next
           # matrix and keep just the repacked view in the Metal weight owner.
-          packed_size = if direct
+          packed_size = if dense
+                          size
+                        elsif direct
                           Dory2Reference::G32::DIRECT_BYTES
                         elsif compact
                           Dory2Reference::G32::COMPACT_BYTES
@@ -208,7 +213,9 @@ module ML::Dory2::Metal
           buffer = ML::MetalBuffer.new(packed_size.to_i64)
           @windows << buffer
           packed = Bytes.new(buffer.contents.as(UInt8*), packed_size)
-          if direct
+          if dense
+            Dory2Reference::G32::Dense.pack!(payload, packed)
+          elsif direct
             Dory2Reference::G32::Direct.pack!(payload, packed)
           elsif compact
             Dory2Reference::G32::Compact.pack!(payload, packed)
@@ -232,6 +239,7 @@ module ML::Dory2::Metal
       @g32_stream = stream
       @g32_shift = shift
       @g32_mantissa = mantissa
+      @g32_dense = dense
       @g32_direct = direct
       @g32_installed = true
     end
@@ -271,7 +279,13 @@ module ML::Dory2::Metal
       @weights.count_g32(name, input.count)
       case weight.size
       when Dory2Reference::G32::MATRIX_BYTES
-        set_simd_pipeline("dory2_g32_up", G32Sources::BASE, 64)
+        # Dense and native have the same byte length but incompatible rows.
+        if @weights.g32_dense?
+          raise "Misaligned G32 dense input" unless input.storage.offset % 16 == 0
+          set_simd_pipeline("dory2_g32_dense_up", G32Sources::DENSE, 64)
+        else
+          set_simd_pipeline("dory2_g32_up", G32Sources::BASE, 64)
+        end
       when Dory2Reference::G32::SPLIT_BYTES
         raise "Misaligned G32 split input" unless input.storage.offset % 16 == 0
         if @weights.g32_mantissa?

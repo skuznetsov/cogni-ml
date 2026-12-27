@@ -2538,6 +2538,115 @@ scripts/run_safe.sh build/g32_compare 540 19600 --mantissa 64 build/g32 \
 scripts/run_safe.sh build/g32_generate 180 9300 build/g32 mantissa newcode.ids 161
 ```
 
+## Dense G32 rows without stored group IDs
+
+The opt-in `dense` trial uses the same selected G32 weights as Mantissa
+and its six-wave decoder. It changes the layout once at installation.
+The [packer](../scripts/dory2_reference/g32_dense.cr) stores twelve
+tagged scale pairs, 96 native-order 12-bit descriptors and the same
+1,536 bytes of weight codes in stable linear-then-Gaussian order.
+The 1,728-byte row has the same length as native Q4_K, so the
+[trial dispatcher](../scripts/dory2_reference/g32_trial.cr) checks
+the installed mode before selecting the kernel. The original GGUF
+and the on-disk fitted weights are unchanged.
+
+Each lane gets the descriptors for native IDs `i`, `i+32` and
+`i+64` from one word and one nibble. In the
+[Metal scatter](../scripts/dory2_reference/g32_dense.metal), each
+descriptor contributes a Gaussian flag only if its block is tagged
+and its scale code is below eight. A single exclusive SIMD scan
+counts the three sets of flags in separate byte fields. No field can
+exceed 32. For an ID with `r` preceding Gaussian groups, its physical
+slot is `id - r` for linear or `linear_count + r` for Gaussian.
+Each SIMD group writes 96 descriptor/ID pairs into its own 384-byte
+shared table and synchronizes once before reading it. Floating-point
+decoding and lane addition order remain the same.
+
+### Byte budget and correctness
+
+| Selected FFN up weights | Mantissa | Dense |
+| --- | ---: | ---: |
+| Metadata bytes per row | 336 | 192 |
+| Code bytes per row | 1,536 | 1,536 |
+| Packed bytes per row | 1,872 | 1,728 |
+| Resident bytes for 21 matrices | 483,065,856 | 445,906,944 |
+| Packed bytes across 30 visits per token | 690,094,080 | 637,009,920 |
+
+The layout saves 42.86% of metadata, 7.69% of the packed row and
+35.4375 MiB of resident weights. The two passes together traverse
+50.625 MiB less packed data per token. This counts each visited row
+once. Physical DRAM traffic depends on caching, duplicate requests
+and compiler scheduling. The new scan and shared-memory accesses
+can offset the savings.
+
+A separate check scanned all 35,389,440 groups across the 30 visits.
+No 32-code group fit within eight consecutive code values, even with
+a free choice of the starting value. This rules out lossless three-bit
+range packing at that granularity for this selection.
+
+An independent byte decoder recovered the full Split representation
+of all 258,048 unique rows. CPU and Metal tests cover all 97 linear
+counts. Across eight layer-3 fixtures, Dense matched Paired on
+18,874,368 FP32 lane partials and 589,824 activated outputs. Clearing
+a high descriptor bit in the test kernel broke 1,923,875 of 2,359,296
+lane partials on the all-linear fixture, as expected.
+
+On eight prompts of 64 teacher-forced positions, Dense and Mantissa
+had identical FP32 logit digests. They retained 464/512 BF16 top
+choices with mean KL 0.0372950814. Native Q4_K_M retained 461/512
+with mean KL 0.0388488612 and won on top-1 agreement for test4, test3
+and story. The aggregate advantage is specific to this sample. Code
+and story replays matched all 322 archived greedy IDs and every FP32
+logit across Dense, Mantissa and Stream. With all 23 matrices enabled,
+`dense_all` and `mantissa_all` matched 32 prose predictions.
+
+### Measurements on Apple M2 Max
+
+Every launch and measured attempt followed three fresh GPU Device
+samples at or below 10%, with no CPU gate. Each timed series used the
+best of three rotated attempts per mode with unrounded active frequency
+at least 1370 MHz, GPU busy at least 70% and clock coverage at least
+70%. Projection times use GPU command-buffer intervals. Two-pass
+greedy throughput excludes prefill and the first prediction and uses
+no drafting.
+
+On layer 3 with six inputs, Mantissa took 88.288 µs at 1378.74 MHz.
+A 1,744-byte variant with the Compact mask took 95.146 µs at
+1377.67 MHz. Two 1,792-byte variants with explicit Gaussian IDs took
+99.950 µs at 1381.19 MHz and 100.002 µs at 1383.57 MHz. All 15 windows
+in this initial screen qualified. Smaller rows alone did not reduce
+projection time.
+
+The next two screens included the Dense prototype. Of 36 windows, 35
+missed the clock floor and one lacked valid telemetry. In a separate
+rotation using the installed kernels and captured inputs for all 30
+selected visits, Dense matched all 368,640 FP32 outputs. All nine
+windows missed the frequency floor.
+
+Two 56-step generation series in opposite orders produced the same 57
+predictions across Dense, Mantissa, Stream and native Q4_K_M. Of 24
+windows, 23 missed the frequency floor and one lacked valid telemetry.
+At 160 steps the three G32 decoders agreed on all 161 predictions
+and the final FP32 logits. Native shared the first 60 predictions.
+Eleven of these 12 windows missed the clock floor and one lacked
+valid telemetry. None of the 36 generation windows qualified. The
+effect of Dense on throughput and the 90 tokens/s target remain
+unverified.
+
+Keep Dense opt-in. Native Q4_K_M remains the default. Remeasure after
+a change to the fitted weights, GPU, Metal compiler or graph. Rebuild
+the standalone binaries before using the frozen trial directory.
+
+```sh
+scripts/run_safe.sh "$(command -v crystal)" 240 7900 spec \
+  scripts/dory2_reference/g32_{split,compact,header}_spec.cr
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 180 8500 spec \
+  scripts/dory2_reference/g32_split_metal_spec.cr --link-flags "$LINK"
+scripts/run_safe.sh build/g32_compare 540 19600 --dense 64 build/g32 \
+  test{4,5,6,3}.ids math.ids newcode.ids story.ids prose.ids
+scripts/run_safe.sh build/g32_generate 180 9300 build/g32 dense newcode.ids 161
+```
+
 ## Checks
 
 ```sh

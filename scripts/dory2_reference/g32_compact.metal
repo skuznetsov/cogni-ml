@@ -2,7 +2,7 @@
 // 96 packed 12-bit descriptors, then 96 packed 32-value groups.
 // Concatenate after g32_trial.metal for the half and centroid helpers.
 
-#ifndef DORY2_G32_DIRECT
+#if !defined(DORY2_G32_DIRECT) && !defined(DORY2_G32_DENSE)
 // Wide uses the original Split row. IDs and 16-bit descriptors are
 // already in stream order, so the SIMD group needs no shared table.
 #ifdef DORY2_G32_WIDE
@@ -47,6 +47,18 @@ static inline uint dory2_g32_id(device const uchar* row, Dory2G32IDs ids,
 }
 #endif
 
+// The shared Dense table holds both fields in one word. Other layouts
+// keep their own descriptor and ID addressing.
+static inline uint2 dory2_g32_entry(device const uchar* row, Dory2G32IDs ids, uint group) {
+#ifdef DORY2_G32_DENSE
+    const uint entry = ids[group];
+    return uint2(entry & 4095u, entry >> 12u);
+#else
+    const uint desc = dory2_g32_compact_desc(row, group);
+    return uint2(desc, dory2_g32_id(row, ids, group, desc));
+#endif
+}
+
 static inline float dory2_g32_linear_at(
     device const uchar* row, device const float* x,
     uint group, uint part, float2 scales, uint desc, uint id) {
@@ -79,16 +91,16 @@ static inline float dory2_g32_linear_at(
 static inline float dory2_g32_compact_linear(
     device const uchar* row, device const float* x, Dory2G32IDs ids,
     uint group, uint part, float2 scales) {
-    const uint desc = dory2_g32_compact_desc(row, group);
-    const uint id = dory2_g32_id(row, ids, group, desc);
+    const uint2 entry = dory2_g32_entry(row, ids, group);
+    const uint desc = entry.x, id = entry.y;
     return dory2_g32_linear_at(row, x, group, part, scales, desc, id);
 }
 
 static inline float dory2_g32_compact_gaussian(
     device const uchar* row, device const float* x, Dory2G32IDs ids,
     uint group, uint part, float2 scales) {
-    const uint desc = dory2_g32_compact_desc(row, group);
-    const uint id = dory2_g32_id(row, ids, group, desc);
+    const uint2 entry = dory2_g32_entry(row, ids, group);
+    const uint desc = entry.x, id = entry.y;
     const uint sc = desc & 63u, mn = (desc >> 6u) & 63u;
     const float d = simd_shuffle(scales.x, ushort(id >> 3u));
     const uint2 q = *reinterpret_cast<device const uint2*>(row + DORY2_G32_CODES + 16u * group + 8u * part);
@@ -137,7 +149,7 @@ static inline float dory2_g32_compact_lane(
     return sum;
 }
 
-#if !defined(DORY2_G32_WIDE) && !defined(DORY2_G32_DIRECT)
+#if !defined(DORY2_G32_WIDE) && !defined(DORY2_G32_DIRECT) && !defined(DORY2_G32_DENSE)
 // Dispatch {N,6144,1} threadgroups of {64,1,1} threads on 32-lane SIMD groups.
 // Each SIMD group uses its own 96-entry table and synchronizes only its lanes.
 kernel void dory2_g32_compact_up(

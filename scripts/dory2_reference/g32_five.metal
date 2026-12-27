@@ -5,11 +5,12 @@
 static inline float dory2_g32_tail_slot(
     device const uchar* row, device const float* x, Dory2G32IDs ids,
     uint group, uint part, float2 scales, bool linear) {
-    const uint desc = dory2_g32_compact_desc(row, group);
 #ifdef DORY2_G32_DIRECT
+    const uint desc = dory2_g32_compact_desc(row, group);
     const uint id = uint(row[240u + group - 80u]) & 127u;
 #else
-    const uint id = dory2_g32_id(row, ids, group, desc);
+    const uint2 entry = dory2_g32_entry(row, ids, group);
+    const uint desc = entry.x, id = entry.y;
 #endif
     const uint sc = desc & 63u, mn = (desc >> 6u) & 63u;
     const float d = simd_shuffle(scales.x, ushort(id >> 3u));
@@ -120,6 +121,8 @@ static inline float2 dory2_g32_paired_scales(uint header, uint linear_count) {
 
 #ifdef DORY2_G32_DIRECT
 kernel void dory2_g32_direct_up(
+#elif defined(DORY2_G32_DENSE)
+kernel void dory2_g32_dense_up(
 #elif defined(DORY2_G32_MANTISSA)
 kernel void dory2_g32_mantissa_up(
 #elif defined(DORY2_G32_SHIFT)
@@ -153,6 +156,11 @@ kernel void dory2_g32_five_up(
     device const uchar* row = weights + size_t(row_index) * 1872u;
     const uint linear_count = (uint(row[145]) >> 4u) | (uint(row[147]) & 240u);
     Dory2G32IDs ids = row + 48u;
+#elif defined(DORY2_G32_DENSE)
+    threadgroup uint entries[2][96];
+    device const uchar* row = weights + size_t(row_index) * 1728u;
+    const uint linear_count = dory2_g32_dense_scatter(row, entries[simd], uint(lane));
+    Dory2G32IDs ids = entries[simd];
 #else
     threadgroup uint indices[2][96];
     device const uchar* row = weights + size_t(row_index) * 1744u;
