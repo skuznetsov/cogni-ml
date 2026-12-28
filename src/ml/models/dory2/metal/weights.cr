@@ -56,7 +56,9 @@ module ML::Dory2::Metal
     WAVE_BROADCAST = {{ flag?(:dory2_wave_broadcast) }}
     PAIR_UP        = {{ flag?(:dory2_pair_up) }}
     PAIR_GDP       = {{ flag?(:dory2_pair_gdp) }}
-    MODES          = {q4: Q4, q6: Q6, sparse4: SPARSE4, signed6: SIGNED6, compact6: COMPACT6, shared_d: SHARED_D, first6: FIRST6, gdp_tile: GDP_TILE, serial6: SERIAL6, plane6: PLANE6, gather6: GATHER6, bundle6: BUNDLE6, gdp_plane: GDP_PLANE, gdp_vecx: GDP_VECX, up_rows: UP_ROWS, gdp_rows: GDP_ROWS, wave_up: WAVE_UP, wave_gdp: WAVE_GDP, wave_broadcast: WAVE_BROADCAST, pair_up: PAIR_UP, pair_gdp: PAIR_GDP, solo_up: SOLO_UP, solo_gdp: SOLO_GDP}
+    BYTE_Q4        = {{ flag?(:dory2_byte_q4) }}
+    REUSE_Q4       = {{ flag?(:dory2_reuse_q4) }}
+    MODES          = {q4: Q4, q6: Q6, sparse4: SPARSE4, signed6: SIGNED6, compact6: COMPACT6, shared_d: SHARED_D, first6: FIRST6, gdp_tile: GDP_TILE, serial6: SERIAL6, plane6: PLANE6, gather6: GATHER6, bundle6: BUNDLE6, gdp_plane: GDP_PLANE, gdp_vecx: GDP_VECX, up_rows: UP_ROWS, gdp_rows: GDP_ROWS, wave_up: WAVE_UP, wave_gdp: WAVE_GDP, wave_broadcast: WAVE_BROADCAST, pair_up: PAIR_UP, pair_gdp: PAIR_GDP, solo_up: SOLO_UP, solo_gdp: SOLO_GDP, byte_q4: BYTE_Q4, reuse_q4: REUSE_Q4}
     Q6_MV          = Q6 ? "dory2_mv_q6_k_packed" : "simd_mv_q6k_f32_packed"
   end
 

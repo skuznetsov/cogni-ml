@@ -6915,6 +6915,238 @@ DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 11000 spec \
 Repeat the comparisons after changes to the shader, compiler, graph,
 device, weight files, G32 selection, prompt set or frequency policy.
 
+## Native Q4_K nibble conversion and activation lifetime
+
+The native two-row decoder already loads one activation fragment per
+lane and uses its four minimum-correction sums twice. The experiment
+changes the lifetime of that fragment and the integer conversion in the
+dot product. It adds no shuffle, barrier, weight repacking or dispatch.
+
+* `-Ddory2_byte_q4` extracts the four unsigned nibbles of a halfword
+  from two bytes. The four ordered FP32 sums use values from 0 through
+  15. Scale the sums by 1, 256, 16 and 4096 before the original final
+  expression. Moving a power of two through arithmetic is exact for
+  normal-range intermediates. Underflow and overflow are outside that
+  argument.
+* `-Ddory2_reuse_q4` processes two activations from each of four
+  quarters and applies all eight values to both output rows before
+  advancing to the next pair. It trades two arrays of 16 activation
+  values for four live vector accumulators and the paired code words.
+  The source schedule alone does not establish a register saving.
+* Both switches compose. They apply to native two-row 3072-wide Q4_K
+  ReLU² up and grouped GDP input, including the five Q4_K projections
+  beside Q6_K V. Wave layouts, compact GDP, four-row tiles and ordinary
+  non-ReLU GEMV bypass the experiment. G32, FFN down, Q6_K V arithmetic
+  and prefill GEMM retain their existing paths.
+
+For one SIMD group, 32 lanes × 3 waves × 4 steps × 8 values cover
+all 3,072 inputs exactly once. A separate address check reproduced
+all 6,144 (row, nibble) pairs and rejected three index mutations.
+Each activation already has one lane owner for both rows. Shuffling
+these values between lanes cannot reduce the logical input count.
+
+The affected Q4_K views still account for 1,040,007,168 bytes per
+generated token with Six 8. These are logical tensor visits. This
+experiment does not measure DRAM transactions or SIMD occupancy.
+
+### Code generation and numerical checks
+
+The first byte decoder shifted individual nibbles back into their
+original bit positions. The offline Metal compiler emitted identical
+compute sections for the combined and reuse-only cases. Moving the
+scale correction after the four additions produced four distinct
+versions of each targeted entry point. With both switches off, all
+four compute sections matched `f6211824` under safe math on
+`applegpu_g14s`. Code size in bytes is diagnostic only.
+
+| Entry point | Control | Byte | Reuse | Both |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary Q4_K | 8200 | 8200 | 8200 | 8200 |
+| ReLU² up | 5624 | 6018 | 5614 | 6006 |
+| GDP Q4_K | 2976 | 3364 | 2968 | 3354 |
+| GDP with Q6_K V | 5794 | 6182 | 5786 | 6172 |
+
+Replacing both fallback code loads with compile-time zeros on the
+streaming path left all four compute sections identical in reuse and
+joint builds. This checks the compiler output for the tested target.
+It cannot rule out a different schedule on another compiler.
+
+The CPU arithmetic check covered all 65,536 packed words and 5,000
+seeded two-row cases. A separate unflagged scalar Metal library supplied
+the reference for synthetic Q4_K projections. The tests exercise both
+signs of the FFN input, cancellation, asymmetric codes, output guards
+and 1, 3 and 8 GDP tokens. Two deliberately damaged builds each failed
+the row comparison. One discarded bit 3 of low nibbles. The other
+reused the first row's high-half codes for the second row.
+
+Five builds passed the 41 CPU examples each. Seven release builds
+passed all 14 Metal examples each, including the unflagged build and
+two combinations with previous scheduling and tile options.
+
+Each measured Six build matched every one of the 42,205,184 FP32 logits
+and the generated IDs from two frozen 161-position continuations. The
+same eight G32 payload hashes and 646,755,072 bytes of sparse Q6_K
+residency were checked before generation.
+
+### Full two-pass greedy decode
+
+On M2 Max, each process used a 50-token code prompt, a warmup and
+three separate 160-step continuations with at least 2.8 seconds between
+runs. Drafting stayed off. The new builds used the same G32 Six 8
+Stripe weights. Native Q4_K_M used its own token history. All shared
+the first-active and plane sparse Q6_K options.
+
+Each launch and repeat required three fresh device readings at or below
+10% utilization. There was no CPU idle gate. Rank the best wall time
+at an unrounded active frequency of at least 1,370 MHz with at least 70%
+telemetry coverage and 70% GPU activity. The GPU column uses the same
+repeat. Reject co-delivered telemetry near a measurement. Retain slow
+clocks and missing coverage in the denominator of accepted processes.
+
+| Arm | Eligible | Tokens/s | Active MHz | GPU ms/token | Remaining wall ms/token |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| previous | 3/3 | 84.298 | 1398.00 | 11.7663 | 0.0963 |
+| native | 4/9 | 86.865 | 1373.34 | 11.3442 | 0.1679 |
+| control | 5/12 | 84.964 | 1382.42 | 11.6644 | 0.1052 |
+| byte | 5/9 | 80.017 | 1395.44 | 12.4091 | 0.0883 |
+| reuse | 5/12 | 84.872 | 1398.00 | 11.7012 | 0.0812 |
+| joint | 6/9 | 80.012 | 1398.00 | 12.4085 | 0.0896 |
+
+The previous Stripe executable and the rebuilt control have both new
+switches off. The native row runs the previous executable without the
+eight Six replacements. One additional native process was excluded
+because clock samples arrived together. Of the 54 retained timing
+windows, 28 qualified, 22 ran below the frequency floor and four lacked
+usable telemetry. Every ranked configuration except the historical
+binary had a qualifying repeat in at least two separate processes.
+
+Restricting the comparison to 1,398 MHz gave 84.918 t/s for control,
+84.872 for reuse and 80.012 for both. Byte alone had no full-graph
+repeat at precisely that clock. There is no measured gain from changing
+the activation lifetime in this comparison. The best main Stripe
+control needs to save another 0.659 ms/token to reach 90 t/s.
+
+### Where time changed
+
+In separate instrumented processes, use the fastest qualifying repeat
+of each build. The columns show ms/token over both passes. There were
+17 Q4_K GDP calls, 17 mixed GDP calls with Q6_K V, 21 ordinary Q4_K
+up calls and 12 unchanged G32 Six up calls per token. Timing individual
+Metal passes adds overhead. These subtotals cannot be added directly
+to the full-graph wall times.
+
+| Arm | Active MHz | GDP Q4 | GDP mixed | Up Q4 | Up Six | GDP + up |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| previous | 1398.00 | 1.31686 | 1.68978 | 1.41695 | 1.08262 | 5.50621 |
+| control | 1398.00 | 1.28442 | 1.64399 | 1.38532 | 1.07090 | 5.38463 |
+| byte | 1398.00 | 1.57324 | 1.74910 | 1.65308 | 1.06733 | 6.04276 |
+| reuse | 1398.00 | 1.28118 | 1.64961 | 1.37609 | 1.06785 | 5.37472 |
+| joint | 1398.00 | 1.59365 | 1.78650 | 1.65972 | 1.07235 | 6.11222 |
+
+Across the 38 affected physical matrices, adding byte conversion cost
+0.662 ms/token with reuse off and 0.733 ms/token with reuse on. No
+matrix got faster in both comparisons. Streaming eight values saved
+0.00685 ms/token with byte conversion off and cost 0.06444 with it on.
+Only three matrices got faster in both comparisons, all in FFN up.
+The 18 matrices selected by a positive reuse delta on the original
+decoder lost a combined 0.02519 ms/token with byte conversion enabled.
+These results do not support a per-layer routing rule.
+
+### Additional activation schedules
+
+Two additional source snapshots were tested separately. Each passed
+the 14 release Metal examples and the same 42,205,184-logit comparison.
+Neither ran the BF16 panels. Compare each against its own rerun of
+the identical control binary. The counts include all three repeats
+of each process with unambiguous clock delivery.
+
+* The half-fragment version reused 16 values across two rows before
+  loading the remaining 16. It retained the original packed dot product.
+  Its best pass reached 84.524 t/s at 1,398 MHz (2/9 eligible) against
+  85.343 at 1,397.04 MHz (2/6) for its control.
+* The paired version fed the earlier two-row loader's code words
+  directly into the eight-value loop. It used the previous pair flags
+  on both up and GDP with a separate shader snapshot.
+  The best eligible repeat reached 85.960 t/s (6/6 eligible) versus
+  83.996 for its control (3/3), both at 1,398 MHz. The wall-time
+  difference of 43.53 ms over 160 steps included 25.73 ms in GPU
+  command intervals. Time outside those intervals contributed the rest.
+
+### Integrated pair and activation reuse
+
+With `-Ddory2_reuse_q4`, the decoder now consumes prefetched code
+words when `-Ddory2_pair_up` or `-Ddory2_pair_gdp` selects that
+projection. No change to the default flags or the weight format is
+needed. The final shader generated identical compute sections to the
+paired prototype when both pair switches were enabled. The four main
+builds also retained their exact compute sections. Enabling only one
+pair switch changed just the selected pipelines.
+
+The integrated build passed 41 CPU and 14 Metal examples, plus both
+full greedy logit comparisons. The first four launches ran the control,
+the integrated build twice and the control again in separate processes.
+Four consecutive control series failed the clock or telemetry gate.
+After the stage and fidelity checks, one more control and integrated
+pair ran under the same conditions. All 43 graph and instrumented
+attempts across these experiments had disjoint measurement intervals.
+
+| Final comparison | Eligible | Tokens/s | Active MHz | GPU ms/token | Wall ms/token |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Stripe control | 5/18 | 85.368 | 1398.00 | 11.62146 | 11.71403 |
+| Paired reuse | 7/9 | 84.828 | 1382.28 | 11.63628 | 11.78853 |
+
+The prototype's lead did not repeat. At exactly 1,398 MHz there was
+one eligible repeat per build, 85.368 and 81.914 t/s respectively.
+In the best eligible wall runs, all 159 subsequent command buffers
+were submitted ahead of time. The wait for the first GPU interval
+was 14.57 ms for Stripe and 24.14 ms for paired reuse. Even eliminating
+all time outside the paired build's GPU intervals would leave a gap
+of 0.525 ms/token to the 90 t/s target.
+
+In the instrumented series the three affected dispatch types together
+took 4.30027 ms/token at 1,397.39 MHz versus 4.30535 at 1,381.93 MHz
+for the control. Pure Q4_K GDP cost 0.00224 ms more. Mixed GDP saved
+0.00305 ms and Q4_K up saved 0.00426 ms. The net saving of 0.00508 ms
+was smaller than the 0.00617 ms shift in the unchanged Six up kernel.
+These profiles have different clocks and give no convincing evidence
+that the new code speeds up the targeted operations.
+
+### Fidelity to BF16 and decision
+
+The three main trials and the integrated pair build reproduced every
+Six score record on two disjoint frozen panels of 16 prompts each.
+Six matched 1,753 of 1,852 BF16 top-1 IDs (94.654%) and native Q4_K_M
+matched 1,756 (94.816%).
+The difference was −0.162 percentage points with a 95% prompt bootstrap
+interval of [−0.597, +0.268]. Mean KL to the teacher was 0.02443609
+versus 0.02504385, a relative change of −2.427% [−6.702%, +1.592%].
+Both intervals include zero. The exact greedy checks protect behavior
+on their two continuations. They cannot establish a general advantage
+over Q4_K_M.
+
+Keep both switches off by default. Neither the 90 t/s target nor a
+quality advantage over native Q4_K_M was demonstrated.
+
+### Reproduction and rollback
+
+Use the model paths and Metal bridge above. Omit either of the two Q4
+flags to isolate the other. Omit both for the Stripe control.
+For the integrated pair case, replace `-Ddory2_byte_q4` with
+`-Ddory2_pair_up -Ddory2_pair_gdp` and keep `-Ddory2_reuse_q4`.
+
+```sh
+s=scripts/dory2_reference
+flags=(-Ddory2_first_sparse6 -Ddory2_plane_sparse6 -Ddory2_byte_q4 -Ddory2_reuse_q4)
+scripts/run_safe.sh "$(command -v crystal)" 240 9000 spec "${flags[@]}" \
+  spec/dory2_{sparse_layout,gdp_plane,sparse_tile,gdp_tile,q4_wave,gdp_compact,gdp_slim}_spec.cr \
+  "$s"/g32_{command_spans,stage_clock,stage_labels,six_fold,six_slim}_spec.cr
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 11000 spec \
+  --release "${flags[@]}" spec/dory2_quant_metal_spec.cr --link-flags "$LINK"
+```
+
+Repeat the comparisons if the decoder, compiler, device, graph, weights,
+Six selection, prompt set or clock policy changes.
+
 ## Checks
 
 ```sh

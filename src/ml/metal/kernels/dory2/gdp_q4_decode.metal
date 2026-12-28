@@ -30,6 +30,43 @@ static inline Dory2Q4PairBlock dory2_q4_pair_load(device const uchar* p, uint la
 }
 #endif
 
+#if defined(DORY2_BYTE_Q4) || defined(DORY2_REUSE_Q4)
+// Each step handles one word of four codes, in the same order as
+// q4k_dot_packed. Byte mode converts unscaled nibbles directly to FP32;
+// restore the packed dot's powers of two after the four additions.
+static inline void dory2_q4_dot_step(thread float4& acc, uint2 bits, short i, float4 y) {
+    const uint word = bits[uint(i) >> 1u] >> ((uint(i) & 1u) * 16u);
+#ifdef DORY2_BYTE_Q4
+    const uchar2 bytes = uchar2(uchar(word), uchar(word >> 8u));
+    const float2 lo = float2(bytes & uchar2(15));
+    const float2 hi = float2(bytes >> uchar2(4));
+    acc[0] += y[0] * lo[0];
+    acc[1] += y[1] * lo[1];
+    acc[2] += y[2] * hi[0];
+    acc[3] += y[3] * hi[1];
+#else
+    acc[0] += y[0] * float(word & 0x000fu);
+    acc[1] += y[1] * float(word & 0x0f00u);
+    acc[2] += y[2] * float(word & 0x00f0u);
+    acc[3] += y[3] * float(word & 0xf000u);
+#endif
+}
+#ifdef DORY2_BYTE_Q4
+// Multiplication by powers of two is exact for the normal-range activations
+// and sums used by Dory. Keep the original per-component addition order.
+static inline float4 dory2_q4_restore_packed_scale(float4 acc) {
+    return acc * float4(1.f, 256.f, 16.f, 4096.f);
+}
+static inline float4 dory2_q4_dot_byte(uint2 bits, thread const float* y) {
+    float4 acc = 0.f;
+    FOR_UNROLL for (short i = 0; i < 4; ++i) {
+        dory2_q4_dot_step(acc, bits, i, float4(y[2*i], y[2*i+1], y[2*i+8], y[2*i+9]));
+    }
+    return dory2_q4_restore_packed_scale(acc);
+}
+#endif
+#endif
+
 // Four octets visit four 256-value Q4_K blocks per iteration. Reuse the
 // same input fragment and minima sums across Rows independent reductions.
 // Match the FP32 expression and lane order of simd_mv_q4k_f32_impl.
@@ -49,6 +86,20 @@ static inline void dory2_q4_fixed(
 #endif
     );
 #endif
+#if defined(DORY2_BYTE_Q4) || defined(DORY2_REUSE_Q4)
+    // Packed wave/compact layouts retain their existing paths.
+#ifdef DORY2_WAVE_UP
+    constexpr bool native_up = false;
+#else
+    constexpr bool native_up = Relu2 && !Grouped;
+#endif
+#if defined(DORY2_WAVE_GDP) || defined(DORY2_GDP_COMPACT)
+    constexpr bool native_gdp = false;
+#else
+    constexpr bool native_gdp = Grouped;
+#endif
+    constexpr bool use_native_q4 = Width == 3072u && Rows == 2 && (native_up || native_gdp);
+#endif
     const uint first_row = (group * 2u + uint(simd)) * Rows;
     const uint ix = uint(lane) / 8u;
     const uint iq = (uint(lane) % 8u) / 4u;
@@ -67,6 +118,51 @@ static inline void dory2_q4_fixed(
         }
 #endif
         float4 sumy = {0.f, 0.f, 0.f, 0.f};
+#ifdef DORY2_REUSE_Q4
+        float4 streamed1[2], streamed2[2];
+        if (use_native_q4) {
+            const uint block = wave * 4u + ix;
+            // When the row pair was prefetched, consume its exact code words.
+            uint2 q1[2], q2[2];
+            FOR_UNROLL for (short row = 0; row < 2; ++row) {
+                device const uchar* p = weights + (first_row + uint(row)) * row_bytes + block * 144u;
+                q1[row] =
+#if defined(DORY2_PAIR_UP) || defined(DORY2_PAIR_GDP)
+                    use_pair ? pair[row].q1 :
+#endif
+                    *reinterpret_cast<device const uint2*>(p + 16u + (uint(lane) % 8u) * 8u);
+                q2[row] =
+#if defined(DORY2_PAIR_UP) || defined(DORY2_PAIR_GDP)
+                    use_pair ? pair[row].q2 :
+#endif
+                    *reinterpret_cast<device const uint2*>(p + 80u + (uint(lane) % 8u) * 8u);
+                streamed1[row] = 0.f;
+                streamed2[row] = 0.f;
+            }
+            // Stream one pair from each activation quarter. Both rows consume
+            // the same values before the next pair is loaded.
+            FOR_UNROLL for (short i = 0; i < 4; ++i) {
+                const float a = y4[2*i], b = y4[2*i+1];
+                const float c = y4[2*i+32], d = y4[2*i+33];
+                const float e = y4[2*i+128], f = y4[2*i+129];
+                const float g = y4[2*i+160], h = y4[2*i+161];
+                sumy[0] += a; sumy[0] += b;
+                sumy[1] += c; sumy[1] += d;
+                sumy[2] += e; sumy[2] += f;
+                sumy[3] += g; sumy[3] += h;
+                FOR_UNROLL for (short row = 0; row < 2; ++row) {
+                    dory2_q4_dot_step(streamed1[row], q1[row], i, float4(a, b, c, d));
+                    dory2_q4_dot_step(streamed2[row], q2[row], i, float4(e, f, g, h));
+                }
+            }
+#ifdef DORY2_BYTE_Q4
+            FOR_UNROLL for (short row = 0; row < 2; ++row) {
+                streamed1[row] = dory2_q4_restore_packed_scale(streamed1[row]);
+                streamed2[row] = dory2_q4_restore_packed_scale(streamed2[row]);
+            }
+#endif
+        } else
+#endif
 #ifdef DORY2_GDP_VECX
         if (Grouped) {
             // GDP input rows and lane offsets are 16-byte aligned.
@@ -173,8 +269,16 @@ static inline void dory2_q4_fixed(
                 use_wave ? wave_q.zw :
 #endif
                 *reinterpret_cast<device const uint2*>(codes + 64u + (uint(lane) % 8u) * 8u);
+#ifdef DORY2_REUSE_Q4
+            const float4 acc1 = use_native_q4 ? streamed1[row] : q4k_dot_packed(q1, yl);
+            const float4 acc2 = use_native_q4 ? streamed2[row] : q4k_dot_packed(q2, yh);
+#elif defined(DORY2_BYTE_Q4)
+            const float4 acc1 = use_native_q4 ? dory2_q4_dot_byte(q1, yl) : q4k_dot_packed(q1, yl);
+            const float4 acc2 = use_native_q4 ? dory2_q4_dot_byte(q2, yh) : q4k_dot_packed(q2, yh);
+#else
             const float4 acc1 = q4k_dot_packed(q1, yl);
             const float4 acc2 = q4k_dot_packed(q2, yh);
+#endif
             sumf[row] += dh[0] * ((acc1[0] + (1.f/256.f) * acc1[1]) * sc8[0] +
                                   (acc1[2] + (1.f/256.f) * acc1[3]) * sc8[1] * (1.f/16.f) +
                                   (acc2[0] + (1.f/256.f) * acc2[1]) * sc8[4] +
