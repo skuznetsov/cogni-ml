@@ -97,6 +97,14 @@ describe "G32 Six slim packing" do
     (12_288 * Dory2Reference::G32::Compact::ROW_BYTES).should eq(21_430_272)
   end
 
+  it "shares the final wave only in opted-in Six Stripe builds" do
+    tag = "#define DORY2_G32_FINAL_WAVE 1"
+    enabled = {{ flag?(:dory2_g32_final_wave) && !flag?(:dory2_six_slim) }}
+    Dory2Reference::G32::Sources::SIX.includes?(tag).should eq(enabled)
+    Dory2Reference::G32::Sources::TRANSITION.should_not contain(tag)
+    Dory2Reference::G32::Sources::STRIPE.should_not contain(tag)
+  end
+
   it "selects a slim Six source without changing transition or default layout" do
     source = Dory2Reference::G32::Sources::SIX
     source.should contain("kernel void dory2_g32_six_up")

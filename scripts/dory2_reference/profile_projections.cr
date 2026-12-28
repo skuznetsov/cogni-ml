@@ -1,4 +1,4 @@
-# Replay native projections or the selected G32 Stripe FFN up visits.
+# Replay native projections or the selected G32 Stripe or Six FFN up visits.
 # bench_projections.py gates each window on fresh device-wide idle samples.
 # Candidate sources must keep the production bindings and grid geometry.
 require "./g32_trial"
@@ -7,14 +7,14 @@ private alias Dory = ML::Dory2::Metal
 private alias Metal = ML::Metal
 private alias View = ML::Dory2::View
 
-private LAYERS        =  8
-private REPEATS       = 48
-private COMMANDS      = 32
-private STRIPE_VISITS = 30
+private LAYERS     =  8
+private REPEATS    = 48
+private COMMANDS   = 32
+private SIX_LAYERS = [3, 6, 8, 13, 15, 20, 22, 34]
 # Pre-encode at most 32 buffers. Holding 100 before the first commit
 # blocks commandBuffer allocation on M2 Max. Keep 12,000 timed visits.
-private STRIPE_REPEATS  = 16
-private STRIPE_COMMANDS = 25
+private STRIPE_CALLS    = 480
+private STRIPE_COMMANDS =  25
 
 private def ns : Int64
   raise "clock_gettime failed" unless LibC.clock_gettime(LibC::CLOCK_MONOTONIC_RAW, out t) == 0
@@ -35,7 +35,7 @@ private def encode(mode : String, arm : String, pipe : Metal::ComputePipeline,
       repeats.times do
         banks.each_with_index do |weights, i|
           enc.set_pipeline(pipe)
-          if mode == "stripe"
+          if mode.in?("stripe", "six")
             weights[0].bind(enc, 0)
             input.slice(i * 3072, 3072).bind(enc, 1)
             outputs[i][0].bind(enc, 2, Metal::BufferAccess::Write)
@@ -141,11 +141,17 @@ end
 
 # Keep repeated physical matrices in logical L=2 visit order. Each visit
 # uses its own captured input and output, even when the weights are shared.
-private def stripe_projection(trial : String, captures : String, candidate : String, weights : Dory::Weights)
-  weights.install_trial(trial, "stripe")
+private def stripe_projection(mode : String, trial : String, captures : String, candidate : String, weights : Dory::Weights)
+  weights.install_trial(trial, mode)
   layers = weights.inspector.config.layout(2, ML::Dory2::CacheMode::PerLoop).layers
   visits = layers.select(&.kind.mlp?).map(&.physical).select { |id| weights.g32?("blk.#{id}.ffn_up.weight") }
-  raise "expected 30 visits to 21 Stripe matrices" unless visits.size == STRIPE_VISITS && visits.uniq.size == 21
+  if mode == "six"
+    raise "expected 12 visits to the eight Six matrices" unless visits.size == 12 && visits.uniq.sort == SIX_LAYERS
+    kernel, source = "dory2_g32_six_up", Dory2Reference::G32::Sources::SIX
+  else
+    raise "expected 30 visits to 21 Stripe matrices" unless visits.size == 30 && visits.uniq.size == 21
+    kernel, source = "dory2_g32_stripe_up", Dory2Reference::G32::Sources::STRIPE
+  end
   routes = File.read_lines(File.join(captures, "routes.txt"))
   raise "wrong Stripe capture order" unless routes == visits.map_with_index { |id, i| "#{id} #{i}" }
   banks = visits.map do |id|
@@ -153,13 +159,13 @@ private def stripe_projection(trial : String, captures : String, candidate : Str
     raise "invalid Stripe view" unless view.size == Dory2Reference::G32::STRIPE_BYTES && view.offset % 16 == 0
     [view]
   end
-  values = Array(Float32).new(STRIPE_VISITS * 3072, 0_f32)
+  values = Array(Float32).new(visits.size * 3072, 0_f32)
   File.open(File.join(captures, "x.bin")) do |file|
     file.read_fully(Slice.new(values.to_unsafe, values.size).to_unsafe_bytes)
     raise "invalid Stripe inputs" if file.read_byte || !values.all?(&.finite?)
     values.each_slice(3072) { |row| raise "constant Stripe input" if row.all? { |v| v == row[0] } }
   end
-  {banks, "dory2_g32_stripe_up", Dory2Reference::G32::Sources::STRIPE, File.read(candidate), [12288], values}
+  {banks, kernel, source, File.read(candidate), [12288], values}
 end
 
 private def run(mode : String, projection, single : String?) : Nil
@@ -177,8 +183,9 @@ private def run(mode : String, projection, single : String?) : Nil
   end
 
   input = View.new(ML::MetalBuffer.from_array(values))
-  command_count = mode == "stripe" ? STRIPE_COMMANDS : COMMANDS
-  repeats = mode == "stripe" ? STRIPE_REPEATS : REPEATS
+  g32 = mode.in?("stripe", "six")
+  command_count = g32 ? STRIPE_COMMANDS : COMMANDS
+  repeats = g32 ? STRIPE_CALLS // banks.size : REPEATS
   outputs = Array.new(banks.size) { sizes.map { |size| View.new(ML::MetalBuffer.new(size.to_i64 * 4)) } }
   reference = Array.new(banks.size) { Array.new(sizes.size) { [] of Float32 } }
   begin
@@ -232,10 +239,10 @@ private def run(mode : String, projection, single : String?) : Nil
 end
 
 begin
-  if ARGV[0]? == "stripe"
+  if ARGV[0]?.in?("stripe", "six")
     single = ARGV[5]?
     unless ARGV.size == 6 && single.in?("base", "candidate")
-      raise "usage: profile_projections stripe REPO_ROOT CANDIDATE TRIAL CAPTURES base|candidate"
+      raise "usage: profile_projections stripe|six REPO_ROOT CANDIDATE TRIAL CAPTURES base|candidate"
     end
   else
     single = ARGV[3]?
@@ -250,8 +257,8 @@ begin
     begin
       raise "expected quantized weights" unless weights.inspector.quantized?
       mode, root, candidate = ARGV[0], File.expand_path(ARGV[1]), File.expand_path(ARGV[2])
-      projection = if mode == "stripe"
-                     stripe_projection(ARGV[3], ARGV[4], candidate, weights)
+      projection = if mode.in?("stripe", "six")
+                     stripe_projection(mode, ARGV[3], ARGV[4], candidate, weights)
                    else
                      native_projection(mode, root, candidate, weights)
                    end

@@ -5736,6 +5736,142 @@ python3 -B "$s/gdp_v_mix.py" --bank plain="$OUT/v/plain" \
 The command requires an overlay selection. Omit the overlay to restore
 the original GDP V tensors. Omit Six 8 as well to restore native Q4_K_M.
 
+## Six FFN up with a shared final wave on M2 Max
+
+The frozen Six 8 selection visits physical layers 3, 6, 8, 13, 15, 20,
+22 and 34. The second pass repeats 15, 20, 22 and 34. Counting those
+visits, 142,087 of 147,456 output rows have 80–95 linear groups. Only
+100 have 96. The minimum is 36, so executing five linear waves
+unconditionally would also consume Gaussian groups on some rows.
+
+The experimental decoder caps the complete linear prefix at 80 groups.
+It leaves the final 16 groups of a fully linear row to the existing
+paired tail. With 16 linear slots every lane contributes its own last
+linear term and returns before the Gaussian shuffle. Smaller counts
+keep their original per-lane contribution order, including padding.
+The six physical waves, Stripe weights, paired scales and FP32 reductions
+are unchanged. Each threadgroup still has 64 threads. The change
+adds no scratch, dispatch or barrier. At the first missing complete wave a uniform branch exits
+the prefix. The original Six path remains the default. Build the
+diagnostic graph with `-Ddory2_first_sparse6 -Ddory2_g32_final_wave`
+and choose `six` with the same frozen trial to enable this variant.
+Omit the second flag to roll back. Six Slim and Transition bypass the
+new path. The offline g14s kernel text shrank from 8,364 to 7,452
+bytes. The default kernel text retained its original SHA-256 digest.
+These compiler results do not measure throughput.
+
+### Replaying the twelve logical visits
+
+Use the model variables and bridge flags from the isolated projection
+probe. Set `OUT` to a writable directory and `SIX8_DIR` to the frozen
+trial. Set `CAPTURES12` to the directory with the following two files.
+The new `six` mode accepts the frozen eight-matrix trial and a capture
+directory in the same format as Stripe. Supply one 3072-element FP32
+row per visit in `x.bin`. For the existing 30-visit capture, take rows
+0, 1, 2, 4, 5, 7, 8, 13, 14, 16, 17 and 22, in that order. Renumber the
+second column of `routes.txt` from 0 to 11. The isolated replay uses
+fixed inputs. Each command runs 40 complete cycles. Each measured
+window contains 25 commands. The profiler compares digests
+covering all 147,456 output words across separate processes and rejects
+a missing visit, a non-finite result or a mismatched digest.
+
+```sh
+s=scripts/dory2_reference
+export SIX_SOURCE="$OUT/six_final.metal"
+scripts/run_safe.sh "$(command -v crystal)" 180 8000 eval -Ddory2_g32_final_wave \
+  'require "./scripts/dory2_reference/g32_sources"
+   File.write(ENV["SIX_SOURCE"], Dory2Reference::G32::Sources::SIX)'
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 11000 spec \
+  -Ddory2_g32_final_wave "$s/g32_split_metal_spec.cr" --link-flags "$LINK"
+scripts/run_safe.sh "$(command -v crystal)" 300 9000 build --release \
+  -Ddory2_first_sparse6 "$s/profile_projections.cr" --link-flags "$LINK" \
+  -o build/dory2_projections
+python3 -B "$s/bench_projections.py" build/dory2_projections six \
+  "$SIX_SOURCE" --stripe-data "$SIX8_DIR" "$CAPTURES12"
+python3 -B -m unittest discover -s "$s" -p bench_projections_test.py
+```
+
+For full graph measurements follow the command trace protocol above.
+Build `profile_g32_commands.cr` with `-Ddory2_first_sparse6` for
+the two controls. Add `-Ddory2_g32_final_wave` for the integrated
+candidate. Run each in a separate process with the frozen trial path
+and `newcode.ids 160 3 8200 six forward` after it. Use `base` in place
+of `six` for the native control. Recheck parity and timing if weights,
+prompt, compiler, driver, loop layout or hardware change.
+
+### Free generation and decoder equivalence
+
+The M2 Max comparison used the same local Q4_K_M model, sparse Q6_K
+dispatch, 50-token code prompt and two passes throughout. Six replaced
+only the eight selected FFN up matrices. GDP stayed unchanged. Each process ran
+one variant with a warmup and three windows of 160 greedy decode steps,
+without drafting. The full graph rested for 8.2 seconds between windows.
+Before launch and each measurement, three fresh device readings had to
+be at most 10% busy. There was no CPU idle requirement. Only windows
+with at least 70% telemetry coverage, 70% GPU activity and an average
+clock of at least 1370 MHz weighted by active residency qualified.
+The ranking uses each build’s fastest qualifying wall time, including
+queue delays. GPU time is the union of command intervals for that run.
+Native and Six first differed at generated index 60 (zero based), so
+they can trigger different sparse work. All Six variants followed the
+same trajectory.
+
+The final build passed 10 Metal tests including per-lane FP32 equality
+before reduction and all 97 possible linear counts. The eight resident
+matrix digests matched the original Six build. Across a code continuation and
+a story, all 42,205,184 FP32 logits matched bit for bit
+(2 × 161 × 131,072). The isolated projection check also matched all
+147,456 FP32 output words. These checks test equivalence to Six. The
+BF16 comparison below evaluates the frozen weight selection separately.
+
+| Full graph | Eligible | Best t/s | Active MHz | GPU ms/step |
+| --- | ---: | ---: | ---: | ---: |
+| Native Q4_K_M | 6/6 | 86.043 | 1398.00 | 11.3888 |
+| Original Six 8 | 9/12 | 85.487 | 1398.00 | 11.5104 |
+| Capped prefix | 1/3 | 81.064 | 1386.76 | 11.7535 |
+| Capped prefix and early exit, prototype | 1/3 | 78.303 | 1377.73 | 11.8403 |
+| Activation sums in adapter | 2/3 | 82.212 | 1386.78 | 11.9229 |
+| Shared last wave, integrated build | 6/9 | 84.963 | 1398.00 | 11.5420 |
+
+| Isolated projection | Eligible | Best µs/call | Active MHz |
+| --- | ---: | ---: | ---: |
+| Original Six 8 | 2/6 | 81.741 | 1392.58 |
+| Fixed metadata offsets for 80–95 | 3/6 | 82.395 | 1392.97 |
+| FP32 mantissa unpack | 3/6 | 86.243 | 1388.30 |
+| Shared last wave | 3/6 | 82.364 | 1390.08 |
+
+The baseline and integrated builds ran in both orders. Their last
+two rounds had six eligible windows each. On both rounds the original
+Six peak was higher. The final build lost 0.61% on the best wall rates
+overall. It remains opt-in. The early prototype and final build had
+identical offline g14s kernel text. Their binaries and host delays
+differed, so their peaks are reported separately. The adapter experiment
+precomputed sums of four activations. It preserved both logit traces
+but did not justify the extra scratch and producer work.
+
+The original Six peak took 11.6976 ms per token. Reaching 90 t/s would
+require saving 0.5865 ms per token. Its Metal commands alone took
+11.5104 ms. Removing all host gaps would still miss the target.
+If only the twelve Six calls change and their isolated cost transfers
+directly to the graph, each call must save 48.88 µs, leaving about
+32.86 µs from the measured 81.74 µs. This is a planning estimate.
+The isolated loop reuses captured activations, weights and outputs.
+It cannot establish actual DRAM traffic or the in-graph cost of each
+call. Measure the other 21 FFN up visits and GDP alongside Six before
+attributing the remaining gap to this decoder.
+
+### Quality against BF16
+
+Six 8 and native Q4_K_M were scored on the same BF16 continuations,
+each capped at 64 predictions or EOS. The 16 new prompts had no exact
+text or token-sequence overlap with the previous 80 prompts. On 907
+positions, native matched 870 BF16 top choices and Six matched 867.
+Mean KL from BF16 was 0.02444781 for native and 0.02365089 for Six.
+Six lowered KL on 10 of 16 prompts. The paired 95% prompt bootstrap
+intervals span zero for both the top-choice difference (−1.039 to
++0.338 percentage points) and relative KL (−9.76% to +2.61%). This
+panel cannot establish a general quality advantage over Q4_K_M.
+
 ## Checks
 
 ```sh

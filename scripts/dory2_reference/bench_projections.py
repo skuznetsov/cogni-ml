@@ -12,6 +12,8 @@ import sys
 from bench_prefill import ROOT, gpu_preflight
 import gpu_clock
 
+G32_MODES = ("stripe", "six")
+
 
 def order(single=None):
     for index in range(4):
@@ -22,7 +24,7 @@ def order(single=None):
 
 def best_samples(rows, samples, single=None, mode=None):
     """Validate the complete series before ranking either arm."""
-    per_command, commands = (480, 25) if mode == "stripe" else (384, 32)
+    per_command, commands = (480, 25) if mode in G32_MODES else (384, 32)
     expected = list(order(single))
     if not expected or len(rows) != len(expected):
         raise ValueError("Incomplete projection timing series")
@@ -99,22 +101,22 @@ def run(command, mode, isolated=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runner", type=Path)
-    parser.add_argument("mode", choices=("up", "q4", "q6", "stripe"))
+    parser.add_argument("mode", choices=("up", "q4", "q6", *G32_MODES))
     parser.add_argument("candidate", type=Path,
-                        help="Replacement GDP file or kernels directory, or a complete Stripe MSL source")
+                        help="Replacement GDP file or kernels directory, or a complete Stripe or Six MSL source")
     parser.add_argument("--isolated", action="store_true",
                         help="Run each arm in a fresh process and check the FP32 digest before ranking")
     parser.add_argument("--stripe-data", nargs=2, type=Path, metavar=("TRIAL", "CAPTURES"),
-                        help="Validated G32 directory and captured routes.txt/x.bin for Stripe")
+                        help="Validated G32 directory and captured routes.txt/x.bin for Stripe or Six")
     args = parser.parse_args()
-    if (args.mode == "stripe") != bool(args.stripe_data):
-        parser.error("--stripe-data TRIAL CAPTURES is required only for stripe")
+    if (args.mode in G32_MODES) != bool(args.stripe_data):
+        parser.error("--stripe-data TRIAL CAPTURES is required only for stripe or six")
     command = [ROOT / "scripts/run_safe.sh", args.runner.resolve(strict=True), "240", "16384",
                args.mode, ROOT, args.candidate.resolve(strict=True)]
     if args.stripe_data:
         command.extend(p.resolve(strict=True) for p in args.stripe_data)
     try:
-        best = run(command, args.mode, args.isolated or args.mode == "stripe")
+        best = run(command, args.mode, args.isolated or args.mode in G32_MODES)
     except (ValueError, RuntimeError) as error:
         raise SystemExit(str(error)) from error
     if len(best) != 2:

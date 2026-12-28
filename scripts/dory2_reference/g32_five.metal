@@ -43,7 +43,13 @@ static inline float dory2_g32_five_lane(
     // Issue exactly six physical waves even when neither codec ends on
     // a wave boundary. Full linear waves precede one mixed wave, unless
     // the row is entirely linear.
+#ifdef DORY2_G32_FINAL_WAVE
+    // A fully linear row can use all 16 slots of the paired tail.
+    // Capping the prefix makes the sixth unrolled body unreachable.
+    const uint full = min(linear_count & ~15u, 80u);
+#else
     const uint full = linear_count & ~15u;
+#endif
 #ifdef DORY2_G32_ROUTES
     // Each wave stays inside one aligned 16-group span, including
     // the rotation of the final Gaussian waves.
@@ -87,6 +93,9 @@ static inline float dory2_g32_five_lane(
             sum += dory2_g32_compact_linear(row, x, ids, group, part, scales);
 #endif
         }
+#ifdef DORY2_G32_FINAL_WAVE
+        else break;
+#endif
     }
 #else
     #pragma clang loop unroll(disable)
@@ -112,7 +121,7 @@ static inline float dory2_g32_five_lane(
     const uint r = linear_count - full;
 #ifdef DORY2_G32_PAIRED
     const float value = dory2_g32_tail_slot(row, x, ids, g, part, scales, slot < r);
-#ifdef DORY2_G32_DIRECT
+#if defined(DORY2_G32_DIRECT) || defined(DORY2_G32_FINAL_WAVE)
     if (r == 16u) return sum + value;
 #endif
     const float shifted = simd_shuffle(value, ushort((lane + 2u * r) & 31u));

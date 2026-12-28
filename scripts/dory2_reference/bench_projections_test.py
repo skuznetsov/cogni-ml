@@ -89,16 +89,16 @@ class IsolatedTests(unittest.TestCase):
 
     def test_stripe_launch_requires_captures_and_forces_isolation(self):
         paths = ["--stripe-data", ".", "."]
-        for mode, data in (("stripe", []), ("q4", paths), ("stripe", paths)):
+        for mode, data in (("stripe", []), ("six", []), ("q4", paths), ("stripe", paths), ("six", paths)):
             args = ["bench", __file__, mode, __file__, *data]
             with self.subTest(mode=mode, data=data), patch.object(bench.sys, "argv", args), \
                  patch.object(bench.sys, "stderr", io.StringIO()), \
                  patch.object(bench, "run", return_value={}) as run:
-                if mode == "stripe" and data:
+                if mode in ("stripe", "six") and data:
                     with self.assertRaisesRegex(SystemExit, "No eligible comparison"):
                         bench.main()
                     command, kind, isolated = run.call_args.args
-                    self.assertEqual((kind, isolated), ("stripe", True))
+                    self.assertEqual((kind, isolated), (mode, True))
                     self.assertEqual(command[-2:], [Path.cwd()] * 2)
                 else:
                     with self.assertRaises(SystemExit) as failure:
@@ -114,10 +114,11 @@ class IsolatedTests(unittest.TestCase):
         rows = [r.replace("calls=384", "calls=480").replace("calls=12288", "calls=12000")
                 for r in series() if "arm=candidate" in r]
         with patch.object(bench.gpu_clock, "summarize", return_value=(1398, 7, .90, 99)):
-            best = bench.best_samples(rows, [], "candidate", "stripe")
-            self.assertAlmostEqual(best["candidate"][0], 502000 / 12000)
+            for mode in ("stripe", "six"):
+                best = bench.best_samples(rows, [], "candidate", mode)
+                self.assertAlmostEqual(best["candidate"][0], 502000 / 12000)
+                with self.assertRaisesRegex(ValueError, "counts"):
+                    bench.best_samples([rows[0].replace("calls=480", "calls=479"), *rows[1:]],
+                                       [], "candidate", mode)
             with self.assertRaisesRegex(ValueError, "counts"):
                 bench.best_samples(rows, [], "candidate", "q4")
-            with self.assertRaisesRegex(ValueError, "counts"):
-                bench.best_samples([rows[0].replace("calls=480", "calls=479"), *rows[1:]],
-                                   [], "candidate", "stripe")
