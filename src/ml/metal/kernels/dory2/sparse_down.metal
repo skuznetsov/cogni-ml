@@ -103,33 +103,21 @@ kernel void dory2_sparse_down_mask(
     if (lane == 0u) masks[original] = all_blocks ? uint4(0xffffffu) : mask;
 }
 
-static inline void dory2_sparse_down_rows(
-    device const uchar *packed, device const float4 *x, device float *output,
-    device const uint4 *masks, device const float *gate, threadgroup float *partial,
+// One original reduction lane, with windows visited in ascending order.
+// The caller can schedule two lanes serially without merging their masks.
+static inline float dory2_sparse_down_lane(
+    device const uchar *p, device const float4 *x, device const uint4 *masks,
 #ifdef DORY2_SHARED_SPARSE_D
-    threadgroup ushort *shared_d,
+    threadgroup const ushort *shared_d,
+#else
+    device const half *scales,
 #endif
-    uint tile, uint lane, uint sg)
+    uint2 required, uint sg, uint lane)
 {
-    const uint2 required = reinterpret_cast<device const uint2*>(packed + 96u * DOWN_TILE_BYTES)[tile];
-    // One SIMD group per original reduction lane. Walk that lane's
-    // blocks in ascending order for 32 output channels at once.
     const uint ix = sg & 1u;
     const uint slot = sg / 2u;
-    device const uchar *p = packed + tile * DOWN_TILE_BYTES;
 #ifndef DORY2_COMPACT_SPARSE6
     device const uint *words = reinterpret_cast<device const uint*>(p) + sg * 24u * 4u * 32u;
-#endif
-#ifdef DORY2_SHARED_SPARSE_D
-    // Share one raw half per block and output row across the reduction
-    // lanes. All 32 SIMD groups reach this barrier, even for empty masks.
-    const uint tid = sg * 32u + lane;
-    device const ushort *d_bits = reinterpret_cast<device const ushort*>(
-        packed + tile * DOWN_TILE_BYTES + DOWN_D_OFFSET);
-    for (uint i = tid; i < 48u * 32u; i += 32u * 32u) shared_d[i] = d_bits[i];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-#else
-    device const half *scales = reinterpret_cast<device const half*>(p + DOWN_D_OFFSET);
 #endif
     float sum = 0.0f;
     const uint4 active_masks = masks[sg] | required[ix];
@@ -194,13 +182,54 @@ static inline void dory2_sparse_down_rows(
         }
         sum += d * (sums[0] * sc[0] + sums[1] * sc[1] + sums[2] * sc[2] + sums[3] * sc[3]);
     }
-    partial[sg * 32u + lane] = sum;
+    return sum;
+}
+
+static inline void dory2_sparse_down_rows(
+    device const uchar *packed, device const float4 *x, device float *output,
+    device const uint4 *masks, device const float *gate, threadgroup float *partial,
+#ifdef DORY2_SHARED_SPARSE_D
+    threadgroup ushort *shared_d,
+#endif
+    uint tile, uint lane, uint sg)
+{
+    const uint2 required = reinterpret_cast<device const uint2*>(packed + 96u * DOWN_TILE_BYTES)[tile];
+    device const uchar *p = packed + tile * DOWN_TILE_BYTES;
+#ifdef DORY2_SERIAL_SPARSE6
+    constexpr uint groups = 16u;
+#else
+    constexpr uint groups = 32u;
+#endif
+#ifdef DORY2_SHARED_SPARSE_D
+    // All groups reach this barrier even for empty masks.
+    const uint tid = sg * 32u + lane;
+    device const ushort *scales = reinterpret_cast<device const ushort*>(p + DOWN_D_OFFSET);
+    for (uint i = tid; i < 48u * 32u; i += groups * 32u) shared_d[i] = scales[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup const ushort *d = shared_d;
+#else
+    device const half *d = reinterpret_cast<device const half*>(p + DOWN_D_OFFSET);
+#endif
+    // One or two complete columns per SIMD group. The 32x32 partial
+    // tile and the order within each column stay identical.
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 32u / groups; ++i) {
+        const uint col = sg + groups * i;
+        partial[col * 32u + lane] = dory2_sparse_down_lane(p, x, masks, d, required, col, lane);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // Transpose back before simd_sum to keep the dense FP32 reduction.
     const float total = simd_sum(partial[lane * 32u + sg]);
+#ifdef DORY2_SERIAL_SPARSE6
+    const float total1 = simd_sum(partial[lane * 32u + sg + 16u]);
+#endif
     if (lane == 0u) {
         const uint dst = tile * 32u + sg;
         output[dst] = gate ? output[dst] + (1.0f + gate[dst]) * total : total;
+#ifdef DORY2_SERIAL_SPARSE6
+        const uint dst1 = dst + 16u;
+        output[dst1] = gate ? output[dst1] + (1.0f + gate[dst1]) * total1 : total1;
+#endif
     }
 }
 

@@ -6139,6 +6139,141 @@ passed all ten examples each for rebuilt Stripe, Fold and Fold with
 read-ahead. Repeat the comparisons after any change to the selector,
 packed layout, SIMD width, device, prompt or timing procedure.
 
+## GDP input and sparse Q6_K down on the same decode graph
+
+The M2 Max experiment started at `63d573a2` with first-active Q6_K,
+the frozen eight G32 Six views in Stripe layout and two full passes.
+The rebuilt control needed 11.7204 ms per generated token at its peak.
+Crossing 90 t/s requires saving over 0.609 ms, about 12.6% of the
+4.834 ms attributed to the two targets if everything else stays fixed.
+The timestamps below come from separate profiling runs.
+
+### Schedules and falsifiers
+
+* `-Ddory2_gdp_tile` transposes 16 streams of logical GDP tiles after
+  mapping 64 or 128 threads to the two-SIMD schedule. The mixed kernel
+  retains six-row Q6_K V tiles followed by Q4_K tiles. This tests whether
+  spacing neighboring workgroups farther apart improves weight access.
+* `-Ddory2_gdp_vecx` loads aligned float4 input fragments for the
+  grouped Q4_K and Q6_K kernels. The host already requires a 16-byte
+  aligned start and a 3,072-float stride. The sums for the Q4_K minimum
+  correction still consume elements in their original order.
+* `-Ddory2_serial_sparse6` assigns columns s and s+16 to the same SIMD
+  group. Each walks its own mask with the original physical product
+  slots. The same 32 × 32 partial tile is transposed across one barrier.
+  Both the capability check and the encoder use 512 threads for Q6_K
+  under this flag. Q4_K retains 1,024 threads. No weight bytes change.
+
+An earlier prototype paired the same lanes and walked their union to
+reuse the half scale d. In the saved 16-token Q4_K_M activation trace
+(416 sparse visits), 231,313 active lane windows became 138,686 union
+windows. Of those, 46,059 needed just one side. Nominal requests for d
+fell from 88,824,192 to 53,255,424 bytes per token. With the unchanged
+312,803,328 bytes of packed codes and scales the saving was 8.86%.
+This is a logical count on a different token history. Cache and DRAM
+traffic were not measured. The paired union made the residual kernel
+slower by about 1 ms per token. Its source stays in the experiment
+archive. The branch keeps one common block decoder for the independent
+schedules. All three new switches are off by default.
+
+### Isolated peak rates
+
+Each process ran one variant with one warmup and three timed 160-step
+greedy generations from the same 50-token code prompt, without drafting.
+Require three fresh GPU readings at or below 10% for each launch and
+timed pass. Rank only by the fastest wall rate with unrounded active
+GPU frequency at least 1,370 MHz, activity and coverage each at least
+70%, and valid sample delivery. GPU time is the union of command
+intervals from that same repeat. Each single change and each pair ran twice
+in opposite orders. Native Q4_K_M follows its own greedy history.
+
+| Arm | Eligible | Tokens/s | Active MHz | GPU ms/token | Remaining wall ms/token |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| previous | 3/3 | 83.887 | 1398.00 | 11.6818 | 0.2389 |
+| native | 3/3 | 85.029 | 1397.52 | 11.4034 | 0.3572 |
+| control | 5/6 | 85.321 | 1396.79 | 11.5929 | 0.1275 |
+| gdp | 3/6 | 84.601 | 1396.78 | 11.7011 | 0.1191 |
+| down | 2/6 | 77.528 | 1398.00 | 12.7639 | 0.1346 |
+| joint | 2/6 | 76.467 | 1391.77 | 12.9223 | 0.1553 |
+| vec | 3/6 | 85.127 | 1398.00 | 11.6246 | 0.1225 |
+| serial | 6/6 | 83.868 | 1398.00 | 11.8044 | 0.1191 |
+| both | 6/6 | 83.214 | 1398.00 | 11.8760 | 0.1412 |
+| final | 3/3 | 83.067 | 1398.00 | 11.9056 | 0.1329 |
+
+Here `previous` is the saved Six executable, `control` its rebuild,
+`gdp` the transpose, `down` the rejected union and `joint` their
+combination. The second experiment tests `vec`, `serial` and `both`.
+The last row repeats the second combination after removing the union
+prototype and sharing the lane decoder. The control process peaks
+were 83.229 and 85.321 t/s. The small difference between vector loads
+and control does not establish a ranking beyond this run.
+
+### Attribution in separate Metal commands
+
+Each row uses the fastest qualified instrumented repeat for that build.
+All columns after the clock are milliseconds per generated token.
+There were 17 all-Q4 and 17 mixed GDP calls, 26 mask dispatches,
+six plain Q6_K projections and 20 residual Q6_K projections per token.
+The table excludes other FFN down projections.
+
+| Arm | Active MHz | GDP Q4 | GDP mixed | Sparse Q6 mask | Plain down | Gated down | Total targeted |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| previous | 1398.00 | 1.28176 | 1.65392 | 0.10515 | 0.22276 | 1.62207 | 4.88567 |
+| control | 1398.00 | 1.26531 | 1.62191 | 0.11733 | 0.22135 | 1.60762 | 4.83351 |
+| gdp | 1398.00 | 1.28168 | 1.68853 | 0.10496 | 0.22167 | 1.61426 | 4.91111 |
+| down | 1398.00 | 1.26687 | 1.62167 | 0.11856 | 0.33256 | 2.60419 | 5.94385 |
+| joint | 1398.00 | 1.28031 | 1.68635 | 0.10451 | 0.33352 | 2.61081 | 6.01550 |
+| vec | 1398.00 | 1.26833 | 1.63010 | 0.10975 | 0.22190 | 1.61177 | 4.84184 |
+| serial | 1398.00 | 1.26622 | 1.62668 | 0.11535 | 0.23330 | 1.83882 | 5.08038 |
+| both | 1398.00 | 1.27453 | 1.64300 | 0.10492 | 0.23411 | 1.84739 | 5.10394 |
+
+The independent schedule recovers most of the time lost to the union,
+but gated down still takes longer than the control. Vector loads changed
+total GDP input time from 2.8872 to 2.8984 ms. On the control peak,
+159 of 159 following commands were committed before the previous GPU
+interval ended. Removing all uncovered wall time would still leave
+11.5929 ms of GPU work. None of the candidates warrants a default change.
+
+### Numerical checks and replay
+
+The two 161-row traces (code and story) matched all 42,205,184 FP32
+logits bitwise against the frozen Six reference for each timed Six
+build, including the cleaned combination. Checks also covered the
+eight view digests, generated IDs and final logit digest. Both combined
+prototypes and the final build reproduced the Six scores on both
+BF16 panels. The new prompts were fixed before scoring, with no
+identical or full-prefix overlap after removing the chat wrapper
+against 96 earlier prompts or one another.
+
+| BF16 comparison | Six top-1 | Q4_K_M top-1 | Six KL | Q4_K_M KL | Relative KL change, prompt bootstrap 95% |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Earlier 16 prompts | 867/907 | 870/907 | 0.02365089 | 0.02444781 | −3.26% [−9.76%, +2.61%] |
+| New 16 prompts | 886/945 | 886/945 | 0.02518972 | 0.02561593 | −1.66% [−6.33%, +2.75%] |
+
+Both KL intervals include zero. These tests support preservation on
+the checked inputs. They do not establish higher accuracy than Q4_K_M.
+
+The final sources passed 35 CPU examples and 13 release Metal examples
+in each of four builds (plain, first-active, vector plus serial with
+first-active, and a mixed 128-thread GDP build with packed signed Q6_K
+and shared scales). The offline g14s compute bodies of the four sparse
+entry points matched the measured independent schedule byte for byte
+in five switch combinations. Recheck on a change of compiler, GPU,
+model, view selection, layout or timing harness.
+
+Run from the repository root with the Metal bridge linked as above.
+Omit the two new flags to reproduce the first-active control.
+
+```sh
+s=scripts/dory2_reference
+flags=(-Ddory2_first_sparse6 -Ddory2_gdp_vecx -Ddory2_serial_sparse6)
+scripts/run_safe.sh "$(command -v crystal)" 240 9000 spec "${flags[@]}" \
+  spec/dory2_{sparse_tile,gdp_tile,q4_wave,gdp_compact,gdp_slim}_spec.cr \
+  "$s"/g32_{command_spans,stage_clock,stage_labels,six_fold,six_slim}_spec.cr
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 11000 spec \
+  --release "${flags[@]}" spec/dory2_quant_metal_spec.cr --link-flags "$LINK"
+```
+
 ## Checks
 
 ```sh

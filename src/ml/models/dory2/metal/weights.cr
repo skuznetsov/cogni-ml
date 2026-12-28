@@ -23,12 +23,15 @@ module ML::Dory2::Metal
     COMPACT6       = {{ flag?(:dory2_compact_sparse6) }}
     SHARED_D       = {{ flag?(:dory2_shared_sparse_d) }}
     FIRST6         = {{ flag?(:dory2_first_sparse6) }}
+    SERIAL6        = {{ flag?(:dory2_serial_sparse6) }}
+    GDP_VECX       = {{ flag?(:dory2_gdp_vecx) }}
+    GDP_TILE       = {{ flag?(:dory2_gdp_tile) }}
     UP_ROWS        = {{ flag?(:dory2_q4_up4) ? 4 : 2 }}
     GDP_ROWS       = {{ flag?(:dory2_q4_gdp4) ? 4 : 2 }}
     WAVE_UP        = {{ flag?(:dory2_wave_up) }}
     WAVE_GDP       = {{ flag?(:dory2_wave_gdp) }}
     WAVE_BROADCAST = {{ flag?(:dory2_wave_broadcast) }}
-    MODES          = {q4: Q4, q6: Q6, sparse4: SPARSE4, signed6: SIGNED6, compact6: COMPACT6, shared_d: SHARED_D, first6: FIRST6, up_rows: UP_ROWS, gdp_rows: GDP_ROWS, wave_up: WAVE_UP, wave_gdp: WAVE_GDP, wave_broadcast: WAVE_BROADCAST}
+    MODES          = {q4: Q4, q6: Q6, sparse4: SPARSE4, signed6: SIGNED6, compact6: COMPACT6, shared_d: SHARED_D, first6: FIRST6, gdp_tile: GDP_TILE, serial6: SERIAL6, gdp_vecx: GDP_VECX, up_rows: UP_ROWS, gdp_rows: GDP_ROWS, wave_up: WAVE_UP, wave_gdp: WAVE_GDP, wave_broadcast: WAVE_BROADCAST}
     Q6_MV          = Q6 ? "dory2_mv_q6_k_packed" : "simd_mv_q6k_f32_packed"
   end
 
@@ -59,9 +62,10 @@ module ML::Dory2::Metal
     private SIGNED6_PREFIX  = DecodeUnpack::SIGNED6 ? "#define DORY2_SIGNED_SPARSE6 1\n" : ""
     private COMPACT6_PREFIX = DecodeUnpack::COMPACT6 ? "#define DORY2_COMPACT_SPARSE6 1\n" : ""
     private FIRST6_PREFIX   = DecodeUnpack::FIRST6 ? "#define DORY2_FIRST_SPARSE6 1\n" : ""
+    private SERIAL6_PREFIX  = DecodeUnpack::SERIAL6 ? "#define DORY2_SERIAL_SPARSE6 1\n" : ""
     private SHARED_D_PREFIX = DecodeUnpack::SHARED_D ? "#define DORY2_SHARED_SPARSE_D 1\n" : ""
     private SPARSE4_PREFIX  = DecodeUnpack::SPARSE4 ? "#define DORY2_FAST_SPARSE 1\n" : ""
-    SPARSE_DOWN     = SIGNED6_PREFIX + COMPACT6_PREFIX + SHARED_D_PREFIX + FIRST6_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/sparse_down.metal") }}
+    SPARSE_DOWN     = SIGNED6_PREFIX + COMPACT6_PREFIX + SHARED_D_PREFIX + FIRST6_PREFIX + SERIAL6_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/sparse_down.metal") }}
     SPARSE_Q4_DOWN  = SPARSE4_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/sparse_q4_down.metal") }}
     # Q4_K retains 128 code bytes, four half-scale bytes and 16 expanded
     # scale/minimum bytes per block, plus four flags per 32-row tile.
@@ -258,8 +262,14 @@ module ML::Dory2::Metal
       end
     end
 
-    # The kernel transposes one 32-by-32 tile of partial sums per group.
-    SPARSE_THREADS = 32 * 32
+    # All layouts transpose 32x32 partial sums. Paired Q6_K assigns two
+    # columns to each SIMD group while Q4_K always uses the full group.
+    SPARSE_THREADS    = 32 * 32
+    SPARSE_Q6_THREADS = DecodeUnpack::SERIAL6 ? 16 * 32 : SPARSE_THREADS
+
+    def self.sparse_threads(q4 : Bool) : Int32
+      q4 ? SPARSE_THREADS : SPARSE_Q6_THREADS
+    end
 
     # Pack selected physical FFNs once, including both uses in the loop.
     # The original GGUF remains available for prefill and strict projection.
@@ -299,10 +309,10 @@ module ML::Dory2::Metal
         mask = ML::Metal::PipelineCache.get_or_compile(q4 ? "dory2_sparse_q4_down_mask" : "dory2_sparse_down_mask", source)
         gated = ML::Metal::PipelineCache.get_or_compile(q4 ? "dory2_sparse_q4_down_residual" : "dory2_sparse_down_residual", source)
         return unless {pack, mask}.all? { |p| p.thread_execution_width == 32 && p.max_total_threads_per_threadgroup >= 32 } &&
-                      gated.thread_execution_width == 32 && gated.max_total_threads_per_threadgroup >= SPARSE_THREADS
+                      gated.thread_execution_width == 32 && gated.max_total_threads_per_threadgroup >= Weights.sparse_threads(q4)
         unless q4
           down = ML::Metal::PipelineCache.get_or_compile("dory2_sparse_down", source)
-          return unless down.thread_execution_width == 32 && down.max_total_threads_per_threadgroup >= SPARSE_THREADS
+          return unless down.thread_execution_width == 32 && down.max_total_threads_per_threadgroup >= SPARSE_Q6_THREADS
         end
         buffer = ML::MetalBuffer.new(size, ML::StorageMode::Private)
       rescue

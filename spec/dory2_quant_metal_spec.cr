@@ -8,9 +8,11 @@ require "spec"
   # were already in the process cache before the example started.
   struct ML::Metal::ComputeEncoder
     getter dory2_spec_groups : {Int32, Int32, Int32}?
+    getter dory2_spec_threads : {Int32, Int32, Int32}?
 
     def dispatch_threadgroups(threadgroup_count : {Int32, Int32, Int32}, threadgroup_size : {Int32, Int32, Int32}) : self
       @dory2_spec_groups = threadgroup_count
+      @dory2_spec_threads = threadgroup_size
       previous_def
     end
 
@@ -278,6 +280,15 @@ require "spec"
     end
   end
 
+  private def qcheck_sparse_dispatch(op, q4 : Bool, gated : Bool) : Nil
+    kernel = gated ? "dory2_sparse_down_residual" : "dory2_sparse_down"
+    kernel = "dory2_sparse_q4_down_residual" if q4
+    threads = !q4 && {{ flag?(:dory2_serial_sparse6) }} ? 512 : 1024
+    op.encoder.dory2_spec_pipeline_name.should eq(kernel)
+    op.encoder.dory2_spec_groups.should eq({96, 1, 1})
+    op.encoder.dory2_spec_threads.should eq({threads, 1, 1})
+  end
+
   private def qsparse_case(weights, name : String, kind : Symbol, count : Int32, mode : Symbol) : Nil
     buffers = [] of ML::MetalBuffer
     begin
@@ -306,8 +317,10 @@ require "spec"
       cmd = ML::Metal::CommandBuffer.new
       enc = ML::Metal::ComputeEncoder.new(cmd)
       begin
-        ML::Dory2::Metal::Ops.new(enc, weights, strict_prefill: mode == :strict,
-          tile_scratch: masks, decode_rows: count > 1).project(name, input, actual)
+        op = ML::Dory2::Metal::Ops.new(enc, weights, strict_prefill: mode == :strict,
+          tile_scratch: masks, decode_rows: count > 1)
+        op.project(name, input, actual)
+        qcheck_sparse_dispatch(op, false, false) if mode == :normal
         ML::Dory2::Metal::Ops.new(enc, weights, strict_prefill: true).project(name, input, expected)
       ensure
         enc.end_encoding
@@ -388,6 +401,7 @@ require "spec"
         else
           used = op.ffn_down_residual?(name, input, actual, gate)
           used.should eq(q4 ? mode == :normal : mode != :strict)
+          qcheck_sparse_dispatch(op, q4, true) if mode == :normal
           strict.project(name, input, delta)
           strict.map("dory2_residual", actual, delta, gate) unless used
           strict.map("dory2_residual", expected, delta, gate)

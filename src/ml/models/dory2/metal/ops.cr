@@ -37,6 +37,8 @@ module ML::Dory2::Metal
     GDP_DECODE_THREADS = {{ flag?(:dory2_gdp_quad) ? 128 : 64 }}
     private ROWS_PREFIX        = "#define DORY2_UP_Q4_ROWS #{DecodeUnpack::UP_ROWS}\n#define DORY2_GDP_Q4_ROWS #{DecodeUnpack::GDP_ROWS}\n"
     private GDP_PREFIX         = GDP_DECODE_THREADS == 128 ? "#define DORY2_GDP_QUAD 1\n" : ""
+    private GDP_VECX_PREFIX    = DecodeUnpack::GDP_VECX ? "#define DORY2_GDP_VECX 1\n" : ""
+    private GDP_TILE_PREFIX    = DecodeUnpack::GDP_TILE ? "#define DORY2_GDP_TILE 1\n" : ""
     private Q4_PREFIX          = DecodeUnpack::Q4 ? "#define DORY2_FAST_Q4 1\n" : ""
     private Q6_PREFIX          = DecodeUnpack::Q6 ? "#define DORY2_FAST_Q6 1\n" : ""
 
@@ -59,7 +61,7 @@ module ML::Dory2::Metal
     private WAVE_PREFIX = (DecodeUnpack::WAVE_UP ? "#define DORY2_WAVE_UP 1\n" : "") +
                           (DecodeUnpack::WAVE_GDP ? "#define DORY2_WAVE_GDP 1\n" : "") +
                           (DecodeUnpack::WAVE_BROADCAST ? "#define DORY2_WAVE_BROADCAST 1\n" : "")
-    private GDP_MV    = Q4_PREFIX + Q4_MV + "\n" + Q6_DECODE_MV + "\n" + GDP_PREFIX + GDP_FORMAT + GDP_SLIM_FORMAT + ROWS_PREFIX + WAVE_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
+    private GDP_MV    = Q4_PREFIX + Q4_MV + "\n" + Q6_DECODE_MV + "\n" + GDP_PREFIX + GDP_VECX_PREFIX + GDP_TILE_PREFIX + GDP_FORMAT + GDP_SLIM_FORMAT + ROWS_PREFIX + WAVE_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
     private QUANT_MM  = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/quant_prefill.metal") }}
     private FLASH     = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_prefill.metal") }}
     private FLASH_GQA = "#define DORY2_GQA_PREFILL 1\n" + FLASH
@@ -408,13 +410,14 @@ module ML::Dory2::Metal
       @encoder.dispatch_threadgroups({32, 1, 1}, {32, 1, 1})
       kernel = gate ? "dory2_sparse_down_residual" : "dory2_sparse_down"
       kernel = "dory2_sparse_q4_down_residual" if q4
-      set_simd_pipeline(kernel, source, Weights::SPARSE_THREADS)
+      threads = Weights.sparse_threads(q4)
+      set_simd_pipeline(kernel, source, threads)
       packed.bind(@encoder, 0)
       input.bind(@encoder, 1)
       output.bind(@encoder, 2, gate ? ML::Metal::BufferAccess::ReadWrite : ML::Metal::BufferAccess::Write)
       scratch.bind(@encoder, 3)
       gate.try &.bind(@encoder, 4)
-      @encoder.dispatch_threadgroups({3072 // 32, 1, 1}, {Weights::SPARSE_THREADS, 1, 1})
+      @encoder.dispatch_threadgroups({3072 // 32, 1, 1}, {threads, 1, 1})
       true
     end
 

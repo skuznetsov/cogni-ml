@@ -27,11 +27,27 @@ static inline void dory2_q4_fixed(
     float sumf[Rows] = {};
     for (uint wave = 0u; wave < Width / 1024u; ++wave) {
         float4 sumy = {0.f, 0.f, 0.f, 0.f};
-        FOR_UNROLL for (short i = 0; i < 8; ++i) {
-            yl[i+0] = y4[i+  0]; sumy[0] += yl[i+0];
-            yl[i+8] = y4[i+ 32]; sumy[1] += yl[i+8];
-            yh[i+0] = y4[i+128]; sumy[2] += yh[i+0];
-            yh[i+8] = y4[i+160]; sumy[3] += yh[i+8];
+#ifdef DORY2_GDP_VECX
+        if (Grouped) {
+            // GDP input rows and lane offsets are 16-byte aligned.
+            device const float4* yv = reinterpret_cast<device const float4*>(y4);
+            const float4 lo0 = yv[0], lo1 = yv[8], hi0 = yv[32], hi1 = yv[40];
+            const float4 lo0b = yv[1], lo1b = yv[9], hi0b = yv[33], hi1b = yv[41];
+            FOR_UNROLL for (short i = 0; i < 8; ++i) {
+                yl[i+0] = i < 4 ? lo0[i] : lo0b[i-4]; sumy[0] += yl[i+0];
+                yl[i+8] = i < 4 ? lo1[i] : lo1b[i-4]; sumy[1] += yl[i+8];
+                yh[i+0] = i < 4 ? hi0[i] : hi0b[i-4]; sumy[2] += yh[i+0];
+                yh[i+8] = i < 4 ? hi1[i] : hi1b[i-4]; sumy[3] += yh[i+8];
+            }
+        } else
+#endif
+        {
+            FOR_UNROLL for (short i = 0; i < 8; ++i) {
+                yl[i+0] = y4[i+  0]; sumy[0] += yl[i+0];
+                yl[i+8] = y4[i+ 32]; sumy[1] += yl[i+8];
+                yh[i+0] = y4[i+128]; sumy[2] += yh[i+0];
+                yh[i+8] = y4[i+160]; sumy[3] += yh[i+8];
+            }
         }
         for (short row = 0; row < Rows; ++row) {
             const uint block = wave * 4u + ix;
@@ -191,12 +207,25 @@ static inline void dory2_v_q6_packed(
     float yl[16];
     for (uint i = ix; i < blocks; i += 2u) {
         device const float* y = x + i * 256u + yoff;
+#ifdef DORY2_GDP_VECX
+        // This helper is exclusive to GDP. Its input offset, token stride,
+        // and yoff are multiples of 16 bytes.
+        device const float4* yv = reinterpret_cast<device const float4*>(y);
+        const float4 y0 = yv[0], y1 = yv[8], y2 = yv[16], y3 = yv[24];
+        FOR_UNROLL for (short l = 0; l < 4; ++l) {
+            yl[4*l + 0] = y0[l];
+            yl[4*l + 1] = y1[l];
+            yl[4*l + 2] = y2[l];
+            yl[4*l + 3] = y3[l];
+        }
+#else
         FOR_UNROLL for (short l = 0; l < 4; ++l) {
             yl[4*l + 0] = y[l + 0];
             yl[4*l + 1] = y[l + 32];
             yl[4*l + 2] = y[l + 64];
             yl[4*l + 3] = y[l + 96];
         }
+#endif
         FOR_UNROLL for (short row = 0; row < 3; ++row) {
             device const uchar* row_base = weights + (first + uint(row)) * row_bytes;
             device const uchar* p;
@@ -292,6 +321,17 @@ kernel void dory2_gdp_decode(
     // All six projections contain an even number of tiles in both formats.
     group.y = group.y * 2u + (uint(simd) >> 1u);
     simd = simd & 1u;
+#endif
+#ifdef DORY2_GDP_TILE
+    // Transpose 16 streams of logical tiles. This spreads neighboring
+    // threadgroups over distant rows and projection boundaries while
+    // retaining the original per-tile lane mapping and arithmetic.
+    constexpr uint q4_tile = 2u * DORY2_GDP_Q4_ROWS;
+    constexpr uint tile_count = VQ6
+        ? 9216u / 6u + (1536u + 512u + 3072u + 96u + 288u) / q4_tile
+        : 14720u / q4_tile;
+    static_assert(tile_count % 16u == 0u, "GDP tile transpose requires complete stripes");
+    group.y = (group.y & 15u) * (tile_count / 16u) + (group.y >> 4u);
 #endif
     input += token * 3072u;
     mixed += token * 11264u;
