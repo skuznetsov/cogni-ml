@@ -5310,6 +5310,272 @@ repeat the comparisons after changing the model, calibration corpus,
 selection, loader or kernels. Repeat timing after a device, compiler or
 driver change.
 
+## Fitting Q4_K V against both GDP block outputs
+
+The previous fit reduced V projection error while losing teacher agreement
+to ordinary Q4_K on the same four matrices. This experiment changes the
+offline objective. It keeps Six 8, the Q4_K layout and the existing Metal
+kernels. Only the codes in selected V rows can change. The fitted directory
+uses the same optional overlay as the preceding experiment.
+
+### What the fitter minimizes
+
+`gdp_block_inputs.cr` uses a diagnostic hook on BF16 prefill. It captures
+each complete normalized input sequence from position zero and the
+`ssm_out` result before scratch reuse. The target is the GDP contribution
+to the residual, multiplied by `1 + gate` where modulation is present.
+The incoming hidden stream is common to the two sides and is excluded
+from the normalization. The FP32 gate multiplication is reconstructed
+from the captured tensors, before adding the residual. This is a local
+objective with frozen BF16 inputs. Errors arriving from earlier quantized
+layers only enter the subsequent full-graph comparison.
+
+`gdp_block_replay.cr` starts with fresh convolution and recurrence state
+for each prompt and logical visit. It runs the native input projections,
+GDP core and output projection on Metal. A short suffix would discard
+the prefix state, so the capture takes complete prompts of 1 to 256
+tokens. The BF16 replay must reproduce every captured target bit for bit.
+For quantized replays all non-V weights come from the same Q4_K_M model.
+
+One choice controls 384 recurrent channels in each of three 3072-row
+steps of a physical V matrix. This keeps each normalization group intact.
+Each selected row includes all 1728 bytes of codes and quantization
+parameters. The fitter requires identical Q4_K headers across alternatives.
+The four repeated matrices share their choices across both visits
+(14/38, 25/49, 30/54 and 35/59). All 13 matrices cover 17 logical visits.
+
+Let `B` be the measured output with ordinary Q4_K V, `T` the BF16 target,
+`Y` the recurrent output before `ssm_out`, `W` the quantized output
+projection decoded to FP32 and `D` the effective gate. For group `g`,
+candidate `k` and choices `c`, the fitter uses
+
+```text
+delta[g,k] = ((Y[k][:,g] - Y[0][:,g]) @ W[:,g].T) * D
+loss(c) = mean_prompt,visit ||B + sum_g delta[g,c[g]] - T||² / ||T||²
+```
+
+The loss weights each prompt and logical visit equally within a physical
+matrix. The FP64 Gram matrix retains interactions between groups after
+the dense projection. The solver enumerates all assignments in batches
+of 8192 with zero penalty here. This search is exhaustive for the
+quadratic model. Metal reduction order can change a close comparison.
+`--replay` recomputes the chosen bytes, checks each pre-projection
+group bit for bit, bounds relative L2 reconstruction error at 0.00002
+and rejects any matrix whose measured training loss exceeds the best
+uniform candidate beyond 1e-12.
+
+### Local experiment
+
+The same eight prompts as in the previous experiment supplied the
+V candidates. Eight different prompts (578 tokens) supplied the block
+objective. Another eight (565 tokens) supplied 136 evaluation pairs.
+Four of those eight also served for subset selection. Repeated capture
+and a release rebuild reproduced the inputs and targets byte for byte.
+All 272 BF16 replay outputs matched. The scores below are measured
+relative squared errors of the gated GDP contribution on the evaluation
+pairs. The repeated columns use 32 pairs each.
+
+| V policy | All visits | Repeated, pass 1 | Repeated, pass 2 |
+| --- | ---: | ---: | ---: |
+| Original Q6_K | 0.004679074 | 0.003399511 | 0.003614190 |
+| Ordinary Q4_K | 0.006165292 | 0.004602163 | 0.004919491 |
+| BF16 anchor, ridge 12 | 0.005688129 | 0.004182784 | 0.004407729 |
+| Four-way block fit | 0.005687499 | 0.004182784 | 0.004407729 |
+| Five-way block fit | 0.005688398 | 0.004174879 | 0.004405082 |
+
+The primary bank contained ordinary Q4_K, BF16 ridge 12, Q4_K ridge 4
+and Q4_K ridge 0.02 from the preceding study. The solver evaluated
+65,536 combinations per matrix. Of 104 groups, 102 kept BF16 ridge 12.
+Group 6 of layer 0 used Q4_K ridge 4 and group 3 of layer 41 used ordinary
+Q4_K (zero-based). None of the repeated groups changed. Measured error
+fell 7.75% versus ordinary Q4_K and only 0.011% versus uniform ridge 12.
+
+Before measuring either fitted policy on the full graph panel, a second
+bank replaced the unused weak penalty with BF16 ridge 4 and added BF16
+ridge 36. The 390,625 assignments per matrix yielded 60 groups at ridge
+12, 39 at ridge 4 and five at ridge 36. The calibration mean fell 0.307%
+versus uniform ridge 12. On separate inputs, 19 of 32 repeated groups
+changed policy, reducing the two pass means by 0.189% and 0.060%.
+The late-layer mean rose 0.132% and the overall mean rose 0.005%.
+The largest relative L2 discrepancy between predicted and measured
+mixed outputs was below 2.1e-6 over both searches. All selected groups
+matched their source before the dense projection, bit for bit.
+
+### Full-graph comparison
+
+All 13 matrices were the primary test. The four-way early subset
+(0, 2, 4, 9) advanced separately with the lowest KL of four subsets
+on the four screening prompts. Its KL was 0.036185322 against 0.038020194
+for Q4_K_M, with 230 versus 232 top-1 matches. The other subsets were
+the repeated layers, the late layers and all single-visit layers.
+The five-way fit was tested on all 13 without a new subset search.
+
+The graph panel adds eight new prompts to the previous 36. It uses
+the same BF16 continuations, up to 64 scored positions per prompt,
+with position-weighted forward KL. Previous controls reuse checked
+scores from the same release binaries and teacher references. The
+new eight are shown separately because the other prompts have been
+used to evaluate earlier experiments.
+
+| Policy | Top-1 / 2755 | KL on 44 | Top-1 / 504 | KL on new 8 |
+| --- | ---: | ---: | ---: | ---: |
+| Native Q4_K_M | 2536 | 0.033900092 | 467 | 0.026730104 |
+| Six 8, unchanged V | 2539 | 0.033494382 | 465 | 0.027357083 |
+| Ordinary, early | 2545 | 0.033551852 | 466 | 0.027493909 |
+| Ridge 12, early | 2542 | 0.033659694 | 466 | 0.027462832 |
+| Four-way, early | 2542 | 0.033625686 | 466 | 0.027439446 |
+| Ordinary, all | 2540 | 0.035426367 | 467 | 0.028300764 |
+| Ridge 12, all | 2545 | 0.034970636 | 467 | 0.028188003 |
+| Four-way, all | 2542 | 0.034949255 | 466 | 0.028151466 |
+| Five-way, all | 2548 | 0.034883328 | 470 | 0.028360267 |
+
+The four-way early subset retained six more teacher IDs than Q4_K_M
+and reduced KL by 0.81% overall. Dropping any one prompt preserved
+both signs. On the new eight alone it lost one ID and raised KL by
+2.65%. The ordinary early control retained three more IDs and achieved
+lower KL than the four-way early subset. Removing any single prompt
+from the 44 preserved this disadvantage. The four-way all-layer fit
+improved both aggregate measures versus ordinary all-layer Q4_K but
+raised KL 3.10% versus Q4_K_M.
+
+The five-way fit had the most top-1 matches, including three more
+than Q4_K_M on the new prompts. Against ordinary all-layer Q4_K
+it gained eight matches and reduced KL by 1.53% overall. Against
+uniform ridge 12 it gained three matches and reduced KL by 0.25%,
+but removing one prompt could reverse the KL gain. Against Q4_K_M
+its KL rose 2.90% overall and 6.10% on the new eight. Both increases
+survived removing any one prompt from the respective panels.
+The joint requirement of lower KL and higher top-1 agreement rules
+out both all-layer fits. Keep the early subset experimental too,
+given the ordinary control and the reversal on new prompts.
+
+### Separate two-pass generation runs
+
+Each process used the same release binary, the first-pass sparse
+Q6_K path and one policy. One warmup preceded three measurements
+of 160 greedy steps after prefill, without drafting. Each launch and
+timed window required three fresh GPU utilization samples at or below
+10%. CPU utilization was unrestricted. Only the fastest eligible wall
+run per policy is shown. Eligibility required at least 1370 active MHz
+before rounding, 70% clock coverage and 70% GPU busy time. GPU ms/step
+is the union of command intervals from that same run.
+
+| Six 8 V policy | Eligible | Best t/s | Active MHz | GPU ms/step |
+| --- | ---: | ---: | ---: | ---: |
+| Unchanged | 3/6 | 84.968 | 1397.14 | 11.6136 |
+| Ordinary, early | 2/6 | 83.319 | 1384.40 | 11.7541 |
+| Four-way, early | 3/6 | 85.312 | 1390.86 | 11.5830 |
+| Ordinary, all | 1/9 | 84.987 | 1397.67 | 11.5167 |
+| Ridge 12, all | 3/6 | 85.470 | 1387.34 | 11.4341 |
+| Four-way, all | 2/6 | 87.045 | 1393.56 | 11.3282 |
+| Five-way, all | 3/6 | 85.911 | 1393.89 | 11.3819 |
+
+One additional Six 8 control series was discarded because frequency
+samples arrived together near a measured interval. Only one of nine
+ordinary all-layer runs qualified. Three of those nine lacked valid
+clock data. Every run in the second four-way all-layer series fell
+below 1370 MHz, so its best result comes from the first series.
+
+The fastest eligible run took 11.4883 ms per token. Metal commands
+covered 11.3282 ms of that interval. Even eliminating all other time
+would leave 0.2171 ms of GPU work above the 11.1111 ms budget for
+90 t/s. No policy reached the speed target.
+
+The 161 code IDs matched unchanged Six 8 for both early policies,
+ordinary all-layer Q4_K and the five-way fit. The four-way all-layer
+fit and ridge 12 agreed with each other and diverged from Six 8 at
+token 48. Different continuations can change the amount of sparse
+work. Small differences in the best times also depend on run count
+and frequency. The mixtures reuse the same kernels and weight extent
+as ordinary Q4_K at the same selection. Early overlays save 29,196,288
+bound bytes per step and full overlays save 124,084,224. These figures
+do not measure physical memory traffic.
+
+Separate code and story replays reproduced all 42,205,184 FP32 logits
+per mixed policy bit for bit. This checks repeatability within a policy.
+The graph scores above measure changes between policies. The release
+CLI reproduced the four-way all-layer code IDs. The CPU checks passed
+20 Python tests and 74 Crystal examples. The grouped Metal projection
+test passed on the four-way all-layer overlay. A boundary check matched
+all 17 BF16 outputs on each of a 256-token and a one-token prompt,
+in that order, with a session reset between them.
+
+### Reproducing the block fit
+
+Continue from the preceding V experiment with the BF16 ridge-12 fit
+in `$OUT/v`. Use new output directories for each invocation. Keep `P`
+outside the capture directories. Prompt arguments to the two fitters
+are basenames. The capture takes paths. Run Metal jobs one at a time
+after the idle check described above.
+
+```sh
+for tool in gdp_block_inputs gdp_block_replay
+do
+  scripts/run_safe.sh "$(command -v crystal)" 300 8800 build --release \
+    -Ddory2_first_sparse6 "$s/$tool.cr" --link-flags "$LINK" -o "$OUT/$tool"
+done
+cal=(block{1,2,3,4,5,6,7,8}.ids)
+ev=({select1,select2,audit1,audit2,test1,test2,winds,stamps}.ids)
+scripts/run_safe.sh "$OUT/gdp_block_inputs" 900 16000 \
+  "$DORY2_GGUF" "$DORY2_Q4_GGUF" "$OUT/capture" \
+  "$P/"block{1,2,3,4,5,6,7,8}.ids \
+  "$P/"{select1,select2,audit1,audit2,test1,test2,winds,stamps}.ids
+make_v_candidate() {
+  scripts/run_safe.sh "$(command -v python3)" 1200 9000 -B "$s/gdp_v_pack.py" fit \
+    --fitter "$OUT/fit" --library "$GGML" --inputs "$OUT/inputs" \
+    --matrices "$OUT/matrices" --output "$OUT/$1" --anchor "$2" \
+    --ridge "$3" --passes "$4" --train "${train[@]}" --evaluate "${eval_ids[@]}"
+}
+make_v_candidate damped plain 4 1
+make_v_candidate weak plain 0.02 2
+make_v_candidate r4 bf16 4 1
+make_v_candidate r36 bf16 36 1
+replay_gdp_block() {
+  local model="$1" output="$2"
+  shift 2
+  scripts/run_safe.sh "$OUT/gdp_block_replay" 900 16000 \
+    "$model" "$OUT/capture" "$OUT/$output" "$@"
+}
+replay_gdp_block "$DORY2_GGUF" teacher
+replay_gdp_block "$DORY2_Q4_GGUF" q6
+replay_gdp_block "$DORY2_Q4_GGUF" ordinary "$OUT/v/plain"
+replay_gdp_block "$DORY2_Q4_GGUF" anchor "$OUT/v/fit"
+for name in damped weak r4 r36
+do
+  replay_gdp_block "$DORY2_Q4_GGUF" "trial-$name" "$OUT/$name/fit"
+done
+fit_gdp_block() {
+  scripts/run_safe.sh "$(command -v python3)" 1200 7800 -B "$s/gdp_block_fit.py" \
+    --inputs "$OUT/capture" --teacher "$OUT/teacher" --q6 "$OUT/q6" \
+    --train "${cal[@]}" --evaluate "${ev[@]}" \
+    --candidate "$OUT/ordinary" "$OUT/v/plain" \
+    --candidate "$OUT/anchor" "$OUT/v/fit" \
+    --candidate "$OUT/trial-damped" "$OUT/damped/fit" "$@"
+}
+for name in four five
+do
+  bank=(--candidate "$OUT/trial-weak" "$OUT/weak/fit")
+  if [ "$name" = five ]; then
+    bank=(--candidate "$OUT/trial-r4" "$OUT/r4/fit" \
+          --candidate "$OUT/trial-r36" "$OUT/r36/fit")
+  fi
+  fit_gdp_block "${bank[@]}" --output "$OUT/$name"
+  replay_gdp_block "$DORY2_Q4_GGUF" "mixed-$name" "$OUT/$name/fit"
+  fit_gdp_block "${bank[@]}" --replay "$OUT/$name/fit" "$OUT/mixed-$name" \
+    --output "$OUT/check-$name"
+done
+python3 -B "$s/gdp_v_pack.py" subset "$OUT/four/fit" "$OUT/block-early" 0 2 4 9
+scripts/run_safe.sh "$OUT/compare_gdp_v" 600 17100 \
+  "$OUT/v/plain" "$OUT/four/fit" 64 "$SIX8_DIR" "$P/"{select1,select2,audit1,audit2}.ids
+python3 -B -m unittest discover -s "$s" -p 'gdp_*_test.py'
+```
+
+Use the comparison tool on disjoint prompts with the matching ordinary
+and fitted sets. For timing, supply each overlay separately to the
+single-policy profiler above. Omitting the overlay restores the original
+V tensors. Refitting and a new full-graph comparison are necessary if
+the inputs, candidate bank, GDP grouping, gate, model or kernels change.
+
 ## Checks
 
 ```sh
