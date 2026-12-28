@@ -9,6 +9,24 @@
 #error "Dory2 GDP wave and compact Q4 layouts are mutually exclusive"
 #endif
 
+#if defined(DORY2_PAIR_UP) || defined(DORY2_PAIR_GDP)
+// Load both native rows before consuming the input or starting either dot.
+// Each row retains the original Q4_K header and two code slices.
+struct Dory2Q4PairBlock {
+    uint4 header;
+    uint2 q1;
+    uint2 q2;
+};
+
+static inline Dory2Q4PairBlock dory2_q4_pair_load(device const uchar* p, uint lane) {
+    Dory2Q4PairBlock block;
+    block.header = *reinterpret_cast<device const uint4*>(p);
+    block.q1 = *reinterpret_cast<device const uint2*>(p + 16u + (lane % 8u) * 8u);
+    block.q2 = *reinterpret_cast<device const uint2*>(p + 80u + (lane % 8u) * 8u);
+    return block;
+}
+#endif
+
 // Four octets visit four 256-value Q4_K blocks per iteration. Reuse the
 // same input fragment and minima sums across Rows independent reductions.
 // Match the FP32 expression and lane order of simd_mv_q4k_f32_impl.
@@ -17,6 +35,17 @@ static inline void dory2_q4_fixed(
     device const uchar* weights, device const float* x, device float* out,
     uint group, ushort lane, ushort simd) {
     static_assert(Width % 1024u == 0u, "Q4_K waves require four complete blocks");
+#if defined(DORY2_PAIR_UP) || defined(DORY2_PAIR_GDP)
+    // Packed layouts keep their own addressing. Pair scheduling is native-only.
+    constexpr bool use_pair = Width == 3072u && Rows == 2 && (false
+#if defined(DORY2_PAIR_UP) && !defined(DORY2_WAVE_UP)
+        || (Relu2 && !Grouped)
+#endif
+#if defined(DORY2_PAIR_GDP) && !defined(DORY2_WAVE_GDP) && !defined(DORY2_GDP_COMPACT)
+        || Grouped
+#endif
+    );
+#endif
     const uint first_row = (group * 2u + uint(simd)) * Rows;
     const uint ix = uint(lane) / 8u;
     const uint iq = (uint(lane) % 8u) / 4u;
@@ -26,6 +55,14 @@ static inline void dory2_q4_fixed(
     float yl[16], yh[16];
     float sumf[Rows] = {};
     for (uint wave = 0u; wave < Width / 1024u; ++wave) {
+#if defined(DORY2_PAIR_UP) || defined(DORY2_PAIR_GDP)
+        Dory2Q4PairBlock pair[2];
+        if (use_pair) {
+            device const uchar* p = weights + first_row * row_bytes + (wave * 4u + ix) * 144u;
+            pair[0] = dory2_q4_pair_load(p, uint(lane));
+            pair[1] = dory2_q4_pair_load(p + row_bytes, uint(lane));
+        }
+#endif
         float4 sumy = {0.f, 0.f, 0.f, 0.f};
 #ifdef DORY2_GDP_VECX
         if (Grouped) {
@@ -82,6 +119,11 @@ static inline void dory2_q4_fixed(
 #endif
             } else
 #endif
+#if defined(DORY2_PAIR_UP) || defined(DORY2_PAIR_GDP)
+            if (use_pair) {
+                header = pair[row].header;
+            } else
+#endif
             {
 #ifdef DORY2_GDP_COMPACT
                 if (Grouped) {
@@ -113,11 +155,17 @@ static inline void dory2_q4_fixed(
             sc16[3] = ((c >> 4) & kmask2) | ((b & kmask3) >> 2);
 #endif
             const uint2 q1 =
+#if defined(DORY2_PAIR_UP) || defined(DORY2_PAIR_GDP)
+                use_pair ? pair[row].q1 :
+#endif
 #if defined(DORY2_WAVE_UP) || defined(DORY2_WAVE_GDP)
                 use_wave ? wave_q.xy :
 #endif
                 *reinterpret_cast<device const uint2*>(codes + (uint(lane) % 8u) * 8u);
             const uint2 q2 =
+#if defined(DORY2_PAIR_UP) || defined(DORY2_PAIR_GDP)
+                use_pair ? pair[row].q2 :
+#endif
 #if defined(DORY2_WAVE_UP) || defined(DORY2_WAVE_GDP)
                 use_wave ? wave_q.zw :
 #endif

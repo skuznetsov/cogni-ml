@@ -470,7 +470,177 @@ require "spec"
     end
   end
 
+  # Native Q4_K data with different headers and codes on adjacent rows. The
+  # row number also crosses the boundaries between the six GDP matrices.
+  private def qpair_weights(buffer : ML::MetalBuffer) : Nil
+    bytes = Bytes.new(buffer.contents.as(UInt8*), buffer.size.to_i32)
+    (bytes.size // 1728).times do |row|
+      12.times do |block|
+        p = row * 1728 + block * 144
+        d = 0x2000 + ((row * 7 + block * 13 + row // 256) & 0x3ff)
+        dm = 0x1800 + ((row * 19 + block * 3 + row // 64) & 0x3ff)
+        bytes[p] = (d & 255).to_u8
+        bytes[p + 1] = (d >> 8).to_u8
+        bytes[p + 2] = (dm & 255).to_u8
+        bytes[p + 3] = (dm >> 8).to_u8
+        12.times do |i|
+          bytes[p + 4 + i] = ((row * 29 + row // 8 * 17 + block * 47 + i * 61) & 255).to_u8
+        end
+        128.times do |i|
+          bytes[p + 16 + i] = ((row * 59 + row // 256 * 13 + block * 31 + i * 71 + (row ^ block ^ i) * 13) & 255).to_u8
+        end
+      end
+    end
+  end
+
+  private def qpair_input(n : Int32) : Array(Float32)
+    data = Array(Float32).new(2 * QPREFIX + n * 3072, QGUARD)
+    n.times do |t|
+      3072.times do |i|
+        data[QPREFIX + t * 3072 + i] = if t % 3 == 1
+                                       # Exercise both nibbles and the ends of
+                                       # each 256-element block independently.
+                                       (i % 32 == (t + i // 256) % 32 || i % 32 == 31) ? ((i // 32 + t) % 11 - 5).to_f32 / 7 : 0.0_f32
+                                     else
+                                       ((i * 71 + i // 13 * 19 + t * 101) % 509 - 254).to_f32 / 257
+                                     end
+      end
+    end
+    data
+  end
+
+  private def qpair_check(actual : Array(Float32), expected : Array(Float32), label : String, *, relu2 : Bool = false) : Nil
+    actual.each_with_index do |value, i|
+      reference = expected[i]
+      interior = i >= QPREFIX && i < actual.size - QPREFIX
+      if interior && reference == QGUARD
+        raise "#{label} ordinary GEMV did not write #{i}"
+      end
+      if relu2 && interior
+        reference = Math.max(reference, 0.0_f32)
+        reference *= reference
+      end
+      unless value.finite? && value.unsafe_as(UInt32) == reference.unsafe_as(UInt32)
+        raise "#{label} mismatch at #{i}"
+      end
+    end
+  end
+
+  # Compile the native layout in every configuration. Packed layouts have
+  # their own tests and intentionally bypass the paired native-row schedule.
+  private QPAIR_SOURCE =
+    ({{ flag?(:dory2_fast_q4) }} ? "#define DORY2_FAST_Q4 1\n" : "") +
+    ({{ flag?(:dory2_pair_up) }} ? "#define DORY2_PAIR_UP 1\n" : "") +
+    ({{ flag?(:dory2_pair_gdp) }} ? "#define DORY2_PAIR_GDP 1\n" : "") +
+    ({{ flag?(:dory2_gdp_vecx) }} ? "#define DORY2_GDP_VECX 1\n" : "") +
+    "#define DORY2_UP_Q4_ROWS {{ flag?(:dory2_q4_up4) ? 4 : 2 }}\n" +
+    "#define DORY2_GDP_Q4_ROWS {{ flag?(:dory2_q4_gdp4) ? 4 : 2 }}\n" +
+    {{ read_file("#{__DIR__}/../src/ml/metal/kernels/shared/gemm_q4k.metal") }} + "\n" +
+    {{ read_file("#{__DIR__}/../src/ml/metal/kernels/shared/gemm_q56k.metal") }} + "\n" +
+    {{ read_file("#{__DIR__}/../src/ml/metal/kernels/dory2/gdp_q4_decode.metal") }}
+
+  private def qpair_project(enc, pipeline, weight : ML::Dory2::View, input : ML::Dory2::View,
+                            output : ML::Dory2::View, rows : Int32) : Nil
+    enc.set_pipeline(pipeline)
+    weight.bind(enc, 0)
+    input.bind(enc, 1)
+    output.bind(enc, 2, ML::Metal::BufferAccess::Write)
+    enc.set_value(3072_u32, 3)
+    enc.set_value(rows.to_u32, 4)
+    enc.set_value(1_u32, 5)
+    enc.dispatch_threadgroups({rows // 4, 1, 1}, {64, 1, 1})
+  end
+
   describe "Dory2 native quantized Metal projections" do
+    it "matches native Q4_K GEMV for adjacent rows and routed GDP tokens" do
+      pending!("Set DORY2_GPU_TESTS=1") unless ENV["DORY2_GPU_TESTS"]? == "1"
+      lease = ML::Metal::ProcessLease.acquire
+      buffers = [] of ML::MetalBuffer
+      begin
+        # Avoid the global pipeline cache because this source deliberately
+        # selects native layout even in builds using a packed layout.
+        up = ML::Metal::ComputePipeline.new("dory2_mv_q4_k_relu2", QPAIR_SOURCE)
+        gdp = ML::Metal::ComputePipeline.new("dory2_gdp_q4_k_decode", QPAIR_SOURCE)
+        ordinary = ML::Metal::ComputePipeline.new("simd_mv_q4k_f32", QPAIR_SOURCE)
+        sizes = {9216, 1536, 512, 3072, 96, 288}
+        offsets = {0, 9216, 10752, 0, 0, 0}
+        weights = ML::MetalBuffer.new(14720_i64 * 1728)
+        buffers << weights
+        qpair_weights(weights)
+        matrices = [] of ML::Dory2::View
+        first = 0_i64
+        sizes.each do |rows|
+          matrices << ML::Dory2::View.new(weights, first * 1728, rows.to_i64 * 1728)
+          first += rows
+        end
+
+        # The up path is single-token. Use the same native bytes for the
+        # ordinary GEMV and apply ReLU squared after reading its result.
+        buffers << ML::MetalBuffer.from_array(qpair_input(1))
+        2.times { buffers << ML::MetalBuffer.from_array(Array(Float32).new(12288 + 2 * QPREFIX, QGUARD)) }
+        input = qrows(buffers[1], 1, 3072, 3072)
+        actual = qrows(buffers[2], 1, 12288, 12288)
+        reference = qrows(buffers[3], 1, 12288, 12288)
+        up_weights = ML::Dory2::View.new(weights, 0_i64, 12288_i64 * 1728)
+        cmd = ML::Metal::CommandBuffer.new
+        enc = ML::Metal::ComputeEncoder.new(cmd)
+        begin
+          enc.set_pipeline(up)
+          up_weights.bind(enc, 0)
+          input.storage.bind(enc, 1)
+          actual.storage.bind(enc, 2, ML::Metal::BufferAccess::Write)
+          enc.set_value(3072_u32, 3)
+          enc.set_value(12288_u32, 4)
+          enc.set_value(1_u32, 5)
+          enc.dispatch_threadgroups({1, 12288 // (2 * {{ flag?(:dory2_q4_up4) ? 4 : 2 }}), 1}, {64, 1, 1})
+          qpair_project(enc, ordinary, up_weights, input.storage, reference.storage, 12288)
+        ensure
+          enc.end_encoding
+        end
+        cmd.commit_and_wait
+        qpair_check(buffers[2].read(12288 + 2 * QPREFIX), buffers[3].read(12288 + 2 * QPREFIX), "FFN up", relu2: true)
+
+        # Odd and full verifier batches cover token stride and each matrix
+        # transition, including the separately pitched alpha and beta rows.
+        {1, 3, 8}.each do |n|
+          buffers << ML::MetalBuffer.from_array(qpair_input(n))
+          input_buffer = buffers.last
+          input = qrows(input_buffer, n, 3072, 3072)
+          start = buffers.size
+          {11264, 3072, 96, 288}.each do |width|
+            2.times { buffers << ML::MetalBuffer.from_array(Array(Float32).new(n * width + 2 * QPREFIX, QGUARD)) }
+          end
+          outs = {11264, 3072, 96, 288}.map_with_index { |width, i| qrows(buffers[start + 2 * i], n, width, width) }
+          refs = {11264, 3072, 96, 288}.map_with_index { |width, i| qrows(buffers[start + 2 * i + 1], n, width, width) }
+          cmd = ML::Metal::CommandBuffer.new
+          enc = ML::Metal::ComputeEncoder.new(cmd)
+          begin
+            enc.set_pipeline(gdp)
+            matrices.each_with_index { |matrix, i| matrix.bind(enc, i) }
+            input.storage.bind(enc, 6)
+            outs.each_with_index { |output, i| output.storage.bind(enc, 7 + i, ML::Metal::BufferAccess::Write) }
+            enc.dispatch_threadgroups({n, 14720 // (2 * {{ flag?(:dory2_q4_gdp4) ? 4 : 2 }}), 1}, {64, 1, 1})
+            n.times do |token|
+              sizes.each_with_index do |rows, i|
+                output = refs[i < 3 ? 0 : i - 2][token].slice(offsets[i], rows)
+                qpair_project(enc, ordinary, matrices[i], input[token], output, rows)
+              end
+            end
+          ensure
+            enc.end_encoding
+          end
+          cmd.commit_and_wait
+          {11264, 3072, 96, 288}.each_with_index do |width, i|
+            count = n * width + 2 * QPREFIX
+            qpair_check(buffers[start + 2 * i].read(count), buffers[start + 2 * i + 1].read(count), "GDP n=#{n} output=#{i}")
+          end
+        end
+      ensure
+        buffers.each(&.release)
+        lease.close
+      end
+    end
+
     it "forces all four Q6_K masks only for lanes with exceptional activations" do
       pending!("Set DORY2_GPU_TESTS=1") unless ENV["DORY2_GPU_TESTS"]? == "1"
       lease = ML::Metal::ProcessLease.acquire
