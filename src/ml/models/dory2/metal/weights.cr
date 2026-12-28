@@ -21,15 +21,19 @@ module ML::Dory2::Metal
   # Keep the switches independent for isolated full-graph measurements.
   # Only Dory sources get these prefixes, including the shared Q6 GEMV.
   module DecodeUnpack
-    Q4             = {{ flag?(:dory2_fast_q4) }}
-    Q6             = {{ flag?(:dory2_fast_q6) }}
-    SPARSE4        = {{ flag?(:dory2_fast_sparse4) }}
-    SIGNED6        = {{ flag?(:dory2_signed_sparse6) }}
-    COMPACT6       = {{ flag?(:dory2_compact_sparse6) }}
+    Q4      = {{ flag?(:dory2_fast_q4) }}
+    Q6      = {{ flag?(:dory2_fast_q6) }}
+    SPARSE4 = {{ flag?(:dory2_fast_sparse4) }}
+    SIGNED6 = {{ flag?(:dory2_signed_sparse6) }}
+    # A bundle changes packet addresses. Both cooperative readers require
+    # the compact stride, even when their switch is used on its own.
+    BUNDLE6        = {{ flag?(:dory2_bundle_sparse6) }}
+    GATHER6        = BUNDLE6 || {{ flag?(:dory2_gather_sparse6) }}
+    COMPACT6       = GATHER6 || {{ flag?(:dory2_compact_sparse6) }}
     SHARED_D       = {{ flag?(:dory2_shared_sparse_d) }}
     FIRST6         = {{ flag?(:dory2_first_sparse6) }}
     SERIAL6        = {{ flag?(:dory2_serial_sparse6) }}
-    PLANE6         = {{ flag?(:dory2_plane_sparse6) }}
+    PLANE6         = GATHER6 || {{ flag?(:dory2_plane_sparse6) }}
     GDP_PLANE      = {{ flag?(:dory2_gdp_plane) }}
     GDP_VECX       = {{ flag?(:dory2_gdp_vecx) }}
     GDP_TILE       = {{ flag?(:dory2_gdp_tile) }}
@@ -38,7 +42,7 @@ module ML::Dory2::Metal
     WAVE_UP        = {{ flag?(:dory2_wave_up) }}
     WAVE_GDP       = {{ flag?(:dory2_wave_gdp) }}
     WAVE_BROADCAST = {{ flag?(:dory2_wave_broadcast) }}
-    MODES          = {q4: Q4, q6: Q6, sparse4: SPARSE4, signed6: SIGNED6, compact6: COMPACT6, shared_d: SHARED_D, first6: FIRST6, gdp_tile: GDP_TILE, serial6: SERIAL6, plane6: PLANE6, gdp_plane: GDP_PLANE, gdp_vecx: GDP_VECX, up_rows: UP_ROWS, gdp_rows: GDP_ROWS, wave_up: WAVE_UP, wave_gdp: WAVE_GDP, wave_broadcast: WAVE_BROADCAST}
+    MODES          = {q4: Q4, q6: Q6, sparse4: SPARSE4, signed6: SIGNED6, compact6: COMPACT6, shared_d: SHARED_D, first6: FIRST6, gdp_tile: GDP_TILE, serial6: SERIAL6, plane6: PLANE6, gather6: GATHER6, bundle6: BUNDLE6, gdp_plane: GDP_PLANE, gdp_vecx: GDP_VECX, up_rows: UP_ROWS, gdp_rows: GDP_ROWS, wave_up: WAVE_UP, wave_gdp: WAVE_GDP, wave_broadcast: WAVE_BROADCAST}
     Q6_MV          = Q6 ? "dory2_mv_q6_k_packed" : "simd_mv_q6k_f32_packed"
   end
 
@@ -76,9 +80,11 @@ module ML::Dory2::Metal
     private FIRST6_PREFIX   = DecodeUnpack::FIRST6 ? "#define DORY2_FIRST_SPARSE6 1\n" : ""
     private SERIAL6_PREFIX  = DecodeUnpack::SERIAL6 ? "#define DORY2_SERIAL_SPARSE6 1\n" : ""
     private PLANE6_PREFIX   = DecodeUnpack::PLANE6 ? "#define DORY2_PLANE_SPARSE6 1\n" : ""
+    private GATHER6_PREFIX  = DecodeUnpack::GATHER6 ? "#define DORY2_GATHER_SPARSE6 1\n" : ""
+    private BUNDLE6_PREFIX  = DecodeUnpack::BUNDLE6 ? "#define DORY2_BUNDLE_SPARSE6 1\n" : ""
     private SHARED_D_PREFIX = DecodeUnpack::SHARED_D ? "#define DORY2_SHARED_SPARSE_D 1\n" : ""
     private SPARSE4_PREFIX  = DecodeUnpack::SPARSE4 ? "#define DORY2_FAST_SPARSE 1\n" : ""
-    SPARSE_DOWN     = SIGNED6_PREFIX + COMPACT6_PREFIX + SHARED_D_PREFIX + FIRST6_PREFIX + SERIAL6_PREFIX + PLANE6_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/sparse_down.metal") }}
+    SPARSE_DOWN     = SIGNED6_PREFIX + COMPACT6_PREFIX + SHARED_D_PREFIX + FIRST6_PREFIX + SERIAL6_PREFIX + PLANE6_PREFIX + GATHER6_PREFIX + BUNDLE6_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/sparse_down.metal") }}
     SPARSE_Q4_DOWN  = SPARSE4_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/sparse_q4_down.metal") }}
     # Q4_K retains 128 code bytes, four half-scale bytes and 16 expanded
     # scale/minimum bytes per block, plus four flags per 32-row tile.

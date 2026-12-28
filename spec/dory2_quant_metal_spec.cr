@@ -50,20 +50,29 @@ require "spec"
 
   # Reassemble the logical word independently of the shader's pointer arithmetic.
   private def qsparse_word(tile : Pointer(UInt8), lane : Int32, block : Int32, slot : Int32, part : Int32) : UInt32
-    stream = 2 * slot + block % 2
-    {% if flag?(:dory2_plane_sparse6) %}
-      group = (((stream // 4) * 24 + block // 2) * 4 + part) * 4 + stream % 4
-    {% else %}
-      group = (stream * 24 + block // 2) * 4 + part
-    {% end %}
-    {% if flag?(:dory2_compact_sparse6) %}
-      codes = tile + group * 96
-      scale = (slot // 8) * 8 + (slot % 8) // 4 + 2 * part
-      scales = tile + 48 * 32 * 192
+    {% if flag?(:dory2_bundle_sparse6) %}
+      # A frame holds four adjacent slots with the same physical scale.
+      frame = (block // 2) * 32 + (8 * (slot // 8) + (slot % 8) // 4 + 2 * part) * 2 + block % 2
+      codes = tile + frame * 416 + (slot % 4) * 96
+      scales = tile + frame * 416 + 384
       codes.as(UInt16*)[lane].to_u32 | (codes[64 + lane].to_u32 << 16) |
-        (scales[(block * 16 + scale) * 32 + lane].to_u32 << 24)
+        (scales[lane].to_u32 << 24)
     {% else %}
-      tile.as(UInt32*)[group * 32 + lane]
+      stream = 2 * slot + block % 2
+      {% if flag?(:dory2_plane_sparse6) || flag?(:dory2_gather_sparse6) %}
+        group = (((stream // 4) * 24 + block // 2) * 4 + part) * 4 + stream % 4
+      {% else %}
+        group = (stream * 24 + block // 2) * 4 + part
+      {% end %}
+      {% if flag?(:dory2_compact_sparse6) || flag?(:dory2_gather_sparse6) %}
+        codes = tile + group * 96
+        scale = (slot // 8) * 8 + (slot % 8) // 4 + 2 * part
+        scales = tile + 48 * 32 * 192
+        codes.as(UInt16*)[lane].to_u32 | (codes[64 + lane].to_u32 << 16) |
+          (scales[(block * 16 + scale) * 32 + lane].to_u32 << 24)
+      {% else %}
+        tile.as(UInt32*)[group * 32 + lane]
+      {% end %}
     {% end %}
   end
 
@@ -497,7 +506,7 @@ require "spec"
       buffers = [] of ML::MetalBuffer
       begin
         bytes = 3072_i64 * 48 * 210
-        packed_bytes = 3072_i64 * 48 * {{ flag?(:dory2_compact_sparse6) ? 210 : 258 }}
+        packed_bytes = 3072_i64 * 48 * {{ flag?(:dory2_compact_sparse6) || flag?(:dory2_gather_sparse6) || flag?(:dory2_bundle_sparse6) ? 210 : 258 }}
         buffers << ML::MetalBuffer.new(bytes)
         buffers << ML::MetalBuffer.new(packed_bytes + 96 * 8 + 32)
         raw, packed = buffers
@@ -691,10 +700,17 @@ require "spec"
           weights.sparse_down?(uncached).should be_nil
           qsparse_case(weights, uncached, :sparse, 1, :unselected)
           qsparse_gated_case(weights, uncached, :sparse, :unselected)
+          # An unavailable sparse pipeline silently falls back to dense,
+          # which can pass logit parity without testing the selected layout.
+          {"dory2_sparse_down", "dory2_sparse_down_residual"}.each do |kernel|
+            pipeline = ML::Metal::PipelineCache.get_or_compile(kernel, ML::Dory2::Metal::Weights::SPARSE_DOWN)
+            pipeline.thread_execution_width.should eq(32)
+            pipeline.max_total_threads_per_threadgroup.should be >= ML::Dory2::Metal::Weights::SPARSE_Q6_THREADS
+          end
           weights.prepare_sparse_down
           names = [1, 3, 6, 8, 10, 13].map { |layer| "blk.#{layer}.ffn_down.weight" }
           first = weights.sparse_down?(names.first).not_nil!
-          block_bytes = {{ flag?(:dory2_compact_sparse6) ? 210 : 258 }}
+          block_bytes = {{ flag?(:dory2_compact_sparse6) || flag?(:dory2_gather_sparse6) || flag?(:dory2_bundle_sparse6) ? 210 : 258 }}
           ML::Dory2::Inspector::Q6_K_FFN_DOWN.each do |layer|
             view = weights.sparse_down?("blk.#{layer}.ffn_down.weight").not_nil!
             view.size.should eq(3072_i64 * 48 * block_bytes + 96 * 8)

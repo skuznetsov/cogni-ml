@@ -6437,6 +6437,183 @@ DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 11000 spec \
 Repeat after changing the source, compiler, device, model, selected
 views, trace, timing policy or prompt set.
 
+## Sparse Q6_K cooperative code and scale reads
+
+The experiment tests whether a 210-byte Q6_K view can match the
+258-byte expanded view during free generation. Both new readers are
+opt-in. Leave both switches off to retain the existing paths.
+
+* `-Ddory2_gather_sparse6` selects Compact with four-way stripes.
+  Each active SIMD group reads 24 code words and eight scale words.
+  Three shuffles per lane reconstruct the low 16 bits, high eight bits
+  and signed scale. Compact reads these fields separately.
+* `-Ddory2_bundle_sparse6` also uses cooperative loads. It stores four
+  96-byte code packets sharing one 32-byte scale vector in a 416-byte
+  frame. Paired frames preserve both block parities. The physical
+  scale index determines the frame, which replaces the stripe address.
+  The half multipliers and required-window flags keep their offsets.
+
+A first build exposed a false positive in output-only validation.
+Both new readers had an 832-thread limit on the M2 Max. The requested
+1,024-thread kernels were unavailable and the optional sparse path
+could fall back to dense. The full-size readers now declare the
+1,024-thread requirement. The Metal spec checks both pipeline limits
+and SIMD width before packing. The final runs also checked the resident
+bytes for all 17 matrices and the instrumented dispatches for 26 visits.
+No timings from the fallback are included.
+
+### Storage and requested bytes
+
+Gather and Bundle use 526,430,976 bytes including required-window flags,
+the same as Compact. This saves 114.75 MiB (18.60%) against the
+646,755,072-byte expanded views. The original GGUF remains resident.
+
+A separate 16-token Q4_K_M trace yielded 407,296 active groups across
+416 visits for one output tile. Across 96 tiles, all layouts requested
+312,803,328 code and scale bytes per token plus 88,824,192 bytes for
+half multipliers under the finite-weight device-load model. Each
+active group still needs 128 bytes. Unioning addresses within each visit
+and adding the visits reduces the estimated unique bytes per token
+from 320,443,392 to 286,574,016. An active group touches 1.000 aligned
+128-byte region on average with expanded stripes, 2.505 with Compact
+or Gather and 2.316 with Bundle. These counts describe addresses on
+that trace. They cannot establish the DRAM traffic on the timed G32 runs.
+
+Within a visit, 104,994 of the 230,893 active signed scale vectors
+served only one slot, and 6,962 served all four. Loading each active
+vector once would remove at most 33,869,376 logical bytes per token
+(8.43% of sparse Q6_K requests). The corresponding bound for half
+multipliers is 81,184,128 bytes (20.21%). Both bounds ignore cache
+hits, the cost of redistributing data and synchronization. The earlier
+shared-d experiment above already showed that the larger byte count
+does not reliably translate into a speedup.
+
+### Full graph on M2 Max
+
+All runs used first-active sparse Q6_K, a 50-token prompt, two passes,
+greedy generation and no drafting. Native uses the original Q4_K_M
+with its own token history. The other runs use eight fixed G32 Six
+views. Previous uses the earlier Six executable from the preceding
+experiment. Control rebuilds that path. Stripe interleaves the expanded
+words in groups of four. The 512 variants use 16 SIMD groups, each
+processing two logical streams sequentially, with the same reduction.
+
+Each process ran one variant, one warmup and three timed 160-token
+repeats with at least 2.8 seconds of rest. Each launch and repeat
+required three fresh GPU samples at or below 10% utilization. The table
+reports the fastest eligible wall interval per variant. The active
+clock threshold was 1,370 MHz before rounding, with at least 70%
+telemetry coverage and GPU activity. The primary comparisons ran in
+both orders. Previous used one series. All nine initial 512-thread
+repeats fell below the clock floor and are included in the denominator.
+The 512-thread diagnostics were run again in isolation.
+
+| Arm | Eligible | Tokens/s | Active MHz | GPU ms/token | Remaining wall ms/token |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| previous | 3/3 | 85.175 | 1398.00 | 11.6348 | 0.1056 |
+| native | 6/6 | 88.082 | 1398.00 | 11.2673 | 0.0858 |
+| control | 5/6 | 85.011 | 1398.00 | 11.6736 | 0.0895 |
+| stripe | 6/6 | 86.500 | 1398.00 | 11.4857 | 0.0749 |
+| compact | 5/6 | 83.930 | 1382.36 | 11.8472 | 0.0675 |
+| gather | 6/6 | 71.553 | 1398.00 | 13.8981 | 0.0776 |
+| bundle | 6/6 | 71.678 | 1398.00 | 13.8856 | 0.0657 |
+| compact512 | 2/6 | 82.216 | 1381.39 | 12.1060 | 0.0570 |
+| gather512 | 2/6 | 69.236 | 1398.00 | 14.3668 | 0.0765 |
+| bundle512 | 2/6 | 69.107 | 1391.56 | 14.3754 | 0.0949 |
+
+The two Stripe peaks were 86.500 t/s at 1,398.00 MHz and
+86.311 at 1,389.81 MHz. The corresponding control peaks were
+85.011 at 1,398.00 MHz and 84.737 at 1,383.68 MHz. Gather and
+Bundle each remained below 72 t/s in both orders at 1,398 MHz.
+Stripe was the fastest Six configuration. Its 11.5606 ms per token
+leaves about 0.450 ms to save for 90 t/s. The fastest native
+Q4_K_M run was still ahead. Retain both cooperative readers as
+experiments and keep the default unchanged.
+
+### Command timings
+
+A separate profile used the fastest eligible instrumented repeat of
+each variant. Times are milliseconds per token. The sum includes 17
+Q4 and 17 mixed GDP input projections, 26 masks, six plain and 20
+gated sparse Q6_K projections. Only the wall intervals above rank
+generation speed.
+
+| Arm | Active MHz | GDP Q4 | GDP mixed | Sparse Q6 mask | Plain down | Gated down | Total targeted |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| previous | 1398.00 | 1.28413 | 1.65073 | 0.10603 | 0.22241 | 1.62020 | 4.88348 |
+| control | 1398.00 | 1.28495 | 1.64880 | 0.10691 | 0.22265 | 1.62069 | 4.88400 |
+| stripe | 1376.97 | 1.29758 | 1.66965 | 0.10643 | 0.22290 | 1.63234 | 4.92890 |
+| compact | 1372.92 | 1.29463 | 1.66412 | 0.10630 | 0.26537 | 1.84594 | 5.17636 |
+| gather | 1381.14 | 1.30160 | 1.67103 | 0.10544 | 0.66206 | 4.25827 | 7.99841 |
+| bundle | 1398.00 | 1.26817 | 1.62689 | 0.11625 | 0.67281 | 4.24167 | 7.92579 |
+| compact512 | 1398.00 | 1.27129 | 1.62737 | 0.11526 | 0.27262 | 2.04647 | 5.33300 |
+| gather512 | 1398.00 | 1.27975 | 1.64358 | 0.10448 | 0.49704 | 4.14671 | 7.67156 |
+| bundle512 | 1379.44 | 1.28615 | 1.65412 | 0.10542 | 0.49488 | 4.18041 | 7.72097 |
+
+At 1,024 threads the two sparse compute kernels together cost
+2.11131 ms for Compact, 4.92033 ms for Gather and 4.91449 ms
+for Bundle. Neither cooperative reader improved any of the nine
+repeated down matrices on both visits relative to Compact.
+A replay picked a layout for each physical matrix using positions
+1–80 and scored positions 81–160. Among Stripe, Compact, Gather
+and Bundle, Stripe won all 17 choices. Choosing in hindsight on
+the second half saved nothing over uniform Stripe either. This uses
+the same prompt and independent profiles, with no actual mixed run.
+
+At 512 threads, Gather and Bundle took 4.64375 and 4.67529 ms for
+the same two kernels. Compact took 2.31909 ms. The gap persisted
+even for Gather and Compact at the same 1,398 MHz. Changing the
+schedule recovered part of the cooperative readers' kernel cost, but
+all three 512-thread builds lost to their full-size counterparts in
+the uninstrumented runs. This experiment does not isolate register
+spills, shuffle latency or memory transactions.
+
+### Numerical checks and rollback
+
+All eleven final configurations passed 41 CPU examples and 13 release
+Metal examples each. The CPU inverse checks every code, signed scale,
+half multiplier and required-window bit in one tile, including
+exceptional inputs and both sign encodings. The Metal tests exercise
+the real packer, ordinary projections and gated residuals.
+
+Each measured Six executable matched the frozen reference bitwise on
+42,205,184 FP32 logits across two 161-row sequences. All eight G32
+view hashes, generated IDs and final logits were checked. The 512
+diagnostics used these two traces without another BF16 panel run.
+
+The two 1,024-thread cooperative readers reproduced the frozen Six
+scores on both 16-prompt BF16 panels. Over 1,852 teacher-forced
+positions Six matched 1,753 top-1 tokens and native Q4_K_M matched
+1,756. Mean KL to BF16 was 0.02443609 and 0.02504385 respectively.
+The prompt bootstrap 95% intervals were [−6.70%, +1.59%] for the
+relative KL change of −2.43% and [−0.597, +0.268] percentage
+points for the top-1 difference of −0.162 points. Both include zero.
+These records support preservation of Six on the tested inputs.
+They do not establish higher accuracy than Q4_K_M.
+
+For the Apple g14s target, offline compilation with Metal 32023.922
+matched all twelve compute code sections for default, first-active
+and first-active striped builds against `bb195baa`. The optional
+first-active striped Compact packer and two down sections changed
+in that comparison. The Compact baseline above uses the rebuilt code.
+
+Run from the repository root with the Metal bridge linked as above.
+Replace the Bundle flag with Gather for its sibling. Add
+`-Ddory2_serial_sparse6` for the 512-thread schedule.
+
+```sh
+s=scripts/dory2_reference
+flags=(-Ddory2_first_sparse6 -Ddory2_bundle_sparse6)
+scripts/run_safe.sh "$(command -v crystal)" 240 9000 spec "${flags[@]}" \
+  spec/dory2_{sparse_layout,gdp_plane,sparse_tile,gdp_tile,q4_wave,gdp_compact,gdp_slim}_spec.cr \
+  "$s"/g32_{command_spans,stage_clock,stage_labels,six_fold,six_slim}_spec.cr
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 11000 spec \
+  --release "${flags[@]}" spec/dory2_quant_metal_spec.cr --link-flags "$LINK"
+```
+
+Recheck after changing the source, compiler, device, model, selected
+views, prompt set, mask trace or timing policy.
+
 ## Checks
 
 ```sh

@@ -1,14 +1,21 @@
 #include <metal_stdlib>
 using namespace metal;
 
+#if (defined(DORY2_GATHER_SPARSE6) || defined(DORY2_BUNDLE_SPARSE6)) && !defined(DORY2_COMPACT_SPARSE6)
+#error "Sparse6 gather and bundle require the compact layout"
+#endif
+
 // The default layout stores 64 words per original Q6_K block: four
 // six-bit codes plus their signed scale. Compact mode stores the same
 // 64 groups in 96-byte planar payloads (32 low16 values, then 32 high8
 // values) and stores each physical scale once in a transposed plane.
+// Bundle mode places each scale vector after its four code packets instead.
 #ifdef DORY2_COMPACT_SPARSE6
 constant uint DOWN_Q6_CODE_BYTES = 48u * 64u * 96u;
 constant uint DOWN_SCALE_BYTES = 48u * 16u * 32u;
+#ifndef DORY2_BUNDLE_SPARSE6
 constant uint DOWN_SCALE_OFFSET = DOWN_Q6_CODE_BYTES;
+#endif
 constant uint DOWN_D_OFFSET = DOWN_Q6_CODE_BYTES + DOWN_SCALE_BYTES;
 constant uint DOWN_TILE_BYTES = 48u * 32u * 210u;
 #else
@@ -19,6 +26,7 @@ constant uint DOWN_TILE_BYTES = 48u * 32u * 258u;
 // The optional plane interleaves four neighboring reduction lanes at each
 // window and code group. Each SIMD group still accesses 32 consecutive output
 // lanes. The scale and d planes and tile stride are unchanged.
+#ifndef DORY2_BUNDLE_SPARSE6
 static inline uint dory2_sparse6_code_group(uint sg, uint k, uint g) {
 #ifdef DORY2_PLANE_SPARSE6
     return (((sg / 4u) * 24u + k) * 4u + g) * 4u + sg % 4u;
@@ -26,6 +34,20 @@ static inline uint dory2_sparse6_code_group(uint sg, uint k, uint g) {
     return (sg * 24u + k) * 4u + g;
 #endif
 }
+#endif
+
+#ifdef DORY2_COMPACT_SPARSE6
+static inline uint dory2_sparse6_scale_index(uint slot, uint g) {
+    return (slot / 8u) * 8u + ((slot % 8u) / 4u) + 2u * g;
+}
+#ifdef DORY2_BUNDLE_SPARSE6
+// A frame holds four code packets sharing one physical scale vector.
+// Consecutive frames pair the two block parities for each scale.
+static inline uint dory2_sparse6_frame(uint ix, uint k, uint scale_index) {
+    return k * 32u + scale_index * 2u + ix;
+}
+#endif
+#endif
 
 kernel void dory2_pack_sparse_down(
     device const uchar *src [[buffer(0)]], device uchar *dst [[buffer(1)]],
@@ -38,7 +60,9 @@ kernel void dory2_pack_sparse_down(
     device uint *words = reinterpret_cast<device uint*>(p);
 #endif
     for (uint slot = 0; slot < 16u; ++slot) {
+#ifndef DORY2_BUNDLE_SPARSE6
         const uint sg = 2u * slot + (group.y & 1u);
+#endif
         const uint ip = slot / 8u, off = (slot % 8u) * 4u;
         for (uint j = 0; j < 4u; ++j) {
             const uint scale = b[192u + ip * 8u + off / 16u + 2u * j];
@@ -54,18 +78,27 @@ kernel void dory2_pack_sparse_down(
             // Toggle each six-bit sign bit so signed shifts decode q - 32.
             word ^= 0x00820820u;
 #endif
-            const uint code_group = dory2_sparse6_code_group(sg, group.y / 2u, j);
 #ifdef DORY2_COMPACT_SPARSE6
-            const uint code_base = code_group * 96u;
+            const uint scale_index = dory2_sparse6_scale_index(slot, j);
+#ifdef DORY2_BUNDLE_SPARSE6
+            const uint frame_base = dory2_sparse6_frame(group.y & 1u, group.y / 2u, scale_index) * 416u;
+            const uint code_base = frame_base + (slot % 4u) * 96u;
+#else
+            const uint code_base = dory2_sparse6_code_group(sg, group.y / 2u, j) * 96u;
+#endif
             *reinterpret_cast<device ushort*>(p + code_base + lane * 2u) = ushort(word);
             p[code_base + 64u + lane] = uchar(word >> 16u);
             // Each scale is shared by the four adjacent slots in one
             // physical 16-code group, so write it only on the first slot.
             if ((slot % 4u) == 0u) {
-                const uint scale_index = ip * 8u + off / 16u + 2u * j;
+#ifdef DORY2_BUNDLE_SPARSE6
+                p[frame_base + 384u + lane] = uchar(scale);
+#else
                 p[DOWN_SCALE_OFFSET + (group.y * 16u + scale_index) * 32u + lane] = uchar(scale);
+#endif
             }
 #else
+            const uint code_group = dory2_sparse6_code_group(sg, group.y / 2u, j);
             word |= scale << 24u;
             words[code_group * 32u + lane] = word;
 #endif
@@ -127,6 +160,15 @@ static inline float dory2_sparse_down_lane(
 {
     const uint ix = sg & 1u;
     const uint slot = sg / 2u;
+#if defined(DORY2_GATHER_SPARSE6) || defined(DORY2_BUNDLE_SPARSE6)
+    // Each lane loads one aligned word. Shuffles recover this lane's low16,
+    // high8 and signed scale from the words loaded by the group.
+    const ushort low_lane = ushort(lane / 2u);
+    const ushort high_lane = ushort(16u + lane / 4u);
+    const ushort scale_lane = ushort(24u + lane / 4u);
+    const uint low_shift = (lane % 2u) * 16u;
+    const uint byte_shift = (lane % 4u) * 8u;
+#endif
 #if !defined(DORY2_COMPACT_SPARSE6) && !defined(DORY2_PLANE_SPARSE6)
     device const uint *words = reinterpret_cast<device const uint*>(p) + sg * 24u * 4u * 32u;
 #endif
@@ -162,17 +204,32 @@ static inline float dory2_sparse_down_lane(
             if (active_masks[j] & bit) {
                 const uint g = j;
 #endif
-#if defined(DORY2_COMPACT_SPARSE6) || defined(DORY2_PLANE_SPARSE6)
-                const uint code_group = dory2_sparse6_code_group(sg, k, g);
-#endif
 #ifdef DORY2_COMPACT_SPARSE6
+                const uint scale_index = dory2_sparse6_scale_index(slot, g);
+#ifdef DORY2_BUNDLE_SPARSE6
+                const uint frame_base = dory2_sparse6_frame(ix, k, scale_index) * 416u;
+                const uint code_base = frame_base + (slot % 4u) * 96u;
+                const uint scale_base = frame_base + 384u;
+#else
+                const uint code_group = dory2_sparse6_code_group(sg, k, g);
                 const uint code_base = code_group * 96u;
+                const uint scale_base = DOWN_SCALE_OFFSET + (b * 16u + scale_index) * 32u;
+#endif
+#if defined(DORY2_GATHER_SPARSE6) || defined(DORY2_BUNDLE_SPARSE6)
+                const uint word_index = lane < 24u ? lane : (scale_base - code_base) / 4u + lane - 24u;
+                const uint word = reinterpret_cast<device const uint*>(p + code_base)[word_index];
+                const uint low = (simd_shuffle(word, low_lane) >> low_shift) & 0xffffu;
+                const uint high = (simd_shuffle(word, high_lane) >> byte_shift) & 0xffu;
+                const uint q = low | (high << 16u);
+                sc[j] = char((simd_shuffle(word, scale_lane) >> byte_shift) & 0xffu);
+#else
                 const uint q = uint(*reinterpret_cast<device const ushort*>(p + code_base + lane * 2u)) |
                                (uint(p[code_base + 64u + lane]) << 16u);
-                const uint scale_index = (slot / 8u) * 8u + ((slot % 8u) / 4u) + 2u * g;
-                sc[j] = char(p[DOWN_SCALE_OFFSET + (b * 16u + scale_index) * 32u + lane]);
+                sc[j] = char(p[scale_base + lane]);
+#endif
 #else
 #ifdef DORY2_PLANE_SPARSE6
+                const uint code_group = dory2_sparse6_code_group(sg, k, g);
                 const uint q = reinterpret_cast<device const uint*>(p)[code_group * 32u + lane];
 #else
                 const uint q = words[(k * 4u + g) * 32u + lane];
@@ -250,6 +307,12 @@ static inline void dory2_sparse_down_rows(
     }
 }
 
+// The cooperative reader needs the full 32-column group. Without the
+// explicit limit the M2 Max compiler can cap it at 832 threads, causing
+// the host to discard the optional sparse cache. Paired columns use 512.
+#if defined(DORY2_GATHER_SPARSE6) && !defined(DORY2_SERIAL_SPARSE6)
+[[max_total_threads_per_threadgroup(1024)]]
+#endif
 kernel void dory2_sparse_down(
     device const uchar *packed [[buffer(0)]], device const float4 *x [[buffer(1)]],
     device float *output [[buffer(2)]], device const uint4 *masks [[buffer(3)]],
@@ -265,6 +328,9 @@ kernel void dory2_sparse_down(
 #endif
 }
 
+#if defined(DORY2_GATHER_SPARSE6) && !defined(DORY2_SERIAL_SPARSE6)
+[[max_total_threads_per_threadgroup(1024)]]
+#endif
 kernel void dory2_sparse_down_residual(
     device const uchar *packed [[buffer(0)]], device const float4 *x [[buffer(1)]],
     device float *hidden [[buffer(2)]], device const uint4 *masks [[buffer(3)]],
