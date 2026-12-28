@@ -5576,6 +5576,166 @@ single-policy profiler above. Omitting the overlay restores the original
 V tensors. Refitting and a new full-graph comparison are necessary if
 the inputs, candidate bank, GDP grouping, gate, model or kernels change.
 
+## Adaptive GDP V precision across both Dory passes
+
+The offline selector chooses one format per physical matrix and uses
+the existing grouped Metal kernels. The stock Q4_K_M file has 23
+physical GDP V matrices. Ten are already Q4_K. The other 13 account
+for 17 of the 34 logical GDP visits. Layers 14, 25, 30 and 35 appear
+twice. The selector changes both visits together. Layer 19 uses
+ordinary attention and is excluded even though its V tensor is Q6_K.
+
+### Search and independent quality check
+
+The reference is greedy BF16 with two passes, separate caches and up to
+64 scored positions per prompt, stopping at teacher EOS. Each candidate
+sees the same BF16 continuation. Top-1 counts exact teacher token matches
+and forward KL averages over positions, with the complete vocabulary at
+each position. Native refers to the original Q4_K_M weights. Six 8 uses
+the existing eight G32 FFN up matrices and keeps every original GDP V.
+Both quantized controls use the same sparse Q6_K FFN down path.
+
+1. Run native, Six 8 and 26 single-matrix substitutions on four probe
+   prompts (256 positions). Each substitution starts from Six 8 and
+   uses either ordinary Q4_K or the four-way GDP block fit above.
+2. Estimate joint changes by adding the per-matrix deltas from Six 8.
+   Use several ranking criteria with a beam of at most 64 states
+   per layer to produce eight distinct joint candidates. Include sparse,
+   medium, repeated-layer and single-bank alternatives. The additive
+   estimate only proposes candidates. It cannot establish a quality gain.
+3. Rerun both controls and all eight candidates on a separate set of eight
+   prompts (486 positions). Keep lower KL and at least as many top-1
+   matches as native. Among survivors, prefer the largest reduction in
+   weight bytes over logical visits. Break ties by more matches, lower KL
+   and policy ID.
+4. Freeze the winner before evaluating a new panel. Require strictly
+   better KL and top-1 agreement there. A failed audit returns the native
+   quality choice without searching the audit set. A passing audit still
+   needs a separate speed comparison. Production defaults stay unchanged.
+
+Three candidates passed the joint selection check. Two converted three
+visits each and matched 456 and 455 teacher tokens. The selector prioritized
+savings after the quality check. It picked the mixture with eight visits
+converted and 454 matches. It used ordinary Q4_K at layer 2 and fitted
+Q4_K at 0, 4, 9, 14 and 25.
+Layers 30, 35, 41, 44, 46, 48 and 50 kept Q6_K. This replaces six physical
+tensors and eight logical visits, decreasing the bound weight extent by
+43,794,432 bytes across unique matrices and 58,392,576 bytes per step.
+The total GDP input extent fell from 988,913,664 to 930,521,088 bytes
+per step (5.90%). The original mapping remains open. These counts do
+not measure DRAM transactions or process memory savings.
+
+| Panel | Positions | Native matches / KL | Six 8 matches / KL | Adaptive matches / KL |
+| --- | ---: | ---: | ---: | ---: |
+| Joint selection, 8 prompts | 486 | 451 / 0.031126978 | 454 / 0.031221149 | 454 / 0.030663886 |
+| New audit, 12 prompts | 725 | 672 / 0.037563166 | 672 / 0.035670925 | 671 / 0.036520423 |
+| Historical check, 36 prompts | 2269 | 2085 / 0.034494069 | 2085 / 0.033981289 | 2087 / 0.034895958 |
+| Combined checks, 48 prompts | 2994 | 2757 / 0.035237254 | 2757 / 0.034390436 | 2758 / 0.035289324 |
+
+The new audit is decisive. The mixture lost one match and reduced KL by
+2.78% against native. Only five of twelve prompts had lower KL. Omitting
+one prompt at a time changed the KL difference from −4.55% to +2.39%.
+On the combined checks the mixture gained one match but increased KL by
+0.15%. Compared with Six 8, the mixture raised combined KL by 2.61%.
+That increase survived every single-prompt omission (+2.30% to +2.83%).
+The historical panel had been used for earlier experiments. The selection
+and probe prompts are excluded from both check panels. These panels
+measure agreement with the BF16 teacher. Broader task accuracy remains
+untested.
+
+### Isolated Metal generation
+
+The Apple M2 Max ran each configuration in a separate process using
+the same release binary and code prompt. Each process ran one warmup
+and three timed windows of 160 greedy decode steps after prefill, with
+8.2 seconds of rest between windows and no drafting. Three fresh GPU
+utilization samples at or below 10% were required before each launch
+and measured window. The first two rounds ran in opposite order. One
+of six adaptive windows qualified, so a third round tested all three
+configurations again.
+
+The table uses the fastest eligible wall time for each configuration.
+Eligibility requires an unrounded active-residency mean of at least
+1370 MHz, at least 70% clock coverage and at least 70% busy time.
+GPU time is the union of command intervals in that same window.
+
+| Configuration | Eligible | Best t/s | Active MHz | GPU ms/step | Wall ms/step |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native Q4_K_M | 7/9 | 88.601 | 1398.00 | 11.1659 | 11.2866 |
+| Six 8 | 7/9 | 85.818 | 1398.00 | 11.5337 | 11.6525 |
+| Six 8 + adaptive GDP V | 4/9 | 86.161 | 1398.00 | 11.4556 | 11.6062 |
+
+All preflight readings were 0%. Every excluded window fell below the
+frequency floor. The adaptive peak differed by +0.40% from Six 8 and by
+-2.75% from native. The adaptive and Six 8 arms produced the same 161
+IDs. Native first differed at zero-based index 60, so it may have
+exercised different sparse work. Best-of-series results on this one
+prompt cannot establish a general speedup.
+
+No arm reached 90 t/s. Metal commands alone occupied
+0.3445 ms/step more than the 11.1111 ms budget on the best adaptive
+run. The selected weights remain experimental because they also missed
+the independent quality check.
+
+Two separate code and story replays of the adaptive weights reproduced
+all 42,205,184 FP32 logits bit for bit. This checks repeatability within
+the selected policy. A grouped Metal projection test matched the
+standalone Q4_K path on all six replacements for one and 13 input rows.
+The CPU suites passed 39 Python tests and 74 Crystal examples.
+
+The full study used staged drivers. The probe used the preceding replay
+tools. The visit-counting scorer reproduced all four prompt scores for
+the ordinary layer 14 probe and checked all 34 GDP visits during joint
+selection and both evaluation panels. The two controls reproduced the
+previous per-prompt results for all 48 earlier prompts. A separate
+one-row run of the combined CLI below completed 41 isolated launches.
+It checks orchestration only.
+
+### Running the offline search
+
+Continue from the two complete 4B banks above. Set `P` to the directory
+containing token ID files, export `DORY2_GGUF` and `DORY2_Q4_GGUF`, and
+use fresh output directories. Each `.bfrows` file contains a SHA-256
+digest of the canonical prompt token array, then the selected Int32
+token and 131,072 Float32 logits per row.
+Rebuild the references for a different teacher, tokenizer, inference
+configuration or row limit. The following commands use Bash arrays.
+
+```sh
+s=scripts/dory2_reference
+scripts/run_safe.sh "$(command -v crystal)" 300 8800 build --release \
+  -Ddory2_first_sparse6 -Dv_trial "$s/gdp_v_screen.cr" \
+  --link-flags "$LINK" -o "$OUT/gdp_v_screen"
+probe=("$P/"{select1,select2,audit1,audit2}.ids)
+choice=("$P/"{ledger,roundtrip,station,acoustics,orchard,fable,perday,quilt}.ids)
+audit=("$P/"{prism,lockers,steward,brass,ogive,wire,torch,knots,queueing,shards,fields,bushes}.ids)
+# Start the teacher on an idle GPU. The sweep guards each subsequent launch.
+scripts/run_safe.sh "$OUT/gdp_v_screen" 1200 16384 bf16 "$OUT/refs" 64 \
+  "${probe[@]}" "${choice[@]}" "${audit[@]}"
+python3 -B "$s/gdp_v_sweep.py" --screen "$OUT/gdp_v_screen" \
+  --refs "$OUT/refs" --six "$SIX8_DIR" --plain "$OUT/v/plain" \
+  --fit "$OUT/four/fit" --output "$OUT/search" \
+  --probe "${probe[@]}" --choice "${choice[@]}" --audit "${audit[@]}"
+python3 -B -m unittest discover -s "$s" -p 'gdp_*_test.py'
+```
+
+`selection.json` records the choice before the audit. Read `audit.json`
+for the quality verdict. A selected overlay is already in
+`joint/<policy-id>`. To reconstruct an experimental overlay separately
+from the original banks, use both `--policy` and `--policy-probe`.
+Check the bank manifests against `banks.json` and compare the result
+with the original measured manifest before reuse. A change in banks,
+weights, kernel selection or loop layout requires a new search.
+
+```sh
+python3 -B "$s/gdp_v_mix.py" --bank plain="$OUT/v/plain" \
+  --bank fit="$OUT/four/fit" --policy "$OUT/search/selection.json" \
+  --policy-probe "$OUT/search/input.json" --output "$OUT/reconstructed"
+```
+
+The command requires an overlay selection. Omit the overlay to restore
+the original GDP V tensors. Omit Six 8 as well to restore native Q4_K_M.
+
 ## Checks
 
 ```sh
