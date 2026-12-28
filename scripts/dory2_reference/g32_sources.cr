@@ -20,8 +20,8 @@ module Dory2Reference::G32::Sources
   MANTISSA      = "#define DORY2_G32_MANTISSA 1\n" + STREAM
   STRIPE        = "#define DORY2_G32_STRIPE 1\n" + MANTISSA
   READ_AHEAD    = {{ flag?(:dory2_g32_read_ahead) }}
-  SIX           = (READ_AHEAD ? "#define DORY2_G32_READ_AHEAD 1\n" : "") + "#define DORY2_G32_SIX 1\n" + STRIPE
-  TRANSITION    = "#define DORY2_G32_TRANSITION 1\n" + SIX
+  private SIX_BODY      = (READ_AHEAD ? "#define DORY2_G32_READ_AHEAD 1\n" : "") + "#define DORY2_G32_SIX 1\n" + STRIPE
+  TRANSITION    = "#define DORY2_G32_TRANSITION 1\n" + SIX_BODY
   PALETTE       = "#define DORY2_G32_PALETTE 1\n" + STRIPE
   private DENSE_PREFIX  = "#define DORY2_G32_MANTISSA 1\n#define DORY2_G32_STREAM 1\n" + LINEAR_PREFIX
   private DENSE_SUFFIX  = "\n" + COMPACT_BODY + "\n#define DORY2_G32_PAIRED 1\n" + FIVE_BODY
@@ -30,4 +30,7 @@ module Dory2Reference::G32::Sources
   FOLD          = "#define DORY2_G32_FOLD 1\n" + DENSE
   PRIME         = "#define DORY2_G32_PRIME 1\n" + DENSE
   ROUTES        = DENSE_PREFIX + {{ read_file("#{__DIR__}/g32_routes.metal") }} + DENSE_SUFFIX
+  private SIX_SLIM_BODY = (READ_AHEAD ? "#define DORY2_G32_READ_AHEAD 1\n" : "") +
+                          "#define DORY2_G32_SIX 1\n" + DENSE_PREFIX + DENSE_SUFFIX
+  SIX = {{ flag?(:dory2_six_slim) }} ? SIX_SLIM_BODY : SIX_BODY
 end

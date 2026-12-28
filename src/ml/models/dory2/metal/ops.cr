@@ -51,7 +51,12 @@ module ML::Dory2::Metal
     {% else %}
       private GDP_FORMAT = ""
     {% end %}
-    private GDP_MV    = Q4_PREFIX + Q4_MV + "\n" + Q6_DECODE_MV + "\n" + GDP_PREFIX + GDP_FORMAT + ROWS_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
+    {% if flag?(:dory2_gdp_slim) %}
+      private GDP_SLIM_FORMAT = "#define DORY2_GDP_SLIM 1\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_slim.metal") }} + "\n"
+    {% else %}
+      private GDP_SLIM_FORMAT = ""
+    {% end %}
+    private GDP_MV    = Q4_PREFIX + Q4_MV + "\n" + Q6_DECODE_MV + "\n" + GDP_PREFIX + GDP_FORMAT + GDP_SLIM_FORMAT + ROWS_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
     private QUANT_MM  = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/quant_prefill.metal") }}
     private FLASH     = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_prefill.metal") }}
     private FLASH_GQA = "#define DORY2_GQA_PREFILL 1\n" + FLASH
@@ -539,9 +544,10 @@ module ML::Dory2::Metal
         end
       end
       c, t = tile_shape(n, 14336)
-      v_q6 = quant && @weights.inspector.tensor(prefix + "attn_v.weight").type.q6_k?
+      v_name = prefix + "attn_v.weight"
+      v_q6 = quant && @weights.inspector.tensor(v_name).type.q6_k?
       if v_q6 && n >= 768
-        tiles = pack_k(@weights[prefix + "attn_v.weight"], 3072, 9216, n,
+        tiles = pack_k(@weights[v_name], 3072, 9216, n,
           input.storage, mixed.storage, z.storage, alpha.storage, beta.storage)
       elsif quant && n >= Q4_PACK_MIN_TOKENS
         # Only homogeneous groups benefit from packing all six matrices.
@@ -549,7 +555,14 @@ module ML::Dory2::Metal
           input.storage, mixed.storage, z.storage, alpha.storage, beta.storage)
       end
       if n == 1 || small_decode
-        set_simd_pipeline(v_q6 ? "dory2_gdp_q6_k_decode" : "dory2_gdp_q4_k_decode", GDP_MV, GDP_DECODE_THREADS)
+        decode_name = if v_q6 && @weights.gdp_decode_slim?(v_name)
+                        "dory2_gdp_q6_k_decode_slim"
+                      elsif v_q6
+                        "dory2_gdp_q6_k_decode"
+                      else
+                        "dory2_gdp_q4_k_decode"
+                      end
+        set_simd_pipeline(decode_name, GDP_MV, GDP_DECODE_THREADS)
       elsif group_tiles
         t = 64
         set_simd_pipeline("dory2_gdp_q4_k_pack", QUANT_MM, 256)
@@ -572,7 +585,7 @@ module ML::Dory2::Metal
                w.offset % 16 == 0 && w.size == tensor.data_bytes
           raise ArgumentError.new("Invalid Dory2 GDP projection weights")
         end
-        {% if flag?(:dory2_gdp_compact) %}
+        {% if flag?(:dory2_gdp_compact) || flag?(:dory2_gdp_slim) %}
           w = @weights.gdp_decode_weight(name) if n == 1 || small_decode
         {% end %}
         (i == 0 && tiles ? tiles : w).bind(@encoder, i)

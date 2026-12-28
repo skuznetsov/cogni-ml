@@ -4883,6 +4883,202 @@ scripts/run_safe.sh build/dory2_input_up 590 16384 \
 Recheck the full graph and per-position numerical comparisons after
 changing the model, selected matrices, compiler, device or Metal driver.
 
+## Lossless Six metadata and Q6_K GDP V compaction on M2 Max
+
+The two switches below keep the same quantized weights and the same
+two-pass graph as the Six control. Both default to off.
+
+* `-Ddory2_six_slim` uses the existing 1,744-byte Compact layout in
+  the Six schedule. The 1,840-byte Stripe row stores a 256-byte
+  register record area. A 12-byte Gaussian mask, a count with padding
+  and 144 bytes of paired 12-bit descriptors replace that area. The
+  48-byte scale table and 1,536 bytes of codes retain their contents. Each SIMD group reconstructs all 96
+  group IDs in threadgroup memory before the six waves. Transition
+  and ordinary Stripe still use their own layouts.
+* `-Ddory2_gdp_slim` packs only the Q6_K V inputs of grouped GDP
+  decode. Each 256-weight block drops the first signed scale equal
+  to −128 and stores its index in four bits. The 2,514-byte row
+  contains 2,304 code bytes, 180 retained scales, 24 bytes for the
+  original half multipliers and six index bytes. This keeps the code
+  and multiplier planes two-byte aligned. The kernel inserts the
+  missing scale and translates the other indices before the unchanged
+  dot product. Any block without −128 keeps **the whole matrix** on
+  the native 2,520-byte stride and shader. The original mapping
+  remains available to prefill and standalone projections. This switch
+  is independent of the existing Q4_K GDP compact option.
+
+### Decode weights and memory use
+
+The two-pass Six 8 policy visits eight selected FFN matrices 12 times
+and uses 21 other native FFN up projections. GDP visits 13 distinct
+Q6_K V matrices 17 times. All 1,437,696 V blocks contained −128,
+including 20,578 with more than one such scale. The graph profilers
+record the lengths of the weight views used for decode. The unique
+columns count each physical tensor once. The per-step columns count
+each logical visit.
+
+| Stage | Unique bytes, original | Unique bytes, slim | Bytes/step, original | Bytes/step, slim |
+| --- | ---: | ---: | ---: | ---: |
+| FFN up | 499,384,320 | 489,947,136 | 717,225,984 | 703,070,208 |
+| GDP input | 679,919,616 | 679,200,768 | 988,913,664 | 987,973,632 |
+
+Together the two stages bind 15,095,808 fewer bytes per step (0.885%).
+FFN up saves 9 MiB of Metal buffer storage. GDP allocates an additional
+301,197,312-byte decode buffer while retaining the GGUF mapping, so
+the combined build adds 278.24 MiB in buffer allocations. The file
+size is unchanged. The archived Metal System Trace counter still
+reported zero read bandwidth on all four rings with over 99.97%
+coverage. These byte counts establish the physical sizes of the
+selected representations. They cannot determine DRAM transactions,
+cache hits or process RSS.
+
+An enumeration of the source offsets in `g32_five.metal`,
+`g32_compact.metal` and `gdp_q4_decode.metal` gives two different
+predictions. Counting each address once per row, Six drops from
+1,840 to 1,741 bytes (three padding bytes are unused), and V drops
+from 2,520 to 2,514 bytes. Counting the width of each source load
+for each lane separately, Six rises from 2,176 to 2,464 bytes and V
+from 3,456 to 3,600. Every lane reads the same Six mask and count.
+For V, sixteen lanes each read an index byte per block while only
+four skip a scale. Per step, the number of distinct source bytes
+drops by 15,538,176, while the sum across lanes grows by 65,028,096
+bytes. The enumeration covers all 97 possible counts of linear
+groups and every omitted-scale index. Compiler optimizations, coalescing
+and caches can change the number of requests reaching memory.
+
+### Isolated full-graph timings
+
+Each build includes `-Ddory2_first_sparse6`. Run the four builds in
+table order and again in reverse, in separate processes with one
+warmup and three timed repetitions each. The 50-token code prompt
+precedes 160 queued greedy steps without drafting. Require three fresh
+GPU utilization samples at or below 10% before launch and each timed
+repetition. Rank the fastest wall rate with active-residency-weighted
+frequency at least 1370 MHz, coverage and activity each at least 70%,
+and valid sample delivery. The GPU column is the command interval
+union for that same winning repetition.
+
+| Slim build | Eligible | Tokens/s | Active MHz | GPU ms/token | Outside GPU ms/token |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Neither | 6/6 | 84.288 | 1398.00 | 11.6390 | 0.2251 |
+| FFN up | 6/6 | 84.456 | 1398.00 | 11.7208 | 0.1198 |
+| GDP input | 6/6 | 83.724 | 1398.00 | 11.8125 | 0.1315 |
+| Both | 6/6 | 83.380 | 1398.00 | 11.8351 | 0.1582 |
+
+FFN up alone led the control by 0.20% on the wall clock. Its GPU
+commands took 0.0818 ms longer per token. In reverse order it reached
+81.916 t/s at 1395.04 MHz against the control's 83.148 at 1393.44 MHz.
+GDP input lost 0.67% and the joint build lost 1.08% on the best
+qualifying runs. Keep both switches off by default. The control needs
+to save 0.753 ms per token to reach 90 t/s.
+
+The in-command profiler yielded one eligible control window out of
+three and two joint windows out of fifteen. The best windows ran at
+1394.69 and 1383.07 MHz, respectively. The 12 G32 up dispatches
+took 1.0800 and 1.2188 ms per step. The 17 grouped GDP inputs with
+a Q6_K V projection took 1.7000 and 1.8451 ms. The unchanged Q4_K
+up dispatches took 1.4231 and 1.4249 ms, and the unchanged all-Q4_K
+GDP inputs took 1.3252 and 1.3293 ms. The changes concentrate in
+the two new decoders. Instrumentation splits Metal passes, and the
+small number of eligible profiles limits attribution. Only the
+unsplit series enters the speed comparison.
+
+Offline compilation of the actual Metal source strings for
+`applegpu_g14s` reproduced the original six entry point bodies with
+both switches off. Only Six changed among these bodies with both
+enabled. Its text grew from 8,364 to 9,338 bytes. The new V decoder
+contains 6,610 bytes versus 5,794 for the native one. Static code
+size does not measure instructions executed per token.
+
+### Separate test of BF16-derived Q4_K V weights
+
+A scratch probe repacked V directly from BF16 with
+`quantize_row_q4_K_ref` and used the changed views for prefill and
+both decode passes. On four selection and audit prompts (256 positions),
+reducing all 13 Q6_K V matrices to Q4_K raised mean KL against BF16
+by 5.41% relative to Q4_K_M. Reducing just the four repeated matrices
+raised it by 3.25%. The early single-visit set (0, 2, 4, 9) lowered
+it by 3.29%, so that set advanced to a separate 28-prompt check.
+
+The early set cut 29,196,288 bytes per step and added 63,700,992
+bytes of separate Q4_K buffers. It reached 85.828 t/s at 1398 MHz
+(4/6 qualifying) versus 85.072 at 1398 MHz (3/3) for its separate
+pilot control. Both produced the same 161 code IDs. The first story
+difference was at token seven. No FP32 logit row was identical to
+Six 8 on either prompt.
+
+Combining the early V replacement with slim Six removed 43,352,064
+bound bytes per step relative to Six 8. It reproduced all 42,205,184
+FP32 logits of the early variant on code and story. Only one of
+twelve repetitions qualified, at 81.372 t/s and 1376.40 MHz.
+That single sample gives little evidence about the size of the
+slowdown relative to the early variant.
+
+On 1,765 positions the early set retained 1,624 BF16 top-1 IDs
+at mean KL 0.036102895. Its KL was 1.66% lower than Q4_K_M
+overall but 0.10% higher on the first 20 prompts and 5.74% lower
+on the last eight. It also had higher overall KL than unchanged
+Six 8. Keep the changed weights outside the runtime.
+
+### Numerical checks and rollback
+
+The default and slim CPU suites each passed 68 examples. The Metal
+projection suite passed 13 examples per build with both switches off,
+both on with first-active, and with Q6_K compaction plus compact Q4_K,
+quad GDP, four-row Q4_K and fast Q4/Q6. Both Six layouts passed ten
+Metal examples each, including pre-reduction comparisons for 0–96
+linear groups. A separate checker rebuilt the expected masks and
+descriptors from the archived Stripe rows and rejected eight corruptions.
+For every compressed V block it compared the codes, multiplier, omitted
+index and retained scales against the mapped GGUF.
+
+In a private GGUF fixture, removing the only −128 scale from one
+block of layer 0 switched just that matrix back to native Q6_K.
+The other 12 matrices still used the slim layout. The Metal
+projection check passed with the fallback and on the original model.
+
+All four integrated builds reproduced the reference IDs and every
+FP32 logit for the Six 8 code and story trajectories. The joint build
+also matched Six 21. Together the two selections cover 84,410,368
+logits (two prompts × 161 positions × 131,072 logits per selection).
+
+The joint build reproduced all 84 archived prompt and policy
+summaries, including RMS. On 28 prompts and 1,765 BF16 teacher
+positions, Q4_K_M retained 1,618 top-1 IDs at mean KL 0.036711088.
+Six 8 retained 1,620 at 0.035872847 (−2.28%) and Six 21 retained
+1,623 at 0.035529186 (−3.22%). The advantage comes from the G32
+selection. On the last eight prompts both selections lowered KL but
+retained only 449 and 445 of 485 IDs versus 450 for Q4_K_M.
+
+To reproduce, follow [Repeating the command trace](#repeating-the-command-trace)
+with the Six 8 manifest. Build separate binaries, varying the two
+slim switches independently. With the model paths and bridge flags
+set, this example runs the joint CPU and Metal checks and emits an
+unranked command trace. Run the Metal checks on an idle GPU.
+
+```sh
+scripts/run_safe.sh "$(command -v crystal)" 240 8200 spec \
+  -Ddory2_gdp_slim -Ddory2_six_slim \
+  scripts/dory2_reference/g32_{six_slim,stage_labels,split,compact,command_spans,stage_clock}_spec.cr \
+  spec/dory2_{activation_quant,weight_calibration,gdp_compact,gdp_slim,inspector,qbit_reconstruction}_spec.cr \
+  --link-flags "$LINK"
+flags=(-Ddory2_first_sparse6 -Ddory2_gdp_slim -Ddory2_six_slim)
+for suite in spec/dory2_quant_metal_spec.cr scripts/dory2_reference/g32_split_metal_spec.cr
+do
+  DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 400 15400 spec \
+    "${flags[@]}" "$suite" --link-flags "$LINK" || exit 1
+done
+scripts/run_safe.sh "$(command -v crystal)" 300 8200 build --release \
+  "${flags[@]}" scripts/dory2_reference/profile_g32_commands.cr \
+  --link-flags "$LINK" -o build/dory2_slim
+scripts/run_safe.sh build/dory2_slim 590 16384 \
+  "$SIX8_DIR" newcode.ids 160 3 8200 six forward
+```
+
+Omit the slim flags to restore the original bindings. Rerun both
+the numerical comparisons and the isolated series after changes to
+the model, selection, kernel, compiler, driver or device.
+
 ## Checks
 
 ```sh

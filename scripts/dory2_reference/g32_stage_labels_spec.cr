@@ -87,6 +87,21 @@ describe Labels do
     expect_raises(ArgumentError) { Labels.validate!(out_of_order, layout, false) }
   end
 
+  it "accepts native fallback and only the enabled slim GDP input" do
+    layout = stage_label_layout
+    passes = stage_label_passes
+    passes[1] = passes[1].merge(pipeline: "dory2_gdp_q6_k_decode")
+    Labels.validate!(passes, layout, false)
+    passes[1] = passes[1].merge(pipeline: "dory2_gdp_q6_k_decode_slim")
+    {% if flag?(:dory2_gdp_slim) %}
+      Labels.validate!(passes, layout, false)
+    {% else %}
+      expect_raises(ArgumentError) { Labels.validate!(passes, layout, false) }
+    {% end %}
+    passes[1] = passes[1].merge(pipeline: "dory2_gdp_q4_k_decode_slim")
+    expect_raises(ArgumentError) { Labels.validate!(passes, layout, false) }
+  end
+
   it "requires the requested G32 decoder on selected physical layers only" do
     layout = stage_label_layout
     passes = stage_label_passes

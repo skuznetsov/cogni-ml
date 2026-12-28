@@ -127,11 +127,16 @@ static inline uint dory2_q6_load4(device const uchar* p) {
 // V has twelve Q6_K blocks per row. Lanes alternate even and odd blocks,
 // keeping the dot products and reduction in simd_mv_q6k_f32_rows order.
 // Each uint mask operates on four independent byte lanes.
+template<bool Slim>
 static inline void dory2_v_q6_packed(
     device const uchar* weights, device const float* x, device float* output,
     uint group, ushort lane, ushort simd) {
     constexpr uint blocks = 3072u / 256u;
+#ifdef DORY2_GDP_SLIM
+    constexpr uint row_bytes = Slim ? DORY2_GDP_SLIM_Q6_ROW_BYTES : blocks * 210u;
+#else
     constexpr uint row_bytes = blocks * 210u;
+#endif
     const uint first = (group * 2u + uint(simd)) * 3u;
     const uint ix = uint(lane) & 1u;
     const uint ip = uint(lane) / 16u;
@@ -151,7 +156,24 @@ static inline void dory2_v_q6_packed(
             yl[4*l + 3] = y[l + 96];
         }
         FOR_UNROLL for (short row = 0; row < 3; ++row) {
-            device const uchar* p = weights + (first + uint(row)) * row_bytes + i * 210u;
+            device const uchar* row_base = weights + (first + uint(row)) * row_bytes;
+            device const uchar* p;
+            device const uchar* scale_bytes;
+            device const uchar* d_bytes;
+#ifdef DORY2_GDP_SLIM
+            uint omitted_scale = 0u;
+            if (Slim) {
+                p = row_base + i * 192u;
+                scale_bytes = row_base + DORY2_GDP_SLIM_Q6_CODES_BYTES + i * 15u;
+                d_bytes = row_base + DORY2_GDP_SLIM_Q6_D_OFFSET + i * 2u;
+                omitted_scale = dory2_gdp_slim_q6_scale_index(row_base, i);
+            } else
+#endif
+            {
+                p = row_base + i * 210u;
+                scale_bytes = p + 192u;
+                d_bytes = p + 208u;
+            }
 #ifdef DORY2_FAST_Q6
             const Q56KFastCodes4 codes = q56k_fast_unpack4(
                 q56k_fast_load4(p + loff),
@@ -170,10 +192,21 @@ static inline void dory2_v_q6_packed(
             const uchar4 q2 = as_type<uchar4>(((a >> 4) & 0x0f0f0f0fu) | (h & 0x30303030u));
             const uchar4 q3 = as_type<uchar4>(((b >> 4) & 0x0f0f0f0fu) | ((h & 0xc0c0c0c0u) >> 2));
 #endif
-            const char4 sc = char4(*(device const char*)(p + 192u + is),
-                                   *(device const char*)(p + 194u + is),
-                                   *(device const char*)(p + 196u + is),
-                                   *(device const char*)(p + 198u + is));
+            char4 sc;
+#ifdef DORY2_GDP_SLIM
+            if (Slim) {
+                sc = char4(dory2_gdp_slim_q6_scale(scale_bytes, omitted_scale, is + 0u),
+                           dory2_gdp_slim_q6_scale(scale_bytes, omitted_scale, is + 2u),
+                           dory2_gdp_slim_q6_scale(scale_bytes, omitted_scale, is + 4u),
+                           dory2_gdp_slim_q6_scale(scale_bytes, omitted_scale, is + 6u));
+            } else
+#endif
+            {
+                sc = char4(*(device const char*)(scale_bytes + is),
+                           *(device const char*)(scale_bytes + is + 2u),
+                           *(device const char*)(scale_bytes + is + 4u),
+                           *(device const char*)(scale_bytes + is + 6u));
+            }
             float4 sums = float4(0.f);
             FOR_UNROLL for (short l = 0; l < 4; ++l) {
 #ifdef DORY2_FAST_Q6
@@ -188,7 +221,7 @@ static inline void dory2_v_q6_packed(
                 sums[3] += yl[4*l + 3] * (int(q3[l]) - 32);
 #endif
             }
-            const half d = *reinterpret_cast<device const half*>(p + 208u);
+            const half d = *reinterpret_cast<device const half*>(d_bytes);
             acc[row] += d * (sums[0] * sc[0] + sums[1] * sc[1] + sums[2] * sc[2] + sums[3] * sc[3]);
         }
     }
@@ -201,7 +234,7 @@ static inline void dory2_v_q6_packed(
 // Six disjoint projections share one dispatch. The X coordinate selects
 // the verifier token and Y selects the weight group. V can use Q6_K,
 // while K/Q/Z/alpha/beta always use the packed Q4_K GEMV.
-template<bool VQ6>
+template<bool VQ6, bool Q6Slim = false>
 kernel void dory2_gdp_decode(
     device const uchar* wv [[buffer(0)]], device const uchar* wk [[buffer(1)]],
     device const uchar* wq [[buffer(2)]], device const uchar* wz [[buffer(3)]],
@@ -223,7 +256,7 @@ kernel void dory2_gdp_decode(
     // Two SIMD groups each compute three V rows from the same input.
     constexpr uint v_groups = VQ6 ? 9216u / 6u : 0u;
     if (group.y < v_groups) {
-        dory2_v_q6_packed(wv, input, mixed, group.y, lane, simd);
+        dory2_v_q6_packed<Q6Slim>(wv, input, mixed, group.y, lane, simd);
         return;
     }
     // The Q4_K suffix still starts at K after a Q6_K prefix.
@@ -254,7 +287,10 @@ using Dory2GDPDecode = void(device const uchar*, device const uchar*, device con
                              device const float*, device float*, device float*, device float*, device float*,
                              uint3, ushort, ushort);
 template [[host_name("dory2_gdp_q4_k_decode")]] kernel Dory2GDPDecode dory2_gdp_decode<false>;
-template [[host_name("dory2_gdp_q6_k_decode")]] kernel Dory2GDPDecode dory2_gdp_decode<true>;
+template [[host_name("dory2_gdp_q6_k_decode")]] kernel Dory2GDPDecode dory2_gdp_decode<true, false>;
+#ifdef DORY2_GDP_SLIM
+template [[host_name("dory2_gdp_q6_k_decode_slim")]] kernel Dory2GDPDecode dory2_gdp_decode<true, true>;
+#endif
 
 kernel void dory2_adapter_down(
     device const uchar* weights [[buffer(0)]], device const float* x [[buffer(1)]],

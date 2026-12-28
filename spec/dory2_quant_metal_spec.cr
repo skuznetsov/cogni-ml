@@ -19,6 +19,33 @@ require "spec"
     end
   end
 
+  {% if flag?(:dory2_gdp_slim) %}
+    # Check both pitches independently of the loader. A raw fallback must
+    # correspond to a block that cannot omit a -128 scale.
+    private def qcheck_gdp_slim(raw : ML::Dory2::View, decode : ML::Dory2::View) : Nil
+      raw.size.should eq(9216 * 2520)
+      src = Bytes.new(raw.buffer.contents.as(UInt8*) + raw.offset, raw.size.to_i)
+      if decode == raw
+        (9216 * 12).times.any? { |i| !src[i * 210 + 192, 16].includes?(128_u8) }.should be_true
+        return
+      end
+      decode.size.should eq(9216 * 2514)
+      dst = Bytes.new(decode.buffer.contents.as(UInt8*) + decode.offset, decode.size.to_i)
+      9216.times do |row|
+        packed = dst[row * 2514, 2514]
+        12.times do |b|
+          block = src[(row * 12 + b) * 210, 210]
+          index = (packed[2508 + b // 2] >> (4 * (b % 2))) & 15
+          unless packed[b * 192, 192] == block[0, 192] && packed[2484 + b * 2, 2] == block[208, 2] &&
+                 block[192 + index] == 128 && packed[2304 + b * 15, index] == block[192, index] &&
+                 packed[2304 + b * 15 + index, 15 - index] == block[193 + index, 15 - index]
+            raise "GDP Q6_K row #{row} block #{b} changed during packing"
+          end
+        end
+      end
+    end
+  {% end %}
+
   # Reassemble the logical word independently of the shader's pointer arithmetic.
   private def qsparse_word(tile : Pointer(UInt8), lane : Int32, block : Int32, slot : Int32, part : Int32) : UInt32
     stream = 2 * slot + block % 2
@@ -1231,6 +1258,12 @@ require "spec"
                 decode.size.should eq(tensor.dims[1] * 1720)
                 decode.buffer.should_not eq(weights[name].buffer)
               else
+                {% if flag?(:dory2_gdp_slim) %}
+                  if tensor.type.q6_k?
+                    qcheck_gdp_slim(weights[name], decode)
+                    next
+                  end
+                {% end %}
                 decode.should eq(weights[name])
               end
             end
@@ -1277,7 +1310,12 @@ require "spec"
                       op.gdp_projections(prefix, input, mixed, z, alpha, beta)
                       dtype = index == 0 ? "q6_k" : "q4_k"
                       if n == 1 || verify
-                        op.encoder.dory2_spec_pipeline_name.should eq("dory2_gdp_#{dtype}_decode")
+                        pipeline = "dory2_gdp_#{dtype}_decode"
+                        {% if flag?(:dory2_gdp_slim) %}
+                          v_name = prefix + "attn_v.weight"
+                          pipeline += "_slim" if index == 0 && weights.gdp_decode_weight(v_name) != weights[v_name]
+                        {% end %}
+                        op.encoder.dory2_spec_pipeline_name.should eq(pipeline)
                         # The Q6_K V prefix always owns 1,536 two-SIMD tiles.
                         {% if flag?(:dory2_q4_gdp4) %}
                           tiles = index == 0 ? 2224 : 1840

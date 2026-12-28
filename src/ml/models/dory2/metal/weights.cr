@@ -2,6 +2,7 @@ require "../view"
 require "../lut8_bundle"
 require "../inspector"
 require "./gdp_compact"
+require "./gdp_slim"
 
 module ML::Dory2::Metal
   # Keep the switches independent for isolated full-graph measurements.
@@ -34,6 +35,9 @@ module ML::Dory2::Metal
     @windows = [] of ML::MetalBuffer
     @views = {} of String => View
     @compact_gdp = {} of String => View
+    {% if flag?(:dory2_gdp_slim) %}
+      @slim_gdp = {} of String => View
+    {% end %}
     GDP_INPUTS = {"attn_v", "attn_k", "attn_q", "attn_gate", "ssm_alpha", "ssm_beta"}
     @lut8 = {} of String => View
     @sparse_down = {} of String => View
@@ -105,6 +109,9 @@ module ML::Dory2::Metal
         {% if flag?(:dory2_gdp_compact) %}
           prepare_compact_gdp if @inspector.quantized?
         {% end %}
+        {% if flag?(:dory2_gdp_slim) %}
+          prepare_slim_gdp if @inspector.quantized?
+        {% end %}
       rescue ex
         close
         raise ex
@@ -116,12 +123,25 @@ module ML::Dory2::Metal
     end
 
     # The grouped decode shader and binding must agree on the row stride.
-    # Keep the original views for prefill, standalone projections and Q6_K V.
+    # Keep the original views for prefill, standalone projections and fallbacks.
     def gdp_decode_weight(name : String) : View
+      {% if flag?(:dory2_gdp_slim) %}
+        if slim = @slim_gdp[name]?
+          return slim
+        end
+      {% end %}
       {% if flag?(:dory2_gdp_compact) %}
         return @compact_gdp[name] if @inspector.tensor(name).type.q4_k?
       {% end %}
       @views[name]
+    end
+
+    def gdp_decode_slim?(name : String) : Bool
+      {% if flag?(:dory2_gdp_slim) %}
+        @slim_gdp.has_key?(name)
+      {% else %}
+        false
+      {% end %}
     end
 
     private def prepare_compact_gdp : Nil
@@ -146,6 +166,36 @@ module ML::Dory2::Metal
         dest = Bytes.new(buffer.contents.as(UInt8*) + offset, bytes.to_i)
         GDPCompact.pack_q4_k_matrix!(source, rows, dest)
         @compact_gdp[t.name] = View.new(buffer, offset, bytes)
+        offset += bytes
+      end
+    end
+
+    private def prepare_slim_gdp : Nil
+      layers = @inspector.config.layout(2, CacheMode::PerLoop).layers.select(&.kind.gdp?)
+      tensors = layers.map(&.physical).uniq.map do |id|
+        @inspector.tensor("blk.#{id}.attn_v.weight")
+      end.select(&.type.q6_k?)
+      return if tensors.empty?
+      size = tensors.sum { |t| t.dims[1] * GDPSlim::Q6_ROW_BYTES }
+      device = ML::Metal::Device.instance
+      if size > Math.min(WeightPlatform.gs_max_buffer_length,
+           device.recommended_working_set_size - device.current_allocated_size)
+        raise IO::Error.new("Insufficient Metal working set for slim GDP")
+      end
+      buffer = ML::MetalBuffer.new(size)
+      @windows << buffer
+      offset = 0_i64
+      tensors.each do |t|
+        rows = t.dims[1].to_i
+        bytes = rows.to_i64 * GDPSlim::Q6_ROW_BYTES
+        source = Bytes.new(@base + @inspector.gguf.data_offset + t.offset.to_i64, t.data_bytes.to_i)
+        dest = Bytes.new(buffer.contents.as(UInt8*) + offset, bytes.to_i)
+        begin
+          GDPSlim.pack_q6_k_matrix!(source, rows, dest)
+          @slim_gdp[t.name] = View.new(buffer, offset, bytes)
+        rescue GDPSlim::NeedsWide
+          # The grouped decoder selects the native stride for this tensor.
+        end
         offset += bytes
       end
     end
@@ -292,6 +342,9 @@ module ML::Dory2::Metal
       raise IO::Error.new("Close Dory2 sessions before weights") unless @sessions == 0
       @lut8.clear
       @compact_gdp.clear
+      {% if flag?(:dory2_gdp_slim) %}
+        @slim_gdp.clear
+      {% end %}
       @sparse_down.clear
       @views.clear
       @windows.each(&.release)

@@ -19,6 +19,8 @@ module Dory2Reference::G32
   MATRIX_BYTES     = 12288 * Split::SOURCE_ROW
   SPLIT_BYTES      = 12288 * Split::ROW_BYTES
   COMPACT_BYTES    = 12288 * Compact::ROW_BYTES
+  SIX_SLIM_BYTES   = COMPACT_BYTES
+  SIX_SLIM_ENABLED = {{ flag?(:dory2_six_slim) }}
   DIRECT_BYTES     = 12288 * Direct::ROW_BYTES
   STRIPE_BYTES     = 12288 * Stripe::ROW_BYTES
   TRANSITION_BYTES = 12288 * Transition::ROW_BYTES
@@ -162,6 +164,7 @@ module ML::Dory2::Metal
       fold = mode.starts_with?("fold")
       prime = mode.starts_with?("prime")
       six = mode.starts_with?("six")
+      six_slim = six && Dory2Reference::G32::SIX_SLIM_ENABLED
       transition = mode.starts_with?("transition")
       stripe = six || mode.starts_with?("stripe")
       palette = mode.starts_with?("palette")
@@ -235,7 +238,9 @@ module ML::Dory2::Metal
         if use && (split || compact || direct || dense || prime || stripe || transition || palette)
           # Repack only validated bytes. Reuse the input scratch for the next
           # matrix and keep just the repacked view in the Metal weight owner.
-          packed_size = if palette
+          packed_size = if six_slim
+                          Dory2Reference::G32::SIX_SLIM_BYTES
+                        elsif palette
                           Dory2Reference::G32::PALETTE_BYTES
                         elsif transition
                           Dory2Reference::G32::TRANSITION_BYTES
@@ -255,7 +260,9 @@ module ML::Dory2::Metal
           buffer = ML::MetalBuffer.new(packed_size.to_i64)
           @windows << buffer
           packed = Bytes.new(buffer.contents.as(UInt8*), packed_size)
-          if palette
+          if six_slim
+            Dory2Reference::G32::Compact.pack!(payload, packed)
+          elsif palette
             unless Dory2Reference::G32::Palette.pack?(payload, packed)
               # Discard this matrix's partial dictionary before falling back.
               STDERR.puts "G32 Palette dictionary overflow on #{name}, using Stripe"
@@ -390,7 +397,12 @@ module ML::Dory2::Metal
         raise "G32 Palette layout mismatch" unless weight.size.in?(Dory2Reference::G32::PALETTE_BYTES, Dory2Reference::G32::STRIPE_BYTES)
       else
         raise "Unexpected G32 Palette weights" if weight.size == Dory2Reference::G32::PALETTE_BYTES
-        raise "G32 Stripe layout mismatch" unless @weights.g32_stripe? == (weight.size == Dory2Reference::G32::STRIPE_BYTES)
+        if @weights.g32_six?
+          six_bytes = Dory2Reference::G32::SIX_SLIM_ENABLED ? Dory2Reference::G32::SIX_SLIM_BYTES : Dory2Reference::G32::STRIPE_BYTES
+          raise "G32 Six layout mismatch" unless weight.size == six_bytes
+        else
+          raise "G32 Stripe layout mismatch" unless @weights.g32_stripe? == (weight.size == Dory2Reference::G32::STRIPE_BYTES)
+        end
       end
       @weights.count_g32(name, input.count)
       case weight.size
@@ -442,7 +454,9 @@ module ML::Dory2::Metal
         set_simd_pipeline("dory2_g32_direct_up", G32Sources::DIRECT, 64)
       when Dory2Reference::G32::COMPACT_BYTES
         raise "Misaligned G32 compact input" unless input.storage.offset % 16 == 0
-        if @weights.g32_paired?
+        if @weights.g32_six?
+          set_simd_pipeline("dory2_g32_six_up", G32Sources::SIX, 64)
+        elsif @weights.g32_paired?
           set_simd_pipeline("dory2_g32_paired_up", G32Sources::PAIRED, 64)
         elsif @weights.g32_u16?
           set_simd_pipeline("dory2_g32_u16_up", G32Sources::U16, 64)
