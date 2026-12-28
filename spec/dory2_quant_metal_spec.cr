@@ -51,7 +51,11 @@ require "spec"
   # Reassemble the logical word independently of the shader's pointer arithmetic.
   private def qsparse_word(tile : Pointer(UInt8), lane : Int32, block : Int32, slot : Int32, part : Int32) : UInt32
     stream = 2 * slot + block % 2
-    group = (stream * 24 + block // 2) * 4 + part
+    {% if flag?(:dory2_plane_sparse6) %}
+      group = (((stream // 4) * 24 + block // 2) * 4 + part) * 4 + stream % 4
+    {% else %}
+      group = (stream * 24 + block // 2) * 4 + part
+    {% end %}
     {% if flag?(:dory2_compact_sparse6) %}
       codes = tile + group * 96
       scale = (slot // 8) * 8 + (slot % 8) // 4 + 2 * part
@@ -514,6 +518,13 @@ require "spec"
           end
           block[192] = (255 - row).to_u8
         end
+        # Populate a complete tile independently of the GPU packing order.
+        # Leave the d fields finite so the exceptional masks stay unchanged.
+        full = raw.contents.as(UInt8*) + 64 * 48 * 210
+        (32 * 48).times do |i|
+          208.times { |j| full[210 * i + j] = ((i * 73) ^ (i >> 3) ^ (j * 29) ^ (j >> 2)).to_u8! }
+          full.as(UInt16*)[105 * i + 104] = (i + 1).to_u16
+        end
         # Tile 1, odd block 1 starts the second reduction lane's stream.
         odd = raw.contents.as(UInt8*) + (32 * 48 + 1) * 210
         odd[0] = 7_u8
@@ -549,6 +560,29 @@ require "spec"
           end
         end
         sign_bits = signed ? 0x00820820_u32 : 0_u32
+        complete = tile + packed_bytes // 96
+        multipliers = (complete + packed_bytes // 96 - 48 * 32 * 2).as(UInt16*)
+        (32 * 48).times do |i|
+          lane, block = i // 48, i % 48
+          multipliers[block * 32 + lane].should eq(i + 1)
+          data = full + 210 * i
+          64.times do |part|
+            # Source order is two halves of 128 values, four 32-wide
+            # sections per half and eight groups of four per section.
+            section = (part // 8) % 4
+            slot = (part // 32) * 8 + part % 8
+            expected_word = data[192 + part // 4].to_u32 << 24
+            4.times do |j|
+              col = 4 * (part % 8) + j
+              lo = data[(part // 32) * 64 + (section % 2) * 32 + col]
+              hi = data[128 + (part // 32) * 32 + col]
+              code = ((lo >> (4 * (section // 2))) & 15) | (((hi >> (2 * section)) & 3) << 4)
+              expected_word |= code.to_u32 << (6 * j)
+            end
+            actual = qsparse_word(complete, lane, block, slot, section) ^ sign_bits
+            raise "Sparse word mismatch row #{lane} block #{block} part #{part}" unless actual == expected_word
+          end
+        end
         qsparse_word(tile, 0, 1, 0, 0).should eq(0x82000007_u32 ^ sign_bits)
         256.times do |i|
           half = i // 128
@@ -1268,6 +1302,26 @@ require "spec"
       begin
         weights = ML::Dory2::Metal::Weights.new(ENV["DORY2_Q4_GGUF"])
         begin
+          {% if flag?(:dory2_gdp_plane) %}
+            layers = weights.inspector.config.layout(2, ML::Dory2::CacheMode::PerLoop).layers.select(&.kind.gdp?)
+            native = Bytes.new(9216 * 2520)
+            checked = 0
+            layers.map(&.physical).uniq.each do |id|
+              name = "blk.#{id}.attn_v.weight"
+              next unless weights.inspector.tensor(name).type.q6_k?
+              raw = weights[name]
+              packed = weights.gdp_decode_weight(name, prepare: false)
+              packed.buffer.should_not eq(raw.buffer)
+              packed.size.should eq(raw.size)
+              (packed.offset % 128).should eq(0)
+              data = Bytes.new(packed.buffer.contents.as(UInt8*) + packed.offset, packed.size.to_i)
+              ML::Dory2::Metal::GDPPlane.unpack_q6_k_matrix!(data, 9216, native)
+              original = Bytes.new(raw.buffer.contents.as(UInt8*) + raw.offset, raw.size.to_i)
+              raise "Q6_K GDP plane mismatch for #{name}" unless native == original
+              checked += 1
+            end
+            checked.should be > 0
+          {% end %}
           {"blk.0.", "blk.7."}.each_with_index do |prefix, index|
             weights.inspector.tensor(prefix + "attn_v.weight").type.q6_k?.should eq(index == 0)
             ML::Dory2::Metal::Weights::GDP_INPUTS.each do |key|
@@ -1292,6 +1346,12 @@ require "spec"
                 {% if flag?(:dory2_gdp_slim) %}
                   if tensor.type.q6_k?
                     qcheck_gdp_slim(weights[name], decode)
+                    next
+                  end
+                {% elsif flag?(:dory2_gdp_plane) %}
+                  if tensor.type.q6_k?
+                    decode.buffer.should_not eq(weights[name].buffer)
+                    decode.size.should eq(weights[name].size)
                     next
                   end
                 {% end %}
@@ -1345,6 +1405,8 @@ require "spec"
                         {% if flag?(:dory2_gdp_slim) %}
                           v_name = prefix + "attn_v.weight"
                           pipeline += "_slim" if index == 0 && weights.gdp_decode_weight(v_name) != weights[v_name]
+                        {% elsif flag?(:dory2_gdp_plane) %}
+                          pipeline += "_plane" if index == 0
                         {% end %}
                         op.encoder.dory2_spec_pipeline_name.should eq(pipeline)
                         # The Q6_K V prefix always owns 1,536 two-SIMD tiles.

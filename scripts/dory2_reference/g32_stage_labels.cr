@@ -105,7 +105,8 @@ module Dory2Reference::G32::StageLabels
     return false unless route.first[0] == "gdp_in"
     input = route.first[1]
     return false unless input.in?("dory2_gdp_q4_k_decode", "dory2_gdp_q6_k_decode") ||
-                        ({{ flag?(:dory2_gdp_slim) }} && input == "dory2_gdp_q6_k_decode_slim")
+                        ({{ flag?(:dory2_gdp_slim) }} && input == "dory2_gdp_q6_k_decode_slim") ||
+                        ({{ flag?(:dory2_gdp_plane) }} && input == "dory2_gdp_q6_k_decode_plane")
     return false unless route.last == {"gdp_out", "dory2_mv_q4_k_decode"}
     core = route[1...-1]
     return false unless core.all? { |stage, _| stage == "gdp_core" }

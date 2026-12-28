@@ -16,6 +16,17 @@ constant uint DOWN_D_OFFSET = 48u * 32u * 256u;
 constant uint DOWN_TILE_BYTES = 48u * 32u * 258u;
 #endif
 
+// The optional plane interleaves four neighboring reduction lanes at each
+// window and code group. Each SIMD group still accesses 32 consecutive output
+// lanes. The scale and d planes and tile stride are unchanged.
+static inline uint dory2_sparse6_code_group(uint sg, uint k, uint g) {
+#ifdef DORY2_PLANE_SPARSE6
+    return (((sg / 4u) * 24u + k) * 4u + g) * 4u + sg % 4u;
+#else
+    return (sg * 24u + k) * 4u + g;
+#endif
+}
+
 kernel void dory2_pack_sparse_down(
     device const uchar *src [[buffer(0)]], device uchar *dst [[buffer(1)]],
     uint3 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]])
@@ -43,8 +54,8 @@ kernel void dory2_pack_sparse_down(
             // Toggle each six-bit sign bit so signed shifts decode q - 32.
             word ^= 0x00820820u;
 #endif
+            const uint code_group = dory2_sparse6_code_group(sg, group.y / 2u, j);
 #ifdef DORY2_COMPACT_SPARSE6
-            const uint code_group = (sg * 24u + group.y / 2u) * 4u + j;
             const uint code_base = code_group * 96u;
             *reinterpret_cast<device ushort*>(p + code_base + lane * 2u) = ushort(word);
             p[code_base + 64u + lane] = uchar(word >> 16u);
@@ -56,7 +67,7 @@ kernel void dory2_pack_sparse_down(
             }
 #else
             word |= scale << 24u;
-            words[((sg * 24u + group.y / 2u) * 4u + j) * 32u + lane] = word;
+            words[code_group * 32u + lane] = word;
 #endif
         }
     }
@@ -116,7 +127,7 @@ static inline float dory2_sparse_down_lane(
 {
     const uint ix = sg & 1u;
     const uint slot = sg / 2u;
-#ifndef DORY2_COMPACT_SPARSE6
+#if !defined(DORY2_COMPACT_SPARSE6) && !defined(DORY2_PLANE_SPARSE6)
     device const uint *words = reinterpret_cast<device const uint*>(p) + sg * 24u * 4u * 32u;
 #endif
     float sum = 0.0f;
@@ -151,15 +162,21 @@ static inline float dory2_sparse_down_lane(
             if (active_masks[j] & bit) {
                 const uint g = j;
 #endif
+#if defined(DORY2_COMPACT_SPARSE6) || defined(DORY2_PLANE_SPARSE6)
+                const uint code_group = dory2_sparse6_code_group(sg, k, g);
+#endif
 #ifdef DORY2_COMPACT_SPARSE6
-                const uint code_group = (sg * 24u + k) * 4u + g;
                 const uint code_base = code_group * 96u;
                 const uint q = uint(*reinterpret_cast<device const ushort*>(p + code_base + lane * 2u)) |
                                (uint(p[code_base + 64u + lane]) << 16u);
                 const uint scale_index = (slot / 8u) * 8u + ((slot % 8u) / 4u) + 2u * g;
                 sc[j] = char(p[DOWN_SCALE_OFFSET + (b * 16u + scale_index) * 32u + lane]);
 #else
+#ifdef DORY2_PLANE_SPARSE6
+                const uint q = reinterpret_cast<device const uint*>(p)[code_group * 32u + lane];
+#else
                 const uint q = words[(k * 4u + g) * 32u + lane];
+#endif
                 sc[j] = char(q >> 24u);
 #endif
                 const float4 y = v[8u * g];

@@ -258,26 +258,26 @@ module ML::Dory2::Metal
 
           old_views = replacements.map { |name, _, _| {name, @views[name]} }
           old_infos = replacements.map { |name, _, _| {name, @inspector.tensor(name)} }
-          {% if flag?(:dory2_gdp_slim) %}
-            old_slim = replacements.map { |name, _, _| {name, @slim_gdp[name]?} }
+          {% if flag?(:dory2_gdp_slim) || flag?(:dory2_gdp_plane) %}
+            old_packed_v = replacements.map { |name, _, _| {name, @packed_gdp_v[name]?} }
           {% end %}
           @windows << buffer
           replacements.each do |name, view, info|
             @views[name] = view
             @inspector.tensors[name] = info
-            {% if flag?(:dory2_gdp_slim) %}
-              @slim_gdp.delete(name)
+            {% if flag?(:dory2_gdp_slim) || flag?(:dory2_gdp_plane) %}
+              @packed_gdp_v.delete(name)
             {% end %}
           end
         rescue ex
           old_views.try &.each { |name, view| @views[name] = view }
           old_infos.try &.each { |name, info| @inspector.tensors[name] = info }
-          {% if flag?(:dory2_gdp_slim) %}
-            old_slim.try &.each do |name, cached|
+          {% if flag?(:dory2_gdp_slim) || flag?(:dory2_gdp_plane) %}
+            old_packed_v.try &.each do |name, cached|
               if cached
-                @slim_gdp[name] = cached
+                @packed_gdp_v[name] = cached
               else
-                @slim_gdp.delete(name)
+                @packed_gdp_v.delete(name)
               end
             end
           {% end %}

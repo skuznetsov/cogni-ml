@@ -358,6 +358,7 @@ module ML::Dory2::Metal
       gdp = {} of String => Int64
       sparse_q6 = {} of String => Int64
       q6_visits = 0
+      plane_visits = 0
       up_bytes = gdp_bytes = g32_bytes = 0_i64
       layout.layers.each do |layer|
         prefix = "blk.#{layer.physical}."
@@ -377,15 +378,24 @@ module ML::Dory2::Metal
           GDP_INPUTS.each do |key|
             name = prefix + key + ".weight"
             bytes = gdp_decode_weight(name, prepare: false).size
+            {% if flag?(:dory2_gdp_plane) %}
+              plane_visits += 1 if @packed_gdp_v.has_key?(name)
+            {% end %}
             gdp[name] = bytes
             gdp_bytes += bytes
           end
         end
       end
-      {ffn_up: up.values.sum, ffn_up_per_step: up_bytes, g32: @g32_views.values.sum(&.size),
-       g32_per_step: g32_bytes, gdp_input: gdp.values.sum, gdp_input_per_step: gdp_bytes,
-       wave_matrices: wave_count, wave_storage: wave_bytes,
-       sparse_q6: sparse_q6.values.sum, sparse_q6_matrices: sparse_q6.size, sparse_q6_visits: q6_visits}
+      payload = {ffn_up: up.values.sum, ffn_up_per_step: up_bytes, g32: @g32_views.values.sum(&.size),
+                 g32_per_step: g32_bytes, gdp_input: gdp.values.sum, gdp_input_per_step: gdp_bytes,
+                 wave_matrices: wave_count, wave_storage: wave_bytes,
+                 sparse_q6: sparse_q6.values.sum, sparse_q6_matrices: sparse_q6.size, sparse_q6_visits: q6_visits}
+      {% if flag?(:dory2_gdp_plane) %}
+        payload.merge(gdp_plane_matrices: @packed_gdp_v.size, gdp_plane_storage: @packed_gdp_v.values.sum(&.size),
+          gdp_plane_visits: plane_visits)
+      {% else %}
+        payload
+      {% end %}
     end
   end
 

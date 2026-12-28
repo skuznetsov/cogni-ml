@@ -6274,6 +6274,169 @@ DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 11000 spec \
   --release "${flags[@]}" spec/dory2_quant_metal_spec.cr --link-flags "$LINK"
 ```
 
+## GDP V slabs and sparse Q6_K stripes at full SIMD width
+
+The previous two-lane schedule reduced the number of independent SIMD
+groups. This experiment keeps 32 groups of 32 lanes per sparse tile
+and tests whether moving the weight words closer together across
+groups helps. Both new switches default to off. Neither changes the
+GGUF, the set of active contributions, accumulation order or the
+barrier count.
+
+- `-Ddory2_gdp_plane` prepares the 13 physical Q6_K V matrices for
+  grouped decode. Each has 9,216 rows of 2,304 code bytes followed by
+  a separate slab with 216 metadata bytes per row. Each of six waves
+  reads three aligned 128-byte spans, eight signed scale vectors and
+  two native half scales. The 17 mixed GDP calls visit 394,813,440
+  bytes of V per token. The separate view adds 301,916,160 resident
+  bytes and leaves native views available for prefill. Slim and plane
+  are mutually exclusive.
+- `-Ddory2_plane_sparse6` interleaves the code groups of four adjacent
+  SIMD groups by window and contribution. It retains the 646,755,072
+  bytes of packed sparse views, the existing half-scale offsets and the
+  original reduction. In the measured word layout the stride between
+  successive contribution groups is 512 bytes.
+
+The first prototype interleaved all 32 groups and kept the GDP metadata
+after each row. This gave sparse groups a 4,096-byte stride and made
+the GDP code spans drift out of alignment at each 2,520-byte row.
+The second experiment separates those two costs.
+
+A replay of 416 sparse visits in an earlier 16-token Q4_K_M trace
+illustrates the tradeoff. Assuming finite half scales, the three layouts
+all request 312,803,328 logical code and scale bytes per token. Counting
+4 KiB regions for simultaneous loop ordinals across groups favors
+interleaving. The median distance between successive reads within a
+single group rises from 256 bytes to 8,192 for the full plane and
+1,024 for four-way stripes. The union of regions over a tile changes
+by less than 0.1%. These are address calculations under different
+scheduling assumptions. They do not measure DRAM traffic or cache hits.
+
+### Isolated greedy generation on M2 Max
+
+Each process ran one warmup and three timed 160-step generations on
+the 50-token code prompt with both Dory passes, no drafting and
+`-Ddory2_first_sparse6`. Each launch and timed pass required three
+fresh GPU readings at or below 10%. The peak is the fastest wall
+rate with valid telemetry, unrounded active frequency at least
+1,370 MHz, coverage at least 70% and activity at least 70%. GPU time
+is the union of command intervals from the same repeat.
+
+`previous` uses the earlier Six executable with eight G32 views.
+`native` runs its Q4_K_M path on its own greedy history. The first
+experiment uses `control`, `gdp` (row), `down` (32-way) and `joint`.
+Its timed repeats had an 8.2 s minimum rest. The second experiment
+uses `second` (rebuilt control), `slab` (GDP only), `stripe` (four-way
+FFN only) and `pair` (both), with a 2.8 s minimum rest. Compare each
+change with its own control.
+
+| Arm | Eligible | Tokens/s | Active MHz | GPU ms/token | Remaining wall ms/token |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| previous | 3/3 | 84.541 | 1398.00 | 11.6897 | 0.1389 |
+| native | 3/3 | 87.241 | 1398.00 | 11.3325 | 0.1300 |
+| control | 4/6 | 85.689 | 1397.43 | 11.5416 | 0.1285 |
+| gdp | 4/9 | 83.611 | 1382.02 | 11.6961 | 0.2641 |
+| down | 2/9 | 83.575 | 1377.93 | 11.7442 | 0.2212 |
+| joint | 5/6 | 84.760 | 1398.00 | 11.6192 | 0.1789 |
+| second | 5/9 | 84.701 | 1389.11 | 11.7329 | 0.0734 |
+| slab | 5/9 | 84.971 | 1394.19 | 11.6333 | 0.1354 |
+| stripe | 5/9 | 85.221 | 1394.71 | 11.6610 | 0.0732 |
+| pair | 5/9 | 85.180 | 1398.00 | 11.6271 | 0.1127 |
+
+The revised pair peaked 0.57% above its matching control. Four-way
+stripes alone peaked 0.61% above it, without the 288 MiB GDP copy.
+This order reversed in the confirmation series. Its control reached
+84.522 t/s at 1,384.76 MHz, the pair 82.992 at 1,384.34 MHz and
+stripes 82.825 at 1,385.07 MHz. The small peak differences do not
+justify a default change.
+
+The highest Six rate in either series was the first control at
+85.689 t/s. That repeat needed 11.6701 ms per token. All 159 following
+commands were committed before the preceding GPU interval ended.
+Reaching 90 t/s requires saving 0.5590 ms per token. Even eliminating
+all time outside the GPU intervals would leave 0.4304 ms to save.
+
+### In-command attribution
+
+The separate timestamp runs check all 76 layer visits and both attention
+plans. Each row uses one qualified instrumented peak. Times in ms/token
+cover 17 Q4 and 17 mixed GDP input projections, 26 sparse Q6_K masks,
+six plain and 20 residual projections. Instrumentation changes execution
+time, so only the preceding full-graph table ranks the candidates.
+
+| Arm | Active MHz | GDP Q4 | GDP mixed | Sparse Q6 mask | Plain down | Gated down | Total targeted |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| previous | 1398.00 | 1.26884 | 1.62973 | 0.11359 | 0.22170 | 1.61081 | 4.84468 |
+| control | 1398.00 | 1.26736 | 1.62720 | 0.11390 | 0.22160 | 1.60952 | 4.83958 |
+| gdp | 1398.00 | 1.26798 | 1.62701 | 0.11301 | 0.22112 | 1.60845 | 4.83756 |
+| down | 1398.00 | 1.27354 | 1.63618 | 0.10810 | 0.23013 | 1.66148 | 4.90944 |
+| joint | 1398.00 | 1.26572 | 1.62485 | 0.11778 | 0.22956 | 1.65577 | 4.89368 |
+| second | 1398.00 | 1.27593 | 1.64051 | 0.10575 | 0.22225 | 1.61672 | 4.86117 |
+| slab | 1389.34 | 1.26982 | 1.61144 | 0.11500 | 0.22505 | 1.61610 | 4.83740 |
+| stripe | 1398.00 | 1.26511 | 1.62371 | 0.11677 | 0.21876 | 1.59846 | 4.82282 |
+| pair | 1398.00 | 1.26449 | 1.60544 | 0.11301 | 0.21864 | 1.59858 | 4.80016 |
+
+The full 32-way plane slowed the two sparse compute kernels by
+0.06049 ms per token in isolation and 0.05421 ms in the first pair.
+None of the nine shared down matrices improved on both loop visits.
+The per-row GDP prototype changed mixed GDP time by just 0.00019 ms.
+
+At 1,398 MHz the revised pair took 4.80016 ms across the five
+categories versus 4.86117 ms for its control. The 17 mixed GDP
+calls saved 0.03507 ms. Plain and residual down together saved
+0.02176 ms. All four shared Q6_K V matrices and all nine shared
+sparse Q6_K down matrices took less time in both loop visits.
+The unchanged mixed GDP path also moved by 0.01679 ms in the
+stripe-only run. The attribution suggests a small local benefit and
+does not isolate it from run-to-run variation.
+
+### Preservation and quality limits
+
+Each measured Six build matched the frozen reference bitwise on
+42,205,184 FP32 logits across two 161-row traces (code and story).
+The tests also check all eight packed G32 digests, generated token IDs
+and final logit hashes. Native Q4_K_M has its own reference.
+
+Both combinations and the four-way stripes alone reproduced the
+original Six scores on both frozen 16-prompt BF16 panels.
+Across 1,852 teacher-forced positions,
+Six matched 1,753 top-1 tokens and Q4_K_M matched 1,756. Mean KL to
+BF16 was 0.02443609 and 0.02504385 respectively. The relative change
+was −2.43% with a prompt bootstrap 95% interval of [−6.70%, +1.59%].
+The corresponding top-1 difference was −0.162 percentage points
+[−0.597, +0.268]. Both intervals include zero. These hand-written
+prompts support parity with Six on the checked records. They do not
+establish better accuracy than Q4_K_M.
+
+On the final sources, each of seven builds passed 40 CPU examples and
+13 release Metal examples. They include both single changes, their
+combination, plain and first-active controls, the compact signed path
+with shared scales, and the slim GDP plus serial sparse path. The tests
+compare every four-weight word in one tile and invert all 13 GPU-bound
+V views. A separate test replaced six packed V matrices with Q4_K
+overrides. The unsupported slim plus plane build failed at compile time.
+
+An offline g14s compilation matched 16 compute code sections byte
+for byte against `685f51d1` with both layout flags off. This checks
+four sparse entry points in three configurations and two GDP kernels
+in two configurations.
+
+Run from the repository root with the Metal bridge linked as above.
+Omit either or both layout switches for the single changes or control.
+
+```sh
+s=scripts/dory2_reference
+flags=(-Ddory2_first_sparse6 -Ddory2_gdp_plane -Ddory2_plane_sparse6)
+scripts/run_safe.sh "$(command -v crystal)" 240 9000 spec "${flags[@]}" \
+  spec/dory2_{sparse_layout,gdp_plane,sparse_tile,gdp_tile,q4_wave,gdp_compact,gdp_slim}_spec.cr \
+  "$s"/g32_{command_spans,stage_clock,stage_labels,six_fold,six_slim}_spec.cr
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 11000 spec \
+  --release "${flags[@]}" spec/dory2_quant_metal_spec.cr --link-flags "$LINK"
+```
+
+Repeat after changing the source, compiler, device, model, selected
+views, trace, timing policy or prompt set.
+
 ## Checks
 
 ```sh

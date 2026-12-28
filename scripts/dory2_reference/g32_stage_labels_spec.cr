@@ -87,7 +87,7 @@ describe Labels do
     expect_raises(ArgumentError) { Labels.validate!(out_of_order, layout, false) }
   end
 
-  it "accepts native fallback and only the enabled slim GDP input" do
+  it "accepts native fallback and only the enabled packed GDP input" do
     layout = stage_label_layout
     passes = stage_label_passes
     passes[1] = passes[1].merge(pipeline: "dory2_gdp_q6_k_decode")
@@ -99,6 +99,14 @@ describe Labels do
       expect_raises(ArgumentError) { Labels.validate!(passes, layout, false) }
     {% end %}
     passes[1] = passes[1].merge(pipeline: "dory2_gdp_q4_k_decode_slim")
+    expect_raises(ArgumentError) { Labels.validate!(passes, layout, false) }
+    passes[1] = passes[1].merge(pipeline: "dory2_gdp_q6_k_decode_plane")
+    {% if flag?(:dory2_gdp_plane) %}
+      Labels.validate!(passes, layout, false)
+    {% else %}
+      expect_raises(ArgumentError) { Labels.validate!(passes, layout, false) }
+    {% end %}
+    passes[1] = passes[1].merge(pipeline: "dory2_gdp_q4_k_decode_plane")
     expect_raises(ArgumentError) { Labels.validate!(passes, layout, false) }
   end
 

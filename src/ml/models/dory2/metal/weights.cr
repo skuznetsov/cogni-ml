@@ -3,6 +3,7 @@ require "../lut8_bundle"
 require "../inspector"
 require "./gdp_compact"
 require "./gdp_slim"
+require "./gdp_plane"
 require "./q4_wave"
 
 {% if flag?(:dory2_wave_gdp) && flag?(:dory2_gdp_compact) %}
@@ -10,6 +11,10 @@ require "./q4_wave"
 {% end %}
 {% if flag?(:dory2_wave_broadcast) && !flag?(:dory2_wave_up) && !flag?(:dory2_wave_gdp) %}
   {% raise "Wave header broadcast requires a wave projection" %}
+{% end %}
+
+{% if flag?(:dory2_gdp_slim) && flag?(:dory2_gdp_plane) %}
+  {% raise "Choose one Q6_K GDP decode layout: slim or plane" %}
 {% end %}
 
 module ML::Dory2::Metal
@@ -24,6 +29,8 @@ module ML::Dory2::Metal
     SHARED_D       = {{ flag?(:dory2_shared_sparse_d) }}
     FIRST6         = {{ flag?(:dory2_first_sparse6) }}
     SERIAL6        = {{ flag?(:dory2_serial_sparse6) }}
+    PLANE6         = {{ flag?(:dory2_plane_sparse6) }}
+    GDP_PLANE      = {{ flag?(:dory2_gdp_plane) }}
     GDP_VECX       = {{ flag?(:dory2_gdp_vecx) }}
     GDP_TILE       = {{ flag?(:dory2_gdp_tile) }}
     UP_ROWS        = {{ flag?(:dory2_q4_up4) ? 4 : 2 }}
@@ -31,7 +38,7 @@ module ML::Dory2::Metal
     WAVE_UP        = {{ flag?(:dory2_wave_up) }}
     WAVE_GDP       = {{ flag?(:dory2_wave_gdp) }}
     WAVE_BROADCAST = {{ flag?(:dory2_wave_broadcast) }}
-    MODES          = {q4: Q4, q6: Q6, sparse4: SPARSE4, signed6: SIGNED6, compact6: COMPACT6, shared_d: SHARED_D, first6: FIRST6, gdp_tile: GDP_TILE, serial6: SERIAL6, gdp_vecx: GDP_VECX, up_rows: UP_ROWS, gdp_rows: GDP_ROWS, wave_up: WAVE_UP, wave_gdp: WAVE_GDP, wave_broadcast: WAVE_BROADCAST}
+    MODES          = {q4: Q4, q6: Q6, sparse4: SPARSE4, signed6: SIGNED6, compact6: COMPACT6, shared_d: SHARED_D, first6: FIRST6, gdp_tile: GDP_TILE, serial6: SERIAL6, plane6: PLANE6, gdp_plane: GDP_PLANE, gdp_vecx: GDP_VECX, up_rows: UP_ROWS, gdp_rows: GDP_ROWS, wave_up: WAVE_UP, wave_gdp: WAVE_GDP, wave_broadcast: WAVE_BROADCAST}
     Q6_MV          = Q6 ? "dory2_mv_q6_k_packed" : "simd_mv_q6k_f32_packed"
   end
 
@@ -52,8 +59,13 @@ module ML::Dory2::Metal
       @q4_wave = {} of String => View
     {% end %}
     @compact_gdp = {} of String => View
-    {% if flag?(:dory2_gdp_slim) %}
-      @slim_gdp = {} of String => View
+    {% if flag?(:dory2_gdp_slim) || flag?(:dory2_gdp_plane) %}
+      @packed_gdp_v = {} of String => View
+      {% if flag?(:dory2_gdp_plane) %}
+        private alias PackedGDPV = GDPPlane
+      {% else %}
+        private alias PackedGDPV = GDPSlim
+      {% end %}
     {% end %}
     GDP_INPUTS = {"attn_v", "attn_k", "attn_q", "attn_gate", "ssm_alpha", "ssm_beta"}
     @lut8 = {} of String => View
@@ -63,9 +75,10 @@ module ML::Dory2::Metal
     private COMPACT6_PREFIX = DecodeUnpack::COMPACT6 ? "#define DORY2_COMPACT_SPARSE6 1\n" : ""
     private FIRST6_PREFIX   = DecodeUnpack::FIRST6 ? "#define DORY2_FIRST_SPARSE6 1\n" : ""
     private SERIAL6_PREFIX  = DecodeUnpack::SERIAL6 ? "#define DORY2_SERIAL_SPARSE6 1\n" : ""
+    private PLANE6_PREFIX   = DecodeUnpack::PLANE6 ? "#define DORY2_PLANE_SPARSE6 1\n" : ""
     private SHARED_D_PREFIX = DecodeUnpack::SHARED_D ? "#define DORY2_SHARED_SPARSE_D 1\n" : ""
     private SPARSE4_PREFIX  = DecodeUnpack::SPARSE4 ? "#define DORY2_FAST_SPARSE 1\n" : ""
-    SPARSE_DOWN     = SIGNED6_PREFIX + COMPACT6_PREFIX + SHARED_D_PREFIX + FIRST6_PREFIX + SERIAL6_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/sparse_down.metal") }}
+    SPARSE_DOWN     = SIGNED6_PREFIX + COMPACT6_PREFIX + SHARED_D_PREFIX + FIRST6_PREFIX + SERIAL6_PREFIX + PLANE6_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/sparse_down.metal") }}
     SPARSE_Q4_DOWN  = SPARSE4_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/sparse_q4_down.metal") }}
     # Q4_K retains 128 code bytes, four half-scale bytes and 16 expanded
     # scale/minimum bytes per block, plus four flags per 32-row tile.
@@ -127,8 +140,8 @@ module ML::Dory2::Metal
         {% if flag?(:dory2_gdp_compact) %}
           prepare_compact_gdp if @inspector.quantized?
         {% end %}
-        {% if flag?(:dory2_gdp_slim) %}
-          prepare_slim_gdp if @inspector.quantized?
+        {% if flag?(:dory2_gdp_slim) || flag?(:dory2_gdp_plane) %}
+          prepare_packed_gdp_v if @inspector.quantized?
         {% end %}
       rescue ex
         close
@@ -183,9 +196,9 @@ module ML::Dory2::Metal
     # The grouped decode shader and binding must agree on the row stride.
     # Keep the original views for prefill, standalone projections and fallbacks.
     def gdp_decode_weight(name : String, *, prepare : Bool = true) : View
-      {% if flag?(:dory2_gdp_slim) %}
-        if slim = @slim_gdp[name]?
-          return slim
+      {% if flag?(:dory2_gdp_slim) || flag?(:dory2_gdp_plane) %}
+        if packed = @packed_gdp_v[name]?
+          return packed
         end
       {% end %}
       {% if flag?(:dory2_gdp_compact) %}
@@ -198,11 +211,14 @@ module ML::Dory2::Metal
       @views[name]
     end
 
-    def gdp_decode_slim?(name : String) : Bool
-      {% if flag?(:dory2_gdp_slim) %}
-        @slim_gdp.has_key?(name)
+    def gdp_q6_decode_kernel(name : String) : String
+      {% if flag?(:dory2_gdp_plane) %}
+        raise "Missing Q6_K GDP plane for #{name}" unless @packed_gdp_v.has_key?(name)
+        "dory2_gdp_q6_k_decode_plane"
+      {% elsif flag?(:dory2_gdp_slim) %}
+        @packed_gdp_v.has_key?(name) ? "dory2_gdp_q6_k_decode_slim" : "dory2_gdp_q6_k_decode"
       {% else %}
-        false
+        "dory2_gdp_q6_k_decode"
       {% end %}
     end
 
@@ -232,29 +248,35 @@ module ML::Dory2::Metal
       end
     end
 
-    private def prepare_slim_gdp : Nil
+    private def prepare_packed_gdp_v : Nil
       layers = @inspector.config.layout(2, CacheMode::PerLoop).layers.select(&.kind.gdp?)
       tensors = layers.map(&.physical).uniq.map do |id|
         @inspector.tensor("blk.#{id}.attn_v.weight")
       end.select(&.type.q6_k?)
       return if tensors.empty?
-      size = tensors.sum { |t| t.dims[1] * GDPSlim::Q6_ROW_BYTES }
+      size = tensors.sum { |t| t.dims[1] * PackedGDPV::Q6_ROW_BYTES }
       device = ML::Metal::Device.instance
       if size > Math.min(WeightPlatform.gs_max_buffer_length,
            device.recommended_working_set_size - device.current_allocated_size)
-        raise IO::Error.new("Insufficient Metal working set for slim GDP")
+        raise IO::Error.new("Insufficient Metal working set for packed GDP V")
       end
       buffer = ML::MetalBuffer.new(size)
       @windows << buffer
       offset = 0_i64
       tensors.each do |t|
         rows = t.dims[1].to_i
-        bytes = rows.to_i64 * GDPSlim::Q6_ROW_BYTES
+        {% if flag?(:dory2_gdp_plane) %}
+          # The shader locates the metadata after all 9,216 code rows.
+          unless rows == GDPPlane::Q6_ROWS && t.dims[0] == 3072 && offset % 128 == 0
+            raise ArgumentError.new("Invalid GDP V plane geometry for #{t.name}")
+          end
+        {% end %}
+        bytes = rows.to_i64 * PackedGDPV::Q6_ROW_BYTES
         source = Bytes.new(@base + @inspector.gguf.data_offset + t.offset.to_i64, t.data_bytes.to_i)
         dest = Bytes.new(buffer.contents.as(UInt8*) + offset, bytes.to_i)
         begin
-          GDPSlim.pack_q6_k_matrix!(source, rows, dest)
-          @slim_gdp[t.name] = View.new(buffer, offset, bytes)
+          PackedGDPV.pack_q6_k_matrix!(source, rows, dest)
+          @packed_gdp_v[t.name] = View.new(buffer, offset, bytes)
         rescue GDPSlim::NeedsWide
           # The grouped decoder selects the native stride for this tensor.
         end
@@ -413,8 +435,8 @@ module ML::Dory2::Metal
       {% if flag?(:dory2_wave_up) || flag?(:dory2_wave_gdp) %}
         @q4_wave.clear
       {% end %}
-      {% if flag?(:dory2_gdp_slim) %}
-        @slim_gdp.clear
+      {% if flag?(:dory2_gdp_slim) || flag?(:dory2_gdp_plane) %}
+        @packed_gdp_v.clear
       {% end %}
       @sparse_down.clear
       @views.clear
