@@ -4696,6 +4696,193 @@ and five top-1 matches respectively. The G32 weight selection accounts
 for the measured quality advantage. The load schedule preserved it
 on these inputs. This does not imply higher accuracy on every task.
 
+## Reusing input fragments in GDP and FFN up on M2 Max
+
+In the earlier Six 8 profile with first-active sparse Q6_K, GDP input
+took 2.9611 ms and FFN up took 2.4645 ms per token. Of the 33 FFN up
+visits, 21 used Q4_K (1.3958 ms) and 12 used G32 (1.0687 ms).
+Reaching 90 t/s from the earlier 85.841 t/s would require saving
+0.538 ms per step, about 9.9% of these two stages if all other
+costs stayed constant. The Q4_K changes cover only part of that time.
+
+The fixed-width Q4_K kernel now takes the number of independent
+output rows per SIMD group as a template parameter. Four rows share
+one input fragment and its four sums for the minimum correction.
+This halves the number of times those sums are formed for these
+rows. The FP32 expression, lane reduction, weight layout and number
+of dispatches are unchanged. More live accumulators and fewer
+independent groups could offset the savings.
+
+| Build flag | Affected path | 64-thread groups per token, default → trial |
+| --- | --- | ---: |
+| `-Ddory2_q4_up4` | 3072 → 12288 single-token Q4_K with ReLU² | 3072 → 1536 |
+| `-Ddory2_q4_gdp4` | All-Q4_K grouped GDP input | 3680 → 1840 |
+| `-Ddory2_q4_gdp4` | Mixed GDP input with Q6_K V | 2912 → 2224 |
+
+The mixed kernel assigns the same 1,536 six-row tiles to V, then
+688 eight-row tiles to K, Q, Z, alpha and beta. The 128-thread path
+packs two tiles per group. The GDP flag also covers small verifier
+batches. The FFN flag leaves the G32 sidecar and prefill GEMM alone.
+Omit both flags to retain the two-row schedule.
+
+### Measurement
+
+Each process used the same Six 8 selection, `-Ddory2_first_sparse6`,
+a 50-token code prompt, two passes and 160 greedy steps without
+drafting. Each had a warmup and three timed repeats separated by at
+least 8.2 seconds. Each launch and repeat required three fresh GPU
+utilization readings at or below 10%. A wall time qualified with
+at least 1,370 MHz weighted by active residency, 70% sample coverage
+and 70% GPU activity. The replay rejected invalid or delayed sample
+windows and checked generated IDs and the final FP32 logit digest.
+In-command counter profiles were measured separately.
+
+All four integrated binaries matched the frozen Six 8 logits for
+the two prompts. Offline g14s compilation also produced identical
+machine code for the default and original schedules and for each
+flag combination and its corresponding prototype. The unrelated
+Q4_K matvec entry point was unchanged in all four compilations.
+
+The first complete set ran GDP alone, control, FFN up alone
+and both in separate processes. The following table uses the best
+qualifying repeat for each binary across all integrated series.
+GPU time is the union of the command intervals in that same repeat.
+
+| Four-row paths | Eligible | Tokens/s | Active MHz | GPU ms/token | Outside GPU ms/token |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Neither | 5/6 | 83.845 | 1389.33 | 11.7523 | 0.1745 |
+| FFN up | 4/9 | 83.845 | 1398.00 | 11.7769 | 0.1499 |
+| GDP input | 5/6 | 83.693 | 1396.70 | 11.8203 | 0.1281 |
+| Both | 5/9 | 81.754 | 1396.22 | 12.0608 | 0.1710 |
+
+In the first set the control reached 82.523 t/s at 1392.36 MHz.
+FFN up alone reached 83.592 at 1393.40 MHz and GDP alone reached
+83.539 at 1393.32 MHz. Only 0.0214 and 0.0042 ms of their respective
+0.1549 and 0.1473 ms per-token leads came from GPU command intervals.
+
+Reversing the three individual launches put the control ahead of GDP.
+All three FFN up repeats missed the clock threshold in that order.
+A further FFN up series tied the control to three decimals at a higher
+clock. Its GPU time was still 0.0246 ms longer per token. The joint
+schedule lost 2.49% in wall throughput. Leave both switches disabled
+by default. Reaching 90 t/s from this control would require another
+0.816 ms per step.
+
+### In-command timings
+
+The fastest qualified counter runs both reached 1398 MHz. Five of
+nine control repeats and two of three combined repeats qualified.
+Each generated step still dispatched 21 Q4_K FFN up projections,
+12 G32 up projections and 17 of each GDP input type.
+
+| Sampled ms per token | Control | Four rows | Change |
+| --- | ---: | ---: | ---: |
+| Q4_K FFN up | 1.3749 | 1.4492 | +0.0744 |
+| G32 FFN up, unchanged | 1.0678 | 1.0636 | −0.0043 |
+| All-Q4_K GDP input | 1.2808 | 1.3588 | +0.0780 |
+| Mixed GDP input | 1.6396 | 1.6779 | +0.0383 |
+
+The targeted dispatches cost about 0.191 ms more per token at the
+same clock. Against the earlier 1385.03 MHz control the increase
+was 0.123 ms. Deltas use the unrounded timestamps. Counters change
+command boundaries, so use the unsplit graph for ranking. The layouts
+still bind 445,906,944 bytes of Q4_K FFN up and 594,100,224 bytes
+of Q4_K GDP per step. These are logical matrix extents across visits.
+They do not measure physical DRAM traffic or occupancy.
+
+### Other schedules
+
+The prototype builds used the same Six 8 weights and timing rules.
+They were compiled separately from the integrated switches. Use the
+control in each table for comparisons within that family. Every
+prototype reproduced all 42,205,184 Six 8 logits on the two prompts.
+
+| Prototype | Eligible | Tokens/s | Active MHz |
+| --- | ---: | ---: | ---: |
+| Original two-row control | 6/12 | 84.244 | 1398.00 |
+| Four Q4_K rows per SIMD in FFN up | 2/6 | 83.235 | 1385.83 |
+| Four Q4_K rows per SIMD in GDP input | 2/6 | 80.889 | 1396.41 |
+| One Q4_K row per SIMD in both paths | 1/3 | 80.982 | 1394.69 |
+| Three Q4_K rows per SIMD in FFN up | 3/6 | 83.373 | 1398.00 |
+| Sequential Q4_K half-blocks in both paths | 6/9 | 84.082 | 1398.00 |
+| Two packed scale loads for Q6_K V | 6/9 | 84.642 | 1398.00 |
+| Paired G32 linear loads and SIMD shuffles | 3/6 | 82.747 | 1398.00 |
+
+The fastest prototype replaced four scalar scale reads with two
+packed four-byte reads and selected the same four signed values.
+This changed only the mixed GDP kernel in the offline compilation.
+All 4,100 scale checks passed, including negative values and all
+four legal scale offsets. The best wall speed beat the prototype
+control by 0.47% at 1398 MHz. Their command intervals covered 11.6881 and
+11.7357 ms per token, respectively. The separate confirmation series
+ran half-blocks, control and packed scales at 1398 MHz. Their best
+speeds were 84.082, 84.244 and 84.054 t/s, respectively.
+
+The fastest qualified profiles at 1398 MHz put mixed GDP at 1.6396
+versus 1.6265 ms per token. The unchanged all-Q4_K GDP kernel also
+fell from 1.2808 to 1.2706 ms. The reductions were 0.798% and
+0.794%, respectively. The change in mixed GDP closely tracked that
+of the unchanged projection, and the wall lead did not repeat.
+Keep these prototypes out of the runtime. The best prototype still
+needs about 0.703 ms less per token for 90 t/s and falls short of
+the earlier 85.841 t/s.
+
+### Numerical scope
+
+The combined build reproduced the code and story reference IDs and
+all 84,410,368 FP32 logits for the two G32 selections (Six 8 and
+Six 21). These checks covered 161 positions per prompt, including
+the first prediction, with 131,072 logits per position. Each run
+also compared the resident G32 buffers against the selected weights.
+
+A fresh BF16 teacher run reproduced all 84 archived prompt and
+policy summaries exactly, including RMS. All three policies used the
+same two-pass teacher tokens.
+
+| Policy | Top-1 matches / 1,765 | Mean KL | Change vs Q4_K_M |
+| --- | ---: | ---: | ---: |
+| Q4_K_M | 1,618 | 0.036711088 | — |
+| Six 8 | 1,620 | 0.035872847 | −2.28% |
+| Six 21 | 1,623 | 0.035529186 | −3.22% |
+
+On the last eight prompts, Six 8 and Six 21 lowered mean KL by
+4.09% and 4.73% but retained 449 and 445 of 485 top-1 predictions
+against 450 for Q4_K_M. The measured advantage comes from G32
+selection and varies by prompt. Changing the Q4_K schedule preserved
+it on this comparison.
+
+### Checks and rollback
+
+In the integrated build the grid assertions inspect the dispatched
+pipeline and number of groups. The tests also compare against strict
+projections and check output guards. All 13 Metal examples passed
+in each of three builds, with default settings, with both new flags
+plus first-active, and with both new flags plus quad, compact GDP
+and fast Q4/Q6. The CPU suite passed 55 examples including the
+scratch G32 pair-load mapping test. A separate enumeration of both
+GDP formats at 64 and 128 threads covered every row once and rejected
+a deliberately stale four-row stride.
+
+Use the paths and sampling procedure in
+[Repeating the command trace](#repeating-the-command-trace).
+Build separate executables for each flag combination. For example,
+the following builds both switches together and runs the numerical
+spec. The final driver invocation alone produces an unranked trace.
+
+```sh
+flags=(-Ddory2_first_sparse6 -Ddory2_q4_up4 -Ddory2_q4_gdp4)
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 400 15400 spec \
+  "${flags[@]}" spec/dory2_quant_metal_spec.cr --link-flags "$LINK"
+scripts/run_safe.sh "$(command -v crystal)" 300 8200 build --release \
+  "${flags[@]}" scripts/dory2_reference/profile_g32_commands.cr \
+  --link-flags "$LINK" -o build/dory2_input_up
+scripts/run_safe.sh build/dory2_input_up 590 16384 \
+  "$SIX8_DIR" newcode.ids 160 3 8200 six forward
+```
+
+Recheck the full graph and per-position numerical comparisons after
+changing the model, selected matrices, compiler, device or Metal driver.
+
 ## Checks
 
 ```sh

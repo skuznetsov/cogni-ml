@@ -1,20 +1,27 @@
-// Four octets visit four 256-value Q4_K blocks per iteration. Each SIMD
-// group computes two output rows. Keep the reduction and FP32 expression
-// in sync with simd_mv_q4k_f32_impl in gemm_q4k.metal. The host checks
-// 16-byte weight alignment and dispatches complete groups of four rows.
-template<bool Relu2, uint Width, bool Grouped = false>
+// Standalone projection probes use the original four-row threadgroups.
+#ifndef DORY2_UP_Q4_ROWS
+#define DORY2_UP_Q4_ROWS 2
+#endif
+#ifndef DORY2_GDP_Q4_ROWS
+#define DORY2_GDP_Q4_ROWS 2
+#endif
+
+// Four octets visit four 256-value Q4_K blocks per iteration. Reuse the
+// same input fragment and minima sums across Rows independent reductions.
+// Match the FP32 expression and lane order of simd_mv_q4k_f32_impl.
+template<bool Relu2, uint Width, bool Grouped = false, short Rows = 2>
 static inline void dory2_q4_fixed(
     device const uchar* weights, device const float* x, device float* out,
     uint group, ushort lane, ushort simd) {
     static_assert(Width % 1024u == 0u, "Q4_K waves require four complete blocks");
-    const uint first_row = (group * 2u + uint(simd)) * 2u;
+    const uint first_row = (group * 2u + uint(simd)) * Rows;
     const uint ix = uint(lane) / 8u;
     const uint iq = (uint(lane) % 8u) / 4u;
     const uint ir = uint(lane) % 4u;
     constexpr uint row_bytes = (Width / 256u) * 144u;
     device const float* y4 = x + ix * 256u + 64u * iq + 8u * ir;
     float yl[16], yh[16];
-    float sumf[2] = {0.f, 0.f};
+    float sumf[Rows] = {};
     for (uint wave = 0u; wave < Width / 1024u; ++wave) {
         float4 sumy = {0.f, 0.f, 0.f, 0.f};
         FOR_UNROLL for (short i = 0; i < 8; ++i) {
@@ -23,7 +30,7 @@ static inline void dory2_q4_fixed(
             yh[i+0] = y4[i+128]; sumy[2] += yh[i+0];
             yh[i+8] = y4[i+160]; sumy[3] += yh[i+8];
         }
-        for (short row = 0; row < 2; ++row) {
+        for (short row = 0; row < Rows; ++row) {
             const uint block = wave * 4u + ix;
             device const uchar* codes;
             uint4 header;
@@ -68,7 +75,7 @@ static inline void dory2_q4_fixed(
         }
         y4 += 1024u;
     }
-    for (short row = 0; row < 2; ++row) {
+    for (short row = 0; row < Rows; ++row) {
         float sum = simd_sum(sumf[row]);
         if (lane == 0u) {
             if (Relu2) {
@@ -95,7 +102,8 @@ kernel void dory2_mv_q4_k_decode_impl(
     ushort sgitg [[simdgroup_index_in_threadgroup]])
 {
     if (batch == 1u && in_dim == 3072u && (!Relu2 || out_dim == 12288u)) {
-        dory2_q4_fixed<Relu2, 3072u>(w_raw, x, output, tgpig.y, tiisg, sgitg);
+        dory2_q4_fixed<Relu2, 3072u, false, Relu2 ? DORY2_UP_Q4_ROWS : 2>(
+            w_raw, x, output, tgpig.y, tiisg, sgitg);
         return;
     }
     if (!Relu2 && batch == 1u && in_dim == 12288u) {
@@ -219,7 +227,8 @@ kernel void dory2_gdp_decode(
         return;
     }
     // The Q4_K suffix still starts at K after a Q6_K prefix.
-    const uint row = (group.y - v_groups) * 4u + (VQ6 ? 9216u : 0u);
+    constexpr uint tile = 2u * DORY2_GDP_Q4_ROWS;
+    const uint row = (group.y - v_groups) * tile + (VQ6 ? 9216u : 0u);
     device const uchar* weights;
     device float* output;
     uint start;
@@ -236,8 +245,8 @@ kernel void dory2_gdp_decode(
     } else {
         weights = wb; output = beta + token * 288u; start = 14432u;
     }
-    const uint local_group = (row - start) / 4u;
-    dory2_q4_fixed<false, 3072u, true>(weights, input, output, local_group, lane, simd);
+    const uint local_group = (row - start) / tile;
+    dory2_q4_fixed<false, 3072u, true, DORY2_GDP_Q4_ROWS>(weights, input, output, local_group, lane, simd);
 }
 
 using Dory2GDPDecode = void(device const uchar*, device const uchar*, device const uchar*,

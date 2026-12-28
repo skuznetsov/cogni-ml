@@ -14,7 +14,9 @@ module ML::Dory2::Metal
     COMPACT6 = {{ flag?(:dory2_compact_sparse6) }}
     SHARED_D = {{ flag?(:dory2_shared_sparse_d) }}
     FIRST6   = {{ flag?(:dory2_first_sparse6) }}
-    MODES    = {q4: Q4, q6: Q6, sparse4: SPARSE4, signed6: SIGNED6, compact6: COMPACT6, shared_d: SHARED_D, first6: FIRST6}
+    UP_ROWS  = {{ flag?(:dory2_q4_up4) ? 4 : 2 }}
+    GDP_ROWS = {{ flag?(:dory2_q4_gdp4) ? 4 : 2 }}
+    MODES    = {q4: Q4, q6: Q6, sparse4: SPARSE4, signed6: SIGNED6, compact6: COMPACT6, shared_d: SHARED_D, first6: FIRST6, up_rows: UP_ROWS, gdp_rows: GDP_ROWS}
     Q6_MV    = Q6 ? "dory2_mv_q6_k_packed" : "simd_mv_q6k_f32_packed"
   end
 

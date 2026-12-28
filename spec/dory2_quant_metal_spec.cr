@@ -7,6 +7,13 @@ require "spec"
   # Observe the pipeline chosen by this encode, even if both tile sizes
   # were already in the process cache before the example started.
   struct ML::Metal::ComputeEncoder
+    getter dory2_spec_groups : {Int32, Int32, Int32}?
+
+    def dispatch_threadgroups(threadgroup_count : {Int32, Int32, Int32}, threadgroup_size : {Int32, Int32, Int32}) : self
+      @dory2_spec_groups = threadgroup_count
+      previous_def
+    end
+
     def dory2_spec_pipeline_name : String
       @pipeline.not_nil!.name
     end
@@ -864,6 +871,10 @@ require "spec"
                 op = ML::Dory2::Metal::Ops.new(enc, weights)
                 packed = ML::Dory2::Metal::Ops.new(enc, weights, tile_scratch: scratch)
                 packed.ffn_up(name, input, actual)
+                if n == 1
+                  packed.encoder.dory2_spec_pipeline_name.should eq("dory2_mv_q4_k_relu2")
+                  packed.encoder.dory2_spec_groups.should eq({1, {{ flag?(:dory2_q4_up4) ? 1536 : 3072 }}, 1})
+                end
                 qcheck_tile(packed, n, "dory2_q4_k_mm_64x128_relu2_tiled")
                 if n == 1
                   ML::Dory2::Metal::Ops.new(enc, weights, strict_prefill: true).project(name, input, expected)
@@ -1267,6 +1278,14 @@ require "spec"
                       dtype = index == 0 ? "q6_k" : "q4_k"
                       if n == 1 || verify
                         op.encoder.dory2_spec_pipeline_name.should eq("dory2_gdp_#{dtype}_decode")
+                        # The Q6_K V prefix always owns 1,536 two-SIMD tiles.
+                        {% if flag?(:dory2_q4_gdp4) %}
+                          tiles = index == 0 ? 2224 : 1840
+                        {% else %}
+                          tiles = index == 0 ? 2912 : 3680
+                        {% end %}
+                        groups = {{ flag?(:dory2_gdp_quad) ? 2 : 1 }}
+                        op.encoder.dory2_spec_groups.should eq({n, tiles // groups, 1})
                       end
                       qcheck_tile(op, n, "dory2_gdp_#{dtype}_mm_64x128_tiled")
                     elsif n == 64 || n == 128 || n == panel_probe

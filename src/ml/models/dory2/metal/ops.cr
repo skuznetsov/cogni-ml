@@ -35,6 +35,7 @@ module ML::Dory2::Metal
   # All dispatches are serial within the caller's command buffer.
   struct Ops
     GDP_DECODE_THREADS = {{ flag?(:dory2_gdp_quad) ? 128 : 64 }}
+    private ROWS_PREFIX        = "#define DORY2_UP_Q4_ROWS #{DecodeUnpack::UP_ROWS}\n#define DORY2_GDP_Q4_ROWS #{DecodeUnpack::GDP_ROWS}\n"
     private GDP_PREFIX         = GDP_DECODE_THREADS == 128 ? "#define DORY2_GDP_QUAD 1\n" : ""
     private Q4_PREFIX          = DecodeUnpack::Q4 ? "#define DORY2_FAST_Q4 1\n" : ""
     private Q6_PREFIX          = DecodeUnpack::Q6 ? "#define DORY2_FAST_Q6 1\n" : ""
@@ -50,7 +51,7 @@ module ML::Dory2::Metal
     {% else %}
       private GDP_FORMAT = ""
     {% end %}
-    private GDP_MV    = Q4_PREFIX + Q4_MV + "\n" + Q6_DECODE_MV + "\n" + GDP_PREFIX + GDP_FORMAT + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
+    private GDP_MV    = Q4_PREFIX + Q4_MV + "\n" + Q6_DECODE_MV + "\n" + GDP_PREFIX + GDP_FORMAT + ROWS_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
     private QUANT_MM  = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/quant_prefill.metal") }}
     private FLASH     = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_prefill.metal") }}
     private FLASH_GQA = "#define DORY2_GQA_PREFILL 1\n" + FLASH
@@ -482,7 +483,9 @@ module ML::Dory2::Metal
           @encoder.set_value(stride.to_u32, 4)
           @encoder.set_value(count.to_u32, 5)
           if q4 && !@strict_prefill
-            @encoder.dispatch_threadgroups({count, rows // 4, 1}, {64, 1, 1})
+            # Only the fixed single-token FFN up path consumes this tile.
+            per_simd = relu2 && count == 1 ? DecodeUnpack::UP_ROWS : 2
+            @encoder.dispatch_threadgroups({count, rows // (2 * per_simd), 1}, {64, 1, 1})
           else
             @encoder.dispatch_threadgroups({rows // (q4 ? 4 : 2), count, 1}, {64, 1, 1})
           end
@@ -585,7 +588,9 @@ module ML::Dory2::Metal
         matrix.storage.bind(@encoder, 7 + i, ML::Metal::BufferAccess::Write)
       end
       if n == 1 || small_decode
-        pairs = (v_q6 ? 9216 // 6 : 9216 // 4) + (1536 + 512 + 3072 + 96 + 288) // 4
+        # Two SIMD groups per tile. Only V can have a six-row Q6_K tile.
+        q4_tile = 2 * DecodeUnpack::GDP_ROWS
+        pairs = (v_q6 ? 9216 // 6 : 9216 // q4_tile) + (1536 + 512 + 3072 + 96 + 288) // q4_tile
         groups = pairs // (GDP_DECODE_THREADS // 64)
         @encoder.dispatch_threadgroups({n, groups, 1}, {GDP_DECODE_THREADS, 1, 1})
       else
