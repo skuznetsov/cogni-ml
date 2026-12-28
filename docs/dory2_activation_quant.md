@@ -5872,6 +5872,138 @@ intervals span zero for both the top-choice difference (−1.039 to
 +0.338 percentage points) and relative KL (−9.76% to +2.61%). This
 panel cannot establish a general quality advantage over Q4_K_M.
 
+## Q4_K wave loads for FFN up and grouped GDP input
+
+The frozen Six 8 selection uses G32 on 12 of 33 FFN up visits at L=2.
+The remaining 21 visits use 15 physical Q4_K matrices. Across 34 grouped
+GDP input calls, 187 of 204 tensor visits use Q4_K (125 physical matrices).
+The other 17 visits use the original Q6_K V weights. The two Q4_K paths
+together account for 1,040,007,168 bytes of tensor views per token. They
+are a larger target than the 271,319,040 bytes of G32 up views alone.
+
+### Layout and routing
+
+In the native 144-byte Q4_K block, a lane reads two 8-byte code slices
+64 bytes apart. With `-Ddory2_wave_up` or `-Ddory2_wave_gdp`, the CPU
+copies those slices into one 16-byte record. A 3,072-weight row has
+three 512-byte code waves in SIMD lane order followed by the original
+twelve 16-byte headers. The 1,728-byte stride and every bit survive.
+The Metal decoder loads a uint4 and preserves the two original dot
+products, FP32 accumulation order and reduction. The additional
+`-Ddory2_wave_broadcast` switch loads one header word in each of lanes
+0–15 and reconstructs all four words with SIMD shuffles in every lane.
+
+The owner materializes each view once, from the active matrix, on first
+use. The warmup must cover every measured route. A profile query alone
+cannot populate the cache. Single-row fused Q4_K FFN up uses the new
+view. Grouped Q4_K GDP uses it for decode and the small verifier. Strict
+projections, general multirow GEMM, G32, Q6_K and standalone projections
+keep their own layouts. The compact 1,720-byte GDP layout conflicts with
+wave GDP and fails at compile time. The authenticated GDP V overlay test
+exercises six replacements separately from the timed model.
+
+The extra shared buffers occupy 318,504,960 bytes for FFN up and
+378,003,456 bytes for GDP, or 696,508,416 bytes together. These are
+logical buffer sizes before allocator rounding. The original views
+remain available for prefill. There is no reduction in model file size
+or distinct Q4_K bytes per token. Cold packing is outside the timed loop.
+
+### What the access model predicts
+
+For each load expression, count the aligned lines intersected by the
+32 lanes, then sum over expressions, rows and visits. With the actual
+GGUF offsets and aligned copies, the Q4_K totals change as follows.
+
+| Source layout | Summed 64 B lines | Summed 128 B lines | Lane bytes per token |
+| --- | ---: | ---: | ---: |
+| Native | 32,500,224 | 25,277,952 | 1,848,901,632 |
+| Wave | 16,250,112 | 9,930,624 | 1,848,901,632 |
+| Wave with header shuffles | 16,250,112 | 9,930,624 | 1,040,007,168 |
+
+The last column counts repeated requests for the same header. These
+estimates describe source-level addresses. The compiler, coalescing and
+cache reuse determine physical traffic. No DRAM counter was sampled.
+In offline g14s code, the joint FFN up function grew from 5,624 to
+5,684 bytes, then to 6,538 with shuffles. All four unflagged kernel
+text hashes matched the parent. Code size alone cannot predict latency.
+
+### Full graph and attribution
+
+All timing builds used `-Ddory2_first_sparse6` on the M2 Max. Each
+process ran one variant, one warmup and three timed greedy decodes of
+160 steps after a 50-token prompt. Drafting was off. Three fresh GPU
+samples at or below 10% preceded each launch and timed pass. Rank the
+best wall rate with active-residency-weighted frequency at least
+1,370 MHz, telemetry coverage at least 70% and GPU activity at least
+70%. The GPU column is the union of command intervals on that same run.
+The native Q4_K_M trajectory diverges from Six, so compare variants
+within each trajectory. Earlier binaries are separate observations.
+
+| Graph | Eligible | Best t/s | Active MHz | GPU ms/step |
+| --- | ---: | ---: | ---: | ---: |
+| Earlier Six 8 | 3/3 | 84.649 | 1398.00 | 11.5991 |
+| Rebuilt Six 8 | 8/9 | 83.593 | 1398.00 | 11.7205 |
+| Six 8, wave FFN up only | 3/3 | 83.393 | 1398.00 | 11.6950 |
+| Six 8, wave GDP only | 3/3 | 83.398 | 1398.00 | 11.6787 |
+| Six 8, both wave paths | 7/9 | 83.975 | 1398.00 | 11.5539 |
+| Six 8, both with header shuffles | 3/3 | 76.876 | 1394.23 | 12.5006 |
+| Earlier Q4_K_M | 3/3 | 87.114 | 1398.00 | 11.2163 |
+| Rebuilt Q4_K_M | 3/3 | 84.303 | 1398.00 | 11.6532 |
+| Q4_K_M, both wave paths | 2/3 | 84.831 | 1398.00 | 11.4020 |
+
+The first control then joint pair peaked at 83.182 and 83.975 t/s.
+Reversing launch order yielded 83.482 for joint and 83.593 for control.
+The final control then joint pair reached 81.540 and 82.396 t/s.
+Across all three pairs, the difference between the two best rates was
++0.46% for joint. The order changed between rounds. The native
+Q4_K_M pair showed +0.63% with wave loads. That single pair did not
+exceed the earlier native peak.
+
+Separate runs sampled individual dispatches inside the queued graph.
+Both fastest eligible profiles were at 1,398 MHz. The stage plan has
+587 dispatches for 78 steps and 596 for the remaining 82 after the
+attention transition. The instrumentation alters scheduling, so these
+times are for attribution only.
+
+| Dispatches per token | Rebuilt control, ms | Joint wave, ms |
+| --- | ---: | ---: |
+| 21 Q4_K FFN up | 1.38224 | 1.38037 |
+| 12 G32 Six FFN up, unchanged | 1.06857 | 1.07405 |
+| 17 all-Q4_K GDP input | 1.27917 | 1.29480 |
+| 17 mixed GDP input with Q6_K V | 1.64224 | 1.64942 |
+
+The measured Q4_K FFN up difference was 1.87 microseconds per token.
+Even the unchanged G32 dispatches varied by more than that. The combined
+GDP input time increased from 2.9214 to 2.9442 ms. These profiles give
+no evidence of a material speedup in either targeted path.
+
+### Equivalence and quality
+
+The inverse mapping and bounds tests cover all 1,728 byte positions,
+unaligned input, adjacent slices, overlap, canaries and read-only buffers.
+On Metal each Six variant matched all eight resident matrix digests
+and 42,205,184 FP32 logits against frozen Six across a code continuation
+and a story (2 × 161 × 131,072). The prefill and grouped projection
+tests cover partial tiles, the verifier, mixed Q6_K V and Q4_K V.
+With G32 disabled, the same joint path materialized all 23 FFN up
+matrices and 125 grouped GDP matrices (866,377,728 extra bytes).
+Both native traces matched their own rebuilt control bit for bit,
+including the 42,205,184 FP32 logits.
+
+A separate run of the joint build against the same 16 BF16 continuations
+as the preceding experiment reproduced every Six per-prompt score.
+On 907 predictions, top-choice agreement was 867 for Six and 870 for
+Q4_K_M. Mean KL was 0.02365089 versus 0.02444781. The paired prompt
+intervals above still include zero. Rechecking a frozen panel establishes
+consistency only. A general accuracy advantage remains unproven.
+
+Keep the switches experimental. The best joint Six run still needed
+0.797 ms less wall time per token to reach 90 t/s. Even with all host
+gaps removed, its command time alone exceeded 11.111 ms. The small,
+order-sensitive difference cannot justify the extra resident buffers.
+Recheck these results after a change in selected matrices, kernel
+geometry, device, timing instrumentation or prompt trajectory.
+
 ## Checks
 
 ```sh

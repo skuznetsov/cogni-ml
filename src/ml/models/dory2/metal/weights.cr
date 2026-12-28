@@ -3,22 +3,33 @@ require "../lut8_bundle"
 require "../inspector"
 require "./gdp_compact"
 require "./gdp_slim"
+require "./q4_wave"
+
+{% if flag?(:dory2_wave_gdp) && flag?(:dory2_gdp_compact) %}
+  {% raise "Choose one Q4_K GDP decode layout: wave or compact" %}
+{% end %}
+{% if flag?(:dory2_wave_broadcast) && !flag?(:dory2_wave_up) && !flag?(:dory2_wave_gdp) %}
+  {% raise "Wave header broadcast requires a wave projection" %}
+{% end %}
 
 module ML::Dory2::Metal
   # Keep the switches independent for isolated full-graph measurements.
   # Only Dory sources get these prefixes, including the shared Q6 GEMV.
   module DecodeUnpack
-    Q4       = {{ flag?(:dory2_fast_q4) }}
-    Q6       = {{ flag?(:dory2_fast_q6) }}
-    SPARSE4  = {{ flag?(:dory2_fast_sparse4) }}
-    SIGNED6  = {{ flag?(:dory2_signed_sparse6) }}
-    COMPACT6 = {{ flag?(:dory2_compact_sparse6) }}
-    SHARED_D = {{ flag?(:dory2_shared_sparse_d) }}
-    FIRST6   = {{ flag?(:dory2_first_sparse6) }}
-    UP_ROWS  = {{ flag?(:dory2_q4_up4) ? 4 : 2 }}
-    GDP_ROWS = {{ flag?(:dory2_q4_gdp4) ? 4 : 2 }}
-    MODES    = {q4: Q4, q6: Q6, sparse4: SPARSE4, signed6: SIGNED6, compact6: COMPACT6, shared_d: SHARED_D, first6: FIRST6, up_rows: UP_ROWS, gdp_rows: GDP_ROWS}
-    Q6_MV    = Q6 ? "dory2_mv_q6_k_packed" : "simd_mv_q6k_f32_packed"
+    Q4             = {{ flag?(:dory2_fast_q4) }}
+    Q6             = {{ flag?(:dory2_fast_q6) }}
+    SPARSE4        = {{ flag?(:dory2_fast_sparse4) }}
+    SIGNED6        = {{ flag?(:dory2_signed_sparse6) }}
+    COMPACT6       = {{ flag?(:dory2_compact_sparse6) }}
+    SHARED_D       = {{ flag?(:dory2_shared_sparse_d) }}
+    FIRST6         = {{ flag?(:dory2_first_sparse6) }}
+    UP_ROWS        = {{ flag?(:dory2_q4_up4) ? 4 : 2 }}
+    GDP_ROWS       = {{ flag?(:dory2_q4_gdp4) ? 4 : 2 }}
+    WAVE_UP        = {{ flag?(:dory2_wave_up) }}
+    WAVE_GDP       = {{ flag?(:dory2_wave_gdp) }}
+    WAVE_BROADCAST = {{ flag?(:dory2_wave_broadcast) }}
+    MODES          = {q4: Q4, q6: Q6, sparse4: SPARSE4, signed6: SIGNED6, compact6: COMPACT6, shared_d: SHARED_D, first6: FIRST6, up_rows: UP_ROWS, gdp_rows: GDP_ROWS, wave_up: WAVE_UP, wave_gdp: WAVE_GDP, wave_broadcast: WAVE_BROADCAST}
+    Q6_MV          = Q6 ? "dory2_mv_q6_k_packed" : "simd_mv_q6k_f32_packed"
   end
 
   private lib WeightPlatform
@@ -34,6 +45,9 @@ module ML::Dory2::Metal
     @sessions = 0
     @windows = [] of ML::MetalBuffer
     @views = {} of String => View
+    {% if flag?(:dory2_wave_up) || flag?(:dory2_wave_gdp) %}
+      @q4_wave = {} of String => View
+    {% end %}
     @compact_gdp = {} of String => View
     {% if flag?(:dory2_gdp_slim) %}
       @slim_gdp = {} of String => View
@@ -122,9 +136,49 @@ module ML::Dory2::Metal
       @views[name]
     end
 
+    {% if flag?(:dory2_wave_up) || flag?(:dory2_wave_gdp) %}
+      # Build once per physical tensor on the single-threaded owner. Read the
+      # active view (including a V overlay) and skip matrices served by G32.
+      private def q4_wave_weight(name : String) : View
+        if cached = @q4_wave[name]?
+          return cached
+        end
+        raw = @views[name]
+        tensor = @inspector.tensor(name)
+        unless tensor.type.q4_k? && tensor.dims.size == 2 && tensor.dims[0] == 3072 &&
+               raw.size == tensor.data_bytes && raw.size == tensor.dims[1] * Q4Wave::ROW_BYTES &&
+               raw.buffer.storage_mode == ML::StorageMode::Shared
+          raise ArgumentError.new("Invalid Dory2 Q4 wave matrix #{name}")
+        end
+        device = ML::Metal::Device.instance
+        if raw.size > Math.min(WeightPlatform.gs_max_buffer_length,
+             device.recommended_working_set_size - device.current_allocated_size)
+          raise IO::Error.new("Insufficient Metal working set for Q4 wave matrix #{name}")
+        end
+        buffer = ML::MetalBuffer.new(raw.size)
+        begin
+          source = Bytes.new(raw.buffer.contents.as(UInt8*) + raw.offset, raw.size.to_i, read_only: true)
+          target = Bytes.new(buffer.contents.as(UInt8*), raw.size.to_i)
+          Q4Wave.pack!(source, target)
+          @windows << buffer
+          @q4_wave[name] = View.new(buffer)
+        rescue ex
+          @windows.pop if @windows.last? == buffer
+          buffer.release
+          raise ex
+        end
+      end
+    {% end %}
+
+    {% if flag?(:dory2_wave_up) %}
+      def ffn_up_decode_weight(name : String) : View
+        q4_wave_weight(name)
+      end
+    {% end %}
+
     # The grouped decode shader and binding must agree on the row stride.
     # Keep the original views for prefill, standalone projections and fallbacks.
-    def gdp_decode_weight(name : String) : View
+    def gdp_decode_weight(name : String, *, prepare : Bool = true) : View
       {% if flag?(:dory2_gdp_slim) %}
         if slim = @slim_gdp[name]?
           return slim
@@ -132,6 +186,10 @@ module ML::Dory2::Metal
       {% end %}
       {% if flag?(:dory2_gdp_compact) %}
         return @compact_gdp[name] if @inspector.tensor(name).type.q4_k?
+      {% elsif flag?(:dory2_wave_gdp) %}
+        # Profiling the current storage must never materialize a new view.
+        return @q4_wave[name]? || @views[name] unless prepare
+        return q4_wave_weight(name) if @inspector.tensor(name).type.q4_k?
       {% end %}
       @views[name]
     end
@@ -342,6 +400,9 @@ module ML::Dory2::Metal
       raise IO::Error.new("Close Dory2 sessions before weights") unless @sessions == 0
       @lut8.clear
       @compact_gdp.clear
+      {% if flag?(:dory2_wave_up) || flag?(:dory2_wave_gdp) %}
+        @q4_wave.clear
+      {% end %}
       {% if flag?(:dory2_gdp_slim) %}
         @slim_gdp.clear
       {% end %}

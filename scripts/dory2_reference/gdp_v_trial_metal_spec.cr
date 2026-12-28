@@ -60,7 +60,14 @@ describe "Dory2 Q4_K GDP V overlay" do
         manifest.tensors.each do |entry|
           owner.inspector.tensor(entry.name).type.q4_k?.should be_true
           view = owner[entry.name]
-          owner.gdp_decode_weight(entry.name).should eq(view)
+          {% if flag?(:dory2_wave_gdp) %}
+            decode = owner.gdp_decode_weight(entry.name)
+            decode.buffer.should_not eq(view.buffer)
+            decode.size.should eq(view.size)
+            owner.gdp_decode_weight(entry.name).should eq(decode)
+          {% else %}
+            owner.gdp_decode_weight(entry.name).should eq(view)
+          {% end %}
           bytes = Bytes.new(view.buffer.contents.as(UInt8*) + view.offset, view.size.to_i)
           Digest::SHA256.hexdigest(bytes).should eq(entry.payload_sha256)
           {1, 13}.each { |n| check_v_projection(owner, "blk.#{entry.physical_id}.", n) }

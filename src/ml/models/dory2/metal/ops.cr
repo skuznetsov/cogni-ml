@@ -56,7 +56,10 @@ module ML::Dory2::Metal
     {% else %}
       private GDP_SLIM_FORMAT = ""
     {% end %}
-    private GDP_MV    = Q4_PREFIX + Q4_MV + "\n" + Q6_DECODE_MV + "\n" + GDP_PREFIX + GDP_FORMAT + GDP_SLIM_FORMAT + ROWS_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
+    private WAVE_PREFIX = (DecodeUnpack::WAVE_UP ? "#define DORY2_WAVE_UP 1\n" : "") +
+                          (DecodeUnpack::WAVE_GDP ? "#define DORY2_WAVE_GDP 1\n" : "") +
+                          (DecodeUnpack::WAVE_BROADCAST ? "#define DORY2_WAVE_BROADCAST 1\n" : "")
+    private GDP_MV    = Q4_PREFIX + Q4_MV + "\n" + Q6_DECODE_MV + "\n" + GDP_PREFIX + GDP_FORMAT + GDP_SLIM_FORMAT + ROWS_PREFIX + WAVE_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
     private QUANT_MM  = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/quant_prefill.metal") }}
     private FLASH     = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_prefill.metal") }}
     private FLASH_GQA = "#define DORY2_GQA_PREFILL 1\n" + FLASH
@@ -469,6 +472,9 @@ module ML::Dory2::Metal
           # This also supports disjoint columns of GDP and attention scratch.
           q4 = tensor.type.q4_k?
           if q4 && !@strict_prefill
+            {% if flag?(:dory2_wave_up) %}
+              weight = @weights.ffn_up_decode_weight(name) if relu2 && count == 1 && width == 3072 && stride == 12288
+            {% end %}
             set_simd_pipeline(relu2 ? "dory2_mv_q4_k_relu2" : "dory2_mv_q4_k_decode", GDP_MV, 64)
           elsif q4
             set_simd_pipeline("simd_mv_q4k_f32", Q4_MV, 64)
@@ -585,7 +591,7 @@ module ML::Dory2::Metal
                w.offset % 16 == 0 && w.size == tensor.data_bytes
           raise ArgumentError.new("Invalid Dory2 GDP projection weights")
         end
-        {% if flag?(:dory2_gdp_compact) || flag?(:dory2_gdp_slim) %}
+        {% if flag?(:dory2_gdp_compact) || flag?(:dory2_gdp_slim) || flag?(:dory2_wave_gdp) %}
           w = @weights.gdp_decode_weight(name) if n == 1 || small_decode
         {% end %}
         (i == 0 && tiles ? tiles : w).bind(@encoder, i)

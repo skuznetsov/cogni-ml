@@ -5,6 +5,9 @@
 #ifndef DORY2_GDP_Q4_ROWS
 #define DORY2_GDP_Q4_ROWS 2
 #endif
+#if defined(DORY2_WAVE_GDP) && defined(DORY2_GDP_COMPACT)
+#error "Dory2 GDP wave and compact Q4 layouts are mutually exclusive"
+#endif
 
 // Four octets visit four 256-value Q4_K blocks per iteration. Reuse the
 // same input fragment and minima sums across Rows independent reductions.
@@ -34,17 +37,48 @@ static inline void dory2_q4_fixed(
             const uint block = wave * 4u + ix;
             device const uchar* codes;
             uint4 header;
-#ifdef DORY2_GDP_COMPACT
-            if (Grouped) {
-                device const uchar* p = weights + (first_row + uint(row)) * DORY2_GDP_COMPACT_Q4_ROW_BYTES;
-                header = dory2_gdp_compact_q4_header(p, block);
-                codes = dory2_gdp_compact_q4_codes(p, block);
+#if defined(DORY2_WAVE_UP) || defined(DORY2_WAVE_GDP)
+            // Three 512-byte code waves followed by the original 12 headers.
+            // Only 3072-wide rows in the selected projection use this layout.
+            constexpr bool use_wave = Width == 3072u &&
+                (false
+#ifdef DORY2_WAVE_UP
+                 || (Relu2 && !Grouped)
+#endif
+#ifdef DORY2_WAVE_GDP
+                 || Grouped
+#endif
+                );
+            uint4 wave_q;
+            if (use_wave) {
+                device const uchar* p = weights + (first_row + uint(row)) * 1728u;
+                wave_q = *reinterpret_cast<device const uint4*>(p + 16u * (wave * 32u + uint(lane)));
+#ifdef DORY2_WAVE_BROADCAST
+                // Lanes 0 through 15 each load one of the adjacent header words.
+                const uint h = lane < 16u
+                    ? *reinterpret_cast<device const uint*>(p + 1536u + 64u * wave + 4u * uint(lane))
+                    : 0u;
+                const ushort base = ushort(ix * 4u);
+                header = uint4(simd_shuffle(h, base), simd_shuffle(h, ushort(base + 1u)),
+                               simd_shuffle(h, ushort(base + 2u)), simd_shuffle(h, ushort(base + 3u)));
+#else
+                header = *reinterpret_cast<device const uint4*>(p + 1536u + 16u * block);
+#endif
             } else
 #endif
             {
-                device const uchar* p = weights + (first_row + uint(row)) * row_bytes + block * 144u;
-                header = *reinterpret_cast<device const uint4*>(p);
-                codes = p + 16u;
+#ifdef DORY2_GDP_COMPACT
+                if (Grouped) {
+                    device const uchar* p = weights + (first_row + uint(row)) * DORY2_GDP_COMPACT_Q4_ROW_BYTES;
+                    header = dory2_gdp_compact_q4_header(p, block);
+                    codes = dory2_gdp_compact_q4_codes(p, block);
+                } else
+#endif
+                {
+                    device const uchar* p = weights + (first_row + uint(row)) * row_bytes + block * 144u;
+                    header = *reinterpret_cast<device const uint4*>(p);
+                    codes = p + 16u;
+                }
             }
             const half2 dh = as_type<half2>(header.x);
             const uint shift = 16u * iq;
@@ -62,8 +96,16 @@ static inline void dory2_q4_fixed(
             sc16[2] = (c & kmask2) | ((a & kmask3) >> 2);
             sc16[3] = ((c >> 4) & kmask2) | ((b & kmask3) >> 2);
 #endif
-            const uint2 q1 = *reinterpret_cast<device const uint2*>(codes + (uint(lane) % 8u) * 8u);
-            const uint2 q2 = *reinterpret_cast<device const uint2*>(codes + 64u + (uint(lane) % 8u) * 8u);
+            const uint2 q1 =
+#if defined(DORY2_WAVE_UP) || defined(DORY2_WAVE_GDP)
+                use_wave ? wave_q.xy :
+#endif
+                *reinterpret_cast<device const uint2*>(codes + (uint(lane) % 8u) * 8u);
+            const uint2 q2 =
+#if defined(DORY2_WAVE_UP) || defined(DORY2_WAVE_GDP)
+                use_wave ? wave_q.zw :
+#endif
+                *reinterpret_cast<device const uint2*>(codes + 64u + (uint(lane) % 8u) * 8u);
             const float4 acc1 = q4k_dot_packed(q1, yl);
             const float4 acc2 = q4k_dot_packed(q2, yh);
             sumf[row] += dh[0] * ((acc1[0] + (1.f/256.f) * acc1[1]) * sc8[0] +

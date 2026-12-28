@@ -878,6 +878,13 @@ require "spec"
         begin
           name = "blk.1.ffn_up.weight"
           weights.inspector.tensor(name).type.q4_k?.should be_true
+          {% if flag?(:dory2_wave_up) %}
+            decode = weights.ffn_up_decode_weight(name)
+            decode.size.should eq(weights[name].size)
+            decode.buffer.should_not eq(weights[name].buffer)
+            weights.ffn_up_decode_weight(name).should eq(decode)
+            expect_raises(ArgumentError) { weights.ffn_up_decode_weight("blk.0.attn_v.weight") }
+          {% end %}
           cases = [1, 63, 64, 65, 131, 256, 960, 1024, 1025, 1088].map { |n| {n, false} }
           cases << {1, true}
           # Nine full 128-token tiles, then a separate packed 64-token fallback.
@@ -1253,10 +1260,20 @@ require "spec"
               name = prefix + key + ".weight"
               tensor = weights.inspector.tensor(name)
               weights[name].size.should eq(tensor.data_bytes)
+              {% if flag?(:dory2_wave_gdp) %}
+                if tensor.type.q4_k?
+                  weights.gdp_decode_weight(name, prepare: false).should eq(weights[name])
+                end
+              {% end %}
               decode = weights.gdp_decode_weight(name)
               if {{ flag?(:dory2_gdp_compact) }} && tensor.type.q4_k?
                 decode.size.should eq(tensor.dims[1] * 1720)
                 decode.buffer.should_not eq(weights[name].buffer)
+              elsif {{ flag?(:dory2_wave_gdp) }} && tensor.type.q4_k?
+                decode.size.should eq(weights[name].size)
+                decode.buffer.should_not eq(weights[name].buffer)
+                weights.gdp_decode_weight(name, prepare: false).should eq(decode)
+                weights.gdp_decode_weight(name).should eq(decode)
               else
                 {% if flag?(:dory2_gdp_slim) %}
                   if tensor.type.q6_k?

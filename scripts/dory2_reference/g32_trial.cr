@@ -345,6 +345,12 @@ module ML::Dory2::Metal
     # Count shared tensors once for storage and once per visit for a step.
     # View extents do not measure cache hits or DRAM transactions.
     def decode_payload(layout : ML::Dory2::Layout)
+      wave_count = 0
+      wave_bytes = 0_i64
+      {% if flag?(:dory2_wave_up) || flag?(:dory2_wave_gdp) %}
+        wave_count = @q4_wave.size
+        wave_bytes = @q4_wave.values.sum(0_i64, &.size)
+      {% end %}
       up = {} of String => Int64
       gdp = {} of String => Int64
       sparse_q6 = {} of String => Int64
@@ -367,7 +373,7 @@ module ML::Dory2::Metal
         elsif layer.kind.gdp?
           GDP_INPUTS.each do |key|
             name = prefix + key + ".weight"
-            bytes = gdp_decode_weight(name).size
+            bytes = gdp_decode_weight(name, prepare: false).size
             gdp[name] = bytes
             gdp_bytes += bytes
           end
@@ -375,6 +381,7 @@ module ML::Dory2::Metal
       end
       {ffn_up: up.values.sum, ffn_up_per_step: up_bytes, g32: @g32_views.values.sum(&.size),
        g32_per_step: g32_bytes, gdp_input: gdp.values.sum, gdp_input_per_step: gdp_bytes,
+       wave_matrices: wave_count, wave_storage: wave_bytes,
        sparse_q6: sparse_q6.values.sum, sparse_q6_matrices: sparse_q6.size, sparse_q6_visits: q6_visits}
     end
   end
