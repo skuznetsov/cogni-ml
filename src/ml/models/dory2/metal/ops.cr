@@ -68,7 +68,8 @@ module ML::Dory2::Metal
                           (DecodeUnpack::WAVE_BROADCAST ? "#define DORY2_WAVE_BROADCAST 1\n" : "")
     private PAIR_PREFIX = (DecodeUnpack::PAIR_UP ? "#define DORY2_PAIR_UP 1\n" : "") +
                           (DecodeUnpack::PAIR_GDP ? "#define DORY2_PAIR_GDP 1\n" : "")
-    private DOT_PREFIX = (DecodeUnpack::BYTE_Q4 ? "#define DORY2_BYTE_Q4 1\n" : "") +
+    private DOT_PREFIX = (DecodeUnpack::DOT_Q4 ? "#define DORY2_DOT_Q4 1\n" : "") +
+                         (DecodeUnpack::BYTE_Q4 ? "#define DORY2_BYTE_Q4 1\n" : "") +
                          (DecodeUnpack::REUSE_Q4 ? "#define DORY2_REUSE_Q4 1\n" : "")
     private GDP_MV    = Q4_PREFIX + Q4_MV + "\n" + Q6_DECODE_MV + "\n" + GDP_PREFIX + GDP_VECX_PREFIX + GDP_TILE_PREFIX + GDP_FORMAT + GDP_V_FORMAT + ROWS_PREFIX + WAVE_PREFIX + PAIR_PREFIX + DOT_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
     private QUANT_MM  = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/quant_prefill.metal") }}
@@ -483,8 +484,8 @@ module ML::Dory2::Metal
           # ceiling. Dispatch exactly the physical rows, all full groups.
           # This also supports disjoint columns of GDP and attention scratch.
           q4 = tensor.type.q4_k?
-          solo_up = DecodeUnpack::SOLO_UP && q4 && relu2 && count == 1 &&
-                    width == 3072 && rows == 12288 && stride == 12288
+          fixed_up = q4 && relu2 && count == 1 && width == 3072 && rows == 12288 && stride == 12288
+          solo_up = fixed_up && DecodeUnpack::SOLO_UP
           if q4 && !@strict_prefill
             {% if flag?(:dory2_wave_up) %}
               weight = @weights.ffn_up_decode_weight(name) if relu2 && count == 1 && width == 3072 && stride == 12288
@@ -510,7 +511,7 @@ module ML::Dory2::Metal
           @encoder.set_value(count.to_u32, 5)
           if q4 && !@strict_prefill
             # Only the fixed single-token FFN up path consumes this tile.
-            per_simd = relu2 && count == 1 ? DecodeUnpack::UP_ROWS : 2
+            per_simd = fixed_up ? DecodeUnpack::UP_ROWS : 2
             threads = solo_up ? UP_DECODE_THREADS : 64
             groups = rows // (per_simd * (threads // 32))
             @encoder.dispatch_threadgroups({count, groups, 1}, {threads, 1, 1})

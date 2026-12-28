@@ -12,6 +12,30 @@
 #error "Dory2 solo GDP and quad GDP dispatches are mutually exclusive"
 #endif
 
+#if defined(DORY2_DOT_Q4) && (defined(DORY2_BYTE_Q4) || defined(DORY2_REUSE_Q4))
+#error "Dory2 half-widened Q4 and byte/reuse Q4 are mutually exclusive"
+#endif
+
+#ifdef DORY2_DOT_Q4
+// Each masked ushort is exactly representable in half: the maximum is
+// 0xf000 (61440), and the low zero bits cover the half mantissa spacing.
+// Keep the FP32 dot additions and the caller's compensations unchanged.
+static inline float4 dory2_q4_dot_half(uint2 bits, thread const float* y) {
+    const half4 a = half4(as_type<ushort4>(bits & 0x000f000fu));
+    const half4 b = half4(as_type<ushort4>(bits & 0x0f000f00u));
+    const half4 c = half4(as_type<ushort4>(bits & 0x00f000f0u));
+    const half4 d = half4(as_type<ushort4>(bits & 0xf000f000u));
+    float4 acc = 0.f;
+    FOR_UNROLL for (short i = 0; i < 4; ++i) {
+        acc[0] += y[2*i + 0] * float(a[i]);
+        acc[1] += y[2*i + 1] * float(b[i]);
+        acc[2] += y[2*i + 8] * float(c[i]);
+        acc[3] += y[2*i + 9] * float(d[i]);
+    }
+    return acc;
+}
+#endif
+
 #if defined(DORY2_PAIR_UP) || defined(DORY2_PAIR_GDP)
 // Load both native rows before consuming the input or starting either dot.
 // Each row retains the original Q4_K header and two code slices.
@@ -99,6 +123,18 @@ static inline void dory2_q4_fixed(
     constexpr bool native_gdp = Grouped;
 #endif
     constexpr bool use_native_q4 = Width == 3072u && Rows == 2 && (native_up || native_gdp);
+#endif
+#ifdef DORY2_DOT_Q4
+    // Only native Q4 input projections use half widening. Packed layouts
+    // and the generic/FFN-down paths retain the original dot.
+    constexpr bool use_half_dot = Width == 3072u && (false
+#if !defined(DORY2_WAVE_UP)
+        || (Relu2 && !Grouped)
+#endif
+#if !defined(DORY2_WAVE_GDP) && !defined(DORY2_GDP_COMPACT)
+        || Grouped
+#endif
+    );
 #endif
     const uint first_row = (group * 2u + uint(simd)) * Rows;
     const uint ix = uint(lane) / 8u;
@@ -275,6 +311,9 @@ static inline void dory2_q4_fixed(
 #elif defined(DORY2_BYTE_Q4)
             const float4 acc1 = use_native_q4 ? dory2_q4_dot_byte(q1, yl) : q4k_dot_packed(q1, yl);
             const float4 acc2 = use_native_q4 ? dory2_q4_dot_byte(q2, yh) : q4k_dot_packed(q2, yh);
+#elif defined(DORY2_DOT_Q4)
+            const float4 acc1 = use_half_dot ? dory2_q4_dot_half(q1, yl) : q4k_dot_packed(q1, yl);
+            const float4 acc2 = use_half_dot ? dory2_q4_dot_half(q2, yh) : q4k_dot_packed(q2, yh);
 #else
             const float4 acc1 = q4k_dot_packed(q1, yl);
             const float4 acc2 = q4k_dot_packed(q2, yh);

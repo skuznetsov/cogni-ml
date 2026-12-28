@@ -7147,6 +7147,167 @@ DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 11000 spec \
 Repeat the comparisons if the decoder, compiler, device, graph, weights,
 Six selection, prompt set or clock policy changes.
 
+## Native Q4_K dot conversion and one-row SIMD scheduling
+
+This experiment keeps the native Q4_K payload, the G32 Six 8 Stripe
+selection, sparse Q6_K down, the two Dory passes and greedy sampling
+fixed. The controls and candidates use 64 threads per threadgroup.
+The switches are independent and opt-in.
+
+* `-Ddory2_dot_q4` converts each masked 16-bit word to half and widens
+  it to float before multiplying. There are just 16 possible values
+  for each of the four masks. Even the largest, `0xf000` (61,440), is
+  exactly representable. Inputs, dot accumulation, scale and minimum
+  corrections, SIMD sums and ReLU² stay in FP32. This path applies to
+  native FFN up and the Q4_K portions of both grouped GDP inputs.
+  It bypasses the packed wave and compact layouts. The byte and
+  streaming-dot options are mutually exclusive with this conversion.
+* `-Ddory2_q4_up1` and `-Ddory2_q4_gdp1` independently assign one
+  output row to each SIMD group. Two rows remain the default and four are
+  still available. The one-row schedule doubles the number of SIMD
+  groups for those Q4_K rows and gives up reuse of activations across
+  a pair. The mixed GDP kernel still processes its Q6_K V prefix
+  three rows per SIMD group. The host applies the FFN row setting
+  only to the fixed, single-token 3072 × 12288 ReLU² shape.
+  The scheduler rejects conflicting row counts and paired loads
+  with a non-paired tile for that projection.
+
+### Numerical counterexample and checks
+
+An initial implementation scaled input fragments by powers of two
+before the dot and moved the compensations out of the final expression.
+The second position of the code continuation failed full-logit parity.
+In a CPU model, permitting contraction changed FP32 outputs even when
+the component dots matched after rescaling. This is a plausible cause
+of the failure. The GPU comparison alone cannot identify the failing
+instruction. The scaled variant was discarded before timing.
+
+For the replacement, all 65,536 possible input words passed each
+mask's half round-trip. The fragment model matched the packed reference
+across three million normal-range cases in each of three contraction
+modes. The offline g14s safe-math build reproduced the original four
+compute sections with all switches off. At two rows per SIMD group
+the half path changed FFN up from 5,624 to 5,622 bytes and left the
+length of both GDP sections unchanged. One row alone reduced FFN up
+to 4,524 and pure Q4_K GDP from 2,976 to 1,906 bytes. Code size
+does not measure occupancy, memory traffic or runtime.
+
+Every timed Stripe build matched the frozen token IDs and all
+42,205,184 FP32 logits across two 161-position continuations. The
+native Q4_K_M comparison uses its own history. The releases checked
+all eight Stripe payload hashes and the 646,755,072-byte sparse
+Q6_K residency. These are decode experiments. Prefill is unchanged.
+
+### Isolated full-graph generation
+
+Each M2 Max process used a 50-token code prompt, a warmup and three
+160-step continuations without drafting. The driver required three
+fresh readings of at most 10% GPU utilization before launch and each
+repeat, with at least 2.8 seconds between runs and no CPU idle gate.
+Only the fastest eligible wall time per arm is ranked. Each window
+requires an unrounded active frequency of at least 1,370 MHz,
+at least 70% clock coverage and at least 70% GPU activity. The GPU
+column is from the same repeat. Co-delivered clock samples near a
+measurement invalidate the entire process.
+
+| Arm | Eligible | Tokens/s | Active MHz | GPU ms/token | Remaining wall ms/token |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| previous | 4/9 | 85.063 | 1397.73 | 11.6330 | 0.1230 |
+| native | 5/6 | 87.822 | 1398.00 | 11.3117 | 0.0750 |
+| control | 5/12 | 86.054 | 1392.13 | 11.5549 | 0.0657 |
+| dot | 6/12 | 85.293 | 1382.08 | 11.5902 | 0.1341 |
+| row | 4/9 | 82.964 | 1386.34 | 11.9814 | 0.0720 |
+| joint | 5/6 | 82.548 | 1384.74 | 12.0070 | 0.1071 |
+
+Here, `previous` is the prior Stripe control executable and `native`
+is the same binary without the eight Six replacements. The four
+current builds use identical sources. `control` has both changes
+off, `dot` only changes the conversion, `row` selects one row in
+both projections and `joint` enables both. The first qualifying
+historical process had a 346 ms lead before the first GPU command.
+It remains in the data. A separate historical repeat and a final
+dot/control pair were collected after the fidelity checks.
+
+The final pair produced 85.130 t/s for dot at 1,398.00 MHz and
+84.978 t/s for control at 1,392.30 MHz. The ordering reversed
+relative to the best-of-series results. There is no repeatable
+end-to-end gain from the conversion. The fastest Stripe control
+needs a further 0.51 ms/token to reach 90 t/s. Keep the original
+dot and two rows per SIMD group as defaults.
+
+### Where time changed
+
+The following counter runs used separate processes. Each row reports
+the fastest qualifying instrumented repeat for that arm, in ms/token.
+GDP mixed includes its Q6_K V prefix. The final column also includes
+the unchanged Six dispatches as a check on measurement variation.
+These runs have instrumentation overhead and do not enter the
+wall-clock ranking.
+
+| Arm | Active MHz | GDP Q4 | GDP mixed | Up Q4 | Up Six | GDP + up |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| control | 1398.00 | 1.26833 | 1.62558 | 1.36637 | 1.06213 | 5.32241 |
+| dot | 1398.00 | 1.26777 | 1.62131 | 1.36310 | 1.06098 | 5.31316 |
+| row | 1398.00 | 1.44257 | 1.70670 | 1.54129 | 1.07203 | 5.76258 |
+| joint | 1378.24 | 1.45612 | 1.72557 | 1.55083 | 1.08359 | 5.81612 |
+
+Across 21 native FFN up, 17 pure Q4_K GDP and 17 mixed GDP visits,
+both schedules produce 601,856 Q4_K output rows. The one-row version
+increases Q4_K SIMD groups from 300,928 to 601,856. Q6_K V stays
+at 52,224 SIMD groups. In total the kernels launch 327,040 threadgroups
+instead of 176,576. Logical Q4_K activation requests double from
+3,697,803,264 to 7,395,606,528 bytes per token before caching.
+Neither physical DRAM reads nor SIMD occupancy were measured here.
+
+At 1,398 MHz, one row made all 38 targeted physical projections
+slower, grouping all visits to a layer. Native FFN up cost an extra
+0.175 ms/token, pure GDP an extra 0.174 and mixed GDP an extra 0.081.
+The half conversion alone saved 0.0081 ms/token across the same
+projections. On the one-row schedule the conversion cost 0.0420 ms
+more, with a lower clock on the combined run. Only two of 38
+projections improved in both comparisons. The 24 that looked faster
+on the two-row schedule collectively lost 0.0293 ms on the one-row
+schedule. This comparison supplies no reliable per-layer selection
+rule.
+
+### Fidelity and reproduction
+
+The three candidates reproduced every recorded Six score on two
+disjoint 16-prompt BF16 panels. Across 1,852 positions, Six matched
+1,753 teacher top-1 IDs (94.654%) and native Q4_K_M matched 1,756
+(94.816%). The difference was −0.162 percentage points with a 95%
+prompt bootstrap interval of [−0.597, +0.268]. Mean KL to BF16 was
+0.02443609 for Six and 0.02504385 for native, a relative change of
+−2.427% [−6.702%, +1.592%]. Both intervals include zero. The
+bitwise checks protect the evaluated continuations. The panels
+do not establish higher accuracy than Q4_K_M.
+
+The schedule and other CPU checks passed 44 examples per build for
+plain, control, dot, row and joint. The Metal suite passed 14 examples
+in each of those builds and two asymmetric solo/tiled configurations.
+It exercises individual packed components, adjacent rows, grouped
+outputs, odd batches, guard regions and fallback dimensions. In
+separate shader copies, clearing the high bit of the lowest nibble
+and suppressing SIMD group 1 on one-row tiles each caused a mismatch
+against the independent native GEMV.
+
+Use the bridge and model paths above. Drop the dot flag or the two
+one-row flags for the individual trials. Omit all three for control.
+The independent row flags also permit asymmetric FFN/GDP schedules.
+
+```sh
+s=scripts/dory2_reference
+flags=(-Ddory2_first_sparse6 -Ddory2_plane_sparse6 -Ddory2_dot_q4 -Ddory2_q4_up1 -Ddory2_q4_gdp1)
+scripts/run_safe.sh "$(command -v crystal)" 240 9000 spec "${flags[@]}" \
+  spec/dory2_{sparse_layout,gdp_plane,q4_schedule,sparse_tile,gdp_tile,q4_wave,gdp_compact,gdp_slim}_spec.cr \
+  "$s"/g32_{command_spans,stage_clock,stage_labels,six_fold,six_slim}_spec.cr
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 11000 spec \
+  --release "${flags[@]}" spec/dory2_quant_metal_spec.cr --link-flags "$LINK"
+```
+
+Re-run on a change to the GPU, compiler, dispatch geometry, decoder,
+model or Six payload, prompt panel, graph or clock policy.
+
 ## Checks
 
 ```sh

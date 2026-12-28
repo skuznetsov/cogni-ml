@@ -13,10 +13,20 @@ require "./q4_wave"
   {% raise "Wave header broadcast requires a wave projection" %}
 {% end %}
 
-{% if flag?(:dory2_pair_up) && (flag?(:dory2_wave_up) || flag?(:dory2_q4_up4)) %}
+{% if flag?(:dory2_q4_up1) && flag?(:dory2_q4_up4) %}
+  {% raise "Choose one FFN up Q4_K row count per SIMD group" %}
+{% end %}
+{% if flag?(:dory2_q4_gdp1) && flag?(:dory2_q4_gdp4) %}
+  {% raise "Choose one GDP input Q4_K row count per SIMD group" %}
+{% end %}
+{% if flag?(:dory2_dot_q4) && (flag?(:dory2_byte_q4) || flag?(:dory2_reuse_q4)) %}
+  {% raise "Choose one Q4_K dot path: half-widened dot or byte/streaming decode" %}
+{% end %}
+
+{% if flag?(:dory2_pair_up) && (flag?(:dory2_wave_up) || flag?(:dory2_q4_up1) || flag?(:dory2_q4_up4)) %}
   {% raise "Paired FFN up requires native two-row Q4_K" %}
 {% end %}
-{% if flag?(:dory2_pair_gdp) && (flag?(:dory2_wave_gdp) || flag?(:dory2_gdp_compact) || flag?(:dory2_q4_gdp4)) %}
+{% if flag?(:dory2_pair_gdp) && (flag?(:dory2_wave_gdp) || flag?(:dory2_gdp_compact) || flag?(:dory2_q4_gdp1) || flag?(:dory2_q4_gdp4)) %}
   {% raise "Paired GDP input requires native two-row Q4_K" %}
 {% end %}
 
@@ -49,16 +59,17 @@ module ML::Dory2::Metal
     GDP_TILE       = {{ flag?(:dory2_gdp_tile) }}
     SOLO_UP        = {{ flag?(:dory2_solo_up) }}
     SOLO_GDP       = {{ flag?(:dory2_solo_gdp) }}
-    UP_ROWS        = {{ flag?(:dory2_q4_up4) ? 4 : 2 }}
-    GDP_ROWS       = {{ flag?(:dory2_q4_gdp4) ? 4 : 2 }}
+    UP_ROWS        = {{ flag?(:dory2_q4_up1) ? 1 : (flag?(:dory2_q4_up4) ? 4 : 2) }}
+    GDP_ROWS       = {{ flag?(:dory2_q4_gdp1) ? 1 : (flag?(:dory2_q4_gdp4) ? 4 : 2) }}
     WAVE_UP        = {{ flag?(:dory2_wave_up) }}
     WAVE_GDP       = {{ flag?(:dory2_wave_gdp) }}
     WAVE_BROADCAST = {{ flag?(:dory2_wave_broadcast) }}
     PAIR_UP        = {{ flag?(:dory2_pair_up) }}
     PAIR_GDP       = {{ flag?(:dory2_pair_gdp) }}
+    DOT_Q4         = {{ flag?(:dory2_dot_q4) }}
     BYTE_Q4        = {{ flag?(:dory2_byte_q4) }}
     REUSE_Q4       = {{ flag?(:dory2_reuse_q4) }}
-    MODES          = {q4: Q4, q6: Q6, sparse4: SPARSE4, signed6: SIGNED6, compact6: COMPACT6, shared_d: SHARED_D, first6: FIRST6, gdp_tile: GDP_TILE, serial6: SERIAL6, plane6: PLANE6, gather6: GATHER6, bundle6: BUNDLE6, gdp_plane: GDP_PLANE, gdp_vecx: GDP_VECX, up_rows: UP_ROWS, gdp_rows: GDP_ROWS, wave_up: WAVE_UP, wave_gdp: WAVE_GDP, wave_broadcast: WAVE_BROADCAST, pair_up: PAIR_UP, pair_gdp: PAIR_GDP, solo_up: SOLO_UP, solo_gdp: SOLO_GDP, byte_q4: BYTE_Q4, reuse_q4: REUSE_Q4}
+    MODES          = {q4: Q4, q6: Q6, sparse4: SPARSE4, signed6: SIGNED6, compact6: COMPACT6, shared_d: SHARED_D, first6: FIRST6, gdp_tile: GDP_TILE, serial6: SERIAL6, plane6: PLANE6, gather6: GATHER6, bundle6: BUNDLE6, gdp_plane: GDP_PLANE, gdp_vecx: GDP_VECX, up_rows: UP_ROWS, gdp_rows: GDP_ROWS, wave_up: WAVE_UP, wave_gdp: WAVE_GDP, wave_broadcast: WAVE_BROADCAST, pair_up: PAIR_UP, pair_gdp: PAIR_GDP, solo_up: SOLO_UP, solo_gdp: SOLO_GDP, byte_q4: BYTE_Q4, reuse_q4: REUSE_Q4, dot_q4: DOT_Q4}
     Q6_MV          = Q6 ? "dory2_mv_q6_k_packed" : "simd_mv_q6k_f32_packed"
   end
 

@@ -86,8 +86,8 @@ require "spec"
     op.encoder.dory2_spec_pipeline_name.should eq(expected)
   end
 
-  private QUP_ROWS   = {{ flag?(:dory2_q4_up4) ? 4 : 2 }}
-  private QGDP_ROWS  = {{ flag?(:dory2_q4_gdp4) ? 4 : 2 }}
+  private QUP_ROWS   = ML::Dory2::Metal::DecodeUnpack::UP_ROWS
+  private QGDP_ROWS  = ML::Dory2::Metal::DecodeUnpack::GDP_ROWS
   private QUP_SIMDS  = {{ flag?(:dory2_solo_up) ? 1 : 2 }}
   private QGDP_SIMDS = {{ flag?(:dory2_solo_gdp) ? 1 : (flag?(:dory2_gdp_quad) ? 4 : 2) }}
 
@@ -513,11 +513,21 @@ require "spec"
     end
   end
 
-  private def qpair_input(n : Int32) : Array(Float32)
+  private def qpair_input(n : Int32, *, component : Int32? = nil) : Array(Float32)
     data = Array(Float32).new(2 * QPREFIX + n * 3072, QGUARD)
     n.times do |t|
       3072.times do |i|
-        data[QPREFIX + t * 3072 + i] = if t % 3 == 1
+        target = component || (t >= 2 ? (t - 2) % 4 : nil)
+        data[QPREFIX + t * 3072 + i] = if target
+                                       # Each packed-dot accumulator gets an isolated
+                                       # pass. Vary exponents and signs within its
+                                       # four additions to expose ordering errors.
+                                       part = ((i % 64) // 32) * 2 + i % 2
+                                       exponent = (i * 13 + i // 8 * 7 + t * 11) % 33 - 16
+                                       power = ((127 + exponent).to_u32 << 23).unsafe_as(Float32)
+                                       positive = (i * 43 + i // 11 + i // 256 * 19 + t * 23) % 7 < 3
+                                       part == target ? power * (32 + i % 32).to_f32 / (positive ? 32.0_f32 : -32.0_f32) : 0.0_f32
+                                     elsif t % 3 == 1
                                        # Exercise both nibbles and the ends of
                                        # each 256-element block independently.
                                        (i % 32 == (t + i // 256) % 32 || i % 32 == 31) ? ((i // 32 + t) % 11 - 5).to_f32 / 7 : 0.0_f32
@@ -565,6 +575,7 @@ require "spec"
     ({{ flag?(:dory2_fast_q4) }} ? "#define DORY2_FAST_Q4 1\n" : "") +
     ({{ flag?(:dory2_byte_q4) }} ? "#define DORY2_BYTE_Q4 1\n" : "") +
     ({{ flag?(:dory2_reuse_q4) }} ? "#define DORY2_REUSE_Q4 1\n" : "") +
+    ({{ flag?(:dory2_dot_q4) }} ? "#define DORY2_DOT_Q4 1\n" : "") +
     ({{ flag?(:dory2_pair_up) }} ? "#define DORY2_PAIR_UP 1\n" : "") +
     ({{ flag?(:dory2_pair_gdp) }} ? "#define DORY2_PAIR_GDP 1\n" : "") +
     ({{ flag?(:dory2_gdp_vecx) }} ? "#define DORY2_GDP_VECX 1\n" : "") +
@@ -572,8 +583,8 @@ require "spec"
     ({{ flag?(:dory2_solo_gdp) }} ? "#define DORY2_SOLO_GDP 1\n" : "") +
     ({{ flag?(:dory2_gdp_quad) }} ? "#define DORY2_GDP_QUAD 1\n" : "") +
     ({{ flag?(:dory2_gdp_tile) }} ? "#define DORY2_GDP_TILE 1\n" : "") +
-    "#define DORY2_UP_Q4_ROWS {{ flag?(:dory2_q4_up4) ? 4 : 2 }}\n" +
-    "#define DORY2_GDP_Q4_ROWS {{ flag?(:dory2_q4_gdp4) ? 4 : 2 }}\n" +
+    "#define DORY2_UP_Q4_ROWS #{QUP_ROWS}\n" +
+    "#define DORY2_GDP_Q4_ROWS #{QGDP_ROWS}\n" +
     {{ read_file("#{__DIR__}/../src/ml/metal/kernels/shared/gemm_q4k.metal") }} + "\n" +
     {{ read_file("#{__DIR__}/../src/ml/metal/kernels/shared/gemm_q56k.metal") }} + "\n" +
     {{ read_file("#{__DIR__}/../src/ml/metal/kernels/dory2/gdp_q4_decode.metal") }}
@@ -585,15 +596,17 @@ require "spec"
     {{ read_file("#{__DIR__}/../src/ml/metal/kernels/shared/gemm_q4k.metal") }}
 
   private def qpair_project(enc, pipeline, weight : ML::Dory2::View, input : ML::Dory2::View,
-                            output : ML::Dory2::View, rows : Int32) : Nil
+                            output : ML::Dory2::View, rows : Int32, *, width : Int32 = 3072, batch : Int32 = 1,
+                            dory : Bool = false) : Nil
     enc.set_pipeline(pipeline)
     weight.bind(enc, 0)
     input.bind(enc, 1)
     output.bind(enc, 2, ML::Metal::BufferAccess::Write)
-    enc.set_value(3072_u32, 3)
+    enc.set_value(width.to_u32, 3)
     enc.set_value(rows.to_u32, 4)
-    enc.set_value(1_u32, 5)
-    enc.dispatch_threadgroups({rows // 4, 1, 1}, {64, 1, 1})
+    enc.set_value(batch.to_u32, 5)
+    groups = dory ? {batch, rows // 4, 1} : {rows // 4, batch, 1}
+    enc.dispatch_threadgroups(groups, {64, 1, 1})
   end
 
   describe "Dory2 native quantized Metal projections" do
@@ -605,6 +618,7 @@ require "spec"
         # Avoid the global pipeline cache because this source deliberately
         # selects native layout even in builds using a packed layout.
         up = ML::Metal::ComputePipeline.new("dory2_mv_q4_k_relu2", QPAIR_SOURCE)
+        decode = ML::Metal::ComputePipeline.new("dory2_mv_q4_k_decode", QPAIR_SOURCE)
         gdp = ML::Metal::ComputePipeline.new("dory2_gdp_q4_k_decode", QPAIR_SOURCE)
         ordinary = ML::Metal::ComputePipeline.new("simd_mv_q4k_f32", QPAIR_REFERENCE_SOURCE)
         sizes = {9216, 1536, 512, 3072, 96, 288}
@@ -622,8 +636,8 @@ require "spec"
         # The up path is single-token. Both signs exercise the ReLU boundary
         # while the independent scalar shader retains the preactivation.
         up_weights = ML::Dory2::View.new(weights, 0_i64, 12288_i64 * 1728)
-        {1.0_f32, -1.0_f32}.each do |sign|
-          data = qpair_input(1)
+        [{1.0_f32, nil}, {-1.0_f32, nil}, {1.0_f32, 3}].each do |(sign, component)|
+          data = qpair_input(1, component: component)
           3072.times { |i| data[QPREFIX + i] *= sign }
           buffers << ML::MetalBuffer.from_array(data)
           input = qrows(buffers.last, 1, 3072, 3072)
@@ -648,7 +662,7 @@ require "spec"
             enc.end_encoding
           end
           cmd.commit_and_wait
-          qpair_check(buffers[-2].read(12288 + 2 * QPREFIX), buffers[-1].read(12288 + 2 * QPREFIX), "FFN up sign=#{sign}", relu2: true)
+          qpair_check(buffers[-2].read(12288 + 2 * QPREFIX), buffers[-1].read(12288 + 2 * QPREFIX), "FFN up sign=#{sign} component=#{component}", relu2: true)
         end
 
         # Odd and full verifier batches cover token stride and each matrix
@@ -687,6 +701,33 @@ require "spec"
             count = n * width + 2 * QPREFIX
             qpair_check(buffers[start + 2 * i].read(count), buffers[start + 2 * i + 1].read(count), "GDP n=#{n} output=#{i}")
           end
+        end
+
+        # Shapes outside the fixed native up/GDP schedule must retain the
+        # general GEMV's token and group coordinates. Test both entry points.
+        [{1024, 1, true}, {3072, 3, false}].each do |(width, n, relu2)|
+          rows = 512
+          data = Array(Float32).new(2 * QPREFIX + n * width, QGUARD)
+          n.times do |t|
+            width.times { |i| data[QPREFIX + t * width + i] = ((i * 17 + t * 31) % 97 - 48).to_f32 / 19 }
+          end
+          buffers << ML::MetalBuffer.from_array(data)
+          input = qrows(buffers.last, n, width, width)
+          2.times { buffers << ML::MetalBuffer.from_array(Array(Float32).new(2 * QPREFIX + n * rows, QGUARD)) }
+          actual = qrows(buffers[-2], n, rows, rows)
+          reference = qrows(buffers[-1], n, rows, rows)
+          weight = ML::Dory2::View.new(weights, 0_i64, rows.to_i64 * (width // 256) * 144)
+          cmd = ML::Metal::CommandBuffer.new
+          enc = ML::Metal::ComputeEncoder.new(cmd)
+          begin
+            qpair_project(enc, relu2 ? up : decode, weight, input.storage, actual.storage, rows, width: width, batch: n, dory: true)
+            qpair_project(enc, ordinary, weight, input.storage, reference.storage, rows, width: width, batch: n)
+          ensure
+            enc.end_encoding
+          end
+          cmd.commit_and_wait
+          qpair_check(buffers[-2].read(2 * QPREFIX + n * rows), buffers[-1].read(2 * QPREFIX + n * rows),
+            "fallback width=#{width} batch=#{n}", relu2: relu2)
         end
       ensure
         buffers.each(&.release)
