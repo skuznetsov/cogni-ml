@@ -23,6 +23,9 @@ require "./q4_wave"
 {% if flag?(:dory2_gdp_slim) && flag?(:dory2_gdp_plane) %}
   {% raise "Choose one Q6_K GDP decode layout: slim or plane" %}
 {% end %}
+{% if flag?(:dory2_solo_gdp) && flag?(:dory2_gdp_quad) %}
+  {% raise "Solo GDP decode and quad GDP decode are mutually exclusive" %}
+{% end %}
 
 module ML::Dory2::Metal
   # Keep the switches independent for isolated full-graph measurements.
@@ -44,6 +47,8 @@ module ML::Dory2::Metal
     GDP_PLANE      = {{ flag?(:dory2_gdp_plane) }}
     GDP_VECX       = {{ flag?(:dory2_gdp_vecx) }}
     GDP_TILE       = {{ flag?(:dory2_gdp_tile) }}
+    SOLO_UP        = {{ flag?(:dory2_solo_up) }}
+    SOLO_GDP       = {{ flag?(:dory2_solo_gdp) }}
     UP_ROWS        = {{ flag?(:dory2_q4_up4) ? 4 : 2 }}
     GDP_ROWS       = {{ flag?(:dory2_q4_gdp4) ? 4 : 2 }}
     WAVE_UP        = {{ flag?(:dory2_wave_up) }}
@@ -51,7 +56,7 @@ module ML::Dory2::Metal
     WAVE_BROADCAST = {{ flag?(:dory2_wave_broadcast) }}
     PAIR_UP        = {{ flag?(:dory2_pair_up) }}
     PAIR_GDP       = {{ flag?(:dory2_pair_gdp) }}
-    MODES          = {q4: Q4, q6: Q6, sparse4: SPARSE4, signed6: SIGNED6, compact6: COMPACT6, shared_d: SHARED_D, first6: FIRST6, gdp_tile: GDP_TILE, serial6: SERIAL6, plane6: PLANE6, gather6: GATHER6, bundle6: BUNDLE6, gdp_plane: GDP_PLANE, gdp_vecx: GDP_VECX, up_rows: UP_ROWS, gdp_rows: GDP_ROWS, wave_up: WAVE_UP, wave_gdp: WAVE_GDP, wave_broadcast: WAVE_BROADCAST, pair_up: PAIR_UP, pair_gdp: PAIR_GDP}
+    MODES          = {q4: Q4, q6: Q6, sparse4: SPARSE4, signed6: SIGNED6, compact6: COMPACT6, shared_d: SHARED_D, first6: FIRST6, gdp_tile: GDP_TILE, serial6: SERIAL6, plane6: PLANE6, gather6: GATHER6, bundle6: BUNDLE6, gdp_plane: GDP_PLANE, gdp_vecx: GDP_VECX, up_rows: UP_ROWS, gdp_rows: GDP_ROWS, wave_up: WAVE_UP, wave_gdp: WAVE_GDP, wave_broadcast: WAVE_BROADCAST, pair_up: PAIR_UP, pair_gdp: PAIR_GDP, solo_up: SOLO_UP, solo_gdp: SOLO_GDP}
     Q6_MV          = Q6 ? "dory2_mv_q6_k_packed" : "simd_mv_q6k_f32_packed"
   end
 

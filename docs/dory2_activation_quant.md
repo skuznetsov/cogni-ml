@@ -6763,6 +6763,158 @@ Repeat the numerical and timing comparisons after changes to the
 shader, compiler, graph, device, model, Six selection, prompts or clock
 policy.
 
+## One SIMD group per FFN up or GDP input threadgroup
+
+The previous row-pair schedule changed load order but gave no consistent
+gain in the combined graph. This experiment holds the two-row dot products
+and their reduction order fixed. The question is whether scheduling each
+SIMD group separately saves time in both the target commands and greedy
+two-pass generation.
+
+`-Ddory2_solo_up` splits the fixed single-token 3072 × 12288 native
+Q4_K ReLU² dispatch. `-Ddory2_solo_gdp` splits the six grouped GDP
+projections, including the mixed Q6_K V prefix and the existing small-row
+decode path. Both switches default to off. The latter is mutually exclusive
+with `-Ddory2_gdp_quad`. Ordinary Q4_K projections, G32 Six, FFN down and
+prefill GEMM retain their original geometry.
+
+Each 32-thread group recovers its logical tile with `y >> 1` and its
+SIMD index with `y & 1` before any GDP tile transpose. The 21 native up
+calls and 34 GDP calls in the measured step use 353,152 threadgroups with
+both switches enabled, up from 176,576. Both schedules execute 353,152
+SIMD groups over these calls. Weight bytes, row ownership and barriers
+are unchanged. These counts alone cannot predict hardware occupancy.
+
+A CPU enumeration checked row ownership in 52 cases and detected an
+intentionally dropped parity bit. Offline safe-math compilation for
+`applegpu_g14s` matched the four control compute sections from `8cf59bf4`
+byte for byte. The up-only build changed only the ReLU² entry. GDP-only
+changed the two grouped entries. The joint build reproduced those changes.
+
+The plain build, Stripe and each of the three trials passed 41 CPU
+and 14 release Metal examples. Two further builds passed the same
+Metal suite. One combined both solo switches with four Q4_K rows per
+SIMD group and the GDP transpose. The other combined solo up with
+128-thread GDP and both paired-load switches. A conflicting solo and
+quad GDP build failed as intended. The tests check the dispatch geometry,
+all output rows, guard regions and the ordinary non-ReLU fallback.
+
+On two 161-position continuations, each measured Six build matched all
+42,205,184 FP32 logits bit for bit. All eight G32 payload hashes and the
+646,755,072-byte sparse Q6_K allocation also matched.
+
+### Two-pass greedy generation on M2 Max
+
+Each process ran one configuration with a 50-token code prompt, a warmup
+and three 160-step continuations separated by at least 2.8 seconds.
+Drafting stayed off. Launch and each repeat required three fresh GPU
+utilization samples at or below 10%. No CPU idle threshold was used.
+Rank only the fastest wall interval per configuration with unrounded
+active frequency ≥1,370 MHz, at least 70% telemetry coverage and at least
+70% GPU activity. Reject ambiguous sample delivery. The GPU command time
+comes from the same winning repeat. Q4_K_M generated its own token history.
+
+The denominator includes all repeats from processes with unambiguous
+sample delivery. Low clocks and insufficient coverage count as failures.
+Two additional solo up processes had co-delivered samples near a
+measurement. All six repeats were discarded. Each main arm qualified
+in at least two independent processes.
+
+The previous Stripe executable reached 84.059 t/s at 1,398 MHz in a
+separate check. The comparison uses the rebuilt Stripe control.
+
+| Schedule | Eligible | Peak t/s | Active MHz | GPU ms/token | Outside commands ms/token |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q4_K_M | 8/12 | 88.550 | 1,396.98 | 11.2206 | 0.0724 |
+| Six Stripe | 8/18 | 85.424 | 1,398.00 | 11.6167 | 0.0896 |
+| Solo up | 6/15 | 86.297 | 1,389.10 | 11.5166 | 0.0713 |
+| Solo GDP | 8/15 | 85.620 | 1,398.00 | 11.5881 | 0.0914 |
+| Solo both | 8/15 | 85.401 | 1,398.00 | 11.6310 | 0.0785 |
+
+Solo up had the highest Six peak, 1.02% above Stripe. The last sweep
+ran the four Six schedules in reverse order. Their best eligible rates
+were 82.425 t/s for both switches, 80.947 for GDP, 81.642 for up and
+80.100 for Stripe. That sweep had longer gaps outside the GPU commands.
+The winning schedule changed. The peaks alone cannot establish a
+repeatable gain from splitting up.
+
+In the best solo up repeat the GPU covered 99.385% of wall time.
+All 159 following command buffers were committed before their predecessors
+finished. Reaching 90 t/s would require saving 0.4767 ms per token,
+including at least 0.4055 ms inside GPU commands even if all remaining
+wall time could be removed.
+
+### Time inside the targeted dispatches
+
+A separate instrumented series recorded Metal pass timestamps on the same
+160 steps. Each row uses the fastest eligible instrumented repeat, in
+milliseconds per token. The 17 mixed GDP calls include both the Q6_K V
+prefix and the remaining Q4_K projections. The 12 Six calls are an
+unchanged control.
+
+| Schedule | Active MHz | GDP Q4_K | GDP mixed | Up Q4_K | Up Six | GDP input + up |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stripe | 1,398.00 | 1.26576 | 1.62662 | 1.36560 | 1.05788 | 5.31587 |
+| Solo up | 1,398.00 | 1.26974 | 1.62208 | 1.36730 | 1.06114 | 5.32026 |
+| Solo GDP | 1,397.92 | 1.29271 | 1.65190 | 1.37994 | 1.06619 | 5.39075 |
+| Solo both | 1,398.00 | 1.27591 | 1.62907 | 1.36756 | 1.06257 | 5.33511 |
+
+Splitting GDP cost 0.05223 ms with solo up disabled and 0.01317 ms
+with it enabled. None of 23 physical GDP groups improved in both
+comparisons. Splitting up cost 0.00170 ms with solo GDP disabled and
+saved 0.01239 ms with it enabled. The unchanged Six pipeline varied
+by up to 0.00831 ms between matched arms. Grouping repeat visits by
+physical matrix, only 5 of 15 native up matrices improved in both
+comparisons. Choosing those five from the first comparison saved
+0.00414 ms in the second, less than splitting all 15 there. These
+comparisons use independent peaks on one prompt and give no support
+for adding per-layer routing.
+
+### Scope of the hardware measurements
+
+GPU activity from powermetrics and the union of GPU command intervals
+measure different properties. Neither gives SIMD occupancy. The first
+Metal System Trace captures failed the environment check and were
+discarded. Launching the interpreter directly through Instruments exited
+with code 54 before either workload produced a marker. A separate native
+launcher returned the same error on the control. There is no qualified
+hardware occupancy or bandwidth comparison for this experiment.
+
+### Fidelity to the frozen reference
+
+Each of the three split schedules reproduced the Six score records on
+two disjoint panels of 16 prompts. Across 1,852 teacher-forced positions,
+Six matched 1,753 BF16 top-1 IDs. Q4_K_M matched 1,756. The change
+was −0.162 percentage points, with a 95% prompt bootstrap interval of
+[−0.597, +0.268]. Mean KL to BF16 was 0.02443609 versus 0.02504385,
+a relative change of −2.427% [−6.702%, +1.592%]. Both intervals include
+zero. Matching Six on these inputs does not establish higher accuracy
+than Q4_K_M.
+
+Keep both switches off by default. The combined schedule did not beat
+the Stripe peak, and the targeted pass times do not corroborate a
+consistent solo up speedup. Neither the 90 t/s goal nor higher fidelity
+than native Q4_K_M was established.
+
+### Reproduction and rollback
+
+Use the model paths and Metal bridge above. From the repository root,
+run the joint case or omit either solo flag to isolate the other. Omit
+both solo flags for the Stripe control.
+
+```sh
+s=scripts/dory2_reference
+flags=(-Ddory2_first_sparse6 -Ddory2_plane_sparse6 -Ddory2_solo_up -Ddory2_solo_gdp)
+scripts/run_safe.sh "$(command -v crystal)" 240 9000 spec "${flags[@]}" \
+  spec/dory2_{sparse_layout,gdp_plane,sparse_tile,gdp_tile,q4_wave,gdp_compact,gdp_slim}_spec.cr \
+  "$s"/g32_{command_spans,stage_clock,stage_labels,six_fold,six_slim}_spec.cr
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 11000 spec \
+  --release "${flags[@]}" spec/dory2_quant_metal_spec.cr --link-flags "$LINK"
+```
+
+Repeat the comparisons after changes to the shader, compiler, graph,
+device, weight files, G32 selection, prompt set or frequency policy.
+
 ## Checks
 
 ```sh

@@ -86,6 +86,11 @@ require "spec"
     op.encoder.dory2_spec_pipeline_name.should eq(expected)
   end
 
+  private QUP_ROWS   = {{ flag?(:dory2_q4_up4) ? 4 : 2 }}
+  private QGDP_ROWS  = {{ flag?(:dory2_q4_gdp4) ? 4 : 2 }}
+  private QUP_SIMDS  = {{ flag?(:dory2_solo_up) ? 1 : 2 }}
+  private QGDP_SIMDS = {{ flag?(:dory2_solo_gdp) ? 1 : (flag?(:dory2_gdp_quad) ? 4 : 2) }}
+
   private alias QR = ML::Dory2::Metal::Rows
   private QGUARD  = -12345.25_f32
   private QPREFIX =             8
@@ -533,6 +538,10 @@ require "spec"
     ({{ flag?(:dory2_pair_up) }} ? "#define DORY2_PAIR_UP 1\n" : "") +
     ({{ flag?(:dory2_pair_gdp) }} ? "#define DORY2_PAIR_GDP 1\n" : "") +
     ({{ flag?(:dory2_gdp_vecx) }} ? "#define DORY2_GDP_VECX 1\n" : "") +
+    ({{ flag?(:dory2_solo_up) }} ? "#define DORY2_SOLO_UP 1\n" : "") +
+    ({{ flag?(:dory2_solo_gdp) }} ? "#define DORY2_SOLO_GDP 1\n" : "") +
+    ({{ flag?(:dory2_gdp_quad) }} ? "#define DORY2_GDP_QUAD 1\n" : "") +
+    ({{ flag?(:dory2_gdp_tile) }} ? "#define DORY2_GDP_TILE 1\n" : "") +
     "#define DORY2_UP_Q4_ROWS {{ flag?(:dory2_q4_up4) ? 4 : 2 }}\n" +
     "#define DORY2_GDP_Q4_ROWS {{ flag?(:dory2_q4_gdp4) ? 4 : 2 }}\n" +
     {{ read_file("#{__DIR__}/../src/ml/metal/kernels/shared/gemm_q4k.metal") }} + "\n" +
@@ -592,7 +601,9 @@ require "spec"
           enc.set_value(3072_u32, 3)
           enc.set_value(12288_u32, 4)
           enc.set_value(1_u32, 5)
-          enc.dispatch_threadgroups({1, 12288 // (2 * {{ flag?(:dory2_q4_up4) ? 4 : 2 }}), 1}, {64, 1, 1})
+          enc.dispatch_threadgroups({1, 12288 // (QUP_SIMDS * QUP_ROWS), 1}, {32 * QUP_SIMDS, 1, 1})
+          enc.dory2_spec_groups.should eq({1, 12288 // (QUP_SIMDS * QUP_ROWS), 1})
+          enc.dory2_spec_threads.should eq({32 * QUP_SIMDS, 1, 1})
           qpair_project(enc, ordinary, up_weights, input.storage, reference.storage, 12288)
         ensure
           enc.end_encoding
@@ -619,7 +630,9 @@ require "spec"
             matrices.each_with_index { |matrix, i| matrix.bind(enc, i) }
             input.storage.bind(enc, 6)
             outs.each_with_index { |output, i| output.storage.bind(enc, 7 + i, ML::Metal::BufferAccess::Write) }
-            enc.dispatch_threadgroups({n, 14720 // (2 * {{ flag?(:dory2_q4_gdp4) ? 4 : 2 }}), 1}, {64, 1, 1})
+            enc.dispatch_threadgroups({n, 14720 // (QGDP_SIMDS * QGDP_ROWS), 1}, {32 * QGDP_SIMDS, 1, 1})
+            enc.dory2_spec_groups.should eq({n, 14720 // (QGDP_SIMDS * QGDP_ROWS), 1})
+            enc.dory2_spec_threads.should eq({32 * QGDP_SIMDS, 1, 1})
             n.times do |token|
               sizes.each_with_index do |rows, i|
                 output = refs[i < 3 ? 0 : i - 2][token].slice(offsets[i], rows)
@@ -1132,6 +1145,7 @@ require "spec"
               size = 2 * QPREFIX + n * 12288
               2.times { buffers << ML::MetalBuffer.from_array(Array(Float32).new(size, QGUARD)) }
               actual, expected = {1, 2}.map { |i| qrows(buffers[i], n, 12288, 12288) }
+              buffers << ML::MetalBuffer.from_array(Array(Float32).new(size, QGUARD)) if n == 1
               scratch = qtile_scratch(buffers, 3072, n == 1088 ? 12224 : 12288) if n >= 960
               cmd = ML::Metal::CommandBuffer.new
               enc = ML::Metal::ComputeEncoder.new(cmd)
@@ -1141,11 +1155,18 @@ require "spec"
                 packed.ffn_up(name, input, actual)
                 if n == 1
                   packed.encoder.dory2_spec_pipeline_name.should eq("dory2_mv_q4_k_relu2")
-                  packed.encoder.dory2_spec_groups.should eq({1, {{ flag?(:dory2_q4_up4) ? 1536 : 3072 }}, 1})
+                  packed.encoder.dory2_spec_groups.should eq({1, 12288 // (QUP_SIMDS * QUP_ROWS), 1})
+                  packed.encoder.dory2_spec_threads.should eq({32 * QUP_SIMDS, 1, 1})
                 end
                 qcheck_tile(packed, n, "dory2_q4_k_mm_64x128_relu2_tiled")
                 if n == 1
                   ML::Dory2::Metal::Ops.new(enc, weights, strict_prefill: true).project(name, input, expected)
+                  fallback = qrows(buffers[3], n, 12288, 12288)
+                  op.project(name, input, fallback)
+                  op.encoder.dory2_spec_pipeline_name.should eq("dory2_mv_q4_k_decode")
+                  op.encoder.dory2_spec_groups.should eq({1, 12288 // 4, 1})
+                  op.encoder.dory2_spec_threads.should eq({64, 1, 1})
+                  op.map("dory2_relu2", fallback)
                 elsif n == 64 || n == 131
                   # Check direct loads and the staged tail against single-fragment tiles.
                   qnarrow(op, name, input, expected)
@@ -1159,6 +1180,11 @@ require "spec"
               cmd.commit_and_wait
               qcheck_workspace(scratch, n.in?(1024, 1152, 1216)) if scratch
               reference = buffers[2].read(size)
+              if n == 1
+                buffers[3].read(size).each_with_index do |value, i|
+                  raise "FFN non-ReLU fallback mismatch at #{i}" unless value.unsafe_as(UInt32) == reference[i].unsafe_as(UInt32)
+                end
+              end
               positive = zero = false
               buffers[1].read(size).each_with_index do |value, i|
                 if i < QPREFIX || i >= size - QPREFIX
@@ -1595,14 +1621,15 @@ require "spec"
                           pipeline += "_plane" if index == 0
                         {% end %}
                         op.encoder.dory2_spec_pipeline_name.should eq(pipeline)
-                        # The Q6_K V prefix always owns 1,536 two-SIMD tiles.
-                        {% if flag?(:dory2_q4_gdp4) %}
-                          tiles = index == 0 ? 2224 : 1840
-                        {% else %}
-                          tiles = index == 0 ? 2912 : 3680
-                        {% end %}
-                        groups = {{ flag?(:dory2_gdp_quad) ? 2 : 1 }}
-                        op.encoder.dory2_spec_groups.should eq({n, tiles // groups, 1})
+                        # Q6_K V has three rows per SIMD. All other matrices
+                        # use the configured Q4_K rows per SIMD.
+                        simd_tiles = if index == 0
+                                       9216 // 3 + (1536 + 512 + 3072 + 96 + 288) // QGDP_ROWS
+                                     else
+                                       14720 // QGDP_ROWS
+                                     end
+                        op.encoder.dory2_spec_groups.should eq({n, simd_tiles // QGDP_SIMDS, 1})
+                        op.encoder.dory2_spec_threads.should eq({32 * QGDP_SIMDS, 1, 1})
                       end
                       qcheck_tile(op, n, "dory2_gdp_#{dtype}_mm_64x128_tiled")
                     elsif n == 64 || n == 128 || n == panel_probe

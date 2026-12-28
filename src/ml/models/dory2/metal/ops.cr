@@ -34,13 +34,16 @@ module ML::Dory2::Metal
 
   # All dispatches are serial within the caller's command buffer.
   struct Ops
-    GDP_DECODE_THREADS = {{ flag?(:dory2_gdp_quad) ? 128 : 64 }}
+    UP_DECODE_THREADS  = {{ flag?(:dory2_solo_up) ? 32 : 64 }}
+    GDP_DECODE_THREADS = {{ flag?(:dory2_gdp_quad) ? 128 : (flag?(:dory2_solo_gdp) ? 32 : 64) }}
     private ROWS_PREFIX        = "#define DORY2_UP_Q4_ROWS #{DecodeUnpack::UP_ROWS}\n#define DORY2_GDP_Q4_ROWS #{DecodeUnpack::GDP_ROWS}\n"
-    private GDP_PREFIX         = GDP_DECODE_THREADS == 128 ? "#define DORY2_GDP_QUAD 1\n" : ""
-    private GDP_VECX_PREFIX    = DecodeUnpack::GDP_VECX ? "#define DORY2_GDP_VECX 1\n" : ""
-    private GDP_TILE_PREFIX    = DecodeUnpack::GDP_TILE ? "#define DORY2_GDP_TILE 1\n" : ""
-    private Q4_PREFIX          = DecodeUnpack::Q4 ? "#define DORY2_FAST_Q4 1\n" : ""
-    private Q6_PREFIX          = DecodeUnpack::Q6 ? "#define DORY2_FAST_Q6 1\n" : ""
+    private GDP_PREFIX         = (GDP_DECODE_THREADS == 128 ? "#define DORY2_GDP_QUAD 1\n" : "") +
+                                 (DecodeUnpack::SOLO_UP ? "#define DORY2_SOLO_UP 1\n" : "") +
+                                 (DecodeUnpack::SOLO_GDP ? "#define DORY2_SOLO_GDP 1\n" : "")
+    private GDP_VECX_PREFIX = DecodeUnpack::GDP_VECX ? "#define DORY2_GDP_VECX 1\n" : ""
+    private GDP_TILE_PREFIX = DecodeUnpack::GDP_TILE ? "#define DORY2_GDP_TILE 1\n" : ""
+    private Q4_PREFIX       = DecodeUnpack::Q4 ? "#define DORY2_FAST_Q4 1\n" : ""
+    private Q6_PREFIX       = DecodeUnpack::Q6 ? "#define DORY2_FAST_Q6 1\n" : ""
 
     private SOURCE       = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/decoder.metal") }} + "\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_gqa.metal") }}
     private BF16         = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/projection.metal") }}
@@ -478,11 +481,14 @@ module ML::Dory2::Metal
           # ceiling. Dispatch exactly the physical rows, all full groups.
           # This also supports disjoint columns of GDP and attention scratch.
           q4 = tensor.type.q4_k?
+          solo_up = DecodeUnpack::SOLO_UP && q4 && relu2 && count == 1 &&
+                    width == 3072 && rows == 12288 && stride == 12288
           if q4 && !@strict_prefill
             {% if flag?(:dory2_wave_up) %}
               weight = @weights.ffn_up_decode_weight(name) if relu2 && count == 1 && width == 3072 && stride == 12288
             {% end %}
-            set_simd_pipeline(relu2 ? "dory2_mv_q4_k_relu2" : "dory2_mv_q4_k_decode", GDP_MV, 64)
+            set_simd_pipeline(relu2 ? "dory2_mv_q4_k_relu2" : "dory2_mv_q4_k_decode",
+              GDP_MV, solo_up ? UP_DECODE_THREADS : 64)
           elsif q4
             set_simd_pipeline("simd_mv_q4k_f32", Q4_MV, 64)
           elsif !@strict_prefill && count == 1 && width == 12288 && rows == 3072 &&
@@ -503,7 +509,9 @@ module ML::Dory2::Metal
           if q4 && !@strict_prefill
             # Only the fixed single-token FFN up path consumes this tile.
             per_simd = relu2 && count == 1 ? DecodeUnpack::UP_ROWS : 2
-            @encoder.dispatch_threadgroups({count, rows // (2 * per_simd), 1}, {64, 1, 1})
+            threads = solo_up ? UP_DECODE_THREADS : 64
+            groups = rows // (per_simd * (threads // 32))
+            @encoder.dispatch_threadgroups({count, groups, 1}, {threads, 1, 1})
           else
             @encoder.dispatch_threadgroups({rows // (q4 ? 4 : 2), count, 1}, {64, 1, 1})
           end
@@ -533,8 +541,8 @@ module ML::Dory2::Metal
       end
     end
 
-    # Only V can be promoted to Q6_K. Each pair of SIMD groups owns six
-    # Q6_K rows or four Q4_K rows, independent of the threadgroup size.
+    # Only V can be promoted to Q6_K. Each logical pair of SIMD groups owns
+    # six Q6_K rows or four Q4_K rows at the default row count.
     def gdp_projections(prefix : String, input : Rows, mixed : Rows, z : Rows, alpha : Rows, beta : Rows) : Nil
       quant = @weights.inspector.quantized?
       # A verifier can finish the last single-token draft prefix on the
@@ -608,10 +616,11 @@ module ML::Dory2::Metal
         matrix.storage.bind(@encoder, 7 + i, ML::Metal::BufferAccess::Write)
       end
       if n == 1 || small_decode
-        # Two SIMD groups per tile. Only V can have a six-row Q6_K tile.
+        # Count logical two-SIMD tiles before converting to threadgroups.
+        # Only V can have a six-row Q6_K tile.
         q4_tile = 2 * DecodeUnpack::GDP_ROWS
         pairs = (v_q6 ? 9216 // 6 : 9216 // q4_tile) + (1536 + 512 + 3072 + 96 + 288) // q4_tile
-        groups = pairs // (GDP_DECODE_THREADS // 64)
+        groups = pairs * 64 // GDP_DECODE_THREADS
         @encoder.dispatch_threadgroups({n, groups, 1}, {GDP_DECODE_THREADS, 1, 1})
       else
         @encoder.set_value(n.to_u32, 11)

@@ -8,6 +8,9 @@
 #if defined(DORY2_WAVE_GDP) && defined(DORY2_GDP_COMPACT)
 #error "Dory2 GDP wave and compact Q4 layouts are mutually exclusive"
 #endif
+#if defined(DORY2_SOLO_GDP) && defined(DORY2_GDP_QUAD)
+#error "Dory2 solo GDP and quad GDP dispatches are mutually exclusive"
+#endif
 
 #if defined(DORY2_PAIR_UP) || defined(DORY2_PAIR_GDP)
 // Load both native rows before consuming the input or starting either dot.
@@ -208,6 +211,13 @@ kernel void dory2_mv_q4_k_decode_impl(
     ushort sgitg [[simdgroup_index_in_threadgroup]])
 {
     if (batch == 1u && in_dim == 3072u && (!Relu2 || out_dim == 12288u)) {
+#ifdef DORY2_SOLO_UP
+        if (Relu2) {
+            // Recover the original two-SIMD tile and its SIMD index.
+            sgitg = ushort(tgpig.y & 1u);
+            tgpig.y = tgpig.y >> 1u;
+        }
+#endif
         dory2_q4_fixed<Relu2, 3072u, false, Relu2 ? DORY2_UP_Q4_ROWS : 2>(
             w_raw, x, output, tgpig.y, tiisg, sgitg);
         return;
@@ -398,7 +408,12 @@ kernel void dory2_gdp_decode(
     uint3 group [[threadgroup_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]], ushort simd [[simdgroup_index_in_threadgroup]]) {
     const uint token = group.x;
-#ifdef DORY2_GDP_QUAD
+#ifdef DORY2_SOLO_GDP
+    // Restore the original logical tile before transposing or selecting a
+    // projection. Each threadgroup executes one of its two SIMD groups.
+    simd = ushort(group.y & 1u);
+    group.y = group.y >> 1u;
+#elif defined(DORY2_GDP_QUAD)
     // Recover the original two-SIMD tile before choosing the matrix.
     // All six projections contain an even number of tiles in both formats.
     group.y = group.y * 2u + (uint(simd) >> 1u);
@@ -417,7 +432,7 @@ kernel void dory2_gdp_decode(
 #endif
     input += token * 3072u;
     mixed += token * 11264u;
-    // Two SIMD groups each compute three V rows from the same input.
+    // Each logical SIMD pair computes six V rows from the same input.
     constexpr uint v_groups = VQ6 ? 9216u / 6u : 0u;
     if (group.y < v_groups) {
         dory2_v_q6_packed<Q6Slim, Q6Plane>(wv, input, mixed, group.y, lane, simd);
