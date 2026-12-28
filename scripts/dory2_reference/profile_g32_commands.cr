@@ -1,16 +1,18 @@
 # Standalone two-pass decode profiler. Keep the production queue and waits.
 # "plain" is the same Stripe session with timeline collection disabled.
 require "./g32_trial"
+require "./gdp_v_trial"
 require "./g32_command_report"
 
 private alias Timing = Dory2Reference::G32::CommandReport
 private alias DoryMetal = ML::Dory2::Metal
 
-abort "Usage: profile_g32_commands TRIAL_DIR PROMPT.ids STEPS REPS REST_MS MODES forward|reverse" unless ARGV.size == 7
+abort "Usage: profile_g32_commands TRIAL_DIR PROMPT.ids STEPS REPS REST_MS MODES forward|reverse [GDP_V_DIR]" unless ARGV.size.in?(7..8)
 dir, path, step_arg, rep_arg, rest_arg, arms, order = ARGV
 steps, reps, rest = step_arg.to_i, rep_arg.to_i, rest_arg.to_i
 prompt = File.read(path).strip.split(/[\s,]+/).map(&.to_i)
 modes = arms.split(',')
+abort "GDP V requires an isolated six session" if ARGV[7]? && modes != ["six"]
 abort "Invalid modes or order" unless modes.uniq == modes && modes.all?(&.in?("stripe", "six", "transition", "palette", "dense", "mantissa", "base", "plain")) &&
                                       order.in?("forward", "reverse")
 abort "Invalid decode inputs" unless steps.in?(1..511) && reps > 0 && rest >= 0 &&
@@ -24,6 +26,7 @@ begin
     owner = DoryMetal::Weights.new(ENV["DORY2_Q4_GGUF"])
     owners[mode] = owner
     owner.install_trial(dir, mode) unless mode == "base"
+    owner.install_gdp_v_trial(ARGV[7]) if ARGV[7]?
     sessions[mode] = DoryMetal::QueuedSession.new(owner, 2, 512)
   end
   references = {} of String => Tuple(Array(Int32), Bytes)

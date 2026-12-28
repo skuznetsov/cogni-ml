@@ -1,12 +1,14 @@
 # Opt-in, two-pass queued inference on packed G32 weights. No drafting.
 require "./g32_trial"
+require "./gdp_v_trial"
 require "../../src/ml/models/dory2/tokenizer"
 
 private alias G32Metal = ML::Dory2::Metal
 
-abort "Usage: g32_generate TRIAL_DIR MODE PROMPT.ids LIMIT" unless ARGV.size == 4
+abort "Usage: g32_generate TRIAL_DIR MODE PROMPT.ids LIMIT [GDP_V_DIR]" unless ARGV.size.in?(4..5)
 dir, mode, path = ARGV
 limit = ARGV[3].to_i
+abort "GDP V requires six" if ARGV[4]? && mode != "six"
 unless mode == "base" || Dory2Reference::G32::TRIAL_MODES.includes?(mode)
   abort "Expected base or one of #{Dory2Reference::G32::TRIAL_MODES.join(", ")}"
 end
@@ -19,6 +21,7 @@ begin
   weights = G32Metal::Weights.new(ENV["DORY2_Q4_GGUF"])
   begin
     weights.install_trial(dir, mode) unless mode == "base"
+    weights.install_gdp_v_trial(ARGV[4]) if ARGV[4]?
     session = G32Metal::QueuedSession.new(weights, 2, 512)
     begin
       first = session.append(prompt)

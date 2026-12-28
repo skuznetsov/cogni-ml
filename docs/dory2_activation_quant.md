@@ -5079,6 +5079,237 @@ Omit the slim flags to restore the original bindings. Rerun both
 the numerical comparisons and the isolated series after changes to
 the model, selection, kernel, compiler, driver or device.
 
+## Activation-aware Q4_K for GDP V on M2 Max
+
+The opt-in experiment keeps Six 8 and changes selected Q6_K V
+projections. It uses the existing grouped Q4_K Metal kernels for prefill
+and both decode passes. No correction buffer, extra projection, or
+drafting runs at inference time. The original GGUF stays mapped.
+Each replacement allocates another 15,925,248 bytes in the research
+loader and reduces the bound weight extent by 7,299,072 bytes per
+logical visit. These counts describe bindings, not measured DRAM reads.
+
+### Fitting and local checks
+
+Start with ordinary Q4_K from the original BF16 tensor. The offline
+fitter changes only the 4-bit codes. It preserves both half values
+and all packed scale and minimum descriptors in each 144-byte block.
+For activation rows X, teacher weights W, decoded candidate Q, and a
+chosen anchor A, the objective is
+
+```text
+||X (W - Q)^T||_F^2 + ridge * sum_ij ||X[:,j]||_2^2 (Q[i,j] - A[i,j])^2
+```
+
+At each coordinate the fitter tests adjacent representable codes.
+A move must reduce both the raw calibration error and the regularized
+objective. Within a 32-weight group it updates gradients with the
+full 32 by 32 Gram block. After each group it updates the projection
+residual for the entire row. This retains correlations across groups
+without storing a full Hessian.
+
+The BF16 Metal session captured the last 48 normalized GDP inputs per
+prompt after evaluating the prefix. Eight prompts supplied the fit,
+with 384 rows for each single-visit matrix and 768 for each repeated
+one. The same physical tensor serves both visits. Six other prompts
+checked relative L2 error on BF16 inputs, separately for each of 17
+logical visits. The table averages those prompt and visit errors equally.
+Four of the six also served for full-graph policy selection.
+
+| GDP V weights | Calibration | Six other prompts | Better than plain Q4_K out of 102 |
+| --- | ---: | ---: | ---: |
+| Original Q6_K | 0.013607 | 0.013686 | 102 |
+| Ordinary Q4_K | 0.053981 | 0.054322 | — |
+| Q4_K anchor, ridge 0.02, two sweeps | 0.013944 | 0.064452 | 7 |
+| Q4_K anchor, ridge 4, one sweep | 0.033911 | 0.047495 | 98 |
+| BF16 anchor, ridge 12, one sweep | 0.030371 | 0.045112 | 102 |
+
+The weak penalty overfit the calibration rows. The last policy reduced
+the error on the six other prompts by 16.96% relative to ordinary Q4_K.
+It still had 3.30 times the local error of the original Q6_K.
+Repeating this fit reproduced all 13 ordinary and 13 compensated
+payloads, both manifests and every per-prompt score byte for byte.
+
+### Selecting the matrices
+
+On four prompts and 256 BF16 teacher positions, lower KL was the
+selection criterion. All replacement policies below used Six 8.
+The early set advanced to the held-out comparison before evaluating
+any candidate on that set.
+
+| Policy | Physical IDs | Visits | BF16 top-1 | Mean KL |
+| --- | --- | ---: | ---: | ---: |
+| Native Q4_K_M | — | 0 | 232 | 0.038020194 |
+| Six 8, unchanged V | — | 0 | 228 | 0.036422436 |
+| Ordinary Q4_K, early | 0, 2, 4, 9 | 4 | 230 | 0.036769991 |
+| BF16 anchor, early | 0, 2, 4, 9 | 4 | 230 | 0.036219603 |
+| BF16 anchor, repeated | 14, 25, 30, 35 | 8 | 229 | 0.038100357 |
+| BF16 anchor, late | 41, 44, 46, 48, 50 | 5 | 225 | 0.037185090 |
+| BF16 anchor, single visits | Early and late | 9 | 228 | 0.036988555 |
+| BF16 anchor, all | All three sets | 17 | 228 | 0.038570332 |
+
+The compensated early set beat both ordinary Q4_K and unchanged Six 8
+on screening KL. Replacing all 13 reduced bound bytes by 124,084,224
+per step but raised KL by 1.45% relative to native Q4_K_M. This case
+advanced as a speed diagnostic only.
+
+### Teacher agreement on 36 prompts
+
+These prompts were separate from the calibration and selection sets.
+Twenty-eight were used in prior Dory experiments. Eight more were
+frozen before testing the candidates. At each of up to 64 positions
+per prompt, each policy received the same BF16 continuation. Top-1
+counts matches to the BF16 greedy token. KL is the mean forward KL
+from BF16 over all scored positions, weighted by position count.
+
+| Policy | Prior 28, top-1 / 1765 | KL | New 8, top-1 / 486 | KL | Total top-1 / 2251 | KL |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Native Q4_K_M | 1618 | 0.036711088 | 451 | 0.031126978 | 2069 | 0.035505456 |
+| Six 8, unchanged V | 1620 | 0.035872847 | 454 | 0.031221149 | 2074 | 0.034868527 |
+| Ordinary Q4_K, early | 1624 | 0.036102895 | 455 | 0.030569572 | 2079 | 0.034908228 |
+| Compensated, early | 1621 | 0.036221737 | 455 | 0.030781530 | 2076 | 0.035047174 |
+| Compensated, all (exploratory) | 1622 | 0.037665791 | 456 | 0.032216516 | 2078 | 0.036489271 |
+
+Relative to Q4_K_M the compensated policy retained seven more IDs
+and lowered KL by 1.29%. It lowered KL on 19 of 36 prompts. Dropping
+one prompt at a time preserved both aggregate gains, with 4 to 8
+additional IDs and 0.53% to 2.01% lower KL. On the eight new prompts
+alone, removing the station prompt reversed the KL advantage. These
+are agreement measures on a fixed sample, not general accuracy claims.
+
+Unchanged Six 8 retained two fewer IDs but had 0.51% lower KL than
+the compensated policy. The latter only improved KL on 11 of 36
+prompts versus Six 8.
+
+The direct control matters most. At identical size and selection,
+compensation lowered local relative L2 by 14.65% on the 24 early
+prompt and visit pairs, from 0.042932 to 0.036645. Yet its KL on the
+full model rose by 0.40% and it lost three matches versus ordinary
+Q4_K. Dropping one prompt at a time still left KL higher and top-1
+lower. The local fit and four-prompt screen both failed to predict
+that result. Keep the fitter opt-in. A subsequent calibration objective
+should be tested against the output of the GDP block and final logits
+on a new sample before adopting it.
+
+The exploratory 13-matrix check followed the timing result. Its
+nine extra matches versus Q4_K_M came with 2.77% higher KL overall
+and 3.50% higher KL on the eight new prompts. It failed the joint
+quality criterion of higher top-1 retention and lower KL.
+
+### Isolated generation
+
+All timing runs used the same release binary with the first-pass
+sparse Q6_K path and one overlay policy per process. The two-pass
+greedy queue generated the first code token during prefill and then
+timed 160 decode steps without drafting. Each process had an untimed
+warmup, three measured runs and at least 8.2 s between them. Launch
+and every measured run required three fresh GPU readings at or
+below 10% utilization. Require at least 70% telemetry coverage,
+70% GPU busy time and 1370 MHz active frequency before rounding.
+Rank by the fastest eligible wall time, including queue gaps.
+
+| Six 8 V policy | GDP input bytes/step | Eligible | Best t/s | Active MHz | GPU ms/step |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Unchanged | 988,913,664 | 1/9 | 84.017 | 1395.92 | 11.7468 |
+| Ordinary Q4_K, early | 959,717,376 | 6/9 | 84.634 | 1391.25 | 11.7002 |
+| Compensated, early | 959,717,376 | 4/9 | 83.937 | 1378.89 | 11.7971 |
+| Compensated, all | 864,829,440 | 4/9 | 87.286 | 1398.00 | 11.2789 |
+
+GPU time is the union of command intervals for the best wall run.
+An earlier fitted series had co-delivered frequency samples during
+its third run. The entire series was discarded and repeated. An
+initial control from a different build is also excluded. Because
+only one control run qualified and clocks differed, small differences
+between the early policies and the control are inconclusive. Both
+early variants use the same kernels and binding sizes. The fastest
+diagnostic saved 124,084,224 bound bytes per step and reached a
+second series best of 87.269 t/s at 1395.14 MHz. No variant reached
+90 t/s.
+
+The two early policies produced the same 161 code IDs as unchanged
+Six 8. Their story continuations differed at token seven. Replacing
+all 13 changed the code continuation at token 48, so the diagnostic
+also changes the workload. The generation CLI reproduced the fitted
+code IDs. A separate replay of the compensated early set matched all
+42,205,184 FP32 logits on the two trajectories bit for bit.
+
+The CPU checks passed 74 Crystal examples and nine Python tests.
+Independent decoding with GGML matched the fitted payloads across
+368,050,176 weights, with 10,289,152 codes changed from ordinary
+Q4_K and every header preserved. The Metal test compared 1,677,312
+outputs bit for bit across grouped and standalone projections.
+
+### Reproduction and rollback
+
+Use the Six 8 selection, model variables and bridge flags from
+[Repeating the command trace](#repeating-the-command-trace).
+Set `GGML` to the compatible local libggml-base library. The library
+is used for offline encoding only. Set `P` to the prompt directory,
+`OUT` to a new working directory, and `SIX8_DIR` to the Six 8 trial.
+The following commands use zsh or bash on Apple Silicon. A prompt
+must contain at least 50 tokens for this capture. The Python tools
+use NumPy. Use a compatible GGML build that exports the reference
+Q4_K row quantizer.
+
+```sh
+set -e
+s=scripts/dory2_reference
+mkdir "$OUT"
+clang++ -std=c++17 -O3 -DACCELERATE_NEW_LAPACK "$s/gdp_v_fit.cpp" \
+  -framework Accelerate -o "$OUT/fit"
+for tool in gdp_v_matrices gdp_v_inputs compare_gdp_v g32_generate profile_g32_commands
+do
+  scripts/run_safe.sh "$(command -v crystal)" 300 8800 build --release \
+    -Ddory2_first_sparse6 "$s/$tool.cr" --link-flags "$LINK" -o "$OUT/$tool"
+done
+train=(train{1,2,3,4,5,6,7,8}.ids)
+eval_ids=({select1,select2,audit1,audit2,test1,test2}.ids)
+scripts/run_safe.sh "$OUT/gdp_v_matrices" 300 8800 \
+  "$DORY2_GGUF" "$DORY2_Q4_GGUF" "$OUT/matrices"
+scripts/run_safe.sh "$OUT/gdp_v_inputs" 1200 15500 \
+  "$DORY2_GGUF" "$DORY2_Q4_GGUF" "$OUT/inputs" 48 \
+  "$P/"train{1,2,3,4,5,6,7,8}.ids "$P/"{select1,select2,audit1,audit2,test1,test2}.ids
+scripts/run_safe.sh "$(command -v python3)" 1200 9000 -B "$s/gdp_v_pack.py" fit \
+  --fitter "$OUT/fit" --library "$GGML" --inputs "$OUT/inputs" \
+  --matrices "$OUT/matrices" --output "$OUT/v" --anchor bf16 --ridge 12 --passes 1 \
+  --train "${train[@]}" --evaluate "${eval_ids[@]}"
+for policy in plain fit
+do
+  python3 -B "$s/gdp_v_pack.py" subset "$OUT/v/$policy" "$OUT/$policy-early" 0 2 4 9
+done
+scripts/run_safe.sh "$OUT/compare_gdp_v" 600 17100 \
+  "$OUT/plain-early" "$OUT/fit-early" 64 "$SIX8_DIR" "$P/"{select1,select2,audit1,audit2}.ids
+scripts/run_safe.sh "$OUT/g32_generate" 300 16384 \
+  "$SIX8_DIR" six "$P/newcode.ids" 161 "$OUT/fit-early"
+```
+
+Run the CPU tests and the optional Metal check with the fitted directory.
+The latter checks the uploaded bytes, untouched bindings, and grouped
+versus standalone V for one decode row and 13 prefill rows on all 13
+matrices. Run each GPU command separately on an idle device.
+
+```sh
+python3 -B -m unittest discover -s "$s" -p 'gdp_v_*_test.py'
+scripts/run_safe.sh "$(command -v crystal)" 240 8200 spec \
+  "$s/gdp_v_trial_spec.cr" --link-flags "$LINK"
+DORY2_GPU_TESTS=1 DORY2_GDP_V_DIR="$OUT/v/fit" \
+  scripts/run_safe.sh "$(command -v crystal)" 300 16384 spec \
+  -Ddory2_first_sparse6 "$s/gdp_v_trial_metal_spec.cr" --link-flags "$LINK"
+scripts/run_safe.sh "$OUT/profile_g32_commands" 590 16384 \
+  "$SIX8_DIR" "$P/newcode.ids" 160 3 8200 six forward "$OUT/fit-early"
+```
+
+Run the comparison with the 36 separate prompt files to measure
+teacher agreement. The joint comparison holds the teacher logits
+for each supplied prompt in memory. Small batches use less memory.
+The last command alone produces an unranked trace. Collect synchronized
+GPU telemetry and apply the clock and utilization filters before ranking.
+Omit the final overlay directory in the generator or profiler to restore
+unchanged Six 8. The loader rejects compact Q4_K GDP builds. Refit and
+repeat the comparisons after changing the model, calibration corpus,
+selection, loader or kernels. Repeat timing after a device, compiler or
+driver change.
+
 ## Checks
 
 ```sh
