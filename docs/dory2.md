@@ -1572,9 +1572,10 @@ retrieved `175` from the middle of an 824-token prompt over four commands.
 These short answers and numeric probes cannot certify overall model quality.
 
 Use the same oracle binary and trace directories as in the replay instructions.
+For older binaries, see the [persistent workspace instructions](dory2_reference.md#persistent-workspace).
 
 ```sh
-REF=/private/tmp/dory2-astra/build/bin/dory2-reference
+REF=/opt/mldata_ssd/cogni-ml/dory2-astra/build/bin/dory2-reference
 scripts/run_safe.sh build/dory2_verify 240 16384 --prefixes "$DORY2_GGUF" \
   "$OUT"/{l1,l2,l3,l4,english-serial,russian-serial,code-serial,unicode-serial,multi-serial}
 scripts/dory2_reference/check_chats.sh "$DORY2_GGUF" "$REF"
@@ -5863,7 +5864,7 @@ sessions. Negative probes rejected a diagnostic graph, truncated logits and
 a NaN. A changed stop ID failed the free-running comparison.
 
 ```sh
-REF=/private/tmp/dory2-astra/build/bin/dory2-reference
+REF=/opt/mldata_ssd/cogni-ml/dory2-astra/build/bin/dory2-reference
 scripts/dory2_reference/check_chats.sh "$DORY2_GGUF" "$REF"
 scripts/run_safe.sh build/dory2_verify 200 16384 "$DORY2_GGUF" \
   "$OUT"/{english,russian,code,unicode,multi}-serial

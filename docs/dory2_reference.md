@@ -4,18 +4,50 @@ The reference executable uses the NVIDIA-linked llama.cpp fork at
 `c7a2009584dce855eb7dece379010e89f1ceb521`. It is an offline validation and
 benchmark tool. The native inference path does not link to it.
 
+## Persistent workspace
+
+Keep the reference checkout, builds, experiment inputs and logs on the mounted
+SSD at `/opt/mldata_ssd/cogni-ml/dory2-astra`. The model files and reference
+traces have a separate directory under `/opt/mldata_ssd/models/dory2`.
+Use a filesystem that supports Unix symlinks and executable permissions.
+
+Older benchmark scripts, checksum lists and the original reference binary's
+library search path still use `/private/tmp/dory2-astra`. If the temporary
+link disappears after a reboot, mount the SSD and run this once before using
+those artifacts. It leaves any occupied path untouched.
+
+```sh
+python3 - <<'PYTHON'
+from pathlib import Path
+root = Path("/opt/mldata_ssd/cogni-ml/dory2-astra")
+link = Path("/private/tmp/dory2-astra")
+if not (root / "build/bin/dory2-reference").is_file() or not (root / "llama.cpp").is_dir():
+    raise SystemExit("Mount the SSD and check the Dory reference workspace")
+if link.is_symlink() or link.exists():
+    if not link.is_symlink() or link.resolve() != root.resolve():
+        raise SystemExit(f"Refusing to replace {link}")
+else:
+    link.symlink_to(root, target_is_directory=True)
+PYTHON
+```
+
 ## Build
 
-Use an external checkout and build directory. The instrumentation script checks
+For a fresh checkout, use the commands below. For a rebuild after moving a
+CMake tree, choose a new build directory because the old cache contains
+absolute paths. The instrumentation script checks
 the commit and refuses to overwrite unrecognized changes to the upstream file.
 It changes only `src/models/dory2.cpp` in that checkout. The default graph
 keeps the fused GDP operation. The extra labels do not change tensor values.
 
 ```sh
-git clone --no-checkout https://github.com/shan18/llama.cpp.git /private/tmp/dory2-astra/llama.cpp
-git -C /private/tmp/dory2-astra/llama.cpp checkout --detach c7a2009584dce855eb7dece379010e89f1ceb521
-scripts/dory2_reference/build.sh /private/tmp/dory2-astra/llama.cpp /private/tmp/dory2-astra/build
-file /private/tmp/dory2-astra/build/bin/dory2-reference
+WORK=/opt/mldata_ssd/cogni-ml/dory2-astra
+test -d /opt/mldata_ssd || exit 1
+mkdir -p "$WORK"
+git clone --no-checkout https://github.com/shan18/llama.cpp.git "$WORK/llama.cpp"
+git -C "$WORK/llama.cpp" checkout --detach c7a2009584dce855eb7dece379010e89f1ceb521
+scripts/dory2_reference/build.sh "$WORK/llama.cpp" "$WORK/build"
+file "$WORK/build/bin/dory2-reference"
 ```
 
 The build requires Apple Silicon, Xcode command-line tools, CMake and Python 3.
@@ -34,12 +66,13 @@ in Git.
 
 ```sh
 MODEL=/opt/mldata_ssd/models/dory2/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf
-REF=/private/tmp/dory2-astra/build/bin/dory2-reference
+WORK=/opt/mldata_ssd/cogni-ml/dory2-astra
+REF="$WORK/build/bin/dory2-reference"
 OUT=/opt/mldata_ssd/models/dory2/reference
 shasum -a 256 "$MODEL"
 RUN_SAFE_PASSTHROUGH_STDIO=1 scripts/run_safe.sh "$REF" 600 32768 \
   --model "$MODEL" --loops 2 --ids 1,42,123,456,789 --trace-dir "$OUT/l2-new" \
-  > /private/tmp/dory2-astra/trace-l2-new.log 2>&1
+  > "$WORK/trace-l2-new.log" 2>&1
 ```
 
 Run `--loops 1`, `3` and `4` in separate invocations to cover each
@@ -117,7 +150,7 @@ reference evidence.
 RUN_SAFE_PASSTHROUGH_STDIO=1 scripts/run_safe.sh "$REF" 600 32768 \
   --model "$MODEL" --loops 2 --ids 1,42,123,456,789 \
   --trace-dir "$OUT/l2-steps" --steps \
-  > /private/tmp/dory2-astra/trace-l2-steps.log 2>&1
+  > "$WORK/trace-l2-steps.log" 2>&1
 python3 scripts/dory2_reference/compare.py "$OUT/l2-new" "$OUT/l2-steps" \
   --tensor dory_gdp_state_out-0 --tensor dory_gdp_out-0 --tensor logits
 ```
@@ -160,7 +193,7 @@ Without this flag they keep the original non-flash reference.
 
 On Apple M2 Max, the arm64 build loaded the official BF16 GGUF with the
 SHA-256 above. The llama.cpp log reported MTL0 and 53/53 physical layers
-offloaded. Logs are in `/private/tmp/dory2-astra/trace-l{1,2,3,4}.log`.
+offloaded. Logs are in `/opt/mldata_ssd/cogni-ml/dory2-astra/trace-l{1,2,3,4}.log`.
 The traces at `/opt/mldata_ssd/models/dory2/reference/l{1,2,3,4}/`
 used IDs `1,42,123,456,789`, per-loop FP16 KV, context 4096 and
 non-flash attention. Those original traces predate the raw residual-input
@@ -172,7 +205,7 @@ The `l2-steps` trace includes the raw first GDP residual input and all 15
 substep outputs and states. The final state, projected output, layer-0
 residual, final norm and all logits matched the fused L2 trace with maximum
 absolute error and relative L2 both zero. The log is
-`/private/tmp/dory2-astra/trace-l2-steps.log`. This establishes equality for
+`/opt/mldata_ssd/cogni-ml/dory2-astra/trace-l2-steps.log`. This establishes equality for
 these inputs and this build, including the diagnostic graph. It does not
 establish equality for other token sequences or hardware.
 
