@@ -112,7 +112,10 @@ describe "G32 Six slim packing" do
     transition = Dory2Reference::G32::Sources::TRANSITION
     transition.should contain("#define DORY2_G32_TRANSITION 1")
     transition.should contain("#define DORY2_G32_STRIPE 1")
-    if SIX_SLIM_ENABLED
+    if {{ flag?(:dory2_six_fold) }}
+      source.should contain("#define DORY2_G32_SIX_FOLD 1")
+      source.should contain("#define DORY2_G32_TRANSITION 1")
+    elsif SIX_SLIM_ENABLED
       source.should contain("#define DORY2_G32_STREAM 1")
       source.should_not contain("#define DORY2_G32_STRIPE 1")
       source.should_not contain("#define DORY2_G32_WIDE 1")

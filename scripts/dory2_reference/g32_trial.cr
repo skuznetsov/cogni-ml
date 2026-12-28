@@ -21,9 +21,11 @@ module Dory2Reference::G32
   COMPACT_BYTES    = 12288 * Compact::ROW_BYTES
   SIX_SLIM_BYTES   = COMPACT_BYTES
   SIX_SLIM_ENABLED = {{ flag?(:dory2_six_slim) }}
+  SIX_FOLD_ENABLED = {{ flag?(:dory2_six_fold) }}
   DIRECT_BYTES     = 12288 * Direct::ROW_BYTES
   STRIPE_BYTES     = 12288 * Stripe::ROW_BYTES
   TRANSITION_BYTES = 12288 * Transition::ROW_BYTES
+  SIX_BYTES        = SIX_FOLD_ENABLED ? TRANSITION_BYTES : (SIX_SLIM_ENABLED ? SIX_SLIM_BYTES : STRIPE_BYTES)
   PALETTE_BYTES    = Palette::TABLE_BYTES + 12288 * Palette::ROW_BYTES
   PRIME_BYTES      = 12288 * Prime::STORAGE_PER_ROW
   TRIAL_MODES      = %w(linear mixed split compact five table u16 paired wide direct stream shift mantissa dense routes fold prime stripe six transition palette linear_all mixed_all split_all compact_all five_all table_all u16_all paired_all wide_all direct_all stream_all shift_all mantissa_all dense_all routes_all fold_all prime_all stripe_all six_all transition_all palette_all)
@@ -165,6 +167,7 @@ module ML::Dory2::Metal
       prime = mode.starts_with?("prime")
       six = mode.starts_with?("six")
       six_slim = six && Dory2Reference::G32::SIX_SLIM_ENABLED
+      six_fold = six && Dory2Reference::G32::SIX_FOLD_ENABLED
       transition = mode.starts_with?("transition")
       stripe = six || mode.starts_with?("stripe")
       palette = mode.starts_with?("palette")
@@ -238,8 +241,8 @@ module ML::Dory2::Metal
         if use && (split || compact || direct || dense || prime || stripe || transition || palette)
           # Repack only validated bytes. Reuse the input scratch for the next
           # matrix and keep just the repacked view in the Metal weight owner.
-          packed_size = if six_slim
-                          Dory2Reference::G32::SIX_SLIM_BYTES
+          packed_size = if six
+                          Dory2Reference::G32::SIX_BYTES
                         elsif palette
                           Dory2Reference::G32::PALETTE_BYTES
                         elsif transition
@@ -272,7 +275,7 @@ module ML::Dory2::Metal
               @windows << buffer
               Dory2Reference::G32::Stripe.pack!(payload, Bytes.new(buffer.contents.as(UInt8*), packed_size))
             end
-          elsif transition
+          elsif transition || six_fold
             Dory2Reference::G32::Transition.pack!(payload, packed)
           elsif stripe
             Dory2Reference::G32::Stripe.pack!(payload, packed)
@@ -399,14 +402,14 @@ module ML::Dory2::Metal
         raise "Invalid G32 FFN rows"
       end
       raise "G32 Prime layout mismatch" unless @weights.g32_prime? == (weight.size == Dory2Reference::G32::PRIME_BYTES)
-      raise "G32 Transition layout mismatch" unless @weights.g32_transition? == (weight.size == Dory2Reference::G32::TRANSITION_BYTES)
+      transition = @weights.g32_transition? || (@weights.g32_six? && Dory2Reference::G32::SIX_FOLD_ENABLED)
+      raise "G32 Transition layout mismatch" unless transition == (weight.size == Dory2Reference::G32::TRANSITION_BYTES)
       if @weights.g32_palette?
         raise "G32 Palette layout mismatch" unless weight.size.in?(Dory2Reference::G32::PALETTE_BYTES, Dory2Reference::G32::STRIPE_BYTES)
       else
         raise "Unexpected G32 Palette weights" if weight.size == Dory2Reference::G32::PALETTE_BYTES
         if @weights.g32_six?
-          six_bytes = Dory2Reference::G32::SIX_SLIM_ENABLED ? Dory2Reference::G32::SIX_SLIM_BYTES : Dory2Reference::G32::STRIPE_BYTES
-          raise "G32 Six layout mismatch" unless weight.size == six_bytes
+          raise "G32 Six layout mismatch" unless weight.size == Dory2Reference::G32::SIX_BYTES
         else
           raise "G32 Stripe layout mismatch" unless @weights.g32_stripe? == (weight.size == Dory2Reference::G32::STRIPE_BYTES)
         end
@@ -421,7 +424,11 @@ module ML::Dory2::Metal
         set_simd_pipeline("dory2_g32_palette_up", G32Sources::PALETTE, 64)
       when Dory2Reference::G32::TRANSITION_BYTES
         raise "Misaligned G32 transition input" unless input.storage.offset % 16 == 0
-        set_simd_pipeline("dory2_g32_transition_up", G32Sources::TRANSITION, 64)
+        if @weights.g32_six?
+          set_simd_pipeline("dory2_g32_six_up", G32Sources::SIX, 64)
+        else
+          set_simd_pipeline("dory2_g32_transition_up", G32Sources::TRANSITION, 64)
+        end
       when Dory2Reference::G32::STRIPE_BYTES
         raise "Misaligned G32 stripe input" unless input.storage.offset % 16 == 0
         if @weights.g32_six?

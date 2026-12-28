@@ -14,6 +14,8 @@ require "../../src/ml/metal/process_lease"
 {% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   private alias G32Sources = Dory2Reference::G32::Sources
   private SIX_SLIM_ENABLED = {{ flag?(:dory2_six_slim) }}
+  private SIX_FOLD_ENABLED = {{ flag?(:dory2_six_fold) }}
+  private SIX_ROW_BYTES = SIX_FOLD_ENABLED ? Dory2Reference::G32::Transition::ROW_BYTES : (SIX_SLIM_ENABLED ? Dory2Reference::G32::Compact::ROW_BYTES : Dory2Reference::G32::Stripe::ROW_BYTES)
   private G32_POSITIVE = StaticArray[
     0x3da18fb8_u32, 0x3e747262_u32, 0x3ecf6cea_u32, 0x3f158a3a_u32,
     0x3f491a06_u32, 0x3f8408fb_u32, 0x3fb45dcf_u32, 0x4007469a_u32,
@@ -190,7 +192,7 @@ require "../../src/ml/metal/process_lease"
       end
     end
 
-    it "recovers raw Transition, Stripe, Dense, Fold, Prime and Routes entries across masks and stream boundaries" do
+    it "recovers raw group IDs and descriptors across masks and stream boundaries" do
       pending!("Set DORY2_GPU_TESTS=1 to run the G32 Metal test") unless ENV["DORY2_GPU_TESTS"]? == "1"
       lease = ML::Metal::ProcessLease.acquire
       buffers = [] of ML::MetalBuffer
@@ -251,6 +253,7 @@ require "../../src/ml/metal/process_lease"
           {"routes", G32Sources::ROUTES, Dory2Reference::G32::Dense::ROW_BYTES},
           {"stripe", G32Sources::STRIPE, Dory2Reference::G32::Stripe::ROW_BYTES},
           {"transition", G32Sources::TRANSITION, Dory2Reference::G32::Transition::ROW_BYTES},
+          {"six_fold", G32Sources::SIX_FOLD, Dory2Reference::G32::Transition::ROW_BYTES},
         ].each do |layout, body, stride|
           size = rows * stride
           weights = ML::MetalBuffer.new(size.to_i64)
@@ -260,7 +263,7 @@ require "../../src/ml/metal/process_lease"
             Dory2Reference::G32::Prime.pack!(raw, packed_weights)
           elsif layout == "stripe"
             Dory2Reference::G32::Stripe.pack!(raw, packed_weights)
-          elsif layout == "transition"
+          elsif layout.in?("transition", "six_fold")
             Dory2Reference::G32::Transition.pack!(raw, packed_weights)
           else
             Dory2Reference::G32::Dense.pack!(raw, packed_weights)
@@ -278,10 +281,14 @@ require "../../src/ml/metal/process_lease"
               ushort lane [[thread_index_in_simdgroup]]) {
             #ifdef DORY2_G32_TRANSITION
               device const uchar* packed = weights + row * 1784u;
+            #ifdef DORY2_G32_SIX_FOLD
+              const uint count = dory2_g32_stripe_record(packed, uint(lane) >> 1u, uint(lane)).w >> 18u;
+            #else
               const uint count = uint(packed[245u]);
+            #endif
             #elif defined(DORY2_G32_STRIPE)
               device const uchar* packed = weights + row * 1840u;
-              const uint count = dory2_g32_stripe_record(packed, 0u).w >> 18u;
+              const uint count = dory2_g32_stripe_record(packed, 0u, uint(lane)).w >> 18u;
             #else
               device const uchar* packed = weights + row * 1728u;
             #ifdef DORY2_G32_ROUTES
@@ -305,7 +312,7 @@ require "../../src/ml/metal/process_lease"
               for (uint i = lane; i < 96u; i += 32u) {
                   const uint group = (37u * i + 11u) % 96u;
               #ifdef DORY2_G32_STRIPE
-                  const Dory2G32IDs ids = dory2_g32_stripe_record(packed, group & 15u);
+                  const Dory2G32IDs ids = dory2_g32_stripe_record(packed, group & 15u, uint(lane));
                   const uint2 entry = dory2_g32_entry(packed, ids, group);
                   out[row * 97u + 1u + group] = (entry.y << 12u) | entry.x;
               #elif defined(DORY2_G32_ROUTES)
@@ -358,7 +365,7 @@ require "../../src/ml/metal/process_lease"
           {"shift", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::SHIFT},
           {"mantissa", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::MANTISSA},
           {"stripe", Dory2Reference::G32::Stripe::ROW_BYTES, G32Sources::STRIPE},
-          {"six", SIX_SLIM_ENABLED ? Dory2Reference::G32::Compact::ROW_BYTES : Dory2Reference::G32::Stripe::ROW_BYTES, G32Sources::SIX},
+          {"six", SIX_ROW_BYTES, G32Sources::SIX},
           {"transition", Dory2Reference::G32::Transition::ROW_BYTES, G32Sources::TRANSITION},
           {"dense", Dory2Reference::G32::Dense::ROW_BYTES, G32Sources::DENSE},
           {"fold", Dory2Reference::G32::Dense::ROW_BYTES, G32Sources::FOLD},
@@ -373,6 +380,8 @@ require "../../src/ml/metal/process_lease"
           packed = Bytes.new(weights.contents.as(UInt8*), size)
           if layout == "direct"
             Dory2Reference::G32::Direct.pack!(raw, packed)
+          elsif layout == "six" && SIX_FOLD_ENABLED
+            Dory2Reference::G32::Transition.pack!(raw, packed)
           elsif layout == "six" && SIX_SLIM_ENABLED
             Dory2Reference::G32::Compact.pack!(raw, packed)
           elsif layout.in?("stripe", "six")
@@ -406,10 +415,10 @@ require "../../src/ml/metal/process_lease"
                 const Dory2G32IDs ids = dory2_g32_direct_ids(row);
                 const uint count = ids.linear_count;
             #elif defined(DORY2_G32_TRANSITION)
-                const Dory2G32IDs ids = dory2_g32_stripe_record(row, uint(lane) >> 1u);
+                const Dory2G32IDs ids = dory2_g32_stripe_record(row, uint(lane) >> 1u, uint(lane));
                 const uint count = uint(row[245u]);
             #elif defined(DORY2_G32_STRIPE)
-                const Dory2G32IDs ids = dory2_g32_stripe_record(row, uint(lane) >> 1u);
+                const Dory2G32IDs ids = dory2_g32_stripe_record(row, uint(lane) >> 1u, uint(lane));
                 const uint count = ids.w >> 18u;
             #elif defined(DORY2_G32_WIDE)
                 const uint count = (uint(row[145]) >> 4u) | (uint(row[147]) & 240u);
@@ -496,7 +505,7 @@ require "../../src/ml/metal/process_lease"
           {"mantissa", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::MANTISSA},
           {"palette", Dory2Reference::G32::Palette::ROW_BYTES, G32Sources::PALETTE},
           {"stripe", Dory2Reference::G32::Stripe::ROW_BYTES, G32Sources::STRIPE},
-          {"six", SIX_SLIM_ENABLED ? Dory2Reference::G32::Compact::ROW_BYTES : Dory2Reference::G32::Stripe::ROW_BYTES, G32Sources::SIX},
+          {"six", SIX_ROW_BYTES, G32Sources::SIX},
           {"transition", Dory2Reference::G32::Transition::ROW_BYTES, G32Sources::TRANSITION},
           {"dense", Dory2Reference::G32::Dense::ROW_BYTES, G32Sources::DENSE},
           {"fold", Dory2Reference::G32::Dense::ROW_BYTES, G32Sources::FOLD},
@@ -514,6 +523,8 @@ require "../../src/ml/metal/process_lease"
             Dory2Reference::G32::Direct.pack!(raw, view)
           elsif layout == "palette"
             Dory2Reference::G32::Palette.pack?(raw, view).should be_true
+          elsif layout == "six" && SIX_FOLD_ENABLED
+            Dory2Reference::G32::Transition.pack!(raw, view)
           elsif layout == "six" && SIX_SLIM_ENABLED
             Dory2Reference::G32::Compact.pack!(raw, view)
           elsif layout.in?("stripe", "six")

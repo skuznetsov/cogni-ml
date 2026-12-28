@@ -6004,6 +6004,141 @@ order-sensitive difference cannot justify the extra resident buffers.
 Recheck these results after a change in selected matrices, kernel
 geometry, device, timing instrumentation or prompt trajectory.
 
+## Six Fold and lossless GDP V packing on M2 Max
+
+The opt-in `-Ddory2_six_fold` changes the diagnostic `six` route. It
+reuses the 1,784-byte Transition row and the Six accumulation order.
+The original Six route still uses Stripe. Six Fold and Six Slim select
+different layouts and fail compilation when requested together. The
+older Dense Fold kernel has a separate selector.
+
+### Reconstructing 96 group IDs
+
+A row contains 48 bytes of scales, sixteen 12-byte records, eight
+control bytes and 1,536 bytes of codes. Each 16-bit entry holds the
+descriptor and four low ID bits. The linear and Gaussian streams each
+retain ascending ID order. Five counts of linear IDs below successive
+multiples of 16 give the cut positions in both streams. For example,
+the Gaussian cut at 32 equals 32 minus the linear cut at 32.
+
+In `g32_compact.metal`, lane L computes the high ID bits for stream
+positions L, L+32 and L+64. A packed subtraction with per-byte sentinel
+bits compares four cuts without borrowing between bytes. One scalar
+comparison handles the fifth. Two SIMD shuffles interleave the results
+from lanes slot and slot+16 before the six waves in `g32_five.metal`.
+The per-wave lookup uses the same bit extraction as Stripe. The kernel
+adds no threadgroup barrier and preserves FP32 product and reduction
+order.
+
+| Selected decode views, L=2 | Stripe | Six Fold | Bytes saved |
+| --- | ---: | ---: | ---: |
+| Eight G32 matrices | 180,879,360 | 175,374,336 | 5,505,024 |
+| Twelve G32 visits per token | 271,319,040 | 263,061,504 | 8,257,536 |
+| All FFN up visits per token | 717,225,984 | 708,968,448 | 8,257,536 |
+| All GDP input visits per token | 988,913,664 | 988,913,664 | 0 |
+
+The reduction is 3.04% for G32 and 0.484% across FFN up and GDP input.
+These counts describe selected buffer extents. Actual DRAM traffic and
+process memory depend on caching and the other live buffers.
+
+### Limits of the tested GDP and FFN encodings
+
+The 13 physical Q6_K V matrices contain 368,050,176 signed codes. Of
+these, 111,314,459 (30.24%) fall outside [-16, 15]. A lossless 5-bit
+low plane with one byte per exception position costs an average of
+255.43 bytes per 256 weights, including 18 bytes of scales, before
+counts or offsets. Over 17 visits the payload grows from 394,813,440
+to 479,497,264 bytes per token. Even allowing a freely positioned
+32-value interval, only 726 of 23,003,136 groups of 16 codes fit.
+The GDP route stays unchanged.
+
+A second CPU scan weighted 161 physical matrices by 237 visits. For
+1,511,915,520 bytes of code symbols per token, per-tensor histograms
+conditioned on group type and position within 32 weights give ideal
+zero-order savings of 52.65 MB, or 39.93 MB with Huffman codes.
+Both omit indices, codebooks, padding and decoder cost. At an assumed
+400 GB/s, the ideal byte difference corresponds to 0.132 ms. This
+estimate applies only to the tested symbol model. The two passes see
+different activations, so counting repeated views as avoidable reads
+would require a separate scheduling and residency experiment.
+
+### Isolated full graph and attribution
+
+All builds used `-Ddory2_first_sparse6`. Each process ran one warmup and three
+timed greedy decodes of 160 steps from the same 50-token code prompt.
+Both passes ran without drafting. Each launch and timed pass required
+three fresh GPU samples at or below 10%. Rank by best wall rate with
+active-residency-weighted frequency at least 1,370 MHz before rounding,
+at least 70% telemetry coverage and at least 70% GPU activity. The GPU
+column comes from the command interval union of the same repetition.
+The earlier Six binary and the preliminary Fold build are separate
+controls. Q4_K_M follows its own token trajectory.
+
+| Full graph | Eligible | Best t/s | Active MHz | GPU ms/step |
+| --- | ---: | ---: | ---: | ---: |
+| Earlier Six 8 | 6/6 | 84.187 | 1398.00 | 11.6415 |
+| Per-entry Transition | 4/6 | 83.282 | 1398.00 | 11.7831 |
+| Six Fold prototype | 6/6 | 83.233 | 1398.00 | 11.7699 |
+| Rebuilt Six 8, Stripe | 6/6 | 83.419 | 1398.00 | 11.7558 |
+| Six Fold | 6/6 | 83.510 | 1398.00 | 11.7723 |
+| Six Fold with read-ahead | 6/6 | 83.301 | 1398.00 | 11.8312 |
+| Q4_K_M | 4/6 | 86.067 | 1398.00 | 11.3926 |
+
+Running Fold before Stripe yielded peaks of 83.510 and 83.327 t/s.
+In reverse order, Stripe reached 83.419 and Fold reached 81.915 t/s.
+All four peaks were at 1,398 MHz. The difference between the best
+Fold and rebuilt Stripe rates is +0.11%. On those repetitions the
+initial command delays were 32.18 and 36.89 ms over 160 steps, while
+GPU command time per step increased by 0.0165 ms with Fold. The
+order-sensitive wall result gives no basis for changing the default.
+The fastest Fold repetition still needs 0.864 ms less wall time per
+token to reach 90 t/s. Its GPU commands alone exceed the 11.111 ms
+budget by 0.661 ms per token.
+
+In separate instrumented runs at 1,398 MHz, the 12 G32 calls per token
+took 1.13726 ms for the per-entry Transition decoder, 1.10433 ms for
+Six Fold and 1.06625 ms for rebuilt Stripe. The compact decoder saved
+32.93 microseconds against Transition and cost 38.08 microseconds
+against Stripe. Unchanged GDP input calls took 2.9152 ms for Six Fold
+and 2.9179 ms for rebuilt Stripe. Individual dispatch timestamps alter
+scheduling. Use these profiles for attribution only.
+
+### Equivalence and reproducibility
+
+Two CPU reconstructions agreed on the packed digests for layers 3, 6,
+8, 13, 15, 20, 22 and 34. All eight Metal views matched. Tests cover
+all 97 possible linear counts, shuffled masks, raw descriptors and IDs,
+lane products, reductions and output guards. On the code and story
+traces, Six Fold matched the frozen Six tokens and all 42,205,184 FP32
+logits bit for bit (2 × 161 × 131,072).
+
+Replaying the same 16 BF16 prompts reproduced every Six score. On 907
+predictions, Six had 867 top-choice matches versus 870 for Q4_K_M.
+Mean KL was 0.02365089 versus 0.02444781. The paired prompt bootstrap
+95% intervals include zero for both the top-choice difference
+(−1.039 to +0.338 percentage points) and the relative KL change
+(−9.756% to +2.606%). This checks preservation on the frozen panel.
+An accuracy advantage over Q4_K_M remains unproven.
+
+With the Metal bridge linked as in the preceding experiments, run the
+following checks from the repository root on an idle GPU.
+
+```sh
+s=scripts/dory2_reference
+flags=(-Ddory2_first_sparse6 -Ddory2_six_fold)
+scripts/run_safe.sh "$(command -v crystal)" 270 11000 spec "${flags[@]}" \
+  "$s"/g32_{six_fold,six_slim,transition,stripe,split,compact,visits,stage_labels,command_spans,stage_clock}_spec.cr \
+  --link-flags "$LINK"
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 11000 spec \
+  --release "${flags[@]}" "$s/g32_split_metal_spec.cr" --link-flags "$LINK"
+```
+
+The CPU suite passed 46 examples each for default, Slim, Fold, Fold
+with read-ahead and Fold with final wave. The release Metal suite
+passed all ten examples each for rebuilt Stripe, Fold and Fold with
+read-ahead. Repeat the comparisons after any change to the selector,
+packed layout, SIMD width, device, prompt or timing procedure.
+
 ## Checks
 
 ```sh

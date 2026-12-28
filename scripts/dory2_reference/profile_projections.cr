@@ -154,9 +154,10 @@ private def stripe_projection(mode : String, trial : String, captures : String, 
   end
   routes = File.read_lines(File.join(captures, "routes.txt"))
   raise "wrong Stripe capture order" unless routes == visits.map_with_index { |id, i| "#{id} #{i}" }
+  expected_bytes = mode == "six" ? Dory2Reference::G32::SIX_BYTES : Dory2Reference::G32::STRIPE_BYTES
   banks = visits.map do |id|
     view = weights.g32?("blk.#{id}.ffn_up.weight").not_nil!
-    raise "invalid Stripe view" unless view.size == Dory2Reference::G32::STRIPE_BYTES && view.offset % 16 == 0
+    raise "invalid #{mode} view" unless view.size == expected_bytes && view.offset % 16 == 0
     [view]
   end
   values = Array(Float32).new(visits.size * 3072, 0_f32)

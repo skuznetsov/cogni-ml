@@ -33,5 +33,9 @@ module Dory2Reference::G32::Sources
   private SIX_SLIM_BODY = (READ_AHEAD ? "#define DORY2_G32_READ_AHEAD 1\n" : "") +
                           "#define DORY2_G32_SIX 1\n" + DENSE_PREFIX + DENSE_SUFFIX
   private SIX_PREFIX = {{ flag?(:dory2_g32_final_wave) }} ? "#define DORY2_G32_FINAL_WAVE 1\n" : ""
-  SIX = {{ flag?(:dory2_six_slim) }} ? SIX_SLIM_BODY : SIX_PREFIX + SIX_BODY
+  {% if flag?(:dory2_six_fold) && flag?(:dory2_six_slim) %}
+    {% raise "dory2_six_fold and dory2_six_slim are incompatible" %}
+  {% end %}
+  SIX_FOLD = "#define DORY2_G32_SIX_FOLD 1\n#define DORY2_G32_TRANSITION 1\n" + SIX_PREFIX + SIX_BODY
+  SIX      = {{ flag?(:dory2_six_fold) }} ? SIX_FOLD : ({{ flag?(:dory2_six_slim) }} ? SIX_SLIM_BODY : SIX_PREFIX + SIX_BODY)
 end
