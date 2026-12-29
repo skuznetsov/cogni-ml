@@ -7954,6 +7954,189 @@ flags=(-Ddory2_first_sparse6 -Ddory2_plane_sparse6
        -Ddory2_gdp_mixed_fast -Ddory2_residual_fast6)
 ```
 
+## Sharing Q6_K metadata and aligning sparse FFN reads on M2 Max
+
+The two opt-in readers preserve the quantized codes, signed scales,
+half multipliers and FP32 reduction order. The generator runs both
+Dory passes and uses no draft tokens.
+
+* SIMD Slim reads a pair of adjacent Q6_K V blocks in each of three
+  GDP output rows. Fifteen lanes each read one aligned halfword of
+  scales. One lane broadcasts the two omitted indices and two lanes
+  supply the half multipliers. Four converged shuffles recover scales,
+  including the omitted -128 entries. A matrix without the required
+  -128 in every block retains the native path.
+* Planar4 stores four neighboring 32-row output tiles in one slab.
+  Each SIMD group reads 32 low halfwords, 32 high bytes and 32
+  signed scales directly. The four tiles share the activation mask
+  when all multipliers are finite. Each tile retains its own required
+  windows for nonfinite multipliers. The first-active traversal and
+  residual reduction stay intact.
+
+### What actually shrinks
+
+For one V block pair the native implementation requests 192 metadata
+bytes across lanes. Earlier Slim requests 216. SIMD Slim requests 35
+(30 scales, four multiplier bytes, one index byte). Including the
+unchanged codes, the totals over the 17 mixed visits are
+541,458,432, 564,019,200 and 393,873,408 bytes per token. The
+distinct V payload falls only from 394,813,440 to 393,873,408 bytes.
+These are source loads before compiler optimizations or coalescing.
+All 256 possible omission-index pairs were checked.
+
+The 17 sparse FFN caches shrink from 646,755,072 to 526,430,976
+bytes, including required masks. The 13 packed GDP V buffers add
+301,197,312 bytes while the original mapping remains available.
+Combined, these allocations **increase by 180,873,216 bytes**
+relative to Six. The GGUF is unchanged.
+
+The first Packet trial placed four 96-byte code packets from one
+tile in a row. Each additional 32-byte scale vector served four
+groups. On the actual Six masks the smaller format lost its
+advantage when counting aligned 64-byte and 128-byte regions.
+Packet4 and Planar4 use the fact that neighboring output tiles see
+the same activation mask. They place the four 96-byte code packets
+for a group side by side. Their four scale vectors are adjacent in a
+separate plane. Each slab of 128 output rows covers three whole
+128-byte regions of codes and one of scales per active group. Four
+groups can reuse those scales.
+
+| Sparse down layout | 32 B | 64 B | 128 B |
+| --- | ---: | ---: | ---: |
+| Six expanded | 363.383 | 363.383 | 363.398 |
+| Prior Compact | 321.162 | 378.936 | 483.302 |
+| Initial Packet | 321.162 | 378.958 | 483.009 |
+| Packet4 and Planar4 | 321.162 | 321.162 | 321.177 |
+
+Values are decimal MB per generated token. For each visit, take the
+union of the aligned regions touched by code, scale and multiplier
+loads across all 96 tiles. Sum over the visits, then divide by 160.
+This counts neither the mask buffers nor cache hits across visits.
+The sum of per-lane sparse requests stays 449.279 MB per token. The
+Metal counter inventory exposed only timestamps on this device. The
+trace contains 4,160 visits and 4,631,913 active groups per tile.
+All multipliers were finite. These counts depend on the prompt,
+weights and greedy trajectory.
+
+The combined distinct address footprint for these two subsets falls
+by 43.161 MB per token, 42.221 MB from FFN and 0.940 MB from V. The
+result depends on the scope of reuse. Counting the same aligned
+region again for each threadgroup that accesses it raises the
+Planar4 estimate to 456.806 MB at 64 bytes and 728.110 MB at 128
+bytes. Under linear interpolation, breaking even with the expanded
+layout requires 68.87% and 89.62% of the possible reuse
+respectively. Neither model measures DRAM transfers, cache hit rate
+or line size.
+
+### Separate full-graph runs
+
+Across 37 separate processes, each series included one warmup and
+three 160-step greedy repeats. A GPU
+lock serialized launches, with three utilization samples no higher
+than 10% before each run. Select the fastest valid repeat at an
+active-residency-weighted frequency of at least 1,370 MHz, with at
+least 70% sample coverage and 70% GPU activity. No CPU idle gate
+applied. The table counts eligible repeats over recorded repeats.
+The last columns come from separately selected, instrumented runs.
+They sum the 17 mixed GDP calls and the 20 residual FFN calls per
+step. Another six ordinary Q6_K FFN calls also use the sparse
+reader. The native Q4_K_M comparison has its own token history.
+
+| Build | Wall eligible | Best tok/s | MHz | Profile eligible | Mixed ms | Residual ms | Profile MHz |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Six | 3/12 | 84.940 | 1394.40 | 2/3 | 1.642438 | 1.607488 | 1397.91 |
+| SIMD Slim | 4/6 | 74.807 | 1392.81 | 3/3 | 3.056033 | 1.599835 | 1398.00 |
+| FFN Packet | 2/3 | 70.377 | 1393.45 | 3/3 | 1.632266 | 4.364320 | 1398.00 |
+| Prior Slim + Compact | 1/3 | 77.526 | 1394.18 | 2/3 | 1.808331 | 1.819364 | 1393.05 |
+| SIMD Slim + Packet | 2/6 | 63.289 | 1382.09 | 2/3 | 3.075656 | 4.355875 | 1398.00 |
+| FFN Packet4 | 2/3 | 70.015 | 1398.00 | 2/3 | 1.671964 | 4.482448 | 1393.56 |
+| SIMD Slim + Packet4 | 2/3 | 63.368 | 1398.00 | 3/3 | 3.073193 | 4.465238 | 1398.00 |
+| Prior FFN Compact | 2/15 | 83.064 | 1385.05 | 3/6 | 1.643870 | 1.830674 | 1384.57 |
+| FFN Planar4 | 2/9 | 83.134 | 1379.90 | 3/3 | 1.656864 | 1.789823 | 1387.69 |
+| SIMD Slim + Planar4 | 3/9 | 73.687 | 1380.53 | 3/9 | 3.110327 | 1.801150 | 1384.41 |
+| Native Q4_K_M | 2/3 | 87.796 | 1397.79 | — | — | — | — |
+
+Planar4 recovered most of the loss from the shuffle readers. Keeping
+the four-tile arrangement and splitting low and high codes cut the
+compiled g14s residual section from 3,714 to 1,904 bytes. Six uses
+1,550 bytes. In the best separate profiles, Planar4 took 2.23% less
+residual time than the prior Compact reader but 11.34% more than
+Six. All 20 residual visits were slower than Six, including both
+visits to each of the nine shared matrices.
+
+Planar4 and prior Compact were nearly tied in the full graph. Their
+peak wall rates differed by 0.070 tok/s (0.08%) at different clocks.
+That difference does not establish an end-to-end gain.
+
+SIMD Slim reduced the sum of requested metadata bytes but grew the
+mixed section from 5,794 to 9,018 bytes. All 17 mixed visits slowed
+down. Together they cost 86.07% more time than Six in the GDP-only
+build. Compiled section sizes do not establish dynamic instruction
+counts. The Q4_K reader, native V fallback, FFN up and mask sections
+matched the parent byte for byte.
+
+Six needs another 0.662 ms per token to reach 90 tok/s. Suppose each
+sparse visit became faster in proportion to its drop in distinct
+bytes, with all inter-tile reuse realized and no cost for unpacking
+changes. Give V the entire time of the mixed kernel as well. Using
+the per-visit Six profile, this would save only 0.208 ms per token,
+about 31% of the gap. This is a sensitivity estimate. It is neither
+a timing measurement nor an upper bound.
+
+Keep both switches off by default. These readers preserve the
+numeric results on the test set, but neither beats the expanded Six
+control.
+
+### Correctness and reproduction
+
+Seven host configurations passed 52 examples each. The host oracle
+covers all bytes of four deliberately different tiles in signed and
+unsigned forms, including nonfinite multiplier bit patterns,
+exception masks and canaries. Twelve incompatible flag combinations
+failed the intended build guards. The default build, ten Six builds
+and three signed/fast compatibility builds each passed 14 Metal
+examples. Negative tests changed only the readers. A wrong GDP scale
+halfword and a corrupted FFN word triggered the expected errors in
+the first trial. In the final build, a wrong scale halfword and a
+read from the next subtile triggered independent mismatches in
+blocks 0 and 1.
+
+Each Six build matched the greedy IDs and all 42,205,184 FP32 logits
+on two saved Six traces (code and prose). All eight selected G32
+buffers matched their reference digests. Four independent mask
+captures on the code prompt matched across both passes and all 160
+steps. Their full logits matched as well.
+
+On two BF16 teacher panels with 16 prompts each, the seven new
+variants exactly reproduced the saved Six score records. BF16 rows
+and the Six and native scores were reused. Across 1,852 positions
+Six had mean KL 0.02443609 against 0.02504385 for Q4_K_M, lower on
+18 of 32 prompts. The relative KL change was −2.427% (paired prompt
+bootstrap 95% interval [−6.702%, +1.592%]). Top-1 agreement with
+BF16 was 1,753/1,852 against 1,756/1,852, a change of −0.162
+percentage points [−0.597, +0.268]. Neither interval excludes zero.
+This preserves measured Six behavior. Superiority over Q4_K_M
+remains unproven.
+
+Use the bridge and model paths above. The first two flags select the
+Six control layout. Add the GDP pair, the FFN pair or both. The
+packet flag now selects Planar4. Earlier shuffle readers are only in
+the experiment snapshots. Recheck shader sections, both passes,
+teacher scores and timings after changing the compiler, hardware,
+model, decoding graph, prompts or clock gate.
+
+```sh
+s=scripts/dory2_reference
+flags=(-Ddory2_first_sparse6 -Ddory2_plane_sparse6
+       -Ddory2_gdp_slim -Ddory2_gdp_slim_simd
+       -Ddory2_compact_sparse6 -Ddory2_packet_sparse6)
+scripts/run_safe.sh "$(command -v crystal)" 240 9000 spec "${flags[@]}" \
+  spec/dory2_{sparse_layout,gdp_plane,q4_schedule,sparse_tile,gdp_tile,q4_wave,q4_zip,gdp_compact,gdp_slim}_spec.cr \
+  "$s"/g32_{command_spans,stage_clock,stage_labels,six_fold,six_slim}_spec.cr
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 10000 spec \
+  --release "${flags[@]}" spec/dory2_quant_metal_spec.cr --link-flags "$LINK"
+```
+
 ## Checks
 
 ```sh

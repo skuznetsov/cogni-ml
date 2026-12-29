@@ -60,7 +60,8 @@ module ML::Dory2::Metal
       private GDP_FORMAT = ""
     {% end %}
     {% if flag?(:dory2_gdp_slim) %}
-      private GDP_V_FORMAT = "#define DORY2_GDP_SLIM 1\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_slim.metal") }} + "\n"
+      private SLIM_SIMD_PREFIX = DecodeUnpack::GDP_SLIM_SIMD ? "#define DORY2_GDP_SLIM_SIMD 1\n" : ""
+      private GDP_V_FORMAT = "#define DORY2_GDP_SLIM 1\n" + SLIM_SIMD_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_slim.metal") }} + "\n"
     {% elsif flag?(:dory2_gdp_plane) %}
       private GDP_V_FORMAT = "#define DORY2_GDP_PLANE 1\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_plane.metal") }} + "\n"
     {% else %}

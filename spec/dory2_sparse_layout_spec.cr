@@ -17,20 +17,25 @@ end
 # frames in address order. The reader follows the SIMD load and shuffle plan,
 # then checks each decoded value against the native Q6_K block.
 private module SparseQ6Physical
-  TILE_BYTES = 32 * 48 * 210
-  D_OFFSET   = 48 * 16 * 416
-  MASK       = 0x00820820_u32
+  NATIVE_TILE_BYTES = 32 * 48 * 210
+  TILE_BYTES        = 32 * 48 * 210
+  CODE_BYTES        = 48 * 64 * 96
+  SCALE_BYTES       = 48 * 16 * 32
+  D_OFFSET          = CODE_BYTES + SCALE_BYTES
+  MASK              = 0x00820820_u32
 
-  def self.native : Bytes
-    data = Bytes.new(32 * 48 * 210) do |i|
+  def self.native(subtile : Int32 = 0) : Bytes
+    data = Bytes.new(NATIVE_TILE_BYTES) do |i|
       block, byte = i // 210, i % 210
-      ((block * 73) ^ (block >> 3) ^ (byte * 29) ^ (byte >> 2)).to_u8!
+      ((block * 73) ^ (block >> 3) ^ (byte * 29) ^ (byte >> 2) ^ (subtile * 91)).to_u8!
     end
     32.times do |lane|
       48.times do |block|
         base = (lane * 48 + block) * 210
-        16.times { |s| data[base + 192 + s] = (lane * 11 + block * 7 + s * 19).to_u8! }
-        d = (1 + (lane * 1549 + block * 977) % 0x7bff) | (((lane + block) & 1) << 15)
+        16.times do |s|
+          data[base + 192 + s] = ((lane * 11 + block * 7 + s * 19 + subtile * 43) & 0xff).to_u8!
+        end
+        d = (1 + (lane * 1549 + block * 977 + subtile * 313) % 0x7bff) | (((lane + block + subtile) & 1) << 15)
         d = 0x7c00 if lane == 0 && block == 0
         d = 0xfc00 if lane == 31 && block == 47
         d = 0x7e01 if lane == 5 && block == 16
@@ -42,13 +47,23 @@ private module SparseQ6Physical
     data
   end
 
+  def self.native_four : Bytes
+    data = Bytes.new(4 * NATIVE_TILE_BYTES)
+    4.times do |subtile|
+      tile = native(subtile)
+      tile.copy_to(data + subtile * NATIVE_TILE_BYTES)
+    end
+    data
+  end
+
   private def self.put(dst : Bytes, seen : Bytes, offset : Int32, value : UInt8) : Nil
     seen[offset] += 1
     dst[offset] = value
   end
 
-  private def self.word(src : Bytes, lane : Int32, block : Int32, slot : Int32, part : Int32, signed : Bool) : UInt32
-    base = (lane * 48 + block) * 210
+  private def self.word(src : Bytes, lane : Int32, block : Int32, slot : Int32, part : Int32,
+                        signed : Bool, subtile : Int32 = 0) : UInt32
+    base = subtile * NATIVE_TILE_BYTES + (lane * 48 + block) * 210
     half = slot // 8
     offset = (slot % 8) * 4
     value = 0_u32
@@ -68,8 +83,10 @@ private module SparseQ6Physical
   end
 
   def self.pack(src : Bytes, layout : Symbol, signed : Bool) : Bytes
-    dst = Bytes.new(TILE_BYTES + 8 + 32, 0xa5_u8)
-    seen = Bytes.new(TILE_BYTES + 8, 0_u8)
+    tile_count = layout == :packet ? 4 : 1
+    payload_bytes = tile_count * TILE_BYTES
+    dst = Bytes.new(payload_bytes + tile_count * 8 + 32, 0xa5_u8)
+    seen = Bytes.new(payload_bytes + tile_count * 8, 0_u8)
     case layout
     when :gather
       # Invert the four-lane stripe in physical address order.
@@ -86,6 +103,28 @@ private module SparseQ6Physical
           32.times do |lane|
             put(dst, seen, 48 * 64 * 96 + (block * 16 + scale) * 32 + lane,
               src[(lane * 48 + block) * 210 + 192 + scale])
+          end
+        end
+      end
+    when :packet
+      # Four neighboring tiles share a frame address space. Each subtile
+      # contributes one planar low16/high8 packet at each four-packet position.
+      768.times do |frame|
+        block = 2 * (frame // 32) + frame % 2
+        scale = (frame % 32) // 2
+        half, part, pair = scale // 8, (scale % 8) // 2, scale % 2
+        4.times do |subtile|
+          4.times do |u|
+            slot = 8 * half + 4 * pair + u
+            32.times do |lane|
+              value = word(src, lane, block, slot, part, signed, subtile)
+              base = (4 * frame + u) * 384 + subtile * 96
+              put_word(dst, seen, base, lane, value)
+            end
+          end
+          32.times do |lane|
+            put(dst, seen, 4 * CODE_BYTES + frame * 128 + subtile * 32 + lane,
+              src[subtile * NATIVE_TILE_BYTES + (lane * 48 + block) * 210 + 192 + scale])
           end
         end
       end
@@ -109,21 +148,29 @@ private module SparseQ6Physical
       raise ArgumentError.new("Unknown physical layout")
     end
 
-    required = [0_u32, 0_u32]
-    48.times do |block|
-      32.times do |lane|
-        base = (lane * 48 + block) * 210 + 208
-        lo, hi = src[base], src[base + 1]
-        put(dst, seen, D_OFFSET + (block * 32 + lane) * 2, lo)
-        put(dst, seen, D_OFFSET + (block * 32 + lane) * 2 + 1, hi)
-        required[block % 2] |= 1_u32 << (block // 2) if (hi & 0x7c) == 0x7c
+    tile_count.times do |subtile|
+      required = [0_u32, 0_u32]
+      48.times do |block|
+        32.times do |lane|
+          source = subtile * NATIVE_TILE_BYTES + (lane * 48 + block) * 210 + 208
+          lo, hi = src[source], src[source + 1]
+          if layout == :packet
+            target = 4 * D_OFFSET + subtile * (48 * 64) + block * 64 + lane * 2
+          else
+            target = D_OFFSET + (block * 32 + lane) * 2
+          end
+          put(dst, seen, target, lo)
+          put(dst, seen, target + 1, hi)
+          required[block % 2] |= 1_u32 << (block // 2) if (hi & 0x7c) == 0x7c
+        end
+      end
+      mask_base = payload_bytes + subtile * 8
+      required.each_with_index do |mask, parity|
+        4.times { |i| put(dst, seen, mask_base + parity * 4 + i, (mask >> (8 * i)).to_u8!) }
       end
     end
-    required.each_with_index do |mask, parity|
-      4.times { |i| put(dst, seen, TILE_BYTES + parity * 4 + i, (mask >> (8 * i)).to_u8!) }
-    end
     seen.all? { |n| n == 1 }.should be_true
-    dst[TILE_BYTES + 8, 32].all? { |n| n == 0xa5 }.should be_true
+    dst[payload_bytes + tile_count * 8, 32].all? { |n| n == 0xa5 }.should be_true
     dst
   end
 
@@ -132,68 +179,97 @@ private module SparseQ6Physical
       (dst[offset + 2].to_u32 << 16) | (dst[offset + 3].to_u32 << 24)
   end
 
+  private def self.verify_word(src : Bytes, value : UInt32, scale : Int8,
+                               lane : Int32, block : Int32, slot : Int32,
+                               part : Int32, signed : Bool, layout : Symbol,
+                               subtile : Int32 = 0) : Nil
+    base = subtile * NATIVE_TILE_BYTES + (lane * 48 + block) * 210
+    4.times do |i|
+      element = (slot // 8) * 128 + part * 32 + (slot % 8) * 4 + i
+      half, section, col = element // 128, (element % 128) // 32, element % 32
+      low = src[base + half * 64 + (section % 2) * 32 + col]
+      high = src[base + 128 + half * 32 + col]
+      expected = (((low >> (4 * (section // 2))) & 15) | (((high >> (2 * section)) & 3) << 4)).to_i - 32
+      field = ((value >> (6 * i)) & 63).to_i
+      actual = signed ? (field >= 32 ? field - 64 : field) : field - 32
+      raise "#{layout} code mismatch at lane #{lane}, block #{block}, element #{element}" unless actual == expected
+      expected_scale = src[base + 192 + element // 16].unsafe_as(Int8)
+      raise "#{layout} scale mismatch at lane #{lane}, block #{block}, element #{element}" unless scale == expected_scale
+    end
+  end
+
   def self.check(src : Bytes, dst : Bytes, layout : Symbol, signed : Bool) : Nil
-    48.times do |block|
-      16.times do |slot|
-        4.times do |part|
-          if layout == :bundle
-            frame = (block // 2) * 32 + (8 * (slot // 8) + (slot % 8) // 4 + 2 * part) * 2 + block % 2
-            code = frame * 416 + (slot % 4) * 96
-            scale = frame * 416 + 384
-          else
-            sg = 2 * slot + block % 2
-            group = (((sg // 4) * 24 + block // 2) * 4 + part) * 4 + sg % 4
-            code = group * 96
-            scale = 48 * 64 * 96 + (block * 16 + (slot // 8) * 8 + (slot % 8) // 4 + 2 * part) * 32
-          end
-          # Exactly one uint per SIMD lane, followed by three shuffles.
-          loaded = Array(UInt32).new(32) do |lane|
-            if lane < 16
-              uint(dst, code + lane * 4)
-            elsif lane < 24
-              uint(dst, code + 64 + (lane - 16) * 4)
+    tile_count = layout == :packet ? 4 : 1
+    payload_bytes = tile_count * TILE_BYTES
+    tile_count.times do |subtile|
+      48.times do |block|
+        16.times do |slot|
+          4.times do |part|
+            if layout == :packet
+              scale_index = (slot // 8) * 8 + (slot % 8) // 4 + 2 * part
+              frame = (block // 2) * 32 + scale_index * 2 + block % 2
+              code = (4 * frame + (slot % 4)) * 384 + subtile * 96
+              scale = 4 * CODE_BYTES + frame * 128 + subtile * 32
+              # Packet4 reads this packet as low16, high8, and one scale
+              # byte per lane without a SIMD shuffle.
+              32.times do |lane|
+                low = dst[code + lane * 2].to_u32 | (dst[code + lane * 2 + 1].to_u32 << 8)
+                high = dst[code + 64 + lane].to_u32 << 16
+                value = low | high
+                sc = dst[scale + lane].unsafe_as(Int8)
+                verify_word(src, value, sc, lane, block, slot, part, signed, layout, subtile)
+              end
             else
-              uint(dst, scale + (lane - 24) * 4)
-            end
-          end
-          32.times do |lane|
-            lo = (loaded[lane // 2] >> (16 * (lane % 2))) & 0xffff
-            hi = (loaded[16 + lane // 4] >> (8 * (lane % 4))) & 255
-            sc = ((loaded[24 + lane // 4] >> (8 * (lane % 4))).to_u8!).unsafe_as(Int8)
-            value = lo | (hi << 16)
-            base = (lane * 48 + block) * 210
-            4.times do |i|
-              # Native Q6_K has two 128-value halves, each with four
-              # 32-value sections and a scale per 16 values.
-              element = (slot // 8) * 128 + part * 32 + (slot % 8) * 4 + i
-              half, section, col = element // 128, (element % 128) // 32, element % 32
-              low = src[base + half * 64 + (section % 2) * 32 + col]
-              high = src[base + 128 + half * 32 + col]
-              expected = (((low >> (4 * (section // 2))) & 15) | (((high >> (2 * section)) & 3) << 4)).to_i - 32
-              field = ((value >> (6 * i)) & 63).to_i
-              actual = signed ? (field >= 32 ? field - 64 : field) : field - 32
-              raise "#{layout} code mismatch at lane #{lane}, block #{block}, element #{element}" unless actual == expected
-              expected_scale = src[base + 192 + element // 16].unsafe_as(Int8)
-              raise "#{layout} scale mismatch at lane #{lane}, block #{block}, element #{element}" unless sc == expected_scale
+              if layout == :bundle
+                frame = (block // 2) * 32 + (8 * (slot // 8) + (slot % 8) // 4 + 2 * part) * 2 + block % 2
+                code = frame * 416 + (slot % 4) * 96
+                scale = frame * 416 + 384
+              else
+                sg = 2 * slot + block % 2
+                group = (((sg // 4) * 24 + block // 2) * 4 + part) * 4 + sg % 4
+                code = group * 96
+                scale = CODE_BYTES + (block * 16 + (slot // 8) * 8 + (slot % 8) // 4 + 2 * part) * 32
+              end
+              # Exactly one uint per SIMD lane, followed by three shuffles.
+              loaded = Array(UInt32).new(32) do |lane|
+                if lane < 16
+                  uint(dst, code + lane * 4)
+                elsif lane < 24
+                  uint(dst, code + 64 + (lane - 16) * 4)
+                else
+                  uint(dst, scale + (lane - 24) * 4)
+                end
+              end
+              32.times do |lane|
+                lo = (loaded[lane // 2] >> (16 * (lane % 2))) & 0xffff
+                hi = (loaded[16 + lane // 4] >> (8 * (lane % 4))) & 255
+                sc = ((loaded[24 + lane // 4] >> (8 * (lane % 4))).to_u8!).unsafe_as(Int8)
+                verify_word(src, lo | (hi << 16), sc, lane, block, slot, part, signed, layout)
+              end
             end
           end
         end
+        32.times do |lane|
+          source = subtile * NATIVE_TILE_BYTES + (lane * 48 + block) * 210 + 208
+          if layout == :packet
+            target = 4 * D_OFFSET + subtile * (48 * 64) + block * 64 + lane * 2
+          else
+            target = D_OFFSET + (block * 32 + lane) * 2
+          end
+          (dst[target] == src[source] && dst[target + 1] == src[source + 1]).should be_true
+        end
       end
-      32.times do |lane|
-        source = (lane * 48 + block) * 210 + 208
-        target = D_OFFSET + (block * 32 + lane) * 2
-        (dst[target] == src[source] && dst[target + 1] == src[source + 1]).should be_true
-      end
+      mask_base = payload_bytes + subtile * 8
+      uint(dst, mask_base).should eq((1_u32 << 0) | (1_u32 << 8))
+      uint(dst, mask_base + 4).should eq((1_u32 << 23) | (1_u32 << 6))
     end
-    uint(dst, TILE_BYTES).should eq((1_u32 << 0) | (1_u32 << 8))
-    uint(dst, TILE_BYTES + 4).should eq((1_u32 << 23) | (1_u32 << 6))
   end
 end
 
-describe "Dory2 sparse Q6 SIMD gather and bundled frames" do
+describe "Dory2 sparse Q6 SIMD gather, bundled frames and packets" do
   it "reconstructs every physical tile value, scale, d and exceptional mask" do
-    src = SparseQ6Physical.native
-    [:gather, :bundle].each do |layout|
+    [:gather, :bundle, :packet].each do |layout|
+      src = layout == :packet ? SparseQ6Physical.native_four : SparseQ6Physical.native
       [false, true].each do |signed|
         dst = SparseQ6Physical.pack(src, layout, signed)
         SparseQ6Physical.check(src, dst, layout, signed)

@@ -42,6 +42,19 @@ private def gdp_slim_scale(row : Bytes, block : Int32, scale : Int32) : UInt8
   row[GDPSlim::Q6_CODES_BYTES_PER_ROW + block * 15 + packed]
 end
 
+private def gdp_slim_simd_pair_scale(row : Bytes, block : Int32, scale : Int32) : UInt8
+  omitted = gdp_slim_scale_index(row, block)
+  return 0x80_u8 if scale == omitted
+
+  pair_block = (block // 2) * 2
+  packed = scale < omitted ? scale : scale - 1
+  pair_offset = GDPSlim::Q6_CODES_BYTES_PER_ROW + pair_block * 15
+  byte_offset = (block - pair_block) * 15 + packed
+  word_offset = pair_offset + (byte_offset // 2) * 2
+  word = row[word_offset].to_u16 | (row[word_offset + 1].to_u16 << 8)
+  ((word >> ((byte_offset & 1) * 8)) & 0xff_u16).to_u8
+end
+
 describe GDPSlim do
   it "packs Q6_K GDP rows to 2514 bytes and reconstructs every code, scale, index, and d exactly" do
     rows = 3
@@ -74,6 +87,35 @@ describe GDPSlim do
         end
       end
     end
+  end
+
+  it "models the aligned SIMD pair gather across every signed scale and omission boundary" do
+    rows = 3
+    source = gdp_slim_fixture(rows)
+    packed = Bytes.new(rows * GDPSlim::Q6_ROW_BYTES)
+    GDPSlim.pack_q6_k_matrix!(source, rows, packed)
+    omitted_seen = Array(Bool).new(16, false)
+
+    rows.times do |row|
+      packed_row = packed[row * GDPSlim::Q6_ROW_BYTES, GDPSlim::Q6_ROW_BYTES]
+      GDPSlim::Q6_BLOCKS_PER_ROW.times do |block|
+        omitted = gdp_slim_scale_index(packed_row, block)
+        omitted_seen[omitted] = true
+        pair_start = GDPSlim::Q6_CODES_BYTES_PER_ROW + (block // 2) * 30
+        (pair_start % 2).should eq(0)
+        (pair_start + 30 <= GDPSlim::Q6_CODES_BYTES_PER_ROW + GDPSlim::Q6_PACKED_SCALES_PER_ROW).should be_true
+
+        GDPSlim::Q6_SCALE_BYTES_PER_BLOCK.times do |scale|
+          gdp_slim_simd_pair_scale(packed_row, block, scale).should eq(
+            source[row * GDPSlim::Q6_NATIVE_ROW_BYTES + block * GDPSlim::Q6_BLOCK_BYTES +
+                   GDPSlim::Q6_CODE_BYTES_PER_BLOCK + scale])
+        end
+      end
+    end
+
+    omitted_seen.all? { |seen| seen }.should be_true
+    # One two-block pair reads the 30 retained bytes as 15 aligned halfwords.
+    ((GDPSlim::Q6_BLOCKS_PER_ROW // 2) * 15 * 2).should eq(GDPSlim::Q6_PACKED_SCALES_PER_ROW)
   end
 
   it "rejects a Q6_K matrix without one -128 scale in every block before writing" do

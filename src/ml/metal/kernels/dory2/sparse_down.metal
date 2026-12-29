@@ -4,6 +4,13 @@ using namespace metal;
 #if (defined(DORY2_GATHER_SPARSE6) || defined(DORY2_BUNDLE_SPARSE6)) && !defined(DORY2_COMPACT_SPARSE6)
 #error "Sparse6 gather and bundle require the compact layout"
 #endif
+#if defined(DORY2_PACKET_SPARSE6) && \
+    (!defined(DORY2_FIRST_SPARSE6) || !defined(DORY2_PLANE_SPARSE6) || \
+     !defined(DORY2_COMPACT_SPARSE6) || defined(DORY2_GATHER_SPARSE6) || \
+     defined(DORY2_BUNDLE_SPARSE6) || defined(DORY2_PLANE_BASE_SPARSE6) || \
+     defined(DORY2_SERIAL_SPARSE6) || defined(DORY2_SHARED_SPARSE_D))
+#error "Sparse6 packet mode requires first-active full-size compact four-way planes"
+#endif
 #if defined(DORY2_PLANE_BASE_SPARSE6) && (!defined(DORY2_PLANE_SPARSE6) || defined(DORY2_COMPACT_SPARSE6))
 #error "Sparse6 plane-base addressing requires the expanded plane layout"
 #endif
@@ -20,10 +27,13 @@ using namespace metal;
 // 64 groups in 96-byte planar payloads (32 low16 values, then 32 high8
 // values) and stores each physical scale once in a transposed plane.
 // Bundle mode places each scale vector after its four code packets instead.
+// Packet4 interleaves four tiles with the same activation mask. Each
+// 96-byte code packet stores 32 low16 values and 32 high8 values; four
+// slots share a 128-byte scale vector. Each tile keeps its d array.
 #ifdef DORY2_COMPACT_SPARSE6
 constant uint DOWN_Q6_CODE_BYTES = 48u * 64u * 96u;
 constant uint DOWN_SCALE_BYTES = 48u * 16u * 32u;
-#ifndef DORY2_BUNDLE_SPARSE6
+#if !defined(DORY2_BUNDLE_SPARSE6) && !defined(DORY2_PACKET_SPARSE6)
 constant uint DOWN_SCALE_OFFSET = DOWN_Q6_CODE_BYTES;
 #endif
 constant uint DOWN_D_OFFSET = DOWN_Q6_CODE_BYTES + DOWN_SCALE_BYTES;
@@ -36,7 +46,7 @@ constant uint DOWN_TILE_BYTES = 48u * 32u * 258u;
 // The optional plane interleaves four neighboring reduction lanes at each
 // window and code group. Each SIMD group still accesses 32 consecutive output
 // lanes. The scale and d planes and tile stride are unchanged.
-#ifndef DORY2_BUNDLE_SPARSE6
+#if !defined(DORY2_BUNDLE_SPARSE6) && !defined(DORY2_PACKET_SPARSE6)
 static inline uint dory2_sparse6_code_group(uint sg, uint k, uint g) {
 #ifdef DORY2_PLANE_SPARSE6
     return (((sg / 4u) * 24u + k) * 4u + g) * 4u + sg % 4u;
@@ -65,12 +75,19 @@ kernel void dory2_pack_sparse_down(
 {
     device const uchar *row = src + (group.x * 32u + lane) * 48u * 210u;
     device const uchar *b = row + group.y * 210u;
+#ifdef DORY2_PACKET_SPARSE6
+    const uint tile = group.x;
+    const uint sub = tile % 4u;
+    const uint slab = (tile / 4u) * 4u * DOWN_TILE_BYTES;
+    device uchar *p = dst + slab;
+#else
     device uchar *p = dst + group.x * DOWN_TILE_BYTES;
+#endif
 #ifndef DORY2_COMPACT_SPARSE6
     device uint *words = reinterpret_cast<device uint*>(p);
 #endif
     for (uint slot = 0; slot < 16u; ++slot) {
-#ifndef DORY2_BUNDLE_SPARSE6
+#if !defined(DORY2_BUNDLE_SPARSE6) && !defined(DORY2_PACKET_SPARSE6)
         const uint sg = 2u * slot + (group.y & 1u);
 #endif
         const uint ip = slot / 8u, off = (slot % 8u) * 4u;
@@ -90,7 +107,11 @@ kernel void dory2_pack_sparse_down(
 #endif
 #ifdef DORY2_COMPACT_SPARSE6
             const uint scale_index = dory2_sparse6_scale_index(slot, j);
-#ifdef DORY2_BUNDLE_SPARSE6
+#ifdef DORY2_PACKET_SPARSE6
+            const uint frame = (group.y / 2u) * 32u + scale_index * 2u + (group.y & 1u);
+            const uint code_base = (4u * frame + (slot % 4u)) * 384u + sub * 96u;
+            const uint scale_base = 4u * DOWN_Q6_CODE_BYTES + frame * 128u + sub * 32u;
+#elif defined(DORY2_BUNDLE_SPARSE6)
             const uint frame_base = dory2_sparse6_frame(group.y & 1u, group.y / 2u, scale_index) * 416u;
             const uint code_base = frame_base + (slot % 4u) * 96u;
 #else
@@ -101,10 +122,14 @@ kernel void dory2_pack_sparse_down(
             // Each scale is shared by the four adjacent slots in one
             // physical 16-code group, so write it only on the first slot.
             if ((slot % 4u) == 0u) {
+#ifdef DORY2_PACKET_SPARSE6
+                p[scale_base + lane] = uchar(scale);
+#else
 #ifdef DORY2_BUNDLE_SPARSE6
                 p[frame_base + 384u + lane] = uchar(scale);
 #else
                 p[DOWN_SCALE_OFFSET + (group.y * 16u + scale_index) * 32u + lane] = uchar(scale);
+#endif
 #endif
             }
 #else
@@ -114,8 +139,13 @@ kernel void dory2_pack_sparse_down(
 #endif
         }
     }
+#ifdef DORY2_PACKET_SPARSE6
+    reinterpret_cast<device ushort*>(p + 4u * DOWN_D_OFFSET + sub * (48u * 64u))[group.y * 32u + lane] =
+        *reinterpret_cast<device const ushort*>(b + 208u);
+#else
     reinterpret_cast<device ushort*>(p + DOWN_D_OFFSET)[group.y * 32u + lane] =
         *reinterpret_cast<device const ushort*>(b + 208u);
+#endif
     // A nonfinite d must still multiply zero. Mark that block for the
     // whole tile, even if all four activation masks would skip it.
     if (group.y == 0u) {
@@ -166,7 +196,11 @@ static inline float dory2_sparse_down_lane(
 #else
     device const half *scales,
 #endif
-    uint2 required, uint sg, uint lane)
+    uint2 required,
+#ifdef DORY2_PACKET_SPARSE6
+    uint sub,
+#endif
+    uint sg, uint lane)
 {
     const uint ix = sg & 1u;
     const uint slot = sg / 2u;
@@ -223,6 +257,11 @@ static inline float dory2_sparse_down_lane(
 #endif
 #ifdef DORY2_COMPACT_SPARSE6
                 const uint scale_index = dory2_sparse6_scale_index(slot, g);
+#ifdef DORY2_PACKET_SPARSE6
+                const uint frame = k * 32u + scale_index * 2u + ix;
+                const uint code_base = (4u * frame + (slot % 4u)) * 384u + sub * 96u;
+                const uint scale_base = 4u * DOWN_Q6_CODE_BYTES + frame * 128u + sub * 32u;
+#else
 #ifdef DORY2_BUNDLE_SPARSE6
                 const uint frame_base = dory2_sparse6_frame(ix, k, scale_index) * 416u;
                 const uint code_base = frame_base + (slot % 4u) * 96u;
@@ -231,6 +270,7 @@ static inline float dory2_sparse_down_lane(
                 const uint code_group = dory2_sparse6_code_group(sg, k, g);
                 const uint code_base = code_group * 96u;
                 const uint scale_base = DOWN_SCALE_OFFSET + (b * 16u + scale_index) * 32u;
+#endif
 #endif
 #if defined(DORY2_GATHER_SPARSE6) || defined(DORY2_BUNDLE_SPARSE6)
                 const uint word_index = lane < 24u ? lane : (scale_base - code_base) / 4u + lane - 24u;
@@ -289,7 +329,13 @@ static inline void dory2_sparse_down_rows(
     uint tile, uint lane, uint sg)
 {
     const uint2 required = reinterpret_cast<device const uint2*>(packed + 96u * DOWN_TILE_BYTES)[tile];
+#ifdef DORY2_PACKET_SPARSE6
+    const uint sub = tile % 4u;
+    const uint slab = (tile / 4u) * 4u * DOWN_TILE_BYTES;
+    device const uchar *p = packed + slab;
+#else
     device const uchar *p = packed + tile * DOWN_TILE_BYTES;
+#endif
 #ifdef DORY2_SERIAL_SPARSE6
     constexpr uint groups = 16u;
 #else
@@ -303,14 +349,23 @@ static inline void dory2_sparse_down_rows(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup const ushort *d = shared_d;
 #else
+#ifdef DORY2_PACKET_SPARSE6
+    device const half *d = reinterpret_cast<device const half*>(
+        p + 4u * DOWN_D_OFFSET + sub * (48u * 64u));
+#else
     device const half *d = reinterpret_cast<device const half*>(p + DOWN_D_OFFSET);
+#endif
 #endif
     // One or two complete columns per SIMD group. The reduction order
     // within each column stays identical for either scratch pitch.
     #pragma clang loop unroll(full)
     for (uint i = 0; i < 32u / groups; ++i) {
         const uint col = sg + groups * i;
-        partial[col * partial_pitch + lane] = dory2_sparse_down_lane(p, x, masks, d, required, col, lane);
+        partial[col * partial_pitch + lane] = dory2_sparse_down_lane(p, x, masks, d, required,
+#ifdef DORY2_PACKET_SPARSE6
+                                                                      sub,
+#endif
+                                                                      col, lane);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // Transpose back before simd_sum to keep the dense FP32 reduction.
@@ -331,7 +386,7 @@ static inline void dory2_sparse_down_rows(
 // The cooperative reader needs the full 32-column group. Without the
 // explicit limit the M2 Max compiler can cap it at 832 threads, causing
 // the host to discard the optional sparse cache. Paired columns use 512.
-#if defined(DORY2_GATHER_SPARSE6) && !defined(DORY2_SERIAL_SPARSE6)
+#if (defined(DORY2_GATHER_SPARSE6) || defined(DORY2_PACKET_SPARSE6)) && !defined(DORY2_SERIAL_SPARSE6)
 [[max_total_threads_per_threadgroup(1024)]]
 #endif
 kernel void dory2_sparse_down(
@@ -349,7 +404,7 @@ kernel void dory2_sparse_down(
 #endif
 }
 
-#if defined(DORY2_GATHER_SPARSE6) && !defined(DORY2_SERIAL_SPARSE6)
+#if (defined(DORY2_GATHER_SPARSE6) || defined(DORY2_PACKET_SPARSE6)) && !defined(DORY2_SERIAL_SPARSE6)
 [[max_total_threads_per_threadgroup(1024)]]
 #endif
 kernel void dory2_sparse_down_residual(

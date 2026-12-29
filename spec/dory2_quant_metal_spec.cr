@@ -49,8 +49,20 @@ require "spec"
   {% end %}
 
   # Reassemble the logical word independently of the shader's pointer arithmetic.
-  private def qsparse_word(tile : Pointer(UInt8), lane : Int32, block : Int32, slot : Int32, part : Int32) : UInt32
-    {% if flag?(:dory2_bundle_sparse6) %}
+  private def qsparse_word(base : Pointer(UInt8), stride : Int64, tile_index : Int32, lane : Int32, block : Int32, slot : Int32, part : Int32) : UInt32
+    tile = base + tile_index * stride
+    {% if flag?(:dory2_packet_sparse6) %}
+      # Four tiles have the same activation mask. Decode the slab from the
+      # logical tile number, independently of the GPU's base pointers.
+      slab = base + (tile_index // 4) * (4 * stride)
+      sub = tile_index % 4
+      scale = 8 * (slot // 8) + (slot % 8) // 4 + 2 * part
+      frame = (block // 2) * 32 + scale * 2 + block % 2
+      codes = slab + (frame * 4 + slot % 4) * 384 + sub * 96
+      scales = slab + 4 * 48 * 32 * 192 + frame * 128 + sub * 32
+      codes.as(UInt16*)[lane].to_u32 | (codes[64 + lane].to_u32 << 16) |
+        (scales[lane].to_u32 << 24)
+    {% elsif flag?(:dory2_bundle_sparse6) %}
       # A frame holds four adjacent slots with the same physical scale.
       frame = (block // 2) * 32 + (8 * (slot // 8) + (slot % 8) // 4 + 2 * part) * 2 + block % 2
       codes = tile + frame * 416 + (slot % 4) * 96
@@ -849,10 +861,11 @@ require "spec"
           enc.dispatch_threadgroups({96, 48, 1}, {32, 1, 1})
         end
         tail = packed.contents.as(UInt8*) + packed_bytes
-        tile = packed.contents.as(UInt8*) + packed_bytes // 96
+        packed_base = packed.contents.as(UInt8*)
+        stride = packed_bytes // 96
         signed = {{ flag?(:dory2_signed_sparse6) }}
         64.times do |row|
-          word = qsparse_word(packed.contents.as(UInt8*) + (row // 32) * (packed_bytes // 96), row % 32, 0, 0, 0)
+          word = qsparse_word(packed_base, stride, row // 32, row % 32, 0, 0, 0)
           (word >> 24).should eq(255 - row)
           4.times do |i|
             field = ((word >> (6 * i)) & 63).to_i
@@ -861,8 +874,12 @@ require "spec"
           end
         end
         sign_bits = signed ? 0x00820820_u32 : 0_u32
-        complete = tile + packed_bytes // 96
-        multipliers = (complete + packed_bytes // 96 - 48 * 32 * 2).as(UInt16*)
+        {% if flag?(:dory2_packet_sparse6) %}
+          # Tile two is the penultimate multiplier array in the first slab.
+          multipliers = (packed_base + 4 * stride - 2 * 48 * 32 * 2).as(UInt16*)
+        {% else %}
+          multipliers = (packed_base + 3 * stride - 48 * 32 * 2).as(UInt16*)
+        {% end %}
         (32 * 48).times do |i|
           lane, block = i // 48, i % 48
           multipliers[block * 32 + lane].should eq(i + 1)
@@ -880,11 +897,11 @@ require "spec"
               code = ((lo >> (4 * (section // 2))) & 15) | (((hi >> (2 * section)) & 3) << 4)
               expected_word |= code.to_u32 << (6 * j)
             end
-            actual = qsparse_word(complete, lane, block, slot, section) ^ sign_bits
+            actual = qsparse_word(packed_base, stride, 2, lane, block, slot, section) ^ sign_bits
             raise "Sparse word mismatch row #{lane} block #{block} part #{part}" unless actual == expected_word
           end
         end
-        qsparse_word(tile, 0, 1, 0, 0).should eq(0x82000007_u32 ^ sign_bits)
+        qsparse_word(packed_base, stride, 1, 0, 1, 0, 0).should eq(0x82000007_u32 ^ sign_bits)
         256.times do |i|
           half = i // 128
           section = (i // 32) % 4
@@ -892,13 +909,13 @@ require "spec"
           lo = probe[64 * half + 32 * (section % 2) + col]
           hi = probe[128 + 32 * half + col]
           code = ((lo >> (4 * (section // 2))) & 15) | (((hi >> (2 * section)) & 3) << 4)
-          word = qsparse_word(tile, 21, 33, 8 * half + col // 4, section) ^ sign_bits
+          word = qsparse_word(packed_base, stride, 1, 21, 33, 8 * half + col // 4, section) ^ sign_bits
           ((word >> (6 * (col % 4))) & 63).should eq(code)
           (word >> 24).should eq(probe[192 + i // 16])
         end
         scale_bytes = 48 * 32 * 2
         last_word = 0x81000000_u32 | 1 | (18 << 6) | (35 << 12) | (52 << 18)
-        qsparse_word(tail - packed_bytes // 96, 31, 47, 15, 3).should eq(last_word ^ sign_bits)
+        qsparse_word(packed_base, stride, 95, 31, 47, 15, 3).should eq(last_word ^ sign_bits)
         (tail - scale_bytes).as(UInt16*)[46 * 32 + 31].should eq(0xfe01_u16)
         guard.all? { |v| v == 0xa5_u8 }.should be_true
         required = Slice.new(tail.as(UInt32*), 192)

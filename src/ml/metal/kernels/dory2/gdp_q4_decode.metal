@@ -8,6 +8,9 @@
 #if defined(DORY2_GDP_MIXED_FAST) && (defined(DORY2_GDP_PLANE) || defined(DORY2_GDP_SLIM))
 #error "Mixed GDP needs native Q6_K V weights"
 #endif
+#if defined(DORY2_GDP_SLIM_SIMD) && !defined(DORY2_GDP_SLIM)
+#error "SIMD GDP metadata requires the slim Q6_K V layout"
+#endif
 #if defined(DORY2_GDP_Q4_UNIFORM) && (defined(DORY2_GDP_Q4_HEADER_BCAST) || \
     defined(DORY2_WAVE_GDP) || defined(DORY2_GDP_COMPACT) || defined(DORY2_ZIP_GDP) || \
     defined(DORY2_PAIR_GDP) || DORY2_GDP_Q4_ROWS != 2)
@@ -533,6 +536,9 @@ static inline void dory2_v_q6_packed(
 #ifdef DORY2_GDP_SLIM
             uint omitted_scale = 0u;
 #endif
+#ifdef DORY2_GDP_SLIM_SIMD
+            ushort slim_scale_word = 0u;
+#endif
 #ifdef DORY2_GDP_PLANE
             if (Plane) {
                 const uint wave = i / 2u;
@@ -551,7 +557,28 @@ static inline void dory2_v_q6_packed(
                 p = row_base + i * 192u;
                 scale_bytes = row_base + DORY2_GDP_SLIM_Q6_CODES_BYTES + i * 15u;
                 d_bytes = row_base + DORY2_GDP_SLIM_Q6_D_OFFSET + i * 2u;
+#ifdef DORY2_GDP_SLIM_SIMD
+                // Both block parities share the same packed index byte. Lane
+                // zero owns that byte. Every lane consumes the broadcast so
+                // the two nibble decodes stay converged at the scale shuffles.
+                uint packed_index = 0u;
+                if (lane == 0u) packed_index = uint(row_base[DORY2_GDP_SLIM_Q6_INDEX_OFFSET + i / 2u]);
+                packed_index = simd_broadcast(packed_index, 0u);
+                omitted_scale = (uint(lane) & 1u) != 0u ? packed_index >> 4u : packed_index & 0x0fu;
+                // Even/odd block parities form one aligned 30-byte scale
+                // pair. Lanes 0..14 load its 15 aligned halfwords once. Per
+                // block pair within one V row this requests 30 scale bytes,
+                // 4 d bytes, and one shared index byte. Native requests 192
+                // metadata bytes and the original Slim path requests 216
+                // because lanes repeat scale, d, and index reads. These are
+                // source-level requests, not a claim about DRAM transactions.
+                device const uchar* pair_scales = row_base + DORY2_GDP_SLIM_Q6_CODES_BYTES + (i - ix) * 15u;
+                if (uint(lane) < 15u) {
+                    slim_scale_word = *reinterpret_cast<device const ushort*>(pair_scales + uint(lane) * 2u);
+                }
+#else
                 omitted_scale = dory2_gdp_slim_q6_scale_index(row_base, i);
+#endif
             } else
 #endif
             {
@@ -602,10 +629,36 @@ static inline void dory2_v_q6_packed(
 #endif
 #ifdef DORY2_GDP_SLIM
             if (Slim) {
+#ifdef DORY2_GDP_SLIM_SIMD
+                // Every lane executes all four converged shuffles. An omitted
+                // scale uses a safe in-range word index and contributes 0x80.
+                const uint s_index0 = is + 0u;
+                const uint s_index1 = is + 2u;
+                const uint s_index2 = is + 4u;
+                const uint s_index3 = is + 6u;
+                const bool omit0 = s_index0 == omitted_scale;
+                const bool omit1 = s_index1 == omitted_scale;
+                const bool omit2 = s_index2 == omitted_scale;
+                const bool omit3 = s_index3 == omitted_scale;
+                const uint scale_offset0 = ix * 15u + (omit0 ? 0u : (s_index0 < omitted_scale ? s_index0 : s_index0 - 1u));
+                const uint scale_offset1 = ix * 15u + (omit1 ? 0u : (s_index1 < omitted_scale ? s_index1 : s_index1 - 1u));
+                const uint scale_offset2 = ix * 15u + (omit2 ? 0u : (s_index2 < omitted_scale ? s_index2 : s_index2 - 1u));
+                const uint scale_offset3 = ix * 15u + (omit3 ? 0u : (s_index3 < omitted_scale ? s_index3 : s_index3 - 1u));
+                const ushort word0 = simd_shuffle(slim_scale_word, ushort(scale_offset0 / 2u));
+                const ushort word1 = simd_shuffle(slim_scale_word, ushort(scale_offset1 / 2u));
+                const ushort word2 = simd_shuffle(slim_scale_word, ushort(scale_offset2 / 2u));
+                const ushort word3 = simd_shuffle(slim_scale_word, ushort(scale_offset3 / 2u));
+                const uint byte0 = omit0 ? 0x80u : (uint(word0) >> ((scale_offset0 & 1u) * 8u)) & 0xffu;
+                const uint byte1 = omit1 ? 0x80u : (uint(word1) >> ((scale_offset1 & 1u) * 8u)) & 0xffu;
+                const uint byte2 = omit2 ? 0x80u : (uint(word2) >> ((scale_offset2 & 1u) * 8u)) & 0xffu;
+                const uint byte3 = omit3 ? 0x80u : (uint(word3) >> ((scale_offset3 & 1u) * 8u)) & 0xffu;
+                sc = as_type<char4>(byte0 | (byte1 << 8u) | (byte2 << 16u) | (byte3 << 24u));
+#else
                 sc = char4(dory2_gdp_slim_q6_scale(scale_bytes, omitted_scale, is + 0u),
                            dory2_gdp_slim_q6_scale(scale_bytes, omitted_scale, is + 2u),
                            dory2_gdp_slim_q6_scale(scale_bytes, omitted_scale, is + 4u),
                            dory2_gdp_slim_q6_scale(scale_bytes, omitted_scale, is + 6u));
+#endif
             } else
 #endif
             {
@@ -632,7 +685,21 @@ static inline void dory2_v_q6_packed(
 #ifdef DORY2_GDP_MIXED_FAST
             const half d = packed_d[row];
 #else
-            const half d = *reinterpret_cast<device const half*>(d_bytes);
+#ifdef DORY2_GDP_SLIM_SIMD
+            half d;
+            if (Slim) {
+                // Lanes 0 and 1 each read one block-parity d value. Every
+                // lane executes the matching shuffle at this converged point.
+                ushort d_bits = 0u;
+                if (uint(lane) == ix) d_bits = *reinterpret_cast<device const ushort*>(d_bytes);
+                d_bits = simd_shuffle(d_bits, ushort(ix));
+                d = as_type<half>(d_bits);
+            } else {
+                d = *reinterpret_cast<device const half*>(d_bytes);
+            }
+#else
+            half d = *reinterpret_cast<device const half*>(d_bytes);
+#endif
 #endif
             acc[row] += d * (sums[0] * sc[0] + sums[1] * sc[1] + sums[2] * sc[2] + sums[3] * sc[3]);
         }
