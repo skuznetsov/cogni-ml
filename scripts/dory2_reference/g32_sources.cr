@@ -20,8 +20,14 @@ module Dory2Reference::G32::Sources
   MANTISSA      = "#define DORY2_G32_MANTISSA 1\n" + STREAM
   STRIPE        = "#define DORY2_G32_STRIPE 1\n" + MANTISSA
   READ_AHEAD    = {{ flag?(:dory2_g32_read_ahead) }}
-  private SIX_BODY      = (READ_AHEAD ? "#define DORY2_G32_READ_AHEAD 1\n" : "") + "#define DORY2_G32_SIX 1\n" + STRIPE
-  TRANSITION    = "#define DORY2_G32_TRANSITION 1\n" + SIX_BODY
+  private PACKED_G32    = {{ flag?(:dory2_packed_g32) }}
+  {% if flag?(:dory2_packed_g32) && (flag?(:dory2_six_mask) || flag?(:dory2_six_fold) || flag?(:dory2_six_slim)) %}
+    {% raise "dory2_packed_g32 requires the default G32 Six Stripe layout" %}
+  {% end %}
+  private SIX_BASE = (READ_AHEAD ? "#define DORY2_G32_READ_AHEAD 1\n" : "") +
+                     "#define DORY2_G32_SIX 1\n" + STRIPE
+  private SIX_BODY      = (PACKED_G32 ? "#define DORY2_PACKED_G32 1\n" : "") + SIX_BASE
+  TRANSITION    = "#define DORY2_G32_TRANSITION 1\n" + SIX_BASE
   PALETTE       = "#define DORY2_G32_PALETTE 1\n" + STRIPE
   private DENSE_PREFIX  = "#define DORY2_G32_MANTISSA 1\n#define DORY2_G32_STREAM 1\n" + LINEAR_PREFIX
   private DENSE_SUFFIX  = "\n" + COMPACT_BODY + "\n#define DORY2_G32_PAIRED 1\n" + FIVE_BODY
@@ -39,8 +45,8 @@ module Dory2Reference::G32::Sources
   {% if flag?(:dory2_six_mask) && (flag?(:dory2_six_fold) || flag?(:dory2_six_slim)) %}
     {% raise "dory2_six_mask is incompatible with dory2_six_fold and dory2_six_slim" %}
   {% end %}
-  SIX_MASK = "#define DORY2_G32_SIX_MASK 1\n" + SIX_PREFIX + SIX_BODY
-  SIX_FOLD = "#define DORY2_G32_SIX_FOLD 1\n#define DORY2_G32_TRANSITION 1\n" + SIX_PREFIX + SIX_BODY
+  SIX_MASK = "#define DORY2_G32_SIX_MASK 1\n" + SIX_PREFIX + SIX_BASE
+  SIX_FOLD = "#define DORY2_G32_SIX_FOLD 1\n#define DORY2_G32_TRANSITION 1\n" + SIX_PREFIX + SIX_BASE
   SIX      = if {{ flag?(:dory2_six_mask) }}
                SIX_MASK
              elsif {{ flag?(:dory2_six_fold) }}

@@ -584,6 +584,8 @@ require "spec"
   # Compile the native layout in every configuration. Packed layouts have
   # their own tests and intentionally bypass the paired native-row schedule.
   private QPAIR_SOURCE =
+    ({{ flag?(:dory2_packed_q4) }} ? "#define DORY2_PACKED_Q4 1\n" : "") +
+    ({{ flag?(:dory2_packed_q6) }} ? "#define DORY2_PACKED_Q6 1\n" : "") +
     ({{ flag?(:dory2_zip_up) }} ? "#define DORY2_ZIP_UP 1\n" : "") +
     ({{ flag?(:dory2_zip_gdp) }} ? "#define DORY2_ZIP_GDP 1\n" : "") +
     ({{ flag?(:dory2_fast_q4) }} ? "#define DORY2_FAST_Q4 1\n" : "") +
@@ -1202,7 +1204,7 @@ require "spec"
               prefix.size.should eq(ML::Dory2::Metal::Ops::DRAFT_VOCAB * 4)
               op.project("output.weight", input, expected)
               target_op.project("output.weight", input, target)
-              expected_pipeline = {{ flag?(:dory2_fast_q6) }} ? "dory2_mv_q6_k_packed" : "simd_mv_q6k_f32_packed"
+              expected_pipeline = {{ flag?(:dory2_fast_q6) || flag?(:dory2_packed_q6) }} ? "dory2_mv_q6_k_packed" : "simd_mv_q6k_f32_packed"
               target_op.encoder.dory2_spec_pipeline_name.should eq(expected_pipeline)
               strict_op.project("output.weight", input, strict)
               strict_op.encoder.dory2_spec_pipeline_name.should eq("simd_mv_q6k_f32")

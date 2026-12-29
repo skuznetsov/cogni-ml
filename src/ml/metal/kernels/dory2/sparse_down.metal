@@ -21,6 +21,15 @@ using namespace metal;
      defined(DORY2_GATHER_SPARSE6) || defined(DORY2_BUNDLE_SPARSE6))
 #error "Residual fast6 requires first-active expanded four-way sparse6 planes"
 #endif
+#if defined(DORY2_PACKED_Q6) && \
+    (!defined(DORY2_FIRST_SPARSE6) || !defined(DORY2_PLANE_SPARSE6) || \
+     defined(DORY2_COMPACT_SPARSE6) || defined(DORY2_SERIAL_SPARSE6) || \
+     defined(DORY2_SHARED_SPARSE_D) || defined(DORY2_PLANE_BASE_SPARSE6) || \
+     defined(DORY2_GATHER_SPARSE6) || defined(DORY2_BUNDLE_SPARSE6) || \
+     defined(DORY2_PACKET_SPARSE6) || defined(DORY2_SIGNED_SPARSE6) || \
+     defined(DORY2_RESIDUAL_FAST6))
+#error "Packed Q6 dot requires first-active expanded four-way sparse6 planes"
+#endif
 
 // The default layout stores 64 words per original Q6_K block: four
 // six-bit codes plus their signed scale. Compact mode stores the same
@@ -53,6 +62,20 @@ static inline uint dory2_sparse6_code_group(uint sg, uint k, uint g) {
 #else
     return (sg * 24u + k) * 4u + g;
 #endif
+}
+#endif
+
+#ifdef DORY2_PACKED_Q6
+// Inject the six-bit fields into binary16 mantissas. Spacing at 1024 is
+// one, so subtracting 1056 produces exact signed codes in [-32, 31].
+// Keep the running sum and all products in their original FP32 order.
+static inline float dory2_sparse6_packed_dot(uint q, float4 y, float sum) {
+    const ushort4 fields = ushort4(q, q >> 6u, q >> 12u, q >> 18u) & ushort4(63u);
+    const half4 biased = as_type<half4>(fields | ushort4(0x6400u));
+    const float4 codes = float4(biased - half4(1056.f));
+    #pragma clang loop unroll(full)
+    for (uint l = 0; l < 4u; ++l) sum += y[l] * codes[l];
+    return sum;
 }
 #endif
 
@@ -297,6 +320,9 @@ static inline float dory2_sparse_down_lane(
                 sc[j] = char(q >> 24u);
 #endif
                 const float4 y = v[8u * g];
+#ifdef DORY2_PACKED_Q6
+                sums[j] = dory2_sparse6_packed_dot(q, y, sums[j]);
+#else
 #ifdef DORY2_SIGNED_SPARSE6
                 const int4 codes = int4(
                     as_type<int>(q << 26u) >> 26,
@@ -311,6 +337,7 @@ static inline float dory2_sparse_down_lane(
                 #pragma clang loop unroll(full)
                 for (uint l = 0; l < 4u; ++l)
                     sums[j] += y[l] * (int((q >> (6u * l)) & 63u) - 32);
+#endif
 #endif
             }
         }

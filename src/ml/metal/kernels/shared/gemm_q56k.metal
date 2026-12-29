@@ -650,6 +650,38 @@ kernel void embed_q6k_f32_from_token_ids_scaled(
 constant short MV6_NSG = 2;
 constant short MV6_NR0 = 1;
 
+#if defined(DORY2_FAST_Q6) || defined(DORY2_PACKED_Q6)
+// The 210-byte Q6_K stride permits halfword loads, including odd blocks.
+static inline uint q56k_fast_load4(device const uint8_t* p) {
+    const ushort2 halves = ushort2(*reinterpret_cast<device const packed_ushort2*>(p));
+    return as_type<uint>(halves);
+}
+#endif
+
+#ifdef DORY2_PACKED_Q6
+// Adding 96 maps each unsigned code to [96, 159] without a carry into
+// the next byte. Flipping bit 7 then gives four signed codes in [-32, 31].
+// In particular, a zero-point correction never moves across an FP32 sum.
+static inline char4 q56k_center4(uint codes) {
+    return as_type<char4>((codes + 0x60606060u) ^ 0x80808080u);
+}
+
+static inline float4 q56k_packed_dot4(uint a, uint b, uint h, thread const float* y) {
+    const char4 q0 = q56k_center4((a & 0x0f0f0f0fu) | ((h & 0x03030303u) << 4u));
+    const char4 q1 = q56k_center4((b & 0x0f0f0f0fu) | ((h & 0x0c0c0c0cu) << 2u));
+    const char4 q2 = q56k_center4(((a >> 4u) & 0x0f0f0f0fu) | (h & 0x30303030u));
+    const char4 q3 = q56k_center4(((b >> 4u) & 0x0f0f0f0fu) | ((h & 0xc0c0c0c0u) >> 2u));
+    float4 sums = 0.f;
+    FOR_UNROLL for (short l = 0; l < 4; ++l) {
+        sums[0] += y[4*l + 0] * float(q0[l]);
+        sums[1] += y[4*l + 1] * float(q1[l]);
+        sums[2] += y[4*l + 2] * float(q2[l]);
+        sums[3] += y[4*l + 3] * float(q3[l]);
+    }
+    return sums;
+}
+#endif
+
 #ifdef DORY2_FAST_Q6
 // The 210-byte Q6_K stride guarantees only two-byte alignment. Read each
 // four-code window as two packed halfwords so the fast path stays valid for
@@ -660,11 +692,6 @@ struct Q56KFastCodes4 {
     char4 q2;
     char4 q3;
 };
-
-static inline uint q56k_fast_load4(device const uint8_t* p) {
-    const ushort2 halves = ushort2(*reinterpret_cast<device const packed_ushort2*>(p));
-    return as_type<uint>(halves);
-}
 
 static inline Q56KFastCodes4 q56k_fast_unpack4(uint a, uint b, uint h) {
     Q56KFastCodes4 q;
@@ -683,10 +710,12 @@ static inline void simd_mv_q6k_f32_rows(
     uint in_dim, uint out_dim, uint batch, uint3 tgpig, ushort tiisg, ushort sgitg,
     device const float* gate = nullptr)
 {
+#if !defined(DORY2_PACKED_Q6) && !defined(DORY2_FAST_Q6)
     constexpr uint8_t kmask1 = 0x03;
     constexpr uint8_t kmask2 = 0x0C;
     constexpr uint8_t kmask3 = 0x30;
     constexpr uint8_t kmask4 = 0xC0;
+#endif
 
     const uint nb = in_dim / Q56K_QK_K;
     const uint first_row = (tgpig.x * Groups + sgitg) * Rows;
@@ -743,6 +772,10 @@ static inline void simd_mv_q6k_f32_rows(
             }
             device const half    * dh = &blk->d;
 
+#ifdef DORY2_PACKED_Q6
+            const float4 sums = q56k_packed_dot4(
+                q56k_fast_load4(q1), q56k_fast_load4(q2), q56k_fast_load4(qh), yl);
+#else
             float4 sums = {0.f, 0.f, 0.f, 0.f};
             FOR_UNROLL for (short l = 0; l < 4; ++l) {
 #ifdef DORY2_FAST_Q6
@@ -757,6 +790,7 @@ static inline void simd_mv_q6k_f32_rows(
                 sums[3] += yl[4*l + 3] * ((int8_t)((q2[l]  >> 4) | ((qh[l] & kmask4) >> 2)) - 32);
 #endif
             }
+#endif
 
             sumf[row] += dh[0] * (sums[0] * sc[0] + sums[1] * sc[1] +
                                   sums[2] * sc[2] + sums[3] * sc[3]);
@@ -795,6 +829,10 @@ using Q6KMatVec = void(device const uint8_t*, device const float*, device float*
 #ifdef DORY2_FAST_Q6
 // Dory compiles a separate source for the packed path. Do not publish
 // the shared GEMV names from it. The pipeline cache is keyed by name.
+template [[host_name("dory2_mv_q6_k_packed")]] kernel Q6KMatVec simd_mv_q6k_f32_impl<true>;
+#elif defined(DORY2_PACKED_Q6)
+// The new transform has distinct cache keys for packed and plain scale reads.
+template [[host_name("dory2_mv_q6_k_plain")]] kernel Q6KMatVec simd_mv_q6k_f32_impl<false>;
 template [[host_name("dory2_mv_q6_k_packed")]] kernel Q6KMatVec simd_mv_q6k_f32_impl<true>;
 #else
 template [[host_name("simd_mv_q6k_f32")]] kernel Q6KMatVec simd_mv_q6k_f32_impl<false>;

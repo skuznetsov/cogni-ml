@@ -40,19 +40,19 @@ module ML::Dory2::Metal
     private GDP_PREFIX         = (GDP_DECODE_THREADS == 128 ? "#define DORY2_GDP_QUAD 1\n" : "") +
                                  (DecodeUnpack::SOLO_UP ? "#define DORY2_SOLO_UP 1\n" : "") +
                                  (DecodeUnpack::SOLO_GDP ? "#define DORY2_SOLO_GDP 1\n" : "")
-    private GDP_MIXED_PREFIX  = DecodeUnpack::GDP_MIXED_FAST ? "#define DORY2_GDP_MIXED_FAST 1\n" : ""
+    private GDP_MIXED_PREFIX   = DecodeUnpack::GDP_MIXED_FAST ? "#define DORY2_GDP_MIXED_FAST 1\n" : ""
     private GDP_UNIFORM_PREFIX = DecodeUnpack::GDP_Q4_UNIFORM ? "#define DORY2_GDP_Q4_UNIFORM 1\n" : ""
-    private GDP_HDR_PREFIX  = DecodeUnpack::GDP_HDR_BCAST ? "#define DORY2_GDP_Q4_HEADER_BCAST 1\n" : ""
-    private GDP_VECX_PREFIX = DecodeUnpack::GDP_VECX ? "#define DORY2_GDP_VECX 1\n" : ""
-    private GDP_TILE_PREFIX = DecodeUnpack::GDP_TILE ? "#define DORY2_GDP_TILE 1\n" : ""
-    private Q4_PREFIX       = DecodeUnpack::Q4 ? "#define DORY2_FAST_Q4 1\n" : ""
-    private Q6_PREFIX       = DecodeUnpack::Q6 ? "#define DORY2_FAST_Q6 1\n" : ""
+    private GDP_HDR_PREFIX     = DecodeUnpack::GDP_HDR_BCAST ? "#define DORY2_GDP_Q4_HEADER_BCAST 1\n" : ""
+    private GDP_VECX_PREFIX    = DecodeUnpack::GDP_VECX ? "#define DORY2_GDP_VECX 1\n" : ""
+    private GDP_TILE_PREFIX    = DecodeUnpack::GDP_TILE ? "#define DORY2_GDP_TILE 1\n" : ""
+    private Q4_PREFIX          = DecodeUnpack::Q4 ? "#define DORY2_FAST_Q4 1\n" : ""
+    private Q6_PREFIX          = DecodeUnpack::Q6 ? "#define DORY2_FAST_Q6 1\n" : ""
 
     private SOURCE       = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/decoder.metal") }} + "\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_gqa.metal") }}
     private BF16         = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/projection.metal") }}
     private Q4_MV        = {{ read_file("#{__DIR__}/../../../metal/kernels/shared/gemm_q4k.metal") }}
     private Q6_MV        = {{ read_file("#{__DIR__}/../../../metal/kernels/shared/gemm_q56k.metal") }}
-    private Q6_DECODE_MV = Q6_PREFIX + Q6_MV
+    private Q6_DECODE_MV = DecodeUnpack::PACKED_Q6_PREFIX + Q6_PREFIX + Q6_MV
     private LUT8_MV      = Q4_MV + "\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/lut8_up.metal") }}
     {% if flag?(:dory2_gdp_compact) %}
       private GDP_FORMAT = "#define DORY2_GDP_COMPACT 1\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_compact.metal") }} + "\n"
@@ -77,7 +77,7 @@ module ML::Dory2::Metal
     private DOT_PREFIX = (DecodeUnpack::DOT_Q4 ? "#define DORY2_DOT_Q4 1\n" : "") +
                          (DecodeUnpack::BYTE_Q4 ? "#define DORY2_BYTE_Q4 1\n" : "") +
                          (DecodeUnpack::REUSE_Q4 ? "#define DORY2_REUSE_Q4 1\n" : "")
-    private GDP_MV    = Q4_PREFIX + Q4_MV + "\n" + Q6_DECODE_MV + "\n" + GDP_PREFIX + GDP_MIXED_PREFIX + GDP_UNIFORM_PREFIX + GDP_HDR_PREFIX + GDP_VECX_PREFIX + GDP_TILE_PREFIX + GDP_FORMAT + GDP_V_FORMAT + ROWS_PREFIX + WAVE_PREFIX + ZIP_PREFIX + PAIR_PREFIX + DOT_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
+    private GDP_MV    = DecodeUnpack::PACKED_Q4_PREFIX + Q4_PREFIX + Q4_MV + "\n" + Q6_DECODE_MV + "\n" + GDP_PREFIX + GDP_MIXED_PREFIX + GDP_UNIFORM_PREFIX + GDP_HDR_PREFIX + GDP_VECX_PREFIX + GDP_TILE_PREFIX + GDP_FORMAT + GDP_V_FORMAT + ROWS_PREFIX + WAVE_PREFIX + ZIP_PREFIX + PAIR_PREFIX + DOT_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
     private QUANT_MM  = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/quant_prefill.metal") }}
     private FLASH     = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_prefill.metal") }}
     private FLASH_GQA = "#define DORY2_GQA_PREFILL 1\n" + FLASH
@@ -506,6 +506,9 @@ module ML::Dory2::Metal
           elsif !@strict_prefill && ((DecodeUnpack::Q6 && count == 1) || (width == 12288 && rows == 3072) ||
                 (count == 1 && width == 3072 && rows == 131072))
             set_simd_pipeline(DecodeUnpack::Q6_MV, Q6_DECODE_MV, 64)
+          elsif DecodeUnpack::PACKED_Q6 && !@strict_prefill && count == 1
+            # Cache entries are keyed by name. Keep the strict projection separate.
+            set_simd_pipeline("dory2_mv_q6_k_plain", Q6_DECODE_MV, 64)
           else
             set_simd_pipeline("simd_mv_q6k_f32", Q6_MV, 64)
           end

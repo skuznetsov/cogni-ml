@@ -21,6 +21,14 @@ static inline float dory2_g32_tail_slot(
     const float4 y1 = *reinterpret_cast<device const float4*>(y + 4u);
     const float4 y2 = *reinterpret_cast<device const float4*>(y + 16u);
     const float4 y3 = *reinterpret_cast<device const float4*>(y + 20u);
+#ifdef DORY2_PACKED_G32
+    if (linear) {
+        const float qdot = dory2_g32_packed_q4_dot(q, y0, y1, y2, y3);
+        const float xsum = (dot(float4(1.f), y0) + dot(float4(1.f), y1)) +
+                           (dot(float4(1.f), y2) + dot(float4(1.f), y3));
+        return (d * float(sc)) * qdot - (dm * float(mn)) * xsum;
+    }
+#endif
     float4 lo0, lo1, hi0, hi1;
     if (linear) {
         dory2_g32_linear_word(q.x, lo0, hi0);

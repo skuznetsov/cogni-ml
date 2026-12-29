@@ -175,6 +175,22 @@ static inline void q4k_unpack_scales(ushort a, ushort b, ushort c, thread ushort
 // words per integer operation. Keep the four FP32 sums in their original
 // order, including the 1/256 and 1/16 compensations in the caller.
 static inline float4 q4k_dot_packed(uint2 bits, thread const float* y) {
+#ifdef DORY2_PACKED_Q4
+    // Split eight bytes with two masks. Keep the upper nibble in place
+    // (16 * code) and restore the odd bytes' 256 factor once per sum.
+    // This power-of-two shift is exact for normal-range Dory activations.
+    const uint2 low = bits & 0x0f0f0f0fu;
+    const uint2 high = bits & 0xf0f0f0f0u;
+    float4 acc = 0.f;
+    FOR_UNROLL for (short i = 0; i < 2; ++i) {
+        const uchar4 lo = as_type<uchar4>(low[i]);
+        const uchar4 hi = as_type<uchar4>(high[i]);
+        acc += float4(y[4*i], y[4*i+1], y[4*i+8], y[4*i+9]) * float4(uchar4(lo.xy, hi.xy));
+        acc += float4(y[4*i+2], y[4*i+3], y[4*i+10], y[4*i+11]) * float4(uchar4(lo.zw, hi.zw));
+    }
+    acc.yw *= 256.f;
+    return acc;
+#else
     const ushort4 a = as_type<ushort4>(bits & 0x000f000fu);
     const ushort4 b = as_type<ushort4>(bits & 0x0f000f00u);
     const ushort4 c = as_type<ushort4>(bits & 0x00f000f0u);
@@ -187,6 +203,7 @@ static inline float4 q4k_dot_packed(uint2 bits, thread const float* y) {
         acc[3] += y[2*i + 9] * d[i];
     }
     return acc;
+#endif
 }
 
 // Packed modes require an 8-byte-aligned block. Grouped GDP keeps the

@@ -26,6 +26,9 @@
 #if defined(DORY2_DOT_Q4) && (defined(DORY2_BYTE_Q4) || defined(DORY2_REUSE_Q4))
 #error "Dory2 half-widened Q4 and byte/reuse Q4 are mutually exclusive"
 #endif
+#if defined(DORY2_PACKED_Q4) && (defined(DORY2_DOT_Q4) || defined(DORY2_BYTE_Q4) || defined(DORY2_REUSE_Q4))
+#error "Dory2 ushort-vector Q4 and half/byte/reuse Q4 are mutually exclusive"
+#endif
 #if defined(DORY2_ZIP_UP) && (defined(DORY2_WAVE_UP) || defined(DORY2_PAIR_UP) || DORY2_UP_Q4_ROWS != 2)
 #error "Dory2 zip up requires the native two-row projection"
 #endif
@@ -606,6 +609,7 @@ static inline void dory2_v_q6_packed(
 #endif
             }
 #endif
+#ifndef DORY2_PACKED_Q6
 #ifdef DORY2_FAST_Q6
             const Q56KFastCodes4 codes = q56k_fast_unpack4(a, b, h);
             const char4 q0 = codes.q0;
@@ -617,6 +621,7 @@ static inline void dory2_v_q6_packed(
             const uchar4 q1 = as_type<uchar4>((b & 0x0f0f0f0fu) | ((h & 0x0c0c0c0cu) << 2));
             const uchar4 q2 = as_type<uchar4>(((a >> 4) & 0x0f0f0f0fu) | (h & 0x30303030u));
             const uchar4 q3 = as_type<uchar4>(((b >> 4) & 0x0f0f0f0fu) | ((h & 0xc0c0c0c0u) >> 2));
+#endif
 #endif
 #ifdef DORY2_GDP_MIXED_FAST
             const char4 sc = packed_sc[row];
@@ -668,6 +673,9 @@ static inline void dory2_v_q6_packed(
                            *(device const char*)(scale_bytes + is + 6u));
             }
 #endif
+#ifdef DORY2_PACKED_Q6
+            const float4 sums = q56k_packed_dot4(a, b, h, yl);
+#else
             float4 sums = float4(0.f);
             FOR_UNROLL for (short l = 0; l < 4; ++l) {
 #ifdef DORY2_FAST_Q6
@@ -682,6 +690,7 @@ static inline void dory2_v_q6_packed(
                 sums[3] += yl[4*l + 3] * (int(q3[l]) - 32);
 #endif
             }
+#endif
 #ifdef DORY2_GDP_MIXED_FAST
             const half d = packed_d[row];
 #else

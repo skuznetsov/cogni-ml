@@ -175,11 +175,36 @@ static inline uint2 dory2_g32_codes(device const uchar* row, uint group, uint pa
     return *reinterpret_cast<device const uint2*>(row + DORY2_G32_CODES + 16u * group + 8u * part);
 }
 
+#ifdef DORY2_PACKED_G32
+// Dot directly from the two packed words. Keep each pair of dot products and
+// the final addition in the same FP32 order as the native Six implementation,
+// while shortening the lifetime of the four unpacked uchar4 temporaries.
+static inline float dory2_g32_packed_q4_dot(uint2 q,
+                                             float4 y0, float4 y1,
+                                             float4 y2, float4 y3) {
+    const float low =
+        dot(float4(as_type<uchar4>(q.x & 0x0f0f0f0fu)), y0) +
+        dot(float4(as_type<uchar4>(q.y & 0x0f0f0f0fu)), y1);
+    const float high =
+        dot(float4(as_type<uchar4>((q.x >> 4u) & 0x0f0f0f0fu)), y2) +
+        dot(float4(as_type<uchar4>((q.y >> 4u) & 0x0f0f0f0fu)), y3);
+    return low + high;
+}
+#endif
+
 static inline float dory2_g32_linear_term(
     uint2 q, device const float* x, uint part, float2 scales, uint desc, uint id) {
     const uint sc = desc & 63u, mn = (desc >> 6u) & 63u;
     const float d = simd_shuffle(scales.x, ushort(id >> 3u));
     const float dm = simd_shuffle(scales.y, ushort(id >> 3u));
+    device const float* y = x + 32u * id + 8u * part;
+    const float4 y0 = *reinterpret_cast<device const float4*>(y);
+    const float4 y1 = *reinterpret_cast<device const float4*>(y + 4u);
+    const float4 y2 = *reinterpret_cast<device const float4*>(y + 16u);
+    const float4 y3 = *reinterpret_cast<device const float4*>(y + 20u);
+#ifdef DORY2_PACKED_G32
+    const float qdot = dory2_g32_packed_q4_dot(q, y0, y1, y2, y3);
+#else
 #ifdef DORY2_G32_U16
     float4 lo0, lo1, hi0, hi1;
     dory2_g32_linear_word(q.x, lo0, hi0);
@@ -190,13 +215,9 @@ static inline float dory2_g32_linear_term(
     const uchar4 hi0 = as_type<uchar4>((q.x >> 4u) & 0x0f0f0f0fu);
     const uchar4 hi1 = as_type<uchar4>((q.y >> 4u) & 0x0f0f0f0fu);
 #endif
-    device const float* y = x + 32u * id + 8u * part;
-    const float4 y0 = *reinterpret_cast<device const float4*>(y);
-    const float4 y1 = *reinterpret_cast<device const float4*>(y + 4u);
-    const float4 y2 = *reinterpret_cast<device const float4*>(y + 16u);
-    const float4 y3 = *reinterpret_cast<device const float4*>(y + 20u);
     const float qdot = (dot(float4(lo0), y0) + dot(float4(lo1), y1)) +
                        (dot(float4(hi0), y2) + dot(float4(hi1), y3));
+#endif
     const float xsum = (dot(float4(1.f), y0) + dot(float4(1.f), y1)) +
                        (dot(float4(1.f), y2) + dot(float4(1.f), y3));
     return (d * float(sc)) * qdot - (dm * float(mn)) * xsum;

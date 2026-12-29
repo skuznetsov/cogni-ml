@@ -8137,6 +8137,138 @@ DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 10000 spec \
   --release "${flags[@]}" spec/dory2_quant_metal_spec.cr --link-flags "$LINK"
 ```
 
+## Packed dot products across Dory decode
+
+This experiment changes the arithmetic that consumes packed weights on
+both passes. It keeps the resident bytes, scale and minimum corrections,
+Gaussian levels, activation precision, row schedules and sparse masks.
+Three switches allow separate measurements and a combined build.
+
+* `-Ddory2_packed_q4` masks two words into low and high nibbles.
+  Four FP32 streams keep their original order. The odd streams recover
+  their factor of 256 once per sum. This power-of-two rescaling assumes
+  normal-range intermediate values. Sparse Q4_K uses two ordered masked
+  halfwords. No activation is quantized.
+* `-Ddory2_packed_q6` centers four six-bit codes with one packed add
+  and XOR. Each byte stays in [96, 159] before the sign flip, so no
+  carry can enter its neighbor. Mixed GDP and the ordinary and head
+  projections use this path. Expanded sparse FFN down inserts four
+  codes into half mantissas at 1,024 and subtracts 1,056 exactly.
+  Products and accumulation remain FP32. The flag requires first-active
+  four-way unsigned planes. Distinct Metal function names keep the
+  strict Q6_K oracle out of the decode pipeline cache entries.
+* `-Ddory2_packed_g32` converts the linear nibbles directly into vectors
+  in Six FFN up, including the linear portion of the final mixed wave.
+  It preserves the grouping of FP32 dot products and leaves Gaussian
+  groups and the 1,840-byte row unchanged. This flag applies only to
+  the reference Six implementation.
+
+The combined build changes 12 compute pipelines covering 297 dispatches
+per greedy step in this graph. FFN up accounts for 21 Q4_K and 12 Six
+calls. Other calls include the 34 GDP inputs, 72 ordinary Q4_K
+projections, 124 adapter projections, 31 sparse down projections and
+three Q6_K projections including the head. There is no draft.
+
+The captured offline g14s compute sections match the parent revision
+`e1ef362e` byte for byte in all 16 audited pipelines with the new
+switches off. The four pack and mask pipelines also match in the
+combined build. Some pipelines grew while others shrank. Sizes
+below describe the compiler output in bytes. They do not predict the
+direction of a latency change.
+
+| Pipeline | Six control | All three |
+| --- | ---: | ---: |
+| Q4_K FFN up | 5,624 | 5,658 |
+| G32 Six FFN up | 8,364 | 8,252 |
+| Pure Q4_K GDP input | 2,976 | 2,990 |
+| Mixed Q6_K GDP input | 5,794 | 5,448 |
+| Q6_K sparse residual | 1,550 | 1,548 |
+| Q6_K ordinary projection | 1,402 | 1,146 |
+| Q6_K head | 1,456 | 1,204 |
+
+### Device measurements
+
+On M2 Max each process ran a warmup and three separate 160-step greedy
+repeats on the same 50-token code prompt. A launch and each repeat
+required three GPU idle readings at or below 10%. Only the fastest
+eligible repeat per build counts. The raw active-time-weighted clock
+had to reach 1,370 MHz with at least 70% telemetry coverage and 70%
+GPU activity. Wall time includes command submission and gaps. Native
+Q4_K_M generated its own token sequence. Stage profiles were separate
+processes with Metal timestamps and their own qualifying repeats.
+
+| Build | Best tok/s | GPU MHz | GPU active | Best profile MHz | FFN up ms | FFN down ms | GDP input ms | 297 calls ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Six control | 85.162 | 1393.60 | 100.0% | 1397.64 | 2.4227 | 2.4281 | 2.8929 | 10.7119 |
+| Packed Q4_K | 82.093 | 1396.44 | 100.0% | 1398.00 | 2.5570 | 2.4432 | 3.0816 | 11.2826 |
+| Packed Q6_K | 85.831 | 1391.50 | 100.0% | 1398.00 | 2.4280 | 2.3948 | 2.9035 | 10.6819 |
+| Packed G32 | 84.869 | 1377.48 | 100.0% | 1389.33 | 2.5231 | 2.4318 | 2.9219 | 10.8731 |
+| All three | 82.158 | 1387.21 | 100.0% | 1398.00 | 2.6252 | 2.3985 | 3.0677 | 11.2622 |
+| Native Q4_K_M | 87.610 | 1378.83 | 100.0% | — | — | — | — | — |
+
+Packed Q6_K led Six by 0.79% when comparing best wall repeats. In the
+forward series the best rates were 85.831 versus 84.901 tok/s at
+1,391.50 and 1,391.37 MHz. Reversing the launch order narrowed the
+gap to 85.229 versus 85.162 tok/s at 1,380.33 and 1,393.60 MHz.
+Five of nine Q6_K repeats and two of nine Six repeats qualified.
+These maxima support a small lead on this run. They do not establish
+a stable improvement across workloads.
+
+The Q6_K profile reduced sparse down and residual time together from
+1.8176 to 1.7855 ms per token. The head moved from 0.8967 to 0.8950 ms
+despite the smaller compute section. The combined build lost time on
+FFN up and GDP input. Keep all three switches opt-in.
+
+The best Q6_K wall repeat took 11.6508 ms per token. Metal command
+intervals covered 99.385% of the wall time, with 0.093 ms of gaps
+across all 160 steps. These intervals measure queue coverage. SIMD occupancy remains unknown.
+Reaching 90 tok/s requires saving another 0.5397 ms per token. Even
+removing every uncovered interval from that repeat would fall short.
+
+### Arithmetic and output checks
+
+The three host configurations passed 59 examples each. Five device
+builds passed 14 quantization examples each. Both G32 builds passed
+the three-example suite including a direct, finite, bitwise comparison
+with the original Six decoder on 4,096 inputs. Eighteen incompatible
+flag combinations failed the intended build guards. Corrupting the
+low byte of the Q6_K centering constant in a separate build caused
+a full-logit mismatch on the first code row.
+
+The four candidates, control and parent each matched the greedy IDs
+and 42,205,184 FP32 logits against frozen Six on code and prose.
+All eight resident G32 weight digests matched.
+
+Each candidate also reproduced the per-prompt Six scores on both
+frozen BF16 panels. These 32 prompts cover 1,852 scored positions.
+Six had lower mean KL than Q4_K_M (0.02443609 versus 0.02504385)
+and won 18 of 32 prompts on KL. The relative change was −2.427%
+with a 95% paired prompt bootstrap interval of [−6.702%, +1.592%].
+Top-1 agreement with BF16 was 1,753 versus 1,756 positions, a
+difference of −0.162 percentage points [−0.597, +0.268]. Both
+intervals include zero. The packed paths preserved the tested Six
+outputs. Superiority over Q4_K_M remains unproven.
+
+Use the bridge and model paths above. Drop the last three flags to
+restore the Six control. Add back one switch at a time to isolate it.
+Check the raw outputs, teacher scores and clocks again after any change
+to the model, GPU, compiler, graph, prompt, or decoding policy.
+
+```sh
+s=scripts/dory2_reference
+flags=(-Ddory2_first_sparse6 -Ddory2_plane_sparse6
+       -Ddory2_packed_q4 -Ddory2_packed_q6 -Ddory2_packed_g32)
+scripts/run_safe.sh "$(command -v crystal)" 240 9000 spec "${flags[@]}" \
+  --link-flags "$LINK" spec/dory2_packed_{q4,q6}_spec.cr \
+  spec/dory2_{sparse_layout,gdp_plane,q4_schedule,sparse_tile,gdp_tile,q4_wave,q4_zip,gdp_compact,gdp_slim}_spec.cr \
+  "$s"/g32_{command_spans,stage_clock,stage_labels,six_fold,six_slim}_spec.cr
+for test in spec/dory2_quant_metal_spec.cr "$s"/g32_packed_dot_spec.cr
+do
+  DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 10000 spec \
+    --release "${flags[@]}" "$test" --link-flags "$LINK"
+done
+```
+
 ## Checks
 
 ```sh

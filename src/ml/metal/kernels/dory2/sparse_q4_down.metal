@@ -93,6 +93,15 @@ kernel void dory2_sparse_q4_down_mask(
 static inline float4 dory2_q4_word_acc(
     float4 acc, uint word, device const float *y)
 {
+#ifdef DORY2_PACKED_Q4
+    // Each halfword feeds four independent sums. Keep the nibble
+    // positions and the first/second product order of the dense dot.
+    const ushort4 masks = ushort4(0x000fu, 0x0f00u, 0x00f0u, 0xf000u);
+    const float4 first = float4(y[0], y[1], y[32], y[33]);
+    const float4 second = float4(y[2], y[3], y[34], y[35]);
+    acc += first * float4(ushort4(ushort(word)) & masks);
+    acc += second * float4(ushort4(ushort(word >> 16u)) & masks);
+#else
     const ushort2 a = as_type<ushort2>(word & 0x000f000fu);
     const ushort2 b = as_type<ushort2>(word & 0x0f000f00u);
     const ushort2 c = as_type<ushort2>(word & 0x00f000f0u);
@@ -115,6 +124,7 @@ static inline float4 dory2_q4_word_acc(
         acc[2] += y[2u * i + 32u] * c[i];
         acc[3] += y[2u * i + 33u] * d[i];
     }
+#endif
 #endif
     return acc;
 }
