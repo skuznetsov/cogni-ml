@@ -100,7 +100,7 @@ require "spec"
 
   private QUP_ROWS   = ML::Dory2::Metal::DecodeUnpack::UP_ROWS
   private QGDP_ROWS  = ML::Dory2::Metal::DecodeUnpack::GDP_ROWS
-  private QUP_SIMDS  = {{ flag?(:dory2_solo_up) ? 1 : 2 }}
+  private QUP_SIMDS  = {{ flag?(:dory2_up_trio) ? 3 : (flag?(:dory2_up_quad) ? 4 : (flag?(:dory2_solo_up) ? 1 : 2)) }}
   private QGDP_SIMDS = {{ flag?(:dory2_solo_gdp) ? 1 : (flag?(:dory2_gdp_quad) ? 4 : 2) }}
 
   private alias QR = ML::Dory2::Metal::Rows
@@ -598,6 +598,10 @@ require "spec"
     ({{ flag?(:dory2_gdp_mixed_fast) }} ? "#define DORY2_GDP_MIXED_FAST 1\n" : "") +
     ({{ flag?(:dory2_gdp_q4_uniform) }} ? "#define DORY2_GDP_Q4_UNIFORM 1\n" : "") +
     ({{ flag?(:dory2_gdp_q4_header_bcast) }} ? "#define DORY2_GDP_Q4_HEADER_BCAST 1\n" : "") +
+    ({{ flag?(:dory2_up_trio) }} ? "#define DORY2_UP_TRIO 1\n" : "") +
+    ({{ flag?(:dory2_up_quad) }} ? "#define DORY2_UP_QUAD 1\n" : "") +
+    ({{ flag?(:dory2_gdp_weave) || flag?(:dory2_gdp_weave_pair) }} ? "#define DORY2_GDP_WEAVE 1\n" : "") +
+    ({{ flag?(:dory2_gdp_weave_pair) }} ? "#define DORY2_GDP_WEAVE_PAIR 1\n" : "") +
     ({{ flag?(:dory2_solo_up) }} ? "#define DORY2_SOLO_UP 1\n" : "") +
     ({{ flag?(:dory2_solo_gdp) }} ? "#define DORY2_SOLO_GDP 1\n" : "") +
     ({{ flag?(:dory2_gdp_quad) }} ? "#define DORY2_GDP_QUAD 1\n" : "") +
@@ -1774,8 +1778,9 @@ require "spec"
                                      else
                                        14720 // QGDP_ROWS
                                      end
-                        op.encoder.dory2_spec_groups.should eq({n, simd_tiles // QGDP_SIMDS, 1})
-                        op.encoder.dory2_spec_threads.should eq({32 * QGDP_SIMDS, 1, 1})
+                        simds = index == 0 && {{ flag?(:dory2_gdp_weave_pair) }} ? 4 : QGDP_SIMDS
+                        op.encoder.dory2_spec_groups.should eq({n, simd_tiles // simds, 1})
+                        op.encoder.dory2_spec_threads.should eq({32 * simds, 1, 1})
                       end
                       qcheck_tile(op, n, "dory2_gdp_#{dtype}_mm_64x128_tiled")
                     elsif n == 64 || n == 128 || n == panel_probe

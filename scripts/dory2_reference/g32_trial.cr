@@ -471,6 +471,9 @@ module ML::Dory2::Metal
         end
       end
       @weights.count_g32(name, input.count)
+      # Every G32 SIMD group owns one row. Only Six Stripe can change
+      # the number of independent groups sharing a threadgroup.
+      threads = @weights.g32_six? ? G32Sources::SIX_THREADS : 64
       case weight.size
       when Dory2Reference::G32::PRIME_BYTES
         raise "Misaligned G32 prime input" unless input.storage.offset % 16 == 0
@@ -481,14 +484,14 @@ module ML::Dory2::Metal
       when Dory2Reference::G32::TRANSITION_BYTES
         raise "Misaligned G32 transition input" unless input.storage.offset % 16 == 0
         if @weights.g32_six?
-          set_simd_pipeline("dory2_g32_six_up", G32Sources::SIX, 64)
+          set_simd_pipeline("dory2_g32_six_up", G32Sources::SIX, threads)
         else
           set_simd_pipeline("dory2_g32_transition_up", G32Sources::TRANSITION, 64)
         end
       when Dory2Reference::G32::STRIPE_BYTES
         raise "Misaligned G32 stripe input" unless input.storage.offset % 16 == 0
         if @weights.g32_six?
-          set_simd_pipeline("dory2_g32_six_up", G32Sources::SIX, 64)
+          set_simd_pipeline("dory2_g32_six_up", G32Sources::SIX, threads)
         else
           set_simd_pipeline("dory2_g32_stripe_up", G32Sources::STRIPE, 64)
         end
@@ -523,7 +526,7 @@ module ML::Dory2::Metal
         raise "Misaligned G32 direct input" unless input.storage.offset % 16 == 0
         # Direct and Six Mask have the same stride but incompatible records.
         if @weights.g32_six? && Dory2Reference::G32::SIX_MASK_ENABLED
-          set_simd_pipeline("dory2_g32_six_up", G32Sources::SIX, 64)
+          set_simd_pipeline("dory2_g32_six_up", G32Sources::SIX, threads)
         elsif @weights.g32_direct?
           set_simd_pipeline("dory2_g32_direct_up", G32Sources::DIRECT, 64)
         else
@@ -532,7 +535,7 @@ module ML::Dory2::Metal
       when Dory2Reference::G32::COMPACT_BYTES
         raise "Misaligned G32 compact input" unless input.storage.offset % 16 == 0
         if @weights.g32_six?
-          set_simd_pipeline("dory2_g32_six_up", G32Sources::SIX, 64)
+          set_simd_pipeline("dory2_g32_six_up", G32Sources::SIX, threads)
         elsif @weights.g32_paired?
           set_simd_pipeline("dory2_g32_paired_up", G32Sources::PAIRED, 64)
         elsif @weights.g32_u16?
@@ -550,7 +553,7 @@ module ML::Dory2::Metal
       weight.bind(@encoder, 0)
       input.storage.bind(@encoder, 1)
       output.storage.bind(@encoder, 2, ML::Metal::BufferAccess::Write)
-      @encoder.dispatch_threadgroups({input.count, 6144, 1}, {64, 1, 1})
+      @encoder.dispatch_threadgroups({input.count, 12288 // (threads // 32), 1}, {threads, 1, 1})
     end
   end
 end

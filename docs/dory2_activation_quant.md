@@ -8590,6 +8590,182 @@ The measurement applies to this M2 Max, build, model, G32 selection,
 prompts and greedy policy. Repeat the device, quality and timing checks
 before transferring the conclusion to a different configuration.
 
+## SIMD scheduling for FFN up and mixed GDP input
+
+### Layout and controls
+
+The preceding direct-addressing experiment changed how weights were stored.
+This experiment keeps the native Q4_K rows, 1,840-byte G32 Six Stripe rows,
+Q6_K V and the existing sparse down layout. We changed which SIMD groups
+share a threadgroup and which tile each group visits. A faster wall run alone
+cannot establish that a new schedule accelerates its projection. We also
+time the projection on identical inputs.
+
+| Projection | Calls per token | SIMD groups per call | Control threadgroups | Alternative threadgroups |
+| --- | ---: | ---: | ---: | --- |
+| Native Q4_K FFN up | 21 | 6,144 | 3,072 | 2,048 at 96 threads or 1,536 at 128 |
+| Six Stripe FFN up | 12 | 12,288 | 6,144 | 4,096 at 96 threads |
+| GDP with Q6_K V | 17 | 5,824 | 2,912 | 2,912 interleaved or 1,456 paired |
+| All-Q4_K GDP | 17 | 7,360 | 3,680 | Unchanged |
+
+Each SIMD group owns two native up rows or one Six row. The new up grids
+cover all 12,288 rows with no tail, reduction change or additional barrier.
+The mixed GDP grid has 1,536 six-row V tiles and 1,376 four-row Q4_K tiles
+in K, Q, Z, alpha and beta order. Alternating V and Q4_K tiles leaves a
+contiguous tail of 160 V tiles. The paired grid maps four SIMD groups
+to two logical tiles, including 80 V/V pairs at the end. Each pair keeps its
+original lane indices. The all-Q4_K kernel still uses two SIMD groups.
+
+The joint build selects both 96-thread up kernels and the 64-thread GDP
+interleave. The rebuilt control matched the retained Six + packed Q6 binary
+on all 16 offline g14s compute sections. In each new build only the intended
+sections changed. Offline code size and GPU active time do not measure
+SIMD occupancy. Changing the grid preserves the total number of SIMD
+groups and logical weight bytes.
+
+### Full graph
+
+Each wall process generated 160 greedy tokens per repeat with both Dory
+passes, no drafting and no timestamp samples inside commands. A separate
+instrumented process per build measured the stages. Each process used
+one warmup and three timed repeats. The fastest complete qualifying repeat
+wins within each category. The stage columns come from the same profile
+for a given row. A profile does not supply wall throughput.
+
+We serialized the GPU processes and required three fresh device utilization
+readings at or below 10% before each launch and timed repeat. CPU utilization
+was unrestricted. Active-time-weighted GPU frequency must be at least
+1,370 MHz before rounding, with at least 70% timing coverage and 70%
+active time. Native Q4_K_M follows its own greedy trajectory. The other
+builds share the same Six token IDs and final FP32 logit digest.
+
+| Build | Best tok/s | GPU MHz | GPU active | Best profile MHz | FFN up ms | FFN down ms | GDP input ms | 297 calls ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Retained Six + packed Q6 | 85.402 | 1398.00 | 100.0% | 1398.00 | 2.4498 | 2.4023 | 2.9372 | 10.7699 |
+| Rebuilt Six + packed Q6 | 85.603 | 1398.00 | 100.0% | 1398.00 | 2.4256 | 2.3910 | 2.8945 | 10.6643 |
+| Native up / 96 | 85.954 | 1397.89 | 99.8% | 1398.00 | 2.4426 | 2.3874 | 2.9129 | 10.6990 |
+| Mixed GDP / 64 | 85.547 | 1398.00 | 100.0% | 1398.00 | 2.4645 | 2.4082 | 2.9903 | 10.8765 |
+| Native up / 128 | 85.852 | 1386.80 | 100.0% | 1398.00 | 2.4317 | 2.3906 | 2.9012 | 10.6835 |
+| Mixed GDP / 128 | 85.387 | 1398.00 | 100.0% | 1398.00 | 2.4684 | 2.4137 | 3.0057 | 10.9128 |
+| Six up / 96 | 86.358 | 1388.37 | 100.0% | 1397.84 | 2.4464 | 2.3921 | 2.9259 | 10.7381 |
+| Both up / 96 plus mixed GDP / 64 | 85.003 | 1370.94 | 100.0% | 1398.00 | 2.4431 | 2.3921 | 2.9400 | 10.7512 |
+| Native Q4_K_M | 87.905 | 1398.00 | 100.0% | — | — | — | — | — |
+
+Of 78 wall repeats, 70 qualified. Seven ran below the frequency floor
+and one had no usable clock reading. Of 24 profiles, 23 qualified. The
+remaining profile ran below the floor. The maximum utilization in the
+preflight samples for these runs was 8%. The last column sums 297 timed
+matrix and adapter calls per token. Some of those calls also contribute
+to the three stage columns. The sum excludes other dispatches and host time.
+
+Six at 96 threads had the fastest candidate wall result, 0.882% above
+the rebuilt control. At 1,398 MHz the best Six at 96 threads was 85.741
+tok/s versus 85.603 for the control. Its own 12 calls took 1.0651 ms in
+the best complete profile versus 1.0604 ms in the control. For native up,
+the 21 calls took 1.3798 ms at 96 threads and 1.3716 ms at 128 versus
+1.3652 ms in the control. Mixed GDP took 1.6950 ms interleaved and
+1.7072 ms paired versus 1.6278 ms contiguous. The wall advantage does
+not establish a faster projection. All alternatives remain opt-in.
+
+The best candidate took 11.5797 ms per token. Reaching 90 tok/s would
+require saving another 0.4686 ms. In the control, dividing logical weight
+bytes per step by the corresponding kernel times gives 255.9 GB/s for Six,
+326.6 for native up, 341.4 for all-Q4_K GDP and 341.9 for mixed GDP.
+These ratios include decode cost and say nothing directly about physical
+DRAM traffic. Processing the same Six bytes at the native up rate would
+save about 0.230 ms in that profile. Even that hypothetical gain would
+cover only part of the gap. The next discriminating test should separate
+Six index and decode work from weight loads at fixed launch geometry.
+
+### Isolated projections
+
+We replayed each captured Metal library in a separate process, once in
+forward order and once in reverse. Each process used one warmup and three
+timed repeats, subject to the same idle and clock gates. A native repeat
+ran 12,288 calls over eight weight sets with a fixed synthetic input.
+A Six repeat ran 12,000 calls over 12 layer visits with captured inputs.
+The two sweeps used identical weights and activations within each family.
+Times are GPU microseconds per call. The clock is for the winning repeat.
+
+| Projection | Threads | First sweep | Reverse sweep | Best GPU MHz |
+| --- | ---: | ---: | ---: | ---: |
+| Q4_K up | 64 | 60.1814 | 60.6480 | 1391.90 |
+| Q4_K up | 96 | 60.9459 | 60.8557 | 1394.61 |
+| Q4_K up | 128 | 60.4880 | 60.2800 | 1392.72 |
+| Six up | 64 | 81.8548 | 83.5389 | 1388.36 |
+| Six up | 96 | 81.9164 | 82.6117 | 1390.43 |
+| Mixed GDP, contiguous | 64 | 90.5443 | 90.8473 | 1398.00 |
+| Mixed GDP, interleaved | 64 | 93.7302 | 92.7819 | 1398.00 |
+| Mixed GDP, paired | 128 | 92.5481 | 93.1517 | 1398.00 |
+
+The 128-thread Q4_K and 96-thread Six schedules won the reverse sweep
+but lost the first. The fastest qualifying call in each family still used
+the original geometry. Both ways of interleaving V lost in both sweeps.
+All projection output digests matched within a family. As negative controls,
+we skipped tile zero in separate copies of the 96-thread Q4_K, paired GDP
+and 96-thread Six shaders. Each run failed at the first unwritten float.
+
+### Correctness and BF16 comparison
+
+Eight build configurations passed 85 host examples each. The plain and
+joint builds also passed nine focused examples each, seven shared with
+the host suite. The combined reproduction command below passed all 87
+examples. Thirty incompatible flag combinations failed compilation as
+expected. Seven Metal builds passed 14 quantized projection examples
+each. The control and joint builds passed ten G32 examples each with
+a 102-row fixture covering every stream boundary. Joint and paired GDP
+also passed the six-layer V overlay test.
+
+The retained binary, rebuilt control and six variants each matched the
+Six reference bit for bit on 42,205,184 FP32 logits and all greedy token
+IDs across a code and a story prompt. These comparisons used eight Six
+matrices and 646,755,072 bytes of resident sparse Q6_K weights. They
+check preservation of the existing quantized model.
+
+For the separate comparison with BF16 we added 16 prompts to 48 retained
+ones. On the 915 new teacher-forced positions, Six and Q4_K_M both
+matched BF16 top-1 on 849. The joint, paired GDP and 128-thread native up
+builds reproduced all Six per-prompt scores on this panel. The 64 distinct
+prompt token sequences yielded 3,733 positions. Both models matched 3,519
+top-1 decisions. Six had lower KL on 39 prompts, with mean KL 0.02585461
+versus 0.02625625 for Q4_K_M. The relative change was −1.530% with a
+paired prompt bootstrap 95% interval of [−4.096%, +0.896%] from 20,000
+draws. The interval includes zero. The observed lower KL does not establish
+higher accuracy than Q4_K_M.
+
+### Reproduction
+
+Use the bridge and model paths above. The control flags are
+`-Ddory2_first_sparse6 -Ddory2_plane_sparse6 -Ddory2_packed_q6`.
+Add one of `-Ddory2_up_trio`, `-Ddory2_up_quad`, `-Ddory2_six_trio`,
+`-Ddory2_gdp_weave` or `-Ddory2_gdp_weave_pair` to isolate a variant.
+The following flags select the joint experiment. Run one GPU test at a
+time on an idle device. Set `DORY2_GDP_V_DIR` to the six-layer selection
+for the GDP overlay spec only.
+
+```sh
+s=scripts/dory2_reference
+flags=(-Ddory2_first_sparse6 -Ddory2_plane_sparse6 -Ddory2_packed_q6
+       -Ddory2_up_trio -Ddory2_six_trio -Ddory2_gdp_weave)
+scripts/run_safe.sh "$(command -v crystal)" 240 9000 spec --link-flags "$LINK" \
+  "${flags[@]}" spec/dory2_packed_*_spec.cr \
+  spec/dory2_{sparse_layout,gdp_plane,q4_schedule,up_trio,gdp_weave,sparse_tile,gdp_tile,q4_wave,q4_zip,gdp_compact,gdp_slim,q4_short,q4_fixed,q4_direct}_spec.cr \
+  "$s"/g32_{command_spans,stage_clock,stage_labels,six_fold,six_slim,six_lag,six_direct,six_trio}_spec.cr
+for test in spec/dory2_quant_metal_spec.cr "$s"/{g32_split,gdp_v_trial}_metal_spec.cr
+do
+  DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 10000 spec \
+    --release "${flags[@]}" "$test" --link-flags "$LINK"
+done
+```
+
+For timing, build `profile_g32_commands.cr` and `profile_g32_stages.cr`
+with the same flags. Link the stage profiler with the counter object
+from `profile_graph.mm` as above. Use the same Six subset and fixed prompt
+for every schedule. For replay, `profile_projections.cr` reads the launch
+width from each captured shader prefix independently. The results apply to
+this M2 Max, Metal compiler, model, selection and greedy trajectory.
+Repeat timing and parity checks when any of those change.
+
 ## Checks
 
 ```sh

@@ -93,6 +93,15 @@ require "./q4_fixed"
 {% if flag?(:dory2_gdp_slim) && flag?(:dory2_gdp_plane) %}
   {% raise "Choose one Q6_K GDP decode layout: slim or plane" %}
 {% end %}
+{% if flag?(:dory2_up_trio) && flag?(:dory2_up_quad) %}
+  {% raise "Choose one FFN up threadgroup size" %}
+{% end %}
+{% if (flag?(:dory2_up_trio) || flag?(:dory2_up_quad)) && (flag?(:dory2_solo_up) || flag?(:dory2_q4_up1) || flag?(:dory2_q4_up4) || flag?(:dory2_wave_up) || flag?(:dory2_zip_up) || flag?(:dory2_short_up) || flag?(:dory2_direct_up)) %}
+  {% raise "Three or four FFN up SIMD groups require native two-row Q4_K" %}
+{% end %}
+{% if (flag?(:dory2_gdp_weave) || flag?(:dory2_gdp_weave_pair)) && (flag?(:dory2_solo_gdp) || flag?(:dory2_gdp_quad) || flag?(:dory2_gdp_tile) || flag?(:dory2_q4_gdp1) || flag?(:dory2_q4_gdp4)) %}
+  {% raise "GDP weave requires two-row Q4_K and its own tile schedule" %}
+{% end %}
 {% if flag?(:dory2_solo_gdp) && flag?(:dory2_gdp_quad) %}
   {% raise "Solo GDP decode and quad GDP decode are mutually exclusive" %}
 {% end %}
@@ -131,6 +140,8 @@ module ML::Dory2::Metal
     GDP_PLANE      = {{ flag?(:dory2_gdp_plane) }}
     GDP_VECX       = {{ flag?(:dory2_gdp_vecx) }}
     GDP_TILE       = {{ flag?(:dory2_gdp_tile) }}
+    GDP_WEAVE      = {{ flag?(:dory2_gdp_weave) || flag?(:dory2_gdp_weave_pair) }}
+    GDP_WEAVE_PAIR = {{ flag?(:dory2_gdp_weave_pair) }}
     SOLO_UP        = {{ flag?(:dory2_solo_up) }}
     SOLO_GDP       = {{ flag?(:dory2_solo_gdp) }}
     UP_ROWS        = {{ flag?(:dory2_q4_up1) ? 1 : (flag?(:dory2_q4_up4) ? 4 : 2) }}
@@ -152,7 +163,7 @@ module ML::Dory2::Metal
     DOT_Q4         = {{ flag?(:dory2_dot_q4) }}
     BYTE_Q4        = {{ flag?(:dory2_byte_q4) }}
     REUSE_Q4       = {{ flag?(:dory2_reuse_q4) }}
-    MODES          = {q4: Q4, q6: Q6, packed_q4: PACKED_Q4, packed_q6: PACKED_Q6, sparse4: SPARSE4, signed6: SIGNED6, compact6: COMPACT6, shared_d: SHARED_D, first6: FIRST6, gdp_tile: GDP_TILE, serial6: SERIAL6, plane6: PLANE6, plane_base6: PLANE_BASE6, residual_fast6: RESIDUAL_FAST6, gdp_mixed_fast: GDP_MIXED_FAST, gdp_slim_simd: GDP_SLIM_SIMD, packet6: PACKET6, gather6: GATHER6, bundle6: BUNDLE6, gdp_plane: GDP_PLANE, gdp_vecx: GDP_VECX, gdp_q4_header_bcast: GDP_HDR_BCAST, gdp_q4_uniform: GDP_Q4_UNIFORM, up_rows: UP_ROWS, gdp_rows: GDP_ROWS, wave_up: WAVE_UP, wave_gdp: WAVE_GDP, wave_broadcast: WAVE_BROADCAST, pair_up: PAIR_UP, pair_gdp: PAIR_GDP, solo_up: SOLO_UP, solo_gdp: SOLO_GDP, byte_q4: BYTE_Q4, reuse_q4: REUSE_Q4, dot_q4: DOT_Q4, zip_up: ZIP_UP, zip_gdp: ZIP_GDP, short_up: SHORT_UP, short_gdp: SHORT_GDP, direct_up: DIRECT_UP, direct_gdp: DIRECT_GDP, fixed_q4: FIXED_Q4}
+    MODES          = {q4: Q4, q6: Q6, packed_q4: PACKED_Q4, packed_q6: PACKED_Q6, sparse4: SPARSE4, signed6: SIGNED6, compact6: COMPACT6, shared_d: SHARED_D, first6: FIRST6, gdp_tile: GDP_TILE, gdp_weave: GDP_WEAVE, gdp_weave_pair: GDP_WEAVE_PAIR, serial6: SERIAL6, plane6: PLANE6, plane_base6: PLANE_BASE6, residual_fast6: RESIDUAL_FAST6, gdp_mixed_fast: GDP_MIXED_FAST, gdp_slim_simd: GDP_SLIM_SIMD, packet6: PACKET6, gather6: GATHER6, bundle6: BUNDLE6, gdp_plane: GDP_PLANE, gdp_vecx: GDP_VECX, gdp_q4_header_bcast: GDP_HDR_BCAST, gdp_q4_uniform: GDP_Q4_UNIFORM, up_rows: UP_ROWS, gdp_rows: GDP_ROWS, wave_up: WAVE_UP, wave_gdp: WAVE_GDP, wave_broadcast: WAVE_BROADCAST, pair_up: PAIR_UP, pair_gdp: PAIR_GDP, solo_up: SOLO_UP, solo_gdp: SOLO_GDP, byte_q4: BYTE_Q4, reuse_q4: REUSE_Q4, dot_q4: DOT_Q4, zip_up: ZIP_UP, zip_gdp: ZIP_GDP, short_up: SHORT_UP, short_gdp: SHORT_GDP, direct_up: DIRECT_UP, direct_gdp: DIRECT_GDP, fixed_q4: FIXED_Q4}
 
     PACKED_Q4_PREFIX = PACKED_Q4 ? "#define DORY2_PACKED_Q4 1\n" : ""
     PACKED_Q6_PREFIX = PACKED_Q6 ? "#define DORY2_PACKED_Q6 1\n" : ""

@@ -76,6 +76,8 @@ begin
             g32_six_direct: mode == "six" && {{ flag?(:dory2_six_direct) }},
             g32_packed_dot: mode == "six" && {{ flag?(:dory2_packed_g32) }},
             unpack: DoryMetal::DecodeUnpack::MODES, gdp_decode_threads: DoryMetal::Ops::GDP_DECODE_THREADS,
+            gdp_mixed_threads: DoryMetal::Ops::GDP_MIXED_THREADS,
+            g32_six_trio: mode == "six" && {{ flag?(:dory2_six_trio) }},
             up_decode_threads: DoryMetal::Ops::UP_DECODE_THREADS,
             decode_payload: owners[mode].decode_payload(session.layout),
             arm: arm, steps: steps, start_ns: start, end_ns: stop, uptime_start_ns: host_start,

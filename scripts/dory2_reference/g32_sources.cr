@@ -26,7 +26,12 @@ module Dory2Reference::G32::Sources
   {% end %}
   private SIX_BASE = (READ_AHEAD ? "#define DORY2_G32_READ_AHEAD 1\n" : "") +
                      "#define DORY2_G32_SIX 1\n" + STRIPE
-  private SIX_BODY      = (PACKED_G32 ? "#define DORY2_PACKED_G32 1\n" : "") + SIX_BASE
+  {% if flag?(:dory2_six_trio) && (flag?(:dory2_six_mask) || flag?(:dory2_six_fold) || flag?(:dory2_six_slim) || flag?(:dory2_six_lag) || flag?(:dory2_six_direct)) %}
+    {% raise "dory2_six_trio requires the default G32 Six Stripe layout" %}
+  {% end %}
+  SIX_THREADS = {{ flag?(:dory2_six_trio) ? 96 : 64 }}
+  private SIX_BODY    = (SIX_THREADS == 96 ? "#define DORY2_G32_SIX_TRIO 1\n" : "") +
+                        (PACKED_G32 ? "#define DORY2_PACKED_G32 1\n" : "") + SIX_BASE
   TRANSITION    = "#define DORY2_G32_TRANSITION 1\n" + SIX_BASE
   PALETTE       = "#define DORY2_G32_PALETTE 1\n" + STRIPE
   private DENSE_PREFIX  = "#define DORY2_G32_MANTISSA 1\n#define DORY2_G32_STREAM 1\n" + LINEAR_PREFIX

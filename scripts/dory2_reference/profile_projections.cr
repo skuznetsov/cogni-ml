@@ -1,6 +1,7 @@
 # Replay native projections or the selected G32 Stripe or Six FFN up visits.
 # bench_projections.py gates each window on fresh device-wide idle samples.
-# Candidate sources must keep the production bindings and grid geometry.
+# Candidates keep the production bindings. Read the selected schedule from
+# each source separately, as the baseline and candidate can use different grids.
 require "./g32_trial"
 
 private alias Dory = ML::Dory2::Metal
@@ -21,10 +22,25 @@ private def ns : Int64
   t.tv_sec.to_i64 * 1_000_000_000 + t.tv_nsec
 end
 
+# The captured library prefixes are produced by Ops and G32::Sources.
+# Preserve the fixed two-row Q4 and one-row Six contracts of this replay.
+private def projection_threads(mode : String, source : String) : Int32
+  case mode
+  when "up"
+    return 96 if source.includes?("#define DORY2_UP_TRIO 1\n")
+    return 128 if source.includes?("#define DORY2_UP_QUAD 1\n")
+  when "six"
+    return 96 if source.includes?("#define DORY2_G32_SIX_TRIO 1\n")
+  when "q6"
+    return 128 if source.includes?("#define DORY2_GDP_WEAVE_PAIR 1\n")
+  end
+  64
+end
+
 # Match Ops#project_rows and Ops#gdp_projections in their single-token decode
 # branches. Direct pipeline selection permits two sources with the same entry
 # point, while the production Ops uses a name-keyed pipeline cache.
-private def encode(mode : String, arm : String, pipe : Metal::ComputePipeline,
+private def encode(mode : String, arm : String, pipe : Metal::ComputePipeline, threads : Int32,
                    input : View, banks : Array(Array(View)), outputs : Array(Array(View)), repeats : Int32) : Metal::CommandBuffer
   raise "wrong pipeline for #{arm}" unless pipe.name == arm
   cmd = Metal::CommandBuffer.new
@@ -39,7 +55,7 @@ private def encode(mode : String, arm : String, pipe : Metal::ComputePipeline,
             weights[0].bind(enc, 0)
             input.slice(i * 3072, 3072).bind(enc, 1)
             outputs[i][0].bind(enc, 2, Metal::BufferAccess::Write)
-            enc.dispatch_threadgroups({1, 6144, 1}, {64, 1, 1})
+            enc.dispatch_threadgroups({1, 12288 // (threads // 32), 1}, {threads, 1, 1})
           elsif mode == "up"
             weights[0].bind(enc, 0)
             input.bind(enc, 1)
@@ -47,14 +63,14 @@ private def encode(mode : String, arm : String, pipe : Metal::ComputePipeline,
             enc.set_value(3072_u32, 3)
             enc.set_value(12288_u32, 4)
             enc.set_value(1_u32, 5)
-            enc.dispatch_threadgroups({1, 3072, 1}, {64, 1, 1})
+            enc.dispatch_threadgroups({1, 12288 // (2 * (threads // 32)), 1}, {threads, 1, 1})
           else
             weights.each_with_index { |weight, j| weight.bind(enc, j) }
             input.bind(enc, 6)
             outputs[i].each_with_index { |view, j| view.bind(enc, 7 + j, Metal::BufferAccess::Write) }
             v_groups = mode == "q6" ? 9216 // 6 : 9216 // 4
             groups = v_groups + (1536 + 512 + 3072 + 96 + 288) // 4
-            enc.dispatch_threadgroups({1, groups, 1}, {64, 1, 1})
+            enc.dispatch_threadgroups({1, groups * 64 // threads, 1}, {threads, 1, 1})
           end
           calls += 1
         end
@@ -173,12 +189,12 @@ private def run(mode : String, projection, single : String?) : Nil
   banks, kernel, baseline, replacement, sizes, values = projection
   raise "candidate equals baseline" if replacement == baseline
   pipes = {} of String => Metal::ComputePipeline
+  threads = {} of String => Int32
   {"base" => baseline, "candidate" => replacement}.each do |arm, source|
     next if single && arm != single
-    pipes[arm] = Metal::ComputePipeline.new(arm, source, kernel)
-  end
-  pipes.each_value do |pipe|
-    unless pipe.thread_execution_width == 32 && pipe.max_total_threads_per_threadgroup >= 64
+    pipe = pipes[arm] = Metal::ComputePipeline.new(arm, source, kernel)
+    threads[arm] = projection_threads(mode, source)
+    unless pipe.thread_execution_width == 32 && pipe.max_total_threads_per_threadgroup >= threads[arm]
       raise "unsupported SIMD geometry"
     end
   end
@@ -200,7 +216,7 @@ private def run(mode : String, projection, single : String?) : Nil
         commands = Array(Metal::CommandBuffer).new
         begin
           (round == 0 ? 1 : command_count).times do
-            commands << encode(mode, arm, pipes[arm], input, banks, outputs, repeats)
+            commands << encode(mode, arm, pipes[arm], threads[arm], input, banks, outputs, repeats)
           end
           puts "await_idle round=#{round} arm=#{arm}"
           STDOUT.flush

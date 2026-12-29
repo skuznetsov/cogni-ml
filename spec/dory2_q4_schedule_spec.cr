@@ -8,7 +8,7 @@ private alias DoryDecode = ML::Dory2::Metal::DecodeUnpack
 # against the six independent projection dimensions.
 private def q4_gdp_schedule(v_q6 : Bool) : Array(Int32)
   rows = DoryDecode::GDP_ROWS
-  threads = DoryOps::GDP_DECODE_THREADS
+  threads = v_q6 ? DoryOps::GDP_MIXED_THREADS : DoryOps::GDP_DECODE_THREADS
   tile = 2 * rows
   v_tiles = v_q6 ? 9216 // 6 : 0
   tiles = v_q6 ? v_tiles + (1536 + 512 + 3072 + 96 + 288) // tile : 14720 // tile
@@ -26,6 +26,16 @@ private def q4_gdp_schedule(v_q6 : Bool) : Array(Int32)
                         {group, simd}
                       end
       logical = (logical % 16) * (tiles // 16) + logical // 16 if {{ flag?(:dory2_gdp_tile) }}
+      if v_q6 && DoryDecode::GDP_WEAVE
+        suffix = tiles - v_tiles
+        logical = if logical >= 2 * suffix
+                    logical - suffix
+                  elsif logical.even?
+                    logical // 2
+                  else
+                    v_tiles + logical // 2
+                  end
+      end
       if v_q6 && logical < v_tiles
         first = (logical * 2 + lane) * 3
         count = 3
@@ -66,7 +76,10 @@ describe "Dory2 native Q4_K decode schedule" do
     DoryDecode::MODES[:gdp_q4_uniform].should eq({{ flag?(:dory2_gdp_q4_uniform) }})
     DoryDecode::MODES[:gdp_q4_header_bcast].should eq({{ flag?(:dory2_gdp_q4_header_bcast) }})
     DoryDecode::MODES[:plane_base6].should eq({{ flag?(:dory2_plane_base_sparse6) }})
-    DoryOps::UP_DECODE_THREADS.should eq({{ flag?(:dory2_solo_up) ? 32 : 64 }})
+    DoryDecode::MODES[:gdp_weave].should eq({{ flag?(:dory2_gdp_weave) || flag?(:dory2_gdp_weave_pair) }})
+    DoryDecode::MODES[:gdp_weave_pair].should eq({{ flag?(:dory2_gdp_weave_pair) }})
+    DoryOps::UP_DECODE_THREADS.should eq({{ flag?(:dory2_up_trio) ? 96 : (flag?(:dory2_up_quad) ? 128 : (flag?(:dory2_solo_up) ? 32 : 64)) }})
+    DoryOps::GDP_MIXED_THREADS.should eq({{ flag?(:dory2_gdp_weave_pair) }} ? 128 : DoryOps::GDP_DECODE_THREADS)
     DoryOps::GDP_DECODE_THREADS.should eq({{ flag?(:dory2_gdp_quad) ? 128 : (flag?(:dory2_solo_gdp) ? 32 : 64) }})
   end
 
@@ -77,8 +90,7 @@ describe "Dory2 native Q4_K decode schedule" do
     seen = Array(Int32).new(12288, 0)
     groups.times do |group|
       (threads // 32).times do |simd|
-        logical, lane = threads == 32 ? {group // 2, group % 2} : {group, simd}
-        first = (logical * 2 + lane) * rows
+        first = (group * (threads // 32) + simd) * rows
         rows.times { |r| seen[first + r] += 1 }
       end
     end

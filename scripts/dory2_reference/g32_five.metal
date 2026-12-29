@@ -224,7 +224,16 @@ kernel void dory2_g32_five_up(
     , uint3 grid [[threadgroups_per_grid]]
 #endif
     ) {
-    const uint token = group.x, row_index = group.y * 2u + uint(simd);
+#ifdef DORY2_G32_SIX_TRIO
+#if !defined(DORY2_G32_SIX) || !defined(DORY2_G32_STRIPE) || defined(DORY2_G32_TRANSITION) || \
+    defined(DORY2_G32_SIX_DIRECT) || defined(DORY2_G32_SIX_LAG) || defined(DORY2_G32_SIX_MASK)
+#error "Three SIMD groups require Six Stripe without per-group scratch arrays"
+#endif
+    constexpr uint rows_per_group = 3u;
+#else
+    constexpr uint rows_per_group = 2u;
+#endif
+    const uint token = group.x, row_index = group.y * rows_per_group + uint(simd);
 #ifdef DORY2_G32_DIRECT
     device const uchar* row = weights + size_t(row_index) * 1792u;
     const Dory2G32IDs ids = dory2_g32_direct_ids(row);

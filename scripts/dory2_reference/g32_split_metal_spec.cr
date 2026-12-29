@@ -37,14 +37,14 @@ require "../../src/ml/metal/process_lease"
     0x3f491a06_u32, 0x3f8408fb_u32, 0x3fb45dcf_u32, 0x4007469a_u32,
   ]
 
-  # Construct 98 rows (two per threadgroup). A permutation scatters each
+  # The first 98 rows cover every stream boundary. A permutation scatters each
   # row's linear groups through the native blocks. Both inputs share weights.
-  private def g32_fixture
+  private def g32_fixture(rows = 98)
     random = Random.new(523_u64)
     x = Array(Float32).new(3072) { random.rand(-255..255) / 256_f32 }
-    raw = Bytes.new(98 * 1728, 0_u8)
-    dots = Array(Float64).new(98, 0.0)
-    98.times do |r|
+    raw = Bytes.new(rows * 1728, 0_u8)
+    dots = Array(Float64).new(rows, 0.0)
+    rows.times do |r|
       96.times do |id|
         block = id // 8
         g = id % 8
@@ -87,12 +87,12 @@ require "../../src/ml/metal/process_lease"
         end
       end
     end
-    packed = Bytes.new(98 * Dory2Reference::G32::Split::ROW_BYTES)
+    packed = Bytes.new(rows * Dory2Reference::G32::Split::ROW_BYTES)
     Dory2Reference::G32::Split.pack!(raw, packed)
-    98.times do |r|
+    rows.times do |r|
       start = r * Dory2Reference::G32::Split::ROW_BYTES
       count = (packed[start + 145].to_i >> 4) | (packed[start + 147].to_i & 240)
-      count.should eq(r == 97 ? 80 : r)
+      count.should eq(r == 97 ? 80 : r % 97)
       (packed[start + 48 + 64].to_i - 64).should eq(15) if r == 81
     end
     {raw, x + x.map { |v| -v }, dots}
@@ -561,7 +561,8 @@ require "../../src/ml/metal/process_lease"
       buffers = [] of ML::MetalBuffer
       begin
         pending!("Metal device unavailable") unless ML::Metal::Device.init!
-        raw, inputs, dots = g32_fixture
+        # Complete both two- and three-SIMD grids without dropping edge cases.
+        raw, inputs, dots = g32_fixture(102)
         input = ML::MetalBuffer.from_array(inputs)
         buffers << input
         reference = nil.as(Array(Float32)?)
@@ -590,7 +591,7 @@ require "../../src/ml/metal/process_lease"
           {"direct", Dory2Reference::G32::Direct::ROW_BYTES, G32Sources::DIRECT},
         ]
         layouts.each do |layout, stride, source|
-          size = 98 * (layout == "prime" ? Dory2Reference::G32::Prime::STORAGE_PER_ROW : stride)
+          size = dots.size * (layout == "prime" ? Dory2Reference::G32::Prime::STORAGE_PER_ROW : stride)
           size += Dory2Reference::G32::Palette::TABLE_BYTES if layout == "palette"
           weights = ML::MetalBuffer.new(size.to_i64)
           buffers << weights
@@ -628,6 +629,9 @@ require "../../src/ml/metal/process_lease"
             ML::Metal::ComputePipeline.new(name, source, function_name)
           end
           pipeline.thread_execution_width.should eq(32)
+          threads = layout == "six" ? G32Sources::SIX_THREADS : 64
+          pipeline.max_total_threads_per_threadgroup.should be >= threads
+          (dots.size % (threads // 32)).should eq(0)
           command = ML::Metal::CommandBuffer.new
           encoder = ML::Metal::ComputeEncoder.new(command)
           begin
@@ -635,7 +639,7 @@ require "../../src/ml/metal/process_lease"
             encoder.set_buffer(weights, 0)
             encoder.set_buffer(input, 1)
             encoder.set_buffer(output, 2, ML::Metal::BufferAccess::Write)
-            encoder.dispatch_threadgroups({2, 49, 1}, {64, 1, 1})
+            encoder.dispatch_threadgroups({2, dots.size // (threads // 32), 1}, {threads, 1, 1})
           ensure
             encoder.end_encoding
           end

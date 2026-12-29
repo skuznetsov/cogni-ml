@@ -63,6 +63,14 @@ static inline uint4 dory2_short_q4_header(device const uchar* row, uint block, u
 #if defined(DORY2_SOLO_GDP) && defined(DORY2_GDP_QUAD)
 #error "Dory2 solo GDP and quad GDP dispatches are mutually exclusive"
 #endif
+#if defined(DORY2_UP_TRIO) && defined(DORY2_UP_QUAD)
+#error "Dory2 FFN up trio and quad dispatches are mutually exclusive"
+#endif
+#if (defined(DORY2_UP_TRIO) || defined(DORY2_UP_QUAD)) && \
+    (defined(DORY2_SOLO_UP) || defined(DORY2_WAVE_UP) || defined(DORY2_ZIP_UP) || \
+     defined(DORY2_SHORT_UP) || defined(DORY2_DIRECT_UP) || DORY2_UP_Q4_ROWS != 2)
+#error "Dory2 FFN up trio/quad needs native two-row Q4 without another up schedule"
+#endif
 
 #if defined(DORY2_DOT_Q4) && (defined(DORY2_BYTE_Q4) || defined(DORY2_REUSE_Q4))
 #error "Dory2 half-widened Q4 and byte/reuse Q4 are mutually exclusive"
@@ -217,7 +225,19 @@ static inline void dory2_q4_fixed(
 #endif
     );
 #endif
+#if defined(DORY2_UP_TRIO) || defined(DORY2_UP_QUAD)
+#ifdef DORY2_UP_TRIO
+    constexpr uint up_simd_groups = 3u;
+#else
+    constexpr uint up_simd_groups = 4u;
+#endif
+    constexpr bool use_up_group_schedule = Relu2 && Width == 3072u && !Grouped && Rows == 2;
+    const uint first_row = use_up_group_schedule
+        ? group * (up_simd_groups * 2u) + uint(simd) * 2u
+        : (group * 2u + uint(simd)) * Rows;
+#else
     const uint first_row = (group * 2u + uint(simd)) * Rows;
+#endif
     const uint ix = uint(lane) / 8u;
     const uint iq = (uint(lane) % 8u) / 4u;
     const uint ir = uint(lane) % 4u;
@@ -838,8 +858,23 @@ kernel void dory2_gdp_decode(
     device float* beta [[buffer(10)]],
     uint3 group [[threadgroup_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]], ushort simd [[simdgroup_index_in_threadgroup]]) {
+#if defined(DORY2_GDP_WEAVE_PAIR) && !defined(DORY2_GDP_WEAVE)
+#error "Dory2 paired GDP weave requires the logical GDP weave"
+#endif
+#if defined(DORY2_GDP_WEAVE) && (DORY2_GDP_Q4_ROWS != 2 || \
+    defined(DORY2_SOLO_GDP) || defined(DORY2_GDP_QUAD) || defined(DORY2_GDP_TILE))
+#error "Dory2 GDP weave requires two-row Q4 tiles without another tile schedule"
+#endif
     const uint token = group.x;
-#ifdef DORY2_SOLO_GDP
+#if defined(DORY2_GDP_WEAVE_PAIR)
+    // A four-SIMD threadgroup expands to two adjacent logical weave slots.
+    // Reducing each pair back to one SIMD index preserves the original tile
+    // lane mapping; the second pair may be Q4 or, in the tail, another V tile.
+    if (VQ6) {
+        group.y = group.y * 2u + (uint(simd) >> 1u);
+        simd = ushort(uint(simd) & 1u);
+    }
+#elif defined(DORY2_SOLO_GDP)
     // Restore the original logical tile before transposing or selecting a
     // projection. Each threadgroup executes one of its two SIMD groups.
     simd = ushort(group.y & 1u);
@@ -860,6 +895,22 @@ kernel void dory2_gdp_decode(
         : 14720u / q4_tile;
     static_assert(tile_count % 16u == 0u, "GDP tile transpose requires complete stripes");
     group.y = (group.y & 15u) * (tile_count / 16u) + (group.y >> 4u);
+#endif
+#ifdef DORY2_GDP_WEAVE
+    if (VQ6) {
+        // Alternate complete two-SIMD V and Q4 tiles for the common prefix.
+        // The Q4 suffix has 1,376 tiles, so the remaining 160 V tiles form a
+        // contiguous tail. Paired mode expands each threadgroup to two slots
+        // above and therefore uses this exact same logical permutation.
+        constexpr uint weave_v_groups = 9216u / 6u;
+        constexpr uint weave_q4_rows = 1536u + 512u + 3072u + 96u + 288u;
+        constexpr uint weave_q4_groups = weave_q4_rows / (2u * DORY2_GDP_Q4_ROWS);
+        static_assert(weave_q4_groups <= weave_v_groups, "GDP weave requires at least as many V tiles as suffix tiles");
+        const uint slot = group.y;
+        group.y = slot < 2u * weave_q4_groups
+            ? (slot >> 1u) + (slot & 1u) * weave_v_groups
+            : slot - weave_q4_groups;
+    }
 #endif
     input += token * 3072u;
     mixed += token * 11264u;

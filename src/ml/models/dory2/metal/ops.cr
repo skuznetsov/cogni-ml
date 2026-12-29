@@ -34,10 +34,15 @@ module ML::Dory2::Metal
 
   # All dispatches are serial within the caller's command buffer.
   struct Ops
-    UP_DECODE_THREADS  = {{ flag?(:dory2_solo_up) ? 32 : 64 }}
+    UP_DECODE_THREADS  = {{ flag?(:dory2_up_trio) ? 96 : (flag?(:dory2_up_quad) ? 128 : (flag?(:dory2_solo_up) ? 32 : 64)) }}
     GDP_DECODE_THREADS = {{ flag?(:dory2_gdp_quad) ? 128 : (flag?(:dory2_solo_gdp) ? 32 : 64) }}
+    GDP_MIXED_THREADS  = DecodeUnpack::GDP_WEAVE_PAIR ? 128 : GDP_DECODE_THREADS
     private ROWS_PREFIX        = "#define DORY2_UP_Q4_ROWS #{DecodeUnpack::UP_ROWS}\n#define DORY2_GDP_Q4_ROWS #{DecodeUnpack::GDP_ROWS}\n"
     private GDP_PREFIX         = (GDP_DECODE_THREADS == 128 ? "#define DORY2_GDP_QUAD 1\n" : "") +
+                                 (UP_DECODE_THREADS == 96 ? "#define DORY2_UP_TRIO 1\n" : "") +
+                                 (UP_DECODE_THREADS == 128 ? "#define DORY2_UP_QUAD 1\n" : "") +
+                                 (DecodeUnpack::GDP_WEAVE ? "#define DORY2_GDP_WEAVE 1\n" : "") +
+                                 (DecodeUnpack::GDP_WEAVE_PAIR ? "#define DORY2_GDP_WEAVE_PAIR 1\n" : "") +
                                  (DecodeUnpack::SOLO_UP ? "#define DORY2_SOLO_UP 1\n" : "") +
                                  (DecodeUnpack::SOLO_GDP ? "#define DORY2_SOLO_GDP 1\n" : "")
     private GDP_MIXED_PREFIX   = DecodeUnpack::GDP_MIXED_FAST ? "#define DORY2_GDP_MIXED_FAST 1\n" : ""
@@ -505,13 +510,13 @@ module ML::Dory2::Metal
           # This also supports disjoint columns of GDP and attention scratch.
           q4 = tensor.type.q4_k?
           fixed_up = q4 && relu2 && count == 1 && width == 3072 && rows == 12288 && stride == 12288
-          solo_up = fixed_up && DecodeUnpack::SOLO_UP
+          threads = fixed_up ? UP_DECODE_THREADS : 64
           if q4 && !@strict_prefill
             {% if flag?(:dory2_wave_up) || flag?(:dory2_zip_up) || flag?(:dory2_short_up) || flag?(:dory2_direct_up) %}
               weight = @weights.ffn_up_decode_weight(name) if fixed_up
             {% end %}
             set_simd_pipeline(relu2 ? "dory2_mv_q4_k_relu2" : "dory2_mv_q4_k_decode",
-              GDP_MV, solo_up ? UP_DECODE_THREADS : 64)
+              GDP_MV, threads)
           elsif q4
             set_simd_pipeline("simd_mv_q4k_f32", Q4_MV, 64)
           elsif !@strict_prefill && count == 1 && width == 12288 && rows == 3072 &&
@@ -535,7 +540,6 @@ module ML::Dory2::Metal
           if q4 && !@strict_prefill
             # Only the fixed single-token FFN up path consumes this tile.
             per_simd = fixed_up ? DecodeUnpack::UP_ROWS : 2
-            threads = solo_up ? UP_DECODE_THREADS : 64
             groups = rows // (per_simd * (threads // 32))
             @encoder.dispatch_threadgroups({count, groups, 1}, {threads, 1, 1})
           else
@@ -593,6 +597,7 @@ module ML::Dory2::Metal
       c, t = tile_shape(n, 14336)
       v_name = prefix + "attn_v.weight"
       v_q6 = quant && @weights.inspector.tensor(v_name).type.q6_k?
+      decode_threads = v_q6 ? GDP_MIXED_THREADS : GDP_DECODE_THREADS
       if v_q6 && n >= 768
         tiles = pack_k(@weights[v_name], 3072, 9216, n,
           input.storage, mixed.storage, z.storage, alpha.storage, beta.storage)
@@ -603,7 +608,7 @@ module ML::Dory2::Metal
       end
       if n == 1 || small_decode
         decode_name = v_q6 ? @weights.gdp_q6_decode_kernel(v_name) : "dory2_gdp_q4_k_decode"
-        set_simd_pipeline(decode_name, GDP_MV, GDP_DECODE_THREADS)
+        set_simd_pipeline(decode_name, GDP_MV, decode_threads)
       elsif group_tiles
         t = 64
         set_simd_pipeline("dory2_gdp_q4_k_pack", QUANT_MM, 256)
@@ -646,8 +651,8 @@ module ML::Dory2::Metal
         # Only V can have a six-row Q6_K tile.
         q4_tile = 2 * DecodeUnpack::GDP_ROWS
         pairs = (v_q6 ? 9216 // 6 : 9216 // q4_tile) + (1536 + 512 + 3072 + 96 + 288) // q4_tile
-        groups = pairs * 64 // GDP_DECODE_THREADS
-        @encoder.dispatch_threadgroups({n, groups, 1}, {GDP_DECODE_THREADS, 1, 1})
+        groups = pairs * 64 // decode_threads
+        @encoder.dispatch_threadgroups({n, groups, 1}, {decode_threads, 1, 1})
       else
         @encoder.set_value(n.to_u32, 11)
         groups = 14336 // c + (96 + c - 1) // c + (288 + c - 1) // c
