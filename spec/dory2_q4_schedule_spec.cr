@@ -52,6 +52,8 @@ describe "Dory2 native Q4_K decode schedule" do
     DoryDecode::UP_ROWS.should eq({{ flag?(:dory2_q4_up1) ? 1 : (flag?(:dory2_q4_up4) ? 4 : 2) }})
     DoryDecode::GDP_ROWS.should eq({{ flag?(:dory2_q4_gdp1) ? 1 : (flag?(:dory2_q4_gdp4) ? 4 : 2) }})
     DoryDecode::DOT_Q4.should eq({{ flag?(:dory2_dot_q4) }})
+    DoryDecode::MODES[:gdp_mixed_fast].should eq({{ flag?(:dory2_gdp_mixed_fast) }})
+    DoryDecode::MODES[:residual_fast6].should eq({{ flag?(:dory2_residual_fast6) }})
     DoryDecode::MODES[:gdp_q4_uniform].should eq({{ flag?(:dory2_gdp_q4_uniform) }})
     DoryDecode::MODES[:gdp_q4_header_bcast].should eq({{ flag?(:dory2_gdp_q4_header_bcast) }})
     DoryDecode::MODES[:plane_base6].should eq({{ flag?(:dory2_plane_base_sparse6) }})

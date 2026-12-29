@@ -581,6 +581,7 @@ require "spec"
     ({{ flag?(:dory2_pair_up) }} ? "#define DORY2_PAIR_UP 1\n" : "") +
     ({{ flag?(:dory2_pair_gdp) }} ? "#define DORY2_PAIR_GDP 1\n" : "") +
     ({{ flag?(:dory2_gdp_vecx) }} ? "#define DORY2_GDP_VECX 1\n" : "") +
+    ({{ flag?(:dory2_gdp_mixed_fast) }} ? "#define DORY2_GDP_MIXED_FAST 1\n" : "") +
     ({{ flag?(:dory2_gdp_q4_uniform) }} ? "#define DORY2_GDP_Q4_UNIFORM 1\n" : "") +
     ({{ flag?(:dory2_gdp_q4_header_bcast) }} ? "#define DORY2_GDP_Q4_HEADER_BCAST 1\n" : "") +
     ({{ flag?(:dory2_solo_up) }} ? "#define DORY2_SOLO_UP 1\n" : "") +

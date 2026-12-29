@@ -5,6 +5,9 @@
 #ifndef DORY2_GDP_Q4_ROWS
 #define DORY2_GDP_Q4_ROWS 2
 #endif
+#if defined(DORY2_GDP_MIXED_FAST) && (defined(DORY2_GDP_PLANE) || defined(DORY2_GDP_SLIM))
+#error "Mixed GDP needs native Q6_K V weights"
+#endif
 #if defined(DORY2_GDP_Q4_UNIFORM) && (defined(DORY2_GDP_Q4_HEADER_BCAST) || \
     defined(DORY2_WAVE_GDP) || defined(DORY2_GDP_COMPACT) || defined(DORY2_ZIP_GDP) || \
     defined(DORY2_PAIR_GDP) || DORY2_GDP_Q4_ROWS != 2)
@@ -498,7 +501,30 @@ static inline void dory2_v_q6_packed(
             yl[4*l + 3] = y[l + 96];
         }
 #endif
+#ifdef DORY2_GDP_MIXED_FAST
+        // Stage one block from each of the three independent V rows before
+        // the shared unpack and dot. Odd blocks are only two-byte aligned.
+        uint packed_a[3], packed_b[3], packed_h[3];
+        char4 packed_sc[3];
+        half packed_d[3];
         FOR_UNROLL for (short row = 0; row < 3; ++row) {
+            const uint row_index = first + uint(row);
+            device const uchar* p = weights + row_index * row_bytes + i * 210u;
+            packed_a[row] = dory2_q6_load4(p + loff);
+            packed_b[row] = dory2_q6_load4(p + loff + 32u);
+            packed_h[row] = dory2_q6_load4(p + 128u + hoff);
+            device const uchar* scale_bytes = p + 192u;
+            packed_sc[row] = char4(*(device const char*)(scale_bytes + is),
+                                   *(device const char*)(scale_bytes + is + 2u),
+                                   *(device const char*)(scale_bytes + is + 4u),
+                                   *(device const char*)(scale_bytes + is + 6u));
+            packed_d[row] = *reinterpret_cast<device const half*>(p + 208u);
+        }
+#endif
+        FOR_UNROLL for (short row = 0; row < 3; ++row) {
+#ifdef DORY2_GDP_MIXED_FAST
+            const uint a = packed_a[row], b = packed_b[row], h = packed_h[row];
+#else
             const uint row_index = first + uint(row);
             device const uchar* row_base = weights + row_index * row_bytes;
             device const uchar* p;
@@ -552,6 +578,7 @@ static inline void dory2_v_q6_packed(
                 h = dory2_q6_load4(p + 128u + hoff);
 #endif
             }
+#endif
 #ifdef DORY2_FAST_Q6
             const Q56KFastCodes4 codes = q56k_fast_unpack4(a, b, h);
             const char4 q0 = codes.q0;
@@ -564,6 +591,9 @@ static inline void dory2_v_q6_packed(
             const uchar4 q2 = as_type<uchar4>(((a >> 4) & 0x0f0f0f0fu) | (h & 0x30303030u));
             const uchar4 q3 = as_type<uchar4>(((b >> 4) & 0x0f0f0f0fu) | ((h & 0xc0c0c0c0u) >> 2));
 #endif
+#ifdef DORY2_GDP_MIXED_FAST
+            const char4 sc = packed_sc[row];
+#else
             char4 sc;
 #ifdef DORY2_GDP_PLANE
             if (Plane) {
@@ -584,6 +614,7 @@ static inline void dory2_v_q6_packed(
                            *(device const char*)(scale_bytes + is + 4u),
                            *(device const char*)(scale_bytes + is + 6u));
             }
+#endif
             float4 sums = float4(0.f);
             FOR_UNROLL for (short l = 0; l < 4; ++l) {
 #ifdef DORY2_FAST_Q6
@@ -598,7 +629,11 @@ static inline void dory2_v_q6_packed(
                 sums[3] += yl[4*l + 3] * (int(q3[l]) - 32);
 #endif
             }
+#ifdef DORY2_GDP_MIXED_FAST
+            const half d = packed_d[row];
+#else
             const half d = *reinterpret_cast<device const half*>(d_bytes);
+#endif
             acc[row] += d * (sums[0] * sc[0] + sums[1] * sc[1] + sums[2] * sc[2] + sums[3] * sc[3]);
         }
     }

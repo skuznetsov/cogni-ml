@@ -229,6 +229,22 @@ describe "Dory2 sparse Q6 code layouts" do
     end
   end
 
+  it "transposes 32 reduction columns without consuming padding in the residual tile" do
+    [32, 33].each do |pitch|
+      scratch = Array(Int32).new(32 * pitch, -1)
+      32.times do |column|
+        32.times do |lane|
+          scratch[column * pitch + lane] = lane * 32 + column
+        end
+      end
+      32.times do |output|
+        actual = Array(Int32).new(32) { |lane| scratch[lane * pitch + output] }
+        actual.should eq(Array(Int32).new(32) { |lane| output * 32 + lane })
+        scratch[output * pitch + 32].should eq(-1) if pitch == 33
+      end
+    end
+  end
+
   it "keeps four groups adjacent and bounds the code-group stride" do
     [:stripe, :plane, :original].each do |layout|
       stride = case layout

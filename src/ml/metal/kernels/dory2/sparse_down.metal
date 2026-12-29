@@ -7,6 +7,13 @@ using namespace metal;
 #if defined(DORY2_PLANE_BASE_SPARSE6) && (!defined(DORY2_PLANE_SPARSE6) || defined(DORY2_COMPACT_SPARSE6))
 #error "Sparse6 plane-base addressing requires the expanded plane layout"
 #endif
+#if defined(DORY2_RESIDUAL_FAST6) && \
+    (!defined(DORY2_FIRST_SPARSE6) || !defined(DORY2_PLANE_SPARSE6) || \
+     defined(DORY2_COMPACT_SPARSE6) || defined(DORY2_SERIAL_SPARSE6) || \
+     defined(DORY2_SHARED_SPARSE_D) || defined(DORY2_PLANE_BASE_SPARSE6) || \
+     defined(DORY2_GATHER_SPARSE6) || defined(DORY2_BUNDLE_SPARSE6))
+#error "Residual fast6 requires first-active expanded four-way sparse6 planes"
+#endif
 
 // The default layout stores 64 words per original Q6_K block: four
 // six-bit codes plus their signed scale. Compact mode stores the same
@@ -273,6 +280,7 @@ static inline float dory2_sparse_down_lane(
 }
 
 static inline void dory2_sparse_down_rows(
+    uint partial_pitch,
     device const uchar *packed, device const float4 *x, device float *output,
     device const uint4 *masks, device const float *gate, threadgroup float *partial,
 #ifdef DORY2_SHARED_SPARSE_D
@@ -297,18 +305,18 @@ static inline void dory2_sparse_down_rows(
 #else
     device const half *d = reinterpret_cast<device const half*>(p + DOWN_D_OFFSET);
 #endif
-    // One or two complete columns per SIMD group. The 32x32 partial
-    // tile and the order within each column stay identical.
+    // One or two complete columns per SIMD group. The reduction order
+    // within each column stays identical for either scratch pitch.
     #pragma clang loop unroll(full)
     for (uint i = 0; i < 32u / groups; ++i) {
         const uint col = sg + groups * i;
-        partial[col * 32u + lane] = dory2_sparse_down_lane(p, x, masks, d, required, col, lane);
+        partial[col * partial_pitch + lane] = dory2_sparse_down_lane(p, x, masks, d, required, col, lane);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // Transpose back before simd_sum to keep the dense FP32 reduction.
-    const float total = simd_sum(partial[lane * 32u + sg]);
+    const float total = simd_sum(partial[lane * partial_pitch + sg]);
 #ifdef DORY2_SERIAL_SPARSE6
-    const float total1 = simd_sum(partial[lane * 32u + sg + 16u]);
+    const float total1 = simd_sum(partial[lane * partial_pitch + sg + 16u]);
 #endif
     if (lane == 0u) {
         const uint dst = tile * 32u + sg;
@@ -335,9 +343,9 @@ kernel void dory2_sparse_down(
     threadgroup float partial[32 * 32];
 #ifdef DORY2_SHARED_SPARSE_D
     threadgroup ushort shared_d[48u * 32u];
-    dory2_sparse_down_rows(packed, x, output, masks, nullptr, partial, shared_d, tile, lane, sg);
+    dory2_sparse_down_rows(32u, packed, x, output, masks, nullptr, partial, shared_d, tile, lane, sg);
 #else
-    dory2_sparse_down_rows(packed, x, output, masks, nullptr, partial, tile, lane, sg);
+    dory2_sparse_down_rows(32u, packed, x, output, masks, nullptr, partial, tile, lane, sg);
 #endif
 }
 
@@ -351,11 +359,18 @@ kernel void dory2_sparse_down_residual(
     uint tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup float partial[32 * 32];
+    // Change only the transposed read stride. Keep all 32 products in
+    // their original reduction lanes, with one barrier in either layout.
+#ifdef DORY2_RESIDUAL_FAST6
+    constexpr uint pitch = 33u;
+#else
+    constexpr uint pitch = 32u;
+#endif
+    threadgroup float partial[32u * pitch];
 #ifdef DORY2_SHARED_SPARSE_D
     threadgroup ushort shared_d[48u * 32u];
-    dory2_sparse_down_rows(packed, x, hidden, masks, gate, partial, shared_d, tile, lane, sg);
+    dory2_sparse_down_rows(pitch, packed, x, hidden, masks, gate, partial, shared_d, tile, lane, sg);
 #else
-    dory2_sparse_down_rows(packed, x, hidden, masks, gate, partial, tile, lane, sg);
+    dory2_sparse_down_rows(pitch, packed, x, hidden, masks, gate, partial, tile, lane, sg);
 #endif
 }

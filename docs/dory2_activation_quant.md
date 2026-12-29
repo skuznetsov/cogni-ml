@@ -7837,6 +7837,123 @@ DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 10000 spec \
   --release "${flags[@]}" spec/dory2_quant_metal_spec.cr --link-flags "$LINK"
 ```
 
+## Mixed Q6_K GDP input and sparse residual FFN down on M2 Max
+
+Starting from `06b1702b`, target the 17 mixed GDP input visits and
+20 sparse Q6_K residual visits per generated token. Four physical V
+matrices and nine residual matrices run on both passes. Keep the same
+eight G32 Six Stripe views, two complete passes, first-active expanded
+Q6_K stripes and 64-thread GDP dispatch. Both switches default to off.
+
+* `-Ddory2_gdp_mixed_fast` stages the code words, four signed scales
+  and half multiplier for three native Q6_K V rows before the shared
+  unpack and FP32 dot. It keeps two-byte alignment on odd 210-byte
+  blocks and rejects the slim and plane V layouts. There is one owner
+  for each of the 9,216 outputs and one product per input coordinate.
+  V visits 394,813,440 bytes per step. Counting each lane's requests
+  before coalescing gives 541,458,432 bytes. Both counts are unchanged.
+  Neither is a hardware DRAM counter. More live values may offset
+  any latency hidden by earlier loads.
+* `-Ddory2_residual_fast6` pads only the residual transpose to 33
+  floats per column. It adds 128 bytes of threadgroup storage while
+  retaining 32 SIMD groups, one barrier, the same reduction lanes
+  and the same residual gate. It requires `-Ddory2_first_sparse6`
+  and `-Ddory2_plane_sparse6` with expanded four-way stripes. The
+  six ungated Q6_K visits retain a pitch of 32.
+
+A template parameter for the pitch changed the ungated kernel's
+offline hash even though its length stayed constant. Passing the
+pitch as a literal to the inline helper isolated the change. With
+safe math on offline `applegpu_g14s`, the mixed section went from
+5,794 to 5,786 bytes and the residual section from 1,550 to 1,534.
+The other six checked sections matched the parent. Both changed
+sections matched their individual variants in the combined build.
+Disabling both switches on the final source reproduced all eight
+parent hashes. These checks establish offline code scope only.
+
+### Free generation and separate command profiles
+
+Each process used a fixed 50-token prompt, one warmup and three
+160-step greedy decodes without drafting. Every measured repeat
+had a 2.8 s rest. Launch and repeat guards required three fresh
+GPU utilization samples at or below 10%. Use the best eligible
+repeat with unrounded active frequency at least 1,370 MHz, valid
+telemetry, at least 70% clock coverage and at least 70% activity.
+Select the fastest eligible instrumented run separately. Its two
+columns below sum all visits to the corresponding kernel per token.
+Native Q4_K_M follows its own greedy history.
+
+| Build | Wall eligible | Best tok/s | MHz | Profile eligible | Mixed ms | Residual ms | Profile MHz |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Six | 6/9 | 85.126 | 1398.00 | 3/9 | 1.637314 | 1.604671 | 1398.00 |
+| GDP staged | 3/12 | 84.653 | 1398.00 | 3/6 | 1.632417 | 1.601844 | 1398.00 |
+| FFN pitch 33 | 8/9 | 85.117 | 1398.00 | 3/9 | 1.628331 | 1.602172 | 1398.00 |
+| Both | 5/15 | 85.018 | 1398.00 | 3/6 | 1.631262 | 1.602368 | 1398.00 |
+| Native Q4_K_M | 4/9 | 88.056 | 1398.00 | — | — | — | — |
+
+The counts cover complete attempts. One additional staged GDP
+process failed the host's dual-clock check before recording its
+second measured repeat. Exclude that entire process. A profile at
+1,369.69 MHz also missed the cutoff.
+
+The two target kernels together took 3.241984 ms in the control and
+3.233631 ms with both changes. That 8.35 µs difference is no larger
+than the 8.37 µs shift in the unchanged Q4_K GDP kernel. In the
+FFN-only build, the unchanged mixed GDP kernel was faster than
+in either build that actually staged V. Likewise, residual FFN was
+slightly faster with GDP alone than with padding alone. Only three
+of four repeated mixed matrices and five of nine repeated residual
+matrices were faster on both visits in the combined build. These
+profiles do not isolate a speedup attributable to either change.
+
+On the fastest wall runs at 1,398 MHz, combined GPU commands occupied
+11.60261 ms per step versus 11.63516 ms for Six. Time before the
+first command rose from 17.741 to 25.348 ms per 160 steps, more
+than the 5.21 ms saved inside commands. Keep that time in the
+throughput comparison. Neither switch is enabled by default.
+
+Six took 11.747342 ms per step. Reaching 90 tok/s would require
+saving 0.636231 ms per step. If all other work stayed fixed, that
+would be about 19.6% of the two kernels' combined instrumented
+time. This is a sizing estimate because instrumentation changes
+the graph. The current schedule and scratch changes leave the
+weight bytes and product counts intact.
+
+### Correctness and replay
+
+The plain and combined host suites passed 51 examples each and ten
+incompatible builds were rejected. Each of the four main builds and
+a combined build with signed sparse words and fast Q6_K unpack passed
+14 device examples. Rotating each three-row V output and swapping
+adjacent transpose columns in an isolated negative control caused
+the expected mismatches in GDP block 0 and gated FFN block 15.
+
+Each of the four main builds matched all 42,205,184 FP32 logits and
+the greedy IDs from frozen Six traces on code and prose. All eight
+resident G32 weight hashes matched. These are parity checks against
+Six, separate from comparison with BF16.
+
+On two BF16 teacher panels of 16 prompts each, all three candidates
+reproduced the saved Six scores for all 1,852 positions. The native
+and Six baseline scores and BF16 rows were reused. Six had lower KL
+on 18 of 32 prompts. Mean KL was 0.02443609 for Six and 0.02504385
+for native Q4_K_M, a relative difference of −2.427% (paired prompt
+bootstrap 95% interval [−6.702%, +1.592%]). Top-1 agreement with
+BF16 was 1,753/1,852 versus 1,756/1,852, a difference of −0.162
+percentage points [−0.597, +0.268]. Neither interval excludes zero.
+These data support parity with Six on this sample. They do not
+establish higher quality than Q4_K_M.
+
+Reuse the bridge, model paths and two test commands from the previous
+section with the following flags. Remove the two flags on the second
+line for the control. Recheck after any change to the toolchain, GPU,
+graph, model, prompt set or frequency policy.
+
+```sh
+flags=(-Ddory2_first_sparse6 -Ddory2_plane_sparse6
+       -Ddory2_gdp_mixed_fast -Ddory2_residual_fast6)
+```
+
 ## Checks
 
 ```sh
