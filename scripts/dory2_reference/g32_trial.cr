@@ -390,6 +390,9 @@ module ML::Dory2::Metal
                  g32_per_step: g32_bytes, gdp_input: gdp.values.sum, gdp_input_per_step: gdp_bytes,
                  wave_matrices: wave_count, wave_storage: wave_bytes,
                  sparse_q6: sparse_q6.values.sum, sparse_q6_matrices: sparse_q6.size, sparse_q6_visits: q6_visits}
+      {% if flag?(:dory2_zip_up) || flag?(:dory2_zip_gdp) %}
+        payload = payload.merge(zip_matrices: @q4_zip.size, zip_storage: @q4_zip.values.sum(0_i64, &.size))
+      {% end %}
       {% if flag?(:dory2_gdp_plane) %}
         payload.merge(gdp_plane_matrices: @packed_gdp_v.size, gdp_plane_storage: @packed_gdp_v.values.sum(&.size),
           gdp_plane_visits: plane_visits)

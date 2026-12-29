@@ -572,6 +572,8 @@ require "spec"
   # Compile the native layout in every configuration. Packed layouts have
   # their own tests and intentionally bypass the paired native-row schedule.
   private QPAIR_SOURCE =
+    ({{ flag?(:dory2_zip_up) }} ? "#define DORY2_ZIP_UP 1\n" : "") +
+    ({{ flag?(:dory2_zip_gdp) }} ? "#define DORY2_ZIP_GDP 1\n" : "") +
     ({{ flag?(:dory2_fast_q4) }} ? "#define DORY2_FAST_Q4 1\n" : "") +
     ({{ flag?(:dory2_byte_q4) }} ? "#define DORY2_BYTE_Q4 1\n" : "") +
     ({{ flag?(:dory2_reuse_q4) }} ? "#define DORY2_REUSE_Q4 1\n" : "") +
@@ -615,8 +617,8 @@ require "spec"
       lease = ML::Metal::ProcessLease.acquire
       buffers = [] of ML::MetalBuffer
       begin
-        # Avoid the global pipeline cache because this source deliberately
-        # selects native layout even in builds using a packed layout.
+        # Isolate synthetic pipelines from the global cache. Only the
+        # interleaved projections replace native bytes in this fixture.
         up = ML::Metal::ComputePipeline.new("dory2_mv_q4_k_relu2", QPAIR_SOURCE)
         decode = ML::Metal::ComputePipeline.new("dory2_mv_q4_k_decode", QPAIR_SOURCE)
         gdp = ML::Metal::ComputePipeline.new("dory2_gdp_q4_k_decode", QPAIR_SOURCE)
@@ -626,6 +628,14 @@ require "spec"
         weights = ML::MetalBuffer.new(14720_i64 * 1728)
         buffers << weights
         qpair_weights(weights)
+        {% if flag?(:dory2_zip_up) || flag?(:dory2_zip_gdp) %}
+          packed = ML::MetalBuffer.new(weights.size + 64)
+          buffers << packed
+          storage = Bytes.new(packed.contents.as(UInt8*), packed.size.to_i)
+          storage.fill(0xa5_u8)
+          original = Bytes.new(weights.contents.as(UInt8*), weights.size.to_i, read_only: true)
+          ML::Dory2::Metal::Q4Zip.pack!(original, storage[32, original.size])
+        {% end %}
         matrices = [] of ML::Dory2::View
         first = 0_i64
         sizes.each do |rows|
@@ -636,7 +646,12 @@ require "spec"
         # The up path is single-token. Both signs exercise the ReLU boundary
         # while the independent scalar shader retains the preactivation.
         up_weights = ML::Dory2::View.new(weights, 0_i64, 12288_i64 * 1728)
-        [{1.0_f32, nil}, {-1.0_f32, nil}, {1.0_f32, 3}].each do |(sign, component)|
+        {% if flag?(:dory2_zip_up) %}
+          candidate_up = ML::Dory2::View.new(packed, 32_i64, up_weights.size)
+        {% else %}
+          candidate_up = up_weights
+        {% end %}
+        [{1.0_f32, nil}, {-1.0_f32, nil}, {1.0_f32, 0}, {1.0_f32, 1}, {1.0_f32, 2}, {1.0_f32, 3}].each do |(sign, component)|
           data = qpair_input(1, component: component)
           3072.times { |i| data[QPREFIX + i] *= sign }
           buffers << ML::MetalBuffer.from_array(data)
@@ -648,7 +663,7 @@ require "spec"
           enc = ML::Metal::ComputeEncoder.new(cmd)
           begin
             enc.set_pipeline(up)
-            up_weights.bind(enc, 0)
+            candidate_up.bind(enc, 0)
             input.storage.bind(enc, 1)
             actual.storage.bind(enc, 2, ML::Metal::BufferAccess::Write)
             enc.set_value(3072_u32, 3)
@@ -681,7 +696,13 @@ require "spec"
           enc = ML::Metal::ComputeEncoder.new(cmd)
           begin
             enc.set_pipeline(gdp)
-            matrices.each_with_index { |matrix, i| matrix.bind(enc, i) }
+            matrices.each_with_index do |matrix, i|
+              {% if flag?(:dory2_zip_gdp) %}
+                ML::Dory2::View.new(packed, 32_i64 + matrix.offset, matrix.size).bind(enc, i)
+              {% else %}
+                matrix.bind(enc, i)
+              {% end %}
+            end
             input.storage.bind(enc, 6)
             outs.each_with_index { |output, i| output.storage.bind(enc, 7 + i, ML::Metal::BufferAccess::Write) }
             enc.dispatch_threadgroups({n, 14720 // (QGDP_SIMDS * QGDP_ROWS), 1}, {32 * QGDP_SIMDS, 1, 1})
@@ -705,7 +726,7 @@ require "spec"
 
         # Shapes outside the fixed native up/GDP schedule must retain the
         # general GEMV's token and group coordinates. Test both entry points.
-        [{1024, 1, true}, {3072, 3, false}].each do |(width, n, relu2)|
+        [{1024, 1, true}, {3072, 3, false}, {3072, 1, false}].each do |(width, n, relu2)|
           rows = 512
           data = Array(Float32).new(2 * QPREFIX + n * width, QGUARD)
           n.times do |t|
@@ -729,6 +750,10 @@ require "spec"
           qpair_check(buffers[-2].read(2 * QPREFIX + n * rows), buffers[-1].read(2 * QPREFIX + n * rows),
             "fallback width=#{width} batch=#{n}", relu2: relu2)
         end
+        {% if flag?(:dory2_zip_up) || flag?(:dory2_zip_gdp) %}
+          storage[0, 32].all? { |b| b == 0xa5_u8 }.should be_true
+          storage[32 + original.size, 32].all? { |b| b == 0xa5_u8 }.should be_true
+        {% end %}
       ensure
         buffers.each(&.release)
         lease.close
@@ -1206,7 +1231,7 @@ require "spec"
         begin
           name = "blk.1.ffn_up.weight"
           weights.inspector.tensor(name).type.q4_k?.should be_true
-          {% if flag?(:dory2_wave_up) %}
+          {% if flag?(:dory2_wave_up) || flag?(:dory2_zip_up) %}
             decode = weights.ffn_up_decode_weight(name)
             decode.size.should eq(weights[name].size)
             decode.buffer.should_not eq(weights[name].buffer)
@@ -1621,7 +1646,7 @@ require "spec"
               name = prefix + key + ".weight"
               tensor = weights.inspector.tensor(name)
               weights[name].size.should eq(tensor.data_bytes)
-              {% if flag?(:dory2_wave_gdp) %}
+              {% if flag?(:dory2_wave_gdp) || flag?(:dory2_zip_gdp) %}
                 if tensor.type.q4_k?
                   weights.gdp_decode_weight(name, prepare: false).should eq(weights[name])
                 end
@@ -1630,7 +1655,7 @@ require "spec"
               if {{ flag?(:dory2_gdp_compact) }} && tensor.type.q4_k?
                 decode.size.should eq(tensor.dims[1] * 1720)
                 decode.buffer.should_not eq(weights[name].buffer)
-              elsif {{ flag?(:dory2_wave_gdp) }} && tensor.type.q4_k?
+              elsif {{ flag?(:dory2_wave_gdp) || flag?(:dory2_zip_gdp) }} && tensor.type.q4_k?
                 decode.size.should eq(weights[name].size)
                 decode.buffer.should_not eq(weights[name].buffer)
                 weights.gdp_decode_weight(name, prepare: false).should eq(decode)

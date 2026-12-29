@@ -7308,6 +7308,167 @@ DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 11000 spec \
 Re-run on a change to the GPU, compiler, dispatch geometry, decoder,
 model or Six payload, prompt panel, graph or clock policy.
 
+## Interleaving Q4_K weights for a pair of output rows
+
+The fixed decoder already reads one activation fragment and computes
+its minimum-correction sums once for two rows. A single row gave up
+this reuse. Four rows put more live values in each lane. This probe
+keeps two rows and changes which weight bytes travel together.
+
+The independent switches are `-Ddory2_zip_up` and `-Ddory2_zip_gdp`.
+Each pair of 3,072-wide rows still occupies 3,456 bytes. A pair has
+three 1,152-byte waves of four Q4_K blocks per row. In each wave,
+lane `l` reads a `uint4` at `16*l` and another at `512 + 16*l`.
+The two 8-byte halves of each load belong to the two output rows.
+The corresponding native block headers start at byte 1,024, in row
+order. All code bits, scales and minima survive. Both loads precede
+the activation loop. The FP32 arithmetic, SIMD reductions, 64-thread
+dispatch and barrier count stay fixed. The older Wave layout gives
+one lane both fragments from a single row per load instead.
+
+The weights owner materializes a shared copy of each active Q4_K view
+on first use. The 15 FFN up matrices add 318,504,960 bytes. The 125 GDP
+matrices add 378,003,456 bytes. Joint residency grows by 696,508,416
+bytes before allocator rounding. Packing happens during warmup.
+Original views remain available to prefill. The two switches select
+only single-token fused FFN up and grouped GDP decode, including
+small grouped verifier batches. Ordinary Q4_K projections, the mixed
+GDP Q6_K V rows, G32 Six 8 and sparse Q6_K down keep their own paths.
+
+### What changes in memory
+
+Sum the aligned lines touched by each SIMD load expression over
+21 FFN up and 187 GDP Q4_K matrix visits. All 140 native views in the
+captured GGUF start at offset 96 modulo 128. Assume the packed buffers
+start at zero modulo 128. Count a repeated line once per expression
+in the first two columns, once per row pair in the last column.
+
+| Q4_K layout | Summed 64 B lines | Summed 128 B lines | Distinct 128 B lines per pair, summed |
+| --- | ---: | ---: | ---: |
+| Native | 32,500,224 | 25,277,952 | 8,425,984 |
+| Wave both | 16,250,112 | 9,930,624 | 8,125,056 |
+| Zip both | 16,250,112 | 9,027,840 | 8,125,056 |
+
+The summed 128 B count falls 9.09% from Wave to Zip. Both request
+1,848,901,632 lane bytes per step including repeated headers. Shifting
+the packed base by 16 bytes erases the line-count advantage. These
+are address calculations. Cache hits and physical DRAM transfers were
+not measured. At 601,856 Q4_K rows per step, all timed configurations
+use 300,928 Q4_K SIMD groups.
+
+The offline Apple g14s safe-math build kept all four control compute
+sections identical to `3d05a908`. Zip changed the FFN up section
+from 5,624 to 5,574 bytes, pure GDP from 2,976 to 2,954 and mixed GDP
+from 5,794 to 5,770. The ordinary projection stayed identical. The
+first mixed Zip/Wave compile exposed a declaration in an unbraced
+fallback. Moving that declaration before the Zip branch restored
+both cross-layout builds. Their selected sections match the individual
+builds. Section size alone does not predict kernel latency.
+
+### Isolated full-graph generation
+
+Each M2 Max process ran one variant, one warmup and three timed
+160-step greedy continuations without drafting. Each launch and timed
+pass required three fresh GPU samples at or below 10%. There was no
+CPU-idle requirement. Rank the best wall rate at an unrounded active
+frequency of at least 1,370 MHz with at least 70% telemetry coverage
+and 70% activity. GPU time is the union of the command intervals in
+the same winning repeat. The stock Q4_K_M reference follows its own
+greedy trajectory. Only the Six 8 runs share the fixed continuation.
+
+| Layout | Eligible | Best t/s | Active MHz | GPU ms/token | Other wall ms/token |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Previous Six executable | 3/3 | 78.478 | 1382.70 | 12.0609 | 0.6815 |
+| Stock Q4_K_M | 5/6 | 87.732 | 1381.48 | 11.3270 | 0.0714 |
+| Six control | 4/9 | 85.200 | 1388.48 | 11.6705 | 0.0667 |
+| Zip up | 4/12 | 84.854 | 1389.45 | 11.6802 | 0.1047 |
+| Zip GDP | 3/9 | 84.582 | 1389.36 | 11.6849 | 0.1379 |
+| Zip both | 4/6 | 84.826 | 1375.43 | 11.5829 | 0.2059 |
+| Wave both | 3/9 | 84.401 | 1384.00 | 11.6817 | 0.1664 |
+
+Each current layout and stock Q4_K_M had qualifying repeats in at
+least two processes. The previous binary in Six mode had one process
+and is included only for context. The table excludes one entire Wave
+process with co-delivered frequency samples. After the BF16 checks,
+another Wave process and a Zip up process both had zero qualifying
+repeats. Their six attempts remain in the denominators. The optional
+extra sweep stopped in cooldown before the next process. The primary
+comparison was complete before these additional attempts.
+
+The best Zip up result trailed the Six control by 0.41%. Joint Zip
+saved 0.0876 ms in the GPU intervals of the two winning repeats, but
+the remaining wall time grew by 0.1392 ms. The two fastest Zip layouts
+are separated by just 0.028 t/s. These peaks give no reliable layout
+advantage. The Six control needs to save 0.6260 ms/token to reach
+90 t/s. Its GPU intervals alone exceed the 11.1111 ms budget by
+0.5594 ms/token. Leave both flags off by default. Removing the flags
+also avoids retaining the second set of weights.
+
+### Separate in-command profiles
+
+All five fastest eligible instrumented repeats ran at 1,398.00 MHz.
+The columns give milliseconds per generated token. Mixed GDP includes
+Q6_K V and the remaining Q4_K projections. The subtotal includes the
+unchanged G32 pipeline. These instrumented runs are separate from the
+wall-rate ranking.
+
+| Layout | GDP Q4 | GDP mixed | Up Q4 | Up Six | GDP input + FFN up |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Control | 1.26664 | 1.62809 | 1.36918 | 1.05985 | 5.32376 |
+| Zip up | 1.28179 | 1.64538 | 1.38015 | 1.06852 | 5.37585 |
+| Zip GDP | 1.27471 | 1.62433 | 1.36722 | 1.05932 | 5.32558 |
+| Zip both | 1.27551 | 1.62600 | 1.36764 | 1.06063 | 5.32977 |
+| Wave both | 1.27893 | 1.63693 | 1.36543 | 1.06199 | 5.34329 |
+
+Compare each switch with the other off and again with the other on.
+Zip up cost 0.0110 and 0.0004 ms on its own Q4_K kernels. None of the
+15 physical FFN up matrices improved both times. Zip GDP saved 0.0038
+and 0.0194 ms on mixed GDP, with 11 of 13 physical blocks improving in
+both comparisons. None of the ten all-Q4_K GDP blocks improved twice.
+The unchanged G32 stages also moved by up to 0.0087 ms. The measured
+mixed-block savings are small compared with the gap to 90 t/s, and
+the same-prompt comparisons cannot establish a per-layer policy.
+
+### Correctness and reproduction
+
+For each timed Six 8 build, two 161-position continuations matched
+all 42,205,184 FP32 logits bit for bit against the frozen reference.
+The eight G32 Stripe payloads and sparse Q6_K allocation were checked
+as well. Each new layout and Wave reproduced the Six scores on two
+disjoint, fixed 16-prompt BF16 panels. Across the 1,852 positions,
+Six matched 1,753 teacher top-1 IDs (94.654%) and stock Q4_K_M matched
+1,756 (94.816%). The difference was −0.162 percentage points with a
+95% prompt bootstrap interval of [−0.597, +0.268]. Mean KL to BF16
+was 0.02443609 versus 0.02504385, a change of −2.427% [−6.702%,
++1.592%]. Neither interval excludes zero. This preserves the measured
+Six behavior without establishing higher accuracy than Q4_K_M.
+
+The CPU suite ran 49 examples per configuration on plain, control,
+Zip up, Zip GDP, joint and Wave. The host rejected 15 incompatible
+flag combinations. The Metal suite ran 14 examples each on those six
+builds and two asymmetric combinations of Zip and Wave. Separate
+single-fault builds swapped just the low code halves or just the two
+sets of headers. The scalar GEMV oracle detected both errors. A
+separate GDP V overlay test checked the selected buffers against
+standalone projections at one and thirteen tokens.
+
+Use the model paths and bridge above. Drop either Zip flag for the
+isolated tests. Drop both for the native-layout Six control. Replace
+both with the two Wave flags for the layout comparison.
+
+```sh
+s=scripts/dory2_reference
+flags=(-Ddory2_first_sparse6 -Ddory2_plane_sparse6 -Ddory2_zip_up -Ddory2_zip_gdp)
+scripts/run_safe.sh "$(command -v crystal)" 240 9000 spec "${flags[@]}" \
+  spec/dory2_{sparse_layout,gdp_plane,q4_schedule,sparse_tile,gdp_tile,q4_wave,q4_zip,gdp_compact,gdp_slim}_spec.cr \
+  "$s"/g32_{command_spans,stage_clock,stage_labels,six_fold,six_slim}_spec.cr
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 11000 spec \
+  --release "${flags[@]}" spec/dory2_quant_metal_spec.cr --link-flags "$LINK"
+```
+
+Re-run on a change to the GPU, compiler, dispatch geometry, decoder,
+model or Six payload, prompt panel, graph or clock policy.
+
 ## Checks
 
 ```sh

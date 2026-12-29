@@ -60,7 +60,7 @@ describe "Dory2 Q4_K GDP V overlay" do
         manifest.tensors.each do |entry|
           owner.inspector.tensor(entry.name).type.q4_k?.should be_true
           view = owner[entry.name]
-          {% if flag?(:dory2_wave_gdp) %}
+          {% if flag?(:dory2_wave_gdp) || flag?(:dory2_zip_gdp) %}
             decode = owner.gdp_decode_weight(entry.name)
             decode.buffer.should_not eq(view.buffer)
             decode.size.should eq(view.size)

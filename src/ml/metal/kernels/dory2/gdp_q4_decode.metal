@@ -15,6 +15,15 @@
 #if defined(DORY2_DOT_Q4) && (defined(DORY2_BYTE_Q4) || defined(DORY2_REUSE_Q4))
 #error "Dory2 half-widened Q4 and byte/reuse Q4 are mutually exclusive"
 #endif
+#if defined(DORY2_ZIP_UP) && (defined(DORY2_WAVE_UP) || defined(DORY2_PAIR_UP) || DORY2_UP_Q4_ROWS != 2)
+#error "Dory2 zip up requires the native two-row projection"
+#endif
+#if defined(DORY2_ZIP_GDP) && (defined(DORY2_WAVE_GDP) || defined(DORY2_PAIR_GDP) || defined(DORY2_GDP_COMPACT) || DORY2_GDP_Q4_ROWS != 2)
+#error "Dory2 zip GDP requires the native two-row projection"
+#endif
+#if (defined(DORY2_ZIP_UP) || defined(DORY2_ZIP_GDP)) && (defined(DORY2_BYTE_Q4) || defined(DORY2_REUSE_Q4) || defined(DORY2_DOT_Q4))
+#error "Dory2 zip Q4 uses the original packed dot"
+#endif
 
 #ifdef DORY2_DOT_Q4
 // Each masked ushort is exactly representable in half: the maximum is
@@ -99,6 +108,18 @@ static inline void dory2_q4_fixed(
     device const uchar* weights, device const float* x, device float* out,
     uint group, ushort lane, ushort simd) {
     static_assert(Width % 1024u == 0u, "Q4_K waves require four complete blocks");
+#if defined(DORY2_ZIP_UP) || defined(DORY2_ZIP_GDP)
+    // A zip pair contains three waves; each wave holds both rows' code
+    // planes and their original headers. Other projections keep their layout.
+    constexpr bool use_zip = Width == 3072u && Rows == 2 && (false
+#ifdef DORY2_ZIP_UP
+        || (Relu2 && !Grouped)
+#endif
+#ifdef DORY2_ZIP_GDP
+        || Grouped
+#endif
+    );
+#endif
 #if defined(DORY2_PAIR_UP) || defined(DORY2_PAIR_GDP)
     // Packed layouts keep their own addressing. Pair scheduling is native-only.
     constexpr bool use_pair = Width == 3072u && Rows == 2 && (false
@@ -145,6 +166,16 @@ static inline void dory2_q4_fixed(
     float yl[16], yh[16];
     float sumf[Rows] = {};
     for (uint wave = 0u; wave < Width / 1024u; ++wave) {
+#if defined(DORY2_ZIP_UP) || defined(DORY2_ZIP_GDP)
+        uint4 zip_lo = 0u, zip_hi = 0u;
+        if (use_zip) {
+            // The low and high records each hold eight bytes per row.
+            // Load each record once for both rows before consuming x.
+            device const uchar* p = weights + first_row * 1728u + wave * 1152u;
+            zip_lo = *reinterpret_cast<device const uint4*>(p + uint(lane) * 16u);
+            zip_hi = *reinterpret_cast<device const uint4*>(p + 512u + uint(lane) * 16u);
+        }
+#endif
 #if defined(DORY2_PAIR_UP) || defined(DORY2_PAIR_GDP)
         Dory2Q4PairBlock pair[2];
         if (use_pair) {
@@ -254,6 +285,12 @@ static inline void dory2_q4_fixed(
 #endif
             } else
 #endif
+#if defined(DORY2_ZIP_UP) || defined(DORY2_ZIP_GDP)
+            if (use_zip) {
+                device const uchar* p = weights + first_row * 1728u + wave * 1152u;
+                header = *reinterpret_cast<device const uint4*>(p + 1024u + (uint(row) * 4u + ix) * 16u);
+            } else
+#endif
 #if defined(DORY2_PAIR_UP) || defined(DORY2_PAIR_GDP)
             if (use_pair) {
                 header = pair[row].header;
@@ -290,6 +327,9 @@ static inline void dory2_q4_fixed(
             sc16[3] = ((c >> 4) & kmask2) | ((b & kmask3) >> 2);
 #endif
             const uint2 q1 =
+#if defined(DORY2_ZIP_UP) || defined(DORY2_ZIP_GDP)
+                use_zip ? (row == 0 ? zip_lo.xy : zip_lo.zw) :
+#endif
 #if defined(DORY2_PAIR_UP) || defined(DORY2_PAIR_GDP)
                 use_pair ? pair[row].q1 :
 #endif
@@ -298,6 +338,9 @@ static inline void dory2_q4_fixed(
 #endif
                 *reinterpret_cast<device const uint2*>(codes + (uint(lane) % 8u) * 8u);
             const uint2 q2 =
+#if defined(DORY2_ZIP_UP) || defined(DORY2_ZIP_GDP)
+                use_zip ? (row == 0 ? zip_hi.xy : zip_hi.zw) :
+#endif
 #if defined(DORY2_PAIR_UP) || defined(DORY2_PAIR_GDP)
                 use_pair ? pair[row].q2 :
 #endif
