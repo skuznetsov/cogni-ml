@@ -9519,6 +9519,188 @@ for k in 65536 32768; do
 done
 ```
 
+## Expanding calibration at 16384 Q6_K output rows on M2 Max
+
+This experiment asks whether a wider range of calibration prompts can
+compensate for halving the indexed head's Q6_K budget. Both selections
+start with IDs 0 through 16383 and allow 2048 strict exchanges. The
+original uses 16 prompts (978 positions). The expanded selection adds
+48 prompts (3025 positions) spanning additional languages, specialized
+vocabulary, mathematics and code. The swap rule, Six body and gamma-squared
+Q4_K weights are fixed. Order selection uses only the two calibration
+heads. BF16 drives the shared continuations and measures error.
+
+The new `--extra-calibration` argument accepts an additional set of
+teacher, Q6_K and Q4_K capture directories. Repeat it for more sets.
+The scorer checks the three filename sets within each panel, rejects
+duplicate names and prompt digests across calibration panels and
+checks every calibration digest against every evaluation panel. A
+global filename sort fixes accumulation order. Single-panel selection
+on the original captures reproduced all three output files from
+`a6c2a04cfd6f` byte for byte. The final importer reproduced the exact
+token IDs used for the 64 calibration and 16 new evaluation prompts.
+All 144 tokenized prompts including the older 64 evaluation inputs
+were distinct.
+
+### What changed in the selected rows
+
+Both selectors used all 2048 exchanges. An independent streaming
+calculation checked every triplet hash, exchange, positive improvement
+and order byte. The sets of admitted rows shared 713 IDs and the
+evictions shared 1095 IDs. Of the rows evicted, 671 and 538 respectively
+had IDs below 4096. No evicted score was zero. On the 4003 calibration
+positions the expanded mapping assigned Q6_K to the BF16 greedy token
+3958 times, up from 3457 with the original mapping. Across the 4757
+evaluation positions that count moved from 4063 to 4046. On the 1024
+new positions it moved from 872 to 881. This counts precision assignments
+for one ID per position. KL also measures changes to competing logits.
+
+On the 4003 calibration positions the summed Six-to-hybrid KL for the
+expanded order was 0.964665 against the bound of 0.969806. The fixed
+prefix bound was 17.854420. Reconstructing both mappings from the same
+Q6_K and Q4_K captures gave the following mean KL to BF16. Only the
+original selection had no exposure to the additional 48 prompts.
+
+| Calibration inputs | Fixed prefix | Original selection | Expanded selection |
+| --- | ---: | ---: | ---: |
+| Seed, 978 positions | 0.03045380 | 0.02989096 | 0.03001753 |
+| Additional, 3025 positions | 0.03247732 | 0.03239847 | 0.03126577 |
+| All, 4003 positions | 0.03198294 | 0.03178585 | 0.03096081 |
+
+For each order a separate Metal run on the 978 seed positions matched
+the reconstruction bit for bit on all 128188416 FP32 values. All four
+split heads passed their on-device projection test and reproduced their
+own 42205184 free-generation logits across two prompts. The native-head
+Six build also matched its frozen reference. The 161 code tokens matched
+Six for every split head. On the story, the original 16384-row order and
+the earlier 32768-row order first diverged at zero-based index 23. The
+fixed 16384-row prefix and the expanded order diverged at index 18.
+
+### Free generation and held-out quality
+
+Reducing the Q6_K share from 25% to 12.5% removes 12976128 bytes from
+the logical weight payload per output projection. Each indexed head
+has a separate 524288-byte ID table. The counts below exclude that
+table and do not measure physical memory traffic.
+
+We used the preceding 50-token code prompt, two passes, no draft, one
+warmup and three 160-step repeats per process. Each variant ran once in
+each of two sweeps with the variant order reversed. Each launch and
+timed repeat required three GPU readings at or below 10%. We report
+the fastest wall-clock repeat with active frequency at least 1370 MHz
+and at least 70% each for GPU activity and clock coverage.
+The reverse Q4_K_M series and its first two replacement series had
+no qualifying repeat. All nine measurements were below 1370 MHz.
+A final Q4_K_M series after 40 seconds of GPU rest also missed the
+clock threshold on all three repeats. This leaves 27 eligible timings
+out of 45 overall and 3 of 15 for Q4_K_M, all from the first sweep.
+The comparison against stock has only one qualifying series.
+
+| Model and output head | Weight bytes | Best tok/s | Active MHz | Top-1 / 4757 | Mean KL | Logit RMS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q4_K_M | 330301440 | 87.159 | 1398.00 | 4471 | 0.02626214 | 0.435589 |
+| Six, native Q6_K | 330301440 | 85.171 | 1388.64 | 4473 | 0.02590475 | 0.433394 |
+| Six, selected 25% | 252444672 | 87.868 | 1398.00 | 4474 | 0.02627391 | 0.470703 |
+| Six, fixed 12.5% | 239468544 | 87.118 | 1398.00 | 4465 | 0.02691459 | 0.476754 |
+| Six, 12.5% from 16 prompts | 239468544 | 87.245 | 1385.52 | 4471 | 0.02667001 | 0.476544 |
+| Six, 12.5% from 64 prompts | 239468544 | 87.939 | 1379.17 | 4467 | 0.02674998 | 0.476557 |
+
+The quality columns compare all logits against BF16 on the same
+teacher-forced prefixes. Top-1 counts positions with the same greedy
+ID. The 64 previous evaluation prompts contributed 3733 positions.
+We reused their checked Q4_K_M, native-head Six and 25% references
+and ran all three 12.5% heads on those prompts. All six variants ran
+on 16 new English explanatory prompts (1024 positions). Neither
+evaluation set contributed to row selection.
+
+Resampling whole prompts in pairs across variants (20000 draws) gave
+the following relative changes in position-weighted mean KL for the
+expanded selection. Intervals are exploratory 95% percentiles without
+multiple-comparison correction. Negative changes favor the expanded
+selection.
+
+| Comparison | Earlier 64 | New 16 | All 80 [interval] | Lower on |
+| --- | ---: | ---: | ---: | ---: |
+| Fixed 12.5% | −0.085% | −2.491% | −0.612% [−1.168%, −0.060%] | 46/80 |
+| Original 12.5% | +0.708% | −1.166% | +0.300% [−0.289%, +0.910%] | 40/80 |
+| Selected 25% | +1.956% | +1.289% | +1.812% [+1.082%, +2.608%] | 24/80 |
+| Q4_K_M | +1.947% | +1.532% | +1.858% [−0.489%, +4.177%] | 29/80 |
+
+The gain over a fixed prefix is concentrated in the new panel. On
+those 16 prompts the expanded and stock models each matched 952 of
+1024 BF16 choices, yet the expanded model had lower KL on just five
+prompts. The larger calibration set did improve the fit on its own
+inputs. It did not establish a transferable improvement over the
+original selection or an advantage over Q4_K_M.
+
+The best expanded run beat the best 25% run by 0.071 tok/s. Their
+order reversed in the second sweep (86.243 vs 86.968 tok/s). Saving
+12.375 MiB per projection did not establish a repeatable speedup.
+At 11.371521 ms per token the fastest expanded run still needs to
+save 0.260409 ms to reach 90 tok/s. The union of measured GPU
+intervals covers 11.288460 ms per token (99.27% of elapsed time).
+Even removing all uncovered time while holding those intervals fixed
+would give 88.59 tok/s. These timings do not measure execution unit
+occupancy. At least 0.177 ms of GPU time must also be saved
+under that assumption.
+
+Keep the current defaults. A separate experiment could fit the Q4_K
+payload using the observed second moments of `result_norm` in
+`collect_activations.cr`. Hold the row order and body fixed to isolate
+that change from the choice of Q6_K rows.
+
+### Reproducing the additional calibration panel
+
+Use the preceding build commands for `screen6` and `screen4`, the
+corresponding exported GGUF paths, `LINK`, `DORY2_SIX_DIR` and
+`DORY2_HEAD_Q4`. Set `run` to a fresh directory and `eval_root` to
+the same four frozen evaluation panels. The following Bash commands
+rebuild both calibration panels and the new BF16 evaluation panel.
+The seed captures can also be reused after checking the prompt, model,
+body and head hashes. Run one GPU command at a time on an idle device.
+
+```sh
+s=scripts/dory2_reference
+unset DORY2_HEAD_ORDER DORY2_HEAD_Q6_ROWS DORY2_HEAD_CALIBRATION
+scripts/run_safe.sh "$(command -v crystal)" 240 4800 build \
+  "$s/head_prompts.cr" -o "$run/head_prompts" --link-flags "$LINK"
+for panel in seed extra novel; do
+  d="$run/$panel"
+  mkdir "$d"
+  scripts/run_safe.sh "$run/head_prompts" 90 4500 \
+    "$s/head_prompts/$panel.json" "$d/prompts"
+  scripts/run_safe.sh "$work/screen6" 1200 22000 bf16 \
+    "$d/teacher" 64 "$d"/prompts/*.ids
+  if [[ $panel == novel ]]; then continue; fi
+  DORY2_HEAD_CALIBRATION="$d/q6" scripts/run_safe.sh "$work/screen6" \
+    1200 16384 six "$d/teacher" 64 "$DORY2_SIX_DIR" "$d"/prompts/*.ids
+  DORY2_HEAD_CALIBRATION="$d/q4" DORY2_HEAD_Q6_ROWS=0 \
+    scripts/run_safe.sh "$work/screen4" 1200 16384 six \
+    "$d/teacher" 64 "$DORY2_SIX_DIR" "$d"/prompts/*.ids
+done
+held=(--heldout-dir "$run/novel/teacher")
+for panel in quality fresh heldout unseen; do
+  held+=(--heldout-dir "$eval_root/$panel/refs")
+done
+extra=()
+for arm in original expanded; do
+  if [[ $arm == expanded ]]; then
+    extra=(--extra-calibration "$run/extra/teacher" "$run/extra/q6" "$run/extra/q4")
+  fi
+  python3 -B "$s/head_sensitivity.py" --teacher-dir "$run/seed/teacher" \
+    --q6-dir "$run/seed/q6" --q4-dir "$run/seed/q4" "${extra[@]}" "${held[@]}" \
+    --selection "$DORY2_SIX_DIR/selection.json" --q4-head "$DORY2_HEAD_Q4/output.q4k" \
+    --base-gguf "$DORY2_Q4_GGUF" --prefix 16384 --max-swaps 2048 \
+    --output-dir "$run/$arm"
+done
+```
+
+Use `DORY2_HEAD_Q6_ROWS=16384` and `DORY2_HEAD_ORDER="$run/$arm"`
+with the indexed binary. Unset the calibration output variable for
+evaluation and timing. The fixed control uses the non-indexed split
+head with the same budget. Refit the orders whenever the quantizer,
+checkpoint, Six body or calibration inputs change.
+
 ## Checks
 
 ```sh

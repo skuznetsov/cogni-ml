@@ -1,0 +1,18 @@
+{
+  "flour": "A baker mixes 840 grams of flour with 560 grams of water, then adds 140 grams of starter containing equal parts flour and water. Work out the final hydration percentage and explain the calculation.",
+  "parcel": "A depot sorts parcels by destination and then by arrival time. Write a Python function that returns the first three arrivals for each destination without changing the original list. Explain the ordering of ties.",
+  "winter": "Explain to a child why a pond freezes at the surface first and what happens to the water below the ice. Use an everyday example and mention one limitation of the analogy.",
+  "notice": "Draft a short public notice explaining that the library entrance on Birch Street is closed for repairs from Monday through Wednesday. Visitors can use the courtyard ramp and returns are still accepted.",
+  "folklore": "Continue this story in the voice of an observant child. Every morning a small green suitcase appeared on the fifth step of the lighthouse. One foggy Friday it was open, and a sparrow stood inside.",
+  "cables": "You have two identical cables wired in parallel between a battery and a lamp. If one cable is disconnected, what happens to the total resistance of the cables and the current through the lamp? State your assumptions.",
+  "sensors": "Write a SQL query using a window function to find the most recent reading for each sensor from readings(sensor_id, reading_id, measured_at, value). Resolve equal timestamps deterministically and describe an index that helps.",
+  "seating": "Six friends sit around a round table. Two of them want to sit together. How many distinct arrangements are possible if rotations count as the same arrangement but reflections count separately? Explain your reasoning.",
+  "cello": "Describe how a cellist can play two different pitches on one string. Connect the length of the vibrating part to frequency, and explain the role of the bow.",
+  "contracts": "Summarize in plain English. Under the revised agreement, equipment may be returned within fourteen days of delivery in the original packaging. The supplier pays for return shipping only if the equipment is defective.",
+  "sorting": "Show how to merge two sorted arrays in Rust without cloning either input array. Explain ownership, how you handle equal elements, and the running time.",
+  "harbor": "Переведи на английский язык для информационной таблички. Когда уровень воды поднимается выше верхней отметки, движение судов через старый шлюз приостанавливают. Ожидайте сигнала смотрителя.",
+  "basalt": "На побережье нашли несколько чёрных камней с мелкими отверстиями. Как геолог объяснил бы их возможное происхождение? Назови два наблюдения, которые помогли бы проверить его версию.",
+  "library": "En français, propose trois activités pour un atelier de lecture destiné aux enfants de neuf ans. Décris le matériel nécessaire et la durée de chaque activité.",
+  "postcard": "Escribe una postal a una amiga desde una ciudad con tranvías y jardines. Cuenta un pequeño incidente divertido del viaje y explica por qué te gustaría volver en primavera.",
+  "citrus": "A survey asked 200 people whether they liked oranges and lemons. Of these, 125 liked oranges, 95 liked lemons and 35 liked neither. How many liked both? Show how to check the result."
+}

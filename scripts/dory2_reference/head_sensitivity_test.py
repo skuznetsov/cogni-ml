@@ -193,5 +193,151 @@ class RecordAndArtifactTests(unittest.TestCase):
                     vocab_size=hs._VOCAB_SIZE)
 
 
+class MultiPanelTests(unittest.TestCase):
+    @staticmethod
+    def _record(logits):
+        greedy_id = int(np.argmax(logits))
+        return np.asarray([greedy_id], dtype="<i4").tobytes() + np.asarray(logits, dtype="<f4").tobytes()
+
+    @classmethod
+    def _make_panel(cls, root, label, rows):
+        directories = tuple(root / f"{label}-{kind}" for kind in ("teacher", "q6", "q4"))
+        for directory in directories:
+            directory.mkdir()
+        for name, prompt, teacher, q6, q4 in rows:
+            header = hashlib.sha256(prompt).hexdigest().encode("ascii") + b"\n"
+            for directory, logits in zip(directories, (teacher, q6, q4)):
+                (directory / name).write_bytes(header + cls._record(logits))
+        return directories
+
+    @staticmethod
+    def _zero_row(vocab_size=4):
+        return np.zeros(vocab_size, dtype="<f4")
+
+    def test_extra_panels_reject_duplicate_names_prompt_hashes_and_alignment_errors(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            zero = self._zero_row()
+            base = self._make_panel(root, "base", [("same.ids.bfrows", b"base", zero, zero, zero)])
+            duplicate_name = self._make_panel(
+                root, "duplicate-name", [("same.ids.bfrows", b"different", zero, zero, zero)])
+            with self.assertRaisesRegex(ValueError, "duplicate calibration filename"):
+                hs._calibration_triplets(*base, [], vocab_size=4,
+                                         extra_calibration=[duplicate_name])
+
+            duplicate_prompt = self._make_panel(
+                root, "duplicate-prompt", [("other.ids.bfrows", b"base", zero, zero, zero)])
+            with self.assertRaisesRegex(ValueError, "duplicate calibration prompt header"):
+                hs._calibration_triplets(*base, [], vocab_size=4,
+                                         extra_calibration=[duplicate_prompt])
+
+            malformed = tuple(root / f"malformed-{kind}" for kind in ("teacher", "q6", "q4"))
+            for directory in malformed:
+                directory.mkdir()
+            header = hashlib.sha256(b"malformed").hexdigest().encode("ascii") + b"\n"
+            (malformed[0] / "same.ids.bfrows").write_bytes(header + self._record(zero))
+            (malformed[1] / "same.ids.bfrows").write_bytes(header + self._record(zero))
+            (malformed[2] / "wrong.ids.bfrows").write_bytes(header + self._record(zero))
+            with self.assertRaisesRegex(ValueError, "same filenames"):
+                hs._calibration_triplets(*base, [], vocab_size=4,
+                                         extra_calibration=[malformed])
+
+    def test_heldout_prompt_from_any_extra_panel_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            zero = self._zero_row()
+            base = self._make_panel(root, "base", [("base.ids.bfrows", b"base", zero, zero, zero)])
+            extra = self._make_panel(root, "extra", [("extra.ids.bfrows", b"extra", zero, zero, zero)])
+            heldout = root / "heldout"
+            heldout.mkdir()
+            prompt = hashlib.sha256(b"extra").hexdigest().encode("ascii") + b"\n"
+            (heldout / "heldout.ids.bfrows").write_bytes(prompt + self._record(zero))
+            with self.assertRaisesRegex(ValueError, "heldout prompt overlaps calibration"):
+                hs._calibration_triplets(*base, [heldout], vocab_size=4,
+                                         extra_calibration=[extra])
+
+    def test_two_panel_scores_match_flat_merge_and_keep_global_provenance(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+
+            def row(q6_id, q6_value, q4_id, q4_value):
+                teacher = np.zeros(hs._VOCAB_SIZE, dtype="<f4")
+                teacher[0] = 0.25
+                q6 = np.zeros_like(teacher)
+                q4 = np.zeros_like(teacher)
+                q6[q6_id] = q6_value
+                q4[q4_id] = q4_value
+                return teacher, q6, q4
+
+            zeros = np.zeros(hs._VOCAB_SIZE, dtype="<f4")
+            panel_z = self._make_panel(
+                root, "panel-z", [("z.ids.bfrows", b"prompt-z", *row(1, 1.0, 2, 0.8))])
+            panel_a = self._make_panel(
+                root, "panel-a", [("a.ids.bfrows", b"prompt-a", *row(3, 1.2, 4, 1.5))])
+            heldout = root / "heldout"
+            heldout.mkdir()
+            heldout_header = hashlib.sha256(b"heldout").hexdigest().encode("ascii") + b"\n"
+            (heldout / "heldout.ids.bfrows").write_bytes(heldout_header + self._record(zeros))
+
+            flat = tuple(root / f"flat-{kind}" for kind in ("teacher", "q6", "q4"))
+            for directory in flat:
+                directory.mkdir()
+            for flat_dir, first_dir, second_dir in zip(flat, panel_z, panel_a):
+                (flat_dir / "z.ids.bfrows").write_bytes((first_dir / "z.ids.bfrows").read_bytes())
+                (flat_dir / "a.ids.bfrows").write_bytes((second_dir / "a.ids.bfrows").read_bytes())
+
+            q4_head = root / "output.q4k"
+            base_gguf = root / "base.gguf"
+            selection = root / "selection.json"
+            q4_head.write_bytes(b"q4 head")
+            base_gguf.write_bytes(b"base gguf")
+            selection.write_bytes(b'{"schema":"model-selection"}\n')
+
+            multipanel = hs.generate(
+                teacher_dir=panel_z[0], q6_dir=panel_z[1], q4_dir=panel_z[2],
+                heldout_dirs=[heldout], extra_calibration=[panel_a],
+                output_dir=root / "multipanel-output", selection_path=selection,
+                q4_head=q4_head, base_gguf=base_gguf, prefix=4, max_swaps=2)
+            flat_merge = hs.generate(
+                teacher_dir=flat[0], q6_dir=flat[1], q4_dir=flat[2],
+                heldout_dirs=[heldout], output_dir=root / "flat-output",
+                selection_path=selection, q4_head=q4_head, base_gguf=base_gguf,
+                prefix=4, max_swaps=2)
+
+            self.assertEqual(multipanel["calibration_record_count"], 2)
+            self.assertEqual([item["name"] for item in multipanel["calibration_files"]],
+                             ["a.ids.bfrows", "z.ids.bfrows"])
+            self.assertEqual(multipanel["calibration_files"], flat_merge["calibration_files"])
+            for key in ("q6_bound_nats", "bf16_kl_nats", "q6_kl_nats"):
+                self.assertEqual(multipanel[key], flat_merge[key])
+            self.assertLessEqual(
+                multipanel["q6_kl_nats"]["hybrid_sum"],
+                multipanel["q6_kl_nats"]["upper_bound_sum"] + 1e-10)
+            multipanel_order = (root / "multipanel-output" / "order.u32").read_bytes()
+            flat_order = (root / "flat-output" / "order.u32").read_bytes()
+            self.assertEqual(multipanel_order, flat_order)
+            calibration_doc = json.loads((root / "multipanel-output" / "calibration.json").read_text())
+            self.assertEqual(calibration_doc["additional_calibration_directories"], [{
+                "teacher": str(panel_a[0].resolve()),
+                "q6": str(panel_a[1].resolve()),
+                "q4": str(panel_a[2].resolve()),
+            }])
+            flat_doc = json.loads((root / "flat-output" / "calibration.json").read_text())
+            self.assertNotIn("additional_calibration_directories", flat_doc)
+
+    def test_cli_accepts_repeatable_extra_calibration_panels(self):
+        args = hs._parser().parse_args([
+            "--teacher-dir", "teacher", "--q6-dir", "q6", "--q4-dir", "q4",
+            "--heldout-dir", "heldout", "--output-dir", "output",
+            "--selection", "selection.json", "--q4-head", "head.q4k", "--base-gguf", "base.gguf",
+            "--extra-calibration", "teacher-a", "q6-a", "q4-a",
+            "--extra-calibration", "teacher-b", "q6-b", "q4-b",
+        ])
+        self.assertEqual(args.extra_calibration, [
+            [Path("teacher-a"), Path("q6-a"), Path("q4-a")],
+            [Path("teacher-b"), Path("q6-b"), Path("q4-b")],
+        ])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,18 @@
+{
+  "novel_spectral_class": "Astronomers sort stars into spectral classes O, B, A, F, G, K, and M. Explain what the sequence mainly tracks, why the color trend follows it, and why luminosity is a separate classification dimension.",
+  "novel_mobius_band": "Describe how to make a Möbius band from a paper strip with one half-twist. Explain why it has one continuous side and one boundary loop, using the term non-orientable.",
+  "novel_inverse_kinematics": "A two-link robot arm must place its end effector at a target point. Explain inverse kinematics, joint angles, and the possibility of elbow-up and elbow-down solutions without calculating a specific target.",
+  "novel_match_cut": "Define a match cut for a film editor and distinguish it from a simple dissolve. Invent a two-shot example that connects scenes through matching shape or motion.",
+  "novel_opportunity_cost": "A community club can spend its small event budget on a guest lecturer or a hands-on workshop. Explain opportunity cost using the next-best option they give up, and separate it from money already spent.",
+  "novel_retrieval_practice": "Explain retrieval practice to a student who keeps rereading notes. Compare a brief closed-book recall attempt with passive review and describe how spacing the attempts can help learning.",
+  "novel_condition_number": "In numerical analysis, explain what a condition number says about a problem's sensitivity to small input changes. Distinguish ill-conditioning from an unstable algorithm.",
+  "novel_turbine_yaw": "A wind turbine's nacelle is turned slightly away from the incoming wind. Explain yaw misalignment, the rotor plane, and one reason a yaw controller may correct the heading gradually.",
+  "novel_knuckleball": "Explain why a well-known baseball knuckleball can move unpredictably when it has very little spin. Use the terms seam, wake, and changing aerodynamic force without giving pitching advice.",
+  "novel_coral_symbiosis": "Describe the relationship between reef-building coral animals and their photosynthetic symbionts. Explain what coral bleaching means and why it does not by itself prove that a colony is dead.",
+  "novel_littles_law": "A small bicycle repair shop has an average of 6 jobs in progress and completes 3 jobs per day. Use Little's law to estimate average time in the system, define each variable, and state the steady-flow assumption.",
+  "novel_elevator_fsm": "Sketch a finite-state machine for a toy elevator controller with states idle, moving, and doors-open. Give two events and their transitions, and explain why state names are clearer than unrelated Boolean flags.",
+  "novel_z_buffer": "In computer graphics, explain how a z-buffer helps decide which surface is visible at a pixel. Describe the depth comparison and one artifact that can occur when two surfaces have nearly equal depth.",
+  "novel_modus_ponens": "Explain the difference between modus ponens and affirming the consequent with symbolic forms. Give a tiny fictional example showing why the second argument is invalid.",
+  "novel_collision_elasticity": "Two identical billiard balls collide head-on, with one initially at rest. For an ideal elastic collision, describe the expected exchange of velocities and name the conserved quantities.",
+  "novel_pulsar_timing": "A radio telescope records pulses arriving from a rapidly rotating neutron star. Explain how pulse timing reveals a period and how a gradual change in that period can indicate rotational slowdown."
+}

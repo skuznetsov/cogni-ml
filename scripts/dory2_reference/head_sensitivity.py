@@ -47,32 +47,43 @@ def _list_rows(directory: Path, *, vocab_size: int) -> dict[str, Path]:
 
 
 def _calibration_triplets(teacher_dir: Path, q6_dir: Path, q4_dir: Path,
-                          heldout_dirs: list[Path], *, vocab_size: int):
-    sources = {
-        "teacher": _list_rows(teacher_dir, vocab_size=vocab_size),
-        "q6": _list_rows(q6_dir, vocab_size=vocab_size),
-        "q4": _list_rows(q4_dir, vocab_size=vocab_size),
-    }
-    names = set(sources["teacher"])
-    if set(sources["q6"]) != names or set(sources["q4"]) != names:
-        raise ValueError("teacher, q6, and q4 directories must contain the same filenames")
-
+                          heldout_dirs: list[Path], *, vocab_size: int,
+                          extra_calibration=()):
+    panels = [(teacher_dir, q6_dir, q4_dir), *extra_calibration]
     seen_headers: set[str] = set()
+    seen_names: set[str] = set()
     triplets = []
     record_size = 4 + 4 * vocab_size
-    for name in sorted(names):
-        paths = tuple(sources[kind][name] for kind in ("teacher", "q6", "q4"))
-        headers = tuple(_read_header(path) for path in paths)
-        if len(set(headers)) != 1:
-            raise ValueError(f"{name}: prompt identity headers differ across teacher/q6/q4")
-        header = headers[0]
-        if header in seen_headers:
-            raise ValueError(f"duplicate calibration prompt header: {header}")
-        seen_headers.add(header)
-        counts = {(path.stat().st_size - _HEADER_SIZE) // record_size for path in paths}
-        if len(counts) != 1:
-            raise ValueError(f"{name}: record counts differ across teacher/q6/q4")
-        triplets.append((name, paths, header))
+    for panel in panels:
+        if len(panel) != 3:
+            raise ValueError("each calibration panel must contain teacher, q6, and q4 directories")
+        sources = {
+            "teacher": _list_rows(Path(panel[0]), vocab_size=vocab_size),
+            "q6": _list_rows(Path(panel[1]), vocab_size=vocab_size),
+            "q4": _list_rows(Path(panel[2]), vocab_size=vocab_size),
+        }
+        names = set(sources["teacher"])
+        if set(sources["q6"]) != names or set(sources["q4"]) != names:
+            raise ValueError("teacher, q6, and q4 directories must contain the same filenames")
+
+        for name in sorted(names):
+            if name in seen_names:
+                raise ValueError(f"duplicate calibration filename across panels: {name}")
+            paths = tuple(sources[kind][name] for kind in ("teacher", "q6", "q4"))
+            headers = tuple(_read_header(path) for path in paths)
+            if len(set(headers)) != 1:
+                raise ValueError(f"{name}: prompt identity headers differ across teacher/q6/q4")
+            header = headers[0]
+            if header in seen_headers:
+                raise ValueError(f"duplicate calibration prompt header: {header}")
+            seen_names.add(name)
+            seen_headers.add(header)
+            counts = {(path.stat().st_size - _HEADER_SIZE) // record_size for path in paths}
+            if len(counts) != 1:
+                raise ValueError(f"{name}: record counts differ across teacher/q6/q4")
+            triplets.append((name, paths, header))
+
+    triplets.sort(key=lambda item: item[0])
 
     heldout_sources = []
     heldout_headers: set[str] = set()
@@ -274,8 +285,9 @@ def _finite_sum(values: np.ndarray) -> float:
 
 def generate(*, teacher_dir: Path, q6_dir: Path, q4_dir: Path, heldout_dirs: list[Path],
              output_dir: Path, selection_path: Path, q4_head: Path, base_gguf: Path,
-             prefix: int, max_swaps: int = 2048) -> dict:
+             prefix: int, max_swaps: int = 2048, extra_calibration=()) -> dict:
     """Generate order files and return the selection evidence object."""
+    extra_calibration = tuple(tuple(Path(path) for path in panel) for panel in (extra_calibration or ()))
     if not q4_head.is_file() or not base_gguf.is_file() or not selection_path.is_file():
         raise ValueError("q4 head, base GGUF, and selection input must be existing files")
     if prefix < 4 or prefix > _VOCAB_SIZE - 4 or prefix % 4:
@@ -293,7 +305,8 @@ def generate(*, teacher_dir: Path, q6_dir: Path, q4_dir: Path, heldout_dirs: lis
         raise ValueError("selection input must differ from order.u32, order.json, and calibration.json")
 
     triplets, heldout_sources, heldout_count = _calibration_triplets(
-        Path(teacher_dir), Path(q6_dir), Path(q4_dir), heldout_dirs, vocab_size=_VOCAB_SIZE)
+        Path(teacher_dir), Path(q6_dir), Path(q4_dir), heldout_dirs, vocab_size=_VOCAB_SIZE,
+        extra_calibration=extra_calibration)
     scores = np.zeros(_VOCAB_SIZE, dtype=np.float64)
 
     def add_score(teacher, q6, q4):
@@ -398,6 +411,15 @@ def generate(*, teacher_dir: Path, q6_dir: Path, q4_dir: Path, heldout_dirs: lis
         "calibration_files": calibration_files,
         "heldout_sources": heldout_sources,
     }
+    if extra_calibration:
+        selection["additional_calibration_directories"] = [
+            {
+                "teacher": str(Path(panel[0]).resolve()),
+                "q6": str(Path(panel[1]).resolve()),
+                "q4": str(Path(panel[2]).resolve()),
+            }
+            for panel in extra_calibration
+        ]
     calibration_bytes = (json.dumps(selection, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
     order = np.concatenate((q6_ids, q4_ids)).astype("<u4", copy=False)
     order_bytes = order.tobytes()
@@ -423,6 +445,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--teacher-dir", type=Path, required=True)
     parser.add_argument("--q6-dir", type=Path, required=True)
     parser.add_argument("--q4-dir", type=Path, required=True)
+    parser.add_argument("--extra-calibration", type=Path, nargs=3, action="append",
+                        metavar=("TEACHER_DIR", "Q6_DIR", "Q4_DIR"),
+                        help="additional aligned calibration panel; repeat for more panels")
     parser.add_argument("--heldout-dir", type=Path, action="append", required=True,
                         help="directory containing heldout *.ids.bfrows headers; repeatable")
     parser.add_argument("--output-dir", type=Path, required=True,
@@ -449,6 +474,7 @@ def main(argv=None) -> int:
             heldout_dirs=args.heldout_dir, output_dir=args.output_dir,
             selection_path=args.selection, q4_head=args.q4_head, base_gguf=args.base_gguf,
             prefix=args.prefix, max_swaps=args.max_swaps,
+            extra_calibration=args.extra_calibration or (),
         )
     except (OSError, ValueError) as error:
         parser.error(str(error))
