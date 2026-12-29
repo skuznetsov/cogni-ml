@@ -1262,6 +1262,9 @@ require "spec"
             {% if flag?(:dory2_direct_up) %}
               decode.size.should eq(12288_i64 * ML::Dory2::Metal::Weights::DirectRow::ROW_BYTES)
               decode.buffer.size.should eq(decode.size)
+              {% if flag?(:dory2_column_q4) %}
+                decode.size.should be < weights[name].size
+              {% end %}
             {% elsif flag?(:dory2_short_up) %}
               decode.size.should eq(12288_i64 * ML::Dory2::Metal::Q4Short::ROW_BYTES)
               decode.buffer.size.should eq(decode.size)
@@ -1694,6 +1697,9 @@ require "spec"
                 {% if flag?(:dory2_direct_gdp) %}
                   decode.size.should eq(tensor.dims[1] * ML::Dory2::Metal::Weights::DirectRow::ROW_BYTES)
                   decode.buffer.size.should eq(decode.size)
+                  {% if flag?(:dory2_column_q4) %}
+                    decode.size.should be < weights[name].size
+                  {% end %}
                 {% elsif flag?(:dory2_short_gdp) %}
                   decode.size.should eq(tensor.dims[1] * ML::Dory2::Metal::Q4Short::ROW_BYTES)
                   decode.buffer.size.should eq(decode.size)

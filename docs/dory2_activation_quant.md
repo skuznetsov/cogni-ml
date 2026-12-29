@@ -8869,6 +8869,115 @@ python3 -B "$s/bench_g32_six_probes.py" "$OUT/projections" \
 scripts/run_safe.sh "$(command -v crystal)" 240 9000 spec "$s/g32_six_probe_data_spec.cr"
 ```
 
+## Lossless Q4_K columns for 21 FFN up and 34 GDP input calls
+
+The paired Column layout is opt-in. It reduced the Q4_K payload by
+4,814,848 bytes per two-pass token (0.463%). Both separate builds and
+both combined layouts lost to the matched Six control on M2 Max. Keep
+the native Q4_K readers for these calls.
+
+### Representation and accounting
+
+For each 3,072-wide row, move the 1,536 code bytes into three waves of
+32 aligned 16-byte lane loads. A pair has two code rows followed by two
+184-byte metadata rows, giving a 3,440-byte stride aligned to 16 bytes.
+The metadata stores the 12 low-byte pairs, four high words shared across
+three waves and the original 144 bytes of GGUF scale/min descriptors.
+For each block store the raw half bits of `d` and the integer difference
+`dmin_bits - d_bits + 4096` in 13 bits each. Each lane loads one high word
+before the loop and only its three descriptor halves inside the loop.
+The native dot product and reduction order are unchanged.
+
+The 4,836,864 blocks in this checkpoint have `d_bits` in 0–5,406 and
+biased differences in 1,932–8,120. The packer rejects negative or
+nonfinite halves, out-of-range fields and invalid buffers before writing.
+These bounds must be checked again for every new matrix.
+
+| Q4_K scope | Matrices | Rows visited/token | Native bytes/token | Column bytes/token |
+| --- | ---: | ---: | ---: | ---: |
+| FFN up, 21 calls | 15 | 258,048 | 445,906,944 | 443,842,560 |
+| GDP input, 34 calls | 125 | 343,808 | 594,100,224 | 591,349,760 |
+| Combined | 140 | 601,856 | 1,040,007,168 | 1,035,192,320 |
+
+These counts include repeated visits, with each row counted once per
+visit. The 17 mixed GDP calls also read 394,813,440 bytes of unchanged
+Q6_K V weights. Twelve G32 Six up calls add 271,319,040 unchanged bytes.
+Summing the requested sizes over all lanes including duplicate header
+reads gives 3,072 bytes per Q4_K row for native and 2,432 for Column.
+The distinct row payload falls from 1,728 to 1,720 bytes. Neither measure
+gives physical DRAM traffic. The original GGUF remains available for
+prefill, so the combined lazy decode cache adds 693,283,840 bytes.
+
+### Matched generation and command profiles
+
+Each process ran one variant, both passes, 160 greedy steps without
+drafting, one warmup and three measured repeats. The launch and each
+repeat required three fresh GPU samples at or below 10% busy. The fastest
+eligible repeat across processes had to reach 1,370 MHz before rounding,
+70% clock coverage and 70% activity. There was no CPU gate. The native
+Q4_K_M throughput reference follows its own greedy trajectory without
+packed Q6. The other rows share the Six selection and packed Q6.
+
+| Full graph | Eligible | Best tok/s | GPU MHz | 55 calls, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Native Q4_K_M | 5/6 | 87.659 | 1395.70 | — |
+| Six control | 5/6 | 85.747 | 1398.00 | 4.2985 |
+| Column up only | 4/9 | 84.883 | 1398.00 | 4.3306 |
+| Column GDP only | 4/6 | 84.157 | 1398.00 | 4.4024 |
+| Column combined | 7/9 | 83.227 | 1385.45 | 4.3885 |
+| Banded combined, isolated experiment | 5/6 | 84.042 | 1389.45 | 4.3856 |
+
+The last column comes from a separate, instrumented process per variant.
+All five winning profiles ran at 1,398 MHz. Up alone rose from 1.3787 to
+1.4137 ms for 21 calls. GDP alone rose from 2.9198 to 3.0136 ms for 34
+calls. The banded experiment fetched all three waves of metadata in
+advance at the same size. It recovered some throughput but still lost.
+Of 16 offline g14s compute sections, only the requested up and/or GDP
+kernels changed. In the combined build, up grew from 5,624 to 5,766
+bytes, pure GDP from 2,976 to 3,152 and mixed GDP from 5,436 to 5,614.
+Code size alone cannot explain the timing.
+
+Six needs 0.5511 ms per token to reach 90 tok/s in this comparison.
+Even scaling the entire 4.2985 ms for these calls in proportion to the
+Q4_K byte reduction gives only 0.0199 ms. This simple estimate ignores
+cache behavior and the added unpack work. Further header-only changes
+have little leverage under that assumption. The code stream itself uses
+924,450,816 bytes per token, with empirical single-nibble entropy of
+3.861 bits for up and 3.858 for GDP. The census found no constant groups
+of 32 codes. Reducing that stream substantially needs a different model
+of the codes, a change in reuse, or another quality-checked representation.
+
+### Correctness and reproduction
+
+The three Column builds and the isolated banded build each matched the
+frozen Six IDs and all 42,205,184 FP32 logits on two prompts. Independent
+array-based packing matched every resident Q4_K matrix. Replacing 148
+native Q4_K views with zero buffers after row index 1 broke the control
+on index 2. The combined Column run still matched every logit. Separate
+up and GDP builds also passed the 14 Metal examples each, as did the
+combined build and its additional GDP V overlay test.
+
+We reran Q4_K_M and combined Column against the same hashed BF16 teacher
+rows on 64 prompts. Each matched 3,519 of 3,733 top-1 choices. Column
+reproduced the Six scores on all prompts, with mean KL 0.02585461 versus
+0.02625625 for Q4_K_M. The relative change was −1.530% with a paired
+prompt bootstrap 95% interval of [−4.096%, +0.896%] over 20,000 draws.
+These data do not establish better quality than Q4_K_M.
+
+Use the model, bridge, selection and profiling commands above. Remove
+one direct flag for a single family. Remove the Column and both direct
+flags for the Six control. Run each GPU process separately on an idle
+device. Repeat the checks after changes to the model, selection, compiler,
+hardware, layout or trajectory.
+
+```sh
+flags=(-Ddory2_first_sparse6 -Ddory2_plane_sparse6 -Ddory2_packed_q6
+       -Ddory2_column_q4 -Ddory2_direct_up -Ddory2_direct_gdp)
+scripts/run_safe.sh "$(command -v crystal)" 180 4096 spec spec/dory2_q4_column_spec.cr
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 10000 spec \
+  --release "${flags[@]}" spec/dory2_quant_metal_spec.cr --link-flags "$LINK"
+```
+
 ## Checks
 
 ```sh

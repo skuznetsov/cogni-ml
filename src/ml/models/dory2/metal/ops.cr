@@ -76,7 +76,9 @@ module ML::Dory2::Metal
                           (DecodeUnpack::WAVE_GDP ? "#define DORY2_WAVE_GDP 1\n" : "") +
                           (DecodeUnpack::WAVE_BROADCAST ? "#define DORY2_WAVE_BROADCAST 1\n" : "")
     {% if flag?(:dory2_direct_up) || flag?(:dory2_direct_gdp) %}
-      {% if flag?(:dory2_fixed_q4) %}
+      {% if flag?(:dory2_column_q4) %}
+        private DIRECT_SOURCE = "#define DORY2_COLUMN_Q4 1\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/q4_column.metal") }} + "\n#define DORY2_DIRECT_LOAD dory2_q4_column_load\n"
+      {% elsif flag?(:dory2_fixed_q4) %}
         private DIRECT_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/q4_fixed.metal") }} + "\n#define DORY2_DIRECT_LOAD dory2_q4_fixed_load\n"
       {% else %}
         private DIRECT_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/q4_direct.metal") }} + "\n#define DORY2_DIRECT_LOAD dory2_q4_direct_load\n"

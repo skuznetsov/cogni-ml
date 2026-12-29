@@ -264,6 +264,17 @@ static inline void dory2_q4_fixed(
 #endif
     );
 #endif
+#ifdef DORY2_COLUMN_Q4
+    static_assert(!use_direct || Rows == 2, "Column Q4_K requires paired rows");
+    uint column_high[Rows] = {};
+    if (use_direct) {
+        // first_row is a multiple of Rows. Each high word covers all waves.
+        device const uchar* pair = weights + first_row * DORY2_DIRECT_ROW_BYTES;
+        FOR_UNROLL for (short row = 0; row < Rows; ++row) {
+            column_high[row] = dory2_q4_column_high_word(pair, uint(row), ix);
+        }
+    }
+#endif
     device const float* y4 = x + ix * 256u + 64u * iq + 8u * ir;
     float yl[16], yh[16];
     float sumf[Rows] = {};
@@ -411,11 +422,17 @@ static inline void dory2_q4_fixed(
             {
 #ifdef DORY2_DIRECT_LOAD
                 if (use_direct) {
+#ifdef DORY2_COLUMN_Q4
+                    device const uchar* pair = weights + first_row * DORY2_DIRECT_ROW_BYTES;
+                    header = DORY2_DIRECT_LOAD(pair, uint(row), wave, uint(lane),
+                                               column_high[row], direct_codes);
+#else
                     device const uchar* p = weights + (first_row + uint(row)) * DORY2_DIRECT_ROW_BYTES;
                     uint dh_bits;
                     uint2 pairs;
                     DORY2_DIRECT_LOAD(p, wave, uint(lane), direct_codes, dh_bits, pairs);
                     header = uint4(dh_bits, pairs, 0u);
+#endif
                 } else
 #endif
 #if defined(DORY2_SHORT_UP) || defined(DORY2_SHORT_GDP)
@@ -452,7 +469,7 @@ static inline void dory2_q4_fixed(
             const half2 dh = as_type<half2>(header.x);
             ushort sc16[4];
             thread const uchar* sc8 = (thread const uchar*)sc16;
-#ifdef DORY2_DIRECT_LOAD
+#if defined(DORY2_DIRECT_LOAD) && !defined(DORY2_COLUMN_Q4)
             if (use_direct) {
                 sc16[0] = ushort(header.y);
                 sc16[1] = ushort(header.y >> 16u);
@@ -469,7 +486,11 @@ static inline void dory2_q4_fixed(
             } else
 #endif
             {
+#ifdef DORY2_COLUMN_Q4
+                const uint shift = use_direct ? 0u : 16u * iq;
+#else
                 const uint shift = 16u * iq;
+#endif
                 const ushort a = ushort(header.y >> shift);
                 const ushort b = ushort(header.z >> shift);
                 const ushort c = ushort(header.w >> shift);
