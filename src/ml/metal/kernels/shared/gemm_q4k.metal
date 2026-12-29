@@ -210,16 +210,18 @@ static inline float4 q4k_dot_packed(uint2 bits, thread const float* y) {
 // halfword scale reads. Standalone projections read the full scale words.
 enum class Q4KMatVec { Scalar, Packed, WordScales, AdapterDown, AdapterUp };
 
-template<Q4KMatVec Mode = Q4KMatVec::Scalar, bool Relu2 = false>
+template<Q4KMatVec Mode = Q4KMatVec::Scalar, bool Relu2 = false,
+         uint AdapterDownRows = 1u, bool AlignedHeader = Relu2,
+         typename XPointer = device const float*>
 static inline void simd_mv_q4k_f32_impl(
-    device const uint8_t* w_raw, device const float* x, device float* output,
+    device const uint8_t* w_raw, XPointer x, device float* output,
     uint in_dim, uint out_dim, uint batch, uint3 tgpig, ushort tiisg, ushort sgitg,
     device const float* gate = nullptr)
 {
     constexpr bool AdapterUp = Mode == Q4KMatVec::AdapterUp;
     constexpr bool AdapterDown = Mode == Q4KMatVec::AdapterDown;
     constexpr bool WordScales = Mode == Q4KMatVec::WordScales || AdapterUp || AdapterDown;
-    constexpr short Rows = AdapterUp || AdapterDown ? 1 : MV_NR0;
+    constexpr short Rows = AdapterDown ? short(AdapterDownRows) : (AdapterUp ? 1 : MV_NR0);
     constexpr uint16_t kmask1 = 0x3f3f;
     constexpr uint16_t kmask2 = 0x0f0f;
     constexpr uint16_t kmask3 = 0xc0c0;
@@ -241,8 +243,8 @@ static inline void simd_mv_q4k_f32_impl(
     const uint row_bytes = nb * 144;  // Q4_K block = 144 B
 
     // Input pointer for this batch row, offset to this thread's y-window.
-    device const float * y_base = x + n * in_dim;
-    device const float * y4 = y_base + ix * QK_K + 64 * iq + 8 * ir;
+    XPointer y_base = x + n * in_dim;
+    XPointer y4 = y_base + ix * QK_K + 64 * iq + 8 * ir;
 
     float yl[16];
     float yh[16];
@@ -268,8 +270,8 @@ static inline void simd_mv_q4k_f32_impl(
             device const uint16_t * q1 = (device const uint16_t *)blk->qs + 16 * iq + 4 * ir;
             half2 dh;
             ushort a, b, c;
-            if (Relu2) {
-                // Dory's fused FFN up checks 16-byte weight alignment.
+            if (AlignedHeader) {
+                // Fused FFN up and RMS adapter down check 16-byte alignment.
                 // Each 144-byte block keeps the entire header aligned.
                 const uint4 header = *reinterpret_cast<device const uint4*>(blk);
                 dh = as_type<half2>(header.x);
@@ -349,7 +351,7 @@ static inline void simd_mv_q4k_f32_impl(
             sum = simd_sum(sum);
         }
         if (AdapterUp ? (tiisg % 8u == 0) : (tiisg == 0)) {
-            if (AdapterDown) sum *= gate[first_row];
+            if (AdapterDown) sum *= gate[first_row + row];
             if (AdapterUp) sum = output[first_row] + sum;
             if (Relu2) {
                 const float v = max(sum, 0.0f);

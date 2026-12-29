@@ -9149,6 +9149,113 @@ DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 10000 spec \
   spec/dory2_quant_metal_spec.cr --link-flags "$LINK"
 ```
 
+## Single-token RMS and loop adapters on Metal
+
+The two-pass G32 Six graph based on `8c397ed5` issued a separate
+modulated RMS and a gated Q4_K adapter down projection at 62 logical
+layers. The rank-256 adapter up adds to the normalized hidden row.
+These experiments preserve the weights, both passes, the full output
+head and greedy decoding. Both options remain off by default.
+
+* `-Ddory2_rms_adapter` computes the same 12 FP32 terms per thread and
+  the same two-stage RMS reduction as the 256-thread decode kernel.
+  Each of 32 threadgroups recomputes that norm and holds a private
+  3,072-float modulated row in threadgroup memory. Its eight SIMD groups
+  each produce one down output, including the gate. Only group zero
+  publishes the row for adapter up in the next dispatch. The aligned
+  16-byte load uses the checked Q4_K base and 144-byte block stride.
+  The header specialization is explicit at this call site. Existing
+  vector FFN and scalar/word adapter paths keep their original choices.
+  Adding exactly one of `-Ddory2_rms_adapter2` or
+  `-Ddory2_rms_adapter4` trades parallelism for more outputs per SIMD.
+* `-Ddory2_residual_norm` consumes 34 pending gated residuals inside
+  the next RMS kernel. The producer must leave its delta intact until
+  the next layer in the same command. Logical layers 37, 61 and 75
+  keep their separate updates. An FFN that writes hidden itself leaves
+  nothing pending. A single threadgroup updates hidden before reduction.
+  The first version differed by one FP32 rounding step at hidden index
+  15 and failed on the first decode row. Explicit `fma` matches the
+  separate residual on this device. The two modes are mutually exclusive
+  because a multi-group RMS cannot update its input in place while other
+  groups still read it.
+
+Trace, strict, verifier, multi-row and BF16 paths keep their original
+sequence. The residual option also disables deferral for output-free
+chunks and at command boundaries. Neither mode changes the KV format.
+
+### Matched M2 Max measurements
+
+Each process warmed up separately and generated 160 tokens three times
+from the same 50-token prompt. Each launch and timed repeat required
+three idle samples at or below 10% GPU utilization. Selection used the
+fastest eligible wall repeat, at least 1,370 active-time-weighted MHz
+before rounding, at least 70% clock coverage and at least 70% active GPU.
+The separate counter captures validate every ordered dispatch, including
+the short to split attention transition after 78 steps. Profile times
+cover modulated RMS, adapters and gated standalone or fused residuals.
+Counter overhead is excluded from the throughput comparison.
+
+| Graph | Best tok/s | MHz | Eligible runs | Dispatches short / split | Profile MHz | RMS, adapters and residuals (ms/token) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| G32 Six control | 85.171 | 1,376.19 | 4/6 | 587 / 596 | 1,398.00 | 1.2700 |
+| G32 Six RMS + adapter down | 85.805 | 1,398.00 | 4/9 | 525 / 534 | 1,391.73 | 1.2422 |
+| G32 Six residual + RMS | 85.318 | 1,398.00 | 4/6 | 553 / 562 | 1,379.81 | 1.3327 |
+| Native Q4_K_M | 87.062 | 1,398.00 | 6/6 | — | — | — |
+
+RMS + adapter down removed 62 dispatches per token. The best rate
+was 0.75% above Six at a higher clock. In the next eligible series
+RMS + adapter down reached 84.936 tok/s at 1,396.51 MHz and Six
+reached 85.018 tok/s at 1,386.84 MHz. The lead did not repeat.
+The selected kernel times fell by 27.8 microseconds per token in
+separate profiles. The fastest fusion still needed 0.543 ms less
+wall time per token to reach 90 tok/s. The native reference follows
+its own frozen greedy trajectory.
+
+A separate preliminary two-row adapter up kernel reached 83.656 tok/s
+at 1,384.76 MHz. The initial RMS/down one-, two- and four-row kernels
+reached 85.667, 79.804 and 79.784 tok/s at 1,397.90, 1,385.96 and
+1,388.72 MHz. An exploratory global adapter header change reached
+86.121 tok/s at 1,381.69 MHz. The final implementation limits this new
+load to the fused kernel. Only the matched source set appears above
+alongside the retained native reference.
+
+### Correctness and reproduction
+
+The final control and both fusions matched every FP32 logit and token
+of the frozen Six reference on two prompts (161 rows each, 42,205,184
+logits per build). Tests also observe the selected pipeline, intermediate
+buffers, guard regions, offsets, alias checks and unfused fallbacks.
+Each build passed 14 quantized Metal examples. Both fusions passed the
+strict chunk and continuation test. The two additional row widths passed
+their own fused intermediate checks. Host controls passed 22 examples
+and three invalid flag combinations failed compilation.
+
+On four BF16 panels the aligned adapter and the earlier residual build
+reproduced the Six scores on all 64 prompts. Both Six and native
+Q4_K_M matched 3,519 of 3,733 teacher top-1 choices. Mean KL to
+BF16 was 0.02585461 for Six versus 0.02625625 for Q4_K_M, with lower
+KL on 39 of 64 prompts. The paired prompt bootstrap (20,000 draws) gave
+−1.530% with a 95% interval of [−4.096%, +0.896%]. The sample does
+not establish superior accuracy.
+
+With the same GGUF, Metal bridge and selection described above, run
+these on an idle GPU. Replace the final flag with
+`-Ddory2_residual_norm` for the alternative. Build the two profiling
+drivers separately with the same flags. Recheck all measurements after
+a change to the hardware, compiler, graph, model or trajectory.
+
+```sh
+flags=(-Ddory2_first_sparse6 -Ddory2_plane_sparse6 -Ddory2_packed_q6
+       -Ddory2_rms_adapter)
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 10000 spec \
+  --release "${flags[@]}" spec/dory2_adapter_fusion_metal_spec.cr --link-flags "$LINK"
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 10000 spec \
+  --release "${flags[@]}" spec/dory2_quant_metal_spec.cr --link-flags "$LINK"
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 19000 spec \
+  --release "${flags[@]}" spec/dory2_session_spec.cr -e "replays strict Q4_K_M chunks" \
+  --link-flags "$LINK"
+```
+
 ## Checks
 
 ```sh

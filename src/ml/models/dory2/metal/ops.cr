@@ -110,6 +110,14 @@ module ML::Dory2::Metal
     private FLASH_GQA = "#define DORY2_GQA_PREFILL 1\n" + FLASH
     private MATRIX    = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/prefill.metal") }}
     getter encoder : ML::Metal::ComputeEncoder
+    getter? decode_rows : Bool
+
+    {% if flag?(:dory2_rms_adapter) && flag?(:dory2_residual_norm) %}
+      {% raise "Dory2 RMS fusion variants consume the same normalization" %}
+    {% end %}
+    {% if (flag?(:dory2_rms_adapter2) || flag?(:dory2_rms_adapter4)) && (!flag?(:dory2_rms_adapter) || (flag?(:dory2_rms_adapter2) && flag?(:dory2_rms_adapter4))) %}
+      {% raise "Select one row count with -Ddory2_rms_adapter" %}
+    {% end %}
 
     def initialize(@encoder, @weights : Weights, @strict_prefill : Bool = false, *, @tile_scratch : View? = nil,
                    @decode_rows : Bool = false)
@@ -286,8 +294,20 @@ module ML::Dory2::Metal
         return
       end
 
+      wdn, wup = adapter_weights(dn, up, x, down, gate)
+      set_simd_pipeline("dory2_adapter_down", GDP_MV, 64)
+      wdn.bind(@encoder, 0)
+      x.storage.bind(@encoder, 1)
+      down.storage.bind(@encoder, 2, ML::Metal::BufferAccess::Write)
+      gate.bind(@encoder, 3)
+      @encoder.dispatch_threadgroups({256 // 2, 1, 1}, {64, 1, 1})
+
+      adapter_up(wup, down, x)
+    end
+
+    private def adapter_weights(dn : String, up : String, x : Rows, down : Rows, gate : View) : Tuple(View, View)
       wdn, wup = @weights[dn], @weights[up]
-      unless x.width == 3072 && x.stride == x.width && down.count == 1 && down.width == 256 &&
+      unless x.count == 1 && x.width == 3072 && x.stride == x.width && down.count == 1 && down.width == 256 &&
              down.stride == down.width && gate.size == 256 * 4 && gate.offset % 4 == 0 &&
              x.storage.offset % 16 == 0 && down.storage.offset % 16 == 0 &&
              x.storage.buffer != down.storage.buffer && gate.buffer != down.storage.buffer && gate.buffer != x.storage.buffer
@@ -299,13 +319,10 @@ module ML::Dory2::Metal
           raise ArgumentError.new("Invalid Dory2 adapter weights")
         end
       end
-      set_simd_pipeline("dory2_adapter_down", GDP_MV, 64)
-      wdn.bind(@encoder, 0)
-      x.storage.bind(@encoder, 1)
-      down.storage.bind(@encoder, 2, ML::Metal::BufferAccess::Write)
-      gate.bind(@encoder, 3)
-      @encoder.dispatch_threadgroups({256 // 2, 1, 1}, {64, 1, 1})
+      {wdn, wup}
+    end
 
+    private def adapter_up(wup : View, down : Rows, x : Rows) : Nil
       set_simd_pipeline("dory2_adapter_up", GDP_MV, 64)
       wup.bind(@encoder, 0)
       down.storage.bind(@encoder, 1)
@@ -850,3 +867,7 @@ module ML::Dory2::Metal
     end
   end
 end
+
+{% if flag?(:dory2_rms_adapter) || flag?(:dory2_residual_norm) %}
+  require "./adapter_fusion"
+{% end %}

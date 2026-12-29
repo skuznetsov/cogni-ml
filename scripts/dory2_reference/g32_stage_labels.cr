@@ -119,7 +119,8 @@ end
 
 module ML::Dory2::Metal
   class Session
-    private def layer_step(op : Ops, layer : Layer, pos : Int32, n : Int32, trace : Bool, ffn_rows : Int32) : Nil
+    private def layer_step(op : Ops, layer : Layer, pos : Int32, n : Int32, trace : Bool, ffn_rows : Int32,
+                           previous_gate : View? = nil, defer_residual : Bool = false) : View?
       Dory2Reference::G32::StageLabels.scope("other", layer.logical) { previous_def }
     end
 

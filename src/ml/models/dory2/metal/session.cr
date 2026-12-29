@@ -299,13 +299,28 @@ module ML::Dory2::Metal
       op.attention(q, k, v, @kv[slot], pos, output, @scratch[:workspace])
     end
 
-    private def layer_step(op : Ops, layer : Layer, pos : Int32, n : Int32, trace : Bool, ffn_rows : Int32) : Nil
+    private def layer_step(op : Ops, layer : Layer, pos : Int32, n : Int32, trace : Bool, ffn_rows : Int32,
+                           previous_gate : View? = nil, defer_residual : Bool = false) : View?
       prefix = "blk.#{layer.physical}."
       hidden, x, delta = rows(:hidden, n), rows(:norm, n), rows(:delta, n)
       mod = @mods[layer.logical]?
-      op.norm(hidden, prefix + "attn_norm.weight", x, mod.try { |m| {m.gamma, m.beta} })
       if mod
-        op.adapter(prefix, x, rows(:adapter, n), mod.adapter, delta)
+        {% if flag?(:dory2_rms_adapter) %}
+          op.norm_adapter(prefix, hidden, x, rows(:adapter, n), mod.gamma, mod.beta, mod.adapter, delta, trace: trace)
+        {% else %}
+          {% if flag?(:dory2_residual_norm) %}
+            if previous_gate
+              op.residual_norm(hidden, delta, previous_gate, prefix + "attn_norm.weight", x, {mod.gamma, mod.beta})
+            else
+              op.norm(hidden, prefix + "attn_norm.weight", x, {mod.gamma, mod.beta})
+            end
+          {% else %}
+            op.norm(hidden, prefix + "attn_norm.weight", x, {mod.gamma, mod.beta})
+          {% end %}
+          op.adapter(prefix, x, rows(:adapter, n), mod.adapter, delta)
+        {% end %}
+      else
+        op.norm(hidden, prefix + "attn_norm.weight", x)
       end
       if trace && @trace_projection_inputs && !layer.kind.attention?
         capture(op, "projection-#{layer.logical}", x[0])
@@ -328,7 +343,7 @@ module ML::Dory2::Metal
         name = prefix + "ffn_down.weight"
         # The fused projection has already updated hidden. Traces keep
         # the separate residual and capture below.
-        return if mod && !trace && op.ffn_down_residual?(name, ff, hidden, mod.gate)
+        return nil if mod && !trace && op.ffn_down_residual?(name, ff, hidden, mod.gate)
         op.project(name, ff, delta)
       in .attention?
         mixed = mixed_rows(n)
@@ -344,11 +359,13 @@ module ML::Dory2::Metal
         op.project(prefix + "attn_output.weight", projected, delta)
       end
       if mod
+        return mod.gate if defer_residual
         op.map("dory2_residual", hidden, delta, mod.gate)
       else
         op.map("dory2_add", hidden, delta)
       end
       capture(op, "l_out-#{layer.logical}", hidden[0]) if trace && (layer.logical.in?({0, 1, 5, 13}) || layer.physical == 14)
+      nil
     end
 
     private def forward(op : Ops, tokens : Array(Int32), pos : Int32, output : OutputRows, trace : Bool) : Nil
@@ -378,6 +395,14 @@ module ML::Dory2::Metal
                                first : Int32, stop : Int32) : Nil
       hidden, state = rows(:hidden, n), loop_rows(:state, n)
       input = rows(:loop_input, n)
+      {% if flag?(:dory2_residual_norm) %}
+        # A pending gate refers to the immediately preceding layer's delta
+        # scratch. Only defer when its consumer runs in this command. In
+        # particular, do not cross loop entry/exit or a skipped terminal MLP.
+        can_defer = n == 1 && !trace && !@strict_prefill && !op.decode_rows? &&
+                    @weights.inspector.quantized? && !output.none?
+        previous_gate = nil.as(View?)
+      {% end %}
       (first...stop).each do |index|
         layer = @layout.layers[index]
         enter_loop(op, n, layer.loop_index.not_nil!) if layer.physical == 14
@@ -390,7 +415,14 @@ module ML::Dory2::Metal
           # Preserve the original 64-row GEMM tile and its reduction order.
           ffn_rows = 64 if n >= 128 && n % 64 == 0
         end
-        layer_step(op, layer, pos, n, trace, ffn_rows)
+        {% if flag?(:dory2_residual_norm) %}
+          defer_residual = can_defer && index + 1 < stop && layer.physical != 37 &&
+                           @layout.layers[index + 1].physical != 14 && @mods.has_key?(index + 1)
+          next_gate = layer_step(op, layer, pos, n, trace, ffn_rows, previous_gate, defer_residual)
+          previous_gate = next_gate
+        {% else %}
+          layer_step(op, layer, pos, n, trace, ffn_rows)
+        {% end %}
         if layer.physical == 37
           i = layer.loop_index.not_nil!
           # The layer has finished reading the normalized input.
