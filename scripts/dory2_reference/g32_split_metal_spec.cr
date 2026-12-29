@@ -7,6 +7,7 @@ require "./g32_prime"
 require "./g32_stripe"
 require "./g32_palette"
 require "./g32_transition"
+require "./g32_six_mask"
 require "./g32_sources"
 require "../../src/ml/metal/dispatch"
 require "../../src/ml/metal/process_lease"
@@ -15,7 +16,18 @@ require "../../src/ml/metal/process_lease"
   private alias G32Sources = Dory2Reference::G32::Sources
   private SIX_SLIM_ENABLED = {{ flag?(:dory2_six_slim) }}
   private SIX_FOLD_ENABLED = {{ flag?(:dory2_six_fold) }}
-  private SIX_ROW_BYTES = SIX_FOLD_ENABLED ? Dory2Reference::G32::Transition::ROW_BYTES : (SIX_SLIM_ENABLED ? Dory2Reference::G32::Compact::ROW_BYTES : Dory2Reference::G32::Stripe::ROW_BYTES)
+  private SIX_MASK_ENABLED = {{ flag?(:dory2_six_mask) }}
+  private SIX_ROW_BYTES = if SIX_MASK_ENABLED
+    Dory2Reference::G32::SixMask::ROW_BYTES
+  elsif SIX_FOLD_ENABLED
+    Dory2Reference::G32::Transition::ROW_BYTES
+  elsif SIX_SLIM_ENABLED
+    Dory2Reference::G32::Compact::ROW_BYTES
+  else
+    Dory2Reference::G32::Stripe::ROW_BYTES
+  end
+  # Always retain a Six Stripe reference, including in Six Mask builds.
+  private SIX_STRIPE = "#define DORY2_G32_SIX 1\n" + G32Sources::STRIPE
   private G32_POSITIVE = StaticArray[
     0x3da18fb8_u32, 0x3e747262_u32, 0x3ecf6cea_u32, 0x3f158a3a_u32,
     0x3f491a06_u32, 0x3f8408fb_u32, 0x3fb45dcf_u32, 0x4007469a_u32,
@@ -33,10 +45,17 @@ require "../../src/ml/metal/process_lease"
         block = id // 8
         g = id % 8
         pos = r * 1728 + block * 144
-        # Rows 80 and 97 have 80 linear groups with last offsets 16 and 15.
-        gaussian = r == 97 ? (id < 15 || id == 95) : (37 * id + 13) % 96 >= r % 97
-        # Exercise low codes only in already-linear blocks. Forcing block
-        # zero to be linear in rows 0, 17 or 42 skips those boundaries.
+        # Row 81 has 15 leading Gaussian groups, exercising the maximum hot
+        # lag of 15. Rows 80 and 97 cover the cold boundary and a mixed tail.
+        gaussian = if r == 97
+                     id < 15 || id == 95
+                   elsif r == 81
+                     id < 15
+                   else
+                     (37 * id + 13) % 96 >= r % 97
+                   end
+        # Exercise low scale codes in already-linear blocks without changing
+        # the fixture's stream boundaries.
         untagged_low = (r.in?(95, 96) && block == 0) || (r == 97 && block == 2)
         raise "Untagged fixture changed stream boundary" if untagged_low && gaussian
         # d = 2^-9 or 2^-10, dmin = 2^-10, mn = 3.
@@ -70,6 +89,7 @@ require "../../src/ml/metal/process_lease"
       start = r * Dory2Reference::G32::Split::ROW_BYTES
       count = (packed[start + 145].to_i >> 4) | (packed[start + 147].to_i & 240)
       count.should eq(r == 97 ? 80 : r)
+      (packed[start + 48 + 64].to_i - 64).should eq(15) if r == 81
     end
     {raw, x + x.map { |v| -v }, dots}
   end
@@ -199,13 +219,14 @@ require "../../src/ml/metal/process_lease"
       begin
         pending!("Metal device unavailable") unless ML::Metal::Device.init!
         # Cover every block mask with different neighbours, an untagged
-        # low-scale row, every linear count, and mixed block tags.
-        rows = 386
+        # low-scale row, every linear count, and edge distributions.
+        rows = 418
+        edge_counts = StaticArray[0, 1, 15, 16, 79, 80, 81, 96]
         raw = Bytes.new(rows * 1728, 0_u8)
         rows.times do |r|
           12.times do |block|
             pos = r * 1728 + block * 144
-            tagged = r != 256 && (r < 354 || ((r * 7 + block * 11) & 3) != 0)
+            tagged = r != 256 && (r < 386 || ((r * 7 + block * 11) & 3) != 0)
             raw[pos + 1] = tagged ? 0x98_u8 : 0x18_u8
             raw[pos + 3] = 0x14_u8
             mask = if r < 256
@@ -216,6 +237,21 @@ require "../../src/ml/metal/process_lease"
                      # Row 257+n has exactly n linear groups.
                      m = 0
                      8.times { |g| m |= 1 << g if block * 8 + g >= r - 257 }
+                     m
+                   elsif r < 386
+                     count = edge_counts[(r - 354) // 4]
+                     pattern = (r - 354) % 4
+                     m = 0
+                     8.times do |g|
+                       id = block * 8 + g
+                       gaussian = case pattern
+                                  when 0 then id >= count
+                                  when 1 then id < 96 - count
+                                  when 2 then (37 * id + 13) % 96 >= count
+                                  else        (17 * id + 29) % 96 >= count
+                                  end
+                       m |= 1 << g if gaussian
+                     end
                      m
                    else
                      (r * 53 + 73 * block) & 255
@@ -239,6 +275,10 @@ require "../../src/ml/metal/process_lease"
           base = r * Dory2Reference::G32::Split::ROW_BYTES
           count = (split[base + 145].to_i >> 4) | (split[base + 147].to_i & 240)
           count.should eq(r - 257) if r >= 257 && r < 354
+          count.should eq(edge_counts[(r - 354) // 4]) if r >= 354 && r < 386
+          # With 15 leading Gaussian groups, the first 80 linear entries
+          # have the maximum hot-path native-ID lag of 15.
+          (split[base + 48 + 64].to_i - 64).should eq(15) if r == 379
           expected[97 * r] = count.to_u32
           96.times do |g|
             id = split[base + 48 + g].to_u32
@@ -252,6 +292,7 @@ require "../../src/ml/metal/process_lease"
           {"prime", G32Sources::PRIME, Dory2Reference::G32::Prime::STORAGE_PER_ROW},
           {"routes", G32Sources::ROUTES, Dory2Reference::G32::Dense::ROW_BYTES},
           {"stripe", G32Sources::STRIPE, Dory2Reference::G32::Stripe::ROW_BYTES},
+          {"six_mask", G32Sources::SIX_MASK, Dory2Reference::G32::SixMask::ROW_BYTES},
           {"transition", G32Sources::TRANSITION, Dory2Reference::G32::Transition::ROW_BYTES},
           {"six_fold", G32Sources::SIX_FOLD, Dory2Reference::G32::Transition::ROW_BYTES},
         ].each do |layout, body, stride|
@@ -263,6 +304,8 @@ require "../../src/ml/metal/process_lease"
             Dory2Reference::G32::Prime.pack!(raw, packed_weights)
           elsif layout == "stripe"
             Dory2Reference::G32::Stripe.pack!(raw, packed_weights)
+          elsif layout == "six_mask"
+            Dory2Reference::G32::SixMask.pack!(raw, packed_weights)
           elsif layout.in?("transition", "six_fold")
             Dory2Reference::G32::Transition.pack!(raw, packed_weights)
           else
@@ -279,7 +322,10 @@ require "../../src/ml/metal/process_lease"
               uint row [[threadgroup_position_in_grid]],
               uint grid [[threadgroups_per_grid]],
               ushort lane [[thread_index_in_simdgroup]]) {
-            #ifdef DORY2_G32_TRANSITION
+            #ifdef DORY2_G32_SIX_MASK
+              device const uchar* packed = weights + row * 1792u;
+              const uint count = (dory2_g32_stripe_record(packed, 0u, uint(lane)).w >> 18u) & 127u;
+            #elif defined(DORY2_G32_TRANSITION)
               device const uchar* packed = weights + row * 1784u;
             #ifdef DORY2_G32_SIX_FOLD
               const uint count = dory2_g32_stripe_record(packed, uint(lane) >> 1u, uint(lane)).w >> 18u;
@@ -365,6 +411,8 @@ require "../../src/ml/metal/process_lease"
           {"shift", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::SHIFT},
           {"mantissa", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::MANTISSA},
           {"stripe", Dory2Reference::G32::Stripe::ROW_BYTES, G32Sources::STRIPE},
+          {"six_stripe", Dory2Reference::G32::Stripe::ROW_BYTES, SIX_STRIPE},
+          {"six_mask", Dory2Reference::G32::SixMask::ROW_BYTES, G32Sources::SIX_MASK},
           {"six", SIX_ROW_BYTES, G32Sources::SIX},
           {"transition", Dory2Reference::G32::Transition::ROW_BYTES, G32Sources::TRANSITION},
           {"dense", Dory2Reference::G32::Dense::ROW_BYTES, G32Sources::DENSE},
@@ -380,11 +428,13 @@ require "../../src/ml/metal/process_lease"
           packed = Bytes.new(weights.contents.as(UInt8*), size)
           if layout == "direct"
             Dory2Reference::G32::Direct.pack!(raw, packed)
+          elsif layout == "six_mask" || (layout == "six" && SIX_MASK_ENABLED)
+            Dory2Reference::G32::SixMask.pack!(raw, packed)
           elsif layout == "six" && SIX_FOLD_ENABLED
             Dory2Reference::G32::Transition.pack!(raw, packed)
           elsif layout == "six" && SIX_SLIM_ENABLED
             Dory2Reference::G32::Compact.pack!(raw, packed)
-          elsif layout.in?("stripe", "six")
+          elsif layout.in?("stripe", "six", "six_stripe")
             Dory2Reference::G32::Stripe.pack!(raw, packed)
           elsif layout == "transition"
             Dory2Reference::G32::Transition.pack!(raw, packed)
@@ -414,6 +464,9 @@ require "../../src/ml/metal/process_lease"
             #ifdef DORY2_G32_DIRECT
                 const Dory2G32IDs ids = dory2_g32_direct_ids(row);
                 const uint count = ids.linear_count;
+            #elif defined(DORY2_G32_SIX_MASK)
+                const Dory2G32IDs ids = dory2_g32_stripe_record(row, uint(lane) >> 1u, uint(lane));
+                const uint count = (ids.w >> 18u) & 127u;
             #elif defined(DORY2_G32_TRANSITION)
                 const Dory2G32IDs ids = dory2_g32_stripe_record(row, uint(lane) >> 1u, uint(lane));
                 const uint count = uint(row[245u]);
@@ -505,6 +558,8 @@ require "../../src/ml/metal/process_lease"
           {"mantissa", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::MANTISSA},
           {"palette", Dory2Reference::G32::Palette::ROW_BYTES, G32Sources::PALETTE},
           {"stripe", Dory2Reference::G32::Stripe::ROW_BYTES, G32Sources::STRIPE},
+          {"six_stripe", Dory2Reference::G32::Stripe::ROW_BYTES, SIX_STRIPE},
+          {"six_mask", Dory2Reference::G32::SixMask::ROW_BYTES, G32Sources::SIX_MASK},
           {"six", SIX_ROW_BYTES, G32Sources::SIX},
           {"transition", Dory2Reference::G32::Transition::ROW_BYTES, G32Sources::TRANSITION},
           {"dense", Dory2Reference::G32::Dense::ROW_BYTES, G32Sources::DENSE},
@@ -523,11 +578,13 @@ require "../../src/ml/metal/process_lease"
             Dory2Reference::G32::Direct.pack!(raw, view)
           elsif layout == "palette"
             Dory2Reference::G32::Palette.pack?(raw, view).should be_true
+          elsif layout == "six_mask" || (layout == "six" && SIX_MASK_ENABLED)
+            Dory2Reference::G32::SixMask.pack!(raw, view)
           elsif layout == "six" && SIX_FOLD_ENABLED
             Dory2Reference::G32::Transition.pack!(raw, view)
           elsif layout == "six" && SIX_SLIM_ENABLED
             Dory2Reference::G32::Compact.pack!(raw, view)
-          elsif layout.in?("stripe", "six")
+          elsif layout.in?("stripe", "six", "six_stripe")
             Dory2Reference::G32::Stripe.pack!(raw, view)
           elsif layout == "transition"
             Dory2Reference::G32::Transition.pack!(raw, view)
@@ -542,7 +599,11 @@ require "../../src/ml/metal/process_lease"
           end
           output = ML::MetalBuffer.from_array(Array.new(2 * 12288, -1_f32))
           buffers << output
-          pipeline = ML::Metal::PipelineCache.get_or_compile("dory2_g32_#{layout}_up", source)
+          name = "dory2_g32_#{layout}_up"
+          function_name = layout.in?("six_stripe", "six_mask") ? "dory2_g32_six_up" : name
+          pipeline = ML::Metal::PipelineCache.get(name) do
+            ML::Metal::ComputePipeline.new(name, source, function_name)
+          end
           pipeline.thread_execution_width.should eq(32)
           command = ML::Metal::CommandBuffer.new
           encoder = ML::Metal::ComputeEncoder.new(command)

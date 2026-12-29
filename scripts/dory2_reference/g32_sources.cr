@@ -36,6 +36,18 @@ module Dory2Reference::G32::Sources
   {% if flag?(:dory2_six_fold) && flag?(:dory2_six_slim) %}
     {% raise "dory2_six_fold and dory2_six_slim are incompatible" %}
   {% end %}
+  {% if flag?(:dory2_six_mask) && (flag?(:dory2_six_fold) || flag?(:dory2_six_slim)) %}
+    {% raise "dory2_six_mask is incompatible with dory2_six_fold and dory2_six_slim" %}
+  {% end %}
+  SIX_MASK = "#define DORY2_G32_SIX_MASK 1\n" + SIX_PREFIX + SIX_BODY
   SIX_FOLD = "#define DORY2_G32_SIX_FOLD 1\n#define DORY2_G32_TRANSITION 1\n" + SIX_PREFIX + SIX_BODY
-  SIX      = {{ flag?(:dory2_six_fold) }} ? SIX_FOLD : ({{ flag?(:dory2_six_slim) }} ? SIX_SLIM_BODY : SIX_PREFIX + SIX_BODY)
+  SIX      = if {{ flag?(:dory2_six_mask) }}
+               SIX_MASK
+             elsif {{ flag?(:dory2_six_fold) }}
+               SIX_FOLD
+             elsif {{ flag?(:dory2_six_slim) }}
+               SIX_SLIM_BODY
+             else
+               SIX_PREFIX + SIX_BODY
+             end
 end

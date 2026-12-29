@@ -8,6 +8,7 @@ require "./g32_direct"
 require "./g32_dense"
 require "./g32_prime"
 require "./g32_stripe"
+require "./g32_six_mask"
 require "./g32_transition"
 require "./g32_palette"
 require "./g32_sources"
@@ -21,14 +22,23 @@ module Dory2Reference::G32
   COMPACT_BYTES    = 12288 * Compact::ROW_BYTES
   SIX_SLIM_BYTES   = COMPACT_BYTES
   SIX_SLIM_ENABLED = {{ flag?(:dory2_six_slim) }}
+  SIX_MASK_ENABLED = {{ flag?(:dory2_six_mask) }}
   SIX_FOLD_ENABLED = {{ flag?(:dory2_six_fold) }}
   DIRECT_BYTES     = 12288 * Direct::ROW_BYTES
   STRIPE_BYTES     = 12288 * Stripe::ROW_BYTES
   TRANSITION_BYTES = 12288 * Transition::ROW_BYTES
-  SIX_BYTES        = SIX_FOLD_ENABLED ? TRANSITION_BYTES : (SIX_SLIM_ENABLED ? SIX_SLIM_BYTES : STRIPE_BYTES)
-  PALETTE_BYTES    = Palette::TABLE_BYTES + 12288 * Palette::ROW_BYTES
-  PRIME_BYTES      = 12288 * Prime::STORAGE_PER_ROW
-  TRIAL_MODES      = %w(linear mixed split compact five table u16 paired wide direct stream shift mantissa dense routes fold prime stripe six transition palette linear_all mixed_all split_all compact_all five_all table_all u16_all paired_all wide_all direct_all stream_all shift_all mantissa_all dense_all routes_all fold_all prime_all stripe_all six_all transition_all palette_all)
+  SIX_BYTES        = if SIX_MASK_ENABLED
+                       12288 * SixMask::ROW_BYTES
+                     elsif SIX_FOLD_ENABLED
+                       TRANSITION_BYTES
+                     elsif SIX_SLIM_ENABLED
+                       SIX_SLIM_BYTES
+                     else
+                       STRIPE_BYTES
+                     end
+  PALETTE_BYTES = Palette::TABLE_BYTES + 12288 * Palette::ROW_BYTES
+  PRIME_BYTES   = 12288 * Prime::STORAGE_PER_ROW
+  TRIAL_MODES   = %w(linear mixed split compact five table u16 paired wide direct stream shift mantissa dense routes fold prime stripe six transition palette linear_all mixed_all split_all compact_all five_all table_all u16_all paired_all wide_all direct_all stream_all shift_all mantissa_all dense_all routes_all fold_all prime_all stripe_all six_all transition_all palette_all)
 
   # Diagnostic sessions append one quantized prompt with the default
   # chunk size, then issue single-row steps. Session#append can skip an
@@ -167,6 +177,7 @@ module ML::Dory2::Metal
       prime = mode.starts_with?("prime")
       six = mode.starts_with?("six")
       six_slim = six && Dory2Reference::G32::SIX_SLIM_ENABLED
+      six_mask = six && Dory2Reference::G32::SIX_MASK_ENABLED
       six_fold = six && Dory2Reference::G32::SIX_FOLD_ENABLED
       transition = mode.starts_with?("transition")
       stripe = six || mode.starts_with?("stripe")
@@ -263,7 +274,9 @@ module ML::Dory2::Metal
           buffer = ML::MetalBuffer.new(packed_size.to_i64)
           @windows << buffer
           packed = Bytes.new(buffer.contents.as(UInt8*), packed_size)
-          if six_slim
+          if six_mask
+            Dory2Reference::G32::SixMask.pack!(payload, packed)
+          elsif six_slim
             Dory2Reference::G32::Compact.pack!(payload, packed)
           elsif palette
             unless Dory2Reference::G32::Palette.pack?(payload, packed)
@@ -478,7 +491,14 @@ module ML::Dory2::Metal
         end
       when Dory2Reference::G32::DIRECT_BYTES
         raise "Misaligned G32 direct input" unless input.storage.offset % 16 == 0
-        set_simd_pipeline("dory2_g32_direct_up", G32Sources::DIRECT, 64)
+        # Direct and Six Mask have the same stride but incompatible records.
+        if @weights.g32_six? && Dory2Reference::G32::SIX_MASK_ENABLED
+          set_simd_pipeline("dory2_g32_six_up", G32Sources::SIX, 64)
+        elsif @weights.g32_direct?
+          set_simd_pipeline("dory2_g32_direct_up", G32Sources::DIRECT, 64)
+        else
+          raise "G32 Direct layout mismatch"
+        end
       when Dory2Reference::G32::COMPACT_BYTES
         raise "Misaligned G32 compact input" unless input.storage.offset % 16 == 0
         if @weights.g32_six?

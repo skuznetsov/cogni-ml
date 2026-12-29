@@ -5,8 +5,7 @@
 #ifdef DORY2_G32_STRIPE
 // One record per pair of lanes, with six waves in register order.
 typedef uint4 Dory2G32IDs;
-#ifdef DORY2_G32_TRANSITION
-#define DORY2_G32_CODES 248u
+#if defined(DORY2_G32_TRANSITION) || defined(DORY2_G32_SIX_MASK)
 // First four rank cuts in packed bytes, the fifth in its own byte.
 // Ranks and cuts are at most 96. The sentinel bit prevents byte borrows.
 static inline uint dory2_g32_transition_high(uint group, uint cuts, uint fifth, uint count) {
@@ -16,22 +15,57 @@ static inline uint dory2_g32_transition_high(uint group, uint cuts, uint fifth, 
     const uint passed = popcount(((0x80808080u | (rank * 0x01010101u)) - thresholds) & 0x80808080u);
     return passed + uint(rank >= (linear ? fifth : 80u - fifth));
 }
+#endif
 
-#ifdef DORY2_G32_SIX_FOLD
+#if defined(DORY2_G32_SIX_FOLD) || defined(DORY2_G32_SIX_MASK)
 // Recover high ID bits once per SIMD group. Lane L handles ranks L, L+32
 // and L+64. Two shuffles interleave even and odd waves for each slot.
+static inline uint dory2_g32_fold_ids(uint slot, uint lane, uint cuts, uint fifth, uint count) {
+    const uint h0 = dory2_g32_transition_high(lane, cuts, fifth, count);
+    const uint h1 = dory2_g32_transition_high(lane + 32u, cuts, fifth, count);
+    const uint h2 = dory2_g32_transition_high(lane + 64u, cuts, fifth, count);
+    const uint highs = h0 | (h1 << 6u) | (h2 << 12u);
+    const uint a = simd_shuffle(highs, ushort(slot));
+    const uint b = simd_shuffle(highs, ushort(slot + 16u));
+    return a | (b << 3u) | (count << 18u);
+}
+#endif
+
+#ifdef DORY2_G32_SIX_MASK
+#define DORY2_G32_CODES 256u
+// Each hot prefix ID is wave * 16 + slot + lag. Bits 25..28 hold the
+// slot only on these rows. Cold rows use the native nibbles and rank cuts.
+// Keep the final wave native in both cases, including an all-linear row.
+static inline Dory2G32IDs dory2_g32_stripe_record(
+    device const uchar* row, uint slot, uint lane) {
+    const uint3 words = uint3(reinterpret_cast<device const packed_uint3*>(row + 64u)[slot]);
+    const uint marker = uint(row[48u]);
+    if ((marker & 128u) == 0u) {
+        const uint control = uint(row[48u + slot]);
+        const uint count = 96u - (control >> 3u);
+        const uint highs = (1u << 3u) | (2u << 6u) | (3u << 9u) | (4u << 12u) |
+                           ((control & 7u) << 15u);
+        return uint4(words, highs | (count << 18u) | (slot << 25u));
+    }
+
+    const uint control0 = *reinterpret_cast<device const uint*>(row + 48u);
+    const uint control1 = *reinterpret_cast<device const uint*>(row + 52u);
+    const uint count = marker & 127u;
+    const uint cuts = (control0 >> 8u) | ((control1 & 255u) << 24u);
+    const uint fifth = (control1 >> 8u) & 255u;
+    return uint4(words, dory2_g32_fold_ids(slot, lane, cuts, fifth, count));
+}
+
+#elif defined(DORY2_G32_TRANSITION)
+#define DORY2_G32_CODES 248u
+
+#ifdef DORY2_G32_SIX_FOLD
 static inline Dory2G32IDs dory2_g32_stripe_record(
     device const uchar* row, uint slot, uint lane) {
     const uint3 words = uint3(reinterpret_cast<device const packed_uint3*>(row + 48u)[slot]);
     const uint2 control = *reinterpret_cast<device const uint2*>(row + 240u);
     const uint fifth = control.y & 255u, count = (control.y >> 8u) & 255u;
-    const uint h0 = dory2_g32_transition_high(lane, control.x, fifth, count);
-    const uint h1 = dory2_g32_transition_high(lane + 32u, control.x, fifth, count);
-    const uint h2 = dory2_g32_transition_high(lane + 64u, control.x, fifth, count);
-    const uint highs = h0 | (h1 << 6u) | (h2 << 12u);
-    const uint a = simd_shuffle(highs, ushort(slot));
-    const uint b = simd_shuffle(highs, ushort(slot + 16u));
-    return uint4(words, a | (b << 3u) | (count << 18u));
+    return uint4(words, dory2_g32_fold_ids(slot, lane, control.x, fifth, count));
 }
 #else
 // Transition metadata stores cumulative linear IDs at native 16-group
@@ -118,7 +152,12 @@ static inline uint2 dory2_g32_entry(device const uchar* row, Dory2G32IDs ids, ui
 #else
     const uint high = (ids.w >> (3u * wave)) & 7u;
 #endif
-    return uint2(word & 4095u, (high << 4u) | (word >> 12u));
+    const uint id = (high << 4u) | (word >> 12u);
+#ifdef DORY2_G32_SIX_MASK
+    return uint2(word & 4095u, id + (wave < 5u ? ids.w >> 25u : 0u));
+#else
+    return uint2(word & 4095u, id);
+#endif
 #elif defined(DORY2_G32_DENSE)
 #ifdef DORY2_G32_ROUTES
     const uint entry = dory2_g32_route_entry(ids, group);

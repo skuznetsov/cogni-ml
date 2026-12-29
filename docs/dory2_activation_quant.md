@@ -7469,6 +7469,126 @@ DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 11000 spec \
 Re-run on a change to the GPU, compiler, dispatch geometry, decoder,
 model or Six payload, prompt panel, graph or clock policy.
 
+## G32 Six with 1,792-byte rows
+
+This opt-in experiment on top of `ab8aaa50` changes the in-memory FFN up
+layout for `six` and `six_all`. It leaves the GGUF, the G32 selection,
+the quantizers and the default Six Stripe path unchanged. The measured
+subset uses layers 3, 6, 8, 13, 15, 20, 22 and 34. The last four are
+visited twice. All 12 G32 calls issue six waves per row. The other 21
+FFN up calls and all GDP weights are unchanged.
+
+**Layout.** Stripe repeats the count and six high ID fields in a
+32-bit word for each of 16 slots. Six Mask keeps 48 header bytes,
+16 control bytes, 192 descriptor bytes and the same 1,536 code bytes.
+This puts the codes at offset 256. A slot serves a pair of lanes.
+On rows with 81–96 linear groups, the first 80 stream ranks are linear.
+For each of them, native ID minus rank counts the preceding Gaussian
+groups and is at most 15. Store that offset in the high nibble of the
+16-bit descriptor. The final wave always uses the native low nibble
+and three high bits from its control byte. The other bits store the
+Gaussian count. This also covers a sixth all-linear wave.
+
+With 0–80 linear groups, bit 7 of the first control byte marks a
+seven-bit linear count. Five cumulative counts at native boundaries
+16 through 80 supply the high ID bits through the same SIMD shuffles
+as Six Fold. The low nibbles remain native. The two routes are uniform
+within a SIMD group and preserve the order of FP32 operations. Of
+147,456 row visits, 138,269 (93.77%) take the offset route. The 3,918
+visits with exactly 80 linear groups use the cold route because an
+offset of 16 is possible. Direct has the same stride and a different
+format, so dispatch checks the mode as well as the byte count.
+
+| Packed extent | Six Stripe | Six Mask | Reduction |
+| --- | ---: | ---: | ---: |
+| Bytes per row | 1,840 | 1,792 | 48 |
+| G32 resident bytes, eight matrices | 180,879,360 | 176,160,768 | 4,718,592 |
+| G32 bytes across 12 visits per step | 271,319,040 | 264,241,152 | 7,077,888 |
+| All FFN up bytes per step | 717,225,984 | 710,148,096 | 7,077,888 |
+
+These are physical buffer extents and visit-weighted payloads. They
+exclude cache reuse, overfetch and duplicate loads. Assuming an aligned
+base and 128-byte lines, the six code waves touch 17.25 versus 12
+lines per row when counted separately. Across contiguous rows the
+unique footprint including metadata falls from 14.375 to 14 lines
+per row. Neither calculation measures DRAM transactions.
+
+**Decode.** On an M2 Max, run the 50-token code prompt with 160 greedy
+decode transitions, one warmup and three measured repeats per process.
+Use separate processes per variant, 2,800 ms rest, and three fresh GPU
+load samples at most 10% before launch and each repeat. Rank only the
+fastest wall repeat with at least 70% clock coverage, 70% GPU activity
+and an unrounded active-residency frequency of at least 1,370 MHz.
+There is no drafting. Profile the 12 G32 calls in a separate instrumented
+run, taking their sum on the fastest eligible instrumented repeat.
+The native Q4_K_M path follows its own greedy trajectory.
+
+| Build | Eligible / total | Best tokens/s | MHz | G32 ms/step | Profile MHz |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Six Stripe | 6/15 | 85.454 | 1386.62 | 1.06356 | 1397.90 |
+| Upfront expansion | 2/6 | 79.400 | 1383.80 | 1.51188 | 1398.00 |
+| Direct offset prototype | 3/9 | 85.161 | 1395.36 | 1.11550 | 1396.34 |
+| Direct offset rebuild | 2/6 | 84.285 | 1385.79 | 1.11926 | 1386.73 |
+| Two descriptor planes | 0/12 | — | — | — | — |
+| Native Q4_K_M | 1/12 | 83.312 | 1385.92 | — | — |
+
+The two-plane probe placed the first four descriptor words for each
+slot in a 128-byte array and the last two in a separate 64-byte array.
+A dash means no eligible repeat or no G32 calls. Only the direct-offset
+implementation is retained behind the opt-in flag. Its best prototype
+repeat trailed Stripe by 0.34%. There is no demonstrated speedup or
+reason to change the default.
+
+A first decoder reconstructed all native IDs before entering the Six
+loop. Applying the slot during lookup instead reduced the G32 sum
+from 1.51188 to 1.11550 ms on the two prototype builds. The reference
+still took just 1.06356 ms. The rebuilt direct-offset decoder measured
+1.11926 ms. Its offline g14s compute section was identical to the
+prototype (9,190 bytes), versus 9,592 for upfront expansion and
+8,364 for Stripe. Both legacy Six and Fold compute sections matched
+the parent byte for byte. Section length does not measure instruction
+count or occupancy.
+
+At the best Stripe wall time of 11.70227 ms, reaching 90 tokens/s
+requires saving 0.59116 ms per token. If only the measured G32 time
+changed, that would require a 55.58% reduction. At fixed cost per
+byte, cutting the G32 footprint by 2.61% would save about 0.028 ms.
+This sensitivity estimate combines separate runs and excludes changes
+in caching or overlap. It is not a speed limit.
+
+**Correctness.** An independent conversion from frozen Stripe bytes
+matched the eight resident SHA-256 digests. On the code and story
+prompts all 42,205,184 FP32 logits (two times 161 rows of 131,072)
+and greedy IDs matched the frozen Six reference bit for bit per
+candidate. Device tests cover all linear counts, raw IDs, descriptors,
+per-lane contributions and final outputs. A one-bit shift of the slot
+field in an isolated build failed the raw-ID test and two arithmetic
+checks. With Six Mask enabled, a separate Direct session retained
+different bytes in all eight buffers of identical size and reproduced
+both full logit traces. Host tests also reject Fold and Slim conflicts,
+overlap, read-only targets and invalid extents.
+
+Both fixed 16-prompt panels reproduced the original Six score records.
+Against BF16, Six retained 1,753 of 1,852 top choices (94.654%),
+versus 1,756 (94.816%) for Q4_K_M. Mean KL was 0.02443609 versus
+0.02504385. The paired 95% prompt bootstrap intervals were
+[−0.597, +0.268] percentage points for top-1 and [−6.702%, +1.592%]
+for relative KL. Both include zero. The packing preserved the measured
+Six outputs. Higher accuracy than Q4_K_M remains unproven.
+
+Use the bridge and model paths above. Omit `-Ddory2_six_mask` for
+the Stripe control. Retest after changing the GPU, compiler, graph,
+selection, model, prompts or clock policy.
+
+```sh
+s=scripts/dory2_reference
+flags=(-Ddory2_first_sparse6 -Ddory2_plane_sparse6 -Ddory2_six_mask)
+scripts/run_safe.sh "$(command -v crystal)" 120 5000 spec "${flags[@]}" \
+  "$s"/g32_{six_mask,six_slim,six_fold,stripe,transition}_spec.cr
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 11000 spec \
+  --release "${flags[@]}" "$s/g32_split_metal_spec.cr" --link-flags "$LINK"
+```
+
 ## Checks
 
 ```sh
