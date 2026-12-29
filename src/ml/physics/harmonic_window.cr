@@ -11,6 +11,8 @@ module ML::Physics
   # Replicas share topology and step settings, never neighbors or Born sums.
   # Within one submission each dispatch spans all replicas.
   class HarmonicWindow
+    # First absolute step (zero-based) is explicit, including on restart.
+    record PhiloxBlock, steps : Int32, first_step : UInt64
     record Bond, a : Int32, b : Int32, rest_nm : Float64, k : Float64
     # Vertex b; radians and kJ/mol/rad².
     record Angle, a : Int32, b : Int32, c : Int32, rest_rad : Float64, k : Float64
@@ -63,7 +65,8 @@ module ML::Physics
                    dt_ps : Float64, gamma_per_ps : Float64, kt : Float64,
                    *, angles : Array(Angle) = [] of Angle, torsions : Array(Torsion) = [] of Torsion,
                    nonbonded : Array(Particle) = [] of Particle, exceptions : Array(PairException) = [] of PairException,
-                   obc2 : Array(OBC2Particle) = [] of OBC2Particle, replicas : Int32 = 1)
+                   obc2 : Array(OBC2Particle) = [] of OBC2Particle, replicas : Int32 = 1,
+                   @philox_seed : UInt64? = nil)
       @lane_atoms = masses.size
       @masses = masses.dup
       @integrator = {dt_ps, gamma_per_ps, kt}
@@ -226,7 +229,7 @@ module ML::Physics
           reserve(:x, 3_i64 * @atoms)
           reserve(:v, 3_i64 * @atoms)
           reserve(:forces, 4_i64 * @atoms)
-          reserve(:noise, 3_i64 * @atoms * @max_steps)
+          reserve(:noise, @philox_seed ? 4_i64 : 3_i64 * @atoms * @max_steps)
           reserve(:target, 4)
           reserve(:atom, 1)
           reserve(:cursor, 1)
@@ -277,7 +280,7 @@ module ML::Physics
     end
 
     def run_batch(positions : Array(Array(Float64)), velocities : Array(Array(Float64)),
-                  noise : Array(Array(Float64)), tether : Tether? = nil) : Array(State)
+                  noise : Array(Array(Float64)) | PhiloxBlock, tether : Tether? = nil) : Array(State)
       {% if flag?(:cpu_only) %}
         raise "Metal disabled (cpu_only)"
       {% else %}
@@ -292,7 +295,7 @@ module ML::Physics
     # Checkpoint-major, then replica-major. No initial state is included.
     # All snapshots stay on the device until the single final wait.
     def run_batch_checkpoints(positions : Array(Array(Float64)), velocities : Array(Array(Float64)),
-                              noise : Array(Array(Float64)), every : Int32,
+                              noise : Array(Array(Float64)) | PhiloxBlock, every : Int32,
                               tether : Tether? = nil) : Array(Array(State))
       {% if flag?(:cpu_only) %}
         raise "Metal disabled (cpu_only)"
@@ -354,20 +357,48 @@ module ML::Physics
     private def prepare_batch(positions, velocities, noise, tether)
       raise "harmonic window closed" if @closed
       width = 3 * @lane_atoms
-      unless positions.size == @replicas && velocities.size == @replicas && noise.size == @replicas
+      unless positions.size == @replicas && velocities.size == @replicas
         raise ArgumentError.new("invalid replica count")
       end
-      steps, tail = noise[0].size.divmod(width)
-      unless positions.all? { |p| p.size == width } && velocities.all? { |v| v.size == width } &&
-             noise.all? { |n| n.size == noise[0].size } && tail == 0 && steps <= @max_steps
-        raise ArgumentError.new("invalid state or noise dimensions")
+      unless positions.all? { |p| p.size == width } && velocities.all? { |v| v.size == width }
+        raise ArgumentError.new("invalid state dimensions")
       end
+      steps = prepare_noise(noise, width)
       load = tether || Tether.new(0, {0.0, 0.0, 0.0}, 0.0)
       raise ArgumentError.new("invalid tether") unless lane_atom?(load.atom) && load.k >= 0
       @buffers[:atom].contents.as(Int32*).value = load.atom
       @buffers[:target].write(load.target_nm.to_a.map { |v| scalar(v) } << scalar(load.k))
       @buffers[:x].write(positions.flatten.map { |v| scalar(v) })
       @buffers[:v].write(velocities.flatten.map { |v| scalar(v) })
+      @buffers[:cursor].contents.as(Int32*).value = 0
+      {:singular, :singular_angle, :singular_torsion, :singular_pair, :singular_obc2}.each do |key|
+        if flag = @buffers[key]?
+          flag.contents.as(Int32*).value = 0
+        end
+      end
+      steps
+    end
+
+    private def prepare_noise(block : PhiloxBlock, width)
+      seed = @philox_seed || raise ArgumentError.new("Philox requires a seeded window")
+      unless 0 < block.steps <= @max_steps && block.first_step <= UInt64::MAX - (block.steps - 1).to_u64
+        raise ArgumentError.new("invalid Philox step range")
+      end
+      words = @buffers[:noise].contents.as(UInt32*)
+      words[0] = seed.to_u32!
+      words[1] = (seed >> 32).to_u32
+      words[2] = block.first_step.to_u32!
+      words[3] = (block.first_step >> 32).to_u32
+      block.steps
+    end
+
+    private def prepare_noise(noise : Array(Array(Float64)), width)
+      raise ArgumentError.new("seeded window requires a Philox block") if @philox_seed
+      raise ArgumentError.new("invalid replica count") unless noise.size == @replicas
+      steps, tail = noise[0].size.divmod(width)
+      unless noise.all? { |n| n.size == noise[0].size } && tail == 0 && steps <= @max_steps
+        raise ArgumentError.new("invalid noise dimensions")
+      end
       unless steps == 0
         # Interleave directly into the preallocated shared Metal buffer:
         # step, replica, atom, component. No extra full-size host copy.
@@ -379,12 +410,6 @@ module ML::Physics
             src = noise[lane]
             width.times { |i| tape[base + i] = scalar(src[step * width + i]) }
           end
-        end
-      end
-      @buffers[:cursor].contents.as(Int32*).value = 0
-      {:singular, :singular_angle, :singular_torsion, :singular_pair, :singular_obc2}.each do |key|
-        if flag = @buffers[key]?
-          flag.contents.as(Int32*).value = 0
         end
       end
       steps
@@ -601,11 +626,12 @@ module ML::Physics
     end
 
     private def add_drift(half_dt, decay)
-      @step.add_op(pipeline("physics_baoa")) do |op|
+      @step.add_op(pipeline(@philox_seed ? "physics_baoa_philox" : "physics_baoa")) do |op|
         op.buffer(@buffers[:x], 0, Access::ReadWrite).buffer(@buffers[:v], 1, Access::ReadWrite)
         op.buffer(@buffers[:forces], 2).buffer(@buffers[:coeff], 3)
         op.buffer(@buffers[:noise], 4).buffer(@buffers[:cursor], 5)
         op.value(half_dt, 6).value(decay, 7)
+        op.value(@lane_atoms.to_u32, 8) if @philox_seed
         op.dispatch_1d(@atoms, 64)
       end
     end

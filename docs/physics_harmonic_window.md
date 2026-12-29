@@ -3,6 +3,33 @@
 Opt-in Metal experiment. Require `src/ml/physics/harmonic_window` explicitly;
 the default ML entry point and inference workloads do not load it.
 
+## Thermal source frontier
+
+The caller-supplied tape remains the default. Opt in with
+`philox_seed: UInt64` to select a separate BAOA kernel for a fixed topology.
+Pass `HarmonicWindow::PhiloxBlock.new(steps, first_step)` to `run_batch`
+or `run_batch_checkpoints` instead of a tape. The caller owns
+the absolute zero-based UInt64 step, including across restarts. The seed is
+the low/high key, and counter words are step low/high, local atom, replica.
+Reusing a key and counter deliberately replays a draw. No hidden stream
+advance. Mixed sources, nonpositive block lengths and step overflow are
+rejected. Growth stages and single-lane `run` still require external noise.
+Lane order must remain stable; separate batches need distinct seeds or
+disjoint absolute steps to avoid replaying the same stream.
+
+Philox4x32-10 supplies four integers per atom. Two Box–Muller pairs from
+open-interval 23-bit bin midpoints give three unit normal components
+(discard the fourth). The BAOA operation computes them in registers; only
+the 16-byte key and origin replace the tape. The optional `PhiloxProbe`
+reads out samples for diagnostics and is not in the integration graph.
+`spec/physics_philox_spec.cr` checks the three Random123 known answers,
+seeded tape replay and chunk invariance across a 32-bit carry. The sibling
+folding E comparison separately tests distribution,
+lane correlation, trajectory temperature and elapsed time. No PCG64 bit
+equivalence, cross-device transcendental reproducibility or speed guarantee.
+
+## Fixed-topology interface
+
 `ML::Physics::HarmonicWindow` takes a fixed list of masses (Da), zero-based
 bonds (equilibrium distance in nm, stiffness in kJ/mol/nm²), maximum steps,
 dt in ps, friction in ps⁻¹ and kT in kJ/mol. Pass `angles:` as an optional

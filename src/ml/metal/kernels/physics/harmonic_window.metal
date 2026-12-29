@@ -280,7 +280,48 @@ kernel void physics_baoa(device packed_float3 *x [[buffer(0)]],
     v[i] = after;
 }
 
-// Final B uses freshly gathered forces; advance the tape only here.
+// Philox4x32-10 (Salmon et al., SC11). Counter layout is part of the
+// replay contract: absolute step low/high, atom in replica, replica.
+inline uint4 physics_philox(uint4 c, uint2 key) {
+    const uint2 multiplier(0xD2511F53u, 0xCD9E8D57u);
+    for (uint round = 0; round < 10; ++round) {
+        uint2 lo = c.xz * multiplier;
+        uint2 hi = mulhi(c.xz, multiplier);
+        c = uint4(hi.y ^ c.y ^ key.x, lo.y, hi.x ^ c.w ^ key.y, lo.x);
+        key += uint2(0x9E3779B9u, 0xBB67AE85u);
+    }
+    return c;
+}
+
+inline float3 physics_innovation(uint4 params, uint step, uint i, uint lane_atoms) {
+    uint low = params.z + step;
+    uint high = params.w + uint(low < params.z);
+    uint4 bits = physics_philox(uint4(low, high, i % lane_atoms, i / lane_atoms), params.xy);
+    // Midpoints of 23-bit bins are exact float32 values strictly inside (0,1).
+    float4 uniform = (float4(bits >> 9u) + 0.5f) * 0x1p-23f;
+    float2 r = sqrt(-2.0f * log(uniform.xz));
+    float2 a = 6.283185307179586f * uniform.yw;
+    return float3(r.x * cos(a.x), r.x * sin(a.x), r.y * cos(a.y));
+}
+
+kernel void physics_baoa_philox(device packed_float3 *x [[buffer(0)]],
+                                device packed_float3 *v [[buffer(1)]],
+                                device const float4 *force [[buffer(2)]],
+                                device const float2 *coeff [[buffer(3)]],
+                                device const uint4 *params [[buffer(4)]],
+                                device const uint *step [[buffer(5)]],
+                                constant float &half_dt [[buffer(6)]],
+                                constant float &decay [[buffer(7)]],
+                                constant uint &lane_atoms [[buffer(8)]],
+                                uint i [[thread_position_in_grid]]) {
+    float3 noise = physics_innovation(params[0], step[0], i, lane_atoms);
+    float3 before = float3(v[i]) + coeff[i].x * force[i].xyz;
+    float3 after = decay * before + coeff[i].y * noise;
+    x[i] = float3(x[i]) + half_dt * (before + after);
+    v[i] = after;
+}
+
+// Final B uses freshly gathered forces; advance the cursor only here.
 kernel void physics_finish(device packed_float3 *v [[buffer(0)]],
                            device const float4 *force [[buffer(1)]],
                            device const float2 *coeff [[buffer(2)]],
