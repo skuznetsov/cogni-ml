@@ -422,7 +422,9 @@ static inline void dory2_q4_fixed(
             {
 #ifdef DORY2_DIRECT_LOAD
                 if (use_direct) {
-#ifdef DORY2_COLUMN_Q4
+#ifdef DORY2_PREFIX_Q4
+                    header = DORY2_DIRECT_LOAD(weights, first_row + uint(row), wave, uint(lane), direct_codes);
+#elif defined(DORY2_COLUMN_Q4)
                     device const uchar* pair = weights + first_row * DORY2_DIRECT_ROW_BYTES;
                     header = DORY2_DIRECT_LOAD(pair, uint(row), wave, uint(lane),
                                                column_high[row], direct_codes);
@@ -469,7 +471,7 @@ static inline void dory2_q4_fixed(
             const half2 dh = as_type<half2>(header.x);
             ushort sc16[4];
             thread const uchar* sc8 = (thread const uchar*)sc16;
-#if defined(DORY2_DIRECT_LOAD) && !defined(DORY2_COLUMN_Q4)
+#if defined(DORY2_DIRECT_LOAD) && !defined(DORY2_COLUMN_Q4) && !defined(DORY2_PREFIX_Q4)
             if (use_direct) {
                 sc16[0] = ushort(header.y);
                 sc16[1] = ushort(header.y >> 16u);

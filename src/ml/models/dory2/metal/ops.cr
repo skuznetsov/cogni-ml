@@ -58,7 +58,10 @@ module ML::Dory2::Metal
     private Q4_MV        = {{ read_file("#{__DIR__}/../../../metal/kernels/shared/gemm_q4k.metal") }}
     private Q6_MV        = {{ read_file("#{__DIR__}/../../../metal/kernels/shared/gemm_q56k.metal") }}
     private Q6_DECODE_MV = DecodeUnpack::PACKED_Q6_PREFIX + Q6_PREFIX + Q6_MV
-    private LUT8_MV      = Q4_MV + "\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/lut8_up.metal") }}
+    {% if flag?(:dory2_q6_head) || flag?(:dory2_q6_head4) %}
+      private HEAD_MV = Q6_DECODE_MV + "\n#define DORY2_Q6_HEAD_ROWS #{DecodeUnpack::HEAD_ROWS}\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/q6_head.metal") }}
+    {% end %}
+    private LUT8_MV = Q4_MV + "\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/lut8_up.metal") }}
     {% if flag?(:dory2_gdp_compact) %}
       private GDP_FORMAT = "#define DORY2_GDP_COMPACT 1\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_compact.metal") }} + "\n"
     {% else %}
@@ -76,16 +79,19 @@ module ML::Dory2::Metal
                           (DecodeUnpack::WAVE_GDP ? "#define DORY2_WAVE_GDP 1\n" : "") +
                           (DecodeUnpack::WAVE_BROADCAST ? "#define DORY2_WAVE_BROADCAST 1\n" : "")
     {% if flag?(:dory2_direct_up) || flag?(:dory2_direct_gdp) %}
-      {% if flag?(:dory2_column_q4) %}
+      {% if flag?(:dory2_prefix_q4) %}
+        private DIRECT_SOURCE = "#define DORY2_PREFIX_Q4 1\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/q4_prefix.metal") }} + "\n#define DORY2_DIRECT_LOAD dory2_q4_prefix_load\n"
+      {% elsif flag?(:dory2_column_q4) %}
         private DIRECT_SOURCE = "#define DORY2_COLUMN_Q4 1\n" + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/q4_column.metal") }} + "\n#define DORY2_DIRECT_LOAD dory2_q4_column_load\n"
       {% elsif flag?(:dory2_fixed_q4) %}
         private DIRECT_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/q4_fixed.metal") }} + "\n#define DORY2_DIRECT_LOAD dory2_q4_fixed_load\n"
       {% else %}
         private DIRECT_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/q4_direct.metal") }} + "\n#define DORY2_DIRECT_LOAD dory2_q4_direct_load\n"
       {% end %}
+      private DIRECT_STRIDE = Weights::DIRECT_ROW_BYTES.try { |pitch| "#define DORY2_DIRECT_ROW_BYTES #{pitch}u\n" } || ""
       private DIRECT_PREFIX = (DecodeUnpack::DIRECT_UP ? "#define DORY2_DIRECT_UP 1\n" : "") +
                               (DecodeUnpack::DIRECT_GDP ? "#define DORY2_DIRECT_GDP 1\n" : "") +
-                              "#define DORY2_DIRECT_ROW_BYTES #{Weights::DirectRow::ROW_BYTES}u\n" + DIRECT_SOURCE
+                              DIRECT_STRIDE + DIRECT_SOURCE
     {% else %}
       private DIRECT_PREFIX = ""
     {% end %}
@@ -480,6 +486,21 @@ module ML::Dory2::Metal
         end
         rows = DRAFT_VOCAB
       end
+      {% if flag?(:dory2_q6_head) || flag?(:dory2_q6_head4) %}
+        # A truncated draft and the strict oracle keep their own pipelines.
+        if !draft && !@strict_prefill && count == 1 && name == "output.weight" && tensor.type.q6_k? &&
+           width == 3072 && rows == 131072 && stride == rows
+          set_simd_pipeline("dory2_q6_head", HEAD_MV, 64)
+          weight.bind(@encoder, 0)
+          input.bind(@encoder, 1)
+          output.bind(@encoder, 2, ML::Metal::BufferAccess::Write)
+          @encoder.set_value(width.to_u32, 3)
+          @encoder.set_value(rows.to_u32, 4)
+          @encoder.set_value(count.to_u32, 5)
+          @encoder.dispatch_threadgroups({rows // (2 * DecodeUnpack::HEAD_ROWS), 1, 1}, {64, 1, 1})
+          return
+        end
+      {% end %}
       # A verifier must predict the same IDs as consecutive decode steps.
       # Keep each row's GEMV reduction even when several rows share a launch.
       mm = !@strict_prefill && !@decode_rows && count > 1 && (quant || rows >= 1024 || count >= 96)

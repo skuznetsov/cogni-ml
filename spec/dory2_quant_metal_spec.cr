@@ -1203,12 +1203,17 @@ require "spec"
               expect_raises(ArgumentError) { strict_op.draft_logits(input, actual) }
               expect_raises(ArgumentError) { op.draft_logits(input, actual.slice(0, ML::Dory2::Metal::Ops::DRAFT_VOCAB)) }
               prefix = op.draft_logits(input, actual)
+              {% if flag?(:dory2_packed_q6) %}
+                # Truncation no longer has the full vocabulary shape.
+                op.encoder.dory2_spec_pipeline_name.should eq("dory2_mv_q6_k_plain")
+              {% end %}
               prefix.buffer.same?(actual.buffer).should be_true
               prefix.offset.should eq(actual.offset)
               prefix.size.should eq(ML::Dory2::Metal::Ops::DRAFT_VOCAB * 4)
               op.project("output.weight", input, expected)
               target_op.project("output.weight", input, target)
               expected_pipeline = {{ flag?(:dory2_fast_q6) || flag?(:dory2_packed_q6) }} ? "dory2_mv_q6_k_packed" : "simd_mv_q6k_f32_packed"
+              expected_pipeline = "dory2_q6_head" if ML::Dory2::Metal::DecodeUnpack::HEAD_ROWS > 0
               target_op.encoder.dory2_spec_pipeline_name.should eq(expected_pipeline)
               strict_op.project("output.weight", input, strict)
               strict_op.encoder.dory2_spec_pipeline_name.should eq("simd_mv_q6k_f32")
@@ -1260,7 +1265,13 @@ require "spec"
           {% if flag?(:dory2_wave_up) || flag?(:dory2_zip_up) || flag?(:dory2_short_up) || flag?(:dory2_direct_up) %}
             decode = weights.ffn_up_decode_weight(name)
             {% if flag?(:dory2_direct_up) %}
-              decode.size.should eq(12288_i64 * ML::Dory2::Metal::Weights::DirectRow::ROW_BYTES)
+              {% if flag?(:dory2_prefix_q4) %}
+                native = weights[name]
+                source = Bytes.new(native.buffer.contents.as(UInt8*) + native.offset, native.size.to_i, read_only: true)
+                decode.size.should eq(ML::Dory2::Metal::Q4Prefix.packed_bytes(source))
+              {% else %}
+                decode.size.should eq(12288_i64 * ML::Dory2::Metal::Weights::DirectRow::ROW_BYTES)
+              {% end %}
               decode.buffer.size.should eq(decode.size)
               {% if flag?(:dory2_column_q4) %}
                 decode.size.should be < weights[name].size
@@ -1695,7 +1706,13 @@ require "spec"
                 decode.buffer.should_not eq(weights[name].buffer)
               elsif {{ flag?(:dory2_wave_gdp) || flag?(:dory2_zip_gdp) || flag?(:dory2_short_gdp) || flag?(:dory2_direct_gdp) }} && tensor.type.q4_k?
                 {% if flag?(:dory2_direct_gdp) %}
-                  decode.size.should eq(tensor.dims[1] * ML::Dory2::Metal::Weights::DirectRow::ROW_BYTES)
+                  {% if flag?(:dory2_prefix_q4) %}
+                    native = weights[name]
+                    source = Bytes.new(native.buffer.contents.as(UInt8*) + native.offset, native.size.to_i, read_only: true)
+                    decode.size.should eq(ML::Dory2::Metal::Q4Prefix.packed_bytes(source))
+                  {% else %}
+                    decode.size.should eq(tensor.dims[1] * ML::Dory2::Metal::Weights::DirectRow::ROW_BYTES)
+                  {% end %}
                   decode.buffer.size.should eq(decode.size)
                   {% if flag?(:dory2_column_q4) %}
                     decode.size.should be < weights[name].size

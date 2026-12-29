@@ -8978,6 +8978,177 @@ DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 10000 spec \
   --release "${flags[@]}" spec/dory2_quant_metal_spec.cr --link-flags "$LINK"
 ```
 
+## Lossless Q4_K codes and the Q6_K vocabulary projection on M2 Max
+
+The two experiments are independently selectable. Both leave the default
+path unchanged. The Six selection, sparse down masks, original GGUF for
+prefill and full 131,072-way greedy decision remain in place.
+
+### Three prefix planes and a variable tail
+
+The 15 remaining native FFN up matrices and 125 Q4_K GDP input matrices
+account for 21 and 34 dispatches per token across both passes. Each
+3,072-wide row has three waves of four native blocks. A 32-bit directory
+entry per wave gives its byte offset from the start of the matrix and a
+raw flag. Each wave keeps four 16-byte headers, then stores either 512
+bytes of lane-ordered codes or 384 bytes of bit planes and a word-padded
+suffix. Two guard words at the end of each matrix cover unaligned reads
+even when the final lane needs zero bits.
+
+For each nibble the first plane records the side of the central pair
+7 and 8. Its distance from that pair determines two more planes, with
+classes 0, 1, 2–3 and 4–7. The last two classes append one or two bits
+per code. A wave with over 992 suffix bits uses the raw form. A SIMD
+prefix sum locates each lane's suffix, then a 256-byte table and bit
+spreads restore the native packed operands. The subsequent dot product
+and reduction are unchanged. The host byte table is used only at setup.
+
+| Per token | Original code bytes | Encoded code bytes | Original incl. headers | Packed incl. headers, directory and guards |
+| --- | ---: | ---: | ---: | ---: |
+| FFN up | 396,361,728 | 388,481,976 | 445,906,944 | 441,123,936 |
+| GDP Q4_K | 528,089,088 | 516,934,988 | 594,100,224 | 587,073,316 |
+| Both | 924,450,816 | 905,416,964 | 1,040,007,168 | 1,028,197,252 |
+
+This saves 19,033,852 code bytes and 11,809,916 bytes overall (1.136%
+of the affected Q4_K payload). These are logical sizes weighted by
+visits. Cache-line transfers and DRAM bytes were not measured. Keeping
+the original GGUF means that the lazy decode cache adds 688,729,292
+resident bytes. Of 1,209,216 physical waves, 31,589 use raw codes.
+A separate NumPy encoder matched every source and packed tensor digest.
+
+For perspective, a separate histogram of the raw codes in each of the
+140 tensors gives a visit-weighted empirical entropy of 3.858954 bits
+per weight for individual nibbles and 3.858932 for pairs packed into
+one byte. An ideal zero-order byte model would save 32.60 MB per step
+before directories, padding, codebooks and decoding. At 400 GB/s this
+represents 0.082 ms of streaming time. This estimate applies only to
+independent symbols with a distribution per matrix. It says nothing
+about possible gains from conditioning on other blocks or activations.
+
+### Full Q6_K output
+
+One invocation consumes 330,301,440 weight bytes. In 1,572,864 blocks
+the scan found no zero superblock multipliers, no zero scales and no
+duplicate block or row fingerprints. Only 2.775% of centered codes were
+zero. The two specializations reuse four aligned float4 activation loads
+across two or four rows per SIMD group, keeping two SIMD groups per
+threadgroup. The shapes, row stride and alignment are checked on the
+host. Strict evaluation, truncated drafting and multiple rows of input
+retain the existing kernels. A separate scratch control changed only
+the threadgroup width of the original one-row helper to four SIMD groups.
+
+### Matched measurements
+
+Each process ran one variant with one warmup and three measured repeats
+of 160 greedy steps without drafting. Launch and each measured repeat
+required three fresh GPU readings at or below 10% busy. Selection took
+the fastest repeat at or above 1,370 MHz before rounding, with at least
+70% active time and 70% clock coverage. No CPU idle gate was used.
+The native Q4_K_M throughput reference uses its own greedy trajectory
+without packed Q6. The other arms use identical IDs and the same Six
+weights and packed Q6. Profiles use separate command-instrumented runs.
+
+| Single change to Six | Best tok/s | MHz | Eligible repeats | Profile MHz | Up 21 ms | GDP 34 ms | Head ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control | 85.583 | 1396.01 | 8/9 | 1398.00 | 1.374 | 2.911 | 0.897 |
+| Prefix FFN up | 72.727 | 1395.00 | 3/9 | 1398.00 | 3.474 | 2.904 | 0.892 |
+| Prefix GDP input | 69.006 | 1398.00 | 3/6 | 1390.44 | 1.384 | 5.770 | 0.908 |
+| Both prefix families | 58.628 | 1392.35 | 2/6 | 1398.00 | 3.689 | 5.749 | 0.895 |
+| Head 2 rows × 2 SIMD groups | 85.257 | 1398.00 | 5/6 | 1396.86 | 1.382 | 2.928 | 0.914 |
+| Head 4 × 2 | 86.333 | 1398.00 | 6/6 | 1398.00 | 1.382 | 2.936 | 0.934 |
+| Head 1 × 4, scratch only | 85.552 | 1398.00 | 5/6 | 1398.00 | 1.377 | 2.924 | 0.903 |
+| Native Q4_K_M reference | 88.093 | 1398.00 | 6/6 | — | — | — | — |
+
+The 55 affected dispatches grew from 4.284 to 9.438 ms together.
+The prefix path adds a dependent directory read, a SIMD scan and bit
+deposits. In the joint build, offline g14s compute sections increased
+from 5,624 to 10,490 bytes for up, 2,976 to 7,884 for Q4 GDP and
+5,436 to 10,352 for mixed GDP. The other 13 tracked pipelines matched.
+Code size alone cannot tell how much time each added operation costs.
+Replacing the CPU nibble loop with a byte lookup improved setup on a
+seeded 1,024-row fixture from 289.36 to 100.07 ms per ten packs
+(median of five rounds). This does not help steady-state decode.
+
+The 4 × 2 head had the best Six wall repeat, but its second series
+peaked at 85.478 tok/s. In the instrumented graph the original head
+was fastest. To separate these effects, a standalone replay used the
+real output weights and one fixed synthetic input. Two sweeps tested the
+variants in opposite order. The reverse control windows were all below
+1,370 MHz, so the control was repeated after a 24-second cooldown.
+Each process warmed up for 72 dispatches
+and ran three isolated windows of 24 pre-encoded command buffers
+with 72 dispatches each. The table selects the lowest
+sum of GPU command durations per call among qualified windows. Wall
+time uses that same repeat. All four produced the same digest over
+131,072 finite FP32 values after resetting the output to NaNs.
+
+| Standalone head | Eligible repeats | MHz | GPU ms/call | Wall ms/call |
+| --- | ---: | ---: | ---: | ---: |
+| Control | 6/9 | 1390.40 | 0.892943 | 0.906368 |
+| 2 × 2 | 5/6 | 1394.76 | 0.900616 | 0.988965 |
+| 4 × 2 | 5/6 | 1392.31 | 0.917358 | 0.935140 |
+| 1 × 4 | 5/6 | 1390.75 | 0.892864 | 0.983959 |
+
+The cooldown control and the 1 × 4 replay differ by 0.000079 ms at
+nearly identical clocks. The 1 × 4 variant also failed to beat the
+control on either full-graph series (85.552 and 85.205 tok/s). Neither
+multi-row implementation reduced the isolated GPU time. The wall
+maximum of 86.333 tok/s does not establish an output-head speedup.
+
+Under a one-read streaming assumption at 400 GB/s the head alone costs
+0.826 ms. Even the full difference from the profiled 0.897 ms would
+fall well short of the 0.573 ms needed to reach 90 tok/s from the
+matched control. Caching and concurrent traffic can change this estimate.
+Keep both experiments disabled by default. In the matched profile,
+62 adapter-down calls, 62 adapter-up calls and 63 modulated RMS
+normalizations totaled 1.167 ms. This is a larger candidate for fusion,
+subject to a new full-graph measurement and strict parity checks.
+
+### Verification and scope
+
+Each projection variant, the scratch control and the final combination
+with the four-row head reproduced every FP32 logit of the matched
+Six reference on two 161-row trajectories (42,205,184 values per arm).
+Zeroing 148 borrowed native Q4 views after setup caused the uncompressed
+control to diverge at row index 2. The joint prefix run still matched
+every logit. The original mapped weights stayed read-only.
+
+The host tests passed 87 examples in both the default and combined
+configurations. Six invalid flag sets failed compilation as intended.
+The standalone Metal inverse covered all 256 byte values, an empty final
+suffix, the 992-bit limit and the 993-bit raw transition. The GDP V
+overlay passed. An initial spec expected the packed full-vocabulary
+pipeline for the truncated draft. The existing draft uses the plain Q6
+pipeline when packed Q6 is enabled. After correcting that expectation,
+the 14 Metal projection examples passed in each of the joint, two-row,
+four-row and final combined builds. The tests check the untouched draft
+suffix and compare every output against the strict projection.
+
+The joint prefix and four-row head runs reproduced the Six scores on
+64 prompts from four BF16 panels. Both Six and Q4_K_M matched 3,519 of
+3,733 teacher top-1 choices. Mean KL to BF16 was 0.02585461 for Six
+and 0.02625625 for Q4_K_M. Six had lower KL on 39 of the 64 prompts.
+The paired prompt bootstrap over 20,000
+draws gave a relative change of −1.530% with a 95% interval of
+[−4.096%, +0.896%]. Superiority over Q4_K_M remains uncertain.
+
+Use the same model, bridge, selection and profiling instructions above.
+For a head-only run omit the three Q4 flags. Select at most one of
+`-Ddory2_q6_head` and `-Ddory2_q6_head4`. For a prefix-only run omit
+the head flag and select either or both direct projections. For the
+Six control keep only the first three flags. Run GPU checks serially
+on an idle device. Recheck the results if the model, selection, compiler,
+hardware, kernels or trajectory changes.
+
+```sh
+flags=(-Ddory2_first_sparse6 -Ddory2_plane_sparse6 -Ddory2_packed_q6
+       -Ddory2_prefix_q4 -Ddory2_direct_up -Ddory2_direct_gdp -Ddory2_q6_head4)
+scripts/run_safe.sh "$(command -v crystal)" 180 4096 spec spec/dory2_q4_prefix_spec.cr
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 10000 spec \
+  --release "${flags[@]}" spec/dory2_q4_prefix_metal_spec.cr \
+  spec/dory2_quant_metal_spec.cr --link-flags "$LINK"
+```
+
 ## Checks
 
 ```sh

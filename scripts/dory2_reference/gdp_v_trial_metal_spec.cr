@@ -64,7 +64,13 @@ describe "Dory2 Q4_K GDP V overlay" do
             decode = owner.gdp_decode_weight(entry.name)
             decode.buffer.should_not eq(view.buffer)
             {% if flag?(:dory2_direct_gdp) %}
-              decode.size.should eq(9216_i64 * VMetal::Weights::DirectRow::ROW_BYTES)
+              {% if flag?(:dory2_prefix_q4) %}
+                native = view
+                source = Bytes.new(native.buffer.contents.as(UInt8*) + native.offset, native.size.to_i, read_only: true)
+                decode.size.should eq(VMetal::Q4Prefix.packed_bytes(source))
+              {% else %}
+                decode.size.should eq(9216_i64 * VMetal::Weights::DirectRow::ROW_BYTES)
+              {% end %}
               decode.buffer.size.should eq(decode.size)
             {% elsif flag?(:dory2_short_gdp) %}
               decode.size.should eq(9216_i64 * VMetal::Q4Short::ROW_BYTES)

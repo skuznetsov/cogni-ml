@@ -10,6 +10,14 @@ require "./q4_short"
 require "./q4_direct"
 require "./q4_fixed"
 require "./q4_column"
+require "./q4_prefix"
+
+{% if flag?(:dory2_prefix_q4) && (!flag?(:dory2_direct_up) && !flag?(:dory2_direct_gdp)) %}
+  {% raise "Prefix Q4_K requires a direct projection" %}
+{% end %}
+{% if flag?(:dory2_prefix_q4) && (flag?(:dory2_fixed_q4) || flag?(:dory2_column_q4)) %}
+  {% raise "Choose one direct Q4_K layout: prefix, fixed or column" %}
+{% end %}
 
 {% if flag?(:dory2_column_q4) && (!flag?(:dory2_direct_up) && !flag?(:dory2_direct_gdp)) %}
   {% raise "Column Q4_K requires a direct projection" %}
@@ -117,6 +125,12 @@ require "./q4_column"
 {% if flag?(:dory2_packed_q4) && (flag?(:dory2_byte_q4) || flag?(:dory2_dot_q4) || flag?(:dory2_reuse_q4) || flag?(:dory2_fast_sparse4)) %}
   {% raise "Packed Q4_K dot conflicts with another dot specialization" %}
 {% end %}
+{% if (flag?(:dory2_q6_head) || flag?(:dory2_q6_head4)) && !flag?(:dory2_packed_q6) %}
+  {% raise "The Q6_K output head requires packed Q6_K" %}
+{% end %}
+{% if flag?(:dory2_q6_head) && flag?(:dory2_q6_head4) %}
+  {% raise "Choose one Q6_K output head geometry" %}
+{% end %}
 {% if flag?(:dory2_packed_q6) && (!flag?(:dory2_first_sparse6) || !flag?(:dory2_plane_sparse6) || flag?(:dory2_compact_sparse6) || flag?(:dory2_gather_sparse6) || flag?(:dory2_bundle_sparse6) || flag?(:dory2_fast_q6) || flag?(:dory2_residual_fast6) || flag?(:dory2_signed_sparse6) || flag?(:dory2_serial_sparse6) || flag?(:dory2_shared_sparse_d) || flag?(:dory2_plane_base_sparse6) || flag?(:dory2_packet_sparse6)) %}
   {% raise "Packed Q6_K dot requires first-active expanded unsigned stripes and the standard Q6_K decoder" %}
 {% end %}
@@ -160,6 +174,7 @@ module ML::Dory2::Metal
     DIRECT_UP      = {{ flag?(:dory2_direct_up) }}
     DIRECT_GDP     = {{ flag?(:dory2_direct_gdp) }}
     FIXED_Q4       = {{ flag?(:dory2_fixed_q4) }}
+    PREFIX_Q4      = {{ flag?(:dory2_prefix_q4) }}
     COLUMN_Q4      = {{ flag?(:dory2_column_q4) }}
     SHORT_UP       = {{ flag?(:dory2_short_up) }}
     SHORT_GDP      = {{ flag?(:dory2_short_gdp) }}
@@ -168,11 +183,12 @@ module ML::Dory2::Metal
     PAIR_UP        = {{ flag?(:dory2_pair_up) }}
     PAIR_GDP       = {{ flag?(:dory2_pair_gdp) }}
     PACKED_Q4      = {{ flag?(:dory2_packed_q4) }}
+    HEAD_ROWS      = {{ flag?(:dory2_q6_head4) ? 4 : (flag?(:dory2_q6_head) ? 2 : 0) }}
     PACKED_Q6      = {{ flag?(:dory2_packed_q6) }}
     DOT_Q4         = {{ flag?(:dory2_dot_q4) }}
     BYTE_Q4        = {{ flag?(:dory2_byte_q4) }}
     REUSE_Q4       = {{ flag?(:dory2_reuse_q4) }}
-    MODES          = {q4: Q4, q6: Q6, packed_q4: PACKED_Q4, packed_q6: PACKED_Q6, sparse4: SPARSE4, signed6: SIGNED6, compact6: COMPACT6, shared_d: SHARED_D, first6: FIRST6, gdp_tile: GDP_TILE, gdp_weave: GDP_WEAVE, gdp_weave_pair: GDP_WEAVE_PAIR, serial6: SERIAL6, plane6: PLANE6, plane_base6: PLANE_BASE6, residual_fast6: RESIDUAL_FAST6, gdp_mixed_fast: GDP_MIXED_FAST, gdp_slim_simd: GDP_SLIM_SIMD, packet6: PACKET6, gather6: GATHER6, bundle6: BUNDLE6, gdp_plane: GDP_PLANE, gdp_vecx: GDP_VECX, gdp_q4_header_bcast: GDP_HDR_BCAST, gdp_q4_uniform: GDP_Q4_UNIFORM, up_rows: UP_ROWS, gdp_rows: GDP_ROWS, wave_up: WAVE_UP, wave_gdp: WAVE_GDP, wave_broadcast: WAVE_BROADCAST, pair_up: PAIR_UP, pair_gdp: PAIR_GDP, solo_up: SOLO_UP, solo_gdp: SOLO_GDP, byte_q4: BYTE_Q4, reuse_q4: REUSE_Q4, dot_q4: DOT_Q4, zip_up: ZIP_UP, zip_gdp: ZIP_GDP, short_up: SHORT_UP, short_gdp: SHORT_GDP, direct_up: DIRECT_UP, direct_gdp: DIRECT_GDP, fixed_q4: FIXED_Q4, column_q4: COLUMN_Q4}
+    MODES          = {q4: Q4, q6: Q6, packed_q4: PACKED_Q4, packed_q6: PACKED_Q6, sparse4: SPARSE4, signed6: SIGNED6, compact6: COMPACT6, shared_d: SHARED_D, first6: FIRST6, gdp_tile: GDP_TILE, gdp_weave: GDP_WEAVE, gdp_weave_pair: GDP_WEAVE_PAIR, serial6: SERIAL6, plane6: PLANE6, plane_base6: PLANE_BASE6, residual_fast6: RESIDUAL_FAST6, gdp_mixed_fast: GDP_MIXED_FAST, gdp_slim_simd: GDP_SLIM_SIMD, packet6: PACKET6, gather6: GATHER6, bundle6: BUNDLE6, gdp_plane: GDP_PLANE, gdp_vecx: GDP_VECX, gdp_q4_header_bcast: GDP_HDR_BCAST, gdp_q4_uniform: GDP_Q4_UNIFORM, up_rows: UP_ROWS, gdp_rows: GDP_ROWS, wave_up: WAVE_UP, wave_gdp: WAVE_GDP, wave_broadcast: WAVE_BROADCAST, pair_up: PAIR_UP, pair_gdp: PAIR_GDP, solo_up: SOLO_UP, solo_gdp: SOLO_GDP, byte_q4: BYTE_Q4, reuse_q4: REUSE_Q4, dot_q4: DOT_Q4, zip_up: ZIP_UP, zip_gdp: ZIP_GDP, short_up: SHORT_UP, short_gdp: SHORT_GDP, direct_up: DIRECT_UP, direct_gdp: DIRECT_GDP, fixed_q4: FIXED_Q4, column_q4: COLUMN_Q4, prefix_q4: PREFIX_Q4, head_rows: HEAD_ROWS}
 
     PACKED_Q4_PREFIX = PACKED_Q4 ? "#define DORY2_PACKED_Q4 1\n" : ""
     PACKED_Q6_PREFIX = PACKED_Q6 ? "#define DORY2_PACKED_Q6 1\n" : ""
@@ -199,13 +215,17 @@ module ML::Dory2::Metal
       @q4_zip = {} of String => View
     {% end %}
     {% if flag?(:dory2_direct_up) || flag?(:dory2_direct_gdp) %}
-      {% if flag?(:dory2_column_q4) %}
+      {% if flag?(:dory2_prefix_q4) %}
+        alias DirectRow = Q4Prefix
+      {% elsif flag?(:dory2_column_q4) %}
         alias DirectRow = Q4Column
       {% elsif flag?(:dory2_fixed_q4) %}
         alias DirectRow = Q4Fixed
       {% else %}
         alias DirectRow = Q4Direct
       {% end %}
+      # A variable-size matrix has a wave directory instead of a row pitch.
+      DIRECT_ROW_BYTES = {% if flag?(:dory2_prefix_q4) %} nil {% else %} DirectRow::ROW_BYTES {% end %}
       @q4_direct = {} of String => View
     {% end %}
     {% if flag?(:dory2_short_up) || flag?(:dory2_short_gdp) %}
@@ -314,7 +334,7 @@ module ML::Dory2::Metal
     {% if flag?(:dory2_wave_up) || flag?(:dory2_wave_gdp) || flag?(:dory2_zip_up) || flag?(:dory2_zip_gdp) || flag?(:dory2_short_up) || flag?(:dory2_short_gdp) || flag?(:dory2_direct_up) || flag?(:dory2_direct_gdp) %}
       # Build once per physical tensor on the single-threaded owner. Read the
       # active view (including a V overlay) and skip matrices served by G32.
-      private def packed_q4_weight(name : String, cache : Hash(String, View), row_bytes : Int32 = Q4Wave::ROW_BYTES, & : Bytes, Bytes -> Nil) : View
+      private def packed_q4_weight(name : String, cache : Hash(String, View), row_bytes : Int32? = Q4Wave::ROW_BYTES, & : Bytes, Bytes -> Nil) : View
         if cached = cache[name]?
           return cached
         end
@@ -326,14 +346,14 @@ module ML::Dory2::Metal
           raise ArgumentError.new("Invalid Dory2 packed Q4 matrix #{name}")
         end
         device = ML::Metal::Device.instance
-        bytes = tensor.dims[1].to_i64 * row_bytes
+        source = Bytes.new(raw.buffer.contents.as(UInt8*) + raw.offset, raw.size.to_i, read_only: true)
+        bytes = row_bytes ? tensor.dims[1].to_i64 * row_bytes : Q4Prefix.packed_bytes(source).to_i64
         if bytes > Math.min(WeightPlatform.gs_max_buffer_length,
              device.recommended_working_set_size - device.current_allocated_size)
           raise IO::Error.new("Insufficient Metal working set for packed Q4 matrix #{name}")
         end
         buffer = ML::MetalBuffer.new(bytes)
         begin
-          source = Bytes.new(raw.buffer.contents.as(UInt8*) + raw.offset, raw.size.to_i, read_only: true)
           target = Bytes.new(buffer.contents.as(UInt8*), bytes.to_i)
           yield source, target
           @windows << buffer
@@ -349,7 +369,7 @@ module ML::Dory2::Metal
     {% if flag?(:dory2_wave_up) || flag?(:dory2_zip_up) || flag?(:dory2_short_up) || flag?(:dory2_direct_up) %}
       def ffn_up_decode_weight(name : String) : View
         {% if flag?(:dory2_direct_up) %}
-          packed_q4_weight(name, @q4_direct, DirectRow::ROW_BYTES) { |src, dst| DirectRow.pack!(src, dst) }
+          packed_q4_weight(name, @q4_direct, DIRECT_ROW_BYTES) { |src, dst| DirectRow.pack!(src, dst) }
         {% elsif flag?(:dory2_short_up) %}
           packed_q4_weight(name, @q4_short, Q4Short::ROW_BYTES) { |src, dst| Q4Short.pack!(src, dst) }
         {% elsif flag?(:dory2_zip_up) %}
@@ -375,7 +395,7 @@ module ML::Dory2::Metal
         if @inspector.tensor(name).type.q4_k?
           {% if flag?(:dory2_direct_gdp) %}
             return @q4_direct[name]? || @views[name] unless prepare
-            return packed_q4_weight(name, @q4_direct, DirectRow::ROW_BYTES) { |src, dst| DirectRow.pack!(src, dst) }
+            return packed_q4_weight(name, @q4_direct, DIRECT_ROW_BYTES) { |src, dst| DirectRow.pack!(src, dst) }
           {% elsif flag?(:dory2_short_gdp) %}
             return @q4_short[name]? || @views[name] unless prepare
             return packed_q4_weight(name, @q4_short, Q4Short::ROW_BYTES) { |src, dst| Q4Short.pack!(src, dst) }
