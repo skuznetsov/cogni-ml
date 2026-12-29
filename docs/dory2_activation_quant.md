@@ -9376,6 +9376,149 @@ DORY2_GPU_TESTS=1 DORY2_HEAD_Q6_ROWS=65536 \
   "$s/head_q4_trial_metal_spec.cr" --link-flags "$LINK"
 ```
 
+## Sensitivity-selected vocabulary rows on M2 Max
+
+The opt-in indexed head keeps the frozen eight-matrix Six body, the
+original GGUF Q6_K rows and the gamma-squared BF16-derived Q4_K sidecar
+from the split-head experiment. It changes which token IDs receive
+Q6_K at a fixed row budget. The order is frozen before generation.
+The normal runtime and the strict and batched projection paths retain
+the original head.
+
+### Calibration and counterexamples
+
+Use disjoint teacher-forced captures with the native Six head and the
+all-Q4_K head. Both see the same BF16 continuation even after a greedy
+disagreement. With logits `z6` and `z4`, let `p6 = softmax(z6)` and
+`d = z4 - z6`. The score of a row is the sum over calibration positions
+of `p6 * (expm1(d) - d)`. For a set of rows assigned to Q4_K, the
+log-normalizer change is `log1p(sum(p6 * expm1(d)))` over that set.
+Subtracting `sum(p6 * d)` and applying `log1p(x) <= x` gives the sum of
+row scores as an upper bound on KL from Six to the hybrid. This bound
+applies to the captured inputs. BF16 KL is a separate measurement.
+
+Sixteen new prompts supplied 978 positions. In two prompt-disjoint
+folds of 489 positions each, unconstrained selection by signed BF16 KL
+marginals at 65536 Q6_K rows raised cross-fitted BF16 KL from 0.029864
+to 0.031201. Unrestricted selection by the Six bound gave 0.030331.
+The two folds' Q6_K sets had Jaccard similarity 0.449 for that bound.
+We limited the experiment to 2048 strict improvements over the fixed
+prefix, evicting the lowest-scoring prefix rows for the highest-scoring
+suffix rows, with ascending token ID for ties. At 65536 and 32768 rows
+this still raised cross-fitted KL from 0.029864 to 0.029992 and from
+0.030406 to 0.030508. Both budgets were frozen before the four
+evaluation panels.
+
+For 32768 rows, the exact summed Six-to-hybrid KL was 0.116360 against
+a bound of 0.116410, down from a fixed-prefix bound of 2.525097.
+The promoted rows contained the BF16 top token on 111/978 calibration
+positions and 58/3733 evaluation positions. This coverage diagnostic
+does not measure agreement or account for changes in competing logits.
+
+### Projection and verification
+
+The loader checks the selection, GGUF, Q4_K tensor and order hashes.
+It requires a bijection of 131072 IDs with two strictly increasing
+segments and a Q6_K count divisible by four in [4, 131068]. It packs
+the selected rows once. Two Metal dispatches read contiguous weights
+and write directly to logical IDs without a separate gather. The ID
+array adds 524288 bytes to the indexed layout. The weight byte counts
+below exclude IDs. The base GGUF remains mapped alongside the overlay.
+The byte counts describe logical payloads. Physical DRAM traffic and
+resident memory savings were not measured.
+
+Both budgets matched an independent reconstruction from the two full
+heads on all 128188416 FP32 logits per budget across 978 positions.
+The greedy IDs matched Six on those positions. Both kept all 161
+greedy predictions on the code prompt and first diverged from Six
+at zero-based prediction 23 on the story. The two-prompt replay
+compares each hybrid with its own snapshot. The ordinary Six build
+matched the frozen Six logits on all 42205184 values. On-device tests
+covered sliced output and ID buffers, sentinel values and alias
+rejection. Six malformed mappings failed before scoring.
+
+### Free generation and held-out quality
+
+Each variant ran in two separate processes with one warmup and three
+160-step repeats per process on the same 50-token code prompt, with
+drafting disabled. Each launch and timed repeat required three idle
+GPU samples at or below 10 percent. The table uses the fastest repeat
+with active frequency at least 1370 MHz, clock coverage at least
+70 percent and GPU activity at least 70 percent. Two of 36 repeats
+were below the frequency threshold. Quality uses the same 64 BF16
+teacher prompts and 3733 positions for every row. The Six quality
+reference comes from the frozen evaluation logs.
+
+| Head and body | Weight bytes/step | Best tok/s | Active MHz | BF16 top-1 matches | Mean BF16 KL |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q4_K_M with native Q6_K output | 330301440 | 88.108 | 1390.56 | 3519 | 0.02625625 |
+| Six with native Q6_K output | 330301440 | 85.931 | 1381.29 | 3519 | 0.02585461 |
+| Six with first 65536 Q6_K | 278396928 | 87.074 | 1397.81 | 3518 | 0.02637275 |
+| Six with selected 65536 Q6_K | 278396928 | 86.863 | 1385.08 | 3518 | 0.02626252 |
+| Six with first 32768 Q6_K | 252444672 | 86.817 | 1389.26 | 3520 | 0.02640832 |
+| Six with selected 32768 Q6_K | 252444672 | 87.649 | 1395.66 | 3520 | 0.02625395 |
+
+At equal weight budgets, selection lowered mean BF16 KL by 0.418%
+at 65536 rows and 0.585% at 32768 rows. The paired 20000-draw
+prompt-bootstrap 95% intervals for the signed changes were
+[−0.886%, −0.022%] and [−1.113%, −0.072%]. Top-1 counts did not change
+relative to the fixed prefixes. The intervals are exploratory and
+unadjusted for comparisons across budgets. These panels have been
+used in earlier experiments.
+
+Relative to Q4_K_M the selected 32768-row head changed mean KL by
+−0.009% [−2.484%, +2.384%]. It won on 27 of 64 prompts and increased
+logit RMS error from 0.433651 to 0.467703. The selected 65536-row
+head changed KL by +0.024% [−2.386%, +2.375%]. Neither establishes a
+quality advantage. The 32768-row selected and fixed heads reversed
+speed order between series (87.649 vs 86.361, then 86.223 vs 86.817).
+The fastest selected run still needed 0.298 ms less per token to
+reach 90 tok/s. Keep the default unchanged. Recalibrate for any
+change in body, weights or quantizer and retest on new prompts
+before considering promotion.
+
+### Focused reproduction
+
+Use the model, link flags, gamma-squared sidecar and frozen Six
+selection from the preceding experiment. Set `work` to a fresh
+directory containing calibration prompts in `prompts/*.ids`. Set
+`eval_root` to the root of the four existing evaluation panels. Keep
+`DORY2_HEAD_Q4`, `DORY2_SIX_DIR` and the GGUF paths exported.
+Run GPU jobs one at a time on an idle device.
+
+```sh
+s=scripts/dory2_reference
+flags=(-Ddory2_first_sparse6 -Ddory2_plane_sparse6 -Ddory2_packed_q6)
+capture=(-Ddory2_head_calibration -Dv_trial)
+python3 -B "$s/head_sensitivity_test.py"
+scripts/run_safe.sh "$(command -v crystal)" 300 9000 build --release \
+  "${flags[@]}" "${capture[@]}" "$s/gdp_v_screen.cr" \
+  --link-flags "$LINK" -o "$work/screen6"
+scripts/run_safe.sh "$(command -v crystal)" 300 9000 build --release \
+  "${flags[@]}" "${capture[@]}" -Ddory2_head_q4_trial \
+  "$s/gdp_v_screen.cr" --link-flags "$LINK" -o "$work/screen4"
+unset DORY2_HEAD_CALIBRATION
+scripts/run_safe.sh "$work/screen6" 1200 16384 bf16 \
+  "$work/teacher" 64 "$work"/prompts/*.ids
+DORY2_HEAD_CALIBRATION="$work/q6" scripts/run_safe.sh "$work/screen6" \
+  1200 16384 six "$work/teacher" 64 "$DORY2_SIX_DIR" "$work"/prompts/*.ids
+DORY2_HEAD_CALIBRATION="$work/q4" DORY2_HEAD_Q6_ROWS=0 \
+  scripts/run_safe.sh "$work/screen4" 1200 16384 six \
+  "$work/teacher" 64 "$DORY2_SIX_DIR" "$work"/prompts/*.ids
+for k in 65536 32768; do
+  export DORY2_HEAD_ORDER="$work/order-$k" DORY2_HEAD_Q6_ROWS="$k"
+  python3 -B "$s/head_sensitivity.py" --teacher-dir "$work/teacher" \
+    --q6-dir "$work/q6" --q4-dir "$work/q4" --selection "$DORY2_SIX_DIR/selection.json" \
+    --heldout-dir "$eval_root/quality/refs" --heldout-dir "$eval_root/fresh/refs" \
+    --heldout-dir "$eval_root/heldout/refs" --heldout-dir "$eval_root/unseen/refs" \
+    --q4-head "$DORY2_HEAD_Q4/output.q4k" --base-gguf "$DORY2_Q4_GGUF" \
+    --output-dir "$DORY2_HEAD_ORDER" --prefix "$k" --max-swaps 2048
+  DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 19000 spec \
+    --release "${flags[@]}" -Ddory2_head_q4_trial -Ddory2_adaptive_head \
+    "$s/head_indexed_spec.cr" --link-flags "$LINK"
+done
+```
+
 ## Checks
 
 ```sh

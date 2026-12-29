@@ -167,11 +167,11 @@ static inline float4 dory2_q4_dot_byte(uint2 bits, thread const float* y) {
 // same input fragment and minima sums across Rows independent reductions.
 // Match the FP32 expression and lane order of simd_mv_q4k_f32_impl.
 template<bool Relu2, uint Width, bool Grouped = false, short Rows = 2,
-         bool Residual = false, bool Gated = false>
+         bool Residual = false, bool Gated = false, bool Indexed = false>
 static inline void dory2_q4_fixed(
     device const uchar* weights, device const float* x, device float* out,
     device const float* gate,
-    uint group, ushort lane, ushort simd) {
+    uint group, ushort lane, ushort simd, device const uint* logical_ids = nullptr) {
     static_assert(Width % 1024u == 0u, "Q4_K waves require four complete blocks");
 #if defined(DORY2_ZIP_UP) || defined(DORY2_ZIP_GDP)
     // A zip pair contains three waves; each wave holds both rows' code
@@ -565,7 +565,8 @@ static inline void dory2_q4_fixed(
                 const float v = max(sum, 0.f);
                 sum = v * v;
             }
-            const uint output_index = first_row + uint(row);
+            const uint local_output_index = first_row + uint(row);
+            const uint output_index = Indexed ? logical_ids[local_output_index] : local_output_index;
             if (Residual) {
                 if (Gated) {
                     out[output_index] = fma(1.0f + gate[output_index], sum, out[output_index]);
@@ -652,6 +653,28 @@ using Dory2Q4MatVec = void(device const uint8_t*, device const float*, device fl
                            constant uint&, constant uint&, constant uint&, uint3, ushort, ushort);
 template [[host_name("dory2_mv_q4_k_decode")]] kernel Dory2Q4MatVec dory2_mv_q4_k_decode_impl<false>;
 template [[host_name("dory2_mv_q4_k_relu2")]] kernel Dory2Q4MatVec dory2_mv_q4_k_decode_impl<true>;
+
+#ifdef DORY2_ADAPTIVE_HEAD
+// Segmented Q4_K vocabulary-head projection. Keep the standard four-row
+// tile and reduction; only the final row addresses use the sliced logical IDs.
+kernel void dory2_head_q4_k_indexed(
+    device const uint8_t* w_raw       [[buffer(0)]],
+    device const float*   x           [[buffer(1)]],
+    device       float*   output      [[buffer(2)]],
+    constant     uint&    in_dim      [[buffer(3)]],
+    constant     uint&    out_dim     [[buffer(4)]],
+    constant     uint&    batch       [[buffer(5)]],
+    device const uint*    logical_ids [[buffer(6)]],
+    uint3  tgpig [[threadgroup_position_in_grid]],
+    ushort tiisg [[thread_index_in_simdgroup]],
+    ushort sgitg [[simdgroup_index_in_threadgroup]])
+{
+    if (in_dim != 3072u || batch != 1u || (out_dim & 3u) != 0u) return;
+    dory2_q4_fixed<false, 3072u, false, 2, false, false, true>(
+        w_raw, x, output, nullptr, tgpig.y, tiisg, sgitg, logical_ids);
+}
+#endif
+
 // Four bytes, even in odd 210-byte blocks where uint would be misaligned.
 static inline uint dory2_q6_load4(device const uchar* p) {
     const ushort2 halves = ushort2(*reinterpret_cast<device const packed_ushort2*>(p));

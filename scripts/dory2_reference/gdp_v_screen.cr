@@ -109,6 +109,16 @@ else
   prompts.each { |prompt| check_reference(File.join(refs, prompt.name + ".bfrows"), prompt, rows) }
 end
 
+# Optional calibration output uses the same prompt digest and row format as
+# BF16. Always feed the teacher token, even when the candidate disagrees.
+{% if flag?(:dory2_head_calibration) %}
+  capture_dir = ENV["DORY2_HEAD_CALIBRATION"]?
+  if capture_dir
+    raise "Head calibration requires six mode" unless mode == "six"
+    Dir.mkdir(capture_dir)
+  end
+{% end %}
+
 selected = [] of Int32
 {% if flag?(:v_trial) %}
   if overlay
@@ -160,6 +170,10 @@ begin
             File.delete(temp) if File.exists?(temp)
           end
         else
+          {% if flag?(:dory2_head_calibration) %}
+            capture = IO::Memory.new if capture_dir
+            capture.try &.puts(prompt.digest)
+          {% end %}
           score = AQ::Comparison.new
           token = 0
           File.open(dest, "rb") do |file|
@@ -173,6 +187,12 @@ begin
               file.read_fully(Slice.new(reference.to_unsafe, reference.size).to_unsafe_bytes)
               raise "Invalid candidate vocabulary" unless logits.size == LOGITS
               score.add(reference, token, logits, prediction)
+              {% if flag?(:dory2_head_calibration) %}
+                if capture
+                  capture.write_bytes(prediction)
+                  capture.write(Slice.new(logits.to_unsafe, logits.size).to_unsafe_bytes)
+                end
+              {% end %}
               if END_IDS.includes?(token)
                 raise "Data after teacher EOS" unless row == count - 1
               elsif row == count - 1 && count < rows
@@ -184,6 +204,11 @@ begin
           raise "Unexpected candidate position" unless session.position == prompt.ids.size + score.rows - 1
           weights.check_visits!(session.position, prompt.ids.size)
           weights.screen_check!(session.position)
+          {% if flag?(:dory2_head_calibration) %}
+            if capture && capture_dir
+              File.write(File.join(capture_dir, prompt.name + ".bfrows"), capture.to_slice)
+            end
+          {% end %}
           puts "mode=#{mode} prompt=#{prompt.name} rows=#{score.rows} retained=#{score.retained} mean_kl=#{score.mean_kl} rms=#{score.rms}"
         end
         STDOUT.flush

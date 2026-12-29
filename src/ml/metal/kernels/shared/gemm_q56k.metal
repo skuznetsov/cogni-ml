@@ -704,11 +704,11 @@ static inline Q56KFastCodes4 q56k_fast_unpack4(uint a, uint b, uint h) {
 #endif
 
 // GEMV for Q6_K. Direct port of llama.cpp kernel_mul_mv_q6_K_f32_impl.
-template <bool PackedScales, short Rows, short Groups>
+template <bool PackedScales, short Rows, short Groups, bool Indexed = false>
 static inline void simd_mv_q6k_f32_rows(
     device const uint8_t* w_raw, device const float* x, device float* output,
     uint in_dim, uint out_dim, uint batch, uint3 tgpig, ushort tiisg, ushort sgitg,
-    device const float* gate = nullptr)
+    device const float* gate = nullptr, device const uint* logical_ids = nullptr)
 {
 #if !defined(DORY2_PACKED_Q6) && !defined(DORY2_FAST_Q6)
     constexpr uint8_t kmask1 = 0x03;
@@ -800,7 +800,8 @@ static inline void simd_mv_q6k_f32_rows(
     for (short row = 0; row < Rows && first_row + row < out_dim; ++row) {
         float tot = simd_sum(sumf[row]);
         if (tiisg == 0) {
-            const uint dst = n * out_dim + first_row + row;
+            const uint local_row = first_row + row;
+            const uint dst = Indexed ? logical_ids[local_row] : n * out_dim + local_row;
             // Only the gated FFN specialization reads the residual in place.
             if (gate) tot = output[dst] + (1.0f + gate[first_row + row]) * tot;
             output[dst] = tot;
@@ -837,6 +838,28 @@ template [[host_name("dory2_mv_q6_k_packed")]] kernel Q6KMatVec simd_mv_q6k_f32_
 #else
 template [[host_name("simd_mv_q6k_f32")]] kernel Q6KMatVec simd_mv_q6k_f32_impl<false>;
 template [[host_name("simd_mv_q6k_f32_packed")]] kernel Q6KMatVec simd_mv_q6k_f32_impl<true>;
+#endif
+
+#ifdef DORY2_ADAPTIVE_HEAD
+// Segmented vocabulary-head projection. The tile and reduction are exactly
+// the packed Q6_K matvec above; only the final row addresses come from the
+// caller's segment-sized logical-id slice.
+kernel void dory2_head_q6_k_indexed(
+    device const uint8_t* w_raw       [[buffer(0)]],
+    device const float*   x           [[buffer(1)]],
+    device       float*   output      [[buffer(2)]],
+    constant     uint&    in_dim      [[buffer(3)]],
+    constant     uint&    out_dim     [[buffer(4)]],
+    constant     uint&    batch       [[buffer(5)]],
+    device const uint*    logical_ids [[buffer(6)]],
+    uint3  tgpig [[threadgroup_position_in_grid]],
+    ushort tiisg [[thread_index_in_simdgroup]],
+    ushort sgitg [[simdgroup_index_in_threadgroup]])
+{
+    if (in_dim != 3072u || batch != 1u) return;
+    simd_mv_q6k_f32_rows<true, MV6_NR0, MV6_NSG, true>(
+        w_raw, x, output, in_dim, out_dim, batch, tgpig, tiisg, sgitg, nullptr, logical_ids);
+}
 #endif
 
 // Same arithmetic as simd_mv_q6k_f32, but folds the final residual add into

@@ -18,6 +18,13 @@ require "digest/sha256"
 require "json"
 require "set"
 
+{% if flag?(:dory2_adaptive_head) && !flag?(:dory2_head_q4_trial) %}
+  {% raise "Adaptive head requires -Ddory2_head_q4_trial" %}
+{% end %}
+{% if flag?(:dory2_adaptive_head) && !flag?(:dory2_packed_q6) %}
+  {% raise "Adaptive head requires -Ddory2_packed_q6" %}
+{% end %}
+
 module Dory2Reference::G32
   MATRIX_BYTES       = 12288 * Split::SOURCE_ROW
   SPLIT_BYTES        = 12288 * Split::ROW_BYTES
@@ -97,6 +104,7 @@ module Dory2Reference::G32
   class Manifest
     getter base : String
     getter model : String
+    getter selection_digest : String
     getter visits = [] of Tuple(Int32, Int32)
     getter digests = {} of Int32 => String
     getter selected = Set(Int32).new
@@ -108,7 +116,9 @@ module Dory2Reference::G32
     end
 
     def initialize(path : String)
-      data = JSON.parse(File.read(File.join(path, "selection.json")))
+      raw = File.read(File.join(path, "selection.json"))
+      @selection_digest = Digest::SHA256.hexdigest(raw)
+      data = JSON.parse(raw)
       layout = data["layout"]
       @base = self.class.hash!(layout["base"])
       @model = self.class.hash!(layout["model"])
@@ -326,7 +336,11 @@ module ML::Dory2::Metal
       end
       {% if flag?(:dory2_head_q4_trial) %}
         raise "Head trial requires Six" unless mode == "six"
-        install_head_q4!(manifest, ENV["DORY2_HEAD_Q4"], ENV["DORY2_HEAD_Q6_ROWS"].to_i)
+        {% if flag?(:dory2_adaptive_head) %}
+          install_head_adaptive!(manifest, ENV["DORY2_HEAD_ORDER"], ENV["DORY2_HEAD_Q4"], ENV["DORY2_HEAD_Q6_ROWS"].to_i)
+        {% else %}
+          install_head_q4!(manifest, ENV["DORY2_HEAD_Q4"], ENV["DORY2_HEAD_Q6_ROWS"].to_i)
+        {% end %}
       {% end %}
       @g32_views = views
       @g32_counts = counts
@@ -439,9 +453,17 @@ module ML::Dory2::Metal
         payload = payload.merge(zip_matrices: @q4_zip.size, zip_storage: @q4_zip.values.sum(0_i64, &.size))
       {% end %}
       {% if flag?(:dory2_head_q4_trial) %}
-        if trial = @head_q4
-          payload = payload.merge(head_q6_rows: trial.prefix, head_q4_sha256: trial.digest, head_bytes_per_step: trial.bytes)
-        end
+        {% if flag?(:dory2_adaptive_head) %}
+          if trial = @head_adaptive
+            payload = payload.merge(head_q6_rows: trial.prefix, head_q4_rows: trial.suffix,
+              head_q4_sha256: trial.q4_digest, head_order_sha256: trial.order_digest,
+              head_selection_sha256: trial.selection_digest, head_bytes_per_step: trial.bytes)
+          end
+        {% else %}
+          if trial = @head_q4
+            payload = payload.merge(head_q6_rows: trial.prefix, head_q4_sha256: trial.digest, head_bytes_per_step: trial.bytes)
+          end
+        {% end %}
       {% end %}
       {% if flag?(:dory2_gdp_plane) %}
         payload.merge(gdp_plane_matrices: @packed_gdp_v.size, gdp_plane_storage: @packed_gdp_v.values.sum(&.size),
@@ -569,4 +591,8 @@ end
 
 {% if flag?(:dory2_head_q4_trial) %}
   require "./head_q4_trial"
+{% end %}
+
+{% if flag?(:dory2_adaptive_head) %}
+  require "./head_adaptive"
 {% end %}
