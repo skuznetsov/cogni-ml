@@ -8269,6 +8269,151 @@ do
 done
 ```
 
+## Short Q4_K rows and Six Lag for FFN up and GDP input
+
+The experiment asks whether a smaller exact row speeds up greedy
+decode on M2 Max. It keeps the eight previously selected G32 matrices,
+the Q6_K V projections and the packed Q6_K dot from the preceding
+experiment. All three layouts are opt-in. None changes the GGUF.
+
+### What fits in a shorter row
+
+The 15 remaining Q4_K FFN up matrices and 125 Q4_K GDP input
+matrices have 403,072 unique rows. Across 4,836,864 blocks the native
+six-bit scale and minimum vectors each contain a 63, except for
+12 blocks where both vectors are zero. No block could fit any of the
+nine contiguous eight-code windows with 20 exceptions or fewer.
+The scan found no duplicate 128-byte code blocks within a tensor.
+This rules out the tested sparse exception scheme on these tensors.
+
+* `-Ddory2_short_up` and `-Ddory2_short_gdp` independently select
+  1,712-byte rows instead of 1,728. The 1,536 code bytes are unchanged.
+  Each eight-value descriptor omits its first 63 and stores the position
+  and seven six-bit values. Index 7 with first retained value 63 signals
+  an all-zero vector. Twenty-four such records take 135 bytes.
+  Two four-bit base exponents plus 24 records with a three-bit delta and
+  ten-bit mantissa take 40 bytes. One byte pads the row. The packer
+  rejects unsupported metadata before writing. Each Metal lane extracts
+  only the pairs it needs, preserving the FP32 dot order.
+* `-Ddory2_six_lag` replaces a 1,840-byte Stripe row with 1,784 bytes.
+  In 94,790 of 98,304 rows, the first 80 groups in stream order
+  are linear. Their original index minus their stream position fits
+  in a nibble except for lag 16. With exactly 80 linear groups, a stored zero denotes 16
+  precisely when the stream position plus 16 exceeds the last Gaussian
+  index. Comparing the unadjusted position would misdecode 12,176
+  groups. The last 16 IDs use direct high bits. Other rows use five
+  cumulative rank cuts. The control record occupies eight bytes.
+
+| Decode scope | Unique bytes, control | Unique bytes, joint | Bytes per token, control | Bytes per token, joint |
+| --- | ---: | ---: | ---: | ---: |
+| FFN up including G32 | 499,384,320 | 490,930,176 | 717,225,984 | 704,839,680 |
+| GDP input including Q6_K | 679,919,616 | 676,419,584 | 988,913,664 | 983,412,736 |
+| Combined | 1,179,303,936 | 1,167,349,760 | 1,706,139,648 | 1,688,252,416 |
+
+The two passes together visit 21 native Q4_K and 12 G32 FFN up
+matrices and 343,808 Q4_K GDP rows per token. Counting those visits saves
+4,128,768, 8,257,536 and 5,500,928 bytes respectively. The combined
+17,887,232 bytes are 1.048% of these two stages' weight payload.
+The unique active views shrink by 11,954,176 bytes. Both original
+GGUF mappings and compact decode views remain available for their
+respective paths. The lazy Q4_K cache alone adds 690,059,264 bytes of
+Metal buffers. These counts do not measure device-wide DRAM reads,
+cache hits or process memory savings.
+
+### Isolated decode and command timings
+
+Each M2 Max run used both passes and 160 greedy decode steps without
+drafting, followed the same warm-up protocol and recorded three repeats.
+Three consecutive GPU utilization samples at or below 10% were required
+before the process and before each repeat. There was no CPU load gate.
+The table selects the fastest eligible repeat over the series for each
+build. Two clock calculations had to agree on unrounded active-time
+weighted frequency ≥1370 MHz, with coverage and GPU activity both ≥70%.
+Separate instrumented processes measured 297 matrix dispatches per step.
+The profile columns come from the fastest eligible profile and do not
+sum to wall time. GPU active time does not measure SIMD utilization.
+
+| Build | Best tok/s | GPU MHz | GPU active | Best profile MHz | FFN up ms | FFN down ms | GDP input ms | 297 calls ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Six + packed Q6 | 83.879 | 1395.35 | 100.0% | 1395.99 | 2.5358 | 2.4595 | 3.0411 | 11.0960 |
+| Short FFN up | 79.910 | 1374.23 | 100.0% | 1398.00 | 3.0296 | 2.4585 | 3.0524 | 11.6039 |
+| Short GDP input | 78.663 | 1379.52 | 100.0% | 1398.00 | 2.5257 | 2.4552 | 3.6664 | 11.6928 |
+| Six Lag | 82.511 | 1398.00 | 100.0% | 1375.33 | 2.8511 | 2.4727 | 3.0504 | 11.4388 |
+| All three | 72.967 | 1398.00 | 100.0% | 1398.00 | 3.3933 | 2.4487 | 3.6911 | 12.5876 |
+| Native Q4_K_M | 85.696 | 1398.00 | 100.0% | — | — | — | — | — |
+
+The previous Six binary peaked at 85.568 tok/s at 1398.00 MHz.
+It and the rebuilt control have identical offline g14s compute code
+for the measured kernels. A final consecutive series gave 83.557 at
+1397.68 MHz for the previous binary, 83.879 at 1395.35 MHz for the
+rebuild and 82.511 at 1398.00 MHz for Lag. The different control
+peaks limit conclusions about small differences. No new candidate
+beat either control peak. Native Q4_K_M used its own greedy history.
+
+The joint layout lost 13.01% throughput against the rebuilt control.
+That control needs to remove about 0.811 ms per step (6.80% of
+11.922 ms) to exceed 90 tok/s. The union of its command intervals
+already accounts for 11.732 ms per step. Even removing all time
+outside those intervals would leave the graph over budget.
+
+In the isolated command profiles, short Q4_K FFN up increased from
+1.442 to 1.937 ms per step across 21 calls. The 17 pure GDP calls went
+from 1.333 to 1.780 ms and the 17 mixed calls from 1.708 to 1.886 ms
+with short GDP. In the joint profile at 1398 MHz the 12 Six calls
+took 1.386 ms, versus 1.094 ms in the control. The offline g14s code
+section grew from 5,624 to 6,922 bytes for Q4_K FFN up, 2,976 to
+4,286 for pure GDP, 5,436 to 6,744 for mixed GDP and 8,364 to
+10,534 for Six. Static sizes and timings are consistent with costly
+extraction. They do not establish instruction counts or DRAM saturation.
+The results reject these layouts as a default speed optimization. A
+future format needs a cheaper way to extract descriptors or a larger
+reduction in the code bytes themselves.
+
+### Correctness and limits
+
+Plain, control and joint builds each passed 67 CPU examples. Five builds
+each passed 14 Metal examples. The joint GDP V overlay test also passed.
+The compile guards rejected 21 incompatible option sets. Independent
+NumPy encoders matched all 140 compact Q4_K and eight Lag buffers.
+A Metal field check covered 4,836,864 Q4_K blocks including all 24 zero
+vectors and 9,437,184 G32 groups. Each candidate matched the frozen
+Six greedy IDs and all 42,205,184 FP32 logits bit for bit on code and
+prose. As a negative control, the checker replaced the 148 native views
+with zeroed buffers after row one, without modifying the GGUF. The
+control diverged at row two. The joint run still matched both sequences.
+
+All four candidates matched the per-prompt Six score records against
+BF16 on the two earlier panels. On 16 additional prompts frozen before
+scoring, the joint run matched Six and agreed with BF16 on 917 of 966
+top-1 choices, versus 914 for native Q4_K_M. Mean KL was 0.02762800
+versus 0.02771415. Across all 48 prompts, both methods agreed with BF16
+on 2,670 of 2,818 choices. Six and joint had lower KL on 27 prompts,
+with aggregate KL 0.02553027 versus 0.02595922. The relative change
+was −1.652%, with a 95% paired prompt bootstrap interval of
+[−4.675%, +1.092%]. The advantage over Q4_K_M remains uncertain.
+
+Use the same bridge and GGUF paths as above. Drop the last three flags
+for the rebuilt control. Add back one at a time for isolated runs.
+The overlay test requires the six-layer trial directory in
+`DORY2_GDP_V_DIR`. Repeat the storage, parity, quality and timing
+checks after a change of weights, graph, hardware, compiler, prompt
+or decode policy.
+
+```sh
+s=scripts/dory2_reference
+flags=(-Ddory2_first_sparse6 -Ddory2_plane_sparse6 -Ddory2_packed_q6
+       -Ddory2_short_up -Ddory2_short_gdp -Ddory2_six_lag)
+scripts/run_safe.sh "$(command -v crystal)" 240 9000 spec "${flags[@]}" \
+  --link-flags "$LINK" spec/dory2_packed_*_spec.cr \
+  spec/dory2_{sparse_layout,gdp_plane,q4_schedule,sparse_tile,gdp_tile,q4_wave,q4_zip,gdp_compact,gdp_slim,q4_short}_spec.cr \
+  "$s"/g32_{command_spans,stage_clock,stage_labels,six_fold,six_slim,six_lag}_spec.cr
+for test in spec/dory2_quant_metal_spec.cr "$s"/gdp_v_trial_metal_spec.cr
+do
+  DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 10000 spec \
+    --release "${flags[@]}" "$test" --link-flags "$LINK"
+done
+```
+
 ## Checks
 
 ```sh

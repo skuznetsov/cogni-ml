@@ -5,6 +5,41 @@
 #ifndef DORY2_GDP_Q4_ROWS
 #define DORY2_GDP_Q4_ROWS 2
 #endif
+#if defined(DORY2_SHORT_UP) || defined(DORY2_SHORT_GDP)
+#define DORY2_SHORT_Q4_ROW_BYTES 1712u
+
+// The exponent and descriptor streams are byte-aligned. Even the final
+// four-byte window of either stream stays inside this 1712-byte row.
+static inline uint dory2_short_bits(device const uchar* row, uint bit) {
+    const auto p = reinterpret_cast<device const packed_uchar4*>(row + (bit >> 3u));
+    return as_type<uint>(uchar4(*p)) >> (bit & 7u);
+}
+
+// An eight-element vector omits its first 63. Only the two pairs consumed
+// by this lane are needed. The first window includes three ignored bits
+// from the preceding code/descriptor when the requested pair starts at 0.
+static inline ushort dory2_short_pair(device const uchar* row, uint bit, uint tag, uint i) {
+    const uint index = tag & 7u;
+    const uint w = dory2_short_bits(row, bit + 6u * i - 3u);
+    const uint lo = i == index ? 63u : (w >> (i < index ? 6u : 0u)) & 63u;
+    const uint hi = i + 1u == index ? 63u : (w >> (i + 1u < index ? 12u : 6u)) & 63u;
+    // Index 7 and first retained value 63 cannot be a canonical maximum.
+    return (tag & 511u) == 511u ? 0u : ushort(lo | (hi << 8u));
+}
+
+static inline uint4 dory2_short_q4_header(device const uchar* row, uint block, uint iq) {
+    const uint bases = uint(row[1710u]);
+    const uint pair = dory2_short_bits(row, 1671u * 8u + block * 26u);
+    const uint d = (pair & 8191u) + ((bases & 15u) << 10u);
+    const uint dmin = ((pair >> 13u) & 8191u) + ((bases >> 4u) << 10u);
+    const uint s = 1536u * 8u + block * 90u, m = s + 45u;
+    const uint st = dory2_short_bits(row, s), mt = dory2_short_bits(row, m);
+    const uint i = 2u * iq;
+    return uint4(d | (dmin << 16u),
+                 uint(dory2_short_pair(row, s, st, i)) | (uint(dory2_short_pair(row, s, st, i + 4u)) << 16u),
+                 uint(dory2_short_pair(row, m, mt, i)) | (uint(dory2_short_pair(row, m, mt, i + 4u)) << 16u), 0u);
+}
+#endif
 #if defined(DORY2_GDP_MIXED_FAST) && (defined(DORY2_GDP_PLANE) || defined(DORY2_GDP_SLIM))
 #error "Mixed GDP needs native Q6_K V weights"
 #endif
@@ -18,6 +53,12 @@
 #endif
 #if defined(DORY2_WAVE_GDP) && defined(DORY2_GDP_COMPACT)
 #error "Dory2 GDP wave and compact Q4 layouts are mutually exclusive"
+#endif
+#if defined(DORY2_SHORT_UP) && (defined(DORY2_WAVE_UP) || defined(DORY2_ZIP_UP) || defined(DORY2_PAIR_UP))
+#error "Dory2 short FFN up cannot share another Q4 row layout"
+#endif
+#if defined(DORY2_SHORT_GDP) && (defined(DORY2_WAVE_GDP) || defined(DORY2_ZIP_GDP) || defined(DORY2_PAIR_GDP) || defined(DORY2_GDP_COMPACT))
+#error "Dory2 short GDP cannot share another Q4 row layout"
 #endif
 #if defined(DORY2_SOLO_GDP) && defined(DORY2_GDP_QUAD)
 #error "Dory2 solo GDP and quad GDP dispatches are mutually exclusive"
@@ -180,7 +221,19 @@ static inline void dory2_q4_fixed(
     const uint ix = uint(lane) / 8u;
     const uint iq = (uint(lane) % 8u) / 4u;
     const uint ir = uint(lane) % 4u;
+#if defined(DORY2_SHORT_UP) || defined(DORY2_SHORT_GDP)
+    constexpr bool use_short = Width == 3072u && (false
+#ifdef DORY2_SHORT_UP
+        || (Relu2 && !Grouped)
+#endif
+#ifdef DORY2_SHORT_GDP
+        || Grouped
+#endif
+    );
+    constexpr uint row_bytes = use_short ? DORY2_SHORT_Q4_ROW_BYTES : (Width / 256u) * 144u;
+#else
     constexpr uint row_bytes = (Width / 256u) * 144u;
+#endif
     device const float* y4 = x + ix * 256u + 64u * iq + 8u * ir;
     float yl[16], yh[16];
     float sumf[Rows] = {};
@@ -323,6 +376,13 @@ static inline void dory2_q4_fixed(
             } else
 #endif
             {
+#if defined(DORY2_SHORT_UP) || defined(DORY2_SHORT_GDP)
+                if (use_short) {
+                    device const uchar* p = weights + (first_row + uint(row)) * DORY2_SHORT_Q4_ROW_BYTES;
+                    header = dory2_short_q4_header(p, block, iq);
+                    codes = p + block * 128u;
+                } else
+#endif
 #ifdef DORY2_GDP_COMPACT
                 if (Grouped) {
                     device const uchar* p = weights + (first_row + uint(row)) * DORY2_GDP_COMPACT_Q4_ROW_BYTES;
@@ -348,21 +408,31 @@ static inline void dory2_q4_fixed(
                 }
             }
             const half2 dh = as_type<half2>(header.x);
-            const uint shift = 16u * iq;
-            const ushort a = ushort(header.y >> shift);
-            const ushort b = ushort(header.z >> shift);
-            const ushort c = ushort(header.w >> shift);
-            const ushort kmask1 = 0x3f3f, kmask2 = 0x0f0f, kmask3 = 0xc0c0;
             ushort sc16[4];
             thread const uchar* sc8 = (thread const uchar*)sc16;
-#ifdef DORY2_FAST_Q4
-            q4k_unpack_scales(a, b, c, sc16);
-#else
-            sc16[0] = a & kmask1;
-            sc16[1] = b & kmask1;
-            sc16[2] = (c & kmask2) | ((a & kmask3) >> 2);
-            sc16[3] = ((c >> 4) & kmask2) | ((b & kmask3) >> 2);
+#if defined(DORY2_SHORT_UP) || defined(DORY2_SHORT_GDP)
+            if (use_short) {
+                sc16[0] = ushort(header.y);
+                sc16[1] = ushort(header.z);
+                sc16[2] = ushort(header.y >> 16u);
+                sc16[3] = ushort(header.z >> 16u);
+            } else
 #endif
+            {
+                const uint shift = 16u * iq;
+                const ushort a = ushort(header.y >> shift);
+                const ushort b = ushort(header.z >> shift);
+                const ushort c = ushort(header.w >> shift);
+                const ushort kmask1 = 0x3f3f, kmask2 = 0x0f0f, kmask3 = 0xc0c0;
+#ifdef DORY2_FAST_Q4
+                q4k_unpack_scales(a, b, c, sc16);
+#else
+                sc16[0] = a & kmask1;
+                sc16[1] = b & kmask1;
+                sc16[2] = (c & kmask2) | ((a & kmask3) >> 2);
+                sc16[3] = ((c >> 4) & kmask2) | ((b & kmask3) >> 2);
+#endif
+            }
             const uint2 q1 =
 #if defined(DORY2_ZIP_UP) || defined(DORY2_ZIP_GDP)
                 use_zip ? (row == 0 ? zip_lo.xy : zip_lo.zw) :

@@ -60,10 +60,15 @@ describe "Dory2 Q4_K GDP V overlay" do
         manifest.tensors.each do |entry|
           owner.inspector.tensor(entry.name).type.q4_k?.should be_true
           view = owner[entry.name]
-          {% if flag?(:dory2_wave_gdp) || flag?(:dory2_zip_gdp) %}
+          {% if flag?(:dory2_wave_gdp) || flag?(:dory2_zip_gdp) || flag?(:dory2_short_gdp) %}
             decode = owner.gdp_decode_weight(entry.name)
             decode.buffer.should_not eq(view.buffer)
-            decode.size.should eq(view.size)
+            {% if flag?(:dory2_short_gdp) %}
+              decode.size.should eq(9216_i64 * VMetal::Q4Short::ROW_BYTES)
+              decode.buffer.size.should eq(decode.size)
+            {% else %}
+              decode.size.should eq(view.size)
+            {% end %}
             owner.gdp_decode_weight(entry.name).should eq(decode)
           {% else %}
             owner.gdp_decode_weight(entry.name).should eq(view)

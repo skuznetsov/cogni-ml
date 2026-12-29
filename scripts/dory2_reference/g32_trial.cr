@@ -9,6 +9,7 @@ require "./g32_dense"
 require "./g32_prime"
 require "./g32_stripe"
 require "./g32_six_mask"
+require "./g32_six_lag"
 require "./g32_transition"
 require "./g32_palette"
 require "./g32_sources"
@@ -24,10 +25,13 @@ module Dory2Reference::G32
   SIX_SLIM_ENABLED = {{ flag?(:dory2_six_slim) }}
   SIX_MASK_ENABLED = {{ flag?(:dory2_six_mask) }}
   SIX_FOLD_ENABLED = {{ flag?(:dory2_six_fold) }}
+  SIX_LAG_ENABLED  = {{ flag?(:dory2_six_lag) }}
   DIRECT_BYTES     = 12288 * Direct::ROW_BYTES
   STRIPE_BYTES     = 12288 * Stripe::ROW_BYTES
   TRANSITION_BYTES = 12288 * Transition::ROW_BYTES
-  SIX_BYTES        = if SIX_MASK_ENABLED
+  SIX_BYTES        = if SIX_LAG_ENABLED
+                       12288 * SixLag::ROW_BYTES
+                     elsif SIX_MASK_ENABLED
                        12288 * SixMask::ROW_BYTES
                      elsif SIX_FOLD_ENABLED
                        TRANSITION_BYTES
@@ -179,6 +183,7 @@ module ML::Dory2::Metal
       six_slim = six && Dory2Reference::G32::SIX_SLIM_ENABLED
       six_mask = six && Dory2Reference::G32::SIX_MASK_ENABLED
       six_fold = six && Dory2Reference::G32::SIX_FOLD_ENABLED
+      six_lag = six && Dory2Reference::G32::SIX_LAG_ENABLED
       transition = mode.starts_with?("transition")
       stripe = six || mode.starts_with?("stripe")
       palette = mode.starts_with?("palette")
@@ -274,7 +279,9 @@ module ML::Dory2::Metal
           buffer = ML::MetalBuffer.new(packed_size.to_i64)
           @windows << buffer
           packed = Bytes.new(buffer.contents.as(UInt8*), packed_size)
-          if six_mask
+          if six_lag
+            Dory2Reference::G32::SixLag.pack!(payload, packed)
+          elsif six_mask
             Dory2Reference::G32::SixMask.pack!(payload, packed)
           elsif six_slim
             Dory2Reference::G32::Compact.pack!(payload, packed)
@@ -378,7 +385,12 @@ module ML::Dory2::Metal
         if layer.kind.mlp?
           name = prefix + "ffn_up.weight"
           packed = g32?(name)
-          bytes = (packed || self[name]).size
+          # A cold report must not populate the decode cache.
+          resident = packed
+          {% if flag?(:dory2_short_up) %}
+            resident ||= @q4_short[name]?
+          {% end %}
+          bytes = (resident || self[name]).size
           up[name] = bytes
           up_bytes += bytes
           g32_bytes += bytes if packed
@@ -403,6 +415,9 @@ module ML::Dory2::Metal
                  g32_per_step: g32_bytes, gdp_input: gdp.values.sum, gdp_input_per_step: gdp_bytes,
                  wave_matrices: wave_count, wave_storage: wave_bytes,
                  sparse_q6: sparse_q6.values.sum, sparse_q6_matrices: sparse_q6.size, sparse_q6_visits: q6_visits}
+      {% if flag?(:dory2_short_up) || flag?(:dory2_short_gdp) %}
+        payload = payload.merge(short_matrices: @q4_short.size, short_storage: @q4_short.values.sum(0_i64, &.size))
+      {% end %}
       {% if flag?(:dory2_zip_up) || flag?(:dory2_zip_gdp) %}
         payload = payload.merge(zip_matrices: @q4_zip.size, zip_storage: @q4_zip.values.sum(0_i64, &.size))
       {% end %}
@@ -428,7 +443,9 @@ module ML::Dory2::Metal
         raise "Invalid G32 FFN rows"
       end
       raise "G32 Prime layout mismatch" unless @weights.g32_prime? == (weight.size == Dory2Reference::G32::PRIME_BYTES)
-      transition = @weights.g32_transition? || (@weights.g32_six? && Dory2Reference::G32::SIX_FOLD_ENABLED)
+      transition = @weights.g32_transition? ||
+                   (@weights.g32_six? && (Dory2Reference::G32::SIX_FOLD_ENABLED ||
+                                          Dory2Reference::G32::SIX_LAG_ENABLED))
       raise "G32 Transition layout mismatch" unless transition == (weight.size == Dory2Reference::G32::TRANSITION_BYTES)
       if @weights.g32_palette?
         raise "G32 Palette layout mismatch" unless weight.size.in?(Dory2Reference::G32::PALETTE_BYTES, Dory2Reference::G32::STRIPE_BYTES)

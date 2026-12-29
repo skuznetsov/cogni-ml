@@ -229,6 +229,10 @@ kernel void dory2_g32_five_up(
     device const uchar* row = weights + size_t(row_index) * 1792u;
     const Dory2G32IDs ids = dory2_g32_direct_ids(row);
     const uint linear_count = ids.linear_count;
+#elif defined(DORY2_G32_SIX_LAG)
+    device const uchar* row = weights + size_t(row_index) * 1784u;
+    const Dory2G32IDs ids = dory2_g32_stripe_record(row, uint(lane) >> 1u, uint(lane));
+    const uint linear_count = ids.w >> 18u;
 #elif defined(DORY2_G32_SIX_MASK)
     device const uchar* row = weights + size_t(row_index) * 1792u;
     const Dory2G32IDs ids = dory2_g32_stripe_record(row, uint(lane) >> 1u, uint(lane));
