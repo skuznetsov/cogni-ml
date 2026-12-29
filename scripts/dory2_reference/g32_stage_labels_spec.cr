@@ -37,17 +37,20 @@ private def stage_label_layout : ML::Dory2::Layout
 end
 
 private def stage_label_passes : Array(Labels::Pass)
+  producer = ML::Dory2::Metal::DecodeUnpack::PRODUCER_RESIDUAL
+  gdp_out = producer ? "dory2_mv_q4_k_residual_add" : "dory2_mv_q4_k_decode"
+  ffn_down = producer ? "dory2_mv_q4_k_residual_gate" : "dory2_mv_q4_k_decode"
   [
     {stage: "other", layer: 0, pipeline: "dory2_rms", calls: 1, ticks: 1_u64},
     {stage: "gdp_in", layer: 0, pipeline: "dory2_gdp_q4_k_decode", calls: 1, ticks: 2_u64},
     {stage: "gdp_core", layer: 0, pipeline: "dory2_gdp_conv", calls: 1, ticks: 3_u64},
     {stage: "gdp_core", layer: 0, pipeline: "dory2_gdp_delta_simd", calls: 1, ticks: 3_u64},
     {stage: "gdp_core", layer: 0, pipeline: "dory2_gdp_post_384", calls: 1, ticks: 3_u64},
-    {stage: "gdp_out", layer: 0, pipeline: "dory2_mv_q4_k_decode", calls: 1, ticks: 4_u64},
+    {stage: "gdp_out", layer: 0, pipeline: gdp_out, calls: 1, ticks: 4_u64},
     {stage: "other", layer: 1, pipeline: "dory2_attention", calls: 1, ticks: 5_u64},
     {stage: "other", layer: 2, pipeline: "dory2_rms", calls: 1, ticks: 6_u64},
     {stage: "ffn_up", layer: 2, pipeline: "dory2_mv_q4_k_relu2", calls: 1, ticks: 7_u64},
-    {stage: "ffn_down", layer: 2, pipeline: "dory2_mv_q4_k_decode", calls: 1, ticks: 8_u64},
+    {stage: "ffn_down", layer: 2, pipeline: ffn_down, calls: 1, ticks: 8_u64},
     {stage: "other", layer: 2, pipeline: "dory2_add", calls: 1, ticks: 9_u64},
   ] of Labels::Pass
 end
@@ -127,6 +130,14 @@ describe Labels do
     Labels.validate!(passes, layout, false, selected, decoder: "transition")
     expect_raises(ArgumentError) { Labels.validate!(passes, layout, false, selected, decoder: "six") }
     expect_raises(ArgumentError) { Labels.validate!(passes, layout, false, selected, decoder: "other") }
+  end
+
+  it "rejects gated and ungated epilogues on the wrong sections" do
+    {5 => "dory2_mv_q4_k_residual_gate", 9 => "dory2_mv_q4_k_residual_add"}.each do |slot, pipeline|
+      passes = stage_label_passes
+      passes[slot] = passes[slot].merge(pipeline: pipeline)
+      expect_raises(ArgumentError) { Labels.validate!(passes, stage_label_layout, false) }
+    end
   end
 
   it "rejects mislabeled, zero-time, wrong-layout and merged fine samples" do

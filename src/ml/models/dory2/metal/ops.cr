@@ -104,7 +104,8 @@ module ML::Dory2::Metal
     private DOT_PREFIX = (DecodeUnpack::DOT_Q4 ? "#define DORY2_DOT_Q4 1\n" : "") +
                          (DecodeUnpack::BYTE_Q4 ? "#define DORY2_BYTE_Q4 1\n" : "") +
                          (DecodeUnpack::REUSE_Q4 ? "#define DORY2_REUSE_Q4 1\n" : "")
-    private GDP_MV    = DecodeUnpack::PACKED_Q4_PREFIX + Q4_PREFIX + Q4_MV + "\n" + Q6_DECODE_MV + "\n" + GDP_PREFIX + GDP_MIXED_PREFIX + GDP_UNIFORM_PREFIX + GDP_HDR_PREFIX + GDP_VECX_PREFIX + GDP_TILE_PREFIX + GDP_FORMAT + GDP_V_FORMAT + ROWS_PREFIX + WAVE_PREFIX + ZIP_PREFIX + DIRECT_PREFIX + SHORT_PREFIX + PAIR_PREFIX + DOT_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
+    private EPILOGUE  = DecodeUnpack::PRODUCER_RESIDUAL ? "#define DORY2_PRODUCER_RESIDUAL 1\n" : ""
+    private GDP_MV    = EPILOGUE + DecodeUnpack::PACKED_Q4_PREFIX + Q4_PREFIX + Q4_MV + "\n" + Q6_DECODE_MV + "\n" + GDP_PREFIX + GDP_MIXED_PREFIX + GDP_UNIFORM_PREFIX + GDP_HDR_PREFIX + GDP_VECX_PREFIX + GDP_TILE_PREFIX + GDP_FORMAT + GDP_V_FORMAT + ROWS_PREFIX + WAVE_PREFIX + ZIP_PREFIX + DIRECT_PREFIX + SHORT_PREFIX + PAIR_PREFIX + DOT_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
     private QUANT_MM  = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/quant_prefill.metal") }}
     private FLASH     = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_prefill.metal") }}
     private FLASH_GQA = "#define DORY2_GQA_PREFILL 1\n" + FLASH
@@ -452,8 +453,9 @@ module ML::Dory2::Metal
 
     # The serial encoder consumes all 32 sets of masks before GDP scratch
     # can be reused. Leave unrelated or overlapping views on the dense path.
-    private def sparse_down?(name : String, input : View, output : View, gate : View? = nil, *, q4 : Bool = false) : Bool
+    private def sparse_down?(name : String, input : View, output : View, gate : View? = nil, *, q4 : Bool = false, add : Bool = false) : Bool
       return false if q4 && !gate
+      return false if add && (q4 || !gate.nil?)
       packed = @weights.sparse_down?(name)
       scratch = @tile_scratch
       # Q4_K also reuses four input sums per lane and wave across all rows.
@@ -468,13 +470,13 @@ module ML::Dory2::Metal
       input.bind(@encoder, 0)
       scratch.bind(@encoder, 1, ML::Metal::BufferAccess::Write)
       @encoder.dispatch_threadgroups({32, 1, 1}, {32, 1, 1})
-      kernel = gate ? "dory2_sparse_down_residual" : "dory2_sparse_down"
+      kernel = gate ? "dory2_sparse_down_residual" : (add ? "dory2_sparse_down_add" : "dory2_sparse_down")
       kernel = "dory2_sparse_q4_down_residual" if q4
       threads = Weights.sparse_threads(q4)
       set_simd_pipeline(kernel, source, threads)
       packed.bind(@encoder, 0)
       input.bind(@encoder, 1)
-      output.bind(@encoder, 2, gate ? ML::Metal::BufferAccess::ReadWrite : ML::Metal::BufferAccess::Write)
+      output.bind(@encoder, 2, (gate || add) ? ML::Metal::BufferAccess::ReadWrite : ML::Metal::BufferAccess::Write)
       scratch.bind(@encoder, 3)
       gate.try &.bind(@encoder, 4)
       @encoder.dispatch_threadgroups({3072 // 32, 1, 1}, {threads, 1, 1})
@@ -870,4 +872,11 @@ end
 
 {% if flag?(:dory2_rms_adapter) || flag?(:dory2_residual_norm) %}
   require "./adapter_fusion"
+{% end %}
+
+{% if flag?(:dory2_producer_residual) %}
+  require "./producer_residual"
+{% end %}
+{% if flag?(:dory2_producer_sparse) %}
+  require "./producer_sparse"
 {% end %}

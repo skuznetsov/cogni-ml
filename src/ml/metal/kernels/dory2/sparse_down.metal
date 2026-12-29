@@ -346,6 +346,7 @@ static inline float dory2_sparse_down_lane(
     return sum;
 }
 
+template<bool Add = false>
 static inline void dory2_sparse_down_rows(
     uint partial_pitch,
     device const uchar *packed, device const float4 *x, device float *output,
@@ -402,10 +403,12 @@ static inline void dory2_sparse_down_rows(
 #endif
     if (lane == 0u) {
         const uint dst = tile * 32u + sg;
-        output[dst] = gate ? output[dst] + (1.0f + gate[dst]) * total : total;
+        output[dst] = gate ? output[dst] + (1.0f + gate[dst]) * total :
+                    (Add ? output[dst] + total : total);
 #ifdef DORY2_SERIAL_SPARSE6
         const uint dst1 = dst + 16u;
-        output[dst1] = gate ? output[dst1] + (1.0f + gate[dst1]) * total1 : total1;
+        output[dst1] = gate ? output[dst1] + (1.0f + gate[dst1]) * total1 :
+                     (Add ? output[dst1] + total1 : total1);
 #endif
     }
 }
@@ -425,9 +428,27 @@ kernel void dory2_sparse_down(
     threadgroup float partial[32 * 32];
 #ifdef DORY2_SHARED_SPARSE_D
     threadgroup ushort shared_d[48u * 32u];
-    dory2_sparse_down_rows(32u, packed, x, output, masks, nullptr, partial, shared_d, tile, lane, sg);
+    dory2_sparse_down_rows<false>(32u, packed, x, output, masks, nullptr, partial, shared_d, tile, lane, sg);
 #else
-    dory2_sparse_down_rows(32u, packed, x, output, masks, nullptr, partial, tile, lane, sg);
+    dory2_sparse_down_rows<false>(32u, packed, x, output, masks, nullptr, partial, tile, lane, sg);
+#endif
+}
+
+#if (defined(DORY2_GATHER_SPARSE6) || defined(DORY2_PACKET_SPARSE6)) && !defined(DORY2_SERIAL_SPARSE6)
+[[max_total_threads_per_threadgroup(1024)]]
+#endif
+kernel void dory2_sparse_down_add(
+    device const uchar *packed [[buffer(0)]], device const float4 *x [[buffer(1)]],
+    device float *hidden [[buffer(2)]], device const uint4 *masks [[buffer(3)]],
+    uint tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float partial[32u * 32u];
+#ifdef DORY2_SHARED_SPARSE_D
+    threadgroup ushort shared_d[48u * 32u];
+    dory2_sparse_down_rows<true>(32u, packed, x, hidden, masks, nullptr, partial, shared_d, tile, lane, sg);
+#else
+    dory2_sparse_down_rows<true>(32u, packed, x, hidden, masks, nullptr, partial, tile, lane, sg);
 #endif
 }
 
@@ -451,8 +472,8 @@ kernel void dory2_sparse_down_residual(
     threadgroup float partial[32u * pitch];
 #ifdef DORY2_SHARED_SPARSE_D
     threadgroup ushort shared_d[48u * 32u];
-    dory2_sparse_down_rows(pitch, packed, x, hidden, masks, gate, partial, shared_d, tile, lane, sg);
+    dory2_sparse_down_rows<false>(pitch, packed, x, hidden, masks, gate, partial, shared_d, tile, lane, sg);
 #else
-    dory2_sparse_down_rows(pitch, packed, x, hidden, masks, gate, partial, tile, lane, sg);
+    dory2_sparse_down_rows<false>(pitch, packed, x, hidden, masks, gate, partial, tile, lane, sg);
 #endif
 }

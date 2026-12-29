@@ -72,7 +72,7 @@ module Dory2Reference::G32::StageLabels
       valid = case layer.kind
               in .attention? then route.empty?
               in .mlp?       then ffn_route?(route, layer, selected, decoder)
-              in .gdp?       then gdp_route?(route)
+              in .gdp?       then gdp_route?(route, layer)
               end
       raise ArgumentError.new("Incorrect stage sequence at layer #{layer.logical}: #{route}") unless valid
     end
@@ -91,23 +91,29 @@ module Dory2Reference::G32::StageLabels
     # A capped sparse cache legitimately falls back to a dense projection.
     if ML::Dory2::Inspector::Q6_K_FFN_DOWN.includes?(layer.physical)
       if layer.section.input?
-        names == [ML::Dory2::Metal::DecodeUnpack::Q6_MV] || names == ["dory2_sparse_down_mask", "dory2_sparse_down"]
+        down = ML::Dory2::Metal::DecodeUnpack::PRODUCER_SPARSE ? "dory2_sparse_down_add" : "dory2_sparse_down"
+        names == [ML::Dory2::Metal::DecodeUnpack::Q6_MV] || names == ["dory2_sparse_down_mask", down]
       else
         names == ["dory2_q6_k_down_residual"] || names == ["dory2_sparse_down_mask", "dory2_sparse_down_residual"]
       end
     else
-      names == ["dory2_mv_q4_k_decode"] || names == ["dory2_sparse_q4_down_mask", "dory2_sparse_q4_down_residual"]
+      names == [q4_output(layer)] || names == ["dory2_sparse_q4_down_mask", "dory2_sparse_q4_down_residual"]
     end
   end
 
-  private def self.gdp_route?(route) : Bool
+  private def self.q4_output(layer) : String
+    return "dory2_mv_q4_k_decode" unless ML::Dory2::Metal::DecodeUnpack::PRODUCER_RESIDUAL
+    layer.section.input? ? "dory2_mv_q4_k_residual_add" : "dory2_mv_q4_k_residual_gate"
+  end
+
+  private def self.gdp_route?(route, layer) : Bool
     return false unless route.size.in?(5..6)
     return false unless route.first[0] == "gdp_in"
     input = route.first[1]
     return false unless input.in?("dory2_gdp_q4_k_decode", "dory2_gdp_q6_k_decode") ||
                         ({{ flag?(:dory2_gdp_slim) }} && input == "dory2_gdp_q6_k_decode_slim") ||
                         ({{ flag?(:dory2_gdp_plane) }} && input == "dory2_gdp_q6_k_decode_plane")
-    return false unless route.last == {"gdp_out", "dory2_mv_q4_k_decode"}
+    return false unless route.last == {"gdp_out", q4_output(layer)}
     core = route[1...-1]
     return false unless core.all? { |stage, _| stage == "gdp_core" }
     core[0][1] == "dory2_gdp_conv" &&
@@ -133,6 +139,23 @@ module ML::Dory2::Metal
     def ffn_up(name : String, input : Rows, output : Rows) : Nil
       Dory2Reference::G32::StageLabels.scope("ffn_up") { previous_def }
     end
+
+    {% if flag?(:dory2_producer_residual) %}
+      def producer_residual?(name : String, input : Rows, hidden : Rows, gate : View? = nil) : Bool
+        stage = case
+                when name.ends_with?(".ssm_out.weight")  then "gdp_out"
+                when name.ends_with?(".ffn_down.weight") then "ffn_down"
+                else                                          "other"
+                end
+        Dory2Reference::G32::StageLabels.scope(stage) { previous_def }
+      end
+    {% end %}
+
+    {% if flag?(:dory2_producer_sparse) %}
+      def sparse_down_add?(name : String, input : Rows, hidden : Rows) : Bool
+        Dory2Reference::G32::StageLabels.scope("ffn_down") { previous_def }
+      end
+    {% end %}
 
     def ffn_down_residual?(name : String, input : Rows, hidden : Rows, gate : View) : Bool
       Dory2Reference::G32::StageLabels.scope("ffn_down") { previous_def }

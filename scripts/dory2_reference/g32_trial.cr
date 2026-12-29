@@ -324,6 +324,10 @@ module ML::Dory2::Metal
           counts[name] = 0_i64
         end
       end
+      {% if flag?(:dory2_head_q4_trial) %}
+        raise "Head trial requires Six" unless mode == "six"
+        install_head_q4!(manifest, ENV["DORY2_HEAD_Q4"], ENV["DORY2_HEAD_Q6_ROWS"].to_i)
+      {% end %}
       @g32_views = views
       @g32_counts = counts
       @g32_five = five
@@ -433,6 +437,11 @@ module ML::Dory2::Metal
       {% end %}
       {% if flag?(:dory2_zip_up) || flag?(:dory2_zip_gdp) %}
         payload = payload.merge(zip_matrices: @q4_zip.size, zip_storage: @q4_zip.values.sum(0_i64, &.size))
+      {% end %}
+      {% if flag?(:dory2_head_q4_trial) %}
+        if trial = @head_q4
+          payload = payload.merge(head_q6_rows: trial.prefix, head_q4_sha256: trial.digest, head_bytes_per_step: trial.bytes)
+        end
       {% end %}
       {% if flag?(:dory2_gdp_plane) %}
         payload.merge(gdp_plane_matrices: @packed_gdp_v.size, gdp_plane_storage: @packed_gdp_v.values.sum(&.size),
@@ -557,3 +566,7 @@ module ML::Dory2::Metal
     end
   end
 end
+
+{% if flag?(:dory2_head_q4_trial) %}
+  require "./head_q4_trial"
+{% end %}

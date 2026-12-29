@@ -12,6 +12,9 @@ require "./q4_fixed"
 require "./q4_column"
 require "./q4_prefix"
 
+{% if flag?(:dory2_producer_sparse) && !flag?(:dory2_packed_q6) %}
+  {% raise "Sparse producer requires the packed Q6_K layout" %}
+{% end %}
 {% if flag?(:dory2_prefix_q4) && (!flag?(:dory2_direct_up) && !flag?(:dory2_direct_gdp)) %}
   {% raise "Prefix Q4_K requires a direct projection" %}
 {% end %}
@@ -190,7 +193,11 @@ module ML::Dory2::Metal
     REUSE_Q4       = {{ flag?(:dory2_reuse_q4) }}
     RMS_ADAPTER    = {{ flag?(:dory2_rms_adapter) ? (flag?(:dory2_rms_adapter4) ? 4 : (flag?(:dory2_rms_adapter2) ? 2 : 1)) : 0 }}
     RESIDUAL_NORM  = {{ flag?(:dory2_residual_norm) }}
-    MODES          = {q4: Q4, q6: Q6, packed_q4: PACKED_Q4, packed_q6: PACKED_Q6, sparse4: SPARSE4, signed6: SIGNED6, compact6: COMPACT6, shared_d: SHARED_D, first6: FIRST6, gdp_tile: GDP_TILE, gdp_weave: GDP_WEAVE, gdp_weave_pair: GDP_WEAVE_PAIR, serial6: SERIAL6, plane6: PLANE6, plane_base6: PLANE_BASE6, residual_fast6: RESIDUAL_FAST6, gdp_mixed_fast: GDP_MIXED_FAST, gdp_slim_simd: GDP_SLIM_SIMD, packet6: PACKET6, gather6: GATHER6, bundle6: BUNDLE6, gdp_plane: GDP_PLANE, gdp_vecx: GDP_VECX, gdp_q4_header_bcast: GDP_HDR_BCAST, gdp_q4_uniform: GDP_Q4_UNIFORM, up_rows: UP_ROWS, gdp_rows: GDP_ROWS, wave_up: WAVE_UP, wave_gdp: WAVE_GDP, wave_broadcast: WAVE_BROADCAST, pair_up: PAIR_UP, pair_gdp: PAIR_GDP, solo_up: SOLO_UP, solo_gdp: SOLO_GDP, byte_q4: BYTE_Q4, reuse_q4: REUSE_Q4, dot_q4: DOT_Q4, zip_up: ZIP_UP, zip_gdp: ZIP_GDP, short_up: SHORT_UP, short_gdp: SHORT_GDP, direct_up: DIRECT_UP, direct_gdp: DIRECT_GDP, fixed_q4: FIXED_Q4, column_q4: COLUMN_Q4, prefix_q4: PREFIX_Q4, head_rows: HEAD_ROWS, rms_adapter: RMS_ADAPTER, residual_norm: RESIDUAL_NORM}
+
+    PRODUCER_RESIDUAL = {{ flag?(:dory2_producer_residual) }}
+    PRODUCER_SPARSE   = {{ flag?(:dory2_producer_sparse) }}
+
+    MODES = {q4: Q4, q6: Q6, packed_q4: PACKED_Q4, packed_q6: PACKED_Q6, sparse4: SPARSE4, signed6: SIGNED6, compact6: COMPACT6, shared_d: SHARED_D, first6: FIRST6, gdp_tile: GDP_TILE, gdp_weave: GDP_WEAVE, gdp_weave_pair: GDP_WEAVE_PAIR, serial6: SERIAL6, plane6: PLANE6, plane_base6: PLANE_BASE6, residual_fast6: RESIDUAL_FAST6, gdp_mixed_fast: GDP_MIXED_FAST, gdp_slim_simd: GDP_SLIM_SIMD, packet6: PACKET6, gather6: GATHER6, bundle6: BUNDLE6, gdp_plane: GDP_PLANE, gdp_vecx: GDP_VECX, gdp_q4_header_bcast: GDP_HDR_BCAST, gdp_q4_uniform: GDP_Q4_UNIFORM, up_rows: UP_ROWS, gdp_rows: GDP_ROWS, wave_up: WAVE_UP, wave_gdp: WAVE_GDP, wave_broadcast: WAVE_BROADCAST, pair_up: PAIR_UP, pair_gdp: PAIR_GDP, solo_up: SOLO_UP, solo_gdp: SOLO_GDP, byte_q4: BYTE_Q4, reuse_q4: REUSE_Q4, dot_q4: DOT_Q4, zip_up: ZIP_UP, zip_gdp: ZIP_GDP, short_up: SHORT_UP, short_gdp: SHORT_GDP, direct_up: DIRECT_UP, direct_gdp: DIRECT_GDP, fixed_q4: FIXED_Q4, column_q4: COLUMN_Q4, prefix_q4: PREFIX_Q4, head_rows: HEAD_ROWS, rms_adapter: RMS_ADAPTER, residual_norm: RESIDUAL_NORM, producer_residual: PRODUCER_RESIDUAL, producer_sparse: PRODUCER_SPARSE}
 
     PACKED_Q4_PREFIX = PACKED_Q4 ? "#define DORY2_PACKED_Q4 1\n" : ""
     PACKED_Q6_PREFIX = PACKED_Q6 ? "#define DORY2_PACKED_Q6 1\n" : ""
@@ -535,6 +542,10 @@ module ML::Dory2::Metal
         return unless {pack, mask}.all? { |p| p.thread_execution_width == 32 && p.max_total_threads_per_threadgroup >= 32 } &&
                       gated.thread_execution_width == 32 && gated.max_total_threads_per_threadgroup >= Weights.sparse_threads(q4)
         unless q4
+          {% if flag?(:dory2_producer_sparse) %}
+            add = ML::Metal::PipelineCache.get_or_compile("dory2_sparse_down_add", source)
+            return unless add.thread_execution_width == 32 && add.max_total_threads_per_threadgroup >= SPARSE_Q6_THREADS
+          {% end %}
           down = ML::Metal::PipelineCache.get_or_compile("dory2_sparse_down", source)
           return unless down.thread_execution_width == 32 && down.max_total_threads_per_threadgroup >= SPARSE_Q6_THREADS
         end

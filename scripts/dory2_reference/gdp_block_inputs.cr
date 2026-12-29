@@ -21,13 +21,16 @@ class ML::Dory2::Metal::Session
     op.map("dory2_copy", destination, value)
   end
 
-  private def gdp(op : Ops, prefix : String, layer : Layer, x : Rows, output : Rows, trace : Bool) : Nil
+  private def gdp(op : Ops, prefix : String, layer : Layer, x : Rows, output : Rows, trace : Bool, *,
+                  residual_target : Rows? = nil, residual_gate : View? = nil) : Bool
     capture_block_value(op, "block-input-#{layer.logical}", x.storage)
-    previous_def
+    # This diagnostic needs the materialized projection even for one row.
+    previous_def(op, prefix, layer, x, output, trace, residual_target: nil, residual_gate: nil)
     capture_block_value(op, "block-projection-#{layer.logical}", output.storage)
     if mod = @mods[layer.logical]?
       capture_block_value(op, "block-gate-#{layer.logical}", mod.gate)
     end
+    false
   end
 
   def block_input_values(logical : Int32, rows : Int32) : Array(Float32)

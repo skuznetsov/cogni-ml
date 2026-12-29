@@ -166,9 +166,11 @@ static inline float4 dory2_q4_dot_byte(uint2 bits, thread const float* y) {
 // Four octets visit four 256-value Q4_K blocks per iteration. Reuse the
 // same input fragment and minima sums across Rows independent reductions.
 // Match the FP32 expression and lane order of simd_mv_q4k_f32_impl.
-template<bool Relu2, uint Width, bool Grouped = false, short Rows = 2>
+template<bool Relu2, uint Width, bool Grouped = false, short Rows = 2,
+         bool Residual = false, bool Gated = false>
 static inline void dory2_q4_fixed(
     device const uchar* weights, device const float* x, device float* out,
+    device const float* gate,
     uint group, ushort lane, ushort simd) {
     static_assert(Width % 1024u == 0u, "Q4_K waves require four complete blocks");
 #if defined(DORY2_ZIP_UP) || defined(DORY2_ZIP_GDP)
@@ -563,7 +565,16 @@ static inline void dory2_q4_fixed(
                 const float v = max(sum, 0.f);
                 sum = v * v;
             }
-            out[first_row + uint(row)] = sum;
+            const uint output_index = first_row + uint(row);
+            if (Residual) {
+                if (Gated) {
+                    out[output_index] = fma(1.0f + gate[output_index], sum, out[output_index]);
+                } else {
+                    out[output_index] += sum;
+                }
+            } else {
+                out[output_index] = sum;
+            }
         }
     }
 }
@@ -591,16 +602,51 @@ kernel void dory2_mv_q4_k_decode_impl(
         }
 #endif
         dory2_q4_fixed<Relu2, 3072u, false, Relu2 ? DORY2_UP_Q4_ROWS : 2>(
-            w_raw, x, output, tgpig.y, tiisg, sgitg);
+            w_raw, x, output, output, tgpig.y, tiisg, sgitg);
         return;
     }
     if (!Relu2 && batch == 1u && in_dim == 12288u) {
-        dory2_q4_fixed<false, 12288u>(w_raw, x, output, tgpig.y, tiisg, sgitg);
+        dory2_q4_fixed<false, 12288u>(w_raw, x, output, output, tgpig.y, tiisg, sgitg);
         return;
     }
     // The general GEMV expects (weight group, token).
     simd_mv_q4k_f32_impl<Q4KMatVec::WordScales, Relu2>(w_raw, x, output, in_dim, out_dim, batch, tgpig.yxz, tiisg, sgitg);
 }
+
+#ifdef DORY2_PRODUCER_RESIDUAL
+// Match the native single-token Q4_K fixed GEMV geometry and reduction. The
+// only changed operation is the final lane-zero store into the residual row.
+template<bool Gated>
+kernel void dory2_mv_q4_k_residual_impl(
+    device const uchar* w_raw   [[buffer(0)]],
+    device const float* x       [[buffer(1)]],
+    device       float* hidden  [[buffer(2)]],
+    device const float* gate    [[buffer(3)]],
+    constant     uint& in_dim   [[buffer(4)]],
+    constant     uint& out_dim  [[buffer(5)]],
+    constant     uint& batch    [[buffer(6)]],
+    uint3  tgpig [[threadgroup_position_in_grid]],
+    ushort tiisg [[thread_index_in_simdgroup]],
+    ushort sgitg [[simdgroup_index_in_threadgroup]])
+{
+    if (batch != 1u || out_dim != 3072u) return;
+    if (in_dim == 3072u) {
+        dory2_q4_fixed<false, 3072u, false, 2, true, Gated>(
+            w_raw, x, hidden, gate, tgpig.y, tiisg, sgitg);
+    } else if (in_dim == 12288u) {
+        dory2_q4_fixed<false, 12288u, false, 2, true, Gated>(
+            w_raw, x, hidden, gate, tgpig.y, tiisg, sgitg);
+    }
+}
+
+using Dory2Q4ResidualAdd = void(device const uchar*, device const float*, device float*,
+                                device const float*, constant uint&, constant uint&, constant uint&,
+                                uint3, ushort, ushort);
+template [[host_name("dory2_mv_q4_k_residual_add")]]
+kernel Dory2Q4ResidualAdd dory2_mv_q4_k_residual_impl<false>;
+template [[host_name("dory2_mv_q4_k_residual_gate")]]
+kernel Dory2Q4ResidualAdd dory2_mv_q4_k_residual_impl<true>;
+#endif
 
 using Dory2Q4MatVec = void(device const uint8_t*, device const float*, device float*,
                            constant uint&, constant uint&, constant uint&, uint3, ushort, ushort);
@@ -969,11 +1015,12 @@ kernel void dory2_gdp_decode(
     if (!VQ6) {
         const uint first = local_group * tile + uint(simd) * DORY2_GDP_Q4_ROWS;
         dory2_q4_fixed<false, 3072u, true, DORY2_GDP_Q4_ROWS>(
-            weights + first * 1728u, input, output + first, 0u, lane, 0u);
+            weights + first * 1728u, input, output + first, output + first, 0u, lane, 0u);
         return;
     }
 #endif
-    dory2_q4_fixed<false, 3072u, true, DORY2_GDP_Q4_ROWS>(weights, input, output, local_group, lane, simd);
+    dory2_q4_fixed<false, 3072u, true, DORY2_GDP_Q4_ROWS>(
+        weights, input, output, output, local_group, lane, simd);
 }
 
 using Dory2GDPDecode = void(device const uchar*, device const uchar*, device const uchar*,

@@ -270,12 +270,20 @@ module ML::Dory2::Metal
 
     # All projections in a layer share weights across the chunk. GDP state
     # advances in order and each attention query sees only its causal prefix.
-    private def gdp(op : Ops, prefix : String, layer : Layer, x : Rows, output : Rows, trace : Bool) : Nil
+    private def gdp(op : Ops, prefix : String, layer : Layer, x : Rows, output : Rows, trace : Bool, *,
+                    residual_target : Rows? = nil, residual_gate : View? = nil) : Bool
       mixed, z, alpha, beta = gdp_inputs(layer, x.count, output)
       op.gdp_projections(prefix, x, mixed, z, alpha, beta)
       y = gdp_core(op, prefix, layer, mixed, z, alpha, beta)
       capture(op, "ssm_out-#{layer.logical}", y[0]) if trace && @trace_projection_inputs
-      op.project(prefix + "ssm_out.weight", y, output)
+      name = prefix + "ssm_out.weight"
+      fused = false
+      {% if flag?(:dory2_producer_residual) %}
+        if target = residual_target
+          fused = !trace && op.producer_residual?(name, y, target, residual_gate)
+        end
+      {% end %}
+      op.project(name, y, output) unless fused
       if trace && layer.logical == 0
         capture(op, "dory_gdp_input-0", x[0])
         capture(op, "dory_gdp_v_proj-0", mixed[0].slice(0, 9216))
@@ -284,6 +292,7 @@ module ML::Dory2::Metal
         capture(op, "dory_gdp_gated_norm-0", y[0])
         capture(op, "dory_gdp_out-0", output[0])
       end
+      fused
     end
 
     # Return a packed suffix without copying. The layer scratch is packed.
@@ -304,6 +313,7 @@ module ML::Dory2::Metal
       prefix = "blk.#{layer.physical}."
       hidden, x, delta = rows(:hidden, n), rows(:norm, n), rows(:delta, n)
       mod = @mods[layer.logical]?
+      residual_fused = false
       if mod
         {% if flag?(:dory2_rms_adapter) %}
           op.norm_adapter(prefix, hidden, x, rows(:adapter, n), mod.gamma, mod.beta, mod.adapter, delta, trace: trace)
@@ -327,7 +337,12 @@ module ML::Dory2::Metal
       end
       case layer.kind
       in .gdp?
-        gdp(op, prefix, layer, x, delta, trace)
+        {% if flag?(:dory2_producer_residual) %}
+          residual_fused = gdp(op, prefix, layer, x, delta, trace,
+            residual_target: hidden, residual_gate: mod.try &.gate)
+        {% else %}
+          gdp(op, prefix, layer, x, delta, trace)
+        {% end %}
       in .mlp?
         if ffn_rows < n
           # Keep the full adapter projection above so its tile shape stays
@@ -341,9 +356,18 @@ module ML::Dory2::Metal
         op.ffn_up(prefix + "ffn_up.weight", x, ff)
         capture(op, "ffn_down-#{layer.logical}", ff[0]) if trace && @trace_projection_inputs
         name = prefix + "ffn_down.weight"
-        # The fused projection has already updated hidden. Traces keep
-        # the separate residual and capture below.
+        # Existing modulated Q6 dense and sparse Q4 projections keep their
+        # fused path. Verifier rows always retain the reference reduction.
         return nil if mod && !trace && op.ffn_down_residual?(name, ff, hidden, mod.gate)
+        {% if flag?(:dory2_producer_sparse) %}
+          if !mod && !trace && !@strict_prefill && !op.decode_rows? &&
+             op.sparse_down_add?(name, ff, hidden)
+            return nil
+          end
+        {% end %}
+        {% if flag?(:dory2_producer_residual) %}
+          return nil if !trace && op.producer_residual?(name, ff, hidden, mod.try &.gate)
+        {% end %}
         op.project(name, ff, delta)
       in .attention?
         mixed = mixed_rows(n)
@@ -356,13 +380,19 @@ module ML::Dory2::Metal
         projected = rows(:projected, n)
         # Split attention runs between projections, outside GDP and weight packing.
         attend(op, layer.kv_slot.not_nil!, q, k, v, pos, projected)
-        op.project(prefix + "attn_output.weight", projected, delta)
+        name = prefix + "attn_output.weight"
+        {% if flag?(:dory2_producer_residual) %}
+          residual_fused = !trace && op.producer_residual?(name, projected, hidden, mod.try &.gate)
+        {% end %}
+        op.project(name, projected, delta) unless residual_fused
       end
-      if mod
-        return mod.gate if defer_residual
-        op.map("dory2_residual", hidden, delta, mod.gate)
-      else
-        op.map("dory2_add", hidden, delta)
+      unless residual_fused
+        if mod
+          return mod.gate if defer_residual
+          op.map("dory2_residual", hidden, delta, mod.gate)
+        else
+          op.map("dory2_add", hidden, delta)
+        end
       end
       capture(op, "l_out-#{layer.logical}", hidden[0]) if trace && (layer.logical.in?({0, 1, 5, 13}) || layer.physical == 14)
       nil

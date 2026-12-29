@@ -9256,6 +9256,126 @@ DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 19000 spec \
   --link-flags "$LINK"
 ```
 
+## Producer residuals and a split vocabulary projection on Metal
+
+These opt-in experiments use the two-pass G32 Six body from `5b017431`.
+They leave the normal GGUF path unchanged. Producer fusion eliminates
+temporary rows. Changing the output head trades weight precision for
+fewer bytes per token.
+
+* `-Ddory2_producer_residual` adds the Q4_K result directly into hidden
+  after the original SIMD reduction. Eight unmodulated projections add
+  the result. Another 37 use the standalone residual's FP32 FMA with
+  the factor `1 + gate`. The 45 updates cover 34 GDP outputs, nine
+  attention outputs and two dense FFN downs. The latter are physical
+  tensors 49 and 51 at logical layers 73 and 75.
+* `-Ddory2_producer_sparse` requires the packed Q6_K layout. It preserves
+  mask generation and the reduction and folds six unmodulated FFN
+  additions into the sparse store. The separate gated paths remain.
+  Both options leave multi-row, strict, verifier, trace and BF16
+  projections on the existing paths. GDP calibration explicitly asks
+  for the materialized projection.
+* `-Ddory2_head_q4_trial` is confined to the Six research drivers.
+  `head_q4_pack.py` packs the original BF16 output matrix into GGML
+  Q4_K. Optional `--importance gamma2` uses squared output norm scales
+  as a static column weight, without calibration prompts. The loader
+  checks both checkpoint digests in the manifest against the selection
+  and hashes the whole sidecar. It retains only its suffix on Metal.
+  `DORY2_HEAD_Q6_ROWS` selects the native Q6_K prefix in multiples of
+  four from 0 through 131068. A second projection writes the remaining
+  vocabulary scores at the correct offset. All 131072 rows compete in
+  greedy selection. The native mapping remains resident. Payload
+  accounting estimates bytes addressed per token. Physical DRAM
+  traffic and total allocation savings were not measured.
+
+### Free generation and dispatch counts
+
+Each arm ran in its own process on an M2 Max with a 50-token code prompt,
+one warmup and three 160-step repeats per series, without drafting.
+Preflight required three GPU utilization samples at or below 10 percent
+before launch and each measured repeat. CPU load was unrestricted.
+The table gives the fastest eligible repeat per arm, requiring at least
+1370 MHz active frequency, 70 percent clock coverage and 70 percent
+GPU activity.
+Counter profiles were separate runs.
+
+| Arm | Best tok/s | Active MHz | Head bytes/step |
+| --- | ---: | ---: | ---: |
+| Native Q4_K_M | 87.546 | 1398.00 | 330301440 |
+| Frozen Six control | 86.481 | 1398.00 | 330301440 |
+| Same-source Six control | 85.685 | 1398.00 | 330301440 |
+| Q4_K producer | 85.715 | 1398.00 | 330301440 |
+| Sparse Q6_K producer | 85.625 | 1394.57 | 330301440 |
+| Both producers | 85.979 | 1395.25 | 330301440 |
+| Both plus RMS adapter | 86.121 | 1398.00 | 330301440 |
+| Six with plain Q4_K head | 88.200 | 1398.00 | 226492416 |
+| Six with 65536 Q6_K rows and weighted Q4_K suffix | 87.480 | 1398.00 | 278396928 |
+
+The original two command plans had 587 and 596 dispatches. Both
+producers reduced them to 536 and 545. Combining with the earlier RMS
+adapter reduced them to 474 and 483. All 51 standalone additions and
+gated updates disappeared. The gains relative to the same-source control
+were smaller than the spread between control builds. No lossless option
+beat the frozen control. None reached 90 tok/s.
+
+### Numerical checks
+
+Both producer specializations separately and together, including the
+combined RMS variant, matched all 42,205,184 frozen Six FP32 logit values
+on two prompts across 161 rows each. The joint variant matched Six on
+all 64 teacher prompts. Across 3733 BF16 positions the native and Six
+paths both matched 3519 top-1 decisions. Mean KL fell from 0.02625625
+to 0.02585461, a 1.530 percent point estimate with a prompt bootstrap
+95 percent interval of [−4.096, +0.896] percent for the signed change.
+
+On the 907-position screen, native KL was 0.02444781. The plain Q4_K
+head raised it to 0.02805746 and squared norm weighting reduced it to
+0.02651549. The plain head changed the greedy code trajectory at index
+2. The mixed head kept the full code trajectory and first differed at
+index 23 on the story. Each changed head was checked against its own
+frozen logits for timing. Self-replay only establishes repeatability.
+
+The mixed head scored 3518/3733 top-1 with KL 0.02637275. Against
+Q4_K_M the KL change was +0.444 percent with a 95 percent prompt
+bootstrap interval of [−2.078, +2.904] percent. The first 16 prompts
+suggested a 1.678 percent KL reduction, but the remaining 48 gave a
+1.064 percent increase. On these 48 prompts the mixed head retained
+2652/2826 decisions versus 2649/2826 for native. There is no reliable
+quality advantage for either replacement head. Keep the native Q6_K
+output and leave both fusions opt-in.
+
+The producer tests check the actual pipelines, guard regions, alias
+rejection and exact FP32 results against standalone kernels. Strict
+Q4_K_M session replay passed. All 69 BF16 diagnostic files matched
+across the reference and fused builds. Head tests check every output
+row against the native Q6_K prefix or another Q4_K decoder, including
+the four-row suffix boundary. Invalid payload hashes and an empty
+suffix fail installation.
+
+### Focused reproduction
+
+Use the existing bridge link flags, the BF16 and Q4_K_M model paths,
+an installed GGML library and the frozen Six selection. Export
+`DORY2_GGML_LIBRARY`, `DORY2_SIX_DIR` and `DORY2_HEAD_Q4`. Use a fresh
+directory for each sidecar. Run Metal checks sequentially on an idle GPU.
+
+```sh
+s=scripts/dory2_reference
+flags=(-Ddory2_first_sparse6 -Ddory2_plane_sparse6 -Ddory2_packed_q6)
+producers=(-Ddory2_producer_residual -Ddory2_producer_sparse)
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 19000 spec \
+  --release "${flags[@]}" "${producers[@]}" \
+  spec/dory2_producer_residual_metal_spec.cr --link-flags "$LINK"
+python3 -B "$s/head_q4_pack_test.py"
+python3 -B "$s/head_q4_pack.py" pack --bf16 "$DORY2_GGUF" \
+  --native "$DORY2_Q4_GGUF" --library "$DORY2_GGML_LIBRARY" \
+  --importance gamma2 --out-dir "$DORY2_HEAD_Q4"
+DORY2_GPU_TESTS=1 DORY2_HEAD_Q6_ROWS=65536 \
+  scripts/run_safe.sh "$(command -v crystal)" 300 19000 spec \
+  --release "${flags[@]}" -Ddory2_head_q4_trial \
+  "$s/head_q4_trial_metal_spec.cr" --link-flags "$LINK"
+```
+
 ## Checks
 
 ```sh
