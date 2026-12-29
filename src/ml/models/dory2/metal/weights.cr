@@ -41,6 +41,13 @@ require "./q4_zip"
   {% raise "Paired GDP input requires native two-row Q4_K" %}
 {% end %}
 
+{% if flag?(:dory2_gdp_q4_header_bcast) && (flag?(:dory2_wave_gdp) || flag?(:dory2_zip_gdp) || flag?(:dory2_pair_gdp) || flag?(:dory2_gdp_compact) || flag?(:dory2_q4_gdp1) || flag?(:dory2_q4_gdp4)) %}
+  {% raise "GDP header broadcast requires native two-row Q4_K without paired loads" %}
+{% end %}
+{% if flag?(:dory2_plane_base_sparse6) && (!flag?(:dory2_plane_sparse6) || flag?(:dory2_compact_sparse6) || flag?(:dory2_gather_sparse6) || flag?(:dory2_bundle_sparse6)) %}
+  {% raise "Sparse Q6_K window bases require expanded four-way stripes" %}
+{% end %}
+
 {% if flag?(:dory2_gdp_slim) && flag?(:dory2_gdp_plane) %}
   {% raise "Choose one Q6_K GDP decode layout: slim or plane" %}
 {% end %}
@@ -65,6 +72,8 @@ module ML::Dory2::Metal
     FIRST6         = {{ flag?(:dory2_first_sparse6) }}
     SERIAL6        = {{ flag?(:dory2_serial_sparse6) }}
     PLANE6         = GATHER6 || {{ flag?(:dory2_plane_sparse6) }}
+    PLANE_BASE6    = {{ flag?(:dory2_plane_base_sparse6) }}
+    GDP_HDR_BCAST  = {{ flag?(:dory2_gdp_q4_header_bcast) }}
     GDP_PLANE      = {{ flag?(:dory2_gdp_plane) }}
     GDP_VECX       = {{ flag?(:dory2_gdp_vecx) }}
     GDP_TILE       = {{ flag?(:dory2_gdp_tile) }}
@@ -82,7 +91,7 @@ module ML::Dory2::Metal
     DOT_Q4         = {{ flag?(:dory2_dot_q4) }}
     BYTE_Q4        = {{ flag?(:dory2_byte_q4) }}
     REUSE_Q4       = {{ flag?(:dory2_reuse_q4) }}
-    MODES          = {q4: Q4, q6: Q6, sparse4: SPARSE4, signed6: SIGNED6, compact6: COMPACT6, shared_d: SHARED_D, first6: FIRST6, gdp_tile: GDP_TILE, serial6: SERIAL6, plane6: PLANE6, gather6: GATHER6, bundle6: BUNDLE6, gdp_plane: GDP_PLANE, gdp_vecx: GDP_VECX, up_rows: UP_ROWS, gdp_rows: GDP_ROWS, wave_up: WAVE_UP, wave_gdp: WAVE_GDP, wave_broadcast: WAVE_BROADCAST, pair_up: PAIR_UP, pair_gdp: PAIR_GDP, solo_up: SOLO_UP, solo_gdp: SOLO_GDP, byte_q4: BYTE_Q4, reuse_q4: REUSE_Q4, dot_q4: DOT_Q4, zip_up: ZIP_UP, zip_gdp: ZIP_GDP}
+    MODES          = {q4: Q4, q6: Q6, sparse4: SPARSE4, signed6: SIGNED6, compact6: COMPACT6, shared_d: SHARED_D, first6: FIRST6, gdp_tile: GDP_TILE, serial6: SERIAL6, plane6: PLANE6, plane_base6: PLANE_BASE6, gather6: GATHER6, bundle6: BUNDLE6, gdp_plane: GDP_PLANE, gdp_vecx: GDP_VECX, gdp_q4_header_bcast: GDP_HDR_BCAST, up_rows: UP_ROWS, gdp_rows: GDP_ROWS, wave_up: WAVE_UP, wave_gdp: WAVE_GDP, wave_broadcast: WAVE_BROADCAST, pair_up: PAIR_UP, pair_gdp: PAIR_GDP, solo_up: SOLO_UP, solo_gdp: SOLO_GDP, byte_q4: BYTE_Q4, reuse_q4: REUSE_Q4, dot_q4: DOT_Q4, zip_up: ZIP_UP, zip_gdp: ZIP_GDP}
     Q6_MV          = Q6 ? "dory2_mv_q6_k_packed" : "simd_mv_q6k_f32_packed"
   end
 
@@ -123,11 +132,12 @@ module ML::Dory2::Metal
     private FIRST6_PREFIX   = DecodeUnpack::FIRST6 ? "#define DORY2_FIRST_SPARSE6 1\n" : ""
     private SERIAL6_PREFIX  = DecodeUnpack::SERIAL6 ? "#define DORY2_SERIAL_SPARSE6 1\n" : ""
     private PLANE6_PREFIX   = DecodeUnpack::PLANE6 ? "#define DORY2_PLANE_SPARSE6 1\n" : ""
+    private BASE6_PREFIX    = DecodeUnpack::PLANE_BASE6 ? "#define DORY2_PLANE_BASE_SPARSE6 1\n" : ""
     private GATHER6_PREFIX  = DecodeUnpack::GATHER6 ? "#define DORY2_GATHER_SPARSE6 1\n" : ""
     private BUNDLE6_PREFIX  = DecodeUnpack::BUNDLE6 ? "#define DORY2_BUNDLE_SPARSE6 1\n" : ""
     private SHARED_D_PREFIX = DecodeUnpack::SHARED_D ? "#define DORY2_SHARED_SPARSE_D 1\n" : ""
     private SPARSE4_PREFIX  = DecodeUnpack::SPARSE4 ? "#define DORY2_FAST_SPARSE 1\n" : ""
-    SPARSE_DOWN     = SIGNED6_PREFIX + COMPACT6_PREFIX + SHARED_D_PREFIX + FIRST6_PREFIX + SERIAL6_PREFIX + PLANE6_PREFIX + GATHER6_PREFIX + BUNDLE6_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/sparse_down.metal") }}
+    SPARSE_DOWN     = SIGNED6_PREFIX + COMPACT6_PREFIX + SHARED_D_PREFIX + FIRST6_PREFIX + SERIAL6_PREFIX + PLANE6_PREFIX + BASE6_PREFIX + GATHER6_PREFIX + BUNDLE6_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/sparse_down.metal") }}
     SPARSE_Q4_DOWN  = SPARSE4_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/sparse_q4_down.metal") }}
     # Q4_K retains 128 code bytes, four half-scale bytes and 16 expanded
     # scale/minimum bytes per block, plus four flags per 32-row tile.

@@ -215,6 +215,20 @@ describe "Dory2 sparse Q6 code layouts" do
     end
   end
 
+  it "maps every expanded stripe word to the same address with a shared window base" do
+    32.times do |sg|
+      32.times do |lane|
+        stripe = (sg // 4) * (24 * 512) + (sg % 4) * 32 + lane
+        24.times do |k|
+          base = stripe + k * 512
+          4.times do |g|
+            (base + g * 128).should eq(sparse_group(:stripe, sg, k, g) * 32 + lane)
+          end
+        end
+      end
+    end
+  end
+
   it "keeps four groups adjacent and bounds the code-group stride" do
     [:stripe, :plane, :original].each do |layout|
       stride = case layout

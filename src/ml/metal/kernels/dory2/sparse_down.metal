@@ -4,6 +4,9 @@ using namespace metal;
 #if (defined(DORY2_GATHER_SPARSE6) || defined(DORY2_BUNDLE_SPARSE6)) && !defined(DORY2_COMPACT_SPARSE6)
 #error "Sparse6 gather and bundle require the compact layout"
 #endif
+#if defined(DORY2_PLANE_BASE_SPARSE6) && (!defined(DORY2_PLANE_SPARSE6) || defined(DORY2_COMPACT_SPARSE6))
+#error "Sparse6 plane-base addressing requires the expanded plane layout"
+#endif
 
 // The default layout stores 64 words per original Q6_K block: four
 // six-bit codes plus their signed scale. Compact mode stores the same
@@ -175,6 +178,10 @@ static inline float dory2_sparse_down_lane(
     float sum = 0.0f;
     const uint4 active_masks = masks[sg] | required[ix];
     uint active = active_masks.x | active_masks.y | active_masks.z | active_masks.w;
+#ifdef DORY2_PLANE_BASE_SPARSE6
+    device const uint *stripe = reinterpret_cast<device const uint*>(p) +
+        (sg / 4u) * (24u * 512u) + (sg & 3u) * 32u + lane;
+#endif
 #ifdef DORY2_FIRST_SPARSE6
     // Encode the first set group (x=0, y=1, z=2, w=3) for all 24 windows.
     // Each bit in later also requires an earlier group in the same window.
@@ -185,6 +192,9 @@ static inline float dory2_sparse_down_lane(
 #endif
     for (; active; active &= active - 1u) {
         const uint k = ctz(active), b = ix + 2u * k, bit = 1u << k;
+#ifdef DORY2_PLANE_BASE_SPARSE6
+        device const uint *base = stripe + k * 512u;
+#endif
         device const float4 *v = x + b * 64u + (slot / 8u) * 32u + slot % 8u;
 #ifdef DORY2_SHARED_SPARSE_D
         const half d = as_type<half>(shared_d[b * 32u + lane]);
@@ -227,13 +237,16 @@ static inline float dory2_sparse_down_lane(
                                (uint(p[code_base + 64u + lane]) << 16u);
                 sc[j] = char(p[scale_base + lane]);
 #endif
+#elif defined(DORY2_PLANE_SPARSE6)
+#ifdef DORY2_PLANE_BASE_SPARSE6
+                const uint q = base[g * 128u];
 #else
-#ifdef DORY2_PLANE_SPARSE6
                 const uint code_group = dory2_sparse6_code_group(sg, k, g);
                 const uint q = reinterpret_cast<device const uint*>(p)[code_group * 32u + lane];
+#endif
+                sc[j] = char(q >> 24u);
 #else
                 const uint q = words[(k * 4u + g) * 32u + lane];
-#endif
                 sc[j] = char(q >> 24u);
 #endif
                 const float4 y = v[8u * g];

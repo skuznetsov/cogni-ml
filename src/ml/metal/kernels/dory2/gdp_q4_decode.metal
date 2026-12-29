@@ -120,6 +120,11 @@ static inline void dory2_q4_fixed(
 #endif
     );
 #endif
+#ifdef DORY2_GDP_Q4_HEADER_BCAST
+    // Eight lanes share two native Q4_K headers. Each lane fetches one
+    // word for its row before the two reductions consume the same registers.
+    constexpr bool use_header_broadcast = Grouped && Width == 3072u && Rows == 2;
+#endif
 #if defined(DORY2_PAIR_UP) || defined(DORY2_PAIR_GDP)
     // Packed layouts keep their own addressing. Pair scheduling is native-only.
     constexpr bool use_pair = Width == 3072u && Rows == 2 && (false
@@ -252,6 +257,13 @@ static inline void dory2_q4_fixed(
                 yh[i+8] = y4[i+160]; sumy[3] += yh[i+8];
             }
         }
+#ifdef DORY2_GDP_Q4_HEADER_BCAST
+        uint header_word = 0u;
+        if (use_header_broadcast) {
+            device const uchar* src = weights + (first_row + iq) * row_bytes + (wave * 4u + ix) * 144u;
+            header_word = reinterpret_cast<device const uint*>(src)[ir];
+        }
+#endif
         for (short row = 0; row < Rows; ++row) {
             const uint block = wave * 4u + ix;
             device const uchar* codes;
@@ -306,7 +318,18 @@ static inline void dory2_q4_fixed(
 #endif
                 {
                     device const uchar* p = weights + (first_row + uint(row)) * row_bytes + block * 144u;
-                    header = *reinterpret_cast<device const uint4*>(p);
+#ifdef DORY2_GDP_Q4_HEADER_BCAST
+                    if (use_header_broadcast) {
+                        const ushort first = ushort(ix * 8u + uint(row) * 4u);
+                        header = uint4(simd_shuffle(header_word, first),
+                                       simd_shuffle(header_word, ushort(first + 1u)),
+                                       simd_shuffle(header_word, ushort(first + 2u)),
+                                       simd_shuffle(header_word, ushort(first + 3u)));
+                    } else
+#endif
+                    {
+                        header = *reinterpret_cast<device const uint4*>(p);
+                    }
                     codes = p + 16u;
                 }
             }

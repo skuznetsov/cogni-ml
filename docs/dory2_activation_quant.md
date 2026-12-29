@@ -7589,6 +7589,142 @@ DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 11000 spec \
   --release "${flags[@]}" "$s/g32_split_metal_spec.cr" --link-flags "$LINK"
 ```
 
+## Joint native GDP headers and sparse FFN down addressing
+
+The starting point is `6ed53681` with two Dory passes, eight G32 Six
+Stripe matrices and first-active Q6_K with four-way stripes. On an M2
+Max the initial fastest eligible control took 11.7102 ms per token.
+Reaching 90 t/s from there would require saving more than 0.599 ms.
+The first instrumented control attributed 2.9288 ms to GDP input and
+2.4305 ms to FFN down. Instrumentation affects execution, so the sum
+only estimates the scale of the change needed.
+
+### Address and load schedules
+
+* `-Ddory2_plane_base_sparse6` requires `-Ddory2_plane_sparse6` with
+  expanded words. Compute the stripe pointer once per SIMD group and
+  lane. Add 512 words per selected window, then 128 words per group.
+  All 98,304 word positions per tile match the packer. The original
+  masks, exceptional-value path, accumulation slots, barrier and
+  646,755,072 bytes of packed storage are unchanged.
+* `-Ddory2_gdp_q4_header_bcast` targets native two-row 3,072-wide
+  grouped Q4_K. Each octet needs the same four header words per row.
+  The leader experiment reads one aligned vector in the first lane and
+  broadcasts four words. The distributed experiment instead lets each
+  of the eight lanes load one word across both rows, then reconstructs
+  both headers with shuffles. Neither changes the mixed kernel's Q6_K V
+  arithmetic, GEMV fallback, native codes, or weight representation.
+
+The 17 all-Q4 and 17 mixed GDP input calls visit 343,808 Q4_K rows per
+token. Both experiments reduce nominal per-lane header requests from
+528,089,088 to 66,011,136 bytes. The 528,089,088 code bytes and the
+988,913,664-byte total input projection payload including Q6_K are
+unchanged. Repeated reads may already coalesce or hit in cache.
+These numbers do not measure DRAM transfers.
+
+Under offline g14s compilation with safe math, the sparse plain and
+residual compute sections shrink from 1,480 and 1,550 bytes to 1,432
+and 1,502. The Q4 and mixed GDP sections grow from 2,976 and 5,794
+bytes to 3,766 and 6,582 for the leader and 4,102 and 6,920 for the
+distributed reader. Both combined builds reproduce the component
+hashes. Rebuilding with the new switches off preserves all eight
+control compute sections, including mask, pack, FFN up and generic
+GEMV. Offline code size does not establish throughput.
+
+### Full-graph measurement
+
+Each isolated process runs the same 50-token code prompt, one warmup
+and three 160-step greedy generations without drafting. Each process launch
+and timed repeat requires three fresh GPU utilization samples at or
+below 10%.
+The first three series used 2.8 s between repeats. A fourth series
+used 12 s for Six, GDP leader, FFN window base and their combination
+to test clock recovery. The preflight gate stayed the same.
+The final confirmation returned to 2.8 s. Use the fastest wall time
+with valid power telemetry, at least 70% sample coverage, at least
+70% GPU activity and unrounded active-residency frequency at least
+1,370 MHz. Choose the fastest eligible instrumented repeat separately
+for the stage totals. Native Q4_K_M follows its own greedy trajectory.
+
+| Schedule | Wall eligible | Best t/s | MHz | GPU ms/token | Profile eligible | GDP input ms | FFN down ms | Profile MHz |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Six Stripe | 6/15 | 85.396 | 1398.00 | 11.5781 | 3/3 | 2.9288 | 2.4305 | 1398.00 |
+| GDP leader | 3/12 | 80.736 | 1398.00 | 12.1834 | 3/6 | 3.4346 | 2.4281 | 1398.00 |
+| FFN window base | 4/12 | 84.811 | 1398.00 | 11.6024 | 4/9 | 2.9521 | 2.4301 | 1398.00 |
+| Leader + window base | 3/15 | 81.288 | 1398.00 | 12.2055 | 3/6 | 3.4382 | 2.4189 | 1398.00 |
+| GDP distributed | 3/6 | 82.182 | 1398.00 | 12.1035 | 3/6 | 3.3028 | 2.4321 | 1398.00 |
+| Distributed + window base | 6/9 | 82.773 | 1398.00 | 12.0167 | 3/6 | 3.2943 | 2.4266 | 1398.00 |
+| Native Q4_K_M | 3/6 | 87.560 | 1398.00 | 11.3335 | — | — | — | — |
+
+The control profile has 34 GDP input dispatches (17 Q4, 17 mixed)
+and 64 FFN down dispatches per step. The Q6_K addressing change
+covers six plain and 20 residual projections. Their masks remain
+separate. All experimental profiles matched this dispatch plan.
+Native was timed separately without stage profiling.
+
+In the combined builds at 1,398 MHz, GDP input took 0.5094 ms longer
+with one reader and 0.3655 ms longer with distributed loads. FFN
+down saved just 0.0116 and 0.0039 ms in the corresponding profiles.
+Most of the distributed reader's regression came from the 17 uniform
+Q4_K calls (1.28086 to 1.55903 ms). The 17 mixed calls increased
+from 1.64793 to 1.73526 ms. Fewer per-lane header reads did not
+improve GDP latency. These measurements cannot isolate the cost of
+shuffles, register pressure or caching.
+
+The last sequence ran leader plus window base, Six, then distributed
+plus window base. All nine repeats qualified. Their respective best
+rates were 81.288, 85.246 and 82.027 t/s at 1,398 MHz. Across all
+series the best distributed combination was 3.07% slower than Six.
+
+Keep the distributed reader and window base as opt-in experiments.
+The leader is archived separately. Neither combined schedule shows
+a full-graph speedup over Six or reaches 90 t/s. Do not enable these
+switches by default. Test the 17 uniform calls first when evaluating
+native vector loads without extra cross-lane exchanges.
+
+### Equivalence and quality
+
+Seven build configurations each passed 50 host examples, including the
+exhaustive expanded-word check. Ten incompatible flag combinations
+failed compilation with their expected diagnostics. Each of the six
+Metal builds passed 14 tests covering adjacent Q4_K rows, all six GDP
+projections, mixed and uniform weights, sparse Q6_K down with and
+without residuals, exceptional scales and scratch guards. Selecting
+the adjacent octet for the shuffle and a 96-word group stride instead
+of 128 in the leader prototype failed three tests, at synthetic GDP
+output 8, real GDP offset 9,224 and sparse down output 8.
+
+The rebuilt Six control and each of the five experimental builds
+matched 42,205,184 FP32 logits bit for bit and all greedy IDs against
+frozen Six on code and story (161 rows per prompt).
+The scored panels are separate. They reuse stored BF16 teachers and
+Q4_K_M scores and do not select weights or tune a schedule.
+
+Against BF16 on 32 prompts, both combined variants matched Six
+on every prompt's metrics. They retained 1,753 of 1,852 top
+choices (94.654%) versus 1,756 for Q4_K_M (94.816%). Mean KL was
+0.02443609 versus 0.02504385, a 2.427% reduction. The paired 95%
+prompt bootstrap intervals for the top-1 difference and relative KL
+change are [−0.597, +0.268] percentage points and [−6.702%, +1.592%].
+Both include zero. These results preserve measured Six behavior and
+leave superiority over Q4_K_M unproven.
+
+Use the bridge and model paths above. Drop either of the last two
+flags for individual measurements and both for the original schedule.
+Recheck after compiler, GPU, model, selection, graph, prompt or clock
+policy changes.
+
+```sh
+s=scripts/dory2_reference
+flags=(-Ddory2_first_sparse6 -Ddory2_plane_sparse6
+       -Ddory2_gdp_q4_header_bcast -Ddory2_plane_base_sparse6)
+scripts/run_safe.sh "$(command -v crystal)" 240 9000 spec "${flags[@]}" \
+  spec/dory2_{sparse_layout,gdp_plane,q4_schedule,sparse_tile,gdp_tile,q4_wave,q4_zip,gdp_compact,gdp_slim}_spec.cr \
+  "$s"/g32_{command_spans,stage_clock,stage_labels,six_fold,six_slim}_spec.cr
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 10000 spec \
+  --release "${flags[@]}" spec/dory2_quant_metal_spec.cr --link-flags "$LINK"
+```
+
 ## Checks
 
 ```sh
