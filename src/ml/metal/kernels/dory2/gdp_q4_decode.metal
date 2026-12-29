@@ -5,6 +5,11 @@
 #ifndef DORY2_GDP_Q4_ROWS
 #define DORY2_GDP_Q4_ROWS 2
 #endif
+#if defined(DORY2_GDP_Q4_UNIFORM) && (defined(DORY2_GDP_Q4_HEADER_BCAST) || \
+    defined(DORY2_WAVE_GDP) || defined(DORY2_GDP_COMPACT) || defined(DORY2_ZIP_GDP) || \
+    defined(DORY2_PAIR_GDP) || DORY2_GDP_Q4_ROWS != 2)
+#error "Dory2 uniform GDP Q4 requires native two-row Q4 without alternate load schedules"
+#endif
 #if defined(DORY2_WAVE_GDP) && defined(DORY2_GDP_COMPACT)
 #error "Dory2 GDP wave and compact Q4 layouts are mutually exclusive"
 #endif
@@ -667,6 +672,16 @@ kernel void dory2_gdp_decode(
         weights = wb; output = beta + token * 288u; start = 14432u;
     }
     const uint local_group = (row - start) / tile;
+#ifdef DORY2_GDP_Q4_UNIFORM
+    // Move the native Q4_K row base to the uniform GDP caller. The shared
+    // helper keeps its vector loads, activation reuse and reduction order.
+    if (!VQ6) {
+        const uint first = local_group * tile + uint(simd) * DORY2_GDP_Q4_ROWS;
+        dory2_q4_fixed<false, 3072u, true, DORY2_GDP_Q4_ROWS>(
+            weights + first * 1728u, input, output + first, 0u, lane, 0u);
+        return;
+    }
+#endif
     dory2_q4_fixed<false, 3072u, true, DORY2_GDP_Q4_ROWS>(weights, input, output, local_group, lane, simd);
 }
 

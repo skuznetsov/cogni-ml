@@ -7725,6 +7725,118 @@ DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 10000 spec \
   --release "${flags[@]}" spec/dory2_quant_metal_spec.cr --link-flags "$LINK"
 ```
 
+## Uniform Q4_K GDP input on M2 Max
+
+The previous header shuffles increased time most on the 17 all-Q4_K
+visits. Starting from `c762c198`, isolate those visits from the 17
+mixed ones with Q6_K V. All three prototypes use the existing aligned
+`uint4` header and two `uint2` code loads, with the same FP32 dot
+expression, activation reuse and reduction order. The six projections
+have 14,720 rows. Each row contains twelve 144-byte blocks. The 17
+visits account for 432,414,720 logical bytes per generated token out
+of 988,913,664 for GDP input. None of these changes repacks weights,
+reduces that payload, adds SIMD shuffles or changes an encoder.
+
+* **Direct ranges** selects a matrix with six tile boundaries and
+  computes the local tile directly.
+* **Tile base** shifts both pointers by the local four-row tile and
+  passes group zero to the existing helper, retaining the SIMD index.
+* **Pair base** shifts both pointers by the local two-row SIMD pair
+  and passes zero for both group and SIMD index. All calls use the
+  logical tile after any threadgroup or tile-order remapping.
+
+A first attempt inside the shared dot helper changed the mixed
+compute section's hash despite the same 5,794-byte length and a
+compile-time guard. It was excluded before timing. Moving the
+specialization into the caller kept that hash fixed. With safe math
+and offline `applegpu_g14s` compilation, only the all-Q4_K entry
+changed among eight checked compute sections. Its size went from
+2,976 bytes to 3,130 for direct ranges, 3,006 for tile base and 2,934
+for pair base. Disabling the new flag reproduced all eight control
+sections. This check covers the offline compiler and these variants.
+It does not establish the runtime instruction schedule.
+
+### Isolated free generation
+
+Each process ran the same 50-token prompt, one warmup and three
+160-step greedy decodes without drafting, with a 2.8 s rest before
+each measured repeat. Launch and repeat guards required three fresh
+GPU usage samples at or below 10%. The clock filter uses unrounded
+active residency at or above 1,370 MHz with valid telemetry, at least
+70% coverage and at least 70% activity. Compare the fastest qualified
+wall repeat for each build. The two GDP times come from the fastest
+eligible instrumented repeat for that build, selected separately.
+Each stage sums 17 calls per step. Q4_K_M follows its own greedy trace.
+
+| Build | Eligible wall | Best tok/s | MHz | Eligible profiles | All-Q4_K ms | Mixed ms | Profile MHz |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Six control | 6/9 | 85.415 | 1372.75 | 5/6 | 1.277575 | 1.633431 | 1398.00 |
+| Direct ranges | 6/6 | 85.430 | 1398.00 | 2/3 | 1.320996 | 1.685188 | 1397.90 |
+| Tile base | 3/12 | 84.871 | 1398.00 | 3/6 | 1.285356 | 1.639372 | 1398.00 |
+| Pair base | 5/15 | 85.571 | 1383.58 | 5/9 | 1.278265 | 1.629955 | 1398.00 |
+| Native Q4_K_M | 2/6 | 88.704 | 1396.59 | — | — | — | — |
+
+Pair base gained 0.182% at the wall peak. It spent 11.61279 ms
+per step on the GPU, while another Six run at 1,398 MHz spent
+11.59701 ms and delivered 85.408 tok/s. At matched profile clocks
+the all-Q4_K stage took 0.054% longer. Even the unchanged mixed
+stage varied by 0.213% in the other direction. The data do not
+establish a kernel speedup. Keep the pair-base experiment opt-in
+with `-Ddory2_gdp_q4_uniform`. The other two variants remain
+measurement controls outside the runtime.
+
+From Six at 11.707484 ms per token, reaching 90 tok/s requires
+saving 0.596372 ms. If only these 17 calls change and the profile
+transfers to normal decoding, their time must fall by 46.68% to
+0.681203 ms. The equivalent payload rate would rise from 338.47
+to 634.78 GB/s. These rates count logical weight bytes and do not
+measure DRAM traffic. The same Six profile placed 17 mixed GDP
+visits at 1.633431 ms and 20 sparse Q6_K FFN down residual calls
+at 1.603870 ms. They offer a larger combined budget to investigate.
+
+### Equivalence and reproduction
+
+The default and pair-base host builds passed 50 examples each.
+Seven incompatible configurations were rejected at compile time.
+All four Metal builds passed 14 examples each. The synthetic adjacent
+rows and the real all-Q4_K GDP matrix both failed at the first data
+element after the eight-float guard when an isolated test shader
+swapped neighboring row pairs. The layout check also enumerated every
+output row for 32, 64 and 128 threads, with and without tile
+transposition. Timings here use 64 threads without transposition.
+
+The rebuilt control and all three candidates matched the frozen Six
+reference bit for bit on 42,205,184 FP32 logits per build, including
+every greedy ID, across code and story (161 rows each). The eight
+resident Six matrices matched their recorded digests. Sparse Q6_K
+storage stayed at 646,755,072 bytes.
+
+All three candidates matched the recorded Six scores on each of
+two 16-prompt panels. The BF16 teachers and native Q4_K_M scores
+were reused. Top-1 agreement with BF16 was 1,753/1,852 (94.654%)
+for Six and 1,756/1,852 (94.816%) for Q4_K_M. Mean KL was
+0.02443609 and 0.02504385 respectively. The paired prompt bootstrap
+95% intervals include zero for both the top-1 difference (−0.162
+percentage points, [−0.597, +0.268]) and the relative KL change
+(−2.427%, [−6.702%, +1.592%]). This preserves measured Six behavior
+without establishing higher quality than Q4_K_M.
+
+Use the bridge and model paths above. Omit `-Ddory2_gdp_q4_uniform`
+to restore the control. Recheck the compiler output, parity, panel
+scores and timings after changing the toolchain, GPU, graph, weights,
+prompt selection or clock policy.
+
+```sh
+s=scripts/dory2_reference
+flags=(-Ddory2_first_sparse6 -Ddory2_plane_sparse6
+       -Ddory2_gdp_q4_uniform)
+scripts/run_safe.sh "$(command -v crystal)" 240 9000 spec "${flags[@]}" \
+  spec/dory2_{sparse_layout,gdp_plane,q4_schedule,sparse_tile,gdp_tile,q4_wave,q4_zip,gdp_compact,gdp_slim}_spec.cr \
+  "$s"/g32_{command_spans,stage_clock,stage_labels,six_fold,six_slim}_spec.cr
+DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 10000 spec \
+  --release "${flags[@]}" spec/dory2_quant_metal_spec.cr --link-flags "$LINK"
+```
+
 ## Checks
 
 ```sh

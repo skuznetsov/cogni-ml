@@ -40,6 +40,7 @@ module ML::Dory2::Metal
     private GDP_PREFIX         = (GDP_DECODE_THREADS == 128 ? "#define DORY2_GDP_QUAD 1\n" : "") +
                                  (DecodeUnpack::SOLO_UP ? "#define DORY2_SOLO_UP 1\n" : "") +
                                  (DecodeUnpack::SOLO_GDP ? "#define DORY2_SOLO_GDP 1\n" : "")
+    private GDP_UNIFORM_PREFIX = DecodeUnpack::GDP_Q4_UNIFORM ? "#define DORY2_GDP_Q4_UNIFORM 1\n" : ""
     private GDP_HDR_PREFIX  = DecodeUnpack::GDP_HDR_BCAST ? "#define DORY2_GDP_Q4_HEADER_BCAST 1\n" : ""
     private GDP_VECX_PREFIX = DecodeUnpack::GDP_VECX ? "#define DORY2_GDP_VECX 1\n" : ""
     private GDP_TILE_PREFIX = DecodeUnpack::GDP_TILE ? "#define DORY2_GDP_TILE 1\n" : ""
@@ -74,7 +75,7 @@ module ML::Dory2::Metal
     private DOT_PREFIX = (DecodeUnpack::DOT_Q4 ? "#define DORY2_DOT_Q4 1\n" : "") +
                          (DecodeUnpack::BYTE_Q4 ? "#define DORY2_BYTE_Q4 1\n" : "") +
                          (DecodeUnpack::REUSE_Q4 ? "#define DORY2_REUSE_Q4 1\n" : "")
-    private GDP_MV    = Q4_PREFIX + Q4_MV + "\n" + Q6_DECODE_MV + "\n" + GDP_PREFIX + GDP_HDR_PREFIX + GDP_VECX_PREFIX + GDP_TILE_PREFIX + GDP_FORMAT + GDP_V_FORMAT + ROWS_PREFIX + WAVE_PREFIX + ZIP_PREFIX + PAIR_PREFIX + DOT_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
+    private GDP_MV    = Q4_PREFIX + Q4_MV + "\n" + Q6_DECODE_MV + "\n" + GDP_PREFIX + GDP_UNIFORM_PREFIX + GDP_HDR_PREFIX + GDP_VECX_PREFIX + GDP_TILE_PREFIX + GDP_FORMAT + GDP_V_FORMAT + ROWS_PREFIX + WAVE_PREFIX + ZIP_PREFIX + PAIR_PREFIX + DOT_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
     private QUANT_MM  = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/quant_prefill.metal") }}
     private FLASH     = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_prefill.metal") }}
     private FLASH_GQA = "#define DORY2_GQA_PREFILL 1\n" + FLASH
