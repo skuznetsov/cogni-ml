@@ -9919,6 +9919,234 @@ moments if the BF16 model, prompt policy, input trace or execution
 path changes. Repeat the evaluation and timing when the payload,
 row order, body, hardware or runtime changes.
 
+## Refit the native Q4_K FFN and GDP tensors from two-pass activations
+
+The standalone `body_moments.cr` collector replays 64 BF16 calibration
+prompts and their greedy continuations. For the first prediction it
+samples the last prompt row, then one row per teacher-forced step. It
+checks each token and all 131,072 FP32 logits against the supplied
+teacher, rejects rows after EOS and checks the number of visits per
+physical layer. The hooks copy live inputs before scratch reuse. They
+are compiled only into the collector.
+
+Count the common GDP input once for Q/K/V, gate, alpha and beta. Capture
+the input of the GDP output projection separately. Likewise, capture FFN
+up and the actual input of FFN down separately. Each of the 4,003 rows
+has 134 logical inputs across 92 physical input families. Of these, 42
+have two visits. The median relative L2 difference between their
+channel-energy vectors was 0.310, using the first visit as denominator.
+Keep both vectors and pool the squared activations for the single set of
+weights shared by both visits. The output-normalization inputs reproduced
+the preceding head experiment byte for byte.
+
+The activation quantizer accepts both the old flat map and the new
+capture. With a capture it checks the BF16 file digest, prompt identities
+and row totals, visit counts, widths and pooled energies. The fitting
+rule is unchanged. Start from BF16, use the GGML Q4_K encoder with
+importance `0.5 + 0.5 * energy / mean(energy)`, then keep the incumbent
+144-byte block unless the candidate strictly reduces weighted squared
+weight error. This diagonal approximation omits channel correlations
+and downstream error amplification.
+
+The 2,693,927,648-byte GGUF retained its layout and size. Of 7,749,120
+blocks, 7,299,338 changed across 23 FFN up, six FFN down and 148 GDP
+matrices. The other 1,578,054,368 bytes matched stock, including the Q6_K
+tensors, attention, embeddings and original vocabulary head. The two
+drivers (Crystal and a separate NumPy audit implementation) used the
+same libggml-base 1.3.0 encoder and produced identical files, SHA-256
+`8167e07d3315270e1a747fdf4448ecb6273462887624fc4943298388a5af67ed`.
+A separate decoder sampled 25,740 blocks across every matrix. Weighted
+error decreased for 24,146 and never increased in the sample. Pin the
+encoder as well as the source GGUFs. A legacy calibration reproduced
+its original file with the historical library but produced a different
+file with 1.3.0.
+
+### Controls and quality checks
+
+Use two passes, per-loop state and no drafting. The stock reference
+uses the native Q4_K_M file. The packed control uses that same file
+with `-Ddory2_first_sparse6 -Ddory2_plane_sparse6 -Ddory2_packed_q6`.
+There is no G32 replacement. The refitted file uses the same packed
+path. A separate experimental arm adds the measured Q4_K head with
+damping 0.5 from the preceding experiment. This last arm attaches a
+sidecar after verifying the body, parent and original head identities.
+The published body file still contains the original Q6_K head.
+
+Compare logits on identical BF16 greedy prefixes. The earlier 80 prompts
+were used in previous experiments. Report the 24 new prompts separately.
+The packed control and the stock path produced identical logged scores
+on the 24 new and 16 most recent prior prompts. Bootstrap 20,000 paired
+samples of whole prompts, retaining all the rows in each sampled prompt.
+KL is measured from the BF16 distribution to the candidate. Top-1 counts
+agreement with the BF16 winner. Neither metric labels an answer correct.
+
+The sequential ablation on 1,357 new positions gave the following
+incremental changes. Each row starts from the preceding configuration.
+
+| Change | Matrices added | KL change (95% interval) | BF16 top-1 matches |
+| --- | ---: | ---: | ---: |
+| Stock | 0 | baseline | 1,278 |
+| Refit FFN up | 23 | -12.71% [-20.90, -3.15] | 1,282 |
+| Add FFN down | 6 | -1.47% [-3.60, +1.14] | 1,278 |
+| Add GDP | 148 | -16.02% [-27.08, -7.21] | 1,290 |
+
+The full refit reduced KL by 27.77% [17.10, 40.30] and logit RMS error
+by 13.69% on the new prompts. It lowered KL on 20 of 24 prompts.
+The top-1 change was +0.884 percentage points [-0.160, +1.965].
+Of 50 changed winners, 29 recovered a BF16 winner, 17 lost one and four
+switched between two non-teacher tokens. The FFN down increment on its
+own lost four matches. The ordering matters for interpreting this test.
+
+To test whether FFN down should be skipped, restore its six original
+tensors while keeping the 171 refitted FFN up and GDP matrices.
+This comparison was selected after inspecting the first ablation.
+
+| Dropping the FFN down refit | Change in matches | KL change (95% interval) |
+| --- | ---: | ---: |
+| 24 new prompts | +0 | +1.87% [-0.83, +3.95] |
+| 16 prior prompts | -2 | +0.22% [-2.06, +2.42] |
+
+| Evaluation set | BF16 matches / rows | Mean KL | Logit RMS error | KL change vs stock (95% interval) |
+| --- | ---: | ---: | ---: | ---: |
+| New, stock | 1,278 / 1,357 | 0.02943005 | 0.458682 | baseline |
+| New, refit | 1,290 / 1,357 | 0.02125772 | 0.395907 | -27.77% [-40.30, -17.10] |
+| New, refit with Q4_K head | 1,290 / 1,357 | 0.02371661 | 0.420481 | -19.41% [-33.52, -7.94] |
+| Prior, stock | 4,471 / 4,757 | 0.02626214 | 0.435589 | baseline |
+| Prior, refit | 4,496 / 4,757 | 0.02066045 | 0.378528 | -21.33% [-26.58, -15.86] |
+| Prior, refit with Q4_K head | 4,486 / 4,757 | 0.02295577 | 0.403875 | -12.59% [-18.49, -6.58] |
+| Combined, stock | 5,749 / 6,114 | 0.02696525 | 0.440819 | baseline |
+| Combined, refit | 5,786 / 6,114 | 0.02079302 | 0.382453 | -22.89% [-27.76, -17.98] |
+| Combined, refit with Q4_K head | 5,776 / 6,114 | 0.02312464 | 0.407619 | -14.24% [-19.75, -8.83] |
+
+### Direction of prediction changes
+
+[Bouguerra et al.](https://openreview.net/pdf?id=cxWrTgqwLx) distinguish
+changes that fix an incorrect prediction from changes that spoil a
+correct prediction. Their Table 12 uses real next-token labels and
+confidence features in the language modeling experiment. The supervised
+repair in Sections 3 and 7 requires labeled calibration for each pair.
+Greedy BF16 continuations alone cannot supply those labels.
+
+On the new positions, the negative top-two logit gap had AUROC 0.957
+for predicting disagreement with BF16 after the body refit. The rank at
+which the final top-two margin last changed sign had AUROC 0.626.
+This second diagnostic uses seven ranks of an uncentered BF16 basis and
+only two vocabulary rows. It differs from the paper's centered quantized
+basis and full classifier. Switching to the runner-up at the 5% smallest
+gaps recovered 33 BF16 matches and lost 33. We did not change decoding.
+
+A separate diagnostic uses 128 automatically labeled questions in four
+families with balanced A-D labels. It ranks the four single-token answers
+at the first step and records whether the unrestricted winner is a letter.
+The logic subset repeats each state with two phrasings. These synthetic
+questions do not establish open-ended generation quality.
+
+| Weights | A-D correct | Unrestricted correct letter | BF16 wrong to right | BF16 right to wrong |
+| --- | ---: | ---: | ---: | ---: |
+| BF16 | 79 | 79 | 0 | 0 |
+| Stock with packed kernels | 76 | 74 | 4 | 7 |
+| Refit | 75 | 72 | 4 | 8 |
+| Refit except FFN down | 76 | 73 | 4 | 7 |
+| Refit with Q4_K head | 76 | 73 | 4 | 7 |
+
+Comparing the stock and refitted bodies directly, five restricted
+winners changed. One correct answer became incorrect and four incorrect
+answers changed to other incorrect answers. For example, removing every
+`p` from `pepper` leaves `eer`. Stock preferred this answer to `epper`
+by 1.171 logits. The refitted model preferred `epper` by 0.069 logits.
+The unrestricted winner changed as well. This is a counterexample to
+pointwise preservation, with too few changes for a general ranking.
+
+For a second, offline rank diagnostic, center each quantized model's
+128 final features and use its own principal directions. On these same
+questions a linear head permits reconstructing the centered A-D score
+matrix at rank K as `U_K U_K^T (Z - mean(Z))`, then restoring the mean.
+Here U contains the left singular vectors of the centered feature matrix
+and Z holds the four measured logits. Track the earliest rank at which
+the final winner stays on top. This is a transductive diagnostic.
+The few labeled corrections and regressions cannot validate a learned
+gate or establish transfer to free generation.
+
+As a countercheck, renormalize each model's logits over A-D only.
+Mean KL from the restricted BF16 distribution was 0.067886 for stock.
+It increased by 36.27% for FFN up alone, 38.92% for both FFN projections,
+20.46% for up plus GDP, 21.76% for the full body and 10.16% with the
+experimental head. Relative to stock, the full refit increased B minus A
+on 31 of 32 arithmetic prompts by an average of 0.665 logits across all
+32. This direction was already present for FFN up alone. This post hoc
+slice warrants a separate test with permuted answer choices. It cannot
+establish a general bias toward B.
+
+### Free generation and timing
+
+Capture and replay the full vocabulary logits of each packed arm on
+the code and story prompts. Each replay matched its own 161 rows of
+131,072 FP32 logits byte for byte. Weights can change the generated
+prefix, so these comparisons establish repeatability within an arm.
+
+Use separate serialized processes on M2 Max. Require three consecutive
+GPU utilization readings at or below 10% before each launch and repeat.
+Use one warmup and three measured 160-step greedy runs on the code
+prompt per series. Time both passes after prefill. Exclude early EOS,
+incorrect token streams, mismatched final logits and unreliable clock
+samples. Each eligible window requires at least 1,370 active MHz, 70%
+GPU busy and 70% telemetry coverage. Show the fastest eligible wall
+time per arm. Do not extrapolate lower-frequency runs.
+
+| Free generation | Eligible / measured | Best tokens/s | Active MHz | GPU busy | Coverage |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Stock | 2 / 12 | 86.937 | 1393.77 | 100.00% | 89.91% |
+| Stock with packed kernels | 3 / 12 | 87.310 | 1398.00 | 100.00% | 95.98% |
+| Refit | 5 / 12 | 86.579 | 1386.43 | 100.00% | 95.13% |
+| Refit with Q4_K head | 2 / 12 | 89.521 | 1385.38 | 100.00% | 86.90% |
+
+The first stock series was excluded after competing GPU activity resumed.
+None of its three windows qualified independently. All four arms retained
+12 measured runs each before the clock and utilization filters. These
+maxima are separate observations with few eligible runs. They cannot
+establish a repeatable wall-time speedup from refitting the body.
+
+The native refit keeps the original weight traffic at fixed access
+patterns. The separate Q4_K head reduces logical weight bytes per step
+from 330,301,440 to 226,492,416, a saving of 103,809,024 bytes. No physical
+DRAM counter was collected. The fastest combined window fell 0.479
+tokens/s short of 90. Its 160 steps took 1,787.287 ms, with 1,776.833 ms
+inside the union of reported GPU command intervals. Interval coverage
+cannot establish arithmetic occupancy or bandwidth utilization.
+
+Retain stock weights by default. The refit improves agreement with the
+BF16 distribution on the shared prefixes. The labeled counterexample and
+restricted KL regression leave answer quality open. Test the FFN up
+contribution on independently labeled, option-permuted prompts before
+selecting a refit or a head for deployment.
+
+### Reproducing the native body fit
+
+Use the preceding section's BF16 teacher pairs, fresh output paths and
+Metal bridge link flags. Point `DORY2_GGML_LIBRARY` at the offline
+encoder. Run the capture on an idle GPU. The quantizer runs on CPU.
+
+```bash
+set -euo pipefail
+s=scripts/dory2_reference
+scripts/run_safe.sh "$(command -v crystal)" 360 10000 build --release --no-debug \
+  "$s/body_moments.cr" --link-flags "$LINK" -o "$run/body_moments"
+scripts/run_safe.sh "$(command -v crystal)" 360 10000 build --release --no-debug \
+  -Dpreview_mt "$s/quantize_activations.cr" \
+  --link-flags "$DORY2_GGML_LIBRARY -Wl,-rpath,$(dirname "$DORY2_GGML_LIBRARY")" \
+  -o "$run/quantize_activations"
+scripts/run_safe.sh "$run/body_moments" 1200 22000 \
+  "$DORY2_GGUF" "$run/body" "${pairs[@]}"
+CRYSTAL_WORKERS=4 scripts/run_safe.sh "$run/quantize_activations" 1500 15000 \
+  "$DORY2_GGUF" "$DORY2_Q4_GGUF" "$run/body/moments.json" \
+  "$run/body-fitted.gguf" 0.5
+```
+
+Use the new file explicitly as `DORY2_Q4_GGUF` for the body trial. Use
+the original file for rollback. Recollect after checkpoint, prompt,
+loop, template or capture changes. Repeat scoring and timing after any
+change to weights, encoder, Metal kernels or hardware.
+
 ## Checks
 
 ```sh

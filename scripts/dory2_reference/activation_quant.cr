@@ -35,6 +35,52 @@ module Dory2Reference::ActivationQuant
     end
   end
 
+  private alias Prompt = NamedTuple(name: String, digest: String, rows: Int32,
+    first_row_source: String, teacher_sha256: String, result_norm_sha256: String)
+  private alias Capture = NamedTuple(source_gguf_sha256: String, prompts: Array(Prompt),
+    stats: Hash(String, Moments), visit_stats: Hash(String, Array(Moments)))
+
+  # Legacy collectors emit just a map. The teacher-forced collector also
+  # records the exact checkpoint and each logical visit before pooling.
+  def read_moments(json : String, &source_digest : -> String) : Hash(String, Moments)
+    unless JSON.parse(json).as_h.has_key?("stats")
+      return Hash(String, Moments).from_json(json)
+    end
+    capture = Capture.from_json(json)
+    raise ArgumentError.new("Calibration source mismatch") unless capture[:source_gguf_sha256] == source_digest.call
+    prompts = capture[:prompts]
+    unless prompts.size > 0 && prompts.uniq(&.[:digest]).size == prompts.size && prompts.uniq(&.[:name]).size == prompts.size
+      raise ArgumentError.new("Missing or duplicate calibration prompt")
+    end
+    rows = prompts.sum(0_i64) do |p|
+      unless p[:rows].in?(1..64) && p[:first_row_source] == "last_prompt_token" && !p[:name].empty? &&
+             {p[:digest], p[:teacher_sha256], p[:result_norm_sha256]}.all? { |v| v.matches?(/\A[0-9a-f]{64}\z/) }
+        raise ArgumentError.new("Invalid calibration prompt")
+      end
+      p[:rows].to_i64
+    end
+    stats, visits = capture[:stats], capture[:visit_stats]
+    unless stats["output"]?.try(&.count) == rows && !visits.empty? && visits.keys.sort == (stats.keys - ["output"]).sort
+      raise ArgumentError.new("Incomplete calibration visit inventory")
+    end
+    visits.each do |key, parts|
+      pooled = stats[key]
+      unless parts.size.in?(1..2) && pooled.count == rows * parts.size &&
+             parts.all? { |part| part.count == rows && part.energy.size == pooled.energy.size }
+        raise ArgumentError.new("Invalid calibration visit count or width for #{key}")
+      end
+      pooled.energy.each_with_index do |energy, i|
+        total = parts.sum(0.0) { |part| part.energy[i] }
+        # The pooled sum interleaves both visits. Allow Float64 summation noise.
+        unless energy.finite? && total.finite? && parts.all? { |part| part.energy[i] >= 0 } &&
+               (energy - total).abs <= 1e-10 * total
+          raise ArgumentError.new("Inconsistent calibration energy for #{key}")
+        end
+      end
+    end
+    stats
+  end
+
   # Both models see the same tokens at every step. A teacher argmax is a
   # comparison target, not a language-modeling label from a held-out corpus.
   class Comparison

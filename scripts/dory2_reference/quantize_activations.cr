@@ -1,4 +1,5 @@
 # Offline only. The GGML encoder is never linked to the Metal runtime.
+require "digest/sha256"
 require "../../src/ml/models/dory2/inspector"
 require "./activation_quant"
 
@@ -118,7 +119,7 @@ end
 
 abort "Usage: quantize_activations BF16.gguf Q4_K_M.gguf STATS.json NEW.gguf [damping=0.5]" unless ARGV.size.in?(4..5)
 abort "Destination already exists" if File.exists?(ARGV[3]) || File.symlink?(ARGV[3])
-stats = Hash(String, AQ::Moments).from_json(File.read(ARGV[2]))
+stats = AQ.read_moments(File.read(ARGV[2])) { File.open(ARGV[0]) { |file| Digest::SHA256.hexdigest(file) } }
 bf = Inspector.new(ARGV[0])
 begin
   quant = Inspector.new(ARGV[1])
