@@ -234,6 +234,16 @@ static inline void dory2_q4_fixed(
 #else
     constexpr uint row_bytes = (Width / 256u) * 144u;
 #endif
+#ifdef DORY2_DIRECT_LOAD
+    constexpr bool use_direct = Width == 3072u && (false
+#ifdef DORY2_DIRECT_UP
+        || (Relu2 && !Grouped)
+#endif
+#ifdef DORY2_DIRECT_GDP
+        || Grouped
+#endif
+    );
+#endif
     device const float* y4 = x + ix * 256u + 64u * iq + 8u * ir;
     float yl[16], yh[16];
     float sumf[Rows] = {};
@@ -334,6 +344,9 @@ static inline void dory2_q4_fixed(
         for (short row = 0; row < Rows; ++row) {
             const uint block = wave * 4u + ix;
             device const uchar* codes;
+#ifdef DORY2_DIRECT_LOAD
+            uint4 direct_codes;
+#endif
             uint4 header;
 #if defined(DORY2_WAVE_UP) || defined(DORY2_WAVE_GDP)
             // Three 512-byte code waves followed by the original 12 headers.
@@ -376,6 +389,15 @@ static inline void dory2_q4_fixed(
             } else
 #endif
             {
+#ifdef DORY2_DIRECT_LOAD
+                if (use_direct) {
+                    device const uchar* p = weights + (first_row + uint(row)) * DORY2_DIRECT_ROW_BYTES;
+                    uint dh_bits;
+                    uint2 pairs;
+                    DORY2_DIRECT_LOAD(p, wave, uint(lane), direct_codes, dh_bits, pairs);
+                    header = uint4(dh_bits, pairs, 0u);
+                } else
+#endif
 #if defined(DORY2_SHORT_UP) || defined(DORY2_SHORT_GDP)
                 if (use_short) {
                     device const uchar* p = weights + (first_row + uint(row)) * DORY2_SHORT_Q4_ROW_BYTES;
@@ -410,6 +432,14 @@ static inline void dory2_q4_fixed(
             const half2 dh = as_type<half2>(header.x);
             ushort sc16[4];
             thread const uchar* sc8 = (thread const uchar*)sc16;
+#ifdef DORY2_DIRECT_LOAD
+            if (use_direct) {
+                sc16[0] = ushort(header.y);
+                sc16[1] = ushort(header.y >> 16u);
+                sc16[2] = ushort(header.z);
+                sc16[3] = ushort(header.z >> 16u);
+            } else
+#endif
 #if defined(DORY2_SHORT_UP) || defined(DORY2_SHORT_GDP)
             if (use_short) {
                 sc16[0] = ushort(header.y);
@@ -434,6 +464,9 @@ static inline void dory2_q4_fixed(
 #endif
             }
             const uint2 q1 =
+#ifdef DORY2_DIRECT_LOAD
+                use_direct ? direct_codes.xy :
+#endif
 #if defined(DORY2_ZIP_UP) || defined(DORY2_ZIP_GDP)
                 use_zip ? (row == 0 ? zip_lo.xy : zip_lo.zw) :
 #endif
@@ -445,6 +478,9 @@ static inline void dory2_q4_fixed(
 #endif
                 *reinterpret_cast<device const uint2*>(codes + (uint(lane) % 8u) * 8u);
             const uint2 q2 =
+#ifdef DORY2_DIRECT_LOAD
+                use_direct ? direct_codes.zw :
+#endif
 #if defined(DORY2_ZIP_UP) || defined(DORY2_ZIP_GDP)
                 use_zip ? (row == 0 ? zip_hi.xy : zip_hi.zw) :
 #endif

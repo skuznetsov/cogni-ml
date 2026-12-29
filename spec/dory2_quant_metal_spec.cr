@@ -1253,9 +1253,12 @@ require "spec"
         begin
           name = "blk.1.ffn_up.weight"
           weights.inspector.tensor(name).type.q4_k?.should be_true
-          {% if flag?(:dory2_wave_up) || flag?(:dory2_zip_up) || flag?(:dory2_short_up) %}
+          {% if flag?(:dory2_wave_up) || flag?(:dory2_zip_up) || flag?(:dory2_short_up) || flag?(:dory2_direct_up) %}
             decode = weights.ffn_up_decode_weight(name)
-            {% if flag?(:dory2_short_up) %}
+            {% if flag?(:dory2_direct_up) %}
+              decode.size.should eq(12288_i64 * ML::Dory2::Metal::Weights::DirectRow::ROW_BYTES)
+              decode.buffer.size.should eq(decode.size)
+            {% elsif flag?(:dory2_short_up) %}
               decode.size.should eq(12288_i64 * ML::Dory2::Metal::Q4Short::ROW_BYTES)
               decode.buffer.size.should eq(decode.size)
               decode.size.should be < weights[name].size
@@ -1674,7 +1677,7 @@ require "spec"
               name = prefix + key + ".weight"
               tensor = weights.inspector.tensor(name)
               weights[name].size.should eq(tensor.data_bytes)
-              {% if flag?(:dory2_wave_gdp) || flag?(:dory2_zip_gdp) || flag?(:dory2_short_gdp) %}
+              {% if flag?(:dory2_wave_gdp) || flag?(:dory2_zip_gdp) || flag?(:dory2_short_gdp) || flag?(:dory2_direct_gdp) %}
                 if tensor.type.q4_k?
                   weights.gdp_decode_weight(name, prepare: false).should eq(weights[name])
                 end
@@ -1683,8 +1686,11 @@ require "spec"
               if {{ flag?(:dory2_gdp_compact) }} && tensor.type.q4_k?
                 decode.size.should eq(tensor.dims[1] * 1720)
                 decode.buffer.should_not eq(weights[name].buffer)
-              elsif {{ flag?(:dory2_wave_gdp) || flag?(:dory2_zip_gdp) || flag?(:dory2_short_gdp) }} && tensor.type.q4_k?
-                {% if flag?(:dory2_short_gdp) %}
+              elsif {{ flag?(:dory2_wave_gdp) || flag?(:dory2_zip_gdp) || flag?(:dory2_short_gdp) || flag?(:dory2_direct_gdp) }} && tensor.type.q4_k?
+                {% if flag?(:dory2_direct_gdp) %}
+                  decode.size.should eq(tensor.dims[1] * ML::Dory2::Metal::Weights::DirectRow::ROW_BYTES)
+                  decode.buffer.size.should eq(decode.size)
+                {% elsif flag?(:dory2_short_gdp) %}
                   decode.size.should eq(tensor.dims[1] * ML::Dory2::Metal::Q4Short::ROW_BYTES)
                   decode.buffer.size.should eq(decode.size)
                   decode.size.should be < weights[name].size

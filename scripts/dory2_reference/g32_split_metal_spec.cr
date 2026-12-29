@@ -8,6 +8,7 @@ require "./g32_stripe"
 require "./g32_palette"
 require "./g32_transition"
 require "./g32_six_mask"
+require "./g32_six_direct"
 require "./g32_sources"
 require "../../src/ml/metal/dispatch"
 require "../../src/ml/metal/process_lease"
@@ -17,7 +18,10 @@ require "../../src/ml/metal/process_lease"
   private SIX_SLIM_ENABLED = {{ flag?(:dory2_six_slim) }}
   private SIX_FOLD_ENABLED = {{ flag?(:dory2_six_fold) }}
   private SIX_MASK_ENABLED = {{ flag?(:dory2_six_mask) }}
-  private SIX_ROW_BYTES = if SIX_MASK_ENABLED
+  private SIX_DIRECT_ENABLED = {{ flag?(:dory2_six_direct) }}
+  private SIX_ROW_BYTES = if SIX_DIRECT_ENABLED
+    Dory2Reference::G32::SixDirect::ROW_BYTES
+  elsif SIX_MASK_ENABLED
     Dory2Reference::G32::SixMask::ROW_BYTES
   elsif SIX_FOLD_ENABLED
     Dory2Reference::G32::Transition::ROW_BYTES
@@ -292,6 +296,7 @@ require "../../src/ml/metal/process_lease"
           {"prime", G32Sources::PRIME, Dory2Reference::G32::Prime::STORAGE_PER_ROW},
           {"routes", G32Sources::ROUTES, Dory2Reference::G32::Dense::ROW_BYTES},
           {"stripe", G32Sources::STRIPE, Dory2Reference::G32::Stripe::ROW_BYTES},
+          {"six_direct", G32Sources::SIX_DIRECT, Dory2Reference::G32::SixDirect::ROW_BYTES},
           {"six_mask", G32Sources::SIX_MASK, Dory2Reference::G32::SixMask::ROW_BYTES},
           {"transition", G32Sources::TRANSITION, Dory2Reference::G32::Transition::ROW_BYTES},
           {"six_fold", G32Sources::SIX_FOLD, Dory2Reference::G32::Transition::ROW_BYTES},
@@ -304,6 +309,8 @@ require "../../src/ml/metal/process_lease"
             Dory2Reference::G32::Prime.pack!(raw, packed_weights)
           elsif layout == "stripe"
             Dory2Reference::G32::Stripe.pack!(raw, packed_weights)
+          elsif layout == "six_direct"
+            Dory2Reference::G32::SixDirect.pack!(raw, packed_weights)
           elsif layout == "six_mask"
             Dory2Reference::G32::SixMask.pack!(raw, packed_weights)
           elsif layout.in?("transition", "six_fold")
@@ -322,7 +329,10 @@ require "../../src/ml/metal/process_lease"
               uint row [[threadgroup_position_in_grid]],
               uint grid [[threadgroups_per_grid]],
               ushort lane [[thread_index_in_simdgroup]]) {
-            #ifdef DORY2_G32_SIX_MASK
+            #ifdef DORY2_G32_SIX_DIRECT
+              device const uchar* packed = weights + row * 1840u;
+              const uint count = dory2_g32_six_direct_record(packed, uint(lane) >> 1u).w >> 24u;
+            #elif defined(DORY2_G32_SIX_MASK)
               device const uchar* packed = weights + row * 1792u;
               const uint count = (dory2_g32_stripe_record(packed, 0u, uint(lane)).w >> 18u) & 127u;
             #elif defined(DORY2_G32_TRANSITION)
@@ -358,7 +368,11 @@ require "../../src/ml/metal/process_lease"
               for (uint i = lane; i < 96u; i += 32u) {
                   const uint group = (37u * i + 11u) % 96u;
               #ifdef DORY2_G32_STRIPE
+                #ifdef DORY2_G32_SIX_DIRECT
+                  const Dory2G32IDs ids = dory2_g32_six_direct_record(packed, group & 15u);
+                #else
                   const Dory2G32IDs ids = dory2_g32_stripe_record(packed, group & 15u, uint(lane));
+                #endif
                   const uint2 entry = dory2_g32_entry(packed, ids, group);
                   out[row * 97u + 1u + group] = (entry.y << 12u) | entry.x;
               #elif defined(DORY2_G32_ROUTES)
@@ -412,6 +426,7 @@ require "../../src/ml/metal/process_lease"
           {"mantissa", Dory2Reference::G32::Split::ROW_BYTES, G32Sources::MANTISSA},
           {"stripe", Dory2Reference::G32::Stripe::ROW_BYTES, G32Sources::STRIPE},
           {"six_stripe", Dory2Reference::G32::Stripe::ROW_BYTES, SIX_STRIPE},
+          {"six_direct", Dory2Reference::G32::SixDirect::ROW_BYTES, G32Sources::SIX_DIRECT},
           {"six_mask", Dory2Reference::G32::SixMask::ROW_BYTES, G32Sources::SIX_MASK},
           {"six", SIX_ROW_BYTES, G32Sources::SIX},
           {"transition", Dory2Reference::G32::Transition::ROW_BYTES, G32Sources::TRANSITION},
@@ -428,6 +443,8 @@ require "../../src/ml/metal/process_lease"
           packed = Bytes.new(weights.contents.as(UInt8*), size)
           if layout == "direct"
             Dory2Reference::G32::Direct.pack!(raw, packed)
+          elsif layout == "six_direct" || (layout == "six" && SIX_DIRECT_ENABLED)
+            Dory2Reference::G32::SixDirect.pack!(raw, packed)
           elsif layout == "six_mask" || (layout == "six" && SIX_MASK_ENABLED)
             Dory2Reference::G32::SixMask.pack!(raw, packed)
           elsif layout == "six" && SIX_FOLD_ENABLED
@@ -464,6 +481,9 @@ require "../../src/ml/metal/process_lease"
             #ifdef DORY2_G32_DIRECT
                 const Dory2G32IDs ids = dory2_g32_direct_ids(row);
                 const uint count = ids.linear_count;
+            #elif defined(DORY2_G32_SIX_DIRECT)
+                const Dory2G32IDs ids = dory2_g32_six_direct_record(row, uint(lane) >> 1u);
+                const uint count = ids.w >> 24u;
             #elif defined(DORY2_G32_SIX_MASK)
                 const Dory2G32IDs ids = dory2_g32_stripe_record(row, uint(lane) >> 1u, uint(lane));
                 const uint count = (ids.w >> 18u) & 127u;
@@ -559,6 +579,7 @@ require "../../src/ml/metal/process_lease"
           {"palette", Dory2Reference::G32::Palette::ROW_BYTES, G32Sources::PALETTE},
           {"stripe", Dory2Reference::G32::Stripe::ROW_BYTES, G32Sources::STRIPE},
           {"six_stripe", Dory2Reference::G32::Stripe::ROW_BYTES, SIX_STRIPE},
+          {"six_direct", Dory2Reference::G32::SixDirect::ROW_BYTES, G32Sources::SIX_DIRECT},
           {"six_mask", Dory2Reference::G32::SixMask::ROW_BYTES, G32Sources::SIX_MASK},
           {"six", SIX_ROW_BYTES, G32Sources::SIX},
           {"transition", Dory2Reference::G32::Transition::ROW_BYTES, G32Sources::TRANSITION},
@@ -578,6 +599,8 @@ require "../../src/ml/metal/process_lease"
             Dory2Reference::G32::Direct.pack!(raw, view)
           elsif layout == "palette"
             Dory2Reference::G32::Palette.pack?(raw, view).should be_true
+          elsif layout == "six_direct" || (layout == "six" && SIX_DIRECT_ENABLED)
+            Dory2Reference::G32::SixDirect.pack!(raw, view)
           elsif layout == "six_mask" || (layout == "six" && SIX_MASK_ENABLED)
             Dory2Reference::G32::SixMask.pack!(raw, view)
           elsif layout == "six" && SIX_FOLD_ENABLED
@@ -600,7 +623,7 @@ require "../../src/ml/metal/process_lease"
           output = ML::MetalBuffer.from_array(Array.new(2 * 12288, -1_f32))
           buffers << output
           name = "dory2_g32_#{layout}_up"
-          function_name = layout.in?("six_stripe", "six_mask") ? "dory2_g32_six_up" : name
+          function_name = layout.in?("six_stripe", "six_mask", "six_direct") ? "dory2_g32_six_up" : name
           pipeline = ML::Metal::PipelineCache.get(name) do
             ML::Metal::ComputePipeline.new(name, source, function_name)
           end

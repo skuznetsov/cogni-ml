@@ -31,7 +31,15 @@ static inline uint dory2_g32_fold_ids(uint slot, uint lane, uint cuts, uint fift
 }
 #endif
 
-#ifdef DORY2_G32_SIX_LAG
+#ifdef DORY2_G32_SIX_DIRECT
+#define DORY2_G32_CODES 304u
+// Each slot record stores six direct (descriptor, native ID) entries and
+// the linear count. The 16-byte address is shared by its pair of lanes.
+static inline Dory2G32IDs dory2_g32_six_direct_record(
+    device const uchar* row, uint slot) {
+    return reinterpret_cast<device const uint4*>(row + 48u)[slot];
+}
+#elif defined(DORY2_G32_SIX_LAG)
 #define DORY2_G32_CODES 248u
 static inline Dory2G32IDs dory2_g32_stripe_record(
     device const uchar* row, uint slot, uint lane) {
@@ -150,7 +158,15 @@ static inline uint dory2_g32_id(device const uchar* row, Dory2G32IDs ids,
 // Both Dense decoders pack both fields in one word. Other layouts
 // keep their own descriptor and ID addressing.
 static inline uint2 dory2_g32_entry(device const uchar* row, Dory2G32IDs ids, uint group) {
-#ifdef DORY2_G32_SIX_LAG
+#ifdef DORY2_G32_SIX_DIRECT
+    const uint bit = 20u * (group >> 4u);
+    const uint word_index = bit >> 5u;
+    const uint shift = bit & 31u;
+    uint packed = ids[word_index] >> shift;
+    if (shift > 12u) packed |= ids[word_index + 1u] << (32u - shift);
+    const uint entry = packed & 0xfffffu;
+    return uint2(entry & 0xfffu, (entry >> 12u) & 0x7fu);
+#elif defined(DORY2_G32_SIX_LAG)
     const uint word = uint(row[48u + 2u * group]) | (uint(row[49u + 2u * group]) << 8u);
     const uint count = ids.w >> 18u;
     uint id;
@@ -312,7 +328,11 @@ static inline float dory2_g32_compact_lane(
     uint gaussian_base = linear_count;
 #ifdef DORY2_G32_STRIPE
     // This reference loop consumes Gaussian ranks instead of physical waves.
+#ifdef DORY2_G32_SIX_DIRECT
+    ids = dory2_g32_six_direct_record(row, (linear_count + slot) & 15u);
+#else
     ids = dory2_g32_stripe_record(row, (linear_count + slot) & 15u, lane);
+#endif
 #endif
     #pragma clang loop unroll(disable)
     for (; gaussian_base + 16u <= 96u; gaussian_base += 16u)

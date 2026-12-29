@@ -10,6 +10,7 @@ require "./g32_prime"
 require "./g32_stripe"
 require "./g32_six_mask"
 require "./g32_six_lag"
+require "./g32_six_direct"
 require "./g32_transition"
 require "./g32_palette"
 require "./g32_sources"
@@ -18,28 +19,31 @@ require "json"
 require "set"
 
 module Dory2Reference::G32
-  MATRIX_BYTES     = 12288 * Split::SOURCE_ROW
-  SPLIT_BYTES      = 12288 * Split::ROW_BYTES
-  COMPACT_BYTES    = 12288 * Compact::ROW_BYTES
-  SIX_SLIM_BYTES   = COMPACT_BYTES
-  SIX_SLIM_ENABLED = {{ flag?(:dory2_six_slim) }}
-  SIX_MASK_ENABLED = {{ flag?(:dory2_six_mask) }}
-  SIX_FOLD_ENABLED = {{ flag?(:dory2_six_fold) }}
-  SIX_LAG_ENABLED  = {{ flag?(:dory2_six_lag) }}
-  DIRECT_BYTES     = 12288 * Direct::ROW_BYTES
-  STRIPE_BYTES     = 12288 * Stripe::ROW_BYTES
-  TRANSITION_BYTES = 12288 * Transition::ROW_BYTES
-  SIX_BYTES        = if SIX_LAG_ENABLED
-                       12288 * SixLag::ROW_BYTES
-                     elsif SIX_MASK_ENABLED
-                       12288 * SixMask::ROW_BYTES
-                     elsif SIX_FOLD_ENABLED
-                       TRANSITION_BYTES
-                     elsif SIX_SLIM_ENABLED
-                       SIX_SLIM_BYTES
-                     else
-                       STRIPE_BYTES
-                     end
+  MATRIX_BYTES       = 12288 * Split::SOURCE_ROW
+  SPLIT_BYTES        = 12288 * Split::ROW_BYTES
+  COMPACT_BYTES      = 12288 * Compact::ROW_BYTES
+  SIX_SLIM_BYTES     = COMPACT_BYTES
+  SIX_SLIM_ENABLED   = {{ flag?(:dory2_six_slim) }}
+  SIX_MASK_ENABLED   = {{ flag?(:dory2_six_mask) }}
+  SIX_FOLD_ENABLED   = {{ flag?(:dory2_six_fold) }}
+  SIX_LAG_ENABLED    = {{ flag?(:dory2_six_lag) }}
+  SIX_DIRECT_ENABLED = {{ flag?(:dory2_six_direct) }}
+  DIRECT_BYTES       = 12288 * Direct::ROW_BYTES
+  STRIPE_BYTES       = 12288 * Stripe::ROW_BYTES
+  TRANSITION_BYTES   = 12288 * Transition::ROW_BYTES
+  SIX_BYTES          = if SIX_LAG_ENABLED
+                         12288 * SixLag::ROW_BYTES
+                       elsif SIX_DIRECT_ENABLED
+                         12288 * SixDirect::ROW_BYTES
+                       elsif SIX_MASK_ENABLED
+                         12288 * SixMask::ROW_BYTES
+                       elsif SIX_FOLD_ENABLED
+                         TRANSITION_BYTES
+                       elsif SIX_SLIM_ENABLED
+                         SIX_SLIM_BYTES
+                       else
+                         STRIPE_BYTES
+                       end
   PALETTE_BYTES = Palette::TABLE_BYTES + 12288 * Palette::ROW_BYTES
   PRIME_BYTES   = 12288 * Prime::STORAGE_PER_ROW
   TRIAL_MODES   = %w(linear mixed split compact five table u16 paired wide direct stream shift mantissa dense routes fold prime stripe six transition palette linear_all mixed_all split_all compact_all five_all table_all u16_all paired_all wide_all direct_all stream_all shift_all mantissa_all dense_all routes_all fold_all prime_all stripe_all six_all transition_all palette_all)
@@ -184,6 +188,7 @@ module ML::Dory2::Metal
       six_mask = six && Dory2Reference::G32::SIX_MASK_ENABLED
       six_fold = six && Dory2Reference::G32::SIX_FOLD_ENABLED
       six_lag = six && Dory2Reference::G32::SIX_LAG_ENABLED
+      six_direct = six && Dory2Reference::G32::SIX_DIRECT_ENABLED
       transition = mode.starts_with?("transition")
       stripe = six || mode.starts_with?("stripe")
       palette = mode.starts_with?("palette")
@@ -279,7 +284,9 @@ module ML::Dory2::Metal
           buffer = ML::MetalBuffer.new(packed_size.to_i64)
           @windows << buffer
           packed = Bytes.new(buffer.contents.as(UInt8*), packed_size)
-          if six_lag
+          if six_direct
+            Dory2Reference::G32::SixDirect.pack!(payload, packed)
+          elsif six_lag
             Dory2Reference::G32::SixLag.pack!(payload, packed)
           elsif six_mask
             Dory2Reference::G32::SixMask.pack!(payload, packed)
@@ -387,6 +394,9 @@ module ML::Dory2::Metal
           packed = g32?(name)
           # A cold report must not populate the decode cache.
           resident = packed
+          {% if flag?(:dory2_direct_up) %}
+            resident ||= @q4_direct[name]?
+          {% end %}
           {% if flag?(:dory2_short_up) %}
             resident ||= @q4_short[name]?
           {% end %}
@@ -415,6 +425,9 @@ module ML::Dory2::Metal
                  g32_per_step: g32_bytes, gdp_input: gdp.values.sum, gdp_input_per_step: gdp_bytes,
                  wave_matrices: wave_count, wave_storage: wave_bytes,
                  sparse_q6: sparse_q6.values.sum, sparse_q6_matrices: sparse_q6.size, sparse_q6_visits: q6_visits}
+      {% if flag?(:dory2_direct_up) || flag?(:dory2_direct_gdp) %}
+        payload = payload.merge(direct_matrices: @q4_direct.size, direct_storage: @q4_direct.values.sum(0_i64, &.size))
+      {% end %}
       {% if flag?(:dory2_short_up) || flag?(:dory2_short_gdp) %}
         payload = payload.merge(short_matrices: @q4_short.size, short_storage: @q4_short.values.sum(0_i64, &.size))
       {% end %}

@@ -113,6 +113,7 @@ begin
       end
       puts({rep: rep, g32_read_ahead: mode.in?("six", "transition") && Dory2Reference::G32::Sources::READ_AHEAD,
             g32_six_lag: mode == "six" && {{ flag?(:dory2_six_lag) }},
+            g32_six_direct: mode == "six" && {{ flag?(:dory2_six_direct) }},
             g32_packed_dot: mode == "six" && {{ flag?(:dory2_packed_g32) }},
             unpack: DoryMetal::DecodeUnpack::MODES, gdp_decode_threads: DoryMetal::Ops::GDP_DECODE_THREADS,
             up_decode_threads: DoryMetal::Ops::UP_DECODE_THREADS,

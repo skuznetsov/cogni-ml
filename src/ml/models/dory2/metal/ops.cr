@@ -70,6 +70,18 @@ module ML::Dory2::Metal
     private WAVE_PREFIX = (DecodeUnpack::WAVE_UP ? "#define DORY2_WAVE_UP 1\n" : "") +
                           (DecodeUnpack::WAVE_GDP ? "#define DORY2_WAVE_GDP 1\n" : "") +
                           (DecodeUnpack::WAVE_BROADCAST ? "#define DORY2_WAVE_BROADCAST 1\n" : "")
+    {% if flag?(:dory2_direct_up) || flag?(:dory2_direct_gdp) %}
+      {% if flag?(:dory2_fixed_q4) %}
+        private DIRECT_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/q4_fixed.metal") }} + "\n#define DORY2_DIRECT_LOAD dory2_q4_fixed_load\n"
+      {% else %}
+        private DIRECT_SOURCE = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/q4_direct.metal") }} + "\n#define DORY2_DIRECT_LOAD dory2_q4_direct_load\n"
+      {% end %}
+      private DIRECT_PREFIX = (DecodeUnpack::DIRECT_UP ? "#define DORY2_DIRECT_UP 1\n" : "") +
+                              (DecodeUnpack::DIRECT_GDP ? "#define DORY2_DIRECT_GDP 1\n" : "") +
+                              "#define DORY2_DIRECT_ROW_BYTES #{Weights::DirectRow::ROW_BYTES}u\n" + DIRECT_SOURCE
+    {% else %}
+      private DIRECT_PREFIX = ""
+    {% end %}
     private SHORT_PREFIX = (DecodeUnpack::SHORT_UP ? "#define DORY2_SHORT_UP 1\n" : "") +
                            (DecodeUnpack::SHORT_GDP ? "#define DORY2_SHORT_GDP 1\n" : "")
     private ZIP_PREFIX = (DecodeUnpack::ZIP_UP ? "#define DORY2_ZIP_UP 1\n" : "") +
@@ -79,7 +91,7 @@ module ML::Dory2::Metal
     private DOT_PREFIX = (DecodeUnpack::DOT_Q4 ? "#define DORY2_DOT_Q4 1\n" : "") +
                          (DecodeUnpack::BYTE_Q4 ? "#define DORY2_BYTE_Q4 1\n" : "") +
                          (DecodeUnpack::REUSE_Q4 ? "#define DORY2_REUSE_Q4 1\n" : "")
-    private GDP_MV    = DecodeUnpack::PACKED_Q4_PREFIX + Q4_PREFIX + Q4_MV + "\n" + Q6_DECODE_MV + "\n" + GDP_PREFIX + GDP_MIXED_PREFIX + GDP_UNIFORM_PREFIX + GDP_HDR_PREFIX + GDP_VECX_PREFIX + GDP_TILE_PREFIX + GDP_FORMAT + GDP_V_FORMAT + ROWS_PREFIX + WAVE_PREFIX + ZIP_PREFIX + SHORT_PREFIX + PAIR_PREFIX + DOT_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
+    private GDP_MV    = DecodeUnpack::PACKED_Q4_PREFIX + Q4_PREFIX + Q4_MV + "\n" + Q6_DECODE_MV + "\n" + GDP_PREFIX + GDP_MIXED_PREFIX + GDP_UNIFORM_PREFIX + GDP_HDR_PREFIX + GDP_VECX_PREFIX + GDP_TILE_PREFIX + GDP_FORMAT + GDP_V_FORMAT + ROWS_PREFIX + WAVE_PREFIX + ZIP_PREFIX + DIRECT_PREFIX + SHORT_PREFIX + PAIR_PREFIX + DOT_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
     private QUANT_MM  = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/quant_prefill.metal") }}
     private FLASH     = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_prefill.metal") }}
     private FLASH_GQA = "#define DORY2_GQA_PREFILL 1\n" + FLASH
@@ -495,7 +507,7 @@ module ML::Dory2::Metal
           fixed_up = q4 && relu2 && count == 1 && width == 3072 && rows == 12288 && stride == 12288
           solo_up = fixed_up && DecodeUnpack::SOLO_UP
           if q4 && !@strict_prefill
-            {% if flag?(:dory2_wave_up) || flag?(:dory2_zip_up) || flag?(:dory2_short_up) %}
+            {% if flag?(:dory2_wave_up) || flag?(:dory2_zip_up) || flag?(:dory2_short_up) || flag?(:dory2_direct_up) %}
               weight = @weights.ffn_up_decode_weight(name) if fixed_up
             {% end %}
             set_simd_pipeline(relu2 ? "dory2_mv_q4_k_relu2" : "dory2_mv_q4_k_decode",
@@ -614,7 +626,7 @@ module ML::Dory2::Metal
                w.offset % 16 == 0 && w.size == tensor.data_bytes
           raise ArgumentError.new("Invalid Dory2 GDP projection weights")
         end
-        {% if flag?(:dory2_gdp_compact) || flag?(:dory2_gdp_slim) || flag?(:dory2_gdp_plane) || flag?(:dory2_wave_gdp) || flag?(:dory2_zip_gdp) || flag?(:dory2_short_gdp) %}
+        {% if flag?(:dory2_gdp_compact) || flag?(:dory2_gdp_slim) || flag?(:dory2_gdp_plane) || flag?(:dory2_wave_gdp) || flag?(:dory2_zip_gdp) || flag?(:dory2_short_gdp) || flag?(:dory2_direct_gdp) %}
           w = @weights.gdp_decode_weight(name) if n == 1 || small_decode
         {% end %}
         (i == 0 && tiles ? tiles : w).bind(@encoder, i)

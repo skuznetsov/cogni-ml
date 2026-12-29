@@ -8414,6 +8414,182 @@ do
 done
 ```
 
+## Direct weight addressing for Q4_K and G32 Six
+
+This experiment changes how a SIMD lane finds the weights for a width-3072
+projection. It keeps the quantized values, activation order, two Dory passes,
+sparse down schedule, Q6_K V matrices and eight G32 selections of the Six
+control. The GGUF stays intact. The variants run only when requested at build
+time. The Q4_K decode cache is populated lazily, kept separate from the original
+views for prefill and released with the other weight windows.
+
+### Row layouts and addressing
+
+All byte offsets are relative to the start of one output row. Each Q4_K row
+contains 12 native blocks. A wave handles four blocks. For lane `l` in wave
+`w`, the block is `b = 4*w + l/8` and `iq = (l/4) & 1` using integer division.
+Bytes 0 through 1,535 hold the same codes in both versions. An aligned
+`uint4` at `512*w + 16*l` contains the two eight-byte pieces of that lane's
+dot product. The original half bits of d and dmin start at `1536 + 4*b`.
+
+| Build switch | Bytes per row | What the lane reads after the codes and d/dmin |
+| --- | ---: | --- |
+| `-Ddory2_direct_up` or `-Ddory2_direct_gdp` | 1,776 | A `uint2` at `1584 + 16*b + 8*iq` contains eight scale and minimum bytes expanded from six-bit values. |
+| Add `-Ddory2_fixed_q4` | 1,728 | At `1584 + 12*b + 6*iq` two 24-bit words each hold four six-bit values. The last word uses aligned 16-bit loads at 1,724 and 1,726. |
+| `-Ddory2_six_direct` | 1,840 | G32 keeps its 48-byte header and codes at byte 304. Six 20-bit entries and the linear count fit in each of 16 aligned records. |
+
+For G32 stream group `g` the record starts at `48 + 16*(g & 15)`, with
+the entry at bit `20*(g/16)`. The low 12 bits hold the descriptor and
+the next seven hold the original activation group ID. The high byte of
+the record holds the row's linear count. When the Gaussian tail starts
+partway through a wave the shader selects the record for the rotated slot.
+No prefix scan is required. The G32 switch affects the Six reference path.
+
+The two Q4_K families contain 184,320 FFN up rows and 218,752 GDP input
+rows across 15 and 125 tensors, respectively. Their combined extra decode
+cache is 715,855,872 bytes for Direct or 696,508,416 for Fixed. Original
+GGUF views are still needed. Relative to the native Q4_K rows, Direct adds
+19,347,456 bytes to the selected layout. Counting both passes gives 258,048
+and 343,808 row visits per generated token, or 28,889,088 additional bytes.
+Fixed leaves the row payload unchanged. The eight G32 Direct matrices
+occupy 180,879,360 bytes, equal to Stripe. These sizes describe the layouts.
+Cache hits, overlapping reads and actual DRAM traffic were not measured.
+
+### Machine code and full-graph test
+
+The offline g14s check compared the machine code of each isolated change
+against the same-source control. The combined build reproduced the four
+individual changes with the remaining audited pipelines unchanged.
+
+| Compute function | Control bytes | Direct bytes | Fixed bytes |
+| --- | ---: | ---: | ---: |
+| Q4_K FFN up | 5,624 | 5,526 | 5,768 |
+| GDP input with Q4_K V | 2,976 | 2,902 | 3,130 |
+| GDP input with Q6_K V | 5,436 | 5,362 | 5,590 |
+| G32 Six FFN up | 8,364 | 8,292 | 8,364 |
+
+The Direct column includes Six Direct. Fixed used Stripe. Binary length
+alone cannot determine executed instruction count or latency.
+
+Each measured process generated 160 greedy tokens per repeat without
+drafting after one warmup. Each series had three timed repeats separated
+by 2,800 ms. The two sweeps ran in opposite order. Every launch required
+three GPU utilization samples at or below 10%. CPU load was unrestricted.
+We selected the fastest wall repeat with unrounded GPU frequency at least
+1,370 MHz, clock coverage of at least 70% and GPU activity of at least 70%.
+Timestamped profiles were separate runs, selected by the same rule. Stage
+times in each row come from one repeat. The 297 calls are the audited dot
+kernels, a subset of all commands. The native Q4_K_M control has a different
+greedy trajectory and the stock Q6_K dot. The rebuilt Six control isolates
+the layout effect.
+
+| Build | Best tok/s | GPU MHz | GPU active | Best profile MHz | FFN up ms | FFN down ms | GDP input ms | 297 calls ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Six + packed Q6 | 84.881 | 1397.53 | 99.8% | 1391.39 | 2.4471 | 2.4032 | 2.9200 | 10.7461 |
+| Direct FFN up | 84.487 | 1394.64 | 100.0% | 1398.00 | 2.4949 | 2.3904 | 2.9242 | 10.7700 |
+| Direct GDP input | 84.061 | 1395.56 | 100.0% | 1398.00 | 2.4689 | 2.4110 | 3.0309 | 10.9149 |
+| Both Direct Q4 | 83.341 | 1374.36 | 100.0% | 1398.00 | 2.4944 | 2.3949 | 2.9870 | 10.8513 |
+| Both Fixed Q4 | 82.948 | 1397.89 | 99.9% | 1398.00 | 2.5239 | 2.3946 | 2.9887 | 10.8944 |
+| Six Direct | 84.945 | 1398.00 | 100.0% | 1398.00 | 2.4668 | 2.3923 | 2.9244 | 10.7569 |
+| Direct Q4 + Six Direct | 83.450 | 1398.00 | 100.0% | 1398.00 | 2.5176 | 2.3940 | 2.9896 | 10.8860 |
+| Native Q4_K_M | 87.109 | 1398.00 | 100.0% | — | — | — | — | — |
+
+The best new build was Six Direct at 84.945 tok/s, 0.063 tok/s ahead of
+the rebuilt control. In the first sweep the two reached 84.945 and
+84.454 tok/s. In the reverse sweep they reached 84.700 and 84.881 tok/s.
+The 12 Six FFN up dispatches took 1.0853 ms with direct records and
+1.0694 ms with Stripe in the respective best profiles. On the combined
+build those dispatches took 1.0867 ms. The small wall difference changed
+sign and the isolated kernel did not improve. Keep Stripe as the default.
+
+The prior Six binary reached 86.056 tok/s at 1,398 MHz and had identical
+offline fingerprints to the rebuilt control for the audited pipelines.
+The run-to-run spread matters even at high clocks. Of 57 wall repeats,
+46 met the gate. The other 11 were below 1,370 MHz, including the full
+second Fixed series. A third Fixed series yielded two qualified repeats.
+No variant reached 90 tok/s. The prior Six best needs another 0.509 ms
+per token to reach that rate. This is about 9.5% of its profiled FFN up
+and GDP input time if everything else is held constant.
+
+In the first GDP-only profile, unchanged FFN up calls also ran slower.
+We repeated the GDP-only and rebuilt control profiles. All 30 profile
+repeats passed the clock filter. The best complete GDP-only profile moved
+from 3.0991 to 3.0309 ms for GDP input, still above the best control at
+2.9200 ms. The first control profile remained its best overall.
+
+With both Q4_K projections selected, Direct spent 5.481 ms per token
+on FFN up plus GDP input. Fixed spent 5.513 ms and the rebuilt control
+spent 5.367 ms. Pre-expanding descriptors reduced binary length but
+increased the payload. Packing to the original size also slowed the two
+stages. These variants do not isolate instruction cost from transaction
+shape. Keep native Q4_K as the default. A useful follow-up should first
+demonstrate a reduction in the profiled Q4_K FFN up and pure GDP input
+calls on the original dot order, then repeat the full graph comparison.
+
+### Coverage and accuracy
+
+Five CPU builds each passed 78 examples and 25 conflicting flag sets
+were rejected. Seven Metal builds each passed 14 quantization examples,
+and the joint GDP V overlay passed. The GPU test fixture previously
+selected Stripe metadata for a Six Direct shader. An offline Metal
+compile caught the absent Stripe accessor. The fixture now packs and
+decodes direct records in its own right and through the Six selector.
+The control and joint builds each passed all ten G32 Metal tests,
+including the per-lane FP32 check before reduction and the FP64 product
+check at every linear count from zero through 96.
+
+Independent NumPy packers reproduced the resident digests of all
+140 selected Q4_K tensors and eight G32 tensors in the joint build,
+and of all 140 Q4_K tensors in Fixed. Standalone Metal probes read
+the same helpers as the graph. Both Q4_K variants reproduced the original
+code bytes, d/dmin bits and scale/minimum pairs across 4,836,864 blocks
+including 24 zero vectors. The G32 probe recovered all 9,437,184 group
+IDs and descriptors and their linear counts.
+
+Every layout matched Six bitwise on 42,205,184 FP32 logits and greedy
+IDs across one code prompt and one story prompt. Replacing the 148
+borrowed native Q4_K views with zero buffers after the first row changed
+the control token at row two. Joint and Fixed still matched every
+reference row on both prompts. This check would detect a silent fallback
+to native weights on those paths.
+
+The six new builds were scored on the same two 16-prompt panels used
+earlier, with the joint and Fixed builds also scored on the third panel.
+The per-prompt score records matched Six exactly. These 48 prompts are
+reused evidence. They add no new independent examples. Across the three
+panels both Six and native Q4_K_M agreed with BF16 on 2,670 of 2,818
+top-1 decisions. Six had lower KL on 27 of 48 prompts and a mean KL of
+0.02553027 versus 0.02595922. The relative change was −1.652% with a
+paired prompt bootstrap 95% interval of [−4.675%, +1.092%]. The lower
+observed KL does not establish higher accuracy than Q4_K_M.
+
+### Reproduction
+
+Use the bridge, Metal model paths, and six-layer `DORY2_GDP_V_DIR` overlay
+described above. The first three flags select the control. Run one projection
+flag at a time to isolate the effect. For Fixed, keep both direct Q4_K flags
+and replace `-Ddory2_six_direct` with `-Ddory2_fixed_q4`. The Six Direct
+run uses the control flags plus `-Ddory2_six_direct` only.
+
+```sh
+s=scripts/dory2_reference
+flags=(-Ddory2_first_sparse6 -Ddory2_plane_sparse6 -Ddory2_packed_q6
+       -Ddory2_direct_up -Ddory2_direct_gdp -Ddory2_six_direct)
+scripts/run_safe.sh "$(command -v crystal)" 240 9000 spec "${flags[@]}" \
+  --link-flags "$LINK" spec/dory2_packed_*_spec.cr \
+  spec/dory2_{sparse_layout,gdp_plane,q4_schedule,sparse_tile,gdp_tile,q4_wave,q4_zip,gdp_compact,gdp_slim,q4_short,q4_fixed,q4_direct}_spec.cr \
+  "$s"/g32_{command_spans,stage_clock,stage_labels,six_fold,six_slim,six_lag,six_direct}_spec.cr
+for test in spec/dory2_quant_metal_spec.cr "$s"/{g32_split,gdp_v_trial}_metal_spec.cr
+do
+  DORY2_GPU_TESTS=1 scripts/run_safe.sh "$(command -v crystal)" 300 10000 spec \
+    --release "${flags[@]}" "$test" --link-flags "$LINK"
+done
+```
+
+The measurement applies to this M2 Max, build, model, G32 selection,
+prompts and greedy policy. Repeat the device, quality and timing checks
+before transferring the conclusion to a different configuration.
+
 ## Checks
 
 ```sh

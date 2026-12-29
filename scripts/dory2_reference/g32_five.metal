@@ -229,6 +229,10 @@ kernel void dory2_g32_five_up(
     device const uchar* row = weights + size_t(row_index) * 1792u;
     const Dory2G32IDs ids = dory2_g32_direct_ids(row);
     const uint linear_count = ids.linear_count;
+#elif defined(DORY2_G32_SIX_DIRECT)
+    device const uchar* row = weights + size_t(row_index) * 1840u;
+    const Dory2G32IDs ids = dory2_g32_six_direct_record(row, uint(lane) >> 1u);
+    const uint linear_count = (ids.w >> 24u) & 127u;
 #elif defined(DORY2_G32_SIX_LAG)
     device const uchar* row = weights + size_t(row_index) * 1784u;
     const Dory2G32IDs ids = dory2_g32_stripe_record(row, uint(lane) >> 1u, uint(lane));
@@ -285,7 +289,7 @@ kernel void dory2_g32_five_up(
     const float2 scales = float2(dory2_g32_half(ushort(header & 0x7fffu)),
                                  dory2_g32_half(ushort(header >> 16u)));
 #endif
-#if !defined(DORY2_G32_WIDE) && !defined(DORY2_G32_DIRECT) && !defined(DORY2_G32_ROUTES)
+#if !defined(DORY2_G32_WIDE) && !defined(DORY2_G32_DIRECT) && !defined(DORY2_G32_ROUTES) && !defined(DORY2_G32_SIX_DIRECT)
     simdgroup_barrier(mem_flags::mem_threadgroup);
 #endif
     const float partial = dory2_g32_five_lane(

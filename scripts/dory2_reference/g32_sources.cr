@@ -21,7 +21,7 @@ module Dory2Reference::G32::Sources
   STRIPE        = "#define DORY2_G32_STRIPE 1\n" + MANTISSA
   READ_AHEAD    = {{ flag?(:dory2_g32_read_ahead) }}
   private PACKED_G32    = {{ flag?(:dory2_packed_g32) }}
-  {% if flag?(:dory2_packed_g32) && (flag?(:dory2_six_mask) || flag?(:dory2_six_fold) || flag?(:dory2_six_slim) || flag?(:dory2_six_lag)) %}
+  {% if flag?(:dory2_packed_g32) && (flag?(:dory2_six_mask) || flag?(:dory2_six_fold) || flag?(:dory2_six_slim) || flag?(:dory2_six_lag) || flag?(:dory2_six_direct)) %}
     {% raise "dory2_packed_g32 requires the default G32 Six Stripe layout" %}
   {% end %}
   private SIX_BASE = (READ_AHEAD ? "#define DORY2_G32_READ_AHEAD 1\n" : "") +
@@ -39,6 +39,9 @@ module Dory2Reference::G32::Sources
   private SIX_SLIM_BODY = (READ_AHEAD ? "#define DORY2_G32_READ_AHEAD 1\n" : "") +
                           "#define DORY2_G32_SIX 1\n" + DENSE_PREFIX + DENSE_SUFFIX
   private SIX_PREFIX = {{ flag?(:dory2_g32_final_wave) }} ? "#define DORY2_G32_FINAL_WAVE 1\n" : ""
+  {% if flag?(:dory2_six_direct) && (flag?(:dory2_six_lag) || flag?(:dory2_six_mask) || flag?(:dory2_six_fold) || flag?(:dory2_six_slim)) %}
+    {% raise "dory2_six_direct is incompatible with dory2_six_lag, dory2_six_mask, dory2_six_fold and dory2_six_slim" %}
+  {% end %}
   {% if flag?(:dory2_six_lag) && (flag?(:dory2_six_mask) || flag?(:dory2_six_fold) || flag?(:dory2_six_slim)) %}
     {% raise "dory2_six_lag is incompatible with dory2_six_mask, dory2_six_fold and dory2_six_slim" %}
   {% end %}
@@ -48,18 +51,21 @@ module Dory2Reference::G32::Sources
   {% if flag?(:dory2_six_mask) && (flag?(:dory2_six_fold) || flag?(:dory2_six_slim)) %}
     {% raise "dory2_six_mask is incompatible with dory2_six_fold and dory2_six_slim" %}
   {% end %}
-  SIX_MASK = "#define DORY2_G32_SIX_MASK 1\n" + SIX_PREFIX + SIX_BASE
-  SIX_LAG  = "#define DORY2_G32_SIX_LAG 1\n" + SIX_PREFIX + SIX_BASE
-  SIX_FOLD = "#define DORY2_G32_SIX_FOLD 1\n#define DORY2_G32_TRANSITION 1\n" + SIX_PREFIX + SIX_BASE
-  SIX      = if {{ flag?(:dory2_six_mask) }}
-               SIX_MASK
-             elsif {{ flag?(:dory2_six_lag) }}
-               SIX_LAG
-             elsif {{ flag?(:dory2_six_fold) }}
-               SIX_FOLD
-             elsif {{ flag?(:dory2_six_slim) }}
-               SIX_SLIM_BODY
-             else
-               SIX_PREFIX + SIX_BODY
-             end
+  SIX_MASK   = "#define DORY2_G32_SIX_MASK 1\n" + SIX_PREFIX + SIX_BASE
+  SIX_LAG    = "#define DORY2_G32_SIX_LAG 1\n" + SIX_PREFIX + SIX_BASE
+  SIX_DIRECT = "#define DORY2_G32_SIX_DIRECT 1\n" + SIX_PREFIX + SIX_BASE
+  SIX_FOLD   = "#define DORY2_G32_SIX_FOLD 1\n#define DORY2_G32_TRANSITION 1\n" + SIX_PREFIX + SIX_BASE
+  SIX        = if {{ flag?(:dory2_six_mask) }}
+                 SIX_MASK
+               elsif {{ flag?(:dory2_six_lag) }}
+                 SIX_LAG
+               elsif {{ flag?(:dory2_six_direct) }}
+                 SIX_DIRECT
+               elsif {{ flag?(:dory2_six_fold) }}
+                 SIX_FOLD
+               elsif {{ flag?(:dory2_six_slim) }}
+                 SIX_SLIM_BODY
+               else
+                 SIX_PREFIX + SIX_BODY
+               end
 end
