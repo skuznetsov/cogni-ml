@@ -8766,6 +8766,109 @@ width from each captured shader prefix independently. The results apply to
 this M2 Max, Metal compiler, model, selection and greedy trajectory.
 Repeat timing and parity checks when any of those change.
 
+## Separating weight reuse, group indices and Gaussian decode in Six
+
+The default Six Stripe FFN up visits eight matrices twelve times per
+two-pass token. The 147,456 output rows contain 14,155,776 groups of 32
+weights. Gaussian groups account for 1,545,133 (10.92%), yet 143,436 rows
+(97.27%) have a wave containing both codecs. A 1,840-byte row holds 48
+bytes of scales, 256 bytes of descriptors, indices and counts, and 1,536
+bytes of codes. The visits reference 271,319,040 logical weight bytes per
+token. Cache hits and physical DRAM transfers were not counted.
+
+### Matched projection probes
+
+Each process runs one 64-thread kernel on the same twelve captured inputs.
+A measured window covers 25 commands of 480 projections each. We divide
+summed GPU time by 12,000. Each process compares all 147,456 FP32 words
+against its finite warmup after every window. The diagnostic entry point
+uses private repacked buffers and a separate output marker. The unchanged
+probe must reproduce the embedded Six control. The other pairs below must
+match each other where specified. A 256-row mask in place of the 512-row
+mask gave finite values but failed the paired digest check.
+
+All 54 measured diagnostic windows qualified on the M2 Max. The table
+gives the fastest of three windows per direction and the clock of the
+faster result. Each launch and measured window required three fresh GPU
+readings at or below 10% busy. We required at least 1,370 MHz before
+rounding, 70% clock coverage and 70% GPU activity, with no CPU gate.
+
+| Probe | Forward µs | Reverse µs | Best MHz |
+| --- | ---: | ---: | ---: |
+| Original Six | 81.9319 | 81.8058 | 1393.43 |
+| Identity IDs in records | 81.5514 | 81.3676 | 1393.64 |
+| Direct group index | 81.3650 | 81.0683 | 1394.64 |
+| Raw nibbles, original IDs | 80.9920 | 81.0411 | 1392.81 |
+| Raw nibbles, identity IDs | 80.9919 | 80.8303 | 1394.00 |
+| Raw nibbles, direct index | 78.8583 | 78.7728 | 1394.26 |
+| First 512 rows tiled across all addresses | 81.9128 | 81.9294 | 1390.33 |
+| Same rows addressed modulo 512 | 75.0189 | 75.1026 | 1393.76 |
+| All weight regions, checksum only | 59.7143 | 59.3409 | 1398.00 |
+
+* The direct shader ignores the split seven-bit index. Its paired control
+  decodes identity indices from rewritten records. They have identical
+  outputs and differ by 0.2993 µs at their best. Both change the original
+  mapping of activations and scales. With raw nibbles the same contrast
+  is 2.0575 µs. Replacing Gaussian centroids alone saves 0.8138 µs with
+  the original IDs and changes the model. These effects interact.
+* The two 512-row probes have identical outputs. Reusing the same addresses
+  reduces the distinct weight footprint from 180,879,360 to 7,536,640 bytes
+  and saves 6.8939 µs per call. This synthetic reuse cannot preserve the
+  original rows. The difference includes the changed addressing.
+* The checksum matched an independent CPU implementation. It skips activation
+  reads and projection math. Its 22.4648 µs difference from Six scales to
+  0.270 ms for twelve calls. This comparison supplies a reference point,
+  with no guarantee that inference can reach it.
+
+### Exact SIMD experiment and decision
+
+An isolated build distributed the 16 FP32 centroids across SIMD lanes.
+All lanes executed 16 shuffles before the mixed wave selected linear or
+Gaussian values. This preserves the original dot products and reduction
+order. Offline g14s compute text grew from 8,364 to 10,556 bytes. The
+strict replay took 115.1954 µs at 1394.91 MHz versus 82.1700 µs at
+1395.54 MHz for Six. Six had 3 of 15 eligible windows and the shuffle
+build had 6 of 12. No reverse pair qualified together. Both directions
+of the unchanged diagnostic above also beat the shuffle build.
+
+| Full graph, 160 greedy steps | Eligible | Best tok/s | GPU MHz |
+| --- | ---: | ---: | ---: |
+| Native Q4_K_M | 6/6 | 87.571 | 1397.89 |
+| Six with packed Q6 | 11/12 | 86.001 | 1398.00 |
+| Six with SIMD centroids | 5/9 | 82.439 | 1393.13 |
+
+Each process used both passes without drafting. The native Q4_K_M
+reference used its own greedy trajectory and the retained binary without
+packed Q6. Only the two Six builds isolate the decoder change. The fastest
+Six control in the shuffle comparison alone reached 85.035 tok/s at
+1381.59 MHz. Both Six builds matched the
+frozen Six token IDs and all 42,205,184 FP32 logits on the code and story
+prompts. The BF16 comparison above remains unchanged. The shuffle build
+lost on both replay and generation, so the inference code is unchanged.
+At 86.001 tok/s reaching 90 requires saving 0.517 ms per token. The next
+test should include the other 21 FFN up and 34 GDP input calls.
+
+### Reproduction
+
+Use the same bridge, model, eight-matrix trial and twelve-visit capture
+as in the replay above. The probe generator pins the default MSL digest.
+Review the transformations again if the source or layout changes. Repeat
+the measurements if the device, compiler, model or input sequence changes.
+
+```sh
+s=scripts/dory2_reference
+scripts/run_safe.sh "$(command -v crystal)" 300 9000 build --release \
+  -Ddory2_first_sparse6 -Ddory2_plane_sparse6 -Ddory2_packed_q6 \
+  "$s/profile_projections.cr" --link-flags "$LINK" -o "$OUT/projections"
+crystal eval 'require "./scripts/dory2_reference/g32_sources"
+  print Dory2Reference::G32::Sources::SIX' > "$OUT/six.metal"
+python3 -B "$s/bench_g32_six_probes.py" "$OUT/projections" \
+  "$OUT/six.metal" "$SIX8_DIR" "$CAPTURES12"
+(cd "$s" && python3 -B -m unittest bench_g32_six_probes_test \
+  g32_six_probes_test bench_projections_test)
+scripts/run_safe.sh "$(command -v crystal)" 240 9000 spec "$s/g32_six_probe_data_spec.cr"
+```
+
 ## Checks
 
 ```sh

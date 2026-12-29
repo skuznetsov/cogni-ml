@@ -87,6 +87,33 @@ class IsolatedTests(unittest.TestCase):
                     self.assertEqual([c.args[0] for c in launch.call_args_list],
                                      [["runner", "base"], ["runner", "candidate"]])
 
+    def test_diagnostic_footer_cannot_validate_an_inference_arm(self):
+        arm = "candidate"
+        prefix = "".join(f"await_idle {key}\nsample {key} fields\n" for key in bench.order(arm))
+        for data, label, valid in ((None, "diagnostic original", False),
+                                   ("identity", "diagnostic original", False),
+                                   ("identity", "validated", False),
+                                   ("identity", "diagnostic identity", True)):
+            footer = label + " " + "a" * 64
+            runner = Mock(stdout=io.StringIO(prefix + footer), stdin=io.StringIO())
+            runner.wait.return_value = 0
+            with self.subTest(data=data, label=label), patch.object(bench, "gpu_preflight"), \
+                 patch.object(bench.gpu_clock, "observe", return_value=nullcontext([])), \
+                 patch.object(bench.subprocess, "Popen", return_value=nullcontext(runner)):
+                if valid:
+                    self.assertEqual(bench.collect([], "six", arm, diagnostic=data)[2], footer)
+                else:
+                    with self.assertRaisesRegex(ValueError, "validation"):
+                        bench.collect([], "six", arm, diagnostic=data)
+
+    def test_reject_invalid_diagnostic_before_launch(self):
+        with patch.object(bench, "gpu_preflight") as launch:
+            for mode, arm, data in (("six", "base", "original"), ("q4", "candidate", "tiled"),
+                                    ("six", None, "identity"), ("six", "candidate", ".*")):
+                with self.assertRaisesRegex(ValueError, "configuration"):
+                    bench.collect([], mode, arm, diagnostic=data)
+            launch.assert_not_called()
+
     def test_stripe_launch_requires_captures_and_forces_isolation(self):
         paths = ["--stripe-data", ".", "."]
         for mode, data in (("stripe", []), ("six", []), ("q4", paths), ("stripe", paths), ("six", paths)):

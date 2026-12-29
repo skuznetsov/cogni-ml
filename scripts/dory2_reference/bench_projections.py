@@ -59,7 +59,12 @@ def best_samples(rows, samples, single=None, mode=None):
     return best
 
 
-def collect(command, mode, single):
+def collect(command, mode, single, *, diagnostic=None):
+    expected = r"validated [0-9a-f]{64}" if single else "validated"
+    if diagnostic is not None:
+        if mode != "six" or single != "candidate" or diagnostic not in ("original", "identity", "tiled"):
+            raise ValueError("Invalid Six diagnostic configuration")
+        expected = "diagnostic " + diagnostic + r" [0-9a-f]{64}"
     rows = []
     gpu_preflight(mode, 1, 10)
     env = dict(os.environ, RUN_SAFE_PASSTHROUGH_STDIO="1")
@@ -77,8 +82,7 @@ def collect(command, mode, single):
             rows.append(line)
         process.stdin.close()
         footer = process.stdout.read().strip()
-        if process.wait() != 0 or not re.fullmatch(
-                r"validated [0-9a-f]{64}" if single else "validated", footer):
+        if process.wait() != 0 or not re.fullmatch(expected, footer):
             raise ValueError("Output validation failed or incomplete")
     return rows, samples, footer
 

@@ -3,6 +3,7 @@
 # Candidates keep the production bindings. Read the selected schedule from
 # each source separately, as the baseline and candidate can use different grids.
 require "./g32_trial"
+require "./g32_six_probe_data"
 
 private alias Dory = ML::Dory2::Metal
 private alias Metal = ML::Metal
@@ -185,15 +186,36 @@ private def stripe_projection(mode : String, trial : String, captures : String, 
   {banks, kernel, source, File.read(candidate), [12288], values}
 end
 
-private def run(mode : String, projection, single : String?) : Nil
+# Runs only on the private repacked Stripe buffers of this short-lived process.
+# Repeated visits share a matrix. Transform and fingerprint each one just once.
+private def prepare_probe(weights : Dory::Weights, data_mode : String) : Nil
+  {% if flag?(:dory2_six_direct) || flag?(:dory2_six_mask) || flag?(:dory2_six_fold) || flag?(:dory2_six_lag) || flag?(:dory2_six_slim) || flag?(:dory2_six_trio) %}
+    raise "Six probes require the default 64-thread Stripe layout"
+  {% else %}
+    SIX_LAYERS.each do |layer|
+      view = weights.g32?("blk.#{layer}.ffn_up.weight").not_nil!
+      unless view.offset == 0 && view.size == Dory2Reference::G32::STRIPE_BYTES
+        raise "Expected a complete standalone Stripe matrix"
+      end
+      data = Bytes.new(view.buffer.contents.as(UInt8*), Dory2Reference::G32::STRIPE_BYTES)
+      before = Digest::SHA256.hexdigest(data)
+      Dory2Reference::G32::SixProbeData.prepare!(data, data_mode)
+      after = data_mode == "original" ? before : Digest::SHA256.hexdigest(data)
+      STDERR.puts "probe_data=#{data_mode} layer=#{layer} before=#{before} after=#{after}"
+    end
+  {% end %}
+end
+
+private def run(mode : String, projection, single : String?, probe : String? = nil) : Nil
   banks, kernel, baseline, replacement, sizes, values = projection
-  raise "candidate equals baseline" if replacement == baseline
+  raise "candidate equals baseline" if !probe && replacement == baseline
   pipes = {} of String => Metal::ComputePipeline
   threads = {} of String => Int32
   {"base" => baseline, "candidate" => replacement}.each do |arm, source|
     next if single && arm != single
     pipe = pipes[arm] = Metal::ComputePipeline.new(arm, source, kernel)
     threads[arm] = projection_threads(mode, source)
+    raise "Six probes require 64 threads" if probe && threads[arm] != 64
     unless pipe.thread_execution_width == 32 && pipe.max_total_threads_per_threadgroup >= threads[arm]
       raise "unsupported SIMD geometry"
     end
@@ -244,7 +266,8 @@ private def run(mode : String, projection, single : String?) : Nil
           parts.each { |values| hash.update(Slice.new(values.to_unsafe, values.size).to_unsafe_bytes) }
         end
       end
-      puts "validated #{digest}"
+      # A diagnostic hash certifies repeatability, never inference parity.
+      puts probe ? "diagnostic #{probe} #{digest}" : "validated #{digest}"
     else
       puts "validated"
     end
@@ -256,7 +279,14 @@ private def run(mode : String, projection, single : String?) : Nil
 end
 
 begin
-  if ARGV[0]?.in?("stripe", "six")
+  probe = nil
+  if ARGV[0]? == "six-probe"
+    unless ARGV.size == 6 && Dory2Reference::G32::SixProbeData::MODES.includes?(ARGV[5])
+      raise "usage: profile_projections six-probe REPO_ROOT SHADER TRIAL CAPTURES original|identity|tiled"
+    end
+    probe = ARGV[5]
+    single = "candidate"
+  elsif ARGV[0]?.in?("stripe", "six")
     single = ARGV[5]?
     unless ARGV.size == 6 && single.in?("base", "candidate")
       raise "usage: profile_projections stripe|six REPO_ROOT CANDIDATE TRIAL CAPTURES base|candidate"
@@ -273,13 +303,15 @@ begin
     weights = Dory::Weights.new(ENV["DORY2_Q4_GGUF"])
     begin
       raise "expected quantized weights" unless weights.inspector.quantized?
-      mode, root, candidate = ARGV[0], File.expand_path(ARGV[1]), File.expand_path(ARGV[2])
+      mode = probe ? "six" : ARGV[0]
+      root, candidate = File.expand_path(ARGV[1]), File.expand_path(ARGV[2])
       projection = if mode.in?("stripe", "six")
                      stripe_projection(mode, ARGV[3], ARGV[4], candidate, weights)
                    else
                      native_projection(mode, root, candidate, weights)
                    end
-      run(mode, projection, single)
+      prepare_probe(weights, probe) if probe
+      run(mode, projection, single, probe)
     ensure
       weights.close
     end
