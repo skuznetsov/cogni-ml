@@ -2,9 +2,9 @@
 
 The script reads the real GGUF tensor through a read-only mmap and quantizes
 bounded row batches with local libggml. `--importance gamma2` uses the static
-square of BF16 `output_norm.weight` as the Q4_K imatrix; it never reads prompts
-or evaluation data. Output files contain only the packed matrix bytes and a
-JSON provenance/validation manifest.
+square of BF16 `output_norm.weight`; `--importance result_norm` reads empirical
+second moments for `collect_activations.cr`'s `output` trace. Output files
+contain only the packed matrix bytes and a JSON provenance/validation manifest.
 """
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import argparse
 import ctypes as ct
 import hashlib
 import json
+import math
 import mmap
 import os
 from pathlib import Path
@@ -50,11 +51,153 @@ DEFAULT_BATCH_ROWS = 64
 DEFAULT_SAMPLE_ROWS = 16
 TYPE_NAMES = {GGML_TYPE_F32: "F32", GGML_TYPE_BF16: "BF16",
               GGML_TYPE_Q4_K: "Q4_K", GGML_TYPE_Q6_K: "Q6_K"}
+RESULT_NORM_IMPORTANCE_METHOD = (
+    "max(1e-8, damping + (1 - damping) * (energy / mean(energy))), cast to float32"
+)
 
 
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise ValueError(message)
+
+
+def _validate_damping(value) -> float:
+    require(not isinstance(value, bool) and isinstance(value, (int, float)),
+            "damping must be a finite number between 0 and 1")
+    damping = float(value)
+    require(math.isfinite(damping) and 0.0 <= damping <= 1.0,
+            "damping must be a finite number between 0 and 1")
+    return damping
+
+
+def _importance_arguments(args) -> tuple[str, Path | None, float]:
+    """Validate mode-only flags while retaining older pack(args) namespaces."""
+    mode = getattr(args, "importance", "none")
+    moments = getattr(args, "moments", None)
+    supplied_damping = getattr(args, "damping", None)
+    require(mode in ("none", "gamma2", "result_norm"),
+            "importance must be none, gamma2 or result_norm")
+    if mode == "result_norm":
+        require(moments is not None, "result_norm importance requires --moments PATH")
+        damping = 0.0 if supplied_damping is None else _validate_damping(supplied_damping)
+        return mode, Path(moments), damping
+    require(moments is None and supplied_damping is None,
+            "--moments and --damping are only valid with --importance result_norm")
+    return mode, None, 0.0
+
+
+def _validated_result_norm_energy(energy, width: int) -> np.ndarray:
+    require(type(width) is int and width > 0, "invalid result_norm width")
+    try:
+        values = np.asarray(energy, dtype=object)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError("result_norm energy must be a rank-1 array") from error
+    require(values.ndim == 1, "result_norm energy must be a rank-1 array")
+    require(values.size == width, f"result_norm energy has length {values.size}, expected {width}")
+    converted = []
+    for value in values.tolist():
+        require(not isinstance(value, bool) and isinstance(value, (int, float)),
+                "result_norm energy must contain only numbers")
+        try:
+            number = float(value)
+        except (OverflowError, ValueError) as error:
+            raise ValueError("overflow in result_norm energy") from error
+        require(math.isfinite(number) and number >= 0.0,
+                "result_norm energy must be finite and nonnegative")
+        converted.append(number)
+    total = sum(converted)
+    mean = total / width
+    require(math.isfinite(mean), "overflow in result_norm second moments")
+    require(mean > 0.0, "result_norm second moments must not be all zero")
+    return np.asarray(converted, dtype=np.float64)
+
+
+def _result_norm_importance(energy, damping, *, width: int = WIDTH) -> np.ndarray:
+    """Apply ActivationQuant::Moments.importance to one validated energy row."""
+    damping = _validate_damping(damping)
+    values = _validated_result_norm_energy(energy, width)
+    mean = sum(values.tolist()) / width
+    normalized = [
+        max(1e-8, damping + (1.0 - damping) * (float(value) / mean))
+        for value in values
+    ]
+    require(all(math.isfinite(value) for value in normalized),
+            "overflow while normalizing result_norm importance")
+    with np.errstate(over="ignore", invalid="ignore"):
+        importance = np.asarray(normalized, dtype="<f4")
+    require(importance.shape == (width,) and np.isfinite(importance).all()
+            and np.all(importance > 0.0),
+            "result_norm importance is not representable as positive float32")
+    return importance
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, f"duplicate key in moments JSON: {key}")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value):
+    raise ValueError(f"non-standard JSON numeric constant: {value}")
+
+
+def _read_result_norm_moments(path: Path, *, width: int = WIDTH) -> tuple[int, np.ndarray, str, str | None]:
+    path = _regular_path(Path(path), "moments file")
+    with path.open("rb", buffering=0) as stream:
+        before = os.fstat(stream.fileno())
+        raw = stream.read()
+        after = os.fstat(stream.fileno())
+    require(_stat_key(before) == _stat_key(after) == _stat_key(path.stat()),
+            "moments file changed while reading")
+    require(len(raw) == before.st_size, "short read from moments file")
+    try:
+        document = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_json_object,
+                              parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("moments file is not valid UTF-8 JSON") from error
+    require(isinstance(document, dict), "moments JSON must be an object")
+    output = document.get("output")
+    require(isinstance(output, dict), "moments JSON must contain an output object")
+    require(set(output) == {"count", "energy"},
+            "moments output must contain exactly count and energy")
+    count = output["count"]
+    require(type(count) is int and 1 <= count <= 2_147_483_647,
+            "moments output count must be a positive Int32")
+    energy = output["energy"]
+    require(isinstance(energy, list), "moments output energy must be a rank-1 array")
+    energy_f64 = _validated_result_norm_energy(energy, width)
+    declared_source_sha = document.get("source_gguf_sha256")
+    if "source_gguf_sha256" in document:
+        require(isinstance(declared_source_sha, str),
+                "source_gguf_sha256 in moments JSON must be a string")
+        require(len(declared_source_sha) == 64
+                and all(character in "0123456789abcdef" for character in declared_source_sha),
+                "source_gguf_sha256 in moments JSON must be a lowercase SHA-256")
+    return count, energy_f64, hashlib.sha256(raw).hexdigest(), declared_source_sha
+
+
+def _check_moments_source(declared_source_sha: str | None, source_sha: str) -> None:
+    if declared_source_sha is not None:
+        require(declared_source_sha == source_sha,
+                "moments source_gguf_sha256 does not match the BF16 source GGUF")
+
+
+def _result_norm_quantization_record(count: int, damping: float,
+                                     moments_sha256: str,
+                                     importance: np.ndarray) -> dict:
+    weights = np.ascontiguousarray(importance, dtype="<f4")
+    require(weights.ndim == 1 and weights.size > 0 and np.isfinite(weights).all()
+            and np.all(weights > 0.0), "invalid result_norm importance for manifest")
+    return {
+        "importance": "result_norm",
+        "importance_method": RESULT_NORM_IMPORTANCE_METHOD,
+        "importance_count": count,
+        "importance_damping": damping,
+        "importance_moments_sha256": moments_sha256,
+        "importance_f32_sha256": hashlib.sha256(weights.tobytes()).hexdigest(),
+    }
 
 
 def _stat_key(info: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -290,8 +433,11 @@ def pack(args) -> dict:
     require(sys.byteorder == "little", "libggml Q4_K packing requires a little-endian host")
     require(1 <= args.batch_rows <= MAX_BATCH_ROWS,
             f"batch_rows must be between 1 and {MAX_BATCH_ROWS}")
-    require(args.importance in ("none", "gamma2"), "importance must be none or gamma2")
+    importance_mode, moments_path, damping = _importance_arguments(args)
     require(1 <= args.sample_rows <= ROWS, "invalid sample row count")
+    moments_data = None
+    if importance_mode == "result_norm":
+        moments_data = _read_result_norm_moments(moments_path)
     source_path = _regular_path(args.bf16, "BF16 source")
     native_path = _regular_path(args.native, "native Q6_K source")
     library_path = _regular_path(args.library, "libggml library")
@@ -315,7 +461,7 @@ def pack(args) -> dict:
     _check_tensor(native, "output.weight", GGML_TYPE_Q6_K, Q6_TENSOR_BYTES)
     source_spans = {"output.weight": (_absolute_offset(source_gguf, teacher), BF16_TENSOR_BYTES)}
     importance_tensor = None
-    if args.importance == "gamma2":
+    if importance_mode == "gamma2":
         importance_tensor = _tensor(source_gguf, "output_norm.weight")
         require(tuple(importance_tensor.dimensions) == (WIDTH,),
                 f"output_norm.weight has dimensions {importance_tensor.dimensions}, expected [{WIDTH}]")
@@ -334,12 +480,21 @@ def pack(args) -> dict:
     require(_stat_key(source_before) == _stat_key(source_path.stat())
             and _stat_key(native_before) == _stat_key(native_path.stat()),
             "a source GGUF changed during header/hash validation")
+    if moments_data is not None:
+        _, _, _, declared_source_sha = moments_data
+        _check_moments_source(declared_source_sha, source_sha)
     encoder = Q4Source(library_path)
 
     source_offset = _absolute_offset(source_gguf, teacher)
     importance = None
     importance_record = None
-    if importance_tensor is not None:
+    result_norm_record = None
+    if importance_mode == "result_norm":
+        count, energy, moments_sha256, _ = moments_data
+        importance = _result_norm_importance(energy, damping)
+        result_norm_record = _result_norm_quantization_record(
+            count, damping, moments_sha256, importance)
+    elif importance_tensor is not None:
         with source_path.open("rb") as source_file:
             require(_stat_key(os.fstat(source_file.fileno())) == _stat_key(source_before),
                     "BF16 source changed before importance extraction")
@@ -402,13 +557,16 @@ def pack(args) -> dict:
                 sha256=native_tensor_hashes["output.weight"]),
             "quantization": {
                 "algorithm": "ggml_quantize_chunk",
-                "importance": "output_norm.weight**2" if importance is not None else None,
+                "importance": ("output_norm.weight**2" if importance_tensor is not None
+                               else None if importance is None else "result_norm"),
                 "importance_tensor": importance_record,
                 "library": {"path": str(library_path), "sha256": library_sha},
                 "batch_rows": args.batch_rows,
             },
             "validation": samples,
         }
+        if result_norm_record is not None:
+            manifest["quantization"].update(result_norm_record)
         _validate_q4_payload(temp_payload, payload_sha)
         require(not manifest_path.exists() and not manifest_path.is_symlink(),
                 f"refusing to overwrite {manifest_path}")
@@ -435,7 +593,11 @@ def main() -> int:
     parser.add_argument("--library", type=Path, required=True,
                         help="local libggml-base dynamic library")
     parser.add_argument("--out-dir", type=Path, required=True)
-    parser.add_argument("--importance", choices=("none", "gamma2"), default="none")
+    parser.add_argument("--importance", choices=("none", "gamma2", "result_norm"), default="none")
+    parser.add_argument("--moments", type=Path,
+                        help="collect_activations.cr JSON; required by result_norm")
+    parser.add_argument("--damping", type=float, default=None,
+                        help="uniform imatrix damping in [0, 1] (result_norm default: 0.0)")
     parser.add_argument("--batch-rows", type=int, default=DEFAULT_BATCH_ROWS)
     parser.add_argument("--sample-rows", type=int, default=DEFAULT_SAMPLE_ROWS)
     args = parser.parse_args()

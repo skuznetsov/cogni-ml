@@ -9701,6 +9701,224 @@ evaluation and timing. The fixed control uses the non-indexed split
 head with the same budget. Refit the orders whenever the quantizer,
 checkpoint, Six body or calibration inputs change.
 
+## Calibrating the Q4_K output head with measured result_norm inputs
+
+The output projection sees a highly nonuniform input. The static
+`output_norm.weight²` control only captures the scale learned by the
+normalization layer. Use `head_moments.cr` to collect the vectors that
+actually reach `output.weight`. The hook is confined to the collector.
+It copies the same FP32 view as `result_norm` in `metal/session.cr` into
+a shared buffer immediately before projection. Generation uses the
+existing Metal kernels without tracing or a draft.
+
+The 16 original and 48 additional calibration prompts from the previous
+experiment supplied 4,003 BF16 teacher positions. Each first row follows
+the batched prompt. Each subsequent row consumes the previous BF16
+greedy token. The collector requires the expected prompt hash, teacher
+extent, position, one projection visit per row, token, EOS boundary and
+bitwise agreement of all 524,681,216 FP32 logits. It records prompt and
+teacher digests, a per-prompt hash of the vectors, and the source GGUF
+digest. An independent CPU reduction of the 49,188,864 captured bytes
+reproduced all 3,072 Float64 energies. No calibration token sequence
+matched any of the 80 evaluation prompts. All five evaluation panels
+were already used in the preceding experiment.
+
+For channel `j`, let `E[j] = sum_t result_norm[t,j]²`. Pack the BF16
+weights directly with libggml's Q4_K quantizer and the Float32 importance
+vector `max(1e-8, d + (1 - d) * E[j] / mean(E))`. The mean is across
+channels. The two settings use the measured distribution (`d=0`) and
+a half-weight uniform prior (`d=0.5`). Both retain the original Q4_K
+row stride of 1,728 bytes. The manifest records the moments and vector
+hashes, count, damping and source model. The existing `none` and
+`gamma2` modes retain their behavior.
+
+Channels 1913 and 741 account for 30.74% of the captured energy. The top
+32 account for 49.60%. Pearson correlation between the energy and
+`output_norm.weight²` is 0.192. These statistics describe this calibration
+set. They do not measure downstream quality.
+
+| Head | Mean squared weight error | Diagonal logit MSE estimate | First-position logit MSE |
+| --- | ---: | ---: | ---: |
+| Native Q6_K | 1.0291e-7 | 0.002754 | 0.003418 |
+| Q4_K, gamma² | 1.6366e-6 | 0.042593 | 0.037367 |
+| Q4_K, d=0 | 1.7117e-6 | 0.023086 | 0.022558 |
+| Q4_K, d=0.5 | 1.6415e-6 | 0.024184 | 0.023950 |
+
+The diagonal estimate weights squared reconstruction errors by the
+measured per-channel second moments, ignoring cross terms. The last
+column evaluates `(W_candidate - W_BF16) x` on the first vector of each
+of the 64 calibration prompts, averaged over the full vocabulary.
+Measured importance at zero damping increased ordinary weight error,
+yet reduced this logit error by 39.6% relative to gamma².
+
+A CPU check on those 64 first rows tested adding FP16 weight residuals
+on the most energetic input columns. Each ranking excluded that prompt.
+The Q4_K fit itself still used all 64. With zero damping, mean head-only
+KL went from 0.003711 to 0.003915 for 32 columns (29/64 lower), and to
+0.003467 for 64 columns. Original Q6_K gave 0.000437. This calibration
+diagnostic gives little support for shipping a separate correction kernel.
+
+### Full graph comparison
+
+All five new runs keep the same eight G32 Six matrices and both Dory
+passes. The all-Q4_K gamma² run isolates the effect of measuring the
+input. For the two hybrid controls `head_fixed_order.py` verifies and
+copies the preceding gamma² permutations byte for byte, changing only
+the Q4_K payload digest in each order manifest. The paired comparison
+therefore holds each protected vocabulary set fixed. These are controls
+for the old orders. A new row sensitivity fit would be a separate test.
+
+A full Q4_K head requests 226,492,416 weight bytes per decode step,
+99 MiB less than the original 330,301,440. The 16,384- and 32,768-row
+Q6_K variants request 239,468,544 and 252,444,672 weight bytes plus
+524,288 bytes of row IDs each. These are logical payloads. The hybrid
+test harness retains both source matrices in memory.
+
+Compare on 4,757 teacher-forced positions, pooling by position and
+resampling paired prompts 20,000 times. KL is measured from BF16 to
+the candidate. Lower KL and RMS are better. Top-1 counts measure
+agreement with the BF16 greedy token. The stock, original Six, lean
+and wide quality records are verified copies of the previous controls.
+All other quality scores are new. The intervals are descriptive and
+unadjusted for testing several variants.
+
+| Head and body | Top-1 matches / 4,757 | KL (nats) | RMS | KL change vs stock, 95% interval |
+| --- | ---: | ---: | ---: | ---: |
+| Stock Q4_K_M | 4,471 | 0.02626214 | 0.435589 | reference |
+| Six, original Q6_K | 4,473 | 0.02590475 | 0.433394 | -1.36% [-3.54, +0.77] |
+| Q4_K, gamma² | 4,423 | 0.02985264 | 0.482314 | +13.67% [+10.11, +17.35] |
+| Q4_K, d=0 | 4,445 | 0.02826051 | 0.453831 | +7.61% [+4.22, +10.83] |
+| Q4_K, d=0.5 | 4,446 | 0.02814002 | 0.455545 | +7.15% [+4.14, +10.17] |
+| 25% Q6_K, gamma² | 4,474 | 0.02627391 | 0.470703 | +0.04% [-2.06, +2.11] |
+| 25% Q6_K, d=0 | 4,474 | 0.02626750 | 0.448529 | +0.02% [-2.35, +2.30] |
+| 12.5% Q6_K, gamma² | 4,467 | 0.02674998 | 0.476557 | +1.86% [-0.49, +4.18] |
+| 12.5% Q6_K, d=0 | 4,472 | 0.02647813 | 0.451118 | +0.82% [-1.72, +3.24] |
+
+Against the all-Q4_K gamma² control the measured and damped heads
+reduced KL by 5.33% [3.37, 7.35] and 5.74% [4.14, 7.37] respectively.
+The difference between the two empirical fits was small. For damping
+relative to zero damping the KL change was −0.43% [−1.56, +0.76].
+Both all-Q4_K heads still lost to stock on KL and top-1.
+
+Keeping 32,768 Q6_K rows brought top-1 to 4,474 matches, three more
+than stock (difference +0.063 percentage points [−0.250, +0.371]).
+KL was 0.0204% higher and RMS was 2.97% higher. Against the same row
+set using gamma², agreement was unchanged and RMS fell by 4.71%,
+but the KL change was just −0.0244% [−0.77, +0.71].
+
+With 16,384 Q6_K rows, changing only the importance vector recovered
+five more top-1 matches than gamma². KL fell by 1.02% [0.08, 2.10]
+and RMS fell by 5.34%. Against stock the resulting KL was 0.82%
+higher, with one more top-1 match. Neither hybrid established higher
+quality than stock. The old Q6_K sets were fitted against gamma².
+Refitting them against the new payload on calibration data is a separate
+hypothesis and needs a fresh evaluation set.
+
+### Free generation and timing
+
+Each candidate reproduced its own 161 full vocabulary rows bit for bit
+on code and story in a separate Metal replay (42,205,184 FP32 logits
+per head). This tests determinism and routing. Across different heads
+the trajectories changed. The first differing zero-based code/story
+positions versus Six with the original Q6_K head were 33/18 for gamma²,
+60/18 for measured Q4_K and 122/18 for damped Q4_K. The 25% and 12.5%
+hybrids matched all 161 code tokens and first differed on story at 66
+and 18 respectively.
+
+Use one process per arm on M2 Max, one warmup and three timed 160-step
+greedy continuations of the same code prompt per series. Require three
+GPU utilization readings at or below 10% before launch and before each
+timed repeat, with no CPU utilization gate. Reconstruct active MHz
+from powermetrics residency. Admit only valid windows with at least
+1,370 MHz, 70% telemetry coverage and 70% GPU utilization. Report the
+fastest eligible wall-clock repeat for each arm, excluding the prompt.
+The timings include both passes and no drafting. These are best observed
+runs on one prompt, with arm-specific token streams.
+
+| Free code generation | Eligible / timed | Peak tokens/s | Active MHz | GPU busy | Telemetry coverage |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Stock Q4_K_M | 1 / 9 | 86.470 | 1385.80 | 100.00% | 94.73% |
+| Q4_K, gamma² | 3 / 12 | 87.176 | 1386.44 | 100.00% | 95.73% |
+| Q4_K, d=0 | 3 / 12 | 85.568 | 1383.90 | 100.00% | 88.53% |
+| Q4_K, d=0.5 | 2 / 12 | 87.406 | 1398.00 | 100.00% | 90.28% |
+| 25% Q6_K, d=0 | 3 / 6 | 86.669 | 1395.10 | 100.00% | 95.43% |
+| 12.5% Q6_K, d=0 | 1 / 6 | 84.187 | 1386.98 | 97.43% | 91.96% |
+
+Run two sweeps in opposite order within each group, then up to two
+additional series for arms without a qualifying repeat. Repeat the
+gamma² control once more because GPU command intervals covered only
+85.55% of its sole qualifying wall-clock window. Keep that observation
+in the pool. The extra series raised its measured peak from 73.903 to
+87.176 tokens/s. The stock control has only one qualifying repeat.
+
+The damped head peaked at 87.406 tokens/s, 0.231 ahead of gamma² at
+11.56 MHz higher active frequency. Both use identical matrix dimensions,
+packing density and Metal code. The different clocks, trajectories and
+small eligible samples preclude attributing that gap to the new weights.
+At the fastest point the GPU command intervals covered 99.07% of the
+11.441 ms/token wall time. Eliminating every gap with unchanged command
+durations would yield 88.23 tokens/s. Even then the graph would need to
+save another 0.224 ms of GPU time per token to reach 90.
+
+Keep the measured importance and fixed-order comparisons opt-in.
+None cleared both the speed and quality targets. The next experiment
+should fit the native Q4_K FFN and GDP projections using their own
+activation traces, then compare the original Q6_K head with the
+empirical alternatives on each fixed body and on fresh prompts.
+
+The validation run passed 30 Python tests, 30 Crystal CPU examples and
+five Metal head checks. The collector rejected duplicate prompts,
+mismatched teacher files, truncated rows and invalid token IDs before
+loading the model. The audit found no overlaps among 60 recorded driver
+processes or among 76 warmup and timed intervals.
+
+### Reproducing the calibration
+
+Run from the repository root with the BF16 and Q4_K_M GGUF paths,
+the local libggml library, Metal bridge link flags, Six selection
+directory and fresh output directory set as in the preceding experiments.
+`seed` and `extra` point to the two calibration sets. Each contains
+`prompts/*.ids` and the corresponding `teacher/*.ids.bfrows` produced
+by the BF16 screen. The following commands use Bash.
+
+```bash
+set -euo pipefail
+s=scripts/dory2_reference
+scripts/run_safe.sh "$(command -v crystal)" 300 9000 build --release \
+  "$s/head_moments.cr" --link-flags "$LINK" -o "$run/head_moments"
+pairs=()
+for panel in "$seed" "$extra"; do
+  for ids in "$panel"/prompts/*.ids; do
+    pairs+=("$ids" "$panel/teacher/$(basename "$ids").bfrows")
+  done
+done
+scripts/run_safe.sh "$run/head_moments" 1200 22000 \
+  "$DORY2_GGUF" "$run/empirical" "${pairs[@]}"
+for d in 0 5; do
+  python3 -B "$s/head_q4_pack.py" pack --bf16 "$DORY2_GGUF" \
+    --native "$DORY2_Q4_GGUF" --library "$DORY2_GGML_LIBRARY" \
+    --importance result_norm --moments "$run/empirical/moments.json" \
+    --damping "0.$d" --out-dir "$run/d$d"
+done
+for order in lean wide; do
+  python3 -B "$s/head_fixed_order.py" --original "$prior/$order" \
+    --replacement "$run/d0" --selection "$DORY2_SIX_DIR/selection.json" \
+    --destination "$run/$order"
+done
+python3 -B "$s/head_q4_pack_test.py"
+python3 -B "$s/head_fixed_order_test.py"
+python3 -B "$s/head_sensitivity_test.py"
+```
+
+For the all-Q4_K test use the existing split-head build with
+`DORY2_HEAD_Q4="$run/d0"` or `"$run/d5"`, `DORY2_HEAD_Q6_ROWS=0` and
+no order. For each indexed control use `"$run/d0"` and the rebound
+order directory with the matching Q6_K count. Unset
+`DORY2_HEAD_CALIBRATION` during scoring and timing. Recollect the
+moments if the BF16 model, prompt policy, input trace or execution
+path changes. Repeat the evaluation and timing when the payload,
+row order, body, hardware or runtime changes.
+
 ## Checks
 
 ```sh
