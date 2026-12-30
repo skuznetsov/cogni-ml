@@ -5,10 +5,13 @@ require "../src/ml/models/dory2/tokenizer"
 require "../src/ml/models/dory2/metal/ngram"
 require "../src/ml/models/dory2/metal/first_pass"
 require "../src/ml/models/dory2/metal/queued"
+require "../src/ml/models/dory2/metal/queued_p8_pages"
 
 private alias Tokenizer = ML::Dory2::Tokenizer
 private alias Session = ML::Dory2::Metal::Session
 private alias QueuedSession = ML::Dory2::Metal::QueuedSession
+private alias QueuedPagedP8Session = ML::Dory2::Metal::QueuedPagedP8Session
+private PAGED_HOT_ROWS = 1008
 private alias NgramDecoder = ML::Dory2::Metal::NgramDecoder
 private alias FirstPassDecoder = ML::Dory2::Metal::FirstPassDecoder
 
@@ -54,9 +57,13 @@ private def generate(session : Session | NgramDecoder | FirstPassDecoder, tokeni
     result = session.generate(limit)
     generated = result.ids
   else
-    token = session.append(ids, chunk)
+    token = if session.is_a?(QueuedPagedP8Session) && ids.size >= PAGED_HOT_ROWS + 32 && ids.size < session.context
+              session.append_and_freeze_p8_pages!(ids, PAGED_HOT_ROWS, wide_percent: 10, chunk: chunk)
+            else
+              session.append(ids, chunk)
+            end
     first = Time.instant
-    if session.is_a?(QueuedSession)
+    if session.is_a?(QueuedSession) || session.is_a?(QueuedPagedP8Session)
       generated = session.greedy(limit)
     else
       generated = [] of Int32
@@ -68,6 +75,10 @@ private def generate(session : Session | NgramDecoder | FirstPassDecoder, tokeni
     end
   end
   elapsed = Time.instant - first
+  if session.is_a?(QueuedPagedP8Session)
+    STDERR.puts "kv_cold_rows=#{session.cold_rows} kv_wide_pages=#{session.wide_pages.sum(&.size)} " \
+                "kv_bytes=#{session.kv_bytes} freeze_ms=#{session.freeze_seconds * 1000}"
+  end
   if result
     label = session.is_a?(FirstPassDecoder) ? "first_pass" : "ngram"
     STDERR.puts "#{label}_blocks=#{result.blocks} proposed=#{result.proposed} accepted=#{result.accepted} rollbacks=#{result.rollbacks}"
@@ -86,7 +97,8 @@ begin
   lut8 = nil
   loops, context, requested_chunk, limit = 2, 4096, nil, 32
   warmup, repeat = 1, 3
-  bench = chat = show_ids = strict_prefill = ngram = first_pass = queued = false
+  bench = chat = show_ids = strict_prefill = ngram = first_pass = queued = paged_p8 = false
+  prepare_sparse = true
   thinking = true
   prompt = ids = continuation = messages = prompt_file = ids_file = nil
   parser = OptionParser.new do |p|
@@ -107,6 +119,8 @@ begin
     p.on("--tokens N", "Maximum generated tokens including EOS (default 32)") { |v| limit = v.to_i }
     p.on("--greedy", "Greedy decoding (the only supported mode)") { }
     p.on("--queued", "Queue one greedy successor on Metal (Q4_K_M only)") { queued = true }
+    p.on("--no-sparse-down", "Skip the additional sparse FFN weight cache with --queued") { prepare_sparse = false }
+    p.on("--paged-p8", "Experimental --queued KV compression (10% Wide, keep at least #{PAGED_HOT_ROWS} recent rows in FP16)") { paged_p8 = true }
     p.on("--ngram", "Draft repeated text and verify up to eight rows with the greedy target") { ngram = true }
     p.on("--first-pass", "Draft from the target's first loop and verify with the remaining loops (L=2..4)") { first_pass = true }
     p.on("--print-ids", "Print prompt and completion IDs to stderr") { show_ids = true }
@@ -133,6 +147,8 @@ begin
   raise ArgumentError.new("--ngram requires free-running generation") if bench && ngram
   raise ArgumentError.new("--first-pass requires free-running generation") if bench && first_pass
   raise ArgumentError.new("Choose either --ngram or --first-pass") if ngram && first_pass
+  raise ArgumentError.new("--paged-p8 requires --queued") if paged_p8 && !queued
+  raise ArgumentError.new("--no-sparse-down requires --queued") unless prepare_sparse || queued
   if queued && (bench || strict_prefill || ngram || first_pass)
     raise ArgumentError.new("--queued requires free-running Q4_K_M greedy without --strict-prefill or drafting")
   end
@@ -146,8 +162,10 @@ begin
                   FirstPassDecoder.new(weights, loops, context, strict_prefill: strict_prefill)
                 elsif ngram
                   NgramDecoder.new(weights, loops, context, strict_prefill: strict_prefill)
+                elsif paged_p8
+                  QueuedPagedP8Session.new(weights, loops, context, prepare_sparse: prepare_sparse)
                 elsif queued
-                  QueuedSession.new(weights, loops, context)
+                  QueuedSession.new(weights, loops, context, prepare_sparse: prepare_sparse)
                 else
                   Session.new(weights, loops, context, strict_prefill: strict_prefill)
                 end
@@ -155,7 +173,8 @@ begin
         chunk = requested_chunk.nil? ? session.default_chunk : requested_chunk.not_nil!
         format = weights.inspector.quantized? ? "Q4_K_M" : "BF16"
         format += "+LUT8" if lut8
-        STDERR.puts "weights=#{format} loops=#{loops} context=#{context} chunk=#{chunk} strict_prefill=#{strict_prefill} kv=per_loop/f16 load_ms=#{(Time.instant - started).total_milliseconds} " \
+        kv = paged_p8 ? "per_loop/paged_p8_if_eligible" : "per_loop/f16"
+        STDERR.puts "weights=#{format} loops=#{loops} context=#{context} chunk=#{chunk} strict_prefill=#{strict_prefill} kv=#{kv} load_ms=#{(Time.instant - started).total_milliseconds} " \
                     "metal_allocated_bytes=#{ML::Metal::Device.instance.current_allocated_size}"
         if bench
           benchmark(session.as(Session), ids.not_nil!, continuation.not_nil!, chunk, warmup, repeat)

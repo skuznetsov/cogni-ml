@@ -85,6 +85,9 @@ display. Full IDs remain available. Sampling and tool calls are unsupported.
 For Q4_K_M, `--queued` enables [queued greedy](#queued-greedy-on-metal).
 The GPU consumes the selected ID directly for the next step while the
 host checks the previous result. This uses an additional state bank.
+Add [`--paged-p8`](#queued-decode-with-paged-p8-kv) to compress a
+long prompt after prefill. With either queued mode, `--no-sparse-down`
+skips the additional sparse FFN weight cache.
 
 For an L=2 Q4_K_M checkpoint, `--lut8 FILE` enables an experimental
 [per-matrix FFN bundle](dory2_activation_quant.md#per-matrix-lut8-selection-at-the-ffn-output).
@@ -2689,6 +2692,84 @@ six failed telemetry validation and only one met the 1,370 MHz floor
 with at least 70% coverage and utilization. Weighted K reached 42.95
 tokens/s at 1,372.3 MHz (79.2% busy, 96.9% coverage). No matched
 speed comparison passed. This timing excludes selection and packing.
+
+### Queued decode with paged P8 KV
+
+[`QueuedPagedP8Session`](../src/ml/models/dory2/metal/queued_p8_pages.cr)
+shares the single-successor queue with `QueuedSession`. Both passes still
+run for each token. The next command reads the previous strict argmax on
+the GPU. Checkpoints bind the active GDP, history and logits buffers at
+each save and restore, then restore the strict head from the saved logits.
+This covers odd as well as even numbers of bank swaps. The immutable
+prefix is shared across replays. Block verification is disabled.
+
+Use `--queued --paged-p8` on Q4_K_M for the experimental `pages10`
+policy. The CLI freezes whole 32-row pages after FP16 prefill, preserves
+position zero exactly and keeps at least 1,008 recent rows in FP16.
+The last eight prompt queries rank upgrades to Wide. The ordinary
+10% budget and mandatory-page rules still apply. Fewer than 1,040 prompt
+tokens or no room for a successor leave the entire cache in FP16.
+Check `kv_cold_rows`, `kv_wide_pages`, `kv_bytes` and `freeze_ms` on stderr.
+
+Pass `prepare_sparse: false` with fresh weights to skip building the
+optional FFN down cache. An already prepared cache belongs to the
+weights and remains available to every session using them. The CLI
+equivalent is `--no-sparse-down`. The page plan is independent of this
+choice. Generation stops at EOS and includes the prediction from prefill.
+The benchmark uses `greedy_steps` to time exactly N successor commands,
+excluding the prefill prediction and continuing through EOS.
+
+Build [bench_p8_pages](../scripts/dory2_reference/bench_p8_pages.cr)
+in release mode as above. Run each arm in a fresh process with the same
+GGUF, IDs and idle guard. The four decoder choices independently toggle
+queueing and weight preparation. The default remains `scalar`. Set
+`RUN` to the directory containing the binary and `IDS` to a comma-separated
+file. Each output directory must be new.
+
+```sh
+for decoder in scalar sparse queued-dense queued; do
+  scripts/run_safe.sh "$RUN/bench_p8_pages" 600 21000 --decode="$decoder" --length=4096 --warmup pages10 "$IDS" "$RUN/$decoder" 3 128
+done
+scripts/run_safe.sh "$RUN/bench_p8_pages" 600 21000 --decode=queued --length=4096 --warmup fp16 "$IDS" "$RUN/fp16" 3 128
+python3 -B scripts/dory2_reference/compare_p8_decoders.py "$IDS" "$RUN/fp16" "$RUN/queued" "$RUN/scalar" "$RUN/sparse" "$RUN/queued-dense"
+```
+
+`--length` includes 16 held-out IDs. The 128-step runs reserve 112
+additional KV positions. Warmup replays up to 32 steps from a checkpoint.
+The benchmark checks the packed decoder against the CPU implementation,
+then records suffix logits, final logit digests and Metal buffer counters
+outside timing. The [comparison script](../scripts/dory2_reference/compare_p8_decoders.py)
+requires matched FP16 and paged decoders, checks the input and suffix
+digests and compares additional same-policy runs exactly.
+
+On M2 Max, two loops, Q4_K_M and 21 sparse FFN down matrices, the
+following paired queued runs reproduced all 128 FP16 successors and
+all 16 held-out top-1 predictions per prompt. KL is the mean over the
+held-out distributions relative to FP16 KV with the same weights.
+
+| Evaluation IDs | Prefix | FP16 / paged KV MiB | FP16 / paged live MiB | FP16 / paged peak MiB | KL in micronats |
+|---|---:|---:|---:|---:|---:|
+| Russian 4,096 | 4,080 | 147.94 / 101.43 | 3,884.11 / 3,837.60 | 3,886.70 / 4,067.37 | 0.331 |
+| C++ 16,384 | 16,368 | 579.94 / 347.12 | 4,316.11 / 4,083.28 | 4,318.70 / 4,870.77 | 5.699 |
+
+The live and peak figures count tracked Metal buffer bytes, including
+weights and checkpoint storage. Physical residency can differ. Peak
+includes the original FP16 allocation until every page has been packed
+successfully and excludes diagnostic unpacking. On the 4K case all four
+paged decoders matched on plans, packed and decoded digests, suffix
+logits, 128 successors and final FP32 logits. The queue added 30.39 MiB.
+Skipping sparse preparation reduced queued live bytes by 700.05 MiB to
+3,137.55 MiB. The 16K pair tests KV precision with the queue enabled.
+These two prompts do not establish general quality equivalence.
+
+All 21 timed replays on battery fell below 1,370 MHz (739–822 MHz).
+No speed comparison qualified. A separate 16-step counter capture
+at 4K attributed 20.4% of the sampled paged passes and 8.5% of the
+sampled FP16 passes to attention including KV append and reduction.
+Each arm covered 144 attention visits. Added encoder boundaries increased
+command GPU time by factors of 1.62 and 1.89 respectively. Those shares
+are diagnostic only. Recheck both throughput and attribution under load
+on external power before choosing a faster default.
 
 ## Prefill acceptance criteria
 

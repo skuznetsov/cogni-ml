@@ -12,11 +12,7 @@ module ML::Dory2::Metal
     def initialize(weights : Weights, loops : Int32, context : Int32, *, strict_prefill : Bool = false)
       super(weights, loops, context, strict_prefill: strict_prefill)
       begin
-        @gdp.each do |block|
-          @checkpoint_buffers << block.state << block.history
-        end
-        @checkpoint_buffers << @scratch[:logits].buffer
-        bytes = @checkpoint_buffers.sum(0_i64, &.size)
+        bytes = bind_checkpoint_buffers
         raise ArgumentError.new("Dory2 checkpoint exceeds the Metal blit limit") if bytes > Int32::MAX
         @checkpoint = ML::MetalBuffer.new(bytes, ML::StorageMode::Private)
       rescue ex
@@ -42,6 +38,7 @@ module ML::Dory2::Metal
       ensure_live!
       raise IO::Error.new("Dory2 checkpoint already active") if @saved_position
       raise IO::Error.new("Dory2 checkpoint requires a nonempty prefix") if @position == 0
+      refresh_checkpoint_buffers!
       copy_checkpoint(restore: false)
       @saved_position = @position
     end
@@ -57,10 +54,12 @@ module ML::Dory2::Metal
       raise IO::Error.new("Dory2 checkpoint is beyond the frontier") if position > @position
       @saved_position = nil
       @poisoned = true
+      refresh_checkpoint_buffers!
       copy_checkpoint(restore: true)
       @position = position
       @trace_valid = false
       @prediction_count = 0
+      after_checkpoint_restore!
       @poisoned = false
     end
 
@@ -84,6 +83,23 @@ module ML::Dory2::Metal
           offset += bytes
         end
       end
+    end
+
+    protected def bind_checkpoint_buffers : Int64
+      @checkpoint_buffers.clear
+      @gdp.each do |block|
+        @checkpoint_buffers << block.state << block.history
+      end
+      @checkpoint_buffers << @scratch[:logits].buffer
+      @checkpoint_buffers.sum(0_i64, &.size)
+    end
+
+    # Double-buffered sessions can change the active bank between calls.
+    # Subclasses may rebuild these references before copying a checkpoint.
+    protected def refresh_checkpoint_buffers! : Nil
+    end
+
+    protected def after_checkpoint_restore! : Nil
     end
   end
 end

@@ -1,36 +1,37 @@
 require "./session"
 
 module ML::Dory2::Metal
-  # Keep at most one unvalidated successor on the same serial Metal queue.
-  # Activations are transient. Only GDP, the head and the logits need two
-  # banks. KV entries beyond the confirmed position are causally invisible.
-  class QueuedSession < Session
+  # The queued decoder is shared by dense and paged sessions. It owns the
+  # second GDP/head/logits bank and keeps the ordinary single-token path intact.
+  module QueuedDecode
     private alias Head = ML::GGUF::Qwen4::Metal::StrictArgmax
     @other_gdp = [] of GDPBlock
     @other_head : Head?
     @other_logits : View?
 
-    def initialize(weights : Weights, loops : Int32 = 2, context : Int32 = 4096)
-      raise ArgumentError.new("Queued Dory2 requires Q4_K_M weights") unless weights.inspector.quantized?
-      super(weights, loops, context)
+    private def initialize_queued_decode!(prepare_sparse : Bool) : Nil
       begin
         @layout.state_slots.times { @other_gdp << GDPBlock.new(fused: true) }
         @other_head = Head.new(131072)
         @other_logits = View.new(ML::MetalBuffer.new(131072_i64 * 4))
-        @weights.prepare_sparse_down
+        @weights.prepare_sparse_down if prepare_sparse
       rescue ex
         close
         raise ex
       end
     end
 
-    def close : Nil
+    private def close_queued_decode! : Nil
       @other_gdp.each(&.close)
       @other_gdp.clear
       @other_head.try &.close
       @other_head = nil
       @other_logits.try &.buffer.release
       @other_logits = nil
+    end
+
+    def close : Nil
+      close_queued_decode!
       super
     end
 
@@ -62,41 +63,78 @@ module ML::Dory2::Metal
       first = @argmax.not_nil!.read
       ids = [first]
       return ids if limit == 1 || first.in?(2, 11)
+      ids.concat(queued_successors(limit - 1, stop_at_eos: true))
+    end
+
+    # Return exactly the requested number of successors after the current
+    # prefill prediction. EOS is an ordinary token for fixed-count replay.
+    def greedy_steps(steps : Int32) : Array(Int32)
+      ensure_live!
+      raise ArgumentError.new("Invalid queued Dory2 step count") if steps < 0
+      return [] of Int32 if steps == 0
+      raise IO::Error.new("No Dory2 output") if @position == 0
+      unless steps <= @context - @position
+        raise ArgumentError.new("Queued Dory2 step count exceeds context")
+      end
+      queued_successors(steps, stop_at_eos: false)
+    end
+
+    private def queued_successors(steps : Int32, *, stop_at_eos : Bool) : Array(Int32)
+      ids = [] of Int32
+      return ids if steps == 0
+
       @poisoned = true
       @trace_valid = false
-      current = queue_step(@position)
+      current = nil.as(ML::Metal::CommandBuffer?)
       ahead = nil.as(ML::Metal::CommandBuffer?)
       begin
+        current = queue_step(@position)
         loop do
           ready = @argmax.not_nil!
-          ahead = queue_step(@position + 1) if ids.size + 1 < limit
-          @gpu_seconds += current.wait_gpu_elapsed_seconds? || 0.0
+          ahead = queue_step(@position + 1) if ids.size + 1 < steps
+          @gpu_seconds += current.not_nil!.wait_gpu_elapsed_seconds? || 0.0
           id = ready.read
           @position += 1
           ids << id
-          break unless pending = ahead
-          if id.in?(2, 11)
-            # Discard the completed suffix without validating its prediction.
-            @gpu_seconds += pending.wait_gpu_elapsed_seconds? || 0.0
-            flip
-            break
+          unless stop_at_eos && id.in?(2, 11)
+            break unless pending = ahead
+            current = pending
+            ahead = nil
+            next
           end
-          current = pending
-          ahead = nil
+
+          if pending = ahead
+            @gpu_seconds += pending.wait_gpu_elapsed_seconds? || 0.0
+            ahead = nil
+            # Drop the queued successor's bank and restore the just-validated
+            # frontier before returning the EOS token.
+            flip
+          end
+          break
         end
         @poisoned = false
         ids
       ensure
-        # A failed encode or a non-finite result must not leave GPU work
-        # accessing bank storage when the caller resets or closes the session.
         begin
-          current.wait unless current.completed?
+          if pending = current
+            pending.wait unless pending.completed?
+          end
         ensure
           if pending = ahead
             pending.wait unless pending.completed?
           end
         end
       end
+    end
+  end
+
+  class QueuedSession < Session
+    include QueuedDecode
+
+    def initialize(weights : Weights, loops : Int32 = 2, context : Int32 = 4096, *, prepare_sparse : Bool = true)
+      raise ArgumentError.new("Queued Dory2 requires Q4_K_M weights") unless weights.inspector.quantized?
+      super(weights, loops, context)
+      initialize_queued_decode!(prepare_sparse)
     end
   end
 end

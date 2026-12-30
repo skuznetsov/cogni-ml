@@ -3,13 +3,12 @@
 require "digest/sha256"
 require "json"
 require "../../src/ml/models/dory2/metal/p8_session"
-require "../../src/ml/models/dory2/metal/p8_pages_session"
+require "../../src/ml/models/dory2/metal/queued_p8_pages"
 require "../../src/ml/metal/process_lease"
 
 private alias Dory = ML::Dory2::Metal
-private PREFIX = 4080
-private COLD   = 3072
 private SUFFIX =   16
+private HOT    = 1008
 
 module ML::Dory2::Metal
   class PagedP8Session
@@ -58,14 +57,42 @@ private def idle!
   end
 end
 
-private def read_ids(path : String) : Array(Int32)
-  ids = File.read(path).strip.split(',').map(&.to_i).first(PREFIX + SUFFIX)
-  raise "Expected 4096 valid IDs" unless ids.size == PREFIX + SUFFIX && ids.all?(&.in?(0...131072))
+private def read_ids(path : String, length : Int32) : Array(Int32)
+  ids = File.read(path).strip.split(',').map(&.to_i).first(length)
+  raise "Expected #{length} valid IDs" unless ids.size == length && ids.all?(&.in?(0...131072))
   ids
 end
 
-raise "Usage: bench_p8_pages fp16|p8|pagesN|uniformN|projectedN|massN|hybridNxR|spreadNxR|queryNxR IDS_FILE NEW_DIR [REPS] [STEPS] [ALTERNATE_IDS ...]" unless ARGV.size >= 3
+private def successors(session : Dory::CheckpointSession, token : Int32, steps : Int32) : Array(Int32)
+  return session.greedy_steps(steps) if session.is_a?(Dory::QueuedPagedP8Session)
+  Array(Int32).new(steps) { token = session.append([token]) }
+end
+
+private def logit_digest(session : Dory::CheckpointSession) : String
+  logits = session.logits
+  raise "Invalid output row" unless logits.size == 131072 && logits.all?(&.finite?)
+  Digest::SHA256.hexdigest(Slice.new(logits.to_unsafe, logits.size).to_unsafe_bytes)
+end
+
+decoder = "scalar"
+length = 4096
+warmup = false
+while (arg = ARGV.first?) && arg.starts_with?("--")
+  case arg
+  when /\A--decode=(scalar|sparse|queued|queued-dense)\z/ then decoder = $1
+  when /\A--length=(\d+)\z/                               then length = $1.to_i
+  when "--warmup"                                         then warmup = true
+  else                                                         raise "Invalid option #{arg}"
+  end
+  ARGV.shift
+end
+raise "Usage: bench_p8_pages [--decode=scalar|sparse|queued|queued-dense] [--length=N] [--warmup] fp16|p8|pagesN|uniformN|projectedN|massN|hybridNxR|spreadNxR|queryNxR IDS_FILE NEW_DIR [REPS] [STEPS] [ALTERNATE_IDS ...]" unless ARGV.size >= 3
 mode, path, folder = ARGV.first(3)
+raise "Expected a page-aligned evaluation length" unless length.in?(4096..Dory::Session::MAX_CONTEXT) && length % 32 == 0
+queued = decoder.in?("queued", "queued-dense")
+raise "Queued decode requires FP16 or paged P8" if queued && mode == "p8"
+prefix = length - SUFFIX
+cold = prefix - HOT
 reps = ARGV[3]?.try(&.to_i) || 0
 steps = ARGV[4]?.try(&.to_i) || 128
 reconstruction = 0
@@ -86,18 +113,18 @@ percent = if match = /\A(?:pages|uniform|projected|mass)(\d{1,3})\z/.match(mode)
           else
             raise "Invalid mode"
           end
-raise "Invalid page budget or run length" unless percent.in?(0..100) && reps >= 0 && steps.in?(1..(Dory::Session::MAX_CONTEXT - PREFIX))
-ids = read_ids(path)
+raise "Invalid page budget or run length" unless percent.in?(0..100) && reps >= 0 && steps.in?(1..(Dory::Session::MAX_CONTEXT - prefix))
+ids = read_ids(path, length)
 ids_hash = Digest::SHA256.hexdigest(ids.join(","))
 suffixes = {ids_hash => ids.last(SUFFIX)}
 ARGV.skip(5).each do |alternate|
-  other = read_ids(alternate)
-  raise "Alternate prompt differs before the checkpoint" unless ids.first(PREFIX) == other.first(PREFIX)
+  other = read_ids(alternate, length)
+  raise "Alternate prompt differs before the checkpoint" unless ids.first(prefix) == other.first(prefix)
   key = Digest::SHA256.hexdigest(other.join(","))
   raise "Duplicate evaluation suffix" if suffixes.has_key?(key)
   suffixes[key] = other.last(SUFFIX)
 end
-context = PREFIX + Math.max(steps, SUFFIX)
+context = prefix + Math.max(steps, SUFFIX)
 Dir.mkdir(folder)
 STDOUT.sync = true
 lease = ML::Metal::ProcessLease.acquire
@@ -105,20 +132,26 @@ begin
   weights = Dory::Weights.new(ENV["DORY2_Q4_GGUF"])
   begin
     raise "Expected Dory2 Q4_K_M" unless weights.inspector.quantized?
-    session = case mode
-              when "fp16" then Dory::CheckpointSession.new(weights, 2, context)
-              when "p8"   then Dory::P8Session.new(weights, 2, context)
-              else             Dory::PagedP8Session.new(weights, 2, context)
+    weights.prepare_sparse_down if decoder == "sparse"
+    session = if queued
+                Dory::QueuedPagedP8Session.new(weights, 2, context, prepare_sparse: decoder == "queued")
+              elsif mode == "fp16"
+                Dory::CheckpointSession.new(weights, 2, context)
+              elsif mode == "p8"
+                Dory::P8Session.new(weights, 2, context)
+              else
+                Dory::PagedP8Session.new(weights, 2, context)
               end
     begin
+      sparse_layers = session.layout.layers.map(&.physical).uniq.select { |i| weights.sparse_down?("blk.#{i}.ffn_down.weight") }
       idle!
       started = Time.instant
-      prompt = ids.first(PREFIX)
+      prompt = ids.first(prefix)
       freeze_seconds = 0.0
       selection_seconds = 0.0
       plans = [] of Array(Int32)
-      first = if session.is_a?(Dory::PagedP8Session)
-                token = session.append_and_freeze_p8_pages!(prompt, PREFIX - COLD,
+      first = if session.is_a?(Dory::PagedP8Session) && mode != "fp16"
+                token = session.append_and_freeze_p8_pages!(prompt, HOT,
                   wide_percent: percent, uniform: mode.starts_with?("uniform"),
                   reconstruction_percent: reconstruction, stratified: mode.starts_with?("spread"),
                   query_weighted: query_weighted, key_ranking: key_ranking)
@@ -130,21 +163,23 @@ begin
                 token = session.append(prompt)
                 if session.is_a?(Dory::P8Session)
                   freeze = Time.instant
-                  session.freeze_p8!(PREFIX - COLD, refine: true)
+                  session.freeze_p8!(HOT, refine: true)
                   freeze_seconds = (Time.instant - freeze).total_seconds
                 end
                 token
               end
       total_seconds = (Time.instant - started).total_seconds
-      raise "Unexpected prefill length" unless session.position == PREFIX
+      # Exclude diagnostic unpack buffers and teacher-forced readback from
+      # the high-water mark of the actual prefill and freeze path.
+      prefill_peak_bytes = ML::MetalBuffer.stats[:peak_bytes]
+      raise "Unexpected prefill length" unless session.position == prefix
       bytes = case session
               when Dory::P8Session, Dory::PagedP8Session then session.kv_bytes
               else                                            context.to_i64 * 9 * Dory::Ops::KV_BYTES_PER_TOKEN
               end
       puts "mode=#{mode} bytes=#{bytes} wide=#{plans.sum(&.size)} freeze_s=#{freeze_seconds} prefill_plus_freeze_s=#{total_seconds}"
-      prefill_logits = session.logits
-      prefill_sha = Digest::SHA256.hexdigest(Slice.new(prefill_logits.to_unsafe, prefill_logits.size).to_unsafe_bytes)
-      cold_sha = session.is_a?(Dory::PagedP8Session) ? session.audit_pages(folder) : [] of String
+      prefill_sha = logit_digest(session)
+      cold_sha = session.is_a?(Dory::PagedP8Session) && session.cold_rows > 0 ? session.audit_pages(folder) : [] of String
       packed_sha = session.is_a?(Dory::PagedP8Session) ? session.packed_digests : [] of String
       # Reuse the same packed bytes and recurrent state across suffixes.
       hashes = {} of String => String
@@ -162,28 +197,40 @@ begin
         session.restore_checkpoint
         hashes[key] = Digest::SHA256.hexdigest(File.read(output))
       end
-      timings = [] of NamedTuple(start_ns: Int64, end_ns: Int64, tps: Float64)
+      timings = [] of NamedTuple(start_ns: Int64, end_ns: Int64, tps: Float64, gpu_seconds: Float64)
       greedy = [] of Int32
-      reps.times do |rep|
+      final_sha = nil.as(String?)
+      warm = [] of Int32
+      if warmup
         session.save_checkpoint
-        generated = Array(Int32).new(steps)
-        token = first
+        warm = successors(session, first, Math.min(steps, 32))
+        session.restore_checkpoint
+      end
+      live_bytes = ML::MetalBuffer.stats[:live_bytes]
+      reps.times do |rep|
+        raise "Checkpoint output changed" unless session.position == prefix && logit_digest(session) == prefill_sha
+        session.save_checkpoint
         idle!
+        gpu_start = session.gpu_seconds
         start = raw_ns
-        steps.times do
-          token = session.append([token])
-          generated << token
-        end
+        generated = successors(session, first, steps)
         finish = raw_ns
-        raise "Non-reproducible greedy continuation" unless rep == 0 || generated == greedy
+        gpu_seconds = session.gpu_seconds - gpu_start
+        raise "Unexpected decode frontier" unless generated.size == steps && session.position == prefix + steps
+        digest = logit_digest(session)
+        raise "Warmup disagrees with decode" unless generated.first(warm.size) == warm
+        raise "Non-reproducible greedy continuation" unless rep == 0 || (generated == greedy && digest == final_sha)
         greedy = generated
+        final_sha = digest
         session.restore_checkpoint
         tps = steps * 1e9 / (finish - start)
-        timings << {start_ns: start, end_ns: finish, tps: tps}
+        timings << {start_ns: start, end_ns: finish, tps: tps, gpu_seconds: gpu_seconds}
         puts "rep=#{rep} steps=#{steps} start=#{start} end=#{finish} tps=#{tps}"
       end
       query_rows = percent > 0 && (reconstruction < 100 || query_weighted) ? 8 : 0
-      result = {mode: mode, context: context, prefix: PREFIX, cold: COLD, query_rows: query_rows, steps: steps,
+      result = {mode: mode, context: context, prefix: prefix, cold: cold, query_rows: query_rows, steps: steps,
+                decoder: decoder, sparse_layers: sparse_layers, live_bytes: live_bytes, prefill_peak_bytes: prefill_peak_bytes,
+                warmup_steps: warm.size, final_logits_sha256: final_sha,
                 reconstruction_percent: reconstruction, stratified: mode.starts_with?("spread"), query_weighted: query_weighted,
                 key_ranking: key_ranking.try(&.to_s),
                 ids_sha256: ids_hash, prefill_sha256: prefill_sha,
