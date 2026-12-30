@@ -1499,6 +1499,105 @@ BF16 weights on 128/128 Python rows. Python NLL remained 0.08676305 for
 P8, 0.08675290 for FP16 KV and 0.08196752 for BF16. The cache formats
 still produce different logits.
 
+### Cross-loop KV residuals at a fixed attention error
+
+On the M2 Max with Q4_K_M and two loops, independent refined P8 was
+smaller than every uniform residual configuration that met its error
+limits on both held-out prompts. This is an offline test of three recurrent
+layers. It leaves the production cache policy unchanged.
+
+The [capture probe](../scripts/dory2_reference/capture_kv_pairs.cr) records
+both visits to physical layers 19, 26 and 33. Each of four prompts has
+4,096 IDs, a prefill of 4,080 and 16 teacher-forced single-token appends.
+The instrumented and ordinary passes produced bitwise identical logits on
+all 64 appends. The prefix of 3,072 rows is cold. The remaining 1,024 rows
+are FP16, with 1,009 through 1,024 visible at the scored positions.
+
+The [packer](../scripts/dory2_reference/pack_kv_pairs.cr) encodes the
+second visit in native refined P8, decodes it to FP16, then subtracts
+that reconstruction from the first visit in FP32. It restores the first
+visit by adding the decoded residual and rounding to FP16. The
+[experimental codec](../scripts/dory2_reference/kv_residual_codec.cr)
+uses Gaussian QBit planes for each 128-channel K or V vector. P2 and P3
+extend the Gaussian prefix table with conditional normal means. P4 uses
+the existing table. Each vector costs `8 + 16*p + 3*n` bytes for FP32
+moments, p planes and n largest-error exceptions (channel and FP16
+residual). Refined P8 used Compact throughout, at 144 bytes per vector.
+
+The [scorer](../scripts/dory2_reference/kv_residual.py) holds queries fixed,
+applies causal masking and computes GQA in Float64. The reference with
+unmodified KV agreed with captured Metal to relative L2 below 3.75e-7.
+Each layer must independently meet the P8 sum of squared output errors
+before the output projection, on each held-out prompt. The table pools
+relative L2 over the three first visits for readability. Both visits are
+charged for all six slots, including 24 MiB of hot rows. Three unrelated
+slots, allocator padding and staging are excluded.
+
+| First visit, second in P8 | Six slots (MiB) | Russian error | C++ error | All six limits met |
+|---|---:|---:|---:|:---:|
+| Independent P8 | 64.500 | 0.2065% | 0.3403% | yes |
+| P2 residual | 49.875 | 17.6532% | 41.3665% | no |
+| P3 residual | 52.125 | 13.0651% | 29.2529% | no |
+| P4 residual | 54.375 | 9.7617% | 19.8557% | no |
+| P4 with 16 exceptions | 61.125 | 0.5605% | 1.1446% | no |
+| P4 with 24 exceptions | 64.500 | 0.4572% | 0.9262% | no |
+| P4 with 64 exceptions | 81.375 | 0.2196% | 0.4119% | no |
+| P4 with 80 exceptions | 88.125 | 0.1420% | 0.2751% | yes |
+
+The main sweep used 0, 4, 16, 32, 64, 96, 112 and 120 exceptions.
+For each direction a discrete search on English and Python minimized
+bytes per layer under its pooled P8 error bound. Each KV head controls
+three disjoint query heads, so squared errors add exactly over KV heads
+at this boundary. Choices included P8 and FP16 fallback. A mixed layer
+costs eight additional selector bytes. Both directions chose P8 for
+all 24 heads. Allowing P4 on just K or V with 0, 4, 16 or 32 exceptions
+also selected all P8. On C++ the first-visit P4 residual alone gave
+16.5753% when applied only to K and 1.6927% only to V, with the other
+operand in P8.
+
+Follow-up checks at 24 and 80 exceptions used the two held-out prompts
+without retraining the policies. Among measured uniform settings,
+P4 with 80 corrections was the smallest passing first-visit residual.
+The reverse direction first passed by size at P3 with 112 corrections
+and 99.375 MiB. Intermediate correction counts remain untested.
+
+To reproduce, build the bridge and set `link` and `DORY2_Q4_GGUF` as in
+[Full attention through 256K](#full-attention-through-256k). Set `D` to
+a fresh working directory containing the four named comma-separated ID
+files. Use 4,096 or more IDs per file. Run each Metal process separately
+on an idle GPU. The scorer needs Python 3 and NumPy.
+
+```sh
+s=scripts/dory2_reference
+for tool in capture_kv_pairs kv_attention_replay; do
+  scripts/run_safe.sh "$(command -v crystal)" 300 10000 build "$s/$tool.cr" \
+    --release --link-flags "$link" -o "$D/$tool"
+done
+scripts/run_safe.sh "$(command -v crystal)" 240 10000 build "$s/pack_kv_pairs.cr" \
+  --release -o "$D/pack"
+for name in english python russian cpp; do
+  scripts/run_safe.sh "$D/capture_kv_pairs" 200 16000 "$D/$name.ids" "$D/$name" 16
+  scripts/run_safe.sh "$D/pack" 480 8192 "$D/$name" "$D/$name/packed" \
+    3072 0,4,16,32,64,96,112,120
+  python3 -B "$s/kv_residual.py" score "$D/$name" "$D/$name/packed" 3072 \
+    --emit "$D/$name/replay" > "$D/$name.json"
+done
+python3 -B "$s/kv_residual.py" fit "$D/english.json" "$D/python.json" > "$D/policy.json"
+python3 -B "$s/kv_residual.py" report "$D/policy.json" "$D/russian.json" "$D/cpp.json"
+scripts/run_safe.sh "$D/kv_attention_replay" 240 16000 "$D/cpp/replay/p8" --batches 320 --reps 3
+```
+
+Use a fresh packing directory for `--reverse`, add `--split-p4` to scoring
+for separate K/V choices, or use counts `0,24,80` for the follow-up.
+The [Metal replay](../scripts/dory2_reference/kv_attention_replay.cr)
+takes already reconstructed FP16 rows. The intact C++ replay reproduced
+all three attention outputs bit for bit. All 24 final samples across eight
+variants passed the 1370 MHz, 70% busy and 70% clock coverage filters
+after three idle readings at or below 10%. The replay checks the arithmetic
+of append and attention. It excludes codec execution, cross-layer feedback
+and generated-token quality. No resident KV savings or throughput gain
+is inferred.
+
 ## Prefill acceptance criteria
 
 Compare repeated warm end-to-end prefill latency on the same BF16 file, IDs,
