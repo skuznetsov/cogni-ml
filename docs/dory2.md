@@ -5895,6 +5895,45 @@ boundaries leave the speed difference inconclusive. SG8 remains
 opt-in and the 1050–1100 tok/s goal remains open. Recheck after
 changes to Metal, the device, checkpoint, packing or scheduling.
 
+### Shared activations and weight lookahead on M2 Max
+
+Build with `-Ddory2_pp_stage` to try a K32 loop in the six packed
+64-channel by 128-token prefill pipelines. Each of 512 workers stages
+four weights and eight FP32 activations. Two SIMD groups use each
+activation for different output channels. The workgroup uses 8 KiB
+for weights and 16 KiB for activations. Between the two K16 products
+each worker decodes the next four weights into a private vector,
+skipping the last lookahead. Each accumulator keeps its original K8
+order. This schedule allows overlap, but the timing data cannot show
+whether Metal actually overlapped the instructions.
+
+The direct K128 path stays on by default. Sharing halves logical
+activation loads per tile, while the number of group barriers rises
+from 48 to 191 at K=3072 and from 192 to 767 at K=12288. The staged
+build requires both SIMD columns in one workgroup and rejects
+`-Ddory2_pp_sg8`. The existing 64-token fallback remains available.
+
+For PP2048, the best staged pass reached 619.69 tok/s at 1395.70 MHz,
+32.76% below the same source with staging disabled (921.67 tok/s at
+1384.10 MHz). Five of six passes qualified in each build. The original
+`d396ae87` reached 920.72 tok/s at 1383.89 MHz. The closest prototype
+assigned all 64 channels and eight tokens to each SIMD group and read
+activations directly. It reached 892.67 tok/s at 1383.57 MHz, falling
+to 783.94 at 1393.03 MHz with early loads of packed weights. Across
+11 builds, 36 of 60 measured passes qualified. Each series ran alone
+after three GPU samples at or below 10%, with the same idle check
+before each measured pass. Both primary peaks cleared 1370 MHz with
+all four clock margins (0, 25, 50 and 100 ms). The 1050–1100 tok/s
+goal remains open.
+
+All 44 projection digests matched the original build. The staged
+replay matched 46,792,704 finite Q4_K_M logits across 357 rows through
+position 4096. The default, staged and SG8 builds each passed the 14
+quantized Metal examples. A PP2048 trace reached all six staged kernels
+in 168 dispatches. Hiding those entries moved all 168 to their 64-token
+fallbacks and preserved the 129-row replay digest. Recheck parity and
+speed after changes to the device, compiler, packing or scheduling.
+
 ## Initial measurements on M2 Max (`0c14198f`)
 
 These results cover the BF16 checkpoint above on Apple M2 Max with 64 GiB

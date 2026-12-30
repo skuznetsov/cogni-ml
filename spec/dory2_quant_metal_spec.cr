@@ -104,8 +104,14 @@ require "spec"
           tile_tokens = 128
         end
       {% else %}
+        {% if flag?(:dory2_pp_stage) %}
+          tall += "_stage"
+        {% end %}
         pipeline = ML::Metal::PipelineCache.get(tall) { raise "Missing #{tall}" }
         if pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= 512
+          {% if flag?(:dory2_pp_stage) %}
+            pipeline.static_threadgroup_memory_length.should eq(24_576_i64)
+          {% end %}
           expected = tall
           threads = 512
           tile_tokens = 128

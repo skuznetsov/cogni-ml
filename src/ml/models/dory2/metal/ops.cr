@@ -101,6 +101,10 @@ module ML::Dory2::Metal
                          (DecodeUnpack::ZIP_GDP ? "#define DORY2_ZIP_GDP 1\n" : "")
     private PAIR_PREFIX = (DecodeUnpack::PAIR_UP ? "#define DORY2_PAIR_UP 1\n" : "") +
                           (DecodeUnpack::PAIR_GDP ? "#define DORY2_PAIR_GDP 1\n" : "")
+    {% if flag?(:dory2_pp_stage) && flag?(:dory2_pp_sg8) %}
+      {% raise "Dory2 staged prefill requires both SIMD columns in one threadgroup" %}
+    {% end %}
+    private PP_STAGE     = {{ flag?(:dory2_pp_stage) }}
     private PP_SG8       = {{ flag?(:dory2_pp_sg8) }}
     private TALL_THREADS = PP_SG8 ? 256 : 512
 
@@ -109,7 +113,9 @@ module ML::Dory2::Metal
                          (DecodeUnpack::REUSE_Q4 ? "#define DORY2_REUSE_Q4 1\n" : "")
     private EPILOGUE  = DecodeUnpack::PRODUCER_RESIDUAL ? "#define DORY2_PRODUCER_RESIDUAL 1\n" : ""
     private GDP_MV    = EPILOGUE + DecodeUnpack::PACKED_Q4_PREFIX + Q4_PREFIX + Q4_MV + "\n" + Q6_DECODE_MV + "\n" + GDP_PREFIX + GDP_MIXED_PREFIX + GDP_UNIFORM_PREFIX + GDP_HDR_PREFIX + GDP_VECX_PREFIX + GDP_TILE_PREFIX + GDP_FORMAT + GDP_V_FORMAT + ROWS_PREFIX + WAVE_PREFIX + ZIP_PREFIX + DIRECT_PREFIX + SHORT_PREFIX + PAIR_PREFIX + DOT_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
-    private QUANT_MM  = (PP_SG8 ? "#define DORY2_PP_SG8 1\n" : "") + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/quant_prefill.metal") }}
+    private PP_PREFIX = (PP_SG8 ? "#define DORY2_PP_SG8 1\n" : "") +
+                        (PP_STAGE ? "#define DORY2_PP_STAGE 1\n" : "")
+    private QUANT_MM  = PP_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/quant_prefill.metal") }}
     private FLASH     = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_prefill.metal") }}
     private FLASH_GQA = "#define DORY2_GQA_PREFILL 1\n" + FLASH
     private MATRIX    = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/prefill.metal") }}
@@ -410,6 +416,7 @@ module ML::Dory2::Metal
     private def set_packed_projection(count : Int32, standard : String, tall : String) : Int32
       if count % 128 == 0
         tall = tall.sub("64x128", "32x128") + "_sg8" if PP_SG8
+        tall += "_stage" if PP_STAGE
         # Cache the choice so a rejected optional pipeline is tried only
         # once. The standard pipeline still reports any compilation error.
         pipeline = ML::Metal::PipelineCache.get("#{tall}_selected") do
