@@ -5850,6 +5850,51 @@ new 128-token entry points switched all 102 dispatches to their
 These checks compare the same Q4_K_M checkpoint. Recheck after changes
 to the device, compiler, checkpoint, tile ABI or command scheduling.
 
+### Eight SIMD groups per packed prefill tile on M2 Max
+
+Build with `-Ddory2_pp_sg8` to split each packed 64-channel by
+128-token tile into two 32-channel workgroups. Each uses eight
+32-lane SIMD groups and 16 KiB of static threadgroup memory.
+Each SIMD group owns 32 channels by 16 tokens, keeping the original
+eight FP32 accumulator fragments. The 256 workers each decode 16
+weights from the existing pair of packed K64 panels. The K step
+stays at 128, with the same two barriers per step and the same
+ascending pairs of K8 matrix operations per accumulator. There is
+no split-K reduction or new weight format.
+
+Only a selected 128-token pipeline doubles the grid along X. GDP
+routes each pair in the original 64-channel units. The unused halves
+of the last alpha and beta tiles exit uniformly before the first
+barrier. A missing pipeline or insufficient thread capacity selects
+the matching 64-token kernel with its original grid. Short prompts,
+decode and BF16 keep their existing routes.
+
+The PP2048 trace reached all six SG8 pipelines in 168 dispatches
+(32 FFN up, 26 Q6_K and six Q4_K FFN down, 34 grouped GDP inputs
+and 70 other Q4_K projections). Metal reported 16,384 bytes per
+workgroup for each, down from 32,768. Halving scratch doubles the
+number of workgroups and may change activation reuse. These resource
+figures alone do not establish an occupancy gain.
+
+The quantized Metal suite passed all 14 examples with the flag on
+and off. Against the original build, 44 projection outputs matched
+bitwise (112,054,784 FP32 values), as did both replay digests through
+position 4096 (357 rows, 46,792,704 finite logits). Hiding the six
+SG8 entry points moved all 168 dispatches to their 64-token kernels
+and preserved the 129-row replay digest. This checks parity with the
+same Q4_K_M model on these inputs.
+
+Using the same PP2048 protocol as above, the best SG8 pass reached
+889.266 tok/s at 1374.63 MHz and the control reached 878.961 tok/s at
+1374.06 MHz (+1.17% for SG8). Only one of 16 audited SG8 passes
+and two of 16 control passes qualified. Both peaks fell below 1370 MHz in a
+sensitivity check that included complete intervals at the edges of
+the timing window instead of applying the usual 25 ms margins.
+The small number of qualifying passes and sensitivity to window
+boundaries leave the speed difference inconclusive. SG8 remains
+opt-in and the 1050–1100 tok/s goal remains open. Recheck after
+changes to Metal, the device, checkpoint, packing or scheduling.
+
 ## Initial measurements on M2 Max (`0c14198f`)
 
 These results cover the BF16 checkpoint above on Apple M2 Max with 64 GiB

@@ -88,14 +88,33 @@ require "spec"
     {% end %}
   end
 
-  private def qcheck_tile(op : ML::Dory2::Metal::Ops, count : Int32, tall : String) : Nil
+  private def qcheck_tile(op : ML::Dory2::Metal::Ops, count : Int32, tall : String, groups : Int32) : Nil
     return unless count.in?(1152, 1216)
     expected = tall.sub("64x128", "64x64")
+    tile_tokens = 64
+    threads = 256
     if count == 1152
-      pipeline = ML::Metal::PipelineCache.get(tall) { raise "Missing #{tall}" }
-      expected = tall if pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= 512
+      {% if flag?(:dory2_pp_sg8) %}
+        candidate_name = tall.sub("64x128", "32x128") + "_sg8"
+        pipeline = ML::Metal::PipelineCache.get(candidate_name) { raise "Missing #{candidate_name}" }
+        if pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= 256
+          pipeline.static_threadgroup_memory_length.should eq(16_384_i64)
+          groups *= 2
+          expected = candidate_name
+          tile_tokens = 128
+        end
+      {% else %}
+        pipeline = ML::Metal::PipelineCache.get(tall) { raise "Missing #{tall}" }
+        if pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= 512
+          expected = tall
+          threads = 512
+          tile_tokens = 128
+        end
+      {% end %}
     end
     op.encoder.dory2_spec_pipeline_name.should eq(expected)
+    op.encoder.dory2_spec_groups.should eq({groups, (count + tile_tokens - 1) // tile_tokens, 1})
+    op.encoder.dory2_spec_threads.should eq({threads, 1, 1})
   end
 
   private QUP_ROWS   = ML::Dory2::Metal::DecodeUnpack::UP_ROWS
@@ -1313,7 +1332,7 @@ require "spec"
                   packed.encoder.dory2_spec_groups.should eq({1, 12288 // (QUP_SIMDS * QUP_ROWS), 1})
                   packed.encoder.dory2_spec_threads.should eq({32 * QUP_SIMDS, 1, 1})
                 end
-                qcheck_tile(packed, n, "dory2_q4_k_mm_64x128_relu2_tiled")
+                qcheck_tile(packed, n, "dory2_q4_k_mm_64x128_relu2_tiled", 12288 // 64)
                 if n == 1
                   ML::Dory2::Metal::Ops.new(enc, weights, strict_prefill: true).project(name, input, expected)
                   fallback = qrows(buffers[3], n, 12288, 12288)
@@ -1411,7 +1430,7 @@ require "spec"
                 if tall
                   stem = q6 ? "q6_k" : "q4_k"
                   suffix = !q6 && width == 12288 ? "_down" : ""
-                  qcheck_tile(op, n, "dory2_#{stem}_mm_64x128#{suffix}_tiled")
+                  qcheck_tile(op, n, "dory2_#{stem}_mm_64x128#{suffix}_tiled", rows // 64)
                 elsif n.in?(1152, 1216)
                   fallback = q6 ? "q6_k_mm_64x64_tiled" : (width == 12288 ? "q4_k_mm_64x64_down" : "q4_k_mm_64x64")
                   op.encoder.dory2_spec_pipeline_name.should eq("dory2_#{fallback}")
@@ -1823,7 +1842,7 @@ require "spec"
                         op.encoder.dory2_spec_groups.should eq({n, simd_tiles // simds, 1})
                         op.encoder.dory2_spec_threads.should eq({32 * simds, 1, 1})
                       end
-                      qcheck_tile(op, n, "dory2_gdp_#{dtype}_mm_64x128_tiled")
+                      qcheck_tile(op, n, "dory2_gdp_#{dtype}_mm_64x128_tiled", 231)
                     elsif n == 64 || n == 128 || n == panel_probe
                       # Check full tiles and a partial final tile against narrow tiles.
                       0.step(to: n - 1, by: 16) do |first|

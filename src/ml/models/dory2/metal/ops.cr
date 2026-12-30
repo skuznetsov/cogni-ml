@@ -101,12 +101,15 @@ module ML::Dory2::Metal
                          (DecodeUnpack::ZIP_GDP ? "#define DORY2_ZIP_GDP 1\n" : "")
     private PAIR_PREFIX = (DecodeUnpack::PAIR_UP ? "#define DORY2_PAIR_UP 1\n" : "") +
                           (DecodeUnpack::PAIR_GDP ? "#define DORY2_PAIR_GDP 1\n" : "")
+    private PP_SG8       = {{ flag?(:dory2_pp_sg8) }}
+    private TALL_THREADS = PP_SG8 ? 256 : 512
+
     private DOT_PREFIX = (DecodeUnpack::DOT_Q4 ? "#define DORY2_DOT_Q4 1\n" : "") +
                          (DecodeUnpack::BYTE_Q4 ? "#define DORY2_BYTE_Q4 1\n" : "") +
                          (DecodeUnpack::REUSE_Q4 ? "#define DORY2_REUSE_Q4 1\n" : "")
     private EPILOGUE  = DecodeUnpack::PRODUCER_RESIDUAL ? "#define DORY2_PRODUCER_RESIDUAL 1\n" : ""
     private GDP_MV    = EPILOGUE + DecodeUnpack::PACKED_Q4_PREFIX + Q4_PREFIX + Q4_MV + "\n" + Q6_DECODE_MV + "\n" + GDP_PREFIX + GDP_MIXED_PREFIX + GDP_UNIFORM_PREFIX + GDP_HDR_PREFIX + GDP_VECX_PREFIX + GDP_TILE_PREFIX + GDP_FORMAT + GDP_V_FORMAT + ROWS_PREFIX + WAVE_PREFIX + ZIP_PREFIX + DIRECT_PREFIX + SHORT_PREFIX + PAIR_PREFIX + DOT_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
-    private QUANT_MM  = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/quant_prefill.metal") }}
+    private QUANT_MM  = (PP_SG8 ? "#define DORY2_PP_SG8 1\n" : "") + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/quant_prefill.metal") }}
     private FLASH     = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_prefill.metal") }}
     private FLASH_GQA = "#define DORY2_GQA_PREFILL 1\n" + FLASH
     private MATRIX    = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/prefill.metal") }}
@@ -395,10 +398,18 @@ module ML::Dory2::Metal
       @encoder.set_pipeline(pipeline)
     end
 
-    # Share each packed weight panel across twice as many tokens when
-    # every group is full and the pipeline can run sixteen SIMD groups.
+    # SG8 takes two adjacent 32-channel groups per 64-channel packed
+    # tile. Only the selected tall pipeline uses this physical grid.
+    private def dispatch_projection(groups : Int32, count : Int32, tile_tokens : Int32) : Nil
+      tall = tile_tokens == 128
+      groups *= 2 if PP_SG8 && tall
+      threads = tall ? TALL_THREADS : tile_tokens * 4
+      @encoder.dispatch_threadgroups({groups, (count + tile_tokens - 1) // tile_tokens, 1}, {threads, 1, 1})
+    end
+
     private def set_packed_projection(count : Int32, standard : String, tall : String) : Int32
       if count % 128 == 0
+        tall = tall.sub("64x128", "32x128") + "_sg8" if PP_SG8
         # Cache the choice so a rejected optional pipeline is tried only
         # once. The standard pipeline still reports any compilation error.
         pipeline = ML::Metal::PipelineCache.get("#{tall}_selected") do
@@ -407,7 +418,7 @@ module ML::Dory2::Metal
           rescue
             nil
           end
-          if candidate && candidate.thread_execution_width == 32 && candidate.max_total_threads_per_threadgroup >= 512
+          if candidate && candidate.thread_execution_width == 32 && candidate.max_total_threads_per_threadgroup >= TALL_THREADS
             candidate
           else
             ML::Metal::PipelineCache.get_or_compile(standard, QUANT_MM)
@@ -619,7 +630,7 @@ module ML::Dory2::Metal
         @encoder.set_value(stride.to_u32, 6)
       end
       if mm
-        @encoder.dispatch_threadgroups({(rows + c - 1) // c, (count + t - 1) // t, 1}, {t * 4, 1, 1})
+        dispatch_projection((rows + c - 1) // c, count, t)
       elsif count == 1
         @encoder.dispatch_threadgroups({rows // 4, count, 1}, {64, 1, 1})
       else
@@ -712,7 +723,7 @@ module ML::Dory2::Metal
       else
         @encoder.set_value(n.to_u32, 11)
         groups = 14336 // c + (96 + c - 1) // c + (288 + c - 1) // c
-        @encoder.dispatch_threadgroups({groups, (n + t - 1) // t, 1}, {t * 4, 1, 1})
+        dispatch_projection(groups, n, t)
       end
     end
 

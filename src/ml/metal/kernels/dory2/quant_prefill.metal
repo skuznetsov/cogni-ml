@@ -158,50 +158,59 @@ static inline void dory2_k_decode(device const uchar* row, uint k, uint offset,
 
 // Each SIMD group multiplies one part of the C-by-T tile. All threads
 // in a group must use the same format and reach every barrier together.
-template<Dory2KFormat Format, uint C, uint T, bool Relu2 = false, bool DirectInput = false, bool Tiled = false>
+template<Dory2KFormat Format, uint C, uint T, bool Relu2 = false, bool DirectInput = false,
+         bool Tiled = false, bool Sg8 = false>
 static inline void dory2_k_tile(
     device const uchar* weights, device const float* input, device float* output,
     uint width, uint rows, uint tokens, uint stride, uint3 group,
     uint tid, ushort simd, threadgroup float* weight_tiles) {
     // Direct activation loads leave the entire scratch tile for weights.
-    // The 128-token path shares two adjacent 64-wide weight panels
-    // across sixteen SIMD groups. Every worker still decodes 16 codes.
+    // On 128-token tiles, each worker decodes 16 codes from one of
+    // two adjacent 64-wide weight panels.
     static_assert(!DirectInput || (C == 64u && (T == 64u || T == 128u)),
                   "Direct input requires a full 64-channel tile");
     static_assert(T != 128u || DirectInput, "128-token tiles require direct input");
     static_assert(!Tiled || DirectInput, "Packed K tiles require full direct input");
+    // The packed layout always has 64 channels. Each SG8 group consumes
+    // half of two adjacent K panels, keeping the original 128-wide K step.
+    constexpr uint channels = Sg8 ? 32u : C;
     constexpr uint step = T == 128u ? 128u : (DirectInput ? 64u : 32u);
-    constexpr uint threads = 4u * T;
-    constexpr uint threads_per_channel = threads / C;
+    constexpr uint threads = Sg8 ? 256u : 4u * T;
+    constexpr uint threads_per_channel = threads / channels;
     constexpr uint weights_per_thread = step / threads_per_channel;
     constexpr uint vectors = weights_per_thread / 4u;
     constexpr uint wfrags = T == 8u ? C / 8u : C / 16u;
     constexpr uint xfrags = T == 8u ? 1u : 2u;
     // The larger tiles consume adjacent 8-wide K fragments in pairs.
     constexpr uint input_pitch = T >= 64u ? 16u : 8u;
+    static_assert(!Sg8 || (C == 64u && T == 128u && DirectInput),
+                  "SG8 requires a 64x128 direct-input tile");
     static_assert((C == 16u && (T == 8u || T == 16u)) ||
                   ((C == 32u || C == 64u) && T == 32u) || (C == 64u && (T == 64u || T == 128u)), "Unsupported Dory K tile");
-    threadgroup float* input_tiles = weight_tiles + C * step;
+    threadgroup float* input_tiles = weight_tiles + channels * step;
 
-    const uint first_channel = group.x * C;
+    const uint first_channel = group.x * C + (Sg8 ? group.z * 32u : 0u);
     const uint first_token = group.y * T;
     // The host routes partial groups to another pipeline. Keep this
     // group-uniform bound before all barriers and direct input loads.
     if (T == 128u && first_token + T > tokens) return;
-    // The upper 256 threads fill the high K half in the same order.
-    const uint worker = tid % 256u;
-    const uint weight_row = T == 128u ? worker / 4u : tid / threads_per_channel;
-    const uint weight_k = T == 128u ? (tid / 256u) * 64u + (worker % 4u) * 16u
+    // A padded half of GDP alpha or beta has no output. Skip it uniformly.
+    if (Sg8 && first_channel >= rows) return;
+    // Each thread decodes its original 16 codes in a packed 64x64 tile.
+    constexpr uint panel_threads = Sg8 ? 128u : 256u;
+    const uint worker = tid % panel_threads + (Sg8 ? group.z * 128u : 0u);
+    const uint weight_row = T == 128u ? (tid % panel_threads) / 4u : tid / threads_per_channel;
+    const uint weight_k = T == 128u ? (tid / panel_threads) * 64u + (tid % 4u) * 16u
                                      : (tid % threads_per_channel) * weights_per_thread;
     const uint input_row = tid / 4u, input_k = (tid % 4u) * 8u;
-    const uint channel_base = (uint(simd) % 2u) * (C / 2u);
-    const uint token_base = (uint(simd) / 2u) * 16u;
+    const uint channel_base = Sg8 ? 0u : (uint(simd) % 2u) * (C / 2u);
+    const uint token_base = (Sg8 ? uint(simd) : uint(simd) / 2u) * 16u;
     const ulong row_bytes = Format == Dory2LUT8 ? 0ul :
         ulong(width / 256u) * (Format == Dory2Q4K ? 144ul : 210ul);
     // Replicate valid rows at tile edges; only valid output cells are stored.
     const device uchar* wrow = weights + ulong(min(first_channel + weight_row, rows - 1u)) * row_bytes;
     const device float* xrow = input + ulong(min(first_token + input_row, tokens - 1u)) * width;
-    threadgroup float* ws = weight_tiles + (weight_k / 8u * (C / 8u) + weight_row / 8u) * 64u + weight_row % 8u;
+    threadgroup float* ws = weight_tiles + (weight_k / 8u * (channels / 8u) + weight_row / 8u) * 64u + weight_row % 8u;
 
     simdgroup_float8x8 acc[xfrags * wfrags];
     #pragma unroll
@@ -228,7 +237,7 @@ static inline void dory2_k_tile(
             }
         } else if (Tiled && Format == Dory2Q4K) {
             const device Dory2Q4Tile* tiles = reinterpret_cast<const device Dory2Q4Tile*>(weights);
-            const device Dory2Q4Tile& tile = tiles[group.x * (width / 64u) + k / 64u + tid / 256u];
+            const device Dory2Q4Tile& tile = tiles[group.x * (width / 64u) + k / 64u + tid / panel_threads];
             const float2 scales = tile.scales[worker / 2u];
             const uint4 codes = tile.codes[worker];
             #pragma unroll
@@ -236,7 +245,7 @@ static inline void dory2_k_tile(
                 decoded[v] = scales.x * float4(as_type<uchar4>(codes[v])) - scales.y;
         } else if (Tiled) {
             const device Dory2Q6Tile* tiles = reinterpret_cast<const device Dory2Q6Tile*>(weights);
-            const device Dory2Q6Tile& tile = tiles[group.x * (width / 64u) + k / 64u + tid / 256u];
+            const device Dory2Q6Tile& tile = tiles[group.x * (width / 64u) + k / 64u + tid / panel_threads];
             const float scale = tile.scales[worker];
             const uint4 codes = tile.codes[worker];
             #pragma unroll
@@ -250,7 +259,7 @@ static inline void dory2_k_tile(
         for (uint v = 0; v < vectors; ++v) {
             #pragma unroll
             for (uint lane = 0; lane < 4u; ++lane)
-                ws[(v / 2u) * (C / 8u) * 64u + (v % 2u * 4u + lane) * 8u] = decoded[v][lane];
+                ws[(v / 2u) * (channels / 8u) * 64u + (v % 2u * 4u + lane) * 8u] = decoded[v][lane];
         }
         if (!DirectInput) {
             threadgroup float* xs = input_tiles + (input_k / input_pitch * T + input_row) * input_pitch
@@ -269,7 +278,7 @@ static inline void dory2_k_tile(
         constexpr uint parts = input_pitch / 8u;
         #pragma unroll
         for (uint panel = 0; panel < step / input_pitch; ++panel) {
-            const threadgroup float* wsrc0 = weight_tiles + (panel * parts * (C / 8u) + channel_base / 8u) * 64u;
+            const threadgroup float* wsrc0 = weight_tiles + (panel * parts * (channels / 8u) + channel_base / 8u) * 64u;
             const threadgroup float* xsrc0 = DirectInput ? nullptr :
                 input_tiles + (panel * T + token_base) * input_pitch;
             if (parts == 1u) {
@@ -282,7 +291,7 @@ static inline void dory2_k_tile(
                 for (uint i = 0; i < xfrags * wfrags; ++i)
                     simdgroup_multiply_accumulate(acc[i], a[i / wfrags], w[i % wfrags], acc[i]);
             } else {
-                const threadgroup float* wsrc1 = wsrc0 + (C / 8u) * 64u;
+                const threadgroup float* wsrc1 = wsrc0 + (channels / 8u) * 64u;
                 const threadgroup float* xsrc1 = DirectInput ? nullptr : xsrc0 + 8u;
                 // Keep the activation pair live for device loads and Q6_K.
                 // Staged Q4_K favors holding the weight pair instead.
@@ -340,8 +349,8 @@ static inline void dory2_k_tile(
         }
     }
 
-    // Packed GDP ends on a 32-channel SIMD boundary. Skip the
-    // unused half tiles of alpha and beta after the last barrier.
+    // In the unsplit tile only one of the two SIMD columns may be
+    // valid for GDP alpha and beta. Both must reach the last barrier.
     if (T == 128u && !Relu2 && first_channel + channel_base >= rows) return;
     if (!Relu2 && (T == 128u || (first_channel + C <= rows && first_token + T <= tokens && (stride & 7u) == 0u))) {
         device float* dest = output + ulong(first_token + token_base) * stride + first_channel + channel_base;
@@ -393,7 +402,8 @@ static inline void dory2_k_tile(
     }
 }
 
-template<Dory2KFormat Format, uint C, uint T, bool Relu2 = false, bool FfnDown = false, bool Tiled = false>
+template<Dory2KFormat Format, uint C, uint T, bool Relu2 = false, bool FfnDown = false,
+         bool Tiled = false, bool Sg8 = false>
 kernel void dory2_k_project(
     device const uchar* weights [[buffer(0)]], device const float* input [[buffer(1)]],
     device float* output [[buffer(2)]], constant uint& width [[buffer(3)]],
@@ -402,7 +412,9 @@ kernel void dory2_k_project(
     uint tid [[thread_index_in_threadgroup]], ushort simd [[simdgroup_index_in_threadgroup]]) {
     constexpr bool Tall = T == 128u;
     constexpr uint raw_tokens = Tall ? 64u : T;
-    threadgroup float scratch[Tall ? C * 128u : (C + T) * 32u];
+    threadgroup float scratch[Tall ? (Sg8 ? 32u : C) * 128u : (C + T) * 32u];
+    // Keep x in packed-tile units and carry the channel half in z.
+    if (Sg8) group = uint3(group.x / 2u, group.y, group.x % 2u);
     // Direct matrix loads need eight real rows per fragment. Keep edge
     // replication in the staged path for a partial final token tile.
     // Keep the two direct input widths in separate pipelines. Sharing
@@ -410,13 +422,15 @@ kernel void dory2_k_project(
     static_assert(!Tall || Tiled, "Tall projections require packed weights");
     static_assert(!FfnDown || (C == 64u && (T == 64u || (Tall && Tiled)) && !Relu2), "Invalid FFN down tile");
     constexpr uint ffn_width = 12288u;
+    static_assert(!Sg8 || (C == 64u && T == 128u && Tiled),
+                  "SG8 is only valid for packed 64x128 projections");
     if (Tiled) {
         // Only dispatched for complete tiles. The generic fallback
         // below expects raw GGUF blocks and must never see this buffer.
         static_assert(!Tiled || (C == 64u && (T == 64u || Tall) &&
                       ((FfnDown && Format == Dory2Q6K) || Format == Dory2Q4K)),
                       "Invalid packed projection");
-        dory2_k_tile<Format, 64, Tall ? 128 : 64, Relu2, true, true>(weights, input, output,
+        dory2_k_tile<Format, 64, Tall ? 128 : 64, Relu2, true, true, Sg8>(weights, input, output,
             FfnDown ? ffn_width : 3072u, rows, tokens, stride, group, tid, simd, scratch);
         return;
     }
@@ -460,10 +474,17 @@ template [[host_name("dory2_q6_k_mm_64x64")]] kernel Dory2KProject dory2_k_proje
 template [[host_name("dory2_q6_k_mm_64x64_tiled")]] kernel Dory2KProject dory2_k_project<Dory2Q6K, 64, 64, false, true, true>;
 template [[host_name("dory2_q6_k_mm_64x128_tiled")]] kernel Dory2KProject dory2_k_project<Dory2Q6K, 64, 128, false, true, true>;
 
+#ifdef DORY2_PP_SG8
+template [[host_name("dory2_q4_k_mm_32x128_relu2_tiled_sg8")]] kernel Dory2KProject dory2_k_project<Dory2Q4K, 64, 128, true, false, true, true>;
+template [[host_name("dory2_q4_k_mm_32x128_tiled_sg8")]] kernel Dory2KProject dory2_k_project<Dory2Q4K, 64, 128, false, false, true, true>;
+template [[host_name("dory2_q4_k_mm_32x128_down_tiled_sg8")]] kernel Dory2KProject dory2_k_project<Dory2Q4K, 64, 128, false, true, true, true>;
+template [[host_name("dory2_q6_k_mm_32x128_tiled_sg8")]] kernel Dory2KProject dory2_k_project<Dory2Q6K, 64, 128, false, true, true, true>;
+#endif
+
 // One dispatch covers the six GDP projections. The first matrix may be Q4_K
 // or Q6_K. The other five are Q4_K. Offsets are in floats, pitches in
 // elements. A packed group holds either Q6_K V alone or all six Q4_K matrices.
-template<Dory2KFormat VFormat, uint C, uint T, bool Tiled = false>
+template<Dory2KFormat VFormat, uint C, uint T, bool Tiled = false, bool Sg8 = false>
 kernel void dory2_gdp_k_project(
     device const uchar* wv [[buffer(0)]], device const uchar* wk [[buffer(1)]],
     device const uchar* wq [[buffer(2)]], device const uchar* wz [[buffer(3)]],
@@ -477,7 +498,10 @@ kernel void dory2_gdp_k_project(
     constexpr uint a = 14336u / C, b = a + (96u + C - 1u) / C;
     constexpr bool Tall = T == 128u;
     constexpr uint raw_tokens = Tall ? 64u : T;
-    threadgroup float scratch[Tall ? C * 128u : (C + T) * 32u];
+    threadgroup float scratch[Tall ? (Sg8 ? 32u : C) * 128u : (C + T) * 32u];
+    // Route in the original 64-channel units so beta starts after the
+    // padded alpha tile. Carry the 32-channel half in z.
+    if (Sg8) group = uint3(group.x / 2u, group.y, group.x % 2u);
     device const uchar* weights;
     device float* output;
     uint rows, stride;
@@ -501,11 +525,12 @@ kernel void dory2_gdp_k_project(
         group.x -= b;
         weights = wb; output = beta; rows = 288u; stride = 288u;
     }
+    static_assert(!Sg8 || (C == 64u && Tall && Tiled), "Invalid SG8 packed GDP tile");
     static_assert(!Tiled || (C == 64u && (T == 64u || Tall)), "Invalid packed GDP tile");
     static_assert(!Tall || Tiled, "Invalid tall GDP tile");
     if (Tiled || (C == 64u && T == 64u && (group.y + 1u) * T <= tokens)) {
         if (VFormat == Dory2Q6K && is_v) {
-            dory2_k_tile<Dory2Q6K, 64, Tall ? 128 : 64, false, true, Tiled>(wv, input, mixed, 3072u, 9216u,
+            dory2_k_tile<Dory2Q6K, 64, Tall ? 128 : 64, false, true, Tiled, Sg8>(wv, input, mixed, 3072u, 9216u,
                                                         tokens, 11264u, group, tid, simd, scratch);
         } else {
             constexpr bool packed_q4 = Tiled && VFormat == Dory2Q4K;
@@ -513,7 +538,7 @@ kernel void dory2_gdp_k_project(
                 // group.x is now local to the destination matrix.
                 weights = wv + (global_x - group.x) * (3072u / 64u) * sizeof(Dory2Q4Tile);
             }
-            dory2_k_tile<Dory2Q4K, 64, Tall ? 128 : 64, false, true, packed_q4>(weights, input, output, 3072u, rows,
+            dory2_k_tile<Dory2Q4K, 64, Tall ? 128 : 64, false, true, packed_q4, Sg8>(weights, input, output, 3072u, rows,
                                                         tokens, stride, group, tid, simd, scratch);
         }
     } else if (is_v) {
@@ -541,3 +566,8 @@ template [[host_name("dory2_gdp_q6_k_mm_64x32")]] kernel Dory2GDPKProject dory2_
 template [[host_name("dory2_gdp_q6_k_mm_64x64")]] kernel Dory2GDPKProject dory2_gdp_k_project<Dory2Q6K, 64, 64>;
 template [[host_name("dory2_gdp_q6_k_mm_64x64_tiled")]] kernel Dory2GDPKProject dory2_gdp_k_project<Dory2Q6K, 64, 64, true>;
 template [[host_name("dory2_gdp_q6_k_mm_64x128_tiled")]] kernel Dory2GDPKProject dory2_gdp_k_project<Dory2Q6K, 64, 128, true>;
+
+#ifdef DORY2_PP_SG8
+template [[host_name("dory2_gdp_q4_k_mm_32x128_tiled_sg8")]] kernel Dory2GDPKProject dory2_gdp_k_project<Dory2Q4K, 64, 128, true, true>;
+template [[host_name("dory2_gdp_q6_k_mm_32x128_tiled_sg8")]] kernel Dory2GDPKProject dory2_gdp_k_project<Dory2Q6K, 64, 128, true, true>;
+#endif
