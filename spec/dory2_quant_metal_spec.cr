@@ -106,6 +106,8 @@ require "spec"
       {% else %}
         {% if flag?(:dory2_pp_stage) %}
           tall += "_stage"
+        {% elsif flag?(:dory2_pp_k8) %}
+          tall += "_k8"
         {% end %}
         pipeline = ML::Metal::PipelineCache.get(tall) { raise "Missing #{tall}" }
         if pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= 512

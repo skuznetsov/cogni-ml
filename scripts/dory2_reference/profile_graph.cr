@@ -3,17 +3,35 @@
 # unchanged for warmup and control, including GPU argmax and state updates.
 require "../../src/ml/models/dory2/metal/session"
 require "../../src/ml/metal/process_lease"
+require "./g32_stage_clock"
+require "./prefill_gemm"
+
+private alias Gemm = Dory2Reference::PrefillGemm
+private alias StageClock = Dory2Reference::G32::StageClock
 
 private alias DoryMetal = ML::Dory2::Metal
 
 lib DoryCounters
+  fun sample = dory_profile_clock(device : Void*, cpu : UInt64*, gpu : UInt64*) : Void
   fun create = dory_profile_create(device : Void*, capacity : UInt32) : Void*
   fun release = dory_profile_release(samples : Void*)
   fun encoder = dory_profile_encoder(command : Void*, samples : Void*, index : UInt32) : Void*
   fun resolve = dory_profile_resolve(samples : Void*, count : UInt32, ticks : UInt64*) : Int32
 end
 
+private def uptime_ns
+  raise "Clock unavailable" unless LibC.clock_gettime(LibC::CLOCK_UPTIME_RAW, out stamp) == 0
+  stamp.tv_sec.to_i64 * 1_000_000_000 + stamp.tv_nsec
+end
+
+private def clock_anchor
+  before = uptime_ns
+  DoryCounters.sample(MetalDeviceFFI.get_device, out cpu, out gpu)
+  StageClock::Anchor.new(cpu, gpu, before, uptime_ns)
+end
+
 class DoryProfile
+  @work = Hash(String, Int64).new(0)
   class_property active : DoryProfile?
   @current = Pointer(Void).null
   @names = [] of String
@@ -74,6 +92,26 @@ class DoryProfile
   def dispatch
     raise "Expected one dispatch per sampled pipeline" if @current.null? || @dispatched
     @dispatched = true
+  end
+
+  def dispatch(grid : {Int32, Int32, Int32}, threads : {Int32, Int32, Int32})
+    dispatch
+    name = @names.last
+    if ops = Gemm.flops(name, grid, threads)
+      @work[name] += ops
+    end
+  end
+
+  def report_gemm(left : StageClock::Anchor, right : StageClock::Anchor, gpu_ms : Float64)
+    return if @work.empty?
+    scale = StageClock.ns_per_tick(left, right)
+    StageClock.check_duration!(totals.values.sum, scale, gpu_ms / 1000)
+    @work.each do |name, ops|
+      ticks = totals[name]
+      rate = Gemm.tflops(ops, ticks, scale)
+      puts "gemm=#{name} matrix_flops=#{ops} sampled_ms=#{(ticks * scale / 1e6).round(6)} tflops=#{rate.round(4)}"
+    end
+    @work.clear
   end
 
   def finish
@@ -154,7 +192,7 @@ module ML::Metal
 
     def dispatch_threadgroups(threadgroup_count : {Int32, Int32, Int32}, threadgroup_size : {Int32, Int32, Int32}) : self
       if profile = DoryProfile.active
-        profile.dispatch
+        profile.dispatch(threadgroup_count, threadgroup_size)
         @encoder = profile.current
       end
       previous_def
@@ -177,6 +215,7 @@ private def measure(session : DoryMetal::Session, prompt : Array(Int32), steps :
   (0..steps).each do |i|
     ids = i == 0 ? prompt : [prompt[i - 1]]
     before = session.gpu_seconds
+    left = clock_anchor if profile && i == 0
     DoryProfile.active = profile
     begin
       start = Time.instant
@@ -185,6 +224,7 @@ private def measure(session : DoryMetal::Session, prompt : Array(Int32), steps :
     ensure
       DoryProfile.active = nil
     end
+    right = clock_anchor if profile && i == 0
     elapsed = session.gpu_seconds - before
     raise "Missing GPU command duration" unless elapsed > 0
     gpu_ms += elapsed * 1000
@@ -201,6 +241,7 @@ private def measure(session : DoryMetal::Session, prompt : Array(Int32), steps :
           puts "  #{name} dispatches=#{counts[name]} ticks=#{ticks} pct=#{(100.0 * ticks / total).round(3)}"
         end
         puts "  total_dispatches=#{counts.values.sum} total_ticks=#{total}"
+        profile.report_gemm(left.not_nil!, right.not_nil!, gpu_ms) if i == 0
         totals.clear
         counts.clear
       end

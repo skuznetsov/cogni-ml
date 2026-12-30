@@ -188,6 +188,8 @@ static inline void dory2_k_decode(device const uchar* row, uint k, uint offset,
 #endif
 #if DORY2_PP_STAGE
 #define DORY2_TALL(name) name "_stage"
+#elif defined(DORY2_PP_K8)
+#define DORY2_TALL(name) name "_k8"
 #else
 #define DORY2_TALL(name) name
 #endif
@@ -375,6 +377,31 @@ static inline void dory2_k_tile(
                 #pragma unroll
                 for (uint i = 0; i < xfrags * wfrags; ++i)
                     simdgroup_multiply_accumulate(acc[i], a[i / wfrags], w[i % wfrags], acc[i]);
+#ifdef DORY2_PP_K8
+            } else if (paired) {
+                // Visit all eight independent accumulators before advancing K8.
+                // Reuse four weight fragments across the two token fragments.
+                for (uint part = 0; part < parts; ++part) {
+                    const device float* xs = input + ulong(first_token + token_base) * width
+                                             + k + panel * input_pitch + part * 8u;
+                    const threadgroup float* ws_part = wsrc0 + part * k8_stride;
+                    simdgroup_float8x8 a[xfrags], w[wfrags];
+                    #pragma unroll
+                    for (uint i = 0; i < xfrags; ++i)
+                        simdgroup_load(a[i], xs + i * 8u * width, width);
+                    #pragma unroll
+                    for (uint j = 0; j < wfrags; ++j)
+                        simdgroup_load(w[j], ws_part + j * block_stride, 8);
+                    #pragma unroll
+                    for (uint i = 0; i < xfrags; ++i) {
+                        #pragma unroll
+                        for (uint j = 0; j < wfrags; ++j) {
+                            const uint n = i * wfrags + j;
+                            simdgroup_multiply_accumulate(acc[n], a[i], w[j], acc[n]);
+                        }
+                    }
+                }
+#endif
             } else {
                 const threadgroup float* wsrc1 = wsrc0 + k8_stride;
                 const threadgroup float* xsrc1 = direct_x ? nullptr : xsrc0 + 8u;

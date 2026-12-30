@@ -6027,6 +6027,75 @@ all 46,792,704 finite reference logits bitwise through position 4096.
 This covers the tested Q4_K_M fixtures. Recheck after changing the
 compiler, GPU, model or layout.
 
+### Independent K8 products in the Dory2 prefill GEMM
+
+Build with `-Ddory2_pp_k8` to try a different issue order in the six
+packed 64-by-128 pipelines. The default visits both K8 halves for one
+accumulator before moving to the next. The experiment loads two
+activation fragments and four weight fragments, issues all eight
+independent matrix products for a single K8, then advances K. Each
+weight fragment serves both token fragments. The number of logical
+loads, per-accumulator FP32 summation order, 512 threads, 32 KiB of
+threadgroup storage and barriers are unchanged. In mixed GDP the raw
+Q4_K projections keep their original schedule. Smaller tiles are also
+unchanged. The alternative uses the `_k8` pipeline suffix and cannot be
+combined with `-Ddory2_pp_sg8` or `-Ddory2_pp_stage`.
+
+[The graph profiler](../scripts/dory2_reference/profile_graph.cr)
+now reports matrix work and effective TFLOP/s for these direct dispatches.
+It records the launched grid and uses the K dimension specialized in
+each kernel. This includes the masked halves of the GDP alpha and beta
+tiles because they finish the K loop before skipping their stores.
+The numerator counts two operations per FMA. Sampled pass time includes
+operand preparation and the epilogue. The profiler checks paired Metal
+clock samples against uptime and checks that the sampled intervals fit
+within the prefill commands. The result measures delivered matrix
+throughput. It does not measure hardware occupancy or DRAM traffic.
+
+On M2 Max with Q4_K_M and two loops, the profiler found 168 such
+dispatches, with 18.514 trillion matrix operations per 2048-token
+prompt. They accounted for 84.98% of sampled GPU ticks in the final
+default build and 85.09% with K8. The 168 packing dispatches accounted
+for 0.97% and 0.94%. These traces are diagnostic only.
+
+The separate speed test used the queued session at capacity 4096.
+Each process ran one warmup and three measured appends through the first
+token. Each started after three GPU samples at or below 10%. The table
+ranks only peaks at or above 1370 MHz in both frequency reconstructions
+and reports active-residency MHz with 25 ms trimmed at both ends.
+
+| PP2048 build | Best tok/s | GPU MHz | Eligible passes |
+| --- | ---: | ---: | ---: |
+| Reference at `eab2a628` | 927.43 | 1390.15 | 8/9 |
+| Independent K8 prototype | 933.26 | 1383.40 | 7/9 |
+| Standalone K8 branch | 927.79 | 1381.99 | 2/3 |
+| Final default | 916.77 | 1377.15 | 6/9 |
+| Final `-Ddory2_pp_k8` | 920.52 | 1383.10 | 6/9 |
+
+The prototype led the reference in two series and trailed it in the
+third. The final builds use identical source files and differ only by the
+K8 flag. The best K8 pass led the final default by 0.41% at a 5.95 MHz
+higher active clock. K8 lost the first comparison and won the next two.
+Keep the existing schedule by default. The results do not establish a
+repeatable gain or reach 1050–1100 tok/s. Under this workload
+the six GEMMs alone would require 9.49–9.94 TFLOP/s averaged over the
+entire append to reach that range.
+
+Increasing the per-SIMD output to 32 by 32 cut the peak to 178.42 tok/s
+with a K128 step and 167.74 with K64. At eight accumulators, switching
+to 64 by 8 or 16 by 32 yielded 884.48 and 845.45 tok/s. Contiguous
+vector stores with transposed loads at pitches 128 and 16 yielded
+692.06 and 706.92 tok/s. These are measured effects of the complete
+variants. The tests do not identify a register spill or a bank conflict.
+
+Both final builds matched all 44 reference projection digests at 2048
+and 65 tokens and both frozen replay digests covering 46,792,704 finite
+logits through position 4096. The default, K8, SG8 and staged builds
+each passed 17 Metal examples. The sampled K8 trace used the six
+`_k8` pipelines and matched all three uninstrumented output rows bitwise.
+Recheck these fixture-scoped results if the model, compiler, launch
+geometry, hardware or kernel changes.
+
 ## Initial measurements on M2 Max (`0c14198f`)
 
 These results cover the BF16 checkpoint above on Apple M2 Max with 64 GiB

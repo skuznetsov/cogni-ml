@@ -104,6 +104,10 @@ module ML::Dory2::Metal
     {% if flag?(:dory2_pp_stage) && flag?(:dory2_pp_sg8) %}
       {% raise "Dory2 staged prefill requires both SIMD columns in one threadgroup" %}
     {% end %}
+    {% if flag?(:dory2_pp_k8) && (flag?(:dory2_pp_stage) || flag?(:dory2_pp_sg8)) %}
+      {% raise "Dory2 K8 scheduling requires the direct 64x128 prefill tile" %}
+    {% end %}
+    private PP_K8        = {{ flag?(:dory2_pp_k8) }}
     private PP_STAGE     = {{ flag?(:dory2_pp_stage) }}
     private PP_SG8       = {{ flag?(:dory2_pp_sg8) }}
     private TALL_THREADS = PP_SG8 ? 256 : 512
@@ -113,7 +117,8 @@ module ML::Dory2::Metal
                          (DecodeUnpack::REUSE_Q4 ? "#define DORY2_REUSE_Q4 1\n" : "")
     private EPILOGUE  = DecodeUnpack::PRODUCER_RESIDUAL ? "#define DORY2_PRODUCER_RESIDUAL 1\n" : ""
     private GDP_MV    = EPILOGUE + DecodeUnpack::PACKED_Q4_PREFIX + Q4_PREFIX + Q4_MV + "\n" + Q6_DECODE_MV + "\n" + GDP_PREFIX + GDP_MIXED_PREFIX + GDP_UNIFORM_PREFIX + GDP_HDR_PREFIX + GDP_VECX_PREFIX + GDP_TILE_PREFIX + GDP_FORMAT + GDP_V_FORMAT + ROWS_PREFIX + WAVE_PREFIX + ZIP_PREFIX + DIRECT_PREFIX + SHORT_PREFIX + PAIR_PREFIX + DOT_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/gdp_q4_decode.metal") }}
-    private PP_PREFIX = (PP_SG8 ? "#define DORY2_PP_SG8 1\n" : "") +
+    private PP_PREFIX = (PP_K8 ? "#define DORY2_PP_K8 1\n" : "") +
+                        (PP_SG8 ? "#define DORY2_PP_SG8 1\n" : "") +
                         (PP_STAGE ? "#define DORY2_PP_STAGE 1\n" : "")
     private QUANT_MM  = PP_PREFIX + {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/quant_prefill.metal") }}
     private FLASH     = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/attention_prefill.metal") }}
@@ -440,6 +445,7 @@ module ML::Dory2::Metal
       if count % 128 == 0
         tall = tall.sub("64x128", "32x128") + "_sg8" if PP_SG8
         tall += "_stage" if PP_STAGE
+        tall += "_k8" if PP_K8
         # Cache the choice so a rejected optional pipeline is tried only
         # once. The standard pipeline still reports any compilation error.
         pipeline = ML::Metal::PipelineCache.get("#{tall}_selected") do
