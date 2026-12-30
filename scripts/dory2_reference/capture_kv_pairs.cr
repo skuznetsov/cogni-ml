@@ -11,7 +11,7 @@ private alias DoryOps = ML::Dory2::Metal::Ops
 
 private CONTEXT            = 4096
 private WIDTH              = 3072
-private SLOT_IDS           = [2, 3, 4, 5, 6, 7]
+private PAIR_SLOTS         = [2, 3, 4, 5, 6, 7]
 private KV_BYTES_PER_TOKEN = Dory::Ops::KV_BYTES_PER_TOKEN
 private SLOT_KV_BYTES      = CONTEXT.to_i64 * KV_BYTES_PER_TOKEN
 
@@ -26,8 +26,8 @@ private class KVPairCapture
   @hits = {} of Int32 => Int32
   @calibration_active = false
 
-  def initialize(@steps : Int32, @calibration_steps : Int32, @calibration_start : Int32)
-    SLOT_IDS.each do |slot|
+  def initialize(@steps : Int32, @calibration_steps : Int32, @calibration_start : Int32, @slots : Array(Int32))
+    @slots.each do |slot|
       byte_count = @steps.to_i64 * WIDTH * sizeof(Float32)
       @queries[slot] = DoryView.new(ML::MetalBuffer.new(byte_count, ML::StorageMode::Shared))
       @outputs[slot] = DoryView.new(ML::MetalBuffer.new(byte_count, ML::StorageMode::Shared))
@@ -51,7 +51,7 @@ private class KVPairCapture
 
   def finish_step : Nil
     step = @step || raise "No active KV pair capture step"
-    unless SLOT_IDS.all? { |slot| @hits[slot]? == 1 }
+    unless @slots.all? { |slot| @hits[slot]? == 1 }
       raise "Missing or duplicated attention visits at capture step #{step}: #{@hits}"
     end
     @completed += 1
@@ -65,7 +65,7 @@ private class KVPairCapture
 
   def finish_calibration : Nil
     return unless @calibration_active
-    SLOT_IDS.each do |slot|
+    @slots.each do |slot|
       hits = @calibration_hits[slot]
       unless hits.all? { |count| count == 1 }
         missing = hits.each_index.select { |index| hits[index] == 0 }
@@ -77,7 +77,7 @@ private class KVPairCapture
   end
 
   def record(op : DoryOps, slot : Int32, q : DoryRows, output : DoryRows, pos : Int32) : Nil
-    return unless SLOT_IDS.includes?(slot)
+    return unless @slots.includes?(slot)
     unless q.count == output.count && q.width == WIDTH && output.width == WIDTH &&
            q.stride >= WIDTH && output.stride >= WIDTH
       raise "Unexpected Dory2 Q/output shape for slot #{slot}: q=#{q.count}x#{q.width}/#{q.stride}, " \
@@ -135,7 +135,7 @@ private class KVPairCapture
 
   def validate_finite! : Nil
     raise "KV pair capture is incomplete" unless complete?
-    SLOT_IDS.each do |slot|
+    @slots.each do |slot|
       [{"q", @queries[slot]}, {"out", @outputs[slot]}].each do |name, view|
         values = view.buffer.contents.as(Float32*)
         count = @steps * WIDTH
@@ -203,7 +203,7 @@ module ML::Dory2::Metal
 end
 
 private def target_slots(layout : ML::Dory2::Layout) : Array(NamedTuple(slot: Int32, loop: Int32, logical: Int32, physical: Int32))
-  SLOT_IDS.map do |slot|
+  PAIR_SLOTS.map do |slot|
     layers = layout.layers.select { |layer| layer.kind.attention? && layer.kv_slot == slot }
     raise "Expected exactly one attention layer for KV slot #{slot}, found #{layers.size}" unless layers.size == 1
     layer = layers.first
@@ -236,7 +236,10 @@ private def check_kv_finite!(bytes : Bytes, slot : Int32) : Nil
   end
 end
 
-abort "Usage: capture_kv_pairs IDS_FILE OUTPUT_DIR STEPS [--calibration N]" unless ARGV.size == 3 || ARGV.size == 5
+all_slots = ARGV.last? == "--all-slots"
+ARGV.pop if all_slots
+slots = all_slots ? (0..8).to_a : PAIR_SLOTS
+abort "Usage: capture_kv_pairs IDS_FILE OUTPUT_DIR STEPS [--calibration N] [--all-slots]" unless ARGV.size == 3 || ARGV.size == 5
 steps = ARGV[2].to_i?
 abort "STEPS must be 12 or 16" unless steps && steps.in?(12, 16)
 steps = steps.not_nil!
@@ -280,9 +283,9 @@ begin
       raise "Expected per-loop cache mode" unless session.layout.cache_mode.per_loop?
       slot_metadata = target_slots(session.layout)
       check_slot_pairs!(slot_metadata)
-      raise "Unexpected Dory2 KV slot count: #{session.layout.kv_slots}" if session.layout.kv_slots < 8
+      raise "Unexpected Dory2 KV slot count: #{session.layout.kv_slots}" if session.layout.kv_slots != 9
 
-      capture = KVPairCapture.new(steps, calibration_steps, calibration_start)
+      capture = KVPairCapture.new(steps, calibration_steps, calibration_start, slots)
       session.kv_pair_capture = capture
       begin
         session.append(ids.first(prefix_count))
@@ -324,12 +327,12 @@ begin
           raise "Captured/ordinary logits differ at teacher-forced step #{mismatch}"
         end
 
-        # One blit stages the six exact FP16 KV regions. Q and pre-W_o output
+        # One blit stages the requested exact FP16 KV regions. Q and pre-W_o output
         # rows were copied into shared FP32 buffers at each live attention visit.
-        stage = ML::MetalBuffer.new(SLOT_KV_BYTES * SLOT_IDS.size, ML::StorageMode::Shared)
+        stage = ML::MetalBuffer.new(SLOT_KV_BYTES * slots.size, ML::StorageMode::Shared)
         begin
           ML::Metal::Dispatch.execute_blit do |blit|
-            SLOT_IDS.each_with_index do |slot, index|
+            slots.each_with_index do |slot, index|
               view = session.capture_kv_view(slot)
               destination_offset = (index.to_i64 * SLOT_KV_BYTES).to_i32
               blit.copy_buffer(view.buffer, view.offset.to_i32, stage, destination_offset, SLOT_KV_BYTES.to_i32)
@@ -337,7 +340,7 @@ begin
           end
 
           artifacts = {} of String => String
-          SLOT_IDS.each_with_index do |slot, index|
+          slots.each_with_index do |slot, index|
             kv = Slice.new(stage.contents.as(UInt8*) + (index.to_i64 * SLOT_KV_BYTES).to_i32, SLOT_KV_BYTES.to_i32)
             check_kv_finite!(kv, slot)
             kv_path = File.join(staging_dir, "slot#{slot}.kv")
@@ -393,6 +396,13 @@ begin
             final_logits_sha256:                       final_logits_sha256,
             artifacts_sha256:                          artifacts,
           }
+          if all_slots
+            mapping = session.layout.layers.select(&.kind.attention?).map do |layer|
+              {slot: layer.kv_slot.not_nil!, loop: layer.loop_index, logical: layer.logical, physical: layer.physical}
+            end
+            raise "Unexpected attention slot order" unless mapping.map(&.[:slot]) == slots
+            metadata = metadata.merge({attention_mapping: mapping})
+          end
           if calibration_steps > 0
             metadata = metadata.merge({
               calibration_steps:        calibration_steps,
@@ -423,4 +433,4 @@ ensure
   lease.close
 end
 
-puts({capture: "complete", steps: steps, slots: SLOT_IDS, output_dir: output_dir}.to_json)
+puts({capture: "complete", steps: steps, slots: slots, output_dir: output_dir}.to_json)

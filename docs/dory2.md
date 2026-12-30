@@ -1938,6 +1938,118 @@ P8. Keep both options experimental. Test the tiled Compact control in
 the full graph before changing the inference default. The offline scale
 search is expensive and has no online encoder in this experiment.
 
+## Can one learned KV cache replace the other eight?
+
+The offline experiment at `next122` rejects the tested affine maps for
+two-loop Q4_K_M. No inference defaults changed. The 12 captures each
+contain 4,096 positions and nine visits to physical attention layers
+5, 12, 19, 26, 33, 19, 26, 33 and 42. The middle three layers repeat.
+The test spans share no 64-token window with the fit or validation spans.
+Some spans come from the same source files. This is a short-context
+falsifier, with FP16 KV on the original quantized graph as reference.
+
+The [layer comparison](../scripts/dory2_reference/kv_layer_diff.py)
+aligns the first 3,072 positions, keeping all queries and the last 1,024
+positions intact. It tests each directed donor separately for K, V and
+both. Cache cosines and relative changes are prompt means. Attention
+errors are the square root of total squared error divided by total
+reference energy, before the output projection, with the original causal
+mask over the last 16 queries. The FP64 reference agreed with Metal to
+within 4e-7 relative L2 on all 108 visits.
+
+| Physical layer | K / V cosine | K / V change relative to II | Attention error I → II | II → I |
+|---|---:|---:|---:|---:|
+| 19 | .846 / .764 | 55.0% / 68.3% | 22.50% | 24.46% |
+| 26 | .869 / .764 | 51.4% / 71.9% | 23.85% | 22.05% |
+| 33 | .916 / .832 | 42.4% / 57.7% | 26.65% | 39.14% |
+
+Between distinct physical layers the maximum absolute mean cosine was
+0.01165 for K and 0.00599 for V. Different feature bases can hide a
+predictable relation. Even within a repeated layer, per-prompt,
+per-head PCA needed a mean 90–98 of 128 directions for 90% of centered
+difference energy. The top 1% of positions by raw difference energy
+accounted for just 3.5–5.7%. Layer 33 was closest and most sensitive.
+
+The [fit](../scripts/dory2_reference/kv_projection.py) uses 18,432
+training rows from six prompts. For each target, validation attention
+SSE on two other prompts selects a standardized ridge penalty from
+0.001, 0.1 and 1. The inputs combine K and V from the last visit, either
+per head (256 features) or jointly (2,048). FP16 weights and FP32 biases
+cost 8.0625 or 64.0625 MiB in total. All fitted variants lost to independent
+P8 in every one of the 32 held-out prompt/target comparisons.
+
+| Held-out cold replacement | Projected MiB at 256 Ki tokens | Attention error, eight targets | Full-graph mean KL in nats | Top-1 agreement |
+|---|---:|---:|---:|---:|
+| Independent refined P8 | 5,263.50 | 0.270% | 0.000003277 | 64/64 |
+| P8, exact position zero on all visits | 5,263.54 | 0.235% | 0.000002595 | 64/64 |
+| Head maps from P8 | 617.81 | 35.54% | 0.05636 | 60/64 |
+| Dense maps from FP16 | 1,120.06 | 32.78% | 0.03993 | 61/64 |
+| Dense maps from P8 | 673.81 | 32.77% | 0.03991 | 61/64 |
+| Dense P8 with exact position zero | 673.84 | 19.59% | 0.01240 | 63/64 |
+| Dense P8 with exact first 32 | 674.81 | 19.52% | 0.01213 | 64/64 |
+| Dense P8 with selected positions | 695.23 | 17.83% | 0.01092 | 64/64 |
+
+The [Metal replay](../scripts/dory2_reference/kv_projection_replay.cr)
+prefills 4,080 tokens normally, replaces just the cold rows by blit and
+runs the same 16 suffix IDs through the entire model. Unmodified replay
+and exact replacement matched all 64 logit rows bitwise. KL compares
+the reference to the candidate over the full vocabulary. These runs
+measure quality only. They materialize the decoded history and do not
+implement online projection, streaming eviction or a 256K allocation.
+
+The budget includes all nine 1,024-row FP16 tails (36 MiB), 261,120
+cold positions, maps and any retained exceptions. A single Compact P8
+donor adds 573.75 MiB. A Wide donor would add another 63.75 MiB and push
+the dense map over budget. Each held-out independent control had one Wide
+slot. The selected variant keeps eight exact positions per head per
+target on this 3,072-row prefix and budgets one per 384 cold positions
+rounded up, charging 512 bytes plus a 32-bit index each. Its offline
+selector ranks summed squared probabilities from the original and
+predicted keys using only the preceding 128 prefill queries. It needs
+the original history during selection. Reusing a past last-layer KV is
+causal only after the donor token has completed all its visits.
+
+The position tests are exploratory. Preserving positions 1–32 without
+position zero gave 32.64% error. Keeping only its key gave 24.09% and
+only its value 32.47%. For independent P8, retaining the first pair on
+all nine visits costs 36 KiB and reduced attention error on 101/108
+visits. Mean KL fell on three of four test prompts, while mean delta
+NLL across 60 known next tokens rose from +0.000124 to +0.000211 nats.
+Check a larger, untouched panel before adopting this policy.
+
+The [native codec probe](../scripts/dory2_reference/kv_projection_codec.cr)
+also re-encoded all 15 Wide slots in 32-position pages. Only 29 head
+records exceeded four exceptions. Just 27 of those 1,440 pages required
+Wide. Every page decoded bitwise identically to the slot-wide reference.
+Across the 12 captures this saved 1.49% of cold bytes before indexing.
+Check page dispatch overhead and longer contexts separately.
+
+To reproduce, build `capture_kv_pairs`, `kv_projection_codec` and
+`kv_projection_replay` from `scripts/dory2_reference` with the Metal
+link flags below. Set `DORY2_Q4_GGUF` and use fresh output directories.
+For each comma-separated `$D/ids/$name.ids` file run the capture command
+once on an idle GPU. Run the codec and Python commands once per panel.
+
+```sh
+scripts/run_safe.sh "$D/capture_kv_pairs" 200 16000 "$D/ids/$name.ids" "$D/captures/$name" 16 --calibration 128 --all-slots
+scripts/run_safe.sh "$D/kv_projection_codec" 240 10500 "$D/captures" "$D/p8"
+R=scripts/dory2_reference
+python3 -B "$R/kv_layer_diff.py" "$D/diffs.json" "$D"/captures/*
+python3 -B "$R/kv_projection.py" "$D" "$D/models" --train english python cpp manual kernel cpp2 --validation manual3 cpp4 --test russian kernel2 manual2 kernel3
+python3 -B "$R/kv_projection_patch.py" "$D" "$D/models"
+```
+
+For each test prompt replay each arm separately. Use `-` for native,
+`$D/p8/$name` for independent P8 and `$D/models/replay/$name/$arm` for
+projected or patched variants. The exact control uses the first
+12,582,912 bytes of each original slot file in its own directory.
+Use the same inputs and weights for every arm and check replay hashes.
+
+```sh
+scripts/run_safe.sh "$D/kv_projection_replay" 200 16000 "$D/ids/$name.ids" "$D/captures/$name" "$input" "$D/logits/$name/$arm.f32"
+python3 -B "$R/kv_projection_logits.py" "$D" --test russian kernel2 manual2 kernel3 --arms exact p8 dense_fp16 head_p8 dense_p8 first1 first32 patched p8_first1
+```
+
 ## Prefill acceptance criteria
 
 Compare repeated warm end-to-end prefill latency on the same BF16 file, IDs,
