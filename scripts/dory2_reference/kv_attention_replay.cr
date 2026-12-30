@@ -2,10 +2,12 @@
 # rows, or compare packed cold-prefix replay modes with the same hot suffix.
 #
 # Usage: kv_attention_replay FOLDER [--reps N] [--chunk-steps N]
-#        [--target-gpu-ms N] [--batches N] [--packed-p8 | --delta-v] [--validate-only]
+#        [--target-gpu-ms N] [--batches N]
+#        [--packed-p8 | --tiled-p8 | --adaptive-p8 | --delta-v] [--second-visit] [--validate-only]
 #
-# FOLDER contains slot2.kv/slot3.kv/slot4.kv, each 4096 token-major rows of
-# [K:8x128,V:8x128] FP16, and matching .q files of [steps,24,128] Float32.
+# FOLDER contains slot2/3/4 or --second-visit slot5/6/7 inputs. Each .kv file
+# has 4096 token-major rows of [K:8x128,V:8x128] FP16 and each .q file has
+# [steps,24,128] Float32.
 # Each query row is paired with the corresponding final KV row at 4096-steps+i.
 #
 # Compressed modes require 3072 cold rows plus 1024 hot rows. A replay file is
@@ -14,21 +16,24 @@ require "json"
 require "option_parser"
 require "../../src/ml/models/dory2/metal/p8_attention"
 require "../../src/ml/metal/process_lease"
+require "./kv_ap8_attention"
 require "./kv_delta_attention"
 
 private alias Dory = ML::Dory2::Metal
 private alias View = ML::Dory2::View
+private alias KVAP8 = Dory2Reference::KVAP8Attention
 private alias KVDelta = Dory2Reference::KVDeltaAttention
 
-private CONTEXT      =  4096
-private KV_WIDTH     =  1024
-private KV_ROW_BYTES =  4096
-private Q_WIDTH      =  3072
-private INPUT_STRIDE = 11264
-private COLD_ROWS    =  3072
-private HOT_ROWS     = CONTEXT - COLD_ROWS
-private SLOT_IDS     = {2, 3, 4}
-private MAX_BATCHES  = 4096
+private CONTEXT         =  4096
+private KV_WIDTH        =  1024
+private KV_ROW_BYTES    =  4096
+private Q_WIDTH         =  3072
+private INPUT_STRIDE    = 11264
+private COLD_ROWS       =  3072
+private HOT_ROWS        = CONTEXT - COLD_ROWS
+private SLOT_IDS        = {2, 3, 4}
+private SECOND_SLOT_IDS = {5, 6, 7}
+private MAX_BATCHES     = 4096
 
 private def raw_ns : Int64
   unless LibC.clock_gettime(LibC::CLOCK_MONOTONIC_RAW, out stamp) == 0
@@ -120,24 +125,31 @@ end
 private class CodecSlotInput
   getter mode : String
   getter packed : String?
+  getter ap8 : KVAP8::Payload?
   getter keys : String?
   getter donor : String?
   getter payload : KVDelta::Payload?
 
-  def initialize(@mode : String, @packed : String? = nil, @keys : String? = nil,
-                 @donor : String? = nil, @payload : KVDelta::Payload? = nil)
+  def initialize(@mode : String, @packed : String? = nil, @ap8 : KVAP8::Payload? = nil,
+                 @keys : String? = nil, @donor : String? = nil,
+                 @payload : KVDelta::Payload? = nil)
   end
 end
 
 private def load_codec_slot_input(folder : String, input : SlotInput, mode : String) : CodecSlotInput
   raise "#{mode} replay supports 1..#{HOT_ROWS} query rows" unless input.steps.in?(1..HOT_ROWS)
 
-  if mode == "packed-p8"
+  if mode.in?("packed-p8", "tiled-p8")
     path = File.join(folder, "slot#{input.slot}.p8")
     raise "Missing packed P8 input #{path}" unless File.file?(path)
     packed = File.read(path)
     KVDelta.validate_compact_p8!(packed, COLD_ROWS * 16, "slot#{input.slot}.p8")
     CodecSlotInput.new(mode, packed: packed)
+  elsif mode == "adaptive-p8"
+    path = File.join(folder, "slot#{input.slot}.ap8")
+    raise "Missing adaptive P8 input #{path}" unless File.file?(path)
+    ap8 = KVAP8::Payload.new(File.read(path), COLD_ROWS, "slot#{input.slot}.ap8")
+    CodecSlotInput.new(mode, ap8: ap8)
   elsif mode == "delta-v"
     keys_path = File.join(folder, "slot#{input.slot}.keys")
     donor_path = File.join(folder, "slot#{input.slot}.donor")
@@ -188,6 +200,7 @@ private class SlotWork
   @output : ML::MetalBuffer? = nil
   @diagnostic : ML::MetalBuffer? = nil
   @packed : ML::MetalBuffer? = nil
+  @ap8 : ML::MetalBuffer? = nil
   @keys : ML::MetalBuffer? = nil
   @donor : ML::MetalBuffer? = nil
   @dvv : ML::MetalBuffer? = nil
@@ -209,9 +222,13 @@ private class SlotWork
       @hot = ML::MetalBuffer.new(cache_rows.to_i64 * KV_ROW_BYTES, ML::StorageMode::Private)
       @output = ML::MetalBuffer.new(@steps.to_i64 * Q_WIDTH * 4, ML::StorageMode::Shared)
       if codec
-        if @mode == "packed-p8"
+        if @mode.in?("packed-p8", "tiled-p8")
           @packed = buffer_from_string(codec.packed.not_nil!)
           @p8_prefix = Dory::P8Prefix.new(View.new(@packed.not_nil!), self.p8_levels, compact: true, refined: true)
+        elsif @mode == "adaptive-p8"
+          @ap8 = buffer_from_string(codec.ap8.not_nil!.bytes)
+          @diagnostic = ML::MetalBuffer.new(COLD_ROWS.to_i64 * KV_WIDTH * KVAP8::SIDES * 2, ML::StorageMode::Shared)
+          @diagnostic.not_nil!.contents.as(UInt16*).to_slice(COLD_ROWS * KV_WIDTH * KVAP8::SIDES).fill(UInt16::MAX)
         else
           @keys = buffer_from_string(codec.keys.not_nil!)
           @donor = buffer_from_string(codec.donor.not_nil!)
@@ -269,6 +286,10 @@ private class SlotWork
     View.new(@keys.not_nil!)
   end
 
+  def ap8_view : View
+    View.new(@ap8.not_nil!)
+  end
+
   def donor_view : View
     View.new(@donor.not_nil!)
   end
@@ -306,6 +327,7 @@ private class SlotWork
     @dvv.try &.release
     @donor.try &.release
     @keys.try &.release
+    @ap8.try &.release
     @packed.try &.release
     @hot.try &.release
     @input.try &.release
@@ -376,6 +398,12 @@ private def encode_chunk(weights : Dory::Weights, scratch : View, works : Array(
             when "packed-p8"
               op.attention_p8(work.qs[step], work.ks[step], work.vs[step], work.hot_view,
                 work.p8_prefix, pos, work.outputs[step], scratch)
+            when "tiled-p8"
+              op.attention_ap8(work.qs[step], work.ks[step], work.vs[step], work.hot_view,
+                work.p8_prefix.packed, work.p8_levels, COLD_ROWS, pos, work.outputs[step], scratch, control: true)
+            when "adaptive-p8"
+              op.attention_ap8(work.qs[step], work.ks[step], work.vs[step], work.hot_view,
+                work.ap8_view, work.p8_levels, COLD_ROWS, pos, work.outputs[step], scratch)
             when "delta-v"
               op.attention_delta_v(work.qs[step], work.ks[step], work.vs[step], work.hot_view,
                 work.keys_view, work.p8_levels, COLD_ROWS, work.donor_view, work.dvv_view,
@@ -462,6 +490,48 @@ private def verify_delta_v!(weights : Dory::Weights, works : Array(SlotWork), in
   end
 end
 
+private def verify_adaptive_p8!(weights : Dory::Weights, works : Array(SlotWork), inputs : Array(SlotInput)) : Int64
+  cmd = ML::Metal::CommandBuffer.new
+  begin
+    enc = ML::Metal::ComputeEncoder.new(cmd)
+    begin
+      op = Dory::Ops.new(enc, weights)
+      works.each do |work|
+        op.ap8_unpack(work.ap8_view, work.p8_levels, COLD_ROWS, View.new(work.diagnostic_buffer))
+      end
+    ensure
+      enc.end_encoding
+    end
+  rescue ex
+    cmd.discard
+    raise ex
+  end
+  cmd.commit_and_wait_gpu_elapsed_seconds
+
+  works.each_with_index do |work, index|
+    expected = inputs[index].kv.to_slice
+    actual = work.diagnostic_buffer.contents.as(UInt16*)
+    COLD_ROWS.times do |row|
+      KVAP8::SIDES.times do |side|
+        KVAP8::HEADS.times do |head|
+          KVAP8::CHANNELS.times do |channel|
+            cache_channel = side * KV_WIDTH + head * KVAP8::CHANNELS + channel
+            expected_offset = row * KV_ROW_BYTES + cache_channel * 2
+            actual_index = (row * KVAP8::SIDES + side) * KV_WIDTH + head * KVAP8::CHANNELS + channel
+            expected_bits = u16_le(expected, expected_offset)
+            actual_bits = actual[actual_index]
+            unless actual_bits == expected_bits
+              raise "slot#{work.slot} AP8 diagnostic mismatch at row #{row}, side #{side}, head #{head}, channel #{channel}"
+            end
+          end
+        end
+      end
+    end
+    work.release_diagnostic
+  end
+  COLD_ROWS.to_i64 * KV_WIDTH * KVAP8::SIDES * works.size
+end
+
 private def run_guard : Nil
   return unless guard = ENV["DORY2_G32_GUARD"]?
   status = Process.run("python3", ["-B", guard], input: Process::Redirect::Close,
@@ -484,6 +554,7 @@ chunk_steps = 32
 target_gpu_ms = 1000.0
 explicit_batches : Int32? = nil
 validate_only = false
+second_visit = false
 
 parser = OptionParser.new do |p|
   p.banner = "Usage: kv_attention_replay FOLDER [options]"
@@ -496,6 +567,19 @@ parser = OptionParser.new do |p|
     raise ArgumentError.new("Select only one compressed mode") if codec_mode_selected
     mode = "delta-v"
     codec_mode_selected = true
+  end
+  p.on("--tiled-p8", "Use compact P8 with the adaptive decoder's 128-tile schedule") do
+    raise ArgumentError.new("Select only one compressed mode") if codec_mode_selected
+    mode = "tiled-p8"
+    codec_mode_selected = true
+  end
+  p.on("--adaptive-p8", "Use adaptive P8 for the 3072 cold rows") do
+    raise ArgumentError.new("Select only one compressed mode") if codec_mode_selected
+    mode = "adaptive-p8"
+    codec_mode_selected = true
+  end
+  p.on("--second-visit", "Replay slots 5, 6, and 7 instead of slots 2, 3, and 4") do
+    second_visit = true
   end
   p.on("--reps N", "Measured repeats (default 3)") { |v| reps = parse_positive(v, "--reps", 1..100) }
   p.on("--chunk-steps N", "Suffix rows encoded per bounded command (default 32)") do |v|
@@ -520,8 +604,9 @@ begin
   raise ArgumentError.new("Expected 1..100 repeats") unless reps.in?(1..100)
   raise ArgumentError.new("Expected target GPU duration in 100..60000 ms") unless target_gpu_ms.in?(100.0..60_000.0)
 
+  slot_ids = second_visit ? SECOND_SLOT_IDS : SLOT_IDS
   inputs = [] of SlotInput
-  SLOT_IDS.each { |slot| inputs << load_slot_input(folder, slot) }
+  slot_ids.each { |slot| inputs << load_slot_input(folder, slot) }
   steps = inputs.first.steps
   raise ArgumentError.new("All slot query files must have the same step count") unless inputs.all? { |input| input.steps == steps }
   inputs.each(&.validate_values!)
@@ -536,10 +621,11 @@ begin
   end
 
   if validate_only
-    puts({event: "validated", context: CONTEXT, slots: SLOT_IDS, steps: steps,
+    puts({event: "validated", context: CONTEXT, slots: slot_ids, steps: steps,
           kv_bytes_per_slot: CONTEXT * KV_ROW_BYTES, query_bytes_per_slot: steps * Q_WIDTH * 4,
           replay_bytes_per_slot: steps * Q_WIDTH * 4, kv_format: mode,
-          query_format: "float32", mode: mode, codec_included: mode != "fp16"}.to_json)
+          query_format: "float32", mode: mode, codec_included: mode != "fp16",
+          verified_ap8_values: 0}.to_json)
     exit
   end
 
@@ -563,6 +649,7 @@ begin
 
       scratch_rows = Dory::Ops.attention_scratch_rows(CONTEXT, 1)
       scratch_rows = Math.max(scratch_rows, 2) if mode != "fp16"
+      scratch_rows = Dory::Ops::AP8_PLANES + 1 if mode.in?("adaptive-p8", "tiled-p8")
       scratch_buffer = ML::MetalBuffer.new(
         Dory::Ops::ATTENTION_PARTIAL_FLOATS.to_i64 * scratch_rows * 4, ML::StorageMode::Private)
       begin
@@ -570,15 +657,18 @@ begin
         # Compile the production kernels and create the three replay outputs.
         run_guard
         verify_delta_v!(weights, works, inputs) if mode == "delta-v"
+        verified_ap8_values = mode == "adaptive-p8" ? verify_adaptive_p8!(weights, works, inputs) : 0_i64
         inputs.clear
         warmup_gpu_seconds = execute_batch(weights, scratch, works, chunk_steps, 1, 1)
         raise "Warmup returned invalid GPU duration" unless warmup_gpu_seconds.finite? && warmup_gpu_seconds > 0
         hashes = works.to_h { |work| {work.slot, work.output_hash} }
         works.each { |work| work.write_replay(folder) }
-        puts({event: "replay", context: CONTEXT, slots: SLOT_IDS, steps: steps,
-              output: "slot{2,3,4}.replay", output_format: "float32", output_stage: "pre_output_projection",
+        slot_pattern = "slot{#{slot_ids.to_a.join(",")}}.replay"
+        puts({event: "replay", context: CONTEXT, slots: slot_ids, steps: steps,
+              output: slot_pattern, output_format: "float32", output_stage: "pre_output_projection",
               kv_format: mode, mode: mode, codec_included: mode != "fp16",
-              verified_delta_values: mode == "delta-v" ? COLD_ROWS * KV_WIDTH * SLOT_IDS.size : 0,
+              verified_delta_values: mode == "delta-v" ? COLD_ROWS * KV_WIDTH * slot_ids.size : 0,
+              verified_ap8_values: verified_ap8_values,
               warmup_gpu_seconds: warmup_gpu_seconds,
               output_hashes: hashes}.to_json)
 
@@ -597,7 +687,7 @@ begin
         puts({event: "calibration", start_ns: calibration_start, end_ns: calibration_end,
               gpu_seconds: calibration_gpu_seconds, batches_per_repeat: batches,
               predicted_gpu_ms: predicted_gpu_ms, target_gpu_ms: target_gpu_ms, target_reached: target_reached,
-              chunk_steps: chunk_steps, passes_per_command: 4, mode: mode,
+              chunk_steps: chunk_steps, passes_per_command: 4, slots: slot_ids, mode: mode,
               codec_included: mode != "fp16"}.to_json)
 
         reps.times do |rep|
@@ -610,8 +700,8 @@ begin
           raise "Attention output changed during timing" unless observed_hashes == hashes
           puts({event: "sample", repeat: rep + 1, start_ns: start, end_ns: finish,
                 host_ms: (finish - start).to_f64 / 1_000_000.0, gpu_seconds: gpu_seconds,
-                gpu_ms: gpu_seconds * 1000.0, batches: batches, slots: SLOT_IDS,
-                query_rows_per_slot: steps, attention_calls: batches * steps * SLOT_IDS.size,
+                gpu_ms: gpu_seconds * 1000.0, batches: batches, slots: slot_ids,
+                query_rows_per_slot: steps, attention_calls: batches * steps * slot_ids.size,
                 chunk_steps: chunk_steps, passes_per_command: 4,
                 operation: mode == "fp16" ? "fp16_cache_append_plus_attention" : "#{mode}_cold_prefix_plus_fp16_hot_append_plus_attention",
                 kv_format: mode, mode: mode,

@@ -1812,6 +1812,132 @@ decoder was slower on C++. Adaptive 50% took 56% longer on C++ and 43%
 longer on the manual span. Passing the aggregate layer limits at frozen
 queries does not establish quality in free generation or at longer contexts.
 
+### Adaptive precision within Gaussian P8
+
+The [offline fitter](../scripts/dory2_reference/kv_ap8_fit.py) keeps the
+128 Gaussian byte codes. It rounds each vector's mean and scale to FP16
+and tries 16 scale multipliers from 0.95 through 1.70 in steps of 0.05.
+The two- and four-exception candidates minimize reconstruction error
+separately after FP16 rounding. Searching only near the empirical scale
+failed the layer test on all four development inputs, with a worst
+English layer at 1.174 times P8 error.
+
+The [allocator and codec](../scripts/dory2_reference/kv_ap8.py) rank blocks
+of 64 consecutive rows independently for each KV head and side. Each
+slot has 768 blocks. Upgrading a block from two to four exact channels
+per vector costs 256 bytes. Each exact FP16 value keeps its low byte in
+the code plane. Two indices and their high bytes share one 32-bit word.
+The directory uses one tagged absolute offset per block. At 50% upgrades
+the measured cost is 138.0625 bytes per vector, including that directory,
+versus 144 for refined Compact P8.
+
+For each past query and row with probability p, score a V perturbation
+by p² ‖δV‖² and a K perturbation by
+p² (q·δK)² ‖V−Y‖² / 128, where Y is the original attention output.
+Sum the decrease from two to four exceptions and spend a fixed budget
+per slot. This diagonal approximation can miss cancellations. Scoring
+reconstructs the serialized bytes, recomputes the full causal softmax
+and includes all cross terms.
+
+The comparison uses 12 distinct 4,096-token Q4_K_M inputs, two visits
+to layers 19, 26 and 33, 3,072 cold and 1,024 hot FP16 positions per slot.
+The 128 calibration queries precede 16 held-out appends. The 50% policy
+was selected before testing the second manual and kernel spans. On those
+two inputs its pooled relative L2 was 0.663 times P8, with a worst slot
+ratio of 0.713. Hiding all future queries and outputs and masking future
+KV produced the same 30 streams and manifest on the third manual span.
+Stale calibration data and one-bit payload corruption failed validation.
+
+| Upgraded blocks | Six slots, MiB | Pooled relative L2 | Slots over P8 / 72 | Appends over P8 / 1,152 |
+|---|---:|---:|---:|---:|
+| Refined Compact P8 | 64.500 | 0.344234% | 0 | 0 |
+| 0% | 62.268 | 0.287633% | 8 | 298 |
+| 25% | 62.549 | 0.227480% | 0 | 47 |
+| 50% | 62.830 | 0.223128% | 0 | 41 |
+| 75% | 63.111 | 0.222386% | 0 | 39 |
+| 100% | 63.393 | 0.220874% | 0 | 46 |
+
+At 50%, all 192 appends pooled across the six slots improved. The worst
+individual regression was step 13 in layer 33 on the first visit to the
+second manual span, from 0.241156% to 0.409755%. These are attention
+outputs before the output projection under frozen queries. Neither
+logits nor free generation quality follow from these measurements.
+
+Reassigning the same 384 upgrades per slot isolates the value of the
+ranking from that of the fitted scales. Switching from an alternating
+map (parity of head, block and side) to the ranked map reduced pooled
+error by 12.39%. Upgrading every K block was the strongest fixed control.
+Ranking improved on it by 1.85% overall, winning 53 of 72 slot comparisons
+and 9 of 12 on the two reserved spans. On average 226.8 upgrades went
+to K and 157.2 to V. The gain over ordinary P8 includes the scale search.
+
+The [Metal path](../scripts/dory2_reference/kv_ap8.metal) runs only in
+the [replay harness](../scripts/dory2_reference/kv_attention_replay.cr).
+Its 1,024 SIMD groups process 96 cold and 32 hot tiles per KV head.
+Each of 16 reduction partitions begins with six full cold tiles, so an
+empty hot tile cannot leave a partition without a valid softmax peak.
+The control uses the existing Compact P8 decoder on exactly this schedule.
+The fold and merge use the same FP32 code as the native path, with a
+different grouping of the additions. Both tiled modes require seven
+additional shared partial planes, 1.354 MiB in total. The table above
+counts serialized KV including offsets and hot data. It excludes scratch,
+other slots, LUTs, inputs, fitting and transient diagnostics.
+
+Replay checks the directory before dispatch and compares all 18,874,368
+cold half values for each three-slot adaptive run bitwise with the CPU
+decoder before warmup. A one-bit mismatch failed at the changed channel.
+A separate boundary test repeated the C++ query suffix across all 1,024
+hot positions. Thirty-six individual FP64 reference checks, including
+one-row and 31/32/33-row suffixes, had relative error below 2.6e-7.
+
+Use the capture, encoded directory and source scores from the P4
+experiment above. Rebuild the replay executable. Supply a new output
+directory for fitting and emission. Repeat each replay command separately
+with `--second-visit` for the other three slots.
+
+```sh
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
+s=scripts/dory2_reference
+python3 -B "$s/kv_ap8.py" fit "$D/capture" "$D/encoded" "$D/source.json" "$D/ap8" --budgets 0 25 50 75 100
+python3 -B "$s/kv_ap8.py" score "$D/capture" "$D/encoded" "$D/source.json" "$D/ap8" \
+  --emit "$D/ap8-replay" > "$D/ap8-scores.json"
+scripts/run_safe.sh "$D/kv_attention_replay" 240 16000 "$D/ap8-replay/p8" --packed-p8 --batches 256 --reps 3
+scripts/run_safe.sh "$D/kv_attention_replay" 240 16000 "$D/ap8-replay/p8" --tiled-p8 --batches 256 --reps 3
+scripts/run_safe.sh "$D/kv_attention_replay" 240 16000 "$D/ap8-replay/ap50" --adaptive-p8 --batches 256 --reps 3
+```
+
+All 36 final M2 Max repeats passed the clock (at least 1,370 active
+MHz), coverage and utilization (each at least 70%) filters. Runs were
+serialized, with three fresh GPU idle readings at or below 10% before
+each repeat. Entries are the best of three in GPU µs per call @ active
+MHz, each over 256 batches of 48 calls. They include the hot append,
+inline cold decode and reduction. They exclude fitting, upload,
+diagnostic unpack, output projection and the rest of the model. Maximum
+relative L2 drift from the corresponding FP64 oracle was below 3.3e-7.
+
+| Input | Visit | Original P8 | Tiled P8 | Adaptive 50% |
+|---|---:|---:|---:|---:|
+| C++ | 1 | 217.497 @ 1397.64 | 65.438 @ 1396.40 | 74.393 @ 1394.80 |
+| C++ | 2 | 217.613 @ 1398.00 | 65.604 @ 1397.54 | 74.293 @ 1398.00 |
+| Manual 3 | 1 | 217.549 @ 1398.00 | 65.894 @ 1398.00 | 74.407 @ 1398.00 |
+| Manual 3 | 2 | 217.391 @ 1398.00 | 65.422 @ 1398.00 | 74.643 @ 1397.14 |
+
+On C++ visit one the original partitioning took 254.021 µs at 1,397.22
+MHz for adaptive P8. Splitting into 64 tiles took 92.085 µs at 1,396.22
+MHz. Loading one metadata record per lane brought this to 84.202 µs at
+1,389.88 MHz. The final 128-tile split groups 32 aligned positions per
+cold SIMD group, broadcasts the rearranged metadata and prefetches the
+next code words. Unrolling four iterations instead of two took 93.648 µs
+at 1,397.82 MHz. Loading metadata uniformly took 79.205 µs at 1,398 MHz.
+Both produced the same output hashes as the selected kernel.
+
+The primary policy saves 4.12% of cold KV and 2.59% including the hot
+suffix. Its 2.91–2.93× speedup over the original path comes from the
+schedule. On the same schedule it takes 12.9–14.1% longer than Compact
+P8. Keep both options experimental. Test the tiled Compact control in
+the full graph before changing the inference default. The offline scale
+search is expensive and has no online encoder in this experiment.
+
 ## Prefill acceptance criteria
 
 Compare repeated warm end-to-end prefill latency on the same BF16 file, IDs,
