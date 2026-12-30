@@ -56,6 +56,49 @@ def _projected_inputs(q, keys):
     return grouped_q, keys
 
 
+def calibration_page_plans(q, keys, base, wide, mandatory, budget):
+    """Rank cold K upgrades by projected gain, with and without squared attention.
+
+    Keys end at the last calibration query. The last len(q) positions are
+    causal hot rows. Base already contains any mandatory Wide pages.
+    """
+    grouped, keys = _projected_inputs(q, keys)
+    base, wide = np.asarray(base), np.asarray(wide)
+    require(base.ndim == 3 and base.shape == wide.shape and base.shape[1:] == (8, 128)
+            and len(base) > 0 and len(base) % 32 == 0 and len(base)+len(q) <= len(keys)
+            and np.isfinite(base).all() and np.isfinite(wide).all(), 'Invalid calibration candidates')
+    require(base.dtype == wide.dtype == keys.dtype
+            and base[0].tobytes() == keys[0].tobytes() == wide[0].tobytes(),
+            'Changed exact sink')
+    pages = len(base)//32
+    require(type(budget) is int and len(mandatory) <= budget <= pages
+            and all(type(p) is int and 0 <= p < pages for p in mandatory)
+            and len(set(mandatory)) == len(mandatory), 'Invalid Wide page budget')
+
+    # Keep the three GQA heads separate through softmax. Hot rows and the
+    # sink affect normalization even though neither can contribute a gain.
+    original = keys.astype(np.float64, copy=False)
+    scores = grouped @ original.transpose(1, 2, 0) / np.sqrt(128.)
+    for t in range(len(q)):
+        scores[:, 3*t:3*t+3, len(keys)-len(q)+t+1:] = -np.inf
+    prob = np.exp(scores-scores.max(axis=2, keepdims=True))
+    prob /= prob.sum(axis=2, keepdims=True)
+
+    def squared_error(candidate):
+        delta = original[:len(base)]-candidate
+        return np.square(grouped @ delta.transpose(1, 2, 0))
+
+    def select(gain):
+        totals = gain.reshape(8, -1, pages, 32).sum(axis=(0, 1, 3))
+        require(np.isfinite(totals).all(), 'Nonfinite calibration gain')
+        eligible = (p for p in range(pages) if p not in mandatory and totals[p] > 0)
+        ranked = sorted(eligible, key=lambda p: (-totals[p], p))
+        return sorted([*mandatory, *ranked[:budget-len(mandatory)]])
+
+    gain = squared_error(base)-squared_error(wide)
+    return select(gain), select(gain*np.square(prob[:, :, :len(base)]))
+
+
 def _projected_qk_sse(q, keys, other=None):
     """Project keys, or other-minus-keys, with bounded batched matmuls."""
     total = 0.0

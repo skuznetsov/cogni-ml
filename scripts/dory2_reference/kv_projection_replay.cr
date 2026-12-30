@@ -179,7 +179,14 @@ module ML::Dory2::Metal
   end
 end
 
-abort "Usage: kv_projection_replay IDS CAPTURE REPLACEMENT_FOLDER OUTPUT.f32 [REPLACEMENT_FOLDER OUTPUT.f32 ...]" unless ARGV.size >= 4 && ARGV.size.even?
+delay = 0
+if ARGV.first?.try(&.starts_with?("--delay="))
+  value = ARGV.shift.lchop("--delay=")
+  count = value.to_i?
+  abort "Expected --delay=0..#{SUFFIX_ROWS - 1}" unless value.matches?(/\A[0-9]+\z/) && count && count.in?(0...SUFFIX_ROWS)
+  delay = count
+end
+abort "Usage: kv_projection_replay [--delay=N] IDS CAPTURE REPLACEMENT_FOLDER OUTPUT.f32 [REPLACEMENT_FOLDER OUTPUT.f32 ...]" unless ARGV.size >= 4 && ARGV.size.even?
 
 ids_path = File.expand_path(ARGV[0])
 capture_dir = File.expand_path(ARGV[1])
@@ -233,23 +240,24 @@ begin
                   else
                     replacement_inputs[arm.replacement]?
                   end
-          if input
-            SLOTS.each do |slot|
-              raw = File.read(input.paths[slot])
-              bytes = raw.to_slice
-              raise "Cold replacement size changed for slot #{slot}" unless bytes.size == COLD_SLOT_BYTES
-              actual_digest = Digest::SHA256.hexdigest(bytes)
-              raise "Cold replacement SHA256 changed for slot #{slot}" unless actual_digest == input.digests[slot]
-              cold_stage.contents.as(UInt8*).copy_from(bytes.to_unsafe, COLD_SLOT_BYTES.to_i)
-              target = session.kv_projection_replay_view(slot)
-              ML::Metal::Dispatch.execute_blit do |blit|
-                blit.copy_buffer(cold_stage, 0, target.buffer, target.offset.to_i32, COLD_SLOT_BYTES.to_i32)
-              end
-            end
-          end
-
           output = Bytes.new(OUTPUT_BYTES.to_i32, 0_u8)
           SUFFIX_ROWS.times do |step|
+            # Replay the calibration tokens as native single-row steps. Keep
+            # their hot KV and recurrent state when switching the cold rows.
+            if input && step == delay
+              SLOTS.each do |slot|
+                raw = File.read(input.paths[slot])
+                bytes = raw.to_slice
+                raise "Cold replacement size changed for slot #{slot}" unless bytes.size == COLD_SLOT_BYTES
+                actual_digest = Digest::SHA256.hexdigest(bytes)
+                raise "Cold replacement SHA256 changed for slot #{slot}" unless actual_digest == input.digests[slot]
+                cold_stage.contents.as(UInt8*).copy_from(bytes.to_unsafe, COLD_SLOT_BYTES.to_i)
+                target = session.kv_projection_replay_view(slot)
+                ML::Metal::Dispatch.execute_blit do |blit|
+                  blit.copy_buffer(cold_stage, 0, target.buffer, target.offset.to_i32, COLD_SLOT_BYTES.to_i32)
+                end
+              end
+            end
             token = ids[PREFIX_ROWS + step]
             session.append([token], trace: false)
             logits = session.logits
@@ -258,7 +266,7 @@ begin
               raise "Nonfinite logit at teacher-forced step #{step}, vocab index #{index}" unless value.finite?
             end
             row_bytes = Slice.new(logits.to_unsafe, logits.size).to_unsafe_bytes
-            if arm.replacement == "-"
+            if arm.replacement == "-" || step < delay
               row_sha256 = Digest::SHA256.hexdigest(row_bytes)
               expected_sha256 = capture_info[:final_logits_sha256][step]
               raise "Native replay logits differ from capture at step #{step}" unless row_sha256 == expected_sha256
@@ -285,14 +293,15 @@ begin
           arm_hashes = input ? input.digests : [] of String
           arm_results << {replacement: arm_name, output: arm.output, shape: [SUFFIX_ROWS, VOCAB], dtype: "float32le",
                           bytes: OUTPUT_BYTES, sha256: output_sha256, cold_slot_sha256: arm_hashes}
-          puts({arm: arm_results.last, position: session.position, prefix_tokens: PREFIX_ROWS,
+          puts({arm: arm_results.last, position: session.position, prefix_tokens: PREFIX_ROWS, replacement_delay_rows: delay,
                 teacher_forced_suffix_tokens: SUFFIX_ROWS}.to_json)
           STDOUT.flush
         end
         puts({status: "complete", capture: capture_dir, capture_metadata_sha256: capture_info[:metadata_sha256],
               ids_file: ids_path, ids_file_tokens: ids_file_tokens, ids_used_sha256: capture_info[:ids_sha256],
               kv_shape: [CONTEXT, 2, 8, 128], kv_dtype: "float16", slots: SLOTS,
-              cold_rows_replaced: COLD_ROWS, hot_rows_preserved: HOT_ROWS, replay_shape: [SUFFIX_ROWS, VOCAB],
+              cold_rows_replaced: COLD_ROWS, hot_rows_preserved: HOT_ROWS, replacement_delay_rows: delay,
+              replay_shape: [SUFFIX_ROWS, VOCAB],
               replay_dtype: "float32le", layout: {loops: 2, cache_mode: "per_loop", kv_slots: session.layout.kv_slots,
                                                   attention_mapping: live_mapping}, outputs: arm_results}.to_json)
       ensure

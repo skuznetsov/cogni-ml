@@ -16,9 +16,14 @@ def log_probs(logits):
     return x-np.log(np.exp(x).sum(axis=1, keepdims=True))
 
 
-def compare(base, candidate, labels):
+def compare(base, candidate, labels, *, delay=0):
     require(base.ndim == 2 and base.shape == candidate.shape and len(labels) == len(base)-1
             and np.isfinite(base).all() and np.isfinite(candidate).all(), 'Invalid logits')
+    require(type(delay) is int and 0 <= delay < len(base), 'Invalid replacement delay')
+    if delay:
+        require(base[:delay].tobytes() == candidate[:delay].tobytes(),
+                'Native calibration logits changed before replacement')
+        base, candidate, labels = base[delay:], candidate[delay:], labels[delay:]
     ref, test = log_probs(base), log_probs(candidate)
     diff = ref-test
     values = (np.exp(ref)*diff).sum(axis=1)
@@ -28,7 +33,7 @@ def compare(base, candidate, labels):
                 delta_nll_nats=diff[np.arange(len(labels)), labels].tolist())
 
 
-def score(root, names, arms):
+def score(root, names, arms, *, delay=0):
     results = {}
     require(len(set(names)) == len(names) and len(set(arms)) == len(arms), 'Duplicate prompt or arm')
     for name in names:
@@ -43,7 +48,7 @@ def score(root, names, arms):
         require([hashlib.sha256(row).hexdigest() for row in base] == capture.meta['final_logits_sha256'],
                 'Native replay diverged from capture')
         # Row t predicts the token at t+1. The final logit row has no known label.
-        results[name] = {arm: compare(base, read(arm), ids[ROWS-STEPS+1:]) for arm in arms}
+        results[name] = {arm: compare(base, read(arm), ids[ROWS-STEPS+1:], delay=delay) for arm in arms}
     summary = {}
     for arm in arms:
         kl = np.concatenate([r[arm]['kl_nats'] for r in results.values()])
@@ -51,8 +56,8 @@ def score(root, names, arms):
         nll = np.concatenate([r[arm]['delta_nll_nats'] for r in results.values()])
         summary[arm] = dict(kl_nats=float(kl.mean()), max_kl_nats=float(kl.max()),
                             top1_match=int(match.sum()), steps=len(match), labels=len(nll),
-                            delta_nll_nats=float(nll.mean()))
-    return dict(summary=summary, results=results)
+                            delta_nll_nats=float(nll.mean()) if len(nll) else None)
+    return dict(summary=summary, results=results, replacement_delay_rows=delay)
 
 
 if __name__ == '__main__':
@@ -60,5 +65,7 @@ if __name__ == '__main__':
     ap.add_argument('root', type=Path)
     ap.add_argument('--test', nargs='+', required=True)
     ap.add_argument('--arms', nargs='+', required=True)
+    ap.add_argument('--delay', type=int, default=0, choices=range(STEPS),
+                    help='Require exact calibration logits and exclude those rows from scoring')
     args = ap.parse_args()
-    print(json.dumps(score(args.root, args.test, args.arms), indent=2, allow_nan=False))
+    print(json.dumps(score(args.root, args.test, args.arms, delay=args.delay), indent=2, allow_nan=False))

@@ -96,6 +96,25 @@ class ProjectionTest(unittest.TestCase):
         self.assertAlmostEqual(flipped['delta_nll_nats'][0], 1.)
         self.assertGreater(min(flipped['kl_nats']), 0.)
 
+    def test_delayed_swap_scores_only_post_swap_logits_and_labels(self):
+        base = np.array([[0., 1.], [1., 0.], [0., 5.], [3., 1.]], '<f4')
+        trial = base.copy()
+        trial[2:] = trial[2:, ::-1]
+        labels = [0, 0, 1]
+        result = compare(base, trial, labels, delay=2)
+        self.assertEqual(result, compare(base[2:], trial[2:], [1]))
+        self.assertEqual(result['top1_match'], [False, False])
+        self.assertAlmostEqual(result['delta_nll_nats'][0], 5.)
+        last = base.copy()
+        last[-1] = trial[-1]
+        self.assertEqual(compare(base, last, labels, delay=3)['delta_nll_nats'], [])
+        for delay in (-1, 4, True, 1.5):
+            with self.assertRaises(ValueError):
+                compare(base, base, labels, delay=delay)
+        trial[0, 0] = -0.0
+        with self.assertRaisesRegex(ValueError, 'calibration'):
+            compare(base, trial, labels, delay=2)
+
 
 if __name__ == '__main__':
     unittest.main()

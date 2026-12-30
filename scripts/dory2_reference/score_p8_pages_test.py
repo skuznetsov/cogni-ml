@@ -5,10 +5,49 @@ import unittest
 
 import numpy as np
 
-from score_p8_pages import page_policy, projected_k_metrics, projected_k_reference_sse, read_logits
+from score_p8_pages import (calibration_page_plans, page_policy, projected_k_metrics,
+                            projected_k_reference_sse, read_logits)
 
 
 class PagePolicyTest(unittest.TestCase):
+    def test_calibration_masks_future_keys_and_normalizes_over_hot_rows(self):
+        q = np.zeros((2, 24, 128))
+        q[0, 2, 0] = q[1, 3, 1] = 1
+        keys = np.zeros((66, 8, 128))
+        compact = keys[:64].copy()
+        compact[1, 0, 0] = 2
+        compact[32, 1, 1] = 1.5
+        # A future hot key would erase the first query's gain if it leaked.
+        keys[65, 0, 0] = 1000
+        wide = keys[:64].copy()
+        self.assertEqual(calibration_page_plans(q, keys, compact, wide, [], 1), ([0], [0]))
+        # A visible hot key changes only the probability-weighted winner.
+        keys[64, 0, 0] = np.sqrt(128.)*np.log(65.)
+        self.assertEqual(calibration_page_plans(q, keys, compact, wide, [], 1), ([0], [1]))
+        self.assertEqual(calibration_page_plans(q, keys, compact, wide, [0], 1), ([0], [0]))
+        for fixed in ([0, 0], [-1], [2], [0, 1]):
+            with self.assertRaises(ValueError):
+                calibration_page_plans(q, keys, compact, wide, fixed, 1)
+        with self.assertRaises(ValueError):
+            calibration_page_plans(q, keys[:65], compact, wide, [], 1)
+        compact[0, 0, 0] = 1
+        with self.assertRaisesRegex(ValueError, 'sink'):
+            calibration_page_plans(q, keys, compact, wide, [], 1)
+        compact[0, 0, 0] = -0.
+        with self.assertRaisesRegex(ValueError, 'sink'):
+            calibration_page_plans(q, keys, compact, wide, [], 1)
+
+    def test_calibration_breaks_ties_by_page_and_skips_nonpositive_gain(self):
+        q = np.zeros((1, 24, 128))
+        q[0, 23, 7] = 1.
+        keys = np.zeros((129, 8, 128))
+        base = keys[:128].copy()
+        wide = base.copy()
+        base[[1, 33, 65], 7, 7] = 1.
+        wide[65, 7, 7] = 2.  # Wide can be worse than Compact.
+        self.assertEqual(calibration_page_plans(q, keys, base, wide, [], 1), ([0], [0]))
+        self.assertEqual(calibration_page_plans(q, keys, base, wide, [], 4), ([0, 1], [0, 1]))
+
     def test_legacy_and_query_free_controls(self):
         self.assertEqual(page_policy('pages0', dict(query_rows=8)), 0)
         self.assertEqual(page_policy('uniform10', dict(query_rows=8)), 10)

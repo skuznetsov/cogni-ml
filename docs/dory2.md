@@ -2478,6 +2478,108 @@ had valid clock telemetry and all were below 1,370 MHz (maximum 1,330
 MHz). Five had sample gaps and three had invalid readings. No window
 met the timing criteria, so this experiment reports no speed ranking.
 
+One additional process per mode in a separate GPU window reproduced all
+eight sets of plans, logits and greedy tokens. Of the 24 new decode
+windows, 23 had usable clock data (maximum 1,196.3 MHz) and one had a
+sample gap. In total, **0 of 78** met the 1,370 MHz floor. These timings
+cover the existing selectors only and exclude prefill and conversion.
+
+### Delayed Wide selection on the full Metal graph
+
+To isolate which queries inform the plan, switch the cold cache at the
+**same position** for early and delayed selection. Prefill 4,080 tokens,
+then replay eight individual known tokens with the original FP16 KV.
+Before appending token 4,088, replace only rows 0–3,071 at all nine
+visits. Preserve the hot KV and recurrent state. The last eight steps
+run the entire graph with fixed token IDs and newly computed queries.
+This lets changes in attention propagate to later layers and steps.
+
+Use the [offline planner](../scripts/dory2_reference/score_p8_pages.py)
+with the decoded `pages0` baseline and the same cold rows packed by
+`PagedP8Codec.pack` with all 96 pages Wide, then decoded. Verify both
+candidates against the exact first row. For each slot, `kv` is its
+native FP16 capture and `cal` and `q` are its prefill and suffix queries.
+Pass only keys through the end of each calibration interval.
+
+```python
+from score_p8_pages import calibration_page_plans
+
+args = (base[:, 0], wide[:, 0], mandatory_pages, 10)
+early_raw, early_mass = calibration_page_plans(cal[-8:], kv[:4080, 0], *args)
+late_raw, late_mass = calibration_page_plans(q[:8], kv[:4088, 0], *args)
+trial = base.copy().reshape(96, 32, 2, 8, 128)
+trial[late_mass] = wide.reshape(trial.shape)[late_mass]
+trial.tofile(plan_dir / f"slot{slot}.kv")
+```
+
+The raw ranking uses the reduction in squared projected K error.
+The weighted ranking multiplies each term by the squared FP16 attention
+probability for **that query head and key position**. Normalize over all
+visible keys, including position zero and the hot tail. Each plan keeps
+the mandatory pages and fills up to ten pages with positive gains.
+All tested plans used exactly ten. The selected pages replace both K
+and V. The rotated control borrows another suffix's delayed weighted plan.
+
+Save one folder per plan. With the capture and replay setup above,
+use a fresh logit directory and pass the same delay to both tools.
+
+```sh
+mkdir -p "$D/logits/$name"
+scripts/run_safe.sh "$D/kv_projection_replay" 500 21000 --delay=8 \
+  "$D/ids/$name.ids" "$D/captures/$name" - "$D/logits/$name/native.f32" \
+  "$early" "$D/logits/$name/early_mass.f32" "$late" "$D/logits/$name/late_mass.f32"
+python3 -B "$R/kv_projection_logits.py" "$D" --test "$name" --delay 8 --arms early_mass late_mass
+```
+
+The default delay is zero. Both tools check the native calibration
+logits bitwise. The scorer excludes those rows and aligns each remaining
+row with the next known ID. A delay of 15 leaves one KL row and no
+known labels, so mean delta NLL is null. Delays outside 0–15 are invalid.
+
+The seven replay suffixes share one 4,080-token prefix and each repeats
+16 tokens from a different cold page. They are correlated stress cases.
+The table uses micro-nats for mean KL from FP16 KV, worst single-row KL
+and mean candidate minus FP16 NLL. There are 56 post-switch rows and 49
+known labels. Each policy matched the FP16 top token on 55 of 56 rows.
+
+| Selection | Mean KL | Worst KL | Delta NLL |
+| --- | ---: | ---: | ---: |
+| Early raw | 22.531 | 253.326 | −546 |
+| Delayed raw | 23.270 | 255.378 | −550 |
+| Early weighted | 22.374 | 250.205 | −219 |
+| Delayed weighted | 11.040 | 88.380 | +152 |
+| Rotated delayed weighted | 16.010 | 110.547 | +349 |
+
+Delayed weighting reduced mean KL on all seven suffixes compared with
+early weighting, a 50.7% pooled reduction. It beat the rotated plan on
+six of seven, losing on page 4 (5.234 versus 4.629). Delta NLL increased
+by 371 micro-nats relative to early weighting. On page 87, suffix row 9,
+the FP16 winner still lost by 0.014975 logits, down from 0.040496 with
+early weighting. Lower KL alone does not guarantee the same greedy token.
+
+On the six ordinary prompts all four policies matched FP16 top-1 on
+48/48 rows. The same units apply below, with 42 known labels.
+
+| Selection | Mean KL | Worst KL | Delta NLL |
+| --- | ---: | ---: | ---: |
+| Early raw | 3.455 | 96.142 | +259 |
+| Delayed raw | 3.678 | 106.486 | +106 |
+| Early weighted | 3.227 | 100.978 | +145 |
+| Delayed weighted | 2.990 | 84.014 | +316 |
+
+At the delayed checkpoint, probability weighting reduced KL versus raw
+projection on all six texts. Moving the weighted selection later helped
+only three of six. The 7.4% pooled reduction depended on `manual2`.
+Excluding it reversed the comparison, from 1.037 to 1.099 micro-nats.
+Mean NLL increased on every text when delaying weighted selection.
+
+Keep the live selector unchanged. These are teacher-forced quality
+checks on 4,096 tokens with Q4_K_M weights and two loops. Across the
+59 replacement runs, all 472 calibration rows matched the FP16 logits
+bitwise. The replay uses decoded FP16 buffers and offline page rankings.
+It does not measure packed decoding speed, memory savings or free
+generation with this policy.
+
 ## Prefill acceptance criteria
 
 Compare repeated warm end-to-end prefill latency on the same BF16 file, IDs,
