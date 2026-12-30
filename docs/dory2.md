@@ -1695,6 +1695,123 @@ call was 97.67 µs at 1,394 MHz for P8 and 98.19 µs at 1,392 MHz for the
 selected profile. Both use the same kernel. The timings exclude fitting
 and decoding, and establish no end-to-end speedup.
 
+### Adaptive P4 corrections and native Metal replay
+
+The [DVV2 experiment](../scripts/dory2_reference/kv_delta.py) keeps both
+visits' K and the second visit's V in independent refined compact P8.
+The first visit can refer to the second only after both visits have
+finished the cold prefix. As above, each input has 3,072 cold rows,
+1,024 hot FP16 rows, 128 calibration queries and 16 later appends.
+The live model's cache policy is unchanged.
+
+For each layer the previous four-patch recipe determines which vectors
+use P8, FP16 or P4. The adaptive alternatives rank up to eight original
+FP16 channels per P4 vector by the single-channel score above, evaluated
+against the full **unpatched** mixed output. A dynamic program maximizes
+the sum of these scores in each 64-vector page. Its budget is 25%, 50%
+or 100% of the additional aligned bytes required by four patches on every
+P4 vector. Alignment slack is usable. Interactions between changes make
+the sum an approximation. The reported errors come from decoding the
+sealed bytes and recomputing causal attention. The fixed-four control
+retains the original coordinate sweep.
+
+The [codec](../scripts/dory2_reference/kv_delta_codec.py) uses a 16-byte
+header, a 32-bit absolute offset per page and a 16-bit descriptor per
+logical vector. The low 12 bits address words within the page. The high
+four bits encode P8 (15), FP16 (14) or the P4 patch count (0 to 8).
+Physical order is stable within those three groups. P8 and FP16 occupy
+144 and 256 bytes. P4 stores two FP32 moments, 64 bytes of paired
+nibbles and three bytes per patch, padded to a word. Pages start on
+16-byte boundaries. These costs are included in the table.
+
+The original 8/25/40% P4 allocation failed on the third 4K span of the
+Inkling manual. With the preselected 50% patch budget, the relative
+error of layer 33 reached 1.293 times P8. At append 13, one query assigned
+56.34% probability to row 1,711 under the P8 keys, up from a calibration
+maximum of 0.061% for that KV head and row. Restoring just that V vector
+to P8 after observing the failure reduced the ratio to 0.951. This
+diagnostic uses future information and is excluded from fitting.
+
+The revised allocation (`--cap-last`) reduces layer 33 to 20% P4.
+It retains 8/25% on layers 19/26 and 2/4/4% exact FP16. It was frozen
+before evaluating the second 4K spans of the manual and GDP Metal source.
+The 12 prompts comprise the preceding eight and spans [8192,12288) and
+[4096,8192) of both sources, with no common 32-token span across prompts.
+The two final spans are held out from this adjustment. They come from
+the same source documents. The 50% budget passed all six held-out layer
+limits, with three of 96 individual steps over P8. On the full panel the
+uncapped profile passed 35/36 at 63.779 MiB.
+
+| Revised allocation | Mean MiB | Layer limits | Pooled relative L2 | Steps over P8 | Worst step / P8 |
+|---|---:|---:|---:|---:|---:|
+| Independent P8 | 64.500 | 36/36 | 0.372555% | 0/576 | 1.000 |
+| No patches | 64.017 | 32/36 | 0.356793% | 40/576 | 2.318 |
+| Fixed four | 64.167 | 36/36 | 0.354738% | 19/576 | 1.881 |
+| Adaptive 25% | 64.050 | 36/36 | 0.355229% | 25/576 | 2.150 |
+| Adaptive 50% | 64.089 | 36/36 | 0.354928% | 21/576 | 2.037 |
+| Adaptive 100% | 64.167 | 36/36 | 0.354657% | 18/576 | 1.893 |
+
+The 50% budget averages 1.949 patches per P4 vector. It saves 431,156
+bytes (0.64%) across the six slots, including the hot suffix and counting
+the second visit's V once. This is serialized storage assuming shared
+donor V, excluding other slots, LUTs, allocator padding, workspace and
+diagnostics. The replay supplies a separate donor V file for the first
+visit. It does not measure total resident memory for a live model.
+
+The [Metal kernel](../scripts/dory2_reference/kv_delta.metal) resolves
+32 addresses across a SIMD group, broadcasts them in causal order and
+loads the next pair of codes while processing the current one. It reuses
+compact P8 unpacking, the three-query GQA update and the final reduction.
+The [replay](../scripts/dory2_reference/kv_attention_replay.cr) validates
+record layout before dispatch. It compares all 9,437,184 reconstructed
+cold V values bitwise with the CPU decoder before timing each mixed run.
+The diagnostic buffer is released before warmup. Only the hot suffix
+of the dense KV fixture is uploaded for timed attention.
+
+Use the preceding capture and packed inputs with a rebuilt replay binary.
+Each replay invocation should run separately under the idle and clock
+guards described above. Omit `--cap-last` to reproduce the rejected profile.
+
+```sh
+python3 -B "$s/kv_delta.py" fit "$D/capture" "$D/encoded" "$D/source.json" "$D/adaptive" --cap-last
+python3 -B "$s/kv_delta.py" score "$D/capture" "$D/encoded" "$D/source.json" "$D/adaptive" \
+  --emit "$D/native" > "$D/adaptive-scores.json"
+scripts/run_safe.sh "$D/kv_attention_replay" 240 16000 "$D/native/p8" --packed-p8 --batches 256 --reps 3
+scripts/run_safe.sh "$D/kv_attention_replay" 240 16000 "$D/native/adapt50" --delta-v --batches 256 --reps 3
+```
+
+On an M2 Max, all 24 final samples passed the same clock, utilization
+and coverage filters as above. Each series ran separately with three
+idle readings at or below 10% before each repeat. The table gives the
+best of three GPU times per append and attention call, including inline
+decoding and reduction. Each repeat ran 256 batches of 48 calls. Fitting,
+upload, diagnostics and the output projection are outside the timing.
+
+| Input | Cold KV | GPU µs/call | Active MHz | GPU busy |
+|---|---|---:|---:|---:|
+| C++ | Independent P8 | 217.469 | 1397.62 | 99.76% |
+| C++ | No patches | 312.713 | 1387.24 | 98.14% |
+| C++ | Fixed four | 381.123 | 1397.84 | 99.93% |
+| C++ | Adaptive 25% | 324.038 | 1393.08 | 98.19% |
+| C++ | Adaptive 50% | 339.086 | 1385.66 | 99.56% |
+| C++ | Adaptive 100% | 368.853 | 1397.50 | 99.62% |
+| Manual, third span | Independent P8 | 217.438 | 1397.26 | 98.81% |
+| Manual, third span | Adaptive 50% | 311.581 | 1394.39 | 99.56% |
+
+The serial-address prototype took 422.206 µs at 1397.27 MHz on C++
+with the 50% budget. Resolving 32 addresses together took 407.733 µs
+at 1397.96 MHz. Prefetching code words further reduced the time to
+339.086 µs in the final build, with identical replay output hashes.
+The maximum relative L2 difference from the CPU attention oracle was
+below 3.3e-7 for the final series. A one-bit change to the expected
+cold V data stopped the replay at the affected channel before warmup.
+The original FP16 replay still reproduced all three C++ outputs exactly.
+
+Keep independent P8 for this comparison. Even without patches the mixed
+decoder was slower on C++. Adaptive 50% took 56% longer on C++ and 43%
+longer on the manual span. Passing the aggregate layer limits at frozen
+queries does not establish quality in free generation or at longer contexts.
+
 ## Prefill acceptance criteria
 
 Compare repeated warm end-to-end prefill latency on the same BF16 file, IDs,

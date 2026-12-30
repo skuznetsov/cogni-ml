@@ -191,6 +191,30 @@ def error_metrics(candidate, baseline):
     ]
 
 
+def calibration(data, slot):
+    """Build the common, causally truncated P8 control for both V formats."""
+    q = data.captured(slot, 'cal.q')
+    kv = data.captured(slot, 'kv')[:PREFIX]
+    native = data.captured(slot, 'cal.out')
+    raw8, cold = data.arm(slot, 'p8')
+    raw4, delta = data.arm(slot, 'p4x0')
+    donor = data.donor(slot)
+    original = kv[:COLD, 1]
+    p8 = kv.copy()
+    p8[:COLD] = cold
+    ref = attention(q, kv)
+    drift = ratio(float(np.sum((ref-native)**2)), float(np.sum(ref**2)))
+    require(drift < 1e-5, f'Calibration oracle drift {drift}')
+    a = probabilities(q, p8[:, 0])
+    expected = ref.reshape(-1, HEADS, 3, WIDTH).transpose(1, 0, 2, 3).reshape(HEADS, -1, WIDTH)
+    error = a @ p8[:, 1].astype('d').transpose(1, 0, 2) - expected
+    a = a[:, :, :COLD].copy()
+    base_sse = float(np.sum(error**2))
+    layer = dict(oracle=drift, p8_sse=base_sse, methods={},
+                 prefix_sha256=prefix_digest(kv, cold, donor))
+    return a, error, original, raw8, cold, raw4, delta, donor, layer
+
+
 def fit(data, out, profiles):
     """Seal the policies before reading any of the final 16 queries."""
     from kv_value_codec import pack, packed_size, unpack
@@ -199,25 +223,8 @@ def fit(data, out, profiles):
     out.mkdir(parents=True)
     record = dict(ids=data.ids, targets=data.targets, calibration_steps=data.steps, layers={})
     for index, slot in enumerate(data.targets):
-        q = data.captured(slot, 'cal.q')
-        kv = data.captured(slot, 'kv')[:PREFIX]
-        native = data.captured(slot, 'cal.out')
-        raw8, cold = data.arm(slot, 'p8')
-        raw4, delta = data.arm(slot, 'p4x0')
-        donor = data.donor(slot)
-        original = kv[:COLD, 1]
-        p8 = kv.copy()
-        p8[:COLD] = cold
-        ref = attention(q, kv)
-        drift = ratio(float(np.sum((ref-native)**2)), float(np.sum(ref**2)))
-        require(drift < 1e-5, f'Calibration oracle drift {drift}')
-        a = probabilities(q, p8[:, 0])
-        expected = ref.reshape(-1, HEADS, 3, WIDTH).transpose(1, 0, 2, 3).reshape(HEADS, -1, WIDTH)
-        error = a @ p8[:, 1].astype('d').transpose(1, 0, 2) - expected
-        a = a[:, :, :COLD].copy()
-        base_sse = float(np.sum(error**2))
-        layer = dict(oracle=drift, p8_sse=base_sse, methods={},
-                     prefix_sha256=prefix_digest(kv, cold, donor))
+        a, error, original, raw8, cold, raw4, delta, donor, layer = calibration(data, slot)
+        base_sse = layer['p8_sse']
         for profile in profiles:
             label = profile_name(profile)
             recipe = profile[index]
@@ -235,9 +242,10 @@ def fit(data, out, profiles):
     (out/'fit.json').write_text(json.dumps(record, indent=2, allow_nan=False)+'\n')
 
 
-def score(data, directory, replay=None):
+def score(data, directory, replay=None, *, decoder=None):
     """Reconstruct exclusively from the saved V stream and the P8 donor."""
-    from kv_value_codec import unpack
+    if decoder is None:
+        from kv_value_codec import unpack as decoder
 
     fitted = json.loads((directory/'fit.json').read_text())
     require((data.ids, data.targets, data.steps) ==
@@ -272,7 +280,7 @@ def score(data, directory, replay=None):
                 payload = checked(directory/f'slot{slot}.{name}.vpack', method['sha256'])
                 size = len(payload)
                 require(size == method['size'], 'V stream size mismatch')
-                decoded[:COLD, 1] = unpack(payload, donor)
+                decoded[:COLD, 1] = decoder(payload, donor)
             errors = base if name == 'p8' else ((attention(q, decoded)-ref)**2).sum(axis=(1, 2))
             layer, steps = error_metrics(errors, base)
             result['vs_p8'].append(layer)
