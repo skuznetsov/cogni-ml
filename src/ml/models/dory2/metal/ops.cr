@@ -466,6 +466,7 @@ module ML::Dory2::Metal
     # Borrow the idle GDP workspace for one projection. A serial encoder
     # consumes every tile before another projection or the GDP core reuses it.
     # Each 64x64 tile holds 1024 bytes of metadata and 4096 byte codes.
+    private PACK_THREADS       =  128 # Two workers per row of a 64-channel tile
     private Q4_PACK_MIN_TOKENS = 1024
     private GDP_Q4_GROUPS      = 14336 // 64 + 2 + 5 # alpha and beta round up separately
 
@@ -484,11 +485,11 @@ module ML::Dory2::Metal
       unless weight.offset % 16 == 0 && weight.size == (width // 256) * rows * (q4 ? 144_i64 : 210_i64)
         raise ArgumentError.new("Invalid Dory2 K tile source")
       end
-      set_simd_pipeline(q4 ? "dory2_q4_k_pack" : "dory2_q6_k_pack", QUANT_MM, 256)
+      set_simd_pipeline(q4 ? "dory2_q4_k_pack" : "dory2_q6_k_pack", QUANT_MM, PACK_THREADS)
       weight.bind(@encoder, 0)
       scratch.bind(@encoder, 1, ML::Metal::BufferAccess::Write)
       @encoder.set_value(width.to_u32, 2)
-      @encoder.dispatch_threadgroups({rows // 64, width // 64, 1}, {256, 1, 1})
+      @encoder.dispatch_threadgroups({rows // 64, width // 64, 1}, {PACK_THREADS, 1, 1})
       scratch
     end
 
@@ -708,7 +709,7 @@ module ML::Dory2::Metal
         set_simd_pipeline(decode_name, GDP_MV, decode_threads)
       elsif group_tiles
         t = 64
-        set_simd_pipeline("dory2_gdp_q4_k_pack", QUANT_MM, 256)
+        set_simd_pipeline("dory2_gdp_q4_k_pack", QUANT_MM, PACK_THREADS)
       elsif tiles
         t = set_packed_projection(n, "dory2_gdp_q6_k_mm_64x64_tiled", "dory2_gdp_q6_k_mm_64x128_tiled")
       elsif quant
@@ -735,7 +736,7 @@ module ML::Dory2::Metal
       end
       if group_tiles
         group_tiles.bind(@encoder, 6, ML::Metal::BufferAccess::Write)
-        @encoder.dispatch_threadgroups({GDP_Q4_GROUPS, 3072 // 64, 1}, {256, 1, 1})
+        @encoder.dispatch_threadgroups({GDP_Q4_GROUPS, 3072 // 64, 1}, {PACK_THREADS, 1, 1})
         t = set_packed_projection(n, "dory2_gdp_q4_k_mm_64x64_tiled", "dory2_gdp_q4_k_mm_64x128_tiled")
         group_tiles.bind(@encoder, 0)
       end

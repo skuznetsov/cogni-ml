@@ -111,6 +111,8 @@ require "spec"
         if pipeline.thread_execution_width == 32 && pipeline.max_total_threads_per_threadgroup >= 512
           {% if flag?(:dory2_pp_stage) %}
             pipeline.static_threadgroup_memory_length.should eq(24_576_i64)
+          {% else %}
+            pipeline.static_threadgroup_memory_length.should eq(32_768_i64)
           {% end %}
           expected = tall
           threads = 512
@@ -154,6 +156,17 @@ require "spec"
       end
     end
     x
+  end
+
+  # Probe each K8 lane independently on the first and last K128 panels.
+  # Retain the other rows for dense reductions and subgroup edge cases.
+  private def qpanel_lanes!(x : Array(Float32), width : Int32) : Nil
+    256.times do |t|
+      row = QPREFIX + t * width
+      x.fill(0.0_f32, row, width)
+      column = t < 128 ? t : width - 256 + t
+      x[row + column] = 1.0_f32
+    end
   end
 
   # Isolate one byte of every four-code Q6_K word per token. This covers
@@ -1320,6 +1333,7 @@ require "spec"
             buffers = [] of ML::MetalBuffer
             begin
               x = edges ? qdecode_edges(n) : Array(Float32).new(QPREFIX + n * 3072) { |i| ((i * 71 + i // 11) % 503 - 251).to_f32 / 257 }
+              qpanel_lanes!(x, 3072) if n == 1152
               buffers << ML::MetalBuffer.from_array(x)
               input = qrows(buffers[0], n, 3072, 3072)
               size = 2 * QPREFIX + n * 12288
@@ -1421,6 +1435,7 @@ require "spec"
             buffers = [] of ML::MetalBuffer
             begin
               data = layout == :padded ? qdecode_edges(n, width) : Array(Float32).new(QPREFIX + n * width) { |i| ((i * 73 + i // 19) % 1021 - 510).to_f32 / 511 }
+              qpanel_lanes!(data, width) if tall
               buffers << ML::MetalBuffer.from_array(data)
               input = qrows(buffers.first, n, width, width)
               pitch = layout == :padded ? rows + 11 : (rows == 1024 ? 5120 : rows)
@@ -1808,6 +1823,7 @@ require "spec"
                     else
                       Array(Float32).new(QPREFIX + n * 3072) { |i| (i % 103 - 51).to_f32 / 63 }
                     end
+                qpanel_lanes!(x, 3072) if n == 1152
                 buffers << ML::MetalBuffer.from_array(x)
                 input = qrows(buffers.first, n, 3072, 3072)
                 # Both 96 and 288 round up to separate 64-row tiles.

@@ -5978,6 +5978,55 @@ two replay fixtures through position 4096. This establishes parity on
 the tested inputs. Recheck after changes to the GPU, compiler, model,
 tile geometry or scheduling.
 
+### Paired K8 weight fragments in packed prefill on M2 Max
+
+In a direct 64-channel by 128-token GEMM, each worker contributes 16
+weights to two 8-by-8 FP32 fragments that used to be 512 floats apart in
+threadgroup memory. Grouping them by K16 and then by channel brings
+the stride down to 64 floats. The writer and both matrix readers use
+the same layout. Activation loads, ascending K order, 512 threads,
+32 KiB of shared memory and the barrier count stay unchanged. Raw
+weights, smaller tiles, staged loads and SG8 retain K8-major storage.
+
+Packing each 64-by-64 tile now takes 128 workers instead of 256.
+Each worker writes two K16 vectors separated by 32 columns. Q4_K
+shares a load across the low and high nibbles. Q6_K shares the
+upper-bit stream and still reads the two low streams separately.
+Odd Q6_K blocks need two-byte alignment. Destination indices stay
+local to the tile even for grouped GDP, where source rows can be
+clamped. Tile size and scratch lifetime are unchanged.
+
+The Q4_K_M release runs used two loops, capacity 4096 and the same
+2048-token prefix as the previous comparison. Each series ran alone
+with one warmup and three measured appends through first-token
+readback. Three consecutive GPU samples at or below 10% preceded each
+pass. Only peaks at or above 1370 MHz in both clock reconstructions
+qualified. The table gives active residency after a 25 ms edge trim.
+
+| PP2048 variant | Best tok/s | GPU MHz | Eligible passes |
+| --- | ---: | ---: | ---: |
+| Control at `8a183ce9` | 927.50 | 1383.42 | 11/15 |
+| Adjacent fragments | 931.58 | 1384.21 | 9/9 |
+| Paired Q4_K and Q6_K packing only | 926.75 | 1383.99 | 5/6 |
+| Combined | 934.10 | 1384.72 | 5/12 |
+| Final rebuild of combined | 931.50 | 1384.37 | 3/3 |
+
+Two combined series peaked at 933.92 and 934.10 tok/s. The higher
+peak beat the control by 0.71%. After comment and spacing changes,
+the final rebuild led by 0.43%. A layout-only series also trailed a
+control series. Such small differences between peaks do not establish
+a sustained speedup. The 1050–1100 tok/s target remains open. The
+six packed GEMMs accounted for 84.74% of sampled ticks in the combined
+trace, versus 1.07% for 168 packing dispatches. Trace shares are
+diagnostic and include the effects of splitting compute passes.
+
+The 44 projection checks matched the baseline bitwise. The direct,
+staged and SG8 builds passed 17 Metal examples each, including
+one-hot inputs at both ends of the K dimension. Two replays matched
+all 46,792,704 finite reference logits bitwise through position 4096.
+This covers the tested Q4_K_M fixtures. Recheck after changing the
+compiler, GPU, model or layout.
+
 ## Initial measurements on M2 Max (`0c14198f`)
 
 These results cover the BF16 checkpoint above on Apple M2 Max with 64 GiB

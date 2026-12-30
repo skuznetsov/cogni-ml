@@ -55,15 +55,19 @@ struct Dory2Q4Tile {
 
 static inline void dory2_pack_q4_row(device const uchar* weights, device Dory2Q4Tile* tiles,
                                      uint width, uint channel, uint2 group, uint tid) {
-    const uint k = group.y * 64u + (tid % 4u) * 16u;
+    const uint k = group.y * 64u + (tid & 1u) * 16u;
     const uint within = k & 255u, sub = within / 32u;
     const device uchar* block = weights + ulong(channel) * (width / 256u * 144ul)
                                        + ulong(k / 256u) * 144ul;
     device Dory2Q4Tile& tile = tiles[group.x * (width / 64u) + group.y];
-    if ((tid & 1u) == 0u) tile.scales[tid / 2u] = dory2_q4_scales(block, sub);
+    tile.scales[tid] = dory2_q4_scales(block, sub + (tid & 1u));
     const device uint4* codes = reinterpret_cast<device const uint4*>(
         block + 16u + (sub / 2u) * 32u + (within & 31u));
-    tile.codes[tid] = (*codes >> ((sub & 1u) * 4u)) & 0x0f0f0f0fu;
+    // Each byte supplies the low and high nibbles for two K32 groups.
+    const uint4 both = *codes;
+    const uint slot = (tid / 2u) * 4u + (tid & 1u);
+    tile.codes[slot] = both & 0x0f0f0f0fu;
+    tile.codes[slot + 2u] = (both >> 4u) & 0x0f0f0f0fu;
 }
 
 kernel void dory2_q4_k_pack(device const uchar* weights [[buffer(0)]],
@@ -71,7 +75,7 @@ kernel void dory2_q4_k_pack(device const uchar* weights [[buffer(0)]],
                            constant uint& width [[buffer(2)]],
                            uint2 group [[threadgroup_position_in_grid]],
                            uint tid [[thread_index_in_threadgroup]]) {
-    dory2_pack_q4_row(weights, tiles, width, group.x * 64u + tid / 4u, group, tid);
+    dory2_pack_q4_row(weights, tiles, width, group.x * 64u + tid / 2u, group, tid);
 }
 
 // Same 231 channel groups as the consumer. The final alpha and beta
@@ -83,7 +87,7 @@ kernel void dory2_gdp_q4_k_pack(
     device Dory2Q4Tile* tiles [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
     const device uchar* weights;
-    uint row = group.x * 64u + tid / 4u;
+    uint row = group.x * 64u + tid / 2u;
     if (row < 9216u) {
         weights = wv;
     } else if (row < 10752u) {
@@ -100,8 +104,8 @@ kernel void dory2_gdp_q4_k_pack(
     dory2_pack_q4_row(weights, tiles, 3072u, row, group, tid);
 }
 
-// A 64-channel by 64-K tile has one FP32 scale and 16 signed bytes
-// per worker. The producer runs once per matrix, across all token tiles.
+// Each worker writes two K16 vectors and their FP32 scales. The 64x64
+// tile is packed once per matrix and reused across all token tiles.
 struct Dory2Q6Tile {
     float scales[256];
     uint4 codes[256];
@@ -112,17 +116,40 @@ kernel void dory2_q6_k_pack(device const uchar* weights [[buffer(0)]],
                            constant uint& width [[buffer(2)]],
                            uint2 group [[threadgroup_position_in_grid]],
                            uint tid [[thread_index_in_threadgroup]]) {
-    const uint channel = group.x * 64u + tid / 4u;
-    const uint k = group.y * 64u + (tid % 4u) * 16u;
-    const device uchar* row = weights + channel * (width / 256u * 210u);
+    // Pair K16 vectors 32 columns apart. They use separate low bytes
+    // but adjacent two-bit fields in the same high bytes. Only source
+    // rows use group.x. The destination slot is local to this tile.
+    const uint channel = group.x * 64u + tid / 2u;
+    const uint lane = (tid & 1u) * 16u;
+    const uint k = group.y * 64u + lane;
+    const uint within = k & 255u, half_index = within / 128u;
+    const uint shift = (within / 64u % 2u) * 4u;
+    const device uchar* block = weights + ulong(channel) * (width / 256u * 210ul)
+                                       + ulong(k / 256u) * 210ul;
+    // Odd 210-byte blocks are only two-byte aligned.
+    const device packed_ushort2* lo = reinterpret_cast<device const packed_ushort2*>(
+        block + half_index * 64u + lane);
+    const device packed_ushort2* hi = reinterpret_cast<device const packed_ushort2*>(
+        block + 128u + half_index * 32u + lane);
+    const device char* scales = reinterpret_cast<device const char*>(block + 192u);
+    const float d = dory2_k_half(block + 208u);
     device Dory2Q6Tile& tile = tiles[group.x * (width / 64u) + group.y];
-    uchar4 codes[4];
-    tile.scales[tid] = dory2_q6_codes<4>(row, k, k & 255u, codes);
-    uint4 words;
+    const uint slot = (tid / 2u) * 4u + (tid & 1u);
+    tile.scales[slot] = d * float(scales[within / 16u]);
+    tile.scales[slot + 2u] = d * float(scales[within / 16u + 2u]);
+    uint4 left, right;
     #pragma unroll
-    for (uint v = 0; v < 4u; ++v)
-        words[v] = as_type<uint>(char4(int4(codes[v]) - 32));
-    tile.codes[tid] = words;
+    for (uint v = 0; v < 4u; ++v) {
+        const uint high = as_type<uint>(ushort2(hi[v])) >> shift;
+        const uint low0 = as_type<uint>(ushort2(lo[v])) >> shift;
+        const uint low1 = as_type<uint>(ushort2(lo[v + 8u])) >> shift;
+        const uint q0 = (low0 & 0x0f0f0f0fu) | ((high & 0x03030303u) << 4u);
+        const uint q1 = (low1 & 0x0f0f0f0fu) | ((high & 0x0c0c0c0cu) << 2u);
+        left[v] = as_type<uint>(char4(int4(as_type<uchar4>(q0)) - 32));
+        right[v] = as_type<uint>(char4(int4(as_type<uchar4>(q1)) - 32));
+    }
+    tile.codes[slot] = left;
+    tile.codes[slot + 2u] = right;
 }
 
 template<Dory2KFormat Format, uint Vectors, bool FloatOffset = false>
@@ -246,7 +273,15 @@ static inline void dory2_k_tile(
     // Replicate valid rows at tile edges; only valid output cells are stored.
     const device uchar* wrow = weights + ulong(min(first_channel + weight_row, rows - 1u)) * row_bytes;
     const device float* xrow = input + ulong(min(first_token + input_row, tokens - 1u)) * width;
-    threadgroup float* ws = weight_tiles + (weight_k / 8u * (channels / 8u) + weight_row / 8u) * 64u + weight_row % 8u;
+    // Each direct K16 worker writes two 8x8 fragments. Keep them
+    // adjacent so the matching pair of loads is 64 floats apart.
+    // Raw, staged and split-channel tiles keep their K8-major layout.
+    constexpr bool paired = Tiled && T == 128u && !stage && !Sg8;
+    constexpr uint block_k = paired ? 16u : 8u;
+    constexpr uint block_stride = block_k * 8u;
+    constexpr uint k8_stride = paired ? 64u : channels * 8u;
+    threadgroup float* ws = weight_tiles +
+        (weight_k / block_k * (channels / 8u) + weight_row / 8u) * block_stride + weight_row % 8u;
 
     // Each pair of four-code workers fills a column of the transposed 8x8 tile.
     if (stage) ws += (weight_k % 8u) * 8u;
@@ -303,7 +338,7 @@ static inline void dory2_k_tile(
         for (uint v = 0; v < vectors; ++v) {
             #pragma unroll
             for (uint lane = 0; lane < 4u; ++lane)
-                ws[(v / 2u) * (channels / 8u) * 64u + (v % 2u * 4u + lane) * 8u] = decoded[v][lane];
+                ws[(v / 2u) * k8_stride + (v % 2u * 4u + lane) * 8u] = decoded[v][lane];
         }
         if (!direct_x) {
             threadgroup float* xs = input_tiles + (input_k / input_pitch * T + input_row) * input_pitch
@@ -322,7 +357,8 @@ static inline void dory2_k_tile(
         constexpr uint parts = input_pitch / 8u;
         #pragma unroll
         for (uint panel = 0; panel < step / input_pitch; ++panel) {
-            const threadgroup float* wsrc0 = weight_tiles + (panel * parts * (channels / 8u) + channel_base / 8u) * 64u;
+            const threadgroup float* wsrc0 = weight_tiles + panel * input_pitch * channels
+                                             + (channel_base / 8u) * block_stride;
             const threadgroup float* xsrc0 = direct_x ? nullptr :
                 input_tiles + (panel * T + token_base) * input_pitch;
             // Issue the next decode between the two K16 panels. Keep it
@@ -340,7 +376,7 @@ static inline void dory2_k_tile(
                 for (uint i = 0; i < xfrags * wfrags; ++i)
                     simdgroup_multiply_accumulate(acc[i], a[i / wfrags], w[i % wfrags], acc[i]);
             } else {
-                const threadgroup float* wsrc1 = wsrc0 + (channels / 8u) * 64u;
+                const threadgroup float* wsrc1 = wsrc0 + k8_stride;
                 const threadgroup float* xsrc1 = direct_x ? nullptr : xsrc0 + 8u;
                 // Keep the activation pair live for device loads and Q6_K.
                 // Staged Q4_K favors holding the weight pair instead.
@@ -365,8 +401,8 @@ static inline void dory2_k_tile(
                     #pragma unroll
                     for (uint j = 0; j < wfrags; ++j) {
                         simdgroup_float8x8 w0, w1;
-                        simdgroup_load(w0, wsrc0 + j * 64u, 8);
-                        simdgroup_load(w1, wsrc1 + j * 64u, 8);
+                        simdgroup_load(w0, wsrc0 + j * block_stride, 8);
+                        simdgroup_load(w1, wsrc1 + j * block_stride, 8);
                         #pragma unroll
                         for (uint i = 0; i < xfrags; ++i) {
                             const uint n = i * wfrags + j;
@@ -378,8 +414,8 @@ static inline void dory2_k_tile(
                     simdgroup_float8x8 w0[wfrags], w1[wfrags];
                     #pragma unroll
                     for (uint j = 0; j < wfrags; ++j) {
-                        simdgroup_load(w0[j], wsrc0 + j * 64u, 8);
-                        simdgroup_load(w1[j], wsrc1 + j * 64u, 8);
+                        simdgroup_load(w0[j], wsrc0 + j * block_stride, 8);
+                        simdgroup_load(w1[j], wsrc1 + j * block_stride, 8);
                     }
                     #pragma unroll
                     for (uint i = 0; i < xfrags; ++i) {
