@@ -103,6 +103,40 @@ module ML::Dory2::Metal
       (rows.to_i64 // 32) * 4 * sizeof(Float32)
     end
 
+    # Query reconstruction has the same four FP32 totals per page and the same
+    # O(pages) scratch bound as ordinary P8 reconstruction.
+    def query_reconstruction_working_bytes(rows : Int32) : Int64
+      reconstruction_working_bytes(rows)
+    end
+
+    private def normalized_reconstruction_scores(page_stats : ML::MetalBuffer, pages : Int32,
+                                                 invalid_message : String) : Array(Float64)
+      ptr = page_stats.contents.as(Float32*)
+      energy_k = 0.0_f64
+      energy_v = 0.0_f64
+      gains_k = Array(Float64).new(pages, 0.0_f64)
+      gains_v = Array(Float64).new(pages, 0.0_f64)
+      pages.times do |page|
+        offset = page * 4
+        page_energy_k = ptr[offset]
+        page_energy_v = ptr[offset + 1]
+        page_gain_k = ptr[offset + 2]
+        page_gain_v = ptr[offset + 3]
+        unless page_energy_k.finite? && page_energy_v.finite? && page_gain_k.finite? && page_gain_v.finite?
+          raise ArgumentError.new(invalid_message)
+        end
+        energy_k += page_energy_k.to_f64
+        energy_v += page_energy_v.to_f64
+        gains_k[page] = page_gain_k.to_f64
+        gains_v[page] = page_gain_v.to_f64
+      end
+
+      Array(Float64).new(pages) do |page|
+        (energy_k > 0.0_f64 ? gains_k[page] / energy_k : 0.0_f64) +
+          (energy_v > 0.0_f64 ? gains_v[page] / energy_v : 0.0_f64)
+      end
+    end
+
     # Score each 32-row cold page by its reduction in squared FP16
     # reconstruction error. K and V gains use their own total source energy.
     # Row zero is the protected P8 header and is excluded from both sums.
@@ -135,30 +169,57 @@ module ML::Dory2::Metal
           encoder.dispatch_threadgroups({pages, 1, 1}, {128, 1, 1})
         end
 
-        ptr = page_stats.contents.as(Float32*)
-        energy_k = 0.0_f64
-        energy_v = 0.0_f64
-        gains_k = Array(Float64).new(pages, 0.0_f64)
-        gains_v = Array(Float64).new(pages, 0.0_f64)
-        pages.times do |page|
-          offset = page * 4
-          page_energy_k = ptr[offset]
-          page_energy_v = ptr[offset + 1]
-          page_gain_k = ptr[offset + 2]
-          page_gain_v = ptr[offset + 3]
-          unless page_energy_k.finite? && page_energy_v.finite? && page_gain_k.finite? && page_gain_v.finite?
-            raise ArgumentError.new("Dory2 P8 reconstruction inputs must be finite FP16")
-          end
-          energy_k += page_energy_k.to_f64
-          energy_v += page_energy_v.to_f64
-          gains_k[page] = page_gain_k.to_f64
-          gains_v[page] = page_gain_v.to_f64
+        normalized_reconstruction_scores(page_stats, pages,
+          "Dory2 P8 reconstruction inputs must be finite FP16")
+      ensure
+        page_stats.release
+      end
+    end
+
+    # Score each 32-row cold page by the reduction in query-projected K error
+    # plus the unprojected V reconstruction gain. All query heads contribute
+    # to K, with three query heads sharing each of the eight KV heads. Row zero
+    # is the protected P8 header and is excluded from both sides.
+    def query_reconstruction(original : View, base : View, wide : View, q : View) : Array(Float64)
+      unless base.size > 0 && base.size % (32_i64 * 4096) == 0
+        raise ArgumentError.new("Invalid Dory2 P8 query reconstruction shape")
+      end
+      rows64 = base.size // 4096
+      unless rows64 >= 32 && rows64 <= RECONSTRUCTION_MAX_ROWS && rows64 <= Int32::MAX
+        raise ArgumentError.new("Invalid Dory2 P8 query reconstruction row count")
+      end
+      expected_size = rows64 * 4096
+      query_row_bytes = 24_i64 * 128 * sizeof(Float32)
+      query_rows64 = q.size // query_row_bytes
+      max_query_rows = (UInt32::MAX.to_i64 + 1) // (24 * 32)
+      unless q.size > 0 && q.size % query_row_bytes == 0 &&
+             query_rows64 >= 1 && query_rows64 <= max_query_rows &&
+             {original, base, wide}.all? do |view|
+               view.size == expected_size && view.offset >= 0 && view.offset % 16 == 0 &&
+               view.offset <= view.buffer.size && view.size <= view.buffer.size - view.offset && view.buffer.valid?
+             end && q.offset >= 0 && q.offset % 16 == 0 && q.offset <= q.buffer.size &&
+             q.size <= q.buffer.size - q.offset && q.buffer.valid?
+        raise ArgumentError.new("Invalid Dory2 P8 query reconstruction views")
+      end
+
+      rows = rows64.to_i32
+      pages = rows // 32
+      query_rows = query_rows64.to_i32
+      pipeline = Ops.page_score_pipeline("dory2_p8_query_reconstruction_pages")
+      page_stats = ML::MetalBuffer.new(query_reconstruction_working_bytes(rows), ML::StorageMode::Shared)
+      begin
+        ML::Metal::Dispatch.execute(pipeline) do |encoder|
+          original.bind(encoder, 0)
+          base.bind(encoder, 1)
+          wide.bind(encoder, 2)
+          q.bind(encoder, 3)
+          encoder.set_buffer(page_stats, 4, ML::Metal::BufferAccess::Write)
+          encoder.set_value(query_rows.to_u32, 5)
+          encoder.dispatch_threadgroups({pages, 1, 1}, {256, 1, 1})
         end
 
-        Array(Float64).new(pages) do |page|
-          (energy_k > 0.0_f64 ? gains_k[page] / energy_k : 0.0_f64) +
-            (energy_v > 0.0_f64 ? gains_v[page] / energy_v : 0.0_f64)
-        end
+        normalized_reconstruction_scores(page_stats, pages,
+          "Dory2 P8 query reconstruction inputs must be finite FP16/FP32")
       ensure
         page_stats.release
       end

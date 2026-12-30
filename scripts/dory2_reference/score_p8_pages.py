@@ -26,16 +26,77 @@ def page_policy(mode, info):
     if match:
         percent, share = int(match[2]), 0
     else:
-        match = re.fullmatch(r'(hybrid|spread)([0-9]{1,3})x([0-9]{1,3})', mode)
+        match = re.fullmatch(r'(hybrid|spread|query)([0-9]{1,3})x([0-9]{1,3})', mode)
         require(match and 1 <= int(match[3]) <= 100, 'Invalid page mode')
         percent, share = int(match[2]), int(match[3])
+    query_weighted = match[1] == 'query'
     require(percent <= 100 and type(info.get('reconstruction_percent', 0)) is int
             and info.get('reconstruction_percent', 0) == share
-            and info.get('stratified', False) is (match[1] == 'spread'), 'Inconsistent page policy')
+            and info.get('stratified', False) is (match[1] == 'spread')
+            and info.get('query_weighted', False) is query_weighted,
+            'Inconsistent page policy or query weighting')
     # The original pages0 benchmark still captured queries before skipping selection.
-    queries = 8 if 'reconstruction_percent' not in info or (percent and share < 100) else 0
-    require(info['query_rows'] == queries, 'Inconsistent calibration count')
+    if query_weighted:
+        queries = 8 if percent else 0
+    else:
+        queries = 8 if 'reconstruction_percent' not in info or (percent and share < 100) else 0
+    require(type(info.get('query_rows')) is int and info['query_rows'] == queries,
+            'Inconsistent calibration count')
     return percent
+
+
+def _projected_inputs(q, keys):
+    q = np.asarray(q)
+    keys = np.asarray(keys)
+    require(q.ndim == 3 and q.shape[0] > 0 and q.shape[1:] == (24, 128)
+            and keys.ndim == 3 and keys.shape[0] >= 2 and keys.shape[1:] == (8, 128)
+            and np.isfinite(q).all() and np.isfinite(keys).all(), 'Invalid projected-K input')
+    grouped_q = q.astype(np.float64, copy=False).reshape(q.shape[0], 8, 3, 128)
+    grouped_q = grouped_q.transpose(1, 0, 2, 3).reshape(8, -1, 128)
+    return grouped_q, keys
+
+
+def _projected_qk_sse(q, keys, other=None):
+    """Project keys, or other-minus-keys, with bounded batched matmuls."""
+    total = 0.0
+    for start in range(1, len(keys), 128):
+        stop = start+128
+        block = keys[start:stop].astype(np.float64, copy=False)
+        if other is not None:
+            block = other[start:stop].astype(np.float64, copy=False) - block
+        projected = np.matmul(q, block.transpose(1, 2, 0))
+        total += float(np.sum(projected*projected, dtype=np.float64))
+    return total
+
+
+def projected_k_reference_sse(q, original_k):
+    """Squared QK energy over non-sink cold positions, across all GQA heads."""
+    q, original_k = _projected_inputs(q, original_k)
+    energy = _projected_qk_sse(q, original_k)
+    require(np.isfinite(energy) and energy >= 0, 'Invalid original QK energy')
+    return energy
+
+
+def projected_k_metrics(q, original_k, candidate_k, original_qk_sse=None):
+    """Project cold K error onto evaluation Q, excluding exact sink position zero."""
+    q, original_k = _projected_inputs(q, original_k)
+    candidate_k = np.asarray(candidate_k)
+    require(candidate_k.shape == original_k.shape and np.isfinite(candidate_k).all(),
+            'Invalid projected-K candidate')
+    if original_qk_sse is None:
+        original_qk_sse = _projected_qk_sse(q, original_k)
+    require(np.isfinite(original_qk_sse) and original_qk_sse >= 0,
+            'Invalid original QK energy')
+
+    error = _projected_qk_sse(q, original_k, candidate_k)
+    require(np.isfinite(error) and error >= 0, 'Invalid projected-K error')
+    if original_qk_sse == 0:
+        require(error == 0, 'Nonzero projected-K error with zero original QK energy')
+        normalized = 0.0
+    else:
+        normalized = error/original_qk_sse
+    return dict(projected_k_sse=error, original_qk_sse=float(original_qk_sse),
+                projected_k_normalized_sse=float(normalized))
 
 
 def read_logits(folder, info, alternate=None):
@@ -117,17 +178,22 @@ def score(root, runs, names, modes, shared_prefix=None):
             # cannot change a ranking and is excluded from both energies.
             original_kv = kv[1:COLD].astype('d')
             side_energy = np.sum(original_kv**2, axis=(0, 2, 3))
-            for mode, paths in files.items():
-                data = checked(*paths[slot])
-                if mode != 'p8':
+            original_qk_sse = projected_k_reference_sse(q, kv[:COLD, 0])
+            for mode in modes:
+                if mode == 'fp16':
+                    data = kv[:COLD].tobytes()
+                else:
+                    data = checked(*files[mode][slot])
+                if mode not in ('fp16', 'p8'):
                     require(data[:4096] == kv[0].tobytes(), 'Position zero changed')
                 trial = kv.copy()
                 trial[:COLD] = np.frombuffer(data, '<f2').reshape(kv[:COLD].shape)
-                err = float(np.sum((attention(q, trial)-ref)**2))
+                err = 0. if mode == 'fp16' else float(np.sum((attention(q, trial)-ref)**2))
                 side_sse = np.sum((trial[1:COLD]-original_kv)**2, axis=(0, 2, 3))
                 normalized = np.divide(side_sse, side_energy, out=np.zeros(2), where=side_energy > 0)
+                projected = projected_k_metrics(q, kv[:COLD, 0], trial[:COLD, 0], original_qk_sse)
                 arms[mode]['slots'].append(dict(sse=err, energy=energy, relative_l2=ratio(err, energy),
-                                                kv_normalized_sse=float(normalized.sum())))
+                                                kv_normalized_sse=float(normalized.sum()), **projected))
     summary = {}
     for mode in modes:
         rows = [r[mode] for r in results.values()]
@@ -139,6 +205,9 @@ def score(root, runs, names, modes, shared_prefix=None):
                              delta_nll_nats=float(np.mean([r['delta_nll_nats'] for r in rows])),
                              mean_kv_bytes=float(np.mean([r['bytes'] for r in rows])),
                              mean_kv_normalized_sse=float(np.mean([s['kv_normalized_sse'] for s in all_slots]))
+                             if all_slots else 0.,
+                             mean_projected_k_normalized_sse=float(
+                                 np.mean([s['projected_k_normalized_sse'] for s in all_slots]))
                              if all_slots else 0.,
                              relative_l2=ratio(sum(s['sse'] for s in all_slots),
                                                sum(s['energy'] for s in all_slots)) if all_slots else 0.,

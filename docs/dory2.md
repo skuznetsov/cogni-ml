@@ -2177,10 +2177,10 @@ prefix and compare its logits byte for byte with the direct run.
 
 Pass `reconstruction_percent: 50` to `append_and_freeze_p8_pages!` to
 reserve half the optional Wide pages for KV reconstruction. The default
-of zero keeps the attention-only policy. At 100 the session skips query
-capture and attention scoring. A zero Wide budget retains only mandatory
-pages and also skips capture. The page format, exact position zero, dense
-tail, checkpoints and decode kernel are shared by these policies.
+of zero keeps the attention-only policy. At 100 the unweighted policy
+skips query capture and attention scoring. A zero Wide budget retains
+only mandatory pages and also skips capture. These policies share the
+page format, exact position zero, dense tail, checkpoints and decode kernel.
 
 For each visit the [Metal scorer](../src/ml/metal/kernels/dory2/p8_pages_rank.metal)
 launches 128 threads per cold page. It compares the two decoded candidates
@@ -2307,6 +2307,176 @@ All paged modes use the same decode kernel. Unequal eligible counts,
 clock differences and variation between processes limit this comparison.
 The peaks do not establish a repeatable speedup. These results cover one
 decode prefix near 4K and do not predict long-context performance.
+
+### Weighting K reconstruction by the captured queries
+
+With `query_weighted: true` and a positive `reconstruction_percent`,
+the paged session ranks key errors by their effect on pre-softmax scores.
+For each visit the selector reads the last eight prefill queries by
+default. On a 4,080-token prefix these are positions 4,072 through 4,079.
+Every query sees the entire 3,072-token cold prefix. Position zero stays
+exact and contributes to neither sum.
+
+For a candidate page, compute the following reduction in projected error.
+Each query head uses KV head `h // 3`. The numerator sums over the rows
+of the page, query positions and all 24 query heads. The denominator
+uses the same queries over **all** nonzero cold positions in this visit.
+
+```text
+  sum_page [ (Q · (K - K_base))² - (Q · (K - K_wide))² ]
+  -------------------------------------------------------
+                 sum_cold (Q · K)²
+```
+
+The common attention scale cancels. Projecting the difference before
+squaring preserves interactions between coordinates. Errors orthogonal
+to a query do not change its score. The V term remains the normalized
+reduction in reconstruction error and enters once per KV element. This
+score omits softmax probabilities. The remaining budget still uses the
+causal attention-output gain. A 100% reconstruction share keeps query
+capture and skips that attention pass. A zero Wide budget skips both.
+
+The [Metal kernel](../src/ml/metal/kernels/dory2/p8_pages_rank.metal)
+uses eight SIMD groups per page, one per KV head. The 32 lanes reduce
+128 components and reuse each key across the three associated heads.
+Each page returns four FP32 totals, or 1,536 bytes for 96 pages. The
+page layout, position-zero header and decode kernel are unchanged.
+
+For a paired comparison use `query10x20`, `query10x50` and `query10x100`
+alongside `hybrid10x20`, `hybrid10x50`, `hybrid10x100` and `pages10`
+in the benchmark above. Compare each share with its unweighted control
+at the same 10% Wide budget. The scorer separately measures normalized
+projected K error using the **next** 16 queries from the FP16 KV capture.
+Those evaluation queries never enter the selector.
+
+Keep the Q4_K_M weights and two loops fixed. FP16 refers to the KV
+cache throughout this comparison. Also replay `cpp4` and `manual3` as
+ordinary prompts. Use the same suffix construction as above for pages 26, 62
+and 87. These three targets were fixed before inspecting the new plans.
+Run the seven policies and FP16 KV with all seven alternate suffixes on
+the Russian checkpoint. Pass the same policies to the scorer for each
+panel, including FP16 KV for shared-prefix tests. The four original
+prompts and two additional prompts have distinct prefixes. All seven
+shift tests share one prefix and are correlated.
+
+On the Russian prefix the independent Float64 calculation reproduced
+all 27 Metal plans across the three query-weighted policies and nine
+visits. Independent CPU packing and decoding matched all 27 pairs of
+digests and preserved row zero bitwise. Dense replay of the decoded
+KV reproduced the 48 full-vocabulary logit rows byte for byte. All
+seven policies returned the same 128 greedy tokens as FP16 KV on this
+one ordinary continuation.
+
+All 42 ordinary prompt-policy pairs kept mandatory pages and selected
+ten Wide pages per visit. Each used 106,357,120 bytes including the hot
+tail and spare capacity for 128 steps. The controls for the non-Russian
+prompts reuse matching runs where available. The previous four-prompt
+attention and half-hybrid results reproduced to the precision above.
+
+On the six ordinary prompts, all policies matched FP16 KV top-1 on
+96/96 rows. Projected K averages the per-visit ratio of squared score
+error to FP16 score energy over 54 visits, scaled by one million.
+Attention L2 pools squared errors and energies. The last two columns
+split mean KL in micro-nats by prompt set.
+
+| Policy | Projected K | Attention L2 | KL, all six | KL, original four | KL, additional two |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Attention | 17.132 | 0.2471% | 3.335 | 2.490 | 5.025 |
+| Hybrid 20% | 17.051 | 0.2495% | 3.311 | 2.576 | 4.781 |
+| Query 20% | 17.019 | 0.2496% | 3.277 | 2.663 | 4.504 |
+| Hybrid 50% | 16.944 | 0.2608% | 3.484 | 2.656 | 5.142 |
+| Query 50% | 16.876 | 0.2588% | 3.524 | 2.802 | 4.969 |
+| Hybrid 100% | 16.805 | 0.3077% | 5.255 | 2.592 | 10.581 |
+| Query 100% | 16.694 | 0.3048% | 5.133 | 2.509 | 10.379 |
+
+Projected K error fell on average at each matched share. At 20%,
+weighting improved mean KL on only two of the six prompts. The gain
+on `cpp4` alone exceeded the net improvement across the panel. At
+100% the lowest projected error coincided with poor attention and KL
+on the two additional texts. Keep query weighting opt-in.
+
+For the shared-prefix tests, the first KL column covers pages 4, 11,
+43 and 79 (64 rows). All remaining columns cover pages 26, 62 and 87
+(48 rows, 45 known next tokens). KL and delta NLL are in micro-nats
+relative to FP16 KV.
+
+| Policy | Known KL | New KL | New projected K | New attention L2 | New delta NLL |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Attention | 13.585 | 24.238 | 17.096 | 0.5572% | +1812 |
+| Hybrid 20% | 13.157 | 24.338 | 17.073 | 0.5595% | +1266 |
+| Query 20% | 12.939 | 25.305 | 17.047 | 0.5618% | +1568 |
+| Hybrid 50% | 13.632 | 23.034 | 17.028 | 0.5592% | +1425 |
+| Query 50% | 12.879 | 21.752 | 16.970 | 0.5472% | +2053 |
+| Hybrid 100% | 14.964 | 24.668 | 17.005 | 0.5478% | +1104 |
+| Query 100% | 13.967 | 23.102 | 16.902 | 0.5542% | +1465 |
+
+At 50%, weighting improved mean KL on five of seven suffixes versus
+the unweighted hybrid. On page 26 it raised KL from 9.332 to 14.001.
+On the three new suffixes together it lowered KL by 5.6% but increased
+delta NLL. All seven policies matched the FP16 top token on 64/64 known
+and 47/48 new rows. The shared mismatch is row 9 (zero-based) on page
+87. The two highest FP16 logits were just 0.002116 apart.
+
+On that row, dense replay of `query10x50` reproduced the live logits
+bitwise. The FP16 winner trailed the runner-up by 0.038523 after
+compression. Four diagnostic replays exceeded the budget, changing
+the cold cache at all nine visits while keeping the suffix IDs fixed.
+Replacing only K with FP16 left a gap of 0.003013 in the wrong direction.
+Replacing only V left 0.033248 and restoring both on page 87 alone left
+0.028325. Even using Wide everywhere left 0.002517. A larger Wide quota
+alone therefore gives no guarantee of recovering the FP16 choice.
+
+Two offline checks help explain the failure on page 4. Starting from
+`pages10`, upgrade this one extra page at all nine visits and hold the
+FP16 suffix queries fixed. Upgrading just K reduces attention relative
+L2 from 0.5588% to 0.4167%. Upgrading V alone gives 0.5328% and upgrading
+both gives 0.3814%. This experiment exceeds the budget and isolates the
+effect of the page. It does not measure a deployable policy.
+
+At the original budget, ranking by projected K plus V alone selected
+page 4 in zero visits with either eight or 128 preceding queries. For
+a separate K-only diagnostic, rank by the reduction in squared score
+error with each term multiplied by the squared causal FP16 softmax
+probability at that position. With eight preceding queries this selected
+page 4 once. With the 16 future queries the count rose to eight, versus
+one with those same future queries and no probability weighting.
+The future-query calculation is an offline diagnostic only.
+
+To separate the effect of query timing from the number of queries, repeat
+the K-only diagnostic with eight queries on each side of the checkpoint.
+Use positions 4,072–4,079 for early selection or 4,080–4,087 for delayed
+selection. Compute causal probabilities from FP16 KV through each query.
+Keep the mandatory pages and choose ten pages in total per visit. Replace
+both K and V on each chosen page. Evaluate only positions 4,088–4,095
+using the same FP16 reference queries for every plan.
+
+| Selection | Replayed page chosen, 7 suffixes × 9 visits | Pooled attention relative L2 |
+| --- | ---: | ---: |
+| Early projected K | 6/63 | 0.5965% |
+| Delayed projected K | 8/63 | 0.5770% |
+| Early projected K weighted by squared probability | 2/63 | 0.5951% |
+| Delayed projected K weighted by squared probability | 49/63 | 0.4320% |
+| Same delayed weighted plan from a different suffix | 15/63 | 0.5602% |
+
+The mismatched control rotates plans by one suffix in the order 4, 11,
+43, 79, 26, 62, 87 and wraps to 4. With squared probability weighting,
+delaying selection reduced error on all seven replay suffixes. On the
+ordinary Russian continuation the change was much smaller, from 0.1246%
+to 0.1233%. These fixed-query comparisons use both candidate encodings
+offline. A frozen Compact page has already discarded the extra precision
+needed to upgrade it. The diagnostic establishes neither the cost of
+retaining that precision nor the effect of delayed selection on logits.
+
+For the separate M2 Max decode check, run each of the seven policies
+and FP16 KV in its own process, twice, with three 128-step greedy
+repetitions per process. Repeat the matched 50% pair once more with
+six seconds of extra rest before each idle check. Require three fresh
+GPU readings at or below 10% before each run and measure active clock
+only inside the timed decode window. All repeated runs matched their
+first runs on page plans, logits and greedy tokens. Of 54 windows, 46
+had valid clock telemetry and all were below 1,370 MHz (maximum 1,330
+MHz). Five had sample gaps and three had invalid readings. No window
+met the timing criteria, so this experiment reports no speed ranking.
 
 ## Prefill acceptance criteria
 

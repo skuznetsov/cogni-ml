@@ -11,7 +11,7 @@ require "spec"
     # Force a malformed query view after eight slots have been converted.
     # The dense prompt and all original KV must still be usable on failure.
     private def freeze_pages(rows : Int32, query_rows : Int32, percent : Int32, uniform : Bool,
-                             reconstruction_percent : Int32, stratified : Bool) : Nil
+                             reconstruction_percent : Int32, stratified : Bool, query_weighted : Bool) : Nil
       @captured_slots = @queries.size
       @queries[-1] = @queries.last.slice(0, 1) if @fail_last
       super
@@ -71,6 +71,7 @@ require "spec"
               expect_raises(ArgumentError) { session.append_and_freeze_p8_pages!(prompt, 16, reconstruction_percent: 101) }
               expect_raises(ArgumentError) { session.append_and_freeze_p8_pages!(prompt, 16, uniform: true, reconstruction_percent: 50) }
               expect_raises(ArgumentError) { session.append_and_freeze_p8_pages!(prompt, 16, stratified: true) }
+              expect_raises(ArgumentError) { session.append_and_freeze_p8_pages!(prompt, 16, query_weighted: true) }
               session.position.should eq(0)
               session.append(prompt.first(32))
               session.save_checkpoint
@@ -128,12 +129,14 @@ require "spec"
           ensure
             session.close
           end
-          # With no optional budget or a reconstruction-only quota, the
-          # session must never allocate or submit query calibration work.
-          [{0, 0, 0}, {40, 100, 0}, {40, 0, 9}].each do |percent, share, expected_slots|
+          # Projected reconstruction consumes real Q even when no attention
+          # ranks are needed. A zero Wide budget must skip both scorers.
+          [{0, 0, false, 0}, {40, 100, false, 0}, {40, 0, false, 9},
+           {0, 100, true, 0}, {40, 100, true, 9}, {40, 50, true, 9}].each do |percent, share, weighted, expected_slots|
             control = PageTestSession.new(weights, 2, context)
             begin
-              control.append_and_freeze_p8_pages!(prompt, 16, wide_percent: percent, reconstruction_percent: share)
+              control.append_and_freeze_p8_pages!(prompt, 16, wide_percent: percent,
+                reconstruction_percent: share, query_weighted: weighted, chunk: 32)
               control.captured_slots.should eq(expected_slots)
               control.cold_rows.should eq(160)
               control.append([7])
@@ -141,6 +144,28 @@ require "spec"
             ensure
               control.close
             end
+          end
+          # A bad last Q view must also abort a pure projected freeze and
+          # leave the original dense buffers usable after eight conversions.
+          failed = PageTestSession.new(weights, 2, context)
+          begin
+            # Reserve the same prefill scratch before measuring rollback.
+            failed.append(prompt.first(32))
+            failed.fail_last = true
+            before = ML::MetalBuffer.stats[:live_bytes]
+            expect_raises(ArgumentError, /query reconstruction views/) do
+              failed.append_and_freeze_p8_pages!(prompt[32..], 16, chunk: 32,
+                reconstruction_percent: 100, query_weighted: true)
+            end
+            failed.captured_slots.should eq(9)
+            failed.position.should eq(prompt.size)
+            failed.cold_rows.should eq(0)
+            failed.wide_pages.should be_empty
+            ML::MetalBuffer.stats[:live_bytes].should eq(before)
+            failed.append([7])
+            failed.logits.all?(&.finite?).should be_true
+          ensure
+            failed.close
           end
           ML::MetalBuffer.stats[:live_bytes].should eq(baseline)
         ensure

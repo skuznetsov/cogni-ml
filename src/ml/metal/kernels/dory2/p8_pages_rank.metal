@@ -143,3 +143,106 @@ kernel void dory2_p8_reconstruction_pages(device const half4 *original [[buffer(
         page_stats[page] = invalid_count == 0u ? total : float4(as_type<float>(0x7fc00000u));
     }
 }
+
+static inline bool dory2_p8_finite_float4(float4 value) {
+    const uint4 bits = as_type<uint4>(value);
+    return (bits.x & 0x7f800000u) != 0x7f800000u &&
+           (bits.y & 0x7f800000u) != 0x7f800000u &&
+           (bits.z & 0x7f800000u) != 0x7f800000u &&
+           (bits.w & 0x7f800000u) != 0x7f800000u;
+}
+
+// One SIMDgroup owns one KV head. Its 32 lanes cover the 128 key/value
+// components as float4/half4 vectors; the three associated query heads and
+// every hot query are folded into that head's projected K statistics. Each
+// page returns {projected K energy, V energy, projected K gain, V gain}.
+kernel void dory2_p8_query_reconstruction_pages(device const half4 *original [[buffer(0)]],
+                                                device const half4 *base [[buffer(1)]],
+                                                device const half4 *wide [[buffer(2)]],
+                                                device const float4 *queries [[buffer(3)]],
+                                                device float4 *page_stats [[buffer(4)]],
+                                                constant uint &query_rows [[buffer(5)]],
+                                                uint3 group [[threadgroup_position_in_grid]],
+                                                uint tid [[thread_index_in_threadgroup]],
+                                                uint simd [[simdgroup_index_in_threadgroup]],
+                                                uint lane [[thread_index_in_simdgroup]]) {
+    const uint page = group.x;
+    const uint kv_head = simd;
+    threadgroup float4 simd_stats[8];
+    threadgroup uint simd_invalid[8];
+    float4 local = float4(0.0f);
+    uint invalid = 0u;
+
+    for (uint row_in_page = 0u; row_in_page < 32u; ++row_in_page) {
+        const uint row = page * 32u + row_in_page;
+        const uint key_index = row * 512u + kv_head * 32u + lane;
+        const half4 ref_key_half = original[key_index];
+        const half4 base_key_half = base[key_index];
+        const half4 wide_key_half = wide[key_index];
+        const half4 ref_value_half = original[key_index + 256u];
+        const half4 base_value_half = base[key_index + 256u];
+        const half4 wide_value_half = wide[key_index + 256u];
+        if (!dory2_p8_finite_half4(as_type<ushort4>(ref_key_half)) ||
+            !dory2_p8_finite_half4(as_type<ushort4>(base_key_half)) ||
+            !dory2_p8_finite_half4(as_type<ushort4>(wide_key_half)) ||
+            !dory2_p8_finite_half4(as_type<ushort4>(ref_value_half)) ||
+            !dory2_p8_finite_half4(as_type<ushort4>(base_value_half)) ||
+            !dory2_p8_finite_half4(as_type<ushort4>(wide_value_half))) {
+            invalid = 1u;
+        }
+
+        // The P8 header row contributes neither energy nor gain. It is still
+        // checked above so malformed header values fail closed.
+        if (row != 0u) {
+            const float4 ref_key = float4(ref_key_half);
+            const float4 base_key = float4(base_key_half);
+            const float4 wide_key = float4(wide_key_half);
+            for (uint query_row = 0u; query_row < query_rows; ++query_row) {
+                for (uint grouped_head = 0u; grouped_head < 3u; ++grouped_head) {
+                    const uint qh = kv_head * 3u + grouped_head;
+                    float4 query = queries[query_row * 768u + qh * 32u + lane];
+                    if (!dory2_p8_finite_float4(query)) {
+                        invalid = 1u;
+                        query = float4(0.0f);
+                    }
+                    const float source_dot = simd_sum(dot(query, ref_key));
+                    const float base_delta_dot = simd_sum(dot(query, ref_key - base_key));
+                    const float wide_delta_dot = simd_sum(dot(query, ref_key - wide_key));
+                    if (lane == 0u) {
+                        local.x += source_dot * source_dot;
+                        local.z += base_delta_dot * base_delta_dot -
+                                    wide_delta_dot * wide_delta_dot;
+                    }
+                }
+            }
+
+            const float4 ref_value = float4(ref_value_half);
+            const float4 base_value = float4(base_value_half);
+            const float4 wide_value = float4(wide_value_half);
+            const float4 base_value_delta = ref_value - base_value;
+            const float4 wide_value_delta = ref_value - wide_value;
+            local.y += dot(ref_value, ref_value);
+            local.w += dot(base_value_delta, base_value_delta) -
+                       dot(wide_value_delta, wide_value_delta);
+        }
+    }
+
+    const float4 reduced = simd_sum(local);
+    const uint bad = simd_sum(invalid);
+    if (lane == 0u) {
+        simd_stats[simd] = reduced;
+        simd_invalid[simd] = bad;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float4 total = float4(0.0f);
+        uint invalid_count = 0u;
+        for (uint i = 0u; i < 8u; ++i) {
+            total += simd_stats[i];
+            invalid_count += simd_invalid[i];
+        }
+        const bool finite = dory2_p8_finite_float4(total);
+        page_stats[page] = invalid_count == 0u && finite
+            ? total : float4(as_type<float>(0x7fc00000u));
+    }
+}
