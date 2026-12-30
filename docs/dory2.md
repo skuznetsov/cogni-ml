@@ -2173,6 +2173,141 @@ For a direct check of the packed attention path, pass the resulting
 `$RUN/$name-pages10` directory to `kv_projection_replay` as the replacement
 prefix and compare its logits byte for byte with the direct run.
 
+### Sharing the Wide budget between KV and attention error
+
+Pass `reconstruction_percent: 50` to `append_and_freeze_p8_pages!` to
+reserve half the optional Wide pages for KV reconstruction. The default
+of zero keeps the attention-only policy. At 100 the session skips query
+capture and attention scoring. A zero Wide budget retains only mandatory
+pages and also skips capture. The page format, exact position zero, dense
+tail, checkpoints and decode kernel are shared by these policies.
+
+For each visit the [Metal scorer](../src/ml/metal/kernels/dory2/p8_pages_rank.metal)
+launches 128 threads per cold page. It compares the two decoded candidates
+with the original FP16 KV, excluding position zero. For each of K and V
+the gain is the reduction in squared error on the page divided by the
+original squared norm over **all** cold pages in that visit. A zero-energy
+side contributes zero. The kernel returns four FP32 values per page
+(two gains before normalization and two energies). Crystal normalizes
+and adds the two terms in Float64. At 3,072 cold rows this adds 1,536 bytes
+of temporary Metal output per visit. Both scoring passes run sequentially.
+
+The [selector](../src/ml/models/dory2/metal/p8_pages_rank.cr) rounds the
+overall percentage up, subtracts mandatory pages and rounds the reserved
+share to the nearest integer with ties up. Choose the largest positive KV
+gains globally or, with `stratified: true`, take one winner per occupied
+range using `floor(page_id * reserved / page_count)`. Fill the remaining
+places by positive attention gain, skipping duplicates. Unused places
+can take additional positive KV gains. Equal scores favor lower page IDs.
+These quotas avoid comparing the numerical scales of the two objectives.
+
+In the [benchmark](../scripts/dory2_reference/bench_p8_pages.cr),
+`hybrid10x50` selects globally, `spread10x50` uses ranges and
+`hybrid10x100` ranks by reconstruction alone. Each has a 10% Wide
+budget. Append extra ID files after the repetition and step counts to
+test alternative continuations from the same frozen checkpoint. Each
+file must have the same first 4,080 IDs and a distinct final 16. For the
+shift tests, use `russian[:4080] + russian[32*p:32*p+16]` with zero-based
+page IDs 4, 11, 43 and 79. Generate separate ordinary FP16 KV captures
+for those sequences as above. The scorer checks the complete prefix KV
+and the FP16 logit hash of each new row before comparing policies.
+
+```sh
+R=scripts/dory2_reference
+set -- fp16 p8 pages0 uniform10 pages10 hybrid10x100 hybrid10x50 spread10x50
+for mode in "$@"; do
+  scripts/run_safe.sh "$RUN/bench_p8_pages" 600 21000 "$mode" "$D/ids/russian.ids" "$RUN/russian-$mode" 3 128 \
+    "$D/ids/shift4.ids" "$D/ids/shift11.ids" "$D/ids/shift43.ids" "$D/ids/shift79.ids"
+done
+for name in kernel2 manual2 kernel3; do
+  for mode in "$@"; do
+    scripts/run_safe.sh "$RUN/bench_p8_pages" 600 21000 "$mode" "$D/ids/$name.ids" "$RUN/$name-$mode" 0 128
+  done
+done
+python3 -B "$R/score_p8_pages.py" "$D" "$RUN" --test russian kernel2 manual2 kernel3 --modes "$@"
+python3 -B "$R/score_p8_pages.py" "$D" "$RUN" --shared-prefix russian --test shift4 --modes "$@"
+python3 -B "$R/score_p8_pages.py" "$D" "$RUN" --shared-prefix russian --test shift11 shift43 shift79 --modes "$@"
+```
+
+On the same four ordinary prompts, all 10% policies spent exactly
+106,357,120 bytes including hot capacity (10 Wide pages per visit).
+KV error is the mean of K and V normalized squared errors added within
+each visit, multiplied by one million. Attention uses the pooled relative
+L2 of 36 visits. KL uses 64 rows and delta NLL uses 60 known labels.
+All policies agreed with the FP16 KV top token on 64/64 rows.
+
+| Policy | KV error × 10⁶ | Attention relative L2 | KL, µnats | Delta NLL, µnats |
+| --- | ---: | ---: | ---: | ---: |
+| Uniform | 72.911 | 0.2406% | 2.571 | +206.6 |
+| Attention | 72.985 | 0.1785% | 2.490 | +173.5 |
+| Reconstruction | 72.391 | 0.2166% | 2.592 | +165.1 |
+| Global half | 72.648 | 0.1847% | 2.656 | +137.9 |
+| Stratified half | 72.718 | 0.1852% | 2.632 | +160.6 |
+
+Compared with attention alone, both splits reduced KV error in all
+36 visits. Global improved local attention in only four visits and
+stratified in three. Mean KL fell on `manual2` and `kernel3` and rose
+on `russian` and `kernel2` for both splits. Keep hybrid selection opt-in.
+The four prompts were previously inspected. Unchanged controls for the
+three non-Russian prompts reuse the earlier matched runs. The Russian
+controls reproduced the earlier logits byte for byte.
+
+The page 4 replay above is a known failure case. Three further targets
+(11, 43 and 79) were fixed before seeing the new plans. All four
+continuations use the same Russian prefix, so these are correlated stress
+tests. The first four columns count visits in which the target page was
+Wide out of nine. The last two columns pool only the three new suffixes.
+KL is averaged over 48 full-vocabulary rows against FP16 KV.
+
+| Policy | Page 4 | Page 11 | Page 43 | Page 79 | Attention relative L2 | KL, µnats |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mandatory only | 0 | 0 | 0 | 0 | 0.5798% | 15.866 |
+| Uniform | 8 | 0 | 8 | 0 | 0.4888% | 16.124 |
+| Attention | 0 | 0 | 0 | 0 | 0.5682% | 13.912 |
+| Reconstruction | 0 | 5 | 0 | 0 | 0.5625% | 15.659 |
+| Global half | 0 | 5 | 0 | 0 | 0.5645% | 13.782 |
+| Stratified half | 0 | 4 | 1 | 0 | 0.5554% | 14.111 |
+
+The global split reduced mean KL on pages 11 and 79. On page 43 it
+increased KL from 12.475 to 13.539 µnats. The stratified split reduced
+local L2 on page 43 from 0.6622% to 0.6414%, yet KL rose to 14.224 µnats.
+Both missed page 4 in all nine visits. On that replay KL rose from 12.604
+to 13.179 and 13.113 µnats respectively. Uniform achieved 4.367 µnats.
+All modes matched the top token on all 64 shift rows. Better reconstruction
+or local attention error alone is insufficient to predict full-graph KL.
+
+For the Russian prefix, a separate Float64 calculation reproduced the
+27 page plans across the three new policies and nine visits. CPU packing
+and decoding matched both Metal digests for every plan, including a
+bitwise check of position zero. Feeding the materialized KV to the dense
+graph reproduced all 48 full logit rows byte for byte. All eight modes
+also produced the same 128 greedy tokens as FP16 KV on this prefix.
+
+On M2 Max, each process ran separately with Q4_K_M weights, two loops,
+4,080 prefix tokens and 128 greedy decode steps without drafting. Check
+for three consecutive GPU readings at or below 10% before launching,
+before prefill and before each repetition. Keep the fastest decode with
+an active clock of at least 1,370 MHz, at least 70% sample coverage and
+at least 70% active time. The last two columns are single wall-clock
+observations from the winning process. Freeze includes selection. Both
+are outside decode and can include pipeline compilation.
+
+| Mode | Eligible / runs | Tokens/s | Active MHz | GPU busy | Selection ms | Freeze ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| FP16 KV | 2/6 | 70.55 | 1386.2 | 100.0% | — | — |
+| Refined P8 | 2/9 | 57.95 | 1393.5 | 91.6% | — | 18.5 |
+| Mandatory only | 3/3 | 57.80 | 1381.8 | 99.8% | <0.1 | 69.2 |
+| Uniform | 3/3 | 62.69 | 1378.1 | 99.6% | 85.3 | 197.5 |
+| Attention | 3/6 | 62.25 | 1390.9 | 99.1% | 36.4 | 92.8 |
+| Reconstruction | 3/3 | 62.12 | 1393.0 | 100.0% | 3.8 | 58.9 |
+| Global half | 2/9 | 63.10 | 1398.0 | 100.0% | 94.9 | 167.2 |
+| Stratified half | 5/6 | 57.12 | 1388.1 | 93.0% | 41.7 | 101.2 |
+
+All paged modes use the same decode kernel. Unequal eligible counts,
+clock differences and variation between processes limit this comparison.
+The peaks do not establish a repeatable speedup. These results cover one
+decode prefix near 4K and do not predict long-context performance.
+
 ## Prefill acceptance criteria
 
 Compare repeated warm end-to-end prefill latency on the same BF16 file, IDs,

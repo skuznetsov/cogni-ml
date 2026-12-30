@@ -206,6 +206,111 @@ module ML::Dory2::Metal::PagedP8Rank
     selected
   end
 
+  # Reserve a rounded share of the optional budget for reconstruction gains,
+  # then use attention gains for remaining slots. Mandatory pages always stay.
+  # A zero reconstruction share delegates to `choose` exactly; a full share
+  # selects only positive reconstruction gains.
+  def choose_hybrid(attention : Array(Float64), reconstruction : Array(Float64),
+                    wide_percent : Int32, reconstruction_percent : Int32,
+                    *, stratified : Bool = false) : Array(Int32)
+    unless wide_percent.in?(0..100) && reconstruction_percent.in?(0..100)
+      raise ArgumentError.new("Invalid Dory2 P8 hybrid percentage")
+    end
+    unless attention.size == reconstruction.size
+      raise ArgumentError.new("Dory2 P8 hybrid score arrays must match")
+    end
+    attention.each do |score|
+      unless score.finite? || score == -Float64::INFINITY
+        raise ArgumentError.new("Invalid Dory2 P8 attention score")
+      end
+    end
+    reconstruction.each do |score|
+      unless score.finite?
+        raise ArgumentError.new("Invalid Dory2 P8 reconstruction score")
+      end
+    end
+
+    return choose(attention, wide_percent) if reconstruction_percent == 0
+
+    page_count = attention.size
+    budget = ((page_count.to_i64 * wide_percent + 99) // 100).to_i32
+    mandatory = [] of Int32
+    reconstruction_ranked = [] of Tuple(Int32, Float64)
+    attention_ranked = [] of Tuple(Int32, Float64)
+    page_count.times do |page_id|
+      attention_score = attention[page_id]
+      reconstruction_score = reconstruction[page_id]
+      if attention_score == -Float64::INFINITY
+        mandatory << page_id
+      else
+        if reconstruction_percent < 100 && attention_score > 0.0_f64
+          attention_ranked << {page_id, attention_score}
+        end
+        reconstruction_ranked << {page_id, reconstruction_score} if reconstruction_score > 0.0_f64
+      end
+    end
+    rank_by_gain = ->(left : Tuple(Int32, Float64), right : Tuple(Int32, Float64)) do
+      by_gain = right[1] <=> left[1]
+      by_gain == 0 ? left[0] <=> right[0] : by_gain
+    end
+    reconstruction_ranked.sort! { |left, right| rank_by_gain.call(left, right) }
+    if reconstruction_percent < 100
+      attention_ranked.sort! { |left, right| rank_by_gain.call(left, right) }
+    end
+
+    optional_count = Math.max(budget - mandatory.size, 0)
+    reconstruction_slots = ((optional_count.to_i64 * reconstruction_percent + 50) // 100).to_i32
+    selected = mandatory.dup
+    chosen = Array(Bool).new(page_count, false)
+    mandatory.each { |page_id| chosen[page_id] = true }
+
+    if reconstruction_slots > 0
+      if stratified
+        best_by_bin = Array(Tuple(Int32, Float64)?).new(reconstruction_slots, nil)
+        reconstruction_ranked.each do |candidate|
+          bin = ((candidate[0].to_i64 * reconstruction_slots) // page_count).to_i32
+          best_by_bin[bin] ||= candidate
+        end
+        best_by_bin.each do |candidate|
+          next unless candidate
+          page_id = candidate[0]
+          next if chosen[page_id]
+          selected << page_id
+          chosen[page_id] = true
+        end
+      else
+        reconstruction_ranked.each do |candidate|
+          break if selected.size - mandatory.size >= reconstruction_slots
+          page_id = candidate[0]
+          next if chosen[page_id]
+          selected << page_id
+          chosen[page_id] = true
+        end
+      end
+    end
+
+    if reconstruction_percent < 100
+      attention_ranked.each do |candidate|
+        break if selected.size - mandatory.size >= optional_count
+        page_id = candidate[0]
+        next if chosen[page_id]
+        selected << page_id
+        chosen[page_id] = true
+      end
+    end
+
+    reconstruction_ranked.each do |candidate|
+      break if selected.size - mandatory.size >= optional_count
+      page_id = candidate[0]
+      next if chosen[page_id]
+      selected << page_id
+      chosen[page_id] = true
+    end
+
+    selected.sort!
+    selected
+  end
+
   private def validate(source : Slice(UInt16), cold_rows : Int32,
                        queries : Slice(Float32)) : Tuple(Int32, Int32)
     unless source.size > 0 && source.size % SOURCE_ROW_SIZE == 0

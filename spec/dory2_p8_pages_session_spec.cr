@@ -6,10 +6,13 @@ require "spec"
 
   private class PageTestSession < ML::Dory2::Metal::PagedP8Session
     property fail_last = false
+    getter captured_slots = 0
 
     # Force a malformed query view after eight slots have been converted.
     # The dense prompt and all original KV must still be usable on failure.
-    private def freeze_pages(rows : Int32, query_rows : Int32, percent : Int32, uniform : Bool) : Nil
+    private def freeze_pages(rows : Int32, query_rows : Int32, percent : Int32, uniform : Bool,
+                             reconstruction_percent : Int32, stratified : Bool) : Nil
+      @captured_slots = @queries.size
       @queries[-1] = @queries.last.slice(0, 1) if @fail_last
       super
     end
@@ -64,6 +67,10 @@ require "spec"
               expect_raises(ArgumentError) { session.append_and_freeze_p8_pages!(prompt, 7) }
               expect_raises(ArgumentError) { session.append_and_freeze_p8_pages!(prompt, 164) }
               expect_raises(ArgumentError) { session.append_and_freeze_p8_pages!(prompt, 16, wide_percent: 101) }
+              expect_raises(ArgumentError) { session.append_and_freeze_p8_pages!(prompt, 16, reconstruction_percent: -1) }
+              expect_raises(ArgumentError) { session.append_and_freeze_p8_pages!(prompt, 16, reconstruction_percent: 101) }
+              expect_raises(ArgumentError) { session.append_and_freeze_p8_pages!(prompt, 16, uniform: true, reconstruction_percent: 50) }
+              expect_raises(ArgumentError) { session.append_and_freeze_p8_pages!(prompt, 16, stratified: true) }
               session.position.should eq(0)
               session.append(prompt.first(32))
               session.save_checkpoint
@@ -73,7 +80,7 @@ require "spec"
               dense.fail_last = true
               dense_before = ML::MetalBuffer.stats[:live_bytes]
               expect_raises(ArgumentError, /calibration views/) do
-                dense.append_and_freeze_p8_pages!(prompt[32..], 16, chunk: 32)
+                dense.append_and_freeze_p8_pages!(prompt[32..], 16, chunk: 32, reconstruction_percent: 50)
               end
               dense.position.should eq(195)
               dense.cold_rows.should eq(0)
@@ -83,8 +90,11 @@ require "spec"
               expected = (0...ref_logits.size).max_by { |i| ref_logits[i] }
               before = ML::MetalBuffer.stats[:live_bytes]
               dense_bytes = session.kv_bytes
-              session.append_and_freeze_p8_pages!(prompt[32..], 16, chunk: 32, wide_percent: 40).should eq(expected)
+              session.append_and_freeze_p8_pages!(prompt[32..], 16, chunk: 32, wide_percent: 40,
+                reconstruction_percent: 50, stratified: true).should eq(expected)
               session.logits.should eq(dense.logits)
+              session.captured_slots.should eq(9)
+              session.selection_seconds.should be <= session.freeze_seconds
               session.position.should eq(195)
               session.cold_rows.should eq(160)
               plans = session.wide_pages
@@ -117,6 +127,20 @@ require "spec"
             end
           ensure
             session.close
+          end
+          # With no optional budget or a reconstruction-only quota, the
+          # session must never allocate or submit query calibration work.
+          [{0, 0, 0}, {40, 100, 0}, {40, 0, 9}].each do |percent, share, expected_slots|
+            control = PageTestSession.new(weights, 2, context)
+            begin
+              control.append_and_freeze_p8_pages!(prompt, 16, wide_percent: percent, reconstruction_percent: share)
+              control.captured_slots.should eq(expected_slots)
+              control.cold_rows.should eq(160)
+              control.append([7])
+              control.logits.all?(&.finite?).should be_true
+            ensure
+              control.close
+            end
           end
           ML::MetalBuffer.stats[:live_bytes].should eq(baseline)
         ensure

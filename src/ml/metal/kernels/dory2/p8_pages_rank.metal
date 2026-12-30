@@ -71,3 +71,75 @@ kernel void dory2_page_gains(device float4 *states [[buffer(0)]],
         if (lane == 0u) gains[qh * cold_pages + i] = gain;
     }
 }
+
+static inline bool dory2_p8_finite_half4(ushort4 bits) {
+    return (bits.x & 0x7c00u) != 0x7c00u &&
+           (bits.y & 0x7c00u) != 0x7c00u &&
+           (bits.z & 0x7c00u) != 0x7c00u &&
+           (bits.w & 0x7c00u) != 0x7c00u;
+}
+
+// One threadgroup reduces one 32-row page to {K energy, V energy, K gain,
+// V gain}. The four FP32 values are the only GPU readback per page; callers
+// normalize page gains against K and V totals independently in Float64.
+kernel void dory2_p8_reconstruction_pages(device const half4 *original [[buffer(0)]],
+                                          device const half4 *base [[buffer(1)]],
+                                          device const half4 *wide [[buffer(2)]],
+                                          device float4 *page_stats [[buffer(3)]],
+                                          uint3 group [[threadgroup_position_in_grid]],
+                                          uint tid [[thread_index_in_threadgroup]],
+                                          uint simd [[simdgroup_index_in_threadgroup]],
+                                          uint lane [[thread_index_in_simdgroup]]) {
+    const uint page = group.x;
+    threadgroup float4 simd_stats[4];
+    threadgroup uint simd_invalid[4];
+    float4 local = float4(0.0f);
+    uint invalid = 0u;
+
+    for (uint i = tid; i < 16384u; i += 128u) {
+        const uint row_in_page = i / 512u;
+        const uint index = (page * 32u + row_in_page) * 512u + (i % 512u);
+        const half4 ref_half = original[index];
+        const half4 base_half = base[index];
+        const half4 wide_half = wide[index];
+        if (!dory2_p8_finite_half4(as_type<ushort4>(ref_half)) ||
+            !dory2_p8_finite_half4(as_type<ushort4>(base_half)) ||
+            !dory2_p8_finite_half4(as_type<ushort4>(wide_half))) {
+            invalid = 1u;
+            continue;
+        }
+        if (page == 0u && row_in_page == 0u) continue;
+
+        const float4 ref = float4(ref_half);
+        const float4 compact = float4(base_half);
+        const float4 expanded = float4(wide_half);
+        const float4 base_delta = ref - compact;
+        const float4 wide_delta = ref - expanded;
+        const float base_error = dot(base_delta, base_delta);
+        const float wide_error = dot(wide_delta, wide_delta);
+        if ((i % 512u) < 256u) {
+            local.x += dot(ref, ref);
+            local.z += base_error - wide_error;
+        } else {
+            local.y += dot(ref, ref);
+            local.w += base_error - wide_error;
+        }
+    }
+
+    const float4 reduced = simd_sum(local);
+    const uint bad = simd_sum(invalid);
+    if (lane == 0u) {
+        simd_stats[simd] = reduced;
+        simd_invalid[simd] = bad;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float4 total = float4(0.0f);
+        uint invalid_count = 0u;
+        for (uint i = 0u; i < 4u; ++i) {
+            total += simd_stats[i];
+            invalid_count += simd_invalid[i];
+        }
+        page_stats[page] = invalid_count == 0u ? total : float4(as_type<float>(0x7fc00000u));
+    }
+}

@@ -114,6 +114,84 @@ describe ML::Dory2::Metal::PagedP8Rank do
     expect_raises(ArgumentError) { rank.choose([Float64::NAN], 50) }
   end
 
+  it "keeps mandatory hybrid pages even when they exceed the optional budget" do
+    attention = [-Float64::INFINITY, -Float64::INFINITY, 9.0_f64, 8.0_f64]
+    reconstruction = [0.0_f64, 1.0_f64, 100.0_f64, 90.0_f64]
+    rank.choose_hybrid(attention, reconstruction, 25, 100).should eq([0, 1])
+
+    # A mandatory page with the largest reconstruction gain cannot consume an
+    # optional slot or leave that slot underfilled.
+    rank.choose_hybrid([-Float64::INFINITY, 0.0_f64, 0.0_f64],
+      [100.0_f64, 5.0_f64, 4.0_f64], 50, 100).should eq([0, 1])
+  end
+
+  it "delegates a zero reconstruction share exactly and keeps the 100 percent endpoint reconstruction-only" do
+    attention = [-Float64::INFINITY, 10.0_f64, 8.0_f64, 7.0_f64, 6.0_f64]
+    reconstruction = [0.0_f64, 1.0_f64, 100.0_f64, 3.0_f64, 2.0_f64]
+    rank.choose_hybrid(attention, reconstruction, 60, 0).should eq(rank.choose(attention, 60))
+
+    # Only one reconstruction candidate is positive, so the remaining budget
+    # must stay unused instead of falling back to the much larger attention gains.
+    rank.choose_hybrid([20.0_f64, 19.0_f64, 18.0_f64], [0.0_f64, 4.0_f64, 0.0_f64], 100, 100)
+      .should eq([1])
+    rank.choose_hybrid(attention, reconstruction, 0, 100).should eq([0])
+  end
+
+  it "deduplicates reconstruction and attention phases and backfills from reconstruction gains" do
+    attention = [100.0_f64, 90.0_f64, 10.0_f64, 9.0_f64]
+    reconstruction = [8.0_f64, 7.0_f64, 6.0_f64, 5.0_f64]
+    rank.choose_hybrid(attention, reconstruction, 100, 50).should eq([0, 1, 2, 3])
+
+    # The reserved reconstruction slot and the one available attention slot
+    # leave room for the remaining positive reconstruction candidate.
+    rank.choose_hybrid([9.0_f64, 0.0_f64, 0.0_f64, 0.0_f64],
+      [1.0_f64, 8.0_f64, 7.0_f64, 6.0_f64], 100, 25).should eq([0, 1, 2, 3])
+    # Exact zero-share delegation does not use reconstruction backfill.
+    rank.choose_hybrid([9.0_f64, 0.0_f64, 0.0_f64, 0.0_f64],
+      [1.0_f64, 8.0_f64, 7.0_f64, 6.0_f64], 100, 0).should eq([0])
+  end
+
+  it "reserves nearest-integer reconstruction slots and stratifies them across the full page range" do
+    attention = [7.0_f64, 6.0_f64, 5.0_f64, 4.0_f64, 3.0_f64, 2.0_f64, 1.0_f64, 8.0_f64]
+    reconstruction = [1.0_f64, 2.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 9.0_f64, 8.0_f64]
+    rank.choose_hybrid(attention, reconstruction, 50, 50, stratified: true).should eq([0, 1, 6, 7])
+
+    # Three bins over ten pages use contiguous 4, 3, and 3 page spans.
+    rank.choose_hybrid(Array(Float64).new(10, 100.0_f64),
+      [0.0_f64, 0.0_f64, 5.0_f64, 8.0_f64, 5.0_f64, 0.0_f64, 7.0_f64, 0.0_f64, 0.0_f64, 9.0_f64],
+      30, 100, stratified: true).should eq([3, 6, 9])
+
+    # Three optional slots at 50 percent round half up to two reconstruction slots.
+    rank.choose_hybrid([8.0, 0.0, 0.0, 7.0, 6.0],
+      [0.0, 8.0, 7.0, 0.0, 0.0], 60, 50).should eq([0, 1, 2])
+
+    # An empty bin releases its slot to attention before global backfill.
+    rank.choose_hybrid([0.0, 0.0, 4.0, 3.0, 2.0, 1.0],
+      [8.0, 7.0, 0.0, 0.0, 0.0, 0.0], 60, 50, stratified: true).should eq([0, 2, 3, 4])
+  end
+
+  it "uses lower absolute page IDs for tied gains and handles a large synthetic budget" do
+    rank.choose_hybrid([0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64],
+      [0.0_f64, 5.0_f64, 5.0_f64, 1.0_f64, 0.0_f64], 20, 100).should eq([1])
+
+    count = 10_001
+    attention = Array(Float64).new(count, 1.0_f64)
+    reconstruction = Array(Float64).new(count, 1.0_f64)
+    selected = rank.choose_hybrid(attention, reconstruction, 37, 33)
+    selected.size.should eq(3_701)
+    selected.should eq((0...3_701).to_a)
+  end
+
+  it "rejects mismatched arrays, invalid percentages, and non-finite hybrid scores" do
+    expect_raises(ArgumentError) { rank.choose_hybrid([1.0_f64], [] of Float64, 50, 50) }
+    expect_raises(ArgumentError) { rank.choose_hybrid([1.0_f64], [1.0_f64], -1, 50) }
+    expect_raises(ArgumentError) { rank.choose_hybrid([1.0_f64], [1.0_f64], 50, 101) }
+    expect_raises(ArgumentError) { rank.choose_hybrid([Float64::NAN], [1.0_f64], 50, 0) }
+    expect_raises(ArgumentError) { rank.choose_hybrid([Float64::INFINITY], [1.0_f64], 50, 50) }
+    expect_raises(ArgumentError) { rank.choose_hybrid([1.0_f64], [-Float64::INFINITY], 50, 50) }
+    expect_raises(ArgumentError) { rank.choose_hybrid([1.0_f64], [Float64::NAN], 50, 50) }
+  end
+
   it "rejects invalid layouts, overlapping queries, non-finite inputs, and percentages" do
     source = p8_rank_source(65)
     queries = p8_rank_queries(1)

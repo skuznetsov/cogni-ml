@@ -17,8 +17,9 @@ module ML::Dory2::Metal
   module PagedP8Score
     extend self
 
-    private STATE_BYTES = 4_i64 * 33 * 16
-    private BATCH_BYTES = 64_i64 * 1024 * 1024
+    private STATE_BYTES             = 4_i64 * 33 * 16
+    private BATCH_BYTES             = 64_i64 * 1024 * 1024
+    private RECONSTRUCTION_MAX_ROWS = ((UInt32::MAX.to_i64 + 1) // 512).to_i32
 
     private def batch_rows(prefix : Int32, queries : Int32) : Int32
       per_query = 24 * ((prefix + 31) // 32) * STATE_BYTES
@@ -91,6 +92,76 @@ module ML::Dory2::Metal
       end
       mandatory.each { |page| scores[page] = -Float64::INFINITY }
       scores
+    end
+
+    # The kernel emits four FP32 totals per page: K/V source energy and K/V
+    # error reduction. This is the complete GPU scratch and readback size.
+    def reconstruction_working_bytes(rows : Int32) : Int64
+      unless rows >= 32 && rows % 32 == 0 && rows <= RECONSTRUCTION_MAX_ROWS
+        raise ArgumentError.new("Invalid Dory2 P8 reconstruction row count")
+      end
+      (rows.to_i64 // 32) * 4 * sizeof(Float32)
+    end
+
+    # Score each 32-row cold page by its reduction in squared FP16
+    # reconstruction error. K and V gains use their own total source energy.
+    # Row zero is the protected P8 header and is excluded from both sums.
+    def reconstruction(original : View, base : View, wide : View) : Array(Float64)
+      unless base.size > 0 && base.size % (32_i64 * 4096) == 0
+        raise ArgumentError.new("Invalid Dory2 P8 reconstruction shape")
+      end
+      rows64 = base.size // 4096
+      unless rows64 >= 32 && rows64 <= RECONSTRUCTION_MAX_ROWS && rows64 <= Int32::MAX
+        raise ArgumentError.new("Invalid Dory2 P8 reconstruction row count")
+      end
+      expected_size = rows64 * 4096
+      unless {original, base, wide}.all? do |view|
+               view.size == expected_size && view.offset >= 0 && view.offset % 16 == 0 &&
+               view.offset <= view.buffer.size && view.size <= view.buffer.size - view.offset && view.buffer.valid?
+             end
+        raise ArgumentError.new("Invalid Dory2 P8 reconstruction views")
+      end
+
+      rows = rows64.to_i32
+      pages = rows // 32
+      pipeline = Ops.page_score_pipeline("dory2_p8_reconstruction_pages")
+      page_stats = ML::MetalBuffer.new(reconstruction_working_bytes(rows), ML::StorageMode::Shared)
+      begin
+        ML::Metal::Dispatch.execute(pipeline) do |encoder|
+          original.bind(encoder, 0)
+          base.bind(encoder, 1)
+          wide.bind(encoder, 2)
+          encoder.set_buffer(page_stats, 3, ML::Metal::BufferAccess::Write)
+          encoder.dispatch_threadgroups({pages, 1, 1}, {128, 1, 1})
+        end
+
+        ptr = page_stats.contents.as(Float32*)
+        energy_k = 0.0_f64
+        energy_v = 0.0_f64
+        gains_k = Array(Float64).new(pages, 0.0_f64)
+        gains_v = Array(Float64).new(pages, 0.0_f64)
+        pages.times do |page|
+          offset = page * 4
+          page_energy_k = ptr[offset]
+          page_energy_v = ptr[offset + 1]
+          page_gain_k = ptr[offset + 2]
+          page_gain_v = ptr[offset + 3]
+          unless page_energy_k.finite? && page_energy_v.finite? && page_gain_k.finite? && page_gain_v.finite?
+            raise ArgumentError.new("Dory2 P8 reconstruction inputs must be finite FP16")
+          end
+          energy_k += page_energy_k.to_f64
+          energy_v += page_energy_v.to_f64
+          gains_k[page] = page_gain_k.to_f64
+          gains_v[page] = page_gain_v.to_f64
+        end
+
+        Array(Float64).new(pages) do |page|
+          (energy_k > 0.0_f64 ? gains_k[page] / energy_k : 0.0_f64) +
+            (energy_v > 0.0_f64 ? gains_v[page] / energy_v : 0.0_f64)
+        end
+      ensure
+        page_stats.release
+      end
     end
   end
 end

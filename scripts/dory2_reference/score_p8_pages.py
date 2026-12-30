@@ -13,43 +13,84 @@ from kv_residual import attention, require
 from kv_value import COLD, PREFIX, ROWS, STEPS, checked, ratio
 
 
-def score(root, runs, names, modes):
+def read_capture(root, name):
+    capture = Capture(root/'captures'/name)
+    ids = list(map(int, (root/'ids'/f'{name}.ids').read_text().strip().split(',')))[:ROWS]
+    require(len(ids) == ROWS and hashlib.sha256(','.join(map(str, ids)).encode()).hexdigest() == capture.ids,
+            'Stale IDs')
+    return capture, ids
+
+
+def page_policy(mode, info):
+    match = re.fullmatch(r'(pages|uniform)([0-9]{1,3})', mode)
+    if match:
+        percent, share = int(match[2]), 0
+    else:
+        match = re.fullmatch(r'(hybrid|spread)([0-9]{1,3})x([0-9]{1,3})', mode)
+        require(match and 1 <= int(match[3]) <= 100, 'Invalid page mode')
+        percent, share = int(match[2]), int(match[3])
+    require(percent <= 100 and type(info.get('reconstruction_percent', 0)) is int
+            and info.get('reconstruction_percent', 0) == share
+            and info.get('stratified', False) is (match[1] == 'spread'), 'Inconsistent page policy')
+    # The original pages0 benchmark still captured queries before skipping selection.
+    queries = 8 if 'reconstruction_percent' not in info or (percent and share < 100) else 0
+    require(info['query_rows'] == queries, 'Inconsistent calibration count')
+    return percent
+
+
+def read_logits(folder, info, alternate=None):
+    if alternate is None:
+        return checked(folder/'logits.f32', info['logits_sha256'])
+    hashes = info.get('alternate_logits', {})
+    require(alternate != info['ids_sha256'] and alternate in hashes, 'Missing or duplicate alternate suffix')
+    return checked(folder/f'{alternate}.f32', hashes[alternate])
+
+
+def score(root, runs, names, modes, shared_prefix=None):
     require(names and modes and len(names) == len(set(names)) and len(modes) == len(set(modes)),
             'Empty or duplicate prompt or mode')
     results, digests = {}, set()
+    if shared_prefix:
+        original, primary_ids = read_capture(root, shared_prefix)
     for name in names:
-        capture = Capture(root/'captures'/name)
-        ids = list(map(int, (root/'ids'/f'{name}.ids').read_text().strip().split(',')))[:ROWS]
-        require(len(ids) == ROWS and hashlib.sha256(','.join(map(str, ids)).encode()).hexdigest() == capture.ids
-                and capture.ids not in digests, 'Stale or duplicate IDs')
+        capture, ids = read_capture(root, name)
+        require(capture.ids not in digests, 'Duplicate IDs')
         digests.add(capture.ids)
-        base = np.fromfile(root/'logits'/name/'native.f32', '<f4').reshape(STEPS, 131072)
+        source = shared_prefix or name
+        if shared_prefix:
+            require(ids[:PREFIX] == primary_ids[:PREFIX] and capture.ids != original.ids, 'Wrong shared prefix')
+            native = runs/f'{source}-fp16'/f'{capture.ids}.f32'
+        else:
+            original = capture
+            native = root/'logits'/name/'native.f32'
+        base = np.fromfile(native, '<f4').reshape(STEPS, 131072)
         require([hashlib.sha256(row).hexdigest() for row in base] == capture.meta['final_logits_sha256'],
                 'Native logits do not match capture')
         results[name] = arms = {}
-        files, signatures, plans = {}, set(), {}
+        files, signatures, plans, budgets = {}, set(), {}, {}
         for mode in modes:
-            folder = runs/f'{name}-{mode}'
+            folder = runs/f'{source}-{mode}'
             info = json.loads((folder/'result.json').read_text())
-            require(info['mode'] == mode and info['ids_sha256'] == capture.ids
-                    and (info['cold'], info['prefix'], info['query_rows']) == (COLD, PREFIX, 8),
+            require(info['mode'] == mode and info['ids_sha256'] == original.ids
+                    and (info['cold'], info['prefix']) == (COLD, PREFIX),
                     f'Stale run {folder}')
             signatures.add((info['context'], info['prefill_sha256'], info['first']))
-            logits = np.frombuffer(checked(folder/'logits.f32', info['logits_sha256']), '<f4').reshape(base.shape)
+            raw = read_logits(folder, info, capture.ids if shared_prefix else None)
+            logits = np.frombuffer(raw, '<f4').reshape(base.shape)
             arm = arms[mode] = compare(base, logits, ids[PREFIX+1:])
             arm.update(bytes=info['kv_bytes'], freeze_seconds=info['freeze_seconds'], slots=[])
             if mode == 'fp16':
                 require(logits.tobytes() == base.tobytes(), 'FP16 control diverged from capture')
                 continue
             if mode == 'p8':
-                folder = root/'p8'/name
+                primary = read_logits(folder, info) if shared_prefix else raw
+                require(primary == (root/'logits'/source/'p8.f32').read_bytes(), 'Unmatched P8 replay')
+                folder = root/'p8'/source
                 meta = json.loads((folder/'metadata.json').read_text())
-                require(meta['ids_used_sha256'] == capture.ids and meta['cold'] == COLD, 'Stale P8 input')
+                require(meta['ids_used_sha256'] == original.ids and meta['cold'] == COLD, 'Stale P8 input')
                 files[mode] = [(folder/f'slot{i}.kv', meta['artifacts_sha256'][f'slot{i}.kv']) for i in SLOTS]
-                require(logits.tobytes() == (root/'logits'/name/'p8.f32').read_bytes(), 'Unmatched P8 replay')
                 continue
-            match = re.fullmatch(r'(pages|uniform)([0-9]{1,3})', mode)
-            require(match and int(match[2]) <= 100, 'Invalid page mode')
+            budgets[mode] = page_policy(mode, info)
             plan = plans[mode] = info['wide_pages']
             require(len(plan) == len(SLOTS) == len(info['decoded_sha256'])
                     and all(sorted(set(p)) == p and all(type(i) is int and 0 <= i < COLD//32 for i in p) for p in plan),
@@ -62,14 +103,20 @@ def score(root, runs, names, modes):
         require(len(signatures) == 1, 'Unmatched capacity, prefill or first token')
         for mode, plan in plans.items():
             if 'pages0' in plans:
-                budget = (int(re.search(r'[0-9]+$', mode)[0])*(COLD//32)+99)//100
+                budget = (budgets[mode]*(COLD//32)+99)//100
                 require(all(set(fixed) <= set(p) and len(p) <= max(budget, len(fixed))
                             for fixed, p in zip(plans['pages0'], plan)), 'Missing mandatory page or exceeded budget')
-            if mode.startswith('uniform') and (ranked := 'pages'+mode[7:]) in arms:
+            if (ranked := f'pages{budgets[mode]}') in arms:
                 require(arms[mode]['wide'] == arms[ranked]['wide'], 'Unequal per-slot Wide budget')
         for slot in SLOTS:
             kv = capture.read(slot)
+            if shared_prefix:
+                require(kv[:PREFIX].tobytes() == original.read(slot)[:PREFIX].tobytes(), 'Changed prefix KV')
             q, ref, energy, _ = capture.reference(slot, kv)
+            # Match the selector's per-visit objective. The exact sink
+            # cannot change a ranking and is excluded from both energies.
+            original_kv = kv[1:COLD].astype('d')
+            side_energy = np.sum(original_kv**2, axis=(0, 2, 3))
             for mode, paths in files.items():
                 data = checked(*paths[slot])
                 if mode != 'p8':
@@ -77,7 +124,10 @@ def score(root, runs, names, modes):
                 trial = kv.copy()
                 trial[:COLD] = np.frombuffer(data, '<f2').reshape(kv[:COLD].shape)
                 err = float(np.sum((attention(q, trial)-ref)**2))
-                arms[mode]['slots'].append(dict(sse=err, energy=energy, relative_l2=ratio(err, energy)))
+                side_sse = np.sum((trial[1:COLD]-original_kv)**2, axis=(0, 2, 3))
+                normalized = np.divide(side_sse, side_energy, out=np.zeros(2), where=side_energy > 0)
+                arms[mode]['slots'].append(dict(sse=err, energy=energy, relative_l2=ratio(err, energy),
+                                                kv_normalized_sse=float(normalized.sum())))
     summary = {}
     for mode in modes:
         rows = [r[mode] for r in results.values()]
@@ -88,6 +138,8 @@ def score(root, runs, names, modes):
                              labels=sum(len(r['delta_nll_nats']) for r in rows),
                              delta_nll_nats=float(np.mean([r['delta_nll_nats'] for r in rows])),
                              mean_kv_bytes=float(np.mean([r['bytes'] for r in rows])),
+                             mean_kv_normalized_sse=float(np.mean([s['kv_normalized_sse'] for s in all_slots]))
+                             if all_slots else 0.,
                              relative_l2=ratio(sum(s['sse'] for s in all_slots),
                                                sum(s['energy'] for s in all_slots)) if all_slots else 0.,
                              max_slot_l2=max((s['relative_l2'] for s in all_slots), default=0.))
@@ -100,5 +152,6 @@ if __name__ == '__main__':
     parser.add_argument('runs', type=Path)
     parser.add_argument('--test', nargs='+', required=True)
     parser.add_argument('--modes', nargs='+', required=True)
+    parser.add_argument('--shared-prefix', help='Read alternate continuations from this benchmark prompt')
     args = parser.parse_args()
-    print(json.dumps(score(args.root, args.runs, args.test, args.modes), indent=2, allow_nan=False))
+    print(json.dumps(score(args.root, args.runs, args.test, args.modes, args.shared_prefix), indent=2, allow_nan=False))

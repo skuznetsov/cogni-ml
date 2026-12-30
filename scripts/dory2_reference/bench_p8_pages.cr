@@ -58,11 +58,22 @@ private def idle!
   end
 end
 
-raise "Usage: bench_p8_pages fp16|p8|pagesN|uniformN IDS_FILE NEW_DIR [REPS] [STEPS]" unless ARGV.size.in?(3..5)
+private def read_ids(path : String) : Array(Int32)
+  ids = File.read(path).strip.split(',').map(&.to_i).first(PREFIX + SUFFIX)
+  raise "Expected 4096 valid IDs" unless ids.size == PREFIX + SUFFIX && ids.all?(&.in?(0...131072))
+  ids
+end
+
+raise "Usage: bench_p8_pages fp16|p8|pagesN|uniformN|hybridNxR|spreadNxR IDS_FILE NEW_DIR [REPS] [STEPS] [ALTERNATE_IDS ...]" unless ARGV.size >= 3
 mode, path, folder = ARGV.first(3)
 reps = ARGV[3]?.try(&.to_i) || 0
 steps = ARGV[4]?.try(&.to_i) || 128
+reconstruction = 0
 percent = if match = /\A(?:pages|uniform)(\d{1,3})\z/.match(mode)
+            match[1].to_i
+          elsif match = /\A(?:hybrid|spread)(\d{1,3})x(\d{1,3})\z/.match(mode)
+            reconstruction = match[2].to_i
+            raise "Invalid reconstruction share" unless reconstruction.in?(1..100)
             match[1].to_i
           elsif mode.in?("fp16", "p8")
             0
@@ -70,8 +81,16 @@ percent = if match = /\A(?:pages|uniform)(\d{1,3})\z/.match(mode)
             raise "Invalid mode"
           end
 raise "Invalid page budget or run length" unless percent.in?(0..100) && reps >= 0 && steps.in?(1..(Dory::Session::MAX_CONTEXT - PREFIX))
-ids = File.read(path).strip.split(',').map(&.to_i).first(PREFIX + SUFFIX)
-raise "Expected 4096 valid IDs" unless ids.size == PREFIX + SUFFIX && ids.all?(&.in?(0...131072))
+ids = read_ids(path)
+ids_hash = Digest::SHA256.hexdigest(ids.join(","))
+suffixes = {ids_hash => ids.last(SUFFIX)}
+ARGV.skip(5).each do |alternate|
+  other = read_ids(alternate)
+  raise "Alternate prompt differs before the checkpoint" unless ids.first(PREFIX) == other.first(PREFIX)
+  key = Digest::SHA256.hexdigest(other.join(","))
+  raise "Duplicate evaluation suffix" if suffixes.has_key?(key)
+  suffixes[key] = other.last(SUFFIX)
+end
 context = PREFIX + Math.max(steps, SUFFIX)
 Dir.mkdir(folder)
 STDOUT.sync = true
@@ -90,10 +109,14 @@ begin
       started = Time.instant
       prompt = ids.first(PREFIX)
       freeze_seconds = 0.0
+      selection_seconds = 0.0
       plans = [] of Array(Int32)
       first = if session.is_a?(Dory::PagedP8Session)
-                token = session.append_and_freeze_p8_pages!(prompt, PREFIX - COLD, wide_percent: percent, uniform: mode.starts_with?("uniform"))
+                token = session.append_and_freeze_p8_pages!(prompt, PREFIX - COLD,
+                  wide_percent: percent, uniform: mode.starts_with?("uniform"),
+                  reconstruction_percent: reconstruction, stratified: mode.starts_with?("spread"))
                 freeze_seconds = session.freeze_seconds
+                selection_seconds = session.selection_seconds
                 plans = session.wide_pages
                 token
               else
@@ -116,16 +139,22 @@ begin
       prefill_sha = Digest::SHA256.hexdigest(Slice.new(prefill_logits.to_unsafe, prefill_logits.size).to_unsafe_bytes)
       cold_sha = session.is_a?(Dory::PagedP8Session) ? session.audit_pages(folder) : [] of String
       packed_sha = session.is_a?(Dory::PagedP8Session) ? session.packed_digests : [] of String
-      session.save_checkpoint
-      File.open(File.join(folder, "logits.f32"), "w") do |io|
-        ids.last(SUFFIX).each do |id|
-          session.append([id])
-          logits = session.logits
-          raise "Nonfinite logits" unless logits.all?(&.finite?)
-          io.write(Slice.new(logits.to_unsafe, logits.size).to_unsafe_bytes)
+      # Reuse the same packed bytes and recurrent state across suffixes.
+      hashes = {} of String => String
+      suffixes.each do |key, suffix|
+        session.save_checkpoint
+        output = File.join(folder, key == ids_hash ? "logits.f32" : "#{key}.f32")
+        File.open(output, "w") do |io|
+          suffix.each do |id|
+            session.append([id])
+            logits = session.logits
+            raise "Nonfinite logits" unless logits.all?(&.finite?)
+            io.write(Slice.new(logits.to_unsafe, logits.size).to_unsafe_bytes)
+          end
         end
+        session.restore_checkpoint
+        hashes[key] = Digest::SHA256.hexdigest(File.read(output))
       end
-      session.restore_checkpoint
       timings = [] of NamedTuple(start_ns: Int64, end_ns: Int64, tps: Float64)
       greedy = [] of Int32
       reps.times do |rep|
@@ -146,11 +175,14 @@ begin
         timings << {start_ns: start, end_ns: finish, tps: tps}
         puts "rep=#{rep} steps=#{steps} start=#{start} end=#{finish} tps=#{tps}"
       end
-      result = {mode: mode, context: context, prefix: PREFIX, cold: COLD, query_rows: 8, steps: steps,
-                ids_sha256: Digest::SHA256.hexdigest(ids.join(",")), prefill_sha256: prefill_sha,
-                logits_sha256: Digest::SHA256.hexdigest(File.read(File.join(folder, "logits.f32"))),
+      query_rows = percent > 0 && reconstruction < 100 ? 8 : 0
+      result = {mode: mode, context: context, prefix: PREFIX, cold: COLD, query_rows: query_rows, steps: steps,
+                reconstruction_percent: reconstruction, stratified: mode.starts_with?("spread"),
+                ids_sha256: ids_hash, prefill_sha256: prefill_sha,
+                logits_sha256: hashes.delete(ids_hash).not_nil!, alternate_logits: hashes,
                 decoded_sha256: cold_sha, packed_sha256: packed_sha, kv_bytes: bytes, wide_pages: plans, first: first, greedy: greedy,
-                freeze_seconds: freeze_seconds, prefill_plus_freeze_seconds: total_seconds, timings: timings}
+                selection_seconds: selection_seconds, freeze_seconds: freeze_seconds,
+                prefill_plus_freeze_seconds: total_seconds, timings: timings}
       File.write(File.join(folder, "result.json"), result.to_json)
     ensure
       session.close
