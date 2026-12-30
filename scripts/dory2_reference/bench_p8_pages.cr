@@ -1,0 +1,163 @@
+# Direct Metal decode on a frozen prefix. Keep diagnostic unpack and all
+# teacher-forced readbacks outside the greedy timing windows.
+require "digest/sha256"
+require "json"
+require "../../src/ml/models/dory2/metal/p8_session"
+require "../../src/ml/models/dory2/metal/p8_pages_session"
+require "../../src/ml/metal/process_lease"
+
+private alias Dory = ML::Dory2::Metal
+private PREFIX = 4080
+private COLD   = 3072
+private SUFFIX =   16
+
+module ML::Dory2::Metal
+  class PagedP8Session
+    def packed_digests : Array(String)
+      @prefixes.map do |prefix|
+        packed = Slice.new(prefix.packed.buffer.contents.as(UInt8*) + prefix.packed.offset, prefix.packed.size.to_i32)
+        Digest::SHA256.hexdigest(packed)
+      end
+    end
+
+    def audit_pages(folder : String) : Array(String)
+      raise "Expected a frozen two-pass Dory2" unless @prefixes.size == 9
+      stage = ML::MetalBuffer.new(cold_rows.to_i64 * Ops::KV_BYTES_PER_TOKEN, ML::StorageMode::Shared)
+      begin
+        @prefixes.map_with_index do |prefix, slot|
+          command { |op| op.diagnostic_unpack_p8_pages(prefix, View.new(stage)) }
+          actual = Slice.new(stage.contents.as(UInt8*), stage.size.to_i32)
+          packed = Slice.new(prefix.packed.buffer.contents.as(UInt8*) + prefix.packed.offset, prefix.packed.size.to_i32)
+          expected = PagedP8Codec.decode(packed, cold_rows).to_unsafe_bytes
+          unless actual == expected
+            offset = actual.each_index.find { |i| actual[i] != expected[i] }
+            raise "Metal page decode mismatch in slot #{slot} at byte #{offset}"
+          end
+          File.write(File.join(folder, "slot#{slot}.kv"), actual)
+          Digest::SHA256.hexdigest(actual)
+        end
+      ensure
+        stage.release
+      end
+    end
+  end
+end
+
+private def raw_ns : Int64
+  unless LibC.clock_gettime(LibC::CLOCK_MONOTONIC_RAW, out stamp) == 0
+    raise RuntimeError.from_errno("clock_gettime")
+  end
+  stamp.tv_sec.to_i64 * 1_000_000_000_i64 + stamp.tv_nsec.to_i64
+end
+
+private def idle!
+  if guard = ENV["DORY2_G32_GUARD"]?
+    unless Process.run("python3", ["-B", guard], output: STDOUT, error: STDERR).success?
+      raise "No idle GPU window"
+    end
+  end
+end
+
+raise "Usage: bench_p8_pages fp16|p8|pagesN|uniformN IDS_FILE NEW_DIR [REPS] [STEPS]" unless ARGV.size.in?(3..5)
+mode, path, folder = ARGV.first(3)
+reps = ARGV[3]?.try(&.to_i) || 0
+steps = ARGV[4]?.try(&.to_i) || 128
+percent = if match = /\A(?:pages|uniform)(\d{1,3})\z/.match(mode)
+            match[1].to_i
+          elsif mode.in?("fp16", "p8")
+            0
+          else
+            raise "Invalid mode"
+          end
+raise "Invalid page budget or run length" unless percent.in?(0..100) && reps >= 0 && steps.in?(1..(Dory::Session::MAX_CONTEXT - PREFIX))
+ids = File.read(path).strip.split(',').map(&.to_i).first(PREFIX + SUFFIX)
+raise "Expected 4096 valid IDs" unless ids.size == PREFIX + SUFFIX && ids.all?(&.in?(0...131072))
+context = PREFIX + Math.max(steps, SUFFIX)
+Dir.mkdir(folder)
+STDOUT.sync = true
+lease = ML::Metal::ProcessLease.acquire
+begin
+  weights = Dory::Weights.new(ENV["DORY2_Q4_GGUF"])
+  begin
+    raise "Expected Dory2 Q4_K_M" unless weights.inspector.quantized?
+    session = case mode
+              when "fp16" then Dory::CheckpointSession.new(weights, 2, context)
+              when "p8"   then Dory::P8Session.new(weights, 2, context)
+              else             Dory::PagedP8Session.new(weights, 2, context)
+              end
+    begin
+      idle!
+      started = Time.instant
+      prompt = ids.first(PREFIX)
+      freeze_seconds = 0.0
+      plans = [] of Array(Int32)
+      first = if session.is_a?(Dory::PagedP8Session)
+                token = session.append_and_freeze_p8_pages!(prompt, PREFIX - COLD, wide_percent: percent, uniform: mode.starts_with?("uniform"))
+                freeze_seconds = session.freeze_seconds
+                plans = session.wide_pages
+                token
+              else
+                token = session.append(prompt)
+                if session.is_a?(Dory::P8Session)
+                  freeze = Time.instant
+                  session.freeze_p8!(PREFIX - COLD, refine: true)
+                  freeze_seconds = (Time.instant - freeze).total_seconds
+                end
+                token
+              end
+      total_seconds = (Time.instant - started).total_seconds
+      raise "Unexpected prefill length" unless session.position == PREFIX
+      bytes = case session
+              when Dory::P8Session, Dory::PagedP8Session then session.kv_bytes
+              else                                            context.to_i64 * 9 * Dory::Ops::KV_BYTES_PER_TOKEN
+              end
+      puts "mode=#{mode} bytes=#{bytes} wide=#{plans.sum(&.size)} freeze_s=#{freeze_seconds} prefill_plus_freeze_s=#{total_seconds}"
+      prefill_logits = session.logits
+      prefill_sha = Digest::SHA256.hexdigest(Slice.new(prefill_logits.to_unsafe, prefill_logits.size).to_unsafe_bytes)
+      cold_sha = session.is_a?(Dory::PagedP8Session) ? session.audit_pages(folder) : [] of String
+      packed_sha = session.is_a?(Dory::PagedP8Session) ? session.packed_digests : [] of String
+      session.save_checkpoint
+      File.open(File.join(folder, "logits.f32"), "w") do |io|
+        ids.last(SUFFIX).each do |id|
+          session.append([id])
+          logits = session.logits
+          raise "Nonfinite logits" unless logits.all?(&.finite?)
+          io.write(Slice.new(logits.to_unsafe, logits.size).to_unsafe_bytes)
+        end
+      end
+      session.restore_checkpoint
+      timings = [] of NamedTuple(start_ns: Int64, end_ns: Int64, tps: Float64)
+      greedy = [] of Int32
+      reps.times do |rep|
+        session.save_checkpoint
+        generated = Array(Int32).new(steps)
+        token = first
+        idle!
+        start = raw_ns
+        steps.times do
+          token = session.append([token])
+          generated << token
+        end
+        finish = raw_ns
+        raise "Non-reproducible greedy continuation" unless rep == 0 || generated == greedy
+        greedy = generated
+        session.restore_checkpoint
+        tps = steps * 1e9 / (finish - start)
+        timings << {start_ns: start, end_ns: finish, tps: tps}
+        puts "rep=#{rep} steps=#{steps} start=#{start} end=#{finish} tps=#{tps}"
+      end
+      result = {mode: mode, context: context, prefix: PREFIX, cold: COLD, query_rows: 8, steps: steps,
+                ids_sha256: Digest::SHA256.hexdigest(ids.join(",")), prefill_sha256: prefill_sha,
+                logits_sha256: Digest::SHA256.hexdigest(File.read(File.join(folder, "logits.f32"))),
+                decoded_sha256: cold_sha, packed_sha256: packed_sha, kv_bytes: bytes, wide_pages: plans, first: first, greedy: greedy,
+                freeze_seconds: freeze_seconds, prefill_plus_freeze_seconds: total_seconds, timings: timings}
+      File.write(File.join(folder, "result.json"), result.to_json)
+    ensure
+      session.close
+    end
+  ensure
+    weights.close
+  end
+ensure
+  lease.close
+end

@@ -2050,6 +2050,129 @@ scripts/run_safe.sh "$D/kv_projection_replay" 200 16000 "$D/ids/$name.ids" "$D/c
 python3 -B "$R/kv_projection_logits.py" "$D" --test russian kernel2 manual2 kernel3 --arms exact p8 dense_fp16 head_p8 dense_p8 first1 first32 patched p8_first1
 ```
 
+## Attention-guided Gaussian P8 pages on Metal
+
+[Packed decode](../src/ml/models/dory2/metal/p8_pages_session.cr) is opt-in.
+Construct a two-pass `ML::Dory2::Metal::PagedP8Session` with spare context,
+then call `append_and_freeze_p8_pages!(ids, hot_rows, wide_percent: 10,
+query_rows: 8)`. Earlier dense appends are allowed. Freeze once without an
+active checkpoint. Subsequent single-token appends and checkpoints keep the
+prefix immutable. A conversion failure leaves the completed dense prompt
+available. Conversion temporarily needs both representations plus scratch.
+The session checks working-set headroom before converting.
+
+Each attention visit stores the original FP16 K and V for position zero
+in a 4,096-byte header. An aligned directory has one little-endian UInt32
+per 32 complete cold positions. Bit zero selects Wide and the remaining
+bits hold the absolute page offset. A zero dummy occupies position zero in
+the payload. The partial final page and the live suffix stay in FP16.
+One SIMD group reads each mixed span directly for three query heads.
+The diagnostic full unpack runs only in tests and outside timing windows.
+
+The [candidate kernel](../src/ml/metal/kernels/dory2/p8_pages_candidates.metal)
+reuses the native Gaussian packer and its boundary repairs. Compact stores
+four exact exceptions in 144 bytes per head. Wide uses 160 bytes and fills
+up to eight exceptions by descending residual magnitude. More than four
+required exceptions in any record force the page to Wide. This takes
+priority over the budget. The CPU assembles the selected packed pages.
+
+The [Metal ranker](../src/ml/metal/kernels/dory2/p8_pages_rank.metal)
+uses the final eight causal prompt queries per visit, including the live
+suffix. It evaluates the change in squared attention-output error against
+the original FP16 KV over 24 query heads when just one page changes to
+Wide. Prefix and suffix softmax states avoid subtracting a dominant page
+from the total. Starting from the mandatory Wide pages, take positive
+gains in descending order up to the rounded-up percentage of all pages,
+breaking ties by page ID. Gains are measured individually. Interactions
+between selected pages and generalization to future queries are empirical.
+
+The four reused 4,096-ID prompts from the projection experiment give
+36 visit/prompt pairs. Each run uses identical Q4_K_M weights, two passes,
+4,080 prefill tokens, 3,072 cold rows and 16 subsequent teacher-forced
+appends. Calibration ends before the first evaluated query. The CPU
+reference uses the original causal queries to measure local attention
+error. KL and next-token NLL use the full Metal graph against its FP16 KV
+control. These are exploratory comparisons on previously inspected inputs.
+
+| KV policy | Mean allocated MiB | Pooled attention relative L2 | Mean KL, nats | Mean delta NLL, nats |
+| --- | ---: | ---: | ---: | ---: |
+| Native refined P8 | 101.438 | 0.2760% | 0.000003277 | +0.000124 |
+| Exact zero, mandatory Wide only | 100.741 | 0.2427% | 0.000002594 | +0.000211 |
+| Exact zero, evenly spaced Wide | 101.430 | 0.2406% | 0.000002571 | +0.000207 |
+| Exact zero, attention-ranked Wide | 101.430 | 0.1785% | 0.000002490 | +0.000173 |
+
+The allocation includes the hot capacity through position 4,207, page
+directories, exact headers and one shared table where applicable. There
+were seven mandatory Wide pages out of 3,456. The 10% budget rounded to
+10 of 96 pages per visit, including mandatory pages. The uniform control
+uses the same optional count per visit. Ranked pages lowered local error
+on 36/36 pairs versus native P8 and 35/36 versus uniform. The exception
+was visit 6 of `manual2`. The top token agreed with FP16 on all 64 steps
+in every arm. Ranked mean KL improved over native P8 on all four prompts,
+but its mean NLL on 60 known labels was higher. Its worst single-step KL
+also exceeded uniform (0.000102 versus 0.000095 nats). Keep the mode
+experimental. These results establish neither quality parity on new text
+nor a material memory saving over native P8 at this budget.
+
+A targeted replay exposes the limit of using only recent queries. Keep
+`russian[:4080]` and append `russian[128:144]` instead of the original
+suffix. This deliberately targets zero-based page 4, which ranked left
+Compact in every visit and uniform stored Wide in eight. The original
+FP16 attention mass on that page, averaged over queries, heads and
+visits, rose from 0.243% during calibration to 11.994% on the replay.
+The packed digests and plans for both policies were unchanged across
+suffixes. Ranked relative L2 was 0.5588% against 0.3977% for uniform
+and 0.5913% for native P8. Mean KL was 0.00001260, 0.00000437 and
+0.00001204 nats respectively. All three matched the FP16 top token on
+16/16 steps. This adversarial case is separate from the four-prompt
+means and does not estimate the frequency of such reversals.
+
+On the M2 Max the same release binary ran three separate 128-step greedy
+continuations per mode on `russian` from the restored 4,080-token prompt.
+No drafting was used. Wait for three new GPU utilization readings at or
+below 10% before each run. Take the fastest window with active frequency
+of at least 1,370 MHz, at least 70% sample coverage and 70% GPU busy time.
+The one-time freeze is separate from decode and may include pipeline setup.
+
+| KV policy | Eligible / 3 | Best tokens/s | Active MHz | GPU busy | Freeze ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| FP16 | 2 | 70.32 | 1383.85 | 99.98% | 0 |
+| Native refined P8 | 2 | 65.63 | 1388.68 | 100.00% | 23 |
+| Mandatory Wide only | 3 | 63.21 | 1378.82 | 99.48% | 90 |
+| Evenly spaced Wide | 3 | 62.97 | 1387.61 | 100.00% | 150 |
+| Attention-ranked Wide | 2 | 61.62 | 1379.77 | 99.91% | 177 |
+
+All modes gave the same 128 greedy predictions on this prompt. Ranked
+decode trailed native P8 by 6.1%. The independent CPU ranker and the
+Metal implementation selected identical pages and encoded identical bytes
+on all nine visits of `russian`. Direct paged logits matched a dense replay
+of those decoded pages byte for byte on all 16 evaluated rows. A second
+smoke test concatenated 4,096 IDs each from `english` and `russian`, froze
+7,168 rows and matched dense replay on the next 20 greedy steps, including
+three split-attention planes. This checks the decoder against the same
+reconstruction. Remeasure before extrapolating to 256K or other devices.
+
+Use the captures and native and P8 replay files described above. Build
+`scripts/dory2_reference/bench_p8_pages.cr` in release mode with the same
+Metal link flags and weights. Choose a fresh `$RUN` directory and set
+`DORY2_G32_GUARD` to the local Python idle check. Run each mode separately.
+
+```sh
+for name in russian kernel2 manual2 kernel3; do
+  for mode in fp16 p8 pages0 uniform10 pages10; do
+    scripts/run_safe.sh "$RUN/bench_p8_pages" 600 21000 "$mode" "$D/ids/$name.ids" "$RUN/$name-$mode" 3 128
+  done
+done
+python3 -B scripts/dory2_reference/score_p8_pages.py "$D" "$RUN" --test russian kernel2 manual2 kernel3 --modes fp16 p8 pages0 uniform10 pages10
+```
+
+The benchmark emits raw monotonic timing windows. Record GPU utilization
+and active frequency over the same windows separately. Set repetitions
+to zero for quality-only runs and retain 128 steps for equal KV capacity.
+For a direct check of the packed attention path, pass the resulting
+`$RUN/$name-pages10` directory to `kv_projection_replay` as the replacement
+prefix and compare its logits byte for byte with the direct run.
+
 ## Prefill acceptance criteria
 
 Compare repeated warm end-to-end prefill latency on the same BF16 file, IDs,
