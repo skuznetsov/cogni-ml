@@ -3,6 +3,12 @@ require "./p8_pages_attention"
 require "./p8_pages_score"
 
 module ML::Dory2::Metal
+  # Both policies rank joint K/V page upgrades using only projected K error.
+  enum PagedP8KeyRanking
+    Raw
+    SquaredProbability
+  end
+
   # Opt-in one-way freeze. Queries are captured from the final prefill chunk(s)
   # only. The immutable pages are addressed directly by single-token decode.
   class PagedP8Session < CheckpointSession
@@ -33,12 +39,14 @@ module ML::Dory2::Metal
     # A partial page stays hot. Calibration rows must all be in the hot tail,
     # so the same cold candidates are visible to every causal query.
     # The reconstruction percentage divides the optional upgrades after
-    # mandatory pages. A zero share retains attention-only selection.
+    # mandatory pages. A zero share defaults to attention-only selection.
     # Query weighting projects key errors onto the captured hot queries.
+    # Alternatively, key_ranking replaces both scores with a K-only ranking.
     def append_and_freeze_p8_pages!(ids : Array(Int32), hot_rows : Int32, *,
                                     wide_percent : Int32 = 10, query_rows : Int32 = 8,
                                     uniform : Bool = false, reconstruction_percent : Int32 = 0,
                                     stratified : Bool = false, query_weighted : Bool = false,
+                                    key_ranking : PagedP8KeyRanking? = nil,
                                     chunk : Int32 = @default_chunk) : Int32
       ensure_live!
       raise IO::Error.new("Dory2 pages already frozen") unless @prefixes.empty?
@@ -47,6 +55,7 @@ module ML::Dory2::Metal
       unless !@strict_prefill && finish.in?(Ops::ATTENTION_SPLIT_MIN_POS...@context) &&
              query_rows.in?(1..ids.size) && hot_rows.in?(query_rows..(finish - 32)) && wide_percent.in?(0..100) &&
              reconstruction_percent.in?(0..100) && !(uniform && reconstruction_percent > 0) &&
+             !(key_ranking && (uniform || reconstruction_percent > 0)) &&
              !((stratified || query_weighted) && reconstruction_percent == 0)
         raise ArgumentError.new("Invalid Dory2 page freeze or calibration range")
       end
@@ -69,7 +78,7 @@ module ML::Dory2::Metal
         next_id = append(ids, chunk)
         raise IO::Error.new("Incomplete Dory2 page calibration") unless @hits.all? { |count| count == query_rows }
         started = Time.instant
-        freeze_pages(rows, query_rows, wide_percent, uniform, reconstruction_percent, stratified, query_weighted)
+        freeze_pages(rows, query_rows, wide_percent, uniform, reconstruction_percent, stratified, query_weighted, key_ranking)
         @freeze_seconds = (Time.instant - started).total_seconds
         next_id
       ensure
@@ -81,9 +90,15 @@ module ML::Dory2::Metal
 
     private def select_pages(slot : View, index : Int32, candidates : PagedP8Candidates, percent : Int32,
                              uniform : Bool, reconstruction_percent : Int32, stratified : Bool,
-                             query_weighted : Bool) : Array(Int32)
+                             query_weighted : Bool, key_ranking : PagedP8KeyRanking?) : Array(Int32)
       mandatory = candidates.mandatory
       return mandatory if percent == 0
+      if key_ranking
+        gains = PagedP8Score.projected_k(slot, candidates.base, candidates.wide, @queries[index], @position,
+          weighted: key_ranking.squared_probability?)
+        mandatory.each { |page| gains[page] = -Float64::INFINITY }
+        return PagedP8Rank.choose(gains, percent)
+      end
       attention = if reconstruction_percent == 100
                     marks = Array.new(candidates.rows // PagedP8Codec::ROWS_PER_PAGE, 0.0)
                     mandatory.each { |page| marks[page] = -Float64::INFINITY }
@@ -103,13 +118,21 @@ module ML::Dory2::Metal
 
     # Keep the dense prefill usable if ranking, packing or an allocation fails.
     private def freeze_pages(rows : Int32, query_rows : Int32, percent : Int32, uniform : Bool,
-                             reconstruction_percent : Int32, stratified : Bool, query_weighted : Bool) : Nil
+                             reconstruction_percent : Int32, stratified : Bool, query_weighted : Bool,
+                             key_ranking : PagedP8KeyRanking?) : Nil
       stride = Ops::KV_BYTES_PER_TOKEN
       hot_bytes = (@context - rows).to_i64 * stride
       maximum = stride + rows.to_i64 * 16 * 160 + (rows // 32) * 4 + 15
       device = ML::Metal::Device.instance
       # The two score passes never retain each other's Metal scratch.
-      attention_bytes = query_rows > 0 && reconstruction_percent < 100 ? PagedP8Score.working_bytes(@position, query_rows) : 0_i64
+      attention_bytes = if query_rows == 0 || reconstruction_percent == 100
+                          0_i64
+                        elsif key_ranking
+                          PagedP8Score.projected_k_working_bytes(rows, @position, query_rows,
+                            weighted: key_ranking.squared_probability?)
+                        else
+                          PagedP8Score.working_bytes(@position, query_rows)
+                        end
       reconstruction_bytes = if reconstruction_percent == 0 || percent == 0
                                0_i64
                              elsif query_weighted
@@ -140,7 +163,7 @@ module ML::Dory2::Metal
           candidates = PagedP8Candidates.new(slot, View.new(levels), rows)
           begin
             started = Time.instant
-            plan = select_pages(slot, index, candidates, percent, uniform, reconstruction_percent, stratified, query_weighted)
+            plan = select_pages(slot, index, candidates, percent, uniform, reconstruction_percent, stratified, query_weighted, key_ranking)
             selection += Time.instant - started
             prefix = PagedP8Prefix.new(candidates, plan)
             fresh << prefix.packed.buffer

@@ -11,7 +11,8 @@ require "spec"
     # Force a malformed query view after eight slots have been converted.
     # The dense prompt and all original KV must still be usable on failure.
     private def freeze_pages(rows : Int32, query_rows : Int32, percent : Int32, uniform : Bool,
-                             reconstruction_percent : Int32, stratified : Bool, query_weighted : Bool) : Nil
+                             reconstruction_percent : Int32, stratified : Bool, query_weighted : Bool,
+                             key_ranking : ML::Dory2::Metal::PagedP8KeyRanking?) : Nil
       @captured_slots = @queries.size
       @queries[-1] = @queries.last.slice(0, 1) if @fail_last
       super
@@ -72,6 +73,8 @@ require "spec"
               expect_raises(ArgumentError) { session.append_and_freeze_p8_pages!(prompt, 16, uniform: true, reconstruction_percent: 50) }
               expect_raises(ArgumentError) { session.append_and_freeze_p8_pages!(prompt, 16, stratified: true) }
               expect_raises(ArgumentError) { session.append_and_freeze_p8_pages!(prompt, 16, query_weighted: true) }
+              expect_raises(ArgumentError) { session.append_and_freeze_p8_pages!(prompt, 16, uniform: true, key_ranking: :raw) }
+              expect_raises(ArgumentError) { session.append_and_freeze_p8_pages!(prompt, 16, reconstruction_percent: 50, key_ranking: :squared_probability) }
               session.position.should eq(0)
               session.append(prompt.first(32))
               session.save_checkpoint
@@ -145,27 +148,64 @@ require "spec"
               control.close
             end
           end
-          # A bad last Q view must also abort a pure projected freeze and
-          # leave the original dense buffers usable after eight conversions.
-          failed = PageTestSession.new(weights, 2, context)
-          begin
-            # Reserve the same prefill scratch before measuring rollback.
-            failed.append(prompt.first(32))
-            failed.fail_last = true
-            before = ML::MetalBuffer.stats[:live_bytes]
-            expect_raises(ArgumentError, /query reconstruction views/) do
-              failed.append_and_freeze_p8_pages!(prompt[32..], 16, chunk: 32,
-                reconstruction_percent: 100, query_weighted: true)
+          # The ranking changes the plan, never the direct decoder. Compare
+          # every logit against dense replay of the same decoded cold prefix.
+          ML::Dory2::Metal::PagedP8KeyRanking.values.each do |ranking|
+            control = PageTestSession.new(weights, 2, context)
+            begin
+              dense = PageTestSession.new(weights, 2, context)
+              begin
+                control.append_and_freeze_p8_pages!(prompt, 16, chunk: 32, wide_percent: 40,
+                  key_ranking: ranking).should eq(dense.append(prompt, 32))
+                control.captured_slots.should eq(9)
+                control.cold_rows.should eq(160)
+                control.wide_pages.map(&.size).should eq(Array.new(9, 2))
+                control.copy_decoded_to(dense)
+                control.append([7]).should eq(dense.append([7]))
+                control.logits.should eq(dense.logits)
+              ensure
+                dense.close
+              end
+            ensure
+              control.close
             end
-            failed.captured_slots.should eq(9)
-            failed.position.should eq(prompt.size)
-            failed.cold_rows.should eq(0)
-            failed.wide_pages.should be_empty
-            ML::MetalBuffer.stats[:live_bytes].should eq(before)
-            failed.append([7])
-            failed.logits.all?(&.finite?).should be_true
+          end
+          zero = PageTestSession.new(weights, 2, context)
+          begin
+            zero.append_and_freeze_p8_pages!(prompt, 16, wide_percent: 0, key_ranking: :squared_probability)
+            zero.captured_slots.should eq(0)
+            zero.cold_rows.should eq(160)
           ensure
-            failed.close
+            zero.close
+          end
+          # A bad last Q view must leave dense buffers usable after eight
+          # conversions, including when only projected scores were requested.
+          [false, true].each do |keys_only|
+            failed = PageTestSession.new(weights, 2, context)
+            begin
+              # Reserve the same prefill scratch before measuring rollback.
+              failed.append(prompt.first(32))
+              failed.fail_last = true
+              before = ML::MetalBuffer.stats[:live_bytes]
+              expected_error = keys_only ? /projected-K views/ : /query reconstruction views/
+              expect_raises(ArgumentError, expected_error) do
+                if keys_only
+                  failed.append_and_freeze_p8_pages!(prompt[32..], 16, chunk: 32, key_ranking: :squared_probability)
+                else
+                  failed.append_and_freeze_p8_pages!(prompt[32..], 16, chunk: 32,
+                    reconstruction_percent: 100, query_weighted: true)
+                end
+              end
+              failed.captured_slots.should eq(9)
+              failed.position.should eq(prompt.size)
+              failed.cold_rows.should eq(0)
+              failed.wide_pages.should be_empty
+              ML::MetalBuffer.stats[:live_bytes].should eq(before)
+              failed.append([7])
+              failed.logits.all?(&.finite?).should be_true
+            ensure
+              failed.close
+            end
           end
           ML::MetalBuffer.stats[:live_bytes].should eq(baseline)
         ensure

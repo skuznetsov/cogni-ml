@@ -64,13 +64,18 @@ private def read_ids(path : String) : Array(Int32)
   ids
 end
 
-raise "Usage: bench_p8_pages fp16|p8|pagesN|uniformN|hybridNxR|spreadNxR|queryNxR IDS_FILE NEW_DIR [REPS] [STEPS] [ALTERNATE_IDS ...]" unless ARGV.size >= 3
+raise "Usage: bench_p8_pages fp16|p8|pagesN|uniformN|projectedN|massN|hybridNxR|spreadNxR|queryNxR IDS_FILE NEW_DIR [REPS] [STEPS] [ALTERNATE_IDS ...]" unless ARGV.size >= 3
 mode, path, folder = ARGV.first(3)
 reps = ARGV[3]?.try(&.to_i) || 0
 steps = ARGV[4]?.try(&.to_i) || 128
 reconstruction = 0
 query_weighted = mode.starts_with?("query")
-percent = if match = /\A(?:pages|uniform)(\d{1,3})\z/.match(mode)
+key_ranking = if mode.starts_with?("mass")
+                Dory::PagedP8KeyRanking::SquaredProbability
+              elsif mode.starts_with?("projected")
+                Dory::PagedP8KeyRanking::Raw
+              end
+percent = if match = /\A(?:pages|uniform|projected|mass)(\d{1,3})\z/.match(mode)
             match[1].to_i
           elsif match = /\A(?:hybrid|spread|query)(\d{1,3})x(\d{1,3})\z/.match(mode)
             reconstruction = match[2].to_i
@@ -116,7 +121,7 @@ begin
                 token = session.append_and_freeze_p8_pages!(prompt, PREFIX - COLD,
                   wide_percent: percent, uniform: mode.starts_with?("uniform"),
                   reconstruction_percent: reconstruction, stratified: mode.starts_with?("spread"),
-                  query_weighted: query_weighted)
+                  query_weighted: query_weighted, key_ranking: key_ranking)
                 freeze_seconds = session.freeze_seconds
                 selection_seconds = session.selection_seconds
                 plans = session.wide_pages
@@ -180,6 +185,7 @@ begin
       query_rows = percent > 0 && (reconstruction < 100 || query_weighted) ? 8 : 0
       result = {mode: mode, context: context, prefix: PREFIX, cold: COLD, query_rows: query_rows, steps: steps,
                 reconstruction_percent: reconstruction, stratified: mode.starts_with?("spread"), query_weighted: query_weighted,
+                key_ranking: key_ranking.try(&.to_s),
                 ids_sha256: ids_hash, prefill_sha256: prefill_sha,
                 logits_sha256: hashes.delete(ids_hash).not_nil!, alternate_logits: hashes,
                 decoded_sha256: cold_sha, packed_sha256: packed_sha, kv_bytes: bytes, wide_pages: plans, first: first, greedy: greedy,

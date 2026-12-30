@@ -152,6 +152,122 @@ static inline bool dory2_p8_finite_float4(float4 value) {
            (bits.w & 0x7f800000u) != 0x7f800000u;
 }
 
+// One SIMDgroup computes the causal softmax normalization for one query head.
+// Values are deliberately not loaded: only original FP16 keys define weights.
+kernel void dory2_p8_projected_k_normalization(device const float4 *queries [[buffer(0)]],
+                                               device const half4 *original [[buffer(1)]],
+                                               device float2 *normalization [[buffer(2)]],
+                                               constant uint &first_visible [[buffer(3)]],
+                                               uint qh [[threadgroup_position_in_grid]],
+                                               uint lane [[thread_index_in_simdgroup]]) {
+    const uint query_row = qh / 24u;
+    const uint query_head = qh % 24u;
+    const uint kv_head = query_head / 3u;
+    const uint visible = first_visible + query_row + 1u;
+    const float4 query = queries[query_row * 768u + query_head * 32u + lane];
+    uint invalid = dory2_p8_finite_float4(query) ? 0u : 1u;
+    float peak = -INFINITY;
+    float denom = 0.0f;
+
+    for (uint row = 0u; row < visible; ++row) {
+        const half4 key_half = original[row * 512u + kv_head * 32u + lane];
+        if (!dory2_p8_finite_half4(as_type<ushort4>(key_half))) invalid = 1u;
+        float score = simd_sum(dot(query, float4(key_half))) * 0.08838834764831845f;
+        if (!dory2_p8_finite_float4(float4(score))) {
+            invalid = 1u;
+            score = 0.0f;
+        }
+        const float next_peak = max(peak, score);
+        denom = denom * precise::exp(peak - next_peak) + precise::exp(score - next_peak);
+        peak = next_peak;
+    }
+
+    const uint bad = simd_sum(invalid);
+    if (lane == 0u) {
+        normalization[qh] = bad == 0u && dory2_p8_finite_float4(float4(peak, denom, 0.0f, 0.0f)) && denom > 0.0f
+            ? float2(peak, denom) : float2(as_type<float>(0x7fc00000u));
+    }
+}
+
+// One SIMDgroup owns one query head and one cold page. Each lane covers four
+// key dimensions, while rows are accumulated in causal order within the page.
+kernel void dory2_p8_projected_k_pages(device const float4 *queries [[buffer(0)]],
+                                       device const half4 *original [[buffer(1)]],
+                                       device const half4 *base [[buffer(2)]],
+                                       device const half4 *wide [[buffer(3)]],
+                                       device const float2 *normalization [[buffer(4)]],
+                                       device float *gains [[buffer(5)]],
+                                       constant uint &rows [[buffer(6)]],
+                                       constant uint &pages [[buffer(7)]],
+                                       constant uint &first_visible [[buffer(8)]],
+                                       constant uint &weighted [[buffer(9)]],
+                                       uint3 group [[threadgroup_position_in_grid]],
+                                       uint lane [[thread_index_in_simdgroup]]) {
+    const uint page = group.x;
+    const uint qh = group.y;
+    const uint query_row = qh / 24u;
+    const uint query_head = qh % 24u;
+    const uint kv_head = query_head / 3u;
+    const uint begin = page * 32u;
+    const uint visible = first_visible + query_row + 1u;
+    const uint end = min(min(begin + 32u, rows), visible);
+    const float4 query = queries[query_row * 768u + query_head * 32u + lane];
+    uint invalid = dory2_p8_finite_float4(query) ? 0u : 1u;
+    float peak = 0.0f;
+    float denom = 1.0f;
+    if (weighted != 0u) {
+        const float2 state = normalization[qh];
+        if (!dory2_p8_finite_float4(float4(state, 0.0f, 0.0f)) || state.y <= 0.0f) {
+            invalid = 1u;
+        } else {
+            peak = state.x;
+            denom = state.y;
+        }
+    }
+
+    float total = 0.0f;
+    for (uint row = begin; row < end; ++row) {
+        const uint index = row * 512u + kv_head * 32u + lane;
+        const half4 original_half = original[index];
+        const half4 base_half = base[index];
+        const half4 wide_half = wide[index];
+        if (!dory2_p8_finite_half4(as_type<ushort4>(original_half)) ||
+            !dory2_p8_finite_half4(as_type<ushort4>(base_half)) ||
+            !dory2_p8_finite_half4(as_type<ushort4>(wide_half))) {
+            invalid = 1u;
+        }
+
+        // The exact sink affects weighted normalization, but never earns a page gain.
+        if (row == 0u) continue;
+        const float4 original_key = float4(original_half);
+        const float4 base_key = float4(base_half);
+        const float4 wide_key = float4(wide_half);
+        const float base_projection = simd_sum(dot(query, original_key - base_key));
+        const float wide_projection = simd_sum(dot(query, original_key - wide_key));
+        float contribution = base_projection * base_projection - wide_projection * wide_projection;
+        if (weighted != 0u) {
+            float attention_score = simd_sum(dot(query, original_key)) * 0.08838834764831845f;
+            if (!dory2_p8_finite_float4(float4(attention_score))) {
+                invalid = 1u;
+                attention_score = 0.0f;
+            }
+            const float probability = precise::exp(attention_score - peak) / denom;
+            contribution *= probability * probability;
+        }
+        if (!dory2_p8_finite_float4(float4(base_projection, wide_projection, contribution, 0.0f))) {
+            invalid = 1u;
+        } else {
+            total += contribution;
+        }
+    }
+
+    const uint bad = simd_sum(invalid);
+    if (lane == 0u) {
+        gains[qh * pages + page] = bad == 0u && dory2_p8_finite_float4(float4(total))
+            ? total : as_type<float>(0x7fc00000u);
+    }
+}
+
 // One SIMDgroup owns one KV head. Its 32 lanes cover the 128 key/value
 // components as float4/half4 vectors; the three associated query heads and
 // every hot query are folded into that head's projected K statistics. Each

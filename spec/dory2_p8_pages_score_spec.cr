@@ -171,6 +171,143 @@ private def p8_query_reconstruction_fixture : Tuple(Array(UInt16), Array(UInt16)
   {original, base, wide, queries}
 end
 
+private def p8_projected_k_oracle(original : Array(UInt16), base : Array(UInt16), wide : Array(UInt16),
+                                  queries : Array(Float32), prefix : Int32, weighted : Bool) : Array(Float64)
+  unless base.size > 0 && base.size % 2048 == 0 && base.size == wide.size &&
+         original.size % 2048 == 0 && queries.size > 0 && queries.size % 3072 == 0
+    raise ArgumentError.new("Invalid P8 projected-K oracle shapes")
+  end
+  rows = base.size // 2048
+  key_rows = original.size // 2048
+  query_rows = queries.size // 3072
+  unless rows >= 32 && rows % 32 == 0 && prefix >= rows + query_rows && prefix <= key_rows
+    raise ArgumentError.new("Invalid P8 projected-K oracle causal range")
+  end
+  {original, base, wide}.each do |values|
+    values.each do |bits|
+      raise ArgumentError.new("Nonfinite P8 projected-K oracle FP16 input") if (bits & 0x7c00_u16) == 0x7c00_u16
+    end
+  end
+  queries.each do |value|
+    raise ArgumentError.new("Nonfinite P8 projected-K oracle FP32 input") unless value.finite?
+  end
+
+  pages = rows // 32
+  scores = Array(Float64).new(pages, 0.0_f64)
+  query_rows.times do |query_row|
+    visible = prefix - query_rows + query_row + 1
+    24.times do |qh|
+      kv_head = qh // 3
+      query_offset = query_row * 3072 + qh * 128
+      weights = Array(Float64).new(visible, 1.0_f64)
+      if weighted
+        logits = Array(Float64).new(visible) do |key_row|
+          key_offset = key_row * 2048 + kv_head * 128
+          dot = 0.0_f64
+          128.times do |column|
+            dot += queries[query_offset + column].to_f64 *
+                   ScoreHalfOracle.fp16_to_f32(original[key_offset + column]).to_f64
+          end
+          dot / Math.sqrt(128.0_f64)
+        end
+        max_logit = logits.max
+        normalizer = 0.0_f64
+        logits.each_with_index do |logit, key_row|
+          weights[key_row] = Math.exp(logit - max_logit)
+          normalizer += weights[key_row]
+        end
+        visible.times { |key_row| weights[key_row] /= normalizer }
+      end
+
+      (1...Math.min(rows, visible)).each do |row|
+        key_offset = row * 2048 + kv_head * 128
+        base_delta = 0.0_f64
+        wide_delta = 0.0_f64
+        128.times do |column|
+          query = queries[query_offset + column].to_f64
+          source = ScoreHalfOracle.fp16_to_f32(original[key_offset + column]).to_f64
+          compact = ScoreHalfOracle.fp16_to_f32(base[key_offset + column]).to_f64
+          expanded = ScoreHalfOracle.fp16_to_f32(wide[key_offset + column]).to_f64
+          base_delta += query * (source - compact)
+          wide_delta += query * (source - expanded)
+        end
+        gain = base_delta * base_delta - wide_delta * wide_delta
+        weight = weights[row]
+        scores[row // 32] += gain * (weighted ? weight * weight : 1.0_f64)
+      end
+    end
+  end
+  scores
+end
+
+private def p8_projected_k_fixture : Tuple(Array(UInt16), Array(UInt16), Array(UInt16), Array(Float32), Int32)
+  rows = 64
+  prefix = rows + 3
+  key_rows = 80
+  query_rows = 3
+  original = Array(UInt16).new(key_rows * 2048, 0_u16)
+  base = Array(UInt16).new(rows * 2048, 0_u16)
+  wide = Array(UInt16).new(base.size, 0_u16)
+  queries = Array(Float32).new(query_rows * 3072, 0.0_f32)
+
+  # Position zero is deliberately different from both candidate pages.
+  8.times do |kv_head|
+    original[kv_head * 128] = 0x3c00_u16
+    base[kv_head * 128] = 0x4000_u16
+    wide[kv_head * 128] = 0xbc00_u16
+  end
+
+  cold_values = [0x3800_u16, 0xb800_u16, 0x3400_u16, 0xb400_u16, 0x3c00_u16, 0xbc00_u16]
+  hot_values = [0x4c00_u16, 0xc800_u16, 0x4800_u16]
+  (1...rows).each do |row|
+    page = row // 32
+    8.times do |kv_head|
+      bits = cold_values[(row * 3 + kv_head * 5) % cold_values.size]
+      index = row * 2048 + kv_head * 128
+      original[index] = bits
+      # Exercise cancellation between different SIMD lanes. The second
+      # page gets worse when upgraded, so clipping negative gains is visible.
+      original[index + 127] = bits
+      if (kv_head + page * 3) % 4 != 0
+        better = page == 0 ? wide : base
+        better[index] = better[index + 127] = bits
+      end
+    end
+  end
+
+  (rows...prefix).each do |row|
+    8.times do |kv_head|
+      bits = hot_values[row - rows]
+      bits ^= 0x8000_u16 if kv_head % 3 == 1
+      original[row * 2048 + kv_head * 128] = bits
+    end
+  end
+  # Fill the unrelated V lanes with deliberately different finite data.
+  key_rows.times do |row|
+    1024.times do |column|
+      index = row * 2048 + 1024 + column
+      original[index] = (column.even? ? 0x5000_u16 : 0xd000_u16)
+      if row < rows
+        base[index] = 0x6800_u16
+        wide[index] = 0xe800_u16
+      end
+    end
+  end
+  # Strong keys after the causal prefix expose a missing future-key mask.
+  (prefix...key_rows).each do |row|
+    8.times { |kv_head| original[row * 2048 + kv_head * 128] = 0x4c00_u16 }
+  end
+
+  query_rows.times do |query_row|
+    24.times do |qh|
+      queries[query_row * 3072 + qh * 128] =
+        (0.25_f32 + ((qh * 5 + query_row * 3) % 9).to_f32 * 0.1_f32)
+      queries[query_row * 3072 + qh * 128 + 127] = -0.25_f32
+    end
+  end
+  {original, base, wide, queries, prefix.to_i32}
+end
+
 describe "P8 reconstruction oracle" do
   it "normalizes K and V independently and excludes row zero" do
     original, base, wide = p8_reconstruction_fixture
@@ -447,6 +584,150 @@ end
         ScoreGPU.query_reconstruction_working_bytes(64).should eq(32_i64)
         expect_raises(ArgumentError) { ScoreGPU.query_reconstruction_working_bytes(33) }
         expect_raises(ArgumentError) { ScoreGPU.query_reconstruction_working_bytes(Int32::MAX) }
+      ensure
+        buffers.each(&.release)
+        lease.close
+      end
+    end
+
+    it "matches raw and squared-probability causal K page gains" do
+      pending!("Set DORY2_GPU_TESTS=1") unless ENV["DORY2_GPU_TESTS"]? == "1"
+      lease = ML::Metal::ProcessLease.acquire
+      buffers = [] of ML::MetalBuffer
+      begin
+        pending!("Metal device unavailable") unless ML::Metal::Device.init!
+        original, base, wide, queries, prefix = p8_projected_k_fixture
+        rows = base.size // 2048
+        query_rows = queries.size // 3072
+        prefix.should eq(rows + query_rows) # equality is valid; each visible prefix is non-page-aligned
+        source_buffer = ML::MetalBuffer.new(original.size.to_i64 * sizeof(UInt16), ML::StorageMode::Shared)
+        buffers << source_buffer
+        source_buffer.contents.as(UInt16*).copy_from(original.to_unsafe, original.size)
+        candidates = {base, wide}.map do |values|
+          buffer = ML::MetalBuffer.new(values.size.to_i64 * sizeof(UInt16), ML::StorageMode::Shared)
+          buffers << buffer
+          buffer.contents.as(UInt16*).copy_from(values.to_unsafe, values.size)
+          ScoreView.new(buffer)
+        end
+        query_buffer = ML::MetalBuffer.new(queries.size.to_i64 * sizeof(Float32), ML::StorageMode::Shared)
+        buffers << query_buffer
+        query_buffer.contents.as(Float32*).copy_from(queries.to_unsafe, queries.size)
+        source = ScoreView.new(source_buffer)
+        query_view = ScoreView.new(query_buffer)
+
+        expected_raw = p8_projected_k_oracle(original, base, wide, queries, prefix, false)
+        expected_weighted = p8_projected_k_oracle(original, base, wide, queries, prefix, true)
+        actual_raw = ScoreGPU.projected_k(source, candidates[0], candidates[1], query_view, prefix, weighted: false)
+        actual_weighted = ScoreGPU.projected_k(source, candidates[0], candidates[1], query_view, prefix, weighted: true)
+        actual_raw.size.should eq(2)
+        actual_weighted.size.should eq(2)
+        raw_scale = expected_raw.max_of(&.abs)
+        weighted_scale = expected_weighted.max_of(&.abs)
+        raw_scale.should be > 0.0_f64
+        weighted_scale.should be > 0.0_f64
+        actual_raw.each_with_index do |gain, page|
+          gain.should be_close(expected_raw[page], raw_scale * 1e-5_f64)
+        end
+        actual_weighted.each_with_index do |gain, page|
+          gain.should be_close(expected_weighted[page], weighted_scale * 1e-5_f64)
+        end
+        expected_weighted.first.should be > 0.0_f64
+        expected_weighted.last.should be < 0.0_f64
+
+        # The original view extends beyond prefix. Changing those future keys
+        # must not change any causal softmax or page gain.
+        source_bits = source_buffer.contents.as(UInt16*)
+        (prefix...original.size // 2048).each do |row|
+          8.times { |kv_head| source_bits[row * 2048 + kv_head * 128] = 0xbc00_u16 }
+        end
+        ScoreGPU.projected_k(source, candidates[0], candidates[1], query_view, prefix, weighted: true)
+          .should eq(actual_weighted)
+
+        # With only the first query active, rows 65 and 66 are future to that
+        # query even though later calibration queries can see them.
+        early_queries = Array(Float32).new(queries.size, 0.0_f32)
+        3072.times { |i| early_queries[i] = queries[i] }
+        early_buffer = ML::MetalBuffer.new(early_queries.size.to_i64 * sizeof(Float32), ML::StorageMode::Shared)
+        buffers << early_buffer
+        early_buffer.contents.as(Float32*).copy_from(early_queries.to_unsafe, early_queries.size)
+        early_view = ScoreView.new(early_buffer)
+        early_score = ScoreGPU.projected_k(source, candidates[0], candidates[1], early_view, prefix, weighted: true)
+        (prefix - query_rows + 1...prefix).each do |row|
+          8.times { |kv_head| source_bits[row * 2048 + kv_head * 128] = 0x4c00_u16 }
+        end
+        ScoreGPU.projected_k(source, candidates[0], candidates[1], early_view, prefix, weighted: true)
+          .should eq(early_score)
+
+        # Candidate differences confined to sink position zero produce no gain.
+        header_base = original[0, rows * 2048].dup
+        header_wide = header_base.dup
+        8.times do |kv_head|
+          header_base[kv_head * 128] = 0x4000_u16
+          header_wide[kv_head * 128] = 0xc000_u16
+        end
+        header_views = {header_base, header_wide}.map do |values|
+          buffer = ML::MetalBuffer.new(values.size.to_i64 * sizeof(UInt16), ML::StorageMode::Shared)
+          buffers << buffer
+          buffer.contents.as(UInt16*).copy_from(values.to_unsafe, values.size)
+          ScoreView.new(buffer)
+        end
+        ScoreGPU.projected_k(source, header_views[0], header_views[1], query_view, prefix, weighted: false)
+          .each { |gain| gain.should eq(0.0_f64) }
+        ScoreGPU.projected_k(source, header_views[0], header_views[1], query_view, prefix, weighted: true)
+          .each { |gain| gain.should eq(0.0_f64) }
+
+        ScoreGPU.projected_k_working_bytes(rows, prefix, query_rows, weighted: false).should be > 0_i64
+        ScoreGPU.projected_k_working_bytes(rows, prefix, query_rows, weighted: true).should be > 0_i64
+        ScoreGPU.projected_k_working_bytes(3072, 4080, 8, weighted: false).should eq(73_728_i64)
+        ScoreGPU.projected_k_working_bytes(3072, 4080, 8, weighted: true).should eq(75_264_i64)
+        large_batch_bytes = ScoreGPU.projected_k_working_bytes(8192, 32768, 20_000, weighted: true)
+        large_batch_bytes.should be <= 64_i64 * 1024 * 1024
+        expect_raises(ArgumentError) do
+          ScoreGPU.projected_k_working_bytes(33, prefix, query_rows, weighted: false)
+        end
+        expect_raises(ArgumentError) do
+          ScoreGPU.projected_k_working_bytes(rows, 0, query_rows, weighted: true)
+        end
+        expect_raises(ArgumentError) do
+          ScoreGPU.projected_k_working_bytes(rows, prefix, 0, weighted: false)
+        end
+
+        short_source = ScoreView.new(source_buffer, 0_i64, (prefix.to_i64 - 1) * 4096)
+        expect_raises(ArgumentError) do
+          ScoreGPU.projected_k(short_source, candidates[0], candidates[1], query_view, prefix, weighted: true)
+        end
+        short_base = ScoreView.new(candidates[0].buffer, 0_i64, candidates[0].size - 2)
+        expect_raises(ArgumentError) do
+          ScoreGPU.projected_k(source, short_base, candidates[1], query_view, prefix, weighted: false)
+        end
+        short_queries = ScoreView.new(query_buffer, 0_i64, query_view.size - sizeof(Float32))
+        expect_raises(ArgumentError) do
+          ScoreGPU.projected_k(source, candidates[0], candidates[1], short_queries, prefix, weighted: true)
+        end
+        misaligned_buffer = ML::MetalBuffer.new(query_view.size + 16, ML::StorageMode::Shared)
+        buffers << misaligned_buffer
+        misaligned_query = ScoreView.new(misaligned_buffer, 4_i64, query_view.size)
+        expect_raises(ArgumentError) do
+          ScoreGPU.projected_k(source, candidates[0], candidates[1], misaligned_query, prefix, weighted: true)
+        end
+        expect_raises(ArgumentError) do
+          ScoreGPU.projected_k(source, candidates[0], candidates[1], query_view, rows + query_rows - 1, weighted: false)
+        end
+        expect_raises(ArgumentError) do
+          ScoreGPU.projected_k(source, candidates[0], candidates[1], query_view,
+            (original.size // 2048) + 1, weighted: true)
+        end
+        source_bits[0] = 0x7c00_u16
+        expect_raises(IO::Error) do
+          ScoreGPU.projected_k(source, candidates[0], candidates[1], query_view, prefix, weighted: true)
+        end
+        source_bits[0] = original[0]
+        query_bits = query_buffer.contents.as(Float32*)
+        query_bits[0] = Float32::NAN
+        expect_raises(IO::Error) do
+          ScoreGPU.projected_k(source, candidates[0], candidates[1], query_view, prefix, weighted: true)
+        end
+        query_bits[0] = queries[0]
       ensure
         buffers.each(&.release)
         lease.close

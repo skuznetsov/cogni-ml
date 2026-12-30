@@ -22,7 +22,7 @@ def read_capture(root, name):
 
 
 def page_policy(mode, info):
-    match = re.fullmatch(r'(pages|uniform)([0-9]{1,3})', mode)
+    match = re.fullmatch(r'(pages|uniform|projected|mass)([0-9]{1,3})', mode)
     if match:
         percent, share = int(match[2]), 0
     else:
@@ -30,13 +30,15 @@ def page_policy(mode, info):
         require(match and 1 <= int(match[3]) <= 100, 'Invalid page mode')
         percent, share = int(match[2]), int(match[3])
     query_weighted = match[1] == 'query'
+    key_ranking = {'projected': 'Raw', 'mass': 'SquaredProbability'}.get(match[1])
     require(percent <= 100 and type(info.get('reconstruction_percent', 0)) is int
             and info.get('reconstruction_percent', 0) == share
+            and info.get('key_ranking') == key_ranking
             and info.get('stratified', False) is (match[1] == 'spread')
             and info.get('query_weighted', False) is query_weighted,
             'Inconsistent page policy or query weighting')
     # The original pages0 benchmark still captured queries before skipping selection.
-    if query_weighted:
+    if query_weighted or key_ranking:
         queries = 8 if percent else 0
     else:
         queries = 8 if 'reconstruction_percent' not in info or (percent and share < 100) else 0

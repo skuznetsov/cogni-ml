@@ -57,6 +57,20 @@ class PagePolicyTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'calibration'):
             page_policy('hybrid10x100', dict(pure, query_rows=8))
 
+    def test_projected_key_policy_is_bound_to_capture_and_weight(self):
+        info = dict(query_rows=8, reconstruction_percent=0, key_ranking='SquaredProbability')
+        self.assertEqual(page_policy('mass10', info), 10)
+        self.assertEqual(page_policy('mass0', dict(info, query_rows=0)), 0)
+        self.assertEqual(page_policy('projected10', dict(info, key_ranking='Raw')), 10)
+        for mode, wrong in (
+            ('mass10', dict(query_rows=8)), ('mass10', dict(info, query_rows=0)),
+            ('mass10', dict(info, query_weighted=True)), ('mass10', dict(info, stratified=True)),
+            ('mass10', dict(info, reconstruction_percent=50)), ('mass10', dict(info, key_ranking='Raw')),
+            ('mass0', info), ('projected10', info), ('pages10', info), ('mass101', info),
+        ):
+            with self.subTest(mode=mode, wrong=wrong), self.assertRaises(ValueError):
+                page_policy(mode, wrong)
+
     def test_share_and_spatial_policy_are_bound_to_mode(self):
         info = dict(query_rows=8, reconstruction_percent=50, stratified=True)
         self.assertEqual(page_policy('spread10x50', info), 10)

@@ -2580,6 +2580,116 @@ bitwise. The replay uses decoded FP16 buffers and offline page rankings.
 It does not measure packed decoding speed, memory savings or free
 generation with this policy.
 
+### Immediate projected-key selection on Metal
+
+Use `key_ranking: :raw` or `key_ranking: :squared_probability` with
+[`append_and_freeze_p8_pages!`](../src/ml/models/dory2/metal/p8_pages_session.cr).
+Both opt-in policies choose the pages **before the first suffix token**.
+They use the last eight prefill queries by default. Leave `key_ranking`
+unset for the existing attention-output selector or hybrid policies.
+The K-only modes cannot be combined with uniform or hybrid selection.
+
+For each query head, project the two cold K errors onto Q. The raw
+gain is `(Q · (K − Kbase))² − (Q · (K − Kwide))²`. The weighted gain is
+that difference times `p²`, where `p = softmax(Q Kᵀ / √128)` uses the
+original FP16 keys. The [Metal kernels](../src/ml/metal/kernels/dory2/p8_pages_rank.metal)
+normalize each of the three Q heads independently over all visible
+keys, including the exact sink and the causal hot tail. Row zero adds
+no gain. The score omits V, although selecting a page upgrades both
+K and V. It also omits interactions between changes to different keys.
+The page budget, mandatory pages, positive-gain rule and tie order
+are shared with the existing selector.
+
+In [`bench_p8_pages`](../scripts/dory2_reference/bench_p8_pages.cr) use
+`projected10` and `mass10` for the raw and weighted policies. With the
+capture layout above, run each mode in a separate process. For the
+shared-prefix cases, append the alternate ID paths after `3 128` in
+the same Russian run. Each alternate replaces rows 4,080–4,095 with
+the first 16 tokens of cold page `p`, starting at row `32 * p`.
+
+```sh
+set -- uniform10 pages10 query10x50 projected10 mass10
+python3 -B "$R/score_p8_pages.py" "$D" "$RUN" --test russian kernel2 manual2 kernel3 cpp4 manual3 --modes pages0 "$@"
+python3 -B "$R/score_p8_pages.py" "$D" "$RUN" --shared-prefix russian --test shift4 shift11 shift43 shift79 shift26 shift62 shift87 --modes fp16 "$@"
+python3 -B "$R/score_p8_pages.py" "$D" "$RUN" --shared-prefix russian --test shift17 shift95 --modes fp16 "$@"
+```
+
+At 3,072 cold rows, a prefix of 4,080 and eight queries, the raw score
+needs 73,728 bytes of Metal scratch for 96 × 24 × 8 FP32 gains. Squared
+weighting adds 1,536 bytes for the peaks and denominators, giving
+75,264 bytes versus 52,002,816 for the attention-output scorer.
+This counts only scoring scratch. Both new policies use query batches
+to bound it at 64 MiB. The candidates, captured queries and stored KV
+are separate allocations.
+
+On six ordinary 4,096-token texts with Q4_K_M weights and two loops,
+each policy below used ten Wide pages per slot (90 in total). Stored
+KV occupied 106,357,120 bytes versus 155,123,712 for FP16 at the same
+4,208-row capacity. The last 16 rows per text gave 96 logits and 90
+next-token labels. All five matched all 96 FP16 top choices. The
+errors below are in micro-nats relative to FP16 KV. Both K selectors
+ran on all six texts. Other than the new Russian runs and uniform
+runs for `cpp4` and `manual3`, the controls reuse earlier captures
+with matching inputs, capacity, prefill logits and first token.
+
+| Policy | Mean KL | Worst KL | Mean delta NLL |
+| --- | ---: | ---: | ---: |
+| Uniform | 4.995 | 251.471 | +235 |
+| Attention | 3.335 | 107.101 | +186 |
+| Query 50% | 3.524 | 103.404 | +121 |
+| Raw K | 5.140 | 249.845 | +546 |
+| Weighted K | 3.337 | 104.829 | +75 |
+
+Weighting reduced KL against raw K on five of six texts. Excluding
+`cpp4` reduced the mean improvement from 1.803 to 0.279 micro-nats
+and reversed the NLL comparison. Against the attention selector the
+KL wins split three to three. All 108 raw and weighted slot plans
+and decoded KV buffers matched the FP64 offline planner. On the
+unshifted Russian text, replay from those decoded buffers reproduced
+all 32 logit rows from the two packed runs bit for bit.
+
+The following stress cases use one Russian prefix and are correlated.
+The first seven suffixes were used in earlier experiments. Pages 17
+and 95 were chosen before the new runs and are reported separately.
+All columns are in micro-nats against FP16 KV. Each group shows mean
+KL, worst single-row KL and mean candidate minus reference NLL. The
+first group covers 112 rows and 105 labels, the second 32 and 30.
+
+| Policy | Known KL | Worst | Delta NLL | New KL | Worst | Delta NLL |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Uniform | 15.968 | 232.090 | +585 | 37.108 | 613.289 | −1941 |
+| Attention | 18.151 | 266.683 | +815 | 35.985 | 646.953 | −1302 |
+| Query 50% | 16.682 | 266.968 | +898 | 35.338 | 521.350 | −1728 |
+| Raw K | 18.363 | 267.203 | +573 | 18.807 | 149.131 | −3704 |
+| Weighted K | 18.175 | 284.790 | +747 | 37.910 | 633.606 | −1148 |
+
+Weighting reduced mean KL on four of seven known shifts, with higher
+worst KL and mean NLL. On page 17 it lowered KL from 22.075 to 19.198.
+On page 95 it raised KL from 15.538 to 56.622. Every policy agreed with
+the FP16 winner on 111/112 known and 32/32 new rows. The common mismatch
+was again row 9 of page 87. All five policies also reproduced all 128
+FP16 greedy tokens on one unshifted Russian continuation.
+
+An after-the-fact test on page 95 exchanged two Wide allocations.
+Raw K covered page 95 in slots 7 and 8, while weighted K covered pages
+67 and 62 there. These were the lowest-ranked optional weighted pages
+absent from the raw plans in those slots. Swapping them for page 95
+reduced weighted KL from 56.622 to 15.124. The reverse exchange raised
+raw KL from 15.538 to 52.661. Dense replay reproduced both original
+packed results before the swaps. This isolates the effect of the joint
+exchange at fixed cost. It cannot isolate page 95 from the two donors
+or identify the right pages before seeing the suffix.
+
+Keep both modes experimental. Weighting by recent attention can miss
+a page revisited after the freeze, even when the greedy tokens agree.
+
+On M2 Max each process and timed decode started after three idle
+samples at or below 10% GPU utilization. Of 24 greedy 128-step windows,
+six failed telemetry validation and only one met the 1,370 MHz floor
+with at least 70% coverage and utilization. Weighted K reached 42.95
+tokens/s at 1,372.3 MHz (79.2% busy, 96.9% coverage). No matched
+speed comparison passed. This timing excludes selection and packing.
+
 ## Prefill acceptance criteria
 
 Compare repeated warm end-to-end prefill latency on the same BF16 file, IDs,
