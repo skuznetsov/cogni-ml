@@ -296,6 +296,18 @@ module ML::Dory2::Metal
     def adapter(prefix : String, x : Rows, down : Rows, gate : View, delta : Rows) : Nil
       dn = prefix + "loop_adapter_down.weight"
       up = prefix + "loop_adapter_up.weight"
+      {% if flag?(:dory2_pp_adapter) %}
+        # Only full tiles use the matrix epilogue. A verifier keeps the
+        # single-row reduction, including when it encodes several rows.
+        if !@strict_prefill && !@decode_rows && x.count % 64 == 0 && @weights.inspector.quantized? &&
+           x.storage.offset % 32 == 0 && down.storage.offset % 32 == 0 && gate.offset % 32 == 0 &&
+           @weights.inspector.tensor(dn).type.q4_k? && @weights.inspector.tensor(up).type.q4_k?
+          wdn, wup = adapter_weights(dn, up, x, down, gate, x.count)
+          adapter_tile("dory2_adapter_down_mm", wdn, x, down, gate, ML::Metal::BufferAccess::Write)
+          adapter_tile("dory2_adapter_up_mm", wup, down, x, gate, ML::Metal::BufferAccess::ReadWrite)
+          return
+        end
+      {% end %}
       if @strict_prefill || x.count != 1 || !@weights.inspector.quantized?
         project(dn, x, down)
         map("dory2_mul", down, gate)
@@ -315,9 +327,20 @@ module ML::Dory2::Metal
       adapter_up(wup, down, x)
     end
 
-    private def adapter_weights(dn : String, up : String, x : Rows, down : Rows, gate : View) : Tuple(View, View)
+    private def adapter_tile(name : String, weight : View, input : Rows, output : Rows, gate : View,
+                             access : ML::Metal::BufferAccess) : Nil
+      set_simd_pipeline(name, QUANT_MM, 256)
+      weight.bind(@encoder, 0)
+      input.storage.bind(@encoder, 1)
+      output.storage.bind(@encoder, 2, access)
+      gate.bind(@encoder, 3)
+      @encoder.set_value(input.count.to_u32, 4)
+      @encoder.dispatch_threadgroups({output.width // 64, input.count // 64, 1}, {256, 1, 1})
+    end
+
+    private def adapter_weights(dn : String, up : String, x : Rows, down : Rows, gate : View, count : Int32 = 1) : Tuple(View, View)
       wdn, wup = @weights[dn], @weights[up]
-      unless x.count == 1 && x.width == 3072 && x.stride == x.width && down.count == 1 && down.width == 256 &&
+      unless x.count == count && down.count == count && x.width == 3072 && x.stride == x.width && down.width == 256 &&
              down.stride == down.width && gate.size == 256 * 4 && gate.offset % 4 == 0 &&
              x.storage.offset % 16 == 0 && down.storage.offset % 16 == 0 &&
              x.storage.buffer != down.storage.buffer && gate.buffer != down.storage.buffer && gate.buffer != x.storage.buffer

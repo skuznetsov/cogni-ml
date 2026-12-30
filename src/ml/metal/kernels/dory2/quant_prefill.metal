@@ -192,11 +192,11 @@ static inline float4 dory2_stage_word(
 // Each SIMD group multiplies one part of the C-by-T tile. All threads
 // in a group must use the same format and reach every barrier together.
 template<Dory2KFormat Format, uint C, uint T, bool Relu2 = false, bool DirectInput = false,
-         bool Tiled = false, bool Sg8 = false>
+         bool Tiled = false, bool Sg8 = false, bool GateOutput = false, bool AddResidual = false>
 static inline void dory2_k_tile(
     device const uchar* weights, device const float* input, device float* output,
     uint width, uint rows, uint tokens, uint stride, uint3 group,
-    uint tid, ushort simd, threadgroup float* weight_tiles) {
+    uint tid, ushort simd, threadgroup float* weight_tiles, device const float* gate = nullptr) {
     // Staging shares each activation between the two SIMD columns. The
     // direct path uses the entire scratch tile for decoded weights.
     constexpr bool stage = DORY2_PP_STAGE && T == 128u && !Sg8;
@@ -401,6 +401,27 @@ static inline void dory2_k_tile(
     // In the unsplit tile only one of the two SIMD columns may be
     // valid for GDP alpha and beta. Both must reach the last barrier.
     if (T == 128u && !Relu2 && first_channel + channel_base >= rows) return;
+    // Adapter kernels only receive complete tiles. A zero row stride
+    // broadcasts the same eight gate values across the fragment.
+    if (GateOutput || AddResidual) {
+        device float* dst = output + ulong(first_token + token_base) * stride + first_channel + channel_base;
+        #pragma unroll
+        for (uint i = 0; i < xfrags * wfrags; ++i) {
+            const uint col = i % wfrags * 8u;
+            device float* fragment_ptr = dst + ulong(i / wfrags * 8u) * stride + col;
+            simdgroup_float8x8 other, out;
+            if (GateOutput) simdgroup_load(other, gate + first_channel + channel_base + col, 0u);
+            else simdgroup_load(other, fragment_ptr, stride);
+            #pragma unroll
+            for (uint j = 0; j < 2u; ++j) {
+                const float x = acc[i].thread_elements()[j];
+                const float y = other.thread_elements()[j];
+                out.thread_elements()[j] = GateOutput ? x * y : y + x;
+            }
+            simdgroup_store(out, fragment_ptr, stride);
+        }
+        return;
+    }
     if (!Relu2 && (T == 128u || (first_channel + C <= rows && first_token + T <= tokens && (stride & 7u) == 0u))) {
         device float* dest = output + ulong(first_token + token_base) * stride + first_channel + channel_base;
         #pragma unroll
@@ -450,6 +471,26 @@ static inline void dory2_k_tile(
         if (t < tokens && c < rows) output[ulong(t) * stride + c] = weight_tiles[i];
     }
 }
+
+// Complete rank-256 Q4_K tiles keep the input and output in separate
+// buffers. Up accumulates into the original 3072-wide activation.
+template<bool Down>
+kernel void dory2_adapter_project(
+    device const uchar* weights [[buffer(0)]], device const float* input [[buffer(1)]],
+    device float* output [[buffer(2)]], device const float* gate [[buffer(3)]],
+    constant uint& count [[buffer(4)]], uint3 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], ushort simd [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint width = Down ? 3072u : 256u;
+    constexpr uint rows = Down ? 256u : 3072u;
+    threadgroup float scratch[4096];
+    dory2_k_tile<Dory2Q4K, 64, 64, false, true, false, false, Down, !Down>(
+        weights, input, output, width, rows, count, rows, group, tid, simd, scratch, gate);
+}
+
+using Dory2AdapterProject = void(device const uchar*, device const float*, device float*,
+    device const float*, constant uint&, uint3, uint, ushort);
+template [[host_name("dory2_adapter_down_mm")]] kernel Dory2AdapterProject dory2_adapter_project<true>;
+template [[host_name("dory2_adapter_up_mm")]] kernel Dory2AdapterProject dory2_adapter_project<false>;
 
 template<Dory2KFormat Format, uint C, uint T, bool Relu2 = false, bool FfnDown = false,
          bool Tiled = false, bool Sg8 = false>

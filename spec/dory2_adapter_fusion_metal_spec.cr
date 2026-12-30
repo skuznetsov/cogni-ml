@@ -1,6 +1,6 @@
 require "spec"
 
-{% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) && (flag?(:dory2_rms_adapter) || flag?(:dory2_residual_norm)) %}
+{% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
   require "../src/ml/models/dory2/metal/ops"
   require "../src/ml/metal/process_lease"
 
@@ -100,6 +100,77 @@ require "spec"
   end
 
   describe "Dory2 adapter and residual Metal fusion" do
+    it "matches separate Q4_K adapter projections and maps on full tiles and their fallbacks" do
+      pending!("Set DORY2_GPU_TESTS=1 and DORY2_Q4_GGUF") unless ENV["DORY2_GPU_TESTS"]? == "1" && ENV["DORY2_Q4_GGUF"]?
+      lease = ML::Metal::ProcessLease.acquire
+      begin
+        weights = ML::Dory2::Metal::Weights.new(ENV["DORY2_Q4_GGUF"])
+        begin
+          prefix = "blk.14."
+          [{63, false, false}, {64, false, false}, {65, false, false}, {128, false, false},
+           {64, true, false}, {64, false, true}].each do |rows, strict, decode|
+            buffers = [] of ML::MetalBuffer
+            begin
+              x = dfm_seed(rows, 3072, 53, 197, 17)
+              gate = dfm_seed(1, 256, 31, 593, 7)
+              down = dfm_seed(rows, 256, 37, 317)
+              delta = dfm_seed(rows, 3072, 41, 179)
+              gate_buf = dfm_buffer(buffers, gate)
+              gate_view = dfm_vector(gate_buf, 256)
+              fused = {{ flag?(:dory2_pp_adapter) }} && rows % 64 == 0 && !strict && !decode
+              run = ->(reference : Bool) do
+                x_buf = dfm_buffer(buffers, x)
+                down_buf = dfm_buffer(buffers, down)
+                delta_buf = dfm_buffer(buffers, delta)
+                x_rows = dfm_rows(x_buf, rows, 3072)
+                down_rows = dfm_rows(down_buf, rows, 256)
+                delta_rows = dfm_rows(delta_buf, rows, 3072)
+                command = ML::Metal::CommandBuffer.new
+                encoder = ML::Metal::ComputeEncoder.new(command)
+                begin
+                  op = ML::Dory2::Metal::Ops.new(encoder, weights, strict, decode_rows: decode)
+                  if reference
+                    op.project(prefix + "loop_adapter_down.weight", x_rows, down_rows)
+                    op.map("dory2_mul", down_rows, gate_view)
+                    op.project(prefix + "loop_adapter_up.weight", down_rows, delta_rows)
+                    op.map("dory2_add", x_rows, delta_rows)
+                  else
+                    op.adapter(prefix, x_rows, down_rows, gate_view, delta_rows)
+                    # Ops owns a copy of the encoder struct. Read its dispatch trace.
+                    pipelines = op.encoder.dory2_fusion_spec_pipelines.dup
+                  end
+                ensure
+                  encoder.end_encoding
+                end
+                command.commit_and_wait
+                if pipelines
+                  if fused
+                    pipelines.should eq(["dory2_adapter_down_mm", "dory2_adapter_up_mm"])
+                  else
+                    dfm_require_pipeline(pipelines, "dory2_mul", "adapter gate fallback")
+                    dfm_require_pipeline(pipelines, "dory2_add", "adapter add fallback")
+                  end
+                end
+                {x_buf.read(x.size), down_buf.read(down.size), delta_buf.read(delta.size)}
+              end
+              expected = run.call(true)
+              actual = run.call(false)
+              dfm_check_bits(actual[0], expected[0], "adapter residual rows=#{rows}")
+              dfm_check_bits(actual[1], expected[1], "adapter gate rows=#{rows}")
+              dfm_check_bits(actual[2], fused ? delta : expected[2], "adapter scratch rows=#{rows}")
+              dfm_check_bits(gate_buf.read(gate.size), gate, "adapter coefficients")
+            ensure
+              buffers.reverse_each &.release
+            end
+          end
+        ensure
+          weights.close
+        end
+      ensure
+        lease.close
+      end
+    end
+
     {% if flag?(:dory2_rms_adapter) %}
       it "matches the unfused modulated RMSNorm and adapter, and dispatches the fused down kernel" do
         pending!("Set DORY2_GPU_TESTS=1 and DORY2_Q4_GGUF") unless ENV["DORY2_GPU_TESTS"]? == "1" && ENV["DORY2_Q4_GGUF"]?

@@ -76,7 +76,11 @@ require "./gdp"
         wide = c.key_size == 64 && c.value_size % 8 == 0
         rows_per_simd = wide ? 8 : 1
         delta_pipeline = prefill_pipeline(wide ? "dory2_gdp_prefill_delta_simd8" : "dory2_gdp_prefill_delta_simd")
-        post_pipeline = prefill_pipeline("dory2_gdp_prefill_post")
+        post_384 = c.value_dim // c.key_heads == 384
+        post_pipeline = prefill_pipeline(post_384 ? "dory2_gdp_prefill_post_384" : "dory2_gdp_prefill_post")
+        if post_384 && (post_pipeline.thread_execution_width != 32 || post_pipeline.max_total_threads_per_threadgroup < 32)
+          raise "Dory2 GDP post requires a 32-lane SIMD group"
+        end
         if delta_pipeline.thread_execution_width != 32 || delta_pipeline.max_total_threads_per_threadgroup < 32
           raise "Dory2 GDP prefill requires 32-lane SIMD groups"
         end

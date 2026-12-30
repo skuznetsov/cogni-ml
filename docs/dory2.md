@@ -5934,6 +5934,50 @@ in 168 dispatches. Hiding those entries moved all 168 to their 64-token
 fallbacks and preserved the 129-row replay digest. Recheck parity and
 speed after changes to the device, compiler, packing or scheduling.
 
+### GDP and adapter prefill on M2 Max
+
+For 64-channel GDP heads the Q/K kernel retains all 64 values in
+four-float vectors with four-byte alignment. It adds the squares in
+the original scalar order. For 384-channel groups the output kernel
+retains 12 gated values per lane and uses SIMD shuffles for the same
+reduction tree. Other widths keep the generic paths.
+
+Build with `-Ddory2_pp_adapter` to fold the gate and residual addition
+into the two Q4_K adapter projections. This path uses rank 256 and
+complete 64-token tiles with aligned inputs. Strict, verifier and
+partial-tile paths keep the old projections. In a PP2048 trace the
+two passes used 62 pairs of fused projections, removing 124 dispatches
+(942 to 818). A packed-input alternative spent the savings on two
+packing kernels per pair.
+
+At 1398 MHz the best of three 2048-token delta measurements took
+4.331 ms for eight rows per SIMD group, 5.047 ms for four rows and
+5.803 ms for two. A separate series at 1398 MHz measured 4.338 ms
+for eight rows, 4.347 ms with early key reads and 4.351 ms with
+next-token Q/V reads. Neither 16 rows nor vectorized state beat its
+matched control. Keep the eight-row recurrence. Each sample averages
+192 dispatches, with exact state and output checks outside timing.
+
+The GDP-only prototype peaked at 909.96 tok/s at 1384.31 MHz, versus
+907.56 at 1377.75 MHz for the original control (`4d858b2d`). A 0.26%
+difference between two peaks is inconclusive. The two residual/RMS
+experiments peaked at 894.88 and 864.12 tok/s. All series ran alone
+after three consecutive GPU readings at or below 10%, with the same
+check before each measured pass. Only passes with at least 1370 MHz
+in both active-frequency reconstructions qualified.
+
+Eleven of 60 measured passes cleared all filters. Neither final build
+qualified in nine measured passes each. Keep adapter fusion opt-in.
+The 1050–1100 tok/s target remains open. The six large packed matrix
+kernels accounted for 84.17% of sampled prefill ticks in the control.
+Trace percentages are diagnostic and cannot establish wall-time gains.
+
+Both release builds passed all 17 adapter, GDP and quantized Metal
+examples and matched 46,792,704 finite Q4_K_M logits bitwise on the
+two replay fixtures through position 4096. This establishes parity on
+the tested inputs. Recheck after changes to the GPU, compiler, model,
+tile geometry or scheduling.
+
 ## Initial measurements on M2 Max (`0c14198f`)
 
 These results cover the BF16 checkpoint above on Apple M2 Max with 64 GiB

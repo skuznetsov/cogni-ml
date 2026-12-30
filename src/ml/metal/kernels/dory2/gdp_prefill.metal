@@ -125,6 +125,26 @@ kernel void dory2_gdp_prefill_norm_qk(
     uint token = index / heads;
     uint head = index % heads;
     uint start = token * channels + steps * value_dim + head * key_size;
+    // Views can start at any float offset. Read each 64-wide head once
+    // with four-byte alignment and keep the scalar accumulation order.
+    if (key_size == 64u) {
+        device packed_float4 *v = reinterpret_cast<device packed_float4 *>(conv + start);
+        float sum = 0.0f;
+        float4 values[16];
+        #pragma unroll
+        for (uint i = 0; i < 16; ++i) {
+            float4 x = v[i];
+            values[i] = x;
+            sum += x.x * x.x;
+            sum += x.y * x.y;
+            sum += x.z * x.z;
+            sum += x.w * x.w;
+        }
+        float inv = rsqrt(sum + 1e-6f);
+        #pragma unroll
+        for (uint i = 0; i < 16; ++i) v[i] = values[i] * inv;
+        return;
+    }
     float sum = 0.0f;
     for (uint i = 0; i < key_size; ++i) {
         float x = conv[start + i];
@@ -282,5 +302,40 @@ kernel void dory2_gdp_prefill_post(
     for (uint i = lane; i < group_width; i += 32) {
         float x = core[start + i] * dory2_silu(z[start + i]);
         output[start + i] = x * inv * norm[norm_start + i];
+    }
+}
+
+// Cache the gated values and preserve the original reduction tree.
+kernel void dory2_gdp_prefill_post_384(
+    device const float *core [[buffer(0)]],
+    device const float *z [[buffer(1)]],
+    device const float *norm [[buffer(2)]],
+    device float *output [[buffer(3)]],
+    constant uint &group_width [[buffer(4)]],
+    constant uint &groups [[buffer(5)]],
+    constant float &eps [[buffer(6)]],
+    uint lane [[thread_index_in_threadgroup]],
+    uint group [[threadgroup_position_in_grid]])
+{
+    const uint start = group * 384u + lane;
+    const uint norm_start = (group % groups) * 384u + lane;
+    float values[12];
+    float sum = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 12u; ++i) {
+        const uint pos = start + i * 32u;
+        const float x = core[pos] * dory2_silu(z[pos]);
+        values[i] = x;
+        sum += x * x;
+    }
+    for (ushort stride = 16; stride > 0; stride >>= 1) {
+        const float peer = simd_shuffle_down(sum, stride);
+        if (lane < stride) sum += peer;
+    }
+    const float inv = rsqrt(simd_broadcast(sum, 0u) / float(group_width) + eps);
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 12u; ++i) {
+        const uint pos = start + i * 32u;
+        output[pos] = values[i] * inv * norm[norm_start + i * 32u];
     }
 }
