@@ -107,9 +107,9 @@ require "spec"
   private QGUARD  = -12345.25_f32
   private QPREFIX =             8
 
-  private def qrows(buf : ML::MetalBuffer, count : Int32, width : Int32, stride : Int32) : QR
+  private def qrows(buf : ML::MetalBuffer, count : Int32, width : Int32, stride : Int32, prefix : Int32 = QPREFIX) : QR
     size = ((count - 1).to_i64 * stride + width) * 4
-    QR.new(ML::Dory2::View.new(buf, QPREFIX.to_i64 * 4, size), count, width, stride)
+    QR.new(ML::Dory2::View.new(buf, prefix.to_i64 * 4, size), count, width, stride)
   end
 
   private def qwindow(r : QR, first : Int32, count : Int32) : QR
@@ -1372,33 +1372,50 @@ require "spec"
         weights = ML::Dory2::Metal::Weights.new(ENV["DORY2_Q4_GGUF"])
         begin
           panel_probe = 2 * 64 + 3
-          cases = [1, 64, panel_probe, 768, 769].map { |n| {"blk.1.ffn_down.weight", n} }
-          cases.concat([1, 63, 64, 65, 128, panel_probe].map { |n| {"blk.36.ffn_down.weight", n} })
-          cases.concat([1, 64, 65, panel_probe].map { |n| {"blk.0.ssm_out.weight", n} })
-          trials = cases.map { |name, n| {name, n, false} }
-          trials << {"blk.36.ffn_down.weight", 1, true}
-          trials << {"blk.0.ssm_out.weight", 1, true}
-          trials.each do |name, n, edges|
+          cases = [1, 64, panel_probe, 768, 769, 1152, 1216].map { |n| {"blk.1.ffn_down.weight", n} }
+          cases.concat([1, 63, 64, 65, 128, panel_probe, 1152, 1216].map { |n| {"blk.36.ffn_down.weight", n} })
+          cases.concat([1, 64, 65, panel_probe, 1152, 1216].map { |n| {"blk.0.ssm_out.weight", n} })
+          attention = weights.inspector.config.layout(2, ML::Dory2::CacheMode::PerLoop).layers.find(&.kind.attention?).not_nil!
+          cases << {"blk.#{attention.physical}.attn_k.weight", 1152}
+          trials = cases.map { |name, n| {name, n, :aligned} }
+          trials << {"blk.36.ffn_down.weight", 1, :padded}
+          trials << {"blk.0.ssm_out.weight", 1, :padded}
+          # Exercise the pitch and base-address guards independently.
+          [:padded, :shifted].each do |layout|
+            trials << {"blk.1.ffn_down.weight", 1152, layout}
+            trials << {"blk.0.ssm_out.weight", 1152, layout}
+          end
+          trials.each do |name, n, layout|
+            prefix = layout == :shifted ? QPREFIX + 1 : QPREFIX
+            tall = n == 1152 && layout == :aligned
             tensor = weights.inspector.tensor(name)
             expected_type = name == "blk.1.ffn_down.weight" ? ML::GGUF::TensorType::Q6_K : ML::GGUF::TensorType::Q4_K
             tensor.type.should eq(expected_type)
-            width = tensor.dims[0].to_i32
+            width, rows = tensor.dims[0].to_i32, tensor.dims[1].to_i32
+            q6 = tensor.type.q6_k?
             buffers = [] of ML::MetalBuffer
             begin
-              data = edges ? qdecode_edges(n, width) : Array(Float32).new(QPREFIX + n * width) { |i| ((i * 73 + i // 19) % 1021 - 510).to_f32 / 511 }
+              data = layout == :padded ? qdecode_edges(n, width) : Array(Float32).new(QPREFIX + n * width) { |i| ((i * 73 + i // 19) % 1021 - 510).to_f32 / 511 }
               buffers << ML::MetalBuffer.from_array(data)
               input = qrows(buffers.first, n, width, width)
-              size = 2 * QPREFIX + n * 3072
+              pitch = layout == :padded ? rows + 11 : (rows == 1024 ? 5120 : rows)
+              size = 2 * prefix + n * pitch
               2.times { buffers << ML::MetalBuffer.from_array(Array(Float32).new(size, QGUARD)) }
-              # A single token can occupy a view inside a wider scratch row.
-              pitch = edges ? 3072 + 11 : 3072
-              actual, expected = {1, 2}.map { |i| qrows(buffers[i], n, 3072, pitch) }
-              scratch = qtile_scratch(buffers, width, 3072) if n >= 768
+              actual, expected = {1, 2}.map { |i| qrows(buffers[i], n, rows, pitch, prefix) }
+              scratch = qtile_scratch(buffers, width, rows) if n >= 768
               cmd = ML::Metal::CommandBuffer.new
               enc = ML::Metal::ComputeEncoder.new(cmd)
               begin
                 op = ML::Dory2::Metal::Ops.new(enc, weights, tile_scratch: scratch)
                 op.project(name, input, actual)
+                if tall
+                  stem = q6 ? "q6_k" : "q4_k"
+                  suffix = !q6 && width == 12288 ? "_down" : ""
+                  qcheck_tile(op, n, "dory2_#{stem}_mm_64x128#{suffix}_tiled")
+                elsif n.in?(1152, 1216)
+                  fallback = q6 ? "q6_k_mm_64x64_tiled" : (width == 12288 ? "q4_k_mm_64x64_down" : "q4_k_mm_64x64")
+                  op.encoder.dory2_spec_pipeline_name.should eq("dory2_#{fallback}")
+                end
                 if n == 1
                   ML::Dory2::Metal::Ops.new(enc, weights, strict_prefill: true).project(name, input, expected)
                 else
@@ -1408,12 +1425,13 @@ require "spec"
                 enc.end_encoding
               end
               cmd.commit_and_wait
+              qcheck_workspace(scratch, q6 ? n % 64 == 0 : tall, q6: q6) if scratch
               reference = buffers[2].read(size)
               buffers[1].read(size).each_with_index do |v, i|
-                if i < QPREFIX || i >= size - QPREFIX
+                if i < prefix || i >= size - prefix || (i - prefix) % pitch >= rows
                   v.should eq(QGUARD)
                 elsif !v.finite? || v == QGUARD || v.unsafe_as(UInt32) != reference[i].unsafe_as(UInt32)
-                  raise "#{name} mismatch n=#{n} edges=#{edges} offset=#{i}"
+                  raise "#{name} mismatch n=#{n} layout=#{layout} offset=#{i}"
                 end
               end
             ensure

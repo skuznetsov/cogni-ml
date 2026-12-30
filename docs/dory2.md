@@ -5791,6 +5791,65 @@ These checks cover the tested quantized paths. BF16 remains the quality
 reference. Recheck after a device, compiler, checkpoint, tile layout or
 scheduling change.
 
+### Sharing FFN down and GDP output panels across 128 tokens on M2 Max
+
+At `0f3f3c10`, the Q6_K FFN down kernel decoded a packed
+64-channel panel for every 64 tokens. Q4_K FFN down and GDP output
+still decoded GGUF blocks directly. These operations now use the
+existing 128-token FP32 GEMM. A workgroup stages two adjacent
+64-wide K panels per step. Over a 64-channel by 128-token FFN down
+tile, the 12288-wide reduction now encounters 192 group barriers
+instead of 768 across two smaller groups. Each accumulator visits K
+in the same order. There is no new persistent weight copy.
+
+For these Q4_K projections, packing requires at least 1024 tokens in
+complete groups of 128, a 32-byte aligned output, a stride divisible
+by eight floats and enough private, non-overlapping scratch.
+The same 3072-wide kernel also handles 1024- and 3072-channel
+attention projections and the loop state update. Q6_K keeps the
+existing packing threshold of 768 and uses the taller kernel only for
+complete, aligned, contiguous output tiles. If a 512-thread pipeline
+is unavailable, the packed buffer stays on a matching 256-thread
+kernel. The terminal 64-token FFN suffix, short prompts, decode and
+BF16 paths are unchanged.
+
+In an instrumented PP2048 trace, 26 Q6_K and six Q4_K FFN down
+dispatches used the new kernels. The 70 other Q4_K dispatches covered
+34 GDP outputs, 34 attention projections and two state updates.
+The six 128-token GEMM pipelines accounted for 84.0% of sampled
+prefill ticks, including FFN up and grouped GDP input. Packing
+accounted for 1.15%. The profiler splits compute passes, so these
+shares are diagnostic only.
+
+We timed the first 2048 IDs of the 3968-token fixture in separate
+release processes with Q4_K_M, L=2 and capacity 4096. Each process
+warmed up once and reset before each pass. The timer covered wall time
+in `QueuedSession#append` through argmax. Two following greedy steps
+and three full logit digests were checked outside the timer. Each pass
+required three fresh GPU load readings at or below 10% before launch.
+We ranked the fastest pass per build with an active GPU clock of at
+least 1370 MHz, three or more intervals, at least 70% coverage and
+at least 70% GPU busy.
+
+The fastest control reached 902.254 tok/s at 1390.21 MHz. The final
+build reached 904.463 tok/s at 1391.21 MHz (+0.24%). An earlier
+prototype without the Q6_K output offset guard reached 915.896 tok/s
+at 1388.43 MHz. The two builds are ranked separately. Only
+2 timed passes of the final build qualified. The small
+difference between peaks does not establish a repeatable gain or a
+new record. The 1050–1100 tok/s PP2048 target remains open.
+
+The quantized Metal suite checked 1152-token dispatch, 1216-token
+tails, odd pitches, shifted output views, aligned attention views and guard
+regions against narrow GEMMs. Separate builds matched 44 projection
+outputs (112,054,784 FP32 elements including edge cases) and both
+[replay](../scripts/dory2_reference/replay_logits.cr) digests through
+position 4096 (357 rows, 46,792,704 finite logits). Hiding all three
+new 128-token entry points switched all 102 dispatches to their
+64-token equivalents and preserved the 129-row long replay digest.
+These checks compare the same Q4_K_M checkpoint. Recheck after changes
+to the device, compiler, checkpoint, tile ABI or command scheduling.
+
 ## Initial measurements on M2 Max (`0c14198f`)
 
 These results cover the BF16 checkpoint above on Apple M2 Max with 64 GiB

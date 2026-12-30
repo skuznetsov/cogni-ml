@@ -536,12 +536,26 @@ module ML::Dory2::Metal
             else
               set_simd_pipeline("dory2_q4_k_mm_64x64_relu2", QUANT_MM, t * 4)
             end
+          elsif tensor.type.q4_k? && count % 128 == 0 && stride % 8 == 0 && output.offset % 32 == 0 &&
+                ((width == 12288 && rows == 3072) || (width == 3072 && rows.in?(1024, 3072))) &&
+                (tiles = pack_k(weight, width, rows, count, input, output, q4: true))
+            # Full tiles store aligned rows directly, including K/V views in a wider attention buffer.
+            weight = tiles
+            t = if width == 12288
+                  set_packed_projection(count, "dory2_q4_k_mm_64x64_down_tiled", "dory2_q4_k_mm_64x128_down_tiled")
+                else
+                  set_packed_projection(count, "dory2_q4_k_mm_64x64_tiled", "dory2_q4_k_mm_64x128_tiled")
+                end
           elsif c == 64 && t == 64 && width == 12288 && rows == 3072 && tensor.type.q4_k?
             set_simd_pipeline("dory2_q4_k_mm_64x64_down", QUANT_MM, t * 4)
           elsif tensor.type.q6_k? && width == 12288 && rows == 3072 &&
                 (tiles = pack_k(weight, width, rows, count, input, output))
             weight = tiles
-            set_simd_pipeline("dory2_q6_k_mm_64x64_tiled", QUANT_MM, 256)
+            if stride == rows && output.offset % 32 == 0
+              t = set_packed_projection(count, "dory2_q6_k_mm_64x64_tiled", "dory2_q6_k_mm_64x128_tiled")
+            else
+              set_simd_pipeline("dory2_q6_k_mm_64x64_tiled", QUANT_MM, 256)
+            end
           else
             dtype = tensor.type.q4_k? ? "q4_k" : "q6_k"
             set_simd_pipeline("dory2_#{dtype}_mm_#{c}x#{t}", QUANT_MM, t * 4)
