@@ -1598,6 +1598,103 @@ of append and attention. It excludes codec execution, cross-layer feedback
 and generated-token quality. No resident KV savings or throughput gain
 is inferred.
 
+### P8 keys and attention-calibrated P4 value deltas
+
+A mixed first-visit V stream reduced **six recurrent slots from 64.500 to
+63.762 MiB** at 4,096 tokens. All 24 layer-by-prompt errors were below
+independent P8 over the next 16 appends. Individual appends regressed in
+21 of 384 comparisons. This experiment does not change the runtime cache.
+
+The [capture probe](../scripts/dory2_reference/capture_kv_pairs.cr) can
+also save Q and pre-projection attention output for the last 128 prefill
+rows, positions 3,952 through 4,079. The [fitter](../scripts/dory2_reference/kv_value.py)
+uses only this window with the causal prefix. It keeps every cold K and
+the second visit's V in refined P8. For each first-visit V vector, it
+ranks FP16 restores by the P8 reconstruction error energy times the
+squared norm of its column of P8 attention probabilities. It ranks the
+remaining vectors by the analogous corrected P4 cost, starting with the
+smallest. Layers 19, 26 and 33 use 8%, 25% and 40% P4 respectively,
+with 2%, 4% and 4% exact FP16. The rest stay in P8.
+
+At fixed keys the output is linear in V. The [optimizer](../scripts/dory2_reference/kv_value_opt.py)
+starts with the four largest final V errors per P4 vector. It then makes
+one coordinate sweep against full output error, including the effect
+of P8 keys. For a channel with reconstruction error `d`, attention column
+`a` and current output error `E` before patching that row, restoring the
+original removes `a*d`. The score is the SSE reduction
+`2*d*dot(a,E) - dot(a,a)*d*d` plus a local penalty credit
+`8*dot(a,a)*d*d`. The sweep is discarded if true calibration SSE increases.
+
+The [format](../scripts/dory2_reference/kv_value_codec.py) charges 16 header
+bytes, two bits per vector and a 32-bit offset per 32 vectors. Record sizes
+are 144 bytes for P8, 256 for FP16 and 84 for the Gaussian P4 residual
+with four channel IDs and four original FP16 values. Each cold V stream
+contains 24,576 token-head vectors. Actual serialized lengths include
+all metadata. The three changed streams save 773,408 bytes (7.28% of
+those streams, 1.14% of the six slots including the 24 MiB hot suffix).
+The other three model slots, allocator padding, scratch and fitting
+workspace are outside the accounting boundary.
+
+| Policy | Six slots, MiB | Layer limits passed | Pooled relative L2 | Steps over P8 | Worst step / P8 |
+|---|---:|---:|---:|---:|---:|
+| Independent P8 | 64.500 | 24/24 | 0.394845% | 0/384 | 1.000 |
+| Selected, four patches | 63.762 | 24/24 | 0.376468% | 21/384 | 1.340 |
+| Same allocation, local patches | 63.762 | 24/24 | 0.376086% | 25/384 | 1.190 |
+| No local penalty | 63.762 | 23/24 | 0.377688% | 23/384 | 1.341 |
+| Smaller P4 fractions | 64.158 | 24/24 | 0.374727% | 10/384 | 1.100 |
+| Conservative fractions | 64.334 | 24/24 | 0.378221% | 6/384 | 1.013 |
+| No exact FP16 vectors | 63.500 | 16/24 | 0.397408% | 57/384 | 1.342 |
+
+English and Python were used for development. The first passing profile
+on Russian and C++ was frozen before two further disjoint C++ spans.
+Two additional inputs used the first 4,096 IDs of `docs/inkling2-inference.md`
+and `src/ml/metal/kernels/dory2/gdp_q4_decode.metal` at `5c53fe02`.
+No pair shared a 32-token span. Each prompt fits its own prefix and scores
+the next 16 queries against causal FP16 KV at fixed Q. The pooled metric
+is the square root of total squared error divided by total reference
+energy. Each layer limit instead compares the 16-step error for one
+layer on one prompt with its own P8 error.
+
+Removing the patches while preserving the mode map gave 63.557 MiB
+and failed one limit (1.027 times P8). Uniform P4 with 16 patches failed
+all six screening limits. On English, raising layer 19 to 25% P4 reduced
+calibration error to 0.919 times P8 yet raised later error to 1.510 times
+P8. The coordinate sweep has no consistent advantage over local patches.
+Neither the layer gate nor the unchanged capture logits establish quality
+of generated tokens with a live compressed cache.
+
+Use the binaries and variables from the preceding experiment and a fresh
+directory `D` containing `prompt.ids`. Each recipe is
+`patches,P4-percent,FP16-percent,sweeps[,penalty]`. A slash separates
+layers. Set sweeps to zero for local corrections. The output directory
+for fitting must be new.
+
+```sh
+export OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
+s=scripts/dory2_reference
+scripts/run_safe.sh "$D/capture_kv_pairs" 200 16000 "$D/prompt.ids" "$D/capture" 16 --calibration 128
+scripts/run_safe.sh "$D/pack" 480 8192 "$D/capture" "$D/encoded" 3072 0
+python3 -B "$s/kv_residual.py" score "$D/capture" "$D/encoded" 3072 > "$D/source.json"
+python3 -B "$s/kv_value.py" fit "$D/capture" "$D/encoded" "$D/source.json" "$D/mixed" \
+  --recipe 4,8,2,1,8/4,25,4,1,8/4,40,4,1,8 \
+  --recipe 4,8,2,0/4,25,4,0/4,40,4,0 \
+  --recipe 4,8,2,1,8/4,15,3,1,8/4,20,4,1,8 \
+  --recipe 4,5,1,1,8/4,8,2,1,8/4,10,2,1,8
+python3 -B "$s/kv_value.py" score "$D/capture" "$D/encoded" "$D/source.json" "$D/mixed" \
+  --emit "$D/replay" > "$D/values.json"
+scripts/run_safe.sh "$D/kv_attention_replay" 240 16000 \
+  "$D/replay/n4d8e2s1r8_n4d25e4s1r8_n4d40e4s1r8" --batches 320 --reps 3
+```
+
+The scoring phase decodes the mixed bytes with the corresponding P8
+donor and checks prefix identity. `steps_vs_p8` exposes regressions
+hidden by `within_budget`. Metal replay consumes reconstructed FP16
+buffers. On the C++ prompt, 29 of 42 samples passed the preceding idle,
+frequency, coverage and utilization checks. Best GPU time per attention
+call was 97.67 µs at 1,394 MHz for P8 and 98.19 µs at 1,392 MHz for the
+selected profile. Both use the same kernel. The timings exclude fitting
+and decoding, and establish no end-to-end speedup.
+
 ## Prefill acceptance criteria
 
 Compare repeated warm end-to-end prefill latency on the same BF16 file, IDs,

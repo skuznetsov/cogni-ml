@@ -18,16 +18,27 @@ private SLOT_KV_BYTES      = CONTEXT.to_i64 * KV_BYTES_PER_TOKEN
 private class KVPairCapture
   @queries = {} of Int32 => DoryView
   @outputs = {} of Int32 => DoryView
+  @calibration_queries = {} of Int32 => DoryView
+  @calibration_outputs = {} of Int32 => DoryView
+  @calibration_hits = {} of Int32 => Array(Int32)
   @step : Int32? = nil
   @completed = 0
   @hits = {} of Int32 => Int32
+  @calibration_active = false
 
-  def initialize(@steps : Int32)
+  def initialize(@steps : Int32, @calibration_steps : Int32, @calibration_start : Int32)
     SLOT_IDS.each do |slot|
       byte_count = @steps.to_i64 * WIDTH * sizeof(Float32)
       @queries[slot] = DoryView.new(ML::MetalBuffer.new(byte_count, ML::StorageMode::Shared))
       @outputs[slot] = DoryView.new(ML::MetalBuffer.new(byte_count, ML::StorageMode::Shared))
+      if @calibration_steps > 0
+        calibration_bytes = @calibration_steps.to_i64 * WIDTH * sizeof(Float32)
+        @calibration_queries[slot] = DoryView.new(ML::MetalBuffer.new(calibration_bytes, ML::StorageMode::Shared))
+        @calibration_outputs[slot] = DoryView.new(ML::MetalBuffer.new(calibration_bytes, ML::StorageMode::Shared))
+        @calibration_hits[slot] = Array.new(@calibration_steps, 0)
+      end
     end
+    @calibration_active = @calibration_steps > 0
   end
 
   def begin_step(step : Int32) : Nil
@@ -52,26 +63,54 @@ private class KVPairCapture
     @hits.clear
   end
 
-  def record(op : DoryOps, slot : Int32, q : DoryRows, output : DoryRows) : Nil
-    step = @step
-    return unless step
+  def finish_calibration : Nil
+    return unless @calibration_active
+    SLOT_IDS.each do |slot|
+      hits = @calibration_hits[slot]
+      unless hits.all? { |count| count == 1 }
+        missing = hits.each_index.select { |index| hits[index] == 0 }
+        duplicated = hits.each_index.select { |index| hits[index] > 1 }
+        raise "Incomplete or duplicated calibration visits for slot #{slot}: missing=#{missing}, duplicated=#{duplicated}"
+      end
+    end
+    @calibration_active = false
+  end
+
+  def record(op : DoryOps, slot : Int32, q : DoryRows, output : DoryRows, pos : Int32) : Nil
     return unless SLOT_IDS.includes?(slot)
-    unless q.count == 1 && output.count == 1 && q.width == WIDTH && output.width == WIDTH &&
+    unless q.count == output.count && q.width == WIDTH && output.width == WIDTH &&
            q.stride >= WIDTH && output.stride >= WIDTH
       raise "Unexpected Dory2 Q/output shape for slot #{slot}: q=#{q.count}x#{q.width}/#{q.stride}, " \
             "out=#{output.count}x#{output.width}/#{output.stride}"
     end
-    q_row, output_row = q[0], output[0]
-    unless q_row.size == WIDTH * sizeof(Float32) && output_row.size == WIDTH * sizeof(Float32)
-      raise "Dory2 Q/output row views do not contain #{WIDTH} FP32 values for slot #{slot}"
+
+    if step = @step
+      unless q.count == 1
+        raise "Expected one attention row during teacher-forced capture for slot #{slot}, got #{q.count}"
+      end
+      expected_pos = CONTEXT - @steps + step
+      raise "Unexpected teacher-forced position #{pos}, expected #{expected_pos}" unless pos == expected_pos
+      unless @hits[slot]?.nil?
+        raise "Duplicate Dory2 attention visit for slot #{slot} at capture step #{step}"
+      end
+      copy_row(op, @queries[slot].slice(step * WIDTH, WIDTH), q[0], slot, "Q")
+      copy_row(op, @outputs[slot].slice(step * WIDTH, WIDTH), output[0], slot, "output")
+      @hits[slot] = 1
     end
-    unless @hits[slot]?.nil?
-      raise "Duplicate Dory2 attention visit for slot #{slot} at capture step #{step}"
+
+    return unless @calibration_active
+    q.count.times do |row|
+      index = pos + row - @calibration_start
+      next unless index.in?(0...@calibration_steps)
+      hits = @calibration_hits[slot]
+      unless hits[index] == 0
+        raise "Duplicate Dory2 calibration visit for slot #{slot} at position #{pos + row}"
+      end
+      offset = index * WIDTH
+      copy_row(op, @calibration_queries[slot].slice(offset, WIDTH), q[row], slot, "calibration Q")
+      copy_row(op, @calibration_outputs[slot].slice(offset, WIDTH), output[row], slot, "calibration output")
+      hits[index] = 1
     end
-    offset = step * WIDTH
-    op.map("dory2_copy", @queries[slot].slice(offset, WIDTH), q_row)
-    op.map("dory2_copy", @outputs[slot].slice(offset, WIDTH), output_row)
-    @hits[slot] = 1
   end
 
   def complete? : Bool
@@ -86,6 +125,14 @@ private class KVPairCapture
     bytes(@outputs[slot])
   end
 
+  def calibration_query_bytes(slot : Int32) : Bytes
+    bytes(@calibration_queries[slot])
+  end
+
+  def calibration_output_bytes(slot : Int32) : Bytes
+    bytes(@calibration_outputs[slot])
+  end
+
   def validate_finite! : Nil
     raise "KV pair capture is incomplete" unless complete?
     SLOT_IDS.each do |slot|
@@ -96,14 +143,37 @@ private class KVPairCapture
           raise "Nonfinite #{name} value for slot #{slot} at #{index}" unless values[index].finite?
         end
       end
+      if @calibration_steps > 0
+        unless !@calibration_active && @calibration_hits[slot].all? { |count| count == 1 }
+          raise "KV pair calibration is incomplete for slot #{slot}"
+        end
+        [{"cal.q", @calibration_queries[slot]}, {"cal.out", @calibration_outputs[slot]}].each do |name, view|
+          values = view.buffer.contents.as(Float32*)
+          count = @calibration_steps * WIDTH
+          count.times do |index|
+            raise "Nonfinite #{name} value for slot #{slot} at #{index}" unless values[index].finite?
+          end
+        end
+      end
     end
   end
 
   def close : Nil
     @queries.each_value { |view| view.buffer.release }
     @outputs.each_value { |view| view.buffer.release }
+    @calibration_queries.each_value { |view| view.buffer.release }
+    @calibration_outputs.each_value { |view| view.buffer.release }
     @queries.clear
     @outputs.clear
+    @calibration_queries.clear
+    @calibration_outputs.clear
+  end
+
+  private def copy_row(op : DoryOps, destination : DoryView, source : DoryView, slot : Int32, name : String) : Nil
+    unless source.size == WIDTH * sizeof(Float32) && destination.size == WIDTH * sizeof(Float32)
+      raise "Dory2 #{name} row views do not contain #{WIDTH} FP32 values for slot #{slot}"
+    end
+    op.map("dory2_copy", destination, source)
   end
 
   private def bytes(view : DoryView) : Bytes
@@ -127,7 +197,7 @@ module ML::Dory2::Metal
     # and pre-W_o attention output rows into the fixture buffers.
     private def attend(op : Ops, slot : Int32, q : Rows, k : Rows, v : Rows, pos : Int32, output : Rows) : Nil
       op.attention(q, k, v, @kv[slot], pos, output, @scratch[:workspace])
-      @kv_pair_capture.try &.record(op, slot, q, output)
+      @kv_pair_capture.try &.record(op, slot, q, output, pos)
     end
   end
 end
@@ -166,10 +236,19 @@ private def check_kv_finite!(bytes : Bytes, slot : Int32) : Nil
   end
 end
 
-abort "Usage: capture_kv_pairs IDS_FILE OUTPUT_DIR STEPS" unless ARGV.size == 3
+abort "Usage: capture_kv_pairs IDS_FILE OUTPUT_DIR STEPS [--calibration N]" unless ARGV.size == 3 || ARGV.size == 5
 steps = ARGV[2].to_i?
 abort "STEPS must be 12 or 16" unless steps && steps.in?(12, 16)
 steps = steps.not_nil!
+prefix_count = CONTEXT - steps
+calibration_steps = 0
+if ARGV.size == 5
+  abort "Expected trailing --calibration N" unless ARGV[3] == "--calibration"
+  parsed_calibration = ARGV[4].to_i?
+  abort "CALIBRATION must be an integer in 1..#{prefix_count}" unless parsed_calibration && parsed_calibration.in?(1..prefix_count)
+  calibration_steps = parsed_calibration.not_nil!
+end
+calibration_start = prefix_count - calibration_steps
 raw_ids = File.read(ARGV[0]).strip
 fields = raw_ids.split(',')
 abort "IDS_FILE must contain comma-delimited integer token IDs" if fields.empty? || fields.any? { |field| field.strip.empty? }
@@ -203,11 +282,11 @@ begin
       check_slot_pairs!(slot_metadata)
       raise "Unexpected Dory2 KV slot count: #{session.layout.kv_slots}" if session.layout.kv_slots < 8
 
-      capture = KVPairCapture.new(steps)
+      capture = KVPairCapture.new(steps, calibration_steps, calibration_start)
       session.kv_pair_capture = capture
       begin
-        prefix_count = CONTEXT - steps
         session.append(ids.first(prefix_count))
+        capture.finish_calibration
         captured_logits = [] of Bytes
         steps.times do |step|
           capture.begin_step(step)
@@ -275,6 +354,19 @@ begin
             File.write(out_path, attn_out)
             artifacts["slot#{slot}.q"] = Digest::SHA256.hexdigest(q)
             artifacts["slot#{slot}.out"] = Digest::SHA256.hexdigest(attn_out)
+            if calibration_steps > 0
+              calibration_q = capture.calibration_query_bytes(slot)
+              calibration_out = capture.calibration_output_bytes(slot)
+              expected_bytes = calibration_steps * WIDTH * sizeof(Float32)
+              raise "Wrong calibration Q bytes for slot #{slot}" unless calibration_q.size == expected_bytes
+              raise "Wrong calibration output bytes for slot #{slot}" unless calibration_out.size == expected_bytes
+              calibration_q_path = File.join(staging_dir, "slot#{slot}.cal.q")
+              calibration_out_path = File.join(staging_dir, "slot#{slot}.cal.out")
+              File.write(calibration_q_path, calibration_q)
+              File.write(calibration_out_path, calibration_out)
+              artifacts["slot#{slot}.cal.q"] = Digest::SHA256.hexdigest(calibration_q)
+              artifacts["slot#{slot}.cal.out"] = Digest::SHA256.hexdigest(calibration_out)
+            end
           end
 
           final_logits_sha256 = captured_logits.map { |bytes| Digest::SHA256.hexdigest(bytes) }
@@ -301,6 +393,15 @@ begin
             final_logits_sha256:                       final_logits_sha256,
             artifacts_sha256:                          artifacts,
           }
+          if calibration_steps > 0
+            metadata = metadata.merge({
+              calibration_steps:        calibration_steps,
+              calibration_start:        calibration_start,
+              calibration_dtype:        "float32",
+              calibration_query_shape:  [calibration_steps, 24, 128],
+              calibration_output_shape: [calibration_steps, 24, 128],
+            })
+          end
           File.write(File.join(staging_dir, "metadata.json"), metadata.to_pretty_json)
           File.rename(staging_dir, output_dir)
         ensure
