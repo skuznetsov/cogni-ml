@@ -95,7 +95,10 @@ module ML::Dory2::Metal
     # scratch intact. The shared logits buffer stays stable across checkpoints.
     private def reserve_rows(count : Int32) : Nil
       return if count <= @scratch_rows
-      capacity = count.next_power_of_two
+      resize_scratch(count.next_power_of_two)
+    end
+
+    private def resize_scratch(capacity : Int32) : Nil
       widths = {hidden: 3072, input_h: 3072, state: 3072, loop_input: 3072,
                 norm: 3072, delta: 3072, projected: 3072,
                 adapter: 256, ffn: 12288, alpha: 96, beta: 288,

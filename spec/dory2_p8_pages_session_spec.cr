@@ -8,6 +8,10 @@ require "spec"
     property fail_last = false
     getter captured_slots = 0
 
+    def scratch_bytes : Int64
+      @scratch.values.sum(0_i64, &.size)
+    end
+
     # Force a malformed query view after eight slots have been converted.
     # The dense prompt and all original KV must still be usable on failure.
     private def freeze_pages(rows : Int32, query_rows : Int32, percent : Int32, uniform : Bool,
@@ -76,7 +80,10 @@ require "spec"
               expect_raises(ArgumentError) { session.append_and_freeze_p8_pages!(prompt, 16, uniform: true, key_ranking: :raw) }
               expect_raises(ArgumentError) { session.append_and_freeze_p8_pages!(prompt, 16, reconstruction_percent: 50, key_ranking: :squared_probability) }
               session.position.should eq(0)
+              decode_bytes = session.scratch_bytes
               session.append(prompt.first(32))
+              prefill_excess = session.scratch_bytes - decode_bytes
+              prefill_excess.should be > 0
               session.save_checkpoint
               expect_raises(IO::Error) { session.append_and_freeze_p8_pages!(prompt[32..], 16) }
               session.restore_checkpoint
@@ -89,7 +96,8 @@ require "spec"
               dense.position.should eq(195)
               dense.cold_rows.should eq(0)
               dense.wide_pages.should be_empty
-              ML::MetalBuffer.stats[:live_bytes].should eq(dense_before)
+              dense.scratch_bytes.should eq(decode_bytes)
+              ML::MetalBuffer.stats[:live_bytes].should eq(dense_before - prefill_excess)
               ref_logits = dense.logits
               expected = (0...ref_logits.size).max_by { |i| ref_logits[i] }
               before = ML::MetalBuffer.stats[:live_bytes]
@@ -106,7 +114,8 @@ require "spec"
               expected_bytes = 1024_i64 + 9_i64 * (4096 + 32 + 160 * 2304 + (context - 160) * 4096)
               expected_bytes += plans.sum(&.size) * 32 * 256
               session.kv_bytes.should eq(expected_bytes)
-              ML::MetalBuffer.stats[:live_bytes].should eq(before - dense_bytes + expected_bytes)
+              session.scratch_bytes.should eq(decode_bytes)
+              ML::MetalBuffer.stats[:live_bytes].should eq(before - prefill_excess - dense_bytes + expected_bytes)
               session.copy_decoded_to(dense)
               expect_raises(IO::Error) { session.reset }
               expect_raises(IO::Error) { session.append_and_freeze_p8_pages!([1], 16) }
@@ -183,10 +192,10 @@ require "spec"
           [false, true].each do |keys_only|
             failed = PageTestSession.new(weights, 2, context)
             begin
-              # Reserve the same prefill scratch before measuring rollback.
+              # Rollback retains the dense prefix with the original decode arena.
+              before = ML::MetalBuffer.stats[:live_bytes]
               failed.append(prompt.first(32))
               failed.fail_last = true
-              before = ML::MetalBuffer.stats[:live_bytes]
               expected_error = keys_only ? /projected-K views/ : /query reconstruction views/
               expect_raises(ArgumentError, expected_error) do
                 if keys_only
@@ -208,6 +217,57 @@ require "spec"
             end
           end
           ML::MetalBuffer.stats[:live_bytes].should eq(baseline)
+        ensure
+          weights.close
+        end
+      ensure
+        lease.close
+      end
+    end
+
+    it "regrows prefill scratch after a late freeze failure and preserves dense replay" do
+      path = ENV["DORY2_Q4_GGUF"]?
+      pending!("Set DORY2_GPU_TESTS=1 and DORY2_Q4_GGUF") unless path && ENV["DORY2_GPU_TESTS"]? == "1"
+      lease = ML::Metal::ProcessLease.acquire
+      begin
+        pending!("Metal device unavailable") unless ML::Metal::Device.init!
+        weights = ML::Dory2::Metal::Weights.new(path.not_nil!)
+        begin
+          context = 224
+          prompt = Array(Int32).new(195) { |i| (i * 193 + 7) % 131072 }
+          continuation = Array(Int32).new(17) { |i| (i * 317 + 91) % 131072 }
+          dense = PageTestSession.new(weights, 2, context)
+          begin
+            failed = PageTestSession.new(weights, 2, context)
+            begin
+              dense.append(prompt, chunk: 32)
+              initial_bytes = failed.scratch_bytes
+              failed.append(prompt.first(32), chunk: 32)
+              prefill_scratch_bytes = failed.scratch_bytes
+              failed.fail_last = true
+
+              expect_raises(ArgumentError, /calibration views/) do
+                failed.append_and_freeze_p8_pages!(prompt[32..], 16, chunk: 32, wide_percent: 40)
+              end
+
+              failed.position.should eq(prompt.size)
+              failed.cold_rows.should eq(0)
+              failed.wide_pages.should be_empty
+              failed.scratch_bytes.should eq(initial_bytes)
+              failed.scratch_bytes.should be < prefill_scratch_bytes
+              failed.logits.should eq(dense.logits)
+
+              failed_next = failed.append(continuation, chunk: continuation.size)
+              dense_next = dense.append(continuation, chunk: continuation.size)
+              failed_next.should eq(dense_next)
+              failed.scratch_bytes.should eq(prefill_scratch_bytes)
+              failed.logits.should eq(dense.logits)
+            ensure
+              failed.close
+            end
+          ensure
+            dense.close
+          end
         ensure
           weights.close
         end

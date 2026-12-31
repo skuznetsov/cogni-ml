@@ -10,15 +10,14 @@
 #define DORY2_P8_PAGES_COMPACT_V_OFFSET 1152u
 #define DORY2_P8_PAGES_WIDE_V_OFFSET 1280u
 
-// Runtime stride selection lets a single 256-key block traverse mixed pages.
-// Each page entry is uniform across all lanes of the active SIMD group.
-static inline half4 dory2_p8_pages_unpack_lane(device const uchar *packed,
+// Wide pages need a distinct decoder because their correction payload stores
+// FP16 values instead of Compact's high bytes. Keep the page-format branch in
+// the caller, outside its row loop.
+static inline half4 dory2_p8_pages_unpack_wide(device const uchar *packed,
                                                uint word,
                                                threadgroup const float *levels,
-                                               uint lane,
-                                               bool wide) {
+                                               uint lane) {
     #pragma METAL fp contract(off)
-    if (!wide) return dory2_p8_unpack_lane(packed, word, levels, lane);
     const uint4 header = *((device const uint4 *)(packed + 128u));
     const float2 moments = as_type<float2>(header.xy);
     const float4 level = float4(levels[word & 255u],
@@ -46,24 +45,8 @@ static inline half4 dory2_p8_pages_unpack_lane(device const uchar *packed,
     return as_type<half4>(bits);
 }
 
-static inline void dory2_p8_pages_consume(float4 query0,
-                                           float4 query1,
-                                           float4 query2,
-                                           device const uchar *record,
-                                           threadgroup const float *levels,
-                                           uint kv_head,
-                                           uint lane,
-                                           bool wide,
-                                           thread Dory2P8State &state) {
-    const uint head_bytes = wide ? DORY2_P8_PAGES_WIDE_HEAD_BYTES : DORY2_P8_PAGES_COMPACT_HEAD_BYTES;
-    const uint v_offset = wide ? DORY2_P8_PAGES_WIDE_V_OFFSET : DORY2_P8_PAGES_COMPACT_V_OFFSET;
-    const device uchar *key_head = record + kv_head * head_bytes;
-    const device uchar *value_head = record + v_offset + kv_head * head_bytes;
-    const uint key_word = ((device const uint *)key_head)[lane];
-    const uint value_word = ((device const uint *)value_head)[lane];
-    const float4 key = float4(dory2_p8_pages_unpack_lane(key_head, key_word, levels, lane, wide));
-    const float4 value = float4(dory2_p8_pages_unpack_lane(value_head, value_word, levels, lane, wide));
-    dory2_p8_step(query0, query1, query2, key, value, lane, state);
+static inline uint2 dory2_p8_pages_wide_codes(device const uchar *row, uint lane) {
+    return uint2(dory2_p8_word(row, lane), dory2_p8_word(row + DORY2_P8_PAGES_WIDE_V_OFFSET, lane));
 }
 
 // One SIMD group per (KV head, split part, 256-key block), matching the
@@ -87,8 +70,11 @@ kernel void dory2_attention_p8_pages_split(
     const uint end = min(begin + 256u, count * (part + 1u) / dory2_attention_parts);
     if (begin >= end) return;
 
+    const uint cold_end = min(end, cold_rows);
     threadgroup float levels[256];
-    dory2_p8_stage_levels(source_levels, levels, lane);
+    // This condition is group-uniform. Hot-only groups never consume levels,
+    // so they can skip both the table reads and the staging barrier.
+    if (begin < cold_end) dory2_p8_stage_levels(source_levels, levels, lane);
     const uint h = kv_head * 3u;
     const uint qbase = h * 32u + lane;
     const float4 query0 = q[qbase];
@@ -98,30 +84,48 @@ kernel void dory2_attention_p8_pages_split(
         float4(0.0f), float4(0.0f), float4(0.0f), -INFINITY, 0.0f
     };
 
-    const uint cold_end = min(end, cold_rows);
     uint t = begin;
+    if (t == 0u && cold_end != 0u) {
+        // Page zero reserves a dummy packed row for this exact FP16 header.
+        const device half4 *header = (device const half4 *)packed;
+        const float4 key = float4(header[kv_head * 32u + lane]);
+        const float4 value = float4(header[8u * 32u + kv_head * 32u + lane]);
+        dory2_p8_step(query0, query1, query2, key, value, lane, state);
+        ++t;
+    }
+    const device uint *directory = (device const uint *)(packed + DORY2_P8_PAGES_HEADER_BYTES);
     while (t < cold_end) {
-        if (t == 0u) {
-            // The first native row is preserved bit-for-bit in the header;
-            // page 0's record at this slot is a dummy and must not be read.
-            const device half4 *header = (device const half4 *)packed;
-            const float4 key = float4(header[kv_head * 32u + lane]);
-            const float4 value = float4(header[8u * 32u + kv_head * 32u + lane]);
-            dory2_p8_step(query0, query1, query2, key, value, lane, state);
-            ++t;
-            continue;
-        }
-
         const uint page = t >> 5u;
-        const device uint *directory = (device const uint *)(packed + DORY2_P8_PAGES_HEADER_BYTES);
         const uint entry = directory[page];
-        const bool wide = (entry & 1u) != 0u;
-        const uint row_bytes = wide ? DORY2_P8_PAGES_WIDE_ROW_BYTES : DORY2_P8_PAGES_COMPACT_ROW_BYTES;
         const device uchar *page_base = packed + (entry & ~1u);
         const uint page_end = min(cold_end, (page + 1u) * 32u);
-        for (; t < page_end; ++t) {
-            const device uchar *record = page_base + (t & 31u) * row_bytes;
-            dory2_p8_pages_consume(query0, query1, query2, record, levels, kv_head, lane, wide, state);
+        if ((entry & 1u) != 0u) {
+            const device uchar *row = page_base + (t & 31u) * DORY2_P8_PAGES_WIDE_ROW_BYTES +
+                                      kv_head * DORY2_P8_PAGES_WIDE_HEAD_BYTES;
+            uint2 codes = dory2_p8_pages_wide_codes(row, lane);
+            for (; t < page_end; ++t) {
+                const uint advance = t + 1u < page_end ? DORY2_P8_PAGES_WIDE_ROW_BYTES : 0u;
+                const uint2 next = dory2_p8_pages_wide_codes(row + advance, lane);
+                const float4 key = float4(dory2_p8_pages_unpack_wide(row, codes.x, levels, lane));
+                const float4 value = float4(dory2_p8_pages_unpack_wide(
+                    row + DORY2_P8_PAGES_WIDE_V_OFFSET, codes.y, levels, lane));
+                dory2_p8_step(query0, query1, query2, key, value, lane, state);
+                codes = next;
+                row += advance;
+            }
+        } else {
+            // Reuse the Compact decoder. Look ahead only within this page:
+            // the next directory entry can change stride or end the stream.
+            const device uchar *row = page_base + (t & 31u) * DORY2_P8_PAGES_COMPACT_ROW_BYTES +
+                                      kv_head * DORY2_P8_PAGES_COMPACT_HEAD_BYTES;
+            uint2 codes = dory2_p8_codes(row, lane);
+            for (; t < page_end; ++t) {
+                const uint advance = t + 1u < page_end ? DORY2_P8_PAGES_COMPACT_ROW_BYTES : 0u;
+                const uint2 next = dory2_p8_codes(row + advance, lane);
+                dory2_p8_consume(query0, query1, query2, row, codes, levels, lane, state);
+                codes = next;
+                row += advance;
+            }
         }
     }
 
@@ -172,7 +176,8 @@ kernel void dory2_p8_pages_unpack(
         const device uchar *record = packed + (entry & ~1u) + group.z * row_bytes;
         const device uchar *head = record + (is_value ? v_offset : 0u) + kv_head * head_bytes;
         const uint word = ((device const uint *)head)[lane];
-        reconstructed = dory2_p8_pages_unpack_lane(head, word, levels, lane, wide);
+        reconstructed = wide ? dory2_p8_pages_unpack_wide(head, word, levels, lane)
+                             : dory2_p8_unpack_lane(head, word, levels, lane);
     }
     out[(size_t)row * 512u + vector * 32u + lane] = reconstructed;
 }

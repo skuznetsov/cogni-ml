@@ -41,6 +41,17 @@ require "spec"
           candidates.mandatory.should eq([1])
           {[1], [0, 1, 2], [1, 2]}.each do |plan|
             expected = CandidateCodec.pack(source, plan)
+            if plan == [1, 2]
+              # The final mixed stream must still be exact when both
+              # decoded ranking views have already been retired.
+              scored = ML::MetalBuffer.stats[:live_bytes]
+              candidates.release_score_buffers!
+              candidates.release_score_buffers!
+              expect_raises(IO::Error, /released/) { candidates.base }
+              expect_raises(IO::Error, /released/) { candidates.wide }
+              ML::MetalBuffer.stats[:live_bytes].should eq(scored - 2 * original.size)
+              ML::MetalBuffer.stats[:live_bytes].should eq(before + CandidateGPU.packed_working_bytes(rows))
+            end
             actual = candidates.assemble(plan)
             begin
               bytes = Bytes.new(actual.buffer.contents.as(UInt8*) + actual.offset, actual.size.to_i32)

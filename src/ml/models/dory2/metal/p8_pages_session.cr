@@ -78,6 +78,10 @@ module ML::Dory2::Metal
         next_id = append(ids, chunk)
         raise IO::Error.new("Incomplete Dory2 page calibration") unless @hits.all? { |count| count == query_rows }
         started = Time.instant
+        # All prefill commands have drained. Only single-row decode follows
+        # a successful freeze. On failure dense append can grow the arena
+        # again, with the same logits, recurrent state and original KV.
+        resize_scratch(8) if @scratch_rows > 8
         freeze_pages(rows, query_rows, wide_percent, uniform, reconstruction_percent, stratified, query_weighted, key_ranking)
         @freeze_seconds = (Time.instant - started).total_seconds
         next_id
@@ -140,8 +144,15 @@ module ML::Dory2::Metal
                              else
                                PagedP8Score.reconstruction_working_bytes(rows)
                              end
-      needed = @kv.size * (maximum + hot_bytes) + 1024 +
-               PagedP8Candidates.working_bytes(rows) + Math.max(attention_bytes, reconstruction_bytes)
+      slots = @kv.size.to_i64
+      earlier_prefixes_and_hot = Math.max(slots - 1_i64, 0_i64) * maximum + slots * hot_bytes
+      score_bytes = PagedP8Candidates.score_working_bytes(rows)
+      packed_bytes = PagedP8Candidates.packed_working_bytes(rows)
+      score_scratch = Math.max(attention_bytes, reconstruction_bytes)
+      candidate_peak = earlier_prefixes_and_hot + PagedP8Candidates.working_bytes(rows)
+      selection_peak = earlier_prefixes_and_hot + packed_bytes + score_bytes + score_scratch
+      assembly_peak = slots * (maximum + hot_bytes) + packed_bytes
+      needed = 1024 + Math.max(candidate_peak, Math.max(selection_peak, assembly_peak))
       if needed > device.recommended_working_set_size - device.current_allocated_size
         raise IO::Error.new("Insufficient Metal working set for Dory2 page conversion")
       end
@@ -165,6 +176,7 @@ module ML::Dory2::Metal
             started = Time.instant
             plan = select_pages(slot, index, candidates, percent, uniform, reconstruction_percent, stratified, query_weighted, key_ranking)
             selection += Time.instant - started
+            candidates.release_score_buffers!
             prefix = PagedP8Prefix.new(candidates, plan)
             fresh << prefix.packed.buffer
             prefixes << prefix

@@ -2771,6 +2771,110 @@ command GPU time by factors of 1.62 and 1.89 respectively. Those shares
 are diagnostic only. Recheck both throughput and attribution under load
 on external power before choosing a faster default.
 
+### Working set during paged P8 conversion
+
+After the last prefill command completes, the paged session shrinks its
+scratch arena from up to 2,048 rows to eight. Logits, the
+captured calibration queries, recurrent state and original FP16 KV stay
+live. A failed conversion can still continue in dense mode and grow the
+arena again. The regression test forces a failure in slot nine, checks
+the prompt logits and appends another 17 rows against a dense control.
+
+The two decoded candidate buffers now start after native packing and
+end after page scoring. Assembly reads only the packed candidates and
+the exact first row. The working-set check takes the largest concurrent
+allocation across packing, dispatch, scoring and assembly, including
+earlier slots, hot tails and the shared table. The session publishes all
+nine prefixes together.
+
+With the same queued `pages10` settings and prompts as above, fresh M2 Max
+processes gave these Metal buffer counters against revision `78540346`.
+Peak covers prefill through freeze, before diagnostic unpacking. Live
+is measured after the warmup replay. Neither measures physical residency.
+
+| Evaluation IDs | KV MiB, both | Old / new peak MiB | Old / new live MiB |
+|---|---:|---:|---:|
+| Russian 4,096 | 101.43 | 4,067.37 / 3,887.55 | 3,837.60 / 3,459.20 |
+| C++ 16,384 | 347.12 | 4,870.77 / 4,492.37 | 4,083.28 / 3,704.88 |
+
+Both prompts reproduced the original page plans and every packed and
+decoded slot digest, prefill and suffix logits, 128 greedy successors
+and final logits. Against the saved FP16 KV controls, each retained all
+128 successors and all 16 held-out top-1 predictions, with the same
+nonzero KL reported above. This comparison uses the same Q4_K_M weights.
+
+### Replaying Compact and Wide attention
+
+The split kernel handles the exact FP16 row separately and selects a
+decoder once per page segment. Both decoders load the next row's K and V
+codes while consuming the current pair. The lookahead stops at the
+earlier of the page and split ends. Wide reads its eight FP16 corrections
+with one aligned 16-byte load. Hot-only groups skip the level table and
+its barrier. FP32 reconstruction, the order of attention updates and the
+fold are unchanged.
+
+Build [profile_p8_pages](../scripts/dory2_reference/profile_p8_pages.cr)
+in release mode with the same Metal flags. Set `DORY2_Q4_GGUF` and
+`DORY2_G32_GUARD` as for the full decoder benchmark. Use a new output
+directory for each build and capture GPU clocks in parallel.
+
+```sh
+link="$PWD/build/bridge.o -framework Metal -framework Foundation -lc++ -fuse-ld=/usr/bin/ld"
+scripts/run_safe.sh "$(command -v crystal)" 600 11000 build \
+  scripts/dory2_reference/profile_p8_pages.cr --release --link-flags "$link" -o "$RUN/profile_p8_pages"
+scripts/run_safe.sh "$RUN/profile_p8_pages" 600 21000 4096 10 6 "$IDS" "$RUN/replay4"
+```
+
+Arguments are evaluation length including 16 held-out IDs, Wide budget
+in percent, repetitions, IDs and output directory. The probe captures
+the first decode after a real two-pass prefill and replays all nine
+visits at the same position. Each replay overwrites the same KV row.
+The reported microseconds are GPU command time per nine visits, including
+append, split, fold and merge. Each command batches eight replays.
+Before each timed window the probe fills the outputs with NaNs and after
+the window it checks all nine FP32 digests against the captured outputs.
+Compare input digests, first token, page plans and output digests between
+builds in `replay.json`. Use `gpu_clock.summarize` on the raw start and
+end times divided by 1e6, with `include_utilization=True`. Discard invalid
+windows, coverage or GPU utilization below 70%, and active clocks below
+1,370 MHz. Use the smallest eligible time per build. Report queued token
+throughput separately with `bench_p8_pages`.
+
+The M2 Max runs used three fresh GPU load readings at or below 10%
+before each process, prefill and measured window. The mixed 4K plan had
+90 Wide pages out of 864 across all nine visits. The 16K plan had 432
+out of 4,320. Both builds reproduced all nine FP32 output digests on
+both inputs.
+
+The Wide budget is a ceiling on optional upgrades. At 100% the 4K
+selector chose 623 of 864 pages because only positive gains qualified.
+This mix exposed a regression hidden by the 10% plan. With lookahead
+only on Compact, two conditional eight-byte Wide loads took 3,469.216 µs
+at 1,390.5 MHz. Restoring one unconditional 16-byte load brought this to
+2,897.938 µs at 1,391.1 MHz, still above the 2,769.796 µs control at
+1,394.8 MHz. The final kernel also looks ahead on Wide.
+
+The table compares the best eligible GPU times for nine visits on M2 Max,
+including append and reduction. Counts cover the comparison series with
+the final replay driver and the same Q4_K_M checkpoint on both builds.
+The control used the kernels and session from `78540346`.
+
+| Evaluation IDs | Wide pages | Control µs / MHz | Final µs / MHz | Time saved | Eligible control / final |
+|---|---:|---:|---:|---:|---:|
+| 4,096 | 90 / 864 | 2,757.320 / 1,390.1 | 2,249.348 / 1,379.8 | 18.42% | 4 of 6 / 4 of 6 |
+| 4,096 | 623 / 864 | 2,769.796 / 1,394.8 | 2,221.329 / 1,392.4 | 19.80% | 6 of 8 / 7 of 10 |
+| 16,384 | 432 / 4,320 | 3,519.788 / 1,390.3 | 2,954.230 / 1,372.1 | 16.07% | 2 of 8 / 1 of 5 |
+
+The high-budget result includes a repeat after rebuilding the same
+sources. That repeat reached 2,252.266 µs at 1,381.2 MHz. At 16K the
+control qualified only after a longer pause following calibration
+(24 seconds versus nine for the final build). Only one final window
+qualified, so the 16K estimate has limited replication. All nine
+outputs were bitwise identical between builds for each plan. These
+measurements isolate attention and cannot quantify token throughput.
+Neither build produced an eligible 128-token queued generation window
+at either length. The paged mode remains opt-in.
+
 ## Prefill acceptance criteria
 
 Compare repeated warm end-to-end prefill latency on the same BF16 file, IDs,

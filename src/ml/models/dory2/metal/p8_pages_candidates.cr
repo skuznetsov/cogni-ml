@@ -10,9 +10,19 @@ module ML::Dory2::Metal
     private CANDIDATE_SOURCE   = {{ read_file("#{__DIR__}/../../../metal/kernels/dory2/p8_pages_candidates.metal") }}
     private CANDIDATE_PIPELINE = "dory2_p8_candidates"
 
-    getter base : View
-    getter wide : View
+    @base : View?
+    @wide : View?
     @mandatory : Array(Int32)
+
+    def base : View
+      ensure_open!
+      @base || raise IO::Error.new("Dory2 P8 candidate score buffers were released")
+    end
+
+    def wide : View
+      ensure_open!
+      @wide || raise IO::Error.new("Dory2 P8 candidate score buffers were released")
+    end
 
     def mandatory : Array(Int32)
       @mandatory.dup
@@ -35,16 +45,12 @@ module ML::Dory2::Metal
       begin
         compact_buffer = allocate_buffer(@rows.to_i64 * P8Codec::COMPACT_ROW_BYTES)
         wide_buffer = allocate_buffer(@rows.to_i64 * P8Codec::ROW_BYTES)
-        base_buffer = allocate_buffer(@rows.to_i64 * Ops::KV_BYTES_PER_TOKEN)
-        decoded_wide_buffer = allocate_buffer(@rows.to_i64 * Ops::KV_BYTES_PER_TOKEN)
       rescue ex
         close
         raise ex
       end
       @compact = View.new(compact_buffer)
       @wide_packed = View.new(wide_buffer)
-      @base = View.new(base_buffer)
-      @wide = View.new(decoded_wide_buffer)
       begin
         # Row zero is represented only by the exact 4096-byte header.
         suffix = View.new(@source.buffer, @source.offset + HEADER_BYTES, @source.size - HEADER_BYTES)
@@ -55,6 +61,10 @@ module ML::Dory2::Metal
           page_flags = scan_mandatory!(native)
           flags_buffer = ML::MetalBuffer.new(page_flags.size.to_i64 * sizeof(UInt32), ML::StorageMode::Shared)
           flags_buffer.not_nil!.contents.as(UInt32*).copy_from(page_flags.to_unsafe, page_flags.size)
+          # P8Prefix.pack has released its queue and repair staging by return.
+          # Keep the large decode buffers out of that earlier allocation phase.
+          @base = View.new(allocate_buffer(@rows.to_i64 * Ops::KV_BYTES_PER_TOKEN))
+          @wide = View.new(allocate_buffer(@rows.to_i64 * Ops::KV_BYTES_PER_TOKEN))
           dispatch_candidates(native, View.new(flags_buffer.not_nil!))
         ensure
           flags_buffer.try(&.release)
@@ -64,6 +74,22 @@ module ML::Dory2::Metal
         close
         raise ex
       end
+    end
+
+    # Scoring is complete before assembly; its decoded buffers are not needed
+    # by the packer and can be reclaimed before allocating the final stream.
+    def release_score_buffers! : Nil
+      ensure_open!
+      base_view = @base
+      wide_view = @wide
+      return if base_view.nil? && wide_view.nil?
+      base_buffer = base_view.not_nil!.buffer
+      wide_buffer = wide_view.not_nil!.buffer
+      @owned.reject! { |buffer| buffer.same?(base_buffer) || buffer.same?(wide_buffer) }
+      @base = nil
+      @wide = nil
+      base_buffer.release
+      wide_buffer.release
     end
 
     # The returned Shared buffer is owned by the caller and survives close.
@@ -117,16 +143,31 @@ module ML::Dory2::Metal
       end
     end
 
-    # Includes retained candidates, the native Wide4 intermediate, and native
-    # pack workspace. The assembled stream is accounted for by the caller.
+    # Peak of the native pack and candidate dispatch phases. Score scratch and
+    # final assembly are accounted for by the caller using the phase helpers.
     def self.working_bytes(rows : Int32) : Int64
       validate_rows!(rows)
       rows64 = rows.to_i64
       page_count = rows // ROWS_PER_PAGE
-      retained = rows64 * (P8Codec::COMPACT_ROW_BYTES + P8Codec::ROW_BYTES + 2 * Ops::KV_BYTES_PER_TOKEN)
       native = (rows64 - 1) * P8Codec::ROW_BYTES
       flags = page_count.to_i64 * sizeof(UInt32)
-      retained + native + flags + P8Prefix.gpu_working_bytes(rows - 1)
+      packed = packed_working_bytes(rows)
+      decoded = score_working_bytes(rows)
+      pack_phase = packed + native + P8Prefix.gpu_working_bytes(rows - 1)
+      dispatch_phase = packed + decoded + native + flags
+      Math.max(pack_phase, dispatch_phase)
+    end
+
+    # Candidate packed buffers remain live through assembly; decoded buffers
+    # are used only by page scoring.
+    def self.packed_working_bytes(rows : Int32) : Int64
+      validate_rows!(rows)
+      rows.to_i64 * (P8Codec::COMPACT_ROW_BYTES + P8Codec::ROW_BYTES)
+    end
+
+    def self.score_working_bytes(rows : Int32) : Int64
+      validate_rows!(rows)
+      rows.to_i64 * 2 * Ops::KV_BYTES_PER_TOKEN
     end
 
     def close : Nil
@@ -189,8 +230,8 @@ module ML::Dory2::Metal
         flags.bind(encoder, 3)
         @compact.bind(encoder, 4, ML::Metal::BufferAccess::Write)
         @wide_packed.bind(encoder, 5, ML::Metal::BufferAccess::Write)
-        @base.bind(encoder, 6, ML::Metal::BufferAccess::Write)
-        @wide.bind(encoder, 7, ML::Metal::BufferAccess::Write)
+        base.bind(encoder, 6, ML::Metal::BufferAccess::Write)
+        wide.bind(encoder, 7, ML::Metal::BufferAccess::Write)
         encoder.dispatch_threadgroups({16, @rows // ROWS_PER_PAGE, ROWS_PER_PAGE}, {32, 1, 1})
       end
     end
