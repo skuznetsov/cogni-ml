@@ -1,0 +1,74 @@
+"""Rank complete paged decode windows without starting Metal."""
+import unittest
+from unittest.mock import patch
+
+import compare_p8_decoders as comparison
+
+
+def run_info():
+    return dict(steps=128, warmup_steps=32, greedy=list(range(128)), timings=[
+        dict(start_ns=i * 3_000_000_000, end_ns=i * 3_000_000_000 + ms * 10**6,
+             tps=128_000 / ms) for i, ms in enumerate((1600, 1800, 2000), 1)])
+
+
+class TimingTest(unittest.TestCase):
+    def test_real_clock_windows_cannot_be_swapped(self):
+        def arm(start_ms):
+            info = run_info()
+            info['timings'] = [dict(start_ns=start_ms * 10**6, end_ns=(start_ms + 1600) * 10**6, tps=80)]
+            samples = [dict(received_ms=start_ms + ms, elapsed_ns=100_000_000,
+                            idle_ratio=0, freq_hz=1398,
+                            dvfm_states=[dict(freq=1398, used_ns=100_000_000)])
+                       for ms in range(100, 1601, 100)]
+            return info, samples
+
+        a, first = arm(1000)
+        b, second = arm(9000)
+        matched = comparison.paired_timing(a, b, first, second)
+        self.assertEqual(matched['delta_percent'], 0)
+        self.assertEqual(matched['paged']['best']['tps'], 80)
+        self.assertIsNone(comparison.paired_timing(a, b, second, first)['delta_percent'])
+
+    def test_best_complete_eligible_pass(self):
+        clocks = [(1369.99, 14, .95, 99), (1370, 15, .70, 70), (1398, 17, .9, 99)]
+        with patch('gpu_clock.summarize', side_effect=clocks) as summarize:
+            result = comparison.rank_decode(run_info(), [])
+        self.assertEqual((result['eligible'], result['total']), (2, 3))
+        self.assertEqual(result['best']['rep'], 1)
+        self.assertEqual(result['best']['mhz'], 1370)
+        self.assertAlmostEqual(result['best']['tps'], 128 / 1.8)
+        self.assertEqual(summarize.call_args_list[1].args[1:], (6000, 7800))
+
+    def test_no_pair_for_missing_low_coverage_or_low_busy_samples(self):
+        clocks = [None, (1398, 12, .699, 100), (1398, 15, .97, 69.9)]
+        with patch('gpu_clock.summarize', side_effect=clocks * 2):
+            pair = comparison.paired_timing(run_info(), run_info(), [], [])
+        self.assertIsNone(pair['fp16']['best'])
+        self.assertEqual(pair['paged']['eligible'], 0)
+        self.assertIsNone(pair['delta_percent'])
+
+    def test_one_eligible_arm_keeps_its_result_without_a_delta(self):
+        clocks = [(1320, 16, .91, 98)] * 3 + [None, (1372, 15, .9, 95), None]
+        with patch('gpu_clock.summarize', side_effect=clocks):
+            pair = comparison.paired_timing(run_info(), run_info(), [], [])
+        self.assertIsNone(pair['fp16']['best'])
+        self.assertEqual(pair['paged']['best']['rep'], 1)
+        self.assertIsNone(pair['delta_percent'])
+
+    def test_mismatched_history_or_warmup_is_not_a_speed_pair(self):
+        with patch('gpu_clock.summarize', return_value=(1398, 16, .91, 98)):
+            a, b = run_info(), run_info()
+            b['timings'] = b['timings'][2:]
+            self.assertAlmostEqual(comparison.paired_timing(a, b, [], [])['delta_percent'], -20)
+            b['greedy'][-1] += 1
+            self.assertIsNone(comparison.paired_timing(a, b, [], [])['delta_percent'])
+            b['warmup_steps'] = 0
+            with self.assertRaisesRegex(ValueError, 'warmup_steps'):
+                comparison.paired_timing(a, b, [], [])
+
+    def test_reject_bad_wall_time_even_in_an_excluded_pass(self):
+        for change in (dict(tps=800), dict(start_ns=4_500_000_000), dict(end_ns=100)):
+            info = run_info()
+            info['timings'][1].update(change)
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'timing'):
+                comparison.rank_decode(info, [])

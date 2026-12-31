@@ -2,10 +2,12 @@
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
 
 import numpy as np
 
+import gpu_clock
 from kv_projection_logits import compare
 from kv_residual import require
 from kv_value import STEPS, checked
@@ -31,7 +33,39 @@ def check_fields(ref, run, keys):
     require(not differences, f'Unmatched decoder results for {differences}')
 
 
-def score(ids_file, fp16, paged, replays):
+def rank_decode(info, clocks):
+    """Use elapsed time for the whole greedy replay, including host overhead."""
+    eligible = []
+    previous = 0
+    for rep, timing in enumerate(info['timings']):
+        start, end = timing['start_ns'], timing['end_ns']
+        require(type(start) is int and type(end) is int and previous < start < end,
+                f'Invalid decode timing boundaries at rep {rep}')
+        previous = end
+        tps = info['steps'] * 1e9 / (end - start)
+        require(math.isclose(timing['tps'], tps, rel_tol=1e-9),
+                f'Inconsistent decode timing at rep {rep}')
+        clock = gpu_clock.summarize(clocks, start / 1e6, end / 1e6, include_utilization=True)
+        if clock is None:
+            continue
+        mhz, _, coverage, busy = clock
+        if mhz >= 1370 and coverage >= .70 and busy >= 70:
+            eligible.append(dict(rep=rep, tps=tps, mhz=mhz, coverage=coverage, busy_pct=min(100., busy)))
+    return dict(total=len(info['timings']), eligible=len(eligible),
+                best=max(eligible, key=lambda row: row['tps'], default=None))
+
+
+def paired_timing(ref, run, fp16_clocks, paged_clocks):
+    check_fields(ref, run, ('steps', 'warmup_steps'))
+    fp16 = rank_decode(ref, fp16_clocks)
+    paged = rank_decode(run, paged_clocks)
+    delta = None
+    if fp16['best'] and paged['best'] and ref['greedy'] == run['greedy']:
+        delta = 100 * (paged['best']['tps'] / fp16['best']['tps'] - 1)
+    return dict(fp16=fp16, paged=paged, delta_percent=delta)
+
+
+def score(ids_file, fp16, paged, replays, clocks=None):
     ids = list(map(int, ids_file.read_text().strip().split(',')))
     ref, base = load_run(fp16, ids)
     run, logits = load_run(paged, ids)
@@ -47,11 +81,14 @@ def score(ids_file, fp16, paged, replays):
     metrics = compare(base, logits, ids[start:start + STEPS - 1])
     first_difference = next((i for i, pair in enumerate(zip(ref['greedy'], run['greedy']))
                              if pair[0] != pair[1]), run['steps'])
-    return dict(prefix=run['prefix'], mode=run['mode'], steps=run['steps'],
-                exact_paged_replays=len(replays), common_successors=first_difference,
-                top1_rows=sum(metrics['top1_match']), rows=STEPS,
-                mean_kl_nats=float(np.mean(metrics['kl_nats'])),
-                fp16_kv_bytes=ref['kv_bytes'], paged_kv_bytes=run['kv_bytes'])
+    result = dict(prefix=run['prefix'], mode=run['mode'], steps=run['steps'],
+                  exact_paged_replays=len(replays), common_successors=first_difference,
+                  top1_rows=sum(metrics['top1_match']), rows=STEPS,
+                  mean_kl_nats=float(np.mean(metrics['kl_nats'])),
+                  fp16_kv_bytes=ref['kv_bytes'], paged_kv_bytes=run['kv_bytes'])
+    if clocks is not None:
+        result['timing'] = paired_timing(ref, run, *(json.loads(p.read_text()) for p in clocks))
+    return result
 
 
 if __name__ == '__main__':
@@ -61,5 +98,7 @@ if __name__ == '__main__':
     parser.add_argument('paged', type=Path)
     parser.add_argument('replays', type=Path, nargs='*',
                         help='Additional same-policy runs requiring bitwise parity')
+    parser.add_argument('--clocks', nargs=2, type=Path, metavar=('FP16_JSON', 'PAGED_JSON'),
+                        help='Rank whole decode passes using the respective gpu_clock.observe traces')
     args = parser.parse_args()
-    print(json.dumps(score(args.ids, args.fp16, args.paged, args.replays), allow_nan=False))
+    print(json.dumps(score(args.ids, args.fp16, args.paged, args.replays, args.clocks), allow_nan=False))

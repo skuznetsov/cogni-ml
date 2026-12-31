@@ -2875,6 +2875,81 @@ measurements isolate attention and cannot quantify token throughput.
 Neither build produced an eligible 128-token queued generation window
 at either length. The paged mode remains opt-in.
 
+### Full queued generation with Compact and Wide
+
+Use the same release build of `bench_p8_pages` for both modes. Run
+`--decode=queued --warmup` with `fp16` and `pages10` in separate processes,
+each with five repetitions of 128 successors. Use the same `--length`
+and IDs for each pair. Retain the raw JSON array from
+[`gpu_clock.observe`](../scripts/dory2_reference/gpu_clock.py) for each
+process, covering all timed repetitions on the same monotonic clock.
+
+```sh
+python3 -B scripts/dory2_reference/compare_p8_decoders.py \
+  "$IDS" "$RUN/fp16" "$RUN/pages10" \
+  --clocks "$RUN/fp16-clock.json" "$RUN/pages10-clock.json"
+```
+
+The optional clock comparison checks the recorded throughput against
+elapsed wall time and ranks whole repetitions. It requires at least
+1,370 active MHz, 70% sample coverage and 70% GPU utilization. A missing
+eligible arm or different greedy history leaves the speed delta null.
+Check the idle guard separately. Each process, prefill and timed replay
+here followed three fresh GPU utilization readings at or below 10%.
+The measured interval includes both passes and host overhead for every
+successor. It excludes prefill, conversion, the 32-step warmup and checkpoint
+management. The M2 Max ran both modes from revision `f8df6e6a` on AC
+power with Q4_K_M, 21 sparse FFN down matrices and no drafting.
+
+The first series ran FP16 then paged at 4K and paged then FP16 at 16K.
+The second reversed each pair. Untimed pauses before the initial
+post-warmup idle check and subsequent checks were 17 and four seconds,
+then 22 and seven seconds. At 4K each mode qualified in five of ten
+repetitions. FP16 peaked at 74.14 tokens/s at 1,389.1 MHz. Paged reached
+68.89 at 1,370.9 MHz, down 7.08%. A separate check at the same 1,398 MHz
+within the first series gave 74.11 and 68.58 tokens/s respectively.
+
+At 16K only one of ten paged repetitions qualified, at 58.14 tokens/s
+and 1,372.1 MHz. Neither FP16 series qualified. Two further FP16 controls
+tried 42 seconds before the first idle check after warmup and four between
+repetitions, then 0.1 seconds before every check. Of 20 total FP16 windows,
+five failed telemetry validation and all other active clocks were below
+1,370 MHz. There is no qualified 16K speed comparison. The isolated
+attention gains above compare two paged kernels and do not establish
+a speedup over FP16 KV.
+
+The Russian and C++ prompts used Wide for 90 of 864 and 432 of 4,320
+pages respectively. Each retained all 128 greedy successors and
+16 held-out top-1 predictions against FP16 KV. Mean KL was 0.331 and
+5.699 micronats respectively. This checks two trajectories with the
+same quantized weights. The distributions differ.
+
+| Evaluation IDs | FP16 / paged KV MiB | KV saved | FP16 / paged live MiB | FP16 / paged peak MiB |
+|---|---:|---:|---:|---:|
+| 4,096 | 147.94 / 101.43 | 31.44% | 3,884.11 / 3,459.20 | 3,886.70 / 3,887.55 |
+| 16,384 | 579.94 / 347.12 | 40.15% | 4,316.11 / 3,704.88 | 4,318.70 / 4,492.37 |
+
+Live Metal buffer savings include 378.40 MiB from shrinking the paged
+session's scratch arena. Peak through conversion still includes the
+original FP16 KV for rollback. Physical residency can differ.
+The allocation covers the full reserved context. Only the frozen prefix
+gets packed, leaving all unused rows in FP16. For example, reserving
+262,144 rows for the same 16K prompt would still save just 232.82 MiB.
+With 261,120 frozen rows, 816 Wide pages per visit and 1,024 remaining
+FP16 rows, the layout projects to 5,257.44 MiB versus 9,216 MiB of FP16.
+This includes all nine visits, exact first rows, directories and the
+shared table. It is a capacity estimate, without a 256K quality or speed
+measurement.
+
+At that capacity an all-Compact prefix would save only another 57.38 MiB.
+The [earlier P4](#qbit-p4-kv-quality-check) and
+[P6](#qbit-p6-and-p8-kv-quality-checks) codecs would use 2.56 and
+3.68 GiB across the same nine visits with 16 vectors per row, before
+indexing and staging. Those CPU probes expanded back into FP16 and
+changed two and one of 128 decisions on the original 3,968-ID replay.
+The much smaller single-donor estimates above assume reconstruction
+of eight other visits, which had higher held-out attention error.
+
 ## Prefill acceptance criteria
 
 Compare repeated warm end-to-end prefill latency on the same BF16 file, IDs,
