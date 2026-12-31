@@ -93,8 +93,9 @@ describe Dory2Reference::QBitReconstruction do
       plain = original.dup
       kept = original.dup
       base = reconstruction.reconstruct!(Slice.new(plain.to_unsafe, plain.size), 1, 3, 1, 2, precision)
-      size = reconstruction.reconstruct!(Slice.new(kept.to_unsafe, kept.size), 1, 3, 1, 2, precision, keep_outliers: true)
-      size.should eq(base + 2 * 2 + 2 * 3)
+      stats = reconstruction.reconstruct_with_stats!(Slice.new(kept.to_unsafe, kept.size), 1, 3, 1, 2, precision, keep_outliers: true)
+      stats.packed_bytes.should eq(base + 2 * 2 + 2 * 3)
+      stats.tail_exceptions.should eq(2)
       kept.first(128).should eq(original.first(128))
       kept[256, 128].should eq(original[256, 128])
       plain[129].should_not eq(original[129])

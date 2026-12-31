@@ -8,6 +8,8 @@ module Dory2Reference::QBitReconstruction
   HEAD_VALUES = ML::GGUF::Inkling2ColdP4Codec::VALUES
   private alias Gaussian = ML::GGUF::QwenQBitGaussianCodec
 
+  record ReconstructionStats, packed_bytes : Int32, tail_exceptions : Int32
+
   # Each scored row comes after appending an input, so N next-token
   # predictions need N + 1 held-out tokens. The prompt stays nonempty.
   def heldout(ids : Array(Int32), steps : Int32)
@@ -69,12 +71,19 @@ module Dory2Reference::QBitReconstruction
   def reconstruct!(source : Slice(UInt16), rows : Int32, row_heads : Int32,
                    first_head : Int32, heads_per_row : Int32, precision : Int32,
                    *, keep_outliers : Bool = false, refine : Bool = false) : Int32
+    reconstruct_with_stats!(source, rows, row_heads, first_head, heads_per_row, precision,
+      keep_outliers: keep_outliers, refine: refine).packed_bytes
+  end
+
+  def reconstruct_with_stats!(source : Slice(UInt16), rows : Int32, row_heads : Int32,
+                              first_head : Int32, heads_per_row : Int32, precision : Int32,
+                              *, keep_outliers : Bool = false, refine : Bool = false) : ReconstructionStats
     unless rows >= 0 && row_heads > 0 && first_head >= 0 && heads_per_row > 0 &&
            first_head <= row_heads - heads_per_row && precision.in?(4, 6, 8) && !(keep_outliers && precision == 4) &&
            !(refine && (precision != 8 || !keep_outliers))
       raise ArgumentError.new("Invalid QBit reconstruction shape or precision")
     end
-    return 0 if rows == 0
+    return ReconstructionStats.new(0, 0) if rows == 0
 
     if rows.to_i64 * row_heads > source.size // HEAD_VALUES
       raise ArgumentError.new("QBit staging slice is too small")
@@ -89,7 +98,7 @@ module Dory2Reference::QBitReconstruction
         Inkling.encode(half, codes.to_unsafe, heads_per_row)
         Inkling.decode(codes.to_unsafe, half, heads_per_row)
       end
-      return rows * bytes
+      return ReconstructionStats.new(rows * bytes, 0)
     end
 
     count = rows * heads_per_row * HEAD_VALUES
@@ -102,6 +111,7 @@ module Dory2Reference::QBitReconstruction
     encoded = Gaussian.encode(values, block_size: HEAD_VALUES, precision: precision)
     decoded = Gaussian.decode(encoded)
     packed_bytes = encoded.payload.size
+    tail_exceptions = 0
     if keep_outliers
       # Codes mirror around 127/128. The highest numeric code is near zero.
       limit = (0...256).max_of { |raw| Gaussian.reconstruct_raw_code(raw.to_u8, precision).abs }
@@ -141,6 +151,7 @@ module Dory2Reference::QBitReconstruction
             tails += 1
           end
         end
+        tail_exceptions += tails
         packed_bytes += tails * (sizeof(UInt8) + sizeof(UInt16)) # channel and original half
       end
     end
@@ -150,6 +161,6 @@ module Dory2Reference::QBitReconstruction
       index = (row * row_heads + first_head) * HEAD_VALUES + channel
       source[index] = round_f16(value)
     end
-    packed_bytes
+    ReconstructionStats.new(packed_bytes, tail_exceptions)
   end
 end

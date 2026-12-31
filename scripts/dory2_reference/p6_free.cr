@@ -73,11 +73,18 @@ end
 
 private def run_prompt(weights : Dory::Weights, arm : String, prompt : Prompt, output : IO::FileDescriptor) : Nil
   context = prompt.ids.size + prompt.max_new - 1
+  unless context > 0 && context <= Dory::Session::MAX_CONTEXT
+    raise ArgumentError.new("Prompt context exceeds Dory2 capacity")
+  end
   session = ReplayQbitSession.new(weights, 2, context)
   begin
-    raise "Expected #{KV_SLOTS} KV slots, got #{session.slot_count}" if arm == "p6" && session.slot_count != KV_SLOTS
-    cold_rows = arm == "p6" ? Math.max(0, prompt.ids.size - 1024) : 0
+    raise "Expected #{KV_SLOTS} KV slots, got #{session.slot_count}" if arm.in?("p6", "tail", "sink") && session.slot_count != KV_SLOTS
+    cold_end = Math.max(0, prompt.ids.size - 1024)
+    cold_first = arm == "sink" ? 1 : 0
+    cold_rows = arm.in?("p6", "tail", "sink") ? Math.max(0, cold_end - cold_first) : 0
     packed_cold_bytes = 0_i64
+    sink_rows = arm == "sink" ? 1_i32 : 0_i32
+    tail_exceptions = 0_i64
     prefill_prediction = nil.as(Int32?)
     if prompt.holdout == 1
       prefix = prompt.ids[0, prompt.ids.size - 1]
@@ -86,7 +93,11 @@ private def run_prompt(weights : Dory::Weights, arm : String, prompt : Prompt, o
       prefill_prediction = session.append(prompt.ids)
     end
     if arm == "p6" && cold_rows > 0
-      packed_cold_bytes = session.reconstruct_cold!(0, cold_rows, "kv", 6, false)
+      packed_cold_bytes = session.reconstruct_cold!(cold_first, cold_end, "kv", 6, false)
+    elsif arm.in?("tail", "sink") && cold_rows > 0
+      stats = session.reconstruct_cold_with_stats!(cold_first, cold_end, "kv", 6, true)
+      packed_cold_bytes = stats.packed_bytes
+      tail_exceptions = stats.tail_exceptions
     end
 
     next_token = if prompt.holdout == 1
@@ -113,6 +124,10 @@ private def run_prompt(weights : Dory::Weights, arm : String, prompt : Prompt, o
         json.field "holdout", prompt.holdout
         json.field "max_new", prompt.max_new
         json.field "eos", prompt.eos
+        if arm.in?("tail", "sink")
+          json.field "sink_rows", sink_rows
+          json.field "tail_exceptions", tail_exceptions
+        end
       end
     end
     output.puts
@@ -126,7 +141,7 @@ abort "Usage: p6_free MODEL.gguf ARM INPUT.jsonl OUT.jsonl" unless ARGV.size == 
 
 begin
   model, arm, input_path, output_path = ARGV
-  raise ArgumentError.new("ARM must be bf16, fp16 or p6") unless arm.in?("bf16", "fp16", "p6")
+  raise ArgumentError.new("ARM must be bf16, fp16, p6, tail or sink") unless arm.in?("bf16", "fp16", "p6", "tail", "sink")
   prompts = parse_prompts(input_path)
   output = fresh_output(output_path)
   begin

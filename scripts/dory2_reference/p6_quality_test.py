@@ -42,6 +42,40 @@ class QualityTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 index_rows([sample], wrong, 'p6')
 
+    def test_sink_is_excluded_and_tail_counts_match_payload(self):
+        sample = dict(id='sample', ids=[1001] * 1026, max_new=3, eos=True, holdout=1)
+        for arm, sink in [('tail', 0), ('sink', 1)]:
+            heads = (2 - sink) * 9 * 16
+            row = dict(sample, arm=arm, ids=[42, 11], prompt_tokens=1026,
+                       prompt_sha256=prompt_hash(sample['ids']), cold_rows=2 - sink,
+                       sink_rows=sink, tail_exceptions=5, packed_cold_bytes=heads * 106 + 15)
+            self.assertEqual(index_rows([sample], [row], arm)['sample'], row)
+            for change in [dict(sink_rows=1 - sink), dict(cold_rows=0),
+                           dict(tail_exceptions=True), dict(tail_exceptions=4),
+                           dict(tail_exceptions=-1, packed_cold_bytes=heads * 106 - 3),
+                           dict(tail_exceptions=heads * 129, packed_cold_bytes=heads * (106 + 387)),
+                           dict(packed_cold_bytes=heads * 104 + 15)]:
+                with self.assertRaises(ValueError):
+                    index_rows([sample], [dict(row, **change)], arm)
+
+    def test_five_way_pairs_and_fact_grades(self):
+        from p6_quality import TAIL_ARMS
+        fields = [True] * 4
+        outputs = {arm: dict(key=str(i % 2), text=str(i % 2), stopped=True)
+                   for i, arm in enumerate(TAIL_ARMS)}
+        review = [dict(fields=fields, candidates=[dict(key='0'), dict(key='1')])]
+        grades = {str(i): dict(correct=bool(i), fields=[bool(i)] + fields[1:], reason='checked')
+                  for i in (0, 1)}
+        row = dict(kind='rubric', language='en', outputs=outputs)
+        totals = score([row], review, grades, TAIL_ARMS)
+        self.assertEqual(totals['all']['tail_vs']['p6']['fixed'], 1)
+        self.assertEqual(totals['all']['sink_vs']['tail']['introduced'], 1)
+        self.assertEqual(totals['all']['sink_vs']['fp16']['introduced'], 1)
+        self.assertEqual(totals['all']['sink_vs']['bf16']['both_wrong'], 1)
+        self.assertEqual(totals['all']['tail_text_changes']['fp16'], 0)
+        self.assertEqual(totals['prose_fields']['sink_vs']['tail']['both_correct'], 3)
+        self.assertEqual(totals['prose_fields']['sink_vs']['tail']['introduced'], 1)
+
     def test_terminal_stop_only(self):
         class Tokens:
             def decode(self, ids, skip_special_tokens):

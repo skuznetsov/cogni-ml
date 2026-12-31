@@ -8,6 +8,7 @@ from collections import Counter
 from pathlib import Path
 
 ARMS = ('bf16', 'fp16', 'p6')
+TAIL_ARMS = (*ARMS, 'tail', 'sink')
 STOP = (2, 11)
 HOT = 1024
 
@@ -68,18 +69,26 @@ def decode(tokenizer, row):
 
 
 def index_rows(samples, rows, arm):
-    if arm not in ARMS or not samples or len(samples) != len(rows):
+    if arm not in TAIL_ARMS or not samples or len(samples) != len(rows):
         raise ValueError(f'incomplete or unknown arm {arm}')
     indexed = {}
     for sample, row in zip(samples, rows):
         case = sample['id']
         n = len(sample['ids'])
-        cold = n - HOT if arm == 'p6' else 0
+        sink = int(arm == 'sink')
+        cold = n - HOT - sink if arm in TAIL_ARMS[2:] else 0
+        heads = cold * 9 * 16  # Nine slots, eight K and eight V heads per row.
         metadata = dict(arm=arm, id=case, prompt_tokens=n, cold_rows=cold,
-                        packed_cold_bytes=cold * 9 * 16 * 104,
+                        packed_cold_bytes=heads * 104,
                         prompt_sha256=prompt_hash(sample['ids']),
                         **{k: sample[k] for k in ('holdout', 'eos', 'max_new')})
-        if case in indexed or n <= HOT or any(
+        if arm in ('tail', 'sink'):
+            count = row.get('tail_exceptions')
+            if type(count) is not int or not 0 <= count <= heads * 128:
+                raise ValueError(f'{arm} {case}: invalid exception count')
+            # UInt16 count per head and one UInt8 channel + FP16 value per exception.
+            metadata.update(sink_rows=sink, packed_cold_bytes=heads * 106 + count * 3)
+        if case in indexed or n <= HOT + sink or any(
                 type(row.get(k)) is not type(v) or row[k] != v for k, v in metadata.items()):
             raise ValueError(f'{arm} {case}: mismatched run')
         ids = row['ids']
@@ -112,14 +121,22 @@ def manifest(root, tokenizer_path):
             (root / 'inputs.jsonl', root / 'keys.jsonl', tokenizer_path)}
 
 
-def prepare(root, tokenizer, tokenizer_path, extended=False):
-    import p6_tasks
-    import p6_prose
+def prepare(root, tokenizer, tokenizer_path, extended=False, fresh=False):
+    if fresh:
+        import p6_fresh
+        import p6_fresh_prose
 
-    tasks = p6_tasks.tasks(tokenizer, extended=extended)
-    if not extended:
-        tasks.extend(p6_prose.tasks(tokenizer))
-    if (len(tasks) != (6 if extended else 38)
+        tasks = p6_fresh.tasks(tokenizer) + p6_fresh_prose.tasks(tokenizer)
+        expected_size = 24
+    else:
+        import p6_tasks
+        import p6_prose
+
+        tasks = p6_tasks.tasks(tokenizer, extended=extended)
+        if not extended:
+            tasks.extend(p6_prose.tasks(tokenizer))
+        expected_size = 6 if extended else 38
+    if (len(tasks) != expected_size
             or sum(t['kind'] == 'rubric' for t in tasks) != (0 if extended else 8)
             or any(len({t[k] for t in tasks}) != len(tasks) for k in ('id', 'prompt'))):
         raise ValueError('unexpected task inventory')
@@ -146,7 +163,7 @@ def prepare(root, tokenizer, tokenizer_path, extended=False):
     print(f"{len(samples)} prompts, {sum(len(s['ids']) for s in samples)} input tokens per arm")
 
 
-def collect(root, tokenizer, tokenizer_path):
+def collect(root, tokenizer, tokenizer_path, arms=ARMS):
     from p6_prose import CHECKS
 
     if manifest(root, tokenizer_path) != parse((root / 'manifest.json').read_text()):
@@ -155,12 +172,12 @@ def collect(root, tokenizer, tokenizer_path):
     keys = lines(root / 'keys.jsonl')
     if [s['id'] for s in samples] != [k['id'] for k in keys]:
         raise ValueError('keys do not match prompts')
-    runs = {arm: index_rows(samples, lines(root / f'{arm}.jsonl'), arm) for arm in ARMS}
+    runs = {arm: index_rows(samples, lines(root / f'{arm}.jsonl'), arm) for arm in arms}
     results, review = [], []
     for task in keys:
         case = task['id']
         outputs, candidates = {}, {}
-        for arm in ARMS:
+        for arm in arms:
             row = runs[arm][case]
             text = decode(tokenizer, row)
             info = dict(text=text, stopped=stopped(row))
@@ -172,34 +189,42 @@ def collect(root, tokenizer, tokenizer_path):
                 info['correct'] = info['stopped'] and answer(task['kind'], task['expected'], text)
             outputs[arm] = info
         if candidates:
+            if case in CHECKS:
+                fields = CHECKS[case]
+            else:
+                from p6_fresh_prose import CHECKS as fresh_checks
+                fields = fresh_checks[case]
             review.append(dict(id=case, prompt=task['prompt'], rubric=task['expected'],
-                               fields=CHECKS[case],
+                               fields=fields,
                                candidates=[candidates[k] for k in sorted(candidates)]))
         results.append(dict(id=case, family=task['family'], expected=task['expected'],
                             kind=task['kind'], language=task['language'], outputs=outputs))
     return results, review
 
 
-def paired(trials):
+def paired(trials, arms=ARMS):
     def compare(base, candidate):
         cells = Counter(classify(t[base], t[candidate]) for t in trials)
         return {k: cells[k] for k in ('fixed', 'introduced', 'both_correct', 'both_wrong')}
 
-    return dict(n=len(trials), correct={a: sum(t[a] for t in trials) for a in ARMS},
-                p6_vs={base: compare(base, 'p6') for base in ARMS[:2]},
-                fp16_vs_bf16=compare('bf16', 'fp16'))
-
-
-def summarize(rows):
-    stats = paired([{a: r['outputs'][a]['correct'] for a in ARMS} for r in rows])
-    stats['capped'] = {a: sum(not r['outputs'][a]['stopped'] for r in rows) for a in ARMS}
-    stats['p6_text_changes'] = {
-        a: sum(r['outputs'][a]['text'] != r['outputs']['p6']['text'] for r in rows)
-        for a in ARMS[:2]}
+    stats = dict(n=len(trials), correct={a: sum(t[a] for t in trials) for a in arms})
+    for i, candidate in enumerate(arms[2:], 2):
+        stats[f'{candidate}_vs'] = {base: compare(base, candidate) for base in arms[:i]}
+    stats['fp16_vs_bf16'] = compare('bf16', 'fp16')
     return stats
 
 
-def score(results, review, grades):
+def summarize(rows, arms=ARMS):
+    stats = paired([{a: r['outputs'][a]['correct'] for a in arms} for r in rows], arms)
+    stats['capped'] = {a: sum(not r['outputs'][a]['stopped'] for r in rows) for a in arms}
+    for i, candidate in enumerate(arms[2:], 2):
+        stats[f'{candidate}_text_changes'] = {
+            a: sum(r['outputs'][a]['text'] != r['outputs'][candidate]['text'] for r in rows)
+            for a in arms[:i]}
+    return stats
+
+
+def score(results, review, grades, arms=ARMS):
     required = {c['key']: len(item['fields']) for item in review for c in item['candidates']}
     if not isinstance(grades, dict) or set(grades) != set(required):
         raise ValueError('expected exactly one grade per distinct blinded response')
@@ -214,17 +239,17 @@ def score(results, review, grades):
         if row['kind'] == 'rubric':
             for info in row['outputs'].values():
                 info.update({k: grades[info['key']][k] for k in ('correct', 'fields', 'reason')})
-            checks.extend(dict(zip(ARMS, values)) for values in zip(
-                *(row['outputs'][a]['fields'] for a in ARMS), strict=True))
+            checks.extend(dict(zip(arms, values)) for values in zip(
+                *(row['outputs'][a]['fields'] for a in arms), strict=True))
     groups = {'all': results, 'objective': [r for r in results if r['kind'] != 'rubric'],
               'prose': [r for r in results if r['kind'] == 'rubric']}
     for family in sorted({r['family'] for r in groups['objective']}):
         groups[family] = [r for r in groups['objective'] if r['family'] == family]
     for language in sorted({r['language'] for r in results}):
         groups[language] = [r for r in results if r['language'] == language]
-    totals = {group: summarize(rows) for group, rows in groups.items()}
+    totals = {group: summarize(rows, arms) for group, rows in groups.items()}
     if checks:
-        totals['prose_fields'] = paired(checks)
+        totals['prose_fields'] = paired(checks, arms)
     return totals
 
 
@@ -232,23 +257,26 @@ def main():
     from tokenizers import Tokenizer
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['prepare', 'prepare-8k', 'blind', 'score'])
+    parser.add_argument('action', choices=['prepare', 'prepare-8k', 'prepare-fresh', 'blind', 'score'])
     parser.add_argument('directory', type=Path)
     parser.add_argument('tokenizer', type=Path)
     parser.add_argument('--verdicts', type=Path, help='map of blinded keys to correct, fields and reason')
+    parser.add_argument('--tails', action='store_true', help='also compare P6-Tail and P6-Tail + Sink')
     args = parser.parse_args()
+    arms = TAIL_ARMS if args.tails else ARMS
     root = args.directory
     tokenizer = Tokenizer.from_file(str(args.tokenizer))
-    if args.action in ('prepare', 'prepare-8k'):
-        prepare(root, tokenizer, args.tokenizer, extended=args.action == 'prepare-8k')
+    if args.action.startswith('prepare'):
+        prepare(root, tokenizer, args.tokenizer, extended=args.action == 'prepare-8k',
+                fresh=args.action == 'prepare-fresh')
         return
-    results, review = collect(root, tokenizer, args.tokenizer)
+    results, review = collect(root, tokenizer, args.tokenizer, arms)
     if args.action == 'blind':
         dump(root / 'review.json', review)
         return
     if review and (not args.verdicts or parse((root / 'review.json').read_text()) != review):
         parser.error('supply verdicts for the current blinded review')
-    totals = score(results, review, parse(args.verdicts.read_text()) if args.verdicts else {})
+    totals = score(results, review, parse(args.verdicts.read_text()) if args.verdicts else {}, arms)
     dump(root / 'results.json', dict(summary=totals, cases=results))
     print(json.dumps(totals, indent=2))
 

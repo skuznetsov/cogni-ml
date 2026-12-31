@@ -635,6 +635,111 @@ format and a terminal stop for exact answers. JSON key order and outer
 whitespace do not matter. Reordered lists, duplicate fields and extra
 alternatives fail.
 
+### P6-Tail and position-zero protection in free generation
+
+The same runner accepts two more Q4_K_M arms. Both use the original
+Gaussian P6 mean, scale and codes on each 128-channel K or V head.
+The `tail` arm restores the original FP16 value when its absolute
+standardized magnitude exceeds the outermost P6 reconstruction level.
+Values inside the range still incur rounding error. The `sink` arm also
+keeps position zero in FP16 in every slot. Neither arm changes the
+last 1,024 prompt rows or compresses generated tokens. A cold head
+accounts for 104 payload bytes, a two-byte exception count and three
+bytes per exception. The scorer checks that total against a direct count
+from the codec and excludes the protected row from compressed bytes.
+The experiment still reconstructs into FP16 before Metal attention.
+
+Use `prepare` for the original 38 and `prepare-fresh` in another directory
+for 16 [exact cases](../scripts/dory2_reference/p6_fresh.py) and eight
+[written responses](../scripts/dory2_reference/p6_fresh_prose.py).
+Run the loop above with `bf16 fp16 p6 tail sink` and pass `--tails` to both
+`blind` and `score`. Identical answers to the same task receive one grade.
+The original three-arm commands work unchanged. Compare each variant
+with FP16 KV at fixed Q4_K_M weights for the cache effect, with plain P6
+for the effect of corrections, and with BF16 weights as a separate
+end-to-end reference. Compare `sink` directly with `tail` to isolate the
+effect of retaining the first row.
+
+The 2026-12-31 M2 Max follow-up used the same three control series
+from the original 38. Regenerating the inputs and re-scoring reproduced
+the previous records. The first, middle and last test cases in each
+control also reproduced byte for byte on the updated runner. Both Tail
+variants ran on all 38 cases. The new 24 were frozen before inference,
+with 12 prompts in each language. All five modes ran on this set.
+Each run used a separate Metal lease after three fresh GPU utilization
+samples at or below 10%.
+
+All 310 answers reached a stop token. The BF16 column uses FP16 KV.
+The next four columns share the same Q4_K_M weights.
+
+| Set and measure | BF16 | FP16 KV | P6 | P6-Tail | P6-Tail + Sink |
+|---|---:|---:|---:|---:|---:|
+| Original, whole answers | 21/38 | 21/38 | 20/38 | 22/38 | 22/38 |
+| Original, exact | 19/30 | 19/30 | 19/30 | 19/30 | 19/30 |
+| Original, prose | 2/8 | 2/8 | 1/8 | 3/8 | 3/8 |
+| Original, prose content checks | 20/32 | 21/32 | 17/32 | 21/32 | 21/32 |
+| New, whole answers | 19/24 | 17/24 | 16/24 | 16/24 | 15/24 |
+| New, exact | 12/16 | 11/16 | 9/16 | 10/16 | 9/16 |
+| New, prose | 7/8 | 6/8 | 7/8 | 6/8 | 6/8 |
+| New, prose content checks | 31/32 | 30/32 | 31/32 | 30/32 | 30/32 |
+
+Each pair below counts **fixed / introduced** whole-answer errors
+relative to the named reference. A wording change alone counts as neither.
+
+| Set and candidate | vs BF16 | vs Q4_K_M FP16 KV | vs P6 | vs P6-Tail |
+|---|---:|---:|---:|---:|
+| Original, P6-Tail | 1 / 0 | 1 / 0 | 2 / 0 | — |
+| Original, P6-Tail + Sink | 1 / 0 | 1 / 0 | 2 / 0 | 0 / 0 |
+| New, P6-Tail | 1 / 4 | 0 / 1 | 2 / 2 | — |
+| New, P6-Tail + Sink | 1 / 5 | 0 / 2 | 1 / 2 | 0 / 1 |
+
+On the original set both Tail variants recovered two complete answers
+against P6. One specified the separately collected confirmatory sample.
+The other preserved coordinator approval and registration for additional
+guest nights. Against Q4_K_M with FP16 KV, Tail supplied the missing
+free fare, but dropped the local nature of a firmware restart in an
+already incorrect answer. The gain against BF16 was on the guest policy.
+Neither raw reviewer found a whole-answer gain over the Q4_K_M FP16
+control before adjudication. The two readers share a model lineage.
+
+On the new set, Tail recovered the two signed setup times that P6
+missed, but reverted to the old adapter and battery count in
+`field_kit_plan_ru_01` and incorrectly charged the full fee for a
+library cancellation. Both mistakes also occurred with Q4_K_M and
+FP16 KV. Neither Tail variant honored the approved
+case change from CASE-3 to CASE-5 in `field_kit_plan_ru_02`, which
+both weight references got right. Every failed exact task had a
+content error even if the response format was ignored.
+
+The two raw reviewers and adjudication agreed on all 24 distinct new
+prose verdicts. One common rationale needed correction. The full
+CaptionBench source supports importing both formats. The strict rubric
+requires saying that conversion retimes cues, which both wordings omit.
+Accepting only the explicit Convert gate adds one pass in every mode
+and changes no paired fixes or regressions. The original set informed
+the experiment. The new set uses short, synthetic documents of
+1,736–2,098 prompt tokens, including two caption-editor topics.
+Keep FP16 KV as the default. The new results do not establish parity.
+Repeat after changes to the model, tokenizer, prompts, codec, runtime
+or rubric, including on longer documents before changing the default.
+
+Tail and Tail + Sink generated identical token IDs, including stops,
+on 38/38 original cases and 23/24 new cases. In `booking_resolution_en_02`
+a single digit changed. Tail read the signed exception (18:20) while Sink
+returned the base time (18:25). All prompts began with the same token.
+Retaining that row replaced 16,242 logical bytes with 36,864 bytes,
+an extra 20,622 bytes per request. The 326 exceptions in that row
+were already exact in Tail. This comparison does not establish how
+other first tokens or longer sequences would behave.
+
+Tail averaged 110.29 and 110.08 logical bytes per 128 cold values on
+the original and new sets respectively, compared with 104 for P6 and
+256 for FP16. Exact exceptions covered 1.12% and 1.06% of cold values.
+The unpadded estimate saves about 57% of cold KV and 32.91% and 26.65%
+of total prompt KV after including the uncompressed suffix. The reference
+path allocates FP16 KV throughout. These are quality tests and do not
+estimate resident memory or throughput.
+
 ### Adaptive P8-tail decode on Metal
 
 The optional [P8Session](../src/ml/models/dory2/metal/p8_session.cr)
