@@ -7,7 +7,7 @@ import re
 from collections import Counter
 from pathlib import Path
 
-from k6_pages import PAGE_ARMS, POLICIES, cold_bytes, interactions, page_transitions
+from k6_pages import OUTPUT_ARMS, PAGE_ARMS, POLICIES, cold_bytes, interactions, page_transitions
 
 ARMS = ('bf16', 'fp16', 'p6')
 TAIL_ARMS = (*ARMS, 'tail', 'sink')
@@ -72,7 +72,7 @@ def decode(tokenizer, row):
 
 
 def index_rows(samples, rows, arm):
-    if arm not in (*TAIL_ARMS, *NATIVE_ARMS[2:], *PAGE_ARMS) or not samples or len(samples) != len(rows):
+    if arm not in (*TAIL_ARMS, *NATIVE_ARMS[2:], *OUTPUT_ARMS) or not samples or len(samples) != len(rows):
         raise ValueError(f'incomplete or unknown arm {arm}')
     indexed = {}
     for sample, row in zip(samples, rows):
@@ -80,8 +80,6 @@ def index_rows(samples, rows, arm):
         n = len(sample['ids'])
         sink = int(arm == 'sink')
         cold = n - HOT - sink if arm not in ('bf16', 'fp16') else 0
-        if arm in (*NATIVE_ARMS[2:], *PAGE_ARMS[2:]) and sample['holdout'] == 0 and sample['max_new'] == 1:
-            raise ValueError(f'{arm} {case}: no decode step after packing')
         heads = cold * 9 * 16  # Nine slots, eight K and eight V heads per row.
         metadata = dict(arm=arm, id=case, prompt_tokens=n, cold_rows=cold,
                         packed_cold_bytes=heads * 104,
@@ -114,6 +112,8 @@ def index_rows(samples, rows, arm):
                 or (row['eos'] and any(i in STOP for i in ids[:-1]))
                 or (len(ids) < sample['max_new'] and not stopped(row))):
             raise ValueError(f'{arm} {case}: invalid or incomplete generation')
+        if arm in (*NATIVE_ARMS[2:], *OUTPUT_ARMS[2:]) and sample['holdout'] == 0 and len(ids) == 1:
+            raise ValueError(f'{arm} {case}: no decode step after packing')
         indexed[case] = row
     return indexed
 
@@ -216,8 +216,9 @@ def collect(root, tokenizer, tokenizer_path, arms=ARMS):
                                candidates=[candidates[k] for k in sorted(candidates)]))
         result = dict(id=case, family=task['family'], expected=task['expected'],
                       kind=task['kind'], language=task['language'], outputs=outputs)
-        if arms == PAGE_ARMS:
-            for policy in ('k46', 'k46-q'):
+        if arms in (PAGE_ARMS, OUTPUT_ARMS):
+            policies = ('k46', 'k46-q', 'k46-out') if arms == OUTPUT_ARMS else ('k46', 'k46-q')
+            for policy in policies:
                 result.setdefault('pages_bf16_to_q4', {})[policy] = page_transitions(
                     runs['bf16-' + policy][case]['page_modes'], runs[policy][case]['page_modes'])
         results.append(result)
@@ -275,6 +276,18 @@ def score(results, review, grades, arms=ARMS):
     return totals
 
 
+def selected_arms(args):
+    if args.output_kv:
+        return OUTPUT_ARMS
+    if args.page_kv:
+        return PAGE_ARMS
+    if args.native_kv:
+        return NATIVE_ARMS
+    if args.tails:
+        return TAIL_ARMS
+    return ARMS
+
+
 def main():
     from tokenizers import Tokenizer
 
@@ -287,8 +300,9 @@ def main():
     modes.add_argument('--tails', action='store_true', help='also compare P6-Tail and P6-Tail + Sink')
     modes.add_argument('--native-kv', action='store_true', help='compare native P8-Tail and K6/V6 with BF16 and FP16 KV')
     modes.add_argument('--page-kv', action='store_true', help='cross BF16 and Q4_K_M weights with native page policies')
+    modes.add_argument('--output-kv', action='store_true', help='also compare output-weight-selected pages with BF16 and Q4_K_M weights')
     args = parser.parse_args()
-    arms = PAGE_ARMS if args.page_kv else NATIVE_ARMS if args.native_kv else TAIL_ARMS if args.tails else ARMS
+    arms = selected_arms(args)
     root = args.directory
     tokenizer = Tokenizer.from_file(str(args.tokenizer))
     if args.action.startswith('prepare'):
@@ -302,10 +316,12 @@ def main():
     if review and (not args.verdicts or parse((root / 'review.json').read_text()) != review):
         parser.error('supply verdicts for the current blinded review')
     totals = score(results, review, parse(args.verdicts.read_text()) if args.verdicts else {}, arms)
-    if args.page_kv:
-        totals['weight_kv'] = interactions(results, ('k6', 'k46', 'k46-q'))
+    if args.page_kv or args.output_kv:
+        policies = ('k6', 'k46', 'k46-q', 'k46-out') if args.output_kv else ('k6', 'k46', 'k46-q')
+        page_policies = ('k46', 'k46-q', 'k46-out') if args.output_kv else ('k46', 'k46-q')
+        totals['weight_kv'] = interactions(results, policies)
         totals['pages_bf16_to_q4'] = {}
-        for policy in ('k46', 'k46-q'):
+        for policy in page_policies:
             transitions = Counter()
             for row in results:
                 transitions.update(row['pages_bf16_to_q4'][policy])

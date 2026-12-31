@@ -62,6 +62,10 @@ require "spec"
             pages.kv_bytes.should eq(9_i64 * 601 * 4096)
             pages.page_modes.should be_empty
             expect_raises(IO::Error, /Incomplete/) { pages.freeze_k6_pages!(40, "k46-q") }
+            expect_raises(ArgumentError, /queries/) { pages.freeze_k6_pages!(7, "k46-out") }
+            expect_raises(IO::Error, /Incomplete/) { pages.freeze_k6_pages!(40, "k46-out") }
+            pages.page_modes.should be_empty
+            pages.logits.should eq(dense_logits)
             pages.freeze_k6_pages!(40, "k46")
             plan = ML::Dory2::Metal::K6PagePlan.new(521, 601, "k46")
             pages.kv_bytes.should eq(9_i64 * (plan.bytes + 80 * 4096))
@@ -88,26 +92,32 @@ require "spec"
           ensure
             pages.close
           end
-          projected = ML::Dory2::Metal::QueuedK6Session.new(weights, 2, 601, prepare_sparse: false)
-          begin
-            expect_raises(ArgumentError) { projected.capture_page_queries!(7) }
-            projected.capture_page_queries!(561)
-            expect_raises(IO::Error, /armed/) { projected.capture_page_queries!(561) }
-            projected.reset
-            projected.capture_page_queries!(561)
-            projected.append(Array(Int32).new(561) { |i| (i * 193 + 7) % 131072 })
-            projected.logits.should eq(dense_logits)
-            projected.freeze_k6_pages!(40, "k46-q")
-            projected.kv_bytes.should eq(9_i64 * (plan.bytes + 80 * 4096))
-            projected.page_modes.size.should eq(9)
-            projected.page_modes.should_not eq(routing)
-            projected.logits.should eq(dense_logits)
-            projected.save_checkpoint
-            steps = projected.greedy_steps(3)
-            projected.restore_checkpoint
-            projected.greedy_steps(3).should eq(steps)
-          ensure
-            projected.close
+          {"k46-q", "k46-out"}.each do |policy|
+            projected = ML::Dory2::Metal::QueuedK6Session.new(weights, 2, 601, prepare_sparse: false)
+            begin
+              expect_raises(ArgumentError) { projected.capture_page_queries!(7) }
+              projected.capture_page_queries!(561)
+              expect_raises(IO::Error, /armed/) { projected.capture_page_queries!(561) }
+              projected.reset
+              projected.capture_page_queries!(561)
+              projected.append(Array(Int32).new(561) { |i| (i * 193 + 7) % 131072 })
+              projected.logits.should eq(dense_logits)
+              projected.freeze_k6_pages!(40, policy)
+              projected.kv_bytes.should eq(9_i64 * (plan.bytes + 80 * 4096))
+              projected.page_modes.size.should eq(9)
+              projected.page_modes.should_not eq(routing)
+              projected.page_modes.each do |modes|
+                modes.count(6_u8).should eq(plan.six)
+                modes.count(16_u8).should eq(plan.exact)
+              end
+              projected.logits.should eq(dense_logits)
+              projected.save_checkpoint
+              steps = projected.greedy_steps(3)
+              projected.restore_checkpoint
+              projected.greedy_steps(3).should eq(steps)
+            ensure
+              projected.close
+            end
           end
         ensure
           weights.close

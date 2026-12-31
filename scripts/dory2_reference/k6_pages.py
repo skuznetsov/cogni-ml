@@ -2,8 +2,10 @@
 
 from collections import Counter
 
-POLICIES = ('k46', 'k46-control', 'k6-guard', 'k46-q')
-PAGE_ARMS = ('bf16', 'fp16', 'bf16-k6', 'k6', 'bf16-k46', 'bf16-k46-q', *POLICIES)
+POLICIES = ('k46', 'k46-control', 'k6-guard', 'k46-q', 'k46-out')
+PAGE_ARMS = ('bf16', 'fp16', 'bf16-k6', 'k6', 'bf16-k46', 'bf16-k46-q',
+             'k46', 'k46-control', 'k6-guard', 'k46-q')
+OUTPUT_ARMS = (*PAGE_ARMS, 'bf16-k46-out', 'k46-out')
 
 
 def cold_bytes(policy, cold, context, modes):

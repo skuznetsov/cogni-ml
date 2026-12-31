@@ -2,6 +2,7 @@ require "./checkpoint"
 require "./k6_attention"
 require "./k6_page_plan"
 require "./k6_pages_attention"
+require "./k6_pages_output"
 
 module ML::Dory2::Metal
   # Opt-in post-prefill conversion. Each logical visit keeps its own packed
@@ -108,7 +109,7 @@ module ML::Dory2::Metal
     end
 
     def freeze_k6_pages!(hot_rows : Int32, policy : String) : Nil
-      if policy == "k46-q" && hot_rows < PAGE_QUERY_ROWS
+      if K6PagePlan.query_policy?(policy) && hot_rows < PAGE_QUERY_ROWS
         raise ArgumentError.new("K6 calibration queries must follow the cold prefix")
       end
       freeze_prefix!(hot_rows, policy)
@@ -130,6 +131,10 @@ module ML::Dory2::Metal
       plan = K6PagePlan.new(rows, @context, policy) if policy
       cold_bytes = plan ? plan.bytes : K6Prefix.bytes_for(rows)
       scratch = plan ? plan.entries.to_i64 * 8 + 32768 : sizeof(UInt32)
+      if policy == "k46-out"
+        # Each visit releases its scoring buffers before packing its stream.
+        scratch = Math.max(scratch, K6PagesPrefix.output_scratch_bytes(rows, @position))
+      end
       needed = @kv.size.to_i64 * (cold_bytes + hot_bytes) + scratch
       if needed > device.recommended_working_set_size - device.current_allocated_size
         raise IO::Error.new("Insufficient Metal working set for Dory2 K6 conversion")
@@ -144,8 +149,12 @@ module ML::Dory2::Metal
       begin
         @kv.each_with_index do |slot, index|
           prefix = if plan
-                     queries = captured_page_queries(index) if plan.policy == "k46-q"
-                     scores = plan.control? ? nil : K6PagesPrefix.scores(slot, rows, queries)
+                     scores = case plan.policy
+                              when "k46-control" then nil
+                              when "k46-out"     then K6PagesPrefix.output_scores(slot, rows, @position, captured_page_queries(index))
+                              when "k46-q"       then K6PagesPrefix.scores(slot, rows, captured_page_queries(index))
+                              else                    K6PagesPrefix.scores(slot, rows)
+                              end
                      modes = plan.select(index, scores)
                      raise "Dory2 page budget mismatch" unless K6PagesPrefix.bytes_for(rows, modes) == cold_bytes
                      chosen << modes

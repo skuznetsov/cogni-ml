@@ -1,14 +1,26 @@
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
-from k6_pages import cold_bytes, interactions, page_transitions
-from p6_quality import index_rows, prompt_hash
+from k6_pages import OUTPUT_ARMS, PAGE_ARMS, cold_bytes, interactions, page_transitions
+from p6_quality import collect, index_rows, manifest, prompt_hash, score, selected_arms
 
 
 class PageTest(unittest.TestCase):
+    def test_output_policy_is_opt_in_and_preserves_historical_page_arms(self):
+        self.assertEqual(PAGE_ARMS, ('bf16', 'fp16', 'bf16-k6', 'k6', 'bf16-k46', 'bf16-k46-q',
+                                     'k46', 'k46-control', 'k6-guard', 'k46-q'))
+        self.assertEqual(OUTPUT_ARMS, (*PAGE_ARMS, 'bf16-k46-out', 'k46-out'))
+        self.assertEqual(selected_arms(type('Args', (), dict(output_kv=False, page_kv=True,
+                                                             native_kv=False, tails=False))()), PAGE_ARMS)
+        self.assertEqual(selected_arms(type('Args', (), dict(output_kv=True, page_kv=False,
+                                                             native_kv=False, tails=False))()), OUTPUT_ARMS)
+
     def test_capacity_and_matching_control(self):
         # 512 rows have eight pages in each of eight heads.
         visit = [16] + [6] * 11 + [4] * 52
-        for policy in ('k46', 'k46-control', 'k46-q'):
+        for policy in ('k46', 'k46-control', 'k46-q', 'k46-out'):
             expected = 9 * (64 * 4 + 32768 + 11 * 13824 + 52 * 9728)
             self.assertEqual(cold_bytes(policy, 512, 1600, [visit] * 9), expected)
             for bad in ([visit] * 8, [visit[:-1]] * 9, [[4] * 64] * 9,
@@ -24,6 +36,7 @@ class PageTest(unittest.TestCase):
         total = 9 * 1024 * 4096 + cold_bytes('k46', 261120, 262144, modes)
         self.assertEqual(total, 3_220_867_584)
         info = dict(mode='k46', cold=261120, prefix=262128, context=262144,
+                    query_rows=0,
                     kv_bytes=total, wide_pages=[], page_modes=modes)
         check_candidate(info)
         for bad in (dict(page_modes=None), dict(kv_bytes=total - 1), dict(kv_bytes=9 << 30),
@@ -42,6 +55,21 @@ class PageTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 index_rows([sample], [dict(row, **change)], 'bf16-k46')
 
+        out_row = dict(row, arm='bf16-k46-out')
+        self.assertEqual(index_rows([sample], [out_row], 'bf16-k46-out')['sample'], out_row)
+
+    def test_output_policy_rejects_a_prefill_only_prediction(self):
+        sample = dict(id='no_decode', ids=[1001] * 1536, max_new=1, eos=True, holdout=0)
+        modes = [[16] + [6] * 11 + [4] * 52] * 9
+        for arm in ('k46-out', 'bf16-k46-out'):
+            row = dict(sample, arm=arm, ids=[11], prompt_tokens=1536, cold_rows=512,
+                       packed_cold_bytes=cold_bytes('k46-out', 512, 1536, modes), page_modes=modes,
+                       prompt_sha256=prompt_hash(sample['ids']))
+            # An immediate stop also bypasses the cache when the limit is larger.
+            for limit in (1, 65):
+                with self.assertRaisesRegex(ValueError, 'no decode step'):
+                    index_rows([dict(sample, max_new=limit)], [dict(row, max_new=limit)], arm)
+
     def test_cross_weight_alignment_keeps_direction_and_visit(self):
         left, right = [[4, 16], [6, 4]], [[6, 4], [16, 4]]
         self.assertEqual(page_transitions(left, right),
@@ -59,6 +87,65 @@ class PageTest(unittest.TestCase):
         self.assertEqual(result['k6']['interaction_sum'], 0)
         self.assertEqual(result['k6']['nonzero'], {'lost': -1, 'fixed': 1})
         self.assertFalse(result['k46']['nonzero'])
+
+    def test_output_policy_has_same_quota_and_interaction_accounting(self):
+        visit = [16] + [6] * 11 + [4] * 52
+        self.assertEqual(cold_bytes('k46-out', 512, 1600, [visit] * 9),
+                         cold_bytes('k46-q', 512, 1600, [visit] * 9))
+        row = dict(id='out', outputs={
+            'bf16': dict(correct=True), 'bf16-k46-out': dict(correct=True),
+            'fp16': dict(correct=False), 'k46-out': dict(correct=True),
+        })
+        self.assertEqual(interactions([row], ('k46-out',))['k46-out']['arms'],
+                         ('bf16', 'bf16-k46-out', 'fp16', 'k46-out'))
+
+    def test_output_quality_collection_reports_summary_and_transitions(self):
+        class Tokens:
+            def decode(self, ids, skip_special_tokens):
+                return ','.join(map(str, ids))
+
+        ids = [1001] * 1536
+        sample = dict(id='out_sample', ids=ids, max_new=2, eos=True, holdout=1)
+        task = dict(id='out_sample', family='objective', expected=[], kind='list',
+                    language='en', prompt='test')
+        maps = {
+            'normal': [16] + [6] * 11 + [4] * 52,
+            'moved': [4] * 52 + [6] * 11 + [16],
+            'guard': [16] + [6] * 63,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'runs'
+            root.mkdir()
+            tokenizer_path = Path(tmp) / 'tokenizer.json'
+            tokenizer_path.write_text('fixture')
+            for name, rows in (('inputs', [sample]), ('keys', [task])):
+                (root / f'{name}.jsonl').write_text(json.dumps(rows[0]) + '\n')
+            (root / 'manifest.json').write_text(json.dumps(manifest(root, tokenizer_path)))
+            for arm in OUTPUT_ARMS:
+                policy = arm.removeprefix('bf16-')
+                cold = 0 if arm in ('bf16', 'fp16') else len(ids) - 1024
+                modes = [maps['normal']] * 9
+                if policy == 'k6-guard':
+                    modes = [maps['guard']] * 9
+                elif policy == 'k46-out':
+                    modes = [maps['moved']] * 9
+                if policy in ('k46', 'k46-control', 'k46-q', 'k46-out', 'k6-guard'):
+                    packed = cold_bytes(policy, cold, len(ids) + 1, modes)
+                elif policy == 'k6':
+                    packed = ((cold + 63) // 64) * 9 * 8 * 13824
+                else:
+                    packed = cold * 9 * 16 * 104
+                row = dict(id=sample['id'], arm=arm, ids=[11], prompt_tokens=len(ids),
+                           cold_rows=cold, packed_cold_bytes=packed, page_modes=modes,
+                           prompt_sha256=prompt_hash(ids), holdout=1, max_new=2, eos=True)
+                (root / f'{arm}.jsonl').write_text(json.dumps(row) + '\n')
+
+            results, review = collect(root, Tokens(), tokenizer_path, OUTPUT_ARMS)
+            self.assertEqual(review, [])
+            self.assertEqual(set(results[0]['pages_bf16_to_q4']), {'k46', 'k46-q', 'k46-out'})
+            totals = score(results, review, {}, OUTPUT_ARMS)
+            self.assertEqual(totals['all']['n'], 1)
+            self.assertIn('k46-out_vs', totals['all'])
 
 
 if __name__ == '__main__':

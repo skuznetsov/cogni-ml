@@ -2,7 +2,7 @@ module ML::Dory2::Metal
   # Quotas are fixed before looking at scores. A short prefix uses the same
   # density as 256K with 1024 hot positions, including future decode capacity.
   struct K6PagePlan
-    POLICIES = {"k46", "k46-control", "k6-guard", "k46-q"}
+    POLICIES = {"k46", "k46-control", "k6-guard", "k46-q", "k46-out"}
     # Also reserve 32 KiB for the one-byte-per-entry host audit copy.
     private VISIT_BYTES       = (3_i64 << 30) // 9 // 16384 * 16384 - 32768
     private REFERENCE_COLD    = VISIT_BYTES - 1024 * 4096
@@ -37,11 +37,15 @@ module ML::Dory2::Metal
       @entries.to_i64 * 9732 + @six * 4096 + @exact * 23040
     end
 
+    def self.query_policy?(policy : String) : Bool
+      policy.in?("k46-q", "k46-out")
+    end
+
     def control? : Bool
       @policy == "k46-control"
     end
 
-    # The control is independent of activations and labels. SSE and the
+    # The control is independent of activations and labels. Scores and the
     # resulting masks are local to each logical visit, including loop repeats.
     def select(slot : Int32, scores : Array(Tuple(Float32, Float32))?) : Array(UInt8)
       raise ArgumentError.new("Invalid Dory2 KV slot") unless slot.in?(0...9)
@@ -50,7 +54,7 @@ module ML::Dory2::Metal
         order.shuffle!(Random.new(137_u64 + slot))
       else
         unless scores && scores.size == @entries && scores.all? { |pair| pair.all? { |x| x.finite? && x >= 0 } }
-          raise ArgumentError.new("Invalid Dory2 page reconstruction scores")
+          raise ArgumentError.new("Invalid Dory2 page error scores")
         end
         order = ranked(order, scores)
       end

@@ -37,6 +37,22 @@ require "spec"
       @position = position
     end
 
+    # Exercise the normal capture allocation and release path. The synthetic
+    # dense history has no prefill commands, so inject uniform queries here.
+    def seed_page_queries! : Nil
+      position = @position
+      @position = 0
+      begin
+        capture_page_queries!(position)
+      ensure
+        @position = position
+      end
+      ML::Metal::Dispatch.execute_blit do |blit|
+        @page_queries.each { |view| blit.fill_buffer(view.buffer, 0_u8, 0, view.size.to_i32) }
+      end
+      @page_query_hits.fill(8)
+    end
+
     def slot_for_test(index : Int32) : K6CapacityView
       @kv[index]
     end
@@ -46,9 +62,18 @@ require "spec"
     end
   end
 
-  private def k6_capacity_warm_page_pipelines(session : K6CapacityProbeSession) : Nil
+  private def k6_capacity_warm_page_pipelines(session : K6CapacityProbeSession, policy : String) : Nil
     view = session.slot_for_test(0)
-    scores = K6CapacityPrefix.scores(view, 64)
+    scores = if policy == "k46-out"
+               query = ML::MetalBuffer.from_array(Array.new(8 * 3072, 0_f32))
+               begin
+                 K6CapacityPrefix.output_scores(view, 64, 72, K6CapacityView.new(query))
+               ensure
+                 query.release
+               end
+             else
+               K6CapacityPrefix.scores(view, 64)
+             end
     scores.size.should eq(8)
     prefix = nil.as(K6CapacityPrefix?)
     begin
@@ -90,9 +115,11 @@ require "spec"
         session.reset
         session.seed_dense_cache!(position, cold_rows)
         session.position.should eq(position)
-        k6_capacity_warm_page_pipelines(session.not_nil!)
+        policy = ENV.fetch("DORY2_K6_CAPACITY_POLICY", "k46")
+        policy.in?("k46", "k46-out").should be_true
+        k6_capacity_warm_page_pipelines(session.not_nil!, policy)
 
-        plan = K6CapacityPlan.new(cold_rows, context, "k46")
+        plan = K6CapacityPlan.new(cold_rows, context, policy)
         plan.entries.should eq((cold_rows + 63) // 64 * 8)
         device = ML::Metal::Device.instance
         allocated_before = device.current_allocated_size
@@ -100,7 +127,8 @@ require "spec"
         non_kv_baseline.should be >= 0_i64
         live_before = ML::MetalBuffer.stats[:live_bytes]
 
-        session.freeze_k6_pages!(hot_rows, "k46")
+        session.seed_page_queries! if policy == "k46-out"
+        session.freeze_k6_pages!(hot_rows, policy)
         # The live allocation counter records requested buffer sizes, independent
         # of device alignment and the driver's deferred release of retired buffers.
         peak = ML::MetalBuffer.stats[:peak_bytes]
@@ -117,7 +145,7 @@ require "spec"
         expected_live_after = live_before - dense_kv_bytes + requested_bytes
         live_after.should eq(expected_live_after)
 
-        puts "Dory2 actual K6 freeze " +
+        puts "Dory2 actual K6 freeze policy=#{policy} " +
              "requested_bytes=#{requested_bytes} max_bytes=#{max_bytes} " +
              "live_before=#{live_before} live_after=#{live_after} expected_live_after=#{expected_live_after} " +
              "current_before=#{allocated_before} current_immediate=#{allocated_immediate} " +

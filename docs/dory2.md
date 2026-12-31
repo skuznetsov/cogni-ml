@@ -953,7 +953,10 @@ lifetime. Set `DORY2_GPU_TESTS=1` and `DORY2_Q4_GGUF` for these tests.
 The [mixed K4/K6/FP16 experiment](dory2_k6_pages.md) crosses both
 weight types with KV precision, measures the complete nine-visit
 capacity, and replays individual page interventions at fixed token
-histories. The CLI continues to use FP16 KV.
+histories. The [causal output scorer](dory2_k6_pages.md#causal-attention-output-scoring)
+measures the effect of each candidate page on the full softmax, including
+the dense suffix. On the 24-task Q4_K_M test it fixed one answer and
+lost another relative to FP16 KV. The CLI continues to use FP16 KV.
 
 ### Adaptive P8-tail decode on Metal
 

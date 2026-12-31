@@ -24,6 +24,18 @@ class NativeKVTest(unittest.TestCase):
                 with self.subTest(mode=mode, change=change), self.assertRaises(ValueError):
                     comparison.check_candidate(dict(info, **change))
 
+    def test_output_query_policy_requires_eight_query_rows(self):
+        modes = [[16] + [6] * 11 + [4] * 52] * 9
+        cold, prefix, context = 512, 1520, 1616
+        hot = 9 * (context - cold) * 4096
+        packed = 9 * (64 * 4 + 32768 + 11 * 13824 + 52 * 9728)
+        info = dict(mode='k46-out', cold=cold, prefix=prefix, context=context,
+                    kv_bytes=hot + packed, wide_pages=[], page_modes=modes, query_rows=8)
+        comparison.check_candidate(info)
+        for query_rows in (None, 0, 7, 9):
+            with self.subTest(query_rows=query_rows), self.assertRaisesRegex(ValueError, 'query rows'):
+                comparison.check_candidate(dict(info, query_rows=query_rows))
+
 
 class TimingTest(unittest.TestCase):
     def test_real_clock_windows_cannot_be_swapped(self):
@@ -79,6 +91,12 @@ class TimingTest(unittest.TestCase):
             b['warmup_steps'] = 0
             with self.assertRaisesRegex(ValueError, 'warmup_steps'):
                 comparison.paired_timing(a, b, [], [])
+
+    def test_output_policy_keeps_trajectory_speed_gate(self):
+        with patch('gpu_clock.summarize', return_value=(1398, 16, .91, 98)):
+            ref, run = run_info(), run_info()
+            run['greedy'][-1] += 1
+            self.assertIsNone(comparison.paired_timing(ref, run, [], [])['delta_percent'])
 
     def test_reject_bad_wall_time_even_in_an_excluded_pass(self):
         for change in (dict(tps=800), dict(start_ns=4_500_000_000), dict(end_ns=100)):

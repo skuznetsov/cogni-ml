@@ -27,6 +27,23 @@ describe VisitPlan do
     expect_raises(ArgumentError) { plan.select(1, scores) }
   end
 
+  it "holds byte quotas fixed when using causal attention output error" do
+    {"k46-q", "k46-out"}.each { |name| VisitPlan.query_policy?(name).should be_true }
+    {"k46", "k46-control", "k6-guard"}.each { |name| VisitPlan.query_policy?(name).should be_false }
+    [1, 65, 521, 1024, 261120].each do |rows|
+      plan = VisitPlan.new(rows, rows + 1024, "k46-out")
+      old = VisitPlan.new(rows, rows + 1024, "k46")
+      {plan.bytes, plan.six, plan.exact}.should eq({old.bytes, old.six, old.exact})
+    end
+    plan = VisitPlan.new(512, 1600, "k46-out")
+    # A six-bit change can hurt attention despite a smaller weight error.
+    scores = Array.new(64, {1_f32, 0_f32})
+    scores[63] = {4_f32, 3_f32}
+    scores[62] = {0_f32, 0.75_f32}
+    scores[61] = {2_f32, 0.75_f32}
+    plan.select(8, scores).last(3).should eq([6_u8, 4_u8, 16_u8])
+  end
+
   it "fits nine visits including maps, partial pages and rounded hot buffers" do
     [1, 65, 3072, 261119, 261120, 261121, 262143].each do |cold|
       context = Math.min(262144, cold + 1024)
