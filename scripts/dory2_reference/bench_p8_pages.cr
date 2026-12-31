@@ -2,7 +2,7 @@
 # teacher-forced readbacks outside the greedy timing windows.
 require "digest/sha256"
 require "json"
-require "../../src/ml/models/dory2/metal/p8_session"
+require "../../src/ml/models/dory2/metal/queued_k6"
 require "../../src/ml/models/dory2/metal/queued_p8_pages"
 require "../../src/ml/metal/process_lease"
 
@@ -64,7 +64,7 @@ private def read_ids(path : String, length : Int32) : Array(Int32)
 end
 
 private def successors(session : Dory::CheckpointSession, token : Int32, steps : Int32) : Array(Int32)
-  return session.greedy_steps(steps) if session.is_a?(Dory::QueuedPagedP8Session)
+  return session.greedy_steps(steps) if session.is_a?(Dory::QueuedCheckpointDecode)
   Array(Int32).new(steps) { token = session.append([token]) }
 end
 
@@ -86,11 +86,10 @@ while (arg = ARGV.first?) && arg.starts_with?("--")
   end
   ARGV.shift
 end
-raise "Usage: bench_p8_pages [--decode=scalar|sparse|queued|queued-dense] [--length=N] [--warmup] fp16|p8|pagesN|uniformN|projectedN|massN|hybridNxR|spreadNxR|queryNxR IDS_FILE NEW_DIR [REPS] [STEPS] [ALTERNATE_IDS ...]" unless ARGV.size >= 3
+raise "Usage: bench_p8_pages [--decode=scalar|sparse|queued|queued-dense] [--length=N] [--warmup] fp16|p8|p8-tail|k6|pagesN|uniformN|projectedN|massN|hybridNxR|spreadNxR|queryNxR IDS_FILE NEW_DIR [REPS] [STEPS] [ALTERNATE_IDS ...]" unless ARGV.size >= 3
 mode, path, folder = ARGV.first(3)
 raise "Expected a page-aligned evaluation length" unless length.in?(4096..Dory::Session::MAX_CONTEXT) && length % 32 == 0
 queued = decoder.in?("queued", "queued-dense")
-raise "Queued decode requires FP16 or paged P8" if queued && mode == "p8"
 prefix = length - SUFFIX
 cold = prefix - HOT
 reps = ARGV[3]?.try(&.to_i) || 0
@@ -108,7 +107,7 @@ percent = if match = /\A(?:pages|uniform|projected|mass)(\d{1,3})\z/.match(mode)
             reconstruction = match[2].to_i
             raise "Invalid reconstruction share" unless reconstruction.in?(1..100)
             match[1].to_i
-          elsif mode.in?("fp16", "p8")
+          elsif mode.in?("fp16", "p8", "p8-tail", "k6")
             0
           else
             raise "Invalid mode"
@@ -133,11 +132,17 @@ begin
   begin
     raise "Expected Dory2 Q4_K_M" unless weights.inspector.quantized?
     weights.prepare_sparse_down if decoder == "sparse"
-    session = if queued
+    session = if queued && mode == "k6"
+                Dory::QueuedK6Session.new(weights, 2, context, prepare_sparse: decoder == "queued")
+              elsif queued && mode.in?("p8", "p8-tail")
+                Dory::QueuedP8Session.new(weights, 2, context, prepare_sparse: decoder == "queued")
+              elsif queued
                 Dory::QueuedPagedP8Session.new(weights, 2, context, prepare_sparse: decoder == "queued")
               elsif mode == "fp16"
                 Dory::CheckpointSession.new(weights, 2, context)
-              elsif mode == "p8"
+              elsif mode == "k6"
+                Dory::K6Session.new(weights, 2, context)
+              elsif mode.in?("p8", "p8-tail")
                 Dory::P8Session.new(weights, 2, context)
               else
                 Dory::PagedP8Session.new(weights, 2, context)
@@ -163,7 +168,11 @@ begin
                 token = session.append(prompt)
                 if session.is_a?(Dory::P8Session)
                   freeze = Time.instant
-                  session.freeze_p8!(HOT, refine: true)
+                  session.freeze_p8!(HOT, refine: mode == "p8")
+                  freeze_seconds = (Time.instant - freeze).total_seconds
+                elsif session.is_a?(Dory::K6Session)
+                  freeze = Time.instant
+                  session.freeze_k6!(HOT)
                   freeze_seconds = (Time.instant - freeze).total_seconds
                 end
                 token
@@ -174,8 +183,8 @@ begin
       prefill_peak_bytes = ML::MetalBuffer.stats[:peak_bytes]
       raise "Unexpected prefill length" unless session.position == prefix
       bytes = case session
-              when Dory::P8Session, Dory::PagedP8Session then session.kv_bytes
-              else                                            context.to_i64 * 9 * Dory::Ops::KV_BYTES_PER_TOKEN
+              when Dory::P8Session, Dory::PagedP8Session, Dory::K6Session then session.kv_bytes
+              else                                                             context.to_i64 * 9 * Dory::Ops::KV_BYTES_PER_TOKEN
               end
       puts "mode=#{mode} bytes=#{bytes} wide=#{plans.sum(&.size)} freeze_s=#{freeze_seconds} prefill_plus_freeze_s=#{total_seconds}"
       prefill_sha = logit_digest(session)

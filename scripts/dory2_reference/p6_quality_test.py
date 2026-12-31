@@ -42,6 +42,25 @@ class QualityTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 index_rows([sample], wrong, 'p6')
 
+    def test_native_cold_payload_includes_padding_and_slot_widths(self):
+        sample = dict(id='sample', ids=[1001] * 1089, max_new=3, eos=True, holdout=1)
+        row = dict(sample, ids=[42, 11], prompt_tokens=1089, cold_rows=65,
+                   prompt_sha256=prompt_hash(sample['ids']))
+        k6 = dict(row, arm='k6', packed_cold_bytes=2 * 9 * 8 * 13824)
+        p8 = dict(row, arm='p8-tail', compact_slots=7, packed_cold_bytes=65 * (7 * 2304 + 2 * 2560))
+        for run in (k6, p8):
+            arm = run['arm']
+            self.assertEqual(index_rows([sample], [run], arm)['sample'], run)
+            for change in (dict(packed_cold_bytes=65 * 9 * 1728), dict(cold_rows=64)):
+                with self.assertRaises(ValueError):
+                    index_rows([sample], [dict(run, **change)], arm)
+        no_decode = dict(sample, holdout=0, max_new=1)
+        with self.assertRaises(ValueError):
+            index_rows([no_decode], [dict(k6, holdout=0, max_new=1, ids=[11])], 'k6')
+        for count in (8, -1, 10, True, None):
+            with self.assertRaises(ValueError):
+                index_rows([sample], [dict(p8, compact_slots=count)], 'p8-tail')
+
     def test_sink_is_excluded_and_tail_counts_match_payload(self):
         sample = dict(id='sample', ids=[1001] * 1026, max_new=3, eos=True, holdout=1)
         for arm, sink in [('tail', 0), ('sink', 1)]:

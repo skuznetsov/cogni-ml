@@ -9,6 +9,7 @@ from pathlib import Path
 
 ARMS = ('bf16', 'fp16', 'p6')
 TAIL_ARMS = (*ARMS, 'tail', 'sink')
+NATIVE_ARMS = ('bf16', 'fp16', 'p8-tail', 'k6')
 STOP = (2, 11)
 HOT = 1024
 
@@ -69,14 +70,16 @@ def decode(tokenizer, row):
 
 
 def index_rows(samples, rows, arm):
-    if arm not in TAIL_ARMS or not samples or len(samples) != len(rows):
+    if arm not in (*TAIL_ARMS, *NATIVE_ARMS[2:]) or not samples or len(samples) != len(rows):
         raise ValueError(f'incomplete or unknown arm {arm}')
     indexed = {}
     for sample, row in zip(samples, rows):
         case = sample['id']
         n = len(sample['ids'])
         sink = int(arm == 'sink')
-        cold = n - HOT - sink if arm in TAIL_ARMS[2:] else 0
+        cold = n - HOT - sink if arm not in ('bf16', 'fp16') else 0
+        if arm in NATIVE_ARMS[2:] and sample['holdout'] == 0 and sample['max_new'] == 1:
+            raise ValueError(f'{arm} {case}: no decode step after packing')
         heads = cold * 9 * 16  # Nine slots, eight K and eight V heads per row.
         metadata = dict(arm=arm, id=case, prompt_tokens=n, cold_rows=cold,
                         packed_cold_bytes=heads * 104,
@@ -88,6 +91,15 @@ def index_rows(samples, rows, arm):
                 raise ValueError(f'{arm} {case}: invalid exception count')
             # UInt16 count per head and one UInt8 channel + FP16 value per exception.
             metadata.update(sink_rows=sink, packed_cold_bytes=heads * 106 + count * 3)
+        elif arm == 'k6':
+            # A partial final page still occupies all eight head records in every slot.
+            metadata.update(packed_cold_bytes=((cold + 63) // 64) * 9 * 8 * 13824)
+        elif arm == 'p8-tail':
+            compact = row.get('compact_slots')
+            if type(compact) is not int or not 0 <= compact <= 9:
+                raise ValueError(f'{arm} {case}: invalid compact slot count')
+            # Cold payload excludes the shared 256-entry Float32 table.
+            metadata.update(packed_cold_bytes=cold * (compact * 2304 + (9 - compact) * 2560))
         if case in indexed or n <= HOT + sink or any(
                 type(row.get(k)) is not type(v) or row[k] != v for k, v in metadata.items()):
             raise ValueError(f'{arm} {case}: mismatched run')
@@ -261,9 +273,11 @@ def main():
     parser.add_argument('directory', type=Path)
     parser.add_argument('tokenizer', type=Path)
     parser.add_argument('--verdicts', type=Path, help='map of blinded keys to correct, fields and reason')
-    parser.add_argument('--tails', action='store_true', help='also compare P6-Tail and P6-Tail + Sink')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--tails', action='store_true', help='also compare P6-Tail and P6-Tail + Sink')
+    modes.add_argument('--native-kv', action='store_true', help='compare native P8-Tail and K6/V6 with BF16 and FP16 KV')
     args = parser.parse_args()
-    arms = TAIL_ARMS if args.tails else ARMS
+    arms = NATIVE_ARMS if args.native_kv else TAIL_ARMS if args.tails else ARMS
     root = args.directory
     tokenizer = Tokenizer.from_file(str(args.tokenizer))
     if args.action.startswith('prepare'):

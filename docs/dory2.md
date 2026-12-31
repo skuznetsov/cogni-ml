@@ -740,6 +740,214 @@ of total prompt KV after including the uncompressed suffix. The reference
 path allocates FP16 KV throughout. These are quality tests and do not
 estimate resident memory or throughput.
 
+### Asymmetric K6/V6 attention on packed Metal buffers
+
+[The experimental session](../src/ml/models/dory2/metal/k6_session.cr)
+converts a completed FP16 prefix on the GPU. Each of the nine visits at
+two loops owns a separate prefix. The FP16 suffix receives every new
+token. Conversion requires room for at least one decode step and cannot
+run with an active checkpoint. The session publishes packed buffers only
+after all nine packs and the suffix copy succeed. This temporarily keeps
+the dense and compressed caches resident together. Use a new session for
+another prompt. Reset, batched append and verification are disabled after
+conversion. Single-token and queued greedy decoding support checkpoints.
+
+[The packer](../src/ml/metal/kernels/dory2/pack_k6.metal) gives K a separate
+minimum and scale per channel across 64 positions. V has separate affine
+parameters for each group of 32 channels within a token. With FP16 minimum
+b and scale s rounded to FP16 after dividing the range by 63, each code z
+is (x − b) / s rounded to nearest with ties to even and clamped to [0, 63].
+A zero scale produces zero codes. The final page uses only valid positions.
+The packer rejects nonfinite inputs and V endpoints that overflow FP16.
+
+[The decode kernel](../src/ml/metal/kernels/dory2/attention_k6.metal)
+shares each packed vector across three query heads. For each head it
+evaluates (q · b + (q ⊙ s) · z) / √128. The page bias q · b enters the
+score before the softmax, including when a partition starts inside a page.
+K stays in code space. V is rounded to FP16 in registers before accumulation.
+The FP32 partials use the existing split-attention fold and merge.
+
+One head page contains 512 bytes of K parameters and 64 records of 208
+bytes. Each record holds 96 bytes each of K and V codes and 16 bytes of V
+parameters. A lane reads four low nibbles in a word and four high pairs in
+a byte per vector. For C cold rows and total capacity N, two-loop KV uses
+9 × (ceil(C / 64) × 8 × 13,824 + (N − C) × 4,096) bytes. This includes
+unused positions in the last page and all reserved decode positions.
+With 262,144 positions and 1,024 hot, that projects to 3.8172 GiB versus
+5.078–5.638 GiB for the native P8 Compact and Wide layouts and 9 GiB
+for FP16. These figures exclude weights, scratch, recurrent state and
+the temporary conversion peak. No 256K throughput is inferred.
+
+Use `--queued --k6-kv` with Q4_K_M in [the CLI](../examples/dory2.cr).
+It keeps 1,008 recent rows in FP16 and requires at least one complete
+64-row page to compress. Shorter prompts, a one-token request or EOS at
+prefill leave KV dense. The CLI prints the actual cold row count, allocated
+KV bytes and conversion time. The option excludes `--paged-p8` and drafting.
+The default remains FP16. This is a fixed affine codec without a Hadamard
+rotation, a Gaussian lookup or a separate outlier table.
+
+#### Matched decode on the M2 Max
+
+Use the release [benchmark](../scripts/dory2_reference/bench_p8_pages.cr)
+with `DORY2_Q4_GGUF` and separate processes. Supply the same comma-separated
+IDs per length. Set `DORY2_G32_GUARD` to an idle check, retain a separate
+`gpu_clock.observe` trace per process and use fresh output directories.
+Set `N` to 4096 or 16384. The comparison can also run without clock files
+for quality and allocation checks alone.
+
+```sh
+for mode in fp16 p8-tail k6; do
+  scripts/run_safe.sh "$RUN/bench_p8_pages" 600 21000 --decode=queued \
+    --length="$N" --warmup "$mode" "$IDS" "$RUN/$mode" 4 128 || exit 1
+done
+for mode in p8-tail k6; do
+  python3 -B scripts/dory2_reference/compare_p8_decoders.py "$IDS" \
+    "$RUN/fp16" "$RUN/$mode" --clocks "$RUN/fp16-clock.json" "$RUN/$mode-clock.json"
+done
+```
+
+The three modes use the local Q4_K_M weights (SHA-256 prefix
+`d7435ce3eae3b05b`), two loops, the same 21 sparse FFN down matrices and
+no drafting. `p8-tail` retains mandatory Gaussian exceptions with
+`refine: false`. The existing `p8` mode also refines spare exceptions.
+At each evaluation length the last 16 input tokens are teacher-forced
+for logit comparisons. Greedy replay restores the checkpoint before
+those 16 rows, with 1,008 recent FP16 rows and space for 128 successors.
+Prefill logits must match bitwise. The timed interval includes all 128
+successors and host overhead. It excludes prefill, conversion, 32 warmup
+steps, checkpoint operations and untimed pauses.
+
+Each process, prefill and repetition required three fresh GPU utilization
+samples at or below 10%. The table uses the fastest complete repetition
+at or above 1,370 active MHz with at least 70% clock coverage and 70%
+GPU activity. The 4K Russian series ran K6/V6, P8-Tail, FP16 with 24 s
+before the first timed guard and 8 s between repetitions. The 16K C++
+series ran in reverse order with 35 s and 10 s pauses. Earlier 4K FP16
+and P8-Tail trials had no eligible windows. Retest after changing the
+hardware, runtime, model, prompts or schedule.
+
+| Input | KV | Best tokens/s | Active MHz | Eligible / 4 | KV MiB | Freeze ms | Common steps with FP16 | Mean KL, nats |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 4K | FP16 | 79.11 | 1,388.3 | 4 | 147.94 | 0 | 128 | 0 |
+| 4K | P8-Tail | 72.11 | 1,398.0 | 1 | 101.44 | 16.8 | 128 | 1.16e-5 |
+| 4K | K6/V6 | 74.45 | 1,398.0 | 2 | 85.50 | 27.0 | 128 | 6.43e-6 |
+| 16K | FP16 | 67.08 | 1,385.4 | 4 | 579.94 | 0 | 128 | 0 |
+| 16K | P8-Tail | 68.52 | 1,381.4 | 4 | 347.44 | 62.4 | 72 | 1.47e-4 |
+| 16K | K6/V6 | 70.68 | 1,376.8 | 2 | 267.75 | 35.3 | 128 | 6.81e-6 |
+
+Each freeze time is a single observation. Both candidates matched FP16
+top-1 on all 16 forced rows per prompt. KL is computed from the full
+FP16-KV distribution to the candidate using the same Q4_K_M weights.
+At 4K K6/V6 was 5.89% slower than FP16 and 3.25% faster than P8-Tail.
+At 16K it was 5.36% faster than FP16 with the same 128 successors.
+P8-Tail changed a C++ function call at successor 73. The 128-step
+16K P8-Tail throughput is a standalone observation.
+
+At 16K K6/V6 saved 53.83% of allocated KV versus FP16 and 22.94%
+versus P8-Tail. With weights and scratch included, live Metal buffers
+fell from 4,316.1 MiB for FP16 to 4,003.9 MiB for K6/V6. The conversion
+peak grew from 4,318.7 to 4,583.9 MiB because the old cache was still
+live. These counters cover application buffers and exclude allocator
+overhead and unrelated processes.
+
+To isolate the common trajectory at 16K, the same binary repeated each
+mode with a 64-step budget in a fresh process. All 64 successors matched
+the first 64 of the corresponding 128-step run and agreed across modes.
+The forced logits matched the longer run bitwise within each mode.
+FP16 reached 64.71 tokens/s at 1,390.2 MHz (4/4 eligible), P8-Tail 66.61
+at 1,378.0 MHz (4/4) and K6/V6 67.32 at 1,397.9 MHz (2/4). The first
+K6/V6 series had zero eligible passes with 35 s and 10 s pauses. Only
+that series was repeated with 60 s and 15 s pauses. All four processes
+started in fair thermal state. The best K6/V6 observation exceeded FP16
+by 4.05% and P8-Tail by 1.07%. The latter gap is smaller than the 1.45%
+difference in active frequency, so the ordering at equal clock is open.
+
+#### Distribution checks across prompts
+
+For the six distinct 4K prefixes `russian`, `kernel2`, `manual2`, `cpp4`,
+`manual3` and `kernel3`, both candidates matched FP16 top-1 on 96/96
+teacher-forced rows. The five extra inputs used the same queued schedule
+with zero timing repetitions. Mean KL to K6/V6 was lower on each prefix,
+2.14e-5 nats pooled versus 6.62e-5 for P8-Tail. Maximum KL was 4.46e-4
+and 1.83e-3 respectively. On the 90 known next-token labels, mean NLL
+relative to FP16 increased by 0.00118 nats with K6/V6 and decreased by
+0.00121 with P8-Tail. Closer distributions need not score the recorded
+continuation higher. A seventh suffix, `shift95`, reuses the Russian
+prefix. It matched top-1 on 16/16 rows with both candidates and had mean
+KL of 9.70e-5 and 4.28e-4 respectively. It is excluded from those pooled
+results. None of these short replays measures long-form answer quality.
+
+#### Free generation on the frozen 24-task set
+
+Repeat the P6 free-generation procedure above with `prepare-fresh` and
+arms `bf16 fp16 p8-tail k6`. Pass `--native-kv` to both `blind` and
+`score`. Only the first arm uses BF16 weights. Both compressed arms now
+read the packed cache in attention. The runner measures cold payload
+from the allocated buffer sizes after subtracting the FP16 suffix and
+the shared P8 table. The scorer independently checks page padding and
+P8 slot widths. Each task holds out the final input token so compression
+affects the first prediction. The last 1,024 input rows including that
+token stay in FP16. Generation uses a fresh session, both passes, no
+drafting, and an independent strict argmax check after every step.
+
+These 16 objective and eight prose tasks in Russian and English have
+1,736–2,098 input tokens. They previously informed the P6-Tail study
+and are a regression set. The same-day BF16 responses were reused after
+checking the model, tokenizer, inputs and keys. A fresh Q4_K_M + FP16
+run reproduced all 24 archived responses byte for byte. Prose grades
+carry over only for identical task, source, rubric, checks and text.
+
+All 17 distinct prose responses matched earlier adjudications exactly.
+All four arms reached EOS on every task.
+
+| Weights and KV | Objective / 16 | Prose / 8 | Whole answers / 24 | Fixed / introduced vs Q4_K_M + FP16 |
+|---|---:|---:|---:|---:|
+| BF16 + FP16 | 12 | 7 | 19 | 3 / 1 |
+| Q4_K_M + FP16 | 11 | 6 | 17 | 0 / 0 |
+| Q4_K_M + P8-Tail | 10 | 6 | 16 | 0 / 1 |
+| Q4_K_M + K6/V6 | 10 | 6 | 16 | 0 / 1 |
+
+K6/V6 reproduced all output IDs including EOS for 23/24 P8-Tail and
+22/24 Q4_K_M + FP16 cases. Both compressed modes missed the signed
+setup-time exception in `booking_resolution_en_02`, giving 18:25 instead
+of 18:20. The other K6/V6 change relative to FP16 added “recommended”
+to the description of a line width in `ru_caption_editor_release` without
+changing the verdict. Both compressed arms fixed one BF16 error and
+introduced four. The weight change alone already accounted for the fix
+and three of the four regressions. The matched grades between K6/V6
+and P8-Tail on these tasks do not establish general quality parity.
+
+#### One disputed digit
+
+A post-hoc diagnostic replayed the 1,946-token booking input with the
+same one-token holdout. Each run reproduced the same 32 leading output
+tokens. At token 33 the two highest logits belonged to `0` and `5`.
+The margin below is logit(0) − logit(5). A positive value gives the
+correct setup time. The dense margin was +4.35862 for BF16 weights
+and +0.09866 for Q4_K_M. Holding those quantized weights fixed gave:
+
+| Cold rows | Times still in FP16 | K6/V6 margin | P8-Tail margin |
+|---:|---|---:|---:|
+| 922 | Neither | −0.06745 | −0.59645 |
+| 704 | Neither | −0.04316 | −0.53598 |
+| 640 | Signed exception only | −0.26706 | −0.02812 |
+| 512 | Both | −0.00608 | +0.06593 |
+
+The original and signed times end at zero-based input positions 540
+and 676. Retaining both in FP16 still left K6/V6 just on the wrong side
+of the decision. This sweep changes other rows and the attention path
+as well. It cannot isolate an individual causal page or separate rounding
+effects from quantization. It did not change the 24-task scores or CLI
+policy.
+
+The [packing and attention tests](../spec/dory2_k6_attention_spec.cr)
+compare defined bytes against a separate CPU quantizer and all 3,072
+outputs against FP64 attention on the quantized prefix and FP16 suffix.
+They exercise a partial page and an append at position 4,096.
+The [session test](../spec/dory2_k6_session_spec.cr) checks checkpoint
+restoration after odd queue lengths, scalar replay and allocation
+lifetime. Set `DORY2_GPU_TESTS=1` and `DORY2_Q4_GGUF` for these tests.
+
 ### Adaptive P8-tail decode on Metal
 
 The optional [P8Session](../src/ml/models/dory2/metal/p8_session.cr)

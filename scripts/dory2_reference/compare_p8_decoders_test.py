@@ -11,6 +11,20 @@ def run_info():
              tps=128_000 / ms) for i, ms in enumerate((1600, 1800, 2000), 1)])
 
 
+class NativeKVTest(unittest.TestCase):
+    def test_no_dense_fallback_or_missing_last_page(self):
+        hot = 9 * (4208 - 3104) * 4096
+        records = dict(context=4208, cold=3104, prefix=4112, wide_pages=[])
+        for mode, packed in [('k6', 49 * 9 * 8 * 13824),
+                             ('p8-tail', 1024 + 3104 * (7 * 2304 + 2 * 2560))]:
+            info = dict(records, mode=mode, kv_bytes=hot + packed)
+            comparison.check_candidate(info)
+            for change in (dict(kv_bytes=4208 * 4096 * 9), dict(kv_bytes=hot + packed - 1),
+                           dict(wide_pages=[[]] * 9), dict(cold=3103), dict(mode='fp16')):
+                with self.subTest(mode=mode, change=change), self.assertRaises(ValueError):
+                    comparison.check_candidate(dict(info, **change))
+
+
 class TimingTest(unittest.TestCase):
     def test_real_clock_windows_cannot_be_swapped(self):
         def arm(start_ms):

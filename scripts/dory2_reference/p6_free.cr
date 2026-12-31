@@ -3,6 +3,7 @@ require "digest/sha256"
 require "set"
 require "./qbit_replay_session"
 require "../../src/ml/metal/process_lease"
+require "../../src/ml/models/dory2/metal/k6_session"
 
 private alias Dory = ML::Dory2::Metal
 private alias ReplayQbitSession = Dory2Reference::QBitReplay::ReplayQbitSession
@@ -59,7 +60,7 @@ private def fresh_output(path : String) : IO::FileDescriptor
   IO::FileDescriptor.new(fd)
 end
 
-private def checked_greedy(session : ReplayQbitSession, reported : Int32, step : Int32) : Int32
+private def checked_greedy(session : Dory::PredictionSession, reported : Int32, step : Int32) : Int32
   row = session.logits
   raise "Unexpected logit width at step #{step}" unless row.size == VOCAB
   best = 0
@@ -76,15 +77,19 @@ private def run_prompt(weights : Dory::Weights, arm : String, prompt : Prompt, o
   unless context > 0 && context <= Dory::Session::MAX_CONTEXT
     raise ArgumentError.new("Prompt context exceeds Dory2 capacity")
   end
-  session = ReplayQbitSession.new(weights, 2, context)
+  session = case arm
+            when "k6"      then Dory::K6Session.new(weights, 2, context)
+            when "p8-tail" then Dory::P8Session.new(weights, 2, context)
+            else                ReplayQbitSession.new(weights, 2, context)
+            end
   begin
-    raise "Expected #{KV_SLOTS} KV slots, got #{session.slot_count}" if arm.in?("p6", "tail", "sink") && session.slot_count != KV_SLOTS
     cold_end = Math.max(0, prompt.ids.size - 1024)
     cold_first = arm == "sink" ? 1 : 0
     cold_rows = arm.in?("p6", "tail", "sink") ? Math.max(0, cold_end - cold_first) : 0
     packed_cold_bytes = 0_i64
     sink_rows = arm == "sink" ? 1_i32 : 0_i32
     tail_exceptions = 0_i64
+    compact_slots = 0
     prefill_prediction = nil.as(Int32?)
     if prompt.holdout == 1
       prefix = prompt.ids[0, prompt.ids.size - 1]
@@ -92,12 +97,34 @@ private def run_prompt(weights : Dory::Weights, arm : String, prompt : Prompt, o
     else
       prefill_prediction = session.append(prompt.ids)
     end
-    if arm == "p6" && cold_rows > 0
-      packed_cold_bytes = session.reconstruct_cold!(cold_first, cold_end, "kv", 6, false)
-    elsif arm.in?("tail", "sink") && cold_rows > 0
-      stats = session.reconstruct_cold_with_stats!(cold_first, cold_end, "kv", 6, true)
-      packed_cold_bytes = stats.packed_bytes
-      tail_exceptions = stats.tail_exceptions
+    if session.is_a?(ReplayQbitSession)
+      if arm.in?("p6", "tail", "sink") && session.slot_count != KV_SLOTS
+        raise "Expected #{KV_SLOTS} KV slots, got #{session.slot_count}"
+      end
+      if arm == "p6" && cold_rows > 0
+        packed_cold_bytes = session.reconstruct_cold!(cold_first, cold_end, "kv", 6, false)
+      elsif arm.in?("tail", "sink") && cold_rows > 0
+        stats = session.reconstruct_cold_with_stats!(cold_first, cold_end, "kv", 6, true)
+        packed_cold_bytes = stats.packed_bytes
+        tail_exceptions = stats.tail_exceptions
+      end
+    elsif cold_end > 0 && session.position < context
+      hot_rows = 1024 - prompt.holdout
+      payload_bytes = case session
+                      when Dory::K6Session
+                        session.freeze_k6!(hot_rows)
+                        session.kv_bytes
+                      when Dory::P8Session
+                        session.freeze_p8!(hot_rows, refine: false)
+                        compact_slots = session.compact_slots.size
+                        session.kv_bytes - 256 * sizeof(Float32)
+                      else
+                        raise "Unknown native KV session"
+                      end
+      cold_rows = session.position - hot_rows
+      raise "Unexpected native cold prefix length" unless cold_rows == cold_end
+      hot_bytes = KV_SLOTS * (context - cold_rows).to_i64 * Dory::Ops::KV_BYTES_PER_TOKEN
+      packed_cold_bytes = payload_bytes - hot_bytes
     end
 
     next_token = if prompt.holdout == 1
@@ -128,6 +155,7 @@ private def run_prompt(weights : Dory::Weights, arm : String, prompt : Prompt, o
           json.field "sink_rows", sink_rows
           json.field "tail_exceptions", tail_exceptions
         end
+        json.field "compact_slots", compact_slots if arm == "p8-tail"
       end
     end
     output.puts
@@ -141,7 +169,7 @@ abort "Usage: p6_free MODEL.gguf ARM INPUT.jsonl OUT.jsonl" unless ARGV.size == 
 
 begin
   model, arm, input_path, output_path = ARGV
-  raise ArgumentError.new("ARM must be bf16, fp16, p6, tail or sink") unless arm.in?("bf16", "fp16", "p6", "tail", "sink")
+  raise ArgumentError.new("ARM must be bf16, fp16, p6, tail, sink, k6 or p8-tail") unless arm.in?("bf16", "fp16", "p6", "tail", "sink", "k6", "p8-tail")
   prompts = parse_prompts(input_path)
   output = fresh_output(output_path)
   begin
