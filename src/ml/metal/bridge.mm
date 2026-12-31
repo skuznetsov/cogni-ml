@@ -490,7 +490,10 @@ extern "C" void* create_buffer_no_copy_impl(void* ptr, int64_t size, int32_t sto
 
 extern "C" void* buffer_contents_impl(void* handle) {
     if (handle == nullptr) return nullptr;
-    id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)handle;
+    // The caller owns the handle for the entire use of the returned pointer.
+    // Make the receiver lifetime precise so ARC does not retain/autorelease
+    // it for an interior pointer on threads without a draining pool.
+    __attribute__((objc_precise_lifetime)) id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)handle;
     return buffer.contents;
 }
 
