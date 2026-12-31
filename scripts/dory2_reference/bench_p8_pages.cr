@@ -86,8 +86,9 @@ while (arg = ARGV.first?) && arg.starts_with?("--")
   end
   ARGV.shift
 end
-raise "Usage: bench_p8_pages [--decode=scalar|sparse|queued|queued-dense] [--length=N] [--warmup] fp16|p8|p8-tail|k6|pagesN|uniformN|projectedN|massN|hybridNxR|spreadNxR|queryNxR IDS_FILE NEW_DIR [REPS] [STEPS] [ALTERNATE_IDS ...]" unless ARGV.size >= 3
+raise "Usage: bench_p8_pages [--decode=scalar|sparse|queued|queued-dense] [--length=N] [--warmup] fp16|p8|p8-tail|k6|k46|k46-q|k46-control|k6-guard|pagesN|uniformN|projectedN|massN|hybridNxR|spreadNxR|queryNxR IDS_FILE NEW_DIR [REPS] [STEPS] [ALTERNATE_IDS ...]" unless ARGV.size >= 3
 mode, path, folder = ARGV.first(3)
+page_mode = Dory::K6PagePlan::POLICIES.includes?(mode)
 raise "Expected a page-aligned evaluation length" unless length.in?(4096..Dory::Session::MAX_CONTEXT) && length % 32 == 0
 queued = decoder.in?("queued", "queued-dense")
 prefix = length - SUFFIX
@@ -107,7 +108,7 @@ percent = if match = /\A(?:pages|uniform|projected|mass)(\d{1,3})\z/.match(mode)
             reconstruction = match[2].to_i
             raise "Invalid reconstruction share" unless reconstruction.in?(1..100)
             match[1].to_i
-          elsif mode.in?("fp16", "p8", "p8-tail", "k6")
+          elsif page_mode || mode.in?("fp16", "p8", "p8-tail", "k6")
             0
           else
             raise "Invalid mode"
@@ -132,7 +133,7 @@ begin
   begin
     raise "Expected Dory2 Q4_K_M" unless weights.inspector.quantized?
     weights.prepare_sparse_down if decoder == "sparse"
-    session = if queued && mode == "k6"
+    session = if queued && (page_mode || mode == "k6")
                 Dory::QueuedK6Session.new(weights, 2, context, prepare_sparse: decoder == "queued")
               elsif queued && mode.in?("p8", "p8-tail")
                 Dory::QueuedP8Session.new(weights, 2, context, prepare_sparse: decoder == "queued")
@@ -140,7 +141,7 @@ begin
                 Dory::QueuedPagedP8Session.new(weights, 2, context, prepare_sparse: decoder == "queued")
               elsif mode == "fp16"
                 Dory::CheckpointSession.new(weights, 2, context)
-              elsif mode == "k6"
+              elsif page_mode || mode == "k6"
                 Dory::K6Session.new(weights, 2, context)
               elsif mode.in?("p8", "p8-tail")
                 Dory::P8Session.new(weights, 2, context)
@@ -165,6 +166,7 @@ begin
                 plans = session.wide_pages
                 token
               else
+                session.capture_page_queries!(prefix) if mode == "k46-q" && session.is_a?(Dory::K6Session)
                 token = session.append(prompt)
                 if session.is_a?(Dory::P8Session)
                   freeze = Time.instant
@@ -172,7 +174,7 @@ begin
                   freeze_seconds = (Time.instant - freeze).total_seconds
                 elsif session.is_a?(Dory::K6Session)
                   freeze = Time.instant
-                  session.freeze_k6!(HOT)
+                  page_mode ? session.freeze_k6_pages!(HOT, mode) : session.freeze_k6!(HOT)
                   freeze_seconds = (Time.instant - freeze).total_seconds
                 end
                 token
@@ -236,8 +238,9 @@ begin
         timings << {start_ns: start, end_ns: finish, tps: tps, gpu_seconds: gpu_seconds}
         puts "rep=#{rep} steps=#{steps} start=#{start} end=#{finish} tps=#{tps}"
       end
-      query_rows = percent > 0 && (reconstruction < 100 || query_weighted) ? 8 : 0
-      result = {mode: mode, context: context, prefix: prefix, cold: cold, query_rows: query_rows, steps: steps,
+      query_rows = mode == "k46-q" || (percent > 0 && (reconstruction < 100 || query_weighted)) ? 8 : 0
+      page_modes = session.is_a?(Dory::K6Session) ? session.page_modes : [] of Array(UInt8)
+      result = {page_modes: page_modes, mode: mode, context: context, prefix: prefix, cold: cold, query_rows: query_rows, steps: steps,
                 decoder: decoder, sparse_layers: sparse_layers, live_bytes: live_bytes, prefill_peak_bytes: prefill_peak_bytes,
                 warmup_steps: warm.size, final_logits_sha256: final_sha,
                 reconstruction_percent: reconstruction, stratified: mode.starts_with?("spread"), query_weighted: query_weighted,

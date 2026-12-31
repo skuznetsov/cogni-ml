@@ -7,6 +7,8 @@ import re
 from collections import Counter
 from pathlib import Path
 
+from k6_pages import PAGE_ARMS, POLICIES, cold_bytes, interactions, page_transitions
+
 ARMS = ('bf16', 'fp16', 'p6')
 TAIL_ARMS = (*ARMS, 'tail', 'sink')
 NATIVE_ARMS = ('bf16', 'fp16', 'p8-tail', 'k6')
@@ -70,7 +72,7 @@ def decode(tokenizer, row):
 
 
 def index_rows(samples, rows, arm):
-    if arm not in (*TAIL_ARMS, *NATIVE_ARMS[2:]) or not samples or len(samples) != len(rows):
+    if arm not in (*TAIL_ARMS, *NATIVE_ARMS[2:], *PAGE_ARMS) or not samples or len(samples) != len(rows):
         raise ValueError(f'incomplete or unknown arm {arm}')
     indexed = {}
     for sample, row in zip(samples, rows):
@@ -78,7 +80,7 @@ def index_rows(samples, rows, arm):
         n = len(sample['ids'])
         sink = int(arm == 'sink')
         cold = n - HOT - sink if arm not in ('bf16', 'fp16') else 0
-        if arm in NATIVE_ARMS[2:] and sample['holdout'] == 0 and sample['max_new'] == 1:
+        if arm in (*NATIVE_ARMS[2:], *PAGE_ARMS[2:]) and sample['holdout'] == 0 and sample['max_new'] == 1:
             raise ValueError(f'{arm} {case}: no decode step after packing')
         heads = cold * 9 * 16  # Nine slots, eight K and eight V heads per row.
         metadata = dict(arm=arm, id=case, prompt_tokens=n, cold_rows=cold,
@@ -91,7 +93,10 @@ def index_rows(samples, rows, arm):
                 raise ValueError(f'{arm} {case}: invalid exception count')
             # UInt16 count per head and one UInt8 channel + FP16 value per exception.
             metadata.update(sink_rows=sink, packed_cold_bytes=heads * 106 + count * 3)
-        elif arm == 'k6':
+        elif arm.removeprefix('bf16-') in POLICIES:
+            size = cold_bytes(arm.removeprefix('bf16-'), cold, n + sample['max_new'] - 1, row.get('page_modes'))
+            metadata.update(packed_cold_bytes=size)
+        elif arm in ('k6', 'bf16-k6'):
             # A partial final page still occupies all eight head records in every slot.
             metadata.update(packed_cold_bytes=((cold + 63) // 64) * 9 * 8 * 13824)
         elif arm == 'p8-tail':
@@ -209,8 +214,13 @@ def collect(root, tokenizer, tokenizer_path, arms=ARMS):
             review.append(dict(id=case, prompt=task['prompt'], rubric=task['expected'],
                                fields=fields,
                                candidates=[candidates[k] for k in sorted(candidates)]))
-        results.append(dict(id=case, family=task['family'], expected=task['expected'],
-                            kind=task['kind'], language=task['language'], outputs=outputs))
+        result = dict(id=case, family=task['family'], expected=task['expected'],
+                      kind=task['kind'], language=task['language'], outputs=outputs)
+        if arms == PAGE_ARMS:
+            for policy in ('k46', 'k46-q'):
+                result.setdefault('pages_bf16_to_q4', {})[policy] = page_transitions(
+                    runs['bf16-' + policy][case]['page_modes'], runs[policy][case]['page_modes'])
+        results.append(result)
     return results, review
 
 
@@ -276,8 +286,9 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--tails', action='store_true', help='also compare P6-Tail and P6-Tail + Sink')
     modes.add_argument('--native-kv', action='store_true', help='compare native P8-Tail and K6/V6 with BF16 and FP16 KV')
+    modes.add_argument('--page-kv', action='store_true', help='cross BF16 and Q4_K_M weights with native page policies')
     args = parser.parse_args()
-    arms = NATIVE_ARMS if args.native_kv else TAIL_ARMS if args.tails else ARMS
+    arms = PAGE_ARMS if args.page_kv else NATIVE_ARMS if args.native_kv else TAIL_ARMS if args.tails else ARMS
     root = args.directory
     tokenizer = Tokenizer.from_file(str(args.tokenizer))
     if args.action.startswith('prepare'):
@@ -291,6 +302,14 @@ def main():
     if review and (not args.verdicts or parse((root / 'review.json').read_text()) != review):
         parser.error('supply verdicts for the current blinded review')
     totals = score(results, review, parse(args.verdicts.read_text()) if args.verdicts else {}, arms)
+    if args.page_kv:
+        totals['weight_kv'] = interactions(results, ('k6', 'k46', 'k46-q'))
+        totals['pages_bf16_to_q4'] = {}
+        for policy in ('k46', 'k46-q'):
+            transitions = Counter()
+            for row in results:
+                transitions.update(row['pages_bf16_to_q4'][policy])
+            totals['pages_bf16_to_q4'][policy] = dict(transitions)
     dump(root / 'results.json', dict(summary=totals, cases=results))
     print(json.dumps(totals, indent=2))
 

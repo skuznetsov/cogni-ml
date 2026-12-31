@@ -1,0 +1,231 @@
+require "spec"
+
+{% if flag?(:darwin) && flag?(:aarch64) && !flag?(:cpu_only) %}
+  require "../src/ml/models/dory2/metal/k6_session"
+  require "../src/ml/models/dory2/metal/k6_pages_attention"
+  require "../src/ml/models/dory2/metal/k6_page_plan"
+  require "../src/ml/metal/process_lease"
+
+  private alias K6CapacityView = ML::Dory2::View
+  private alias K6CapacityRows = ML::Dory2::Metal::Rows
+  private alias K6CapacityPrefix = ML::Dory2::Metal::K6PagesPrefix
+  private alias K6CapacityPlan = ML::Dory2::Metal::K6PagePlan
+  private alias K6CapacityOps = ML::Dory2::Metal::Ops
+
+  private class K6CapacityProbeSession < ML::Dory2::Metal::K6Session
+    def seed_dense_cache!(position : Int32, prefix_rows : Int32) : Nil
+      raise ArgumentError.new("Expected a nine-slot 256K session") unless @kv.size == 9 && @context == 262_144
+
+      row_bytes = ML::Dory2::Metal::Ops::KV_BYTES_PER_TOKEN
+      slot_bytes = @context.to_i64 * row_bytes
+      prefix_bytes = prefix_rows.to_i64 * row_bytes
+      suffix_bytes = slot_bytes - prefix_bytes
+      raise ArgumentError.new("Invalid synthetic prefix size") unless prefix_bytes > 0 && suffix_bytes > 0
+
+      @kv.each do |slot|
+        slot.size.should eq(slot_bytes)
+        slot.buffer.storage_mode.private?.should be_true
+        slot.offset.should eq(0)
+      end
+      @kv.map(&.buffer.object_id).uniq.size.should eq(9)
+      ML::Metal::Dispatch.execute_blit do |blit|
+        @kv.each do |slot|
+          blit.fill_buffer(slot.buffer, 0x3c_u8, slot.offset.to_i32, prefix_bytes.to_i32)
+          blit.fill_buffer(slot.buffer, 0_u8, (slot.offset + prefix_bytes).to_i32, suffix_bytes.to_i32)
+        end
+      end
+      @position = position
+    end
+
+    def slot_for_test(index : Int32) : K6CapacityView
+      @kv[index]
+    end
+
+    def packed_prefixes_for_test : Array(K6CapacityPrefix)
+      @prefixes.map { |prefix| prefix.as(K6CapacityPrefix) }
+    end
+  end
+
+  private def k6_capacity_warm_page_pipelines(session : K6CapacityProbeSession) : Nil
+    view = session.slot_for_test(0)
+    scores = K6CapacityPrefix.scores(view, 64)
+    scores.size.should eq(8)
+    prefix = nil.as(K6CapacityPrefix?)
+    begin
+      prefix = K6CapacityPrefix.pack(view, 64, Array(UInt8).new(8, 4_u8))
+    ensure
+      prefix.try { |packed| packed.packed.buffer.release }
+    end
+  end
+
+  describe "Dory2 actual K6 page capacity freeze" do
+    it "freezes all nine 256K session slots into the 3 GiB resident budget" do
+      path = ENV["DORY2_Q4_GGUF"]?
+      pending!("Set DORY2_GPU_TESTS=1, DORY2_K6_CAPACITY=1 and DORY2_Q4_GGUF") unless ENV["DORY2_GPU_TESTS"]? == "1" && ENV["DORY2_K6_CAPACITY"]? == "1" && path
+
+      lease = ML::Metal::ProcessLease.acquire
+      weights = nil.as(ML::Dory2::Metal::Weights?)
+      session = nil.as(K6CapacityProbeSession?)
+      late_buffers = [] of ML::MetalBuffer
+      map_stage = nil.as(ML::MetalBuffer?)
+      begin
+        pending!("Metal device unavailable") unless ML::Metal::Device.init!
+        weights = ML::Dory2::Metal::Weights.new(path.not_nil!)
+
+        context = 262_144
+        position = 262_143
+        hot_rows = 1_023
+        cold_rows = position - hot_rows
+        slots = 9
+        row_bytes = K6CapacityOps::KV_BYTES_PER_TOKEN
+        dense_slot_bytes = context.to_i64 * row_bytes
+        dense_kv_bytes = slots.to_i64 * dense_slot_bytes
+        hot_bytes = (context - cold_rows).to_i64 * row_bytes
+        max_bytes = 3_i64 << 30
+
+        session = K6CapacityProbeSession.new(weights, 2, context)
+        session.layout.kv_slots.should eq(slots)
+        # The GDP state is explicitly zeroed. The synthetic cache does not
+        # represent a chronological prefill or a language-quality test.
+        session.reset
+        session.seed_dense_cache!(position, cold_rows)
+        session.position.should eq(position)
+        k6_capacity_warm_page_pipelines(session.not_nil!)
+
+        plan = K6CapacityPlan.new(cold_rows, context, "k46")
+        plan.entries.should eq((cold_rows + 63) // 64 * 8)
+        device = ML::Metal::Device.instance
+        allocated_before = device.current_allocated_size
+        non_kv_baseline = allocated_before - dense_kv_bytes
+        non_kv_baseline.should be >= 0_i64
+        live_before = ML::MetalBuffer.stats[:live_bytes]
+
+        session.freeze_k6_pages!(hot_rows, "k46")
+        # The live allocation counter records requested buffer sizes, independent
+        # of device alignment and the driver's deferred release of retired buffers.
+        peak = ML::MetalBuffer.stats[:peak_bytes]
+        allocated_immediate = device.current_allocated_size
+        sleep 200.milliseconds
+        allocated_200ms = device.current_allocated_size
+        sleep 800.milliseconds
+        allocated_1s = device.current_allocated_size
+
+        requested_bytes = plan.bytes * slots + hot_bytes * slots
+        requested_bytes.should eq(session.kv_bytes)
+        requested_bytes.should be <= max_bytes
+        live_after = ML::MetalBuffer.stats[:live_bytes]
+        expected_live_after = live_before - dense_kv_bytes + requested_bytes
+        live_after.should eq(expected_live_after)
+
+        puts "Dory2 actual K6 freeze " +
+             "requested_bytes=#{requested_bytes} max_bytes=#{max_bytes} " +
+             "live_before=#{live_before} live_after=#{live_after} expected_live_after=#{expected_live_after} " +
+             "current_before=#{allocated_before} current_immediate=#{allocated_immediate} " +
+             "current_200ms=#{allocated_200ms} current_1s=#{allocated_1s} requested_peak=#{peak} " +
+             "non_kv_baseline=#{non_kv_baseline} " +
+             "net_before=#{allocated_before - non_kv_baseline} " +
+             "net_immediate=#{allocated_immediate - non_kv_baseline} " +
+             "net_200ms=#{allocated_200ms - non_kv_baseline} " +
+             "net_1s=#{allocated_1s - non_kv_baseline} " +
+             "net_requested_peak=#{peak - live_before + dense_kv_bytes}"
+
+        # Each slot keeps one host audit byte per head-page after conversion.
+        (allocated_1s - non_kv_baseline).should be >= requested_bytes
+        (allocated_1s - non_kv_baseline + slots.to_i64 * plan.entries).should be <= max_bytes
+
+        modes_by_slot = session.page_modes
+        modes_by_slot.size.should eq(slots)
+        prefixes = session.packed_prefixes_for_test
+        prefixes.size.should eq(slots)
+        map_entries = plan.entries
+        map_bytes = map_entries.to_i64 * sizeof(UInt32)
+        map_stage = ML::MetalBuffer.new(map_bytes, ML::StorageMode::Shared)
+
+        prefixes.each_with_index do |prefix, slot_index|
+          modes = modes_by_slot[slot_index]
+          prefix.rows.should eq(cold_rows)
+          prefix.packed.size.should eq(plan.bytes)
+          prefix.packed.buffer.storage_mode.private?.should be_true
+          modes.size.should eq(plan.entries)
+          modes.count(4_u8).should eq(plan.entries - plan.six - plan.exact)
+          modes.count(6_u8).should eq(plan.six)
+          modes.count(16_u8).should eq(plan.exact)
+
+          ML::Metal::Dispatch.execute_blit do |blit|
+            blit.copy_buffer(prefix.packed.buffer, prefix.packed.offset.to_i32,
+              map_stage, 0, map_bytes.to_i32)
+          end
+          actual_map = map_stage.contents.as(UInt32*)
+          cursor = map_bytes
+          modes.each_with_index do |mode, entry|
+            page_bytes, tag = case mode
+                              when  4_u8 then {9_728_i64, 0_u32}
+                              when  6_u8 then {13_824_i64, 1_u32}
+                              when 16_u8 then {32_768_i64, 2_u32}
+                              else
+                                raise "Unexpected K6 page mode #{mode}"
+                              end
+            actual_map[entry].should eq(cursor.to_u32 | tag)
+            cursor += page_bytes
+          end
+          cursor.should eq(prefix.packed.size)
+          session.slot_for_test(slot_index).size.should eq(hot_bytes)
+          session.slot_for_test(slot_index).buffer.storage_mode.private?.should be_true
+        end
+        map_stage.release
+        map_stage = nil
+
+        input = ML::MetalBuffer.from_array(Array(Float32).new(5_120, 0.0_f32))
+        late_buffers << input
+        input_view = K6CapacityView.new(input)
+        q = K6CapacityRows.new(input_view.slice(0, 3_072), 1, 3_072, 11_264)
+        k = K6CapacityRows.new(input_view.slice(3_072, 1_024), 1, 1_024, 11_264)
+        v = K6CapacityRows.new(input_view.slice(4_096, 1_024), 1, 1_024, 11_264)
+        output = ML::MetalBuffer.new(3_072_i64 * sizeof(Float32))
+        late_buffers << output
+        output_rows = K6CapacityRows.new(K6CapacityView.new(output), 1, 3_072, 3_072)
+        planes = (position + 4_096) // 4_096
+        scratch = ML::MetalBuffer.new((planes + 1).to_i64 * K6CapacityOps::ATTENTION_PARTIAL_FLOATS *
+                                      sizeof(Float32))
+        late_buffers << scratch
+
+        command = ML::Metal::CommandBuffer.new
+        encoder = ML::Metal::ComputeEncoder.new(command)
+        begin
+          op = K6CapacityOps.new(encoder, weights, decode_rows: true)
+          op.attention_k6_pages(q, k, v, session.slot_for_test(0),
+            prefixes[0], position, output_rows,
+            K6CapacityView.new(scratch))
+        ensure
+          encoder.end_encoding
+        end
+        command.commit_and_wait
+
+        expected_value = (1.0_f32 + 60.0_f32 / 1024) * cold_rows.to_f32 / context.to_f32
+        output_values = output.contents.as(Float32*)
+        max_error = 0.0_f32
+        3_072.times do |index|
+          value = output_values[index]
+          value.finite?.should be_true
+          max_error = Math.max(max_error, (value - expected_value).abs)
+        end
+        puts "Dory2 actual K6 freeze attention expected=#{expected_value} max_error=#{max_error}"
+        max_error.should be <= 0.0001_f32
+
+        # The direct check above did not advance the session. The public
+        # append must rewrite that last slot and traverse all nine visits.
+        session.append([42]).should be >= 0
+        session.position.should eq(context)
+        session.logits.all?(&.finite?).should be_true
+        session.kv_bytes.should eq(requested_bytes)
+        expect_raises(ArgumentError, /context exceeded/) { session.append([42]) }
+      ensure
+        map_stage.try(&.release)
+        late_buffers.reverse_each(&.release)
+        session.try(&.close)
+        weights.try(&.close)
+        lease.close
+      end
+    end
+  end
+{% end %}

@@ -77,10 +77,12 @@ private def run_prompt(weights : Dory::Weights, arm : String, prompt : Prompt, o
   unless context > 0 && context <= Dory::Session::MAX_CONTEXT
     raise ArgumentError.new("Prompt context exceeds Dory2 capacity")
   end
-  session = case arm
-            when "k6"      then Dory::K6Session.new(weights, 2, context)
-            when "p8-tail" then Dory::P8Session.new(weights, 2, context)
-            else                ReplayQbitSession.new(weights, 2, context)
+  policy = arm.lchop("bf16-")
+  page_mode = Dory::K6PagePlan::POLICIES.includes?(policy)
+  session = case
+            when policy == "k6" || page_mode then Dory::K6Session.new(weights, 2, context)
+            when policy == "p8-tail"         then Dory::P8Session.new(weights, 2, context)
+            else                                  ReplayQbitSession.new(weights, 2, context)
             end
   begin
     cold_end = Math.max(0, prompt.ids.size - 1024)
@@ -90,6 +92,9 @@ private def run_prompt(weights : Dory::Weights, arm : String, prompt : Prompt, o
     sink_rows = arm == "sink" ? 1_i32 : 0_i32
     tail_exceptions = 0_i64
     compact_slots = 0
+    if policy == "k46-q" && session.is_a?(Dory::K6Session)
+      session.capture_page_queries!(prompt.ids.size - prompt.holdout)
+    end
     prefill_prediction = nil.as(Int32?)
     if prompt.holdout == 1
       prefix = prompt.ids[0, prompt.ids.size - 1]
@@ -112,7 +117,7 @@ private def run_prompt(weights : Dory::Weights, arm : String, prompt : Prompt, o
       hot_rows = 1024 - prompt.holdout
       payload_bytes = case session
                       when Dory::K6Session
-                        session.freeze_k6!(hot_rows)
+                        page_mode ? session.freeze_k6_pages!(hot_rows, policy) : session.freeze_k6!(hot_rows)
                         session.kv_bytes
                       when Dory::P8Session
                         session.freeze_p8!(hot_rows, refine: false)
@@ -144,6 +149,7 @@ private def run_prompt(weights : Dory::Weights, arm : String, prompt : Prompt, o
         json.field "id", prompt.id
         json.field "prompt_sha256", prompt.sha256
         json.field "arm", arm
+        json.field "page_modes", session.page_modes if page_mode && session.is_a?(Dory::K6Session)
         json.field "ids", generated
         json.field "prompt_tokens", prompt.ids.size
         json.field "cold_rows", cold_rows
@@ -169,7 +175,9 @@ abort "Usage: p6_free MODEL.gguf ARM INPUT.jsonl OUT.jsonl" unless ARGV.size == 
 
 begin
   model, arm, input_path, output_path = ARGV
-  raise ArgumentError.new("ARM must be bf16, fp16, p6, tail, sink, k6 or p8-tail") unless arm.in?("bf16", "fp16", "p6", "tail", "sink", "k6", "p8-tail")
+  unless arm.in?("bf16", "fp16", "p6", "tail", "sink", "k6", "p8-tail", "bf16-k6", "bf16-k46", "bf16-k46-q") || Dory::K6PagePlan::POLICIES.includes?(arm)
+    raise ArgumentError.new("Unknown Dory2 KV evaluation arm")
+  end
   prompts = parse_prompts(input_path)
   output = fresh_output(output_path)
   begin
@@ -177,7 +185,7 @@ begin
     begin
       weights = Dory::Weights.new(model)
       begin
-        if arm == "bf16"
+        if arm == "bf16" || arm.starts_with?("bf16-")
           unless !weights.inspector.quantized? && weights.inspector.tensor("output.weight").type.bf16?
             raise ArgumentError.new("Expected Dory2 BF16 weights for bf16 arm")
           end

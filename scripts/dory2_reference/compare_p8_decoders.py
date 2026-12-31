@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 
 import gpu_clock
+from k6_pages import POLICIES, cold_bytes
 from kv_projection_logits import compare
 from kv_residual import require
 from kv_value import STEPS, checked
@@ -67,14 +68,16 @@ def paired_timing(ref, run, fp16_clocks, paged_clocks):
 
 def check_candidate(info):
     mode = info['mode']
-    if mode not in ('k6', 'p8-tail'):
+    if mode not in ('k6', 'p8-tail', *POLICIES):
         require(mode != 'fp16' and len(info['wide_pages']) == 9, 'Expected a packed KV candidate')
         return
     cold = info['cold']
     require(not info['wide_pages'] and cold == info['prefix'] - 1008 and cold > 0,
             'Invalid native KV boundary or page map')
     hot = 9 * (info['context'] - cold) * 4096
-    if mode == 'k6':
+    if mode in POLICIES:
+        expected = [hot + cold_bytes(mode, cold, info['context'], info.get('page_modes'))]
+    elif mode == 'k6':
         expected = [hot + 9 * ((cold + 63) // 64) * 8 * 13824]
     else:
         expected = [hot + 1024 + cold * (i * 2304 + (9 - i) * 2560) for i in range(10)]
@@ -92,6 +95,8 @@ def score(ids_file, fp16, paged, replays, clocks=None):
     check_fields(ref, run, common + ('decoder', 'sparse_layers'))
     for folder in replays:
         other, _ = load_run(folder, ids)
+        if run['mode'] in POLICIES:
+            check_fields(run, other, ('page_modes',))
         check_fields(run, other, common + (
             'mode', 'cold', 'query_rows', 'kv_bytes', 'wide_pages', 'packed_sha256',
             'decoded_sha256', 'logits_sha256', 'alternate_logits', 'greedy', 'final_logits_sha256'))
@@ -104,11 +109,11 @@ def score(ids_file, fp16, paged, replays, clocks=None):
                   top1_rows=sum(metrics['top1_match']), rows=STEPS,
                   mean_kl_nats=float(np.mean(metrics['kl_nats'])),
                   fp16_kv_bytes=ref['kv_bytes'], paged_kv_bytes=run['kv_bytes'])
-    if run['mode'] in ('k6', 'p8-tail'):
+    if run['mode'] in ('k6', 'p8-tail', *POLICIES):
         result['candidate_kv_bytes'] = result.pop('paged_kv_bytes')
     if clocks is not None:
         result['timing'] = paired_timing(ref, run, *(json.loads(p.read_text()) for p in clocks))
-        if run['mode'] in ('k6', 'p8-tail'):
+        if run['mode'] in ('k6', 'p8-tail', *POLICIES):
             result['timing']['candidate'] = result['timing'].pop('paged')
     return result
 
@@ -117,7 +122,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('ids', type=Path)
     parser.add_argument('fp16', type=Path)
-    parser.add_argument('paged', type=Path, metavar='candidate', help='Paged P8, p8-tail or k6 result directory')
+    parser.add_argument('paged', type=Path, metavar='candidate', help='Paged P8, p8-tail, k6 or mixed page result directory')
     parser.add_argument('replays', type=Path, nargs='*',
                         help='Additional same-policy runs requiring bitwise parity')
     parser.add_argument('--clocks', nargs=2, type=Path, metavar=('FP16_JSON', 'PAGED_JSON'),

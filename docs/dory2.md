@@ -948,6 +948,13 @@ The [session test](../spec/dory2_k6_session_spec.cr) checks checkpoint
 restoration after odd queue lengths, scalar replay and allocation
 lifetime. Set `DORY2_GPU_TESTS=1` and `DORY2_Q4_GGUF` for these tests.
 
+#### Weight and KV sensitivity
+
+The [mixed K4/K6/FP16 experiment](dory2_k6_pages.md) crosses both
+weight types with KV precision, measures the complete nine-visit
+capacity, and replays individual page interventions at fixed token
+histories. The CLI continues to use FP16 KV.
+
 ### Adaptive P8-tail decode on Metal
 
 The optional [P8Session](../src/ml/models/dory2/metal/p8_session.cr)

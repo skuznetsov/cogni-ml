@@ -1,13 +1,122 @@
 require "./checkpoint"
 require "./k6_attention"
+require "./k6_page_plan"
+require "./k6_pages_attention"
 
 module ML::Dory2::Metal
   # Opt-in post-prefill conversion. Each logical visit keeps its own packed
   # prefix and an FP16 suffix that includes all future decode positions.
   class K6Session < CheckpointSession
-    @prefixes = [] of K6Prefix
+    private alias FrozenPrefix = K6Prefix | K6PagesPrefix
+    @prefixes = [] of FrozenPrefix
+    @page_modes = [] of Array(UInt8)
+
+    private PAGE_QUERY_ROWS  =     8
+    private PAGE_QUERY_WIDTH = 3_072
+
+    @page_queries = [] of View
+    @page_query_start = 0
+    @page_query_hits = [] of Int32
+
+    # Arm capture before the append whose final eight available positions end
+    # at end_position. The copies are encoded into the existing prefill command.
+    def capture_page_queries!(end_position : Int32) : Nil
+      ensure_live!
+      raise IO::Error.new("Dory2 K6 prefix already frozen") unless @prefixes.empty?
+      raise IO::Error.new("Finish checkpoint before Dory2 query capture") if @saved_position
+      unless !@strict_prefill && @kv.size == 9 &&
+             end_position.in?(PAGE_QUERY_ROWS...@context) &&
+             end_position - PAGE_QUERY_ROWS >= @position
+        raise ArgumentError.new("Invalid Dory2 K6 query capture range")
+      end
+      raise IO::Error.new("Dory2 K6 query capture already armed") unless @page_queries.empty?
+
+      capture_bytes = @kv.size.to_i64 * PAGE_QUERY_ROWS * PAGE_QUERY_WIDTH * sizeof(Float32)
+      device = ML::Metal::Device.instance
+      if capture_bytes > device.recommended_working_set_size - device.current_allocated_size
+        raise IO::Error.new("Insufficient Metal working set for Dory2 query capture")
+      end
+
+      fresh = [] of View
+      begin
+        @kv.size.times do
+          buffer = ML::MetalBuffer.new(PAGE_QUERY_ROWS.to_i64 * PAGE_QUERY_WIDTH * sizeof(Float32),
+            ML::StorageMode::Private)
+          fresh << View.new(buffer)
+        end
+      rescue ex
+        fresh.each(&.buffer.release)
+        raise ex
+      end
+
+      @page_query_start = end_position - PAGE_QUERY_ROWS
+      @page_query_hits = Array.new(@kv.size, 0)
+      @page_queries = fresh
+    end
+
+    # Called from attend before the ordinary prefill attention path. It adds
+    # only the opt-in copies to the command that is already being encoded.
+    private def capture_page_queries(op : Ops, slot : Int32, q : Rows, pos : Int32) : Nil
+      return if @page_queries.empty?
+      capture = @page_queries[slot]? || raise IO::Error.new("Missing Dory2 K6 query slot")
+      q.count.times do |row|
+        index = pos + row - @page_query_start
+        next if index < 0 || index >= PAGE_QUERY_ROWS
+        unless q.width == PAGE_QUERY_WIDTH && @page_query_hits[slot] == index
+          raise IO::Error.new("Unexpected Dory2 K6 query visit")
+        end
+        op.map("dory2_copy", capture.slice(index * PAGE_QUERY_WIDTH, PAGE_QUERY_WIDTH), q[row])
+        @page_query_hits[slot] += 1
+      end
+    end
+
+    # Return one slot's eight captured rows after the append command completes.
+    private def captured_page_queries(slot : Int32) : View
+      unless @page_query_start + PAGE_QUERY_ROWS == @position && slot.in?(0...@page_queries.size) && @page_query_hits.size == @kv.size &&
+             @page_query_hits.all? { |count| count == PAGE_QUERY_ROWS }
+        raise IO::Error.new("Incomplete Dory2 K6 query capture")
+      end
+      capture = @page_queries[slot]
+      expected_bytes = PAGE_QUERY_ROWS.to_i64 * PAGE_QUERY_WIDTH * sizeof(Float32)
+      raise "Invalid Dory2 K6 query capture size" unless capture.size == expected_bytes
+      capture
+    end
+
+    # Keep this explicit so the calibration caller can release after consuming
+    # queries; close and reset also call it as failure and lifecycle safeguards.
+    private def release_page_queries! : Nil
+      @page_queries.each(&.buffer.release)
+      @page_queries.clear
+      @page_query_hits.clear
+      @page_query_start = 0
+    end
+
+    def close : Nil
+      release_page_queries!
+      super
+    end
+
+    # The private GPU directory cannot follow later changes to an exported map.
+    def page_modes : Array(Array(UInt8))
+      @page_modes.map(&.dup)
+    end
 
     def freeze_k6!(hot_rows : Int32) : Nil
+      freeze_prefix!(hot_rows, nil)
+    ensure
+      release_page_queries!
+    end
+
+    def freeze_k6_pages!(hot_rows : Int32, policy : String) : Nil
+      if policy == "k46-q" && hot_rows < PAGE_QUERY_ROWS
+        raise ArgumentError.new("K6 calibration queries must follow the cold prefix")
+      end
+      freeze_prefix!(hot_rows, policy)
+    ensure
+      release_page_queries!
+    end
+
+    private def freeze_prefix!(hot_rows : Int32, policy : String?) : Nil
       ensure_live!
       raise IO::Error.new("Dory2 K6 prefix already frozen") unless @prefixes.empty?
       raise IO::Error.new("Finish checkpoint before freezing Dory2 K6") if @saved_position
@@ -17,7 +126,11 @@ module ML::Dory2::Metal
       rows = @position - hot_rows
       hot_bytes = (@context - rows).to_i64 * Ops::KV_BYTES_PER_TOKEN
       device = ML::Metal::Device.instance
-      needed = @kv.size * (K6Prefix.bytes_for(rows) + hot_bytes) + sizeof(UInt32)
+      raise ArgumentError.new("Dory2 page budgets require nine KV slots") if policy && @kv.size != 9
+      plan = K6PagePlan.new(rows, @context, policy) if policy
+      cold_bytes = plan ? plan.bytes : K6Prefix.bytes_for(rows)
+      scratch = plan ? plan.entries.to_i64 * 8 + 32768 : sizeof(UInt32)
+      needed = @kv.size.to_i64 * (cold_bytes + hot_bytes) + scratch
       if needed > device.recommended_working_set_size - device.current_allocated_size
         raise IO::Error.new("Insufficient Metal working set for Dory2 K6 conversion")
       end
@@ -25,11 +138,21 @@ module ML::Dory2::Metal
       # Publish all slots together. A failed pack or copy leaves the dense
       # views and their owners intact, including an incomplete final page.
       fresh = [] of ML::MetalBuffer
-      prefixes = [] of K6Prefix
+      prefixes = [] of FrozenPrefix
+      chosen = [] of Array(UInt8)
       suffixes = [] of View
       begin
-        @kv.each do |slot|
-          prefix = K6Prefix.pack(slot, rows)
+        @kv.each_with_index do |slot, index|
+          prefix = if plan
+                     queries = captured_page_queries(index) if plan.policy == "k46-q"
+                     scores = plan.control? ? nil : K6PagesPrefix.scores(slot, rows, queries)
+                     modes = plan.select(index, scores)
+                     raise "Dory2 page budget mismatch" unless K6PagesPrefix.bytes_for(rows, modes) == cold_bytes
+                     chosen << modes
+                     K6PagesPrefix.pack(slot, rows, modes)
+                   else
+                     K6Prefix.pack(slot, rows)
+                   end
           fresh << prefix.packed.buffer
           prefixes << prefix
           hot = ML::MetalBuffer.new(hot_bytes, ML::StorageMode::Private)
@@ -54,6 +177,7 @@ module ML::Dory2::Metal
       @buffers = owners
       @kv = suffixes
       @prefixes = prefixes
+      @page_modes = chosen
       retired.each(&.release)
     end
 
@@ -64,6 +188,7 @@ module ML::Dory2::Metal
 
     def reset : Nil
       raise IO::Error.new("Cannot reset a frozen Dory2 K6 session") unless @prefixes.empty?
+      release_page_queries!
       super
     end
 
@@ -72,6 +197,9 @@ module ML::Dory2::Metal
         raise ArgumentError.new("Frozen Dory2 K6 requires single-token decode")
       end
       super
+    rescue ex
+      release_page_queries!
+      raise ex
     end
 
     def append_predictions(ids : Array(Int32)) : Array(Int32)
@@ -80,8 +208,16 @@ module ML::Dory2::Metal
     end
 
     private def attend(op : Ops, slot : Int32, q : Rows, k : Rows, v : Rows, pos : Int32, output : Rows) : Nil
-      return super if @prefixes.empty?
-      op.attention_k6(q, k, v, @kv[slot], @prefixes[slot], pos, output, @scratch[:workspace])
+      if @prefixes.empty?
+        capture_page_queries(op, slot, q, pos) unless @page_queries.empty?
+        return super
+      end
+      prefix = @prefixes[slot]
+      if prefix.is_a?(K6PagesPrefix)
+        op.attention_k6_pages(q, k, v, @kv[slot], prefix, pos, output, @scratch[:workspace])
+      else
+        op.attention_k6(q, k, v, @kv[slot], prefix, pos, output, @scratch[:workspace])
+      end
     end
   end
 end
