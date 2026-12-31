@@ -7,65 +7,16 @@
 # Set DORY2_QBIT_BF16_GGUF to compare both native trajectories to the
 # original weights on the same forced inputs, after releasing Q4_K_M.
 # DORY2_P8_CPU_PACK=1 selects the original host packer for comparison.
-require "../../src/ml/models/dory2/metal/p8_session"
-require "./qbit_reconstruction"
+require "./qbit_replay_session"
 require "../../src/ml/metal/process_lease"
 
 private alias Dory = ML::Dory2::Metal
-private alias Reconstruction = Dory2Reference::QBitReconstruction
-private VOCAB         = 131072
-private KV_HEADS      =      8
-private KV_ROW_BYTES  =   4096
-private HEADS_PER_ROW = 2 * KV_HEADS
-private STAGING_ROWS  = 32
-
-# This tool owns the session and changes only the already committed prefix.
-# All session commands and each blit complete before the next CPU access.
-private class ReplayQbitSession < Dory::P8Session
-  def reconstruct_cold!(first : Int32, last : Int32, kv_mode : String, precision : Int32, keep_outliers : Bool,
-                        fp16_slots : Array(Int32) = [] of Int32, *, refine : Bool = false) : Int64
-    unless 0 <= first <= last <= @position
-      raise ArgumentError.new("Invalid cold KV interval")
-    end
-    return 0_i64 if first == last
-
-    staging = ML::MetalBuffer.new(STAGING_ROWS.to_i64 * KV_ROW_BYTES)
-    begin
-      source = Slice.new(staging.contents.as(UInt16*), STAGING_ROWS * KV_ROW_BYTES // sizeof(UInt16))
-      packed_bytes = 0_i64
-      @kv.each_with_index do |slot, index|
-        next if fp16_slots.includes?(index)
-        unless slot.offset % 4 == 0 && slot.size == @context.to_i64 * KV_ROW_BYTES
-          raise "Unexpected Dory2 KV slot layout"
-        end
-        pos = first
-        while pos < last
-          rows = Math.min(STAGING_ROWS, last - pos)
-          offset = (slot.offset + pos.to_i64 * KV_ROW_BYTES).to_i32
-          bytes = rows * KV_ROW_BYTES
-          ML::Metal::Dispatch.execute_blit do |blit|
-            blit.copy_buffer(slot.buffer, offset, staging, 0, bytes)
-          end
-          # Each token contains eight K heads followed by eight V heads.
-          first_head = kv_mode == "v" ? KV_HEADS : 0
-          heads_per_row = kv_mode == "kv" ? HEADS_PER_ROW : KV_HEADS
-          packed_bytes += Reconstruction.reconstruct!(source[0, bytes // sizeof(UInt16)], rows, HEADS_PER_ROW, first_head, heads_per_row, precision, keep_outliers: keep_outliers, refine: refine)
-          ML::Metal::Dispatch.execute_blit do |blit|
-            blit.copy_buffer(staging, 0, slot.buffer, offset, bytes)
-          end
-          pos += rows
-        end
-      end
-      packed_bytes
-    ensure
-      staging.release
-    end
-  end
-
-  def slot_count : Int32
-    @kv.size
-  end
-end
+private alias Reconstruction = Dory2Reference::QBitReplay::Reconstruction
+private alias ReplayQbitSession = Dory2Reference::QBitReplay::ReplayQbitSession
+private VOCAB         = Dory2Reference::QBitReplay::VOCAB
+private KV_HEADS      = Dory2Reference::QBitReplay::KV_HEADS
+private KV_ROW_BYTES  = Dory2Reference::QBitReplay::KV_ROW_BYTES
+private HEADS_PER_ROW = Dory2Reference::QBitReplay::HEADS_PER_ROW
 
 # Validate the entire row and independently check the GPU's greedy result.
 private def checked_row(session : ReplayQbitSession, greedy : Int32, step : Int32) : Array(Float32)

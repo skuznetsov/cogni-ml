@@ -1,0 +1,157 @@
+require "json"
+require "digest/sha256"
+require "set"
+require "./qbit_replay_session"
+require "../../src/ml/metal/process_lease"
+
+private alias Dory = ML::Dory2::Metal
+private alias ReplayQbitSession = Dory2Reference::QBitReplay::ReplayQbitSession
+private VOCAB    = Dory2Reference::QBitReplay::VOCAB
+private KV_SLOTS = 9
+
+private record Prompt, id : String, ids : Array(Int32), max_new : Int32, holdout : Int32, eos : Bool, sha256 : String
+
+private def integer_field(value : JSON::Any, name : String, line : Int32) : Int64
+  (value.as_i? || raise ArgumentError.new("Input line #{line}: #{name} must be an integer")).to_i64
+end
+
+private def parse_prompts(path : String) : Array(Prompt)
+  prompts = [] of Prompt
+  seen = Set(String).new
+  File.read_lines(path).each_with_index do |line, index|
+    line_number = index + 1
+    raise ArgumentError.new("Input line #{line_number} is empty") if line.empty?
+    object = JSON.parse(line).as_h
+    required = ["id", "ids", "max_new", "holdout", "eos"]
+    unless object.size == required.size && required.all? { |key| object.has_key?(key) }
+      raise ArgumentError.new("Input line #{line_number} must contain exactly id, ids, max_new, holdout and eos")
+    end
+    id = object["id"].as_s? || raise ArgumentError.new("Input line #{line_number}: id must be a string")
+    raise ArgumentError.new("Input line #{line_number}: id cannot be empty") if id.empty?
+    raise ArgumentError.new("Input line #{line_number}: duplicate id #{id.inspect}") unless seen.add?(id)
+    raw_ids = object["ids"].as_a? || raise ArgumentError.new("Input line #{line_number}: ids must be an array")
+    raise ArgumentError.new("Input line #{line_number}: ids cannot be empty") if raw_ids.empty?
+    ids = raw_ids.map_with_index do |value, index|
+      token = integer_field(value, "ids[#{index}]", line_number)
+      unless token.in?(0_i64...VOCAB.to_i64)
+        raise ArgumentError.new("Input line #{line_number}: ids[#{index}] is outside 0...#{VOCAB}")
+      end
+      token.to_i32
+    end
+    max_new = integer_field(object["max_new"], "max_new", line_number)
+    holdout = integer_field(object["holdout"], "holdout", line_number)
+    unless max_new > 0 && max_new <= Dory::Session::MAX_CONTEXT - ids.size + 1
+      raise ArgumentError.new("Input line #{line_number}: max_new exceeds available Dory2 context")
+    end
+    raise ArgumentError.new("Input line #{line_number}: holdout must be 0 or 1") unless holdout.in?(0_i64, 1_i64)
+    eos_value = object["eos"].as_bool?
+    raise ArgumentError.new("Input line #{line_number}: eos must be a boolean") if eos_value.nil?
+    eos = eos_value.not_nil!
+    prompts << Prompt.new(id, ids, max_new.to_i32, holdout.to_i32, eos, Digest::SHA256.hexdigest(ids.join(",")))
+  end
+  raise ArgumentError.new("Input JSONL has no prompts") if prompts.empty?
+  prompts
+end
+
+private def fresh_output(path : String) : IO::FileDescriptor
+  fd = LibC.open(path, LibC::O_WRONLY | LibC::O_CREAT | LibC::O_EXCL, 0o600)
+  raise IO::Error.new("Output path must be fresh and writable") if fd < 0
+  IO::FileDescriptor.new(fd)
+end
+
+private def checked_greedy(session : ReplayQbitSession, reported : Int32, step : Int32) : Int32
+  row = session.logits
+  raise "Unexpected logit width at step #{step}" unless row.size == VOCAB
+  best = 0
+  row.each_with_index do |value, index|
+    raise "Nonfinite logit at step #{step}, token #{index}" unless value.finite?
+    best = index if value > row[best]
+  end
+  raise "Greedy result differs from independent argmax at step #{step}: #{reported} != #{best}" unless reported == best
+  best
+end
+
+private def run_prompt(weights : Dory::Weights, arm : String, prompt : Prompt, output : IO::FileDescriptor) : Nil
+  context = prompt.ids.size + prompt.max_new - 1
+  session = ReplayQbitSession.new(weights, 2, context)
+  begin
+    raise "Expected #{KV_SLOTS} KV slots, got #{session.slot_count}" if arm == "p6" && session.slot_count != KV_SLOTS
+    cold_rows = arm == "p6" ? Math.max(0, prompt.ids.size - 1024) : 0
+    packed_cold_bytes = 0_i64
+    prefill_prediction = nil.as(Int32?)
+    if prompt.holdout == 1
+      prefix = prompt.ids[0, prompt.ids.size - 1]
+      session.append(prefix) unless prefix.empty?
+    else
+      prefill_prediction = session.append(prompt.ids)
+    end
+    if arm == "p6" && cold_rows > 0
+      packed_cold_bytes = session.reconstruct_cold!(0, cold_rows, "kv", 6, false)
+    end
+
+    next_token = if prompt.holdout == 1
+                   checked_greedy(session, session.append([prompt.ids.last]), 0)
+                 else
+                   checked_greedy(session, prefill_prediction.not_nil!, 0)
+                 end
+    generated = [] of Int32
+    prompt.max_new.times do |step|
+      generated << next_token
+      break if prompt.eos && next_token.in?(2, 11)
+      next_token = checked_greedy(session, session.append([next_token]), step + 1) if step + 1 < prompt.max_new
+    end
+
+    JSON.build(output) do |json|
+      json.object do
+        json.field "id", prompt.id
+        json.field "prompt_sha256", prompt.sha256
+        json.field "arm", arm
+        json.field "ids", generated
+        json.field "prompt_tokens", prompt.ids.size
+        json.field "cold_rows", cold_rows
+        json.field "packed_cold_bytes", packed_cold_bytes
+        json.field "holdout", prompt.holdout
+        json.field "max_new", prompt.max_new
+        json.field "eos", prompt.eos
+      end
+    end
+    output.puts
+    output.flush
+  ensure
+    session.close
+  end
+end
+
+abort "Usage: p6_free MODEL.gguf ARM INPUT.jsonl OUT.jsonl" unless ARGV.size == 4
+
+begin
+  model, arm, input_path, output_path = ARGV
+  raise ArgumentError.new("ARM must be bf16, fp16 or p6") unless arm.in?("bf16", "fp16", "p6")
+  prompts = parse_prompts(input_path)
+  output = fresh_output(output_path)
+  begin
+    lease = ML::Metal::ProcessLease.acquire
+    begin
+      weights = Dory::Weights.new(model)
+      begin
+        if arm == "bf16"
+          unless !weights.inspector.quantized? && weights.inspector.tensor("output.weight").type.bf16?
+            raise ArgumentError.new("Expected Dory2 BF16 weights for bf16 arm")
+          end
+        elsif !weights.inspector.quantized?
+          raise ArgumentError.new("Expected Dory2 Q4_K_M weights for #{arm} arm")
+        end
+        prompts.each { |prompt| run_prompt(weights, arm, prompt, output) }
+      ensure
+        weights.close
+      end
+    ensure
+      lease.close
+    end
+  ensure
+    output.close
+  end
+rescue ex
+  STDERR.puts "p6_free: #{ex.message}"
+  exit 1
+end

@@ -508,6 +508,133 @@ Both inputs use the same underlying text. These data establish neither
 general quality parity nor a measured memory or speed gain on Metal.
 Production attention continues to use FP16 throughout.
 
+### Free generation with Gaussian P6 KV
+
+The [quality harness](../scripts/dory2_reference/p6_quality.py) freezes
+30 [exact-answer tasks](../scripts/dory2_reference/p6_tasks.py) and eight
+[prose tasks](../scripts/dory2_reference/p6_prose.py) before inference.
+Half are in Russian and half in English. The short suite spans 1,588 to
+3,864 tokens including the chat template. The 8K length probe repeats the
+fifth case of each exact-answer family with extra archive rows before the
+question. Both suites put the source facts in the cold prefix.
+
+The [native runner](../scripts/dory2_reference/p6_free.cr) opens a fresh
+two-loop session per prompt. It prefills up to the final chat token, then
+converts rows before the last 1,024 prompt positions in the P6 arm. K and V
+use all nine slots, without tail exceptions or sink protection. The final
+chat token is consumed after conversion in all arms so that P6 can affect
+the first answer token. Each arm follows its own greedy choices with no
+drafting, checking the complete finite logits and argmax at every step.
+All generated rows stay FP16. The reference codec reconstructs FP16 before
+Metal attention. These runs measure quality, with no resident GPU memory
+or throughput claim.
+
+The paired pilot on 2026-12-31 used an M2 Max and one greedy no-thinking
+continuation per prompt and arm. Original BF16 weights used FP16 KV.
+Only the two Q4_K_M arms isolate the cold-cache intervention. Each run
+started after three fresh GPU utilization samples at or below 10%.
+All 114 primary responses reached a stop token.
+
+The three arms passed the **same 19 of 30** exact-answer cases. Each
+passed all five lookups, five joins and five JSON extractions, plus four
+of five arithmetic cases. All missed every register update and Python
+trace. Waiving answer formatting would rescue none. P6 changed three
+answers from the FP16 KV control, all wrong on both sides. For instance,
+the last Python trace changed from 90 to 94 with 111 expected. These
+floor and ceiling effects limit the sensitivity of the pilot.
+
+For the eight prose tasks, two same-lineage model readers saw the
+source, question, rubric and response without the arm name. They disagreed
+on three of 24 whole-answer verdicts. A blind source check settled those
+and the field differences. It also caught a shared miss on the free fare.
+A public notice issued after confirmation passed the timing requirement
+without repeating the adjective “plain-language”. The distinction between
+a pre-approved repairer and any agreed repairs was material. No sentence
+count or stylistic difference alone failed a response.
+
+| Measure | BF16 + FP16 KV | Q4_K_M + FP16 KV | Q4_K_M + P6 KV |
+|---|---:|---:|---:|
+| Exact answers | 19/30 | 19/30 | 19/30 |
+| Complete prose answers | 2/8 | 2/8 | 1/8 |
+| All tasks | 21/38 | 21/38 | 20/38 |
+| Prose content checks, scored separately | 20/32 | 21/32 | 17/32 |
+
+A fix means the first configuration failed and the second passed.
+An introduced error is the reverse. The 32 checks are correlated within
+eight tasks and do not enlarge the sample of 38.
+
+| Transition | Fixed | Introduced | Both correct | Both wrong |
+|---|---:|---:|---:|---:|
+| Q4_K_M FP16 KV to P6 KV | 1 | 2 | 19 | 16 |
+| BF16 FP16 KV to Q4_K_M P6 KV | 0 | 1 | 20 | 17 |
+| BF16 FP16 KV to Q4_K_M FP16 KV | 1 | 1 | 20 | 16 |
+| Q4_K_M FP16 KV to P6 KV, content checks | 2 | 6 | 15 | 9 |
+| BF16 FP16 KV to Q4_K_M P6 KV, content checks | 2 | 5 | 15 | 10 |
+
+With fixed weights, P6 changed 11 texts. Eight stayed wrong. The three
+whole-answer changes were all omissions. P6 recovered the free shuttle
+fare, dropped the separate collection of a confirmatory sample, and left
+out coordinator approval and continuing registration for extra guest
+nights. It also restored the approved pickup list in a still-incomplete
+school summary, while losing S12 and firmware details in the port report.
+Using the two raw reviews instead gives 0 fixes and 1 or 2 introduced
+errors against Q4_K_M FP16 KV. The net direction is stable here, but the
+count is sensitive to grading and the pilot cannot establish parity or
+a general loss rate.
+
+The six repeats at 8,200–8,228 prompt tokens produced the same three
+passes and three failures in every arm, with zero fixes and zero
+introduced errors. Only BF16 JSON whitespace changed from the shorter
+version within any arm. Count these separately. A previously inspected
+3,968-token code continuation was also held out. BF16 and P6 reproduced
+all 129 expected IDs including `samples.each_with_index`. The FP16 KV
+control with Q4_K_M weights missed the dot again. That selected example
+would inflate the fix count if pooled with the new tasks.
+
+Refresh after changes to the prompts, tokenizer, weights, codec, Metal
+path or scoring rules. Keep FP16 KV as the default. Longer generative
+contexts and a resident P6 kernel still need their own comparisons.
+
+Use the local BF16 and Q4_K_M GGUFs, Python 3.10+ with `tokenizers`
+(0.22.1 here), the published tokenizer JSON in `DORY2_TOKENIZER` and a
+fresh output directory in `RUN`. Build the bridge as above. Run each
+arm separately on an idle GPU. The runner takes the shared Metal process lease.
+
+```sh
+s=scripts/dory2_reference
+link="$PWD/build/bridge.o -framework Metal -framework Foundation -lc++ -fuse-ld=/usr/bin/ld"
+scripts/run_safe.sh "$(command -v crystal)" 300 10000 build "$s/p6_free.cr" \
+  --release --link-flags "$link" -o build/p6_free
+python3 -B -m unittest discover -s "$s" -p 'p6_*test.py'
+python3 -B "$s/p6_quality.py" prepare "$RUN" "$DORY2_TOKENIZER"
+for arm in bf16 fp16 p6; do
+  model="$DORY2_Q4_GGUF"
+  if [ "$arm" = bf16 ]; then model="$DORY2_GGUF"; fi
+  scripts/run_safe.sh build/p6_free 600 22000 "$model" "$arm" \
+    "$RUN/inputs.jsonl" "$RUN/$arm.jsonl" || exit 1
+done
+python3 -B "$s/p6_quality.py" blind "$RUN" "$DORY2_TOKENIZER"
+```
+
+Inspect `review.json` without the raw outputs. Grade against the source
+and the frozen rubric, accepting paraphrases. Repeated texts within each
+task share a key. Map every key in `GRADES` to an object such as
+`{"correct":false,"fields":[true,true,false,true],"reason":"Missing free fare"}`.
+Use the four ordered content checks in the review packet. Score whole
+answers against the complete rubric and keep the check counts separate.
+
+```sh
+python3 -B "$s/p6_quality.py" score "$RUN" "$DORY2_TOKENIZER" --verdicts "$GRADES"
+```
+
+Use `prepare-8k` in a separate directory for the six repeats,
+then run the three arms and `score` without a review. The scorer checks
+input and tokenizer digests, the prompt hash for each row, arm metadata,
+cold bytes, sequence length and stop placement. It requires the requested
+format and a terminal stop for exact answers. JSON key order and outer
+whitespace do not matter. Reordered lists, duplicate fields and extra
+alternatives fail.
+
 ### Adaptive P8-tail decode on Metal
 
 The optional [P8Session](../src/ml/models/dory2/metal/p8_session.cr)
