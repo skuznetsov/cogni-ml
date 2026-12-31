@@ -2950,6 +2950,133 @@ changed two and one of 128 decisions on the original 3,968-ID replay.
 The much smaller single-donor estimates above assume reconstruction
 of eight other visits, which had higher held-out attention error.
 
+### Mixed P4/P6/P8 at a 3 GiB KV budget
+
+The [offline planner](../scripts/dory2_reference/kv_mix.py) and
+[Metal replay](../scripts/dory2_reference/kv_mix.metal) are experimental.
+The layout fits the projected capacity. It failed the P8 attention-error
+check on every tested prompt, so the session defaults are unchanged.
+
+The [codec](../scripts/dory2_reference/kv_mix_codec.py) gives each visit,
+KV head, and side (K or V) a separate choice for every 32 cold positions.
+One 32-bit directory word contains a byte offset and a two-bit tag. Each
+128-channel vector has FP16 mean and scale, two exact FP16 corrections
+with channel indices, and Gaussian codes. The three strides are 76, 108
+and 140 bytes. The encoder searches five scales after removing the two
+largest channel errors. Row zero is copied exactly, with its otherwise
+unused packed record counted in the budget.
+
+For each candidate substitution the planner computes the change in
+attention output on the last 16 prefill queries. A K change renormalizes
+the softmax over the complete causal history. A V change retains its
+probabilities. The planner minimizes the sum of isolated squared errors
+within a fixed per-visit byte budget. That sum omits interactions between
+blocks. The allocator also considers upgrades whose second step helps
+more than their first. The frozen bytes and calibration inputs are hashed
+before scoring the next 16 queries. Only the CPU performs this fit.
+
+At 262,144 tokens, allow 261,120 cold positions and 1,024 FP16 positions
+per visit. P6 costs one additional KiB per block over P4, P8 costs two.
+The cap permits 34,830 such units per visit. Nine page-rounded cold buffers,
+nine hot tails, exact first rows, directories and a shared 336-float table
+round to **3,221,192,704 bytes (3,071.97 MiB)** with 16 KiB alignment.
+This is about 41.6% below the projected 5,257.44 MiB of `pages10` above.
+The 4K captures actually used 409 units per visit and 75,231,552 bytes
+of payload including the hot tails and table. Across the five independent
+captures the planner left 76.3–79.1% of the blocks in P4, assigned
+15.2–20.8% to P6 and 2.9–5.7% to P8. These are KV sizes only.
+No 256K session, online packing or conversion peak was measured.
+
+#### Quality on held-out queries
+
+Relative L2 below is pooled over all nine visits and 16 suffix queries
+against FP16 KV before the output projection. The reference uses the same
+Q4_K_M weights. The P8 column uses `pages10` with eight calibration queries.
+The two ablations retain the mixed plan and restore the opposite side to
+FP16. The last two rows reuse the exact frozen Russian prefix and plan
+with a changed continuation.
+
+| Prompt | P8 | Mixed K only | Mixed V only | Mixed K and V |
+|---|---:|---:|---:|---:|
+| Russian | 0.1070% | 0.8375% | 0.4611% | 0.9623% |
+| Kernel 2 | 0.1844% | 1.3169% | 0.8124% | 1.5588% |
+| Manual 2 | 0.1527% | 1.0071% | 0.7704% | 1.2695% |
+| Kernel 3 | 0.2285% | 0.7532% | 0.7159% | 1.0381% |
+| Shift 4 | 0.5588% | 5.3893% | 3.8814% | 6.6480% |
+| Shift 95 | 0.5337% | 6.9651% | 3.5630% | 7.8805% |
+
+On the separate C++ timing capture, mixed reached 1.0811% versus 0.2884%
+for independent Compact P8 with an exact first row. None of the 63 visit
+comparisons reached its matched P8 error. Minimizing reconstruction error
+instead did worse on all five ordinary continuations but helped on Shift 95
+(4.1214%). Even a retrospective diagnostic using future queries, individual
+vectors and free indexing had 1.50–2.11 times the P8 error on the first
+four prompts. This tests the additive objective and these reconstructions
+only. It gives no lower bound for a different codec or joint objective.
+
+For the first four prompts, [full graph replay](../scripts/dory2_reference/kv_projection_replay.cr)
+replaced the nine cold prefixes with the decoded FP16 values. The exact
+control matched native logits bitwise. Mixed and `pages10` both preserved
+64/64 teacher-forced top-1 decisions. Mean KL from native was 97.30 and
+2.49 micronats respectively, with maxima of 1,997.15 and 101.81 micronats.
+These checks isolate representation error from the Metal implementation.
+They do not measure free generation or end-to-end speed.
+
+#### Metal replay at 4K
+
+Each SIMD group decodes a 32-row cold tile for three Q heads, or handles
+a portion of the FP16 tail. Four adjacent channels share a packed load
+per lane, with an extra high byte for P6. Both visits together checked
+37,748,736 reconstructed FP16 values bitwise against the CPU. Attention
+agreed with the FP64 reference on the same reconstructed cache to relative
+L2 below 2.3e-7. The vector and scalar decoders produced identical output
+hashes on all six replayed slots.
+
+The table gives the best GPU microseconds per attention call on the C++
+capture on M2 Max, with active MHz in parentheses. Each process measured
+three repetitions of 384 batches of
+48 calls. Require three fresh idle samples at or below 10% before each
+run, active frequency at least 1,370 MHz, coverage and utilization both
+at least 70%. The timing control is tiled Compact P8. The quality control
+above uses a different P8 policy.
+
+| Slots | Scalar mixed | Vector mixed | Compact P8 |
+|---|---:|---:|---:|
+| 2–4 | 116.23 (1390.9) | 77.30 (1377.6) | 65.73 (1391.0) |
+| 5–7 | 116.88 (1382.2) | 77.50 (1371.5) | 65.98 (1375.7) |
+
+The fastest Compact controls came from the first build, with identical
+Compact code and output hashes. The vector build qualified 2/6 and 1/6
+mixed repetitions respectively. For Compact in that build, 0/12 qualified
+on slots 2–4 and 1/6 on slots 5–7 (66.03 µs at 1377.4 MHz). This leaves
+the first comparison dependent on the earlier control. Recheck these
+results after changing the layout, query history, model, schedule or GPU.
+
+Use the all-slot captures and release binaries described above. Set
+`DORY2_Q4_GGUF` to the same model, `D` to the capture and logits root,
+`P` to the reference `pages10` result for this prompt, and `RUN` to a
+fresh output directory. Provide the native and exact logits from the
+projection controls and place the matched `$P/logits.f32` at
+`$D/logits/$name/pages10.f32` before scoring logits. Run GPU commands
+separately under the idle guard.
+
+```sh
+s=scripts/dory2_reference
+name=russian
+cap="$D/captures/$name"
+python3 -B "$s/kv_mix.py" fit "$cap" "$RUN/fit"
+python3 -B "$s/kv_mix.py" score "$cap" "$RUN/fit" --pages "$P" --oracle --emit "$RUN/mixed"
+scripts/run_safe.sh "$D/kv_projection_replay" 200 16000 "$D/ids/$name.ids" "$cap" "$RUN/mixed/cold" "$D/logits/$name/mix.f32"
+python3 -B "$s/kv_projection_logits.py" "$D" --test "$name" --arms exact pages10 mix
+scripts/run_safe.sh "$D/kv_attention_replay" 240 16000 "$RUN/mixed" --mixed-qbit --batches 384 --reps 3
+scripts/run_safe.sh "$D/kv_attention_replay" 240 16000 "$RUN/mixed" --mixed-qbit --second-visit --batches 384 --reps 3
+```
+
+For the C++ timing pair omit `--pages` and supply
+the matched `--tiled-p8` inputs from the earlier adaptive P8 experiment.
+`--oracle` adds retrospective diagnostics only. It never alters the
+emitted plan or the packed replay.
+
 ## Prefill acceptance criteria
 
 Compare repeated warm end-to-end prefill latency on the same BF16 file, IDs,

@@ -3,7 +3,8 @@
 #
 # Usage: kv_attention_replay FOLDER [--reps N] [--chunk-steps N]
 #        [--target-gpu-ms N] [--batches N]
-#        [--packed-p8 | --tiled-p8 | --adaptive-p8 | --delta-v] [--second-visit] [--validate-only]
+#        [--packed-p8 | --tiled-p8 | --adaptive-p8 | --mixed-qbit | --delta-v]
+#        [--second-visit] [--validate-only]
 #
 # FOLDER contains slot2/3/4 or --second-visit slot5/6/7 inputs. Each .kv file
 # has 4096 token-major rows of [K:8x128,V:8x128] FP16 and each .q file has
@@ -18,11 +19,13 @@ require "../../src/ml/models/dory2/metal/p8_attention"
 require "../../src/ml/metal/process_lease"
 require "./kv_ap8_attention"
 require "./kv_delta_attention"
+require "./kv_mix_attention"
 
 private alias Dory = ML::Dory2::Metal
 private alias View = ML::Dory2::View
 private alias KVAP8 = Dory2Reference::KVAP8Attention
 private alias KVDelta = Dory2Reference::KVDeltaAttention
+private alias KVMix = Dory2Reference::KVMixAttention
 
 private CONTEXT         =  4096
 private KV_WIDTH        =  1024
@@ -126,11 +129,13 @@ private class CodecSlotInput
   getter mode : String
   getter packed : String?
   getter ap8 : KVAP8::Payload?
+  getter mix : KVMix::Payload?
   getter keys : String?
   getter donor : String?
   getter payload : KVDelta::Payload?
 
   def initialize(@mode : String, @packed : String? = nil, @ap8 : KVAP8::Payload? = nil,
+                 @mix : KVMix::Payload? = nil,
                  @keys : String? = nil, @donor : String? = nil,
                  @payload : KVDelta::Payload? = nil)
   end
@@ -150,6 +155,12 @@ private def load_codec_slot_input(folder : String, input : SlotInput, mode : Str
     raise "Missing adaptive P8 input #{path}" unless File.file?(path)
     ap8 = KVAP8::Payload.new(File.read(path), COLD_ROWS, "slot#{input.slot}.ap8")
     CodecSlotInput.new(mode, ap8: ap8)
+  elsif mode == "mixed-qbit"
+    path = File.join(folder, "slot#{input.slot}.mix")
+    raise "Missing mixed-QBit input #{path}" unless File.file?(path)
+    mix = KVMix::Payload.new(File.read(path), COLD_ROWS, "slot#{input.slot}.mix")
+    mix.validate_exact_row!(input.kv, "slot#{input.slot}.kv")
+    CodecSlotInput.new(mode, mix: mix)
   elsif mode == "delta-v"
     keys_path = File.join(folder, "slot#{input.slot}.keys")
     donor_path = File.join(folder, "slot#{input.slot}.donor")
@@ -201,13 +212,15 @@ private class SlotWork
   @diagnostic : ML::MetalBuffer? = nil
   @packed : ML::MetalBuffer? = nil
   @ap8 : ML::MetalBuffer? = nil
+  @mix : ML::MetalBuffer? = nil
   @keys : ML::MetalBuffer? = nil
   @donor : ML::MetalBuffer? = nil
   @dvv : ML::MetalBuffer? = nil
   @p8_prefix : Dory::P8Prefix? = nil
   @closed = false
 
-  def initialize(input : SlotInput, codec : CodecSlotInput?, @p8_levels : View?, @p4_levels : View?)
+  def initialize(input : SlotInput, codec : CodecSlotInput?, @p8_levels : View?, @p4_levels : View?,
+                 @mix_levels : View? = nil)
     @slot = input.slot
     @steps = input.steps
     @mode = codec.try(&.mode) || "fp16"
@@ -229,6 +242,10 @@ private class SlotWork
           @ap8 = buffer_from_string(codec.ap8.not_nil!.bytes)
           @diagnostic = ML::MetalBuffer.new(COLD_ROWS.to_i64 * KV_WIDTH * KVAP8::SIDES * 2, ML::StorageMode::Shared)
           @diagnostic.not_nil!.contents.as(UInt16*).to_slice(COLD_ROWS * KV_WIDTH * KVAP8::SIDES).fill(UInt16::MAX)
+        elsif @mode == "mixed-qbit"
+          @mix = buffer_from_string(codec.mix.not_nil!.bytes)
+          @diagnostic = ML::MetalBuffer.new(COLD_ROWS.to_i64 * KV_WIDTH * KVMix::SIDES * 2, ML::StorageMode::Shared)
+          @diagnostic.not_nil!.contents.as(UInt16*).to_slice(COLD_ROWS * KV_WIDTH * KVMix::SIDES).fill(UInt16::MAX)
         else
           @keys = buffer_from_string(codec.keys.not_nil!)
           @donor = buffer_from_string(codec.donor.not_nil!)
@@ -290,6 +307,14 @@ private class SlotWork
     View.new(@ap8.not_nil!)
   end
 
+  def mix_view : View
+    View.new(@mix.not_nil!)
+  end
+
+  def mix_levels : View
+    @mix_levels.not_nil!
+  end
+
   def donor_view : View
     View.new(@donor.not_nil!)
   end
@@ -327,6 +352,7 @@ private class SlotWork
     @dvv.try &.release
     @donor.try &.release
     @keys.try &.release
+    @mix.try &.release
     @ap8.try &.release
     @packed.try &.release
     @hot.try &.release
@@ -404,6 +430,9 @@ private def encode_chunk(weights : Dory::Weights, scratch : View, works : Array(
             when "adaptive-p8"
               op.attention_ap8(work.qs[step], work.ks[step], work.vs[step], work.hot_view,
                 work.ap8_view, work.p8_levels, COLD_ROWS, pos, work.outputs[step], scratch)
+            when "mixed-qbit"
+              op.attention_mixed_qbit(work.qs[step], work.ks[step], work.vs[step], work.hot_view,
+                work.mix_view, work.mix_levels, COLD_ROWS, pos, work.outputs[step], scratch)
             when "delta-v"
               op.attention_delta_v(work.qs[step], work.ks[step], work.vs[step], work.hot_view,
                 work.keys_view, work.p8_levels, COLD_ROWS, work.donor_view, work.dvv_view,
@@ -532,6 +561,48 @@ private def verify_adaptive_p8!(weights : Dory::Weights, works : Array(SlotWork)
   COLD_ROWS.to_i64 * KV_WIDTH * KVAP8::SIDES * works.size
 end
 
+private def verify_mixed_qbit!(weights : Dory::Weights, works : Array(SlotWork), inputs : Array(SlotInput)) : Int64
+  cmd = ML::Metal::CommandBuffer.new
+  begin
+    enc = ML::Metal::ComputeEncoder.new(cmd)
+    begin
+      op = Dory::Ops.new(enc, weights)
+      works.each do |work|
+        op.mixed_qbit_unpack(work.mix_view, work.mix_levels, COLD_ROWS, View.new(work.diagnostic_buffer))
+      end
+    ensure
+      enc.end_encoding
+    end
+  rescue ex
+    cmd.discard
+    raise ex
+  end
+  cmd.commit_and_wait_gpu_elapsed_seconds
+
+  works.each_with_index do |work, index|
+    expected = inputs[index].kv.to_slice
+    actual = work.diagnostic_buffer.contents.as(UInt16*)
+    COLD_ROWS.times do |row|
+      KVMix::SIDES.times do |side|
+        KVMix::HEADS.times do |head|
+          KVMix::CHANNELS.times do |channel|
+            cache_channel = side * KV_WIDTH + head * KVMix::CHANNELS + channel
+            expected_offset = row * KV_ROW_BYTES + cache_channel * 2
+            actual_index = (row * KVMix::SIDES + side) * KV_WIDTH + head * KVMix::CHANNELS + channel
+            expected_bits = u16_le(expected, expected_offset)
+            actual_bits = actual[actual_index]
+            unless actual_bits == expected_bits
+              raise "slot#{work.slot} mixed-QBit diagnostic mismatch at row #{row}, side #{side}, head #{head}, channel #{channel}"
+            end
+          end
+        end
+      end
+    end
+    work.release_diagnostic
+  end
+  COLD_ROWS.to_i64 * KV_WIDTH * KVMix::SIDES * works.size
+end
+
 private def run_guard : Nil
   return unless guard = ENV["DORY2_G32_GUARD"]?
   status = Process.run("python3", ["-B", guard], input: Process::Redirect::Close,
@@ -578,6 +649,11 @@ parser = OptionParser.new do |p|
     mode = "adaptive-p8"
     codec_mode_selected = true
   end
+  p.on("--mixed-qbit", "Use corrected mixed Gaussian P4/P6/P8 for the 3072 cold rows") do
+    raise ArgumentError.new("Select only one compressed mode") if codec_mode_selected
+    mode = "mixed-qbit"
+    codec_mode_selected = true
+  end
   p.on("--second-visit", "Replay slots 5, 6, and 7 instead of slots 2, 3, and 4") do
     second_visit = true
   end
@@ -614,9 +690,14 @@ begin
   codec_inputs = [] of CodecSlotInput
   p8_lut_bytes = ""
   p4_lut_bytes = ""
+  mix_lut_bytes = ""
   if mode != "fp16"
     codec_inputs = inputs.map { |input| load_codec_slot_input(folder, input, mode) }
-    p8_lut_bytes = load_lut_file(folder, "p8.lut", 256)
+    if mode == "mixed-qbit"
+      mix_lut_bytes = load_lut_file(folder, "mix.lut", KVMix::LEVELS_TOTAL)
+    else
+      p8_lut_bytes = load_lut_file(folder, "p8.lut", 256)
+    end
     p4_lut_bytes = load_lut_file(folder, "p4.lut", 16) if mode == "delta-v"
   end
 
@@ -625,7 +706,7 @@ begin
           kv_bytes_per_slot: CONTEXT * KV_ROW_BYTES, query_bytes_per_slot: steps * Q_WIDTH * 4,
           replay_bytes_per_slot: steps * Q_WIDTH * 4, kv_format: mode,
           query_format: "float32", mode: mode, codec_included: mode != "fp16",
-          verified_ap8_values: 0}.to_json)
+          verified_ap8_values: 0, verified_mixed_values: 0}.to_json)
     exit
   end
 
@@ -634,22 +715,24 @@ begin
   works = [] of SlotWork
   p8_lut_buffer : ML::MetalBuffer? = nil
   p4_lut_buffer : ML::MetalBuffer? = nil
+  mix_lut_buffer : ML::MetalBuffer? = nil
   begin
     weights = Dory::Weights.new(model)
     begin
       if mode != "fp16"
-        p8_lut_buffer = buffer_from_string(p8_lut_bytes)
+        p8_lut_buffer = buffer_from_string(p8_lut_bytes) unless mode == "mixed-qbit"
         p4_lut_buffer = buffer_from_string(p4_lut_bytes) if mode == "delta-v"
+        mix_lut_buffer = buffer_from_string(mix_lut_bytes) if mode == "mixed-qbit"
       end
       inputs.each_with_index do |input, index|
         works << SlotWork.new(input, codec_inputs[index]?, p8_lut_buffer.try { |b| View.new(b) },
-          p4_lut_buffer.try { |b| View.new(b) })
+          p4_lut_buffer.try { |b| View.new(b) }, mix_lut_buffer.try { |b| View.new(b) })
       end
       codec_inputs.clear
 
       scratch_rows = Dory::Ops.attention_scratch_rows(CONTEXT, 1)
       scratch_rows = Math.max(scratch_rows, 2) if mode != "fp16"
-      scratch_rows = Dory::Ops::AP8_PLANES + 1 if mode.in?("adaptive-p8", "tiled-p8")
+      scratch_rows = Dory::Ops::AP8_PLANES + 1 if mode.in?("adaptive-p8", "tiled-p8", "mixed-qbit")
       scratch_buffer = ML::MetalBuffer.new(
         Dory::Ops::ATTENTION_PARTIAL_FLOATS.to_i64 * scratch_rows * 4, ML::StorageMode::Private)
       begin
@@ -658,6 +741,7 @@ begin
         run_guard
         verify_delta_v!(weights, works, inputs) if mode == "delta-v"
         verified_ap8_values = mode == "adaptive-p8" ? verify_adaptive_p8!(weights, works, inputs) : 0_i64
+        verified_mixed_values = mode == "mixed-qbit" ? verify_mixed_qbit!(weights, works, inputs) : 0_i64
         inputs.clear
         warmup_gpu_seconds = execute_batch(weights, scratch, works, chunk_steps, 1, 1)
         raise "Warmup returned invalid GPU duration" unless warmup_gpu_seconds.finite? && warmup_gpu_seconds > 0
@@ -669,6 +753,7 @@ begin
               kv_format: mode, mode: mode, codec_included: mode != "fp16",
               verified_delta_values: mode == "delta-v" ? COLD_ROWS * KV_WIDTH * slot_ids.size : 0,
               verified_ap8_values: verified_ap8_values,
+              verified_mixed_values: verified_mixed_values,
               warmup_gpu_seconds: warmup_gpu_seconds,
               output_hashes: hashes}.to_json)
 
@@ -717,6 +802,7 @@ begin
     works.each(&.close)
     p4_lut_buffer.try &.release
     p8_lut_buffer.try &.release
+    mix_lut_buffer.try &.release
     lease.close
   end
 rescue ex
