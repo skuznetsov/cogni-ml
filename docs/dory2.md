@@ -3077,6 +3077,137 @@ the matched `--tiled-p8` inputs from the earlier adaptive P8 experiment.
 `--oracle` adds retrospective diagnostics only. It never alters the
 emitted plan or the packed replay.
 
+#### Grouping by real-query sensitivity at the same byte budget
+
+The next experiment keeps the mixed Metal decoder, two corrections and
+32-row directory unchanged. **Keep P8 for quality.** Grouping improved
+attention error on all seven ordinary continuations. Even the best of
+these prefix-only fits missed the matched P8 error on every prompt.
+The new planners are offline options in [kv_mix.py](../scripts/dory2_reference/kv_mix.py).
+
+* `isolated` remains the original default. Each visit gets 409 upgrades.
+* [`grouped-local`](../scripts/dory2_reference/kv_mix_grouped.py) keeps
+  that limit. For each visit and KV head, estimate the effect of replacing
+  one vector on the 16 real queries at positions 4064–4079. Use the
+  preferred (K bits, V bits) pairs to sort rows 1–3071 stably, moving
+  each key with its value. Re-evaluate actual 32-row block substitutions
+  in the new order and allocate precision again.
+* `grouped` pools the same 3,681 upgrade units across the nine visits in
+  both stages. The pooled objective assigned zero upgrades to visit 0
+  on all seven prefixes. Pooling alone, without rearranging rows, changed
+  Russian from 0.9623% to 0.9910% and Kernel 3 from 1.0381% to 0.8294%.
+* [`joint`](../scripts/dory2_reference/kv_mix_joint.py) starts from
+  `grouped`. Within each visit, two coordinate passes and up to eight
+  budget-neutral cross-head swaps per pass use the joint causal softmax
+  output, including the hot tail. This is local search. The fit checks
+  calibration SSE again after decoding the final packed bytes.
+
+The paired permutation is valid only for **fully visible post-RoPE**
+history without a position-dependent bias or mask. Position zero stays
+exact. The hot tail stays in order. The per-head order file serves only
+for offline validation and single-side ablations. The GPU reads the
+already permuted payload. Masking, eviction or rollback inside that cold
+region would require recovering positions or rebuilding the cache.
+The unquantized permutation changed FP64 attention by at most 6.1e-16
+relative L2 over 63 visits. It changed full-graph logits slightly, as
+expected when the sum order changes.
+
+Each measured 4K plan occupied **75,231,552 bytes** including the hot
+tails and LUT. Repeating the observed cold allocation 85 times, rounding
+each visit to 16 KiB and including the shared table projects to
+**3,071.41–3,071.50 MiB at 256K**. This is a KV capacity calculation.
+It excludes the offline candidate bank and fit temporaries. No 256K
+allocation or online fit was attempted.
+
+The next 16 real Q rows, positions 4080–4095, were held out. The metric
+is relative L2 of the attention output pooled over all nine visits against
+FP16 KV. The P8 reference uses `pages10` except on C++, which uses
+independent Compact P8 with exact position zero.
+
+| Capture | P8 | Isolated | Grouped local | Grouped | Joint |
+|---|---:|---:|---:|---:|---:|
+| Russian | 0.1070% | 0.9623% | 0.6979% | 0.6851% | 0.6626% |
+| Kernel 2 | 0.1844% | 1.5588% | 0.9642% | 0.9445% | 0.9454% |
+| Manual 2 | 0.1527% | 1.2695% | 0.7060% | 0.6775% | 0.6935% |
+| Kernel 3 | 0.2285% | 1.0381% | 0.6536% | 0.6410% | 0.6397% |
+| C++ | 0.2884% | 1.0811% | 0.6510% | 0.5986% | 0.6006% |
+| C++ 4 | 0.4073% | 3.4137% | 2.5704% | 2.3717% | 2.4301% |
+| Manual 3 | 0.2735% | 2.0725% | 1.7549% | 1.5841% | 1.5836% |
+| Shift 4 | 0.5588% | 6.6480% | 6.2670% | 5.8869% | 5.7563% |
+| Shift 95 | 0.5337% | 7.8805% | 7.8965% | 7.7977% | 7.7612% |
+
+Grouping with a shared budget reduced error by 23.6–46.6% relative to
+isolated blocks on the seven ordinary continuations. Joint refinement
+reduced the calibration SSE by 4.1–11.4% but improved the held-out L2
+over grouping on only three of seven. On all seven, keeping just the
+grouped K error and restoring V to FP16 gave larger errors than doing
+the reverse. On nine different continuations of the frozen Russian
+prefix, grouping beat isolated blocks eight times. Shift 17 regressed
+from 5.6937% to 5.9783%. The grouped error across the nine shifts was
+6.49–14.61 times the P8 error.
+
+For diagnosis only, using the evaluation Q rows themselves for grouping
+and joint refinement still gave 2.19, 1.74, 1.47 and 1.92 times P8 error
+on the first four prompts respectively. No retrospective plan is saved.
+This refutes parity for this search and these reconstructions. It does
+not establish a floor for another codec or a globally optimal assignment.
+
+#### Full-graph and Metal checks for grouped KV
+
+Replace all nine cold prefixes in the full-graph replay above. On four
+prompts of 16 teacher-forced rows each, every arm matched all 64 native
+FP16-KV top-1 decisions. KL below is in micronats from the native logits.
+
+| Cold prefix | Mean | Median | p90 | Maximum |
+|---|---:|---:|---:|---:|
+| Permuted FP16 | 0.000067 | 0.000004 | 0.000133 | 0.001097 |
+| P8 pages10 | 2.49 | 0.10 | 2.84 | 101.81 |
+| Isolated | 97.30 | 3.35 | 204.70 | 1,997.15 |
+| Grouped local | 97.25 | 2.96 | 119.09 | 2,923.16 |
+| Grouped | 116.11 | 4.08 | 142.74 | 3,319.02 |
+| Joint | 113.31 | 3.41 | 105.41 | 3,243.44 |
+
+The local cap had lower mean KL than both pooled policies on all four
+prompts. It improved 55 of 64 rows over isolated blocks, yet Russian
+row 1 and Manual 2 row 12 alone accounted for 62.5% of its summed KL
+(zero-based suffix indices). Pooled attention SSE can hide large relative
+errors at individual visits. For example, Russian visit 0 went from 8.56
+times P8 error with local grouping to 45.93 times with pooling. This
+does not identify the visit responsible for a particular logit change.
+Joint refinement kept its pooled seed's per-visit limits. Its results
+do not test refinement of a locally capped seed.
+
+The same M2 Max C++ timing protocol as above gave the following best
+GPU microseconds per attention call. Parentheses give active MHz and
+qualifying repetitions out of all attempts. Each process used a separate
+idle guard, with at least three fresh readings at or below 10% and active
+frequency at least 1,370 MHz. Coverage and utilization each had to reach
+70%. All new arms used the existing vector decoder. Per arm, 37,748,736
+reconstructed FP16 values matched the CPU bitwise and the maximum
+attention drift from FP64 on the reconstructed cache was below 2.3e-7.
+
+| Slots | Compact P8 | Grouped local | Grouped | Joint |
+|---|---:|---:|---:|---:|
+| 2–4 | 65.70 (1382.4, 3/3) | 76.52 (1398.0, 3/3) | 77.17 (1387.6, 3/3) | 77.07 (1394.9, 3/6) |
+| 5–7 | 65.66 (1383.1, 2/3) | 77.62 (1379.2, 1/3) | 77.40 (1379.3, 3/3) | 76.94 (1388.4, 3/6) |
+
+For reproduction, use the same captures, matched P8 reference and
+guarded replay commands as above. Use a fresh directory per planner.
+Omit `--pages` on C++. For changed continuations, score the frozen
+Russian fit against the new capture with the original Russian pages.
+Only the first 4,080 KV positions and calibration queries must match.
+The optional `--oracle` diagnostics run separately from the emitted
+prefix-only plan. With `joint`, they include `suffix_grouped` and
+`suffix_joint`. Changing the reconstruction, model, Q history, slot
+mapping, cold span or GPU requires fresh checks.
+
+```sh
+planner=joint  # or grouped-local, grouped
+python3 -B "$s/kv_mix.py" fit "$cap" "$RUN/fit" --planner "$planner"
+python3 -B "$s/kv_mix.py" score "$cap" "$RUN/fit" --pages "$P" --oracle --emit "$RUN/mixed"
+PYTHONPATH="$s" python3 -B -m unittest kv_mix_test kv_mix_grouped_test kv_mix_joint_test kv_mix_codec_test
+```
+
 ## Prefill acceptance criteria
 
 Compare repeated warm end-to-end prefill latency on the same BF16 file, IDs,

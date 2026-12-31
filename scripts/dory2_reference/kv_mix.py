@@ -14,6 +14,7 @@ from kv_residual import attention, require
 from kv_value import COLD, PREFIX, ROWS, checked, digest, probabilities
 
 BITS = (4, 6, 8)
+PLANNERS = ('isolated', 'grouped-local', 'grouped', 'joint')
 BLOCK = 32
 HOT = ROWS - COLD
 FULL = 262144 - HOT
@@ -174,9 +175,59 @@ def prefix(src, slot, steps):
     return kv, q, digest(kv.tobytes() + q.tobytes())
 
 
-def fit_prefix(src, folder, steps):
+def save_plan(folder, slot, name, plan, kv, q, reference, fits, decoded):
     import kv_mix_codec as codec
 
+    blob = codec.encode(kv[:COLD], fits, plan)
+    used = int(((plan-4)//2).sum())
+    actual = codec.decode(blob, COLD)
+    require(len(blob) == layout_bytes(COLD, used)
+            and actual.tobytes() == choose(decoded, plan).tobytes(), 'Mixed KV round trip mismatch')
+    delta = attention(q, np.concatenate((actual, kv[COLD:])))-reference
+    (folder/f'slot{slot}.{name}').write_bytes(blob)
+    return dict(sha256=digest(blob), size=len(blob), units=used,
+                calibration_sse=float((delta**2).sum()),
+                counts={b: (plan == b).sum((0, 1)).tolist() for b in BITS})
+
+
+def fit_grouped(folder, meta, visits):
+    from kv_mix_grouped import group_visits, permute, permute_fits, pooled_bytes
+
+    joint = meta['planner'] == 'joint'
+    orders, plans = group_visits(visits, pooled=meta['planner'] != 'grouped-local')
+    units = []
+    for slot, order, seed, (q, kv, decoded, fits) in zip(SLOTS, orders, plans, visits):
+        grouped = permute(kv, order)
+        reference = attention(q, kv)
+        cold = [permute(x, order) for x in decoded]
+        moved = permute_fits(fits, order)
+        info = meta['slots'][slot]
+        # Offline audit data for ablations. The replay reads only the packed slot.
+        (folder/f'slot{slot}.order').write_bytes(order.tobytes())
+        info['order_sha256'] = digest(order.tobytes())
+        records = info['records']
+        plan = seed
+        if joint:
+            from kv_mix_joint import refine
+            records['grouped'] = save_plan(folder, slot, 'grouped', seed, grouped, q,
+                                           reference, moved, cold)
+            plan = refine(q, grouped, cold, seed, int(((seed-4)//2).sum()))
+        records['mix'] = save_plan(folder, slot, 'mix', plan, grouped, q, reference, moved, cold)
+        if joint:
+            require(records['mix']['calibration_sse'] <= records['grouped']['calibration_sse'] + 1e-12
+                    and records['mix']['units'] <= records['grouped']['units'],
+                    'Joint search regressed on calibration or exceeded its seed budget')
+        units.append(records['mix']['units'])
+    meta['projected_bytes'] = pooled_bytes(units)
+    meta['pooled_units'] = len(SLOTS)*budget(COLD)
+    del meta['units_per_slot']
+
+
+def fit_prefix(src, folder, steps, planner='isolated'):
+    import kv_mix_codec as codec
+
+    require(planner in PLANNERS, 'Unknown mixed KV planner')
+    visits = []
     folder.mkdir(parents=True)
     lut = codec.LUT.astype('<f4').tobytes()
     require(len(lut) == LUT_BYTES, 'Unexpected LUT')
@@ -196,21 +247,46 @@ def fit_prefix(src, folder, steps):
         plans['keys'] = allocate(raw, budget(COLD))
         reference = attention(q, kv)
         plans.update({f'p{b}': np.full_like(plans['mix'], b) for b in BITS})
-        records = {}
-        for name, plan in plans.items():
-            blob = codec.encode(cold, fits, plan)
-            used = int(((plan-4)//2).sum())
-            actual = codec.decode(blob, COLD)
-            require(len(blob) == layout_bytes(COLD, used)
-                    and actual.tobytes() == choose(decoded, plan).tobytes(), 'Mixed KV round trip mismatch')
-            delta = attention(q, np.concatenate((actual, kv[COLD:])))-reference
-            (folder/f'slot{slot}.{name}').write_bytes(blob)
-            records[name] = dict(sha256=digest(blob), size=len(blob), units=used,
-                                 calibration_sse=float((delta**2).sum()),
-                                 counts={b: (plan == b).sum((0, 1)).tolist() for b in BITS})
+        if planner != 'isolated':
+            visits.append((q, kv, decoded, fits))
+            plans['isolated'] = plans.pop('mix')
+        records = {name: save_plan(folder, slot, name, plan, kv, q, reference, fits, decoded)
+                   for name, plan in plans.items()}
         meta['slots'][slot] = dict(prefix=stamp, records=records)
-        print(src.path.name, slot, records['mix']['counts'], flush=True)
+        if planner == 'isolated':
+            print(src.path.name, slot, records['mix']['counts'], flush=True)
+    if visits:
+        meta['planner'] = planner
+        fit_grouped(folder, meta, visits)
+        for slot, info in meta['slots'].items():
+            print(src.path.name, slot, planner, info['records']['mix']['counts'], flush=True)
     (folder/'fit.json').write_text(json.dumps(meta, indent=2, allow_nan=False)+'\n')
+
+
+def record_errors(out, errors, base):
+    out['sse'] += float(errors.sum())
+    out['steps'].append(np.sqrt(errors/base).tolist())
+    out['slots'].append(float(np.sqrt(errors.sum()/base.sum())))
+
+
+def suffix_diagnostic(visits, planner):
+    """Refit on the evaluation queries in memory only. Return errors, never plans."""
+    from kv_mix_grouped import group_visits, permute
+    from kv_mix_joint import refine
+
+    orders, seeds = group_visits(visits, pooled=planner != 'grouped-local')
+    scores = {}
+    for order, seed, (q, kv, decoded, (ref, base)) in zip(orders, seeds, visits):
+        cold = [permute(x, order) for x in decoded]
+        plans = {'suffix_grouped': seed}
+        if planner == 'joint':
+            units = int(((seed-4)//2).sum())
+            plans['suffix_joint'] = refine(q, permute(kv, order), cold, seed, units)
+        for name, plan in plans.items():
+            candidate = np.concatenate((choose(cold, plan), kv[COLD:]))
+            errors = ((attention(q, candidate)-ref)**2).sum((1, 2))
+            record_errors(scores.setdefault(name, dict(sse=0., steps=[], slots=[])), errors, base)
+    return scores
 
 
 def score(src, folder, pages=None, emit=None, oracle=False):
@@ -219,10 +295,25 @@ def score(src, folder, pages=None, emit=None, oracle=False):
     from kv_projection import p8
 
     meta = json.loads((folder/'fit.json').read_text())
-    require(meta['format'] == 'mixed-32-v1' and meta['units_per_slot'] == budget(COLD)
-            and meta['projected_bytes'] == projected_bytes() <= CAP
+    planner = meta.get('planner', 'isolated')
+    require(meta['format'] == 'mixed-32-v1' and planner in PLANNERS
             and checked(folder/'mix.lut', meta['lut']) == codec.LUT.astype('<f4').tobytes(),
             'Stale mixed fit')
+    grouped = planner != 'isolated'
+    if grouped:
+        from kv_mix_grouped import permute, pooled_bytes, validate_order
+        units = [meta['slots'][str(i)]['records']['mix']['units'] for i in SLOTS]
+        require(meta['pooled_units'] == len(SLOTS)*budget(COLD)
+                and meta['projected_bytes'] == pooled_bytes(units), 'Stale pooled budget')
+        if planner == 'grouped-local':
+            require(max(units) <= budget(COLD), 'Over-budget visit')
+        if planner == 'joint':
+            seeds = [meta['slots'][str(i)]['records']['grouped']['units'] for i in SLOTS]
+            pooled_bytes(seeds)
+            require(all(u <= seed for u, seed in zip(units, seeds)), 'Over-budget refinement')
+    else:
+        require(meta['units_per_slot'] == budget(COLD)
+                and meta['projected_bytes'] == projected_bytes() <= CAP, 'Stale mixed budget')
     if pages:
         baseline = json.loads((pages/'result.json').read_text())
         require(baseline['mode'] == 'pages10' and baseline['ids_sha256'] == meta['ids']
@@ -235,10 +326,15 @@ def score(src, folder, pages=None, emit=None, oracle=False):
         (emit/'cold').mkdir()
         (emit/'mix.lut').write_bytes(codec.LUT.astype('<f4').tobytes())
     arms = ('baseline', 'mix', 'mix_k_only', 'mix_v_only', 'raw', 'keys', 'p4', 'p6', 'p8')
+    if grouped:
+        arms += ('isolated',)
+        if planner == 'joint':
+            arms += ('grouped',)
     if oracle:
         arms += ('suffix_only', 'suffix_per_vector')
     results = {name: dict(sse=0., steps=[], slots=[]) for name in arms}
     resident, energy = FIXED, 0.
+    retrospective = []
     for slot in SLOTS:
         info = meta['slots'][str(slot)]
         _, _, stamp = prefix(src, slot, meta['steps'])
@@ -253,6 +349,10 @@ def score(src, folder, pages=None, emit=None, oracle=False):
         else:
             anchor = p8(src, slot).copy()
             anchor[0] = kv[0]
+        if grouped:
+            table = checked(folder/f'slot{slot}.order', info['order_sha256'])
+            order = np.frombuffer(table, '<u2').reshape(8, COLD)
+            validate_order(order, COLD)
         candidate = kv.copy()
         uniform = []
         for name, out in results.items():
@@ -262,7 +362,7 @@ def score(src, folder, pages=None, emit=None, oracle=False):
                 # Preserve the mixed allocation. Re-fitting one side would
                 # confound the contribution of K or V with a different budget.
                 side = 0 if name == 'mix_k_only' else 1
-                cold = kv[:COLD].copy()
+                cold = permute(kv[:COLD], order) if grouped else kv[:COLD].copy()
                 cold[:, side] = mixed[:, side]
             elif name in ('suffix_only', 'suffix_per_vector'):
                 # Post-hoc counterfactual, never a deployable policy or a lower bound.
@@ -277,9 +377,9 @@ def score(src, folder, pages=None, emit=None, oracle=False):
                         'Stale record size')
                 cold = codec.decode(blob, COLD)
                 require(cold[0].tobytes() == kv[0].tobytes(), 'Mixed position zero changed')
-                if name in ('mix', 'raw', 'keys'):
+                if name in ('raw', 'keys', 'isolated') or (name == 'mix' and not grouped):
                     require(record['units'] <= budget(COLD), 'Over-budget plan')
-                else:
+                elif name in ('p4', 'p6', 'p8'):
                     uniform.append(cold)
                 if name == 'mix':
                     mixed = cold
@@ -294,15 +394,17 @@ def score(src, folder, pages=None, emit=None, oracle=False):
             if name == 'baseline':
                 base = errors
                 require((base > 0).all(), 'Zero P8 error makes ratios undefined')
-            out['sse'] += float(errors.sum())
-            out['steps'].append(np.sqrt(errors/base).tolist())
-            out['slots'].append(float(np.sqrt(errors.sum()/base.sum())))
+            record_errors(out, errors, base)
+        if oracle and grouped:
+            retrospective.append((q, kv, uniform, (ref, base)))
+    if retrospective:
+        results.update(suffix_diagnostic(retrospective, planner))
     for out in results.values():
         out['relative_l2'] = float(np.sqrt(out['sse']/energy))
         out['worst_step_ratio'] = float(np.max(out['steps']))
         out['within_p8'] = out['worst_step_ratio'] <= 1.
     return dict(ids=src.ids, fit_ids=meta['ids'], baseline='pages10' if pages else 'independent_p8_exact0',
-                resident_bytes=resident, projected_bytes=projected_bytes(), results=results)
+                resident_bytes=resident, projected_bytes=meta['projected_bytes'], results=results)
 
 
 def main():
@@ -311,6 +413,8 @@ def main():
     parser.add_argument('capture', type=Path)
     parser.add_argument('folder', type=Path)
     parser.add_argument('--steps', type=int, default=16)
+    parser.add_argument('--planner', choices=PLANNERS,
+                        help='Fit only. Regroup fully visible cold K/V pairs within visits or pool upgrades across visits')
     parser.add_argument('--pages', type=Path, help='Matched pages10 replay for the fitted prefix')
     parser.add_argument('--emit', type=Path, help='Write mixed Metal replay inputs and cold replacements')
     parser.add_argument('--oracle', action='store_true', help='Score a separate suffix-informed diagnostic')
@@ -318,8 +422,9 @@ def main():
     src = Capture(args.capture)
     if args.action == 'fit':
         require(not (args.pages or args.emit or args.oracle), 'Scoring options cannot enter fit')
-        fit_prefix(src, args.folder, args.steps)
+        fit_prefix(src, args.folder, args.steps, args.planner or 'isolated')
     else:
+        require(args.planner is None, 'The sealed fit selects the planner')
         print(json.dumps(score(src, args.folder, args.pages, args.emit, args.oracle),
                          indent=2, allow_nan=False))
 
