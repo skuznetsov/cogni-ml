@@ -87,6 +87,34 @@ require "spec"
       @early_query_hits.fill(8)
     end
 
+    # A uniform prefix would only test the seed. Alternate two K pages at
+    # the last visit and reverse the sign of Q between captures, so both
+    # rankings have more candidates than the FP16 quota. Visit zero remains
+    # uniform for the analytic attention check below.
+    def seed_signed_exchanges! : Nil
+      staging = ML::MetalBuffer.new(128_i64 * 4096, ML::StorageMode::Shared)
+      begin
+        data = staging.contents.as(UInt16*)
+        values = {0_u16, 0x3400_u16, 0x3800_u16, 0x3c00_u16}
+        128.times do |row|
+          1024.times do |i|
+            data[row * 2048 + i] = row < 64 ? 0x4000_u16 : 0xc000_u16
+            data[row * 2048 + 1024 + i] = values[i % 4]
+          end
+        end
+        ML::Metal::Dispatch.execute_blit do |blit|
+          64.times do |pair|
+            blit.copy_buffer(staging, 0, @kv[8].buffer, pair * 128 * 4096, 128 * 4096)
+          end
+          # Both byte patterns are finite Float32s with opposite signs.
+          blit.fill_buffer(@early_queries[8].buffer, 0x3e_u8, 0, 8 * 3072 * sizeof(Float32))
+          blit.fill_buffer(@page_queries[8].buffer, 0xbe_u8, 0, 8 * 3072 * sizeof(Float32))
+        end
+      ensure
+        staging.release
+      end
+    end
+
     def slot_for_test(index : Int32) : K6CapacityView
       @kv[index]
     end
@@ -181,8 +209,11 @@ require "spec"
         weights = ML::Dory2::Metal::Weights.new(path.not_nil!)
 
         context = 262_144
-        position = 262_143
-        hot_rows = 1_023
+        policy = ENV.fetch("DORY2_K6_CAPACITY_POLICY", "k46")
+        # Reserve the entire trial horizon inside the same 1,024-row tail.
+        remaining = policy == "k46-signed" ? 3 : 1
+        position = context - remaining
+        hot_rows = 1_024 - remaining
         cold_rows = position - hot_rows
         slots = 9
         row_bytes = K6CapacityOps::KV_BYTES_PER_TOKEN
@@ -198,7 +229,6 @@ require "spec"
         session.reset
         session.seed_dense_cache!(position, cold_rows)
         session.position.should eq(position)
-        policy = ENV.fetch("DORY2_K6_CAPACITY_POLICY", "k46")
         (policy == "k46" || K6CapacityPlan.output_policy?(policy)).should be_true
         k6_capacity_warm_page_pipelines(session.not_nil!, policy)
 
@@ -217,7 +247,20 @@ require "spec"
         elsif K6CapacityPlan.output_policy?(policy)
           session.seed_page_queries!(K6CapacityPlan.spread_policy?(policy) ? hot_rows : 8)
         end
-        if policy == "k46-logit"
+        if policy == "k46-signed"
+          before_fixture = device.current_allocated_size
+          session.seed_signed_exchanges!
+          puts "Dory2 signed fixture device delta=#{device.current_allocated_size - before_fixture}"
+          session.freeze_k6_signed!(hot_rows, 42)
+          signed = session.signed_choice || raise "Missing signed choice in capacity check"
+          signed.inputs.first.should eq(42)
+          signed.inputs.size.should eq(3)
+          signed.swaps.size.should eq(4)
+          signed.swaps.all? { |swap| swap.first == 8 }.should be_true
+          signed.singles.size.should eq(4)
+          puts "Dory2 signed capacity swaps=#{signed.swaps.size} proposal=#{signed.proposal} winner=#{signed.winner}"
+          session.position.should eq(position)
+        elsif policy == "k46-logit"
           session.freeze_k6_logit!(hot_rows, 42)
           choice = session.logit_choice || raise "Missing Dory2 k46-logit choice in capacity check"
           choice.token.should eq(42)
@@ -259,7 +302,10 @@ require "spec"
              "net_requested_peak=#{peak - live_before + dense_kv_bytes}"
 
         (allocated_1s - non_kv_baseline).should be >= requested_bytes
-        (allocated_1s - non_kv_baseline + host_map_bytes).should be <= max_bytes
+        # Charge a separate conservative allowance for the small signed
+        # decision log. This is a cache budget, not whole-process RSS.
+        audit_reserve = policy == "k46-signed" ? 4096 : 0
+        (allocated_1s - non_kv_baseline + host_map_bytes + audit_reserve).should be <= max_bytes
 
         modes_by_slot = session.page_modes
         modes_by_slot.size.should eq(slots)
@@ -330,7 +376,7 @@ require "spec"
         end
         command.commit_and_wait
 
-        expected_value = (1.0_f32 + 60.0_f32 / 1024) * cold_rows.to_f32 / context.to_f32
+        expected_value = (1.0_f32 + 60.0_f32 / 1024) * cold_rows.to_f32 / (position + 1).to_f32
         output_values = output.contents.as(Float32*)
         max_error = 0.0_f32
         3_072.times do |index|
@@ -342,8 +388,8 @@ require "spec"
         max_error.should be <= 0.0001_f32
 
         # The direct check above did not advance the session. The public
-        # append must rewrite that last slot and traverse all nine visits.
-        session.append([42]).should be >= 0
+        # appends must rewrite each trial slot and traverse all nine visits.
+        remaining.times { session.append([42]).should be >= 0 }
         session.position.should eq(context)
         session.logits.all?(&.finite?).should be_true
         session.kv_bytes.should eq(requested_bytes)

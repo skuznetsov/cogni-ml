@@ -1,9 +1,9 @@
 """Independent byte accounting and matched weight × KV comparisons for Dory2."""
 
 import math
-from collections import Counter
+from collections import Counter, defaultdict
 
-EARLY_POLICIES = ('k46-early', 'k46-logit')
+EARLY_POLICIES = ('k46-early', 'k46-logit', 'k46-signed')
 QUERY_SPAN_POLICIES = ('k46-first', 'k46-spread', 'k46-first-spread')
 FIRST_POLICIES = ('k46-first', 'k46-first-spread')
 SPREAD_POLICIES = ('k46-spread', 'k46-first-spread')
@@ -22,6 +22,12 @@ JOINT_ARMS = ('bf16', 'fp16', 'bf16-k46-out', 'k46-out', 'bf16-k46-joint', 'k46-
 SPLIT_ARMS = ('bf16', 'fp16', 'bf16-k46-out', 'k46-out', 'bf16-k46-split', 'k46-split')
 EARLY_ARMS = ('bf16', 'fp16', 'bf16-k46-out', 'k46-out',
               'bf16-k46-early', 'k46-early', 'bf16-k46-logit', 'k46-logit')
+SIGNED_ARMS = ('bf16', 'fp16', 'bf16-k46-out', 'k46-out',
+               'bf16-k46-early', 'k46-early', 'bf16-k46-signed', 'k46-signed')
+SIGNED_CHOICE_FIELDS = frozenset(('inputs', 'top', 'runner', 'dense', 'seed', 'singles',
+                                  'combined', 'swaps', 'proposal', 'winner'))
+SIGNED_PROTECTED_PAGES = 8
+SIGNED_VISIT_ORDER = (0, 8, 1, 7, 2, 6, 3, 5, 4)
 
 
 def early_query_span(policy, hot):
@@ -78,6 +84,194 @@ def validate_logit_selection(choice, selected_modes, selected_ids,
     if selected_modes != expected_modes or selected_ids != expected_ids:
         raise ValueError('logit winner map or generated IDs differ from frozen winner arm')
     return winner
+
+
+def signed_swap_recipe(early_modes, out_modes):
+    """Return the deterministic, visit-balanced reciprocal-swap recipe.
+
+    The first temporal page (eight head entries) is protected in every visit.
+    Within a visit, reciprocal transitions are paired by rank after sorting page
+    indexes; visits are then sampled one per pass in inward-out order, up to four
+    swaps total.
+    """
+    if (not isinstance(early_modes, list) or not isinstance(out_modes, list)
+            or len(early_modes) != 9 or len(out_modes) != 9):
+        raise ValueError('signed maps must contain nine visits')
+    page_count = None
+    candidates = {}
+    for visit, (early, late) in enumerate(zip(early_modes, out_modes, strict=True)):
+        if (not isinstance(early, list) or not isinstance(late, list)
+                or len(early) != len(late) or not early
+                or any(type(mode) is not int or mode not in (4, 6, 16)
+                       for mode in (*early, *late))):
+            raise ValueError('invalid signed page maps')
+        if page_count is None:
+            page_count = len(early)
+        elif len(early) != page_count:
+            raise ValueError('signed maps have inconsistent visit lengths')
+        if Counter(early) != Counter(late):
+            raise ValueError('signed maps changed a visit histogram')
+        groups = defaultdict(list)
+        for page in range(SIGNED_PROTECTED_PAGES, len(early)):
+            before, after = early[page], late[page]
+            if before != after:
+                groups[(before, after)].append(page)
+        pairs = []
+        seen = set()
+        for before, after in sorted(groups):
+            transition = (before, after)
+            reverse = (after, before)
+            if transition in seen or reverse not in groups:
+                continue
+            seen.update((transition, reverse))
+            left_pages, right_pages = groups[transition], groups[reverse]
+            for left, right in zip(left_pages, right_pages):
+                pairs.append((min(left, right), max(left, right)))
+        candidates[visit] = sorted(pairs)
+
+    if page_count is None or page_count <= SIGNED_PROTECTED_PAGES:
+        return []
+    result = []
+    offset = {visit: 0 for visit in range(9)}
+    while len(result) < 4:
+        added = False
+        for visit in SIGNED_VISIT_ORDER:
+            available = candidates[visit]
+            position = offset[visit]
+            if position < len(available):
+                left, right = available[position]
+                result.append([visit, left, right])
+                offset[visit] += 1
+                added = True
+                if len(result) == 4:
+                    break
+        if not added:
+            break
+    return result
+
+
+def apply_signed_mask(seed_modes, swaps, mask):
+    """Materialize a signed swap subset on a copy of its early seed map."""
+    if (type(mask) is not int or mask < 0 or mask >= 1 << len(swaps)
+            or not isinstance(seed_modes, list)):
+        raise ValueError('invalid signed swap mask')
+    modes = [visit.copy() for visit in seed_modes]
+    for index, swap in enumerate(swaps):
+        if mask & (1 << index):
+            visit, left, right = swap
+            modes[visit][left], modes[visit][right] = modes[visit][right], modes[visit][left]
+    return modes
+
+
+def _finite_vector(value, length, name):
+    if (not isinstance(value, list) or len(value) != length
+            or any(type(item) is not float or not math.isfinite(item) for item in value)):
+        raise ValueError(f'invalid signed_choice {name}')
+    return value.copy()
+
+
+def _signed_sse(predicted, dense):
+    return sum((predicted[index] - dense[index]) ** 2 for index in range(3))
+
+
+def _predicted_signed_mask(seed, singles, dense):
+    candidate_count = len(singles)
+    seed_sse = _signed_sse(seed, dense)
+    best_score = seed_sse
+    best_mask = 0
+    for mask in range(1, 1 << candidate_count):
+        predicted = seed.copy()
+        for index, single in enumerate(singles):
+            if mask & (1 << index):
+                predicted = [predicted[axis] + single[axis] - seed[axis]
+                             for axis in range(3)]
+        score = _signed_sse(predicted, dense)
+        key = (score, mask.bit_count(), mask)
+        best_key = (best_score, best_mask.bit_count(), best_mask)
+        if key < best_key:
+            best_score, best_mask = score, mask
+    return best_mask if best_score < seed_sse else 0
+
+
+def _measured_signed_winner(seed, singles, combined, proposal, dense):
+    options = [(0, seed)]
+    options.extend((1 << index, single) for index, single in enumerate(singles))
+    if proposal.bit_count() > 1:
+        options.append((proposal, combined))
+    winner, _ = min(options, key=lambda item: (
+        _signed_sse(item[1], dense), item[0].bit_count(), item[0]))
+    return winner
+
+
+def validate_signed_choice_fields(choice, expected_input=None, page_count=None):
+    """Validate signed-choice wire shape and its deterministic prediction/scoring."""
+    if not isinstance(choice, dict) or set(choice) != SIGNED_CHOICE_FIELDS:
+        raise ValueError('invalid signed_choice fields')
+    for name in ('inputs', 'top', 'runner'):
+        values = choice[name]
+        if (not isinstance(values, list) or len(values) != 3
+                or any(type(token) is not int or not 0 <= token < 131072 for token in values)):
+            raise ValueError(f'invalid signed_choice {name}')
+    if any(top == runner for top, runner in zip(choice['top'], choice['runner'], strict=True)):
+        raise ValueError('signed_choice top and runner must differ')
+    if choice['inputs'][1:] != choice['top'][:2]:
+        raise ValueError('signed_choice inputs are not dense self-greedy')
+    if expected_input is not None:
+        if type(expected_input) is not int or not 0 <= expected_input < 131072:
+            raise ValueError('expected signed_choice input is outside token range')
+        if choice['inputs'][0] != expected_input:
+            raise ValueError('signed_choice first input does not match prompt token')
+
+    dense = _finite_vector(choice['dense'], 3, 'dense')
+    seed = _finite_vector(choice['seed'], 3, 'seed')
+    if any(value < 0 for value in dense):
+        raise ValueError('signed_choice dense margin is negative')
+    swaps = choice['swaps']
+    if (not isinstance(swaps, list) or len(swaps) > 4
+            or any(not isinstance(swap, list) or len(swap) != 3
+                   or any(type(value) is not int for value in swap) for swap in swaps)):
+        raise ValueError('invalid signed_choice swaps')
+    seen = defaultdict(set)
+    for visit, left, right in swaps:
+        if (not 0 <= visit < 9 or not SIGNED_PROTECTED_PAGES <= left < right
+                or (page_count is not None and right >= page_count)
+                or left in seen[visit] or right in seen[visit]):
+            raise ValueError('invalid or overlapping signed_choice swap')
+        seen[visit].update((left, right))
+    singles = choice['singles']
+    if not isinstance(singles, list) or len(singles) != len(swaps):
+        raise ValueError('signed_choice singleton count does not match swaps')
+    singles = [_finite_vector(vector, 3, 'single') for vector in singles]
+    combined = choice['combined']
+    proposal = choice['proposal']
+    winner = choice['winner']
+    max_mask = (1 << len(swaps)) - 1
+    if type(proposal) is not int or not 0 <= proposal <= max_mask:
+        raise ValueError('invalid signed_choice proposal mask')
+    if type(winner) is not int or not 0 <= winner <= max_mask:
+        raise ValueError('invalid signed_choice winner mask')
+    if proposal.bit_count() > 1:
+        combined = _finite_vector(combined, 3, 'combined')
+    elif combined != []:
+        raise ValueError('signed_choice combined must be empty for a seed or singleton proposal')
+
+    expected_proposal = _predicted_signed_mask(seed, singles, dense)
+    if proposal != expected_proposal:
+        raise ValueError('signed_choice proposal does not match additive signed residual prediction')
+    expected_winner = _measured_signed_winner(seed, singles, combined, proposal, dense)
+    if winner != expected_winner:
+        raise ValueError('signed_choice winner does not match measured candidate scores')
+    return winner
+
+
+def validate_signed_choice(choice, early_modes, out_modes, expected_input=None):
+    """Bind the signed choice to the exact reciprocal recipe and materialized map."""
+    winner = validate_signed_choice_fields(choice, expected_input)
+    expected_swaps = signed_swap_recipe(early_modes, out_modes)
+    if choice['swaps'] != expected_swaps:
+        raise ValueError('signed_choice swaps differ from deterministic recipe')
+    expected_modes = apply_signed_mask(early_modes, expected_swaps, winner)
+    return winner, expected_modes
 
 
 def cold_bytes(policy, cold, context, modes):

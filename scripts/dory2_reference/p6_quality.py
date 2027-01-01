@@ -8,10 +8,11 @@ from collections import Counter
 from pathlib import Path
 
 from k6_pages import (EARLY_ARMS, JOINT_ARMS, OUTPUT_ARMS, PAGE_ARMS, POLICIES, QUERY_SPAN_POLICIES,
-                      SPAN_POLICIES_WITH_METADATA, SPLIT_ARMS, SPREAD_ARMS, SPREAD_POLICIES,
+                      SIGNED_ARMS, SPAN_POLICIES_WITH_METADATA, SPLIT_ARMS, SPREAD_ARMS, SPREAD_POLICIES,
                       TIE_ARMS, TWO_BLOCK_POLICIES, early_query_span,
                       cold_bytes, interactions, page_transitions, validate_joint_transitions,
-                      validate_logit_choice, validate_logit_selection, validate_tie_transitions)
+                      validate_logit_choice, validate_logit_selection, validate_signed_choice,
+                      validate_signed_choice_fields, validate_tie_transitions)
 
 ARMS = ('bf16', 'fp16', 'p6')
 TAIL_ARMS = (*ARMS, 'tail', 'sink')
@@ -19,7 +20,8 @@ NATIVE_ARMS = ('bf16', 'fp16', 'p8-tail', 'k6')
 STOP = (2, 11)
 HOT = 1024
 PACKED_ARMS = frozenset((*NATIVE_ARMS[2:], *OUTPUT_ARMS[2:], *SPREAD_ARMS[2:],
-                         *TIE_ARMS[2:], *JOINT_ARMS[2:], *SPLIT_ARMS[2:], *EARLY_ARMS[2:]))
+                         *TIE_ARMS[2:], *JOINT_ARMS[2:], *SPLIT_ARMS[2:], *EARLY_ARMS[2:],
+                         *SIGNED_ARMS[2:]))
 KNOWN_ARMS = PACKED_ARMS.union(TAIL_ARMS)
 REFINEMENT_ARMS = (TIE_ARMS, JOINT_ARMS, SPLIT_ARMS)
 
@@ -122,8 +124,17 @@ def index_rows(samples, rows, arm):
             if type(sample['holdout']) is not int or sample['holdout'] != 1:
                 raise ValueError(f'{arm} {case}: logit choice requires holdout=1')
             validate_logit_choice(row.get('logit_choice'), expected_token=sample['ids'][-1])
+        elif arm.removeprefix('bf16-') == 'k46-signed':
+            if (type(sample['holdout']) is not int or sample['holdout'] != 1
+                    or type(sample['max_new']) is not int or sample['max_new'] < 3):
+                raise ValueError(f'{arm} {case}: signed choice requires holdout=1 and max_new>=3')
+            validate_signed_choice_fields(row.get('signed_choice'),
+                                          expected_input=sample['ids'][-1],
+                                          page_count=len(row['page_modes'][0]))
         elif 'logit_choice' in row:
             raise ValueError(f'{arm} {case}: stale logit choice metadata')
+        if arm.removeprefix('bf16-') != 'k46-signed' and 'signed_choice' in row:
+            raise ValueError(f'{arm} {case}: stale signed choice metadata')
         if case in indexed or n <= HOT + sink or any(
                 type(row.get(k)) is not type(v) or row[k] != v for k, v in metadata.items()):
             raise ValueError(f'{arm} {case}: mismatched run')
@@ -244,13 +255,15 @@ def collect(root, tokenizer, tokenizer_path, arms=ARMS):
                                candidates=[candidates[k] for k in sorted(candidates)]))
         result = dict(id=case, family=task['family'], expected=task['expected'],
                       kind=task['kind'], language=task['language'], outputs=outputs)
-        if arms in (PAGE_ARMS, OUTPUT_ARMS, SPREAD_ARMS, *REFINEMENT_ARMS, EARLY_ARMS):
+        if arms in (PAGE_ARMS, OUTPUT_ARMS, SPREAD_ARMS, *REFINEMENT_ARMS, EARLY_ARMS, SIGNED_ARMS):
             if arms == SPREAD_ARMS:
                 policies = ('k46-out', *QUERY_SPAN_POLICIES)
             elif arms == OUTPUT_ARMS:
                 policies = ('k46', 'k46-q', 'k46-out')
             elif arms == EARLY_ARMS:
                 policies = ('k46-out', 'k46-early', 'k46-logit')
+            elif arms == SIGNED_ARMS:
+                policies = ('k46-out', 'k46-early', 'k46-signed')
             elif arms in REFINEMENT_ARMS:
                 policies = ('k46-out', arms[-1])
             else:
@@ -282,6 +295,28 @@ def collect(root, tokenizer, tokenizer_path, arms=ARMS):
                 result['logit_choice'] = {
                     'bf16': runs['bf16-k46-logit'][case]['logit_choice'],
                     'q4': runs['k46-logit'][case]['logit_choice'],
+                }
+            if arms == SIGNED_ARMS:
+                for prefix in ('bf16-', ''):
+                    selected = runs[prefix + 'k46-signed'][case]
+                    early = runs[prefix + 'k46-early'][case]
+                    out = runs[prefix + 'k46-out'][case]
+                    winner, expected_modes = validate_signed_choice(
+                        selected['signed_choice'], early['page_modes'], out['page_modes'],
+                        expected_input=samples[len(results)]['ids'][-1])
+                    if selected['page_modes'] != expected_modes:
+                        raise ValueError(f"{prefix or 'q4'} k46-signed {case}: materialized winner map differs")
+                    dense_arm = 'bf16' if prefix else 'fp16'
+                    dense_ids = runs[dense_arm][case]['ids']
+                    choice = selected['signed_choice']
+                    dense_prefix = dense_ids[:3]
+                    if choice['top'][:len(dense_prefix)] != dense_prefix:
+                        raise ValueError(f"{prefix or 'q4'} k46-signed {case}: dense top tokens differ from frozen control before EOS")
+                    if winner == 0 and selected['ids'] != early['ids']:
+                        raise ValueError(f"{prefix or 'q4'} k46-signed {case}: equal-seed tokens differ from early arm")
+                result['signed_choice'] = {
+                    'bf16': runs['bf16-k46-signed'][case]['signed_choice'],
+                    'q4': runs['k46-signed'][case]['signed_choice'],
                 }
         results.append(result)
     return results, review
@@ -339,6 +374,8 @@ def score(results, review, grades, arms=ARMS):
 
 
 def selected_arms(args):
+    if getattr(args, 'signed_kv', False):
+        return SIGNED_ARMS
     if getattr(args, 'early_kv', False):
         return EARLY_ARMS
     if getattr(args, 'split_kv', False):
@@ -378,6 +415,7 @@ def main():
     modes.add_argument('--joint-kv', action='store_true', help='compare independent and joint page scoring')
     modes.add_argument('--tie-kv', action='store_true', help='compare output scoring with the early-query tie-break policy')
     modes.add_argument('--early-kv', action='store_true', help='compare early-query page scores and dense-margin logit selection')
+    modes.add_argument('--signed-kv', action='store_true', help='compare measured signed-gap swap selection with early and output page maps')
     args = parser.parse_args()
     arms = selected_arms(args)
     root = args.directory
@@ -393,12 +431,14 @@ def main():
     if review and (not args.verdicts or parse((root / 'review.json').read_text()) != review):
         parser.error('supply verdicts for the current blinded review')
     totals = score(results, review, parse(args.verdicts.read_text()) if args.verdicts else {}, arms)
-    if arms in (PAGE_ARMS, OUTPUT_ARMS, SPREAD_ARMS, *REFINEMENT_ARMS, EARLY_ARMS):
+    if arms in (PAGE_ARMS, OUTPUT_ARMS, SPREAD_ARMS, *REFINEMENT_ARMS, EARLY_ARMS, SIGNED_ARMS):
         if arms in REFINEMENT_ARMS:
             policies = ('k46-out', arms[-1])
             page_policies = policies
         elif arms == EARLY_ARMS:
             policies = page_policies = ('k46-out', 'k46-early', 'k46-logit')
+        elif arms == SIGNED_ARMS:
+            policies = page_policies = ('k46-out', 'k46-early', 'k46-signed')
         elif args.spread_kv:
             policies = ('k46-out', *QUERY_SPAN_POLICIES)
             page_policies = policies
@@ -422,6 +462,10 @@ def main():
                 for row in results:
                     transitions.update(row[label])
                 totals[label] = dict(transitions)
+        if arms == SIGNED_ARMS:
+            totals['signed_winners'] = {
+                weight: dict(sorted(Counter(row['signed_choice'][weight]['winner'] for row in results).items()))
+                for weight in ('bf16', 'q4')}
         if arms == EARLY_ARMS:
             totals['logit_winners'] = {
                 weight: {winner: sum(row['logit_choice'][weight]['winner'] == winner for row in results)

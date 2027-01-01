@@ -10,7 +10,7 @@ import numpy as np
 import gpu_clock
 from k6_pages import (POLICIES, SPAN_POLICIES_WITH_METADATA, SPREAD_POLICIES,
                       TWO_BLOCK_POLICIES, cold_bytes, early_query_span,
-                      validate_logit_choice)
+                      validate_logit_choice, validate_signed_choice_fields)
 from kv_projection_logits import compare
 from kv_residual import require
 from kv_value import STEPS, checked
@@ -107,6 +107,11 @@ def check_candidate(info):
         validate_logit_choice(info.get('logit_choice'))
     else:
         require('logit_choice' not in info, 'Unexpected logit choice metadata')
+    if mode == 'k46-signed':
+        validate_signed_choice_fields(info.get('signed_choice'), expected_input=info.get('first'),
+                                      page_count=len(info['page_modes'][0]))
+    else:
+        require('signed_choice' not in info, 'Unexpected signed choice metadata')
 
 
 def dense_gap_errors(base, candidate):
@@ -134,6 +139,11 @@ def score(ids_file, fp16, paged, replays, clocks=None):
         validate_logit_choice(run.get('logit_choice'), expected_token=ref.get('first'))
         require(run['logit_choice']['top'] == ref['greedy'][0],
                 'Logit choice dense top token differs from frozen dense calibration token')
+    if run['mode'] == 'k46-signed':
+        choice = run['signed_choice']
+        compare_count = min(3, len(ref['greedy']))
+        require(choice['top'][:compare_count] == ref['greedy'][:compare_count],
+                'Signed choice dense tokens differ from frozen dense continuation before EOS')
     common = ('ids_sha256', 'prefix', 'context', 'steps', 'prefill_sha256', 'first')
     check_fields(ref, run, common + ('decoder', 'sparse_layers'))
     for folder in replays:
@@ -146,6 +156,8 @@ def score(ids_file, fp16, paged, replays, clocks=None):
             check_fields(run, other, ('early_query_span', 'early_query_rows'))
         if run['mode'] == 'k46-logit':
             check_fields(run, other, ('logit_choice',))
+        if run['mode'] == 'k46-signed':
+            check_fields(run, other, ('signed_choice',))
         check_fields(run, other, common + (
             'mode', 'cold', 'query_rows', 'kv_bytes', 'wide_pages', 'packed_sha256',
             'decoded_sha256', 'logits_sha256', 'alternate_logits', 'greedy', 'final_logits_sha256'))
@@ -154,6 +166,9 @@ def score(ids_file, fp16, paged, replays, clocks=None):
         # The first logged row is not guaranteed to be disjoint from calibration,
         # so exclude it and its label conservatively from the held-out score.
         metrics = compare(base[1:], logits[1:], ids[start + 1:start + STEPS - 1])
+    elif run['mode'] == 'k46-signed':
+        # Three signed dense self-greedy decisions are calibration, not holdout.
+        metrics = compare(base[3:], logits[3:], ids[start + 3:start + STEPS - 1])
     else:
         metrics = compare(base, logits, ids[start:start + STEPS - 1])
     first_difference = next((i for i, pair in enumerate(zip(ref['greedy'], run['greedy']))
@@ -164,10 +179,14 @@ def score(ids_file, fp16, paged, replays, clocks=None):
                   label_rows=len(metrics['delta_nll_nats']),
                   mean_kl_nats=float(np.mean(metrics['kl_nats'])),
                   fp16_kv_bytes=ref['kv_bytes'], paged_kv_bytes=run['kv_bytes'])
-    if run['mode'] in ('k46-out', 'k46-early', 'k46-logit'):
+    if run['mode'] in ('k46-out', 'k46-early', 'k46-logit', 'k46-signed'):
         # Match the held-out window across the two seeds and the selector.
-        skip = 0 if run['mode'] == 'k46-logit' else 1
-        errors = dense_gap_errors(base[1:], logits[1:])
+        if run['mode'] == 'k46-signed':
+            skip = 0
+            errors = dense_gap_errors(base[3:], logits[3:])
+        else:
+            skip = 0 if run['mode'] == 'k46-logit' else 1
+            errors = dense_gap_errors(base[1:], logits[1:])
         result['post_calibration'] = dict(
             rows=len(errors), margin_mae=float(errors.mean()),
             mean_kl_nats=float(np.mean(metrics['kl_nats'][skip:])),

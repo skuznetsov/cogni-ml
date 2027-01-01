@@ -51,6 +51,18 @@ require "spec"
     end
   end
 
+  describe ML::Dory2::Metal::K6SignedChoice do
+    it "serializes only the signed trial summary fields" do
+      choice = ML::Dory2::Metal::K6SignedChoice.new(
+        [17, 5, 6], [5, 6, 7], [4, 3, 2], [1.0, 0.5, 0.25], [0.75, 0.25, -0.25],
+        [] of Array(Float64), [] of Float64, [] of Array(Int32), 0, 0,
+      )
+      JSON.parse(choice.to_json).as_h.keys.sort.should eq(
+        ["combined", "dense", "inputs", "proposal", "runner", "seed", "singles", "swaps", "top", "winner"],
+      )
+    end
+  end
+
   describe ML::Dory2::Metal::QueuedK6Session do
     it "replays a known token on independent maps without advancing the queued frontier" do
       path = ENV["DORY2_Q4_GGUF"]?
@@ -179,6 +191,109 @@ require "spec"
             failed.restore_checkpoint
             failed.greedy_steps(3).should eq(sequences["fp16"])
             failed.logits.should eq(final["fp16"])
+          ensure
+            failed.close
+          end
+        ensure
+          weights.close
+        end
+        ML::MetalBuffer.stats[:live_bytes].should eq(baseline)
+      ensure
+        lease.close
+      end
+    end
+
+    it "measures signed swaps on one fixed three-input replay and publishes only the measured winner" do
+      path = ENV["DORY2_Q4_GGUF"]?
+      pending!("Set DORY2_GPU_TESTS=1 and DORY2_Q4_GGUF") unless path && ENV["DORY2_GPU_TESTS"]? == "1"
+      lease = ML::Metal::ProcessLease.acquire
+      begin
+        pending!("Metal device unavailable") unless ML::Metal::Device.init!
+        baseline = ML::MetalBuffer.stats[:live_bytes]
+        weights = ML::Dory2::Metal::Weights.new(path.not_nil!)
+        begin
+          session = K6SplitCaptureSession.new(weights, 2, 601, prepare_sparse: false)
+          begin
+            ids = Array(Int32).new(561) { |i| (i * 193 + 7) % 131072 }
+            token = 103
+            session.capture_split_queries!(561, 40)
+            session.append(ids)
+            dense = session.logits
+
+            rows = 521
+            plan = ML::Dory2::Metal::K6PagePlan.new(rows, 601, "k46-signed")
+            early = Array.new(9) do |slot|
+              scores = ML::Dory2::Metal::K6PagesPrefix.output_scores(session.kv_for_test(slot), rows,
+                553, session.early_query_for_test(slot), 8)
+              plan.select(slot, scores)
+            end
+            late = Array.new(9) do |slot|
+              scores = ML::Dory2::Metal::K6PagesPrefix.output_scores(session.kv_for_test(slot), rows,
+                561, session.final_query_for_test(slot), 8)
+              plan.select(slot, scores)
+            end
+            swaps = ML::Dory2::Metal::K6SignedPlan.swaps(early, late)
+
+            session.freeze_k6_signed!(40, token)
+            choice = session.signed_choice.not_nil!
+            choice.inputs[0].should eq(token)
+            choice.inputs[1..2].should eq(choice.top[0..1])
+            {choice.top.size, choice.runner.size, choice.dense.size, choice.seed.size}.should eq({3, 3, 3, 3})
+            choice.top.each_with_index { |top, i| top.should_not eq(choice.runner[i]) }
+            choice.swaps.should eq(swaps.map { |swap| [swap.visit, swap.left, swap.right] })
+            choice.singles.size.should eq(swaps.size)
+            choice.combined.size.should eq(choice.proposal.popcount > 1 ? 3 : 0)
+            expected = ML::Dory2::Metal::K6SignedPlan.apply(early, swaps, choice.winner)
+            session.page_modes.should eq(expected)
+            session.page_modes_retained_bytes.should eq(9 * plan.entries // 4)
+            session.kv_bytes.should eq(9_i64 * (plan.bytes + 80 * 4096))
+            session.position.should eq(561)
+            session.logits.should eq(dense)
+
+            session.save_checkpoint
+            session.append([token])
+            actual = session.logits
+            session.restore_checkpoint
+            session.position.should eq(561)
+            session.logits.should eq(dense)
+            actual.size.should eq(131072)
+          ensure
+            session.close
+          end
+
+          tight = K6SplitCaptureSession.new(weights, 2, 601, prepare_sparse: false)
+          begin
+            ids = Array(Int32).new(599) { |i| (i * 193 + 7) % 131072 }
+            tight.capture_split_queries!(599, 40)
+            tight.append(ids)
+            dense = tight.logits
+            expect_raises(ArgumentError, /replay capacity/) { tight.freeze_k6_signed!(40, 103) }
+            tight.position.should eq(599)
+            tight.page_modes.should be_empty
+            tight.signed_choice.should be_nil
+            tight.logits.should eq(dense)
+          ensure
+            tight.close
+          end
+
+          failed = K6ReadbackFailure.new(weights, 2, 601, prepare_sparse: false)
+          begin
+            ids = Array(Int32).new(561) { |i| (i * 193 + 7) % 131072 }
+            failed.capture_split_queries!(561, 40)
+            failed.append(ids)
+            dense = failed.logits
+            failed.reads_until_failure = 5
+            expect_raises(IO::Error, /Injected/) { failed.freeze_k6_signed!(40, 103) }
+            failed.position.should eq(561)
+            failed.kv_bytes.should eq(9_i64 * 601 * 4096)
+            failed.page_modes.should be_empty
+            failed.signed_choice.should be_nil
+            failed.logits.should eq(dense)
+            failed.save_checkpoint
+            failed.append([103])
+            failed.restore_checkpoint
+            failed.position.should eq(561)
+            failed.logits.should eq(dense)
           ensure
             failed.close
           end

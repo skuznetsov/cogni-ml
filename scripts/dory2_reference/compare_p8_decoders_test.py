@@ -231,6 +231,58 @@ class TimingTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'dense top token'):
                     comparison.score(ids_file, Path('fp16'), Path('logit'), [])
 
+    def test_signed_timing_matches_three_dense_tokens_and_excludes_calibration(self):
+        prefix = 4080
+        ids = list(range(prefix + 16))
+        greedy = [42, 11, 7] + list(range(3, 16))
+        ref = dict(mode='fp16', kv_bytes=4096 * 9 * 4096, prefix=prefix, context=4096,
+                   steps=16, warmup_steps=32, greedy=greedy,
+                   ids_sha256='same', prefill_sha256='prefill', first=42,
+                   decoder='direct', sparse_layers=[])
+        choice = dict(inputs=greedy[:3], top=greedy[:3], runner=[17, 18, 19],
+                      dense=[1.0, 1.0, 1.0], seed=[0.9, 0.9, 0.9],
+                      singles=[[0.8, 0.9, 0.9]], combined=[], swaps=[[0, 8, 9]],
+                      proposal=0, winner=0)
+        run = dict(ref, mode='k46-signed', kv_bytes=3 << 30, signed_choice=choice,
+                   cold=3072, query_rows=8, query_span=8,
+                   early_query_rows=8, early_query_span=8,
+                   page_modes=[[4] * 64 for _ in range(9)], wide_pages=[],
+                   packed_sha256='p', decoded_sha256='d', logits_sha256='l',
+                   alternate_logits=[], final_logits_sha256='f')
+        base_logits = comparison.np.arange(16, dtype=float)[:, None] + [[0.0, 1.0]]
+        candidate_logits = base_logits + 10
+        candidate_logits[0, 1] = -1000.0
+        candidate_logits[1, 0] = -1000.0
+        candidate_logits[2, 1] = -1000.0
+
+        def metric_rows(base, candidate, labels):
+            self.assertEqual(base[:, 0].tolist(), list(range(3, 16)))
+            self.assertEqual(candidate[:, 0].tolist(), list(range(13, 26)))
+            self.assertEqual(labels[0], prefix + 4)
+            self.assertEqual(len(labels), 12)
+            return dict(top1_match=[True] * len(base), kl_nats=[0.1] * len(base),
+                        delta_nll_nats=[0.0] * len(labels))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ids_file = Path(tmp) / 'ids.txt'
+            ids_file.write_text(','.join(map(str, ids)))
+            with patch.object(comparison, 'load_run', side_effect=[(ref, base_logits),
+                                                                    (run, candidate_logits)]), \
+                    patch.object(comparison, 'check_candidate'), \
+                    patch.object(comparison, 'compare', side_effect=metric_rows):
+                result = comparison.score(ids_file, Path('fp16'), Path('signed'), [])
+            self.assertEqual((result['rows'], result['label_rows'], result['top1_rows']),
+                             (13, 12, 13))
+            self.assertEqual(result['post_calibration']['rows'], 13)
+            self.assertEqual(result['post_calibration']['margin_mae'], 0.0)
+
+            wrong_top = dict(run, signed_choice=dict(choice, top=[42, 11, 8]))
+            with patch.object(comparison, 'load_run', side_effect=[(ref, base_logits),
+                                                                    (wrong_top, candidate_logits)]), \
+                    patch.object(comparison, 'check_candidate'):
+                with self.assertRaisesRegex(ValueError, 'dense tokens'):
+                    comparison.score(ids_file, Path('fp16'), Path('signed'), [])
+
     def test_one_eligible_arm_keeps_its_result_without_a_delta(self):
         clocks = [(1320, 16, .91, 98)] * 3 + [None, (1372, 15, .9, 95), None]
         with patch('gpu_clock.summarize', side_effect=clocks):

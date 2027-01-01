@@ -26,7 +26,7 @@ The [Metal scorer and packer](../src/ml/metal/kernels/dory2/pack_k6_pages.metal)
 share the asymmetric quantizer. K uses a per-channel range over the page,
 V a per-row range over groups of channels. The baseline score is summed squared K
 and V reconstruction error, including the FP16 rounding used by the V
-decoder. No future query, gold label or model answer enters selection.
+decoder. This reconstruction baseline uses only the prefill cache.
 The [host planner](../src/ml/models/dory2/metal/k6_page_plan.cr) reserves
 one FP16 page per 64 entries for the largest six-bit residuals, subject
 to the budget. Among the remaining entries it upgrades four bits to six
@@ -51,6 +51,9 @@ keep the full-context density cap, including rounding and future capacity.
   cache and tests each complete proposal on the same eight queries.
 * [`k46-split`](#disjoint-proposal-and-acceptance-queries) uses the
   preceding eight queries for selection and the last eight for acceptance.
+* [`k46-signed`](#signed-effects-of-page-exchanges-on-three-decisions)
+  measures the signed effect of page exchanges on three consecutive
+  logit gaps. It uses the dense model’s own greedy predictions.
 * `k46-control` uses the same quotas and a fixed permutation seeded by
   visit. This is one positional control, not a distribution over random seeds.
 * `k6-guard` retains the same rescue rule but leaves every other page at
@@ -1617,6 +1620,267 @@ and rerun after changes to the models, tokenizer, prompts, scoring,
 policy, calibration, decode path or hardware. The capacity fixture
 cannot establish real 256K answer quality.
 
+## Signed effects of page exchanges on three decisions
+
+The opt-in `k46-signed` policy starts from `k46-early` and uses
+`k46-out` to nominate changes. Both maps come from the same dense
+prefill and use the same per-visit quotas. The first eight entries of
+each visit keep their early modes. This protects the first temporal
+page from exchange without forcing all its heads to FP16.
+
+For each unordered mode pair (4/6, 4/16 or 6/16), pair opposite
+transitions by ascending entry index within a visit. Sort the resulting
+disjoint pairs by their lower and upper indices. Take one per visit in
+order 0, 8, 1, 7, 2, 6, 3, 5, 4 and repeat until four are selected
+or the lists run out. This is a deliberately bounded search. It misses
+three-way cycles and pages on which both seeds agree. A swap moves
+precision between two 64-token KV-head pages in the same visit.
+Every subset has exactly the same storage cost as its seed.
+
+Use one dense checkpoint to measure three consecutive greedy decisions.
+Free generation supplies the last prompt token. The timing harness uses
+the dense prefix's own first prediction. In either case the next two
+inputs are the dense model's predictions, independent of any target.
+At each step fix the dense top two IDs and measure their signed logit
+gap on the same input history for every candidate. A negative value
+means that the challenger now outranks the original winner. Other
+vocabulary entries can still win.
+
+Let `d` be the three dense gaps, `s` the early gaps and `u_i` the
+gaps after exchange `i` alone. Minimize the squared distance to `d`
+of `s + sum(u_i - s)` over at most 16 subsets. If this predicts a
+multi-exchange winner, measure that combination on the full model.
+Publish the lowest **measured** squared error among the seed,
+singletons and measured combination. Ties prefer fewer exchanges,
+then the lower bit mask. The additive approximation can miss a better
+combination. It cannot publish an unmeasured one.
+
+The existing Metal page kernels and model forwards produce the
+measurements. Crystal enumerates the tiny subset space on the host.
+Each trial borrows the dense suffix, restores the recurrent state and
+position and releases its temporary packed prefix. The selected map
+is packed again for ordinary greedy decoding. With four exchanges
+and a combined trial, calibration costs 21 one-token forwards and
+six temporary packings. No draft tokens are committed.
+
+The [transfer check](../scripts/dory2_reference/k6_signed_transfer.py)
+uses a separate prompt-only replay. It binds the dense continuation
+through EOS, the calibration gaps, the selected map digests and each
+free run through its first fork. Later decisions always use the common
+dense history. It reports the first three available decisions and all
+subsequent decisions separately. An early EOS truncates the evaluation,
+even though the selector always looks three steps ahead. This measures
+transfer along one trajectory. Free answers are graded separately.
+
+### Capacity and timing on the M2 Max
+
+The capacity test initializes all nine visits with 261,120 cold
+positions and 1,021 hot positions, then fills the last three positions
+after calibration. Opposite K patterns in 128 pages of visit 8 force
+four real exchange candidates. Both proposal and winner were mask 11
+(three exchanges). A direct attention check on the analytic visit 0
+fixture had maximum absolute error 1.20e-7 or less. The three appends
+traversed every visit and reached position 262,144 with finite logits.
+This checks capacity and addressing on synthetic KV. It says nothing
+about answer quality on a natural 256K prompt.
+
+* Dense KV used 9 GiB. After packing, the device delta above the
+  non-KV baseline was 3,221,143,552 bytes immediately, after 200 ms
+  and after one second. The compact host map adds 73,440 bytes, leaving
+  8,480 bytes below 3 GiB, or 4,384 with an extra 4 KiB allowance
+  for the decision record. The allowance is a budget estimate.
+  Object headers, allocator overhead on the host and process RSS are
+  outside this measure.
+* The transient **requested** peak above the non-KV model and session
+  buffers reached 12,886,313,472 bytes (12.0013 GiB). Dense and packed
+  storage coexist during calibration. A 3 GiB peak limit would fail.
+* The initial fixture allocated two extra 98,304-byte shared Q buffers.
+  Its measured device delta plus map and allowance exceeded the cap by
+  192,224 bytes. The checked-in fixture fills existing buffers directly
+  with opposite finite query patterns and keeps the same budget test.
+  A separate repeat copied the original ±0.25 queries through the
+  existing KV staging allocation. It reproduced the device delta,
+  winning mask and analytic error of the checked-in test. The
+  production selector and the budget were unchanged.
+
+Each timing series used four 64-token queued greedy repeats after
+warmup. Require three fresh idle readings at or below 10% before
+launch and each repeat. Rank the fastest repeat with at least 70%
+clock coverage, at least 70% active time and active-weighted GPU
+frequency of at least 1,370 MHz. The freeze times are separate
+observations outside the timed decode.
+
+| Prompt | Q4_K_M KV | Eligible | Tokens/s | MHz | Freeze (s) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 4K | FP16 | 3/4 | 76.30 | 1398.00 | 0 |
+| 4K | early | 4/4 | 72.99 | 1394.65 | 0.140 |
+| 4K | signed | 2/4 | 72.84 | 1375.27 | 0.773 |
+| 16K | FP16 | 4/4 | 66.59 | 1392.29 | 0 |
+| 16K | early | 4/4 | 70.52 | 1398.00 | 0.541 |
+| 16K | signed | 4/4 | 69.88 | 1398.00 | 1.547 |
+
+All three modes reproduced the same 64 IDs at each length. Signed
+moved four of 3,456 and four of 17,280 entries respectively. Its
+best decode rates were 4.54% below and 4.94% above FP16 KV and
+0.20% and 0.90% below early. Small differences between peak rates
+do not establish a stable speed ranking. Calibration adds startup
+cost. The 16K prefill plus freeze took 32.76 s for signed and
+23.59 s for early in these individual runs, without a matched
+prefill clock gate.
+
+### Free generation on the same 82 tasks
+
+The four cohorts have 82 distinct prompt hashes and 186,111 input
+tokens. Reuse the frozen inputs, rubrics, control predictions and
+identical text verdicts from the preceding early study. Grade the
+four new prose responses blinded to the arm. Independent calls to
+the scorer checked the paired results. All continuations ended in
+EOS. An exact match below means the full token sequence matched the
+same-weight FP16 KV run. Fixes and losses count **task results**
+against that same reference, using the task keys or rubrics.
+
+| Weights | KV | Correct / 82 | Exact IDs / 82 | Fixed | Lost | Prose fields / 64 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Q4_K_M | FP16 | 50 | 82 | 0 | 0 | 51 |
+| Q4_K_M | early | 50 | 75 | 1 | 1 | 52 |
+| Q4_K_M | signed | 49 | 73 | 1 | 2 | 51 |
+| BF16 | FP16 | 52 | 82 | 0 | 0 | 51 |
+| BF16 | early | 52 | 73 | 0 | 0 | 51 |
+| BF16 | signed | 52 | 74 | 0 | 0 | 51 |
+
+Both Q4_K_M packed arms restored the fact that the ferry shuttle was
+free. Both used the superseded setup time for the booking. Signed
+also dropped the clause keeping other wings open in the clinic
+revision. Of four changed Q4_K_M answers relative to early, only
+the clinic changed its grade. The BF16 signed arm preserved every
+same-weight verdict despite eight changes in full token sequences.
+
+The Q4_K_M selector changed 296 of 118,008 entries on 75 prompts.
+Of 50 proposed combinations with multiple exchanges, two lost to
+measured alternatives. On BF16 it changed 316 entries on 76 prompts
+and rejected three of 56 multi-exchange proposals. Every selected map
+kept the original packed byte count. Even on this small search the
+sum of per-exchange effects cannot be treated as a measured result.
+
+### Does a better fit carry over?
+
+For Q4_K_M, a separate replay recovered every dense trajectory, both
+map digests, all calibration records and each free prediction up to
+and including its first fork. With all three calibration positions
+included, 75 prompts improved their squared gap error and seven tied.
+Three positions fell after EOS. Dropping them made one two-token
+case (`cue_revision_en_02`) slightly worse, despite an improvement
+over all three fitted positions. The live selector always evaluates
+three positions. Restricting its objective to EOS would require a
+separate test.
+
+| Common dense history | Decisions | Early gap RMSE | Signed gap RMSE | Top-1 gains / losses vs early |
+| --- | ---: | ---: | ---: | ---: |
+| First three, through EOS | 243 | 0.089805 | 0.079749 | 1 / 0 |
+| All later decisions | 2,078 | 0.143994 | 0.144134 | 0 / 3 |
+
+For the 69 prompts reaching step four, signed reduced subsequent
+squared gap error on 34, increased it on 29 and tied on six.
+Steps 4–8 and 9–16 improved slightly in aggregate, then steps 17–32
+and 33 onward got worse. The set of surviving prompts changes with
+length. These descriptive slices cannot identify a universal horizon.
+
+The one fitted top-1 recovery was `en_clinic_revision`. At decision 3,
+the dense gap for " preliminary" over " screening" was +0.07855.
+Early gave −0.02209 and signed gave +0.01071. Signed then agreed with
+the dense output through token 36. At token 37 the dense gap for
+" with" over " and" was +0.06315. Both packed maps had a negative
+gap on that history. In free generation early had already taken a
+different path that preserved every required clause. Signed took
+the second fork and omitted a clause. Closer early tokens do not
+guarantee better answers.
+
+The six repeated 8K tasks add 49,303 input tokens and stay outside
+the 82-task total. Both packed policies reproduced all six FP16 KV
+token sequences for each weight type. All arms scored 3/6. On the
+57 later Q4_K_M decisions, gap RMSE went from 0.033071 to 0.032882.
+There were no top-1 changes.
+
+### The booking counterexample
+
+For `booking_resolution_en_02`, record CAL-52-B4 establishes
+Auditorium D, start 19:10 and setup 18:25. Accepted CAL-52-A3
+changes only the room to E. Pending CAL-52-D8 has no effect.
+Signed CAL-52-X2 applies to the exact booking FORUM-731-K on
+2027-06-02 and overrides setup to **18:20**. The answer cannot
+be derived from a generic setup interval. Both BF16 controls and
+the Q4_K_M FP16 KV run returned 18:20. The Q4_K_M early and signed
+outputs used the superseded 18:25.
+
+On the common prefix through token 32, the dense gap for digit 0
+over 5 was +0.098660. Early had −0.756102 and signed had −0.755993.
+An offline replay kept the token pair and all inputs fixed through
+decision 33. None of the 16 masks recovered 0. Their gaps ranged
+from −0.782785 to −0.591364. Neither complete seed nor any of the
+18 single-visit substitutions between the seeds recovered 0 either.
+The closest of those substitutions (late with visit 6 from early)
+reached −0.037140, but changed the first temporal page in seven
+visits relative to early. This is outside the signed policy.
+The 36 measurements covered 35 distinct maps because mask 0
+duplicates early.
+
+We then removed the four-candidate limit for a diagnostic. Pair all
+reciprocal transitions between early and late in ascending order as
+above, still excluding entries 0–7. There were 81 disjoint pairs.
+No singleton, entire visit's set of pairs or union of all 81 restored
+the digit. Of the singletons, 45 shifted the disputed gap upward.
+
+Rank those 45 by **observed** increase of the gap at step 33. Test
+prefixes of length 1–12 and the entire positive set. A separate
+greedy control adds one of the 81 unused pairs at a time to minimize
+the predicted three-step calibration error. The same 36 dense
+decisions through EOS were replayed for every map, including the
+control. The first 32 predictions matched for all of them.
+
+| Selection rule | Pairs | Predicted gap at 33 | Measured gap at 33 | Dense IDs through EOS |
+| --- | ---: | ---: | ---: | --- |
+| First three steps, greedy | 4 | −0.743839 | −0.743332 | No |
+| First three steps, greedy | 12 | −0.656538 | −0.656761 | No |
+| Step 33 in hindsight | 6 | +0.032873 | −0.011806 | No |
+| Step 33 in hindsight | 7 | +0.130993 | +0.065348 | Yes |
+| Step 33 in hindsight | 8 | +0.212168 | +0.130293 | Yes |
+
+Seven was the first successful prefix **in this ranking**. This is
+not a minimum over all subsets. In order, the zero-based
+`(visit, entry, entry)` triples were (8,57,66), (5,85,89), (3,84,94),
+(4,61,71), (5,73,83), (8,63,85) and (2,17,70). Fourteen entries
+changed, every visit kept its quotas and all eight heads of the
+first temporal page stayed intact. Six exchanges also demonstrate
+why the sign of an additive prediction needs checking on the model.
+
+All tested prefixes of length 7–12 and the full 45-pair positive
+set reproduced the dense answer. All 12 greedy calibration prefixes
+failed on this digit. The retrospective ranking used the disputed
+future decision and its dense history. It **cannot** be used online
+as measured here, and it contributes no credit to the 82 free runs.
+This establishes that a suitable equal-cost map exists for this
+case. It does not establish a way to identify that map from the prompt.
+
+### Decision and evidence
+
+Keep signed selection experimental. The three-step fit improved,
+but the transfer and free-answer checks do not warrant enabling
+it by default. A useful next test would rank a wider set of exchanges
+on low-margin decisions in a withheld *prompt* suffix, then check
+whether the ranking transfers to later free decisions on new tasks.
+Do not tune it on the booking digit.
+
+Local evidence is under
+`/opt/mldata_ssd/cogni-ml/dory2-astra/next144`. The archive contains
+`verified-results.sha256`, build and frozen-input hashes, GPU window
+and DVFM checks, `cap1.log`, `cap2.log`, `sameQ1.log`,
+`timing-final.txt`, `cohort82.txt`, `transfer82.json`, per-cohort
+free runs and replays, and the separate booking diagnostics.
+The latter include the probe sources and outputs in `diagnostic/`
+and the checks in `check-booking.sh`, `check-pairs.py` and
+`check-rank.py`. Rebuild and rerun for a different chip, model,
+tokenizer, prompts, quotas, selection method, decode path or rubric.
+
 ## Reproduce
 
 Use a new directory for each run. Export `RUN`, `DORY2_GGUF` (BF16),
@@ -1956,3 +2220,37 @@ prefix's own first prediction. Use the comparator's `post_calibration`
 fields for matched teacher-forced metrics. They discard row zero
 from **all** four runs, even when the first suffix input differs
 from that prediction. The remaining 15 rows have 14 labels.
+
+### Reproduce the signed page comparison
+
+Start with a frozen early study in `early`, and use a new directory
+`d` per cohort. Use the build, fresh GPU idle checks and single-process
+lease above. All prompts need one withheld input token, at least three
+decode positions and a nonempty cold prefix.
+
+```sh
+python3 -B -m unittest k6_signed_transfer_test k6_pages_test p6_quality_test compare_p8_decoders_test
+crystal spec spec/dory2_k6_signed_plan_spec.cr
+DORY2_GPU_TESTS=1 DORY2_K6_CAPACITY=1 DORY2_K6_CAPACITY_POLICY=k46-signed \
+  crystal spec --release --link-flags="$link" spec/dory2_k6_pages_capacity_spec.cr
+mkdir "$d" || exit 1
+for name in inputs.jsonl keys.jsonl manifest.json bf16.jsonl fp16.jsonl \
+  bf16-k46-out.jsonl k46-out.jsonl bf16-k46-early.jsonl k46-early.jsonl; do
+  cp "$early/$name" "$d/$name" || exit 1
+done
+for arm in k46-signed bf16-k46-signed signed-replay; do
+  case "$arm" in bf16*) model="$DORY2_GGUF" ;; *) model="$DORY2_Q4_GGUF" ;; esac
+  scripts/run_safe.sh "$RUN/p6_free" 600 21000 "$model" "$arm" \
+    "$d/inputs.jsonl" "$d/$arm.jsonl" || exit 1
+done
+python3 -B "$s/p6_quality.py" blind "$d" "$DORY2_TOKENIZER" --signed-kv
+python3 -B "$s/k6_signed_transfer.py" "$d"
+```
+
+After grading the blinded texts, use `score` with `--signed-kv` and
+the verdict file as above. Pass multiple directories to the transfer
+check only for distinct tasks. Keep length extensions separate.
+Run the queued timing protocol with `fp16`, `k46-early` and
+`k46-signed` separately. For a matched comparison drop three rows
+from every teacher-forced logit trace and the corresponding labels,
+leaving 13 rows and 12 labels.

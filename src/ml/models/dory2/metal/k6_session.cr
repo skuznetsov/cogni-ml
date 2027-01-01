@@ -5,6 +5,8 @@ require "./k6_page_mode_map"
 require "./k6_pages_attention"
 require "./k6_pages_output"
 require "./k6_logit_choice"
+require "./k6_signed_choice"
+require "./k6_signed_plan"
 
 module ML::Dory2::Metal
   # Opt-in post-prefill conversion. Each logical visit keeps its own packed
@@ -15,6 +17,8 @@ module ML::Dory2::Metal
     @page_modes = [] of K6PageModeMap
     getter logit_choice : K6LogitChoice?
     @logit_choice : K6LogitChoice? = nil
+    getter signed_choice : K6SignedChoice?
+    @signed_choice : K6SignedChoice? = nil
 
     private PAGE_QUERY_ROWS  =     8
     private PAGE_QUERY_WIDTH = 3_072
@@ -227,6 +231,9 @@ module ML::Dory2::Metal
       if policy == "k46-logit"
         raise ArgumentError.new("Dory2 k46-logit requires freeze_k6_logit! with a known continuation token")
       end
+      if policy == "k46-signed"
+        raise ArgumentError.new("Dory2 k46-signed requires freeze_k6_signed! with a known continuation token")
+      end
       if K6PagePlan.paired_seed_policy?(policy) || K6PagePlan.tie_policy?(policy) || K6PagePlan.split_policy?(policy)
         kind = K6PagePlan.paired_seed_policy?(policy) || K6PagePlan.split_policy?(policy) ? "split" : "tie"
         if @page_queries.empty? || @early_queries.empty?
@@ -351,6 +358,12 @@ module ML::Dory2::Metal
 
     private def checkpointed_packed_logit_trial(token : Int32, rows : Int32,
                                                 modes : Array(Array(UInt8))) : Array(Float32)
+      with_packed_trial(rows, modes) { checkpointed_logit_trial(token) }
+    end
+
+    # Borrow the dense suffix in place. Each caller checkpoints its own
+    # trajectory and restores it before the temporary prefixes are released.
+    private def with_packed_trial(rows : Int32, modes : Array(Array(UInt8)), &)
       unless @prefixes.empty? && modes.size == @kv.size
         raise ArgumentError.new("Invalid Dory2 K6 logit trial map")
       end
@@ -369,7 +382,7 @@ module ML::Dory2::Metal
         end
         @prefixes = trial_prefixes
         @kv = trial_suffixes
-        checkpointed_logit_trial(token)
+        yield
       ensure
         @kv = dense
         @prefixes = original_prefixes
@@ -402,7 +415,7 @@ module ML::Dory2::Metal
       values[top].to_f64 - values[runner].to_f64
     end
 
-    private def freeze_prefix!(hot_rows : Int32, policy : String?) : Nil
+    private def freeze_prefix!(hot_rows : Int32, policy : String?, custom_modes : Array(Array(UInt8))? = nil) : Nil
       ensure_live!
       raise IO::Error.new("Dory2 K6 prefix already frozen") unless @prefixes.empty?
       raise IO::Error.new("Finish checkpoint before freezing Dory2 K6") if @saved_position
@@ -414,6 +427,14 @@ module ML::Dory2::Metal
       device = ML::Metal::Device.instance
       raise ArgumentError.new("Dory2 page budgets require nine KV slots") if policy && @kv.size != 9
       plan = K6PagePlan.new(rows, @context, policy) if policy
+      if custom_modes
+        unless plan && custom_modes.size == @kv.size && custom_modes.all? do |modes|
+                 modes.size == plan.not_nil!.entries && modes.all? { |mode| mode.in?(4_u8, 6_u8, 16_u8) } &&
+                 modes.count(16_u8) == plan.not_nil!.exact && modes.count(6_u8) == plan.not_nil!.six
+               end
+          raise ArgumentError.new("Invalid Dory2 K6 custom page map")
+        end
+      end
       cold_bytes = plan ? plan.bytes : K6Prefix.bytes_for(rows)
       scratch = plan ? plan.entries.to_i64 * 8 + 32768 : sizeof(UInt32)
       if policy && (K6PagePlan.joint_policy?(policy) || K6PagePlan.split_policy?(policy))
@@ -469,6 +490,8 @@ module ML::Dory2::Metal
                                scores = K6PagesPrefix.output_scores(slot, rows,
                                  @position - PAGE_QUERY_ROWS, early_queries, PAGE_QUERY_ROWS)
                                plan.select(index, scores)
+                             elsif custom_modes
+                               custom_modes[index]? || raise ArgumentError.new("Incomplete Dory2 K6 custom page map")
                              else
                                scores = if K6PagePlan.output_policy?(plan.policy)
                                           K6PagesPrefix.output_scores(slot, rows, @position,
@@ -524,6 +547,7 @@ module ML::Dory2::Metal
       release_page_queries!
       super
       @logit_choice = nil
+      @signed_choice = nil
     end
 
     def append(ids : Array(Int32), chunk : Int32 = @default_chunk, *, trace : Bool = false) : Int32
@@ -555,3 +579,5 @@ module ML::Dory2::Metal
     end
   end
 end
+
+require "./k6_signed_session"

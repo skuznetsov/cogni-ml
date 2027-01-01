@@ -41,7 +41,7 @@ end
 
 describe VisitPlan do
   it "keeps causal seed selection separate from joint refinement at the same budget" do
-    {"k46-early", "k46-logit"}.each do |name|
+    {"k46-early", "k46-logit", "k46-signed"}.each do |name|
       VisitPlan.paired_seed_policy?(name).should be_true
       VisitPlan.split_policy?(name).should be_false
       VisitPlan.joint_policy?(name).should be_false

@@ -2,7 +2,7 @@ module ML::Dory2::Metal
   # Quotas are fixed before looking at scores. A short prefix uses the same
   # density as 256K with 1024 hot positions, including future decode capacity.
   struct K6PagePlan
-    OUTPUT_POLICIES = {"k46-out", "k46-first", "k46-spread", "k46-first-spread", "k46-tie", "k46-joint", "k46-split", "k46-early", "k46-logit"}
+    OUTPUT_POLICIES = {"k46-out", "k46-first", "k46-spread", "k46-first-spread", "k46-tie", "k46-joint", "k46-split", "k46-early", "k46-logit", "k46-signed"}
     POLICIES        = {"k46", "k46-control", "k6-guard", "k46-q", *OUTPUT_POLICIES}
     private HEADS_PER_PAGE  = 8
     # Keep the original 32 KiB reserve for host tags and allocation overhead.
@@ -60,7 +60,7 @@ module ML::Dory2::Metal
     end
 
     def self.paired_seed_policy?(policy : String) : Bool
-      policy.in?("k46-early", "k46-logit")
+      policy.in?("k46-early", "k46-logit", "k46-signed")
     end
 
     def self.first_policy?(policy : String) : Bool

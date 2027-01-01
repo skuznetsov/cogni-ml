@@ -3,9 +3,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from k6_pages import (EARLY_ARMS, OUTPUT_ARMS, PAGE_ARMS, SPREAD_ARMS, TIE_ARMS, cold_bytes,
+from k6_pages import (EARLY_ARMS, OUTPUT_ARMS, PAGE_ARMS, SIGNED_ARMS, SPREAD_ARMS, TIE_ARMS, cold_bytes,
                       interactions, page_transitions, validate_logit_choice,
-                      validate_logit_selection, validate_tie_transitions)
+                      validate_logit_selection, validate_signed_choice,
+                      validate_signed_choice_fields, signed_swap_recipe, apply_signed_mask,
+                      validate_tie_transitions)
 from p6_quality import collect, index_rows, manifest, prompt_hash, score, selected_arms
 
 
@@ -61,6 +63,74 @@ class PageTest(unittest.TestCase):
             with self.subTest(modes=selected_modes, ids=selected_ids), self.assertRaisesRegex(ValueError, 'winner'):
                 validate_logit_selection(choice, selected_modes, selected_ids,
                                          [3, 6], [7, 8], [16, 4], [9, 10])
+
+    def test_signed_recipe_protects_temporal_page_and_round_robins_visits(self):
+        early = []
+        late = []
+        for visit in range(9):
+            before = [4] * 14
+            after = before.copy()
+            before[8:14] = [6, 4, 6, 4, 6, 4]
+            after[8:14] = [4, 6, 4, 6, 4, 6]
+            early.append(before)
+            late.append(after)
+        swaps = signed_swap_recipe(early, late)
+        self.assertEqual(swaps, [[0, 8, 9], [8, 8, 9], [1, 8, 9], [7, 8, 9]])
+
+        one_visit_early = [[4] * 14 for _ in range(9)]
+        one_visit_late = [visit.copy() for visit in one_visit_early]
+        one_visit_early[0][8:12] = [6, 4, 6, 4]
+        one_visit_late[0][8:12] = [4, 6, 4, 6]
+        self.assertEqual(signed_swap_recipe(one_visit_early, one_visit_late),
+                         [[0, 8, 9], [0, 10, 11]])
+
+        bad = [visit.copy() for visit in late]
+        bad[2][0] = 6
+        with self.assertRaisesRegex(ValueError, 'histogram'):
+            signed_swap_recipe(early, bad)
+
+    def test_signed_choice_recomputes_additive_proposal_and_measured_winner(self):
+        early = [[4] * 64 for _ in range(9)]
+        out = [visit.copy() for visit in early]
+        early[0][8:12] = [6, 4, 6, 4]
+        out[0][8:12] = [4, 6, 4, 6]
+        swaps = signed_swap_recipe(early, out)
+        self.assertEqual(swaps, [[0, 8, 9], [0, 10, 11]])
+        choice = dict(inputs=[17, 40, 41], top=[40, 41, 42], runner=[3, 4, 5],
+                      dense=[1.0, 1.0, 1.0], seed=[0.0, 0.0, 0.0],
+                      singles=[[0.7, 0.0, 0.0], [0.0, 0.7, 0.0]],
+                      combined=[0.0, 0.0, 0.0], swaps=swaps, proposal=3, winner=1)
+        winner, modes = validate_signed_choice(choice, early, out, expected_input=17)
+        self.assertEqual(winner, 1)
+        self.assertEqual(modes, [[(out[v][i] if v == 0 and i in (8, 9) else early[v][i])
+                                  for i in range(64)] for v in range(9)])
+
+        bad_choices = (
+            dict(choice, proposal=1),
+            dict(choice, winner=3),
+            dict(choice, combined=[]),
+            dict(choice, singles=[[0.7, 0.0, float('nan')], choice['singles'][1]]),
+            dict(choice, inputs=[18, 40, 41]),
+            dict(choice, top=[40, 40, 42]),
+            dict(choice, swaps=[[0, 7, 9], swaps[1]]),
+            {key: value for key, value in choice.items() if key != 'runner'},
+            dict(choice, unexpected=True),
+        )
+        for invalid in bad_choices:
+            with self.subTest(choice=invalid), self.assertRaises(ValueError):
+                validate_signed_choice(invalid, early, out, expected_input=17)
+
+        altered = [visit.copy() for visit in out]
+        altered[0][8], altered[0][9] = altered[0][9], altered[0][8]
+        with self.assertRaisesRegex(ValueError, 'recipe'):
+            validate_signed_choice(choice, early, altered, expected_input=17)
+
+    def test_signed_choice_equal_seed_prefers_mask_zero(self):
+        choice = dict(inputs=[5, 8, 9], top=[8, 9, 10], runner=[1, 2, 3],
+                      dense=[1.0, 1.0, 1.0], seed=[1.0, 1.0, 1.0],
+                      singles=[[0.5, 1.0, 1.0]], combined=[],
+                      swaps=[[0, 8, 9]], proposal=0, winner=0)
+        self.assertEqual(validate_signed_choice_fields(choice, expected_input=5, page_count=64), 0)
 
     def test_output_policy_is_opt_in_and_preserves_historical_page_arms(self):
         self.assertEqual(PAGE_ARMS, ('bf16', 'fp16', 'bf16-k6', 'k6', 'bf16-k46', 'bf16-k46-q',
@@ -209,6 +279,124 @@ class PageTest(unittest.TestCase):
             no_holdout = dict(sample, holdout=0)
             with self.assertRaisesRegex(ValueError, 'holdout=1'):
                 index_rows([no_holdout], [dict(selected, holdout=0)], 'bf16-k46-logit')
+
+    def test_signed_arms_are_opt_in(self):
+        self.assertEqual(SIGNED_ARMS, ('bf16', 'fp16', 'bf16-k46-out', 'k46-out',
+                                       'bf16-k46-early', 'k46-early',
+                                       'bf16-k46-signed', 'k46-signed'))
+        args = type('Args', (), dict(signed_kv=True, early_kv=False, split_kv=False,
+                                     joint_kv=False, tie_kv=False, spread_kv=False,
+                                     output_kv=False, page_kv=False, native_kv=False,
+                                     tails=False))()
+        self.assertEqual(selected_arms(args), SIGNED_ARMS)
+
+    def test_signed_collection_binds_recipe_materialized_map_dense_tokens_and_seed_ids(self):
+        import json
+
+        class Tokens:
+            def decode(self, ids, skip_special_tokens):
+                return ','.join(map(str, ids))
+
+        ids = [1001] * 1536
+        sample = dict(id='signed', ids=ids, max_new=3, eos=True, holdout=1)
+        task = dict(id='signed', family='objective', expected=[42], kind='list',
+                    language='en', prompt='test')
+        early = [[16] + [6] * 11 + [4] * 52 for _ in range(9)]
+        out = [visit.copy() for visit in early]
+        out[0][8], out[0][20] = out[0][20], out[0][8]
+        out[0][9], out[0][21] = out[0][21], out[0][9]
+        swaps = signed_swap_recipe(early, out)
+        self.assertEqual(swaps, [[0, 8, 20], [0, 9, 21]])
+        selected = apply_signed_mask(early, swaps, 1)
+        choices = {
+            'bf16-k46-signed': dict(inputs=[ids[-1], 42, 11], top=[42, 11, 45], runner=[17, 18, 19],
+                                    dense=[1.0, 1.0, 1.0], seed=[0.0, 0.0, 0.0],
+                                    singles=[[0.7, 0.0, 0.0], [0.0, 0.7, 0.0]],
+                                    combined=[0.0, 0.0, 0.0], swaps=swaps, proposal=3, winner=1),
+            'k46-signed': dict(inputs=[ids[-1], 43, 46], top=[43, 46, 11], runner=[17, 18, 19],
+                               dense=[1.0, 1.0, 1.0], seed=[0.0, 0.0, 0.0],
+                               singles=[[0.7, 0.0, 0.0], [0.0, 0.7, 0.0]],
+                               combined=[0.0, 0.0, 0.0], swaps=swaps, proposal=3, winner=1),
+        }
+        generations = {
+            'bf16': [42, 11], 'fp16': [43, 46, 11],
+            'bf16-k46-out': [13, 11], 'k46-out': [15, 11],
+            'bf16-k46-early': [14, 11], 'k46-early': [16, 11],
+            'bf16-k46-signed': [19, 11], 'k46-signed': [20, 11],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'runs'
+            root.mkdir()
+            tokenizer_path = Path(tmp) / 'tokenizer.json'
+            tokenizer_path.write_text('fixture')
+            for name, rows in (('inputs', [sample]), ('keys', [task])):
+                (root / f'{name}.jsonl').write_text(json.dumps(rows[0]) + '\n')
+            (root / 'manifest.json').write_text(json.dumps(manifest(root, tokenizer_path)))
+            for arm in SIGNED_ARMS:
+                policy = arm.removeprefix('bf16-')
+                row = dict(id=sample['id'], arm=arm, ids=generations[arm],
+                           prompt_tokens=len(ids), cold_rows=0 if arm in ('bf16', 'fp16') else 512,
+                           packed_cold_bytes=0, prompt_sha256=prompt_hash(ids),
+                           holdout=1, max_new=3, eos=True)
+                if arm not in ('bf16', 'fp16'):
+                    modes = early if policy == 'k46-early' else out
+                    if policy == 'k46-signed':
+                        modes = selected
+                    row.update(page_modes=modes,
+                               packed_cold_bytes=cold_bytes(policy, 512, 1537, modes),
+                               query_rows=8, query_span=8)
+                    if policy in ('k46-early', 'k46-signed'):
+                        row.update(early_query_span=8, early_query_rows=8)
+                if arm in choices:
+                    row['signed_choice'] = choices[arm]
+                (root / f'{arm}.jsonl').write_text(json.dumps(row) + '\n')
+
+            results, review = collect(root, Tokens(), tokenizer_path, SIGNED_ARMS)
+            self.assertEqual(review, [])
+            self.assertEqual(results[0]['signed_choice']['bf16']['winner'], 1)
+            totals = score(results, review, {}, SIGNED_ARMS)
+            self.assertIn('k46-signed_vs', totals['all'])
+
+            with self.assertRaisesRegex(ValueError, 'max_new>=3'):
+                index_rows([dict(sample, max_new=2)],
+                           [json.loads((root / 'bf16-k46-signed.jsonl').read_text())],
+                           'bf16-k46-signed')
+
+            bf16_signed_path = root / 'bf16-k46-signed.jsonl'
+            bf16_signed_row = json.loads(bf16_signed_path.read_text())
+            bf16_seed_choice = dict(bf16_signed_row['signed_choice'], dense=[0.0, 0.0, 0.0],
+                                    seed=[0.0, 0.0, 0.0], combined=[],
+                                    proposal=0, winner=0)
+            bf16_signed_row['signed_choice'] = bf16_seed_choice
+            bf16_signed_row['page_modes'] = early
+            bf16_signed_path.write_text(json.dumps(bf16_signed_row) + '\n')
+            with self.assertRaisesRegex(ValueError, 'equal-seed tokens'):
+                collect(root, Tokens(), tokenizer_path, SIGNED_ARMS)
+            bf16_signed_row['signed_choice'] = choices['bf16-k46-signed']
+            bf16_signed_row['page_modes'] = apply_signed_mask(early, swaps, 1)
+            bf16_signed_path.write_text(json.dumps(bf16_signed_row) + '\n')
+
+            signed_path = root / 'k46-signed.jsonl'
+            signed_row = json.loads(signed_path.read_text())
+            signed_row['page_modes'] = out
+            signed_path.write_text(json.dumps(signed_row) + '\n')
+            with self.assertRaisesRegex(ValueError, 'materialized winner map'):
+                collect(root, Tokens(), tokenizer_path, SIGNED_ARMS)
+
+            signed_row['page_modes'] = selected
+            signed_row['signed_choice']['swaps'] = [[0, 8, 21], [0, 9, 20]]
+            signed_path.write_text(json.dumps(signed_row) + '\n')
+            with self.assertRaisesRegex(ValueError, 'deterministic recipe'):
+                collect(root, Tokens(), tokenizer_path, SIGNED_ARMS)
+
+            signed_row['signed_choice']['swaps'] = swaps
+            signed_path.write_text(json.dumps(signed_row) + '\n')
+            dense_path = root / 'fp16.jsonl'
+            dense_row = json.loads(dense_path.read_text())
+            dense_row['ids'] = [43, 46, 12]
+            dense_path.write_text(json.dumps(dense_row) + '\n')
+            with self.assertRaisesRegex(ValueError, 'dense top tokens'):
+                collect(root, Tokens(), tokenizer_path, SIGNED_ARMS)
 
     def test_capacity_and_matching_control(self):
         # 512 rows have eight pages in each of eight heads.

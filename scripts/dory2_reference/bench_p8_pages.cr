@@ -86,7 +86,7 @@ while (arg = ARGV.first?) && arg.starts_with?("--")
   end
   ARGV.shift
 end
-raise "Usage: bench_p8_pages [--decode=scalar|sparse|queued|queued-dense] [--length=N] [--warmup] fp16|p8|p8-tail|k6|k46|k46-q|k46-out|k46-tie|k46-joint|k46-split|k46-early|k46-logit|k46-first|k46-spread|k46-first-spread|k46-control|k6-guard|pagesN|uniformN|projectedN|massN|hybridNxR|spreadNxR|queryNxR IDS_FILE NEW_DIR [REPS] [STEPS] [ALTERNATE_IDS ...]" unless ARGV.size >= 3
+raise "Usage: bench_p8_pages [--decode=scalar|sparse|queued|queued-dense] [--length=N] [--warmup] fp16|p8|p8-tail|k6|k46|k46-q|k46-out|k46-tie|k46-joint|k46-split|k46-early|k46-logit|k46-signed|k46-first|k46-spread|k46-first-spread|k46-control|k6-guard|pagesN|uniformN|projectedN|massN|hybridNxR|spreadNxR|queryNxR IDS_FILE NEW_DIR [REPS] [STEPS] [ALTERNATE_IDS ...]" unless ARGV.size >= 3
 mode, path, folder = ARGV.first(3)
 page_mode = Dory::K6PagePlan::POLICIES.includes?(mode)
 raise "Expected a page-aligned evaluation length" unless length.in?(4096..Dory::Session::MAX_CONTEXT) && length % 32 == 0
@@ -188,7 +188,11 @@ begin
                   freeze_seconds = (Time.instant - freeze).total_seconds
                 elsif session.is_a?(Dory::K6Session)
                   freeze = Time.instant
-                  if logit_policy
+                  if mode == "k46-signed"
+                    # Only the dense prediction enters calibration. Evaluation
+                    # suffixes are never passed to the page selector.
+                    session.freeze_k6_signed!(HOT, token)
+                  elsif logit_policy
                     session.freeze_k6_logit!(HOT, token)
                     choice = session.logit_choice || raise "Missing Dory2 logit choice after k46-logit freeze"
                     raise "Dory2 logit choice token differs from dense-prefix first token" unless choice.token == token
@@ -273,7 +277,12 @@ begin
                 prefill_plus_freeze_seconds: total_seconds, timings: timings}
       output = if split_policy || tie_policy || paired_seed_policy
                  augmented = result.merge(early_query_rows: 8, early_query_span: (split_policy || paired_seed_policy) ? 8 : HOT - 8)
-                 if logit_policy
+                 if mode == "k46-signed"
+                   signed = session.as?(Dory::K6Session).try(&.signed_choice) ||
+                            raise "Missing Dory2 signed calibration"
+                   raise "Signed calibration input differs from result.first" unless signed.inputs.first == first
+                   augmented.merge(signed_choice: signed)
+                 elsif logit_policy
                    choice = session.as?(Dory::K6Session).try(&.logit_choice) ||
                             raise "Missing Dory2 logit choice for k46-logit result"
                    raise "Dory2 logit choice token differs from result.first" unless choice.token == first

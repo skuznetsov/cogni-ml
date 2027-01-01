@@ -2,6 +2,7 @@ require "json"
 require "digest/sha256"
 require "set"
 require "./qbit_replay_session"
+require "./k6_signed_replay"
 require "../../src/ml/metal/process_lease"
 require "../../src/ml/models/dory2/metal/k6_session"
 
@@ -77,12 +78,25 @@ private def run_prompt(weights : Dory::Weights, arm : String, prompt : Prompt, o
   unless context > 0 && context <= Dory::Session::MAX_CONTEXT
     raise ArgumentError.new("Prompt context exceeds Dory2 capacity")
   end
+  if arm == "signed-replay"
+    unless prompt.ids.size > 1024 && prompt.holdout == 1 && prompt.max_new >= 3
+      raise ArgumentError.new("Invalid signed replay prompt")
+    end
+    trace = Dory2Reference::SignedReplay.measure(weights, prompt.ids, prompt.max_new, prompt.eos)
+    trace.merge(id: prompt.id, prompt_sha256: prompt.sha256).to_json(output)
+    output.puts
+    output.flush
+    return
+  end
   policy = arm.lchop("bf16-")
   paired_seed_policy = Dory::K6PagePlan.paired_seed_policy?(policy)
   if paired_seed_policy
     raise ArgumentError.new("#{policy} requires actual cold rows") unless prompt.ids.size > 1024
-    if policy == "k46-logit" && prompt.holdout != 1
-      raise ArgumentError.new("k46-logit requires holdout=1")
+    if policy.in?("k46-logit", "k46-signed") && prompt.holdout != 1
+      raise ArgumentError.new("#{policy} requires holdout=1")
+    end
+    if policy == "k46-signed" && prompt.max_new < 3
+      raise ArgumentError.new("k46-signed requires at least three decode positions")
     end
     if policy == "k46-early" && prompt.holdout == 0 && prompt.max_new == 1
       raise ArgumentError.new("k46-early requires a post-freeze token when holdout=0")
@@ -141,7 +155,10 @@ private def run_prompt(weights : Dory::Weights, arm : String, prompt : Prompt, o
       hot_rows = 1024 - prompt.holdout
       payload_bytes = case session
                       when Dory::K6Session
-                        if policy == "k46-logit"
+                        if policy == "k46-signed"
+                          session.freeze_k6_signed!(hot_rows, prompt.ids.last)
+                          raise "Signed trials changed the prefill frontier" unless session.position == prompt.ids.size - 1
+                        elsif policy == "k46-logit"
                           session.freeze_k6_logit!(hot_rows, prompt.ids.last)
                           raise "Missing Dory2 logit choice after k46-logit freeze" unless session.logit_choice
                         else
@@ -198,7 +215,12 @@ private def run_prompt(weights : Dory::Weights, arm : String, prompt : Prompt, o
           json.field "early_query_span", early_query_span
           json.field "early_query_rows", early_query_rows
         end
-        if policy == "k46-logit"
+        if policy == "k46-signed"
+          signed = session.as?(Dory::K6Session).try(&.signed_choice) ||
+                   raise "Missing Dory2 signed calibration"
+          raise "Signed calibration used a different prompt token" unless signed.inputs.first == prompt.ids.last
+          json.field "signed_choice", signed
+        elsif policy == "k46-logit"
           choice = session.as?(Dory::K6Session).try(&.logit_choice) ||
                    raise "Missing Dory2 logit choice for k46-logit output"
           json.field "logit_choice", choice
@@ -217,7 +239,7 @@ abort "Usage: p6_free MODEL.gguf ARM INPUT.jsonl OUT.jsonl" unless ARGV.size == 
 begin
   model, arm, input_path, output_path = ARGV
   bf16_output = arm.starts_with?("bf16-") && Dory::K6PagePlan.output_policy?(arm.lchop("bf16-"))
-  unless arm.in?("bf16", "fp16", "p6", "tail", "sink", "k6", "p8-tail", "bf16-k6", "bf16-k46", "bf16-k46-q") ||
+  unless arm.in?("signed-replay", "bf16", "fp16", "p6", "tail", "sink", "k6", "p8-tail", "bf16-k6", "bf16-k46", "bf16-k46-q") ||
          bf16_output || Dory::K6PagePlan::POLICIES.includes?(arm)
     raise ArgumentError.new("Unknown Dory2 KV evaluation arm")
   end
