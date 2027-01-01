@@ -2,7 +2,9 @@ module ML::Dory2::Metal
   # Quotas are fixed before looking at scores. A short prefix uses the same
   # density as 256K with 1024 hot positions, including future decode capacity.
   struct K6PagePlan
-    POLICIES = {"k46", "k46-control", "k6-guard", "k46-q", "k46-out"}
+    OUTPUT_POLICIES = {"k46-out", "k46-first", "k46-spread", "k46-first-spread"}
+    POLICIES        = {"k46", "k46-control", "k6-guard", "k46-q", *OUTPUT_POLICIES}
+    private HEADS_PER_PAGE  = 8
     # Also reserve 32 KiB for the one-byte-per-entry host audit copy.
     private VISIT_BYTES       = (3_i64 << 30) // 9 // 16384 * 16384 - 32768
     private REFERENCE_COLD    = VISIT_BYTES - 1024 * 4096
@@ -38,7 +40,19 @@ module ML::Dory2::Metal
     end
 
     def self.query_policy?(policy : String) : Bool
-      policy.in?("k46-q", "k46-out")
+      policy == "k46-q" || output_policy?(policy)
+    end
+
+    def self.output_policy?(policy : String) : Bool
+      OUTPUT_POLICIES.includes?(policy)
+    end
+
+    def self.first_policy?(policy : String) : Bool
+      policy.in?("k46-first", "k46-first-spread")
+    end
+
+    def self.spread_policy?(policy : String) : Bool
+      policy.in?("k46-spread", "k46-first-spread")
     end
 
     def control? : Bool
@@ -65,10 +79,14 @@ module ML::Dory2::Metal
     end
 
     private def ranked(order : Array(Int32), scores : Array(Tuple(Float32, Float32))) : Array(Int32)
-      order.sort_by! { |i| {-scores[i][1], i} }
+      # Entries 0..7 cover the first 64 positions for each KV head. On short
+      # prefixes even eight FP16 entries can exceed the quota. Prioritize
+      # these heads at each precision, retaining error order within a tier.
+      first = K6PagePlan.first_policy?(@policy)
+      order.sort_by! { |i| {first && i >= HEADS_PER_PAGE ? 1 : 0, -scores[i][1], i} }
       if @six < @entries - @exact
         rest = order[@exact..]
-        rest.sort_by! { |i| {scores[i][1] - scores[i][0], i} }
+        rest.sort_by! { |i| {first && i >= HEADS_PER_PAGE ? 1 : 0, scores[i][1] - scores[i][0], i} }
         order = order.first(@exact) + rest
       end
       order

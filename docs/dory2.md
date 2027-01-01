@@ -956,7 +956,10 @@ capacity, and replays individual page interventions at fixed token
 histories. The [causal output scorer](dory2_k6_pages.md#causal-attention-output-scoring)
 measures the effect of each candidate page on the full softmax, including
 the dense suffix. On the 24-task Q4_K_M test it fixed one answer and
-lost another relative to FP16 KV. The CLI continues to use FP16 KV.
+lost another relative to FP16 KV. The subsequent
+[first-page and distributed-query test](dory2_k6_pages.md#first-page-protection-and-distributed-calibration)
+found higher attention error with eight evenly spaced queries at the
+same memory budget. The CLI continues to use FP16 KV.
 
 ### Adaptive P8-tail decode on Metal
 

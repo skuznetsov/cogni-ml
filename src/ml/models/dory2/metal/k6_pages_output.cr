@@ -35,11 +35,11 @@ module ML::Dory2::Metal
     end
 
     # Score K4+V4 and K6+V6 replacements against exact dense FP16 attention
-    # for the final eight real query rows. Results are ordered by cold page,
-    # then KV head, with one {K4+V4 SSE, K6+V6 SSE} pair per entry.
+    # for eight captured query positions spanning the hot suffix. Results are
+    # ordered by cold page, then KV head, with one {K4+V4 SSE, K6+V6 SSE} pair.
     def self.output_scores(cache : View, rows : Int32, visible : Int32,
-                           queries : View) : Array(Tuple(Float32, Float32))
-      validate_output_dimensions!(rows, visible)
+                           queries : View, query_span : Int32 = 8) : Array(Tuple(Float32, Float32))
+      validate_output_dimensions!(rows, visible, query_span)
       source_bytes = visible.to_i64 * OUTPUT_INPUT_BYTES_PER_ROW
       unless cache.buffer.valid? && cache.offset % 8 == 0 && cache.size >= source_bytes
         raise ArgumentError.new("Invalid Dory2 K6 page output source view")
@@ -90,6 +90,7 @@ module ML::Dory2::Metal
             encoder.set_value(visible.to_u32, 5)
             encoder.set_value(pages.to_u32, 6)
             encoder.set_value(query_start.to_u32, 7)
+            encoder.set_value(query_span.to_u32, 8)
             encoder.dispatch_threadgroups({pages, query_tile, 1}, {32, 1, 1})
 
             encoder.set_pipeline(suffix_pipeline)
@@ -138,9 +139,11 @@ module ML::Dory2::Metal
       end
     end
 
-    private def self.validate_output_dimensions!(rows : Int32, visible : Int32) : Nil
-      unless rows.in?(1..OUTPUT_MAX_ROWS) && visible.in?(8..OUTPUT_MAX_ROWS) && visible - rows >= OUTPUT_QUERY_ROWS
-        raise ArgumentError.new("Dory2 K6 page output requires eight visible rows after the cold prefix")
+    private def self.validate_output_dimensions!(rows : Int32, visible : Int32,
+                                                 query_span : Int32 = OUTPUT_QUERY_ROWS) : Nil
+      unless rows.in?(1..OUTPUT_MAX_ROWS) && visible.in?(8..OUTPUT_MAX_ROWS) &&
+             visible - rows >= OUTPUT_QUERY_ROWS && query_span.in?(OUTPUT_QUERY_ROWS..(visible - rows))
+        raise ArgumentError.new("Dory2 K6 page output requires a query span from eight through the hot suffix length")
       end
     end
   end

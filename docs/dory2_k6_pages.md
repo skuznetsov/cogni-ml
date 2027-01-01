@@ -519,10 +519,167 @@ results do not establish lossless quality. The 256K test establishes
 capacity on a synthetic cache. Real prompts in the quality sets reach
 8K, with a separate 16K timing case.
 
-The decline after the first 32 steps motivates a matched test of eight
-queries spread over the dense suffix against the current final eight.
-Keep the same byte budget and check both late-step errors and individual
-answer changes before considering a default change.
+## First-page protection and distributed calibration
+
+The first page spans positions 0 through 63. Protecting it means giving
+its eight KV heads priority within **each** visit. The four policies share
+the same kernel for decoding, byte budget, number of calibration queries,
+FP16 suffix and tie-breaking rule.
+
+| Policy | FP16 and K6 priority | Eight calibration positions |
+|---|---|---|
+| `k46-out` | Global scores | Last eight |
+| `k46-first` | First page | Last eight |
+| `k46-spread` | Global scores | Across the hot suffix |
+| `k46-first-spread` | First page | Across the hot suffix |
+
+The planner first allocates FP16 in descending order of `E(p,6)`.
+With priority enabled it ranks the first page's heads ahead of all
+other pages. It repeats this priority on the remaining entries when
+assigning K6 by `E(p,4) - E(p,6)`. Quotas do not grow. At a cold length
+of 521 rows, one first-page head per visit gets FP16 and seven get K6.
+For tiny prefixes even the K6 quota can run out. At 256K all 72 first-page
+entries get FP16. The other 502 FP16 records per visit remain available
+to the scorer.
+
+For an exclusive prefill end `end`, capture span `H` and sample index
+`i = 0..7`, the [session](../src/ml/models/dory2/metal/k6_session.cr)
+copies Q at `end - H + floor(i * (H - 1) / 7)`. The
+[Metal scorer](../src/ml/metal/kernels/dory2/k6_pages_output.metal)
+includes keys up to and including that position. With the last prompt
+token held out, the 1,023 visible hot rows yield offsets 0, 146, 292,
+438, 584, 730, 876 and 1,022. Span eight recovers the original positions.
+The session rejects a span inconsistent with the freeze policy. Any
+freeze attempt releases the samples, including a rejected attempt.
+
+The capacity run filled all nine visits with synthetic KV and zero queries
+and verified the first-page routes, complete directory and final append.
+The measured net Metal allocation was 3,220,881,408 bytes. With 293,760
+host mode bytes this is 3,221,175,168 bytes, 50,304 below 3 GiB.
+The requested peak above the non-KV baseline was 12,885,428,736 bytes
+while the dense cache and packed copy coexisted. These figures exclude
+weights and non-KV working storage. Exact agreement on this constant
+fixture tests address and capacity handling only.
+
+### Fixed-history attention errors
+
+We replayed the Q4_K_M dense trajectory, using the same per-step sum
+across nine visits as above. Both the all-FP16 and `k46-out` controls
+reproduced the previous routing digests and every per-visit error.
+The FP16 control was exact. The 8K column uses up to eight predictions
+from each of the six length checks. Compare policies within columns.
+
+| Policy | SSE over 1,114 steps on 24 prompts | p95 per step | SSE on steps 33–85 of eight long answers | SSE over 32 steps at 8K |
+|---|---:|---:|---:|---:|
+| k46-out | 29,476.13 | 53.17 | 14,049.45 | 30.60 |
+| k46-first | 29,471.25 | 53.17 | 14,045.60 | 30.89 |
+| k46-spread | 38,643.32 | 62.38 | 16,731.20 | 194.22 |
+| k46-first-spread | 38,365.67 | 62.55 | 16,599.20 | 194.09 |
+
+Spreading Q alone raised total error by 31.10%. The combined policy
+raised it by 30.16% and improved only 35 of 1,114 steps and none of the
+24 prompt totals. Even on steps 33–85 the combined error grew by 18.15%.
+Giving the first page priority alone reduced overall error by 0.017%.
+The combined policy moved 6,546 of 25,416 head-page entries relative to
+`k46-out`. Of the 1,728 first-page entries, the counts at FP16/K6/K4
+went from 219/1,424/85 to 252/1,476/0.
+
+At 8K the combined policy assigned FP16 to all 432 first-page entries.
+Error rose by a factor of 6.34. Excluding the largest increase
+(`record_lookup_en_05`) still gave a factor of 2.97. The change
+increased total error on eight of nine visits on both sets. On the six
+8K tasks the Q4_K_M verdicts were unchanged. The size of a local error
+does not determine whether the next token changes.
+
+### Free generation with both interventions
+
+We reused the frozen FP16-KV and `k46-out` runs after checking input
+and model hashes. The 24-task and 38-task sets have 62 distinct IDs.
+Text answers were matched to their old blind grades only for the same
+task, prompt, rubric, fields and exact response. Six new texts received
+blind grades on four fields each. Each task counts once. Fixes, losses
+and identical token sequences are paired against FP16 KV at the same
+weight precision. All generations stopped within their budgets.
+
+| Weights | KV | Correct on 24 | Correct on 38 | Total | Fixed / lost | Facts / 64 | Identical sequences / 62 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| BF16 | FP16 | 19 | 21 | 40 | — | 51 | 62 |
+| BF16 | k46-out | 19 | 21 | 40 | 0 / 0 | 51 | 56 |
+| BF16 | k46-first-spread | 19 | 21 | 40 | 0 / 0 | 51 | 55 |
+| Q4_K_M | FP16 | 17 | 21 | 38 | — | 51 | 62 |
+| Q4_K_M | k46-out | 17 | 21 | 38 | 2 / 2 | 50 | 50 |
+| Q4_K_M | k46-first | 17 | 21 | 38 | 2 / 2 | 50 | 50 |
+| Q4_K_M | k46-first-spread | 15 | 22 | 37 | 1 / 2 | 52 | 50 |
+
+The combined Q4_K_M run restored the free fare in the ferry summary.
+It changed the setup time from 18:20 to 18:25 and the kit from CASE-5
+to CASE-3. The kit error is new relative to `k46-out`, which already
+missed the setup time. Compared directly with `k46-out`, the combined
+policy also restored the scope of a clinic notice and lost the correct
+cue revision.
+
+On the dense history the logit margin for CASE-5 over CASE-3 at decision
+nine was +0.2484 with FP16, +0.3259 with `k46-out`, +0.3261 with
+`k46-first`, −0.0654 with `k46-spread` and −0.0587 with both.
+At decision 33 in the booking task the margin for the correct time was
++0.0987 with FP16 and negative under all four packed policies. These
+two decisions were selected after observing the discrepancies.
+
+On the 24-task set we ran the full two-by-two comparison under both
+weight types. For each choice of calibration positions, adding first-page
+priority changed every routing map but no generated sequence, across all
+96 paired checks. Holding priority fixed and changing the positions changed
+three Q4_K_M answers (cue, kit and a ceramics notice) and one BF16 answer
+(the notice). The notice kept its grade. BF16 scored 19/24 throughout.
+Q4_K_M scored 17/24 with the last eight queries and 15/24 with evenly
+spaced queries. The ten-arm CLI reproduced the same blind review, decoded
+answers and counts. All Q4_K_M replay digests matched the free runs.
+
+The additional Q4_K_M check on 38 tasks also changed every map and
+preserved every `k46-out` token with `k46-first`. In total these policies
+agreed on 62/62 sequences, including the two regressions against FP16 KV.
+
+For both weight types, the combined policy exactly reproduced all six
+FP16-KV token sequences at 8K (3/6 correct). The Q4_K_M first-page-only
+check matched them as well. These are length variants of existing tasks
+and are excluded from the 62-task denominator.
+
+### Decode timing with first-page protection and spread queries
+
+On the M2 Max we ran FP16 KV and `k46-first-spread` separately with
+Q4_K_M weights and queued decoding. Each series used the same frozen
+input IDs, 32 warmup steps and four timed 64-token continuations. The
+FP16 control used the archived baseline binary. Each run and repetition
+required three fresh GPU load samples at or below 10%. The table selects
+the fastest complete repetition with at least 1,370 MHz, 70% clock
+coverage and 70% GPU utilization. One 4K control missed the clock floor.
+Another had an invalid frequency sample. Both were excluded.
+
+| Length | KV | MiB | Eligible | Best tok/s | MHz | GPU busy | Speed vs FP16 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 4K | FP16 | 145.69 | 2/4 | 72.95 | 1,395.9 | 100.0% | — |
+| 4K | k46-first-spread | 73.38 | 4/4 | 71.03 | 1,383.2 | 100.0% | −2.64% |
+| 16K | FP16 | 577.69 | 4/4 | 64.11 | 1,379.3 | 97.2% | — |
+| 16K | k46-first-spread | 216.23 | 4/4 | 67.61 | 1,377.3 | 99.4% | +5.46% |
+
+Both pairs agreed on 64/64 generated successors and 16/16 held-out
+top choices. Mean KL was 0.00006360 nats at 4K and 0.00004345 at 16K.
+One-time conversion, including first use of the pipelines, took 0.394 s
+and 0.633 s respectively, outside the timed loops. The faster decode
+saved only 0.052 s at 16K over 64 tokens. This comparison cannot isolate
+the speed effect of first-page priority from that of packing the cache.
+
+### Decision on first-page protection and calibration
+
+Keep the new policies opt-in and retain FP16 KV as the default. The
+combined policy fits the steady KV budget but fails the no-regression
+criterion with Q4_K_M. First-page priority did not repair the original
+answer changes. The final eight queries are the stronger calibration
+baseline for this workload. A future test could retain those queries and
+use earlier samples only to break close page rankings. It should check
+the booking, kit and clinic failures and use unseen prompts before any
+promotion. The 256K fixture provides no evidence of semantic parity at
+that length.
 
 ## Reproduce
 
@@ -669,6 +826,45 @@ scripts/run_safe.sh "$RUN/k6_output_probe" 240 21000 "$DORY2_Q4_GGUF" "$d" \
 
 Apply the eight-step aggregation above to this directory and its probe log.
 
+### Reproduce the first-page and calibration comparison
+
+Use the builds and environment above with a fresh directory. For the
+six-arm free-generation comparison use `bf16`, `fp16`, `bf16-k46-out`,
+`k46-out`, `bf16-k46-first-spread` and `k46-first-spread` in the Python
+`collect` and `score` calls. Repeat with `prepare-fresh`, `prepare` and
+`prepare-8k`. To repeat the extra first-page checks, include `k46-first`
+on the 38 tasks and the 8K variants. For a full crossed comparison
+include the individual interventions under both weight types. The ten-arm group has its own
+`--spread-kv` flag for `blind` and `score`. The replay can calculate the
+individual interventions directly and checks their routing digests if
+their free-run files are present.
+
+```sh
+DORY2_GPU_TESTS=1 DORY2_K6_CAPACITY=1 DORY2_K6_CAPACITY_POLICY=k46-first-spread \
+  crystal spec --release --link-flags="$link" spec/dory2_k6_pages_capacity_spec.cr
+d="$RUN/spread"
+python3 -B "$s/p6_quality.py" prepare-fresh "$d" "$DORY2_TOKENIZER"
+for arm in bf16 fp16 bf16-k46-out k46-out bf16-k46-first-spread k46-first-spread \
+           bf16-k46-first k46-first bf16-k46-spread k46-spread; do
+  case "$arm" in bf16*) model="$DORY2_GGUF" ;; *) model="$DORY2_Q4_GGUF" ;; esac
+  scripts/run_safe.sh "$RUN/p6_free" 600 21000 "$model" "$arm" \
+    "$d/inputs.jsonl" "$d/$arm.jsonl" || exit 1
+done
+python3 -B "$s/p6_quality.py" blind "$d" "$DORY2_TOKENIZER" --spread-kv
+# Grade the review before scoring.
+python3 -B "$s/p6_quality.py" score "$d" "$DORY2_TOKENIZER" --spread-kv \
+  --verdicts "$d/adjudicated.json"
+scripts/run_safe.sh "$RUN/k6_output_probe" 330 21000 --spread --full \
+  "$DORY2_Q4_GGUF" "$d" booking_resolution_en_02 field_kit_plan_ru_02 \
+  > "$RUN/spread-full.log" || exit 1
+```
+
+Use the same aggregation with policies `all-16`, `k46-out`, `k46-first`,
+`k46-spread` and `k46-first-spread`. With `--spread` the margin case IDs
+must differ between `fp16` and `k46-first-spread`. For the six 8K cases,
+keep `--spread` and omit `--full` and the margin case IDs. Time the
+combined mode using `--decode=queued --warmup` against `fp16` as above.
+
 The earlier archive is `/opt/mldata_ssd/cogni-ml/dory2-astra/next137`.
 See `query/results.json`, `interventions.txt`, `sweep.txt`,
 `session2-{legacy,final}.log`, `length/check-6.json`, and the per-run
@@ -679,6 +875,14 @@ See `query/results.json`, `interventions.txt`, `sweep.txt`,
 `full.txt`, `probe-8k1.log`, `heldout-8k.txt`, `maps.txt`,
 `f4a-vs-o4a.json`, `f16a-vs-o16a.json`, the per-run clock traces
 and idle samples.
+
+The first-page and spread-query archive is
+`/opt/mldata_ssd/cogni-ml/dory2-astra/next139`. See `spec3.log`, `cap1.log`,
+`query/ablations/results.json`, `cross/results.json`, `suite/results.json`,
+`length/results.json`, `combined-extra.txt`, `replay-query-verified.txt`, `replay-length.txt`,
+`strata.txt`, `maps.txt`, the per-series `.audit` files, `f4a-vs-o4a.json`,
+`f16a-vs-o16a.json` and `timing-verified.txt`.
+
 The results apply to these GGUFs, prompt and tokenizer
 hashes, generation settings, policy, Metal implementation and device.
 Rerun the affected checks if any of these change.

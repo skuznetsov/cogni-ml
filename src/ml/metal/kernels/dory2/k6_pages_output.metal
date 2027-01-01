@@ -118,6 +118,7 @@ kernel void dory2_k6_pages_output_states(
     constant uint &visible [[buffer(5)]],
     constant uint &pages [[buffer(6)]],
     constant uint &query_start [[buffer(7)]],
+    constant uint &query_span [[buffer(8)]],
     uint3 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
     const uint page = group.x;
@@ -126,7 +127,9 @@ kernel void dory2_k6_pages_output_states(
     const uint query_row = query_index / DORY2_K6O_QUERY_HEADS;
     const uint query_head = query_index % DORY2_K6O_QUERY_HEADS;
     const uint kv_head = query_head / 3u;
-    const uint query_visible = visible - DORY2_K6O_QUERY_ROWS + query_row + 1u;
+    const uint query_offset = (query_row * (query_span - 1u)) /
+                              (DORY2_K6O_QUERY_ROWS - 1u);
+    const uint query_visible = visible - query_span + query_offset + 1u;
     const uint first_row = page * DORY2_K6O_PAGE_ROWS;
     const uint end_row = min(first_row + DORY2_K6O_PAGE_ROWS, query_visible);
     const uint head_offset = kv_head * 32u + lane;

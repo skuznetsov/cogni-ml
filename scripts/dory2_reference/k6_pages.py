@@ -2,10 +2,16 @@
 
 from collections import Counter
 
-POLICIES = ('k46', 'k46-control', 'k6-guard', 'k46-q', 'k46-out')
+QUERY_SPAN_POLICIES = ('k46-first', 'k46-spread', 'k46-first-spread')
+FIRST_POLICIES = ('k46-first', 'k46-first-spread')
+SPREAD_POLICIES = ('k46-spread', 'k46-first-spread')
+POLICIES = ('k46', 'k46-control', 'k6-guard', 'k46-q', 'k46-out', *QUERY_SPAN_POLICIES)
 PAGE_ARMS = ('bf16', 'fp16', 'bf16-k6', 'k6', 'bf16-k46', 'bf16-k46-q',
              'k46', 'k46-control', 'k6-guard', 'k46-q')
 OUTPUT_ARMS = (*PAGE_ARMS, 'bf16-k46-out', 'k46-out')
+SPREAD_ARMS = ('bf16', 'fp16', 'bf16-k46-out', 'k46-out',
+               'bf16-k46-first', 'k46-first', 'bf16-k46-spread', 'k46-spread',
+               'bf16-k46-first-spread', 'k46-first-spread')
 
 
 def cold_bytes(policy, cold, context, modes):
@@ -31,6 +37,12 @@ def cold_bytes(policy, cold, context, modes):
                 or any(type(x) is not int or x not in counts for x in visit)
                 or any(visit.count(bits) != count for bits, count in counts.items())):
             raise ValueError('invalid page map or protection quota')
+        if policy in FIRST_POLICIES:
+            first = visit[:8]
+            exact_first = min(exact, 8)
+            six_first = min(six, 8 - exact_first)
+            if first.count(16) != exact_first or first.count(6) != six_first:
+                raise ValueError('invalid first-page priority route')
     return 9 * (4 * n + 9728 * counts[4] + 13824 * six + 32768 * exact)
 
 

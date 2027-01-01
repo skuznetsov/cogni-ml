@@ -17,17 +17,18 @@ module ML::Dory2::Metal
 
     @page_queries = [] of View
     @page_query_start = 0
+    @page_query_span = 0
     @page_query_hits = [] of Int32
 
-    # Arm capture before the append whose final eight available positions end
-    # at end_position. The copies are encoded into the existing prefill command.
-    def capture_page_queries!(end_position : Int32) : Nil
+    # Eight inclusive samples from [end_position - query_span, end_position).
+    # Arm before the first sample. The default keeps the final eight rows.
+    def capture_page_queries!(end_position : Int32, query_span : Int32 = PAGE_QUERY_ROWS) : Nil
       ensure_live!
       raise IO::Error.new("Dory2 K6 prefix already frozen") unless @prefixes.empty?
       raise IO::Error.new("Finish checkpoint before Dory2 query capture") if @saved_position
       unless !@strict_prefill && @kv.size == 9 &&
              end_position.in?(PAGE_QUERY_ROWS...@context) &&
-             end_position - PAGE_QUERY_ROWS >= @position
+             query_span.in?(PAGE_QUERY_ROWS..end_position) && end_position - query_span >= @position
         raise ArgumentError.new("Invalid Dory2 K6 query capture range")
       end
       raise IO::Error.new("Dory2 K6 query capture already armed") unless @page_queries.empty?
@@ -50,7 +51,8 @@ module ML::Dory2::Metal
         raise ex
       end
 
-      @page_query_start = end_position - PAGE_QUERY_ROWS
+      @page_query_start = end_position - query_span
+      @page_query_span = query_span
       @page_query_hits = Array.new(@kv.size, 0)
       @page_queries = fresh
     end
@@ -60,10 +62,13 @@ module ML::Dory2::Metal
     private def capture_page_queries(op : Ops, slot : Int32, q : Rows, pos : Int32) : Nil
       return if @page_queries.empty?
       capture = @page_queries[slot]? || raise IO::Error.new("Missing Dory2 K6 query slot")
-      q.count.times do |row|
-        index = pos + row - @page_query_start
-        next if index < 0 || index >= PAGE_QUERY_ROWS
-        unless q.width == PAGE_QUERY_WIDTH && @page_query_hits[slot] == index
+      # Use the same integer interpolation as the causal Metal scorer. Each
+      # visit tracks its own progress, including across prefill chunk splits.
+      while (index = @page_query_hits[slot]) < PAGE_QUERY_ROWS
+        position = @page_query_start + index * (@page_query_span - 1) // (PAGE_QUERY_ROWS - 1)
+        break if position >= pos + q.count
+        row = position - pos
+        unless row >= 0 && q.width == PAGE_QUERY_WIDTH
           raise IO::Error.new("Unexpected Dory2 K6 query visit")
         end
         op.map("dory2_copy", capture.slice(index * PAGE_QUERY_WIDTH, PAGE_QUERY_WIDTH), q[row])
@@ -73,7 +78,7 @@ module ML::Dory2::Metal
 
     # Return one slot's eight captured rows after the append command completes.
     private def captured_page_queries(slot : Int32) : View
-      unless @page_query_start + PAGE_QUERY_ROWS == @position && slot.in?(0...@page_queries.size) && @page_query_hits.size == @kv.size &&
+      unless @page_query_start + @page_query_span == @position && slot.in?(0...@page_queries.size) && @page_query_hits.size == @kv.size &&
              @page_query_hits.all? { |count| count == PAGE_QUERY_ROWS }
         raise IO::Error.new("Incomplete Dory2 K6 query capture")
       end
@@ -90,6 +95,7 @@ module ML::Dory2::Metal
       @page_queries.clear
       @page_query_hits.clear
       @page_query_start = 0
+      @page_query_span = 0
     end
 
     def close : Nil
@@ -112,6 +118,12 @@ module ML::Dory2::Metal
       if K6PagePlan.query_policy?(policy) && hot_rows < PAGE_QUERY_ROWS
         raise ArgumentError.new("K6 calibration queries must follow the cold prefix")
       end
+      if K6PagePlan.query_policy?(policy) && !@page_queries.empty?
+        expected_span = K6PagePlan.spread_policy?(policy) ? hot_rows : PAGE_QUERY_ROWS
+        unless @page_query_span == expected_span
+          raise ArgumentError.new("Dory2 K6 query span does not match the page policy")
+        end
+      end
       freeze_prefix!(hot_rows, policy)
     ensure
       release_page_queries!
@@ -131,7 +143,7 @@ module ML::Dory2::Metal
       plan = K6PagePlan.new(rows, @context, policy) if policy
       cold_bytes = plan ? plan.bytes : K6Prefix.bytes_for(rows)
       scratch = plan ? plan.entries.to_i64 * 8 + 32768 : sizeof(UInt32)
-      if policy == "k46-out"
+      if policy && K6PagePlan.output_policy?(policy)
         # Each visit releases its scoring buffers before packing its stream.
         scratch = Math.max(scratch, K6PagesPrefix.output_scratch_bytes(rows, @position))
       end
@@ -149,11 +161,12 @@ module ML::Dory2::Metal
       begin
         @kv.each_with_index do |slot, index|
           prefix = if plan
-                     scores = case plan.policy
-                              when "k46-control" then nil
-                              when "k46-out"     then K6PagesPrefix.output_scores(slot, rows, @position, captured_page_queries(index))
-                              when "k46-q"       then K6PagesPrefix.scores(slot, rows, captured_page_queries(index))
-                              else                    K6PagesPrefix.scores(slot, rows)
+                     scores = if K6PagePlan.output_policy?(plan.policy)
+                                K6PagesPrefix.output_scores(slot, rows, @position, captured_page_queries(index), @page_query_span)
+                              elsif plan.policy == "k46-q"
+                                K6PagesPrefix.scores(slot, rows, captured_page_queries(index))
+                              elsif !plan.control?
+                                K6PagesPrefix.scores(slot, rows)
                               end
                      modes = plan.select(index, scores)
                      raise "Dory2 page budget mismatch" unless K6PagesPrefix.bytes_for(rows, modes) == cold_bytes

@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 
 import gpu_clock
-from k6_pages import POLICIES, cold_bytes
+from k6_pages import POLICIES, QUERY_SPAN_POLICIES, SPREAD_POLICIES, cold_bytes
 from kv_projection_logits import compare
 from kv_residual import require
 from kv_value import STEPS, checked
@@ -76,9 +76,13 @@ def check_candidate(info):
             'Invalid native KV boundary or page map')
     hot = 9 * (info['context'] - cold) * 4096
     if mode in POLICIES:
-        expected_query_rows = 8 if mode in ('k46-q', 'k46-out') else 0
+        expected_query_rows = 8 if mode in ('k46-q', 'k46-out', *QUERY_SPAN_POLICIES) else 0
         require(type(info.get('query_rows')) is int and info['query_rows'] == expected_query_rows,
                 f'Invalid query rows for {mode}')
+        if mode in QUERY_SPAN_POLICIES:
+            expected_span = info['prefix'] - cold if mode in SPREAD_POLICIES else 8
+            require(type(info.get('query_span')) is int and info['query_span'] == expected_span,
+                    f'Invalid query span for {mode}')
         expected = [hot + cold_bytes(mode, cold, info['context'], info.get('page_modes'))]
     elif mode == 'k6':
         expected = [hot + 9 * ((cold + 63) // 64) * 8 * 13824]
@@ -100,6 +104,8 @@ def score(ids_file, fp16, paged, replays, clocks=None):
         other, _ = load_run(folder, ids)
         if run['mode'] in POLICIES:
             check_fields(run, other, ('page_modes',))
+        if run['mode'] in QUERY_SPAN_POLICIES:
+            check_fields(run, other, ('query_span',))
         check_fields(run, other, common + (
             'mode', 'cold', 'query_rows', 'kv_bytes', 'wide_pages', 'packed_sha256',
             'decoded_sha256', 'logits_sha256', 'alternate_logits', 'greedy', 'final_logits_sha256'))

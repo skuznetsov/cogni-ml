@@ -106,9 +106,11 @@ end
 private def k6o_attention(source : Array(UInt16), queries : Array(Float32), query_row : Int32,
                           query_head : Int32, visible : Int32, page_first : Int32 = -1,
                           page_rows : Int32 = 0, candidate_k : Array(Float32)? = nil,
-                          candidate_v : Array(Float32)? = nil) : Array(Float64)
+                          candidate_v : Array(Float32)? = nil,
+                          *, query_span : Int32 = K6O_QUERY_ROWS) : Array(Float64)
   kv_head = query_head // 3
-  attended = visible - 7 + query_row
+  attended = visible - query_span +
+             (query_row * (query_span - 1) // (K6O_QUERY_ROWS - 1)) + 1
   query_base = query_row * K6O_QUERY_VALUES + query_head * K6O_CHANNELS
   logits = Array(Float64).new(attended, 0.0_f64)
   inverse_sqrt_channels = 1.0_f64 / Math.sqrt(K6O_CHANNELS.to_f64)
@@ -147,7 +149,8 @@ end
 
 private def k6o_page_score(source : Array(UInt16), rows : Int32, visible : Int32,
                            queries : Array(Float32), page : Int32, head : Int32,
-                           query_start : Int32 = 0, query_count : Int32 = K6O_QUERY_ROWS) : Tuple(Float64, Float64)
+                           query_start : Int32 = 0, query_count : Int32 = K6O_QUERY_ROWS,
+                           *, query_span : Int32 = K6O_QUERY_ROWS) : Tuple(Float64, Float64)
   first_row, page_rows, reconstructed_k4, reconstructed_v4 = k6o_reconstruct_page(source, rows, page, head, 4)
   _, _, reconstructed_k6, reconstructed_v6 = k6o_reconstruct_page(source, rows, page, head, 6)
   score4 = 0.0_f64
@@ -158,11 +161,11 @@ private def k6o_page_score(source : Array(UInt16), rows : Int32, visible : Int32
     # query heads contribute exactly zero to the sum over 24 real heads.
     3.times do |subhead|
       query_head = head * 3 + subhead
-      dense = k6o_attention(source, queries, query_row, query_head, visible)
+      dense = k6o_attention(source, queries, query_row, query_head, visible, query_span: query_span)
       compact4 = k6o_attention(source, queries, query_row, query_head, visible,
-        first_row, page_rows, reconstructed_k4, reconstructed_v4)
+        first_row, page_rows, reconstructed_k4, reconstructed_v4, query_span: query_span)
       compact6 = k6o_attention(source, queries, query_row, query_head, visible,
-        first_row, page_rows, reconstructed_k6, reconstructed_v6)
+        first_row, page_rows, reconstructed_k6, reconstructed_v6, query_span: query_span)
       K6O_CHANNELS.times do |channel|
         delta4 = compact4[channel] - dense[channel]
         delta6 = compact6[channel] - dense[channel]
@@ -176,10 +179,12 @@ end
 
 private def k6o_scores_reference(source : Array(UInt16), rows : Int32, visible : Int32,
                                  queries : Array(Float32), query_start : Int32 = 0,
-                                 query_count : Int32 = K6O_QUERY_ROWS) : Array(Tuple(Float64, Float64))
+                                 query_count : Int32 = K6O_QUERY_ROWS,
+                                 *, query_span : Int32 = K6O_QUERY_ROWS) : Array(Tuple(Float64, Float64))
   unless rows > 0 && visible >= rows + K6O_QUERY_ROWS && visible <= source.size // K6O_ROW_VALUES &&
          source.size >= visible * K6O_ROW_VALUES && queries.size == K6O_QUERY_ROWS * K6O_QUERY_VALUES &&
-         query_start >= 0 && query_count > 0 && query_start + query_count <= K6O_QUERY_ROWS
+         query_start >= 0 && query_count > 0 && query_start + query_count <= K6O_QUERY_ROWS &&
+         query_span.in?(K6O_QUERY_ROWS..(visible - rows))
     raise ArgumentError.new("Invalid K6 output oracle shape")
   end
   source.each do |bits|
@@ -192,7 +197,7 @@ private def k6o_scores_reference(source : Array(UInt16), rows : Int32, visible :
   pages = (rows + K6O_PAGE_ROWS - 1) // K6O_PAGE_ROWS
   Array(Tuple(Float64, Float64)).new(pages * K6O_HEADS) do |index|
     k6o_page_score(source, rows, visible, queries, index // K6O_HEADS, index % K6O_HEADS,
-      query_start, query_count)
+      query_start, query_count, query_span: query_span)
   end
 end
 
@@ -272,6 +277,69 @@ describe "K6 FP64 attention output oracle" do
       score[0].should eq(0.0_f64)
       score[1].should eq(0.0_f64)
     end
+    scores.should eq(k6o_scores_reference(source, rows, visible, k6o_query_fixture, query_span: 8))
+  end
+
+  it "samples a split hot suffix nonuniformly and excludes dominant future pages" do
+    rows = 65
+    visible = 130
+    query_span = 65
+    positions = Array(Int32).new(K6O_QUERY_ROWS) do |index|
+      visible - query_span + index * (query_span - 1) // (K6O_QUERY_ROWS - 1)
+    end
+    positions.should eq([65, 74, 83, 92, 101, 110, 119, 129])
+    (positions[1] - positions[0]).should eq(9)
+    (positions[7] - positions[6]).should eq(10)
+    ((visible - 1) // K6O_PAGE_ROWS - rows // K6O_PAGE_ROWS + 1).should eq(2)
+
+    source = k6o_fixture(rows, visible)
+    queries = k6o_query_fixture
+    queries.fill(0.5_f32)
+    first_sample_before = k6o_scores_reference(source, rows, visible, queries, 0, 1,
+      query_span: query_span)
+    second_attention_before = k6o_attention(source, queries, 1, 0, visible,
+      query_span: query_span)
+
+    # These two hot pages become overwhelming keys, but query zero's sampled
+    # position is row 65, so their later rows must remain causally invisible.
+    (positions[0] + 1...visible).each do |row|
+      8.times do |head|
+        K6O_CHANNELS.times do |channel|
+          source[k6o_key_offset(row, head, channel)] = k6o_half_bits(20.0_f32)
+          source[k6o_value_offset(row, head, channel)] =
+            k6o_half_bits(channel.even? ? 31.0_f32 : -29.0_f32)
+        end
+      end
+    end
+
+    first_sample_after = k6o_scores_reference(source, rows, visible, queries, 0, 1,
+      query_span: query_span)
+    first_sample_after.should eq(first_sample_before)
+    second_attention_after = k6o_attention(source, queries, 1, 0, visible,
+      query_span: query_span)
+    second_attention_after.zip(second_attention_before).any? do |after_value, before_value|
+      (after_value - before_value).abs > 1.0_f64
+    end.should be_true
+    second_attention_after.each_with_index do |value, channel|
+      expected = channel.even? ? 31.0_f64 : -29.0_f64
+      (value - expected).abs.should be < 1.0e-8_f64
+    end
+
+    scores = k6o_scores_reference(source, rows, visible, queries, query_span: query_span)
+    scores.size.should eq(2 * K6O_HEADS)
+    scores.max_of { |score| Math.max(score[0], score[1]) }.should be > 0.0_f64
+  end
+
+  it "rejects invalid query spans in the FP64 reference" do
+    rows = 65
+    visible = 130
+    source = k6o_fixture(rows, visible)
+    queries = k6o_query_fixture
+    {-1, 0, 7, 66}.each do |query_span|
+      expect_raises(ArgumentError) do
+        k6o_scores_reference(source, rows, visible, queries, query_span: query_span)
+      end
+    end
   end
 end
 
@@ -314,6 +382,7 @@ end
         expected.size.should eq(16) # the last cold page contains one valid row
         expected.max_of { |score| Math.max(score[0], score[1]) }.should be > 1.0e-7_f64
         K6OutputScores.output_scores(source_view, rows, visible, query_view).tap do |actual|
+          actual.should eq(K6OutputScores.output_scores(source_view, rows, visible, query_view, 8))
           k6o_assert_scores(actual, expected)
           actual[0].should_not eq(actual[1])
           actual[8].should_not eq(actual[9])
@@ -348,6 +417,52 @@ end
         expect_raises(ArgumentError) do
           K6OutputScores.output_scores(source_view, rows, visible, short_query)
         end
+        {-1, 0, 7, 9}.each do |query_span|
+          expect_raises(ArgumentError) do
+            K6OutputScores.output_scores(source_view, rows, visible, query_view, query_span)
+          end
+        end
+      ensure
+        buffers.reverse_each(&.release)
+        lease.close
+      end
+    end
+
+    it "matches FP64 outputs across a split hot suffix with nonuniform causal positions" do
+      pending!("Set DORY2_GPU_TESTS=1") unless ENV["DORY2_GPU_TESTS"]? == "1"
+      lease = ML::Metal::ProcessLease.acquire
+      buffers = [] of ML::MetalBuffer
+      begin
+        pending!("Metal device unavailable") unless ML::Metal::Device.init!
+        rows = 65
+        visible = 130
+        query_span = 65
+        source = k6o_fixture(rows, visible)
+        queries = k6o_query_fixture
+        # Exercise the intermediate cutoffs too. With one dominant future
+        # key the first cutoff matters but later ones can become immaterial.
+        ordinary = k6o_scores_reference(source, rows, visible, queries, query_span: query_span)
+        k6o_assert_scores(K6OutputScores.output_scores(k6o_upload_u16(source, buffers), rows, visible,
+          k6o_upload_f32(queries, buffers), query_span), ordinary)
+
+        queries.fill(0.5_f32)
+        first_sample = visible - query_span
+        (first_sample + 1...visible).each do |row|
+          8.times do |head|
+            K6O_CHANNELS.times do |channel|
+              source[k6o_key_offset(row, head, channel)] = k6o_half_bits(20.0_f32)
+              source[k6o_value_offset(row, head, channel)] =
+                k6o_half_bits(channel.even? ? 31.0_f32 : -29.0_f32)
+            end
+          end
+        end
+        source_view = k6o_upload_u16(source, buffers)
+        query_view = k6o_upload_f32(queries, buffers)
+
+        expected = k6o_scores_reference(source, rows, visible, queries, query_span: query_span)
+        expected.size.should eq(2 * K6O_HEADS)
+        k6o_assert_scores(
+          K6OutputScores.output_scores(source_view, rows, visible, query_view, query_span), expected)
       ensure
         buffers.reverse_each(&.release)
         lease.close

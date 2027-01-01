@@ -8,35 +8,96 @@ module ML::Dory2::Metal
   # queries, without feeding its output into the next layer. In a separate
   # replay, propagate each policy normally to measure the final logit margin.
   class K6OutputProbe < K6Session
-    POLICIES = {"all-16", "k46", "k46-q", "k46-out"}
-    private WIDTH    = 3072
+    LEGACY_POLICIES = {"all-16", "k46", "k46-q", "k46-out"}
+    SPREAD_POLICIES = {"all-16", "k46-out", "k46-first", "k46-spread", "k46-first-spread"}
+    private WIDTH           = 3072
     @alternatives = {} of String => Array(K6PagesPrefix)
     @measurements = [] of View
+    @policy_names : Array(String) = LEGACY_POLICIES.to_a
+    @spread_mode : Bool = false
     @active : String? = nil
     @hits = 0
+
+    private FINAL_QUERY_ROWS = 8
+    @final_page_queries = [] of View
+    @final_page_query_start = 0
+    @final_page_query_hits = [] of Int32
+
+    # Capture the baseline independently of the strided production path.
+    # These eight-row views belong to the probe session until close.
+    def enable_spread!(end_position : Int32, hot_rows : Int32) : Nil
+      raise "Probe already packed" unless @alternatives.empty? && !@spread_mode
+      capture_page_queries!(end_position, hot_rows)
+      @final_page_queries = Array.new(@kv.size) { allocate(FINAL_QUERY_ROWS * WIDTH) }
+      @final_page_query_start = end_position - FINAL_QUERY_ROWS
+      @final_page_query_hits = Array.new(@kv.size, 0)
+      @spread_mode = true
+      @policy_names = SPREAD_POLICIES.to_a
+    end
+
+    private def capture_final_page_queries(op : Ops, slot : Int32, q : Rows, pos : Int32) : Nil
+      return if @final_page_queries.empty?
+      capture = @final_page_queries[slot]? || raise IO::Error.new("Missing Dory2 final-eight query slot")
+      q.count.times do |row|
+        index = pos + row - @final_page_query_start
+        next if index < 0 || index >= FINAL_QUERY_ROWS
+        unless q.width == WIDTH && @final_page_query_hits[slot] == index
+          raise IO::Error.new("Unexpected Dory2 final-eight query visit")
+        end
+        op.map("dory2_copy", capture.slice(index * WIDTH, WIDTH), q[row])
+        @final_page_query_hits[slot] += 1
+      end
+    end
+
+    private def captured_final_page_queries(slot : Int32) : View
+      unless @final_page_query_start + FINAL_QUERY_ROWS == @position &&
+             slot.in?(0...@final_page_queries.size) && @final_page_query_hits.size == @kv.size &&
+             @final_page_query_hits.all? { |count| count == FINAL_QUERY_ROWS }
+        raise IO::Error.new("Incomplete Dory2 final-eight query capture")
+      end
+      capture = @final_page_queries[slot]
+      expected_bytes = FINAL_QUERY_ROWS.to_i64 * WIDTH * sizeof(Float32)
+      raise "Invalid Dory2 final-eight query capture size" unless capture.size == expected_bytes
+      capture
+    end
 
     def prepare_alternatives(cold : Int32)
       raise "Probe already packed" unless @alternatives.empty? && @kv.size == 9
       digest = {} of String => String
-      POLICIES.each do |name|
+      final_scores = [] of Array(Tuple(Float32, Float32))
+      spread_scores = [] of Array(Tuple(Float32, Float32))
+      if @spread_mode
+        @kv.each_with_index do |slot, i|
+          final_scores << K6PagesPrefix.output_scores(slot, cold, @position, captured_final_page_queries(i), 8)
+          spread_scores << K6PagesPrefix.output_scores(slot, cold, @position, captured_page_queries(i), @position - cold)
+        end
+      end
+      @policy_names.each do |name|
         plan = K6PagePlan.new(cold, @context, name == "all-16" ? "k46" : name)
         prefixes = @alternatives[name] = [] of K6PagesPrefix
         selections = @kv.map_with_index do |slot, i|
-          modes = case name
-                  when "all-16"  then Array.new(plan.entries, 16_u8)
-                  when "k46"     then plan.select(i, K6PagesPrefix.scores(slot, cold))
-                  when "k46-q"   then plan.select(i, K6PagesPrefix.scores(slot, cold, captured_page_queries(i)))
-                  when "k46-out" then plan.select(i, K6PagesPrefix.output_scores(slot, cold, @position, captured_page_queries(i)))
-                  else                raise "Unknown probe mode"
+          modes = if name == "all-16"
+                    Array.new(plan.entries, 16_u8)
+                  elsif @spread_mode
+                    scores = K6PagePlan.spread_policy?(name) ? spread_scores[i] : final_scores[i]
+                    plan.select(i, scores)
+                  else
+                    case name
+                    when "k46"     then plan.select(i, K6PagesPrefix.scores(slot, cold))
+                    when "k46-q"   then plan.select(i, K6PagesPrefix.scores(slot, cold, captured_page_queries(i)))
+                    when "k46-out" then plan.select(i, K6PagesPrefix.output_scores(slot, cold, @position, captured_page_queries(i)))
+                    else                raise "Unknown probe mode"
+                    end
                   end
           prefix = K6PagesPrefix.pack(slot, cold, modes)
           prefixes << prefix
-          raise "Mismatched probe budget" unless name == "all-16" || plan.bytes == prefix.packed.size
+          raise "Mismatched probe budget" unless name == "all-16" ||
+                                                 (K6PagesPrefix.bytes_for(cold, modes) == plan.bytes && plan.bytes == prefix.packed.size)
           modes
         end
         digest[name] = Digest::SHA256.hexdigest(selections.to_json)
       end
-      (POLICIES.size + 1).times { @measurements << allocate(WIDTH * 9, shared: true) }
+      (@policy_names.size + 1).times { @measurements << allocate(WIDTH * 9, shared: true) }
       digest
     ensure
       release_page_queries!
@@ -49,7 +110,10 @@ module ML::Dory2::Metal
     end
 
     private def attend(op : Ops, slot : Int32, q : Rows, k : Rows, v : Rows, pos : Int32, output : Rows) : Nil
-      return super if @alternatives.empty?
+      if @alternatives.empty?
+        capture_final_page_queries(op, slot, q, pos)
+        return super
+      end
       raise "Expected one decode row" unless q.count == 1
       dense = @kv[slot]
       start = @alternatives["all-16"][slot].rows.to_i64 * Ops::KV_BYTES_PER_TOKEN
@@ -62,7 +126,7 @@ module ML::Dory2::Metal
       @hits |= 1 << slot
       # All paths append the same dense K/V at pos. Only the final dense
       # dispatch supplies the actual projection input to the next layer.
-      POLICIES.each_with_index do |name, index|
+      @policy_names.each_with_index do |name, index|
         target = Rows.new(@measurements[index].slice(slot * WIDTH, WIDTH), 1, WIDTH, WIDTH)
         op.attention_k6_pages(q, k, v, hot, @alternatives[name][slot], pos, target, @scratch[:workspace])
       end
@@ -75,7 +139,7 @@ module ML::Dory2::Metal
       raise "Dense trajectory mismatch" unless append([token]) == prediction && @hits == 511
       target = @measurements.last.buffer.read(WIDTH * 9)
       errors = {} of String => Array(Float64)
-      POLICIES.each_with_index do |name, index|
+      @policy_names.each_with_index do |name, index|
         values = @measurements[index].buffer.read(WIDTH * 9)
         errors[name] = Array.new(9) do |slot|
           sse = 0.0
@@ -109,7 +173,7 @@ module ML::Dory2::Metal
     end
 
     def decision(history : Array(Int32), left : Int32, right : Int32)
-      (["dense"] + POLICIES.to_a).map do |name|
+      (["dense"] + @policy_names).map do |name|
         save_checkpoint
         begin
           @active = name
@@ -140,17 +204,35 @@ private def load_cases(path : String)
   indexed
 end
 
-full = ARGV.first? == "--full"
-ARGV.shift if full
-abort "Usage: k6_output_probe [--full] Q4_K_M.gguf SUITE_DIR [MARGIN_CASE ...]" unless ARGV.size >= 2
+full = false
+spread = false
+while flag = ARGV.first?
+  break unless flag.starts_with?("--")
+  case ARGV.shift
+  when "--full"
+    abort "Duplicate --full" if full
+    full = true
+  when "--spread"
+    abort "Duplicate --spread" if spread
+    spread = true
+  else
+    abort "Usage: k6_output_probe [--full] [--spread] Q4_K_M.gguf SUITE_DIR [MARGIN_CASE ...]"
+  end
+end
+abort "Usage: k6_output_probe [--full] [--spread] Q4_K_M.gguf SUITE_DIR [MARGIN_CASE ...]" unless ARGV.size >= 2
 model, dir = ARGV.first(2)
 requested = ARGV.skip(2)
 inputs = load_cases(File.join(dir, "inputs.jsonl"))
 raise "Unknown margin case" unless requested.all? { |id| inputs.has_key?(id) }
-runs = {"fp16", "k46", "k46-q", "k46-out"}.to_h do |arm|
-  rows = load_cases(File.join(dir, "#{arm}.jsonl"))
+required_arms = spread ? ["fp16", "k46-out", "k46-first-spread"] : ["fp16", "k46", "k46-q", "k46-out"]
+optional_arms = spread ? ["k46-first", "k46-spread"] : [] of String
+runs = {} of String => Hash(String, JSON::Any)
+(required_arms + optional_arms).each do |arm|
+  path = File.join(dir, "#{arm}.jsonl")
+  next if optional_arms.includes?(arm) && !File.exists?(path)
+  rows = load_cases(path)
   raise "Unmatched suite" unless rows.keys == inputs.keys
-  {arm, rows}
+  runs[arm] = rows
 end
 
 lease = ML::Metal::ProcessLease.acquire
@@ -161,6 +243,7 @@ begin
     inputs.each do |id, prompt|
       ids = prompt["ids"].as_a.map(&.as_i)
       cold = ids.size - 1024
+      hot_rows = ids.size - 1 - cold
       limit = prompt["max_new"].as_i
       raise "Bad probe prompt" unless cold.in?(1..8192) && prompt["holdout"].as_i == 1 &&
                                       limit.in?(1..(Dory::Session::MAX_CONTEXT - ids.size + 1)) && ids.all?(&.in?(0...131072))
@@ -169,19 +252,35 @@ begin
         r = rows[id]
         raise "History mismatch" unless r["arm"].as_s == arm && r["prompt_sha256"].as_s == digest &&
                                         r["holdout"].as_i == 1 && r["max_new"].as_i == limit && r["prompt_tokens"].as_i == ids.size
+        if spread && Dory::K6PagePlan.output_policy?(arm) && arm != "k46-out"
+          query_span = Dory::K6PagePlan.spread_policy?(arm) ? hot_rows : 8
+          raise "Query span mismatch for #{arm}" unless r["query_span"].as_i == query_span
+        end
       end
       expected = runs["fp16"][id]["ids"].as_a.map(&.as_i)
       raise "Bad reference" unless expected.size.in?(1..limit) && expected.all?(&.in?(0...131072))
       session = Dory::K6OutputProbe.new(weights, 2, ids.size + limit - 1)
       begin
-        session.capture_page_queries!(ids.size - 1)
+        if spread
+          session.enable_spread!(ids.size - 1, hot_rows)
+        else
+          session.capture_page_queries!(ids.size - 1)
+        end
         session.append(ids.first(ids.size - 1))
         masks = session.prepare_alternatives(cold)
-        {"k46", "k46-q", "k46-out"}.each do |name|
+        routed = spread ? ["k46-out", "k46-first-spread"] + optional_arms.select { |name| runs.has_key?(name) } : ["k46", "k46-q", "k46-out"]
+        routed.each do |name|
+          route = runs[name][id]
+          if spread
+            plan = Dory::K6PagePlan.new(cold, ids.size + limit - 1, name)
+            raise "Cold prefix mismatch for #{name}" unless route["cold_rows"].as_i == cold
+            raise "Packed budget mismatch for #{name}" unless route["packed_cold_bytes"].as_i64 == 9 * plan.bytes
+          end
           raise "Routing mismatch for #{name}" unless masks[name] == Digest::SHA256.hexdigest(runs[name][id]["page_modes"].to_json)
         end
         margin = if requested.includes?(id)
-                   alternate = runs["k46"][id]["ids"].as_a.map(&.as_i)
+                   margin_arm = spread ? "k46-first-spread" : "k46"
+                   alternate = runs[margin_arm][id]["ids"].as_a.map(&.as_i)
                    step = (0...Math.min(expected.size, alternate.size)).find { |i| expected[i] != alternate[i] } || raise "No margin decision"
                    raise "Invalid alternate token" unless alternate[step].in?(0...131072)
                    history = [ids.last] + expected.first(step)
@@ -190,6 +289,7 @@ begin
                      name = variant[:name]
                      next if name == "all-16"
                      arm = name == "dense" ? "fp16" : name
+                     next unless runs.has_key?(arm)
                      free = runs[arm][id]["ids"].as_a.map(&.as_i)
                      # A policy which diverged earlier is teacher-forced here.
                      next unless free.first(step) == expected.first(step)

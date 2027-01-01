@@ -92,8 +92,11 @@ private def run_prompt(weights : Dory::Weights, arm : String, prompt : Prompt, o
     sink_rows = arm == "sink" ? 1_i32 : 0_i32
     tail_exceptions = 0_i64
     compact_slots = 0
+    query_span = 0
     if Dory::K6PagePlan.query_policy?(policy) && session.is_a?(Dory::K6Session)
-      session.capture_page_queries!(prompt.ids.size - prompt.holdout)
+      hot_rows = 1024 - prompt.holdout
+      query_span = Dory::K6PagePlan.spread_policy?(policy) ? hot_rows : 8
+      session.capture_page_queries!(prompt.ids.size - prompt.holdout, query_span)
     end
     prefill_prediction = nil.as(Int32?)
     if prompt.holdout == 1
@@ -162,6 +165,7 @@ private def run_prompt(weights : Dory::Weights, arm : String, prompt : Prompt, o
           json.field "tail_exceptions", tail_exceptions
         end
         json.field "compact_slots", compact_slots if arm == "p8-tail"
+        json.field "query_span", query_span if Dory::K6PagePlan.first_policy?(policy) || Dory::K6PagePlan.spread_policy?(policy)
       end
     end
     output.puts
@@ -175,7 +179,7 @@ abort "Usage: p6_free MODEL.gguf ARM INPUT.jsonl OUT.jsonl" unless ARGV.size == 
 
 begin
   model, arm, input_path, output_path = ARGV
-  unless arm.in?("bf16", "fp16", "p6", "tail", "sink", "k6", "p8-tail", "bf16-k6", "bf16-k46", "bf16-k46-q", "bf16-k46-out") || Dory::K6PagePlan::POLICIES.includes?(arm)
+  unless arm.in?("bf16", "fp16", "p6", "tail", "sink", "k6", "p8-tail", "bf16-k6", "bf16-k46", "bf16-k46-q", "bf16-k46-out", "bf16-k46-first", "bf16-k46-spread", "bf16-k46-first-spread") || Dory::K6PagePlan::POLICIES.includes?(arm)
     raise ArgumentError.new("Unknown Dory2 KV evaluation arm")
   end
   prompts = parse_prompts(input_path)

@@ -86,7 +86,7 @@ while (arg = ARGV.first?) && arg.starts_with?("--")
   end
   ARGV.shift
 end
-raise "Usage: bench_p8_pages [--decode=scalar|sparse|queued|queued-dense] [--length=N] [--warmup] fp16|p8|p8-tail|k6|k46|k46-q|k46-out|k46-control|k6-guard|pagesN|uniformN|projectedN|massN|hybridNxR|spreadNxR|queryNxR IDS_FILE NEW_DIR [REPS] [STEPS] [ALTERNATE_IDS ...]" unless ARGV.size >= 3
+raise "Usage: bench_p8_pages [--decode=scalar|sparse|queued|queued-dense] [--length=N] [--warmup] fp16|p8|p8-tail|k6|k46|k46-q|k46-out|k46-first|k46-spread|k46-first-spread|k46-control|k6-guard|pagesN|uniformN|projectedN|massN|hybridNxR|spreadNxR|queryNxR IDS_FILE NEW_DIR [REPS] [STEPS] [ALTERNATE_IDS ...]" unless ARGV.size >= 3
 mode, path, folder = ARGV.first(3)
 page_mode = Dory::K6PagePlan::POLICIES.includes?(mode)
 raise "Expected a page-aligned evaluation length" unless length.in?(4096..Dory::Session::MAX_CONTEXT) && length % 32 == 0
@@ -166,7 +166,8 @@ begin
                 plans = session.wide_pages
                 token
               else
-                session.capture_page_queries!(prefix) if Dory::K6PagePlan.query_policy?(mode) && session.is_a?(Dory::K6Session)
+                query_span = Dory::K6PagePlan.spread_policy?(mode) ? prefix - cold : 8
+                session.capture_page_queries!(prefix, query_span) if Dory::K6PagePlan.query_policy?(mode) && session.is_a?(Dory::K6Session)
                 token = session.append(prompt)
                 if session.is_a?(Dory::P8Session)
                   freeze = Time.instant
@@ -239,8 +240,9 @@ begin
         puts "rep=#{rep} steps=#{steps} start=#{start} end=#{finish} tps=#{tps}"
       end
       query_rows = Dory::K6PagePlan.query_policy?(mode) || (percent > 0 && (reconstruction < 100 || query_weighted)) ? 8 : 0
+      query_span = Dory::K6PagePlan.query_policy?(mode) ? (Dory::K6PagePlan.spread_policy?(mode) ? prefix - cold : 8) : 0
       page_modes = session.is_a?(Dory::K6Session) ? session.page_modes : [] of Array(UInt8)
-      result = {page_modes: page_modes, mode: mode, context: context, prefix: prefix, cold: cold, query_rows: query_rows, steps: steps,
+      result = {page_modes: page_modes, mode: mode, context: context, prefix: prefix, cold: cold, query_rows: query_rows, query_span: query_span, steps: steps,
                 decoder: decoder, sparse_layers: sparse_layers, live_bytes: live_bytes, prefill_peak_bytes: prefill_peak_bytes,
                 warmup_steps: warm.size, final_logits_sha256: final_sha,
                 reconstruction_percent: reconstruction, stratified: mode.starts_with?("spread"), query_weighted: query_weighted,

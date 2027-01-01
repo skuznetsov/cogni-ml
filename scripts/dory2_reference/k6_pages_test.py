@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from k6_pages import OUTPUT_ARMS, PAGE_ARMS, cold_bytes, interactions, page_transitions
+from k6_pages import OUTPUT_ARMS, PAGE_ARMS, SPREAD_ARMS, cold_bytes, interactions, page_transitions
 from p6_quality import collect, index_rows, manifest, prompt_hash, score, selected_arms
 
 
@@ -13,14 +13,20 @@ class PageTest(unittest.TestCase):
                                      'k46', 'k46-control', 'k6-guard', 'k46-q'))
         self.assertEqual(OUTPUT_ARMS, (*PAGE_ARMS, 'bf16-k46-out', 'k46-out'))
         self.assertEqual(selected_arms(type('Args', (), dict(output_kv=False, page_kv=True,
-                                                             native_kv=False, tails=False))()), PAGE_ARMS)
+                                                             native_kv=False, tails=False, spread_kv=False))()), PAGE_ARMS)
         self.assertEqual(selected_arms(type('Args', (), dict(output_kv=True, page_kv=False,
-                                                             native_kv=False, tails=False))()), OUTPUT_ARMS)
+                                                             native_kv=False, tails=False, spread_kv=False))()), OUTPUT_ARMS)
+        self.assertEqual(SPREAD_ARMS, ('bf16', 'fp16', 'bf16-k46-out', 'k46-out',
+                                      'bf16-k46-first', 'k46-first', 'bf16-k46-spread', 'k46-spread',
+                                      'bf16-k46-first-spread', 'k46-first-spread'))
+        self.assertEqual(selected_arms(type('Args', (), dict(output_kv=False, page_kv=False,
+                                                             native_kv=False, tails=False, spread_kv=True))()), SPREAD_ARMS)
 
     def test_capacity_and_matching_control(self):
         # 512 rows have eight pages in each of eight heads.
         visit = [16] + [6] * 11 + [4] * 52
-        for policy in ('k46', 'k46-control', 'k46-q', 'k46-out'):
+        for policy in ('k46', 'k46-control', 'k46-q', 'k46-out', 'k46-first',
+                       'k46-spread', 'k46-first-spread'):
             expected = 9 * (64 * 4 + 32768 + 11 * 13824 + 52 * 9728)
             self.assertEqual(cold_bytes(policy, 512, 1600, [visit] * 9), expected)
             for bad in ([visit] * 8, [visit[:-1]] * 9, [[4] * 64] * 9,
@@ -29,6 +35,20 @@ class PageTest(unittest.TestCase):
                     cold_bytes(policy, 512, 1600, bad)
         with self.assertRaises(ValueError):
             cold_bytes('k46', 512, 262144, [visit] * 9)
+
+    def test_first_page_priority_is_counted_without_fixing_head_identity(self):
+        normal = [16] + [6] * 11 + [4] * 52
+        moved_exact = [6] * 8 + [16] + [6] * 3 + [4] * 52
+        moved_six = [16] + [6] * 6 + [4] + [6] * 5 + [4] * 51
+        alternate_heads = [6, 16] + [6] * 10 + [4] * 52
+        self.assertEqual(cold_bytes('k46-first', 512, 1600, [normal] * 9),
+                         cold_bytes('k46-spread', 512, 1600, [normal] * 9))
+        cold_bytes('k46-first', 512, 1600, [alternate_heads] * 9)
+        for bad in (moved_exact, moved_six):
+            with self.subTest(first_page=bad[:8]), self.assertRaisesRegex(ValueError, 'first-page'):
+                cold_bytes('k46-first', 512, 1600, [bad] * 9)
+            # Spread alone retains the same quota but does not prioritize page one.
+            cold_bytes('k46-spread', 512, 1600, [bad] * 9)
 
     def test_full_capacity_and_real_decoder_metadata(self):
         from compare_p8_decoders import check_candidate
@@ -146,6 +166,59 @@ class PageTest(unittest.TestCase):
             totals = score(results, review, {}, OUTPUT_ARMS)
             self.assertEqual(totals['all']['n'], 1)
             self.assertIn('k46-out_vs', totals['all'])
+
+    def test_spread_quality_group_requires_new_query_span_and_reports_routes(self):
+        class Tokens:
+            def decode(self, ids, skip_special_tokens):
+                return ','.join(map(str, ids))
+
+        ids = [1001] * 1536
+        sample = dict(id='spread_sample', ids=ids, max_new=2, eos=True, holdout=1)
+        task = dict(id='spread_sample', family='objective', expected=[], kind='list',
+                    language='en', prompt='test')
+        normal = [16] + [6] * 11 + [4] * 52
+        moved = [4] * 52 + [6] * 11 + [16]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'runs'
+            root.mkdir()
+            tokenizer_path = Path(tmp) / 'tokenizer.json'
+            tokenizer_path.write_text('fixture')
+            for name, rows in (('inputs', [sample]), ('keys', [task])):
+                (root / f'{name}.jsonl').write_text(json.dumps(rows[0]) + '\n')
+            (root / 'manifest.json').write_text(json.dumps(manifest(root, tokenizer_path)))
+            for arm in SPREAD_ARMS:
+                policy = arm.removeprefix('bf16-')
+                cold = 0 if arm in ('bf16', 'fp16') else len(ids) - 1024
+                visit = normal if policy in ('k46-first', 'k46-first-spread') else moved
+                modes = [visit] * 9
+                if policy in ('k46-out', 'k46-first', 'k46-spread', 'k46-first-spread'):
+                    packed = cold_bytes(policy, cold, len(ids) + 1, modes)
+                else:
+                    packed = cold * 9 * 16 * 104 if cold else 0
+                row = dict(id=sample['id'], arm=arm, ids=[11], prompt_tokens=len(ids),
+                           cold_rows=cold, packed_cold_bytes=packed, page_modes=modes,
+                           prompt_sha256=prompt_hash(ids), holdout=1, max_new=2, eos=True)
+                if policy in ('k46-first', 'k46-first-spread'):
+                    row['query_span'] = 8 if policy == 'k46-first' else 1023
+                elif policy == 'k46-spread':
+                    row['query_span'] = 1023
+                (root / f'{arm}.jsonl').write_text(json.dumps(row) + '\n')
+
+            results, review = collect(root, Tokens(), tokenizer_path, SPREAD_ARMS)
+            self.assertEqual(review, [])
+            self.assertEqual(set(results[0]['pages_bf16_to_q4']),
+                             {'k46-out', 'k46-first', 'k46-spread', 'k46-first-spread'})
+            totals = score(results, review, {}, SPREAD_ARMS)
+            self.assertIn('k46-first_vs', totals['all'])
+            for policy in ('k46-first', 'k46-spread', 'k46-first-spread'):
+                path = root / f'{policy}.jsonl'
+                recorded = json.loads(path.read_text())
+                path.write_text(json.dumps({k: v for k, v in recorded.items() if k != 'query_span'}) + '\n')
+                with self.subTest(policy=policy), self.assertRaisesRegex(ValueError, 'mismatched run'):
+                    index_rows([sample], [json.loads(path.read_text())], policy)
+                recorded['query_span'] = 9 if policy == 'k46-first' else 1022
+                with self.subTest(policy=policy, wrong_span=recorded['query_span']), self.assertRaisesRegex(ValueError, 'mismatched run'):
+                    index_rows([sample], [recorded], policy)
 
 
 if __name__ == '__main__':

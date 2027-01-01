@@ -4,6 +4,12 @@ require "spec"
   require "../src/ml/models/dory2/metal/queued_k6"
   require "../src/ml/metal/process_lease"
 
+  private class K6SplitCaptureSession < ML::Dory2::Metal::QueuedK6Session
+    def capture_counts
+      @page_query_hits.dup
+    end
+  end
+
   describe ML::Dory2::Metal::QueuedK6Session do
     it "preserves the hot frontier through a partial page, odd queued steps and rollback" do
       path = ENV["DORY2_Q4_GGUF"]?
@@ -92,14 +98,40 @@ require "spec"
           ensure
             pages.close
           end
-          {"k46-q", "k46-out"}.each do |policy|
+          split = K6SplitCaptureSession.new(weights, 2, 601, prepare_sparse: false)
+          begin
+            expect_raises(ArgumentError) { split.capture_page_queries!(561, 7) }
+            expect_raises(ArgumentError) { split.capture_page_queries!(561, 562) }
+            split.capture_page_queries!(561, 40)
+            # Break the prefill on both sides of every expected sample.
+            # The next row alone must advance all nine visit counters.
+            {521, 526, 532, 537, 543, 548, 554, 560}.each_with_index do |position, count|
+              split.append(seq[split.position...position])
+              split.capture_counts.should eq(Array.new(9, count))
+              split.append([seq[position]])
+              split.capture_counts.should eq(Array.new(9, count + 1))
+            end
+            expect_raises(ArgumentError, /span/) { split.freeze_k6_pages!(40, "k46-out") }
+            # A rejected freeze consumes the capture. It must not leave
+            # a usable stale sample for another policy or another prefill.
+            expect_raises(IO::Error, /Incomplete/) { split.freeze_k6_pages!(40, "k46-first-spread") }
+            split.reset
+            split.capture_page_queries!(561, 40)
+            split.append(seq)
+            expect_raises(ArgumentError, /span/) { split.freeze_k6_pages!(39, "k46-first-spread") }
+            split.page_modes.should be_empty
+            split.logits.should eq(dense_logits)
+          ensure
+            split.close
+          end
+          {"k46-q", "k46-out", "k46-first", "k46-spread", "k46-first-spread"}.each do |policy|
             projected = ML::Dory2::Metal::QueuedK6Session.new(weights, 2, 601, prepare_sparse: false)
             begin
               expect_raises(ArgumentError) { projected.capture_page_queries!(7) }
               projected.capture_page_queries!(561)
               expect_raises(IO::Error, /armed/) { projected.capture_page_queries!(561) }
               projected.reset
-              projected.capture_page_queries!(561)
+              projected.capture_page_queries!(561, ML::Dory2::Metal::K6PagePlan.spread_policy?(policy) ? 40 : 8)
               projected.append(Array(Int32).new(561) { |i| (i * 193 + 7) % 131072 })
               projected.logits.should eq(dense_logits)
               projected.freeze_k6_pages!(40, policy)
@@ -109,6 +141,10 @@ require "spec"
               projected.page_modes.each do |modes|
                 modes.count(6_u8).should eq(plan.six)
                 modes.count(16_u8).should eq(plan.exact)
+                if ML::Dory2::Metal::K6PagePlan.first_policy?(policy)
+                  modes.first(8).count(16_u8).should eq(1)
+                  modes.first(8).count(6_u8).should eq(7)
+                end
               end
               projected.logits.should eq(dense_logits)
               projected.save_checkpoint

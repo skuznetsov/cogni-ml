@@ -36,6 +36,34 @@ class NativeKVTest(unittest.TestCase):
             with self.subTest(query_rows=query_rows), self.assertRaisesRegex(ValueError, 'query rows'):
                 comparison.check_candidate(dict(info, query_rows=query_rows))
 
+    def test_new_query_spans_and_first_page_routes_are_required(self):
+        from k6_pages import cold_bytes
+
+        normal = [16] + [6] * 11 + [4] * 52
+        moved = [4] * 52 + [6] * 11 + [16]
+        cold, prefix, context = 512, 1520, 1616
+        hot = 9 * (context - cold) * 4096
+        for mode, query_span, page_modes in (
+                ('k46-first', 8, [normal] * 9),
+                ('k46-spread', prefix - cold, [moved] * 9),
+                ('k46-first-spread', prefix - cold, [normal] * 9)):
+            packed = cold_bytes(mode, cold, context, page_modes)
+            info = dict(mode=mode, cold=cold, prefix=prefix, context=context,
+                        kv_bytes=hot + packed, wide_pages=[], page_modes=page_modes,
+                        query_rows=8, query_span=query_span)
+            comparison.check_candidate(info)
+            for bad_span in (None, 0, query_span - 1, query_span + 1):
+                with self.subTest(mode=mode, query_span=bad_span), self.assertRaisesRegex(ValueError, 'query span'):
+                    comparison.check_candidate(dict(info, query_span=bad_span))
+
+        bad_first = [6] * 8 + [16] + [6] * 3 + [4] * 52
+        invalid = dict(mode='k46-first', cold=cold, prefix=prefix, context=context,
+                       kv_bytes=hot + cold_bytes('k46-first', cold, context, [normal] * 9),
+                       wide_pages=[], page_modes=[bad_first] + [normal] * 8,
+                       query_rows=8, query_span=8)
+        with self.assertRaisesRegex(ValueError, 'first-page priority'):
+            comparison.check_candidate(invalid)
+
 
 class TimingTest(unittest.TestCase):
     def test_real_clock_windows_cannot_be_swapped(self):

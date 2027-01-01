@@ -39,11 +39,11 @@ require "spec"
 
     # Exercise the normal capture allocation and release path. The synthetic
     # dense history has no prefill commands, so inject uniform queries here.
-    def seed_page_queries! : Nil
+    def seed_page_queries!(span : Int32) : Nil
       position = @position
       @position = 0
       begin
-        capture_page_queries!(position)
+        capture_page_queries!(position, span)
       ensure
         @position = position
       end
@@ -64,7 +64,7 @@ require "spec"
 
   private def k6_capacity_warm_page_pipelines(session : K6CapacityProbeSession, policy : String) : Nil
     view = session.slot_for_test(0)
-    scores = if policy == "k46-out"
+    scores = if K6CapacityPlan.output_policy?(policy)
                query = ML::MetalBuffer.from_array(Array.new(8 * 3072, 0_f32))
                begin
                  K6CapacityPrefix.output_scores(view, 64, 72, K6CapacityView.new(query))
@@ -116,7 +116,7 @@ require "spec"
         session.seed_dense_cache!(position, cold_rows)
         session.position.should eq(position)
         policy = ENV.fetch("DORY2_K6_CAPACITY_POLICY", "k46")
-        policy.in?("k46", "k46-out").should be_true
+        (policy == "k46" || K6CapacityPlan.output_policy?(policy)).should be_true
         k6_capacity_warm_page_pipelines(session.not_nil!, policy)
 
         plan = K6CapacityPlan.new(cold_rows, context, policy)
@@ -127,7 +127,7 @@ require "spec"
         non_kv_baseline.should be >= 0_i64
         live_before = ML::MetalBuffer.stats[:live_bytes]
 
-        session.seed_page_queries! if policy == "k46-out"
+        session.seed_page_queries!(K6CapacityPlan.spread_policy?(policy) ? hot_rows : 8) if K6CapacityPlan.output_policy?(policy)
         session.freeze_k6_pages!(hot_rows, policy)
         # The live allocation counter records requested buffer sizes, independent
         # of device alignment and the driver's deferred release of retired buffers.
@@ -178,6 +178,7 @@ require "spec"
           modes.count(4_u8).should eq(plan.entries - plan.six - plan.exact)
           modes.count(6_u8).should eq(plan.six)
           modes.count(16_u8).should eq(plan.exact)
+          modes.first(8).should eq(Array.new(8, 16_u8)) if K6CapacityPlan.first_policy?(policy)
 
           ML::Metal::Dispatch.execute_blit do |blit|
             blit.copy_buffer(prefix.packed.buffer, prefix.packed.offset.to_i32,

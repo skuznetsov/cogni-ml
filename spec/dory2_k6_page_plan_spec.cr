@@ -44,6 +44,39 @@ describe VisitPlan do
     plan.select(8, scores).last(3).should eq([6_u8, 4_u8, 16_u8])
   end
 
+  it "prioritizes the first eight head entries without changing quotas or tie order" do
+    {"k46-first", "k46-spread", "k46-first-spread"}.each do |policy|
+      VisitPlan.query_policy?(policy).should be_true
+      VisitPlan.output_policy?(policy).should be_true
+      VisitPlan.first_policy?(policy).should eq(policy != "k46-spread")
+      VisitPlan.spread_policy?(policy).should eq(policy != "k46-first")
+      [1, 65, 512, 4032, 4096, 8192, 261120].each do |rows|
+        plan = VisitPlan.new(rows, rows + 1024, policy)
+        old = VisitPlan.new(rows, rows + 1024, "k46-out")
+        {plan.bytes, plan.exact, plan.six}.should eq({old.bytes, old.exact, old.six})
+        # Every later head has higher error and gain than every first-page
+        # head. The guard has to evict real winners to honor its quota.
+        scores = Array.new(plan.entries) { |i| {3 * i.to_f32, i.to_f32} }
+        modes = plan.select(8, scores)
+        modes.count(16_u8).should eq(plan.exact)
+        modes.count(6_u8).should eq(plan.six)
+        if policy == "k46-spread"
+          modes.should eq(old.select(8, scores))
+        else
+          order = (0...8).to_a.reverse + (8...plan.entries).to_a.reverse
+          order.map { |i| modes[i] }.should eq(modes.sort.reverse)
+        end
+      end
+    end
+    tie = VisitPlan.new(512, 1600, "k46-first-spread")
+    scores = Array.new(tie.entries, {0_f32, 0_f32})
+    tie.select(0, scores).first(8).should eq([16_u8] + Array.new(7, 6_u8))
+    scores[1] = {3_f32, 2_f32}
+    scores[2] = {8_f32, 1_f32}
+    tie.select(0, scores)[1].should eq(16)
+    tie.select(0, scores)[2].should eq(6)
+  end
+
   it "fits nine visits including maps, partial pages and rounded hot buffers" do
     [1, 65, 3072, 261119, 261120, 261121, 262143].each do |cold|
       context = Math.min(262144, cold + 1024)
