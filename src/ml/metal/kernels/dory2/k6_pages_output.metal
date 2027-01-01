@@ -335,6 +335,194 @@ kernel void dory2_k6_pages_output_reduce(
     }
 }
 
+static inline Dory2AttentionState dory2_k6o_load_mode(
+    device const float4 *states, uint base, uint lane, uchar mode) {
+    if (mode == 4u) return dory2_k6o_load(states, base + DORY2_K6O_STATE_VECTORS, lane);
+    if (mode == 6u) return dory2_k6o_load(states, base + 2u * DORY2_K6O_STATE_VECTORS, lane);
+    return dory2_k6o_load(states, base, lane);
+}
+
+// Reverse scan of the selected mixed baseline. Hot pages use dense states;
+// the hot suffix inside a partial cold page was already kept exact by states.
+kernel void dory2_k6_pages_joint_suffix(
+    device float4 *states [[buffer(0)]],
+    device const uchar *modes [[buffer(1)]],
+    constant uint &pages [[buffer(2)]],
+    constant uint &cold_pages [[buffer(3)]],
+    constant uint &query_start [[buffer(4)]],
+    uint query_local [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const uint query_head = (query_start + query_local) % DORY2_K6O_QUERY_HEADS;
+    const uint kv_head = query_head / 3u;
+    Dory2AttentionState suffix = dory2_k6o_empty_state();
+    for (uint page = pages; page > 0u; --page) {
+        const uint current = page - 1u;
+        const uint base = dory2_k6o_state_offset(query_local, current, pages, 0u);
+        if (current < cold_pages) {
+            dory2_k6o_save(states, base + 3u * DORY2_K6O_STATE_VECTORS, lane, suffix);
+            const uchar mode = modes[current * DORY2_K6O_HEADS + kv_head];
+            suffix = dory2_k6o_merge(dory2_k6o_load_mode(states, base, lane, mode), suffix);
+        } else {
+            suffix = dory2_k6o_merge(dory2_k6o_load(states, base, lane), suffix);
+        }
+    }
+}
+
+// Evaluate all three replacements against one dense full-prefix result while
+// keeping every other cold page in its mixed baseline mode. Prefix and suffix
+// are merged in stable page order; no attention mass is subtracted.
+kernel void dory2_k6_pages_joint_gains(
+    device const float4 *states [[buffer(0)]],
+    device const uchar *modes [[buffer(1)]],
+    device float *gains [[buffer(2)]],
+    device atomic_uint *status [[buffer(3)]],
+    constant uint &pages [[buffer(4)]],
+    constant uint &cold_pages [[buffer(5)]],
+    constant uint &query_start [[buffer(6)]],
+    uint query_local [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const uint query_index = query_start + query_local;
+    const uint query_head = query_index % DORY2_K6O_QUERY_HEADS;
+    const uint kv_head = query_head / 3u;
+    Dory2AttentionState dense = dory2_k6o_empty_state();
+    for (uint page = 0u; page < pages; ++page) {
+        const uint base = dory2_k6o_state_offset(query_local, page, pages, 0u);
+        dense = dory2_k6o_merge(dense, dory2_k6o_load(states, base, lane));
+    }
+    const float4 dense_value = dense.acc / dense.denom;
+
+    Dory2AttentionState left = dory2_k6o_empty_state();
+    for (uint current = 0u; current < cold_pages; ++current) {
+        const uint base = dory2_k6o_state_offset(query_local, current, pages, 0u);
+        const Dory2AttentionState suffix = dory2_k6o_load(
+            states, base + 3u * DORY2_K6O_STATE_VECTORS, lane);
+        const Dory2AttentionState compact = dory2_k6o_merge(
+            dory2_k6o_merge(left, dory2_k6o_load(
+                states, base + DORY2_K6O_STATE_VECTORS, lane)), suffix);
+        const Dory2AttentionState wide = dory2_k6o_merge(
+            dory2_k6o_merge(left, dory2_k6o_load(
+                states, base + 2u * DORY2_K6O_STATE_VECTORS, lane)), suffix);
+        const Dory2AttentionState full = dory2_k6o_merge(
+            dory2_k6o_merge(left, dory2_k6o_load(states, base, lane)), suffix);
+        const float4 compact_delta = compact.acc / compact.denom - dense_value;
+        const float4 wide_delta = wide.acc / wide.denom - dense_value;
+        const float4 full_delta = full.acc / full.denom - dense_value;
+        const float errors[3] = {
+            simd_sum(dot(compact_delta, compact_delta)),
+            simd_sum(dot(wide_delta, wide_delta)),
+            simd_sum(dot(full_delta, full_delta)),
+        };
+        if (!isfinite(errors[0]) || !isfinite(errors[1]) || !isfinite(errors[2])) {
+            atomic_fetch_or_explicit(status, 8u, memory_order_relaxed);
+        }
+        if (lane == 0u) {
+            const uint output = (query_index * cold_pages + current) * 3u;
+            gains[output] = errors[0];
+            gains[output + 1u] = errors[1];
+            gains[output + 2u] = errors[2];
+        }
+        const uchar mode = modes[current * DORY2_K6O_HEADS + kv_head];
+        left = dory2_k6o_merge(left, dory2_k6o_load_mode(states, base, lane, mode));
+    }
+}
+
+kernel void dory2_k6_pages_joint_reduce(
+    device const float *gains [[buffer(0)]],
+    device float *scores [[buffer(1)]],
+    constant uint &cold_pages [[buffer(2)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const uint page = group.x;
+    const uint kv_head = group.y;
+    for (uint candidate = 0u; candidate < 3u; ++candidate) {
+        float subtotal = 0.0f;
+        if (lane < 3u) {
+            const uint query_head = kv_head * 3u + lane;
+            for (uint query_row = 0u; query_row < DORY2_K6O_QUERY_ROWS; ++query_row) {
+                const uint query_index = query_row * DORY2_K6O_QUERY_HEADS + query_head;
+                const uint input = (query_index * cold_pages + page) * 3u + candidate;
+                subtotal += gains[input];
+            }
+        }
+        const float total = simd_sum(subtotal);
+        if (lane == 0u) {
+            const uint output = (page * DORY2_K6O_HEADS + kv_head) * 3u + candidate;
+            scores[output] = total;
+        }
+    }
+}
+
+// Compare complete mixed maps. Every state is merged from low to high page
+// index, and the reference is the full dense FP16 state in that same order.
+kernel void dory2_k6_pages_joint_errors(
+    device const float4 *states [[buffer(0)]],
+    device const uchar *baseline [[buffer(1)]],
+    device const uchar *proposal [[buffer(2)]],
+    device float *partials [[buffer(3)]],
+    device atomic_uint *status [[buffer(4)]],
+    constant uint &pages [[buffer(5)]],
+    constant uint &cold_pages [[buffer(6)]],
+    constant uint &query_start [[buffer(7)]],
+    uint query_local [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const uint query_index = query_start + query_local;
+    const uint query_head = query_index % DORY2_K6O_QUERY_HEADS;
+    const uint kv_head = query_head / 3u;
+    Dory2AttentionState dense = dory2_k6o_empty_state();
+    Dory2AttentionState baseline_state = dory2_k6o_empty_state();
+    Dory2AttentionState proposal_state = dory2_k6o_empty_state();
+    for (uint page = 0u; page < pages; ++page) {
+        const uint base = dory2_k6o_state_offset(query_local, page, pages, 0u);
+        const Dory2AttentionState full_page = dory2_k6o_load(states, base, lane);
+        dense = dory2_k6o_merge(dense, full_page);
+        if (page < cold_pages) {
+            const uint mode_index = page * DORY2_K6O_HEADS + kv_head;
+            baseline_state = dory2_k6o_merge(baseline_state,
+                dory2_k6o_load_mode(states, base, lane, baseline[mode_index]));
+            proposal_state = dory2_k6o_merge(proposal_state,
+                dory2_k6o_load_mode(states, base, lane, proposal[mode_index]));
+        } else {
+            baseline_state = dory2_k6o_merge(baseline_state, full_page);
+            proposal_state = dory2_k6o_merge(proposal_state, full_page);
+        }
+    }
+    const float4 dense_value = dense.acc / dense.denom;
+    const float4 baseline_delta = baseline_state.acc / baseline_state.denom - dense_value;
+    const float4 proposal_delta = proposal_state.acc / proposal_state.denom - dense_value;
+    const float baseline_error = simd_sum(dot(baseline_delta, baseline_delta));
+    const float proposal_error = simd_sum(dot(proposal_delta, proposal_delta));
+    if (!isfinite(baseline_error) || !isfinite(proposal_error)) {
+        atomic_fetch_or_explicit(status, 8u, memory_order_relaxed);
+    }
+    if (lane == 0u) {
+        partials[query_index * 2u] = baseline_error;
+        partials[query_index * 2u + 1u] = proposal_error;
+    }
+}
+
+kernel void dory2_k6_pages_joint_head_reduce(
+    device const float *partials [[buffer(0)]],
+    device float *scores [[buffer(1)]],
+    uint kv_head [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    float baseline = 0.0f;
+    float proposal = 0.0f;
+    if (lane < 3u) {
+        const uint query_head = kv_head * 3u + lane;
+        for (uint query_row = 0u; query_row < DORY2_K6O_QUERY_ROWS; ++query_row) {
+            const uint query_index = query_row * DORY2_K6O_QUERY_HEADS + query_head;
+            baseline += partials[query_index * 2u];
+            proposal += partials[query_index * 2u + 1u];
+        }
+    }
+    const float total_baseline = simd_sum(baseline);
+    const float total_proposal = simd_sum(proposal);
+    if (lane == 0u) {
+        scores[kv_head * 2u] = total_baseline;
+        scores[kv_head * 2u + 1u] = total_proposal;
+    }
+}
+
 #undef DORY2_K6O_PAGE_ROWS
 #undef DORY2_K6O_HEADS
 #undef DORY2_K6O_QUERY_ROWS

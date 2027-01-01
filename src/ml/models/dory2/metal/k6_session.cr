@@ -232,8 +232,12 @@ module ML::Dory2::Metal
       plan = K6PagePlan.new(rows, @context, policy) if policy
       cold_bytes = plan ? plan.bytes : K6Prefix.bytes_for(rows)
       scratch = plan ? plan.entries.to_i64 * 8 + 32768 : sizeof(UInt32)
-      if policy && (K6PagePlan.output_policy?(policy) || K6PagePlan.tie_policy?(policy))
-        # Each visit releases its scoring buffers before packing its stream.
+      if policy && K6PagePlan.joint_policy?(policy)
+        # The joint probes need the seed, replacement scores and simultaneous
+        # validation output alive at their peak, as reported by the prefix.
+        scratch = Math.max(scratch, K6PagesPrefix.joint_scratch_bytes(rows, @position))
+      elsif policy && K6PagePlan.output_policy?(policy)
+        # Each visit releases its output scoring buffers before packing its stream.
         scratch = Math.max(scratch, K6PagesPrefix.output_scratch_bytes(rows, @position))
       end
       needed = @kv.size.to_i64 * (cold_bytes + hot_bytes) + scratch
@@ -256,6 +260,14 @@ module ML::Dory2::Metal
                                early_scores = K6PagesPrefix.output_scores(slot, rows, @position - 8,
                                  captured_early_queries(index), hot_rows - 8)
                                plan.select(index, scores, early_scores)
+                             elsif K6PagePlan.joint_policy?(plan.policy)
+                               queries = captured_page_queries(index)
+                               seed = plan.select(index,
+                                 K6PagesPrefix.output_scores(slot, rows, @position, queries, @page_query_span))
+                               replacement_scores = K6PagesPrefix.joint_scores(slot, rows, @position, queries, seed)
+                               proposal = plan.joint_proposal(seed, replacement_scores)
+                               errors = K6PagesPrefix.joint_errors(slot, rows, @position, queries, seed, proposal)
+                               plan.joint_accept(seed, proposal, errors)
                              else
                                scores = if K6PagePlan.output_policy?(plan.policy)
                                           K6PagesPrefix.output_scores(slot, rows, @position,

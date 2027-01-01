@@ -45,6 +45,7 @@ class NativeKVTest(unittest.TestCase):
         hot = 9 * (context - cold) * 4096
         for mode, query_span, page_modes in (
                 ('k46-first', 8, [normal] * 9),
+                ('k46-joint', 8, [normal] * 9),
                 ('k46-spread', prefix - cold, [moved] * 9),
                 ('k46-first-spread', prefix - cold, [normal] * 9)):
             packed = cold_bytes(mode, cold, context, page_modes)

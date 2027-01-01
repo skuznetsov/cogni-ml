@@ -7,13 +7,6 @@ from k6_pages import (OUTPUT_ARMS, PAGE_ARMS, SPREAD_ARMS, TIE_ARMS, cold_bytes,
                       interactions, page_transitions, validate_tie_transitions)
 from p6_quality import collect, index_rows, manifest, prompt_hash, score, selected_arms
 
-SCRATCH = Path('/opt/mldata_ssd/cogni-ml/dory2-astra/next140')
-
-
-def temporary_directory():
-    SCRATCH.mkdir(parents=True, exist_ok=True)
-    return tempfile.TemporaryDirectory(dir=SCRATCH)
-
 
 class PageTest(unittest.TestCase):
     def test_output_policy_is_opt_in_and_preserves_historical_page_arms(self):
@@ -31,10 +24,38 @@ class PageTest(unittest.TestCase):
                                                              native_kv=False, tails=False, spread_kv=True))()), SPREAD_ARMS)
         self.assertEqual(selected_arms(type('Args', (), dict(tie_kv=True))()), TIE_ARMS)
 
+    def test_joint_choices_preserve_each_head_and_use_only_the_last_eight_queries(self):
+        from k6_pages import JOINT_ARMS, validate_joint_transitions
+
+        self.assertEqual(selected_arms(type('Args', (), dict(joint_kv=True))()), JOINT_ARMS)
+        seed = [16] + [6] * 11 + [4] * 52
+        swapped = seed.copy()
+        swapped[0], swapped[16] = swapped[16], swapped[0]
+        self.assertEqual(validate_joint_transitions([seed] * 9, [swapped] * 9)['4->16'], 9)
+        wrong_head = seed.copy()
+        wrong_head[0], wrong_head[15] = wrong_head[15], wrong_head[0]
+        # Same visit-wide byte count, wrong head quota.
+        with self.assertRaisesRegex(ValueError, 'head quota'):
+            validate_joint_transitions([seed] * 9, [swapped] * 8 + [wrong_head])
+        ids = [25] * 1536
+        sample = dict(id='joint', ids=ids, holdout=1, max_new=2, eos=True)
+        for arm in ('k46-joint', 'bf16-k46-joint'):
+            size = cold_bytes('k46-joint', 512, 1537, [swapped] * 9)
+            row = dict(sample, arm=arm, ids=[11], prompt_tokens=len(ids), cold_rows=512,
+                       packed_cold_bytes=size, page_modes=[swapped] * 9,
+                       prompt_sha256=prompt_hash(ids), query_span=8)
+            self.assertEqual(index_rows([sample], [row], arm)['joint'], row)
+            with self.assertRaisesRegex(ValueError, 'no decode step'):
+                index_rows([dict(sample, holdout=0)], [dict(row, holdout=0)], arm)
+            for change in (dict(query_span=16), dict(early_query_span=1015),
+                           dict(packed_cold_bytes=size + 1)):
+                with self.subTest(arm=arm, change=change), self.assertRaises(ValueError):
+                    index_rows([sample], [dict(row, **change)], arm)
+
     def test_capacity_and_matching_control(self):
         # 512 rows have eight pages in each of eight heads.
         visit = [16] + [6] * 11 + [4] * 52
-        for policy in ('k46', 'k46-control', 'k46-q', 'k46-out', 'k46-tie', 'k46-first',
+        for policy in ('k46', 'k46-control', 'k46-q', 'k46-out', 'k46-tie', 'k46-joint', 'k46-first',
                        'k46-spread', 'k46-first-spread'):
             expected = 9 * (64 * 4 + 32768 + 11 * 13824 + 52 * 9728)
             self.assertEqual(cold_bytes(policy, 512, 1600, [visit] * 9), expected)
@@ -153,7 +174,7 @@ class PageTest(unittest.TestCase):
             'moved': [4] * 52 + [6] * 11 + [16],
             'guard': [16] + [6] * 63,
         }
-        with temporary_directory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / 'runs'
             root.mkdir()
             tokenizer_path = Path(tmp) / 'tokenizer.json'
@@ -198,7 +219,7 @@ class PageTest(unittest.TestCase):
                     language='en', prompt='test')
         normal = [16] + [6] * 11 + [4] * 52
         moved = [4] * 52 + [6] * 11 + [16]
-        with temporary_directory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / 'runs'
             root.mkdir()
             tokenizer_path = Path(tmp) / 'tokenizer.json'
@@ -251,7 +272,7 @@ class PageTest(unittest.TestCase):
                     language='en', prompt='test')
         output = [16] + [6] * 11 + [4] * 52
         tied = [6, 16] + [6] * 10 + [4] * 52
-        with temporary_directory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / 'runs'
             root.mkdir()
             tokenizer_path = Path(tmp) / 'tokenizer.json'

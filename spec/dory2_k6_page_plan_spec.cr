@@ -44,6 +44,125 @@ describe VisitPlan do
     plan.select(8, scores).last(3).should eq([6_u8, 4_u8, 16_u8])
   end
 
+  it "proposes quota-preserving per-head joint refinements with stable ties" do
+    plan = VisitPlan.new(4096, 8192, "k46-joint")
+    base = VisitPlan.new(4096, 8192, "k46-out")
+    scores = Array.new(plan.entries, {1_f32, 0_f32})
+    seed = plan.select(0, scores)
+    seed.should eq(base.select(0, scores))
+    VisitPlan.joint_policy?(plan.policy).should be_true
+    VisitPlan.query_policy?(plan.policy).should be_true
+    VisitPlan.output_policy?(plan.policy).should be_true
+    VisitPlan.first_policy?(plan.policy).should be_false
+    VisitPlan.spread_policy?(plan.policy).should be_false
+    {plan.entries, plan.exact, plan.six, plan.bytes}.should eq({base.entries, base.exact, base.six, base.bytes})
+
+    head_zero = (0...plan.entries).select { |index| index % 8 == 0 }
+    exact = head_zero.find { |index| seed[index] == 16_u8 }.not_nil!
+    six = head_zero.reverse.find { |index| seed[index] == 6_u8 }.not_nil!
+    four = head_zero.find { |index| seed[index] == 4_u8 }.not_nil!
+    replacement = Array.new(plan.entries) { {0_f32, 0_f32, 0_f32} }
+    head_zero.each { |index| replacement[index] = {0_f32, 0_f32, 0_f32} if seed[index] == 6_u8 }
+    replacement[exact] = {0_f32, 2_f32, 0_f32}
+    replacement[four] = {4_f32, 0_f32, 0_f32}
+    proposal = plan.joint_proposal(seed, replacement)
+    proposal[exact].should eq(16_u8)
+    proposal[six].should eq(4_u8)
+    proposal[four].should eq(6_u8)
+    (0...8).each do |head|
+      seed_exact = 0
+      seed_six = 0
+      proposal_exact = 0
+      proposal_six = 0
+      index = head
+      while index < plan.entries
+        seed_exact += 1 if seed[index] == 16_u8
+        seed_six += 1 if seed[index] == 6_u8
+        proposal_exact += 1 if proposal[index] == 16_u8
+        proposal_six += 1 if proposal[index] == 6_u8
+        index += 8
+      end
+      {proposal_exact, proposal_six}.should eq({seed_exact, seed_six})
+    end
+    proposal.should eq(plan.joint_proposal(seed, replacement))
+
+    tied = Array.new(plan.entries, {1_f32, 1_f32, 1_f32})
+    plan.joint_proposal(seed, tied).should eq(seed)
+
+    # When lower-scoring incumbents must yield to an equal-score challenger
+    # group, the lower flat indices win the cutoff deterministically.
+    six_quota = head_zero.count { |index| seed[index] == 6_u8 }
+    challengers = head_zero.select { |index| seed[index] == 4_u8 }.first(six_quota + 1)
+    ranked_ties = Array.new(plan.entries) { {0_f32, 0_f32, 0_f32} }
+    challengers.each { |index| ranked_ties[index] = {10_f32, 0_f32, 0_f32} }
+    tie_proposal = plan.joint_proposal(seed, ranked_ties)
+    challengers.first(six_quota).each { |index| tie_proposal[index].should eq(6_u8) }
+    tie_proposal[challengers.last].should eq(4_u8)
+  end
+
+  it "accepts a complete proposal only for heads with strictly lower true SSE" do
+    plan = VisitPlan.new(4096, 8192, "k46-joint")
+    seed = plan.select(0, Array.new(plan.entries, {1_f32, 0_f32}))
+    exact = (0...plan.entries).find { |index| index % 8 == 0 && seed[index] == 16_u8 }.not_nil!
+    six = (0...plan.entries).to_a.reverse.find { |index| index % 8 == 0 && seed[index] == 6_u8 }.not_nil!
+    four = (0...plan.entries).find { |index| index % 8 == 0 && seed[index] == 4_u8 }.not_nil!
+    scores = Array.new(plan.entries) { {0_f32, 0_f32, 0_f32} }
+    (0...plan.entries).each { |index| scores[index] = {0_f32, 0_f32, 0_f32} if index % 8 == 0 && seed[index] == 6_u8 }
+    scores[exact] = {0_f32, 2_f32, 0_f32}
+    scores[four] = {4_f32, 0_f32, 0_f32}
+    proposal = plan.joint_proposal(seed, scores)
+    proposal.should_not eq(seed)
+
+    errors = Array.new(8) { {10_f32, 11_f32} }
+    errors[0] = {20_f32, 19_f32}
+    errors[1] = {10_f32, 10_f32}
+    accepted = plan.joint_accept(seed, proposal, errors)
+    accepted[exact].should eq(proposal[exact])
+    accepted[six].should eq(proposal[six])
+    accepted[four].should eq(proposal[four])
+    plan.entries.times do |index|
+      expected = index % 8 == 0 ? proposal[index] : seed[index]
+      accepted[index].should eq(expected)
+    end
+  end
+
+  it "rejects malformed joint maps, quotas, scores, and measured errors" do
+    plan = VisitPlan.new(4096, 8192, "k46-joint")
+    seed = plan.select(0, Array.new(plan.entries, {1_f32, 0_f32}))
+    scores = Array.new(plan.entries) { {0_f32, 0_f32, 0_f32} }
+    proposal = plan.joint_proposal(seed, scores)
+    errors = Array.new(8) { {1_f32, 0_f32} }
+
+    expect_raises(ArgumentError) { plan.joint_proposal(seed[1..], scores) }
+    expect_raises(ArgumentError) { plan.joint_proposal(seed, scores[1..]) }
+    bad_seed = seed.dup
+    bad_seed[0] = 3_u8
+    expect_raises(ArgumentError) { plan.joint_proposal(bad_seed, scores) }
+    bad_scores = scores.dup
+    bad_scores[0] = {0_f32, Float32::NAN, 0_f32}
+    expect_raises(ArgumentError) { plan.joint_proposal(seed, bad_scores) }
+    bad_scores[0] = {0_f32, -1_f32, 0_f32}
+    expect_raises(ArgumentError) { plan.joint_proposal(seed, bad_scores) }
+
+    expect_raises(ArgumentError) { plan.joint_accept(seed[1..], proposal, errors) }
+    expect_raises(ArgumentError) { plan.joint_accept(seed, proposal[1..], errors) }
+    bad_proposal = proposal.dup
+    bad_proposal[0] = 6_u8
+    expect_raises(ArgumentError) { plan.joint_accept(seed, bad_proposal, errors) }
+    wrong_head_quotas = proposal.dup
+    exact_head_zero = (0...plan.entries).find { |index| index % 8 == 0 && wrong_head_quotas[index] == 16_u8 }.not_nil!
+    four_head_one = (0...plan.entries).find { |index| index % 8 == 1 && wrong_head_quotas[index] == 4_u8 }.not_nil!
+    wrong_head_quotas[exact_head_zero] = 4_u8
+    wrong_head_quotas[four_head_one] = 16_u8
+    expect_raises(ArgumentError) { plan.joint_accept(seed, wrong_head_quotas, errors) }
+    expect_raises(ArgumentError) { plan.joint_accept(seed, proposal, errors.first(7)) }
+    bad_errors = errors.dup
+    bad_errors[0] = {1_f32, Float32::INFINITY}
+    expect_raises(ArgumentError) { plan.joint_accept(seed, proposal, bad_errors) }
+    bad_errors[0] = {-1_f32, 0_f32}
+    expect_raises(ArgumentError) { plan.joint_accept(seed, proposal, bad_errors) }
+  end
+
   it "only swaps disjoint neighbors near the original output cutoffs" do
     tie = VisitPlan.new(512, 1600, "k46-tie")
     base = VisitPlan.new(512, 1600, "k46-out")

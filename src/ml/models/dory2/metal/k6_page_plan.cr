@@ -2,7 +2,7 @@ module ML::Dory2::Metal
   # Quotas are fixed before looking at scores. A short prefix uses the same
   # density as 256K with 1024 hot positions, including future decode capacity.
   struct K6PagePlan
-    OUTPUT_POLICIES = {"k46-out", "k46-first", "k46-spread", "k46-first-spread", "k46-tie"}
+    OUTPUT_POLICIES = {"k46-out", "k46-first", "k46-spread", "k46-first-spread", "k46-tie", "k46-joint"}
     POLICIES        = {"k46", "k46-control", "k6-guard", "k46-q", *OUTPUT_POLICIES}
     private HEADS_PER_PAGE  = 8
     # Also reserve 32 KiB for the one-byte-per-entry host audit copy.
@@ -51,6 +51,10 @@ module ML::Dory2::Metal
       policy == "k46-tie"
     end
 
+    def self.joint_policy?(policy : String) : Bool
+      policy == "k46-joint"
+    end
+
     def self.first_policy?(policy : String) : Bool
       policy.in?("k46-first", "k46-first-spread")
     end
@@ -64,6 +68,8 @@ module ML::Dory2::Metal
     end
 
     private alias Scores = Array(Tuple(Float32, Float32))
+    private alias JointScores = Array(Tuple(Float32, Float32, Float32))
+    private alias JointErrors = Array(Tuple(Float32, Float32))
 
     private def valid_scores?(scores : Scores) : Bool
       scores.size == @entries && scores.all? { |pair| pair.all? { |x| x.finite? && x >= 0 } }
@@ -92,6 +98,90 @@ module ML::Dory2::Metal
         break_ties!(order, modes, scores, early_scores)
       end
       modes
+    end
+
+    # Propose a per-head reallocation from full-attention replacement errors.
+    # Each score is the SSE for one mode with every other page held at seed.
+    # Widen before subtraction to preserve small marginal differences between
+    # large finite Float32 SSE values.
+    def joint_proposal(seed : Array(UInt8), scores : JointScores) : Array(UInt8)
+      unless valid_seed?(seed) && valid_joint_scores?(scores)
+        raise ArgumentError.new("Invalid Dory2 joint page proposal input")
+      end
+
+      proposal = Array.new(@entries, 4_u8)
+      HEADS_PER_PAGE.times do |head|
+        indices = head_indices(head)
+        exact_quota, six_quota, _ = head_quotas(seed, head)
+        exact = indices.sort_by do |index|
+          gain = scores[index][1].to_f64 - scores[index][2].to_f64
+          {-gain, seed[index] == 16_u8 ? 0 : 1, index}
+        end.first(exact_quota)
+        exact.each do |index|
+          proposal[index] = 16_u8
+        end
+
+        six = indices.reject { |index| proposal[index] == 16_u8 }.sort_by do |index|
+          gain = scores[index][0].to_f64 - scores[index][1].to_f64
+          {-gain, seed[index] == 6_u8 ? 0 : 1, index}
+        end.first(six_quota)
+        six.each { |index| proposal[index] = 6_u8 }
+      end
+      proposal
+    end
+
+    # Keep a proposed head only when the simultaneous map has lower measured
+    # SSE for that head. Equal errors and regressions preserve its whole seed.
+    def joint_accept(seed : Array(UInt8), proposal : Array(UInt8), errors : JointErrors) : Array(UInt8)
+      unless valid_seed?(seed) && valid_joint_map?(proposal) && valid_joint_errors?(errors) &&
+             (0...HEADS_PER_PAGE).all? { |head| head_quotas(seed, head) == head_quotas(proposal, head) }
+        raise ArgumentError.new("Invalid Dory2 joint page acceptance input")
+      end
+
+      accepted = seed.dup
+      HEADS_PER_PAGE.times do |head|
+        next unless errors[head][1] < errors[head][0]
+        head_indices(head).each { |index| accepted[index] = proposal[index] }
+      end
+      accepted
+    end
+
+    private def valid_joint_map?(modes : Array(UInt8)) : Bool
+      modes.size == @entries && modes.all? { |mode| mode.in?(4_u8, 6_u8, 16_u8) }
+    end
+
+    private def valid_seed?(modes : Array(UInt8)) : Bool
+      valid_joint_map?(modes) && modes.count(16_u8) == @exact && modes.count(6_u8) == @six
+    end
+
+    private def valid_joint_scores?(scores : JointScores) : Bool
+      scores.size == @entries && scores.all? do |triple|
+        triple.all? { |value| value.finite? && value >= 0_f32 }
+      end
+    end
+
+    private def valid_joint_errors?(errors : JointErrors) : Bool
+      errors.size == HEADS_PER_PAGE && errors.all? do |pair|
+        pair.all? { |value| value.finite? && value >= 0_f32 }
+      end
+    end
+
+    private def head_indices(head : Int32) : Array(Int32)
+      Array.new(@entries // HEADS_PER_PAGE) { |page| head + page * HEADS_PER_PAGE }
+    end
+
+    private def head_quotas(modes : Array(UInt8), head : Int32) : Tuple(Int32, Int32, Int32)
+      exact = 0
+      six = 0
+      four = 0
+      head_indices(head).each do |index|
+        case modes[index]
+        when 16_u8 then exact += 1
+        when  6_u8 then six += 1
+        when  4_u8 then four += 1
+        end
+      end
+      {exact, six, four}
     end
 
     # Pair the weakest winner with the strongest challenger, moving

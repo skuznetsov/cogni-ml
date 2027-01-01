@@ -81,7 +81,22 @@ require "spec"
 
   private def k6_capacity_warm_page_pipelines(session : K6CapacityProbeSession, policy : String) : Nil
     view = session.slot_for_test(0)
-    scores = if K6CapacityPlan.output_policy?(policy)
+    scores = if K6CapacityPlan.joint_policy?(policy)
+               query = ML::MetalBuffer.from_array(Array.new(8 * 3072, 0_f32))
+               begin
+                 query_view = K6CapacityView.new(query)
+                 output = K6CapacityPrefix.output_scores(view, 64, 72, query_view)
+                 plan = K6CapacityPlan.new(64, 72, policy)
+                 seed = plan.select(0, output)
+                 replacements = K6CapacityPrefix.joint_scores(view, 64, 72, query_view, seed)
+                 proposal = plan.joint_proposal(seed, replacements)
+                 errors = K6CapacityPrefix.joint_errors(view, 64, 72, query_view, seed, proposal)
+                 errors.size.should eq(8)
+                 output
+               ensure
+                 query.release
+               end
+             elsif K6CapacityPlan.output_policy?(policy)
                query = ML::MetalBuffer.from_array(Array.new(8 * 3072, 0_f32))
                begin
                  K6CapacityPrefix.output_scores(view, 64, 72, K6CapacityView.new(query))

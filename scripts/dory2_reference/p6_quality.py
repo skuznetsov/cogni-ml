@@ -7,8 +7,9 @@ import re
 from collections import Counter
 from pathlib import Path
 
-from k6_pages import (OUTPUT_ARMS, PAGE_ARMS, POLICIES, QUERY_SPAN_POLICIES, SPREAD_ARMS,
-                      SPREAD_POLICIES, TIE_ARMS, TIE_POLICIES, cold_bytes, interactions, page_transitions,
+from k6_pages import (JOINT_ARMS, OUTPUT_ARMS, PAGE_ARMS, POLICIES, QUERY_SPAN_POLICIES,
+                      SPAN_POLICIES_WITH_METADATA, SPREAD_ARMS, SPREAD_POLICIES, TIE_ARMS,
+                      cold_bytes, interactions, page_transitions, validate_joint_transitions,
                       validate_tie_transitions)
 
 ARMS = ('bf16', 'fp16', 'p6')
@@ -16,6 +17,9 @@ TAIL_ARMS = (*ARMS, 'tail', 'sink')
 NATIVE_ARMS = ('bf16', 'fp16', 'p8-tail', 'k6')
 STOP = (2, 11)
 HOT = 1024
+PACKED_ARMS = frozenset((*NATIVE_ARMS[2:], *OUTPUT_ARMS[2:], *SPREAD_ARMS[2:],
+                         *TIE_ARMS[2:], *JOINT_ARMS[2:]))
+KNOWN_ARMS = PACKED_ARMS.union(TAIL_ARMS)
 
 
 def digest(data):
@@ -74,7 +78,7 @@ def decode(tokenizer, row):
 
 
 def index_rows(samples, rows, arm):
-    if arm not in (*TAIL_ARMS, *NATIVE_ARMS[2:], *OUTPUT_ARMS, *SPREAD_ARMS, *TIE_ARMS) or not samples or len(samples) != len(rows):
+    if arm not in KNOWN_ARMS or not samples or len(samples) != len(rows):
         raise ValueError(f'incomplete or unknown arm {arm}')
     indexed = {}
     for sample, row in zip(samples, rows):
@@ -97,7 +101,7 @@ def index_rows(samples, rows, arm):
             policy = arm.removeprefix('bf16-')
             size = cold_bytes(policy, cold, n + sample['max_new'] - 1, row.get('page_modes'))
             metadata.update(packed_cold_bytes=size)
-            if policy in (*QUERY_SPAN_POLICIES, *TIE_POLICIES):
+            if policy in SPAN_POLICIES_WITH_METADATA:
                 query_span = 1024 - sample['holdout'] if policy in SPREAD_POLICIES else 8
                 metadata.update(query_span=query_span)
                 if policy == 'k46-tie':
@@ -124,7 +128,7 @@ def index_rows(samples, rows, arm):
                 or (row['eos'] and any(i in STOP for i in ids[:-1]))
                 or (len(ids) < sample['max_new'] and not stopped(row))):
             raise ValueError(f'{arm} {case}: invalid or incomplete generation')
-        if arm in (*NATIVE_ARMS[2:], *OUTPUT_ARMS[2:], *SPREAD_ARMS[2:]) and sample['holdout'] == 0 and len(ids) == 1:
+        if arm in PACKED_ARMS and sample['holdout'] == 0 and len(ids) == 1:
             raise ValueError(f'{arm} {case}: no decode step after packing')
         indexed[case] = row
     return indexed
@@ -232,23 +236,24 @@ def collect(root, tokenizer, tokenizer_path, arms=ARMS):
                                candidates=[candidates[k] for k in sorted(candidates)]))
         result = dict(id=case, family=task['family'], expected=task['expected'],
                       kind=task['kind'], language=task['language'], outputs=outputs)
-        if arms in (PAGE_ARMS, OUTPUT_ARMS, SPREAD_ARMS, TIE_ARMS):
+        if arms in (PAGE_ARMS, OUTPUT_ARMS, SPREAD_ARMS, TIE_ARMS, JOINT_ARMS):
             if arms == SPREAD_ARMS:
                 policies = ('k46-out', *QUERY_SPAN_POLICIES)
             elif arms == OUTPUT_ARMS:
                 policies = ('k46', 'k46-q', 'k46-out')
-            elif arms == TIE_ARMS:
-                policies = ('k46-out', 'k46-tie')
+            elif arms in (TIE_ARMS, JOINT_ARMS):
+                policies = ('k46-out', arms[-1])
             else:
                 policies = ('k46', 'k46-q')
             for policy in policies:
                 result.setdefault('pages_bf16_to_q4', {})[policy] = page_transitions(
                     runs['bf16-' + policy][case]['page_modes'], runs[policy][case]['page_modes'])
-            if arms == TIE_ARMS:
-                result['pages_bf16_k46_out_to_tie'] = validate_tie_transitions(
-                    runs['bf16-k46-out'][case]['page_modes'], runs['bf16-k46-tie'][case]['page_modes'])
-                result['pages_k46_out_to_tie'] = validate_tie_transitions(
-                    runs['k46-out'][case]['page_modes'], runs['k46-tie'][case]['page_modes'])
+            if arms in (TIE_ARMS, JOINT_ARMS):
+                check = validate_joint_transitions if arms == JOINT_ARMS else validate_tie_transitions
+                for prefix in ('bf16-', ''):
+                    label = 'pages_' + prefix.replace('-', '_') + 'k46_out_to_' + arms[-1].removeprefix('k46-')
+                    result[label] = check(runs[prefix + 'k46-out'][case]['page_modes'],
+                                          runs[prefix + arms[-1]][case]['page_modes'])
         results.append(result)
     return results, review
 
@@ -305,6 +310,8 @@ def score(results, review, grades, arms=ARMS):
 
 
 def selected_arms(args):
+    if getattr(args, 'joint_kv', False):
+        return JOINT_ARMS
     if getattr(args, 'tie_kv', False):
         return TIE_ARMS
     if args.spread_kv:
@@ -334,6 +341,7 @@ def main():
     modes.add_argument('--page-kv', action='store_true', help='cross BF16 and Q4_K_M weights with native page policies')
     modes.add_argument('--output-kv', action='store_true', help='also compare output-weight-selected pages with BF16 and Q4_K_M weights')
     modes.add_argument('--spread-kv', action='store_true', help='compare matched output-query and first-page-priority policies')
+    modes.add_argument('--joint-kv', action='store_true', help='compare independent and joint page scoring')
     modes.add_argument('--tie-kv', action='store_true', help='compare output scoring with the early-query tie-break policy')
     args = parser.parse_args()
     arms = selected_arms(args)
@@ -350,9 +358,9 @@ def main():
     if review and (not args.verdicts or parse((root / 'review.json').read_text()) != review):
         parser.error('supply verdicts for the current blinded review')
     totals = score(results, review, parse(args.verdicts.read_text()) if args.verdicts else {}, arms)
-    if args.page_kv or args.output_kv or args.spread_kv or args.tie_kv:
-        if args.tie_kv:
-            policies = ('k46-out', 'k46-tie')
+    if args.page_kv or args.output_kv or args.spread_kv or args.tie_kv or args.joint_kv:
+        if args.tie_kv or args.joint_kv:
+            policies = ('k46-out', arms[-1])
             page_policies = policies
         elif args.spread_kv:
             policies = ('k46-out', *QUERY_SPAN_POLICIES)
@@ -370,15 +378,13 @@ def main():
             for row in results:
                 transitions.update(row['pages_bf16_to_q4'][policy])
             totals['pages_bf16_to_q4'][policy] = dict(transitions)
-        if args.tie_kv:
-            transitions = Counter()
-            for row in results:
-                transitions.update(row['pages_bf16_k46_out_to_tie'])
-            totals['pages_bf16_k46_out_to_tie'] = dict(transitions)
-            transitions = Counter()
-            for row in results:
-                transitions.update(row['pages_k46_out_to_tie'])
-            totals['pages_k46_out_to_tie'] = dict(transitions)
+        if args.tie_kv or args.joint_kv:
+            for prefix in ('pages_bf16_', 'pages_'):
+                label = prefix + 'k46_out_to_' + arms[-1].removeprefix('k46-')
+                transitions = Counter()
+                for row in results:
+                    transitions.update(row[label])
+                totals[label] = dict(transitions)
     dump(root / 'results.json', dict(summary=totals, cases=results))
     print(json.dumps(totals, indent=2))
 

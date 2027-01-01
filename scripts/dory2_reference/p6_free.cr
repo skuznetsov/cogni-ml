@@ -173,7 +173,7 @@ private def run_prompt(weights : Dory::Weights, arm : String, prompt : Prompt, o
           json.field "tail_exceptions", tail_exceptions
         end
         json.field "compact_slots", compact_slots if arm == "p8-tail"
-        if Dory::K6PagePlan.first_policy?(policy) || Dory::K6PagePlan.spread_policy?(policy) || Dory::K6PagePlan.tie_policy?(policy)
+        if Dory::K6PagePlan.output_policy?(policy) && policy != "k46-out"
           json.field "query_span", query_span
         end
         if Dory::K6PagePlan.tie_policy?(policy)
@@ -193,7 +193,9 @@ abort "Usage: p6_free MODEL.gguf ARM INPUT.jsonl OUT.jsonl" unless ARGV.size == 
 
 begin
   model, arm, input_path, output_path = ARGV
-  unless arm.in?("bf16", "fp16", "p6", "tail", "sink", "k6", "p8-tail", "bf16-k6", "bf16-k46", "bf16-k46-q", "bf16-k46-out", "bf16-k46-tie", "bf16-k46-first", "bf16-k46-spread", "bf16-k46-first-spread") || Dory::K6PagePlan::POLICIES.includes?(arm)
+  bf16_output = arm.starts_with?("bf16-") && Dory::K6PagePlan.output_policy?(arm.lchop("bf16-"))
+  unless arm.in?("bf16", "fp16", "p6", "tail", "sink", "k6", "p8-tail", "bf16-k6", "bf16-k46", "bf16-k46-q") ||
+         bf16_output || Dory::K6PagePlan::POLICIES.includes?(arm)
     raise ArgumentError.new("Unknown Dory2 KV evaluation arm")
   end
   prompts = parse_prompts(input_path)

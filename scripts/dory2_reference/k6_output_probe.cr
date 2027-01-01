@@ -11,15 +11,23 @@ module ML::Dory2::Metal
     LEGACY_POLICIES = {"all-16", "k46", "k46-q", "k46-out"}
     SPREAD_POLICIES = {"all-16", "k46-out", "k46-first", "k46-spread", "k46-first-spread"}
     TIE_POLICIES    = {"all-16", "k46-out", "k46-tie"}
+    JOINT_POLICIES  = ["all-16", "k46-out", "k46-joint"]
     private WIDTH           = 3072
     private alias PageScores = Array(Tuple(Float32, Float32))
+    private alias JointScores = Array(Tuple(Float32, Float32, Float32))
     private alias TieScoreRow = NamedTuple(slot: Int32, primary: PageScores, early: PageScores)
+    private alias JointScoreRow = NamedTuple(slot: Int32, primary: PageScores, mixed: JointScores,
+      seed_modes: Array(UInt8), proposal_modes: Array(UInt8),
+      accepted_modes: Array(UInt8), errors: Array(Tuple(Float32, Float32)))
     @alternatives = {} of String => Array(K6PagesPrefix)
     @measurements = [] of View
     @policy_names : Array(String) = LEGACY_POLICIES.to_a
     @spread_mode : Bool = false
     @tie_mode : Bool = false
+    @joint_mode : Bool = false
     @tie_score_rows = [] of TieScoreRow
+    @joint_score_rows = [] of JointScoreRow
+    @joint_scratch_bytes : Int64 = 0_i64
     @active : String? = nil
     @hits = 0
 
@@ -31,7 +39,7 @@ module ML::Dory2::Metal
     # Capture the baseline independently of the strided production path.
     # These eight-row views belong to the probe session until close.
     def enable_spread!(end_position : Int32, hot_rows : Int32) : Nil
-      raise "Probe already packed" unless @alternatives.empty? && !@spread_mode && !@tie_mode
+      raise "Probe already packed" unless @alternatives.empty? && !@spread_mode && !@tie_mode && !@joint_mode
       capture_page_queries!(end_position, hot_rows)
       @final_page_queries = Array.new(@kv.size) { allocate(FINAL_QUERY_ROWS * WIDTH) }
       @final_page_query_start = end_position - FINAL_QUERY_ROWS
@@ -41,15 +49,45 @@ module ML::Dory2::Metal
     end
 
     def enable_tie!(end_position : Int32, hot_rows : Int32) : Nil
-      raise "Probe already packed" unless @alternatives.empty? && !@spread_mode && !@tie_mode
+      raise "Probe already packed" unless @alternatives.empty? && !@spread_mode && !@tie_mode && !@joint_mode
       raise ArgumentError.new("Tie probe requires at least 16 hot rows") unless hot_rows >= 16
       capture_tie_queries!(end_position, hot_rows)
       @tie_mode = true
       @policy_names = TIE_POLICIES.to_a
     end
 
+    def enable_joint!(end_position : Int32) : Nil
+      raise "Probe already packed" unless @alternatives.empty? && !@spread_mode && !@tie_mode && !@joint_mode
+      capture_page_queries!(end_position)
+      @joint_mode = true
+      @policy_names = JOINT_POLICIES
+    end
+
     def tie_score_rows
       @tie_score_rows
+    end
+
+    def joint_score_rows
+      @joint_score_rows
+    end
+
+    def joint_scratch_bytes : Int64
+      @joint_scratch_bytes
+    end
+
+    def joint_summary
+      @joint_score_rows.map do |row|
+        heads = row[:errors].map_with_index do |error, head|
+          before = error[0]
+          proposal = error[1]
+          accepted = proposal < before
+          after = accepted ? proposal : before
+          {head: head, before: before, proposal: proposal, after: after, accepted: accepted}
+        end
+        {slot: row[:slot], seed_sha256: Digest::SHA256.hexdigest(row[:seed_modes].to_json),
+         proposal_sha256: Digest::SHA256.hexdigest(row[:proposal_modes].to_json),
+         accepted_sha256: Digest::SHA256.hexdigest(row[:accepted_modes].to_json), head_sse: heads}
+      end
     end
 
     private def capture_final_page_queries(op : Ops, slot : Int32, q : Rows, pos : Int32) : Nil
@@ -84,7 +122,12 @@ module ML::Dory2::Metal
       final_scores = [] of Array(Tuple(Float32, Float32))
       spread_scores = [] of Array(Tuple(Float32, Float32))
       early_scores = [] of Array(Tuple(Float32, Float32))
-      if @spread_mode
+      if @joint_mode
+        @joint_scratch_bytes = K6PagesPrefix.joint_scratch_bytes(cold, @position)
+        @kv.each_with_index do |slot, i|
+          final_scores << K6PagesPrefix.output_scores(slot, cold, @position, captured_page_queries(i), 8)
+        end
+      elsif @spread_mode
         @kv.each_with_index do |slot, i|
           final_scores << K6PagesPrefix.output_scores(slot, cold, @position, captured_final_page_queries(i), 8)
           spread_scores << K6PagesPrefix.output_scores(slot, cold, @position, captured_page_queries(i), @position - cold)
@@ -101,11 +144,28 @@ module ML::Dory2::Metal
         end
       end
       @policy_names.each do |name|
-        plan = K6PagePlan.new(cold, @context, name == "all-16" ? "k46" : name)
+        plan_policy = if name == "all-16"
+                        "k46"
+                      else
+                        name
+                      end
+        plan = K6PagePlan.new(cold, @context, plan_policy)
         prefixes = @alternatives[name] = [] of K6PagesPrefix
         selections = @kv.map_with_index do |slot, i|
           modes = if name == "all-16"
                     Array.new(plan.entries, 16_u8)
+                  elsif @joint_mode && name == "k46-out"
+                    plan.select(i, final_scores[i])
+                  elsif @joint_mode && name == "k46-joint"
+                    seed = plan.select(i, final_scores[i])
+                    mixed = K6PagesPrefix.joint_scores(slot, cold, @position, captured_page_queries(i), seed)
+                    proposal = plan.joint_proposal(seed, mixed)
+                    errors = K6PagesPrefix.joint_errors(slot, cold, @position, captured_page_queries(i), seed, proposal)
+                    accepted = plan.joint_accept(seed, proposal, errors)
+                    @joint_score_rows << {slot: i, primary: final_scores[i], mixed: mixed,
+                                          seed_modes: seed, proposal_modes: proposal,
+                                          accepted_modes: accepted, errors: errors}
+                    accepted
                   elsif @spread_mode
                     scores = K6PagePlan.spread_policy?(name) ? spread_scores[i] : final_scores[i]
                     plan.select(i, scores)
@@ -234,13 +294,21 @@ private def load_cases(path : String)
   indexed
 end
 
+private def fresh_joint_scores_output(path : String) : IO::FileDescriptor
+  fd = LibC.open(path, LibC::O_WRONLY | LibC::O_CREAT | LibC::O_EXCL, 0o600)
+  raise IO::Error.new("Joint scores output path must be fresh and writable") if fd < 0
+  IO::FileDescriptor.new(fd)
+end
+
 full = false
 spread = false
 tie = false
 tie_scores = false
+joint = false
+joint_scores_path : String? = nil
 while flag = ARGV.first?
   break unless flag.starts_with?("--")
-  case ARGV.shift
+  case option = ARGV.shift
   when "--full"
     abort "Duplicate --full" if full
     full = true
@@ -253,13 +321,27 @@ while flag = ARGV.first?
   when "--tie-scores"
     abort "Duplicate --tie-scores" if tie_scores
     tie_scores = true
+  when "--joint"
+    abort "Duplicate --joint" if joint
+    joint = true
+  when "--joint-scores"
+    abort "Duplicate --joint-scores" if joint_scores_path
+    joint_scores_path = ARGV.shift? || abort "--joint-scores requires a file"
   else
-    abort "Usage: k6_output_probe [--full] [--spread|--tie] [--tie-scores] Q4_K_M.gguf SUITE_DIR [MARGIN_CASE ...]"
+    if option.starts_with?("--joint-scores=")
+      abort "Duplicate --joint-scores" if joint_scores_path
+      path = option.lchop("--joint-scores=")
+      abort "--joint-scores requires a file" if path.empty?
+      joint_scores_path = path
+    else
+      abort "Usage: k6_output_probe [--full] [--spread|--tie|--joint] [--tie-scores] [--joint-scores FILE] Q4_K_M.gguf SUITE_DIR [MARGIN_CASE ...]"
+    end
   end
 end
-abort "Usage: k6_output_probe [--full] [--spread|--tie] [--tie-scores] Q4_K_M.gguf SUITE_DIR [MARGIN_CASE ...]" unless ARGV.size >= 2
-abort "--spread and --tie are mutually exclusive" if spread && tie
+abort "Usage: k6_output_probe [--full] [--spread|--tie|--joint] [--tie-scores] [--joint-scores FILE] Q4_K_M.gguf SUITE_DIR [MARGIN_CASE ...]" unless ARGV.size >= 2
+abort "--spread, --tie, and --joint are mutually exclusive" if [spread, tie, joint].count(true) > 1
 abort "--tie-scores requires --tie" if tie_scores && !tie
+abort "--joint-scores requires --joint" if joint_scores_path && !joint
 model, dir = ARGV.first(2)
 requested = ARGV.skip(2)
 inputs = load_cases(File.join(dir, "inputs.jsonl"))
@@ -268,6 +350,8 @@ required_arms = if tie
                   ["fp16", "k46-out", "k46-tie"]
                 elsif spread
                   ["fp16", "k46-out", "k46-first-spread"]
+                elsif joint
+                  ["fp16", "k46-out", "k46-joint"]
                 else
                   ["fp16", "k46", "k46-q", "k46-out"]
                 end
@@ -280,9 +364,10 @@ runs = {} of String => Hash(String, JSON::Any)
   raise "Unmatched suite" unless rows.keys == inputs.keys
   runs[arm] = rows
 end
-
 lease = ML::Metal::ProcessLease.acquire
+joint_score_file : IO::FileDescriptor? = nil
 begin
+  joint_score_file = joint_scores_path.try { |path| fresh_joint_scores_output(path) }
   weights = Dory::Weights.new(model)
   begin
     raise "Expected Q4_K_M weights" unless weights.inspector.quantized?
@@ -305,6 +390,8 @@ begin
         elsif spread && Dory::K6PagePlan.output_policy?(arm) && arm != "k46-out"
           query_span = Dory::K6PagePlan.spread_policy?(arm) ? hot_rows : 8
           raise "Query span mismatch for #{arm}" unless r["query_span"].as_i == query_span
+        elsif joint && arm == "k46-joint"
+          raise "Query span mismatch for k46-joint" unless r["query_span"].as_i == 8
         end
       end
       expected = runs["fp16"][id]["ids"].as_a.map(&.as_i)
@@ -315,12 +402,16 @@ begin
           session.enable_tie!(ids.size - 1, hot_rows)
         elsif spread
           session.enable_spread!(ids.size - 1, hot_rows)
+        elsif joint
+          session.enable_joint!(ids.size - 1)
         else
           session.capture_page_queries!(ids.size - 1)
         end
         session.append(ids.first(ids.size - 1))
         masks = session.prepare_alternatives(cold, tie_scores)
-        routed = if tie
+        routed = if joint
+                   ["k46-out", "k46-joint"]
+                 elsif tie
                    ["k46-out", "k46-tie"]
                  elsif spread
                    ["k46-out", "k46-first-spread"] + optional_arms.select { |name| runs.has_key?(name) }
@@ -329,7 +420,7 @@ begin
                  end
         routed.each do |name|
           route = runs[name][id]
-          if spread || tie
+          if spread || tie || joint
             plan = Dory::K6PagePlan.new(cold, ids.size + limit - 1, name)
             raise "Cold prefix mismatch for #{name}" unless route["cold_rows"].as_i == cold
             raise "Packed budget mismatch for #{name}" unless route["packed_cold_bytes"].as_i64 == 9 * plan.bytes
@@ -337,7 +428,7 @@ begin
           raise "Routing mismatch for #{name}" unless masks[name] == Digest::SHA256.hexdigest(runs[name][id]["page_modes"].to_json)
         end
         margin = if requested.includes?(id)
-                   margin_arm = tie ? "k46-tie" : (spread ? "k46-first-spread" : "k46")
+                   margin_arm = joint ? "k46-joint" : (tie ? "k46-tie" : (spread ? "k46-first-spread" : "k46"))
                    alternate = runs[margin_arm][id]["ids"].as_a.map(&.as_i)
                    step = (0...Math.min(expected.size, alternate.size)).find { |i| expected[i] != alternate[i] } || raise "No margin decision"
                    raise "Invalid alternate token" unless alternate[step].in?(0...131072)
@@ -362,7 +453,21 @@ begin
         held_out = observed.map_with_index do |prediction, i|
           session.observe(i == 0 ? ids.last : expected[i - 1], prediction)
         end
-        if tie_scores
+        if joint
+          if score_file = joint_score_file
+            detail = {id: id, prompt_sha256: digest, scratch_bytes_per_slot: session.joint_scratch_bytes,
+                      cold_rows: cold, context: ids.size + limit - 1,
+                      slots: session.joint_score_rows.map do |row|
+                        {slot: row[:slot], original_output_scores: row[:primary], raw_mixed_costs: row[:mixed],
+                         seed_modes: row[:seed_modes], proposal_modes: row[:proposal_modes],
+                         accepted_modes: row[:accepted_modes], head_sse: row[:errors]}
+                      end}
+            score_file.puts(detail.to_json)
+            score_file.flush
+          end
+          puts({id: id, prompt_sha256: digest, masks: masks, margin: margin, held_out: held_out,
+                joint: session.joint_summary}.to_json)
+        elsif tie_scores
           puts({id: id, prompt_sha256: digest, masks: masks, margin: margin, held_out: held_out,
                 tie_scores: session.tie_score_rows}.to_json)
         else
@@ -376,5 +481,6 @@ begin
     weights.close
   end
 ensure
+  joint_score_file.try(&.close)
   lease.close
 end

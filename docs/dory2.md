@@ -962,6 +962,11 @@ found higher attention error with eight evenly spaced queries at the
 same memory budget. The [early-query tie rule](dory2_k6_pages.md#early-queries-at-close-cutoffs)
 retains all eight recent queries and lets earlier queries resolve
 close page scores. It preserved the booking error on Q4_K_M.
+The [joint error check](dory2_k6_pages.md#joint-page-errors)
+scores page replacements with the rest of the mixed cache in place
+and replays the whole proposal before accepting a KV head. It rejected
+41 harmful proposals on the 24-task study but preserved the two known
+Q4_K_M answer regressions against FP16 KV on the broader comparison.
 The CLI continues to use FP16 KV.
 
 ### Adaptive P8-tail decode on Metal

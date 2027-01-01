@@ -78,6 +78,8 @@ require "spec"
             expect_raises(IO::Error, /Incomplete/) { pages.freeze_k6_pages!(40, "k46-q") }
             expect_raises(ArgumentError, /queries/) { pages.freeze_k6_pages!(7, "k46-out") }
             expect_raises(IO::Error, /Incomplete/) { pages.freeze_k6_pages!(40, "k46-out") }
+            expect_raises(ArgumentError, /queries/) { pages.freeze_k6_pages!(7, "k46-joint") }
+            expect_raises(IO::Error, /Incomplete/) { pages.freeze_k6_pages!(40, "k46-joint") }
             pages.page_modes.should be_empty
             pages.logits.should eq(dense_logits)
             pages.freeze_k6_pages!(40, "k46")
@@ -168,7 +170,7 @@ require "spec"
           ensure
             split.close
           end
-          {"k46-q", "k46-out", "k46-first", "k46-spread", "k46-first-spread", "k46-tie"}.each do |policy|
+          {"k46-q", "k46-out", "k46-first", "k46-spread", "k46-first-spread", "k46-tie", "k46-joint"}.each do |policy|
             projected = ML::Dory2::Metal::QueuedK6Session.new(weights, 2, 601, prepare_sparse: false)
             begin
               expect_raises(ArgumentError) { projected.capture_page_queries!(7) }
@@ -185,7 +187,7 @@ require "spec"
               projected.freeze_k6_pages!(40, policy)
               projected.kv_bytes.should eq(9_i64 * (plan.bytes + 80 * 4096))
               projected.page_modes.size.should eq(9)
-              projected.page_modes.should_not eq(routing)
+              projected.page_modes.should_not eq(routing) unless ML::Dory2::Metal::K6PagePlan.joint_policy?(policy)
               projected.page_modes.each do |modes|
                 modes.count(6_u8).should eq(plan.six)
                 modes.count(16_u8).should eq(plan.exact)

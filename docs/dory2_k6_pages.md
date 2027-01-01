@@ -864,6 +864,249 @@ and avoids the larger error from spreading all eight queries. It still
 fails the no-regression criterion against FP16 KV with Q4_K_M weights.
 The extra scoring pass did not fix either known error.
 
+## Joint page errors
+
+`k46-joint` is an opt-in refinement of `k46-out`. Two page errors can
+amplify or cancel each other. Even their softmax denominators interact
+when quantized keys change the mass assigned to each page. The starting
+map, eight final causal post-RoPE queries, three query heads per KV head
+and dense hot suffix are identical to the reference. All nine visits
+are planned separately. Generated tokens never enter calibration.
+
+For each head, let `A(M)` be its attention outputs under map `M`,
+concatenated over the 24 query and head combinations. The cost of
+putting page `p` in mode `b` is
+`C(p,b) = ||A(seed with p set to b) - A(dense)||²`.
+A reverse scan stores mixed suffixes. A forward scan combines the
+mixed prefix, each of the three candidate states and the suffix. Each
+state carries its maximum, denominator and weighted value sum. Merging
+these states rescales both sides to the larger maximum, including when
+one page dominates. All three costs include the errors on the other
+pages. The implementation uses linear work in page count per query,
+with eight query-head pairs per tile. A partial cold page retains the
+exact values of any hot rows in that page.
+
+For each KV head, the host preserves the seed count of every tier.
+It ranks FP16 slots by descending `C(p,6) - C(p,16)`, then K6 slots
+on the remaining pages by descending `C(p,4) - C(p,6)`. Ties favor
+the incumbent tier, then the lower page index. These individual gains
+can be inconsistent after several moves. A second Metal pass therefore
+evaluates both complete maps against dense attention in the same forward
+order. The new map is accepted for a head only if its measured total
+squared error strictly decreases. A tie or regression reverts that
+entire head. This is one proposal and a check, with no global optimum
+or guarantee on later queries. The packed layout and decode kernels
+are unchanged.
+
+### Why a joint check matters
+
+For Q4_K_M on 24 tasks, 209 of the 1,728 head proposals differed from
+their seeds. The full-map check accepted 168 and rejected 41. For all
+41, summing individual gains predicted the opposite sign. For 38 of
+them both the predicted improvement and actual loss exceeded 0.1% of
+the seed error. The other 1,519 heads kept identical maps. The offline
+audit repeated the ranking and acceptance decisions for all 25,416
+page/head entries from the exported costs and verified the free-run maps.
+
+For example, on `cue_revision_ru_01`, visit 3, head 7 (all indices
+zero-based), the seed SSE was 0.413114. Changing page 8 from K6/V6 to
+K4/V4 alone produced 0.466945. Changing page 10 in the other direction
+alone produced 0.342695. Adding the two changes predicts about 0.396526
+for the swap. The measured joint SSE was 0.444787, up 7.7%. The guard
+restored the seed. This comparison uses the same dense attention target,
+causal queries, weights and precision budget.
+
+### Transfer beyond the eight calibration queries
+
+The sum of calibration SSE decreased by 0.272% before rollback and
+0.357% after it. For each of the 1,114 later Q4_K_M decisions we replayed
+the FP16-KV history and summed squared attention errors across all nine
+visits. All-16 errors were zero. The seed maps and per-visit errors
+matched the prior study exactly. On these later queries, total SSE
+went from 29,476.1303 to 29,474.8409 (−0.0044%). Only 11/24 prompts
+improved. Excluding one prompt at a time moves the relative change
+between −0.132% and +0.103%. Over the first eight available decisions
+on each task (161 decisions) error increased 0.574%.
+
+Two token margins illustrate the limits of this objective. The sign
+is the FP16 choice's logit minus the alternative's logit. On booking
+decision 33, FP16 chose the correct setup time 18:20 (+0.09866).
+The seed (−0.31612) and joint policy (−0.21678) both yielded 18:25.
+On the first cue-count decision FP16 chose 6 (+0.20344) and both packed
+policies chose the correct answer 3 (−0.00537 and −0.00605). The
+all-16 packed control matched the FP16 margins on both histories.
+
+The six 8K extensions show a larger calibration gain (−3.648%) but a
+small change on 32 later decisions (30.60335 to 30.58499, −0.060%).
+Only two prompts improved. The joint check accepted 345 changed heads
+and rejected 62. Of the rejections, 59 had positive additive gains.
+All six trajectories matched FP16 KV at each weight precision. All
+arms scored 3/6. These extensions repeat earlier tasks and stay out
+of the unique-task counts.
+
+### Free generation with joint scoring
+
+The first 74 distinct tasks comprise 24 calibration-study prompts,
+38 original tasks and 12 prior holdouts. All six arms used the same
+164,461 input tokens and stopped within their limits. Four frozen
+controls from the prior study were verified byte for byte. Both joint
+arms ran afresh. The same 47 distinct prose answers under the same
+questions, fields and rubrics already had blind grades. An independent
+CLI invocation reproduced all verdicts and fields.
+
+| Weights | KV | Correct / 74 | Fixed / lost vs FP16 KV | Facts / 64 | Identical token sequences vs FP16 KV / 74 |
+|---|---|---:|---:|---:|---:|
+| BF16 | FP16 | 47 | — | 51 | 74 |
+| BF16 | k46-out | 47 | 0 / 0 | 51 | 67 |
+| BF16 | k46-joint | 47 | 0 / 0 | 51 | 67 |
+| Q4_K_M | FP16 | 45 | — | 51 | 74 |
+| Q4_K_M | k46-out | 45 | 2 / 2 | 50 | 62 |
+| Q4_K_M | k46-joint | 45 | 2 / 2 | 50 | 62 |
+
+All 74 maps changed relative to the seed at each weight precision
+(2,638 of 102,672 entries on Q4_K_M and 2,552 on BF16). Every token
+sequence matched the seed at the same precision. On Q4_K_M the two
+packed schemes fixed the cue count and restored the free ferry shuttle
+fare. They missed the booking setup time and omitted that the other
+clinic wings remain open. In a port summary already judged incorrect
+they also dropped the local restart detail. Counting only whole
+answers hides that additional lost fact.
+
+### Linked facts on separate cold pages
+
+Eight new English prompts used four templates with two variants each.
+Setup times, manifest order, permits and revised shuttle records require
+combining information from separate 64-token pages. Tokenizer checks
+placed each fact exactly once, outside the dense suffix, on disjoint
+pages. We froze the 21,650 input tokens and answers before evaluation
+and ran all six arms from scratch. Every arm scored 5/8. Each packed
+arm matched the eight FP16-KV trajectories at the same weight precision.
+
+On Q4_K_M the joint check lowered calibration SSE by 0.971% on this set.
+Over the 74 later decisions the SSE increased from 258.8144 to 270.5514
+(+4.535%). Three prompts improved and five got worse. Removing any one
+prompt leaves a regression between +2.810% and +6.446%. This is a
+small test of four templates. It shows that the calibration improvement
+does not reliably predict the direction of later attention error.
+
+Across all 82 distinct tasks the two packed maps differ on every prompt,
+with 3,000/118,008 changed entries for Q4_K_M and 2,886/118,008 for
+BF16. They generate identical sequences on all 82 tasks at each weight
+precision. Each KV policy scored 50/82 on Q4_K_M and 52/82 on BF16.
+Equal aggregate accuracy still includes the Q4_K_M regressions above.
+
+On the booking task, later attention SSE fell by 4.876% relative to
+the seed across 36 fixed-history decisions. Both packed maps still
+gave the wrong time. On the ferry task, later SSE rose by 3.069%
+across 70 decisions, yet both retained the correct free fare. These
+comparisons distinguish the effect on attention from the change in
+answer quality relative to FP16 KV.
+
+### Full fixed-history replay
+
+For Q4_K_M we also replayed the remaining 38 and 12 tasks in full.
+Each row compares the joint map with its own `k46-out` seed on the
+same FP16-KV histories. The last row sums squared errors before taking
+the ratio. Longer trajectories and larger attention errors carry more
+weight. The rightmost column gives each task one vote.
+
+| Set | Later decisions | Calibration SSE change | Later SSE change | Prompts improved |
+|---|---:|---:|---:|---:|
+| 24 prompts | 1,114 | −0.357% | −0.004% | 11/24 |
+| 38 original tasks | 1,009 | −0.493% | +1.221% | 14/38 |
+| 12 prior holdouts | 124 | −0.662% | +1.657% | 4/12 |
+| 8 linked prompts | 74 | −0.971% | +4.535% | 3/8 |
+| 82 distinct tasks | 2,321 | −0.488% | +0.496% | 32/82 |
+
+Of 5,904 visit/head proposals, 4,616 were unchanged. The guard accepted
+1,091 changes and rejected 197. Among the rejected changes, 181 showed
+a strictly positive summed benefit for the individual moves but a
+strictly negative measured benefit for the full map. The all-16 control
+had zero SSE on every replay step. Calibration SSE fell from 716.1921 to
+712.6962. Later SSE rose from 48,465.8827 to 48,706.1909. The relative
+increase stays positive (+0.257% to +0.590%) when excluding any one
+task. Fifty tasks had lower calibration error and higher later error.
+This is a test of calibration transfer on fixed histories. Answer
+quality comes from the separate free-generation comparison.
+
+### Joint capacity and timing
+
+The 262,144-position synthetic Metal test populated all nine visits
+with 261,120 cold rows and 1,024 FP16 positions reserved per visit.
+Each visit retained 510 FP16, 5,927 K6/V6 and 26,203 K4/V4 entries.
+An attention read after packing matched the synthetic oracle. This
+exercise measures capacity and addressing only.
+
+| KV accounting | Bytes |
+|---|---:|
+| Dense FP16 before packing | 9,663,676,416 |
+| Requested Metal buffers after packing | 3,220,867,584 |
+| Actual Metal allocation minus non-KV baseline, stable after one second | 3,220,881,408 |
+| Raw host audit maps | 293,760 |
+| Steady Metal delta plus host map contents | 3,221,175,168 |
+| Remaining below 3 GiB | 50,304 |
+| Peak requested Metal delta during conversion | 12,885,428,736 |
+
+The limit applies to the steady cache. It excludes host container
+overhead, the model and other inference buffers. Packing still holds
+the original dense KV. The maximum joint scoring scratch for one visit
+is 79,030,660 bytes and is released before packing the stream.
+
+On M2 Max we ran four repetitions per arm at 4K and two series of
+four per arm at 16K, with 32 warmup and 64 timed steps. A fresh
+three-sample idle check (≤10%) preceded each process and repetition.
+Intervals required active GPU frequency ≥1,370 MHz, coverage ≥70%
+and utilization ≥70%. A single 16K joint interval at 1,361 MHz failed,
+leaving 35 of 36. The table uses the fastest qualifying interval at
+each length and the one-time freeze cost from the same run.
+
+The order was FP16, seed, joint at 4K and joint, seed, FP16 in the
+first 16K series, with 30 s of rest before timing and 12 s between
+repetitions. The second 16K series reversed the order and extended
+the rests to 55 s and 18 s, respectively.
+
+| Prompt | KV | MiB | Freeze, s | Best tok/s | MHz | Mean KL vs FP16, nats |
+|---|---|---:|---:|---:|---:|---:|
+| 4K Russian | FP16 | 145.69 | 0 | 77.248 | 1398.0 | 0 |
+| 4K Russian | k46-out | 73.38 | 0.139 | 73.033 | 1398.0 | 0.00008298 |
+| 4K Russian | k46-joint | 73.38 | 0.524 | 73.006 | 1398.0 | 0.00008311 |
+| 16K C++ | FP16 | 577.69 | 0 | 67.051 | 1398.0 | 0 |
+| 16K C++ | k46-out | 216.23 | 0.644 | 70.710 | 1394.1 | 0.00005810 |
+| 16K C++ | k46-joint | 216.23 | 1.540 | 69.935 | 1373.3 | 0.00005077 |
+
+All three 16K maxima came from the first series. The second series
+peaked at 63.945 tok/s at 1,381.6 MHz for FP16, 67.154 at 1,387.4 MHz
+for the seed and 68.351 at 1,378.0 MHz for joint. Both packed policies
+beat FP16 on 16K decode in both series. The ranking between the packed
+policies reversed. The kernels are shared, the clocks differed, and
+the joint policy incurred more work before decoding.
+
+The joint map changed 206/3,456 entries at 4K and 742/17,280 at 16K.
+Both packed policies matched all 64 greedy successors and 16 held-out
+top-1 decisions at each length. The two 16K runs reproduced the same
+maps and logits within each packed policy. These results do not
+establish quality on 256K inputs.
+
+### Decision and evidence
+
+Keep FP16 KV as the default and `k46-out` as the packed reference.
+Use `k46-joint` only for experiments. Evaluating proposed changes
+together catches destructive combinations on the calibration queries,
+but the measured improvement did not transfer to later queries.
+The two lost Q4_K_M answers also rule out a no-regression claim.
+A next test would propose the map on an earlier causal block, then
+accept it on disjoint, more recent queries, holding generation out
+of both steps.
+
+The local study at `/opt/mldata_ssd/cogni-ml/dory2-astra/next141`
+contains `verified82.txt` and `cohort82.txt` for the pooled comparisons,
+`interaction-report.py` for the individual versus joint gains,
+`cap1.log` for the synthetic allocation test, and `timing-final.txt`,
+`all-final.audit` and `gpu-scope.txt` for timing and device checks.
+`verified-results.sha256` indexes the evidence. Recheck the comparisons
+if the weights, tokenizer, prompt histories, capture schedule, quantizer,
+planner or decoder change. Device timings apply to the tested M2 Max.
+
 ## Reproduce
 
 Use a new directory for each run. Export `RUN`, `DORY2_GGUF` (BF16),
@@ -1110,3 +1353,36 @@ directories, `summary-all.txt`, `study-verified.txt`, `all.audit`,
 The results apply to these GGUFs, prompt and tokenizer
 hashes, generation settings, policy, Metal implementation and device.
 Rerun the affected checks if any of these change.
+
+### Reproduce the joint comparison
+
+Use the builds and idle guard above. Run each arm separately in a fresh
+directory. The example uses the eight linked tasks. For the other suites
+substitute `prepare`, `prepare-fresh`, `prepare-8k` or the twelve-task
+generator from the preceding comparison. For prose, run `blind` with
+`--joint-kv` and supply the resulting adjudications to `score` as above.
+
+```sh
+python3 -B -m unittest k6_joint_audit_test k6_joint_holdout_test
+DORY2_GPU_TESTS=1 crystal spec --link-flags="$link" spec/dory2_k6_joint_output_spec.cr
+DORY2_GPU_TESTS=1 DORY2_K6_CAPACITY=1 DORY2_K6_CAPACITY_POLICY=k46-joint \
+  crystal spec --release --link-flags="$link" spec/dory2_k6_pages_capacity_spec.cr
+d="$RUN/linked"
+python3 -B "$s/k6_joint_holdout.py" "$d" "$DORY2_TOKENIZER"
+for arm in fp16 k46-out k46-joint bf16 bf16-k46-out bf16-k46-joint; do
+  case "$arm" in bf16*) model="$DORY2_GGUF" ;; *) model="$DORY2_Q4_GGUF" ;; esac
+  scripts/run_safe.sh "$RUN/p6_free" 600 21000 "$model" "$arm" \
+    "$d/inputs.jsonl" "$d/$arm.jsonl" || exit 1
+done
+python3 -B "$s/p6_quality.py" score "$d" "$DORY2_TOKENIZER" --joint-kv
+scripts/run_safe.sh "$RUN/k6_output_probe" 390 21000 --joint \
+  --joint-scores "$d/scores.jsonl" --full "$DORY2_Q4_GGUF" "$d" > "$d/probe.log" || exit 1
+python3 -B "$s/k6_joint_audit.py" "$d/probe.log" "$d/scores.jsonl" "$d"
+```
+
+The audit rebuilds the seed and proposal from the saved costs, checks
+per-head quotas and rollback, then compares the accepted maps with the
+free-generation runs. Sum `held_out` across all nine visits at each fixed
+FP16-KV decision. For the six 8K extensions omit `--full` and pass
+`--first-eight` to the audit to check the first eight available
+decisions. Use the same queued benchmark as above with `fp16`, `k46-out` and `k46-joint`.
