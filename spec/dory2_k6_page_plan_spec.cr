@@ -44,6 +44,79 @@ describe VisitPlan do
     plan.select(8, scores).last(3).should eq([6_u8, 4_u8, 16_u8])
   end
 
+  it "only swaps disjoint neighbors near the original output cutoffs" do
+    tie = VisitPlan.new(512, 1600, "k46-tie")
+    base = VisitPlan.new(512, 1600, "k46-out")
+    VisitPlan.tie_policy?(tie.policy).should be_true
+    VisitPlan.output_policy?(tie.policy).should be_true
+    VisitPlan.spread_policy?(tie.policy).should be_false
+    tie.bytes.should eq(base.bytes)
+    tie.exact.should eq(1)
+    # Choose exactly the baseline quota of K6 winners. The weakest K6
+    # winner is also the best challenger for the single FP16 position.
+    last = Array.new(64, {0_f32, 0_f32})
+    last[0] = {100_f32, 100_f32}
+    (1..tie.six).each { |i| last[i] = {150_f32, 0_f32} }
+    last[1] = {195_f32, 95_f32}
+    last[2] = {101_f32, 0_f32}
+    low = tie.six + 1
+    last[low] = {96_f32, 0_f32}
+    primary = base.select(0, last)
+    primary[0].should eq(16)
+    primary[1].should eq(6)
+    primary[low].should eq(4)
+    early = Array.new(64, {0_f32, 0_f32})
+    tie.select(0, last, early).should eq(primary)
+    early[1] = {200_f32, 200_f32}
+    early[low] = {1e25_f32, 0_f32}
+    expected = primary.dup
+    expected[0], expected[1] = 6_u8, 16_u8
+    expected[2], expected[low] = 4_u8, 6_u8
+    tie.select(8, last, early).should eq(expected)
+    # Even overwhelming secondary evidence may not cross a wider gap.
+    last[1] = {194_f32, 94_f32}
+    last[low] = {94_f32, 0_f32}
+    tie.select(0, last, early).should eq(primary)
+    # An exact reversal on the primary scores must not be inferred from
+    # an approximately equal neighbor of a neighbor.
+    last[low] = {95_f32, 0_f32}
+    last[low + 1] = {94_f32, 0_f32}
+    early[low + 1] = {1e28_f32, 0_f32}
+    result = tie.select(0, last, early)
+    result[1].should eq(4)
+    result[low].should eq(6)
+    result[low + 1].should eq(4)
+    result.sort.should eq(primary.sort)
+  end
+
+  it "keeps zero and signed gains scale independent and rejects invalid tie inputs" do
+    tie = VisitPlan.new(512, 1600, "k46-tie")
+    base = VisitPlan.new(512, 1600, "k46-out")
+    last = Array.new(64, {0_f32, 0_f32})
+    early = last.dup
+    early[-1] = {7_f32, 0_f32}
+    expect_raises(ArgumentError) { tie.select(0, last) }
+    expect_raises(ArgumentError) { tie.select(0, last, early[1..]) }
+    expect_raises(ArgumentError) { base.select(0, last, early) }
+    bad = early.dup
+    bad[12] = {0_f32, Float32::INFINITY}
+    expect_raises(ArgumentError) { tie.select(0, last, bad) }
+    early[-1] = {0_f32, 0_f32}
+    tie.select(0, last, early).should eq(base.select(0, last))
+    low = tie.six + 1
+    early[low] = {42_f32, 0_f32}
+    tie.select(0, last, early)[low].should eq(6)
+    [1_f32, 1e-20_f32].each do |factor|
+      last.fill({0_f32, 120_f32 * factor})
+      last[0] = {0_f32, 500_f32 * factor}
+      (1..tie.six).each { |i| last[i] = {0_f32, 96_f32 * factor} }
+      last[low] = {0_f32, 100_f32 * factor}
+      tie.select(0, last, early)[low].should eq(6)
+      last[low] = {0_f32, 102_f32 * factor}
+      tie.select(0, last, early)[low].should eq(4)
+    end
+  end
+
   it "prioritizes the first eight head entries without changing quotas or tie order" do
     {"k46-first", "k46-spread", "k46-first-spread"}.each do |policy|
       VisitPlan.query_policy?(policy).should be_true

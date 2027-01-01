@@ -10,11 +10,16 @@ module ML::Dory2::Metal
   class K6OutputProbe < K6Session
     LEGACY_POLICIES = {"all-16", "k46", "k46-q", "k46-out"}
     SPREAD_POLICIES = {"all-16", "k46-out", "k46-first", "k46-spread", "k46-first-spread"}
+    TIE_POLICIES    = {"all-16", "k46-out", "k46-tie"}
     private WIDTH           = 3072
+    private alias PageScores = Array(Tuple(Float32, Float32))
+    private alias TieScoreRow = NamedTuple(slot: Int32, primary: PageScores, early: PageScores)
     @alternatives = {} of String => Array(K6PagesPrefix)
     @measurements = [] of View
     @policy_names : Array(String) = LEGACY_POLICIES.to_a
     @spread_mode : Bool = false
+    @tie_mode : Bool = false
+    @tie_score_rows = [] of TieScoreRow
     @active : String? = nil
     @hits = 0
 
@@ -26,13 +31,25 @@ module ML::Dory2::Metal
     # Capture the baseline independently of the strided production path.
     # These eight-row views belong to the probe session until close.
     def enable_spread!(end_position : Int32, hot_rows : Int32) : Nil
-      raise "Probe already packed" unless @alternatives.empty? && !@spread_mode
+      raise "Probe already packed" unless @alternatives.empty? && !@spread_mode && !@tie_mode
       capture_page_queries!(end_position, hot_rows)
       @final_page_queries = Array.new(@kv.size) { allocate(FINAL_QUERY_ROWS * WIDTH) }
       @final_page_query_start = end_position - FINAL_QUERY_ROWS
       @final_page_query_hits = Array.new(@kv.size, 0)
       @spread_mode = true
       @policy_names = SPREAD_POLICIES.to_a
+    end
+
+    def enable_tie!(end_position : Int32, hot_rows : Int32) : Nil
+      raise "Probe already packed" unless @alternatives.empty? && !@spread_mode && !@tie_mode
+      raise ArgumentError.new("Tie probe requires at least 16 hot rows") unless hot_rows >= 16
+      capture_tie_queries!(end_position, hot_rows)
+      @tie_mode = true
+      @policy_names = TIE_POLICIES.to_a
+    end
+
+    def tie_score_rows
+      @tie_score_rows
     end
 
     private def capture_final_page_queries(op : Ops, slot : Int32, q : Rows, pos : Int32) : Nil
@@ -61,15 +78,26 @@ module ML::Dory2::Metal
       capture
     end
 
-    def prepare_alternatives(cold : Int32)
+    def prepare_alternatives(cold : Int32, include_tie_scores : Bool = false)
       raise "Probe already packed" unless @alternatives.empty? && @kv.size == 9
       digest = {} of String => String
       final_scores = [] of Array(Tuple(Float32, Float32))
       spread_scores = [] of Array(Tuple(Float32, Float32))
+      early_scores = [] of Array(Tuple(Float32, Float32))
       if @spread_mode
         @kv.each_with_index do |slot, i|
           final_scores << K6PagesPrefix.output_scores(slot, cold, @position, captured_final_page_queries(i), 8)
           spread_scores << K6PagesPrefix.output_scores(slot, cold, @position, captured_page_queries(i), @position - cold)
+        end
+      elsif @tie_mode
+        @kv.each_with_index do |slot, i|
+          final_scores << K6PagesPrefix.output_scores(slot, cold, @position, captured_page_queries(i), 8)
+          early_scores << K6PagesPrefix.output_scores(slot, cold, @position - 8, captured_early_queries(i), @position - cold - 8)
+        end
+        if include_tie_scores
+          @tie_score_rows = Array.new(@kv.size) do |i|
+            {slot: i, primary: final_scores[i], early: early_scores[i]}
+          end
         end
       end
       @policy_names.each do |name|
@@ -81,6 +109,8 @@ module ML::Dory2::Metal
                   elsif @spread_mode
                     scores = K6PagePlan.spread_policy?(name) ? spread_scores[i] : final_scores[i]
                     plan.select(i, scores)
+                  elsif @tie_mode
+                    name == "k46-tie" ? plan.select(i, final_scores[i], early_scores[i]) : plan.select(i, final_scores[i])
                   else
                     case name
                     when "k46"     then plan.select(i, K6PagesPrefix.scores(slot, cold))
@@ -206,6 +236,8 @@ end
 
 full = false
 spread = false
+tie = false
+tie_scores = false
 while flag = ARGV.first?
   break unless flag.starts_with?("--")
   case ARGV.shift
@@ -215,16 +247,30 @@ while flag = ARGV.first?
   when "--spread"
     abort "Duplicate --spread" if spread
     spread = true
+  when "--tie"
+    abort "Duplicate --tie" if tie
+    tie = true
+  when "--tie-scores"
+    abort "Duplicate --tie-scores" if tie_scores
+    tie_scores = true
   else
-    abort "Usage: k6_output_probe [--full] [--spread] Q4_K_M.gguf SUITE_DIR [MARGIN_CASE ...]"
+    abort "Usage: k6_output_probe [--full] [--spread|--tie] [--tie-scores] Q4_K_M.gguf SUITE_DIR [MARGIN_CASE ...]"
   end
 end
-abort "Usage: k6_output_probe [--full] [--spread] Q4_K_M.gguf SUITE_DIR [MARGIN_CASE ...]" unless ARGV.size >= 2
+abort "Usage: k6_output_probe [--full] [--spread|--tie] [--tie-scores] Q4_K_M.gguf SUITE_DIR [MARGIN_CASE ...]" unless ARGV.size >= 2
+abort "--spread and --tie are mutually exclusive" if spread && tie
+abort "--tie-scores requires --tie" if tie_scores && !tie
 model, dir = ARGV.first(2)
 requested = ARGV.skip(2)
 inputs = load_cases(File.join(dir, "inputs.jsonl"))
 raise "Unknown margin case" unless requested.all? { |id| inputs.has_key?(id) }
-required_arms = spread ? ["fp16", "k46-out", "k46-first-spread"] : ["fp16", "k46", "k46-q", "k46-out"]
+required_arms = if tie
+                  ["fp16", "k46-out", "k46-tie"]
+                elsif spread
+                  ["fp16", "k46-out", "k46-first-spread"]
+                else
+                  ["fp16", "k46", "k46-q", "k46-out"]
+                end
 optional_arms = spread ? ["k46-first", "k46-spread"] : [] of String
 runs = {} of String => Hash(String, JSON::Any)
 (required_arms + optional_arms).each do |arm|
@@ -252,7 +298,11 @@ begin
         r = rows[id]
         raise "History mismatch" unless r["arm"].as_s == arm && r["prompt_sha256"].as_s == digest &&
                                         r["holdout"].as_i == 1 && r["max_new"].as_i == limit && r["prompt_tokens"].as_i == ids.size
-        if spread && Dory::K6PagePlan.output_policy?(arm) && arm != "k46-out"
+        if tie && arm == "k46-tie"
+          raise "Query span mismatch for k46-tie" unless r["query_span"].as_i == 8
+          raise "Early query span mismatch for k46-tie" unless r["early_query_span"].as_i == hot_rows - 8
+          raise "Early query row mismatch for k46-tie" unless r["early_query_rows"].as_i == 8
+        elsif spread && Dory::K6PagePlan.output_policy?(arm) && arm != "k46-out"
           query_span = Dory::K6PagePlan.spread_policy?(arm) ? hot_rows : 8
           raise "Query span mismatch for #{arm}" unless r["query_span"].as_i == query_span
         end
@@ -261,17 +311,25 @@ begin
       raise "Bad reference" unless expected.size.in?(1..limit) && expected.all?(&.in?(0...131072))
       session = Dory::K6OutputProbe.new(weights, 2, ids.size + limit - 1)
       begin
-        if spread
+        if tie
+          session.enable_tie!(ids.size - 1, hot_rows)
+        elsif spread
           session.enable_spread!(ids.size - 1, hot_rows)
         else
           session.capture_page_queries!(ids.size - 1)
         end
         session.append(ids.first(ids.size - 1))
-        masks = session.prepare_alternatives(cold)
-        routed = spread ? ["k46-out", "k46-first-spread"] + optional_arms.select { |name| runs.has_key?(name) } : ["k46", "k46-q", "k46-out"]
+        masks = session.prepare_alternatives(cold, tie_scores)
+        routed = if tie
+                   ["k46-out", "k46-tie"]
+                 elsif spread
+                   ["k46-out", "k46-first-spread"] + optional_arms.select { |name| runs.has_key?(name) }
+                 else
+                   ["k46", "k46-q", "k46-out"]
+                 end
         routed.each do |name|
           route = runs[name][id]
-          if spread
+          if spread || tie
             plan = Dory::K6PagePlan.new(cold, ids.size + limit - 1, name)
             raise "Cold prefix mismatch for #{name}" unless route["cold_rows"].as_i == cold
             raise "Packed budget mismatch for #{name}" unless route["packed_cold_bytes"].as_i64 == 9 * plan.bytes
@@ -279,7 +337,7 @@ begin
           raise "Routing mismatch for #{name}" unless masks[name] == Digest::SHA256.hexdigest(runs[name][id]["page_modes"].to_json)
         end
         margin = if requested.includes?(id)
-                   margin_arm = spread ? "k46-first-spread" : "k46"
+                   margin_arm = tie ? "k46-tie" : (spread ? "k46-first-spread" : "k46")
                    alternate = runs[margin_arm][id]["ids"].as_a.map(&.as_i)
                    step = (0...Math.min(expected.size, alternate.size)).find { |i| expected[i] != alternate[i] } || raise "No margin decision"
                    raise "Invalid alternate token" unless alternate[step].in?(0...131072)
@@ -304,7 +362,12 @@ begin
         held_out = observed.map_with_index do |prediction, i|
           session.observe(i == 0 ? ids.last : expected[i - 1], prediction)
         end
-        puts({id: id, prompt_sha256: digest, masks: masks, margin: margin, held_out: held_out}.to_json)
+        if tie_scores
+          puts({id: id, prompt_sha256: digest, masks: masks, margin: margin, held_out: held_out,
+                tie_scores: session.tie_score_rows}.to_json)
+        else
+          puts({id: id, prompt_sha256: digest, masks: masks, margin: margin, held_out: held_out}.to_json)
+        end
       ensure
         session.close
       end

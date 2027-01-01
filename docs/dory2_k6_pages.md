@@ -42,6 +42,9 @@ keep the full-context density cap, including rounding and future capacity.
 * [`k46-out`](#causal-attention-output-scoring) uses the same eight
   queries and the same quotas. It ranks the effect of changing one cold
   head-page on the complete causal attention output.
+* [`k46-tie`](#early-queries-at-close-cutoffs) keeps the last eight
+  queries as the primary signal and uses disjoint earlier queries only
+  to resolve close scores at precision cutoffs.
 * `k46-control` uses the same quotas and a fixed permutation seeded by
   visit. This is one positional control, not a distribution over random seeds.
 * `k6-guard` retains the same rescue rule but leaves every other page at
@@ -675,11 +678,191 @@ Keep the new policies opt-in and retain FP16 KV as the default. The
 combined policy fits the steady KV budget but fails the no-regression
 criterion with Q4_K_M. First-page priority did not repair the original
 answer changes. The final eight queries are the stronger calibration
-baseline for this workload. A future test could retain those queries and
-use earlier samples only to break close page rankings. It should check
-the booking, kit and clinic failures and use unseen prompts before any
-promotion. The 256K fixture provides no evidence of semantic parity at
-that length.
+baseline for this workload. The 256K fixture provides no evidence of
+semantic parity at that length.
+
+## Early queries at close cutoffs
+
+The opt-in `k46-tie` policy starts with the complete `k46-out` map. It
+does not prioritize page zero. On each of the nine logical visits the
+session keeps eight consecutive post-RoPE Q rows at the end of the
+visible prefix. It separately captures eight earlier rows at
+`cold + floor(i * (H - 9) / 7)`, where `i = 0..7` and `H >= 16` is the
+number of visible hot rows. Both groups use the same causal Metal
+attention-output scorer. The second call shortens the visible prefix by
+eight and uses a span of `H - 8`. Each call includes the softmax mass of
+all keys up to that query. Unseen prompt rows and generated tokens have
+no vote. The earlier queries add 884,736 bytes of temporary Q buffers
+across all visits. The two calls reuse the same workspace budget.
+
+The host planner compares the last-eight scores at each original cutoff.
+It pairs the weakest FP16 winners with the strongest original K6
+challengers by six-bit error E6. Then it pairs the weakest remaining
+original K6 winners with the strongest original K4 challengers by
+Float32 marginal gain E4 − E6. For a pair of scores a ≥ b the fixed
+test is `20 * (a - b) <= max(abs(a), abs(b))`, evaluated in Float64.
+The 5% threshold was fixed before generation. A pair swaps only when
+the earlier group strictly prefers the challenger on the same metric.
+Each entry can move at most once. Equal secondary scores leave the map
+unchanged. No chain of near ties can move a page directly between K4
+and FP16. Only the swaps depend on early scores. Computing those scores
+still requires a second full pass during conversion.
+
+### Capacity and limits
+
+At 262,144 positions the synthetic full-size Metal fixture used 261,120
+cold rows, 1,023 visible FP16 rows and one reserved append. Each visit
+retained 510 FP16, 5,927 K6 and 26,203 K4 head-pages. The net device
+allocation was 3,220,881,408 bytes immediately and after one second.
+The one-byte-per-entry host map adds 293,760 bytes, leaving 50,304 bytes
+below 3 GiB before host container overhead. Requested KV-related buffers
+peaked at 12,886,313,472 bytes during conversion with the original dense
+cache still live. Model weights, non-KV buffers and process overhead are
+outside these numbers. The zero-query fixture checked the last append
+and synthetic attention output. It cannot establish quality at 256K.
+
+### Does the tie rule change attention?
+
+On Q4_K_M, a separate Python replay reconstructed every choice from
+the Float32 score pairs logged by Metal. It checked all 25,416 entries
+across 24 prompts and 48,816 entries across six 8K variants against the
+two free-generation maps. Substituting the final queries for the earlier
+ones failed the replay on both sets. The short set had 69 K4/K6 swaps
+and eight K6/FP16 swaps, affecting 23 prompts. The 8K set had 72 and
+nine respectively, affecting all six prompts. The largest primary gap
+among exchanged pairs was 4.964% or less. No entry crossed two tiers.
+
+At each held-out step all policies saw the same dense token history.
+The all-FP16 page path reproduced dense attention exactly. The all-FP16
+and last-eight controls reproduced the archived per-visit errors exactly.
+The table sums squared attention-output error over the nine visits.
+Each decision belongs to one prompt, so decisions are correlated.
+
+| Q4_K_M replay | Decisions | k46-out | k46-tie | Change | Prompts better / same / worse |
+|---|---:|---:|---:|---:|---:|
+| 24 prompts, full continuations | 1,114 | 29,476.13 | 29,458.88 | −0.059% | 12 / 1 / 11 |
+| Six 8K variants, first eight decisions at most | 32 | 30.6034 | 30.3753 | −0.745% | 6 / 0 / 0 |
+
+Removing the architecture walk prompt reversed the first result to
++0.015%. Across the first eight decisions of the 24 prompts the error
+rose 0.046%. At 8K the largest improvement came from record lookup.
+Excluding that prompt left a 0.163% reduction. The median per-prompt
+reduction at 8K was 0.028%. These changes do not establish a general
+improvement in answer quality.
+
+The early queries preferred the new map on every changed visit when
+summing the isolated page costs. On future decisions, measuring all
+compressed pages together, 38 of 71 changed visits improved and 33
+worsened on the short set. At 8K the split was 21 versus 17. All 161
+unchanged visits across both sets reproduced their prior error exactly.
+The eight 8K visits involving an FP16 exchange accounted for most of
+the drop. Visits with only K4/K6 swaps reduced their combined error by
+0.003%. This grouping is descriptive. A visit can include both kinds
+of exchange, and visits within the same prompt share a token history.
+
+At decision 33 in the previously identified booking example, the logit
+margin for the correct time was +0.09866 with FP16 KV, −0.31612 with
+`k46-out` and −0.30499 with `k46-tie`. The smaller error still left
+18:25 ahead of the expected 18:20.
+
+### Free generation with the tie rule
+
+The first two sets used the hash-checked FP16 and `k46-out` controls
+from the prior study. The 48 existing blind grades covered every distinct
+prose response on its own task with the same rubric and fields. The
+six-arm CLI reproduced the decoded texts, field judgments and scores.
+Every generation stopped within its limit. Fixes and losses compare
+against FP16 KV at the same weight precision.
+
+| Weights | KV | Correct / 24 | Correct / 38 | Fixed / lost | Facts / 64 | Identical to FP16 KV / 62 |
+|---|---|---:|---:|---:|---:|---:|
+| BF16 | FP16 | 19 | 21 | — | 51 | 62 |
+| BF16 | k46-out | 19 | 21 | 0 / 0 | 51 | 56 |
+| BF16 | k46-tie | 19 | 21 | 0 / 0 | 51 | 55 |
+| Q4_K_M | FP16 | 17 | 21 | — | 51 | 62 |
+| Q4_K_M | k46-out | 17 | 21 | 2 / 2 | 50 | 50 |
+| Q4_K_M | k46-tie | 17 | 21 | 2 / 2 | 50 | 50 |
+
+On Q4_K_M the tie rule changed 59 of the 62 maps and reproduced every
+`k46-out` sequence. Both packed policies fixed the cue count (6 to 3)
+and restored the free fare in the ferry summary. Both lost the statement
+that other wings stayed open in the clinic summary and gave the wrong
+booking setup time. The aggregate score of 38/62 hides these two losses.
+With BF16 weights the tie rule changed 58 maps and one answer versus
+`k46-out`. The clinic answer changed "confirmatory result" to
+"confirmatory sample" and retained all four required facts.
+
+Both packed variants reproduced the six FP16-KV token sequences at 8K
+for each weight type. All six runs scored 3/6. The 8K variants extend
+earlier tasks and are excluded from the 62-task denominator.
+
+### Additional holdout
+
+For 12 new English tasks we generated all six arms from scratch after
+freezing the questions and answer keys. The three families had four
+variants each, with the required facts in the compressed prefix. Each
+arm processed the same 26,063 input tokens and stopped naturally. Every
+arm got the same seven answers right, including two clock updates, one
+crate ordering and all four coach updates. No errors were fixed or introduced
+on this set. All 12 maps changed under both weight types versus
+`k46-out`. The Q4_K_M token sequences matched FP16 KV in all 12 cases.
+On BF16, `k46-tie` differed from FP16 KV on a space in a wrong crate
+answer and on a clock rollover. It returned 23:57 where both FP16
+and `k46-out` returned 23:46. The correct time was 00:17.
+
+Across the 74 distinct prompts each Q4_K_M arm scored 45/74 and each
+BF16 arm scored 47/74. Relative to `k46-out`, the tie rule preserved
+74/74 Q4_K_M and 72/74 BF16 token sequences. Only twelve tasks were
+new to this comparison and they share three templates. Equal totals
+cannot establish equivalence or exclude rare regressions.
+
+### Timing the tie rule
+
+The M2 Max runs used Q4_K_M weights, the same queued decoder, 32 warmup
+steps and four measured 64-token continuations per process. FP16 used
+the archived control binary. We required three new GPU load samples
+at or below 10% before each process and repetition. The fastest complete
+repetition had to reach 1,370 MHz, 70% coverage and 70% GPU utilization.
+The first `k46-out` series at each length had no eligible repetitions.
+We kept those traces, added 60 seconds of idle time before each retry,
+and retained the same frequency and utilization filters. Conversion time
+includes first use of the scoring pipelines and is outside decode timing.
+
+| Length | Mode | KV MiB | Eligible | Best tok/s | MHz | GPU busy | vs FP16 | Conversion s |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 4K | FP16 | 145.69 | 3/4 | 72.85 | 1,386.3 | 93.9% | — | 0 |
+| 4K | k46-tie | 73.38 | 4/4 | 69.11 | 1,398.0 | 100.0% | −5.14% | 0.363 |
+| 4K | k46-out, retry | 73.38 | 2/4 | 68.73 | 1,384.5 | 100.0% | −5.66% | 0.199 |
+| 16K | FP16 | 577.69 | 3/4 | 62.64 | 1,385.7 | 100.0% | — | 0 |
+| 16K | k46-tie | 216.23 | 3/4 | 65.65 | 1,374.9 | 98.6% | +4.81% | 1.350 |
+| 16K | k46-tie, reverse | 216.23 | 1/4 | 66.70 | 1,382.0 | 100.0% | +4.88% | 1.603 |
+| 16K | FP16, reverse | 577.69 | 3/4 | 63.59 | 1,371.2 | 97.9% | — | 0 |
+| 16K | k46-out, retry | 216.23 | 4/4 | 67.61 | 1,375.6 | 99.5% | +6.32% | 0.670 |
+
+The `k46-out` percentages use the best qualifying FP16 result at each
+length. Both retries reproduced their initial packed stream, logits
+and continuation exactly. They matched FP16 KV on 64/64 successors
+and 16/16 held-out choices. The `k46-tie` percentages compare within
+each pair. At 16K the second pair ran the packed cache first. Both pairs matched
+on all 64 generated successors and 16 held-out top choices. Each mode
+reproduced its own logits byte for byte across runs. The packed map and
+stream digests also matched. At 4K the tie rule matched all 64 and 16
+choices as well. Its mean KL versus FP16 KV was 0.00008198 nats at 4K
+and 0.00006048 at 16K. At 16K each pair saved about 47 ms for 64 tokens,
+well below the measured conversion cost. The 4K difference of 0.38 tok/s
+between packed modes is smaller than their within-series variation.
+At 16K the best qualifying `k46-out` pass was 0.92 tok/s faster than
+the best `k46-tie` pass with the same size of cache. The tie rule cost
+0.68–0.93 s more to convert on these runs. These timings include pipeline
+startup and give no isolated measurement of the second scorer.
+
+### Decision on early queries
+
+Keep `k46-tie` opt-in. Retain FP16 KV by default and `k46-out` as the
+simpler packed reference. The tie rule fits the measured steady KV budget
+and avoids the larger error from spreading all eight queries. It still
+fails the no-regression criterion against FP16 KV with Q4_K_M weights.
+The extra scoring pass did not fix either known error.
 
 ## Reproduce
 
@@ -865,6 +1048,40 @@ must differ between `fp16` and `k46-first-spread`. For the six 8K cases,
 keep `--spread` and omit `--full` and the margin case IDs. Time the
 combined mode using `--decode=queued --warmup` against `fp16` as above.
 
+### Reproduce the early-query comparison
+
+Use the builds and guard above. Repeat the six arms with `prepare`,
+`prepare-fresh` and `prepare-8k`. For the separate twelve-task set use
+`python3 -B "$s/k6_tie_holdout.py" "$d" "$DORY2_TOKENIZER"` to create
+the directory in place of the prepare command. It uses four variants
+each of clock arithmetic, crate ordering and dispatch updates. All
+evidence must appear exactly once before the dense suffix.
+
+```sh
+python3 -B -m unittest k6_tie_audit_test k6_tie_holdout_test
+DORY2_GPU_TESTS=1 DORY2_K6_CAPACITY=1 DORY2_K6_CAPACITY_POLICY=k46-tie \
+  crystal spec --release --link-flags="$link" spec/dory2_k6_pages_capacity_spec.cr
+d="$RUN/tie"
+python3 -B "$s/p6_quality.py" prepare-fresh "$d" "$DORY2_TOKENIZER"
+for arm in bf16 fp16 bf16-k46-out k46-out bf16-k46-tie k46-tie; do
+  case "$arm" in bf16*) model="$DORY2_GGUF" ;; *) model="$DORY2_Q4_GGUF" ;; esac
+  scripts/run_safe.sh "$RUN/p6_free" 600 21000 "$model" "$arm" \
+    "$d/inputs.jsonl" "$d/$arm.jsonl" || exit 1
+done
+python3 -B "$s/p6_quality.py" blind "$d" "$DORY2_TOKENIZER" --tie-kv
+# Grade new prose blind. Omit --verdicts for objective-only suites.
+python3 -B "$s/p6_quality.py" score "$d" "$DORY2_TOKENIZER" --tie-kv \
+  --verdicts "$d/adjudicated.json"
+scripts/run_safe.sh "$RUN/k6_output_probe" 330 21000 --tie --tie-scores --full \
+  "$DORY2_Q4_GGUF" "$d" booking_resolution_en_02 > "$RUN/tie-full.log" || exit 1
+python3 -B "$s/k6_tie_audit.py" "$RUN/tie-full.log" "$d"
+```
+
+For the six 8K variants omit `--full` and the booking case ID to replay
+up to eight decisions.
+Use the same queued benchmark as above with `fp16`, `k46-out` and
+`k46-tie` in separate processes.
+
 The earlier archive is `/opt/mldata_ssd/cogni-ml/dory2-astra/next137`.
 See `query/results.json`, `interventions.txt`, `sweep.txt`,
 `session2-{legacy,final}.log`, `length/check-6.json`, and the per-run
@@ -882,6 +1099,13 @@ The first-page and spread-query archive is
 `length/results.json`, `combined-extra.txt`, `replay-query-verified.txt`, `replay-length.txt`,
 `strata.txt`, `maps.txt`, the per-series `.audit` files, `f4a-vs-o4a.json`,
 `f16a-vs-o16a.json` and `timing-verified.txt`.
+
+The early-query archive is
+`/opt/mldata_ssd/cogni-ml/dory2-astra/next140`. See `spec2.log`, `cap1.log`,
+`probe-full1.log`, `probe-8k1.log`, `tie-audit-{query,length}.json`,
+`replay-{query,length}.txt`, `paired-error.txt`, the four dataset
+directories, `summary-all.txt`, `study-verified.txt`, `all.audit`,
+`mirror.txt`, `repeat-check.txt` and the per-series timing and clock files.
 
 The results apply to these GGUFs, prompt and tokenizer
 hashes, generation settings, policy, Metal implementation and device.

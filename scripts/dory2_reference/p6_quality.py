@@ -8,7 +8,8 @@ from collections import Counter
 from pathlib import Path
 
 from k6_pages import (OUTPUT_ARMS, PAGE_ARMS, POLICIES, QUERY_SPAN_POLICIES, SPREAD_ARMS,
-                      SPREAD_POLICIES, cold_bytes, interactions, page_transitions)
+                      SPREAD_POLICIES, TIE_ARMS, TIE_POLICIES, cold_bytes, interactions, page_transitions,
+                      validate_tie_transitions)
 
 ARMS = ('bf16', 'fp16', 'p6')
 TAIL_ARMS = (*ARMS, 'tail', 'sink')
@@ -73,7 +74,7 @@ def decode(tokenizer, row):
 
 
 def index_rows(samples, rows, arm):
-    if arm not in (*TAIL_ARMS, *NATIVE_ARMS[2:], *OUTPUT_ARMS, *SPREAD_ARMS) or not samples or len(samples) != len(rows):
+    if arm not in (*TAIL_ARMS, *NATIVE_ARMS[2:], *OUTPUT_ARMS, *SPREAD_ARMS, *TIE_ARMS) or not samples or len(samples) != len(rows):
         raise ValueError(f'incomplete or unknown arm {arm}')
     indexed = {}
     for sample, row in zip(samples, rows):
@@ -96,9 +97,12 @@ def index_rows(samples, rows, arm):
             policy = arm.removeprefix('bf16-')
             size = cold_bytes(policy, cold, n + sample['max_new'] - 1, row.get('page_modes'))
             metadata.update(packed_cold_bytes=size)
-            if policy in QUERY_SPAN_POLICIES:
+            if policy in (*QUERY_SPAN_POLICIES, *TIE_POLICIES):
                 query_span = 1024 - sample['holdout'] if policy in SPREAD_POLICIES else 8
                 metadata.update(query_span=query_span)
+                if policy == 'k46-tie':
+                    metadata.update(early_query_span=1024 - sample['holdout'] - 8,
+                                    early_query_rows=8)
         elif arm in ('k6', 'bf16-k6'):
             # A partial final page still occupies all eight head records in every slot.
             metadata.update(packed_cold_bytes=((cold + 63) // 64) * 9 * 8 * 13824)
@@ -111,6 +115,9 @@ def index_rows(samples, rows, arm):
         if case in indexed or n <= HOT + sink or any(
                 type(row.get(k)) is not type(v) or row[k] != v for k, v in metadata.items()):
             raise ValueError(f'{arm} {case}: mismatched run')
+        if arm.removeprefix('bf16-') != 'k46-tie' and (
+                'early_query_span' in row or 'early_query_rows' in row):
+            raise ValueError(f'{arm} {case}: stale early query metadata')
         ids = row['ids']
         if (not isinstance(ids, list) or not 0 < len(ids) <= sample['max_new']
                 or any(type(i) is not int or not 0 <= i < 131072 for i in ids)
@@ -143,25 +150,7 @@ def manifest(root, tokenizer_path):
             (root / 'inputs.jsonl', root / 'keys.jsonl', tokenizer_path)}
 
 
-def prepare(root, tokenizer, tokenizer_path, extended=False, fresh=False):
-    if fresh:
-        import p6_fresh
-        import p6_fresh_prose
-
-        tasks = p6_fresh.tasks(tokenizer) + p6_fresh_prose.tasks(tokenizer)
-        expected_size = 24
-    else:
-        import p6_tasks
-        import p6_prose
-
-        tasks = p6_tasks.tasks(tokenizer, extended=extended)
-        if not extended:
-            tasks.extend(p6_prose.tasks(tokenizer))
-        expected_size = 6 if extended else 38
-    if (len(tasks) != expected_size
-            or sum(t['kind'] == 'rubric' for t in tasks) != (0 if extended else 8)
-            or any(len({t[k] for t in tasks}) != len(tasks) for k in ('id', 'prompt'))):
-        raise ValueError('unexpected task inventory')
+def write_tasks(root, tokenizer, tokenizer_path, tasks, extended=False):
     samples = []
     for task in tasks:
         text = chat(task['prompt'])
@@ -183,6 +172,28 @@ def prepare(root, tokenizer, tokenizer_path, extended=False, fresh=False):
                 print(json.dumps(row, ensure_ascii=False), file=f)
     dump(root / 'manifest.json', manifest(root, tokenizer_path))
     print(f"{len(samples)} prompts, {sum(len(s['ids']) for s in samples)} input tokens per arm")
+
+
+def prepare(root, tokenizer, tokenizer_path, extended=False, fresh=False):
+    if fresh:
+        import p6_fresh
+        import p6_fresh_prose
+
+        tasks = p6_fresh.tasks(tokenizer) + p6_fresh_prose.tasks(tokenizer)
+        expected_size = 24
+    else:
+        import p6_tasks
+        import p6_prose
+
+        tasks = p6_tasks.tasks(tokenizer, extended=extended)
+        if not extended:
+            tasks.extend(p6_prose.tasks(tokenizer))
+        expected_size = 6 if extended else 38
+    if (len(tasks) != expected_size
+            or sum(t['kind'] == 'rubric' for t in tasks) != (0 if extended else 8)
+            or any(len({t[k] for t in tasks}) != len(tasks) for k in ('id', 'prompt'))):
+        raise ValueError('unexpected task inventory')
+    write_tasks(root, tokenizer, tokenizer_path, tasks, extended=extended)
 
 
 def collect(root, tokenizer, tokenizer_path, arms=ARMS):
@@ -221,16 +232,23 @@ def collect(root, tokenizer, tokenizer_path, arms=ARMS):
                                candidates=[candidates[k] for k in sorted(candidates)]))
         result = dict(id=case, family=task['family'], expected=task['expected'],
                       kind=task['kind'], language=task['language'], outputs=outputs)
-        if arms in (PAGE_ARMS, OUTPUT_ARMS, SPREAD_ARMS):
+        if arms in (PAGE_ARMS, OUTPUT_ARMS, SPREAD_ARMS, TIE_ARMS):
             if arms == SPREAD_ARMS:
                 policies = ('k46-out', *QUERY_SPAN_POLICIES)
             elif arms == OUTPUT_ARMS:
                 policies = ('k46', 'k46-q', 'k46-out')
+            elif arms == TIE_ARMS:
+                policies = ('k46-out', 'k46-tie')
             else:
                 policies = ('k46', 'k46-q')
             for policy in policies:
                 result.setdefault('pages_bf16_to_q4', {})[policy] = page_transitions(
                     runs['bf16-' + policy][case]['page_modes'], runs[policy][case]['page_modes'])
+            if arms == TIE_ARMS:
+                result['pages_bf16_k46_out_to_tie'] = validate_tie_transitions(
+                    runs['bf16-k46-out'][case]['page_modes'], runs['bf16-k46-tie'][case]['page_modes'])
+                result['pages_k46_out_to_tie'] = validate_tie_transitions(
+                    runs['k46-out'][case]['page_modes'], runs['k46-tie'][case]['page_modes'])
         results.append(result)
     return results, review
 
@@ -287,6 +305,8 @@ def score(results, review, grades, arms=ARMS):
 
 
 def selected_arms(args):
+    if getattr(args, 'tie_kv', False):
+        return TIE_ARMS
     if args.spread_kv:
         return SPREAD_ARMS
     if args.output_kv:
@@ -314,6 +334,7 @@ def main():
     modes.add_argument('--page-kv', action='store_true', help='cross BF16 and Q4_K_M weights with native page policies')
     modes.add_argument('--output-kv', action='store_true', help='also compare output-weight-selected pages with BF16 and Q4_K_M weights')
     modes.add_argument('--spread-kv', action='store_true', help='compare matched output-query and first-page-priority policies')
+    modes.add_argument('--tie-kv', action='store_true', help='compare output scoring with the early-query tie-break policy')
     args = parser.parse_args()
     arms = selected_arms(args)
     root = args.directory
@@ -329,8 +350,11 @@ def main():
     if review and (not args.verdicts or parse((root / 'review.json').read_text()) != review):
         parser.error('supply verdicts for the current blinded review')
     totals = score(results, review, parse(args.verdicts.read_text()) if args.verdicts else {}, arms)
-    if args.page_kv or args.output_kv or args.spread_kv:
-        if args.spread_kv:
+    if args.page_kv or args.output_kv or args.spread_kv or args.tie_kv:
+        if args.tie_kv:
+            policies = ('k46-out', 'k46-tie')
+            page_policies = policies
+        elif args.spread_kv:
             policies = ('k46-out', *QUERY_SPAN_POLICIES)
             page_policies = policies
         elif args.output_kv:
@@ -346,6 +370,15 @@ def main():
             for row in results:
                 transitions.update(row['pages_bf16_to_q4'][policy])
             totals['pages_bf16_to_q4'][policy] = dict(transitions)
+        if args.tie_kv:
+            transitions = Counter()
+            for row in results:
+                transitions.update(row['pages_bf16_k46_out_to_tie'])
+            totals['pages_bf16_k46_out_to_tie'] = dict(transitions)
+            transitions = Counter()
+            for row in results:
+                transitions.update(row['pages_k46_out_to_tie'])
+            totals['pages_k46_out_to_tie'] = dict(transitions)
     dump(root / 'results.json', dict(summary=totals, cases=results))
     print(json.dumps(totals, indent=2))
 

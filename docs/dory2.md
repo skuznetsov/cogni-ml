@@ -959,7 +959,10 @@ the dense suffix. On the 24-task Q4_K_M test it fixed one answer and
 lost another relative to FP16 KV. The subsequent
 [first-page and distributed-query test](dory2_k6_pages.md#first-page-protection-and-distributed-calibration)
 found higher attention error with eight evenly spaced queries at the
-same memory budget. The CLI continues to use FP16 KV.
+same memory budget. The [early-query tie rule](dory2_k6_pages.md#early-queries-at-close-cutoffs)
+retains all eight recent queries and lets earlier queries resolve
+close page scores. It preserved the booking error on Q4_K_M.
+The CLI continues to use FP16 KV.
 
 ### Adaptive P8-tail decode on Metal
 

@@ -5,13 +5,15 @@ from collections import Counter
 QUERY_SPAN_POLICIES = ('k46-first', 'k46-spread', 'k46-first-spread')
 FIRST_POLICIES = ('k46-first', 'k46-first-spread')
 SPREAD_POLICIES = ('k46-spread', 'k46-first-spread')
-POLICIES = ('k46', 'k46-control', 'k6-guard', 'k46-q', 'k46-out', *QUERY_SPAN_POLICIES)
+TIE_POLICIES = ('k46-tie',)
+POLICIES = ('k46', 'k46-control', 'k6-guard', 'k46-q', 'k46-out', *QUERY_SPAN_POLICIES, *TIE_POLICIES)
 PAGE_ARMS = ('bf16', 'fp16', 'bf16-k6', 'k6', 'bf16-k46', 'bf16-k46-q',
              'k46', 'k46-control', 'k6-guard', 'k46-q')
 OUTPUT_ARMS = (*PAGE_ARMS, 'bf16-k46-out', 'k46-out')
 SPREAD_ARMS = ('bf16', 'fp16', 'bf16-k46-out', 'k46-out',
                'bf16-k46-first', 'k46-first', 'bf16-k46-spread', 'k46-spread',
                'bf16-k46-first-spread', 'k46-first-spread')
+TIE_ARMS = ('bf16', 'fp16', 'bf16-k46-out', 'k46-out', 'bf16-k46-tie', 'k46-tie')
 
 
 def cold_bytes(policy, cold, context, modes):
@@ -52,6 +54,14 @@ def page_transitions(bf16, q4):
     for left, right in zip(bf16, q4, strict=True):
         counts.update(f'{a}->{b}' for a, b in zip(left, right, strict=True))
     return dict(counts)
+
+
+def validate_tie_transitions(k46_out, k46_tie):
+    """Require a tie-only refinement to avoid direct 4-bit/16-bit jumps."""
+    transitions = page_transitions(k46_out, k46_tie)
+    if transitions.get('4->16', 0) or transitions.get('16->4', 0):
+        raise ValueError('k46-tie cannot jump directly between 4-bit and 16-bit pages')
+    return transitions
 
 
 def interactions(rows, policies=('k6', 'k46')):

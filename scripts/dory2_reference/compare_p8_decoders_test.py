@@ -64,6 +64,31 @@ class NativeKVTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'first-page priority'):
             comparison.check_candidate(invalid)
 
+    def test_tie_policy_requires_both_fresh_query_spans_and_metadata(self):
+        from k6_pages import cold_bytes
+
+        modes = [[16] + [6] * 11 + [4] * 52] * 9
+        cold, prefix, context = 512, 1520, 1616
+        hot = 9 * (context - cold) * 4096
+        info = dict(mode='k46-tie', cold=cold, prefix=prefix, context=context,
+                    kv_bytes=hot + cold_bytes('k46-tie', cold, context, modes),
+                    wide_pages=[], page_modes=modes, query_rows=8, query_span=8,
+                    early_query_rows=8, early_query_span=prefix - cold - 8)
+        comparison.check_candidate(info)
+        for change in (dict(query_rows=7), dict(query_span=9), dict(early_query_rows=7),
+                       dict(early_query_span=prefix - cold - 7), dict(early_query_span=None)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                comparison.check_candidate(dict(info, **change))
+        for field in ('query_span', 'early_query_rows', 'early_query_span'):
+            incomplete = dict(info)
+            incomplete.pop(field)
+            with self.subTest(missing=field), self.assertRaises(ValueError):
+                comparison.check_candidate(incomplete)
+
+        output = dict(info, mode='k46-out', early_query_rows=8, early_query_span=1000)
+        with self.assertRaisesRegex(ValueError, 'Unexpected early query metadata'):
+            comparison.check_candidate(output)
+
 
 class TimingTest(unittest.TestCase):
     def test_real_clock_windows_cannot_be_swapped(self):

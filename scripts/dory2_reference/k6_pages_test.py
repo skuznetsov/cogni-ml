@@ -3,8 +3,16 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from k6_pages import OUTPUT_ARMS, PAGE_ARMS, SPREAD_ARMS, cold_bytes, interactions, page_transitions
+from k6_pages import (OUTPUT_ARMS, PAGE_ARMS, SPREAD_ARMS, TIE_ARMS, cold_bytes,
+                      interactions, page_transitions, validate_tie_transitions)
 from p6_quality import collect, index_rows, manifest, prompt_hash, score, selected_arms
+
+SCRATCH = Path('/opt/mldata_ssd/cogni-ml/dory2-astra/next140')
+
+
+def temporary_directory():
+    SCRATCH.mkdir(parents=True, exist_ok=True)
+    return tempfile.TemporaryDirectory(dir=SCRATCH)
 
 
 class PageTest(unittest.TestCase):
@@ -21,11 +29,12 @@ class PageTest(unittest.TestCase):
                                       'bf16-k46-first-spread', 'k46-first-spread'))
         self.assertEqual(selected_arms(type('Args', (), dict(output_kv=False, page_kv=False,
                                                              native_kv=False, tails=False, spread_kv=True))()), SPREAD_ARMS)
+        self.assertEqual(selected_arms(type('Args', (), dict(tie_kv=True))()), TIE_ARMS)
 
     def test_capacity_and_matching_control(self):
         # 512 rows have eight pages in each of eight heads.
         visit = [16] + [6] * 11 + [4] * 52
-        for policy in ('k46', 'k46-control', 'k46-q', 'k46-out', 'k46-first',
+        for policy in ('k46', 'k46-control', 'k46-q', 'k46-out', 'k46-tie', 'k46-first',
                        'k46-spread', 'k46-first-spread'):
             expected = 9 * (64 * 4 + 32768 + 11 * 13824 + 52 * 9728)
             self.assertEqual(cold_bytes(policy, 512, 1600, [visit] * 9), expected)
@@ -49,6 +58,8 @@ class PageTest(unittest.TestCase):
                 cold_bytes('k46-first', 512, 1600, [bad] * 9)
             # Spread alone retains the same quota but does not prioritize page one.
             cold_bytes('k46-spread', 512, 1600, [bad] * 9)
+            # Tie-only refinement also leaves the original page order eligible.
+            cold_bytes('k46-tie', 512, 1600, [bad] * 9)
 
     def test_full_capacity_and_real_decoder_metadata(self):
         from compare_p8_decoders import check_candidate
@@ -98,6 +109,15 @@ class PageTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 page_transitions(left, wrong)
 
+    def test_tie_refinement_rejects_direct_four_to_sixteen_jump(self):
+        output = [16] + [6] * 11 + [4] * 52
+        tied = [6, 16] + [6] * 10 + [4] * 52
+        self.assertEqual(validate_tie_transitions([output] * 9, [tied] * 9),
+                         {'16->6': 9, '6->16': 9, '6->6': 90, '4->4': 468})
+        direct_jump = [4] * 52 + [6] * 11 + [16]
+        with self.assertRaisesRegex(ValueError, 'cannot jump directly'):
+            validate_tie_transitions([output] * 9, [direct_jump] * 9)
+
     def test_interactions_expose_cancellation_and_sign(self):
         def case(key, a, b, c, d):
             outcomes = {'bf16': a, 'bf16-k6': b, 'fp16': c, 'k6': d, 'bf16-k46': a, 'k46': c}
@@ -133,7 +153,7 @@ class PageTest(unittest.TestCase):
             'moved': [4] * 52 + [6] * 11 + [16],
             'guard': [16] + [6] * 63,
         }
-        with tempfile.TemporaryDirectory() as tmp:
+        with temporary_directory() as tmp:
             root = Path(tmp) / 'runs'
             root.mkdir()
             tokenizer_path = Path(tmp) / 'tokenizer.json'
@@ -178,7 +198,7 @@ class PageTest(unittest.TestCase):
                     language='en', prompt='test')
         normal = [16] + [6] * 11 + [4] * 52
         moved = [4] * 52 + [6] * 11 + [16]
-        with tempfile.TemporaryDirectory() as tmp:
+        with temporary_directory() as tmp:
             root = Path(tmp) / 'runs'
             root.mkdir()
             tokenizer_path = Path(tmp) / 'tokenizer.json'
@@ -219,6 +239,69 @@ class PageTest(unittest.TestCase):
                 recorded['query_span'] = 9 if policy == 'k46-first' else 1022
                 with self.subTest(policy=policy, wrong_span=recorded['query_span']), self.assertRaisesRegex(ValueError, 'mismatched run'):
                     index_rows([sample], [recorded], policy)
+
+    def test_tie_group_validates_early_query_metadata_and_reports_transitions(self):
+        class Tokens:
+            def decode(self, ids, skip_special_tokens):
+                return ','.join(map(str, ids))
+
+        ids = [1001] * 1536
+        sample = dict(id='tie_sample', ids=ids, max_new=2, eos=True, holdout=1)
+        task = dict(id='tie_sample', family='objective', expected=[], kind='list',
+                    language='en', prompt='test')
+        output = [16] + [6] * 11 + [4] * 52
+        tied = [6, 16] + [6] * 10 + [4] * 52
+        with temporary_directory() as tmp:
+            root = Path(tmp) / 'runs'
+            root.mkdir()
+            tokenizer_path = Path(tmp) / 'tokenizer.json'
+            tokenizer_path.write_text('fixture')
+            for name, rows in (('inputs', [sample]), ('keys', [task])):
+                (root / f'{name}.jsonl').write_text(json.dumps(rows[0]) + '\n')
+            (root / 'manifest.json').write_text(json.dumps(manifest(root, tokenizer_path)))
+            for arm in TIE_ARMS:
+                policy = arm.removeprefix('bf16-')
+                cold = 0 if arm in ('bf16', 'fp16') else len(ids) - 1024
+                visit = tied if policy == 'k46-tie' else output
+                modes = [visit] * 9
+                packed = cold_bytes(policy, cold, len(ids) + 1, modes) if cold else 0
+                row = dict(id=sample['id'], arm=arm, ids=[11], prompt_tokens=len(ids),
+                           cold_rows=cold, packed_cold_bytes=packed, page_modes=modes,
+                           prompt_sha256=prompt_hash(ids), holdout=1, max_new=2, eos=True)
+                if policy == 'k46-tie':
+                    row.update(query_span=8, early_query_span=1015, early_query_rows=8)
+                (root / f'{arm}.jsonl').write_text(json.dumps(row) + '\n')
+
+            results, review = collect(root, Tokens(), tokenizer_path, TIE_ARMS)
+            self.assertEqual(review, [])
+            self.assertEqual(set(results[0]['pages_bf16_to_q4']), {'k46-out', 'k46-tie'})
+            self.assertEqual(results[0]['pages_bf16_k46_out_to_tie'],
+                             validate_tie_transitions([output] * 9, [tied] * 9))
+            self.assertEqual(results[0]['pages_k46_out_to_tie'],
+                             validate_tie_transitions([output] * 9, [tied] * 9))
+            totals = score(results, review, {}, TIE_ARMS)
+            self.assertIn('k46-tie_vs', totals['all'])
+            self.assertEqual(interactions(results, ('k46-out', 'k46-tie'))['k46-tie']['arms'],
+                             ('bf16', 'bf16-k46-tie', 'fp16', 'k46-tie'))
+
+            recorded = json.loads((root / 'k46-tie.jsonl').read_text())
+            for change in (dict(query_span=9), dict(early_query_span=1014),
+                           dict(early_query_rows=7)):
+                bad = dict(recorded, **change)
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'mismatched run'):
+                    index_rows([sample], [bad], 'k46-tie')
+            stale = dict(recorded)
+            stale.pop('early_query_rows')
+            with self.assertRaisesRegex(ValueError, 'mismatched run'):
+                index_rows([sample], [stale], 'k46-tie')
+
+            direct_jump = [4] * 52 + [6] * 11 + [16]
+            bf16_path = root / 'bf16-k46-tie.jsonl'
+            bf16_row = json.loads(bf16_path.read_text())
+            bf16_row['page_modes'] = [direct_jump] * 9
+            bf16_path.write_text(json.dumps(bf16_row) + '\n')
+            with self.assertRaisesRegex(ValueError, 'cannot jump directly'):
+                collect(root, Tokens(), tokenizer_path, TIE_ARMS)
 
 
 if __name__ == '__main__':

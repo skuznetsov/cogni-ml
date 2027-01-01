@@ -53,6 +53,23 @@ require "spec"
       @page_query_hits.fill(8)
     end
 
+    def seed_tie_queries!(hot_rows : Int32) : Nil
+      position = @position
+      @position = 0
+      begin
+        capture_tie_queries!(position, hot_rows)
+      ensure
+        @position = position
+      end
+      ML::Metal::Dispatch.execute_blit do |blit|
+        (@page_queries + @early_queries).each do |view|
+          blit.fill_buffer(view.buffer, 0_u8, 0, view.size.to_i32)
+        end
+      end
+      @page_query_hits.fill(8)
+      @early_query_hits.fill(8)
+    end
+
     def slot_for_test(index : Int32) : K6CapacityView
       @kv[index]
     end
@@ -127,7 +144,11 @@ require "spec"
         non_kv_baseline.should be >= 0_i64
         live_before = ML::MetalBuffer.stats[:live_bytes]
 
-        session.seed_page_queries!(K6CapacityPlan.spread_policy?(policy) ? hot_rows : 8) if K6CapacityPlan.output_policy?(policy)
+        if K6CapacityPlan.tie_policy?(policy)
+          session.seed_tie_queries!(hot_rows)
+        elsif K6CapacityPlan.output_policy?(policy)
+          session.seed_page_queries!(K6CapacityPlan.spread_policy?(policy) ? hot_rows : 8)
+        end
         session.freeze_k6_pages!(hot_rows, policy)
         # The live allocation counter records requested buffer sizes, independent
         # of device alignment and the driver's deferred release of retired buffers.

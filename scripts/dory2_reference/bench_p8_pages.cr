@@ -86,7 +86,7 @@ while (arg = ARGV.first?) && arg.starts_with?("--")
   end
   ARGV.shift
 end
-raise "Usage: bench_p8_pages [--decode=scalar|sparse|queued|queued-dense] [--length=N] [--warmup] fp16|p8|p8-tail|k6|k46|k46-q|k46-out|k46-first|k46-spread|k46-first-spread|k46-control|k6-guard|pagesN|uniformN|projectedN|massN|hybridNxR|spreadNxR|queryNxR IDS_FILE NEW_DIR [REPS] [STEPS] [ALTERNATE_IDS ...]" unless ARGV.size >= 3
+raise "Usage: bench_p8_pages [--decode=scalar|sparse|queued|queued-dense] [--length=N] [--warmup] fp16|p8|p8-tail|k6|k46|k46-q|k46-out|k46-tie|k46-first|k46-spread|k46-first-spread|k46-control|k6-guard|pagesN|uniformN|projectedN|massN|hybridNxR|spreadNxR|queryNxR IDS_FILE NEW_DIR [REPS] [STEPS] [ALTERNATE_IDS ...]" unless ARGV.size >= 3
 mode, path, folder = ARGV.first(3)
 page_mode = Dory::K6PagePlan::POLICIES.includes?(mode)
 raise "Expected a page-aligned evaluation length" unless length.in?(4096..Dory::Session::MAX_CONTEXT) && length % 32 == 0
@@ -97,6 +97,7 @@ reps = ARGV[3]?.try(&.to_i) || 0
 steps = ARGV[4]?.try(&.to_i) || 128
 reconstruction = 0
 query_weighted = mode.starts_with?("query")
+tie_policy = Dory::K6PagePlan.tie_policy?(mode)
 key_ranking = if mode.starts_with?("mass")
                 Dory::PagedP8KeyRanking::SquaredProbability
               elsif mode.starts_with?("projected")
@@ -166,8 +167,12 @@ begin
                 plans = session.wide_pages
                 token
               else
-                query_span = Dory::K6PagePlan.spread_policy?(mode) ? prefix - cold : 8
-                session.capture_page_queries!(prefix, query_span) if Dory::K6PagePlan.query_policy?(mode) && session.is_a?(Dory::K6Session)
+                if tie_policy && session.is_a?(Dory::K6Session)
+                  session.capture_tie_queries!(prefix, HOT)
+                elsif Dory::K6PagePlan.query_policy?(mode) && session.is_a?(Dory::K6Session)
+                  query_span = Dory::K6PagePlan.spread_policy?(mode) ? prefix - cold : 8
+                  session.capture_page_queries!(prefix, query_span)
+                end
                 token = session.append(prompt)
                 if session.is_a?(Dory::P8Session)
                   freeze = Time.instant
@@ -252,7 +257,8 @@ begin
                 decoded_sha256: cold_sha, packed_sha256: packed_sha, kv_bytes: bytes, wide_pages: plans, first: first, greedy: greedy,
                 selection_seconds: selection_seconds, freeze_seconds: freeze_seconds,
                 prefill_plus_freeze_seconds: total_seconds, timings: timings}
-      File.write(File.join(folder, "result.json"), result.to_json)
+      output = tie_policy ? result.merge(early_query_rows: 8, early_query_span: HOT - 8) : result
+      File.write(File.join(folder, "result.json"), output.to_json)
     ensure
       session.close
     end

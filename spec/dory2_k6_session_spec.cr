@@ -8,6 +8,14 @@ require "spec"
     def capture_counts
       @page_query_hits.dup
     end
+
+    def early_capture_counts
+      @early_query_hits.dup
+    end
+
+    def capture_bounds
+      {@page_query_start, @page_query_span, @early_query_start, @early_query_span}
+    end
   end
 
   describe ML::Dory2::Metal::QueuedK6Session do
@@ -121,17 +129,57 @@ require "spec"
             expect_raises(ArgumentError, /span/) { split.freeze_k6_pages!(39, "k46-first-spread") }
             split.page_modes.should be_empty
             split.logits.should eq(dense_logits)
+
+            split.reset
+            expect_raises(ArgumentError, /16 hot rows/) { split.capture_tie_queries!(561, 15) }
+            split.capture_tie_queries!(561, 40)
+            split.capture_bounds.should eq({553, 8, 521, 32})
+            early_positions = [521, 525, 529, 534, 538, 543, 547, 552]
+            final_positions = [553, 554, 555, 556, 557, 558, 559, 560]
+            early_count = 0
+            final_count = 0
+            (early_positions + final_positions).each do |position|
+              split.append(seq[split.position...position]) if split.position < position
+              split.early_capture_counts.should eq(Array.new(9, early_count))
+              split.capture_counts.should eq(Array.new(9, final_count))
+              split.append([seq[position]])
+              if position < 553
+                early_count += 1
+              else
+                final_count += 1
+              end
+              split.early_capture_counts.should eq(Array.new(9, early_count))
+              split.capture_counts.should eq(Array.new(9, final_count))
+            end
+            split_logits = split.logits
+            expect_raises(ArgumentError, /k46-tie/) { split.freeze_k6_pages!(40, "k46-out") }
+            expect_raises(IO::Error, /Incomplete/) { split.freeze_k6_pages!(40, "k46-tie") }
+            split.page_modes.should be_empty
+            split.logits.should eq(split_logits)
+
+            # Chunking changes the GEMM path. Compare with an unarmed
+            # session using exactly the same append boundaries.
+            split.reset
+            (early_positions + final_positions).each do |position|
+              split.append(seq[split.position...position]) if split.position < position
+              split.append([seq[position]])
+            end
+            split.logits.should eq(split_logits)
           ensure
             split.close
           end
-          {"k46-q", "k46-out", "k46-first", "k46-spread", "k46-first-spread"}.each do |policy|
+          {"k46-q", "k46-out", "k46-first", "k46-spread", "k46-first-spread", "k46-tie"}.each do |policy|
             projected = ML::Dory2::Metal::QueuedK6Session.new(weights, 2, 601, prepare_sparse: false)
             begin
               expect_raises(ArgumentError) { projected.capture_page_queries!(7) }
               projected.capture_page_queries!(561)
               expect_raises(IO::Error, /armed/) { projected.capture_page_queries!(561) }
               projected.reset
-              projected.capture_page_queries!(561, ML::Dory2::Metal::K6PagePlan.spread_policy?(policy) ? 40 : 8)
+              if ML::Dory2::Metal::K6PagePlan.tie_policy?(policy)
+                projected.capture_tie_queries!(561, 40)
+              else
+                projected.capture_page_queries!(561, ML::Dory2::Metal::K6PagePlan.spread_policy?(policy) ? 40 : 8)
+              end
               projected.append(Array(Int32).new(561) { |i| (i * 193 + 7) % 131072 })
               projected.logits.should eq(dense_logits)
               projected.freeze_k6_pages!(40, policy)
