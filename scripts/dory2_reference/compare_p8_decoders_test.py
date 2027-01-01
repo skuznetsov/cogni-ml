@@ -65,6 +65,20 @@ class NativeKVTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'first-page priority'):
             comparison.check_candidate(invalid)
 
+    def test_split_policy_rejects_tie_capture_or_missing_proposal(self):
+        from k6_pages import cold_bytes
+
+        modes = [[16] + [6] * 11 + [4] * 52] * 9
+        info = dict(mode='k46-split', cold=512, prefix=1520, context=1616,
+                    kv_bytes=9 * 1104 * 4096 + cold_bytes('k46-split', 512, 1616, modes),
+                    wide_pages=[], page_modes=modes, query_rows=8, query_span=8,
+                    early_query_rows=8, early_query_span=8)
+        comparison.check_candidate(info)
+        for key in ('query_rows', 'query_span', 'early_query_rows', 'early_query_span'):
+            for value in (None, 1000, 7, 8.0):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    comparison.check_candidate(dict(info, **{key: value}))
+
     def test_tie_policy_requires_both_fresh_query_spans_and_metadata(self):
         from k6_pages import cold_bytes
 

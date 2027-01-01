@@ -45,6 +45,10 @@ keep the full-context density cap, including rounding and future capacity.
 * [`k46-tie`](#early-queries-at-close-cutoffs) keeps the last eight
   queries as the primary signal and uses disjoint earlier queries only
   to resolve close scores at precision cutoffs.
+* [`k46-joint`](#joint-page-errors) scores replacements in the mixed
+  cache and tests each complete proposal on the same eight queries.
+* [`k46-split`](#disjoint-proposal-and-acceptance-queries) uses the
+  preceding eight queries for selection and the last eight for acceptance.
 * `k46-control` uses the same quotas and a fixed permutation seeded by
   visit. This is one positional control, not a distribution over random seeds.
 * `k6-guard` retains the same rescue rule but leaves every other page at
@@ -70,7 +74,7 @@ future tokens**. One visit holds 32,640 directory entries. The stream is
 | FP16 | 9,663,676,416 | 9.0000 |
 | Uniform K6/V6 | 4,098,686,976 | 3.8172 |
 | K6 with FP16 rescue | 4,186,814,976 | 3.8993 |
-| Mixed, all four selectors | 3,220,867,584 | 2.9997 |
+| Mixed K4/K6/FP16 selectors | 3,220,867,584 | 2.9997 |
 
 The planner rounds each GPU allocation to 16 KiB and reserves another
 32 KiB per visit for the host audit map (293,760 mode bytes in total).
@@ -685,7 +689,7 @@ semantic parity at that length.
 
 The opt-in `k46-tie` policy starts with the complete `k46-out` map. It
 does not prioritize page zero. On each of the nine logical visits the
-session keeps eight consecutive post-RoPE Q rows at the end of the
+session keeps eight consecutive projected Q rows at the end of the
 visible prefix. It separately captures eight earlier rows at
 `cold + floor(i * (H - 9) / 7)`, where `i = 0..7` and `H >= 16` is the
 number of visible hot rows. Both groups use the same causal Metal
@@ -869,7 +873,7 @@ The extra scoring pass did not fix either known error.
 `k46-joint` is an opt-in refinement of `k46-out`. Two page errors can
 amplify or cancel each other. Even their softmax denominators interact
 when quantized keys change the mass assigned to each page. The starting
-map, eight final causal post-RoPE queries, three query heads per KV head
+map, eight final causal projected queries, three query heads per KV head
 and dense hot suffix are identical to the reference. All nine visits
 are planned separately. Generated tokens never enter calibration.
 
@@ -1094,9 +1098,8 @@ Use `k46-joint` only for experiments. Evaluating proposed changes
 together catches destructive combinations on the calibration queries,
 but the measured improvement did not transfer to later queries.
 The two lost Q4_K_M answers also rule out a no-regression claim.
-A next test would propose the map on an earlier causal block, then
-accept it on disjoint, more recent queries, holding generation out
-of both steps.
+The following experiment separates proposal and acceptance while
+holding generation out of both steps.
 
 The local study at `/opt/mldata_ssd/cogni-ml/dory2-astra/next141`
 contains `verified82.txt` and `cohort82.txt` for the pooled comparisons,
@@ -1106,6 +1109,247 @@ contains `verified82.txt` and `cohort82.txt` for the pooled comparisons,
 `verified-results.sha256` indexes the evidence. Recheck the comparisons
 if the weights, tokenizer, prompt histories, capture schedule, quantizer,
 planner or decoder change. Device timings apply to the tested M2 Max.
+
+## Disjoint proposal and acceptance queries
+
+The opt-in `k46-split` policy tests whether a separate validation block
+reduces overfitting to the eight queries used for the page proposal.
+Let `e` be the exclusive end of prefill at freeze time. Each of the nine
+attention visits records two contiguous blocks of projected Q. Dory
+passes the Q projection directly to attention without rotary embeddings.
+
+1. Use only rows `[e-16, e-8)` to score the early seed and propose
+   changes. Both calls use a visible prefix ending at `e-8`. The Metal
+   kernels also apply each query's causal boundary inside this block.
+2. On `[e-8, e)`, evaluate the complete early seed and proposal against
+   dense attention. For each KV head, sum squared output error over
+   eight queries and its three associated Q heads. Accept the proposed
+   map for that KV head only on strict improvement. An equal or higher
+   error keeps its entire early seed. The quota of each precision per
+   KV head is unchanged by this step.
+3. Freeze the selected pages using the existing K4/V4, K6/V6 and FP16
+   layout. Calibration needs at least 16 hot rows. A freeze rejects
+   incomplete samples, a moved cold boundary or a capture armed for
+   another policy, even when the ranges happen to coincide.
+
+The validation queries have different positions but share the causal
+history of the proposal queries. They are not statistically independent.
+The held-out replay starts **after** both blocks. For each step it feeds
+the same Q4_K_M with FP16-KV token history, checks the dense prediction,
+then compares each candidate against the dense attention output at
+each visit. This measures local errors on fixed histories. Separate
+free generations measure effects that propagate through later tokens.
+
+### Isolating the change
+
+The existing `k46-out` policy uses the late block for page selection.
+Shifting selection eight tokens back changes the seed and can move
+precision between KV heads. Comparing only `k46-out` and `k46-split`
+therefore confounds this shift with the validation rule. Two probe-only
+controls use the same early seed and exact same proposal as the new
+runtime policy. `k46-early` keeps the seed. `k46-early-joint` evaluates
+the proposal on the early block itself. Comparing `k46-split` with
+`k46-early-joint` isolates the effect of changing the acceptance queries.
+
+### Calibration and later attention error
+
+On 82 distinct Q4_K_M prompts (186,111 input tokens), the audit
+reconstructed all 118,008 page/head entries across 738 visits.
+The two gates saw the same 1,522 changed head proposals. Both accepted
+680, only the early gate accepted 707, only the final gate accepted 66,
+and neither accepted 69. The other 4,382 heads had identical maps.
+On the last eight queries, accepting on the early block increased SSE
+by 0.993% versus the early seed. Accepting on the final block decreased
+it by 1.238%. That block is part of the selection procedure.
+
+On the 2,321 **subsequent** decisions, the FP16-KV histories, all-16
+zero errors, late seed maps and late seed error at every visit matched
+the previous study. The table sums squared error over decisions and
+visits. Each row uses the same histories across all four policies.
+
+| Set | Decisions | Late seed | Early seed | Early acceptance | Final acceptance |
+|---|---:|---:|---:|---:|---:|
+| 24 calibration-study prompts | 1,114 | 29,476.13 | 23,683.62 | 23,704.24 | 23,674.35 |
+| 38 original tasks | 1,009 | 18,477.10 | 17,671.48 | 17,725.87 | 17,672.45 |
+| 12 earlier holdouts | 124 | 253.84 | 241.37 | 261.49 | 238.12 |
+| 8 linked tasks | 74 | 258.81 | 200.96 | 207.81 | 202.62 |
+| All 82 | 2,321 | 48,465.88 | 41,797.43 | 41,899.42 | 41,787.54 |
+
+Compared with the late seed, split reduced total SSE by 13.779%
+(49 prompts improved, 33 worsened). Leaving out each prompt in turn
+gave changes from −16.124% to −11.657%. This aggregate weights long
+and high-error responses heavily. On the 38-task subset alone, 19
+improved and 19 worsened. Its −4.355% change can reverse sign after
+removing one prompt.
+
+Moving seed selection earlier accounted for nearly the whole decrease
+(−13.759%). Using final instead of early acceptance reduced SSE by
+0.267% on the same proposals (61 better, 18 worse, 3 tied). Against
+keeping the early seed untouched, final acceptance reduced SSE by just
+0.024%. Leaving out one prompt at a time gives −0.131% to +0.033%
+for that comparison. A reliable gain over the simpler early seed
+has not been established.
+
+The first eight available decisions per prompt gave the opposite
+result against the late seed (+3.329% over 513 decisions). In a
+follow-up diagnostic, we held the set of 37 histories longer than
+eight decisions fixed across both segments. Split raised total error
+10.238% on decisions 1–8 and lowered it 15.350% on decisions 9 onward
+(31 of 37 improved in the latter segment). These numbers describe
+where the error changed. They do not validate a runtime switching rule.
+
+### Free generation with separate query blocks
+
+The four control arms came from the preceding joint study, verified
+against their file hashes and the same inputs, GGUFs and tokenizer.
+Both split arms generated fresh greedy answers. No run reached its
+generation cap. The prior joint and late-seed token sequences were
+identical at each weight precision. The table compares each policy
+with FP16 KV at its own weight precision.
+
+| Weights | KV | Correct / 82 | Fixed / lost | Facts / 64 | Identical sequences / 82 |
+|---|---|---:|---:|---:|---:|
+| BF16 | FP16 | 52 | — | 51 | 82 |
+| BF16 | `k46-out` | 52 | 0 / 0 | 51 | 75 |
+| BF16 | `k46-split` | 52 | 0 / 0 | 51 | 74 |
+| Q4_K_M | FP16 | 50 | — | 51 | 82 |
+| Q4_K_M | `k46-out` | 50 | 2 / 2 | 50 | 70 |
+| Q4_K_M | `k46-split` | 50 | 1 / 1 | 53 | 75 |
+
+Compared with `k46-out`, split changed 14,582 page/head entries at
+Q4_K_M and 14,843 at BF16. All 82 prompts changed maps at both
+precisions. At Q4_K_M, split restored the clinic answer but lost
+the cue-count correction (6 instead of 3). The booking error persisted.
+
+The 16 prose prompts have four required facts each. We reused 47
+blinded verdicts only where the decoded answer, prompt, fields and
+rubric matched exactly. We graded eight new answers with the arm
+labels hidden and checked the results with the scoring CLI. These
+are rubric-based judgments, not independent human evaluations.
+
+With Q4_K_M, both packed policies mention the free shuttle, which
+the FP16-KV answer omitted. Unlike `k46-out`, the split policy also
+keeps the other clinic wings open. Two partial answers illustrate why
+the individual facts matter. The museum answer assigns the signed
+climate log to the correct borrower but omits two time constraints.
+The port answer correctly places the fog after the stop but loses the
+local restart detail. Counting whole answers alone hides these changes.
+
+For each Q4_K_M prompt we also stopped at the first token where any
+of FP16 KV, the late seed and split disagreed. This keeps the preceding
+tokens identical. There were 12 such divergences. On six, both packed
+variants disagreed with FP16. On the remaining six, the variant with
+the smaller local SSE matched the FP16 token three times. This small
+diagnostic gives no basis for treating lower SSE as a guarantee of
+token agreement or factual correctness.
+
+### What happens at the disputed digit
+
+On the English booking prompt, all variants produced the same first
+32 tokens. At decision 33, the correct setup time is 18:20. The
+alternative is 18:25. The margin below is the logit for 0 minus the
+logit for 5. For local SSE, each attention visit sees the dense inputs.
+For the margin, the full model propagates each variant's attention
+outputs through subsequent layers and through the shared token history.
+
+| Policy | Local SSE, all nine visits | Margin | Last digit |
+|---|---:|---:|---:|
+| FP16 KV | 0 | +0.09866 | 0 |
+| All pages FP16 | 0 | +0.09866 | 0 |
+| `k46-out` | 61.1433 | −0.31612 | 5 |
+| `k46-early` | 29.7797 | −0.75610 | 5 |
+| `k46-early-joint` | 32.3214 | −0.93427 | 5 |
+| `k46-split` | 29.9581 | −0.79634 | 5 |
+
+The split policy more than halved the local error relative to
+`k46-out` while increasing the logit advantage of the wrong digit.
+The norm treats output directions equally. The model's decision
+can be much more sensitive to some directions than to others.
+
+### Separate 8K check
+
+The six length extensions reuse earlier tasks and stay outside the
+82-prompt total. On these 49,303 input tokens the two packed variants
+matched all six FP16-KV trajectories at each weight precision. Every
+arm scored 3/6. At Q4_K_M, the first eight available decisions per
+prompt (32 total) gave SSE 30.6034 for the late seed, 25.0460 for the
+early seed, 27.2438 for early acceptance and 24.4769 for split. Split
+improved four histories versus the late seed and five versus the early
+seed. This small repeated-task result does not establish generalization
+to long prompts.
+
+### Capacity and decode
+
+The synthetic 262,144-position freeze on M2 Max kept the same page
+counts and allocation as the joint policy. After one second the device
+delta was 3,220,881,408 bytes. Adding the 293,760 raw host map bytes
+leaves 50,304 bytes below 3 GiB. This excludes the host containers,
+allocator overhead, weights and other inference buffers. Peak requested
+Metal storage above the non-KV baseline during conversion reached
+12,886,313,472 bytes (12.001 GiB). The final synthetic attention read
+had zero absolute error. The test exercises capacity with uniform data,
+not model quality on a 256K prompt.
+
+Timed runs used Q4_K_M and queued decode on a Russian 4K prompt and
+a C++ 16K prompt. Each process and repetition required three fresh GPU
+samples at or below 10% utilization. Each series had four 64-token
+intervals per policy after 32 warmup steps. The fastest interval must
+have active frequency at least 1,370 MHz and both telemetry coverage
+and utilization at least 70%. Freeze is a one-time cost from the same
+process, excluded from decode. MiB denotes requested KV buffers.
+
+| Prompt | KV | MiB | Freeze, s | Best tok/s | MHz | Mean KL vs FP16, nats |
+|---|---|---:|---:|---:|---:|---:|
+| 4K | fp16 | 145.69 | 0.000 | 75.431 | 1398.0 | 0.00000000 |
+| 4K | k46-out | 73.38 | 0.144 | 72.101 | 1398.0 | 0.00008298 |
+| 4K | k46-split | 73.38 | 0.489 | 72.697 | 1398.0 | 0.00008775 |
+| 16K | fp16 | 577.69 | 0.000 | 66.084 | 1391.3 | 0.00000000 |
+| 16K | k46-out | 216.23 | 0.632 | 70.054 | 1398.0 | 0.00005810 |
+| 16K | k46-split | 216.23 | 1.523 | 70.416 | 1398.0 | 0.00007936 |
+
+All 36 intervals qualified. The first series ran FP16, late seed,
+split at 4K, then split, late seed, FP16 at 16K, with 30 s rest
+before timing and 12 s between repetitions. A second 16K series
+reversed the order and increased rests to 55 s and 18 s. Its best
+results were 66.068, 69.720 and 69.950 tok/s respectively, all at
+1,398 MHz. The two 16K series reproduced the logits for each policy
+and the packed maps and buffers for each mixed policy.
+
+Both mixed policies matched all 64 greedy tokens and all 16 held-out
+top-1 choices against FP16 at each length. Relative to the late seed,
+split changed 658 of 3,456 page/head assignments at 4K and 2,592 of
+17,280 at 16K. Mean KL increased at both lengths.
+
+Split decoded 6.56% faster than FP16 at 16K and 3.62% slower at 4K.
+Its best 16K rate was just 0.52% above the late seed. The two mixed
+paths share decode kernels and the difference is smaller than the
+variation between the two split series. At 16K, adding the one-time
+freeze to the fastest 64-token interval gives 0.968 s for FP16,
+1.545 s for the late seed and 2.432 s for split, excluding prefill.
+A decode-only lead does not establish shorter completion time.
+
+### Decision and local evidence
+
+Keep FP16 KV as the default and `k46-out` as the packed reference.
+`k46-split` remains opt-in. The early seed is worth testing by itself
+in free generation. It accounts for most of the attention improvement
+and would skip both joint passes. A replacement must still address
+the booking counterexample and preserve the corrected facts on new
+prompts. The fixed-history early-seed probe does not test those
+free-generation outcomes.
+
+The local archive is `/opt/mldata_ssd/cogni-ml/dory2-astra/next142`.
+See `cohort-4.txt`, `paired-4.txt`, `transfer-4.json`, `agreement-4.txt`,
+`margins-4.txt`, the per-suite reviews, verdicts and `results.json`,
+and `cohort-1.txt` and `transfer-1.json` for length extensions. The
+capacity run is in `cap1.log`. See `timing-final.txt`, `all-final.audit`
+and `gpu-scope.txt` for speed, clock and idle checks. The controls in
+`next141` were generated before the split implementation at the same
+settings. The parent revision for this experiment was `d40332c2`.
+`source.sha256` records the tested files and `verified-results.sha256`
+indexes the local evidence. Recheck these findings after any change to
+the model, prompts, tokenizer, capture schedule, cache budget, scorer
+or decode path. Speeds apply only to the tested device and conditions.
 
 ## Reproduce
 
@@ -1386,3 +1630,29 @@ free-generation runs. Sum `held_out` across all nine visits at each fixed
 FP16-KV decision. For the six 8K extensions omit `--full` and pass
 `--first-eight` to the audit to check the first eight available
 decisions. Use the same queued benchmark as above with `fp16`, `k46-out` and `k46-joint`.
+
+### Reproduce the split comparison
+
+Use the same builds and idle checks. Prepare a fresh suite as above and
+replace both `k46-joint` arms with `k46-split` and `bf16-k46-split`.
+Select `--split-kv` for blind review and scoring. The two early controls
+exist only inside the fixed-history probe. No free generations for them
+are required.
+
+```sh
+PYTHONPATH="$s" python3 -B -m unittest k6_joint_audit_test k6_split_transfer_test
+DORY2_GPU_TESTS=1 DORY2_K6_CAPACITY=1 DORY2_K6_CAPACITY_POLICY=k46-split \
+  crystal spec --release --link-flags="$link" spec/dory2_k6_pages_capacity_spec.cr
+scripts/run_safe.sh "$RUN/k6_output_probe" 600 21000 --split \
+  --joint-scores "$d/scores.jsonl" --full "$DORY2_Q4_GGUF" "$d" > "$d/probe.log" || exit 1
+python3 -B "$s/k6_joint_audit.py" --split "$d/probe.log" "$d/scores.jsonl" "$d"
+python3 -B "$s/k6_split_transfer.py" --suite "$d" "$d/probe.log" "$d/scores.jsonl"
+```
+
+Repeat `--suite DIR PROBE_LOG SCORES` to pool distinct prompts. The
+transfer report reruns each audit and rejects repeated IDs or token
+hashes. With full replays it also compares decisions 1–8 and 9 onward
+for the same histories longer than eight decisions. Keep length
+extensions separate. For truncated replays omit
+`--full` and pass `--first-eight` to both Python programs. Benchmark
+`fp16`, `k46-out` and `k46-split` in separate queued processes.

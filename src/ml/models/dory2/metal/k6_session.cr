@@ -23,7 +23,8 @@ module ML::Dory2::Metal
     @early_query_start = 0
     @early_query_span = 0
     @early_query_hits = [] of Int32
-    @tie_hot_rows = 0
+    @paired_hot_rows = 0
+    @paired_kind = ""
 
     # Eight inclusive samples from [end_position - query_span, end_position).
     # Arm before the first sample. The default keeps the final eight rows.
@@ -43,23 +44,49 @@ module ML::Dory2::Metal
       @page_query_start = end_position - query_span
       @page_query_span = query_span
       @page_query_hits = Array.new(@kv.size, 0)
-      @tie_hot_rows = 0
+      @paired_hot_rows = 0
       @page_queries = fresh
+      @paired_kind = ""
     end
 
     # Capture the final eight exact consecutive queries and a second set of
     # eight evenly spread queries strictly before them in the same hot region.
     def capture_tie_queries!(end_position : Int32, hot_rows : Int32) : Nil
+      capture_query_pair!(end_position, hot_rows, "tie")
+    end
+
+    # Propose on the previous eight queries, then validate on the final eight.
+    def capture_split_queries!(end_position : Int32, hot_rows : Int32) : Nil
+      capture_query_pair!(end_position, hot_rows, "split")
+    end
+
+    private def capture_query_pair!(end_position : Int32, hot_rows : Int32, kind : String) : Nil
       ensure_live!
-      raise ArgumentError.new("Dory2 K6 tie queries require at least 16 hot rows") if hot_rows < PAGE_QUERY_ROWS * 2
+      raise ArgumentError.new("Dory2 K6 #{kind} queries require at least 16 hot rows") if hot_rows < PAGE_QUERY_ROWS * 2
       raise IO::Error.new("Dory2 K6 prefix already frozen") unless @prefixes.empty?
       raise IO::Error.new("Finish checkpoint before Dory2 query capture") if @saved_position
-      unless !@strict_prefill && @kv.size == 9 && end_position.in?(PAGE_QUERY_ROWS...@context) &&
+      unless !@strict_prefill && @kv.size == 9 && end_position.in?(PAGE_QUERY_ROWS * 2...@context) &&
              hot_rows.in?(PAGE_QUERY_ROWS * 2..end_position) && end_position - hot_rows >= @position
-        raise ArgumentError.new("Invalid Dory2 K6 tie query capture range")
+        raise ArgumentError.new("Invalid Dory2 K6 #{kind} query capture range")
       end
       raise IO::Error.new("Dory2 K6 query capture already armed") unless @page_queries.empty? && @early_queries.empty?
 
+      primary, early = allocate_page_query_pair
+      @page_query_start = end_position - PAGE_QUERY_ROWS
+      @page_query_span = PAGE_QUERY_ROWS
+      @page_query_hits = Array.new(@kv.size, 0)
+      @early_query_span = kind == "split" ? PAGE_QUERY_ROWS : hot_rows - PAGE_QUERY_ROWS
+      @early_query_start = @page_query_start - @early_query_span
+      @early_query_hits = Array.new(@kv.size, 0)
+      # At hot_rows == 16 both samplers have identical bounds. Bind the
+      # requested policy and the original cold/hot boundary independently.
+      @paired_hot_rows = hot_rows
+      @paired_kind = kind
+      @page_queries = primary
+      @early_queries = early
+    end
+
+    private def allocate_page_query_pair : Tuple(Array(View), Array(View))
       fresh = allocate_page_query_views(@kv.size * 2)
       primary = [] of View
       early = [] of View
@@ -72,16 +99,7 @@ module ML::Dory2::Metal
         fresh.each(&.buffer.release)
         raise ex
       end
-
-      @page_query_start = end_position - PAGE_QUERY_ROWS
-      @page_query_span = PAGE_QUERY_ROWS
-      @page_query_hits = Array.new(@kv.size, 0)
-      @early_query_start = end_position - hot_rows
-      @early_query_span = hot_rows - PAGE_QUERY_ROWS
-      @early_query_hits = Array.new(@kv.size, 0)
-      @tie_hot_rows = hot_rows
-      @page_queries = primary
-      @early_queries = early
+      {primary, early}
     end
 
     private def allocate_page_query_views(count : Int32) : Array(View)
@@ -145,7 +163,10 @@ module ML::Dory2::Metal
     end
 
     private def captured_early_queries(slot : Int32) : View
-      unless @tie_hot_rows >= PAGE_QUERY_ROWS * 2 &&
+      tie_capture = @paired_kind == "tie" && @paired_hot_rows >= PAGE_QUERY_ROWS * 2
+      split_capture = @paired_kind == "split" && @paired_hot_rows >= PAGE_QUERY_ROWS * 2 &&
+                      @early_query_span == PAGE_QUERY_ROWS && @early_query_start == @position - PAGE_QUERY_ROWS * 2
+      unless (tie_capture || split_capture) &&
              @early_query_start + @early_query_span == @position - PAGE_QUERY_ROWS &&
              slot.in?(0...@early_queries.size) && @early_query_hits.size == @kv.size &&
              @early_query_hits.all? { |count| count == PAGE_QUERY_ROWS }
@@ -170,7 +191,8 @@ module ML::Dory2::Metal
       @early_query_hits.clear
       @early_query_start = 0
       @early_query_span = 0
-      @tie_hot_rows = 0
+      @paired_hot_rows = 0
+      @paired_kind = ""
     end
 
     def close : Nil
@@ -184,30 +206,41 @@ module ML::Dory2::Metal
     end
 
     def freeze_k6!(hot_rows : Int32) : Nil
-      raise ArgumentError.new("Dory2 K6 tie capture requires freeze_k6_pages!") unless @early_queries.empty?
+      unless @early_queries.empty?
+        raise ArgumentError.new("Dory2 K6 #{@paired_kind} capture requires freeze_k6_pages!")
+      end
       freeze_prefix!(hot_rows, nil)
     ensure
       release_page_queries!
     end
 
     def freeze_k6_pages!(hot_rows : Int32, policy : String) : Nil
-      if K6PagePlan.tie_policy?(policy)
-        unless !@page_queries.empty? && !@early_queries.empty?
-          raise IO::Error.new("Incomplete Dory2 K6 tie query capture")
+      if K6PagePlan.tie_policy?(policy) || K6PagePlan.split_policy?(policy)
+        kind = K6PagePlan.split_policy?(policy) ? "split" : "tie"
+        if @page_queries.empty? || @early_queries.empty?
+          raise IO::Error.new("Incomplete Dory2 K6 #{kind} query capture")
         end
-        unless hot_rows == @tie_hot_rows && @page_query_span == PAGE_QUERY_ROWS &&
+        unless @paired_kind == kind
+          raise ArgumentError.new("Dory2 K6 #{kind} policy requires #{kind} query capture")
+        end
+        unless @page_query_hits.size == @kv.size && @page_query_hits.all? { |count| count == PAGE_QUERY_ROWS } &&
+               @early_query_hits.size == @kv.size && @early_query_hits.all? { |count| count == PAGE_QUERY_ROWS }
+          raise IO::Error.new("Incomplete Dory2 K6 #{kind} query capture")
+        end
+        early_span = kind == "split" ? PAGE_QUERY_ROWS : hot_rows - PAGE_QUERY_ROWS
+        unless hot_rows == @paired_hot_rows && @page_query_span == PAGE_QUERY_ROWS &&
                @page_query_start + @page_query_span == @position &&
-               @early_query_start == @position - hot_rows &&
-               @early_query_span == hot_rows - PAGE_QUERY_ROWS
-          raise ArgumentError.new("Dory2 K6 tie query capture does not match the page policy")
+               @early_query_start + @early_query_span == @page_query_start &&
+               @early_query_span == early_span
+          raise ArgumentError.new("Dory2 K6 #{kind} query capture does not match the page policy")
         end
       elsif !@early_queries.empty?
-        raise ArgumentError.new("Dory2 K6 tie query capture requires the k46-tie page policy")
+        raise ArgumentError.new("Dory2 K6 #{@paired_kind} query capture requires the k46-#{@paired_kind} page policy")
       end
       if K6PagePlan.query_policy?(policy) && hot_rows < PAGE_QUERY_ROWS
         raise ArgumentError.new("K6 calibration queries must follow the cold prefix")
       end
-      if K6PagePlan.query_policy?(policy) && !K6PagePlan.tie_policy?(policy) && !@page_queries.empty?
+      if K6PagePlan.query_policy?(policy) && @early_queries.empty? && !@page_queries.empty?
         expected_span = K6PagePlan.spread_policy?(policy) ? hot_rows : PAGE_QUERY_ROWS
         unless @page_query_span == expected_span
           raise ArgumentError.new("Dory2 K6 query span does not match the page policy")
@@ -232,7 +265,7 @@ module ML::Dory2::Metal
       plan = K6PagePlan.new(rows, @context, policy) if policy
       cold_bytes = plan ? plan.bytes : K6Prefix.bytes_for(rows)
       scratch = plan ? plan.entries.to_i64 * 8 + 32768 : sizeof(UInt32)
-      if policy && K6PagePlan.joint_policy?(policy)
+      if policy && (K6PagePlan.joint_policy?(policy) || K6PagePlan.split_policy?(policy))
         # The joint probes need the seed, replacement scores and simultaneous
         # validation output alive at their peak, as reported by the prefix.
         scratch = Math.max(scratch, K6PagesPrefix.joint_scratch_bytes(rows, @position))
@@ -267,6 +300,18 @@ module ML::Dory2::Metal
                                replacement_scores = K6PagesPrefix.joint_scores(slot, rows, @position, queries, seed)
                                proposal = plan.joint_proposal(seed, replacement_scores)
                                errors = K6PagesPrefix.joint_errors(slot, rows, @position, queries, seed, proposal)
+                               plan.joint_accept(seed, proposal, errors)
+                             elsif K6PagePlan.split_policy?(plan.policy)
+                               early_queries = captured_early_queries(index)
+                               seed_scores = K6PagesPrefix.output_scores(slot, rows, @position - PAGE_QUERY_ROWS,
+                                 early_queries, PAGE_QUERY_ROWS)
+                               seed = plan.select(index, seed_scores)
+                               replacement_scores = K6PagesPrefix.joint_scores(slot, rows,
+                                 @position - PAGE_QUERY_ROWS, early_queries, seed)
+                               proposal = plan.joint_proposal(seed, replacement_scores)
+                               validation_queries = captured_page_queries(index)
+                               errors = K6PagesPrefix.joint_errors(slot, rows, @position,
+                                 validation_queries, seed, proposal)
                                plan.joint_accept(seed, proposal, errors)
                              else
                                scores = if K6PagePlan.output_policy?(plan.policy)

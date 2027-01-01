@@ -70,6 +70,23 @@ require "spec"
       @early_query_hits.fill(8)
     end
 
+    def seed_split_queries!(hot_rows : Int32) : Nil
+      position = @position
+      @position = 0
+      begin
+        capture_split_queries!(position, hot_rows)
+      ensure
+        @position = position
+      end
+      ML::Metal::Dispatch.execute_blit do |blit|
+        (@page_queries + @early_queries).each do |view|
+          blit.fill_buffer(view.buffer, 0_u8, 0, view.size.to_i32)
+        end
+      end
+      @page_query_hits.fill(8)
+      @early_query_hits.fill(8)
+    end
+
     def slot_for_test(index : Int32) : K6CapacityView
       @kv[index]
     end
@@ -81,7 +98,25 @@ require "spec"
 
   private def k6_capacity_warm_page_pipelines(session : K6CapacityProbeSession, policy : String) : Nil
     view = session.slot_for_test(0)
-    scores = if K6CapacityPlan.joint_policy?(policy)
+    scores = if K6CapacityPlan.split_policy?(policy)
+               earlier = ML::MetalBuffer.from_array(Array.new(8 * 3072, 0_f32))
+               final = ML::MetalBuffer.from_array(Array.new(8 * 3072, 0_f32))
+               begin
+                 earlier_view = K6CapacityView.new(earlier)
+                 final_view = K6CapacityView.new(final)
+                 plan = K6CapacityPlan.new(64, 80, policy)
+                 seed_scores = K6CapacityPrefix.output_scores(view, 64, 72, earlier_view, 8)
+                 seed = plan.select(0, seed_scores)
+                 replacements = K6CapacityPrefix.joint_scores(view, 64, 72, earlier_view, seed)
+                 proposal = plan.joint_proposal(seed, replacements)
+                 errors = K6CapacityPrefix.joint_errors(view, 64, 80, final_view, seed, proposal)
+                 errors.size.should eq(8)
+                 seed_scores
+               ensure
+                 final.release
+                 earlier.release
+               end
+             elsif K6CapacityPlan.joint_policy?(policy)
                query = ML::MetalBuffer.from_array(Array.new(8 * 3072, 0_f32))
                begin
                  query_view = K6CapacityView.new(query)
@@ -159,7 +194,9 @@ require "spec"
         non_kv_baseline.should be >= 0_i64
         live_before = ML::MetalBuffer.stats[:live_bytes]
 
-        if K6CapacityPlan.tie_policy?(policy)
+        if K6CapacityPlan.split_policy?(policy)
+          session.seed_split_queries!(hot_rows)
+        elsif K6CapacityPlan.tie_policy?(policy)
           session.seed_tie_queries!(hot_rows)
         elsif K6CapacityPlan.output_policy?(policy)
           session.seed_page_queries!(K6CapacityPlan.spread_policy?(policy) ? hot_rows : 8)

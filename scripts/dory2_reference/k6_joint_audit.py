@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CPU-only audit of the Dory2 k46-joint probe maps and head rollback."""
+"""CPU-only audit of Dory2 joint and split probe maps and head rollback."""
 
 import argparse
 import hashlib
@@ -56,6 +56,20 @@ def page_quotas(cold, context):
     exact = min(exact, extra // 23040)
     six = min(entries - exact, (extra - exact * 23040) // 4096)
     return entries, exact, six
+
+
+def joint_scratch_bytes(cold, visible):
+    """Recompute the Metal workspace bound per visit, excluding borrowed views."""
+    pages = (visible + PAGE_ROWS - 1) // PAGE_ROWS
+    cold_pages = (cold + PAGE_ROWS - 1) // PAGE_ROWS
+    entries = cold_pages * HEADS_PER_PAGE
+    # A tile has 8 queries and four 33-float4 states per visible page.
+    states = 8 * pages * 4 * 33 * 16
+    # Three-mode replacement scoring bounds the two-mode output scorer
+    # and the head reduction for every nonempty cold prefix. The later
+    # block has at least as many visible pages as the earlier block.
+    gains = 8 * 24 * cold_pages * 3 * 4
+    return states + entries + gains + entries * 3 * 4 + 4
 
 
 def score_pairs(raw, entries, name):
@@ -292,7 +306,8 @@ def audit_record(probe, detail, sample, baseline_row):
         raise ValueError(f"{case}: prompt digest mismatch")
     if detail.get("cold_rows") != cold or detail.get("context") != context:
         raise ValueError(f"{case}: joint score dimensions differ from the suite")
-    if not isinstance(detail.get("scratch_bytes_per_slot"), int) or detail["scratch_bytes_per_slot"] <= 0:
+    if (type(detail.get("scratch_bytes_per_slot")) is not int or
+            detail["scratch_bytes_per_slot"] != joint_scratch_bytes(cold, len(ids) - 1)):
         raise ValueError(f"{case}: invalid joint scratch byte count")
     baseline_slots = baseline_row.get("page_modes")
     if not isinstance(baseline_slots, list) or len(baseline_slots) != SLOTS:
@@ -316,13 +331,150 @@ def audit_record(probe, detail, sample, baseline_row):
     return checked
 
 
-def held_out_sums(probe, decisions, *, first_eight=False):
+def _validate_split_metadata(row, query_end, case, where):
+    if not isinstance(row, dict) or row.get("mode") != "split":
+        raise ValueError(f"{case}: missing split mode or metadata in {where}")
+    for key in ("query_span", "early_query_span", "early_query_rows", "query_end"):
+        if type(row.get(key)) is not int:
+            raise ValueError(f"{case}: split {where} {key} is not an integer")
+    expected = {
+        "query_span": 8,
+        "early_query_span": 8,
+        "early_query_rows": 8,
+        "query_end": query_end,
+        "early_query_range": [query_end - 16, query_end - 8],
+        "validation_query_range": [query_end - 8, query_end],
+        "output_scores_query_range": [query_end - 16, query_end - 8],
+        "joint_scores_query_range": [query_end - 16, query_end - 8],
+        "joint_errors_query_range": [query_end - 8, query_end],
+    }
+    for key, value in expected.items():
+        actual = row.get(key)
+        if key.endswith("_range") and (
+                not isinstance(actual, list) or len(actual) != 2 or
+                any(type(position) is not int for position in actual)):
+            raise ValueError(f"{case}: split {where} {key} is not a pair of integer boundaries")
+        if actual != value:
+            raise ValueError(f"{case}: split {where} {key} does not match causal query boundary")
+
+
+def _split_errors(raw, case, slot, phase):
+    if not isinstance(raw, list) or len(raw) != HEADS_PER_PAGE:
+        raise ValueError(f"{case} slot {slot}: expected eight {phase} SSE pairs")
+    errors = []
+    for head, pair in enumerate(raw):
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            raise ValueError(f"{case} slot {slot} head {head}: invalid {phase} SSE pair")
+        errors.append((float32(pair[0], f"{phase} seed SSE"),
+                       float32(pair[1], f"{phase} proposal SSE")))
+    return errors
+
+
+def _check_split_summary(summary, errors, case, slot, phase):
+    rows = summary.get("head_sse")
+    if not isinstance(rows, list) or len(rows) != HEADS_PER_PAGE:
+        raise ValueError(f"{case} slot {slot}: compact {phase} SSE summary has wrong head count")
+    for head, pair in enumerate(errors):
+        item = rows[head]
+        improved = pair[1] < pair[0]
+        after = pair[1] if improved else pair[0]
+        if not isinstance(item, dict):
+            raise ValueError(f"{case} slot {slot} head {head}: malformed compact {phase} SSE row")
+        before = float32(item.get("before"), f"summary {phase} seed SSE")
+        proposed = float32(item.get("proposal"), f"summary {phase} proposal SSE")
+        reported_after = float32(item.get("after"), f"summary {phase} accepted SSE")
+        if (type(item.get("head")) is not int or item["head"] != head or
+                before != pair[0] or proposed != pair[1] or
+                reported_after != after or item.get("accepted") is not improved):
+            raise ValueError(f"{case} slot {slot} head {head}: compact {phase} SSE decision mismatch")
+
+
+def _validate_split_slot(detail, summary, entries, exact, six, case):
+    if not isinstance(detail, dict) or not isinstance(summary, dict):
+        raise ValueError(f"{case}: malformed split slot record")
+    slot = detail.get("slot")
+    if (type(slot) is not int or not 0 <= slot < SLOTS or
+            type(summary.get("slot")) is not int or summary["slot"] != slot):
+        raise ValueError(f"{case}: invalid or unmatched split slot")
+    seed = mode_map(detail.get("seed_modes"), entries, f"{case} slot {slot} early seed")
+    proposal = mode_map(detail.get("proposal_modes"), entries, f"{case} slot {slot} early proposal")
+    accepted = mode_map(detail.get("accepted_modes"), entries, f"{case} slot {slot} final accepted")
+    early_accepted = mode_map(detail.get("early_accepted_modes"), entries,
+                              f"{case} slot {slot} early accepted")
+    expected_seed = route_seed(score_pairs(detail.get("original_output_scores"), entries,
+                                           f"{case} slot {slot} early output"), exact, six)
+    if seed != expected_seed:
+        raise ValueError(f"{case} slot {slot}: early seed map does not match early output-score ranking")
+    for head in range(HEADS_PER_PAGE):
+        quota = head_quota(seed, head)
+        if (quota != head_quota(proposal, head) or quota != head_quota(accepted, head) or
+                quota != head_quota(early_accepted, head)):
+            raise ValueError(f"{case} slot {slot}: split map changed KV head {head} quota")
+    costs = mixed_scores(detail.get("raw_mixed_costs"), entries)
+    expected_proposal = joint_proposal(seed, costs)
+    if proposal != expected_proposal:
+        raise ValueError(f"{case} slot {slot}: split proposal differs from early mixed-cost ranking")
+
+    final_errors = _split_errors(detail.get("head_sse"), case, slot, "final-block")
+    early_errors = _split_errors(detail.get("early_head_sse"), case, slot, "early-block")
+    expected_accepted = joint_accept(seed, proposal, final_errors)
+    if accepted != expected_accepted:
+        raise ValueError(f"{case} slot {slot}: final non-improving head did not roll back")
+    expected_early_accepted = joint_accept(seed, proposal, early_errors)
+    if early_accepted != expected_early_accepted:
+        raise ValueError(f"{case} slot {slot}: early non-improving head did not roll back")
+
+    hashes = {
+        "seed_sha256": mode_digest(seed),
+        "proposal_sha256": mode_digest(proposal),
+        "accepted_sha256": mode_digest(accepted),
+        "early_accepted_sha256": mode_digest(early_accepted),
+    }
+    if any(summary.get(key) != value for key, value in hashes.items()):
+        raise ValueError(f"{case} slot {slot}: compact split map digest mismatch")
+    _check_split_summary(summary, final_errors, case, slot, "final-block")
+
+    tier = {4: 0, 6: 1, 16: 2}
+    inversions = changed_rejections = unchanged_rejections = 0
+    for head, (seed_sse, proposal_sse) in enumerate(final_errors):
+        head_seed = seed[head::HEADS_PER_PAGE]
+        head_proposal = proposal[head::HEADS_PER_PAGE]
+        if head_proposal == head_seed:
+            if proposal_sse != seed_sse:
+                raise ValueError(f"{case} slot {slot} head {head}: identical final maps have different SSE")
+            unchanged_rejections += 1
+            continue
+        if proposal_sse > seed_sse:
+            additive_gain = math.fsum(costs[i][tier[seed[i]]] - costs[i][tier[proposal[i]]]
+                                      for i in range(head, entries, HEADS_PER_PAGE))
+            inversions += int(additive_gain > 0)
+        if proposal_sse >= seed_sse:
+            changed_rejections += 1
+    for head, (seed_sse, proposal_sse) in enumerate(early_errors):
+        if proposal[head::HEADS_PER_PAGE] == seed[head::HEADS_PER_PAGE] and proposal_sse != seed_sse:
+            raise ValueError(f"{case} slot {slot} head {head}: identical early maps have different SSE")
+    return {
+        "slot": slot,
+        "seed_modes": seed,
+        "proposal_modes": proposal,
+        "accepted_modes": accepted,
+        "early_accepted_modes": early_accepted,
+        "improved_heads": sum(proposal_sse < seed_sse for seed_sse, proposal_sse in final_errors),
+        "early_improved_heads": sum(proposal_sse < seed_sse for seed_sse, proposal_sse in early_errors),
+        "rolled_back_heads": sum(proposal_sse >= seed_sse for seed_sse, proposal_sse in final_errors),
+        "additive_gain_joint_loss": inversions,
+        "rolled_back_changed_proposals": changed_rejections,
+        "rolled_back_unchanged_maps": unchanged_rejections,
+    }
+
+
+def held_out_sums(probe, decisions, *, first_eight=False,
+                  arms=("all-16", "k46-out", "k46-joint")):
     """Require matched histories and the all-16 control before summing SSE."""
     steps = probe["held_out"]
     expected = min(8, decisions) if first_eight else decisions
     if not isinstance(steps, list) or not expected or len(steps) != expected:
         raise ValueError(f"{probe['id']}: unexpected held-out decision count")
-    arms = ("all-16", "k46-out", "k46-joint")
     for step in steps:
         if not isinstance(step, dict) or set(step) != set(arms):
             raise ValueError(f"{probe['id']}: missing or unexpected replay policy")
@@ -335,13 +487,135 @@ def held_out_sums(probe, decisions, *, first_eight=False):
     return tuple(math.fsum(x for step in steps for x in step[arm]) for arm in arms[1:])
 
 
-def audit(probe_path, score_path, suite_dir, *, first_eight=False):
+def _audit_split(probes, details, samples, suite_dir, *, first_eight=False):
+    samples_by_id = {row["id"]: row for row in samples}
+    if len(samples_by_id) != len(samples):
+        raise ValueError("suite inputs have duplicate ids")
+    baseline_rows = index_rows(samples, lines(suite_dir / "k46-out.jsonl"), "k46-out")
+    split_rows = index_rows(samples, lines(suite_dir / "k46-split.jsonl"), "k46-split")
+    dense_rows = index_rows(samples, lines(suite_dir / "fp16.jsonl"), "fp16")
+    probe_by_id = {row["id"]: row for row in probes}
+    detail_by_id = {row["id"]: row for row in details}
+    if len(probe_by_id) != len(probes) or len(detail_by_id) != len(details):
+        raise ValueError("duplicate split probe or score record")
+    if probe_by_id.keys() != detail_by_id.keys():
+        raise ValueError("probe and detailed split score records do not cover the same cases")
+    if probe_by_id.keys() != samples_by_id.keys() or detail_by_id.keys() != samples_by_id.keys():
+        raise ValueError("split probe and score files must cover every suite case exactly once")
+
+    arms = ("all-16", "k46-out", "k46-early", "k46-early-joint", "k46-split")
+    replay_by_case = {}
+    checked_by_case = {}
+    for case, probe in probe_by_id.items():
+        sample = samples_by_id[case]
+        ids = sample["ids"]
+        if (not isinstance(ids, list) or type(sample.get("holdout")) is not int or
+                sample["holdout"] != 1 or type(sample.get("max_new")) is not int or
+                sample["max_new"] <= 0 or len(ids) <= 1024 or
+                any(type(token) is not int or not 0 <= token < 131072 for token in ids)):
+            raise ValueError(f"{case}: split audit requires a valid prompt and exactly one held-out query row")
+        detail = detail_by_id[case]
+        query_end = len(ids) - 1
+        if probe.get("prompt_sha256") != prompt_hash(ids) or detail.get("prompt_sha256") != prompt_hash(ids):
+            raise ValueError(f"{case}: prompt digest mismatch")
+        if detail.get("cold_rows") != len(ids) - 1024 or detail.get("context") != len(ids) + sample["max_new"] - 1:
+            raise ValueError(f"{case}: split score dimensions differ from the suite")
+        if (type(detail.get("scratch_bytes_per_slot")) is not int or
+                detail["scratch_bytes_per_slot"] != joint_scratch_bytes(len(ids) - 1024, query_end)):
+            raise ValueError(f"{case}: invalid split scratch byte count")
+        _validate_split_metadata(probe, query_end, case, "probe")
+        _validate_split_metadata(detail, query_end, case, "score sidecar")
+        baseline = baseline_rows[case]
+        split_row = split_rows[case]
+        baseline_slots = baseline.get("page_modes")
+        split_slots = split_row.get("page_modes")
+        if not isinstance(baseline_slots, list) or len(baseline_slots) != SLOTS:
+            raise ValueError(f"{case}: k46-out suite row has invalid page maps")
+        if not isinstance(split_slots, list) or len(split_slots) != SLOTS:
+            raise ValueError(f"{case}: k46-split suite row has invalid page maps")
+        summary = probe.get("joint")
+        slots = detail.get("slots")
+        if (not isinstance(summary, list) or len(summary) != SLOTS or
+                not isinstance(slots, list) or len(slots) != SLOTS):
+            raise ValueError(f"{case}: expected nine split slot records")
+        if any(not isinstance(row, dict) for row in summary + slots):
+            raise ValueError(f"{case}: malformed split slot list")
+        if ([row.get("slot") for row in summary] != list(range(SLOTS)) or
+                [row.get("slot") for row in slots] != list(range(SLOTS))):
+            raise ValueError(f"{case}: split slots are missing, reordered, or duplicated")
+        entries, exact, six = page_quotas(len(ids) - 1024,
+                                          len(ids) + sample["max_new"] - 1)
+        checked = [_validate_split_slot(row, summary[row["slot"]], entries, exact, six, case)
+                   for row in slots]
+        seed_slots = [row["seed_modes"] for row in checked]
+        accepted_slots = [row["accepted_modes"] for row in checked]
+        early_accepted_slots = [row["early_accepted_modes"] for row in checked]
+        masks = probe.get("masks")
+        if not isinstance(masks, dict):
+            raise ValueError(f"{case}: missing split masks")
+        expected_masks = {
+            "all-16": mode_digest([[16] * entries for _ in range(SLOTS)]),
+            "k46-out": mode_digest(baseline_slots),
+            "k46-early": mode_digest(seed_slots),
+            "k46-early-joint": mode_digest(early_accepted_slots),
+            "k46-split": mode_digest(accepted_slots),
+        }
+        if set(masks) != set(expected_masks):
+            raise ValueError(f"{case}: split masks have missing or unexpected policies")
+        for arm, digest in expected_masks.items():
+            if masks.get(arm) != digest:
+                raise ValueError(f"{case}: {arm} mask digest mismatch")
+        if mode_digest(split_slots) != masks["k46-split"]:
+            raise ValueError(f"{case}: accepted split map differs from k46-split suite row")
+
+        expected_history = dense_rows[case]["ids"]
+        if first_eight:
+            expected_history = expected_history[:8]
+        held_out_ids = probe.get("held_out_ids")
+        if (not isinstance(held_out_ids, list) or held_out_ids != expected_history or
+                any(type(token) is not int or not 0 <= token < 131072 for token in held_out_ids)):
+            raise ValueError(f"{case}: held-out token history does not match fp16 suite history")
+        replay_by_case[case] = held_out_sums(
+            probe, len(dense_rows[case]["ids"]), first_eight=first_eight, arms=arms)
+        checked_by_case[case] = checked
+
+    total_entries = sum(len(rows[0]["seed_modes"]) * SLOTS for rows in checked_by_case.values())
+    flattened = [row for slots in checked_by_case.values() for row in slots]
+    replay = list(replay_by_case.values())
+    return {
+        "prompts": len(probe_by_id),
+        "decisions": sum(len(probe["held_out"]) for probe in probes),
+        "held_out_k46_out_sse": math.fsum(values[0] for values in replay),
+        "held_out_seed_sse": math.fsum(values[1] for values in replay),
+        "held_out_early_joint_sse": math.fsum(values[2] for values in replay),
+        "held_out_joint_sse": math.fsum(values[3] for values in replay),
+        "prompts_improved": sum(values[3] < values[1] for values in replay),
+        "visits": len(probe_by_id) * SLOTS,
+        "total_entries": total_entries,
+        "improved_heads": sum(row["improved_heads"] for row in flattened),
+        "early_improved_heads": sum(row["early_improved_heads"] for row in flattened),
+        "rolled_back_heads": sum(row["rolled_back_heads"] for row in flattened),
+        "additive_gain_joint_loss": sum(row["additive_gain_joint_loss"] for row in flattened),
+        "rolled_back_changed_proposals": sum(row["rolled_back_changed_proposals"] for row in flattened),
+        "rolled_back_unchanged_maps": sum(row["rolled_back_unchanged_maps"] for row in flattened),
+        "free_history_matches_fp16": {
+            "k46-out": sum(baseline_rows[case]["ids"] == dense_rows[case]["ids"]
+                            for case in probe_by_id),
+            "k46-split": sum(split_rows[case]["ids"] == dense_rows[case]["ids"]
+                              for case in probe_by_id),
+        },
+    }
+
+
+def audit(probe_path, score_path, suite_dir, *, first_eight=False, split=False):
     suite_dir = Path(suite_dir)
     probes = _read_probe(probe_path)
     details = _read_scores(score_path)
     samples = lines(suite_dir / "inputs.jsonl")
     if not samples:
         raise ValueError("suite inputs are empty")
+    if split:
+        return _audit_split(probes, details, samples, suite_dir, first_eight=first_eight)
     samples_by_id = {row["id"]: row for row in samples}
     if len(samples_by_id) != len(samples):
         raise ValueError("suite inputs have duplicate ids")
@@ -402,8 +676,11 @@ def main(argv=None):
     parser.add_argument("suite_dir", type=Path)
     parser.add_argument("--first-eight", action="store_true",
                         help="require the first eight available decisions instead of the full replay")
+    parser.add_argument("--split", action="store_true",
+                        help="audit disjoint early-query seed/proposal and final-query acceptance")
     args = parser.parse_args(argv)
-    result = audit(args.probe_log, args.joint_scores, args.suite_dir, first_eight=args.first_eight)
+    result = audit(args.probe_log, args.joint_scores, args.suite_dir,
+                   first_eight=args.first_eight, split=args.split)
     print(json.dumps(result, sort_keys=True))
     return 0
 

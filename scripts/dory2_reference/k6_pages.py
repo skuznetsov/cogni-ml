@@ -6,7 +6,8 @@ QUERY_SPAN_POLICIES = ('k46-first', 'k46-spread', 'k46-first-spread')
 FIRST_POLICIES = ('k46-first', 'k46-first-spread')
 SPREAD_POLICIES = ('k46-spread', 'k46-first-spread')
 TIE_POLICIES = ('k46-tie',)
-SPAN_POLICIES_WITH_METADATA = (*QUERY_SPAN_POLICIES, *TIE_POLICIES, 'k46-joint')
+TWO_BLOCK_POLICIES = (*TIE_POLICIES, 'k46-split')
+SPAN_POLICIES_WITH_METADATA = (*QUERY_SPAN_POLICIES, *TWO_BLOCK_POLICIES, 'k46-joint')
 POLICIES = ('k46', 'k46-control', 'k6-guard', 'k46-q', 'k46-out', *SPAN_POLICIES_WITH_METADATA)
 PAGE_ARMS = ('bf16', 'fp16', 'bf16-k6', 'k6', 'bf16-k46', 'bf16-k46-q',
              'k46', 'k46-control', 'k6-guard', 'k46-q')
@@ -16,6 +17,13 @@ SPREAD_ARMS = ('bf16', 'fp16', 'bf16-k46-out', 'k46-out',
                'bf16-k46-first-spread', 'k46-first-spread')
 TIE_ARMS = ('bf16', 'fp16', 'bf16-k46-out', 'k46-out', 'bf16-k46-tie', 'k46-tie')
 JOINT_ARMS = ('bf16', 'fp16', 'bf16-k46-out', 'k46-out', 'bf16-k46-joint', 'k46-joint')
+SPLIT_ARMS = ('bf16', 'fp16', 'bf16-k46-out', 'k46-out', 'bf16-k46-split', 'k46-split')
+
+
+def early_query_span(policy, hot):
+    if policy not in TWO_BLOCK_POLICIES or hot < 16:
+        raise ValueError('expected two disjoint query blocks')
+    return 8 if policy == 'k46-split' else hot - 8
 
 
 def cold_bytes(policy, cold, context, modes):

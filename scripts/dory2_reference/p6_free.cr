@@ -95,7 +95,10 @@ private def run_prompt(weights : Dory::Weights, arm : String, prompt : Prompt, o
     query_span = 0
     early_query_span = 0
     early_query_rows = 0
-    if Dory::K6PagePlan.tie_policy?(policy) && session.is_a?(Dory::K6Session)
+    if Dory::K6PagePlan.split_policy?(policy) && session.is_a?(Dory::K6Session)
+      query_span = early_query_span = early_query_rows = 8
+      session.capture_split_queries!(prompt.ids.size - prompt.holdout, 1024 - prompt.holdout)
+    elsif Dory::K6PagePlan.tie_policy?(policy) && session.is_a?(Dory::K6Session)
       hot_rows = 1024 - prompt.holdout
       query_span = 8
       early_query_span = hot_rows - 8
@@ -176,7 +179,7 @@ private def run_prompt(weights : Dory::Weights, arm : String, prompt : Prompt, o
         if Dory::K6PagePlan.output_policy?(policy) && policy != "k46-out"
           json.field "query_span", query_span
         end
-        if Dory::K6PagePlan.tie_policy?(policy)
+        if early_query_rows > 0
           json.field "early_query_span", early_query_span
           json.field "early_query_rows", early_query_rows
         end

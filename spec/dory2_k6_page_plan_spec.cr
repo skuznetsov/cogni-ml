@@ -4,6 +4,18 @@ require "../src/ml/models/dory2/metal/k6_page_plan"
 private alias VisitPlan = ML::Dory2::Metal::K6PagePlan
 
 describe VisitPlan do
+  it "keeps split calibration opt-in and distinct from the joint policy" do
+    split = VisitPlan.new(4096, 8192, "k46-split")
+    baseline = VisitPlan.new(4096, 8192, "k46-out")
+    VisitPlan.split_policy?(split.policy).should be_true
+    VisitPlan.joint_policy?(split.policy).should be_false
+    VisitPlan.joint_policy?("k46-joint").should be_true
+    VisitPlan.split_policy?("k46-joint").should be_false
+    VisitPlan.query_policy?(split.policy).should be_true
+    VisitPlan.output_policy?(split.policy).should be_true
+    {split.entries, split.exact, split.six, split.bytes}.should eq({baseline.entries, baseline.exact, baseline.six, baseline.bytes})
+  end
+
   it "protects residuals first, then allocates six bits by marginal gain" do
     plan = VisitPlan.new(512, 1600, "k46")
     scores = Array.new(64, {1_f32, 0_f32})

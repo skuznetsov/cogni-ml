@@ -8,7 +8,8 @@ from pathlib import Path
 import numpy as np
 
 import gpu_clock
-from k6_pages import POLICIES, SPAN_POLICIES_WITH_METADATA, SPREAD_POLICIES, TIE_POLICIES, cold_bytes
+from k6_pages import (POLICIES, SPAN_POLICIES_WITH_METADATA, SPREAD_POLICIES,
+                      TWO_BLOCK_POLICIES, cold_bytes, early_query_span)
 from kv_projection_logits import compare
 from kv_residual import require
 from kv_value import STEPS, checked
@@ -83,8 +84,8 @@ def check_candidate(info):
             expected_span = info['prefix'] - cold if mode in SPREAD_POLICIES else 8
             require(type(info.get('query_span')) is int and info['query_span'] == expected_span,
                     f'Invalid query span for {mode}')
-        if mode in TIE_POLICIES:
-            expected_early_span = info['prefix'] - cold - 8
+        if mode in TWO_BLOCK_POLICIES:
+            expected_early_span = early_query_span(mode, info['prefix'] - cold)
             require(type(info.get('early_query_rows')) is int and info['early_query_rows'] == 8,
                     f'Invalid early query rows for {mode}')
             require(type(info.get('early_query_span')) is int and info['early_query_span'] == expected_early_span,
@@ -117,7 +118,7 @@ def score(ids_file, fp16, paged, replays, clocks=None):
             check_fields(run, other, ('page_modes',))
         if run['mode'] in SPAN_POLICIES_WITH_METADATA:
             check_fields(run, other, ('query_span',))
-        if run['mode'] in TIE_POLICIES:
+        if run['mode'] in TWO_BLOCK_POLICIES:
             check_fields(run, other, ('early_query_span', 'early_query_rows'))
         check_fields(run, other, common + (
             'mode', 'cold', 'query_rows', 'kv_bytes', 'wide_pages', 'packed_sha256',

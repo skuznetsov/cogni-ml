@@ -8,7 +8,8 @@ from collections import Counter
 from pathlib import Path
 
 from k6_pages import (JOINT_ARMS, OUTPUT_ARMS, PAGE_ARMS, POLICIES, QUERY_SPAN_POLICIES,
-                      SPAN_POLICIES_WITH_METADATA, SPREAD_ARMS, SPREAD_POLICIES, TIE_ARMS,
+                      SPAN_POLICIES_WITH_METADATA, SPLIT_ARMS, SPREAD_ARMS, SPREAD_POLICIES,
+                      TIE_ARMS, TWO_BLOCK_POLICIES, early_query_span,
                       cold_bytes, interactions, page_transitions, validate_joint_transitions,
                       validate_tie_transitions)
 
@@ -18,8 +19,9 @@ NATIVE_ARMS = ('bf16', 'fp16', 'p8-tail', 'k6')
 STOP = (2, 11)
 HOT = 1024
 PACKED_ARMS = frozenset((*NATIVE_ARMS[2:], *OUTPUT_ARMS[2:], *SPREAD_ARMS[2:],
-                         *TIE_ARMS[2:], *JOINT_ARMS[2:]))
+                         *TIE_ARMS[2:], *JOINT_ARMS[2:], *SPLIT_ARMS[2:]))
 KNOWN_ARMS = PACKED_ARMS.union(TAIL_ARMS)
+REFINEMENT_ARMS = (TIE_ARMS, JOINT_ARMS, SPLIT_ARMS)
 
 
 def digest(data):
@@ -104,8 +106,8 @@ def index_rows(samples, rows, arm):
             if policy in SPAN_POLICIES_WITH_METADATA:
                 query_span = 1024 - sample['holdout'] if policy in SPREAD_POLICIES else 8
                 metadata.update(query_span=query_span)
-                if policy == 'k46-tie':
-                    metadata.update(early_query_span=1024 - sample['holdout'] - 8,
+                if policy in TWO_BLOCK_POLICIES:
+                    metadata.update(early_query_span=early_query_span(policy, HOT - sample['holdout']),
                                     early_query_rows=8)
         elif arm in ('k6', 'bf16-k6'):
             # A partial final page still occupies all eight head records in every slot.
@@ -119,7 +121,7 @@ def index_rows(samples, rows, arm):
         if case in indexed or n <= HOT + sink or any(
                 type(row.get(k)) is not type(v) or row[k] != v for k, v in metadata.items()):
             raise ValueError(f'{arm} {case}: mismatched run')
-        if arm.removeprefix('bf16-') != 'k46-tie' and (
+        if arm.removeprefix('bf16-') not in TWO_BLOCK_POLICIES and (
                 'early_query_span' in row or 'early_query_rows' in row):
             raise ValueError(f'{arm} {case}: stale early query metadata')
         ids = row['ids']
@@ -236,20 +238,23 @@ def collect(root, tokenizer, tokenizer_path, arms=ARMS):
                                candidates=[candidates[k] for k in sorted(candidates)]))
         result = dict(id=case, family=task['family'], expected=task['expected'],
                       kind=task['kind'], language=task['language'], outputs=outputs)
-        if arms in (PAGE_ARMS, OUTPUT_ARMS, SPREAD_ARMS, TIE_ARMS, JOINT_ARMS):
+        if arms in (PAGE_ARMS, OUTPUT_ARMS, SPREAD_ARMS, *REFINEMENT_ARMS):
             if arms == SPREAD_ARMS:
                 policies = ('k46-out', *QUERY_SPAN_POLICIES)
             elif arms == OUTPUT_ARMS:
                 policies = ('k46', 'k46-q', 'k46-out')
-            elif arms in (TIE_ARMS, JOINT_ARMS):
+            elif arms in REFINEMENT_ARMS:
                 policies = ('k46-out', arms[-1])
             else:
                 policies = ('k46', 'k46-q')
             for policy in policies:
                 result.setdefault('pages_bf16_to_q4', {})[policy] = page_transitions(
                     runs['bf16-' + policy][case]['page_modes'], runs[policy][case]['page_modes'])
-            if arms in (TIE_ARMS, JOINT_ARMS):
-                check = validate_joint_transitions if arms == JOINT_ARMS else validate_tie_transitions
+            if arms in REFINEMENT_ARMS:
+                # Split uses an earlier seed. Its per-head quota check belongs
+                # in the probe audit, not against the late k46-out baseline.
+                check = {JOINT_ARMS: validate_joint_transitions, TIE_ARMS: validate_tie_transitions,
+                         SPLIT_ARMS: page_transitions}[arms]
                 for prefix in ('bf16-', ''):
                     label = 'pages_' + prefix.replace('-', '_') + 'k46_out_to_' + arms[-1].removeprefix('k46-')
                     result[label] = check(runs[prefix + 'k46-out'][case]['page_modes'],
@@ -310,6 +315,8 @@ def score(results, review, grades, arms=ARMS):
 
 
 def selected_arms(args):
+    if getattr(args, 'split_kv', False):
+        return SPLIT_ARMS
     if getattr(args, 'joint_kv', False):
         return JOINT_ARMS
     if getattr(args, 'tie_kv', False):
@@ -341,6 +348,7 @@ def main():
     modes.add_argument('--page-kv', action='store_true', help='cross BF16 and Q4_K_M weights with native page policies')
     modes.add_argument('--output-kv', action='store_true', help='also compare output-weight-selected pages with BF16 and Q4_K_M weights')
     modes.add_argument('--spread-kv', action='store_true', help='compare matched output-query and first-page-priority policies')
+    modes.add_argument('--split-kv', action='store_true', help='propose on eight earlier queries and validate on the final eight')
     modes.add_argument('--joint-kv', action='store_true', help='compare independent and joint page scoring')
     modes.add_argument('--tie-kv', action='store_true', help='compare output scoring with the early-query tie-break policy')
     args = parser.parse_args()
@@ -358,8 +366,8 @@ def main():
     if review and (not args.verdicts or parse((root / 'review.json').read_text()) != review):
         parser.error('supply verdicts for the current blinded review')
     totals = score(results, review, parse(args.verdicts.read_text()) if args.verdicts else {}, arms)
-    if args.page_kv or args.output_kv or args.spread_kv or args.tie_kv or args.joint_kv:
-        if args.tie_kv or args.joint_kv:
+    if arms in (PAGE_ARMS, OUTPUT_ARMS, SPREAD_ARMS, *REFINEMENT_ARMS):
+        if arms in REFINEMENT_ARMS:
             policies = ('k46-out', arms[-1])
             page_policies = policies
         elif args.spread_kv:
@@ -378,7 +386,7 @@ def main():
             for row in results:
                 transitions.update(row['pages_bf16_to_q4'][policy])
             totals['pages_bf16_to_q4'][policy] = dict(transitions)
-        if args.tie_kv or args.joint_kv:
+        if arms in REFINEMENT_ARMS:
             for prefix in ('pages_bf16_', 'pages_'):
                 label = prefix + 'k46_out_to_' + arms[-1].removeprefix('k46-')
                 transitions = Counter()

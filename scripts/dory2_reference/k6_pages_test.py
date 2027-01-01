@@ -52,10 +52,34 @@ class PageTest(unittest.TestCase):
                 with self.subTest(arm=arm, change=change), self.assertRaises(ValueError):
                     index_rows([sample], [dict(row, **change)], arm)
 
+    def test_split_arms_bind_two_contiguous_query_blocks(self):
+        from k6_pages import SPLIT_ARMS
+
+        self.assertEqual(selected_arms(type('Args', (), dict(split_kv=True))()), SPLIT_ARMS)
+        self.assertEqual(SPLIT_ARMS, ('bf16', 'fp16', 'bf16-k46-out', 'k46-out',
+                                      'bf16-k46-split', 'k46-split'))
+        modes = [[16] + [6] * 11 + [4] * 52] * 9
+        sample = dict(id='split', ids=[20] * 1536, holdout=1, max_new=2, eos=True)
+        for arm in SPLIT_ARMS[-2:]:
+            row = dict(sample, arm=arm, ids=[11], prompt_tokens=1536, cold_rows=512,
+                       packed_cold_bytes=cold_bytes('k46-split', 512, 1537, modes), page_modes=modes,
+                       prompt_sha256=prompt_hash(sample['ids']), query_span=8, early_query_rows=8,
+                       early_query_span=8)
+            self.assertEqual(index_rows([sample], [row], arm)['split'], row)
+            for key in ('query_span', 'early_query_rows', 'early_query_span'):
+                for value in (None, 7, 8.0, 1015):
+                    stale = dict(row)
+                    if value is None:
+                        del stale[key]
+                    else:
+                        stale[key] = value
+                    with self.subTest(arm=arm, key=key, value=value), self.assertRaises(ValueError):
+                        index_rows([sample], [stale], arm)
+
     def test_capacity_and_matching_control(self):
         # 512 rows have eight pages in each of eight heads.
         visit = [16] + [6] * 11 + [4] * 52
-        for policy in ('k46', 'k46-control', 'k46-q', 'k46-out', 'k46-tie', 'k46-joint', 'k46-first',
+        for policy in ('k46', 'k46-control', 'k46-q', 'k46-out', 'k46-tie', 'k46-joint', 'k46-split', 'k46-first',
                        'k46-spread', 'k46-first-spread'):
             expected = 9 * (64 * 4 + 32768 + 11 * 13824 + 52 * 9728)
             self.assertEqual(cold_bytes(policy, 512, 1600, [visit] * 9), expected)

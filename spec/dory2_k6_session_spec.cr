@@ -16,6 +16,26 @@ require "spec"
     def capture_bounds
       {@page_query_start, @page_query_span, @early_query_start, @early_query_span}
     end
+
+    def split_capture_bounds
+      {@early_query_start, @early_query_span, @page_query_start, @page_query_span}
+    end
+
+    def capture_buffer_ids
+      {@early_queries.map { |view| view.buffer.object_id }, @page_queries.map { |view| view.buffer.object_id }}
+    end
+
+    def early_query_for_test(index : Int32) : ML::Dory2::View
+      captured_early_queries(index)
+    end
+
+    def final_query_for_test(index : Int32) : ML::Dory2::View
+      captured_page_queries(index)
+    end
+
+    def kv_for_test(index : Int32) : ML::Dory2::View
+      @kv[index]
+    end
   end
 
   describe ML::Dory2::Metal::QueuedK6Session do
@@ -167,17 +187,100 @@ require "spec"
               split.append([seq[position]])
             end
             split.logits.should eq(split_logits)
+
+            # At a 16-row hot suffix the tie and split capture ranges coincide.
+            # The capture mode must still be bound independently of the bounds.
+            split.reset
+            expect_raises(ArgumentError, /16 hot rows/) { split.capture_split_queries!(561, 15) }
+            split.capture_tie_queries!(561, 16)
+            split.append(seq)
+            expect_raises(ArgumentError, /split policy requires split query capture/) do
+              split.freeze_k6_pages!(16, "k46-split")
+            end
+            split.reset
+            split.capture_split_queries!(561, 16)
+            split.append(seq)
+            expect_raises(ArgumentError, /tie policy requires/) { split.freeze_k6_pages!(16, "k46-tie") }
+
+            # Verify the split sampler advances two disjoint blocks in order,
+            # preserves the original hot boundary, and cannot be reused after
+            # a rejected binding or incomplete/stale capture.
+            split.reset
+            split.capture_split_queries!(561, 40)
+            split.split_capture_bounds.should eq({545, 8, 553, 8})
+            early_buffers, final_buffers = split.capture_buffer_ids
+            early_buffers.size.should eq(9)
+            final_buffers.size.should eq(9)
+            early_buffers.any? { |id| final_buffers.includes?(id) }.should be_false
+            early_positions = (545..552).to_a
+            final_positions = (553..560).to_a
+            early_count = 0
+            final_count = 0
+            (early_positions + final_positions).each do |position|
+              split.append(seq[split.position...position]) if split.position < position
+              split.early_capture_counts.should eq(Array.new(9, early_count))
+              split.capture_counts.should eq(Array.new(9, final_count))
+              split.append([seq[position]])
+              if position < 553
+                early_count += 1
+              else
+                final_count += 1
+              end
+              split.early_capture_counts.should eq(Array.new(9, early_count))
+              split.capture_counts.should eq(Array.new(9, final_count))
+            end
+            expect_raises(ArgumentError, /does not match/) { split.freeze_k6_pages!(39, "k46-split") }
+            expect_raises(IO::Error, /Incomplete/) { split.freeze_k6_pages!(40, "k46-split") }
+
+            split.reset
+            split.capture_split_queries!(561, 40)
+            split.append(seq[0...553])
+            expect_raises(IO::Error, /Incomplete/) { split.freeze_k6_pages!(40, "k46-split") }
+            split.reset
+            split.capture_split_queries!(561, 40)
+            split.append(Array(Int32).new(562) { |i| (i * 193 + 7) % 131072 })
+            expect_raises(ArgumentError, /does not match/) { split.freeze_k6_pages!(40, "k46-split") }
+
+            # Full split integration: seed and per-head proposal come only
+            # from the earlier block at visible=end-8; strict rollback is
+            # measured on the independent final block at visible=end.
+            split.reset
+            split.capture_split_queries!(561, 40)
+            split.append(seq)
+            split_plan = ML::Dory2::Metal::K6PagePlan.new(521, 601, "k46-split")
+            early_queries = split.early_query_for_test(0)
+            final_queries = split.final_query_for_test(0)
+            split_slot = split.kv_for_test(0)
+            seed_scores = ML::Dory2::Metal::K6PagesPrefix.output_scores(split_slot, 521, 553,
+              early_queries, 8)
+            split_seed = split_plan.select(0, seed_scores)
+            replacement_scores = ML::Dory2::Metal::K6PagesPrefix.joint_scores(split_slot,
+              521, 553, early_queries, split_seed)
+            split_proposal = split_plan.joint_proposal(split_seed, replacement_scores)
+            validation_errors = ML::Dory2::Metal::K6PagesPrefix.joint_errors(split_slot,
+              521, 561, final_queries, split_seed, split_proposal)
+            split_expected = split_plan.joint_accept(split_seed, split_proposal, validation_errors)
+            split.freeze_k6_pages!(40, "k46-split")
+            split.page_modes[0].should eq(split_expected)
+            split.page_modes.each do |modes|
+              modes.count(16_u8).should eq(split_plan.exact)
+              modes.count(6_u8).should eq(split_plan.six)
+              modes.count(4_u8).should eq(split_plan.entries - split_plan.exact - split_plan.six)
+            end
+            split.logits.should eq(dense_logits)
           ensure
             split.close
           end
-          {"k46-q", "k46-out", "k46-first", "k46-spread", "k46-first-spread", "k46-tie", "k46-joint"}.each do |policy|
+          {"k46-q", "k46-out", "k46-first", "k46-spread", "k46-first-spread", "k46-tie", "k46-joint", "k46-split"}.each do |policy|
             projected = ML::Dory2::Metal::QueuedK6Session.new(weights, 2, 601, prepare_sparse: false)
             begin
               expect_raises(ArgumentError) { projected.capture_page_queries!(7) }
               projected.capture_page_queries!(561)
               expect_raises(IO::Error, /armed/) { projected.capture_page_queries!(561) }
               projected.reset
-              if ML::Dory2::Metal::K6PagePlan.tie_policy?(policy)
+              if ML::Dory2::Metal::K6PagePlan.split_policy?(policy)
+                projected.capture_split_queries!(561, 40)
+              elsif ML::Dory2::Metal::K6PagePlan.tie_policy?(policy)
                 projected.capture_tie_queries!(561, 40)
               else
                 projected.capture_page_queries!(561, ML::Dory2::Metal::K6PagePlan.spread_policy?(policy) ? 40 : 8)

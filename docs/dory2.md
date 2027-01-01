@@ -967,6 +967,11 @@ scores page replacements with the rest of the mixed cache in place
 and replays the whole proposal before accepting a KV head. It rejected
 41 harmful proposals on the 24-task study but preserved the two known
 Q4_K_M answer regressions against FP16 KV on the broader comparison.
+The [disjoint-query test](dory2_k6_pages.md#disjoint-proposal-and-acceptance-queries)
+moved selection eight queries earlier and used the final eight for
+acceptance. This reduced subsequent Q4_K_M attention SSE by 13.78%
+against `k46-out`, mostly from the earlier seed. It retained 50/82
+correct answers with one fix and one loss relative to FP16 KV.
 The CLI continues to use FP16 KV.
 
 ### Adaptive P8-tail decode on Metal
