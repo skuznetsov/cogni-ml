@@ -9,7 +9,8 @@ import numpy as np
 
 import gpu_clock
 from k6_pages import (POLICIES, SPAN_POLICIES_WITH_METADATA, SPREAD_POLICIES,
-                      TWO_BLOCK_POLICIES, cold_bytes, early_query_span)
+                      TWO_BLOCK_POLICIES, cold_bytes, early_query_span,
+                      validate_logit_choice)
 from kv_projection_logits import compare
 from kv_residual import require
 from kv_value import STEPS, checked
@@ -71,6 +72,7 @@ def check_candidate(info):
     mode = info['mode']
     if mode not in ('k6', 'p8-tail', *POLICIES):
         require(mode != 'fp16' and len(info['wide_pages']) == 9, 'Expected a packed KV candidate')
+        require('logit_choice' not in info, 'Unexpected logit choice metadata')
         return
     cold = info['cold']
     require(not info['wide_pages'] and cold == info['prefix'] - 1008 and cold > 0,
@@ -101,6 +103,24 @@ def check_candidate(info):
     else:
         expected = [hot + 1024 + cold * (i * 2304 + (9 - i) * 2560) for i in range(10)]
     require(info['kv_bytes'] in expected, 'Unexpected native KV allocation')
+    if mode == 'k46-logit':
+        validate_logit_choice(info.get('logit_choice'))
+    else:
+        require('logit_choice' not in info, 'Unexpected logit choice metadata')
+
+
+def dense_gap_errors(base, candidate):
+    """Absolute distortion of each signed gap on the same two dense token IDs."""
+    rows = np.arange(len(base))
+    top = base.argmax(axis=1)
+    remaining = base.copy()
+    remaining[rows, top] = -np.inf
+    runner = remaining.argmax(axis=1)
+
+    def gap(x):
+        return x[rows, top].astype(np.float64) - x[rows, runner].astype(np.float64)
+
+    return np.abs(gap(candidate) - gap(base))
 
 
 def score(ids_file, fp16, paged, replays, clocks=None):
@@ -110,6 +130,10 @@ def score(ids_file, fp16, paged, replays, clocks=None):
     require(ref['mode'] == 'fp16' and ref['kv_bytes'] == ref['context'] * 9 * 4096,
             'Expected FP16 KV control')
     check_candidate(run)
+    if run['mode'] == 'k46-logit':
+        validate_logit_choice(run.get('logit_choice'), expected_token=ref.get('first'))
+        require(run['logit_choice']['top'] == ref['greedy'][0],
+                'Logit choice dense top token differs from frozen dense calibration token')
     common = ('ids_sha256', 'prefix', 'context', 'steps', 'prefill_sha256', 'first')
     check_fields(ref, run, common + ('decoder', 'sparse_layers'))
     for folder in replays:
@@ -120,18 +144,34 @@ def score(ids_file, fp16, paged, replays, clocks=None):
             check_fields(run, other, ('query_span',))
         if run['mode'] in TWO_BLOCK_POLICIES:
             check_fields(run, other, ('early_query_span', 'early_query_rows'))
+        if run['mode'] == 'k46-logit':
+            check_fields(run, other, ('logit_choice',))
         check_fields(run, other, common + (
             'mode', 'cold', 'query_rows', 'kv_bytes', 'wide_pages', 'packed_sha256',
             'decoded_sha256', 'logits_sha256', 'alternate_logits', 'greedy', 'final_logits_sha256'))
     start = run['prefix'] + 1
-    metrics = compare(base, logits, ids[start:start + STEPS - 1])
+    if run['mode'] == 'k46-logit':
+        # The first logged row is not guaranteed to be disjoint from calibration,
+        # so exclude it and its label conservatively from the held-out score.
+        metrics = compare(base[1:], logits[1:], ids[start + 1:start + STEPS - 1])
+    else:
+        metrics = compare(base, logits, ids[start:start + STEPS - 1])
     first_difference = next((i for i, pair in enumerate(zip(ref['greedy'], run['greedy']))
                              if pair[0] != pair[1]), run['steps'])
     result = dict(prefix=run['prefix'], mode=run['mode'], steps=run['steps'],
                   exact_paged_replays=len(replays), common_successors=first_difference,
-                  top1_rows=sum(metrics['top1_match']), rows=STEPS,
+                  top1_rows=sum(metrics['top1_match']), rows=len(metrics['top1_match']),
+                  label_rows=len(metrics['delta_nll_nats']),
                   mean_kl_nats=float(np.mean(metrics['kl_nats'])),
                   fp16_kv_bytes=ref['kv_bytes'], paged_kv_bytes=run['kv_bytes'])
+    if run['mode'] in ('k46-out', 'k46-early', 'k46-logit'):
+        # Match the held-out window across the two seeds and the selector.
+        skip = 0 if run['mode'] == 'k46-logit' else 1
+        errors = dense_gap_errors(base[1:], logits[1:])
+        result['post_calibration'] = dict(
+            rows=len(errors), margin_mae=float(errors.mean()),
+            mean_kl_nats=float(np.mean(metrics['kl_nats'][skip:])),
+            top1_rows=sum(metrics['top1_match'][skip:]))
     if run['mode'] in ('k6', 'p8-tail', *POLICIES):
         result['candidate_kv_bytes'] = result.pop('paged_kv_bytes')
     if clocks is not None:

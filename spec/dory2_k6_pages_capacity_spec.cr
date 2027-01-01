@@ -98,7 +98,23 @@ require "spec"
 
   private def k6_capacity_warm_page_pipelines(session : K6CapacityProbeSession, policy : String) : Nil
     view = session.slot_for_test(0)
-    scores = if K6CapacityPlan.split_policy?(policy)
+    scores = if K6CapacityPlan.paired_seed_policy?(policy)
+               earlier = ML::MetalBuffer.from_array(Array.new(8 * 3072, 0_f32))
+               final = ML::MetalBuffer.from_array(Array.new(8 * 3072, 0_f32))
+               begin
+                 earlier_view = K6CapacityView.new(earlier)
+                 final_view = K6CapacityView.new(final)
+                 plan = K6CapacityPlan.new(64, 80, policy)
+                 early_scores = K6CapacityPrefix.output_scores(view, 64, 72, earlier_view, 8)
+                 late_scores = K6CapacityPrefix.output_scores(view, 64, 80, final_view, 8)
+                 plan.select(0, early_scores)
+                 plan.select(0, late_scores)
+                 early_scores
+               ensure
+                 final.release
+                 earlier.release
+               end
+             elsif K6CapacityPlan.split_policy?(policy)
                earlier = ML::MetalBuffer.from_array(Array.new(8 * 3072, 0_f32))
                final = ML::MetalBuffer.from_array(Array.new(8 * 3072, 0_f32))
                begin
@@ -194,14 +210,22 @@ require "spec"
         non_kv_baseline.should be >= 0_i64
         live_before = ML::MetalBuffer.stats[:live_bytes]
 
-        if K6CapacityPlan.split_policy?(policy)
+        if K6CapacityPlan.paired_seed_policy?(policy) || K6CapacityPlan.split_policy?(policy)
           session.seed_split_queries!(hot_rows)
         elsif K6CapacityPlan.tie_policy?(policy)
           session.seed_tie_queries!(hot_rows)
         elsif K6CapacityPlan.output_policy?(policy)
           session.seed_page_queries!(K6CapacityPlan.spread_policy?(policy) ? hot_rows : 8)
         end
-        session.freeze_k6_pages!(hot_rows, policy)
+        if policy == "k46-logit"
+          session.freeze_k6_logit!(hot_rows, 42)
+          choice = session.logit_choice || raise "Missing Dory2 k46-logit choice in capacity check"
+          choice.token.should eq(42)
+          (choice.early_margin - choice.late_margin).abs.should be <= 0.000001
+          choice.winner.should eq("k46-out")
+        else
+          session.freeze_k6_pages!(hot_rows, policy)
+        end
         # The live allocation counter records requested buffer sizes, independent
         # of device alignment and the driver's deferred release of retired buffers.
         peak = ML::MetalBuffer.stats[:peak_bytes]
@@ -218,8 +242,12 @@ require "spec"
         expected_live_after = live_before - dense_kv_bytes + requested_bytes
         live_after.should eq(expected_live_after)
 
+        # Two bits per head-page, including the final partial page. Count the
+        # actual retained bytes independently of the quota reservation.
+        host_map_bytes = session.page_modes_retained_bytes
+        host_map_bytes.should eq(slots.to_i64 * plan.entries // 4)
         puts "Dory2 actual K6 freeze policy=#{policy} " +
-             "requested_bytes=#{requested_bytes} max_bytes=#{max_bytes} " +
+             "requested_bytes=#{requested_bytes} max_bytes=#{max_bytes} host_map_bytes=#{host_map_bytes} " +
              "live_before=#{live_before} live_after=#{live_after} expected_live_after=#{expected_live_after} " +
              "current_before=#{allocated_before} current_immediate=#{allocated_immediate} " +
              "current_200ms=#{allocated_200ms} current_1s=#{allocated_1s} requested_peak=#{peak} " +
@@ -230,9 +258,8 @@ require "spec"
              "net_1s=#{allocated_1s - non_kv_baseline} " +
              "net_requested_peak=#{peak - live_before + dense_kv_bytes}"
 
-        # Each slot keeps one host audit byte per head-page after conversion.
         (allocated_1s - non_kv_baseline).should be >= requested_bytes
-        (allocated_1s - non_kv_baseline + slots.to_i64 * plan.entries).should be <= max_bytes
+        (allocated_1s - non_kv_baseline + host_map_bytes).should be <= max_bytes
 
         modes_by_slot = session.page_modes
         modes_by_slot.size.should eq(slots)

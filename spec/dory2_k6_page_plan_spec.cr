@@ -1,9 +1,61 @@
 require "spec"
 require "../src/ml/models/dory2/metal/k6_page_plan"
+require "../src/ml/models/dory2/metal/k6_logit_choice"
+
+require "../src/ml/models/dory2/metal/k6_page_mode_map"
+
+describe ML::Dory2::Metal::K6PageModeMap do
+  it "preserves every tag and partial byte without retaining the source or exports" do
+    mapper = ML::Dory2::Metal::K6PageModeMap
+    tags = [4_u8, 6_u8, 16_u8]
+    {0, 1, 2, 3, 4, 5, 32640, 32768}.each do |count|
+      values = Array.new(count) { |i| tags[(i // 4 + i) % 3] }
+      original = values.dup
+      packed = mapper.pack(values)
+      packed.retained_bytes.should eq((count + 3) // 4)
+      values.fill(0_u8)
+      packed.expand.fill(0_u8)
+      packed.expand.should eq(original)
+    end
+    expect_raises(ArgumentError) { mapper.pack([0_u8]) }
+    expect_raises(ArgumentError) { mapper.pack(Array.new(32769, 4_u8)) }
+  end
+end
 
 private alias VisitPlan = ML::Dory2::Metal::K6PagePlan
 
+describe ML::Dory2::Metal::K6LogitChoice do
+  it "uses the dense pair with its sign intact and favors the late map on ties" do
+    choose = ->(early : Float64, late : Float64) do
+      ML::Dory2::Metal::K6LogitChoice.new(7, 2, 3, 0.25, early, late).winner
+    end
+    choose.call(0.30, 0.10).should eq("k46-early")
+    choose.call(-0.25, 0.5).should eq("k46-out")
+    choose.call(0.0, 0.5).should eq("k46-out")
+    choose.call(0.0, 0.5000000001).should eq("k46-early")
+    expect_raises(ArgumentError) { choose.call(Float64::NAN, 0.25) }
+    expect_raises(ArgumentError) { choose.call(0.25, Float64::INFINITY) }
+    expect_raises(ArgumentError) { ML::Dory2::Metal::K6LogitChoice.new(7, 2, 2, 0.25, 0.0, 0.5) }
+  end
+end
+
 describe VisitPlan do
+  it "keeps causal seed selection separate from joint refinement at the same budget" do
+    {"k46-early", "k46-logit"}.each do |name|
+      VisitPlan.paired_seed_policy?(name).should be_true
+      VisitPlan.split_policy?(name).should be_false
+      VisitPlan.joint_policy?(name).should be_false
+      VisitPlan.query_policy?(name).should be_true
+      VisitPlan.output_policy?(name).should be_true
+      {1, 65, 521, 3072, 261120}.each do |rows|
+        plan = VisitPlan.new(rows, rows + 1024, name)
+        late = VisitPlan.new(rows, rows + 1024, "k46-out")
+        {plan.entries, plan.exact, plan.six, plan.bytes}.should eq({late.entries, late.exact, late.six, late.bytes})
+      end
+    end
+    {"k46-split", "k46-out", "k46-early-joint"}.each { |name| VisitPlan.paired_seed_policy?(name).should be_false }
+  end
+
   it "keeps split calibration opt-in and distinct from the joint policy" do
     split = VisitPlan.new(4096, 8192, "k46-split")
     baseline = VisitPlan.new(4096, 8192, "k46-out")

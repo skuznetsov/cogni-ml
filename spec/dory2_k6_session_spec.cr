@@ -38,7 +38,159 @@ require "spec"
     end
   end
 
+  private class K6ReadbackFailure < K6SplitCaptureSession
+    property reads_until_failure = 0
+
+    def logits : Array(Float32)
+      row = super
+      if @reads_until_failure > 0
+        @reads_until_failure -= 1
+        raise IO::Error.new("Injected K6 readback failure") if @reads_until_failure == 0
+      end
+      row
+    end
+  end
+
   describe ML::Dory2::Metal::QueuedK6Session do
+    it "replays a known token on independent maps without advancing the queued frontier" do
+      path = ENV["DORY2_Q4_GGUF"]?
+      pending!("Set DORY2_GPU_TESTS=1 and DORY2_Q4_GGUF") unless path && ENV["DORY2_GPU_TESTS"]? == "1"
+      lease = ML::Metal::ProcessLease.acquire
+      begin
+        pending!("Metal device unavailable") unless ML::Metal::Device.init!
+        baseline = ML::MetalBuffer.stats[:live_bytes]
+        weights = ML::Dory2::Metal::Weights.new(path.not_nil!)
+        begin
+          ids = Array(Int32).new(561) { |i| (i * 193 + 7) % 131072 }
+          token = 103
+          # The last page is partial. Compare all trial logits on a common
+          # top-two pair and the entire subsequent trajectory after rollback.
+          logits = {} of String => Array(Float32)
+          maps = {} of String => Array(Array(UInt8))
+          sequences = {} of String => Array(Int32)
+          final = {} of String => Array(Float32)
+          {"fp16", "k46-out", "k46-early", "k46-logit"}.each do |name|
+            session = K6SplitCaptureSession.new(weights, 2, 601, prepare_sparse: false)
+            begin
+              if name == "k46-logit"
+                session.capture_split_queries!(561, 40)
+                session.append(ids)
+                session.save_checkpoint
+                expect_raises(IO::Error, /checkpoint/) { session.freeze_k6_logit!(40, token) }
+                session.restore_checkpoint
+                session.page_modes.should be_empty
+                session.logit_choice.should be_nil
+                session.reset
+
+                session.capture_split_queries!(561, 40)
+                session.append(ids)
+                expect_raises(ArgumentError) { session.freeze_k6_logit!(40, 131072) }
+                session.position.should eq(561)
+                session.page_modes.should be_empty
+                session.logit_choice.should be_nil
+                session.reset
+
+                session.capture_split_queries!(561, 40)
+                session.append(ids)
+                expect_raises(ArgumentError) { session.freeze_k6_pages!(40, name) }
+                session.page_modes.should be_empty
+                session.reset
+              end
+              if name == "k46-out"
+                session.capture_page_queries!(561)
+              elsif name != "fp16"
+                session.capture_split_queries!(561, 40)
+              end
+              first = session.append(ids)
+              before = session.logits
+              if name == "k46-logit"
+                session.freeze_k6_logit!(40, token)
+                info = session.logit_choice.not_nil!
+                info.token.should eq(token)
+                ref = logits["fp16"]
+                top = ref.index(ref.max).not_nil!
+                runner = (0...ref.size).reject { |i| i == top }.max_by { |i| ref[i] }
+                {info.top, info.runner}.should eq({top, runner})
+                margins = logits.transform_values { |row| row[top].to_f64 - row[runner].to_f64 }
+                dense = margins["fp16"]
+                early = margins["k46-early"]
+                late = margins["k46-out"]
+                {info.dense_margin, info.early_margin, info.late_margin}.should eq({dense, early, late})
+                winner = (early - dense).abs < (late - dense).abs ? "k46-early" : "k46-out"
+                info.winner.should eq(winner)
+                session.page_modes.should eq(maps[winner])
+              elsif name == "k46-early"
+                plan = ML::Dory2::Metal::K6PagePlan.new(521, 601, name)
+                expected = Array.new(9) do |slot|
+                  scores = ML::Dory2::Metal::K6PagesPrefix.output_scores(session.kv_for_test(slot),
+                    521, 553, session.early_query_for_test(slot), 8)
+                  plan.select(slot, scores)
+                end
+                session.freeze_k6_pages!(40, name)
+                session.page_modes.should eq(expected)
+                session.page_modes.should_not eq(maps["k46-out"])
+              elsif name == "k46-out"
+                session.freeze_k6_pages!(40, name)
+              end
+              session.logit_choice.should be_nil unless name == "k46-logit"
+              session.page_modes_retained_bytes.should eq(name == "fp16" ? 0 : 9 * 9 * 8 // 4)
+              session.position.should eq(561)
+              session.logits.should eq(before)
+              session.greedy(1).should eq([first])
+              if name != "fp16"
+                plan = ML::Dory2::Metal::K6PagePlan.new(521, 601, name)
+                session.kv_bytes.should eq(9_i64 * (plan.bytes + 80 * 4096))
+                maps[name] = session.page_modes
+              end
+              session.save_checkpoint
+              session.append([token])
+              logits[name] = session.logits
+              session.restore_checkpoint
+              sequences[name] = session.greedy_steps(3)
+              final[name] = session.logits
+              if info = session.logit_choice
+                logits[name].should eq(logits[info.winner])
+                sequences[name].should eq(sequences[info.winner])
+                final[name].should eq(final[info.winner])
+              end
+            ensure
+              session.close
+            end
+          end
+
+          # Fail *after* the first packed forward. The session must still
+          # own the dense cache, without a live checkpoint or trial state.
+          failed = K6ReadbackFailure.new(weights, 2, 601, prepare_sparse: false)
+          begin
+            failed.capture_split_queries!(561, 40)
+            failed.append(ids)
+            dense = failed.logits
+            failed.reads_until_failure = 2
+            expect_raises(IO::Error, /Injected/) { failed.freeze_k6_logit!(40, token) }
+            failed.position.should eq(561)
+            failed.kv_bytes.should eq(9_i64 * 601 * 4096)
+            failed.page_modes.should be_empty
+            failed.page_modes_retained_bytes.should eq(0)
+            failed.logit_choice.should be_nil
+            failed.logits.should eq(dense)
+            failed.save_checkpoint
+            failed.append([token])
+            failed.logits.should eq(logits["fp16"])
+            failed.restore_checkpoint
+            failed.greedy_steps(3).should eq(sequences["fp16"])
+            failed.logits.should eq(final["fp16"])
+          ensure
+            failed.close
+          end
+        ensure
+          weights.close
+        end
+        ML::MetalBuffer.stats[:live_bytes].should eq(baseline)
+      ensure
+        lease.close
+      end
+    end
+
     it "preserves the hot frontier through a partial page, odd queued steps and rollback" do
       path = ENV["DORY2_Q4_GGUF"]?
       pending!("Set DORY2_GPU_TESTS=1 and DORY2_Q4_GGUF") unless path && ENV["DORY2_GPU_TESTS"]? == "1"

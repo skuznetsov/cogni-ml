@@ -1,12 +1,14 @@
 """Independent byte accounting and matched weight × KV comparisons for Dory2."""
 
+import math
 from collections import Counter
 
+EARLY_POLICIES = ('k46-early', 'k46-logit')
 QUERY_SPAN_POLICIES = ('k46-first', 'k46-spread', 'k46-first-spread')
 FIRST_POLICIES = ('k46-first', 'k46-first-spread')
 SPREAD_POLICIES = ('k46-spread', 'k46-first-spread')
 TIE_POLICIES = ('k46-tie',)
-TWO_BLOCK_POLICIES = (*TIE_POLICIES, 'k46-split')
+TWO_BLOCK_POLICIES = (*TIE_POLICIES, 'k46-split', *EARLY_POLICIES)
 SPAN_POLICIES_WITH_METADATA = (*QUERY_SPAN_POLICIES, *TWO_BLOCK_POLICIES, 'k46-joint')
 POLICIES = ('k46', 'k46-control', 'k6-guard', 'k46-q', 'k46-out', *SPAN_POLICIES_WITH_METADATA)
 PAGE_ARMS = ('bf16', 'fp16', 'bf16-k6', 'k6', 'bf16-k46', 'bf16-k46-q',
@@ -18,12 +20,64 @@ SPREAD_ARMS = ('bf16', 'fp16', 'bf16-k46-out', 'k46-out',
 TIE_ARMS = ('bf16', 'fp16', 'bf16-k46-out', 'k46-out', 'bf16-k46-tie', 'k46-tie')
 JOINT_ARMS = ('bf16', 'fp16', 'bf16-k46-out', 'k46-out', 'bf16-k46-joint', 'k46-joint')
 SPLIT_ARMS = ('bf16', 'fp16', 'bf16-k46-out', 'k46-out', 'bf16-k46-split', 'k46-split')
+EARLY_ARMS = ('bf16', 'fp16', 'bf16-k46-out', 'k46-out',
+              'bf16-k46-early', 'k46-early', 'bf16-k46-logit', 'k46-logit')
 
 
 def early_query_span(policy, hot):
     if policy not in TWO_BLOCK_POLICIES or hot < 16:
         raise ValueError('expected two disjoint query blocks')
-    return 8 if policy == 'k46-split' else hot - 8
+    return hot - 8 if policy == 'k46-tie' else 8
+
+
+def validate_logit_choice(choice, expected_token=None):
+    """Validate the exact free/timing logit-choice record and its deterministic winner."""
+    fields = {'winner', 'token', 'top', 'runner', 'dense_margin', 'early_margin', 'late_margin'}
+    if not isinstance(choice, dict) or set(choice) != fields:
+        raise ValueError('invalid logit_choice fields')
+    if choice['winner'] not in ('k46-early', 'k46-out'):
+        raise ValueError('invalid logit_choice winner')
+    for name in ('token', 'top', 'runner'):
+        value = choice[name]
+        if type(value) is not int or not 0 <= value < 131072:
+            raise ValueError(f'logit_choice {name} is outside token range')
+    if choice['top'] == choice['runner']:
+        raise ValueError('logit_choice top and runner must differ')
+    if expected_token is not None:
+        if type(expected_token) is not int or not 0 <= expected_token < 131072:
+            raise ValueError('expected logit_choice prompt token is outside token range')
+        if choice['token'] != expected_token:
+            raise ValueError('logit_choice token does not match prompt token')
+    margins = []
+    for name in ('dense_margin', 'early_margin', 'late_margin'):
+        value = choice[name]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f'logit_choice {name} is not numeric')
+        value = float(value)
+        if not math.isfinite(value):
+            raise ValueError(f'logit_choice {name} is not finite')
+        margins.append(value)
+    dense, early, late = margins
+    if dense < 0:
+        raise ValueError('logit_choice dense margin is negative')
+    expected = 'k46-early' if abs(early - dense) < abs(late - dense) else 'k46-out'
+    if choice['winner'] != expected:
+        raise ValueError('logit_choice winner does not match margin rule')
+    return expected
+
+
+def validate_logit_selection(choice, selected_modes, selected_ids,
+                             early_modes, early_ids, out_modes, out_ids):
+    """Bind a logit-selected map and generated IDs to the named frozen arm."""
+    winner = validate_logit_choice(choice)
+    expected_modes, expected_ids = ((early_modes, early_ids) if winner == 'k46-early'
+                                    else (out_modes, out_ids))
+    values = (selected_modes, selected_ids, expected_modes, expected_ids)
+    if any(not isinstance(value, list) for value in values):
+        raise ValueError('logit winner arms must contain list maps and generated IDs')
+    if selected_modes != expected_modes or selected_ids != expected_ids:
+        raise ValueError('logit winner map or generated IDs differ from frozen winner arm')
+    return winner
 
 
 def cold_bytes(policy, cold, context, modes):

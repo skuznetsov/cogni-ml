@@ -7,11 +7,11 @@ import re
 from collections import Counter
 from pathlib import Path
 
-from k6_pages import (JOINT_ARMS, OUTPUT_ARMS, PAGE_ARMS, POLICIES, QUERY_SPAN_POLICIES,
+from k6_pages import (EARLY_ARMS, JOINT_ARMS, OUTPUT_ARMS, PAGE_ARMS, POLICIES, QUERY_SPAN_POLICIES,
                       SPAN_POLICIES_WITH_METADATA, SPLIT_ARMS, SPREAD_ARMS, SPREAD_POLICIES,
                       TIE_ARMS, TWO_BLOCK_POLICIES, early_query_span,
                       cold_bytes, interactions, page_transitions, validate_joint_transitions,
-                      validate_tie_transitions)
+                      validate_logit_choice, validate_logit_selection, validate_tie_transitions)
 
 ARMS = ('bf16', 'fp16', 'p6')
 TAIL_ARMS = (*ARMS, 'tail', 'sink')
@@ -19,7 +19,7 @@ NATIVE_ARMS = ('bf16', 'fp16', 'p8-tail', 'k6')
 STOP = (2, 11)
 HOT = 1024
 PACKED_ARMS = frozenset((*NATIVE_ARMS[2:], *OUTPUT_ARMS[2:], *SPREAD_ARMS[2:],
-                         *TIE_ARMS[2:], *JOINT_ARMS[2:], *SPLIT_ARMS[2:]))
+                         *TIE_ARMS[2:], *JOINT_ARMS[2:], *SPLIT_ARMS[2:], *EARLY_ARMS[2:]))
 KNOWN_ARMS = PACKED_ARMS.union(TAIL_ARMS)
 REFINEMENT_ARMS = (TIE_ARMS, JOINT_ARMS, SPLIT_ARMS)
 
@@ -118,6 +118,12 @@ def index_rows(samples, rows, arm):
                 raise ValueError(f'{arm} {case}: invalid compact slot count')
             # Cold payload excludes the shared 256-entry Float32 table.
             metadata.update(packed_cold_bytes=cold * (compact * 2304 + (9 - compact) * 2560))
+        if arm.removeprefix('bf16-') == 'k46-logit':
+            if type(sample['holdout']) is not int or sample['holdout'] != 1:
+                raise ValueError(f'{arm} {case}: logit choice requires holdout=1')
+            validate_logit_choice(row.get('logit_choice'), expected_token=sample['ids'][-1])
+        elif 'logit_choice' in row:
+            raise ValueError(f'{arm} {case}: stale logit choice metadata')
         if case in indexed or n <= HOT + sink or any(
                 type(row.get(k)) is not type(v) or row[k] != v for k, v in metadata.items()):
             raise ValueError(f'{arm} {case}: mismatched run')
@@ -238,11 +244,13 @@ def collect(root, tokenizer, tokenizer_path, arms=ARMS):
                                candidates=[candidates[k] for k in sorted(candidates)]))
         result = dict(id=case, family=task['family'], expected=task['expected'],
                       kind=task['kind'], language=task['language'], outputs=outputs)
-        if arms in (PAGE_ARMS, OUTPUT_ARMS, SPREAD_ARMS, *REFINEMENT_ARMS):
+        if arms in (PAGE_ARMS, OUTPUT_ARMS, SPREAD_ARMS, *REFINEMENT_ARMS, EARLY_ARMS):
             if arms == SPREAD_ARMS:
                 policies = ('k46-out', *QUERY_SPAN_POLICIES)
             elif arms == OUTPUT_ARMS:
                 policies = ('k46', 'k46-q', 'k46-out')
+            elif arms == EARLY_ARMS:
+                policies = ('k46-out', 'k46-early', 'k46-logit')
             elif arms in REFINEMENT_ARMS:
                 policies = ('k46-out', arms[-1])
             else:
@@ -259,6 +267,22 @@ def collect(root, tokenizer, tokenizer_path, arms=ARMS):
                     label = 'pages_' + prefix.replace('-', '_') + 'k46_out_to_' + arms[-1].removeprefix('k46-')
                     result[label] = check(runs[prefix + 'k46-out'][case]['page_modes'],
                                           runs[prefix + arms[-1]][case]['page_modes'])
+            if arms == EARLY_ARMS:
+                for prefix in ('bf16-', ''):
+                    selected = runs[prefix + 'k46-logit'][case]
+                    validate_logit_selection(
+                        selected['logit_choice'], selected['page_modes'], selected['ids'],
+                        runs[prefix + 'k46-early'][case]['page_modes'],
+                        runs[prefix + 'k46-early'][case]['ids'],
+                        runs[prefix + 'k46-out'][case]['page_modes'],
+                        runs[prefix + 'k46-out'][case]['ids'])
+                    dense_arm = 'bf16' if prefix else 'fp16'
+                    if selected['logit_choice']['top'] != runs[dense_arm][case]['ids'][0]:
+                        raise ValueError(f"{prefix or 'q4'} k46-logit {case}: dense top token differs from frozen control")
+                result['logit_choice'] = {
+                    'bf16': runs['bf16-k46-logit'][case]['logit_choice'],
+                    'q4': runs['k46-logit'][case]['logit_choice'],
+                }
         results.append(result)
     return results, review
 
@@ -315,6 +339,8 @@ def score(results, review, grades, arms=ARMS):
 
 
 def selected_arms(args):
+    if getattr(args, 'early_kv', False):
+        return EARLY_ARMS
     if getattr(args, 'split_kv', False):
         return SPLIT_ARMS
     if getattr(args, 'joint_kv', False):
@@ -351,6 +377,7 @@ def main():
     modes.add_argument('--split-kv', action='store_true', help='propose on eight earlier queries and validate on the final eight')
     modes.add_argument('--joint-kv', action='store_true', help='compare independent and joint page scoring')
     modes.add_argument('--tie-kv', action='store_true', help='compare output scoring with the early-query tie-break policy')
+    modes.add_argument('--early-kv', action='store_true', help='compare early-query page scores and dense-margin logit selection')
     args = parser.parse_args()
     arms = selected_arms(args)
     root = args.directory
@@ -366,10 +393,12 @@ def main():
     if review and (not args.verdicts or parse((root / 'review.json').read_text()) != review):
         parser.error('supply verdicts for the current blinded review')
     totals = score(results, review, parse(args.verdicts.read_text()) if args.verdicts else {}, arms)
-    if arms in (PAGE_ARMS, OUTPUT_ARMS, SPREAD_ARMS, *REFINEMENT_ARMS):
+    if arms in (PAGE_ARMS, OUTPUT_ARMS, SPREAD_ARMS, *REFINEMENT_ARMS, EARLY_ARMS):
         if arms in REFINEMENT_ARMS:
             policies = ('k46-out', arms[-1])
             page_policies = policies
+        elif arms == EARLY_ARMS:
+            policies = page_policies = ('k46-out', 'k46-early', 'k46-logit')
         elif args.spread_kv:
             policies = ('k46-out', *QUERY_SPAN_POLICIES)
             page_policies = policies
@@ -393,6 +422,11 @@ def main():
                 for row in results:
                     transitions.update(row[label])
                 totals[label] = dict(transitions)
+        if arms == EARLY_ARMS:
+            totals['logit_winners'] = {
+                weight: {winner: sum(row['logit_choice'][weight]['winner'] == winner for row in results)
+                         for winner in ('k46-early', 'k46-out')}
+                for weight in ('bf16', 'q4')}
     dump(root / 'results.json', dict(summary=totals, cases=results))
     print(json.dumps(totals, indent=2))
 

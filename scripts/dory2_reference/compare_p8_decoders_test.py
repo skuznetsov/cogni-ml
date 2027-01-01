@@ -1,6 +1,8 @@
 """Rank complete paged decode windows without starting Metal."""
 import unittest
 from unittest.mock import patch
+from pathlib import Path
+import tempfile
 
 import compare_p8_decoders as comparison
 
@@ -104,6 +106,33 @@ class NativeKVTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Unexpected early query metadata'):
             comparison.check_candidate(output)
 
+    def test_early_and_logit_modes_require_causal_spans_and_logit_record(self):
+        from k6_pages import cold_bytes
+
+        modes = [[16] + [6] * 11 + [4] * 52] * 9
+        cold, prefix, context = 512, 1520, 1616
+        hot = 9 * (context - cold) * 4096
+        choice = dict(winner='k46-early', token=1001, top=42, runner=17,
+                      dense_margin=1.0, early_margin=0.9, late_margin=1.2)
+        for mode in ('k46-early', 'k46-logit'):
+            info = dict(mode=mode, cold=cold, prefix=prefix, context=context,
+                        kv_bytes=hot + cold_bytes(mode, cold, context, modes),
+                        wide_pages=[], page_modes=modes, query_rows=8, query_span=8,
+                        early_query_rows=8, early_query_span=8)
+            if mode == 'k46-logit':
+                info['logit_choice'] = choice
+            comparison.check_candidate(info)
+            for key in ('query_rows', 'query_span', 'early_query_rows', 'early_query_span'):
+                with self.subTest(mode=mode, key=key), self.assertRaises(ValueError):
+                    comparison.check_candidate(dict(info, **{key: 7}))
+            if mode == 'k46-logit':
+                for bad in (None, dict(choice, winner='k46-out'), dict(choice, token=131072)):
+                    with self.subTest(choice=bad), self.assertRaises(ValueError):
+                        comparison.check_candidate(dict(info, logit_choice=bad))
+            else:
+                with self.assertRaisesRegex(ValueError, 'Unexpected logit choice'):
+                    comparison.check_candidate(dict(info, logit_choice=choice))
+
 
 class TimingTest(unittest.TestCase):
     def test_real_clock_windows_cannot_be_swapped(self):
@@ -140,6 +169,67 @@ class TimingTest(unittest.TestCase):
         self.assertIsNone(pair['fp16']['best'])
         self.assertEqual(pair['paged']['eligible'], 0)
         self.assertIsNone(pair['delta_percent'])
+
+    def test_signed_gaps_follow_dense_ids_even_after_a_reversal_or_tie(self):
+        # A different winner outside the dense pair is handled by top-1 and KL.
+        dense = comparison.np.array([[2., 1., 0.], [5., 5., 5.], [1., 2., 3.]])
+        candidate = comparison.np.array([[1., 2., 0.], [4., 5., 8.], [9., 2., 3.]])
+        self.assertEqual(comparison.dense_gap_errors(dense, candidate).tolist(), [2., 1., 0.])
+        self.assertEqual(dense[0].tolist(), [2., 1., 0.])
+
+    def test_logit_timing_uses_dense_first_token_and_excludes_calibration_row(self):
+        prefix = 4080
+        ids = list(range(prefix + 16))
+        greedy = [42] + list(range(1, 16))
+        ref = dict(mode='fp16', kv_bytes=4096 * 9 * 4096, prefix=prefix, context=4096,
+                   steps=16, warmup_steps=32, greedy=greedy,
+                   ids_sha256='same', prefill_sha256='prefill', first=42,
+                   decoder='direct', sparse_layers=[])
+        choice = dict(winner='k46-early', token=42, top=42, runner=17,
+                      dense_margin=1.0, early_margin=0.9, late_margin=1.2)
+        run = dict(ref, mode='k46-logit', kv_bytes=3 << 30, logit_choice=choice,
+                   cold=3072, query_rows=8, query_span=8, early_query_rows=8,
+                   early_query_span=8, page_modes=[], wide_pages=[], packed_sha256='p',
+                   decoded_sha256='d', logits_sha256='l', alternate_logits=[],
+                   final_logits_sha256='f')
+        base_logits = comparison.np.arange(16, dtype=float)[:, None] + [[0.0, 1.0]]
+        candidate_logits = base_logits + 10
+        candidate_logits[0, 1] = -1000.0
+
+        def metric_rows(base, candidate, labels):
+            self.assertEqual(base[:, 0].tolist(), list(range(1, 16)))
+            self.assertEqual(candidate[:, 0].tolist(), list(range(11, 26)))
+            self.assertEqual(labels[0], prefix + 2)
+            self.assertEqual(len(labels), 14)
+            return dict(top1_match=[True] * len(base), kl_nats=[0.1] * len(base),
+                        delta_nll_nats=[0.0] * len(labels))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ids_file = Path(tmp) / 'ids.txt'
+            ids_file.write_text(','.join(map(str, ids)))
+            with patch.object(comparison, 'load_run', side_effect=[(ref, base_logits),
+                                                                    (run, candidate_logits)]), \
+                    patch.object(comparison, 'check_candidate'), \
+                    patch.object(comparison, 'compare', side_effect=metric_rows):
+                result = comparison.score(ids_file, Path('fp16'), Path('logit'), [])
+            self.assertEqual((result['rows'], result['label_rows'], result['top1_rows']),
+                             (15, 14, 15))
+
+            self.assertEqual(result['post_calibration']['margin_mae'], 0.0)
+            self.assertAlmostEqual(result['post_calibration']['mean_kl_nats'], 0.1)
+            wrong = dict(run, logit_choice=dict(choice, token=43))
+            with patch.object(comparison, 'load_run', side_effect=[(ref, base_logits),
+                                                                    (wrong, candidate_logits)]), \
+                    patch.object(comparison, 'check_candidate'):
+                with self.assertRaisesRegex(ValueError, 'prompt token'):
+                    comparison.score(ids_file, Path('fp16'), Path('logit'), [])
+
+            wrong_top = dict(run, logit_choice=dict(choice, top=43))
+            with patch.object(comparison, 'load_run', side_effect=[(ref, base_logits),
+                                                                    (wrong_top, candidate_logits)]), \
+                    patch.object(comparison, 'check_candidate'):
+                with self.assertRaisesRegex(ValueError, 'dense top token'):
+                    comparison.score(ids_file, Path('fp16'), Path('logit'), [])
 
     def test_one_eligible_arm_keeps_its_result_without_a_delta(self):
         clocks = [(1320, 16, .91, 98)] * 3 + [None, (1372, 15, .9, 95), None]

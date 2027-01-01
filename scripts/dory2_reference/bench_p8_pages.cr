@@ -86,7 +86,7 @@ while (arg = ARGV.first?) && arg.starts_with?("--")
   end
   ARGV.shift
 end
-raise "Usage: bench_p8_pages [--decode=scalar|sparse|queued|queued-dense] [--length=N] [--warmup] fp16|p8|p8-tail|k6|k46|k46-q|k46-out|k46-tie|k46-joint|k46-split|k46-first|k46-spread|k46-first-spread|k46-control|k6-guard|pagesN|uniformN|projectedN|massN|hybridNxR|spreadNxR|queryNxR IDS_FILE NEW_DIR [REPS] [STEPS] [ALTERNATE_IDS ...]" unless ARGV.size >= 3
+raise "Usage: bench_p8_pages [--decode=scalar|sparse|queued|queued-dense] [--length=N] [--warmup] fp16|p8|p8-tail|k6|k46|k46-q|k46-out|k46-tie|k46-joint|k46-split|k46-early|k46-logit|k46-first|k46-spread|k46-first-spread|k46-control|k6-guard|pagesN|uniformN|projectedN|massN|hybridNxR|spreadNxR|queryNxR IDS_FILE NEW_DIR [REPS] [STEPS] [ALTERNATE_IDS ...]" unless ARGV.size >= 3
 mode, path, folder = ARGV.first(3)
 page_mode = Dory::K6PagePlan::POLICIES.includes?(mode)
 raise "Expected a page-aligned evaluation length" unless length.in?(4096..Dory::Session::MAX_CONTEXT) && length % 32 == 0
@@ -99,6 +99,8 @@ reconstruction = 0
 query_weighted = mode.starts_with?("query")
 tie_policy = Dory::K6PagePlan.tie_policy?(mode)
 split_policy = Dory::K6PagePlan.split_policy?(mode)
+paired_seed_policy = Dory::K6PagePlan.paired_seed_policy?(mode)
+logit_policy = mode == "k46-logit"
 key_ranking = if mode.starts_with?("mass")
                 Dory::PagedP8KeyRanking::SquaredProbability
               elsif mode.starts_with?("projected")
@@ -117,6 +119,9 @@ percent = if match = /\A(?:pages|uniform|projected|mass)(\d{1,3})\z/.match(mode)
           end
 raise "Invalid page budget or run length" unless percent.in?(0..100) && reps >= 0 && steps.in?(1..(Dory::Session::MAX_CONTEXT - prefix))
 ids = read_ids(path, length)
+if paired_seed_policy && cold <= 0
+  raise "#{mode} requires actual cold rows"
+end
 ids_hash = Digest::SHA256.hexdigest(ids.join(","))
 suffixes = {ids_hash => ids.last(SUFFIX)}
 ARGV.skip(5).each do |alternate|
@@ -168,7 +173,7 @@ begin
                 plans = session.wide_pages
                 token
               else
-                if split_policy && session.is_a?(Dory::K6Session)
+                if (split_policy || paired_seed_policy) && session.is_a?(Dory::K6Session)
                   session.capture_split_queries!(prefix, HOT)
                 elsif tie_policy && session.is_a?(Dory::K6Session)
                   session.capture_tie_queries!(prefix, HOT)
@@ -183,7 +188,13 @@ begin
                   freeze_seconds = (Time.instant - freeze).total_seconds
                 elsif session.is_a?(Dory::K6Session)
                   freeze = Time.instant
-                  page_mode ? session.freeze_k6_pages!(HOT, mode) : session.freeze_k6!(HOT)
+                  if logit_policy
+                    session.freeze_k6_logit!(HOT, token)
+                    choice = session.logit_choice || raise "Missing Dory2 logit choice after k46-logit freeze"
+                    raise "Dory2 logit choice token differs from dense-prefix first token" unless choice.token == token
+                  else
+                    page_mode ? session.freeze_k6_pages!(HOT, mode) : session.freeze_k6!(HOT)
+                  end
                   freeze_seconds = (Time.instant - freeze).total_seconds
                 end
                 token
@@ -260,8 +271,16 @@ begin
                 decoded_sha256: cold_sha, packed_sha256: packed_sha, kv_bytes: bytes, wide_pages: plans, first: first, greedy: greedy,
                 selection_seconds: selection_seconds, freeze_seconds: freeze_seconds,
                 prefill_plus_freeze_seconds: total_seconds, timings: timings}
-      output = if split_policy || tie_policy
-                 result.merge(early_query_rows: 8, early_query_span: split_policy ? 8 : HOT - 8)
+      output = if split_policy || tie_policy || paired_seed_policy
+                 augmented = result.merge(early_query_rows: 8, early_query_span: (split_policy || paired_seed_policy) ? 8 : HOT - 8)
+                 if logit_policy
+                   choice = session.as?(Dory::K6Session).try(&.logit_choice) ||
+                            raise "Missing Dory2 logit choice for k46-logit result"
+                   raise "Dory2 logit choice token differs from result.first" unless choice.token == first
+                   augmented.merge(logit_choice: choice)
+                 else
+                   augmented
+                 end
                else
                  result
                end

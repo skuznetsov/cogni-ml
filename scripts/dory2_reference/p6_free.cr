@@ -78,6 +78,16 @@ private def run_prompt(weights : Dory::Weights, arm : String, prompt : Prompt, o
     raise ArgumentError.new("Prompt context exceeds Dory2 capacity")
   end
   policy = arm.lchop("bf16-")
+  paired_seed_policy = Dory::K6PagePlan.paired_seed_policy?(policy)
+  if paired_seed_policy
+    raise ArgumentError.new("#{policy} requires actual cold rows") unless prompt.ids.size > 1024
+    if policy == "k46-logit" && prompt.holdout != 1
+      raise ArgumentError.new("k46-logit requires holdout=1")
+    end
+    if policy == "k46-early" && prompt.holdout == 0 && prompt.max_new == 1
+      raise ArgumentError.new("k46-early requires a post-freeze token when holdout=0")
+    end
+  end
   page_mode = Dory::K6PagePlan::POLICIES.includes?(policy)
   session = case
             when policy == "k6" || page_mode then Dory::K6Session.new(weights, 2, context)
@@ -95,7 +105,7 @@ private def run_prompt(weights : Dory::Weights, arm : String, prompt : Prompt, o
     query_span = 0
     early_query_span = 0
     early_query_rows = 0
-    if Dory::K6PagePlan.split_policy?(policy) && session.is_a?(Dory::K6Session)
+    if (Dory::K6PagePlan.split_policy?(policy) || paired_seed_policy) && session.is_a?(Dory::K6Session)
       query_span = early_query_span = early_query_rows = 8
       session.capture_split_queries!(prompt.ids.size - prompt.holdout, 1024 - prompt.holdout)
     elsif Dory::K6PagePlan.tie_policy?(policy) && session.is_a?(Dory::K6Session)
@@ -131,7 +141,12 @@ private def run_prompt(weights : Dory::Weights, arm : String, prompt : Prompt, o
       hot_rows = 1024 - prompt.holdout
       payload_bytes = case session
                       when Dory::K6Session
-                        page_mode ? session.freeze_k6_pages!(hot_rows, policy) : session.freeze_k6!(hot_rows)
+                        if policy == "k46-logit"
+                          session.freeze_k6_logit!(hot_rows, prompt.ids.last)
+                          raise "Missing Dory2 logit choice after k46-logit freeze" unless session.logit_choice
+                        else
+                          page_mode ? session.freeze_k6_pages!(hot_rows, policy) : session.freeze_k6!(hot_rows)
+                        end
                         session.kv_bytes
                       when Dory::P8Session
                         session.freeze_p8!(hot_rows, refine: false)
@@ -182,6 +197,11 @@ private def run_prompt(weights : Dory::Weights, arm : String, prompt : Prompt, o
         if early_query_rows > 0
           json.field "early_query_span", early_query_span
           json.field "early_query_rows", early_query_rows
+        end
+        if policy == "k46-logit"
+          choice = session.as?(Dory::K6Session).try(&.logit_choice) ||
+                   raise "Missing Dory2 logit choice for k46-logit output"
+          json.field "logit_choice", choice
         end
       end
     end

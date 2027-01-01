@@ -972,6 +972,13 @@ moved selection eight queries earlier and used the final eight for
 acceptance. This reduced subsequent Q4_K_M attention SSE by 13.78%
 against `k46-out`, mostly from the earlier seed. It retained 50/82
 correct answers with one fix and one loss relative to FP16 KV.
+The [early seed and logit test](dory2_k6_pages.md#early-seed-and-logit-sensitivity)
+let the early seed generate by itself and tested a choice between two
+maps using the final known prompt token. Early also scored 50/82
+with one fix and one loss. Choosing by the initial logit gap scored
+49/82. Both missed the booking time. The synthetic 256K freeze fit
+within 3 GiB of measured KV allocation plus retained host tags, with
+a requested conversion peak of 12.001 GiB above the non-KV baseline.
 The CLI continues to use FP16 KV.
 
 ### Adaptive P8-tail decode on Metal

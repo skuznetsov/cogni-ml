@@ -4,7 +4,9 @@ This experiment asks two different questions. Can the complete cache fit
 in 3 GiB at 262,144 tokens? Can a page selector preserve
 the answers obtained with the same weights and dense FP16 KV?
 The [existing fixed K6/V6 results](dory2.md#one-disputed-digit) motivate
-the second question. The policy is opt-in and applies after dense prefill.
+the second question. All mixed policies are opt-in and apply after dense prefill.
+The [early seed and logit comparison](#early-seed-and-logit-sensitivity)
+tests whether better attention scores preserve actual answers.
 
 ## Page selection and layout
 
@@ -77,7 +79,10 @@ future tokens**. One visit holds 32,640 directory entries. The stream is
 | Mixed K4/K6/FP16 selectors | 3,220,867,584 | 2.9997 |
 
 The planner rounds each GPU allocation to 16 KiB and reserves another
-32 KiB per visit for the host audit map (293,760 mode bytes in total).
+32 KiB per visit for the host audit map and overhead. The initial
+measurements below used 293,760 host mode bytes. The later
+[packed audit map](#early-seed-and-logit-sensitivity) uses 73,440
+bytes at the same quotas. Earlier tables retain their original accounting.
 Weights, temporary exports, allocator metadata, workspaces and conversion
 peak are separate. The current freeze still needs the original dense cache
 while building the new one. A 3 GiB machine cannot run this conversion.
@@ -1145,9 +1150,9 @@ free generations measure effects that propagate through later tokens.
 The existing `k46-out` policy uses the late block for page selection.
 Shifting selection eight tokens back changes the seed and can move
 precision between KV heads. Comparing only `k46-out` and `k46-split`
-therefore confounds this shift with the validation rule. Two probe-only
-controls use the same early seed and exact same proposal as the new
-runtime policy. `k46-early` keeps the seed. `k46-early-joint` evaluates
+therefore confounds this shift with the validation rule. In this split
+study two probe controls use the same early seed as the runtime policy.
+`k46-early` keeps the seed. `k46-early-joint` evaluates
 the proposal on the early block itself. Comparing `k46-split` with
 `k46-early-joint` isolates the effect of changing the acceptance queries.
 
@@ -1350,6 +1355,267 @@ settings. The parent revision for this experiment was `d40332c2`.
 indexes the local evidence. Recheck these findings after any change to
 the model, prompts, tokenizer, capture schedule, cache budget, scorer
 or decode path. Speeds apply only to the tested device and conditions.
+
+## Early seed and logit sensitivity
+
+The earlier split study used `k46-early` only inside a fixed-history
+probe. Here it can generate freely. With prefill ending at exclusive
+position `e`, it scores only the projected queries in `[e-16,e-8)`
+and gives the scorer a visible length of `e-8`. The late seed
+(`k46-out`) scores `[e-8,e)`. Both leave the same FP16 suffix.
+Neither runs the joint proposal or acceptance passes.
+
+The opt-in `k46-logit` selector chooses one of those two complete maps
+for all nine attention visits. It holds the weights fixed and runs
+three one-token Metal forwards from the same recurrent checkpoint.
+In free generation the token is the final **known prompt token**.
+The first forward uses FP16 KV. Let `a` and `b` be the two highest
+logit IDs on that forward, and let `m = z[a] - z[b]`. For each
+candidate, measure the signed gap on **those same IDs**, even if
+their order changes. Choose the early map only when
+`abs(m_early - m) < abs(m_late - m)`. Ties keep the late map.
+This is a finite difference through the model. It ignores changes
+to other vocabulary entries and does not measure future sensitivity.
+
+The trials restore the frontier and recurrent state after each append.
+The actual generation consumes the prompt token again from the frozen
+cache. The selector sees no task key or subsequent answer tokens.
+The new [transfer audit](../scripts/dory2_reference/k6_logit_transfer.py)
+first rechecks the split probe's causal scores, hashes both Q4_K_M
+maps against it and checks that the selected map and generated IDs
+equal the chosen standalone run. It excludes the calibration decision
+from later attention SSE on the fixed FP16-KV histories. It compares
+free token decisions only up to the first fork shared by the dense,
+early and late trajectories.
+
+### Capacity after calibration
+
+The 256K synthetic fixture checks all nine page streams, their
+directories, a known attention result at the last position and a final
+full-model append. It warms the page pipelines, then charges the whole
+change in Metal allocation to the cache, even if a trial also triggers
+a first-use allocation elsewhere. Before changing the host representation,
+the logit run exceeded the cap by 211,840 bytes. Its device delta was
+262,144 bytes larger than the early run. The requested buffer counts
+were identical. The allocation counter alone does not establish what
+owns the difference.
+
+The [host map](../src/ml/models/dory2/metal/k6_page_mode_map.cr)
+now stores four audit tags per byte for all page policies. Export
+expands a detached array. The GPU directory, budget, selected modes and
+decoder are unchanged. The retained host payload fell from 293,760 to
+73,440 bytes, with no adjustment to the original ceiling.
+
+| Bytes at 262,144 positions | Early | Logit |
+|---|---:|---:|
+| Requested GPU KV | 3,220,867,584 | 3,220,867,584 |
+| Net device allocation at 1 s | 3,220,881,408 | 3,221,143,552 |
+| Device delta plus retained host tags | 3,220,954,848 | 3,221,216,992 |
+| Remaining below 3 GiB | 270,624 | 8,480 |
+
+The device readings were stable immediately, at 200 ms and at 1 s.
+These are cache figures for this device and fixture. They exclude
+weights, pre-existing workspaces, temporary host exports, object
+headers and allocator metadata. The peak **requested** Metal storage
+above the initial non-KV live set was 12,886,313,472 bytes (12.001 GiB)
+in both runs. The dense prefix stays live through conversion. Neither
+the peak physical footprint nor language quality at 256K was measured.
+
+### Queued generation on M2 Max
+
+Each separate Q4_K_M process warmed up for 32 steps before four
+64-successor passes. The second FP16 16K process checked the initial
+1371.5 MHz result against 1398 MHz. Take the best pass from the pool of
+eligible repetitions, requiring three fresh idle readings at or below
+10% before launch and each timed pass, at least 1370 MHz active-time
+weighted frequency, at least 70% clock coverage and at least 70% busy.
+A separate clock audit recomputed the rankings. The initial controls
+used the frozen reference executables. The new binaries use packed
+host tags. Freeze time is a separate single observation per process.
+
+| Context and KV | Eligible | Best tok/s | MHz | Freeze s | Later mean KL (nats) |
+|---|---:|---:|---:|---:|---:|
+| Russian 4K FP16 | 4/4 | 77.246 | 1398.0 | 0 | 0 |
+| 4K late | 4/4 | 73.485 | 1398.0 | 0.248 | 0.00008004 |
+| 4K early | 4/4 | 72.690 | 1398.0 | 0.240 | 0.00008920 |
+| 4K logit | 3/4 | 71.919 | 1386.9 | 0.473 | 0.00008920 |
+| C++ 16K FP16 | 6/8 | 65.707 | 1398.0 | 0 | 0 |
+| 16K late | 4/4 | 69.907 | 1398.0 | 0.556 | 0.00006075 |
+| 16K early | 4/4 | 70.133 | 1398.0 | 0.542 | 0.00009317 |
+| 16K logit | 4/4 | 69.969 | 1398.0 | 1.688 | 0.00006075 |
+
+Every packed run matched all 64 dense successors and all 15 later
+teacher-forced argmaxes. Both initial suffix inputs matched the dense
+prediction. Independently recomputing the top two IDs and all three
+signed margins from the first forced rows reproduced both choices.
+The selected map, complete forced logit stream, final logit digest
+and successor IDs matched the chosen standalone run. The early map
+changed 655 of 3,456 entries at 4K and 2,427 of 17,280 at 16K.
+At 4K the selector chose early, reducing the calibration gap error
+from 0.03258 to 0.02139 despite higher subsequent KL. At 16K it
+chose late. The decoder is shared. Differences of a few tenths of a
+token per second between the packed runs do not establish a ranking.
+
+Early beat FP16 by 6.74% in 16K decode and trailed by 5.90% at 4K.
+At 16K, adding freeze time to the fastest 64-step interval gives
+0.974 s for FP16, 1.471 s for late, 1.455 s for early and 2.602 s
+for logit, excluding prefill. The logit trials add work before any
+answer can be emitted. Short completions do not recover that cost.
+
+For each of the 15 later rows the comparator identifies that row's
+two highest dense logits, breaking ties by lower token ID. It measures
+the absolute change of their signed gap. An independent stable sort
+and scalar subtraction reproduced every mean. On **both** prompts
+the selected map had lower distortion at calibration but higher
+mean distortion afterwards. At 4K, early gave 0.02542 against 0.02187
+for late. At 16K, late gave 0.01661 against 0.01452 for early. The
+selected map gave the smaller error on 7 of 15 later rows in each
+case. At 16K, late still had lower mean KL and a smaller worst gap
+error (0.05263 versus 0.10799). A single pair does not describe the
+full logit distribution.
+
+### Free generation on 82 tasks
+
+We reused the four byte-checked control files from the split study
+for each cohort (FP16 KV and late, each at both weight precisions).
+Early and logit generated fresh greedy answers on the same 186,111
+input tokens. The 24, 38, 12 and 8 task cohorts have distinct prompts.
+No run reached its generation limit. For all 164 choices the map and
+entire generated token sequence matched the selected standalone arm.
+
+Compare every packed arm against FP16 KV at its **own** weight
+precision. A fix recovers a wrong answer. A loss changes a correct
+answer to a wrong one. Identical means the full token sequence matches.
+
+| Weights | KV | Correct / 82 | Fixed / lost | Facts / 64 | Identical / 82 |
+|---|---|---:|---:|---:|---:|
+| BF16 | FP16 | 52 | — | 51 | 82 |
+| BF16 | Late | 52 | 0 / 0 | 51 | 75 |
+| BF16 | Early | 52 | 0 / 0 | 51 | 73 |
+| BF16 | Logit | 52 | 0 / 0 | 51 | 75 |
+| Q4_K_M | FP16 | 50 | — | 51 | 82 |
+| Q4_K_M | Late | 50 | 2 / 2 | 50 | 70 |
+| Q4_K_M | Early | 50 | 1 / 1 | 52 | 75 |
+| Q4_K_M | Logit | 49 | 1 / 2 | 51 | 71 |
+
+Early changed 14,336 page/head assignments from late at Q4_K_M and
+14,590 at BF16, affecting all 82 prompts at each precision. The BF16
+selector chose early 25 times. It reduced the first gap MAE from
+0.03733 for late to 0.03155 with no change in whole-answer accuracy.
+
+Of the 66 objective tasks, Q4_K_M got 42 right with dense or late
+and 41 with early or logit. Of the 16 prose answers it got 8 right
+with dense, late or logit, and 9 with early. We reused 54 blinded
+verdicts only on exact matches of prompt, rubric, fields and decoded
+answer. One new answer was graded with arm labels hidden. The scoring
+CLI reproduced the case-level verdicts. These are rubric judgments
+on previously studied prompts, without independent human review.
+
+### Does the first margin predict later decisions?
+
+For Q4_K_M, all 118,008 mode entries in each standalone map agreed
+with the corresponding seed in the prior split probe, over the same
+738 visits. The selector took early on 37 prompts and late on 45.
+It reduced mean absolute error on the **calibration** gap by 17.82%
+against late. This improvement is built into the selection rule.
+
+We removed the first decision of every prompt from the replay, leaving
+2,239 decisions on fixed dense histories. Each SSE sums the squared
+differences in attention outputs over all nine visits. These are local
+errors on the same inputs. The free generations propagate those errors
+through the model.
+
+| Q4_K_M map | First gap MAE | Later SSE | Change vs late |
+|---|---:|---:|---:|
+| Late | 0.03915 | 48,326.38 | — |
+| Early | 0.05713 | 41,549.08 | −14.02% |
+| Logit | 0.03217 | 46,256.83 | −4.28% |
+
+All three free trajectories (dense, early and late) agreed on 70
+prompts. Of the 12 first forks, one was the calibration decision
+itself. At six later forks both maps differed from dense. At the
+five remaining later forks the selector chose the map matching dense
+once. This is a small descriptive count. The comparison stops at the
+first fork to avoid treating a later match on different histories as
+a matched decision.
+
+Early lowered later SSE on 53 prompts and raised it on 29. Removing
+each prompt in turn gave changes of −16.39% to −11.79% against late.
+The selector picked the lower-error map on 36 of 82 prompts.
+Compared with late, it improved 22, worsened 15 and left 45 unchanged.
+The total SSE weights long and high-error histories more heavily.
+
+### Where the decision changes
+
+The two Q4_K_M maps disagreed on whole-answer correctness on just two
+tasks. The selector chose the incorrect answer both times.
+
+* On the cue count, the dense model favored 6 over the correct 3 by
+  0.20344 at the first decision. Early kept 6 (+0.04946). Late
+  corrected it to 3 (−0.00537). Preserving the dense margin more
+  closely preserved a model error.
+* On the clinic summary, the selector picked late. At the first
+  divergent token (decision 3), late matched dense and early did
+  not. Early went on to mention that the other wings stay open.
+  Both the dense and early answers met the rubric. Late omitted that
+  condition. A first-token match on a common history does not certify
+  the rest of a free answer.
+
+On the booking task both maps turned the correct setup time 18:20
+into 18:25. The trials measured the margin between two unrelated IDs
+at the first decision. Their absolute errors were 0.00317 for early
+and 0.01856 for late. All three runs then shared the first 32 tokens.
+The [fixed-history digit probe](#what-happens-at-the-disputed-digit)
+predicted the token actually emitted by each map at decision 33.
+Choosing early more than halved the local attention SSE (61.14 to
+29.78) but pushed the decisive gap further below zero (−0.31612 to
+−0.75610). No choice between these two complete maps can recover
+that digit on this prompt.
+
+Both maps added the missing free fare in the ferry notice. Both
+also changed which facts survived in some incomplete answers. In
+the port summary, early and the selector kept the timing of the fog
+but lost the local restart detail. Against the previous `k46-split`
+experiment, early attributed the museum climate log to the wrong party.
+Both museum answers missed two time conditions and failed the rubric.
+
+### Repeated 8K controls
+
+Six longer versions of existing tasks (49,303 input tokens) stay
+outside the main total. At each weight precision all three packed
+policies reproduced the complete dense trajectories. Every arm
+scored 3/6. Of the first eight available Q4_K_M decisions per prompt,
+26 remained after dropping calibration. Their SSE totals were 28.92
+for late, 23.34 for early and 27.97 for the selector. This is a
+short replay on repeated tasks.
+
+### Decision on the two seeds
+
+Keep FP16 KV as the default. Early is a simpler experimental alternative
+to split. Their Q4_K_M free outputs differed on just the museum prompt,
+where early lost one fact. The prompt-only logit selector adds three
+model evaluations and chose the incorrect answer in both cases where
+the two maps disagreed on correctness. Even an offline oracle choosing
+the correct answer whenever either map produced it reaches only 51/82
+at Q4_K_M, with the booking regression still present. A different
+choice of pages is required there. A useful next test would change
+the page allocation at fixed cost, measure its signed effect on several
+known prompt-token gaps, then evaluate untouched later decisions and
+new free answers. The disputed digit must stay outside calibration.
+
+The parent revision is `bdb478b6`. The frozen control and probe archive
+is `/opt/mldata_ssd/cogni-ml/dory2-astra/next142`. The corresponding
+`next143` directory holds the protocol, binaries, hashes, raw runs,
+`cohort-4.txt`, `transfer-4.json`, `witnesses.txt`, `crosscheck-4.txt`,
+`cap3.log`, `cap4.log`, `timing-final.txt`, `margins.txt` and the clock
+audits. The first logit capacity failure and an early 4K run stopped
+by the idle guard before its first timed interval are excluded.
+A control wrapper reported an error after all four child exits. The
+individual zero exits, clock traces, matched IDs and independent timing
+recomputation were checked before reusing those controls. Rebuild
+and rerun after changes to the models, tokenizer, prompts, scoring,
+policy, calibration, decode path or hardware. The capacity fixture
+cannot establish real 256K answer quality.
 
 ## Reproduce
 
@@ -1635,9 +1901,8 @@ decisions. Use the same queued benchmark as above with `fp16`, `k46-out` and `k4
 
 Use the same builds and idle checks. Prepare a fresh suite as above and
 replace both `k46-joint` arms with `k46-split` and `bf16-k46-split`.
-Select `--split-kv` for blind review and scoring. The two early controls
-exist only inside the fixed-history probe. No free generations for them
-are required.
+Select `--split-kv` for blind review and scoring. The split study
+requires no free generations for either early control.
 
 ```sh
 PYTHONPATH="$s" python3 -B -m unittest k6_joint_audit_test k6_split_transfer_test
@@ -1656,3 +1921,38 @@ for the same histories longer than eight decisions. Keep length
 extensions separate. For truncated replays omit
 `--full` and pass `--first-eight` to both Python programs. Benchmark
 `fp16`, `k46-out` and `k46-split` in separate queued processes.
+
+### Reproduce the early seed and logit comparison
+
+Use the same builds and idle checks. For an existing split study, let
+`split` be its suite directory and `d` a new directory. Copy the frozen
+inputs, task keys, manifest and four controls exactly. Run each new arm
+as a separate process. The prompts must have a nonempty cold prefix and
+one final prompt token withheld from prefill.
+
+```sh
+python3 -B -m unittest k6_logit_transfer_test k6_pages_test compare_p8_decoders_test
+mkdir "$d" || exit 1
+for name in inputs.jsonl keys.jsonl manifest.json bf16.jsonl fp16.jsonl bf16-k46-out.jsonl k46-out.jsonl; do
+  cp "$split/$name" "$d/$name" || exit 1
+done
+for arm in k46-early k46-logit bf16-k46-early bf16-k46-logit; do
+  case "$arm" in bf16*) model="$DORY2_GGUF" ;; *) model="$DORY2_Q4_GGUF" ;; esac
+  scripts/run_safe.sh "$RUN/p6_free" 600 21000 "$model" "$arm" \
+    "$d/inputs.jsonl" "$d/$arm.jsonl" || exit 1
+done
+python3 -B "$s/p6_quality.py" blind "$d" "$DORY2_TOKENIZER" --early-kv
+python3 -B "$s/k6_logit_transfer.py" \
+  --cohort "$split/probe.log" "$split/scores.jsonl" "$split" "$d"
+```
+
+Repeat `--cohort` for disjoint suites. Pass `--first-eight` only for
+the separate truncated probes. After reviewing the blinded responses,
+use `score` with `--early-kv` and the verdict file as above. Repeat the
+capacity spec with `DORY2_K6_CAPACITY_POLICY` set to each new policy.
+For timings, run `fp16`, `k46-out`, `k46-early` and `k46-logit` in
+separate queued processes. The benchmark calibrates with the dense
+prefix's own first prediction. Use the comparator's `post_calibration`
+fields for matched teacher-forced metrics. They discard row zero
+from **all** four runs, even when the first suffix input differs
+from that prediction. The remaining 15 rows have 14 labels.

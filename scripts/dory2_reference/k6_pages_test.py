@@ -3,12 +3,65 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from k6_pages import (OUTPUT_ARMS, PAGE_ARMS, SPREAD_ARMS, TIE_ARMS, cold_bytes,
-                      interactions, page_transitions, validate_tie_transitions)
+from k6_pages import (EARLY_ARMS, OUTPUT_ARMS, PAGE_ARMS, SPREAD_ARMS, TIE_ARMS, cold_bytes,
+                      interactions, page_transitions, validate_logit_choice,
+                      validate_logit_selection, validate_tie_transitions)
 from p6_quality import collect, index_rows, manifest, prompt_hash, score, selected_arms
 
 
 class PageTest(unittest.TestCase):
+    def test_early_logit_arms_keep_fixed_causal_metadata_and_physical_budget(self):
+        self.assertEqual(EARLY_ARMS, ('bf16', 'fp16', 'bf16-k46-out', 'k46-out',
+                                      'bf16-k46-early', 'k46-early',
+                                      'bf16-k46-logit', 'k46-logit'))
+        args = type('Args', (), dict(early_kv=True, split_kv=False, joint_kv=False,
+                                     tie_kv=False, spread_kv=False, output_kv=False,
+                                     page_kv=False, native_kv=False, tails=False))()
+        self.assertEqual(selected_arms(args), EARLY_ARMS)
+
+        modes = [[16] + [6] * 11 + [4] * 52] * 9
+        out_bytes = cold_bytes('k46-out', 512, 1537, modes)
+        for policy in ('k46-early', 'k46-logit'):
+            with self.subTest(policy=policy):
+                self.assertEqual(cold_bytes(policy, 512, 1537, modes), out_bytes)
+                for bad in ([modes[0]] * 8, [[4] * 64] * 9):
+                    with self.assertRaises(ValueError):
+                        cold_bytes(policy, 512, 1537, bad)
+
+    def test_logit_choice_is_finite_in_range_and_uses_margin_closest_to_dense(self):
+        choice = dict(winner='k46-early', token=25, top=41, runner=12,
+                      dense_margin=0.75, early_margin=0.70, late_margin=1.2)
+        self.assertEqual(validate_logit_choice(choice, expected_token=25), 'k46-early')
+        tied = dict(choice, winner='k46-out', early_margin=0.5, late_margin=1.0)
+        self.assertEqual(validate_logit_choice(tied, expected_token=25), 'k46-out')
+
+        bad_choices = (
+            dict(choice, winner='k46-early', early_margin=1.2, late_margin=0.70),
+            dict(choice, dense_margin=float('nan')),
+            dict(choice, late_margin=float('inf')),
+            dict(choice, token=True),
+            dict(choice, token=131072),
+            dict(choice, top=12),
+            {key: value for key, value in choice.items() if key != 'runner'},
+            dict(choice, extra='not in wire schema'),
+        )
+        for bad in bad_choices:
+            with self.subTest(choice=bad), self.assertRaises(ValueError):
+                validate_logit_choice(bad, expected_token=25)
+        with self.assertRaisesRegex(ValueError, 'prompt token'):
+            validate_logit_choice(choice, expected_token=26)
+
+    def test_logit_winner_binds_both_mask_and_generated_ids(self):
+        choice = dict(winner='k46-early', token=25, top=41, runner=12,
+                      dense_margin=0.75, early_margin=0.70, late_margin=1.2)
+        self.assertEqual(validate_logit_selection(choice, [3, 6], [7, 8],
+                                                  [3, 6], [7, 8], [16, 4], [9, 10]),
+                         'k46-early')
+        for selected_modes, selected_ids in (([16, 4], [7, 8]), ([3, 6], [9, 10])):
+            with self.subTest(modes=selected_modes, ids=selected_ids), self.assertRaisesRegex(ValueError, 'winner'):
+                validate_logit_selection(choice, selected_modes, selected_ids,
+                                         [3, 6], [7, 8], [16, 4], [9, 10])
+
     def test_output_policy_is_opt_in_and_preserves_historical_page_arms(self):
         self.assertEqual(PAGE_ARMS, ('bf16', 'fp16', 'bf16-k6', 'k6', 'bf16-k46', 'bf16-k46-q',
                                      'k46', 'k46-control', 'k6-guard', 'k46-q'))
@@ -75,6 +128,87 @@ class PageTest(unittest.TestCase):
                         stale[key] = value
                     with self.subTest(arm=arm, key=key, value=value), self.assertRaises(ValueError):
                         index_rows([sample], [stale], arm)
+
+    def test_early_logit_collection_binds_choice_token_top_map_and_frozen_generation(self):
+        class Tokens:
+            def decode(self, ids, skip_special_tokens):
+                return ','.join(map(str, ids))
+
+        ids = [1001] * 1536
+        sample = dict(id='early_logit', ids=ids, max_new=2, eos=True, holdout=1)
+        task = dict(id='early_logit', family='objective', expected=[42], kind='list',
+                    language='en', prompt='test')
+        out = [16] + [6] * 11 + [4] * 52
+        early = [6, 16] + [6] * 10 + [4] * 52
+        choices = {
+            'bf16-k46-logit': dict(winner='k46-early', token=ids[-1], top=42, runner=17,
+                                   dense_margin=1.0, early_margin=0.9, late_margin=1.2),
+            'k46-logit': dict(winner='k46-out', token=ids[-1], top=43, runner=18,
+                              dense_margin=1.0, early_margin=1.2, late_margin=0.95),
+        }
+        generations = {
+            'bf16': [42, 11], 'fp16': [43, 11],
+            'bf16-k46-out': [13, 11], 'k46-out': [15, 11],
+            'bf16-k46-early': [14, 11], 'k46-early': [16, 11],
+            'bf16-k46-logit': [14, 11], 'k46-logit': [15, 11],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'runs'
+            root.mkdir()
+            tokenizer_path = Path(tmp) / 'tokenizer.json'
+            tokenizer_path.write_text('fixture')
+            for name, rows in (('inputs', [sample]), ('keys', [task])):
+                (root / f'{name}.jsonl').write_text(json.dumps(rows[0]) + '\n')
+            (root / 'manifest.json').write_text(json.dumps(manifest(root, tokenizer_path)))
+            for arm in EARLY_ARMS:
+                policy = arm.removeprefix('bf16-')
+                row = dict(id=sample['id'], arm=arm, ids=generations[arm],
+                           prompt_tokens=len(ids), cold_rows=0 if arm in ('bf16', 'fp16') else 512,
+                           packed_cold_bytes=0, prompt_sha256=prompt_hash(ids),
+                           holdout=1, max_new=2, eos=True)
+                if arm not in ('bf16', 'fp16'):
+                    modes = early if policy == 'k46-early' else out
+                    if policy == 'k46-logit':
+                        modes = early if choices[arm]['winner'] == 'k46-early' else out
+                    row.update(page_modes=[modes] * 9,
+                               packed_cold_bytes=cold_bytes(policy, 512, 1537, [modes] * 9),
+                               query_span=8)
+                    if policy in ('k46-early', 'k46-logit'):
+                        row.update(early_query_span=8, early_query_rows=8)
+                if arm in choices:
+                    row['logit_choice'] = choices[arm]
+                (root / f'{arm}.jsonl').write_text(json.dumps(row) + '\n')
+
+            results, review = collect(root, Tokens(), tokenizer_path, EARLY_ARMS)
+            self.assertEqual(review, [])
+            self.assertEqual(results[0]['logit_choice']['bf16']['winner'], 'k46-early')
+            self.assertEqual(results[0]['logit_choice']['q4']['winner'], 'k46-out')
+            totals = score(results, review, {}, EARLY_ARMS)
+            self.assertEqual(totals['all']['n'], 1)
+            self.assertIn('k46-logit_vs', totals['all'])
+
+            selected_path = root / 'bf16-k46-logit.jsonl'
+            selected = json.loads(selected_path.read_text())
+            selected['page_modes'] = [out] * 9
+            selected_path.write_text(json.dumps(selected) + '\n')
+            with self.assertRaisesRegex(ValueError, 'winner map'):
+                collect(root, Tokens(), tokenizer_path, EARLY_ARMS)
+
+            selected['page_modes'] = [early] * 9
+            selected['ids'] = generations['bf16-k46-out']
+            selected_path.write_text(json.dumps(selected) + '\n')
+            with self.assertRaisesRegex(ValueError, 'generated IDs'):
+                collect(root, Tokens(), tokenizer_path, EARLY_ARMS)
+
+            selected['ids'] = generations['bf16-k46-early']
+            selected['logit_choice']['top'] = 999
+            selected_path.write_text(json.dumps(selected) + '\n')
+            with self.assertRaisesRegex(ValueError, 'dense top token'):
+                collect(root, Tokens(), tokenizer_path, EARLY_ARMS)
+
+            no_holdout = dict(sample, holdout=0)
+            with self.assertRaisesRegex(ValueError, 'holdout=1'):
+                index_rows([no_holdout], [dict(selected, holdout=0)], 'bf16-k46-logit')
 
     def test_capacity_and_matching_control(self):
         # 512 rows have eight pages in each of eight heads.
